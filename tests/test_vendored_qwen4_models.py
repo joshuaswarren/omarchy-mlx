@@ -288,6 +288,38 @@ class ImportGraphAndConfig(unittest.TestCase):
         self.assertEqual(len(args.text.layer_types), 4)
         self.assertEqual(args.text.layer_types[-1], "full_attention")
 
+    def test_sanitize_drops_the_vision_tower_under_every_prefix(self):
+        # mlx-community/Qwen4-35B-A3B-4bit stores its 333 vision weights as
+        # model.vision_tower.*; any key sanitize keeps fails mlx_lm.load's strict
+        # load with "Received ... parameters not in model".
+        _stub_mlx_and_mlx_lm()
+        self._track(
+            "mlx", "mlx.core", "mlx.nn", "mlx.fast", "mlx_lm", "mlx_lm.models",
+            "mlx_lm.models.base", "mlx_lm.models.cache", "mlx_lm.models.switch_layers",
+            "mlx_lm.models.gated_delta",
+        )
+        _load_as("mlx_lm.models.qwen4_exp", VENDOR_MODELS / "qwen4_exp", is_pkg=True)
+        self._track("mlx_lm.models.qwen4_exp")
+        checkpoint = _load_as(
+            "mlx_lm.models.qwen4_exp.checkpoint",
+            VENDOR_MODELS / "qwen4_exp" / "checkpoint.py",
+            is_pkg=False,
+        )
+        self._track("mlx_lm.models.qwen4_exp.checkpoint")
+
+        text = ["model.embed_tokens.weight", "model.layers.0.self_attn.q_proj.weight"]
+        vision = [
+            "model.vision_tower.blocks.0.norm1.weight",
+            "model.vision_tower.merger.linear_fc1.weight",
+            "model.vision_tower.patch_embed.proj.weight",
+            "model.vision_tower.pos_embed.weight",
+            "model.visual.blocks.0.attn.qkv.weight",
+            "visual.blocks.0.attn.qkv.weight",
+            "vision_tower.blocks.0.norm1.weight",
+        ]
+        out = checkpoint.sanitize(None, {k: object() for k in text + vision})
+        self.assertEqual(sorted(out), sorted(text))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -451,6 +451,7 @@ class PatchFetchTests(unittest.TestCase):
                 "mlx-lm-afmoe-eq4-topk.patch",
                 "mlx-lm-twoseg-kv.patch",
                 "mlx-lm-sealkv.patch",
+                "mlx-lm-sealkv-prokv.patch",
             }
             self.assertEqual(needed - fetched - only_032, set())
             # The 0.32 series directory ships beside the flat one (issue #217):

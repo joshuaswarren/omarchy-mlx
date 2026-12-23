@@ -1,25 +1,20 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -318,6 +318,16 @@
-     int bits,
-     StreamOrDevice s = {});
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index c508dd5..3d31939 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -195,6 +195,7 @@ NO_GPU(MaskedScatter)
  
-+// The high_bits plane greedy_quantized_argmax consumes: q >> 1 of every
-+// code of a transposed affine-quantized weight w ([N, K * bits / 32]
-+// uint32), code e of each 64-code group at bit 3e of that group's six
-+// uint32 words. Returns [N, K * 3 / 32] uint32.
-+MLX_API array greedy_high_bits(
-+    const array& w,
-+    int group_size,
-+    int bits,
-+    StreamOrDevice s = {});
-+
- // Symmetric-int8 projection with runtime-quantized activations, matching the
- // reference W8A8 scheme: weights carry one float32 scale per output channel,
- // activations one float32 scale per ``group`` channels of every row.
+ namespace fast {
+ NO_GPU_USE_FALLBACK(GreedyQuantizedArgmax)
++NO_GPU_USE_FALLBACK(GreedyHighBits)
+ NO_GPU_USE_FALLBACK(Int8Matmul)
+ NO_GPU_USE_FALLBACK(QuantizeInt8Act)
+ NO_GPU_USE_FALLBACK(GatherInt8Matmul)
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 149f2ee..015fac1 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2755,6 +2755,93 @@
+@@ -2969,6 +2969,93 @@ bool GreedyQuantizedArgmax::is_equivalent(const Primitive& other) const {
    return p.group_size_ == group_size_ && p.bits_ == bits_;
  }
  
@@ -113,9 +108,32 @@
  bool Int8Matmul::is_equivalent(const Primitive& other) const {
    const auto& p = static_cast<const Int8Matmul&>(other);
    return p.group_ == group_ && p.swiglu_ == swiglu_;
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 15ce2df..890d042 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -333,6 +333,16 @@ MLX_API std::vector<array> greedy_quantized_argmax(
+     int bits,
+     StreamOrDevice s = {});
+ 
++// The high_bits plane greedy_quantized_argmax consumes: q >> 1 of every
++// code of a transposed affine-quantized weight w ([N, K * bits / 32]
++// uint32), code e of each 64-code group at bit 3e of that group's six
++// uint32 words. Returns [N, K * 3 / 32] uint32.
++MLX_API array greedy_high_bits(
++    const array& w,
++    int group_size,
++    int bits,
++    StreamOrDevice s = {});
++
+ // Symmetric-int8 projection with runtime-quantized activations, matching the
+ // reference W8A8 scheme: weights carry one float32 scale per output channel,
+ // activations one float32 scale per ``group`` channels of every row.
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index dbd14d0..b062875 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -675,6 +675,28 @@
+@@ -735,6 +735,28 @@ class GatherInt8Matmul : public Custom {
    bool sorted_indices_;
  };
  
@@ -144,19 +162,11 @@
  class GatedDeltaUpdate : public Custom {
   public:
    GatedDeltaUpdate(
---- a/mlx/backend/no_gpu/primitives.cpp
-+++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -192,6 +192,7 @@
- 
- namespace fast {
- NO_GPU_USE_FALLBACK(GreedyQuantizedArgmax)
-+NO_GPU_USE_FALLBACK(GreedyHighBits)
- NO_GPU_USE_FALLBACK(Int8Matmul)
- NO_GPU_USE_FALLBACK(QuantizeInt8Act)
- NO_GPU_USE_FALLBACK(GatherInt8Matmul)
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 906c4e3..fe8bba4 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -675,6 +675,25 @@
+@@ -743,6 +743,25 @@ void init_fast(nb::module_& parent_module) {
                  token, float bits of the max logit or, on the full path, of
                  the logsumexp; 0 when composed)
          )");

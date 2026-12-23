@@ -2278,7 +2278,7 @@ enum class ComputeKernel : uint16_t {
   // workgroup carries read the same token rows, so staging them once
   // via coalesced u32 pairs replaces sixteen scalar-load passes.
   // Bit-identical to GatedDeltaPrefillRecur8BF16 on even K/Q/V offsets;
-  // MLX_OMARCHY_GDN_RECUR8_STAGED=0 keeps recur8. Appended before Count.
+  // Opt-in: MLX_OMARCHY_GDN_RECUR8_STAGED=1 selects staged; unset keeps recur8/recur32. Appended before Count.
   GatedDeltaPrefillRecur8StagedBF16,
   // Pure n-fastest (RASTER_GM=1) twins of the SG8 K64 FullM / ShiftM
   // prefill builds: consecutive flattened workgroups cover one row band
@@ -2723,8 +2723,9 @@ enum class ComputeKernel : uint16_t {
   QmmVecQ4G128Batch7F16,
   QmmVecQ4G128Batch8F16,
   // Low-register single-acc 16x32x32 BF16 NAX cooperative-matrix affine
-  // verify / small-M kernel (M <= 16, 64 lanes, 5 KiB shmem, zero-copy
-  // strided-x). Appended before Count to keep earlier profile IDs stable.
+  // verify / small-M kernel (M <= 32 across two gl_WorkGroupID.y row
+  // tiles, 64 lanes, 5 KiB shmem, zero-copy strided-x). Appended before
+  // Count to keep earlier profile IDs stable.
   QmmPrefillCoopmat16NaxM16BF16,
   // 288-WG coalesced R==64 vec2 Inkling-2 MessageGate post + coherent last-WG
   // RmsNormCastVec4 tail (N==1 and batch-4 N=2..8, 0-ULP bit-identical to
@@ -3182,6 +3183,14 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSingleMsShufflePBF16Hd128,
   SdpaDecodeSingleMsOutgateShufflePBF16Hd128,
   SdpaDecodeSingleMsSelfNormShufflePBF16Hd128,
+  // Row-batch twins of the single-ms decode kernels: gy carries the row
+  // index (q_len==1 decode), per-row operand bases come from
+  // batch_strides[7] appended to Params (sdpa_decode_single_ms_bf16_hd128
+  // .comp -DSDPA_ROWS=1). Rows in one dispatch share k_len - the caller
+  // groups by (end, rot_idx, S). Bit-exact per row vs B single dispatches.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  SdpaDecodeSingleMsRowsBF16Hd128,
+  SdpaDecodeSingleMsRowsShufflePBF16Hd128,
   // 64-row nvfp4 twin of the V2 gather tile: half the accumulators per subgroup
   // (fewer GPRs, more resident workgroups per core). Same K order per cell.
   // Appended before Count so earlier ComputeKernel ids stay stable.
@@ -3224,6 +3233,98 @@ enum class ComputeKernel : uint16_t {
   // Opt-in via MLX_OMARCHY_QMM_NAX_V2_PIPE=1 (see primitives.cpp).
   // Appended before Count so earlier ComputeKernel ids stay stable.
   QmmPrefillQ4Coopmat16NaxV2M128K32PipeBF16,
+  // 8-row-per-subgroup NVFP4 W2 decode (gather_qmm_fp4_w2.comp ROWS_PER_SG=8):
+  // doubles cols/WG vs R4S8; Inkling down_proj N=2304 is an exact 36-WG tile.
+  // Opt-in G17C down-only via MLX_OMARCHY_GATHER_FP4_DOWN_R8. Appended before
+  // Count so earlier ComputeKernel ids stay stable.
+  GatherQmmNvfp4W2R8S8BF16,
+  // Grouped duplicate-expert 8-bit affine gathered matvec with 0-alloca
+  // scalar-register lane_sum4_reg butterfly (gather_qmm_q8_w4_group4.comp).
+  // Opt-in via MLX_OMARCHY_GATHER_QMM_Q8_GROUP4=1. Appended before Count.
+  GatherQmmQ8W4Group4BF16,
+  GatherQmmQ8W4Group4F16,
+  // F16 twin of QmmVecQ4WordSubgroupBF16R2S32W2 (64 cols/WG, 1024 lanes,
+  // wide lm_head GEMV). Same per-lane FMA order -> 0-ULP.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4WordSubgroupF16R2S32W2,
+  // 512-lane RMSNorm-epilogue twin of the pipelined D4096 ResNormVec4 tile
+  // (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3): identical QMM_W2_PIPE dot
+  // loop to ...D4096P2, plus QMM_RESNORM_D4096_512T so the last-workgroup
+  // norm runs on 512 lanes with 1 uvec4/thread instead of 256 lanes x 2
+  // uvec4. The epilogue's different f32 reduction order (8-term/16-partial
+  // vs P2's 16-term/8-partial) is not bit-exact
+  // (~1 bf16 ULP on a fraction of rows); env opt-in only, unverified on
+  // lavapipe. Appended before Count so earlier ComputeKernel ids stay
+  // stable.
+  QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3,
+  // RADV GFX1201 (RDNA4) Q4 128x128x32 coopmat16 prefill kernels
+  // (shaders/qmm_prefill_coopmat16_nax_v2_radv.comp): 20,480 B LDS (3 WGs/CU,
+  // 2-way bank-conflict-free stride 36), packed uint32 sX/sW staging with
+  // ubyte0..3 Q4 extraction, unbranched WMMA loop, and 64-K scale/bias reuse.
+  // 0-ULP bit-exact to QmmPrefillQ4Coopmat16NaxV2M128K32{F16,BF16} on RADV
+  // GFX1201. Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmPrefillQ4Coopmat16NaxV2M128K32RadvF16,
+  QmmPrefillQ4Coopmat16NaxV2M128K32RadvBF16,
+  // Fused MoE down-projection GatherQMM(Q4, gs=64, m==1, bf16) + weighted
+  // combine + optional MoeSharedResidual (flags & 32) + optional HcInject
+  // (flags & 64). 128 threads (2 rows/sg x 4 sg = 8 cols/WG), zero shmem,
+  // zero barriers, 0-ULP bit-identical to the unfused GatherQmmQ4W2R4S8BF16 +
+  // InklingMoeCombine + MoeSharedResidual + HcInject chain. Appended before
+  // Count so earlier ids stay stable.
+  GatherQmmQ4W2R2S4MoeEpiBF16,
+  // Fused bf16-weight Qwen4 MoE router linear + top-K + softmax in one
+  // dispatch via split_ticket_buf last-WG handoff (0-ULP bit-identical to
+  // Qwen4RouterScoresF32 Mode 1 + MoeRegTopkRenormBF16 Mode 1).
+  // Appended before Count so earlier ids stay stable.
+  Qwen4RouterFusedTopkRenormBF16,
+  // Grouped duplicate-expert affine 4-bit (g32/g64/g128) gather matvec for
+  // multi-token decode / speculative verify (reuses GatherQmmExpertGroup4,
+  // cnt in 1..4 tokens per expert group, 0-ULP bit-exact to
+  // GatherQmmQ4W2R4S8{BF16,F16}). Appended before Count.
+  GatherQmmQ4W2Group4BF16,
+  GatherQmmQ4W2Group4F16,
+  // RADV GFX1201 (RDNA4) expert-aligned Q4 16x16x16 coopmat16 affine MoE
+  // prefill kernels (shaders/gather_qmm_tile_affine_coopmat16_v2_radv.comp):
+  // WIN = TILE_M / 2 expert-aligned chunk partitioning (eliminates fixed-tile boundary
+  // splits across experts), 15,872 B LDS (TM=64) / 20,480 B LDS (TM=128),
+  // 2-way bank-conflict-free stride 36, packed uint32 sX/sW staging, 1x8
+  // (TM=64) / interleaved 2x4 (TM=128) subgroup layouts, and branchless
+  // clamped-X 64-K scale/bias reuse. 0-ULP bit-exact to
+  // GatherQmmTileAffineQ4Coopmat16V2M{64,128}K32{F16,BF16}. Appended before
+  // Count so earlier ComputeKernel ids stay stable.
+  GatherQmmTileAffineQ4Coopmat16V2M64K32RadvF16,
+  GatherQmmTileAffineQ4Coopmat16V2M128K32RadvF16,
+  GatherQmmTileAffineQ4Coopmat16V2M64K32RadvBF16,
+  GatherQmmTileAffineQ4Coopmat16V2M128K32RadvBF16,
+  // 2-bit Lloyd-Max LM-head screen GEMV (shaders/lmhead_q2_screen.comp,
+  // fast::lmhead_q2_screen): one lane per vocab row, no subgroup ops or
+  // shmem - screening scores feed a candidate set + exact rescore; the
+  // op is opt-in only (no production call site defaults to it).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  LmHeadQ2ScreenF32,
+  SdpaDecodeSplitQ8MsP1R8Stage64BF16Hd256,
+  QmmVecQ2WordSubgroupF32ConstF16,
+  QmmVecQ2WordSubgroupF32ConstBF16,
+  // 256-thread (8 cols/WG) R1 sibling of the qkv 3-member Fast3w multi
+  // decode kernel: same UPFIFO+MULTI_3W code path and in-slot
+  // per-column reduction tree as R2S8W2Fast3w, so 0-ULP bit-identical;
+  // halves per-lane register state and doubles the WG grid (16 -> 8
+  // cols/WG). Env-gated probe (MLX_OMARCHY_MULTI_3W_R1S8).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4MultiSubgroupBF16R1S8W2Fast3w,
+  // 128-thread (4 cols/WG) R2 sibling of the qkv 3-member Fast3w multi
+  // decode kernel: same UPFIFO+MULTI_3W code path and in-slot
+  // per-column reduction tree as R2S8W2Fast3w, so 0-ULP bit-identical;
+  // keeps R2 per-lane work while doubling the WG grid (8 -> 4 cols/WG).
+  // Env-gated probe (MLX_OMARCHY_MULTI_3W_R2S4).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w,
+  // Row-layout twins of IndexerScore{BF16,F32}: one query row per workgroup,
+  // each key read once for four heads. Opt-in
+  // (MLX_OMARCHY_INDEXER_SCORE_ROW=1). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  IndexerScoreRowBF16,
+  IndexerScoreRowF32,
   Count,
 };
 
@@ -3312,7 +3413,8 @@ class ComputeRuntime {
       bool subgroup_size_32_admitted,
       bool subgroup_size_64_admitted,
       bool subgroup_size_32_wide_admitted,
-      uint32_t subgroup_size_32_admitted_max_wg);
+      uint32_t subgroup_size_32_admitted_max_wg,
+      bool subgroup_size_fixed_32 = false);
   ~ComputeRuntime();
 
   ComputeRuntime(const ComputeRuntime&) = delete;
@@ -3391,6 +3493,7 @@ class ComputeRuntime {
   bool subgroup_size_64_admitted_{false};
   bool subgroup_size_32_wide_admitted_{false};
   uint32_t subgroup_size_32_admitted_max_wg_{0};
+  bool subgroup_size_fixed_32_{false};
   bool push_descriptors_{false};
 
   VkDevice device_;

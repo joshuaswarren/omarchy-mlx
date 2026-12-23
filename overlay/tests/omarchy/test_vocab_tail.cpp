@@ -489,18 +489,22 @@ TEST_CASE("vocab tail default: the part rule") {
 
 TEST_CASE("resnorm vec default: the part rule and env override") {
   unsetenv("MLX_OMARCHY_RESNORM_VEC");
+  omarchy::env_note_eval();
   CHECK(omarchy::resnorm_vec_default_part("Apple M1 Max (G13C C0)"));
   CHECK(omarchy::resnorm_vec_default_part("Apple M2 Max (G14C B1)"));
   CHECK(omarchy::resnorm_vec_default_part("Apple M1 (G13G B1)"));
   CHECK(omarchy::resnorm_vec_default_part("Apple M6 (G18G B1)"));
   CHECK_FALSE(omarchy::resnorm_vec_default_part(""));
   setenv("MLX_OMARCHY_RESNORM_VEC", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::resnorm_vec_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::resnorm_vec_default_part("Apple M2 Max (G14C B1)"));
   setenv("MLX_OMARCHY_RESNORM_VEC", "1", 1);
+  omarchy::env_note_eval();
   CHECK(omarchy::resnorm_vec_default_part("Apple M2 Max (G14C B1)"));
   CHECK(omarchy::resnorm_vec_default_part("Apple M1 (G13G B1)"));
   unsetenv("MLX_OMARCHY_RESNORM_VEC");
+  omarchy::env_note_eval();
 }
 
 // Launches of one ArgMax or one LogSumExp over the row with the flags as the environment holds them.
@@ -661,7 +665,7 @@ GreedyInputs make_greedy_inputs(
 // ops so the reference exercises the composed vocab tail.
 uint32_t composed_argmax(const GreedyInputs& in, const Stream& stream) {
   auto logits = quantized_matmul(
-      in.x, in.w, in.scales, in.biases, true, 64, 4, "affine", stream);
+      in.x, in.w, in.scales, in.biases, true, 64, 4, "affine", std::nullopt, stream);
   auto logprobs =
       subtract(logits, logsumexp(logits, -1, true, stream), stream);
   auto token = astype(argmax(logprobs, -1, false, stream), uint32, stream);
@@ -972,19 +976,41 @@ TEST_CASE("fused greedy word head: LM_R2S32=1 matches LM_R2S32=0 and composed ar
 
 TEST_CASE("sdpa g13c fast default: the part rule and env override") {
   unsetenv("MLX_OMARCHY_SDPA_G13C_FAST");
+  omarchy::env_note_eval();
   CHECK(omarchy::sdpa_g13c_fast_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("Apple M1 (G13G B1)"));
   CHECK(omarchy::sdpa_g13c_fast_default_part("Apple M2 Max (G14C B1)"));
   CHECK(omarchy::sdpa_g13c_fast_default_part("Apple M6 (G18G B1)"));
+  CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK_FALSE(
+      omarchy::sdpa_g13c_fast_default_part("AMD Radeon RX 9070 (RADV GFX1201)", 512u));
+  CHECK_FALSE(
+      omarchy::sdpa_g13c_fast_default_part("AMD Radeon RX 9070 (RADV GFX1201)", 1023u));
+  CHECK(omarchy::sdpa_g13c_fast_default_part(
+      "AMD Radeon RX 9070 (RADV GFX1201)", 1024u));
+  CHECK(
+      omarchy::sdpa_g13c_fast_default_part("AMD Radeon RX 9070 (RADV GFX1201)", 1341u));
   CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("Apple M4 (G16G B0)"));
+  CHECK(omarchy::sdpa_g13c_default_blk("AMD Radeon RX 9070 (RADV GFX1201)", 512u) == 2u);
+  CHECK(omarchy::sdpa_g13c_default_blk("AMD Radeon RX 9070 (RADV GFX1201)", 1341u) == 2u);
+  CHECK(omarchy::sdpa_g13c_default_blk("Apple M1 Max (G13C C0)", 512u) == 2u);
+  CHECK(omarchy::sdpa_g13c_default_blk("Apple M1 Max (G13C C0)", 1024u) == 4u);
+  CHECK(omarchy::sdpa_g13c_default_blk("Apple M2 Max (G14C B1)", 1024u) == 4u);
+  CHECK(omarchy::sdpa_g13c_default_blk("Apple M1 Ultra (G13D C0)", 1024u) == 8u);
+  CHECK(omarchy::rope_norm_sg128_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK_FALSE(omarchy::rope_norm_sg128_default_part("Apple M4 (G16G B0)"));
   setenv("MLX_OMARCHY_SDPA_G13C_FAST", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("Apple M2 Max (G14C B1)"));
+  CHECK_FALSE(omarchy::sdpa_g13c_fast_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   setenv("MLX_OMARCHY_SDPA_G13C_FAST", "1", 1);
+  omarchy::env_note_eval();
   CHECK(omarchy::sdpa_g13c_fast_default_part("Apple M4 (G16G B0)"));
   CHECK(omarchy::sdpa_g13c_fast_default_part("Apple M1 (G13G B1)"));
   unsetenv("MLX_OMARCHY_SDPA_G13C_FAST");
+  omarchy::env_note_eval();
 }
 TEST_CASE("vocab tail: chunked ArgMax keeps the normalized BF16 greedy token") {
   if (!compute_available()) {

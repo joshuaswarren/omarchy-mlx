@@ -168,6 +168,32 @@ class FastConformerEncodeEqualityTest(unittest.TestCase):
         mx.eval(ref2)
         self.assertTrue(mx.array_equal(ref1, ref2))
 
+    def test_compute_dtype_fp16_matches_reference(self):
+        """The worker's fp16 opt-in: close to reference, constants are fp16.
+
+        On the production checkpoint the fp16 chains measured
+        max |diff| = 0.0046 vs the fp32 reference and token-equal decode
+        over 40 clips; this pins the contract on the tiny model.
+        """
+        import mlx.core as mx
+
+        encoder = self._encoder(7)
+        mel = self._mel(300, 11)
+
+        ref_out, _ = encoder(mel)
+        fast_out, _ = self.enc.fast_conformer_encode(
+            encoder, mel, compute_dtype=mx.float16
+        )
+        mx.eval(ref_out, fast_out)
+
+        self.assertEqual(ref_out.shape, fast_out.shape)
+        prep = encoder._w70_fast_v2[mx.float16]
+        self.assertEqual(prep["layers"][0]["ff1_w1"].dtype, mx.float16)
+        self.assertTrue(
+            mx.allclose(ref_out, fast_out, rtol=1e-1, atol=1e-2),
+            f"max |diff| = {float(mx.abs(ref_out - fast_out).max())}",
+        )
+
 
 @unittest.skipUnless(HAS_MLX and HAS_MLX_AUDIO, "mlx and mlx_audio required")
 class FastEncoderFallbackTest(unittest.TestCase):
@@ -211,6 +237,40 @@ class FastEncoderFallbackTest(unittest.TestCase):
         self.assertEqual(calls, ["ref"])
         fast.assert_called_once()
         self.assertIn("fell back", err.getvalue())
+
+    def test_fallback_does_not_pass_compute_dtype(self):
+        """The reference encoder takes no compute_dtype: it must be popped
+        before the fallback call."""
+        import io
+        import os
+        from contextlib import redirect_stderr
+        from unittest import mock
+
+        worker = self._worker()
+        enc_mod = self._encoder_module()
+
+        def reference(mel, lengths=None):
+            return "reference-out"
+
+        model = type("M", (), {})()
+        model.encoder = reference
+        seen = {}
+
+        def fast(*a, **k):
+            seen.update(k)
+            raise RuntimeError("boom")
+
+        with mock.patch.dict(os.environ, {"MLX_OMARCHY_GPU_STT_FAST_ENCODER": "1"}), \
+             mock.patch.object(enc_mod, "supports", return_value=True), \
+             mock.patch.object(enc_mod, "fast_conformer_encode",
+                               side_effect=fast):
+            worker._install_fast_encoder(model)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                out = model.encoder("mel")
+        self.assertEqual(out, "reference-out")
+        import mlx.core as mx
+        self.assertIs(seen["compute_dtype"], mx.float16)
 
     def test_auto_mode_gates_long_inputs_to_reference(self):
         import os

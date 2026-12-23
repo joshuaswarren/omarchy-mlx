@@ -315,8 +315,12 @@ inline const char* select_default_qmm_geometry_name(
 // until their own A/B — G18G (Apple M6) takes the route pending its staged
 // 5-pair ABBA (DEC-14): the part has no preamble path, so every dispatch
 // DMAs uniform data at launch on top of the barrier, and the M6 decode runs
-// hundreds of dispatches per token. Other Apple chips stay on the full
-// barrier until their own A/B. setting: MLX_OMARCHY_COMPUTE_BARRIER 0/1, or
+// hundreds of dispatches per token. G14C (14-inch M2 Max, Borealis) verified
+// DEC-18 on a 10-pair interleaved ABBA of the same Qwen3.8-2B-4Bit decode:
+// +0.44% mean / +0.33% median tok/s, 8/10 pairs positive, identical greedy
+// ids — the narrower barrier is a small real win there, nothing like the
+// G18G preamble interaction. Other Apple chips stay on the full barrier
+// until their own A/B. setting: MLX_OMARCHY_COMPUTE_BARRIER 0/1, or
 // -1 unset.
 inline bool select_compute_barrier(
     std::string_view device_name,
@@ -326,6 +330,7 @@ inline bool select_compute_barrier(
     return setting == 1;
   }
   return physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+      device_name.find("G14C") != std::string_view::npos ||
       device_name.find("G18G") != std::string_view::npos;
 }
 

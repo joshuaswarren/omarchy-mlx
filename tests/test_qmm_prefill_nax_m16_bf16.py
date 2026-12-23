@@ -133,6 +133,10 @@ class QmmPrefillNaxM16ContractTests(unittest.TestCase):
         rows8_disp = pr.index("omarchy::ComputeKernel::QmmVecQ4WordSubgroupRows8BF16")
         self.assertLess(m16_disp, rows8_disp, "NaxM16 must dispatch before Rows8")
         self.assertIn("if (!nax_verify_candidate && !qmm_mma_rows &&", pr)
+        # The verify window covers M <= 32 (two stacked 16-row tiles on
+        # gl_WorkGroupID.y); the env sweep range extends to match.
+        self.assertIn("small_t_rows <= 32", pr)
+        self.assertIn("parsed <= 32", pr)
 
     def test_wiring_gate_script(self) -> None:
         r = subprocess.run(
@@ -152,6 +156,9 @@ class QmmPrefillNaxM16ContractTests(unittest.TestCase):
         self.assertEqual((2304 + tn - 1) // tn, 72)
         self.assertEqual((1024 + tn - 1) // tn, 32)
         self.assertEqual((8 + tm - 1) // tm, 1)
+        # M = 17..32 strides two 16-row tiles over gl_WorkGroupID.y.
+        self.assertEqual((17 + tm - 1) // tm, 2)
+        self.assertEqual((32 + tm - 1) // tm, 2)
 
 
 def _run_child(code: str, extra_env: dict[str, str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
@@ -254,7 +261,7 @@ def run_cases():
     results = {}
     for bits in (4, 8):
         for gs in (32, 64, 128):
-            for m, n, k in ((5, 2304, 1024), (8, 2304, 1024), (7, 48, 256), (12, 128, 256), (16, 256, 256)):
+            for m, n, k in ((5, 2304, 1024), (8, 2304, 1024), (7, 48, 256), (12, 128, 256), (16, 256, 256), (17, 256, 256), (24, 128, 256), (32, 2304, 1024)):
                 if k % gs != 0:
                     continue
                 x = mx.random.normal((1, m, k)).astype(mx.bfloat16)
@@ -263,10 +270,14 @@ def run_cases():
                 mx.eval(x, w, sc, bi)
                 if m == 16 and bits == 4 and gs == 64:
                     print("M16_BEGIN", file=sys.stderr, flush=True)
+                if m == 32 and bits == 4 and gs == 64:
+                    print("M32_BEGIN", file=sys.stderr, flush=True)
                 y = mx.quantized_matmul(x, w, sc, bi, transpose=True, group_size=gs, bits=bits)
                 mx.eval(y)
                 if m == 16 and bits == 4 and gs == 64:
                     print("M16_END", file=sys.stderr, flush=True)
+                if m == 32 and bits == 4 and gs == 64:
+                    print("M32_END", file=sys.stderr, flush=True)
                 results[f"dense_b{bits}_g{gs}_m{m}_n{n}_k{k}"] = np.array(y.view(mx.uint16))
     # Strided [1, 8, 1024] slice (non-contiguous row stride > K)
     x_big = mx.random.normal((1, 8, 1536)).astype(mx.bfloat16)
@@ -301,7 +312,7 @@ results = {}
 wf = mx.random.normal((256, 1024)).astype(mx.bfloat16) * 0.25
 w, sc, bi = mx.quantize(wf, group_size=64, bits=4)
 mx.eval(w, sc, bi)
-for m in (2, 3, 4):
+for m in (2, 3, 4, 17):
     x_big = mx.random.normal((1, m, 1536)).astype(mx.bfloat16)
     x_strided = x_big[:, :, :1024]
     x_dense = mx.array(np.array(x_strided))
@@ -372,6 +383,17 @@ np.savez(os.environ["OUT_NPZ"], **results)
                 file=sys.stderr,
             )
             return 1
+        m_m32_on = re.search(r"M32_BEGIN(.*?)M32_END", r_on.stderr, re.DOTALL)
+        if not m_m32_on:
+            print("FAIL: missing M32_BEGIN..M32_END trace markers", file=sys.stderr)
+            return 1
+        m32_on_ids = [int(m) for m in re.findall(r"kernel=(\d+)", m_m32_on.group(1))]
+        if m16_id not in m32_on_ids:
+            print(
+                f"FAIL: M=32 expected kernel={m16_id} (two 16-row tiles) under NAX_VERIFY=1, saw {m32_on_ids}",
+                file=sys.stderr,
+            )
+            return 1
         m_strided = re.search(r"STRIDED_BEGIN(.*?)STRIDED_END", r_on.stderr, re.DOTALL)
         if not m_strided:
             print("FAIL: missing STRIDED_BEGIN..STRIDED_END trace markers", file=sys.stderr)
@@ -398,7 +420,7 @@ np.savez(os.environ["OUT_NPZ"], **results)
         if prov_s24 != prov_on:
             print(f"FAIL: strided24 provenance mismatch s24={prov_s24!r} on={prov_on!r}", file=sys.stderr)
             return 1
-        for m in (2, 3, 4):
+        for m in (2, 3, 4, 17):
             seg = re.search(rf"STRIDED24_M{m}_BEGIN(.*?)STRIDED24_M{m}_END", r_s24.stderr, re.DOTALL)
             if not seg:
                 print(f"FAIL: missing STRIDED24_M{m} trace markers", file=sys.stderr)
@@ -414,7 +436,7 @@ np.savez(os.environ["OUT_NPZ"], **results)
         import numpy as np
 
         d_s24 = np.load(p_s24)
-        for m in (2, 3, 4):
+        for m in (2, 3, 4, 17):
             if not np.array_equal(d_s24[f"strided_m{m}"], d_s24[f"dense_m{m}"]):
                 print(f"FAIL strided M={m}: strided output != dense output (row-stride corruption)", file=sys.stderr)
                 return 1

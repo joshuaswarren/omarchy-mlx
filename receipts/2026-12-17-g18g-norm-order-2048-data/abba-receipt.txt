@@ -1,0 +1,23 @@
+# ticket abba-n2048
+start 2026-12-17T19:20:31Z host=<test board> kernel=7.3.0-m6-union+ boot=64fcdda3 reps=1
+dmesg lines readable: 1145  timeouts so far: 0  disk free: 17G  mem: Mem:              30           4           5           2          23          25
+leg ref-64 rc=0 timeouts_delta=0
+leg leg1-B rc=0 timeouts_delta=0
+leg leg2-A rc=0 timeouts_delta=0
+leg leg3-A rc=0 timeouts_delta=0
+leg leg4-B rc=0 timeouts_delta=0
+leg leg5-B rc=0 timeouts_delta=0
+leg leg6-A rc=0 timeouts_delta=0
+leg leg7-A rc=0 timeouts_delta=0
+leg leg8-B rc=0 timeouts_delta=0
+leg leg9-B rc=0 timeouts_delta=0
+# ticket abba-n2048b
+start 2026-12-17T20:21:01Z host=<test board> kernel=7.3.0-m6-union+ boot=64fcdda3 reps=1
+dmesg lines readable: 2457  timeouts so far: 0  disk free: 17G  mem: Mem:              30           4           4           2          23          25
+leg leg10-A rc=0 timeouts_delta=0
+leg leg12-B rc=0 timeouts_delta=0
+leg bit-128 rc=0 timeouts_delta=0
+leg bit-512 rc=0 timeouts_delta=0
+timeouts total: 0
+disk after: /dev/nvme0n1p6  253G  233G   17G  94% /  mem: Mem:              30           4           6           2          22          25
+end 2026-12-17T20:35:07Z

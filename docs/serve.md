@@ -560,6 +560,19 @@ Started by the assistant manager, the shim claims its reservation before any wei
 The oMLX route has no verified server-side context cap and prints a warning.
 Module routes use an in-repository allowlist for Laya and Bonsai; arbitrary catalog-named Python modules never execute.
 
+## Model warm-cache eviction policy
+
+The warm cache is the downloaded-weights cache under the Hugging Face hub directory (`models--*` folders). Copies there are re-downloadable, so serve may free them; a RESIDENT service is never touched — eviction only ever removes cache directories, it never stops a running worker.
+
+Policy (implemented once, in `serve/mlx_omarchy_serve/warm_cache.py`):
+
+- Eviction runs only at a would-be DISK refusal for a new download, inside `cmd_serve` before the refusal is printed — never proactively, and never for memory admission. The memory gate stays conservative and refuses instead of evicting (a memory-driven eviction could kill a model another lane is about to use).
+- All-or-nothing: the plan must free at least the download's disk need, or NOTHING is deleted — a doomed download never destroys the cache for zero benefit. The refusal still names the pins file so the operator can see what was protected and either pin less or free space by hand.
+- Order: least-recently-used first, where recency is the newest file mtime inside the model's cache directory.
+- Protected: (1) repo ids in the pins file — `warm-cache-pins` under the data root (`$MLX_OMARCHY_HOME`, default `~/.local/share/mlx-omarchy/`), one repo id per line, `#` comments; empty or absent means everything cached is evictable; (2) the repo being downloaded; (3) every repo any active serve reservation mentions (resident services' files are never removed underneath them). An unreadable reservation store fails closed: nothing is evicted.
+- Only `models--*` directories are candidates. Local-path models and anything outside the hub cache are never touched.
+- Pin encoding caveat: HF cache directory names encode `/` as `--`; a repo id that itself contains `--` decodes ambiguously — pin such a repo by its exact cache directory name (`models--…`).
+
 ## Offline operation
 
 After the runtime and model artifacts are prepared, `--offline` or `MLX_OMARCHY_OFFLINE=1` disables catalog refresh and model downloads.

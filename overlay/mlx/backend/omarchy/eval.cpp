@@ -178,9 +178,13 @@ bool trio_trace_cached() {
 }
 } // namespace
 
-void eval(array& arr) {
+void eval(array& arr, bool needs_fence) {
+  // Output buffers are always retained to submission (the temporary pin
+  // covers donated storage too), so a cross-stream fence needs no extra
+  // work here.
+  (void)needs_fence;
   static const bool fold_timing =
-      std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_FOLD_TIMING") != nullptr;
   EvalPhaseTimer total_timer(0, fold_timing);
   if (fold_timing) {
     omarchy::eval_phase_slots()[5] += 1.0;
@@ -229,7 +233,7 @@ void eval(array& arr) {
       : 0;
   if (g_first_state == 0 && !batch_open) {
     g_first_state = omarchy::batch_first_budget() > 0 ? 1 : 2;
-    static const bool trace_first = std::getenv("MLX_OMARCHY_BATCH_TRACE") != nullptr;
+    static const bool trace_first = omarchy::env_str("MLX_OMARCHY_BATCH_TRACE") != nullptr;
     if (trace_first) {
       std::fprintf(stderr, "[batchfirst] graph start state=%d last_completion=%llu drained=%llu\n",
                    g_first_state,
@@ -278,7 +282,7 @@ void eval(array& arr) {
           ? std::string_view(arr.primitive().name())
           : std::string_view("<detached>");
       static const bool pure_memo_enabled = [] {
-        const char* e = std::getenv("MLX_OMARCHY_PURE_MEMO");
+        const char* e = omarchy::env_str("MLX_OMARCHY_PURE_MEMO");
         return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") != 0;
       }();
       bool memo_satisfied = false;
@@ -322,6 +326,12 @@ void eval(array& arr) {
     }
   }
 
+  // The kernel is queued, so a later failure must not run it again.
+  arr.set_status(array::Status::evaluated);
+  for (auto& sib : arr.siblings()) {
+    sib.set_status(array::Status::evaluated);
+  }
+
   // Temporaries flush contract. A buffer must be pinned against
   // incomplete GPU work if and only if some recorded dispatch references
   // it. The eval that records work pins its inputs, outputs, and
@@ -348,9 +358,8 @@ void eval(array& arr) {
       // attached when the batch opens so that every close path
       // (finalize, event flush contract, node budget, host read sync)
       // carries the pairing exactly once.
-      scheduler::notify_new_task(stream);
-      encoder.add_completed_handler(
-          [stream]() { scheduler::notify_task_completion(stream); });
+      auto active = std::make_shared<scheduler::ActiveTask>(stream);
+      encoder.add_completed_handler([active]() { active->done(); });
     }
     // Keep used buffers alive until the submitted work completes. The
     // output is retained too (covers donated storage, where the output
@@ -421,7 +430,7 @@ void eval(array& arr) {
 
 void finalize(Stream s) {
   static const bool fold_timing =
-      std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_FOLD_TIMING") != nullptr;
   EvalPhaseTimer finalize_timer(4, fold_timing);
   omarchy::trace::counters().omarchy_finalize_calls++;
   // MLX_OMARCHY_DEFER_COMMIT: keep the open batch across graph-eval
@@ -442,7 +451,7 @@ void finalize(Stream s) {
   // Batching still happens: every dispatch recorded between finalizes
   // (one whole graph evaluation) shares one open command buffer.
   {
-    static const bool trace_first = std::getenv("MLX_OMARCHY_BATCH_TRACE") != nullptr;
+    static const bool trace_first = omarchy::env_str("MLX_OMARCHY_BATCH_TRACE") != nullptr;
     if (trace_first) {
       std::fprintf(stderr, "[batchfirst] finalize\n");
     }

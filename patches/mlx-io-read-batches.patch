@@ -5,9 +5,10 @@
 # Lowering the batch to 2 MiB puts those reads on the shared batch pool
 # (n_cores/2 threads), cutting first-eval weight materialization stalls.
 diff --git a/mlx/io/load.h b/mlx/io/load.h
+index 93b37a0..4461d63 100644
 --- a/mlx/io/load.h
 +++ b/mlx/io/load.h
-@@ -117,7 +117,7 @@
+@@ -130,7 +130,7 @@ class ParallelFileReader : public Reader {
  
   private:
    // Reads larger than this are split in batches and read in parallel.

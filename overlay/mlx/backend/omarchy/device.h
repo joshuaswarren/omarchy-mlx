@@ -24,6 +24,8 @@
 #include "mlx/api.h"
 #include "mlx/backend/omarchy/coopmat_select.h"
 #include "mlx/backend/omarchy/device_local_activations.h"
+#include "mlx/backend/omarchy/env.h"
+#include "mlx/backend/omarchy/rdna_fa_select.h"
 
 namespace mlx::core::io {
 class Reader;
@@ -302,6 +304,10 @@ struct CapabilityReport {
   // on it so RADV (native 64) and ANV-class parts run the NVIDIA
   // 32-lane routes under a requiredSubgroupSize = 32 pipeline pin.
   uint32_t subgroup_size_32_admitted_max_wg{0};
+  // True when hardware guarantees fixed 32-lane compute subgroups
+  // (subgroup_size == 32 && minSubgroupSize == 32 && maxSubgroupSize == 32),
+  // so SPIR-V 1.6 shaders cannot run at another width even unpinned.
+  bool subgroup_size_fixed_32{false};
   // True: this hardware can pin requiredSubgroupSize = 64 for a 64-lane
   // compute workgroup (the one-subgroup 16x16x16 coopmat builds). Same
   // derivation rule as subgroup_size_16_admitted.
@@ -315,6 +321,10 @@ struct CapabilityReport {
   std::string simulation_profile;
   std::string simulated_driver_variant;
 };
+
+// Per-eval-cached environment reads are declared in env.h (included
+// above), so early selectors can use them without this header's
+// mlx/api.h dependency; definitions are at the env_flag block below.
 
 // Boards whose compute submits cannot carry a per-submission timestamp.
 // G18G (M6): the 7.1.12-aurora-m6usb-ARCH G18 compute admission check
@@ -333,7 +343,7 @@ inline constexpr std::string_view kBoardsWithoutSubmissionTimestamps[] = {
 // board; =1 opts a listed board back in (unqualified: the G18G refusal is a
 // driver admission check, not a measured route).
 inline bool submission_timestamps_supported(std::string_view device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SUBMIT_TIMESTAMPS")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SUBMIT_TIMESTAMPS")) {
     if (env[0] != '\0') {
       return std::strcmp(env, "0") != 0;
     }
@@ -680,10 +690,12 @@ class Device {
   VkPhysicalDeviceMemoryProperties mem_props_{};
   VkPhysicalDeviceType physical_type_{VK_PHYSICAL_DEVICE_TYPE_OTHER};
   std::mutex weight_upload_mutex_;
-  VkBuffer weight_staging_{VK_NULL_HANDLE};
-  VkDeviceMemory weight_staging_memory_{VK_NULL_HANDLE};
-  void* weight_staging_data_{nullptr};
-  bool weight_staging_coherent_{false};
+  // Two staging slots let the host fill one while the device copies out of
+  // the other (upload_weights ping-pong). Allocated lazily per slot.
+  VkBuffer weight_staging_[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+  VkDeviceMemory weight_staging_memory_[2]{VK_NULL_HANDLE, VK_NULL_HANDLE};
+  void* weight_staging_data_[2]{nullptr, nullptr};
+  bool weight_staging_coherent_[2]{false, false};
   bool weight_staging_in_flight_{false};
   std::mutex transfer_mutex_;
   VkBuffer transfer_staging_{VK_NULL_HANDLE};
@@ -738,32 +750,9 @@ MLX_API const CapabilityReport& capability_report(uint32_t index);
 // failed.
 MLX_API const CapabilityReport& hardware_capability_report(uint32_t index);
 
-// True when the named MLX_OMARCHY_* boolean environment variable is set
-// to 1/on/true/yes (case-insensitive). False when unset or any other
-// value. Values are cached for the duration of one graph eval
-// (env_note_eval() boundary below) — a setenv between evals applies at
-// the next eval; nothing inside a single eval can change an env flag's
-// value for that eval, which no caller could observe anyway.
-bool env_flag(const char* name);
-
-// True when the named variable is set to anything, including the empty
-// string — the existence check std::getenv(name) != nullptr performs,
-// with the same per-eval caching as env_flag.
-bool env_set(const char* name);
-
-// The cached value, or nullptr when unset — the string lives until the
-// next env_note_eval(), so callers must not hold it across an eval.
-const char* env_str(const char* name);
-
-// Current env-cache epoch on this thread: 0 before the first eval
-// boundary (all env reads fresh). Callers memoizing on env values key
-// their memo on this and recompute while it is 0.
-uint64_t env_epoch();
-
-// Marks one graph-eval boundary: cached env reads refresh lazily on the
-// next call. Runs once per eval_impl from EagerFusionScope's ctor. Calls
-// on threads that have never passed a boundary always read fresh.
-void env_note_eval();
+// Per-eval-cached environment reads (env_flag, env_set, env_str,
+// env_epoch, env_note_eval) are declared in env.h, included at the top
+// of this header; definitions live in device.cpp.
 
 // Scoped diagnostic switches for the compiled-tape defect hunt
 // (docs/install-omarchy.md, "Compiled-tape debug switches"). Between
@@ -961,6 +950,15 @@ inline int gdn_recur32_default_mode(
   return 0;
 }
 
+// Preserve G16S priority and the explicit staged path on G13G.
+// receipts/2026-12-21-g13g-recur8-r2/results.json
+inline bool gdn_recur8_r2_default(
+    const std::string& device_name,
+    bool staged_requested) {
+  return device_name.find("G16S") != std::string::npos ||
+      (!staged_requested && device_name.find("G13G") != std::string::npos);
+}
+
 // GatedDeltaUpdate decode on the f32 A_log raw route (Qwen3.5-9B) with Hk != Hv: the parts whose
 // default is the untiled prefetch kernel with native GQA (ComputeKernel::GatedDeltaDecodeBF16PfComposedGqa),
 // because that route was measured bit-equal to the tiled one and faster on them (G14C and G13C:
@@ -968,7 +966,7 @@ inline int gdn_recur32_default_mode(
 // identical tokens, receipts/2026-11-15-m4-pro-g16s-decode-defaults).
 // Pure.
 inline bool gdn_pf_gqa_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GDN_PF_GQA")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GDN_PF_GQA")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   (void)device_name;
@@ -990,7 +988,7 @@ inline bool gdn_pf_gqa_default_part(const std::string& device_name) {
 // Pure.
 inline bool gdn_bf16a_untiled_default(const std::string& device_name, int hk, int hv) {
   if (hk <= 0) return false;
-  if (const char* env = std::getenv("MLX_OMARCHY_GDN_BF16A_UNTILED")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GDN_BF16A_UNTILED")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   (void)device_name;
@@ -1005,7 +1003,7 @@ inline bool gdn_bf16a_untiled_default(const std::string& device_name, int hk, in
 //   G13C at equal head counts (Qwen3.8-2B: +4.0 percent against the tiled kernel, +3.3 with the plain one), receipts/2026-10-22-gdn-wide-g13c.
 // Every other pair that takes the untiled kernel keeps the plain one. Pure.
 inline bool gdn_pf_wide_default(const std::string& device_name, int hk, int hv) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GDN_PF_WIDE")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GDN_PF_WIDE")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   if (!gdn_bf16a_untiled_default(device_name, hk, hv)) return false;
@@ -1038,7 +1036,7 @@ inline bool gdn_conv_delta_norm_default_part(const std::string& device_name) {
 // norm fused. An explicit MLX_OMARCHY_GDN_CONV_DELTA value ("0", "1", "2"; anything else reads as 0) overrides the per-chip default. The C ABI
 // (mlx_omarchy_gdn_conv_delta_default, eval.cpp) wraps this for the mlx-lm patch, and the op's dispatch consults it directly: both sides see the same answer.
 inline int gdn_conv_delta_resolved_mode(const std::string& device_name) {
-  const char* env = std::getenv("MLX_OMARCHY_GDN_CONV_DELTA");
+  const char* env = omarchy::env_str("MLX_OMARCHY_GDN_CONV_DELTA");
   if (env != nullptr && env[0] != '\0') {
     if (env[0] == '1' && env[1] == '\0') {
       return 1;
@@ -1295,7 +1293,7 @@ inline bool qmm_word_r2s4_default(const std::string& device_name) {
 // MLX_OMARCHY_RESNORM_VEC4=0 disables; =1 opts any device (e.g. G13C for the
 // BEY-05 lm_head probe) into the coalesced uvec4 ResNorm route.
 inline bool qmm_resnorm_vec4_default(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_VEC4")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_VEC4")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos ||
@@ -1314,7 +1312,7 @@ inline bool qmm_resnorm_vec4_default(const std::string& device_name) {
 inline bool qmm_resnorm_vec4_default(
     const std::string& device_name,
     uint32_t row_length) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_VEC4")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_VEC4")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   if (device_name.find("G14C") != std::string::npos) {
@@ -1342,7 +1340,7 @@ inline bool qmm_resnorm_vec4_default(
 // tile measured -4% on the same harness - the fast tile is the win
 // (receipts/2026-12-10-radv-gfx1201-resnorm-d4096.md).
 inline bool qmm_resnorm_r2s16_spec_default(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_SPEC")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_SPEC")) {
     if (env[0] != '\0') {
       return std::strcmp(env, "0") != 0;
     }
@@ -1362,7 +1360,7 @@ inline bool qmm_resnorm_r2s16_spec_default(const std::string& device_name) {
 inline bool qmm_radv_resnorm_d4096_fast_default_part(
     const std::string& device_name,
     uint32_t row_length) {
-  if (const char* env = std::getenv("MLX_OMARCHY_G14C_FAST_ONLY")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_G14C_FAST_ONLY")) {
     if (std::strcmp(env, "0") == 0) {
       return false;
     }
@@ -1378,7 +1376,7 @@ inline bool qmm_radv_resnorm_d4096_fast_default_part(
 // MLX_OMARCHY_RESNORM_VEC4=0 disables Vec4. =1 opts any device (the BEY-05
 // G13C@2048 lm_head probe) into R2S32W2. Pure.
 inline bool qmm_resnorm_r2s32_default(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_R2S32")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_R2S32")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos;
@@ -1399,7 +1397,7 @@ inline bool qmm_resnorm_r2s32_default(const std::string& device_name) {
 inline bool qmm_resnorm_r2s32_default(
     const std::string& device_name,
     uint32_t row_length) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_R2S32")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_R2S32")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   if (device_name.find("G14C") != std::string::npos) {
@@ -1418,7 +1416,7 @@ inline bool qmm_resnorm_r2s32_default(
 // Default on G13C; MLX_OMARCHY_RESNORM_D4096_MIDSB=0/1 overrides. Pure.
 inline bool qmm_resnorm_d4096_midsb_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D4096_MIDSB")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_D4096_MIDSB")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos);
@@ -1442,7 +1440,7 @@ inline bool qmm_resnorm_d4096_midsb_default_part(
 // diffs at boundary elements); G18G keeps the R2S8W2Vec mirror. Pure.
 inline bool qmm_resnorm_d2560_r2s10_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S10")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_D2560_R2S10")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
@@ -1458,7 +1456,7 @@ inline bool qmm_resnorm_d2560_r2s10_default_part(
 // Default on G14C; MLX_OMARCHY_RESNORM_D2560_R2S19=0/1 overrides. Pure.
 inline bool qmm_resnorm_d2560_r2s19_up_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S19")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_D2560_R2S19")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos;
@@ -1476,7 +1474,7 @@ inline constexpr uint32_t qmm_resnorm_d2560_r2s19_groups(uint32_t width) {
 inline bool qmm_g14c_multi_3m_r2s31_default_part(
     const std::string& device_name,
     uint64_t total_n = 6144u) {
-  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3M_R2S31")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_3M_R2S31")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos && total_n == 6144u;
@@ -1489,7 +1487,7 @@ inline bool qmm_g14c_multi_3m_r2s31_default_part(
 // Default on G14C; MLX_OMARCHY_RESNORM_D4096_R2S31=0/1 overrides. Pure.
 inline bool qmm_g14c_resnorm_d4096_r2s31_t512_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D4096_R2S31")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_D4096_R2S31")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos;
@@ -1503,12 +1501,29 @@ inline bool qmm_g14c_resnorm_d4096_r2s31_t512_default_part(
 // MLX_OMARCHY_RESNORM_D4096_P2=0 restores the serial-load variant, =1 opts
 // other devices in.
 inline bool qmm_resnorm_d4096_p2_want(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D4096_P2")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_D4096_P2")) {
     if (env[0] != '\0') {
       return std::strcmp(env, "0") != 0;
     }
   }
   return device_name.find("RADV GFX1201") != std::string::npos;
+}
+
+// 512-lane RMSNorm-epilogue twin of the pipelined D4096 ResNormVec4 tile
+// (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3): identical QMM_W2_PIPE dot
+// loop to ...D4096P2, but the QMM_RESNORM_D4096_512T epilogue reduces the
+// last workgroup's RMSNorm on 512 lanes (8-term chain / 16 partials)
+// instead of P2's 256 lanes (16-term chain / 8 partials), a different f32
+// association order, so outputs can differ from P2 by ~1 bf16 ULP on a
+// small fraction of rows (w71 review). llvmpipe executes compute at most
+// 16 lanes wide, so the epilogue misexecutes there and no parity gate can
+// run it; it stays on the fused_parity unverified list. Env opt-in only:
+// MLX_OMARCHY_RESNORM_D4096_P3=1 opts any device in, =0 or unset keeps
+// the P2 epilogue. Pure.
+inline bool qmm_resnorm_d4096_p3_want(const std::string& device_name) {
+  (void)device_name;
+  const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_D4096_P3");
+  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
 }
 
 // QMM_W2_PIPE twin of the 1024-lane R2S32W2 fast swiglu tile
@@ -1520,7 +1535,7 @@ inline bool qmm_resnorm_d4096_p2_want(const std::string& device_name) {
 // MLX_OMARCHY_SWIGLU_R2S32_P2=0 restores the serial tile, =1 opts any
 // device in; unset or empty takes the part default. Pure.
 inline bool qmm_swiglu_r2s32_p2_want(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S32_P2")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S32_P2")) {
     if (env[0] != '\0') {
       return std::strcmp(env, "0") != 0;
     }
@@ -1539,13 +1554,13 @@ inline bool qmm_swiglu_r2s32_p2_want(const std::string& device_name) {
 // tiles), so no device takes these by default. =1 opts in, =0 vetoes.
 inline bool qmm_swiglu_r2s19_p2_want(const std::string& device_name) {
   (void)device_name;
-  const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S19_P2");
+  const char* env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S19_P2");
   return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
 }
 
 inline bool qmm_resnorm_d2560_p2_want(const std::string& device_name) {
   (void)device_name;
-  const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_P2");
+  const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_D2560_P2");
   return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
 }
 
@@ -1561,7 +1576,7 @@ inline bool qmm_resnorm_d2560_p2_want(const std::string& device_name) {
 // MLX_OMARCHY_WORD_R2S8W2_P2=1 opts in, =0 vetoes.
 inline bool qmm_word_r2s8w2_p2_want(const std::string& device_name) {
   (void)device_name;
-  const char* env = std::getenv("MLX_OMARCHY_WORD_R2S8W2_P2");
+  const char* env = omarchy::env_str("MLX_OMARCHY_WORD_R2S8W2_P2");
   return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
 }
 
@@ -1572,7 +1587,7 @@ inline bool qmm_word_r2s8w2_p2_want(const std::string& device_name) {
 // opts in elsewhere. Pure.
 inline bool qmm_resnorm_r2s8_p2_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_R2S8_P2")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_R2S8_P2")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("RADV GFX1201") != std::string::npos;
@@ -1590,7 +1605,7 @@ inline constexpr uint32_t qmm_r2s31_groups(uint32_t width) {
 // MLX_OMARCHY_RESNORM_D2560_R2S20=0/1 overrides. Pure.
 inline bool qmm_resnorm_d2560_r2s20_up_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S20")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_D2560_R2S20")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos;
@@ -1607,7 +1622,7 @@ inline bool qmm_resnorm_d2560_r2s20_up_default_part(
 inline bool qmm_g13c_multi_3m_r2s32_default_part(
     const std::string& device_name,
     uint64_t total_n = 6144u) {
-  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3M_R2S32")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_3M_R2S32")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos)) {
@@ -1643,7 +1658,7 @@ inline bool qmm_g13c_multi_3m_r2s32_default_part(
 inline bool qmm_g13c_multi_3m_r4s8_default_part(
     const std::string& device_name,
     uint64_t total_n = 6144u) {
-  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3M_R4S8")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_3M_R4S8")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   (void)device_name, (void)total_n;
@@ -1664,7 +1679,7 @@ inline bool qmm_g13c_multi_3m_r4s8_default_part(
 // Pure.
 inline bool qmm_g13c_multi_4m_r2s15_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_4M_R2S15")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_4M_R2S15")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
@@ -1690,7 +1705,7 @@ inline bool qmm_g13c_multi_4m_r2s15_default_part(
 inline bool qmm_swiglu_r2s16_default_part(
     const std::string& device_name,
     uint32_t n) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos ||
@@ -1720,7 +1735,7 @@ inline bool qmm_swiglu_r2s16_default_part(
 inline bool qmm_swiglu_r2s19_default_part(
     const std::string& device_name,
     uint32_t n) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S19")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S19")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos ||
@@ -1759,10 +1774,43 @@ inline bool qmm_swiglu_r2s19_want(const std::string& device_name,
 inline bool qmm_multi_3w_r2s19_default_part(
     const std::string& device_name,
     uint32_t /*total_n*/) {
-  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_3W_R2S19")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_3W_R2S19")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G18G") != std::string::npos;
+}
+
+// 256-thread (8 cols/WG) R1 sibling of the qkv 3-member Fast3w multi
+// decode kernel (QmmVecQ4MultiSubgroupBF16R1S8W2Fast3w): same UPFIFO +
+// MULTI_3W code path and in-slot per-column reduction tree as the
+// R2S8W2Fast3w base, so results are 0-ULP bit-identical; halves
+// per-lane register state and doubles the WG grid (16 -> 8 cols/WG).
+// G14C-stream probe: env MLX_OMARCHY_MULTI_3W_R1S8=1 only, never on by
+// default. Pure.
+inline bool qmm_multi_3w_r1s8_default_part(
+    const std::string& /*device_name*/,
+    uint32_t /*total_n*/) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_3W_R1S8")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return false;
+}
+
+// 128-thread (4 cols/WG) R2 sibling of the qkv 3-member Fast3w multi
+// decode kernel (QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w): same UPFIFO +
+// MULTI_3W code path and in-slot per-column reduction tree as the
+// R2S8W2Fast3w base, so results are 0-ULP bit-identical; keeps R2's
+// per-lane work and doubles the WG grid (8 -> 4 cols/WG) — the
+// grid-starvation probe.
+// G14C-stream probe: env MLX_OMARCHY_MULTI_3W_R2S4=1 only, never on by
+// default. Pure.
+inline bool qmm_multi_3w_r2s4_default_part(
+    const std::string& /*device_name*/,
+    uint32_t /*total_n*/) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_3W_R2S4")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return false;
 }
 
 // 608-thread (38 cols/WG) sibling of the resnorm mirror epilogue
@@ -1778,7 +1826,7 @@ inline bool qmm_multi_3w_r2s19_default_part(
 inline bool qmm_resnorm_d2560_r2s19_vec_default_part(
     const std::string& /*device_name*/,
     uint32_t /*n*/) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return false;
@@ -1802,7 +1850,7 @@ inline bool qmm_resnorm_d2560_r2s19_vec_default_part(
 inline bool qmm_swiglu_r2s32_default_part(
     const std::string& device_name,
     uint32_t n) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S32")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S32")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return (device_name.find("RADV GFX1201") != std::string::npos &&
@@ -1834,7 +1882,7 @@ inline bool qmm_multi_r2s32_default_part(const std::string& device_name) {
       device_name.find("G13C") != std::string::npos) {
     return false;
   }
-  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_R2S32")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_R2S32")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return false;
@@ -1848,7 +1896,7 @@ inline bool qmm_multi_r2s32_default_part(const std::string& device_name) {
 // its 1024-lane workgroup is admitted; this default stays armed there as the
 // fallback for parts that cannot admit it. Pure.
 inline bool qmm_lm_r2s16_midsb_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_LM_R2S16_MIDSB")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_LM_R2S16_MIDSB")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos);
@@ -1940,7 +1988,7 @@ inline bool qmm_q4_top1_gemv_want(const std::string& device_name,
 // earlier G13C BLK=8 BEY-05 pick is superseded by the 2026-12-13
 // Borealis re-measurement; G13D keeps 8-key unmeasured). Pure.
 inline uint32_t sdpa_g13c_blk_setting() {
-  const char* env = std::getenv("MLX_OMARCHY_SDPA_G13C_BLK");
+  const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_G13C_BLK");
   if (env == nullptr) {
     return 0u;
   }
@@ -1975,7 +2023,7 @@ inline bool gdn_g18g_composed_default(const std::string& device_name) {
   if (device_name.find("G18G") == std::string::npos) {
     return false;
   }
-  const char* env = std::getenv("MLX_OMARCHY_GDN_G18G_FUSED");
+  const char* env = omarchy::env_str("MLX_OMARCHY_GDN_G18G_FUSED");
   return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") == 0;
 }
 
@@ -2009,7 +2057,7 @@ inline bool gdn_g18g_decode_fused_default_part(
   if (device_name.find("G18G") == std::string::npos) {
     return true;
   }
-  if (const char* env = std::getenv("MLX_OMARCHY_GDN_G18G_FUSED")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GDN_G18G_FUSED")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return gdn_g18g_decode_fused_driver_fixed(driver_sha);
@@ -2045,7 +2093,7 @@ inline bool gdn_g18g_decode_fused_default_part(
 // D4096 route) and plain R2S32W2 only -5%
 // (receipts/2026-12-10-w9d-radv-resnorm-d2560.md). Pure.
 inline bool resnorm_vec_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_RESNORM_VEC")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_VEC")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
@@ -2072,7 +2120,7 @@ inline bool resnorm_vec_default_part(const std::string& device_name) {
 // so the name token alone scopes the default to the measured driver.
 // Pure.
 inline bool qmm_fast_only_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_QMM_FAST_ONLY")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_FAST_ONLY")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
@@ -2099,10 +2147,16 @@ inline bool qmm_fast_only_default_part(const std::string& device_name) {
 // 99.82/100.00 tok/s, 2/2 pairs), Qwen3.5-9B ctx=2048 +1.15%
 // (52.88 -> 53.49 med, 6/6 legs), Qwen3-4B ctx=512 +0.5% within
 // noise (no regression).
-// Default on G14C, G13G, G13C, G16G, G16S, G17C, and G18G;
-// MLX_OMARCHY_G14C_FAST_ONLY=0/1 overrides. Pure.
+// RADV GFX1201 (AMD Radeon RX 9070 eGPU, Borealis/Asahi host):
+// receipts/2026-12-21-rx9070-g14c-fast-only — matched ABBA
+// (A=env veto, B=env arm, order A B B A B A A B) on Qwen3.8-9B-4Bit
+// ctx=2048, 128 decode tokens/leg: B median 15.33 ms/tok vs A 16.85
+// (-1.52 ms/tok, ~9% decode), all four B legs below all four A legs,
+// greedy toksha ff9d5199fe03c001 identical on every leg.
+// Default on G14C, G13G, G13C, G16G, G16S, G17C, G18G, RTX 5060 Ti,
+// and RADV GFX1201; MLX_OMARCHY_G14C_FAST_ONLY=0/1 overrides. Pure.
 inline bool qmm_g14c_fast_only_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_G14C_FAST_ONLY")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_G14C_FAST_ONLY")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos ||
@@ -2112,6 +2166,7 @@ inline bool qmm_g14c_fast_only_default_part(const std::string& device_name) {
       device_name.find("G16S") != std::string::npos ||
       device_name.find("G17C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos ||
+      device_name.find("RADV GFX1201") != std::string::npos ||
       device_name.find("RTX 5060 Ti") != std::string::npos;
 }
 
@@ -2128,7 +2183,7 @@ inline bool qmm_g14c_fast_only_default_part(const std::string& device_name) {
 // 3-member trim selects R2S32W2UpfrontFast3M under the 32-pin
 // (receipts/2026-12-10-radv-gfx1201-sg32-pin-decode.md). Pure.
 inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_MULTI_R2S16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_R2S16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos ||
@@ -2137,16 +2192,51 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name) {
          device_name.find("RTX 5060 Ti") != std::string::npos;
 }
 
+// Width-aware overload for the QKV multi-weight group's reduction width k.
+// RTX 5060 Ti: the 2026-12-11 combo admitted R2S16 on a K=4096 model
+// (Qwen3.8-9B) without isolating it. Isolated A/B on one binary, 12
+// interleaved legs per cell after a warm leg, every pair and every leg
+// separated, full float32 logprob vector identical at all 128 decode steps:
+//   K=2048 (Qwen3.5-2B)  generic R2S8W2 3w tile ahead by +1.29% ctx512, +0.75% ctx2048
+//   K=2560 (Qwen3-4B)    generic tile ahead by +1.61% ctx512, +1.54% ctx2048
+//   K=4096 (Qwen3.8-9B)  R2S16 ahead: the generic tile is 1.49% slower ctx512, 4.87% slower ctx2048
+// (receipts/2026-12-18-rtx5060ti-multi-r2s16-k-gate). Only the two measured
+// widths move to the generic tile; every other width, and an unknown one
+// (k == 0), keeps R2S16 as before. The kernel-level time of the QKV launch
+// differs by far less than the end-to-end gap, so the mechanism is not
+// established; the rule is a measured shape table, not a model. The env
+// override wins in both directions and every other part ignores k. Pure.
+inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name, uint32_t k) {
+  if (omarchy::env_str("MLX_OMARCHY_MULTI_R2S16") != nullptr) {
+    return qmm_g14c_multi_r2s16_default_part(device_name);
+  }
+  if (device_name.find("RTX 5060 Ti") != std::string::npos && (k == 2048u || k == 2560u)) {
+    return false;
+  }
+  return qmm_g14c_multi_r2s16_default_part(device_name);
+}
+
 // HD=128 SdpaOnlineRope fast path (parallel Phase-A sg 2..3 RoPE
 // trig + 2-barrier subgroupShuffleDown K pack via disjoint s_q[128] + preloaded
 // epilogue with single 1/denom). Bit-identical (0 ULP) to the default HD=128
 // kernel. Default on for G13C (Apple M1 Max, Qwen3-4B 4-bit decode,
 // DEFER_TOKENS=0: #1055 +1.27% / -0.132 ms/tok + #1059 +0.39% / -0.039 ms/tok
 // 5/5 pairs at ctx=512 and +0.36% / -0.040 ms/tok 3/3 pairs at ctx=2048),
-// G18G (Apple M6, receipts/2026-11-29-g18g-fastdecode), and
+// G18G (Apple M6, receipts/2026-11-29-g18g-fastdecode),
 // G14C (Apple M2 Max, Qwen3-4B ctx=512 +1.42% over
-// Split-K with sdpa_split_min_keys=768, bit-exact);
+// Split-K with sdpa_split_min_keys=768, bit-exact).
 // MLX_OMARCHY_SDPA_G13C_FAST=1/0 overrides on any part. Pure.
+//
+// RADV GFX1201 (RX 9070): default-on only when k_len >= 1024 (matches
+// sdpa_g13c_default_blk long-context split; receipts/2026-12-19-rx9070-sdpa-
+// g13c-fast-k-len-scope-evidence.md). Qwen3-4B BLK=2 G13C: +4.29%/+0.51%
+// prefill/decode at ctx=1341 with
+// bit-exact greedy digests, receipts/2026-12-19-rx9070-rdna4-sdpa-g13c-rope-sg128.md).
+// Below 1024 keys, default stays off: Qwen3.8-9B ctx~128 e2e ABBA −0.45% with
+// the same lever forced on (receipts/2026-12-18-wg3-radv-gfx1201-coreglass-p0.md).
+// Dispatch passes live k_len into sdpa_g13c_fast_default_part(name, k_len); the
+// single-argument probe keeps GFX1201 false for capsim. RoPE Sg128 default-on
+// on GFX1201 is unchanged (same rdna4 receipt).
 //
 // Excluded on G13G (Apple M1): the 0-ULP claim was falsified there by the
 // AN-4 bisect — #1104 (b4765af4) flipped greedy decode output vs its parent
@@ -2154,12 +2244,54 @@ inline bool qmm_g14c_multi_r2s16_default_part(const std::string& device_name) {
 // alone restores correct tokens on the broken wheel
 // (receipts/2026-11-29-an4-g13g-bisect.md).
 inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_G13C_FAST")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_G13C_FAST")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
+  if (device_name.find("RADV GFX1201") != std::string::npos) {
+    return false;
+  }
+  return (device_name.find("G13C") != std::string::npos ||
+          device_name.find("G13D") != std::string::npos) ||
       device_name.find("G14C") != std::string::npos ||
       device_name.find("G18G") != std::string::npos;
+}
+
+inline bool sdpa_g13c_fast_default_part(
+    const std::string& device_name, uint32_t k_len) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_G13C_FAST")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  if (device_name.find("RADV GFX1201") != std::string::npos) {
+    return k_len >= 1024u;
+  }
+  return sdpa_g13c_fast_default_part(device_name);
+}
+
+// Default key-unroll block size (2, 4, or 8) for the G13C HD=128
+// SdpaOnlineRope kernel when MLX_OMARCHY_SDPA_G13C_BLK is unset.
+// - Below 1024 keys, every part uses BLK=2 (SdpaDecodeOnlineRopeSg32BF16Hd128G13C).
+// - At k_len >= 1024:
+//   - G13D keeps BLK=8 (unmeasured against BEY-05).
+//   - RADV GFX1201 (RX 9070, RDNA4) keeps BLK=2: Coreglass xray at ctx=1341
+//     shows clock-normalized SDPA time rising monotonically with block size
+//     (BLK=2 132.01 ms / 0.610x QmmRes < BLK=4 155.03 ms / 0.681x < BLK=6
+//     161.39 ms / 0.725x < BLK=8 164.11 ms / 0.731x < base 169.65 ms / 0.748x),
+//     and P-core-pinned interleaved ABBA gives BLK=2 +5.80% decode over base
+//     (+6.90% over BLK=4, 4/4 rounds) while matching the unfused greedy digest.
+//   - All other sdpa_g13c parts take BLK=4 at k_len >= 1024 (BEY-05).
+// Pure.
+inline uint32_t sdpa_g13c_default_blk(
+    const std::string& device_name, uint32_t k_len) {
+  if (k_len < 1024u) {
+    return 2u;
+  }
+  if (device_name.find("G13D") != std::string::npos) {
+    return 8u;
+  }
+  if (device_name.find("RADV GFX1201") != std::string::npos) {
+    return 2u;
+  }
+  return 4u;
 }
 
 // G14C-gated HD=256 non-split SdpaOnlineRope fast path (parallel Phase-A
@@ -2177,7 +2309,7 @@ inline bool sdpa_g13c_fast_default_part(const std::string& device_name) {
 // qmm_fast_only_default_part.
 // Pure.
 inline bool sdpa_g14c_hd256_fast_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_HD256_FAST")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_HD256_FAST")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos ||
@@ -2198,7 +2330,7 @@ inline bool sdpa_g14c_hd256_fast_default_part(const std::string& device_name) {
 inline constexpr uint32_t kSdpaNativeRopeHd256MaxKeys = 7168u;
 
 inline bool sdpa_native_rope_hd256_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_NATIVE_ROPE")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_NATIVE_ROPE")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("RADV GFX1201") != std::string::npos;
@@ -2209,7 +2341,7 @@ inline bool sdpa_native_rope_hd256_part(const std::string& device_name) {
 // Bit-identical to the composed sequence. Default on strictly for G14C;
 // MLX_OMARCHY_PROLOGUE_NORM=0/1 overrides on any part. Pure.
 inline bool prologue_norm_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_PROLOGUE_NORM")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_PROLOGUE_NORM")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   // G13G added per M1D-2/BEY-03: the 13-inch 5-pair ABBA (Qwen3.8-2B 4-bit
@@ -2222,7 +2354,7 @@ inline bool prologue_norm_default_part(const std::string& device_name) {
 }
 
 inline bool vocab_tail_chunked_default(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_VOCAB_TAIL_CHUNKED")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_VOCAB_TAIL_CHUNKED")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   // No-gating default (2026-11-26): on everywhere except G13G where the
@@ -2240,7 +2372,7 @@ inline bool vocab_tail_chunked_default(const std::string& device_name) {
 // same logprob gate (receipts/2026-11-18-g14c-wave-sched-default).
 // MLX_OMARCHY_WAVE_SCHED=1 or =0 overrides on any part.
 inline bool wave_sched_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_WAVE_SCHED")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_WAVE_SCHED")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   // G16S and measured G14C default on; G17C (Apple M5 Max, Borealis):
@@ -2301,7 +2433,7 @@ inline uint32_t kvarn_sdpa_sg_fit_part(
 inline bool sdpa_decode_f16_without_coopmat_part(
     const std::string& device_name,
     uint32_t keys) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_F16_NO_COOPMAT")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_F16_NO_COOPMAT")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   // No-gating default (2026-11-25): the fused kernel is on at every
@@ -2330,7 +2462,7 @@ inline bool sdpa_decode_f16_without_coopmat_part(
 // re-qualification; 0 forces the composition.
 // Pure.
 inline bool sdpa_decode_bf16_fused_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_BF16_FUSED_PART")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_BF16_FUSED_PART")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return true;
@@ -2343,7 +2475,7 @@ inline bool sdpa_decode_bf16_fused_part(const std::string& device_name) {
 //   G16S (Apple M4 Pro, cooperative-matrix driver), Qwen3-8B-4bit prefill: receipts/2026-11-15-m4-pro-g16s-qmm-bf16w.
 // Pure.
 inline bool qmm_bf16w_default_part(const CapabilityReport& caps) {
-  if (const char* env = std::getenv("MLX_OMARCHY_QMM_BF16W")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_BF16W")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   // Measured exception table (PAR-92): on G13C (Apple M1 Max), G14C
@@ -2413,7 +2545,7 @@ inline bool qmm_bf16w_batch_part(const std::string& device_name) {
 //   8x16x16 f16 x f16 -> f32 shape (the FMA route otherwise).
 // Apple and NVIDIA parts keep the shipped default. Pure.
 inline bool qmm_intel_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_QMM_INTEL")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_INTEL")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   (void)device_name;
@@ -2443,7 +2575,7 @@ inline uint32_t qmm_intel_f16_tile_rows(
 // in. The call-site gate still confines dispatch to matrix_m==1,
 // group==64, subgroup 32, and 16-byte aligned offsets.
 inline bool int8_gemv_i8_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_INT8_GEMV_I8")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_INT8_GEMV_I8")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("BMG") != std::string::npos;
@@ -2502,7 +2634,7 @@ inline bool gather_qmm_sub_driver_fixed(const std::string& driver_sha) {
 inline bool gather_qmm_sub_default_part(
     const std::string& device_name,
     const std::string& driver_sha) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SUB")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   if (device_name.find("G18G") == std::string::npos) {
@@ -2541,10 +2673,10 @@ inline bool gather_qmm_sub_fp_driver_fixed(const std::string& driver_sha) {
 inline bool gather_qmm_sub_fp_default_part(
     const std::string& device_name,
     const std::string& driver_sha) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB_FP")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SUB_FP")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SUB")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   if (device_name.find("G18G") == std::string::npos) {
@@ -2560,10 +2692,10 @@ inline bool gather_qmm_sub_fp_default_part(
 inline bool gather_qmm_sub_fp_epilogue_default_part(
     const std::string& device_name,
     const std::string& /*driver_sha*/) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB_FP")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SUB_FP")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_SUB")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SUB")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G18G") == std::string::npos;
@@ -2576,7 +2708,7 @@ inline bool gather_qmm_sub_fp_epilogue_default_part(
 // unmeasured parts keep GatherQmmFpWord*. MLX_OMARCHY_GATHER_QMM_TILE=1/0
 // overrides for tests and bisection. Pure.
 inline bool gather_qmm_tile_fp_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_TILE")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_TILE")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos;
@@ -2588,7 +2720,7 @@ inline bool gather_qmm_tile_fp_default_part(const std::string& device_name) {
 // GatherQmmWordQ3* loop unchanged. MLX_OMARCHY_GATHER_QMM_Q3_FAST=1/0 overrides
 // for tests and bisection. Pure.
 inline bool gather_qmm_q3_fast_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_Q3_FAST")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_Q3_FAST")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos;
@@ -2604,7 +2736,7 @@ inline bool gather_qmm_q3_fast_default_part(const std::string& device_name) {
 // MLX_OMARCHY_GATHER_QMM_FP4_ROWS2=1/0 overrides for tests and bisection.
 // Pure.
 inline bool gather_qmm_fp4word_rows2_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_ROWS2")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G13G") != std::string::npos;
@@ -2629,7 +2761,7 @@ inline bool gather_qmm_fp4word_rows2_part(const std::string& device_name) {
 inline bool gather_qmm_fp4_w2_default_part(
     const std::string& device_name,
     uint64_t index_count = 0u) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP4_W2")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_W2")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos ||
@@ -2647,7 +2779,7 @@ inline bool gather_qmm_fp4_w2_default_part(
 // MLX_OMARCHY_GATHER_QMM_COOPMAT16=1/0 overrides for tests and bisection. Pure.
 inline bool gather_qmm_tile_coopmat16_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos ||
@@ -2662,7 +2794,7 @@ inline bool gather_qmm_tile_coopmat16_default_part(
 // MLX_OMARCHY_GATHER_QMM_COOPMAT8=1/0 overrides for tests and bisection. Pure.
 inline bool gather_qmm_tile_coopmat8_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT8")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G16S") != std::string::npos ||
@@ -2681,7 +2813,7 @@ inline size_t gather_qmm_tile_coopmat8_min_rows_per_expert(
 // floor. MLX_OMARCHY_GATHER_QMM_COOPMAT8=1/0 overrides both builds. Pure.
 inline bool gather_qmm_tile_coopmat8_f16_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT8")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos;
@@ -2691,7 +2823,7 @@ inline bool gather_qmm_tile_coopmat8_f16_default_part(
 // (Apple M2 Max, G14C). MLX_OMARCHY_GATHER_Q4_ROWS=0 turns it off, any
 // other non-empty value turns it on for any part.
 inline bool gather_qmm_q4_rows_enabled(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_Q4_ROWS")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_Q4_ROWS")) {
     if (env[0] != '\0') {
       return std::strcmp(env, "0") != 0;
     }
@@ -2705,7 +2837,7 @@ inline bool gather_qmm_q4_rows_enabled(const std::string& device_name) {
 inline bool gather_qmm_tile_coopmat8_expert_part(
     const std::string& device_name) {
   if (const char* env =
-          std::getenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT")) {
+          omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G14C") != std::string::npos;
@@ -2716,14 +2848,22 @@ inline bool gather_qmm_tile_coopmat8_expert_part(
 // Mesa 26.3.1, pin32 wave64 WMMA: 9/9 4-pair ABBA wins 1.32x-5.96x across
 // M=64..2048, float64 max_abs<=0.000580; receipts/2026-12-13-wFW-radv-
 // gfx1201-fp-nax-gathermm.md).
-// MLX_OMARCHY_QMM_FP_NAX_BF16=1/0 overrides for tests and bisection. Pure.
+// Default on for every part whose dispatch caps admit the arm (Main
+// directive 2026-12-20: the NAX prefill QMM path is capability-gated, not
+// name-listed — subgroup_size==32 or a legal 32-lane pin at the tile width,
+// the advertised <dtype> 16x16x16 coopmat shape, and the shared-memory
+// floor are all still enforced at the call site). Measured wins remain
+// G17C and RADV GFX1201; newly admitted capable parts ride the same shader
+// and shape contract and can opt out per part.
+// MLX_OMARCHY_QMM_FP_NAX_BF16=0 opts out; =1 is accepted for tests and
+// bisection (caps still apply). Pure.
 inline bool qmm_prefill_fp_nax_bf16_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_QMM_FP_NAX_BF16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_FP_NAX_BF16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos ||
-         device_name.find("RADV GFX1201") != std::string::npos;
+  (void)device_name;
+  return true;
 }
 // Direct 16x16x16 cooperative-matrix sorted-expert dense GatherMM
 // (gather_mm_tile_coopmat16_{bf16,f16}.comp): default on Apple G17C (M5 Max
@@ -2733,7 +2873,7 @@ inline bool qmm_prefill_fp_nax_bf16_default_part(
 // gathermm.md). MLX_OMARCHY_GATHER_MM_COOPMAT16=1/0 overrides. Pure.
 inline bool gather_mm_tile_coopmat16_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_MM_COOPMAT16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_MM_COOPMAT16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos ||
@@ -2745,7 +2885,7 @@ inline bool gather_mm_tile_coopmat16_default_part(
 // MLX_OMARCHY_SDPA_FLASH_NAX_BF16=1/0 overrides for tests and bisection. Pure.
 inline bool sdpa_causal_flash_coopmat16_nax_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_FLASH_NAX_BF16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_NAX_BF16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos;
@@ -2761,7 +2901,7 @@ inline bool sdpa_causal_flash_coopmat16_nax_default_part(
 // MLX_OMARCHY_INKLING_REL_ATTN=1/0 overrides for tests and bisection. Pure.
 inline bool inkling_rel_attention_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_INKLING_REL_ATTN")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_REL_ATTN")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos ||
@@ -2780,7 +2920,7 @@ inline bool inkling_rel_attention_default_part(
 // MLX_OMARCHY_INKLING_REL_ATTN=1/0 override for tests and bisection. Pure.
 inline bool inkling_rel_attention_coopmat8_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_INKLING_REL_ATTN")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_REL_ATTN")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G16S") != std::string::npos ||
@@ -2800,7 +2940,7 @@ inline bool inkling_rel_attention_coopmat8_default_part(
 // MLX_OMARCHY_GDN_PREFILL_NAX_BF16=1/0 overrides for tests and bisection. Pure.
 inline bool gdn_prefill_coopmat16_nax_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GDN_PREFILL_NAX_BF16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GDN_PREFILL_NAX_BF16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos ||
@@ -2811,7 +2951,7 @@ inline bool gdn_prefill_coopmat16_nax_default_part(
 // default on only on Apple G17C (M5 Max NAX fGeMM16x16x16).
 // MLX_OMARCHY_MATMUL_NAX_F16=1/0 overrides for tests and bisection. Pure.
 inline bool matmul_f16_nax_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_MATMUL_NAX_F16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MATMUL_NAX_F16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos;
@@ -2826,15 +2966,52 @@ inline bool matmul_f16_nax_default_part(const std::string& device_name) {
 // 16x16x16 coopmat): Qwen3.8-9B-4bit pp=1024/1537 4-pair ABBA
 // +31.7%/+43% e2e prefill vs the CMAT16 arm, identical greedy ids in all
 // legs (receipts/2026-12-11-rtx-5060ti-nax-prefill.md).
-// MLX_OMARCHY_QMM_NAX_BF16=1/0 overrides for tests and A/B bisection. Pure.
+// Default on for every part whose dispatch caps admit the arm (Main
+// directive 2026-12-20: capability-gated, not name-listed — the advertised
+// bf16 16x16x16 coopmat shape, subgroup_size==32 or a legal 32-lane pin at
+// the tile width, and the shared-memory floor are all still enforced at the
+// call site). Measured wins remain G17C, RADV GFX1201 and RTX 5060 Ti;
+// newly admitted capable parts ride the same shader and shape contract and
+// can opt out per part.
+// MLX_OMARCHY_QMM_NAX_BF16=0 opts out; =1 is accepted for tests and A/B
+// bisection (caps still apply). Pure.
 inline bool qmm_prefill_nax_bf16_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_QMM_NAX_BF16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_BF16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos ||
-         device_name.find("RADV GFX1201") != std::string::npos ||
-         device_name.find("RTX 5060 Ti") != std::string::npos;
+  (void)device_name;
+  return true;
+}
+// Phase-aware QMM row-count crossover for the NAX bf16/f16 prefill
+// tiles (qmm_prefill_coopmat16_nax_{bf16,f16}.comp): the minimum M at
+// which the 64x64 coopmat tile replaces the decode/verify kernels.
+// Apple G17C (M5 Max) live op-level palindromic ABBA at the Inkling-2
+// projection shapes (q4 g64, bf16 and f16 out, 4 shapes, 3 reps x
+// 40 iters, 2026-12-21): the simdgroup batch-8 kernels win M<=8
+// (+13..104% over the NAX-M16 verify tile — Joshua #14830 confirmed),
+// but the NAX 64x64 tile wins M=9..15 by 10..36% on every affine
+// projection tested, so the default floor on G17C is 9. Other parts
+// keep 16 until their own crossover ABBA lands; mxfp4 measured mixed
+// on G17C (NAX wins N=8600, loses N=2304) so the fp-mode gates stay
+// at 16. MLX_OMARCHY_QMM_NAX_{BF16,F16}=1 still forces floor 8 for
+// bisection, =0 keeps the tile off entirely. Pure.
+inline int qmm_prefill_nax_min_m_part(const std::string& device_name) {
+  return device_name.find("G17C") != std::string::npos ? 9 : 16;
+}
+// Per-device M floor override for the affine NAX QMM arms:
+// MLX_OMARCHY_QMM_NAX_MIN_M forces the crossover floor the sweep or
+// control arm needs (e.g. 16 reproduces the pre-selector G17C split);
+// anything else keeps the device's measured floor. The
+// MLX_OMARCHY_QMM_NAX_{BF16,F16}=1 forced arm still uses floor 8 and
+// =0 keeps the tile off entirely, so this variable only moves the
+// unset-env default.
+inline int qmm_prefill_nax_min_m_requested(const std::string& device_name) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_MIN_M");
+  if (env != nullptr && env[0] != '\0') {
+    return static_cast<int>(std::strtol(env, nullptr, 10));
+  }
+  return qmm_prefill_nax_min_m_part(device_name);
 }
 // 16x16x16 dense direct matmul (matmul_coopmat_direct.comp -DCMAT16) in
 // place of both fp32 8x8x8 routes (MatmulBF16Coopmat and the 8x8x8 direct
@@ -2843,7 +3020,7 @@ inline bool qmm_prefill_nax_bf16_default_part(
 // MLX_OMARCHY_MATMUL_NAX_C16=1/0 overrides for tests and bisection. Pure.
 inline bool matmul_direct_c16_nax_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_MATMUL_NAX_C16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MATMUL_NAX_C16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos;
@@ -2854,7 +3031,7 @@ inline bool matmul_direct_c16_nax_default_part(
 // MLX_OMARCHY_SDPA_FLASH_NAX_F16=1/0 overrides for tests and bisection. Pure.
 inline bool sdpa_flash_coopmat16_nax_f16_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_FLASH_NAX_F16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_NAX_F16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos;
@@ -2865,20 +3042,28 @@ inline bool sdpa_flash_coopmat16_nax_f16_default_part(
 // 26.3.1, pin32 wave64 WMMA: 9/9 4-pair ABBA wins 1.44x-6.28x across
 // M=64..2048, float64 max_abs<=0.000119; receipts/2026-12-13-wFW-radv-
 // gfx1201-fp-nax-gathermm.md).
-// MLX_OMARCHY_QMM_FP_NAX_F16=1/0 overrides for tests and bisection. Pure.
+// Default on for every part whose dispatch caps admit the arm (Main
+// directive 2026-12-20: capability-gated, not name-listed — the advertised
+// f16 16x16x16 coopmat shape, subgroup_size==32 or a legal 32-lane pin at
+// the tile width, and the shared-memory floor are all still enforced at the
+// call site). Measured wins remain G17C and RADV GFX1201; newly admitted
+// capable parts ride the same shader and shape contract and can opt out
+// per part.
+// MLX_OMARCHY_QMM_FP_NAX_F16=0 opts out; =1 is accepted for tests and
+// bisection (caps still apply). Pure.
 inline bool qmm_prefill_fp_nax_f16_default_part(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_QMM_FP_NAX_F16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_FP_NAX_F16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos ||
-         device_name.find("RADV GFX1201") != std::string::npos;
+  (void)device_name;
+  return true;
 }
 // Dense 16x16x16 bf16 cooperative-matrix GEMM (matmul_coopmat16_nax_bf16.comp):
 // default on only on Apple G17C (M5 Max NAX fGeMM16x16x16).
 // MLX_OMARCHY_MATMUL_NAX_BF16=1/0 overrides for tests and bisection. Pure.
 inline bool matmul_bf16_nax_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_MATMUL_NAX_BF16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MATMUL_NAX_BF16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G17C") != std::string::npos;
@@ -2889,13 +3074,21 @@ inline bool matmul_bf16_nax_default_part(const std::string& device_name) {
 // 26.3.1, pin32 wave64 WMMA: 12/12 op-level q4/q8 g32/64/128 cells win
 // 1.58x-8.61x with float64 max_abs<=0.000097; receipts/2026-12-13-wFW-radv-
 // gfx1201-coopmat16-moe-f16.md).
-// MLX_OMARCHY_QMM_NAX_F16=1/0 overrides for tests and bisection. Pure.
+// Default on for every part whose dispatch caps admit the arm (Main
+// directive 2026-12-20: capability-gated, not name-listed — the advertised
+// f16 16x16x16 coopmat shape, subgroup_size==32 or a legal 32-lane pin at
+// the tile width, and the shared-memory floor are all still enforced at the
+// call site). Measured wins remain G17C and RADV GFX1201; newly admitted
+// capable parts ride the same shader and shape contract and can opt out
+// per part.
+// MLX_OMARCHY_QMM_NAX_F16=0 opts out; =1 is accepted for tests and bisection
+// (caps still apply). Pure.
 inline bool qmm_prefill_nax_f16_default_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_QMM_NAX_F16")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_F16")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G17C") != std::string::npos ||
-         device_name.find("RADV GFX1201") != std::string::npos;
+  (void)device_name;
+  return true;
 }
 // Row rule of the two-pass route: the dequantize pass costs one weight read and one bf16 write per call, which enough rows amortize.
 // G16S, milliseconds per call, single-kernel against two-pass (best of three runs of six calls):
@@ -2920,7 +3113,7 @@ inline bool qmm_bf16w_rows_ok(size_t rows, size_t n, size_t k) {
 // element is rounded to bf16 as in the two-pass route. Unset or 0: off (superseded on G16S by the K x N two-pass layout,
 // receipts/2026-12-04-m4-pro-g16s-qmm-bf16w-kn); any other non-empty value: opt-in at every row count the two-pass gate admits. Pure.
 inline bool qmm_fused_q4_use(const std::string&, size_t) {
-  if (const char* env = std::getenv("MLX_OMARCHY_QMM_FUSED_Q4")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_FUSED_Q4")) {
     if (env[0] != '\0') {
       return std::strcmp(env, "0") != 0;
     }
@@ -2957,7 +3150,7 @@ inline int qmm_pad_rows_for(bool enabled, size_t rows) {
   return 0;
 }
 inline bool qmm_pad_rows_enabled(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_QMM_PAD_ROWS")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_PAD_ROWS")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G16S") != std::string::npos;
@@ -2978,7 +3171,7 @@ inline int matmul_pad_rows_for(bool enabled, size_t rows) {
   return 32;
 }
 inline bool matmul_pad_rows_enabled(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_MATMUL_PAD_ROWS")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MATMUL_PAD_ROWS")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G16C") != std::string::npos ||
@@ -3015,7 +3208,7 @@ inline bool matmul_pad_rows_enabled(const std::string& device_name) {
 //   chain, the fused kernel against the route: one query head per key-value head 41.9 against 26.7, two 41.6 against 35.0) except eight (97.8 against 98.8, faster from
 //   256 keys), and the independent shape from 320 keys (one query head per key-value head: from 640). Pure.
 inline uint32_t sdpa_split_min_keys(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS")) {
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
   if (device_name.find("G13G") != std::string::npos) return 128;
@@ -3064,7 +3257,7 @@ inline bool sdpa_shuffle_p_default_part(
   if (device_name.find("llvmpipe") != std::string::npos || subgroup_size != 32u) {
     return false;
   }
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_SHUFFLE_P")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_SHUFFLE_P")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("BMG") != std::string::npos;
@@ -3081,7 +3274,7 @@ inline bool sdpa_shuffle_p_default_part(
 //   heads the width-256 value-phase limit is passed at 1408 keys and the plain pass 1 runs; it wins both shapes there too (16 query / 4 key-value heads, the fused
 //   kernel against the route: independent 170.2 against 136.8, chain 254.9 against 145.7). Pure.
 inline uint32_t sdpa_split_wide_min_keys(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_SPLIT_WIDE_MIN_KEYS")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_WIDE_MIN_KEYS")) {
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
   // G14C head width 256: with SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Fast,
@@ -3116,7 +3309,7 @@ inline bool sdpa_split_default(const std::string& device_name, uint32_t k_len, i
 //   anything measured; the cost does.
 inline uint32_t sdpa_split_rows_max_q(const std::string& device_name) {
   if (const char* env =
-          std::getenv("MLX_OMARCHY_SDPA_SPLIT_ROWS_MAX_Q")) {
+          omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_ROWS_MAX_Q")) {
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
   (void)device_name;
@@ -3135,7 +3328,7 @@ inline uint32_t sdpa_split_rows_max_q(const std::string& device_name) {
 //   128-key blocks against 88), so the limit is 1280 (receipts/2026-11-22-m3-pro-g15s-sdpa-split).
 // Qwen3-4B 4-bit decode, 477 prompt tokens and 128 generated, one tree, default against the variant: +4.6 percent on G14C (63.1 to 66.0 tokens per second), +2.8 percent at 1888 tokens. An unlisted part takes the newest-class ceiling. Pure.
 inline uint32_t sdpa_split_pv_max_keys(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_SPLIT_PV_MAX_KEYS")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_PV_MAX_KEYS")) {
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
   // G14C 17-block (136 workgroups at 8 KV heads) ceiling: 5-pair ABBA Qwen3-4B decode wins at ctx 2048 (+3.77%, 5/5, k_len 2057..2120) and drops at ctx 2176 (-5.89%, 0/5, 18 blocks); 17 * 128 = 2176 keys, bit-identical tokens.
@@ -3174,7 +3367,7 @@ inline bool sdpa_split_pv_default(const std::string& device_name, uint32_t k_len
 //   67.3 to 67.7 (8 key-value heads, 80 workgroups of 64-key blocks against 88), so the limit is 640 (receipts/2026-11-22-m3-pro-g15s-sdpa-split).
 // An unlisted part takes the newest-class ceiling. Pure.
 inline uint32_t sdpa_split_bk64_max_keys(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_SPLIT_BK64_MAX_KEYS")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_BK64_MAX_KEYS")) {
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
   // G14C 17-block (136 workgroups at 8 KV heads) ceiling: 5-pair ABBA Qwen3-4B decode wins at ctx 512 (+2.20%), 768 (+1.53%), and 1024 (+0.75%, 5/5) and drops at ctx 1088 (-4.67%, 0/5, 18 blocks); 17 * 64 = 1088 keys, bit-identical tokens.
@@ -3201,7 +3394,7 @@ inline bool sdpa_split_bk64_default(const std::string& device_name, uint32_t k_l
 // largest cache length, in keys, up to which the fused route is the default on a part. 0 keeps the two-dispatch pair.
 // Prototype: no part defaults to it until a measured window lands (M1MD-4).
 inline uint32_t sdpa_split_merge_max_keys(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_SPLIT_MERGE_MAX_KEYS")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_MERGE_MAX_KEYS")) {
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
   return 0;
@@ -3269,15 +3462,19 @@ inline uint32_t sdpa_split_p1kv_default(
 inline uint32_t sdpa_online_max_keys(
     const std::string& device_name,
     int head_dim = 128) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS")) {
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
   if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G13G") != std::string::npos) {
     return head_dim == 128 ? 2304u : 0u;
   }
+  // G18G (Apple M6): HD=128 (Qwen3-4B 4-bit) one-dispatch online-softmax
+  // beats split-K at every length measured from 1024 through 8192 keys;
+  // default cap 8448 covers 8K context plus 256-token generation headroom
+  // (receipts/2026-12-21-g18g-sdpa-online-long-context).
   if (device_name.find("G18G") != std::string::npos) {
-    if (head_dim == 128) return 2304u;
+    if (head_dim == 128) return 8448u;
     if (head_dim == 256) return 1024u;
     return 0u;
   }
@@ -3350,6 +3547,39 @@ inline uint32_t sdpa_online_max_keys(
     if (head_dim == 256) return 7959u;
     return 0u;
   }
+  // RADV GFX1201 (AMD Radeon RX 9070, Mesa 26.3.1): Qwen3-4B 4-bit
+  // model ABBA at ctx 2048 (16 legs, all greedy token-identical,
+  // digest 60b67d4bfa8b07e3, last-token logits bit-equal): online
+  // beats the split-K default +15.8% decode tok/s (49.54 vs 42.78
+  // medians). Kernel-level ABBA vs the part's own default route at
+  // each depth (4 pairs, 300 iters/leg): +41.6% med at ctx 512,
+  // +17.3% at 1024, +30.3% at 2048, +16.3% at 4096, +19.2% at 8192
+  // (min-deltas +13.8%/+10.8% still positive); ctx 16384 is the first
+  // crossover (min -15.6%) so the cap covers 8K context plus
+  // 256-token generation headroom.
+  // HD=256 (Qwen3.8-9B-mlx-4Bit outgate decode on the same part,
+  // Mesa 26.3.1; receipts/2026-12-21-rx9070-sdpa-online-hd256):
+  // with the rope fold forced off in both arms
+  // (MLX_OMARCHY_SDPA_ONLINE_ROPE=0), ONLINE_MAX_KEYS=0 vs 65536
+  // switches SdpaDecodeNativeOutgateBF16Hd256 vs
+  // SdpaDecodeOnlineOutgateSg32BF16Hd256 (dispatch-census verified).
+  // Online wins at every measured depth on real RADV: medians
+  // (native -> online ms/tok) 15.78 -> 14.33 at ctx 512 (12 legs),
+  // 15.46 -> 14.29 at 1024 (14), 15.64 -> 14.60 at 2048 (8),
+  // 15.95 -> 15.13 at 8192 (8) — all legs greedy token-identical
+  // (digests 79735d0c05b600fe / e5b8437117152c2e /
+  // ff9d5199fe03c001 / 3adfa88bb0500305). The cap sits at the last
+  // measured-positive boundary: ptok 8192 + 8 warmup + 128 decode =
+  // k_len 8328. (The earlier 648 cap was measured on the host's
+  // Apple iGPU through an unpinned Vulkan loader — see the receipt's
+  // correction note.)
+  // ctx 512 end-to-end is noise-level (-1.3% med) but never negative
+  // kernel-level; receipts/2026-12-20-rx9070-sdpa-online.
+  if (device_name.find("GFX1201") != std::string::npos) {
+    if (head_dim == 128) return 8448u;
+    if (head_dim == 256) return 8328u;
+    return 0u;
+  }
   return 0u;
 }
 
@@ -3370,7 +3600,9 @@ inline bool sdpa_online_default(
 // G13C (Apple M1 Max, 32 GPU cores): Qwen3-4B 4-bit decode 5-pair ABBA atop
 // #997 + #984 wins +1.42% (ctx 256, 5/5), +1.36% (ctx 512, 5/5, 104.68 tok/s),
 // +1.63% (ctx 1024, 4/5), and +1.71% (ctx 2048, 5/5) with bit-identical greedy
-// token IDs; capped at 2304 keys to match sdpa_online_max_keys().
+// token IDs; capped at 2304 keys to match sdpa_online_max_keys(). HD=256 with
+// the fused outgate epilogue (Qwen3.8-9B 4-bit, 4-arm ABBA on jw16) never
+// loses to Split-K through k_len ~6184; capped at 6144 keys.
 //
 // G14C (Apple M2 Max, 38 GPU cores): 5-pair ABBA (MLX_OMARCHY_DEFER_TOKENS=0,
 // bit-identical greedy token IDs):
@@ -3389,12 +3621,17 @@ inline uint32_t sdpa_online_rope_max_keys(
     int head_dim = 128,
     bool has_outgate = false) {
   if (const char* env =
-          std::getenv("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS")) {
+          omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS")) {
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
   if ((device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos)) {
     if (head_dim == 128) return 2304u;
-    if (head_dim == 256 && has_outgate) return 4096u;
+    // G13C/G13D head width 256 with fused outgate: 4-arm ABBA on Qwen3.8-9B-4Bit
+    // (jw16, Apple M1 Max, receipts/2026-12-21-g13c-sdpa-hd256-online-rope)
+    // shows the fused route never loses to Split-K through k_len ~6184
+    // (prompt 6144 + 40 decode): +2.1% at ~530 keys, +1.5% at ~2068,
+    // ~parity from ~4116 up. Cap at the deepest measured prompt depth.
+    if (head_dim == 256 && has_outgate) return 6144u;
     return 0u;
   }
   // G13G (13-inch M1) is excluded: the fused kernel's direct k_cache
@@ -3403,11 +3640,13 @@ inline uint32_t sdpa_online_rope_max_keys(
   // ~166 (issue omarchy-mlx#1365,
   // receipts/2026-12-01-g13g-sdpa-online-rope.md). An explicit
   // MLX_OMARCHY_SDPA_ONLINE_ROPE / _MAX_KEYS override still admits it.
+  // G18G (Apple M6): HD=128 capped at 8448 keys to match
+  // sdpa_online_max_keys().
   if (device_name.find("G18G") != std::string::npos) {
-    if (head_dim == 128) return 2304u;
+    if (head_dim == 128) return 8448u;
     if (head_dim == 256 && has_outgate) return 4096u;
   }
-  // G17C (Apple M5 Max): admitted at the G13C/G18G shape rule ahead of
+  // G17C (Apple M5 Max): admitted at the G13C shape rule ahead of
   // its ABBA for the w7C verification pass (G2 dispatch); sweep with
   // MLX_OMARCHY_SDPA_ONLINE_ROPE_MAX_KEYS.
   if (device_name.find("G17C") != std::string::npos) {
@@ -3523,7 +3762,7 @@ inline bool sdpa_split_qrope_default(
 // twin is selected only where the defect lives;
 // MLX_OMARCHY_SDPA_KV_COHERENT=0/1 overrides. Pure.
 inline bool sdpa_kv_coherent_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_KV_COHERENT")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_KV_COHERENT")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G13G") != std::string::npos;
@@ -3658,7 +3897,7 @@ inline bool sdpa_transpose_default(const std::string& device_name) {
 //   independent 94.8 to 103.2 against 132.9 to 138.9) and slower from 2305 (19 blocks, 38 workgroups; 156.8 to 160.1 against 132.8 to 139.0) (receipts/2026-11-22-m3-pro-g15s-sdpa-split).
 //   Every other part: no default (the width-128 variant's default is measured; the width-256 one is not).
 inline uint32_t sdpa_split_pv_wide_max_workgroups(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_SDPA_HD256_PV_LIMIT")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_HD256_PV_LIMIT")) {
     return static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
   }
   if (device_name.find("G13G") != std::string::npos) return 16u;
@@ -3770,11 +4009,14 @@ inline bool rope_norm_pair_decode_default_part(const std::string& device_name) {
 // full-width half-split RoPE for head_dim == 128 (FastRopeNormSg128BF16):
 // the same subgroupShuffleXor 128-element tree, 0-ULP bit-identical to
 // FastRopeNormBF16W128, at 8 rows per workgroup. Default on for the parts
-// whose paired ABBA lands positive; MLX_OMARCHY_ROPE_NORM_SG128=0/1
-// overrides on any part. Pure.
+// whose paired ABBA lands positive (G13C, G16S, and RADV GFX1201: RX 9070
+// Qwen3-4B prefill -30.0% kernel time 100.73->70.51 ms, +4.16% disjoint
+// prefill at ctx=449, +2.11% at ctx=1345, 0-ULP bit-exact);
+// MLX_OMARCHY_ROPE_NORM_SG128=0/1 overrides on any part. Pure.
 inline bool rope_norm_sg128_default_part(const std::string& device_name) {
   return device_name.find("G13C") != std::string::npos ||
-      device_name.find("G16S") != std::string::npos;
+      device_name.find("G16S") != std::string::npos ||
+      device_name.find("RADV GFX1201") != std::string::npos;
 }
 
 // The 128-wide subgroup norm at the fused rope+norm dispatch
@@ -3886,7 +4128,7 @@ inline bool greedy_prune_off_default_part(const std::string& device_name) {
 }
 
 inline bool greedy_prune_enabled(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_NO_GREEDY_PRUNE")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_NO_GREEDY_PRUNE")) {
     if (std::strcmp(env, "1") == 0) {
       return false;
     }
@@ -3944,7 +4186,7 @@ inline bool greedy_word_over_staged_part(const std::string& device_name) {
 }
 
 inline bool greedy_word_preferred(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GREEDY_WORD")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GREEDY_WORD")) {
     if (std::strcmp(env, "1") == 0) {
       return true;
     }
@@ -3977,7 +4219,7 @@ inline constexpr bool matmul_f32_coopmat_admitted(uint32_t m, uint32_t n) {
 // MLX_OMARCHY_MATMUL_BF16_FMA_OVER_COOPMAT=0/1 overrides on any part. Pure.
 inline bool matmul_bf16_fma_over_coopmat_part(const std::string& device_name) {
   if (const char* env =
-          std::getenv("MLX_OMARCHY_MATMUL_BF16_FMA_OVER_COOPMAT")) {
+          omarchy::env_str("MLX_OMARCHY_MATMUL_BF16_FMA_OVER_COOPMAT")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G16G") != std::string::npos;
@@ -4024,6 +4266,83 @@ inline int rope_half_split_setting(const char* value) {
 // everywhere for re-evaluation. Pure.
 inline bool inkling_mg_predown_fast_part(const std::string& device_name) {
   return device_name.find("G13G") != std::string::npos;
+}
+
+// One-dispatch decode SDPA gate inputs (omarchy-mlx#985): the values
+// ScaledDotProductAttention::eval_gpu checks ahead of the onedisp dispatch,
+// lifted so the refusal reason is one pure function the route and its tests
+// share. The gate fires only when env_on holds (MLX_OMARCHY_SDPA_ONEDISP is
+// an opt-in route); the other fields mirror the call-site clauses in order.
+struct SdpaOnedispGate {
+  bool env_on;
+  bool device_ready;
+  bool decode_env_allows;
+  bool dtypes_bf16;
+  size_t inputs;
+  bool has_sinks;
+  bool output_logsumexp;
+  int batch;
+  int q_len;
+  int heads;
+  int kv_heads;
+  int head_dim;
+  int v_dim;
+  int64_t k_len;
+  bool qkv_nonneg_strides;
+  bool last_strides_unit;
+  bool kv_strides_aligned;
+};
+
+// The first clause of the onedisp gate that declines, or nullptr when the
+// call may dispatch. Short-circuit order matches the eval_gpu gate so the
+// named reason is the condition that actually vetoed the route.
+inline const char* sdpa_onedisp_refusal(const SdpaOnedispGate& g) {
+  if (!g.env_on) {
+    return "env";
+  }
+  if (!g.device_ready) {
+    return "device";
+  }
+  if (!g.decode_env_allows) {
+    return "decode_env";
+  }
+  if (!g.dtypes_bf16) {
+    return "dtype";
+  }
+  if (g.inputs != 3u) {
+    return "inputs";
+  }
+  if (g.has_sinks) {
+    return "sinks";
+  }
+  if (g.output_logsumexp) {
+    return "logsumexp";
+  }
+  if (g.batch != 1) {
+    return "batch";
+  }
+  if (g.q_len != 1) {
+    return "q_len";
+  }
+  if (g.heads != 32 || g.kv_heads != 8) {
+    return "heads";
+  }
+  if (g.head_dim != 128 || g.v_dim != g.head_dim) {
+    return "head_dim";
+  }
+  if (g.k_len < 512 || g.k_len > 640) {
+    return "k_len";
+  }
+  if (!g.qkv_nonneg_strides) {
+    return "strides";
+  }
+  if (!g.last_strides_unit) {
+    return "stride3";
+  }
+  if (!g.kv_strides_aligned) {
+    return "kv_strides4";
+  }
+  return nullptr;
 }
 
 // Whether the R2 (2-rows/lane) vec4 pre-down twin takes the default on a

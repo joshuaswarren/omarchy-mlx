@@ -80,7 +80,15 @@ fetch_patch_assets() {
     curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/patches/$p" -o "$PREFIX/patches/$p" ||
       rm -f "$PREFIX/patches/$p"
   done
-  for s in $(grep -oE 'scripts/[a-z0-9_-]+\.py' "$PREFIX/apply-mlx-lm-patches.sh" | sort -u); do
+  # Every helper the apply script calls, .py and .sh alike: it runs from
+  # $PREFIX, so a helper left out of the prefix is a step that fails with
+  # "No such file or directory" (the vendored-model installer is a .sh).
+  # The list comes from the "$ROOT/scripts/..." invocations, not from every
+  # path the file names: a path in a comment or an error message is not a
+  # call, and fetching one of those fails the install on a tag that does not
+  # ship it.
+  for s in $(grep -oE '\$ROOT/scripts/[a-z0-9_.-]+' "$PREFIX/apply-mlx-lm-patches.sh" \
+               | sed 's|^\$ROOT/||' | sort -u); do
     curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/$s" -o "$PREFIX/$s"
   done
 }
@@ -1157,7 +1165,7 @@ curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/serve/mlx_omarchy_p
   -o "$PREFIX/mlx_omarchy_paths.py"
 SERVE_PKG="$PREFIX/mlx_omarchy_serve"
 mkdir -p "$SERVE_PKG"
-for serve_file in __init__.py catalog.py budget.py perf_placement.py w8a8_prefill.py export_fit_table.py __main__.py _mlxlm_server.py catalog.json; do
+for serve_file in __init__.py catalog.py budget.py warm_cache.py perf_placement.py w8a8_prefill.py export_fit_table.py __main__.py _mlxlm_server.py catalog.json; do
   if in_tag_tree "serve/mlx_omarchy_serve/$serve_file"; then
     curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/serve/mlx_omarchy_serve/$serve_file" \
       -o "$SERVE_PKG/$serve_file"

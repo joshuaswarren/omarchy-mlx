@@ -1,8 +1,10 @@
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index c284f92..912e0d6 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -1374,6 +1374,49 @@
-   int Hv = v.shape(2);
-   int Dv = v.shape(3);
+@@ -1289,6 +1289,51 @@ std::vector<array> gated_delta_update(
+   // 0: final state only; c: states after c and T steps; T: every step.
+   int state_step = intermediate_states ? T : state_at.value_or(0);
  
 +  // B > 1 prefill runs the batch row by row through the B = 1 route: every
 +  // fused prefill kernel (coopmat chunk walk, single-pass recurrence, masked
@@ -14,8 +16,8 @@
 +  // dtypes the fused route accepts (bf16, Hk == Hv, Dk == Dv == 128, the
 +  // primitive's fused_ready) are split: any other input keeps the single
 +  // batched composed fallback instead of one synchronized fallback per row.
-+  if (B > 1 && T > 1 && out_dtype == bfloat16 && Hk == Hv && Dk == 128 &&
-+      Dv == 128 &&
++  if (B > 1 && T > 1 && state_step == 0 && out_dtype == bfloat16 &&
++      Hk == Hv && Dk == 128 && Dv == 128 &&
 +      !GatedDeltaUpdate::use_fallback(Hk, Dk, Hv, Dv, mask_.has_value(), s)) {
 +    auto row = [&](const array& a, int b) {
 +      Shape start(a.ndim(), 0), stop = a.shape();
@@ -40,6 +42,8 @@
 +          row(beta_, b),
 +          h0_b,
 +          mask_b,
++          /*state_at=*/std::nullopt,
++          /*intermediate_states=*/false,
 +          s);
 +      outs.push_back(r[0]);
 +      states.push_back(r[1]);

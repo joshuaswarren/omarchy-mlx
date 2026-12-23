@@ -219,6 +219,8 @@ class QSAIndexer(nn.Module):
         S = raw_k.shape[1]
         r = self.compress_ratio
         # The values of the new rows are written below.
+        # Block summaries share this buffer. They require unquantized rows.
+        cache._omarchy_indexer = True
         keys = cache.update_and_fetch(raw_k[:, None], raw_k[:, None])[0][:, 0]
         n = keys.shape[1]
         # Each new row gets the mean of the r rows that end at it. Rows before row 0
@@ -410,9 +412,7 @@ class Attention(nn.Module):
                 mask = _key_mask(*selection, kv_len)
             elif kv_cache is not None:
                 # Nothing reads the indexer cache: keep its graph from growing.
-                kv_cache.keys = mx.depends(
-                    kv_cache.keys, (idx_cache.keys, idx_cache.values)
-                )
+                q = mx.depends(q, (idx_cache.keys, idx_cache.values))
             out = scaled_dot_product_attention(
                 q, k, v, cache=kv_cache, scale=self.scale, mask=mask
             )

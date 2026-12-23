@@ -1,14 +1,85 @@
+diff --git a/mlx/allocator.h b/mlx/allocator.h
+index 56fbe0f..dcec958 100644
+--- a/mlx/allocator.h
++++ b/mlx/allocator.h
+@@ -99,7 +99,8 @@ class Data {
+   Data(Data&& other) noexcept
+       : buffer_(std::exchange(other.buffer_, Buffer(nullptr))),
+         deleter_(std::exchange(other.deleter_, nullptr)),
+-        owned_(std::exchange(other.owned_, false)) {}
++        owned_(std::exchange(other.owned_, false)),
++        donatable(other.donatable) {}
+   ~Data() {
+     if (owned_) {
+       allocator().free(buffer_);
+@@ -117,6 +118,11 @@ class Data {
+     return owned_;
+   }
+ 
++  // Omarchy backends pin a cached backing buffer by clearing this flag:
++  // is_donatable() then keeps the array out of in-place reuse even when
++  // every refcount says it is free to take.
++  bool donatable{true};
++
+  private:
+   Buffer buffer_;
+   Deleter deleter_;
+diff --git a/mlx/array.h b/mlx/array.h
+index ddc0352..2ce6d8a 100644
+--- a/mlx/array.h
++++ b/mlx/array.h
+@@ -284,7 +284,8 @@ class MLX_API array {
+   /** True indicates the arrays buffer is safe to reuse */
+   bool is_donatable() const {
+     return array_desc_.use_count() == 1 &&
+-        (array_desc_->data.use_count() == 1) && array_desc_->data->is_owned();
++        (array_desc_->data.use_count() == 1) && array_desc_->data->is_owned() &&
++        array_desc_->data->donatable;
+   }
+ 
+   /** The array's siblings. */
+diff --git a/mlx/io/load.cpp b/mlx/io/load.cpp
+index d141f77..2c64c74 100644
+--- a/mlx/io/load.cpp
++++ b/mlx/io/load.cpp
+@@ -17,6 +17,8 @@
+ #endif // _WIN32
+ 
+ #include "mlx/backend/cuda/cuda.h"
++#include "mlx/backend/cpu/device_info.h"
++#include "mlx/backend/gpu/device_info.h"
+ #include "mlx/io.h"
+ #include "mlx/io/load.h"
+ #include "mlx/ops.h"
+@@ -329,7 +331,14 @@ array load(std::shared_ptr<io::Reader> in_stream, StreamOrDevice s) {
+     throw std::runtime_error("[load] Failed to open " + in_stream->label());
+   }
+ 
+-  auto stream = cu::is_available() ? to_stream(s) : to_stream(s, Device::cpu);
++  // Stay on the default-device stream whenever any GPU backend exists: the
++  // omarchy backend does not bridge a CPU-stream load into GPU compute, so
++  // the load must land on the device that will consume the tensors. A CPU
++  // stream applies only when a CPU backend exists and no GPU backend does.
++  auto stream = cu::is_available() || gpu::is_available() ||
++          !cpu::is_available()
++      ? to_stream(s)
++      : to_stream(s, Device::cpu);
+ 
+   ////////////////////////////////////////////////////////
+   // Read header and prepare array details
 diff --git a/mlx/io/safetensors.cpp b/mlx/io/safetensors.cpp
+index 8b0fbe1..6cd688d 100644
 --- a/mlx/io/safetensors.cpp
 +++ b/mlx/io/safetensors.cpp
-@@ -1,11 +1,17 @@
+@@ -1,5 +1,7 @@
  // Copyright © 2023 Apple Inc.
  
 +#include <cstdlib>
 +#include <filesystem>
  #include <json.hpp>
+ #include <algorithm>
  #include <memory>
- #include <sstream>
+@@ -7,6 +9,10 @@
  #include <stack>
  
  #include "mlx/backend/cuda/cuda.h"
@@ -19,7 +90,8 @@ diff --git a/mlx/io/safetensors.cpp b/mlx/io/safetensors.cpp
  #include "mlx/io.h"
  #include "mlx/io/load.h"
  #include "mlx/ops.h"
-@@ -110,9 +114,46 @@
+@@ -108,10 +114,47 @@ Dtype dtype_from_safetensor_str(std::string_view str) {
+   }
  }
  
 +#ifdef MLX_OMARCHY_BACKEND
@@ -68,7 +140,7 @@ diff --git a/mlx/io/safetensors.cpp b/mlx/io/safetensors.cpp
    ////////////////////////////////////////////////////////
    // Open and check file
    if (!in_stream->good() || !in_stream->is_open()) {
-@@ -119,7 +121,14 @@
+@@ -120,7 +163,14 @@ SafetensorsLoad load_safetensors(
      throw std::runtime_error(msg.str());
    }
  
@@ -84,7 +156,7 @@ diff --git a/mlx/io/safetensors.cpp b/mlx/io/safetensors.cpp
  
    uint64_t jsonHeaderLength = 0;
    // This is the same limit as in the original Rust Safetensors code.
-@@ -207,14 +233,26 @@
+@@ -208,14 +258,26 @@ SafetensorsLoad load_safetensors(
               shape,
               type,
               std::make_shared<Load>(
@@ -113,38 +185,11 @@ diff --git a/mlx/io/safetensors.cpp b/mlx/io/safetensors.cpp
  }
  
  void save_safetensors(
-diff --git a/mlx/io/load.cpp b/mlx/io/load.cpp
---- a/mlx/io/load.cpp
-+++ b/mlx/io/load.cpp
-@@ -11,6 +11,8 @@
- #endif // _WIN32
- 
- #include "mlx/backend/cuda/cuda.h"
-+#include "mlx/backend/cpu/device_info.h"
-+#include "mlx/backend/gpu/device_info.h"
- #include "mlx/io.h"
- #include "mlx/io/load.h"
- #include "mlx/ops.h"
-@@ -233,7 +235,14 @@
-     throw std::runtime_error("[load] Failed to open " + in_stream->label());
-   }
- 
--  auto stream = cu::is_available() ? to_stream(s) : to_stream(s, Device::cpu);
-+  // Stay on the default-device stream whenever any GPU backend exists: the
-+  // omarchy backend does not bridge a CPU-stream load into GPU compute, so
-+  // the load must land on the device that will consume the tensors. A CPU
-+  // stream applies only when a CPU backend exists and no GPU backend does.
-+  auto stream = cu::is_available() || gpu::is_available() ||
-+          !cpu::is_available()
-+      ? to_stream(s)
-+      : to_stream(s, Device::cpu);
- 
-   ////////////////////////////////////////////////////////
-   // Read header and prepare array details
 diff --git a/mlx/primitives.h b/mlx/primitives.h
+index 1c93ec3..19a352d 100644
 --- a/mlx/primitives.h
 +++ b/mlx/primitives.h
-@@ -1296,11 +1296,13 @@
+@@ -1330,11 +1330,13 @@ class Load : public UnaryPrimitive {
        Stream stream,
        std::shared_ptr<io::Reader> reader,
        size_t offset,
@@ -160,7 +205,7 @@ diff --git a/mlx/primitives.h b/mlx/primitives.h
  
    void eval_cpu(const std::vector<array>& inputs, array& out) override;
    void eval_gpu(const std::vector<array>& inputs, array& out) override;
-@@ -1311,6 +1313,7 @@
+@@ -1345,6 +1347,7 @@ class Load : public UnaryPrimitive {
    std::shared_ptr<io::Reader> reader_;
    size_t offset_;
    bool swap_endianness_;
@@ -168,36 +213,23 @@ diff --git a/mlx/primitives.h b/mlx/primitives.h
  };
  
  class Log : public UnaryPrimitive {
-diff --git a/mlx/array.h b/mlx/array.h
---- a/mlx/array.h
-+++ b/mlx/array.h
-@@ -241,12 +241,13 @@
-   struct Data {
-     allocator::Buffer buffer;
-     Deleter d;
-+    bool donatable{true};
-     Data(allocator::Buffer buffer, Deleter d = allocator::free)
-         : buffer(buffer), d(d) {}
-     // Not copyable
-     Data(const Data& d) = delete;
-     Data& operator=(const Data& d) = delete;
--    Data(Data&& o) : buffer(o.buffer), d(o.d) {
-+    Data(Data&& o) : buffer(o.buffer), d(o.d), donatable(o.donatable) {
-       o.buffer = allocator::Buffer(nullptr);
-       o.d = [](allocator::Buffer) {};
-     }
-@@ -302,7 +303,8 @@
- 
-   /** True indicates the arrays buffer is safe to reuse */
-   bool is_donatable() const {
--    return array_desc_.use_count() == 1 && (array_desc_->data.use_count() == 1);
-+    return array_desc_.use_count() == 1 && array_desc_->data.use_count() == 1 &&
-+        array_desc_->data->donatable;
-   }
- 
-   /** The array's siblings. */
---- a/python/src/convert.cpp	2026-09-30 08:29:59.000000000 -0500
-+++ python/src/convert.cpp	2026-11-25 20:50:53.564552858 -0600
+diff --git a/python/src/array.cpp b/python/src/array.cpp
+index d04fe0a..6d17adb 100644
+--- a/python/src/array.cpp
++++ b/python/src/array.cpp
+@@ -547,7 +547,7 @@ void init_array(nb::module_& m) {
+              nb::object,
+              std::optional<std::tuple<int, int>> dl_device,
+              std::optional<bool> copy) {
+-            return mlx_to_dlpack(a, copy.value_or(false), dl_device);
++            return mlx_to_dlpack(a, copy, dl_device);
+           },
+           nb::kw_only(),
+           "stream"_a = nb::none(),
+diff --git a/python/src/convert.cpp b/python/src/convert.cpp
+index 080be40..c37eda8 100644
+--- a/python/src/convert.cpp
++++ b/python/src/convert.cpp
 @@ -18,6 +18,10 @@
  #include "mlx/dtype_utils.h"
  #include "mlx/ops.h"
@@ -209,7 +241,7 @@ diff --git a/mlx/array.h b/mlx/array.h
  
  // Defined in ops.cpp.
  namespace mlx::core {
-@@ -354,6 +358,29 @@
+@@ -362,6 +366,29 @@ nb::ndarray<NDParams...> mlx_to_nd_array(
      nb::gil_scoped_release nogil;
      arr.eval();
    }
@@ -239,7 +271,7 @@ diff --git a/mlx/array.h b/mlx/array.h
    data = device_type == nb::device::cpu::value ? arr.buffer().raw_ptr()
                                                 : arr.buffer().ptr();
    byte_offset = arr.offset();
-@@ -382,11 +409,32 @@
+@@ -390,9 +417,30 @@ nb::ndarray<nb::numpy> mlx_to_np_array(const mx::array& a) {
  
  nb::ndarray<> mlx_to_dlpack(
      const mx::array& a,
@@ -265,18 +297,18 @@ diff --git a/mlx/array.h b/mlx/array.h
 +        "no-copy DLPack export of shadow-backed buffers is unsupported");
 +  }
 +  if (shadow || (copy_state.has_value() && *copy_state)) {
-     return mlx_to_nd_array<>(mx::astype(a, a.dtype(), true), dl_device);
-   }
-+#endif
-+  if (copy_state.has_value() && *copy_state) {
 +    return mlx_to_nd_array<>(mx::astype(a, a.dtype(), true), dl_device);
 +  }
++#endif
++  if (copy_state.has_value() && *copy_state) {
+     return mlx_to_nd_array<>(mx::astype(a, a.dtype(), true), dl_device);
+   }
    return mlx_to_nd_array<>(a, dl_device);
- }
- 
---- a/python/src/convert.h	2026-09-30 08:29:59.000000000 -0500
-+++ b/python/src/convert.h	2026-11-25 13:45:20.115865167 -0600
-@@ -52,7 +52,7 @@
+diff --git a/python/src/convert.h b/python/src/convert.h
+index 7c767a5..e0fb782 100644
+--- a/python/src/convert.h
++++ b/python/src/convert.h
+@@ -52,7 +52,7 @@ mx::array nd_array_to_mlx(
  nb::ndarray<nb::numpy> mlx_to_np_array(const mx::array& a);
  nb::ndarray<> mlx_to_dlpack(
      const mx::array& a,
@@ -285,14 +317,3 @@ diff --git a/mlx/array.h b/mlx/array.h
      std::optional<std::tuple<int, int>> dl_device);
  
  nb::object to_scalar(mx::array& a);
---- a/python/src/array.cpp	2026-09-30 08:29:59.000000000 -0500
-+++ b/python/src/array.cpp	2026-11-25 13:45:20.115865167 -0600
-@@ -530,7 +530,7 @@
-              nb::object,
-              std::optional<std::tuple<int, int>> dl_device,
-              std::optional<bool> copy) {
--            return mlx_to_dlpack(a, copy.value_or(false), dl_device);
-+            return mlx_to_dlpack(a, copy, dl_device);
-           },
-           nb::kw_only(),
-           "stream"_a = nb::none(),

@@ -1,0 +1,14 @@
+BinaryVecBF16 op 1 n 12582912 gx 12288 bufB (25165824, 25165824, 25165824, 25165824) calls 58 mean_us 248.6 tot_ms 14.4
+FastNormGatedBF16 op 1 n 2064384 gx 16128 bufB (4194304, 4096, 4194304, 4194304) calls 45 mean_us 222.0 tot_ms 10.0
+ElementwiseBF16 op 32 n 32256 gx 126 bufB (65536, 4096, 65536, 65536) calls 23 mean_us 329.0 tot_ms 7.6
+ElementwiseBF16 op 32 n 32768 gx 128 bufB (65536, 4096, 65536, 65536) calls 24 mean_us 314.7 tot_ms 7.6
+FastNormGatedOnlyBF16 op 0 n 4128768 gx 32256 bufB (8388608, 4096, 8388608, 8388608) calls 17 mean_us 415.9 tot_ms 7.1
+FastNormGatedBF16 op 1 n 2097152 gx 16384 bufB (4194304, 4096, 4194304, 4194304) calls 39 mean_us 175.5 tot_ms 6.8
+FastNormGatedOnlyBF16 op 0 n 4194304 gx 32768 bufB (8388608, 4096, 8388608, 8388608) calls 13 mean_us 422.1 tot_ms 5.5
+BinaryVecBF16 op 0 n 32256 gx 32 bufB (65536, 4096, 65536, 65536) calls 23 mean_us 222.2 tot_ms 5.1
+BinaryVecBF16 op 0 n 480 gx 1 bufB (4096, 4096, 4096, 4096) calls 24 mean_us 179.0 tot_ms 4.3
+BinaryVecBF16 op 0 n 4194304 gx 4096 bufB (8388608, 8388608, 8388608, 8388608) calls 44 mean_us 93.6 tot_ms 4.1
+ElementwiseBF16 op 32 n 480 gx 2 bufB (4096, 4096, 4096, 4096) calls 24 mean_us 116.2 tot_ms 2.8
+BinaryVecBF16 op 0 n 32768 gx 32 bufB (65536, 4096, 65536, 65536) calls 23 mean_us 115.6 tot_ms 2.7
+FastNormGatedBF16 op 1 n 30720 gx 240 bufB (61440, 4096, 61440, 61440) calls 48 mean_us 45.4 tot_ms 2.2
+BinaryVecBF16 op 1 n 8388608 gx 8192 bufB (16777216, 16777216, 16777216, 16777216) calls 12 mean_us 157.2 tot_ms 1.9

@@ -1,11 +1,17 @@
+diff --git a/mlx/device.cpp b/mlx/device.cpp
+index f0c868f..9d267c8 100644
 --- a/mlx/device.cpp
 +++ b/mlx/device.cpp
-@@ -6,2 +6,4 @@
+@@ -4,12 +4,29 @@
+ 
+ #include "mlx/backend/cpu/device_info.h"
  #include "mlx/backend/gpu/device_info.h"
 +#include "mlx/backend/omarchy/device_selection.h"
 +#include "mlx/backend/omarchy/omarchy.h"
  #include "mlx/device.h"
-@@ -11,3 +13,18 @@
+ 
+ namespace mlx::core {
+ 
  Device& mutable_default_device() {
 -  static Device default_device{gpu::is_available() ? Device::gpu : Device::cpu};
 +  static Device default_device{[] {
@@ -25,3 +31,5 @@
 +        : Device::cpu;
 +  }()};
    return default_device;
+ }
+ 

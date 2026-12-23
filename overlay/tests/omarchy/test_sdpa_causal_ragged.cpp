@@ -191,7 +191,7 @@ void run_ragged_case(
       q_in,
       k_in,
       v_in,
-      static_cast<float>(scale),
+      static_cast<float>(scale), -1,
       std::string("causal"),
       std::nullopt,
       std::nullopt,
@@ -352,7 +352,7 @@ TEST_CASE("sdpa bf16 decode rows are per-row bit-identical to single-query over 
 
     // Candidate: causal q_len-row attention (the rows route).
     array out = fast::scaled_dot_product_attention(
-        q, k, v, scale, std::string("causal"), std::nullopt, std::nullopt,
+        q, k, v, scale, -1, std::string("causal"), std::nullopt, std::nullopt,
         false, stream);
     out.eval();
     omarchy::get_command_encoder(stream).synchronize();
@@ -371,7 +371,7 @@ TEST_CASE("sdpa bf16 decode rows are per-row bit-identical to single-query over 
       v_m.eval();
       omarchy::get_command_encoder(stream).synchronize();
       array ref = fast::scaled_dot_product_attention(
-          q_m, k_m, v_m, scale, "", std::nullopt, std::nullopt,
+          q_m, k_m, v_m, scale, -1, "", std::nullopt, std::nullopt,
           false, stream);
       ref.eval();
       omarchy::get_command_encoder(stream).synchronize();
@@ -417,21 +417,21 @@ TEST_CASE("sdpa bf16 decode rows kill switch restores the composed route") {
 
   setenv("MLX_OMARCHY_SDPA_DECODE_ROWS", "0", 1);
   array composed_a = fast::scaled_dot_product_attention(
-      q, k, v, scale, std::string("causal"), std::nullopt, std::nullopt,
+      q, k, v, scale, -1, std::string("causal"), std::nullopt, std::nullopt,
       false, stream);
   composed_a.eval();
   omarchy::get_command_encoder(stream).synchronize();
 
   setenv("MLX_OMARCHY_SDPA_DECODE_ROWS", "1", 1);
   array rows = fast::scaled_dot_product_attention(
-      q, k, v, scale, std::string("causal"), std::nullopt, std::nullopt,
+      q, k, v, scale, -1, std::string("causal"), std::nullopt, std::nullopt,
       false, stream);
   rows.eval();
   omarchy::get_command_encoder(stream).synchronize();
 
   setenv("MLX_OMARCHY_SDPA_DECODE_ROWS", "0", 1);
   array composed_b = fast::scaled_dot_product_attention(
-      q, k, v, scale, std::string("causal"), std::nullopt, std::nullopt,
+      q, k, v, scale, -1, std::string("causal"), std::nullopt, std::nullopt,
       false, stream);
   composed_b.eval();
   omarchy::get_command_encoder(stream).synchronize();
@@ -493,12 +493,12 @@ void run_out_layout_case(
 
   // bf16 inputs widen exactly; two runs must agree bit for bit.
   array out = fast::scaled_dot_product_attention(
-      q, k, v, scale, std::string("causal"), std::nullopt, std::nullopt,
+      q, k, v, scale, -1, std::string("causal"), std::nullopt, std::nullopt,
       false, stream);
   out.eval();
   omarchy::get_command_encoder(stream).synchronize();
   array out2 = fast::scaled_dot_product_attention(
-      q, k, v, scale, std::string("causal"), std::nullopt, std::nullopt,
+      q, k, v, scale, -1, std::string("causal"), std::nullopt, std::nullopt,
       false, stream);
   out2.eval();
   omarchy::get_command_encoder(stream).synchronize();

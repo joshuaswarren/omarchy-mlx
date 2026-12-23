@@ -1,6 +1,8 @@
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index b11b11b..caf0541 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -666,6 +666,230 @@
+@@ -666,6 +666,230 @@ array exl3_decode(
    return fallback({trellis, suh, svh})[0];
  }
  
@@ -231,9 +233,11 @@
  std::vector<array> RMSNorm::vjp(
      const std::vector<array>& primals,
      const std::vector<array>& cotangents,
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 0fb7a66..f22ff8d 100644
 --- a/mlx/fast.h
 +++ b/mlx/fast.h
-@@ -55,6 +55,36 @@
+@@ -55,6 +55,36 @@ MLX_API void exl3_reconstruct_stages(
      std::uint32_t* dec16_out,
      float* mid_out);
  
@@ -268,14 +272,17 @@
 +    StreamOrDevice s = {});
 +
  
+ /** Fused layer normalization. */
  MLX_API array layer_norm(
-     const array& x,
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 6677d76..b17227f 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -242,6 +242,60 @@
+@@ -241,6 +241,60 @@ void init_fast(nb::module_& parent_module) {
+             array: The decoded weight matrix.
        )pbdoc");
  
-   m.def(
++  m.def(
 +      "exl3_moe",
 +      &mx::fast::exl3_moe,
 +      "x"_a,
@@ -329,7 +336,6 @@
 +            array: ``[rows, hidden]`` mixed expert outputs.
 +      )pbdoc");
 +
-+  m.def(
+   m.def(
        "layer_norm",
        &mx::fast::layer_norm,
-       "x"_a,

@@ -1,418 +1,35 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -395,4 +395,133 @@
-     Dtype dtype,
-     StreamOrDevice s = {});
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 59fb861..2c5bdf6 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -217,6 +217,22 @@ NO_GPU_MULTI(CustomKernel)
+ NO_GPU_MULTI(BonsaiQ1AffineQmv)
+ NO_GPU_MULTI(BonsaiQmvWide)
+ NO_GPU_MULTI(BonsaiQ1Dequantize)
++NO_GPU_USE_FALLBACK(DepthAttention)
++NO_GPU_USE_FALLBACK(InklingShortConv)
++NO_GPU_USE_FALLBACK(InklingMessageGatePre)
++NO_GPU_USE_FALLBACK(InklingMessageGatePost)
++NO_GPU_USE_FALLBACK(InklingL2Clip)
++NO_GPU_USE_FALLBACK(InklingGatedMul)
++NO_GPU_USE_FALLBACK(InklingSwigluInterleaved)
++NO_GPU_USE_FALLBACK(InklingMoeRouter)
++NO_GPU_USE_FALLBACK(InklingMoeCombine)
++NO_GPU_USE_FALLBACK(InklingRelMask)
++NO_GPU_USE_FALLBACK(InklingDynShortConv)
++NO_GPU_USE_FALLBACK(InklingRmsNormCast)
++NO_GPU_USE_FALLBACK(InklingMessageGatePostNorm)
++NO_GPU_USE_FALLBACK(InklingQkvrNorm)
++NO_GPU_USE_FALLBACK(InklingPostAttnConvNorm)
++NO_GPU_USE_FALLBACK(InklingPostMlpConvRes)
+ } // namespace fast
  
-+// Fused Inkling-2 decode glue primitives (Track A).
-+MLX_API array depth_attention(
-+    const array& blocks,
-+    const array& partial,
-+    const array& queries,
-+    float scale,
-+    StreamOrDevice s = {});
-+
-+MLX_API std::vector<array> inkling_short_conv(
-+    const array& state,
-+    const array& x,
-+    const array& weight,
-+    float inv_scale,
-+    StreamOrDevice s = {});
-+
-+MLX_API array inkling_message_gate_pre(
-+    const array& h,
-+    const array& msg,
-+    float eps,
-+    StreamOrDevice s = {});
-+
-+MLX_API array inkling_message_gate_post(
-+    const array& states,
-+    const array& w_forget,
-+    const array& w_msg,
-+    const array& h,
-+    const array& msg,
-+    StreamOrDevice s = {});
-+
-+MLX_API array inkling_l2_clip(
-+    const array& x,
-+    const std::optional<array>& scale,
-+    float threshold,
-+    float tau = 1.0f,
-+    StreamOrDevice s = {});
-+
-+MLX_API array inkling_gated_mul(
-+    const array& x,
-+    const array& gate,
-+    StreamOrDevice s = {});
-+
-+MLX_API array inkling_swiglu_interleaved(
-+    const array& gate_up,
-+    float gate_cap,
-+    float up_cap,
-+    StreamOrDevice s = {});
-+
-+MLX_API std::vector<array> inkling_moe_router(
-+    const array& x,
-+    const array& weight,
-+    const array& bias,
-+    int top_k,
-+    float route_scale,
-+    float eps,
-+    StreamOrDevice s = {});
-+
-+MLX_API array inkling_moe_combine(
-+    const array& experts,
-+    const array& weights,
-+    StreamOrDevice s = {});
-+
-+MLX_API array inkling_rel_mask(
-+    const array& pos_bias,
-+    int query_pos,
-+    int key_end,
-+    int rot_idx,
-+    int num_keys,
-+    int sliding_window,
-+    bool is_rotating,
-+    StreamOrDevice s = {});
-+
-+MLX_API std::vector<array> inkling_dyn_short_conv(
-+    const array& state,
-+    const array& x,
-+    const array& dyn_w,
-+    const array& static_w,
-+    int num_heads,
-+    float inv_scale,
-+    StreamOrDevice s = {});
-+
-+MLX_API array inkling_rms_norm_cast(
-+    const array& x,
-+    const std::optional<array>& weight,
-+    float eps,
-+    StreamOrDevice s = {});
-+
-+MLX_API array inkling_message_gate_post_norm(
-+    const array& states,
-+    const array& w_forget,
-+    const array& w_msg,
-+    const array& h,
-+    const array& msg,
-+    const array& ln_w,
-+    float eps,
-+    StreamOrDevice s = {});
-+
-+MLX_API std::vector<array> inkling_qkvr_norm(
-+    const array& q,
-+    const array& q_scale,
-+    const array& k,
-+    const array& v,
-+    const array& r,
-+    const array& r_scale,
-+    float qk_threshold,
-+    float rel_threshold,
-+    float tau,
-+    float eps,
-+    bool transpose_qkv = false,
-+    StreamOrDevice s = {});
-+
-+MLX_API std::vector<array> inkling_post_attn_conv_norm(
-+    const array& state,
-+    const array& x,
-+    const array& weight,
-+    const array& block_res,
-+    float inv_scale,
-+    float eps,
-+    bool add_res,
-+    StreamOrDevice s = {});
-+
-+MLX_API std::vector<array> inkling_post_mlp_conv_res(
-+    const array& state,
-+    const array& x,
-+    const array& weight,
-+    const array& residual,
-+    float inv_scale,
-+    float eps,
-+    StreamOrDevice s = {});
-+
- } // namespace mlx::core::fast
---- a/mlx/fast_primitives.h
-+++ b/mlx/fast_primitives.h
-@@ -1070,4 +1070,273 @@
-   Dtype dtype_;
- };
- 
-+class DepthAttention : public Custom {
-+ public:
-+  DepthAttention(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float scale)
-+      : Custom(stream, std::move(fallback)), scale_(scale) {}
-+  static bool use_fallback(Stream s);
-+  float scale() const { return scale_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(DepthAttention);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_pair(nullptr, scale_); }
-+ private:
-+  float scale_;
-+};
-+
-+class InklingShortConv : public Custom {
-+ public:
-+  InklingShortConv(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float inv_scale)
-+      : Custom(stream, std::move(fallback)), inv_scale_(inv_scale) {}
-+  static bool use_fallback(Stream s);
-+  float inv_scale() const { return inv_scale_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingShortConv);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_pair(nullptr, inv_scale_); }
-+ private:
-+  float inv_scale_;
-+};
-+
-+class InklingMessageGatePre : public Custom {
-+ public:
-+  InklingMessageGatePre(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float eps)
-+      : Custom(stream, std::move(fallback)), eps_(eps) {}
-+  static bool use_fallback(Stream s);
-+  float eps() const { return eps_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingMessageGatePre);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_pair(nullptr, eps_); }
-+ private:
-+  float eps_;
-+};
-+
-+class InklingMessageGatePost : public Custom {
-+ public:
-+  InklingMessageGatePost(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback)
-+      : Custom(stream, std::move(fallback)) {}
-+  static bool use_fallback(Stream s);
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingMessageGatePost);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return nullptr; }
-+};
-+
-+class InklingL2Clip : public Custom {
-+ public:
-+  InklingL2Clip(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float threshold, float tau, bool has_scale)
-+      : Custom(stream, std::move(fallback)), threshold_(threshold), tau_(tau), has_scale_(has_scale) {}
-+  static bool use_fallback(Stream s);
-+  float threshold() const { return threshold_; }
-+  float tau() const { return tau_; }
-+  bool has_scale() const { return has_scale_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingL2Clip);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_tuple(nullptr, threshold_, tau_, has_scale_); }
-+ private:
-+  float threshold_;
-+  float tau_;
-+  bool has_scale_;
-+};
-+
-+class InklingGatedMul : public Custom {
-+ public:
-+  InklingGatedMul(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback)
-+      : Custom(stream, std::move(fallback)) {}
-+  static bool use_fallback(Stream s);
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingGatedMul);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return nullptr; }
-+};
-+
-+class InklingSwigluInterleaved : public Custom {
-+ public:
-+  InklingSwigluInterleaved(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float gate_cap, float up_cap)
-+      : Custom(stream, std::move(fallback)), gate_cap_(gate_cap), up_cap_(up_cap) {}
-+  static bool use_fallback(Stream s);
-+  float gate_cap() const { return gate_cap_; }
-+  float up_cap() const { return up_cap_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingSwigluInterleaved);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_tuple(nullptr, gate_cap_, up_cap_); }
-+ private:
-+  float gate_cap_;
-+  float up_cap_;
-+};
-+
-+class InklingMoeRouter : public Custom {
-+ public:
-+  InklingMoeRouter(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, int top_k, float route_scale, float eps)
-+      : Custom(stream, std::move(fallback)), top_k_(top_k), route_scale_(route_scale), eps_(eps) {}
-+  static bool use_fallback(Stream s);
-+  int top_k() const { return top_k_; }
-+  float route_scale() const { return route_scale_; }
-+  float eps() const { return eps_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingMoeRouter);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_tuple(nullptr, top_k_, route_scale_, eps_); }
-+ private:
-+  int top_k_;
-+  float route_scale_;
-+  float eps_;
-+};
-+
-+class InklingMoeCombine : public Custom {
-+ public:
-+  InklingMoeCombine(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback)
-+      : Custom(stream, std::move(fallback)) {}
-+  static bool use_fallback(Stream s);
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingMoeCombine);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return nullptr; }
-+};
-+
-+class InklingRelMask : public Custom {
-+ public:
-+  InklingRelMask(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, int query_pos, int key_end, int rot_idx, int num_keys, int sliding_window, bool is_rotating)
-+      : Custom(stream, std::move(fallback)), query_pos_(query_pos), key_end_(key_end), rot_idx_(rot_idx), num_keys_(num_keys), sliding_window_(sliding_window), is_rotating_(is_rotating) {}
-+  static bool use_fallback(Stream s);
-+  int query_pos() const { return query_pos_; }
-+  int key_end() const { return key_end_; }
-+  int rot_idx() const { return rot_idx_; }
-+  int num_keys() const { return num_keys_; }
-+  int sliding_window() const { return sliding_window_; }
-+  bool is_rotating() const { return is_rotating_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingRelMask);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_tuple(nullptr, query_pos_, key_end_, rot_idx_, num_keys_, sliding_window_, is_rotating_); }
-+ private:
-+  int query_pos_;
-+  int key_end_;
-+  int rot_idx_;
-+  int num_keys_;
-+  int sliding_window_;
-+  bool is_rotating_;
-+};
-+
-+class InklingDynShortConv : public Custom {
-+ public:
-+  InklingDynShortConv(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, int num_heads, float inv_scale)
-+      : Custom(stream, std::move(fallback)), num_heads_(num_heads), inv_scale_(inv_scale) {}
-+  static bool use_fallback(Stream s);
-+  int num_heads() const { return num_heads_; }
-+  float inv_scale() const { return inv_scale_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingDynShortConv);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_tuple(nullptr, num_heads_, inv_scale_); }
-+ private:
-+  int num_heads_;
-+  float inv_scale_;
-+};
-+
-+class InklingRmsNormCast : public Custom {
-+ public:
-+  InklingRmsNormCast(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float eps, bool has_weight)
-+      : Custom(stream, std::move(fallback)), eps_(eps), has_weight_(has_weight) {}
-+  static bool use_fallback(Stream s);
-+  float eps() const { return eps_; }
-+  bool has_weight() const { return has_weight_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingRmsNormCast);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_tuple(nullptr, eps_, has_weight_); }
-+ private:
-+  float eps_;
-+  bool has_weight_;
-+};
-+
-+class InklingMessageGatePostNorm : public Custom {
-+ public:
-+  InklingMessageGatePostNorm(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float eps)
-+      : Custom(stream, std::move(fallback)), eps_(eps) {}
-+  static bool use_fallback(Stream s);
-+  float eps() const { return eps_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingMessageGatePostNorm);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_pair(nullptr, eps_); }
-+ private:
-+  float eps_;
-+};
-+
-+class InklingQkvrNorm : public Custom {
-+ public:
-+  InklingQkvrNorm(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float qk_threshold, float rel_threshold, float tau, float eps, bool transpose_qkv = false)
-+      : Custom(stream, std::move(fallback)), qk_threshold_(qk_threshold), rel_threshold_(rel_threshold), tau_(tau), eps_(eps), transpose_qkv_(transpose_qkv) {}
-+  static bool use_fallback(Stream s);
-+  float qk_threshold() const { return qk_threshold_; }
-+  float rel_threshold() const { return rel_threshold_; }
-+  float tau() const { return tau_; }
-+  float eps() const { return eps_; }
-+  bool transpose_qkv() const { return transpose_qkv_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingQkvrNorm);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_tuple(nullptr, qk_threshold_, rel_threshold_, tau_, eps_, transpose_qkv_); }
-+ private:
-+  float qk_threshold_;
-+  float rel_threshold_;
-+  float tau_;
-+  float eps_;
-+  bool transpose_qkv_;
-+};
-+
-+class InklingPostAttnConvNorm : public Custom {
-+ public:
-+  InklingPostAttnConvNorm(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float inv_scale, float eps, bool add_res)
-+      : Custom(stream, std::move(fallback)), inv_scale_(inv_scale), eps_(eps), add_res_(add_res) {}
-+  static bool use_fallback(Stream s);
-+  float inv_scale() const { return inv_scale_; }
-+  float eps() const { return eps_; }
-+  bool add_res() const { return add_res_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingPostAttnConvNorm);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_tuple(nullptr, inv_scale_, eps_, add_res_); }
-+ private:
-+  float inv_scale_;
-+  float eps_;
-+  bool add_res_;
-+};
-+
-+class InklingPostMlpConvRes : public Custom {
-+ public:
-+  InklingPostMlpConvRes(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float inv_scale, float eps)
-+      : Custom(stream, std::move(fallback)), inv_scale_(inv_scale), eps_(eps) {}
-+  static bool use_fallback(Stream s);
-+  float inv_scale() const { return inv_scale_; }
-+  float eps() const { return eps_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(InklingPostMlpConvRes);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_tuple(nullptr, inv_scale_, eps_); }
-+ private:
-+  float inv_scale_;
-+  float eps_;
-+};
-+
- } // namespace mlx::core::fast
+ namespace distributed {
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 0a80a48..4b10778 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2991,4 +2991,508 @@
+@@ -3447,4 +3447,508 @@ array bonsai_q1_dequantize(
    return std::move(outputs[0]);
  }
  
@@ -921,34 +538,429 @@
 +}
 +
  } // namespace mlx::core::fast
---- a/mlx/backend/no_gpu/primitives.cpp
-+++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -212,6 +212,22 @@
- NO_GPU_MULTI(BonsaiQ1AffineQmv)
- NO_GPU_MULTI(BonsaiQmvWide)
- NO_GPU_MULTI(BonsaiQ1Dequantize)
-+NO_GPU_USE_FALLBACK(DepthAttention)
-+NO_GPU_USE_FALLBACK(InklingShortConv)
-+NO_GPU_USE_FALLBACK(InklingMessageGatePre)
-+NO_GPU_USE_FALLBACK(InklingMessageGatePost)
-+NO_GPU_USE_FALLBACK(InklingL2Clip)
-+NO_GPU_USE_FALLBACK(InklingGatedMul)
-+NO_GPU_USE_FALLBACK(InklingSwigluInterleaved)
-+NO_GPU_USE_FALLBACK(InklingMoeRouter)
-+NO_GPU_USE_FALLBACK(InklingMoeCombine)
-+NO_GPU_USE_FALLBACK(InklingRelMask)
-+NO_GPU_USE_FALLBACK(InklingDynShortConv)
-+NO_GPU_USE_FALLBACK(InklingRmsNormCast)
-+NO_GPU_USE_FALLBACK(InklingMessageGatePostNorm)
-+NO_GPU_USE_FALLBACK(InklingQkvrNorm)
-+NO_GPU_USE_FALLBACK(InklingPostAttnConvNorm)
-+NO_GPU_USE_FALLBACK(InklingPostMlpConvRes)
- } // namespace fast
+diff --git a/mlx/fast.h b/mlx/fast.h
+index f527ff1..d0cccb2 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -460,6 +460,135 @@ MLX_API array bonsai_q1_dequantize(
+     Dtype dtype,
+     StreamOrDevice s = {});
  
- namespace distributed {
++// Fused Inkling-2 decode glue primitives (Track A).
++MLX_API array depth_attention(
++    const array& blocks,
++    const array& partial,
++    const array& queries,
++    float scale,
++    StreamOrDevice s = {});
++
++MLX_API std::vector<array> inkling_short_conv(
++    const array& state,
++    const array& x,
++    const array& weight,
++    float inv_scale,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_message_gate_pre(
++    const array& h,
++    const array& msg,
++    float eps,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_message_gate_post(
++    const array& states,
++    const array& w_forget,
++    const array& w_msg,
++    const array& h,
++    const array& msg,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_l2_clip(
++    const array& x,
++    const std::optional<array>& scale,
++    float threshold,
++    float tau = 1.0f,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_gated_mul(
++    const array& x,
++    const array& gate,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_swiglu_interleaved(
++    const array& gate_up,
++    float gate_cap,
++    float up_cap,
++    StreamOrDevice s = {});
++
++MLX_API std::vector<array> inkling_moe_router(
++    const array& x,
++    const array& weight,
++    const array& bias,
++    int top_k,
++    float route_scale,
++    float eps,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_moe_combine(
++    const array& experts,
++    const array& weights,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_rel_mask(
++    const array& pos_bias,
++    int query_pos,
++    int key_end,
++    int rot_idx,
++    int num_keys,
++    int sliding_window,
++    bool is_rotating,
++    StreamOrDevice s = {});
++
++MLX_API std::vector<array> inkling_dyn_short_conv(
++    const array& state,
++    const array& x,
++    const array& dyn_w,
++    const array& static_w,
++    int num_heads,
++    float inv_scale,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_rms_norm_cast(
++    const array& x,
++    const std::optional<array>& weight,
++    float eps,
++    StreamOrDevice s = {});
++
++MLX_API array inkling_message_gate_post_norm(
++    const array& states,
++    const array& w_forget,
++    const array& w_msg,
++    const array& h,
++    const array& msg,
++    const array& ln_w,
++    float eps,
++    StreamOrDevice s = {});
++
++MLX_API std::vector<array> inkling_qkvr_norm(
++    const array& q,
++    const array& q_scale,
++    const array& k,
++    const array& v,
++    const array& r,
++    const array& r_scale,
++    float qk_threshold,
++    float rel_threshold,
++    float tau,
++    float eps,
++    bool transpose_qkv = false,
++    StreamOrDevice s = {});
++
++MLX_API std::vector<array> inkling_post_attn_conv_norm(
++    const array& state,
++    const array& x,
++    const array& weight,
++    const array& block_res,
++    float inv_scale,
++    float eps,
++    bool add_res,
++    StreamOrDevice s = {});
++
++MLX_API std::vector<array> inkling_post_mlp_conv_res(
++    const array& state,
++    const array& x,
++    const array& weight,
++    const array& residual,
++    float inv_scale,
++    float eps,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+ 
+ // Fused RMSNorm + SwiGLU gate for the GDN decode chain.
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 47469d5..aa1c8e7 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1217,4 +1217,273 @@ class BonsaiQ1Dequantize : public Custom {
+   Dtype dtype_;
+ };
+ 
++class DepthAttention : public Custom {
++ public:
++  DepthAttention(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float scale)
++      : Custom(stream, std::move(fallback)), scale_(scale) {}
++  static bool use_fallback(Stream s);
++  float scale() const { return scale_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(DepthAttention);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_pair(nullptr, scale_); }
++ private:
++  float scale_;
++};
++
++class InklingShortConv : public Custom {
++ public:
++  InklingShortConv(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float inv_scale)
++      : Custom(stream, std::move(fallback)), inv_scale_(inv_scale) {}
++  static bool use_fallback(Stream s);
++  float inv_scale() const { return inv_scale_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingShortConv);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_pair(nullptr, inv_scale_); }
++ private:
++  float inv_scale_;
++};
++
++class InklingMessageGatePre : public Custom {
++ public:
++  InklingMessageGatePre(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float eps)
++      : Custom(stream, std::move(fallback)), eps_(eps) {}
++  static bool use_fallback(Stream s);
++  float eps() const { return eps_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingMessageGatePre);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_pair(nullptr, eps_); }
++ private:
++  float eps_;
++};
++
++class InklingMessageGatePost : public Custom {
++ public:
++  InklingMessageGatePost(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback)
++      : Custom(stream, std::move(fallback)) {}
++  static bool use_fallback(Stream s);
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingMessageGatePost);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return nullptr; }
++};
++
++class InklingL2Clip : public Custom {
++ public:
++  InklingL2Clip(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float threshold, float tau, bool has_scale)
++      : Custom(stream, std::move(fallback)), threshold_(threshold), tau_(tau), has_scale_(has_scale) {}
++  static bool use_fallback(Stream s);
++  float threshold() const { return threshold_; }
++  float tau() const { return tau_; }
++  bool has_scale() const { return has_scale_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingL2Clip);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, threshold_, tau_, has_scale_); }
++ private:
++  float threshold_;
++  float tau_;
++  bool has_scale_;
++};
++
++class InklingGatedMul : public Custom {
++ public:
++  InklingGatedMul(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback)
++      : Custom(stream, std::move(fallback)) {}
++  static bool use_fallback(Stream s);
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingGatedMul);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return nullptr; }
++};
++
++class InklingSwigluInterleaved : public Custom {
++ public:
++  InklingSwigluInterleaved(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float gate_cap, float up_cap)
++      : Custom(stream, std::move(fallback)), gate_cap_(gate_cap), up_cap_(up_cap) {}
++  static bool use_fallback(Stream s);
++  float gate_cap() const { return gate_cap_; }
++  float up_cap() const { return up_cap_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingSwigluInterleaved);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, gate_cap_, up_cap_); }
++ private:
++  float gate_cap_;
++  float up_cap_;
++};
++
++class InklingMoeRouter : public Custom {
++ public:
++  InklingMoeRouter(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, int top_k, float route_scale, float eps)
++      : Custom(stream, std::move(fallback)), top_k_(top_k), route_scale_(route_scale), eps_(eps) {}
++  static bool use_fallback(Stream s);
++  int top_k() const { return top_k_; }
++  float route_scale() const { return route_scale_; }
++  float eps() const { return eps_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingMoeRouter);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, top_k_, route_scale_, eps_); }
++ private:
++  int top_k_;
++  float route_scale_;
++  float eps_;
++};
++
++class InklingMoeCombine : public Custom {
++ public:
++  InklingMoeCombine(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback)
++      : Custom(stream, std::move(fallback)) {}
++  static bool use_fallback(Stream s);
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingMoeCombine);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return nullptr; }
++};
++
++class InklingRelMask : public Custom {
++ public:
++  InklingRelMask(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, int query_pos, int key_end, int rot_idx, int num_keys, int sliding_window, bool is_rotating)
++      : Custom(stream, std::move(fallback)), query_pos_(query_pos), key_end_(key_end), rot_idx_(rot_idx), num_keys_(num_keys), sliding_window_(sliding_window), is_rotating_(is_rotating) {}
++  static bool use_fallback(Stream s);
++  int query_pos() const { return query_pos_; }
++  int key_end() const { return key_end_; }
++  int rot_idx() const { return rot_idx_; }
++  int num_keys() const { return num_keys_; }
++  int sliding_window() const { return sliding_window_; }
++  bool is_rotating() const { return is_rotating_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingRelMask);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, query_pos_, key_end_, rot_idx_, num_keys_, sliding_window_, is_rotating_); }
++ private:
++  int query_pos_;
++  int key_end_;
++  int rot_idx_;
++  int num_keys_;
++  int sliding_window_;
++  bool is_rotating_;
++};
++
++class InklingDynShortConv : public Custom {
++ public:
++  InklingDynShortConv(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, int num_heads, float inv_scale)
++      : Custom(stream, std::move(fallback)), num_heads_(num_heads), inv_scale_(inv_scale) {}
++  static bool use_fallback(Stream s);
++  int num_heads() const { return num_heads_; }
++  float inv_scale() const { return inv_scale_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingDynShortConv);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, num_heads_, inv_scale_); }
++ private:
++  int num_heads_;
++  float inv_scale_;
++};
++
++class InklingRmsNormCast : public Custom {
++ public:
++  InklingRmsNormCast(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float eps, bool has_weight)
++      : Custom(stream, std::move(fallback)), eps_(eps), has_weight_(has_weight) {}
++  static bool use_fallback(Stream s);
++  float eps() const { return eps_; }
++  bool has_weight() const { return has_weight_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingRmsNormCast);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, eps_, has_weight_); }
++ private:
++  float eps_;
++  bool has_weight_;
++};
++
++class InklingMessageGatePostNorm : public Custom {
++ public:
++  InklingMessageGatePostNorm(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float eps)
++      : Custom(stream, std::move(fallback)), eps_(eps) {}
++  static bool use_fallback(Stream s);
++  float eps() const { return eps_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingMessageGatePostNorm);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_pair(nullptr, eps_); }
++ private:
++  float eps_;
++};
++
++class InklingQkvrNorm : public Custom {
++ public:
++  InklingQkvrNorm(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float qk_threshold, float rel_threshold, float tau, float eps, bool transpose_qkv = false)
++      : Custom(stream, std::move(fallback)), qk_threshold_(qk_threshold), rel_threshold_(rel_threshold), tau_(tau), eps_(eps), transpose_qkv_(transpose_qkv) {}
++  static bool use_fallback(Stream s);
++  float qk_threshold() const { return qk_threshold_; }
++  float rel_threshold() const { return rel_threshold_; }
++  float tau() const { return tau_; }
++  float eps() const { return eps_; }
++  bool transpose_qkv() const { return transpose_qkv_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingQkvrNorm);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, qk_threshold_, rel_threshold_, tau_, eps_, transpose_qkv_); }
++ private:
++  float qk_threshold_;
++  float rel_threshold_;
++  float tau_;
++  float eps_;
++  bool transpose_qkv_;
++};
++
++class InklingPostAttnConvNorm : public Custom {
++ public:
++  InklingPostAttnConvNorm(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float inv_scale, float eps, bool add_res)
++      : Custom(stream, std::move(fallback)), inv_scale_(inv_scale), eps_(eps), add_res_(add_res) {}
++  static bool use_fallback(Stream s);
++  float inv_scale() const { return inv_scale_; }
++  float eps() const { return eps_; }
++  bool add_res() const { return add_res_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingPostAttnConvNorm);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, inv_scale_, eps_, add_res_); }
++ private:
++  float inv_scale_;
++  float eps_;
++  bool add_res_;
++};
++
++class InklingPostMlpConvRes : public Custom {
++ public:
++  InklingPostMlpConvRes(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float inv_scale, float eps)
++      : Custom(stream, std::move(fallback)), inv_scale_(inv_scale), eps_(eps) {}
++  static bool use_fallback(Stream s);
++  float inv_scale() const { return inv_scale_; }
++  float eps() const { return eps_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(InklingPostMlpConvRes);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, inv_scale_, eps_); }
++ private:
++  float inv_scale_;
++  float eps_;
++};
++
+ } // namespace mlx::core::fast
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index b1d2d4f..f6b7289 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -1191,4 +1191,37 @@
+@@ -1324,4 +1324,37 @@ void init_fast(nb::module_& parent_module) {
              Returns:
                  dequantized output of shape and dtype
          )");
@@ -986,4 +998,3 @@
 +  m.def("inkling_post_mlp_conv_res", &mlx::core::fast::inkling_post_mlp_conv_res,
 +        "state"_a, "x"_a, "weight"_a, "residual"_a, "inv_scale"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());
  }
-

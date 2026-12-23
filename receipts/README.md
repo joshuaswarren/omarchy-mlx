@@ -384,20 +384,66 @@ receipt standard.
 - [2026-12-16-vibe-m5max-p0-13099](2026-12-16-vibe-m5max-p0-13099/) — M5 Max (G17C) P0 decode profile + lever sweep — receipts only (Joshua #13099)
 - [2026-12-16-w7W-bey05-timestamp-arena](2026-12-16-w7W-bey05-timestamp-arena/) — BEY-05: vkCreateQueryPool ENOSPC — root cause + verified fix (2026-12-16, lane w7W)
 - [2026-12-16-wAY-bey05-r2-g13c-envmatrix](2026-12-16-wAY-bey05-r2-g13c-envmatrix/) — BEY-05 r2 — G13C 4B@2048 env-matrix screen: no arm beats ship; >100 tok/s falsified on this boot
+- [2026-12-17-b60-decode-addnorm](2026-12-17-b60-decode-addnorm/) — 2026-12-17-b60-decode-addnorm
 - [2026-12-17-b60-decode-dispatch-floor](2026-12-17-b60-decode-dispatch-floor/) — B60 (BMG G21) decode anatomy: QmmVec already streams at ~92% of spec; the loss is ~12 us per dependent state-changing dispatch, and a ticket-free norm-prologue fusion is the candidate lever (harness projection ~6%, not built)
+- [2026-12-17-b60-decode-rmsnorm](2026-12-17-b60-decode-rmsnorm/) — 2026-12-17-b60-decode-rmsnorm
 - [2026-12-17-b60-gdn-prefill-hoist](2026-12-17-b60-gdn-prefill-hoist/) — 2026-12-17-b60-gdn-prefill-hoist
+- [2026-12-17-b60-gdn-scan-pipeline](2026-12-17-b60-gdn-scan-pipeline/) — 2026-12-17-b60-gdn-scan-pipeline
 - [2026-12-17-b60-gdn-single-scan](2026-12-17-b60-gdn-single-scan/) — 2026-12-17-b60-gdn-single-scan
 - [2026-12-17-b60-norm-prologue-no-gain](2026-12-17-b60-norm-prologue-no-gain/) — B60 (BMG G21) norm-prologue Q4 GEMV fusion: engages, bit-exact, no decode gain (+0.21% ABBA, gate +1.5%) -- receipts only
 - [2026-12-17-b60-prefill-big-tile](2026-12-17-b60-prefill-big-tile/) — 2026-12-17-b60-prefill-big-tile
+- [2026-12-17-b60-prefill-cache](2026-12-17-b60-prefill-cache/) — Arc Pro B60: retain scratch until the last prefill chunk
 - [2026-12-17-b60-prefill-tail-align](2026-12-17-b60-prefill-tail-align/) — 2026-12-17-b60-prefill-tail-align
+- [2026-12-17-b60-prefill-xray](2026-12-17-b60-prefill-xray/) — Arc Pro B60 prefill: Coreglass xray + Intel CS shader stats (2026-12-17)
 - [2026-12-17-b60-qmm-ragged-tile](2026-12-17-b60-qmm-ragged-tile/) — 2026-12-17-b60-qmm-ragged-tile
+- [2026-12-17-b60-softmax-wide](2026-12-17-b60-softmax-wide/) — 2026-12-17-b60-softmax-wide
 - [2026-12-17-b60-xe16-big-matmul](2026-12-17-b60-xe16-big-matmul/) — 2026-12-17-b60-xe16-big-matmul
+- [2026-12-17-g13c-9b-decode-profile-screen](2026-12-17-g13c-9b-decode-profile-screen/) — G13C (Apple M1 Max) Qwen3.8-9B-4bit decode: kernel profile and env-arm screen, 2026-12-17
+- [2026-12-17-g18g-662-compile-matrix](2026-12-17-g18g-662-compile-matrix/) — G18G (Apple M6) #662: every int64 repro compiles on the installed driver; the one single-op i64 refusal left (`abs`, op 11) is closed at source level
+- [2026-12-17-g18g-batch-work-ladder](2026-12-17-g18g-batch-work-ladder/) — G18G (Apple M6): MLX_OMARCHY_BATCH_WORK ladder on Qwen3-8B-4bit, 2026-12-17
+- [2026-12-17-g18g-fence-ladder-data](2026-12-17-g18g-fence-ladder-data/) — 2026-12-17-g18g-fence-ladder-data
 - [2026-12-17-g18g-lmhead-roofline](2026-12-17-g18g-lmhead-roofline/) — Apple M6 G18G lm_head GEMV is at the memory rate; the "~52 GB/s plateau" is a per-eval fixed cost
+- [2026-12-17-g18g-norm-order-2048-data](2026-12-17-g18g-norm-order-2048-data/) — 2026-12-17-g18g-norm-order-2048-data
+- [2026-12-17-g18g-norm-order-2560-data](2026-12-17-g18g-norm-order-2560-data/) — 2026-12-17-g18g-norm-order-2560-data
+- [2026-12-17-g18g-norm-order-data](2026-12-17-g18g-norm-order-data/) — 2026-12-17-g18g-norm-order-data
+- [2026-12-17-sabi-noema-loopres-synth](2026-12-17-sabi-noema-loopres-synth/) — Sabi Noema-1.5 LoopRes (R=2) — synthetic parity receipt (wG5)
+- [2026-12-17-vibe-g18g-decode-kernel-screen](2026-12-17-vibe-g18g-decode-kernel-screen/) — G18G decode kernel lever hunt — all geometry/load levers FALSIFIED, no env lever moved decode (receipts-only)
 - [2026-12-17-vibe-rx9070-r21-gdn-staged-tblk32](2026-12-17-vibe-rx9070-r21-gdn-staged-tblk32/) — 2026-12-17-vibe-rx9070-r21-gdn-staged-tblk32
 - [2026-12-17-vibe-rx9070-r24-sdpa-r32](2026-12-17-vibe-rx9070-r24-sdpa-r32/) — 2026-12-17-vibe-rx9070-r24-sdpa-r32
 - [2026-12-17-vibe-rx9070-r27b-qmmvec-vecfast-p2-abba](2026-12-17-vibe-rx9070-r27b-qmmvec-vecfast-p2-abba/) — 2026-12-17-vibe-rx9070-r27b-qmmvec-vecfast-p2-abba
 - [2026-12-17-vibe-rx9070-r28-gdn-single-scan](2026-12-17-vibe-rx9070-r28-gdn-single-scan/) — 2026-12-17-vibe-rx9070-r28-gdn-single-scan
 - [2026-12-17-vibe-rx9070-r29-gdn-dvsplit2](2026-12-17-vibe-rx9070-r29-gdn-dvsplit2/) — 2026-12-17-vibe-rx9070-r29-gdn-dvsplit2
+- [2026-12-17-vibe-rx9070-r30-mlxlm-fork-73dd93a](2026-12-17-vibe-rx9070-r30-mlxlm-fork-73dd93a/) — 2026-12-17-vibe-rx9070-r30-mlxlm-fork-73dd93a
+- [2026-12-17-vibe-rx9070-r31-resnorm-vec4-2560](2026-12-17-vibe-rx9070-r31-resnorm-vec4-2560/) — 2026-12-17-vibe-rx9070-r31-resnorm-vec4-2560
 - [2026-12-17-wAY-bey05-r3-g13c-envmatrix](2026-12-17-wAY-bey05-r3-g13c-envmatrix/) — BEY-05 r3 — G13C 4B@2048 env-matrix re-screen on current main: ship wins again; >100 tok/s falsified twice
+- [2026-12-18-b60-9b-prefill-profile](2026-12-18-b60-9b-prefill-profile/) — B60 Qwen3.8-9B-4bit prefill profile on current main: no single remaining kernel above the 3% gate except the Q4 prefill qmm (profile only, no code change)
+- [2026-12-18-b60-large-grf-jay-vs-brw](2026-12-18-b60-large-grf-jay-vs-brw/) — B60 large-GRF (256-GRF) qmm experiment: no control exists; the alternative compiler is 2.7x slower
+- [2026-12-18-b60-xe16-causal-skip](2026-12-18-b60-xe16-causal-skip/) — 2026-12-18-b60-xe16-causal-skip
+- [2026-12-18-b60-xe16-causal-t128](2026-12-18-b60-xe16-causal-t128/) — 2026-12-18-b60-xe16-causal-t128
+- [2026-12-18-g14c-compute-barrier](2026-12-18-g14c-compute-barrier/) — G14C (Apple M2 Max, Borealis): compute-scope dispatch barriers are a small win
+- [2026-12-18-g17c-plain-gather-schedule](2026-12-18-g17c-plain-gather-schedule/) — 2026-12-18-g17c-plain-gather-schedule
+- [2026-12-18-rtx5060ti-batch-work-30000](2026-12-18-rtx5060ti-batch-work-30000/) — RTX 5060 Ti decode: dense batch-work budget 15000 to 30000, +1.8% to +15.7% on four models, logprobs identical
+- [2026-12-18-rtx5060ti-multi-r2s16-k-gate](2026-12-18-rtx5060ti-multi-r2s16-k-gate/) — RTX 5060 Ti: QKV R2S16 helps at hidden width 4096, hurts at 2048 and 2560
+- [2026-12-18-rtx5060ti-prefill-budget-3000](2026-12-18-rtx5060ti-prefill-budget-3000/) — RTX 5060 Ti prefill: budget 10000 to 3000, +1.8% to +32.1% prefill tok/s on four models, logprobs identical
+- [2026-12-18-scalar-matmul-not-prefill-work](2026-12-18-scalar-matmul-not-prefill-work/) — The un-tiled fallback matmuls are not prefill work: DeepSeek-V2-Lite decode +55.6% / +30.1% on the RTX 5060 Ti, logprobs identical
+- [2026-12-18-vibe-rx9070-r34-gfx1201-env-lever-sweep](2026-12-18-vibe-rx9070-r34-gfx1201-env-lever-sweep/) — 2026-12-18-vibe-rx9070-r34-gfx1201-env-lever-sweep
+- [2026-12-18-w82-g13g-chain-census-f77c0e7](2026-12-18-w82-g13g-chain-census-f77c0e7/) — R65 re-run: 13-inch (G13G, <m1-host>) elementwise chain audit at f77c0e71 — the updated chain table
+- [2026-12-18-wg3-rsi1-rx9070-abba](2026-12-18-wg3-rsi1-rx9070-abba/) — 2026-12-18-wg3-rsi1-rx9070-abba
+- [2026-12-18-wg3-rsi1-rx9070-profile](2026-12-18-wg3-rsi1-rx9070-profile/) — 2026-12-18-wg3-rsi1-rx9070-profile
+- [2026-12-18-wg3-rx9070-m2-abba](2026-12-18-wg3-rx9070-m2-abba/) — 2026-12-18-wg3-rx9070-m2-abba
+- [2026-12-19-downshift-kv-prototype](2026-12-19-downshift-kv-prototype/) — Downshift KV prototype (#14407)
+- [2026-12-21-g13g-q2-mixed](2026-12-21-g13g-q2-mixed/) — 2026-12-21-g13g-q2-mixed
+- [2026-12-21-g13g-recur8-r2](2026-12-21-g13g-recur8-r2/) — 2026-12-21-g13g-recur8-r2
+- [2026-12-21-g18g-sdpa-online-long-context](2026-12-21-g18g-sdpa-online-long-context/) — G18G (Apple M6): one-dispatch decode SDPA through 8448 keys, +5.4% to +8.6% decode past 2304 keys
+- [2026-12-21-m1-gdn-scan](2026-12-21-m1-gdn-scan/) — 2026-12-21-m1-gdn-scan
+- [2026-12-21-mlx5126-lock-audit](2026-12-21-mlx5126-lock-audit/) — mlx.lock audit vs upstream ml-explore/mlx#5126 (config-cache bug), and sdpa_prefill_select.h
+- [2026-12-21-w192-safe-tanh-spv](2026-12-21-w192-safe-tanh-spv/) — Workbook #192 safe_tanh: SPIR-V census + Coreglass xray receipts (2026-12-21)
+- [2026-12-21-w82-g13c-onedisp-reengage](2026-12-21-w82-g13c-onedisp-reengage/) — G13C one-dispatch decode SDPA re-engagement (issue #985) — the silent veto is resolved upstream; the kernel fires but is a structural regression vs the fused default
+- [2026-12-21-wAX-adaptive-topk-falsified](2026-12-21-wAX-adaptive-topk-falsified/) — 2026-12-21-wAX-adaptive-topk-falsified
+- [2026-12-22-g14c-multi-r1s8-fast3w](2026-12-22-g14c-multi-r1s8-fast3w/) — G14C multi-matvec: R1S8W2Fast3w (256-thr, 8 cols/WG) — FALSIFIED
+- [2026-12-22-g14c-multi-r2s19-fast3w](2026-12-22-g14c-multi-r2s19-fast3w/) — M2 Max (G14C) decode: Multi R2S19W2Fast3w (608-thread/38-col) loses ~1.5% to its 256-thread sibling
+- [2026-12-22-g14c-multi-r2s4-fast3w](2026-12-22-g14c-multi-r2s4-fast3w/) — G14C multi-matvec R2S4W2Fast3w (128-thread, 4 cols/WG) — FALSIFIED
+- [2026-12-22-r97-m1max-4b-concurrency](2026-12-22-r97-m1max-4b-concurrency/) — R97 — batch decode concurrency on 16-inch M1 Max (G13C) 4B (N=8)
+- [2026-12-22-w9z-gdn-decode-branch-hoist](2026-12-22-w9z-gdn-decode-branch-hoist/) — 2026-12-22-w9z-gdn-decode-branch-hoist
 - [r98-kv-footprint](r98-kv-footprint/) — R98: KV-cache memory footprint per ctx, Qwen3-4B-Instruct-2507-4bit
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05

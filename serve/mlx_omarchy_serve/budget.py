@@ -88,6 +88,27 @@ DEFAULT_CONTEXT_TOKENS = 4096           # when a catalog entry has no max_tokens
 PREFILL_TOKEN_BYTES = 161 * 1024
 PREFILL_SCORE_HEADS = 32
 PREFILL_SCORE_TENSOR_BYTES = 8
+# Per-model scratch constants. The Qwen3-4B defaults above are the only
+# measured shape behind them; a model whose prefill allocates differently
+# carries its own measured per-token bytes here (issue #2553: Inkling-2-Mini
+# scratch is about 9.3 MB per chunk token, nearly independent of context,
+# 12x the generic estimate — the estimator under-budgets admission and a
+# chunk the budget called safe can OOM). Measured M5 Max 8f6416d0, unified
+# memory, VmHWM within 1% of peak_alloc_bytes: slope 9.3 MB/token
+# (T=64..2048), intercept equals the short-prompt baseline, so the generic
+# score term must NOT be added on top. 9.3 MB minus the 15% margin (the
+# generic constants bake their headroom into the margin, not the base) =
+# 8084 KiB; the margin re-applies in prefill_scratch_bytes.
+MODEL_PREFILL_TOKEN_BYTES = {
+    "inkling-2-mini-4bit": 8084 * 1024,
+}
+
+
+def model_scratch_token_bytes(memory: dict) -> int | None:
+    """The entry's measured per-chunk-token scratch, or None (issue #2553)."""
+    value = memory.get("prefill_scratch_bytes_per_token")
+    return int(value) if value is not None else None
+
 # Discrete heaps hold one f32 score plane per layer until the eval ends
 # (RTX 5060 Ti measured: allocator releases=0 inside a prefill eval);
 # unified-memory hosts recycle mid-eval so callers pass retained_layers=0.
@@ -123,16 +144,31 @@ def effective_prefill_step(step: int, context_tokens: int) -> int:
 
 
 def prefill_scratch_bytes(step: int, context_tokens: int,
-                          retained_layers: int = 0) -> int:
+                          retained_layers: int = 0,
+                          model_id: str | None = None,
+                          memory: dict | None = None) -> int:
     """Worst chunk is the last one: T tokens attending over the full context.
 
     retained_layers is the count of per-layer f32 score planes the device
     keeps live until the eval ends — num_hidden_layers on discrete heaps
     (unified_memory=0), 0 elsewhere.
+
+    model_id selects a per-model scratch constant when the catalog carries
+    one (issue #2553): those models replace the whole generic formula, not
+    just the per-token term, because their scratch does not grow with
+    context the way a score tensor does.
     """
     if step < 1 or context_tokens < 1:
         raise BudgetError("prefill step and context must be positive numbers of tokens")
     t = min(step, context_tokens)
+    # Catalog field wins (issue #2553): the measured constant travels with the
+    # entry, the code table is only the fallback for callers that pass a bare
+    # model_id without the entry's memory block.
+    per_token = model_scratch_token_bytes(memory) if memory else None
+    if per_token is None:
+        per_token = MODEL_PREFILL_TOKEN_BYTES.get(model_id or "")
+    if per_token is not None:
+        return int(t * int(per_token) * PREFILL_MARGIN)
     raw = (t * PREFILL_TOKEN_BYTES
            + t * context_tokens * PREFILL_SCORE_HEADS * PREFILL_SCORE_TENSOR_BYTES
            + retained_layers * t * context_tokens * PREFILL_SCORE_HEADS
@@ -193,7 +229,8 @@ class Estimate:
 
 
 def estimate_required(memory: dict, context_tokens: int,
-                      prefill_step_tokens: int | None = None) -> Estimate:
+                      prefill_step_tokens: int | None = None,
+                      model_id: str | None = None) -> Estimate:
     """prefill_step_tokens None means the caller does not launch an mlx-lm
     prefill chunk (omlx, module and pair callers) and adds no prefill scratch."""
     if prefill_step_tokens is not None and prefill_step_tokens < 1:
@@ -206,7 +243,8 @@ def estimate_required(memory: dict, context_tokens: int,
     # The chunk the backend actually runs allocates its scratch on top of
     # the generic workspace floor (issue #240): additive, never hidden by
     # a measured peak, and scaled by the step size the launcher passes.
-    prefill_scratch = (prefill_scratch_bytes(prefill_step_tokens, context_tokens)
+    prefill_scratch = (prefill_scratch_bytes(prefill_step_tokens, context_tokens,
+                                             model_id=model_id, memory=memory)
                        if prefill_step_tokens is not None else 0)
     if peak is not None:
         # The measurement was taken at some (unknown) context; a larger

@@ -1,0 +1,12 @@
+IDLE-GUARD-JOB-START 20261221T211724Z lane=lane=lab-w82 class=perf engine=gpu dev=apple w82 985-onedisp: diagnose silent gate veto with ONEDISP_DEBUG on G13C
+KERNEL-CMDLINE asahi-words:  kernel=7.3.0-6-2-egpu-ARCH
+PREFLIGHT-RUN
+SETTLE runnable=2.1400 SETTLE-SKIPPED
+GPU-TIMEOUTS before=0 boot=0c66412c-d9e2-4953-8b2d-831eb0cc63ec
+IDLE-GUARD-ICD-PIN VK_ICD_FILENAMES=/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json
+FOREIGN-GPU-START 2026-12-21T21:17:27Z count=1
+FOREIGN-GPU pid=598589 ns=0 cyc=0 dev=other comm=llama-server
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-END 2026-12-21T21:17:33Z count=1
+FOREIGN-GPU pid=598589 ns=0 cyc=0 dev=other comm=llama-server
+FOREIGN-GPU-USED count=0

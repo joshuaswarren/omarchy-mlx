@@ -2167,3 +2167,20 @@ class PullTests(CliTestBase):
         self.assertEqual(code, 1)
         self.assertIn("explicitly named target", err)
 
+    def test_auto_pick_resolved_carries_id_but_is_not_named(self):
+        # issue #2553 needs the entry id on the auto-pick Resolved (per-model
+        # prefill scratch); issue #2577 review: that must not read as "the
+        # user named it" -- the --yes refusal above keys off named_explicitly.
+        args = types.SimpleNamespace(target=None, command="serve", context=None)
+        resolved = serve_cli.build_resolved(args, FIXTURE)
+        self.assertIsNotNone(resolved.entry)
+        self.assertTrue(resolved.target)
+        self.assertFalse(resolved.named_explicitly)
+
+    def test_named_target_resolved_is_named_explicitly(self):
+        args = types.SimpleNamespace(target="test-chat-4b", command="serve",
+                                     context=None)
+        resolved = serve_cli.build_resolved(args, FIXTURE)
+        self.assertTrue(resolved.named_explicitly)
+
+

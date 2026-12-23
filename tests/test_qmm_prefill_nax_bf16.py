@@ -162,6 +162,27 @@ def _sim_shader(
     return out_buf[output_offset:]
 
 
+def test_min_m_selector_wiring() -> None:
+    # Phase-aware crossover floor (Workbook #136 / Joshua #14830, M5 Max
+    # live op-level ABBA 2026-12-21): simdgroup batch kernels win the
+    # decode/verify band M<=8, the NAX 64x64 tile wins M=9..15, so the
+    # per-part helper returns 9 on G17C and 16 elsewhere. The bf16 and
+    # f16 affine gates must both read it (env-forced arms keep floor 8).
+    dh = (ROOT / "overlay" / "mlx" / "backend" / "omarchy" / "device.h").read_text(
+        encoding="utf-8"
+    )
+    assert "inline int qmm_prefill_nax_min_m_part" in dh
+    assert "? 9 : 16" in dh
+    assert "MLX_OMARCHY_QMM_NAX_MIN_M" in dh
+    assert "inline int qmm_prefill_nax_min_m_requested" in dh
+    pr = (ROOT / "overlay" / "mlx" / "backend" / "omarchy" / "primitives.cpp").read_text(
+        encoding="utf-8"
+    )
+    assert "nax_bf16_forced ? 8" in pr
+    assert "nax_f16_forced ? 8" in pr
+    assert pr.count("qmm_prefill_nax_min_m_requested(coopmat_caps.device_name)") == 2
+
+
 def test_shader_contract_and_enum_tail() -> None:
     src = SHADER.read_text(encoding="utf-8")
     for token in (

@@ -76,6 +76,15 @@ Each storage-buffer binding covers its array's bytes, not the binned allocation 
 
 `MLX_OMARCHY_MATMUL_BM32=1` selects the Vulkan 32×64×16 tile for eligible dense BF16 projections (`x @ weight.T`). It reads packed BF16 words, accumulates in FP32, and rounds to BF16 at the store. Other shapes and layouts keep the normal Vulkan matmul selection.
 
+With an affine 8-bit KV cache (group size 64), Qwen4 decode and verification use
+Split-K attention for one to eight BF16 queries. The QSA selection becomes an
+additive mask. On Apple Vulkan and RADV, each workgroup stages 64 packed
+256-element keys in 16 KiB. Two groups of four query heads share each tile.
+The shader keeps the 128-key softmax reduction and skips empty mask blocks.
+It needs 25,344 bytes of shared memory including the scores, mask and value fold.
+Set `MLX_OMARCHY_SDPA_KV8_STAGE64=0` to read keys directly with the same
+Split-K reduction. Set `MLX_OMARCHY_Q8_SDPA=0` to use the mlx-lm matrix products.
+
 The [Vulkan decode execution guide](decode-execution.md) maps graph evaluation,
 descriptor updates, submission, synchronization, and host costs to their source paths.
 
@@ -95,16 +104,16 @@ flowchart TB
     (primitives.cpp, the Vulkan backend)"]
     PRIM --> ENC["CommandEncoder buffers ops
     (encoder.cpp: dep_tracker ranges, wave scheduling)"]
-    ENC --> SHADER["kernel selection: 358 SPIR-V .comp shaders among the directory's 362 entries,
+    ENC --> SHADER["kernel selection: 368 SPIR-V .comp shaders among the directory's 372 entries,
     runtime fusion + content-addressed cache (compute.cpp shader_bytes)"]
-    SHADER --> REC["dispatch_compute_pipeline (encoder.cpp:1125):
+    SHADER --> REC["dispatch_compute_pipeline (encoder.cpp:1149):
     gates, CmdBindPipeline, CmdBindDescriptorSets, CmdDispatch"]
-    REC --> WAVES["emit_pending (encoder.cpp:1688): dependency barriers in wave order,
+    REC --> WAVES["emit_pending (encoder.cpp:1717): dependency barriers in wave order,
     one per wave boundary: full, narrowed to compute-scoped when safe"]
-    WAVES --> SUB["submit (encoder.cpp:2121): semaphore waits/signals,
+    WAVES --> SUB["submit (encoder.cpp:2138): semaphore waits/signals,
     timeline completions, QueueSubmit"]
   end
-  SUB -->|"VkQueueSubmit (dt.QueueSubmit, encoder.cpp:2389)"| ICD["Vulkan ICD: Honeykrisp
+  SUB -->|"VkQueueSubmit (dt.QueueSubmit, encoder.cpp:2406)"| ICD["Vulkan ICD: Honeykrisp
   (sha-pinned per chip, DRIVER-AND-KERNEL.md)"]
   ICD --> MESA["Honeykrisp userspace driver (Mesa-derived):
     command stream + AGX kernel-mode submission"]

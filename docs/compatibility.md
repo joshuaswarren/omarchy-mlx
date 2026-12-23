@@ -66,10 +66,15 @@ nothing about Linux execution.
   `omarchy-ane-smoke` on the image). ANE: Untested.
 - M1 Ultra, M2 Pro, M2 Ultra. Untested
   ([README table](../README.md#supported-hardware)).
-- M3. Experimental: aurora mesa-m3 graphics; compute not certified
+- M3 (MacBook Air 13-inch, J613). Experimental: aurora mesa-m3 graphics; compute not certified
   (README row since 2026-10-07;
   [README table](../README.md#supported-hardware)). ANE: Data-only; h15
-  bring-up module. No run receipts exist yet; the tester kit is
+  bring-up module. A first decode run on this machine (J613,
+  10-core GPU, Mesa Borealis `a47a8a6766`, a locally built
+  unsigned-commit wheel `0.32.4.dev202612091734+ece969f`) reads
+  Qwen3-4B 4-bit 8.725 tok/s
+  ([Dec-9 receipt](../receipts/2026-12-09-g15g-batch-work/README.md));
+  the tester kit is
   [scripts/m3m4_kit.md](../scripts/m3m4_kit.md).
   A third-party M3 guide, [Omarchy-M3-Native](https://github.com/tonibergholm/Omarchy-M3-Native/blob/main/docs/graphics.md),
   gives 618 MHz (performance state 2) as the highest GPU clock it tested. We have not
@@ -99,8 +104,8 @@ nothing about Linux execution.
   77.33 / 73.73 / 77.17 / 75.34 against 77.37 / 73.92 / 68.83 / 60.90
   ([2026-11-22 split-K receipt](../receipts/2026-11-22-m3-pro-g15s-sdpa-split/README.md)).
   ANE: Untested.
-- M4 (Mac mini, J773g / T8132, GPU G16G). GPU: Experimental. Requires the out-of-tree G16G GPU kernel driver (kernel 7.1.13, `asahi_m4`) and Mesa Honeykrisp with the Apple9 compute port (techmore/mesa `m4-honeykrisp-compute`), with `AGX_APPLE9_MAX_SHARED=32768`. With the M4 changes of #316-#321 the standing battery runs every suite and every capability-simulation profile; 34 of 800 cases fail, the same 34 that fail on `main` there, 32 of them compute pipelines the driver rejects (complex ops, eig, wide-row partition). Decode, 64 greedy tokens, mlx-lm 0.31.3: granite-4.0-1b-4bit 51.3 tok/s, Qwen2.5-1.5B-Instruct-4bit 63.2, gemma-3-1b-it-4bit 54.0, Qwen3.5-4B-MLX-4bit 15.7, Mistral-7B-Instruct-v0.3-4bit 18.6 ([receipt](../receipts/2026-11-01-m4-g16g-part1/README.md)). The receipt covers the numerical battery, the dispatch trace and device reopen. No qualification row is posted on #537 for this machine yet; its machine id is unassigned. ANE: Data-only; h16 bring-up module.
-- M4 Air (MacBook Air, J713 / T8132, GPU G16G B0). GPU: Experimental, on a bring-up Borealis build (kernel 7.3.0-bj713b7+). Its qualification-r4 row on #537 (machine id `729c0299075fafa2`) completed all 34 suite files: the only new failure over the M1 Max reference is `test_export_unique`, which the r7 wheel fixes, and one reference failure (`test_sdpa_long_masked_sequence`) passes on this machine. Qwen3-4B 4-bit decode 25.68 tok/s, prefill 94.98 tok/s — bring-up driver rates, not final. ANE: Data-only; h16 bring-up module (the row's ANE step reported `unavailable`: no `omarchy-ane-smoke` on the run's image).
+- M4 (Mac mini, J773g / T8132, GPU G16G). GPU: Experimental. Requires the out-of-tree G16G GPU kernel driver (kernel 7.1.13, `asahi_m4`) and Mesa Honeykrisp with the Apple9 compute port (techmore/mesa `m4-honeykrisp-compute`), with `AGX_APPLE9_MAX_SHARED=32768`. With the M4 changes of #316-#321 the standing battery runs every suite and every capability-simulation profile; 34 of 800 cases fail, the same 34 that fail on `main` there, 32 of them compute pipelines the driver rejects (complex ops, eig, wide-row partition). Decode, 64 greedy tokens, mlx-lm 0.31.3: granite-4.0-1b-4bit 51.3 tok/s, Qwen2.5-1.5B-Instruct-4bit 63.2, gemma-3-1b-it-4bit 54.0, Qwen3.5-4B-MLX-4bit 15.7, Mistral-7B-Instruct-v0.3-4bit 18.6 ([receipt](../receipts/2026-11-01-m4-g16g-part1/README.md)). The receipt covers the numerical battery, the dispatch trace and device reopen. No qualification row is posted on #537 for this machine yet; its machine id is unassigned. A MacBook Pro 14-inch (J604, same G16G generation) on Mesa Borealis (driver `78d870ebcc` per the [Dec-11 decode receipt](../receipts/2026-12-11-w7z-g16g-moe-q4-decode-budget-40000.md), not the sweep's own record) decodes Qwen3.8-2B 4-bit at ~91.5 tok/s on wheel `0.32.4.dev202612120152+f7c556d` ([Dec-12 sweep](../receipts/2026-12-12-w95-g16g-rsi1-r3/README.md)); no qualification row is posted for it either. ANE: Data-only; h16 bring-up module.
+- M4 Air (MacBook Air, J713 / T8132, GPU G16G B0). GPU: Experimental, on a bring-up Borealis build (kernel 7.3.0-bj713b7+). Its qualification-r4 row on #537 (machine id `729c0299075fafa2`) completed all 34 suite files: the only new failure over the M1 Max reference is `test_export_unique`, which the r7 wheel fixes, and one reference failure (`test_sdpa_long_masked_sequence`) passes on this machine. Qwen3-4B 4-bit decode 25.68 tok/s, prefill 94.98 tok/s — bring-up driver rates, not final. A Dec-12 lever sweep on this machine reads Qwen1.5-MoE-A2.7B-Chat-4bit decode 62.75 tok/s on the Dec-12 stack ([receipt](../receipts/2026-12-12-w82-g16g-m4air-plateau-sweep.md)) — not a final rate either. ANE: Data-only; h16 bring-up module (the row's ANE step reported `unavailable`: no `omarchy-ane-smoke` on the run's image).
 
 ## Non-Apple GPUs (development drivers)
 

@@ -115,11 +115,15 @@ float load_signed(uint elem_idx, uint col_idx, bool use_rht, bool use_signs, boo
   return v;
 }
 
-float group_max_reduce(float local_max, uint lanes_per_grp) {
+// Magnitude reduce in the IEEE-754 uint domain: abs-bit clearing plus an
+// integer max is order-isomorphic for finite values and lets a NaN's
+// magnitude (0x7f800001..0x7fffffff) win, so a NaN surfaces in amax
+// exactly like the CPU reduce. Callers pass the abs-bit uints directly.
+uint group_max_reduce(uint local_max, uint lanes_per_grp) {
   if (lanes_per_grp == 32u) {
     return subgroupMax(local_max);
   }
-  float m = local_max;
+  uint m = local_max;
   if (lanes_per_grp >= 2u)  m = max(m, subgroupShuffleXor(m, 1u));
   if (lanes_per_grp >= 4u)  m = max(m, subgroupShuffleXor(m, 2u));
   if (lanes_per_grp >= 8u)  m = max(m, subgroupShuffleXor(m, 4u));
@@ -183,8 +187,13 @@ void main() {
       }
 
       const uint lanes_per_grp = group >> 1u; // group / 2 in {2, 4, 8, 16, 32}
-      const float m = group_max_reduce(max(abs(v0), abs(v1)), lanes_per_grp);
-      const float amax = max(m, 1e-12f);
+      const uint m = group_max_reduce(max(floatBitsToUint(v0) & 0x7fffffffu,
+                                          floatBitsToUint(v1) & 0x7fffffffu),
+                                      lanes_per_grp);
+      float amax = uintBitsToFloat(m);
+      if (amax < 1e-12f) {
+        amax = 1e-12f;
+      }
       const float scale = amax / 127.0f;
       const float inv_scale = 127.0f / amax;
       if ((lane & (lanes_per_grp - 1u)) == 0u) {
@@ -229,9 +238,13 @@ void main() {
       }
 
       const uint lanes_per_grp = group >> 2u; // group / 4 in {1, 2, 4, 8, 16, 32}
-      const float lm = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
-      const float m = group_max_reduce(lm, lanes_per_grp);
-      const float amax = max(m, 1e-12f);
+      const uint lm = max(max(floatBitsToUint(v0) & 0x7fffffffu, floatBitsToUint(v1) & 0x7fffffffu),
+                          max(floatBitsToUint(v2) & 0x7fffffffu, floatBitsToUint(v3) & 0x7fffffffu));
+      const uint m = group_max_reduce(lm, lanes_per_grp);
+      float amax = uintBitsToFloat(m);
+      if (amax < 1e-12f) {
+        amax = 1e-12f;
+      }
       const float scale = amax / 127.0f;
       const float inv_scale = 127.0f / amax;
       if ((lane & (lanes_per_grp - 1u)) == 0u) {
@@ -298,10 +311,15 @@ void main() {
       }
 
       const uint lanes_per_grp = group >> 3u; // group / 8 in {1, 2, 4, 8, 16, 32}
-      const float lm0 = max(max(abs(v0), abs(v1)), max(abs(v2), abs(v3)));
-      const float lm1 = max(max(abs(v4), abs(v5)), max(abs(v6), abs(v7)));
-      const float m = group_max_reduce(max(lm0, lm1), lanes_per_grp);
-      const float amax = max(m, 1e-12f);
+      const uint lm0 = max(max(floatBitsToUint(v0) & 0x7fffffffu, floatBitsToUint(v1) & 0x7fffffffu),
+                           max(floatBitsToUint(v2) & 0x7fffffffu, floatBitsToUint(v3) & 0x7fffffffu));
+      const uint lm1 = max(max(floatBitsToUint(v4) & 0x7fffffffu, floatBitsToUint(v5) & 0x7fffffffu),
+                           max(floatBitsToUint(v6) & 0x7fffffffu, floatBitsToUint(v7) & 0x7fffffffu));
+      const uint m = group_max_reduce(max(lm0, lm1), lanes_per_grp);
+      float amax = uintBitsToFloat(m);
+      if (amax < 1e-12f) {
+        amax = 1e-12f;
+      }
       const float scale = amax / 127.0f;
       const float inv_scale = 127.0f / amax;
       if ((lane & (lanes_per_grp - 1u)) == 0u) {

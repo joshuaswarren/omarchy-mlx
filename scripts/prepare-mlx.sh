@@ -131,13 +131,15 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-shadow-export.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-gated-delta-mask.patch"
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-omarchy-quantize-errors.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-bool-mask-floor.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-omarchy-metal-kernel.patch"
+# Metal safe_tanh: precise::tanh(+/-inf) returns NaN on Apple GPUs; guard the
+# argument (bit-identical for every finite input, NaN still propagates).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-metal-safe-tanh.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-gated-delta-raw-gates.patch"
 # B > 1 GDN prefill: run the batch row by row through the B = 1 fused route
@@ -199,60 +201,6 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-exl3-gemv-mr.patch"
 
-# Backend-generic upstream fixes, applied in upstream first-parent order.
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-view-offset.patch"
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-eval-cleanup-deadlock.patch"
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-shared-buffer-reshape-contiguity.patch"
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-view-last-axis-stride.patch"
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-view-contiguity-flags.patch"
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-multioptimizer-empty-group.patch"
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-as-strided-contiguity.patch"
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-aligned-array-pointer.patch"
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-vmap-scatter-axis.patch"
-# logcumsumexp: promote integer/bool inputs to a float dtype before the
-# scan. The integer scan accumulated logaddexp in integer arithmetic (a
-# cumulative maximum) and the GPU had no integer kernel; every other
-# log-space op promotes.
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-logcumsumexp-float-promote.patch"
-# CPU reductions over large arrays: widen offsets and sizes to int64 so a
-# reduction past 2^31 elements reads the right rows.
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-reduce-large-offsets.patch"
-# Sort/argsort on transposed GPU views picked rows from the wrong input
-# row: collapse_contiguous_dims kept a leading size-1 axis as its own
-# collapsed dim, so a transposed view never collapsed to the contiguous
-# sort kernel and the sort ran over the wrong stride plan (upstream
-# #4366; shared backend/common part).
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-sort-collapse-unsorted-axes.patch"
-# vmap of an inverse real FFT to an odd length: the output length is not
-# recoverable from the input shape, so carry an odd_out flag through the
-# FFT primitive's vmap (upstream #4637).
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-fft-vmap-odd-irfft.patch"
-# CPU compile cache: build under a unique temp name and rename into
-# place, so concurrent processes never load a partly written lib*
-# (upstream #4638).
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-cpu-compile-cache-race.patch"
-# Dynamic-slice start arrays: read the indices contiguously (upstream
-# #4599 CPU part; the cuda/metal hunks are out of scope).
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-slice-noncontig-start-cpu.patch"
-# clip_grad_norm: sum float16 squares in float32 and cast after scaling,
-# so fp16 overflow zeroes every gradient (upstream #4626).
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-clip-grad-norm-fp16.patch"
 # CPU quantized matmul: accumulate the scalar (non-SIMD) full-row and
 # k-outer kernels in float32 instead of the activation dtype. A bfloat16
 # accumulator drifts several percent from the f64 dequant reference at
@@ -260,33 +208,6 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # accumulate Simd<float, S>.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-cpu-qmm-fp32-accum.patch"
-# Pickle of a bfloat16 array passed strides = nullptr, so a non-contiguous
-# (e.g. F-contiguous transposed) array unpickled with wrong strides
-# (upstream #4649).
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-pickle-bf16-strides.patch"
-# Python -> mlx conversion narrowed through float for int64/bool/float64
-# list and scalar targets: 2**24+1 lost its odd bit going to int32/int64,
-# 1e-50 became False for bool, and int lists to float64 cast via float32
-# (upstream #4656).
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-python-dtype-narrowing.patch"
-# Compile scalar merging merged a scalar that is also a compiled output:
-# the output_map lookup then threw std::out_of_range (unordered_map::at)
-# and compiling a function returning both a value and a constant scalar
-# crashed (upstream #4658).
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-compile-scalar-output.patch"
-# The .npy loader read the header shape without validation: a negative or
-# overflowing dim from an untrusted file computed a wild total size
-# (upstream #4657).
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-npy-shape-validate.patch"
-# Integer floor_divide became one FloorDivide primitive instead of a
-# Divide/Remainder/Subtract subgraph (upstream #4642); the omarchy backend
-# implements FloorDivide::eval_gpu. Drop at the first pin at or past 2654664a3.
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-floor-divide.patch"
 # CPU comm primitives (AllReduce, AllGather, Recv, ReduceScatter): the queued
 # ring task writes the output through a raw pointer, so hold the output
 # until that task ran. A Depends-dropped all_gather output was unmapped
@@ -368,6 +289,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # series: its context lines span edits from the earlier fast.* patches.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-greedy-high-bits.patch"
+# 2-bit Lloyd-Max LM-head screen (shaders/lmhead_q2_screen.comp). Composed
+# fallback in fast.cpp chunks the dequant+GEMV over vocab rows. Applies
+# after greedy-high-bits: its hunks anchor on that patch's additions.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-lmhead-q2-screen.patch"
 # ring data sockets: MSG_NOSIGNAL writes (a dead peer returns EPIPE instead
 # of killing the process with SIGPIPE), EINTR/EWOULDBLOCK no longer count as
 # connection errors, idle waits poll the socket instead of spinning, and the
@@ -445,6 +371,13 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-cuda-quantize-strided-input.patch"
 
+# `__shared__` is a GNU attribute macro under HIP, so a C++11 alignas placed
+# after it lands among the decl-specifiers and ROCm 7.2's clang-21 rejects it
+# (Project Maya #1864: RX 7900 XTX / gfx1100 build stop). alignas-first is
+# accepted by nvcc, HIP clang, and SYCL alike.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-cuda-fp-quantize-alignas-order.patch"
+
 # InklingRelLogitsMask on raw relative states with the rel-head norm folded in
 # (fast::inkling_rel_logits_mask_norm), so the mask does not wait for
 # InklingQkvrConvNorm. Written against the tree above; the omarchy eval and
@@ -506,6 +439,25 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # is the per-part switch; the omarchy backend defines it, no_gpu returns false.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-inkling-predown-prefill.patch"
+# 0.33.0 API drift on patch-added and shared code: scaled_dot_product_attention
+# window_size arg, quantized_matmul optional global_scale, ScaledDotProductAttention
+# ctor/use_fallback has_sinks + window_size, gated_delta_update state_at +
+# intermediate_states, and the backend/gpu Metal include guard under omarchy.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-omarchy-033-api-port.patch"
+# M2Optimizer (arXiv:2612.29715): export the overlay module from
+# mlx.optimizers; the module itself arrives via overlay/python/.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-m2-optimizer.patch"
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-q2-mixed-constants.patch"
+# LFM3 gated-delta sequential path: extra-threadgroup SLC prefetch
+# (MLX_OMARCHY_GDN_SEQ_PF=1 adds one 128-thread threadgroup per (b,hv) that
+# streams the head's q/k/v/state/g/beta into the system cache ahead of the
+# compute threadgroups). Applies last in the series: its context is the
+# fully patched gated_delta_update.cpp.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-gdn-seq-slc-prefetch.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.

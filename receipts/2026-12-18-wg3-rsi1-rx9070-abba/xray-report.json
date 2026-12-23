@@ -1,0 +1,232 @@
+{
+ "schema": "coreglass/xray-report/v2",
+ "tools": [
+  "omarchy-mlx:gpu-profile",
+  "shaderdb:agx/xe-stats"
+ ],
+ "sources": [
+  "prof/gpu.ndjson",
+  "prof/radv.log"
+ ],
+ "attribution": [
+  {
+   "component": "gpu",
+   "label": "command buffer",
+   "value": 13999.87728,
+   "unit": "ms",
+   "prov": "measured",
+   "src": "prof/gpu.ndjson",
+   "share": 1.0,
+   "note": "1976 spans, avg 7085.0 us",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile"
+  },
+  {
+   "component": "host",
+   "label": "submit",
+   "value": 42.052,
+   "unit": "ms",
+   "prov": "measured",
+   "src": "prof/gpu.ndjson",
+   "share": 0.0023,
+   "note": "share of the process's profiled host time",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile"
+  },
+  {
+   "component": "host",
+   "label": "join wait",
+   "value": 14264.753,
+   "unit": "ms",
+   "prov": "measured",
+   "src": "prof/gpu.ndjson",
+   "share": 0.7857,
+   "note": "share of the process's profiled host time; includes waiting for the GPU",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile"
+  },
+  {
+   "component": "host",
+   "label": "command-buffer begin",
+   "value": 138.096,
+   "unit": "ms",
+   "prov": "measured",
+   "src": "prof/gpu.ndjson",
+   "share": 0.0076,
+   "note": "share of the process's profiled host time",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile"
+  },
+  {
+   "component": "gpu",
+   "label": "compute shader shader (1595 instrs)",
+   "value": 72,
+   "unit": "vgprs",
+   "prov": "measured",
+   "src": "prof/radv.log",
+   "note": "72 VGPRs / 108 SGPRs; 1224 alu; 1163 VALU; 61 SALU; 14 VMEM; 7 SMEM; 390761 latency cycles; 187652 inverse throughput; 20 max waves; 4096 B LDS",
+   "tool": "shaderdb:agx/xe-stats",
+   "tool_name": "shaderdb",
+   "tool_kind": "shaderdb:agx/xe-stats"
+  },
+  {
+   "component": "gpu",
+   "label": "compute shader shader (1575 instrs)",
+   "value": 36,
+   "unit": "vgprs",
+   "prov": "measured",
+   "src": "prof/radv.log",
+   "note": "36 VGPRs / 108 SGPRs; 1124 alu; 951 VALU; 173 SALU; 19 VMEM; 20 SMEM; 13363 latency cycles; 3895 inverse throughput; 32 max waves",
+   "tool": "shaderdb:agx/xe-stats",
+   "tool_name": "shaderdb",
+   "tool_kind": "shaderdb:agx/xe-stats"
+  },
+  {
+   "component": "gpu",
+   "label": "compute shader shader (288 instrs)",
+   "value": 24,
+   "unit": "vgprs",
+   "prov": "measured",
+   "src": "prof/radv.log",
+   "note": "24 VGPRs / 108 SGPRs; 180 alu; 94 VALU; 86 SALU; 4 VMEM; 6 SMEM; 54173 latency cycles; 6772 inverse throughput; 16 max waves",
+   "tool": "shaderdb:agx/xe-stats",
+   "tool_name": "shaderdb",
+   "tool_kind": "shaderdb:agx/xe-stats"
+  }
+ ],
+ "headroom": [
+  {
+   "label": "gpu busy in the trace window",
+   "value": 77.6,
+   "ceiling": 100.0,
+   "unit": "%",
+   "prov": "modeled",
+   "src": "prof/gpu.ndjson",
+   "headroom_pct": 22.4,
+   "factor": 1.289,
+   "note": "time covered by spans / first start to last end",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile"
+  },
+  {
+   "label": "spill-free shader share",
+   "value": 100.0,
+   "ceiling": 100.0,
+   "unit": "%",
+   "prov": "modeled",
+   "src": "prof/radv.log",
+   "headroom_pct": 0.0,
+   "factor": 1.0,
+   "note": "share of unique captured shaders with zero spill/fill ops",
+   "tool": "shaderdb:agx/xe-stats",
+   "tool_name": "shaderdb",
+   "tool_kind": "shaderdb:agx/xe-stats"
+  },
+  {
+   "label": "ALU instruction share",
+   "value": 73.10584152689415,
+   "ceiling": 100.0,
+   "unit": "%",
+   "prov": "measured",
+   "src": "prof/radv.log",
+   "headroom_pct": 26.9,
+   "factor": 1.368,
+   "note": "ALU ops as a share of all instructions across captured shaders",
+   "tool": "shaderdb:agx/xe-stats",
+   "tool_name": "shaderdb",
+   "tool_kind": "shaderdb:agx/xe-stats"
+  }
+ ],
+ "timeline": [
+  {
+   "tool": "omarchy-mlx",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "track": "gpu",
+   "label": null,
+   "spans": 1976,
+   "busy_ms": 13999.87728,
+   "wall_ms": 18046.29545,
+   "busy_pct": 77.6,
+   "median_us": 9937.8,
+   "p99_us": 14630.56,
+   "prov": "measured",
+   "src": "prof/gpu.ndjson"
+  }
+ ],
+ "compile": [
+  {
+   "tool": "shaderdb",
+   "tool_name": "shaderdb",
+   "tool_kind": "shaderdb:agx/xe-stats",
+   "target": "shader",
+   "label": "unique shaders",
+   "value": 3,
+   "unit": "shaders",
+   "prov": "measured",
+   "src": "prof/radv.log"
+  },
+  {
+   "tool": "shaderdb",
+   "tool_name": "shaderdb",
+   "tool_kind": "shaderdb:agx/xe-stats",
+   "target": "shader",
+   "label": "spill-free shaders",
+   "value": 3,
+   "unit": "shaders",
+   "prov": "measured",
+   "src": "prof/radv.log"
+  },
+  {
+   "tool": "shaderdb",
+   "tool_name": "shaderdb",
+   "tool_kind": "shaderdb:agx/xe-stats",
+   "target": "shader",
+   "label": "spill and fill ops, all shaders",
+   "value": 0,
+   "unit": "spilled regs",
+   "prov": "measured",
+   "src": "prof/radv.log"
+  },
+  {
+   "tool": "shaderdb",
+   "tool_name": "shaderdb",
+   "tool_kind": "shaderdb:agx/xe-stats",
+   "target": "shader",
+   "label": "largest register count",
+   "value": 72,
+   "unit": "vgprs",
+   "prov": "measured",
+   "src": "prof/radv.log"
+  },
+  {
+   "tool": "shaderdb",
+   "tool_name": "shaderdb",
+   "tool_kind": "shaderdb:agx/xe-stats",
+   "target": "shader",
+   "label": "largest scratch",
+   "value": 0,
+   "unit": "B",
+   "prov": "measured",
+   "src": "prof/radv.log"
+  },
+  {
+   "tool": "shaderdb",
+   "tool_name": "shaderdb",
+   "tool_kind": "shaderdb:agx/xe-stats",
+   "target": "shader",
+   "label": "ALU instructions, all shaders",
+   "value": 2528,
+   "unit": "instrs",
+   "prov": "measured",
+   "src": "prof/radv.log"
+  }
+ ],
+ "flags": [],
+ "skipped": []
+}

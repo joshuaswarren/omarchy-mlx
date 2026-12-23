@@ -1,0 +1,12 @@
+lp-Qwen3-14B-4bit-128.npy lp-Qwen3-14B-4bit-256.npy lp-Qwen3-14B-4bit-64.npy lp-Qwen3-14B-4bit-default.npy lp-Qwen3-8B-4bit-128.npy lp-Qwen3-8B-4bit-256.npy lp-Qwen3-8B-4bit-512.npy lp-Qwen3-8B-4bit-64.npy lp-Qwen3-8B-4bit-default.npy 
+== Qwen3-8B-4bit vs step 64
+base lp-Qwen3-8B-4bit-64.npy: 151936 logprobs, top1=3197
+lp-Qwen3-8B-4bit-default.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-Qwen3-8B-4bit-128.npy: differing=61467  max_abs=5.000e-01  max_abs_in_top100=2.500e-01  max_ulp=196608.0  top1_equal=True  top5_set_equal=True
+lp-Qwen3-8B-4bit-256.npy: differing=61467  max_abs=5.000e-01  max_abs_in_top100=2.500e-01  max_ulp=196608.0  top1_equal=True  top5_set_equal=True
+lp-Qwen3-8B-4bit-512.npy: differing=61467  max_abs=5.000e-01  max_abs_in_top100=2.500e-01  max_ulp=196608.0  top1_equal=True  top5_set_equal=True
+== Qwen3-14B-4bit vs step 64
+base lp-Qwen3-14B-4bit-64.npy: 151936 logprobs, top1=3197
+lp-Qwen3-14B-4bit-default.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-Qwen3-14B-4bit-128.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-Qwen3-14B-4bit-256.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True

@@ -227,7 +227,7 @@ TEST_CASE("sdpa GQA matches host math at the upstream failing shapes") {
         q,
         k,
         v,
-        static_cast<float>(scale),
+        static_cast<float>(scale), -1,
         test.causal ? std::string("causal") : std::string(""),
         std::nullopt,
         std::nullopt,

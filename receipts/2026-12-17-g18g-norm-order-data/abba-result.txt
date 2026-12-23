@@ -1,0 +1,36 @@
+leg arm   tok/s (median of reps)             reps  resolved step  peak GiB
+  1   B                   117.69 [117.845, 117.537]             []     6.597
+  2   A                   115.02 [114.448, 115.601]             []      6.52
+  3   A                   112.05 [112.463, 111.63]             []     6.589
+  4   B                   109.50 [111.465, 107.537]             []      6.34
+  5   B                   109.78 [110.35, 109.208]             []     6.386
+  6   A                   111.49 [110.828, 112.159]             []     6.486
+  7   A                   113.00 [112.52, 113.49]             []     6.529
+  8   B                   113.64 [113.14, 114.147]             []     6.305
+  9   B                   113.72 [112.434, 115.016]             []     6.517
+ 10   A                   114.02 [114.164, 113.872]             []     6.567
+ 11   A                   114.24 [115.035, 113.449]             []     6.633
+ 12   B                   114.73 [114.79, 114.678]             []     6.517
+
+legs: A=6 B=6
+A median 113.51 mean 113.30 range 111.49-115.02
+B median 113.68 mean 113.18 range 109.50-117.69
+B/A of medians 1.0015   B/A of means 0.9989
+round 1 (B A A B): A 113.54  B 113.60  B/A 1.0005
+round 2 (B A A B): A 112.25  B 111.71  B/A 0.9952
+round 3 (B A A B): A 114.13  B 114.23  B/A 1.0009
+resolved steps  A: [()]  B: [()]
+mlx wheel       A: ['0.32.4.dev202612171214+0d8d5d3276']  B: ['0.32.4.dev202612171539+97d2f10c7c']
+mlx_lm tree     A: ['$BASE_VENV/lib/python3.14/site-packages/mlx_lm']  B: ['$CAND_VENV/lib/python3.14/site-packages/mlx_lm']
+first-token logprobs sha16  A: ['5d3554411856bfac']  B: ['7db1b4e6fffc12de']
+greedy ids sha16            A: ['350fa051a349b1f2']  B: ['350fa051a349b1f2']
+peak GiB  A: [6.486, 6.52, 6.529, 6.567, 6.589, 6.633]  B: [6.305, 6.34, 6.386, 6.517, 6.597]
+
+== first-token logprobs vs the baseline at step 64 (today's default)
+base lp-ref-A64.npy: 151936 logprobs, top1=3197
+lp-leg1-B.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-leg12-B.npy: differing=0  max_abs=0.000e+00  max_abs_in_top100=0.000e+00  max_ulp=0.0  top1_equal=True  top5_set_equal=True
+lp-leg2-A.npy: differing=61467  max_abs=5.000e-01  max_abs_in_top100=2.500e-01  max_ulp=196608.0  top1_equal=True  top5_set_equal=True
+lp-leg11-A.npy: differing=61467  max_abs=5.000e-01  max_abs_in_top100=2.500e-01  max_ulp=196608.0  top1_equal=True  top5_set_equal=True
+
+reference leg (baseline wheel, step 64): 95.681, 95.511 tok/s

@@ -1,0 +1,8 @@
+start 2026-12-17T16:25:03Z host=<test board> kernel=7.3.0-m6-union+ boot=64fcdda3
+dmesg lines readable: 2101  timeouts so far: 0  disk free: 18G
+run step=64 norm_apple_2560=default rc=0 timeouts_delta=0
+run step=64 norm_apple_2560=off rc=0 timeouts_delta=0
+run step=256 norm_apple_2560=off rc=0 timeouts_delta=0
+timeouts total: 0
+disk after: /dev/nvme0n1p6  253G  232G   18G  93% /
+end 2026-12-17T16:27:37Z

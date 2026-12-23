@@ -26,7 +26,7 @@ except ValueError:
     STREAM_GB_CAP = 20.0
 
 
-def load(path, stream="all", cache_gb=8.0):
+def load(path, stream="all", cache_gb=8.0, host_cache_gb=None, aligned_pack=None):
     """(model, tokenizer, store): the model with every MoE layer streaming (stream="all") or resident ("none")."""
     import mlx.core as mx
     from mlx_lm.utils import load_model, load_tokenizer
@@ -43,7 +43,15 @@ def load(path, stream="all", cache_gb=8.0):
             print(f"streaming: expert cache clamped to {STREAM_GB_CAP:.0f} GiB (ERGO_STREAM_GB_MAX)", file=sys.stderr)
             cache_gb = STREAM_GB_CAP
         moe = {i for i, layer in enumerate(model.model.layers) if hasattr(layer.mlp, "switch_mlp")}
-        store = stream_experts(model, path, moe, int(cache_gb * 2**30))
+        host_bytes = int(host_cache_gb * 2**30) if host_cache_gb is not None else None
+        store = stream_experts(
+            model,
+            path,
+            moe,
+            int(cache_gb * 2**30),
+            host_cache_bytes=host_bytes,
+            aligned_pack_dir=aligned_pack,
+        )
     # One mx.eval of ~47 GiB trips the Metal command-buffer watchdog on macOS; staged per-layer eval stays under it.
     for layer in model.model.layers:
         if layer is not None:
@@ -102,6 +110,10 @@ def main(argv=None):
     p.add_argument("--seed", type=int)
     p.add_argument("--stream", choices=["all", "none"], default="all")
     p.add_argument("--stream-gb", type=float, default=8.0, help="device expert cache, GiB")
+    p.add_argument("--host-cache-gb", type=float, default=None,
+                   help="inclusive host RAM expert cache, GiB (enables LUMI GPU<=Host<=SSD + wave prefill)")
+    p.add_argument("--aligned-pack", default=None,
+                   help="path to a 4 KiB-aligned LUMI expert-row pack directory (lumi_index.json)")
     p.add_argument("--prefill-step", type=int, default=None,
                    help="prompt chunk size; default 8 positions when streaming, library default otherwise")
     p.add_argument("--raw", action="store_true", help="send the prompt as is, without the chat template")
@@ -114,7 +126,7 @@ def main(argv=None):
 
     print(_provenance(), flush=True)
     t0 = time.perf_counter()
-    model, tokenizer, store = load(a.model, a.stream, a.stream_gb)
+    model, tokenizer, store = load(a.model, a.stream, a.stream_gb, a.host_cache_gb, a.aligned_pack)
     print(f"loaded in {time.perf_counter() - t0:.1f} s, active {mx.get_active_memory() / 2**30:.2f} GiB", flush=True)
     if a.seed is not None:
         mx.random.seed(a.seed)

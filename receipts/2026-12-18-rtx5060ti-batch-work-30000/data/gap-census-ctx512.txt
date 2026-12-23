@@ -1,0 +1,4 @@
+dispatches=28448 tokens=128 overlapping-pairs=0
+per token: busy=6.516 ms span=14.523 ms idle=8.007 ms
+same-submit   n= 27940 per-token= 220.0 sum/token=   179.0 us median=  0.35 p90=   1.79 p99=    2.56 max=      3.6 us
+cross-submit  n=   507 per-token=   4.0 sum/token=  7828.2 us median=1885.60 p90=1904.00 p99= 2111.33 max=  16928.6 us

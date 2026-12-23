@@ -1,7 +1,8 @@
-diff -uNr a/mlx/backend/cpu/CMakeLists.txt b/mlx/backend/cpu/CMakeLists.txt
+diff --git a/mlx/backend/cpu/CMakeLists.txt b/mlx/backend/cpu/CMakeLists.txt
+index ee7cc20..6329e7d 100644
 --- a/mlx/backend/cpu/CMakeLists.txt
 +++ b/mlx/backend/cpu/CMakeLists.txt
-@@ -60,6 +60,7 @@
+@@ -60,6 +60,7 @@ target_sources(
            ${CMAKE_CURRENT_SOURCE_DIR}/quantized.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/reduce.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/scan.cpp
@@ -9,7 +10,7 @@ diff -uNr a/mlx/backend/cpu/CMakeLists.txt b/mlx/backend/cpu/CMakeLists.txt
            ${CMAKE_CURRENT_SOURCE_DIR}/select.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/softmax.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/logsumexp.cpp
-@@ -82,6 +83,35 @@
+@@ -82,6 +83,35 @@ else()
                               ${CMAKE_CURRENT_SOURCE_DIR}/gemms/simd_bf16.cpp)
  endif()
  
@@ -45,10 +46,11 @@ diff -uNr a/mlx/backend/cpu/CMakeLists.txt b/mlx/backend/cpu/CMakeLists.txt
  if(IOS)
    target_sources(mlx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../no_cpu/compiled.cpp)
  else()
-diff -uNr a/mlx/backend/cpu/quantized.cpp b/mlx/backend/cpu/quantized.cpp
+diff --git a/mlx/backend/cpu/quantized.cpp b/mlx/backend/cpu/quantized.cpp
+index 7cb1212..d941eb0 100644
 --- a/mlx/backend/cpu/quantized.cpp
 +++ b/mlx/backend/cpu/quantized.cpp
-@@ -5,6 +5,7 @@
+@@ -7,6 +7,7 @@
  #include "mlx/backend/cpu/copy.h"
  #include "mlx/backend/cpu/encoder.h"
  #include "mlx/backend/cpu/simd/simd.h"
@@ -56,7 +58,7 @@ diff -uNr a/mlx/backend/cpu/quantized.cpp b/mlx/backend/cpu/quantized.cpp
  #include "mlx/backend/cpu/unary.h"
  #include "mlx/backend/cpu/unary_ops.h"
  #include "mlx/fast_primitives.h"
-@@ -316,6 +317,16 @@
+@@ -323,6 +324,16 @@ void _qmm_dispatch_transpose(
    if (transposed_w) {
      // the simd size must be a multiple of the number of elements per word
      if constexpr (32 % bits == 0 && simd::max_size<T> % (32 / bits) == 0) {
@@ -73,7 +75,7 @@ diff -uNr a/mlx/backend/cpu/quantized.cpp b/mlx/backend/cpu/quantized.cpp
        _qmm_t_simd<T, bits, group_size>(result, x, w, scales, biases, M, N, K);
      } else {
        _qmm_t<T, bits, group_size>(result, x, w, scales, biases, M, N, K);
-@@ -646,6 +646,15 @@
+@@ -656,6 +667,16 @@ void fp_qmm_dispatch_transpose(
    if (transposed_w) {
      // the simd size must be a multiple of the number of elements per word
      if constexpr (simd::max_size<T> % 8 == 0) {
@@ -81,11 +83,12 @@ diff -uNr a/mlx/backend/cpu/quantized.cpp b/mlx/backend/cpu/quantized.cpp
 +      // transposed-w kernels to the LUTI4 (e2m1) and e4m3-convert paths in
 +      // sme_qmm.cpp. The gate returns false on every other platform.
 +      if constexpr (std::is_same_v<T, bfloat16_t>) {
-+        if (cpu::sme::fp_qmm_t_sme_bf16(
++        if (inv_scale_enc == 1.0f &&
++            cpu::sme::fp_qmm_t_sme_bf16(
 +                result, x, w, scales, M, N, K, group_size, bits)) {
 +          return;
 +        }
 +      }
-       fp_qmm_t_simd<T, group_size, bits>(result, x, w, scales, M, N, K);
+       fp_qmm_t_simd<T, group_size, bits>(
+           result, x, w, scales, M, N, K, inv_scale_enc);
      } else {
-       fp_qmm_t<T, group_size, bits>(result, x, w, scales, M, N, K);

@@ -1,0 +1,4 @@
+N=512: B median 1663.25  A median 1696.53  delta +2.00%  legs=12 ids=['28d442e7712961ed'] identical=True devices=['Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)']
+N=2048: B median 2151.44  A median 2207.70  delta +2.61%  legs=12 ids=['e6502041557613ef'] identical=True devices=['Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)']
+N=4096: B median 2125.72  A median 2170.78  delta +2.12%  legs=12 ids=['d6d852beb8420ff7'] identical=True devices=['Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)']
+N=8192: B median 1662.95  A median 1664.56  delta +0.10%  legs=12 ids=['3a1806509dd5d968'] identical=True devices=['Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)']

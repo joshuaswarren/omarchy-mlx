@@ -1,22 +1,78 @@
---- a/mlx/fast_primitives.h
-+++ b/mlx/fast_primitives.h
-@@ -797,7 +797,12 @@
-       const int Hv,
-       const int Dv,
-       const bool has_mask,
--      Stream s);
-+      Stream s,
-+      // Raw-gates decode calls pass true so a backend can admit the fused
-+      // decode kernels where its forward/prefill family still composes
-+      // (G18G: decode verified on whitelisted driver builds, forward
-+      // still miscomputes). Every other caller keeps the default.
-+      const bool raw_gates = false);
+diff --git a/mlx/backend/cuda/primitives.cpp b/mlx/backend/cuda/primitives.cpp
+index 4bb216c..0f86e61 100644
+--- a/mlx/backend/cuda/primitives.cpp
++++ b/mlx/backend/cuda/primitives.cpp
+@@ -24,6 +24,17 @@ namespace mlx::core {
+     throw std::runtime_error(#func " has no CUDA implementation.");   \
+   }
  
-   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
-       override {
++bool fast::GatedDeltaUpdate::use_fallback(
++    const int Hk,
++    const int Dk,
++    const int Hv,
++    const int Dv,
++    const bool has_mask,
++    Stream s,
++    const bool raw_gates) {
++  return true;
++}
++
+ bool fast::GatedDeltaUpdateVJP::use_fallback(
+     const int Hk,
+     const int Dk,
+diff --git a/mlx/backend/metal/gated_delta_update.cpp b/mlx/backend/metal/gated_delta_update.cpp
+index 04933b3..8a827f7 100644
+--- a/mlx/backend/metal/gated_delta_update.cpp
++++ b/mlx/backend/metal/gated_delta_update.cpp
+@@ -81,12 +81,13 @@ array scratch_alloc(Shape shape, Dtype dt, const Stream& s) {
+ } // namespace
+ 
+ bool GatedDeltaUpdate::use_fallback(
+-    int Hk,
+-    int Dk,
+-    int Hv,
+-    int Dv,
+-    bool has_mask,
+-    Stream s) {
++    const int Hk,
++    const int Dk,
++    const int Hv,
++    const int Dv,
++    const bool has_mask,
++    Stream s,
++    const bool raw_gates) {
+   if (s.device == Device::cpu) {
+     return true;
+   }
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index a10f941..0220b18 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -55,12 +55,13 @@ bool fast::ScaledDotProductAttention::supports_bool_mask() {
+ }
+ 
+ bool fast::GatedDeltaUpdate::use_fallback(
+-    int Hk,
+-    int Dk,
+-    int Hv,
+-    int Dv,
+-    bool has_mask,
+-    Stream s) {
++    const int Hk,
++    const int Dk,
++    const int Hv,
++    const int Dv,
++    const bool has_mask,
++    Stream s,
++    const bool raw_gates) {
+   return true;
+ }
+ 
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 30b140b..fa85b34 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2514,7 +2514,8 @@
+@@ -2517,7 +2517,8 @@ std::vector<array> gated_delta_update_raw(
      auto out = stack(outputs, 1, s);
      return std::vector<array>{out, astype(state, inputs[7].dtype(), s)};
    };
@@ -26,39 +82,28 @@
      auto result = array::make_arrays(
          /* output shapes */ {{B, T, Hv, Dv}, {B, Hv, Dv, Dk}},
          /* dtypes */ {out_dtype, state_dtype},
---- a/mlx/backend/cuda/primitives.cpp
-+++ b/mlx/backend/cuda/primitives.cpp
-@@ -30,7 +30,8 @@
-     const int Hv,
-     const int Dv,
-     const bool has_mask,
--    Stream s) {
-+    Stream s,
-+    const bool raw_gates) {
-   return true;
- }
- 
---- a/mlx/backend/metal/gated_delta_update.cpp
-+++ b/mlx/backend/metal/gated_delta_update.cpp
-@@ -71,7 +71,8 @@
-     const int Hv,
-     const int Dv,
-     const bool has_mask,
--    Stream s) {
-+    Stream s,
-+    const bool raw_gates) {
-   if (s.device == Device::cpu) {
-     return true;
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 429d3af..31d89d8 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -774,8 +774,18 @@ class GatedDeltaUpdate : public Custom {
+     return raw_gates_;
    }
---- a/mlx/backend/no_gpu/primitives.cpp
-+++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -59,7 +59,8 @@
-     const int Hv,
-     const int Dv,
-     const bool has_mask,
--    Stream s) {
-+    Stream s,
-+    const bool raw_gates) {
-   return true;
- }
  
+-  static bool
+-  use_fallback(int Hk, int Dk, int Hv, int Dv, bool has_mask, Stream s);
++  static bool use_fallback(
++      const int Hk,
++      const int Dk,
++      const int Hv,
++      const int Dv,
++      const bool has_mask,
++      Stream s,
++      // Raw-gates decode calls pass true so a backend can admit the fused
++      // decode kernels where its forward/prefill family still composes
++      // (G18G: decode verified on whitelisted driver builds, forward
++      // still miscomputes). Every other caller keeps the default.
++      const bool raw_gates = false);
+ 
+   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
+       override {

@@ -278,10 +278,13 @@ void main() {
   for (uint group = gl_GlobalInvocationID.x; group < params.count;
        group += stride) {
     uint input_base = params.lhs_offset + group * group_size;
-    float amax = 0.0;
+    // Magnitude reduce in the IEEE-754 uint domain: a NaN in the group wins
+    // the reduce and surfaces in scale_dec like the CPU reduce (see quantize_int8_act.comp).
+    uint umax = 0u;
     for (uint lane = 0u; lane < group_size; ++lane) {
-      amax = max(amax, abs(LOAD_VALUE(input_data.values[input_base + lane])));
+      umax = max(umax, floatBitsToUint(LOAD_VALUE(input_data.values[input_base + lane])) & 0x7fffffffu);
     }
+    float amax = uintBitsToFloat(umax);
     float scale_dec = amax / maxval;
     uint q_scale;
     float decoded;

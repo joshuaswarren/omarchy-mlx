@@ -1,0 +1,3 @@
+samples=1810 at 1 Hz; utilization>0 in 1597; >=90% in 581; max=100%
+while utilization>0: median 85%, mean 65%
+sm clock max 2977 MHz; power max 133.4 W, median while busy 28.8 W

@@ -1,6 +1,8 @@
+diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
+index 37a8db7..a2b28cb 100644
 --- a/mlx/transforms.cpp
 +++ b/mlx/transforms.cpp
-@@ -13,6 +13,7 @@
+@@ -14,6 +14,7 @@
  #include "mlx/backend/gpu/eval.h"
  #ifdef MLX_OMARCHY_BACKEND
  #include "mlx/backend/omarchy/fused_chain.h"
@@ -8,9 +10,9 @@
  #endif
  #include "mlx/fence.h"
  #include "mlx/memory.h"
-@@ -209,6 +210,9 @@
+@@ -275,6 +276,9 @@ array eval_impl(std::vector<array> outputs, bool async) {
      // Build the tape in BFS order with a width limit
-     int max_width = env::bfs_max_width();
+     int max_width = config::get("MLX_BFS_MAX_WIDTH", 20);
      dfs = std::stack<std::pair<std::reference_wrapper<array>, int>>();
 +    omarchy::timeline::ScopedEvent tl_tape(
 +        omarchy::timeline::Kind::Enqueue,
@@ -18,7 +20,7 @@
      tape.push_back(synchronizer);
      for (int i = 0; !cache.empty() && (i < tape.size() || !dfs.empty());) {
        auto& a = (i >= tape.size()) ? dfs.top().first.get() : tape[i];
-@@ -254,13 +258,24 @@
+@@ -320,13 +324,24 @@ array eval_impl(std::vector<array> outputs, bool async) {
    }
  
  #ifdef MLX_OMARCHY_BACKEND

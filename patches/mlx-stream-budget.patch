@@ -1,6 +1,169 @@
+diff --git a/benchmarks/python/stream_budget_bench.py b/benchmarks/python/stream_budget_bench.py
+new file mode 100644
+index 0000000..c278288
+--- /dev/null
++++ b/benchmarks/python/stream_budget_bench.py
+@@ -0,0 +1,155 @@
++# Copyright © 2026 Apple Inc.
++# Ported for Omarchy Vulkan backend (ml-explore/mlx#5133).
++
++import argparse
++import threading
++import time
++
++import mlx.core as mx
++import mlx.nn as nn
++import mlx.optimizers as optim
++
++
++def mlp(dim, layers):
++    blocks = []
++    for _ in range(layers):
++        blocks += [nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim)]
++    return nn.Sequential(*blocks)
++
++
++def make_serving(dim, layers):
++    # One token through a stack of MLPs, like a decode step.
++    model = mlp(dim, layers)
++    model.set_dtype(mx.float16)
++    mx.eval(model.parameters())
++    return model, mx.random.normal((1, dim)).astype(mx.float16)
++
++
++def make_training(dim, layers, tokens):
++    model = mlp(dim, layers)
++    opt = optim.SGD(learning_rate=1e-4)
++    x = mx.random.normal((tokens, dim))
++    y = mx.random.normal((tokens, dim))
++    mx.eval(model.parameters(), x, y)
++
++    def loss_fn(model, x, y):
++        return nn.losses.mse_loss(model(x), y)
++
++    loss_and_grad = nn.value_and_grad(model, loss_fn)
++
++    def step():
++        loss, grads = loss_and_grad(model, x, y)
++        opt.update(model, grads)
++        mx.eval(loss, model.parameters(), opt.state)
++
++    return step
++
++
++def train_worker(step, budget, ready, stop, times, streams):
++    s = mx.new_stream(mx.gpu)
++    streams.append(s)
++    if budget is not None:
++        mx.set_stream_budget(s, *budget)
++    with mx.stream(s):
++        # warm-up
++        for _ in range(3):
++            step()
++        ready.set()
++        while not stop.is_set():
++            step()
++            times.append(time.perf_counter())
++
++
++def serve(model, x, n_tokens):
++    s = mx.new_stream(mx.gpu)
++    with mx.stream(s):
++        # warm-up
++        for _ in range(20):
++            mx.eval(model(x))
++        latencies = []
++        for _ in range(n_tokens):
++            tic = time.perf_counter()
++            mx.eval(model(x))
++            latencies.append((time.perf_counter() - tic) * 1e3)
++    return latencies, s
++
++
++def run(mode, serving, train_step, budget, n_tokens):
++    times, streams, worker = [], [], None
++    usage0 = 0.0
++    stop = threading.Event()
++    if train_step is not None:
++        ready = threading.Event()
++        worker = threading.Thread(
++            target=train_worker,
++            args=(train_step, budget, ready, stop, times, streams),
++            daemon=True,
++        )
++        worker.start()
++        ready.wait()
++        usage0 = mx.get_stream_usage(streams[0])
++
++    tic = time.perf_counter()
++    latencies, serve_stream = serve(*serving, n_tokens)
++    toc = time.perf_counter()
++
++    # GPU time of each stream as a share of total time. The streams can
++    # overlap on the GPU, so the shares can sum up to more than 1.
++    total_ms = (toc - tic) * 1e3
++    serve_share = mx.get_stream_usage(serve_stream) / total_ms
++    steps_per_s = share = None
++    if worker is not None:
++        share = (mx.get_stream_usage(streams[0]) - usage0) / total_ms
++        stop.set()
++        if budget is not None:
++            mx.clear_stream_budget(streams[0])
++        worker.join()
++        n = sum(tic <= t <= toc for t in times)
++        steps_per_s = n / (toc - tic)
++
++    latencies.sort()
++    p50 = latencies[len(latencies) // 2]
++    p99 = latencies[int(len(latencies) * 0.99)]
++    train = "-" if steps_per_s is None else f"{steps_per_s:.2f}"
++    gpu = "-" if share is None else f"{share:.2f}"
++    print(
++        f"{mode:<32} {p50:>14.3f} {p99:>14.3f} {serve_share:>16.2f} "
++        f"{train:>14} {gpu:>16}",
++        flush=True,
++    )
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(
++        description="Serving latency next to training, with and without a "
++        "GPU time budget on the training stream."
++    )
++    parser.add_argument("--budget", type=float, default=300.0, help="ms per period")
++    parser.add_argument("--period", type=float, default=1000.0, help="ms")
++    parser.add_argument("--tokens", type=int, default=5000)
++    parser.add_argument("--serve-dim", type=int, default=2048)
++    parser.add_argument("--serve-layers", type=int, default=8)
++    parser.add_argument("--train-dim", type=int, default=2048)
++    parser.add_argument("--train-layers", type=int, default=4)
++    parser.add_argument("--train-tokens", type=int, default=1024)
++    args = parser.parse_args()
++
++    serving = make_serving(args.serve_dim, args.serve_layers)
++    train_step = make_training(args.train_dim, args.train_layers, args.train_tokens)
++    budget = (args.budget, args.period)
++
++    print(
++        f"{'mode':<32} {'serve p50 (ms)':>14} {'serve p99 (ms)':>14} "
++        f"{'serve GPU share':>16} {'train steps/s':>14} {'train GPU share':>16}",
++        flush=True,
++    )
++    print("-" * 111, flush=True)
++    run("serving alone", serving, None, None, args.tokens)
++    run("serving + training", serving, train_step, None, args.tokens)
++    run(
++        f"serving + training ({args.budget:g}/{args.period:g} ms)",
++        serving,
++        train_step,
++        budget,
++        args.tokens,
++    )
+diff --git a/docs/src/python/devices_and_streams.rst b/docs/src/python/devices_and_streams.rst
+index e1041a3..028276e 100644
 --- a/docs/src/python/devices_and_streams.rst
 +++ b/docs/src/python/devices_and_streams.rst
-@@ -21,5 +21,9 @@
+@@ -22,5 +22,9 @@ Devices and Streams
     stream
     synchronize
     clear_streams
@@ -10,9 +173,46 @@
 +   get_stream_usage
     device_count
     device_info
+diff --git a/mlx/backend/cuda/eval.cpp b/mlx/backend/cuda/eval.cpp
+index 16a3f35..e1922c2 100644
+--- a/mlx/backend/cuda/eval.cpp
++++ b/mlx/backend/cuda/eval.cpp
+@@ -120,4 +120,30 @@ void clear_streams() {
+   }
+ }
+ 
++void set_stream_budget(Stream, double, double) {
++  throw std::runtime_error(
++      "[set_stream_budget] The stream budget is not supported on the CUDA backend.");
++}
++
++void clear_stream_budget(Stream) {
++  throw std::runtime_error(
++      "[clear_stream_budget] The stream budget is not supported on the CUDA backend.");
++}
++
++void reset_stream_budget(Stream) {
++  throw std::runtime_error(
++      "[reset_stream_budget] The stream budget is not supported on the CUDA backend.");
++}
++
++double get_stream_usage(Stream) {
++  throw std::runtime_error(
++      "[get_stream_usage] The stream usage is not supported on the CUDA backend.");
++}
++
++bool check_budget(Stream) {
++  return true;
++}
++
++void wait_for_budget(Stream) {}
++
+ } // namespace mlx::core::gpu
+diff --git a/mlx/backend/gpu/eval.h b/mlx/backend/gpu/eval.h
+index 24b8e37..faed4e0 100644
 --- a/mlx/backend/gpu/eval.h
 +++ b/mlx/backend/gpu/eval.h
-@@ -18,4 +18,13 @@
+@@ -18,4 +18,13 @@ void finalize(Stream s);
  void synchronize(Stream s);
  void clear_streams();
  
@@ -26,9 +226,46 @@
 +void wait_for_budget(Stream s);
 +
  } // namespace mlx::core::gpu
+diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
+index 16fcab7..ffd2b87 100644
+--- a/mlx/backend/metal/eval.cpp
++++ b/mlx/backend/metal/eval.cpp
+@@ -110,4 +110,30 @@ void clear_streams() {
+   }
+ }
+ 
++void set_stream_budget(Stream, double, double) {
++  throw std::runtime_error(
++      "[set_stream_budget] The stream budget is not supported on this Metal build.");
++}
++
++void clear_stream_budget(Stream) {
++  throw std::runtime_error(
++      "[clear_stream_budget] The stream budget is not supported on this Metal build.");
++}
++
++void reset_stream_budget(Stream) {
++  throw std::runtime_error(
++      "[reset_stream_budget] The stream budget is not supported on this Metal build.");
++}
++
++double get_stream_usage(Stream) {
++  throw std::runtime_error(
++      "[get_stream_usage] The stream usage is not supported on this Metal build.");
++}
++
++bool check_budget(Stream) {
++  return true;
++}
++
++void wait_for_budget(Stream) {}
++
+ } // namespace mlx::core::gpu
+diff --git a/mlx/backend/no_gpu/eval.cpp b/mlx/backend/no_gpu/eval.cpp
+index e64e3ac..039adbc 100644
 --- a/mlx/backend/no_gpu/eval.cpp
 +++ b/mlx/backend/no_gpu/eval.cpp
-@@ -33,4 +33,33 @@
+@@ -33,4 +33,33 @@ void synchronize(Stream) {
  
  void clear_streams() {}
  
@@ -62,94 +299,8 @@
 +}
 +
  } // namespace mlx::core::gpu
---- a/mlx/backend/cuda/eval.cpp
-+++ b/mlx/backend/cuda/eval.cpp
-@@ -95,4 +95,30 @@
-   }
- }
- 
-+void set_stream_budget(Stream, double, double) {
-+  throw std::runtime_error(
-+      "[set_stream_budget] The stream budget is not supported on the CUDA backend.");
-+}
-+
-+void clear_stream_budget(Stream) {
-+  throw std::runtime_error(
-+      "[clear_stream_budget] The stream budget is not supported on the CUDA backend.");
-+}
-+
-+void reset_stream_budget(Stream) {
-+  throw std::runtime_error(
-+      "[reset_stream_budget] The stream budget is not supported on the CUDA backend.");
-+}
-+
-+double get_stream_usage(Stream) {
-+  throw std::runtime_error(
-+      "[get_stream_usage] The stream usage is not supported on the CUDA backend.");
-+}
-+
-+bool check_budget(Stream) {
-+  return true;
-+}
-+
-+void wait_for_budget(Stream) {}
-+
- } // namespace mlx::core::gpu
---- a/mlx/backend/metal/eval.cpp
-+++ b/mlx/backend/metal/eval.cpp
-@@ -87,4 +87,30 @@
-   }
- }
- 
-+void set_stream_budget(Stream, double, double) {
-+  throw std::runtime_error(
-+      "[set_stream_budget] The stream budget is not supported on this Metal build.");
-+}
-+
-+void clear_stream_budget(Stream) {
-+  throw std::runtime_error(
-+      "[clear_stream_budget] The stream budget is not supported on this Metal build.");
-+}
-+
-+void reset_stream_budget(Stream) {
-+  throw std::runtime_error(
-+      "[reset_stream_budget] The stream budget is not supported on this Metal build.");
-+}
-+
-+double get_stream_usage(Stream) {
-+  throw std::runtime_error(
-+      "[get_stream_usage] The stream usage is not supported on this Metal build.");
-+}
-+
-+bool check_budget(Stream) {
-+  return true;
-+}
-+
-+void wait_for_budget(Stream) {}
-+
- } // namespace mlx::core::gpu
---- a/mlx/stream.h
-+++ b/mlx/stream.h
-@@ -63,4 +63,19 @@
- /* Destroy all streams created in current thread. */
- MLX_API void clear_streams();
- 
-+/**
-+ * Limit the GPU time of a stream to budget_ms in each window of period_ms.
-+ * A budget of 0 pauses the stream.
-+ */
-+MLX_API void set_stream_budget(Stream s, double budget_ms, double period_ms);
-+
-+/** Remove the GPU time limit of a stream. */
-+MLX_API void clear_stream_budget(Stream s);
-+
-+/** Start a new budget window of a stream now. */
-+MLX_API void reset_stream_budget(Stream s);
-+
-+/** Get the GPU time in milliseconds that a stream has used. */
-+MLX_API double get_stream_usage(Stream s);
-+
- } // namespace mlx::core
+diff --git a/mlx/stream.cpp b/mlx/stream.cpp
+index 902015c..a4cbca3 100644
 --- a/mlx/stream.cpp
 +++ b/mlx/stream.cpp
 @@ -7,6 +7,7 @@
@@ -160,7 +311,7 @@
  #include <map>
  #include <optional>
  #include <shared_mutex>
-@@ -110,4 +111,44 @@
+@@ -110,4 +111,44 @@ Stream stream_from_thread_local_stream(ThreadLocalStream tls) {
    return it->second;
  }
  
@@ -205,9 +356,35 @@
 +}
 +
  } // namespace mlx::core
+diff --git a/mlx/stream.h b/mlx/stream.h
+index d21026b..9ccefd7 100644
+--- a/mlx/stream.h
++++ b/mlx/stream.h
+@@ -70,4 +70,19 @@ MLX_API void synchronize(ThreadLocalStream);
+ /* Destroy all streams created in current thread. */
+ MLX_API void clear_streams();
+ 
++/**
++ * Limit the GPU time of a stream to budget_ms in each window of period_ms.
++ * A budget of 0 pauses the stream.
++ */
++MLX_API void set_stream_budget(Stream s, double budget_ms, double period_ms);
++
++/** Remove the GPU time limit of a stream. */
++MLX_API void clear_stream_budget(Stream s);
++
++/** Start a new budget window of a stream now. */
++MLX_API void reset_stream_budget(Stream s);
++
++/** Get the GPU time in milliseconds that a stream has used. */
++MLX_API double get_stream_usage(Stream s);
++
+ } // namespace mlx::core
+diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
+index a2b28cb..054eb85 100644
 --- a/mlx/transforms.cpp
 +++ b/mlx/transforms.cpp
-@@ -289,6 +289,17 @@
+@@ -355,6 +355,17 @@ array eval_impl(std::vector<array> outputs, bool async) {
        auto stream = arr.primitive().stream();
        open_streams.insert(stream);
  
@@ -225,9 +402,11 @@
        if (async) {
          // Lookup corresponding event
          auto e = events.find(stream.index);
+diff --git a/python/src/stream.cpp b/python/src/stream.cpp
+index 5706fc8..5a45efe 100644
 --- a/python/src/stream.cpp
 +++ b/python/src/stream.cpp
-@@ -229,4 +229,82 @@
+@@ -229,4 +229,82 @@ void init_stream(nb::module_& m) {
             then the default stream of the default device is used.
             Default: ``None``.
        )pbdoc");
@@ -310,6 +489,9 @@
 +        float: The GPU time in milliseconds.
 +      )pbdoc");
  }
+diff --git a/python/tests/test_stream_budget.py b/python/tests/test_stream_budget.py
+new file mode 100644
+index 0000000..138e0bf
 --- /dev/null
 +++ b/python/tests/test_stream_budget.py
 @@ -0,0 +1,227 @@
@@ -540,161 +722,3 @@
 +
 +if __name__ == "__main__":
 +    mlx_tests.MLXTestRunner()
---- /dev/null
-+++ b/benchmarks/python/stream_budget_bench.py
-@@ -0,0 +1,155 @@
-+# Copyright © 2026 Apple Inc.
-+# Ported for Omarchy Vulkan backend (ml-explore/mlx#5133).
-+
-+import argparse
-+import threading
-+import time
-+
-+import mlx.core as mx
-+import mlx.nn as nn
-+import mlx.optimizers as optim
-+
-+
-+def mlp(dim, layers):
-+    blocks = []
-+    for _ in range(layers):
-+        blocks += [nn.Linear(dim, 4 * dim), nn.GELU(), nn.Linear(4 * dim, dim)]
-+    return nn.Sequential(*blocks)
-+
-+
-+def make_serving(dim, layers):
-+    # One token through a stack of MLPs, like a decode step.
-+    model = mlp(dim, layers)
-+    model.set_dtype(mx.float16)
-+    mx.eval(model.parameters())
-+    return model, mx.random.normal((1, dim)).astype(mx.float16)
-+
-+
-+def make_training(dim, layers, tokens):
-+    model = mlp(dim, layers)
-+    opt = optim.SGD(learning_rate=1e-4)
-+    x = mx.random.normal((tokens, dim))
-+    y = mx.random.normal((tokens, dim))
-+    mx.eval(model.parameters(), x, y)
-+
-+    def loss_fn(model, x, y):
-+        return nn.losses.mse_loss(model(x), y)
-+
-+    loss_and_grad = nn.value_and_grad(model, loss_fn)
-+
-+    def step():
-+        loss, grads = loss_and_grad(model, x, y)
-+        opt.update(model, grads)
-+        mx.eval(loss, model.parameters(), opt.state)
-+
-+    return step
-+
-+
-+def train_worker(step, budget, ready, stop, times, streams):
-+    s = mx.new_stream(mx.gpu)
-+    streams.append(s)
-+    if budget is not None:
-+        mx.set_stream_budget(s, *budget)
-+    with mx.stream(s):
-+        # warm-up
-+        for _ in range(3):
-+            step()
-+        ready.set()
-+        while not stop.is_set():
-+            step()
-+            times.append(time.perf_counter())
-+
-+
-+def serve(model, x, n_tokens):
-+    s = mx.new_stream(mx.gpu)
-+    with mx.stream(s):
-+        # warm-up
-+        for _ in range(20):
-+            mx.eval(model(x))
-+        latencies = []
-+        for _ in range(n_tokens):
-+            tic = time.perf_counter()
-+            mx.eval(model(x))
-+            latencies.append((time.perf_counter() - tic) * 1e3)
-+    return latencies, s
-+
-+
-+def run(mode, serving, train_step, budget, n_tokens):
-+    times, streams, worker = [], [], None
-+    usage0 = 0.0
-+    stop = threading.Event()
-+    if train_step is not None:
-+        ready = threading.Event()
-+        worker = threading.Thread(
-+            target=train_worker,
-+            args=(train_step, budget, ready, stop, times, streams),
-+            daemon=True,
-+        )
-+        worker.start()
-+        ready.wait()
-+        usage0 = mx.get_stream_usage(streams[0])
-+
-+    tic = time.perf_counter()
-+    latencies, serve_stream = serve(*serving, n_tokens)
-+    toc = time.perf_counter()
-+
-+    # GPU time of each stream as a share of total time. The streams can
-+    # overlap on the GPU, so the shares can sum up to more than 1.
-+    total_ms = (toc - tic) * 1e3
-+    serve_share = mx.get_stream_usage(serve_stream) / total_ms
-+    steps_per_s = share = None
-+    if worker is not None:
-+        share = (mx.get_stream_usage(streams[0]) - usage0) / total_ms
-+        stop.set()
-+        if budget is not None:
-+            mx.clear_stream_budget(streams[0])
-+        worker.join()
-+        n = sum(tic <= t <= toc for t in times)
-+        steps_per_s = n / (toc - tic)
-+
-+    latencies.sort()
-+    p50 = latencies[len(latencies) // 2]
-+    p99 = latencies[int(len(latencies) * 0.99)]
-+    train = "-" if steps_per_s is None else f"{steps_per_s:.2f}"
-+    gpu = "-" if share is None else f"{share:.2f}"
-+    print(
-+        f"{mode:<32} {p50:>14.3f} {p99:>14.3f} {serve_share:>16.2f} "
-+        f"{train:>14} {gpu:>16}",
-+        flush=True,
-+    )
-+
-+
-+if __name__ == "__main__":
-+    parser = argparse.ArgumentParser(
-+        description="Serving latency next to training, with and without a "
-+        "GPU time budget on the training stream."
-+    )
-+    parser.add_argument("--budget", type=float, default=300.0, help="ms per period")
-+    parser.add_argument("--period", type=float, default=1000.0, help="ms")
-+    parser.add_argument("--tokens", type=int, default=5000)
-+    parser.add_argument("--serve-dim", type=int, default=2048)
-+    parser.add_argument("--serve-layers", type=int, default=8)
-+    parser.add_argument("--train-dim", type=int, default=2048)
-+    parser.add_argument("--train-layers", type=int, default=4)
-+    parser.add_argument("--train-tokens", type=int, default=1024)
-+    args = parser.parse_args()
-+
-+    serving = make_serving(args.serve_dim, args.serve_layers)
-+    train_step = make_training(args.train_dim, args.train_layers, args.train_tokens)
-+    budget = (args.budget, args.period)
-+
-+    print(
-+        f"{'mode':<32} {'serve p50 (ms)':>14} {'serve p99 (ms)':>14} "
-+        f"{'serve GPU share':>16} {'train steps/s':>14} {'train GPU share':>16}",
-+        flush=True,
-+    )
-+    print("-" * 111, flush=True)
-+    run("serving alone", serving, None, None, args.tokens)
-+    run("serving + training", serving, train_step, None, args.tokens)
-+    run(
-+        f"serving + training ({args.budget:g}/{args.period:g} ms)",
-+        serving,
-+        train_step,
-+        budget,
-+        args.tokens,
-+    )

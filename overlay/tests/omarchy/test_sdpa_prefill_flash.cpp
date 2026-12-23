@@ -105,7 +105,7 @@ array sdpa(array q, array k, array v, Stream stream) {
       std::move(q),
       std::move(k),
       std::move(v),
-      1.0f / std::sqrt(static_cast<float>(kHd)),
+      1.0f / std::sqrt(static_cast<float>(kHd)), -1,
       "",
       std::nullopt,
       {},
@@ -288,7 +288,7 @@ TEST_CASE("big causal bf16 keeps the named storage-binding refusal") {
   std::string refusal;
   try {
     array out = fast::scaled_dot_product_attention(
-        q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), "causal",
+        q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), -1, "causal",
         std::nullopt, {}, false, stream);
     out.eval();
     omarchy::get_command_encoder(stream).synchronize();
@@ -343,7 +343,7 @@ TEST_CASE("fp32 prefill refuses an unbindable score matrix before allocating") {
   std::string refusal;
   try {
     array out = fast::scaled_dot_product_attention(
-        q, k, v, 1.0f / std::sqrt(static_cast<float>(width)), "",
+        q, k, v, 1.0f / std::sqrt(static_cast<float>(width)), -1, "",
         std::nullopt, {}, false, stream);
     out.eval();
     omarchy::get_command_encoder(stream).synchronize();
@@ -476,7 +476,7 @@ TEST_CASE("big masked bf16 keeps the named storage-binding refusal under BF16_FA
   std::string refusal;
   try {
     array out = fast::scaled_dot_product_attention(
-        q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), "", mask, {},
+        q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), -1, "", mask, {},
         false, stream);
     out.eval();
     omarchy::get_command_encoder(stream).synchronize();
@@ -797,7 +797,7 @@ TEST_CASE("masked and causal prefill keep the composition") {
   omarchy::get_command_encoder(stream).synchronize();
   auto with_mask = [&](Stream s) {
     return fast::scaled_dot_product_attention(
-        q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), "", mask, {}, false, s);
+        q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), -1, "", mask, {}, false, s);
   };
   uint64_t masked_dispatches =
       dispatches_for([&] { return with_mask(stream); }, stream);
@@ -820,7 +820,7 @@ TEST_CASE("masked and causal prefill keep the composition") {
             q,
             k,
             v,
-            1.0f / std::sqrt(static_cast<float>(kHd)),
+            1.0f / std::sqrt(static_cast<float>(kHd)), -1,
             "causal",
             std::nullopt,
             {},
@@ -839,7 +839,7 @@ array sdpa_causal(array q, array k, array v, Stream stream) {
       std::move(q),
       std::move(k),
       std::move(v),
-      1.0f / std::sqrt(static_cast<float>(kHd)),
+      1.0f / std::sqrt(static_cast<float>(kHd)), -1,
       "causal",
       std::nullopt,
       {},
@@ -1276,7 +1276,7 @@ TEST_CASE("chunked sdpa refuses when the minimum tile cannot bind") {
   std::string refusal;
   try {
     array out = fast::scaled_dot_product_attention(
-        q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), "",
+        q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), -1, "",
         std::nullopt, {}, false, stream);
     out.eval();
     omarchy::get_command_encoder(stream).synchronize();
@@ -1322,7 +1322,7 @@ TEST_CASE("chunked sdpa prices a short query's smaller first tile") {
   array v = make_bf16({1, heads, k_len, kHd}, 713, stream);
   auto run = [&] {
     array out = fast::scaled_dot_product_attention(
-        q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), "",
+        q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), -1, "",
         std::nullopt, {}, false, stream);
     out.eval();
     omarchy::get_command_encoder(stream).synchronize();
@@ -1531,7 +1531,7 @@ TEST_CASE("causal flash Q_CHUNK=8 twin matches the 16-panel kernel exactly") {
         setenv("MLX_OMARCHY_SDPA_FLASH_QCHUNK", qchunk, 1);
       }
       array out = fast::scaled_dot_product_attention(
-          q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), "causal",
+          q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), -1, "causal",
           std::nullopt, {}, false, stream);
       out.eval();
       omarchy::get_command_encoder(stream).synchronize();
@@ -1613,7 +1613,7 @@ TEST_CASE("causal flash KV_HEADS=2 twin matches the KV_HEADS=1 kernel exactly") 
     auto run = [&](const char* kv, int64_t* kernel) {
       setenv("MLX_OMARCHY_SDPA_FLASH_KV", kv, 1);
       array out = fast::scaled_dot_product_attention(
-          q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), "causal",
+          q, k, v, 1.0f / std::sqrt(static_cast<float>(kHd)), -1, "causal",
           std::nullopt, {}, false, stream);
       out.eval();
       omarchy::get_command_encoder(stream).synchronize();

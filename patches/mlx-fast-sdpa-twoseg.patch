@@ -1,30 +1,8 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -191,6 +191,21 @@
-     bool force_fused = false,
-     StreamOrDevice s = {});
- 
-+// Decode attention over a K/V cache kept as two segments: the logical
-+// key/value rows are [prefix ; tail] along axis 2, with the prefix arrays
-+// shared read-only between turns and only the tail written. Equivalent to
-+// scaled_dot_product_attention(q, concat(pk, tk), concat(pv, tv), scale);
-+// the omarchy backend merges the two segments in the split-K scratch and
-+// never materializes the concat, other streams compose exactly that.
-+MLX_API array scaled_dot_product_attention_two_segment(
-+    const array& queries,
-+    const array& prefix_keys,
-+    const array& prefix_values,
-+    const array& tail_keys,
-+    const array& tail_values,
-+    const float scale,
-+    StreamOrDevice s = {});
-+
- MLX_API std::vector<array> gated_delta_update(
-     const array& queries,
-     const array& keys,
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index df290df..bb92ba3 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2057,6 +2057,82 @@
+@@ -2104,6 +2104,82 @@ array scaled_dot_product_attention(
    return fallback(std::move(inputs))[0];
  }
  
@@ -107,9 +85,9 @@
  std::vector<array> ScaledDotProductAttention::vjp(
      const std::vector<array>& primals,
      const std::vector<array>& cotangents,
-@@ -2112,7 +2188,8 @@
-   return scale_ == a_other.scale_ && do_causal_ == a_other.do_causal_ &&
+@@ -2159,7 +2235,8 @@ bool ScaledDotProductAttention::is_equivalent(const Primitive& other) const {
        has_sinks_ == a_other.has_sinks_ &&
+       window_size_ == a_other.window_size_ &&
        output_logsumexp_ == a_other.output_logsumexp_ &&
 -      force_fused_ == a_other.force_fused_;
 +      force_fused_ == a_other.force_fused_ &&
@@ -117,11 +95,39 @@
  }
  
  bool ScaledDotProductAttentionVJP::is_equivalent(const Primitive& other) const {
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 40ebd30..dbee1ee 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -179,6 +179,21 @@ MLX_API array scaled_dot_product_attention(
+     bool force_fused = false,
+     StreamOrDevice s = {});
+ 
++// Decode attention over a K/V cache kept as two segments: the logical
++// key/value rows are [prefix ; tail] along axis 2, with the prefix arrays
++// shared read-only between turns and only the tail written. Equivalent to
++// scaled_dot_product_attention(q, concat(pk, tk), concat(pv, tv), scale);
++// the omarchy backend merges the two segments in the split-K scratch and
++// never materializes the concat, other streams compose exactly that.
++MLX_API array scaled_dot_product_attention_two_segment(
++    const array& queries,
++    const array& prefix_keys,
++    const array& prefix_values,
++    const array& tail_keys,
++    const array& tail_values,
++    const float scale,
++    StreamOrDevice s = {});
++
+ /**
+  * Updates recurrent state with the gated delta rule.
+  *
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index f6b9325..fab59ed 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -444,13 +444,15 @@
-       bool do_causal,
+@@ -451,14 +451,16 @@ class ScaledDotProductAttention : public Custom {
        bool has_sinks,
+       int window_size,
        bool output_logsumexp,
 -      bool force_fused)
 +      bool force_fused,
@@ -130,6 +136,7 @@
          scale_(scale),
          do_causal_(do_causal),
          has_sinks_(has_sinks),
+         window_size_(window_size),
          output_logsumexp_(output_logsumexp),
 -        force_fused_(force_fused) {}
 +        force_fused_(force_fused),
@@ -137,9 +144,9 @@
  
    static bool use_fallback(
        const array& q,
-@@ -499,7 +501,8 @@
-         do_causal_,
+@@ -509,7 +511,8 @@ class ScaledDotProductAttention : public Custom {
          has_sinks_,
+         window_size_,
          output_logsumexp_,
 -        force_fused_);
 +        force_fused_,
@@ -147,20 +154,23 @@
    }
  
   private:
-@@ -508,6 +511,7 @@
-   bool has_sinks_;
+@@ -519,6 +522,7 @@ class ScaledDotProductAttention : public Custom {
+   int window_size_;
    bool output_logsumexp_;
    bool force_fused_;
 +  bool two_segment_kv_ = false;
  };
  
  class ScaledDotProductAttentionVJP : public Custom {
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 812057a..af49bee 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -615,6 +615,27 @@
+@@ -630,6 +630,27 @@ void init_fast(nb::module_& parent_module) {
+             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal")
        )pbdoc");
  
-   m.def(
++  m.def(
 +      "scaled_dot_product_attention_two_segment",
 +      &mlx::core::fast::scaled_dot_product_attention_two_segment,
 +      "q"_a,
@@ -181,7 +191,6 @@
 +        materializing the concat.
 +      )pbdoc");
 +
-+  m.def(
+   m.def(
        "gated_delta_update",
        &mlx::core::fast::gated_delta_update,
-       "q"_a,

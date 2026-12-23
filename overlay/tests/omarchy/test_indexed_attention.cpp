@@ -105,7 +105,7 @@ array composed(
       q.dtype(),
       s);
   return fast::scaled_dot_product_attention(
-      q, kg, vg, scale, "", mask, std::nullopt, false, s);
+      q, kg, vg, scale, -1, "", mask, std::nullopt, false, s);
 }
 
 array index_list(const std::vector<int>& rows, Stream s) {

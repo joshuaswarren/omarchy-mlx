@@ -1,6 +1,8 @@
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index d40ba3d..2479101 100644
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -237,6 +237,9 @@
+@@ -240,6 +240,9 @@ NO_GPU_USE_FALLBACK(InklingRelLogitsMask)
  NO_GPU_USE_FALLBACK(InklingRelLogitsMaskNorm)
  NO_GPU_USE_FALLBACK(InklingConvSdpaDecode)
  NO_GPU_USE_FALLBACK(InklingMessageGatePreDown)
@@ -10,9 +12,11 @@
  NO_GPU_USE_FALLBACK(InklingRelativeAttention)
  NO_GPU_MULTI(QuantizedSdpaDecode)
  NO_GPU_MULTI(KvarnSdpaDecode)
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 41adcee..442bb7e 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -4720,7 +4720,8 @@
+@@ -4804,7 +4804,8 @@ array inkling_message_gate_pre_down(
        (mg_pin == nullptr || mg_pin[0] == '\0') &&
        (prefill_env == nullptr || std::strcmp(prefill_env, "0") != 0) &&
        n_rows >= 64;
@@ -22,9 +26,11 @@
        h.shape() != msg.shape() || down_w.ndim() != 2 ||
        h.dtype() != float32 || msg.dtype() != float32 || down_w.dtype() != bfloat16 ||
        down_w.shape(1) != 2 * h.shape(-1) || h.shape(-1) < 1 || h.shape(-1) > 4096 ||
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index c5fc374..ac64581 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -2077,6 +2077,7 @@
+@@ -2097,6 +2097,7 @@ class InklingMessageGatePreDown : public Custom {
    InklingMessageGatePreDown(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float eps)
        : Custom(stream, std::move(fallback)), eps_(eps) {}
    static bool use_fallback(Stream s);

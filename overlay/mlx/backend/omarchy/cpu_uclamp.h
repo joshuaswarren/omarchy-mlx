@@ -10,6 +10,8 @@
 #include <unistd.h>
 #endif
 
+#include "env.h"
+
 namespace mlx::core::omarchy {
 
 // CPU frequency clamp for the threads that submit GPU work.
@@ -106,7 +108,7 @@ inline void raise_cpu_clamp_this_thread() {
       [](SchedAttr& a) {
         return ::syscall(kSchedSetattrAarch64, 0, &a, 0u);
       },
-      std::getenv("MLX_OMARCHY_CPU_UCLAMP"),
+      omarchy::env_str("MLX_OMARCHY_CPU_UCLAMP"),
       done);
 #endif
 }

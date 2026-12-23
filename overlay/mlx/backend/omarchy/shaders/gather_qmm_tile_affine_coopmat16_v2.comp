@@ -264,6 +264,11 @@ void main() {
   uint w_vec_offset = params.rhs_offset >> 2u;
 #endif
 
+  // A window's expert runs are spread over gl_NumWorkGroups.z workgroups: this one takes every
+  // run_slots-th run (grid z = 1 walks them all, as before). Each run keeps its own k-order.
+  uint run_slot = gl_WorkGroupID.z;
+  uint run_slots = gl_NumWorkGroups.z;
+  uint run_index = 0u;
   uint run_begin = 0u;
   while (run_begin < nrows) {
     uint expert = rhs_index.values[rhs_word_base + r0 + run_begin];
@@ -271,6 +276,11 @@ void main() {
     while (run_end < nrows &&
            rhs_index.values[rhs_word_base + r0 + run_end] == expert) {
       ++run_end;
+    }
+    // Every thread scans the same runs, so this skip is workgroup-uniform and the barriers below stay legal.
+    if ((run_index++ % run_slots) != run_slot) {
+      run_begin = run_end;
+      continue;
     }
     uint run_len = run_end - run_begin;
 

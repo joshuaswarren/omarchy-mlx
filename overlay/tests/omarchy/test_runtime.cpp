@@ -1010,16 +1010,37 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::qmm_prefill_q4_tile_m64_part("Apple M5 Max (G17C B1)", 128));
   CHECK(!omarchy::qmm_prefill_q4_tile_m64_part("Apple M5 Max (G17C B1)", 129));
   CHECK(!omarchy::qmm_prefill_q4_tile_m64_part("Apple M2 Max (G14C)", 128));
+  // G18G keeps the Apple row reduction for the 4096-wide norm at every row
+  // count (a 256-row prefill chunk reduces like a 64-row chunk and like
+  // decode); only the measured widths (4096, 2560 and 2048), only that part.
+  CHECK(omarchy::norm_apple_all_rows_part("Apple M6 (G18G B1)", 4096));
+  CHECK(omarchy::norm_apple_all_rows_part("Apple M6 (G18G B1)", 2560));
+  CHECK(omarchy::norm_apple_all_rows_part("Apple M6 (G18G B1)", 2048));
+  CHECK(!omarchy::norm_apple_all_rows_part("Apple M6 (G18G B1)", 5120));
+  CHECK(!omarchy::norm_apple_all_rows_part("Apple M5 Max (G17C B1)", 4096));
+  CHECK(!omarchy::norm_apple_all_rows_part("Apple M5 Max (G17C B1)", 2560));
+  CHECK(!omarchy::norm_apple_all_rows_part("Apple M5 Max (G17C B1)", 2048));
+  CHECK(omarchy::norm_apple_shape_selected(2048, 64, false));
+  CHECK(!omarchy::norm_apple_shape_selected(2048, 65, false));
+  CHECK(omarchy::norm_apple_shape_selected(2048, 256, true));
+  CHECK(omarchy::norm_apple_shape_selected(4096, 64, false));
+  CHECK(!omarchy::norm_apple_shape_selected(4096, 65, false));
+  CHECK(omarchy::norm_apple_shape_selected(4096, 2048, true));
+  CHECK(!omarchy::norm_apple_shape_selected(5120, 8, true));
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
-  // activations) takes 15000 for dense decode (mid-size submits pipeline host
-  // emit against GPU exec on the host-bound eGPU path, +39% Qwen3.8-2B
-  // decode at the 20000 dose and +~2% more at 15000), 10000 for prefill
-  // (+63% on ~1024-token prefill), 80000 for nvfp4 MoE decode, and 20000 for
-  // affine-Q4 MoE decode.
-  // The receipt is receipts/2026-12-12-w7z-rtx-5060ti-batch-work-20000.md.
-  CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 5060 Ti") == 15000);
-  CHECK(omarchy::calibrated_prefill_batch_work("NVIDIA GeForce RTX 5060 Ti") == 10000);
+  // activations) takes 30000 for dense decode (mid-size submits pipeline host
+  // emit against GPU exec on the host-bound eGPU path; +39% Qwen3.8-2B decode
+  // at the 20000 dose, then 30000 over the former 15000 on Qwen3-4B, Qwen3.8-9B,
+  // Qwen3.5-2B and Qwen3.5-0.8B with the logprob vector unchanged), 3000 for
+  // prefill (+63% on ~1024-token prefill at 10000, then +2% to +32% prefill_tps
+  // at 3000 across those four models with the logprob vector unchanged), 80000
+  // for nvfp4 MoE decode, and 20000 for affine-Q4 MoE decode.
+  // The receipts are the 2026-12-12 batch-work-20000 receipt for this card,
+  // receipts/2026-12-18-rtx5060ti-batch-work-30000 and
+  // receipts/2026-12-18-rtx5060ti-prefill-budget-3000.
+  CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 5060 Ti") == 30000);
+  CHECK(omarchy::calibrated_prefill_batch_work("NVIDIA GeForce RTX 5060 Ti") == 3000);
   CHECK(omarchy::calibrated_moe_decode_batch_work("NVIDIA GeForce RTX 5060 Ti") == 80000);
   CHECK(omarchy::calibrated_moe_q4_decode_batch_work("NVIDIA GeForce RTX 5060 Ti") == 20000);
   CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 4090") == 0);
@@ -1187,15 +1208,19 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 60000);
 
-  // G17C narrows MoE-gather decode batches to 60000 while dense decode
-  // keeps 100000 (receipts/2026-12-11-g17c-moe-decode-budget-60000);
-  // prefill-only batches cap at 15000, while a batch holding a gather
-  // decode kernel routes to the MoE budget even when a prefill-named
+  // G17C narrows nvfp4 MoE-gather decode batches to 60000 and affine-Q4
+  // GatherQmmQ4* batches to 30000 while dense decode keeps 100000;
+  // prefill-only batches cap at 60000, while a batch holding a gather
+  // decode kernel routes to its MoE budget even when a prefill-named
   // kernel shares the batch (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M5 Max (G17C B1)") == 30000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, false) == 100000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true, true) == 30000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true, false) == 60000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, false) == 60000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, true, true) == 30000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true) == 35000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true, true) == 35000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true, true) == 60000);
@@ -1248,6 +1273,13 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("SdpaDecodeOnlineRopeSg32BF16Hd128G13C"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("GatedDeltaDecodeConvNormBF16Sg32"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulVecBF16"));
+  // The un-tiled fallback matmuls also run inside 1-token decode (MLA
+  // attention), so they are not prefill work; tiled ones still are.
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulF32"));
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulF16"));
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulBF16"));
+  CHECK(omarchy::is_prefill_work_kernel_name("MatmulBF16CoopmatXe16T256"));
+  CHECK(omarchy::is_prefill_work_kernel_name("MatmulF16Coopmat16Nax"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("FastRmsNormBF16"));
 
   // MoE gather decode classifier matches 1-token GatherQmm kernels and
@@ -1908,12 +1940,11 @@ TEST_CASE(
       nullptr,
       {});
   src_view.set_data(
-      allocator::Buffer{src_buf},
+      allocator::Data(allocator::Buffer{src_buf}, [](allocator::Buffer) {}),
       src_view.size(),
       src_view.strides(),
       src_view.flags(),
-      0,
-      [](allocator::Buffer) {});
+      0);
   encoder.add_temporary(src_view);
   for (int i = 0; i < 16; ++i) {
     encoder.copy_buffer(src_buf->buffer, dst_buf->buffer, kBytes);
@@ -2007,12 +2038,11 @@ TEST_CASE(
       nullptr,
       {});
   src_view.set_data(
-      allocator::Buffer{src_buf},
+      allocator::Data(allocator::Buffer{src_buf}, [](allocator::Buffer) {}),
       src_view.size(),
       src_view.strides(),
       src_view.flags(),
-      0,
-      [](allocator::Buffer) {});
+      0);
   encoder.add_temporary(src_view);
   CHECK(src_buf->completion == omarchy::kPendingCompletion);
   encoder.copy_buffer(src_buf->buffer, dst_buf->buffer, kBytes);
@@ -2078,12 +2108,11 @@ TEST_CASE("the working-set ceiling counts quarantined buffers") {
       nullptr,
       {});
   src_view.set_data(
-      allocator::Buffer{src_buf},
+      allocator::Data(allocator::Buffer{src_buf}, [](allocator::Buffer) {}),
       src_view.size(),
       src_view.strides(),
       src_view.flags(),
-      0,
-      [](allocator::Buffer) {});
+      0);
   encoder.add_temporary(src_view);
   encoder.copy_buffer(
       src_buf->buffer,
@@ -2128,8 +2157,7 @@ TEST_CASE("re-recorded buffers stay quarantined until completion") {
   array src_view(
       Shape{static_cast<int>(kBytes / sizeof(float))}, float32, nullptr, {});
   src_view.set_data(
-      src, src_view.size(), src_view.strides(), src_view.flags(), 0,
-      [](allocator::Buffer) {});
+      allocator::Data(src, [](allocator::Buffer) {}), src_view.size(), src_view.strides(), src_view.flags(), 0);
   encoder.add_temporary(src_view);
   encoder.fill_buffer(src_buf->buffer, kPattern, kBytes);
   encoder.copy_buffer(src_buf->buffer, dst_buf->buffer, kBytes);
@@ -2222,8 +2250,7 @@ TEST_CASE("an open batch pre-binds each buffer once and submissions pipeline") {
   array src_view(
       Shape{static_cast<int>(kBytes / sizeof(float))}, float32, nullptr, {});
   src_view.set_data(
-      src, src_view.size(), src_view.strides(), src_view.flags(), 0,
-      [](allocator::Buffer) {});
+      allocator::Data(src, [](allocator::Buffer) {}), src_view.size(), src_view.strides(), src_view.flags(), 0);
 
   // The same persistent buffer reaches the open batch three ways - an
   // add_temporary, a dispatch binding owner, and a transfer endpoint -
@@ -2297,12 +2324,10 @@ TEST_CASE("the OOM retry releases the newest quarantined generation") {
       nullptr,
       {});
   victim_view.set_data(
-      victim,
+      allocator::Data(victim, [](allocator::Buffer) {}),
       victim_view.size(),
       victim_view.strides(),
-      victim_view.flags(),
-      0,
-      [](allocator::Buffer) {});
+      victim_view.flags(), 0);
   encoder.add_temporary(victim_view);
   encoder.copy_buffer(victim_buf->buffer, scratch_buf->buffer, kBytes);
   encoder.commit();
@@ -2363,12 +2388,10 @@ TEST_CASE("the OOM retry settles on progress, not global idleness") {
       nullptr,
       {});
   victim_view.set_data(
-      victim,
+      allocator::Data(victim, [](allocator::Buffer) {}),
       victim_view.size(),
       victim_view.strides(),
-      victim_view.flags(),
-      0,
-      [](allocator::Buffer) {});
+      victim_view.flags(), 0);
   encoder.add_temporary(victim_view);
   encoder.copy_buffer(victim_buf->buffer, scratch_buf->buffer, kBytes);
   encoder.commit();
@@ -4762,8 +4785,7 @@ TEST_CASE("recycled block is not rewritten by the previous owner in flight") {
   array a_view(
       Shape{static_cast<int>(kBytes / sizeof(float))}, float32, nullptr, {});
   a_view.set_data(
-      a, a_view.size(), a_view.strides(), a_view.flags(), 0,
-      [](allocator::Buffer) {});
+      allocator::Data(a, [](allocator::Buffer) {}), a_view.size(), a_view.strides(), a_view.flags(), 0);
   for (int i = 0; i < 96; ++i) {
     e1.fill_buffer(a_buf->buffer, kP1, kBytes);
   }
@@ -4775,8 +4797,7 @@ TEST_CASE("recycled block is not rewritten by the previous owner in flight") {
   array b_view(
       Shape{static_cast<int>(kBytes / sizeof(float))}, float32, nullptr, {});
   b_view.set_data(
-      b, b_view.size(), b_view.strides(), b_view.flags(), 0,
-      [](allocator::Buffer) {});
+      allocator::Data(b, [](allocator::Buffer) {}), b_view.size(), b_view.strides(), b_view.flags(), 0);
   e2.fill_buffer(b_buf->buffer, kP2, kBytes);
   e2.commit();
   e2.synchronize();

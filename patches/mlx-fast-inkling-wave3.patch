@@ -1,53 +1,31 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -523,4 +523,13 @@
-     float eps,
-     StreamOrDevice s = {});
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 2c5bdf6..510aca4 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -233,6 +233,7 @@ NO_GPU_USE_FALLBACK(InklingMessageGatePostNorm)
+ NO_GPU_USE_FALLBACK(InklingQkvrNorm)
+ NO_GPU_USE_FALLBACK(InklingPostAttnConvNorm)
+ NO_GPU_USE_FALLBACK(InklingPostMlpConvRes)
++NO_GPU_USE_FALLBACK(DepthAttentionNorm)
+ } // namespace fast
  
-+MLX_API array depth_attention_norm(
-+    const array& blocks,
-+    const array& partial,
-+    const array& queries,
-+    const array& norm_weight,
-+    float scale,
-+    float eps = 1e-6f,
-+    StreamOrDevice s = {});
-+
- } // namespace mlx::core::fast
---- a/mlx/fast_primitives.h
-+++ b/mlx/fast_primitives.h
-@@ -1337,4 +1337,21 @@
-   float eps_;
- };
- 
-+class DepthAttentionNorm : public Custom {
-+ public:
-+  DepthAttentionNorm(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float scale, float eps)
-+      : Custom(stream, std::move(fallback)), scale_(scale), eps_(eps) {}
-+  static bool use_fallback(Stream s);
-+  float scale() const { return scale_; }
-+  float eps() const { return eps_; }
-+  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
-+  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
-+  DEFINE_NAME(DepthAttentionNorm);
-+  bool is_equivalent(const Primitive& other) const override;
-+  auto state() const { return std::make_tuple(nullptr, scale_, eps_); }
-+ private:
-+  float scale_;
-+  float eps_;
-+};
-+
- } // namespace mlx::core::fast
+ namespace distributed {
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 4b10778..c63b19a 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -1803,8 +1803,13 @@
+@@ -1972,8 +1972,17 @@ array scaled_dot_product_attention(
      }
      if (has_sinks) {
        auto sinks = inputs.back();
 -      // scores has shape B N_q N_k L_q L_k
 -      sinks = expand_dims(sinks, {0, 2, 3}, s);
 +      // scores has shape B N_q N_k L_q L_k (or B N_q L_q L_k)
-+      if (sinks.ndim() == 2) {
++      if (sinks.ndim() == 2 && inputs[0].shape(0) > 1 &&
++          inputs[0].shape(-2) == 1) {
++        // Per-row sinks of shape (B, n_q_heads) -> (B, n_q_heads, 1, 1)
++        sinks = expand_dims(sinks, {2, 3}, s);
++      } else if (sinks.ndim() == 2) {
 +        // Per-query sinks of shape (L_q, n_q_heads) -> (1, n_q_heads, L_q, 1)
 +        sinks = expand_dims(transpose(sinks, {1, 0}, s), {0, 3}, s);
 +      } else {
@@ -56,7 +34,7 @@
        if (scores.ndim() == 5) {
          sinks = unflatten(sinks, 1, {n_kv_heads, n_repeats}, s);
        }
-@@ -1852,7 +1857,12 @@
+@@ -2026,7 +2035,16 @@ array scaled_dot_product_attention(
            << final_type << ".";
        throw std::invalid_argument(msg.str());
      }
@@ -66,11 +44,15 @@
 +    const bool valid_2d_sinks =
 +        (sinks->ndim() == 2 && sinks->shape(0) == queries.shape(-2) &&
 +         sinks->shape(1) == n_q_heads);
-+    if (!valid_1d_sinks && !valid_2d_sinks) {
++    const bool valid_rows_sinks =
++        (sinks->ndim() == 2 && queries.shape(0) > 1 &&
++         queries.shape(-2) == 1 && sinks->shape(0) == queries.shape(0) &&
++         sinks->shape(1) == n_q_heads);
++    if (!valid_1d_sinks && !valid_2d_sinks && !valid_rows_sinks) {
        std::ostringstream msg;
        msg << "[scaled_dot_product_attention] Received invalid shape for sinks "
            << sinks->shape() << ".";
-@@ -3072,11 +3082,12 @@
+@@ -3528,11 +3538,12 @@ std::vector<array> inkling_short_conv(
      array c = conv1d(astype(win, wt.dtype(), s), wt, 1, 0, 1, wt.shape(0), s);
      array res = multiply(add(astype(c, float32, s), astype(xv, float32, s), s), array(inv_scale, float32), s);
      array out = astype(res, xv.dtype(), s);
@@ -85,7 +67,7 @@
        state.shape(0) != x.shape(0) || state.shape(2) != x.shape(2) ||
        weight.shape(0) != x.shape(2) || state.shape(1) != weight.shape(1) - 1 ||
        weight.shape(1) < 2 || weight.shape(1) > 16 ||
-@@ -3155,7 +3166,8 @@
+@@ -3611,7 +3622,8 @@ array inkling_l2_clip(
    std::vector<array> ins = has_scale ? std::vector<array>{x, *scale} : std::vector<array>{x};
    if (InklingL2Clip::use_fallback(s) || x.ndim() < 2 || x.dtype() != bfloat16 ||
        x.shape(-1) < 1 ||
@@ -95,7 +77,7 @@
                       scale->shape(0) != x.shape(-2) || scale->shape(1) != x.shape(-1)))) {
      return fallback(ins)[0];
    }
-@@ -3266,29 +3278,51 @@
+@@ -3722,29 +3734,51 @@ array inkling_rel_mask(
    auto s = to_stream(s_);
    auto fallback = [query_pos, key_end, rot_idx, num_keys, sliding_window, is_rotating, s](std::vector<array> in) {
      array pb = in[0];
@@ -155,7 +137,7 @@
        std::make_shared<InklingRelMask>(s, fallback, query_pos, key_end, rot_idx, num_keys, sliding_window, is_rotating),
        {pos_bias})[0];
  }
-@@ -3299,31 +3333,33 @@
+@@ -3755,31 +3789,33 @@ std::vector<array> inkling_dyn_short_conv(
    auto s = to_stream(s_);
    auto fallback = [num_heads, inv_scale, s](std::vector<array> in) {
      array st = in[0], xv = in[1], dw = in[2], sw = in[3];
@@ -197,7 +179,7 @@
      return fallback({state, x, dyn_w, static_w});
    }
    return array::make_arrays(
-@@ -3378,11 +3414,8 @@
+@@ -3834,11 +3870,8 @@ array inkling_message_gate_post_norm(
      const array& h, const array& msg, const array& ln_w, float eps, StreamOrDevice s_) {
    auto s = to_stream(s_);
    auto fallback = [eps, s](std::vector<array> in) {
@@ -211,7 +193,7 @@
    };
    if (InklingMessageGatePostNorm::use_fallback(s) || states.ndim() < 1 || h.shape() != msg.shape() ||
        w_forget.ndim() != 2 || w_msg.ndim() != 2 || w_forget.shape() != w_msg.shape() ||
-@@ -3445,7 +3478,7 @@
+@@ -3910,7 +3943,7 @@ std::vector<array> inkling_post_attn_conv_norm(
      return std::vector<array>{res, nrm, cv[1]};
    };
    if (InklingPostAttnConvNorm::use_fallback(s) || state.ndim() != 3 || x.ndim() != 3 ||
@@ -220,7 +202,7 @@
        block_res.shape() != x.shape() || state.shape(0) != x.shape(0) ||
        state.shape(2) != x.shape(2) || weight.shape(0) != x.shape(2) ||
        state.shape(1) != weight.shape(1) - 1 || weight.shape(1) < 2 || weight.shape(1) > 16 ||
-@@ -3471,7 +3504,7 @@
+@@ -3936,7 +3969,7 @@ std::vector<array> inkling_post_mlp_conv_res(
      return std::vector<array>{nh, cv[1], nn};
    };
    if (InklingPostMlpConvRes::use_fallback(s) || state.ndim() != 3 || x.ndim() != 3 ||
@@ -229,7 +211,7 @@
        residual.shape() != x.shape() || state.shape(0) != x.shape(0) ||
        state.shape(2) != x.shape(2) || weight.shape(0) != x.shape(2) ||
        state.shape(1) != weight.shape(1) - 1 || weight.shape(1) < 2 || weight.shape(1) > 16 ||
-@@ -3486,4 +3519,45 @@
+@@ -3951,4 +3984,45 @@ std::vector<array> inkling_post_mlp_conv_res(
        {state, x, weight, residual});
  }
  
@@ -275,19 +257,57 @@
 +}
 +
  } // namespace mlx::core::fast
---- a/mlx/backend/no_gpu/primitives.cpp
-+++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -228,6 +228,7 @@
- NO_GPU_USE_FALLBACK(InklingQkvrNorm)
- NO_GPU_USE_FALLBACK(InklingPostAttnConvNorm)
- NO_GPU_USE_FALLBACK(InklingPostMlpConvRes)
-+NO_GPU_USE_FALLBACK(DepthAttentionNorm)
- } // namespace fast
+diff --git a/mlx/fast.h b/mlx/fast.h
+index d0cccb2..09719fb 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -589,6 +589,15 @@ MLX_API std::vector<array> inkling_post_mlp_conv_res(
+     float eps,
+     StreamOrDevice s = {});
  
- namespace distributed {
++MLX_API array depth_attention_norm(
++    const array& blocks,
++    const array& partial,
++    const array& queries,
++    const array& norm_weight,
++    float scale,
++    float eps = 1e-6f,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+ 
+ // Fused RMSNorm + SwiGLU gate for the GDN decode chain.
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index aa1c8e7..2863e8a 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -1486,4 +1486,21 @@ class InklingPostMlpConvRes : public Custom {
+   float eps_;
+ };
+ 
++class DepthAttentionNorm : public Custom {
++ public:
++  DepthAttentionNorm(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback, float scale, float eps)
++      : Custom(stream, std::move(fallback)), scale_(scale), eps_(eps) {}
++  static bool use_fallback(Stream s);
++  float scale() const { return scale_; }
++  float eps() const { return eps_; }
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
++  DEFINE_NAME(DepthAttentionNorm);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const { return std::make_tuple(nullptr, scale_, eps_); }
++ private:
++  float scale_;
++  float eps_;
++};
++
+ } // namespace mlx::core::fast
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index f6b7289..a1101dd 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -1224,4 +1224,6 @@
+@@ -1357,4 +1357,6 @@ void init_fast(nb::module_& parent_module) {
          "state"_a, "x"_a, "weight"_a, "block_res"_a, "inv_scale"_a, "eps"_a = 1e-6f, "add_res"_a = true, nb::kw_only(), "stream"_a = nb::none());
    m.def("inkling_post_mlp_conv_res", &mlx::core::fast::inkling_post_mlp_conv_res,
          "state"_a, "x"_a, "weight"_a, "residual"_a, "inv_scale"_a, "eps"_a = 1e-6f, nb::kw_only(), "stream"_a = nb::none());

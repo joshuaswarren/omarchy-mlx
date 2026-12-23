@@ -1952,7 +1952,7 @@ QuantizedLinear make_linear(int n, int k, Dtype dtype, const Stream& stream) {
 }
 
 array project(const array& x, const QuantizedLinear& l, const Stream& s) {
-  return quantized_matmul(x, l.w, l.scales, l.biases, true, 64, 4, "affine", s);
+  return quantized_matmul(x, l.w, l.scales, l.biases, true, 64, 4, "affine", std::nullopt, s);
 }
 
 std::vector<float> flat32(const array& value, const Stream& stream) {
@@ -2273,8 +2273,11 @@ TEST_CASE("eager q4 decode gemv swiglu epilogue env gate off keeps the chain") {
   CHECK_EQ(n_on, 2);
   CHECK_GT(n_off, n_on);
   CHECK_GE(n_master_off, n_off);
-  const bool part_on = !omarchy::fused_gemv_off_default_part(
-      omarchy::get_command_encoder(stream).device().capabilities().device_name);
+  const std::string& dev_name =
+      omarchy::get_command_encoder(stream).device().capabilities().device_name;
+  omarchy::env_note_eval();
+  const bool part_on = !omarchy::fused_gemv_off_default_part(dev_name) &&
+      !omarchy::qmm_f16_gemv_unfused_default(dev_name);
   CHECK_EQ(n_unset, part_on ? n_on : n_off);
   expect_bit_exact(off, on, stream);
   expect_bit_exact(off, unset, stream);
@@ -2973,6 +2976,19 @@ TEST_CASE("f16 resnorm epilogue pins 32-lane subgroups on non-32-native drivers"
             ComputeKernel::QmmVecQ4ResNormF16R2S8) == 256u);
   CHECK(kernel_subgroup32_workgroup(
             ComputeKernel::QmmVecQ4ResNormBF16R2S8W2) == 256u);
+  // Every blocked G13C HD=128 online-rope SDPA variant runs 32 x 32-lane
+  // subgroups (1024 lanes); missing B6/B8 previously left them unpinned at
+  // wave64 on RADV.
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13C) == 1024u);
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4) == 1024u);
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB6) == 1024u);
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8) == 1024u);
+  CHECK(kernel_subgroup32_workgroup(
+            ComputeKernel::QmmVecQ4WordSubgroupF16R2S32W2) == 1024u);
 }
 
 TEST_CASE("eager q4 decode gemv residual+norm fold f16 at width 3072") {
@@ -3171,6 +3187,132 @@ TEST_CASE("eager q4 decode gemv group r2s19 fast3w sibling is bit-exact") {
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
+TEST_CASE("eager q4 decode gemv group r1s8 fast3w sibling is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The 256-thread (8 cols/WG) R1 sibling of the 256-thread
+  // R2S8W2Fast3w pick shares the UPFIFO + MULTI_3W code path and each
+  // column's in-slot reduction tree, so the two row depths must
+  // produce identical bits. Env pins the 2x8w2 geometry, the
+  // non-upfront base and the fast-tile upgrade so both arms resolve
+  // deterministically on any subgroup-32 part.
+  const int k = 1024;
+  auto q = make_linear(512, k, bfloat16, stream);
+  auto kk = make_linear(128, k, bfloat16, stream);
+  auto v = make_linear(256, k, bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    return std::vector<array>{
+        project(x, q, stream), project(x, kk, stream),
+        project(x, v, stream)};
+  };
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+  setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+  setenv("MLX_OMARCHY_Q4_UPFRONT", "0", 1);
+  setenv("MLX_OMARCHY_QMM_FAST_ONLY", "1", 1);
+
+  setenv("MLX_OMARCHY_MULTI_3W_R1S8", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2]});
+  sync_stream(stream);
+  uint64_t base_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_MULTI_3W_R1S8", "1", 1);
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2]});
+  sync_stream(stream);
+  uint64_t r1_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  CHECK_EQ(base_dispatches, 1);
+  CHECK_EQ(r1_dispatches, 1);
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_MULTI_3W_R1S8");
+  unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");
+  unsetenv("MLX_OMARCHY_Q4_UPFRONT");
+  unsetenv("MLX_OMARCHY_QMM_GEOM");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
+TEST_CASE("eager q4 decode gemv group r2s4 fast3w sibling is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The 128-thread (4 cols/WG) R2 sibling of the 256-thread
+  // R2S8W2Fast3w pick shares the UPFIFO + MULTI_3W code path and each
+  // column's in-slot reduction tree, so the two workgroup widths must
+  // produce identical bits. Env pins the 2x8w2 geometry, the
+  // non-upfront base and the fast-tile upgrade so both arms resolve
+  // deterministically on any subgroup-32 part.
+  const int k = 1024;
+  auto q = make_linear(512, k, bfloat16, stream);
+  auto kk = make_linear(128, k, bfloat16, stream);
+  auto v = make_linear(256, k, bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    return std::vector<array>{
+        project(x, q, stream), project(x, kk, stream),
+        project(x, v, stream)};
+  };
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+  setenv("MLX_OMARCHY_QMM_GEOM", "2x8w2", 1);
+  setenv("MLX_OMARCHY_Q4_UPFRONT", "0", 1);
+  setenv("MLX_OMARCHY_QMM_FAST_ONLY", "1", 1);
+
+  setenv("MLX_OMARCHY_MULTI_3W_R2S4", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1], baseline[2]});
+  sync_stream(stream);
+  uint64_t base_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  setenv("MLX_OMARCHY_MULTI_3W_R2S4", "1", 1);
+  omarchy::env_note_eval();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1], candidate[2]});
+  sync_stream(stream);
+  uint64_t s4_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  CHECK_EQ(base_dispatches, 1);
+  CHECK_EQ(s4_dispatches, 1);
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(baseline[i], candidate[i], stream);
+  }
+  unsetenv("MLX_OMARCHY_MULTI_3W_R2S4");
+  unsetenv("MLX_OMARCHY_QMM_FAST_ONLY");
+  unsetenv("MLX_OMARCHY_Q4_UPFRONT");
+  unsetenv("MLX_OMARCHY_QMM_GEOM");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
 TEST_CASE("eager q4 f16 decode gemv group r2s4w2 sibling is bit-exact") {
   if (!compute_available()) {
     return;
@@ -3336,6 +3478,57 @@ TEST_CASE("eager q4 f16 decode swiglu r2s16w2 fast is bit-exact") {
             omarchy::ComputeKernel::QmmVecQ4SwigluF16R2S16W2Fast));
   }
   expect_bit_exact(base, cand, stream);
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+}
+
+TEST_CASE("eager q4 f16 decode gemv word r2s32w2 is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int k = 512;
+  const int n = 65536;
+  auto w = make_linear(n, k, float16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      float16, stream);
+  x.eval();
+  sync_stream(stream);
+  auto forward = [&] { return project(x, w, stream); };
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+
+  setenv("MLX_OMARCHY_LM_R2S32", "0", 1);
+  omarchy::env_note_eval();
+  array base = forward();
+  base.eval();
+  sync_stream(stream);
+
+  setenv("MLX_OMARCHY_LM_R2S32", "1", 1);
+  omarchy::env_note_eval();
+  array cand = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  cand.eval();
+  sync_stream(stream);
+  uint64_t cand_disps = counters().vk_compute_dispatches.load() - before;
+  int64_t cand_kernel = counters().last_dispatched_kernel.load();
+
+  const auto& hw = omarchy::device(0).hardware_capabilities();
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool sg32_1024 =
+      (hw.subgroup_size == 32u || hw.subgroup_size_32_admitted_max_wg >= 1024u) &&
+      caps.max_compute_work_group_invocations >= 1024u &&
+      caps.max_compute_work_group_size[0] >= 1024u;
+  CHECK_EQ(cand_disps, 1);
+  if (sg32_1024) {
+    CHECK_EQ(
+        cand_kernel,
+        static_cast<int64_t>(
+            omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S32W2));
+  }
+  expect_bit_exact(base, cand, stream);
+  unsetenv("MLX_OMARCHY_LM_R2S32");
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
 
@@ -3696,6 +3889,112 @@ TEST_CASE("eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is
             omarchy::ComputeKernel::
                 QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2));
   }
+  unsetenv("MLX_OMARCHY_RESNORM_D4096_P2");
+  unsetenv("MLX_OMARCHY_G14C_FAST_ONLY");
+  unsetenv("MLX_OMARCHY_RESNORM_R2S32");
+  unsetenv("MLX_OMARCHY_RESNORM_VEC4");
+  unsetenv("MLX_OMARCHY_QMM_RESIDUAL_NORM");
+  omarchy::env_note_eval();
+}
+
+TEST_CASE("eager q4 decode gemv residual+norm fold d4096 512-lane epilogue p3 variant matches p2 within bf16 rounding") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const std::string p3_dev =
+      omarchy::get_command_encoder(stream).device().capabilities().device_name;
+  if (p3_dev.find("llvmpipe") != std::string::npos ||
+      p3_dev.find("lavapipe") != std::string::npos) {
+    skip("the 512-lane RMSNorm epilogue misexecutes on lavapipe "
+         "(16-lane halves; no parity gate can run it there)");
+    return;
+  }
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The QMM_RESNORM_D4096_512T build of the pipelined 1024-lane D4096 fast
+  // tile (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3) keeps the P2 dot loop
+  // and only moves the last-workgroup RMSNorm epilogue to 512 lanes with
+  // 1 uvec4/thread. Its 8-term/16-partial reduction tree is a different
+  // f32 association order than P2's 16-term/8-partial tree, so outputs can
+  // differ by ~1 bf16 ULP on a small fraction of rows - the check below is
+  // an allclose bound, not bit-exact. Env pins take the fold through the
+  // R2S32W2 vec4 fast-tile route on any subgroup-32 part that admits
+  // 1024-lane workgroups; P3=1 selects the 512-lane epilogue, P3=0 the
+  // 256-lane P2 epilogue.
+  const int k = 4096;
+  const int n = 4096;
+  auto down = make_linear(n, k, bfloat16, stream);
+  array h = astype(
+      random::normal(Shape{1, 1, k}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  h.eval();
+  array resid = astype(
+      random::normal(Shape{1, 1, n}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  array nw = astype(
+      random::normal(Shape{n}, float32, std::nullopt, stream), bfloat16,
+      stream);
+  resid.eval();
+  nw.eval();
+  sync_stream(stream);
+  auto forward = [&] {
+    array d = project(h, down, stream);
+    array sum = add(resid, d, stream);
+    return std::vector<array>{sum, fast::rms_norm(sum, nw, 1e-5f, stream)};
+  };
+  setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", "1", 1);
+  setenv("MLX_OMARCHY_RESNORM_VEC4", "1", 1);
+  setenv("MLX_OMARCHY_RESNORM_R2S32", "1", 1);
+  setenv("MLX_OMARCHY_G14C_FAST_ONLY", "1", 1);
+  setenv("MLX_OMARCHY_RESNORM_D4096_P2", "1", 1);
+
+  setenv("MLX_OMARCHY_RESNORM_D4096_P3", "0", 1);
+  omarchy::env_note_eval();
+  auto baseline = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({baseline[0], baseline[1]});
+  sync_stream(stream);
+  uint64_t p2_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  const int64_t p2_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+
+  setenv("MLX_OMARCHY_RESNORM_D4096_P3", "1", 1);
+  omarchy::env_note_eval();
+  // Drop the P2 arm's cached fold plan: a cache hit re-instantiates
+  // the prior arm's plan instead of planning this arm's own dispatch.
+  omarchy::clear_fold_plan_cache();
+  auto candidate = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({candidate[0], candidate[1]});
+  sync_stream(stream);
+  uint64_t p3_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  const int64_t p3_kernel =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+
+  CHECK_EQ(p2_dispatches, 1);
+  CHECK_EQ(p3_dispatches, 1);
+  for (size_t i = 0; i < baseline.size(); ++i) {
+    INFO("output ", i);
+    // The 512-lane epilogue's different f32 reduction order allows ~1
+    // bf16 ULP on a small fraction of rows; bf16 granularity bound.
+    CHECK(allclose(baseline[i], candidate[i], 1e-2, 1e-2, false, stream)
+              .item<bool>());
+  }
+  // Where the baseline arm dispatched the pipelined D4096 tile, the P3
+  // arm must dispatch the 512-lane-epilogue variant.
+  if (p2_kernel ==
+      static_cast<int64_t>(
+          omarchy::ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2)) {
+    CHECK_EQ(
+        p3_kernel,
+        static_cast<int64_t>(
+            omarchy::ComputeKernel::
+                QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3));
+  }
+  unsetenv("MLX_OMARCHY_RESNORM_D4096_P3");
   unsetenv("MLX_OMARCHY_RESNORM_D4096_P2");
   unsetenv("MLX_OMARCHY_G14C_FAST_ONLY");
   unsetenv("MLX_OMARCHY_RESNORM_R2S32");
@@ -4864,7 +5163,7 @@ TEST_CASE("fused planner leaves CPU-stream nodes to the CPU") {
   eval({w, q[0], q[1], q[2], x, wb, xb, g, u});
   auto legs = [&](const Stream& s) {
     return std::vector<array>{
-        quantized_matmul(x, q[0], q[1], q[2], true, 64, 4, "affine", s),
+        quantized_matmul(x, q[0], q[1], q[2], true, 64, 4, "affine", std::nullopt, s),
         matmul(xb, transpose(wb, {1, 0}, s), s),
         multiply(multiply(g, sigmoid(g, s), s), u, s)};
   };
@@ -5430,11 +5729,11 @@ RopeEpiOut rope_epi_eval(
     float k_base,
     float k_scale) {
   array qp = quantized_matmul(
-      tp.x, tp.qw, tp.qs, tp.qb, true, 64, 4, "affine", stream);
+      tp.x, tp.qw, tp.qs, tp.qb, true, 64, 4, "affine", std::nullopt, stream);
   array kp = quantized_matmul(
-      tp.x, tp.kw, tp.ks, tp.kb, true, 64, 4, "affine", stream);
+      tp.x, tp.kw, tp.ks, tp.kb, true, 64, 4, "affine", std::nullopt, stream);
   array vp = quantized_matmul(
-      tp.x, tp.vw, tp.vs, tp.vb, true, 64, 4, "affine", stream);
+      tp.x, tp.vw, tp.vs, tp.vb, true, 64, 4, "affine", std::nullopt, stream);
   array qv = transpose(
       reshape(
           qp, Shape{1, tp.t, tp.q_heads, tp.head_dim}, stream),
@@ -5886,6 +6185,11 @@ TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer di
   CHECK(omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 4096u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 4097u, 256, true));
   CHECK(!omarchy::sdpa_online_rope_default("Apple M2 Max (G14C B1)", 512u, 256, false));
+  CHECK(omarchy::sdpa_online_rope_default("Apple M6 (G18G B1)", 2305u, 128, false));
+  CHECK(omarchy::sdpa_online_rope_default("Apple M6 (G18G B1)", 8448u, 128, false));
+  CHECK(!omarchy::sdpa_online_rope_default("Apple M6 (G18G B1)", 8449u, 128, false));
+  CHECK(omarchy::sdpa_online_rope_default("Apple M6 (G18G B1)", 4096u, 256, true));
+  CHECK(!omarchy::sdpa_online_rope_default("Apple M6 (G18G B1)", 4097u, 256, true));
   // G13G stays off on every row (#1365/#1379): an explicit
   // SDPA_ONLINE_ROPE / _MAX_KEYS override is the only way in.
   CHECK(!omarchy::sdpa_online_rope_default("Apple M1 (G13G B1)", 512u, 128, false));
@@ -6048,7 +6352,7 @@ TEST_CASE("sdpa online rope norm: bit-exact output and k_cache with two fewer di
     array k_view = slice(keys_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
     array v_view = slice(values_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
     array attn = fast::scaled_dot_product_attention(
-        qr, k_view, v_view, scale, "", std::nullopt, std::nullopt, false, stream);
+        qr, k_view, v_view, scale, -1, "", std::nullopt, std::nullopt, false, stream);
     uint64_t before = counters().vk_compute_dispatches.load();
     eval({values_out, keys_out, attn, qproj, kproj});
     sync_stream(stream);
@@ -6175,7 +6479,7 @@ TEST_CASE("sdpa online rope batch2: keys-direct window, per-row dispatch, bit-ex
     array v_view = slice(
         values_out, Shape{0, 0, 0, 0}, Shape{B, KVH, k_len, D}, stream);
     array attn = fast::scaled_dot_product_attention(
-        qr, k_view, v_view, scale, "", std::nullopt, std::nullopt, false, stream);
+        qr, k_view, v_view, scale, -1, "", std::nullopt, std::nullopt, false, stream);
     uint64_t before = counters().vk_compute_dispatches.load();
     eval({values_out, keys_out, attn, vproj});
     sync_stream(stream);
@@ -6902,7 +7206,7 @@ TEST_CASE("sdpa outgate and online-rope hd256: bit-exact output and k_cache") {
     array k_view = slice(keys_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
     array v_view = slice(values_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
     array attn = fast::scaled_dot_product_attention(
-        qr, k_view, v_view, scale, "", std::nullopt, std::nullopt, false, stream);
+        qr, k_view, v_view, scale, -1, "", std::nullopt, std::nullopt, false, stream);
     array attn_flat = reshape(
         transpose(attn, {0, 2, 1, 3}, stream), Shape{1, 1, H * D}, stream);
     array gate_flat = reshape(parts[1], Shape{1, 1, H * D}, stream);
@@ -7097,7 +7401,7 @@ TEST_CASE("sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and r
     array v_view = slice(values_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
     array attn = transpose(
         fast::scaled_dot_product_attention(
-            qr, k_view, v_view, scale, "", std::nullopt, std::nullopt,
+            qr, k_view, v_view, scale, -1, "", std::nullopt, std::nullopt,
             false, stream),
         {0, 2, 1, 3},
         stream);
@@ -7370,9 +7674,9 @@ TEST_CASE("FoldPlanKey matches identical graphs and misses on shape, op, wiring,
                         bool distinct_x) {
     const array& x2 = distinct_x ? x_alt : in_x;
     array y0 = quantized_matmul(
-        in_x, qa[0], qa[1], qa[2], true, group_size, bits, "affine", s);
+        in_x, qa[0], qa[1], qa[2], true, group_size, bits, "affine", std::nullopt, s);
     array y1 = quantized_matmul(
-        x2, qb[0], qb[1], qb[2], true, group_size, bits, "affine", s);
+        x2, qb[0], qb[1], qb[2], true, group_size, bits, "affine", std::nullopt, s);
     array sum = add(y0, r, s);
     array normed = fast::rms_norm(sum, nw, eps, s);
     array prod = multiply(y1, normed, s);
@@ -7388,9 +7692,9 @@ TEST_CASE("FoldPlanKey matches identical graphs and misses on shape, op, wiring,
   // 2. Op change (add vs subtract with same shapes/dtypes).
   {
     array y0 = quantized_matmul(
-        x, q4_a[0], q4_a[1], q4_a[2], true, 64, 4, "affine", s);
+        x, q4_a[0], q4_a[1], q4_a[2], true, 64, 4, "affine", std::nullopt, s);
     array y1 = quantized_matmul(
-        x, q4_b[0], q4_b[1], q4_b[2], true, 64, 4, "affine", s);
+        x, q4_b[0], q4_b[1], q4_b[2], true, 64, 4, "affine", std::nullopt, s);
     array diff = subtract(y0, r, s);
     array normed = fast::rms_norm(diff, nw, 1e-6f, s);
     array prod = multiply(y1, normed, s);
@@ -7404,9 +7708,9 @@ TEST_CASE("FoldPlanKey matches identical graphs and misses on shape, op, wiring,
     array nw_w = zeros(Shape{256}, bfloat16, s);
     eval({nw_w});
     array y0 = quantized_matmul(
-        x_wide, q4_wide[0], q4_wide[1], q4_wide[2], true, 64, 4, "affine", s);
+        x_wide, q4_wide[0], q4_wide[1], q4_wide[2], true, 64, 4, "affine", std::nullopt, s);
     array y1 = quantized_matmul(
-        x_wide, q4_wide[0], q4_wide[1], q4_wide[2], true, 64, 4, "affine", s);
+        x_wide, q4_wide[0], q4_wide[1], q4_wide[2], true, 64, 4, "affine", std::nullopt, s);
     array sum = add(y0, r_w, s);
     array normed = fast::rms_norm(sum, nw_w, 1e-6f, s);
     array prod = multiply(y1, normed, s);
@@ -7420,9 +7724,9 @@ TEST_CASE("FoldPlanKey matches identical graphs and misses on shape, op, wiring,
     array nw_f16 = zeros(Shape{128}, float16, s);
     eval({nw_f16});
     array y0 = quantized_matmul(
-        x_f16, q4_f16[0], q4_f16[1], q4_f16[2], true, 64, 4, "affine", s);
+        x_f16, q4_f16[0], q4_f16[1], q4_f16[2], true, 64, 4, "affine", std::nullopt, s);
     array y1 = quantized_matmul(
-        x_f16, q4_f16[0], q4_f16[1], q4_f16[2], true, 64, 4, "affine", s);
+        x_f16, q4_f16[0], q4_f16[1], q4_f16[2], true, 64, 4, "affine", std::nullopt, s);
     array sum = add(y0, r_f16, s);
     array normed = fast::rms_norm(sum, nw_f16, 1e-6f, s);
     array prod = multiply(y1, normed, s);
@@ -7491,7 +7795,7 @@ TEST_CASE("FoldPlanKey matches identical graphs and misses on shape, op, wiring,
     array k_view = slice(k_out, Shape{0, 0, 0, 0}, Shape{1, 2, k_len, 128}, s);
     array v_view = slice(v_out, Shape{0, 0, 0, 0}, Shape{1, 2, k_len, 128}, s);
     array attn = fast::scaled_dot_product_attention(
-        qr, k_view, v_view, 0.0883883476f, "", std::nullopt, std::nullopt, false, s);
+        qr, k_view, v_view, 0.0883883476f, -1, "", std::nullopt, std::nullopt, false, s);
     return collect_lazy_tape({k_out, v_out, attn});
   };
   auto k_kv10 = build_kv_step(256, 10, 128, false, 10000.0f, 1.0f, {0, 2, 1, 3});
@@ -7669,11 +7973,11 @@ TEST_CASE("FoldPlanCache reuses decode fold plan bit-exact with fresh KV offsets
       sync_stream(stream);
 
       array qproj = quantized_matmul(
-          step_x, wq[0], wq[1], wq[2], true, 64, 4, "affine", stream);
+          step_x, wq[0], wq[1], wq[2], true, 64, 4, "affine", std::nullopt, stream);
       array kproj = quantized_matmul(
-          step_x, wk[0], wk[1], wk[2], true, 64, 4, "affine", stream);
+          step_x, wk[0], wk[1], wk[2], true, 64, 4, "affine", std::nullopt, stream);
       array vproj = quantized_matmul(
-          step_x, wv[0], wv[1], wv[2], true, 64, 4, "affine", stream);
+          step_x, wv[0], wv[1], wv[2], true, 64, 4, "affine", std::nullopt, stream);
       array qg = reshape(qproj, Shape{1, 1, H, D * 2}, stream);
       auto parts = split(qg, 2, -1, stream);
       array q_t = transpose(parts[0], {0, 2, 1, 3}, stream);
@@ -7698,7 +8002,7 @@ TEST_CASE("FoldPlanCache reuses decode fold plan bit-exact with fresh KV offsets
       array v_view = slice(
           values_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
       array attn = fast::scaled_dot_product_attention(
-          qr, k_view, v_view, scale, "", std::nullopt, std::nullopt, false, stream);
+          qr, k_view, v_view, scale, -1, "", std::nullopt, std::nullopt, false, stream);
       array attn_flat = reshape(
           transpose(attn, {0, 2, 1, 3}, stream), Shape{1, 1, H * D}, stream);
       array gate_flat = reshape(parts[1], Shape{1, 1, H * D}, stream);
@@ -7706,12 +8010,12 @@ TEST_CASE("FoldPlanCache reuses decode fold plan bit-exact with fresh KV offsets
 
       // SwiGLU + Residual-RMSNorm block in the same eval tape.
       array g = quantized_matmul(
-          step_x, wgate[0], wgate[1], wgate[2], true, 64, 4, "affine", stream);
+          step_x, wgate[0], wgate[1], wgate[2], true, 64, 4, "affine", std::nullopt, stream);
       array u = quantized_matmul(
-          step_x, wup[0], wup[1], wup[2], true, 64, 4, "affine", stream);
+          step_x, wup[0], wup[1], wup[2], true, 64, 4, "affine", std::nullopt, stream);
       array swiglu = multiply(multiply(g, sigmoid(g, stream), stream), u, stream);
       array down = quantized_matmul(
-          swiglu, wdown[0], wdown[1], wdown[2], true, 64, 4, "affine", stream);
+          swiglu, wdown[0], wdown[1], wdown[2], true, 64, 4, "affine", std::nullopt, stream);
       array res_sum = add(down, resid, stream);
       array res_norm = fast::rms_norm(res_sum, norm_post, 1e-6f, stream);
 
@@ -7786,7 +8090,7 @@ TEST_CASE(
   const int H = 8;
   const int KVH = 2;
   const int D = 128;
-  const int CAP = 2112;
+  const int CAP = 8448;
   const float scale = 1.0f / std::sqrt(static_cast<float>(D));
   array xq_4d = astype(
       random::normal(Shape{1, H, 1, D}, float32, std::nullopt, stream),
@@ -7850,12 +8154,15 @@ TEST_CASE(
   std::string saved_g13c = prev_g13c ? std::string(prev_g13c) : std::string();
   const bool had_g13c = (prev_g13c != nullptr);
 
-  auto run = [&](int pos, const char* g13c_flag, const char* blk_flag) {
+  auto run = [&](int pos,
+                 const char* g13c_flag,
+                 const char* blk_flag,
+                 const char* rope_flag = "1") {
     setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
     setenv("MLX_OMARCHY_FUSED_TRIO", "1", 1);
     setenv("MLX_OMARCHY_ROPE_NORM_PAIR", "0", 1);
     setenv("MLX_OMARCHY_SDPA_ONLINE", "1", 1);
-    setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE", "1", 1);
+    setenv("MLX_OMARCHY_SDPA_ONLINE_ROPE", rope_flag, 1);
     setenv("MLX_OMARCHY_SDPA_G13C_FAST", g13c_flag, 1);
     if (blk_flag != nullptr) {
       setenv("MLX_OMARCHY_SDPA_G13C_BLK", blk_flag, 1);
@@ -7896,15 +8203,37 @@ TEST_CASE(
     array v_view =
         slice(values_out, Shape{0, 0, 0, 0}, Shape{1, KVH, k_len, D}, stream);
     array attn = fast::scaled_dot_product_attention(
-        qr, k_view, v_view, scale, "", std::nullopt, std::nullopt, false, stream);
+        qr, k_view, v_view, scale, -1, "", std::nullopt, std::nullopt, false, stream);
     eval({values_out, keys_out, attn, qproj, kproj});
     sync_stream(stream);
     int64_t last_k = counters().last_dispatched_kernel.load();
     return std::make_tuple(attn, keys_out, last_k);
   };
 
-  // Cover b2kv (<1024: 0 & 1 tail keys) and b4kf (>=1024: 0, 1, 2, 3 tail keys).
-  for (int pos : {135, 511, 1023, 1056, 1089, 1122, 1155}) {
+  // The fused kernel keeps the unfused online kernel's bits past 2304 keys,
+  // up to the 8448-key default cap on G14C and G18G.
+  for (int pos : {2304, 4098, 8447}) {
+    auto [a_unfused, k_unfused, lk_unfused] = run(pos, "0", nullptr, "0");
+    auto [a_fused, k_fused, lk_fused] = run(pos, "0", nullptr);
+    INFO("pos=" << pos);
+    if (ready) {
+      CHECK_EQ(
+          lk_unfused,
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::SdpaDecodeOnlineSg32BF16Hd128));
+      CHECK_EQ(
+          lk_fused,
+          static_cast<int64_t>(
+              omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128));
+    }
+    expect_bit_exact(a_unfused, a_fused, stream);
+    expect_bit_exact(k_unfused, k_fused, stream);
+  }
+
+  // Cover b2kv (<1024: 0 & 1 tail keys) and b4kf (>=1024: 0, 1, 2, 3 tail
+  // keys, then the long lengths up to the 8448-key cap).
+  for (int pos :
+       {135, 511, 1023, 1056, 1089, 1122, 1155, 2304, 4098, 8447}) {
     auto [a_base, k_base, lk_base] = run(pos, "0", nullptr);
     auto [a_fast, k_fast, lk_fast] = run(pos, "1", nullptr);
     const int k_len = pos + 1;
@@ -8186,7 +8515,7 @@ TEST_CASE("SdpaCausalFlashCoopmatBF16Steel folds out-transpose bit-exactly") {
       array y = reshape(
           transpose(
               fast::scaled_dot_product_attention(
-                  q, k, v, 1.0f / std::sqrt(static_cast<float>(D)), "causal",
+                  q, k, v, 1.0f / std::sqrt(static_cast<float>(D)), -1, "causal",
                   std::nullopt, std::nullopt, false, stream),
               {0, 2, 1, 3},
               stream),
@@ -8998,7 +9327,7 @@ struct OprojConvNormDepth {
   // o_proj row last when `keep_x`.
   std::vector<array> forward(const Stream& stream, bool keep_x) const {
     array x = quantized_matmul(
-        attn, wq[0], wq[1], wq[2], true, 64, 4, "affine", stream);
+        attn, wq[0], wq[1], wq[2], true, 64, 4, "affine", std::nullopt, stream);
     auto conv = fast::inkling_post_attn_conv_norm(
         st, x, cw, res, 0.4472136f, 1e-6f, true, stream);
     std::vector<array> outs{conv[0], conv[2]};
@@ -9467,7 +9796,7 @@ struct ExpertsConvNormDepth {
       const Stream& stream, bool fold, bool keep_rows = false) const {
     enable_fusion();
     if (fold) {
-      unsetenv("MLX_OMARCHY_INKLING_GATHER_CONVRES");
+      setenv("MLX_OMARCHY_INKLING_GATHER_CONVRES", "1", 1);
     } else {
       setenv("MLX_OMARCHY_INKLING_GATHER_CONVRES", "0", 1);
       omarchy::clear_fold_plan_cache();
@@ -9616,6 +9945,24 @@ TEST_CASE("eager expert output GEMM fold replays or declines off its contract") 
     for (size_t i = 0; i < 3; ++i) {
       INFO("output ", i);
       expect_same_bits(ref[i], candidate[i], stream);
+    }
+  }
+  SUBCASE("G17C leaves the gather conv-res fold off by default") {
+    auto& dev = omarchy::get_command_encoder(stream).device();
+    if (dev.capabilities().device_name.find("G17C") != std::string::npos) {
+      auto [ref_n, ref] = g.run(stream, false);
+      enable_fusion();
+      unsetenv("MLX_OMARCHY_INKLING_GATHER_CONVRES");
+      auto outs = g.forward(stream, false);
+      const uint64_t before = counters().vk_compute_dispatches.load();
+      eval(outs);
+      sync_stream(stream);
+      const uint64_t default_n = counters().vk_compute_dispatches.load() - before;
+      CHECK_EQ(default_n, ref_n);
+      for (size_t i = 0; i < 3; ++i) {
+        INFO("output ", i);
+        expect_bit_exact(ref[i], outs[i], stream);
+      }
     }
   }
   unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
@@ -9867,4 +10214,291 @@ TEST_CASE("eager chain leaves fold-claimed nodes to their own roles") {
   uint64_t n = counters().vk_compute_dispatches.load() - before;
   CHECK_EQ(n, 3);  // Greater + AsType + Multiply: no chain may form
   expect_bit_exact(out_ref, out, stream);
+}
+
+TEST_CASE("qmm f16 gemv unfused default policy and bit-exact parity") {
+  using namespace omarchy;
+  const std::string radv = "AMD Radeon RX 9070 (RADV GFX1201)";
+  const std::string radv_no_drv = "AMD Radeon RX 9070";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)";
+  const std::string llp = "llvmpipe (LLVM 15.0.6, 256 bits)";
+
+  const char* saved_env = std::getenv("MLX_OMARCHY_F16_GEMV_UNFUSED");
+  std::optional<std::string> saved =
+      saved_env ? std::optional<std::string>(saved_env) : std::nullopt;
+  const char* saved_fg_env = std::getenv("MLX_OMARCHY_FUSED_GEMV");
+  std::optional<std::string> saved_fg =
+      saved_fg_env ? std::optional<std::string>(saved_fg_env) : std::nullopt;
+  auto restore_env = [&]() {
+    if (saved) {
+      setenv("MLX_OMARCHY_F16_GEMV_UNFUSED", saved->c_str(), 1);
+    } else {
+      unsetenv("MLX_OMARCHY_F16_GEMV_UNFUSED");
+    }
+    if (saved_fg) {
+      setenv("MLX_OMARCHY_FUSED_GEMV", saved_fg->c_str(), 1);
+    } else {
+      unsetenv("MLX_OMARCHY_FUSED_GEMV");
+    }
+    omarchy::env_note_eval();
+  };
+
+  unsetenv("MLX_OMARCHY_F16_GEMV_UNFUSED");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+  omarchy::env_note_eval();
+  CHECK(qmm_f16_gemv_unfused_default(radv));
+  CHECK(!qmm_f16_gemv_unfused_default(radv_no_drv));
+  CHECK(!qmm_f16_gemv_unfused_default(g14c));
+  CHECK(!qmm_f16_gemv_unfused_default(b60));
+  CHECK(!qmm_f16_gemv_unfused_default(llp));
+
+  setenv("MLX_OMARCHY_F16_GEMV_UNFUSED", "", 1);
+  omarchy::env_note_eval();
+  CHECK(qmm_f16_gemv_unfused_default(radv));
+  CHECK(!qmm_f16_gemv_unfused_default(g14c));
+
+  // Explicit MLX_OMARCHY_FUSED_GEMV=1 overrides the RADV default unless
+  // MLX_OMARCHY_F16_GEMV_UNFUSED is explicitly set.
+  unsetenv("MLX_OMARCHY_F16_GEMV_UNFUSED");
+  setenv("MLX_OMARCHY_FUSED_GEMV", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(!qmm_f16_gemv_unfused_default(radv));
+
+  setenv("MLX_OMARCHY_F16_GEMV_UNFUSED", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(qmm_f16_gemv_unfused_default(radv));
+  CHECK(qmm_f16_gemv_unfused_default(g14c));
+  CHECK(qmm_f16_gemv_unfused_default(llp));
+
+  unsetenv("MLX_OMARCHY_FUSED_GEMV");
+  setenv("MLX_OMARCHY_F16_GEMV_UNFUSED", "0", 1);
+  omarchy::env_note_eval();
+  CHECK(!qmm_f16_gemv_unfused_default(radv));
+
+  if (compute_available()) {
+    Stream stream = gpu_stream();
+    enable_fusion();
+    set_compile_mode(CompileMode::disabled);
+    // Qwen1.5-MoE unaligned pair (N=60, N=1) and aligned SwiGLU pair (N=512, K=2048).
+    array x = random::normal(Shape{1, 1, 2048}, float16);
+    array w0_f = random::normal(Shape{60, 2048}, float16);
+    array w1_f = random::normal(Shape{1, 2048}, float16);
+    array wg_f = random::normal(Shape{512, 2048}, float16);
+    array wu_f = random::normal(Shape{512, 2048}, float16);
+    auto q0 = quantize(w0_f, 64, 4, "affine", std::nullopt, stream);
+    auto q1 = quantize(w1_f, 64, 4, "affine", std::nullopt, stream);
+    auto qg = quantize(wg_f, 64, 4, "affine", std::nullopt, stream);
+    auto qu = quantize(wu_f, 64, 4, "affine", std::nullopt, stream);
+    eval(std::vector<array>{x, q0[0], q0[1], q0[2], q1[0], q1[1], q1[2],
+                            qg[0], qg[1], qg[2], qu[0], qu[1], qu[2]});
+    sync_stream(stream);
+
+    auto run_block = [&](const char* flag) {
+      setenv("MLX_OMARCHY_F16_GEMV_UNFUSED", flag, 1);
+      omarchy::env_note_eval();
+      array r0 = quantized_matmul(
+          x, q0[0], q0[1], q0[2], true, 64, 4, "affine", std::nullopt, stream);
+      array r1 = quantized_matmul(
+          x, q1[0], q1[1], q1[2], true, 64, 4, "affine", std::nullopt, stream);
+      array g = quantized_matmul(
+          x, qg[0], qg[1], qg[2], true, 64, 4, "affine", std::nullopt, stream);
+      array u = quantized_matmul(
+          x, qu[0], qu[1], qu[2], true, 64, 4, "affine", std::nullopt, stream);
+      array sw = multiply(multiply(g, sigmoid(g, stream), stream), u, stream);
+      eval(std::vector<array>{r0, r1, sw});
+      sync_stream(stream);
+      return std::tuple<array, array, array>{r0, r1, sw};
+    };
+
+    auto [r0_f, r1_f, sw_f] = run_block("0");
+    auto [r0_u, r1_u, sw_u] = run_block("1");
+    expect_bit_exact(r0_f, r0_u, stream);
+    expect_bit_exact(r1_f, r1_u, stream);
+    expect_bit_exact(sw_f, sw_u, stream);
+  }
+  restore_env();
+}
+
+TEST_CASE("q4 gather_qmm moe epilogue fold is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+
+  const int E = 16;
+  const int K = 128;
+  const int N = 256;
+  const int top_k = 8;
+  const int HC = 4;
+  array wf = multiply(
+      random::normal(Shape{E, N, K}, float32, std::nullopt, stream),
+      array(0.05f),
+      stream);
+  auto q = quantize(wf, 64, 4, "affine", std::nullopt, stream);
+  array w = q[0];
+  array s = astype(q[1], bfloat16, stream);
+  array b = astype(q[2], bfloat16, stream);
+  eval(std::vector<array>{w, s, b});
+  sync_stream(stream);
+
+  for (int M : {1, 4}) {
+    const int idx_n = M * top_k;
+    array x = astype(
+        random::normal(Shape{1, M, top_k, 1, K}, float32, std::nullopt, stream),
+        bfloat16,
+        stream);
+    std::vector<uint32_t> rhs_vec(idx_n);
+    for (int i = 0; i < idx_n; ++i) {
+      rhs_vec[i] = static_cast<uint32_t>((i * 7 + 3) % E);
+    }
+    array rhs = array(rhs_vec.data(), Shape{1, M, top_k}, uint32);
+    array weights = softmax(
+        random::normal(Shape{1, M, top_k}, float32, std::nullopt, stream),
+        -1,
+        true,
+        stream);
+    array shared_exp = astype(
+        random::normal(Shape{1, M, N}, float32, std::nullopt, stream),
+        bfloat16,
+        stream);
+    array shared_gate = astype(
+        random::normal(Shape{1, M, 1}, float32, std::nullopt, stream),
+        bfloat16,
+        stream);
+    array hyper = astype(
+        random::normal(Shape{1, M, HC * N}, float32, std::nullopt, stream),
+        bfloat16,
+        stream);
+    array inject = astype(
+        random::normal(Shape{1, M, HC}, float32, std::nullopt, stream),
+        bfloat16,
+        stream);
+    eval(std::vector<array>{
+        x, rhs, weights, shared_exp, shared_gate, hyper, inject});
+    sync_stream(stream);
+
+    auto run_chain = [&](bool with_hc) {
+      array lhs = reshape(
+          arange(idx_n, uint32, stream), Shape{1, M, top_k}, stream);
+      array g = gather_qmm(
+          x, w, s, b, lhs, rhs, true, 64, 4, "affine", std::nullopt, false,
+          stream);
+      array g_sq = squeeze(g, -2, stream);
+      array cmb = fast::inkling_moe_combine(g_sq, weights, stream);
+      array shr =
+          fast::moe_shared_residual(cmb, shared_exp, shared_gate, stream);
+      return with_hc ? fast::hc_inject(hyper, shr, inject, HC, stream) : shr;
+    };
+
+    for (bool with_hc : {false, true}) {
+      setenv("MLX_OMARCHY_GATHER_Q4_WSUM", "0", 1);
+      omarchy::env_note_eval();
+      uint64_t before = counters().vk_compute_dispatches.load();
+      array ref = run_chain(with_hc);
+      eval({ref});
+      sync_stream(stream);
+      uint64_t ref_dispatches =
+          counters().vk_compute_dispatches.load() - before;
+
+      unsetenv("MLX_OMARCHY_GATHER_Q4_WSUM");
+      unsetenv("MLX_OMARCHY_GATHER_Q4_MOE_EPI");
+      omarchy::env_note_eval();
+      before = counters().vk_compute_dispatches.load();
+      array got = run_chain(with_hc);
+      eval({got});
+      sync_stream(stream);
+      uint64_t fused_dispatches =
+          counters().vk_compute_dispatches.load() - before;
+
+      // Second eval exercises FoldPlanTemplate instantiation cache.
+      array got2 = run_chain(with_hc);
+      eval({got2});
+      sync_stream(stream);
+
+      CHECK_LT(fused_dispatches, ref_dispatches);
+      expect_bit_exact(ref, got, stream);
+      expect_bit_exact(ref, got2, stream);
+    }
+  }
+  unsetenv("MLX_OMARCHY_GATHER_Q4_WSUM");
+  unsetenv("MLX_OMARCHY_GATHER_Q4_MOE_EPI");
+  omarchy::env_note_eval();
+}
+
+TEST_CASE("qwen4 fused bf16 router topk fold is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+
+  const int K_dim = 256;
+  const int top_k = 8;
+  for (int E : {256, 37}) {
+    array w = astype(
+        multiply(
+            random::normal(Shape{E, K_dim}, float32, std::nullopt, stream),
+            array(0.1f),
+            stream),
+        bfloat16,
+        stream);
+    eval({w});
+    sync_stream(stream);
+    for (int M : {1, 4}) {
+      array x = astype(
+          random::normal(Shape{1, M, K_dim}, float32, std::nullopt, stream),
+          bfloat16,
+          stream);
+      eval({x});
+      sync_stream(stream);
+
+      auto run_router = [&]() -> std::pair<array, array> {
+        array xf = reshape(astype(x, float32, stream), Shape{M, K_dim}, stream);
+        array wf = astype(transpose(w, {1, 0}, stream), float32, stream);
+        array logits = reshape(matmul(xf, wf, stream), Shape{1, M, E}, stream);
+        array neg = negative(logits, stream);
+        array part = argpartition(neg, top_k - 1, -1, stream);
+        array sl = slice(part, {0, 0, 0}, {1, M, top_k}, {1, 1, 1}, stream);
+        array inds = stop_gradient(sl, stream);
+        array gathered = take_along_axis(logits, inds, -1, stream);
+        array scores = softmax(gathered, -1, true, stream);
+        return {inds, scores};
+      };
+
+      setenv("MLX_OMARCHY_QWEN4_ROUTER_FUSED", "0", 1);
+      omarchy::env_note_eval();
+      uint64_t before = counters().vk_compute_dispatches.load();
+      auto [ref_inds, ref_scores] = run_router();
+      eval(std::vector<array>{ref_inds, ref_scores});
+      sync_stream(stream);
+      uint64_t ref_dispatches =
+          counters().vk_compute_dispatches.load() - before;
+
+      unsetenv("MLX_OMARCHY_QWEN4_ROUTER_FUSED");
+      omarchy::env_note_eval();
+      before = counters().vk_compute_dispatches.load();
+      auto [got_inds, got_scores] = run_router();
+      eval(std::vector<array>{got_inds, got_scores});
+      sync_stream(stream);
+      uint64_t fused_dispatches =
+          counters().vk_compute_dispatches.load() - before;
+
+      // Second eval exercises FoldPlanTemplate instantiation cache.
+      auto [got2_inds, got2_scores] = run_router();
+      eval(std::vector<array>{got2_inds, got2_scores});
+      sync_stream(stream);
+
+      CHECK_LT(fused_dispatches, ref_dispatches);
+      expect_bit_exact(ref_inds, got_inds, stream);
+      expect_bit_exact(ref_scores, got_scores, stream);
+      expect_bit_exact(ref_inds, got2_inds, stream);
+      expect_bit_exact(ref_scores, got2_scores, stream);
+    }
+  }
+  unsetenv("MLX_OMARCHY_QWEN4_ROUTER_FUSED");
+  omarchy::env_note_eval();
 }

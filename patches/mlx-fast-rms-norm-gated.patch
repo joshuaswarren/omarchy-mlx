@@ -1,25 +1,8 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -18,0 +19,16 @@
-+
-+// Fused RMSNorm + SwiGLU gate for the GDN decode chain.
-+MLX_API array rms_norm_gated(
-+    const array& x,
-+    const array& gate,
-+    const array& weight,
-+    float eps,
-+    StreamOrDevice s = {});
-+
-+// Fused RMSNorm + scalar multiply.
-+MLX_API array rms_norm_scaled(
-+    const array& x,
-+    const std::optional<array>& weight,
-+    float scale,
-+    float eps,
-+    StreamOrDevice s = {});
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 912e0d6..ac77c08 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -120,6 +120,139 @@
+@@ -120,6 +120,139 @@ array rms_norm(
    return fallback({x, passed_weight})[0];
  }
  
@@ -159,7 +142,7 @@
  std::vector<array> RMSNorm::vjp(
      const std::vector<array>& primals,
      const std::vector<array>& cotangents,
-@@ -182,6 +315,16 @@
+@@ -182,6 +315,16 @@ bool RMSNorm::is_equivalent(const Primitive& other) const {
    return eps_ == a_other.eps_;
  }
  
@@ -176,9 +159,35 @@
  bool RMSNormVJP::is_equivalent(const Primitive& other) const {
    const RMSNormVJP& a_other = static_cast<const RMSNormVJP&>(other);
    return eps_ == a_other.eps_;
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 8e93277..a04f181 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -181,3 +181,19 @@ MLX_API std::vector<array> precompiled_cuda_kernel(
+     StreamOrDevice s = {});
+ 
+ } // namespace mlx::core::fast
++
++// Fused RMSNorm + SwiGLU gate for the GDN decode chain.
++MLX_API array rms_norm_gated(
++    const array& x,
++    const array& gate,
++    const array& weight,
++    float eps,
++    StreamOrDevice s = {});
++
++// Fused RMSNorm + scalar multiply.
++MLX_API array rms_norm_scaled(
++    const array& x,
++    const std::optional<array>& weight,
++    float scale,
++    float eps,
++    StreamOrDevice s = {});
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 217e677..b255e91 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -72,6 +72,66 @@
+@@ -72,6 +72,66 @@ class RMSNorm : public Custom {
    float eps_;
  };
  
@@ -245,12 +254,15 @@
  class RMSNormVJP : public Custom {
   public:
    RMSNormVJP(
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 63aea19..d75832d 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -145,6 +145,63 @@
+@@ -144,6 +144,63 @@ void init_fast(nb::module_& parent_module) {
+             array: The output array.
        )pbdoc");
  
-   m.def(
++  m.def(
 +      "rms_norm_gated",
 +      &mx::fast::rms_norm_gated,
 +      "x"_a,
@@ -307,7 +319,6 @@
 +            array: The normalized, scaled array.
 +      )pbdoc");
 +
-+  m.def(
+   m.def(
        "layer_norm",
        &mx::fast::layer_norm,
-       "x"_a,
