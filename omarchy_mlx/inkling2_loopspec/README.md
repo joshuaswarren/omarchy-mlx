@@ -20,8 +20,8 @@ Core x3 + 6 Coda, MoE 128e k8, NVFP4, 512K ctx).
   any cache-level batching).
 - ABBA pattern: `scripts/inkling2_mtp_abba.py` (alternating A/B legs,
   `ids_sha256_16` divergence check, per-arm medians). Prior verified runs on
-  the 16-inch M1 Max ("G13C") = **jw16** with
-  `mlx-community/Inkling-2-Mini-4bit` (snapshot `9c0e2960…`, in jw16's HF
+  the 16-inch M1 Max (G13C) with
+  `mlx-community/Inkling-2-Mini-4bit` (snapshot `9c0e2960…`, in its HF
   cache) inside lane venvs (`~/.venvs/<lane>/…`, python 3.14).
 
 ## Upstream checks (2026-12-13, live gh API)
@@ -74,14 +74,14 @@ Core x3 + 6 Coda, MoE 128e k8, NVFP4, 512K ctx).
    NOT bit-exact; verify with identity-config parity + PPL deltas.
 5. LoopCache: cyclic prefix-KV for the global core visits (approximate
    bucket, long-context mode).
-6. ABBA on jw16: `scripts/inkling2_loopspec_abba.py` mirroring the MTP
+6. ABBA on G13C: `scripts/inkling2_loopspec_abba.py` mirroring the MTP
    harness; arms greedy vs LoopSpec; exact ids required.
 7. AlphaQ: standalone HT-SR spectral bit-allocation pass over the 128 experts
    (offline tool; no decode-path change).
 
 ## Status 2026-12-13 (end of first implementation pass)
 
-**VERIFIED, on the 16-inch M1 Max (jw16) Apple GPU, real weights
+**VERIFIED, on the 16-inch M1 Max (G13C) Apple GPU, real weights
 (`mlx-community/Inkling-2-Mini-oQ4e-mtp` snapshot `3eea0427…`,
 venv `~/.venvs/w98-b60`):**
 
@@ -97,7 +97,7 @@ works (346 batched steps for 256 tokens = 2.2x fewer core weight streams than
 plain's 3-per-token), but the savings do not cover the extra per-row work.
 The paper's 3.4x comes from a CUDA-graph-compiled step.
 
-**Measured since (2026-12-15, jw16, same harness, `realbench2.py` arms):**
+**Measured since (2026-12-15, G13C, same harness, `realbench2.py` arms):**
 
 - Reproduced the 0.84x at head; a second prompt reads 0.76x and the same
   harness under host load reads 0.96x — the ratio is prompt- and
@@ -120,7 +120,7 @@ The paper's 3.4x comes from a CUDA-graph-compiled step.
   standalone `unweighted_rms_norm`, so the memo is a numerics-changing
   shortcut, not a cache. Leave the memo row-local as shipped.
 
-**Measured since (2026-12-21, jw16, same harness):**
+**Measured since (2026-12-21, G13C, same harness):**
 
 - **Token-54 fork root-caused and fixed.** The divergence was NOT cache-window
   contamination: it was a prefill-convention artifact. `generate_step` and
@@ -191,13 +191,13 @@ Named follow-ups:
      q4/k4/v4/r4 `[B,1,H,D]` + states `[B,3,C]`, un-gate
      `hidden_states.shape[0]==1` → N=B<=16.
    - ~~Same contract then extends to `inkling_conv_sdpa_decode`~~
-     corrected 2026-12-22i (instrumented on jw16): `_conv_sdpa_decode`
+     corrected 2026-12-22i (instrumented on G13C): `_conv_sdpa_decode`
      never fires in this workload — all ~665 calls/run return None on
      `gate-none`/`sinks-none` because `packed` is false (no
      `packed_qrgs`). The per-row floor is the generic
      `mx.fast.scaled_dot_product_attention` single-ms outgate route
      (kernel 1072) plus `inkling_rel_logits_mask_norm` (1439) inside
-     `Attention._attend`'s L==1 arm. Probed on jw16: B-stacked sdpa is
+     `Attention._attend`'s L==1 arm. Probed on G13C: B-stacked sdpa is
      NOT bitwise-equal (max abs diff 9.5e-7 — different kernel route/
      accumulation), and stacking decode rows on L is semantically wrong
      (the mask kernel couples L rows causally). So pure-Python
@@ -294,7 +294,7 @@ remaining per-row work.
 conv-state bases `sb + t*3*C4`, state write per row, kv-direct pairing
 gated off under row mode) landed via `patches/mlx-fast-inkling-kv-conv-norm.patch`
 + `primitives.cpp` + `layers-w98-split.py::_iter_call_rows` batched branch.
-Verified on jw16 (16" M1 Max, honeykrisp Vulkan) inside wheel
+Verified on G13C (16" M1 Max, honeykrisp Vulkan) inside wheel
 `mlx-omarchy-0.32.4.dev202612220612+diag.0ad001b`: `test_loopspec_exact.py`
 PASS; realbench2 128-token on `Inkling-2-Mini-oQ4e-mtp` — plain 24.99 tok/s,
 loopspec 20.36 tok/s, **ratio 0.81x, exact=True** (stats: steps=193,
@@ -316,7 +316,7 @@ puts the engine in the ~2000-dispatch/token class — Python-dispatch-bound.
 The "fp32 message gates are NOT bit-stable across batch" note is true only
 for the *unfused* path: the fused `inkling_message_gate_pre_down` /
 `post_norm` kernels flatten leading dims into N with per-row workgroups and
-measure **bitwise-equal** at B=2..8 on jw16 (bf16 model, strided message
+measure **bitwise-equal** at B=2..8 on G13C (bf16 model, strided message
 slices; B=9+ is NOT equal — past the Batch4R64Vec2Sg32/BatchSg32 N bound —
 and `MLX_OMARCHY_MG_POST_BATCH=0` forces the generic kernel, so
 `forward_norm_stacked` gates on all of it and falls back per row
@@ -353,7 +353,7 @@ Python):** `inkling_post_attn_conv_norm` and `inkling_post_mlp_conv_res`
 are already B-native in the host dispatch (batch/row strides); the row
 engine called them once per row. When all conv states share a shape and
 no row needs `mtp_capture`, one stacked call replaces B dispatches plus
-two output concats — bitwise-equal at B≤8 on jw16 (both kernels, both
+two output concats — bitwise-equal at B≤8 on G13C (both kernels, both
 boundary modes). Census: PostAttnConvNormSplit 1013 → 743 (remaining
 `count=1` are true B=1 groups), NormApply 1188 → 648, total 28378 →
 27209. `test_loopspec_exact` PASS; realbench2 128 **exact=True**,
@@ -374,7 +374,7 @@ shaped banks along dim 1 is exactly the per-row calls. Added
 (gated by `_banks_stackable`: non-None, same shape, per-row row-dim × B
 == stacked partial rows); the spec loop groups rows by bank shape and
 `_iter_call` stacks `attention_input`/`mlp_input`. Bitwise-equal at B≤8
-on jw16. Census (16-token arm): DepthAttentionVec4Sg32F32 1238 → 698,
+on G13C. Census (16-token arm): DepthAttentionVec4Sg32F32 1238 → 698,
 DepthAttentionNormVec4Sg32BF16 halved, NormApplyFold halved; bank
 concats add ~1k CopyGeneralU128 but net GPU work falls.
 `test_loopspec_exact` PASS; realbench2 128 **exact=True**, loopspec arm
@@ -385,7 +385,7 @@ pooled KV buffers, the scoped shader work) and true B=1 groups.
 **Status 2026-12-22g (lane w7Y, stacked normed_residual):** the per-row
 `unweighted_rms_norm(hidden.astype(f32))` loop ran B casts + B norms per
 layer-step; all row-local ops, so one stacked [B,1,D] call is bitwise-
-equal (verified at B≤8 on jw16). Census: CastBF16F32 849 → 607, total
+equal (verified at B≤8 on G13C). Census: CastBF16F32 849 → 607, total
 27450 → 26938. A stacked-`o_proj` variant was measured and reverted:
 dispatch-neutral (the raw path rarely fires). `test_loopspec_exact`
 PASS; realbench2 128 **exact=True**, loopspec arm 23.28 → 23.88 tok/s
@@ -394,13 +394,13 @@ PASS; realbench2 128 **exact=True**, loopspec arm 23.28 → 23.88 tok/s
 this session's five landings, +17%).
 
 **Status 2026-12-22i (lane w7Y, sdpa-pair instrumentation — scope
-correction):** instrumented `_conv_sdpa_decode` on jw16 — all ~665
+correction):** instrumented `_conv_sdpa_decode` on G13C — all ~665
 calls/run return None (`packed` false → `gate`/`sinks` kwargs empty),
 so the fused conv+sdpa path is dead in this workload and the earlier
 pooled-KV design was aimed at a cold path. The real per-row floor is
 `Attention._attend`'s L==1 arm: `inkling_rel_logits_mask_norm` (1439)
 + `mx.fast.scaled_dot_product_attention` single-ms outgate (1072).
-Probed both batch routes on jw16: B-stacked sdpa is not bitwise-equal
+Probed both batch routes on G13C: B-stacked sdpa is not bitwise-equal
 (max abs 9.5e-7, different kernel route); L-stacked masks are
 semantically causal (wrong for decode rows). Pure-Python batching of
 the pair is disproved — the RowMeta shader-variant design above
@@ -420,7 +420,7 @@ vertical slice: (b) `BatchRotatingKVCache` in the row engine's
 per-shape groups instead of per-row RotatingKVCache, with the
 grouped (end,rot_idx,S) rows calling it once; (c) sibling Rows
 variant of InklingRelLogitsMaskNorm; (d) wheel build + bitwise
-verify on jw16.
+verify on G13C.
 
 **Status 2026-12-22j (lane w7Y, SDPA_ROWS host dispatch — a404ed460):**
 step (a) landed inside the existing
@@ -453,7 +453,7 @@ recompute. `loopspec_generate_step` sets
 stays a kill switch); without the host dispatch a B>1 sdpa call
 takes the generic batched route, so the env gates both ends.
 Remaining: (c) the 1439 mask Rows sibling; (d) wheel build +
-`test_loopspec_exact` + realbench2 exact=True on jw16 (build in
+`test_loopspec_exact` + realbench2 exact=True on G13C (build in
 flight on `wG1/loopspec-flashloop` head).
 
 **Status 2026-12-22l (lane w7Y, ordering fix + uniform-S batching —
@@ -474,7 +474,7 @@ padded keys contribute exactly zero — bitwise-safe), collapsing
 every deferred group into one B=G sdpa dispatch. The binding
 gained a third sinks case admitting (B, n_q_heads) per-row sinks
 on batched decode (B>1, L_q==1 -> (B, n_q_heads, 1, 1)) in
-patches/mlx-fast-inkling-wave3.patch. Verified on m2 (tiny bf16
+patches/mlx-fast-inkling-wave3.patch. Verified on M2 (tiny bf16
 inkling2, 10 _attend_rows calls all G=2, serial-sdpa shim):
 env=1 emits a bit-identical token stream. Remaining: rebuild
 wheel (in flight), re-verify exact on the real Rows kernel, then
@@ -497,24 +497,24 @@ with a small #if evaluator — 4/4 pass. (d) merged origin/main
 to the merged sha.
 
 **Status 2026-12-22p (lane w7Y, confidence-gated drafts +
-m2 exactness caveat):** `MLX_OMARCHY_LOOPSPEC_DRAFT_TAU` (nats) gates
+M2 exactness caveat):** `MLX_OMARCHY_LOOPSPEC_DRAFT_TAU` (nats) gates
 each early-exit guess on the draft head's own logprob — guesses only
 choose which speculative rows exist (the emit head verifies), so
-gating is exactness-safe by construction. On m2/N=64: tau=-1.0 cuts
+gating is exactness-safe by construction. On M2/N=64: tau=-1.0 cuts
 dropped rows 32->10 while holding hits ~49 and reads +3-6% tok/s
 (inside the contention noise band); tau=-0.8/-0.5/-0.2 over-gate
 (hits 39/33/25) and net slower. Opt-in only — default off.
-**Verification caveat found this session:** on m2's Vulkan backend
+**Verification caveat found this session:** on M2's Vulkan backend
 the stream diverges from plain greedy at index 54 — the README's
 known near-tie argmax — under EVERY arm (fused off, KV_CONV_NORM off,
 tau off): deterministic, same tokens each config. MoE, projections
 and norms probed bitwise row-independent; fused argmax not in play
 (_greedy_head returns None on this checkpoint). Reads as a
-platform-ulp near-tie flip, not a code regression — jw16 remains the
-exactness-verdict host (256/256 exact there); use m2 for speed only.
+platform-ulp near-tie flip, not a code regression — G13C remains the
+exactness-verdict host (256/256 exact there); use M2 for speed only.
 
 **Status 2026-12-22o (lane w7Y, draft economics + MTP baseline):**
-Re-measured at head c9feb94c9 on m2 (Inkling-2-Mini-oQ4e-mtp,
+Re-measured at head c9feb94c9 on M2 (Inkling-2-Mini-oQ4e-mtp,
 w7y-realbench-m2.py): plain 20.92 tok/s; loopspec env=0 19.48
 (0.93x), env=1 18.76 (0.90x), exact=True both. Fused conv_sdpa A/B
 at real scale: 19.56 vs 19.60 tok/s (neutral — kill switch
@@ -532,10 +532,10 @@ loopspec deficit is draft cost-vs-hit, not the mechanism ceiling.
 An MTP-oracle or MTP-draft+loopspec-batched-verify hybrid is the
 remaining unpriced lever before the fused-step kernel.
 
-**Status 2026-12-22m (lane w7Y, real-model measurement on m2):** wheel
+**Status 2026-12-22m (lane w7Y, real-model measurement on M2):** wheel
 `+f64414c` (SDPA_ROWS kernel + [B,Hq] sinks + uniform-S padding)
 verified **EXACT: True on the real `Inkling-2-Mini-oQ4e-mtp`
-checkpoint** (loaded from the lab NAS, m2/Asahi, N=48, prompt
+checkpoint** (loaded from the lab NAS, M2/Asahi, N=48, prompt
 "plate tectonics"): both env arms emit the identical token stream
 as plain greedy. Throughput: plain 21.55, loopspec env=0 19.16,
 env=1 18.88 tok/s — SDPA_ROWS reads ~-1.5% (noise-level) at the
@@ -601,7 +601,7 @@ carry-through design sketched here moves with it. LoopCache likewise
 (cyclic KV is cache-layer work).
 
 **Status 2026-12-22p (lane w7Y, MTP acceptance measured):** priced the
-"MTP-oracle" lever named above — `mtp_stats2.py` on m2, same checkpoint,
+"MTP-oracle" lever named above — `mtp_stats2.py` on M2, same checkpoint,
 N=128, `_DraftLength.update` wrapped to log (drafted, accepted) per round.
 mtp_generate_step vs plain greedy, all exact=True:
 
@@ -625,7 +625,7 @@ accelerant where it already wins standalone.
 
 **Status 2026-12-22q (lane w7Y, dispatch census — ceiling estimate):**
 `mlx_omarchy_trace_snapshot` (ctypes on libmlx.so) around 63 decode
-tokens on m2, same checkpoint/prompt: plain 74,687 dispatches
+tokens on M2, same checkpoint/prompt: plain 74,687 dispatches
 (1,186/token, 36.2 ms/token, ~30.5 us/dispatch) vs loopspec 90,578
 (1,438/token, 50.2 ms/token, ~34.9 us/dispatch), barriers ~43.8k both.
 Arithmetic: fusing away ALL 252 extra dispatches/token (~8.8 ms) still
@@ -657,7 +657,7 @@ available oracle (early-exit 58%, MTP 42% story/strong code, n-gram
 <=60% sparse) clears it on this model.
 
 **Status 2026-12-22s (lane w7Y, prompt sweep — direction closed):**
-loopspec vs plain greedy across 4 prompt classes on m2 (N=96): story
+loopspec vs plain greedy across 4 prompt classes on M2 (N=96): story
 0.75x (57% hits), code 0.74x (63%), facts 0.80x (70%), json 0.70x
 (61%). No prompt class rescues the ratio — even 70% hits leave 0.80x,
 consistent with the census estimate (~0.88x fully-fused, unproven bound). The row-batch

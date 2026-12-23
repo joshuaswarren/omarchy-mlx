@@ -119,7 +119,7 @@ class _BatchedEngine(_Engine):
             # Same-stage rows carry same-shaped banks, and the depth
             # kernel's blocks arg is already (K, N, D) per-row-bank
             # aware — one stacked call per shape group replaces the
-            # per-row calls (bitwise-verified on jw16).
+            # per-row calls (bitwise-verified on G13C).
             _bank_groups = {}
             for k, row in enumerate(rows):
                 if row.bank is not None:

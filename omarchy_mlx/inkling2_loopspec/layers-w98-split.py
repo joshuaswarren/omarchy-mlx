@@ -1529,7 +1529,7 @@ class BlockAttentionResidual(nn.Module):
         The kernel's blocks arg is (K, N, D) — already per-row-bank
         aware — so stacking banks along dim 1 with the already-stacked
         partial rows is exactly equivalent to the per-row calls
-        (measured bitwise-equal on jw16)."""
+        (measured bitwise-equal on G13C)."""
         blocks_all = _concat_banks(block_states_list)
         dims = partial_block_states.shape[-1]
         q = self.query.reshape(-1, dims)
@@ -1796,7 +1796,7 @@ class MessageInput(nn.Module):
 
         The kernel's blocks arg is (K, N, D) — already per-row-bank
         aware — so stacking the banks along dim 1 is exactly equivalent
-        to the per-row calls (measured bitwise-equal on jw16). Returns
+        to the per-row calls (measured bitwise-equal on G13C). Returns
         one message tensor per bank, in order."""
         blocks_all = _concat_banks([b[0] for b in banks])
         partial_all = _concat_banks([b[1] for b in banks], axis=0)
@@ -2041,7 +2041,7 @@ class DecoderLayer(nn.Module):
         # reuse hits only the last-sent row via the _LAST_NORMED global and is
         # computed on [1,1,D]; reusing the batched value silently diverges.
         # The cast and rms_norm are row-local — one stacked call is
-        # bitwise-equal to the per-row calls (verified at B<=8 on jw16)
+        # bitwise-equal to the per-row calls (verified at B<=8 on G13C)
         # and saves B-1 CastBF16F32 + B-1 norm dispatches per layer-step.
         normed_residual = unweighted_rms_norm(block_residual.astype(mx.float32))
         convs = [s["cache"][1] for s in specs]
@@ -2536,7 +2536,7 @@ class DecoderLayer(nn.Module):
             ):
                 # The kernel is B-native (batch/row strides in the host
                 # dispatch) and measured bitwise-equal to the per-row calls
-                # at B<=8 on jw16 — one stacked call replaces B dispatches
+                # at B<=8 on G13C — one stacked call replaces B dispatches
                 # plus the two output concats.
                 st_all = mx.concatenate(prev_c2s, axis=0)
                 residual, normed_states, nst = (
@@ -2705,7 +2705,7 @@ class DecoderLayer(nn.Module):
                 )
             ):
                 # Same B-native batching as post_attn_conv_norm — bitwise
-                # verified at B<=8 on jw16.
+                # verified at B<=8 on G13C.
                 st_all = mx.concatenate(prev_c3s, axis=0)
                 hidden_states, nst, next_normed = (
                     mx.fast.inkling_post_mlp_conv_res(
