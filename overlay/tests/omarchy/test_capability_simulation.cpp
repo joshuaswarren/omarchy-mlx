@@ -3024,6 +3024,7 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   CHECK(!qmm_g13c_multi_4m_r2s15_default_part(g15g));
   CHECK(!qmm_swiglu_r2s16_default_part(g15g, 1024u));
   CHECK(!qmm_swiglu_r2s19_default_part(g15g, 1216u));
+  CHECK(!qmm_swiglu_r1_default_part(g15g, 1216u));
   CHECK(!qmm_lm_r2s16_midsb_default_part(g15g));
   CHECK(!resnorm_vec_default_part(g15g));
   CHECK(!qmm_fast_only_default_part(g15g));
@@ -3663,6 +3664,58 @@ TEST_CASE("capsim g13c swiglu r2s19 prefers over r1") {
     CHECK(qmm_swiglu_r2s19_want(g13c, 12288u, nullptr,
                                 omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S19")));
   }
+  omarchy::env_note_eval();
+}
+
+// G13G (Apple M1) inverts the BEY-05 order at the R2S19 shapes: measured
+// on jwm1 the 256-thread R1S8W2 beats R2S19W2Fast by +1.49% median
+// per-pair decode delta (20 ABBA pairs, 14/20 wins, identical greedy
+// ids; receipts/
+// 2026-12-23-w12-g13g-swiglu-r1-4b.md), so qmm_swiglu_r1_default_part
+// claims n % 1216 == 0 there and the resolver drops R2S19. An explicit
+// SWIGLU_R1=0 restores the R2S19 row; SWIGLU_R2S19=1 still opts in.
+TEST_CASE("capsim g13g swiglu r1 prefers over r2s19") {
+  using namespace omarchy;
+  const std::string g13g = "Apple M1 (G13G B1)";
+  const std::string g13c = "Apple M1 Max (G13C C0)";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const char* off = "0";
+  const char* on = "1";
+
+  EnvScope r1("MLX_OMARCHY_SWIGLU_R1");
+  EnvScope r19("MLX_OMARCHY_SWIGLU_R2S19");
+  unsetenv("MLX_OMARCHY_SWIGLU_R1");
+  omarchy::env_note_eval();
+  unsetenv("MLX_OMARCHY_SWIGLU_R2S19");
+  omarchy::env_note_eval();
+
+  // The part table: G13G only, and only at the R2S19 wave-exact widths.
+  CHECK(qmm_swiglu_r1_default_part(g13g, 9728u));
+  CHECK(qmm_swiglu_r1_default_part(g13g, 1216u));
+  CHECK(!qmm_swiglu_r1_default_part(g13g, 3072u));
+  CHECK(!qmm_swiglu_r1_default_part(g13g, 12288u));
+  CHECK(!qmm_swiglu_r1_default_part(g13c, 9728u));
+  CHECK(!qmm_swiglu_r1_default_part(g14c, 9728u));
+  CHECK(!qmm_swiglu_r1_default(g13g));
+
+  // The R2S19 fallback row stays in the part table for SWIGLU_R1=0.
+  CHECK(qmm_swiglu_r2s19_default_part(g13g, 9728u));
+
+  // Default route: the R1 part suppresses R2S19 at the winning shape,
+  // and the non-matching widths never had the row.
+  CHECK(!qmm_swiglu_r2s19_want(g13g, 9728u, nullptr, nullptr));
+  CHECK(!qmm_swiglu_r2s19_want(g13g, 1216u, nullptr, nullptr));
+  CHECK(!qmm_swiglu_r2s19_want(g13g, 3072u, nullptr, nullptr));
+  CHECK(!qmm_swiglu_r2s19_want(g13g, 12288u, nullptr, nullptr));
+
+  // SWIGLU_R1=0 restores R2S19; =1 forces R1; SWIGLU_R2S19=1 opts in.
+  CHECK(qmm_swiglu_r2s19_want(g13g, 9728u, off, nullptr));
+  CHECK(!qmm_swiglu_r2s19_want(g13g, 9728u, on, nullptr));
+  CHECK(qmm_swiglu_r2s19_want(g13g, 9728u, nullptr, on));
+  CHECK(!qmm_swiglu_r2s19_want(g13g, 9728u, nullptr, off));
+
+  // G13C/G18G rows are untouched.
+  CHECK(qmm_swiglu_r2s19_want(g13c, 9728u, nullptr, nullptr));
   omarchy::env_note_eval();
 }
 

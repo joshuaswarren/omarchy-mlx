@@ -385,6 +385,7 @@ receipt standard.
 - [2026-12-23-g13c-gdn-gqa-conv-burst](2026-12-23-g13c-gdn-gqa-conv-burst/) — M1 Max (G13C): GDN decode loads its conv taps in one burst, kernel -20%, Qwen3.8-9B decode +1.4%, bit-identical
 - [2026-12-23-g13c-gdn-gqa-burst-wide](2026-12-23-g13c-gdn-gqa-burst-wide/) — M1 Max (G13C): 32-word state walks while value heads <= GPU cores, kernel -10%, Qwen3.8-9B decode +0.39%, bit-identical
 - [2026-12-23-gated-delta-product](2026-12-23-gated-delta-product/) — Fused Gated DeltaProduct with a rectangular state
-- [2026-12-23-nvfp4-lanes-precise-scale](2026-12-23-nvfp4-lanes-precise-scale.md) — nvfp4 lanes gather: `precise` output scale, fixes the unstable CI case experts-conv-res-fold (about 5% of random inputs on lavapipe)
 - [2026-12-23-g13c-causal-attention-screen](2026-12-23-g13c-causal-attention-screen/) — M1 Max (G13C): the default causal prefill attention kernel (`Q_CHUNK=8`) beats the 16-panel and the Steel kernel by about 20%
 - [2026-12-23-g13g-sdpa-prefill-plain-kv](2026-12-23-g13g-sdpa-prefill-plain-kv/) — 13-inch M1 (G13G): causal prefill attention with plain K and V reads, kernel +36% to +45%, whole prompts up to +13%, bit-identical
+- [2026-12-23-nvfp4-lanes-precise-scale](2026-12-23-nvfp4-lanes-precise-scale.md) — nvfp4 lanes gather: `precise` output scale, fixes the unstable CI case experts-conv-res-fold (about 5% of random inputs on lavapipe)
+- [2026-12-23-w12-g13g-swiglu-r1-4b](2026-12-23-w12-g13g-swiglu-r1-4b.md) — G13G (Apple M1): SwiGLU R1S8W2 takes the R2S19 slot at N % 1216 == 0 — +1.49% median-of-ratios on Qwen3-4B-4bit decode, bit-identical ids (w12)

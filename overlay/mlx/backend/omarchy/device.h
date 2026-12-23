@@ -1282,6 +1282,25 @@ inline bool qmm_swiglu_r1_default(const std::string& device_name) {
       device_name.find("G16S") != std::string::npos;
 }
 
+// Shape-scoped R1 admission for G13G (Apple M1): at the R2S19 shapes
+// (n % 1216 == 0, the wave-exact widths that gate the 38-col tile) the
+// plain 256-thread R1S8W2 wins the slot — Qwen3-4B-4bit ctx2048 decode
+// on jwm1, 20 interleaved ABBA pairs: +1.49% median per-pair delta
+// (22.41 -> 22.67 tok/s medians), 14/20 pair wins, identical greedy
+// ids on all 40 legs
+// (receipts/2026-12-23-w12-g13g-swiglu-r1-4b.md). The 2026-12-12
+// device-wide retraction stands off-shape: at N=3072 G13G keeps
+// R2S32W2Fast and every other width keeps its chain — the table below
+// only claims the shapes where R2S19 would otherwise run. The resolver
+// keeps MLX_OMARCHY_SWIGLU_R1=0 on the R2S19 fallback and
+// MLX_OMARCHY_SWIGLU_R2S19=1 still opts in. Pure.
+inline bool qmm_swiglu_r1_default_part(
+    const std::string& device_name,
+    uint32_t n) {
+  return device_name.find("G13G") != std::string::npos &&
+      (n % 1216u) == 0u;
+}
+
 // 128-thread (4 subgroups, 4 cols/WG) dedicated SwiGLU
 // (QmmVecQ4SwigluBF16R1S4W2 / R1S4W2Fast: higher warp scheduling headroom on
 // G14C and G16S than 256-thread R1S8W2/R2S8W2, bit-identical). Default on G14C
@@ -1779,11 +1798,13 @@ inline bool qmm_swiglu_r2s19_default_part(
 }
 
 // Dedicated-swiglu R2S19W2Fast-vs-R1 preference (BEY-05: R2S19 measured
-// +3.7% decode over R1S8W2 on 16-inch M1 Max at N=9728). Resolved before
-// the R1 arm like the R2S16 gate: an explicit MLX_OMARCHY_SWIGLU_R1
-// (anything but 0) forces R1 and suppresses R2S19, an explicit
-// MLX_OMARCHY_SWIGLU_R2S19 wins otherwise, else the
-// qmm_swiglu_r2s19_default_part table. The caller still checks
+// +3.7% decode over R1S8W2 on 16-inch M1 Max at N=9728; on G13G the
+// measured order inverts — qmm_swiglu_r1_default_part — so R2S19 yields
+// there). Resolved before the R1 arm like the R2S16 gate: an explicit
+// MLX_OMARCHY_SWIGLU_R1 (anything but 0) forces R1 and suppresses
+// R2S19, an explicit MLX_OMARCHY_SWIGLU_R2S19 wins otherwise, then a
+// shape-scoped R1 default suppresses R2S19 unless SWIGLU_R1=0 said so,
+// else the qmm_swiglu_r2s19_default_part table. The caller still checks
 // sw_wide_ok and the 608-lane workgroup admission. Pure.
 inline bool qmm_swiglu_r2s19_want(const std::string& device_name,
                                   uint32_t n,
@@ -1795,6 +1816,11 @@ inline bool qmm_swiglu_r2s19_want(const std::string& device_name,
   }
   if (swiglu_r2s19_env != nullptr && swiglu_r2s19_env[0] != '\0') {
     return std::strcmp(swiglu_r2s19_env, "0") != 0;
+  }
+  if (qmm_swiglu_r1_default_part(device_name, n) &&
+      !(swiglu_r1_env != nullptr && swiglu_r1_env[0] != '\0' &&
+        std::strcmp(swiglu_r1_env, "0") == 0)) {
+    return false;
   }
   return qmm_swiglu_r2s19_default_part(device_name, n);
 }
