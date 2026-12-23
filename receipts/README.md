@@ -382,3 +382,8 @@ receipt standard.
 - [2026-12-21-g18g-sdpa-online-long-context](2026-12-21-g18g-sdpa-online-long-context/) — G18G (Apple M6): one-dispatch decode SDPA through 8448 keys, +5.4% to +8.6% decode past 2304 keys on Qwen3-4B and Qwen3-8B
 - [2026-12-23-g13c-recur8-r2](2026-12-23-g13c-recur8-r2/) — M1 Max (G13C): two-row GDN prefill by default, +0.8% to +2.5% prefill, bit-identical
 - [2026-12-23-g14c-recur8-r2](2026-12-23-g14c-recur8-r2/) — M2 Max (G14C): two-row GDN prefill by default, +0.7% to +2.5% prefill, bit-identical
+- [2026-12-23-g13c-gdn-gqa-conv-burst](2026-12-23-g13c-gdn-gqa-conv-burst/) — M1 Max (G13C): GDN decode loads its conv taps in one burst, kernel -20%, Qwen3.8-9B decode +1.4%, bit-identical
+- [2026-12-23-g13c-gdn-gqa-burst-wide](2026-12-23-g13c-gdn-gqa-burst-wide/) — M1 Max (G13C): 32-word state walks while value heads <= GPU cores, kernel -10%, Qwen3.8-9B decode +0.39%, bit-identical
+- [2026-12-23-gated-delta-product](2026-12-23-gated-delta-product/) — Fused Gated DeltaProduct with a rectangular state
+- [2026-12-23-nvfp4-lanes-precise-scale](2026-12-23-nvfp4-lanes-precise-scale.md) — nvfp4 lanes gather: `precise` output scale, fixes the unstable CI case experts-conv-res-fold (about 5% of random inputs on lavapipe)
+- [2026-12-23-g13c-causal-attention-screen](2026-12-23-g13c-causal-attention-screen/) — M1 Max (G13C): the default causal prefill attention kernel (`Q_CHUNK=8`) beats the 16-panel and the Steel kernel by about 20%

@@ -240,6 +240,7 @@
 #include "exl3_decode_f16.h"
 #include "exl3_decode_f32.h"
 #include "exl3_gemv_mr_f32.h"
+#include "exl3_gemv_mr_kslab_f32.h"
 #include "exl3_gemv_mr_ksplit_f32.h"
 #include "exl3_gemv_mr_ksplit_reduce_f32.h"
 #include "exl3_slc_plan.h"
@@ -777,8 +778,11 @@
 #include "gated_delta_decode_perrow_pf_conv_gqa_bf16.h"
 #include "gated_delta_decode_perrow_pf_conv_norm_gqa_bf16.h"
 #include "gated_delta_decode_perrow_pf_conv_norm_gqa_burst_bf16.h"
+#include "gated_delta_decode_perrow_pfw_conv_norm_gqa_burst_bf16.h"
 #include "gated_delta_prefill_bf16.h"
 #include "gated_delta_prefill_legacy_bf16.h"
+#include "gated_delta_product_bf16.h"
+#include "gated_delta_product_k64_bf16.h"
 #include "gated_delta_prefill_coopmat_bf16.h"
 #include "gated_delta_prefill_coopmat_batch_bf16.h"
 #include "gated_delta_prefill_coopmat_split_prep_bf16.h"
@@ -899,6 +903,8 @@
 #include "gated_delta_decode_perrow_pf_bf16.h"
 #include "gated_delta_prefill_bf16.h"
 #include "gated_delta_prefill_legacy_bf16.h"
+#include "gated_delta_product_bf16.h"
+#include "gated_delta_product_k64_bf16.h"
 #include "qmm_fma_precise_f16.h"
 #include "matmul_fma_bf16.h"
 #include "qmm_fma_f16.h"
@@ -1469,6 +1475,7 @@
 #include "moe_reg_topk_renorm_f16.h"
 #include "geglu_bf16.h"
 #include "ergo_post_res_norm_bf16.h"
+#include "rms_norm_sandwich_bf16.h"
 #include "fast_rms_norm_f16.h"
 #include "fast_rms_norm_bf16.h"
 #include "fast_rms_norm_apple_bf16.h"
@@ -1794,6 +1801,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // exl3_gemv_mr.comp: 256-lane workgroup (8x32-lane warps); the
     // row-quad xor-reduce and s_p staging both assume subgroupSize 32.
     case ComputeKernel::Exl3GemvMrF32:
+    case ComputeKernel::Exl3GemvMrKslabF32:
     // exl3_gemv_mr_ksplit{,_reduce}.comp: same 256-lane (8x32) workgroup.
     case ComputeKernel::Exl3GemvMrKsplitF32:
     case ComputeKernel::Exl3GemvMrKsplitReduceF32:
@@ -3045,6 +3053,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {exl3_decode_bf16, exl3_decode_bf16_size};
     case ComputeKernel::Exl3GemvMrF32:
       return {exl3_gemv_mr_f32, exl3_gemv_mr_f32_size};
+    case ComputeKernel::Exl3GemvMrKslabF32:
+      return {exl3_gemv_mr_kslab_f32, exl3_gemv_mr_kslab_f32_size};
     case ComputeKernel::Exl3GemvMrKsplitF32:
       return {exl3_gemv_mr_ksplit_f32, exl3_gemv_mr_ksplit_f32_size};
     case ComputeKernel::Exl3GemvMrKsplitReduceF32:
@@ -3525,6 +3535,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gated_delta_decode_perrow_pf_conv_norm_gqa_burst_bf16,
           gated_delta_decode_perrow_pf_conv_norm_gqa_burst_bf16_size};
+    case ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurstWide:
+      return {
+          gated_delta_decode_perrow_pfw_conv_norm_gqa_burst_bf16,
+          gated_delta_decode_perrow_pfw_conv_norm_gqa_burst_bf16_size};
     case ComputeKernel::GatedDeltaDecodeStateBF16:
       return {gated_delta_decode_state_bf16, gated_delta_decode_state_bf16_size};
     case ComputeKernel::GatedDeltaDecodeGqaStateBF16:
@@ -4053,6 +4067,11 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gated_delta_prefill_legacy_bf16,
           gated_delta_prefill_legacy_bf16_size};
+    case ComputeKernel::GatedDeltaProductBF16:
+      return {gated_delta_product_bf16, gated_delta_product_bf16_size};
+    case ComputeKernel::GatedDeltaProductK64BF16:
+      return {
+          gated_delta_product_k64_bf16, gated_delta_product_k64_bf16_size};
     case ComputeKernel::GatedDeltaPrefillCoopmatBF16:
       return {
           gated_delta_prefill_coopmat_bf16,
@@ -5769,6 +5788,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {geglu_bf16, geglu_bf16_size};
     case ComputeKernel::ErgoPostResNormBF16:
       return {ergo_post_res_norm_bf16, ergo_post_res_norm_bf16_size};
+    case ComputeKernel::RmsNormSandwichBF16:
+      return {rms_norm_sandwich_bf16, rms_norm_sandwich_bf16_size};
     case ComputeKernel::InklingRelMaskBF16:
       return {inkling_rel_mask_bf16, inkling_rel_mask_bf16_size};
     case ComputeKernel::InklingDynShortConvBF16:
@@ -7157,7 +7178,9 @@ VkPipeline ComputeRuntime::create_pipeline(ComputeKernel kernel) {
   // runs about 1.8x faster in 16-lane subgroups than in the device-wide 32-lane
   // pin (the driver picks 16 for it when unpinned). Where 16 is not legal it
   // keeps the global pin. The legacy build stays on the global pin.
-  if (kernel == ComputeKernel::GatedDeltaPrefillBF16 &&
+  if ((kernel == ComputeKernel::GatedDeltaPrefillBF16 ||
+       kernel == ComputeKernel::GatedDeltaProductBF16 ||
+       kernel == ComputeKernel::GatedDeltaProductK64BF16) &&
       subgroup_size_16_admitted_) {
     return create_pipeline(
         std::span<const uint32_t>{

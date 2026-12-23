@@ -33,6 +33,12 @@ layout(set = 0, binding = 2, std430) coherent buffer VtOut {
 layout(set = 0, binding = 3, std430) writeonly buffer SOut {
   float values[];
 } s_out;
+// WB #299: for C > 1024 the shared norms/perm/signs arrays cannot hold
+// the sort state; flags bit 1 moves it into this u32 scratch instead
+// (per-matrix stride identical to linalg_svd.comp's, floats bit-cast).
+layout(set = 0, binding = 4, std430) coherent buffer SortScratch {
+  uint values[];
+} scr;
 
 layout(push_constant) uniform Params {
   uint count;
@@ -63,6 +69,43 @@ shared uint redi[256];
 shared float signs[1024];
 shared float norms[1024];
 shared uint perm[1024];
+
+bool use_sort_scratch(uint flags) {
+  return (flags & 2u) != 0u;
+}
+
+// Scratch-backed accessors; fbase skips the four header words. The stride
+// and the slice base (aux_size) are linalg_svd.comp's.
+float get_norm(uint fbase, uint i, bool use_scr) {
+  return use_scr ? uintBitsToFloat(scr.values[fbase + i]) : norms[i];
+}
+void set_norm(uint fbase, uint i, float v, bool use_scr) {
+  if (use_scr) {
+    scr.values[fbase + i] = floatBitsToUint(v);
+  } else {
+    norms[i] = v;
+  }
+}
+uint get_perm(uint pbase, uint i, bool use_scr) {
+  return use_scr ? scr.values[pbase + i] : perm[i];
+}
+void set_perm(uint pbase, uint i, uint v, bool use_scr) {
+  if (use_scr) {
+    scr.values[pbase + i] = v;
+  } else {
+    perm[i] = v;
+  }
+}
+float get_sign(uint sbase, uint i, bool use_scr) {
+  return use_scr ? uintBitsToFloat(scr.values[sbase + i]) : signs[i];
+}
+void set_sign(uint sbase, uint i, float v, bool use_scr) {
+  if (use_scr) {
+    scr.values[sbase + i] = floatBitsToUint(v);
+  } else {
+    signs[i] = v;
+  }
+}
 
 void col_normalize_params(
     uint base,
@@ -120,6 +163,11 @@ void main() {
   uint ubase = matrix * r * r;
   uint vbase = matrix * ((wide ? c : r) * (wide ? c : r));
   uint vtbase = matrix * c * c;
+  bool use_scr = use_sort_scratch(params.flags);
+  uint ss = 4u + 2u * c + max(480u * c, 10u * c * c + 8u * c) + 1024u;
+  uint fbase = (matrix - params.aux_size) * ss + 4u;
+  uint pbase = fbase + c;
+  uint sbase = fbase + 2u * c;
 
   for (uint j = tid; j < c; j += 256u) {
     float col_max = 0.0;
@@ -141,40 +189,43 @@ void main() {
         float sx = ldexp(work.values[base + t * c + j], -ce);
         part += sx * sx;
       }
-      norms[j] = ldexp(sqrt(part), ce);
+      set_norm(fbase, j, ldexp(sqrt(part), ce), use_scr);
     } else {
       float part = 0.0;
       for (uint t = 0u; t < r; ++t) {
         float x = work.values[base + t * c + j];
         part += x * x;
       }
-      norms[j] = sqrt(part);
+      set_norm(fbase, j, sqrt(part), use_scr);
     }
   }
   memoryBarrierBuffer();
   barrier();
   if (tid == 0u) {
     for (uint j = 0u; j < c; ++j) {
-      perm[j] = j;
+      set_perm(pbase, j, j, use_scr);
     }
     for (uint i = 1u; i < c; ++i) {
-      uint pi = perm[i];
-      float di = norms[pi];
+      uint pi = get_perm(pbase, i, use_scr);
+      float di = get_norm(fbase, pi, use_scr);
       uint j = i;
-      while (j > 0u && norms[perm[j - 1u]] < di) {
-        perm[j] = perm[j - 1u];
+      while (j > 0u &&
+             get_norm(fbase, get_perm(pbase, j - 1u, use_scr), use_scr) <
+                 di) {
+        set_perm(
+            pbase, j, get_perm(pbase, j - 1u, use_scr), use_scr);
         j--;
       }
-      perm[j] = pi;
+      set_perm(pbase, j, pi, use_scr);
     }
     // Sign of each sorted direction: largest-|entry| of the U column.
     // Always initialize signs[jj] (default +1.0 for zero/non-positive
     // singular values) so V/U stores never multiply by uninitialized
     // shared memory.
     for (uint jj = 0u; jj < c; ++jj) {
-      uint j = perm[jj];
-      if (!(norms[j] > 0.0)) {
-        signs[jj] = 1.0;
+      uint j = get_perm(pbase, jj, use_scr);
+      if (!(get_norm(fbase, j, use_scr) > 0.0)) {
+        set_sign(sbase, jj, 1.0, use_scr);
         continue;
       }
       float best = 0.0;
@@ -186,21 +237,26 @@ void main() {
           best_t = t;
         }
       }
-      signs[jj] = (work.values[base + best_t * c + j] >= 0.0) ? 1.0 : -1.0;
+      set_sign(
+          sbase,
+          jj,
+          (work.values[base + best_t * c + j] >= 0.0) ? 1.0 : -1.0,
+          use_scr);
     }
   }
   memoryBarrierBuffer();
   barrier();
 
   for (uint jj = tid; jj < c; jj += 256u) {
-    uint j = perm[jj];
-    float sg = signs[jj];
-    s_out.values[matrix * c + jj] = norms[j];
+    uint j = get_perm(pbase, jj, use_scr);
+    float sg = get_sign(sbase, jj, use_scr);
+    s_out.values[matrix * c + jj] = get_norm(fbase, j, use_scr);
     if (wide) {
       // vt = U'^T (R x R); V' lives in u_out's first C x C cells.
       int ce;
       float inv_sn;
-      col_normalize_params(base, r, c, j, norms[j], ce, inv_sn);
+      col_normalize_params(
+          base, r, c, j, get_norm(fbase, j, use_scr), ce, inv_sn);
       for (uint t = 0u; t < r; ++t) {
         float u = (inv_sn > 0.0)
             ? ldexp(work.values[base + t * c + j], -ce) * inv_sn
@@ -226,8 +282,8 @@ void main() {
       memoryBarrierBuffer();
     barrier();
     for (uint jj = tid; jj < c; jj += 256u) {
-      uint j = perm[jj];
-      float sg = signs[jj];
+      uint j = get_perm(pbase, jj, use_scr);
+      float sg = get_sign(sbase, jj, use_scr);
       for (uint t = 0u; t < c; ++t) {
         float v = work.values[base + t * c + j];
         u_out.values[vbase + t * c + jj] = v * sg;
@@ -235,11 +291,12 @@ void main() {
     }
   } else {
     for (uint jj = tid; jj < c; jj += 256u) {
-      uint j = perm[jj];
-      float sg = signs[jj];
+      uint j = get_perm(pbase, jj, use_scr);
+      float sg = get_sign(sbase, jj, use_scr);
       int ce;
       float inv_sn;
-      col_normalize_params(base, r, c, j, norms[j], ce, inv_sn);
+      col_normalize_params(
+          base, r, c, j, get_norm(fbase, j, use_scr), ce, inv_sn);
       for (uint t = 0u; t < r; ++t) {
         float u = (inv_sn > 0.0)
             ? ldexp(work.values[base + t * c + j], -ce) * inv_sn
@@ -260,7 +317,8 @@ void main() {
   // sorted-direction loops never wrote (allocator garbage that varies
   // run to run and lands exactly at the k boundary).
   for (uint col = 0u; col < r; ++col) {
-    if (col < c && !(norms[perm[col]] == 0.0)) {
+    if (col < c &&
+        !(get_norm(fbase, get_perm(pbase, col, use_scr), use_scr) == 0.0)) {
       continue;
     }
     uint out_base = ubase;

@@ -433,10 +433,15 @@ TEST_CASE("the fused conv + delta + gated norm is one dispatch at unequal head c
 }
 
 TEST_CASE("the conv tap burst returns the tap loop's bits at unequal head counts") {
-  CHECK(omarchy::gdn_conv_burst_default("Apple M1 Max (G13C C0)"));
-  CHECK_FALSE(omarchy::gdn_conv_burst_default("Apple M1 (G13G B1)"));
-  CHECK_FALSE(omarchy::gdn_conv_burst_default("Apple M2 Max (G14C B1)"));
-  CHECK_FALSE(omarchy::gdn_conv_burst_default("AMD Radeon RX 9070 (RADV GFX1201)"));
+  unsetenv("MLX_OMARCHY_GDN_CONV_BURST");
+  const std::string m1max = "Apple M1 Max (G13C C0)";
+  CHECK_EQ(omarchy::gdn_conv_burst_mode(m1max, 32, 32), 2);
+  CHECK_EQ(omarchy::gdn_conv_burst_mode(m1max, 32, 48), 1);
+  CHECK_EQ(omarchy::gdn_conv_burst_mode(m1max, 24, 32), 1);
+  CHECK_EQ(omarchy::gdn_conv_burst_mode(m1max, 0, 32), 1);
+  CHECK_EQ(omarchy::gdn_conv_burst_mode("Apple M1 (G13G B1)", 8, 32), 0);
+  CHECK_EQ(omarchy::gdn_conv_burst_mode("Apple M2 Max (G14C B1)", 38, 32), 0);
+  CHECK_EQ(omarchy::gdn_conv_burst_mode("AMD Radeon RX 9070 (RADV GFX1201)", 56, 32), 0);
   if (!have_gpu()) return;
   Stream s = gpu_stream();
   auto run = [&](const Inputs& in, const char* burst, omarchy::ComputeKernel want) {
@@ -468,10 +473,13 @@ TEST_CASE("the conv tap burst returns the tap loop's bits at unequal head counts
       }
       Run loop = run(in, "0", omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqa);
       Run burst = run(in, "1", omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurst);
-      REQUIRE(burst.out.size() == 3);
-      CHECK(burst.dispatches == loop.dispatches);
-      for (int i = 0; i < 3; ++i) {
-        CHECK_MESSAGE(same_bits(burst.out[i], loop.out[i]), "output ", i, ", hv ", hv, ", seed ", seed);
+      Run wide = run(in, "2", omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurstWide);
+      for (const Run* got : {&burst, &wide}) {
+        REQUIRE(got->out.size() == 3);
+        CHECK(got->dispatches == loop.dispatches);
+        for (int i = 0; i < 3; ++i) {
+          CHECK_MESSAGE(same_bits(got->out[i], loop.out[i]), (got == &wide ? "wide" : "burst"), ", output ", i, ", hv ", hv, ", seed ", seed);
+        }
       }
     }
   }

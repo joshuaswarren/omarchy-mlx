@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""In-process ABBA of the sandwich RMSNorm: composed graph against one dispatch.
+
+Arm A leaves MLX_OMARCHY_SANDWICH_NORM off, so mx.fast.rms_norm_sandwich builds
+the separate norms and the residual add. Arm B sets it to 1. Each timed graph
+chains several boundaries, each one feeding the next, as a decoder does.
+Rounds run A B B A. Both arms must return the same bits or the run fails.
+
+    python3 scripts/rms_norm_sandwich_ab_bench.py --out result.json
+"""
+
+import argparse
+import json
+import os
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import mlx.core as mx
+import numpy as np
+
+KNOB = "MLX_OMARCHY_SANDWICH_NORM"
+
+
+def set_arm(name):
+    os.environ[KNOB] = "1" if name == "B" else "0"
+
+
+def measure(rows, dims, chain, rounds, calls, rng):
+    def bf16(shape, scale):
+        return mx.array(rng.normal(0, scale, shape).astype(np.float32), mx.bfloat16)
+
+    h, residual = bf16((1, rows, dims), 1.0), bf16((1, rows, dims), 4.0)
+    post_w, pre_w = bf16((dims,), 0.05), bf16((dims,), 0.05)
+    mx.eval(h, residual, post_w, pre_w)
+
+    def run():
+        x, y = residual, h
+        for _ in range(chain):
+            x, y = mx.fast.rms_norm_sandwich(
+                y, x, post_w, 1e-6, pre_w, 1e-5, post_offset=1.0, pre_offset=1.0
+            )
+        mx.eval(x, y)
+        return x, y
+
+    seen = {}
+    for name in "AB":
+        set_arm(name)
+        run()  # the switch applies from the next graph on
+        seen[name] = [np.asarray(v.view(mx.uint16)).copy() for v in run()]
+    diffs = sum(int(np.count_nonzero(a != b)) for a, b in zip(seen["A"], seen["B"]))
+
+    samples = {"A": [], "B": []}
+    for _ in range(rounds):
+        for name in "ABBA":
+            set_arm(name)
+            run()
+            for _ in range(calls):
+                start = time.perf_counter()
+                run()
+                samples[name].append((time.perf_counter() - start) * 1e6 / chain)
+    set_arm("A")
+    composed, fused = (statistics.median(samples[name]) for name in "AB")
+    print(
+        f"rows {rows:5d}  D {dims}  composed {composed:9.2f} us  fused {fused:9.2f} us"
+        f"  {(fused / composed - 1) * 100:+7.2f}%  bit diffs {diffs}",
+        flush=True,
+    )
+    return {
+        "rows": rows,
+        "dims": dims,
+        "bit_diffs": diffs,
+        "composed_us": round(composed, 2),
+        "fused_us": round(fused, 2),
+        "delta_pct": round((fused / composed - 1) * 100, 2),
+        "samples_us": {k: [round(s, 2) for s in v] for k, v in samples.items()},
+    }
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--dims", type=int, default=6656)
+    ap.add_argument("--rows", type=int, nargs="+", default=[1, 8, 64, 512, 2048])
+    ap.add_argument("--chain", type=int, default=16, help="boundaries per graph")
+    ap.add_argument("--rounds", type=int, default=6)
+    ap.add_argument("--calls", type=int, default=10, help="timed calls per block")
+    ap.add_argument("--out", type=Path)
+    args = ap.parse_args()
+
+    provenance = Path(__file__).with_name("mlx_provenance.py")
+    line = subprocess.run(
+        [sys.executable, str(provenance)], capture_output=True, text=True, check=False
+    ).stdout.strip()
+    device = mx.device_info()
+    print(line or "provenance: unavailable")
+    print(f"device: {device.get('device_name', device)}  per-boundary medians")
+
+    rng = np.random.default_rng(835)
+    rows = [
+        measure(r, args.dims, args.chain, args.rounds, args.calls, rng)
+        for r in args.rows
+    ]
+    if args.out:
+        args.out.write_text(
+            json.dumps(
+                {"provenance": line, "device": str(device), "chain": args.chain, "rows": rows},
+                indent=1,
+            )
+            + "\n"
+        )
+    if any(row["bit_diffs"] for row in rows):
+        sys.exit("FAIL: the arms returned different bits")
+
+
+if __name__ == "__main__":
+    main()
