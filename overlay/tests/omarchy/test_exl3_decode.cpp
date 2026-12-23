@@ -21,6 +21,10 @@
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/compute.h"
+#include "mlx/backend/omarchy/env.h"
+#include "mlx/backend/omarchy/exl3_kslab.h"
+#include "mlx/backend/omarchy/trace.h"
 #include "mlx/device.h"
 #include "mlx/fast.h"
 #include "mlx/ops.h"
@@ -511,6 +515,130 @@ TEST_CASE("exl3 gemv mr ksplit vs host reference") {
     }
   }
   REQUIRE(unsetenv("MLX_OMARCHY_EXL3_MR_KSPLIT") == 0);
+}
+
+TEST_CASE("exl3 kslab plan covers the input range and bounds every slab") {
+  using omarchy::exl3_kslab_plan_from_env;
+  constexpr size_t mib = size_t{1} << 20;
+  auto trellis_bytes = [](size_t in_f, size_t out_f, size_t bits) {
+    return in_f * out_f * bits / 8;
+  };
+  // Shapes and sizes from the RDNA4 lm_head sweep in exllamav3#813.
+  struct Row {
+    size_t in_f, out_f, bits;
+    uint32_t slabs;
+  };
+  const Row rows[] = {
+      {2560, 248320, 4, 1}, // 303 MiB
+      {2560, 248320, 7, 1}, // 530 MiB
+      {4096, 151936, 8, 1}, // 594 MiB
+      {2560, 245760, 8, 1}, // exactly 600 MiB: not above the trigger
+      {2560, 248320, 8, 2}, // 606 MiB
+      {4096, 248320, 6, 2}, // 728 MiB
+      {4096, 248320, 8, 2}, // 970 MiB
+      {8192, 248320, 8, 4}, // 1940 MiB
+  };
+  for (const auto& row : rows) {
+    const size_t bytes = trellis_bytes(row.in_f, row.out_f, row.bits);
+    const uint32_t blocks = static_cast<uint32_t>(row.in_f / 128);
+    INFO("K_in=", row.in_f, " N=", row.out_f, " bits=", row.bits);
+    auto plan = exl3_kslab_plan_from_env("auto", bytes, blocks);
+    CHECK_EQ(plan.slabs, row.slabs);
+    if (plan.slabs > 1) {
+      CHECK_LE(bytes / blocks * plan.blocks_per_slab, 512 * mib);
+      CHECK_LT((plan.slabs - 1) * plan.blocks_per_slab, blocks);
+      CHECK_GE(plan.slabs * plan.blocks_per_slab, blocks);
+    }
+  }
+  // Every slab is non-empty and the slabs tile the range, for any size.
+  for (uint32_t blocks = 1; blocks <= 64; ++blocks) {
+    for (size_t slab_mb = 1; slab_mb <= 70; ++slab_mb) {
+      auto plan = omarchy::exl3_kslab_plan(
+          blocks * mib, blocks, slab_mb * mib, slab_mb * mib);
+      REQUIRE_GE(plan.slabs, 1u);
+      REQUIRE_GE(plan.slabs * plan.blocks_per_slab, blocks);
+      REQUIRE_LT((plan.slabs - 1) * plan.blocks_per_slab, blocks);
+      if (blocks > slab_mb) {
+        REQUIRE_LE(plan.blocks_per_slab, slab_mb);
+      } else {
+        REQUIRE_EQ(plan.slabs, 1u);
+      }
+    }
+  }
+  // Off unless asked for, and a malformed value does not ask.
+  const size_t big = trellis_bytes(2560, 248320, 8);
+  CHECK_EQ(exl3_kslab_plan_from_env(nullptr, big, 20).slabs, 1u);
+  for (const char* off : {"0", "", "abc", "-5", "12x", " 1", "autox"}) {
+    CHECK_EQ(exl3_kslab_plan_from_env(off, big, 20).slabs, 1u);
+  }
+  CHECK_EQ(exl3_kslab_plan_from_env("303", big, 20).slabs, 3u);
+}
+
+TEST_CASE("exl3 gemv mr kslab is bit-exact against the single pass") {
+  if (!qualifying_gpu()) {
+    return;
+  }
+  Stream gs = new_stream(Device::gpu);
+  std::mt19937 rng(20261223);
+  const int window = 15;
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  auto dispatches = [] {
+    return omarchy::trace::counters().vk_compute_dispatches.load();
+  };
+  auto last_kernel = [] {
+    return omarchy::trace::counters().last_dispatched_kernel.load();
+  };
+  // 1 MiB slabs. The plans give 2, 3, 5 and 8 slabs; 2560x1024 at 8 bits
+  // ends in a short slab (7 + 7 + 6 input blocks).
+  struct Arm {
+    int in_f, out_f, bits;
+    uint64_t slabs;
+  };
+  const Arm arms[] = {
+      {2560, 1024, 4, 2}, {2560, 1024, 8, 3}, {1920, 3072, 7, 5}, {1024, 8192, 8, 8}};
+  for (const auto& arm : arms) {
+    INFO("in=", arm.in_f, " out=", arm.out_f, " bits=", arm.bits);
+    const size_t tlen = static_cast<size_t>(arm.in_f / 128) *
+        (arm.out_f / 128) * 64 * arm.bits * 16;
+    auto tv = gen_trellis(tlen, rng);
+    auto su = tame_scales(static_cast<size_t>(arm.in_f), rng);
+    auto sv = tame_scales(static_cast<size_t>(arm.out_f), rng);
+    array trellis(tv.data(), Shape{static_cast<int>(tlen)}, uint16);
+    array suh(su.data(), Shape{arm.in_f}, uint16);
+    array svh(sv.data(), Shape{arm.out_f}, uint16);
+    for (int rows = 1; rows <= 4; rows++) {
+      std::vector<float> xv(static_cast<size_t>(rows) * arm.in_f);
+      for (auto& v : xv) {
+        v = dist(rng);
+      }
+      array x(xv.data(), Shape{rows, arm.in_f}, float32);
+      auto run = [&](const char* mb, omarchy::ComputeKernel kernel, uint64_t n) {
+        REQUIRE(setenv("MLX_OMARCHY_EXL3_KSLAB_MB", mb, 1) == 0);
+        omarchy::env_note_eval();
+        const uint64_t before = dispatches();
+        array y = fast::exl3_gemv_mr(
+            x, trellis, suh, svh, arm.in_f, arm.out_f, arm.bits, window, gs);
+        eval(y);
+        CHECK_EQ(dispatches() - before, n);
+        CHECK_EQ(last_kernel(), static_cast<int64_t>(kernel));
+        const uint32_t* p = y.data<uint32_t>();
+        return std::vector<uint32_t>(p, p + y.size());
+      };
+      auto single = run("0", omarchy::ComputeKernel::Exl3GemvMrF32, 1);
+      auto slabbed = run("1", omarchy::ComputeKernel::Exl3GemvMrKslabF32, arm.slabs);
+      size_t diffs = 0;
+      size_t nonzero = 0;
+      REQUIRE_EQ(single.size(), slabbed.size());
+      for (size_t i = 0; i < single.size(); ++i) {
+        diffs += single[i] != slabbed[i];
+        nonzero += (single[i] & 0x7FFFFFFFu) != 0u;
+      }
+      CHECK_EQ(diffs, 0);
+      CHECK_GT(nonzero, single.size() / 2);
+    }
+  }
+  REQUIRE(unsetenv("MLX_OMARCHY_EXL3_KSLAB_MB") == 0);
+  omarchy::env_note_eval();
 }
 
 TEST_CASE("exl3 decode rejects malformed inputs") {
