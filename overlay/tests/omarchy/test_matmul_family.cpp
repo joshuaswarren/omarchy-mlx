@@ -8320,11 +8320,18 @@ TEST_CASE("G14C load-ahead prefill tiles: default part, env override, kernel map
       {K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM,
        K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead},
       {K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM,
-       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead}};
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead},
+      {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1Ahead},
+      {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1Ahead}};
   for (const auto& [shipped, ahead] : twins) {
+    const bool n1 = shipped == K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1 ||
+        shipped == K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1;
     unsetenv("MLX_OMARCHY_QMM_LOAD_AHEAD");
     omarchy::env_note_eval();
-    CHECK(qmm_load_ahead_kernel(g14c, shipped) == ahead);
+    // The N1 twins are not measured on the M2 Max.
+    CHECK(qmm_load_ahead_kernel(g14c, shipped) == (n1 ? shipped : ahead));
     CHECK(qmm_load_ahead_kernel(g13c, shipped) == shipped);
     setenv("MLX_OMARCHY_QMM_LOAD_AHEAD", "0", 1);
     omarchy::env_note_eval();
@@ -8352,6 +8359,7 @@ TEST_CASE("QmmPrefillCoopmat load-ahead tiles are bit-identical to coopMatLoad")
   EnvGuard ahead_guard("MLX_OMARCHY_QMM_LOAD_AHEAD");
   EnvGuard rows_guard("MLX_OMARCHY_QMM_COOPMAT_ROWS");
   EnvGuard step_guard("MLX_OMARCHY_QMM_COOPMAT_STEPK");
+  EnvGuard n1_guard("MLX_OMARCHY_QMM_N1");
   setenv("MLX_OMARCHY_QMM_COOPMAT_STEPK", "64", 1);
 
   const int n = 2560, k = 1024, group_size = 64, bits = 4;
@@ -8367,9 +8375,13 @@ TEST_CASE("QmmPrefillCoopmat load-ahead tiles are bit-identical to coopMatLoad")
   array biases(biases_rt.begin(), Shape{n, k / group_size}, bfloat16);
 
   // Whole tiles, then a last tile shifted back over the previous one.
-  for (const char* rows : {"128sg8", "64sg4"}) {
+  const std::pair<const char*, const char*> tiles[] = {
+      {"128sg8", "0"}, {"128sg8", "1"}, {"64sg4", "0"}};
+  for (const auto& [rows, n1] : tiles) {
+    setenv("MLX_OMARCHY_QMM_N1", n1, 1);
     for (const int m : {2048, 2047, 1025}) {
       CAPTURE(rows);
+      CAPTURE(n1);
       CAPTURE(m);
       setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", rows, 1);
       std::vector<float> x_values(static_cast<size_t>(m) * k);
