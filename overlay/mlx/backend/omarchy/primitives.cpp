@@ -33505,6 +33505,15 @@ void GdnConvDeltaUpdate::eval_gpu(
                  : omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16Pf)
       : (pf_wide ? omarchy::ComputeKernel::GatedDeltaDecodeConvBF16PfWide
                  : omarchy::ComputeKernel::GatedDeltaDecodeConvBF16Pf);
+  // Same kernel, same bits, conv taps loaded in one burst. The build has the
+  // four taps written out, so any other kernel width keeps the loop.
+  if (kernel == omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqa &&
+      params.operation == 4u && params.lhs_size == 3u) {
+    const int burst = decode_path_override("MLX_OMARCHY_GDN_CONV_BURST");
+    if (burst < 0 ? omarchy::gdn_conv_burst_default(device_name) : burst != 0) {
+      kernel = omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurst;
+    }
+  }
   if (gdn_coal_sg32_ok &&
       (params.shape[1] % 4u) == 0u && (params.shape[2] % 4u) == 0u) {
     const char* sg32_fast_env = omarchy::env_str("MLX_OMARCHY_GDN_SG32_FAST");
