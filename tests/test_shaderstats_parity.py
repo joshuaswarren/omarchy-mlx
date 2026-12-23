@@ -103,6 +103,13 @@ class ParserFormatTests(unittest.TestCase):
                          ["agx", "radv", "intel"])
         self.assertEqual(shaderstats.summary(records)["records"], 3)
 
+    def test_statsless_radv_block_does_not_hide_next_record(self):
+        text = ("Compute Shader:\njunk\n***\n" + RADV_SAMPLE + INTEL_SAMPLE)
+        records = shaderstats.parse(text)
+        self.assertEqual([r["driver"] for r in records],
+                         ["radv", "intel"])
+        self.assertEqual(shaderstats.summary(records)["records"], 2)
+
 
 class ParserNegativeTests(unittest.TestCase):
     def test_truncated_radv_block_has_nulls_and_is_refused(self):

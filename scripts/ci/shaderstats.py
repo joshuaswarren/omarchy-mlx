@@ -143,7 +143,7 @@ def iter_records(text: str) -> Iterator[dict[str, Any]]:
             index = end + 1
             if any(RADV_STATS_RE.match(part) for part in block):
                 yield _radv_record(block)
-                continue
+            continue
         index += 1
 
 
