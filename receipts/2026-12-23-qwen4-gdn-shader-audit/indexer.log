@@ -1,0 +1,15 @@
+<dir>/indexer_check.py:45: RuntimeWarning: invalid value encountered in subtract
+  f"max abs err of written={np.abs(got - want)[fin].max():.1e}")
+device: llvmpipe (LLVM 15.0.6, 256 bits)
+score  groups=4 orig  unwritten=0 max abs err of written=4.5e-07
+score  groups=4 fixed unwritten=0 max abs err of written=4.5e-07
+score  groups=2 orig  unwritten=512 max abs err of written=3.6e-07
+score  groups=2 fixed unwritten=0 max abs err of written=4.5e-07
+expand groups=2 orig  unwritten=0
+expand groups=2 fixed unwritten=0
+expand groups=1 orig  unwritten=1024
+expand groups=1 fixed unwritten=0
+score fixed == orig with every group dispatched: True
+score fixed with clamped groups == full result:   True
+expand fixed == orig with every group dispatched: True
+expand fixed with clamped groups == full result:   True
