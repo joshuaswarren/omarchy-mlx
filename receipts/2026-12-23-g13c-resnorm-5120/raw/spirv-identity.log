@@ -1,0 +1,3 @@
+targets main 171 branch 172; common 171; flags changed []; SPIR-V differs []
+new qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d5120 19502d87503221b17f7985b2820a46d09a161c888e2eec0777d96bdb045930dd
+removed []

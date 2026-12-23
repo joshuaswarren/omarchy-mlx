@@ -1,0 +1,21 @@
+Wed Dec 23 21:48:50 UTC 2026
+device: llvmpipe (LLVM 23.1.1, 1024 bits) driver 0x6802004 | N=5120 K=512
+DIFF bad_tree seed 44 norm[1739] 32e9 vs 32e8
+DIFF bad_lane seed 62 norm[263] 3339 vs 3338
+DIFF bad_mean seed 110 norm[2391] 3f1e vs 3f1f
+BITS g32      N=5120 K=512: gemv 0 sum 0 norm 0 of 1024000 each differ, in 0 of 200 seeds; dead-output run 0
+BITS t32m     N=5120 K=512: gemv 0 sum 0 norm 0 of 1024000 each differ, in 0 of 200 seeds; dead-output run 0
+BITS t16m     N=5120 K=512: gemv 0 sum 0 norm 0 of 1024000 each differ, in 0 of 200 seeds; dead-output run 0
+BITS bad_lane N=5120 K=512: gemv 0 sum 0 norm 11 of 1024000 each differ, in 6 of 200 seeds; dead-output run 11
+BITS bad_tree N=5120 K=512: gemv 0 sum 0 norm 1 of 1024000 each differ, in 1 of 200 seeds; dead-output run 1
+BITS bad_mean N=5120 K=512: gemv 0 sum 0 norm 3 of 1024000 each differ, in 1 of 200 seeds; dead-output run 3
+CLASS g32      differing seeds by class 0-9: 0 0 0 0 0 0 0 0 0 0
+CLASS t32m     differing seeds by class 0-9: 0 0 0 0 0 0 0 0 0 0
+CLASS t16m     differing seeds by class 0-9: 0 0 0 0 0 0 0 0 0 0
+CLASS bad_lane differing seeds by class 0-9: 0 2 3 1 0 0 0 0 0 0
+CLASS bad_tree differing seeds by class 0-9: 0 0 0 0 1 0 0 0 0 0
+CLASS bad_mean differing seeds by class 0-9: 1 0 0 0 0 0 0 0 0 0
+REF inf/nan norm elements 102420
+DONE
+rc=0
+Wed Dec 23 21:48:57 UTC 2026
