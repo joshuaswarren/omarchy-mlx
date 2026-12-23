@@ -1,0 +1,33 @@
+--- bad_lane.comp
++++ qmm_vec.comp
+@@ -3179,5 +3179,5 @@
+     if (lane < 256u) {
+       for (uint j = 0u; j < 20u; ++j) {
+-        uint w = s_resnorm_row[(lane >> 3u) + 32u * (19u - j)][(lane >> 1u) & 3u];
++        uint w = s_resnorm_row[(lane >> 3u) + 32u * j][(lane >> 1u) & 3u];
+         float xv = uintBitsToFloat(
+             (lane & 1u) != 0u ? w & 0xFFFF0000u : w << 16u);
+--- bad_tree.comp
++++ qmm_vec.comp
+@@ -3189,8 +3189,8 @@
+     #define RN5120_PART(k) s_resnorm_fn[sub_lane + 32u * k]
+     precise float total_sq =
+-        ((RN5120_PART(0u) + RN5120_PART(1u)) +
+-         (RN5120_PART(2u) + RN5120_PART(3u))) +
+-        ((RN5120_PART(4u) + RN5120_PART(5u)) +
+-         (RN5120_PART(6u) + RN5120_PART(7u)));
++        ((RN5120_PART(0u) + RN5120_PART(4u)) +
++         (RN5120_PART(2u) + RN5120_PART(6u))) +
++        ((RN5120_PART(1u) + RN5120_PART(5u)) +
++         (RN5120_PART(3u) + RN5120_PART(7u)));
+     #undef RN5120_PART
+     total_sq += subgroupShuffleXor(total_sq, 16u);
+--- bad_mean.comp
++++ qmm_vec.comp
+@@ -3200,5 +3200,5 @@
+     total_sq += subgroupShuffleXor(total_sq, 1u);
+     float mean_square = total_sq / float(row_length);
+-    float norm = inversesqrt(fma(total_sq, 1.0f / float(row_length), eps));
++    float norm = inversesqrt(mean_square + eps);
+     #define RN5120_PAIR(s, w) \
+       (uint(STORE_VALUE(uintBitsToFloat((s) << 16u) * norm * \

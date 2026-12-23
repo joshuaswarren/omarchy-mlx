@@ -3015,6 +3015,16 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   CHECK(!qmm_lm_r2s32_default(g15g));
   // Rows already carrying an in-body override still default off on M3.
   CHECK(!qmm_resnorm_d4096_midsb_default_part(g15g));
+  // Width 5120 folds on G13C only, on the 1024-lane tile.
+  const std::string g13c_5120 = "Apple M1 Max (G13C C0)";
+  CHECK(qmm_resnorm_d5120_part(g13c_5120));
+  CHECK(qmm_resnorm_vec4_default(g13c_5120, 5120u));
+  CHECK(qmm_resnorm_r2s32_default(g13c_5120, 5120u));
+  for (const std::string other :
+       {std::string("Apple M1 (G13G B1)"), std::string("Apple M2 Max (G14C B1)"),
+        std::string("Apple M1 Ultra (G13D C0)"), g15g}) {
+    CHECK(!qmm_resnorm_d5120_part(other));
+  }
   CHECK(!qmm_resnorm_d2560_r2s10_default_part(g15g));
   CHECK(!qmm_resnorm_d2560_r2s19_up_default_part(g15g));
   CHECK(!qmm_g14c_multi_3m_r2s31_default_part(g15g, 6144u));

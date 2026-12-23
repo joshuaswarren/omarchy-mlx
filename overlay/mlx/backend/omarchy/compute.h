@@ -3358,6 +3358,11 @@ enum class ComputeKernel : uint16_t {
   // Fused post-norm + residual add + pre-norm
   // (rms_norm_sandwich.comp; fast::RMSNormSandwich).
   RmsNormSandwichBF16,
+  // D == 5120 build of the ResNormVec4 R2S32W2 fast tile: the epilogue keeps
+  // fast_norm.comp's additions, which is the standalone norm at this width
+  // (qmm_vec.comp -DQMM_RESNORM_D5120), bit-identical. Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  QmmVecQ4ResNormVec4BF16R2S32W2FastD5120,
   Count,
 };
 
