@@ -4443,7 +4443,10 @@ std::vector<double> gdn_vjp_rel_errors(
   array v = bf(vd, Shape{B, T, Hv, D});
   array g = bf(gd, Shape{B, T, Hv});
   array beta = bf(bd, Shape{B, T, Hv});
-  array h0 = zeros({B, Hv, D, D}, float32, stream);
+  // Batched cases give every batch row its own initial state.
+  auto hd = B > 1 ? pattern((size_t)B * Hv * D * D, 0xC00 + Hv)
+                  : std::vector<float>((size_t)Hv * D * D, 0.0f);
+  array h0 = array(hd.begin(), Shape{B, Hv, D, D}, float32);
   int key_heads = Hk;
   if (repeat_on_host) {
     q = repeat(q, Hv / Hk, 2, stream);
@@ -4578,6 +4581,9 @@ TEST_CASE("fused gdn vjp matches the composed reference at equal head counts") {
   Stream stream = gpu_stream();
   check_gdn_vjp(stream, 1, 16, 16, 1, false);
   check_gdn_vjp(stream, 1, 16, 16, 33, false);
+  // T > 1 at equal heads is split into B = 1 calls (fast.cpp), so the batched
+  // kernel is reached at T = 1 here and at T > 1 only in the GQA case below.
+  check_gdn_vjp(stream, 2, 16, 16, 1, false);
 }
 
 // GQA: composed by default (MLX_OMARCHY_FUSED_VJP_GQA selects the fused
@@ -4593,6 +4599,7 @@ TEST_CASE("fused gdn vjp at GQA shapes behind the opt-in flag") {
   check_gdn_vjp(stream, 1, 8, 16, 1, false);
   check_gdn_vjp(stream, 1, 4, 8, 33, false);
   check_gdn_vjp(stream, 1, 4, 16, 17, false);
+  check_gdn_vjp(stream, 2, 4, 8, 17, false);
   unsetenv("MLX_OMARCHY_FUSED_VJP_GQA");
   check_gdn_vjp(stream, 1, 4, 16, 17, true);
 }
