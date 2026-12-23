@@ -58,6 +58,13 @@
         "FastRopeNormBF16W128"
       ]
     },
+    "rope-norm-llama-projection": {
+      "binary": "omarchy_fast_ops_tests",
+      "case": "fused rope_rms_norm matches composed at the Llama projection shape",
+      "kernels": [
+        "FastRopeNormBF16W128"
+      ]
+    },
     "gemv-rope-epi": {
       "binary": "omarchy_fused_chain_tests",
       "case": "rope-epi member tail is bit-exact across rows and heads",

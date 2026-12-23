@@ -740,6 +740,47 @@ TEST_CASE("fused rope_rms_norm is bit-exact against the composed chain") {
       "odd width 127 rope_rms_norm leg must refuse with the named fuse error");
 }
 
+// Focused regression: one Llama-projection cell (D=128, T=9) must keep the
+// fused rope_rms_norm contract bit-exact to the composed chain and dispatch
+// FastRopeNormBF16W128. The broad sweep above covers dispatch edges; this
+// narrow case keeps the merge-gate budget under control.
+TEST_CASE("fused rope_rms_norm matches composed at the Llama projection shape") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const int rows = 9;
+  const int width = 128;
+  const float eps = 1e-6f;
+  auto x_data = pattern(static_cast<size_t>(rows) * width, width + 31);
+  auto w_data = pattern(width, width + 47);
+  array x = astype(
+      array(x_data.data(), Shape{1, rows, 1, width}, float32),
+      bfloat16,
+      stream);
+  array w = astype(
+      array(w_data.data(), Shape{width}, float32), bfloat16, stream);
+  array fused = fast::rope_rms_norm(
+      x, width, w, eps, false, 10000.0f, 1.0f, 0, stream);
+  eval(fused);
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(),
+           static_cast<int64_t>(omarchy::ComputeKernel::FastRopeNormBF16W128));
+  array composed = fast::rope(
+      fast::rms_norm(x, w, eps, stream), width, false, 10000.0f, 1.0f, 0);
+  array fused32 = astype(fused, float32, stream);
+  array composed32 = astype(composed, float32, stream);
+  eval(fused32);
+  eval(composed32);
+  omarchy::get_command_encoder(stream).synchronize();
+  REQUIRE(fused32.shape() == composed32.shape());
+  const float* pa = fused32.data<float>();
+  const float* pb = composed32.data<float>();
+  for (size_t i = 0; i < fused32.size(); ++i) {
+    INFO("mismatch at ", i, " fused=", pa[i], " composed=", pb[i]);
+    CHECK_EQ(pa[i], pb[i]);
+  }
+}
 TEST_CASE("rope_rms_norm vjp matches the composed chain and host differences") {
   if (!compute_available()) {
     return;

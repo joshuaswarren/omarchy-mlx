@@ -1,0 +1,21 @@
+SETTLE runnable=4.5500 SETTLE-SKIPPED
+start 2026-12-23T08:59:18Z 7.3.0-2-20261110.1-lab-ARCH load 4.58 3.33 2.92
+{"arm": "recur8", "routed": true, "gdn_prefill_dispatches": {"GatedDeltaPrefillRecur8BF16": 288}}
+{"arm": "staged", "routed": true, "gdn_prefill_dispatches": {"GatedDeltaPrefillRecur8StagedBF16": 288}}
+{"arm": "two_row", "routed": true, "gdn_prefill_dispatches": {"GatedDeltaPrefillRecur8R2BF16": 288}}
+{"model": "nvythong/Qwen3.8-9B-Distill-mlx-4Bit", "T": 128, "bit_exact": true, "sha": ["882e1581d56574c7", "882e1581d56574c7", "882e1581d56574c7"]}
+{"model": "nvythong/Qwen3.8-9B-Distill-mlx-4Bit", "T": 137, "bit_exact": true, "sha": ["49ef2826284804e3", "49ef2826284804e3", "49ef2826284804e3"]}
+{"model": "nvythong/Qwen3.8-9B-Distill-mlx-4Bit", "T": 512, "bit_exact": true, "sha": ["da4007d52cf3977b", "da4007d52cf3977b", "da4007d52cf3977b"]}
+{"model": "nvythong/Qwen3.8-9B-Distill-mlx-4Bit", "T": 2048, "bit_exact": true, "sha": ["a32a81e00e25564d", "a32a81e00e25564d", "a32a81e00e25564d"]}
+{"model": "nvythong/Qwen3.8-4B-Distill-mlx-4Bit", "T": 128, "bit_exact": true, "sha": ["f965fe23c44ea8eb", "f965fe23c44ea8eb", "f965fe23c44ea8eb"]}
+{"model": "nvythong/Qwen3.8-4B-Distill-mlx-4Bit", "T": 137, "bit_exact": true, "sha": ["aec3752825b716fd", "aec3752825b716fd", "aec3752825b716fd"]}
+{"model": "nvythong/Qwen3.8-4B-Distill-mlx-4Bit", "T": 512, "bit_exact": true, "sha": ["05f01ec1e47bf461", "05f01ec1e47bf461", "05f01ec1e47bf461"]}
+{"model": "nvythong/Qwen3.8-4B-Distill-mlx-4Bit", "T": 2048, "bit_exact": true, "sha": ["ee2c8618bdb446c9", "ee2c8618bdb446c9", "ee2c8618bdb446c9"]}
+{"model": "mlx-community/Qwen3.5-9B-4bit", "T": 128, "bit_exact": true, "sha": ["d7302aa4efec3878", "d7302aa4efec3878", "d7302aa4efec3878"]}
+{"model": "mlx-community/Qwen3.5-9B-4bit", "T": 137, "bit_exact": true, "sha": ["db56ff77037d4531", "db56ff77037d4531", "db56ff77037d4531"]}
+{"model": "mlx-community/Qwen3.5-9B-4bit", "T": 512, "bit_exact": true, "sha": ["b221d4c943f15d8d", "b221d4c943f15d8d", "b221d4c943f15d8d"]}
+{"model": "mlx-community/Qwen3.5-9B-4bit", "T": 2048, "bit_exact": true, "sha": ["f9be28e09397af1f", "f9be28e09397af1f", "f9be28e09397af1f"]}
+end PASS
+end 2026-12-23T09:00:44Z load 5.18 3.78 3.12 rc=0
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-USED count=0
