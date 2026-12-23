@@ -3352,6 +3352,12 @@ enum class ComputeKernel : uint16_t {
   // earlier ComputeKernel ids stay stable.
   GatedDeltaProductBF16,
   GatedDeltaProductK64BF16,
+  // K-slab variant of Exl3GemvMrF32 (exl3_gemv_mr.comp -DEXL3_KSLAB=1,
+  // exl3_kslab.h). Appended before Count so kernel ids stay stable.
+  Exl3GemvMrKslabF32,
+  // Fused post-norm + residual add + pre-norm
+  // (rms_norm_sandwich.comp; fast::RMSNormSandwich).
+  RmsNormSandwichBF16,
   // QMM_NIB_OR twins of the fast SwiGLU tiles and the R2S32 vocabulary head
   // (qmm_nib_or_twin): one or per half-word instead of one integer add per
   // nibble. Same geometry and float operations, bit-identical. Append-only.

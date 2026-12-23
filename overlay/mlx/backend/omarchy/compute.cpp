@@ -240,6 +240,7 @@
 #include "exl3_decode_f16.h"
 #include "exl3_decode_f32.h"
 #include "exl3_gemv_mr_f32.h"
+#include "exl3_gemv_mr_kslab_f32.h"
 #include "exl3_gemv_mr_ksplit_f32.h"
 #include "exl3_gemv_mr_ksplit_reduce_f32.h"
 #include "exl3_slc_plan.h"
@@ -1474,6 +1475,7 @@
 #include "moe_reg_topk_renorm_f16.h"
 #include "geglu_bf16.h"
 #include "ergo_post_res_norm_bf16.h"
+#include "rms_norm_sandwich_bf16.h"
 #include "fast_rms_norm_f16.h"
 #include "fast_rms_norm_bf16.h"
 #include "fast_rms_norm_apple_bf16.h"
@@ -1803,6 +1805,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // exl3_gemv_mr.comp: 256-lane workgroup (8x32-lane warps); the
     // row-quad xor-reduce and s_p staging both assume subgroupSize 32.
     case ComputeKernel::Exl3GemvMrF32:
+    case ComputeKernel::Exl3GemvMrKslabF32:
     // exl3_gemv_mr_ksplit{,_reduce}.comp: same 256-lane (8x32) workgroup.
     case ComputeKernel::Exl3GemvMrKsplitF32:
     case ComputeKernel::Exl3GemvMrKsplitReduceF32:
@@ -3073,6 +3076,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {exl3_decode_bf16, exl3_decode_bf16_size};
     case ComputeKernel::Exl3GemvMrF32:
       return {exl3_gemv_mr_f32, exl3_gemv_mr_f32_size};
+    case ComputeKernel::Exl3GemvMrKslabF32:
+      return {exl3_gemv_mr_kslab_f32, exl3_gemv_mr_kslab_f32_size};
     case ComputeKernel::Exl3GemvMrKsplitF32:
       return {exl3_gemv_mr_ksplit_f32, exl3_gemv_mr_ksplit_f32_size};
     case ComputeKernel::Exl3GemvMrKsplitReduceF32:
@@ -5806,6 +5811,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {geglu_bf16, geglu_bf16_size};
     case ComputeKernel::ErgoPostResNormBF16:
       return {ergo_post_res_norm_bf16, ergo_post_res_norm_bf16_size};
+    case ComputeKernel::RmsNormSandwichBF16:
+      return {rms_norm_sandwich_bf16, rms_norm_sandwich_bf16_size};
     case ComputeKernel::InklingRelMaskBF16:
       return {inkling_rel_mask_bf16, inkling_rel_mask_bf16_size};
     case ComputeKernel::InklingDynShortConvBF16:

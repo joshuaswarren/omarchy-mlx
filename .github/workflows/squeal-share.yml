@@ -22,7 +22,7 @@ env:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,7 +39,7 @@ jobs:
           .venv/bin/pip install -q -r requirements-dev.txt
       - name: keep build dirs out of squeal's change list
         run: |
-          { echo ".venv/"; echo "squeal-parts/"; echo "squeal-results-*.json.gz"; echo "squeal-run.json"; } >> .git/info/exclude
+          { echo ".venv/"; echo "squeal-parts/"; echo "squeal-results-*.json.gz"; echo "squeal-run.json"; } >> "$(git rev-parse --git-path info/exclude)"
       - name: record the tests/ suite
         id: record
         # `squeal run pytest` runs the whole "pytest" check group of
@@ -52,7 +52,8 @@ jobs:
         # is carried in an output, not raised: a red suite still exports what
         # passed, and the last step fails the job on it.
         env:
-          SQUEAL_RUN_WAIT_MS: "1500000"   # 25 min inside the job's 30
+          # The whole suite took 23 min in the best of five runs, over 25 in the others.
+          SQUEAL_RUN_WAIT_MS: "3240000"   # 54 min inside the job's 60
         run: |
           export PATH="$PWD/.venv/bin:$PATH"
           rc=0
