@@ -62,6 +62,13 @@ Registered bar, written before any run: on the 0.8B a paired median gain of at
 least 1.0 percent with at least 80 percent of pairs faster. **Not met**:
 +0.87 percent, 57 of 80 pairs (71 percent).
 
+Enabled by default on G13G from 32000 columns despite that miss, for the 52.8 to
+55.3 percent kernel win at 248320 columns. The project's coordinating agent
+decided this under the standing default-on policy for verified bit-exact
+speedups. The commit message of a1031bdf5 (#2713) says "decided by the
+maintainer"; that is wrong. Opt out with `MLX_OMARCHY_LSE_LANES=0` (LogSumExp)
+and `MLX_OMARCHY_ARGREDUCE_CHUNKED=0` (ArgMax).
+
 Greedy decode, 4-bit models, one process, same wheel and weights, 144 tokens per
 leg. Blocks A B B A (A = stock kernels, B = new), alternated with null blocks in
 which all four legs are stock. Greedy ids are identical in every leg.
