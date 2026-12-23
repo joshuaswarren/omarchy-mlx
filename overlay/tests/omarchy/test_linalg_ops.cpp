@@ -2258,3 +2258,248 @@ TEST_CASE("batched inverse and tri_inv past the one-dispatch clamp") {
     }
   }
 }
+
+// The cases below cross the block sizes of the multi-workgroup kernels
+// (32-wide Cholesky tiles and QR panels, k > 64 for the bidiagonal SVD).
+// Every other case in this file stays inside one block.
+namespace {
+
+HostMatrix host_uniform(std::mt19937& gen, size_t count) {
+  std::uniform_real_distribution<double> dist(-1.0, 1.0);
+  HostMatrix a(count);
+  for (auto& value : a) {
+    value = dist(gen);
+  }
+  return a;
+}
+
+double max_abs_diff(const HostMatrix& a, const HostMatrix& b) {
+  REQUIRE_EQ(a.size(), b.size());
+  double worst = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    double diff = std::abs(a[i] - b[i]);
+    // Negated so a NaN counts as the worst value.
+    if (!(diff <= worst)) {
+      worst = diff;
+    }
+  }
+  return worst;
+}
+
+// Largest entry of |X^T X - I| for the leading columns of X.
+double orthogonality_error(const HostMatrix& x, int rows, int cols) {
+  return max_abs_diff(
+      host_matmul(host_transpose(x, rows, cols), x, cols, rows, cols),
+      host_identity(cols));
+}
+
+// Full factors and the values-only route against the host spectrum. Errors
+// are relative to the largest singular value.
+void check_svd(
+    const Stream& stream,
+    const HostMatrix& a,
+    int batch,
+    int m,
+    int n,
+    const std::string& label) {
+  const int k = std::min(m, n);
+  array device = device_matrix(stream, a, Shape{batch, m, n});
+  auto outs = linalg::svd(device, /*compute_uv=*/true, stream);
+  auto u_flat = readback_f32(stream, outs[0]);
+  auto s_flat = readback_f32(stream, outs[1]);
+  auto vt_flat = readback_f32(stream, outs[2]);
+  auto s_only = readback_f32(
+      stream, linalg::svd(device, /*compute_uv=*/false, stream).at(0));
+  REQUIRE_EQ(u_flat.size(), static_cast<size_t>(batch) * m * m);
+  REQUIRE_EQ(s_flat.size(), static_cast<size_t>(batch) * k);
+  REQUIRE_EQ(vt_flat.size(), static_cast<size_t>(batch) * n * n);
+  REQUIRE_EQ(s_only.size(), s_flat.size());
+  for (int b = 0; b < batch; ++b) {
+    const std::string where = label + " batch " + std::to_string(b);
+    CAPTURE(where);
+    HostMatrix a_b(
+        a.begin() + static_cast<ptrdiff_t>(b) * m * n,
+        a.begin() + static_cast<ptrdiff_t>(b + 1) * m * n);
+    // host_sym_eigvals stops at absolute cutoffs, so it gets unit entries.
+    double unit = 0.0;
+    for (double value : a_b) {
+      unit = std::max(unit, std::abs(value));
+    }
+    unit = unit > 0.0 ? unit : 1.0;
+    HostMatrix norm = a_b;
+    for (auto& value : norm) {
+      value /= unit;
+    }
+    HostMatrix at = host_transpose(norm, m, n);
+    HostMatrix eig = m >= n
+        ? host_sym_eigvals(host_matmul(at, norm, n, m, n), n)
+        : host_sym_eigvals(host_matmul(norm, at, m, n, m), m);
+    HostMatrix ref(k);
+    for (int i = 0; i < k; ++i) {
+      ref[i] = unit * std::sqrt(std::max(eig[k - 1 - i], 0.0));
+    }
+    const double scale = ref[0] > 0.0 ? ref[0] : 1.0;
+    const size_t s0 = static_cast<size_t>(b) * k;
+    CHECK(max_abs_diff(reshape(s_flat, s0, 1, k), ref) <= 1e-5 * scale);
+    CHECK(max_abs_diff(reshape(s_only, s0, 1, k), ref) <= 1e-5 * scale);
+    HostMatrix u = reshape(u_flat, static_cast<size_t>(b) * m * m, m, m);
+    HostMatrix vt = reshape(vt_flat, static_cast<size_t>(b) * n * n, n, n);
+    CHECK(orthogonality_error(u, m, m) <= 2e-5);
+    CHECK(orthogonality_error(vt, n, n) <= 2e-5);
+    HostMatrix us(static_cast<size_t>(m) * k);
+    for (int i = 0; i < m; ++i) {
+      for (int j = 0; j < k; ++j) {
+        us[static_cast<size_t>(i) * k + j] =
+            u[static_cast<size_t>(i) * m + j] * s_flat[s0 + j];
+      }
+    }
+    HostMatrix vt_top(vt.begin(), vt.begin() + static_cast<ptrdiff_t>(k) * n);
+    CHECK(
+        max_abs_diff(host_matmul(us, vt_top, m, k, n), a_b) <= 1e-5 * scale);
+  }
+}
+
+} // namespace
+
+TEST_CASE("blocked cholesky matches the host factor across tiles") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  std::mt19937 gen(2716);
+  // 100 = three full tiles and a 4-wide tail.
+  const int n = 100;
+  const int batch = 2;
+  HostMatrix flat;
+  std::vector<HostMatrix> refs;
+  for (int b = 0; b < batch; ++b) {
+    HostMatrix a = host_spd(gen, n);
+    refs.push_back(host_cholesky(a, n));
+    flat.insert(flat.end(), a.begin(), a.end());
+  }
+  array device = device_matrix(stream, flat, Shape{batch, n, n});
+  auto lower = readback_f32(stream, linalg::cholesky(device, false, stream));
+  auto upper = readback_f32(stream, linalg::cholesky(device, true, stream));
+  for (int b = 0; b < batch; ++b) {
+    CAPTURE(b);
+    const size_t at = static_cast<size_t>(b) * n * n;
+    CHECK(max_abs_diff(reshape(lower, at, n, n), refs[b]) <= 2e-5);
+    CHECK(
+        max_abs_diff(
+            reshape(upper, at, n, n), host_transpose(refs[b], n, n)) <= 2e-5);
+  }
+}
+
+TEST_CASE("blocked qr reconstructs across panels") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  std::mt19937 gen(2717);
+  auto check = [&](const HostMatrix& a, int m, int n, const std::string& label) {
+    CAPTURE(label);
+    const int k = std::min(m, n);
+    auto [q, r] = linalg::qr(device_matrix(stream, a, Shape{m, n}), stream);
+    HostMatrix qh = reshape(readback_f32(stream, q), 0, m, k);
+    HostMatrix rh = reshape(readback_f32(stream, r), 0, k, n);
+    CHECK(orthogonality_error(qh, m, k) <= 1e-5);
+    CHECK(max_abs_diff(host_matmul(qh, rh, m, k, n), a) <= 1e-5);
+  };
+  for (auto [m, n] :
+       {std::pair{80, 80}, std::pair{90, 50}, std::pair{50, 90}}) {
+    check(
+        host_uniform(gen, static_cast<size_t>(m) * n),
+        m,
+        n,
+        "uniform " + std::to_string(m) + "x" + std::to_string(n));
+  }
+  // Columns whose tail is far below the pivot: the squared tail vanishes
+  // against the squared pivot in f32, and the panel phase and the T rebuild
+  // must still agree on the reflector.
+  const int n = 40;
+  HostMatrix near_identity = host_uniform(gen, n * n);
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j < n; ++j) {
+      near_identity[i * n + j] =
+          near_identity[i * n + j] * 1e-5 + (i == j ? 1.0 : 0.0);
+    }
+  }
+  check(near_identity, n, n, "near identity");
+}
+
+TEST_CASE("bidiagonal svd matches the host spectrum above the Jacobi cutoff") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  std::mt19937 gen(2718);
+  for (auto [m, n] :
+       {std::pair{65, 65}, std::pair{100, 70}, std::pair{70, 100}}) {
+    const int batch = 2;
+    check_svd(
+        stream,
+        host_uniform(gen, static_cast<size_t>(batch) * m * n),
+        batch,
+        m,
+        n,
+        "uniform " + std::to_string(m) + "x" + std::to_string(n));
+  }
+  // Spectra that stall a bidiagonal QR iteration without care: clustered,
+  // exactly rank-deficient, zero, and entries that need the prescale.
+  const int n = 80;
+  const size_t cells = static_cast<size_t>(n) * n;
+  HostMatrix noise = host_uniform(gen, cells);
+  HostMatrix clustered(cells), duplicated(cells), rank_one(cells, 1.0);
+  HostMatrix large(cells), small(cells);
+  for (int i = 0; i < n; ++i) {
+    for (int j = 0; j < n; ++j) {
+      const size_t at = static_cast<size_t>(i) * n + j;
+      clustered[at] = noise[at] * 1e-5 + (i == j ? 1.0 : 0.0);
+      duplicated[at] = noise[static_cast<size_t>(i) * n + j / 2 * 2];
+      large[at] = noise[at] * 1e12;
+      small[at] = noise[at] * 1e-12;
+    }
+  }
+  check_svd(stream, clustered, 1, n, n, "clustered");
+  check_svd(stream, duplicated, 1, n, n, "duplicated columns");
+  check_svd(stream, rank_one, 1, n, n, "rank one");
+  check_svd(stream, HostMatrix(cells, 0.0), 1, n, n, "zero");
+  check_svd(stream, large, 1, n, n, "scaled 1e12");
+  check_svd(stream, small, 1, n, n, "scaled 1e-12");
+}
+
+TEST_CASE("bidiagonal svd batch larger than one scratch slice") {
+  if (!compute_available()) {
+    return;
+  }
+  auto stream = gpu_stream();
+  // Each 65x65 matrix takes 175,712 bytes of rotation scratch, so a device
+  // with a 128 MiB maxStorageBufferRange holds 763 of them per slice.
+  const int batch = 770;
+  const int n = 65;
+  std::mt19937 gen(2719);
+  HostMatrix a = host_uniform(gen, static_cast<size_t>(batch) * n * n);
+  auto s_flat = readback_f32(
+      stream,
+      linalg::svd(
+          device_matrix(stream, a, Shape{batch, n, n}),
+          /*compute_uv=*/false,
+          stream)
+          .at(0));
+  REQUIRE_EQ(s_flat.size(), static_cast<size_t>(batch) * n);
+  for (int b : {0, 1, 762, 763, 764, batch - 1}) {
+    CAPTURE(b);
+    HostMatrix a_b(
+        a.begin() + static_cast<ptrdiff_t>(b) * n * n,
+        a.begin() + static_cast<ptrdiff_t>(b + 1) * n * n);
+    HostMatrix eig = host_sym_eigvals(
+        host_matmul(host_transpose(a_b, n, n), a_b, n, n, n), n);
+    HostMatrix ref(n);
+    for (int i = 0; i < n; ++i) {
+      ref[i] = std::sqrt(std::max(eig[n - 1 - i], 0.0));
+    }
+    CHECK(
+        max_abs_diff(reshape(s_flat, static_cast<size_t>(b) * n, 1, n), ref) <=
+        1e-5 * ref[0]);
+  }
+}

@@ -74,8 +74,8 @@ bool use_sort_scratch(uint flags) {
   return (flags & 2u) != 0u;
 }
 
-// Scratch-backed accessors; fbase reserves the status word. The stride
-// matches linalg_svd.comp: SS = 4 + 482*C + 1024 words per matrix.
+// Scratch-backed accessors; fbase skips the four header words. The stride
+// and the slice base (aux_size) are linalg_svd.comp's.
 float get_norm(uint fbase, uint i, bool use_scr) {
   return use_scr ? uintBitsToFloat(scr.values[fbase + i]) : norms[i];
 }
@@ -164,8 +164,8 @@ void main() {
   uint vbase = matrix * ((wide ? c : r) * (wide ? c : r));
   uint vtbase = matrix * c * c;
   bool use_scr = use_sort_scratch(params.flags);
-  uint ss = 4u + 482u * c + 1024u;
-  uint fbase = matrix * ss + 4u;
+  uint ss = 4u + 2u * c + max(480u * c, 10u * c * c + 8u * c) + 1024u;
+  uint fbase = (matrix - params.aux_size) * ss + 4u;
   uint pbase = fbase + c;
   uint sbase = fbase + 2u * c;
 

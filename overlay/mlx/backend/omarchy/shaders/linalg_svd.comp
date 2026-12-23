@@ -9,8 +9,7 @@
 // has converged and the 60-sweep cap pins status 3).
 //
 // Path B (operations 10..23) is the multi-workgroup Householder
-// bidiagonalization + shifted-bidiagonal-QR sweep verified in the WB #299
-// numpy prototype (scratch/wb299-proto/proto.py). The host canonicalizes
+// bidiagonalization + shifted-bidiagonal-QR sweep. The host canonicalizes
 // wide inputs by transposing, so path B always sees R >= C. Per column t:
 // dlarfg left/right reflectors (zero tail = identity, LAPACK convention)
 // with the reflector vectors stored in place (v in column t, w in row t,
@@ -18,14 +17,13 @@
 // over column/row workgroups. d/e land in a u32 scratch so no shared
 // array caps C: every dimension beyond the legacy norms[1024] limit is
 // legal. The sweep is one workgroup per matrix running the scalar bulge
-// chase on scratch d/e (Wilkinson shift, negligible-split deflation,
-// 60-sweep cap -> status 3) while recording every rotation as a
-// (kind, idx, c, s) record in the scratch. The recorded stream then
-// accumulates the factors: U_side = Ql U_tot^T (L records reversed with
-// transposed pairs, then first-reflector-leftmost blocked WY in reverse
-// block order) and V_side = Qr W (R records forward as per-row column
-// mixes, then blocked WY in reverse block order); both verified against
-// the dense-sweep ground truth in the prototype. A final phase writes
+// chase on scratch d/e (slas2 shift, zero shift for singular blocks,
+// norm-relative deflation; the host's sweep budget -> status 3) while
+// recording every rotation as a (kind, idx, c, s) record in the scratch.
+// The recorded stream then accumulates the factors: U_side = Ql L' (Ql by
+// blocked WY in reverse block order, then the L records forward as column
+// mixes) and V_side = Qr R' (Qr by one right-multiply per reflector, since
+// the row reflectors do not nest, then the R records). A final phase writes
 // work columns = U_econ diag(d) 2^se so the existing finalize kernel
 // (sort, sign canonicalization, Gram-Schmidt fill, full completion)
 // runs unchanged.
@@ -36,16 +34,19 @@
 // operation the phase, dims the per-column step t or block start b0, and
 // aux_offset this dispatch's first matrix index.
 //
-// Scratch layout (u32 words, per-matrix stride SS = 4 + 2C + 480C + 1024;
-// the host allocates batch * SS words and clears them):
+// Scratch layout (u32 words, per-matrix stride
+// SS = 4 + 2C + REC + 1024 with REC = max(480C, 10C^2 + 8C); the host
+// computes the same stride in svd_bidiag_scratch_words). The host runs
+// the batch in slices so one slice's scratch fits maxStorageBufferRange;
+// aux_size carries the slice's first matrix, which owns scratch slot 0:
 //   word 0        status (linalg_check_status)
 //   word 1        recorded rotation count
 //   word 2        prescale exponent se (int, bit-cast)
 //   word 3        reserved
 //   [4, 4+C)      d (bit-cast float, the bidiagonal diagonal)
 //   [4+C, 4+2C)   e (bit-cast float, the superdiagonal)
-//   [4+2C, +480C) rotation records, 4 words each (kind 0=L 1=R, idx,
-//                 bit-cast c, bit-cast s); 60 sweeps x <2C records fits
+//   [4+2C, +REC)  rotation records, 4 words each (kind 0=L 1=R, idx,
+//                 bit-cast c, bit-cast s)
 //   [.., +1024)   blocked WY T (32x32 bit-cast floats, per block)
 #version 460
 
@@ -110,6 +111,18 @@ shared float sh_y[32];
 shared float sh_beta[32];
 shared float sh_t[32][32];
 
+// A reflector whose squared norm is below this is the identity: 2 / ssq
+// would overflow f32 once ssq is denormal (exhausted rank leaves columns
+// of ~1e-20 residue). The prescale keeps the largest entry at 2^-15 or
+// more, so the dropped entries are under 1e-10 of it, far below f32 eps.
+const float kNegligibleSsq = 1e-30;
+// Deflation cutoffs for the bidiagonal QR (op 15): a superdiagonal entry is
+// zero when it is negligible against its neighbours (2 eps) or against the
+// norm of the whole bidiagonal (eps/2, the EISPACK test). The second one is
+// what lets a rank-deficient block of rounding residue deflate.
+const float kDeflateLocal = 4e-7;
+const float kDeflateNorm = 6e-8;
+
 // Kahan-compensated accumulation: returns the per-thread compensated
 // partial; callers reduce the partials through red[] afterwards.
 void kahan_step(inout float sum, inout float comp, float x) {
@@ -160,7 +173,8 @@ void main() {
   // (status 3) if a pathological chase would still overflow it.
   uint rec_words = max(480u * c, 10u * c * c + 8u * c);
   uint ss = 4u + 2u * c + rec_words + 1024u;
-  uint dbase = matrix * ss + 4u;
+  uint sbase = (matrix - params.aux_size) * ss;
+  uint dbase = sbase + 4u;
   uint ebase = dbase + c;
   uint rbase = ebase + c;
   uint tbase = rbase + rec_words;
@@ -198,7 +212,7 @@ void main() {
     int scale_exp = sh_scale_exp;
     if (tid == 0u) {
       // Two's-complement int in a u32 scratch word; op 22 reads it back.
-      scr.values[matrix * ss + 2u] = uint(scale_exp);
+      scr.values[sbase + 2u] = uint(scale_exp);
     }
     if (scale_exp != 0) {
       for (uint idx = tid; idx < r * c; idx += 256u) {
@@ -236,9 +250,9 @@ void main() {
     reduce_add(tid);
     if (tid == 0u) {
       head = work.values[base + t * c + t];
-      bool identity = (red[0] == 0.0) || (r == t + 1u);
+      bool identity = (red[0] <= kNegligibleSsq) || (r == t + 1u);
       if (identity) {
-        // Zero tail: identity reflector. v reads as zero (the column is
+        // Negligible column: identity reflector. v reads as zero (the column is
         // zeroed below, so recomputed beta = 0 skips every consumer) and
         // d[t] keeps the head value.
         sh_flag = 1u;
@@ -288,6 +302,8 @@ void main() {
       return;
     }
     float beta = 2.0 / red[0];
+    // Every lane must have read red[0] before the loop reuses red[].
+    barrier();
     for (uint cc = c0; cc < c1; ++cc) {
       float dpart = 0.0;
       float dcomp = 0.0;
@@ -336,7 +352,7 @@ void main() {
     reduce_add(tid);
     if (tid == 0u) {
       float head = work.values[base + t * c + t + 1u];
-      if (red[0] == 0.0 || c == t + 2u) {
+      if (red[0] <= kNegligibleSsq || c == t + 2u) {
         sh_flag = 1u;
         sh_alpha = head;
       } else {
@@ -384,6 +400,8 @@ void main() {
       return;
     }
     float beta = 2.0 / red[0];
+    // Every lane must have read red[0] before the loop reuses red[].
+    barrier();
     for (uint i = r0; i < r1; ++i) {
       float dpart = 0.0;
       float dcomp = 0.0;
@@ -411,50 +429,50 @@ void main() {
     // Shifted bidiagonal QR sweeps on scratch d/e. Sequential bulge
     // chase (thread 0): the sweep's arithmetic is O(C) per sweep, and
     // every rotation is recorded for the multi-workgroup accumulation
-    // phases. Exact port of the verified prototype (rot_zero, Wilkinson
-    // shift, negligible-split deflation). params.dims = sweeps per
-    // dispatch: the host folds each dispatch's recorded stream into the
-    // U/V accumulators (ops 17/23) and re-dispatches, so the record
-    // buffer only ever holds one chunk (8 sweeps x ~3C records fits the
-    // 120C-record region at every C). A 6-sweep window with zero
-    // deflations while en > 0 means the shifted QR has stalled: status 3.
+    // phases. params.dims = sweeps per dispatch: the host re-dispatches,
+    // and each dispatch appends its records to the stream and resumes the
+    // walk from word 3. Budget exhaustion with en > 0 pins status 3.
     if (tid != 0u) {
       return;
     }
-    // Freshness marker for the host's stall forensics (word 2 is
-    // otherwise unused in the op-15 layout).
-    status.values[matrix * ss + 2u] = 0xDEADBEEFu;
     uint sweeps_per = max(params.dims, 1u);
     uint nrec = 0u;
-    uint dry = 0u;
     // en persists across the host's chunked dispatches in scratch word
     // 3 (stored as en + 1; 0 = unset). Deflation progress must survive
     // the record-folding round trips or every chunk would restart the
     // walk at C - 1 and never finish.
-    uint saved_en = scr.values[matrix * ss + 3u];
+    uint saved_en = scr.values[sbase + 3u];
     int en = (saved_en == 0u) ? int(c) - 1 : int(saved_en) - 1;
     // Records accumulate across the host's chunked dispatches: word 1
     // holds the running total and each chunk appends after it. The fold
     // passes (ops 17/23) replay the WHOLE stream once, so per-chunk
     // overwriting would break the cross-chunk order U^T needs.
-    uint rec_base = scr.values[matrix * ss + 1u];
+    uint rec_base = scr.values[sbase + 1u];
+    float bnorm = 0.0;
+    for (uint i = 0u; i < c; ++i) {
+      bnorm = max(
+          bnorm,
+          abs(uintBitsToFloat(scr.values[dbase + i])) +
+              abs(uintBitsToFloat(scr.values[ebase + i])));
+    }
+    float enegl = kDeflateNorm * bnorm;
     for (uint swept = 0u; swept < sweeps_per && en > 0; ++swept) {
-      bool deflated = false;
-      if (rec_base + nrec + 12u * c + 8u > rec_words) {
-        // A worst-case sweep (~3 records per step) cannot fit in the
-        // record region: fail loudly instead of silently corrupting the
+      if ((rec_base + nrec) * 4u + 12u * c + 8u > rec_words) {
+        // rec_base and nrec count records (4 words each); rec_words is in
+        // words. One sweep appends at most 2C records = 8C words, so this
+        // reserve keeps the whole sweep and the 4 forensic words inside
+        // the region: fail loudly instead of silently corrupting the
         // blocked-WY T area that follows it.
-        status.values[matrix * ss] = 3u;
+        scr.values[sbase] = 3u;
         break;
       }
       {
       float den = uintBitsToFloat(scr.values[ebase + en - 1]);
       float d1 = uintBitsToFloat(scr.values[dbase + en - 1]);
       float d2 = uintBitsToFloat(scr.values[dbase + en]);
-      if (abs(den) <= 4e-7 * (abs(d1) + abs(d2))) {
+      if (abs(den) <= max(enegl, kDeflateLocal * (abs(d1) + abs(d2)))) {
         scr.values[ebase + en - 1] = floatBitsToUint(0.0);
         en--;
-        deflated = true;
         continue;
       }
       int ll = en - 1;
@@ -462,7 +480,7 @@ void main() {
         float de = uintBitsToFloat(scr.values[ebase + ll - 1]);
         float dl = uintBitsToFloat(scr.values[dbase + ll - 1]);
         float dl1 = uintBitsToFloat(scr.values[dbase + ll]);
-        if (abs(de) > 4e-7 * (abs(dl) + abs(dl1))) {
+        if (abs(de) > max(enegl, kDeflateLocal * (abs(dl) + abs(dl1)))) {
           ll--;
         } else {
           break;
@@ -471,43 +489,55 @@ void main() {
       if (ll > 0) {
         scr.values[ebase + ll - 1] = floatBitsToUint(0.0);
       }
-      // Wilkinson shift: eigenvalue of the trailing 2x2 of B^T B closest
-      // to d[en]^2.
+      // Shift: the smaller singular value of the trailing 2x2, computed
+      // without squaring (LAPACK slas2). Forming it from B^T B loses half
+      // the digits, which stalls clustered spectra in f32.
       {
-        float a = 0.0;
-        float dd = uintBitsToFloat(scr.values[dbase + en - 1]);
-        a = dd * dd;
-        if (en - 2 >= ll) {
-          float ee = uintBitsToFloat(scr.values[ebase + en - 2]);
-          a += ee * ee;
-        }
-        float dee = uintBitsToFloat(scr.values[ebase + en - 1]);
-        float b = dd * dee;
-        float c2 = dee * dee +
-            uintBitsToFloat(scr.values[dbase + en]) *
-                uintBitsToFloat(scr.values[dbase + en]);
-        float tr = a + c2;
-        float disc = max(tr * tr - 4.0 * (a * c2 - b * b), 0.0);
-        float root = sqrt(disc);
-        float r1 = (tr + root) / 2.0;
-        float r2 = (tr - root) / 2.0;
-        float mu = (abs(r1 - c2) <= abs(r2 - c2)) ? r1 : r2;
-        if (dry >= 4u) {
-          // Exceptional shift (EISPACK convention): when d[en-1] ~= d[en]
-          // the Wilkinson eigenvalue is invariant under the QR step and
-          // the bulge stops moving (observed: e frozen just above the
-          // deflation tolerance, e.g. 3e-6 vs 1.7e-6 at 1030x1030).
-          // Perturbing the shift by 0.75*|e|*(|d1|+|d2|) breaks the
-          // degeneracy and restarts quadratic convergence.
-          float d2x = uintBitsToFloat(scr.values[dbase + en]);
-          mu = d2x * d2x +
-              0.75 * abs(dee) * (abs(dd) + abs(d2x));
-        }
-        // First right rotation from the shifted leading pair.
         float dll = uintBitsToFloat(scr.values[dbase + ll]);
         float ell = uintBitsToFloat(scr.values[ebase + ll]);
-        float y = dll * dll - mu;
-        float z = dll * ell;
+        float ga = abs(den);
+        float fhmn = min(abs(d1), abs(d2));
+        float fhmx = max(abs(d1), abs(d2));
+        float shift = 0.0;
+        if (fhmn > 0.0) {
+          if (ga < fhmx) {
+            float as = 1.0 + fhmn / fhmx;
+            float at = (fhmx - fhmn) / fhmx;
+            float au = (ga / fhmx) * (ga / fhmx);
+            shift = fhmn * (2.0 / (sqrt(as * as + au) + sqrt(at * at + au)));
+          } else {
+            float au = fhmx / ga;
+            float as = 1.0 + fhmn / fhmx;
+            float at = (fhmx - fhmn) / fhmx;
+            shift = 2.0 * (fhmn * (1.0 /
+                (sqrt(1.0 + (as * au) * (as * au)) +
+                 sqrt(1.0 + (at * au) * (at * au))))) * au;
+          }
+        }
+        // A block that is singular to working precision takes a zero shift:
+        // that sweep deflates its zero singular value directly, where a
+        // nonzero shift would stall on the zero diagonal (LAPACK sbdsqr).
+        float mu = abs(dll);
+        float smin = mu;
+        for (int i = ll; i < en; ++i) {
+          float ae = abs(uintBitsToFloat(scr.values[ebase + i]));
+          mu = (mu > 0.0)
+              ? abs(uintBitsToFloat(scr.values[dbase + i + 1])) *
+                  (mu / (mu + ae))
+              : 0.0;
+          smin = min(smin, mu);
+        }
+        if (smin <= enegl) {
+          shift = 0.0;
+        }
+        // First right rotation from the shifted leading pair:
+        // (dll^2 - shift^2) / dll, factored to avoid cancellation.
+        float y = dll;
+        float z = ell;
+        if (shift > 0.0) {
+          y = (abs(dll) - shift) *
+              (((dll >= 0.0) ? 1.0 : -1.0) + shift / dll);
+        }
         float rr = sqrt(y * y + z * z);
         float cc = 1.0;
         float sst = 0.0;
@@ -581,33 +611,12 @@ void main() {
           }
         }
       }
-      float den2 = uintBitsToFloat(scr.values[ebase + en - 1]);
-      float dd1 = uintBitsToFloat(scr.values[dbase + en - 1]);
-      float dd2 = uintBitsToFloat(scr.values[dbase + en]);
-      if (abs(den2) <= 4e-7 * (abs(dd1) + abs(dd2))) {
-        scr.values[ebase + en - 1] = floatBitsToUint(0.0);
-        en--;
-        deflated = true;
-      }
-      // Stall detector: the observed pace is a deflation every 1-3
-      // sweeps; six consecutive chases with none means the f32 shift
-      // has stopped making progress.
-      dry = deflated ? 0u : (dry + 1u);
-      if (en > 0 && dry >= 6u) {
-        // Stall forensics: park (en, e[en-1], d[en-1], d[en]) in the
-        // record region's tail (the overflow guard keeps at least
-        // 12c+8 words free past the written stream, so the last 4
-        // words are always scratch-safe) for the host check to report.
-        uint dmp = rbase + rec_words - 4u;
-        scr.values[dmp] = uint(en);
-        scr.values[dmp + 1u] = scr.values[ebase + en - 1u];
-        scr.values[dmp + 2u] = scr.values[dbase + en - 1u];
-        scr.values[dmp + 3u] = scr.values[dbase + en];
-        break;
-      }
       }
     }
     if (en > 0 && (params.flags & 4u) != 0u) {
+      // Stall forensics for the host's error text: (en, e[en-1],
+      // d[en-1], d[en]) in the record region's last 4 words, which the
+      // overflow guard keeps free of records.
       uint dmp2 = rbase + rec_words - 4u;
       scr.values[dmp2] = uint(en);
       scr.values[dmp2 + 1u] = scr.values[ebase + en - 1u];
@@ -616,14 +625,14 @@ void main() {
       // Host budget exhausted (flag bit 2 = final sweep chunk) and the
       // chase is still deflating: signal the sweep-limit failure. Mid
       // -budget chunks leave the status clear; en rides in scratch
-      // word matrix*ss + 3 so the next dispatch resumes the chase.
+      // word sbase + 3 so the next dispatch resumes the chase.
       // Same scratch buffer: the status word sits at the per-matrix
       // stride so batched matrices do not clobber matrix 0's record
-      // count (word matrix*ss + 1).
-      status.values[matrix * ss] = 3u;
+      // count (word sbase + 1).
+      scr.values[sbase] = 3u;
     }
-    scr.values[matrix * ss + 1u] = rec_base + nrec;
-    scr.values[matrix * ss + 3u] = uint(en + 1);
+    scr.values[sbase + 1u] = rec_base + nrec;
+    scr.values[sbase + 3u] = uint(en + 1);
     return;
   }
 
@@ -656,7 +665,7 @@ void main() {
     }
     uint abase = matrix * r * r;
     if (tid == 0u) {
-      sh_count = scr.values[matrix * ss + 1u];
+      sh_count = scr.values[sbase + 1u];
     }
     barrier();
     for (uint rec = 0u; rec < sh_count; ++rec) {
@@ -813,7 +822,7 @@ void main() {
   if (op == 22u) {
     // Economy write-back: work[:, j] = U_side[:, j] * d_j * 2^se so the
     // finalize's column norms are the true singular values.
-    int se = int(scr.values[matrix * ss + 2u]);
+    int se = int(scr.values[sbase + 2u]);
     uint rb = gl_WorkGroupID.y;
     uint r0 = rb * 64u;
     uint r1 = min(r0 + 64u, r);
@@ -855,7 +864,7 @@ void main() {
       barrier();
     }
     if (tid == 0u) {
-      sh_count = scr.values[matrix * ss + 1u];
+      sh_count = scr.values[sbase + 1u];
     }
     barrier();
     for (uint rec = 0u; rec < sh_count; ++rec) {
@@ -908,6 +917,8 @@ void main() {
       return;
     }
     float beta = 2.0 / red[0];
+    // Every lane must have read red[0] before the loop reuses red[].
+    barrier();
     for (uint i = r0; i < r1; ++i) {
       float dpart = 0.0;
       float dcomp = 0.0;
@@ -940,7 +951,7 @@ void main() {
     if (tid != 0u) {
       return;
     }
-    int se = int(scr.values[matrix * ss + 2u]);
+    int se = int(scr.values[sbase + 2u]);
     for (uint j = 0u; j < c; ++j) {
       scr.values[ebase + j] = floatBitsToUint(0.0);
     }

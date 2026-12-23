@@ -151,12 +151,16 @@ void panel_phase(uint tid, uint matrix, uint m, uint n, uint k, uint b0) {
       barrier();
     }
 
-    // Kahan-compensated norm: the m-length dot is the panel's longest
-    // reduction and f32 cancellation there poisons v^T v and beta.
+    // Kahan-compensated norm of the TAIL (rows below the pivot): the
+    // m-length dot is the panel's longest reduction and f32 cancellation
+    // there poisons v^T v and beta. The pivot stays out of the sum: taking
+    // the tail as ||x||^2 - x0^2 rounds a small nonzero tail to zero, which
+    // chose the identity reflector here while build_t still built a real
+    // one from the tail left in the column (Q and R then disagreed).
     float part = 0.0;
     float part_c = 0.0;
     for (uint i = col + tid; i < m; i += uint(LINALG_WG)) {
-      float x = work.values[base + i * n + col];
+      float x = (i == col) ? 0.0 : work.values[base + i * n + col];
       float y = x * x - part_c;
       float t = part + y;
       part_c = (t - part) - y;
@@ -172,11 +176,11 @@ void panel_phase(uint tid, uint matrix, uint m, uint n, uint k, uint b0) {
     }
     if (tid == 0u) {
       float x0 = work.values[base + col * n + col];
-      float nx = sqrt(red[0]);
       // dlarfg: a zero TAIL (norm below the pivot) means an identity
       // reflector and R diagonal x0, matching LAPACK geqrf and the CPU
       // path. The legacy kernel flipped the sign there instead.
-      float tail2 = max(red[0] - x0 * x0, 0.0);
+      float tail2 = red[0];
+      float nx = sqrt(x0 * x0 + tail2);
       float a;
       float v0;
       if (tail2 == 0.0) {
