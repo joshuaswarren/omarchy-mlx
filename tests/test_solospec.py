@@ -16,6 +16,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 try:
@@ -48,6 +49,10 @@ class _Tok:
 
     def convert_ids_to_tokens(self, i):
         return "<|fim_pad|>" if i == MASK_ID else f"<t{i}>"
+
+
+class _NoStop(_Tok):
+    eos_token_id = None
 
 
 def _tiny_model(seed=7):
@@ -221,6 +226,33 @@ def _echo_model():
     table = model.model.embed_tokens.weight
     model.model.embed_tokens.weight = mx.repeat(table[:1], table.shape[0], axis=0)
     return model
+
+
+class _PositionModel:
+    """The base continues token t with t + 1. A drafting row answers with the token that belongs
+    at its own RoPE position, so a draft is right only where it is used at that position."""
+
+    def __init__(self, adapter, start):
+        self.adapter, self.start = adapter, start
+        self.embed_tokens = nn.Embedding(VOCAB, VOCAB)
+        self.embed_tokens.weight = mx.eye(VOCAB)
+        rope = lambda x, offset=0: x + offset + mx.arange(x.shape[-2])[:, None]
+        self.layers = [SimpleNamespace(self_attn=SimpleNamespace(rope=rope))]
+
+    def __call__(self, inputs, cache, input_embeddings=None):
+        h = self.embed_tokens(inputs) if input_embeddings is None else input_embeddings
+        create_attention_mask(h, cache)
+        rows = h.shape[1]
+        blank = mx.zeros((1, 1, rows, 1))
+        position = self.layers[0].self_attn.rope(blank, offset=cache[0].offset)[0, 0, :, 0]
+        cache[0].update_and_fetch(blank, blank)
+        verify = rows if self.adapter.draft_from is None else self.adapter.draft_from
+        token = mx.where(mx.arange(rows) < verify, mx.argmax(h[0], axis=-1) + 1, position + self.start)
+        return 9 * mx.eye(VOCAB)[token.astype(mx.int32)][None]
+
+
+def create_attention_mask(h, cache):
+    """The name the fused pass replaces in a trunk's module; `_PositionModel` lives in this one."""
 
 
 def _keeping(make, made):
@@ -441,8 +473,90 @@ class FuseSpecTest(unittest.TestCase):
             model(mx.array(prefix.tolist() + committed)[None], ref)
             for c, r in zip(made[0], ref):
                 self.assertEqual(c.offset, r.offset)
-                for a, b in zip(c.state, r.state):
+                # mlx-lm 0.32 returns the whole buffer; slots past `offset` are unused.
+                for a, b in zip(c.state[:2], r.state[:2]):
+                    a, b = a[..., : c.offset, :], b[..., : c.offset, :]
                     self.assertTrue(bool(mx.allclose(a, b, atol=1e-5)), build.__name__)
+
+    def test_carried_drafts_land_on_their_own_positions(self):
+        adapter = SimpleNamespace(enabled=False, draft_from=None, mask_token="<|fim_pad|>")
+        start, prompt = 2, 4
+        prefix = mx.arange(start, start + prompt)
+        for width in (2, 3, WIDTH):
+            for policy in (None, 1, 2, 3, width, lambda confidence: 99):
+                model = _PositionModel(adapter, start)
+                got = decode(model, _Tok(), prefix, adapter, width=width, max_new_tokens=40, fused=True, prefix_policy=policy)
+                self.assertEqual(got.tokens, list(range(start + prompt, start + prompt + 40)))
+                for r in got.rounds:
+                    want = list(range(r.proposal[0], r.proposal[0] + len(r.proposal)))
+                    self.assertEqual((r.proposal, r.accepted), (want, len(want) - 1), (width, r.prefix))
+                self.assertGreater(max(len(r.proposal) for r in got.rounds), 1)
+
+    def test_masked_rows_change_no_bit(self):
+        """0 ULP: with equal shapes, rows the Eq. 25 mask hides change no bit of the rows that
+        cannot see them, however large they are."""
+        model = _tiny_model()
+        adapter = SoloSpecAdapter.load(_adapter_dir()).attach(model)
+        trunk, embed = model.model, model.model.embed_tokens
+        prefix = mx.array([[3, 9, 17, 44, 2]], dtype=mx.int32)
+        mx.random.seed(5)
+        for n, block in ((1, 1), (1, WIDTH), (5, 1), (5, 6), (WIDTH, WIDTH)):
+            tokens = list(range(11, 11 + n))
+            queries = mx.random.normal((block, HIDDEN))
+
+            def fused(k_hat, tokens, queries):
+                cache = make_prompt_cache(model)
+                trunk(prefix, cache)
+                rows = mx.concatenate([embed(mx.array(tokens)), queries], axis=0)[None]
+                mask = solospec.fused_mask(prefix.shape[1], n, block, k_hat)
+                with solospec._fused_pass(trunk, adapter, mask, n, k_hat):
+                    return model(mx.zeros((1, 1), dtype=mx.int32), cache, input_embeddings=rows)[0]
+
+            for k_hat in range(1, n + 1):
+                got = fused(k_hat, tokens, queries)
+                for scale in (0.0, -1.0, 1e6):
+                    other = fused(k_hat, tokens, queries * scale)
+                    self.assertTrue(bool(mx.array_equal(other[:n], got[:n])), (n, block, k_hat, scale))
+                late = tokens[:k_hat] + [t + 20 for t in tokens[k_hat:]]
+                self.assertTrue(bool(mx.array_equal(fused(k_hat, late, queries)[n:], got[n:])), (n, block, k_hat))
+
+    def test_parity_at_the_edges_of_width_length_and_kv_buffer(self):
+        """One-token prompts and blocks, a one-token budget, and passes that cross the 256-slot
+        step at which KVCache grows its buffer."""
+        model = _tiny_model()
+        adapter = SoloSpecAdapter.load(_adapter_dir()).attach(model)
+        for length in (1, 247, 255, 256, 257):
+            prefix = (mx.arange(length) * 7 + 3) % MASK_ID
+            adapter.detach()
+            want, _ = _unsteered(model, prefix, 12, stops=())
+            adapter.attach(model)
+            for width in (1, 2, 32):
+                for budget in (1, 12):
+                    got = decode(model, _NoStop(), prefix, adapter, width=width, max_new_tokens=budget, fused=True)
+                    self.assertEqual(got.tokens, want[:budget], (length, width, budget))
+
+    def test_drafter_that_overflows_cannot_change_a_token(self):
+        """A masked weight is 0 and 0 * NaN is NaN, so non-finite drafting rows reach the
+        verification rows of their pass. The decode drops that pass and stays lossless."""
+        model = _tiny_model()
+        prefix = mx.array([3, 9, 17, 44], dtype=mx.int32)
+        want, _ = _unsteered(model, prefix, 20)
+        want_sampled, _ = _unsteered(model, prefix, 20, sampler=_sampled(41))
+        # Layer 0 spoils the first pass. The last layer spoils only the draft it hands to round 2.
+        for layers in ([0], [NLAYERS - 1]):
+            for gain in (1e38, float("inf"), float("nan")):
+                adapter = SoloSpecAdapter.load(_adapter_dir(layers=layers, gain=gain)).attach(model)
+                got = decode(model, _Tok(), prefix, adapter, width=WIDTH, max_new_tokens=20, prefix_policy=1)
+                self.assertEqual((got.schedule, got.tokens), ("sequential", want), (layers, gain))
+                got = decode(
+                    model, _Tok(), prefix, adapter, width=WIDTH, max_new_tokens=20, prefix_policy=1,
+                    sampler=_sampled(41),
+                )
+                self.assertEqual(got.tokens, want_sampled, (layers, gain))
+                with self.assertRaises(RuntimeError):
+                    decode(model, _Tok(), prefix, adapter, width=WIDTH, max_new_tokens=20, prefix_policy=1, fused=True)
+                self.assertIsNone(adapter.draft_from)
+                adapter.detach()
 
     def test_trunk_that_ignores_the_steering_falls_back(self):
         """A trunk that builds its mask elsewhere would let verification rows see the block. The

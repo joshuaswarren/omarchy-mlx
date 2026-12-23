@@ -425,7 +425,9 @@ def decode(
 
     `fused=None` runs the single-pass fused schedule where the trunk allows it and the sequential
     two-pass schedule elsewhere (hybrid GatedDeltaNet trunks, or a trunk whose first fused pass did
-    not take the mask and positions it was given). `fused=False` forces the sequential schedule;
+    not take the mask and positions it was given). A drafter that overflows turns the verification
+    rows of its pass into NaN; that pass is dropped and the rest of the decode is sequential, and
+    `Result.schedule` says "sequential". `fused=False` forces the sequential schedule;
     `fused=True` raises instead of falling back. `Result.schedule` names the one used.
 
     Fused schedule, per round: verification rows for the proposal (first token authoritative) and
@@ -576,6 +578,16 @@ def decode(
                 if fused or rounds:
                     raise RuntimeError(f"the fused schedule cannot run on this model: {why}")
                 _restore(cache, snap)
+                state["schedule"] = "sequential"
+                return sequential(proposal[0])
+            if mx.isnan(out[:n]).any().item():
+                # The mask gives a drafting row the weight 0, and 0 * Inf or 0 * NaN is NaN: a
+                # draft that overflows in this pass reaches the verification rows. A separate
+                # drafting pass cannot do that, so drop every row and go on with two passes.
+                if fused:
+                    raise RuntimeError("the fused schedule cannot run on this model: its verification rows are NaN")
+                for c in cache:
+                    c.trim(n + width)
                 state["schedule"] = "sequential"
                 return sequential(proposal[0])
             accepted, nxt = verify(proposal, out[:n])
