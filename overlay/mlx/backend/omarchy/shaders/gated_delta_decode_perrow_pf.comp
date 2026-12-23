@@ -882,6 +882,7 @@ void main() {
   barrier();
 
 #if defined(GDN_PF_WIDE) && !defined(GDN_COMPOSED_ORDER)
+#ifndef GDN_NO_STATE_TILE  // the tile takes 255 registers and spills on G13; the walks below do not
   if (dk == 128u) {
     // Register-tile route (DEC-30): the row's state words load ONCE into registers and
     // serve both walks; the old update walk re-loaded from global what the kv walk had
@@ -1383,6 +1384,7 @@ void main() {
 #endif /* GDN_NORM_FUSED */
     return;
   }
+#endif /* GDN_NO_STATE_TILE */
   float kv_acc = gdn_kv_walk_wide(params.shape[1] + row_base, dk);
 #elif !defined(GDN_COMPOSED_ORDER)
   float kv_acc = gdn_kv_walk(params.shape[1] + row_base, dk);

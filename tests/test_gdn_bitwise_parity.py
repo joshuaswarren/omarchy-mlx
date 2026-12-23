@@ -99,6 +99,7 @@ DECODE_KERNELS = [
     "GatedDeltaDecodeConvBF16PfGqa",
     "GatedDeltaDecodeConvNormBF16PfGqa",
     "GatedDeltaDecodeConvNormBF16PfGqaBurst",
+    "GatedDeltaDecodeConvNormBF16PfGqaBurstWide",
     "GatedDeltaDecodeConvNormSplit4BF16Sg32Fast",
 ]
 
