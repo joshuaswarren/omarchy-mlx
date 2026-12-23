@@ -356,7 +356,11 @@ void main() {
   }
 #ifdef CMB_CONVRES
   if (lane_r == 0u) {
-    float gs_factor = 1.0;
+    // `precise` keeps gs / 2688 one factor, here and in the other builds.
+    // Without it a compiler may regroup v * (gs / 2688) in one build and not
+    // in another: on lavapipe the expert rows of this build and of the
+    // composed gather rounded apart for about one random input in twenty.
+    precise float gs_factor = 1.0;
     if ((params.flags & 4u) != 0u) {
       uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u);
       gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;
@@ -380,7 +384,7 @@ void main() {
   if (lane_r != 0u) {
     return;
   }
-  float gs_factor = 1.0;
+  precise float gs_factor = 1.0;
   if ((params.flags & 4u) != 0u) {
     uint gs_idx = params.aux_size + ((params.flags & 2u) != 0u ? rhs : 0u);
     gs_factor = uintBitsToFloat(out_global_scale.values[gs_idx]) / 2688.0;

@@ -3342,6 +3342,16 @@ enum class ComputeKernel : uint16_t {
   // taps only, bit-identical. Appended before Count so earlier ComputeKernel
   // ids stay stable.
   GatedDeltaDecodeConvNormBF16PfGqaBurst,
+  // The burst build with thirty-two state words in flight per round trip in
+  // both walks (-DGDN_PF_WIDE -DGDN_NO_STATE_TILE), bit-identical. Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  GatedDeltaDecodeConvNormBF16PfGqaBurstWide,
+  // GatedDeltaPrefillBF16 with any number of (k, v, beta) steps per query
+  // token (Gated DeltaProduct) and a rectangular state, at Dk = 128 and 64
+  // (shaders/gated_delta_prefill.comp -DPRODUCT). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  GatedDeltaProductBF16,
+  GatedDeltaProductK64BF16,
   // QMM_NIB_OR twins of the fast SwiGLU tiles and the R2S32 vocabulary head
   // (qmm_nib_or_twin): one or per half-word instead of one integer add per
   // nibble. Same geometry and float operations, bit-identical. Append-only.

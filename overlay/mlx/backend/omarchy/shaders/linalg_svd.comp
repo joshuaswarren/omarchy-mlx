@@ -1,18 +1,53 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Wave 7, SVD phase 1: one-sided Jacobi sweeps over the C columns of the
-// R x C work copy (LAPACK gesdd semantics, phase one of two). Every
-// column pair rotates until all pairs are numerically orthogonal; a sweep
-// with no rotation has converged, and the 60-sweep cap pins status 3 for
-// the host, which raises a named error instead of returning factors that
-// never were a decomposition. operation 0 also accumulates V into the
-// first C x C dense cells of the u_out buffer; operation 1 (values only)
-// extracts and sorts the singular values directly.
+// Wave 7, SVD phase 1, upgraded to a dual-path kernel (WB #299).
+//
+// Path A (operations 0/1) is the original single-workgroup one-sided
+// Jacobi sweep over the C columns of the R x C work copy, kept verbatim
+// for small C (the host routes C <= 64 here; a sweep with no rotation
+// has converged and the 60-sweep cap pins status 3).
+//
+// Path B (operations 10..23) is the multi-workgroup Householder
+// bidiagonalization + shifted-bidiagonal-QR sweep. The host canonicalizes
+// wide inputs by transposing, so path B always sees R >= C. Per column t:
+// dlarfg left/right reflectors (zero tail = identity, LAPACK convention)
+// with the reflector vectors stored in place (v in column t, w in row t,
+// exactly the geqrf layout), applies to the trailing submatrix spread
+// over column/row workgroups. d/e land in a u32 scratch so no shared
+// array caps C: every dimension beyond the legacy norms[1024] limit is
+// legal. The sweep is one workgroup per matrix running the scalar bulge
+// chase on scratch d/e (slas2 shift, zero shift for singular blocks,
+// norm-relative deflation; the host's sweep budget -> status 3) while
+// recording every rotation as a (kind, idx, c, s) record in the scratch.
+// The recorded stream then accumulates the factors: U_side = Ql L' (Ql by
+// blocked WY in reverse block order, then the L records forward as column
+// mixes) and V_side = Qr R' (Qr by one right-multiply per reflector, since
+// the row reflectors do not nest, then the R records). A final phase writes
+// work columns = U_econ diag(d) 2^se so the existing finalize kernel
+// (sort, sign canonicalization, Gram-Schmidt fill, full completion)
+// runs unchanged.
 //
 // Push-constant routing: matrix_m is R (kernel rows: M tall, N wide),
 // matrix_n is C (kernel columns, min(M, N)), output_size the batch matrix
-// count, and flags bit 0 the wide convention (the work copy holds A^T).
+// count, flags bit 0 the wide convention (the work copy holds A^T),
+// operation the phase, dims the per-column step t or block start b0, and
+// aux_offset this dispatch's first matrix index.
+//
+// Scratch layout (u32 words, per-matrix stride
+// SS = 4 + 2C + REC + 1024 with REC = max(480C, 10C^2 + 8C); the host
+// computes the same stride in svd_bidiag_scratch_words). The host runs
+// the batch in slices so one slice's scratch fits maxStorageBufferRange;
+// aux_size carries the slice's first matrix, which owns scratch slot 0:
+//   word 0        status (linalg_check_status)
+//   word 1        recorded rotation count
+//   word 2        prescale exponent se (int, bit-cast)
+//   word 3        reserved
+//   [4, 4+C)      d (bit-cast float, the bidiagonal diagonal)
+//   [4+C, 4+2C)   e (bit-cast float, the superdiagonal)
+//   [4+2C, +REC)  rotation records, 4 words each (kind 0=L 1=R, idx,
+//                 bit-cast c, bit-cast s)
+//   [.., +1024)   blocked WY T (32x32 bit-cast floats, per block)
 #version 460
 
 layout(local_size_x = 256) in;
@@ -23,12 +58,15 @@ layout(set = 0, binding = 0, std430) coherent buffer Work {
 layout(set = 0, binding = 1, std430) coherent buffer UOut {
   float values[];
 } u_out;
-layout(set = 0, binding = 2, std430) writeonly buffer SOut {
+layout(set = 0, binding = 2, std430) coherent buffer AuxOut {
   float values[];
-} s_out;
+} aux_out;
 layout(set = 0, binding = 3, std430) buffer Status {
   uint values[];
 } status;
+layout(set = 0, binding = 4, std430) coherent buffer Stream {
+  uint values[];
+} scr;
 
 layout(push_constant) uniform Params {
   uint count;
@@ -65,24 +103,906 @@ shared uint converged;
 shared int sh_scale_exp;
 shared float norms[1024];
 shared uint perm[1024];
+shared uint sh_flag;
+shared float sh_alpha;
+shared uint sh_count;
+shared float sh_z[32];
+shared float sh_y[32];
+shared float sh_beta[32];
+shared float sh_t[32][32];
+
+// A reflector whose squared norm is below this is the identity: 2 / ssq
+// would overflow f32 once ssq is denormal (exhausted rank leaves columns
+// of ~1e-20 residue). The prescale keeps the largest entry at 2^-15 or
+// more, so the dropped entries are under 1e-10 of it, far below f32 eps.
+const float kNegligibleSsq = 1e-30;
+// Deflation cutoffs for the bidiagonal QR (op 15): a superdiagonal entry is
+// zero when it is negligible against its neighbours (2 eps) or against the
+// norm of the whole bidiagonal (eps/2, the EISPACK test). The second one is
+// what lets a rank-deficient block of rounding residue deflate.
+const float kDeflateLocal = 4e-7;
+const float kDeflateNorm = 6e-8;
+
+// Kahan-compensated accumulation: returns the per-thread compensated
+// partial; callers reduce the partials through red[] afterwards.
+void kahan_step(inout float sum, inout float comp, float x) {
+  float y = x - comp;
+  float t = sum + y;
+  comp = (t - sum) - y;
+  sum = t;
+}
+
+void reduce_max2(uint tid) {
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      red[tid] = max(red[tid], red[tid + stride]);
+      red2[tid] = max(red2[tid], red2[tid + stride]);
+    }
+    barrier();
+  }
+}
+
+// Full workgroup sum of red[], leaving the total in red[0].
+void reduce_add(uint tid) {
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      red[tid] += red[tid + stride];
+    }
+    barrier();
+  }
+}
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint r = params.matrix_m;
   uint c = params.matrix_n;
   // The host chunks the batch so no dispatch exceeds 65535 workgroups;
-  // aux_offset carries this dispatch's first matrix index (the field is
-  // unused by every linalg shader).
+  // aux_offset carries this dispatch's first matrix index.
   uint matrix = params.aux_offset + gl_WorkGroupID.x;
   uint base = matrix * r * c;
-  // V' accumulates in u_out, the caller's U factor buffer, so it takes
-  // that buffer's per-matrix stride: U is M x M with M = C for a
-  // transposed (wide) input and M = R otherwise. At a C x C stride a
-  // tall batch put matrix i's accumulator inside matrix 0's U region,
-  // and the finalize pass overwrote it before matrix i read it.
+  uint op = params.operation;
+
+  // ------------------------------------------------------------- path B
+  // Scratch geometry (per matrix, u32 words).
+  // Record region: the recorded rotation stream accumulates across the
+  // host's chunked sweep dispatches so op 17 can replay the WHOLE stream
+  // reversed (per-chunk replay would apply chunk 1's records before
+  // chunk 2's, breaking the global order U^T needs). A converged chase
+  // writes roughly 2c^2 records (~1.8c^2 measured on random inputs), so
+  // large sizes grow the region past the 480c floor; op 15 fails loudly
+  // (status 3) if a pathological chase would still overflow it.
+  uint rec_words = max(480u * c, 10u * c * c + 8u * c);
+  uint ss = 4u + 2u * c + rec_words + 1024u;
+  uint sbase = (matrix - params.aux_size) * ss;
+  uint dbase = sbase + 4u;
+  uint ebase = dbase + c;
+  uint rbase = ebase + c;
+  uint tbase = rbase + rec_words;
+
+  if (op == 10u) {
+    // Prescale: exact power-of-two scaling of the whole work copy; se
+    // persists in scratch word 2 for the economy write-back (op 22).
+    float local_max = 0.0;
+    float local_nonfinite = 0.0;
+    for (uint idx = tid; idx < r * c; idx += 256u) {
+      float x = work.values[base + idx];
+      if (isnan(x) || isinf(x)) {
+        local_nonfinite = 1.0;
+      } else {
+        local_max = max(local_max, abs(x));
+      }
+    }
+    red[tid] = local_max;
+    red2[tid] = local_nonfinite;
+    barrier();
+    reduce_max2(tid);
+    if (tid == 0u) {
+      int se = 0;
+      if (red2[0] == 0.0 && red[0] > 0.0) {
+        frexp(red[0], se);
+        if (se >= -15 && se <= 16) {
+          se = 0;
+        } else {
+          se = clamp(se, -120, 120);
+        }
+      }
+      sh_scale_exp = se;
+    }
+    barrier();
+    int scale_exp = sh_scale_exp;
+    if (tid == 0u) {
+      // Two's-complement int in a u32 scratch word; op 22 reads it back.
+      scr.values[sbase + 2u] = uint(scale_exp);
+    }
+    if (scale_exp != 0) {
+      for (uint idx = tid; idx < r * c; idx += 256u) {
+        work.values[base + idx] = ldexp(work.values[base + idx], -scale_exp);
+      }
+    }
+    return;
+  }
+
+  if (op == 11u) {
+    // dlarfg left reflector for column t (dims = t): v stays in the work
+    // column (v0 at [t, t], original values below), d[t] -> scratch.
+    // alpha = -sign(head) * ||x||_2: the reflector identity needs the
+    // 2-norm; a max-abs "norm" leaves the subdiagonal unfixed.
+    uint t = params.dims;
+    float head = 0.0;
+    float ssq = 0.0;
+    float comp = 0.0;
+    float tail_max = 0.0;
+    for (uint i = t + tid; i < r; i += 256u) {
+      float x = work.values[base + i * c + t];
+      head = (i == t) ? x : head;
+      kahan_step(ssq, comp, x * x);
+      if (i > t) {
+        tail_max = max(tail_max, abs(x));
+      }
+    }
+    red[tid] = tail_max;
+    red2[tid] = ssq;
+    barrier();
+    reduce_max2(tid);
+    // red[0] = tail max; now sum the squares in red[] afresh.
+    red[tid] = ssq;
+    barrier();
+    reduce_add(tid);
+    if (tid == 0u) {
+      head = work.values[base + t * c + t];
+      bool identity = (red[0] <= kNegligibleSsq) || (r == t + 1u);
+      if (identity) {
+        // Negligible column: identity reflector. v reads as zero (the column is
+        // zeroed below, so recomputed beta = 0 skips every consumer) and
+        // d[t] keeps the head value.
+        sh_flag = 1u;
+        sh_alpha = head;
+      } else {
+        float nx = sqrt(red[0]);
+        sh_flag = 0u;
+        sh_alpha = (head >= 0.0) ? -nx : nx;
+      }
+    }
+    barrier();
+    if (sh_flag == 1u) {
+      for (uint i = t + tid; i < r; i += 256u) {
+        work.values[base + i * c + t] = 0.0;
+      }
+    } else if (tid == 0u) {
+      // v0 = head - alpha at the pivot cell; rows below keep the
+      // original column values (the reflector vector, geqrf layout).
+      work.values[base + t * c + t] = head - sh_alpha;
+    }
+    if (tid == 0u) {
+      scr.values[dbase + t] = floatBitsToUint(sh_alpha);
+    }
+    return;
+  }
+
+  if (op == 12u) {
+    // Left apply to trailing columns: W[t:, t+1:] -= beta v (v^T W).
+    // WG.y owns a block of trailing columns.
+    uint t = params.dims;
+    uint cb = gl_WorkGroupID.y;
+    uint c0 = t + 1u + cb * 32u;
+    uint c1 = min(c0 + 32u, c);
+    if (c0 >= c) {
+      return;
+    }
+    float part = 0.0;
+    float comp = 0.0;
+    for (uint i = t + tid; i < r; i += 256u) {
+      float v = work.values[base + i * c + t];
+      kahan_step(part, comp, v * v);
+    }
+    red[tid] = part;
+    barrier();
+    reduce_add(tid);
+    if (red[0] <= 0.0) {
+      return;
+    }
+    float beta = 2.0 / red[0];
+    // Every lane must have read red[0] before the loop reuses red[].
+    barrier();
+    for (uint cc = c0; cc < c1; ++cc) {
+      float dpart = 0.0;
+      float dcomp = 0.0;
+      for (uint i = t + tid; i < r; i += 256u) {
+        kahan_step(
+            dpart,
+            dcomp,
+            work.values[base + i * c + t] * work.values[base + i * c + cc]);
+      }
+      red[tid] = dpart;
+      barrier();
+      reduce_add(tid);
+      float scale = beta * red[0];
+      for (uint i = t + tid; i < r; i += 256u) {
+        work.values[base + i * c + cc] -=
+            scale * work.values[base + i * c + t];
+      }
+      memoryBarrierBuffer();
+      barrier();
+    }
+    return;
+  }
+
+  if (op == 13u) {
+    // dlarfg right reflector for row t (dims = t, host runs t+1 < C):
+    // w stays in the work row (w0 at [t, t+1], original values beyond),
+    // e[t] -> scratch. alpha = -sign(head) * ||w||_2 (2-norm, as op 11).
+    uint t = params.dims;
+    float ssq = 0.0;
+    float comp = 0.0;
+    float tail_max = 0.0;
+    for (uint j = t + 1u + tid; j < c; j += 256u) {
+      float x = work.values[base + t * c + j];
+      kahan_step(ssq, comp, x * x);
+      if (j > t + 1u) {
+        tail_max = max(tail_max, abs(x));
+      }
+    }
+    red[tid] = tail_max;
+    red2[tid] = ssq;
+    barrier();
+    reduce_max2(tid);
+    // red[0] = tail max; now sum the squares in red[] afresh.
+    red[tid] = ssq;
+    barrier();
+    reduce_add(tid);
+    if (tid == 0u) {
+      float head = work.values[base + t * c + t + 1u];
+      if (red[0] <= kNegligibleSsq || c == t + 2u) {
+        sh_flag = 1u;
+        sh_alpha = head;
+      } else {
+        float nx = sqrt(red[0]);
+        sh_flag = 0u;
+        sh_alpha = (head >= 0.0) ? -nx : nx;
+      }
+    }
+    barrier();
+    if (sh_flag == 1u) {
+      for (uint j = t + 1u + tid; j < c; j += 256u) {
+        work.values[base + t * c + j] = 0.0;
+      }
+    } else if (tid == 0u) {
+      work.values[base + t * c + t + 1u] =
+          work.values[base + t * c + t + 1u] - sh_alpha;
+    }
+    if (tid == 0u) {
+      scr.values[ebase + t] = floatBitsToUint(sh_alpha);
+    }
+    return;
+  }
+
+  if (op == 14u) {
+    // Right apply to trailing rows (row t itself is skipped: its
+    // post-reflector value (alpha, 0, ...) is recorded as e[t] in the
+    // scratch): W[t+1:, t+1:] -= beta (W w) w^T. WG.y owns a row block.
+    uint t = params.dims;
+    uint rb = gl_WorkGroupID.y;
+    uint r0 = t + 1u + rb * 64u;
+    uint r1 = min(r0 + 64u, r);
+    if (r0 >= r) {
+      return;
+    }
+    float part = 0.0;
+    float comp = 0.0;
+    for (uint j = t + 1u + tid; j < c; j += 256u) {
+      float w = work.values[base + t * c + j];
+      kahan_step(part, comp, w * w);
+    }
+    red[tid] = part;
+    barrier();
+    reduce_add(tid);
+    if (red[0] <= 0.0) {
+      return;
+    }
+    float beta = 2.0 / red[0];
+    // Every lane must have read red[0] before the loop reuses red[].
+    barrier();
+    for (uint i = r0; i < r1; ++i) {
+      float dpart = 0.0;
+      float dcomp = 0.0;
+      for (uint j = t + 1u + tid; j < c; j += 256u) {
+        kahan_step(
+            dpart,
+            dcomp,
+            work.values[base + i * c + j] * work.values[base + t * c + j]);
+      }
+      red[tid] = dpart;
+      barrier();
+      reduce_add(tid);
+      float scale = beta * red[0];
+      for (uint j = t + 1u + tid; j < c; j += 256u) {
+        work.values[base + i * c + j] -=
+            scale * work.values[base + t * c + j];
+      }
+      memoryBarrierBuffer();
+      barrier();
+    }
+    return;
+  }
+
+  if (op == 15u) {
+    // Shifted bidiagonal QR sweeps on scratch d/e. Sequential bulge
+    // chase (thread 0): the sweep's arithmetic is O(C) per sweep, and
+    // every rotation is recorded for the multi-workgroup accumulation
+    // phases. params.dims = sweeps per dispatch: the host re-dispatches,
+    // and each dispatch appends its records to the stream and resumes the
+    // walk from word 3. Budget exhaustion with en > 0 pins status 3.
+    if (tid != 0u) {
+      return;
+    }
+    uint sweeps_per = max(params.dims, 1u);
+    uint nrec = 0u;
+    // en persists across the host's chunked dispatches in scratch word
+    // 3 (stored as en + 1; 0 = unset). Deflation progress must survive
+    // the record-folding round trips or every chunk would restart the
+    // walk at C - 1 and never finish.
+    uint saved_en = scr.values[sbase + 3u];
+    int en = (saved_en == 0u) ? int(c) - 1 : int(saved_en) - 1;
+    // Records accumulate across the host's chunked dispatches: word 1
+    // holds the running total and each chunk appends after it. The fold
+    // passes (ops 17/23) replay the WHOLE stream once, so per-chunk
+    // overwriting would break the cross-chunk order U^T needs.
+    uint rec_base = scr.values[sbase + 1u];
+    float bnorm = 0.0;
+    for (uint i = 0u; i < c; ++i) {
+      bnorm = max(
+          bnorm,
+          abs(uintBitsToFloat(scr.values[dbase + i])) +
+              abs(uintBitsToFloat(scr.values[ebase + i])));
+    }
+    float enegl = kDeflateNorm * bnorm;
+    for (uint swept = 0u; swept < sweeps_per && en > 0; ++swept) {
+      if ((rec_base + nrec) * 4u + 12u * c + 8u > rec_words) {
+        // rec_base and nrec count records (4 words each); rec_words is in
+        // words. One sweep appends at most 2C records = 8C words, so this
+        // reserve keeps the whole sweep and the 4 forensic words inside
+        // the region: fail loudly instead of silently corrupting the
+        // blocked-WY T area that follows it.
+        scr.values[sbase] = 3u;
+        break;
+      }
+      {
+      float den = uintBitsToFloat(scr.values[ebase + en - 1]);
+      float d1 = uintBitsToFloat(scr.values[dbase + en - 1]);
+      float d2 = uintBitsToFloat(scr.values[dbase + en]);
+      if (abs(den) <= max(enegl, kDeflateLocal * (abs(d1) + abs(d2)))) {
+        scr.values[ebase + en - 1] = floatBitsToUint(0.0);
+        en--;
+        continue;
+      }
+      int ll = en - 1;
+      while (ll > 0) {
+        float de = uintBitsToFloat(scr.values[ebase + ll - 1]);
+        float dl = uintBitsToFloat(scr.values[dbase + ll - 1]);
+        float dl1 = uintBitsToFloat(scr.values[dbase + ll]);
+        if (abs(de) > max(enegl, kDeflateLocal * (abs(dl) + abs(dl1)))) {
+          ll--;
+        } else {
+          break;
+        }
+      }
+      if (ll > 0) {
+        scr.values[ebase + ll - 1] = floatBitsToUint(0.0);
+      }
+      // Shift: the smaller singular value of the trailing 2x2, computed
+      // without squaring (LAPACK slas2). Forming it from B^T B loses half
+      // the digits, which stalls clustered spectra in f32.
+      {
+        float dll = uintBitsToFloat(scr.values[dbase + ll]);
+        float ell = uintBitsToFloat(scr.values[ebase + ll]);
+        float ga = abs(den);
+        float fhmn = min(abs(d1), abs(d2));
+        float fhmx = max(abs(d1), abs(d2));
+        float shift = 0.0;
+        if (fhmn > 0.0) {
+          if (ga < fhmx) {
+            float as = 1.0 + fhmn / fhmx;
+            float at = (fhmx - fhmn) / fhmx;
+            float au = (ga / fhmx) * (ga / fhmx);
+            shift = fhmn * (2.0 / (sqrt(as * as + au) + sqrt(at * at + au)));
+          } else {
+            float au = fhmx / ga;
+            float as = 1.0 + fhmn / fhmx;
+            float at = (fhmx - fhmn) / fhmx;
+            shift = 2.0 * (fhmn * (1.0 /
+                (sqrt(1.0 + (as * au) * (as * au)) +
+                 sqrt(1.0 + (at * au) * (at * au))))) * au;
+          }
+        }
+        // A block that is singular to working precision takes a zero shift:
+        // that sweep deflates its zero singular value directly, where a
+        // nonzero shift would stall on the zero diagonal (LAPACK sbdsqr).
+        float mu = abs(dll);
+        float smin = mu;
+        for (int i = ll; i < en; ++i) {
+          float ae = abs(uintBitsToFloat(scr.values[ebase + i]));
+          mu = (mu > 0.0)
+              ? abs(uintBitsToFloat(scr.values[dbase + i + 1])) *
+                  (mu / (mu + ae))
+              : 0.0;
+          smin = min(smin, mu);
+        }
+        if (smin <= enegl) {
+          shift = 0.0;
+        }
+        // First right rotation from the shifted leading pair:
+        // (dll^2 - shift^2) / dll, factored to avoid cancellation.
+        float y = dll;
+        float z = ell;
+        if (shift > 0.0) {
+          y = (abs(dll) - shift) *
+              (((dll >= 0.0) ? 1.0 : -1.0) + shift / dll);
+        }
+        float rr = sqrt(y * y + z * z);
+        float cc = 1.0;
+        float sst = 0.0;
+        if (rr > 0.0) {
+          cc = y / rr;
+          sst = z / rr;
+        }
+        scr.values[dbase + ll] = floatBitsToUint(cc * dll + sst * ell);
+        scr.values[ebase + ll] = floatBitsToUint(-sst * dll + cc * ell);
+        float f = sst * uintBitsToFloat(scr.values[dbase + ll + 1]);
+        scr.values[dbase + ll + 1] =
+            floatBitsToUint(cc * uintBitsToFloat(scr.values[dbase + ll + 1]));
+        uint rec = rbase + (rec_base + nrec) * 4u;
+        scr.values[rec] = 1u;
+        scr.values[rec + 1u] = uint(ll);
+        scr.values[rec + 2u] = floatBitsToUint(cc);
+        scr.values[rec + 3u] = floatBitsToUint(sst);
+        nrec++;
+        for (int i = ll; i < en; ++i) {
+          float di = uintBitsToFloat(scr.values[dbase + i]);
+          float ri = sqrt(di * di + f * f);
+          float ci = 1.0;
+          float si = 0.0;
+          if (ri > 0.0) {
+            ci = di / ri;
+            si = f / ri;
+          }
+          float eold = uintBitsToFloat(scr.values[ebase + i]);
+          float dnext = uintBitsToFloat(scr.values[dbase + i + 1]);
+          scr.values[dbase + i] = floatBitsToUint(ri);
+          scr.values[ebase + i] = floatBitsToUint(ci * eold + si * dnext);
+          scr.values[dbase + i + 1] =
+              floatBitsToUint(-si * eold + ci * dnext);
+          float p = 0.0;
+          if (i + 1 < en) {
+            float g = uintBitsToFloat(scr.values[ebase + i + 1]);
+            scr.values[ebase + i + 1] = floatBitsToUint(ci * g);
+            p = si * g;
+          }
+          uint rec2 = rbase + (rec_base + nrec) * 4u;
+          scr.values[rec2] = 0u;
+          scr.values[rec2 + 1u] = uint(i);
+          scr.values[rec2 + 2u] = floatBitsToUint(ci);
+          scr.values[rec2 + 3u] = floatBitsToUint(si);
+          nrec++;
+          if (i + 1 < en) {
+            float ei = uintBitsToFloat(scr.values[ebase + i]);
+            float rj = sqrt(ei * ei + p * p);
+            float cj = 1.0;
+            float sj = 0.0;
+            if (rj > 0.0) {
+              cj = ei / rj;
+              sj = p / rj;
+            }
+            float dold = uintBitsToFloat(scr.values[dbase + i + 1]);
+            float eold2 = uintBitsToFloat(scr.values[ebase + i + 1]);
+            float dold2 = uintBitsToFloat(scr.values[dbase + i + 2]);
+            scr.values[ebase + i] = floatBitsToUint(rj);
+            scr.values[dbase + i + 1] =
+                floatBitsToUint(cj * dold + sj * eold2);
+            scr.values[ebase + i + 1] =
+                floatBitsToUint(-sj * dold + cj * eold2);
+            scr.values[dbase + i + 2] = floatBitsToUint(cj * dold2);
+            f = sj * dold2;
+            uint rec3 = rbase + (rec_base + nrec) * 4u;
+            scr.values[rec3] = 1u;
+            scr.values[rec3 + 1u] = uint(i + 1);
+            scr.values[rec3 + 2u] = floatBitsToUint(cj);
+            scr.values[rec3 + 3u] = floatBitsToUint(sj);
+            nrec++;
+          }
+        }
+      }
+      }
+    }
+    if (en > 0 && (params.flags & 4u) != 0u) {
+      // Stall forensics for the host's error text: (en, e[en-1],
+      // d[en-1], d[en]) in the record region's last 4 words, which the
+      // overflow guard keeps free of records.
+      uint dmp2 = rbase + rec_words - 4u;
+      scr.values[dmp2] = uint(en);
+      scr.values[dmp2 + 1u] = scr.values[ebase + en - 1u];
+      scr.values[dmp2 + 2u] = scr.values[dbase + en - 1u];
+      scr.values[dmp2 + 3u] = scr.values[dbase + en];
+      // Host budget exhausted (flag bit 2 = final sweep chunk) and the
+      // chase is still deflating: signal the sweep-limit failure. Mid
+      // -budget chunks leave the status clear; en rides in scratch
+      // word sbase + 3 so the next dispatch resumes the chase.
+      // Same scratch buffer: the status word sits at the per-matrix
+      // stride so batched matrices do not clobber matrix 0's record
+      // count (word sbase + 1).
+      scr.values[sbase] = 3u;
+    }
+    scr.values[sbase + 1u] = rec_base + nrec;
+    scr.values[sbase + 3u] = uint(en + 1);
+    return;
+  }
+
+  if (op == 16u) {
+    // R-side accumulator seed: identity in binding 1 (R x R per matrix).
+    // WG.y owns a 64-row block.
+    uint rb = gl_WorkGroupID.y;
+    uint r0 = rb * 64u;
+    uint r1 = min(r0 + 64u, r);
+    uint abase = matrix * r * r;
+    for (uint i = r0; i < r1; ++i) {
+      for (uint j = tid; j < r; j += 256u) {
+        u_out.values[abase + i * r + j] = (j == i) ? 1.0 : 0.0;
+      }
+    }
+    return;
+  }
+
+  if (op == 17u) {
+    // U <- Ql . L': right-multiply the finished Ql accumulator by the
+    // recorded left rotations in FORWARD stream order (the chase applies
+    // B <- G_k B, so U gains G_k^T on the right: U = Ql . G_1^T . G_2^T
+    // ...). Each rotation mixes a column pair of every row, so rows are
+    // independent: WG.y owns a row block and runs the full record loop.
+    uint rb = gl_WorkGroupID.y;
+    uint r0 = rb * 64u;
+    uint r1 = min(r0 + 64u, r);
+    if (r0 >= r) {
+      return;
+    }
+    uint abase = matrix * r * r;
+    if (tid == 0u) {
+      sh_count = scr.values[sbase + 1u];
+    }
+    barrier();
+    for (uint rec = 0u; rec < sh_count; ++rec) {
+      uint rb4 = rbase + rec * 4u;
+      if (scr.values[rb4] != 0u) {
+        continue;
+      }
+      uint idx = scr.values[rb4 + 1u];
+      float cr = uintBitsToFloat(scr.values[rb4 + 2u]);
+      float sr = uintBitsToFloat(scr.values[rb4 + 3u]);
+      for (uint i = r0 + tid; i < r1; i += 256u) {
+        float a = u_out.values[abase + i * r + idx];
+        float b = u_out.values[abase + i * r + idx + 1u];
+        u_out.values[abase + i * r + idx] = cr * a + sr * b;
+        u_out.values[abase + i * r + idx + 1u] = -sr * a + cr * b;
+      }
+    }
+    return;
+  }
+
+  if (op == 18u || op == 20u) {
+    // Blocked WY T rebuild (one workgroup per matrix; T persists in the
+    // scratch for the apply dispatch). Op 18 reads left reflector
+    // columns v, op 20 reads right reflector rows w; both use the
+    // verified first-reflector-leftmost recursion
+    // T[:j, j] = -beta_j T[:j, :j] (V^T v_j).
+    uint b0 = params.dims;
+    uint p = min(32u, c - b0);
+    for (uint j = 0u; j < p; ++j) {
+      uint off = b0 + j;
+      float part = 0.0;
+      float comp = 0.0;
+      if (op == 18u) {
+        for (uint i = off + tid; i < r; i += 256u) {
+          float v = work.values[base + i * c + off];
+          kahan_step(part, comp, v * v);
+        }
+      } else {
+        for (uint i = off + 1u + tid; i < c; i += 256u) {
+          float w = work.values[base + off * c + i];
+          kahan_step(part, comp, w * w);
+        }
+      }
+      red[tid] = part;
+      barrier();
+      reduce_add(tid);
+      if (tid == 0u) {
+        sh_beta[j] = (red[0] > 0.0) ? 2.0 / red[0] : 0.0;
+        sh_t[j][j] = sh_beta[j];
+      }
+      barrier();
+      if (j > 0u) {
+        for (uint kk = tid; kk < j; kk += 256u) {
+          float dpart = 0.0;
+          float dcomp = 0.0;
+          if (op == 18u) {
+            for (uint i = off; i < r; ++i) {
+              kahan_step(
+                  dpart,
+                  dcomp,
+                  work.values[base + i * c + (b0 + kk)] *
+                      work.values[base + i * c + off]);
+            }
+          } else {
+            uint lo = max(b0 + kk + 1u, off + 1u);
+            for (uint i = lo; i < c; ++i) {
+              kahan_step(
+                  dpart,
+                  dcomp,
+                  work.values[base + (b0 + kk) * c + i] *
+                      work.values[base + off * c + i]);
+            }
+          }
+          sh_z[kk] = dpart;
+        }
+        barrier();
+        if (tid == 0u) {
+          for (uint kk = 0u; kk < j; ++kk) {
+            float acc = 0.0;
+            for (uint l = kk; l < j; ++l) {
+              acc += sh_t[kk][l] * sh_z[l];
+            }
+            sh_y[kk] = acc;
+          }
+          for (uint kk = 0u; kk < j; ++kk) {
+            sh_t[kk][j] = -sh_beta[j] * sh_y[kk];
+          }
+        }
+        barrier();
+      }
+    }
+    for (uint idx = tid; idx < 1024u; idx += 256u) {
+      scr.values[tbase + idx] =
+          floatBitsToUint(sh_t[idx >> 5][idx & 31u]);
+    }
+    return;
+  }
+
+  if (op == 19u) {
+    // U <- (I - V T V^T) U per Ql block (first-reflector-leftmost; the
+    // host applies blocks in reverse order). WG.y owns a column block.
+    uint b0 = params.dims;
+    uint p = min(32u, c - b0);
+    uint cb = gl_WorkGroupID.y;
+    uint c0 = cb * 32u;
+    uint c1 = min(c0 + 32u, r);
+    if (c0 >= r) {
+      return;
+    }
+    for (uint idx = tid; idx < 1024u; idx += 256u) {
+      sh_t[idx >> 5][idx & 31u] = uintBitsToFloat(scr.values[tbase + idx]);
+    }
+    barrier();
+    uint abase = matrix * r * r;
+    for (uint cc = c0; cc < c1; ++cc) {
+      for (uint kk = tid; kk < p; kk += 256u) {
+        float dpart = 0.0;
+        float dcomp = 0.0;
+        for (uint i = b0 + kk; i < r; ++i) {
+          kahan_step(
+              dpart,
+              dcomp,
+              work.values[base + i * c + (b0 + kk)] *
+                  u_out.values[abase + i * r + cc]);
+        }
+        sh_z[kk] = dpart;
+      }
+      memoryBarrierBuffer();
+      barrier();
+      // y = T z with T upper triangular (row l couples z_l..z_{p-1}).
+      for (uint l = tid; l < p; l += 256u) {
+        float acc = 0.0;
+        for (uint kk = l; kk < p; ++kk) {
+          acc += sh_t[l][kk] * sh_z[kk];
+        }
+        sh_y[l] = acc;
+      }
+      memoryBarrierBuffer();
+      barrier();
+      for (uint i = b0 + tid; i < r; i += 256u) {
+        uint kmax = min(p, i - b0 + 1u);
+        float acc = 0.0;
+        for (uint kk = 0u; kk < kmax; ++kk) {
+          acc += work.values[base + i * c + (b0 + kk)] * sh_y[kk];
+        }
+        u_out.values[abase + i * r + cc] -= acc;
+      }
+      memoryBarrierBuffer();
+      barrier();
+    }
+    return;
+  }
+
+  if (op == 22u) {
+    // Economy write-back: work[:, j] = U_side[:, j] * d_j * 2^se so the
+    // finalize's column norms are the true singular values.
+    int se = int(scr.values[sbase + 2u]);
+    uint rb = gl_WorkGroupID.y;
+    uint r0 = rb * 64u;
+    uint r1 = min(r0 + 64u, r);
+    uint abase = matrix * r * r;
+    for (uint i = r0; i < r1; ++i) {
+      for (uint j = tid; j < c; j += 256u) {
+        float dj = uintBitsToFloat(scr.values[dbase + j]);
+        work.values[base + i * c + j] =
+            u_out.values[abase + i * r + j] * ldexp(dj, se);
+      }
+    }
+    return;
+  }
+
+  if (op == 23u) {
+    // V <- W: seed identity (dims == 0, first chunk only), then replay
+    // the recorded R stream forward as per-row column mixes
+    // (apply_stream "R" convention from the prototype). WG.y owns a row
+    // block; rows are independent. Later chunks (dims != 0) fold onto
+    // the accumulator the previous chunks built. Flag bit 1: the V
+    // accumulator lives in its own buffer with stride C x C (tall
+    // inputs park it in vt during the chunk loop so the U-side R x R
+    // accumulator in u is never overwritten mid-stream).
+    uint us = ((params.flags & 3u) != 0u) ? c : r;
+    uint vbase = matrix * us * us;
+    uint rb = gl_WorkGroupID.y;
+    uint r0 = rb * 64u;
+    uint r1 = min(r0 + 64u, c);
+    if (r0 >= c) {
+      return;
+    }
+    if (params.dims == 0u) {
+      for (uint i = r0; i < r1; ++i) {
+        for (uint j = tid; j < c; j += 256u) {
+          aux_out.values[vbase + i * us + j] = (j == i) ? 1.0 : 0.0;
+        }
+      }
+      memoryBarrierBuffer();
+      barrier();
+    }
+    if (tid == 0u) {
+      sh_count = scr.values[sbase + 1u];
+    }
+    barrier();
+    for (uint rec = 0u; rec < sh_count; ++rec) {
+      uint rb4 = rbase + rec * 4u;
+      if (scr.values[rb4] != 1u) {
+        continue;
+      }
+      uint idx = scr.values[rb4 + 1u];
+      float cr = uintBitsToFloat(scr.values[rb4 + 2u]);
+      float sr = uintBitsToFloat(scr.values[rb4 + 3u]);
+      for (uint i = r0 + tid; i < r1; i += 256u) {
+        float a = aux_out.values[vbase + i * us + idx];
+        float b = aux_out.values[vbase + i * us + idx + 1u];
+        aux_out.values[vbase + i * us + idx] = cr * a + sr * b;
+        aux_out.values[vbase + i * us + idx + 1u] = -sr * a + cr * b;
+      }
+    }
+    return;
+  }
+
+  if (op == 21u) {
+    // Sequential right-reflector apply: V <- V . K_t with
+    // K_t = I - beta w w^T, w = work row t (support columns t+1..c).
+    // The row reflectors are built interleaved with the left chain, so
+    // they do NOT satisfy the nesting property w_i^T w_j = 0 (i < j)
+    // that the blocked WY identity needs; simulation measured
+    // |w_i . w_j| up to 0.6 |w_i||w_j|. Compose V_bidiag = K_{c-1}..K_0
+    // with one right-multiply per reflector instead (host: t descending).
+    // WG.y owns a row block of the V accumulator; flag bit 1 keeps the
+    // dedicated C x C stride (see op 23).
+    uint t = params.dims;
+    uint us = ((params.flags & 3u) != 0u) ? c : r;
+    uint vbase = matrix * us * us;
+    uint rb = gl_WorkGroupID.y;
+    uint r0 = rb * 64u;
+    uint r1 = min(r0 + 64u, c);
+    if (r0 >= c) {
+      return;
+    }
+    float part = 0.0;
+    float comp = 0.0;
+    for (uint j = t + 1u + tid; j < c; j += 256u) {
+      float w = work.values[base + t * c + j];
+      kahan_step(part, comp, w * w);
+    }
+    red[tid] = part;
+    barrier();
+    reduce_add(tid);
+    if (red[0] <= 0.0) {
+      return;
+    }
+    float beta = 2.0 / red[0];
+    // Every lane must have read red[0] before the loop reuses red[].
+    barrier();
+    for (uint i = r0; i < r1; ++i) {
+      float dpart = 0.0;
+      float dcomp = 0.0;
+      for (uint j = t + 1u + tid; j < c; j += 256u) {
+        kahan_step(
+            dpart,
+            dcomp,
+            work.values[base + t * c + j] *
+                aux_out.values[vbase + i * us + j]);
+      }
+      red[tid] = dpart;
+      barrier();
+      reduce_add(tid);
+      float z = beta * red[0];
+      for (uint j = t + 1u + tid; j < c; j += 256u) {
+        aux_out.values[vbase + i * us + j] -=
+            z * work.values[base + t * c + j];
+      }
+      memoryBarrierBuffer();
+      barrier();
+    }
+    return;
+  }
+
+  if (op == 24u) {
+    // Values-only tail of path B: the signed sweep diagonal d holds the
+    // singular values (scaled by 2^se); sort |d| descending into s_out.
+    // Selection sort by thread 0 over the scratch (O(C^2), values-only
+    // route only); taken entries are flagged in the dead e region.
+    if (tid != 0u) {
+      return;
+    }
+    int se = int(scr.values[sbase + 2u]);
+    for (uint j = 0u; j < c; ++j) {
+      scr.values[ebase + j] = floatBitsToUint(0.0);
+    }
+    for (uint jj = 0u; jj < c; ++jj) {
+      float best = -1.0;
+      uint bestj = 0u;
+      for (uint j = 0u; j < c; ++j) {
+        if (uintBitsToFloat(scr.values[ebase + j]) != 0.0) {
+          continue;
+        }
+        float v = abs(uintBitsToFloat(scr.values[dbase + j]));
+        if (v > best) {
+          best = v;
+          bestj = j;
+        }
+      }
+      aux_out.values[matrix * c + jj] = ldexp(best, se);
+      scr.values[ebase + bestj] = floatBitsToUint(1.0);
+    }
+    return;
+  }
+
+  if (op == 25u) {
+    // V accumulator copy-back: the chunk loop parked V' in the dedicated
+    // C x C buffer (binding 2, stride C x C) so it could not collide
+    // with the U-side R x R accumulator. The finalize reads V' from
+    // u_out's first C x C cells PACKED at row stride C (its vbase is
+    // matrix * (wide ? C*C : R*R)), so the home offset keeps that
+    // buffer's own per-matrix stride while the rows land contiguously.
+    uint hstride = ((params.flags & 1u) != 0u) ? c * c : r * r;
+    uint rb = gl_WorkGroupID.y;
+    uint r0 = rb * 64u;
+    uint r1 = min(r0 + 64u, c);
+    if (r0 >= c) {
+      return;
+    }
+    uint vbase = matrix * c * c;
+    uint ubase = matrix * hstride;
+    for (uint i = r0; i < r1; ++i) {
+      for (uint j = tid; j < c; j += 256u) {
+        u_out.values[ubase + i * c + j] = aux_out.values[vbase + i * c + j];
+      }
+    }
+    return;
+  }
+
+  // ------------------------------------------------------------- path A
+  // Legacy one-sided Jacobi (operations 0/1), unchanged: small-C route.
+  bool accumulate_v = params.operation == 0u;
   uint us = ((params.flags & 1u) != 0u) ? c : r;
   uint ubase = matrix * us * us;
-  bool accumulate_v = params.operation == 0u;
 
   if (tid == 0u) {
     rot_count = 0u;
@@ -120,13 +1040,7 @@ void main() {
   red[tid] = local_max;
   red2[tid] = local_nonfinite;
   barrier();
-  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-    if (tid < stride) {
-      red[tid] = max(red[tid], red[tid + stride]);
-      red2[tid] = max(red2[tid], red2[tid + stride]);
-    }
-    barrier();
-  }
+  reduce_max2(tid);
   if (tid == 0u) {
     int se = 0;
     if (red2[0] == 0.0 && red[0] > 0.0) {
@@ -316,7 +1230,7 @@ void main() {
       memoryBarrierBuffer();
     barrier();
     for (uint j = tid; j < c; j += 256u) {
-      s_out.values[matrix * c + j] = norms[perm[j]];
+      aux_out.values[matrix * c + j] = norms[perm[j]];
     }
   } else if (scale_exp != 0) {
     // Restore original scale in work for the finalize pass.

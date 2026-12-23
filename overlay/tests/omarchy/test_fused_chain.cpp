@@ -9946,27 +9946,34 @@ TEST_CASE("eager expert output GEMM folds the post-mlp combine conv-res split") 
   // layers), and a last chunk of 64 channels (C = 2112) with three (full
   // layers).
   const int shapes[2][4] = {{512, 2304, 3, 1}, {256, 2112, 5, 3}};
-  for (const auto& s : shapes) {
-    ExpertsConvNormDepth g(false, s[0], s[1], s[2], s[3], stream);
-    // The split pass with a separate NormApply (G13C's default) and the
-    // last-workgroup apply route both fold: the consumer applies the scale.
-    for (const char* apply : {"0", "1"}) {
-      setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", apply, 1);
-      for (const bool with_norm : {false, true}) {
-        INFO("norm=", with_norm, " k=", s[0], " C=", s[1], " K=", s[2],
-             " Q=", s[3], " apply=", std::string(apply));
-        g.with_norm = with_norm;
-        auto [unfolded, baseline] = g.run(stream, false);
-        auto [folded, candidate] = g.run(stream, true);
-        if (route) {
-          CHECK_EQ(folded + 1, unfolded);
+  // Fixed inputs: MLX seeds from the clock otherwise. On lavapipe about one
+  // seed in twenty made the two kernels round an expert row apart while the
+  // gather's output scale was not `precise`; these four are among them.
+  for (const uint64_t seed : {4u, 5u, 34u, 35u}) {
+    INFO("seed ", seed);
+    random::seed(seed);
+    for (const auto& s : shapes) {
+      ExpertsConvNormDepth g(false, s[0], s[1], s[2], s[3], stream);
+      // The split pass with a separate NormApply (G13C's default) and the
+      // last-workgroup apply route both fold: the consumer applies the scale.
+      for (const char* apply : {"0", "1"}) {
+        setenv("MLX_OMARCHY_INKLING_CONVRES_FUSED", apply, 1);
+        for (const bool with_norm : {false, true}) {
+          INFO("norm=", with_norm, " k=", s[0], " C=", s[1], " K=", s[2],
+               " Q=", s[3], " apply=", std::string(apply));
+          g.with_norm = with_norm;
+          auto [unfolded, baseline] = g.run(stream, false);
+          auto [folded, candidate] = g.run(stream, true);
+          if (route) {
+            CHECK_EQ(folded + 1, unfolded);
+          }
+          for (size_t i = 0; i < 3; ++i) {
+            INFO("output ", i);
+            expect_bit_exact(baseline[i], candidate[i], stream);
+          }
         }
-        for (size_t i = 0; i < 3; ++i) {
-          INFO("output ", i);
-          expect_bit_exact(baseline[i], candidate[i], stream);
-        }
+        unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
       }
-      unsetenv("MLX_OMARCHY_INKLING_CONVRES_FUSED");
     }
   }
 }

@@ -1,0 +1,20 @@
+start 2026-12-23T12:36:13Z 7.3.0-6-2-egpu-ARCH load 0.88 1.54 1.89
+{"arm": "recur8", "routed": true, "gdn_prefill_dispatches": {"GatedDeltaPrefillRecur8BF16": 264}}
+{"arm": "staged", "routed": true, "gdn_prefill_dispatches": {"GatedDeltaPrefillRecur8StagedBF16": 264}}
+{"arm": "two_row", "routed": true, "gdn_prefill_dispatches": {"GatedDeltaPrefillRecur8R2BF16": 264}}
+{"model": "Qwen3.8-9B-mlx-4Bit", "T": 128, "bit_exact": true, "sha": ["c79c026831a78aee", "c79c026831a78aee", "c79c026831a78aee"]}
+{"model": "Qwen3.8-9B-mlx-4Bit", "T": 137, "bit_exact": true, "sha": ["0833e91e33d7ada9", "0833e91e33d7ada9", "0833e91e33d7ada9"]}
+{"model": "Qwen3.8-9B-mlx-4Bit", "T": 512, "bit_exact": true, "sha": ["cc3defe57351ba3f", "cc3defe57351ba3f", "cc3defe57351ba3f"]}
+{"model": "Qwen3.8-9B-mlx-4Bit", "T": 2048, "bit_exact": true, "sha": ["024c0307c1387394", "024c0307c1387394", "024c0307c1387394"]}
+{"model": "mlx-community/Qwen3.5-4B-MLX-4bit", "T": 128, "bit_exact": true, "sha": ["914e0e83e5bade22", "914e0e83e5bade22", "914e0e83e5bade22"]}
+{"model": "mlx-community/Qwen3.5-4B-MLX-4bit", "T": 137, "bit_exact": true, "sha": ["f65ee2ee9131bbc9", "f65ee2ee9131bbc9", "f65ee2ee9131bbc9"]}
+{"model": "mlx-community/Qwen3.5-4B-MLX-4bit", "T": 512, "bit_exact": true, "sha": ["ffc7477cf5068953", "ffc7477cf5068953", "ffc7477cf5068953"]}
+{"model": "mlx-community/Qwen3.5-4B-MLX-4bit", "T": 2048, "bit_exact": true, "sha": ["906de4e29c1bd602", "906de4e29c1bd602", "906de4e29c1bd602"]}
+{"model": "SiddhJagani/Qwen3.8-2B-mlx-4Bit", "T": 128, "bit_exact": true, "sha": ["532ce1d16049e495", "532ce1d16049e495", "532ce1d16049e495"]}
+{"model": "SiddhJagani/Qwen3.8-2B-mlx-4Bit", "T": 137, "bit_exact": true, "sha": ["26d4349dd6316942", "26d4349dd6316942", "26d4349dd6316942"]}
+{"model": "SiddhJagani/Qwen3.8-2B-mlx-4Bit", "T": 512, "bit_exact": true, "sha": ["882298065a0fa54d", "882298065a0fa54d", "882298065a0fa54d"]}
+{"model": "SiddhJagani/Qwen3.8-2B-mlx-4Bit", "T": 2048, "bit_exact": true, "sha": ["4bbccde2e43350f6", "4bbccde2e43350f6", "4bbccde2e43350f6"]}
+end PASS
+end 2026-12-23T12:37:14Z load 1.35 1.55 1.87 rc=0
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-USED count=0

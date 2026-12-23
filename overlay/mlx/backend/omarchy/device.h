@@ -950,14 +950,16 @@ inline int gdn_recur32_default_mode(
   return 0;
 }
 
-// Preserve G16S priority and the explicit staged path on G13G and G14C.
-// receipts/2026-12-21-g13g-recur8-r2/results.json, receipts/2026-12-23-g14c-recur8-r2
+// Preserve G16S priority and the explicit staged path on G13G, G13C and G14C.
+// receipts/2026-12-21-g13g-recur8-r2/results.json, receipts/2026-12-23-g14c-recur8-r2,
+// receipts/2026-12-23-g13c-recur8-r2
 inline bool gdn_recur8_r2_default(
     const std::string& device_name,
     bool staged_requested) {
   return device_name.find("G16S") != std::string::npos ||
       (!staged_requested &&
        (device_name.find("G13G") != std::string::npos ||
+        device_name.find("G13C") != std::string::npos ||
         device_name.find("G14C") != std::string::npos));
 }
 
@@ -1018,9 +1020,23 @@ inline bool gdn_pf_wide_default(const std::string& device_name, int hk, int hv) 
 // Measured on Apple M1 Max (G13C C0): kernel -20 percent at 16 and 32 heads, -15 percent at 16 and
 // 48; Qwen3.8-9B decode +1.4 percent, 24 of 24 pairs, identical tokens
 // (receipts/2026-12-23-g13c-gdn-gqa-conv-burst). Other parts are not measured and keep the loop.
-// MLX_OMARCHY_GDN_CONV_BURST=0/1 overrides. Pure.
-inline bool gdn_conv_burst_default(const std::string& device_name) {
-  return device_name.find("G13C") != std::string::npos;
+// Mode 2 adds the 32-word state walks (GatedDeltaDecodeConvNormBF16PfGqaBurstWide), also
+// bit-identical. The step runs one workgroup per value head, so the wide walks help while every
+// workgroup has a GPU core to itself and cost time once cores are shared. Measured on a 32-core
+// M1 Max against mode 1: 9.7 to 13.7 percent faster at 16, 24 and 32 value heads, 9.7 to 12.4 percent
+// slower at 40, 48 and 64 (receipts/2026-12-23-g13c-gdn-gqa-burst-wide).
+// 0 = tap loop, 1 = burst, 2 = burst and wide walks. MLX_OMARCHY_GDN_CONV_BURST=0/1/2 overrides.
+inline int gdn_conv_burst_mode(
+    const std::string& device_name, uint32_t gpu_cores, uint32_t value_heads) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GDN_CONV_BURST")) {
+    if (env[0] >= '0' && env[0] <= '2' && env[1] == '\0') {
+      return env[0] - '0';
+    }
+  }
+  if (device_name.find("G13C") == std::string::npos) {
+    return 0;
+  }
+  return value_heads <= gpu_cores ? 2 : 1;  // gpu_cores is 0 when the driver does not report it
 }
 
 
