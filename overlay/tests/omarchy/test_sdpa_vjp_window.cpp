@@ -178,6 +178,9 @@ std::vector<std::vector<double>> host_vjp(const Case& c, const Operands& x, Stre
           peak = std::max(peak, p[j]);
         }
       }
+      if (peak == -INFINITY) {
+        continue; // no visible key: a zero output and no gradient
+      }
       for (double& w : p) {
         w = std::exp(w - peak);
         total += w;
@@ -300,7 +303,9 @@ TEST_CASE("sdpa window inference matches the host reference") {
       for (Case c :
            {Case{2, 2, 24, 24, 32, 5, causal, dt},
             Case{1, 2, 16, 40, 64, 9, causal, dt},
-            Case{1, 2, 1, 40, 64, 8, causal, dt}}) {
+            Case{1, 2, 1, 40, 64, 8, causal, dt},
+            // The first queries precede every key and some see none.
+            Case{1, 2, 40, 24, 32, 6, causal, dt}}) {
         Operands x = operands(c, s);
         require_host_match(
             {flat(attend(c, x.q, x.k, x.v, s), s)},
@@ -324,6 +329,8 @@ TEST_CASE("sdpa vjp window gradients match the host reference") {
             Case{2, 2, 48, 48, 32, 11, causal, dt},
             Case{1, 3, 40, 70, 64, 20, causal, dt},
             Case{1, 2, 33, 65, 16, 7, causal, dt},
+            // A query longer than its keys trains through the composed graph.
+            Case{1, 2, 40, 24, 32, 6, causal, dt},
             // Default extents (256): two tiles each way, one of them hidden.
             Case{1, 1, 300, 520, 16, 16, causal, dt}}) {
         Operands x = operands(c, s);
@@ -481,6 +488,8 @@ TEST_CASE("hypot matches the host reference") {
             s),
         s);
     CHECK_EQ(half[0], 5.0f);
+    CHECK(std::abs(half[1] - std::hypot(3.0f, 8.0f)) < 0.05f);
+    CHECK(std::abs(half[2] - std::hypot(6.0f, 4.0f)) < 0.05f);
     CHECK_EQ(half[3], 10.0f);
   }
 }
