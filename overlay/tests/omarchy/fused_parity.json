@@ -326,6 +326,16 @@
       },
       "kernels": []
     },
+    "swiglu-nibble-or": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv nibble-or twins are bit-exact",
+      "kernels_admission": {
+        "QmmVecQ4SwigluBF16R2S16W2FastNor": "QmmVecQ4SwigluBF16R2S16W2Fast",
+        "QmmVecQ4SwigluBF16R2S19W2FastNor": "QmmVecQ4SwigluBF16R2S19W2Fast",
+        "QmmVecQ4SwigluBF16R2S8W2FastNor": "QmmVecQ4SwigluBF16R2S8W2Fast"
+      },
+      "kernels": []
+    },
     "swiglu-r2s32-w2pipe-p2": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager q4 decode gemv swiglu r2s32 pipelined p2 variant is bit-exact",

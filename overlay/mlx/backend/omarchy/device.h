@@ -1577,6 +1577,22 @@ inline bool qmm_swiglu_r2s19_p2_want(const std::string& device_name) {
   return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
 }
 
+// QMM_NIB_OR twins (qmm_nib_or_twin, compute.h) of the fast SwiGLU tiles and
+// the R2S32 vocabulary head: the exponents of a half-word's four nibbles are
+// pasted with one or instead of four integer adds, so the nibble floats and
+// every float operation are the same words (0-ULP), with 48 of 712 SwiGLU
+// and 24 of 265 head instructions fewer on G13G and the same 1024 threads.
+// MLX_OMARCHY_QMM_NIB_OR=0/1 overrides; unset takes the part default. Pure.
+inline bool qmm_nib_or_want(const std::string& device_name) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_NIB_OR")) {
+    if (env[0] != '\0') {
+      return std::strcmp(env, "0") != 0;
+    }
+  }
+  (void)device_name;
+  return false;
+}
+
 inline bool qmm_resnorm_d2560_p2_want(const std::string& device_name) {
   (void)device_name;
   const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_D2560_P2");
