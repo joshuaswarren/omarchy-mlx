@@ -1,4 +1,4 @@
-# M2 Max (G14C): two-row GDN prefill by default, +0.8% to +2.7% prefill, bit-identical
+# M2 Max (G14C): two-row GDN prefill by default, +0.7% to +2.5% prefill, bit-identical
 
 Date: 2026-12-23. Author-Model: anthropic/claude-opus-5-6
 
@@ -11,19 +11,21 @@ Maskless GDN prefill of 128 or more tokens runs `GatedDeltaPrefillRecur8R2BF16` 
 
 ## Whole-prompt prefill speed
 
-Median tok/s over 6 rounds. Each round runs recur8, staged, two-row, two-row, staged, recur8 in one process
-(`abba.log`). "Rounds" counts rounds where two-row beat recur8.
+Median tok/s over 6 rounds. Each round runs recur8, staged, two-row, two-row, staged, recur8 in one process.
+"Rounds" counts rounds where two-row beat recur8. The table is the run on `main`'s shaders
+(`abba-current-shaders.log`). The last column is the same test on an older wheel (`abba.log`).
 
-| Model | Tokens | recur8 | staged | two-row | two-row vs recur8 | Rounds |
-|---|---:|---:|---:|---:|---:|---:|
-| nvythong/Qwen3.8-9B-Distill-mlx-4Bit | 512 | 563.7 | 564.1 | 571.4 | +1.4% | 5/6 |
-| nvythong/Qwen3.8-9B-Distill-mlx-4Bit | 2048 | 514.5 | 517.4 | 521.7 | +1.4% | 6/6 |
-| nvythong/Qwen3.8-4B-Distill-mlx-4Bit | 512 | 914.4 | 921.8 | 938.8 | +2.7% | 6/6 |
-| nvythong/Qwen3.8-4B-Distill-mlx-4Bit | 2048 | 909.5 | 920.4 | 922.7 | +1.4% | 6/6 |
-| mlx-community/Qwen3.5-9B-4bit | 512 | 479.2 | 482.8 | 488.7 | +2.0% | 4/6 |
-| mlx-community/Qwen3.5-9B-4bit | 2048 | 499.3 | 501.2 | 503.4 | +0.8% | 6/6 |
+| Model | Tokens | recur8 | staged | two-row | two-row vs recur8 | Rounds | Older wheel |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| nvythong/Qwen3.8-9B-Distill-mlx-4Bit | 512 | 558.8 | 564.3 | 569.2 | +1.9% | 6/6 | +1.4% |
+| nvythong/Qwen3.8-9B-Distill-mlx-4Bit | 2048 | 515.3 | 520.0 | 520.0 | +0.9% | 6/6 | +1.4% |
+| nvythong/Qwen3.8-4B-Distill-mlx-4Bit | 512 | 914.7 | 927.9 | 931.3 | +1.8% | 6/6 | +2.7% |
+| nvythong/Qwen3.8-4B-Distill-mlx-4Bit | 2048 | 911.4 | 925.0 | 934.1 | +2.5% | 6/6 | +1.5% |
+| mlx-community/Qwen3.5-9B-4bit | 512 | 486.3 | 488.2 | 489.6 | +0.7% | 4/6 | +2.0% |
+| mlx-community/Qwen3.5-9B-4bit | 2048 | 501.3 | 502.5 | 506.9 | +1.1% | 5/6 | +0.8% |
 
-Two-row won 33 of 36 rounds. The ranges of single legs overlap in every row, so read the median, not one run.
+Two-row won 33 of 36 rounds in each run, and its median was higher in all 12 cells. Single legs overlap, so read the
+medians. Staged ties two-row on the 9B Distill at 2048 tokens and is slower elsewhere.
 The gain is small because GDN prefill is a small part of the work: 4.9% of GPU time in the profile below. The
 `QmmPrefillCoopmat*` kernels take 85%.
 
@@ -52,11 +54,12 @@ more tokens. The result does not reproduce here, and its cause is unknown.
 ## How it was run
 
 - Apple M2 Max (G14C B1), kernel 7.3.0-2-20261110.1-lab-ARCH, Asahi Vulkan ICD, `MLX_DISABLE_COMPILE=1`.
-- Speed: release wheel `0.32.4.dev202612181808+53062f88`. Exactness: diagnostics wheel
-  `0.32.4.dev202612180900+diag.c61f132b`. Both predate this change, so every arm sets both flags explicitly.
-- Both wheels also predate #2625, which taught all three shaders to read `beta` as float32 as well as bf16. The rest of
-  each shader is the same on `main` (`71db8e8a43`).
-- Speed ran under the exclusive GPU lock after the host settled (runnable load 0.4856), with no other GPU work and no
+- Speed: release wheel `0.33.0.dev202612221018+2e5158e`, whose three GDN prefill shaders are byte-identical to `main`
+  (`71db8e8a43`). Older run: release wheel `0.32.4.dev202612181808+53062f88`.
+- Exactness and route: diagnostics wheel `0.32.4.dev202612180900+diag.c61f132b`.
+- The two older wheels predate #2625, which taught all three shaders to read `beta` as float32 as well as bf16. The
+  defaults also differ between wheels, so every arm sets both flags explicitly.
+- Speed ran under the exclusive GPU lock after the host settled (runnable load 0.42 and 0.49), with no other GPU work and no
   GPU timeouts.
 - Prompts are seeded random token ids.
 
