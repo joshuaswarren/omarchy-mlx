@@ -7,7 +7,7 @@ bottleneck like the RX 9070's inter-submission idle debt?
 
 ## Setup
 
-- Host jw14m2-linux, device "Apple M2 Max (G14C B1)" (Honeykrisp/asahi ICD),
+- Host 14-inch M2 Max host, device "Apple M2 Max (G14C B1)" (Honeykrisp/asahi ICD),
   userspace only; the RX 9070 eGPU was never touched (asahi ICD pinned).
 - Wheel mlx_omarchy 0.32.4.dev202612150413+68f22e753 (contains the merged
   #2431 fusion union short-circuit).
