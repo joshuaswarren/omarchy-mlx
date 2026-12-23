@@ -177,6 +177,15 @@ def _split(model):
     return caller, trunk
 
 
+def _copy_containers(state):
+    """A cache state with its own lists. mlx-lm 0.32 nests the live list of ArraysCache one level
+    down, and the layers replace its elements in place. The arrays are shared: a recurrent layer
+    puts a new array into the slot, and KVCache writes only past the committed offset."""
+    if isinstance(state, (list, tuple)):
+        return [_copy_containers(x) for x in state]
+    return state
+
+
 def _snapshot(cache):
     """Per-layer committed state. `state` covers both KV layers (keys/values + offset, whose
     length is derived from the stored arrays) and recurrent layers' array lists.
@@ -190,7 +199,7 @@ def _snapshot(cache):
         if c is None:
             snap.append(None)
         elif hasattr(c, "state") and isinstance(getattr(c, "state", None), (list, tuple)):
-            snap.append(("state", [x for x in c.state]))
+            snap.append(("state", _copy_containers(c.state)))
         elif hasattr(c, "offset"):
             snap.append(("offset", c.offset))
         else:
@@ -206,7 +215,7 @@ def _restore(cache, snap):
         if kind == "offset":
             c.offset = value
         else:
-            c.state = list(value)
+            c.state = _copy_containers(value)
 
 
 @contextlib.contextmanager
