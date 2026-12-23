@@ -387,3 +387,4 @@ receipt standard.
 - [2026-12-23-gated-delta-product](2026-12-23-gated-delta-product/) — Fused Gated DeltaProduct with a rectangular state
 - [2026-12-23-nvfp4-lanes-precise-scale](2026-12-23-nvfp4-lanes-precise-scale.md) — nvfp4 lanes gather: `precise` output scale, fixes the unstable CI case experts-conv-res-fold (about 5% of random inputs on lavapipe)
 - [2026-12-23-g13c-causal-attention-screen](2026-12-23-g13c-causal-attention-screen/) — M1 Max (G13C): the default causal prefill attention kernel (`Q_CHUNK=8`) beats the 16-panel and the Steel kernel by about 20%
+- [2026-12-23-g13g-resnorm-2560-tail](2026-12-23-g13g-resnorm-2560-tail/) — 13-inch M1 (G13G): Q4 GEMV + RMSNorm at width 2560 (Qwen3-4B), kernel -23% / -10%, bit-identical

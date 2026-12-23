@@ -1439,6 +1439,22 @@ inline bool qmm_resnorm_r2s32_default(
       (device_name.find("RADV GFX1201") != std::string::npos && row_length == 4096u);
 }
 
+// D=2560 build of ResNormVec4 R2S32W2 (QmmVecQ4ResNormVec4BF16R2S32W2FastD2560).
+// The last workgroup runs the RMSNorm alone. Widths 2048 and 4096 fetch it in
+// one or two uvec4 per lane; 2560 used the scalar path, ten 16-bit loads per
+// lane and pass. This build fetches the same ten elements in two uvec4 and
+// keeps the order of additions, so it is bit-identical. Default on G13G, the
+// one part that was measured (receipts/2026-12-23-g13g-resnorm-2560-tail);
+// MLX_OMARCHY_RESNORM_D2560_FAST=0/1 overrides on any part that runs R2S32W2
+// at this width. Pure.
+inline bool qmm_resnorm_d2560_fast_default_part(
+    const std::string& device_name) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_RESNORM_D2560_FAST")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G13G") != std::string::npos;
+}
+
 // G13C-gated D=4096 ResNormVec4 R2S32W2 fast-only mid-loop scale/bias variant
 // (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb): uses QMM_Q4_MIDSB instead of
 // QMM_W2_UPFRONT so 64-WG D=4096 wins on both qualified Mesa (53ad9af1) and
