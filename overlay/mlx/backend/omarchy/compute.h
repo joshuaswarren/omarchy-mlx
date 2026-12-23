@@ -3346,6 +3346,13 @@ enum class ComputeKernel : uint16_t {
   // both walks (-DGDN_PF_WIDE -DGDN_NO_STATE_TILE), bit-identical. Appended
   // before Count so earlier ComputeKernel ids stay stable.
   GatedDeltaDecodeConvNormBF16PfGqaBurstWide,
+  // Load-ahead twins of the K64 FullM / ShiftM prefill tiles (qmm_coopmat.comp
+  // -DA_AHEAD), bit-identical. Appended before Count so earlier ComputeKernel
+  // ids stay stable.
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead,
+  QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead,
+  QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead,
   Count,
 };
 
