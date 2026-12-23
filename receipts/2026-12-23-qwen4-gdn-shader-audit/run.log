@@ -1,0 +1,16 @@
+device: llvmpipe (LLVM 15.0.6, 256 bits)
+B=1 H=2 T=1 orig       rel L2 per batch row: dq=1.3e-07 dk=1.3e-07 dv=1.6e-03 dg=7.6e-08 dbeta=5.1e-08 dh0=3.6e-08
+B=1 H=2 T=1 nobarrier  rel L2 per batch row: dq=1.3e-07 dk=1.3e-07 dv=1.6e-03 dg=7.6e-08 dbeta=5.1e-08 dh0=3.6e-08
+B=1 H=2 T=1 fixed      rel L2 per batch row: dq=1.3e-07 dk=1.3e-07 dv=1.6e-03 dg=7.6e-08 dbeta=5.1e-08 dh0=3.6e-08
+B=1 H=2 T=17 orig       rel L2 per batch row: dq=2.4e-02 dk=3.0e-03 dv=1.6e-03 dg=2.3e-02 dbeta=2.5e-03 dh0=6.5e-08
+B=1 H=2 T=17 nobarrier  rel L2 per batch row: dq=2.7e-02 dk=3.5e-03 dv=1.6e-03 dg=1.9e-02 dbeta=4.5e-03 dh0=6.5e-08
+B=1 H=2 T=17 fixed      rel L2 per batch row: dq=1.3e-07 dk=1.3e-07 dv=1.6e-03 dg=1.2e-07 dbeta=3.1e-07 dh0=6.5e-08
+B=2 H=2 T=1 orig       rel L2 per batch row: dq=1.3e-07/1.4e+00 dk=1.5e-07/9.4e-01 dv=1.7e-03/1.5e-03 dg=2.9e-07/5.9e-01 dbeta=1.7e-07/3.2e-01 dh0=3.8e-08/1.5e-01
+B=2 H=2 T=1 nobarrier  rel L2 per batch row: dq=1.3e-07/1.3e-07 dk=1.5e-07/1.2e-07 dv=1.7e-03/1.5e-03 dg=2.9e-07/1.9e-07 dbeta=1.7e-07/1.7e-07 dh0=3.8e-08/4.0e-08
+B=2 H=2 T=1 fixed      rel L2 per batch row: dq=1.3e-07/1.3e-07 dk=1.5e-07/1.2e-07 dv=1.7e-03/1.5e-03 dg=2.9e-07/1.9e-07 dbeta=1.7e-07/1.7e-07 dh0=3.8e-08/4.0e-08
+B=2 H=2 T=17 orig       rel L2 per batch row: dq=3.6e-02/1.2e+00 dk=4.0e-03/2.9e-01 dv=1.7e-03/1.6e-01 dg=5.8e-02/9.1e-01 dbeta=6.0e-03/2.8e-01 dh0=6.2e-08/2.9e-01
+B=2 H=2 T=17 nobarrier  rel L2 per batch row: dq=4.3e-02/3.9e-02 dk=4.9e-03/3.8e-03 dv=1.7e-03/1.7e-03 dg=6.3e-02/3.1e-02 dbeta=5.5e-03/1.2e-03 dh0=6.2e-08/5.8e-08
+B=2 H=2 T=17 fixed      rel L2 per batch row: dq=1.3e-07/1.3e-07 dk=1.3e-07/1.3e-07 dv=1.7e-03/1.7e-03 dg=2.4e-07/2.4e-07 dbeta=1.8e-07/2.4e-07 dh0=6.2e-08/5.8e-08
+B=2 H=2 T=33 orig       rel L2 per batch row: dq=2.2e-02/1.2e+00 dk=2.1e-03/4.2e-01 dv=1.7e-03/4.1e-01 dg=3.1e-02/8.6e-01 dbeta=3.6e-03/2.6e-01 dh0=5.6e-08/4.4e-01
+B=2 H=2 T=33 nobarrier  rel L2 per batch row: dq=2.7e-02/5.3e-02 dk=2.2e-03/7.4e-03 dv=1.7e-03/1.5e-03 dg=4.3e-02/5.8e-02 dbeta=1.7e-03/2.3e-03 dh0=5.6e-08/6.7e-08
+B=2 H=2 T=33 fixed      rel L2 per batch row: dq=1.3e-07/1.3e-07 dk=1.3e-07/1.3e-07 dv=1.7e-03/1.5e-03 dg=1.6e-07/2.4e-07 dbeta=1.8e-07/1.7e-07 dh0=5.6e-08/6.7e-08
