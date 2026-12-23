@@ -1,0 +1,50 @@
+SETTLE runnable=0.4200 SETTLED
+start 2026-12-23T10:26:59Z 7.3.0-2-20261110.1-lab-ARCH load 0.44 0.60 0.85
+{"device": "Apple M2 Max (G14C B1)", "mlx": "0.33.0.dev202612221018+2e5158e", "model": "nvythong/Qwen3.8-9B-Distill-mlx-4Bit"}
+{"T": 512, "round": 0, "tps": [["recur8", 559.31], ["staged", 565.42], ["two_row", 570.0], ["two_row", 569.44], ["staged", 564.56], ["recur8", 558.99]]}
+{"T": 512, "round": 1, "tps": [["recur8", 559.59], ["staged", 564.6], ["two_row", 569.44], ["two_row", 569.45], ["staged", 565.29], ["recur8", 559.77]]}
+{"T": 512, "round": 2, "tps": [["recur8", 559.34], ["staged", 563.78], ["two_row", 568.55], ["two_row", 569.47], ["staged", 564.52], ["recur8", 558.38]]}
+{"T": 512, "round": 3, "tps": [["recur8", 558.63], ["staged", 564.52], ["two_row", 569.49], ["two_row", 569.58], ["staged", 564.29], ["recur8", 558.69]]}
+{"T": 512, "round": 4, "tps": [["recur8", 558.4], ["staged", 561.43], ["two_row", 559.1], ["two_row", 554.71], ["staged", 547.11], ["recur8", 537.69]]}
+{"T": 512, "round": 5, "tps": [["recur8", 536.11], ["staged", 529.59], ["two_row", 529.31], ["two_row", 528.0], ["staged", 513.49], ["recur8", 509.14]]}
+{"T": 512, "median_tps": {"recur8": 558.76, "staged": 564.27, "two_row": 569.23}, "vs_recur8_pct": {"staged": 0.99, "two_row": 1.87}, "rounds_won": {"staged": 5, "two_row": 6}, "rounds": 6, "bit_exact": true}
+{"T": 2048, "round": 0, "tps": [["recur8", 509.19], ["staged", 509.1], ["two_row", 511.18], ["two_row", 517.04], ["staged", 510.35], ["recur8", 508.25]]}
+{"T": 2048, "round": 1, "tps": [["recur8", 511.81], ["staged", 512.1], ["two_row", 514.81], ["two_row", 523.98], ["staged", 518.3], ["recur8", 518.82]]}
+{"T": 2048, "round": 2, "tps": [["recur8", 518.04], ["staged", 524.0], ["two_row", 527.6], ["two_row", 523.32], ["staged", 525.17], ["recur8", 523.82]]}
+{"T": 2048, "round": 3, "tps": [["recur8", 519.5], ["staged", 528.85], ["two_row", 526.98], ["two_row", 524.08], ["staged", 529.81], ["recur8", 521.85]]}
+{"T": 2048, "round": 4, "tps": [["recur8", 517.22], ["staged", 522.39], ["two_row", 520.14], ["two_row", 521.13], ["staged", 521.48], ["recur8", 513.23]]}
+{"T": 2048, "round": 5, "tps": [["recur8", 512.92], ["staged", 516.12], ["two_row", 517.37], ["two_row", 515.45], ["staged", 519.88], ["recur8", 514.13]]}
+{"T": 2048, "median_tps": {"recur8": 515.27, "staged": 519.97, "two_row": 520.02}, "vs_recur8_pct": {"staged": 0.91, "two_row": 0.92}, "rounds_won": {"staged": 5, "two_row": 6}, "rounds": 6, "bit_exact": true}
+{"device": "Apple M2 Max (G14C B1)", "mlx": "0.33.0.dev202612221018+2e5158e", "model": "nvythong/Qwen3.8-4B-Distill-mlx-4Bit"}
+{"T": 512, "round": 0, "tps": [["recur8", 970.33], ["staged", 979.76], ["two_row", 989.44], ["two_row", 984.2], ["staged", 959.0], ["recur8", 950.77]]}
+{"T": 512, "round": 1, "tps": [["recur8", 943.75], ["staged", 949.38], ["two_row", 962.05], ["two_row", 951.08], ["staged", 934.63], ["recur8", 916.3]]}
+{"T": 512, "round": 2, "tps": [["recur8", 929.54], ["staged", 934.96], ["two_row", 930.93], ["two_row", 937.25], ["staged", 931.15], ["recur8", 908.78]]}
+{"T": 512, "round": 3, "tps": [["recur8", 906.83], ["staged", 912.18], ["two_row", 915.05], ["two_row", 925.83], ["staged", 933.15], ["recur8", 905.47]]}
+{"T": 512, "round": 4, "tps": [["recur8", 914.76], ["staged", 885.55], ["two_row", 937.15], ["two_row", 919.96], ["staged", 900.95], ["recur8", 905.81]]}
+{"T": 512, "round": 5, "tps": [["recur8", 902.51], ["staged", 920.01], ["two_row", 931.6], ["two_row", 901.67], ["staged", 905.68], ["recur8", 912.42]]}
+{"T": 512, "median_tps": {"recur8": 914.72, "staged": 927.86, "two_row": 931.32}, "vs_recur8_pct": {"staged": 1.44, "two_row": 1.82}, "rounds_won": {"staged": 5, "two_row": 6}, "rounds": 6, "bit_exact": true}
+{"T": 2048, "round": 0, "tps": [["recur8", 918.73], ["staged", 934.51], ["two_row", 933.88], ["two_row", 944.65], ["staged", 936.98], ["recur8", 915.29]]}
+{"T": 2048, "round": 1, "tps": [["recur8", 917.18], ["staged", 935.97], ["two_row", 943.26], ["two_row", 945.2], ["staged", 931.18], ["recur8", 909.52]]}
+{"T": 2048, "round": 2, "tps": [["recur8", 914.55], ["staged", 923.47], ["two_row", 935.87], ["two_row", 939.39], ["staged", 927.62], ["recur8", 924.19]]}
+{"T": 2048, "round": 3, "tps": [["recur8", 907.77], ["staged", 921.28], ["two_row", 917.42], ["two_row", 932.97], ["staged", 927.44], ["recur8", 911.19]]}
+{"T": 2048, "round": 4, "tps": [["recur8", 903.36], ["staged", 918.03], ["two_row", 937.45], ["two_row", 923.58], ["staged", 923.27], ["recur8", 901.62]]}
+{"T": 2048, "round": 5, "tps": [["recur8", 907.36], ["staged", 920.77], ["two_row", 919.13], ["two_row", 920.37], ["staged", 918.13], ["recur8", 898.31]]}
+{"T": 2048, "median_tps": {"recur8": 911.41, "staged": 924.95, "two_row": 934.07}, "vs_recur8_pct": {"staged": 1.49, "two_row": 2.49}, "rounds_won": {"staged": 6, "two_row": 6}, "rounds": 6, "bit_exact": true}
+{"device": "Apple M2 Max (G14C B1)", "mlx": "0.33.0.dev202612221018+2e5158e", "model": "mlx-community/Qwen3.5-9B-4bit"}
+{"T": 512, "round": 0, "tps": [["recur8", 514.35], ["staged", 509.73], ["two_row", 506.08], ["two_row", 501.04], ["staged", 496.91], ["recur8", 496.52]]}
+{"T": 512, "round": 1, "tps": [["recur8", 498.27], ["staged", 497.47], ["two_row", 501.27], ["two_row", 490.67], ["staged", 485.83], ["recur8", 487.96]]}
+{"T": 512, "round": 2, "tps": [["recur8", 495.58], ["staged", 492.05], ["two_row", 487.29], ["two_row", 496.76], ["staged", 484.94], ["recur8", 472.3]]}
+{"T": 512, "round": 3, "tps": [["recur8", 492.25], ["staged", 489.98], ["two_row", 489.04], ["two_row", 485.5], ["staged", 485.95], ["recur8", 485.25]]}
+{"T": 512, "round": 4, "tps": [["recur8", 480.57], ["staged", 477.05], ["two_row", 471.49], ["two_row", 488.13], ["staged", 482.27], ["recur8", 478.63]]}
+{"T": 512, "round": 5, "tps": [["recur8", 475.78], ["staged", 473.71], ["two_row", 487.95], ["two_row", 482.43], ["staged", 474.56], ["recur8", 484.5]]}
+{"T": 512, "median_tps": {"recur8": 486.35, "staged": 488.23, "two_row": 489.65}, "vs_recur8_pct": {"staged": 0.39, "two_row": 0.68}, "rounds_won": {"staged": 2, "two_row": 4}, "rounds": 6, "bit_exact": true}
+{"T": 2048, "round": 0, "tps": [["recur8", 502.72], ["staged", 498.89], ["two_row", 505.62], ["two_row", 507.98], ["staged", 504.77], ["recur8", 502.54]]}
+{"T": 2048, "round": 1, "tps": [["recur8", 502.94], ["staged", 503.6], ["two_row", 500.13], ["two_row", 507.07], ["staged", 502.75], ["recur8", 503.41]]}
+{"T": 2048, "round": 2, "tps": [["recur8", 498.97], ["staged", 501.3], ["two_row", 509.83], ["two_row", 504.32], ["staged", 502.15], ["recur8", 498.23]]}
+{"T": 2048, "round": 3, "tps": [["recur8", 498.78], ["staged", 505.41], ["two_row", 499.45], ["two_row", 500.37], ["staged", 502.01], ["recur8", 502.71]]}
+{"T": 2048, "round": 4, "tps": [["recur8", 499.04], ["staged", 504.19], ["two_row", 506.03], ["two_row", 510.05], ["staged", 503.21], ["recur8", 495.6]]}
+{"T": 2048, "round": 5, "tps": [["recur8", 503.98], ["staged", 496.52], ["two_row", 507.1], ["two_row", 508.67], ["staged", 494.12], ["recur8", 499.56]]}
+{"T": 2048, "median_tps": {"recur8": 501.26, "staged": 502.51, "two_row": 506.94}, "vs_recur8_pct": {"staged": 0.25, "two_row": 1.13}, "rounds_won": {"staged": 4, "two_row": 5}, "rounds": 6, "bit_exact": true}
+end 2026-12-23T10:35:46Z load 0.93 0.91 0.93 rc=0
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-USED count=0
