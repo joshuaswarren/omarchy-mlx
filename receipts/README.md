@@ -917,6 +917,7 @@ see docs for the repo's receipt standard.
 - [2026-12-23-w12-g13g-sdpa-maxkeys-4b](2026-12-23-w12-g13g-sdpa-maxkeys-4b.md) — G13G: SDPA_ONLINE_MAX_KEYS 2304 cap held from above (4B, 4261 keys)
 - [2026-12-23-w12-g13g-swiglu-p2-falsify](2026-12-23-w12-g13g-swiglu-p2-falsify.md) — G13G: SwiGLU QMM_W2_PIPE twins falsified on the 13-inch M1
 - [2026-12-23-w12-g13g-swiglu-r1-4b](2026-12-23-w12-g13g-swiglu-r1-4b.md) — G13G: SwiGLU R1S8W2 at the R2S19 shapes (Qwen3-4B N=9728) — opt-in
+- [2026-12-23-g14c-qmm-load-ahead](2026-12-23-g14c-qmm-load-ahead/) — M2 Max (G14C): prefill matmul tiles that read ahead, 6% to 13% faster per kernel, bit-identical
 - [2026-12-23-w17-exl3-kslab-sandwich-rmsnorm](2026-12-23-w17-exl3-kslab-sandwich-rmsnorm.md) — w17: EXL3 GEMV K-slabs and fused sandwich RMSNorm (both opt-in, bit-exact, not timed on a GPU)
 - [2026-12-24-g13c-norm-add-norm](2026-12-24-g13c-norm-add-norm/) — M1 Max: norm, residual add and next norm of Gemma-4 in one dispatch
 - [2026-12-24-inkling2-oq4e-mtp-m5-abba](2026-12-24-inkling2-oq4e-mtp-m5-abba/) — Inkling-2-Mini oQ4e-mtp: M5 Max (G17C) greedy verify + ABBA decode

@@ -1,0 +1,49 @@
+start 2026-12-23T14:32:58Z load 3.05 2.39 2.14
+Apple M2 Max (G14C B1) M=2048 N=12288 K=4096 rounds=6
+shipped128.spv             groups=  6144 min=  20930.7 med=  21084.5 max=  21143.8 us   9.78 TFLOP/s   +0.00% speed  bit-identical
+ahead128.spv               groups=  6144 min=  19885.1 med=  19918.5 max=  20043.5 us  10.35 TFLOP/s   +5.85% speed  bit-identical
+t128_o3.spv                groups=  6144 min=  19449.2 med=  19488.8 max=  19660.3 us  10.58 TFLOP/s   +8.19% speed  bit-identical
+t128_o4.spv                groups=  6144 min=  18560.3 med=  18698.5 max=  18741.3 us  11.03 TFLOP/s  +12.76% speed  bit-identical
+tall256.spv                groups=  3072 min=  22810.9 med=  22853.9 max=  22920.6 us   9.02 TFLOP/s   -7.74% speed  bit-identical
+tall256_ahead.spv          groups=  3072 min=  21832.7 med=  21852.2 max=  21877.1 us   9.43 TFLOP/s   -3.51% speed  bit-identical
+t256_o1.spv                groups=  3072 min=  23135.0 med=  23202.4 max=  23270.9 us   8.89 TFLOP/s   -9.13% speed  bit-identical
+t256_o4.spv                groups=  3072 min=  20478.3 med=  20626.4 max=  20649.3 us   9.99 TFLOP/s   +2.22% speed  bit-identical
+Apple M2 Max (G14C B1) M=2048 N=4096 K=12288 rounds=6
+shipped128.spv             groups=  2048 min=  21498.0 med=  21647.6 max=  21723.1 us   9.52 TFLOP/s   +0.00% speed  bit-identical
+ahead128.spv               groups=  2048 min=  20589.5 med=  20636.8 max=  20816.8 us   9.99 TFLOP/s   +4.90% speed  bit-identical
+t128_o3.spv                groups=  2048 min=  20329.2 med=  20416.3 max=  20520.0 us  10.10 TFLOP/s   +6.03% speed  bit-identical
+t128_o4.spv                groups=  2048 min=  19167.3 med=  19248.2 max=  19483.8 us  10.71 TFLOP/s  +12.47% speed  bit-identical
+tall256.spv                groups=  1024 min=  24443.9 med=  24557.5 max=  24758.5 us   8.39 TFLOP/s  -11.85% speed  bit-identical
+tall256_ahead.spv          groups=  1024 min=  23235.4 med=  23288.8 max=  23392.0 us   8.85 TFLOP/s   -7.05% speed  bit-identical
+t256_o1.spv                groups=  1024 min=  24878.2 med=  25121.3 max=  25949.6 us   8.21 TFLOP/s  -13.83% speed  bit-identical
+t256_o4.spv                groups=  1024 min=  22713.6 med=  24067.2 max=  24811.6 us   8.57 TFLOP/s  -10.05% speed  bit-identical
+Apple M2 Max (G14C B1) M=2048 N=8192 K=4096 rounds=6
+shipped128.spv             groups=  4096 min=  14154.0 med=  14181.7 max=  14244.2 us   9.69 TFLOP/s   +0.00% speed  bit-identical
+ahead128.spv               groups=  4096 min=  13460.6 med=  13477.4 max=  13516.6 us  10.20 TFLOP/s   +5.23% speed  bit-identical
+t128_o3.spv                groups=  4096 min=  13165.5 med=  13228.8 max=  13330.5 us  10.39 TFLOP/s   +7.20% speed  bit-identical
+t128_o4.spv                groups=  4096 min=  12566.3 med=  12585.3 max=  12660.7 us  10.92 TFLOP/s  +12.68% speed  bit-identical
+tall256.spv                groups=  2048 min=  15593.5 med=  15614.0 max=  15647.9 us   8.80 TFLOP/s   -9.17% speed  bit-identical
+tall256_ahead.spv          groups=  2048 min=  14906.0 med=  14933.9 max=  15070.4 us   9.20 TFLOP/s   -5.04% speed  bit-identical
+t256_o1.spv                groups=  2048 min=  15794.0 med=  15826.1 max=  15981.5 us   8.68 TFLOP/s  -10.39% speed  bit-identical
+t256_o4.spv                groups=  2048 min=  13929.9 med=  14073.6 max=  14142.6 us   9.77 TFLOP/s   +0.77% speed  bit-identical
+Apple M2 Max (G14C B1) M=512 N=12288 K=4096 rounds=6
+shipped128.spv             groups=  1536 min=   5467.5 med=   5488.2 max=   5612.9 us   9.39 TFLOP/s   +0.00% speed  bit-identical
+ahead128.spv               groups=  1536 min=   5189.7 med=   5210.0 max=   5349.5 us   9.89 TFLOP/s   +5.34% speed  bit-identical
+t128_o3.spv                groups=  1536 min=   5084.6 med=   5091.1 max=   5124.8 us  10.12 TFLOP/s   +7.80% speed  bit-identical
+t128_o4.spv                groups=  1536 min=   4853.1 med=   4876.6 max=   5051.7 us  10.57 TFLOP/s  +12.54% speed  bit-identical
+tall256.spv                groups=  1536 min=   6351.4 med=   6375.4 max=   6657.8 us   8.08 TFLOP/s  -13.92% speed  bit-identical
+tall256_ahead.spv          groups=  1536 min=   6081.0 med=   6108.5 max=   6372.7 us   8.44 TFLOP/s  -10.15% speed  bit-identical
+t256_o1.spv                groups=  1536 min=   6345.8 med=   6367.3 max=   6652.7 us   8.09 TFLOP/s  -13.81% speed  bit-identical
+t256_o4.spv                groups=  1536 min=   5651.0 med=   5686.3 max=   5950.7 us   9.06 TFLOP/s   -3.48% speed  bit-identical
+Apple M2 Max (G14C B1) M=512 N=4096 K=12288 rounds=6
+shipped128.spv             groups=   512 min=   6079.0 med=   6108.7 max=   6139.8 us   8.44 TFLOP/s   +0.00% speed  bit-identical
+ahead128.spv               groups=   512 min=   5767.6 med=   5785.6 max=   5822.4 us   8.91 TFLOP/s   +5.59% speed  bit-identical
+t128_o3.spv                groups=   512 min=   5698.7 med=   5714.9 max=   5860.2 us   9.02 TFLOP/s   +6.89% speed  bit-identical
+t128_o4.spv                groups=   512 min=   5432.0 med=   5451.4 max=   5506.8 us   9.45 TFLOP/s  +12.06% speed  bit-identical
+tall256.spv                groups=   512 min=   8012.5 med=   8076.7 max=   8764.6 us   6.38 TFLOP/s  -24.37% speed  bit-identical
+tall256_ahead.spv          groups=   512 min=   6733.2 med=   7697.9 max=   8456.5 us   6.70 TFLOP/s  -20.64% speed  bit-identical
+t256_o1.spv                groups=   512 min=   7164.5 med=   8358.6 max=   8492.7 us   6.17 TFLOP/s  -26.92% speed  bit-identical
+t256_o4.spv                groups=   512 min=   6897.1 med=   8547.2 max=   9023.1 us   6.03 TFLOP/s  -28.53% speed  bit-identical
+end 2026-12-23T14:33:07Z load 2.89 2.36 2.13 rc=0
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-USED count=0
