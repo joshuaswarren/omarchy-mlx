@@ -1355,6 +1355,8 @@
 #include "sdpa_decode_single_ms_shufflep_bf16_hd128.h"
 #include "sdpa_decode_single_ms_outgate_shufflep_bf16_hd128.h"
 #include "sdpa_decode_single_ms_selfnorm_shufflep_bf16_hd128.h"
+#include "sdpa_decode_single_ms_rows_bf16_hd128.h"
+#include "sdpa_decode_single_ms_rows_shufflep_bf16_hd128.h"
 #include "lmhead_q2_screen.h"
 #include "gather_qmm_nvfp4_w2_r2s8_bf16.h"
 #include "gather_qmm_nvfp4_w2_r8s8_bf16.h"
@@ -1977,6 +1979,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSingleMsShufflePBF16Hd128:
     case ComputeKernel::SdpaDecodeSingleMsOutgateShufflePBF16Hd128:
     case ComputeKernel::SdpaDecodeSingleMsSelfNormShufflePBF16Hd128:
+    case ComputeKernel::SdpaDecodeSingleMsRowsBF16Hd128:
+    case ComputeKernel::SdpaDecodeSingleMsRowsShufflePBF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP1R8BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128:
@@ -6102,6 +6106,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_decode_single_ms_selfnorm_shufflep_bf16_hd128,
           sdpa_decode_single_ms_selfnorm_shufflep_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSingleMsRowsBF16Hd128:
+      return {
+          sdpa_decode_single_ms_rows_bf16_hd128,
+          sdpa_decode_single_ms_rows_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSingleMsRowsShufflePBF16Hd128:
+      return {
+          sdpa_decode_single_ms_rows_shufflep_bf16_hd128,
+          sdpa_decode_single_ms_rows_shufflep_bf16_hd128_size};
     case ComputeKernel::LmHeadQ2ScreenF32:
       return {lmhead_q2_screen, lmhead_q2_screen_size};
     case ComputeKernel::GatherQmmNvfp4W2R2S8BF16:

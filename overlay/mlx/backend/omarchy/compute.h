@@ -3183,6 +3183,14 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSingleMsShufflePBF16Hd128,
   SdpaDecodeSingleMsOutgateShufflePBF16Hd128,
   SdpaDecodeSingleMsSelfNormShufflePBF16Hd128,
+  // Row-batch twins of the single-ms decode kernels: gy carries the row
+  // index (q_len==1 decode), per-row operand bases come from
+  // batch_strides[7] appended to Params (sdpa_decode_single_ms_bf16_hd128
+  // .comp -DSDPA_ROWS=1). Rows in one dispatch share k_len - the caller
+  // groups by (end, rot_idx, S). Bit-exact per row vs B single dispatches.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  SdpaDecodeSingleMsRowsBF16Hd128,
+  SdpaDecodeSingleMsRowsShufflePBF16Hd128,
   // 64-row nvfp4 twin of the V2 gather tile: half the accumulators per subgroup
   // (fewer GPRs, more resident workgroups per core). Same K order per cell.
   // Appended before Count so earlier ComputeKernel ids stay stable.
