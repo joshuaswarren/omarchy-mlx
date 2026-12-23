@@ -12,6 +12,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest/doctest.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -88,11 +89,17 @@ struct Case {
   int B, H, qL, kL, D, window;
   bool causal;
   Dtype dtype;
+  int value_dim = 0; // width of v and of the output; 0 means D
+
+  int Dv() const {
+    return value_dim > 0 ? value_dim : D;
+  }
 
   std::string label() const {
     return "B" + std::to_string(B) + " H" + std::to_string(H) + " q" +
         std::to_string(qL) + " k" + std::to_string(kL) + " D" +
-        std::to_string(D) + " w" + std::to_string(window) +
+        std::to_string(D) + " v" + std::to_string(Dv()) + " w" +
+        std::to_string(window) +
         (causal ? " causal " : " ") + dtype_to_string(dtype);
   }
 };
@@ -102,14 +109,16 @@ struct Operands {
 };
 
 Operands operands(const Case& c, Stream s) {
-  auto make = [&](int len, uint32_t seed) {
-    auto data = pattern(static_cast<size_t>(c.B) * c.H * len * c.D, seed + len);
+  auto make = [&](int len, int dim, uint32_t seed) {
+    auto data = pattern(static_cast<size_t>(c.B) * c.H * len * dim, seed + len);
     array x = astype(
-        array(data.begin(), Shape{c.B, c.H, len, c.D}, float32), c.dtype, s);
+        array(data.begin(), Shape{c.B, c.H, len, dim}, float32), c.dtype, s);
     x.eval();
     return x;
   };
-  return {make(c.qL, 0x710), make(c.kL, 0x720), make(c.kL, 0x730), make(c.qL, 0x740)};
+  return {
+      make(c.qL, c.D, 0x710), make(c.kL, c.D, 0x720),
+      make(c.kL, c.Dv(), 0x730), make(c.qL, c.Dv(), 0x740)};
 }
 
 array attend(const Case& c, const array& q, const array& k, const array& v, Stream s) {
@@ -160,12 +169,15 @@ std::vector<std::vector<double>> host_vjp(const Case& c, const Operands& x, Stre
   auto q = flat(x.q, s), k = flat(x.k, s), v = flat(x.v, s), g = flat(x.cot, s);
   const double scale = 1.0f / std::sqrt(float(c.D));
   const int D = c.D;
-  std::vector<double> out(q.size()), dq(q.size()), dk(k.size()), dv(v.size());
+  const int W = c.Dv();
+  std::vector<double> out(g.size()), dq(q.size()), dk(k.size()), dv(v.size());
   std::vector<double> p(c.kL);
   for (int bh = 0; bh < c.B * c.H; ++bh) {
     for (int i = 0; i < c.qL; ++i) {
-      const size_t qi = (static_cast<size_t>(bh) * c.qL + i) * D;
+      const size_t row = static_cast<size_t>(bh) * c.qL + i;
+      const size_t qi = row * D, oi = row * W;
       auto kj = [&](int j) { return (static_cast<size_t>(bh) * c.kL + j) * D; };
+      auto vj = [&](int j) { return (static_cast<size_t>(bh) * c.kL + j) * W; };
       double peak = -INFINITY, total = 0.0, delta = 0.0;
       for (int j = 0; j < c.kL; ++j) {
         p[j] = -INFINITY;
@@ -187,23 +199,23 @@ std::vector<std::vector<double>> host_vjp(const Case& c, const Operands& x, Stre
       }
       for (int j = 0; j < c.kL; ++j) {
         p[j] /= total;
-        for (int d = 0; d < D; ++d) {
-          out[qi + d] += p[j] * v[kj(j) + d];
+        for (int d = 0; d < W; ++d) {
+          out[oi + d] += p[j] * v[vj(j) + d];
         }
       }
-      for (int d = 0; d < D; ++d) {
-        delta += out[qi + d] * g[qi + d];
+      for (int d = 0; d < W; ++d) {
+        delta += out[oi + d] * g[oi + d];
       }
       for (int j = 0; j < c.kL; ++j) {
         double dp = 0.0;
-        for (int d = 0; d < D; ++d) {
-          dp += double(g[qi + d]) * v[kj(j) + d];
+        for (int d = 0; d < W; ++d) {
+          dp += double(g[oi + d]) * v[vj(j) + d];
+          dv[vj(j) + d] += p[j] * g[oi + d];
         }
         const double ds = p[j] * (dp - delta) * scale;
         for (int d = 0; d < D; ++d) {
           dq[qi + d] += ds * k[kj(j) + d];
           dk[kj(j) + d] += ds * q[qi + d];
-          dv[kj(j) + d] += p[j] * g[qi + d];
         }
       }
     }
@@ -243,8 +255,9 @@ double tolerance(Dtype dt) {
 } // namespace
 
 TEST_CASE("sdpa vjp hidden-tile test agrees with every element of the tile") {
-  for (auto [qL, kL] : {std::pair{7, 7}, {5, 11}, {12, 12}, {3, 9}}) {
-    for (int window = 0; window <= kL + 1; ++window) {
+  for (auto [qL, kL] :
+       {std::pair{7, 7}, {5, 11}, {12, 12}, {3, 9}, {12, 7}, {9, 1}}) {
+    for (int window = 0; window <= std::max(qL, kL) + 1; ++window) {
       for (bool causal : {false, true}) {
         Case c{1, 1, qL, kL, 1, window, causal, float32};
         bool hides = false;
@@ -341,6 +354,41 @@ TEST_CASE("sdpa vjp window gradients match the host reference") {
             run_vjp(c, x, s, tiles(16, 16)), want, tolerance(dt),
             "16x16 " + c.label());
       }
+    }
+  }
+}
+
+TEST_CASE("sdpa vjp tiles match the host reference at edge shapes") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream s = gpu_stream();
+  auto check = [&](const Case& c, int bq, int bk) {
+    Operands x = operands(c, s);
+    const std::string label =
+        std::to_string(bq) + "x" + std::to_string(bk) + " " + c.label();
+    auto skipped = run_vjp(c, x, s, tiles(bq, bk));
+    require_host_match(skipped, host_vjp(c, x, s), tolerance(c.dtype), label);
+    require_zero_ulp(skipped, run_vjp(c, x, s, tiles(bq, bk, false)), label);
+  };
+  for (Dtype dt : {float32, float16, bfloat16}) {
+    for (bool causal : {false, true}) {
+      // Tiles without a window: only MLX_SDPA_VJP_BLOCK / _BQ / _BK give them.
+      check({2, 2, 48, 48, 32, -1, causal, dt}, 16, 16);
+      check({1, 2, 33, 70, 32, -1, causal, dt}, 16, 32);
+      // Values wider and narrower than the keys.
+      for (int value_dim : {48, 16}) {
+        for (int window : {-1, 9}) {
+          Case c{1, 2, 24, 40, 32, window, causal, dt, value_dim};
+          check(c, 24, 40);
+          check(c, 16, 16);
+        }
+      }
+      // One-row, one-column and one-element tiles.
+      Case small{1, 2, 5, 7, 8, 2, causal, dt};
+      check(small, 1, 7);
+      check(small, 5, 1);
+      check(small, 1, 1);
     }
   }
 }
