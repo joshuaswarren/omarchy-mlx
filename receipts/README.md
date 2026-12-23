@@ -368,6 +368,11 @@ receipt standard.
 - [2026-12-12-w95-g16g-rsi1-r2](2026-12-12-w95-g16g-rsi1-r2/) — G16G (base M4, J604) RSI-1 round 2 — coopmat8 rel-attn capability PASS, perf cells memory-walled
 - [2026-12-12-w95-g16g-rsi1-r3](2026-12-12-w95-g16g-rsi1-r3/) — G16G (base M4, J604) RSI-1 round 3 — 10-cell env sweep, all bit-exact, no new admissions
 - [2026-12-12-inkling2-mtp-m5-abba](2026-12-12-inkling2-mtp-m5-abba/) — Inkling-2-Mini MTP draft+verify on M5 Max (G17C): greedy-exact verify, ABBA decode 0.7698x
+- [2026-12-17-g13c-9b-decode-profile-screen](2026-12-17-g13c-9b-decode-profile-screen/) — G13C (Apple M1 Max) Qwen3.8-9B-4bit decode: kernel profile and env-arm screen, 2026-12-17
+- [2026-12-17-g18g-batch-work-ladder](2026-12-17-g18g-batch-work-ladder/) — G18G (Apple M6): MLX_OMARCHY_BATCH_WORK ladder on Qwen3-8B-4bit, 2026-12-17
+- [2026-12-17-g18g-prefill-fence-knee](2026-12-17-g18g-prefill-fence-knee/) — Apple M6 G18G prefill: the 64-token chunk is already 55% of the fence budget, so there is no cap ladder to climb
+- [2026-12-17-vibe-g18g-decode-kernel-screen](2026-12-17-vibe-g18g-decode-kernel-screen/) — G18G decode kernel lever hunt — all geometry/load levers FALSIFIED, no env lever moved decode (receipts-only)
+- [2026-12-17-vibe-rx9070-r29-gdn-dvsplit2](2026-12-17-vibe-rx9070-r29-gdn-dvsplit2/) — RX 9070 2-way Dv-split GDN decode (GDN_DVSPLIT2): raw legs; gate not met, see the .md of the same name
 - [2026-12-22-r97-m1max-4b-concurrency](2026-12-22-r97-m1max-4b-concurrency/) — R97 — batch decode concurrency on 16-inch M1 Max (G13C) 4B (N=8)
 - [r98-kv-footprint](r98-kv-footprint/) — R98: KV-cache memory footprint per ctx, Qwen3-4B-Instruct-2507-4bit
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05
