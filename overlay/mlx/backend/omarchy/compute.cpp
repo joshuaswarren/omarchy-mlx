@@ -776,6 +776,7 @@
 #include "gated_delta_decode_perrow_pfw_conv_norm_bf16.h"
 #include "gated_delta_decode_perrow_pf_conv_gqa_bf16.h"
 #include "gated_delta_decode_perrow_pf_conv_norm_gqa_bf16.h"
+#include "gated_delta_decode_perrow_pf_conv_norm_gqa_burst_bf16.h"
 #include "gated_delta_prefill_bf16.h"
 #include "gated_delta_prefill_legacy_bf16.h"
 #include "gated_delta_prefill_coopmat_bf16.h"
@@ -3520,6 +3521,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gated_delta_decode_perrow_pf_conv_norm_gqa_bf16,
           gated_delta_decode_perrow_pf_conv_norm_gqa_bf16_size};
+    case ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurst:
+      return {
+          gated_delta_decode_perrow_pf_conv_norm_gqa_burst_bf16,
+          gated_delta_decode_perrow_pf_conv_norm_gqa_burst_bf16_size};
     case ComputeKernel::GatedDeltaDecodeStateBF16:
       return {gated_delta_decode_state_bf16, gated_delta_decode_state_bf16_size};
     case ComputeKernel::GatedDeltaDecodeGqaStateBF16:

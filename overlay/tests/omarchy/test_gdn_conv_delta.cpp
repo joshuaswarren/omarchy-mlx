@@ -432,6 +432,44 @@ TEST_CASE("the fused conv + delta + gated norm is one dispatch at unequal head c
   CHECK_MESSAGE(one.dispatches == 1, "the fused op did not collapse the sequence into one dispatch");
 }
 
+TEST_CASE("the conv tap burst returns the tap loop's bits at unequal head counts") {
+  CHECK(omarchy::gdn_conv_burst_default("Apple M1 (G13G B1)"));
+  CHECK(omarchy::gdn_conv_burst_default("Apple M1 Max (G13C C0)"));
+  CHECK_FALSE(omarchy::gdn_conv_burst_default("Apple M2 Max (G14C B1)"));
+  CHECK_FALSE(omarchy::gdn_conv_burst_default("AMD Radeon RX 9070 (RADV GFX1201)"));
+  if (!have_gpu()) return;
+  setenv("MLX_OMARCHY_GDN_COALESCED", "0", 1);  // the per-row kernel on every part
+  Stream s = gpu_stream();
+  // Signed zeros are equal to array_equal, so compare the words.
+  auto same_bits = [&](const array& a, const array& b) {
+    const Dtype word = a.dtype() == float32 ? uint32 : uint16;
+    return array_equal(view(a, word, s), view(b, word, s), s).item<bool>();
+  };
+  // Qwen3.8-9B has 16 key and 32 value heads, 27B has 16 and 48.
+  for (int hv : {32, 48}) {
+    for (uint32_t seed : {11u, 12u, 13u}) {
+      Inputs in = make_inputs(seed, 0.2f, s, 16, hv);
+      if (seed == 13u) {  // all products are -0.0: the loop's sum is +0.0
+        in.conv_state = full(in.conv_state.shape(), array(-0.0f, bfloat16), s);
+        in.qkv = full(in.qkv.shape(), array(-0.0f, bfloat16), s);
+        in.weight = abs(in.weight, s);
+        eval({in.conv_state, in.qkv, in.weight});
+      }
+      setenv("MLX_OMARCHY_GDN_CONV_BURST", "0", 1);
+      Run loop = fused(in, s, true, 16);
+      setenv("MLX_OMARCHY_GDN_CONV_BURST", "1", 1);
+      Run burst = fused(in, s, true, 16);
+      REQUIRE(burst.out.size() == 3);
+      CHECK(burst.dispatches == loop.dispatches);
+      for (int i = 0; i < 3; ++i) {
+        CHECK_MESSAGE(same_bits(burst.out[i], loop.out[i]), "output ", i, ", hv ", hv, ", seed ", seed);
+      }
+    }
+  }
+  unsetenv("MLX_OMARCHY_GDN_CONV_BURST");
+  unsetenv("MLX_OMARCHY_GDN_COALESCED");
+}
+
 TEST_CASE("the fused GDN op rejects invalid head ratios before dispatch") {
   if (!have_gpu()) return;
   Stream s = gpu_stream();

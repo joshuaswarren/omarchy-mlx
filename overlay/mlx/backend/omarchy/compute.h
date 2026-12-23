@@ -3337,6 +3337,11 @@ enum class ComputeKernel : uint16_t {
   LogSumExpLanesMergeF32,
   LogSumExpLanesMergeF16,
   LogSumExpLanesMergeBF16,
+  // GatedDeltaDecodeConvNormBF16PfGqa with the conv taps of q, k and v loaded
+  // in one burst (gated_delta_decode_perrow_pf.comp -DGDN_CONV_BURST4), four
+  // taps only, bit-identical. Appended before Count so earlier ComputeKernel
+  // ids stay stable.
+  GatedDeltaDecodeConvNormBF16PfGqaBurst,
   Count,
 };
 

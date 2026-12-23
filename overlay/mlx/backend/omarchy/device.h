@@ -1009,6 +1009,17 @@ inline bool gdn_pf_wide_default(const std::string& device_name, int hk, int hv) 
   if (!gdn_bf16a_untiled_default(device_name, hk, hv)) return false;
   return hv == hk;
 }
+// Where the fused conv + delta + norm decode step for unequal head counts and a bf16 A_log
+// (GatedDeltaDecodeConvNormBF16PfGqa: Qwen3.8-9B, 27B) loads its conv taps in one burst
+// (GatedDeltaDecodeConvNormBF16PfGqaBurst). In the tap loop every value load sits behind the
+// `tap < km1` branch, so each load waits for the one before it. The burst build is bit-identical.
+// G13 only: no other part was measured. MLX_OMARCHY_GDN_CONV_BURST=0/1 overrides. Pure.
+inline bool gdn_conv_burst_default(const std::string& device_name) {
+  return device_name.find("G13G") != std::string::npos ||
+      device_name.find("G13C") != std::string::npos ||
+      device_name.find("G13D") != std::string::npos;
+}
+
 
 // The fused GatedDelta conv + delta + gated norm op (fast::gdn_conv_delta_update with the gated norm folded in, the MLX_OMARCHY_GDN_CONV_DELTA value 2)
 // runs by default on the 13-inch (Apple M1, G13G) and the 14-inch (Apple M2 Max, G14C). The 13-inch 2B decode measured +0.51 percent (5 of 5 pairs faster,
