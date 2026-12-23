@@ -42,7 +42,7 @@
   "timeline_events_dropped": 0,
   "timeline_busy_events_dropped": 0,
   "source_sha256": {
-    "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp": "920d3cc7d6f0cbcbb9af3fa430bde229fc68728a50f48af697215a4e4857a951",
+    "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp": "4b75ef6a7ea376debe0172ac457274aad99c2afd436a021b0fc69f80820f2ceb",
     "overlay/mlx/backend/omarchy/shaders/swiglu.comp": "c5b46c78c02c30ae7a3bf5128866f486545fa11672b373896593abb8aefed374",
     "overlay/tests/omarchy/test_sg8_prefill_swiglu.cpp": "f88c40d28c880041626ac1f03361056be41e388634473573355c42238b75efb8"
   },

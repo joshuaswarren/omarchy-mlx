@@ -230,6 +230,13 @@ const uint CHUNK_K = 64u;
 #else
 #define STEP_K 16
 #endif
+// Direct-load A as plain buffer reads issued one MAC step ahead of use.
+#ifdef A_AHEAD
+#if !defined(X_F32) || !defined(FULL_M) || defined(CMAT16)
+#error "A_AHEAD is for the X_F32 FullM/ShiftM 8x8 builds"
+#endif
+#define A_PAIR(i) vec2(input_x.values[i], input_x.values[(i) + 1u])
+#endif
 #ifdef CMAT16
 const uint MAT = 16u;
 #else
@@ -625,13 +632,41 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
     x_row_ptr[rb] = x_slice + r0 * params.matrix_k;
   }
 #endif
+#ifdef A_AHEAD
+  // coopMatLoad from a buffer redoes 64-bit address math per load, so A is
+  // read with plain indexing. A lane must hold two neighbours of one row:
+  // check it on a matrix of cell numbers, and turn the output into NaN
+  // rather than return wrong numbers on a driver that lays it out otherwise.
+  if (g_lid < MAT * MAT) {
+    w_s[g_lid] = float(g_lid);
+  }
+  barrier();
+  uint a_ptr[SUBGROUP_ROW_BLOCKS];
+  bool a_pairs;
+  {
+    coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> cells;
+    coopMatLoad(cells, w_s, 0u, MAT, gl_CooperativeMatrixLayoutRowMajor);
+    const uint cell = uint(cells[0]);
+    a_pairs = cells.length() == 2 && cell % 2u == 0u &&
+        uint(cells[1]) == cell + 1u;
+    for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+      a_ptr[rb] = x_row_ptr[rb] + (cell / MAT) * params.matrix_k + cell % MAT;
+    }
+  }
+  barrier();
+#endif
 
   coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>
       acc[SUBGROUP_ROW_BLOCKS][COL_BLOCKS];
   for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
     for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+#ifdef A_AHEAD
+      acc[rb][cb] = coopmat<float, gl_ScopeSubgroup, MAT, MAT,
+          gl_MatrixUseAccumulator>(a_pairs ? 0.0 : uintBitsToFloat(0x7fc00000u));
+#else
       acc[rb][cb] = coopmat<float, gl_ScopeSubgroup, MAT, MAT,
           gl_MatrixUseAccumulator>(0.0);
+#endif
     }
   }
 
@@ -952,12 +987,25 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
       }
 #else
 #ifdef FULL_M
+#ifdef A_AHEAD
+      vec2 a_next[SUBGROUP_ROW_BLOCKS];
+      for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+        a_next[rb] = A_PAIR(a_ptr[rb] + k_base);
+      }
+#endif
       for (uint ks = 0u; ks < STEP_K / MAT; ++ks) {
         coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA>
             mat_a[SUBGROUP_ROW_BLOCKS];
         coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> mat_b[4];
         for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
-#ifdef X_F32
+#ifdef A_AHEAD
+          mat_a[rb][0] = a_next[rb].x;
+          mat_a[rb][1] = a_next[rb].y;
+          // Request the next step's A before this step's multiplies.
+          if (ks + 1u < STEP_K / MAT) {
+            a_next[rb] = A_PAIR(a_ptr[rb] + k_base + (ks + 1u) * MAT);
+          }
+#elif defined(X_F32)
           coopMatLoad(
               mat_a[rb], input_x.values,
               x_row_ptr[rb] + k_base + ks * MAT,
