@@ -1,0 +1,56 @@
+== profile <run-dir>/prof9b.jsonl
+   device=Apple M1 Max (G13C C0) period=1.0ns valid_bits=64 timing=dt1
+   wheel=0.32.4.dev202612170328+diag.b17bef9 tag=diag.b17bef9
+   calibrated floor=83ns (32 lone-submit samples)
+   dispatches=22113 submissions=146 joins=1
+   phases=['load_start', 'load_done', 'prefill_start', 'prefill_done', 'decode_start', 'tok', 'decode_done']
+
+== GPU busy fraction: 60.10% (busy 2843.210ms / span 4731.127ms)
+   raw intra-submission timestamp intervals (included in dt1 busy): n=21971 total=527.752ms p50=28.1us p90=32.6us p99=38.5us max=151.2us
+   gaps inter-submission: n=141 total=1887.917ms p50=268.3us p90=320.8us p99=22.819ms max=1806.364ms
+   gap histogram (ns decade: count): {'1e10': 1, '1e6': 137, '1e7': 1, '1e8': 2}
+
+== top kernels by cumulative GPU time
+   QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb n=8064   total=842.519ms  share= 29.6% mean=104.5us   p50=115.2us
+   QmmVecQ4SwigluBF16R2S16W2Fast n=4032   total=837.828ms  share= 29.5% mean=207.8us   p50=210.1us
+   QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M n=3024   total=377.882ms  share= 13.3% mean=125.0us   p50=127.5us
+   GatedDeltaDecodeConvNormBF16PfGqa n=3024   total=265.877ms  share=  9.4% mean=87.9us    p50=90.9us
+   QmmVecQ4WordSubgroupBF16R2S32W2FastB1 n=126    total=230.220ms  share=  8.1% mean=1.827ms   p50=1.826ms
+   QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M n=1008   total=112.673ms  share=  4.0% mean=111.8us   p50=113.3us
+   QmmVecQ4Batch7W2InlineS8BF16 n=243    total=62.246ms   share=  2.2% mean=256.2us   p50=250.1us
+   SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Split n=568    total=35.990ms   share=  1.3% mean=63.4us    p50=65.8us
+   SdpaDecodeOnlineRopeOutgateSg32BF16Hd256 n=440    total=25.773ms   share=  0.9% mean=58.6us    p50=61.2us
+   FastRmsNormAppleBF16       n=127    total=7.090ms    share=  0.2% mean=55.8us    p50=55.9us
+   LogSumExpChunkBF16         n=126    total=7.006ms    share=  0.2% mean=55.6us    p50=54.9us
+   GatedDeltaPrefillBF16      n=24     total=6.004ms    share=  0.2% mean=250.2us   p50=212.0us
+   FastAddRmsNormAppleBF16    n=62     total=3.468ms    share=  0.1% mean=55.9us    p50=57.4us
+   ArgReduceChunkBF16         n=126    total=3.339ms    share=  0.1% mean=26.5us    p50=26.1us
+   BinaryVecBF16              n=117    total=3.151ms    share=  0.1% mean=26.9us    p50=20.7us
+   dependency proxy [decode]: 15000/20999 consecutive pairs fully disjoint (71.4% - compute-binding disjointness only; transfer/fill/alias deps invisible, not a barrier-correctness bound)
+   dependency proxy [all]: 15577/22112 consecutive pairs fully disjoint (70.4% - compute-binding disjointness only; transfer/fill/alias deps invisible, not a barrier-correctness bound)
+
+== host-side costs (instrumented)
+   join wait    n=1 total=212.6us p50=212.6us p90=212.6us max=212.6us
+   join inval   n=1 total=125ns p50=125ns max=125ns
+   submit()     n=146 total=251.658ms p50=1.710ms max=2.693ms
+   dispatch record (host) n=22113 total=75336.397ms p50=3.340ms mean=3.407ms
+
+== dispatches per submission (in submit order)
+   [1, 81, 66, 73, 69, 66, 72, 77, 74, 71, 66, 72, 77, 74, 6, 127, 41, 0, 0, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 168, 0, 0]
+
+== dependency-barrier decisions (MLX_OMARCHY_GATED_BARRIERS)
+   dispatch barriers: emitted=21554 skipped=559 (2.5% skipped)
+   all nodes incl. transfer/fill: emitted=22224 skipped=612
+
+== per host-marker window (a dispatch sits in its submission's
+   window; records flush late at joins; windows are NOT
+   semantic phases - an async pipeline can submit the next
+   decode step before the first token yields, so boundary
+   work lands in the earlier window)
+   decode: dispatches=21000 gpu_busy=2732.488ms joins=0 join_wait_total=0ns
+   load: dispatches=1 gpu_busy=0ns joins=1 join_wait_total=212.6us
+   prefill: dispatches=1112 gpu_busy=110.722ms joins=0 join_wait_total=0ns
+   dispatches/decode-interval: 165.4 (21000 over 127 inter-token intervals; the first decode submit may sit in the prefill window)
+   submissions/decode-interval: 1.0 (127 over 127 intervals)
+   join wait per decode-interval: 0ns
+   dispatch barriers/decode-interval: 164.4 (20875 emitted over 127 intervals)
