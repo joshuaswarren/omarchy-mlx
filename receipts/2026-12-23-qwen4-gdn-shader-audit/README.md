@@ -3,7 +3,7 @@
 Base commit: `b020347d0539d2957a96439e49c8c6c08b5ac24f`. Looked for NaN/Inf/denormal faults, odd sequence lengths and shared-memory races.
 
 Three defects are fixed here. Four hazards are listed and not changed. **Nothing in this receipt ran on a GPU.** The runs used lavapipe
-(llvmpipe, LLVM 15.0.6, x86_64), and the changed C++ tests have not been compiled or run.
+(llvmpipe, LLVM 15.0.6, x86_64). CI built `omarchy_fast_ops_tests` and syntax-checked `test_indexer_select.cpp`; the new cases have not been run.
 
 ## Fixed
 
