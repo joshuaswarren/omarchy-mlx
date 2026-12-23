@@ -438,8 +438,19 @@ TEST_CASE("the conv tap burst returns the tap loop's bits at unequal head counts
   CHECK_FALSE(omarchy::gdn_conv_burst_default("Apple M2 Max (G14C B1)"));
   CHECK_FALSE(omarchy::gdn_conv_burst_default("AMD Radeon RX 9070 (RADV GFX1201)"));
   if (!have_gpu()) return;
-  setenv("MLX_OMARCHY_GDN_COALESCED", "0", 1);  // the per-row kernel on every part
   Stream s = gpu_stream();
+  auto run = [&](const Inputs& in, const char* burst, omarchy::ComputeKernel want) {
+    setenv("MLX_OMARCHY_GDN_COALESCED", "0", 1);  // the per-row kernel on every part
+    setenv("MLX_OMARCHY_GDN_CONV_BURST", burst, 1);
+    Run r = fused(in, s, true, 16);
+    unsetenv("MLX_OMARCHY_GDN_CONV_BURST");
+    unsetenv("MLX_OMARCHY_GDN_COALESCED");
+    // Equal bits prove nothing if both runs took the same kernel. The counter stays at -1 when
+    // libmlx is a separate library with its own copy of it.
+    const int64_t ran = omarchy::trace::counters().last_dispatched_kernel.load();
+    if (ran >= 0) CHECK_EQ(ran, static_cast<int64_t>(want));
+    return r;
+  };
   // Signed zeros are equal to array_equal, so compare the words.
   auto same_bits = [&](const array& a, const array& b) {
     const Dtype word = a.dtype() == float32 ? uint32 : uint16;
@@ -455,10 +466,8 @@ TEST_CASE("the conv tap burst returns the tap loop's bits at unequal head counts
         in.weight = abs(in.weight, s);
         eval({in.conv_state, in.qkv, in.weight});
       }
-      setenv("MLX_OMARCHY_GDN_CONV_BURST", "0", 1);
-      Run loop = fused(in, s, true, 16);
-      setenv("MLX_OMARCHY_GDN_CONV_BURST", "1", 1);
-      Run burst = fused(in, s, true, 16);
+      Run loop = run(in, "0", omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqa);
+      Run burst = run(in, "1", omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurst);
       REQUIRE(burst.out.size() == 3);
       CHECK(burst.dispatches == loop.dispatches);
       for (int i = 0; i < 3; ++i) {
@@ -466,8 +475,6 @@ TEST_CASE("the conv tap burst returns the tap loop's bits at unequal head counts
       }
     }
   }
-  unsetenv("MLX_OMARCHY_GDN_CONV_BURST");
-  unsetenv("MLX_OMARCHY_GDN_COALESCED");
 }
 
 TEST_CASE("the fused GDN op rejects invalid head ratios before dispatch") {
