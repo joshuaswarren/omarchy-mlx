@@ -1,4 +1,4 @@
-# 2026-12-17 vibe-rx9070: ResNorm serial-tail (A) + Q4 DRAM burst locality (B) — both FALSIFIED profile-first (receipts-only, no code change) (RSI-1 #12799/#13295)
+# 2026-12-17 vibe-rx9070: ResNorm serial tail (A) bounded below the gate by estimate + Q4 DRAM burst locality (B) FALSIFIED profile-first (receipts-only, no code change) (RSI-1 #12799/#13295)
 
 Date: 2026-12-17 (UTC). Hardware (generic citation): AMD Radeon RX 9070 eGPU
 (RADV GFX1201, Mesa RADV, M2 Max Linux host, USB4). Model:
@@ -8,8 +8,9 @@ diag build of current `origin/main` (`0.32.4.dev...+diag.fe957bca4c`). All GPU
 runs under the host's single-GPU flock. Host kept >= 15G free. No worktree
 named `wt-*`; no kernel/driver/boot changes — userspace profile/analysis only.
 
-This is a **receipts-only** PR: no code changes. Both target levers were
-falsified on the mandatory profile-first pass plus a bit-exactness bound, so
+This is a **receipts-only** PR: no code changes. Lever (B) was falsified on the mandatory
+profile-first pass; lever (A) is bounded below the default-on gate by an
+estimate only (not measured) plus a bit-exactness bound, so
 no candidate wheel was built and no 12-leg ABBA is meaningful (there is no
 arm to compare). Gates run clean on the untouched tree:
 `scripts/ci/fused_parity_gate.py check` -> "51 gated kernels, 4 tolerances,
@@ -104,5 +105,5 @@ levers do not clear the bar:
 
 No code change shipped. Gates: `fused_parity_gate.py check` clean,
 `proofs/verify_pin.py` 13/13 pins match. Prior falsified levers not repeated:
-#2499 staging ring, #2501/#2503/#2522 occupancy flips, #2510/#2511 pipe-depth,
+#2499 staging ring, #2501/#2503 occupancy flips, #2510/#2511 pipe-depth,
 #2512 prologue-norm, #2518 greedy-word; #2522 Swiglu P2Up is inconclusive (see Step 3), not falsified.
