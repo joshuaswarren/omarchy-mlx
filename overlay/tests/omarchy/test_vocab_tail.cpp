@@ -549,6 +549,8 @@ TEST_CASE("lane-split logsumexp: bytes equal the single-workgroup kernel") {
   }
   unsetenv("MLX_OMARCHY_LSE_LANES");
   set_flags(std::nullopt);
+  // The pure part rules below read the per-eval env cache.
+  omarchy::env_note_eval();
 }
 
 TEST_CASE("vocab tail default: the part rule") {
