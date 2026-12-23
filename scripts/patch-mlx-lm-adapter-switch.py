@@ -168,12 +168,13 @@ _PEFT_UNSUPPORTED_OPTIONS = (
 # (pissa, olora, corda, ...) rewrite them, so A and B only fit that rewritten base.
 _PEFT_BASE_PRESERVING_INITS = ("eva", "gaussian", "nora", "orthogonal")
 _PEFT_TENSOR_KEY = _re_adapter_switch.compile(
-    r"base_model\\.model\\.(.+)\\.(lora_A\\.weight|lora_B\\.weight|lora_magnitude_vector)"
+    r"base_model\\.model\\.(.+)\\.(lora_A\\.weight|lora_B\\.weight|lora_magnitude_vector|base_layer\\.weight)"
 )
 _PEFT_TENSOR_NAMES = {
     "lora_A.weight": "lora_a",
     "lora_B.weight": "lora_b",
     "lora_magnitude_vector": "m",
+    "base_layer.weight": "base",
 }
 _PEFT_LAYER_PATH = _re_adapter_switch.compile(
     r"(?:(?:model|language_model)\\.)*layers\\.(\\d+)\\.(.+)"
@@ -221,7 +222,7 @@ def _peft_lora_modules(
         if match is None:
             raise ValueError(f"Unsupported PEFT adapter tensor {key!r} in {adapter_dir}")
         path, kind = match.groups()
-        if kind != "lora_magnitude_vector":
+        if kind in ("lora_A.weight", "lora_B.weight"):
             if len(value.shape) != 2:
                 raise ValueError(
                     f"PEFT adapter tensor {key!r} must be 2-D, got shape {tuple(value.shape)}"
@@ -236,10 +237,19 @@ def _peft_lora_modules(
     expected = {"lora_a", "lora_b"} | ({"m"} if config.get("use_dora") else set())
     modules = {}
     for path, module_tensors in tensors.items():
+        # PEFT saves a copy of the frozen base layer when lm_head is a target. Its
+        # shape differs from the LoRA pair's only if training resized the vocabulary.
+        base = module_tensors.pop("base", None)
         if set(module_tensors) != expected:
             raise ValueError(
                 f"PEFT adapter module {path!r} has tensors {sorted(module_tensors)}, "
                 f"expected {sorted(expected)}"
+            )
+        layer_shape = (module_tensors["lora_b"].shape[1], module_tensors["lora_a"].shape[0])
+        if base is not None and tuple(base.shape) != layer_shape:
+            raise ValueError(
+                f"PEFT adapter module {path!r} has a resized base layer: "
+                f"{tuple(base.shape)}, expected {layer_shape}"
             )
         rank = _peft_pattern_value(config.get("rank_pattern"), path, config.get("r"))
         alpha = _peft_pattern_value(

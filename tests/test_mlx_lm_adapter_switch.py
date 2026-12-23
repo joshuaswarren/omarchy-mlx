@@ -1072,7 +1072,9 @@ _Q0 = "base_model.model.model.layers.0.self_attn.q_proj"
         ({"use_dora": True}, {}, "expected .*'m'"),
         ({}, {f"{_Q0}.lora_magnitude_vector": [[1.0, 1.0]]}, "has tensors"),
         ({}, {f"{_Q0}.lora_B.weight": None}, "has tensors"),
-        ({}, {f"{_Q0}.base_layer.weight": PEFT_A}, "Unsupported PEFT adapter tensor"),
+        ({}, {f"{_Q0}.base_layer.weight": [*PEFT_A, [0.0, 0.0]]}, "resized base layer"),
+        ({}, {f"{_Q0}.base_layer.bias": PEFT_A}, "Unsupported PEFT adapter tensor"),
+        ({}, {"base_model.model.lm_head.base_layer.weight": PEFT_A}, "has tensors"),
         ({}, {"model.layers.0.self_attn.q_proj.lora_A.weight": PEFT_A}, "Unsupported PEFT adapter tensor"),
         (
             {},
@@ -1099,6 +1101,25 @@ def test_peft_refusals_keep_the_active_adapter(tmp_path, monkeypatch, config, ex
     assert model(x) == out
     assert str(bad.resolve()) not in provider._adapter_registry.resident_adapters
     assert len(load_calls) == 1
+
+
+def test_peft_copy_of_the_frozen_base_layer_is_ignored(tmp_path, monkeypatch):
+    # save_pretrained adds this copy by default when lm_head is a LoRA target.
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    plain = _write_peft_adapter(tmp_path / "plain")
+    copy = _write_peft_adapter(
+        tmp_path / "copy", {**_peft_weights(), f"{_Q0}.base_layer.weight": [[9.0, 9.0], [9.0, 9.0]]}
+    )
+    provider = server_mod.ModelProvider(_cli_args())
+    x = _FakeTensor([[1.0, -2.0]])
+    model, _ = provider.load("default_model", None, "default_model")
+    base = model(x)
+    provider.load("default_model", str(plain), "default_model")
+    want = model(x)
+    provider.load("default_model", str(copy), "default_model")
+    assert model(x) == want
+    provider.load("default_model", "", "default_model")
+    assert model(x) == base
 
 
 def test_peft_config_without_safetensors_names_the_missing_file(tmp_path, monkeypatch):
