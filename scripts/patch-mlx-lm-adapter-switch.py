@@ -17,20 +17,35 @@ ModelProvider so:
 - A request with no adapter restores the exact original unwrapped base module
   objects, giving bit-for-bit identical output to unadapted base and keeping
   every quantized fast path intact.
+- Both adapter formats load: mlx-lm's own (adapters.safetensors) and Hugging
+  Face PEFT LoRA/DoRA (adapter_model.safetensors), with no conversion step.
+  PEFT scaling is lora_alpha / r, or lora_alpha / sqrt(r) with use_rslora, and
+  rank_pattern / alpha_pattern apply per module. A PEFT option or tensor that
+  this path cannot reproduce is an error, never a partly applied adapter.
 - Full fine-tune adapters (fine_tune_type == "full") fall back to _load().
 - Invalid/missing adapters fail atomically without mutating the active model.
 - Kill switch: MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0 restores upstream reload.
 
 Supports both the mlx-lm 0.31.3 and 0.32.x server.py shapes.
-Idempotent; refuses unrecognized content. Usage: patch <venv>
+Idempotent; upgrades the mlx-lm-format-only version of this patch in place;
+refuses unrecognized content. Usage: patch <venv>
 """
 
 import glob
+import hashlib
 import sys
 
 MARKER = "class _OmarchyAdapterRegistry:"
 
-HELPER_BLOCK = '''import os as _os_adapter_switch
+# sha256 of the HELPER_BLOCK an earlier version of this patch wrote (mlx-lm
+# adapter format only): an upgrade replaces that block with the one below.
+PREVIOUS_HELPER_SHA256 = (
+    "2c382342915f30b50ab4e9588bde80c9d1b09dbf72889bbe3f19c80bd98c0a66"
+)
+
+HELPER_BLOCK = '''import math as _math_adapter_switch
+import os as _os_adapter_switch
+import re as _re_adapter_switch
 from collections import OrderedDict as _AdapterOrderedDict
 
 _INPLACE_ADAPTER_SWITCH = (
@@ -133,6 +148,114 @@ def _wrap_base_module_for_lora(layer, config: Dict[str, Any], use_dora: bool = F
     return lora_cls.from_base(layer, r=rank, scale=scale, dropout=dropout)
 
 
+# PEFT LoraConfig options that change inference in a way lora_a/lora_b/m on a
+# linear layer cannot express. All are unset or false in a plain LoRA config.
+_PEFT_UNSUPPORTED_OPTIONS = (
+    "alora_invocation_tokens",
+    "arrow_config",
+    "kasa_config",
+    "layer_replication",
+    "lora_bias",
+    "modules_to_save",
+    "monteclora_config",
+    "target_parameters",
+    "trainable_token_indices",
+    "use_bdlora",
+    "use_qalora",
+    "velora_config",
+)
+# String init_lora_weights modes that leave the base weights alone. The others
+# (pissa, olora, corda, ...) rewrite them, so A and B only fit that rewritten base.
+_PEFT_BASE_PRESERVING_INITS = ("eva", "gaussian", "nora", "orthogonal")
+_PEFT_TENSOR_KEY = _re_adapter_switch.compile(
+    r"base_model\\.model\\.(.+)\\.(lora_A\\.weight|lora_B\\.weight|lora_magnitude_vector)"
+)
+_PEFT_TENSOR_NAMES = {
+    "lora_A.weight": "lora_a",
+    "lora_B.weight": "lora_b",
+    "lora_magnitude_vector": "m",
+}
+_PEFT_LAYER_PATH = _re_adapter_switch.compile(
+    r"(?:(?:model|language_model)\\.)*layers\\.(\\d+)\\.(.+)"
+)
+
+
+def _is_peft_config(config: Dict[str, Any]) -> bool:
+    return "peft_type" in config and not isinstance(
+        config.get("lora_parameters"), dict
+    )
+
+
+def _peft_pattern_value(pattern: Optional[Dict[str, Any]], path: str, default):
+    # Same rule as peft.utils.other.get_pattern_key: first key that matches the
+    # whole path or a dotted suffix of it, as a regular expression.
+    for key, value in (pattern or {}).items():
+        if _re_adapter_switch.match(rf"(.*\\.)?({key})$", path):
+            return value
+    return default
+
+
+def _peft_lora_modules(
+    config: Dict[str, Any], weights: Dict[str, Any], adapter_dir: Path
+) -> Dict[str, Tuple[Dict[str, Any], Dict[str, Any]]]:
+    """Map each PEFT module path to (mlx-lm LoRA parameters, mlx-lm tensors)."""
+    peft_type = str(config["peft_type"]).upper()
+    if peft_type != "LORA":
+        raise ValueError(
+            f"PEFT adapter at {adapter_dir} has peft_type {peft_type!r}; only LORA is supported"
+        )
+    unsupported = [name for name in _PEFT_UNSUPPORTED_OPTIONS if config.get(name)]
+    if (config.get("bias") or "none") != "none":
+        unsupported.append(f"bias={config['bias']}")
+    init = config.get("init_lora_weights")
+    if isinstance(init, str) and init.lower() not in _PEFT_BASE_PRESERVING_INITS:
+        unsupported.append(f"init_lora_weights={init}")
+    if unsupported:
+        raise ValueError(
+            f"PEFT adapter at {adapter_dir} uses unsupported options: {', '.join(unsupported)}"
+        )
+
+    tensors: Dict[str, Dict[str, Any]] = {}
+    for key, value in weights.items():
+        match = _PEFT_TENSOR_KEY.fullmatch(key)
+        if match is None:
+            raise ValueError(f"Unsupported PEFT adapter tensor {key!r} in {adapter_dir}")
+        path, kind = match.groups()
+        if kind != "lora_magnitude_vector":
+            if len(value.shape) != 2:
+                raise ValueError(
+                    f"PEFT adapter tensor {key!r} must be 2-D, got shape {tuple(value.shape)}"
+                )
+            # PEFT stores A as (r, in) and B as (out, r); mlx-lm multiplies by
+            # (in, r) and (r, out). Copy once so decode never reads a strided view.
+            value = mx.contiguous(value.T)
+        tensors.setdefault(path, {})[_PEFT_TENSOR_NAMES[kind]] = value
+    if not tensors:
+        raise ValueError(f"PEFT adapter at {adapter_dir} has no LoRA tensors")
+
+    expected = {"lora_a", "lora_b"} | ({"m"} if config.get("use_dora") else set())
+    modules = {}
+    for path, module_tensors in tensors.items():
+        if set(module_tensors) != expected:
+            raise ValueError(
+                f"PEFT adapter module {path!r} has tensors {sorted(module_tensors)}, "
+                f"expected {sorted(expected)}"
+            )
+        rank = _peft_pattern_value(config.get("rank_pattern"), path, config.get("r"))
+        alpha = _peft_pattern_value(
+            config.get("alpha_pattern"), path, config.get("lora_alpha")
+        )
+        if type(rank) is not int or rank <= 0:
+            raise ValueError(f"PEFT adapter module {path!r} has invalid rank {rank!r}")
+        if type(alpha) not in (int, float):
+            raise ValueError(
+                f"PEFT adapter module {path!r} has invalid lora_alpha {alpha!r}"
+            )
+        divisor = _math_adapter_switch.sqrt(rank) if config.get("use_rslora") else rank
+        modules[path] = ({"rank": rank, "scale": alpha / divisor}, module_tensors)
+    return modules
+
+
 class _OmarchyAdapterRegistry:
     """Keep base weights loaded and switch resident LoRA/DoRA layers in place."""
 
@@ -209,6 +332,47 @@ class _OmarchyAdapterRegistry:
 
         return targets
 
+    def _select_peft_targets(self, peft_paths) -> Dict[str, Tuple[str, Any]]:
+        """Map each PEFT module path to (path, linear layer) on the loaded model."""
+        import mlx.nn as nn
+
+        path_to_module = {
+            path: mod for path, mod in self._model.named_modules() if path
+        }
+        id_to_path = {id(mod): path for path, mod in path_to_module.items()}
+        layers = list(getattr(self._model, "layers", ()))
+
+        selected: Dict[str, Tuple[str, Any]] = {}
+        claimed: Dict[str, str] = {}
+        for peft_path in peft_paths:
+            # Text-only and multimodal checkpoints nest the same decoder under
+            # different model./language_model. prefixes.
+            candidates = [peft_path, f"language_model.{peft_path}"]
+            match = _PEFT_LAYER_PATH.fullmatch(peft_path)
+            if match is not None and int(match.group(1)) < len(layers):
+                layer_path = id_to_path.get(id(layers[int(match.group(1))]))
+                if layer_path is not None:
+                    candidates.append(f"{layer_path}.{match.group(2)}")
+            path = next((c for c in candidates if c in path_to_module), None)
+            if path is None:
+                raise ValueError(
+                    f"PEFT adapter module {peft_path!r} does not exist on the loaded model"
+                )
+            module = path_to_module[path]
+            if not isinstance(module, (nn.Linear, nn.QuantizedLinear)):
+                raise ValueError(
+                    f"PEFT adapter module {peft_path!r} is a {type(module).__name__}; "
+                    "only linear layers are supported"
+                )
+            if path in claimed:
+                raise ValueError(
+                    f"PEFT adapter modules {claimed[path]!r} and {peft_path!r} "
+                    f"both map to {path!r}"
+                )
+            claimed[path] = peft_path
+            selected[peft_path] = (path, module)
+        return selected
+
     def _load_adapter(self, adapter_key: str) -> Dict[str, Any]:
         adapter_dir = Path(adapter_key)
         if not adapter_dir.is_dir():
@@ -220,7 +384,8 @@ class _OmarchyAdapterRegistry:
             config = json.load(fid)
         if not isinstance(config, dict):
             raise ValueError(f"Adapter config must be a JSON object: {config_file}")
-        if not isinstance(config.get("lora_parameters"), dict):
+        is_peft = _is_peft_config(config)
+        if not is_peft and not isinstance(config.get("lora_parameters"), dict):
             raise ValueError(f"Adapter config missing lora_parameters object: {config_file}")
 
         fine_tune_type = str(config.get("fine_tune_type", "lora"))
@@ -228,56 +393,73 @@ class _OmarchyAdapterRegistry:
             raise ValueError(
                 f"In-place adapter switching supports lora/dora, got {fine_tune_type!r}"
             )
-        weights_file = adapter_dir / "adapters.safetensors"
+        weights_file = adapter_dir / (
+            "adapter_model.safetensors" if is_peft else "adapters.safetensors"
+        )
         if not weights_file.is_file():
             raise FileNotFoundError(f"Adapter weights not found: {weights_file}")
 
         weights = mx.load(str(weights_file))
         if not isinstance(weights, dict):
             raise ValueError(f"Adapter weights must be a mapping: {weights_file}")
+        peft_modules = (
+            _peft_lora_modules(config, weights, adapter_dir) if is_peft else {}
+        )
 
         prev_key = self._active_key
         if prev_key is not None:
             self._bind(None)
 
         try:
-            num_layers = config.get("num_layers", -1)
-            lora_params = dict(config["lora_parameters"])
-            use_dora = fine_tune_type == "dora"
-            targets = self._select_targets(num_layers, lora_params)
-            if not targets:
-                raise ValueError(
-                    f"Adapter at {adapter_dir} selected no target layers on the loaded model"
-                )
-
-            target_paths = {p for p, _ in targets}
             weights_by_target: Dict[str, List[Tuple[str, Any]]] = {}
-            for w_key, w_val in weights.items():
-                parent_path, sep, rel_key = w_key.rpartition(".")
-                if sep and parent_path in target_paths:
-                    if rel_key in ("linear", "embedding"):
-                        raise ValueError(
-                            f"Adapter weight {w_key!r} attempts to overwrite base layer weights"
-                        )
-                    weights_by_target.setdefault(parent_path, []).append(
-                        (rel_key, w_val)
+            if is_peft:
+                use_dora = bool(config.get("use_dora"))
+                targets = []
+                params_by_target = {}
+                selected = self._select_peft_targets(peft_modules)
+                for peft_path, (full_path, base_mod) in selected.items():
+                    params, tensors = peft_modules[peft_path]
+                    targets.append((full_path, base_mod))
+                    params_by_target[full_path] = params
+                    weights_by_target[full_path] = list(tensors.items())
+            else:
+                use_dora = fine_tune_type == "dora"
+                num_layers = config.get("num_layers", -1)
+                lora_params = dict(config["lora_parameters"])
+                targets = self._select_targets(num_layers, lora_params)
+                if not targets:
+                    raise ValueError(
+                        f"Adapter at {adapter_dir} selected no target layers on the loaded model"
                     )
-                    continue
-                for full_path, _ in targets:
-                    pref = full_path + "."
-                    if w_key.startswith(pref):
-                        rel_sub = w_key[len(pref) :]
-                        if rel_sub.startswith(("linear.", "embedding.")) or rel_sub in (
-                            "linear",
-                            "embedding",
-                        ):
+
+                target_paths = {p for p, _ in targets}
+                params_by_target = dict.fromkeys(target_paths, lora_params)
+                for w_key, w_val in weights.items():
+                    parent_path, sep, rel_key = w_key.rpartition(".")
+                    if sep and parent_path in target_paths:
+                        if rel_key in ("linear", "embedding"):
                             raise ValueError(
                                 f"Adapter weight {w_key!r} attempts to overwrite base layer weights"
                             )
-                        weights_by_target.setdefault(full_path, []).append(
-                            (rel_sub, w_val)
+                        weights_by_target.setdefault(parent_path, []).append(
+                            (rel_key, w_val)
                         )
-                        break
+                        continue
+                    for full_path, _ in targets:
+                        pref = full_path + "."
+                        if w_key.startswith(pref):
+                            rel_sub = w_key[len(pref) :]
+                            if rel_sub.startswith(("linear.", "embedding.")) or rel_sub in (
+                                "linear",
+                                "embedding",
+                            ):
+                                raise ValueError(
+                                    f"Adapter weight {w_key!r} attempts to overwrite base layer weights"
+                                )
+                            weights_by_target.setdefault(full_path, []).append(
+                                (rel_sub, w_val)
+                            )
+                            break
 
             new_slots: Dict[str, Tuple[Any, Any, bool, Any]] = {}
             adapter_modules: Dict[str, Any] = {}
@@ -290,7 +472,7 @@ class _OmarchyAdapterRegistry:
                     new_slots[full_path] = (parent, key, is_list, base_mod)
 
                 lora_mod = _wrap_base_module_for_lora(
-                    base_mod, lora_params, use_dora=use_dora
+                    base_mod, params_by_target[full_path], use_dora=use_dora
                 )
                 if hasattr(lora_mod, "eval"):
                     lora_mod.eval()
@@ -490,8 +672,14 @@ LOAD_NEW = '''    def load(self, model_path, adapter_path=None, draft_model_path
 def patch_text(text: str, path: str = "<memory>") -> tuple[str, str]:
     """Patch mlx_lm/server.py source text. Returns (new_text, status)."""
     if MARKER in text:
-        if LOAD_NEW in text and INIT_NEW in text and HELPER_BLOCK in text:
-            return text, "already patched"
+        if LOAD_NEW in text and INIT_NEW in text:
+            if HELPER_BLOCK in text:
+                return text, "already patched"
+            start = text.find("import os as _os_adapter_switch\n")
+            end = text.find(CLASS_ANCHOR) + len(CLASS_ANCHOR)
+            previous = text[start:end].encode("utf-8")
+            if hashlib.sha256(previous).hexdigest() == PREVIOUS_HELPER_SHA256:
+                return text[:start] + HELPER_BLOCK + text[end:], "upgraded"
         raise RuntimeError(
             f"patched content not recognized in {path}; refusing to patch"
         )
@@ -550,7 +738,7 @@ def main(argv=None) -> int:
         return 0
     with open(path, "w", encoding="utf-8") as fid:
         fid.write(new_text)
-    print("patched:", path)
+    print(f"{status}:", path)
     return 0
 
 

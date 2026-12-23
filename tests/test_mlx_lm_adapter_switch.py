@@ -12,13 +12,19 @@ and the runtime invariants of _OmarchyAdapterRegistry + ModelProvider:
 - invalid / mismatched / base-overwriting adapters fail atomically without
   mutating the active model;
 - LRU eviction bounds resident adapter count without reloading base;
-- full fine-tune and MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0 fall back cleanly.
+- full fine-tune and MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0 fall back cleanly;
+- Hugging Face PEFT adapters (adapter_model.safetensors) load without conversion,
+  scale by lora_alpha / r, swap with mlx-lm adapters, and reset to exact base;
+- PEFT options and tensors the loader cannot reproduce are refused atomically.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.util
 import json
+import math
 import py_compile
 import re
 import subprocess
@@ -425,6 +431,16 @@ class _FakeLoRALinear(_FakeModule):
         return y + (self.scale * z)
 
 
+class _FakeDoRALinear(_FakeLoRALinear):
+    @staticmethod
+    def from_base(linear: _FakeLinear, r: int = 2, dropout: float = 0.0, scale: float = 1.0):
+        out_dim, in_dim = linear.weight.shape
+        mod = _FakeDoRALinear(in_dim, out_dim, r=r, dropout=dropout, scale=scale)
+        mod.linear = linear
+        mod.m = _FakeTensor([[1.0] * out_dim])
+        return mod
+
+
 class _FakeSwitchLinear(_FakeModule):
     pass
 
@@ -527,6 +543,7 @@ def _load_patched_server_module(
 
     fake_mx_core.load = _fake_mx_load
     fake_mx_core.eval = _fake_mx_eval
+    fake_mx_core.contiguous = lambda a: a
 
     fake_mx_nn = types.ModuleType("mlx.nn")
     fake_mx_nn.Module = _FakeModule
@@ -551,7 +568,7 @@ def _load_patched_server_module(
     fake_lora.LoRASwitchLinear = _FakeLoRALinear
     fake_lora.LoRAEmbedding = _FakeLoRALinear
     fake_dora = types.ModuleType("mlx_lm_testpkg.tuner.dora")
-    fake_dora.DoRALinear = _FakeLoRALinear
+    fake_dora.DoRALinear = _FakeDoRALinear
     fake_dora.DoRAEmbedding = _FakeLoRALinear
 
     fake_utils = types.ModuleType("mlx_lm_testpkg.utils")
@@ -854,3 +871,256 @@ def test_kill_switch_and_full_finetune_fallback(tmp_path, monkeypatch):
         ("base-model", str(full_ft.resolve())),
         ("base-model", None),
     ]
+
+
+# ---------------------------------------------------------------------------
+# Hugging Face PEFT adapters (adapter_config.json + adapter_model.safetensors).
+
+# Asymmetric on purpose: a missing transpose or swapped A/B changes the output.
+PEFT_A = [[0.5, -0.25], [0.125, 1.0]]
+PEFT_B = [[1.0, 0.5], [-2.0, 0.75]]
+
+
+def _peft_weights(
+    layers=range(4), module="self_attn.q_proj", prefix="model.layers", a=PEFT_A, b=PEFT_B
+) -> dict[str, list[list[float]]]:
+    w = {}
+    for i in layers:
+        stem = f"base_model.model.{prefix}.{i}.{module}"
+        w[f"{stem}.lora_A.weight"] = a
+        w[f"{stem}.lora_B.weight"] = b
+    return w
+
+
+def _write_peft_adapter(adapter_dir: Path, weights=None, **config) -> Path:
+    adapter_dir.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "peft_type": "LORA",
+        "r": 2,
+        "lora_alpha": 8,
+        "lora_dropout": 0.1,
+        "target_modules": ["q_proj"],
+        "bias": "none",
+        "init_lora_weights": True,
+        "modules_to_save": None,
+        "use_dora": False,
+        "use_rslora": False,
+        "rank_pattern": {},
+        "alpha_pattern": {},
+        **config,
+    }
+    (adapter_dir / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    (adapter_dir / "adapter_model.safetensors").write_text(
+        json.dumps(_peft_weights() if weights is None else weights), encoding="utf-8"
+    )
+    return adapter_dir
+
+
+def _matvec(matrix, vec):
+    return [sum(m * v for m, v in zip(row, vec, strict=True)) for row in matrix]
+
+
+def _peft_reference(model, x, scales, a=PEFT_A, b=PEFT_B):
+    """PEFT's forward, W x + scale * B (A x) on q_proj, without the loader's layout."""
+    h = list(x)
+    for layer, scale in zip(model.layers, scales, strict=True):
+        q = layer.self_attn.q_proj
+        base = getattr(q, "linear", q).weight.rows
+        delta = _matvec(b, _matvec(a, h))
+        h = [w + scale * d for w, d in zip(_matvec(base, h), delta, strict=True)]
+        h = _matvec(layer.self_attn.v_proj.weight.rows, h)
+    return h
+
+
+@pytest.mark.parametrize(
+    "config,scales",
+    [
+        ({}, [4.0] * 4),
+        ({"lora_alpha": 3}, [1.5] * 4),
+        ({"use_rslora": True}, [8 / math.sqrt(2)] * 4),
+        ({"alpha_pattern": {"q_proj": 2}}, [1.0] * 4),
+        ({"alpha_pattern": {r"layers\.[01]\.self_attn\.q_proj": 2}}, [1.0, 1.0, 4.0, 4.0]),
+        # "proj" is not a whole path component, so the pattern must not match.
+        ({"alpha_pattern": {"proj": 2}}, [4.0] * 4),
+    ],
+    ids=["alpha/r", "fractional", "rslora", "alpha_pattern", "alpha_regex", "no_partial_name"],
+)
+def test_peft_adapter_scaling_matches_peft_forward(tmp_path, monkeypatch, config, scales):
+    server_mod, load_calls, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter = _write_peft_adapter(tmp_path / "peft", **config)
+    provider = server_mod.ModelProvider(_cli_args())
+    model, _ = provider.load("default_model", str(adapter), "default_model")
+
+    assert [layer.self_attn.q_proj.scale for layer in model.layers] == pytest.approx(scales)
+    got = model(_FakeTensor([[1.0, -2.0]])).tolist()[0]
+    assert got == pytest.approx(_peft_reference(model, [1.0, -2.0], scales))
+    assert load_calls == [("base-model", None)]
+
+
+def test_peft_rank_pattern_sets_rank_and_scale_per_module(tmp_path, monkeypatch):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    weights = _peft_weights(layers=range(1, 4))
+    weights.update(_peft_weights(layers=[0], a=[[0.5, -0.25]], b=[[1.0], [-2.0]]))
+    adapter = _write_peft_adapter(
+        tmp_path / "peft", weights, rank_pattern={"layers.0.self_attn.q_proj": 1}
+    )
+    provider = server_mod.ModelProvider(_cli_args())
+    model, _ = provider.load("default_model", str(adapter), "default_model")
+    assert [layer.self_attn.q_proj.scale for layer in model.layers] == [8.0, 4.0, 4.0, 4.0]
+    assert model.layers[0].self_attn.q_proj.lora_a.shape == (2, 1)
+
+
+@pytest.mark.parametrize("stub", [SERVER_STUB_031, SERVER_STUB_032], ids=["0.31.3", "0.32.0"])
+def test_peft_hot_swap_with_mlx_adapter_and_clean_reset(tmp_path, monkeypatch, stub):
+    server_mod, load_calls, eval_calls = _load_patched_server_module(tmp_path, monkeypatch, stub=stub)
+    peft_q = _write_peft_adapter(tmp_path / "peft_q")
+    peft_v = _write_peft_adapter(
+        tmp_path / "peft_v", _peft_weights(layers=[3], module="self_attn.v_proj")
+    )
+    native = _write_adapter(
+        tmp_path / "native", weights=_adapter_a_weights(0.25), keys=["self_attn.q_proj"]
+    )
+
+    provider = server_mod.ModelProvider(_cli_args())
+    x = _FakeTensor([[1.0, -2.0]])
+    model, _ = provider.load("default_model", None, "default_model")
+    modules = dict(model.named_modules())
+    outputs = {"": model(x)}
+    order = [peft_q, native, peft_v, "", peft_q, peft_v, native, ""]
+    for adapter in order:
+        swapped, _ = provider.load("default_model", str(adapter), "default_model")
+        assert swapped is model
+        out = model(x)
+        assert outputs.setdefault(str(adapter), out) == out
+    assert len({str(o.rows) for o in outputs.values()}) == 4
+
+    # One base load, one tensor load per adapter, and the exact base objects back.
+    assert load_calls == [("base-model", None)]
+    assert len(eval_calls) == 3
+    restored = dict(model.named_modules())
+    assert restored.keys() == modules.keys()
+    assert all(restored[path] is modules[path] for path in modules)
+
+
+def test_peft_dora_loads_magnitude_vector(tmp_path, monkeypatch):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    weights = _peft_weights(layers=[2])
+    stem = "base_model.model.model.layers.2.self_attn.q_proj"
+    weights[f"{stem}.lora_magnitude_vector"] = [[1.5, 0.5]]
+    adapter = _write_peft_adapter(tmp_path / "dora", weights, use_dora=True)
+    provider = server_mod.ModelProvider(_cli_args())
+    model, _ = provider.load("default_model", str(adapter), "default_model")
+    q_proj = model.layers[2].self_attn.q_proj
+    assert isinstance(q_proj, _FakeDoRALinear)
+    assert q_proj.m.rows == [[1.5, 0.5]]
+
+
+@pytest.mark.parametrize("prefix", ["model.layers", "model.language_model.layers"])
+def test_peft_paths_resolve_on_multimodal_nesting(tmp_path, monkeypatch, prefix):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+
+    class _Nested(_FakeModule):
+        def __init__(self):
+            super().__init__()
+            self.language_model = _FakeTransformer()
+
+        @property
+        def layers(self):
+            return self.language_model.layers
+
+    model = _Nested()
+    registry = server_mod._OmarchyAdapterRegistry(model)
+    adapter = _write_peft_adapter(tmp_path / "peft", _peft_weights(prefix=prefix))
+    registry.activate(str(adapter))
+    assert all(isinstance(la.self_attn.q_proj, _FakeLoRALinear) for la in model.layers)
+
+    vision = _write_peft_adapter(
+        tmp_path / "vision", _peft_weights(prefix="model.vision_tower.layers")
+    )
+    with pytest.raises(ValueError, match="does not exist on the loaded model"):
+        registry.activate(str(vision))
+    assert registry.active_adapter == str(adapter)
+
+
+def test_mlx_adapter_config_with_leftover_peft_keys_stays_mlx(tmp_path, monkeypatch):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter = _write_adapter(
+        tmp_path / "converted", weights=_adapter_a_weights(0.25), keys=["self_attn.q_proj"], scale=3.0
+    )
+    config = json.loads((adapter / "adapter_config.json").read_text(encoding="utf-8"))
+    config.update(peft_type="LORA", r=2, lora_alpha=64)
+    (adapter / "adapter_config.json").write_text(json.dumps(config), encoding="utf-8")
+    provider = server_mod.ModelProvider(_cli_args())
+    model, _ = provider.load("default_model", str(adapter), "default_model")
+    assert model.layers[0].self_attn.q_proj.scale == 3.0
+
+
+_Q0 = "base_model.model.model.layers.0.self_attn.q_proj"
+
+
+@pytest.mark.parametrize(
+    "config,extra,match",
+    [
+        ({"peft_type": "IA3"}, {}, "only LORA"),
+        ({"modules_to_save": ["lm_head"]}, {}, "modules_to_save"),
+        ({"bias": "all"}, {}, "bias=all"),
+        ({"init_lora_weights": "pissa_niter_4"}, {}, "init_lora_weights=pissa_niter_4"),
+        ({"layer_replication": [[0, 2]]}, {}, "layer_replication"),
+        ({"r": 0}, {}, "invalid rank 0"),
+        ({"r": 4}, {}, "does not match expected"),
+        ({"lora_alpha": None}, {}, "invalid lora_alpha None"),
+        ({"use_dora": True}, {}, "expected .*'m'"),
+        ({}, {f"{_Q0}.lora_magnitude_vector": [[1.0, 1.0]]}, "has tensors"),
+        ({}, {f"{_Q0}.lora_B.weight": None}, "has tensors"),
+        ({}, {f"{_Q0}.base_layer.weight": PEFT_A}, "Unsupported PEFT adapter tensor"),
+        ({}, {"model.layers.0.self_attn.q_proj.lora_A.weight": PEFT_A}, "Unsupported PEFT adapter tensor"),
+        (
+            {},
+            {k.replace("layers.0", "layers.9"): v for k, v in _peft_weights(layers=[0]).items()},
+            "does not exist on the loaded model",
+        ),
+        ({}, _peft_weights(layers=[0], module="self_attn"), "only linear layers"),
+        ({}, _peft_weights(layers=[0], prefix="layers"), "both map to"),
+    ],
+)
+def test_peft_refusals_keep_the_active_adapter(tmp_path, monkeypatch, config, extra, match):
+    server_mod, load_calls, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    good = _write_peft_adapter(tmp_path / "good")
+    weights = {k: v for k, v in {**_peft_weights(), **extra}.items() if v is not None}
+    bad = _write_peft_adapter(tmp_path / "bad", weights, **config)
+
+    provider = server_mod.ModelProvider(_cli_args())
+    x = _FakeTensor([[1.0, 1.0]])
+    model, _ = provider.load("default_model", str(good), "default_model")
+    out, key = model(x), provider.model_key
+    with pytest.raises(ValueError, match=match):
+        provider.load("default_model", str(bad), "default_model")
+    assert provider.model_key == key
+    assert model(x) == out
+    assert str(bad.resolve()) not in provider._adapter_registry.resident_adapters
+    assert len(load_calls) == 1
+
+
+def test_peft_config_without_safetensors_names_the_missing_file(tmp_path, monkeypatch):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter = _write_peft_adapter(tmp_path / "peft")
+    (adapter / "adapter_model.safetensors").rename(adapter / "adapter_model.bin")
+    provider = server_mod.ModelProvider(_cli_args())
+    with pytest.raises(FileNotFoundError, match="adapter_model.safetensors"):
+        provider.load("default_model", str(adapter), "default_model")
+
+
+def test_patcher_upgrades_only_the_known_previous_helper_block(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("patch_adapter_switch", PATCHER)
+    patcher = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(patcher)
+    fresh, _ = patcher.patch_text(SERVER_STUB_031)
+    previous_block = patcher.HELPER_BLOCK.replace("import math as _math_adapter_switch\n", "")
+    previous_block = previous_block.replace("_PEFT_LAYER_PATH", "_OLDER_NAME")
+    installed = fresh.replace(patcher.HELPER_BLOCK, previous_block)
+    with pytest.raises(RuntimeError, match="refusing"):
+        patcher.patch_text(installed)
+    monkeypatch.setattr(
+        patcher, "PREVIOUS_HELPER_SHA256", hashlib.sha256(previous_block.encode()).hexdigest()
+    )
+    assert patcher.patch_text(installed) == (fresh, "upgraded")
