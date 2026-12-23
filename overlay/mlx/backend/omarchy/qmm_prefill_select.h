@@ -448,6 +448,33 @@ inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
                : K::QmmPrefillCoopmatBF16X32FullNLdsPad;
 }
 
+// Load-ahead twin of a K64 FullM/ShiftM tile, where one exists: reads the
+// activation with plain indexing one MAC step before use. Bit-identical.
+// Default on G14C, the only part it is measured on;
+// MLX_OMARCHY_QMM_LOAD_AHEAD=1/0 overrides. Pure.
+inline omarchy::ComputeKernel qmm_load_ahead_kernel(
+    const std::string& device_name,
+    omarchy::ComputeKernel kernel) {
+  using K = omarchy::ComputeKernel;
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_LOAD_AHEAD");
+  if (env != nullptr ? env[0] != '1'
+                     : device_name.find("G14C") == std::string::npos) {
+    return kernel;
+  }
+  switch (kernel) {
+    case K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM:
+      return K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead;
+    case K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM:
+      return K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead;
+    case K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM:
+      return K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead;
+    case K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM:
+      return K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead;
+    default:
+      return kernel;
+  }
+}
+
 // Staged-x (Xbf16) twin of the 64/128-row picks above: the staged
 // x_s tile zero-fills rows past matrix_m, so the FULL_M/SHIFT_M tail
 // variants and the CHEAP/N1 twins collapse into one canonical staged

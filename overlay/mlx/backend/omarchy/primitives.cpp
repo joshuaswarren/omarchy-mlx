@@ -19522,6 +19522,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                   full_m,
                   shift_m,
                   n1);
+              qmm_kernel = omarchy::qmm_load_ahead_kernel(
+                  coopmat_caps.device_name, qmm_kernel);
               if (n1) {
                 grid_x = n_groups * m_groups;
                 grid_y = 1u;

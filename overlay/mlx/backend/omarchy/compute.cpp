@@ -894,6 +894,10 @@
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_ahead.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_ahead.h"
+#include "qmm_coopmat_sg4_x32_fn_g4_pad_k64_fm_ahead.h"
+#include "qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms_ahead.h"
 #include "gated_delta_decode_bf16.h"
 #include "gated_delta_decode_perrow_bf16.h"
 #include "gated_delta_decode_perrow_pf_bf16.h"
@@ -6534,6 +6538,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1_size};
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1:
       return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_ahead, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_ahead_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_ahead, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_ahead_size};
+    case ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead:
+      return {qmm_coopmat_sg4_x32_fn_g4_pad_k64_fm_ahead, qmm_coopmat_sg4_x32_fn_g4_pad_k64_fm_ahead_size};
+    case ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead:
+      return {qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms_ahead, qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms_ahead_size};
     case ComputeKernel::QmmVecQ4ResNormBF16:
       return {qmm_vec_q4_resnorm_bf16, qmm_vec_q4_resnorm_bf16_size};
     case ComputeKernel::QmmVecQ4OutgateResNormBF16:
