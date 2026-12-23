@@ -39,7 +39,7 @@ jobs:
           .venv/bin/pip install -q -r requirements-dev.txt
       - name: keep build dirs out of squeal's change list
         run: |
-          { echo ".venv/"; echo "squeal-parts/"; echo "squeal-results-*.json.gz"; echo "squeal-run.json"; } >> .git/info/exclude
+          { echo ".venv/"; echo "squeal-parts/"; echo "squeal-results-*.json.gz"; echo "squeal-run.json"; } >> "$(git rev-parse --git-path info/exclude)"
       - name: record the tests/ suite
         id: record
         # `squeal run pytest` runs the whole "pytest" check group of
