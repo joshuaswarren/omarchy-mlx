@@ -222,6 +222,15 @@
 #include "logsumexp_combine_f32.h"
 #include "logsumexp_combine_f16.h"
 #include "logsumexp_combine_bf16.h"
+#include "logsumexp_lanes_max_f32.h"
+#include "logsumexp_lanes_max_f16.h"
+#include "logsumexp_lanes_max_bf16.h"
+#include "logsumexp_lanes_sum_f32.h"
+#include "logsumexp_lanes_sum_f16.h"
+#include "logsumexp_lanes_sum_bf16.h"
+#include "logsumexp_lanes_merge_f32.h"
+#include "logsumexp_lanes_merge_f16.h"
+#include "logsumexp_lanes_merge_bf16.h"
 #include "reduce_row_f16.h"
 #include "reduce_row_f32.h"
 #include "hadamard_bf16.h"
@@ -2058,6 +2067,14 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // int8_matmul_f32coop.comp: 128 threads = four 32-lane subgroups,
     // each owning a 32x32 quarter of the 64x64 tile.
     case ComputeKernel::Int8MatmulF32CoopOp:
+    // logsumexp_lanes.comp wide passes: 128 threads = four 32-lane
+    // subgroups; the lane map and the segment shuffles assume 32.
+    case ComputeKernel::LogSumExpLanesMaxF32:
+    case ComputeKernel::LogSumExpLanesMaxF16:
+    case ComputeKernel::LogSumExpLanesMaxBF16:
+    case ComputeKernel::LogSumExpLanesSumF32:
+    case ComputeKernel::LogSumExpLanesSumF16:
+    case ComputeKernel::LogSumExpLanesSumBF16:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
@@ -6430,6 +6447,24 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {logsumexp_combine_f16, logsumexp_combine_f16_size};
     case ComputeKernel::LogSumExpCombineBF16:
       return {logsumexp_combine_bf16, logsumexp_combine_bf16_size};
+    case ComputeKernel::LogSumExpLanesMaxF32:
+      return {logsumexp_lanes_max_f32, logsumexp_lanes_max_f32_size};
+    case ComputeKernel::LogSumExpLanesMaxF16:
+      return {logsumexp_lanes_max_f16, logsumexp_lanes_max_f16_size};
+    case ComputeKernel::LogSumExpLanesMaxBF16:
+      return {logsumexp_lanes_max_bf16, logsumexp_lanes_max_bf16_size};
+    case ComputeKernel::LogSumExpLanesSumF32:
+      return {logsumexp_lanes_sum_f32, logsumexp_lanes_sum_f32_size};
+    case ComputeKernel::LogSumExpLanesSumF16:
+      return {logsumexp_lanes_sum_f16, logsumexp_lanes_sum_f16_size};
+    case ComputeKernel::LogSumExpLanesSumBF16:
+      return {logsumexp_lanes_sum_bf16, logsumexp_lanes_sum_bf16_size};
+    case ComputeKernel::LogSumExpLanesMergeF32:
+      return {logsumexp_lanes_merge_f32, logsumexp_lanes_merge_f32_size};
+    case ComputeKernel::LogSumExpLanesMergeF16:
+      return {logsumexp_lanes_merge_f16, logsumexp_lanes_merge_f16_size};
+    case ComputeKernel::LogSumExpLanesMergeBF16:
+      return {logsumexp_lanes_merge_bf16, logsumexp_lanes_merge_bf16_size};
     case ComputeKernel::GatherQmmWord2BF16:
       return {gather_qmm_word2_bf16, gather_qmm_word2_bf16_size};
     case ComputeKernel::GatherQmmWord2F16:

@@ -3325,6 +3325,18 @@ enum class ComputeKernel : uint16_t {
   // ComputeKernel ids stay stable.
   IndexerScoreRowBF16,
   IndexerScoreRowF32,
+  // Lane-split LogSumExp for long rows (logsumexp_lanes.comp): bit-identical
+  // to LogSumExp*, 256 serial lanes spread over many workgroups. Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  LogSumExpLanesMaxF32,
+  LogSumExpLanesMaxF16,
+  LogSumExpLanesMaxBF16,
+  LogSumExpLanesSumF32,
+  LogSumExpLanesSumF16,
+  LogSumExpLanesSumBF16,
+  LogSumExpLanesMergeF32,
+  LogSumExpLanesMergeF16,
+  LogSumExpLanesMergeBF16,
   Count,
 };
 

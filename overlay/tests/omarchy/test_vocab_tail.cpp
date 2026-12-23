@@ -477,6 +477,80 @@ TEST_CASE("chunked logsumexp: route gate and fallback bytes") {
   CHECK(launched == 1);
 }
 
+// Raw output bytes of one LogSumExp over the last axis.
+static std::vector<uint8_t> lse_bytes(
+    const array& x, uint64_t* launched, const Stream& stream) {
+  uint64_t before = dispatches();
+  array r = logsumexp(x, std::vector<int>{-1}, false, stream);
+  r.eval();
+  omarchy::get_command_encoder(stream).synchronize();
+  *launched = dispatches() - before;
+  const uint8_t* p = r.data<uint8_t>();
+  return std::vector<uint8_t>(p, p + r.nbytes());
+}
+
+static bool lse_lanes_capable() {
+  const auto& caps = omarchy::device(0).capabilities();
+  constexpr VkSubgroupFeatureFlags ops = VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  return (caps.subgroup_size == 32u ||
+          caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & ops) == ops;
+}
+
+TEST_CASE("lane-split logsumexp: bytes equal the single-workgroup kernel") {
+  if (!compute_available() || !lse_lanes_capable()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_flags(false);
+  for (Dtype dtype : dtypes()) {
+    for (int cols : {8192, 8193, 32000, 128256, 151936, 248320}) {
+      for (int rows : {1, 3}) {
+        // Kinds past the shared patterns: maximum exactly 0 and a sum in
+        // (1, 2), so the result is log(1.x) and shows the last bits of the
+        // sum. In the shared patterns the final rounding hides them.
+        for (int kind = 0; kind < kLsePatterns + 4; ++kind) {
+          CAPTURE(dtype);
+          CAPTURE(cols);
+          CAPTURE(rows);
+          CAPTURE(kind);
+          std::vector<float> values;
+          for (int r = 0; r < rows; ++r) {
+            auto row = lse_pattern(kind, cols, 100u + kind * 7u + r);
+            if (kind >= kLsePatterns) {
+              for (auto& x : row) {
+                x = x / 3.0f - std::log(static_cast<float>(cols)) - 1.5f;
+              }
+              row[(kind * 7919 + r) % cols] = 0.0f;
+            }
+            values.insert(values.end(), row.begin(), row.end());
+          }
+          Input in = make_input(values, rows, cols, dtype, stream);
+          uint64_t serial_launched = 0;
+          uint64_t lanes_launched = 0;
+          setenv("MLX_OMARCHY_LSE_LANES", "0", 1);
+          auto serial = lse_bytes(in.x, &serial_launched, stream);
+          setenv("MLX_OMARCHY_LSE_LANES", "1", 1);
+          auto lanes = lse_bytes(in.x, &lanes_launched, stream);
+          CHECK(serial_launched == 1);
+          CHECK(lanes_launched == 3);
+          CHECK(serial == lanes);
+        }
+      }
+    }
+  }
+  // Short and very long rows keep the single-workgroup kernel.
+  for (int cols : {4096, 8191, 1048577}) {
+    Input in = make_input(lse_pattern(0, cols, 9), 1, cols, float32, stream);
+    uint64_t launched = 0;
+    lse_bytes(in.x, &launched, stream);
+    CHECK(launched == 1);
+  }
+  unsetenv("MLX_OMARCHY_LSE_LANES");
+  set_flags(std::nullopt);
+}
+
 TEST_CASE("vocab tail default: the part rule") {
   CHECK(omarchy::vocab_tail_chunked_default("Apple M1 Max (G13C C0)"));
   CHECK(omarchy::vocab_tail_chunked_default("Apple M2 Max (G14C B1)"));
@@ -485,6 +559,14 @@ TEST_CASE("vocab tail default: the part rule") {
   CHECK(omarchy::vocab_tail_chunked_default("Apple M3 (G15G B1)"));
   CHECK(omarchy::vocab_tail_chunked_default(""));
   CHECK_FALSE(omarchy::vocab_tail_chunked_default("Apple M1 (G13G B1)"));
+  // The chunked ArgMax index is exact, so it is on everywhere. The exact
+  // lane-split LogSumExp replaces the chunked one where that one is off.
+  for (const char* part :
+       {"Apple M1 (G13G B1)", "Apple M1 Max (G13C C0)", "Apple M2 Max (G14C B1)", ""}) {
+    CHECK(omarchy::argreduce_chunked_default(part));
+    CHECK(omarchy::lse_lanes_default_part(part) !=
+          omarchy::vocab_tail_chunked_default(part));
+  }
 }
 
 TEST_CASE("resnorm vec default: the part rule and env override") {
@@ -522,12 +604,15 @@ TEST_CASE("vocab tail default: unset flags follow the part, a set flag wins") {
   }
   Stream stream = gpu_stream();
   Input in = make_input(pattern(0, 20000, 5), 1, 20000, float32, stream);
-  bool on = omarchy::vocab_tail_chunked_default(omarchy::device(0).capabilities().device_name);
+  const std::string& part = omarchy::device(0).capabilities().device_name;
+  const uint64_t lse_default = omarchy::vocab_tail_chunked_default(part) ? 2u
+      : omarchy::lse_lanes_default_part(part) && lse_lanes_capable()     ? 3u
+                                                                         : 1u;
   for (bool arg : {true, false}) {
     const char* name = arg ? "MLX_OMARCHY_ARGREDUCE_CHUNKED" : "MLX_OMARCHY_LSE_CHUNKED";
     unsetenv("MLX_OMARCHY_ARGREDUCE_CHUNKED");
     unsetenv("MLX_OMARCHY_LSE_CHUNKED");
-    CHECK(tail_launches(in.x, arg, stream) == (on ? 2u : 1u));
+    CHECK(tail_launches(in.x, arg, stream) == (arg ? 2u : lse_default));
     setenv(name, "0", 1);
     CHECK(tail_launches(in.x, arg, stream) == 1);
     setenv(name, "1", 1);
@@ -545,13 +630,15 @@ TEST_CASE("vocab tail default: bf16 logits preserve serial parity") {
   }
   Stream stream = gpu_stream();
   constexpr int cols = 248320;
-  bool on = omarchy::vocab_tail_chunked_default(
-      omarchy::device(0).capabilities().device_name);
+  const std::string& part = omarchy::device(0).capabilities().device_name;
+  bool chunked = omarchy::vocab_tail_chunked_default(part);
+  bool lanes = !chunked && omarchy::lse_lanes_default_part(part) &&
+      lse_lanes_capable();
   Input in = make_input(pattern(2, cols, 17), 1, cols, bfloat16, stream);
   for (bool is_max : {true, false}) {
     auto serial = run_arg(in.x, is_max, false, stream);
     auto selected = run_arg(in.x, is_max, std::nullopt, stream);
-    CHECK(selected.launched == (on ? 2u : 1u));
+    CHECK(selected.launched == 2u);
     CHECK(selected.index == serial.index);
     CHECK(selected.index[0] == ref_arg(in.stored.data(), cols, is_max));
   }
@@ -560,7 +647,10 @@ TEST_CASE("vocab tail default: bf16 logits preserve serial parity") {
   auto serial = run_lse(logits.x, false, nullptr, stream);
   uint64_t launched = 0;
   auto selected = run_lse(logits.x, std::nullopt, &launched, stream);
-  CHECK(launched == (on ? 2u : 1u));
+  CHECK(launched == (chunked ? 2u : lanes ? 3u : 1u));
+  if (lanes) {
+    CHECK(selected == serial);
+  }
   double ref = ref_lse(logits.stored.data(), cols);
   double old_err = std::fabs(serial[0] - ref);
   double new_err = std::fabs(selected[0] - ref);
