@@ -33505,13 +33505,23 @@ void GdnConvDeltaUpdate::eval_gpu(
                  : omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16Pf)
       : (pf_wide ? omarchy::ComputeKernel::GatedDeltaDecodeConvBF16PfWide
                  : omarchy::ComputeKernel::GatedDeltaDecodeConvBF16Pf);
-  // Same kernel, same bits, conv taps loaded in one burst. The build has the
-  // four taps written out, so any other kernel width keeps the loop.
+  // Same kernel, same bits, conv taps loaded in one burst (mode 1), and the
+  // state walks thirty-two words at a time (mode 2). The builds have the four
+  // taps written out, so any other kernel width keeps the loop.
   if (kernel == omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqa &&
       params.operation == 4u && params.lhs_size == 3u) {
-    const int burst = decode_path_override("MLX_OMARCHY_GDN_CONV_BURST");
-    if (burst < 0 ? omarchy::gdn_conv_burst_default(device_name) : burst != 0) {
-      kernel = omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurst;
+    switch (omarchy::gdn_conv_burst_mode(
+        device_name,
+        encoder.device().capabilities().shader_core_count,
+        static_cast<uint32_t>(Hv))) {
+      case 1:
+        kernel = omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurst;
+        break;
+      case 2:
+        kernel = omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurstWide;
+        break;
+      default:
+        break;
     }
   }
   if (gdn_coal_sg32_ok &&

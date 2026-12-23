@@ -3342,6 +3342,10 @@ enum class ComputeKernel : uint16_t {
   // taps only, bit-identical. Appended before Count so earlier ComputeKernel
   // ids stay stable.
   GatedDeltaDecodeConvNormBF16PfGqaBurst,
+  // The burst build with thirty-two state words in flight per round trip in
+  // both walks (-DGDN_PF_WIDE -DGDN_NO_STATE_TILE), bit-identical. Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  GatedDeltaDecodeConvNormBF16PfGqaBurstWide,
   Count,
 };
 
