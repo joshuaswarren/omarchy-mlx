@@ -53,6 +53,11 @@ layout(push_constant) uniform Params {
   uint lhs_offset;
   uint rhs_offset;
   uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
   uint flags;
 } params;
 
@@ -65,9 +70,8 @@ float nan_max(float a, float b) {
 // Flag bit 31 selects the legacy walk: one load per element per memory
 // round trip, identical element order and arithmetic. The prefetch walk
 // (default) issues 16 consecutive steps' loads before the arithmetic
-// consumes them in the same order, so both arms are bit-identical; the
-// chip default (G13 parts other than G13C) and
-// MLX_OMARCHY_LSE_ARGREDUCE_PREFETCH choose the arm.
+// consumes them in the same order, so both arms are bit-identical.
+// MLX_OMARCHY_LSE_ARGREDUCE_PREFETCH=0 selects the legacy walk.
 
 // Each thread walks its strided elements (thread, thread + 256, ...) in
 // ascending order in both passes. The walks below issue the loads of 16

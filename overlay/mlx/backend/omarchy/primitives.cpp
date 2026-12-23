@@ -9311,11 +9311,11 @@ static bool gdn_decode_tile_enabled(omarchy::CommandEncoder& encoder) {
 // unchanged).
 static constexpr uint32_t kWalkLegacyFlag = 0x80000000u;
 
-static bool walk_prefetch_enabled(omarchy::CommandEncoder& encoder) {
-  int override_value =
-      decode_path_override("MLX_OMARCHY_LSE_ARGREDUCE_PREFETCH");
-  return override_value >= 0 ? override_value != 0
-                             : !g13_legacy_part(encoder);
+// On for every part. The G13 parts other than G13C and G13D used to ask for
+// the legacy walk here, but the shaders read the flag from the wrong
+// push-constant word, so they always ran the prefetch walk.
+static bool walk_prefetch_enabled() {
+  return decode_path_override("MLX_OMARCHY_LSE_ARGREDUCE_PREFETCH") != 0;
 }
 
 // Chunked routes for long rows (argreduce_chunk.comp + argreduce_combine.comp,
@@ -9497,7 +9497,7 @@ void dispatch_arg_reduce_suffix(
   params.lhs_offset = checked_item_offset(
       src, src.size(), operation_name, out);
   params.output_offset = checked_item_offset(out, out.size(), operation_name, out);
-  if (!walk_prefetch_enabled(encoder)) {
+  if (!walk_prefetch_enabled()) {
     params.flags |= kWalkLegacyFlag;
   }
   bool chunkable_row = src.dtype() == float32 || src.dtype() == float16 ||
@@ -14277,7 +14277,7 @@ void LogSumExp::eval_gpu(const std::vector<array>& inputs, array& out) {
       src, src.size(), "LogSumExp", out);
   params.output_offset = checked_item_offset(
       out, out.size(), "LogSumExp", out);
-  if (!walk_prefetch_enabled(encoder)) {
+  if (!walk_prefetch_enabled()) {
     params.flags |= kWalkLegacyFlag;
   }
   uint32_t chunks = chunked_flag_enabled(
