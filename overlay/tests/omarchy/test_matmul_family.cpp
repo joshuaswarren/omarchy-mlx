@@ -10481,18 +10481,19 @@ TEST_CASE("gather_qmm_tile_coopmat16_default_part gates to G17C and RADV GFX1201
   omarchy::env_note_eval();
 }
 
-TEST_CASE("gather_qmm_tile_coopmat8_default_part gates to G16S and G14C with per-part row floors") {
+TEST_CASE("gather_qmm_tile_coopmat8_default_part gates to G16S, G14C and G13C with per-part row floors") {
   unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
   omarchy::env_note_eval();
   CHECK(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M4 Pro (G16S B0)"));
   CHECK(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M2 Max (G14C B1)"));
-  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M1 Max (G13C C0)"));
+  CHECK(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M1 (G13G B1)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M2 Pro (G14S B1)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_default_part("Apple M5 Max (G17C B1)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   CHECK(omarchy::gather_qmm_tile_coopmat8_min_rows_per_expert("Apple M2 Max (G14C B1)") == 24u);
   CHECK(omarchy::gather_qmm_tile_coopmat8_min_rows_per_expert("Apple M4 Pro (G16S B0)") == 6u);
+  CHECK(omarchy::gather_qmm_tile_coopmat8_min_rows_per_expert("Apple M1 Max (G13C C0)") == 16u);
   // The f16 build is default only where measured.
   CHECK(omarchy::gather_qmm_tile_coopmat8_f16_default_part("Apple M2 Max (G14C B1)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_f16_default_part("Apple M4 Pro (G16S B0)"));
@@ -10527,18 +10528,22 @@ TEST_CASE("gather_qmm_q4_rows_enabled defaults on G14C only; env 0 kills, any ot
   unsetenv("MLX_OMARCHY_GATHER_Q4_ROWS");
 }
 
-TEST_CASE("gather_qmm_tile_coopmat8_expert_part: G14C default, env switch") {
+TEST_CASE("gather_qmm_tile_coopmat8_expert_part: G14C and G13C default, env switch") {
   unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT");
+  omarchy::env_note_eval();
   CHECK(omarchy::gather_qmm_tile_coopmat8_expert_part("Apple M2 Max (G14C B1)"));
   // Default only where measured.
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_expert_part("Apple M4 Pro (G16S B0)"));
-  CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_expert_part("Apple M1 Max (G13C C0)"));
+  CHECK(omarchy::gather_qmm_tile_coopmat8_expert_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_expert_part("AMD Radeon RX 9070 (RADV GFX1201)"));
   setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT", "0", 1);
+  omarchy::env_note_eval();
   CHECK_FALSE(omarchy::gather_qmm_tile_coopmat8_expert_part("Apple M2 Max (G14C B1)"));
   setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT", "1", 1);
+  omarchy::env_note_eval();
   CHECK(omarchy::gather_qmm_tile_coopmat8_expert_part("Apple M4 Pro (G16S B0)"));
   unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT");
+  omarchy::env_note_eval();
 }
 
 TEST_CASE("gather_qmm_tile_fp_coopmat16 handles sorted nvfp4, mxfp4, and mxfp8 prefill accurately") {
