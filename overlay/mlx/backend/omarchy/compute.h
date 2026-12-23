@@ -3337,6 +3337,12 @@ enum class ComputeKernel : uint16_t {
   LogSumExpLanesMergeF32,
   LogSumExpLanesMergeF16,
   LogSumExpLanesMergeBF16,
+  // GatedDeltaPrefillBF16 with any number of (k, v, beta) steps per query
+  // token (Gated DeltaProduct) and a rectangular state, at Dk = 128 and 64
+  // (shaders/gated_delta_prefill.comp -DPRODUCT). Appended before Count so
+  // earlier ComputeKernel ids stay stable.
+  GatedDeltaProductBF16,
+  GatedDeltaProductK64BF16,
   Count,
 };
 

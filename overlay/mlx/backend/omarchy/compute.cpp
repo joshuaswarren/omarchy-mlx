@@ -778,6 +778,8 @@
 #include "gated_delta_decode_perrow_pf_conv_norm_gqa_bf16.h"
 #include "gated_delta_prefill_bf16.h"
 #include "gated_delta_prefill_legacy_bf16.h"
+#include "gated_delta_product_bf16.h"
+#include "gated_delta_product_k64_bf16.h"
 #include "gated_delta_prefill_coopmat_bf16.h"
 #include "gated_delta_prefill_coopmat_batch_bf16.h"
 #include "gated_delta_prefill_coopmat_split_prep_bf16.h"
@@ -898,6 +900,8 @@
 #include "gated_delta_decode_perrow_pf_bf16.h"
 #include "gated_delta_prefill_bf16.h"
 #include "gated_delta_prefill_legacy_bf16.h"
+#include "gated_delta_product_bf16.h"
+#include "gated_delta_product_k64_bf16.h"
 #include "qmm_fma_precise_f16.h"
 #include "matmul_fma_bf16.h"
 #include "qmm_fma_f16.h"
@@ -4048,6 +4052,11 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gated_delta_prefill_legacy_bf16,
           gated_delta_prefill_legacy_bf16_size};
+    case ComputeKernel::GatedDeltaProductBF16:
+      return {gated_delta_product_bf16, gated_delta_product_bf16_size};
+    case ComputeKernel::GatedDeltaProductK64BF16:
+      return {
+          gated_delta_product_k64_bf16, gated_delta_product_k64_bf16_size};
     case ComputeKernel::GatedDeltaPrefillCoopmatBF16:
       return {
           gated_delta_prefill_coopmat_bf16,
@@ -7152,7 +7161,9 @@ VkPipeline ComputeRuntime::create_pipeline(ComputeKernel kernel) {
   // runs about 1.8x faster in 16-lane subgroups than in the device-wide 32-lane
   // pin (the driver picks 16 for it when unpinned). Where 16 is not legal it
   // keeps the global pin. The legacy build stays on the global pin.
-  if (kernel == ComputeKernel::GatedDeltaPrefillBF16 &&
+  if ((kernel == ComputeKernel::GatedDeltaPrefillBF16 ||
+       kernel == ComputeKernel::GatedDeltaProductBF16 ||
+       kernel == ComputeKernel::GatedDeltaProductK64BF16) &&
       subgroup_size_16_admitted_) {
     return create_pipeline(
         std::span<const uint32_t>{
