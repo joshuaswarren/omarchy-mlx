@@ -17921,6 +17921,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           vec_kernel =
               omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2;
         }
+        if (omarchy::qmm_lm_nib_or_want(caps.device_name)) {
+          vec_kernel = omarchy::qmm_nib_or_twin(vec_kernel);
+        }
       }
     }
     // f16 single-weight W2 twin of the bf16 R2S4W2 pick: uvec2 weight loads
@@ -21792,6 +21795,10 @@ bool dispatch_quantized_gemv_group(
         omarchy::qmm_g14c_fast_only_default_part(
             encoder.device().capabilities().device_name)) {
       sw_k = ComputeKernel::QmmVecQ4SwigluBF16R1S8W2Fast;
+    }
+    if (omarchy::qmm_swiglu_nib_or_want(
+            encoder.device().capabilities().device_name)) {
+      sw_k = omarchy::qmm_nib_or_twin(sw_k);
     }
     encoder.dispatch_compute(
         sw_k,
@@ -32651,6 +32658,9 @@ static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
       omarchy::qmm_word_r2s8w2_p2_want(caps.device_name)) {
     gemv_kernel =
         omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2FastP2;
+  }
+  if (omarchy::qmm_lm_nib_or_want(caps.device_name)) {
+    gemv_kernel = omarchy::qmm_nib_or_twin(gemv_kernel);
   }
   return {gemv_kernel, gemv_groups};
 }

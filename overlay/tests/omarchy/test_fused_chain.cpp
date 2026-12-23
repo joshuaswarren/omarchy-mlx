@@ -4268,6 +4268,96 @@ TEST_CASE("eager q4 decode gemv swiglu r2s19 pipelined p2 variant is bit-exact")
   omarchy::env_note_eval();
 }
 
+TEST_CASE("eager q4 decode gemv nibble-or twins are bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // The QMM_NIB_OR builds paste the exponents of a half-word's four nibbles
+  // with one or instead of four adds, so each arm must match its base tile
+  // on every bit. Env pins force the geometry; where a runner does not admit
+  // it the base id check skips the twin id check, never the bit compare.
+  struct Tile {
+    std::string name;
+    bool head;
+    int n;
+    int k;
+    std::vector<std::pair<const char*, const char*>> pins;
+    omarchy::ComputeKernel base;
+    omarchy::ComputeKernel twin;
+  };
+  using K = omarchy::ComputeKernel;
+  const std::vector<Tile> tiles{
+      {"swiglu r2s8", false, 6144, 2048,
+       {{"MLX_OMARCHY_SWIGLU_R1", "0"}, {"MLX_OMARCHY_SWIGLU_R2S16", "0"},
+        {"MLX_OMARCHY_SWIGLU_R2S19", "0"}, {"MLX_OMARCHY_SWIGLU_R2S32", "0"},
+        {"MLX_OMARCHY_QMM_FAST_ONLY", "1"}},
+       K::QmmVecQ4SwigluBF16R2S8W2Fast, K::QmmVecQ4SwigluBF16R2S8W2FastNor},
+      {"swiglu r2s16", false, 4096, 2048,
+       {{"MLX_OMARCHY_SWIGLU_R1", "0"}, {"MLX_OMARCHY_SWIGLU_R2S16", "1"},
+        {"MLX_OMARCHY_SWIGLU_R2S19", "0"}, {"MLX_OMARCHY_SWIGLU_R2S32", "0"}},
+       K::QmmVecQ4SwigluBF16R2S16W2Fast, K::QmmVecQ4SwigluBF16R2S16W2FastNor},
+      {"swiglu r2s19", false, 9728, 2560,
+       {{"MLX_OMARCHY_SWIGLU_R1", "0"}, {"MLX_OMARCHY_SWIGLU_R2S16", "0"},
+        {"MLX_OMARCHY_SWIGLU_R2S19", "1"}, {"MLX_OMARCHY_SWIGLU_R2S19_P2", "0"}},
+       K::QmmVecQ4SwigluBF16R2S19W2Fast, K::QmmVecQ4SwigluBF16R2S19W2FastNor},
+      {"head r2s32", true, 65536, 512,
+       {{"MLX_OMARCHY_LM_R2S32", "1"}, {"MLX_OMARCHY_LM_R2S16", "0"},
+        {"MLX_OMARCHY_G14C_FAST_ONLY", "1"}},
+       K::QmmVecQ4WordSubgroupBF16R2S32W2FastB1,
+       K::QmmVecQ4WordSubgroupBF16R2S32W2FastB1Nor}};
+  setenv("MLX_OMARCHY_FUSED_GEMV_SWIGLU", "1", 1);
+  for (const auto& tile : tiles) {
+    CAPTURE(tile.name);
+    for (const auto& [key, value] : tile.pins) {
+      setenv(key, value, 1);
+    }
+    auto gate = make_linear(tile.n, tile.k, bfloat16, stream);
+    auto up = make_linear(tile.head ? 64 : tile.n, tile.k, bfloat16, stream);
+    array x = astype(
+        random::normal(Shape{1, 1, tile.k}, float32, std::nullopt, stream),
+        bfloat16, stream);
+    x.eval();
+    sync_stream(stream);
+    auto run = [&](const char* nib_or) {
+      setenv("MLX_OMARCHY_LM_NIB_OR", nib_or, 1);
+      setenv("MLX_OMARCHY_SWIGLU_NIB_OR", nib_or, 1);
+      omarchy::env_note_eval();
+      // A cached fold plan would replay the other arm's kernel.
+      omarchy::clear_fold_plan_cache();
+      array g = project(x, gate, stream);
+      array out = g;
+      if (!tile.head) {
+        array u = project(x, up, stream);
+        out = multiply(
+            multiply(g, sigmoid(g, stream), stream), u, stream);
+      }
+      eval({out});
+      sync_stream(stream);
+      return std::make_pair(
+          out, omarchy::trace::counters().last_dispatched_kernel.load());
+    };
+    auto [baseline, base_kernel] = run("0");
+    auto [candidate, twin_kernel] = run("1");
+    expect_bit_exact(baseline, candidate, stream);
+    if (base_kernel == static_cast<int64_t>(tile.base)) {
+      CHECK_EQ(twin_kernel, static_cast<int64_t>(tile.twin));
+    } else {
+      MESSAGE(tile.name << ": base tile not admitted here, kernel "
+                        << base_kernel);
+    }
+    for (const auto& [key, value] : tile.pins) {
+      unsetenv(key);
+    }
+  }
+  unsetenv("MLX_OMARCHY_LM_NIB_OR");
+  unsetenv("MLX_OMARCHY_SWIGLU_NIB_OR");
+  unsetenv("MLX_OMARCHY_FUSED_GEMV_SWIGLU");
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("eager q4 decode gemv swiglu r2s32 pipelined p2 variant is bit-exact") {
   if (!compute_available()) {
     return;

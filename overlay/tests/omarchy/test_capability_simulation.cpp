@@ -4673,6 +4673,52 @@ TEST_CASE("swiglu r2s32 pipelined p2 default part") {
   CHECK(!qmm_swiglu_r2s32_p2_want(g14c));
 }
 
+// QMM_NIB_OR twins of the R2S32 vocabulary head and the fast SwiGLU tiles.
+// One tri-state switch per tile family: =1 opts any part in, =0 vetoes, an
+// empty string behaves as unset. A switch never moves the other family.
+TEST_CASE("q4 nibble-or part defaults and switches") {
+  using namespace omarchy;
+  const std::string g13c = "Apple M1 Max (G13C C0)";
+  const std::vector<std::string> others{
+      "Apple M1 (G13G B1)", "Apple M1 Ultra (G13D C0)",
+      "Apple M2 Max (G14C B1)", "Apple M4 Pro (G16S B0)",
+      "AMD Radeon RX 9070 (RADV GFX1201)", "llvmpipe (LLVM 15.0.6, 256 bits)"};
+  constexpr bool kHeadG13C = false;
+  constexpr bool kSwigluG13C = false;
+
+  EnvScope head("MLX_OMARCHY_LM_NIB_OR");
+  EnvScope swiglu("MLX_OMARCHY_SWIGLU_NIB_OR");
+  for (const char* unset : {"", static_cast<const char*>(nullptr)}) {
+    for (const char* key :
+         {"MLX_OMARCHY_LM_NIB_OR", "MLX_OMARCHY_SWIGLU_NIB_OR"}) {
+      if (unset != nullptr) {
+        setenv(key, unset, 1);
+      } else {
+        unsetenv(key);
+      }
+    }
+    omarchy::env_note_eval();
+    CHECK_EQ(qmm_lm_nib_or_want(g13c), kHeadG13C);
+    CHECK_EQ(qmm_swiglu_nib_or_want(g13c), kSwigluG13C);
+    for (const auto& part : others) {
+      CAPTURE(part);
+      CHECK(!qmm_lm_nib_or_want(part));
+      CHECK(!qmm_swiglu_nib_or_want(part));
+    }
+  }
+
+  setenv("MLX_OMARCHY_LM_NIB_OR", "1", 1);
+  setenv("MLX_OMARCHY_SWIGLU_NIB_OR", "0", 1);
+  omarchy::env_note_eval();
+  CHECK(qmm_lm_nib_or_want(others[0]));
+  CHECK(!qmm_swiglu_nib_or_want(g13c));
+  setenv("MLX_OMARCHY_LM_NIB_OR", "0", 1);
+  setenv("MLX_OMARCHY_SWIGLU_NIB_OR", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(!qmm_lm_nib_or_want(g13c));
+  CHECK(qmm_swiglu_nib_or_want(others[0]));
+}
+
 // 512-lane RMSNorm-epilogue twin of the pipelined D4096 ResNormVec4 tile
 // (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3): same QMM_W2_PIPE dot loop as
 // the P2 tile, QMM_RESNORM_D4096_512T epilogue. Its 8-term/16-partial

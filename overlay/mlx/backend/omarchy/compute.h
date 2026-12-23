@@ -3358,6 +3358,13 @@ enum class ComputeKernel : uint16_t {
   // Fused post-norm + residual add + pre-norm
   // (rms_norm_sandwich.comp; fast::RMSNormSandwich).
   RmsNormSandwichBF16,
+  // QMM_NIB_OR twins of the fast SwiGLU tiles and the R2S32 vocabulary head
+  // (qmm_nib_or_twin): one or per half-word instead of one integer add per
+  // nibble. Same geometry and float operations, bit-identical. Append-only.
+  QmmVecQ4SwigluBF16R2S8W2FastNor,
+  QmmVecQ4SwigluBF16R2S16W2FastNor,
+  QmmVecQ4SwigluBF16R2S19W2FastNor,
+  QmmVecQ4WordSubgroupBF16R2S32W2FastB1Nor,
   Count,
 };
 
@@ -3544,5 +3551,8 @@ class ComputeRuntime {
 // builds assume 32-lane subgroups; every tile twin must appear here so
 // pipeline creation pins the width on native-wave64 drivers.
 uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel);
+// The QMM_NIB_OR twin of a Q4 decode tile, or the kernel itself when it has
+// none. Callers gate on qmm_lm_nib_or_want or qmm_swiglu_nib_or_want (device.h).
+ComputeKernel qmm_nib_or_twin(ComputeKernel kernel);
 
 } // namespace mlx::core::omarchy
