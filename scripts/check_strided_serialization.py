@@ -1,5 +1,5 @@
 # Serialization roundtrips for retained strided MLX views; constant
-# writes require C-order (patches/mlx-export-dense-constants.patch).
+# writes require C-order (upstream mlx/export.cpp).
 # Every serializer consumes the same actual MLX views (Slice, Transpose,
 # AsStrided-born) and expectations are NumPy arithmetic on the host,
 # never a backend echo.

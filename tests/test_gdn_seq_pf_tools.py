@@ -202,7 +202,7 @@ class PatchWiring(unittest.TestCase):
         patch = (ROOT / "patches" / "mlx-gdn-seq-slc-prefetch.patch").read_text()
         self.assertIn(
             '+      if (slc_pf) {\n'
-            '+        array slc_sink = scratch_alloc({B * Hv * 128}, uint32, s);\n'
+            '+        array slc_sink = scratch_alloc({B * Hv * 128}, uint32, compute_encoder);\n'
             '+        compute_encoder.set_output_array(slc_sink, 13);\n'
             '+      }', patch)
         self.assertEqual(patch.count('scratch_alloc({B * Hv * 128}'), 1)
