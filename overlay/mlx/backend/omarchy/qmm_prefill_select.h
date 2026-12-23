@@ -449,7 +449,7 @@ inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
 }
 
 // Load-ahead twin of a K64 FullM/ShiftM tile, where one exists: reads the
-// activation with plain indexing one MAC step before use. Bit-identical.
+// activation with plain indexing one 8x8 block before use. Bit-identical.
 // Default on G14C, the only part it is measured on;
 // MLX_OMARCHY_QMM_LOAD_AHEAD=1/0 overrides. Pure.
 inline omarchy::ComputeKernel qmm_load_ahead_kernel(

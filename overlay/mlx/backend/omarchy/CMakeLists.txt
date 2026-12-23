@@ -1235,7 +1235,7 @@ set(_QDQ_N1 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DFULL_N=1 -DRASTER_
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1 ${_QDQ_N1} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1)
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1 ${_QDQ_N1} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1)
 # Load-ahead twins of the four K64 FullM/ShiftM builds: A is read with plain
-# indexing, one MAC step before use, instead of coopMatLoad. Same k chain.
+# indexing, one 8x8 block before use, instead of coopMatLoad. Same k chain.
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_ahead ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DA_AHEAD=1)
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_ahead ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1 -DA_AHEAD=1)
 omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_k64_fm_ahead ${_QDQ_BASE} -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DA_AHEAD=1)
