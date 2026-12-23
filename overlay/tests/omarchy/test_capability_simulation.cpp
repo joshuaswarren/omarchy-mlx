@@ -3077,8 +3077,8 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   }
   // Catch-all-true rows: unlisted parts take the enabled default.
   CHECK(vocab_tail_chunked_default(g15g));
-  CHECK(argreduce_chunked_default(g15g));
-  CHECK_FALSE(lse_lanes_default_part(g15g));
+  CHECK(argreduce_chunked_default(g15g, 32000));
+  CHECK_FALSE(lse_lanes_default(g15g, 32000));
   CHECK(wave_sched_default_part(g15g));
   CHECK(sdpa_decode_f16_without_coopmat_part(g15g, 512u));
   CHECK(gather_qmm_sub_default_part(g15g, ""));
@@ -3171,9 +3171,9 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   env_bool("MLX_OMARCHY_VOCAB_TAIL_CHUNKED",
       [&] { return vocab_tail_chunked_default(g15g); }, true);
   env_bool("MLX_OMARCHY_VOCAB_TAIL_CHUNKED",
-      [&] { return argreduce_chunked_default(g15g); }, true);
+      [&] { return argreduce_chunked_default(g15g, 32000); }, true);
   env_bool("MLX_OMARCHY_LSE_LANES",
-      [&] { return lse_lanes_default_part(g15g); }, false);
+      [&] { return lse_lanes_default(g15g, 32000); }, false);
   env_bool("MLX_OMARCHY_WAVE_SCHED",
       [&] { return wave_sched_default_part(g15g); }, true);
   env_bool("MLX_OMARCHY_GATHER_QMM_SUB",

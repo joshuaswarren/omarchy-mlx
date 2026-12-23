@@ -60,7 +60,7 @@ uint16_t bf16_store(float value) {
 #define LANES 256u
 
 #ifndef LANES_PER_SUBGROUP
-#define LANES_PER_SUBGROUP 4u
+#define LANES_PER_SUBGROUP 8u
 #endif
 #define SEGMENTS (32u / LANES_PER_SUBGROUP)
 #define STEPS 16u
@@ -147,6 +147,12 @@ layout(set = 0, binding = 1, std430) writeonly buffer Lanes {
 } lane_data;
 #endif
 
+// Loads never sit behind a branch: a load per branch waits for memory once
+// per element, sixteen plain loads wait once together. Past the end of the
+// row this reads the last element, and the caller drops the value.
+#define LOAD_CLAMPED(index) \
+  LOAD_VALUE(input_data.values[start + min(index, n - 1u)])
+
 void main() {
   uint n = params.reduce_size;
   uint groups = LANES / (LANES_PER_SUBGROUP * gl_NumSubgroups);
@@ -175,12 +181,12 @@ void main() {
   for (uint block = offset; block - offset < n; block += walk) {
     float term[STEPS];
     for (uint k = 0u; k < STEPS; ++k) {
-      uint index = block + k * LANES;
+      term[k] = LOAD_CLAMPED(block + k * LANES);
+    }
+    for (uint k = 0u; k < STEPS; ++k) {
       // A lane sum is never -0, so adding +0 past the end of the row
       // keeps its bits.
-      term[k] = index < n
-          ? exp(LOAD_VALUE(input_data.values[start + index]) - row_max)
-          : 0.0;
+      term[k] = block + k * LANES < n ? exp(term[k] - row_max) : 0.0;
     }
     // Segment 0 continues the sum of the previous block, segment 1 the sum
     // of segment 0, and so on. After SEGMENTS turns the finished sum is
@@ -205,9 +211,10 @@ void main() {
   for (uint block = offset; block - offset < n; block += walk) {
     float value[STEPS];
     for (uint k = 0u; k < STEPS; ++k) {
-      uint index = block + k * LANES;
-      value[k] =
-          index < n ? LOAD_VALUE(input_data.values[start + index]) : NEG_INF;
+      value[k] = LOAD_CLAMPED(block + k * LANES);
+    }
+    for (uint k = 0u; k < STEPS; ++k) {
+      value[k] = block + k * LANES < n ? value[k] : NEG_INF;
     }
     float run = NEG_INF;
     for (uint k = 0u; k < STEPS; ++k) {

@@ -2358,30 +2358,43 @@ inline bool vocab_tail_chunked_default(const std::string& device_name) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   // No-gating default (2026-11-26): on everywhere except G13G, which takes
-  // the bit-identical lane-split route instead (lse_lanes_default_part).
+  // the bit-identical lane-split route instead (lse_lanes_default).
   return device_name.find("G13G") == std::string::npos;
 }
 
+// Narrowest row whose LogSumExp and ArgMax leave the single-workgroup
+// kernel on G13G by default. On short rows the extra dispatches cost more
+// than they save: the two routes measured 20 and 37 percent slower at 8192
+// columns, 31 and 33 percent faster at 32000
+// (receipts/2026-12-23-g13g-vocab-tail-lanes).
+inline constexpr size_t kG13GVocabTailMinRow = 32000;
+
 // Chunked ArgMax/ArgMin over a long row. The index equals the
-// single-workgroup kernel's for every input, so it is on for every part;
-// MLX_OMARCHY_VOCAB_TAIL_CHUNKED=0/1 still overrides both chunked routes.
-inline bool argreduce_chunked_default(const std::string& device_name) {
+// single-workgroup kernel's for every input, so only speed decides: on for
+// every part, on G13G from kG13GVocabTailMinRow columns.
+// MLX_OMARCHY_VOCAB_TAIL_CHUNKED=0/1 overrides. Pure.
+inline bool argreduce_chunked_default(
+    const std::string& device_name, size_t row_length) {
   if (omarchy::env_str("MLX_OMARCHY_VOCAB_TAIL_CHUNKED") != nullptr) {
     return vocab_tail_chunked_default(device_name);
   }
-  return true;
+  return device_name.find("G13G") == std::string::npos ||
+      row_length >= kG13GVocabTailMinRow;
 }
 
 // Lane-split LogSumExp over a long row (logsumexp_lanes.comp): the 256
 // float32 chains of the single-workgroup kernel, each in its original
-// order, spread over 16 workgroups. Bit-identical to that kernel, unlike
-// the chunked route, which re-associates the sum. Default on G13G;
-// MLX_OMARCHY_LSE_LANES=0/1 overrides on any part. Pure.
-inline bool lse_lanes_default_part(const std::string& device_name) {
+// order, spread over 8 workgroups. Bit-identical to that kernel, unlike
+// the chunked route, which re-associates the sum. Default on G13G from
+// kG13GVocabTailMinRow columns; MLX_OMARCHY_LSE_LANES=0/1 overrides on any
+// part. Pure.
+inline bool lse_lanes_default(
+    const std::string& device_name, size_t row_length) {
   if (const char* env = omarchy::env_str("MLX_OMARCHY_LSE_LANES")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
-  return device_name.find("G13G") != std::string::npos;
+  return device_name.find("G13G") != std::string::npos &&
+      row_length >= kG13GVocabTailMinRow;
 }
 
 // Wave scheduling (MLX_OMARCHY_WAVE_SCHED unset): the parts where the

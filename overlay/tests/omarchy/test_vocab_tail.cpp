@@ -565,9 +565,11 @@ TEST_CASE("vocab tail default: the part rule") {
   // lane-split LogSumExp replaces the chunked one where that one is off.
   for (const char* part :
        {"Apple M1 (G13G B1)", "Apple M1 Max (G13C C0)", "Apple M2 Max (G14C B1)", ""}) {
-    CHECK(omarchy::argreduce_chunked_default(part));
-    CHECK(omarchy::lse_lanes_default_part(part) !=
-          omarchy::vocab_tail_chunked_default(part));
+    const bool g13g = std::string(part).find("G13G") != std::string::npos;
+    CHECK(omarchy::argreduce_chunked_default(part, 32000));
+    CHECK(omarchy::argreduce_chunked_default(part, 31999) == !g13g);
+    CHECK(omarchy::lse_lanes_default(part, 32000) == g13g);
+    CHECK_FALSE(omarchy::lse_lanes_default(part, 31999));
   }
 }
 
@@ -605,22 +607,27 @@ TEST_CASE("vocab tail default: unset flags follow the part, a set flag wins") {
     return;
   }
   Stream stream = gpu_stream();
-  Input in = make_input(pattern(0, 20000, 5), 1, 20000, float32, stream);
   const std::string& part = omarchy::device(0).capabilities().device_name;
-  const uint64_t lse_default = omarchy::vocab_tail_chunked_default(part) ? 2u
-      : omarchy::lse_lanes_default_part(part) && lse_lanes_capable()     ? 3u
-                                                                         : 1u;
-  for (bool arg : {true, false}) {
-    const char* name = arg ? "MLX_OMARCHY_ARGREDUCE_CHUNKED" : "MLX_OMARCHY_LSE_CHUNKED";
-    unsetenv("MLX_OMARCHY_ARGREDUCE_CHUNKED");
-    unsetenv("MLX_OMARCHY_LSE_CHUNKED");
-    CHECK(tail_launches(in.x, arg, stream) == (arg ? 2u : lse_default));
-    setenv(name, "0", 1);
-    CHECK(tail_launches(in.x, arg, stream) == 1);
-    setenv(name, "1", 1);
-    CHECK(tail_launches(in.x, arg, stream) == 2);
-    setenv(name, "true", 1);
-    CHECK(tail_launches(in.x, arg, stream) == 1);
+  for (int cols : {20000, 40000}) {
+    CAPTURE(cols);
+    Input in = make_input(pattern(0, cols, 5), 1, cols, float32, stream);
+    const uint64_t arg_default =
+        omarchy::argreduce_chunked_default(part, cols) ? 2u : 1u;
+    const uint64_t lse_default = omarchy::vocab_tail_chunked_default(part) ? 2u
+        : omarchy::lse_lanes_default(part, cols) && lse_lanes_capable() ? 3u
+                                                                        : 1u;
+    for (bool arg : {true, false}) {
+      const char* name = arg ? "MLX_OMARCHY_ARGREDUCE_CHUNKED" : "MLX_OMARCHY_LSE_CHUNKED";
+      unsetenv("MLX_OMARCHY_ARGREDUCE_CHUNKED");
+      unsetenv("MLX_OMARCHY_LSE_CHUNKED");
+      CHECK(tail_launches(in.x, arg, stream) == (arg ? arg_default : lse_default));
+      setenv(name, "0", 1);
+      CHECK(tail_launches(in.x, arg, stream) == 1);
+      setenv(name, "1", 1);
+      CHECK(tail_launches(in.x, arg, stream) == 2);
+      setenv(name, "true", 1);
+      CHECK(tail_launches(in.x, arg, stream) == 1);
+    }
   }
   unsetenv("MLX_OMARCHY_ARGREDUCE_CHUNKED");
   unsetenv("MLX_OMARCHY_LSE_CHUNKED");
@@ -634,7 +641,7 @@ TEST_CASE("vocab tail default: bf16 logits preserve serial parity") {
   constexpr int cols = 248320;
   const std::string& part = omarchy::device(0).capabilities().device_name;
   bool chunked = omarchy::vocab_tail_chunked_default(part);
-  bool lanes = !chunked && omarchy::lse_lanes_default_part(part) &&
+  bool lanes = !chunked && omarchy::lse_lanes_default(part, cols) &&
       lse_lanes_capable();
   Input in = make_input(pattern(2, cols, 17), 1, cols, bfloat16, stream);
   for (bool is_max : {true, false}) {

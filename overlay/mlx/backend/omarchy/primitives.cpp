@@ -9350,8 +9350,8 @@ static uint32_t chunked_row_chunks(size_t row_length, size_t rows) {
 }
 
 // Workgroups per row of the two wide logsumexp_lanes.comp passes: 256 lanes,
-// LANES_PER_SUBGROUP (4) per 32-lane subgroup, four subgroups each.
-static constexpr uint32_t kLseLaneGroups = 16;
+// LANES_PER_SUBGROUP (8) per 32-lane subgroup, four subgroups each.
+static constexpr uint32_t kLseLaneGroups = 8;
 
 // Whether a LogSumExp row takes the lane-split route. MLX_OMARCHY_LSE_LANES
 // decides when it is set. Unset, the part default applies, but only where
@@ -9363,7 +9363,7 @@ static bool lse_lanes_route(
     size_t rows,
     bool chunked) {
   const auto& caps = encoder.device().capabilities();
-  if (!omarchy::lse_lanes_default_part(caps.device_name)) {
+  if (!omarchy::lse_lanes_default(caps.device_name, row_length)) {
     return false;
   }
   if (omarchy::env_str("MLX_OMARCHY_LSE_LANES") == nullptr &&
@@ -9507,7 +9507,7 @@ void dispatch_arg_reduce_suffix(
           chunked_flag_enabled(
               "MLX_OMARCHY_ARGREDUCE_CHUNKED",
               omarchy::argreduce_chunked_default(
-                  encoder.device().capabilities().device_name))
+                  encoder.device().capabilities().device_name, row_length))
       ? chunked_row_chunks(row_length, rows)
       : 0;
   if (chunks != 0) {
