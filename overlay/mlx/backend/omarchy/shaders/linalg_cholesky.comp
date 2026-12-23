@@ -230,14 +230,18 @@ void main() {
     }
     memoryBarrierBuffer();
     barrier();
-    uint r = tid / TS;
-    uint c = tid % TS;
-    if (r < rows_i && c < rows_j) {
-      float acc = 0.0;
-      for (uint k = 0u; k < cols_t; ++k) {
-        acc += sh_ls[r][k] * sh_rs[c][k];
+    // 256 threads cannot cover a 32x32 tile one-cell-per-thread; stride
+    // over the tile or rows 8+ never receive the Schur update.
+    for (uint idx = tid; idx < TS * TS; idx += 256u) {
+      uint r = idx / TS;
+      uint c = idx % TS;
+      if (r < rows_i && c < rows_j) {
+        float acc = 0.0;
+        for (uint k = 0u; k < cols_t; ++k) {
+          acc += sh_ls[r][k] * sh_rs[c][k];
+        }
+        work.values[base + (lo_i + r) * n + (lo_j + c)] -= acc;
       }
-      work.values[base + (lo_i + r) * n + (lo_j + c)] -= acc;
     }
     return;
   }

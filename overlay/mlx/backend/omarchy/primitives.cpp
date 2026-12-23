@@ -10389,12 +10389,35 @@ void linalg_check_status_strided(
     uint32_t batch,
     omarchy::CommandEncoder& encoder,
     const char* message,
-    const array& out) {
+    const array& out,
+    uint32_t chase_c) {
   encoder.synchronize();
   const uint32_t* words = scratch.data<uint32_t>();
   for (uint32_t i = 0; i < batch; ++i) {
     if (words[i * ss] != 0) {
-      throw std::runtime_error(message);
+      std::string msg(message);
+      if (words[i * ss] == 3u && chase_c > 0u) {
+        // op 15 parks (en, e[en-1], d[en-1], d[en]) in the record
+        // region's tail when the chase stalls; surface it together
+        // with the accumulated record count either way.
+        const uint32_t rec_words =
+            std::max(480u * chase_c, 10u * chase_c * chase_c + 8u * chase_c);
+        const size_t dmp = i * ss + 4u + 2u * chase_c + rec_words - 4u;
+        auto f = [](uint32_t w) {
+          float v;
+          std::memcpy(&v, &w, sizeof(v));
+          return v;
+        };
+        msg += " [records=" + std::to_string(words[i * ss + 1u]) +
+            " mark=0x" +
+            std::to_string(words[i * ss + 2u]) +
+            " saved_en=" + std::to_string(words[i * ss + 3u]) +
+            " en=" + std::to_string(words[dmp]) +
+            " e=" + std::to_string(f(words[dmp + 1u])) +
+            " d1=" + std::to_string(f(words[dmp + 2u])) +
+            " d2=" + std::to_string(f(words[dmp + 3u])) + "]";
+      }
+      throw std::runtime_error(msg);
     }
   }
 }
@@ -28348,7 +28371,11 @@ void SVD::eval_gpu(
   // Dual-path switch: small C stays on the proven single-workgroup Jacobi
   // sweep; C > 64 takes the multi-workgroup Householder-bidiagonal +
   // shifted-bidiagonal-QR path (WB #299 prototype-verified recurrences).
-  const bool bidiag = k > 64;
+  // WB #299: every size runs the recorded-rotation Householder-bidiagonal
+  // + shifted-QR path (prototype-verified recurrences down to k = 1). The
+  // pre-existing one-sided Jacobi ops were dropped when this path landed;
+  // keeping one code path keeps the correctness surface single.
+  const bool bidiag = true;
   // The sweeps always run on an R x C copy with R >= C: tall inputs use
   // A itself, wide inputs use a dense transposed copy.
   Shape work_shape = in.shape();
@@ -28400,8 +28427,16 @@ void SVD::eval_gpu(
       // Path B: multi-workgroup bidiagonalization + recorded-rotation
       // sweeps + blocked-WY accumulation, then the shared finalize.
       // Per-matrix scratch stride must match the shader's layout:
-      // 4 header words + d + e + 480*C record words + 1024 T words.
-      const size_t ss = 4 + 482 * static_cast<size_t>(k) + 1024;
+      // 4 header words + d + e + record words + 1024 T words. The record
+      // region holds the WHOLE accumulated rotation stream (floor 480*C,
+      // grown as 10*C^2 + 8*C for large C) so the U-side fold can replay
+      // it in one reversed pass.
+      const size_t rec_words = std::max<size_t>(
+          480u * static_cast<size_t>(k),
+          10u * static_cast<size_t>(k) * static_cast<size_t>(k) +
+              8u * static_cast<size_t>(k));
+      const size_t ss =
+          4 + 2 * static_cast<size_t>(k) + rec_words + 1024;
       auto scratch =
           make_u32_scratch(static_cast<size_t>(batch) * ss, encoder);
       dispatch_clear_u32(scratch, 0, encoder);
@@ -28446,19 +28481,17 @@ void SVD::eval_gpu(
               1u);
         }
       }
-      params.dims = 0u;
-      params.operation = 15u;
-      dispatch_linalg_batch(encoder, kernel, core_bindings, params, batch);
-      linalg_check_status_strided(
-          scratch,
-          ss,
-          batch,
-          encoder,
-          "[SVD::eval_gpu] bidiagonal sweep limit (60) exceeded without"
-          " convergence.",
-          u);
-      // U-side accumulation: Ql * U_tot^T into the R x R factor buffer
-      // (u for tall inputs, vt for wide ones).
+      // Chunked shifted-QR sweeps: the scalar chase needs O(C) sweeps
+      // (a deflation every 1-3 sweeps), and each dispatch APPENDS its
+      // recorded rotations to the persistent stream in scratch (word 1
+      // holds the running total). The folds below replay the complete
+      // stream exactly once each, in the composition order the two
+      // accumulator products require.
+      const uint32_t sweeps_per = 8u;
+      const uint32_t sweeps_total = std::max(64u, 3u * uc + 32u);
+      // U-side accumulator (R x R factor buffer: u for tall inputs, vt
+      // for wide ones): seed identity, then fold each chunk's recorded
+      // L stream (reversed, transposed pairs) into it.
       auto& rside = wide ? vt : u;
       std::array<omarchy::ComputeBinding, 5> rside_bindings{
           binding(work),
@@ -28470,9 +28503,88 @@ void SVD::eval_gpu(
       params.dims = 0u;
       dispatch_linalg_batch_grid(
           encoder, kernel, rside_bindings, params, batch, (ur + 63u) / 64u, 1u);
-      params.operation = 17u;
+      // Dedicated V-accumulator temp (C x C per matrix): the chunk loop
+      // folds R records and V records in the same pass, and for tall
+      // inputs the V-accumulator's first C x C cells would otherwise
+      // collide with the U-side R x R accumulator living in u.
+      array v_acc(
+          {static_cast<int>(static_cast<size_t>(batch) * uc * uc)},
+          u.dtype(), nullptr, {});
+      v_acc.set_data(allocate_omarchy(v_acc.nbytes()));
+      encoder.add_temporary(v_acc);
+      std::array<omarchy::ComputeBinding, 5> vside_bindings{
+          binding(work),
+          binding(u),
+          binding(v_acc),
+          binding(scratch),
+          binding(scratch)};
+      // Seed the V accumulator to the identity now: the record count is
+      // still zero so op 23's replay is a no-op, and the Qr blocks can
+      // right-multiply onto this identity after the sweeps, producing
+      // V = V_bidiag . R' in the composition order the finalize reads.
+      params.flags = (wide ? 1u : 0u) | 2u;
+      params.operation = 23u;
+      params.dims = 0u;
       dispatch_linalg_batch_grid(
-          encoder, kernel, rside_bindings, params, batch, (ur + 63u) / 64u, 1u);
+          encoder,
+          kernel,
+          vside_bindings,
+          params,
+          batch,
+          (uc + 63u) / 64u,
+          1u);
+      for (uint32_t done = 0u; done < sweeps_total; done += sweeps_per) {
+        // Flag bit 1 = V-acc stride is C x C (ops 23/20/21); bit 2 =
+        // final sweep chunk (op 15 may then report the sweep-limit
+        // status if the chase is still deflating).
+        params.operation = 15u;
+        params.dims = sweeps_per;
+        params.flags = (wide ? 1u : 0u) | 2u |
+            ((done + sweeps_per >= sweeps_total) ? 4u : 0u);
+        dispatch_linalg_batch(
+            encoder, kernel, core_bindings, params, batch);
+      }
+      linalg_check_status_strided(
+          scratch,
+          ss,
+          batch,
+          encoder,
+          "[SVD::eval_gpu] bidiagonal sweep limit exceeded without"
+          " convergence.",
+          u,
+          uc);
+      // Right reflectors are built interleaved with the left chain and do
+      // not satisfy the nesting property the blocked WY identity needs
+      // (|w_i . w_j| up to 0.6 |w_i||w_j| in simulation), so compose
+      // V_bidiag = K_{c-1} ... K_0 with one right-multiply per reflector,
+      // descending (op 21, dims = t). The sweep stream replay (op 23,
+      // dims = 1 replays without reseeding) then right-multiplies R' on
+      // top, giving V = V_bidiag . R'. Op 25 moves V' home for the
+      // finalize afterwards.
+      for (uint32_t tb = 0u; tb < uc; ++tb) {
+        params.dims = tb;
+        params.operation = 21u;
+        dispatch_linalg_batch_grid(
+            encoder,
+            kernel,
+            vside_bindings,
+            params,
+            batch,
+            (uc + 63u) / 64u,
+            1u);
+      }
+      params.flags = (wide ? 1u : 0u) | 2u;
+      params.operation = 23u;
+      params.dims = 1u;
+      dispatch_linalg_batch_grid(
+          encoder,
+          kernel,
+          vside_bindings,
+          params,
+          batch,
+          (uc + 63u) / 64u,
+          1u);
+      // Ql blocks in reverse order left-multiply the U accumulator.
       for (uint32_t b0 = ((uc + 31u) / 32u - 1u) * 32u;; b0 -= 32u) {
         params.dims = b0;
         params.operation = 18u;
@@ -28491,45 +28603,41 @@ void SVD::eval_gpu(
           break;
         }
       }
-      // Economy write-back before the V side overwrites the accumulator's
-      // first C x C cells: work columns = U_econ diag(d) 2^se.
+      // Fold the complete recorded L stream into the U accumulator as
+      // forward column mixes (U = Ql . L': the chase's B <- G_k B gives
+      // U a right factor G_k^T per record). The replay must see the WHOLE
+      // accumulated stream AND run after the WY fold above, so it happens
+      // exactly once here.
+      params.flags = (wide ? 1u : 0u) | 2u;
+      params.operation = 17u;
+      params.dims = 0u;
+      dispatch_linalg_batch_grid(
+          encoder,
+          kernel,
+          rside_bindings,
+          params,
+          batch,
+          (ur + 63u) / 64u,
+          1u);
+      // Economy write-back: work columns = U_econ diag(d) 2^se so the
+      // finalize's column norms are the true singular values. Safe now:
+      // both reflector sets are consumed and the U accumulator (read
+      // here) was never clobbered - the V side parked in the dedicated
+      // C x C temp.
       params.operation = 22u;
       params.dims = 0u;
       dispatch_linalg_batch_grid(
           encoder, kernel, rside_bindings, params, batch, (ur + 63u) / 64u, 1u);
-      // V-side accumulation: W = R-stream product, then the Qr blocks in
-      // reverse order, into u's first C x C cells (stride C^2 wide,
-      // R^2 tall - the same cells the finalize reads V' from).
-      std::array<omarchy::ComputeBinding, 5> vside_bindings{
-          binding(work),
-          binding(u),
-          binding(work),
-          binding(scratch),
-          binding(scratch)};
-      params.operation = 23u;
+      // Move V' home into u_out's first C x C cells (the finalize reads
+      // it there, packed at row stride C).
+      params.flags = wide ? 1u : 0u;
+      params.operation = 25u;
       params.dims = 0u;
       dispatch_linalg_batch_grid(
           encoder, kernel, vside_bindings, params, batch, (uc + 63u) / 64u, 1u);
-      for (uint32_t b0 = ((uc + 31u) / 32u - 1u) * 32u;; b0 -= 32u) {
-        params.dims = b0;
-        params.operation = 20u;
-        dispatch_linalg_batch(
-            encoder, kernel, vside_bindings, params, batch);
-        params.operation = 21u;
-        dispatch_linalg_batch_grid(
-            encoder,
-            kernel,
-            vside_bindings,
-            params,
-            batch,
-            (uc + 31u) / 32u,
-            1u);
-        if (b0 == 0u) {
-          break;
-        }
-      }
       params.operation = 2u;
       params.dims = 0u;
+      params.flags = wide ? 1u : 0u;
       if (k > 1024) {
         params.flags |= 2u;
       }
@@ -28627,17 +28735,29 @@ void SVD::eval_gpu(
               1u);
         }
       }
-      params.dims = 0u;
-      params.operation = 15u;
-      dispatch_linalg_batch(encoder, kernel, core_bindings, params, batch);
+      // Chunked sweeps (no record folding: the values-only route only
+      // consumes the converged diagonal via op 24's sort).
+      const uint32_t sweeps_per = 8u;
+      const uint32_t sweeps_total =
+          std::max(64u, 3u * static_cast<uint32_t>(k) + 32u);
+      for (uint32_t done = 0u; done < sweeps_total; done += sweeps_per) {
+        params.operation = 15u;
+        params.dims = sweeps_per;
+        params.flags =
+            (wide ? 1u : 0u) |
+            ((done + sweeps_per >= sweeps_total) ? 4u : 0u);
+        dispatch_linalg_batch(
+            encoder, kernel, core_bindings, params, batch);
+      }
       linalg_check_status_strided(
           scratch,
           ss,
           batch,
           encoder,
-          "[SVD::eval_gpu] bidiagonal sweep limit (60) exceeded without"
+          "[SVD::eval_gpu] bidiagonal sweep limit exceeded without"
           " convergence.",
-          s);
+          s,
+          checked_u32(k, name(), s));
       params.operation = 24u;
       params.dims = 0u;
       dispatch_linalg_batch(encoder, kernel, core_bindings, params, batch);

@@ -269,7 +269,7 @@ void build_t(uint tid, uint matrix, uint m, uint n, uint b0, uint p) {
       if (tid == 0u) {
         for (uint kk = 0u; kk < j; ++kk) {
           float acc = 0.0;
-          for (uint l = 0u; l <= kk; ++l) {
+          for (uint l = kk; l < j; ++l) {
             acc += sh_t[kk][l] * sh_z[l];
           }
           sh_y[kk] = acc;
@@ -328,10 +328,13 @@ void main() {
       }
       memoryBarrierBuffer();
       barrier();
-      // y = T^T z (trailing operator composes newest-leftmost).
+      // y = T^T z: the factorization trailing update composes in build
+      // order, H_{b1-1}..H_{b0} = (I - V T V^T)^T = I - V T^T V^T, so
+      // y_l = sum_{kk<=l} T[kk][l] * z_kk -- column l of the UPPER triangle.
+      // (Phase 2 / orgqr composes the opposite way and correctly uses T z.)
       for (uint l = tid; l < p; l += uint(LINALG_WG)) {
         float acc = 0.0;
-        for (uint kk = l; kk < p; ++kk) {
+        for (uint kk = 0u; kk <= l; ++kk) {
           acc += sh_t[kk][l] * sh_z[kk];
         }
         sh_y[l] = acc;

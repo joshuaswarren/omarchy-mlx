@@ -113,6 +113,7 @@ function(omarchy_shader name source)
       PARENT_SCOPE)
 endfunction()
 
+
 # The bf16 direct GEMM builds need GL_EXT_bfloat16 (shaderc 2026.3 has it;
 # glslang 12 does not). Without it the build leaves them out and bf16
 # keeps the staged MatmulBF16Coopmat route on every driver.
