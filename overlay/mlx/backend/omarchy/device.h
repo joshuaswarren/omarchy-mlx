@@ -1546,6 +1546,8 @@ inline bool qmm_resnorm_d4096_p3_want(const std::string& device_name) {
 // Default ON for RADV GFX1201 (RX 9070): -5.7% swiglu kernel ticks and +2.0%
 // median 9B decode tok/s in the matched ABBA
 // (receipts/2026-12-16-vibe-rx9070-swiglu-r2s32-p2.md).
+// Falsified on G13G (13-inch Apple M1): -21.7% median 0.6B decode tok/s,
+// 0/10 interleaved pairs (receipts/2026-12-23-w12-g13g-swiglu-p2-falsify.md).
 // MLX_OMARCHY_SWIGLU_R2S32_P2=0 restores the serial tile, =1 opts any
 // device in; unset or empty takes the part default. Pure.
 inline bool qmm_swiglu_r2s32_p2_want(const std::string& device_name) {
@@ -1565,7 +1567,10 @@ inline bool qmm_swiglu_r2s32_p2_want(const std::string& device_name) {
 // in only: the 16-inch M1 Max
 // G13C ABBA measured resnorm-P2 -7.5% and swiglu-P2 neutral (double-
 // buffered loads cost more than the latency they hide on the low-register
-// tiles), so no device takes these by default. =1 opts in, =0 vetoes.
+// tiles), so no device takes these by default. G13G (13-inch M1)
+// confirmed the swiglu-P2 loss at -1.16% median Qwen3-4B decode tok/s
+// (receipts/2026-12-23-w12-g13g-swiglu-p2-falsify.md). =1 opts in,
+// =0 vetoes.
 inline bool qmm_swiglu_r2s19_p2_want(const std::string& device_name) {
   (void)device_name;
   const char* env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R2S19_P2");
