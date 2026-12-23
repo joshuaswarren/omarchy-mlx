@@ -17,12 +17,15 @@ model or audio hardware is needed.
 """
 import http.client
 import json
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "serve"))
 
 from mlx_omarchy_assistant.server import AssistantServer
 

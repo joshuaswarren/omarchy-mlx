@@ -868,7 +868,8 @@ apply mlx-lm-inkling2-looptopk.patch
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the
 # original unwrapped base layers for no-adapter requests (bit-identical to
-# unadapted base). Applies to both 0.31.3 and 0.32 series; kill switch
+# unadapted base). Loads mlx-lm and Hugging Face PEFT adapter directories.
+# Applies to both 0.31.3 and 0.32 series; kill switch
 # MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0.
 python3 "$ROOT/scripts/patch-mlx-lm-adapter-switch.py" "$VENV"
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the

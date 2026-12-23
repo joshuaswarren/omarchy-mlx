@@ -80,8 +80,11 @@ The three runs in full:
    faster. The script printed 31, from the mean ms per token of each
    generation. (Counted from medians it is 34; the verdict stays as printed.)
    No decode number was claimed from it.
-2. **Run 2 is void.** Another program used the GPU in its last two minutes. The
-   limit for runs 2 and 3 was fixed before run 2 and names this case as no data.
+2. **Run 2 is void.** In its last two minutes a paused model server on the same
+   host went back to work. It computed on an external GPU, not on the M1 Max: its
+   counters on the Apple GPU stayed at zero. The limit for runs 2 and 3 was fixed
+   before run 2 and names a returning server as no data. (Corrected after the
+   merge: the first version said that the server used the measured GPU.)
 3. **Run 3 is the result.** Its limit was written after run 1 and before any
    new data: all tokens identical and the 95% interval of 40 fresh blocks above
    zero. Run 1 would have passed this limit too, so it does not count as
@@ -109,5 +112,7 @@ and every generation of the three runs.
 ## Not measured
 
 An M1 Max with 24 cores takes the wide kernel up to 24 value heads and the burst
-above, by the same rule; only the 32-core part was timed. M1 (G13G) and M1 Pro
-keep the loop. Qwen3.8-27B (48 value heads) keeps the burst here.
+above, by the same rule; only the 32-core part was timed. On M1 (G13G) both
+kernels give identical bits and identical 9B tokens (`validation-m1.txt`), but
+there is no timing, so M1 keeps the loop. M1 Pro was not tested and keeps it
+too. Qwen3.8-27B (48 value heads) keeps the burst here.

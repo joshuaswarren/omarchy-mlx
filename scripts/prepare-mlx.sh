@@ -458,6 +458,14 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # fully patched gated_delta_update.cpp.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-gdn-seq-slc-prefetch.patch"
+# Gated DeltaProduct: gated_delta_update takes R (k, v, beta) steps per query
+# token (one decay before, one readout after); use_fallback gains `steps`.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-gated-delta-product.patch"
+# Fused sandwich RMSNorm: post-norm, residual add and next pre-norm in one
+# dispatch (fast::rms_norm_sandwich).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-rms-norm-sandwich.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.

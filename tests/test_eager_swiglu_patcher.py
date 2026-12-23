@@ -1,9 +1,15 @@
 """scripts/patch-mlx-lm-qwen3-next-eager-swiglu.py: anchor, idempotence, refusal and the decode-only guard."""
+import ast
+import os
 import py_compile
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import pytest
 
 PATCHER = Path(__file__).resolve().parents[1] / "scripts" / "patch-mlx-lm-qwen3-next-eager-swiglu.py"
 
@@ -286,16 +292,9 @@ def test_next_upgrades_rows_gate(tmp_path):
     assert again.returncode == 0 and "already patched" in again.stdout
 
 
-def test_next_prefill_routes(tmp_path, monkeypatch):
-    """The patched Qwen3NextMLP.__call__ takes the raw ops exactly where the SG8 tile folds."""
-    import ast
-    import os
-    from types import SimpleNamespace
-    from unittest import mock
-
-    venv, target = make_venv(tmp_path, STUB)
-    assert run(venv).returncode == 0
-    tree = ast.parse(target.read_text())
+def _patched_call(text):
+    """(__call__ of the patched MLP, routes it took, device info it sees)."""
+    tree = ast.parse(text)
     mlp = next(node for node in tree.body if isinstance(node, ast.ClassDef))
     call = next(node for node in mlp.body if isinstance(node, ast.FunctionDef) and node.name == "__call__")
     routes = []
@@ -304,11 +303,65 @@ def test_next_prefill_routes(tmp_path, monkeypatch):
         "mx": SimpleNamespace(array=object, sigmoid=lambda value: routes.append("eager") or value,
                               device_info=lambda: dict(device)),
         "swiglu": lambda gate, up: routes.append("compiled") or gate,
-        "os": os, "_EAGER_SWIGLU": True, "_EAGER_SWIGLU_ROWS": 1,
+        "os": os, "_os_eager_swiglu": os, "_EAGER_SWIGLU": True, "_EAGER_SWIGLU_ROWS": 1,
     }
     # exec, not types.FunctionType: on Python 3.14 a FunctionType built from an annotated def raises in __annotate__.
-    exec(compile(ast.Module(body=[call], type_ignores=[]), "qwen3_next.py", "exec"), namespace)
-    route = namespace["__call__"]
+    exec(compile(ast.Module(body=[call], type_ignores=[]), "mlp.py", "exec"), namespace)
+    return namespace["__call__"], routes, device
+
+
+FAMILIES = pytest.mark.parametrize(
+    "patcher,make,stub",
+    [(QWEN3_PATCHER, make_qwen3_venv, QWEN3_STUB), (PATCHER, make_venv, STUB)],
+    ids=["qwen3", "qwen3_next"],
+)
+
+
+@FAMILIES
+@pytest.mark.parametrize("adapted", [("gate_proj",), ("up_proj",), ("gate_proj", "up_proj")])
+def test_lora_wrapped_projections_run_and_never_take_the_fold(tmp_path, monkeypatch, patcher, make, stub, adapted):
+    """A LoRA wrapper has no weight or bits of its own; the fold must not look past it."""
+    venv, target = make(tmp_path, stub)
+    subprocess.run([sys.executable, str(patcher), str(venv)], check=True, capture_output=True)
+    call, routes, device = _patched_call(target.read_text())
+    device["device_name"] = "Apple M1 (G13G B1)"
+    monkeypatch.setenv("MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU", "1")
+
+    def quantized():
+        return mock.Mock(return_value=2, bits=4, group_size=64, weight=SimpleNamespace(shape=(6144, 256)))
+
+    projections = {name: quantized() for name in ("gate_proj", "up_proj")}
+    projections.update({name: mock.Mock(return_value=2, spec=["linear"]) for name in adapted})
+    mlp = SimpleNamespace(down_proj=lambda value: value, **projections)
+    for rows, want in ((1, "eager"), (8, "compiled"), (2048, "compiled")):
+        routes.clear()
+        call(mlp, SimpleNamespace(shape=(1, rows, 2048), ndim=3))
+        assert routes == [want], rows
+
+
+@FAMILIES
+def test_upgrades_the_block_that_read_gate_weight_on_every_call(tmp_path, patcher, make, stub):
+    venv, target = make(tmp_path, stub)
+    subprocess.run([sys.executable, str(patcher), str(venv)], check=True, capture_output=True)
+    current = target.read_text()
+    guarded = current[current.index("        k = x.shape[-1]\n"):current.index("            and self.gate_proj.weight.shape == (n")]
+    target.write_text(current.replace(guarded, """        n, k = self.gate_proj.weight.shape[0], x.shape[-1]
+        prefill_fold = (
+            rows >= 128 and n % 32 == 0 and k % 64 == 0
+            and (x.ndim == 2 or (x.ndim == 3 and x.shape[0] == 1))
+            and getattr(self.gate_proj, "bits", None) == 4
+            and getattr(self.gate_proj, "group_size", None) == 64
+"""))
+    upgraded = subprocess.run([sys.executable, str(patcher), str(venv)], check=True, capture_output=True, text=True)
+    assert "repatched" in upgraded.stdout
+    assert target.read_text() == current
+
+
+def test_next_prefill_routes(tmp_path, monkeypatch):
+    """The patched Qwen3NextMLP.__call__ takes the raw ops exactly where the SG8 tile folds."""
+    venv, target = make_venv(tmp_path, STUB)
+    assert run(venv).returncode == 0
+    route, routes, device = _patched_call(target.read_text())
 
     def mlp_with(weight_shape, bits=4):
         def proj():

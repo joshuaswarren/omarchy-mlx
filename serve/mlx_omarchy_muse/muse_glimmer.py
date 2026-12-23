@@ -132,8 +132,32 @@ def _norm_fp32(x, weight, eps):
     return (x32 * weight.astype(mx.float32)).astype(x.dtype)
 
 
+def _sandwich(h, x, post, pre):
+    """Return ``r = x + post(h)`` and ``pre(r)``, the next sub-layer's input.
+
+    ``mx.fast.rms_norm_sandwich`` gives the same bits as the separate modules
+    and can run both norms and the residual add in one dispatch.
+    """
+    fused = getattr(mx.fast, "rms_norm_sandwich", None)
+    if fused is None or h.dtype != x.dtype:
+        r = x + post(h)
+        return r, pre(r)
+    return fused(
+        h,
+        x,
+        post.weight,
+        post.eps,
+        pre.weight,
+        pre.eps,
+        post_offset=post.offset,
+        pre_offset=pre.offset,
+    )
+
+
 class CenteredRMSNorm(nn.Module):
     """norm(x) * (1 + weight), the checkpoint's baked +1 offset."""
+
+    offset = 1.0
 
     def __init__(self, dims: int, eps: float):
         super().__init__()
@@ -159,6 +183,8 @@ class WeightlessRMSNorm(nn.Module):
 
 class ScaleRMSNorm(nn.Module):
     """norm(x) * weight, the final norm (weight as scale, no offset)."""
+
+    offset = 0.0
 
     def __init__(self, dims: int, eps: float):
         super().__init__()
@@ -350,12 +376,19 @@ class DecoderLayer(nn.Module):
             args.hidden_size, args.post_norm_eps
         )
 
-    def __call__(self, x, mask=None, cache=None):
-        h = self.self_attn(self.input_layernorm(x), mask, cache)
-        x = x + self.post_attention_layernorm(h)
+    def __call__(self, x, normed, next_norm, mask=None, cache=None):
+        """Run one layer on ``x``, whose input norm is already in ``normed``.
 
-        h = self.mlp(self.pre_feedforward_layernorm(x))
-        return x + self.post_feedforward_layernorm(h)
+        Returns the new residual and ``next_norm`` of it, so every post-norm
+        fuses with the pre-norm that follows, across layers too.
+        """
+        h = self.self_attn(normed, mask, cache)
+        x, normed = _sandwich(
+            h, x, self.post_attention_layernorm, self.pre_feedforward_layernorm
+        )
+        return _sandwich(
+            self.mlp(normed), x, self.post_feedforward_layernorm, next_norm
+        )
 
 
 class MuseGlimmerModel(nn.Module):
@@ -393,9 +426,13 @@ class MuseGlimmerModel(nn.Module):
             if len(masks) == 2:
                 break
 
-        for layer, c in zip(self.layers, cache):
-            h = layer(h, masks[layer.self_attn.is_sliding], c)
-        return self.norm(h)
+        norms = [layer.input_layernorm for layer in self.layers] + [self.norm]
+        normed = norms[0](h)
+        for layer, next_norm, c in zip(self.layers, norms[1:], cache):
+            h, normed = layer(
+                h, normed, next_norm, masks[layer.self_attn.is_sliding], c
+            )
+        return normed
 
 
 class Model(nn.Module):

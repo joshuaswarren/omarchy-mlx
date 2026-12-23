@@ -1,5 +1,5 @@
 {
-  "fused_kernel_pattern": "Fused|Fold|Online|RopeNorm|ResNorm|AddRmsNorm|AddLayerNorm|AddNorm|Epi|Outgate|TopK|Topk|Router|Swiglu|Combine|Chain|Pair|QmmVecQ4Multi(?!Token)|MatmulVecMulti",
+  "fused_kernel_pattern": "Fused|Fold|Online|RopeNorm|ResNorm|AddRmsNorm|AddLayerNorm|AddNorm|NormSandwich|Epi|Outgate|TopK|Topk|Router|Swiglu|Combine|Chain|Pair|QmmVecQ4Multi(?!Token)|MatmulVecMulti",
   "gates": {
     "swiglu-bf16": {
       "binary": "omarchy_fused_chain_tests",
@@ -56,6 +56,13 @@
       "case": "fused rope_rms_norm writes every row past the one-dispatch clamp",
       "kernels": [
         "FastRopeNormBF16W128"
+      ]
+    },
+    "rms-norm-sandwich": {
+      "binary": "omarchy_fast_ops_tests",
+      "case": "rms_norm_sandwich is bit-exact against the composed norms",
+      "kernels": [
+        "RmsNormSandwichBF16"
       ]
     },
     "rope-norm-llama-projection": {
