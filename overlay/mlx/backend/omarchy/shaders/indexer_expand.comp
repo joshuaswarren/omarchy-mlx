@@ -66,11 +66,7 @@ layout(push_constant) uniform Params {
 
 #define NEG_INF uintBitsToFloat(0xff800000u)
 
-void main() {
-  uint t = gl_GlobalInvocationID.x;
-  if (t * 4u >= params.count) {
-    return;
-  }
+void expand(uint t) {
   uint k = params.matrix_m;
   uint nb = params.matrix_n;
   uint rows = params.matrix_k;
@@ -114,5 +110,13 @@ void main() {
   }
   if (wrote != 0u) {
     valid_data.words[(params.aux_offset >> 2u) + t] = vword;
+  }
+}
+
+void main() {
+  // The host clamps the group count at 65535, so each thread strides the grid.
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  for (uint t = gl_GlobalInvocationID.x; t * 4u < params.count; t += stride) {
+    expand(t);
   }
 }
