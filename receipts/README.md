@@ -363,10 +363,41 @@ receipt standard.
 - [2026-12-11-inkling-gather-convres-xahead](2026-12-11-inkling-gather-convres-xahead/) — Inkling-2 decode: the conv-res epilogue gather loads its next x words one iteration ahead, 0.4-0.6% faster
 - [2026-12-11-inkling-global-relmask](2026-12-11-inkling-global-relmask/) — Inkling-2 full-attention decode masks the raw rel head: 8 fewer waves per token, bit-identical
 - [2026-12-11-inkling-oproj-convres](2026-12-11-inkling-oproj-convres/) — Inkling-2 decode folds the post-attention conv-norm split into the o_proj GEMV: 48 fewer waves per token, bit-identical
+- [2026-12-12-g17s-lm-r2s32-verify-harness](2026-12-12-g17s-lm-r2s32-verify-harness/) — 2026-12-12-g17s-lm-r2s32-verify-harness
+- [2026-12-12-inkling2-mtp-m5-abba](2026-12-12-inkling2-mtp-m5-abba/) — Inkling-2-Mini MTP draft+verify: M5 Max (G17C) greedy verify + ABBA decode
 - [2026-12-12-w95-g14g-capability-sweep](2026-12-12-w95-g14g-capability-sweep/) — G14G (Apple M2) capability + hill-climbing sweep
 - [2026-12-12-w95-g16g-rsi1](2026-12-12-w95-g16g-rsi1/) — G16G (base M4, J604) RSI-1 sweep — GREEDY_WORD de-admission; recur32 + batch_work re-verified
 - [2026-12-12-w95-g16g-rsi1-r2](2026-12-12-w95-g16g-rsi1-r2/) — G16G (base M4, J604) RSI-1 round 2 — coopmat8 rel-attn capability PASS, perf cells memory-walled
 - [2026-12-12-w95-g16g-rsi1-r3](2026-12-12-w95-g16g-rsi1-r3/) — G16G (base M4, J604) RSI-1 round 3 — 10-cell env sweep, all bit-exact, no new admissions
-- [2026-12-12-inkling2-mtp-m5-abba](2026-12-12-inkling2-mtp-m5-abba/) — Inkling-2-Mini MTP draft+verify on M5 Max (G17C): greedy-exact verify, ABBA decode 0.7698x
+- [2026-12-13-allotrope-kv-slab-abba](2026-12-13-allotrope-kv-slab-abba/) — Allotrope KV slab — matched ABBA + parity (2026-12-13, M-series Mac Studio lab machine, mlx 0.29.3 GPU)
+- [2026-12-13-b60-gather-nvfp4-group4-lanes16](2026-12-13-b60-gather-nvfp4-group4-lanes16/) — B60 NVFP4 Group4 lanes-16: falsified — site does not dispatch in decode
+- [2026-12-13-b60-norm-apple-off](2026-12-13-b60-norm-apple-off/) — BMG (Arc Pro B60, ANV/xe): apple row-reduction norms default off
+- [2026-12-13-b60-sealkv-phase1](2026-12-13-b60-sealkv-phase1/) — BMG (Arc Pro B60, ANV/xe): SealKV phase 1 — sealed-block mean subtraction on quantized KV
+- [2026-12-13-g13c-sdpa-blk4](2026-12-13-g13c-sdpa-blk4/) — G13C decode SDPA: BLK=4 default at k_len>=1024 (BEY-05 re-measurement)
+- [2026-12-13-g13c-swiglu-r2s19-over-r1](2026-12-13-g13c-swiglu-r2s19-over-r1/) — G13C: prefer SwiGLU R2S19W2Fast over R1S8W2 at N % 1216 == 0 (BEY-05)
+- [2026-12-13-g13c-w2pipe](2026-12-13-g13c-w2pipe/) — G13C plain-W2 pipelined loads (QMM_W2_PIPE port): swiglu R2S19 + resnorm D2560 R2S10
+- [2026-12-13-g14c-sdpa-flash-tail-2048](2026-12-13-g14c-sdpa-flash-tail-2048/) — G14C (Apple M2 Max, Borealis): causal-flash tail twins up to k_len 2048
+- [2026-12-13-solospec-two-pass-abba](2026-12-13-solospec-two-pass-abba/) — SoloSpec two-pass self-speculation — decode parity + ABBA (2026-12-13, M-series Mac Studio lab machine)
+- [2026-12-14-qwen38-27b-4bit-32768-m5max](2026-12-14-qwen38-27b-4bit-32768-m5max/) — Quality pair (`mlx-community/Qwen3.8-27B-4bit`) at 32768-token backend context on 128 GB M5 Max - 2026-12-14
+- [2026-12-14-rtx5060ti-cache-floor](2026-12-14-rtx5060ti-cache-floor/) — RTX 5060 Ti: reuse-cache floor for the malloc pressure path
+- [2026-12-14-w7C-g17c-sdpa-mask-flash](2026-12-14-w7C-g17c-sdpa-mask-flash/) — G17C (M5 Max) default for the boolean-mask flash prefill
+- [2026-12-16-vibe-m5max-p0-13099](2026-12-16-vibe-m5max-p0-13099/) — M5 Max (G17C) P0 decode profile + lever sweep — receipts only (Joshua #13099)
+- [2026-12-16-w7W-bey05-timestamp-arena](2026-12-16-w7W-bey05-timestamp-arena/) — BEY-05: vkCreateQueryPool ENOSPC — root cause + verified fix (2026-12-16, lane w7W)
+- [2026-12-16-wAY-bey05-r2-g13c-envmatrix](2026-12-16-wAY-bey05-r2-g13c-envmatrix/) — BEY-05 r2 — G13C 4B@2048 env-matrix screen: no arm beats ship; >100 tok/s falsified on this boot
+- [2026-12-17-b60-decode-dispatch-floor](2026-12-17-b60-decode-dispatch-floor/) — B60 (BMG G21) decode anatomy: QmmVec already streams at ~92% of spec; the loss is ~12 us per dependent state-changing dispatch, and a ticket-free norm-prologue fusion is the candidate lever (harness projection ~6%, not built)
+- [2026-12-17-b60-gdn-prefill-hoist](2026-12-17-b60-gdn-prefill-hoist/) — 2026-12-17-b60-gdn-prefill-hoist
+- [2026-12-17-b60-gdn-single-scan](2026-12-17-b60-gdn-single-scan/) — 2026-12-17-b60-gdn-single-scan
+- [2026-12-17-b60-norm-prologue-no-gain](2026-12-17-b60-norm-prologue-no-gain/) — B60 (BMG G21) norm-prologue Q4 GEMV fusion: engages, bit-exact, no decode gain (+0.21% ABBA, gate +1.5%) -- receipts only
+- [2026-12-17-b60-prefill-big-tile](2026-12-17-b60-prefill-big-tile/) — 2026-12-17-b60-prefill-big-tile
+- [2026-12-17-b60-prefill-tail-align](2026-12-17-b60-prefill-tail-align/) — 2026-12-17-b60-prefill-tail-align
+- [2026-12-17-b60-qmm-ragged-tile](2026-12-17-b60-qmm-ragged-tile/) — 2026-12-17-b60-qmm-ragged-tile
+- [2026-12-17-b60-xe16-big-matmul](2026-12-17-b60-xe16-big-matmul/) — 2026-12-17-b60-xe16-big-matmul
+- [2026-12-17-g18g-lmhead-roofline](2026-12-17-g18g-lmhead-roofline/) — Apple M6 G18G lm_head GEMV is at the memory rate; the "~52 GB/s plateau" is a per-eval fixed cost
+- [2026-12-17-vibe-rx9070-r21-gdn-staged-tblk32](2026-12-17-vibe-rx9070-r21-gdn-staged-tblk32/) — 2026-12-17-vibe-rx9070-r21-gdn-staged-tblk32
+- [2026-12-17-vibe-rx9070-r24-sdpa-r32](2026-12-17-vibe-rx9070-r24-sdpa-r32/) — 2026-12-17-vibe-rx9070-r24-sdpa-r32
+- [2026-12-17-vibe-rx9070-r27b-qmmvec-vecfast-p2-abba](2026-12-17-vibe-rx9070-r27b-qmmvec-vecfast-p2-abba/) — 2026-12-17-vibe-rx9070-r27b-qmmvec-vecfast-p2-abba
+- [2026-12-17-vibe-rx9070-r28-gdn-single-scan](2026-12-17-vibe-rx9070-r28-gdn-single-scan/) — 2026-12-17-vibe-rx9070-r28-gdn-single-scan
+- [2026-12-17-vibe-rx9070-r29-gdn-dvsplit2](2026-12-17-vibe-rx9070-r29-gdn-dvsplit2/) — 2026-12-17-vibe-rx9070-r29-gdn-dvsplit2
+- [2026-12-17-wAY-bey05-r3-g13c-envmatrix](2026-12-17-wAY-bey05-r3-g13c-envmatrix/) — BEY-05 r3 — G13C 4B@2048 env-matrix re-screen on current main: ship wins again; >100 tok/s falsified twice
 - [r98-kv-footprint](r98-kv-footprint/) — R98: KV-cache memory footprint per ctx, Qwen3-4B-Instruct-2507-4bit
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05
