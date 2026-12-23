@@ -1,0 +1,43 @@
+SETTLE runnable=2.7200 SETTLE-SKIPPED
+GPU-TIMEOUTS before=0 boot=2a3d20c7-844a-4283-a0ca-66e4ca9d92f4
+FOREIGN-GPU-START 2026-12-23T15:07:17Z count=2
+utc: 2026-12-23T15:07:17Z kernel: 7.3.0-6-2-egpu-ARCH boot: 2a3d20c7-844a-4283-a0ca-66e4ca9d92f4 load: 2.74 1.76 1.14
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+d85408e6e7fbcb6a01d2ad1ed265412304dd0f3e26ed997f3378d109824767b0  /usr/lib/libvulkan_asahi.so
+device: Apple M1 Max (G13C C0) driver 0x6802063 | sw N=9728 K=2560 cols=38 groups=256
+DIFF badexp seed 0 [0] cbe8 vs 400e
+DIFF order seed 4 [123] 8000 vs 0000
+BITS or       vs stock sw N=9728 K=2560: 0 of 2918400 differ, in 0 of 300 seeds
+BITS badexp   vs stock sw N=9728 K=2560: 1863390 of 2918400 differ, in 210 of 300 seeds
+BITS order    vs stock sw N=9728 K=2560: 823 of 2918400 differ, in 48 of 300 seeds
+CLASS or       differing seeds by class 0-9: 0 0 0 0 0 0 0 0 0 0
+CLASS badexp   differing seeds by class 0-9: 30 30 30 30 30 30 30 0 0 0
+CLASS order    differing seeds by class 0-9: 0 0 0 0 30 18 0 0 0 0
+REF inf/nan elements 583680, nonzero elements 1901636 of 2918400
+DONE
+device: Apple M1 Max (G13C C0) driver 0x6802063 | sw N=12288 K=4096 cols=32 groups=384
+DIFF badexp seed 0 [0] cc32 vs bf2a
+DIFF order seed 4 [2013] 0000 vs 8000
+BITS or       vs stock sw N=12288 K=4096: 0 of 3686400 differ, in 0 of 300 seeds
+BITS badexp   vs stock sw N=12288 K=4096: 2354009 of 3686400 differ, in 210 of 300 seeds
+BITS order    vs stock sw N=12288 K=4096: 1190 of 3686400 differ, in 44 of 300 seeds
+CLASS or       differing seeds by class 0-9: 0 0 0 0 0 0 0 0 0 0
+CLASS badexp   differing seeds by class 0-9: 30 30 30 30 30 30 30 0 0 0
+CLASS order    differing seeds by class 0-9: 0 0 0 0 30 14 0 0 0 0
+REF inf/nan elements 737280, nonzero elements 2400831 of 3686400
+DONE
+device: Apple M1 Max (G13C C0) driver 0x6802063 | word N=151936 K=2560 cols=64 groups=2374
+DIFF badexp seed 0 [0] c4d3 vs bfc7
+DIFF order seed 4 [3] 0194 vs 0193
+BITS or       vs stock word N=151936 K=2560: 0 of 45580800 differ, in 0 of 300 seeds
+BITS badexp   vs stock word N=151936 K=2560: 31906542 of 45580800 differ, in 210 of 300 seeds
+BITS order    vs stock word N=151936 K=2560: 1039043 of 45580800 differ, in 65 of 300 seeds
+CLASS or       differing seeds by class 0-9: 0 0 0 0 0 0 0 0 0 0
+CLASS badexp   differing seeds by class 0-9: 30 30 30 30 30 30 30 0 0 0
+CLASS order    differing seeds by class 0-9: 0 1 0 2 30 30 2 0 0 0
+REF inf/nan elements 9116160, nonzero elements 40659430 of 45580800
+DONE
+SW-ALL-BITS-EQUAL
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-END 2026-12-23T15:07:22Z count=2
+FOREIGN-GPU-USED count=0
