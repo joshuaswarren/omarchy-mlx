@@ -27,6 +27,9 @@ import subprocess
 import sys
 import types
 import unittest
+from unittest import mock
+
+import numpy as np
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 INSTALLER = REPO / "scripts" / "install-vendored-mlx-lm-models.sh"
@@ -319,6 +322,67 @@ class ImportGraphAndConfig(unittest.TestCase):
         ]
         out = checkpoint.sanitize(None, {k: object() for k in text + vision})
         self.assertEqual(sorted(out), sorted(text))
+
+    def test_one_token_sparse_decode_runs_the_fused_op(self):
+        # Past the indexer budget every decoded token attends over the picked cache
+        # rows. mx.fast.indexed_attention does that in one dispatch; the result must
+        # match gather + masked SDPA, and unselected slots must not leak in.
+        _stub_mlx_and_mlx_lm()
+        self._track(
+            "mlx", "mlx.core", "mlx.nn", "mlx.fast", "mlx_lm", "mlx_lm.models",
+            "mlx_lm.models.base", "mlx_lm.models.cache", "mlx_lm.models.switch_layers",
+            "mlx_lm.models.gated_delta",
+        )
+        _load_as("mlx_lm.models.qwen4_exp", VENDOR_MODELS / "qwen4_exp", is_pkg=True)
+        self._track("mlx_lm.models.qwen4_exp")
+        for mod in ("config", "_sparse_attention", "layers"):
+            _load_as(f"mlx_lm.models.qwen4_exp.{mod}", VENDOR_MODELS / "qwen4_exp" / f"{mod}.py", is_pkg=False)
+            self._track(f"mlx_lm.models.qwen4_exp.{mod}")
+        layers = sys.modules["mlx_lm.models.qwen4_exp.layers"]
+
+        def sdpa(q, k, v, *, scale, mask):
+            k, v = (np.repeat(a, q.shape[1] // a.shape[1], axis=1) for a in (k, v))
+            score = np.where(mask, q @ k.swapaxes(-1, -2) * scale, -np.inf)
+            w = np.exp(score - score.max(-1, keepdims=True))
+            return w / w.sum(-1, keepdims=True) @ v
+
+        fused_calls = []
+
+        def indexed(q, k, v, idx, scale):
+            fused_calls.append(idx)
+            return sdpa(q, k[:, :, idx[0]], v[:, :, idx[0]], scale=scale, mask=idx[0] >= 0)
+
+        def attend(batch, *, switch=None, has_op=True):
+            rng = np.random.default_rng(0)
+            q, k, v = (rng.normal(size=(batch, h, t, 8)) for h, t in ((4, 1), (2, 32), (2, 32)))
+            k[:, :, 31] = v[:, :, 31] = 1e3  # what the two unselected slots point at
+            tok = np.broadcast_to(np.array([3, 9, 20, 31, 31], np.int32), (batch, 1, 5))
+            valid = tok != 31
+            fast = types.SimpleNamespace(scaled_dot_product_attention=sdpa)
+            if has_op:
+                fast.indexed_attention = indexed
+            np_mx = types.SimpleNamespace(
+                where=np.where, arange=np.arange, take=np.take, int32=np.int32, fast=fast)
+            attn = types.SimpleNamespace(
+                n_kv_heads=2, scale=8**-0.5, sparse_prefill_fused=True, training=False)
+            fused_calls.clear()
+            with mock.patch.object(layers, "mx", np_mx), mock.patch.dict(os.environ):
+                os.environ.pop("MLX_OMARCHY_INDEXED_ATTENTION", None)
+                if switch is not None:
+                    os.environ["MLX_OMARCHY_INDEXED_ATTENTION"] = switch
+                out = layers.Attention._sparse_attention(attn, q, k, v, tok, valid)
+            return out, len(fused_calls)
+
+        composed, calls = attend(1, switch="0")
+        self.assertEqual(calls, 0)
+        fused, calls = attend(1)
+        self.assertEqual(calls, 1)
+        np.testing.assert_allclose(fused, composed, rtol=1e-12)
+        # The op takes one sequence, and older wheels do not have it.
+        self.assertEqual(attend(2)[1], 0)
+        old_wheel, calls = attend(1, has_op=False)
+        self.assertEqual(calls, 0)
+        np.testing.assert_array_equal(old_wheel, composed)
 
 
 if __name__ == "__main__":

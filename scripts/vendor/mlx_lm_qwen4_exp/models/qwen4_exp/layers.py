@@ -1,6 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import math
+import os
 from typing import Any
 
 import mlx.core as mx
@@ -438,6 +439,15 @@ class Attention(nn.Module):
                 return out[None]
         B, H, S, _ = q.shape
         if S == 1:
+            # The backend reads the same variable, but its "off" path syncs the GPU
+            # on every call: decide here.
+            if (
+                B == 1
+                and hasattr(mx.fast, "indexed_attention")
+                and os.environ.get("MLX_OMARCHY_INDEXED_ATTENTION", "1") != "0"
+            ):
+                idx = mx.where(valid, tok, -1)[:, 0].astype(mx.int32)
+                return mx.fast.indexed_attention(q, keys, values, idx, self.scale)
             # Copy whole rows of the flat [B * kv_heads * T, D] buffers: (b, g, t) is
             # row (b * kv_heads + g) * T + t. Faster than take_along_axis for B > 1.
             T = keys.shape[2]
