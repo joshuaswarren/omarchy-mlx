@@ -369,16 +369,16 @@ class ServeCliContractTests(unittest.TestCase):
         """
         text = installer_text()
         section = text.split("fetch_patch_assets()", 1)[1]
-        self.assertIn("grep -oE 'scripts/[a-z0-9_-]+\\.py'", section)
+        self.assertIn("grep -oE '\\$ROOT/scripts/[a-z0-9_.-]+'", section)
         self.assertIn('"https://raw.githubusercontent.com/$REPO/$VERSION/$s"', section)
         self.assertIn('-o "$PREFIX/$s"', section)
         # the loop sits before the apply-script run it feeds
-        self.assertLess(section.index("for s in $(grep -oE 'scripts/"),
+        self.assertLess(section.index("for s in $(grep -oE '\\$ROOT/scripts/"),
                         section.index('bash "$PREFIX/apply-mlx-lm-patches.sh"'))
         # every helper the apply script names is matched by the fetch pattern
         apply = INSTALLER.parent / "scripts" / "apply-mlx-lm-patches.sh"
-        for helper in set(re.findall(r'scripts/([a-z0-9_-]+\.py)', apply.read_text())):
-            self.assertRegex(helper, r"^[a-z0-9_-]+\.py$",
+        for helper in set(re.findall(r'\$ROOT/(scripts/[a-z0-9_.-]+)', apply.read_text())):
+            self.assertRegex(helper, r"^scripts/[a-z0-9_.-]+$",
                              f"helper {helper} does not match the installer fetch pattern")
 
 
@@ -490,12 +490,13 @@ class PatcherCoverageTests(unittest.TestCase):
     def test_every_invoked_patcher_is_fetched_by_the_installer(self):
         text = installer_text()
         section = text.split("fetch_patch_assets()", 1)[1]
-        self.assertIn("grep -oE 'scripts/[a-z0-9_-]+\\.py'", section)
+        self.assertIn("grep -oE '\\$ROOT/scripts/[a-z0-9_.-]+'", section)
         self.assertIn('"https://raw.githubusercontent.com/$REPO/$VERSION/$s"', section)
         # Simulate the installer's exact fetch grep over the apply script:
         # whatever it would download must cover every invoked patcher.
-        fetched = set(re.findall(r"scripts/([a-z0-9_-]+\.py)",
-                                 (INSTALLER.parent / "scripts" / "apply-mlx-lm-patches.sh").read_text()))
+        fetched = {path.rsplit("/", 1)[-1] for path in re.findall(
+            r"\$ROOT/(scripts/[a-z0-9_.-]+)",
+            (INSTALLER.parent / "scripts" / "apply-mlx-lm-patches.sh").read_text())}
         missing = self.invoked_patchers() - fetched
         self.assertEqual(missing, set(),
                          f"invoked patchers the installer fetch loop would miss: {missing}")
@@ -1718,6 +1719,41 @@ class SileroVadStagingTests(unittest.TestCase):
                     self.assertNotIn("Silero VAD model staged", bres.stdout)
                     self.assertIn("echo RESTORED_INT_OK", bres.stdout)
                     self.assertIn("echo RESTORED_TERM_OK", bres.stdout)
+
+
+class PatchHelperFetchTests(unittest.TestCase):
+    """The default install runs the patch script from the prefix, so every
+    helper it calls has to be fetched next to it."""
+
+    APPLY_SCRIPT = INSTALLER.parent / "scripts" / "apply-mlx-lm-patches.sh"
+
+    def test_install_fetches_every_helper_the_patch_script_calls(self):
+        installer = installer_text()
+        apply_script = self.APPLY_SCRIPT.read_text()
+        helpers = sorted(set(re.findall(r"\$ROOT/scripts/[A-Za-z0-9_.-]+", apply_script)))
+        self.assertTrue(helpers, "the apply script calls no helper scripts")
+        patterns = re.findall(
+            r"grep -oE '([^']+)' \"\$PREFIX/apply-mlx-lm-patches\.sh\"", installer)
+        self.assertTrue(patterns, "install.sh has no helper-fetch pattern")
+        fetchers = [re.compile(p) for p in patterns]
+        for helper in helpers:
+            self.assertTrue(
+                any(p.search(helper) for p in fetchers),
+                f"install.sh does not fetch {helper}: the patch script calls it "
+                "from the prefix, so a missing fetch fails the install")
+        # The fetch list carries only the helpers the apply script calls. A
+        # path it merely names (in a comment or an error message) is not a
+        # call, and fetching one of those fails the install on a tag that
+        # does not ship it.
+        fetched = set()
+        for p in fetchers:
+            for match in p.findall(apply_script):
+                fetched.add(match.replace("$ROOT/", "", 1))
+        extra = {m for m in fetched if m.startswith("scripts/")} - {
+            h.replace("$ROOT/", "", 1) for h in helpers}
+        self.assertEqual(extra, set(),
+                         "install.sh fetches paths the apply script does not "
+                         f"call: {sorted(extra)}")
 
 
 if __name__ == "__main__":

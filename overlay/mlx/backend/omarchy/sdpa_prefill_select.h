@@ -50,8 +50,14 @@ inline bool sdpa_bf16_fast_enabled(
 // tok/s) and the twin's lead grows with K — +7.5% at ~1974 (685.5 vs
 // 637.4) and +15.5% at ~4040 (598.4 vs 518.1), digests identical in
 // every arm — so G13C takes the twins at any k_len like G16S. G14C
-// keeps the measured k_len <= 1024 bound until it is re-measured there,
-// and G13D shares that bound pending its own re-measurement.
+// re-measured 2026-12-13 under Borealis: the BEY-06 -2.8% bound no
+// longer holds — Qwen3-4B-4bit ctx2048 (ragged k_len 2047)
+// interleaved ABBA +21% whole-run tok/s, toksha identical, and a matched
+// ctx4096 (ragged k_len 4095) pair measured +27% median composite with
+// identical toksha on every arm (receipts/
+// 2026-12-13-g14c-sdpa-flash-tail-2048), so it takes the
+// twins up to the verified range, k_len <= 4096. G13D keeps the <=1024
+// bound pending its own re-measurement.
 // Unset env applies that
 // default on the measured parts (G13C, G14C). On G16S (Apple M4 Pro) the
 // twins win at every measured length, so unset turns them on there at
@@ -74,14 +80,23 @@ inline bool sdpa_causal_flash_tail_default(
   if (device_name == nullptr) {
     return false;
   }
+  // G14C (Apple M2 Max, Borealis) re-measured 2026-12-13: the BEY-06
+  // -2.8% ctx-2048 bound predates the Borealis driver. Interleaved ABBA
+  // on Qwen3-4B-4bit ctx2048 (ragged k_len 2047): tail twins +21%
+  // whole-run tok/s, greedy toksha identical; ctx4096 (ragged k_len
+  // 4095) matched ABBA: +27% median composite tok/s, toksha identical
+  // every arm (receipts/2026-12-13-g14c-sdpa-flash-tail-2048).
+  // Admission capped at the verified range, k_len <= 4096. G13D keeps
+  // the <=1024 bound pending its own re-measurement.
   if (std::strstr(device_name, "G16S") != nullptr ||
       std::strstr(device_name, "G13C") != nullptr ||
       std::strstr(device_name, "G13G") != nullptr) {
     return true;
   }
-  return (std::strstr(device_name, "G13D") != nullptr ||
-          std::strstr(device_name, "G14C") != nullptr) &&
-      k_len <= 1024u;
+  if (std::strstr(device_name, "G14C") != nullptr) {
+    return k_len <= 4096u;
+  }
+  return std::strstr(device_name, "G13D") != nullptr && k_len <= 1024u;
 }
 
 // Dispatch decision for the KV_HEADS=2 K/V amortization of the same
@@ -175,6 +190,35 @@ inline bool sdpa_causal_flash_steel_requested(
   }
   return std::strcmp(env, "1") == 0 &&
       std::strstr(device_name, "Apple") != nullptr;
+}
+
+// Default for the boolean-mask head_dim 256 flash prefill route
+// (SdpaMaskFlashCoopmatBF16SteelHd256, shaders/
+// sdpa_prefill_flash_steel_hd256_mask.comp). It never materializes
+// scores, so it also takes masked shapes whose composed f32 score
+// buffer cannot bind. |env| is MLX_OMARCHY_SDPA_FLASH_STEEL_MASK: "1"
+// forces it on and "0" off on any part the call site admits. Unset, or
+// any other value: on wherever the Steel route is selected
+// (|steel_selected|, G16S) and on G17C, behind the causal-flash kill
+// switch |causal_flash_on| (MLX_OMARCHY_SDPA_CAUSAL_FLASH=0). G17C (M5
+// Max) ran every masked head_dim 256 shape measured 1.40x-11.5x faster
+// than composed, and Qwen4-35B-A3B prefill past 15,360 keys per
+// 2048-row chunk only runs here (receipts/
+// 2026-12-14-w7C-g17c-sdpa-mask-flash/). Pure.
+inline bool sdpa_mask_flash_requested(
+    const char* env,
+    const char* device_name,
+    bool causal_flash_on,
+    bool steel_selected) {
+  if (env != nullptr && env[0] == '0') {
+    return false;
+  }
+  if (env != nullptr && env[0] == '1') {
+    return true;
+  }
+  const bool g17c =
+      device_name != nullptr && std::strstr(device_name, "G17C") != nullptr;
+  return causal_flash_on && (steel_selected || g17c);
 }
 
 // Staged k/v row count for the padded coopmat16 causal flash route in

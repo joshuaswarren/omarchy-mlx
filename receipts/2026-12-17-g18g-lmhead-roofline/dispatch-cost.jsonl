@@ -1,0 +1,4 @@
+{"label": "tiny1", "median_ms": 3.4034, "min_ms": 2.9863}
+{"label": "dep200", "median_ms": 7.2711, "min_ms": 6.1146}
+{"label": "indep200", "median_ms": 7.4781, "min_ms": 6.5125}
+{"label": "big_dep20", "median_ms": 22.739, "min_ms": 22.4324}

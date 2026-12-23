@@ -1,0 +1,20 @@
+== patched mlx-lm path, wheel from before this change (width 4096 and 2560 admitted, 2048 not)
+64-default: 14.868 tok/s  logprobs=cbb4cd366c180830  ids=43a847fd2f6ed3a0
+256-default: 25.403 tok/s  logprobs=71ec170473b63808  ids=43a847fd2f6ed3a0
+64-all: 14.926 tok/s  logprobs=cbb4cd366c180830  ids=43a847fd2f6ed3a0
+256-all: 25.758 tok/s  logprobs=cbb4cd366c180830  ids=43a847fd2f6ed3a0
+--- bitwise diffs against (256, default):
+base lp-256-default.npy: 248320 logprobs, top1=3095
+lp-64-default.npy: differing=38319  max_abs=1.250e-01  max_abs_in_top100=6.250e-02  max_ulp=131072.0  top1_equal=True  top5_set_equal=True
+lp-64-all.npy: differing=38319  max_abs=1.250e-01  max_abs_in_top100=6.250e-02  max_ulp=131072.0  top1_equal=True  top5_set_equal=True
+lp-256-all.npy: differing=38319  max_abs=1.250e-01  max_abs_in_top100=6.250e-02  max_ulp=131072.0  top1_equal=True  top5_set_equal=True
+
+== first run, stock mlx-lm 0.32.2 path (three runs finished; the guard cap ended the fourth)
+64-default: 14.845 tok/s  logprobs=cbb4cd366c180830  ids=43a847fd2f6ed3a0
+256-default: 25.466 tok/s  logprobs=71ec170473b63808  ids=43a847fd2f6ed3a0
+64-all: 14.823 tok/s  logprobs=cbb4cd366c180830  ids=43a847fd2f6ed3a0
+256-all: no result (run did not finish)
+--- bitwise diffs against (256, default):
+base lp-256-default.npy: 248320 logprobs, top1=3095
+lp-64-default.npy: differing=38319  max_abs=1.250e-01  max_abs_in_top100=6.250e-02  max_ulp=131072.0  top1_equal=True  top5_set_equal=True
+lp-64-all.npy: differing=38319  max_abs=1.250e-01  max_abs_in_top100=6.250e-02  max_ulp=131072.0  top1_equal=True  top5_set_equal=True

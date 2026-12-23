@@ -1,0 +1,45 @@
+host [host] kernel 7.3.0-6-1-ARCH boot [redacted-uuid]
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+b0f8ddadbb644263a112345d4dae18c5c62fc1a189617a1c1e39bba38774213b  [home]/scratch/work/rb-rp1/wheels/mlx_omarchy-0.32.4.dev202612102200+041e06f-cp314-cp314-linux_aarch64.whl
+6e21ae7099635f7ad1723e1b8d30a35ccf88f256186b7288b48fbb331677b33d  [home]/scratch/work/rb-rp1/wheels/mlx-0.32.4.dev202612102200+041e06f-py3-none-any.whl
+
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+venv-rpn: "verified":"match","dist_version":"0.32.4.dev202612102200+041e06f",
+1826651fb8c3dc6e457adee8e6c2b6936663af968ae3f880b61a01a004b0ccd3  [home]/scratch/work/rb-rp1/wheels/mlx_omarchy-0.32.4.dev202612102206+8eba6d5-cp314-cp314-linux_aarch64.whl
+70e637e1f7610c3d3ea65cef4f4367fc18cad13a3c018bd3b089223e6343aaa4  [home]/scratch/work/rb-rp1/wheels/mlx-0.32.4.dev202612102206+8eba6d5-py3-none-any.whl
+
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+venv-rpf: "verified":"match","dist_version":"0.32.4.dev202612102206+8eba6d5",
+8d23a1b1b1e2117d3f66cbb115e324b95bb7a2d52893e3ce7d43688d62dfbdb6  [home]/scratch/work/rb-rp1/wheels/mlx_omarchy-0.32.4.dev202612102212+8b17dcf-cp314-cp314-linux_aarch64.whl
+a7384d2f09cf0a1aa36a854859acd12d7d9cd4d66215fdf01b6b78b695cf295a  [home]/scratch/work/rb-rp1/wheels/mlx-0.32.4.dev202612102212+8b17dcf-py3-none-any.whl
+
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+venv-rpc: "verified":"match","dist_version":"0.32.4.dev202612102212+8b17dcf",
+== tests/test_inkling_relmask_norm.py venv-rpn
+>           assert case["equal"], f"inkling_rel_logits_mask_norm differs from norm -> mask: {case}"
+E           AssertionError: inkling_rel_logits_mask_norm differs from norm -> mask: {'L': 1, 'S': 48, 'window': 1024, 'rot_idx': None, 'strided': False, 'tau': 1.0, 'equal': False, 'finite': 1152}
+provenance: mlx-omarchy 0.32.4.dev202612102200+041e06f mx=0.32.4.dev202612102200+041e06f verified=match harness=8b17dcf core.cpython-314-aarch64-linux-gnu.so=sha256:a73cc1680a6964b1 libmlx.so=sha256:35dcd4825e32378e
+PASSED tests/test_inkling_relmask_norm.py::test_relmask_norm_model_patch_is_the_same_in_both_series
+FAILED tests/test_inkling_relmask_norm.py::test_relmask_norm_matches_the_norm_then_mask_pair_bit_for_bit
+1 failed, 1 passed in 0.27s
+pytest exit 1
+== tests/test_inkling_relmask_norm.py venv-rpf
+provenance: mlx-omarchy 0.32.4.dev202612102206+8eba6d5 mx=0.32.4.dev202612102206+8eba6d5 verified=match harness=8b17dcf core.cpython-314-aarch64-linux-gnu.so=sha256:a73cc1680a6964b1 libmlx.so=sha256:6a27197b190901b3
+PASSED tests/test_inkling_relmask_norm.py::test_relmask_norm_model_patch_is_the_same_in_both_series
+PASSED tests/test_inkling_relmask_norm.py::test_relmask_norm_matches_the_norm_then_mask_pair_bit_for_bit
+2 passed in 0.24s
+pytest exit 0
+== tests/test_inkling_relmask_norm.py venv-rpc
+provenance: mlx-omarchy 0.32.4.dev202612102212+8b17dcf mx=0.32.4.dev202612102212+8b17dcf verified=match harness=8b17dcf core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:702006bdf04706c6
+PASSED tests/test_inkling_relmask_norm.py::test_relmask_norm_model_patch_is_the_same_in_both_series
+PASSED tests/test_inkling_relmask_norm.py::test_relmask_norm_matches_the_norm_then_mask_pair_bit_for_bit
+2 passed in 0.24s
+pytest exit 0
+== tests/test_inkling_conv_sdpa_decode.py venv-rpc
+provenance: mlx-omarchy 0.32.4.dev202612102212+8b17dcf mx=0.32.4.dev202612102212+8b17dcf verified=match harness=8b17dcf core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:702006bdf04706c6
+PASSED tests/test_inkling_conv_sdpa_decode.py::test_conv_sdpa_model_patch_is_the_same_in_both_series
+PASSED tests/test_inkling_conv_sdpa_decode.py::test_conv_sdpa_decode_matches_the_unfused_step_bit_for_bit
+2 passed in 0.40s
+pytest exit 0
+== done

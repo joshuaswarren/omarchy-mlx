@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..3f2ce4f
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/loopahead.py
-@@ -0,0 +1,252 @@
+@@ -0,0 +1,255 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""LoopAhead decoding for a looped Inkling2 model, without training.
@@ -200,12 +200,15 @@ index 0000000..3f2ce4f
 +            prefill_step_size,
 +            total + max((getattr(c, "offset", 0) for c in cache), default=0),
 +            generate._omarchy_prefill_headroom_bytes(),
++            generate._omarchy_prefill_retained_layers(model),
 +        )
 +        reserved = generate._omarchy_reserve_kv(cache, total, max_tokens, None)
 +    else:
 +        step = prefill_step_size or 2048
 +    while prompt.size > 1:
 +        n = min(step, prompt.size - 1)
++        if hasattr(generate, "_omarchy_prefill_chunk"):
++            n = generate._omarchy_prefill_chunk(n, prompt.size - 1)
 +        model(prompt[:n][None], cache=cache)
 +        mx.eval([c.state for c in cache])
 +        prompt = prompt[n:]
@@ -256,11 +259,47 @@ index 0000000..3f2ce4f
 +        engine.settle(rows)
 +        raise
 +    engine.settle(rows)
+diff --git a/mlx_lm/models/inkling2/layers.py b/mlx_lm/models/inkling2/layers.py
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -1157,6 +1157,7 @@
+         partial_block_states: mx.array,
+         *,
+         norm_weight: mx.array | None = None,
++        raw_capture: dict | None = None,
+         norm_eps: float = 1e-6,
+     ) -> mx.array:
+         dims = partial_block_states.shape[-1]
+@@ -1170,6 +1171,16 @@
+             and q.dtype == mx.float32
+             and hasattr(mx.fast, "depth_attention_norm")
+         ):
++            if raw_capture is not None:
++                # The fused kernel does not expose its pre-norm readout, so
++                # arm the tap with the same unfused attention a norm-free
++                # call makes; the returned states stay the fused result.
++                raw_capture["out_raw"] = _depth_attention(
++                    block_states,
++                    partial_block_states,
++                    q,
++                    use_kernel=not self.training,
++                )[..., 0, :]
+             return mx.fast.depth_attention_norm(
+                 block_states,
+                 partial_block_states,
+@@ -1184,6 +1195,8 @@
+             q,
+             use_kernel=not self.training,
+         )
++        if raw_capture is not None:
++            raw_capture["out_raw"] = out[..., 0, :]
+         if norm_weight is not None:
+             if norm_weight.ndim == 1:
+                 return mx.fast.rms_norm(out, norm_weight.astype(mx.float32), norm_eps).astype(mx.bfloat16)
 diff --git a/mlx_lm/models/inkling2/model.py b/mlx_lm/models/inkling2/model.py
-index ec860f6..67af7ae 100644
 --- a/mlx_lm/models/inkling2/model.py
 +++ b/mlx_lm/models/inkling2/model.py
-@@ -101,42 +101,94 @@ class TextModel(PipelineMixin, nn.Module):
+@@ -101,42 +101,116 @@
              raise ValueError("Pipeline parallel does not support looped models.")
          super().pipeline(group, split)
  
@@ -368,9 +407,31 @@ index ec860f6..67af7ae 100644
 +            capture,
 +        )
 +
-+    def _final_states(self, hidden_states, block_states, dtype):
++    def _final_states(self, hidden_states, block_states, dtype, capture=None):
 +        """The hidden state the head reads, from the last layer's output."""
 +        normed_states = unweighted_rms_norm(hidden_states.astype(mx.float32))
++        if capture is not None:
++            # DFlash2 block_readout taps want the raw bank read; self.norm is
++            # the head's own scaling, not a tap feature. Arming the tap must
++            # not change the states the head reads, so the raw readout rides
++            # the same final_input call: bf16 still returns the fused
++            # final_input(norm_weight, norm_eps) result — bit-identical to
++            # the non-capture path — while raw_capture stashes the pre-norm
++            # readout the fused kernel cannot expose.
++            if dtype == mx.bfloat16:
++                return self.final_input(
++                    block_states,
++                    normed_states,
++                    norm_weight=self.norm.weight,
++                    raw_capture=capture,
++                    norm_eps=self.norm.eps,
++                )[..., 0, :]
++            raw = self.final_input(
++                block_states,
++                normed_states,
++                raw_capture=capture,
++            )[..., 0, :]
++            return self.norm(raw).astype(dtype)
 +        if dtype == mx.bfloat16:
 +            return self.final_input(
 +                block_states,
@@ -383,7 +444,7 @@ index ec860f6..67af7ae 100644
  
      def __call__(
          self,
-@@ -189,17 +241,7 @@ class TextModel(PipelineMixin, nn.Module):
+@@ -189,17 +263,9 @@
              # Only the output of rank 0 is used.
              hidden_states = states[0].astype(dtype)
          else:
@@ -398,11 +459,13 @@ index ec860f6..67af7ae 100644
 -            else:
 -                hidden_states = self.final_input(block_states, normed_states)[..., 0, :]
 -                hidden_states = self.norm(hidden_states).astype(dtype)
-+            hidden_states = self._final_states(hidden_states, block_states, dtype)
++            hidden_states = self._final_states(
++                hidden_states, block_states, dtype, capture
++            )
  
          if capture is not None:
              capture["out"] = hidden_states
-@@ -286,6 +328,9 @@ class Model(nn.Module):
+@@ -286,6 +352,9 @@
              input_embeddings=input_embeddings,
              capture=capture,
          )

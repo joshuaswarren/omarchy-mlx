@@ -1,0 +1,196 @@
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index df290df..bb92ba3 100644
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2104,6 +2104,82 @@ array scaled_dot_product_attention(
+   return fallback(std::move(inputs))[0];
+ }
+ 
++array scaled_dot_product_attention_two_segment(
++    const array& queries,
++    const array& prefix_keys,
++    const array& prefix_values,
++    const array& tail_keys,
++    const array& tail_values,
++    const float scale,
++    StreamOrDevice s) {
++  auto stream = to_stream(s);
++  for (const auto& tensor :
++       {queries, prefix_keys, prefix_values, tail_keys, tail_values}) {
++    if (tensor.ndim() != 4) {
++      throw std::invalid_argument(
++          "[scaled_dot_product_attention_two_segment] input expected rank 4");
++    }
++  }
++  const int kv_heads = tail_keys.shape(1);
++  if (kv_heads == 0 || queries.shape(1) % kv_heads != 0 ||
++      queries.shape(0) != tail_keys.shape(0) ||
++      prefix_keys.shape(0) != tail_keys.shape(0) ||
++      prefix_values.shape(0) != tail_keys.shape(0) ||
++      prefix_keys.shape(1) != kv_heads ||
++      prefix_values.shape(1) != kv_heads ||
++      tail_values.shape(1) != kv_heads ||
++      prefix_values.shape(2) != prefix_keys.shape(2) ||
++      tail_values.shape(2) != tail_keys.shape(2) ||
++      queries.shape(3) != prefix_keys.shape(3) ||
++      queries.shape(3) != tail_keys.shape(3) ||
++      prefix_values.shape(3) != tail_values.shape(3)) {
++    throw std::invalid_argument(
++        "[scaled_dot_product_attention_two_segment] mismatched input shapes");
++  }
++  if (queries.dtype() != tail_keys.dtype() ||
++      prefix_keys.dtype() != tail_keys.dtype() ||
++      prefix_values.dtype() != tail_values.dtype()) {
++    throw std::invalid_argument(
++        "[scaled_dot_product_attention_two_segment] segment dtype mismatch");
++  }
++  // The primitive input order keeps the tail at indices 1/2 so the
++  // single-segment shape checks read it as k/v; the prefix rides 3/4.
++  auto fallback = [stream, scale](std::vector<array> in) {
++    auto k = concatenate({in[3], in[1]}, 2, stream);
++    auto v = concatenate({in[4], in[2]}, 2, stream);
++    return std::vector<array>{scaled_dot_product_attention(
++        in[0], k, v, scale, "", std::nullopt, std::nullopt, false, stream)};
++  };
++  std::vector<array> inputs{
++      queries, tail_keys, tail_values, prefix_keys, prefix_values};
++  if (stream.device == Device::cpu ||
++      ScaledDotProductAttention::use_fallback(
++          queries,
++          tail_keys,
++          tail_values,
++          false,
++          false,
++          false,
++          false,
++          false,
++          false,
++          false,
++          stream)) {
++    return fallback(std::move(inputs))[0];
++  }
++  auto primitive = std::make_shared<ScaledDotProductAttention>(
++      stream, fallback, scale, false, false, false, false, true);
++  return array(
++      Shape{
++          queries.shape(0),
++          queries.shape(1),
++          queries.shape(2),
++          tail_values.shape(-1)},
++      queries.dtype(),
++      primitive,
++      std::move(inputs));
++}
++
+ std::vector<array> ScaledDotProductAttention::vjp(
+     const std::vector<array>& primals,
+     const std::vector<array>& cotangents,
+@@ -2159,7 +2235,8 @@ bool ScaledDotProductAttention::is_equivalent(const Primitive& other) const {
+       has_sinks_ == a_other.has_sinks_ &&
+       window_size_ == a_other.window_size_ &&
+       output_logsumexp_ == a_other.output_logsumexp_ &&
+-      force_fused_ == a_other.force_fused_;
++      force_fused_ == a_other.force_fused_ &&
++      two_segment_kv_ == a_other.two_segment_kv_;
+ }
+ 
+ bool ScaledDotProductAttentionVJP::is_equivalent(const Primitive& other) const {
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 40ebd30..dbee1ee 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -179,6 +179,21 @@ MLX_API array scaled_dot_product_attention(
+     bool force_fused = false,
+     StreamOrDevice s = {});
+ 
++// Decode attention over a K/V cache kept as two segments: the logical
++// key/value rows are [prefix ; tail] along axis 2, with the prefix arrays
++// shared read-only between turns and only the tail written. Equivalent to
++// scaled_dot_product_attention(q, concat(pk, tk), concat(pv, tv), scale);
++// the omarchy backend merges the two segments in the split-K scratch and
++// never materializes the concat, other streams compose exactly that.
++MLX_API array scaled_dot_product_attention_two_segment(
++    const array& queries,
++    const array& prefix_keys,
++    const array& prefix_values,
++    const array& tail_keys,
++    const array& tail_values,
++    const float scale,
++    StreamOrDevice s = {});
++
+ /**
+  * Updates recurrent state with the gated delta rule.
+  *
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index f6b9325..fab59ed 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -451,14 +451,16 @@ class ScaledDotProductAttention : public Custom {
+       bool has_sinks,
+       int window_size,
+       bool output_logsumexp,
+-      bool force_fused)
++      bool force_fused,
++      bool two_segment_kv = false)
+       : Custom(stream, std::move(fallback)),
+         scale_(scale),
+         do_causal_(do_causal),
+         has_sinks_(has_sinks),
+         window_size_(window_size),
+         output_logsumexp_(output_logsumexp),
+-        force_fused_(force_fused) {}
++        force_fused_(force_fused),
++        two_segment_kv_(two_segment_kv) {}
+ 
+   static bool use_fallback(
+       const array& q,
+@@ -509,7 +511,8 @@ class ScaledDotProductAttention : public Custom {
+         has_sinks_,
+         window_size_,
+         output_logsumexp_,
+-        force_fused_);
++        force_fused_,
++        two_segment_kv_);
+   }
+ 
+  private:
+@@ -519,6 +522,7 @@ class ScaledDotProductAttention : public Custom {
+   int window_size_;
+   bool output_logsumexp_;
+   bool force_fused_;
++  bool two_segment_kv_ = false;
+ };
+ 
+ class ScaledDotProductAttentionVJP : public Custom {
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 812057a..af49bee 100644
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -630,6 +630,27 @@ void init_fast(nb::module_& parent_module) {
+             out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask="causal")
+       )pbdoc");
+ 
++  m.def(
++      "scaled_dot_product_attention_two_segment",
++      &mlx::core::fast::scaled_dot_product_attention_two_segment,
++      "q"_a,
++      "prefix_k"_a,
++      "prefix_v"_a,
++      "tail_k"_a,
++      "tail_v"_a,
++      nb::kw_only(),
++      "scale"_a,
++      "stream"_a = nb::none(),
++      R"pbdoc(
++        Decode attention over a K/V cache kept as two segments. The logical
++        key/value rows are ``[prefix ; tail]`` along axis 2; the prefix
++        arrays may be shared read-only between calls. Equivalent to
++        ``scaled_dot_product_attention(q, concatenate([prefix_k, tail_k],
++        axis=2), concatenate([prefix_v, tail_v], axis=2), scale=scale)``;
++        backends with the fused path merge the segments without
++        materializing the concat.
++      )pbdoc");
++
+   m.def(
+       "gated_delta_update",
+       &mlx::core::fast::gated_delta_update,

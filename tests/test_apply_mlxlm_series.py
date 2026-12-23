@@ -23,8 +23,10 @@ Needs network for `pip download --no-deps` of the pinned wheels; skips that
 case when pip or the network cannot provide them.
 """
 
+import hashlib
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -102,6 +104,38 @@ def test_second_run_is_idempotent(venv):
     detail = r.stdout[-800:] + r.stderr[-400:]
     assert r.returncode == 0, f"second run failed on mlx-lm {version}:\n{detail}"
     assert "already patched:" in r.stdout
+
+
+def _tree_digest(pkg: pathlib.Path) -> str:
+    """sha256 over every file under ``pkg`` (relative path and bytes), bytecode caches excluded."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in pkg.rglob("*")
+                       if p.is_file() and "__pycache__" not in p.parts):
+        digest.update(str(path.relative_to(pkg)).encode() + b"\0")
+        digest.update(path.read_bytes() + b"\0")
+    return digest.hexdigest()
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_one_run_is_a_fixed_point(tmp_path, version):
+    """#2562: after one run on a fresh tree, a second run changes no file.
+
+    The Qwen4 patchers used to run before the vendored qwen4_exp package was
+    installed, so a fresh venv skipped all three and only a second run patched
+    qwen4_exp; and mlx-lm-q4-sdpa-decode.patch applied again on every run,
+    adding another def _q4_sdpa_decode_ok to base.py each time.
+    """
+    root = _pristine_venv(tmp_path, version)
+    pkg = root / "lib" / "python3.11" / "site-packages" / "mlx_lm"
+    first = _apply(root)
+    assert "no qwen4_exp/" not in first.stdout, (
+        f"a Qwen4 patcher ran before qwen4_exp was installed on mlx-lm {version}")
+    after_first = _tree_digest(pkg)
+    second = _apply(root)
+    reapplied = re.findall(r"^applied: .*$", second.stdout, re.M)
+    assert not reapplied, f"second run re-applied on mlx-lm {version}: {reapplied}"
+    assert _tree_digest(pkg) == after_first, (
+        f"second run changed mlx_lm on mlx-lm {version}:\n{second.stdout[-800:]}")
 
 
 @pytest.mark.parametrize("version", VERSIONS)
@@ -194,6 +228,16 @@ def test_series_markers_per_line(venv):
         assert "MLX_OMARCHY_KV_MASKLESS" not in cache
         assert kv_switch not in cache
         assert "MLX_OMARCHY_BATCH_GREEDY" not in generate
+    # Both lines route decode-shaped quantized attention to the fused
+    # mx.fast.quantized_sdpa_decode primitive (MLX_OMARCHY_Q8_SDPA switch).
+    base = (models / "base.py").read_text()
+    assert "_q8_sdpa_decode_ok" in base
+    assert "MLX_OMARCHY_Q8_SDPA" in base
+    # The q4 sibling route applies on both lines too (#2278 kernel +
+    # this routing patch): gs64 affine-q4 QuantizedKVCache decode steps
+    # reach mx.fast.quantized_sdpa_decode.
+    assert "_q4_sdpa_decode_ok" in base
+    assert "MLX_OMARCHY_Q4_SDPA_DECODE" in base
 
 
 def test_batched_decode_mask_behavior(venv, tmp_path):
@@ -472,3 +516,55 @@ assert 0.7 / STEP_S <= rate <= 1.3 / STEP_S, f"{rate} tok/s; {provenance_line(pr
 """
     monkeypatch.setenv("DEFER_UNDER_TEST", defer)
     _run_patched(code, mlx_lm_dir)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_gated_delta_nonmetal_fallback_is_ops(tmp_path, version):
+    """#2613 audit: a wheel without mx.fast.gated_delta_update on a non-Metal
+    part must reach the composed gated_delta_ops, never the Metal kernel
+    (which is None off Metal). The 0.31.3 fast-route patch had dropped that
+    upstream guard; the twin-sync audit restored it as
+    mlx-lm-gated-delta-ops-fallback.patch. Both series now share the
+    fallback contract.
+    """
+    mlx_lm_dir = _patched_mlx_lm(tmp_path, version)
+    module = mlx_lm_dir / "models" / "gated_delta.py"
+    code = """
+import importlib.util
+import sys
+import types
+
+import mlx.core as mx
+
+spec = importlib.util.spec_from_file_location("gated_delta", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+calls = []
+def ops(*args):
+    calls.append("ops")
+    return None, None
+def kernel(*args, **kwargs):
+    calls.append("kernel")
+    return None, None
+mod.gated_delta_ops = ops
+mod.gated_delta_kernel = kernel
+
+# A GPU-default, non-Metal host without the fused op: the dispatch must
+# fall to the composed ops path, not the (None) Metal kernel.
+mx.default_device = lambda: mx.gpu
+mx.metal.is_available = lambda: False
+mx.fast = types.SimpleNamespace()
+
+q = mx.zeros((1, 2, 1, 64))
+k = mx.zeros((1, 2, 1, 64))
+v = mx.zeros((1, 2, 1, 64))
+a = mx.zeros((1, 2, 1))
+b = mx.zeros((1, 2, 1))
+A_log = mx.zeros((1,))
+dt_bias = mx.zeros((1,))
+mod.gated_delta_update(q, k, v, a, b, A_log, dt_bias)
+assert calls == ["ops"], f"fallback dispatched {calls}, want ['ops']"
+print("gated_delta fallback: composed ops on non-Metal without the fused op")
+"""
+    _run_patched(code, module)

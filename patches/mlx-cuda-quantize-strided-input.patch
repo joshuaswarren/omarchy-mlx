@@ -1,6 +1,8 @@
+diff --git a/mlx/backend/cuda/quantized/quantized.cpp b/mlx/backend/cuda/quantized/quantized.cpp
+index fa39c30..65c8f45 100644
 --- a/mlx/backend/cuda/quantized/quantized.cpp
 +++ b/mlx/backend/cuda/quantized/quantized.cpp
-@@ -310,7 +310,7 @@
+@@ -383,7 +383,7 @@ void fast::Quantize::eval_gpu(
        fp_dequantize(wq, scales, w, group_size_, bits_, global_scale, enc, s);
      }
    } else {
@@ -9,9 +11,11 @@
      auto& wq = outputs[0];
      auto& scales = outputs[1];
  
+diff --git a/tests/ops_tests.cpp b/tests/ops_tests.cpp
+index 068c535..7112aa5 100644
 --- a/tests/ops_tests.cpp
 +++ b/tests/ops_tests.cpp
-@@ -3567,6 +3567,29 @@
+@@ -3670,6 +3670,29 @@ TEST_CASE("test quantize dequantize") {
    }
  }
  

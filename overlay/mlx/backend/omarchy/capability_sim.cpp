@@ -179,8 +179,10 @@ const SimulationProfile kProfiles[] = {
         "m6-g18g",
         "honeykrisp_fork",
         "Apple M6 (G18G) device name over the runtime capability set: "
-        "the GDN fused routes compose on the part "
-        "(gdn_g18g_composed_default); no capability axis changes",
+        "the GDN forward/prefill fused routes compose on the part "
+        "(gdn_g18g_composed_default) while raw-gates decode follows the "
+        "driver whitelist (gdn_g18g_decode_fused_default_part); no "
+        "capability axis changes",
         -1,
         0,
         kAllSubgroupOps,
@@ -435,7 +437,7 @@ const SimulationProfile* find(const std::string& name) {
 }
 
 std::string requested_profile() {
-  const char* v = std::getenv("MLX_OMARCHY_CAPS_SIM");
+  const char* v = omarchy::env_str("MLX_OMARCHY_CAPS_SIM");
   if (!v || !*v) {
     return {};
   }
@@ -469,6 +471,8 @@ CapabilityReport apply(const CapabilityReport& hw, const SimulationProfile& prof
     // DEC-45: same carry-over rule for the workgroup-general pin bound —
     // a profile sets it explicitly through subgroup_pin32_max_wg.
     caps.subgroup_size_32_admitted_max_wg = 0;
+    caps.subgroup_size_fixed_32 =
+        (caps.subgroup_size == 32u && hw.subgroup_size_fixed_32);
   }
   if (profile.subgroup_size_64_admitted >= 0) {
     caps.subgroup_size_64_admitted =

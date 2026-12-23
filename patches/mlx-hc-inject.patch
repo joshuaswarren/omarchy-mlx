@@ -1,26 +1,8 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -277,6 +277,17 @@
-     float eps,
-     StreamOrDevice s = {});
- 
-+// Fused hyper-connection inject (qwen4_exp _inject4, decode geometry):
-+// hyper + x[..., None, :] * inject[..., None] with the composed
-+// Multiply -> Add bf16 rounding in one dispatch. Equivalent, op for
-+// op, to the composed fallback. Returns hyper_next [*, hc*d].
-+MLX_API array hc_inject(
-+    const array& hyper,
-+    const array& x,
-+    const array& inject,
-+    int hc,
-+    StreamOrDevice s = {});
-+
- // Decode attention of each query over a selected list of K/V cache rows:
- // softmax(q . K[rows[i]] * scale) . V[rows[i]] with rows[i] < 0 masked out
- // (Qwen4 sparse attention). Equivalent to gather + masked
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 7e1d094..0615af6 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2542,6 +2542,52 @@
+@@ -2755,6 +2755,52 @@ std::vector<array> hc_residual_mix(
        /* inputs */ inputs);
  }
  
@@ -73,9 +55,33 @@
  array indexed_attention(
      const array& q,
      const array& keys,
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 859420a..0aa7d5d 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -295,6 +295,17 @@ MLX_API std::vector<array> hc_residual_mix(
+     float eps,
+     StreamOrDevice s = {});
+ 
++// Fused hyper-connection inject (qwen4_exp _inject4, decode geometry):
++// hyper + x[..., None, :] * inject[..., None] with the composed
++// Multiply -> Add bf16 rounding in one dispatch. Equivalent, op for
++// op, to the composed fallback. Returns hyper_next [*, hc*d].
++MLX_API array hc_inject(
++    const array& hyper,
++    const array& x,
++    const array& inject,
++    int hc,
++    StreamOrDevice s = {});
++
+ // Decode attention of each query over a selected list of K/V cache rows:
+ // softmax(q . K[rows[i]] * scale) . V[rows[i]] with rows[i] < 0 masked out
+ // (Qwen4 sparse attention). Equivalent to gather + masked
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 293f169..429d3af 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -1014,6 +1014,82 @@
+@@ -1080,6 +1080,82 @@ class HcResidualMix : public Custom {
    float eps_;
  };
  
@@ -158,12 +164,15 @@
  // Decode attention over a selected K/V row list (Qwen4 sparse attention).
  // Inputs: q [1, H, 1, D] bf16, keys/values [1, Hkv, T, D] bf16, indices
  // [1, S] int32/uint32 with -1 marking masked slots. The omarchy backend runs
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index c3c0771..4dd236b 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -873,6 +873,19 @@
+@@ -953,6 +953,19 @@ void init_fast(nb::module_& parent_module) {
+             (mixed [*, d], inject [*, hc]); d = hyper.shape(-1) / hc.
              Everything it cannot fuse composes exactly those ops.
          )");
-   m.def(
++  m.def(
 +      "hc_inject",
 +      &mlx::core::fast::hc_inject,
 +      "hyper"_a,
@@ -176,7 +185,6 @@
 +            geometry): hyper + x[..., None, :] * inject[..., None] with
 +            the composed Multiply -> Add rounding in one dispatch.
 +        )");
-+  m.def(
+   m.def(
        "indexed_attention",
        &mlx::core::fast::indexed_attention,
-       "q"_a,

@@ -230,6 +230,13 @@ class VulkanAllocator : public allocator::Allocator {
   // on coherent memory types are skipped.
   void flush_noncoherent(VkDevice device);
   void invalidate_noncoherent(VkDevice device);
+  // Scoped variant: invalidate only the still-live noncoherent buffers
+  // among |written|. Handles that resolved to dead, device-local, or
+  // coherent buffers are skipped; over-invalidation is always safe, so
+  // callers may pass recycled or reused handles.
+  void invalidate_noncoherent(
+      VkDevice device,
+      const std::unordered_set<VkBuffer>& written);
 
   // Quarantine for buffers whose last reference died while recorded GPU
   // work may still touch them. free() routes such buffers here instead of
@@ -324,6 +331,12 @@ class VulkanAllocator : public allocator::Allocator {
   size_t gc_limit_;
   size_t active_memory_{0};
   size_t weight_memory_{0};
+  // Device-local-route shares of the two above-adjacent counters
+  // (active_memory_ and quarantine_bytes_ mix both routes). The discrete-
+  // eGPU working-set guard must compare VRAM-held bytes only: with
+  // MLX_OMARCHY_VRAM_ACTIVATIONS=0 activations are host-routed and must not
+  // count against the device-local heap.
+  size_t device_local_active_memory_{0};
   size_t peak_memory_{0};
   mutable BufferCache<VulkanBuffer> buffer_cache_;
   mutable BufferCache<VulkanBuffer> device_local_cache_;
@@ -345,6 +358,9 @@ class VulkanAllocator : public allocator::Allocator {
   size_t pending_quarantine_bytes_{0};
   // Bytes of every buffer in quarantine_: freed, but still device memory.
   size_t quarantine_bytes_{0};
+  // Device-local-route share of quarantine_bytes_ (see
+  // device_local_active_memory_ above).
+  size_t device_local_quarantine_bytes_{0};
 };
 
 MLX_API VulkanAllocator& allocator();

@@ -1,0 +1,3 @@
+{"label": "tiny1", "median_ms": 3.3747, "min_ms": 2.5271, "p90_ms": 3.7622}
+{"label": "chain100", "median_ms": 6.8584, "min_ms": 5.9831, "p90_ms": 7.4618}
+{"label": "chain400", "median_ms": 19.5296, "min_ms": 15.2071, "p90_ms": 20.0382}

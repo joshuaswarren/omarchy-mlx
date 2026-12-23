@@ -1,0 +1,37 @@
+dfb8c2a051c29534f8a68c78c6fc9c72a9c3fb650541865cbd5d81224397b126  cs_dbg.py
+38c3a99a61ee88fbbea4388c72901c75e8a8f3130eff4a9531f07f8b4344646a  decode_steady.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+kernel 7.3.0-6-2-egpu-ARCH boot [redacted-uuid]
+"verified":"match","dist_version":"0.32.4.dev202612102212+8b17dcf",
+d exit 0
+e exit 0
+dk exit 0
+ek exit 0
+kv-inplace d chat async: donatable=1 x6080
+kv-inplace d chat sync: donatable=1 x5984
+kv-inplace d code async: donatable=1 x6080
+kv-inplace d code sync: donatable=1 x5984
+kv-inplace d eng async: donatable=1 x6080
+kv-inplace d eng sync: donatable=1 x5984
+kv-inplace e chat async: donatable=1 x6160
+kv-inplace e chat sync: donatable=1 x6064
+kv-inplace e code async: donatable=1 x6160
+kv-inplace e code sync: donatable=1 x6064
+kv-inplace e eng async: donatable=1 x6160
+kv-inplace e eng sync: donatable=1 x6064
+chat (prompt 30 tokens): first index differing from e sync
+  d: sync None async 38 async ms/token 18.968
+  e: sync None async None async ms/token 18.575
+  dk: sync None async 38 async ms/token 19.497
+  ek: sync None async None async ms/token 18.801
+code (prompt 30 tokens): first index differing from e sync
+  d: sync None async None async ms/token 18.968
+  e: sync None async None async ms/token 18.56
+  dk: sync None async None async ms/token 19.22
+  ek: sync None async None async ms/token 18.982
+eng (prompt 46 tokens): first index differing from e sync
+  d: sync None async None async ms/token 19.028
+  e: sync None async None async ms/token 19.26
+  dk: sync None async None async ms/token 19.046
+  ek: sync None async None async ms/token 18.976
+== done

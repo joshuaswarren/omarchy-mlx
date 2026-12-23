@@ -22,11 +22,16 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <iterator>
+#include <string>
 #include <unordered_map>
 #include <span>
 #include <utility>
 #include <vector>
+
+#include "env.h"
 
 namespace mlx::core::omarchy {
 
@@ -39,6 +44,20 @@ struct TrackedRange {
   VkDeviceSize offset;
   VkDeviceSize end;
 };
+
+// Match the immutable tape, not an earlier substitution (A -> B, B -> A).
+inline void rebind_tracked_ranges(
+    std::span<TrackedRange> live,
+    std::span<const TrackedRange> captured,
+    const TrackedRange& from,
+    const TrackedRange& to) {
+  for (size_t i = 0; i < live.size(); ++i) {
+    const auto& r = captured[i];
+    if (r.buffer == from.buffer && r.offset == from.offset && r.end == from.end) {
+      live[i] = to;
+    }
+  }
+}
 
 // The byte window [lo, hi) of one allocation that a view can name: the
 // view's storage offset plus the element span its shape and strides
@@ -453,5 +472,22 @@ void wave_levels_into(
     std::span<const WaveNode> nodes,
     WaveIndex& index,
     std::vector<uint32_t>& levels);
+
+// Wave-0 head barrier after a submission boundary: #1404 (M2D-6 phase
+// 3) dropped the carried dependency tracker and with it the single
+// barrier each fresh batch emitted against the just-submitted wave. On
+// G18G the missing boundary costs ~12% decode (bisected first-bad,
+// Qwen3-0.6B 4xABBA ~70 vs ~81 tok/s, bit-identical ids): without it
+// the driver serializes the new batch's wave setup behind the prior
+// submission tail instead of overlapping it. Restored here as one
+// dispatch barrier at wave 0; MLX_OMARCHY_HEAD_BARRIER=0/1 overrides on
+// any part. Lives here, not device.h: the kvarn-k4v2 G14C parity gate
+// pins device.h's digest, and this predicate must not churn it. Pure.
+inline bool boundary_head_barrier_part(const std::string& device_name) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_HEAD_BARRIER")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return device_name.find("G18G") != std::string::npos;
+}
 
 } // namespace mlx::core::omarchy

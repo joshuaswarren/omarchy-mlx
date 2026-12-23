@@ -58,7 +58,7 @@ layout(push_constant) uniform Params {
 shared float red[LINALG_WG];
 shared uint redi[LINALG_WG];
 
-void inverse_triangular(uint tid, uint n, uint base, bool upper) {
+void inverse_triangular(uint tid, uint n, uint matrix, uint base, bool upper) {
   // Thread t owns columns t, t+LINALG_WG, ... Each column solves T x = e_j with
   // a plain substitution walk; reads stay inside the work buffer and
   // writes inside the accumulator, so no synchronization is needed.
@@ -74,7 +74,9 @@ void inverse_triangular(uint tid, uint n, uint base, bool upper) {
         }
         float d = work.values[base + i * n + i];
         if (d == 0.0) {
-          status.values[gl_WorkGroupID.x] = 2u;
+          if (j == 0u) {
+            status.values[matrix] = 2u;
+          }
           acc.values[base + i * n + j] = 0.0;
         } else {
           acc.values[base + i * n + j] = s / d;
@@ -91,7 +93,9 @@ void inverse_triangular(uint tid, uint n, uint base, bool upper) {
         }
         float d = work.values[base + i * n + i];
         if (d == 0.0) {
-          status.values[gl_WorkGroupID.x] = 2u;
+          if (j == 0u) {
+            status.values[matrix] = 2u;
+          }
           acc.values[base + i * n + j] = 0.0;
         } else {
           acc.values[base + i * n + j] = s / d;
@@ -101,16 +105,18 @@ void inverse_triangular(uint tid, uint n, uint base, bool upper) {
   }
 }
 
-void inverse_general(uint tid, uint n, uint base) {
+void inverse_general(uint tid, uint n, uint matrix, uint base) {
   for (uint k = 0u; k < n; ++k) {
     // Partial pivot: largest |A[i][k]| for i in [k, n), reduced as
     // (value, index) pairs with a strictly-greater compare so the winner
-    // is deterministic.
-    float best = 0.0;
+    // is deterministic. Use -1.0 sentinel (strictly below every |value| >= 0)
+    // so the thread owning row k does not overwrite its candidate on later
+    // stride steps when n > LINALG_WG.
+    float best = -1.0;
     uint best_i = k;
     for (uint i = k + tid; i < n; i += uint(LINALG_WG)) {
       float v = abs(work.values[base + i * n + k]);
-      if (best_i == k || v > best) {
+      if (best < 0.0 || v > best) {
         best = v;
         best_i = i;
       }
@@ -133,7 +139,7 @@ void inverse_general(uint tid, uint n, uint base) {
       red[LINALG_WG - 1] = red[0];
       redi[LINALG_WG - 1] = redi[0];
       if (red[0] == 0.0) {
-        status.values[gl_WorkGroupID.x] = 2u;
+        status.values[matrix] = 2u;
       }
     }
       memoryBarrierBuffer();
@@ -177,8 +183,12 @@ void inverse_general(uint tid, uint n, uint base) {
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
+  // The host chunks the batch so no dispatch exceeds 65535 workgroups;
+  // aux_offset carries this dispatch's first matrix index (the field is
+  // unused by every linalg shader).
+  uint matrix = params.aux_offset + gl_WorkGroupID.x;
   uint n = params.matrix_n;
-  uint base = gl_WorkGroupID.x * n * n;
+  uint base = matrix * n * n;
 
   for (uint idx = tid; idx < n * n; idx += uint(LINALG_WG)) {
     uint r = idx / n;
@@ -188,8 +198,8 @@ void main() {
   barrier();
 
   if (params.operation == 1u) {
-    inverse_triangular(tid, n, base, (params.flags & 1u) != 0u);
+    inverse_triangular(tid, n, matrix, base, (params.flags & 1u) != 0u);
   } else {
-    inverse_general(tid, n, base);
+    inverse_general(tid, n, matrix, base);
   }
 }

@@ -1,46 +1,52 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Row Min/Max over the last axes of a row-contiguous float input: one
-// workgroup (256 invocations) reduces one output row, then a grid-stride
-// loop moves to the next row. This is reduce_row.comp's layout with index
-// tracking: each invocation keeps the row-local index of its current best,
-// and ties resolve to the highest index — the serial kernels'
-// acc > next ? acc : next keeps the later operand on equal values.
+// Row Min/Max over the last axes of a row-contiguous float input with
+// 128-bit coalesced vector loads and optional two-phase multi-workgroup
+// chunking for long rows (> 16384 elements).
 //
 // Why the index matters: the serial kernels (reduce_suffix.comp,
 // reduce_general.comp) combine acc > next ? acc : next, so the LATEST
 // maximum wins — including the +0/-0 pair, which compares equal but
-// carries different bits. A lane-strided value tree keeps the lower
-// lane's survivor on a tie, and the lower lane does not always hold the
-// higher row index (a row [+0@200, -0@300] keeps -0 under lanes 44 and
-// 200). Tracking (value, index) makes the winner the latest-indexed
-// extreme, bit-identical to the serial scan for every input. NaN is
-// different: acc NaN sticks, so the earliest NaN poisons.
+// carries different bits. Tracking (value, row_index) makes the winner
+// the latest-indexed extreme, bit-identical to the serial scan for every
+// input. NaN is different: acc NaN sticks, so the earliest NaN poisons.
+// Because (extreme value, latest index; earliest NaN) is a total order,
+// vectorized loads and two-phase multi-workgroup chunking produce
+// bit-identical results to the single-workgroup and serial kernels.
 //
-// The order is fixed by the shader and does not depend on the subgroup
-// size or on the dispatch width: (extreme value, highest index) is a
-// total order, so any folding order yields the same pair.
+// Modes selected by params.flags:
+//   0  single-phase: one workgroup (256 threads) per row (grid.x = rows).
+//   1  chunk phase (1 of 2): params.matrix_n workgroups per row along
+//      gl_WorkGroupID.x, rows along gl_WorkGroupID.y; writes one
+//      uvec2(floatBitsToUint(value), row_index) partial per (row, chunk)
+//      to Scratch (binding 3).
+//   2  combine phase (2 of 2): one workgroup per row (grid.x = rows);
+//      reduces params.reduce_size (chunks) partials from Scratch (binding 3)
+//      and stores the final value to Output (binding 1).
 //
-// Operations follow ReduceOperation in primitives.cpp: 2 Min, 3 Max
-// (Sum keeps reduce_row.comp; Prod and the integer types keep the
-// general kernel).
-//
-// Variants: float32 (default), -DUSE_FP16, -DUSE_BF16. The comparison
-// runs on the widened float32 value; 16-bit storage never narrows a
-// partial and the winner round-trips exactly through STORE_OUTPUT.
+// Operations follow ReduceOperation in primitives.cpp: 2 Min, 3 Max.
+// Variants: float32 (default), -DUSE_FP16, -DUSE_BF16.
 #version 460
 
 #ifdef USE_FP16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define STORAGE_TYPE float16_t
+#define VEC_TYPE uvec4
+#define VEC_ELEMS 8u
+#define VEC_MASK 7u
+#define VEC_SHIFT 3u
 #define LOAD_VALUE(x) float(x)
 #define STORE_OUTPUT(v) float16_t(v)
 #elif defined(USE_BF16)
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #define STORAGE_TYPE uint16_t
+#define VEC_TYPE uvec4
+#define VEC_ELEMS 8u
+#define VEC_MASK 7u
+#define VEC_SHIFT 3u
 #define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
@@ -52,6 +58,10 @@ uint16_t bf16_store(float value) {
 #define STORE_OUTPUT(v) bf16_store(v)
 #else
 #define STORAGE_TYPE float
+#define VEC_TYPE vec4
+#define VEC_ELEMS 4u
+#define VEC_MASK 3u
+#define VEC_SHIFT 2u
 #define LOAD_VALUE(x) float(x)
 #define STORE_OUTPUT(v) STORAGE_TYPE(v)
 #endif
@@ -68,6 +78,12 @@ layout(set = 0, binding = 0, std430) readonly buffer Input {
 layout(set = 0, binding = 1, std430) writeonly buffer Output {
   STORAGE_TYPE values[];
 } output_data;
+layout(set = 0, binding = 2, std430) readonly buffer InputVec {
+  VEC_TYPE values[];
+} input_vec;
+layout(set = 0, binding = 3, std430) buffer Scratch {
+  uvec2 values[];
+} scratch_data;
 
 layout(push_constant) uniform Params {
   uint count;
@@ -90,13 +106,16 @@ layout(push_constant) uniform Params {
 shared float vpart[256];
 shared uint ipart[256];
 
-// Winner of (av, ai) versus (bv, bi) under the serial tie rule: the
-// serial combine is acc > next ? acc : next (mirrored for Min), so an
-// equal value takes the LATER index — a row [+0@200, -0@300] returns
-// -0. NaN behaves differently: acc NaN sticks, so the earliest NaN
-// poisons. Matches combine() in reduce_suffix.comp / reduce_general.comp
-// applied to elements visited in row order.
+// Winner of (bv, bi) versus (av, ai) under the serial tie rule: an empty
+// slot (NO_INDEX) never wins against any real element; NaN poisons by
+// earliest row index; non-NaN ties resolve to the latest row index.
 bool takes(uint op, float bv, uint bi, float av, uint ai) {
+  if (bi == NO_INDEX) {
+    return false;
+  }
+  if (ai == NO_INDEX) {
+    return true;
+  }
   bool b_nan = isnan(bv);
   bool a_nan = isnan(av);
   if (a_nan || b_nan) {
@@ -108,18 +127,91 @@ bool takes(uint op, float bv, uint bi, float av, uint ai) {
   return (bv > av) || (bv == av && bi > ai);
 }
 
-void main() {
-  uint tid = gl_LocalInvocationID.x;
-  uint n = params.reduce_size;
-  uint op = params.operation;
-  float seed = op == 2u ? MAX_SENTINEL : MIN_SENTINEL;
-  for (uint row = gl_WorkGroupID.x; row < params.output_size;
-       row += gl_NumWorkGroups.x) {
-    uint base = params.lhs_offset + row * n;
-    float a0 = seed, a1 = seed, a2 = seed, a3 = seed;
-    uint i0 = NO_INDEX, i1 = NO_INDEX, i2 = NO_INDEX, i3 = NO_INDEX;
-    uint i = tid;
-    for (; i + 768u < n; i += 1024u) {
+void accum_vec(uint op, inout float av, inout uint ai, VEC_TYPE v, uint base_idx) {
+#ifdef USE_FP16
+  vec2 p0 = unpackHalf2x16(v.x);
+  vec2 p1 = unpackHalf2x16(v.y);
+  vec2 p2 = unpackHalf2x16(v.z);
+  vec2 p3 = unpackHalf2x16(v.w);
+  if (takes(op, p0.x, base_idx + 0u, av, ai)) { av = p0.x; ai = base_idx + 0u; }
+  if (takes(op, p0.y, base_idx + 1u, av, ai)) { av = p0.y; ai = base_idx + 1u; }
+  if (takes(op, p1.x, base_idx + 2u, av, ai)) { av = p1.x; ai = base_idx + 2u; }
+  if (takes(op, p1.y, base_idx + 3u, av, ai)) { av = p1.y; ai = base_idx + 3u; }
+  if (takes(op, p2.x, base_idx + 4u, av, ai)) { av = p2.x; ai = base_idx + 4u; }
+  if (takes(op, p2.y, base_idx + 5u, av, ai)) { av = p2.y; ai = base_idx + 5u; }
+  if (takes(op, p3.x, base_idx + 6u, av, ai)) { av = p3.x; ai = base_idx + 6u; }
+  if (takes(op, p3.y, base_idx + 7u, av, ai)) { av = p3.y; ai = base_idx + 7u; }
+#elif defined(USE_BF16)
+  vec4 lo_v = uintBitsToFloat(v << 16u);
+  vec4 hi_v = uintBitsToFloat(v & 0xffff0000u);
+  if (takes(op, lo_v.x, base_idx + 0u, av, ai)) { av = lo_v.x; ai = base_idx + 0u; }
+  if (takes(op, hi_v.x, base_idx + 1u, av, ai)) { av = hi_v.x; ai = base_idx + 1u; }
+  if (takes(op, lo_v.y, base_idx + 2u, av, ai)) { av = lo_v.y; ai = base_idx + 2u; }
+  if (takes(op, hi_v.y, base_idx + 3u, av, ai)) { av = hi_v.y; ai = base_idx + 3u; }
+  if (takes(op, lo_v.z, base_idx + 4u, av, ai)) { av = lo_v.z; ai = base_idx + 4u; }
+  if (takes(op, hi_v.z, base_idx + 5u, av, ai)) { av = hi_v.z; ai = base_idx + 5u; }
+  if (takes(op, lo_v.w, base_idx + 6u, av, ai)) { av = lo_v.w; ai = base_idx + 6u; }
+  if (takes(op, hi_v.w, base_idx + 7u, av, ai)) { av = hi_v.w; ai = base_idx + 7u; }
+#else
+  if (takes(op, v.x, base_idx + 0u, av, ai)) { av = v.x; ai = base_idx + 0u; }
+  if (takes(op, v.y, base_idx + 1u, av, ai)) { av = v.y; ai = base_idx + 1u; }
+  if (takes(op, v.z, base_idx + 2u, av, ai)) { av = v.z; ai = base_idx + 2u; }
+  if (takes(op, v.w, base_idx + 3u, av, ai)) { av = v.w; ai = base_idx + 3u; }
+#endif
+}
+
+void reduce_range_to_shared(
+    uint tid, uint op, float seed, uint base, uint lo, uint hi, bool use_vec) {
+  uint start = base + lo;
+  uint end = base + hi;
+  float a0 = seed;
+  uint i0 = NO_INDEX;
+
+  if (use_vec) {
+    uint aligned_start = (start + VEC_MASK) & ~VEC_MASK;
+    uint aligned_end = end & ~VEC_MASK;
+    if (aligned_start >= aligned_end) {
+      for (uint e = start + tid; e < end; e += 256u) {
+        float v = LOAD_VALUE(input_data.values[e]);
+        uint idx = e - base;
+        if (takes(op, v, idx, a0, i0)) { a0 = v; i0 = idx; }
+      }
+    } else {
+      if (start + tid < aligned_start) {
+        uint e = start + tid;
+        float v = LOAD_VALUE(input_data.values[e]);
+        uint idx = e - base;
+        if (takes(op, v, idx, a0, i0)) { a0 = v; i0 = idx; }
+      }
+      if (aligned_end + tid < end) {
+        uint e = aligned_end + tid;
+        float v = LOAD_VALUE(input_data.values[e]);
+        uint idx = e - base;
+        if (takes(op, v, idx, a0, i0)) { a0 = v; i0 = idx; }
+      }
+
+      uint v_lo = aligned_start >> VEC_SHIFT;
+      uint v_hi = aligned_end >> VEC_SHIFT;
+      float a1 = seed;
+      uint i1 = NO_INDEX;
+      uint vi = v_lo + tid;
+      for (; vi + 256u < v_hi; vi += 512u) {
+        VEC_TYPE u0 = input_vec.values[vi];
+        VEC_TYPE u1 = input_vec.values[vi + 256u];
+        accum_vec(op, a0, i0, u0, (vi << VEC_SHIFT) - base);
+        accum_vec(op, a1, i1, u1, ((vi + 256u) << VEC_SHIFT) - base);
+      }
+      for (; vi < v_hi; vi += 256u) {
+        VEC_TYPE u0 = input_vec.values[vi];
+        accum_vec(op, a0, i0, u0, (vi << VEC_SHIFT) - base);
+      }
+      if (takes(op, a1, i1, a0, i0)) { a0 = a1; i0 = i1; }
+    }
+  } else {
+    float a1 = seed, a2 = seed, a3 = seed;
+    uint i1 = NO_INDEX, i2 = NO_INDEX, i3 = NO_INDEX;
+    uint i = lo + tid;
+    for (; i + 768u < hi; i += 1024u) {
       float v0 = LOAD_VALUE(input_data.values[base + i]);
       float v1 = LOAD_VALUE(input_data.values[base + i + 256u]);
       float v2 = LOAD_VALUE(input_data.values[base + i + 512u]);
@@ -129,34 +221,118 @@ void main() {
       if (takes(op, v2, i + 512u, a2, i2)) { a2 = v2; i2 = i + 512u; }
       if (takes(op, v3, i + 768u, a3, i3)) { a3 = v3; i3 = i + 768u; }
     }
-    for (; i < n; i += 256u) {
+    for (; i < hi; i += 256u) {
       float v = LOAD_VALUE(input_data.values[base + i]);
       if (takes(op, v, i, a0, i0)) { a0 = v; i0 = i; }
     }
-    // Fold the four accumulators: the order is irrelevant because
-    // (extreme value, latest index; earliest NaN) is a total order.
     if (takes(op, a1, i1, a0, i0)) { a0 = a1; i0 = i1; }
     if (takes(op, a3, i3, a2, i2)) { a2 = a3; i2 = i3; }
     if (takes(op, a2, i2, a0, i0)) { a0 = a2; i0 = i2; }
-    vpart[tid] = a0;
-    ipart[tid] = i0;
+  }
+
+  vpart[tid] = a0;
+  ipart[tid] = i0;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (tid < stride) {
+      uint li = ipart[tid];
+      float lv = vpart[tid];
+      uint ri = ipart[tid + stride];
+      float rv = vpart[tid + stride];
+      if (takes(op, rv, ri, lv, li)) {
+        vpart[tid] = rv;
+        ipart[tid] = ri;
+      }
+    }
     barrier();
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
-      if (tid < stride) {
-        uint li = ipart[tid];
-        float lv = vpart[tid];
-        uint ri = ipart[tid + stride];
-        float rv = vpart[tid + stride];
-        if (takes(op, rv, ri, lv, li)) {
-          vpart[tid] = rv;
-          ipart[tid] = ri;
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint n = params.reduce_size;
+  uint op = params.operation;
+  float seed = op == 2u ? MAX_SENTINEL : MIN_SENTINEL;
+  uint mode = params.flags & 3u;
+  bool use_vec = (params.flags & 4u) != 0u;
+
+  if (mode == 2u) {
+    // Phase 2 combine: reduce params.reduce_size (chunks) (val, idx) partials
+    // per row from Scratch and write the final extreme to Output.
+    for (uint row = gl_WorkGroupID.x; row < params.output_size;
+         row += gl_NumWorkGroups.x) {
+      uint base = row * n;
+      float av = seed;
+      uint ai = NO_INDEX;
+      for (uint c = tid; c < n; c += 256u) {
+        uvec2 p = scratch_data.values[base + c];
+        float pv = uintBitsToFloat(p.x);
+        if (takes(op, pv, p.y, av, ai)) {
+          av = pv;
+          ai = p.y;
         }
+      }
+      vpart[tid] = av;
+      ipart[tid] = ai;
+      barrier();
+      for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+          uint li = ipart[tid];
+          float lv = vpart[tid];
+          uint ri = ipart[tid + stride];
+          float rv = vpart[tid + stride];
+          if (takes(op, rv, ri, lv, li)) {
+            vpart[tid] = rv;
+            ipart[tid] = ri;
+          }
+        }
+        barrier();
+      }
+      if (tid == 0u) {
+        output_data.values[params.output_offset + row] =
+            STORE_OUTPUT(vpart[0]);
       }
       barrier();
     }
+    return;
+  }
+
+  if (mode == 1u) {
+    // Phase 1 chunked: split each row across params.matrix_n workgroups along
+    // gl_WorkGroupID.x, rows along gl_WorkGroupID.y.
+    uint chunk = gl_WorkGroupID.x;
+    uint chunks = params.matrix_n;
+    uint chunk_elems = ((((n - 1u) / chunks) + 1u) + 7u) & ~7u;
+    uint used_chunks = ((n - 1u) / chunk_elems) + 1u;
+    for (uint row = gl_WorkGroupID.y; row < params.output_size;
+         row += gl_NumWorkGroups.y) {
+      if (chunk >= used_chunks) {
+        if (tid == 0u) {
+          scratch_data.values[row * chunks + chunk] =
+              uvec2(floatBitsToUint(seed), NO_INDEX);
+        }
+        continue;
+      }
+      uint lo = chunk * chunk_elems;
+      uint hi = (n - lo < chunk_elems) ? n : (lo + chunk_elems);
+      uint base = params.lhs_offset + row * n;
+      reduce_range_to_shared(tid, op, seed, base, lo, hi, use_vec);
+      if (tid == 0u) {
+        scratch_data.values[row * chunks + chunk] =
+            uvec2(floatBitsToUint(vpart[0]), ipart[0]);
+      }
+      barrier();
+    }
+    return;
+  }
+
+  // Mode 0: single-phase workgroup-per-row reduction.
+  for (uint row = gl_WorkGroupID.x; row < params.output_size;
+       row += gl_NumWorkGroups.x) {
+    uint base = params.lhs_offset + row * n;
+    reduce_range_to_shared(tid, op, seed, base, 0u, n, use_vec);
     if (tid == 0u) {
-      output_data.values[params.output_offset + row] =
-          STORE_OUTPUT(vpart[0]);
+      output_data.values[params.output_offset + row] = STORE_OUTPUT(vpart[0]);
     }
     barrier();
   }

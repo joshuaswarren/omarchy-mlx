@@ -35,6 +35,10 @@ struct Counters {
   // diagnostic barriers.
   std::atomic<uint64_t> barriers_emitted{0};
   std::atomic<uint64_t> barriers_skipped{0};
+  // Of the emitted barriers, how many took the compute-to-compute
+  // scoped form (a dispatch boundary whose hazard involved only
+  // earlier compute work); the rest took the full dependency barrier.
+  std::atomic<uint64_t> barriers_compute_scoped{0};
   // Number of gpu::finalize calls (throttle points and graph ends).
   std::atomic<uint64_t> omarchy_finalize_calls{0};
   // Commits that submitted a real batch (work, semaphores, or handlers).
@@ -67,6 +71,13 @@ struct Counters {
   // stored unconditionally at dispatch so a stuck-submit warning can name
   // the last kernel the GPU was given. -1 before the first dispatch.
   std::atomic<int64_t> last_dispatched_kernel{-1};
+  // Host-side Engram table path (lane wG5 HINT8-PC): mmap loads, decoded
+  // rows, and decoded bytes handed to the caller for upload. Loads and
+  // decodes are host copy events, not tensor primitives — they must never
+  // move gpu_primitive_dispatches or vk_compute_dispatches.
+  std::atomic<uint64_t> engram_table_loads{0};
+  std::atomic<uint64_t> engram_rows_decoded{0};
+  std::atomic<uint64_t> engram_row_bytes_decoded{0};
 };
 inline Counters& counters() {
   static Counters counters_;
@@ -157,6 +168,7 @@ struct MlxOmarchyTraceSnapshot {
   uint64_t commit_calls_noop;
   uint64_t barriers_emitted;
   uint64_t barriers_skipped;
+  uint64_t barriers_compute_scoped;
 };
 
 #ifdef MLX_OMARCHY_GPU_PROFILING

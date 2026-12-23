@@ -486,8 +486,9 @@ class GreedyPruneDefaultTests(unittest.TestCase):
         self.assertEqual(run_case("Apple M1 Max (G13C C0)", None), 0)
         # Explicit MLX_OMARCHY_GREEDY_WORD=0 restores the staged route and its sync.
         self.assertEqual(run_case("Apple M1 Max (G13C C0)", "0"), 1)
-        # G16G (Apple M4) defaults the word route since #1448: no per-token sync.
-        self.assertEqual(run_case("Apple M4 (G16G B1)", None), 0)
+        # G16G (Apple M4) was de-admitted from the word route by #2224: the
+        # staged route runs by default and the per-token sync is back.
+        self.assertEqual(run_case("Apple M4 (G16G B1)", None), 1)
         # Explicit MLX_OMARCHY_GREEDY_WORD=1 skips the sync on any chip.
         self.assertEqual(run_case("Apple M4 (G16G B1)", "1"), 0)
 
@@ -510,6 +511,38 @@ class GreedyPruneDefaultTests(unittest.TestCase):
                 # is pinned separately in test_g14c_default_and_overrides.
                 self.assertEqual(run_case(f"Apple Silicon ({chip} B1)", None, "0"), 0)
                 self.assertEqual(run_case(f"Apple Silicon ({chip} B1)", "0", "0"), 1)
+
+    def test_word_route_chip_sets_match_device_h(self):
+        # Two-way drift guard: the chip set in the patch's word_route must
+        # equal the set in device.h's greedy_word_over_staged_part. The
+        # behavior loop above only walks the C++ set, so a stale extra chip
+        # in the patch (G16G, left behind by #2224) passed it silently.
+        device_h = DEVICE_H.read_text(encoding="utf-8")
+        m = re.search(
+            r"greedy_word_over_staged_part\s*\([^)]*\)\s*\{(.*?)\}",
+            device_h,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m, "greedy_word_over_staged_part not found in device.h")
+        cpp_chips = set(re.findall(r'device_name\.find\("([^"]+)"\)', m.group(1)))
+        self.assertTrue(cpp_chips, "no chip names parsed from greedy_word_over_staged_part")
+
+        for patch_path in PATCH_PATHS:
+            src = _extract_greedy_head_source(patch_path)
+            wm = re.search(r'word_route\s*=.*', src)
+            with self.subTest(patch=patch_path.as_posix()):
+                if wm is None:
+                    # the 0.32 patch series carries no word route at all
+                    continue
+                patch_chips = set(re.findall(r'"([^"]+)" in dev_name', wm.group(0)))
+                self.assertEqual(
+                    patch_chips,
+                    cpp_chips,
+                    f"{patch_path.name} word_route chips drifted from "
+                    f"greedy_word_over_staged_part: "
+                    f"patch-only={sorted(patch_chips - cpp_chips)}, "
+                    f"cpp-only={sorted(cpp_chips - patch_chips)}",
+                )
 
 
 # DH-P6-03b lever-2 follow-up: the greedy head admits the dense tied-4-bit

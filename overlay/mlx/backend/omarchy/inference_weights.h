@@ -166,6 +166,44 @@ inline uint32_t weight_memory_type(
   return local_device_memory_type(memory, types);
 }
 
+// Live device-local bytes for the discrete-eGPU guard below: weights (all
+// device-local on a discrete card), active and quarantined buffers on the
+// device-local route only (host-routed buffers never touch VRAM), plus the
+// request. Quarantine counts: its buffers still hold device memory and only
+// the completion drain frees them, unlike the reuse cache. Saturating — an
+// overflowing sum must refuse, never wrap into acceptance.
+inline size_t discrete_live_bytes(
+    size_t weight_bytes,
+    size_t active_local_bytes,
+    size_t quarantine_local_bytes,
+    size_t request_bytes) {
+  return saturating_add(
+      saturating_add(weight_bytes, active_local_bytes),
+      saturating_add(quarantine_local_bytes, request_bytes));
+}
+
+// Discrete-eGPU VRAM fail-fast (RX 7600 over USB4/TB, 2026-12-11): when the
+// device-local working set overflows the VRAM heap, amdgpu TTM silently
+// migrates BOs to GTT and the GPU reads host memory through the tunneled
+// aperture. Sustained faulting of a >VRAM model (17 GiB on an 8 GiB card)
+// dropped the marginal link and the next MMIO access panicked the host
+// kernel — a whole-machine wedge, not a Vulkan OOM. vkAllocateMemory does
+// not report the migration, so the allocator must compare its own live
+// accounting against the heap size and refuse before the driver pages
+// buffers over the link. `held_bytes` is the cumulative device-local
+// footprint including this request; `spill_allowed` is the
+// MLX_OMARCHY_DISCRETE_HOST_SPILL=1 opt-out for directly-attached cards
+// where host spill is slow but safe.
+inline bool discrete_working_set_blocks(
+    VkPhysicalDeviceType device_type,
+    size_t vram_heap_bytes,
+    size_t held_bytes,
+    bool spill_allowed) {
+  return device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU &&
+         !spill_allowed && vram_heap_bytes > 0 &&
+         held_bytes > vram_heap_bytes;
+}
+
 inline constexpr size_t kWeightStagingBytes = 4 * 1024 * 1024;
 
 // The card-memory upload path moves bytes with DMA copies and cannot run the

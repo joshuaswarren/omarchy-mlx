@@ -873,7 +873,7 @@ new file mode 100644
 index 00000000..c73b8e2
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/checkpoint.py
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,304 @@
 +# Copyright © 2026 Apple Inc.
 +
 +import re
@@ -983,6 +983,17 @@ index 00000000..c73b8e2
 +            )
 +
 +
++def _message_gate_down(down: mx.array, rank: int, hidden: int) -> mx.array:
++    """One gate's ``loop_down`` slice ([2, hidden, rank]) as ``down_proj.weight``, in bf16.
++
++    MessageGate takes the fused ``inkling_message_gate_pre_down`` route only for a
++    bf16 down_proj. The f32 the oQ checkpoint ships falls back to a dense f32 matmul
++    whose bits depend on the row count, so a k-row MTP verify stops matching one-row
++    greedy decode from the second loop pass on. The 4-bit conversion stores bf16.
++    """
++    return down.transpose(2, 0, 1).reshape(rank, 2 * hidden).astype(mx.bfloat16)
++
++
 +def _runtime_layer(model, layer: int, d: dict, out: dict, queries: dict) -> None:
 +    """Map one ``model.layers.N`` group of the sglang-native layout."""
 +    pre = f"model.language_model.layers.{layer}."
@@ -1061,9 +1072,7 @@ index 00000000..c73b8e2
 +        rank = gain_forget.shape[1]
 +        for i, gate in enumerate(("q", "k", "v", "mlp")):
 +            base = f"{pre}{gate}_message_gate."
-+            out[base + "down_proj.weight"] = (
-+                down[i].transpose(2, 0, 1).reshape(rank, 2 * hidden)
-+            )
++            out[base + "down_proj.weight"] = _message_gate_down(down[i], rank, hidden)
 +            out[base + "message_gate_proj.weight"] = gain_forget[i][:, :hidden].T
 +            out[base + "forget_gate_proj.weight"] = gain_forget[i][:, hidden:].T
 +    if "loop_message.query" in d:

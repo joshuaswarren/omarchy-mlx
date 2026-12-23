@@ -27,6 +27,7 @@
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/step_timeline.h"
+#include "mlx/backend/omarchy/stream_budget.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/primitives.h"
 #include "mlx/device.h"
@@ -49,6 +50,16 @@ namespace {
 // prompt processing and the first token (pipelined decode keeps one submit
 // per token; an early submit there only adds submit cost).
 thread_local int g_first_state = 0;
+
+// Prefill legs do not flag every batch: hybrid stacks like Inkling's
+// record most prefill dispatches under kernel names shared with decode
+// (router, combine, norms), so the per-batch flag leaves a mixed
+// 15000/100000 cadence that measured -15% vs the uniform-15000 shape's
+// +6.6% on G17C (receipts/2026-12-10-w80-g17c-prefill-budget-15000.md).
+// Latch the flag for the rest of the graph once any batch records a
+// flagged kernel; reset in finalize() with g_first_state. Decode evals
+// never flag, so decode is untouched.
+thread_local bool g_prefill_latch = false;
 
 // MLX_OMARCHY_FOLD_TIMING: accumulates eval() host time per phase into
 // omarchy::eval_phase_slots(); the eager-fusion scope dtor prints them.
@@ -136,11 +147,44 @@ bool pure_memo_params(const Primitive& prim, uint64_t bits[3]) {
   }
   return false;
 }
+
+// Epoch-cached MLX_OMARCHY_FOLD gate. env_str is an unordered_map lookup per
+// call and eval() runs once per tape node (~700 nodes per decode token on
+// Qwen3.8-9B); keying the cache on env_epoch() preserves env_str's own
+// caching semantics exactly — a setenv lands at the next env_note_eval()
+// boundary, same as the per-call lookup would observe.
+bool fold_gate_cached() {
+  static thread_local uint64_t ep = 0;
+  static thread_local bool val = true;
+  const uint64_t now = omarchy::env_epoch();
+  if (now != ep) {
+    ep = now;
+    val = omarchy::eager_fold_enabled();
+  }
+  return val;
+}
+
+// Same epoch rule as fold_gate_cached for the TRIO_TRACE probe: one env
+// lookup per epoch instead of one unordered_map find per tape node.
+bool trio_trace_cached() {
+  static thread_local uint64_t ep = 0;
+  static thread_local bool val = false;
+  const uint64_t now = omarchy::env_epoch();
+  if (now != ep) {
+    ep = now;
+    val = omarchy::env_set("MLX_OMARCHY_TRIO_TRACE");
+  }
+  return val;
+}
 } // namespace
 
-void eval(array& arr) {
+void eval(array& arr, bool needs_fence) {
+  // Output buffers are always retained to submission (the temporary pin
+  // covers donated storage too), so a cross-stream fence needs no extra
+  // work here.
+  (void)needs_fence;
   static const bool fold_timing =
-      std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_FOLD_TIMING") != nullptr;
   EvalPhaseTimer total_timer(0, fold_timing);
   if (fold_timing) {
     omarchy::eval_phase_slots()[5] += 1.0;
@@ -150,7 +194,7 @@ void eval(array& arr) {
     // A nested settle eval (rope-pair pre-settle) already ran this
     // node and detached it: its kernel is recorded and its data is
     // resident. Re-running it would dispatch on detached inputs.
-    if (omarchy::env_set("MLX_OMARCHY_TRIO_TRACE")) {
+    if (trio_trace_cached()) {
       std::fprintf(
           stderr,
           "[omarchy-eval] skip id=%zu settled=%d status=%d prim=%d\n",
@@ -164,8 +208,7 @@ void eval(array& arr) {
 #ifdef MLX_OMARCHY_GPU_PROFILING
   ++omarchy::trace::prim_counts()[arr.primitive().name()];
 #endif
-  auto outputs = arr.outputs();
-  if (omarchy::env_set("MLX_OMARCHY_TRIO_TRACE")) {
+  if (trio_trace_cached()) {
     std::fprintf(
         stderr,
         "[omarchy-eval] run id=%zu prim=%s ninputs=%zu settled=%d\n",
@@ -190,7 +233,7 @@ void eval(array& arr) {
       : 0;
   if (g_first_state == 0 && !batch_open) {
     g_first_state = omarchy::batch_first_budget() > 0 ? 1 : 2;
-    static const bool trace_first = std::getenv("MLX_OMARCHY_BATCH_TRACE") != nullptr;
+    static const bool trace_first = omarchy::env_str("MLX_OMARCHY_BATCH_TRACE") != nullptr;
     if (trace_first) {
       std::fprintf(stderr, "[batchfirst] graph start state=%d last_completion=%llu drained=%llu\n",
                    g_first_state,
@@ -211,9 +254,10 @@ void eval(array& arr) {
           omarchy::timeline::Kind::Enqueue,
           omarchy::timeline::SubKind::FusionCheck,
           encoder.timeline_id());
-      fused = omarchy::try_eval_eager_fusion(arr, stream);
+      fused = fold_gate_cached() && omarchy::try_eval_eager_fusion(arr, stream);
     }
     if (!fused) {
+      auto outputs = arr.outputs();
       omarchy::timeline::ScopedEvent tl_eg(
           omarchy::timeline::Kind::Enqueue,
           omarchy::timeline::SubKind::PrimEvalGpu,
@@ -238,7 +282,7 @@ void eval(array& arr) {
           ? std::string_view(arr.primitive().name())
           : std::string_view("<detached>");
       static const bool pure_memo_enabled = [] {
-        const char* e = std::getenv("MLX_OMARCHY_PURE_MEMO");
+        const char* e = omarchy::env_str("MLX_OMARCHY_PURE_MEMO");
         return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") != 0;
       }();
       bool memo_satisfied = false;
@@ -282,6 +326,12 @@ void eval(array& arr) {
     }
   }
 
+  // The kernel is queued, so a later failure must not run it again.
+  arr.set_status(array::Status::evaluated);
+  for (auto& sib : arr.siblings()) {
+    sib.set_status(array::Status::evaluated);
+  }
+
   // Temporaries flush contract. A buffer must be pinned against
   // incomplete GPU work if and only if some recorded dispatch references
   // it. The eval that records work pins its inputs, outputs, and
@@ -308,9 +358,8 @@ void eval(array& arr) {
       // attached when the batch opens so that every close path
       // (finalize, event flush contract, node budget, host read sync)
       // carries the pairing exactly once.
-      scheduler::notify_new_task(stream);
-      encoder.add_completed_handler(
-          [stream]() { scheduler::notify_task_completion(stream); });
+      auto active = std::make_shared<scheduler::ActiveTask>(stream);
+      encoder.add_completed_handler([active]() { active->done(); });
     }
     // Keep used buffers alive until the submitted work completes. The
     // output is retained too (covers donated storage, where the output
@@ -347,26 +396,41 @@ void eval(array& arr) {
     if (encoder.nodes() >= budget) {
       g_first_state = 2;
     }
-    if (omarchy::batch_over_budget(
+    // The latch arms only on a pure-prefill batch (no 1-token gather
+    // decode kernels in it): MoE decode evals dispatch stray
+    // QmmPrefillCoopmat* tiles inside batches that also carry GatherQmm*
+    // gathers, so arming on any prefill-named kernel would pin the whole
+    // decode eval to prefill_budget and mask the MoE budgets
+    // (receipts/2026-12-11-w7x-g15s-batch-work-row.md). Real prefill
+    // evals still latch on their first tile batch (attention/router
+    // tiles precede the expert gathers), and while latched the gather
+    // flags are masked so the eval keeps one uniform prefill cadence.
+    g_prefill_latch = g_prefill_latch ||
+        (encoder.batch_has_prefill() && !encoder.batch_has_moe_gather() &&
+         !encoder.batch_has_moe_gather_q4());
+    const bool stream_budget_hit = encoder.stream_budget_reached();
+    if (stream_budget_hit ||
+        omarchy::batch_over_budget(
             encoder.nodes(),
             encoder.batch_work(),
             budget,
             omarchy::batch_work_budget(
                 encoder.device().hardware_capabilities().device_name,
-                encoder.batch_has_prefill(),
-                encoder.batch_has_moe_gather(),
-                encoder.batch_has_moe_gather_q4())) ||
+                g_prefill_latch || encoder.batch_has_prefill(),
+                !g_prefill_latch && encoder.batch_has_moe_gather(),
+                !g_prefill_latch && encoder.batch_has_moe_gather_q4())) ||
         alloc.pending_quarantine_bytes() >=
             alloc.batch_limit() / omarchy::kBatchByteBudgetDivisor) {
       EvalPhaseTimer commit_timer(3, fold_timing);
-      encoder.commit("batch_over_budget");
+      encoder.commit(
+          stream_budget_hit ? "stream_budget" : "batch_over_budget");
     }
   }
 }
 
 void finalize(Stream s) {
   static const bool fold_timing =
-      std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_FOLD_TIMING") != nullptr;
   EvalPhaseTimer finalize_timer(4, fold_timing);
   omarchy::trace::counters().omarchy_finalize_calls++;
   // MLX_OMARCHY_DEFER_COMMIT: keep the open batch across graph-eval
@@ -387,12 +451,13 @@ void finalize(Stream s) {
   // Batching still happens: every dispatch recorded between finalizes
   // (one whole graph evaluation) shares one open command buffer.
   {
-    static const bool trace_first = std::getenv("MLX_OMARCHY_BATCH_TRACE") != nullptr;
+    static const bool trace_first = omarchy::env_str("MLX_OMARCHY_BATCH_TRACE") != nullptr;
     if (trace_first) {
       std::fprintf(stderr, "[batchfirst] finalize\n");
     }
   }
   g_first_state = 0;
+  g_prefill_latch = false;
   omarchy::timeline::ScopedEvent tl_fin(
       omarchy::timeline::Kind::StepEnd,
       omarchy::timeline::SubKind::Finalize,
@@ -404,6 +469,35 @@ void finalize(Stream s) {
 
 void synchronize(Stream s) {
   omarchy::get_command_encoder(s).synchronize();
+}
+
+void set_stream_budget(Stream s, double budget, double period) {
+  omarchy::get_stream_budget(s.index)->set(budget, period);
+}
+
+void clear_stream_budget(Stream s) {
+  omarchy::get_stream_budget(s.index)->clear();
+}
+
+void reset_stream_budget(Stream s) {
+  omarchy::get_stream_budget(s.index)->reset();
+}
+
+double get_stream_usage(Stream s) {
+  omarchy::device(s.device.index).join_completed_handlers();
+  return omarchy::get_stream_budget(s.index)->usage();
+}
+
+bool check_budget(Stream s) {
+  // Fast path: one relaxed atomic load when no stream has a budget.
+  if (!omarchy::any_stream_budget()) {
+    return true;
+  }
+  return omarchy::get_command_encoder(s).check_budget();
+}
+
+void wait_for_budget(Stream s) {
+  omarchy::get_command_encoder(s).wait_for_budget();
 }
 
 extern "C" __attribute__((visibility("default"))) void
@@ -420,6 +514,7 @@ mlx_omarchy_trace_snapshot(
   out->commit_calls_noop = c.commit_calls_noop.load();
   out->barriers_emitted = c.barriers_emitted.load();
   out->barriers_skipped = c.barriers_skipped.load();
+  out->barriers_compute_scoped = c.barriers_compute_scoped.load();
 }
 
 extern "C" __attribute__((visibility("default"))) std::uint64_t

@@ -1,0 +1,78 @@
+38c3a99a61ee88fbbea4388c72901c75e8a8f3130eff4a9531f07f8b4344646a  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+decc8258937405261ab7948b90f907e1b27b9839bff43527f70ebfd3e1dd1e63  rbw/mlx-0.32.4.dev202612102323+4c66f6a-py3-none-any.whl
+8482f1ef3873953fa07c951ed8f15c24dfd08d30a7f0e39507970e6216801e0c  rbw/mlx_omarchy-0.32.4.dev202612102323+4c66f6a-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-6-2-egpu-ARCH boot [redacted-uuid]
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+venv-c3: "verified":"match","dist_version":"0.32.4.dev202612102323+4c66f6a",
+== decode 1 arm d load 0.78 2.53 3.95; cool: waited 0 s; before: soc_die 70.1 C, max sensor 70.1 C
+after: soc_die 81.5 C, max sensor 81.5 C
+provenance: mlx-omarchy 0.32.4.dev202612102323+4c66f6a mx=0.32.4.dev202612102323+4c66f6a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:c795d7e8dac046ed
+chat | A | 18.337 | 1.0000 | True
+code | A | 18.332 | 1.0000 | True
+eng | A | 18.349 | 1.0000 | True
+decode exit 0
+== decode 2 arm e load 1.17 2.45 3.88; cool: waited 10 s; before: soc_die 72.2 C, max sensor 72.2 C
+after: soc_die 97.1 C, max sensor 97.1 C
+provenance: mlx-omarchy 0.32.4.dev202612102323+4c66f6a mx=0.32.4.dev202612102323+4c66f6a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:c795d7e8dac046ed
+chat | A | 18.600 | 1.0000 | True
+code | A | 18.648 | 1.0000 | True
+eng | A | 18.968 | 1.0000 | True
+decode exit 0
+== decode 3 arm e load 1.53 2.34 3.77; cool: waited 10 s; before: soc_die 79.8 C, max sensor 79.8 C
+after: soc_die 95.0 C, max sensor 95.0 C
+provenance: mlx-omarchy 0.32.4.dev202612102323+4c66f6a mx=0.32.4.dev202612102323+4c66f6a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:c795d7e8dac046ed
+chat | A | 18.575 | 1.0000 | True
+code | A | 18.469 | 1.0000 | True
+eng | A | 18.498 | 1.0000 | True
+decode exit 0
+== decode 4 arm d load 1.67 2.26 3.68; cool: waited 20 s; before: soc_die 78.2 C, max sensor 78.2 C
+after: soc_die 97.1 C, max sensor 97.1 C
+provenance: mlx-omarchy 0.32.4.dev202612102323+4c66f6a mx=0.32.4.dev202612102323+4c66f6a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:c795d7e8dac046ed
+chat | A | 18.337 | 1.0000 | True
+code | A | 18.386 | 1.0000 | True
+eng | A | 18.360 | 1.0000 | True
+decode exit 0
+== decode 5 arm d load 2.38 2.36 3.63; cool: waited 30 s; before: soc_die 77.9 C, max sensor 77.9 C
+after: soc_die 93.1 C, max sensor 93.1 C
+provenance: mlx-omarchy 0.32.4.dev202612102323+4c66f6a mx=0.32.4.dev202612102323+4c66f6a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:c795d7e8dac046ed
+chat | A | 18.206 | 1.0000 | True
+code | A | 18.200 | 1.0000 | True
+eng | A | 18.219 | 1.0000 | True
+decode exit 0
+== decode 6 arm e load 2.20 2.29 3.52; cool: waited 20 s; before: soc_die 78.5 C, max sensor 78.5 C
+after: soc_die 93.2 C, max sensor 93.2 C
+provenance: mlx-omarchy 0.32.4.dev202612102323+4c66f6a mx=0.32.4.dev202612102323+4c66f6a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:c795d7e8dac046ed
+chat | A | 18.388 | 1.0000 | True
+code | A | 18.373 | 1.0000 | True
+eng | A | 18.369 | 1.0000 | True
+decode exit 0
+== decode 7 arm e load 2.25 2.27 3.45; cool: waited 20 s; before: soc_die 82.0 C, max sensor 82.0 C
+after: soc_die 93.5 C, max sensor 93.5 C
+provenance: mlx-omarchy 0.32.4.dev202612102323+4c66f6a mx=0.32.4.dev202612102323+4c66f6a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:c795d7e8dac046ed
+chat | A | 18.392 | 1.0000 | True
+code | A | 18.351 | 1.0000 | True
+eng | A | 18.368 | 1.0000 | True
+decode exit 0
+== decode 8 arm d load 3.00 2.42 3.43; cool: waited 20 s; before: soc_die 77.4 C, max sensor 78.0 C
+after: soc_die 98.0 C, max sensor 98.0 C
+provenance: mlx-omarchy 0.32.4.dev202612102323+4c66f6a mx=0.32.4.dev202612102323+4c66f6a verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:c795d7e8dac046ed
+chat | A | 18.420 | 1.0000 | True
+code | A | 18.369 | 1.0000 | True
+eng | A | 18.428 | 1.0000 | True
+decode exit 0
+== arms d and e across
+[home]/scratch/work/c4-i-1-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/c4-i-2-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/c4-i-3-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/c4-i-4-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/c4-i-5-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/c4-i-6-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/c4-i-7-e.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+[home]/scratch/work/c4-i-8-d.log run 0: arms A, 3 rounds, prompts chat,code,eng, 9 rows: OK
+across all runs: one digest per prompt
+== reopen
+reopen exit 0 	deviceName         = Apple M1 Max (G13C C0)
+== done load 2.80 2.43 3.38; soc_die 98.0 C, max sensor 98.0 C

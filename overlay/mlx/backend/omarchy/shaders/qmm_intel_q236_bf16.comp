@@ -1,0 +1,261 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_bfloat16 : require
+
+// Q2/Q3/Q6/Q8 prefill on the 8x16x16 bf16 shape ANV advertises on BMG.
+// Same workgroup, tile, and bf16 store rounding as qmm_intel_bf16.comp.
+// Weight unpack matches qmm_coopmat_q236.comp (Q8 matches the byte-low
+// word pair of qmm_coopmat.comp's 8-bit lane). Group size is
+// params.reduce_size in {32, 64, 128}. MLX_OMARCHY_QMM_INTEL_Q236=1
+// (Q2/Q3/Q6) opts in; Q8 is default-on per the 2026-12-02 standing rule
+// and MLX_OMARCHY_NO_QMM_INTEL_Q8=1 restores the tile path: the bf16
+// product is not 0-ULP against that path, the measured contract is
+// generated-id parity.
+
+#ifndef QBITS
+#define QBITS 6
+#endif
+#if QBITS != 2 && QBITS != 3 && QBITS != 6 && QBITS != 8
+#error "QBITS must be 2, 3, 6, or 8"
+#endif
+
+const uint TILE_M = 16u;
+const uint TILE_N = 32u;
+const uint STEP_K = 16u;
+const uint MAT_M = 8u;
+const uint MAT_N = 16u;
+const uint MAT_K = 16u;
+const uint W_STRIDE = 32u;
+const uint NB = TILE_N / MAT_N;
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  bfloat16_t values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer InputW {
+  uint values[];
+} input_w;
+layout(set = 0, binding = 2, std430) readonly buffer Scales {
+  uint16_t values[];
+} scales;
+layout(set = 0, binding = 3, std430) readonly buffer Biases {
+  uint16_t values[];
+} biases;
+layout(set = 0, binding = 4, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+shared bfloat16_t w_s[STEP_K * W_STRIDE];
+shared float drain_s[MAT_M * MAT_N];
+shared bfloat16_t a_s[TILE_M * STEP_K];
+
+uint g_lid;
+uint g_sub_rb;
+uint g_wcol;
+uint g_wpart;
+uint g_words_per_row;
+uint g_groups_per_row;
+uint g_shift;
+
+uint16_t out_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+void qmm_tile(uint tile_row, uint tile_col, uint b) {
+  uint row_base = tile_row * TILE_M;
+  uint col_base = tile_col * TILE_N;
+  uint w_slice = params.rhs_offset + b * params.shape[1];
+  uint scale_slice = params.aux_offset + b * params.shape[2];
+  uint bias_slice = params.aux_size + b * params.shape[2];
+  uint x_batch_rows = params.matrix_m * params.matrix_k;
+  uint x_slice = params.lhs_offset + b * x_batch_rows;
+  uint out_slice =
+      params.output_offset + b * params.matrix_m * params.matrix_n;
+  uint column = col_base + g_wcol;
+  bool column_ok = column < params.matrix_n;
+  uint w_row = w_slice + column * g_words_per_row;
+  uint scale_row = scale_slice + column * g_groups_per_row;
+  uint bias_row = bias_slice + column * g_groups_per_row;
+  bool full_tile = (row_base + TILE_M) <= params.matrix_m;
+
+  coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator>
+      acc[NB];
+  for (uint cb = 0u; cb < NB; ++cb) {
+    acc[cb] = coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N,
+        gl_MatrixUseAccumulator>(0.0);
+  }
+
+  for (uint k_base = 0u; k_base < params.matrix_k; k_base += STEP_K) {
+    float scale = 0.0;
+    float bias = 0.0;
+    if (column_ok) {
+      uint g_idx = k_base >> g_shift;
+      scale = uintBitsToFloat(uint(scales.values[scale_row + g_idx]) << 16u);
+      bias = uintBitsToFloat(uint(biases.values[bias_row + g_idx]) << 16u);
+    }
+    uint w_base = 8u * g_wpart * W_STRIDE + g_wcol;
+#if QBITS == 2
+    uint packed = column_ok ? input_w.values[w_row + (k_base >> 4u)] : 0u;
+    uint h16 = (g_wpart == 0u) ? packed : (packed >> 16u);
+    for (uint qi = 0u; qi < 8u; ++qi) {
+      w_s[w_base + qi * W_STRIDE] =
+          bfloat16_t(scale * float((h16 >> (2u * qi)) & 0x3u) + bias);
+    }
+#elif QBITS == 8
+    // One byte per k value, low byte first: two aligned words per lane
+    // (k_base is a multiple of STEP_K = 16, so the pair never straddles).
+    uint packed = column_ok
+        ? input_w.values[w_row + (k_base >> 2u) + 2u * g_wpart] : 0u;
+    uint packed_hi = column_ok
+        ? input_w.values[w_row + (k_base >> 2u) + 2u * g_wpart + 1u] : 0u;
+    for (uint qi = 0u; qi < 4u; ++qi) {
+      w_s[w_base + qi * W_STRIDE] =
+          bfloat16_t(scale * float((packed >> (8u * qi)) & 0xFFu) + bias);
+    }
+    for (uint qi = 0u; qi < 4u; ++qi) {
+      w_s[w_base + (4u + qi) * W_STRIDE] =
+          bfloat16_t(scale * float((packed_hi >> (8u * qi)) & 0xFFu) + bias);
+    }
+#elif QBITS == 3
+    uint byte_addr = (w_row << 2u) + ((k_base + 8u * g_wpart) >> 3u) * 3u;
+    uint wi = byte_addr >> 2u;
+    uint b_off = byte_addr & 3u;
+    uint w0 = column_ok ? input_w.values[wi] : 0u;
+    uint w1 = (column_ok && b_off >= 2u) ? input_w.values[wi + 1u] : 0u;
+    uint sh = b_off << 3u;
+    uint p24 = (sh == 0u) ? w0 : ((w0 >> sh) | (w1 << (32u - sh)));
+    for (uint qi = 0u; qi < 8u; ++qi) {
+      w_s[w_base + qi * W_STRIDE] =
+          bfloat16_t(scale * float((p24 >> (3u * qi)) & 0x7u) + bias);
+    }
+#else
+    uint byte_addr = (w_row << 2u) + ((k_base + 8u * g_wpart) >> 2u) * 3u;
+    uint wi = byte_addr >> 2u;
+    uint w0 = column_ok ? input_w.values[wi] : 0u;
+    uint w1 = column_ok ? input_w.values[wi + 1u] : 0u;
+    bool hi_half = (byte_addr & 2u) != 0u;
+    uint p0 = hi_half ? ((w0 >> 16u) | ((w1 & 0xFFu) << 16u)) : (w0 & 0xFFFFFFu);
+    uint p1 = hi_half ? (w1 >> 8u) : ((w0 >> 24u) | ((w1 & 0xFFFFu) << 8u));
+    for (uint qi = 0u; qi < 4u; ++qi) {
+      w_s[w_base + qi * W_STRIDE] =
+          bfloat16_t(scale * float((p0 >> (6u * qi)) & 0x3Fu) + bias);
+    }
+    for (uint qi = 0u; qi < 4u; ++qi) {
+      w_s[w_base + (4u + qi) * W_STRIDE] =
+          bfloat16_t(scale * float((p1 >> (6u * qi)) & 0x3Fu) + bias);
+    }
+#endif
+    if (!full_tile) {
+      for (uint idx = g_lid; idx < TILE_M * STEP_K; idx += 64u) {
+        uint r = idx / STEP_K;
+        uint c = idx % STEP_K;
+        uint gr = row_base + r;
+        a_s[idx] = (gr < params.matrix_m)
+            ? input_x.values[x_slice + gr * params.matrix_k + k_base + c]
+            : bfloat16_t(0.0);
+      }
+    }
+    barrier();
+
+    coopmat<bfloat16_t, gl_ScopeSubgroup, MAT_M, MAT_K, gl_MatrixUseA> mat_a;
+    if (full_tile) {
+      uint row = row_base + g_sub_rb * MAT_M;
+      coopMatLoad(
+          mat_a, input_x.values,
+          x_slice + row * params.matrix_k + k_base,
+          params.matrix_k, gl_CooperativeMatrixLayoutRowMajor);
+    } else {
+      coopMatLoad(
+          mat_a, a_s, g_sub_rb * MAT_M * STEP_K,
+          STEP_K, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    coopmat<bfloat16_t, gl_ScopeSubgroup, MAT_K, MAT_N, gl_MatrixUseB>
+        mat_b[NB];
+    for (uint cb = 0u; cb < NB; ++cb) {
+      coopMatLoad(
+          mat_b[cb], w_s, cb * MAT_N,
+          W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    for (uint cb = 0u; cb < NB; ++cb) {
+      acc[cb] = coopMatMulAdd(mat_a, mat_b[cb], acc[cb]);
+    }
+    barrier();
+  }
+
+  for (uint rb = 0u; rb < TILE_M / MAT_M; ++rb) {
+    for (uint cb = 0u; cb < NB; ++cb) {
+      if (g_sub_rb == rb) {
+        coopMatStore(
+            acc[cb], drain_s, 0u, MAT_N,
+            gl_CooperativeMatrixLayoutRowMajor);
+      }
+      barrier();
+      for (uint idx = g_lid; idx < MAT_M * MAT_N; idx += 64u) {
+        uint r = idx / MAT_N;
+        uint c = idx % MAT_N;
+        uint out_row = row_base + rb * MAT_M + r;
+        uint out_col = col_base + cb * MAT_N + c;
+        if (out_row < params.matrix_m && out_col < params.matrix_n) {
+          output_data.values[
+              out_slice + out_row * params.matrix_n + out_col] =
+              out_store(drain_s[idx]);
+        }
+      }
+      barrier();
+    }
+  }
+}
+
+void main() {
+  g_lid = gl_LocalInvocationID.x;
+  g_sub_rb = gl_SubgroupID;
+  g_wcol = g_lid % 32u;
+  g_wpart = g_lid / 32u;
+  g_words_per_row = (params.matrix_k * uint(QBITS)) >> 5u;
+  g_shift = uint(findLSB(params.reduce_size));
+  g_groups_per_row = params.matrix_k >> g_shift;
+  uint batch = params.shape[0];
+  uint m_tiles = (params.matrix_m + TILE_M - 1u) / TILE_M;
+  uint n_tiles = (params.matrix_n + TILE_N - 1u) / TILE_N;
+  for (uint b = 0u; b < batch; ++b) {
+    for (uint tile_row = gl_WorkGroupID.y; tile_row < m_tiles;
+         tile_row += gl_NumWorkGroups.y) {
+      for (uint tile_col = gl_WorkGroupID.x; tile_col < n_tiles;
+           tile_col += gl_NumWorkGroups.x) {
+        qmm_tile(tile_row, tile_col, b);
+      }
+    }
+  }
+}

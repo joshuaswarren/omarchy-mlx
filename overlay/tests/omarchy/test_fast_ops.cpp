@@ -678,8 +678,9 @@ TEST_CASE("fused rope_rms_norm is bit-exact against the composed chain") {
         0);
     INFO("cell width=", cell.width, " rows=", cell.rows);
     // The bf16 flat views of the inputs feed the host-double tie check.
-    array xf = reshape(astype(x, float32), {x.size()});
-    array wf = reshape(astype(w, float32), {w.size()});
+    // clang rejects size_t -> int narrowing in a braced Shape.
+    array xf = reshape(astype(x, float32), {static_cast<int>(x.size())});
+    array wf = reshape(astype(w, float32), {static_cast<int>(w.size())});
     eval(xf);
     eval(wf);
     std::vector<double> ref = identity_rope_norm_ref(
@@ -1252,6 +1253,50 @@ TEST_CASE("CrossEntropyVJP matches host math on a >128-lane shape") {
       "cross entropy vjp >128-lane host math");
 }
 
+TEST_CASE("CrossEntropy and CrossEntropyVJP preserve shift invariance and NaN propagation") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // Forming lse = row_max + log(sum) before subtracting score loses log(sum)
+  // at |shift| >= 2^24 in float32, yielding 0 loss and wrong [0, 1] gradient.
+  const float shifts[] = {0.0f, 16777216.0f, -16777216.0f};
+  const double expected_loss = std::log(2.0);
+  array targets = array({0}, Shape{1}, int32);
+  array cot = array({1.0f}, Shape{1}, float32);
+  auto fun = [&](const std::vector<array>& inputs) {
+    return std::vector<array>{fast::cross_entropy(inputs[0], targets, stream)};
+  };
+  for (float shift : shifts) {
+    for (Dtype dt : {float32, bfloat16}) {
+      array logits = astype(
+          array({shift, shift}, Shape{1, 2}, float32), dt, stream);
+      eval(logits);
+      auto [outputs, grads] = vjp(fun, std::vector<array>{logits}, {cot});
+      require_close(
+          flat(outputs[0], stream),
+          {expected_loss},
+          1e-6,
+          "shifted cross entropy loss");
+      require_close(
+          flat(grads[0], stream),
+          {-0.5, 0.5},
+          1e-6,
+          "shifted cross entropy grad");
+    }
+  }
+  // NaN in a non-zero lane must propagate to both loss and gradient.
+  std::vector<float> nan_row(256, 0.0f);
+  nan_row[129] = std::numeric_limits<float>::quiet_NaN();
+  array nan_logits = array(nan_row.begin(), Shape{1, 256}, float32);
+  auto [nan_out, nan_grads] = vjp(fun, std::vector<array>{nan_logits}, {cot});
+  auto nan_loss = flat(nan_out[0], stream);
+  auto nan_grad = flat(nan_grads[0], stream);
+  CHECK(std::isnan(nan_loss[0]));
+  CHECK(std::isnan(nan_grad[0]));
+  CHECK(std::isnan(nan_grad[129]));
+}
+
 TEST_CASE("native-order decode SDPA handles the strided Qwen KV cache") {
   if (!compute_available()) {
     return;
@@ -1287,7 +1332,7 @@ TEST_CASE("native-order decode SDPA handles the strided Qwen KV cache") {
   setenv("MLX_OMARCHY_SDPA_DECODE_NATIVE", "1", 1);
   uint64_t before = omarchy::trace::counters().vk_compute_dispatches.load();
   array output = fast::scaled_dot_product_attention(
-      q, k, v, 1.0f / std::sqrt(float(width)), "", {}, std::nullopt, false,
+      q, k, v, 1.0f / std::sqrt(float(width)), -1, "", {}, std::nullopt, false,
       stream);
   output.eval();
   omarchy::get_command_encoder(stream).synchronize();
@@ -1333,7 +1378,7 @@ TEST_CASE("scaled_dot_product_attention backward matches finite differences") {
   auto fun = [&](const std::vector<array>& inputs) {
     return std::vector<array>{
         fast::scaled_dot_product_attention(
-            inputs[0], inputs[1], inputs[2], scale, "", {}, std::nullopt, false, stream)};
+            inputs[0], inputs[1], inputs[2], scale, -1, "", {}, std::nullopt, false, stream)};
   };
   auto [outputs, grads] = vjp(fun, std::vector<array>{q, k, v}, {cot});
   auto got_dq = flat(grads[0], stream);
@@ -1501,7 +1546,7 @@ TEST_CASE("scaled_dot_product_attention primitive broadcasts additive masks") {
         reshape(result, Shape{B, H, qL, D}, stream)};
   };
   auto primitive = std::make_shared<fast::ScaledDotProductAttention>(
-      stream, fallback, scale, false, false, false, false);
+      stream, fallback, scale, false, false, -1, false, false);
   array out(
       Shape{B, H, qL, D},
       float32,
@@ -1579,7 +1624,7 @@ TEST_CASE("scaled_dot_product_attention broadcasts additive masks through GQA") 
     auto v_ref = flat(v, stream);
     auto mask_ref = flat(mask, stream);
     auto out = fast::scaled_dot_product_attention(
-        q, k, v, scale, "", mask, std::nullopt, false, stream);
+        q, k, v, scale, -1, "", mask, std::nullopt, false, stream);
     require_close(
         flat(out, stream),
         host_sdpa(
@@ -1650,7 +1695,7 @@ TEST_CASE("scaled_dot_product_attention bf16 fast scores scale through MatmulBF1
   auto k_ref = flat(k, stream);
   auto v_ref = flat(v, stream);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, "", {}, std::nullopt, false, stream);
+      q, k, v, scale, -1, "", {}, std::nullopt, false, stream);
   require_close(
       flat(out, stream),
       host_sdpa(q_ref, k_ref, v_ref, B, H, KV, qL, kL, D, scale, false),
@@ -1672,7 +1717,7 @@ TEST_CASE("scaled_dot_product_attention causal offset keeps kL below qL") {
   array k = array(k_data.begin(), Shape{B, KV, kL, D}, float32);
   array v = array(v_data.begin(), Shape{B, KV, kL, D}, float32);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, "causal", {}, std::nullopt, false, stream);
+      q, k, v, scale, -1, "causal", {}, std::nullopt, false, stream);
   auto got = flat(out, stream);
   auto want = host_sdpa(
       q_data, k_data, v_data, B, H, KV, qL, kL, D, scale, true);
@@ -1696,7 +1741,7 @@ TEST_CASE("scaled_dot_product_attention folds sinks into the denominator") {
     array v = array(v_data.begin(), Shape{B, KV, kL, D}, float32);
     array sinks = array(sink_data.begin(), Shape{H}, float32);
     auto out = fast::scaled_dot_product_attention(
-        q, k, v, scale, "", {}, sinks, false, stream);
+        q, k, v, scale, -1, "", {}, sinks, false, stream);
     require_close(
         flat(out, stream),
         host_sdpa(
@@ -1731,7 +1776,7 @@ TEST_CASE("scaled_dot_product_attention folds sinks into the denominator") {
     array sinks = astype(
         array(sink_data.begin(), Shape{H}, float32), float16, stream);
     auto out = fast::scaled_dot_product_attention(
-        q, k, v, scale, "", {}, sinks, false, stream);
+        q, k, v, scale, -1, "", {}, sinks, false, stream);
     require_close(
         flat(out, stream),
         host_sdpa(
@@ -1772,7 +1817,7 @@ TEST_CASE("scaled_dot_product_attention sinks normalize across row-loop iteratio
   array v = array(v_data.begin(), Shape{B, KV, kL, D}, float32);
   array sinks = array(sink_data.begin(), Shape{H}, float32);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, "", {}, sinks, false, stream);
+      q, k, v, scale, -1, "", {}, sinks, false, stream);
   require_close(
       flat(out, stream),
       host_sdpa(
@@ -1841,7 +1886,7 @@ TEST_CASE("scaled_dot_product_attention folds bf16 sinks into the denominator") 
       mask_host = flat(*mask, stream);
     }
     auto out = fast::scaled_dot_product_attention(
-        q, k, v, scale, c.mode, mask, sinks, false, stream);
+        q, k, v, scale, -1, c.mode, mask, sinks, false, stream);
     require_close(
         flat(out, stream),
         host_sdpa(
@@ -1887,7 +1932,7 @@ TEST_CASE("scaled_dot_product_attention causal matches host on head dims 72 and 
     array v = astype(
         array(v_data.begin(), Shape{B, KV, kL, D}, float32), dtype, stream);
     auto out = fast::scaled_dot_product_attention(
-        q, k, v, scale, "causal", {}, std::nullopt, false, stream);
+        q, k, v, scale, -1, "causal", {}, std::nullopt, false, stream);
     require_close(
         flat(out, stream),
         host_sdpa(q_data, k_data, v_data, B, H, KV, qL, kL, D, scale, true),
@@ -1920,7 +1965,7 @@ TEST_CASE("scaled_dot_product_attention causal matches on sliced cache K/V") {
       stream);
   array q16 = astype(q, float16, stream);
   auto out = fast::scaled_dot_product_attention(
-      q16, k, v, scale, "causal", {}, std::nullopt, false, stream);
+      q16, k, v, scale, -1, "causal", {}, std::nullopt, false, stream);
   auto compact = [&](const std::vector<float>& wide) {
     std::vector<float> rows;
     rows.reserve(size_t(B * KV * kL * D));
@@ -1975,7 +2020,7 @@ TEST_CASE("scaled_dot_product_attention causal head dim 256 at kL 2048 and 4096"
     array k = array(k_data.begin(), Shape{B, KV, kL, D}, float32);
     array v = array(v_data.begin(), Shape{B, KV, kL, D}, float32);
     auto out = fast::scaled_dot_product_attention(
-        q, k, v, scale, "causal", {}, std::nullopt, false, stream);
+        q, k, v, scale, -1, "causal", {}, std::nullopt, false, stream);
     require_close(
         flat(out, stream),
         host_sdpa(q_data, k_data, v_data, B, H, KV, qL, kL, D, scale, true),
@@ -1995,7 +2040,7 @@ TEST_CASE("scaled_dot_product_attention respects strided sink storage") {
   array storage = array({99.0f, 0.0f, 99.0f, 1.0f, 99.0f, 2.0f, 99.0f, 3.0f});
   array sinks = slice(storage, {1}, {8}, {2}, stream);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, 1.0f, "", {}, sinks, false, stream);
+      q, k, v, 1.0f, -1, "", {}, sinks, false, stream);
   std::vector<double> want;
   for (int batch = 0; batch < 2; ++batch) {
     for (int head = 0; head < 4; ++head) {
@@ -2020,7 +2065,7 @@ TEST_CASE("scaled_dot_product_attention floors a fully masked bool mask") {
   array v = array(v_data.begin(), Shape{B, KV, kL, D}, float32);
   array mask = swapaxes(zeros({1, B, qL, kL}, bool_, stream), 0, 1, stream);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, "", mask, std::nullopt, false, stream);
+      q, k, v, scale, -1, "", mask, std::nullopt, false, stream);
   auto got = flat(out, stream);
   for (size_t index = 0; index < got.size(); ++index) {
     CHECK_MESSAGE(
@@ -3608,7 +3653,7 @@ TEST_CASE("sdpa bf16 fast scale==1.0 stays bit-identical to the pre-fix alpha==1
   array v = astype(
       array(v_data.begin(), Shape{B, KV, kL, D}, float32), bfloat16, stream);
   auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, "", {}, std::nullopt, false, stream);
+      q, k, v, scale, -1, "", {}, std::nullopt, false, stream);
   out.eval();
   synchronize(stream);
   const uint16_t* bits = out.data<uint16_t>();
@@ -3646,7 +3691,7 @@ TEST_CASE("sdpa and gated delta gradients hold the zero CPU dispatch contract") 
     // all-ones cotangent.
     return sum(
         fast::scaled_dot_product_attention(
-            inputs[0], inputs[1], inputs[2], scale, "", {}, std::nullopt,
+            inputs[0], inputs[1], inputs[2], scale, -1, "", {}, std::nullopt,
             false, stream),
         stream);
   };
@@ -3724,7 +3769,7 @@ TEST_CASE("sdpa and gated delta gradients hold the zero CPU dispatch contract") 
         inputs[3],
         inputs[4],
         inputs[5],
-        std::nullopt,
+        std::nullopt, std::nullopt, false,
         stream);
     return sum(pair[0], stream);
   };
@@ -3827,7 +3872,7 @@ TEST_CASE("sdpa and gated delta gradients hold the zero CPU dispatch contract") 
         inputs[3],
         inputs[4],
         inputs[5],
-        std::nullopt,
+        std::nullopt, std::nullopt, false,
         stream);
     return std::vector<array>{pair[0]};
   };
@@ -3903,7 +3948,7 @@ TEST_CASE("sdpa gqa training routes to composed and matches finite differences")
   auto fun = [&](const std::vector<array>& in) {
     return sum(
         fast::scaled_dot_product_attention(
-            in[0], in[1], in[2], scale, "causal", {}, std::nullopt, false,
+            in[0], in[1], in[2], scale, -1, "causal", {}, std::nullopt, false,
             stream),
         stream);
   };
@@ -4011,7 +4056,7 @@ TEST_CASE("sdpa vjp dk dv match finite differences at rep=1 (path per gate)" *
     auto fun = [&](const std::vector<array>& in) {
       return sum(
           fast::scaled_dot_product_attention(
-              in[0], in[1], in[2], scale, "causal", {}, std::nullopt, false,
+              in[0], in[1], in[2], scale, -1, "causal", {}, std::nullopt, false,
               stream),
           stream);
     };
@@ -4105,7 +4150,7 @@ static void sdpa_vjp_fd_case(
   auto fun = [&](const std::vector<array>& in) {
     return sum(
         fast::scaled_dot_product_attention(
-            in[0], in[1], in[2], scale, mask, {}, std::nullopt, false,
+            in[0], in[1], in[2], scale, -1, mask, {}, std::nullopt, false,
             stream),
         stream);
   };
@@ -4174,6 +4219,126 @@ TEST_CASE("sdpa vjp fd parity across degenerate rep=1 shapes (dq dk dv)") {
   sdpa_vjp_fd_case(2, 1, 2, 4, true);
   sdpa_vjp_fd_case(2, 5, 7, 8, false);
   sdpa_vjp_fd_case(1, 2, 2, 64, false);
+}
+
+TEST_CASE("sdpa vjp causal multi-head and multi-batch parity (f32 f16 bf16)") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto run_case = [&](int B, int H, int qL, int kL, int D, Dtype dt,
+                      double tol) {
+    const float scale = 1.0f / std::sqrt(float(D));
+    auto qd = pattern((size_t)B * H * qL * D, 0x610 + B * 13 + H * 7 + qL);
+    auto kd = pattern((size_t)B * H * kL * D, 0x620 + B * 11 + H * 5 + kL);
+    auto vd = pattern((size_t)B * H * kL * D, 0x630 + B * 17 + H * 3 + D);
+    auto cotd = pattern((size_t)B * H * qL * D, 0x640 + B * 19 + H * 9 + qL);
+
+    array q = astype(array(qd.begin(), Shape{B, H, qL, D}, float32), dt, stream);
+    array k = astype(array(kd.begin(), Shape{B, H, kL, D}, float32), dt, stream);
+    array v = astype(array(vd.begin(), Shape{B, H, kL, D}, float32), dt, stream);
+    array cot =
+        astype(array(cotd.begin(), Shape{B, H, qL, D}, float32), dt, stream);
+
+    auto fun = [&](const std::vector<array>& in) {
+      array out = fast::scaled_dot_product_attention(
+          in[0], in[1], in[2], scale, -1, "causal", {}, std::nullopt, false,
+          stream);
+      return sum(multiply(astype(out, float32, stream),
+                          astype(cot, float32, stream), stream),
+                 stream);
+    };
+    auto grads = value_and_grad(fun, {0, 1, 2})({q, k, v}).second;
+    auto gq = flat(astype(grads[0], float32, stream), stream);
+    auto gk = flat(astype(grads[1], float32, stream), stream);
+    auto gv = flat(astype(grads[2], float32, stream), stream);
+
+    // Exact double-precision causal SDPA backward over the quantized inputs.
+    auto qf = flat(astype(q, float32, stream), stream);
+    auto kf = flat(astype(k, float32, stream), stream);
+    auto vf = flat(astype(v, float32, stream), stream);
+    auto cf = flat(astype(cot, float32, stream), stream);
+
+    std::vector<double> ref_dq((size_t)B * H * qL * D, 0.0);
+    std::vector<double> ref_dk((size_t)B * H * kL * D, 0.0);
+    std::vector<double> ref_dv((size_t)B * H * kL * D, 0.0);
+    const int diag_off = kL - qL;
+    for (int bh = 0; bh < B * H; ++bh) {
+      std::vector<double> probs((size_t)qL * kL, 0.0);
+      std::vector<double> dS((size_t)qL * kL, 0.0);
+      for (int i = 0; i < qL; ++i) {
+        int lim = std::min(i + diag_off, kL - 1);
+        double peak = -std::numeric_limits<double>::infinity();
+        std::vector<double> row_s(kL, -std::numeric_limits<double>::infinity());
+        for (int j = 0; j <= lim; ++j) {
+          double dot = 0.0;
+          for (int d = 0; d < D; ++d) {
+            dot += double(qf[((bh * qL) + i) * D + d]) *
+                double(kf[((bh * kL) + j) * D + d]);
+          }
+          row_s[j] = dot * double(scale);
+          peak = std::max(peak, row_s[j]);
+        }
+        double denom = 0.0;
+        for (int j = 0; j <= lim; ++j) {
+          probs[(size_t)i * kL + j] = std::exp(row_s[j] - peak);
+          denom += probs[(size_t)i * kL + j];
+        }
+        for (int j = 0; j <= lim; ++j) {
+          probs[(size_t)i * kL + j] /= denom;
+        }
+        std::vector<double> o_row(D, 0.0);
+        for (int j = 0; j <= lim; ++j) {
+          double p = probs[(size_t)i * kL + j];
+          for (int d = 0; d < D; ++d) {
+            o_row[d] += p * double(vf[((bh * kL) + j) * D + d]);
+          }
+        }
+        double delta = 0.0;
+        for (int d = 0; d < D; ++d) {
+          delta += o_row[d] * double(cf[((bh * qL) + i) * D + d]);
+        }
+        for (int j = 0; j <= lim; ++j) {
+          double dp = 0.0;
+          for (int d = 0; d < D; ++d) {
+            dp += double(cf[((bh * qL) + i) * D + d]) *
+                double(vf[((bh * kL) + j) * D + d]);
+          }
+          dS[(size_t)i * kL + j] =
+              probs[(size_t)i * kL + j] * (dp - delta) * double(scale);
+        }
+      }
+      for (int i = 0; i < qL; ++i) {
+        for (int j = 0; j < kL; ++j) {
+          double ds = dS[(size_t)i * kL + j];
+          double p = probs[(size_t)i * kL + j];
+          for (int d = 0; d < D; ++d) {
+            ref_dq[((bh * qL) + i) * D + d] +=
+                ds * double(kf[((bh * kL) + j) * D + d]);
+            ref_dk[((bh * kL) + j) * D + d] +=
+                ds * double(qf[((bh * qL) + i) * D + d]);
+            ref_dv[((bh * kL) + j) * D + d] +=
+                p * double(cf[((bh * qL) + i) * D + d]);
+          }
+        }
+      }
+    }
+
+    std::string label = "sdpa vjp causal " + std::to_string(B) + "x" +
+        std::to_string(H) + "x" + std::to_string(qL) + "x" +
+        std::to_string(kL) + "x" + std::to_string(D);
+    require_close(gq, ref_dq, tol, label + " dq");
+    require_close(gk, ref_dk, tol, label + " dk");
+    require_close(gv, ref_dv, tol, label + " dv");
+  };
+
+  // Exact minimal multi-head reproducer (previously read past S and corrupted
+  // head 1) plus multi-batch / asymmetric kL > qL across all float dtypes.
+  run_case(1, 2, 2, 2, 32, float32, 1e-4);
+  run_case(2, 3, 4, 4, 16, float32, 1e-4);
+  run_case(2, 2, 3, 5, 32, float32, 1e-4);
+  run_case(1, 4, 4, 6, 32, float16, 2e-2);
+  run_case(2, 2, 4, 4, 32, bfloat16, 5e-2);
 }
 
 // Known-failing value defects the new coverage surfaced (2026-10-03;
@@ -4246,7 +4411,7 @@ std::vector<double> gdn_vjp_rel_errors(
   }
   auto fun = [&](const std::vector<array>& in) {
     auto pair = fast::gated_delta_update(
-        in[0], in[1], in[2], in[3], in[4], in[5], std::nullopt, stream);
+        in[0], in[1], in[2], in[3], in[4], in[5], std::nullopt, std::nullopt, false, stream);
     return sum(pair[0], stream);
   };
   // Composed per-token recursion with the fallback's GQA repeat, on a given
@@ -4682,7 +4847,7 @@ TEST_CASE(
   const float scale = 1.0f / std::sqrt(float(D));
   auto got = flat_cpu(
       fast::scaled_dot_product_attention(
-          q, k, v, scale, "", {}, std::nullopt, false, cpu),
+          q, k, v, scale, -1, "", {}, std::nullopt, false, cpu),
       cpu);
   auto want = host_sdpa(q_data, k_data, v_data, B, H, KV, qL, kL, D, scale, false);
   require_close(got, want, 1e-5, "sdpa cpu stream");
@@ -5119,9 +5284,9 @@ TEST_CASE("SDPA handles negative-stride QKV across f32 f16 and bf16") {
                           const std::string& mask_mode, std::optional<array> mask_arr,
                           const std::string& label) {
       array got = fast::scaled_dot_product_attention(
-          qi, ki, vi, 0.25f, mask_mode, mask_arr, std::nullopt, false, gpu_s);
+          qi, ki, vi, 0.25f, -1, mask_mode, mask_arr, std::nullopt, false, gpu_s);
       array want = fast::scaled_dot_product_attention(
-          qi, ki, vi, 0.25f, mask_mode, mask_arr, std::nullopt, false, cpu_s);
+          qi, ki, vi, 0.25f, -1, mask_mode, mask_arr, std::nullopt, false, cpu_s);
       require_close(
           flat(astype(got, float32, gpu_s), gpu_s),
           widen(flat_cpu(astype(want, float32, cpu_s), cpu_s)),
@@ -5138,4 +5303,419 @@ TEST_CASE("SDPA handles negative-stride QKV across f32 f16 and bf16") {
     // Exercises reversed additive mask with reversed query.
     check_sdpa(q_rev_s, k, v, "", m_rev, "additive_mask_rev");
   }
+}
+
+TEST_CASE("Coalesced column reduction handles float sum min max single and multi chunk") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  // Exercise single-pass (R <= 512) and two-phase chunked (R > 512) across
+  // odd/non-multiple-of-32 column widths, 2-D axis=0 and 3-D axis=(0, 1),
+  // sliced non-zero lhs_offset, and float32/float16/bfloat16.
+  struct Case {
+    Shape shape;
+    std::vector<int> axes;
+  };
+  const std::vector<Case> cases = {
+      {{32, 1}, {0}},
+      {{65, 31}, {0}},
+      {{512, 33}, {0}},
+      {{513, 37}, {0}},
+      {{2050, 65}, {0}},
+      {{32, 33, 19}, {0, 1}},
+  };
+  const std::vector<Dtype> dtypes = {float32, float16, bfloat16};
+  for (Dtype dt : dtypes) {
+    for (const auto& tc : cases) {
+      size_t total = 1;
+      for (int d : tc.shape) {
+        total *= static_cast<size_t>(d);
+      }
+      std::vector<float> host(total);
+      for (size_t i = 0; i < total; ++i) {
+        host[i] = std::sin(static_cast<float>((i * 13u + 7u) % 251u) * 0.05f) *
+            0.25f;
+      }
+      array x = astype(array(host.data(), tc.shape, float32), dt, Device::cpu);
+      eval(x);
+
+      for (int op = 0; op < 3; ++op) {
+        array g = op == 0 ? sum(x, tc.axes, false, stream)
+            : op == 1     ? min(x, tc.axes, false, stream)
+                          : max(x, tc.axes, false, stream);
+        array c = op == 0 ? sum(x, tc.axes, false, Device::cpu)
+            : op == 1     ? min(x, tc.axes, false, Device::cpu)
+                          : max(x, tc.axes, false, Device::cpu);
+        array gf = astype(g, float32, Device::cpu);
+        array cf = astype(c, float32, Device::cpu);
+        eval({gf, cf});
+        REQUIRE(gf.shape() == cf.shape());
+        float tol = op == 0 ? (dt == float32 ? 2e-3f : 2e-1f) : 0.0f;
+        for (size_t i = 0; i < gf.size(); ++i) {
+          CHECK(std::abs(gf.data<float>()[i] - cf.data<float>()[i]) <= tol);
+        }
+      }
+
+      // Bounded values near +/-1.0 so long column products stay finite.
+      std::vector<float> prod_host(total);
+      for (size_t i = 0; i < total; ++i) {
+        float sign = ((i * 7u + 3u) % 5u == 0u) ? -1.0f : 1.0f;
+        float delta =
+            std::sin(static_cast<float>((i * 17u + 11u) % 251u) * 0.03f) *
+            0.002f;
+        prod_host[i] = sign * (1.0f + delta);
+      }
+      array xp = astype(array(prod_host.data(), tc.shape, float32), dt, Device::cpu);
+      eval(xp);
+      array gp = prod(xp, tc.axes, false, stream);
+      array cp = prod(xp, tc.axes, false, Device::cpu);
+      array gpf = astype(gp, float32, Device::cpu);
+      array cpf = astype(cp, float32, Device::cpu);
+      eval({gpf, cpf});
+      REQUIRE(gpf.shape() == cpf.shape());
+      float ptol = dt == float32 ? 2e-3f : (dt == float16 ? 1e-1f : 3e-1f);
+      for (size_t i = 0; i < gpf.size(); ++i) {
+        CHECK(std::abs(gpf.data<float>()[i] - cpf.data<float>()[i]) <= ptol);
+      }
+    }
+  }
+
+  // Prod edge cases: sliced non-zero lhs_offset, signed zero, 0 * inf = NaN,
+  // and NaN propagation across chunk boundaries.
+  {
+    const int prows = 1040;
+    const int pcols = 35;
+    std::vector<float> pedge(static_cast<size_t>(prows) * pcols, 1.0f);
+    for (int c = 0; c < pcols; ++c) {
+      if (c % 5 == 0) {
+        pedge[static_cast<size_t>(700) * pcols + c] =
+            std::numeric_limits<float>::quiet_NaN();
+      } else if (c % 5 == 1) {
+        pedge[static_cast<size_t>(10) * pcols + c] = 0.0f;
+        pedge[static_cast<size_t>(800) * pcols + c] =
+            std::numeric_limits<float>::infinity();
+      } else if (c % 5 == 2) {
+        pedge[static_cast<size_t>(100) * pcols + c] = -1.0f;
+        pedge[static_cast<size_t>(900) * pcols + c] = 0.0f;
+      } else if (c % 5 == 3) {
+        pedge[static_cast<size_t>(100) * pcols + c] = -1.0f;
+        pedge[static_cast<size_t>(900) * pcols + c] = -0.0f;
+      }
+    }
+    array pfull(pedge.data(), {prows, pcols}, float32);
+    array psliced = slice(pfull, {3, 0}, {prows, pcols}, stream);
+    array gprod = prod(psliced, std::vector<int>{0}, false, stream);
+    array cprod = prod(psliced, std::vector<int>{0}, false, Device::cpu);
+    eval({gprod, cprod});
+    for (int c = 0; c < pcols; ++c) {
+      float gv = gprod.data<float>()[c];
+      float cv = cprod.data<float>()[c];
+      if (c % 5 == 0 || c % 5 == 1) {
+        CHECK(std::isnan(gv));
+        CHECK(std::isnan(cv));
+      } else if (c % 5 == 2) {
+        CHECK(gv == 0.0f);
+        CHECK(std::signbit(gv));
+      } else if (c % 5 == 3) {
+        CHECK(gv == 0.0f);
+        CHECK(!std::signbit(gv));
+      } else {
+        CHECK(gv == cv);
+      }
+    }
+
+    // Alternating large/small powers of two (2^80, 2^-80) must stay finite
+    // (1.0) rather than overflowing/underflowing strided accumulators to NaN.
+    std::vector<float> alt(64 * 2);
+    const float big = std::ldexp(1.0f, 80);
+    const float small = std::ldexp(1.0f, -80);
+    for (int r = 0; r < 64; ++r) {
+      float v = (r % 2 == 0) ? big : small;
+      alt[static_cast<size_t>(r) * 2 + 0] = v;
+      alt[static_cast<size_t>(r) * 2 + 1] = v;
+    }
+    array alt_arr(alt.data(), {64, 2}, float32);
+    auto alt_tiled = flat(prod(alt_arr, std::vector<int>{0}, false, stream), stream);
+    CHECK_EQ(alt_tiled[0], 1.0f);
+    CHECK_EQ(alt_tiled[1], 1.0f);
+    setenv("MLX_OMARCHY_COL_REDUCE", "0", 1);
+    auto alt_fallback = flat(prod(alt_arr, std::vector<int>{0}, false, stream), stream);
+    unsetenv("MLX_OMARCHY_COL_REDUCE");
+    CHECK_EQ(alt_fallback[0], 1.0f);
+    CHECK_EQ(alt_fallback[1], 1.0f);
+  }
+
+  // Sliced non-zero lhs_offset + signed-zero tie-order & NaN propagation.
+  const int rows = 1040;
+  const int cols = 35;
+  std::vector<float> edge(static_cast<size_t>(rows) * cols, 0.0f);
+  for (int r = 0; r < rows; ++r) {
+    for (int c = 0; c < cols; ++c) {
+      edge[static_cast<size_t>(r) * cols + c] = (c % 2 == 1) ? -0.0f : +0.0f;
+    }
+  }
+  for (int c = 0; c < cols; ++c) {
+    // Opposite-signed zero in an earlier chunk; the final row's sign must win.
+    edge[static_cast<size_t>(600) * cols + c] = (c % 2 == 1) ? +0.0f : -0.0f;
+    if (c % 5 == 0) {
+      edge[static_cast<size_t>(700) * cols + c] =
+          std::numeric_limits<float>::quiet_NaN();
+    }
+  }
+  array full(edge.data(), {rows, cols}, float32);
+  array sliced = slice(full, {3, 0}, {rows, cols}, stream);
+  array gmax = max(sliced, std::vector<int>{0}, false, stream);
+  array gmin = min(sliced, std::vector<int>{0}, false, stream);
+  array cmax = max(sliced, std::vector<int>{0}, false, Device::cpu);
+  array cmin = min(sliced, std::vector<int>{0}, false, Device::cpu);
+  eval({gmax, gmin, cmax, cmin});
+  for (int c = 0; c < cols; ++c) {
+    float gmv = gmax.data<float>()[c];
+    float cmv = cmax.data<float>()[c];
+    float gnv = gmin.data<float>()[c];
+    float cnv = cmin.data<float>()[c];
+    if (c % 5 == 0) {
+      CHECK(std::isnan(gmv));
+      CHECK(std::isnan(gnv));
+    } else {
+      // Exact sign-bit match with reduce_general.comp (last tie wins).
+      bool expected_neg = (c % 2 == 1);
+      CHECK(gmv == cmv);
+      CHECK(gnv == cnv);
+      CHECK(std::signbit(gmv) == expected_neg);
+      CHECK(std::signbit(gnv) == expected_neg);
+    }
+  }
+}
+
+TEST_CASE("Parallel suffix reduction handles bool, int32, uint32, and float any/all") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  // 1. bool_ any/all/sum across single-pass (257, 1029) and multi-chunk (20003)
+  // including non-word-aligned slice offsets (1, 2, 3) and multiple rows.
+  for (int row_len : {257, 1029, 20003}) {
+    const int rows = 5;
+    std::vector<bool> data(static_cast<size_t>(rows) * row_len + 7, false);
+    for (int off : {0, 1, 3}) {
+      std::fill(data.begin(), data.end(), false);
+      data[off + 1 * row_len + (row_len - 2)] = true;
+      for (int j = 0; j < row_len; ++j) {
+        data[off + 2 * row_len + j] = true;
+        data[off + 3 * row_len + j] = (j != row_len / 2);
+        data[off + 4 * row_len + j] = ((j * 7 + 3) % 11 == 0);
+      }
+      std::vector<uint8_t> raw(data.size());
+      for (size_t i = 0; i < data.size(); ++i) {
+        raw[i] = data[i] ? 1 : 0;
+      }
+      array full(reinterpret_cast<const bool*>(raw.data()),
+                 {static_cast<int>(raw.size())}, bool_);
+      array view = reshape(
+          slice(full, {off}, {off + rows * row_len}, stream),
+          {rows, row_len},
+          stream);
+      array g_any = any(view, std::vector<int>{1}, false, stream);
+      array c_any = any(view, std::vector<int>{1}, false, Device::cpu);
+      array g_all = all(view, std::vector<int>{1}, false, stream);
+      array c_all = all(view, std::vector<int>{1}, false, Device::cpu);
+      array g_sum = sum(view, std::vector<int>{1}, false, stream);
+      array c_sum = sum(view, std::vector<int>{1}, false, Device::cpu);
+      eval({g_any, c_any, g_all, c_all, g_sum, c_sum});
+      for (int r = 0; r < rows; ++r) {
+        CHECK(g_any.data<bool>()[r] == c_any.data<bool>()[r]);
+        CHECK(g_all.data<bool>()[r] == c_all.data<bool>()[r]);
+        CHECK(g_sum.data<int32_t>()[r] == c_sum.data<int32_t>()[r]);
+      }
+    }
+  }
+
+  // 2. int32 & uint32 sum/min/max/any/all across single-pass and multi-chunk.
+  for (int row_len : {260, 20005}) {
+    const int rows = 3;
+    std::vector<int32_t> i32(static_cast<size_t>(rows) * row_len);
+    std::vector<uint32_t> u32(static_cast<size_t>(rows) * row_len);
+    for (int r = 0; r < rows; ++r) {
+      for (int j = 0; j < row_len; ++j) {
+        size_t idx = static_cast<size_t>(r) * row_len + j;
+        i32[idx] = r == 0 ? 0 : ((j * 17 + r * 31) % 2001) - 1000;
+        u32[idx] = r == 0 ? 0u : static_cast<uint32_t>((j * 13 + r * 29) % 5000 + 1);
+      }
+    }
+    i32[row_len + 17] = std::numeric_limits<int32_t>::min();
+    i32[2 * row_len + row_len - 3] = std::numeric_limits<int32_t>::max();
+    u32[2 * row_len + 11] = std::numeric_limits<uint32_t>::max();
+    array ai(i32.data(), {rows, row_len}, int32);
+    array au(u32.data(), {rows, row_len}, uint32);
+
+    array gi_sum = sum(ai, std::vector<int>{1}, false, stream);
+    array ci_sum = sum(ai, std::vector<int>{1}, false, Device::cpu);
+    array gi_min = min(ai, std::vector<int>{1}, false, stream);
+    array ci_min = min(ai, std::vector<int>{1}, false, Device::cpu);
+    array gi_max = max(ai, std::vector<int>{1}, false, stream);
+    array ci_max = max(ai, std::vector<int>{1}, false, Device::cpu);
+    array gi_any = any(ai, std::vector<int>{1}, false, stream);
+    array ci_any = any(ai, std::vector<int>{1}, false, Device::cpu);
+    array gi_all = all(ai, std::vector<int>{1}, false, stream);
+    array ci_all = all(ai, std::vector<int>{1}, false, Device::cpu);
+
+    array gu_sum = sum(au, std::vector<int>{1}, false, stream);
+    array cu_sum = sum(au, std::vector<int>{1}, false, Device::cpu);
+    array gu_min = min(au, std::vector<int>{1}, false, stream);
+    array cu_min = min(au, std::vector<int>{1}, false, Device::cpu);
+    array gu_max = max(au, std::vector<int>{1}, false, stream);
+    array cu_max = max(au, std::vector<int>{1}, false, Device::cpu);
+    array gu_any = any(au, std::vector<int>{1}, false, stream);
+    array cu_any = any(au, std::vector<int>{1}, false, Device::cpu);
+    array gu_all = all(au, std::vector<int>{1}, false, stream);
+    array cu_all = all(au, std::vector<int>{1}, false, Device::cpu);
+
+    eval({gi_sum, ci_sum, gi_min, ci_min, gi_max, ci_max, gi_any, ci_any,
+          gi_all, ci_all, gu_sum, cu_sum, gu_min, cu_min, gu_max, cu_max,
+          gu_any, cu_any, gu_all, cu_all});
+    for (int r = 0; r < rows; ++r) {
+      CHECK(gi_sum.data<int32_t>()[r] == ci_sum.data<int32_t>()[r]);
+      CHECK(gi_min.data<int32_t>()[r] == ci_min.data<int32_t>()[r]);
+      CHECK(gi_max.data<int32_t>()[r] == ci_max.data<int32_t>()[r]);
+      CHECK(gi_any.data<bool>()[r] == ci_any.data<bool>()[r]);
+      CHECK(gi_all.data<bool>()[r] == ci_all.data<bool>()[r]);
+      CHECK(gu_sum.data<uint32_t>()[r] == cu_sum.data<uint32_t>()[r]);
+      CHECK(gu_min.data<uint32_t>()[r] == cu_min.data<uint32_t>()[r]);
+      CHECK(gu_max.data<uint32_t>()[r] == cu_max.data<uint32_t>()[r]);
+      CHECK(gu_any.data<bool>()[r] == cu_any.data<bool>()[r]);
+      CHECK(gu_all.data<bool>()[r] == cu_all.data<bool>()[r]);
+    }
+  }
+
+  // 3. float32 / float16 / bfloat16 any/all including -0.0 and NaN -> true.
+  const int flen = 18000;
+  std::vector<float> fdata(static_cast<size_t>(4) * flen, 0.0f);
+  for (int j = 0; j < flen; ++j) {
+    fdata[j] = (j % 2 == 0) ? 0.0f : -0.0f;           // row 0: all zero -> any=F, all=F
+    fdata[flen + j] = 0.0f;                            // row 1: single NaN -> any=T, all=F
+    fdata[2 * flen + j] = 1.0f;                        // row 2: all non-zero -> any=T, all=T
+    fdata[3 * flen + j] = (j == 17000) ? -0.0f : 2.0f; // row 3: one -0.0 -> any=T, all=F
+  }
+  fdata[flen + 16500] = std::numeric_limits<float>::quiet_NaN();
+  for (Dtype dt : {float32, float16, bfloat16}) {
+    array af = astype(array(fdata.data(), {4, flen}, float32), dt, Device::cpu);
+    eval(af);
+    array g_any = any(af, std::vector<int>{1}, false, stream);
+    array c_any = any(af, std::vector<int>{1}, false, Device::cpu);
+    array g_all = all(af, std::vector<int>{1}, false, stream);
+    array c_all = all(af, std::vector<int>{1}, false, Device::cpu);
+    eval({g_any, c_any, g_all, c_all});
+    for (int r = 0; r < 4; ++r) {
+      CHECK(g_any.data<bool>()[r] == c_any.data<bool>()[r]);
+      CHECK(g_all.data<bool>()[r] == c_all.data<bool>()[r]);
+    }
+  }
+}
+
+TEST_CASE("RMSNormVJP and LayerNormVJP tiled dw/db reduction matches host math across chunks and dtypes") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const float eps = 1e-5f;
+
+  // Covers single-chunk (R=64), multi-chunk (R=1025), 3-D shapes, odd widths,
+  // C=1, and float32/float16/bfloat16 across both RMSNormVJP and LayerNormVJP.
+  const std::vector<Shape> shapes = {
+      {64, 1},
+      {64, 37},
+      {1025, 65},
+      {16, 40, 257},
+  };
+  for (Dtype dt : {float32, float16, bfloat16}) {
+    for (const Shape& shape : shapes) {
+      size_t total = 1;
+      for (int d : shape) {
+        total *= static_cast<size_t>(d);
+      }
+      size_t cols = static_cast<size_t>(shape.back());
+      size_t rows = total / cols;
+      auto x_src = pattern(total, 101);
+      auto w_src = pattern(cols, 103);
+      auto b_src = pattern(cols, 107);
+      auto c_src = pattern(total, 109);
+
+      array x = astype(array(x_src.begin(), shape, float32), dt, stream);
+      array w = astype(
+          array(w_src.begin(), Shape{static_cast<int>(cols)}, float32),
+          dt,
+          stream);
+      array b = astype(
+          array(b_src.begin(), Shape{static_cast<int>(cols)}, float32),
+          dt,
+          stream);
+      array cot = astype(array(c_src.begin(), shape, float32), dt, stream);
+      eval({x, w, b, cot});
+
+      // Use rounded inputs in f64 host math so f16/bf16 rounding doesn't skew
+      // the reference.
+      auto x_host = widen(flat(x, stream));
+      auto c_host = widen(flat(cot, stream));
+      double tol = dt == float32 ? 2e-2 : (dt == float16 ? 5e-1 : 3.0);
+
+      auto rms_fun = [&](const std::vector<array>& inputs) {
+        return std::vector<array>{
+            fast::rms_norm(inputs[0], inputs[1], eps, stream)};
+      };
+      auto [rms_out, rms_grads] = vjp(rms_fun, std::vector<array>{x, w}, {cot});
+      auto got_rms_dw = flat(rms_grads[1], stream);
+      auto want_rms_dw = host_norm_vjp_dw(x_host, c_host, rows, cols, eps, false);
+      require_close(got_rms_dw, want_rms_dw, tol, "tiled rms vjp dw");
+
+      auto ln_fun = [&](const std::vector<array>& inputs) {
+        return std::vector<array>{
+            fast::layer_norm(inputs[0], inputs[1], inputs[2], eps, stream)};
+      };
+      auto [ln_out, ln_grads] = vjp(ln_fun, std::vector<array>{x, w, b}, {cot});
+      auto got_ln_dw = flat(ln_grads[1], stream);
+      auto got_ln_db = flat(ln_grads[2], stream);
+      auto want_ln_dw = host_norm_vjp_dw(x_host, c_host, rows, cols, eps, true);
+      std::vector<double> want_ln_db(cols, 0.0);
+      for (size_t r = 0; r < rows; ++r) {
+        for (size_t c = 0; c < cols; ++c) {
+          want_ln_db[c] += c_host[r * cols + c];
+        }
+      }
+      require_close(got_ln_dw, want_ln_dw, tol, "tiled layer vjp dw");
+      require_close(got_ln_db, want_ln_db, tol, "tiled layer vjp db");
+    }
+  }
+}
+
+TEST_CASE("scaled_dot_product_attention tiles queries past the score binding range") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // 16 heads, 256-dim is the qwen4 shape whose full score matrix
+  // (B*H*qL*kL*4) passes a device's storage-buffer binding range near
+  // 16K tokens and used to throw. Forcing the chunk cap to 64 KiB makes
+  // the same tiling engage at a small shape, so the test checks the
+  // tiled route against the host reference without a 16K allocation.
+  setenv("MLX_OMARCHY_SDPA_CHUNK_MAX_BYTES", "65536", 1);
+  const int B = 1, H = 4, KV = 2, qL = 192, kL = 192, D = 32;
+  const float scale = 1.0f / std::sqrt(float(D));
+  auto q_data = pattern(B * H * qL * D, 307);
+  auto k_data = pattern(B * KV * kL * D, 311);
+  auto v_data = pattern(B * KV * kL * D, 313);
+  array q(q_data.begin(), Shape{B, H, qL, D}, float32);
+  array k(k_data.begin(), Shape{B, KV, kL, D}, float32);
+  array v(v_data.begin(), Shape{B, KV, kL, D}, float32);
+  auto out = fast::scaled_dot_product_attention(
+      q, k, v, scale, -1, "causal", std::nullopt, std::nullopt, false, stream);
+  require_close(
+      flat(out, stream),
+      host_sdpa(q_data, k_data, v_data, B, H, KV, qL, kL, D, scale, true),
+      1e-4,
+      "sdpa query tiling past the score binding range");
+  unsetenv("MLX_OMARCHY_SDPA_CHUNK_MAX_BYTES");
 }

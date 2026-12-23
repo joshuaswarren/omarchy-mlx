@@ -253,5 +253,207 @@ class FastTdtDecodeEqualityTest(unittest.TestCase):
         self.assertFalse(self.tdt.supports(NotTDT()))
 
 
+@unittest.skipUnless(HAS_MLX and HAS_MLX_AUDIO, "mlx and mlx_audio required")
+class SparseTdtDecodeEqualityTest(FastTdtDecodeEqualityTest):
+    """sparse_tdt_decode(model, mel) must equal ParakeetTDT.decode(mel)[0].
+
+    Same fixtures and walk assertions as the fast-path suite; the sparse
+    variant runs embed+RNN once per emitted token and every visited frame
+    gets one stacked argmax read.
+    """
+
+    def _check_equal(self, model, mel, windows=(32,)):
+        reference = model.decode(mel)[0]
+        ref_walk = [t[0] for t in self._reference_tokens(model, mel)]
+        ref_tokens = [
+            (t.id, round(t.start, 6), round(t.duration, 6))
+            for s in reference.sentences
+            for t in s.tokens
+        ]
+        sparse = self.tdt.sparse_tdt_decode(model, mel)
+        sparse_tokens = [
+            (t.id, round(t.start, 6), round(t.duration, 6))
+            for s in sparse.sentences
+            for t in s.tokens
+        ]
+        self.assertEqual([t[0] for t in sparse_tokens], ref_walk)
+        self.assertEqual(sparse_tokens, ref_tokens)
+        self.assertEqual(sparse.text, reference.text)
+
+
+@unittest.skipUnless(HAS_MLX and HAS_MLX_AUDIO, "mlx and mlx_audio required")
+class FusedTdtDecodeEqualityTest(FastTdtDecodeEqualityTest):
+    """fused_tdt_decode(model, mel, window) must equal ParakeetTDT.decode.
+
+    Same fixtures and walk assertions as the fast-path suite; the fused
+    variant runs embed+RNN+joint+argmaxes in one compiled call per
+    emission, so every visited frame and emitted token must still match
+    the reference exactly at every window size.
+    """
+
+    def _check_equal(self, model, mel, windows=(8,)):
+        reference = model.decode(mel)[0]
+        ref_walk = [t[0] for t in self._reference_tokens(model, mel)]
+        ref_tokens = [
+            (t.id, round(t.start, 6), round(t.duration, 6))
+            for s in reference.sentences
+            for t in s.tokens
+        ]
+        for window in windows:
+            fused = self.tdt.fused_tdt_decode(model, mel, window)
+            fused_tokens = [
+                (t.id, round(t.start, 6), round(t.duration, 6))
+                for s in fused.sentences
+                for t in s.tokens
+            ]
+            self.assertEqual([t[0] for t in fused_tokens], ref_walk)
+            self.assertEqual(fused_tokens, ref_tokens)
+            self.assertEqual(fused.text, reference.text)
+
+    def test_blank_exhausted_windows_commit_the_live_state(self):
+        """Regression for the joint_only state clobber (w7W review).
+
+        A window that exhausts on blanks leaves ``decoder_output`` cached;
+        the next window takes the ``joint_only`` branch, which must commit
+        the out-state of the step that produced that output. Scripting the
+        joint so every third frame is blank and every emitted token's score
+        is a high-frequency function of ``decoder_output`` makes any stale
+        state visible as a wrong token (the fixture decoder's outputs differ
+        by ~1e-4 across states, too small for a linear argmax to reveal)."""
+        import mlx.core as mx
+
+        model = self._model()
+        mel = self._mel(seconds=2, seed=30)
+        blank_id = model.blank_id
+        n_dur = len(model.durations)
+        H = 8
+        mx.random.seed(4)
+        w_pred = mx.random.uniform(
+            low=-1.0, high=1.0, shape=(32, H - 1), dtype=mx.float32
+        )
+        w_tok = mx.random.uniform(
+            low=-1.0, high=1.0, shape=(H - 1, blank_id), dtype=mx.float32
+        )
+        dur_cols = mx.array(
+            [-1.0, 50.0] + [-1.0] * (n_dur - 2), dtype=mx.float32
+        )
+        # The fixture encoder yields near-identical rows, so absolute
+        # position cannot be recovered by correlation. Stub it instead:
+        # channel 0 carries the row's own frame index.
+        frames = 24
+        f_idx = mx.arange(frames, dtype=mx.float32)
+        features = mx.concatenate(
+            [f_idx[None, :, None],
+             mx.zeros((1, frames, 31))], axis=-1
+        )
+        model.encoder = lambda mel: (
+            features, mx.array([frames], dtype=mx.int32))
+
+        class ScriptedJoint:
+            def enc(self, f):
+                idx = f[0, :, 0]
+                return mx.concatenate(
+                    [idx[:, None], mx.zeros((idx.shape[0], H - 1))], axis=-1
+                )[None]
+
+            def pred(self, d):
+                flat = d.reshape(d.shape[0], d.shape[1], -1)
+                pad = mx.zeros((flat.shape[0], flat.shape[1], 1))
+                return mx.concatenate([pad, flat @ w_pred], axis=-1)
+
+            @staticmethod
+            def _finish(x):
+                idx = x[0, :, 0, 0]
+                drive = x[0, :, 0, 1:]
+                tok = mx.sin(drive @ w_tok * 100.0)
+                is_blank = (idx % 3.0) == 1.0
+                blank_col = mx.where(is_blank, 60.0, -60.0)[:, None]
+                durs = mx.broadcast_to(dur_cols, (idx.shape[0], n_dur))
+                return mx.concatenate([tok, blank_col, durs], axis=-1)[
+                    None, :, None, :
+                ]
+
+            @property
+            def joint_net(self):
+                return [lambda x: x, ScriptedJoint._finish]
+
+            def __call__(self, f, pred):
+                x = mx.expand_dims(self.enc(f), 2) + mx.expand_dims(
+                    self.pred(pred), 1
+                )
+                for layer in self.joint_net:
+                    x = layer(x)
+                return x
+
+        model.joint = ScriptedJoint()
+        self._check_equal(model, mel, windows=(1, 2, 8, 32))
+
+
+class WindowedSparseTdtDecodeEqualityTest(SparseTdtDecodeEqualityTest):
+    """sparse_tdt_decode(model, mel, window=W) must equal the reference too.
+
+    Same fixtures and assertions as the sparse suite; the windowed walk
+    batches the joint over W candidate frames against the cached decoder
+    output and recomputes from the first emission, so visited frames,
+    tokens and timestamps still match the reference exactly.
+    """
+
+    def _check_equal(self, model, mel, windows=(4, 32)):
+        reference = model.decode(mel)[0]
+        ref_walk = [t[0] for t in self._reference_tokens(model, mel)]
+        ref_tokens = [
+            (t.id, round(t.start, 6), round(t.duration, 6))
+            for s in reference.sentences
+            for t in s.tokens
+        ]
+        for w in windows:
+            got = self.tdt.sparse_tdt_decode(model, mel, w)
+            got_tokens = [
+                (t.id, round(t.start, 6), round(t.duration, 6))
+                for s in got.sentences
+                for t in s.tokens
+            ]
+            self.assertEqual([t[0] for t in got_tokens], ref_walk)
+            self.assertEqual(got_tokens, ref_tokens)
+            self.assertEqual(got.text, reference.text)
+
+    def test_equals_reference_loop_blank_dur0_stalls(self):
+        """Forced blank+duration-0 events mid-window: after a blank whose
+        duration is 0 the time does not advance, and the reference
+        re-consults the same frame's joint slice until the max_symbols cap
+        advances it. The windowed walk must re-consult that frame too
+        (absolute indexing), or every later decision is taken from the
+        wrong frame's logits. Every 5th frame is biased blank + duration-0
+        between normal emission frames, so stalls land inside windows."""
+
+        import mlx.core as mx
+
+        model = self._model(max_symbols=2)
+        mel = self._mel(seconds=2, seed=30)
+        features, lengths = model.encoder(mel)
+        mx.eval(features, lengths)
+        features = features[0:1]
+        blank_id = model.blank_id
+        orig_joint = model.joint
+
+        def stalled_joint(f, pred):
+            logits = orig_joint(f, pred)
+            # The slice carries no absolute position; rows of the encoded
+            # features are distinct, so the inner product against the
+            # slice's first frame peaks at the matching frame.
+            dots = (features[0] * f[0, 0]).sum(axis=-1)
+            start = int(mx.argmax(dots))
+            n = logits.shape[1]
+            absolute = mx.arange(start, start + n)
+            stall = ((absolute % 5) == 3).astype(logits.dtype)
+            add = (mx.eye(logits.shape[-1])[blank_id]
+                   + mx.eye(logits.shape[-1])[blank_id + 1]) * 60.0
+            return logits + (stall * 60.0).reshape(1, n, 1, 1) * add.reshape(
+                1, 1, -1)
+
+        model.joint = stalled_joint
+        self._check_equal(model, mel, windows=(1, 4, 8, 32))
+
+
 if __name__ == "__main__":
     unittest.main()

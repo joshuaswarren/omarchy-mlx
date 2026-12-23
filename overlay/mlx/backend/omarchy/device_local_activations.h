@@ -21,10 +21,29 @@ namespace mlx::core::omarchy {
 // stalls behind the next token's queued compute work on a shared VkQueue.
 inline constexpr size_t kMinDeviceLocalActivationBytes = 16;
 
+// Headroom the residency gate leaves for the activation working set
+// itself: weights that land within a gigabyte of the device-local heap
+// still thrash once decode buffers and KV land on top (Inkling-2-Mini-
+// 4bit's ~17 GB weights sit under the 16 GiB heap on paper, yet the
+// device-local route decodes at 0.77 tok/s vs 1.29 host-routed).
+inline constexpr size_t kDeviceLocalActivationReserveBytes = 1ull << 30;
+
 inline bool should_use_device_local_activation(
     bool opt_in_enabled,
-    size_t requested_size) {
-  return opt_in_enabled && requested_size > kMinDeviceLocalActivationBytes;
+    size_t requested_size,
+    size_t weight_bytes = 0,
+    size_t device_local_heap_bytes = SIZE_MAX) {
+  // Residency gate: when resident inference weights already crowd the
+  // card's device-local heap, every VRAM byte an activation claims is a
+  // weight byte that must stream over the bus each token. Inkling-2-Mini-
+  // 4bit (17 GB weights on a 16 GB RTX 5060 Ti) decodes at 1.29 tok/s with
+  // activations host-routed vs 0.77 tok/s device-local (w7X, 2026-12-14).
+  // The caller passes weight_bytes only on the default route - an explicit
+  // MLX_OMARCHY_VRAM_ACTIVATIONS=1 stays a force-on - so a working set
+  // that fits VRAM keeps device-local activations byte-for-byte.
+  return opt_in_enabled && requested_size > kMinDeviceLocalActivationBytes &&
+      weight_bytes + kDeviceLocalActivationReserveBytes <=
+          device_local_heap_bytes;
 }
 
 // Whether the device-local activation route applies for a device type and
@@ -168,6 +187,7 @@ inline bool select_qmm_wide_2x16(
       device_name.find("G13C") != std::string_view::npos ||
       device_name.find("G13D") != std::string_view::npos ||
       device_name.find("G14C") != std::string_view::npos ||
+      device_name.find("G15S") != std::string_view::npos ||
       device_name.find("G16S") != std::string_view::npos ||
       device_name.find("G18G") != std::string_view::npos) {
     return false;
@@ -195,34 +215,47 @@ inline bool supports_qmm_2x8w2(const QmmWideCaps& caps) {
       caps.max_workgroup_size_x >= 256u;
 }
 
-// G13G (13-inch M1), G13C (16-inch M1 Max), and G14C (14-inch M2 Max) default
+// G13G (13-inch M1), G13C (16-inch M1 Max), G14C (14-inch M2 Max), and
+// G15S (14-inch M3 Pro) default
 // Qmm decode geometry: 2x8w2 (2 rows/slot x 8 slots = 256 threads/WG,
 // 16 cols/WG, hoisted uvec2 loads across Word, Multi, 1-pass interleaved
 // SwiGLU, ResNorm, and OutgateResNorm).
-// G17C (Apple M5 Max) joins as the SUP-lever3 calibration hypothesis: the M5
-// decode census class (GDN hybrid, ~447 dispatches/token on the 13-inch)
-// runs the wide 2x16 route today, and the 2x8w2-vs-wide ABBA in PR
-// (SUP-lever3's plan) either moves the M5 onto the same geometry that
-// reaches parity on the older chips or restores the wide route with the
-// measured numbers.
+// G15S joined on a measured Qwen3.8-2B-4bit decode A/B: 2x8w2 median
+// 104.55 vs 2x16 median 100.75 gen tok/s (+3.8%) over a 4-pair ABBA at
+// pf128/gen128, all eight legs token-sha identical
+// (receipts/2026-12-12-w9d-g15s-decode-census.md).
+// G17C (Apple M5 Max) is NOT here: the part joined as the SUP-lever3
+// calibration hypothesis, and the 2026-12-11 same-wheel A/Bs falsified
+// it per-kernel. On Inkling-2-Mini-4bit decode the plain 2x4 WORD kernel
+// carries the win over 2x8w2 (env-probe decomposition: 2x4a 86.2 / 2x4am
+// 86.2 vs 2x4aw 84.8 / 2x8w2 85.6 tok/s). On dense
+// Qwen3-4B-Instruct-2507-4bit the R2S8W2 MULTI kernel and the 2x8w2
+// fused SwiGLU/ResNorm/OutgateResNorm aux kernels carry 2x8w2's lead
+// (2x4am 160.8 ~ 2x8w2 160.6 vs 2x4a/2x4aw ~157 and pure-2x4 154.7
+// tok/s). G17C therefore ships "2x4am": plain 2x4 word + R2S8W2 multi +
+// the retained 2x8w2 aux kernels — +0.5% Inkling and dense parity
+// alternative on both model families, with no R2S16 carve-out (tuned
+// against 2x8w2; regressed under the 2x4 base). Bit-exact ids on every
+// leg (receipts/2026-12-11-g17c-qmm-geom-2x4).
 inline bool select_qmm_apple_2x8w2(std::string_view device_name) {
   return device_name.find("G13G") != std::string_view::npos ||
       device_name.find("G13C") != std::string_view::npos ||
       device_name.find("G13D") != std::string_view::npos ||
       device_name.find("G14C") != std::string_view::npos ||
+      device_name.find("G15S") != std::string_view::npos ||
       device_name.find("G16S") != std::string_view::npos ||
-      device_name.find("G18G") != std::string_view::npos ||
-      device_name.find("G17C") != std::string_view::npos;
+      device_name.find("G18G") != std::string_view::npos;
 }
 
 // Default 2x8w2 selection when MLX_OMARCHY_QMM_GEOM is unset. The capability
 // probe gates every part; the Apple list stays as the measured exception
 // table for integrated parts (any other integrated part waits for its own
 // A/B). Discrete GPUs qualify by capability: VRAM activations plus the
-// 256-thread 32-wide-subgroup probe. BMG joins the discrete route: on the
-// Arc Pro B60 (BMG G21, ANV/xe) 2x8w2 measured faster than the 2x16w2
-// carve-out it used to hold, bit-identical
-// (receipts/2026-12-07-b60-qmm-geom-2x8w2).
+// 256-thread 32-wide-subgroup probe. BMG joins the discrete route; the
+// B60 default itself is settled in select_default_qmm_geometry_name,
+// which now prefers the 2x16w2 carve-out on re-measurement
+// (receipts/2026-12-15-b60-qmm-geom-2x16w2, superseding the
+// 2026-12-07 2x8w2 receipt).
 inline bool select_qmm_2x8w2(
     std::string_view device_name,
     VkPhysicalDeviceType physical_type,
@@ -238,6 +271,7 @@ inline bool select_qmm_2x8w2(
       vram_activations_enabled;
 }
 
+
 // Default decode QMM geometry name when MLX_OMARCHY_QMM_GEOM is unset.
 // Every default-eligible geometry keeps the strided per-lane summation order
 // so outputs are bit-identical to 2x4. 2x16kcont and 2x16kcs16 change
@@ -248,16 +282,27 @@ inline const char* select_default_qmm_geometry_name(
     VkPhysicalDeviceType physical_type,
     const QmmWideCaps& caps,
     bool vram_activations_enabled) {
+  if (device_name.find("G17C") != std::string_view::npos) {
+    // M5 Max: 2x4 word + 2x8w2 multi + 2x8w2 fused aux (comment above).
+    return "2x4am";
+  }
+  if (device_name.find("BMG") != std::string_view::npos &&
+      select_qmm_wide_2x16(
+          device_name, physical_type, caps, vram_activations_enabled)) {
+    // BMG G21 (Arc Pro B60, ANV/xe) re-measured 2026-12-15: 2x16w2 beats
+    // the 2x8w2 default on both a dense (Qwen3-4B-4bit +1.85%) and a
+    // hybrid GDN (Qwen3.8-9B-mlx-4Bit +0.73%) decode, bit-identical
+    // tokens, matched ABBA - the 2026-12-07 2x8w2 win was measured
+    // before the R2S16/Fast kernel updates and no longer holds
+    // (receipts/2026-12-15-b60-qmm-geom-2x16w2).
+    return "2x16w2";
+  }
   if (select_qmm_2x8w2(
           device_name, physical_type, caps, vram_activations_enabled)) {
     return "2x8w2";
   }
   if (select_qmm_wide_2x16(
           device_name, physical_type, caps, vram_activations_enabled)) {
-    if (device_name.find("BMG") != std::string_view::npos) {
-      // Fallback for BMG parts that fail the 2x8w2 probe.
-      return "2x16w2";
-    }
     return "2x16";
   }
   return "2x4";
@@ -270,8 +315,12 @@ inline const char* select_default_qmm_geometry_name(
 // until their own A/B — G18G (Apple M6) takes the route pending its staged
 // 5-pair ABBA (DEC-14): the part has no preamble path, so every dispatch
 // DMAs uniform data at launch on top of the barrier, and the M6 decode runs
-// hundreds of dispatches per token. Other Apple chips stay on the full
-// barrier until their own A/B. setting: MLX_OMARCHY_COMPUTE_BARRIER 0/1, or
+// hundreds of dispatches per token. G14C (14-inch M2 Max, Borealis) verified
+// DEC-18 on a 10-pair interleaved ABBA of the same Qwen3.8-2B-4Bit decode:
+// +0.44% mean / +0.33% median tok/s, 8/10 pairs positive, identical greedy
+// ids — the narrower barrier is a small real win there, nothing like the
+// G18G preamble interaction. Other Apple chips stay on the full barrier
+// until their own A/B. setting: MLX_OMARCHY_COMPUTE_BARRIER 0/1, or
 // -1 unset.
 inline bool select_compute_barrier(
     std::string_view device_name,
@@ -281,6 +330,7 @@ inline bool select_compute_barrier(
     return setting == 1;
   }
   return physical_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+      device_name.find("G14C") != std::string_view::npos ||
       device_name.find("G18G") != std::string_view::npos;
 }
 
@@ -499,6 +549,25 @@ inline DeviceTeardownPlan plan_device_teardown(
       device_idle,
       device_idle,
   };
+}
+
+// Bytes to release from the reuse cache under ceiling pressure, bounded
+// by a floor: at most `over` and never below `floor`. On a discrete card
+// where resident weights keep the working set above the ceiling
+// permanently, an unbounded release flushes the whole cache on every
+// activation temporary - the driver then frees and re-allocs the same
+// size classes per decode (the RTX 5060 Ti flush storm). The floor keeps
+// reusable blocks alive; the OOM retry remains the hard fallback that
+// clears everything when the driver actually refuses.
+inline size_t cache_release_target(
+    size_t over,
+    size_t cache_bytes,
+    size_t floor) {
+  if (cache_bytes <= floor) {
+    return 0;
+  }
+  const size_t releasable = cache_bytes - floor;
+  return over < releasable ? over : releasable;
 }
 
 } // namespace mlx::core::omarchy

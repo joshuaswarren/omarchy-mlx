@@ -1,0 +1,7 @@
+single 4194304 (33554432B) -> -2
+single 2097152 (16777216B) -> -2
+single 1048576 (8388608B) -> -2
+single 524288 (4194304B) -> 0
+max_single_queries=524288
+pool64k[0] -> -2
+concurrent_64k_pools=0 total_bytes=0

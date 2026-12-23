@@ -511,4 +511,114 @@ TEST_CASE("row reduce: rows over 16384 take the two-phase chunk route, shorter r
       }
     }
   }
+
+  // Extreme row reduce (max/min): rows over 16384 take two-phase chunk route
+  // and match serial bit for bit across aligned and unaligned slices.
+  {
+    unsetenv("MLX_OMARCHY_EXTREME_ROW_REDUCE");
+    auto extreme_kernel_for = [](Dtype dtype) {
+      return static_cast<int64_t>(
+          dtype == float32 ? omarchy::ComputeKernel::ReduceRowExtremeF32
+              : dtype == float16 ? omarchy::ComputeKernel::ReduceRowExtremeF16
+                                 : omarchy::ComputeKernel::ReduceRowExtremeBF16);
+    };
+    struct ExtremeShape {
+      int rows;
+      int width;
+      bool chunked;
+    };
+    const ExtremeShape extreme_shapes[] = {
+        {1, 16384, false}, {3, 16384, false}, {1, 16385, true},
+        {3, 16385, true},  {1, 151936, true}, {2, 70001, true},
+    };
+    const float kNaN = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+
+    for (Dtype dtype : dtypes) {
+      for (const auto& s : extreme_shapes) {
+        CAPTURE(static_cast<int>(dtype.val()));
+        CAPTURE(s.rows);
+        CAPTURE(s.width);
+        // Include a 3-element leading pad sliced off to test unaligned 128-bit
+        // vector load peeling on both single-phase and chunked paths.
+        const int pad = 3;
+        std::vector<float> data = make_values(
+            static_cast<size_t>(s.rows) * s.width + pad, 2026u + s.width);
+        // Cross-chunk adversarial ties: +0 in chunk 0, -0 in last chunk.
+        for (int r = 0; r < s.rows; ++r) {
+          float* row = data.data() + pad + static_cast<size_t>(r) * s.width;
+          for (int c = 0; c < s.width; ++c) {
+            row[c] = -1.0f - static_cast<float>(c % 7) * 0.125f;
+          }
+          row[13] = 0.0f;
+          row[s.width - 11] = -0.0f;
+        }
+        array flat_buf = astype(
+            array(data.data(), Shape{static_cast<int>(data.size())}, float32),
+            dtype,
+            stream);
+        array x = reshape(
+            slice(flat_buf, {pad}, {static_cast<int>(data.size())}, stream),
+            {s.rows, s.width},
+            stream);
+        x.eval();
+        auto& encoder = omarchy::get_command_encoder(stream);
+        encoder.synchronize();
+
+        for (bool use_max : {true, false}) {
+          setenv("MLX_OMARCHY_EXTREME_ROW_REDUCE", "1", 1);
+          auto& counters = omarchy::trace::counters();
+          const uint64_t before = counters.vk_compute_dispatches.load();
+          array fast = use_max ? max(x, {1}, false, stream)
+                               : min(x, {1}, false, stream);
+          fast.eval();
+          encoder.synchronize();
+          const uint64_t launched =
+              counters.vk_compute_dispatches.load() - before;
+          const int64_t kid = counters.last_dispatched_kernel.load();
+          CHECK_EQ(launched, s.chunked ? 2u : 1u);
+          CHECK_EQ(kid, extreme_kernel_for(dtype));
+
+          setenv("MLX_OMARCHY_EXTREME_ROW_REDUCE", "0", 1);
+          array serial = use_max ? max(x, {1}, false, stream)
+                                 : min(x, {1}, false, stream);
+          serial.eval();
+          encoder.synchronize();
+          REQUIRE_EQ(fast.nbytes(), serial.nbytes());
+          CHECK_EQ(
+              std::memcmp(
+                  fast.data<void>(), serial.data<void>(), fast.nbytes()),
+              0);
+        }
+      }
+
+      // All -inf / +inf rows and cross-chunk earliest-NaN poisoning on >16384.
+      std::vector<float> edge(2 * 20003, -kInf);
+      for (int c = 0; c < 20003; ++c) {
+        edge[20003 + c] = kInf;
+      }
+      edge[19000] = kNaN;  // NaN in chunk 1 of row 0
+      array ex = astype(
+          array(edge.data(), Shape{2, 20003}, float32), dtype, stream);
+      ex.eval();
+      auto& encoder = omarchy::get_command_encoder(stream);
+      encoder.synchronize();
+      for (bool use_max : {true, false}) {
+        setenv("MLX_OMARCHY_EXTREME_ROW_REDUCE", "1", 1);
+        array fast = use_max ? max(ex, {1}, false, stream)
+                             : min(ex, {1}, false, stream);
+        fast.eval();
+        encoder.synchronize();
+        setenv("MLX_OMARCHY_EXTREME_ROW_REDUCE", "0", 1);
+        array serial = use_max ? max(ex, {1}, false, stream)
+                               : min(ex, {1}, false, stream);
+        serial.eval();
+        encoder.synchronize();
+        CHECK_EQ(
+            std::memcmp(fast.data<void>(), serial.data<void>(), fast.nbytes()),
+            0);
+      }
+    }
+    unsetenv("MLX_OMARCHY_EXTREME_ROW_REDUCE");
+  }
 }

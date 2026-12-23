@@ -1,0 +1,13 @@
+diff --git i/overlay/mlx/backend/omarchy/device.h w/overlay/mlx/backend/omarchy/device.h
+index 9e6cc80..e567ab9 100644
+--- i/overlay/mlx/backend/omarchy/device.h
++++ w/overlay/mlx/backend/omarchy/device.h
+@@ -1325,7 +1325,7 @@ inline bool qmm_resnorm_vec4_default(
+       (device_name.find("G16S") != std::string::npos &&
+        (row_length == 2048u || row_length == 4096u)) ||
+       (device_name.find("RADV GFX1201") != std::string::npos &&
+-       row_length == 4096u) ||
++       (row_length == 4096u || row_length == 2560u)) ||
+       (device_name.find("RTX 5060 Ti") != std::string::npos &&
+        row_length == 4096u);
+ }

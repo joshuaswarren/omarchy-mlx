@@ -52,10 +52,13 @@
 #include "mlx/backend/omarchy/cpu_uclamp.h"
 #include "mlx/backend/omarchy/honeykrisp_identity.h"
 #include "mlx/backend/omarchy/device.h"
+#include "mlx/backend/omarchy/gather_tile_policy.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/fused_chain.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/backend/omarchy/vulkan.h"
 #include "mlx/device.h"
+#include "mlx/export.h"
 #include "mlx/ops.h"
 #include "mlx/scheduler.h"
 #include "mlx/stream.h"
@@ -128,6 +131,18 @@ int run_child_scenario(const std::string& mode) {
     const char* v = std::getenv("HK_SUBMIT_POLL_US");
     std::ofstream f(out_path);
     f << "available=" << (ok ? 1 : 0) << "\n" << "poll=" << (v == nullptr ? "(unset)" : v) << "\n";
+    return 0;
+  }
+  if (mode == "cache_limit_env") {
+    // Construct the allocator under whatever MLX_OMARCHY_CACHE_LIMIT_MB
+    // the parent exported, then report the resulting host-route limit.
+    const char* out_path = std::getenv("MLX_OMARCHY_TEST_OUT");
+    if (out_path == nullptr) {
+      return 2;
+    }
+    auto& alloc = omarchy::allocator();
+    std::ofstream f(out_path);
+    f << "cache_limit=" << alloc.get_cache_limit() << "\n";
     return 0;
   }
   if (mode == "bounded_submit") {
@@ -852,6 +867,12 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // decode step in a single submission (the 100000 row split it mid-eval
   // into two; receipts/2026-11-24-g14c-batch-work-200000).
   CHECK(omarchy::calibrated_batch_work("Apple M2 Max (G14C)") == 200000);
+  // ... and moe_decode_budget=80000 for nvfp4 gather-MoE decode batches
+  // (Inkling-2-Mini +4.2% med, ids identical); the unset q4 field
+  // inherits it, which measured flat on Qwen1.5-MoE
+  // (receipts/2026-12-12-w82-g14c-moe-decode-budget-80000.md).
+  CHECK(omarchy::calibrated_moe_decode_batch_work("Apple M2 Max (G14C)") == 80000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M2 Max (G14C)") == 80000);
 
   // The G13C row (16-inch M1 Max) takes 80000
   // (receipts/2026-11-26-g13c-batch-work-80000.md): the 40000 row split every
@@ -870,12 +891,17 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("Apple M1 (G13G)") == 35000);
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 (G13G B1)") == 20000);
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 (G13G)") == 20000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M1 (G13G B1)") == 60000);  // row carries moe_q4_decode_budget=60000, synthetic gather_qmm calibration (receipts/2026-12-12-w94-g13g-moe-q4-decode-budget.md)
   // Boards without a separate prefill cap reuse their decode budget.
   // receipts/2026-12-05-w9D-g13c-prefill-budget-15000.md: the G13C prefill
   // knee sits at 15000 (Qwen3-4B-4bit prefill512 +3.7% / prefill2048 +1.9%
   // against the shared 80000 row, greedy text_sha identical in every arm).
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M1 Max (G13C)") == 15000);
   CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 Max (G14C)") == 50000);  // row carries prefill_budget=50000 (receipts/2026-12-05-w7x-g14c-prefill-budget-50000.md)
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M2 (G14G B0)") == 30000);  // row carries prefill_budget=30000 (receipts/2026-12-12-w95-g14g-capability-sweep/RECEIPT.md)
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M5 Max (G17C B1)") == 60000);  // row carries prefill_budget=60000 (receipts/2026-12-17-g17c-prefill-budget-60000.md)
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M4 (G16G B1)") == 15000);  // row carries prefill_budget=15000 (receipts/2026-12-11-w82-g16g-prefill-budget-15000.md)
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M4 (G16G B1)") == 40000);  // row carries moe_q4_decode_budget=40000 (receipts/2026-12-11-w7z-g16g-moe-q4-decode-budget-40000.md)
   CHECK(omarchy::calibrated_prefill_batch_work("llvmpipe (LLVM 19.1.0, 256 bits)") == 0);
 
   // receipts/2026-11-13-batch-work-g13s-g14g-g16s-g17p (tail/ rework): the
@@ -891,6 +917,13 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("Apple M2 (G14G B0)") == 8000);
   CHECK(omarchy::calibrated_batch_work("Apple A18 Pro (G17P B1)") == 5000);
 
+  // The G17S row (M5 Pro) equals the fallback: batch-work, prefill-budget,
+  // defer-commit, and synthetic gather-MoE sweeps all measured flat on the
+  // real board, so the smallest submissions stay (the G17C values do not
+  // transfer — receipts/2026-12-11-w80-g17s-batch-work-5000.md).
+  CHECK(omarchy::calibrated_batch_work("Apple M5 Pro (G17S B1)") == 5000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M5 Pro (G17S B1)") == 30000);  // row carries moe_q4_decode_budget=30000 (receipts/2026-12-12-w7x-g17s-moe-q4-decode-budget.md)
+
   // The M2 base row does not shadow the M2 Max row, nor the reverse.
   CHECK(omarchy::calibrated_batch_work("Apple M2 Max (G14C B1)") == 200000);
 
@@ -902,14 +935,21 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("Apple M6 (G18G B1)") !=
         omarchy::batch_work_fallback());
 
-  // The G15S row (M3 Pro, 14 GPU cores) takes 15000
-  // (receipts/2026-11-22-m3-pro-g15s-batch-work): Qwen3-4B decode p50
-  // 3.98 ms / p99 4.31 ms, all-submissions tail stays at the 5000
+  // The G15G (M3, 10 GPU cores) and G15S (M3 Pro, 14 GPU cores) rows.
+  // G15G takes 8000 (receipts/2026-12-09-g15g-batch-work: patched unset=8000
+  // all-submissions p99 34.922 ms / max 37.364 ms on Qwen3-4B, base @8000
+  // 36.200 / 37.066 ms, <= 40 ms; 28.328 ms / 28.565 ms on Llama-3.2-3B;
+  // 10000 pushes all p99 to 51.732 ms on Qwen3-4B and 42.118 ms on
+  // Llama-3.2-3B).
+  // G15S takes 15000 (receipts/2026-11-22-m3-pro-g15s-batch-work): Qwen3-4B
+  // decode p50 3.98 ms / p99 4.31 ms, all-submissions tail stays at the 5000
   // single-dispatch prefill floor (p99 45.17 ms / max 45.52 ms vs
   // 44.80 / 44.89 ms; 20000 raised 4B p99 to 65.14 ms and 30000
   // reached 80.08 ms with 7.40 ms decode p50).
+  CHECK(omarchy::calibrated_batch_work("Apple M3 (G15G B1)") == 8000);
+  CHECK(omarchy::calibrated_batch_work("Apple M3 (G15G C0)") == 8000);
   CHECK(omarchy::calibrated_batch_work("Apple M3 Pro (G15S B1)") == 15000);
-  CHECK(omarchy::calibrated_batch_work("Apple M3 (G15G B1)") == 0);
+  CHECK(omarchy::calibrated_batch_work("Apple M3 Max (G15C B1)") == 0);
 
   // The G16S row (M4 Pro) takes 15000 (receipts/2026-11-15-m4-pro-g16s-batch-work):
   // the largest swept budget whose submission tail stays at the 5000 level
@@ -924,13 +964,85 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   CHECK(omarchy::calibrated_batch_work("Apple M4 (G16G B1)") == 60000);
   CHECK(omarchy::calibrated_batch_work("Apple M4 (G16G 10)") == 60000);
 
-  // The G17C row (M5 Max) takes 100000 (initial value matching G14C pending calibration on M5).
+  // The G16C row (M4 Max) takes {5000, 0, 80000, 40000}: dense decode and
+  // prefill stay at the 5000 floor (every swept dose regressed on this
+  // board) while MoE-gather decode widens — nvfp4 batches to 80000
+  // (Inkling-2-Mini +29% decode) and affine-Q4 GatherQmmQ4* batches to
+  // 40000 (Qwen1.5-MoE-A2.7B +7.6%), ids identical
+  // (receipts/2026-12-11-w82-g16c-batch-work-row.md).
+  CHECK(omarchy::calibrated_batch_work("Apple M4 Max (G16C B1)") == 5000);
+  CHECK(omarchy::calibrated_prefill_batch_work("Apple M4 Max (G16C B1)") == 5000);
+  CHECK(omarchy::calibrated_moe_decode_batch_work("Apple M4 Max (G16C B1)") == 80000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M4 Max (G16C B1)") == 40000);
+
+  // The G17C row (M5 Max) takes {100000, 60000, 60000}: decode budget
+  // calibrated mid-band at 100000; the 60000 prefill cap cuts the per-submission
+  // idle that 15000 left once prefill ran past ~700 tok/s (Inkling-2-Mini step
+  // 1024 +8.7%, identical ids — receipts/2026-12-17-g17c-prefill-budget-60000.md);
+  // MoE-gather decode batches use 60000 (pinned below).
   CHECK(omarchy::calibrated_batch_work("Apple M5 Max (G17C B1)") == 100000);
+  // The fp coopmat16 gather tile takes over from the per-row route at 12 rows
+  // per expert on G17C (8 elsewhere): 8 rows/expert measured 1.206x for the
+  // per-row route, 16 rows/expert the tile wins.
+  CHECK(omarchy::gather_qmm_tile_coopmat16_fp_min_rows_per_expert("Apple M5 Max (G17C B1)") == 12);
+  CHECK(omarchy::gather_qmm_tile_coopmat16_fp_min_rows_per_expert("Apple M2 Max (G14C)") == 8);
+  // A prefill step keeps the fused MessageGate pre-down (token kernel) on G17C
+  // only: pre + GEMM is a single-workgroup K loop there (receipts in the PR).
+  CHECK(omarchy::inkling_predown_prefill_fused_part("Apple M5 Max (G17C B1)"));
+  CHECK(!omarchy::inkling_predown_prefill_fused_part("Apple M1 Max (G13C)"));
+  // The nvfp4 V2 gather tile takes the 64-row build on G17C only (bit-identical
+  // output, 175 vs 239 registers per thread).
+  CHECK(omarchy::gather_qmm_fp_tile_m64_part("Apple M5 Max (G17C B1)"));
+  CHECK(!omarchy::gather_qmm_fp_tile_m64_part("Apple M2 Max (G14C)"));
+  // ...and its K=64 build (same output, 0.845x time) on G17C only.
+  CHECK(omarchy::gather_qmm_fp_tile_k64_part("Apple M5 Max (G17C B1)"));
+  CHECK(!omarchy::gather_qmm_fp_tile_k64_part("Apple M2 Max (G14C)"));
+  // Sorted nvfp4 prefill at up to 8 rows per expert runs the grouped W2 route on
+  // G17C only (0-ULP to the per-row kernel); other parts keep it off.
+  CHECK(omarchy::gather_qmm_fp4_group4_prefill_max_rows_per_expert("Apple M5 Max (G17C B1)") == 8);
+  CHECK(omarchy::gather_qmm_fp4_group4_prefill_max_rows_per_expert("Apple M2 Max (G14C)") == 0);
+  // The Inkling router's prefill scores GEMM starts at 64 rows on G17C (the
+  // scalar ScoresTile kernel is 5x slower per dispatch there), 128 elsewhere.
+  CHECK(omarchy::inkling_router_coopmat_min_rows("Apple M5 Max (G17C B1)") == 64);
+  CHECK(omarchy::inkling_router_coopmat_min_rows("Apple M2 Max (G14C)") == 128);
+  // The dense Q4 V2 NAX prefill qmm takes the 64-row build on G17C at <= 128
+  // rows (bitwise identical; 2 workgroups per core instead of 1).
+  CHECK(omarchy::qmm_prefill_q4_tile_m64_part("Apple M5 Max (G17C B1)", 128));
+  CHECK(!omarchy::qmm_prefill_q4_tile_m64_part("Apple M5 Max (G17C B1)", 129));
+  CHECK(!omarchy::qmm_prefill_q4_tile_m64_part("Apple M2 Max (G14C)", 128));
+  // G18G keeps the Apple row reduction for the 4096-wide norm at every row
+  // count (a 256-row prefill chunk reduces like a 64-row chunk and like
+  // decode); only the measured widths (4096, 2560 and 2048), only that part.
+  CHECK(omarchy::norm_apple_all_rows_part("Apple M6 (G18G B1)", 4096));
+  CHECK(omarchy::norm_apple_all_rows_part("Apple M6 (G18G B1)", 2560));
+  CHECK(omarchy::norm_apple_all_rows_part("Apple M6 (G18G B1)", 2048));
+  CHECK(!omarchy::norm_apple_all_rows_part("Apple M6 (G18G B1)", 5120));
+  CHECK(!omarchy::norm_apple_all_rows_part("Apple M5 Max (G17C B1)", 4096));
+  CHECK(!omarchy::norm_apple_all_rows_part("Apple M5 Max (G17C B1)", 2560));
+  CHECK(!omarchy::norm_apple_all_rows_part("Apple M5 Max (G17C B1)", 2048));
+  CHECK(omarchy::norm_apple_shape_selected(2048, 64, false));
+  CHECK(!omarchy::norm_apple_shape_selected(2048, 65, false));
+  CHECK(omarchy::norm_apple_shape_selected(2048, 256, true));
+  CHECK(omarchy::norm_apple_shape_selected(4096, 64, false));
+  CHECK(!omarchy::norm_apple_shape_selected(4096, 65, false));
+  CHECK(omarchy::norm_apple_shape_selected(4096, 2048, true));
+  CHECK(!omarchy::norm_apple_shape_selected(5120, 8, true));
 
   // The RTX 5060 Ti row (discrete NVIDIA card on Thunderbolt, opt-in VRAM
-  // activations) takes 40000: one command buffer per Qwen3-4B decode token.
-  // The receipt is receipts/2026-11-21-rtx-5060ti-batch-work.
-  CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 5060 Ti") == 40000);
+  // activations) takes 30000 for dense decode (mid-size submits pipeline host
+  // emit against GPU exec on the host-bound eGPU path; +39% Qwen3.8-2B decode
+  // at the 20000 dose, then 30000 over the former 15000 on Qwen3-4B, Qwen3.8-9B,
+  // Qwen3.5-2B and Qwen3.5-0.8B with the logprob vector unchanged), 3000 for
+  // prefill (+63% on ~1024-token prefill at 10000, then +2% to +32% prefill_tps
+  // at 3000 across those four models with the logprob vector unchanged), 80000
+  // for nvfp4 MoE decode, and 20000 for affine-Q4 MoE decode.
+  // The receipts are the 2026-12-12 batch-work-20000 receipt for this card,
+  // receipts/2026-12-18-rtx5060ti-batch-work-30000 and
+  // receipts/2026-12-18-rtx5060ti-prefill-budget-3000.
+  CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 5060 Ti") == 30000);
+  CHECK(omarchy::calibrated_prefill_batch_work("NVIDIA GeForce RTX 5060 Ti") == 3000);
+  CHECK(omarchy::calibrated_moe_decode_batch_work("NVIDIA GeForce RTX 5060 Ti") == 80000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("NVIDIA GeForce RTX 5060 Ti") == 20000);
   CHECK(omarchy::calibrated_batch_work("NVIDIA GeForce RTX 4090") == 0);
 
   // The B60 row (Intel Arc Pro B60, xe, headless 24 GB compute card)
@@ -941,6 +1053,18 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
             "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)") == 120000);
   CHECK(omarchy::calibrated_batch_work(
             "Intel(R) Arc(tm) B580 Graphics") == 0);
+
+  // AMD Radeon RX 9070 (RADV GFX1201): decode stays at 40000 while
+  // prefill_budget=10000 pipelines RADV command recording against GPU
+  // execution (+15.52% 4B pf512 4/4 zero-overlap, +2.78% 4B pf2048 4/4,
+  // +2.51% 9B pf512, -0.24% 9B pf2048 flat; bit-identical greedy ids;
+  // receipts/2026-12-13-wFW-radv-gfx1201-prefill-budget.md).
+  CHECK(omarchy::calibrated_batch_work(
+            "AMD Radeon RX 9070 (RADV GFX1201)") == 40000);
+  CHECK(omarchy::calibrated_prefill_batch_work(
+            "AMD Radeon RX 9070 (RADV GFX1201)") == 10000);
+  CHECK(omarchy::calibrated_batch_work(
+            "AMD Radeon RX 7900 XTX (RADV NAVI31)") == 0);
 
   // Nothing calibrated matches an unknown device.
   CHECK(omarchy::calibrated_batch_work("llvmpipe (LLVM 19.1.0, 256 bits)") == 0);
@@ -957,7 +1081,8 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // 80000 (receipts/2026-11-26-g13c-batch-work-80000.md); G14C sits at
   // 200000 (receipts/2026-11-24-g14c-batch-work-200000); G16G sits at
   // 60000 (receipts/2026-11-24-m4-g16g-batch-work); G17C keeps the
-  // 100000 placeholder pending M5 calibration; G18G is uncapped
+  // 100000 calibrated mid-band (its prefill cap calibrated at 15000);
+  // G18G is uncapped
   // (headless, receipts/2026-11-23-g621-batch-budget-submits) — naming
   // its ceiling here also repairs the stale bound the row introduced;
   // B60 sits at 120000 (headless 24 GB xe card, +48% Inkling decode at
@@ -976,10 +1101,11 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
       CHECK(row.prefill_budget <= row.budget);
     }
     // Either direction is legal: MoE decode wants WIDER submissions where
-    // its per-expert work-groups are tiny (G16S 60000 > 15000) or where one
-    // submission per decode token keeps the step whole (G13C 160000 > 80000,
-    // receipts/2026-12-09-g13c-moe-decode-budget-160000), and a NARROWER cap
-    // where a dense step needs a mid-eval submit to keep the GPU fed.
+    // its per-expert work-groups are tiny (G16S 60000 > 15000), and a
+    // NARROWER cap where a dense step needs a mid-eval submit to keep the
+    // GPU fed — the optimum tracks the per-token dispatch count (G13C
+    // moved 60000 -> 160000 -> 40000 as decode steps got leaner,
+    // receipts/2026-12-12-w7x-g13c-moe-decode-budget-40000.md).
     if (row.moe_decode_budget > 0) {
       CHECK(row.moe_decode_budget >= 5000);
     }
@@ -1024,7 +1150,9 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M1 Ultra (G13D C0)") == 80000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)") == 35000);
   CHECK(omarchy::batch_work_budget("Apple M6 (G18G B1)") == UINT64_MAX);
+  CHECK(omarchy::batch_work_budget("Apple M3 (G15G C0)") == 8000);
   CHECK(omarchy::batch_work_budget("Apple M3 Pro (G15S B1)") == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M3 Max (G15C B1)") == 5000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)") == 15000);
 
   // A third name between repeats: a one-entry cache that returns its
@@ -1046,33 +1174,87 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", true) == 5000);
 
   // G16S widens decode batches that record MoE gather-QMM kernels to 60000
-  // while keeping dense decode and any prefill batch (even if mixed with
-  // gather-QMM) at 15000. Sibling boards without moe_decode_budget are unchanged.
+  // while dense decode and prefill-only batches stay at 15000; a batch
+  // holding a gather decode kernel routes to the MoE budget even when a
+  // prefill-named kernel shares the batch
+  // (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true) == 60000);
-  // G13C widens MoE-gather decode batches to 160000 while dense decode
-  // stays at 80000 and prefill batches keep the 15000 cap.
+  // G13C widens MoE-gather decode batches to 40000 while dense decode
+  // stays at 80000 and prefill batches keep the 15000 cap. A batch
+  // holding a 1-token gather decode kernel is decode work even when a
+  // tiled prefill-named kernel shares the batch — MoE models dispatch
+  // stray QmmPrefillCoopmat* kernels inside decode (shared-expert /
+  // router GEMMs on Qwen1.5-MoE), which would otherwise pin the whole
+  // eval at the prefill budget through the eval latch
+  // (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, false) == 80000);
-  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true) == 160000);
-  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true) == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true) == 40000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true) == 40000);
   // G13C splits MoE decode budget by gather family: affine-4-bit
   // GatherQmmQ4* batches narrow to 20000 (Qwen4-35B-A3B) while nvfp4
-  // gather batches take 160000 (Inkling-2-Mini). A board without the
+  // gather batches take 40000 (Inkling-2-Mini). A board without the
   // q4 field falls back to its moe_decode budget, and the flag name
   // predicate keeps nvfp4/tile families out.
   CHECK(omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmQ4W2R4S8BF16"));
   CHECK(!omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmNbFpBF16"));
   CHECK(!omarchy::is_moe_gather_q4_decode_kernel_name("GatherQmmTileBF16"));
   CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, true) == 20000);
-  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, false) == 160000);
-  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true, true) == 15000);
-  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", false, true, false) == 40000);
+  CHECK(omarchy::batch_work_budget("Apple M1 Max (G13C)", true, true, true) == 20000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", false, true, true) == 30000);
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M4 Pro (G16S B1)") == 30000);  // row carries moe_q4_decode_budget=30000 (receipts/2026-12-12-w94-g16s-batch-work-row.md)
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true, true) == 5000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, false) == 15000);
-  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 60000);
+
+  // G17C narrows nvfp4 MoE-gather decode batches to 60000 and affine-Q4
+  // GatherQmmQ4* batches to 30000 while dense decode keeps 100000;
+  // prefill-only batches cap at 60000, while a batch holding a gather
+  // decode kernel routes to its MoE budget even when a prefill-named
+  // kernel shares the batch (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M5 Max (G17C B1)") == 30000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, false) == 100000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true, true) == 30000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true, false) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, false) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, true, true) == 30000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true) == 35000);
-  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true, true) == 20000);
+  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true, true) == 35000);
+  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true, false) == 35000);
   CHECK(omarchy::batch_work_budget("llvmpipe (LLVM 19.1.0, 256 bits)", false, true) == 5000);
+
+  // G16C widens nvfp4 MoE-gather decode batches to 80000 and affine-Q4
+  // GatherQmmQ4* batches to 40000 while dense decode and prefill keep
+  // the 5000 floor (receipts/2026-12-11-w82-g16c-batch-work-row.md).
+  CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", false, false) == 5000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", false, true) == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", false, true, true) == 40000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", false, true, false) == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", true, false) == 5000);
+  CHECK(omarchy::batch_work_budget("Apple M4 Max (G16C B1)", true, true) == 80000);
+
+  // G14C keeps dense decode at 200000 and prefill at 50000 while MoE
+  // gather decode batches take moe_decode_budget=80000; the unset q4
+  // field inherits it (receipts/2026-12-12-w82-g14c-moe-decode-budget-80000.md).
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", false, false) == 200000);
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", false, true) == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", false, true, true) == 80000);
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", true, false) == 50000);
+  CHECK(omarchy::batch_work_budget("Apple M2 Max (G14C)", true, true) == 80000);
+
+  // G15S keeps dense/prefill/nvfp4-MoE at the 15000 row value (moe_decode
+  // unset falls back to budget) and widens only affine-Q4 GatherQmmQ4*
+  // batches to 30000 — including batches where a stray prefill-named
+  // kernel shares the submission
+  // (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
+  CHECK(omarchy::batch_work_budget("Apple M3 Pro (G15S B1)", false, true) == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M3 Pro (G15S B1)", true, false) == 15000);
+  CHECK(omarchy::batch_work_budget("Apple M3 Pro (G15S B1)", false, true, true) == 30000);
+  CHECK(omarchy::batch_work_budget("Apple M3 Pro (G15S B1)", true, true, true) == 30000);
 
   // Prefill kernel classifier separates multi-token prefill/tiled-matrix
   // kernels from 1-token decode kernels.
@@ -1091,6 +1273,13 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("SdpaDecodeOnlineRopeSg32BF16Hd128G13C"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("GatedDeltaDecodeConvNormBF16Sg32"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulVecBF16"));
+  // The un-tiled fallback matmuls also run inside 1-token decode (MLA
+  // attention), so they are not prefill work; tiled ones still are.
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulF32"));
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulF16"));
+  CHECK_FALSE(omarchy::is_prefill_work_kernel_name("MatmulBF16"));
+  CHECK(omarchy::is_prefill_work_kernel_name("MatmulBF16CoopmatXe16T256"));
+  CHECK(omarchy::is_prefill_work_kernel_name("MatmulF16Coopmat16Nax"));
   CHECK_FALSE(omarchy::is_prefill_work_kernel_name("FastRmsNormBF16"));
 
   // MoE gather decode classifier matches 1-token GatherQmm kernels and
@@ -1356,6 +1545,60 @@ TEST_CASE("get/set cache_limit round-trips and exposes the default") {
   CHECK(alloc.get_cache_limit() == prev);
 }
 
+TEST_CASE("MLX_OMARCHY_CACHE_LIMIT_MB clamps the reuse caches at startup") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  // The env var is read once inside VulkanAllocator's constructor, so
+  // each case runs in a fresh child that inherits the exported value.
+  auto run = [](const char* value) {
+    std::string path =
+        "/tmp/mlx_omarchy_cache_env_" + std::to_string(::getpid()) + ".txt";
+    ::setenv("MLX_OMARCHY_TEST_OUT", path.c_str(), 1);
+    const char* outer = std::getenv("MLX_OMARCHY_CACHE_LIMIT_MB");
+    std::string saved = outer == nullptr ? "" : outer;
+    bool had = outer != nullptr;
+    if (value != nullptr) {
+      ::setenv("MLX_OMARCHY_CACHE_LIMIT_MB", value, 1);
+    } else {
+      ::unsetenv("MLX_OMARCHY_CACHE_LIMIT_MB");
+    }
+    ChildRun r = run_child("cache_limit_env", 60);
+    if (had) {
+      ::setenv("MLX_OMARCHY_CACHE_LIMIT_MB", saved.c_str(), 1);
+    } else {
+      ::unsetenv("MLX_OMARCHY_CACHE_LIMIT_MB");
+    }
+    ::unsetenv("MLX_OMARCHY_TEST_OUT");
+    size_t limit = SIZE_MAX;
+    std::ifstream f(path);
+    for (std::string line; std::getline(f, line);) {
+      if (line.rfind("cache_limit=", 0) == 0) {
+        limit = std::stoull(line.substr(12));
+      }
+    }
+    std::remove(path.c_str());
+    return std::make_pair(r.code, limit);
+  };
+
+  auto mb256 = run("256");
+  REQUIRE(mb256.first == 0);
+  CHECK(mb256.second == (size_t{256} << 20));
+
+  auto zero = run("0");
+  REQUIRE(zero.first == 0);
+  CHECK(zero.second == 0);
+
+  auto malformed = run("not-a-number");
+  REQUIRE(malformed.first == 0);
+  CHECK(malformed.second > 0);
+
+  auto unset = run(nullptr);
+  REQUIRE(unset.first == 0);
+  CHECK(unset.second > 0);
+}
+
 TEST_CASE("freed buffers past the cache limit go back to the driver (#435)") {
   if (!gpu::is_available()) {
     skip("no qualifying Vulkan device.");
@@ -1392,6 +1635,9 @@ TEST_CASE("malloc releases cache before reaching the working-set ceiling") {
     return;
   }
   auto& alloc = omarchy::allocator();
+  // Pin strict-size reuse: the checks below assert exact cache
+  // accounting that a wider-than-requested block would disturb.
+  setenv("MLX_OMARCHY_NO_CACHE_WIDE", "1", 1);
 
   // Bring the working-set ceiling down to a known value so the gate
   // fires on a predictable size. Save and restore the prior value.
@@ -1426,6 +1672,42 @@ TEST_CASE("malloc releases cache before reaching the working-set ceiling") {
   alloc.clear_cache();
   alloc.set_cache_limit(saved_cache);
   alloc.set_gc_limit(saved_gc);
+  alloc.set_memory_limit(saved_memory);
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
+  CHECK(alloc.get_active_memory() == before);
+}
+
+TEST_CASE("wide reuse serves a request from any larger cached block") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  auto& alloc = omarchy::allocator();
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
+
+  const size_t saved_memory = alloc.get_memory_limit();
+  alloc.clear_cache();
+  const size_t before = alloc.get_active_memory();
+
+  // Cache one 8 MiB block, then request 1 MiB. The upstream window
+  // (min(2x, size + 2 pages)) rejects the 8 MiB block, so this alloc
+  // would reach the driver; wide reuse takes it, and the same
+  // VulkanBuffer handle comes back.
+  auto* blk = static_cast<omarchy::VulkanBuffer*>(
+      alloc.malloc(8u << 20).ptr());
+  REQUIRE(blk != nullptr);
+  alloc.free(allocator::Buffer{blk});
+  REQUIRE(alloc.get_cache_memory() == (8u << 20));
+
+  auto* fresh = static_cast<omarchy::VulkanBuffer*>(
+      alloc.malloc(1u << 20).ptr());
+  REQUIRE(fresh != nullptr);
+  CHECK(fresh == blk);
+  CHECK(fresh->size == (8u << 20));
+  CHECK(alloc.get_cache_memory() == 0);
+  alloc.free(allocator::Buffer{fresh});
+
+  alloc.clear_cache();
   alloc.set_memory_limit(saved_memory);
   CHECK(alloc.get_active_memory() == before);
 }
@@ -1513,6 +1795,9 @@ TEST_CASE(
     return;
   }
   auto& alloc = omarchy::allocator();
+  // Pin strict-size reuse: the checks below assert exact cache
+  // accounting that a wider-than-requested block would disturb.
+  setenv("MLX_OMARCHY_NO_CACHE_WIDE", "1", 1);
   alloc.clear_cache();
   alloc.set_admission_ceiling(0);
   alloc.free(alloc.malloc(4u << 20));
@@ -1556,6 +1841,7 @@ TEST_CASE(
   alloc.free(admitted);
   alloc.set_admission_ceiling(0);
   alloc.clear_cache();
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
 }
 
 TEST_CASE("inference weights count toward the working-set ceiling") {
@@ -1654,12 +1940,11 @@ TEST_CASE(
       nullptr,
       {});
   src_view.set_data(
-      allocator::Buffer{src_buf},
+      allocator::Data(allocator::Buffer{src_buf}, [](allocator::Buffer) {}),
       src_view.size(),
       src_view.strides(),
       src_view.flags(),
-      0,
-      [](allocator::Buffer) {});
+      0);
   encoder.add_temporary(src_view);
   for (int i = 0; i < 16; ++i) {
     encoder.copy_buffer(src_buf->buffer, dst_buf->buffer, kBytes);
@@ -1753,12 +2038,11 @@ TEST_CASE(
       nullptr,
       {});
   src_view.set_data(
-      allocator::Buffer{src_buf},
+      allocator::Data(allocator::Buffer{src_buf}, [](allocator::Buffer) {}),
       src_view.size(),
       src_view.strides(),
       src_view.flags(),
-      0,
-      [](allocator::Buffer) {});
+      0);
   encoder.add_temporary(src_view);
   CHECK(src_buf->completion == omarchy::kPendingCompletion);
   encoder.copy_buffer(src_buf->buffer, dst_buf->buffer, kBytes);
@@ -1795,8 +2079,17 @@ TEST_CASE("the working-set ceiling counts quarantined buffers") {
     return;
   }
   auto& alloc = omarchy::allocator();
+  // Pin strict-size reuse: the checks below assert exact cache
+  // accounting that a wider-than-requested block would disturb.
+  setenv("MLX_OMARCHY_NO_CACHE_WIDE", "1", 1);
   Stream s = new_stream(Device::gpu);
   auto& encoder = omarchy::get_command_encoder(s);
+  // Leftover quarantined buffers from other tests drain into the cache
+  // mid-check and break the exact accounting below; wait for them first.
+  for (int i = 0; i < 200 && alloc.has_quarantined(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE_FALSE(alloc.has_quarantined());
   const size_t saved_gc = alloc.get_gc_limit();
   alloc.clear_cache();
 
@@ -1815,12 +2108,11 @@ TEST_CASE("the working-set ceiling counts quarantined buffers") {
       nullptr,
       {});
   src_view.set_data(
-      allocator::Buffer{src_buf},
+      allocator::Data(allocator::Buffer{src_buf}, [](allocator::Buffer) {}),
       src_view.size(),
       src_view.strides(),
       src_view.flags(),
-      0,
-      [](allocator::Buffer) {});
+      0);
   encoder.add_temporary(src_view);
   encoder.copy_buffer(
       src_buf->buffer,
@@ -1845,6 +2137,7 @@ TEST_CASE("the working-set ceiling counts quarantined buffers") {
   alloc.free(fresh);
   alloc.free(dst);
   alloc.clear_cache();
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
 }
 
 TEST_CASE("re-recorded buffers stay quarantined until completion") {
@@ -1864,8 +2157,7 @@ TEST_CASE("re-recorded buffers stay quarantined until completion") {
   array src_view(
       Shape{static_cast<int>(kBytes / sizeof(float))}, float32, nullptr, {});
   src_view.set_data(
-      src, src_view.size(), src_view.strides(), src_view.flags(), 0,
-      [](allocator::Buffer) {});
+      allocator::Data(src, [](allocator::Buffer) {}), src_view.size(), src_view.strides(), src_view.flags(), 0);
   encoder.add_temporary(src_view);
   encoder.fill_buffer(src_buf->buffer, kPattern, kBytes);
   encoder.copy_buffer(src_buf->buffer, dst_buf->buffer, kBytes);
@@ -1958,8 +2250,7 @@ TEST_CASE("an open batch pre-binds each buffer once and submissions pipeline") {
   array src_view(
       Shape{static_cast<int>(kBytes / sizeof(float))}, float32, nullptr, {});
   src_view.set_data(
-      src, src_view.size(), src_view.strides(), src_view.flags(), 0,
-      [](allocator::Buffer) {});
+      allocator::Data(src, [](allocator::Buffer) {}), src_view.size(), src_view.strides(), src_view.flags(), 0);
 
   // The same persistent buffer reaches the open batch three ways - an
   // add_temporary, a dispatch binding owner, and a transfer endpoint -
@@ -2005,8 +2296,17 @@ TEST_CASE("the OOM retry releases the newest quarantined generation") {
     return;
   }
   auto& alloc = omarchy::allocator();
+  // Pin strict-size reuse: the checks below assert exact cache and
+  // quarantine accounting that a wider-than-requested block disturbs.
+  setenv("MLX_OMARCHY_NO_CACHE_WIDE", "1", 1);
   Stream s = new_stream(Device::gpu);
   auto& encoder = omarchy::get_command_encoder(s);
+  // Leftover quarantined buffers from other tests drain on their own
+  // schedule and would fail the empty-quarantine checks below.
+  for (int i = 0; i < 200 && alloc.has_quarantined(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE_FALSE(alloc.has_quarantined());
 
   constexpr size_t kBytes = 1 << 16;
   auto victim = alloc.malloc(kBytes);
@@ -2024,12 +2324,10 @@ TEST_CASE("the OOM retry releases the newest quarantined generation") {
       nullptr,
       {});
   victim_view.set_data(
-      victim,
+      allocator::Data(victim, [](allocator::Buffer) {}),
       victim_view.size(),
       victim_view.strides(),
-      victim_view.flags(),
-      0,
-      [](allocator::Buffer) {});
+      victim_view.flags(), 0);
   encoder.add_temporary(victim_view);
   encoder.copy_buffer(victim_buf->buffer, scratch_buf->buffer, kBytes);
   encoder.commit();
@@ -2051,6 +2349,7 @@ TEST_CASE("the OOM retry releases the newest quarantined generation") {
   CHECK(!alloc.has_quarantined());
   alloc.free(retry);
   alloc.free(scratch);
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
 }
 
 TEST_CASE("the OOM retry settles on progress, not global idleness") {
@@ -2059,8 +2358,17 @@ TEST_CASE("the OOM retry settles on progress, not global idleness") {
     return;
   }
   auto& alloc = omarchy::allocator();
+  // Pin strict-size reuse: the checks below assert exact cache and
+  // quarantine accounting that a wider-than-requested block disturbs.
+  setenv("MLX_OMARCHY_NO_CACHE_WIDE", "1", 1);
   Stream s = new_stream(Device::gpu);
   auto& encoder = omarchy::get_command_encoder(s);
+  // Leftover quarantined buffers from other tests drain on their own
+  // schedule and would fail the empty-quarantine checks below.
+  for (int i = 0; i < 200 && alloc.has_quarantined(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE_FALSE(alloc.has_quarantined());
 
   constexpr size_t kBytes = 1 << 16;
   auto victim = alloc.malloc(kBytes);
@@ -2080,12 +2388,10 @@ TEST_CASE("the OOM retry settles on progress, not global idleness") {
       nullptr,
       {});
   victim_view.set_data(
-      victim,
+      allocator::Data(victim, [](allocator::Buffer) {}),
       victim_view.size(),
       victim_view.strides(),
-      victim_view.flags(),
-      0,
-      [](allocator::Buffer) {});
+      victim_view.flags(), 0);
   encoder.add_temporary(victim_view);
   encoder.copy_buffer(victim_buf->buffer, scratch_buf->buffer, kBytes);
   encoder.commit();
@@ -2126,6 +2432,7 @@ TEST_CASE("the OOM retry settles on progress, not global idleness") {
   CHECK(elapsed < std::chrono::milliseconds(2000));
   alloc.free(retry);
   alloc.free(scratch);
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
 }
 
 // Wave scheduling defaults on for every part (no-gating default); the
@@ -2140,6 +2447,23 @@ TEST_CASE("wave scheduling is on for every part") {
   CHECK(omarchy::wave_sched_default_part("Apple M1 Max (G13C C0)"));
   CHECK(omarchy::wave_sched_default_part("Apple M6 (G18G B1)"));
   CHECK(omarchy::wave_sched_default_part("llvmpipe (LLVM 15.0.6, 256 bits)"));
+}
+
+// The Inkling-2 relative-bias prefill coopmat8 route defaults on for G16S
+// and G14C (env-forced +50% med, +42%..+64% per-pair pp2048 e2e on
+// M2 Max, bit-identical
+// greedy ids — receipts/2026-12-12-w82-g14c-inkling-rel-attn-coopmat8.md);
+// every other part keeps the composed f32 route; the 16x16x16 gate admits
+// Apple G17C and RADV GFX1201.
+TEST_CASE("inkling rel-attention coopmat8 admits G16S and G14C") {
+  CHECK(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M4 Pro (G16S B1)"));
+  CHECK(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M2 Max (G14C)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M4 (G16G B1)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_coopmat8_default_part("Apple M1 Max (G13C)"));
+  CHECK(omarchy::inkling_rel_attention_default_part("Apple M5 Max (G17C B1)"));
+  CHECK(omarchy::inkling_rel_attention_default_part("AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_default_part("Apple M2 Max (G14C)"));
+  CHECK_FALSE(omarchy::inkling_rel_attention_default_part("AMD Radeon RX 7900 XTX (RADV NAVI31)"));
 }
 
 // The fused f16 decode SDPA arm drops its cooperative-matrix clause on G16S at
@@ -2292,6 +2616,24 @@ TEST_CASE("wave levels schedule hazards into strictly ordered waves") {
     }
   };
 
+  // Replay a permutation of two equally shaped leaves. The second
+  // substitution must not rewrite the result of the first one.
+  {
+    const auto a = rng(buf(0x1000), 0, 64);
+    const auto b = rng(buf(0x2000), 0, 64);
+    const std::vector<TrackedRange> captured{a, b};
+    auto live = captured;
+    for (auto [from, to] : {std::pair{a, b}, std::pair{b, a}}) {
+      omarchy::rebind_tracked_ranges(live, captured, from, to);
+    }
+    std::vector<Owned> owned = {{{}, {b}}, {live, {}}, {{}, {b}}};
+    auto nodes = to_nodes(owned);
+    auto level = omarchy::wave_levels(nodes);
+    CHECK(level == std::vector<uint32_t>({0, 1, 2}));
+    CHECK(live[0].buffer == b.buffer);
+    CHECK(live[1].buffer == a.buffer);
+    check(nodes, level);
+  }
   // Read-read sharing stays in one wave.
   {
     VkBuffer b = buf(0x1000);
@@ -2805,6 +3147,40 @@ TEST_CASE("a deferred producer on another thread is flushed by the waiter") {
   done.store(true, std::memory_order_release);
   producer.join();
   CHECK(e.is_signaled());
+}
+
+TEST_CASE("wait_outstanding_submissions flushes deferred signal producers") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  DeferOverride defer(1);
+  Stream a = new_stream(Device::gpu);
+  Stream b = new_stream(Device::gpu);
+  auto& enc_a = omarchy::get_command_encoder(a);
+  auto& enc_b = omarchy::get_command_encoder(b);
+  Event e{a};
+  e.set_value(1);
+  auto buf = omarchy::allocator().malloc(4096);
+  enc_a.fill_buffer(
+      static_cast<omarchy::VulkanBuffer*>(buf.ptr())->buffer, 0x22, 4096);
+  e.signal(a); // non-idle encoder, no waiters yet: the signal defers
+  CHECK(enc_a.deferred_signals_pending());
+  // The recycled-fill ordering wait rides stream b's next submission, and
+  // on a single in-order queue a wait that lands ahead of its producer's
+  // submission deadlocks the queue. The wait must therefore flush the
+  // deferred producer first, exactly like Event::wait does.
+  enc_b.wait_outstanding_submissions();
+  CHECK_FALSE(enc_a.deferred_signals_pending());
+  CHECK(enc_a.last_submitted_completion() != 0);
+  auto buf_b = omarchy::allocator().malloc(4096);
+  enc_b.fill_buffer(
+      static_cast<omarchy::VulkanBuffer*>(buf_b.ptr())->buffer, 0x33, 4096);
+  enc_b.commit();
+  enc_b.synchronize();
+  CHECK(e.is_signaled());
+  omarchy::allocator().free(buf);
+  omarchy::allocator().free(buf_b);
 }
 
 TEST_CASE("coalesced signals on one event dedup to a single submission") {
@@ -3817,6 +4193,9 @@ TEST_CASE("one graph evaluation flushes when freed intermediates reach the byte 
     skip("no qualifying Vulkan device.");
     return;
   }
+  // Pin strict-size reuse: the byte-budget checks below assert exact
+  // quarantine bytes that a wider-than-requested block would disturb.
+  setenv("MLX_OMARCHY_NO_CACHE_WIDE", "1", 1);
   auto s = default_stream(default_device());
   array w = ones({1}, float32, s);
   array y = zeros({128, 128}, float32, s);
@@ -3824,6 +4203,13 @@ TEST_CASE("one graph evaluation flushes when freed intermediates reach the byte 
   synchronize(s);
   auto& counters = omarchy::trace::counters();
   auto& alloc = omarchy::allocator();
+  // The 1 MiB byte budget counts every quarantined byte process-wide:
+  // buffers other tests left parked against an open batch would trip the
+  // flush early and skew the submission count. Drain them first.
+  for (int i = 0; i < 200 && alloc.has_quarantined(); ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  REQUIRE_FALSE(alloc.has_quarantined());
   size_t limit0 = alloc.set_memory_limit(16u << 20);
   uint64_t subs0 = counters.vk_submissions.load();
 
@@ -3844,6 +4230,7 @@ TEST_CASE("one graph evaluation flushes when freed intermediates reach the byte 
   for (int i = 0; i < 128 * 128; ++i) {
     CHECK_EQ(data[i], static_cast<float>(kAdds));
   }
+  unsetenv("MLX_OMARCHY_NO_CACHE_WIDE");
 }
 
 TEST_CASE("dependency-gated barriers keep hazard chains correct") {
@@ -4030,6 +4417,167 @@ TEST_CASE("dependency-gated barriers keep hazard chains correct") {
   alloc.free(dsp_dst);
   alloc.free(wr_src);
   alloc.free(wr_dst);
+}
+
+TEST_CASE("dispatch barriers stay compute-scoped unless the hazard touches transfer work") {
+  // Pins the barrier-kind contract of record_dispatch_barrier: a copy,
+  // fill or inline update recorded since the last full barrier does not
+  // by itself promote a later dispatch boundary to the full
+  // ALL_COMMANDS barrier. The compute-scoped form is selected when the
+  // hazard that fired the boundary does not overlap the recorded
+  // transfer accesses (RAW/WAW on a transfer write, WAR on a transfer
+  // read); a hazard that does overlap keeps the full barrier. Counted
+  // through trace::counters().barriers_compute_scoped, gated to the
+  // parts where select_compute_barrier admits the narrow form (discrete
+  // GPUs + G18G, or MLX_OMARCHY_COMPUTE_BARRIER=1).
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  const bool gated = []() {
+    const char* v = std::getenv("MLX_OMARCHY_GATED_BARRIERS");
+    if (v == nullptr) {
+      return true;
+    }
+    std::string t = v;
+    return t == "1" || t == "on" || t == "true" || t == "yes";
+  }();
+  if (!gated) {
+    skip("compute-scoped barrier selection only exists on the gated path.");
+    return;
+  }
+  auto& dev = omarchy::device();
+  const int cb_env = std::getenv("MLX_OMARCHY_COMPUTE_BARRIER") == nullptr
+      ? -1
+      : (std::string(std::getenv("MLX_OMARCHY_COMPUTE_BARRIER")) == "1" ? 1
+                                                                       : 0);
+  const bool compute_on = omarchy::select_compute_barrier(
+      dev.capabilities().device_name, dev.physical_type(), cb_env);
+  if (!compute_on) {
+    skip("this part keeps the full barrier for every dispatch boundary.");
+    return;
+  }
+  // Wave scheduling batches same-level nodes behind one boundary, so the
+  // expected counts differ between the replay and direct paths.
+  const bool wave_on = []() {
+    const char* v = std::getenv("MLX_OMARCHY_WAVE_SCHED");
+    if (v != nullptr) {
+      std::string t = v;
+      return t == "1" || t == "on" || t == "true" || t == "yes";
+    }
+    return omarchy::wave_sched_default_part(
+        omarchy::device().capabilities().device_name);
+  }();
+  auto& alloc = omarchy::allocator();
+  auto& counters = omarchy::trace::counters();
+  Stream s = new_stream(Device::gpu);
+  auto& encoder = omarchy::get_command_encoder(s);
+  constexpr size_t kBytes = 1 << 16;
+  constexpr uint32_t kFloats = kBytes / sizeof(float);
+  auto handle = [](auto& buf) {
+    return static_cast<omarchy::VulkanBuffer*>(buf.ptr())->buffer;
+  };
+  auto all_floats = [&](auto& buf, float v) {
+    auto* p = reinterpret_cast<float*>(
+        static_cast<omarchy::VulkanBuffer*>(buf.ptr())->data);
+    for (size_t i = 0; i < kFloats; ++i) {
+      if (p[i] != v) {
+        return false;
+      }
+    }
+    return true;
+  };
+  auto fill_dispatch = [&](auto& buf, float value) {
+    omarchy::ComputeParams params;
+    params.count = kFloats;
+    params.output_size = kFloats;
+    params.alpha = value;
+    std::array<omarchy::ComputeBinding, 1> bindings{
+        omarchy::ComputeBinding{
+            handle(buf), 0, kBytes, buf.ptr()}};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::FillF32,
+        bindings,
+        params,
+        omarchy::compute_dispatch_group_count(kFloats));
+  };
+
+  // Hazard excludes the recorded copy: dispatch WAW on an unrelated
+  // buffer after a copy takes the compute-scoped barrier.
+  auto act = alloc.malloc(kBytes);
+  auto tsrc = alloc.malloc(kBytes);
+  auto tdst = alloc.malloc(kBytes);
+  auto a0 = std::pair<uint64_t, uint64_t>(
+      counters.barriers_emitted.load(),
+      counters.barriers_compute_scoped.load());
+  fill_dispatch(act, 1.5f);
+  encoder.copy_buffer(handle(tsrc), handle(tdst), kBytes);
+  fill_dispatch(act, 2.5f);
+  encoder.commit();
+  encoder.synchronize();
+  CHECK(all_floats(act, 2.5f));
+  // (+1 for submit()'s unconditional readback barrier at commit.)
+  CHECK(counters.barriers_emitted.load() - a0.first == 2);
+  CHECK(counters.barriers_compute_scoped.load() - a0.second == 1);
+
+  // Hazard touches the transfer write: a dispatch overwriting the copy's
+  // destination keeps the full barrier.
+  auto b0 = std::pair<uint64_t, uint64_t>(
+      counters.barriers_emitted.load(),
+      counters.barriers_compute_scoped.load());
+  encoder.copy_buffer(handle(tsrc), handle(tdst), kBytes);
+  fill_dispatch(tdst, 4.5f);
+  encoder.commit();
+  encoder.synchronize();
+  CHECK(all_floats(tdst, 4.5f));
+  CHECK(counters.barriers_emitted.load() - b0.first == 2);
+  CHECK(counters.barriers_compute_scoped.load() - b0.second == 0);
+
+  // Hazard touches the transfer read: a dispatch overwriting the copy's
+  // source keeps the full barrier (WAR ordering preserved: the copy
+  // still lands the pre-fill bytes in tdst).
+  fill_dispatch(tsrc, 9.25f);
+  encoder.commit();
+  encoder.synchronize();
+  auto c0 = std::pair<uint64_t, uint64_t>(
+      counters.barriers_emitted.load(),
+      counters.barriers_compute_scoped.load());
+  encoder.copy_buffer(handle(tsrc), handle(tdst), kBytes);
+  fill_dispatch(tsrc, 8.5f);
+  encoder.commit();
+  encoder.synchronize();
+  CHECK(all_floats(tdst, 9.25f));
+  CHECK(all_floats(tsrc, 8.5f));
+  CHECK(counters.barriers_emitted.load() - c0.first == 2);
+  CHECK(counters.barriers_compute_scoped.load() - c0.second == 0);
+
+  // A transfer access survives a compute-scoped barrier it did not
+  // hazard on: the next boundary that does hazard on it is still full.
+  auto act2 = alloc.malloc(kBytes);
+  auto d0 = std::pair<uint64_t, uint64_t>(
+      counters.barriers_emitted.load(),
+      counters.barriers_compute_scoped.load());
+  encoder.copy_buffer(handle(tsrc), handle(tdst), kBytes);
+  fill_dispatch(act2, 1.0f);  // disjoint from the copy: skips
+  fill_dispatch(act2, 3.0f);  // WAW on act2 only
+  fill_dispatch(tdst, 6.5f);  // WAW on the copy's dst
+  encoder.commit();
+  encoder.synchronize();
+  CHECK(all_floats(tdst, 6.5f));
+  if (wave_on) {
+    // One boundary for the shared wave: the hazard touches transfer
+    // work, so it takes the full barrier.
+    CHECK(counters.barriers_emitted.load() - d0.first == 2);
+    CHECK(counters.barriers_compute_scoped.load() - d0.second == 0);
+  } else {
+    CHECK(counters.barriers_emitted.load() - d0.first == 3);
+    CHECK(counters.barriers_compute_scoped.load() - d0.second == 1);
+  }
+
+  alloc.free(act);
+  alloc.free(act2);
+  alloc.free(tsrc);
+  alloc.free(tdst);
 }
 
 TEST_CASE("CPU PD hold: default on for G13 parts other than G13C, env overrides") {
@@ -4237,8 +4785,7 @@ TEST_CASE("recycled block is not rewritten by the previous owner in flight") {
   array a_view(
       Shape{static_cast<int>(kBytes / sizeof(float))}, float32, nullptr, {});
   a_view.set_data(
-      a, a_view.size(), a_view.strides(), a_view.flags(), 0,
-      [](allocator::Buffer) {});
+      allocator::Data(a, [](allocator::Buffer) {}), a_view.size(), a_view.strides(), a_view.flags(), 0);
   for (int i = 0; i < 96; ++i) {
     e1.fill_buffer(a_buf->buffer, kP1, kBytes);
   }
@@ -4250,8 +4797,7 @@ TEST_CASE("recycled block is not rewritten by the previous owner in flight") {
   array b_view(
       Shape{static_cast<int>(kBytes / sizeof(float))}, float32, nullptr, {});
   b_view.set_data(
-      b, b_view.size(), b_view.strides(), b_view.flags(), 0,
-      [](allocator::Buffer) {});
+      allocator::Data(b, [](allocator::Buffer) {}), b_view.size(), b_view.strides(), b_view.flags(), 0);
   e2.fill_buffer(b_buf->buffer, kP2, kBytes);
   e2.commit();
   e2.synchronize();
@@ -4456,5 +5002,304 @@ TEST_CASE("boundary decision consumes the carried tracker (M2D-6)") {
           BoundaryDecision::Skip);
     CHECK(omarchy::boundary_decision(carried, {}, {&head_write, 1}) ==
           BoundaryDecision::Skip);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Replay recipe robustness: a stale Capture whose leaf/patch indexes land
+// outside the live node/input lists — or whose leaf input is lazy — must
+// abort cleanly so the caller falls back to eager. Regression coverage for
+// the decode_replay segfault on quantized_sdpa_decode tapes (B60): a lazy
+// tape input reached inputs[leaf.input_idx].buffer() and dereferenced a
+// null Data pointer inside buffer() before the vb==nullptr check.
+TEST_CASE("replay refuses a stale recipe instead of dereferencing bad inputs") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device");
+    return;
+  }
+  Stream s = new_stream(Device::gpu);
+  auto& enc = omarchy::get_command_encoder(s);
+  using Node = omarchy::CommandEncoder::PendingNode;
+  using Leaf = omarchy::CommandEncoder::ReplayLeaf;
+  using Patch = omarchy::CommandEncoder::ReplayPatch;
+  constexpr uint32_t kDst = omarchy::CommandEncoder::kReplayDstSlot;
+
+  array live = mlx::core::zeros({4}, int32);
+  live.eval();
+  REQUIRE(live.data_shared_ptr() != nullptr);
+  array lazy = mlx::core::ones({4}, int32) + mlx::core::ones({4}, int32);
+  REQUIRE(lazy.data_shared_ptr() == nullptr);
+
+  // Leaf input_idx past the live inputs: the recipe was built against
+  // more caller inputs than this call carries.
+  {
+    omarchy::CommandEncoder::Capture cap;
+    cap.nodes.push_back(Node{});
+    cap.leaves.push_back(Leaf{0, kDst, 9, VK_NULL_HANDLE, {}});
+    CHECK_FALSE(enc.replay(cap, {live}));
+  }
+  // Leaf input lazy: no storage yet — buffer() would deref a null Data.
+  {
+    omarchy::CommandEncoder::Capture cap;
+    cap.nodes.push_back(Node{});
+    cap.leaves.push_back(Leaf{0, kDst, 0, VK_NULL_HANDLE, {}});
+    CHECK_FALSE(enc.replay(cap, {lazy}));
+    CHECK_FALSE(enc.replay(cap, {}));
+  }
+  // Leaf node_idx past the recipe's node list.
+  {
+    omarchy::CommandEncoder::Capture cap;
+    cap.nodes.push_back(Node{});
+    cap.leaves.push_back(Leaf{7, kDst, 0, VK_NULL_HANDLE, {}});
+    CHECK_FALSE(enc.replay(cap, {live}));
+  }
+  // A transfer-sentinel slot on a dispatch node is out of contract.
+  {
+    omarchy::CommandEncoder::Capture cap;
+    Node nd;
+    nd.kind = Node::Kind::Dispatch;
+    nd.binding_count = 1;
+    cap.nodes.push_back(nd);
+    cap.leaves.push_back(Leaf{0, 1, 0, VK_NULL_HANDLE, {}});
+    CHECK_FALSE(enc.replay(cap, {live}));
+  }
+  // Patch dim input_idx past the live inputs.
+  {
+    omarchy::CommandEncoder::Capture cap;
+    cap.nodes.push_back(Node{});
+    Patch p;
+    p.node_idx = 0;
+    p.dims.push_back({9, 0, 1, 4, 1});
+    cap.patches.push_back(p);
+    CHECK_FALSE(enc.replay(cap, {live}));
+  }
+  // Patch node_idx past the recipe's node list (dim itself valid).
+  {
+    omarchy::CommandEncoder::Capture cap;
+    cap.nodes.push_back(Node{});
+    Patch p;
+    p.node_idx = 9;
+    p.dims.push_back({0, 0, 1, 4, 1});
+    cap.patches.push_back(p);
+    CHECK_FALSE(enc.replay(cap, {live}));
+  }
+}
+
+TEST_CASE("chain kick follows the flush budget unless the env pins a cadence") {
+  using omarchy::import_replay::chain_kick_due;
+  // Unset (-1): the eager flush budget alone decides.
+  CHECK_FALSE(chain_kick_due(-1, 1, false));
+  CHECK_FALSE(chain_kick_due(-1, 100, false));
+  CHECK(chain_kick_due(-1, 1, true));
+  // 0: never, even over budget (the single-submission baseline arm).
+  CHECK_FALSE(chain_kick_due(0, 1, true));
+  CHECK_FALSE(chain_kick_due(0, 100, true));
+  // N: after N copies, or earlier when the budget is reached.
+  CHECK(chain_kick_due(1, 1, false));
+  CHECK_FALSE(chain_kick_due(3, 2, false));
+  CHECK(chain_kick_due(3, 3, false));
+  CHECK(chain_kick_due(3, 1, true));
+}
+
+// The eager evaluator flushes on encoder.nodes() and encoder.batch_work().
+// A replay that left both untouched hid its whole batch from those budgets.
+TEST_CASE("replay counts its nodes and dispatch work in the open batch") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device");
+    return;
+  }
+  Stream s = default_stream(Device::gpu);
+  array a = mlx::core::ones({64}, float32, s);
+  array b = mlx::core::ones({64}, float32, s);
+  a.eval();
+  b.eval();
+  array c = mlx::core::add(a, b, s);
+  auto& enc = omarchy::get_command_encoder(s);
+  enc.begin_capture({});
+  c.eval();
+  auto cap = enc.end_capture();
+  REQUIRE(cap != nullptr);
+  enc.synchronize();
+  REQUIRE(enc.nodes() == 0);
+  REQUIRE(enc.batch_work() == 0);
+
+  uint64_t work = 0;
+  for (const auto& node : cap->nodes) {
+    if (node.kind == omarchy::CommandEncoder::PendingNode::Kind::Dispatch) {
+      work += static_cast<uint64_t>(node.group_count_x) * node.group_count_y *
+          node.group_count_z;
+    }
+  }
+  REQUIRE(work > 0);
+  REQUIRE(enc.replay(*cap, {}));
+  CHECK(enc.nodes() == static_cast<int>(cap->nodes.size()));
+  CHECK(enc.batch_work() == work);
+  enc.synchronize();
+  CHECK(enc.nodes() == 0);
+  CHECK(c.data<float>()[0] == 2.0f);
+}
+
+// A flush in the middle of a submission records a full barrier before its
+// wave-0 nodes. barriers_emitted must count it: chained replay flushes once
+// per copy, and a barrier census of call_chain read one barrier low per copy.
+TEST_CASE("a mid-submission flush counts its head barrier") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device");
+    return;
+  }
+  Stream s = default_stream(Device::gpu);
+  array a = mlx::core::ones({64}, float32, s);
+  array b = mlx::core::ones({64}, float32, s);
+  a.eval();
+  b.eval();
+  array c = mlx::core::add(a, b, s);
+  auto& enc = omarchy::get_command_encoder(s);
+  enc.begin_capture({});
+  c.eval();
+  auto cap = enc.end_capture();
+  REQUIRE(cap != nullptr);
+  enc.synchronize();
+
+  auto& barriers = omarchy::trace::counters().barriers_emitted;
+  REQUIRE(enc.replay(*cap, {}));
+  const uint64_t before = barriers.load();
+  // One wave, so the only barrier this flush records is its head.
+  REQUIRE(enc.replay(*cap, {}));
+  CHECK(barriers.load() - before == 1);
+  enc.synchronize();
+  CHECK(c.data<float>()[0] == 2.0f);
+}
+
+// call_chain applies the eager work budget at copy boundaries. With the
+// budget at one work-group, every copy but the last ends its submission.
+// The split is scheduling only: tokens and state match per-token calls.
+TEST_CASE("chained replay kicks at the work budget and keeps its outputs") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device");
+    return;
+  }
+  auto i32v = [](int32_t v) { return array(&v, {1}, int32); };
+  auto fresh_state = [] {
+    array st = mlx::core::zeros({8}, float32);
+    st.eval();
+    return st;
+  };
+  // tok' = tok + pos, state[pos] = tok': token feedback plus a slice
+  // update whose index is the per-copy pos leaf.
+  auto step = [](const Args& in) -> std::vector<array> {
+    array tok = astype(add(in[0], in[1]), int32);
+    return {tok, slice_update(in[2], astype(tok, float32), in[1], {0})};
+  };
+  const std::string path =
+      "/tmp/omarchy_chain_kick_" + std::to_string(getpid()) + ".mlxfn";
+  export_function(path, step, {i32v(3), i32v(3), fresh_state()}, true);
+  auto fn = import_function(path);
+  std::remove(path.c_str());
+  for (int i = 0; i < 2; ++i) {
+    auto warm = fn({i32v(3), i32v(3), fresh_state()});
+    warm[0].eval();
+    warm[1].eval();
+  }
+
+  constexpr int K = 4;
+  std::vector<int32_t> want_toks;
+  std::vector<float> want_state;
+  {
+    array tok = i32v(3);
+    array st = fresh_state();
+    for (int k = 0; k < K; ++k) {
+      auto out = fn({tok, i32v(k), st});
+      out[0].eval();
+      out[1].eval();
+      want_toks.push_back(out[0].item<int32_t>());
+      tok = out[0];
+      st = out[1];
+    }
+    want_state.assign(st.data<float>(), st.data<float>() + 8);
+  }
+
+  auto& commits = omarchy::trace::counters().commit_calls_with_work;
+  // Budget 0 is uncapped: one submission. Budget 1: one per copy.
+  const std::pair<long long, uint64_t> arms[] = {{0, 1}, {1, K}};
+  for (const auto& [budget, submissions] : arms) {
+    CAPTURE(budget);
+    const std::vector<array> inputs = {i32v(3), i32v(0), fresh_state()};
+    omarchy::batch_work_budget_test_override().store(budget);
+    const uint64_t before = commits.load();
+    auto outs = fn.call_chain(inputs, 0, 1, 0, K);
+    const uint64_t made = commits.load() - before;
+    omarchy::batch_work_budget_test_override().store(-1);
+    REQUIRE(outs.size() == static_cast<size_t>(K + 2));
+    CHECK(made == submissions);
+    for (auto& o : outs) {
+      o.eval();
+    }
+    for (int k = 0; k < K; ++k) {
+      CHECK(outs[k].item<int32_t>() == want_toks[k]);
+    }
+    const float* st = outs[K + 1].data<float>();
+    CHECK(std::vector<float>(st, st + 8) == want_state);
+  }
+}
+
+// call_chain recycles token snapshots through two alternating pools per
+// entry: a pipelined caller holding call N's token arrays must still
+// read call N's values after issuing call N+1 (which writes the other
+// pool). The probe add forces a fresh GPU read of the held buffer, so
+// the check cannot pass on a cached host copy.
+TEST_CASE("chained replay token outputs survive the next call") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device");
+    return;
+  }
+  auto i32v = [](int32_t v) { return array(&v, {1}, int32); };
+  auto fresh_state = [] {
+    array st = mlx::core::zeros({8}, float32);
+    st.eval();
+    return st;
+  };
+  auto step = [](const Args& in) -> std::vector<array> {
+    array tok = astype(add(in[0], in[1]), int32);
+    return {tok, slice_update(in[2], astype(tok, float32), in[1], {0})};
+  };
+  const std::string path =
+      "/tmp/omarchy_chain_pool_" + std::to_string(getpid()) + ".mlxfn";
+  export_function(path, step, {i32v(3), i32v(3), fresh_state()}, true);
+  auto fn = import_function(path);
+  std::remove(path.c_str());
+  for (int i = 0; i < 2; ++i) {
+    auto warm = fn({i32v(3), i32v(3), fresh_state()});
+    warm[0].eval();
+    warm[1].eval();
+  }
+
+  constexpr int K = 4;
+  auto outs1 = fn.call_chain({i32v(3), i32v(0), fresh_state()}, 0, 1, 0, K);
+  REQUIRE(outs1.size() == static_cast<size_t>(K + 2));
+  for (auto& o : outs1) {
+    o.eval();
+  }
+  std::vector<int32_t> first;
+  for (int k = 0; k < K; ++k) {
+    first.push_back(outs1[k].item<int32_t>());
+  }
+
+  auto outs2 = fn.call_chain(
+      {i32v(100), i32v(0), fresh_state()}, 0, 1, 0, K);
+  REQUIRE(outs2.size() == static_cast<size_t>(K + 2));
+  for (auto& o : outs2) {
+    o.eval();
+  }
+  std::vector<int32_t> second;
+  for (int k = 0; k < K; ++k) {
+    second.push_back(outs2[k].item<int32_t>());
+  }
+  REQUIRE(first != second);
+
+  for (int k = 0; k < K; ++k) {
+    CAPTURE(k);
+    auto probe = astype(add(outs1[k], i32v(0)), int32);
+    probe.eval();
+    CHECK(probe.item<int32_t>() == first[k]);
   }
 }

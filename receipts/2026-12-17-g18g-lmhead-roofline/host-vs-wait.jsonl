@@ -1,0 +1,5 @@
+{"label": "tiny_x1", "host_ms": 0.0042, "host_cpu_ms": 0.0042, "wait_ms": 3.0444, "wait_cpu_ms": 0.0162, "total_ms": 3.0486}
+{"label": "tiny_x200", "host_ms": 0.2507, "host_cpu_ms": 0.2504, "wait_ms": 6.5052, "wait_cpu_ms": 0.3716, "total_ms": 6.7559}
+{"label": "tiny_x400", "host_ms": 0.5319, "host_cpu_ms": 0.5229, "wait_ms": 11.1088, "wait_cpu_ms": 0.7257, "total_ms": 11.6407}
+{"label": "big_alone", "host_ms": 0.0075, "host_cpu_ms": 0.0113, "wait_ms": 5.1035, "wait_cpu_ms": 0.0184, "total_ms": 5.111}
+{"label": "big_plus_tiny_x200", "host_ms": 0.2675, "host_cpu_ms": 0.2663, "wait_ms": 8.4497, "wait_cpu_ms": 0.385, "total_ms": 8.7172}

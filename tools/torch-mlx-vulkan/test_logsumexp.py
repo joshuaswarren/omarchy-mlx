@@ -20,7 +20,21 @@ def test_logsumexp():
             w = want.numpy()
             assert g.shape == w.shape, (dim, keepdim, g.shape, w.shape)
             assert np.allclose(g, w, rtol=1e-4, atol=1e-4), (dim, keepdim)
-    print("test_logsumexp PASS: fp32 x dims x keepdim")
+    # bf16 leg: same dims x keepdim sweep. torch CPU logsumexp runs the
+    # reduction in fp32 opmath and rounds once to bf16; the mlx path does
+    # the same, so the comparison is fp32-vs-fp32 underneath two bf16
+    # roundings plus opmath drift — rtol=5e-2 covers ~8 bf16 ulps at the
+    # |out| ~ 5-15 this input produces while still catching a wrong axis.
+    xb = mx.array(x).astype(mx.bfloat16)
+    for dim in (0, 1, 2, -1, (0, 2)):
+        for keepdim in (False, True):
+            got = mlx_vulkan._FUNC_SPECS["logsumexp"](xb, dim=dim, keepdim=keepdim)
+            want = torch.logsumexp(torch.tensor(x).bfloat16(), dim=dim, keepdim=keepdim)
+            g = np.array(got, dtype=np.float32)
+            w = want.float().numpy()
+            assert g.shape == w.shape, ("bf16", dim, keepdim, g.shape, w.shape)
+            assert np.allclose(g, w, rtol=5e-2, atol=1e-1), ("bf16", dim, keepdim)
+    print("test_logsumexp PASS: fp32 + bf16 x dims x keepdim")
 
 
 if __name__ == "__main__":

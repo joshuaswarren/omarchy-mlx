@@ -1,0 +1,19 @@
+#version 450
+// Matmul stand-in: stream a weight window (DRAM-bound), dot with a pre-normed y.
+layout(local_size_x = 256) in;
+layout(std430, binding = 0) buffer W { uvec4 w[]; };
+layout(std430, binding = 3) buffer Y { float y[]; };
+layout(std430, binding = 4) buffer O { float o[]; };
+layout(push_constant) uniform P { uint nvec; uint base; } p;
+void main() {
+  uint gid = gl_GlobalInvocationID.x;
+  uint stride = gl_NumWorkGroups.x * 256u;
+  float acc = 0.0;
+  for (uint i = gid; i < p.nvec; i += stride) {
+    uvec4 v = w[p.base + i];
+    uint k = (i * 4u) & 4095u;
+    acc += float(v.x & 255u) * y[k] + float(v.y & 255u) * y[(k + 1u) & 4095u]
+         + float(v.z & 255u) * y[(k + 2u) & 4095u] + float(v.w & 255u) * y[(k + 3u) & 4095u];
+  }
+  o[gid] = acc;
+}

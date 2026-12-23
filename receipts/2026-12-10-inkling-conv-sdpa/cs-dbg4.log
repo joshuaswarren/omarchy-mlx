@@ -1,0 +1,9 @@
+c2d7d63682670cff17bc6f7bee7dda565566c4996cb6cfc3b331d34a9a87289f  cs_dbg4.py
+38c3a99a61ee88fbbea4388c72901c75e8a8f3130eff4a9531f07f8b4344646a  decode_steady.py
+kernel 7.3.0-6-2-egpu-ARCH boot [redacted-uuid]
+call {"qk_t": 22.627416997969522, "rel_t": 8.0, "conv": 0.4472135954999579, "eps": 1e-06, "scale": 0.08838834764831845, "window": 1024, "offset": 32, "step": 3, "call": 2} differing elements per head {16: 15}
+intermediate shapes {'qn': [1, 1, 24, 128], 'kn': [1, 1, 8, 128], 'vn': [1, 1, 8, 128], 'rn': [1, 1, 24, 16], 'mask': [1, 24, 1, 33]}
+MATCH {"part": "qn", "index": 2049, "ulp": 1, "unravel": [0, 0, 16, 1]}
+hits 1
+exit 0
+== done

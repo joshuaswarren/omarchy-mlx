@@ -7,9 +7,13 @@
 // uplo-mirrored dense A and converges to the diagonal; the vectors buffer
 // starts at identity and accumulates the rotations. Convergence criterion:
 // a sweep that performs no rotation, where |a_pq| below eps-scaled
-// thresholds is zeroed instead of rotated; the host raises a named error
-// through status 3 when the 60-sweep cap is hit, never a silently wrong
-// answer. Eigenvalues sort ascending through a shared permutation, applied
+// thresholds is zeroed instead of rotated, or whose largest pair-relative
+// defect is at most 1e-6. The rotated pair is written back as one value so
+// the work matrix stays exactly symmetric; without that a block of
+// rounding noise never settles (see the write below). The host raises a
+// named error through status 3 when the 60-sweep cap is hit, never a
+// silently wrong answer. Eigenvalues sort ascending through a shared
+// permutation, applied
 // to the values output and, when vectors are requested, staged through the
 // finished work buffer.
 //
@@ -76,13 +80,17 @@ void main() {
   bool compute_ev = params.operation == 1u;
   bool upper = (params.flags & 1u) != 0u;
 
-  // Mirror the stored triangle into a full symmetric matrix.
+  // Mirror the stored triangle into the opposite triangle without
+  // self-writing stored entries (avoids concurrent read/write races on
+  // the retained triangle).
   for (uint idx = tid; idx < n * n; idx += 256u) {
     uint r = idx / n;
     uint c = idx % n;
     uint rr = upper ? min(r, c) : max(r, c);
     uint cc = upper ? max(r, c) : min(r, c);
-    work.values[base + idx] = work.values[base + rr * n + cc];
+    if (rr != r || cc != c) {
+      work.values[base + idx] = work.values[base + rr * n + cc];
+    }
   }
   if (compute_ev) {
     // The vectors buffer starts at identity and accumulates the rotations.
@@ -118,18 +126,39 @@ void main() {
           float apq = work.values[base + p * n + q];
           // Pair-relative off-diagonal measure: drives both the skip
           // threshold and the sweep convergence test, so f32 rounding
-          // noise around the threshold cannot spin forever.
-          float scale = 0.5f * (abs(app) + abs(aqq));
-          float defect = (scale > 0.0f) ? abs(apq) / scale : 0.0f;
-          rot_defect = max(rot_defect, defect);
-          if (apq == 0.0 || defect <= 1.1920929e-7f) {
+          // noise around the threshold cannot spin forever. When both
+          // diagonals are zero (e.g. hollow/anti-diagonal symmetric
+          // matrices), any nonzero off-diagonal must still rotate.
+          // Using max(|app|, |aqq|) avoids sum overflow near f32 max,
+          // and prescaling huge denominators avoids rcp() subnormal
+          // flush-to-zero above ~1/FLT_MIN (8.5e37).
+          float scale = max(abs(app), abs(aqq));
+          float defect = 0.0f;
+          if (apq != 0.0f) {
+            if (scale == 0.0f) {
+              defect = 1.0f;
+            } else if (abs(apq) <= 1.1920929e-7f * scale) {
+              defect = 0.0f;
+            } else {
+              defect = (scale > 1e30f)
+                  ? ldexp(abs(apq), -64) / ldexp(scale, -64)
+                  : abs(apq) / scale;
+            }
+          }
+            rot_defect = max(rot_defect, defect);
+            if (apq == 0.0f || defect <= 1.1920929e-7f) {
             // Off-diagonal already negligible: pin it to exact zero.
             work.values[base + p * n + q] = 0.0;
             work.values[base + q * n + p] = 0.0;
             rot_c = 1.0;
             rot_s = 0.0;
           } else {
-            float tau = (aqq - app) / (2.0 * apq);
+            precise float half_aqq = 0.5f * aqq;
+            precise float half_app = 0.5f * app;
+            precise float num = half_aqq - half_app;
+            float tau = (abs(apq) > 1e30f)
+                ? ldexp(num, -64) / ldexp(apq, -64)
+                : num / apq;
             float t = (tau >= 0.0)
                 ? 1.0 / (tau + sqrt(1.0 + tau * tau))
                 : -1.0 / (-tau + sqrt(1.0 + tau * tau));
@@ -142,6 +171,9 @@ void main() {
         barrier();
         float c = rot_c;
         float s = rot_s;
+        // Wait for every lane to read rot_c/rot_s before lane 0 can advance
+        // to the next (p, q) pair on a skipped rotation (s == 0.0).
+        barrier();
         // Apply whenever a rotation was computed. Gating on c != 1.0 is
         // wrong: for a tiny-but-above-pin-threshold apq, c rounds to 1.0f
         // while s still carries the correction, and skipping here stalls
@@ -173,15 +205,32 @@ void main() {
               vectors.values[base + i * n + p] = c * x - s * y;
               vectors.values[base + i * n + q] = s * x + c * y;
             }
+              memoryBarrierBuffer();
+              barrier();
+            }
+            // The rotated pair gets one value. The two passes compute
+            // work[p][q] and work[q][p] through different float expressions;
+            // where terms of size S cancel they differ by ~eps * S, and the
+            // matrix is no longer symmetric. The next rotation of that pair
+            // reads only work[p][q] and cannot zero it, so a block whose
+            // entries are all rounding noise (an exactly rank-deficient
+            // matrix after its first sweep) keeps rotating to the 60-sweep
+            // cap. Every other entry stays symmetric by construction: the
+            // column and row passes apply the same expression to the same
+            // two inputs. An absolute test against the matrix scale is not
+            // the answer: beside one large entry it stops a sweep while a
+            // well-scaled block still has off-diagonals of its own size.
+            if (tid == 0u) {
+              work.values[base + q * n + p] = work.values[base + p * n + q];
+            }
             memoryBarrierBuffer();
             barrier();
           }
         }
       }
-    }
-    if (tid == 0u && (rot_count == 0u || rot_defect <= 1e-6f)) {
-      converged = 1u;
-    }
+      if (tid == 0u && (rot_count == 0u || rot_defect <= 1e-6f)) {
+        converged = 1u;
+      }
       memoryBarrierBuffer();
     barrier();
     if (converged == 1u) {

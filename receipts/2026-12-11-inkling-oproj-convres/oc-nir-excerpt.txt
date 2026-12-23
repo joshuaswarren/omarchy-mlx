@@ -1,0 +1,61 @@
+# Driver code (AGX_MESA_DEBUG=shaders, MESA_SHADER_CACHE_DISABLE=true) of the fold test case on the 13-inch M1
+# (vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3): the chunk partial's eight-term sum of subgroup
+# sums-of-squares. The second vec4 load holds subgroups 4-7 as .x .y .z .w.
+
+## 7fca9871 InklingPostAttnConvNormSplitSg32BF16, source_blake3 {0x3b2700e9, 0x13f24b17, 0xa7641e2d, 0x29a0ff6a, 0xf1f26a41, 0x8dc737b7, 0x50d91a83, 0x4c63f963}: inexact, reassociated to 0,1,2,3,7,4,5,6
+        con 32x4  %766 = @load_shared (%765 (0x0)) (base=0, access=speculatable, align_mul=1073741824, align_offset=0)
+        con 32    %767 = fadd %766.x, %766.y
+        con 32    %768 = fadd %767, %766.z
+        con 32    %769 = fadd %768, %766.w
+        con 32x4  %770 = @load_shared (%765 (0x0)) (base=16, access=speculatable, align_mul=1073741824, align_offset=16)
+        con 32    %771 = fadd %769, %770.w
+        con 32    %772 = fadd %771, %770.x
+        con 32    %773 = fadd %772, %770.y
+        con 32    %774 = fadd %770.z, %773
+
+## 7fca9871 DepthAttentionVec4ApplyFoldRecomputeSg32F32, source_blake3 {0x30581bc0, 0x12249608, 0xde2d9f7f, 0xc7cef0c3, 0xfdd17377, 0x82f95ac2, 0x31adfa25, 0x18d9ba57}: exact, 0..7 (the mismatch)
+                32x4  %102 = @load_shared (%101) (base=0, access=speculatable, align_mul=32, align_offset=0)
+                32    %103 = fadd %102.x, %102.y // exact
+                32    %104 = fadd %103, %102.z // exact
+                32    %105 = fadd %104, %102.w // exact
+                32x4  %106 = @load_shared (%101) (base=16, access=speculatable, align_mul=32, align_offset=16)
+                32    %107 = fadd %105, %106.x // exact
+                32    %108 = fadd %107, %106.y // exact
+                32    %109 = fadd %108, %106.z // exact
+                32    %110 = fadd %109, %106.w // exact
+                32    %111 = fadd %97, %110 // exact
+
+## aa308c09 InklingPostAttnConvNormSplitSg32BF16, source_blake3 {0x88226d37, 0xf735497d, 0x5b262a4d, 0x49fd4a80, 0xd422aba5, 0x8e7b46bc, 0x092a1296, 0x5922b7db}: exact, 0,1,2,3,7,4,5,6
+        con 32x4  %766 = @load_shared (%765 (0x0)) (base=0, access=speculatable, align_mul=1073741824, align_offset=0)
+        con 32    %767 = fadd %766.x, %766.y // exact
+        con 32    %768 = fadd %767, %766.z // exact
+        con 32    %769 = fadd %768, %766.w // exact
+        con 32x4  %770 = @load_shared (%765 (0x0)) (base=16, access=speculatable, align_mul=1073741824, align_offset=16)
+        con 32    %771 = fadd %769, %770.w // exact
+        con 32    %772 = fadd %771, %770.x // exact
+        con 32    %773 = fadd %772, %770.y // exact
+        con 32    %774 = fadd %773, %770.z // exact
+
+## aa308c09 DepthAttentionVec4ApplyFoldRecomputeSg32F32, source_blake3 {0xe211d03a, 0xeed3fa41, 0x6d4926c9, 0x2239b38b, 0x733b132b, 0x2ab69eac, 0xeec74704, 0xc1fd692d}: exact, 0,1,2,3,7,4,5,6
+                32x4  %102 = @load_shared (%101) (base=0, access=speculatable, align_mul=32, align_offset=0)
+                32    %103 = fadd %102.x, %102.y // exact
+                32    %104 = fadd %103, %102.z // exact
+                32    %105 = fadd %104, %102.w // exact
+                32x4  %106 = @load_shared (%101) (base=16, access=speculatable, align_mul=32, align_offset=16)
+                32    %107 = fadd %105, %106.w // exact
+                32    %108 = fadd %107, %106.x // exact
+                32    %109 = fadd %108, %106.y // exact
+                32    %110 = fadd %109, %106.z // exact
+                32    %111 = fadd %97, %110 // exact
+
+## aa308c09 DepthAttentionNormVec4ApplyFoldRecomputeSg32BF16, source_blake3 {0x04d2a6df, 0x10a31f10, 0x68969772, 0x346f2f95, 0x359f95c1, 0x9c17f6ef, 0x79b024bd, 0xd073d328}: exact, 0,1,2,3,7,4,5,6
+                32x4   %103 = @load_shared (%102) (base=0, access=speculatable, align_mul=32, align_offset=0)
+                32     %104 = fadd %103.x, %103.y // exact
+                32     %105 = fadd %104, %103.z // exact
+                32     %106 = fadd %105, %103.w // exact
+                32x4   %107 = @load_shared (%102) (base=16, access=speculatable, align_mul=32, align_offset=16)
+                32     %108 = fadd %106, %107.w // exact
+                32     %109 = fadd %108, %107.x // exact
+                32     %110 = fadd %109, %107.y // exact
+                32     %111 = fadd %110, %107.z // exact
+                32     %112 = fadd %98, %111 // exact

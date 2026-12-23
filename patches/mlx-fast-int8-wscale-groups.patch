@@ -1,35 +1,8 @@
---- a/mlx/fast.h
-+++ b/mlx/fast.h
-@@ -379,7 +379,13 @@
- // Y[m, n] = bf16(bias[n] + sum_g xscale[m, g] * wscale[n] *
- //                sum_{k in g} int(x[m, k]) * int(w[n, k])),
- // where the inner sum is exact in int32 and the group terms accumulate in
--// float32. ``swiglu`` expects w of shape [2N, K] with gate rows first and
-+// float32. ``wscale`` may instead carry per-group weight scales [N,
-+// K / group] (swiglu: [2N, K / group]); the same ``group`` splits weight
-+// scales and activation scales, and each group term then forms the scale
-+// product xscale[m, g] * wscale[n, g] in float before multiplying
-+// float(dot_g), accumulating over g in float32 in increasing g:
-+// Y[m, n] = bf16(bias[n] + sum_g (xscale[m, g] * wscale[n, g]) * dot_g).
-+// ``swiglu`` expects w of shape [2N, K] with gate rows first and
- // returns silu(gate) * value in float32 before the single bfloat16 round.
- // Reference: TensorFold MiniMax-H3 kernels (Apache-2.0), re-implemented.
- MLX_API array int8_matmul(
-@@ -414,7 +420,10 @@
- 
- // Expert-grouped symmetric-int8 matmul for MoE prefill (sorted or unsorted
- // expert indices). x is int8 [..., K] (e.g. [B, 1, K] or [B, K]), xscale is
--// float32 [..., K / group], w is int8 [E, N, K], wscale is float32 [E, N],
-+// float32 [..., K / group], w is int8 [E, N, K], wscale is float32 [E, N]
-+// or per-group [E, N, K / group] (the same ``group`` splits weight scales;
-+// each group term forms the scale product before multiplying the exact
-+// int32 dot, as in fast::int8_matmul),
- // rhs_indices is uint32/int32 [B]. Returns bfloat16 [..., N].
- MLX_API array gather_int8_matmul(
-     const array& x,
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index c2951ed..3e913b3 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -3008,7 +3008,8 @@
+@@ -3223,7 +3223,8 @@ bool GreedyHighBits::is_equivalent(const Primitive& other) const {
  
  bool Int8Matmul::is_equivalent(const Primitive& other) const {
    const auto& p = static_cast<const Int8Matmul&>(other);
@@ -39,7 +12,7 @@
  }
  
  array int8_matmul(
-@@ -3058,12 +3059,22 @@
+@@ -3273,12 +3274,22 @@ array int8_matmul(
      throw std::invalid_argument(
          "[int8_matmul] xscale must have shape [..., K / group].");
    }
@@ -66,7 +39,7 @@
      // Exact per group: int8 values cast to float32, an in-group dot of
      // integers with magnitude at most 127*127*group, which float32
      // represents exactly for group <= 131072, and float32 group sums
-@@ -3073,14 +3084,26 @@
+@@ -3288,14 +3299,26 @@ array int8_matmul(
      int rows = xf.shape(0);
      int k_dim = xf.shape(1);
      int groups = k_dim / group;
@@ -95,7 +68,7 @@
            s);
        acc = add(acc, multiply(partial, scale, s), s);
      }
-@@ -3102,7 +3125,7 @@
+@@ -3317,7 +3340,7 @@ array int8_matmul(
    auto outputs = array::make_arrays(
        {std::move(out_shape)},
        {bfloat16},
@@ -104,7 +77,7 @@
        std::move(inputs));
    return std::move(outputs[0]);
  }
-@@ -3209,7 +3232,8 @@
+@@ -3465,7 +3488,8 @@ std::vector<array> quantize_int8_act(
  
  bool GatherInt8Matmul::is_equivalent(const Primitive& other) const {
    const auto& p = static_cast<const GatherInt8Matmul&>(other);
@@ -114,7 +87,7 @@
  }
  
  array gather_int8_matmul(
-@@ -3222,9 +3246,10 @@
+@@ -3478,9 +3502,10 @@ array gather_int8_matmul(
      bool sorted_indices,
      StreamOrDevice s_) {
    auto s = to_stream(s_);
@@ -127,7 +100,7 @@
    }
    int k = x.shape(-1);
    int num_experts = w.shape(0);
-@@ -3233,14 +3258,19 @@
+@@ -3489,14 +3514,19 @@ array gather_int8_matmul(
      throw std::invalid_argument(
          "[gather_int8_matmul] w.shape(2) must equal x.shape(-1).");
    }
@@ -151,7 +124,7 @@
    if (x.dtype() != int8 || w.dtype() != int8) {
      throw std::invalid_argument(
          "[gather_int8_matmul] x and w must be int8.");
-@@ -3268,16 +3298,24 @@
+@@ -3524,16 +3554,24 @@ array gather_int8_matmul(
      throw std::invalid_argument(
          "[gather_int8_matmul] xscale must have shape [..., K / group].");
    }
@@ -179,7 +152,7 @@
      array acc = zeros({static_cast<int>(rows), n}, float32, s);
      for (int g = 0; g < groups; ++g) {
        array xg = slice(xf, {0, g * group}, {static_cast<int>(rows), (g + 1) * group}, s);
-@@ -3285,9 +3323,23 @@
+@@ -3541,9 +3579,23 @@ array gather_int8_matmul(
        array partial = squeeze(
            matmul(expand_dims(xg, 1, s), transpose(wg, {0, 2, 1}, s), s), 1, s);
        array xs_g = slice(xsf, {0, g}, {static_cast<int>(rows), g + 1}, s);
@@ -197,15 +170,15 @@
 +      } else {
 +        acc = add(acc, multiply(partial, xs_g, s), s);
 +      }
-     }
--    acc = multiply(acc, ws_sel, s);
++    }
 +    if (!wscale_groups) {
 +      acc = multiply(acc, take(in[3], idx, 0, s), s);
-+    }
+     }
+-    acc = multiply(acc, ws_sel, s);
      Shape out_sh(in[0].shape().begin(), in[0].shape().end() - 1);
      out_sh.push_back(n);
      return std::vector<array>{reshape(astype(acc, bfloat16, s), out_sh, s)};
-@@ -3303,7 +3355,8 @@
+@@ -3559,7 +3611,8 @@ array gather_int8_matmul(
    auto outputs = array::make_arrays(
        {std::move(out_shape)},
        {bfloat16},
@@ -215,9 +188,42 @@
        std::move(inputs));
    return std::move(outputs[0]);
  }
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 45c04fa..1ac4930 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -394,7 +394,13 @@ MLX_API array greedy_high_bits(
+ // Y[m, n] = bf16(bias[n] + sum_g xscale[m, g] * wscale[n] *
+ //                sum_{k in g} int(x[m, k]) * int(w[n, k])),
+ // where the inner sum is exact in int32 and the group terms accumulate in
+-// float32. ``swiglu`` expects w of shape [2N, K] with gate rows first and
++// float32. ``wscale`` may instead carry per-group weight scales [N,
++// K / group] (swiglu: [2N, K / group]); the same ``group`` splits weight
++// scales and activation scales, and each group term then forms the scale
++// product xscale[m, g] * wscale[n, g] in float before multiplying
++// float(dot_g), accumulating over g in float32 in increasing g:
++// Y[m, n] = bf16(bias[n] + sum_g (xscale[m, g] * wscale[n, g]) * dot_g).
++// ``swiglu`` expects w of shape [2N, K] with gate rows first and
+ // returns silu(gate) * value in float32 before the single bfloat16 round.
+ // Reference: TensorFold MiniMax-H3 kernels (Apache-2.0), re-implemented.
+ MLX_API array int8_matmul(
+@@ -441,7 +447,10 @@ inline std::vector<array> quantize_int8_act(
+ 
+ // Expert-grouped symmetric-int8 matmul for MoE prefill (sorted or unsorted
+ // expert indices). x is int8 [..., K] (e.g. [B, 1, K] or [B, K]), xscale is
+-// float32 [..., K / group], w is int8 [E, N, K], wscale is float32 [E, N],
++// float32 [..., K / group], w is int8 [E, N, K], wscale is float32 [E, N]
++// or per-group [E, N, K / group] (the same ``group`` splits weight scales;
++// each group term forms the scale product before multiplying the exact
++// int32 dot, as in fast::int8_matmul),
+ // rhs_indices is uint32/int32 [B]. Returns bfloat16 [..., N].
+ MLX_API array gather_int8_matmul(
+     const array& x,
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 03d6bc2..53a7a6e 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -554,10 +554,12 @@
+@@ -614,10 +614,12 @@ class Int8Matmul : public Custom {
        Stream stream,
        std::function<std::vector<array>(std::vector<array>)> fallback,
        int group,
@@ -232,7 +238,7 @@
  
    static bool use_fallback(Stream s);
  
-@@ -569,6 +571,11 @@
+@@ -629,6 +631,11 @@ class Int8Matmul : public Custom {
      return swiglu_;
    }
  
@@ -244,7 +250,7 @@
    void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
        override {
      throw std::runtime_error("NYI");
-@@ -580,12 +587,13 @@
+@@ -640,12 +647,13 @@ class Int8Matmul : public Custom {
    DEFINE_NAME(Int8Matmul);
    bool is_equivalent(const Primitive& other) const override;
    auto state() const {
@@ -259,7 +265,7 @@
  };
  
  class QuantizeInt8Act : public Custom {
-@@ -641,10 +649,12 @@
+@@ -701,10 +709,12 @@ class GatherInt8Matmul : public Custom {
        Stream stream,
        std::function<std::vector<array>(std::vector<array>)> fallback,
        int group,
@@ -274,7 +280,7 @@
  
    static bool use_fallback(Stream s);
  
-@@ -656,6 +666,11 @@
+@@ -716,6 +726,11 @@ class GatherInt8Matmul : public Custom {
      return sorted_indices_;
    }
  
@@ -286,7 +292,7 @@
    void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
        override {
      throw std::runtime_error("NYI");
-@@ -667,12 +682,13 @@
+@@ -727,12 +742,13 @@ class GatherInt8Matmul : public Custom {
    DEFINE_NAME(GatherInt8Matmul);
    bool is_equivalent(const Primitive& other) const override;
    auto state() const {
@@ -301,9 +307,11 @@
  };
  
  // Inputs (w); outputs (high_bits). See fast::greedy_high_bits.
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 7e035ba..1cdd7bb 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -713,13 +713,18 @@
+@@ -781,13 +781,18 @@ void init_fast(nb::module_& parent_module) {
              one float32 scale per ``group`` channels of every row. The
              in-group integer dot is exact in int32; group terms accumulate
              in float32, then the bias adds and one bfloat16 round applies.
@@ -323,7 +331,7 @@
                  bias: float32 bias [N] (swiglu: [2N])
                  group: activation quantization group size dividing K
                  swiglu: apply the fused SwiGLU epilogue
-@@ -771,7 +776,10 @@
+@@ -852,7 +857,10 @@ void init_fast(nb::module_& parent_module) {
                  x: int8 activations [..., K]
                  xscale: float32 activation scales [..., K // group]
                  w: int8 expert weights [E, N, K]

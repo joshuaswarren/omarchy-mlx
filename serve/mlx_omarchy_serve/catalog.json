@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-11-18T07:10:45Z",
+  "generated_at": "2026-12-22T04:44:28Z",
   "source": "https://huggingface.co/api/models",
   "models": [
     {
@@ -19,7 +19,8 @@
       "memory": {
         "weights_bytes": 16054541349,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -69,7 +70,16 @@
         "variant": "4bit",
         "model_architecture": "Qwen3_5ForConditionalGeneration",
         "cache_behavior": "Serve screen 2026-09-20 (SPA, the T6021 qualification host): the multimodal checkpoint's ArraysCache is non-trimmable \u2014 prefix-trim replication is unbuildable on this checkpoint; long-context KV management cannot rely on cache trimming for this entry.",
-        "http_scope": "NARROW FUNCTIONAL SCOPE ONLY (SPA screen-2 receipts c0228a44/2a661e3f + scoped raw receipt c900a96d, the T6021 qualification host, wheel 0.32.3.dev202609201440+5b18306, mlx_lm.server 0.31.3): direct-launch HTTP qualified FUNCTIONALLY \u2014 of 7 requests, the functional subset returned HTTP 200 with completion id + usage (60 prompt / 128 completion tokens) + finish=length, zero errors; rates 2.12-2.69 tok/s and TTFT 1.110-1.127 s recorded as data, NOT perf claims. Provenance fatal-checked: wheel sha16 fe51534b, libmlx c28a485f, all 3 model shards sha256-verified vs the proven a second T6021 host snapshot (corrupt shard-2 blob caught and refetched). EXPLICIT NON-CLAIMS: cross-path (HTTP vs direct) numeric equivalence FAILED/OPEN \u2014 output divergence observed and preserved, no causal attribution; generated-ID equality over HTTP unprovable without server changes (text equality recorded); NOT a qualification of the managed omarchy mlx serve CLI (pending route-fix smoke); no ANE/vision/multimodal; no perf winner. Generation qualification (text CLI) is a separate, previously valid scope. Raw JSON: ~/servebench-qa-evidence/out13 on the T6021 qualification host."
+        "http_scope": "NARROW FUNCTIONAL SCOPE ONLY (SPA screen-2 receipts c0228a44/2a661e3f + scoped raw receipt c900a96d, the T6021 qualification host, wheel 0.32.3.dev202609201440+5b18306, mlx_lm.server 0.31.3): direct-launch HTTP qualified FUNCTIONALLY \u2014 of 7 requests, the functional subset returned HTTP 200 with completion id + usage (60 prompt / 128 completion tokens) + finish=length, zero errors; rates 2.12-2.69 tok/s and TTFT 1.110-1.127 s recorded as data, NOT perf claims. Provenance fatal-checked: wheel sha16 fe51534b, libmlx c28a485f, all 3 model shards sha256-verified vs the proven a second T6021 host snapshot (corrupt shard-2 blob caught and refetched). EXPLICIT NON-CLAIMS: cross-path (HTTP vs direct) numeric equivalence FAILED/OPEN \u2014 output divergence observed and preserved, no causal attribution; generated-ID equality over HTTP unprovable without server changes (text equality recorded); NOT a qualification of the managed omarchy mlx serve CLI (pending route-fix smoke); no ANE/vision/multimodal; no perf winner. Generation qualification (text CLI) is a separate, previously valid scope. Raw JSON: ~/servebench-qa-evidence/out13 on the T6021 qualification host.",
+        "backend_context_qualified_tokens": 32768,
+        "backend_context_peak_bytes": 28636790784,
+        "backend_context_receipt": "receipts/2026-12-14-qwen38-27b-4bit-32768-m5max/README.md",
+        "backend_context_peak_bytes_by_tokens": {
+          "32768": 28636790784
+        },
+        "backend_context_receipts_by_tokens": {
+          "32768": "receipts/2026-12-14-qwen38-27b-4bit-32768-m5max/receipt-32768.json"
+        }
       },
       "serve": {
         "backend": "mlx-lm",
@@ -92,7 +102,8 @@
       "memory": {
         "weights_bytes": 29501218479,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -150,7 +161,8 @@
       "memory": {
         "weights_bytes": 54713606485,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -212,7 +224,8 @@
       "memory": {
         "weights_bytes": 8595477990,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -289,7 +302,8 @@
       "memory": {
         "weights_bytes": 71903778536,
         "kv_bytes_per_token": 20480,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -385,7 +399,8 @@
       "memory": {
         "weights_bytes": 39498128455,
         "kv_bytes_per_token": 20480,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -447,7 +462,8 @@
       "memory": {
         "weights_bytes": 15214058084,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -509,7 +525,8 @@
       "memory": {
         "weights_bytes": 16054475404,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -571,7 +588,8 @@
       "memory": {
         "weights_bytes": 28660735192,
         "kv_bytes_per_token": 65536,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -629,7 +647,8 @@
       "memory": {
         "weights_bytes": 842609210,
         "kv_bytes_per_token": null,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 512,
@@ -713,7 +732,8 @@
       "memory": {
         "weights_bytes": 5950221072,
         "kv_bytes_per_token": 32768,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -842,7 +862,8 @@
       "memory": {
         "weights_bytes": 2263022417,
         "kv_bytes_per_token": 147456,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -973,7 +994,8 @@
       "memory": {
         "weights_bytes": 5146800534,
         "kv_bytes_per_token": 16384,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 131072,
@@ -1090,7 +1112,8 @@
       "memory": {
         "weights_bytes": 3034300695,
         "kv_bytes_per_token": 32768,
-        "peak_estimate_bytes": null
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
         "max_tokens": 262144,
@@ -1208,6 +1231,187 @@
       "serve": {
         "backend": "mlx-lm",
         "module": null
+      }
+    },
+    {
+      "id": "deepseek-v4.1-flash-1214-lossless",
+      "repo": "ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless",
+      "revision": "460273ee9ae2d5744f580006950c7d5e2581a707",
+      "kind": "chat",
+      "priority": 14,
+      "recommended": false,
+      "license": "mit",
+      "family": "deepseek-v4.1-flash-1214",
+      "quant": {
+        "bits": null,
+        "group_size": null,
+        "mode": "mixed"
+      },
+      "memory": {
+        "weights_bytes": 309150020732,
+        "kv_bytes_per_token": 3200,
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
+      },
+      "context": {
+        "max_tokens": 1048576,
+        "trained_tokens": 65536
+      },
+      "capability": {
+        "arch": null,
+        "min_mem_gib": 360
+      },
+      "qualification": {
+        "generation": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        },
+        "http": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        },
+        "managed": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        }
+      },
+      "serve": null,
+      "availability": {
+        "size_bytes": 512223098308,
+        "refreshed_at": "2026-12-15T00:36:35Z"
+      },
+      "extension": {
+        "scope": "Third-party lossless repack; untested on this stack. Not auto-picked: untested, unrecommended, no serve backend.",
+        "model_type": "deepseek_v41",
+        "model_architecture": "DeepseekV41ForCausalLM",
+        "params_total_b": 763,
+        "params_basis": "release figure (deepseek-ai/DeepSeek-V4.1-Flash-1214 card); 40 layers, hidden 5120, 384 routed experts + 1 shared, 6 active per token",
+        "source_base_repo": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "source_base_revision": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+        "quant_detail": {
+          "trunk": {
+            "mode": "mxfp8",
+            "bits": 8,
+            "group_size": 32,
+            "scope": "attention, shared expert, engram tables, DSpark stages, vision tower"
+          },
+          "experts": {
+            "mode": "mxfp4",
+            "bits": 4,
+            "group_size": 32,
+            "scope": "384 routed experts"
+          },
+          "activation_scheme": "dynamic",
+          "scale_format": "ue8m0 block-32",
+          "lossless_basis": "bit-exact repack of the release quant; nothing re-quantized (pack card)"
+        },
+        "mla_kv": {
+          "kv_source_layer_ids": [
+            2,
+            8,
+            14,
+            20
+          ],
+          "compress_ratios_at_sources": [
+            2,
+            2,
+            2,
+            1
+          ],
+          "sliding_window": 128,
+          "index_source_layer_ids": [
+            2,
+            8,
+            14,
+            20,
+            24,
+            28,
+            32,
+            36
+          ],
+          "index_topk": 512,
+          "latent_dim": 512,
+          "index_key_dim": 128,
+          "cache_dtype": "bfloat16"
+        },
+        "kv_basis": "computed from mlx_lm 0.32.2 deepseek_v41 cache layout, not measured: per decoded token, kv sources 2/8/14 pool a 512-dim bf16 latent + 128-dim bf16 index key per 2 tokens (3 x 1280/2 = 1920 B) and source 20 pools one per token (ratio 1, 1280 B: 1024 B latent + 256 B index key) = 3200 B. Fixed costs excluded: 128-row sliding window per layer (5,242,880 B) and transient sub-ratio pending rows.",
+        "memory_note": "Pack card: ~288 GB resident weights, ~477 GB download incl. ~189 GB Engram tables (203,073,077,576 B) which stream from the internal SSD per token and are not resident. Needs a 512 GB Mac; load wants ~295 GB free.",
+        "min_mem_gib_basis": "ceil(1.25x weights_bytes) per suite invariant; running class is a 512 GB Mac with 189 GB engram SSD-streamed",
+        "mlx_lm_backend": "mlx_lm 0.32.2 ships deepseek_v41 but refuses engram layers at ModelArgs post-init, so the mlx-lm backend cannot run this 1214 pack. Serve it with the mlx-serve runner pointed at the pack repo, or oMLX with Engram SSD offload on.",
+        "multimodal": true,
+        "image_token_id": 129264,
+        "context_note": "1M tokens via YaRN (factor 16 over 65536); vision tower rides along in the pack",
+        "engram": {
+          "layer_ids": [
+            1,
+            14
+          ],
+          "rows": [
+            384016168,
+            384016682
+          ],
+          "max_ngram_size": 4,
+          "bytes": 203073077576,
+          "placement": "internal SSD, streamed per token"
+        },
+        "dspark": true
+      }
+    },
+    {
+      "id": "inkling-2-mini-4bit",
+      "repo": "mlx-community/Inkling-2-Mini-oQ4e-mtp",
+      "revision": "3eea042751cd296b7266628a8342c1749242e1fe",
+      "kind": "chat",
+      "priority": 20,
+      "recommended": false,
+      "license": "apache-2.0",
+      "quant": {
+        "bits": 4,
+        "group_size": 32,
+        "mode": "affine"
+      },
+      "memory": {
+        "weights_bytes": 20167000000,
+        "kv_bytes_per_token": 24576,
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": 8278016
+      },
+      "context": {
+        "max_tokens": 32768,
+        "trained_tokens": null
+      },
+      "serve": {
+        "backend": "mlx-lm",
+        "module": null
+      },
+      "family": "inkling2",
+      "capability": {
+        "arch": null,
+        "min_mem_gib": 24
+      },
+      "qualification": {
+        "generation": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        },
+        "http": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        },
+        "managed": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        }
+      },
+      "availability": {
+        "size_bytes": 16847493355,
+        "refreshed_at": "2026-12-22T04:44:28Z"
       }
     }
   ],

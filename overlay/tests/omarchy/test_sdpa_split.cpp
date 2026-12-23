@@ -50,7 +50,8 @@ bool compute_available() {
 bool split_device_ready() {
   const auto& caps = omarchy::device(0).capabilities();
   constexpr VkSubgroupFeatureFlags need = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
-  return caps.subgroup_size == 32u && caps.max_compute_work_group_invocations >= 128u &&
+  return (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      caps.max_compute_work_group_invocations >= 128u &&
       caps.max_compute_work_group_size[0] >= 128u && (caps.subgroup_operations & need) == need;
 }
 
@@ -171,7 +172,7 @@ Run run_attention(
     const array& q, const array& k, const array& v, float scale, const char* split, const Stream& stream) {
   setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", split, 1);
   uint64_t before = dispatches();
-  array r = fast::scaled_dot_product_attention(q, k, v, scale, "", {}, std::nullopt, false, stream);
+  array r = fast::scaled_dot_product_attention(q, k, v, scale, -1, "", {}, std::nullopt, false, stream);
   r.eval();
   omarchy::get_command_encoder(stream).synchronize();
   uint64_t launched = dispatches() - before;
@@ -433,6 +434,92 @@ TEST_CASE("one-dispatch subgroup decode SDPA (issue omarchy-mlx#985): key window
   }
 }
 
+TEST_CASE("one-dispatch gate refusal names the vetoed clause (omarchy-mlx#985 debug line)") {
+  // The eval_gpu gate delegates its clause order to
+  // omarchy::sdpa_onedisp_refusal so MLX_OMARCHY_SDPA_ONEDISP_DEBUG can name
+  // the veto; this matrix pins every reason string in order.
+  omarchy::SdpaOnedispGate ok;
+  ok.env_on = true;
+  ok.device_ready = true;
+  ok.decode_env_allows = true;
+  ok.dtypes_bf16 = true;
+  ok.inputs = 3;
+  ok.has_sinks = false;
+  ok.output_logsumexp = false;
+  ok.batch = 1;
+  ok.q_len = 1;
+  ok.heads = 32;
+  ok.kv_heads = 8;
+  ok.head_dim = 128;
+  ok.v_dim = 128;
+  ok.k_len = 512;
+  ok.qkv_nonneg_strides = true;
+  ok.last_strides_unit = true;
+  ok.kv_strides_aligned = true;
+  CHECK(omarchy::sdpa_onedisp_refusal(ok) == nullptr);
+
+  omarchy::SdpaOnedispGate g = ok;
+  g.env_on = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "env") == 0);
+  g = ok;
+  g.device_ready = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "device") == 0);
+  g = ok;
+  g.decode_env_allows = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "decode_env") == 0);
+  g = ok;
+  g.dtypes_bf16 = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "dtype") == 0);
+  g = ok;
+  g.inputs = 4;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "inputs") == 0);
+  g = ok;
+  g.has_sinks = true;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "sinks") == 0);
+  g = ok;
+  g.output_logsumexp = true;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "logsumexp") == 0);
+  g = ok;
+  g.batch = 2;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "batch") == 0);
+  g = ok;
+  g.q_len = 4;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "q_len") == 0);
+  g = ok;
+  g.kv_heads = 4;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "heads") == 0);
+  g = ok;
+  g.head_dim = 256;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "head_dim") == 0);
+  g = ok;
+  g.v_dim = 64;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "head_dim") == 0);
+  g = ok;
+  g.k_len = 511;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "k_len") == 0);
+  g = ok;
+  g.k_len = 641;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "k_len") == 0);
+  g = ok;
+  g.qkv_nonneg_strides = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "strides") == 0);
+  g = ok;
+  g.last_strides_unit = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "stride3") == 0);
+  g = ok;
+  g.kv_strides_aligned = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "kv_strides4") == 0);
+  // Order: an early clause masks a later failure so the named reason is the
+  // actual veto.
+  g = ok;
+  g.inputs = 5;
+  g.k_len = 9999;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "inputs") == 0);
+  // The remaining debug reason, "kv_offsets4", is emitted eval-side: it
+  // fires only after the gate accepts, when the K/V buffer offsets are not
+  // 4-aligned, so the pure helper never returns it (primitives.cpp).
+}
+
 TEST_CASE("split-K decode SDPA: head width 256 (the Qwen3.5 and Qwen3.8 full-attention layers), groups 1, 2, 4 and 8") {
   if (!compute_available()) {
     return;
@@ -498,17 +585,20 @@ TEST_CASE("split-K decode SDPA: misaligned K views keep the fused route and the 
   // follows the part rule of this device at 300 keys and at 1000 keys (one
   // shape, 32 query heads and 8 key-value heads), with the bits and dispatch
   // count of the route it names.
-  const std::string part = omarchy::device(0).capabilities().device_name;
+  const auto& caps = omarchy::device(0).capabilities();
+  const std::string part = caps.device_name;
+  const bool pin32_non32_floor = caps.subgroup_size != 32u && caps.subgroup_size_32_admitted_max_wg >= 128u;
   setenv("MLX_OMARCHY_SDPA_ONLINE", "0", 1);
-  for (int n : {300, 1000}) {
+  for (int n : {300, 1000, 1024}) {
     Stored kn = make_bf16(pattern(static_cast<size_t>(kv_heads) * n * 128, 6, 1.0f), Shape{1, kv_heads, n, 128}, stream);
     Stored vn = make_bf16(pattern(static_cast<size_t>(kv_heads) * n * 128, 7, 1.0f), Shape{1, kv_heads, n, 128}, stream);
     Run fused = run_attention(q.x, kn.x, vn.x, scale, "0", stream);
     Run split = run_attention(q.x, kn.x, vn.x, scale, "1", stream);
-    const bool want_split = split_device_ready() && omarchy::sdpa_split_default(part, static_cast<uint32_t>(n));
+    const bool want_split = split_device_ready() && (!pin32_non32_floor || n >= 1024) &&
+        omarchy::sdpa_split_default(part, static_cast<uint32_t>(n));
     unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
     uint64_t before = dispatches();
-    array r = fast::scaled_dot_product_attention(q.x, kn.x, vn.x, scale, "", {}, std::nullopt, false, stream);
+    array r = fast::scaled_dot_product_attention(q.x, kn.x, vn.x, scale, -1, "", {}, std::nullopt, false, stream);
     r.eval();
     omarchy::get_command_encoder(stream).synchronize();
     CHECK(dispatches() - before == (want_split ? split.launched : fused.launched));
@@ -857,7 +947,7 @@ TEST_CASE("split-K verify rows: each causal row equals the same token decoded al
         unsetenv("MLX_OMARCHY_SDPA_SPLIT_ROWS");
       }
       uint64_t before = dispatches();
-      array rows = fast::scaled_dot_product_attention(q.x, k.x, v.x, scale, "causal", {}, std::nullopt, false, stream);
+      array rows = fast::scaled_dot_product_attention(q.x, k.x, v.x, scale, -1, "causal", {}, std::nullopt, false, stream);
       rows.eval();
       omarchy::get_command_encoder(stream).synchronize();
       uint64_t launched = dispatches() - before;
@@ -954,7 +1044,7 @@ TEST_CASE("masked verify rows: each row of a multi-row masked decode SDPA equals
     Stored sinks =
         make_bf16(pattern(static_cast<size_t>(c.rows) * heads, c.seed + 4, 2.0f), Shape{c.rows, heads}, stream);
     std::vector<float> got =
-        flat(fast::scaled_dot_product_attention(q.x, k.x, v.x, scale, "", mask.x, sinks.x, false, stream), stream);
+        flat(fast::scaled_dot_product_attention(q.x, k.x, v.x, scale, -1, "", mask.x, sinks.x, false, stream), stream);
     for (int r = 0; r < c.rows; ++r) {
       const int visible = c.keys - c.rows + 1 + r;
       array qr = slice(q.x, Shape{0, 0, r, 0}, Shape{1, heads, r + 1, width}, stream);
@@ -963,7 +1053,7 @@ TEST_CASE("masked verify rows: each row of a multi-row masked decode SDPA equals
       array mr = slice(mask.x, Shape{0, 0, r, 0}, Shape{1, heads, r + 1, visible}, stream);
       array sr = reshape(slice(sinks.x, Shape{r, 0}, Shape{r + 1, heads}, stream), Shape{heads}, stream);
       std::vector<float> want =
-          flat(fast::scaled_dot_product_attention(qr, kr, vr, scale, "", mr, sr, false, stream), stream);
+          flat(fast::scaled_dot_product_attention(qr, kr, vr, scale, -1, "", mr, sr, false, stream), stream);
       size_t mismatches = 0;
       for (int h = 0; h < heads; ++h) {
         for (int d = 0; d < width; ++d) {
@@ -1008,7 +1098,7 @@ TEST_CASE("masked verify rows: a sink that drowns both key blocks still gives sp
   Stored mask = make_bf16(bias, Shape{1, heads, rows, keys}, stream);
   Stored sinks = make_bf16(std::vector<float>(static_cast<size_t>(rows) * heads, 120.0f), Shape{rows, heads}, stream);
   std::vector<float> got =
-      flat(fast::scaled_dot_product_attention(q.x, k.x, v.x, scale, "", mask.x, sinks.x, false, stream), stream);
+      flat(fast::scaled_dot_product_attention(q.x, k.x, v.x, scale, -1, "", mask.x, sinks.x, false, stream), stream);
   size_t not_plus_zero = 0;
   for (float x : got) {
     not_plus_zero += float_bits(x) != 0u;
@@ -1022,7 +1112,7 @@ TEST_CASE("masked verify rows: a sink that drowns both key blocks still gives sp
     array mr = slice(mask.x, Shape{0, 0, r, 0}, Shape{1, heads, r + 1, visible}, stream);
     array sr = reshape(slice(sinks.x, Shape{r, 0}, Shape{r + 1, heads}, stream), Shape{heads}, stream);
     std::vector<float> want =
-        flat(fast::scaled_dot_product_attention(qr, kr, vr, scale, "", mr, sr, false, stream), stream);
+        flat(fast::scaled_dot_product_attention(qr, kr, vr, scale, -1, "", mr, sr, false, stream), stream);
     size_t mismatches = 0;
     for (int h = 0; h < heads; ++h) {
       for (int d = 0; d < width; ++d) {
@@ -1117,12 +1207,32 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 512u, 256));
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1024u, 256));
   CHECK(!omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1025u, 256));
+  CHECK(omarchy::sdpa_online_default("Apple M6 (G18G B1)", 2305u, 128));
+  CHECK(omarchy::sdpa_online_default("Apple M6 (G18G B1)", 8448u, 128));
+  CHECK(!omarchy::sdpa_online_default("Apple M6 (G18G B1)", 8449u, 128));
+  CHECK(omarchy::sdpa_online_default("Apple M6 (G18G B1)", 1024u, 256));
+  CHECK(!omarchy::sdpa_online_default("Apple M6 (G18G B1)", 1025u, 256));
   // BMG G21 (Intel Arc Pro B60 eGPU): online replaces the native decode
   // route below 512 keys and wins the Split-K band through the measured
-  // 3071-key cap (receipt 2026-12-08-b60-sdpa-online); HD=256 stays off.
+  // 3071-key cap (receipt 2026-12-08-b60-sdpa-online). HD=256 measured
+  // +5.5%/+7.0% decode at ctx512/2048 and +2.4%/+1.9% at ctx~2.4k/3.9k on
+  // Qwen3.5-4B-4bit (receipt w7Z-jw16-b60-hd256-online), admitted through
+  // its measured boundary 5023.
   CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 3071u, 128));
   CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 3072u, 128));
-  CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 512u, 256));
+  CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 512u, 256));
+  CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 5023u, 256));
+  CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 5024u, 256));
+  // RTX 5060 Ti (proprietary 620.73.04): HD=128 admitted through the
+  // no-crossover 17408 cap; HD=256 measured +42% at ctx2048 and +156%
+  // at ctx8000 on Qwen3.5-4B-4bit (receipt
+  // w7Z-jw16-5060ti-hd256-online), admitted through the measured
+  // boundary 7959.
+  CHECK(omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 17408u, 128));
+  CHECK(!omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 17409u, 128));
+  CHECK(omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 512u, 256));
+  CHECK(omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 7959u, 256));
+  CHECK(!omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 7960u, 256));
   // The environment cap overrides the part entry.
   setenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS", "2048", 1);
   CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 2048u, 128));
@@ -1160,6 +1270,9 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
            ShapeCase{32, 8, 128, 513, false},
            ShapeCase{32, 8, 128, 544, false},
            ShapeCase{32, 8, 128, 2048, false},
+           ShapeCase{32, 8, 128, 2305, false},
+           ShapeCase{32, 8, 128, 4097, false},
+           ShapeCase{32, 8, 128, 8448, false},
            ShapeCase{8, 2, 256, 1, false},
            ShapeCase{8, 2, 256, 15, false},
            ShapeCase{8, 2, 256, 16, false},
@@ -1378,7 +1491,7 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
       unsetenv("MLX_OMARCHY_SDPA_DECODE");
       const uint64_t before = dispatches();
       array out = fast::scaled_dot_product_attention(
-          q.x, k.x, v.x, scale,
+          q.x, k.x, v.x, scale, -1,
           c.causal_no_mask ? "causal" : "",
           mask_st ? std::optional<array>(mask_st->x) : std::nullopt,
           sinks_st ? std::optional<array>(sinks_st->x) : std::nullopt,
@@ -2356,7 +2469,7 @@ TEST_CASE("omarchy single_ms sdpa + inkling_gated_mul outgate fold route contrac
     const uint64_t d0 = dispatches();
     array att = transpose(
         fast::scaled_dot_product_attention(
-            q, k, v, scale, "", {}, std::nullopt, false, stream),
+            q, k, v, scale, -1, "", {}, std::nullopt, false, stream),
         {0, 2, 1, 3},
         stream);
     array g = reshape(gate, att.shape(), stream);
@@ -2419,7 +2532,7 @@ TEST_CASE("omarchy single_ms sdpa + inkling_gated_mul outgate fold route contrac
       const uint64_t d0 = dispatches();
       array att = transpose(
           fast::scaled_dot_product_attention(
-              q, k, v, scale, "", {}, sinks, false, stream),
+              q, k, v, scale, -1, "", {}, sinks, false, stream),
           {0, 2, 1, 3},
           stream);
       array g = reshape(gate, att.shape(), stream);
@@ -2460,7 +2573,7 @@ TEST_CASE("omarchy single_ms sdpa + inkling_gated_mul outgate fold route contrac
     const uint64_t d0 = dispatches();
     array att = transpose(
         fast::scaled_dot_product_attention(
-            q_c, k, v, scale, "", {}, std::nullopt, false, stream),
+            q_c, k, v, scale, -1, "", {}, std::nullopt, false, stream),
         {0, 3, 2, 1},
         stream);
     array g = reshape(gate_c, att.shape(), stream);
@@ -2481,7 +2594,7 @@ TEST_CASE("omarchy single_ms sdpa + inkling_gated_mul outgate fold route contrac
     auto run_sliced = [&]() {
       const uint64_t d0 = dispatches();
       array sdpa = fast::scaled_dot_product_attention(
-          q, k, v, scale, "", {}, sinks, false, stream);
+          q, k, v, scale, -1, "", {}, sinks, false, stream);
       array att = transpose(
           transpose(sdpa, {0, 2, 1, 3}, stream), {0, 2, 1, 3}, stream);
       array gate_view =
@@ -2567,7 +2680,7 @@ TEST_CASE("multi-token sdpa + inkling_gated_mul outgate fold matches unfused bit
       setenv("MLX_OMARCHY_SDPA_OUTGATE", outgate_val, 1);
       const uint64_t d0 = dispatches();
       array att = fast::scaled_dot_product_attention(
-          q, k, v, scale, "", {mask}, sinks, false, stream);
+          q, k, v, scale, -1, "", {mask}, sinks, false, stream);
       array att_in = c.tok_major ? transpose(att, {0, 2, 1, 3}, stream) : att;
       array gate_in = c.tok_major
           ? reshape(
@@ -2740,7 +2853,7 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
     eval({mask, sinks});
 
     const uint64_t d0 = dispatches();
-    array out_multi = fast::scaled_dot_product_attention(q, k, v, scale, "", mask, sinks, false, stream);
+    array out_multi = fast::scaled_dot_product_attention(q, k, v, scale, -1, "", mask, sinks, false, stream);
     out_multi.eval();
     omarchy::get_command_encoder(stream).synchronize();
     const uint64_t dc = dispatches() - d0;
@@ -2750,7 +2863,7 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       array ql = slice(q, Shape{0, 0, l, 0}, Shape{1, Hq, l + 1, D}, stream);
       array ml = slice(mask, Shape{0, 0, l, 0}, Shape{1, Hq, l + 1, S}, stream);
       array sl = reshape(slice(sinks, Shape{l, 0}, Shape{l + 1, Hq}, stream), {Hq}, stream);
-      array out_single = fast::scaled_dot_product_attention(ql, k, v, scale, "", ml, sl, false, stream);
+      array out_single = fast::scaled_dot_product_attention(ql, k, v, scale, -1, "", ml, sl, false, stream);
       array out_slice = slice(out_multi, Shape{0, 0, l, 0}, Shape{1, Hq, l + 1, D}, stream);
       eval({out_single, out_slice});
       double d = max_diff(out_slice, out_single);
@@ -2987,7 +3100,7 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       const float scale = 1.0f / std::sqrt(float(D));
 
       array out = fast::scaled_dot_product_attention(
-          q, k, v, scale, "causal", std::nullopt, sinks, false, stream);
+          q, k, v, scale, -1, "causal", std::nullopt, sinks, false, stream);
       out.eval();
 
       // Compare against explicit causal additive mask + per-query sinks reference
@@ -3000,7 +3113,7 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       }
       array cm_arr = astype(array(cm.data(), Shape{1, 1, L, S}, float32), bfloat16, stream);
       array ref = fast::scaled_dot_product_attention(
-          q, k, v, scale, "", cm_arr, sinks, false, stream);
+          q, k, v, scale, -1, "", cm_arr, sinks, false, stream);
       ref.eval();
       CHECK(max_diff(out, ref) < 3e-2);
     }
@@ -3023,7 +3136,7 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
 
       setenv("MLX_OMARCHY_SDPA_ONLINE", "0", 1);
       array out = fast::scaled_dot_product_attention(
-          q, k, v, scale, "", std::nullopt, sinks, false, stream);
+          q, k, v, scale, -1, "", std::nullopt, sinks, false, stream);
       out.eval();
       unsetenv("MLX_OMARCHY_SDPA_ONLINE");
 
@@ -3033,7 +3146,7 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
         array q1 = slice(q, {0, 0, qi, 0}, {1, Hq, qi + 1, D}, stream);
         array s1 = reshape(slice(sinks, {qi, 0}, {qi + 1, Hq}, stream), {Hq}, stream);
         rows.push_back(fast::scaled_dot_product_attention(
-            q1, k, v, scale, "", std::nullopt, s1, false, stream));
+            q1, k, v, scale, -1, "", std::nullopt, s1, false, stream));
       }
       array ref = concatenate(rows, 2, stream);
       ref.eval();
@@ -3860,6 +3973,291 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
   }
 }
 
+TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  Stream stream = default_stream(Device::gpu);
+  auto& dev = omarchy::get_command_encoder(stream).device();
+  const auto& caps = dev.capabilities();
+  constexpr uint32_t kQ4Threads = 1024u;
+  // Mirror of the dispatch gate in primitives.cpp (same shared footprint as
+  // the q8 sibling: s_max[32] + s_sum[32] + s_o[32 * 129] = 16,768 B).
+  constexpr uint32_t kQ4Shared = 16768u;
+  constexpr VkSubgroupFeatureFlags kQ4Features =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  const bool q4_ready =
+      dev.compute().binding_limit() >= 10u &&
+      caps.storage_buffer_16bit_access &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= kQ4Threads) &&
+      caps.max_compute_work_group_invocations >= kQ4Threads &&
+      caps.max_compute_work_group_size[0] >= kQ4Threads &&
+      caps.max_compute_shared_memory_size >= kQ4Shared &&
+      (caps.subgroup_operations & kQ4Features) == kQ4Features;
+  // The fused q4 kernel is shift-heavy nibble decode — the class stock Mesa
+  // (< 26.2.4) miscompiles (the backend records the warning at init). Gate
+  // only the numeric checks on it: finiteness, all-masked and dispatch
+  // assertions still run; every assertion runs on >= 26.2.4, the packaged
+  // fork, and non-stock drivers.
+  bool q4_shift_unsafe = false;
+  {
+    const auto& info = gpu::device_info(0);
+    auto warn = info.find("stock_driver_warning");
+    if (warn != info.end()) {
+      if (auto* w = std::get_if<std::string>(&warn->second)) {
+        q4_shift_unsafe = !w->empty();
+      }
+    }
+  }
+
+  struct Case {
+    int heads;
+    int kv_heads;
+    int keys;
+    int cap;
+    int group_size;
+    bool use_mask;
+    bool broadcast_mask;
+    bool use_sinks;
+    bool all_masked;
+  };
+  const std::vector<Case> cases = {
+      {24, 8, 1, 0, 64, true, false, true, false},
+      {24, 8, 15, 0, 64, true, false, true, false},
+      {24, 8, 31, 0, 64, true, false, true, false},
+      {24, 8, 32, 0, 64, true, false, true, false},
+      {24, 8, 33, 0, 64, true, false, true, false},
+      {24, 8, 64, 0, 64, true, false, true, false},
+      {24, 8, 73, 128, 64, true, false, true, false},   // sliced preallocated cache
+      {24, 8, 256, 0, 64, true, false, true, false},
+      {24, 8, 1024, 0, 64, true, false, true, false},
+      {24, 8, 73, 128, 32, true, false, true, false},   // group_size=32 + sliced
+      {24, 8, 256, 0, 32, true, false, true, false},    // group_size=32
+      {24, 8, 65, 0, 64, true, true, true, false},      // broadcast mask
+      {24, 8, 65, 0, 64, false, false, true, false},    // sinks only
+      {24, 8, 65, 0, 64, true, false, false, false},    // mask only
+      {24, 8, 65, 0, 64, false, false, false, false},   // neither mask nor sinks
+      {8, 8, 64, 0, 64, true, false, true, true},       // all -inf masked + sinks
+  };
+
+  constexpr int width = 128;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(width));
+
+  auto ref_mask_sinks = [](const std::vector<float>& q,
+                           const std::vector<float>& k,
+                           const std::vector<float>& v,
+                           const std::vector<float>* mask,
+                           int mask_heads,
+                           const std::vector<float>* sinks,
+                           int heads,
+                           int kv_heads,
+                           int keys,
+                           int w,
+                           double sc) {
+    std::vector<double> out(static_cast<size_t>(heads) * w, 0.0);
+    const int group = heads / kv_heads;
+    for (int h = 0; h < heads; ++h) {
+      const int kvh = h / group;
+      const int mh = (mask_heads == 1) ? 0 : h;
+      std::vector<double> scores(keys);
+      double mx = -std::numeric_limits<double>::infinity();
+      for (int j = 0; j < keys; ++j) {
+        double mval = mask ? static_cast<double>((*mask)[static_cast<size_t>(mh) * keys + j]) : 0.0;
+        if (std::isinf(mval) && mval < 0.0) {
+          scores[j] = -std::numeric_limits<double>::infinity();
+          continue;
+        }
+        double dot = 0.0;
+        const float* kr = &k[(static_cast<size_t>(kvh) * keys + j) * w];
+        for (int d = 0; d < w; ++d) {
+          dot += static_cast<double>(q[static_cast<size_t>(h) * w + d]) * kr[d];
+        }
+        scores[j] = dot * sc + mval;
+        mx = std::max(mx, scores[j]);
+      }
+      double sink_val = -std::numeric_limits<double>::infinity();
+      if (sinks != nullptr) {
+        sink_val = static_cast<double>((*sinks)[h]);
+        mx = std::max(mx, sink_val);
+      }
+      double sum = (sinks != nullptr) ? std::exp(sink_val - mx) : 0.0;
+      std::vector<double> acc(w, 0.0);
+      for (int j = 0; j < keys; ++j) {
+        if (std::isinf(scores[j]) && scores[j] < 0.0) {
+          continue;
+        }
+        double p = std::exp(scores[j] - mx);
+        sum += p;
+        const float* vr = &v[(static_cast<size_t>(kvh) * keys + j) * w];
+        for (int d = 0; d < w; ++d) {
+          acc[d] += p * static_cast<double>(vr[d]);
+        }
+      }
+      for (int d = 0; d < w; ++d) {
+        out[static_cast<size_t>(h) * w + d] = acc[d] / sum;
+      }
+    }
+    return out;
+  };
+
+  for (const auto& c : cases) {
+    const int alloc_keys = c.cap > c.keys ? c.cap : c.keys;
+    Stored q = make_bf16(
+        pattern(static_cast<size_t>(c.heads) * width, 13 + c.keys, 0.7f),
+        Shape{1, c.heads, 1, width}, stream);
+    Stored k_full = make_bf16(
+        pattern(static_cast<size_t>(c.kv_heads) * alloc_keys * width, 47 + c.keys, 0.7f),
+        Shape{1, c.kv_heads, alloc_keys, width}, stream);
+    Stored v_full = make_bf16(
+        pattern(static_cast<size_t>(c.kv_heads) * alloc_keys * width, 89 + c.keys, 0.7f),
+        Shape{1, c.kv_heads, alloc_keys, width}, stream);
+
+    auto qk_full = quantize(k_full.x, c.group_size, 4, "affine", std::nullopt, stream);
+    auto qv_full = quantize(v_full.x, c.group_size, 4, "affine", std::nullopt, stream);
+    for (auto& a : qk_full) a.eval();
+    for (auto& a : qv_full) a.eval();
+
+    auto slice_k = [&](const array& a) -> array {
+      if (alloc_keys == c.keys) {
+        return a;
+      }
+      return slice(a, Shape{0, 0, 0, 0},
+                   Shape{a.shape(0), a.shape(1), c.keys, a.shape(3)}, stream);
+    };
+    array kq = slice_k(qk_full[0]);
+    array ks = slice_k(qk_full[1]);
+    array kb = slice_k(qk_full[2]);
+    array vq = slice_k(qv_full[0]);
+    array vs = slice_k(qv_full[1]);
+    array vb = slice_k(qv_full[2]);
+    kq.eval(); ks.eval(); kb.eval();
+    vq.eval(); vs.eval(); vb.eval();
+
+    // Reference uses the exact quantized-then-dequantized K and V values.
+    array k_dq = dequantize(kq, ks, kb, c.group_size, 4, "affine", std::nullopt, std::nullopt, stream);
+    array v_dq = dequantize(vq, vs, vb, c.group_size, 4, "affine", std::nullopt, std::nullopt, stream);
+    std::vector<float> k_dq_vals = flat(k_dq, stream);
+    std::vector<float> v_dq_vals = flat(v_dq, stream);
+
+    std::optional<Stored> mask_st;
+    int mask_heads = 0;
+    if (c.use_mask) {
+      mask_heads = c.broadcast_mask ? 1 : c.heads;
+      std::vector<float> mv(static_cast<size_t>(mask_heads) * c.keys, 0.0f);
+      if (c.all_masked) {
+        std::fill(mv.begin(), mv.end(), -std::numeric_limits<float>::infinity());
+      } else {
+        mv = pattern(mv.size(), 307 + c.keys, 1.5f);
+        for (int h = 0; h < mask_heads; ++h) {
+          for (int k_i = 0; k_i < c.keys; ++k_i) {
+            if (c.keys >= 15 && (k_i % 7 == 5)) {
+              mv[static_cast<size_t>(h) * c.keys + k_i] =
+                  -std::numeric_limits<float>::infinity();
+            }
+          }
+        }
+      }
+      mask_st = make_bf16(mv, Shape{1, mask_heads, 1, c.keys}, stream);
+    }
+    std::optional<Stored> sinks_st;
+    if (c.use_sinks) {
+      sinks_st = make_bf16(
+          pattern(static_cast<size_t>(c.heads), 509 + c.keys, 2.5f),
+          Shape{c.heads}, stream);
+    }
+
+    std::vector<double> ref = ref_mask_sinks(
+        q.values, k_dq_vals, v_dq_vals,
+        mask_st ? &mask_st->values : nullptr, mask_heads,
+        sinks_st ? &sinks_st->values : nullptr,
+        c.heads, c.kv_heads, c.keys, width, scale);
+
+    auto run_q4 = [&](const char* q4_flag) {
+      if (q4_flag != nullptr) {
+        setenv("MLX_OMARCHY_Q4_SDPA_DECODE", q4_flag, 1);
+      } else {
+        unsetenv("MLX_OMARCHY_Q4_SDPA_DECODE");
+      }
+      unsetenv("MLX_OMARCHY_SDPA_ONLINE");
+      unsetenv("MLX_OMARCHY_SDPA_DECODE");
+      const uint64_t before = dispatches();
+      array out = fast::quantized_sdpa_decode(
+          q.x, kq, ks, kb, vq, vs, vb,
+          scale, c.group_size, 4,
+          mask_st ? std::optional<array>(mask_st->x) : std::nullopt,
+          sinks_st ? std::optional<array>(sinks_st->x) : std::nullopt,
+          stream);
+      out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t launched = dispatches() - before;
+      const int64_t kid = omarchy::trace::counters().last_dispatched_kernel.load();
+      unsetenv("MLX_OMARCHY_Q4_SDPA_DECODE");
+      return std::tuple{flat(out, stream), launched, kid};
+    };
+
+    auto [base_out, base_disp, base_kid] = run_q4("0");
+    auto [fast_out, fast_disp, fast_kid] = run_q4(nullptr);
+    (void)base_disp;
+    (void)base_kid;
+
+    double rounding = 0.0;
+    for (double r : ref) {
+      rounding = std::max(rounding, std::fabs(r) * std::ldexp(1.0, -8));
+    }
+    Errors e_base = error_against(base_out, ref);
+    Errors e_fast = error_against(fast_out, ref);
+    INFO("q4 keys=" << c.keys << " cap=" << c.cap << " gs=" << c.group_size
+         << " mask=" << c.use_mask << " bcast=" << c.broadcast_mask
+         << " sinks=" << c.use_sinks << " all_masked=" << c.all_masked);
+    for (float x : fast_out) {
+      CHECK(std::isfinite(x));
+    }
+    if (c.all_masked) {
+      CHECK(e_fast.max == 0.0);
+    } else if (!q4_shift_unsafe) {
+      CHECK(e_fast.max <= e_base.max + 2.0 * rounding + 1e-6);
+      CHECK(e_fast.mean <= e_base.mean + 0.25 * rounding + 1e-7);
+      CHECK(e_fast.max <= 3.0 * rounding + 1e-5);
+    }
+    if (q4_ready && c.group_size == 64) {
+      const int g = c.heads / c.kv_heads;
+      const bool split_q4_group = (g == 1 || g == 2 || g == 3 || g == 4 || g == 8);
+      const bool expect_split_q4 = c.keys >= 1024 && split_q4_group &&
+          caps.max_compute_shared_memory_size >= 8192u &&
+          caps.max_compute_work_group_invocations >= 128u &&
+          caps.max_compute_work_group_size[0] >= 128u &&
+          split_binding_limit(stream) >= 9u;
+      if (expect_split_q4) {
+        CHECK_EQ(fast_disp, 2u);
+        CHECK_EQ(fast_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128));
+        // MLX_OMARCHY_SDPA_SPLIT_Q4=0 restores the single-dispatch online q4 kernel.
+        setenv("MLX_OMARCHY_SDPA_SPLIT_Q4", "0", 1);
+        auto [online_out, online_disp, online_kid] = run_q4(nullptr);
+        unsetenv("MLX_OMARCHY_SDPA_SPLIT_Q4");
+        CHECK_EQ(online_disp, 1u);
+        CHECK_EQ(online_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128));
+        (void)online_out;
+      } else {
+        CHECK_EQ(fast_disp, 1u);
+        CHECK_EQ(fast_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128));
+      }
+      // Env kill switch takes the reference route.
+      CHECK_NE(base_kid, static_cast<int64_t>(
+          omarchy::ComputeKernel::SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128));
+    }
+    if (c.group_size == 32) {
+      // gs32 is not routed to either quantized kernel.
+      CHECK_NE(fast_kid, static_cast<int64_t>(
+          omarchy::ComputeKernel::SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128));
+    }
+  }
+}
+
 TEST_CASE("inkling_relative_attention prefill matches the composed float32 reference") {
   if (!compute_available()) {
     return;
@@ -4184,7 +4582,7 @@ TEST_CASE("InklingMoeRouterFusedBatch4 matches split Scores+TopK bitwise for N=2
       array x = make_arr({1, N, c.D}, bfloat16, 0.5f);
       x.eval();
       unsetenv("MLX_OMARCHY_INKLING_ROUTER_FUSED");
-      unsetenv("MLX_OMARCHY_MOE_ROUTER_BATCH");
+      setenv("MLX_OMARCHY_MOE_ROUTER_BATCH", "1", 1);
       setenv("MLX_OMARCHY_INKLING_ROUTER_FUSED_BATCH", "1", 1);
       const uint64_t d0 = dispatches();
       auto fused = fast::inkling_moe_router(x, w, b, c.K, 8.0f, 1e-20f, stream);
@@ -4198,6 +4596,7 @@ TEST_CASE("InklingMoeRouterFusedBatch4 matches split Scores+TopK bitwise for N=2
       eval(split);
       omarchy::get_command_encoder(stream).synchronize();
       const uint64_t dc_split = dispatches() - d1;
+      unsetenv("MLX_OMARCHY_MOE_ROUTER_BATCH");
 
       INFO("E=" << c.E << " D=" << c.D << " K=" << c.K << " N=" << N);
       CHECK(array_equal(fused[0], split[0], stream).item<bool>());
@@ -4208,4 +4607,222 @@ TEST_CASE("InklingMoeRouterFusedBatch4 matches split Scores+TopK bitwise for N=2
       }
     }
   }
+}
+
+// Two-segment K/V (mx.fast.scaled_dot_product_attention_two_segment): a
+// read-only shared prefix plus a private tail, each running its own
+// pass-1 into disjoint scratch blocks, then one pass-2 merge
+// (ddalcu/mlx-serve#1692 port). The pin below forces the plain R4 pass 1
+// on the single-segment arm so the SEG build's identical per-block math
+// meets it bit for bit; three dispatches (p1 x2 + p2) prove the prefix
+// concat never materializes.
+TEST_CASE("two-segment decode SDPA: bit-equal to concat, three dispatches") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const bool seg_ready = split_device_ready();
+  setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", "1", 1);
+  setenv("MLX_OMARCHY_SDPA_SPLIT_P1KV", "0", 1);
+  setenv("MLX_OMARCHY_SDPA_SPLIT_PV", "0", 1);
+  setenv("MLX_OMARCHY_SDPA_SPLIT_BK64", "0", 1);
+  setenv("MLX_OMARCHY_SDPA_SPLIT_MERGE", "0", 1);
+  constexpr int heads = 32, kv_heads = 8, width = 128;
+  const double scale = 1.0 / std::sqrt(128.0);
+  for (int p_len : {1, 127, 128, 300, 2048}) {
+    for (int t_len : {1, 17, 129, 500}) {
+      auto qv = make_bf16(
+          pattern(static_cast<size_t>(heads) * width, 7u, 1.0f),
+          Shape{1, heads, 1, width}, stream);
+      auto pkv = make_bf16(
+          pattern(static_cast<size_t>(kv_heads) * p_len * width, 11u, 1.0f),
+          Shape{1, kv_heads, p_len, width}, stream);
+      auto pvv = make_bf16(
+          pattern(static_cast<size_t>(kv_heads) * p_len * width, 13u, 1.0f),
+          Shape{1, kv_heads, p_len, width}, stream);
+      auto tkv = make_bf16(
+          pattern(static_cast<size_t>(kv_heads) * t_len * width, 17u, 1.0f),
+          Shape{1, kv_heads, t_len, width}, stream);
+      auto tvv = make_bf16(
+          pattern(static_cast<size_t>(kv_heads) * t_len * width, 19u, 1.0f),
+          Shape{1, kv_heads, t_len, width}, stream);
+      const uint64_t d0 = dispatches();
+      auto seg = fast::scaled_dot_product_attention_two_segment(
+          qv.x, pkv.x, pvv.x, tkv.x, tvv.x, static_cast<float>(scale), stream);
+      eval(seg);
+      omarchy::get_command_encoder(stream).synchronize();
+      const uint64_t dc_seg = dispatches() - d0;
+      auto flat_k = concatenate({pkv.x, tkv.x}, 2, stream);
+      auto flat_v = concatenate({pvv.x, tvv.x}, 2, stream);
+      auto one = fast::scaled_dot_product_attention(
+          qv.x, flat_k, flat_v, static_cast<float>(scale), -1, "", std::nullopt,
+          std::nullopt, false, stream);
+      eval(one);
+      omarchy::get_command_encoder(stream).synchronize();
+      INFO("p_len=" << p_len << " t_len=" << t_len);
+      // The SEG scratch partition is [ceil(p/128) prefix blocks ; ceil(t/128)
+      // tail blocks]. It coincides with the flat 128-row partition exactly
+      // when p_len is a multiple of 128 — those legs must be bit-equal to
+      // the concat path. On unaligned legs the block boundaries differ, so
+      // per-block max groupings differ and the merge can drift by a last-ulp
+      // bf16 rounding; those legs take the suite's float64 gate instead.
+      if (p_len % 128 == 0) {
+        CHECK(array_equal(seg, one, stream).item<bool>());
+      } else {
+        std::vector<float> kflat(pkv.values.size() + tkv.values.size());
+        std::copy(pkv.values.begin(), pkv.values.end(), kflat.begin());
+        std::vector<float> vflat(pvv.values.size() + tvv.values.size());
+        for (size_t kvh = 0; kvh < kv_heads; ++kvh) {
+          std::copy(
+              tkv.values.begin() + kvh * t_len * width,
+              tkv.values.begin() + (kvh + 1) * t_len * width,
+              kflat.begin() + kvh * (p_len + t_len) * width + p_len * width);
+          std::copy(
+              tvv.values.begin() + kvh * t_len * width,
+              tvv.values.begin() + (kvh + 1) * t_len * width,
+              vflat.begin() + kvh * (p_len + t_len) * width + p_len * width);
+          std::copy(
+              pkv.values.begin() + kvh * p_len * width,
+              pkv.values.begin() + (kvh + 1) * p_len * width,
+              kflat.begin() + kvh * (p_len + t_len) * width);
+          std::copy(
+              pvv.values.begin() + kvh * p_len * width,
+              pvv.values.begin() + (kvh + 1) * p_len * width,
+              vflat.begin() + kvh * (p_len + t_len) * width);
+        }
+        std::vector<double> ref = reference(
+            qv.values, kflat, vflat, heads, kv_heads, p_len + t_len,
+            p_len + t_len, 0, width, scale);
+        Errors e_seg = error_against(flat(seg, stream), ref);
+        Errors e_one = error_against(flat(one, stream), ref);
+        double rounding = 0.0;
+        for (double r : ref) {
+          rounding = std::max(rounding, std::fabs(r) * std::ldexp(1.0, -8));
+        }
+        CHECK(e_seg.max <= e_one.max + 2.0 * rounding + 1e-6);
+        CHECK(e_seg.max <= 3.0 * rounding + 1e-5);
+        CHECK(e_seg.mean <= e_one.mean + 0.25 * rounding + 1e-7);
+      }
+      // Without 32-lane subgroups the SEG route declines to the concat
+      // fallback inside eval_gpu — the count assertion is the split-route
+      // proof, so it only runs where the route can.
+      if (seg_ready) {
+        CHECK(dc_seg == 3u);
+      }
+    }
+  }
+  // A missed gate (group != 4 here) must still answer correctly through
+  // the concat fallback, not refuse.
+  {
+    auto qv = make_bf16(
+        pattern(static_cast<size_t>(16) * width, 23u, 1.0f),
+        Shape{1, 16, 1, width}, stream);
+    auto pkv = make_bf16(
+        pattern(static_cast<size_t>(8) * 200 * width, 29u, 1.0f),
+        Shape{1, 8, 200, width}, stream);
+    auto pvv = make_bf16(
+        pattern(static_cast<size_t>(8) * 200 * width, 31u, 1.0f),
+        Shape{1, 8, 200, width}, stream);
+    auto tkv = make_bf16(
+        pattern(static_cast<size_t>(8) * 40 * width, 37u, 1.0f),
+        Shape{1, 8, 40, width}, stream);
+    auto tvv = make_bf16(
+        pattern(static_cast<size_t>(8) * 40 * width, 41u, 1.0f),
+        Shape{1, 8, 40, width}, stream);
+    auto seg = fast::scaled_dot_product_attention_two_segment(
+        qv.x, pkv.x, pvv.x, tkv.x, tvv.x, static_cast<float>(scale), stream);
+    auto one = fast::scaled_dot_product_attention(
+        qv.x, concatenate({pkv.x, tkv.x}, 2, stream),
+        concatenate({pvv.x, tvv.x}, 2, stream), static_cast<float>(scale), -1,
+        "", std::nullopt, std::nullopt, false, stream);
+    eval({seg, one});
+    omarchy::get_command_encoder(stream).synchronize();
+    CHECK(array_equal(seg, one, stream).item<bool>());
+  }
+  unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+  unsetenv("MLX_OMARCHY_SDPA_SPLIT_P1KV");
+  unsetenv("MLX_OMARCHY_SDPA_SPLIT_PV");
+  unsetenv("MLX_OMARCHY_SDPA_SPLIT_BK64");
+  unsetenv("MLX_OMARCHY_SDPA_SPLIT_MERGE");
+}
+
+TEST_CASE("split-K f16 decode SDPA: parity against float64 across R={1,2,4,8} and hd={128,256}") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  const bool f16_split_ready = split_device_ready() && caps.shader_int16 &&
+      caps.storage_buffer_16bit_access;
+
+  auto make_f16 = [&](const std::vector<float>& host, Shape shape) -> Stored {
+    array f(host.data(), shape, float32);
+    array h = astype(f, float16, stream);
+    h.eval();
+    array back = astype(h, float32, stream);
+    back.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const float* ptr = back.data<float>();
+    return {h, std::vector<float>(ptr, ptr + back.size())};
+  };
+
+  struct F16Case {
+    int heads;
+    int kv_heads;
+    int keys;
+    int width;
+  };
+  const F16Case cases[] = {
+      {16, 16, 300, 128},  // R=1 (Qwen1.5-MoE MHA)
+      {8, 4, 260, 128},    // R=2
+      {16, 4, 515, 128},   // R=4 (Llama-3 / Qwen3 GQA)
+      {16, 2, 200, 128},   // R=8
+      {4, 4, 200, 256},    // R=1 hd=256
+      {4, 2, 260, 256},    // R=2 hd=256
+      {8, 2, 300, 256},    // R=4 hd=256
+      {16, 2, 180, 256},   // R=8 hd=256
+  };
+  for (const auto& c : cases) {
+    const double scale = 1.0 / std::sqrt(static_cast<double>(c.width));
+    Stored q = make_f16(
+        pattern(static_cast<size_t>(c.heads) * c.width, 11u + c.heads, 0.5f),
+        Shape{1, c.heads, 1, c.width});
+    Stored k = make_f16(
+        pattern(static_cast<size_t>(c.kv_heads) * c.keys * c.width, 23u + c.keys, 0.5f),
+        Shape{1, c.kv_heads, c.keys, c.width});
+    Stored v = make_f16(
+        pattern(static_cast<size_t>(c.kv_heads) * c.keys * c.width, 37u + c.width, 0.5f),
+        Shape{1, c.kv_heads, c.keys, c.width});
+    std::vector<double> ref = reference(
+        q.values, k.values, v.values, c.heads, c.kv_heads, c.keys, c.keys, 0, c.width, scale);
+    auto run_traced = [&](const char* flag) {
+      setenv("MLX_OMARCHY_SDPA_DECODE_SPLIT", flag, 1);
+      uint64_t before = dispatches();
+      array r = fast::scaled_dot_product_attention(
+          q.x, k.x, v.x, static_cast<float>(scale), -1, "", {}, std::nullopt, false, stream);
+      r.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      uint64_t launched = dispatches() - before;
+      int64_t kern = omarchy::trace::counters().last_dispatched_kernel.load();
+      return std::make_pair(Run{flat(r, stream), launched}, kern);
+    };
+    auto [split, k_split] = run_traced("1");
+    auto [off, k_off] = run_traced("0");
+    Errors e_split = error_against(split.out, ref);
+    Errors e_off = error_against(off.out, ref);
+    const int64_t expect_p2 = static_cast<int64_t>(
+        c.width == 256 ? omarchy::ComputeKernel::SdpaDecodeSplitP2F16Hd256
+                       : omarchy::ComputeKernel::SdpaDecodeSplitP2F16Hd128);
+    INFO("f16 split heads=" << c.heads << " kv=" << c.kv_heads
+         << " keys=" << c.keys << " width=" << c.width
+         << " launched=" << split.launched << " max=" << e_split.max);
+    if (f16_split_ready) {
+      CHECK(split.launched == 2u);
+      CHECK(k_split == expect_p2);
+      CHECK(k_off != expect_p2);
+    }
+    CHECK(e_split.max <= 2e-3);
+    CHECK(e_split.max <= e_off.max + 1e-3);
+  }
+  unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
 }

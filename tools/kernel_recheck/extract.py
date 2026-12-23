@@ -66,7 +66,12 @@ def resolve(node, scopes):
         if node.func.attr == "format":
             template = resolve(node.func.value, scopes)
             if template is not None and not template.format_keys:
-                keys = [k.arg for k in node.keywords if k.arg]
+                # positional args (node.args) and **-expansions (keyword.arg None)
+                # have no recordable keys; store nothing rather than mislabeling a
+                # placeholder template as final.
+                if node.args or any(k.arg is None for k in node.keywords):
+                    return None
+                keys = [k.arg for k in node.keywords]
                 return Resolved(str(template), keys)
         if node.func.attr == "replace" and base is not None:
             args = [const_str(a) for a in node.args]

@@ -245,7 +245,7 @@ int scenario(const std::string& name, const std::string& out) {
     fused.at(0).eval();
     fused.at(1).eval();
     auto logits = quantized_matmul(
-        x, w_odd, a.s, a.b, true, 64, 4, "affine", stream);
+        x, w_odd, a.s, a.b, true, 64, 4, "affine", std::nullopt, stream);
     auto ref = astype(
         argmax(
             subtract(
@@ -516,7 +516,7 @@ int main(int argc, char** argv) {
   // uvec4 ResNorm (R2S16W2).
   {
     if (!mlx::core::omarchy::qmm_swiglu_r1_default("Apple M2 Max (G14C B1)") ||
-        !mlx::core::omarchy::qmm_swiglu_r1_default("Apple M1 (G13G B1)") ||
+        mlx::core::omarchy::qmm_swiglu_r1_default("Apple M1 (G13G B1)") ||
         !mlx::core::omarchy::qmm_swiglu_r1_default("Apple M1 Max (G13C C0)") ||
         !mlx::core::omarchy::qmm_swiglu_r1_default("Apple M4 Pro (G16S B0)") ||
         mlx::core::omarchy::qmm_swiglu_r1_default("llvmpipe (LLVM 15.0.6, 256 bits)")) {
@@ -652,6 +652,8 @@ int main(int argc, char** argv) {
     if (!mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 Max (G13C C0)", 4096u) ||
         mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 Max (G13C C0)", 2560u) ||
         mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 (G13G B1)", 4096u) ||
+        !mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 (G13G B1)", 2560u) ||
+        mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M1 (G13G B1)", 2048u) ||
         !mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 2048u) ||
         !mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 4096u) ||
         mlx::core::omarchy::qmm_resnorm_r2s32_default("Apple M2 Max (G14C B1)", 2560u)) {
@@ -680,7 +682,9 @@ int main(int argc, char** argv) {
     if (!mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 Max (G13C C0)") ||
         !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M2 Max (G14C B1)") ||
         !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M1 (G13G B1)") ||
-        !mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M6 (G18G B1)") ||
+        // G18G keeps the R2S8W2Vec mirror: the S10 epilogue's 320x8 tree is
+        // not bit-exact vs G18G's 256x10 FastRmsNormAppleBF16 standalone.
+        mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("Apple M6 (G18G B1)") ||
         mlx::core::omarchy::qmm_resnorm_d2560_r2s10_default_part("llvmpipe (LLVM 15.0.6, 256 bits)")) {
       std::cout << "FAIL: qmm_resnorm_d2560_r2s10_default_part part check\n";
       ++failures;
@@ -848,7 +852,11 @@ int main(int argc, char** argv) {
     if (!mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M1 Max (G13C C0)", 9728u) ||
         mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M1 Max (G13C C0)", 12288u) ||
         mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M2 Max (G14C B1)", 9728u) ||
-        mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M1 (G13G B1)", 9728u)) {
+        !mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M6 (G18G B1)", 9728u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M6 (G18G B1)", 12288u) ||
+        !mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M1 (G13G B1)", 9728u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M1 (G13G B1)", 12288u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s19_default_part("Apple M1 (G13G B1)", 6144u)) {
       std::cout << "FAIL: qmm_swiglu_r2s19_default_part part check\n";
       ++failures;
     }
@@ -863,6 +871,51 @@ int main(int argc, char** argv) {
       ++failures;
     }
     unsetenv("MLX_OMARCHY_SWIGLU_R2S19");
+    if (!mlx::core::omarchy::qmm_swiglu_r2s32_default_part("Apple M1 (G13G B1)", 3072u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s32_default_part("Apple M1 (G13G B1)", 3584u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s32_default_part("Apple M1 (G13G B1)", 6144u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s32_default_part("Apple M1 (G13G B1)", 9728u) ||
+        !mlx::core::omarchy::qmm_swiglu_r2s32_default_part("RADV GFX1201", 3072u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s32_default_part("RADV GFX1201", 3071u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s32_default_part("Apple M2 Max (G14C B1)", 3072u) ||
+        mlx::core::omarchy::qmm_swiglu_r2s32_default_part("llvmpipe (LLVM 15.0.6, 256 bits)", 3072u)) {
+      std::cout << "FAIL: qmm_swiglu_r2s32_default_part part check\n";
+      ++failures;
+    }
+    if (!mlx::core::omarchy::qmm_multi_3w_r2s19_default_part("Apple M6 (G18G B1)", 6144u) ||
+        mlx::core::omarchy::qmm_multi_3w_r2s19_default_part("Apple M2 Max (G14C B1)", 6144u) ||
+        mlx::core::omarchy::qmm_multi_3w_r2s19_default_part("Apple M1 (G13G B1)", 6144u)) {
+      std::cout << "FAIL: qmm_multi_3w_r2s19_default_part part check\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_MULTI_3W_R2S19", "0", 1);
+    if (mlx::core::omarchy::qmm_multi_3w_r2s19_default_part("Apple M6 (G18G B1)", 6144u)) {
+      std::cout << "FAIL: qmm_multi_3w_r2s19_default_part =0 override\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_MULTI_3W_R2S19", "1", 1);
+    if (!mlx::core::omarchy::qmm_multi_3w_r2s19_default_part("Apple M2 Max (G14C B1)", 6144u)) {
+      std::cout << "FAIL: qmm_multi_3w_r2s19_default_part =1 override\n";
+      ++failures;
+    }
+    unsetenv("MLX_OMARCHY_MULTI_3W_R2S19");
+    if (mlx::core::omarchy::qmm_resnorm_d2560_r2s19_vec_default_part("Apple M6 (G18G B1)", 2560u) ||
+        mlx::core::omarchy::qmm_resnorm_d2560_r2s19_vec_default_part("Apple M6 (G18G B1)", 4096u) ||
+        mlx::core::omarchy::qmm_resnorm_d2560_r2s19_vec_default_part("Apple M2 Max (G14C B1)", 2560u)) {
+      std::cout << "FAIL: qmm_resnorm_d2560_r2s19_vec_default_part part check\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC", "0", 1);
+    if (mlx::core::omarchy::qmm_resnorm_d2560_r2s19_vec_default_part("Apple M6 (G18G B1)", 2560u)) {
+      std::cout << "FAIL: qmm_resnorm_d2560_r2s19_vec_default_part =0 override\n";
+      ++failures;
+    }
+    setenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC", "1", 1);
+    if (!mlx::core::omarchy::qmm_resnorm_d2560_r2s19_vec_default_part("Apple M2 Max (G14C B1)", 2560u)) {
+      std::cout << "FAIL: qmm_resnorm_d2560_r2s19_vec_default_part =1 override\n";
+      ++failures;
+    }
+    unsetenv("MLX_OMARCHY_RESNORM_D2560_R2S19_VEC");
     unsetenv("MLX_OMARCHY_SWIGLU_R2S16");
     if (!mlx::core::omarchy::qmm_swiglu_r2s16_default_part("Apple M1 Max (G13C C0)", 12288u) ||
         !mlx::core::omarchy::qmm_swiglu_r2s16_default_part("Apple M1 Max (G13C C0)", 6144u) ||
@@ -921,13 +974,22 @@ int main(int argc, char** argv) {
       ++failures;
     }
     unsetenv("MLX_OMARCHY_MULTI_R2S16");
+    setenv("MLX_OMARCHY_MULTI_R2S32", "1", 1);
+    if (mlx::core::omarchy::qmm_multi_r2s32_default_part("Apple M1 Max (G13C C0)") ||
+        mlx::core::omarchy::qmm_multi_r2s32_default_part("Apple M6 (G18G B1)")) {
+      std::cout << "FAIL: qmm_multi_r2s32_default_part fail-closed check\n";
+      ++failures;
+    }
+    unsetenv("MLX_OMARCHY_MULTI_R2S32");
     {
       using mlx::core::omarchy::gdn_recur32_default_mode;
       const std::string m2 = "Apple M2 Max (G14C B1)";
       const std::string m1 = "Apple M1 Max (G13C C0)";
       const std::string m1b = "Apple M1 (G13G B1)";
+      const std::string m1u = "Apple M1 Ultra (G13D C0)";
       const std::string m4p = "Apple M4 Pro (G16S B1)";
-      if (gdn_recur32_default_mode(m2, false, false) != 1 ||
+      const std::string a18p = "Apple A18 Pro (G17P B1)";
+      if (gdn_recur32_default_mode(m2, false, false) != 2 ||
           gdn_recur32_default_mode(m2, true, false) != 0 ||
           gdn_recur32_default_mode(m2, false, true) != 0 ||
           gdn_recur32_default_mode(m4p, false, false) != 2 ||
@@ -935,8 +997,11 @@ int main(int argc, char** argv) {
           gdn_recur32_default_mode(m4p, false, true) != 0 ||
           gdn_recur32_default_mode(m1, true, false) != 2 ||
           gdn_recur32_default_mode(m1b, true, false) != 2 ||
-          gdn_recur32_default_mode(m1, false, false) != 0 ||
-          gdn_recur32_default_mode(m1b, false, false) != 0 ||
+          gdn_recur32_default_mode(m1, false, false) != 1 ||
+          gdn_recur32_default_mode(m1b, false, false) != 1 ||
+          gdn_recur32_default_mode(m1u, false, false) != 0 ||
+          gdn_recur32_default_mode(a18p, false, false) != 1 ||
+          gdn_recur32_default_mode(a18p, true, false) != 0 ||
           gdn_recur32_default_mode("llvmpipe (LLVM 15.0.6, 256 bits)", false, false) != 0) {
         std::cout << "FAIL: gdn_recur32_default_mode part check\n";
         ++failures;

@@ -9,10 +9,10 @@
 //
 // Bit-identity: the residual sum is float16_t(float(a) + float(b)),
 // the same correctly-rounded result binary_vec.comp's f16 STORE_VEC
-// produces; the norm pass re-reads the just-written out_sum (each lane
-// touches only elements it wrote itself, so the value is exactly what
-// the standalone norm kernel would read from the composed add's
-// output) and applies the FastRmsNormF16Sg mapping — the scalar
+// produces; the norm pass recomputes the same rounded residual
+// (omarchy_round_f16 of the f32 sum; the store->reload forwarding of
+// the f16 round-trip can be elided by the backend) and applies the
+// FastRmsNormF16Sg mapping — the scalar
 // kernel's 256 virtual threads map onto 32 physical lanes (8 virtual
 // lanes each, vt = lane + 32*k), the shared-memory tree reduces in
 // registers (strides 128/64/32 lane-local, subgroupShuffleXor covers
@@ -33,6 +33,8 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_subgroup_extended_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+#include "omarchy_half.h"
 
 layout(local_size_x = 128) in;
 
@@ -104,17 +106,15 @@ void main() {
         float lane_sum = 0.0;
         for (uint index = lane + 32u * k; index < row_length;
              index += 256u) {
-          float16_t r = float16_t(
+          // f2f32(f2f16(x)) folds to the unrounded x in the backend;
+          // RADV also folds the self-shuffle that used to keep the
+          // rounded value opaque, so the rounded residual must come
+          // from the bit-twiddled RNE (un-elidable), same as
+          // gather_qmm_q4_w2_swiglu.comp / fused_chain.comp.
+          float rv = omarchy_round_f16(
               float(in_a.values[a_base + index]) +
               float(in_b.values[b_base + index]));
-          out_sum.values[sum_base + index] = r;
-          // f2f32(f2f16(x)) folds to the unrounded x in the backend;
-          // the self-shuffle is opaque to that algebraic fold, so rv
-          // carries the rounded f16 value the standalone norm reads. The
-          // bits must travel as float16_t: a u32-packed self-shuffle is
-          // itself elided as provably-identity (self/xor-0/double-xor
-          // all folded on-device), which brings the fold back.
-          float rv = float(subgroupShuffle(r, gl_SubgroupInvocationID));
+          out_sum.values[sum_base + index] = float16_t(rv);
           lane_sum += rv * rv;
         }
         acc[k] = lane_sum;
@@ -171,8 +171,13 @@ void main() {
       for (uint k = 0u; k < 8u; ++k) {
         for (uint index = lane + 32u * k; index < row_length;
              index += 256u) {
-          float value = float(subgroupShuffle(
-              out_sum.values[sum_base + index], gl_SubgroupInvocationID));
+          // Recompute the rounded residual instead of reloading
+          // out_sum: a store->reload->f2f32 forwarding through the
+          // f16 round-trip can be elided the same way, and the
+          // recompute CSEs against the add pass.
+          float value = omarchy_round_f16(
+              float(in_a.values[a_base + index]) +
+              float(in_b.values[b_base + index]));
           float weight =
               (params.lhs_size == 1u)
                   ? float(weight_data.values[params.rhs_offset])

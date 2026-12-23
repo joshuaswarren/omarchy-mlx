@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Two-phase Split-K pass 1 for affine-q8 KV decode/verify SDPA (1 <= q_len <= 8,
-// head_dim=128, group_size=32 or 64, bits=8) with optional additive BF16 mask.
+// head_dim=128 or 256, group_size=32 or 64, bits=4 or 8) with optional additive BF16 mask.
 // Feeds directly into sdpa_decode_split_ms_p2.comp (which folds optional
 // 1D/2D BF16 attention sinks and guards all-masked chunks against NaN).
 //
@@ -16,7 +16,8 @@
 // - Phase 2 (Value): Q is dead; each subgroup walks 32 keys with coalesced
 //   128-byte V reads, dequantizing V once across all SPLIT_R accumulators
 //   with pure FMA and zero exp/branches.
-// - Shared memory worst case (SPLIT_R=8): 6,400 B (gated at >= 8,192 B).
+// - STAGE_K64: two pairs of subgroups share 64 packed keys per step. Each
+//   pair scores four heads. Keep all 128 score slots for the original fold.
 
 #version 460
 
@@ -28,6 +29,22 @@
 
 #ifndef SPLIT_R
 #define SPLIT_R 1
+#endif
+
+#ifndef SPLIT_BITS
+#define SPLIT_BITS 8
+#endif
+
+#if SPLIT_BITS != 8 && SPLIT_BITS != 4
+#error "sdpa_decode_split_q8_ms_p1.comp supports SPLIT_BITS=8 or SPLIT_BITS=4 only"
+#endif
+
+#ifndef HEAD_DIM
+#define HEAD_DIM 128
+#endif
+
+#if HEAD_DIM != 128 && HEAD_DIM != 256
+#error "sdpa_decode_split_q8_ms_p1.comp supports HEAD_DIM=128 or HEAD_DIM=256 only"
 #endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -84,7 +101,7 @@ layout(push_constant) uniform Params {
   uint out_strides[4]; // [0]=vq_head_stride, [1]=kb_offset, [2]=vq_key_stride, [3]=vb_offset
 } params;
 
-const uint D = 128u;
+const uint D = uint(HEAD_DIM);
 const uint BK = 128u;
 const uint SUBGROUPS = 4u;
 
@@ -92,6 +109,19 @@ shared float s_p[SPLIT_R * BK];
 shared float s_max[SPLIT_R * SUBGROUPS];
 shared float s_sum[SPLIT_R * SUBGROUPS];
 shared float s_o[SUBGROUPS * D];
+
+#ifdef STAGE_K64
+#if HEAD_DIM != 256 || SPLIT_BITS != 8 || SPLIT_R != 8
+#error "STAGE_K64 requires affine Q8, D=256 and eight query heads per KV head"
+#endif
+const uint SCORE_R = 4u;
+const uint TILE = 64u;
+const uint WORDS = D / 4u;
+shared uint s_k[TILE * WORDS];
+shared float s_bias[BK];
+#else
+const uint SCORE_R = uint(SPLIT_R);
+#endif
 
 float bf16_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
@@ -112,6 +142,9 @@ void main() {
   uint lane = t & 31u;
   uint group_shift = (params.operation == 64u) ? 4u : 3u;
   uint g = lane >> group_shift;
+#if HEAD_DIM == 256
+  uint g1_step = (params.operation == 64u) ? 2u : 4u;
+#endif
 
   const float NEGINF = uintBitsToFloat(0xff800000u);
   uint head0 = kv_head * uint(SPLIT_R);
@@ -120,41 +153,109 @@ void main() {
   uint k_local_start = sg * 32u;
   uint k_local_end = min(nk, k_local_start + 32u);
 
-  // Phase 1: Score phase (only Q[SPLIT_R] live in registers; zero V or O live).
+  // Phase 1: Score. No V or output accumulators live yet.
   {
-    vec4 q[SPLIT_R];
+    bool has_mask = (params.flags & 1u) != 0u;
+    uint mask_h_stride = params.in_strides[0];
+    uint mask_k_stride = params.in_strides[3];
+    uint mask_base = params.shape[3] + head0 * mask_h_stride + q_row * params.dims;
+    bool bcast_mask = has_mask && (mask_h_stride == 0u);
+#ifdef STAGE_K64
+    uint first_r = (sg >> 1u) * SCORE_R;
+    // QSA uses a shared mask. Empty blocks contribute neither mass nor values.
+    if (bcast_mask) {
+      float bias = t < nk
+          ? bf16_load(mask_data.values[mask_base + (block_k0 + t) * mask_k_stride])
+          : NEGINF;
+      s_bias[t] = bias;
+      float live = subgroupMax(bias == NEGINF ? 0.0 : 1.0);
+      if (lane == 0u) {
+        s_max[sg] = live;
+      }
+      barrier();
+      if (max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3])) == 0.0) {
+        if (t < uint(SPLIT_R)) {
+          uint base = ((q_row * params.matrix_m + head0 + t) * nblocks + block) * (D + 4u);
+          scratch_data.values[base + D] = NEGINF;
+          scratch_data.values[base + D + 1u] = 0.0;
+        }
+        return;
+      }
+    }
+#else
+    const uint first_r = 0u;
+#endif
+    vec4 q[SCORE_R];
+#if HEAD_DIM == 256
+    vec4 q1[SCORE_R];
+#endif
     float scale = params.alpha;
-    [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
-      uint q_base = params.lhs_offset + (head0 + r) * params.shape[0] +
+    [[unroll]] for (uint r = 0u; r < SCORE_R; ++r) {
+      uint q_base = params.lhs_offset + (head0 + first_r + r) * params.shape[0] +
           q_row * params.aux_size + lane * 4u;
       q[r] = vec4(
           bf16_load(query_data.values[q_base + 0u]),
           bf16_load(query_data.values[q_base + 1u]),
           bf16_load(query_data.values[q_base + 2u]),
           bf16_load(query_data.values[q_base + 3u])) * scale;
+#if HEAD_DIM == 256
+      q1[r] = vec4(
+          bf16_load(query_data.values[q_base + 128u + 0u]),
+          bf16_load(query_data.values[q_base + 128u + 1u]),
+          bf16_load(query_data.values[q_base + 128u + 2u]),
+          bf16_load(query_data.values[q_base + 128u + 3u])) * scale;
+#endif
     }
-
-    bool has_mask = (params.flags & 1u) != 0u;
-    uint mask_h_stride = params.in_strides[0];
-    uint mask_k_stride = params.in_strides[3];
-    uint mask_base = params.shape[3] + head0 * mask_h_stride + q_row * params.dims;
-    bool bcast_mask = has_mask && (mask_h_stride == 0u);
 
     uint kq_step = params.shape[2];
     uint ks_step = params.in_strides[2];
-    uint k_start = block_k0 + k_local_start;
+#ifdef STAGE_K64
+    uint k_base = params.rhs_offset + kv_head * params.shape[1] + block_k0 * kq_step;
+    for (uint tile = 0u; tile < nk; tile += TILE) {
+      if (tile != 0u) {
+        barrier();  // Both head groups must finish before s_k is reused.
+      }
+      uint end = min(nk, tile + TILE);
+      for (uint i = tile + sg; i < end; i += SUBGROUPS) {
+        if (!bcast_mask || s_bias[i] != NEGINF) {
+          uint src = k_base + i * kq_step + lane;
+          uint dst = (i - tile) * WORDS + lane;
+          s_k[dst] = key_q.values[src];
+          s_k[dst + 32u] = key_q.values[src + 32u];
+        }
+      }
+      barrier();
+      uint score_start = tile + (sg & 1u) * 32u;
+      uint score_end = min(end, score_start + 32u);
+      uint k_start = block_k0 + score_start;
+      uint kq_idx = (score_start - tile) * WORDS + lane;
+#else
+    uint score_start = k_local_start;
+    uint score_end = k_local_end;
+    uint k_start = block_k0 + score_start;
+#if SPLIT_BITS == 4
+    bool odd_lane = (lane & 1u) != 0u;
+    uint kq_idx = params.rhs_offset + kv_head * params.shape[1] +
+        k_start * kq_step + (lane >> 1u);
+#else
     uint kq_idx = params.rhs_offset + kv_head * params.shape[1] +
         k_start * kq_step + lane;
+#endif
+#endif
     uint ks_off = kv_head * params.in_strides[1] + k_start * ks_step + g;
     uint ks_idx = params.aux_offset + ks_off;
     uint kb_idx = params.out_strides[1] + ks_off;
 
-    for (uint kk = k_local_start; kk < k_local_end; ++kk) {
+    for (uint kk = score_start; kk < score_end; ++kk) {
       uint key = block_k0 + kk;
       float bcast_bias = 0.0;
       bool skip_key = false;
       if (bcast_mask) {
+#ifdef STAGE_K64
+        bcast_bias = s_bias[kk];
+#else
         bcast_bias = bf16_load(mask_data.values[mask_base + key * mask_k_stride]);
+#endif
         if (isinf(bcast_bias) && bcast_bias < 0.0) {
           skip_key = true;
         }
@@ -162,26 +263,64 @@ void main() {
 
       if (skip_key) {
         if (lane == 0u) {
-          [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
-            s_p[r * BK + kk] = NEGINF;
+          [[unroll]] for (uint r = 0u; r < SCORE_R; ++r) {
+            s_p[(first_r + r) * BK + kk] = NEGINF;
           }
         }
       } else {
+#ifdef STAGE_K64
+        uint kw = s_k[kq_idx];
+#else
         uint kw = key_q.values[kq_idx];
+#endif
         float ks = bf16_load(key_scales.values[ks_idx]);
         float kb = bf16_load(key_biases.values[kb_idx]);
+#if SPLIT_BITS == 4
+        uint kw_half = odd_lane ? (kw >> 16u) : kw;
+        vec4 kv = vec4(
+            fma(float(kw_half & 0xFu), ks, kb),
+            fma(float((kw_half >> 4u) & 0xFu), ks, kb),
+            fma(float((kw_half >> 8u) & 0xFu), ks, kb),
+            fma(float((kw_half >> 12u) & 0xFu), ks, kb));
+#if HEAD_DIM == 256
+        uint kw1 = key_q.values[kq_idx + 16u];
+        float ks1 = bf16_load(key_scales.values[ks_idx + g1_step]);
+        float kb1 = bf16_load(key_biases.values[kb_idx + g1_step]);
+        uint kw1_half = odd_lane ? (kw1 >> 16u) : kw1;
+        vec4 kv1 = vec4(
+            fma(float(kw1_half & 0xFu), ks1, kb1),
+            fma(float((kw1_half >> 4u) & 0xFu), ks1, kb1),
+            fma(float((kw1_half >> 8u) & 0xFu), ks1, kb1),
+            fma(float((kw1_half >> 12u) & 0xFu), ks1, kb1));
+#endif
+#else
         vec4 kv = vec4(
             fma(float(kw & 0xFFu), ks, kb),
             fma(float((kw >> 8u) & 0xFFu), ks, kb),
             fma(float((kw >> 16u) & 0xFFu), ks, kb),
             fma(float(kw >> 24u), ks, kb));
+#if HEAD_DIM == 256
+#ifdef STAGE_K64
+        uint kw1 = s_k[kq_idx + 32u];
+#else
+        uint kw1 = key_q.values[kq_idx + 32u];
+#endif
+        float ks1 = bf16_load(key_scales.values[ks_idx + g1_step]);
+        float kb1 = bf16_load(key_biases.values[kb_idx + g1_step]);
+        vec4 kv1 = vec4(
+            fma(float(kw1 & 0xFFu), ks1, kb1),
+            fma(float((kw1 >> 8u) & 0xFFu), ks1, kb1),
+            fma(float((kw1 >> 16u) & 0xFFu), ks1, kb1),
+            fma(float(kw1 >> 24u), ks1, kb1));
+#endif
+#endif
 
-        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+        [[unroll]] for (uint r = 0u; r < SCORE_R; ++r) {
           float m_bias = bcast_bias;
           bool head_ok = true;
           if (has_mask && !bcast_mask) {
             m_bias = bf16_load(
-                mask_data.values[mask_base + r * mask_h_stride + key * mask_k_stride]);
+                mask_data.values[mask_base + (first_r + r) * mask_h_stride + key * mask_k_stride]);
             if (isinf(m_bias) && m_bias < 0.0) {
               head_ok = false;
             }
@@ -191,20 +330,32 @@ void main() {
             float dot = fma(
                 q[r].x, kv.x,
                 fma(q[r].y, kv.y, fma(q[r].z, kv.z, q[r].w * kv.w)));
+#if HEAD_DIM == 256
+            dot = fma(
+                q1[r].x, kv1.x,
+                fma(q1[r].y, kv1.y, fma(q1[r].z, kv1.z, fma(q1[r].w, kv1.w, dot))));
+#endif
             sc_val = subgroupAdd(dot) + (has_mask ? m_bias : 0.0);
             if (!(sc_val > NEGINF)) {
               sc_val = NEGINF;
             }
           }
           if (lane == 0u) {
-            s_p[r * BK + kk] = sc_val;
+            s_p[(first_r + r) * BK + kk] = sc_val;
           }
         }
       }
+#ifdef STAGE_K64
+      kq_idx += WORDS;
+#else
       kq_idx += kq_step;
+#endif
       ks_idx += ks_step;
       kb_idx += ks_step;
     }
+#ifdef STAGE_K64
+    }
+#endif
   }
   barrier();
 
@@ -239,15 +390,27 @@ void main() {
 
   // Phase 3: Value phase (Q is dead; pure FMA with coalesced 128-byte V loads).
   vec4 o[SPLIT_R];
+#if HEAD_DIM == 256
+  vec4 o1[SPLIT_R];
+#endif
   [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
     o[r] = vec4(0.0);
+#if HEAD_DIM == 256
+    o1[r] = vec4(0.0);
+#endif
   }
   if (k_local_start < k_local_end) {
     uint vq_step = params.out_strides[2];
     uint vs_step = params.reduce_size;
     uint k_start = block_k0 + k_local_start;
+#if SPLIT_BITS == 4
+    bool odd_lane = (lane & 1u) != 0u;
+    uint vq_idx = params.lhs_size + kv_head * params.out_strides[0] +
+        k_start * vq_step + (lane >> 1u);
+#else
     uint vq_idx = params.lhs_size + kv_head * params.out_strides[0] +
         k_start * vq_step + lane;
+#endif
     uint vs_off = kv_head * params.rhs_size + k_start * vs_step + g;
     uint vs_idx = params.output_size + vs_off;
     uint vb_idx = params.out_strides[3] + vs_off;
@@ -256,13 +419,47 @@ void main() {
       uint vw = val_q.values[vq_idx];
       float vs = bf16_load(val_scales.values[vs_idx]);
       float vb = bf16_load(val_biases.values[vb_idx]);
+#if SPLIT_BITS == 4
+      uint vw_half = odd_lane ? (vw >> 16u) : vw;
+      vec4 vv = vec4(
+          fma(float(vw_half & 0xFu), vs, vb),
+          fma(float((vw_half >> 4u) & 0xFu), vs, vb),
+          fma(float((vw_half >> 8u) & 0xFu), vs, vb),
+          fma(float((vw_half >> 12u) & 0xFu), vs, vb));
+#if HEAD_DIM == 256
+      uint vw1 = val_q.values[vq_idx + 16u];
+      float vs1 = bf16_load(val_scales.values[vs_idx + g1_step]);
+      float vb1 = bf16_load(val_biases.values[vb_idx + g1_step]);
+      uint vw1_half = odd_lane ? (vw1 >> 16u) : vw1;
+      vec4 vv1 = vec4(
+          fma(float(vw1_half & 0xFu), vs1, vb1),
+          fma(float((vw1_half >> 4u) & 0xFu), vs1, vb1),
+          fma(float((vw1_half >> 8u) & 0xFu), vs1, vb1),
+          fma(float((vw1_half >> 12u) & 0xFu), vs1, vb1));
+#endif
+#else
       vec4 vv = vec4(
           fma(float(vw & 0xFFu), vs, vb),
           fma(float((vw >> 8u) & 0xFFu), vs, vb),
           fma(float((vw >> 16u) & 0xFFu), vs, vb),
           fma(float(vw >> 24u), vs, vb));
+#if HEAD_DIM == 256
+      uint vw1 = val_q.values[vq_idx + 32u];
+      float vs1 = bf16_load(val_scales.values[vs_idx + g1_step]);
+      float vb1 = bf16_load(val_biases.values[vb_idx + g1_step]);
+      vec4 vv1 = vec4(
+          fma(float(vw1 & 0xFFu), vs1, vb1),
+          fma(float((vw1 >> 8u) & 0xFFu), vs1, vb1),
+          fma(float((vw1 >> 16u) & 0xFFu), vs1, vb1),
+          fma(float(vw1 >> 24u), vs1, vb1));
+#endif
+#endif
       [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
-        o[r] = fma(vec4(s_p[r * BK + kk]), vv, o[r]);
+        vec4 wp = vec4(s_p[r * BK + kk]);
+        o[r] = fma(wp, vv, o[r]);
+#if HEAD_DIM == 256
+        o1[r] = fma(wp, vv1, o1[r]);
+#endif
       }
       vq_idx += vq_step;
       vs_idx += vs_step;
@@ -277,6 +474,12 @@ void main() {
     s_o[dst + 1u] = o[r].y;
     s_o[dst + 2u] = o[r].z;
     s_o[dst + 3u] = o[r].w;
+#if HEAD_DIM == 256
+    s_o[dst + 128u + 0u] = o1[r].x;
+    s_o[dst + 128u + 1u] = o1[r].y;
+    s_o[dst + 128u + 2u] = o1[r].z;
+    s_o[dst + 128u + 3u] = o1[r].w;
+#endif
     barrier();
 
     uint head = head0 + r;
@@ -284,6 +487,12 @@ void main() {
     scratch_data.values[base + t] =
         s_o[0u * D + t] + s_o[1u * D + t] +
         s_o[2u * D + t] + s_o[3u * D + t];
+#if HEAD_DIM == 256
+    uint t1 = t + 128u;
+    scratch_data.values[base + t1] =
+        s_o[0u * D + t1] + s_o[1u * D + t1] +
+        s_o[2u * D + t1] + s_o[3u * D + t1];
+#endif
     if (t == 0u) {
       scratch_data.values[base + D] = block_max[r];
       scratch_data.values[base + D + 1u] =

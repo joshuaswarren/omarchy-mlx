@@ -6,6 +6,7 @@
 #include "mlx/backend/omarchy/cpu_pd_hold.h"
 #include "mlx/backend/omarchy/cpu_uclamp.h"
 #include "mlx/backend/omarchy/step_timeline.h"
+#include "mlx/backend/omarchy/stream_budget.h"
 #include "mlx/backend/omarchy/trace.h"
 
 #include "mlx/backend/omarchy/compute.h"
@@ -33,6 +34,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_set>
 #include <vector>
 
 #include "mlx/backend/omarchy/vulkan.h"
@@ -59,7 +61,7 @@ constexpr uint32_t kVulkan13 = VK_API_VERSION_1_3;
 // "off"/"default"/"0" keeps the unchained queue. Anything else keeps the
 // default. Returns nullopt when no priority should be requested.
 std::optional<VkQueueGlobalPriorityEXT> requested_global_priority() {
-  const char* e = std::getenv("MLX_OMARCHY_QUEUE_PRIORITY");
+  const char* e = omarchy::env_str("MLX_OMARCHY_QUEUE_PRIORITY");
   if (e == nullptr) {
     return VK_QUEUE_GLOBAL_PRIORITY_LOW_EXT;
   }
@@ -234,14 +236,25 @@ void apply_default_hk_sysmem() {
   ::setenv("BRL_SYSMEM", value, 0);
 }
 
+// The client_limit file is an aurora/Asahi kernel-driver feature: it bounds
+// the per-process gpu_memory on the Apple GPU only. An xe/nvidia device
+// exposes no such cap, so comparing its heap against aurora's limit is a
+// false positive. The device's own limit applies only to Apple drivers.
+std::optional<uint64_t> device_client_limit_bytes(int32_t driver_id) {
+  if (!is_apple_driver_id(driver_id)) {
+    return std::nullopt;
+  }
+  return kernel_client_limit_bytes();
+}
+
 // A heap above the kernel client limit can only come from an explicit
 // HK_SYSMEM or drirc heap_memory_percent: both win over the default cap.
 // Say so once, so the allocation failure that follows has a stated cause.
-void note_heap_above_kernel_limit(size_t heap_bytes) {
+void note_heap_above_kernel_limit(size_t heap_bytes, int32_t driver_id) {
   static std::once_flag once;
   std::call_once(once, [&] {
-    const std::string message =
-        kernel_limit_heap_warning(heap_bytes, kernel_client_limit_bytes());
+    const std::string message = kernel_limit_heap_warning(
+        heap_bytes, device_client_limit_bytes(driver_id));
     if (!message.empty()) {
       std::fprintf(stderr, "[omarchy] warning: %s\n", message.c_str());
     }
@@ -262,7 +275,7 @@ HoneykrispIcdSelection configure_honeykrisp_icd() {
   const std::vector<std::string> candidates = system_icd_candidates();
   const char* driver_files = std::getenv("VK_DRIVER_FILES");
   const char* icd_filenames = std::getenv("VK_ICD_FILENAMES");
-  const char* foreign_allowed = std::getenv("MLX_OMARCHY_FOREIGN_ICD");
+  const char* foreign_allowed = omarchy::env_str("MLX_OMARCHY_FOREIGN_ICD");
   HoneykrispIcdSelection selection;
   if (driver_files != nullptr && driver_files[0] != '\0') {
     selection =
@@ -275,8 +288,9 @@ HoneykrispIcdSelection configure_honeykrisp_icd() {
                                       foreign_allowed);
     selection.user_override = true;
   } else {
-    // No user override: the packaged recipe ICD wins over a stock system
-    // asahi ICD, and the loader variables follow the selection.
+    // No user override: the system Honeykrisp ICD (vulkan-aurora) wins
+    // over the packaged private driver, which remains the fallback when
+    // no system HK ICD exists; the loader variables follow the selection.
     selection = resolve_honeykrisp_icd_detail(
         candidates, nullptr, packaged_honeykrisp_icd_path_or_renamed(
                                   omarchy_system_prefix()));
@@ -295,7 +309,7 @@ void resolve_expected_sha_policy(
     const HoneykrispIcdSelection& selection,
     std::string& expected_sha,
     std::string& expected_sha_source) {
-  const char* env_sha = std::getenv("MLX_OMARCHY_EXPECTED_HK_SHA");
+  const char* env_sha = omarchy::env_str("MLX_OMARCHY_EXPECTED_HK_SHA");
   if (env_sha != nullptr && env_sha[0] != '\0') {
     expected_sha = env_sha;
     expected_sha_source = "env";
@@ -446,7 +460,7 @@ struct Runtime {
       }
       instance = VK_NULL_HANDLE;
     }
-    if (const char* out_path = std::getenv("MLX_OMARCHY_TEST_TEARDOWN_OUT");
+    if (const char* out_path = omarchy::env_str("MLX_OMARCHY_TEST_TEARDOWN_OUT");
         out_path != nullptr && out_path[0] != '\0') {
       if (FILE* f = std::fopen(out_path, "w")) {
         std::fprintf(
@@ -565,6 +579,7 @@ CapabilityReport collect_capabilities(
     }
   }
   caps.total_memory = host_visible_heap > 0 ? host_visible_heap : device_local;
+  caps.device_local_memory = device_local;
 
   caps.timeline_semaphore = f12.timelineSemaphore == VK_TRUE;
   caps.vulkan_memory_model = f12.vulkanMemoryModel == VK_TRUE;
@@ -1157,6 +1172,8 @@ bool Runtime::init_impl() {
                   32ull * p13.maxComputeWorkgroupSubgroups,
                   info.caps.max_compute_work_group_invocations))
             : 0u;
+    info.caps.subgroup_size_fixed_32 = info.caps.subgroup_size == 32u &&
+        p13.minSubgroupSize == 32u && p13.maxSubgroupSize == 32u;
     // 64-lane admission: the one-subgroup 16x16x16 coopmat builds run a
     // 64-wide wave, so a device whose native subgroup is narrower needs a
     // legal requiredSubgroupSize = 64 pin for the whole workgroup.
@@ -1184,7 +1201,7 @@ bool Runtime::init_impl() {
             info.caps.device_name);
       }
     }
-    note_heap_above_kernel_limit(info.caps.total_memory);
+    note_heap_above_kernel_limit(info.caps.total_memory, info.support.driver_id);
     note_stock_driver_identity(
         info.caps.icd_source,
         info.caps.driver_info,
@@ -1887,7 +1904,7 @@ Device::Device(uint32_t physical_device_index) {
   std::vector<const char*> device_exts = device_extension_names(
       ext_in,
       qci.pNext != nullptr,
-      std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr);
+      omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr);
   if (!device_exts.empty()) {
     dci.enabledExtensionCount = static_cast<uint32_t>(device_exts.size());
     dci.ppEnabledExtensionNames = device_exts.data();
@@ -1905,7 +1922,7 @@ Device::Device(uint32_t physical_device_index) {
     device_exts = device_extension_names(
         ext_in,
         false,
-        std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr);
+        omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr);
     if (!device_exts.empty()) {
       dci.enabledExtensionCount = static_cast<uint32_t>(device_exts.size());
       dci.ppEnabledExtensionNames = device_exts.data();
@@ -2033,7 +2050,8 @@ Device::Device(uint32_t physical_device_index) {
       hardware_caps_.subgroup_size_32_admitted,
       hardware_caps_.subgroup_size_64_admitted,
       hardware_caps_.subgroup_size_32_wide_admitted,
-      hardware_caps_.subgroup_size_32_admitted_max_wg);
+      hardware_caps_.subgroup_size_32_admitted_max_wg,
+      hardware_caps_.subgroup_size_fixed_32);
   completions_ = std::make_unique<CompletionDispatcher>(device_, this);
 }
 
@@ -2043,13 +2061,20 @@ void Device::probe_float_power(CommandEncoder& encoder) {
     // any batch_open marker exists; its events must stay out of the
     // step-timeline view or the ordering contract reads a violation.
     timeline::SuppressTimeline probe_suppressed;
+    struct SuppressBudgetGuard {
+      CommandEncoder& enc;
+      explicit SuppressBudgetGuard(CommandEncoder& e) : enc(e) {
+        enc.set_suppress_budget(true);
+      }
+      ~SuppressBudgetGuard() { enc.set_suppress_budget(false); }
+    } budget_suppressed(encoder);
     constexpr std::array bases{4.0f, -2.0f, -0.0f, 0.0f};
     constexpr std::array exponents{0.5f, 3.0f, -3.0f, 0.0f};
     constexpr std::array expected{
         2.0f, -8.0f, -std::numeric_limits<float>::infinity(), 1.0f};
     auto scratch = [&] {
       array a(Shape{static_cast<int>(expected.size())}, float32, nullptr, {});
-      a.set_data(allocator().malloc(a.nbytes()));
+      a.set_data(mlx::core::allocator::malloc(a.nbytes()));
       return a;
     };
     auto binding = [](const array& a) {
@@ -2128,13 +2153,17 @@ Device::TeardownOutcome Device::teardown_vulkan() {
     completions_->shutdown(plan.destroy_completion_semaphore);
     outcome.completion_handles_destroyed = plan.destroy_completion_semaphore;
   }
-  if (plan.destroy_weight_staging && weight_staging_ != VK_NULL_HANDLE) {
-    dt.UnmapMemory(device_, weight_staging_memory_);
-    dt.DestroyBuffer(device_, weight_staging_, nullptr);
-    dt.FreeMemory(device_, weight_staging_memory_, nullptr);
-    weight_staging_ = VK_NULL_HANDLE;
-    weight_staging_memory_ = VK_NULL_HANDLE;
-    weight_staging_data_ = nullptr;
+  if (plan.destroy_weight_staging) {
+    for (uint32_t s = 0; s < 2; ++s) {
+      if (weight_staging_[s] != VK_NULL_HANDLE) {
+        dt.UnmapMemory(device_, weight_staging_memory_[s]);
+        dt.DestroyBuffer(device_, weight_staging_[s], nullptr);
+        dt.FreeMemory(device_, weight_staging_memory_[s], nullptr);
+        weight_staging_[s] = VK_NULL_HANDLE;
+        weight_staging_memory_[s] = VK_NULL_HANDLE;
+        weight_staging_data_[s] = nullptr;
+      }
+    }
   }
   if (plan.destroy_transfer_staging) {
     if (transfer_fence_ != VK_NULL_HANDLE) {
@@ -2225,7 +2254,7 @@ Device::RecoveryResult Device::recover_stalled_submissions(
   // values above the original target, and they must not be stranded.
   const uint64_t reserved_through = completions.last_reserved();
   bool executing = completions.has_active_submission(reserved_through);
-  if (std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+  if (omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
     fprintf(stderr,
             "[rtmod] RECOVER-ENTER tid=%lu target=%llu through=%llu active=%d\n",
             (unsigned long)syscall(SYS_gettid),
@@ -2302,7 +2331,7 @@ Device::RecoveryResult Device::recover_stalled_submissions(
   std::vector<CompletionDispatcher::ResubmitBatch> batches =
       completions.take_resubmit_batches(reserved_through);
   if (batches.empty()) {
-    if (std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+    if (omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
       fprintf(stderr, "[rtmod] RECOVER-FALSE tid=%lu empty-batches\n", (unsigned long)syscall(SYS_gettid));
     }
     // Another waiter's recovery already took the batches (or the
@@ -2333,6 +2362,9 @@ Device::RecoveryResult Device::recover_stalled_submissions(
     uint64_t fresh_completion = completions.reserve();
     batch.value = fresh_completion;
     batch.signal_values.back() = fresh_completion;
+    // Re-key the batch's write set at the fresh completion so its
+    // (re-executed) GPU writes get invalidated when it drains.
+    completions.note_batch_writes(fresh_completion, batch.writes);
 
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     VkTimelineSemaphoreSubmitInfo timeline{
@@ -2382,7 +2414,7 @@ void Device::join_completed_handlers() {
   uint64_t current = 0;
   if (vk::device_table().GetSemaphoreCounterValue(
           device_, completions_->semaphore(), &current) != VK_SUCCESS ||
-      current == 0) {
+      current == 0 || current <= completions_->drained_value()) {
     return;
   }
   completions_->wait(current);
@@ -2436,7 +2468,7 @@ uint64_t submit_max_wall_ns() {
 // 0 disables the warning; default 300 s.
 uint64_t submit_stuck_s() {
   static const uint64_t v = []() {
-    const char* e = std::getenv("MLX_OMARCHY_SUBMIT_STUCK_S");
+    const char* e = omarchy::env_str("MLX_OMARCHY_SUBMIT_STUCK_S");
     if (e == nullptr || *e == '\0') {
       return static_cast<uint64_t>(300);
     }
@@ -2460,6 +2492,7 @@ void wait_for_timeline_progress(
   const auto wall_deadline = start + std::chrono::nanoseconds(max_wall_ns);
   uint64_t last_observed = 0;
   auto last_advance = start;
+  auto last_hb = start;
   uint32_t recovery_round = 0;
   // Stuck-submit diagnostic: the counter froze while a waiter held the
   // timeline. Fires the named warning line every stuck interval - the
@@ -2507,6 +2540,23 @@ void wait_for_timeline_progress(
     }
 
     const auto now = clock::now();
+    // Progress heartbeat under TRACE_DISPATCH: the completions counter is
+    // the last retired submission value, so the last heartbeat received
+    // off-box before a hard freeze names the wedged batch (cnt+1).
+    if (progress && env_set("MLX_OMARCHY_TRACE_DISPATCH") &&
+        now - last_hb >= std::chrono::milliseconds(200)) {
+      uint64_t comp = 0;
+      vk::device_table().GetSemaphoreCounterValue(
+          device, progress->semaphore(), &comp);
+      fprintf(stderr,
+              "[rtmod] WAIT-HB tid=%lu target=%llu evcnt=%llu comp_cnt=%llu\n",
+              (unsigned long)syscall(SYS_gettid),
+              (unsigned long long)target_value,
+              (unsigned long long)last_observed,
+              (unsigned long long)comp);
+      fflush(stderr);
+      last_hb = now;
+    }
     // Stuck-submit diagnostic (MLX_OMARCHY_SUBMIT_STUCK_S): the timeline
     // has not moved for the stuck interval while this waiter holds it.
     // Every earlier hang class is loud (watchdog STALL lines, recovery
@@ -2566,7 +2616,7 @@ void wait_for_timeline_progress(
       // submits.
       if (progress && target_value > progress->last_reserved()) {
         if (!foreign_traced &&
-            std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+            omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
           foreign_traced = true;
           fprintf(stderr,
                   "[rtmod] STALL-FOREIGN tid=%lu target=%llu through=%llu (owner"
@@ -2585,7 +2635,7 @@ void wait_for_timeline_progress(
       // buffers whose started event never fires). A successful resubmit
       // restarts the no-progress clock; a refused or exhausted recovery
       // throws exactly as before.
-      if (std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+      if (omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
         fprintf(stderr,
                 "[rtmod] STALL tid=%lu target=%llu observed=%llu round=%u "
                 "recovery=%d\n",
@@ -2829,6 +2879,39 @@ CompletionDispatcher::take_resubmit_batches(uint64_t through_value) {
   return out;
 }
 
+void CompletionDispatcher::note_batch_writes(
+    uint64_t value,
+    std::vector<VkBuffer> writes) {
+  if (writes.empty()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lk(nc_writes_mu_);
+  auto& dst = nc_writes_[value];
+  dst.insert(
+      dst.end(),
+      std::make_move_iterator(writes.begin()),
+      std::make_move_iterator(writes.end()));
+}
+
+void CompletionDispatcher::invalidate_batch_writes_through(
+    VkDevice device,
+    uint64_t value) {
+  std::lock_guard<std::mutex> lk(nc_writes_mu_);
+  // Gather and retire the write sets of every drained completion through
+  // |value|, then invalidate inside the same critical section: a
+  // concurrent caller must not pass this point while a claimed set is
+  // still uninvalidated.
+  std::unordered_set<VkBuffer> written;
+  for (auto it = nc_writes_.begin();
+       it != nc_writes_.end() && it->first <= value;) {
+    written.insert(it->second.begin(), it->second.end());
+    it = nc_writes_.erase(it);
+  }
+  if (!written.empty()) {
+    omarchy::allocator().invalidate_noncoherent(device, written);
+  }
+}
+
 void CompletionDispatcher::drain_through(uint64_t max_value) {
   timeline::ScopedEvent tl_drain(
       timeline::Kind::Wait, timeline::SubKind::DrainThrough, 0, max_value);
@@ -2852,13 +2935,15 @@ void CompletionDispatcher::drain_through(uint64_t max_value) {
   }
   // Completion boundary: make noncoherent host-visible writes from the
   // GPU visible before handlers and later host reads observe results.
+  // Scoped to the buffers the drained batches actually wrote - the
+  // whole-population pass was the dominant per-completion host cost.
   {
     timeline::ScopedEvent tl_inv(
         timeline::Kind::Readback,
         timeline::SubKind::InvalidateNoncoherent,
         0,
         ready.back().value);
-    omarchy::allocator().invalidate_noncoherent(device_);
+    invalidate_batch_writes_through(device_, ready.back().value);
   }
   uint64_t ready_value = ready.back().value;
   tl_drain.set_detail(ready_value);
@@ -2970,7 +3055,10 @@ void CompletionDispatcher::run() {
     if (stop_) {
       return;
     }
-    cv_.wait_for(lk, std::chrono::nanoseconds(kCompletionPollNs), [this] {
+    const auto active_poll = any_stream_budget()
+        ? std::chrono::nanoseconds(1000000ull)
+        : std::chrono::nanoseconds(kCompletionPollNs);
+    cv_.wait_for(lk, active_poll, [this] {
       return stop_ || pending_.empty();
     });
   }

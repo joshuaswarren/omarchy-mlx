@@ -151,23 +151,59 @@ class GpuProfiler {
       return;
     }
     auto ctx = std::make_unique<Ctx>();
-    bool all_created = true;
-    for (int i = 0; i < kProfilerSlots; ++i) {
-      VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
-      info.queryType = VK_QUERY_TYPE_TIMESTAMP;
-      info.queryCount = kPoolQueries;
-      if (vk::device_table().CreateQueryPool(
-              device.handle(), &info, nullptr, &ctx->slots[i].pool) !=
-          VK_SUCCESS) {
-        all_created = false;
+    ctx->device = device.handle();
+    // Honeykrisp (Asahi) refuses kPoolQueries for a second encoder
+    // onward (aggregate query budget); halve until the driver accepts.
+    // The effective capacity is per-slot so recording math stays honest.
+    uint32_t queries = kPoolQueries;
+    VkResult last = VK_SUCCESS;
+    for (; queries >= 1024; queries >>= 1) {
+      bool all_created = true;
+      for (int i = 0; i < kProfilerSlots; ++i) {
+        VkQueryPoolCreateInfo info{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        info.queryCount = queries;
+        last = vk::device_table().CreateQueryPool(
+            device.handle(), &info, nullptr, &ctx->slots[i].pool);
+        if (last != VK_SUCCESS) {
+          all_created = false;
+          break;
+        }
+        ctx->slots[i].queries = queries;
+      }
+      if (all_created) {
         break;
       }
+      for (auto& slot : ctx->slots) {
+        if (slot.pool != VK_NULL_HANDLE) {
+          vk::device_table().DestroyQueryPool(
+              device.handle(), slot.pool, nullptr);
+          slot.pool = VK_NULL_HANDLE;
+        }
+        slot.queries = 0;
+      }
     }
-    if (all_created) {
+    if (ctx->slots[0].pool != VK_NULL_HANDLE) {
+      if (queries != kPoolQueries) {
+        std::fprintf(
+            stderr,
+            "[prof] vkCreateQueryPool shrunk to %u queries/slot\n",
+            queries);
+      }
       contexts_[owner] = std::move(ctx);
     } else {
-      std::fprintf(stderr, "[prof] vkCreateQueryPool failed; GPU ticks off\n");
+      std::fprintf(
+          stderr,
+          "[prof] vkCreateQueryPool failed (%d); GPU ticks off\n",
+          static_cast<int>(last));
     }
+  }
+
+  // Called from ~CommandEncoder once its submissions have all completed
+  // (post-synchronize): releasing the ctx destroys the slot pools and frees
+  // their timestamp bindings for the next encoder.
+  void detach(const void* owner) {
+    contexts_.erase(owner);
   }
 
   // Buffer mode defers the k=b record to flush (it gains the buffer's
@@ -197,7 +233,7 @@ class GpuProfiler {
       s.cursor = 0;
       s.pending.clear();
       s.buffers.clear();
-      vk::device_table().CmdResetQueryPool(cmd, s.pool, 0, kPoolQueries);
+      vk::device_table().CmdResetQueryPool(cmd, s.pool, 0, s.queries);
       PendingBuffer p{};
       p.owner = owner_id(owner);
       p.begin_cost = begin_cost;
@@ -222,7 +258,7 @@ class GpuProfiler {
     SlotCtx& s = ctx->slots[slot];
     s.cursor = 0;
     s.pending.clear();
-    vk::device_table().CmdResetQueryPool(cmd, s.pool, 0, kPoolQueries);
+    vk::device_table().CmdResetQueryPool(cmd, s.pool, 0, s.queries);
   }
 
   // Called after the pre-dispatch barrier (when one was recorded) and
@@ -249,7 +285,7 @@ class GpuProfiler {
     }
     SlotCtx& s = ctx->slots[slot];
     PendingDispatch p{};
-    p.skipped = s.cursor + 2 > kPoolQueries;
+    p.skipped = s.cursor + 2 > s.queries;
     p.bar = barrier ? 1u : 0u;
     if (p.skipped) {
       dropped_++;
@@ -460,6 +496,7 @@ class GpuProfiler {
   // batch's timestamps survive while a newer batch records.
   struct SlotCtx {
     VkQueryPool pool{VK_NULL_HANDLE};
+    uint32_t queries{0};
     uint32_t cursor{0};
     uint64_t last_sub{0};
     std::vector<PendingDispatch> pending;
@@ -467,7 +504,20 @@ class GpuProfiler {
   };
 
   struct Ctx {
+    // Timestamp query pools bind byte ranges in the driver's shared 64 MiB
+    // kernel-VM window (IOVA_KERN_TIMESTAMP_RANGE on Asahi; ENOSPC when no
+    // contiguous hole remains), so a Ctx must release its pools when its
+    // owner encoder dies rather than leak them for the device lifetime.
+    VkDevice device{VK_NULL_HANDLE};
     std::array<SlotCtx, kProfilerSlots> slots;
+    ~Ctx() {
+      for (auto& slot : slots) {
+        if (slot.pool != VK_NULL_HANDLE) {
+          vk::device_table().DestroyQueryPool(device, slot.pool, nullptr);
+          slot.pool = VK_NULL_HANDLE;
+        }
+      }
+    }
   };
 
   // Generous per-command-buffer budget: 32768 dispatches. Overflow drops
@@ -592,7 +642,7 @@ class GpuProfiler {
   }
 
   void open_output(const Device& device) {
-    const char* path = std::getenv("MLX_OMARCHY_GPU_PROFILE");
+    const char* path = omarchy::env_str("MLX_OMARCHY_GPU_PROFILE");
     if (path == nullptr || path[0] == '\0') {
       return;
     }
@@ -602,7 +652,7 @@ class GpuProfiler {
           stderr, "[prof] cannot open MLX_OMARCHY_GPU_PROFILE path %s\n", path);
       return;
     }
-    const char* dispatch_env = std::getenv("MLX_OMARCHY_GPU_PROFILE_DISPATCH");
+    const char* dispatch_env = omarchy::env_str("MLX_OMARCHY_GPU_PROFILE_DISPATCH");
     dispatch_enabled_ =
         dispatch_env == nullptr || std::strcmp(dispatch_env, "0") != 0;
     valid_bits_ = device.capabilities().queue_timestamp_valid_bits;
@@ -617,7 +667,7 @@ class GpuProfiler {
     }
     device_ = device.handle();
     host_t0_ = host_ns();
-    const char* label = std::getenv("MLX_OMARCHY_GPU_PROFILE_LABEL");
+    const char* label = omarchy::env_str("MLX_OMARCHY_GPU_PROFILE_LABEL");
     emitf("{\"k\":\"meta\",\"device\":\"%s\",\"period_ns\":%.6f"
           ",\"valid_bits\":%u,\"pool\":%u,\"label\":\"%s\",\"host_t0\":%"
           PRIu64 ",\"wheel\":\"%s\",\"tag\":\"%s\"}\n",
@@ -801,6 +851,7 @@ class GpuProfiler {
   }
 
   void attach(const void*, const Device&) {}
+  void detach(const void*) {}
   void on_begin(const void*, int, VkCommandBuffer, uint64_t) {}
   void before_dispatch(const void*, int, VkCommandBuffer, bool) {}
   void on_buffer_end(const void*, int, VkCommandBuffer) {}

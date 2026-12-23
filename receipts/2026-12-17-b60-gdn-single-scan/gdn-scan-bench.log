@@ -1,0 +1,21 @@
+captured call 10 {'q': [1, 1024, 32, 128], 'k': [1, 1024, 32, 128], 'v': [1, 102
+captured call 24 {'q': [1, 1008, 32, 128], 'k': [1, 1008, 32, 128], 'v': [1, 100
+total prefill calls 72 
+== T=1024 Hv=32: baseline 64-token chunks, then chunk = T, 512, 256
+gwork/hoist.spv (baseline)  mismatches: y=0 hf=0 snap=0
+gwork/hoist.spv:4:1024 bit-identical  mismatches: y=0 hf=0 snap=0
+gwork/hoist.spv:4:512 bit-identical  mismatches: y=0 hf=0 snap=0
+gwork/hoist.spv:4:256 bit-identical  mismatches: y=0 hf=0 snap=0
+gwork/hoist.spv pass0    2500.7 us  pass1    2665.2 us  total    5165.8 us
+gwork/hoist.spv:4:1024 pass0       0.0 us  pass1    3195.6 us  total    3195.6 us
+gwork/hoist.spv:4:512 pass0    2350.4 us  pass1    3122.5 us  total    5473.0 us
+gwork/hoist.spv:4:256 pass0    2411.2 us  pass1    3113.2 us  total    5524.4 us
+== T=1008 Hv=32: baseline 64-token chunks, then chunk = T, 512, 256
+gwork/hoist.spv (baseline)  mismatches: y=0 hf=0 snap=0
+gwork/hoist.spv:4:1008 bit-identical  mismatches: y=0 hf=0 snap=0
+gwork/hoist.spv:4:512 bit-identical  mismatches: y=0 hf=0 snap=0
+gwork/hoist.spv:4:256 bit-identical  mismatches: y=0 hf=0 snap=0
+gwork/hoist.spv pass0    2468.0 us  pass1    2616.4 us  total    5084.4 us
+gwork/hoist.spv:4:1008 pass0       0.0 us  pass1    3144.3 us  total    3144.3 us
+gwork/hoist.spv:4:512 pass0    2336.5 us  pass1    3077.5 us  total    5414.0 us
+gwork/hoist.spv:4:256 pass0    2369.0 us  pass1    3050.2 us  total    5419.2 us

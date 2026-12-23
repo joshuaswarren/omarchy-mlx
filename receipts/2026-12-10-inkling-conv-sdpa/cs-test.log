@@ -1,0 +1,37 @@
+host [host] kernel 7.3.0-6-1-ARCH boot [redacted-uuid]
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+sha256sum: cs_repro.py: No such file or directory
+sha256sum: cs-call.npz: No such file or directory
+8482f1ef3873953fa07c951ed8f15c24dfd08d30a7f0e39507970e6216801e0c  [home]/scratch/work/rb-cs2/wheels/mlx_omarchy-0.32.4.dev202612102323+4c66f6a-cp314-cp314-linux_aarch64.whl
+decc8258937405261ab7948b90f907e1b27b9839bff43527f70ebfd3e1dd1e63  [home]/scratch/work/rb-cs2/wheels/mlx-0.32.4.dev202612102323+4c66f6a-py3-none-any.whl
+
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+venv-rpc: "verified":"match","dist_version":"0.32.4.dev202612102212+8b17dcf",
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+venv-cs2: "verified":"match","dist_version":"0.32.4.dev202612102323+4c66f6a",
+== tests/test_inkling_conv_sdpa_decode.py venv-rpc
+                assert case["qn_16_1"] == 0xBEB6, f"the head norm no longer rounds the q tie row to 0xbeb6: {case}"
+>           assert case["equal"], f"inkling_conv_sdpa_decode differs from the unfused step: {case}"
+E           AssertionError: inkling_conv_sdpa_decode differs from the unfused step: {'S': 33, 'window': 1024, 'R': 1024, 'boundary': False, 'q_tie': True, 'equal': False, 'differ': 2, 'finite': 3072, 'qn_16_1': 48822}
+provenance: mlx-omarchy 0.32.4.dev202612102212+8b17dcf mx=0.32.4.dev202612102212+8b17dcf verified=match harness=4c66f6a core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:702006bdf04706c6
+PASSED tests/test_inkling_conv_sdpa_decode.py::test_conv_sdpa_model_patch_is_the_same_in_both_series
+FAILED tests/test_inkling_conv_sdpa_decode.py::test_conv_sdpa_decode_matches_the_unfused_step_bit_for_bit
+1 failed, 1 passed in 0.35s
+pytest exit 1
+== tests/test_inkling_conv_sdpa_decode.py venv-cs2
+provenance: mlx-omarchy 0.32.4.dev202612102323+4c66f6a mx=0.32.4.dev202612102323+4c66f6a verified=match harness=4c66f6a core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:c795d7e8dac046ed
+PASSED tests/test_inkling_conv_sdpa_decode.py::test_conv_sdpa_model_patch_is_the_same_in_both_series
+PASSED tests/test_inkling_conv_sdpa_decode.py::test_conv_sdpa_decode_matches_the_unfused_step_bit_for_bit
+2 passed in 0.39s
+pytest exit 0
+== tests/test_inkling_relmask_norm.py venv-cs2
+provenance: mlx-omarchy 0.32.4.dev202612102323+4c66f6a mx=0.32.4.dev202612102323+4c66f6a verified=match harness=4c66f6a core.cpython-314-aarch64-linux-gnu.so=sha256:1102b2d2a86b7c26 libmlx.so=sha256:c795d7e8dac046ed
+PASSED tests/test_inkling_relmask_norm.py::test_relmask_norm_model_patch_is_the_same_in_both_series
+PASSED tests/test_inkling_relmask_norm.py::test_relmask_norm_matches_the_norm_then_mask_pair_bit_for_bit
+2 passed in 0.26s
+pytest exit 0
+== replay
+{"heads_differ": {}, "captured_out_equal": false, "captured_ref_equal": true, "qn_16_1": "0xbeb6"}
+replay exit 0
+== done

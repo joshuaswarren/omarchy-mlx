@@ -1,0 +1,17 @@
+start 2026-12-17T13:18:35Z host=<test board> kernel=7.3.0-m6-union+ boot=64fcdda3 model=mlx-community/Qwen3-8B-4bit reps=2
+dmesg lines readable: 1932  timeouts so far: 0  disk free: 21G  mem: Mem:              30           6          12           3          16          23
+leg 1 arm=B rc=0 timeouts_delta=0
+leg 2 arm=A rc=0 timeouts_delta=0
+leg 3 arm=A rc=0 timeouts_delta=0
+leg 4 arm=B rc=0 timeouts_delta=0
+leg 5 arm=B rc=0 timeouts_delta=0
+leg 6 arm=A rc=0 timeouts_delta=0
+leg 7 arm=A rc=0 timeouts_delta=0
+leg 8 arm=B rc=0 timeouts_delta=0
+leg 9 arm=B rc=0 timeouts_delta=0
+leg 10 arm=A rc=0 timeouts_delta=0
+leg 11 arm=A rc=0 timeouts_delta=0
+leg 12 arm=B rc=0 timeouts_delta=0
+timeouts total: 0
+disk after: /dev/nvme0n1p6  253G  229G   21G  92% /  mem: Mem:              30           7          11           3          16          22
+end 2026-12-17T13:31:15Z

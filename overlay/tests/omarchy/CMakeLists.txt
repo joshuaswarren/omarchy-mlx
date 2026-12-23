@@ -19,10 +19,260 @@ endif()
 add_test(NAME omarchy_exl3_slc_deq_lavapipe_tests COMMAND omarchy_exl3_slc_deq_lavapipe_tests)
 set_tests_properties(omarchy_exl3_slc_deq_lavapipe_tests PROPERTIES TIMEOUT 300)
 
+add_executable(omarchy_qtip325_deq_lavapipe_tests test_qtip325_deq_lavapipe.cpp)
+target_link_libraries(omarchy_qtip325_deq_lavapipe_tests PRIVATE mlx doctest)
+if(TARGET Vulkan::Vulkan)
+  target_link_libraries(omarchy_qtip325_deq_lavapipe_tests PRIVATE Vulkan::Vulkan)
+endif()
+target_include_directories(omarchy_qtip325_deq_lavapipe_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+target_include_directories(omarchy_qtip325_deq_lavapipe_tests PRIVATE
+                           ${CMAKE_BINARY_DIR}/mlx/backend/omarchy/shaders)
+# The qtip325 decode arm is a dispatch-level prototype with no ComputeKernel
+# row yet — the shader is built test-locally so the backend omarchy_shader()
+# table stays fully wired (check_compute_kernel_wiring rule 3).
+set(QTIP325_SHADERS_DIR ${CMAKE_CURRENT_BINARY_DIR}/qtip325_shaders)
+set(QTIP325_SPV ${QTIP325_SHADERS_DIR}/qtip325_deq.spv)
+set(QTIP325_HDR ${QTIP325_SHADERS_DIR}/qtip325_deq.h)
+set(QTIP325_SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/shaders/qtip325_deq.comp)
+# Configure-time generation too: the syntax gate sweeps TUs without building
+# the test target, so the header must exist on disk right after configure.
+# Skipped when no shader toolchain is on PATH (e.g. pytest's standalone
+# configure of this directory): the build-time command below fails the same
+# way there as any other shader target.
+if(OMARCHY_GLSLC OR OMARCHY_GLSLANG)
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${QTIP325_SHADERS_DIR}")
+  if(OMARCHY_GLSLC)
+    execute_process(
+      COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${QTIP325_SRC}"
+              -o "${QTIP325_SPV}"
+      RESULT_VARIABLE QTIP325_CFG_RESULT
+      ERROR_VARIABLE QTIP325_CFG_ERR)
+  else()
+    execute_process(
+      COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3 "${QTIP325_SRC}"
+              -o "${QTIP325_SPV}"
+      RESULT_VARIABLE QTIP325_CFG_RESULT
+      ERROR_VARIABLE QTIP325_CFG_ERR)
+  endif()
+  if(QTIP325_CFG_RESULT EQUAL 0)
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" -DINPUT=${QTIP325_SPV} -DOUTPUT=${QTIP325_HDR}
+              -DNAME=qtip325_deq
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+      RESULT_VARIABLE QTIP325_CFG_RESULT
+      ERROR_VARIABLE QTIP325_CFG_ERR)
+  endif()
+  if(NOT QTIP325_CFG_RESULT EQUAL 0)
+    message(FATAL_ERROR "qtip325_deq test-local shader build failed: ${QTIP325_CFG_ERR}")
+  endif()
+endif()
+if(OMARCHY_GLSLC)
+  add_custom_command(
+    OUTPUT "${QTIP325_SPV}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${QTIP325_SHADERS_DIR}"
+    COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${QTIP325_SRC}"
+            -o "${QTIP325_SPV}"
+    DEPENDS "${QTIP325_SRC}"
+    VERBATIM)
+else()
+  add_custom_command(
+    OUTPUT "${QTIP325_SPV}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${QTIP325_SHADERS_DIR}"
+    COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3 "${QTIP325_SRC}"
+            -o "${QTIP325_SPV}"
+    DEPENDS "${QTIP325_SRC}"
+    VERBATIM)
+endif()
+add_custom_command(
+  OUTPUT "${QTIP325_HDR}"
+  COMMAND
+    "${CMAKE_COMMAND}" -DINPUT=${QTIP325_SPV} -DOUTPUT=${QTIP325_HDR}
+    -DNAME=qtip325_deq
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+  DEPENDS "${QTIP325_SPV}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+  VERBATIM)
+target_sources(omarchy_qtip325_deq_lavapipe_tests PRIVATE "${QTIP325_HDR}")
+target_include_directories(omarchy_qtip325_deq_lavapipe_tests PRIVATE
+                           ${QTIP325_SHADERS_DIR})
+add_test(NAME omarchy_qtip325_deq_lavapipe_tests COMMAND omarchy_qtip325_deq_lavapipe_tests)
+set_tests_properties(omarchy_qtip325_deq_lavapipe_tests PROPERTIES TIMEOUT 300)
+
+add_executable(omarchy_fitq_deq_lavapipe_tests test_fitq_deq_lavapipe.cpp)
+target_link_libraries(omarchy_fitq_deq_lavapipe_tests PRIVATE mlx doctest)
+if(TARGET Vulkan::Vulkan)
+  target_link_libraries(omarchy_fitq_deq_lavapipe_tests PRIVATE Vulkan::Vulkan)
+endif()
+target_include_directories(omarchy_fitq_deq_lavapipe_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+target_include_directories(omarchy_fitq_deq_lavapipe_tests PRIVATE
+                           ${CMAKE_BINARY_DIR}/mlx/backend/omarchy/shaders)
+# Same test-local shader build as qtip325_deq — dispatch-level prototype,
+# no ComputeKernel row (check_compute_kernel_wiring rule 3).
+set(FITQ_SHADERS_DIR ${CMAKE_CURRENT_BINARY_DIR}/fitq_shaders)
+set(FITQ_SPV ${FITQ_SHADERS_DIR}/fitq_deq.spv)
+set(FITQ_HDR ${FITQ_SHADERS_DIR}/fitq_deq.h)
+set(FITQ_SRC
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/shaders/fitq_deq.comp)
+if(OMARCHY_GLSLC OR OMARCHY_GLSLANG)
+  execute_process(
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${FITQ_SHADERS_DIR}")
+  if(OMARCHY_GLSLC)
+    execute_process(
+      COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${FITQ_SRC}"
+              -o "${FITQ_SPV}"
+      RESULT_VARIABLE FITQ_CFG_RESULT
+      ERROR_VARIABLE FITQ_CFG_ERR)
+  else()
+    execute_process(
+      COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3 "${FITQ_SRC}"
+              -o "${FITQ_SPV}"
+      RESULT_VARIABLE FITQ_CFG_RESULT
+      ERROR_VARIABLE FITQ_CFG_ERR)
+  endif()
+  if(FITQ_CFG_RESULT EQUAL 0)
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" -DINPUT=${FITQ_SPV} -DOUTPUT=${FITQ_HDR}
+              -DNAME=fitq_deq
+              -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+      RESULT_VARIABLE FITQ_CFG_RESULT
+      ERROR_VARIABLE FITQ_CFG_ERR)
+  endif()
+  if(NOT FITQ_CFG_RESULT EQUAL 0)
+    message(FATAL_ERROR "fitq_deq test-local shader build failed: ${FITQ_CFG_ERR}")
+  endif()
+endif()
+if(OMARCHY_GLSLC)
+  add_custom_command(
+    OUTPUT "${FITQ_SPV}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${FITQ_SHADERS_DIR}"
+    COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${FITQ_SRC}"
+            -o "${FITQ_SPV}"
+    DEPENDS "${FITQ_SRC}"
+    VERBATIM)
+else()
+  add_custom_command(
+    OUTPUT "${FITQ_SPV}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${FITQ_SHADERS_DIR}"
+    COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3 "${FITQ_SRC}"
+            -o "${FITQ_SPV}"
+    DEPENDS "${FITQ_SRC}"
+    VERBATIM)
+endif()
+add_custom_command(
+  OUTPUT "${FITQ_HDR}"
+  COMMAND
+    "${CMAKE_COMMAND}" -DINPUT=${FITQ_SPV} -DOUTPUT=${FITQ_HDR}
+    -DNAME=fitq_deq
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+  DEPENDS "${FITQ_SPV}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+  VERBATIM)
+target_sources(omarchy_fitq_deq_lavapipe_tests PRIVATE "${FITQ_HDR}")
+target_include_directories(omarchy_fitq_deq_lavapipe_tests PRIVATE
+                           ${FITQ_SHADERS_DIR})
+add_test(NAME omarchy_fitq_deq_lavapipe_tests COMMAND omarchy_fitq_deq_lavapipe_tests)
+set_tests_properties(omarchy_fitq_deq_lavapipe_tests PROPERTIES TIMEOUT 300)
+
+# FITQ container end-to-end: reads the pinned .fitq conformance
+# fixtures, verifies the reader contract, then runs decode + rotate +
+# fused GEMV on Vulkan (dispatch-level prototype, no ComputeKernel
+# row). Two test-local shaders, same guarded pattern as fitq_deq.
+add_executable(omarchy_fitq_container_lavapipe_tests
+               test_fitq_container_lavapipe.cpp)
+target_link_libraries(omarchy_fitq_container_lavapipe_tests PRIVATE mlx doctest)
+if(TARGET Vulkan::Vulkan)
+  target_link_libraries(omarchy_fitq_container_lavapipe_tests PRIVATE
+                        Vulkan::Vulkan)
+endif()
+target_include_directories(omarchy_fitq_container_lavapipe_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy
+                           ${json_SOURCE_DIR}/single_include/nlohmann)
+target_compile_definitions(omarchy_fitq_container_lavapipe_tests PRIVATE
+                           FITQ_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/fitq")
+set(FITQC_SHADERS_DIR ${CMAKE_CURRENT_BINARY_DIR}/fitqc_shaders)
+foreach(FITQC_NAME IN ITEMS fitq_deq fitq_rot)
+  set(FITQC_SPV ${FITQC_SHADERS_DIR}/${FITQC_NAME}.spv)
+  set(FITQC_HDR ${FITQC_SHADERS_DIR}/${FITQC_NAME}.h)
+  set(FITQC_SRC
+      ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/shaders/${FITQC_NAME}.comp)
+  if(OMARCHY_GLSLC OR OMARCHY_GLSLANG)
+    execute_process(
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${FITQC_SHADERS_DIR}")
+    if(OMARCHY_GLSLC)
+      execute_process(
+        COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${FITQC_SRC}"
+                -o "${FITQC_SPV}"
+        RESULT_VARIABLE FITQC_CFG_RESULT
+        ERROR_VARIABLE FITQC_CFG_ERR)
+    else()
+      execute_process(
+        COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3
+                "${FITQC_SRC}" -o "${FITQC_SPV}"
+        RESULT_VARIABLE FITQC_CFG_RESULT
+        ERROR_VARIABLE FITQC_CFG_ERR)
+    endif()
+    if(FITQC_CFG_RESULT EQUAL 0)
+      execute_process(
+        COMMAND "${CMAKE_COMMAND}" -DINPUT=${FITQC_SPV} -DOUTPUT=${FITQC_HDR}
+                -DNAME=${FITQC_NAME}
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+        RESULT_VARIABLE FITQC_CFG_RESULT
+        ERROR_VARIABLE FITQC_CFG_ERR)
+    endif()
+    if(NOT FITQC_CFG_RESULT EQUAL 0)
+      message(FATAL_ERROR "${FITQC_NAME} test-local shader build failed: ${FITQC_CFG_ERR}")
+    endif()
+  endif()
+  if(OMARCHY_GLSLC)
+    add_custom_command(
+      OUTPUT "${FITQC_SPV}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${FITQC_SHADERS_DIR}"
+      COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 "${FITQC_SRC}"
+              -o "${FITQC_SPV}"
+      DEPENDS "${FITQC_SRC}"
+      VERBATIM)
+  else()
+    add_custom_command(
+      OUTPUT "${FITQC_SPV}"
+      COMMAND "${CMAKE_COMMAND}" -E make_directory "${FITQC_SHADERS_DIR}"
+      COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3
+              "${FITQC_SRC}" -o "${FITQC_SPV}"
+      DEPENDS "${FITQC_SRC}"
+      VERBATIM)
+  endif()
+  add_custom_command(
+    OUTPUT "${FITQC_HDR}"
+    COMMAND
+      "${CMAKE_COMMAND}" -DINPUT=${FITQC_SPV} -DOUTPUT=${FITQC_HDR}
+      -DNAME=${FITQC_NAME}
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+    DEPENDS "${FITQC_SPV}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/embed_spirv.cmake"
+    VERBATIM)
+  target_sources(omarchy_fitq_container_lavapipe_tests PRIVATE "${FITQC_HDR}")
+endforeach()
+target_include_directories(omarchy_fitq_container_lavapipe_tests PRIVATE
+                           ${FITQC_SHADERS_DIR})
+add_test(NAME omarchy_fitq_container_lavapipe_tests COMMAND omarchy_fitq_container_lavapipe_tests)
+set_tests_properties(omarchy_fitq_container_lavapipe_tests PROPERTIES TIMEOUT 300)
+
+add_executable(omarchy_quant_amax_bits_tests test_quant_amax_bits.cpp)
+target_include_directories(omarchy_quant_amax_bits_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+add_test(NAME omarchy_quant_amax_bits_tests COMMAND omarchy_quant_amax_bits_tests)
 add_executable(omarchy_sdpa_prefill_select_tests test_sdpa_prefill_select.cpp)
 target_include_directories(omarchy_sdpa_prefill_select_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
 add_test(NAME omarchy_sdpa_prefill_select_tests COMMAND omarchy_sdpa_prefill_select_tests)
+
+add_executable(omarchy_rdna_fa_select_tests test_rdna_fa_select.cpp)
+target_include_directories(omarchy_rdna_fa_select_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+add_test(NAME omarchy_rdna_fa_select_tests COMMAND omarchy_rdna_fa_select_tests)
 
 add_executable(omarchy_inference_weight_tests test_inference_weights.cpp)
 target_include_directories(omarchy_inference_weight_tests PRIVATE
@@ -200,6 +450,17 @@ doctest_discover_tests(omarchy_dep_tracker_tests)
 add_test(NAME omarchy_dep_tracker_tests
          COMMAND omarchy_dep_tracker_tests)
 
+# Per-eval env cache: pure host logic inside libmlx (device.cpp), no GPU.
+add_executable(omarchy_env_cache_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_env_cache.cpp)
+target_link_libraries(omarchy_env_cache_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_env_cache_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_env_cache_tests PRIVATE ${SANITIZER_LINK_FLAGS})
+
+doctest_discover_tests(omarchy_env_cache_tests)
+add_test(NAME omarchy_env_cache_tests COMMAND omarchy_env_cache_tests)
+
 # KernelRecheck debug entry: translate one generated-MSL file from argv.
 add_executable(omarchy_custom_kernel_translate_dump
                ${CMAKE_CURRENT_SOURCE_DIR}/translate_dump_main.cpp
@@ -366,6 +627,20 @@ target_link_options(omarchy_matmul_family_tests
 doctest_discover_tests(omarchy_matmul_family_tests)
 add_test(NAME omarchy_matmul_family_tests
          COMMAND omarchy_matmul_family_tests)
+# Metal/Vulkan quantization kernel dispatch parity (quant_dispatch_parity.json).
+# One TEST_CASE per table row; scripts/ci/quant_dispatch_parity.py run reads
+# each case's dispatch from its MLX_OMARCHY_STEP_TIMELINE file.
+add_executable(omarchy_quant_dispatch_parity_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_quant_dispatch_parity.cpp)
+target_link_libraries(omarchy_quant_dispatch_parity_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_quant_dispatch_parity_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_quant_dispatch_parity_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+
+doctest_discover_tests(omarchy_quant_dispatch_parity_tests)
+add_test(NAME omarchy_quant_dispatch_parity_tests
+         COMMAND omarchy_quant_dispatch_parity_tests)
 
 add_executable(omarchy_distributed_tests
                ${CMAKE_CURRENT_SOURCE_DIR}/test_distributed_ops.cpp
@@ -823,20 +1098,31 @@ target_include_directories(omarchy_sdpa_decode_mask_flag_tests PRIVATE
 add_test(NAME omarchy_sdpa_decode_mask_flag_tests
          COMMAND omarchy_sdpa_decode_mask_flag_tests)
 
-# Whole-step host timeline ring: header-only, pure C++, no GPU and no mlx
-# linkage. Covers disabled zero-clock cost, ring wrap-around, concurrency,
-# and env-gated atexit NDJSON dump.
+# Whole-step host timeline ring: pure C++ unit tests (no GPU), but timeline
+# gates read env_str() in device.cpp so this target links mlx for the symbol.
 find_package(Threads REQUIRED)
 add_executable(omarchy_step_timeline_tests test_step_timeline.cpp)
 target_include_directories(omarchy_step_timeline_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
-target_link_libraries(omarchy_step_timeline_tests PRIVATE Threads::Threads)
+target_link_libraries(omarchy_step_timeline_tests PRIVATE mlx Threads::Threads)
 target_compile_options(omarchy_step_timeline_tests
                        PRIVATE ${SANITIZER_COMPILE_FLAGS})
 target_link_options(omarchy_step_timeline_tests
                     PRIVATE ${SANITIZER_LINK_FLAGS})
 add_test(NAME omarchy_step_timeline_tests
          COMMAND omarchy_step_timeline_tests)
+
+# ICD selection policy (system Honeykrisp ICD beats the packaged driver, retry
+# onto the system ICD, actionable error). Header-only, no mlx linkage; it was
+# only runnable by hand (tests/run-identity-tests.sh) before this target.
+add_executable(omarchy_honeykrisp_identity_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/tests/honeykrisp_identity_test.cpp)
+target_compile_options(omarchy_honeykrisp_identity_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_honeykrisp_identity_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_honeykrisp_identity_tests
+         COMMAND omarchy_honeykrisp_identity_tests)
 
 # One-op GPU eval ordering test: proves eval.cpp stamps step_begin/batch_open
 # before the first primitive's pipeline_lookup/desc_update/cmd_begin/cmd_record.
@@ -949,6 +1235,18 @@ add_executable(omarchy_sg8_swiglu_gate_tests test_sg8_swiglu_gate.cpp)
 target_link_libraries(omarchy_sg8_swiglu_gate_tests PRIVATE mlx doctest)
 doctest_discover_tests(omarchy_sg8_swiglu_gate_tests)
 add_test(NAME omarchy_sg8_swiglu_gate_tests COMMAND omarchy_sg8_swiglu_gate_tests)
+
+# Pure selection for the large Intel bf16 qmm prefill tiles (shape and device limits only, no GPU).
+add_executable(omarchy_intel_qmm_tile_tests test_intel_qmm_tile.cpp)
+target_link_libraries(omarchy_intel_qmm_tile_tests PRIVATE mlx doctest)
+doctest_discover_tests(omarchy_intel_qmm_tile_tests)
+add_test(NAME omarchy_intel_qmm_tile_tests COMMAND omarchy_intel_qmm_tile_tests)
+
+# Pure selection for the large Xe16 dense bf16 matmul tiles.
+add_executable(omarchy_xe16_big_tile_tests test_xe16_big_tile.cpp)
+target_link_libraries(omarchy_xe16_big_tile_tests PRIVATE mlx doctest)
+doctest_discover_tests(omarchy_xe16_big_tile_tests)
+add_test(NAME omarchy_xe16_big_tile_tests COMMAND omarchy_xe16_big_tile_tests)
 
 # WrongValueSweep: float-to-bool casts decide from encoded bits (driver
 # denorm flush turned f32/bf16 subnormals into False), and same-mode
@@ -1114,3 +1412,48 @@ target_compile_options(omarchy_moe_shared_residual_tests
 target_link_options(omarchy_moe_shared_residual_tests
                      PRIVATE ${SANITIZER_LINK_FLAGS})
 doctest_discover_tests(omarchy_moe_shared_residual_tests)
+
+# Per-stream GPU load balancing (ml-explore/mlx#5133 Vulkan port): standalone
+# unit tests for StreamBudget math, tick unwrapping, pause/wakeup, and registry.
+add_executable(omarchy_stream_budget_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_stream_budget.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/stream_budget.cpp)
+target_include_directories(omarchy_stream_budget_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../..)
+target_link_libraries(omarchy_stream_budget_tests PRIVATE Threads::Threads)
+target_compile_options(omarchy_stream_budget_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_stream_budget_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_stream_budget_tests
+         COMMAND omarchy_stream_budget_tests)
+
+# wG5: HINT8-PC W8A8 pack + Engram hash/dequant CPU-side twins.
+add_executable(omarchy_hint8_pack_tests ${CMAKE_CURRENT_SOURCE_DIR}/test_hint8_pack.cpp)
+target_link_libraries(omarchy_hint8_pack_tests PRIVATE mlx doctest)
+target_include_directories(omarchy_hint8_pack_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+target_compile_options(omarchy_hint8_pack_tests PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_hint8_pack_tests PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_hint8_pack_tests COMMAND omarchy_hint8_pack_tests)
+set_tests_properties(omarchy_hint8_pack_tests PROPERTIES TIMEOUT 300)
+
+add_executable(omarchy_engram_hash_tests ${CMAKE_CURRENT_SOURCE_DIR}/test_engram_hash.cpp)
+target_link_libraries(omarchy_engram_hash_tests PRIVATE mlx doctest)
+target_include_directories(omarchy_engram_hash_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+target_compile_options(omarchy_engram_hash_tests PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_engram_hash_tests PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_engram_hash_tests COMMAND omarchy_engram_hash_tests)
+set_tests_properties(omarchy_engram_hash_tests PROPERTIES TIMEOUT 300)
+
+# wG5 HINT8-PC: zero-VRAM Engram mmap table path (decode parity, zero GPU
+# bytes, page-fault bound). Spec/hash parity is omarchy_engram_hash_tests.
+add_executable(omarchy_engram_mmap_tests ${CMAKE_CURRENT_SOURCE_DIR}/test_engram_mmap.cpp)
+target_link_libraries(omarchy_engram_mmap_tests PRIVATE mlx doctest)
+target_include_directories(omarchy_engram_mmap_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+target_compile_options(omarchy_engram_mmap_tests PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_engram_mmap_tests PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_engram_mmap_tests COMMAND omarchy_engram_mmap_tests)
+set_tests_properties(omarchy_engram_mmap_tests PROPERTIES TIMEOUT 300)

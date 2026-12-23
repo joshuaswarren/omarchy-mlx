@@ -17,33 +17,70 @@
 // preorder (value, then lower index), so cutting and combining in any order
 // gives the same pair.
 //
-// Variants: float32 (default), -DUSE_FP16, -DUSE_BF16. Floats compare in
-// float32. Grid: x = rows * chunks (at most 65535).
+// Variants: float32 (default), -DUSE_FP16, -DUSE_BF16, -DUSE_I32, -DUSE_U32,
+// -DUSE_I64, -DUSE_U64. Floats compare in float32; integers compare in their
+// native signed/unsigned width using EMPTY_INDEX (0xffffffffu) so extreme
+// sentinel values (INT_MIN/INT_MAX/0/UINT_MAX) still compete cleanly.
+// Grid: x = rows * chunks (at most 65535).
 #version 460
 
 #ifdef USE_FP16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define STORAGE_TYPE float16_t
+#define ACC_TYPE float
 #define LOAD_VALUE(x) float(x)
 #elif defined(USE_BF16)
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #define STORAGE_TYPE uint16_t
+#define ACC_TYPE float
 #define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+#elif defined(USE_I32)
+#define INT_ARGREDUCE 1
+#define STORAGE_TYPE int
+#define ACC_TYPE int
+#define LOAD_VALUE(x) (x)
+#elif defined(USE_U32)
+#define INT_ARGREDUCE 1
+#define STORAGE_TYPE uint
+#define ACC_TYPE uint
+#define LOAD_VALUE(x) (x)
+#elif defined(USE_I64)
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#define INT_ARGREDUCE 1
+#define INT64_ARGREDUCE 1
+#define STORAGE_TYPE int64_t
+#define ACC_TYPE int64_t
+#define LOAD_VALUE(x) (x)
+#elif defined(USE_U64)
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#define INT_ARGREDUCE 1
+#define INT64_ARGREDUCE 1
+#define STORAGE_TYPE uint64_t
+#define ACC_TYPE uint64_t
+#define LOAD_VALUE(x) (x)
 #else
 #define STORAGE_TYPE float
+#define ACC_TYPE float
 #define LOAD_VALUE(x) float(x)
 #endif
 
+#ifndef INT_ARGREDUCE
 #define ACC_LOWEST uintBitsToFloat(0xff800000u)
 #define ACC_HIGHEST uintBitsToFloat(0x7f800000u)
+#else
+#define EMPTY_INDEX 0xffffffffu
+#endif
 
 layout(local_size_x = 256) in;
 
 struct Partial {
-  float value;
+  ACC_TYPE value;
   uint index;
+#ifdef INT64_ARGREDUCE
+  uint pad;
+#endif
 };
 
 layout(set = 0, binding = 0, std430) readonly buffer Input {
@@ -71,9 +108,23 @@ layout(push_constant) uniform Params {
   uint flags;
 } params;
 
-shared float block_values[256];
+shared ACC_TYPE block_values[256];
 shared uint block_indices[256];
 
+#ifdef INT_ARGREDUCE
+bool challenges_at(
+    ACC_TYPE next, ACC_TYPE incumbent, uint next_index, uint incumbent_index,
+    bool is_max) {
+  if (next_index == EMPTY_INDEX) {
+    return false;
+  }
+  if (incumbent_index == EMPTY_INDEX) {
+    return true;
+  }
+  return (is_max ? next > incumbent : next < incumbent) ||
+         (next == incumbent && next_index < incumbent_index);
+}
+#else
 bool challenges(float next, float incumbent, bool is_max) {
   return isnan(next) ? !isnan(incumbent)
                      : (!isnan(incumbent) &&
@@ -89,6 +140,7 @@ bool challenges_at(
          ((is_max ? next > incumbent : next < incumbent) ||
           (next == incumbent && next_index < incumbent_index)));
 }
+#endif
 
 void main() {
   uint thread = gl_LocalInvocationID.x;
@@ -102,6 +154,20 @@ void main() {
   uint begin = chunk * chunk_length;
   uint end = min(begin + chunk_length, n);
   uint start = params.lhs_offset + row * n;
+#ifdef INT_ARGREDUCE
+  ACC_TYPE local_value = ACC_TYPE(0);
+  uint local_index = EMPTY_INDEX;
+  for (uint k = 0u; k < 16u; ++k) {
+    uint index = begin + thread + k * 256u;
+    if (index < end) {
+      ACC_TYPE val = LOAD_VALUE(input_data.values[start + index]);
+      if (challenges_at(val, local_value, index, local_index, is_max)) {
+        local_value = val;
+        local_index = index;
+      }
+    }
+  }
+#else
   float never = is_max ? ACC_LOWEST : ACC_HIGHEST;
   float v[16];
   for (uint k = 0u; k < 16u; ++k) {
@@ -116,13 +182,14 @@ void main() {
       local_index = begin + thread + k * 256u;
     }
   }
+#endif
   block_values[thread] = local_value;
   block_indices[thread] = local_index;
   barrier();
   for (uint stride = 128u; stride > 0u; stride >>= 1u) {
     if (thread < stride) {
-      float mine = block_values[thread];
-      float theirs = block_values[thread + stride];
+      ACC_TYPE mine = block_values[thread];
+      ACC_TYPE theirs = block_values[thread + stride];
       if (challenges_at(
               theirs, mine, block_indices[thread + stride],
               block_indices[thread], is_max)) {
@@ -133,6 +200,10 @@ void main() {
     barrier();
   }
   if (thread == 0u) {
+#ifdef INT64_ARGREDUCE
+    partial_data.values[id] = Partial(block_values[0], block_indices[0], 0u);
+#else
     partial_data.values[id] = Partial(block_values[0], block_indices[0]);
+#endif
   }
 }

@@ -89,16 +89,33 @@ def voiced_seconds(xp, audio) -> float:
     return float((rms > threshold).sum()) * _FRAME / SAMPLE_RATE
 
 
-def _fast_tdt_enabled() -> bool:
-    """Opt-in switch for the batched TDT decoder (default off).
+def _fast_tdt_mode() -> str:
+    """Opt-in alternate TDT decoder select (default off -> reference loop).
 
-    The matched 350-clip FLEURS ABBA on a 14-inch M2 Max measured the batched
-    walk at -17 percent decode across all five blocks versus the reference
-    loop, with per-file transcript divergence at bf16 (52 of 350 files) and
-    unchanged corpus WER, so the fast path ships opt-in per deployment until
-    a variant without the tail recompute cost lands.
+    ``on`` picks the batched walk: the matched 350-clip FLEURS ABBA on a
+    14-inch M2 Max measured it at -17 percent decode across all five blocks
+    versus the reference loop (window=32; -9 percent at window=8, same boot),
+    with per-file transcript divergence at bf16 (52 of 350 files) and
+    unchanged corpus WER — the tail recompute cost does not pay back at any
+    tried window.
+
+    ``sparse`` picks the cached-state walk: per-frame joint kept, embed+RNN
+    skipped on non-emitting frames, pred/duration argmaxes stacked into one
+    host read. Exact-equivalent to the reference loop by construction; the
+    stage table names decoder at 38 percent of request_total, nearly all
+    sync-bound. With ``MLX_OMARCHY_GPU_STT_SPARSE_WINDOW`` set to a frame
+    count, the sparse walk additionally batches the joint itself over that
+    many candidate frames per sync (see ``gpu_stt_tdt.sparse_tdt_decode``;
+    default 0 keeps the exact per-frame walk).
+
+    ``fused`` picks the single-call walk: embed+RNN+joint+argmaxes for the
+    next ``MLX_OMARCHY_GPU_STT_FUSED_WINDOW`` (default 8) candidate frames
+    in one compiled graph, so an emission costs one device round-trip
+    instead of the two the sparse walk pays (see
+    ``gpu_stt_tdt.fused_tdt_decode``).
     """
-    return os.environ.get("MLX_OMARCHY_GPU_STT_FAST_TDT", "").strip().lower() == "on"
+    mode = os.environ.get("MLX_OMARCHY_GPU_STT_FAST_TDT", "").strip().lower()
+    return mode if mode in ("on", "sparse", "fused") else "off"
 
 
 def _stages_enabled() -> bool:
@@ -144,13 +161,23 @@ def _install_fast_encoder(model) -> None:
         return
     encoder = model.encoder
 
+    # fp16 GEMM chains are token-equal on the production checkpoint and
+    # ~8-10% faster on the encoder wall (R42 receipt, jwm2).
+    import mlx.core as mx
+    compute_dtype = mx.float16
+
     def _fast_encode(*a, **k):
         if (mode == "auto" and a and hasattr(a[0], "shape")
                 and len(a[0].shape) >= 2
                 and a[0].shape[-2] > gpu_stt_encoder.AUTO_MAX_MEL_FRAMES):
             return encoder(*a, **k)
+        # popped so a caller's own value wins and the reference encoder
+        # never sees it on the fallback path
+        cdt = k.pop("compute_dtype", compute_dtype)
         try:
-            return gpu_stt_encoder.fast_conformer_encode(encoder, *a, **k)
+            return gpu_stt_encoder.fast_conformer_encode(
+                encoder, *a, compute_dtype=cdt, **k
+            )
         except Exception as exc:
             print(f"fast conformer encoder fell back: {exc}", file=sys.stderr, flush=True)
             return encoder(*a, **k)
@@ -260,7 +287,7 @@ def generate_with_model(model, audio, stages: _StageTimers | None = None) -> str
 
     t0 = time.perf_counter()
     try:
-        if _fast_tdt_enabled() and gpu_stt_tdt.supports(model):
+        if _fast_tdt_mode() != "off" and gpu_stt_tdt.supports(model):
             try:
                 from mlx_audio.stt.models.parakeet.audio import log_mel_spectrogram
 
@@ -269,11 +296,23 @@ def generate_with_model(model, audio, stages: _StageTimers | None = None) -> str
                 _sync_eval(mel)
                 if stages is not None:
                     stages.mel_ms += (time.perf_counter() - t_mel) * 1000
-                window = int(os.environ.get(
-                    "MLX_OMARCHY_GPU_STT_FAST_TDT_WINDOW", "32") or 32)
                 t_dec = time.perf_counter()
-                text = str(
-                    gpu_stt_tdt.fast_tdt_decode(model, mel, window).text or "")
+                if _fast_tdt_mode() == "sparse":
+                    sparse_window = int(os.environ.get(
+                        "MLX_OMARCHY_GPU_STT_SPARSE_WINDOW", "0") or 0)
+                    text = str(gpu_stt_tdt.sparse_tdt_decode(
+                        model, mel, sparse_window).text or "")
+                elif _fast_tdt_mode() == "fused":
+                    fused_window = int(os.environ.get(
+                        "MLX_OMARCHY_GPU_STT_FUSED_WINDOW", "8") or 8)
+                    text = str(gpu_stt_tdt.fused_tdt_decode(
+                        model, mel, fused_window).text or "")
+                else:
+                    window = int(os.environ.get(
+                        "MLX_OMARCHY_GPU_STT_FAST_TDT_WINDOW", "32") or 32)
+                    text = str(
+                        gpu_stt_tdt.fast_tdt_decode(model, mel, window).text
+                        or "")
                 if stages is not None:
                     stages.decode_ms += (time.perf_counter() - t_dec) * 1000
                 return text

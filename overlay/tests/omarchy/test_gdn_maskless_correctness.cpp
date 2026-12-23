@@ -159,8 +159,8 @@ void check_case(int T, int rep, Stream stream) {
   q.eval(); k.eval(); v.eval(); g.eval(); beta.eval(); h0.eval(); mask.eval();
   omarchy::get_command_encoder(stream).synchronize("gdn_maskless_inputs");
 
-  auto maskless = fast::gated_delta_update(q, k, v, g, beta, h0, std::nullopt, stream);
-  auto masked = fast::gated_delta_update(q, k, v, g, beta, h0, mask, stream);
+  auto maskless = fast::gated_delta_update(q, k, v, g, beta, h0, std::nullopt, std::nullopt, false, stream);
+  auto masked = fast::gated_delta_update(q, k, v, g, beta, h0, mask, std::nullopt, false, stream);
   const std::string label = "GDN T=" + std::to_string(T) + " rep=" + std::to_string(rep);
   check_close(materialize_f32(maskless[0], stream), ref.y, 0.02, label + " maskless y vs fp64");
   check_close(materialize_f32(maskless[1], stream), ref.state, 2e-4, label + " maskless state vs fp64");
@@ -198,7 +198,7 @@ void check_case_nonzero_state(int T, int rep, Stream stream) {
   q.eval(); k.eval(); v.eval(); g.eval(); beta.eval(); h0.eval();
   omarchy::get_command_encoder(stream).synchronize("gdn_maskless_inputs_nz");
 
-  auto out = fast::gated_delta_update(q, k, v, g, beta, h0, std::nullopt, stream);
+  auto out = fast::gated_delta_update(q, k, v, g, beta, h0, std::nullopt, std::nullopt, false, stream);
   const std::string label =
       "GDN nz-state T=" + std::to_string(T) + " rep=" + std::to_string(rep);
   check_close(materialize_f32(out[0], stream), ref.y, 0.02, label + " y vs fp64");
@@ -326,8 +326,8 @@ void check_fixture(const std::string& tag, double state_tol, Stream stream) {
   const std::string label = "GDN fixture " + tag;
   for (bool with_mask : {false, true}) {
     auto out = with_mask
-        ? fast::gated_delta_update(q, k, v, g, beta, h0, mask, stream)
-        : fast::gated_delta_update(q, k, v, g, beta, h0, std::nullopt, stream);
+        ? fast::gated_delta_update(q, k, v, g, beta, h0, mask, std::nullopt, false, stream)
+        : fast::gated_delta_update(q, k, v, g, beta, h0, std::nullopt, std::nullopt, false, stream);
     const std::string arm = with_mask ? " masked" : " maskless";
     std::vector<float> y = materialize_f32(out[0], stream);
     std::vector<float> st = materialize_f32(out[1], stream);
@@ -481,7 +481,7 @@ void check_case_partial_mask(int T, int rep, Stream stream) {
   q.eval(); k.eval(); v.eval(); g.eval(); beta.eval(); h0.eval(); mask.eval();
   omarchy::get_command_encoder(stream).synchronize("gdn_partial_mask_inputs");
 
-  auto out = fast::gated_delta_update(q, k, v, g, beta, h0, mask, stream);
+  auto out = fast::gated_delta_update(q, k, v, g, beta, h0, mask, std::nullopt, false, stream);
   const std::string label =
       "GDN partial mask T=" + std::to_string(T) + " rep=" + std::to_string(rep);
   auto y = materialize_f32(out[0], stream);
@@ -593,7 +593,7 @@ TEST_CASE("GDN coopmat split pair is bit-identical to the batch kernel") {
 
       setenv("MLX_OMARCHY_GDN_SPLIT", "0", 1);
       auto want = fast::gated_delta_update(
-          q, k, v, g, beta, h0, std::nullopt, stream);
+          q, k, v, g, beta, h0, std::nullopt, std::nullopt, false, stream);
       want[0].eval();
       want[1].eval();
       const int64_t want_kernel =
@@ -603,7 +603,7 @@ TEST_CASE("GDN coopmat split pair is bit-identical to the batch kernel") {
 
       setenv("MLX_OMARCHY_GDN_SPLIT", "1", 1);
       auto got = fast::gated_delta_update(
-          q, k, v, g, beta, h0, std::nullopt, stream);
+          q, k, v, g, beta, h0, std::nullopt, std::nullopt, false, stream);
       got[0].eval();
       got[1].eval();
       const int64_t got_kernel =
@@ -698,7 +698,7 @@ TEST_CASE("GDN recur8 staged is bit-identical to recur8") {
     q.eval(); k.eval(); v.eval(); g.eval(); beta.eval(); h0.eval();
     omarchy::get_command_encoder(stream).synchronize("gdn_staged_inputs");
 
-    auto out = fast::gated_delta_update(q, k, v, g, beta, h0, std::nullopt, stream);
+    auto out = fast::gated_delta_update(q, k, v, g, beta, h0, std::nullopt, std::nullopt, false, stream);
     out[0].eval();
     out[1].eval();
     omarchy::get_command_encoder(stream).synchronize("gdn_staged_eval");

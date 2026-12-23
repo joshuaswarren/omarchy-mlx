@@ -1,31 +1,38 @@
 #version 460
 
-// Overlap-add gather for 1-D transposed convolution (flip=true, groups=1,
-// kernel_stride=1, kernel_dilation=1, input_dilation=s > 1).
+// Overlap-add gather for 1-D transposed convolution (flip=true,
+// kernel_stride=1, kernel_dilation=kd >= 1, input_dilation=s >= 1,
+// groups=G >= 1).
 //
-// Preceded by a single float32 GEMM:
-//   Y[(b * L_in + t), (o * K + j)] = sum_c float(X[b, t, c]) * float(W[o, j, c])
-// with shape [B * L_in, C_out * K], row-major, stored in float32 so
+// Preceded by a single (or batched-by-group) float32 GEMM:
+//   Y[g, (b * L_in + t), (og * K + j)] =
+//       sum_{c=0..ci_g-1} float(X[b, t, g*ci_g + c]) * float(W[g*co_g + og, j, c])
+// with shape [G, B * L_in, co_g * K], row-major, stored in float32 so
 // intermediate taps cannot overflow or lose precision in fp16/bf16 before
 // overlap-add cancellation.
 //
-// Each output element out[b, p, o] sums every contributing (t, j) pair that
-// satisfies the exact conv.comp tap_input_index mapping:
-//   t * s = p - pad + (K - 1 - j)  <=>  j = (p + K - 1 - pad) - t * s
+// Each output element out[b, p, o] (with g = o / co_g, og = o % co_g) sums
+// every contributing (t, j) pair satisfying the exact conv.comp
+// tap_input_index mapping:
+//   t * s = p - pad + (K - 1 - j) * kd  <=>  t * s + j * kd = p - pad + (K - 1) * kd
 // for 0 <= t < L_in and 0 <= j < K.
-// Iterating t descending walks j in ascending tap order (matching conv.comp),
-// keeping float32 accumulation until the single final store to out.dtype().
+// Both the kd == 1 fast loop (t descending) and the kd > 1 loop (j ascending)
+// walk j in ascending tap order (matching conv.comp), keeping float32
+// accumulation until the single final store to out.dtype().
 //
-// Push constants (fixed omarchy::ComputeParams layout, first 9 words):
+// Push constants (fixed omarchy::ComputeParams layout, first 12 words):
 //   count         B * L_out * C_out output elements
 //   operation     K kernel width
 //   lhs_size      L_in input length
 //   rhs_size      L_out output length
-//   reduce_size   C_out output channels
+//   reduce_size   C_out total output channels (G * co_g)
 //   output_size   s input dilation (conv_transpose1d stride)
 //   lhs_offset    Y element offset
 //   rhs_offset    pad (padding_lo[0])
 //   output_offset out element offset
+//   aux_size      kd kernel dilation (>= 1)
+//   aux_offset    G group count (>= 1)
+//   matrix_m      B batch size
 
 #ifdef USE_FP16
 #extension GL_EXT_shader_16bit_storage : require
@@ -71,6 +78,9 @@ layout(push_constant) uniform Params {
   uint lhs_offset;
   uint rhs_offset;
   uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
 } params;
 
 void main() {
@@ -80,7 +90,11 @@ void main() {
   const uint co = params.reduce_size;
   const uint s = params.output_size;
   const int pad = int(params.rhs_offset);
-  const uint row_stride = co * k;
+  const uint kd = params.aux_size;
+  const uint groups = params.aux_offset;
+  const uint batch = params.matrix_m;
+  const uint co_g = co / groups;
+  const uint row_stride = co_g * k;
   const uint stride_threads = gl_NumWorkGroups.x * 256u;
 
   for (uint index = gl_GlobalInvocationID.x; index < params.count;
@@ -89,17 +103,34 @@ void main() {
     uint row = index / co;
     uint p = row % l_out;
     uint b = row / l_out;
+    uint g = groups == 1u ? 0u : (o / co_g);
+    uint og = groups == 1u ? o : (o - g * co_g);
 
-    int u = int(p) + int(k) - 1 - pad;
+    int u = int(p) + (int(k) - 1) * int(kd) - pad;
     float acc = 0.0;
     if (u >= 0) {
-      int num = u - int(k) + 1;
-      int t_min = num > 0 ? (num + int(s) - 1) / int(s) : 0;
-      int t_max = min(int(l_in) - 1, u / int(s));
-      uint base = params.lhs_offset + b * l_in * row_stride + o * k;
-      for (int t = t_max; t >= t_min; --t) {
-        uint j = uint(u - t * int(s));
-        acc += input_y.values[base + uint(t) * row_stride + j];
+      uint base =
+          params.lhs_offset + ((g * batch + b) * l_in) * row_stride + og * k;
+      if (kd == 1u) {
+        int num = u - int(k) + 1;
+        int t_min = num > 0 ? (num + int(s) - 1) / int(s) : 0;
+        int t_max = min(int(l_in) - 1, u / int(s));
+        for (int t = t_max; t >= t_min; --t) {
+          uint j = uint(u - t * int(s));
+          acc += input_y.values[base + uint(t) * row_stride + j];
+        }
+      } else {
+        int max_t_span = (int(l_in) - 1) * int(s);
+        int j_min_num = u - max_t_span;
+        int j_min = j_min_num > 0 ? (j_min_num + int(kd) - 1) / int(kd) : 0;
+        int j_max = min(int(k) - 1, u / int(kd));
+        for (int j = j_min; j <= j_max; ++j) {
+          int rem = u - j * int(kd);
+          if (rem % int(s) == 0) {
+            uint t = uint(rem / int(s));
+            acc += input_y.values[base + t * row_stride + uint(j)];
+          }
+        }
       }
     }
     output_data.values[params.output_offset + index] = STORE_VALUE(acc);

@@ -24,6 +24,20 @@
 // Dk in ascending order, handed lane to lane (subgroupShuffleUp) so every
 // partial sum equals the one-thread-per-row form's.
 //
+// The per-element products of the kv and o dots do not depend on the dot chain,
+// so every lane forms its slice's products at once before the divergent chain
+// stages (which then only add); the chain order, and so every rounded value, is
+// the same as forming each product inside its stage.
+//
+// The chain hand-off stays inside groups of LANES lanes, so the kernel is exact
+// at any subgroup size >= LANES. The backend pins it to 16-lane subgroups where
+// the device admits that (compute.cpp): in 32-lane subgroups the hoisted form is
+// no faster than the previous one, in 16-lane subgroups it is about 1.8x faster.
+//
+// -DLEGACY_PRODUCTS builds the previous form (each product formed inside its
+// chain stage), kept as the MLX_OMARCHY_GDN_PREFILL_LEGACY=1 fallback and as the
+// baseline of the bit-identity bench.
+//
 // Per-token math is unchanged from the single-workgroup kernel and the
 // fast.cpp gated_delta_update fallback with everything promoted to f32;
 // each product is rounded separately (no fused multiply-adds) to match the
@@ -94,6 +108,15 @@ float bf16_load(uint16_t bits) {
   return uintBitsToFloat(uint(bits) << 16u);
 }
 
+float load_beta(uint idx) {
+  if ((params.flags & 16u) != 0u) {
+    uint lo = uint(b_buf.v[2u * idx]);
+    uint hi = uint(b_buf.v[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+  }
+  return bf16_load(b_buf.v[idx]);
+}
+
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
   if ((bits & 0x7fff0000u) == 0x7f800000u) {
@@ -140,6 +163,7 @@ void token_step(
   if (!tok) {
     return;
   }
+#ifdef LEGACY_PRODUCTS
   uint k0 = sub * SLICE;
   // precise: the ops reference rounds each product and each add
   // separately (elementwise kernels then a sequential sum); NoContraction
@@ -185,6 +209,67 @@ void token_step(
     o_acc = row_total(acc, sub);
   }
 }
+#else
+  uint k0 = sub * SLICE;
+  // The elementwise products do not depend on the dot chain, so every lane
+  // forms its own slice's products at once (precise: no fusion, each product
+  // rounded separately as the ops path rounds it) and the divergent chain
+  // stages below only add.
+  precise float dec[SLICE];
+  precise float pr[SLICE];
+  // Branch once per slice so scalar decay never loads or selects per-key g.
+  if ((params.flags & 1u) != 0u) {
+    for (uint i = 0u; i < SLICE; ++i) {
+      dec[i] = st[i] * sg[buf][k0 + i];
+      pr[i] = dec[i] * sk[buf][k0 + i];
+    }
+  } else {
+    for (uint i = 0u; i < SLICE; ++i) {
+      dec[i] = st[i] * g;
+      pr[i] = dec[i] * sk[buf][k0 + i];
+    }
+  }
+  precise float acc = 0.0f;
+  for (uint j = 0u; j < LANES; ++j) {
+    precise float prev = subgroupShuffleUp(acc, 1u);
+    if (sub == j) {
+      acc = (j == 0u) ? 0.0f : prev;
+      for (uint i = 0u; i < SLICE; ++i) {
+        acc += pr[i];
+      }
+    }
+  }
+  precise float kv_acc = row_total(acc, sub);
+  precise float delta = (v_row - kv_acc) * beta;
+  for (uint i = 0u; i < SLICE; ++i) {
+    // The ops reference stores the decayed state, then its eager-fused
+    // add(state, k*delta) elementwise kernel contracts the multiply-add;
+    // mirror that with an explicit fma.
+    precise float ns = fma(delta, sk[buf][k0 + i], dec[i]);
+    st[i] = ns;
+  }
+  if (compute_o) {
+    // Output pass only: the prefix scan never reads o_acc, so the
+    // ns*q dot is skipped there (state arithmetic is untouched).
+    precise float po[SLICE];
+    for (uint i = 0u; i < SLICE; ++i) {
+      po[i] = st[i] * sq[buf][k0 + i];
+    }
+    acc = 0.0f;
+    for (uint j = 0u; j < LANES; ++j) {
+      precise float prev = subgroupShuffleUp(acc, 1u);
+      if (sub == j) {
+        acc = (j == 0u) ? 0.0f : prev;
+        for (uint i = 0u; i < SLICE; ++i) {
+          acc += po[i];
+        }
+      }
+    }
+    // Unlike kv, only the writer needs the completed output dot.
+    o_acc = acc;
+  }
+}
+#endif
 
 void main() {
   uint dv = params.matrix_n;
@@ -248,7 +333,7 @@ void main() {
     }
     barrier();
 
-    float beta = bf16_load(b_buf.v[params.aux_offset + t * hv + head]);
+    float beta = load_beta(params.aux_offset + t * hv + head);
     float g = (params.flags & 1u) != 0u ? 0.0f : load_g_scalar(t, head, hv);
     float v_row = bf16_load(v_buf.v[params.aux_size + t_head * dv + row]);
 
@@ -256,7 +341,12 @@ void main() {
     token_step(st, sub, tok, beta, g, v_row, out_pass, buf, o_acc);
 
     if (out_pass) {
-      if (sub == 0u) {
+#ifdef LEGACY_PRODUCTS
+      const uint output_lane = 0u;
+#else
+      const uint output_lane = LANES - 1u;
+#endif
+      if (sub == output_lane) {
         y_buf.v[params.output_offset + t_head * dv + row] =
             tok ? bf16_store(o_acc) : bf16_store(0.0f);
       }

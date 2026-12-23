@@ -1,0 +1,56 @@
+# Decode-only per-kernel census of an MLX_OMARCHY_GPU_PROFILE trace (scripts/decode_census.py). Qwen3-4B-4bit, 128 tokens.
+# Profiling perturbs scheduling: per-dispatch times are not release performance; use them to attribute, not to predict.
+
+== default arm A, ctx512
+decode dispatches=28448 tokens=128 per-token: dispatches=224.0 gpu-sum=6.516 ms
+kernel                                                      n/tok    us/tok  share  mean us  top grid
+QmmVecQ4SwigluBF16R2S8W2Fast                                 36.0    2492.2  38.2%     69.2  (608, 1, 1) x4572
+QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M                36.0    1981.7  30.4%     55.0  (192, 1, 1) x4572
+QmmVecQ4ResNormBF16R2S8W2                                    72.0     943.0  14.5%     13.1  (160, 1, 1) x9144
+QmmVecQ4WordSubgroupBF16R2S8W2Fast                            1.0     510.1   7.8%    510.1  (9496, 1, 1) x127
+SdpaDecodeOnlineSg32BF16Hd128                                36.0     378.5   5.8%     10.5  (32, 1, 1) x4572
+FastRopeNormPairAppleBF16                                    36.0     182.0   2.8%      5.1  (40, 1, 1) x4572
+BinarySimpleBF16                                              1.0      14.3   0.2%     14.3  (594, 1, 1) x127
+LogSumExpChunkBF16                                            1.0       5.7   0.1%      5.7  (38, 1, 1) x127
+
+== default arm A, ctx2048
+decode dispatches=28448 tokens=128 per-token: dispatches=224.0 gpu-sum=7.327 ms
+kernel                                                      n/tok    us/tok  share  mean us  top grid
+QmmVecQ4SwigluBF16R2S8W2Fast                                 36.0    2516.4  34.3%     69.9  (608, 1, 1) x4572
+QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M                36.0    2000.5  27.3%     55.6  (192, 1, 1) x4572
+QmmVecQ4ResNormBF16R2S8W2                                    72.0    1647.9  22.5%     22.9  (160, 1, 1) x9144
+QmmVecQ4WordSubgroupBF16R2S8W2Fast                            1.0     510.4   7.0%    510.4  (9496, 1, 1) x127
+SdpaDecodeOnlineSg32BF16Hd128                                36.0     436.1   6.0%     12.1  (32, 1, 1) x4572
+FastRopeNormPairAppleBF16                                    36.0     186.3   2.5%      5.2  (40, 1, 1) x4572
+BinarySimpleBF16                                              1.0      14.7   0.2%     14.7  (594, 1, 1) x127
+LogSumExpChunkBF16                                            1.0       5.7   0.1%      5.7  (38, 1, 1) x127
+
+== screen arm A, ctx512 (A default, B R2S8 3M, C R2S16 off)
+decode dispatches=28448 tokens=128 per-token: dispatches=224.0 gpu-sum=6.661 ms
+kernel                                                      n/tok    us/tok  share  mean us  top grid
+QmmVecQ4SwigluBF16R2S8W2Fast                                 36.0    2490.4  37.4%     69.2  (608, 1, 1) x4572
+QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M                36.0    2000.7  30.0%     55.6  (192, 1, 1) x4572
+QmmVecQ4ResNormBF16R2S8W2                                    72.0     951.5  14.3%     13.2  (160, 1, 1) x9144
+QmmVecQ4WordSubgroupBF16R2S8W2Fast                            1.0     510.9   7.7%    510.9  (9496, 1, 1) x127
+SdpaDecodeOnlineSg32BF16Hd128                                36.0     499.5   7.5%     13.9  (32, 1, 1) x4572
+FastRopeNormPairAppleBF16                                    36.0     178.1   2.7%      4.9  (40, 1, 1) x4572
+
+== screen arm B, ctx512 (A default, B R2S8 3M, C R2S16 off)
+decode dispatches=28448 tokens=128 per-token: dispatches=224.0 gpu-sum=6.500 ms
+kernel                                                      n/tok    us/tok  share  mean us  top grid
+QmmVecQ4SwigluBF16R2S8W2Fast                                 36.0    2489.1  38.3%     69.1  (608, 1, 1) x4572
+QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M                 36.0    1956.4  30.1%     54.3  (384, 1, 1) x4572
+QmmVecQ4ResNormBF16R2S8W2                                    72.0     926.0  14.2%     12.9  (160, 1, 1) x9144
+QmmVecQ4WordSubgroupBF16R2S8W2Fast                            1.0     512.5   7.9%    512.5  (9496, 1, 1) x127
+SdpaDecodeOnlineSg32BF16Hd128                                36.0     408.6   6.3%     11.4  (32, 1, 1) x4572
+FastRopeNormPairAppleBF16                                    36.0     178.8   2.8%      5.0  (40, 1, 1) x4572
+
+== screen arm C, ctx512 (A default, B R2S8 3M, C R2S16 off)
+decode dispatches=28448 tokens=128 per-token: dispatches=224.0 gpu-sum=6.606 ms
+kernel                                                      n/tok    us/tok  share  mean us  top grid
+QmmVecQ4SwigluBF16R2S8W2Fast                                 36.0    2489.5  37.7%     69.2  (608, 1, 1) x4572
+QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w                        36.0    1969.1  29.8%     54.7  (384, 1, 1) x4572
+QmmVecQ4ResNormBF16R2S8W2                                    72.0     921.0  13.9%     12.8  (160, 1, 1) x9144
+QmmVecQ4WordSubgroupBF16R2S8W2Fast                            1.0     511.2   7.7%    511.2  (9496, 1, 1) x127
+SdpaDecodeOnlineSg32BF16Hd128                                36.0     505.6   7.7%     14.0  (32, 1, 1) x4572
+FastRopeNormPairAppleBF16                                    36.0     179.0   2.7%      5.0  (40, 1, 1) x4572

@@ -52,6 +52,24 @@ uint16_t bf16_store(float value) {
 #define STORE_VALUE(v) (v)
 #define MAX_SENTINEL 0xffffffffu
 #define MIN_SENTINEL 0u
+#elif defined(USE_I64)
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#define STORAGE_TYPE int64_t
+#define OUT_TYPE int64_t
+#define ACC_TYPE int64_t
+#define LOAD_VALUE(x) (x)
+#define STORE_VALUE(v) (v)
+#define MAX_SENTINEL 9223372036854775807L
+#define MIN_SENTINEL (-9223372036854775807L - 1)
+#elif defined(USE_U64)
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#define STORAGE_TYPE uint64_t
+#define OUT_TYPE uint64_t
+#define ACC_TYPE uint64_t
+#define LOAD_VALUE(x) (x)
+#define STORE_VALUE(v) (v)
+#define MAX_SENTINEL 0xffffffffffffffffUL
+#define MIN_SENTINEL 0UL
 #elif defined(USE_BOOL_SUM)
 #define STORAGE_TYPE uint
 #define OUT_TYPE int
@@ -133,6 +151,20 @@ ACC_TYPE identity_value(uint op) {
 #elif defined(FLOAT_ACC)
   // Min starts at +inf; Max and LogAddExp both start at -inf.
   return op == 2u ? MAX_SENTINEL : MIN_SENTINEL;
+#elif defined(USE_I32)
+  if (op == 0u) {
+    return 0;
+  }
+  if (op == 1u) {
+    return 1;
+  }
+  // flags bits 1..2 carry narrow signed identity width when widening int8/int16
+  // through ScanRowsI32 (1 = int8 [-128, 127], 2 = int16 [-32768, 32767]).
+  uint width_mode = (params.flags >> 1u) & 3u;
+  if (op == 2u) {
+    return width_mode == 1u ? 127 : (width_mode == 2u ? 32767 : MAX_SENTINEL);
+  }
+  return width_mode == 1u ? -128 : (width_mode == 2u ? -32768 : MIN_SENTINEL);
 #else
   if (op == 0u) {
     return ACC_TYPE(0);

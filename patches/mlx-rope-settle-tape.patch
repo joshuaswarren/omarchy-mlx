@@ -1,18 +1,10 @@
---- a/mlx/transforms.h
-+++ b/mlx/transforms.h
-@@ -17,6 +17,7 @@
- }
- 
- MLX_API void eval(std::vector<array> outputs);
-+MLX_API void settle(std::vector<array> outputs);
- 
- template <typename... Arrays, typename = enable_for_arrays_t<Arrays...>>
- void eval(Arrays&&... outputs) {
+diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
+index 04b56ee..37a8db7 100644
 --- a/mlx/transforms.cpp
 +++ b/mlx/transforms.cpp
-@@ -80,7 +80,26 @@
+@@ -146,7 +146,26 @@ int& detail::InBackward::counter() {
+   return counter_;
  }
- thread_local int detail::RetainGraph::tracing_counter{0};
  
 +namespace {
 +// Depth of nested eval_impl passes on this thread. A nested settle pass
@@ -37,7 +29,7 @@
    std::deque<array> tape;
  
    // Make an effort to choose a good output stream, and only create the default
-@@ -178,7 +197,8 @@
+@@ -244,7 +263,8 @@ array eval_impl(std::vector<array> outputs, bool async) {
          }
          continue;
        }
@@ -47,7 +39,7 @@
            a.has_primitive()) {
          // If the array is evaluated and is no longer a tracer, detach it
          a.detach();
-@@ -241,7 +261,16 @@
+@@ -307,7 +327,16 @@ array eval_impl(std::vector<array> outputs, bool async) {
      while (!tape.empty()) {
        auto arr = std::move(tape.back());
        tape.pop_back();
@@ -65,22 +57,22 @@
        auto stream = arr.primitive().stream();
        open_streams.insert(stream);
  
-@@ -281,9 +310,10 @@
-         cpu::eval(arr);
+@@ -354,7 +383,12 @@ array eval_impl(std::vector<array> outputs, bool async) {
        }
+ #endif
  
--      if (scheduler::n_active_tasks() > MAX_ACTIVE_TASKS ||
--          (get_active_memory() > get_memory_limit() &&
--           scheduler::n_active_tasks() > 0)) {
-+      if (eval_nest_depth <= 1 &&
-+          (scheduler::n_active_tasks() > MAX_ACTIVE_TASKS ||
-+           (get_active_memory() > get_memory_limit() &&
-+            scheduler::n_active_tasks() > 0))) {
-         // Commit any open streams
-         for (auto& s : open_streams) {
-           if (s.device == Device::gpu) {
-@@ -317,7 +347,7 @@
-         sib.set_status(array::Status::evaluated);
+-      scheduler::wait_for_capacity(open_streams);
++      // A nested settle pass skips capacity waiting: the enclosing frame
++      // commits once for the whole pass, and a finalize here would submit
++      // the outer eval's queued kernels early.
++      if (eval_nest_depth <= 1) {
++        scheduler::wait_for_capacity(open_streams);
++      }
+ 
+       auto maybe_update_fence =
+           [&fences, &needs_fence, stream](const array& a) {
+@@ -374,17 +408,25 @@ array eval_impl(std::vector<array> outputs, bool async) {
+       for (auto& sib : arr.siblings()) {
          maybe_update_fence(sib);
        }
 -      if (!arr.is_tracer()) {
@@ -88,31 +80,28 @@
          arr.detach();
        }
      }
-@@ -348,12 +378,20 @@
-     throw;
-   }
  
--  // Signal the event in its stream
-+  // Signal the event in its stream. A nested settle pass skips this:
-+  // settle() discards its synchronizer, so nobody waits on the event,
-+  // and a signal on an encoder that owes a batch flush takes the queued
-+  // path, which submits - one extra submission per settle.
-   for (auto& s : open_streams) {
--    if (auto e = events.find(s.index); e != events.end()) {
-+    if (auto e = events.find(s.index); eval_nest_depth <= 1 &&
-+        e != events.end()) {
-       e->second.signal(s);
+-    // Signal the event in its stream
++    // Signal the event in its stream. A nested settle pass skips this:
++    // settle() discards its synchronizer, so nobody waits on the event,
++    // and a signal on an encoder that owes a batch flush takes the queued
++    // path, which submits - one extra submission per settle.
+     for (auto& s : open_streams) {
+-      if (auto e = events.find(s.index); e != events.end()) {
++      if (auto e = events.find(s.index); eval_nest_depth <= 1 &&
++          e != events.end()) {
+         e->second.signal(s);
+       }
+-      if (s.device == Device::gpu) {
++      if (s.device == Device::gpu && eval_nest_depth <= 1) {
++        // A nested settle pass records into the enclosing eval's open
++        // command buffer on the same stream; finalizing here submits 23
++        // fragments per decode token and serializes the graph. The
++        // enclosing frame commits once for the whole pass.
+         gpu::finalize(s);
+       }
      }
--    if (s.device == Device::gpu) {
-+    if (s.device == Device::gpu && eval_nest_depth <= 1) {
-+      // A nested settle pass records into the enclosing eval's open
-+      // command buffer on the same stream; finalizing here submits 23
-+      // fragments per decode token and serializes the graph. The
-+      // enclosing frame commits once for the whole pass.
-       gpu::finalize(s);
-     }
-   }
-@@ -392,6 +430,22 @@
+@@ -458,6 +500,22 @@ void eval(std::vector<array> outputs) {
    eval_impl(std::move(outputs), false).wait();
  }
  
@@ -135,3 +124,15 @@
  std::pair<std::vector<array>, std::vector<array>> vjp(
      const std::function<std::vector<array>(const std::vector<array>&)>& fun,
      const std::vector<array>& primals,
+diff --git a/mlx/transforms.h b/mlx/transforms.h
+index 1848be7..eb7ed29 100644
+--- a/mlx/transforms.h
++++ b/mlx/transforms.h
+@@ -17,6 +17,7 @@ void async_eval(Arrays&&... outputs) {
+ }
+ 
+ MLX_API void eval(std::vector<array> outputs);
++MLX_API void settle(std::vector<array> outputs);
+ 
+ template <typename... Arrays, typename = enable_for_arrays_t<Arrays...>>
+ void eval(Arrays&&... outputs) {

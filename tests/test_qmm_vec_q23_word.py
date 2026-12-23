@@ -154,6 +154,8 @@ def test_contract() -> None:
     cm = CMAKE.read_text()
     for target in (
         "qmm_vec_q2_word_subgroup_f32",
+        "qmm_vec_q2_word_subgroup_f32_const_f16",
+        "qmm_vec_q2_word_subgroup_f32_const_bf16",
         "qmm_vec_q2_word_subgroup_f16",
         "qmm_vec_q2_word_subgroup_bf16",
         "qmm_vec_q3_word_subgroup_f32",
@@ -173,6 +175,8 @@ def test_contract() -> None:
     assert entries[-1] == "Count"
     for kname in (
         "QmmVecQ2WordSubgroupF32",
+        "QmmVecQ2WordSubgroupF32ConstF16",
+        "QmmVecQ2WordSubgroupF32ConstBF16",
         "QmmVecQ2WordSubgroupF16",
         "QmmVecQ2WordSubgroupBF16",
         "QmmVecQ3WordSubgroupF32",

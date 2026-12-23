@@ -1,0 +1,175 @@
+diff --git a/overlay/mlx/backend/omarchy/shaders/gated_delta_prefill.comp b/overlay/mlx/backend/omarchy/shaders/gated_delta_prefill.comp
+index 7d78e6642e..afd841ab9c 100644
+--- a/overlay/mlx/backend/omarchy/shaders/gated_delta_prefill.comp
++++ b/overlay/mlx/backend/omarchy/shaders/gated_delta_prefill.comp
+@@ -116,9 +116,14 @@ uint16_t bf16_store(float value) {
+   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+ }
+ 
+-shared float sk[2][DK];
+-shared float sq[2][DK];
+-shared float sg[2][DK];
++#if !defined(LEGACY_PRODUCTS) && !defined(NOPIPE)
++#define NSLOT 3
++#else
++#define NSLOT 2
++#endif
++shared float sk[NSLOT][DK];
++shared float sq[NSLOT][DK];
++shared float sg[NSLOT][DK];
+ 
+ float load_g_scalar(uint t, uint head, uint hv) {
+   if ((params.flags & 4u) != 0u) {
+@@ -255,6 +260,64 @@ void token_step(
+ }
+ #endif
+ 
++#if !defined(LEGACY_PRODUCTS) && !defined(NOPIPE)
++#define PIPELINED_OUT 1
++
++// Both of a token's remaining dot chains at once: the output chain over |po|
++// (this token's updated state times q) and the next token's state chain over
++// |pr| (its decayed state times k). They are independent, so the two running
++// sums advance together; each is the same ascending-Dk lane-to-lane chain as
++// the single-chain form, so every rounded value is unchanged.
++void dual_chain(
++    float po[SLICE],
++    float pr[SLICE],
++    uint sub,
++    out float o_total,
++    out float kv_total) {
++  precise float acc_o = 0.0f;
++  precise float acc_k = 0.0f;
++  for (uint j = 0u; j < LANES; ++j) {
++    precise float prev_o = subgroupShuffleUp(acc_o, 1u);
++    precise float prev_k = subgroupShuffleUp(acc_k, 1u);
++    if (sub == j) {
++      acc_o = (j == 0u) ? 0.0f : prev_o;
++      acc_k = (j == 0u) ? 0.0f : prev_k;
++      for (uint i = 0u; i < SLICE; ++i) {
++        acc_o += po[i];
++        acc_k += pr[i];
++      }
++    }
++  }
++  o_total = row_total(acc_o, sub);
++  kv_total = row_total(acc_k, sub);
++}
++
++float single_chain(float pr[SLICE], uint sub) {
++  precise float acc = 0.0f;
++  for (uint j = 0u; j < LANES; ++j) {
++    precise float prev = subgroupShuffleUp(acc, 1u);
++    if (sub == j) {
++      acc = (j == 0u) ? 0.0f : prev;
++      for (uint i = 0u; i < SLICE; ++i) {
++        acc += pr[i];
++      }
++    }
++  }
++  return row_total(acc, sub);
++}
++
++void stage_token(uint t, uint slot, uint tid, uint head, uint hv) {
++  uint t_head = t * hv + head;
++  sk[slot][tid] = bf16_load(k_buf.v[params.rhs_offset + t_head * DK + tid]);
++  sq[slot][tid] = bf16_load(q_buf.v[params.lhs_offset + t_head * DK + tid]);
++  if ((params.flags & 1u) != 0u) {
++    sg[slot][tid] = (params.flags & 4u) != 0u
++        ? g_buf_f.v[params.shape[0] + (t * hv + head) * DK + tid]
++        : bf16_load(g_buf.v[params.shape[0] + (t * hv + head) * DK + tid]);
++  }
++}
++#endif
++
+ void main() {
+   uint dv = params.matrix_n;
+   uint hv = params.matrix_k;
+@@ -293,6 +356,79 @@ void main() {
+   uint t_begin = out_pass ? chunk * C : 0u;
+   uint t_end = out_pass ? min(t_begin + C, T) : T;
+ 
++#ifdef PIPELINED_OUT
++  if (out_pass && (params.flags & 2u) == 0u) {
++    // Output pass, software-pipelined across tokens: after token t's state
++    // update, its output chain (updated state * q) and token t+1's state chain
++    // (decayed state * k) run together. The array |dec| holds the decayed state
++    // that the next update turns into the new state in place, so no separate
++    // state copy is live (a masked token would need the undecayed state, so the
++    // masked form keeps the plain loop). Per-token shared data rides a 3-slot
++    // ring so the staging of token t+1 (before this iteration's barrier) never
++    // overwrites a slot a slower thread may still be reading.
++    uint k0 = sub * SLICE;
++    precise float dec[SLICE];
++    precise float pr[SLICE];
++    precise float po[SLICE];
++    stage_token(t_begin, 0u, tid, head, hv);
++    float beta_c = bf16_load(b_buf.v[params.aux_offset + t_begin * hv + head]);
++    float v_c = bf16_load(v_buf.v[params.aux_size + (t_begin * hv + head) * dv + row]);
++    float g_c = (params.flags & 1u) != 0u ? 0.0f : load_g_scalar(t_begin, head, hv);
++    barrier();
++    for (uint i = 0u; i < SLICE; ++i) {
++      precise float gi = (params.flags & 1u) != 0u ? sg[0][k0 + i] : g_c;
++      precise float d = st[i] * gi;
++      dec[i] = d;
++      pr[i] = d * sk[0][k0 + i];
++    }
++    precise float kv_acc = single_chain(pr, sub);
++    for (uint t = t_begin; t < t_end; ++t) {
++      uint s = (t - t_begin) % 3u;
++      uint s1 = (s + 1u) % 3u;
++      bool has_next = t + 1u < t_end;
++      float beta_n = 0.0f;
++      float v_n = 0.0f;
++      float g_n = 0.0f;
++      if (has_next) {
++        stage_token(t + 1u, s1, tid, head, hv);
++        beta_n = bf16_load(b_buf.v[params.aux_offset + (t + 1u) * hv + head]);
++        v_n = bf16_load(v_buf.v[params.aux_size + ((t + 1u) * hv + head) * dv + row]);
++        if ((params.flags & 1u) == 0u) {
++          g_n = load_g_scalar(t + 1u, head, hv);
++        }
++      }
++      barrier();
++      precise float delta = (v_c - kv_acc) * beta_c;
++      for (uint i = 0u; i < SLICE; ++i) {
++        precise float ns = fma(delta, sk[s][k0 + i], dec[i]);
++        dec[i] = ns;
++        po[i] = ns * sq[s][k0 + i];
++      }
++      if (has_next) {
++        for (uint i = 0u; i < SLICE; ++i) {
++          precise float gi = (params.flags & 1u) != 0u ? sg[s1][k0 + i] : g_n;
++          precise float d = dec[i] * gi;
++          pr[i] = d * sk[s1][k0 + i];
++          dec[i] = d;
++        }
++      } else {
++        for (uint i = 0u; i < SLICE; ++i) {
++          st[i] = dec[i];
++        }
++      }
++      float o_acc;
++      float kv_next;
++      dual_chain(po, pr, sub, o_acc, kv_next);
++      if (sub == 0u) {
++        y_buf.v[params.output_offset + (t * hv + head) * dv + row] = bf16_store(o_acc);
++      }
++      kv_acc = kv_next;
++      beta_c = beta_n;
++      v_c = v_n;
++    }
++  } else
++#endif
++  {
+   for (uint t = t_begin; t < t_end; ++t) {
+     uint t_head = t * hv + head;
+     // Scalar per-token validity (mask [B, T] / [B, T, 1, 1], workgroup
+@@ -341,6 +477,7 @@ void main() {
+     // slot, and its load barrier orders the slot reuse after every
+     // thread's reads from two slots ago.
+   }
++  }
+ 
+   if (out_pass && chunk + 1u == params.chunks) {
+     // Last chunk's terminal state is hf.

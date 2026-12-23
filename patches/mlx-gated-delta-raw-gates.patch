@@ -1,10 +1,11 @@
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 1d5d32e..c284f92 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -1177,6 +1177,149 @@
-   auto result = fallback({q, k, v, g, beta, h0, mask});
-   return result;
+@@ -1406,6 +1406,149 @@ std::vector<array> gated_delta_update(
+       std::move(inputs));
  }
-+
+ 
 +std::vector<array> gated_delta_update_raw(
 +    const array& queries,
 +    const array& keys,
@@ -136,7 +137,8 @@
 +        /* output shapes */ {{B, T, Hv, Dv}, {B, Hv, Dv, Dk}},
 +        /* dtypes */ {out_dtype, state_dtype},
 +        /* primitive */
-+        std::make_shared<GatedDeltaUpdate>(s, fallback, /*raw_gates=*/true),
++        std::make_shared<GatedDeltaUpdate>(
++            s, fallback, /*state_step=*/0, /*raw_gates=*/true),
 +        /* inputs */
 +        has_mask
 +            ? std::vector<array>{q, k, v, a_in, b_in, A_log, dt_bias, h0, mask}
@@ -150,10 +152,12 @@
  std::vector<array> GatedDeltaUpdate::vjp(
      const std::vector<array>& primals,
      const std::vector<array>& cotangents,
+diff --git a/mlx/fast.h b/mlx/fast.h
+index d067d18..8e93277 100644
 --- a/mlx/fast.h
 +++ b/mlx/fast.h
-@@ -70,6 +70,22 @@
-     const std::optional<array>& mask = std::nullopt,
+@@ -113,6 +113,25 @@ MLX_API std::vector<array> gated_delta_update(
+     bool intermediate_states = false,
      StreamOrDevice s = {});
  
 +// Decode fast path: the gate chain (sigmoid(b), exp(-exp(A_log)*softplus(a +
@@ -172,20 +176,27 @@
 +    const std::optional<array>& mask = std::nullopt,
 +    StreamOrDevice s = {});
 +
- using TemplateArg = std::variant<int, bool, Dtype>;
- using ScalarArg = std::variant<bool, int, float>;
- 
++using TemplateArg = std::variant<int, bool, Dtype>;
++using ScalarArg = std::variant<bool, int, float>;
++
+ using CustomKernelFunction = std::function<std::vector<array>(
+     const std::vector<array>&,
+     const std::vector<Shape>&,
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 4ce3eaa..217e677 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -400,8 +400,15 @@
-  public:
+@@ -429,8 +429,17 @@ class GatedDeltaUpdate : public Custom {
    GatedDeltaUpdate(
        Stream stream,
--      std::function<std::vector<array>(std::vector<array>)> fallback)
--      : Custom(stream, std::move(fallback)) {}
-+      std::function<std::vector<array>(std::vector<array>)> fallback,
+       std::function<std::vector<array>(std::vector<array>)> fallback,
+-      int state_step = 0)
+-      : Custom(stream, std::move(fallback)), state_step_(state_step) {}
++      int state_step = 0,
 +      bool raw_gates = false)
-+      : Custom(stream, std::move(fallback)), raw_gates_(raw_gates) {}
++      : Custom(stream, std::move(fallback)),
++        state_step_(state_step),
++        raw_gates_(raw_gates) {}
 +  // Raw-gates mode: inputs carry (q, k, v, a, b, A_log, dt_bias, state[,
 +  // mask]) and the fused decode kernel computes the gate chain in its
 +  // prologue instead of consuming precomputed g/beta.
@@ -193,21 +204,23 @@
 +    return raw_gates_;
 +  }
  
-   static bool use_fallback(
-       const int Hk,
-@@ -433,6 +440,7 @@
- 
-  private:
-   bool is_training_;
+   static bool
+   use_fallback(int Hk, int Dk, int Hv, int Dv, bool has_mask, Stream s);
+@@ -460,6 +469,7 @@ class GatedDeltaUpdate : public Custom {
+   // 0: final state only. 0 < step < T: states after `step` and T time steps.
+   // T: states after every time step.
+   int state_step_;
 +  bool raw_gates_{false};
  };
  
  class GatedDeltaUpdateVJP : public Custom {
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 7ff1e43..63aea19 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -411,6 +411,37 @@
-             Returns:
-                 Tuple of (output [B, T, Hv, Dv], final_state [B, T, Hk, Dv])
+@@ -502,6 +502,37 @@ void init_fast(nb::module_& parent_module) {
+             ``intermediate_states`` allocates ``T * B * Hv * Dv * Dk`` float32
+             values. Neither option is supported on CUDA yet.
          )");
 +  m.def(
 +      "gated_delta_update_raw",

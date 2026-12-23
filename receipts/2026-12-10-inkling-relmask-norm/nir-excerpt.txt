@@ -1,0 +1,32 @@
+# AGX_MESA_DEBUG=shaders, 13-inch M1, #2108 build aef885b2 (lines of rn-dump.txt)
+
+## InklingRelLogitsMask2DNormBF16 (shader at line 19127): per-key loop, %116 = r[d], %118 = s[d], %99 = factor
+                            32    %117 = iadd %27, %113
+                            16    %118 = @load_agx (%102, %117) (access=readonly|reorderable|speculatable, base=0, format=r16_uint, sign_extend=0)
+                            32    %119 = u2u32 %116
+                            32    %120 = ishl %119, %103 (0x10)
+                            32    %121 = fmul %99, %120
+                            32    %122 = u2u32 %118
+                            32    %123 = ishl %122, %103 (0x10)
+                            32    %124 = fmul %123, %121
+                            16    %125 = unpack_32_2x16_split_y %124
+                            32    %126 = u2u32 %125
+
+## InklingQkvrNormSg32KvConvBF16 (shader at line 9723): rel head, %1606 = r[d] * s[d] (phi), %1615 = factor
+                    div 32    %1607 = fmul %1606, %1606
+                    con 32    %1608 = @reduce (%1607) (reduction_op=fadd, cluster_size=0)
+                                      // succs: b95 b96
+                    if %1592 {
+                        div block b95:        // preds: b94
+                        con 32    %1609 = load_const (0x3f800000 = 1065353216)
+                        con 32    %1610 = fsqrt %1608
+                        con 32    %1611 = load_const (0x358637bd = 0.000001)
+                        con 32    %1612 = fadd %1610, %1611 (0.000001)
+                        con 32    %1613 = frcp %1612
+                        con 32    %1614 = fmul %1591, %1613
+                        con 32    %1615 = fmin_agx %1614, %1609 (0x3f800000) // preserve:inf
+                        div 32    %1616 = fmul %1606, %1615
+                        div 16    %1617 = unpack_32_2x16_split_y %1616
+                        con 32    %1618 = load_const (0x00007fff = 32767)
+                        div 32    %1619 = iadd %1618 (0x7fff), %1616
+                        con 16    %1620 = load_const (0x0001)

@@ -152,7 +152,88 @@ def test_executor_path():
               torch.logaddexp(a, b))
 
 
+def _compiled_case(target, ins, ref, atol):
+    # one aten node through a hand-built fx graph; the stats proof is
+    # the point: stats["cpu"] == [] means the mlx lowering served the
+    # node, so a parity pass cannot come from the CPU fallback.
+    g = torch.fx.Graph()
+    phs = [g.placeholder(f"p{i}") for i in range(len(ins))]
+    n = g.call_function(target, tuple(phs), {})
+    g.output(n)
+    gm = torch.fx.GraphModule(torch.nn.Module(), g)
+    run, stats = mlx_vulkan.make_executor(gm)
+    out = run(*ins)
+    assert stats["cpu"] == [], (stats, [str(t.target) for t in gm.graph.nodes])
+    got = torch.as_tensor(np.asarray(out.float()))
+    assert torch.allclose(got, torch.as_tensor(ref).float(),
+                          atol=atol, rtol=atol), (str(target), got, ref)
+
+
+def _one_node_exec(target):
+    g = torch.fx.Graph()
+    p = g.placeholder("p0")
+    g.output(g.call_function(target, (p,), {}))
+    return mlx_vulkan.make_executor(torch.fx.GraphModule(torch.nn.Module(), g))
+
+
+def test_pt_alf_compiled():
+    # PT-AL-f: aten.log1p / aten.expm1 / aten.logaddexp through the
+    # compiled path, fp32 + bf16, on near-zero inputs where the naive
+    # log(1+x) and exp(x)-1 forms cancel to exact zero. The wheel
+    # lowerings are mx.log1p / mx.expm1 / mx.logaddexp; the table-direct
+    # parity lives in tests/test_omarchy_torch.py, this one proves the
+    # route (fx graph -> ATEN_TABLE -> mlx, never the CPU fallback).
+    x = torch.tensor([0.0, 1e-9, -1e-9, 1e-7, -1e-7, 1e-4, -1e-4,
+                      1e-2, -1e-2, -0.5, 0.5, 1.0, -0.9999, 2.0])
+    y = torch.tensor([0.0, 1e-9, -1e-9, -20.0, 20.0, 1e-4, -1.0,
+                      0.5, -0.5, 3.0, -3.0, 10.0, -10.0, 0.001])
+    bx, by = x.to(torch.bfloat16), y.to(torch.bfloat16)
+    # fp32: parity against the fp32 reference at the family tolerance.
+    # bf16: the reference comes from the quantized bf16 inputs (the
+    # executor sees bf16 -0.9999 as exactly -1.0, and the parity
+    # contract is torch-on-same-dtype, not fp32-rounded).
+    _compiled_case(torch.ops.aten.log1p.default,
+                   (mx.array(x.numpy()),), torch.log1p(x), 1e-5)
+    _compiled_case(torch.ops.aten.log1p.default,
+                   (mx.array(bx.float().numpy()).astype(mx.bfloat16),),
+                   torch.log1p(bx), 2e-2)
+    _compiled_case(torch.ops.aten.expm1.default,
+                   (mx.array(x.numpy()),), torch.expm1(x), 1e-5)
+    _compiled_case(torch.ops.aten.expm1.default,
+                   (mx.array(bx.float().numpy()).astype(mx.bfloat16),),
+                   torch.expm1(bx), 2e-2)
+    _compiled_case(torch.ops.aten.logaddexp.default,
+                   (mx.array(x.numpy()), mx.array(y.numpy())),
+                   torch.logaddexp(x, y), 1e-5)
+    _compiled_case(torch.ops.aten.logaddexp.default,
+                   (mx.array(bx.float().numpy()).astype(mx.bfloat16),
+                    mx.array(by.float().numpy()).astype(mx.bfloat16)),
+                   torch.logaddexp(bx, by), 2e-2)
+    # Known wheel defect, not asserted here: the omarchy vulkan log1p
+    # LUT carries percent-level relative error in the 1e-7 band (fp32
+    # 1e-7 -> 1.65e-7 vs torch 1.0000000e-7) invisible at absolute
+    # tolerance; expm1 and logaddexp measure exact. A rtol-based
+    # near-zero bf16 check belongs with the LUT fix.
+    # Stability proof through the compiled path: 1e-20 dies to
+    # cancellation in a naive lowering; the stable primitives keep it.
+    run, stats = _one_node_exec(torch.ops.aten.log1p.default)
+    got = np.asarray(run(mx.array([1e-20, -1e-20])).float())
+    assert stats["cpu"] == [], stats
+    assert float(got[0]) != 0.0, got
+    run, stats = _one_node_exec(torch.ops.aten.expm1.default)
+    got = np.asarray(run(mx.array([1e-20, -1e-20])).float())
+    assert stats["cpu"] == [], stats
+    assert float(got[0]) != 0.0, got
+    # Domain edge through the same route: log1p(-1) = -inf, below nan.
+    run, stats = _one_node_exec(torch.ops.aten.log1p.default)
+    edge = np.asarray(run(mx.array([-1.0, -1.0000001, -0.5])).float())
+    assert stats["cpu"] == [], stats
+    assert float(edge[0]) == float("-inf"), edge
+    assert bool(np.isnan(edge[1])), edge
+
+
 if __name__ == "__main__":
     test_family_parity()
     test_executor_path()
+    test_pt_alf_compiled()
     print("Q-16 family: all checks passed")

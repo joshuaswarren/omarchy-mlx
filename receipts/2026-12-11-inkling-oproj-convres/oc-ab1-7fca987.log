@@ -1,0 +1,39 @@
+38c3a99a61ee88fbbea4388c72901c75e8a8f3130eff4a9531f07f8b4344646a  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+24585207897a6badfe4aa9983a65922588c6d4b9510efd1480023ef16a4dd101  probe_flag3.py
+fadf03c20dbcc1e3a1c0be9c836c1356501da1275c2ce9f35b6d87ba54eb1ffc  wave_count.py
+7aa5aac6b040565c7b2115f100c9d5467e04628a3d48038c18842812f93d981a  rbw/mlx-0.32.4.dev202612110454+7fca987-py3-none-any.whl
+48fb0387e2e0f4de612c29cbb3f6d55104a66bfe29b6e56c89ad38a338c8a909  rbw/mlx_omarchy-0.32.4.dev202612110454+7fca987-cp314-cp314-linux_aarch64.whl
+phase 1 kernel 7.3.0-6-2-egpu-ARCH boot [redacted-uuid]
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+
+patched: [home]/scratch/work/oca/venv-oc/lib/python3.14/site-packages/mlx_lm/server.py
+venv-oc: "verified":"match","dist_version":"0.32.4.dev202612110454+7fca987",
+== waves (kernel ids)
+QmmVecQ4WordSubgroupBF16R2S4W2FastB1 819
+QmmVecQ4WordSubgroupBF16R2S4W2FastB1ConvResEpi 1462
+InklingPostAttnConvNormSplitSg32BF16 970
+InklingPostAttnConvNormSplitSumSqSg32BF16 1465
+DepthAttentionVec4ApplyFoldSg32F32 1383
+DepthAttentionNormVec4ApplyFoldSg32BF16 1384
+DepthAttentionVec4ApplyFoldRecomputeSg32F32 1463
+DepthAttentionNormVec4ApplyFoldRecomputeSg32BF16 1464
+f: {"tokens": 16, "flushes": 1.0, "nodes": 932.0, "waves": 613.0, "dispatches": 918.0, "kernel_819": 0.0, "kernel_1462": 48.0, "kernel_970": 0.0, "kernel_1465": 0.0, "kernel_1383": 20.0, "kernel_1384": 20.0, "kernel_1463": 24.0, "kernel_1464": 24.0} exit 0
+o: {"tokens": 16, "flushes": 1.0, "nodes": 980.0, "waves": 661.0, "dispatches": 966.0, "kernel_819": 48.0, "kernel_1462": 0.0, "kernel_970": 48.0, "kernel_1465": 0.0, "kernel_1383": 44.0, "kernel_1384": 44.0, "kernel_1463": 0.0, "kernel_1464": 0.0} exit 0
+== bits f against o along the prefill split
+{"prompt": "chat", "flag": "MLX_OMARCHY_INKLING_OPROJ_CONVRES=0", "prompt_tokens": 30, "steps": 65, "steps_differ": 65, "first": {"step": 0, "logits_differ": 118901, "argmax_off": 200001, "argmax_on": 200001}, "tokens_equal": false}
+{"prompt": "code", "flag": "MLX_OMARCHY_INKLING_OPROJ_CONVRES=0", "prompt_tokens": 30, "steps": 65, "steps_differ": 64, "first": {"step": 1, "logits_differ": 94037, "argmax_off": 200008, "argmax_on": 200008}, "tokens_equal": true}
+{"prompt": "eng", "flag": "MLX_OMARCHY_INKLING_OPROJ_CONVRES=0", "prompt_tokens": 46, "steps": 65, "steps_differ": 63, "first": {"step": 2, "logits_differ": 103185, "argmax_off": 371, "argmax_on": 371}, "tokens_equal": true}
+flag3 exit 4

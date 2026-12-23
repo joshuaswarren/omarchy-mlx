@@ -1,0 +1,13 @@
+Mem:             121          61          43          45          67          60
+[transformers] You are using a model of type `qwen4_moe` to instantiate a model of type ``. This may be expected if you are loading a checkpoint that shares a subset of the architecture (e.g., loading a `sam2_video` checkpoint into `Sam2Model`), but is otherwise not supported and can yield errors. Please verify that the checkpoint is compatible with the model you are instantiating.
+loaded in 3.3 s
+mlx 0.32.4.dev202612120451+34387a232 /tmp/w7c-kit/site/mlx/core.cpython-314-aarch64-linux-gnu.so
+CASE n=14000 flash=0: OK in 16.9 s, tokens [-1, -1, -1, -1, -1, -1, -1, -1, 513, 18020, 15528, 1172, 279, 11077, 37, 1811, 5889, 220, 17, 198, 429, 279, 17761, 60796]
+CASE n=14000 flash=1: OK in 13.5 s, tokens [-1, -1, -1, -1, -1, -1, -1, -1, 513, 18020, 15528, 1172, 279, 11077, 37, 1811, 5889, 220, 17, 198, 429, 279, 17761, 60796]
+CASE n=14000 flash=1: OK in 14.0 s, tokens [-1, -1, -1, -1, -1, -1, -1, -1, 513, 18020, 15528, 1172, 279, 11077, 37, 1811, 5889, 220, 17, 198, 429, 279, 17761, 60796]
+CASE n=14000 flash=0: OK in 19.2 s, tokens [-1, -1, -1, -1, -1, -1, -1, -1, 513, 18020, 15528, 1172, 279, 11077, 37, 1811, 5889, 220, 17, 198, 429, 279, 17761, 60796]
+AGREE greedy tokens 16/16
+AGREE first-step logprobs: top1 513 vs 513; max|diff| over the default run's top-20 tokens 1.0000; max|diff| over all 248320 tokens 1.250 at token 324 (logprob -24.12 vs -25.38)
+CASE n=18300 flash=1: OK in 19.6 s, tokens [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 958, 2732, 4841, 39679, 466, 6355, 4874, 303, 264, 30332, 198, 94458, 310, 18397, 466, 11587]
+CASE n=30000 flash=1: OK in 33.3 s, tokens [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, 17, 13, 15, 1734, 220, 16, 13, 21, 260, 220, 17, 15, 15, 15, 285, 2732]
+Mem:             121          63          41          45          67          58

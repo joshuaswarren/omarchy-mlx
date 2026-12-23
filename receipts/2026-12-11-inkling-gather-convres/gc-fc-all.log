@@ -1,0 +1,254 @@
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+[doctest] doctest version is "2.4.12"
+[doctest] run with "--help" for options
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1316:
+TEST CASE:  broadcast identity is reclassified per eval shape
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1355: ERROR: CHECK_EQ( mixed, 2 ) is NOT correct!
+  values: CHECK_EQ( 1, 2 )
+
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1374:
+TEST CASE:  identity broadcast as tape output resolves through the alias
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1403: ERROR: CHECK_EQ( eager, 2 ) is NOT correct!
+  values: CHECK_EQ( 1, 2 )
+
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1441:
+TEST CASE:  nonidentity broadcast keeps the per-node fallback (shapeless)
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1469: ERROR: CHECK_EQ( fused, 2 ) is NOT correct!
+  values: CHECK_EQ( 1, 2 )
+
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1472:
+TEST CASE:  square row-broadcast leaf fuses and matches eager
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1504: ERROR: CHECK_EQ( fused, 2 ) is NOT correct!
+  values: CHECK_EQ( 1, 2 )
+
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:2188:
+TEST CASE:  token-multi q4 gemv group is per-row bit-identical to the single-row route
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:2290: MESSAGE: SKIPPING cell: gemv group did not form (tokens=9 dispatches=4)
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:2290: MESSAGE: SKIPPING cell: gemv group did not form (tokens=12 dispatches=4)
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:2290: MESSAGE: SKIPPING cell: gemv group did not form (tokens=16 dispatches=4)
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:2290: MESSAGE: SKIPPING cell: gemv group did not form (tokens=9 dispatches=5)
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:2290: MESSAGE: SKIPPING cell: gemv group did not form (tokens=12 dispatches=5)
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:2290: MESSAGE: SKIPPING cell: gemv group did not form (tokens=16 dispatches=5)
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:2318: MESSAGE: token group formed in 10 cells
+
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:2389:
+TEST CASE:  sdpa online rope default: G13G is off
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:2397: ERROR: CHECK_EQ( omarchy::sdpa_online_rope_max_keys("Apple M4 Pro (G16S B1)", 256, false), 0u ) is NOT correct!
+  values: CHECK_EQ( 767, 0 )
+
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:3063:
+TEST CASE:  rope norm pair covers unequal heads and the kv window
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:3215: WARNING: WARN( in_place_pair ) is NOT correct!
+  values: WARN( false )
+
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4461:
+TEST CASE:  sdpa online rope norm: bit-exact output and k_cache with two fewer dispatches
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4504: ERROR: CHECK( !omarchy::sdpa_outgate_default("Apple M4 Pro (G16S B1)") ) is NOT correct!
+  values: CHECK( false )
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4657: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 856, 769 )
+  logged: mode=0 pos=0
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4657: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 856, 769 )
+  logged: mode=0 pos=36
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4657: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 856, 769 )
+  logged: mode=1 pos=0
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4657: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 856, 769 )
+  logged: mode=1 pos=36
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4657: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 856, 769 )
+  logged: mode=2 pos=0
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4657: ERROR: CHECK_EQ( lk_on, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 856, 769 )
+  logged: mode=2 pos=36
+
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:4674:
+TEST CASE:  sdpa online rope batch2: keys-direct window, per-row dispatch, bit-exact
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1743: ERROR: CHECK_EQ( a32.data<float>()[i], b32.data<float>()[i] ) is NOT correct!
+  values: CHECK_EQ( -1.25766e-05, -1.24574e-05 )
+  logged: pos=36
+          mismatch at 5520
+
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5390:
+TEST CASE:  sdpa outgate and online-rope hd256: bit-exact output and k_cache
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5511: ERROR: CHECK_EQ( n_og + 3, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=0
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5525: ERROR: CHECK_EQ( n_or + 5, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=0
+          online-rope+outgate pos=0
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5526: ERROR: CHECK_EQ( lk_or, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256) ) is NOT correct!
+  values: CHECK_EQ( 859, 785 )
+  logged: online+outgate pos=0
+          online-rope+outgate pos=0
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5511: ERROR: CHECK_EQ( n_og + 3, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=36
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5525: ERROR: CHECK_EQ( n_or + 5, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=36
+          online-rope+outgate pos=36
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5526: ERROR: CHECK_EQ( lk_or, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256) ) is NOT correct!
+  values: CHECK_EQ( 859, 785 )
+  logged: online+outgate pos=36
+          online-rope+outgate pos=36
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5511: ERROR: CHECK_EQ( n_og + 3, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=319
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5525: ERROR: CHECK_EQ( n_or + 5, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=319
+          online-rope+outgate pos=319
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5526: ERROR: CHECK_EQ( lk_or, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256) ) is NOT correct!
+  values: CHECK_EQ( 859, 785 )
+  logged: online+outgate pos=319
+          online-rope+outgate pos=319
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5539: ERROR: CHECK_EQ( n_sp + 5, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=319
+          online-rope+outgate pos=319
+          online-rope-split=0xaaab2437b5c0 pos=319
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5540: ERROR: CHECK_EQ( lk_sp, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Split) ) is NOT correct!
+  values: CHECK_EQ( 860, 791 )
+  logged: online+outgate pos=319
+          online-rope+outgate pos=319
+          online-rope-split=0xaaab2437b5c0 pos=319
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5539: ERROR: CHECK_EQ( n_sp + 5, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=319
+          online-rope+outgate pos=319
+          online-rope-split=0xaaab24391670 pos=319
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5540: ERROR: CHECK_EQ( lk_sp, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Split) ) is NOT correct!
+  values: CHECK_EQ( 860, 791 )
+  logged: online+outgate pos=319
+          online-rope+outgate pos=319
+          online-rope-split=0xaaab24391670 pos=319
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5539: ERROR: CHECK_EQ( n_sp + 5, n_base ) is NOT correct!
+  values: CHECK_EQ( 10, 9 )
+  logged: online+outgate pos=319
+          online-rope+outgate pos=319
+          online-rope-split=0xaaab2439b268 pos=319
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5540: ERROR: CHECK_EQ( lk_sp, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeOutgateSg32BF16Hd256Split) ) is NOT correct!
+  values: CHECK_EQ( 860, 791 )
+  logged: online+outgate pos=319
+          online-rope+outgate pos=319
+          online-rope-split=0xaaab2439b268 pos=319
+
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5569:
+TEST CASE:  sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5708: ERROR: CHECK_EQ( lk_og, static_cast<int64_t>(expected_rope_og) ) is NOT correct!
+  values: CHECK_EQ( 858, 783 )
+  logged: online-rope+gatedmul-outgate pos=36
+
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:5720:
+TEST CASE:  FastRmsNormSg and FastAddRmsNormSg write all lanes bit-exact under buffer reuse
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1743: ERROR: CHECK_EQ( a32.data<float>()[i], b32.data<float>()[i] ) is NOT correct!
+  values: CHECK_EQ( -0.0786133, -0.0791016 )
+  logged: add+norm dt=bfloat16 rows=4096 width=128
+          mismatch at 129912
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1743: ERROR: CHECK_EQ( a32.data<float>()[i], b32.data<float>()[i] ) is NOT correct!
+  values: CHECK_EQ( -0.0712891, -0.0708008 )
+  logged: add+norm dt=bfloat16 rows=4096 width=128
+          mismatch at 189365
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:1743: ERROR: CHECK_EQ( a32.data<float>()[i], b32.data<float>()[i] ) is NOT correct!
+  values: CHECK_EQ( 0.277344, 0.279297 )
+  logged: add+norm dt=bfloat16 rows=4096 width=128
+          mismatch at 240303
+
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:6347:
+TEST CASE:  sdpa online rope g13c blocked softmax: b2 (<1024) and b4 (>=1024) match baseline
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:6496: ERROR: CHECK_EQ( lk_base, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 856, 769 )
+  logged: pos=135 k_len=136
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:6496: ERROR: CHECK_EQ( lk_base, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 856, 769 )
+  logged: pos=511 k_len=512
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:6496: ERROR: CHECK_EQ( lk_base, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 856, 769 )
+  logged: pos=1023 k_len=1024
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:6496: ERROR: CHECK_EQ( lk_base, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 856, 769 )
+  logged: pos=1056 k_len=1057
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:6496: ERROR: CHECK_EQ( lk_base, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 856, 769 )
+  logged: pos=1089 k_len=1090
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:6496: ERROR: CHECK_EQ( lk_base, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 856, 769 )
+  logged: pos=1122 k_len=1123
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:6496: ERROR: CHECK_EQ( lk_base, static_cast<int64_t>( omarchy::ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128) ) is NOT correct!
+  values: CHECK_EQ( 856, 769 )
+  logged: pos=1155 k_len=1156
+
+===============================================================================
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:6673:
+TEST CASE:  rope norm fold leaves a caller-held norm view readable
+
+[home]/scratch/work/rb-gc1/tree/.work/mlx/tests/omarchy/test_fused_chain.cpp:6726: MESSAGE: [rope-norm fold] dispatches folded 1 held 2
+
+===============================================================================
+[doctest] test cases:      118 |      107 passed | 11 failed | 0 skipped
+[doctest] assertions: 19763577 | 19763538 passed | 39 failed |
+[doctest] Status: FAILURE!

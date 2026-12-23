@@ -141,6 +141,19 @@ early first batch cost decode about 1%.
 Measured on a 13-inch M1 (T8103): Qwen3.8-2B protocol TTFT 0.1844 -> 0.1590 s (-13.8%),
 decode64 41.48 tok/s, digests unchanged.
 
+Chained replay (`ImportedFunction::call_chain`) uses the same budgets.
+Replayed copies count toward the node and work budgets. `call_chain`
+checks the open batch after each copy and submits it when a budget is
+reached. The GPU then starts on the recorded copies while the host records
+the rest. `MLX_OMARCHY_CHAIN_KICK=<n>` also submits after every n copies.
+`MLX_OMARCHY_CHAIN_KICK=0` keeps all copies in one submission. A chain
+whose patches read an index input shared by all copies is never split, at
+any setting. Scheduling only: each submission waits on the previous one,
+and the order proof is `kick_order` in `proofs/Replay.lean`.
+Measured on a 14-inch M2 Max (G14C): Qwen3.8-2B-4bit, 8 copies per call,
+7.484 -> 7.368 ms per chained token (-1.5%), token ids unchanged
+(`receipts/2026-12-15-chain-kick-abba.md`).
+
 Per-submission GPU-time cap (issue #19). One queue submission holds the GPU
 until it finishes. The desktop compositor only gets the queue between
 submissions. So a ~78 ms submission hitches the desktop for about nine
@@ -366,16 +379,20 @@ before you install `mlx-omarchy`.
 
 ## Honeykrisp driver
 
-The supported driver is the `omarchy-mlx-vulkan` package. It installs a
-private Honeykrisp Vulkan ICD under `/usr/lib/omarchy-mlx/vulkan/`. The
-system Mesa package stays installed for the desktop. `omarchy-mlx` depends
-on the same version of `omarchy-mlx-vulkan`. The `omarchy-mac-ml` meta
-package pulls both in. It comes from the `[omarchy]` pacman repository
-described in the README. The menu row that installs it is proposed
-upstream and may not be in your build. A wheel or an `install.sh` venv
-ships GPU kernels only.
+The supported driver is the system `vulkan-aurora` package (built with
+`mesa-aurora`), which installs the Honeykrisp Vulkan ICD into the
+standard loader path. The runtime selects it ahead of the legacy private
+ICD; `omarchy-mlx-vulkan`, which installs a private Honeykrisp ICD under
+`/usr/lib/omarchy-mlx/vulkan/`, is the fallback for a host with no
+system Honeykrisp ICD and is being retired (JOSHUA #12780). The system
+Mesa package stays installed for the desktop. `omarchy-mac-ml` pulls in
+`omarchy-mlx` and the Aurora driver packages. It comes from the
+`[omarchy]` pacman repository described in the README. The menu row that
+installs it is proposed upstream and may not be in your build. A wheel
+or an `install.sh` venv ships GPU kernels only.
 
-The Vulkan package builds the Honeykrisp Vulkan driver alone. The driver
+The legacy Vulkan package builds the Honeykrisp Vulkan driver alone.
+The driver
 library and the ICD JSON live under `/usr/lib/omarchy-mlx/vulkan/`. That is
 outside the loader's default ICD directories. GL, window-system, and
 Gallium drivers stay with the system Mesa package. The package conflicts
@@ -416,28 +433,26 @@ therefore still resolves. The packaged file
    That file must exist. A later entry is not tried. An override does not
    fall through to the packaged ICD. It does not inherit the packaged SHA.
    `icd_source` is `override`.
-2. Otherwise, if the packaged ICD JSON exists, it is selected (`icd_source`
-   `packaged`).
-3. Otherwise the backend searches `/etc/vulkan/icd.d`, then
-   `/usr/local/share/vulkan/icd.d`, then `/usr/share/vulkan/icd.d`. It
-   selects the first Honeykrisp ICD JSON it finds (`icd_source` `search`).
-   Without the package, that is usually the system Mesa driver. No
-   packaged SHA applies.
+2. Otherwise the backend searches `/etc/vulkan/icd.d`, then
+   `/usr/local/share/vulkan/icd.d`, then `/usr/share/vulkan/icd.d`, then
+   `/run/opengl-driver/share/vulkan/icd.d`. It selects the first
+   Honeykrisp ICD JSON it finds (`icd_source` `search`). On Omarchy that
+   is the `vulkan-aurora` system driver, which is the maintained line;
+   the packaged private driver was the workaround from before Aurora
+   shipped its own Mesa/Vulkan packages (JOSHUA #12780). No packaged SHA
+   applies.
+3. Otherwise, if the packaged ICD JSON exists, it is selected
+   (`icd_source` `packaged`). This is the fallback for a host with no
+   system Honeykrisp ICD at all, such as a minimal install that never
+   pulled `vulkan-aurora`.
 
-When case 2 selected the packaged ICD and it enumerates no supported
-device, or the loader cannot load it at all (`vkCreateInstance` returns
-`VK_ERROR_INCOMPATIBLE_DRIVER`, for example a missing driver library), the
-backend destroys that Vulkan instance and retries once with the
-first Honeykrisp ICD JSON of the system search (case 3), setting both
-variables to it (`icd_source` `search`) and printing one `[omarchy]` line to
-stderr that names both ICDs. The packaged path that found no supported
-device is reported as `icd_fallback_from` by `mlx-omarchy-info` and
-`mx.device_info()`; it is empty in every other case. The packaged Mesa
-targets M1/M2, so a newer chip it cannot serve can still run on the system
-driver. An override (case 1)
-never falls back, a refusal other than "no supported device" (for example a
-packaged SHA mismatch) does not retry, and when the retry also finds no
-device the error carries both reasons.
+The packaged ICD can only be selected when the case-2 search found no
+Honeykrisp ICD, so the packaged-to-system retry of earlier releases no
+longer fires: `system_icd_fallback` looks for a system Honeykrisp ICD
+that selection already proved absent. A system ICD that enumerates no
+supported device fails initialization with its own reason; fix the
+system driver package rather than expecting the private driver to
+cover for it.
 
 In cases 2 and 3 this process sets both `VK_DRIVER_FILES` and
 `VK_ICD_FILENAMES` to the selected path. An override leaves those variables
@@ -480,11 +495,13 @@ Expected SHA (`resolve_expected_sha_policy`):
 - With no expectation, the runtime records identity and does not reject the
   driver.
 
-On a packaged install with the variables unset, `mlx-omarchy-info` reports
-`icd_source` `packaged` and `icd_path`
+On a host with no system Honeykrisp ICD but the legacy private package
+still installed, `mlx-omarchy-info` reports `icd_source` `packaged` and
+`icd_path`
 `/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json`. It reports
 `expected_sha` equal to `driver_sha`, with `expected_sha_source`
-`packaged file`.
+`packaged file`. On Omarchy with `vulkan-aurora` installed, `icd_source`
+is `search` and `icd_path` names the system manifest instead.
 
 When the selected driver is the stock system Mesa build, the backend can
 print one warning per process. That covers `icd_source` `search`, or an
@@ -492,8 +509,8 @@ print one warning per process. That covers `icd_source` `search`, or an
 older than 26.2.4. The warning goes to standard error and the run keeps
 going: `[omarchy] warning: The system Vulkan driver is Mesa ...`. Mesa
 older than 26.2.4 can return wrong results from int8 and other shift-heavy
-kernels on Apple GPUs. Install the `omarchy-mlx-vulkan` package, or update
-Mesa to 26.2.4 or newer. The packaged ICD stays silent. So does a driver
+kernels on Apple GPUs. Update `mesa-aurora` and `vulkan-aurora` to Mesa
+26.2.4 or newer. A packaged ICD selection stays silent. So does a driver
 whose `driver_sha` equals `expected_sha`. So do version strings the backend
 cannot parse. `mlx-omarchy-info` and `mx.device_info()` report the same
 text as `stock_driver_warning` (empty when silent). The warning never

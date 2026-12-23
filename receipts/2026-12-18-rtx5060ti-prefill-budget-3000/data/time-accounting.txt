@@ -1,0 +1,5 @@
+case                                      decode +ms  prefill saved ms   net ms
+ctx512, 64 tokens (twin-control run)            13.8             188.2    174.3
+ctx2048, 64 tokens (twin-control run)           16.7             603.8    587.0
+ctx512, 256 tokens                              16.9             187.3    170.4
+ctx2048, 256 tokens                             14.0             601.3    587.3

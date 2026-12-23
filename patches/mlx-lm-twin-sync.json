@@ -1,0 +1,76 @@
+{
+  "version": 1,
+  "comment": "Declared mlx-lm twin-patch divergences (patches/ = 0.31.3 series, patches/mlx-lm-0.32/ = 0.32 series). sha031/sha032 pin each copy's normalized +/-/\\ payload; scripts/ci/mlx_lm_twin_sync.py check fails when either side drifts past them.",
+  "diverged": {
+    "mlx-lm-gated-delta-fast-route.patch": {
+      "sha031": "1e8b47e324367ed976e3feac5f5f6fca2505bb27ba85f19668bca39697f91eac",
+      "sha032": "30b39f4472aa1c85756e7d0300a8bb9027d2de0fcb94afbdceed98dda1b3fbd7",
+      "reason": "0.32 keeps upstream's non-Metal/head-dim guard as its own statement before the Metal kernel; 0.31.3's upstream gate is one fused condition, and the composed-ops fallback ships separately as patches/mlx-lm-gated-delta-ops-fallback.patch"
+    },
+    "mlx-lm-gated-delta-raw.patch": {
+      "sha031": "4b37635aa3f93eeaaa7cdc468887bbf1f85662246ad2628986e7f15a6e3b5e10",
+      "sha032": "ac93c75789eed4541160b61593b6ff1db285ae6a586315af6d5fb59cf6fda76f",
+      "reason": "0.32 gates the raw route on `lower_bound is None and not allow_neg_eigval`; those parameters do not exist in the 0.31.3 gated_delta_update signature"
+    },
+    "mlx-lm-gdn-verify-seq.patch": {
+      "sha031": "8d2885ce0cea7d8622bf834d1c3482cef1d36df6619d9ff32ed52d08c2130dd1",
+      "sha032": "d753ce95bfebfab9568125be38c9019ccc9816a7b70dae8d9637cfcd3ca995b4",
+      "reason": "0.32 sites the per-token verify loop in gated_delta.py behind a private `_gdn_verify_environ` import; 0.31.3 sites it in qwen3_5.py, which the earlier greedy-prune/last-logits patches already give `import os`"
+    },
+    "mlx-lm-greedy-prune.patch": {
+      "sha031": "4076f2f24b1bf34ec48baa032ee7f3ba6ffc03087546a9dcabce52313947809d",
+      "sha032": "eef028cc661cac9aea95b7a8c86155c04f901c490a4de5ecdd9dd5890d8e1346",
+      "reason": "the staged K=2048 sentinel and the word_route chip list exist only on the 0.31.3 generate_step; the 0.32 heads return (token, logprobs) pairs and carry no word route at all (pinned by tests/test_greedy_prune_default.py)"
+    },
+    "mlx-lm-inkling2-loop.patch": {
+      "sha031": "c764da1c043793d2ec064aa253323dae24bb63ac63374b1e7e34e278a73a28bf",
+      "sha032": "80d1c3c25dba9ed85ab89f779acc5b48e27452cfa2ddee49a8732726365b1482",
+      "reason": "0.32 additionally widens upstream's fp8 ue8m0 weight_block_size gate to accept [1,32] blocks; 0.31.3's utils.py has no such branch to widen"
+    },
+    "mlx-lm-kv-presize.patch": {
+      "sha031": "d44d036177bba3be1d6e3180826e49d23c686b2a57474a6b0a8e0955e374646d",
+      "sha032": "bc5e3549e9ef23b7c6035d998c2477ffec500a8bab539a073d8854e8e7b44af7",
+      "reason": "0.32's generate.py needs an explicit KVCache import added for the isinstance check; 0.31.3 already imports KVCache"
+    },
+    "mlx-lm-load-global-scale.patch": {
+      "sha031": "01ee4114323250e9446dd5137bc9009c1f00770f037b856003166fe4545d08d6",
+      "sha032": "d0f0b0a966302c09c7431d4ae1543698d20db38d51fbec27007587248849bdc4",
+      "reason": "documented in apply-mlx-lm-patches.sh: the 0.31.3 series gains infer_quant_config; the 0.32 line already carries it upstream"
+    },
+    "mlx-lm-maya.patch": {
+      "sha031": "080a2921c286dae342a85417bd77f86f664e014383c8d0d2ae7e4da7acea080c",
+      "sha032": "fd5f769cb9a13b153104a69e3284785b0e86b0e4bca51628061cf444d7394260",
+      "reason": "0.32 API renames: `stream` (was generation_stream), `history.propose` for the lookup draft, unqualified cache helpers, greedy_sampler default"
+    },
+    "mlx-lm-nested-cachelist-uniform-quant.patch": {
+      "sha031": "13ff00410f9c2dab0f0bafed8809f7dfbef834237c1d8204e6350ff81dfd7465",
+      "sha032": "beb9e67ecd171ab0ee31638d31a34ca0170153115d6a58bf3a911f05cfa23f44",
+      "reason": "0.32 folds in the sealed-cache path (to_sealed, _SEAL_KV_VBITS, CacheList import); SealKV ships only in the 0.32 series"
+    },
+    "mlx-lm-prefill-keep-cache-b60.patch": {
+      "sha031": "60c9d1731b9d0cbbd3ee1835e8343e594bf3547b37a665ab665548b952799e1a",
+      "sha032": "e18ab3740ee9b8f39b533f8d3b7d7fc2fadb6086d97a91fc153b8688dc480436",
+      "reason": "different roles per series: the 0.31.3 copy is the frozen #2578 legacy-reversal target; the 0.32 copy is the live prefill-keep-cache patch (B60-only gate)"
+    },
+    "mlx-lm-prefill-step-memory.patch": {
+      "sha031": "3c59cf2cad91b08248a0e2f52ddd22dadd581bc53eecabd65cc14deaad927990",
+      "sha032": "63add4faee9fb350bf73ae37a9f2816595345f52ec45d67b3321518c41cc7f12",
+      "reason": "0.32 additionally plumbs the --prefill-step-size CLI argument; 0.31.3's generate.py has no such argparse site"
+    },
+    "mlx-lm-qwen35-qk-scaled.patch": {
+      "sha031": "e460d84f19f22d844db6dafd724db67bfe27614cb3f5723d653682d9fb68ad87",
+      "sha032": "2d306fd96f7a733b87d08572fbed5dc8028b57050c81c3ac301792c2d1d0124c",
+      "reason": "upstream moved the q/k scaled norm: 0.31.3 patches the qwen3_5.py and qwen3_next.py call sites at eps=1e-6; 0.32 patches the shared gated_delta.py helper at rms_eps"
+    },
+    "mlx-lm-server-alias-key.patch": {
+      "sha031": "d0fd5e576ef77ed5df5d00c547a7d6c40c9e163006f7ffdeb2b59c5997c18b7b",
+      "sha032": "7271bf0d4bc0ef01f2e3362cad6a7b06b1a1a1ca550320d7ce685e8b1da38838",
+      "reason": "0.31.3 adds a module-level `import os` on purpose (9ae64f9e59, pinned by tests/test_server_alias_key_patch.py: insurance for later env-read defaults); 0.32 keeps the inline `import os as _os`"
+    },
+    "mlx-lm-speculative-verify.patch": {
+      "sha031": "0deee677c0ff7a0da8b9622645a9a0ab10f614da3d598d095700cdd9b1a5c504",
+      "sha032": "62d11b6542e532e0fdec2cb8d6ec3554a9dc30e2bbc03f611264a77cf4ccb08f",
+      "reason": "0.32 generate.py API: unqualified cache helpers (make_prompt_cache, can_trim_prompt_cache, trim_prompt_cache), the `stream` parameter name, and the greedy_sampler default"
+    }
+  }
+}

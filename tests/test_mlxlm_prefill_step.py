@@ -6,6 +6,7 @@ completes (measured on the 13-inch M1, peak 6.18 GB). The patch makes generate_s
 caller gave none. An explicit value always wins, and the rule never raises the chunk above the old default, so a host with room
 keeps 2048."""
 import ast
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.test_apply_mlxlm_series import _pristine_venv
+from tests.test_apply_mlxlm_series import _apply, _pristine_venv
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "serve"))
@@ -22,7 +23,9 @@ from mlx_omarchy_serve import budget  # noqa: E402
 PATCH = "mlx-lm-prefill-step-memory.patch"
 FENCE = "mlx-lm-fence-step-cap.patch"
 GIB = 1024 ** 3
-HELPERS = {"_omarchy_prefill_step", "_omarchy_prefill_headroom_bytes"}
+HELPERS = {"_omarchy_prefill_step", "_omarchy_prefill_headroom_bytes",
+           "_omarchy_prefill_retained_layers", "_omarchy_prefill_align",
+           "_omarchy_prefill_chunk", "_omarchy_prefill_keep_cache"}
 
 
 @pytest.fixture(scope="module", params=["0.31.3", "0.32.0"])
@@ -104,6 +107,108 @@ def test_fence_cap_is_64_tokens(patched):
     assert ns_fence_cap(patched[1]) == 64
 
 
+def ns_fence_cap_by_device(source):
+    return namespace(source)["_OMARCHY_FENCE_STEP_CAP_BY_DEVICE"]
+
+
+FULL_TABLE = (
+    ("G17S", 2048), ("G14G", 2048), ("G13C", 2048), ("G14C", 2048),
+    ("G15G", 2048), ("G16S", 2048), ("G15S", 512), ("G16G", 512),
+    ("G13G", 512), ("G13S", 1024),
+    # G17C (M5 Max): measured 2026-12-16 ladder
+    # (receipts/2026-12-16-g17c-fence-ladder.md): longest GPU job
+    # 49.252 ms at 256 against the 1000 ms drm_sched timeout, zero
+    # fault lines to 1024, haiku ids bit-identical at every rung.
+    ("G17C", 256),
+    # GFX1201 (RADV RX 9070): measured 2026-12-17 ladder
+    # (receipts/2026-12-17-vibe-rx9070-gfx1201-fence-ladder.md): longest
+    # GPU submission 25.2 ms at 512 against the 1000 ms drm_sched
+    # timeout, zero fence/fault lines to 2048, greedy ids identical on
+    # the measured prompt at every rung.
+    ("GFX1201", 512),
+    # Intel Arc Pro B60 (BMG G21): measured 2026-12-17 ladder
+    # (receipts/2026-12-17-b60-prefill-tail-align.md): longest GPU
+    # submission under 80 ms against the 1000 ms drm_sched timeout, greedy
+    # ids identical at every rung; paired with the tail alignment.
+    ("Pro B60", 1024),
+    # G18G (Apple M6): measured 2026-12-17 ladder
+    # (receipts/2026-12-17-g18g-fence-ladder.md): 8B and 14B dense Q4 at
+    # 256, zero DRM scheduler timeouts, greedy ids identical at every rung.
+    ("G18G", 256),
+)
+
+
+def test_g17s_lifts_the_cap_to_the_ladder_top(patched):
+    # G17S (M5 Pro) submits whole-2048 prefill evals with no fence event - the
+    # G13G 4.5 ms/token + 583 ms model does not apply; the measured cap is the
+    # ladder top (receipts/2026-12-12-w95-g17s-fence-cap.md). G13G itself
+    # re-measured clean through whole-2048 submits (+76%/+70% matched ABBA
+    # prefill at cap 512, receipts/2026-12-12-w99-g13g-fence-cap.md).
+    assert ns_fence_cap_by_device(patched[1]) == FULL_TABLE
+    mx = SimpleNamespace(device_info=lambda: {"device_name": "Apple M5 Pro (G17S B1)"})
+    step = namespace(patched[1], mx=mx)["_omarchy_prefill_step"]
+    assert step(None, 8192, 16 * GIB) == 2048
+    headroom = 15843696 * 1024 // 2 - 5_060_000_000
+    assert step(None, 8192, headroom) == 1024
+    assert step(None, 32768, headroom) == 256
+
+
+@pytest.mark.parametrize(
+    "dev_name,expected",
+    [
+        ("Apple M2 (G14G)", 2048),
+        ("Apple M1 Max (G13C C0)", 2048),
+        ("Apple M2 Max (G14C B1)", 2048),
+        ("Apple M3 (G15G)", 2048),
+        ("Apple M4 Max (G16S)", 2048),
+        ("Apple M4 Pro (G15S)", 512),
+        ("Apple M4 (G16G)", 512),
+        # Dec-9 calibration is stale: matched ABBA on jwm1 shows +76%/+70%
+        # prefill at cap 512 with zero fence events
+        # (receipts/2026-12-12-w99-g13g-fence-cap.md).
+        ("Apple M1 (G13G)", 512),
+        ("Apple M1 Pro (G13S)", 1024),
+        # Measured ladder, receipts/2026-12-16-g17c-fence-ladder.md.
+        ("Apple M5 Max (G17C B1)", 256),
+        # Measured ladder,
+        # receipts/2026-12-17-vibe-rx9070-gfx1201-fence-ladder.md.
+        ("AMD Radeon RX 9070 (RADV GFX1201)", 512),
+        # Measured ladder, receipts/2026-12-17-b60-prefill-tail-align.md.
+        ("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 1024),
+        # Measured ladder, receipts/2026-12-17-g18g-fence-ladder.md.
+        ("Apple M6 (G18G B1)", 256),
+    ],
+)
+def test_measured_devices_lift_the_cap(patched, dev_name, expected):
+    mx = SimpleNamespace(device_info=lambda: {"device_name": dev_name})
+    step = namespace(patched[1], mx=mx)["_omarchy_prefill_step"]
+    assert step(None, 8192, 16 * GIB) == expected
+
+
+def test_unlisted_devices_keep_the_g13g_cap(patched):
+    mx = SimpleNamespace(device_info=lambda: {"device_name": "Apple M4 Max (G16C)"})
+    step = namespace(patched[1], mx=mx)["_omarchy_prefill_step"]
+    assert step(None, 8192, 16 * GIB) == 64
+
+
+def test_the_g18g_row_does_not_leak_to_its_neighbours(patched):
+    # Only the measured M6 board is lifted: another G18 part, or any name that merely
+    # contains the digits, keeps the cap until it has its own ladder.
+    for name in ("Apple M6 Pro (G18P B1)", "Apple M6 Max (G18C B1)", "Apple M6 (G18)", "Apple G180"):
+        mx = SimpleNamespace(device_info=lambda name=name: {"device_name": name})
+        step = namespace(patched[1], mx=mx)["_omarchy_prefill_step"]
+        assert step(None, 8192, 16 * GIB) == 64, name
+
+
+def test_the_g18g_cap_still_yields_to_the_memory_ladder_and_an_explicit_step(patched):
+    mx = SimpleNamespace(device_info=lambda: {"device_name": "Apple M6 (G18G B1)"})
+    step = namespace(patched[1], mx=mx)["_omarchy_prefill_step"]
+    assert step(None, 8192, 16 * GIB) == 256
+    assert step(None, 32768, 16 * GIB) <= 256  # never above the cap, whatever the memory ladder says
+    assert step(2048, 8192, 16 * GIB) == 2048  # an explicit value always wins
+    assert step(None, 8192, 0) == 64  # no room: the ladder's floor, not the cap
+
+
 def test_the_fence_kill_switch_restores_the_memory_ladder(patched, monkeypatch):
     monkeypatch.setenv("MLX_OMARCHY_FENCE_CAP", "0")
     step = chooser(patched[1])
@@ -124,12 +229,42 @@ def test_estimator_constants_match_the_serve_budget(patched):
     assert ns["_OMARCHY_PREFILL_TOKEN_BYTES"] == budget.PREFILL_TOKEN_BYTES
     assert ns["_OMARCHY_PREFILL_SCORE_HEADS"] == budget.PREFILL_SCORE_HEADS
     assert ns["_OMARCHY_PREFILL_SCORE_TENSOR_BYTES"] == budget.PREFILL_SCORE_TENSOR_BYTES
+    assert ns["_OMARCHY_PREFILL_RETAINED_PLANE_BYTES"] == budget.PREFILL_RETAINED_PLANE_BYTES
     assert ns["_OMARCHY_PREFILL_MARGIN"] == budget.PREFILL_MARGIN
     # the chosen chunk fits under the same estimate the serve path admits requests with
     step = chooser(patched[1])
     for context, headroom in ((8192, 3_050_000_000), (32768, 3_050_000_000), (4096, 2 * GIB)):
         chosen = step(None, context, headroom)
         assert budget.prefill_scratch_bytes(chosen, context) <= headroom or chosen == 64
+
+
+def test_discrete_retained_layers_shrink_the_chunk(patched, monkeypatch):
+    # RTX 5060 Ti, Qwen3-4B-4bit, ctx1921 measured (Q4-2048-OOM-1): a
+    # single-eval prefill retains all 36 layers' [32,T,L] f32 score planes
+    # (17.0 GB) and OOMs a ~13.7 GB headroom; the per-chunk-only estimate
+    # passes 2048 and dies. With the retention term the ladder picks 1024.
+    monkeypatch.setenv("MLX_OMARCHY_FENCE_CAP", "0")
+    step = chooser(patched[1])
+    headroom = 13_700_000_000
+    assert step(None, 1921, headroom) == 2048
+    assert step(None, 1921, headroom, retained_layers=36) == 1024
+    assert budget.prefill_scratch_bytes(1024, 1921, retained_layers=36) <= headroom
+
+
+def test_retained_layers_helper_is_discrete_only(patched):
+    ns = namespace(
+        patched[1],
+        mx=SimpleNamespace(device_info=lambda: {"unified_memory": 0}))
+    model = SimpleNamespace(args=SimpleNamespace(num_hidden_layers=36))
+    assert ns["_omarchy_prefill_retained_layers"](model) == 36
+    unified = namespace(
+        patched[1],
+        mx=SimpleNamespace(device_info=lambda: {"unified_memory": 1}))
+    assert unified["_omarchy_prefill_retained_layers"](model) == 0
+    no_args = namespace(
+        patched[1],
+        mx=SimpleNamespace(device_info=lambda: {"unified_memory": 0}))
+    assert no_args["_omarchy_prefill_retained_layers"](object()) == 0
 
 
 class Fs:
@@ -185,6 +320,33 @@ def test_headroom_does_not_read_hk_sysmem_or_proc_from_python(patched, monkeypat
     assert fn() == 19 * GIB
 
 
+def test_headroom_uses_device_local_heap_on_discrete(patched, monkeypatch):
+    # device_info total_memory sums every heap including the host-mapped
+    # BAR (50 GB on a 16 GB RTX 5060 Ti); the device-local heap is the one
+    # prefill planes actually allocate from.
+    import importlib.metadata as md
+    monkeypatch.setattr(md, "version", lambda name: "0.32.4.dev")
+    fields = {
+        "get_active_memory": lambda: 2_000_000_000,
+        "device_info": lambda: {
+            "total_memory": 50 * GIB,
+            "unified_memory": 0,
+            "device_local_memory": 16 * GIB,
+        },
+    }
+    ns = namespace(patched[1], mx=SimpleNamespace(**fields),
+                   open=Fs(MEMINFO).open)
+    assert ns["_omarchy_prefill_headroom_bytes"]() == 16 * GIB - 2_000_000_000
+    fields["device_info"] = lambda: {
+        "total_memory": 32 * GIB,
+        "unified_memory": 1,
+        "device_local_memory": 16 * 1024 * 1024,
+    }
+    ns = namespace(patched[1], mx=SimpleNamespace(**fields),
+                   open=Fs(MEMINFO).open)
+    assert ns["_omarchy_prefill_headroom_bytes"]() == 32 * GIB - 2_000_000_000
+
+
 def test_headroom_is_none_off_omarchy(patched, monkeypatch):
     assert headroom_fn(patched[1], monkeypatch, installed=False)() is None
 
@@ -233,3 +395,207 @@ def test_the_032_cli_no_longer_forces_the_old_default(patched):
                 and n.args and getattr(n.args[0], "value", "") == "--prefill-step-size")
     default = next(k.value for k in call.keywords if k.arg == "default")
     assert isinstance(default, ast.Constant) and default.value is None
+
+
+@pytest.mark.parametrize("version", ["0.31.3", "0.32.0"])
+def test_prefill_cache_between_chunks_only(monkeypatch, tmp_path, version):
+    root = _pristine_venv(tmp_path, version)
+    _apply(root).check_returncode()
+    target = root / "lib/python3.11/site-packages/mlx_lm/generate.py"
+    monkeypatch.delenv("MLX_OMARCHY_PREFILL_KEEP_CACHE", raising=False)
+
+    def keep(name):
+        mx = SimpleNamespace(device_info=lambda: {"device_name": name})
+        return namespace(target, mx=mx, os=os)["_omarchy_prefill_keep_cache"]
+
+    b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"
+    assert keep(b60)(2) == (version == "0.32.0")
+    assert not keep(b60)(1)
+    assert keep("Apple M5 Max (G17C)")(2) == (version == "0.31.3")
+    assert not keep("Intel(R) Arc(tm) B580 Graphics (BMG G21)")(2)
+    monkeypatch.setenv("MLX_OMARCHY_PREFILL_KEEP_CACHE", "0")
+    assert not keep(b60)(2)
+    monkeypatch.setenv("MLX_OMARCHY_PREFILL_KEEP_CACHE", "1")
+    assert keep(b60)(2) and not keep(b60)(1)
+
+    if version == "0.31.3":
+        # Upgrade an existing #2578 install without changing the G17C default.
+        original = target.read_bytes()
+        subprocess.run(["patch", "-p1", "--forward", "--fuzz=0", "-d", str(target.parents[1])],
+                       input=(REPO / "patches/mlx-lm-prefill-keep-cache-b60.patch").read_bytes(), check=True)
+        _apply(root).check_returncode()
+        assert target.read_bytes() == original
+
+
+def _align_namespace(source, dev_name):
+    mx = SimpleNamespace(device_info=lambda: {"device_name": dev_name})
+    return namespace(source, mx=mx)["_omarchy_prefill_align"]
+
+
+def test_tail_align_is_b60_only(patched, monkeypatch):
+    monkeypatch.delenv("MLX_OMARCHY_PREFILL_ALIGN", raising=False)
+    assert _align_namespace(patched[1], "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)")() == 16
+    for other in ("Apple M1 Max (G13C C0)", "AMD Radeon RX 9070 (RADV GFX1201)",
+                  "Intel(R) Arc(tm) B580 Graphics (BMG G21)", ""):
+        assert _align_namespace(patched[1], other)() == 0
+
+
+def test_tail_align_kill_switch(patched, monkeypatch):
+    monkeypatch.setenv("MLX_OMARCHY_PREFILL_ALIGN", "0")
+    assert _align_namespace(patched[1], "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)")() == 0
+
+
+def test_tail_align_device_failure_keeps_upstream_chunking(patched):
+    def boom():
+        raise RuntimeError("no device")
+    ns = namespace(patched[1], mx=SimpleNamespace(device_info=boom))
+    assert ns["_omarchy_prefill_align"]() == 0
+
+
+def _schedule(source, dev_name, n_tokens, step):
+    """The chunk sizes generate_step's prefill loop would run, replaying its arithmetic."""
+    mx = SimpleNamespace(device_info=lambda: {"device_name": dev_name})
+    chunk = namespace(source, mx=mx)["_omarchy_prefill_chunk"]
+    sizes, done = [], 0
+    while n_tokens - done > 1:
+        remaining = (n_tokens - done) - 1
+        n = chunk(min(step, remaining), remaining)
+        sizes.append(n)
+        done += n
+    return sizes
+
+
+B60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"
+
+
+def test_b60_schedule_rounds_only_the_final_chunk(patched, monkeypatch):
+    monkeypatch.delenv("MLX_OMARCHY_PREFILL_ALIGN", raising=False)
+    src = patched[1]
+    assert _schedule(src, B60, 512, 512) == [496, 15]
+    assert _schedule(src, B60, 512, 256) == [256, 240, 15]
+    # every chunk but the last is a 16-row multiple, the last under 16, total is N - 1
+    for n_tokens, step in ((2048, 1024), (4096, 1024), (300, 128), (33, 64), (17, 64)):
+        sizes = _schedule(src, B60, n_tokens, step)
+        assert sum(sizes) == n_tokens - 1
+        assert all(s % 16 == 0 for s in sizes[:-1])
+        assert sizes[-1] % 16 == 0 or sizes[-1] < 16
+
+
+def test_other_devices_keep_the_upstream_schedule(patched):
+    for dev in ("Apple M1 Max (G13C C0)", "AMD Radeon RX 9070 (RADV GFX1201)"):
+        assert _schedule(patched[1], dev, 512, 512) == [511]
+        assert _schedule(patched[1], dev, 2048, 1024) == [1024, 1023]
+
+
+def test_kill_switch_restores_the_upstream_schedule(patched, monkeypatch):
+    monkeypatch.setenv("MLX_OMARCHY_PREFILL_ALIGN", "0")
+    assert _schedule(patched[1], B60, 512, 512) == [511]
+
+
+def test_generate_step_calls_the_chunk_helper(patched):
+    src = patched[1].read_text()
+    assert src.count("n_to_process = _omarchy_prefill_chunk(n_to_process, remaining)") == 1
+
+
+def _added_block(series, patch_name, new_file, first, last):
+    """The added lines of `new_file` from the line starting `first` through the one starting `last`,
+    without the diff '+', dedented to run as a function body."""
+    import textwrap
+    text = (REPO / series / patch_name).read_text().split("\n")
+    start = text.index("+++ b/" + new_file)
+    body = []
+    for line in text[start + 2:]:
+        if line.startswith("diff --git"):
+            break
+        if line.startswith("+"):
+            body.append(line[1:])
+    i = next(k for k, l in enumerate(body) if l.startswith(first))
+    j = next(k for k in range(i, len(body)) if body[k].lstrip().startswith(last))
+    return textwrap.dedent("\n".join(body[i:j + 1]))
+
+
+class _Arr:
+    """Just enough of an mx array for the prefill loops: .size, slicing, [None]."""
+
+    def __init__(self, n):
+        self.size = n
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, _ = key.indices(self.size)
+            return _Arr(max(0, stop - start))
+        return self
+
+
+def _run_loop(source, env):
+    exec(compile("def _loop(" + ", ".join(env) + "):\n"
+                 + "\n".join("    " + l for l in source.split("\n"))
+                 + "\n    return sizes\n", "<loop>", "exec"), env_globals := {})
+    return env_globals["_loop"](*env.values())
+
+
+def _generate_stub(source, dev_name):
+    ns = namespace(source, mx=SimpleNamespace(device_info=lambda: {"device_name": dev_name}))
+    return SimpleNamespace(_omarchy_prefill_chunk=ns["_omarchy_prefill_chunk"],
+                           _omarchy_rechoose_step=lambda step, *_: step)
+
+
+def _loopahead_sizes(series, source, dev_name, total, step):
+    code = _added_block(series, "mlx-lm-inkling2-loopahead.patch",
+                        "mlx_lm/models/inkling2/loopahead.py",
+                        "    while prompt.size > 1:", "step = generate._omarchy_rechoose_step")
+    sizes = []
+    model = lambda x, cache=None: sizes.append(x.size)  # noqa: E731
+    mx = SimpleNamespace(eval=lambda *_: None, clear_cache=lambda: None)
+    # the helper is only reached through the hasattr guard in the patched loop
+    env = {"prompt": _Arr(total), "step": step, "model": model, "cache": [SimpleNamespace(state=0)],
+           "mx": mx, "generate": _generate_stub(source, dev_name), "auto": False, "reserved": False,
+           "sizes": sizes}
+    return _run_loop(code, env)
+
+
+def _mtp_sizes(series, source, dev_name, total, step):
+    code = _added_block(series, "mlx-lm-inkling2-mtp.patch", "mlx_lm/models/inkling2/mtp.py",
+                        "        rest = y", "step = generate._omarchy_rechoose_step")
+    sizes = []
+
+    def run(x):
+        sizes.append(x.size)
+        return None, None
+
+    mx = SimpleNamespace(eval=lambda *_: None, clear_cache=lambda: None, arange=lambda *a, **k: 0,
+                         int32=None)
+    mtp = SimpleNamespace(observe=lambda *a, **k: None, _ctx_k=None, _ctx_v=None)
+    env = {"y": _Arr(total), "step": step, "_run": run, "mtp": mtp, "mx": mx,
+           "model_cache": [SimpleNamespace(state=0)], "generate": _generate_stub(source, dev_name),
+           "auto": False, "reserved": False, "sizes": sizes}
+    return _run_loop(code, env)
+
+
+@pytest.mark.parametrize("walker", [_loopahead_sizes, _mtp_sizes])
+def test_mtp_and_loopahead_prefill_loops_round_the_final_chunk(patched, monkeypatch, walker):
+    monkeypatch.delenv("MLX_OMARCHY_PREFILL_ALIGN", raising=False)
+    version, source = patched
+    series = "patches" if version == "0.31.3" else "patches/mlx-lm-0.32"
+    # same schedule as generate_step on the B60 ...
+    assert walker(series, source, B60, 512, 512) == [496, 15]
+    assert walker(series, source, B60, 512, 256) == [256, 240, 15]
+    assert walker(series, source, B60, 2048, 1024) == _schedule(source, B60, 2048, 1024)
+    # ... and the upstream schedule everywhere else, or with the kill switch
+    assert walker(series, source, "Apple M1 Max (G13C C0)", 512, 512) == [511]
+    monkeypatch.setenv("MLX_OMARCHY_PREFILL_ALIGN", "0")
+    assert walker(series, source, B60, 512, 512) == [511]
+
+
+def test_every_inkling2_prefill_loop_asks_the_chunk_helper(patched):
+    # Any other patch that adds a min(step, <remaining> - 1) prefill loop must route through
+    # generate._omarchy_prefill_chunk too, or the B60 keeps its ragged final chunk there.
+    version, _ = patched
+    series = "patches" if version == "0.31.3" else "patches/mlx-lm-0.32"
+    import re
+    for name in ("mlx-lm-inkling2-mtp.patch", "mlx-lm-inkling2-loopahead.patch"):
+        text = (REPO / series / name).read_text()
+        loops = re.findall(r"^\+\s+n = min\(step, (\S+) - 1\)\n\+\s+if hasattr\(generate, \"_omarchy_prefill_chunk\"\):\n"
+                           r"\+\s+n = generate\._omarchy_prefill_chunk\(n, (\S+) - 1\)$", text, re.M)
+        assert loops and all(a == b for a, b in loops), name
+        assert text.count("n = min(step, ") == len(loops), name

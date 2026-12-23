@@ -1,0 +1,63 @@
+--- a/mlx_lm/models/base.py	2026-12-13 21:58:04.775122157 -0600
++++ b/mlx_lm/models/base.py	2026-12-13 21:58:04.801121936 -0600
+@@ -98,6 +98,42 @@
+     )
+ 
+ 
++# Fused affine-q4 KV decode route (mlx-omarchy). Same contract as the
++# q8 route above: decode-shaped quantized attention (L == 1, batch 1,
++# bf16 queries with head dim 128, bits 4, group_size 64) goes to
++# mx.fast.quantized_sdpa_decode. gs32 caches are deliberately NOT
++# routed here: the C++ gate keeps gs32 on the reference path, and the
++# fused call would just fall back after the extra hop.
++# MLX_OMARCHY_Q4_SDPA_DECODE=0 restores the upstream route (same env
++# name the C++ gate checks).
++def _q4_sdpa_decode_ok(queries, keys, values, mask, group_size, bits):
++    if not hasattr(mx.fast, "quantized_sdpa_decode"):
++        return False
++    if os.environ.get("MLX_OMARCHY_Q4_SDPA_DECODE", "1") == "0":
++        return False
++    if bits != 4 or group_size != 64 or mask is not None:
++        return False
++    B, Hq, L, D = queries.shape
++    if B != 1 or L != 1 or D != 128 or queries.dtype != mx.bfloat16:
++        return False
++    kq, ks, kb = keys
++    vq, vs, vb = values
++    Hkv, S = kq.shape[1], kq.shape[2]
++    if S == 0 or Hq % Hkv != 0:
++        return False
++    sb_shape = (1, Hkv, S, D // group_size)
++    return (
++        kq.dtype == mx.uint32
++        and kq.shape == (1, Hkv, S, D * bits // 32)
++        and vq.dtype == mx.uint32
++        and vq.shape == kq.shape
++        and all(
++            a.dtype == mx.bfloat16 and a.shape == sb_shape
++            for a in (ks, kb, vs, vb)
++        )
++    )
++
++
+ def quantized_scaled_dot_product_attention(
+     queries: mx.array,
+     q_keys: tuple[mx.array, mx.array, mx.array],
+@@ -158,6 +194,17 @@
+             queries, keys, values, mask, cache.group_size, cache.bits
+         ):
+             return mx.fast.quantized_sdpa_decode(
++                queries,
++                *keys,
++                *values,
++                scale=scale,
++                group_size=cache.group_size,
++                bits=cache.bits,
++            )
++        if _q4_sdpa_decode_ok(
++            queries, keys, values, mask, cache.group_size, cache.bits
++        ):
++            return mx.fast.quantized_sdpa_decode(
+                 queries,
+                 *keys,
+                 *values,

@@ -26,6 +26,8 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+#include "omarchy_half.h"
 
 layout(local_size_x = 256) in;
 
@@ -230,10 +232,10 @@ void main() {
       rv[2] = uintBitsToFloat(act[2] << 16) * sd_v[2];
       rv[3] = uintBitsToFloat(act[3] << 16) * sd_v[3];
       rv = hadamard4(rv, lane);
-      dx_batch[bo + 0u] = uint16_t(packHalf2x16(vec2(rv[0] * 0.08838834764831845, 0.0)) & 0xFFFFu);
-      dx_batch[bo + 1u] = uint16_t(packHalf2x16(vec2(rv[1] * 0.08838834764831845, 0.0)) & 0xFFFFu);
-      dx_batch[bo + 2u] = uint16_t(packHalf2x16(vec2(rv[2] * 0.08838834764831845, 0.0)) & 0xFFFFu);
-      dx_batch[bo + 3u] = uint16_t(packHalf2x16(vec2(rv[3] * 0.08838834764831845, 0.0)) & 0xFFFFu);
+      dx_batch[bo + 0u] = uint16_t(omarchy_f16_bits_rne(rv[0] * 0.08838834764831845));
+      dx_batch[bo + 1u] = uint16_t(omarchy_f16_bits_rne(rv[1] * 0.08838834764831845));
+      dx_batch[bo + 2u] = uint16_t(omarchy_f16_bits_rne(rv[2] * 0.08838834764831845));
+      dx_batch[bo + 3u] = uint16_t(omarchy_f16_bits_rne(rv[3] * 0.08838834764831845));
     } else {
       uint o[4];
       for (uint j = 0u; j < 4u; ++j) {

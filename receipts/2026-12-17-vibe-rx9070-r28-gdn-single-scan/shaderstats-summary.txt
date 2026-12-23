@@ -1,0 +1,431 @@
+# RADV shaderstats (RADV_DEBUG=shaders,shaderstats) — GDN kernels, Run #28 captures on GFX1201
+# Host jw14m2-linux, AMD Radeon RX 9070 (RADV GFX1201, 0001:05:00.0), MESA_VK_DEVICE_SELECT=1002:7550
+# Model nvythong/Qwen3.8-4B-Distill-mlx-4Bit, wheel 0.32.4.dev202612171540+diag.649527e (base), N=2048 prefill profiles
+# source_blake3 matched to embedded SPIR-V in .work build dir (blake3 of gated_delta_*_bf16.spv)
+
+## capture prof-base-N2048.radv.log
+### gated_delta_prefill_recur8_staged_bf16
+```
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0x8df1c910, 0x1c383d24, 0xf5ae0e79, 0xb49dab3f, 0xf833d80d, 0xf79dd7db, 0x4518f3fd, 0x7f0e9411}
+workgroup_size: 128, 1, 1
+num_ssbos: 9
+*** SHADER STATS ***
+Driver pipeline hash: 1099652667948954836
+SGPRs: 108
+VGPRs: 72
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 1860
+LDS size: 13312
+Scratch size: 0
+Subgroups per SIMD: 8
+Combined inputs: 0
+Combined outputs: 0
+Hash: 1245096535
+Instructions: 325
+Copies: 23
+Branches: 9
+Latency: 27142
+Inverse Throughput: 8742
+VMEM Clause: 9
+SMEM Clause: 7
+Pre-Sched SGPRs: 24
+Pre-Sched VGPRs: 46
+VALU: 156
+SALU: 41
+VMEM: 15
+SMEM: 8
+VOPD: 41
+********************
+```
+### gated_delta_decode_conv_norm_bf16_sg32_fast
+```
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0x12185e7f, 0xfe65745f, 0x63d442de, 0x59bf1f42, 0xec9a3da8, 0xa3b0cb2f, 0x9399ac5c, 0x13cf7123}
+workgroup_size: 1024, 1, 1
+num_ssbos: 13
+*** SHADER STATS ***
+Driver pipeline hash: 6515765599717194668
+SGPRs: 108
+VGPRs: 96
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 4960
+LDS size: 4096
+Scratch size: 0
+Subgroups per SIMD: 16
+Combined inputs: 0
+Combined outputs: 0
+Hash: 2344469112
+Instructions: 893
+Copies: 67
+Branches: 18
+Latency: 2304
+Inverse Throughput: 288
+VMEM Clause: 11
+SMEM Clause: 25
+Pre-Sched SGPRs: 27
+Pre-Sched VGPRs: 42
+VALU: 329
+SALU: 231
+VMEM: 23
+SMEM: 35
+VOPD: 52
+********************
+```
+### fast_norm_gated_sg128_bf16
+```
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0xef008339, 0xd42bd852, 0xe006c707, 0xf8cfad50, 0x5f11194d, 0xd8fd50aa, 0xdca2c467, 0x388595c7}
+workgroup_size: 128, 1, 1
+num_ssbos: 3
+*** SHADER STATS ***
+Driver pipeline hash: 2198061115255806330
+SGPRs: 108
+VGPRs: 48
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 1088
+LDS size: 0
+Scratch size: 0
+Subgroups per SIMD: 16
+Combined inputs: 0
+Combined outputs: 0
+Hash: 41784512
+Instructions: 191
+Copies: 12
+Branches: 4
+Latency: 5180
+Inverse Throughput: 1321
+VMEM Clause: 3
+SMEM Clause: 4
+Pre-Sched SGPRs: 17
+Pre-Sched VGPRs: 12
+VALU: 90
+SALU: 28
+VMEM: 12
+SMEM: 5
+VOPD: 11
+********************
+```
+### fast_norm_gated_only_sg128_bf16
+```
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0x66e28328, 0x27636109, 0x49e2d178, 0x1fa3a8c6, 0x7a8f86a3, 0x5533febb, 0x1cb31a8f, 0x040e464a}
+workgroup_size: 128, 1, 1
+num_ssbos: 4
+*** SHADER STATS ***
+Driver pipeline hash: 2150454795260002804
+SGPRs: 108
+VGPRs: 48
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 1312
+LDS size: 0
+Scratch size: 0
+Subgroups per SIMD: 16
+Combined inputs: 0
+Combined outputs: 0
+Hash: 3507915158
+Instructions: 216
+Copies: 13
+Branches: 4
+Latency: 5617
+Inverse Throughput: 1609
+VMEM Clause: 4
+SMEM Clause: 4
+Pre-Sched SGPRs: 22
+Pre-Sched VGPRs: 13
+VALU: 108
+SALU: 21
+VMEM: 16
+SMEM: 5
+VOPD: 23
+********************
+```
+
+## capture prof-twopass-N2048.radv.log
+### gated_delta_prefill_coopmat16_nax_bf16
+```
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0xefabe81c, 0x65a3cee2, 0x22c31f18, 0xfbf7c32e, 0x5669a34b, 0xdc1107ec, 0x1627bdf1, 0xa4480389}
+workgroup_size: 32, 1, 1
+num_ssbos: 11
+*** SHADER STATS ***
+Driver pipeline hash: 2659128789683636632
+SGPRs: 108
+VGPRs: 256
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 21844
+LDS size: 13312
+Scratch size: 0
+Subgroups per SIMD: 2
+Combined inputs: 0
+Combined outputs: 0
+Hash: 3036478295
+Instructions: 3514
+Copies: 433
+Branches: 103
+Latency: 363644
+Inverse Throughput: 363644
+VMEM Clause: 96
+SMEM Clause: 94
+Pre-Sched SGPRs: 23
+Pre-Sched VGPRs: 76
+VALU: 1363
+SALU: 376
+VMEM: 227
+SMEM: 94
+VOPD: 99
+********************
+```
+### gated_delta_decode_conv_norm_bf16_sg32_fast
+```
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0x12185e7f, 0xfe65745f, 0x63d442de, 0x59bf1f42, 0xec9a3da8, 0xa3b0cb2f, 0x9399ac5c, 0x13cf7123}
+workgroup_size: 1024, 1, 1
+num_ssbos: 13
+*** SHADER STATS ***
+Driver pipeline hash: 6515765599717194668
+SGPRs: 108
+VGPRs: 96
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 4960
+LDS size: 4096
+Scratch size: 0
+Subgroups per SIMD: 16
+Combined inputs: 0
+Combined outputs: 0
+Hash: 2344469112
+Instructions: 893
+Copies: 67
+Branches: 18
+Latency: 2304
+Inverse Throughput: 288
+VMEM Clause: 11
+SMEM Clause: 25
+Pre-Sched SGPRs: 27
+Pre-Sched VGPRs: 42
+VALU: 329
+SALU: 231
+VMEM: 23
+SMEM: 35
+VOPD: 52
+********************
+```
+### fast_norm_gated_sg128_bf16
+```
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0xef008339, 0xd42bd852, 0xe006c707, 0xf8cfad50, 0x5f11194d, 0xd8fd50aa, 0xdca2c467, 0x388595c7}
+workgroup_size: 128, 1, 1
+num_ssbos: 3
+*** SHADER STATS ***
+Driver pipeline hash: 2198061115255806330
+SGPRs: 108
+VGPRs: 48
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 1088
+LDS size: 0
+Scratch size: 0
+Subgroups per SIMD: 16
+Combined inputs: 0
+Combined outputs: 0
+Hash: 41784512
+Instructions: 191
+Copies: 12
+Branches: 4
+Latency: 5180
+Inverse Throughput: 1321
+VMEM Clause: 3
+SMEM Clause: 4
+Pre-Sched SGPRs: 17
+Pre-Sched VGPRs: 12
+VALU: 90
+SALU: 28
+VMEM: 12
+SMEM: 5
+VOPD: 11
+********************
+```
+### fast_norm_gated_only_sg128_bf16
+```
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0x66e28328, 0x27636109, 0x49e2d178, 0x1fa3a8c6, 0x7a8f86a3, 0x5533febb, 0x1cb31a8f, 0x040e464a}
+workgroup_size: 128, 1, 1
+num_ssbos: 4
+*** SHADER STATS ***
+Driver pipeline hash: 2150454795260002804
+SGPRs: 108
+VGPRs: 48
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 1312
+LDS size: 0
+Scratch size: 0
+Subgroups per SIMD: 16
+Combined inputs: 0
+Combined outputs: 0
+Hash: 3507915158
+Instructions: 216
+Copies: 13
+Branches: 4
+Latency: 5617
+Inverse Throughput: 1609
+VMEM Clause: 4
+SMEM Clause: 4
+Pre-Sched SGPRs: 22
+Pre-Sched VGPRs: 13
+VALU: 108
+SALU: 21
+VMEM: 16
+SMEM: 5
+VOPD: 23
+********************
+```
+
+## capture prof-scan2pass-N2048.radv.log
+### gated_delta_prefill_bf16
+```
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0x031d2991, 0x48ca8c3a, 0xdbea8be7, 0xaf557495, 0x29f2cda4, 0xad7002a9, 0xd85f1056, 0x4b15c3f4}
+workgroup_size: 128, 1, 1
+num_ssbos: 11
+*** SHADER STATS ***
+Driver pipeline hash: 14136996319102817415
+SGPRs: 108
+VGPRs: 108
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 5796
+LDS size: 3072
+Scratch size: 0
+Subgroups per SIMD: 14
+Combined inputs: 0
+Combined outputs: 0
+Hash: 2399666293
+Instructions: 1227
+Copies: 124
+Branches: 95
+Latency: 7838
+Inverse Throughput: 1120
+VMEM Clause: 10
+SMEM Clause: 17
+Pre-Sched SGPRs: 42
+Pre-Sched VGPRs: 104
+VALU: 497
+SALU: 136
+VMEM: 38
+SMEM: 17
+VOPD: 0
+********************
+```
+### gated_delta_decode_conv_norm_bf16_sg32_fast
+```
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0x12185e7f, 0xfe65745f, 0x63d442de, 0x59bf1f42, 0xec9a3da8, 0xa3b0cb2f, 0x9399ac5c, 0x13cf7123}
+workgroup_size: 1024, 1, 1
+num_ssbos: 13
+*** SHADER STATS ***
+Driver pipeline hash: 6515765599717194668
+SGPRs: 108
+VGPRs: 96
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 4960
+LDS size: 4096
+Scratch size: 0
+Subgroups per SIMD: 16
+Combined inputs: 0
+Combined outputs: 0
+Hash: 2344469112
+Instructions: 893
+Copies: 67
+Branches: 18
+Latency: 2304
+Inverse Throughput: 288
+VMEM Clause: 11
+SMEM Clause: 25
+Pre-Sched SGPRs: 27
+Pre-Sched VGPRs: 42
+VALU: 329
+SALU: 231
+VMEM: 23
+SMEM: 35
+VOPD: 52
+********************
+```
+### fast_norm_gated_sg128_bf16
+```
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0xef008339, 0xd42bd852, 0xe006c707, 0xf8cfad50, 0x5f11194d, 0xd8fd50aa, 0xdca2c467, 0x388595c7}
+workgroup_size: 128, 1, 1
+num_ssbos: 3
+*** SHADER STATS ***
+Driver pipeline hash: 2198061115255806330
+SGPRs: 108
+VGPRs: 48
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 1088
+LDS size: 0
+Scratch size: 0
+Subgroups per SIMD: 16
+Combined inputs: 0
+Combined outputs: 0
+Hash: 41784512
+Instructions: 191
+Copies: 12
+Branches: 4
+Latency: 5180
+Inverse Throughput: 1321
+VMEM Clause: 3
+SMEM Clause: 4
+Pre-Sched SGPRs: 17
+Pre-Sched VGPRs: 12
+VALU: 90
+SALU: 28
+VMEM: 12
+SMEM: 5
+VOPD: 11
+********************
+```
+### fast_norm_gated_only_sg128_bf16
+```
+shader: MESA_SHADER_COMPUTE
+source_blake3: {0x66e28328, 0x27636109, 0x49e2d178, 0x1fa3a8c6, 0x7a8f86a3, 0x5533febb, 0x1cb31a8f, 0x040e464a}
+workgroup_size: 128, 1, 1
+num_ssbos: 4
+*** SHADER STATS ***
+Driver pipeline hash: 2150454795260002804
+SGPRs: 108
+VGPRs: 48
+Spilled SGPRs: 0
+Spilled VGPRs: 0
+Code size: 1312
+LDS size: 0
+Scratch size: 0
+Subgroups per SIMD: 16
+Combined inputs: 0
+Combined outputs: 0
+Hash: 3507915158
+Instructions: 216
+Copies: 13
+Branches: 4
+Latency: 5617
+Inverse Throughput: 1609
+VMEM Clause: 4
+SMEM Clause: 4
+Pre-Sched SGPRs: 22
+Pre-Sched VGPRs: 13
+VALU: 108
+SALU: 21
+VMEM: 16
+SMEM: 5
+VOPD: 23
+********************
+```
+

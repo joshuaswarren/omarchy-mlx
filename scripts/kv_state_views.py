@@ -51,11 +51,15 @@ Usage:
 """
 import argparse
 import json
+from bisect import bisect_right
 import os
+import re
 import subprocess
 import sys
 import tempfile
 from collections import Counter, defaultdict
+
+_ENUM_BLOCK_RE = re.compile(r"/\*.*?\*/")
 
 OFF = 41
 
@@ -166,7 +170,7 @@ def kernel_names(compute_h):
                 in_enum = True
                 continue
             if in_enum:
-                line = line.split("//", 1)[0]
+                line = _ENUM_BLOCK_RE.sub("", line).split("//", 1)[0]
                 if "}" in line:
                     break
                 name = line.strip().rstrip(",")
@@ -201,13 +205,21 @@ def window_counters(prof, mark, names):
             events.append((sub_t.get(ev["s"], 0), ev))
     events.sort(key=lambda x: x[0])
     marks = [json.loads(l) for l in open(mark)]
+    # stage_of must stay exactly equivalent to the former per-event linear
+    # scan (last mark in file order with t <= event): sort marks by time,
+    # then a prefix-max over file positions answers each event in O(log M)
+    # instead of O(M)
+    by_time = sorted(range(len(marks)), key=lambda i: marks[i]["t"])
+    ts = [marks[i]["t"] for i in by_time]
+    newest = []
+    best = -1
+    for i in by_time:
+        best = max(best, i)
+        newest.append(best)
 
     def stage_of(t):
-        stage = None
-        for m in marks:
-            if m["t"] <= t:
-                stage = m["p"]
-        return stage
+        j = bisect_right(ts, t) - 1
+        return marks[newest[j]]["p"] if j >= 0 else None
 
     per = defaultdict(Counter)
     for t, ev in events:

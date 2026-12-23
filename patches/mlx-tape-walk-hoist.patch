@@ -1,0 +1,67 @@
+diff --git a/mlx/transforms.cpp b/mlx/transforms.cpp
+index 054eb85..37f0824 100644
+--- a/mlx/transforms.cpp
++++ b/mlx/transforms.cpp
+@@ -335,6 +335,11 @@ array eval_impl(std::vector<array> outputs, bool async) {
+   }
+ #endif
+   std::set<Stream> open_streams;
++  // Hoisted per-eval invariants: single-stream tapes re-insert the same
++  // stream every node — track the last one and skip the set insert.
++  const bool any_needs_fence = !needs_fence.empty();
++  int prev_stream_index = -1;
++  int prev_stream_device = -1;
+   try {
+     while (!tape.empty()) {
+       auto arr = std::move(tape.back());
+@@ -353,7 +358,12 @@ array eval_impl(std::vector<array> outputs, bool async) {
+         continue;
+       }
+       auto stream = arr.primitive().stream();
+-      open_streams.insert(stream);
++      if (stream.index != prev_stream_index ||
++          stream.device.index != prev_stream_device) {
++        open_streams.insert(stream);
++        prev_stream_index = stream.index;
++        prev_stream_device = stream.device.index;
++      }
+ 
+       if (stream.device == Device::gpu && !gpu::check_budget(stream)) {
+         // Committed work can wait on a signal in an open command buffer, so
+@@ -380,13 +390,17 @@ array eval_impl(std::vector<array> outputs, bool async) {
+       }
+ 
+       for (auto& in : arr.inputs()) {
+-        if (auto it = needs_fence.find(in.id()); it != needs_fence.end()) {
+-          // Use fence to wait within a single eval
+-          // Get the input array's stream fence and wait on the
+-          // output arrays stream
+-          auto& info = it->second;
+-          fences.at(info.stream_index).wait(stream, in, info.value);
+-        } else if (in.event().valid()) {
++        if (any_needs_fence) {
++          if (auto it = needs_fence.find(in.id()); it != needs_fence.end()) {
++            // Use fence to wait within a single eval
++            // Get the input array's stream fence and wait on the
++            // output arrays stream
++            auto& info = it->second;
++            fences.at(info.stream_index).wait(stream, in, info.value);
++            continue;
++          }
++        }
++        if (in.event().valid()) {
+           if (in.event().is_signaled()) {
+             in.detach_event();
+           } else if (in.event().stream() != stream) {
+@@ -417,7 +431,10 @@ array eval_impl(std::vector<array> outputs, bool async) {
+       }
+ 
+       auto maybe_update_fence =
+-          [&fences, &needs_fence, stream](const array& a) {
++          [&fences, &needs_fence, stream, any_needs_fence](const array& a) {
++            if (!any_needs_fence) {
++              return;
++            }
+             if (auto nf = needs_fence.find(a.id()); nf != needs_fence.end()) {
+               auto it = fences.find(stream.index);
+               if (it == fences.end()) {

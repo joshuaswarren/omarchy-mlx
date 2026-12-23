@@ -145,6 +145,151 @@ TEST_CASE("helper with threadgroup parameter that is never called is refused") {
   }
 }
 
+// oMLX's inkling2 rms_inv: one name, two forms that differ in arity, both
+// taking two shared arrays. Each call resolves to the definition with its
+// argument count, so dropping one form's parameters never touches the other's
+// calls (regression: the call-site scan keyed on the name only and read the
+// second form's `TT / 32` argument as the first form's shared array).
+const char* overloaded_helper_style =
+    "float rms_inv(float acc, threadgroup float* sums, "
+    "threadgroup float* inv, uint lane, float eps) {\n"
+    "  acc = simd_sum(acc);\n"
+    "  sums[lane] = acc;\n"
+    "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "  inv[0] = rsqrt(acc + eps);\n"
+    "  return inv[0];\n"
+    "}\n"
+    "float rms_inv(float acc, uint stride, threadgroup float* sums, "
+    "threadgroup float* inv, uint lane, float eps) {\n"
+    "  sums[lane * stride] = simd_sum(acc);\n"
+    "  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+    "  inv[0] = rsqrt(sums[lane] + eps);\n"
+    "  return inv[0];\n"
+    "}\n"
+    "float rms_inv(float acc, uint lane) {\n"
+    "  return acc * float(lane);\n"
+    "}\n"
+    "[[kernel]] void two_forms(\n"
+    "    device float* res [[buffer(0)]],\n"
+    "    uint lid [[thread_position_in_threadgroup]]) {\n"
+    "  threadgroup float sums[32];\n"
+    "  threadgroup float inv[1];\n"
+    "  float a = rms_inv(res[lid], sums, inv, lid, 1e-6f);\n"
+    "  float b = rms_inv(fma(a, a, 1.0f), 640 / 32, sums, inv, lid, 1e-6f);\n"
+    "  float c = rms_inv(b, lid);\n"
+    "  res[lid] = a + b + c;\n"
+    "}\n";
+
+TEST_CASE("overloaded helpers drop shared arrays per definition and call") {
+  const auto glsl = translate(overloaded_helper_style, 1);
+  CHECK(glsl.find("threadgroup") == std::string::npos);
+  // Each form keeps its own remaining parameters; the arity-2 form is untouched.
+  CHECK(glsl.find("float rms_inv(float acc, uint lane, float eps)") !=
+        std::string::npos);
+  CHECK(glsl.find("float rms_inv(float acc, uint stride, uint lane, float eps)") !=
+        std::string::npos);
+  CHECK(glsl.find("float rms_inv(float acc, uint lane)") != std::string::npos);
+  // Calls: shared arrays gone, nested-comma and division arguments intact.
+  CHECK(glsl.find("float a = rms_inv(") != std::string::npos);
+  CHECK(glsl.find("], lid, 1e-6f);") != std::string::npos);
+  CHECK(glsl.find("rms_inv(fma(a, a, 1.0f), 640 / 32, lid, 1e-6f)") !=
+        std::string::npos);
+  CHECK(glsl.find("rms_inv(b, lid)") != std::string::npos);
+}
+
+TEST_CASE("overloaded helper form that is never called is refused") {
+  std::string source(overloaded_helper_style);
+  const auto call = source.find("  float b = rms_inv(fma");
+  REQUIRE(call != std::string::npos);
+  source.replace(call, source.find('\n', call) - call, "  float b = a;");
+  try {
+    translate(source, 1);
+    FAIL("an uncalled shared-array form must be refused");
+  } catch (const std::exception& error) {
+    INFO("actual error: " << error.what());
+    CHECK(std::string(error.what()).find("never calls it") != std::string::npos);
+  }
+}
+
+TEST_CASE("a call no definition accepts is refused, not left with its shared array") {
+  // An argument with a comma inside template brackets splits at top level
+  // (the splitter does not read `<>`), so the call reads as one argument too
+  // many. It must be refused by name; skipping it would drop the shared array
+  // from the signature and leave this call passing it.
+  const char* source =
+      "float stage(float acc, threadgroup float* sums, uint lane) {\n"
+      "  sums[lane] = acc;\n"
+      "  return sums[0];\n"
+      "}\n"
+      "[[kernel]] void template_arg(\n"
+      "    device float* res [[buffer(0)]],\n"
+      "    uint lid [[thread_position_in_threadgroup]]) {\n"
+      "  threadgroup float sums[32];\n"
+      "  res[lid] = stage(pick<float, 4>(res[lid]), sums, lid);\n"
+      "}\n";
+  try {
+    translate(source, 1);
+    FAIL("a call with no matching definition must be refused");
+  } catch (const std::exception& error) {
+    INFO("actual error: " << error.what());
+    CHECK(std::string(error.what()).find("matches no definition") !=
+          std::string::npos);
+  }
+}
+
+TEST_CASE("a shared-array helper with a default argument is refused") {
+  const char* source =
+      "float stage(float acc, threadgroup float* sums, uint lane, "
+      "float eps = 1e-5f) {\n"
+      "  sums[lane] = acc;\n"
+      "  return sums[0] + eps;\n"
+      "}\n"
+      "[[kernel]] void defaulted(\n"
+      "    device float* res [[buffer(0)]],\n"
+      "    uint lid [[thread_position_in_threadgroup]]) {\n"
+      "  threadgroup float sums[32];\n"
+      "  res[lid] = stage(res[lid], sums, lid);\n"
+      "}\n";
+  try {
+    translate(source, 1);
+    FAIL("a default argument on a shared-array helper must be refused");
+  } catch (const std::exception& error) {
+    INFO("actual error: " << error.what());
+    CHECK(std::string(error.what()).find("default argument") !=
+          std::string::npos);
+  }
+}
+
+TEST_CASE("same-arity overloads that name their shared arrays differently are refused") {
+  // Two forms with the same arity and the same shared-array position but
+  // different parameter names cannot both resolve to the one global the call
+  // passes; guessing the last declaration's name would break the other body.
+  const char* source =
+      "float pick(float acc, threadgroup float* left, uint lane) {\n"
+      "  left[lane] = acc;\n"
+      "  return left[0];\n"
+      "}\n"
+      "float pick(half acc, threadgroup float* right, uint lane) {\n"
+      "  right[lane] = float(acc);\n"
+      "  return right[0];\n"
+      "}\n"
+      "[[kernel]] void same_arity(\n"
+      "    device float* res [[buffer(0)]],\n"
+      "    uint lid [[thread_position_in_threadgroup]]) {\n"
+      "  threadgroup float left[32];\n"
+      "  threadgroup float right[32];\n"
+      "  res[lid] = pick(res[lid], left, lid);\n"
+      "}\n";
+  try {
+    translate(source, 1);
+    FAIL("same-arity overloads with different shared names must be refused");
+  } catch (const std::exception& error) {
+    INFO("actual error: " << error.what());
+    CHECK(std::string(error.what()).find("disagree on which shared arrays") !=
+          std::string::npos);
+  }
+}
+
 TEST_CASE("as_type<ushort> on a bf16 value indexes the pattern table") {
   // The real mlx-serve form: a templated kernel whose bf16 local feeds the
   // table lookup (`T g = gate[i]; sigtab[as_type<ushort>(g)]; T act = ...`).
@@ -2353,4 +2498,92 @@ TEST_CASE("multi-dimensional threadgroup arrays hoist whole") {
   CHECK(glsl.find("shared int tg_idx[2][8];") != std::string::npos);
   CHECK(glsl.find("threadgroup float") == std::string::npos);
   CHECK(glsl.find("threadgroup int") == std::string::npos);
+}
+
+TEST_CASE("if constexpr folds to the live branch and drops the dead one") {
+  // The gdn_normgate shape (mlx-serve v26.12.3): `if constexpr (TAB)` is a
+  // post-substitution literal at translate time. The fold must keep the
+  // live branch — including when the if-constexpr sits in an else-if chain,
+  // where a naive fold orphans the `else` onto the next statement or eats
+  // the statement after the chain — and must not match inside comments.
+  const char* source =
+      "[[kernel]] void k(\n"
+      "    device float* out [[buffer(0)]],\n"
+      "    uint t [[thread_position_in_grid]],\n"
+      "    uint cond [[thread_index_in_simdgroup]]) {\n"
+      "  if constexpr (1) { out[t] = 1.0f; } else { out[t] = 2.0f; }\n"
+      "  if constexpr (0) { out[t] = 3.0f; }\n"
+      "  if constexpr (4 > 3) { out[t] = 4.0f; }\n"
+      "  // if constexpr (0) { out[t] = 5.0f; }\n"
+      "  out[t] = 6.0f;\n"
+      "  if (cond) { out[t] = 7.0f; } else if constexpr (0) { out[t] = 8.0f; } out[t] = 9.0f;\n"
+      "  if constexpr (1) { out[t] = 10.0f; } else if constexpr (0) { out[t] = 11.0f; } else { out[t] = 12.0f; } out[t] = 13.0f;\n"
+      "  out[t] = 14.0f;\n"
+      "}\n";
+  auto glsl = translate(source, 1);
+  CHECK(glsl.find("float(1.0f)") != std::string::npos);
+  CHECK(glsl.find("float(2.0f)") == std::string::npos);
+  CHECK(glsl.find("float(3.0f)") == std::string::npos);
+  CHECK(glsl.find("float(4.0f)") != std::string::npos);
+  CHECK(glsl.find("float(6.0f)") != std::string::npos);
+  // The else-if-constexpr chain folds away without rebinding `else` onto
+  // the following statement, and the statement after the chain survives.
+  CHECK(glsl.find("float(8.0f)") == std::string::npos);
+  CHECK(glsl.find("float(9.0f)") != std::string::npos);
+  CHECK(glsl.find("float(10.0f)") != std::string::npos);
+  CHECK(glsl.find("float(11.0f)") == std::string::npos);
+  CHECK(glsl.find("float(12.0f)") == std::string::npos);
+  CHECK(glsl.find("float(13.0f)") != std::string::npos);
+  CHECK(glsl.find("else") == std::string::npos);
+}
+
+TEST_CASE("literal ternary conditions fold; runtime conditions survive") {
+  // `SWISH ? a : b` post-substitution becomes `1 ? a : b` — invalid GLSL —
+  // and the dead arm need not compile. A literal that is merely the right
+  // operand of `!=`/`==` is NOT the condition and must be left alone, and a
+  // `?` inside a comment is not a ternary. Nested ternaries inside an arm
+  // stay part of the arm.
+  const char* source =
+      "[[kernel]] void k(\n"
+      "    device float* out [[buffer(0)]],\n"
+      "    const device int* inv [[buffer(1)]],\n"
+      "    uint t [[thread_position_in_grid]],\n"
+      "    uint cond [[thread_index_in_simdgroup]]) {\n"
+      "  float w = 1 ? 20.0f : 30.0f;\n"
+      "  float v = inv[t] != 0 ? 5.0f : 9.0f;\n"
+      "  // x ? y : z\n"
+      "  float n = 0 ? 1.0f : cond ? 8.0f : 4.0f;\n"
+      "  out[t] = w + v + n;\n"
+      "}\n";
+  auto glsl = translate(source, 1);
+  CHECK(glsl.find("20.0f") != std::string::npos);
+  CHECK(glsl.find("30.0f") == std::string::npos);
+  // `!= 0` is the condition — the ternary is kept, both arms survive.
+  CHECK(glsl.find("5.0f") != std::string::npos);
+  CHECK(glsl.find("9.0f") != std::string::npos);
+  // The literal-0 arm drops, the nested ternary inside the live arm stays.
+  CHECK(glsl.find("? 1.0f") == std::string::npos);
+  CHECK(glsl.find("8.0f") != std::string::npos);
+  CHECK(glsl.find("4.0f") != std::string::npos);
+}
+
+TEST_CASE("quoted _Pragma with nested parens and as_type<half> translate cleanly") {
+  const char* source =
+      "[[kernel]] void k(\n"
+      "    device float* out [[buffer(0)]],\n"
+      "    const device uint* inp [[buffer(1)]],\n"
+      "    uint t [[thread_position_in_grid]]) {\n"
+      "  float acc = 0.0f;\n"
+      "  _Pragma(\"clang loop unroll(full)\")\n"
+      "  for (int i = 0; i < 4; ++i) {\n"
+      "    half h = as_type<half>(ushort(inp[t] >> (i * 4)));\n"
+      "    acc += float(h);\n"
+      "  }\n"
+      "  out[t] = acc;\n"
+      "}\n";
+  auto glsl = translate(source, 1);
+  CHECK(glsl.find("_Pragma") == std::string::npos);
+  CHECK(glsl.find("unroll(full)") == std::string::npos);
+  CHECK(glsl.find("as_type<") == std::string::npos);
+  CHECK(glsl.find("unpackHalf2x16") != std::string::npos);
 }

@@ -1253,14 +1253,57 @@ def _shift_bits(dt):
 
 def _searchsorted(sorted_seq, values, out_int32=False, right=False,
                   side=None, out=None, sorter=None, **k):
-    # torch's right/side select the insertion edge; sorter and out have no
-    # mx equivalent -> raise so the node falls back to torch CPU.
-    if sorter is not None or out is not None:
-        _raise("searchsorted sorter/out")
+    # torch's right/side select the insertion edge; `out` has no mx
+    # equivalent -> raise so the node falls back to torch CPU.
+    if out is not None:
+        _raise("searchsorted out")
     s = "right" if right else (side if side in ("left", "right") else "left")
+    seq = _mx(sorted_seq)
     v = values if isinstance(values, mx.array) else mx.array(values)
-    r = mx.searchsorted(_mx(sorted_seq), v, side=s)
+    sr = _mx(sorter) if sorter is not None else None
+    # the omarchy SearchSorted kernel ships f32/f16/bf16/i32/u32 (i64
+    # additionally wants shader_int64, which e.g. lavapipe lacks); any
+    # other input dtype — small ints included — refuses at eval with no
+    # torch fallback, so the whole op body — sorter take included —
+    # runs on an explicit CPU stream, the same call _mode and _kthvalue
+    # make. The sorter only ever feeds an int32 take, so it needs the
+    # CPU stream only when its own cast input is >32-bit.
+    shipped = (mx.float32, mx.float16, mx.bfloat16, mx.int32, mx.uint32)
+    wide = (seq.dtype not in shipped or v.dtype not in shipped or
+            (sr is not None and sr.dtype.size > 4))
+
+    def _rows():
+        s_ = seq if sr is None else mx.take(
+            seq, sr.astype(mx.int32), axis=-1)
+        n = s_.shape[-1] if s_.ndim else 0
+        # mx.searchsorted is 1-D only, so a batched sequence ranks per
+        # leading row; aten requires values scalar or same-rank with
+        # matching leading dims there.
+        if s_.ndim == 1:
+            return mx.searchsorted(s_, v, side=s)
+        if v.ndim > 0 and (v.ndim != s_.ndim or v.shape[:-1] != s_.shape[:-1]):
+            return _raise("searchsorted input shape")
+        rows = s_.reshape(-1, n)
+        if v.ndim == 0:
+            return mx.stack(
+                [mx.searchsorted(rows[i], v, side=s)
+                 for i in range(rows.shape[0])]).reshape(s_.shape[:-1])
+        vrows = v.reshape(-1, v.shape[-1])
+        return mx.stack(
+            [mx.searchsorted(rows[i], vrows[i], side=s)
+             for i in range(rows.shape[0])]).reshape(v.shape)
+
+    if wide:
+        with mx.stream(mx.cpu):
+            r = _rows()
+    else:
+        r = _rows()
     return r.astype(mx.int32 if out_int32 else mx.int64)
+
+def _bucketize(input, boundaries, out_int32=False, right=False, **k):
+    # aten.bucketize(v, boundaries): searchsorted against a 1-D boundary
+    # tensor — the same lowering with boundaries as the sequence.
+    return _searchsorted(boundaries, input, out_int32=out_int32, right=right)
 
 def _bincount(input, weights=None, minlength=0, **k):
     # aten.bincount: 1-D non-negative ints -> counts of length
@@ -1368,6 +1411,56 @@ def _celu(a, alpha=1.0):
     f = a.astype(mx.float32) if a.dtype in (mx.bfloat16, mx.float16) else a
     out = mx.maximum(f, 0.0) + mx.minimum(alpha * (mx.exp(f / alpha) - 1.0), 0.0)
     return out.astype(a.dtype)
+
+
+def _hardsigmoid(a, inplace=False):
+    # aten.hardsigmoid(input): 0 for x <= -3, 1 for x >= 3, x/6 + 0.5 in
+    # the band — clamp(x + 3, 0, 6) / 6. The inplace flag is an aten
+    # alias detail, not an extra computation.
+    a = _mx(a)
+    f = a.astype(mx.float32) if a.dtype in (mx.bfloat16, mx.float16) else a
+    return (mx.minimum(mx.maximum(f + 3.0, 0.0), 6.0) / 6.0).astype(a.dtype)
+
+
+def _hardswish(a, inplace=False):
+    # aten.hardswish(input): x * hardsigmoid(x) — the MobileNetV3
+    # activation, same +-3 thresholds as hardsigmoid.
+    a = _mx(a)
+    f = a.astype(mx.float32) if a.dtype in (mx.bfloat16, mx.float16) else a
+    return (f * (mx.minimum(mx.maximum(f + 3.0, 0.0), 6.0) / 6.0)).astype(a.dtype)
+
+
+def _hardshrink(a, lambd=0.5):
+    # aten.hardshrink(input, lambd=0.5): x where |x| > lambd, else 0.
+    # No f32 opmath: torch quantizes the lambd scalar into the input
+    # dtype before comparing, so a bf16 0.6 thresholds at 0.6015625.
+    a = _mx(a)
+    return mx.where(mx.greater(mx.abs(a), lambd), a, mx.zeros_like(a))
+
+
+def _softshrink(a, lambd=0.5):
+    # aten.softshrink(input, lambd=0.5): x - lambd where x > lambd,
+    # x + lambd where x < -lambd, else 0. Compares and subtracts in the
+    # input dtype like torch — lambd quantizes there first.
+    a = _mx(a)
+    return mx.where(mx.greater(a, lambd), a - lambd,
+                    mx.where(mx.less(a, -lambd), a + lambd, mx.zeros_like(a)))
+
+
+def _tanhshrink(a):
+    # F.tanhshrink(input): x - tanh(x). No aten op — reaches the table
+    # through FUNC_TABLE's functional mapping. No params.
+    a = _mx(a)
+    f = a.astype(mx.float32) if a.dtype in (mx.bfloat16, mx.float16) else a
+    return (f - mx.tanh(f)).astype(a.dtype)
+
+
+def _softsign(a):
+    # F.softsign(input): x / (1 + |x|). No aten op — FUNC_TABLE
+    # functional mapping. No params.
+    a = _mx(a)
+    f = a.astype(mx.float32) if a.dtype in (mx.bfloat16, mx.float16) else a
+    return (f / (1.0 + mx.abs(f))).astype(a.dtype)
 
 
 def _softplus(a, beta=1, threshold=20):
@@ -7434,14 +7527,14 @@ _FUNC_SPECS = {
     # aten.glu (GDN gate, Conformer), PT-AL-d
     "glu": _glu,
     # the piecewise activation family (MobileNetV3 et al.), PT-AL-b
-    "hardsigmoid": lambda a, inplace=False: mx.minimum(mx.maximum(a + 3.0, 0.0), 6.0) / 6.0,
-    "hardswish": lambda a, inplace=False: a * (mx.minimum(mx.maximum(a + 3.0, 0.0), 6.0) / 6.0),
-    "hardsigmoid_": lambda a: mx.minimum(mx.maximum(a + 3.0, 0.0), 6.0) / 6.0,
-    "hardswish_": lambda a: a * (mx.minimum(mx.maximum(a + 3.0, 0.0), 6.0) / 6.0),
-    "hardshrink": lambda a, lambd=0.5, *k: mx.where(mx.greater(mx.abs(a), lambd), a, mx.zeros_like(a)),
-    "softshrink": lambda a, lambd=0.5, *k: mx.where(mx.greater(a, lambd), a - lambd, mx.where(mx.less(a, -lambd), a + lambd, mx.zeros_like(a))),
-    "tanhshrink": lambda a: a - mx.tanh(a),
-    "softsign": lambda a: a / (1.0 + mx.abs(a)),
+    "hardsigmoid": _hardsigmoid,
+    "hardswish": _hardswish,
+    "hardsigmoid_": _hardsigmoid,
+    "hardswish_": _hardswish,
+    "hardshrink": _hardshrink,
+    "softshrink": _softshrink,
+    "tanhshrink": _tanhshrink,
+    "softsign": _softsign,
     # the parameterized activation family.
     "leaky_relu": _leaky_relu,
     "leaky_relu_": _leaky_relu,
@@ -7678,8 +7771,7 @@ _FUNC_SPECS = {
     # into a zeros(minlength..max+1) buffer via array.at[].add.
     "bincount": _bincount,
     "searchsorted": _searchsorted,
-    "bucketize": lambda a, b, out_int32=False, right=False: _searchsorted(
-        b, a, out_int32=out_int32, right=right),
+    "bucketize": _bucketize,
     "cumsum": lambda a, dim, dtype=None: _maybe_cast(mx.cumsum(a, axis=dim), "cumsum dtype", dtype),
     # scans and order statistics (PT-AL-m); torch.median takes the lower
     # middle element, torch.cummax reports the later tie index, and

@@ -7,7 +7,9 @@ misleading "mlx-lm version mismatch". These tests pin the contract:
 - a missing patch binary exits 6 with a clear install hint;
 - a PRESENT but failing patch (rc 1) reports the real mismatch, and never
   the missing-binary message;
-- a working patch reports "applied: <name>".
+- a working patch reports "applied: <name>";
+- a patch that also reverses exactly (fuzz 0) is already in place: it
+  reports "already applied: <name>" and is not applied a second time (#2562).
 
 Each case runs the real script in a fixture tree with a constructed PATH, so
 no mlx-lm wheel and no network are needed.
@@ -52,6 +54,15 @@ def make_fixture(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     patches.mkdir()
     for p in sorted((REPO / "patches").glob("*.patch")):
         shutil.copy(p, patches / p.name)
+    # The series calls the vendored-model installer (before the Qwen4
+    # patchers); the fixture carries the real installer and (absent a vendor
+    # tree) it skips.
+    installer_dir = root / "scripts"
+    installer_dir.mkdir()
+    for module in ("omarchy_maya.py", "omarchy_shortlist.py", "omarchy_drafter.py"):
+        shutil.copy(REPO / "scripts" / module, installer_dir)
+    shutil.copy(REPO / "scripts" / "install-vendored-mlx-lm-models.sh",
+                installer_dir / "install-vendored-mlx-lm-models.sh")
     shutil.copy(REPO / "scripts" / "apply-mlx-lm-patches.sh", root / "apply.sh")
     return root / "venv", root / "apply.sh"
 
@@ -94,14 +105,29 @@ class PatchBinaryContract(unittest.TestCase):
         self.assertNotIn("patch is not installed", out.stderr)
 
     def test_working_patch_reports_applied(self):
+        # Applies forward, does not reverse: the ordinary not-yet-applied patch.
         fake = (
             "#!/bin/sh\n"
-            'for a in "$@"; do [ "$a" = "--dry-run" ] && exit 0; done\n'
+            'for a in "$@"; do [ "$a" = "--reverse" ] && exit 1; done\n'
             "exit 0\n"
         )
         fakebin = make_fakebin(self.root / "case3", fake_patch=fake)
         out = run_script(self.root / "case3", fakebin)
-        self.assertIn("applied: mlx-lm-tool-call-arguments.patch", out.stdout)
+        self.assertRegex(out.stdout, r"(?m)^applied: mlx-lm-tool-call-arguments\.patch$")
+
+    def test_patch_that_also_reverses_exactly_is_not_applied_again(self):
+        # Applies forward AND reverses at fuzz 0: its hunks are already in place
+        # with recurring context (mlx-lm-q4-sdpa-decode.patch, #2562). It is
+        # reported as applied and patch(1) never runs without --dry-run.
+        log = self.root / "case4" / "patch-calls.log"
+        fake = f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\nexit 0\n'
+        fakebin = make_fakebin(self.root / "case4", fake_patch=fake)
+        out = run_script(self.root / "case4", fakebin)
+        self.assertRegex(out.stdout,
+                         r"(?m)^already applied: mlx-lm-tool-call-arguments\.patch$")
+        calls = log.read_text().splitlines()
+        self.assertTrue(calls)
+        self.assertEqual([c for c in calls if "--dry-run" not in c], [])
 
 
 if __name__ == "__main__":

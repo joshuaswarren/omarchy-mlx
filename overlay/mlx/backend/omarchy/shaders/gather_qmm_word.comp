@@ -118,7 +118,7 @@ void main() {
   uint groups_per_row = k >> (5u + g_shift);
 #elif defined(BITS2)
   uint words_per_row = k >> 4u;
-  uint g_shift = (params.reduce_size == 128u) ? 3u : 2u;
+  uint g_shift = (params.reduce_size == 128u) ? 3u : ((params.reduce_size == 64u) ? 2u : 1u);
   uint groups_per_row = k >> (4u + g_shift);
 #else
   uint words_per_row = k >> 3u;

@@ -65,6 +65,11 @@ ATOMIC_REL_L2_BAR = 1e-5
 
 def check(name, spec, inputs, refs, outs_np):
     """Compare kernel outputs against references; returns (ok, maxdiff, detail)."""
+    # zip would truncate at the shortest list and score a short kernel "pass"
+    # with some references never compared
+    if not (len(refs) == len(outs_np) == len(spec["tol"])):
+        return False, float("nan"), (f"output count refs={len(refs)} "
+                                     f"outs={len(outs_np)} tol={len(spec['tol'])}")
     worst = 0.0
     infos = []
     for i, (ref, out, tol) in enumerate(zip(refs, outs_np, spec["tol"])):
@@ -309,6 +314,10 @@ def gpu(only=None, timeout=180):
         tail = first
         print(f"KERNEL {name} {status} {tail} maxdiff {maxdiff} [{elapsed:.1f}s] "
               f"predict={predict}")
+    if not rows:  # e.g. a typo'd --kernel filter: nothing ran is never "ok"
+        print("SUMMARY pass=0 wrong=0 refused=0 fail=0 total=0 prediction_hits=0 "
+              "no kernels matched --kernel filter; nothing ran")
+        return 1
     passed = sum(1 for r in rows if r[1] == "pass")
     wrong = sum(1 for r in rows if r[1] == "wrong")
     refused = sum(1 for r in rows if r[1] == "refused")

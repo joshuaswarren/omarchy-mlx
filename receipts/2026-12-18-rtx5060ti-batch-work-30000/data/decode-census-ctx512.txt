@@ -1,0 +1,10 @@
+decode dispatches=28448 tokens=128 per-token: dispatches=224.0 gpu-sum=6.516 ms
+kernel                                                      n/tok    us/tok  share  mean us  top grid
+QmmVecQ4SwigluBF16R2S8W2Fast                                 36.0    2492.2  38.2%     69.2  (608, 1, 1) x4572
+QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M                36.0    1981.7  30.4%     55.0  (192, 1, 1) x4572
+QmmVecQ4ResNormBF16R2S8W2                                    72.0     943.0  14.5%     13.1  (160, 1, 1) x9144
+QmmVecQ4WordSubgroupBF16R2S8W2Fast                            1.0     510.1   7.8%    510.1  (9496, 1, 1) x127
+SdpaDecodeOnlineSg32BF16Hd128                                36.0     378.5   5.8%     10.5  (32, 1, 1) x4572
+FastRopeNormPairAppleBF16                                    36.0     182.0   2.8%      5.1  (40, 1, 1) x4572
+BinarySimpleBF16                                              1.0      14.3   0.2%     14.3  (594, 1, 1) x127
+LogSumExpChunkBF16                                            1.0       5.7   0.1%      5.7  (38, 1, 1) x127

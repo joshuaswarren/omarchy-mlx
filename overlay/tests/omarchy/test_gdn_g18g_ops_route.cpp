@@ -1,11 +1,13 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 
-// G18G GDN ops-route guard. On an Apple M6 (G18G) part every GDN dispatch
-// must compose: the fused update and raw-decode kernels miscompute there
-// (PAR-35, 2026-11-24: per-layer teacher-forced dumps diverge from layer 1
-// prefill on; the ops path is bit-identical to the reference). The part
-// keeps the ops route until the fused kernels match.
+// G18G GDN ops-route guard. On an Apple M6 (G18G) part the fused update
+// (prefill, forward, gated decode) routes must compose: the fused kernels
+// miscompute there (PAR-35, 2026-11-24: per-layer teacher-forced dumps
+// diverge from layer 1 prefill on; the ops path is bit-identical to the
+// reference). The raw-gates decode route is admitted on driver builds
+// whose decode kernels are verified bit-exact
+// (gdn_g18g_decode_fused_default_part).
 //
 // main() pins MLX_OMARCHY_CAPS_SIM=m6-g18g before the backend initializes,
 // so the routing runs on any host device. Each case compares the dispatch
@@ -95,6 +97,21 @@ struct Pair {
   uint64_t d64;
 };
 
+// A fused D=128 call lands at or below the fused-dispatch cap while the
+// always-composed D=64 call stays far above it.
+void check_fused(const char* what, Pair p, uint64_t fused_cap) {
+  std::cout << "[gdn_g18g_ops_route] " << what << ": D=128 " << p.d128
+            << " dispatches, D=64 " << p.d64 << "\n";
+  CHECK_MESSAGE(p.d128 <= fused_cap, what, ": D=128 took ", p.d128,
+                " dispatches on a driver whose decode kernels are "
+                "whitelisted; the fused kernel takes at most ", fused_cap,
+                ".");
+  CHECK_MESSAGE(p.d64 > fused_cap, what,
+                ": D=64 (", p.d64, ") did not exceed the fused cap (",
+                fused_cap, "); this case cannot tell the fused route "
+                "from composed.");
+}
+
 // On G18G both head dims compose, so the two counts stay within a narrow
 // band of each other and both sit far above the fused cap.
 void check_composed(const char* what, Pair p, uint64_t fused_cap) {
@@ -171,9 +188,24 @@ bool simulated_g18g() {
 
 } // namespace
 
-TEST_CASE("G18G: Hk==Hv raw-gate decode composes") {
+// The raw-gates decode route answers through
+// gdn_g18g_decode_fused_default_part: fused on a whitelisted driver sha,
+// composed on anything else. The sim carries the host's real driver_sha,
+// so the expected arm follows the host build.
+TEST_CASE("G18G: Hk==Hv raw-gate decode follows the driver whitelist") {
   if (!simulated_g18g()) return;
-  check_composed("raw decode T=1", raw_decode(gpu_stream()), 4);
+  const auto& caps = omarchy::device(0).capabilities();
+  const auto& host_sha = caps.driver_sha;
+  const bool admitted = omarchy::gdn_g18g_decode_fused_default_part(
+      "Apple M6 (G18G B1)", host_sha);
+  std::cout << "[gdn_g18g_ops_route] raw decode: host driver_sha="
+            << host_sha << " -> " << (admitted ? "fused" : "composed")
+            << "\n";
+  if (admitted) {
+    check_fused("raw decode T=1", raw_decode(gpu_stream()), 4);
+  } else {
+    check_composed("raw decode T=1", raw_decode(gpu_stream()), 4);
+  }
 }
 
 TEST_CASE("G18G: Hk==Hv gated decode composes") {
@@ -213,6 +245,44 @@ TEST_CASE("gdn_g18g_composed_default: part x env matrix") {
   CHECK(!gdn_g18g_composed_default(kG18));
   CHECK(!gdn_g18g_composed_default(kG13));
   CHECK(!gdn_g18g_composed_default(kG16));
+
+  unsetenv(kVar);
+}
+
+// The raw-decode admission gate: non-G18G parts fuse unconditionally;
+// G18G follows the env override first, then the driver-sha whitelist.
+TEST_CASE("gdn_g18g_decode_fused_default_part: part x env x sha matrix") {
+  using omarchy::gdn_g18g_decode_fused_default_part;
+  using omarchy::gdn_g18g_decode_fused_driver_fixed;
+  const char* kG18 = "Apple M6 (G18G B1)";
+  const char* kG13 = "Apple M1 (G13G B1)";
+  const char* kFixed = "3f330c9770abcd"; // union+ build, whitelisted prefix
+  const char* kOther = "0000000000beef";
+  const char* kVar = "MLX_OMARCHY_GDN_G18G_FUSED";
+
+  CHECK(gdn_g18g_decode_fused_driver_fixed("6f9c4c547a"));
+  CHECK(gdn_g18g_decode_fused_driver_fixed("3f330c9770abcd"));
+  CHECK(!gdn_g18g_decode_fused_driver_fixed(""));
+  CHECK(!gdn_g18g_decode_fused_driver_fixed(kOther));
+
+  unsetenv(kVar);
+  CHECK(gdn_g18g_decode_fused_default_part(kG18, kFixed));
+  CHECK(!gdn_g18g_decode_fused_default_part(kG18, kOther));
+  CHECK(!gdn_g18g_decode_fused_default_part(kG18, ""));
+  // An unlisted sha fails closed; the env only governs G18G.
+  CHECK(gdn_g18g_decode_fused_default_part(kG13, kOther));
+  CHECK(gdn_g18g_decode_fused_default_part(kG13, ""));
+
+  setenv(kVar, "1", 1);
+  CHECK(gdn_g18g_decode_fused_default_part(kG18, kOther));
+  CHECK(gdn_g18g_decode_fused_default_part(kG13, kOther));
+
+  setenv(kVar, "0", 1);
+  CHECK(!gdn_g18g_decode_fused_default_part(kG18, kFixed));
+  CHECK(gdn_g18g_decode_fused_default_part(kG13, kOther));
+
+  setenv(kVar, "", 1);
+  CHECK(!gdn_g18g_decode_fused_default_part(kG18, kFixed));
 
   unsetenv(kVar);
 }

@@ -41,6 +41,7 @@ MAX_JSON_DEPTH = 32
 _READ_CHUNK = 1 << 20
 _JSON_SCAN_RE = re.compile(r'[\\"{}\[\]]')
 _ENUM_ENTRY_RE = re.compile(r"([A-Za-z0-9_]+)(?:\s*,)?")
+_ENUM_BLOCK_RE = re.compile(r"/\*.*?\*/")
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -361,7 +362,7 @@ def kernel_names(
                 if "enum class ComputeKernel" in line:
                     inside = True
                 continue
-            stripped = line.split("//", 1)[0].strip()
+            stripped = _ENUM_BLOCK_RE.sub("", line).split("//", 1)[0].strip()
             if "}" in stripped:
                 done = True
                 continue

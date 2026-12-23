@@ -20,6 +20,7 @@
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/conv_im2col_plan.h"
 #include "mlx/backend/omarchy/device.h"
+#include "mlx/backend/omarchy/trace.h"
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/ops.h"
 #include "mlx/stream.h"
@@ -1377,6 +1378,45 @@ TEST_CASE("[conv-gaps] 3-D Convolution matches host reference") {
         1, false, stream);
     check_close(actual, expected, stream, 1e-5);
   }
+
+  // Deep-K split-K route (#12929): k_spatial = kH*kW*C = 9216 clears the
+  // 8192 gate, so this groups == 1, kT = 3, unflipped conv takes the
+  // kT-batched GEMM plus plane-reduce path rather than the single
+  // K = kT*k_spatial im2col GEMM. Weights are scaled down so the fp32
+  // accumulation-order difference stays inside a 1e-3 relative margin.
+  {
+    Shape in_shape{1, 3, 4, 4, 1024};
+    Shape wt_shape{8, 3, 3, 3, 1024};
+    std::vector<float> in(1 * 3 * 4 * 4 * 1024);
+    std::vector<float> wt(8 * 3 * 3 * 3 * 1024);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt) {
+      v = dist(rng) * 0.02f;
+    }
+    auto expected = host_conv3d_general(
+        in,
+        wt,
+        in_shape,
+        wt_shape,
+        {1, 1, 1},
+        {1, 1, 1},
+        {1, 1, 1},
+        {1, 1, 1},
+        {1, 1, 1},
+        1,
+        /*flip=*/false);
+    auto actual = conv3d(
+        array(in.begin(), in_shape, float32),
+        array(wt.begin(), wt_shape, float32),
+        std::tuple<int, int, int>(1, 1, 1),
+        std::tuple<int, int, int>(1, 1, 1),
+        std::tuple<int, int, int>(1, 1, 1),
+        1,
+        stream);
+    check_close(actual, expected, stream, 1e-3);
+  }
 }
 
 TEST_CASE(
@@ -1457,5 +1497,562 @@ TEST_CASE(
         stream);
     REQUIRE_EQ(actual.shape(), expected_shape);
     check_close(actual, expected, stream, 1e-5);
+  }
+}
+
+TEST_CASE(
+    "grouped im2col batched GEMM matches host reference across ranks, tiling, "
+    "and dtypes") {
+  if (!gpu::is_available()) {
+    skip("GPU unavailable");
+    return;
+  }
+  auto stream = default_stream(Device::gpu);
+  std::mt19937 rng(7021);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  // 1-D grouped conv with stride, padding, and kernel dilation.
+  {
+    Shape in_shape{2, 19, 12};
+    Shape wt_shape{16, 3, 3};
+    std::vector<float> in(2 * 19 * 12);
+    std::vector<float> wt(16 * 3 * 3);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt) {
+      v = dist(rng);
+    }
+    auto expected = host_conv1d_general(
+        in, wt, in_shape, wt_shape, 2, 2, 1, 2, 1, 4, false);
+    auto actual = conv_general(
+        array(in.begin(), in_shape, float32),
+        array(wt.begin(), wt_shape, float32),
+        {2},
+        {2},
+        {1},
+        {2},
+        {1},
+        4,
+        false,
+        stream);
+    check_close(actual, expected, stream, 1e-4);
+  }
+
+  // 2-D grouped conv with multi-block row tiling (tail block smaller than
+  // block_rows) and direct-kernel fallback under cap=1, across f32/f16/bf16.
+  {
+    Shape in_shape{2, 9, 7, 12};
+    Shape wt_shape{16, 3, 3, 3};
+    std::vector<float> in(2 * 9 * 7 * 12);
+    std::vector<float> wt(16 * 3 * 3 * 3);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt) {
+      v = dist(rng);
+    }
+    Conv2DSpec spec;
+    spec.stride_h = 1;
+    spec.stride_w = 2;
+    spec.pad_lo_h = 1;
+    spec.pad_lo_w = 1;
+    spec.pad_hi_h = 1;
+    spec.pad_hi_w = 1;
+    spec.groups = 4;
+    auto expected = host_conv2d_general(in, wt, in_shape, wt_shape, spec);
+    // 4 groups * (27 + 4) * 4 bytes = 496 bytes per row -> cap=2500 forces
+    // block_rows=5 over 2*9*4 = 72 rows with a 2-row tail block.
+    {
+      ScopedEnv cap_override(
+          "MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES", "2500");
+      auto actual_tiled = conv_general(
+          array(in.begin(), in_shape, float32),
+          array(wt.begin(), wt_shape, float32),
+          {1, 2},
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          4,
+          false,
+          stream);
+      actual_tiled.eval();
+      check_close(actual_tiled, expected, stream, 1e-4);
+    }
+    {
+      ScopedEnv cap_override("MLX_OMARCHY_CONV_IM2COL_MAX_SCRATCH_BYTES", "1");
+      auto actual_fallback = conv_general(
+          array(in.begin(), in_shape, float32),
+          array(wt.begin(), wt_shape, float32),
+          {1, 2},
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          4,
+          false,
+          stream);
+      actual_fallback.eval();
+      check_close(actual_fallback, expected, stream, 1e-4);
+    }
+    for (auto dt : {float16, bfloat16}) {
+      auto x_dt = astype(array(in.begin(), in_shape, float32), dt, stream);
+      auto w_dt = astype(array(wt.begin(), wt_shape, float32), dt, stream);
+      x_dt.eval();
+      w_dt.eval();
+      auto actual = conv_general(
+          x_dt,
+          w_dt,
+          {1, 2},
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          {1, 1},
+          4,
+          false,
+          stream);
+      auto actual_f32 = astype(actual, float32, stream);
+      actual_f32.eval();
+      check_close(
+          actual_f32, expected, stream, dt == float16 ? 2e-2 : 8e-2);
+    }
+  }
+
+  // Transposed 2-D grouped conv (flip=true + input_dilation > 1).
+  {
+    Shape in_shape{2, 4, 5, 8};
+    Shape wt_shape{12, 3, 3, 2};
+    std::vector<float> in(2 * 4 * 5 * 8);
+    std::vector<float> wt(12 * 3 * 3 * 2);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt) {
+      v = dist(rng);
+    }
+    auto [spec, expected_shape] = transpose2d_to_conv_spec(
+        in_shape, wt_shape, 2, 2, 1, 1, 1, 1, 0, 0, 4);
+    auto expected = host_conv2d_general(in, wt, in_shape, wt_shape, spec);
+    auto actual = conv_transpose2d(
+        array(in.begin(), in_shape, float32),
+        array(wt.begin(), wt_shape, float32),
+        {2, 2},
+        {1, 1},
+        {1, 1},
+        {0, 0},
+        4,
+        stream);
+    REQUIRE_EQ(actual.shape(), expected_shape);
+    check_close(actual, expected, stream, 1e-4);
+  }
+
+  // 2-D grouped conv with kernel dilation, asymmetric padding, and a
+  // non-zero weight slice offset (still row-contiguous).
+  {
+    Shape in_shape{2, 11, 9, 12};
+    Shape wt_full_shape{24, 3, 3, 3};
+    std::vector<float> in(2 * 11 * 9 * 12);
+    std::vector<float> wt_full(24 * 3 * 3 * 3);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt_full) {
+      v = dist(rng);
+    }
+    const size_t slice_start = 4 * 3 * 3 * 3;
+    const size_t slice_count = 16 * 3 * 3 * 3;
+    std::vector<float> wt(
+        wt_full.begin() + slice_start,
+        wt_full.begin() + slice_start + slice_count);
+    Shape wt_shape{16, 3, 3, 3};
+    Conv2DSpec spec;
+    spec.stride_h = 2;
+    spec.stride_w = 1;
+    spec.pad_lo_h = 1;
+    spec.pad_lo_w = 2;
+    spec.pad_hi_h = 2;
+    spec.pad_hi_w = 0;
+    spec.kernel_dilation_h = 2;
+    spec.kernel_dilation_w = 1;
+    spec.groups = 4;
+    auto expected = host_conv2d_general(in, wt, in_shape, wt_shape, spec);
+    auto wt_full_arr = array(wt_full.begin(), wt_full_shape, float32);
+    auto wt_slice = slice(wt_full_arr, {4, 0, 0, 0}, {20, 3, 3, 3}, stream);
+    wt_slice.eval();
+    auto actual = conv_general(
+        array(in.begin(), in_shape, float32),
+        wt_slice,
+        {2, 1},
+        {1, 2},
+        {2, 0},
+        {2, 1},
+        {1, 1},
+        4,
+        false,
+        stream);
+    check_close(actual, expected, stream, 1e-4);
+  }
+}
+
+TEST_CASE(
+    "[conv-gaps] general depthwise 1-D Convolution routes through ConvDw2d") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  std::mt19937 rng(409);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  struct Dw1dCase {
+    const char* name;
+    int batch;
+    int length;
+    int channels;
+    int kernel;
+    int stride;
+    int pad_lo;
+    int pad_hi;
+    int dilation;
+  };
+  const std::vector<Dw1dCase> cases = {
+      {"causal_b1_k4", 1, 29, 32, 4, 1, 3, 0, 1},
+      {"causal_b3_k7", 3, 25, 24, 7, 1, 6, 0, 1},
+      {"right_pad_b2_k5", 2, 19, 16, 5, 1, 0, 4, 1},
+      {"asym_pad_b2_k6", 2, 23, 20, 6, 1, 3, 1, 1},
+      {"strided_s2_pad1", 2, 31, 32, 5, 2, 1, 2, 1},
+      {"strided_s4_nopad", 1, 37, 16, 3, 4, 0, 0, 1},
+      {"dilated_d3_causal", 2, 41, 16, 5, 1, 12, 0, 3},
+      {"dilated_d9_sym", 1, 45, 24, 3, 1, 9, 9, 9},
+      {"strided_dilated_asym", 2, 43, 16, 4, 2, 5, 2, 3},
+      {"batched_sym_pad_k9", 3, 27, 32, 9, 1, 4, 4, 1},
+  };
+
+  const int64_t dw2d_f32 =
+      static_cast<int64_t>(omarchy::ComputeKernel::ConvDw2dF32);
+  const int64_t dw2d_f16 =
+      static_cast<int64_t>(omarchy::ComputeKernel::ConvDw2dF16);
+  const int64_t dw2d_bf16 =
+      static_cast<int64_t>(omarchy::ComputeKernel::ConvDw2dBF16);
+
+  for (const auto& c : cases) {
+    INFO("case=" << c.name);
+    Shape in_shape{c.batch, c.length, c.channels};
+    Shape wt_shape{c.channels, c.kernel, 1};
+    std::vector<float> in_data(
+        static_cast<size_t>(c.batch) * c.length * c.channels);
+    std::vector<float> wt_data(static_cast<size_t>(c.channels) * c.kernel);
+    for (auto& v : in_data) {
+      v = dist(rng);
+    }
+    for (auto& v : wt_data) {
+      v = dist(rng);
+    }
+
+    auto expected_f32 = host_conv1d_general(
+        in_data,
+        wt_data,
+        in_shape,
+        wt_shape,
+        c.stride,
+        c.pad_lo,
+        c.pad_hi,
+        c.dilation,
+        /*input_dilation=*/1,
+        /*groups=*/c.channels,
+        /*flip=*/false);
+
+    array in_f32(in_data.begin(), in_shape, float32);
+    array wt_f32(wt_data.begin(), wt_shape, float32);
+    auto actual_f32 = conv_general(
+        in_f32,
+        wt_f32,
+        /*stride=*/{c.stride},
+        /*padding_lo=*/{c.pad_lo},
+        /*padding_hi=*/{c.pad_hi},
+        /*kernel_dilation=*/{c.dilation},
+        /*input_dilation=*/{1},
+        /*groups=*/c.channels,
+        /*flip=*/false,
+        stream);
+    actual_f32.eval();
+    sync_stream(stream);
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(), dw2d_f32);
+    check_close(actual_f32, expected_f32, stream, 1e-5);
+
+    for (const auto [dtype, expected_kernel, eps] :
+         std::vector<std::tuple<Dtype, int64_t, double>>{
+             {float16, dw2d_f16, 2e-3}, {bfloat16, dw2d_bf16, 2e-2}}) {
+      array in_lo = astype(in_f32, dtype, stream);
+      array wt_lo = astype(wt_f32, dtype, stream);
+      in_lo.eval();
+      wt_lo.eval();
+      sync_stream(stream);
+      auto actual_lo = conv_general(
+          in_lo,
+          wt_lo,
+          /*stride=*/{c.stride},
+          /*padding_lo=*/{c.pad_lo},
+          /*padding_hi=*/{c.pad_hi},
+          /*kernel_dilation=*/{c.dilation},
+          /*input_dilation=*/{1},
+          /*groups=*/c.channels,
+          /*flip=*/false,
+          stream);
+      actual_lo.eval();
+      sync_stream(stream);
+      CHECK_EQ(
+          omarchy::trace::counters().last_dispatched_kernel.load(),
+          expected_kernel);
+      auto ref_cpu = conv_general(
+          in_lo,
+          wt_lo,
+          /*stride=*/{c.stride},
+          /*padding_lo=*/{c.pad_lo},
+          /*padding_hi=*/{c.pad_hi},
+          /*kernel_dilation=*/{c.dilation},
+          /*input_dilation=*/{1},
+          /*groups=*/c.channels,
+          /*flip=*/false,
+          Device::cpu);
+      ref_cpu.eval();
+      auto actual_f = astype(actual_lo, float32, stream);
+      auto ref_f = astype(ref_cpu, float32, Device::cpu);
+      actual_f.eval();
+      ref_f.eval();
+      sync_stream(stream);
+      REQUIRE_EQ(actual_f.size(), ref_f.size());
+      const float* a_ptr = actual_f.data<float>();
+      const float* r_ptr = ref_f.data<float>();
+      for (size_t i = 0; i < actual_f.size(); ++i) {
+        const double margin =
+            eps * std::max(1.0, static_cast<double>(std::fabs(r_ptr[i])));
+        CHECK(std::fabs(a_ptr[i] - r_ptr[i]) <= margin);
+      }
+    }
+  }
+
+  // Non-zero offset contiguous slice and non-contiguous transposed view both
+  // dispatch ConvDw2dF32 and match the host reference.
+  {
+    Shape full_shape{3, 24, 16};
+    Shape wt_shape{16, 5, 1};
+    std::vector<float> full_in(3 * 24 * 16);
+    std::vector<float> wt_data(16 * 5);
+    for (auto& v : full_in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt_data) {
+      v = dist(rng);
+    }
+    array full_arr(full_in.begin(), full_shape, float32);
+    array wt_arr(wt_data.begin(), wt_shape, float32);
+
+    // Offset contiguous batch slice: full_arr[1:3, :, :].
+    array batch_slice = slice(full_arr, {1, 0, 0}, {3, 24, 16}, stream);
+    batch_slice.eval();
+    sync_stream(stream);
+    std::vector<float> slice_host(
+        full_in.begin() + 24 * 16, full_in.end());
+    auto expected_slice = host_conv1d_general(
+        slice_host,
+        wt_data,
+        {2, 24, 16},
+        wt_shape,
+        /*stride=*/2,
+        /*pad_lo=*/4,
+        /*pad_hi=*/0,
+        /*kernel_dilation=*/2,
+        /*input_dilation=*/1,
+        /*groups=*/16,
+        /*flip=*/false);
+    auto actual_slice = conv_general(
+        batch_slice,
+        wt_arr,
+        {2},
+        {4},
+        {0},
+        {2},
+        {1},
+        16,
+        false,
+        stream);
+    actual_slice.eval();
+    sync_stream(stream);
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(), dw2d_f32);
+    check_close(actual_slice, expected_slice, stream, 1e-5);
+
+    // Non-contiguous spatial slice (strided along batch/time).
+    array strided_view = slice(full_arr, {0, 2, 0}, {2, 20, 16}, stream);
+    auto ref_strided = conv_general(
+        strided_view,
+        wt_arr,
+        {1},
+        {4},
+        {0},
+        {1},
+        {1},
+        16,
+        false,
+        Device::cpu);
+    auto actual_strided = conv_general(
+        strided_view,
+        wt_arr,
+        {1},
+        {4},
+        {0},
+        {1},
+        {1},
+        16,
+        false,
+        stream);
+    actual_strided.eval();
+    ref_strided.eval();
+    sync_stream(stream);
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(), dw2d_f32);
+    REQUIRE_EQ(actual_strided.size(), ref_strided.size());
+    const float* a_ptr = actual_strided.data<float>();
+    const float* r_ptr = ref_strided.data<float>();
+    for (size_t i = 0; i < actual_strided.size(); ++i) {
+      CHECK(std::fabs(a_ptr[i] - r_ptr[i]) <= 1e-5);
+    }
+  }
+
+  // Unpadded unit-stride depthwise 1-D keeps the specialized ConvDw1dF32 path;
+  // flipped cases keep the transposed-conv GEMM + overlap-add route, and
+  // input-dilated cases keep falling through to ConvF32.
+  {
+    Shape in_shape{1, 16, 8};
+    Shape wt_shape{8, 4, 1};
+    std::vector<float> in_data(1 * 16 * 8, 0.25f);
+    std::vector<float> wt_data(8 * 4, 0.5f);
+    array in_arr(in_data.begin(), in_shape, float32);
+    array wt_arr(wt_data.begin(), wt_shape, float32);
+
+    auto fast_unpadded = conv_general(
+        in_arr, wt_arr, {1}, {0}, {0}, {1}, {1}, 8, false, stream);
+    fast_unpadded.eval();
+    sync_stream(stream);
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::ConvDw1dF32));
+
+    auto flipped = conv_general(
+        in_arr, wt_arr, {1}, {3}, {0}, {1}, {1}, 8, true, stream);
+    flipped.eval();
+    sync_stream(stream);
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::ConvTranspose1dOlaF32));
+    auto expected_flipped = host_conv1d_general(
+        in_data, wt_data, in_shape, wt_shape, 1, 3, 0, 1, 1, 8, true);
+    check_close(flipped, expected_flipped, stream, 1e-5);
+
+    auto input_dilated = conv_general(
+        in_arr, wt_arr, {1}, {2}, {2}, {1}, {2}, 8, false, stream);
+    input_dilated.eval();
+    sync_stream(stream);
+    CHECK_EQ(
+        omarchy::trace::counters().last_dispatched_kernel.load(),
+        static_cast<int64_t>(omarchy::ComputeKernel::ConvF32));
+    auto expected_idil = host_conv1d_general(
+        in_data, wt_data, in_shape, wt_shape, 1, 2, 2, 1, 2, 8, false);
+    check_close(input_dilated, expected_idil, stream, 1e-5);
+  }
+}
+
+// Deep-K 3-D Convolution in half precision (#2457): the split-K route
+// stores each temporal tap's partial GEMM result in the output dtype and
+// reduces the kT planes with elementwise adds, so bf16/fp16 outputs take
+// kT-1 extra roundings versus the single K = kT*k_spatial GEMM. Measured
+// on lavapipe (2026-12-15): route vs single-GEMM both land within ~1
+// output ulp of the f64 host reference (bf16 max_abs 0.0099 vs 0.0092 at
+// |out| ~ 2.7; fp16 0.0018 vs 0.0016), so the epsilons below sit ~2-5x
+// over the observed deltas while still catching a broken route.
+TEST_CASE("[conv-gaps] BF16 deep-K 3-D Convolution matches host reference") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& capabilities = omarchy::device(0).capabilities();
+  if (!capabilities.storage_buffer_16bit_access ||
+      !capabilities.shader_int16) {
+    skip("Vulkan device lacks required BF16 storage and shader features.");
+    return;
+  }
+  Stream stream = gpu_stream();
+  std::mt19937 rng(977);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (int kT : {3, 2}) {
+    Shape in_shape{1, 3, 4, 4, 1024};
+    Shape wt_shape{8, kT, 3, 3, 1024};
+    std::vector<float> in(1 * 3 * 4 * 4 * 1024);
+    std::vector<float> wt(8 * kT * 3 * 3 * 1024);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt) {
+      v = dist(rng) * 0.02f;
+    }
+    auto expected = host_conv3d_general(
+        in, wt, in_shape, wt_shape,
+        {1, 1, 1}, {1, 1, 1}, {1, 1, 1},
+        {1, 1, 1}, {1, 1, 1}, 1, false);
+    auto actual = astype(
+        conv3d(
+            astype(array(in.begin(), in_shape, float32), bfloat16, stream),
+            astype(array(wt.begin(), wt_shape, float32), bfloat16, stream),
+            std::tuple<int, int, int>(1, 1, 1),
+            std::tuple<int, int, int>(1, 1, 1),
+            std::tuple<int, int, int>(1, 1, 1),
+            1,
+            stream),
+        float32,
+        stream);
+    check_close(actual, expected, stream, 2e-2);
+  }
+}
+
+TEST_CASE("[conv-gaps] FP16 deep-K 3-D Convolution matches host reference") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& capabilities = omarchy::device(0).capabilities();
+  if (!capabilities.shader_float16) {
+    skip("Vulkan device lacks required FP16 shader features.");
+    return;
+  }
+  Stream stream = gpu_stream();
+  std::mt19937 rng(977);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+  for (int kT : {3, 2}) {
+    Shape in_shape{1, 3, 4, 4, 1024};
+    Shape wt_shape{8, kT, 3, 3, 1024};
+    std::vector<float> in(1 * 3 * 4 * 4 * 1024);
+    std::vector<float> wt(8 * kT * 3 * 3 * 1024);
+    for (auto& v : in) {
+      v = dist(rng);
+    }
+    for (auto& v : wt) {
+      v = dist(rng) * 0.02f;
+    }
+    auto expected = host_conv3d_general(
+        in, wt, in_shape, wt_shape,
+        {1, 1, 1}, {1, 1, 1}, {1, 1, 1},
+        {1, 1, 1}, {1, 1, 1}, 1, false);
+    auto actual = astype(
+        conv3d(
+            astype(array(in.begin(), in_shape, float32), float16, stream),
+            astype(array(wt.begin(), wt_shape, float32), float16, stream),
+            std::tuple<int, int, int>(1, 1, 1),
+            std::tuple<int, int, int>(1, 1, 1),
+            std::tuple<int, int, int>(1, 1, 1),
+            1,
+            stream),
+        float32,
+        stream);
+    check_close(actual, expected, stream, 5e-3);
   }
 }

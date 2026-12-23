@@ -14,7 +14,9 @@ the "const" leg is a row of 1e9 where folding lse = m + log s early
 would store 1 instead of 1/s.
 """
 import json
+import math
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -153,6 +155,42 @@ for _ in range(3):
         # normalize). Everything else in the script is identical, so the
         # difference pins the route to exactly three dispatches.
         self.assertEqual(counts["1"] - counts["0"], 6)
+
+    def test_normalize_dispatch_uses_workgroup_count(self):
+        try:
+            import mlx.core as mx  # noqa: F401
+        except ImportError:
+            self.skipTest("mlx unavailable")
+
+        n = 151936
+        expected_gx = math.ceil(n / 256)
+        script = f"""
+import mlx.core as mx
+x = mx.ones((1, {n}), dtype=mx.float32)
+mx.eval(x)
+y = mx.softmax(x, axis=-1)
+mx.eval(y)
+"""
+        env = os.environ.copy()
+        env["MLX_OMARCHY_SOFTMAX_CHUNKED"] = "1"
+        env["MLX_OMARCHY_TRACE_DISPATCH"] = "1"
+        r = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        dispatches = [
+            (int(m.group(1)), int(m.group(2)))
+            for line in r.stderr.splitlines()
+            if (m := re.search(r"DISPATCH kernel=\d+ count=(\d+) gx=(\d+)", line))
+        ]
+        # Last 3 dispatches are LogSumExpChunk, SoftmaxMsCombine, SoftmaxNormalize.
+        self.assertGreaterEqual(len(dispatches), 3, r.stderr)
+        norm_count, norm_gx = dispatches[-1]
+        self.assertEqual(norm_count, n)
+        self.assertEqual(norm_gx, expected_gx)
 
 
 if __name__ == "__main__":

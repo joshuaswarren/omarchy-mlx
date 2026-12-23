@@ -40,6 +40,8 @@ on:
       - 'scripts/ci/fused_parity_gate.py'
       - 'tests/test_fused_parity_gate.py'
       - 'receipts/*-g14c-*-parity.json'
+      - 'scripts/ci/quant_dispatch_parity.py'
+      - 'tests/test_quant_dispatch_parity.py'
       - '.github/workflows/omarchy-syntax.yml'
   pull_request:
     paths: *backend-paths
@@ -81,6 +83,15 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -p test_fused_parity_gate.py -v
           python3 scripts/ci/fused_parity_gate.py check
+      - name: Test the quantization dispatch parity gate rules
+        # Every rule fails on the one drift it exists for, against a
+        # synthetic Metal tree, so the controls need no prepared source.
+        run: python3 -m unittest discover -s tests -p test_quant_dispatch_parity.py -v
+      - name: Test the gdn-seq-pf tools against a fake mlx
+        # The two MLX_OMARCHY_GDN_SEQ_PF scripts need a Metal build that
+        # carries the flag. This runs them as subprocesses against a fake mlx
+        # that records every call, so the runner needs no MLX.
+        run: python3 -m unittest discover -s tests -p test_gdn_seq_pf_tools.py -v
       - name: Prepare patched MLX tree
         run: bash scripts/prepare-mlx.sh
       - name: Configure (CPU-only, omarchy backend, tests on)
@@ -96,23 +107,30 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
       - name: Build embedded shader headers
         run: cmake --build .work/build --target omarchy_shaders
+      - name: Check the quantization dispatch parity table against the pinned Metal source
+        # The prepared tree is what lets the gate re-derive the Metal dispatch
+        # (route order, M >= 4 / K < 1024 ladder, gemv / steel_matmul split,
+        # ops.cpp admission sets) and hold the table to it.
+        run: python3 scripts/ci/quant_dispatch_parity.py check
       - name: Syntax-check omarchy translation units
-        run: python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs 2
+        run: python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs 2 --require-tests
       - name: Syntax-check omarchy translation units (clang)
         # Same compile lines under the clang frontend: clang rejects
         # constructs gcc only warns on (varargs non-POD, brace narrowing),
         # and the package host builds with the distro default, so a
         # clang-only break would ship until someone built with clang
         # locally. ~12 s at -j2 on the runner.
-        run: python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs 2 --cxx clang++
+        run: python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs 2 --cxx clang++ --require-tests
 
   tests:
     needs: gate
     runs-on: ubuntu-24.04
     # Long part: CPU-only libmlx plus the translator/vocab test targets.
     # Last 20 merged-job runs measured 6.3-17.5 min for this half on top of
-    # shared setup; 30 covers the worst case with margin.
-    timeout-minutes: 30
+    # shared setup; 30 covers the worst case with margin. The
+    # capability-simulation matrix (16 simulated profiles, 24 cases and
+    # ~6.9k assertions each) runs here too, so 45 keeps margin after it.
+    timeout-minutes: 45
     env:
       CMAKE_BUILD_PARALLEL_LEVEL: 2
     steps:
@@ -143,33 +161,96 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
       - name: Build embedded shader headers
         run: cmake --build .work/build --target omarchy_shaders
-      - name: Build translator, vocabulary-tail, mask-layout, step-timeline, vram-activations, runtime, fused-mask, matmul, row-reduce and fused-parity unit tests
+      - name: Build translator, vocabulary-tail, mask-layout, step-timeline, vram-activations, runtime, fused-mask, matmul, row-reduce, fused-parity, quantization-dispatch-parity and capability-simulation unit tests
         run: |
           cmake --build .work/build --target omarchy_custom_kernel_translate_tests \
             omarchy_vocab_tail_tests omarchy_sdpa_decode_mask_layout_tests \
             omarchy_step_timeline_tests omarchy_step_timeline_eval_tests \
+            omarchy_honeykrisp_identity_tests \
             omarchy_vram_activations_tests omarchy_runtime_tests \
             omarchy_sdpa_decode_fused_tests omarchy_sdpa_split_tests omarchy_matmul_family_tests \
             omarchy_reduce_row_tests omarchy_fused_chain_tests omarchy_fast_ops_tests \
-            omarchy_sg8_prefill_swiglu_tests
-      - name: Run the fused-kernel parity gate (software Vulkan, 60 s budget)
+            omarchy_sg8_prefill_swiglu_tests omarchy_capability_sim_tests \
+            omarchy_sdpa_causal_ragged_tests \
+            omarchy_conv_gemm_decomp_tests omarchy_quant_dispatch_parity_tests \
+            omarchy_linalg_ops_tests
+      - name: Run the fused-kernel parity gate (software Vulkan, 150 s budget)
         # The static check validates G14C-only records. This step runs every
         # lavapipe case, with 32-lane subgroups so the Apple kernels engage.
         run: |
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
           [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
           export VK_DRIVER_FILES="${icds[0]}"
-          python3 scripts/ci/fused_parity_gate.py run --build .work/build --budget 60
+          python3 scripts/ci/fused_parity_gate.py run --build .work/build --budget 150
+      - name: Run the quantization dispatch parity gate (software Vulkan, 120 s budget)
+        # One doctest case per table row (affine Q4, affine Q8, dense BF16;
+        # both weight layouts; decode and prefill rows). Each case's
+        # MLX_OMARCHY_STEP_TIMELINE must show a dispatched ComputeKernel of
+        # the row's Metal dispatch class and none of its forbidden family.
+        run: |
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          export VK_DRIVER_FILES="${icds[0]}"
+          python3 scripts/ci/quant_dispatch_parity.py run --build .work/build --budget 120
+      - name: Run the capability-simulation unit tests (software Vulkan, every simulated profile)
+        # test_capability_simulation.cpp pins which part takes which device.h
+        # route (greedy word, qmm_*, sdpa_*, gdn_*) and asserts the gate-chosen
+        # fallback or the loud named refusal under each simulated capability
+        # profile. The target was built by no workflow and run by none, so all
+        # of those pins were unenforced here: a stale row could ship green.
+        # CMake already registers one ctest per profile with
+        # MLX_OMARCHY_ALLOW_NON_APPLE=1; this runs all of them on lavapipe.
+        run: |
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          export VK_DRIVER_FILES="${icds[0]}"
+          ctest --test-dir .work/build \
+            -R '^omarchy_capability_sim_tests/' \
+            --no-tests=error --output-on-failure --timeout 600 -j2
+      - name: Run the linalg unit tests (software Vulkan)
+        # Native Cholesky, QR, SVD, inverse, LU, eig and eigh against host
+        # references, including batched QR past the 65535-workgroup clamp
+        # and exactly rank-deficient eigh inputs. The target was built by
+        # no workflow and run by none before this step.
+        env:
+          MLX_OMARCHY_ALLOW_NON_APPLE: "1"
+        run: |
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          export VK_DRIVER_FILES="${icds[0]}"
+          ctest --test-dir .work/build -R '^omarchy_linalg_ops_tests$' --no-tests=error --output-on-failure --timeout 900
       - name: Run the translator unit tests
         run: ctest --test-dir .work/build -R omarchy_custom_kernel_translate_tests --output-on-failure
       - name: Run standalone mask-layout unit tests
         run: ctest --test-dir .work/build -R '^omarchy_sdpa_decode_mask_layout_tests$' --no-tests=error --output-on-failure
       - name: Run standalone split-K decode unit tests
         run: ctest --test-dir .work/build -R '^omarchy_sdpa_split_tests$' --no-tests=error --output-on-failure
+      - name: Run standalone causal-ragged SDPA unit tests (software Vulkan)
+        # Covers the coopmat PV out-layout contract (#2268): packed GQA
+        # decode destinations and strided multi-chunk fallbacks vs the fp64
+        # host composition, on lavapipe.
+        env:
+          MLX_OMARCHY_ALLOW_NON_APPLE: "1"
+        run: |
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          export VK_DRIVER_FILES="${icds[0]}"
+          ctest --test-dir .work/build -R '^omarchy_sdpa_causal_ragged_tests$' --no-tests=error --output-on-failure
+      - name: Run standalone ICD selection unit tests
+        run: ctest --test-dir .work/build -R '^omarchy_honeykrisp_identity_tests$' --no-tests=error --output-on-failure
       - name: Run standalone step-timeline unit tests
         run: ctest --test-dir .work/build -R '^omarchy_step_timeline_tests$' --no-tests=error --output-on-failure
       - name: Run standalone vram-activations unit tests
         run: ctest --test-dir .work/build -R '^omarchy_vram_activations_tests$' --no-tests=error --output-on-failure
+      - name: Run standalone conv-gemm-decomp unit tests (software Vulkan)
+        env:
+          MLX_OMARCHY_ALLOW_NON_APPLE: "1"
+        run: |
+          set -o pipefail
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          export VK_DRIVER_FILES="${icds[0]}"
+          ctest --test-dir .work/build -R '^omarchy_conv_gemm_decomp_tests$' --no-tests=error --output-on-failure
       - name: Build and run the mask-route option test
         run: |
           cmake --build .work/build --target omarchy_sdpa_decode_mask_flag_tests

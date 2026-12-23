@@ -80,6 +80,29 @@ int main() {
                  "80-byte activation uses DEVICE_LOCAL VRAM");
   fails += check(!should_use_device_local_activation(false, 4096),
                  "disabled opt-in never uses DEVICE_LOCAL VRAM");
+  // Residency gate (w7X, 2026-12-14, RTX 5060 Ti): weights that crowd the
+  // device-local heap turn activation VRAM into streamed weights -
+  // Inkling-2-Mini-4bit (17 GB on 16 GB) 1.29 vs 0.77 tok/s. The gate
+  // keeps kDeviceLocalActivationReserveBytes (1 GiB) of headroom: weights
+  // *under* the heap on paper still thrash once decode buffers land.
+  constexpr size_t k16GiB = 16ull << 30;
+  fails += check(!should_use_device_local_activation(
+                     true, 80, (17ull << 30), k16GiB),
+                 "17 GB weights on a 16 GiB heap route activations to host");
+  fails += check(should_use_device_local_activation(
+                     true, 80, (8ull << 30), k16GiB),
+                 "weights under the heap keep device-local activations");
+  fails += check(!should_use_device_local_activation(
+                     true, 80, k16GiB, k16GiB),
+                 "weights equal to the heap leave no activation headroom");
+  fails += check(!should_use_device_local_activation(
+                     true, 80, k16GiB - (512ull << 20), k16GiB),
+                 "weights half a GiB under the heap still crowd out activations");
+  fails += check(should_use_device_local_activation(
+                     true, 80, k16GiB - (1536ull << 20), k16GiB),
+                 "weights a GiB-plus under the heap keep device-local");
+  fails += check(should_use_device_local_activation(true, 80),
+                 "no residency signal defaults to the prior behavior");
   fails += check(!can_inline_update_device_local(0), "0 bytes cannot inline update");
   fails += check(can_inline_update_device_local(4), "4-byte scalar can inline update");
   fails += check(can_inline_update_device_local(256), "256-byte buffer can inline update");
@@ -149,6 +172,9 @@ int main() {
       select_qmm_2x8w2("Apple M2 Max (G14C C0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false),
       "Apple G14C C0 selects 2x8w2");
   fails += check(
+      select_qmm_2x8w2("Apple M3 Pro (G15S B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false),
+      "Apple G15S selects 2x8w2 (2026-12-12 w9d A/B, +3.8% decode bit-exact)");
+  fails += check(
       !select_qmm_2x8w2("Apple M2 (G14G B0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false),
       "Apple G14G does not select 2x8w2");
   fails += check(
@@ -180,7 +206,7 @@ int main() {
       "refuses 2x8w2 without subgroup arithmetic");
   fails += check(
       select_qmm_2x8w2("Intel Arc B60 (BMG)", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, rtx_caps, true),
-      "BMG takes the discrete 2x8w2 route (2026-12-07 B60 A/B)");
+      "BMG passes the discrete 2x8w2 predicate (default prefers 2x16w2, 2026-12-15 B60 A/B)");
   fails += check(
       !select_qmm_wide_2x16("Apple M2 Max (G14C C0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, true),
       "Apple G14C does not select 2x16 even when opt-in env is set");
@@ -197,7 +223,7 @@ int main() {
       const char* want;
     };
     const GeomCase cases[] = {
-        {"BMG discrete", "Intel Arc B60 (BMG)", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, rtx_caps, true, "2x8w2"},
+        {"BMG discrete", "Intel Arc B60 (BMG)", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, rtx_caps, true, "2x16w2"},
         {"BMG no VRAM", "Intel Arc B60 (BMG)", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, rtx_caps, false, "2x4"},
         {"RTX 5060 Ti", "NVIDIA GeForce RTX 5060 Ti", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, rtx_caps, true, "2x8w2"},
         {"RX 9070 wg256", "AMD Radeon RX 9070", VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, wg256, true, "2x8w2"},
@@ -207,9 +233,14 @@ int main() {
         {"Apple G13C", "Apple M1 Max (G13C C0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
         {"Apple G14C", "Apple M2 Max (G14C C0)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
         {"Apple G16S", "Apple M4 Pro (G16S B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
+        {"Apple G15S", "Apple M3 Pro (G15S B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
         {"Apple G18G", "Apple M6 (G18G B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
-        // #1323 admitted G17C (M5 Max) to the 2x8w2 decode geometry.
-        {"Apple G17C", "Apple M5 Max (G17C B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x8w2"},
+        // #1323 admitted G17C (M5 Max) to the 2x8w2 decode geometry as an
+        // unmeasured hypothesis; the 2026-12-11 per-kernel A/Bs falsified
+        // it — Inkling wins on the plain 2x4 word kernel, dense models
+        // win on the R2S8W2 multi + fused aux kernels, so G17C defaults
+        // to the "2x4am" hybrid (2x4 word + R2S8W2 multi + 2x8w2 aux).
+        {"Apple G17C", "Apple M5 Max (G17C B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, rtx_caps, false, "2x4am"},
         {"llvmpipe", "llvmpipe (LLVM 19.1.7, 256 bits)", VK_PHYSICAL_DEVICE_TYPE_CPU, rtx_caps, false, "2x16"},
         {"narrow wg", "Apple M6 (G18G B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, narrow_wg, false, "2x8w2"},
         {"wg255 apple", "Apple M6 (G18G B1)", VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, wg255, false, "2x4"},
@@ -509,6 +540,33 @@ int main() {
               VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 0),
           VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, b60, 0xF) == UINT32_MAX,
       "opted-out B60 route selects nothing");
+
+  // Reuse-cache release floor (the RTX flush-storm fix): when resident
+  // weights keep the working set above the ceiling, a malloc may not
+  // drain the cache below the floor, so temporaries keep reusing cached
+  // blocks instead of round-tripping the driver per decode.
+  fails += check(
+      cache_release_target(1ull << 30, 1ull << 30, 512ull << 20) ==
+          (512ull << 20),
+      "pressure release stops at the floor");
+  fails += check(
+      cache_release_target(100, 1ull << 30, 512ull << 20) == 100,
+      "release below the floor amount is the pressure, capped");
+  fails += check(
+      cache_release_target(1ull << 30, 400ull << 20, 512ull << 20) == 0,
+      "cache below the floor releases nothing");
+  fails += check(
+      cache_release_target(1ull << 30, 512ull << 20, 512ull << 20) == 0,
+      "cache exactly at the floor releases nothing");
+  fails += check(
+      cache_release_target(0, 1ull << 30, 512ull << 20) == 0,
+      "no pressure releases nothing");
+  fails += check(
+      cache_release_target(1ull << 30, 1ull << 30, 0) == (1ull << 30),
+      "floor 0 keeps the pre-fix unbounded release");
+  fails += check(
+      cache_release_target(3ull << 30, 1ull << 30, 0) == (1ull << 30),
+      "floor 0 with pressure above the cache still releases all of it");
 
   if (fails != 0) {
     return 1;

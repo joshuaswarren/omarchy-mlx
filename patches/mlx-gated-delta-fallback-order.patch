@@ -1,9 +1,11 @@
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 0615af6..30b140b 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2148,6 +2148,14 @@
-         o_t = where(out_mask, o_t, zero, s);
+@@ -2348,6 +2348,14 @@ std::vector<array> gated_delta_update(
+       if (state_step == T || t == state_step - 1) {
+         states.push_back(state);
        }
-       outputs.push_back(astype(o_t, out_dtype, s));
 +      // Run this token's output before the next token's update. The tape
 +      // is built breadth-first from stack(outputs) and run in reverse, so
 +      // without this edge every o_t ran after the whole state chain and
@@ -14,8 +16,8 @@
 +      }
      }
      auto out = stack(outputs, 1, s);
-     return std::vector<array>{out, state};
-@@ -2291,6 +2299,10 @@
+     if (state_step == 0) {
+@@ -2501,6 +2509,10 @@ std::vector<array> gated_delta_update_raw(
          o_t = where(out_mask, o_t, zero, s);
        }
        outputs.push_back(astype(o_t, out_dtype, s));

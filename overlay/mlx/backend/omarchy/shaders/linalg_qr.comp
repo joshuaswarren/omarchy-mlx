@@ -55,51 +55,106 @@ layout(push_constant) uniform Params {
 } params;
 
 shared float red[LINALG_WG];
+shared int sh_scale_exp;
+shared float sh_vtv;
+shared uint sh_nonfinite;
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
-  uint matrix = gl_WorkGroupID.x;
+  // aux_offset carries this dispatch's first matrix index: the host chunks
+  // the batch at the 65535-workgroup clamp (dispatch_linalg_batch), the
+  // same convention as every other linalg shader.
+  uint matrix = params.aux_offset + gl_WorkGroupID.x;
   uint m = params.matrix_m;
   uint n = params.matrix_n;
   uint k = params.matrix_k;
   uint base = matrix * m * n;
 
   // Phase 1: Householder QR in place. After step j, column j holds the
-  // reflector vector v (v0 on the diagonal, original entries below) and
-  // the trailing columns have been updated.
+  // reflector vector v (v0 on the diagonal, original entries below), scaled
+  // by an exact power of two when needed so v^T v stays inside normal float32
+  // range across [1e-37, 1e+37], and the trailing columns have been updated.
   for (uint j = 0u; j < k; ++j) {
+    if (tid == 0u) {
+      sh_nonfinite = 0u;
+    }
+    barrier();
+    float local_max = 0.0;
+    bool local_nf = false;
+    for (uint i = j + tid; i < m; i += uint(LINALG_WG)) {
+      float x = work.values[base + i * n + j];
+      if (isnan(x) || isinf(x)) {
+        local_nf = true;
+      } else {
+        local_max = max(local_max, abs(x));
+      }
+    }
+    if (local_nf) {
+      atomicOr(sh_nonfinite, 1u);
+    }
+    red[tid] = local_max;
+    barrier();
+    for (uint stride = uint(LINALG_WG / 2); stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        red[tid] = max(red[tid], red[tid + stride]);
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      int se = 0;
+      if (sh_nonfinite == 0u && red[0] > 0.0) {
+        frexp(red[0], se);
+        if (se >= -15 && se <= 16) {
+          se = 0;
+        } else {
+          se = clamp(se, -120, 120);
+        }
+      }
+      sh_scale_exp = se;
+    }
+    barrier();
+    int scale_exp = sh_scale_exp;
+    if (scale_exp != 0) {
+      for (uint i = j + tid; i < m; i += uint(LINALG_WG)) {
+        work.values[base + i * n + j] =
+            ldexp(work.values[base + i * n + j], -scale_exp);
+      }
+      memoryBarrierBuffer();
+      barrier();
+    }
+
     float part = 0.0;
     for (uint i = j + tid; i < m; i += uint(LINALG_WG)) {
       float x = work.values[base + i * n + j];
       part += x * x;
     }
     red[tid] = part;
-      memoryBarrierBuffer();
     barrier();
     for (uint stride = uint(LINALG_WG / 2); stride > 0u; stride >>= 1u) {
       if (tid < stride) {
         red[tid] += red[tid + stride];
       }
-      memoryBarrierBuffer();
       barrier();
     }
     if (tid == 0u) {
       float x0 = work.values[base + j * n + j];
       float nx = sqrt(red[0]);
       // a = -sign(x0) * ||x|| keeps v0 away from cancellation. a is the
-      // final R diagonal, so it lands directly in the R output; the work
-      // diagonal keeps v0 for the phase-2 replay.
+      // final R diagonal (restored to unscaled magnitude via ldexp), so it
+      // lands directly in the R output; the work diagonal keeps the scaled
+      // v0 for the phase-2 replay.
       float a = (x0 >= 0.0) ? -nx : nx;
       float v0 = x0 - a;
       work.values[base + j * n + j] = v0;
-      r_out.values[matrix * k * n + j * n + j] = a;
+      r_out.values[matrix * k * n + j * n + j] =
+          (scale_exp != 0) ? ldexp(a, scale_exp) : a;
       // v^T v = v0^2 + (||x||^2 - x0^2); zero means a zero column and an
       // identity reflector, so the apply step below skips it.
-      red[LINALG_WG - 1] = v0 * v0 + (red[0] - x0 * x0);
+      sh_vtv = v0 * v0 + max(red[0] - x0 * x0, 0.0);
     }
-      memoryBarrierBuffer();
+    memoryBarrierBuffer();
     barrier();
-    float vtv = red[LINALG_WG - 1];
+    float vtv = sh_vtv;
     if (vtv > 0.0) {
       for (uint c = j + 1u + tid; c < n; c += uint(LINALG_WG)) {
         float w = 0.0;

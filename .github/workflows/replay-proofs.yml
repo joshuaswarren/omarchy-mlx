@@ -1,0 +1,27 @@
+name: Vulkan replay proofs
+on:
+  pull_request:
+    paths: &sources
+      - 'mlx.lock'
+      - 'overlay/mlx/backend/omarchy/**'
+      - 'proofs/**'
+      - '.github/workflows/replay-proofs.yml'
+  push:
+    branches: [main]
+    paths: *sources
+permissions:
+  contents: read
+jobs:
+  lean:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 proofs/verify_pin.py
+      - name: Build pinned Lean proofs
+        working-directory: proofs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends elan zstd
+          elan toolchain install "$(cat lean-toolchain)"
+          lake build

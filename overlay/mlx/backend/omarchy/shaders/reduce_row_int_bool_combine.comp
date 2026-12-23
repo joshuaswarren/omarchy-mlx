@@ -1,0 +1,118 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Two-phase integer/bool/any-all row reduction, phase 2 of 2: combines
+// `params.reduce_size` 32-bit partials per row produced by
+// reduce_row_int_bool_chunk.comp into Output.
+//
+// Variants: -DUSE_I32=1 (signed int32 Sum/Min/Max, bool->int32 Sum),
+//           -DUSE_U32=1 (uint32 Sum/Min/Max, bool Any/All for all input dtypes).
+#version 460
+
+#if defined(USE_I32)
+#define ACC_TYPE int
+#define MAX_SENTINEL 2147483647
+#define MIN_SENTINEL (-2147483647 - 1)
+#else
+#define ACC_TYPE uint
+#define MAX_SENTINEL 0xffffffffu
+#define MIN_SENTINEL 0u
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Scratch {
+  uint values[];
+} scratch_data;
+layout(set = 0, binding = 1, std430) buffer Output {
+  uint values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+} params;
+
+shared ACC_TYPE sh_acc[256];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint op = params.operation;
+  uint chunks = params.reduce_size;
+
+  for (uint row = gl_WorkGroupID.x; row < params.output_size;
+       row += gl_NumWorkGroups.x) {
+    uint base = row * chunks;
+    ACC_TYPE acc;
+    if (op == 0u || op == 4u) {
+      acc = ACC_TYPE(0);
+    } else if (op == 5u) {
+      acc = ACC_TYPE(1);
+    } else if (op == 2u) {
+      acc = ACC_TYPE(MAX_SENTINEL);
+    } else {
+      acc = ACC_TYPE(MIN_SENTINEL);
+    }
+
+    for (uint i = tid; i < chunks; i += 256u) {
+      ACC_TYPE v = ACC_TYPE(scratch_data.values[base + i]);
+      if (op == 0u) {
+        acc += v;
+      } else if (op == 2u) {
+        acc = min(acc, v);
+      } else if (op == 3u) {
+        acc = max(acc, v);
+      } else if (op == 4u) {
+        acc |= v;
+      } else {
+        acc &= v;
+      }
+    }
+
+    sh_acc[tid] = acc;
+    barrier();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+      if (tid < stride) {
+        ACC_TYPE other = sh_acc[tid + stride];
+        if (op == 0u) {
+          sh_acc[tid] += other;
+        } else if (op == 2u) {
+          sh_acc[tid] = min(sh_acc[tid], other);
+        } else if (op == 3u) {
+          sh_acc[tid] = max(sh_acc[tid], other);
+        } else if (op == 4u) {
+          sh_acc[tid] |= other;
+        } else {
+          sh_acc[tid] &= other;
+        }
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      uint bits = uint(sh_acc[0]);
+      if (op >= 4u) {
+        if (bits != 0u) {
+          uint addr = params.output_offset + row;
+          uint shift = (addr & 3u) * 8u;
+          atomicOr(output_data.values[addr >> 2u], 1u << shift);
+        }
+      } else {
+        output_data.values[params.output_offset + row] = bits;
+      }
+    }
+    barrier();
+  }
+}

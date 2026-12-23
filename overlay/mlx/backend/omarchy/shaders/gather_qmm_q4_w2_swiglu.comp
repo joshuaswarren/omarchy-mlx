@@ -17,6 +17,10 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
 
 #ifndef ROWS_PER_SG
 #define ROWS_PER_SG 2u
@@ -27,16 +31,63 @@
 const uint COLS_PER_WG = uint(SUBGROUPS) * uint(ROWS_PER_SG);
 layout(local_size_x = SUBGROUPS * 32) in;
 
+#ifdef USE_FP16
+#include "omarchy_half.h"
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) float16_t(f)
+#define ROUND_INTERMEDIATE(f) omarchy_round_f16(f)
+#define MATERIALIZE(f) materialize_f32(f)
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  vec2 _p0 = unpackHalf2x16(lo); \
+  vec2 _p1 = unpackHalf2x16(hi); \
+  float x0 = _p0.x; float x1 = _p0.y; \
+  float x2 = _p1.x; float x3 = _p1.y;
+#else
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+#define STORE_VALUE(f) bf16_store(f)
+#define ROUND_INTERMEDIATE(f) bf16_round_f32(f)
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  float x0 = uintBitsToFloat(((lo) & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((lo) & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((hi) & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((hi) & 0xFFFF0000u);
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float bf16_round_f32(float value) {
+  return uintBitsToFloat(uint(bf16_store(value)) << 16u);
+}
+#endif
+// Round-trips an f32 through the storage dtype, mirroring the store the
+// eager GatherQMM performs before Swiglu reads it back.
+#ifdef USE_FP16
+// RADV elides the f32->f16->f32 OpFConvert pair (nir treats the
+// round-trip as removable), so LOAD_VALUE(STORE_VALUE(v)) leaves the
+// epilogue the unrounded f32 sum while the eager kernel feeds sigmoid
+// the stored f16 gate. The bit-twiddled round-trip cannot be elided.
+#define GATE_ROUND(v) omarchy_round_f16(v)
+#else
+#define GATE_ROUND(v) LOAD_VALUE(STORE_VALUE(v))
+#endif
+
 layout(set = 0, binding = 0, std430) readonly buffer InputX { uvec4 values[]; } input_x;
 layout(set = 0, binding = 1, std430) readonly buffer GateW { uvec2 values[]; } gate_w;
-layout(set = 0, binding = 2, std430) readonly buffer GateScales { uint16_t values[]; } gate_s;
-layout(set = 0, binding = 3, std430) readonly buffer GateBiases { uint16_t values[]; } gate_b;
+layout(set = 0, binding = 2, std430) readonly buffer GateScales { STORAGE_TYPE values[]; } gate_s;
+layout(set = 0, binding = 3, std430) readonly buffer GateBiases { STORAGE_TYPE values[]; } gate_b;
 layout(set = 0, binding = 4, std430) readonly buffer UpW { uvec2 values[]; } up_w;
-layout(set = 0, binding = 5, std430) readonly buffer UpScales { uint16_t values[]; } up_s;
-layout(set = 0, binding = 6, std430) readonly buffer UpBiases { uint16_t values[]; } up_b;
+layout(set = 0, binding = 5, std430) readonly buffer UpScales { STORAGE_TYPE values[]; } up_s;
+layout(set = 0, binding = 6, std430) readonly buffer UpBiases { STORAGE_TYPE values[]; } up_b;
 layout(set = 0, binding = 7, std430) readonly buffer LhsIndex { uint values[]; } lhs_index;
 layout(set = 0, binding = 8, std430) readonly buffer RhsIndex { uint values[]; } rhs_index;
-layout(set = 0, binding = 9, std430) writeonly buffer Output { uint16_t values[]; } output_data;
+layout(set = 0, binding = 9, std430) writeonly buffer Output { STORAGE_TYPE values[]; } output_data;
 
 layout(push_constant) uniform Params {
   uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size; uint output_size;
@@ -57,24 +108,22 @@ layout(push_constant) uniform Params {
   uint out_strides[4]; // [0]=rhs u32 off
 } params;
 
-#define LOAD_BF16(x) uintBitsToFloat(uint(x) << 16u)
-#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
-  float x0 = uintBitsToFloat(((lo) & 0xFFFFu) << 16u); \
-  float x1 = uintBitsToFloat((lo) & 0xFFFF0000u); \
-  float x2 = uintBitsToFloat(((hi) & 0xFFFFu) << 16u); \
-  float x3 = uintBitsToFloat((hi) & 0xFFFF0000u);
-
-uint16_t bf16_store(float value) {
-  uint bits = floatBitsToUint(value);
-  if (isnan(value)) {
-    return uint16_t((bits >> 16) | 0x40u);
+#ifdef USE_FP16
+// RADV folds exp(f32(f16(v))) into the f16 transcendental (v_exp_f16),
+// which is not the f32 exp the elementwise sigmoid kernel computes, so
+// sig lands ~1 f16 ULP off on ~10% of lanes. materialize_f32 feeds the
+// epilogue an opaque f32 register; same trick as elementwise.comp.
+float materialize_f32(float v) {
+  float opaque_one = 1.0;
+  if (params.matrix_n == 0u) {
+    opaque_one = 2.0;
   }
-  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+  return v * (2.0 * opaque_one) * (0.5 * opaque_one);
 }
+#else
+float materialize_f32(float v) { return v; }
+#endif
 
-float bf16_round_f32(float value) {
-  return uintBitsToFloat(uint(bf16_store(value)) << 16u);
-}
 
 #define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
 #define Q4_NIB(p, shift) \
@@ -180,10 +229,10 @@ void main() {
     float gsc[ROWS_PER_SG], gbi[ROWS_PER_SG];
     float usc[ROWS_PER_SG], ubi[ROWS_PER_SG];
     [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
-      gsc[r] = LOAD_BF16(gate_s.values[gsp[r]]);
-      gbi[r] = LOAD_BF16(gate_b.values[gbp[r]]);
-      usc[r] = LOAD_BF16(up_s.values[usp[r]]);
-      ubi[r] = LOAD_BF16(up_b.values[ubp[r]]);
+      gsc[r] = LOAD_VALUE(gate_s.values[gsp[r]]);
+      gbi[r] = LOAD_VALUE(gate_b.values[gbp[r]]);
+      usc[r] = LOAD_VALUE(up_s.values[usp[r]]);
+      ubi[r] = LOAD_VALUE(up_b.values[ubp[r]]);
       gsp[r] += 8u;
       gbp[r] += 8u;
       usp[r] += 8u;
@@ -214,13 +263,13 @@ void main() {
   }
 
   [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
-    float g = bf16_round_f32(subgroupAdd(gacc[r]));
-    float u = bf16_round_f32(subgroupAdd(uacc[r]));
+    float g = GATE_ROUND(subgroupAdd(gacc[r]));
+    float u = GATE_ROUND(subgroupAdd(uacc[r]));
     if (lane == 0u && r < col_count) {
-      // Exact 0-ULP match to SwigluBF16 (shaders/swiglu.comp).
-      float sig = bf16_round_f32(1.0 / (1.0 + exp(-g)));
-      float silu = bf16_round_f32(g * sig);
-      output_data.values[params.output_offset + batch * n + col0 + r] = bf16_store(silu * u);
+      // Exact 0-ULP match to Swiglu* (shaders/swiglu.comp).
+      float sig = ROUND_INTERMEDIATE(1.0 / (1.0 + exp(-materialize_f32(g))));
+      float silu = ROUND_INTERMEDIATE(g * sig);
+      output_data.values[params.output_offset + batch * n + col0 + r] = STORE_VALUE(silu * u);
     }
   }
 }

@@ -519,11 +519,13 @@ TEST_CASE("GdnConvUpdate reads offset-carrying inputs, not flat bindings") {
 TEST_CASE("coalesced GDN Sg32 default policy, accuracy, dispatch count, and off-switch") {
   // Chip default: G14C, G13G and G13C equal-head only; other parts and unequal-head GQA stay off.
   CHECK(omarchy::gdn_conv_coalesced_default("Apple M2 Max (G14C B1)", 16, 16));
-  CHECK_FALSE(omarchy::gdn_conv_coalesced_default("Apple M2 Max (G14C B1)", 16, 32));
+  CHECK(omarchy::gdn_conv_coalesced_default("Apple M2 Max (G14C B1)", 16, 32));
   CHECK(omarchy::gdn_conv_coalesced_default("Apple M1 (G13G B1)", 16, 16));
   CHECK_FALSE(omarchy::gdn_conv_coalesced_default("Apple M1 (G13G B1)", 16, 32));
   CHECK(omarchy::gdn_conv_coalesced_default("Apple M1 Max (G13C C0)", 16, 16));
   CHECK_FALSE(omarchy::gdn_conv_coalesced_default("Apple M1 Max (G13C C0)", 16, 32));
+  CHECK(omarchy::gdn_conv_coalesced_default("Apple M4 Pro (G16S B1)", 16, 16));
+  CHECK_FALSE(omarchy::gdn_conv_coalesced_default("Apple M4 Pro (G16S B1)", 16, 32));
   CHECK_FALSE(omarchy::gdn_conv_coalesced_default("Apple M6 (G18G B1)", 16, 16));
   CHECK_FALSE(omarchy::gdn_conv_coalesced_default("", 16, 16));
 
@@ -707,8 +709,8 @@ TEST_CASE("GDN Sg32 in_proj_a/b fold policy, bit-exactness, dispatch drop, and r
 
     auto run_chain = [&](const array& xin) -> Run {
       const uint64_t before = compute_dispatches();
-      array a = quantized_matmul(xin, qa[0], qa[1], qa[2], true, 64, 4, "affine", s);
-      array b = quantized_matmul(xin, qb[0], qb[1], qb[2], true, 64, 4, "affine", s);
+      array a = quantized_matmul(xin, qa[0], qa[1], qa[2], true, 64, 4, "affine", std::nullopt, s);
+      array b = quantized_matmul(xin, qb[0], qb[1], qb[2], true, 64, 4, "affine", std::nullopt, s);
       auto out = fast::gdn_conv_delta_update(
           base.conv_state, base.qkv, base.weight, a, b, base.a_log, base.dt_bias,
           base.delta_state, hk * D, INV * INV, INV, EPS, base.gate, base.norm_w,

@@ -1,0 +1,198 @@
+#version 450
+
+// FITQ decode prototype — the shared 16x16 tile layer, all seven code
+// types (Morrowmake/fitq FORMAT.md §6, spec CC BY 4.0). Each packed
+// tile is a 256-value ring: monolithic SyAv codes (t2/t2p5/t3) carry
+// one circular MSB-first stream; split-trellis codes (t3p5/t4/t5/t6)
+// carry a coarse circular stream then planar byte-lane fine bits.
+//   modes 0-6  — decode to rotated-basis f32 weights: one invocation
+//     per (tile, step), emitting V=4 values:
+//     w~ = fl32(fl32(fl32(q) - centre) * unit) * s_row   (§6.7 order)
+//   modes 7-13 — fused GEMV in the rotated basis: one invocation per
+//     (matrix row, tile column), decoding the tile row's 4 steps and
+//     accumulating x_rot[c] * w~ into a per-tile-column partial
+//     (out[r * n_tile_cols + j]; no atomics, deterministic; host
+//     reduces over j).
+// Window: step t reads the L bits ending before stream bit (t+1)*kS,
+// oldest bit MSB, tail-biting modulo the tile's stream length B. The
+// window spans at most two u32 words, so each step is independent —
+// no sequential dependency, same as the QTIP vec arms.
+
+layout(local_size_x = 64, local_size_y = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Idx { uint data[]; } idx;
+layout(set = 0, binding = 1) readonly buffer Scales { uint data[]; } scales;
+layout(set = 0, binding = 2) writeonly buffer Out { float data[]; } outbuf;
+layout(set = 0, binding = 3) readonly buffer Act { float data[]; } xbuf;
+
+layout(push_constant) uniform Params {
+  uint n_rows;      // matrix rows N (multiple of 16)
+  uint n_cols;      // matrix cols K (multiple of 16)
+  uint mode;        // 0-6 decode, 7-13 fused (code type = mode % 7)
+  float unit;       // per-record unit (§6.7), exact fp32
+} p;
+
+// code-type table: idx, L, kS_mono (0 for split), kS_c, f_bits, is_q2,
+// sc, delta, centre256, W (words/tile)
+const uint L_T[7]      = uint[](32u, 32u, 32u, 24u, 32u, 32u, 32u);
+const uint KS_T[7]     = uint[]( 8u, 10u, 12u,  0u,  0u,  0u,  0u);
+const uint KSC_T[7]    = uint[]( 0u,  0u,  0u,  6u,  8u,  8u,  8u);
+const uint FBITS_T[7]  = uint[]( 0u,  0u,  0u,  2u,  2u,  3u,  4u);
+const uint ISQ2_T[7]   = uint[]( 0u,  0u,  0u,  1u,  0u,  0u,  0u);
+const uint SC_T[7]     = uint[]( 0u,  0u,  0u,  1u,  1u,  4u,  4u);
+const uint DELTA_T[7]  = uint[]( 0u,  0u,  0u,  4u,  4u,  7u,  3u);
+const uint CENTRE_T[7] = uint[](32347u, 32347u, 32347u, 5376u, 7296u, 29312u, 28800u);
+const uint W_T[7]      = uint[](16u, 20u, 24u, 28u, 32u, 40u, 48u);
+const uint WC_T[7]     = uint[](0u, 0u, 0u, 12u, 16u, 16u, 16u);
+
+const uint SYAV_K[4]   = uint[](0x229C08B7u, 0x1721C301u, 0x1CBE79B1u, 0xEF93FDEDu);
+const uint FITQ_K0[4]  = uint[](0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u);
+const uint FITQ_K1[4]  = uint[](0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u);
+
+// The L-bit state window ending before stream bit e of a circular
+// stream held in `w_words` tile-local words starting at tile_base.
+// Stream bit x = bit 31-(x%32) of word x/32 (MSB-first), window's
+// oldest bit lands MSB. In c = word(w_prev)<<32 | word(w_a), stream
+// order is contiguous descending c-bits, so the L-bit field ending at
+// stream bit e-1 is c >> (31-((e-1)&31)). L <= 32 keeps the field
+// inside the two modular word reads; tile rings are word-aligned so
+// tail-biting is just w_a-1 mod w_words.
+uint ring_window(uint tile_base, uint w_words, uint e, uint L) {
+  const uint end_bit = e - 1u;                          // in [0, B)
+  const uint w_a = end_bit >> 5u;
+  const uint w_p = (w_a + w_words - 1u) % w_words;      // tile-local wrap
+  const uint lo = idx.data[tile_base + w_a];
+  const uint hi = idx.data[tile_base + w_p];
+  const uint sh = 31u - (end_bit & 31u);                // [0, 31]
+  // L can be 32 — 1u<<32 is undefined, so build the mask the safe way.
+  const uint mask = (L >= 32u) ? 0xFFFFFFFFu : ((1u << L) - 1u);
+  const uint hi_part = (sh == 0u) ? 0u : (hi << (32u - sh));
+  return ((hi_part | (lo >> sh)) & mask);
+}
+
+uint word_syav(uint x, uint t) {
+  const uint r1 = x * SYAV_K[t & 3u];
+  return (r1 & 0x87878787u) * 0x11u + r1;
+}
+
+uint fine_word(uint wf_base, uint t, uint f_bits) {
+  if (f_bits == 2u) {
+    return (idx.data[wf_base + (t >> 2u)] >> (2u * (t & 3u))) & 0x03030303u;
+  }
+  if (f_bits == 3u) {
+    const uint g = t >> 3u, s = t & 7u;
+    const uint u0 = idx.data[wf_base + 3u * g];
+    const uint u1 = idx.data[wf_base + 3u * g + 1u];
+    const uint u2 = idx.data[wf_base + 3u * g + 2u];
+    switch (s) {
+      case 0u: return u0 & 0x07070707u;
+      case 1u: return (u0 >> 3u) & 0x07070707u;
+      case 2u: return u1 & 0x07070707u;
+      case 3u: return (u1 >> 3u) & 0x07070707u;
+      case 4u: return u2 & 0x07070707u;
+      case 5u: return (u2 >> 3u) & 0x07070707u;
+      case 6u: return ((u0 >> 6u) & 0x03030303u) | ((u1 >> 4u) & 0x04040404u);
+      default: return ((u1 >> 7u) & 0x01010101u) | ((u2 >> 5u) & 0x06060606u);
+    }
+  }
+  const uint u = idx.data[wf_base + (t >> 1u)];
+  return ((t & 1u) == 0u) ? (u & 0x0F0F0F0Fu) : ((u >> 4u) & 0x0F0F0F0Fu);
+}
+
+// Value word r_t for step t of tile tile_base under code type ct.
+// The family split is on ct (0-2 monolithic SyAv, 3-6 split-trellis) —
+// do not branch on KS_T[ct] != 0: the B60 driver miscompiles the
+// const-array read inside the predicate (verified: ct=5 took the SyAv
+// arm with kS=10), so the dispatch must not depend on table contents.
+uint step_word(uint ct, uint tile_base, uint t) {
+  if (ct < 3u) {
+    const uint x = ring_window(tile_base, W_T[ct], (t + 1u) * KS_T[ct], L_T[ct]);
+    return word_syav(x, t);
+  }
+  const uint wc = WC_T[ct];
+  const uint x = ring_window(tile_base, wc, (t + 1u) * KSC_T[ct], L_T[ct]);
+  const uint A = x * FITQ_K0[t & 3u];
+  uint c = (A & 0x0F0F0F0Fu) + ((A >> 4u) & 0x0F0F0F0Fu);
+  if (ct != 3u) {  // Q3 adds the second K1 multiply; Q2 (t3p5) skips it
+    const uint Bq = x * FITQ_K1[t & 3u];
+    c += Bq & 0x0F0F0F0Fu;
+  }
+  const uint fv = fine_word(tile_base + wc, t, FBITS_T[ct]);
+  return SC_T[ct] * c + DELTA_T[ct] * fv;
+}
+
+// debug dumps: modes 21-27 = coarse window x per step; 28-34 = fine word.
+uint debug_word(uint ct, uint tile_base, uint t, uint which) {
+  const uint wc = WC_T[ct];
+  if (which == 1u) {
+    return ring_window(tile_base, wc, (t + 1u) * KSC_T[ct], L_T[ct]);
+  }
+  return fine_word(tile_base + wc, t, FBITS_T[ct]);
+}
+
+float s_row_at(uint r) {
+  const uint spair = scales.data[r >> 1u];
+  return unpackHalf2x16(spair)[r & 1u];
+}
+
+void main() {
+  const uint ct = p.mode % 7u;
+  const uint w_tile = W_T[ct];
+  const uint n_tile_cols = p.n_cols / 16u;
+  const float centre = float(CENTRE_T[ct]) / 256.0;
+
+  if (p.mode < 7u || p.mode >= 14u) {
+    // decode: .x = step within tile (0..63), .y = tile index (row-major
+    // tile order i*(K/16)+j, tile_i = tile / n_tile_cols).
+    const uint step = gl_GlobalInvocationID.x;
+    if (step >= 64u) return;
+    const uint tile = gl_GlobalInvocationID.y;
+    const uint ntiles = (p.n_rows / 16u) * n_tile_cols;
+    if (tile >= ntiles) return;
+    const uint tile_i = tile / n_tile_cols;
+    const uint tile_j = tile % n_tile_cols;
+    const uint tile_base = tile * w_tile;
+    if (p.mode >= 21u) {
+      outbuf.data[tile * 64u + step] =
+          uintBitsToFloat(debug_word(ct, tile_base, step, p.mode / 7u - 2u));
+      return;
+    }
+    const uint r = step_word(ct, tile_base, step);
+    if (p.mode >= 14u) {
+      // debug: raw value words, one per step
+      outbuf.data[tile * 64u + step] = uintBitsToFloat(r);
+      return;
+    }
+    for (uint v = 0u; v < 4u; ++v) {
+      const uint q = (r >> (8u * v)) & 255u;
+      const uint pval = 4u * step + v;
+      const uint gr = tile_i * 16u + pval / 16u;
+      const uint gc = tile_j * 16u + pval % 16u;
+      const float w = ((float(q) - centre) * p.unit) * s_row_at(gr);
+      outbuf.data[gr * p.n_cols + gc] = w;
+    }
+    return;
+  }
+
+  // fused: .x = tile column j, .y = matrix row r; 4 steps of the tile row.
+  const uint j = gl_GlobalInvocationID.x;
+  if (j >= n_tile_cols) return;
+  const uint r = gl_GlobalInvocationID.y;
+  if (r >= p.n_rows) return;
+  const uint tile = (r / 16u) * n_tile_cols + j;
+  const uint tile_base = tile * w_tile;
+  const uint rr = r & 15u;
+  const float s = s_row_at(r);
+  float acc = 0.0;
+  for (uint s4 = 0u; s4 < 4u; ++s4) {
+    const uint t = rr * 4u + s4;
+    const uint rw = step_word(ct, tile_base, t);
+    for (uint v = 0u; v < 4u; ++v) {
+      const uint q = (rw >> (8u * v)) & 255u;
+      const uint gc = j * 16u + 4u * s4 + v;
+      const float w = ((float(q) - centre) * p.unit) * s;
+      acc += xbuf.data[gc] * w;
+    }
+  }
+  outbuf.data[r * n_tile_cols + j] = acc;
+}

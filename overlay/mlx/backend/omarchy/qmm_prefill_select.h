@@ -91,6 +91,11 @@ inline uint32_t apple_gpu_cores(const std::string& device_name) {
     // clears the floor sooner, same conservative direction.
     return 40u;
   }
+  if (device_name.find("G16C") != std::string::npos) {
+    // Apple M4 Max (t6041): 40-core top bin; the 32-core part clears the
+    // floor sooner, same conservative direction.
+    return 40u;
+  }
   if (device_name.find("G17C") != std::string::npos) {
     // M5 Max: initial value matching G14C (same Max class) pending calibration on M5
     return 38u;
@@ -198,8 +203,21 @@ inline bool qmm_coopmat_rows128_requested(const CapabilityReport& caps) {
       device_name.find("G14C") != std::string::npos) {
     return true;
   }
+  // Measured exception: G17S (Apple M5 Pro, t6050) stays on the 32-row
+  // Xbf16 FullN pick -- the capability-admitted 128-row SG8 K64 tile
+  // loses 5.2% prefill on Qwen3-4B-4bit pf512 (587.3 vs 558.1 tok/s,
+  // 4-pair ABBA, identical greedy ids) and 5.8% on Qwen3.8-2B pf512
+  // (receipts/2026-12-11-w80-g17s-qmm-prefill-rows.md).
+  if (device_name.find("G17S") != std::string::npos) {
+    return false;
+  }
   // Capability default for unlisted parts: the 128-row SG8 build needs a
   // 256-lane workgroup and its K=64 staged tile in shared memory.
+  // G17P (A18 Pro) reaches the 128-row pick through this ladder and it is
+  // the measured best on the part: rows64 +0.1%, rows32 -11.3%,
+  // rows64-sg4 -1.8%, staged-x -12%, N1 raster -7.6% pf2048, cheap-deq
+  // -7%, occupancy step-down +1.5%/-1.4% (all digest-identical;
+  // receipts/2026-12-12-g17p-prefill-profile.md).
   return qmm_coopmat_tile_family_capable(caps) &&
       caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
@@ -226,6 +244,11 @@ inline bool qmm_coopmat_rows64_requested(const CapabilityReport& caps) {
       (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
       device_name.find("G14C") != std::string::npos) {
     return true;
+  }
+  // Measured exception: G17S stays on the 32-row pick (see the
+  // rows128 clause above for the measurement).
+  if (device_name.find("G17S") != std::string::npos) {
+    return false;
   }
   // Capability default for unlisted parts: the 64-row variants are
   // 128-lane workgroups; the K=64 staged tile is the largest they ask
@@ -258,6 +281,11 @@ inline bool qmm_coopmat_sg4_requested(const CapabilityReport& caps) {
   // the family (the probe below would otherwise reroute its measured
   // pick to the SG4 build).
   if (device_name.find("G16S") != std::string::npos) {
+    return false;
+  }
+  // Measured exception: G17S takes the non-SG4 32-row pick with the
+  // 128/64-row exclusions above (same measured arm).
+  if (device_name.find("G17S") != std::string::npos) {
     return false;
   }
   // Capability default: SG4 variants are 128-lane workgroups.
@@ -611,8 +639,21 @@ inline uint32_t qmm_cmat16_tilen_default(const std::string& device_name) {
 // every probed m from 127 up (2.2-2.9x kernel time, RX 9070 receipt
 // 2026-12-10-w9d-cmat16-min-m-radv-gfx1201.md); below ~64 the vec and
 // rows8 routes own the call anyway, so its floor drops to 64.
+// NVIDIA RTX 5060 Ti (driver 620.73.04, f16 16x16x16 subgroup shape):
+// the M128K32 arm beats QmmPrefillFmaBF16 at every probed m from 80 to
+// 4096 (1.2-1.9x e2e prefill tok/s, ids identical per leg) and loses at
+// m=64 (0.95x), so its floor is the measured 80, not the RDNA4 64;
+// below 80 the plain FMA rows keep the call (rows8 caps at 32 on this
+// part, rows4 default off). Receipt
+// 2026-12-11-rtx-5060ti-cmat16-min-m.md.
 inline uint32_t qmm_cmat16_min_m_default(const std::string& device_name) {
-  return device_name.find("GFX120") != std::string::npos ? 64u : 1024u;
+  if (device_name.find("GFX120") != std::string::npos) {
+    return 64u;
+  }
+  if (device_name.find("RTX 5060 Ti") != std::string::npos) {
+    return 80u;
+  }
+  return 1024u;
 }
 
 // Per-device m floor override for the fp16-x CMAT16 arm:
@@ -722,6 +763,109 @@ inline bool sg8_swiglu_enabled(const std::string& device_name, int rows, int n, 
   return !m2_max ||
          ((rows >= 1023 && rows <= 4096 && rows != 4095) && n == 9728 &&
           k == 2560);
+}
+
+// Large-tile pick for the Intel bf16 q4 qmm prefill route (shaders/qmm_intel_bf16_big.comp). All three builds
+// (QmmPrefillIntelBF16M32, T128, T256) are bit-identical per output element, so the pick is pure speed. Measured on
+// the Arc Pro B60 (BMG G21), us for the 32x32 / 128x128 / 256x128 build: 512 x 12288 x 4096 4901 / 1666 / 1547,
+// 1024 x 12288 x 4096 9748 / 3206 / 3027, 256 x 12288 x 4096 2480 / 904 / 835, 192 x 12288 x 4096 1884 / 925 / 831,
+// 512 x 4096 x 12288 5423 / 1969 / 1991, 128 x 12288 x 4096 1290 / 539 / 840, 96 x 12288 x 4096 994 / 542 / 853,
+// 64 x 12288 x 4096 718 / 553 / 857, 64 x 4096 x 4096 258 / 261 / 345. So: 192 rows and up take the 256-row tile
+// (the 128-row tile is within 1% when the grid is thin), 64 to 191 rows the 128-row tile, below that the 32x32 build
+// (a 64-row call wastes half of a 128-row tile once N is small). Calls under 256 columns stay on the 32x32 build
+// too: 512 x 32 x 4096 takes 180 / 174 / 206 us and 512 x 128 x 4096 185 / 185 / 222 us (latency-bound), while
+// 512 x 1024 x 4096 takes 397 / 255 / 231 us. The shared-memory and lane counts are each
+// shader's static footprint (the drain reuses the activation tile).
+enum class IntelQmmTile { M32, T128, T256, S16 };
+
+constexpr uint32_t kIntelQmmT128Shared = 16384u + 128u * 32u * 4u; // weight tile + activation tile
+constexpr uint32_t kIntelQmmT256Shared = 16384u + 256u * 32u * 4u; // the B60 advertises exactly 49152
+
+inline IntelQmmTile intel_qmm_tile(
+    uint32_t m,
+    uint32_t n,
+    uint32_t max_invocations,
+    uint32_t max_shared_bytes) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_INTEL_BIG");
+  if (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") == 0) {
+    return IntelQmmTile::M32;
+  }
+  if (n < 256u) {
+    return IntelQmmTile::M32;
+  }
+  if (m >= 192u && max_invocations >= 1024u && max_shared_bytes >= kIntelQmmT256Shared) {
+    return IntelQmmTile::T256;
+  }
+  if (m >= 64u && max_invocations >= 512u && max_shared_bytes >= kIntelQmmT128Shared) {
+    return IntelQmmTile::T128;
+  }
+  return IntelQmmTile::M32;
+}
+
+// Tile pick for the Xe16 dense bf16 matmul (shaders/matmul_coopmat_xe16_big.comp). The 128x128 and 256x128 builds
+// keep the 32x32 build's ordered 8x16x16 matmad chain over K per output element, so the output bits are identical
+// (verified over every element by tests/omarchy/matmul_tile_bench, including M, N and K tails, both rhs
+// orientations, alpha and the persistent-loop path). Arc Pro B60 (BMG G21), us for the 32x32 / 128x128 / 256x128
+// build, batch 16: 1024 x 2048 x 256 (rhs column-major) 4254 / 1221 / 975, 1024 x 256 x 2048 (rhs row-major)
+// 4702 / 1111 / 839. The staged operands use 16-byte loads, so the lhs must be row-major, K a multiple of 16, N a
+// multiple of 8, and every element offset, row gap and batch stride a multiple of 8 (the caller passes that as
+// `aligned`). The row thresholds and device limits mirror intel_qmm_tile().
+enum class Xe16DenseTile { M32, T128, T256 };
+
+inline Xe16DenseTile xe16_dense_tile(
+    uint32_t m,
+    uint32_t n,
+    uint32_t k,
+    uint32_t flags,
+    bool aligned,
+    uint32_t max_invocations,
+    uint32_t max_shared_bytes) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_NO_MATMUL_XE16_BIG");
+  if (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
+    return Xe16DenseTile::M32;
+  }
+  if (!aligned || (flags & 4u) != 0u || k == 0u || k % 16u != 0u || n % 8u != 0u || n < 64u) {
+    return Xe16DenseTile::M32;
+  }
+  if (m >= 192u && max_invocations >= 1024u && max_shared_bytes >= 49152u) {
+    return Xe16DenseTile::T256;
+  }
+  if (m >= 64u && max_invocations >= 512u && max_shared_bytes >= 32768u) {
+    return Xe16DenseTile::T128;
+  }
+  return Xe16DenseTile::M32;
+}
+
+// Ragged-row pick for the same Intel bf16 q4 route: calls whose matrix_m is not a multiple of 16 (the 1..15-row
+// tail chunk of a prompt) used to take QmmPrefillCoopmat16XeBF16, a 16x32 tile with scalar-load staging. The large-tile
+// shader stages activations with 16-byte loads, clamps rows past matrix_m and masks their stores, so it serves any
+// row count; every build is bit-identical to that kernel per output element (qmm_tile_bench over M = 7, 15, 31, 47,
+// 100, 1023). The extra S16 build is the same shader at SG_M=1, SG_N=4, BPS=2, NB=1: a 16x64 tile, 128 lanes.
+// Arc Pro B60 (BMG G21), us for the Xe kernel / S16 (K = 4096 unless noted): 15 x 4096 261 / 120, 15 x 12288 411 / 288,
+// 15 x 8192 342 / 177, 15 x 32 241 / 101, 15 x 4096 (K 12288) 844 / 360, 47 x 4096 389 / 279, 100 x 4096 970 / 530
+// (128x128 265), 1023 x 4096 6766 / 4258 (256x128 1094). So the tile height follows intel_qmm_tile() (T256 from 192
+// rows, T128 from 64 rows, both for N >= 256) and everything smaller takes S16. Returns M32 when the route is
+// disabled (MLX_OMARCHY_QMM_INTEL_RAGGED=0) or the device cannot run S16; the caller then keeps the Xe route.
+constexpr uint32_t kIntelQmmS16Shared = 64u * 64u * 2u + 16u * 32u * 4u;
+constexpr uint32_t kIntelQmmS16Lanes = 128u;
+
+inline IntelQmmTile intel_qmm_ragged_tile(
+    uint32_t m,
+    uint32_t n,
+    uint32_t max_invocations,
+    uint32_t max_shared_bytes) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_INTEL_RAGGED");
+  if (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") == 0) {
+    return IntelQmmTile::M32;
+  }
+  const IntelQmmTile big = intel_qmm_tile(m, n, max_invocations, max_shared_bytes);
+  if (big != IntelQmmTile::M32) {
+    return big;
+  }
+  if (max_invocations >= kIntelQmmS16Lanes && max_shared_bytes >= kIntelQmmS16Shared) {
+    return IntelQmmTile::S16;
+  }
+  return IntelQmmTile::M32;
 }
 
 } // namespace mlx::core::omarchy

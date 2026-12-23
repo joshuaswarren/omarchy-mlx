@@ -1,0 +1,64 @@
+{
+  "schema_version": "A4",
+  "hf_repo": "SiddhJagani/Qwen3.8-2B-mlx-4Bit",
+  "snapshot": "0867d98bfb174b042d88461c0e7c97b86b34b381",
+  "snapshot_dir": "/home/joshuawarren/.cache/huggingface/hub/models--SiddhJagani--Qwen3.8-2B-mlx-4Bit/snapshots/0867d98bfb174b042d88461c0e7c97b86b34b381",
+  "ctx": 512,
+  "max_tokens": 128,
+  "prompt": "The history of France begins in antiquity. ",
+  "prompt_ids_count": 512,
+  "prompt_ids_sha256": "6286b3afdbeb3d389a11e1817d9536387f140c4c5bee6c2f57d8d1a73c98fd32",
+  "greedy": true,
+  "rounds": [
+    {
+      "round": 1,
+      "decode_tps": 89.52537858271293,
+      "n_tokens": 128,
+      "t_first": 279691.653383039,
+      "t_last": 279693.071975197
+    },
+    {
+      "round": 2,
+      "decode_tps": 92.5260319316529,
+      "n_tokens": 128,
+      "t_first": 279693.232760264,
+      "t_last": 279694.605346955
+    },
+    {
+      "round": 3,
+      "decode_tps": 92.77312262330969,
+      "n_tokens": 128,
+      "t_first": 279694.76557056,
+      "t_last": 279696.134501522
+    },
+    {
+      "round": 4,
+      "decode_tps": 92.74775466508184,
+      "n_tokens": 128,
+      "t_first": 279696.29618722,
+      "t_last": 279697.665492606
+    },
+    {
+      "round": 5,
+      "decode_tps": 81.51200392479764,
+      "n_tokens": 128,
+      "t_first": 279697.827409181,
+      "t_last": 279699.385461908
+    }
+  ],
+  "median_decode_tps": 92.5260319316529,
+  "rate_formula": "127/(t_last - t_first)",
+  "argv": [
+    "decode_harness.py",
+    "run",
+    "--ctx",
+    "512",
+    "--max-tokens",
+    "128",
+    "--rounds",
+    "5",
+    "--out",
+    "/tmp/bw-40000.json"
+  ],
+  "started": "2026-12-11T00:44:22Z"
+}

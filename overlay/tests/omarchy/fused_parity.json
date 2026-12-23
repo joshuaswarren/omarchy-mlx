@@ -15,9 +15,31 @@
         "FastTrioSwigluF16"
       ]
     },
+    "chain-narrow-tail": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "f32 chain narrowed by a sole-consumer bf16 tail folds bit-exact",
+      "kernels": [
+        "FusedChainF32ToBF16",
+        "FusedChainF32ToBF16L128"
+      ]
+    },
+    "chain-dead-widen-leaf": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "widening AsType leaf folds as dead cast (bit-exact)",
+      "kernels": [
+        "FusedChainF32"
+      ]
+    },
     "chain-special-values": {
       "binary": "omarchy_fused_chain_tests",
       "case": "special values carry through the chain bit-exactly",
+      "kernels": [
+        "FusedChainF32"
+      ]
+    },
+    "softcap-chain": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager f32 softcap chain folds Divide-Tanh-Multiply to one dispatch",
       "kernels": [
         "FusedChainF32"
       ]
@@ -50,6 +72,62 @@
         "QmmVecQ4MultiSubgroupBF16R2S16"
       ]
     },
+    "gemv-f16-multi-r2s4w2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 f16 decode gemv group r2s4w2 sibling is bit-exact",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupF16R2S4W2"
+      ]
+    },
+    "gemv-f16-multi-r2s8w2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 f16 decode gemv group r2s8w2 sibling is bit-exact",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupF16R2S8W2"
+      ]
+    },
+    "gemv-f16-gather-swiglu": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "f16 gather_qmm swiglu fold is bit-exact",
+      "kernels": [
+        "GatherQmmQ4W2R2S8SwigluF16"
+      ]
+    },
+    "gemv-3w-r2s19-sibling": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv group r2s19 fast3w sibling is bit-exact",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w"
+      ]
+    },
+    "gemv-3w-r1s8-sibling": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv group r1s8 fast3w sibling is bit-exact",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R1S8W2Fast3w"
+      ]
+    },
+    "gemv-3w-r2s4-sibling": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv group r2s4 fast3w sibling is bit-exact",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w"
+      ]
+    },
+    "resnorm-r2s19-vec-sibling": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exact at width 2048",
+      "kernels": [
+        "QmmVecQ4ResNormBF16R2S19W2Vec"
+      ]
+    },
+    "moe-router-f16-neg-partition": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager f16 moe router neg-partition fold is bit-exact",
+      "kernels": [
+        "MoeRegTopkRenormF16"
+      ]
+    },
     "moe-router-topk": {
       "binary": "omarchy_sdpa_split_tests",
       "case": "InklingMoeRouterTopK handles top_k > E without OOB access",
@@ -62,6 +140,20 @@
       "case": "InklingMoeRouterFusedBatch4 matches split Scores+TopK bitwise for N=2..4",
       "kernels": [
         "InklingMoeRouterFusedBatch4Vec4Sg32F32"
+      ]
+    },
+    "q4-gather-moe-epi": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "q4 gather_qmm moe epilogue fold is bit-exact",
+      "kernels": [
+        "GatherQmmQ4W2R2S4MoeEpiBF16"
+      ]
+    },
+    "qwen4-router-fused-topk": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "qwen4 fused bf16 router topk fold is bit-exact",
+      "kernels": [
+        "Qwen4RouterFusedTopkRenormBF16"
       ]
     },
     "moe-combine-conv-res": {
@@ -80,11 +172,34 @@
         "DepthAttentionNormVec4ApplyFoldSg32BF16"
       ]
     },
+    "oproj-conv-norm-fold": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager o_proj GEMV folds the post-attention conv-norm split",
+      "kernels": [
+        "QmmVecQ4WordSubgroupBF16R2S4W2FastB1ConvResEpi",
+        "DepthAttentionVec4ApplyFoldRecomputeSg32F32",
+        "DepthAttentionNormVec4ApplyFoldRecomputeSg32BF16"
+      ]
+    },
+    "experts-conv-res-fold": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager expert output GEMM folds the post-mlp combine conv-res split",
+      "kernels": [
+        "GatherQmmNvfp4L8S8R2ConvResEpiBF16"
+      ]
+    },
     "sdpa-online-rope-outgate": {
       "binary": "omarchy_fused_chain_tests",
       "case": "sdpa online-rope outgate with inkling_gated_mul tail: bit-exact and route",
       "kernels": [
         "SdpaDecodeOnlineRopeOutgateSg32BF16Hd128"
+      ]
+    },
+    "gemv-f16-word-r2s4w2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 f16 decode gemv word r2s4w2 sibling is bit-exact",
+      "kernels": [
+        "QmmVecQ4WordSubgroupF16R2S4W2"
       ]
     },
     "gemv-rope-epi-token4": {
@@ -100,6 +215,16 @@
       "kernels": [
         "FastAddRmsNormBF16Sg",
         "FastAddRmsNormF16Sg"
+      ]
+    },
+    "argreduce-int-combine": {
+      "binary": "omarchy_vocab_tail_tests",
+      "case": "Chunked integer argreduce handles i32 u32 i64 u64 ties and sentinels",
+      "kernels": [
+        "ArgReduceCombineI32",
+        "ArgReduceCombineU32",
+        "ArgReduceCombineI64",
+        "ArgReduceCombineU64"
       ]
     },
     "sg8-prefill-q4-swiglu": {
@@ -119,6 +244,119 @@
         "overlay/tests/omarchy/test_sg8_prefill_swiglu.cpp"
       ],
       "receipt": "receipts/2026-12-08-g14c-sg8-prefill-parity.json"
+    },
+    "reduce-col-combine": {
+      "binary": "omarchy_fast_ops_tests",
+      "case": "Coalesced column reduction handles float sum min max single and multi chunk",
+      "kernels": [
+        "ReduceColCombineF32",
+        "ReduceColCombineF16",
+        "ReduceColCombineBF16"
+      ]
+    },
+    "reduce-row-int-bool-combine": {
+      "binary": "omarchy_fast_ops_tests",
+      "case": "Parallel suffix reduction handles bool, int32, uint32, and float any/all",
+      "kernels": [
+        "ReduceRowCombineI32",
+        "ReduceRowCombineU32"
+      ]
+    },
+    "sdpa-online-q4-mask-sinks": {
+      "binary": "omarchy_sdpa_split_tests",
+      "case": "sdpa decode online q4 mask sinks matches float64 reference",
+      "kernels": [
+        "SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128"
+      ]
+    },
+    "resnorm-d4096-w2-pipe-p2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is bit-exact",
+      "kernels_admission": {
+        "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2": "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096"
+      },
+      "kernels": [
+        "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096"
+      ]
+    },
+    "kvarn-k4v2-decode-sg": {
+      "binary": "omarchy_sdpa_decode_fused_tests",
+      "case": "fused kvarn k4v2 decode sdpa matches the composed fallback per workgroup variant",
+      "runner": "g14c-fp32-coopmat",
+      "receipt": "receipts/2026-12-14-g14c-kvarn-k4v2-sdpa-parity.json",
+      "sources": [
+        "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp",
+        "overlay/mlx/backend/omarchy/device.h",
+        "overlay/tests/omarchy/test_sdpa_decode_fused.cpp"
+      ],
+      "kernels": [
+        "SdpaDecodeKvarnK4V2Sg8BF16Hd128",
+        "SdpaDecodeKvarnK4V2Sg16BF16Hd128",
+        "SdpaDecodeKvarnK4V2Sg32BF16Hd128"
+      ]
+    },
+    "resnorm-d2560-w2pipe-p2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv residual+norm fold d2560 r2s10 pipelined p2 variant is bit-exact",
+      "kernels_admission": {
+        "QmmVecQ4ResNormBF16R2S10W2VecFastP2": "QmmVecQ4ResNormBF16R2S10W2VecFast"
+      },
+      "kernels": []
+    },
+    "resnorm-r2s8-w2pipe-p2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv residual+norm fold r2s8 pipelined p2 variant is bit-exact",
+      "kernels_admission": {
+        "QmmVecQ4ResNormBF16R2S8W2VecFastP2": "QmmVecQ4ResNormBF16R2S8W2VecFast"
+      },
+      "kernels": []
+    },
+    "swiglu-r2s19-w2pipe-p2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv swiglu r2s19 pipelined p2 variant is bit-exact",
+      "kernels_admission": {
+        "QmmVecQ4SwigluBF16R2S19W2FastP2": "QmmVecQ4SwigluBF16R2S19W2Fast"
+      },
+      "kernels": []
+    },
+    "swiglu-r2s32-w2pipe-p2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv swiglu r2s32 pipelined p2 variant is bit-exact",
+      "kernels_admission": {
+        "QmmVecQ4SwigluBF16R2S32W2FastP2": "QmmVecQ4SwigluBF16R2S32W2Fast"
+      },
+      "kernels": []
+    },
+    "word-r2s8w2-p2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv word r2s8w2 pipelined p2 variant is bit-exact",
+      "kernels_admission": {
+        "QmmVecQ4WordSubgroupBF16R2S8W2FastP2": "QmmVecQ4WordSubgroupBF16R2S8W2"
+      },
+      "kernels": []
+    },
+    "gemv-f16-multi-r2s16w2-up-fast": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 f16 decode gemv group r2s16w2 upfront fast is bit-exact",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast",
+        "QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast3M"
+      ]
+    },
+    "gemv-f16-swiglu-r2s16w2-fast": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 f16 decode swiglu r2s16w2 fast is bit-exact",
+      "kernels": [
+        "QmmVecQ4SwigluF16R2S16W2Fast"
+      ]
+    },
+    "gemv-f16-word-r2s32w2": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 f16 decode gemv word r2s32w2 is bit-exact",
+      "kernels_admission": {
+        "QmmVecQ4WordSubgroupF16R2S32W2": "QmmVecQ4WordSubgroupF16R2S4W2"
+      },
+      "kernels": []
     }
   },
   "tolerances": {
@@ -126,9 +364,24 @@
       "bound": "top-k expert ids and their order exact; renormalized weights within 1e-5 of the host reference",
       "reason": "the kernel renormalizes the selected weights with a subgroup sum, so its f32 summation order differs from the host's sequential sum; expert selection is exact",
       "token_parity_receipt": "receipts/2026-12-01-inkling-moe-router-topk-sg32.md"
+    },
+    "SdpaDecodeKvarnK4V2Sg8BF16Hd128": {
+      "bound": "output within 0.02 max-abs of the composed fallback (unpack + dense SDPA in the Hadamard frame)",
+      "reason": "the kernel folds online-softmax partials through subgroup reductions whose lane count differs from the composed path's dense softmax; on conforming hardware all 512 outputs land within 0.02 (G14C receipt), and llvmpipe is refused at the variant-fit gate because its advertised 32-lane subgroups reduce over 16-lane halves only",
+      "token_parity_receipt": "receipts/2026-12-13-kvarn-k4v2-sdpa-parity.md"
+    },
+    "SdpaDecodeKvarnK4V2Sg16BF16Hd128": {
+      "bound": "output within 0.02 max-abs of the composed fallback (unpack + dense SDPA in the Hadamard frame)",
+      "reason": "the kernel folds online-softmax partials through subgroup reductions whose lane count differs from the composed path's dense softmax; on conforming hardware all 512 outputs land within 0.02 (G14C receipt), and llvmpipe is refused at the variant-fit gate because its advertised 32-lane subgroups reduce over 16-lane halves only",
+      "token_parity_receipt": "receipts/2026-12-13-kvarn-k4v2-sdpa-parity.md"
+    },
+    "SdpaDecodeKvarnK4V2Sg32BF16Hd128": {
+      "bound": "output within 0.02 max-abs of the composed fallback (unpack + dense SDPA in the Hadamard frame)",
+      "reason": "the kernel folds online-softmax partials through subgroup reductions whose lane count differs from the composed path's dense softmax; on conforming hardware all 512 outputs land within 0.02 (G14C receipt), and llvmpipe is refused at the variant-fit gate because its advertised 32-lane subgroups reduce over 16-lane halves only",
+      "token_parity_receipt": "receipts/2026-12-13-kvarn-k4v2-sdpa-parity.md"
     }
   },
-  "unverified_cap": 150,
+  "unverified_cap": 152,
   "unverified": [
     "ArgReduceCombine",
     "ErgoMoeCombineBF16",
@@ -223,8 +476,8 @@
     "QmmVecQ4ResNormVec4BF16R2S32W2",
     "QmmVecQ4ResNormVec4BF16R2S32W2Fast",
     "QmmVecQ4ResNormVec4BF16R2S32W2FastD2048",
-    "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096",
     "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb",
+    "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3",
     "QmmVecQ4SwigluBF16R1S4W2",
     "QmmVecQ4SwigluBF16R1S4W2Fast",
     "QmmVecQ4SwigluBF16R1S8W2",
@@ -246,6 +499,7 @@
     "SdpaDecodeNativeOutgateBF16Hd256",
     "SdpaDecodeNativeOutgateBF16Hd32",
     "SdpaDecodeNativeOutgateBF16Hd96",
+    "SdpaDecodeNativeRopeOutgateBF16Hd256",
     "SdpaDecodeOnlineMaskSinksSg32BF16Hd128",
     "SdpaDecodeOnlineOutgateSg16BF16Hd256",
     "SdpaDecodeOnlineOutgateSg32BF16Hd128",
@@ -271,6 +525,7 @@
     "SdpaDecodeOnlineSg32BF16Hd128",
     "SdpaDecodeOnlineSg32BF16Hd256",
     "SdpaDecodeSingleMsOutgateBF16Hd128",
+    "SdpaDecodeSingleMsOutgateShufflePBF16Hd128",
     "SdpaDecodeSplitP2OutgateBF16Hd128",
     "SdpaDecodeSplitP2OutgateBF16Hd256",
     "SdpaDecodeSplitP2OutgateBk32BF16Hd256",

@@ -597,6 +597,13 @@ float float_power(float base, float exponent) {
 // OMARCHY_TRIG_BUILTIN_MAX) is documented there and in
 // measured 2026-10-06.
 
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
 void main() {
   uint index = gl_GlobalInvocationID.x;
   uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
@@ -737,7 +744,7 @@ void main() {
         value = omarchy_trig_tan(lhs);
         break;
       case 27:
-        value = tanh(lhs);
+        value = safe_tanh(lhs);
         break;
       case 28:
         value = erf_impl(lhs);

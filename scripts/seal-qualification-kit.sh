@@ -29,9 +29,10 @@ stage="$out/$name"
 mkdir -p "$stage/scripts" "$stage/patches"
 cp -R "$root/qualification-kit" "$stage/qualification-kit"
 cp "$root/scripts/apply-mlx-lm-patches.sh" "$stage/scripts/"
+cp "$root/scripts/install-vendored-mlx-lm-models.sh" "$stage/scripts/"
 # The series calls these helpers by name; an archive without them fails on
 # Linux at the first patch that needs one.
-for helper in "$root"/scripts/patch-mlx-lm-*.py; do
+for helper in "$root"/scripts/{patch-mlx-lm-*,omarchy_maya,omarchy_shortlist,omarchy_drafter}.py; do
   [ -e "$helper" ] || continue
   cp "$helper" "$stage/scripts/"
 done

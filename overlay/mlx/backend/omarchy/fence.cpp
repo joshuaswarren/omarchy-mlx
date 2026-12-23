@@ -8,6 +8,8 @@
 
 #include "mlx/event.h"
 
+#include "mlx/backend/omarchy/device.h"
+
 namespace mlx::core {
 
 struct FenceImpl {
@@ -30,7 +32,7 @@ void Fence::wait(Stream s, const array&, uint32_t) {
 
 uint32_t Fence::update(Stream s, const array&, bool) {
   auto& f = cast<FenceImpl>();
-  if (std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+  if (omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
     fprintf(stderr, "[rtmod] FENCE-UPDATE count=%u st=%d\n", f.count, s.index);
   }
   f.count++;

@@ -1,0 +1,36 @@
+== call=call10 T=1024 requiredSubgroupSize=0 (0 unpinned)
+inputs: captured dump cap/call10
+sp_prod_l.spv                  (baseline)  mismatches: y=0 hf=0 snap=0
+sp_prod_h.spv                  bit-identical  mismatches: y=0 hf=0 snap=0
+sp_prod_l.spv                  pass0    5724.0 us  pass1    3632.5 us  total    9356.5 us
+sp_prod_h.spv                  pass0    2515.2 us  pass1    2676.7 us  total    5191.9 us
+== call=call10 T=1024 requiredSubgroupSize=32 (0 unpinned)
+inputs: captured dump cap/call10
+sp_prod_l.spv                  (baseline)  mismatches: y=0 hf=0 snap=0
+sp_prod_h.spv                  bit-identical  mismatches: y=0 hf=0 snap=0
+sp_prod_l.spv                  pass0    5695.1 us  pass1    3621.6 us  total    9316.7 us
+sp_prod_h.spv                  pass0    5217.2 us  pass1    4090.3 us  total    9307.4 us
+== call=call10 T=1024 requiredSubgroupSize=16 (0 unpinned)
+inputs: captured dump cap/call10
+sp_prod_l.spv                  (baseline)  mismatches: y=0 hf=0 snap=0
+sp_prod_h.spv                  bit-identical  mismatches: y=0 hf=0 snap=0
+sp_prod_l.spv                  pass0    7769.9 us  pass1    7287.2 us  total   15057.1 us
+sp_prod_h.spv                  pass0    2517.5 us  pass1    2660.9 us  total    5178.5 us
+== call=call24 T=1008 requiredSubgroupSize=0 (0 unpinned)
+inputs: captured dump cap/call24
+sp_prod_l.spv                  (baseline)  mismatches: y=0 hf=0 snap=0
+sp_prod_h.spv                  bit-identical  mismatches: y=0 hf=0 snap=0
+sp_prod_l.spv                  pass0    5637.3 us  pass1    3513.4 us  total    9150.7 us
+sp_prod_h.spv                  pass0    2485.3 us  pass1    2623.0 us  total    5108.4 us
+== call=call24 T=1008 requiredSubgroupSize=32 (0 unpinned)
+inputs: captured dump cap/call24
+sp_prod_l.spv                  (baseline)  mismatches: y=0 hf=0 snap=0
+sp_prod_h.spv                  bit-identical  mismatches: y=0 hf=0 snap=0
+sp_prod_l.spv                  pass0    5642.4 us  pass1    3547.5 us  total    9189.9 us
+sp_prod_h.spv                  pass0    5141.0 us  pass1    4001.6 us  total    9142.6 us
+== call=call24 T=1008 requiredSubgroupSize=16 (0 unpinned)
+inputs: captured dump cap/call24
+sp_prod_l.spv                  (baseline)  mismatches: y=0 hf=0 snap=0
+sp_prod_h.spv                  bit-identical  mismatches: y=0 hf=0 snap=0
+sp_prod_l.spv                  pass0    7663.5 us  pass1    7163.1 us  total   14826.5 us
+sp_prod_h.spv                  pass0    2486.2 us  pass1    2618.7 us  total    5104.9 us

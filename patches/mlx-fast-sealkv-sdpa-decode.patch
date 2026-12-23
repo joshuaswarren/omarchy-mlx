@@ -1,0 +1,314 @@
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 92d8bf8..556824a 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -247,6 +247,7 @@ NO_GPU_USE_FALLBACK(ErgoMoeCombine)
+ NO_GPU_USE_FALLBACK(ErgoPostResNorm)
+ NO_GPU_USE_FALLBACK(CategoricalGumbelArgmax)
+ NO_GPU_USE_FALLBACK(QmmQ4Top1)
++NO_GPU_MULTI(SealKvSdpaDecode)
+ } // namespace fast
+ 
+ namespace distributed {
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index b36db23..df290df 100644
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -5285,4 +5285,162 @@ array kvarn_sdpa_decode(
+   return std::move(outputs[0]);
+ }
+ 
++bool SealKvSdpaDecode::is_equivalent(const Primitive& other) const {
++  const auto& p = static_cast<const SealKvSdpaDecode&>(other);
++  return p.scale_ == scale_ && p.group_size_ == group_size_ &&
++      p.k_bits_ == k_bits_ && p.v_bits_ == v_bits_ &&
++      p.block_size_ == block_size_ && p.has_tail_ == has_tail_ &&
++      p.has_mask_ == has_mask_ && p.has_sinks_ == has_sinks_;
++}
++
++array sealkv_sdpa_decode(
++    const array& q,
++    const array& k_q,
++    const array& k_scales,
++    const array& k_biases,
++    const array& k_mean,
++    const array& v_q,
++    const array& v_scales,
++    const array& v_biases,
++    const array& v_mean,
++    float scale,
++    int group_size,
++    int k_bits,
++    int v_bits,
++    int block_size,
++    std::optional<array> k_tail,
++    std::optional<array> v_tail,
++    std::optional<array> mask,
++    std::optional<array> sinks,
++    StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  if (q.ndim() != 4 || k_q.ndim() != 4 || v_q.ndim() != 4 ||
++      k_mean.ndim() != 4 || v_mean.ndim() != 4) {
++    throw std::invalid_argument(
++        "[sealkv_sdpa_decode] q, k_q, v_q, k_mean, and v_mean must be 4D.");
++  }
++  if (k_tail.has_value() != v_tail.has_value()) {
++    throw std::invalid_argument(
++        "[sealkv_sdpa_decode] k_tail and v_tail must both be provided or omitted.");
++  }
++  const bool has_tail = k_tail.has_value() && k_tail->shape(2) > 0;
++  const bool has_mask = mask.has_value();
++  const bool has_sinks = sinks.has_value();
++
++  auto fallback = [scale, group_size, k_bits, v_bits, block_size, has_tail,
++                   has_mask, has_sinks, s](std::vector<array> in) {
++    auto recon = [&](const array& qv,
++                     const array& sc,
++                     const array& bi,
++                     const array& mu,
++                     const array* tail,
++                     int bits) {
++      array x = dequantize(
++          qv, sc, bi, group_size, bits, "affine", std::nullopt, std::nullopt, s);
++      int b = x.shape(0);
++      int h = x.shape(1);
++      int n = x.shape(2);
++      int d = x.shape(3);
++      int nb = n / block_size;
++      x = reshape(x, {b, h, nb, block_size, d}, s);
++      array m_exp = expand_dims(mu, 3, s);
++      x = reshape(add(x, m_exp, s), {b, h, n, d}, s);
++      if (tail != nullptr && tail->shape(2) > 0) {
++        x = concatenate({x, *tail}, -2, s);
++      }
++      return x;
++    };
++    size_t idx = 9;
++    const array* kt = has_tail ? &in[idx++] : nullptr;
++    const array* vt = has_tail ? &in[idx++] : nullptr;
++    std::optional<array> m_arr =
++        has_mask ? std::optional<array>(in[idx++]) : std::nullopt;
++    std::optional<array> s_arr =
++        has_sinks ? std::optional<array>(in[idx++]) : std::nullopt;
++    array k = recon(in[1], in[2], in[3], in[4], kt, k_bits);
++    array v = recon(in[5], in[6], in[7], in[8], vt, v_bits);
++    std::string mask_mode = has_mask ? "array" : "";
++    return std::vector<array>{scaled_dot_product_attention(
++        in[0], k, v, scale, mask_mode, m_arr, s_arr, false, s)};
++  };
++
++  std::vector<array> inputs{
++      q, k_q, k_scales, k_biases, k_mean, v_q, v_scales, v_biases, v_mean};
++  if (has_tail) {
++    inputs.push_back(*k_tail);
++    inputs.push_back(*v_tail);
++  }
++  if (has_mask) {
++    inputs.push_back(*mask);
++  }
++  if (has_sinks) {
++    inputs.push_back(*sinks);
++  }
++
++  const int batch = q.shape(0);
++  const int heads = q.shape(1);
++  const int q_len = q.shape(2);
++  const int head_dim = q.shape(3);
++  const int kv_heads = k_q.shape(1);
++  const int sealed_len = k_q.shape(2);
++  const int tail_len = has_tail ? k_tail->shape(2) : 0;
++  const int total_k = sealed_len + tail_len;
++  const int groups = (group_size > 0) ? (head_dim / group_size) : 0;
++  const bool block_pow2 =
++      block_size >= 1 && (block_size & (block_size - 1)) == 0 &&
++      block_size <= 1024;
++  const int nb = (block_size > 0) ? (sealed_len / block_size) : 0;
++  const bool bits_ok =
++      (k_bits == 4 && v_bits == 4) || (k_bits == 8 && v_bits == 8) ||
++      (k_bits == 4 && v_bits == 2);
++  const Shape sb_shape{batch, kv_heads, sealed_len, groups};
++  const Shape mean_shape{batch, kv_heads, nb, head_dim};
++  const bool tail_ok = !has_tail ||
++      (k_tail->ndim() == 4 && v_tail->ndim() == 4 &&
++       k_tail->dtype() == bfloat16 && v_tail->dtype() == bfloat16 &&
++       k_tail->shape() == Shape{1, kv_heads, tail_len, head_dim} &&
++       v_tail->shape() == Shape{1, kv_heads, tail_len, head_dim} &&
++       tail_len <= 65535);
++  const bool mask_ok = !has_mask ||
++      (mask->ndim() == 4 && mask->shape(0) == 1 &&
++       (mask->shape(1) == 1 || mask->shape(1) == heads) &&
++       (mask->shape(2) == 1 || mask->shape(2) == q_len) &&
++       mask->shape(3) == total_k &&
++       mask->dtype() == bfloat16);
++  const bool sinks_ok = !has_sinks ||
++      (sinks->dtype() == bfloat16 &&
++       ((sinks->ndim() == 1 && sinks->shape(0) == heads) ||
++        (q_len >= 2 && sinks->ndim() == 2 && sinks->shape(0) == q_len &&
++         sinks->shape(1) == heads)));
++
++  const bool routed = bits_ok && (group_size == 64 || group_size == 32) &&
++      block_pow2 && sealed_len > 0 && (sealed_len % block_size) == 0 &&
++      batch == 1 && q_len >= 1 && q_len <= 8 && (head_dim == 128 || head_dim == 256) &&
++      q.dtype() == bfloat16 && heads > 0 && kv_heads > 0 &&
++      (heads % kv_heads) == 0 && heads <= 65535 && kv_heads <= 65535 &&
++      total_k > 0 && total_k < 1048577 &&
++      k_q.dtype() == uint32 &&
++      k_q.shape() == Shape{1, kv_heads, sealed_len, head_dim * k_bits / 32} &&
++      v_q.dtype() == uint32 &&
++      v_q.shape() == Shape{1, kv_heads, sealed_len, head_dim * v_bits / 32} &&
++      k_scales.dtype() == bfloat16 && k_scales.shape() == sb_shape &&
++      k_biases.dtype() == bfloat16 && k_biases.shape() == sb_shape &&
++      v_scales.dtype() == bfloat16 && v_scales.shape() == sb_shape &&
++      v_biases.dtype() == bfloat16 && v_biases.shape() == sb_shape &&
++      k_mean.dtype() == bfloat16 && k_mean.shape() == mean_shape &&
++      v_mean.dtype() == bfloat16 && v_mean.shape() == mean_shape &&
++      tail_ok && mask_ok && sinks_ok && !SealKvSdpaDecode::use_fallback(s);
++  if (!routed) {
++    return fallback(inputs)[0];
++  }
++  auto outputs = array::make_arrays(
++      {q.shape()},
++      {q.dtype()},
++      std::make_shared<SealKvSdpaDecode>(
++          s, fallback, scale, group_size, k_bits, v_bits, block_size,
++          has_tail, has_mask, has_sinks),
++      std::move(inputs));
++  return std::move(outputs[0]);
++}
++
+ } // namespace mlx::core::fast
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 1343431..40ebd30 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -886,6 +886,29 @@ MLX_API array kvarn_sdpa_decode(
+     int tile,
+     StreamOrDevice s = {});
+ 
++// SealKV Phase 2 (arXiv:2612.02036): fused quantized decode/verify SDPA
++// with per-channel sealed-block mean offsets and inline raw BF16 tail.
++MLX_API array sealkv_sdpa_decode(
++    const array& q,
++    const array& k_q,
++    const array& k_scales,
++    const array& k_biases,
++    const array& k_mean,
++    const array& v_q,
++    const array& v_scales,
++    const array& v_biases,
++    const array& v_mean,
++    float scale,
++    int group_size = 64,
++    int k_bits = 4,
++    int v_bits = 4,
++    int block_size = 16,
++    std::optional<array> k_tail = std::nullopt,
++    std::optional<array> v_tail = std::nullopt,
++    std::optional<array> mask = std::nullopt,
++    std::optional<array> sinks = std::nullopt,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+ 
+ // Fused RMSNorm + SwiGLU gate for the GDN decode chain.
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index e57557e..f6b9325 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -2310,4 +2310,65 @@ class KvarnSdpaDecode : public Custom {
+   int kv_heads_;
+ };
+ 
++class SealKvSdpaDecode : public Custom {
++ public:
++  explicit SealKvSdpaDecode(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      float scale,
++      int group_size,
++      int k_bits,
++      int v_bits,
++      int block_size,
++      bool has_tail,
++      bool has_mask,
++      bool has_sinks)
++      : Custom(stream, std::move(fallback)),
++        scale_(scale),
++        group_size_(group_size),
++        k_bits_(k_bits),
++        v_bits_(v_bits),
++        block_size_(block_size),
++        has_tail_(has_tail),
++        has_mask_(has_mask),
++        has_sinks_(has_sinks) {}
++
++  static bool use_fallback(Stream s);
++
++  float scale() const { return scale_; }
++  int group_size() const { return group_size_; }
++  int k_bits() const { return k_bits_; }
++  int v_bits() const { return v_bits_; }
++  int block_size() const { return block_size_; }
++  bool has_tail() const { return has_tail_; }
++  bool has_mask() const { return has_mask_; }
++  bool has_sinks() const { return has_sinks_; }
++
++  void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
++    throw std::runtime_error("NYI");
++  }
++
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++
++  DEFINE_NAME(SealKvSdpaDecode);
++  bool is_equivalent(const Primitive& other) const override;
++  auto state() const {
++    return std::make_tuple(
++        nullptr, scale_, group_size_, k_bits_, v_bits_, block_size_,
++        has_tail_, has_mask_, has_sinks_);
++  }
++
++ private:
++  float scale_;
++  int group_size_;
++  int k_bits_;
++  int v_bits_;
++  int block_size_;
++  bool has_tail_;
++  bool has_mask_;
++  bool has_sinks_;
++};
++
+ } // namespace mlx::core::fast
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index 5e1d657..812057a 100644
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1559,4 +1559,26 @@ void init_fast(nb::module_& parent_module) {
+         "scale"_a,
+         "tile"_a = 128,
+         "stream"_a = nb::none());
++  m.def("sealkv_sdpa_decode",
++        &mlx::core::fast::sealkv_sdpa_decode,
++        "q"_a,
++        "k_q"_a,
++        "k_scales"_a,
++        "k_biases"_a,
++        "k_mean"_a,
++        "v_q"_a,
++        "v_scales"_a,
++        "v_biases"_a,
++        "v_mean"_a,
++        nb::kw_only(),
++        "scale"_a,
++        "group_size"_a = 64,
++        "k_bits"_a = 4,
++        "v_bits"_a = 4,
++        "block_size"_a = 16,
++        "k_tail"_a = nb::none(),
++        "v_tail"_a = nb::none(),
++        "mask"_a = nb::none(),
++        "sinks"_a = nb::none(),
++        "stream"_a = nb::none());
+ }

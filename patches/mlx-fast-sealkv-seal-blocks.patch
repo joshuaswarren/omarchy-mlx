@@ -1,0 +1,193 @@
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index 556824a..d40ba3d 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -248,6 +248,7 @@ NO_GPU_USE_FALLBACK(ErgoPostResNorm)
+ NO_GPU_USE_FALLBACK(CategoricalGumbelArgmax)
+ NO_GPU_USE_FALLBACK(QmmQ4Top1)
+ NO_GPU_MULTI(SealKvSdpaDecode)
++NO_GPU_MULTI(SealKvSealBlocks)
+ } // namespace fast
+ 
+ namespace distributed {
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index bb92ba3..41adcee 100644
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -5520,4 +5520,70 @@ array sealkv_sdpa_decode(
+   return std::move(outputs[0]);
+ }
+ 
++std::vector<array> sealkv_seal_blocks(
++    const array& x,
++    int group_size,
++    int bits,
++    int block_size,
++    StreamOrDevice s) {
++  auto fallback = [group_size, bits, block_size, s](
++                      std::vector<array> ins) -> std::vector<array> {
++    const array& in = ins[0];
++    int B = in.shape(0);
++    int H = in.shape(1);
++    int N = in.shape(2);
++    int D = in.shape(3);
++    int nb = N / block_size;
++    array fb = reshape(in, {B, H, nb, block_size, D}, s);
++    array mu0 = mean(fb, std::vector<int>{-2}, /*keepdims=*/false, s);
++    array amax = max(abs(mu0, s), std::vector<int>{-1}, /*keepdims=*/true, s);
++    array m = divide(astype(amax, bfloat16, s), array(7.0f, bfloat16), s);
++    array denom = maximum(m, array(1e-30f, bfloat16), s);
++    array u = clip(
++        add(round(divide(mu0, denom, s), 0, s), array(8.0f, bfloat16), s),
++        array(0.0f, bfloat16),
++        array(15.0f, bfloat16),
++        s);
++    array mu = astype(
++        multiply(m, subtract(u, array(8.0f, bfloat16), s), s), in.dtype(), s);
++    array res = reshape(
++        subtract(fb, reshape(mu, {B, H, nb, 1, D}, s), s),
++        in.shape(),
++        s);
++    auto q = quantize(res, group_size, bits, "affine", std::nullopt, s);
++    return {q[0], q[1], q[2], mu};
++  };
++
++  std::vector<array> inputs = {x};
++  if (x.ndim() != 4 || block_size <= 0 || group_size <= 0 ||
++      (x.shape(2) % block_size) != 0 || (x.shape(3) % group_size) != 0) {
++    return fallback(std::move(inputs));
++  }
++  const int B = x.shape(0);
++  const int H = x.shape(1);
++  const int N = x.shape(2);
++  const int D = x.shape(3);
++  const int nb = N / block_size;
++  const bool routed =
++      x.dtype() == bfloat16 &&
++      B > 0 && H > 0 && N > 0 && block_size == 16 &&
++      nb <= 65535 && (static_cast<int64_t>(B) * H) <= 65535 &&
++      (D == 64 || D == 128 || D == 256) &&
++      (group_size == 32 || group_size == 64) &&
++      (bits == 2 || bits == 4 || bits == 8) &&
++      !SealKvSealBlocks::use_fallback(to_stream(s));
++  if (!routed) {
++    return fallback(std::move(inputs));
++  }
++  Shape q_shape{B, H, N, (D * bits) / 32};
++  Shape sb_shape{B, H, N, D / group_size};
++  Shape m_shape{B, H, nb, D};
++  return array::make_arrays(
++      {q_shape, sb_shape, sb_shape, m_shape},
++      {uint32, bfloat16, bfloat16, bfloat16},
++      std::make_shared<SealKvSealBlocks>(
++          to_stream(s), fallback, group_size, bits, block_size),
++      std::move(inputs));
++}
++
+ } // namespace mlx::core::fast
+diff --git a/mlx/fast.h b/mlx/fast.h
+index dbee1ee..83c7c00 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -924,6 +924,16 @@ MLX_API array sealkv_sdpa_decode(
+     std::optional<array> sinks = std::nullopt,
+     StreamOrDevice s = {});
+ 
++// SealKV Phase 3 (arXiv:2612.02036): fused GPU block sealing (block mean +
++// 4-bit offset quantization + residual subtraction + affine quantization).
++// Returns {q, scales, biases, mean}.
++MLX_API std::vector<array> sealkv_seal_blocks(
++    const array& x,
++    int group_size = 64,
++    int bits = 4,
++    int block_size = 16,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+ 
+ // Fused RMSNorm + SwiGLU gate for the GDN decode chain.
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index fab59ed..c5fc374 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -2375,4 +2375,54 @@ class SealKvSdpaDecode : public Custom {
+   bool has_sinks_;
+ };
+ 
++class SealKvSealBlocks : public Custom {
++ public:
++  explicit SealKvSealBlocks(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int group_size,
++      int bits,
++      int block_size)
++      : Custom(stream, std::move(fallback)),
++        group_size_(group_size),
++        bits_(bits),
++        block_size_(block_size) {}
++
++  void eval_cpu(
++      const std::vector<array>& /*inputs*/,
++      std::vector<array>& /*outputs*/) override {
++    throw std::runtime_error("[SealKvSealBlocks] CPU eval uses fallback");
++  }
++
++  void eval_gpu(
++      const std::vector<array>& inputs,
++      std::vector<array>& outputs) override;
++
++  static bool use_fallback(Stream s);
++
++  const char* name() const override {
++    return "SealKvSealBlocks";
++  }
++
++  bool is_equivalent(const Primitive& other) const override {
++    const auto& o = static_cast<const SealKvSealBlocks&>(other);
++    return group_size_ == o.group_size_ && bits_ == o.bits_ &&
++        block_size_ == o.block_size_;
++  }
++
++  std::pair<bool, bool> output_shapes(
++      const std::vector<array>& /*inputs*/) const {
++    return {true, true};
++  }
++
++  auto state() const {
++    return std::make_tuple(group_size_, bits_, block_size_);
++  }
++
++ private:
++  int group_size_;
++  int bits_;
++  int block_size_;
++};
++
+ } // namespace mlx::core::fast
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index af49bee..6fff3d7 100644
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1602,4 +1602,21 @@ void init_fast(nb::module_& parent_module) {
+         "mask"_a = nb::none(),
+         "sinks"_a = nb::none(),
+         "stream"_a = nb::none());
++  m.def(
++      "sealkv_seal_blocks",
++      [](const mx::array& x,
++         int group_size,
++         int bits,
++         int block_size,
++         mx::StreamOrDevice s) {
++        auto res = mx::fast::sealkv_seal_blocks(
++            x, group_size, bits, block_size, s);
++        return nb::make_tuple(res[0], res[1], res[2], res[3]);
++      },
++      "x"_a,
++      nb::kw_only(),
++      "group_size"_a = 64,
++      "bits"_a = 4,
++      "block_size"_a = 16,
++      "stream"_a = nb::none());
+ }

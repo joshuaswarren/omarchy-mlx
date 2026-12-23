@@ -42,13 +42,18 @@ int main() {
       sdpa_causal_flash_tail_default("0", "Apple M2 Max (G14C B1)", 511u)) {
     return 5;
   }
-  // Unset defaults the tail twins on for the measured parts: G14C only
-  // for ragged k_len <= 1024 (BEY-06: +4.2% ctx 512 on G14C but -2.8% at
-  // 2048), G13C, G13G and G16S at any k_len. The BEY-06 -3.0% G13C
+  // Unset defaults the tail twins on for the measured parts: G13C, G13G
+  // and G16S at any k_len; G14C up to k_len <= 4096 (the verified
+  // range). The BEY-06 G14C k_len <= 1024 bound (+4.2% ctx 512, -2.8%
+  // at 2048 under Honeykrisp) is superseded by the 2026-12-13 Borealis
+  // re-measurement (Qwen3-4B-4bit ctx2048 ragged k_len 2047 interleaved
+  // ABBA: +21% whole-run tok/s, toksha identical; ctx4096 ragged
+  // k_len 4095: +27% median composite, toksha identical; receipts/
+  // 2026-12-13-g14c-sdpa-flash-tail-2048). The BEY-06 -3.0% G13C
   // ctx-2048 bound is superseded by the 2026-12-05 G13C re-measurement
-  // (Qwen3-4B-4bit interleaved ABBA: wash at k_len ~1039, +7.5% at ~1974,
-  // +15.5% at ~4040, digests identical). Every other part keeps the
-  // aligned-only gate.
+  // (interleaved ABBA: wash at k_len ~1039, +7.5% at ~1974, +15.5% at
+  // ~4040, digests identical). Every other part keeps the aligned-only
+  // gate.
   if (!sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 511u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 511u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 1024u) ||
@@ -57,8 +62,12 @@ int main() {
       !sdpa_causal_flash_tail_default(nullptr, "Apple M1 Max (G13C C0)", 4095u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M1 (G13G B1)", 511u) ||
       !sdpa_causal_flash_tail_default(nullptr, "Apple M1 (G13G B1)", 4095u) ||
-      sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 2047u) ||
-      sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 4095u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 2047u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 2048u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 4095u) ||
+      !sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 4096u) ||
+      sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 4097u) ||
+      sdpa_causal_flash_tail_default(nullptr, "Apple M2 Max (G14C B1)", 8191u) ||
       sdpa_causal_flash_tail_default("0", "Apple M1 (G13G B1)", 511u) ||
       sdpa_causal_flash_tail_default(nullptr, nullptr, 511u) ||
       sdpa_causal_flash_tail_default(nullptr, "NVIDIA", 511u)) {
@@ -158,6 +167,35 @@ int main() {
       sdpa_causal_flash_regsm_requested("0", "Apple M4 Pro (G16S B1)", true) ||
       sdpa_causal_flash_regsm_requested("", "Apple M4 Pro (G16S B1)", true)) {
     return 13;
+  }
+
+  // --- sdpa_mask_flash_requested ---
+  // "1" forces the boolean-mask flash route on and "0" off, whatever the
+  // part, the causal-flash kill switch or the Steel selection.
+  if (!sdpa_mask_flash_requested("1", "Apple M1 Max (G13C C0)", false, false) ||
+      sdpa_mask_flash_requested("0", "Apple M4 Pro (G16S B1)", true, true) ||
+      sdpa_mask_flash_requested("0", "Apple M5 Max (G17C B1)", true, false)) {
+    return 14;
+  }
+  // Unset, or any other value, it follows the Steel selection (G16S)
+  // behind the causal-flash kill switch.
+  if (!sdpa_mask_flash_requested(nullptr, "Apple M4 Pro (G16S B1)", true, true) ||
+      !sdpa_mask_flash_requested("", "Apple M4 Pro (G16S B1)", true, true) ||
+      sdpa_mask_flash_requested(nullptr, "Apple M4 Pro (G16S B1)", false, true) ||
+      sdpa_mask_flash_requested(nullptr, "Apple M1 Max (G13C C0)", true, false) ||
+      sdpa_mask_flash_requested("", "Apple M1 Max (G13C C0)", true, false)) {
+    return 15;
+  }
+  // G17C (M5 Max) takes it unset without the Steel selection: every
+  // masked head_dim 256 shape measured there ran faster than composed,
+  // and composed cannot bind Qwen4's prefill scores past 15,360 keys
+  // (receipts/2026-12-14-w7C-g17c-sdpa-mask-flash/). The kill switch
+  // still wins; unmeasured parts (G17S) keep the Steel rule.
+  if (!sdpa_mask_flash_requested(nullptr, "Apple M5 Max (G17C B1)", true, false) ||
+      sdpa_mask_flash_requested(nullptr, "Apple M5 Max (G17C B1)", false, false) ||
+      sdpa_mask_flash_requested(nullptr, "Apple M5 Pro (G17S B1)", true, false) ||
+      sdpa_mask_flash_requested(nullptr, nullptr, true, false)) {
+    return 16;
   }
   return 0;
 }

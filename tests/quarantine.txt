@@ -110,3 +110,10 @@ tests/test_mlxlm_speculative_lookup.py::test_verify_pass_sets_and_restores_the_r
 # Red 7x across 2 branches: the installer per-file lists drifted from the
 # source trees on a shared base.
 tests/test_install_sh_contract.py::ServeCliContractTests::test_installer_per_file_lists_cover_the_source_trees
+
+# Sweep issue: https://github.com/joshuaswarren/omarchy-mlx/issues/2579
+
+# (removed: runner CPython skew, not a same-tree flake — both red
+# attempts ran the Linux 3.14 leg on 3.14.11 and both green reruns on
+# 3.14.10, and all 9 red trees predate #2520, which fixed the 3.14.11
+# path; green on 3.14.11 at 679aa23d88 before the quarantine landed)

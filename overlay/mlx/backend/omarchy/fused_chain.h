@@ -38,6 +38,16 @@ namespace mlx::core::omarchy {
 struct FusedChainImpl;
 bool fused_chain_enabled();
 
+// MLX_OMARCHY_FOLD=0 kill switch, shared by the tape-build planner gate
+// (fused_chain_enabled) and the eval-time dispatch gate. Both gates must
+// honor it: the planner claims nodes and leaves them hollow (status
+// evaluated, no data) expecting the fold dispatch to fill them, so a
+// switch that only stopped eval-time dispatch left those nodes to be
+// read by the unfused path, which crashed on their null buffers
+// (Borealis fold=0 SIGSEGV, the #2323 side finding). Only the exact
+// string "0" disables, matching the other omarchy toggles.
+bool eager_fold_enabled();
+
 class FusedChain {
  public:
   // gate_enabled carries the fused-chain decision, read once per tape
@@ -91,6 +101,13 @@ class FusedChain {
   // Tracing-graph id of the chain's last member (size() > 0).
   std::uintptr_t tail_id() const;
 
+  // True between the first accepted member and evaluate_tail.
+  bool is_open() const;
+  // The member stream recorded at head-join, while is_open().
+  const Stream* open_stream() const;
+  // Drops all carried members, leaves and the bound tail while keeping
+  // container capacity; pooled states call this between evals.
+  void reset_for_eval();
   // True when `id` is one of the carried members (interior members have
   // no materialized output; consumers of one must close the chain).
   bool carries(std::uintptr_t id) const;
@@ -126,6 +143,12 @@ class EagerFusionScope {
 // Returns true when the primitive was recorded (or deliberately deferred)
 // by the active eager-fusion scope; false keeps the ordinary eval_gpu path.
 bool try_eval_eager_fusion(array& node, const Stream& stream);
+
+// Returns true when the active eager-fusion scope claims this node id.
+// A claimed node's eval may deliberately leave its outputs without data
+// (fused interior members, folded-away casts), so the debug output check
+// must not require a buffer from it.
+bool fusion_claimed(std::uintptr_t node_id);
 
 // MLX_OMARCHY_FOLD_TIMING: thread-local phase accumulators shared with
 // eval.cpp's per-node timers; the scope dtor prints and resets them.
@@ -652,6 +675,16 @@ bool dispatch_rope_pair(std::array<array, 2>& nodes, const Stream& stream);
 // primitives.cpp beside dispatch_rope_pair.
 bool dispatch_add_norm_pair(std::array<array, 2>& nodes, const Stream& stream);
 bool dispatch_norm_norm_pair(std::array<array, 2>& nodes, const Stream& stream);
+// AsType(bf16 -> f32) -> RMSNorm pair fold: one
+// FastRmsNormBF16InF32Vec4 dispatch at nodes[1]'s tape position binds
+// the cast's bf16 input, widens in-register, and writes only the normed
+// f32 output (nodes[0]'s single-consumer cast never materializes).
+// Returns false having allocated nothing when anything refuses; both
+// nodes then take their ordinary paths unchanged. Defined in
+// primitives.cpp beside dispatch_add_norm_pair.
+bool dispatch_cast_norm_pair(
+    std::array<array, 2>& nodes,
+    const Stream& stream);
 
 // Unit-offset RMSNorm weight fusion (Gemma-2/Gemma-3 `rms_norm(x, 1.0 + w)`):
 // eager fusion skips private `Add(base_w, 1.0)` nodes feeding eligible bf16
@@ -694,13 +727,23 @@ bool dispatch_gather_qmm_fp_combine(
 // or InklingPostMlpConvRes) skips its NormApply dispatch and leaves the
 // normed output unscaled; the depth-attention consumer applies the RMS
 // scale from the split's per-chunk sum-of-squares partials as it loads the
-// row. `partials` holds rows * chunks float32 values.
+// row. `partials` holds rows * chunks float32 values. With `recompute` the
+// producer wrote no partials (the o_proj and the expert output GEMM conv-res
+// folds), and the consumer forms them from the unscaled row in the split
+// pass's order.
 struct NormApplyDeferral {
   std::optional<array> partials;
   uint32_t rows{0};
   uint32_t cols{0};
   uint32_t chunks{0};
   float eps{0.0f};
+  bool recompute{false};
+  // With `recompute`, the producer split pass's intra-chunk order over its
+  // eight subgroup partials. The post-attn conv-norm split pins
+  // 0,1,2,3,7,4,5,6 (the order nir_opt_reassociate emitted for its sum on
+  // Borealis); the post-MLP conv-res combine split pins ascending 0..7.
+  // The apply-fold consumers replay the recorded order.
+  bool sg_order_asc{false};
 };
 // InklingMoeCombine + InklingPostMlpConvRes fold (decode, L == 1): the
 // conv-res split kernel reads the combine's top-k expert rows and routing
@@ -717,6 +760,35 @@ bool dispatch_inkling_post_mlp_conv_res_combine(
     const array& experts,
     const array& route,
     NormApplyDeferral* deferral);
+// QuantizedMatmul (the o_proj) + InklingPostAttnConvNorm fold (decode,
+// B == L == 1): one GEMV dispatch with the split pass as a per-column
+// epilogue writes the conv-norm outputs, and `deferral` asks the
+// depth-attention consumer to form the RMS partials (recompute). Returns
+// false having allocated nothing off the R2S4W2 batch-1 GEMV or the split
+// route.
+bool dispatch_qmm_post_attn_conv_norm(
+    const Primitive& qmm_prim,
+    const std::vector<array>& qmm_inputs,
+    Primitive& conv_prim,
+    const std::vector<array>& conv_inputs,
+    std::vector<array>& outputs,
+    NormApplyDeferral& deferral);
+// The expert output GEMM (a private nvfp4 GatherQMM) + InklingMoeCombine +
+// InklingPostMlpConvRes fold (decode, B == L == 1, 8 index rows): one
+// lanes-8 gather dispatch with the combine and the split pass as an
+// epilogue writes the conv-res outputs, and `deferral` asks the
+// depth-attention consumer to form the RMS partials (recompute). `route`
+// is the combine's routing weights. Returns false having allocated
+// nothing unless the gather would take the lanes-8 two-rows-per-lane
+// kernel and the conv-res the split route.
+bool dispatch_gather_post_mlp_conv_res(
+    const Primitive& gather_prim,
+    const std::vector<array>& gather_inputs,
+    Primitive& conv_prim,
+    const std::vector<array>& conv_inputs,
+    std::vector<array>& outputs,
+    const array& route,
+    NormApplyDeferral& deferral);
 // Dispatches an InklingPostAttnConvNorm or InklingPostMlpConvRes. A split
 // route with a separate NormApply skips the NormApply and sets
 // `deferral.partials`; every other route dispatches as eval_gpu does and
@@ -766,11 +838,72 @@ std::vector<array> call(
     const void* fun,
     const std::shared_ptr<const void>& owner,
     const std::vector<array>& inputs);
+// Layer-2 extension: K-step chained replay with device-side token
+// feedback (the Merlin bf12 mechanism), in one submission unless a kick
+// splits it (chain_kick_due). Copy k's
+// tok leaf (input index |tok_in|) rebinds to copy k-1's pinned token
+// output (held_outputs[tok_out]) and copy k's pos leaf (input index
+// |pos_in|, skipped when negative) binds a host-prepared pos0+k array,
+// so K decode steps run back-to-back with no host round trip between
+// them. Each copy's token is snapshotted by a vector copy emitted
+// inside the same batch — the shared held buffer alone would carry
+// only the last draw. State inputs thread the same way: a captured
+// copy node reading a leaf and writing a held output's buffer marks a
+// state-carry edge, and copy k's leaf rebinds to that held buffer so
+// later copies read the accumulated state the prior copies left
+// (donation cannot rescue the input itself — a tape leaf's refcount
+// keeps it unsharable, so slice_update's in-place arm never fires for
+// imported graphs). The graph must produce the sampled token itself
+// (argmax or fused categorical inside the recipe); a logits-emitting
+// graph has nothing to feed back and is refused by the tok_out check.
+// Requires an already-captured recipe: run call() twice first (the
+// second call captures) or this returns empty like a miss.
+// Returns {tok_0..tok_{K-1}} followed by the outputs under call()'s
+// convention (donated state inputs returned as themselves) — or an
+// empty vector on miss/abort, in which case the caller runs the
+// per-token path unchanged.
+// The returned token arrays are recycled: two snapshot pools alternate
+// per call on each entry, so call N's tokens stay valid until call
+// N+2 on the same entry overwrites them. Read or copy them before
+// issuing a second chained call.
+std::vector<array> call_chain(
+    const void* fun,
+    const std::shared_ptr<const void>& owner,
+    const std::vector<array>& inputs,
+    int tok_in,
+    int pos_in,
+    int tok_out,
+    int chain_len);
+// True when call_chain commits the open batch after a chained copy, so
+// the GPU starts on the recorded copies while the host records the rest.
+// A kick changes scheduling only: every submission waits on the previous
+// one (proofs/Replay.lean, kick_order). |every| is MLX_OMARCHY_CHAIN_KICK:
+// negative (unset) kicks when the open batch reaches the eager flush
+// budget, N > 0 also kicks after every N copies, 0 never kicks.
+// MLX_OMARCHY_CHAIN_KICK_EARLY=1 additionally kicks whenever the
+// completion fence shows the queue fully drained (opt-in; off by
+// default pending a measured gain).
+inline bool chain_kick_due(int every, int copies_open, bool over_budget) {
+  return every != 0 && (over_budget || (every > 0 && copies_open >= every));
+}
 void maybe_capture(
     const void* fun,
     const std::shared_ptr<const void>& owner,
     const std::vector<array>& inputs,
     std::vector<array>& outs);
 } // namespace import_replay
+
+// Whether to skip forming single-token F16 GemvGroups (multi-weight and
+// SwiGLU store-epilogue folds) so every single-token F16 projection runs on
+// the wave-balanced 128-lane QmmVecQ4WordSubgroupF16R2S4W2 (and lm_head on
+// R2S32W2), while leaving swiglu_plans intact so GatherQmmQ4W2R2S8SwigluF16
+// stays fused. On RADV GFX1201 (RX 9070, 56 CUs), 512-lane F16 R2S16W2
+// kernels suffer severe wave-tail imbalance (gx=64/176/192) and unaligned N
+// (e.g. Qwen1.5-MoE router N=60 + shared_expert_gate N=1) falls back to the
+// 27.4 KiB QmmVecQ4MultiSubgroupF16R2S8W2 shader.
+// MLX_OMARCHY_F16_GEMV_UNFUSED=1/0 overrides on any part; when unset, an
+// explicit non-zero MLX_OMARCHY_FUSED_GEMV forces fused F16 GEMV groups on
+// (matching fused_gemv_off_default_part).
+bool qmm_f16_gemv_unfused_default(const std::string& device_name);
 
 } // namespace mlx::core::omarchy

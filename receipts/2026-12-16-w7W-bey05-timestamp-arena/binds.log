@@ -1,0 +1,50 @@
+BIND fd=6 op=0 flags=0x1 handle=11 off=0 range=16384
+BIND rc=0 errno=0(Success) obj_handle=1
+BIND fd=6 op=0 flags=0x1 handle=12 off=0 range=524288
+BIND rc=0 errno=0(Success) obj_handle=2
+BIND fd=6 op=0 flags=0x1 handle=13 off=0 range=524288
+BIND rc=0 errno=0(Success) obj_handle=3
+BIND fd=6 op=0 flags=0x1 handle=14 off=0 range=524288
+BIND rc=0 errno=0(Success) obj_handle=4
+BIND fd=6 op=0 flags=0x1 handle=15 off=0 range=524288
+BIND rc=0 errno=0(Success) obj_handle=5
+BIND fd=6 op=0 flags=0x1 handle=2021 off=0 range=16384
+BIND rc=0 errno=2(No such file or directory) obj_handle=6
+BIND fd=6 op=0 flags=0x1 handle=2022 off=0 range=524288
+BIND rc=0 errno=2(No such file or directory) obj_handle=7
+BIND fd=6 op=0 flags=0x1 handle=2023 off=0 range=524288
+BIND rc=0 errno=2(No such file or directory) obj_handle=8
+BIND fd=6 op=0 flags=0x1 handle=2024 off=0 range=524288
+BIND rc=0 errno=2(No such file or directory) obj_handle=9
+BIND fd=6 op=0 flags=0x1 handle=2025 off=0 range=524288
+BIND rc=-1 errno=28(No space left on device) obj_handle=0
+BIND fd=6 op=1 flags=0x0 handle=0 off=0 range=0
+BIND rc=0 errno=28(No space left on device) obj_handle=7
+BIND fd=6 op=1 flags=0x0 handle=0 off=0 range=0
+BIND rc=0 errno=28(No space left on device) obj_handle=8
+BIND fd=6 op=1 flags=0x0 handle=0 off=0 range=0
+BIND rc=0 errno=28(No space left on device) obj_handle=9
+BIND fd=6 op=0 flags=0x1 handle=2022 off=0 range=262144
+BIND rc=0 errno=28(No space left on device) obj_handle=7
+BIND fd=6 op=0 flags=0x1 handle=2023 off=0 range=262144
+BIND rc=0 errno=28(No space left on device) obj_handle=8
+BIND fd=6 op=0 flags=0x1 handle=2024 off=0 range=262144
+BIND rc=0 errno=28(No space left on device) obj_handle=9
+BIND fd=6 op=0 flags=0x1 handle=2025 off=0 range=262144
+BIND rc=0 errno=28(No space left on device) obj_handle=10
+BIND fd=6 op=1 flags=0x0 handle=0 off=0 range=0
+BIND rc=0 errno=0(Success) obj_handle=7
+BIND fd=6 op=1 flags=0x0 handle=0 off=0 range=0
+BIND rc=0 errno=0(Success) obj_handle=8
+BIND fd=6 op=1 flags=0x0 handle=0 off=0 range=0
+BIND rc=0 errno=0(Success) obj_handle=9
+BIND fd=6 op=1 flags=0x0 handle=0 off=0 range=0
+BIND rc=0 errno=0(Success) obj_handle=10
+BIND fd=6 op=1 flags=0x0 handle=0 off=0 range=0
+BIND rc=0 errno=0(Success) obj_handle=2
+BIND fd=6 op=1 flags=0x0 handle=0 off=0 range=0
+BIND rc=0 errno=0(Success) obj_handle=3
+BIND fd=6 op=1 flags=0x0 handle=0 off=0 range=0
+BIND rc=0 errno=0(Success) obj_handle=4
+BIND fd=6 op=1 flags=0x0 handle=0 off=0 range=0
+BIND rc=0 errno=0(Success) obj_handle=5

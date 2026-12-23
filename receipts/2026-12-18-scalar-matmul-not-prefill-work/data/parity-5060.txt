@@ -1,0 +1,10 @@
+Qwen3-4B-4bit          ctx2048  prompt_tokens=1929  steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+Qwen3-4B-4bit          ctx512   prompt_tokens=459   steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+Qwen3.5-2B-MLX-4bit    ctx2048  prompt_tokens=1930  steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+Qwen3.5-2B-MLX-4bit    ctx512   prompt_tokens=460   steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+Qwen3.8-9B-mlx-4Bit    ctx2048  prompt_tokens=1921  steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+Qwen3.8-9B-mlx-4Bit    ctx512   prompt_tokens=451   steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+dsv2lite-4bit          ctx2048  prompt_tokens=1928  steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+dsv2lite-4bit          ctx512   prompt_tokens=458   steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+qwen35-0.8b-4bit       ctx2048  prompt_tokens=1921  steps=128/128 identical_steps=128 first_diff=None ids_equal=True
+qwen35-0.8b-4bit       ctx512   prompt_tokens=451   steps=128/128 identical_steps=128 first_diff=None ids_equal=True

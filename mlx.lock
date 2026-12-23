@@ -1,4 +1,4 @@
-MLX_VERSION=0.32.3
-MLX_COMMIT=9c3d35571ac450a8ecf5c17b4d0e3fac52c08bc8
-MLX_ARCHIVE_URL=https://github.com/ml-explore/mlx/archive/9c3d35571ac450a8ecf5c17b4d0e3fac52c08bc8.tar.gz
-MLX_ARCHIVE_SHA256=3e564bf7a0d5e5bac3a56fc26668cdcedd4a9db9fbfbf2bb6d762632ceb6f65a
+MLX_VERSION=0.33.0
+MLX_COMMIT=e3bfb83227c593f289824ee011d1e13e1f44ceb7
+MLX_ARCHIVE_URL=https://github.com/ml-explore/mlx/archive/e3bfb83227c593f289824ee011d1e13e1f44ceb7.tar.gz
+MLX_ARCHIVE_SHA256=10301139e108dc304c8b7af7bf047608abbba7c52cd0fd49e42d1ae97e5c9c8d

@@ -1,0 +1,3 @@
+decode: dispatches/token=176.0 work-groups/token=36110 prefill-class dispatches/token=0.0 work-groups/token=0
+prefill-class kernels in decode (per token): {}
+submissions in window=252 per token=4.00; with a prefill-class kernel: 0; work-groups per submission median=9748 max=15520

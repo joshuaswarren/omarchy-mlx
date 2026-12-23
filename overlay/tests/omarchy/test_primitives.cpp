@@ -2891,7 +2891,7 @@ TEST_CASE("scaled_dot_product_attention matches a batched matmul reference") {
   constexpr float scale = 0.25f;
 
   array attention = fast::scaled_dot_product_attention(
-      q, k, v, scale, "", std::nullopt, std::nullopt, false, stream);
+      q, k, v, scale, -1, "", std::nullopt, std::nullopt, false, stream);
   std::string blocked = evaluation_error(attention);
   REQUIRE(blocked.empty());
 
@@ -2961,7 +2961,7 @@ TEST_CASE(
   // broadcasts the kv view, so the scores matmul runs at rank 5 with a
   // stride-0 batch axis.
   array attention = fast::scaled_dot_product_attention(
-      q, k, v, scale, "", std::nullopt, std::nullopt, false, stream);
+      q, k, v, scale, -1, "", std::nullopt, std::nullopt, false, stream);
   std::string blocked = evaluation_error(attention);
   REQUIRE(blocked.empty());
 
@@ -3015,7 +3015,7 @@ TEST_CASE(
   array k_bf16 = astype(k, bfloat16, stream);
   array v_bf16 = astype(v, bfloat16, stream);
   array attention_bf16 = fast::scaled_dot_product_attention(
-      q_bf16, k_bf16, v_bf16, scale, "", std::nullopt, std::nullopt, false,
+      q_bf16, k_bf16, v_bf16, scale, -1, "", std::nullopt, std::nullopt, false,
       stream);
   std::string blocked_bf16 = evaluation_error(attention_bf16);
   REQUIRE(blocked_bf16.empty());
@@ -3113,7 +3113,7 @@ TEST_CASE("cold-cache GQA decode matmul runs over cache slice views") {
       q,
       state1,
       state1,
-      scale,
+      scale, -1,
       "causal",
       std::nullopt,
       std::nullopt,
@@ -3182,7 +3182,7 @@ TEST_CASE("cold-cache GQA decode matmul runs over cache slice views") {
           q,
           state2,
           state2,
-          scale,
+          scale, -1,
           "causal",
           std::nullopt,
           std::nullopt,
@@ -3243,7 +3243,7 @@ TEST_CASE("causal scaled_dot_product_attention masks future keys") {
   // 0 for attended positions and -1e30 for future keys, with no Select
   // against the dtype minimum.
   array attention = fast::scaled_dot_product_attention(
-      q, k, v, scale, "causal", std::nullopt, std::nullopt, false, stream);
+      q, k, v, scale, -1, "causal", std::nullopt, std::nullopt, false, stream);
   std::string blocked = evaluation_error(attention);
   REQUIRE(blocked.empty());
 
@@ -3346,9 +3346,9 @@ TEST_CASE("f16 causal attention equals the additive storage-floor mask bit for b
     array mask(mask_values.begin(), Shape{q_len, k_len}, float16);
     const float scale = 0.125f;
     array causal = fast::scaled_dot_product_attention(
-        q, k, v, scale, "causal", std::nullopt, std::nullopt, false, stream);
+        q, k, v, scale, -1, "causal", std::nullopt, std::nullopt, false, stream);
     array masked = fast::scaled_dot_product_attention(
-        q, k, v, scale, "", mask, std::nullopt, false, stream);
+        q, k, v, scale, -1, "", mask, std::nullopt, false, stream);
     eval(causal, masked);
     const uint16_t* a = causal.data<uint16_t>();
     const uint16_t* b = masked.data<uint16_t>();
@@ -3507,7 +3507,7 @@ TEST_CASE(
       array(v_values.begin(), Shape{1, 2, 41, 64}, float32), float16, stream);
 
   array attention = fast::scaled_dot_product_attention(
-      q, k, v, scale, "", std::nullopt, std::nullopt, false, stream);
+      q, k, v, scale, -1, "", std::nullopt, std::nullopt, false, stream);
   std::string blocked = evaluation_error(attention);
   REQUIRE(blocked.empty());
   auto expected = host_attention_f64(
@@ -3582,7 +3582,7 @@ TEST_CASE(
   array v = astype(
       array(v_values.begin(), Shape{1, 2, 41, 64}, float32), float16, stream);
   array attention = fast::scaled_dot_product_attention(
-      q, k, v, scale, "causal", std::nullopt, std::nullopt, false, stream);
+      q, k, v, scale, -1, "causal", std::nullopt, std::nullopt, false, stream);
   std::string blocked = evaluation_error(attention);
   REQUIRE(blocked.empty());
   auto expected = host_attention_f64(
@@ -3655,7 +3655,7 @@ TEST_CASE(
   array v = astype(
       array(v_values.begin(), Shape{1, 2, 41, 64}, float32), bfloat16, stream);
   array attention = fast::scaled_dot_product_attention(
-      q, k, v, scale, "", std::nullopt, std::nullopt, false, stream);
+      q, k, v, scale, -1, "", std::nullopt, std::nullopt, false, stream);
   std::string blocked = evaluation_error(attention);
   REQUIRE(blocked.empty());
   auto expected = host_attention_f64(
@@ -5746,7 +5746,7 @@ TEST_CASE("quantized matmul matches dequant and host references") {
         /*transpose=*/true,
         group_size,
         bits,
-        "affine",
+        "affine", std::nullopt,
         stream);
     std::string blocked = evaluation_error(out);
     REQUIRE(blocked.empty());
@@ -5839,7 +5839,7 @@ TEST_CASE("quantized matmul split by output columns is bit identical") {
       for (int copy = 0; copy < 6; ++copy) {
         decoys.push_back(quantized_matmul(
             decoy_x, w_words, w_scales, w_biases, /*transpose=*/true, group_size,
-            bits, "affine", stream));
+            bits, "affine", std::nullopt, stream));
         REQUIRE(evaluation_error(decoys.back()).empty());
       }
       REQUIRE(readback_f32(stream, decoys.front()) != expected);
@@ -5850,7 +5850,7 @@ TEST_CASE("quantized matmul split by output columns is bit identical") {
     const uint64_t submissions_before = counters.vk_submissions.load();
     array out = quantized_matmul(
         x, w_words, w_scales, w_biases, /*transpose=*/true, group_size, bits,
-        "affine", stream);
+        "affine", std::nullopt, stream);
     REQUIRE(evaluation_error(out).empty());
     Run result;
     result.values = readback_f32(stream, out);
@@ -5964,7 +5964,7 @@ TEST_CASE("quantized matmul runs f16 and bf16 activations") {
         /*transpose=*/true,
         group_size,
         bits,
-        "affine",
+        "affine", std::nullopt,
         stream);
     std::string blocked = evaluation_error(out);
     REQUIRE(blocked.empty());
@@ -6077,7 +6077,7 @@ TEST_CASE("quantized matmul binds affine streams at storage offsets") {
         /*transpose=*/true,
         group_size,
         bits,
-        "affine",
+        "affine", std::nullopt,
         stream);
     std::string blocked = evaluation_error(out);
     REQUIRE(blocked.empty());
@@ -6092,7 +6092,7 @@ TEST_CASE("quantized matmul binds affine streams at storage offsets") {
         /*transpose=*/true,
         group_size,
         bits,
-        "affine",
+        "affine", std::nullopt,
         stream);
     std::string blocked_zero = evaluation_error(out_zero);
     REQUIRE(blocked_zero.empty());
@@ -6130,7 +6130,7 @@ TEST_CASE("quantized matmul pins named errors outside the linear shape") {
   std::vector<uint32_t> words7(4 * 28, 0x33221100u);
   array w7(words7.begin(), Shape{4, 28}, uint32);
   std::string mode_error = evaluation_error(
-      quantized_matmul(x, w7, sb4, sb4, true, 32, 7, "affine", stream));
+      quantized_matmul(x, w7, sb4, sb4, true, 32, 7, "affine", std::nullopt, stream));
   CHECK(mode_error.find("QuantizedMatmul bits") != std::string::npos);
 
   // Every x element is 0.5 and the pinned word 0x33221100 holds the
@@ -6138,7 +6138,7 @@ TEST_CASE("quantized matmul pins named errors outside the linear shape") {
   // transposed K=128 dot product is 0.5 * (192 + 128) * 0.03125 = 5.
   // Group size 128 computes now (e286c0b).
   check_values(
-      quantized_matmul(x, w4, sb1, sb1, true, 128, 4, "affine", stream),
+      quantized_matmul(x, w4, sb1, sb1, true, 128, 4, "affine", std::nullopt, stream),
       std::vector<float>(2 * 4, 5.0f),
       stream,
       1e-5);
@@ -6158,7 +6158,7 @@ TEST_CASE("quantized matmul pins named errors outside the linear shape") {
     }
   }
   check_values(
-      quantized_matmul(x, w_nt, sb_nt, sb_nt, false, 32, 4, "affine", stream),
+      quantized_matmul(x, w_nt, sb_nt, sb_nt, false, 32, 4, "affine", std::nullopt, stream),
       nt_expected,
       stream,
       1e-5);
@@ -6171,7 +6171,7 @@ TEST_CASE("quantized matmul pins named errors outside the linear shape") {
   array wb(batched_words.begin(), Shape{2, 4, 16}, uint32);
   array sbb(batched_params.begin(), Shape{2, 4, 4}, float32);
   check_values(
-      quantized_matmul(xb, wb, sbb, sbb, true, 32, 4, "affine", stream),
+      quantized_matmul(xb, wb, sbb, sbb, true, 32, 4, "affine", std::nullopt, stream),
       std::vector<float>(2 * 2 * 4, 5.0f),
       stream,
       1e-5);
@@ -6186,7 +6186,7 @@ TEST_CASE("quantized matmul pins named errors outside the linear shape") {
   array wide(wide_values.begin(), Shape{128, 4}, float32);
   array x_view = transpose(wide);
   array qmm_view = quantized_matmul(
-      x_view, w4, sb4, sb4, true, 32, 4, "affine", stream);
+      x_view, w4, sb4, sb4, true, 32, 4, "affine", std::nullopt, stream);
   const Shape qmm_view_shape({4, 4});
   CHECK_EQ(qmm_view.shape(), qmm_view_shape);
   qmm_view.eval();
@@ -6731,7 +6731,7 @@ TEST_CASE("fp qmm serves batched weight layouts against hand-packed oracles") {
         transposed,
         group_size,
         bits,
-        mode,
+        mode, std::nullopt,
         stream);
     CHECK_EQ(y.shape(), Shape{batch, x_rows_per_slice, n});
     check_values(std::move(y), expected, stream, epsilon);
@@ -6889,7 +6889,7 @@ TEST_CASE("affine quantize bfloat16 matches the f32-math bf16-store oracle") {
         true,
         group_size,
         bits_int,
-        "affine",
+        "affine", std::nullopt,
         stream);
     REQUIRE_EQ(y.dtype(), bfloat16);
     REQUIRE_EQ(y.shape(), Shape{rows, rows});
@@ -6925,7 +6925,7 @@ TEST_CASE("rank-1 quantized mat-vec matches the rank-2 oracle") {
   array sb(params.begin(), Shape{128, 1}, float32);
   std::vector<float> x_values(128, 0.5f);
   array x(x_values.begin(), Shape{128}, float32);
-  array y = quantized_matmul(x, w, sb, sb, false, 128, 4, "affine", stream);
+  array y = quantized_matmul(x, w, sb, sb, false, 128, 4, "affine", std::nullopt, stream);
   CHECK_EQ(y.shape(), Shape{128});
   constexpr int codes[8] = {0, 0, 1, 1, 2, 2, 3, 3};
   std::vector<float> expected;
@@ -7266,7 +7266,7 @@ void check_fp_mode(
         /*transpose=*/true,
         group_size,
         bits,
-        mode,
+        mode, std::nullopt,
         stream);
     std::string blocked = evaluation_error(out);
     REQUIRE(blocked.empty());
@@ -9152,8 +9152,9 @@ TEST_CASE("extreme row reduce matches serial kernels bit for bit") {
                   serial_out.data<void>(),
                   fast_out.nbytes()),
               0);
-          CHECK(fast_count >= 1u);
-          CHECK(fast_count <= serial_count);
+          // Rows > 16384 split across two dispatches (chunk + combine);
+          // shorter rows keep a single ReduceRowExtreme dispatch.
+          CHECK_EQ(fast_count, n > 16384 ? 2u : 1u);
         }
       }
     }
@@ -9642,9 +9643,9 @@ TEST_CASE("dequantize byte-packed affine and FP modes honor non-zero weight offs
       REQUIRE(wq_s.offset() > 0);
 
       array ref = quantized_matmul(
-          x_bf, wq_s, sc_s, bi_s, false, 64, bits, "affine", cpu);
+          x_bf, wq_s, sc_s, bi_s, false, 64, bits, "affine", std::nullopt, cpu);
       array got = quantized_matmul(
-          x_bf, wq_s, sc_s, bi_s, false, 64, bits, "affine", gpu);
+          x_bf, wq_s, sc_s, bi_s, false, 64, bits, "affine", std::nullopt, gpu);
       check_match(
           got, ref, 0.25f, "qmm bf16 transpose=false bits=" + std::to_string(bits));
     }

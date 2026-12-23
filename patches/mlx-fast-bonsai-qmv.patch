@@ -12,10 +12,10 @@ Subject: [PATCH] bonsai qmv fast op skeleton
  5 files changed, 549 insertions(+)
 
 diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
-index c37515f..695a697 100644
+index 1121d23..59fb861 100644
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -193,6 +193,11 @@ NO_GPU_MULTI(GatedDeltaUpdate)
+@@ -212,6 +212,11 @@ NO_GPU_MULTI(GatedDeltaUpdateVJP)
  NO_GPU_MULTI(ConvertFP8)
  NO_GPU_MULTI(Quantize)
  NO_GPU_MULTI(CustomKernel)
@@ -28,10 +28,10 @@ index c37515f..695a697 100644
  
  namespace distributed {
 diff --git a/mlx/fast.cpp b/mlx/fast.cpp
-index add78fa..93ddfd9 100644
+index e4e7273..caa28a1 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -1192,4 +1192,302 @@ bool ConvertFP8::is_equivalent(const Primitive& other) const {
+@@ -2298,4 +2298,302 @@ bool ConvertFP8::is_equivalent(const Primitive& other) const {
    return to_fp8_ == a_other.to_fp8_;
  }
  
@@ -335,10 +335,10 @@ index add78fa..93ddfd9 100644
 +
  } // namespace mlx::core::fast
 diff --git a/mlx/fast.h b/mlx/fast.h
-index 14a46de..7a39813 100644
+index 86bde45..6fe5bf0 100644
 --- a/mlx/fast.h
 +++ b/mlx/fast.h
-@@ -117,4 +117,56 @@ MLX_API std::vector<array> precompiled_cuda_kernel(
+@@ -294,6 +294,58 @@ MLX_API std::vector<array> precompiled_cuda_kernel(
      bool ensure_row_contiguous = false,
      StreamOrDevice s = {});
  
@@ -395,11 +395,13 @@ index 14a46de..7a39813 100644
 +    StreamOrDevice s = {});
 +
  } // namespace mlx::core::fast
+ 
+ // Fused RMSNorm + SwiGLU gate for the GDN decode chain.
 diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
-index cef13bb..d909137 100644
+index 03cd928..13372f2 100644
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -531,4 +531,134 @@ class CustomKernel : public Primitive {
+@@ -898,4 +898,134 @@ class CustomKernel : public Primitive {
    CompileOptions::Data compile_options_;
  };
  
@@ -535,10 +537,10 @@ index cef13bb..d909137 100644
 +
  } // namespace mlx::core::fast
 diff --git a/python/src/fast.cpp b/python/src/fast.cpp
-index c388980..70f243b 100644
+index cd7b1df..3074629 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -749,4 +749,80 @@ void init_fast(nb::module_& parent_module) {
+@@ -1097,4 +1097,80 @@ void init_fast(nb::module_& parent_module) {
             before the kernel runs. Default: ``False``.
          stream (mx.stream, optional): Stream to run the kernel on. Default: ``None``.
        )pbdoc");
@@ -619,6 +621,3 @@ index c388980..70f243b 100644
 +                dequantized output of shape and dtype
 +        )");
  }
--- 
-2.39.5
-

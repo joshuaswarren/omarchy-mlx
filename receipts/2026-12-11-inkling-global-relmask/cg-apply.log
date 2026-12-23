@@ -1,0 +1,183 @@
+mlx-lm patch series: patches/mlx-lm-0.32
+patching file mlx_lm/server.py
+applied: mlx-lm-tool-call-arguments.patch
+patching file mlx_lm/tool_parsers/qwen3_coder.py
+applied: mlx-lm-qwen3-coder-untyped-args.patch
+patching file mlx_lm/server.py
+applied: mlx-lm-max-tokens-min-one.patch
+patching file mlx_lm/server.py
+Hunk #3 succeeded at 241 (offset 1 line).
+Hunk #4 succeeded at 765 (offset 1 line).
+Hunk #5 succeeded at 881 (offset 1 line).
+Hunk #6 succeeded at 963 (offset 1 line).
+Hunk #7 succeeded at 1012 (offset 1 line).
+applied: mlx-lm-server-skip-logprob-read.patch
+patching file mlx_lm/server.py
+Hunk #1 succeeded at 663 (offset 11 lines).
+Hunk #2 succeeded at 843 (offset 18 lines).
+Hunk #3 succeeded at 874 (offset 18 lines).
+Hunk #4 succeeded at 944 (offset 24 lines).
+Hunk #5 succeeded at 1088 (offset 30 lines).
+Hunk #6 succeeded at 1455 (offset 36 lines).
+Hunk #7 succeeded at 1526 (offset 36 lines).
+Hunk #8 succeeded at 1540 (offset 36 lines).
+Hunk #9 succeeded at 1561 (offset 36 lines).
+Hunk #10 succeeded at 1668 (offset 36 lines).
+applied: mlx-lm-generation-failure.patch
+patching file mlx_lm/server.py
+Hunk #1 succeeded at 895 (offset 35 lines).
+Hunk #2 succeeded at 947 (offset 41 lines).
+applied: mlx-lm-release-finished.patch
+patching file mlx_lm/models/gated_delta.py
+applied: mlx-lm-gated-delta-fast-route.patch
+patching file mlx_lm/models/gated_delta.py
+applied: mlx-lm-gated-delta-fast-route-repeat.patch
+patching file mlx_lm/models/gated_delta.py
+applied: mlx-lm-gated-delta-raw.patch
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/models/cache.py (mlx-lm 0.32 line)
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/models/cache.py
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/models/cache.py
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/models/cache.py
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/models/cache.py
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/models/gemma4_text.py
+patching file mlx_lm/generate.py
+applied: mlx-lm-greedy-prune.patch
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/generate.py
+patching file mlx_lm/models/gated_delta.py
+applied: mlx-lm-qwen35-qk-scaled.patch
+patching file mlx_lm/models/qwen3_5.py
+applied: mlx-lm-qwen35-gdn-conv.patch
+patching file mlx_lm/models/qwen3_5.py
+applied: mlx-lm-conv-silu.patch
+patching file mlx_lm/models/qwen3_next.py
+applied: mlx-lm-qwen35-gated-norm.patch
+patching file mlx_lm/generate.py
+Hunk #1 succeeded at 6 (offset 1 line).
+Hunk #2 succeeded at 585 (offset 89 lines).
+Hunk #3 succeeded at 648 (offset 89 lines).
+applied: mlx-lm-ttft-early-submit.patch
+conv-ring: OFF (set MLX_OMARCHY_CONV_RING=1 to enable)
+patching file mlx_lm/models/qwen3_5.py
+applied: mlx-lm-last-logits.patch
+patching file mlx_lm/models/qwen3.py
+applied: mlx-lm-last-logits-qwen3.patch
+patching file mlx_lm/generate.py
+Hunk #1 succeeded at 50 (offset 2 lines).
+Hunk #2 succeeded at 229 (offset 2 lines).
+Hunk #3 succeeded at 528 (offset 160 lines).
+Hunk #4 succeeded at 591 (offset 160 lines).
+applied: mlx-lm-prefill-step-memory.patch
+patching file mlx_lm/generate.py
+applied: mlx-lm-fence-step-cap.patch
+patching file mlx_lm/generate.py
+Hunk #2 succeeded at 124 (offset 17 lines).
+Hunk #3 succeeded at 643 (offset 94 lines).
+Hunk #4 succeeded at 652 (offset 94 lines).
+Hunk #5 succeeded at 756 (offset 94 lines).
+patching file mlx_lm/models/cache.py
+applied: mlx-lm-kv-presize.patch
+patching file mlx_lm/models/bitlinear_layers.py
+applied: mlx-lm-bitlinear-cpu-fallback.patch
+patching file mlx_lm/models/bitlinear_layers.py
+applied: mlx-lm-bitlinear-fp32.patch
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/models/qwen3_next.py
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/models/qwen3_5.py
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/models/qwen3.py
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/models/gated_delta.py
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/models/qwen3_5.py
+hc-mix: no qwen4_exp/layers.py - skipped
+moe-combine: no qwen4_exp/layers.py - skipped
+qwen4-loop: no qwen4_exp/model.py - skipped
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/models/qwen3_next.py
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/models/qwen3.py
+patching file mlx_lm/generate.py
+Hunk #2 succeeded at 791 (offset 94 lines).
+Hunk #3 succeeded at 868 (offset 94 lines).
+Hunk #4 succeeded at 878 (offset 94 lines).
+Hunk #5 succeeded at 892 (offset 94 lines).
+Hunk #6 succeeded at 914 (offset 94 lines).
+Hunk #7 succeeded at 984 (offset 94 lines).
+Hunk #8 succeeded at 1010 (offset 94 lines).
+Hunk #9 succeeded at 1074 (offset 94 lines).
+Hunk #10 succeeded at 1181 (offset 94 lines).
+applied: mlx-lm-speculative-verify.patch
+patching file mlx_lm/generate.py
+Hunk #1 succeeded at 803 (offset 94 lines).
+patching file mlx_lm/models/qwen3_5.py
+Hunk #1 succeeded at 32 (offset 27 lines).
+applied: mlx-lm-gdn-verify-seq.patch
+patching file mlx_lm/generate.py
+Hunk #1 succeeded at 928 (offset 94 lines).
+applied: mlx-lm-spec-split-rows.patch
+readback-chunk: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+deferred-token-yield: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+mlx-audio patch series: mlx_audio not installed; skipped
+patching file mlx_lm/server.py
+Hunk #1 succeeded at 1154 (offset 11 lines).
+Hunk #2 succeeded at 1164 (offset 11 lines).
+Hunk #3 succeeded at 1198 (offset 11 lines).
+Hunk #4 succeeded at 1772 (offset 11 lines).
+Hunk #5 succeeded at 1787 (offset 11 lines).
+Hunk #6 succeeded at 1819 (offset 11 lines).
+Hunk #7 succeeded at 1883 (offset 11 lines).
+Hunk #8 succeeded at 1896 (offset 11 lines).
+Hunk #9 succeeded at 1925 (offset 11 lines).
+Hunk #10 succeeded at 2093 (offset 11 lines).
+applied: mlx-lm-server-alias-key.patch
+patching file mlx_lm/kernels/__init__.py
+patching file mlx_lm/kernels/common.py
+patching file mlx_lm/kernels/bitlinear.py
+patching file mlx_lm/kernels/expert_routing.py
+patching file mlx_lm/layers/__init__.py
+patching file mlx_lm/layers/common.py
+patching file mlx_lm/layers/distributed.py
+patching file mlx_lm/layers/moe.py
+patching file mlx_lm/models/inkling2/__init__.py
+patching file mlx_lm/models/inkling2/checkpoint.py
+patching file mlx_lm/models/inkling2/config.py
+patching file mlx_lm/models/inkling2/kernels.py
+patching file mlx_lm/models/inkling2/processor.py
+patching file mlx_lm/models/inkling2/vision.py
+patching file mlx_lm/models/inkling2/layers.py
+patching file mlx_lm/models/inkling2/model.py
+patching file mlx_lm/utils.py
+applied: mlx-lm-inkling2-loop.patch
+patching file mlx_lm/utils.py
+applied: mlx-lm-load-global-scale.patch
+patching file mlx_lm/models/inkling2/mtp.py
+patching file mlx_lm/models/inkling2/model.py
+patching file mlx_lm/models/inkling2/layers.py
+Hunk #1 succeeded at 607 (offset 56 lines).
+Hunk #2 succeeded at 1212 (offset 56 lines).
+applied: mlx-lm-inkling2-mtp.patch
+patching file mlx_lm/models/cache.py
+Hunk #1 succeeded at 552 (offset 2 lines).
+Hunk #2 succeeded at 928 (offset -24 lines).
+Hunk #3 succeeded at 952 (offset 29 lines).
+patching file mlx_lm/models/inkling2/layers.py
+Hunk #1 succeeded at 499 (offset 60 lines).
+applied: mlx-lm-inkling2-q8kv.patch
+patching file mlx_lm/models/inkling2/layers.py
+applied: mlx-lm-inkling2-q8kv-routing.patch
+patching file mlx_lm/models/inkling2/layers.py
+applied: mlx-lm-inkling2-q8kv-multitoken.patch
+patching file mlx_lm/models/inkling2/layers.py
+Hunk #1 succeeded at 643 (offset 92 lines).
+applied: mlx-lm-inkling2-relattn.patch
+patching file mlx_lm/models/inkling2/layers.py
+applied: mlx-lm-inkling2-qkvrg-tau.patch
+patching file mlx_lm/models/inkling2/layers.py
+applied: mlx-lm-inkling2-conv-4dim.patch
+patching file mlx_lm/models/inkling2/loopahead.py
+patching file mlx_lm/models/inkling2/model.py
+applied: mlx-lm-inkling2-loopahead.patch
+patching file mlx_lm/models/inkling2/layers.py
+applied: mlx-lm-inkling2-kv-conv-norm.patch
+patching file mlx_lm/models/inkling2/layers.py
+applied: mlx-lm-inkling2-relmask-norm.patch
+patching file mlx_lm/models/inkling2/layers.py
+applied: mlx-lm-inkling2-conv-sdpa.patch
+patching file mlx_lm/models/inkling2/layers.py
+applied: mlx-lm-inkling2-global-relmask-norm.patch
+deferred-yield-timing: 0.31.3 series only; skipped on patches/mlx-lm-0.32
+patched: [home]/scratch/work/cra/venv-cg/lib/python3.14/site-packages/mlx_lm/server.py

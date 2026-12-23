@@ -3,6 +3,8 @@
 
 #include "mlx/backend/omarchy/compiled.h"
 
+#include "mlx/backend/omarchy/device.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -195,7 +197,7 @@ void eval_compiled_tape(
   // tape-wide use count (references by other nodes plus the output
   // flag), and whether the node is a tape output. Measurement
   // instrument for the elementwise-chain census; off by default.
-  if (const char* census_path = std::getenv("MLX_OMARCHY_TAPE_CENSUS")) {
+  if (const char* census_path = omarchy::env_str("MLX_OMARCHY_TAPE_CENSUS")) {
     static FILE* census_out = std::fopen(census_path, "a");
     if (census_out) {
       std::unordered_map<std::uintptr_t, int> uses;
@@ -336,6 +338,16 @@ void eval_compiled_tape(
     }
     return true;
   };
+  // Per-tape prefill latch, same contract as eval.cpp's g_prefill_latch:
+  // once a pure-prefill batch in the tape records a flagged kernel (no
+  // 1-token gather decode kernels in it), the rest of the tape's batches
+  // take prefill_budget. Kernel-name flagging alone leaves Inkling-style
+  // prefill legs a mixed 15000/100000 cadence (-15% vs the uniform-15000
+  // shape on G17C). The pure-prefill arming keeps MoE decode tapes
+  // unlatched: they dispatch stray QmmPrefillCoopmat* tiles inside the
+  // same batches as GatherQmm* gathers, and arming on those would mask
+  // the MoE budgets (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
+  bool tape_has_prefill = false;
   for (const auto& node : tape) {
     if (!node.has_primitive()) {
       // A constant the tracer stored in the tape carries its own data.
@@ -394,6 +406,21 @@ void eval_compiled_tape(
         if (!resolve_inputs(node, node_inputs)) {
           unresolved_tape_input(primitive);
         }
+      }
+      // A refused member may still head a fresh chain: an AsType
+      // cast-edge member can never extend the open chain (its leaf
+      // dtype differs by definition), but it opens a chain that folds
+      // the cast into the following elementwise run's dispatch. Retry
+      // once on the closed chain; a tape output stays a tail.
+      if (chain->try_add(
+              node,
+              node_inputs,
+              must_materialize.find(node.id()) !=
+                  must_materialize.end())) {
+        if (chain->tail_is_tape_output()) {
+          close_chain();
+        }
+        continue;
       }
     } else {
       // Gate off: the pre-chain resolution, byte for byte - no chain
@@ -484,6 +511,9 @@ void eval_compiled_tape(
     // waits on this stream's previous completion, and the scheduler task
     // opened for the tape's batch in eval() stays balanced (its one
     // completion handler rides the first submission).
+    tape_has_prefill = tape_has_prefill ||
+        (encoder.batch_has_prefill() && !encoder.batch_has_moe_gather() &&
+         !encoder.batch_has_moe_gather_q4());
     if (per_node_submit ||
         omarchy::batch_over_budget(
             encoder.nodes(),
@@ -491,9 +521,9 @@ void eval_compiled_tape(
             omarchy::batch_node_budget(),
             omarchy::batch_work_budget(
                 encoder.device().hardware_capabilities().device_name,
-                encoder.batch_has_prefill(),
-                encoder.batch_has_moe_gather(),
-                encoder.batch_has_moe_gather_q4()))) {
+                tape_has_prefill || encoder.batch_has_prefill(),
+                !tape_has_prefill && encoder.batch_has_moe_gather(),
+                !tape_has_prefill && encoder.batch_has_moe_gather_q4()))) {
       encoder.commit("compiled_batch_over_budget");
     }
   }

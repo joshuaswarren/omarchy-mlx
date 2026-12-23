@@ -1,0 +1,444 @@
+# mlx-omarchy original, not an upstream backport: nothing to drop at an mlx-lm pin.
+# mlx-lm is MIT licensed; this patch changes no upstream license or notice.
+diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
+index 9cc9ee4..111d3d7 100644
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -332,6 +332,19 @@ def setup_arg_parser():
+         help="Group size for KV cache quantization.",
+         default=64,
+     )
++    parser.add_argument(
++        "--seal-kv",
++        action="store_true",
++        help="Use SealKV sealed-block mean subtraction on the quantized KV "
++        "cache (arXiv:2612.02036). Requires --kv-bits.",
++    )
++    parser.add_argument(
++        "--kv-vbits",
++        type=int,
++        default=None,
++        help="Value-cache bit width for asymmetric SealKV caches "
++        "(e.g. --kv-bits 4 --kv-vbits 2 for K4V2). Default: same as --kv-bits.",
++    )
+     parser.add_argument(
+         "--quantized-kv-start",
+         help="When --kv-bits is set, start quantizing the KV cache "
+@@ -426,11 +439,31 @@ class GenerationResponse:
+     finish_reason: Optional[str] = None
+ 
+ 
++_SEAL_KV = False
++_SEAL_KV_VBITS = None
++
++
++def configure_seal_kv(enabled: bool, v_bits=None):
++    """mlx-omarchy: enable SealKV (arXiv:2612.02036) sealed-block mean
++    subtraction for quantized KV caches. When enabled, ``--kv-bits``
++    converts caches to :class:`SealedQuantizedKVCache`; ``v_bits`` gives
++    the value-cache width for asymmetric caches (K4V2: bits=4, v_bits=2)."""
++    global _SEAL_KV, _SEAL_KV_VBITS
++    _SEAL_KV = enabled
++    _SEAL_KV_VBITS = v_bits if enabled else None
++
++
+ def maybe_quantize_kv_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_bits):
+     if kv_bits is None:
+         return
+     for e, c in enumerate(prompt_cache):
+-        if hasattr(c, "to_quantized") and c.offset >= quantized_kv_start:
++        if c.offset < quantized_kv_start:
++            continue
++        if _SEAL_KV and hasattr(c, "to_sealed"):
++            prompt_cache[e] = c.to_sealed(
++                group_size=kv_group_size, bits=kv_bits, v_bits=_SEAL_KV_VBITS
++            )
++        elif hasattr(c, "to_quantized"):
+             prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
+ 
+ 
+@@ -2670,6 +2703,7 @@ def main():
+         xtc_threshold=args.xtc_threshold,
+         xtc_special_tokens=tokenizer.encode("\n") + list(tokenizer.eos_token_ids),
+     )
++    configure_seal_kv(getattr(args, "seal_kv", False), getattr(args, "kv_vbits", None))
+     response = generate(
+         model,
+         tokenizer,
+diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
+index e91620c..6984226 100644
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -336,6 +336,338 @@ class QuantizedKVCache(_BaseCache):
+     def nbytes(self):
+         return tree_reduce(lambda a, x: a + x.nbytes, (self.keys, self.values), 0)
+ 
++class SealedQuantizedKVCache(_BaseCache):
++    """SealKV (arXiv:2612.02036) phase 1: block-mean subtraction (BMS).
++
++    Incoming KV are held in a raw tail until a full block of ``block`` tokens
++    has arrived; each block then shares a per-channel offset (the block mean,
++    itself 4-bit quantized with a bf16 scale) that is subtracted before
++    affine quantization. ``keys_and_values`` reconstructs dense K/V
++    (dequantized residual + offset + raw tail) so every attention path
++    consumes it unchanged. ``v_bits`` may differ from ``bits`` for
++    asymmetric caches (e.g. K4V2).
++    """
++
++    step = 256
++    block = 16
++
++    def __init__(self, group_size: int = 64, bits: int = 8, v_bits=None):
++        self.keys = None
++        self.values = None
++        self.k_mean = None
++        self.v_mean = None
++        self.k_tail = None
++        self.v_tail = None
++        self.offset = 0
++        self.sealed_len = 0
++        self.group_size = group_size
++        self.k_bits = bits
++        self.v_bits = v_bits if v_bits is not None else bits
++        self.sealed = True
++
++    @staticmethod
++    def _quant_offset(mu):
++        m = mx.abs(mu).max(axis=-1, keepdims=True).astype(mx.bfloat16) / 7
++        u = mx.clip(mx.round(mu / mx.maximum(m, 1e-30)) + 8, 0, 15)
++        return (m * (u - 8)).astype(mu.dtype)
++
++    def _seal_pending(self):
++        t = self.k_tail.shape[-2]
++        n_full = t // self.block * self.block
++        if not n_full:
++            return
++        B, H = self.k_tail.shape[:2]
++        nb = n_full // self.block
++        blocks, tails = [], []
++        import os
++
++        use_fused_seal = (
++            os.environ.get("MLX_OMARCHY_SEALKV_SEAL_FUSED", "1") != "0"
++            and hasattr(mx.fast, "sealkv_seal_blocks")
++        )
++        for x, bits in ((self.k_tail, self.k_bits), (self.v_tail, self.v_bits)):
++            full, tail = x[..., :n_full, :], x[..., n_full:, :]
++            if use_fused_seal and full.dtype == mx.bfloat16:
++                q, sc, bi, mu = mx.fast.sealkv_seal_blocks(
++                    full,
++                    group_size=self.group_size,
++                    bits=bits,
++                    block_size=self.block,
++                )
++                blocks.append(((q, sc, bi), mu))
++            else:
++                fb = full.reshape(B, H, nb, self.block, -1)
++                mu = self._quant_offset(fb.mean(axis=-2))
++                res = (fb - mu[..., None, :]).reshape(full.shape)
++                blocks.append(
++                    (mx.quantize(res, group_size=self.group_size, bits=bits), mu)
++                )
++            tails.append(tail)
++        (kq, k_mu), (vq, v_mu) = blocks
++        self.k_tail, self.v_tail = tails
++        prev, self.sealed_len = self.sealed_len, self.sealed_len + n_full
++        if self.keys is None or self.sealed_len > self.keys[0].shape[-2]:
++            cap = (self.sealed_len + self.step - 1) // self.step * self.step
++            nbc = cap // self.block
++
++            def grow(a, cap=cap):
++                new = mx.zeros(
++                    (*a.shape[:-2], cap, a.shape[-1]), dtype=a.dtype
++                )
++                new[..., : a.shape[-2], :] = a
++                return new
++
++            def growm(a, nbc=nbc):
++                new = mx.zeros(
++                    (*a.shape[:-2], nbc, a.shape[-1]), dtype=a.dtype
++                )
++                new[..., : a.shape[-2], :] = a
++                return new
++
++            if self.keys is not None:
++                self.keys = tree_map(grow, self.keys)
++                self.values = tree_map(grow, self.values)
++                self.k_mean = growm(self.k_mean)
++                self.v_mean = growm(self.v_mean)
++            else:
++
++                def blank(q):
++                    return tuple(
++                        mx.zeros(
++                            (*a.shape[:-2], cap, a.shape[-1]), dtype=a.dtype
++                        )
++                        for a in q
++                    )
++
++                self.keys, self.values = blank(kq), blank(vq)
++                mshape = (*k_mu.shape[:-2], nbc, k_mu.shape[-1])
++                self.k_mean = mx.zeros(mshape, dtype=k_mu.dtype)
++                self.v_mean = mx.zeros(mshape, dtype=v_mu.dtype)
++        nb_prev = prev // self.block
++        for i in range(len(self.keys)):
++            self.keys[i][..., prev : self.sealed_len, :] = kq[i]
++            self.values[i][..., prev : self.sealed_len, :] = vq[i]
++        self.k_mean[..., nb_prev : nb_prev + nb, :] = k_mu
++        self.v_mean[..., nb_prev : nb_prev + nb, :] = v_mu
++
++    def update_and_fetch(self, keys, values):
++        self.k_tail = (
++            keys
++            if self.k_tail is None
++            else mx.concatenate([self.k_tail, keys], axis=-2)
++        )
++        self.v_tail = (
++            values
++            if self.v_tail is None
++            else mx.concatenate([self.v_tail, values], axis=-2)
++        )
++        self.offset += keys.shape[-2]
++        self._seal_pending()
++        return self.keys_and_values()
++
++    def _dense(self, q, mean, tail, bits):
++        # callers slice q/mean to the intended token count; nb follows
++        # the dequantized row count so block slices work for trim.
++        if q is None:
++            return tail
++        x = mx.dequantize(*q, group_size=self.group_size, bits=bits)
++        n = x.shape[-2]
++        if n == 0:
++            return tail
++        nb = n // self.block
++        x = (
++            x.reshape(*x.shape[:2], nb, self.block, -1)
++            + mean[..., :nb, :][..., :, None, :]
++        )
++        x = x.reshape(*x.shape[:2], n, x.shape[-1])
++        if tail is None or tail.shape[-2] == 0:
++            return x
++        return mx.concatenate([x, tail], axis=-2)
++
++    def keys_and_values(self):
++        n = self.sealed_len
++        nb = n // self.block
++        return (
++            self._dense(
++                tree_map(lambda a: a[..., :n, :], self.keys)
++                if self.keys is not None
++                else None,
++                self.k_mean[..., :nb, :] if self.k_mean is not None else None,
++                self.k_tail,
++                self.k_bits,
++            ),
++            self._dense(
++                tree_map(lambda a: a[..., :n, :], self.values)
++                if self.values is not None
++                else None,
++                self.v_mean[..., :nb, :] if self.v_mean is not None else None,
++                self.v_tail,
++                self.v_bits,
++            ),
++        )
++
++    def is_trimmable(self):
++        return True
++
++    def trim(self, n):
++        n = min(self.offset, n)
++        tail_len = 0 if self.k_tail is None else self.k_tail.shape[-2]
++        while n > tail_len:
++            prev = self.sealed_len - self.block
++            nb = self.sealed_len // self.block
++            self.k_tail = self._dense(
++                tree_map(
++                    lambda a: a[..., prev : self.sealed_len, :], self.keys
++                ),
++                self.k_mean[..., nb - 1 : nb, :],
++                self.k_tail,
++                self.k_bits,
++            )
++            self.v_tail = self._dense(
++                tree_map(
++                    lambda a: a[..., prev : self.sealed_len, :], self.values
++                ),
++                self.v_mean[..., nb - 1 : nb, :],
++                self.v_tail,
++                self.v_bits,
++            )
++            self.sealed_len = prev
++            tail_len += self.block
++        if self.k_tail is not None:
++            t = self.k_tail.shape[-2]
++            self.k_tail = self.k_tail[..., : t - n, :]
++            self.v_tail = self.v_tail[..., : t - n, :]
++        self.offset -= n
++        return n
++
++    def make_mask(self, *args, **kwargs):
++        return create_attention_mask(*args, offset=self.offset, **kwargs)
++
++    def empty(self):
++        return self.offset == 0
++
++    def _fused_env(self) -> bool:
++        import os
++
++        return os.environ.get("MLX_OMARCHY_SEALKV_FUSED", "1") != "0" and hasattr(
++            mx.fast, "sealkv_sdpa_decode"
++        )
++
++    def sealkv_fused_sdpa(self, queries, keys, values, scale, mask, sinks):
++        """Phase 2 fused Vulkan decode/verify SDPA over sealed KV + raw tail.
++
++        Reads the packed quantized residuals, per-block bf16 mean offsets,
++        and unsealed bf16 tail directly in one Split-K kernel without
++        materializing dense K/V. Returns None to fall back to the lazy dense
++        reconstruction whenever shape/dtype/env gates do not match.
++        """
++        if not self._fused_env():
++            return None
++        if (
++            self.sealed_len <= 0
++            or self.keys is None
++            or self.values is None
++            or self.k_mean is None
++            or self.v_mean is None
++        ):
++            return None
++        if self.group_size != 64 or self.block != 16:
++            return None
++        if (self.k_bits, self.v_bits) not in ((4, 4), (8, 8), (4, 2)):
++            return None
++        if queries.dtype != mx.bfloat16 or queries.ndim != 4:
++            return None
++        B, Hq, L, D = queries.shape
++        if B != 1 or L < 1 or L > 8 or D not in (128, 256):
++            return None
++        if isinstance(mask, str):
++            return None
++        n = self.sealed_len
++        nb = n // self.block
++        kq, ks, kb = (x[..., :n, :] for x in self.keys)
++        vq, vs, vb = (x[..., :n, :] for x in self.values)
++        km = self.k_mean[..., :nb, :]
++        vm = self.v_mean[..., :nb, :]
++        kt = (
++            self.k_tail
++            if (self.k_tail is not None and self.k_tail.shape[-2] > 0)
++            else None
++        )
++        vt = (
++            self.v_tail
++            if (self.v_tail is not None and self.v_tail.shape[-2] > 0)
++            else None
++        )
++        return mx.fast.sealkv_sdpa_decode(
++            queries,
++            kq,
++            ks,
++            kb,
++            km,
++            vq,
++            vs,
++            vb,
++            vm,
++            scale=scale,
++            group_size=self.group_size,
++            k_bits=self.k_bits,
++            v_bits=self.v_bits,
++            block_size=self.block,
++            k_tail=kt,
++            v_tail=vt,
++            mask=mask,
++            sinks=sinks,
++        )
++
++    @property
++    def nbytes(self):
++        return sum(
++            [
++                tree_reduce(lambda a, x: a + x.nbytes, self.keys, 0)
++                if self.keys
++                else 0,
++                tree_reduce(lambda a, x: a + x.nbytes, self.values, 0)
++                if self.values
++                else 0,
++                self.k_mean.nbytes if self.k_mean is not None else 0,
++                self.v_mean.nbytes if self.v_mean is not None else 0,
++                self.k_tail.nbytes if self.k_tail is not None else 0,
++                self.v_tail.nbytes if self.v_tail is not None else 0,
++            ]
++        )
++
++    @property
++    def state(self):
++        return (
++            self.keys,
++            self.values,
++            self.k_mean,
++            self.v_mean,
++            self.k_tail,
++            self.v_tail,
++            self.offset,
++            self.sealed_len,
++            self.group_size,
++            self.k_bits,
++            self.v_bits,
++        )
++
++    @state.setter
++    def state(self, v):
++        (
++            self.keys,
++            self.values,
++            self.k_mean,
++            self.v_mean,
++            self.k_tail,
++            self.v_tail,
++            self.offset,
++            self.sealed_len,
++            self.group_size,
++            self.k_bits,
++            self.v_bits,
++        ) = v
++
+ 
+ class KVCache(_BaseCache):
+     step = 256
+@@ -395,6 +727,19 @@ class KVCache(_BaseCache):
+         self.offset -= n
+         return n
+ 
++    def to_sealed(
++        self, group_size: int = 64, bits: int = 4, v_bits=None
++    ) -> SealedQuantizedKVCache:
++        c = SealedQuantizedKVCache(
++            group_size=group_size, bits=bits, v_bits=v_bits
++        )
++        if self.keys is not None and self.offset:
++            c.update_and_fetch(
++                self.keys[..., : self.offset, :],
++                self.values[..., : self.offset, :],
++            )
++        return c
++
+     def to_quantized(self, group_size: int = 64, bits: int = 4) -> QuantizedKVCache:
+         import os
+ 
+--- a/mlx_lm/models/base.py
++++ b/mlx_lm/models/base.py
+@@ -129,6 +129,11 @@
+             bits=cache.bits,
+         )
+     else:
++        fused = getattr(cache, "sealkv_fused_sdpa", None)
++        if fused is not None:
++            out = fused(queries, keys, values, scale, mask, sinks)
++            if out is not None:
++                return out
+         return mx.fast.scaled_dot_product_attention(
+             queries,
+             keys,

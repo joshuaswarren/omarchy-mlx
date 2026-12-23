@@ -15,6 +15,9 @@
 #include <string>
 #include <thread>
 
+#include <sys/syscall.h>
+#include <unistd.h>
+
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/device_local_activations.h"
 #include "mlx/backend/omarchy/encoder.h"
@@ -73,6 +76,47 @@ void poison_freed_buffer(void* data, size_t size) {
   }
 }
 
+// MLX_OMARCHY_NO_CACHE_WIDE (diagnostic): kill the second-chance reuse
+// that accepts any cached block covering the request, restoring the
+// upstream 2x/2-page window. The narrow window misses on tensors that
+// grow a row per decode token and every miss is a driver round-trip.
+// Read per call so tests can scope it with setenv.
+bool cache_wide_disabled() {
+  return env_flag("MLX_OMARCHY_NO_CACHE_WIDE");
+}
+
+// MLX_OMARCHY_ALLOC_STATS (diagnostic): count reuse hits, misses and
+// releases per process; the summary prints to stderr at exit. This is
+// the attribution receipt for the wide-reuse work — it shows whether
+// misses are a drained pool or a size-window miss.
+struct AllocStats {
+  bool enabled{false};
+  uint64_t strict_hits{0}, wide_hits{0}, misses{0}, driver_allocs{0};
+  uint64_t releases{0}, released_bytes{0};
+  uint64_t pool_bytes_at_miss{0};
+  ~AllocStats() {
+    if (enabled) {
+      std::fprintf(
+          stderr,
+          "[omarchy alloc] strict=%llu wide=%llu miss=%llu "
+          "driver=%llu releases=%llu released_mb=%.1f "
+          "avg_pool_at_miss_mb=%.1f\n",
+          (unsigned long long)strict_hits,
+          (unsigned long long)wide_hits,
+          (unsigned long long)misses,
+          (unsigned long long)driver_allocs,
+          (unsigned long long)releases,
+          released_bytes / 1048576.0,
+          misses ? pool_bytes_at_miss / (1048576.0 * misses) : 0.0);
+    }
+  }
+};
+
+AllocStats& alloc_stats() {
+  static AllocStats stats{env_flag("MLX_OMARCHY_ALLOC_STATS")};
+  return stats;
+}
+
 // Retries after the quarantine drain and cache clear when vkAllocateMemory
 // reports OOM: spaced attempts give a driver that uncharges closed GEM
 // objects asynchronously time to catch up (#435).
@@ -81,7 +125,7 @@ constexpr auto kOomRetrySettle = std::chrono::seconds(3);
 
 // Test-only hook: simulate one or more vkAllocateMemory OOM results.
 bool consume_test_oom() {
-  const char* env = std::getenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  const char* env = omarchy::env_str("MLX_OMARCHY_TEST_OOM_REMAINING");
   if (env == nullptr || *env == '\0') {
     return false;
   }
@@ -103,7 +147,7 @@ bool consume_test_oom() {
 // so runtime tests can verify timeout handling, in-flight lifetime
 // preservation, and late-completion recovery on real Vulkan drivers.
 bool consume_test_staging_timeout() {
-  const char* env = std::getenv("MLX_OMARCHY_TEST_STAGING_TIMEOUT");
+  const char* env = omarchy::env_str("MLX_OMARCHY_TEST_STAGING_TIMEOUT");
   if (env == nullptr || *env == '\0') {
     return false;
   }
@@ -216,42 +260,73 @@ void Device::upload_weights(
   if (weight_staging_in_flight_) {
     throw std::runtime_error("[omarchy] previous weight upload did not complete");
   }
-  if (weight_staging_ == VK_NULL_HANDLE) {
-    const auto staging = make_weight_buffer(*this, kWeightStagingBytes, true, 0);
-    weight_staging_ = staging.buffer;
-    weight_staging_memory_ = staging.memory;
-    weight_staging_data_ = staging.data;
-    weight_staging_coherent_ = staging.coherent;
-  }
-  auto* data = static_cast<char*>(weight_staging_data_);
+  // Ping-pong staging: the host fills slot A while the device copies out of
+  // slot B, so each 4 MiB chunk serializes on max(host fill, device copy)
+  // instead of fill + copy + join. A slot is refilled only after its
+  // submission's completion value drains.
+  uint64_t slot_completion[2] = {0, 0};
   size_t copies = 0;
-  for (size_t offset = 0; offset < bytes;) {
-    const auto chunk = weight_upload_chunk(bytes, offset);
-    reader.read(data, chunk.read_bytes, file_offset + offset);
-    std::memset(data + chunk.read_bytes, 0, chunk.copy_bytes - chunk.read_bytes);
-    if (!weight_staging_coherent_) {
-      VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-      range.memory = weight_staging_memory_;
-      range.size = VK_WHOLE_SIZE;
-      VKX_CHECK(vk::device_table().FlushMappedMemoryRanges(device_, 1, &range));
+  uint32_t slot = 0;
+  InFlightFlag in_flight(weight_staging_in_flight_);
+  try {
+    for (size_t offset = 0; offset < bytes;) {
+      const auto chunk = weight_upload_chunk(bytes, offset);
+      if (weight_staging_[slot] == VK_NULL_HANDLE) {
+        const auto staging =
+            make_weight_buffer(*this, kWeightStagingBytes, true, 0);
+        weight_staging_[slot] = staging.buffer;
+        weight_staging_memory_[slot] = staging.memory;
+        weight_staging_data_[slot] = staging.data;
+        weight_staging_coherent_[slot] = staging.coherent;
+      }
+      if (slot_completion[slot] != 0) {
+        // The device may still be reading this slot's mapped bytes; join
+        // that submission before overwriting them. Flush deferred signal
+        // producers first so a queued producer cannot stall the wait -
+        // the same reason join_last_completion flushes before blocking.
+        flush_deferred_signal_encoders();
+        completions().wait(slot_completion[slot]);
+        slot_completion[slot] = 0;
+      }
+      auto* data = static_cast<char*>(weight_staging_data_[slot]);
+      reader.read(data, chunk.read_bytes, file_offset + offset);
+      std::memset(
+          data + chunk.read_bytes, 0, chunk.copy_bytes - chunk.read_bytes);
+      if (!weight_staging_coherent_[slot]) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = weight_staging_memory_[slot];
+        range.size = VK_WHOLE_SIZE;
+        VKX_CHECK(
+            vk::device_table().FlushMappedMemoryRanges(device_, 1, &range));
+      }
+      encoder.copy_buffer(
+          weight_staging_[slot], destination, chunk.copy_bytes, 0, offset);
+      encoder.commit("inference weight upload");
+      slot_completion[slot] = encoder.last_submitted_completion();
+      slot ^= 1u;
+      offset += chunk.read_bytes;
+      ++copies;
     }
-    InFlightFlag in_flight(weight_staging_in_flight_);
-    try {
-      encoder.copy_buffer(weight_staging_, destination, chunk.copy_bytes, 0, offset);
+    if (copies > 0) {
+      // One join at the end: drains the newest chunk's copy and runs the
+      // scoped invalidation for every destination write through its value.
       encoder.synchronize("inference weight upload");
-    } catch (...) {
-      // The submitted copy may still read the staging buffer. Leave it
-      // unreferenced so the next upload allocates fresh storage instead of
-      // overwriting mapped memory the GPU is reading; DestroyDevice reclaims
-      // the abandoned allocation at teardown.
-      weight_staging_ = VK_NULL_HANDLE;
-      weight_staging_memory_ = VK_NULL_HANDLE;
-      weight_staging_data_ = nullptr;
-      weight_staging_coherent_ = false;
-      throw;
     }
-    offset += chunk.read_bytes;
-    ++copies;
+  } catch (...) {
+    // A submitted copy may still read either staging slot. Leave undrained
+    // slots unreferenced so the next upload allocates fresh storage instead
+    // of overwriting mapped memory the GPU is reading; DestroyDevice
+    // reclaims the abandoned allocations at teardown.
+    for (uint32_t s = 0; s < 2; ++s) {
+      if (slot_completion[s] != 0 &&
+          completions().drained_value() < slot_completion[s]) {
+        weight_staging_[s] = VK_NULL_HANDLE;
+        weight_staging_memory_[s] = VK_NULL_HANDLE;
+        weight_staging_data_[s] = nullptr;
+        weight_staging_coherent_[s] = false;
+      }
+    }
+    throw;
   }
   if (env_flag("MLX_OMARCHY_VRAM_WEIGHTS_LOG")) {
     std::fprintf(stderr, "[omarchy-weights] uploaded_bytes=%zu copies=%zu\n", bytes, copies);
@@ -486,6 +561,12 @@ void Device::upload_host_to_device(
     omarchy::allocator().mark_transfer_in_flight(destination, true);
     transfer_in_flight_buffer_ = destination;
     try {
+      if (env_flag("MLX_OMARCHY_TRACE_DISPATCH")) {
+        fprintf(stderr,
+                "[rtmod] XFER-SUBMIT tid=%lu dir=upload bytes=%llu\n",
+                (unsigned long)syscall(SYS_gettid),
+                (unsigned long long)chunk.copy_bytes);
+      }
       std::lock_guard qlk(queue_mutex_);
       VKX_CHECK(dt.QueueSubmit(queue_, 1, &si, transfer_fence_));
     } catch (...) {
@@ -565,6 +646,12 @@ void Device::download_device_to_host(
     omarchy::allocator().mark_transfer_in_flight(source, true);
     transfer_in_flight_buffer_ = source;
     try {
+      if (env_flag("MLX_OMARCHY_TRACE_DISPATCH")) {
+        fprintf(stderr,
+                "[rtmod] XFER-SUBMIT tid=%lu dir=download bytes=%llu\n",
+                (unsigned long)syscall(SYS_gettid),
+                (unsigned long long)chunk.copy_bytes);
+      }
       std::lock_guard qlk(queue_mutex_);
       VKX_CHECK(dt.QueueSubmit(queue_, 1, &si, transfer_fence_));
     } catch (...) {
@@ -620,6 +707,24 @@ uint32_t VulkanAllocator::find_memory_type(
       device().memory_properties(), type_bits, required);
 }
 
+// MLX_OMARCHY_CACHE_LIMIT_MB (MiB, 0 disables reuse caching): startup
+// clamp for both cache routes, read once at allocator construction.
+// Returns SIZE_MAX when unset or malformed so the caller keeps the
+// heap-derived default.
+size_t env_cache_limit_bytes() {
+  const char* v = omarchy::env_str("MLX_OMARCHY_CACHE_LIMIT_MB");
+  if (v == nullptr || *v == '\0') {
+    return SIZE_MAX;
+  }
+  char* end = nullptr;
+  const long mb = std::strtol(v, &end, 10);
+  if (end == v || *end != '\0' || mb < 0 ||
+      static_cast<unsigned long>(mb) > (SIZE_MAX >> 20)) {
+    return SIZE_MAX;
+  }
+  return static_cast<size_t>(mb) << 20;
+}
+
 VulkanAllocator::VulkanAllocator()
     : buffer_cache_(
           kPageSize,
@@ -644,6 +749,39 @@ VulkanAllocator::VulkanAllocator()
   device_local_gc_limit_ = default_gc_limit(vram_total > 0 ? vram_total : total);
   device_local_cache_limit_ =
       default_cache_limit(vram_total > 0 ? vram_total : total);
+  // MLX_OMARCHY_CACHE_LIMIT_MB clamps both cache routes the way
+  // mx.set_cache_limit does, for workloads that cannot call the API -
+  // a video/avatar/VL loop on a 62 GiB heap otherwise retains up to
+  // ~15 GiB of freed buffers next to resident weights. An explicit
+  // mx.set_cache_limit still overrides at runtime.
+  if (const size_t env_limit = env_cache_limit_bytes();
+      env_limit != SIZE_MAX) {
+    cache_limit_ = env_limit;
+    device_local_cache_limit_ = env_limit;
+  }
+}
+
+// Reuse-cache floor under ceiling pressure (MLX_OMARCHY_CACHE_FLOOR_MB,
+// default 512 MiB, 0 disables): when resident weights keep the working
+// set above the ceiling permanently, pressure releases must not drain
+// the cache - releasing `held - ceiling` on every activation temporary
+// empties it each time, and the driver frees and re-allocs the same size
+// classes per decode step (37.8K NV_ESC_RM_ALLOC + 30.7K NV_ESC_RM_FREE
+// ioctls on a 17 GB model, ~0.43 tok/s on an RTX 5060 Ti).
+size_t cache_floor_bytes() {
+  static const size_t floor = [] {
+    const char* env = omarchy::env_str("MLX_OMARCHY_CACHE_FLOOR_MB");
+    if (env == nullptr || *env == '\0') {
+      return size_t{512} << 20;
+    }
+    char* end = nullptr;
+    const long mb = std::strtol(env, &end, 10);
+    if (end == env || mb < 0) {
+      return size_t{512} << 20;
+    }
+    return size_t(mb) << 20;
+  }();
+  return floor;
 }
 
 size_t VulkanAllocator::held_bytes(bool device_local, size_t request) const {
@@ -668,10 +806,18 @@ Buffer VulkanAllocator::malloc(size_t size) {
   }
   const size_t requested_size = size;
   size = round_size(size);
-  const bool want_device_local = should_use_device_local_activation(
-      device_local_activations_enabled(), requested_size);
+  const bool acts_enabled = device_local_activations_enabled();
+  // The residency gate applies only on the default route: an explicit
+  // MLX_OMARCHY_VRAM_ACTIVATIONS=1 stays a force-on.
+  const bool residency_gated =
+      acts_enabled && !omarchy::env_set("MLX_OMARCHY_VRAM_ACTIVATIONS");
 
   std::unique_lock lk(mutex_);
+  const bool want_device_local = should_use_device_local_activation(
+      acts_enabled,
+      requested_size,
+      residency_gated ? weight_memory_ : 0,
+      dev.device_local_heap_bytes());
   auto& cache = want_device_local ? device_local_cache_ : buffer_cache_;
   const size_t effective_gc_limit =
       want_device_local ? device_local_gc_limit_ : gc_limit_;
@@ -682,15 +828,31 @@ Buffer VulkanAllocator::malloc(size_t size) {
   // wide - it also covers frees and re-hands outside the tape window,
   // which TAPE_NO_REUSE deliberately does not.
   if (!tape_no_reuse() && !buffer_cache_disabled()) {
-    if (void* cached = cache.reuse_from_cache(size)) {
+    void* cached = cache.reuse_from_cache(size);
+    bool wide_hit = false;
+    if (cached == nullptr && !cache_wide_disabled()) {
+      cached = cache.reuse_from_cache_large(size);
+      wide_hit = cached != nullptr;
+    }
+    if (cached != nullptr) {
       auto* buf = static_cast<VulkanBuffer*>(cached);
       buf->recycled = true;
       buf->sync_state.on_recycle();
       live_by_handle_[buf->buffer] = buf;
       active_memory_ += buf->size;
+      if (buf->device_local) {
+        device_local_active_memory_ += buf->size;
+      }
       peak_memory_ = std::max(active_memory_ + weight_memory_, peak_memory_);
+      if (alloc_stats().enabled) {
+        (wide_hit ? alloc_stats().wide_hits : alloc_stats().strict_hits)++;
+      }
       lk.unlock();
       return Buffer{buf};
+    }
+    if (alloc_stats().enabled) {
+      alloc_stats().misses++;
+      alloc_stats().pool_bytes_at_miss += cache.cache_size();
     }
   }
   // Honor caller-set limits the way the Metal allocator does: an
@@ -720,9 +882,47 @@ Buffer VulkanAllocator::malloc(size_t size) {
       learned != 0 && learned < ceiling) {
     ceiling = learned;
   }
-  if (const size_t held = held_bytes(want_device_local, size);
-      held > ceiling) {
-    cache.release_cached_buffers(held - ceiling);
+  const size_t held = held_bytes(want_device_local, size);
+  if (held > ceiling) {
+    // Bound the release by the reuse floor: a fitting block would already
+    // have been reused above, so what stays under the floor is reserve
+    // the driver cannot reclaim anyway without an OOM - and the OOM
+    // retry below does a full clear when the driver actually refuses.
+    if (const size_t release = cache_release_target(
+            held - ceiling, cache.cache_size(), cache_floor_bytes());
+        release > 0) {
+      cache.release_cached_buffers(release);
+      if (alloc_stats().enabled) {
+        alloc_stats().releases++;
+        alloc_stats().released_bytes += release;
+      }
+    }
+  }
+  // Fail-fast on a discrete card before the driver silently migrates the
+  // working set into host memory (see discrete_working_set_blocks): on an
+  // eGPU behind USB4/TB the resulting GTT faulting drops the link and the
+  // host kernel dies on the dead BAR. Only device-local-route bytes count:
+  // host-routed activations never touch VRAM, and the reuse cache is
+  // releasable — but quarantined buffers still hold device memory until the
+  // completion drain frees them, so they count.
+  const size_t live = discrete_live_bytes(
+      weight_memory_,
+      device_local_active_memory_,
+      device_local_quarantine_bytes_,
+      size);
+  if (want_device_local &&
+      discrete_working_set_blocks(
+          dev.physical_type(),
+          dev.device_local_heap_bytes(),
+          live,
+          env_flag("MLX_OMARCHY_DISCRETE_HOST_SPILL"))) {
+    throw std::runtime_error(
+        "[omarchy] discrete-GPU allocation refused: working set " +
+        std::to_string(live) + " B would exceed the " +
+        std::to_string(dev.device_local_heap_bytes()) +
+        " B device-local heap and the driver would page buffers through "
+        "host memory over the external link. Set "
+        "MLX_OMARCHY_DISCRETE_HOST_SPILL=1 to allow host spill.");
   }
   lk.unlock();
 
@@ -880,7 +1080,13 @@ Buffer VulkanAllocator::malloc(size_t size) {
   lk.lock();
   live_by_handle_[buf->buffer] = buf;
   active_memory_ += buf->size;
+  if (buf->device_local) {
+    device_local_active_memory_ += buf->size;
+  }
   peak_memory_ = std::max(active_memory_ + weight_memory_, peak_memory_);
+  if (alloc_stats().enabled) {
+    alloc_stats().driver_allocs++;
+  }
   // The driver admitted this much, so a learned ceiling below it was a
   // transient refusal or the cap moved: follow the driver up. Without
   // this one early refusal would trim the cache on every later malloc.
@@ -951,6 +1157,9 @@ void VulkanAllocator::free(Buffer buffer) {
   size_t sz = buf->size;
   std::unique_lock lk(mutex_);
   (buf->inference_weight ? weight_memory_ : active_memory_) -= sz;
+  if (!buf->inference_weight && buf->device_local) {
+    device_local_active_memory_ -= sz;
+  }
   // A buffer stamped with a completion value has recorded GPU work that
   // may still touch it (kPendingCompletion = an open batch). Freeing the
   // array drops the accounting here — upstream Metal semantics — but the
@@ -968,6 +1177,9 @@ void VulkanAllocator::free(Buffer buffer) {
       }
       if (!buf->inference_weight) {
         quarantine_bytes_ += sz;
+        if (buf->device_local) {
+          device_local_quarantine_bytes_ += sz;
+        }
       }
       quarantine_.push_back(buf);
       return;
@@ -1025,6 +1237,9 @@ void VulkanAllocator::release_quarantine(uint64_t cleanup_done_through) {
     size_t sz = buf->size;
     if (!buf->inference_weight) {
       quarantine_bytes_ -= sz;
+      if (buf->device_local) {
+        device_local_quarantine_bytes_ -= sz;
+      }
     }
     auto& cache = buf->device_local ? device_local_cache_ : buffer_cache_;
     const size_t limit =
@@ -1189,6 +1404,38 @@ void VulkanAllocator::invalidate_noncoherent(VkDevice device) {
   }
 }
 
+void VulkanAllocator::invalidate_noncoherent(
+    VkDevice device,
+    const std::unordered_set<VkBuffer>& written) {
+  std::vector<VkMappedMemoryRange> ranges;
+  std::unordered_set<VkDeviceMemory> seen;
+  {
+    std::lock_guard lk(mutex_);
+    ranges.reserve(written.size());
+    for (VkBuffer handle : written) {
+      auto it = live_by_handle_.find(handle);
+      if (it == live_by_handle_.end()) {
+        continue;
+      }
+      VulkanBuffer* buf = it->second;
+      if (!buf || !buf->memory || buf->device_local || buf->coherent ||
+          !seen.insert(buf->memory).second) {
+        continue;
+      }
+      VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+      range.memory = buf->memory;
+      range.offset = 0;
+      range.size = VK_WHOLE_SIZE;
+      ranges.push_back(range);
+    }
+  }
+  if (!ranges.empty()) {
+    VKX_CHECK(
+        vk::device_table().InvalidateMappedMemoryRanges(
+            device, static_cast<uint32_t>(ranges.size()), ranges.data()));
+  }
+}
+
 VulkanAllocator& allocator() {
   // Deliberately never destroyed. The completion dispatcher drains
   // whenever a submission retires - including during static destruction,
@@ -1256,6 +1503,17 @@ void* Buffer::raw_ptr() {
 
 bool can_reuse_alien_buffer(void*) {
   return true;
+}
+
+bool over_memory_limit() {
+  return omarchy::allocator().get_active_memory() >
+      omarchy::allocator().get_memory_limit();
+}
+
+void move_to_device_memory(Buffer, StreamOrDevice) {
+  // Omarchy buffers are host-visible coherent storage; host writes are
+  // tracked through Buffer::raw_ptr()'s sync_state and flushed by the
+  // next dispatch's barrier, so nothing moves here.
 }
 
 } // namespace allocator

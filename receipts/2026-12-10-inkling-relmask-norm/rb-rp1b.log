@@ -1,0 +1,23 @@
+host [host] kernel 7.3.0-6-1-ARCH disk avail 8 GiB jobs 4
+gcc 16.1.1+r12+g301eb08fa2c5-1
+cmake 4.5.1-1
+shaderc 2026.4-1
+glslang 1:[redacted-ip4]-1
+ninja 1.13.2-3
+python 3.14.10-1
+have cf9e151: [home]/scratch/work/rb-rp1/wheels holds both wheels
+source head 041e06fb5f149193bbad118ff9945e18de35434a omarchy: relmask-norm text states the one-ulp rounding difference at 22:00:13
+built 041e06f at 22:05:35
+source head 8eba6d5b1896dbf11d55d31a863916a5c9609bde omarchy: relmask-norm rounds each rel element once per row, as the norm kernel does at 22:06:13
+built 8eba6d5 at 22:12:13
+source head 8b17dcfcb6f268ef8f8b39134570ecb8b2ed5d9d omarchy: Inkling decode attention computes its own head norm, one wave less per sliding layer at 22:12:16
+built 8b17dcf at 22:17:41
+c7a88f2655f31cd022cf0306e0825d765e0dc430d176f357f0635ef40d0ab14c  [home]/scratch/work/rb-rp1/wheels/mlx-0.32.4.dev202612102146+cf9e151-py3-none-any.whl
+6e21ae7099635f7ad1723e1b8d30a35ccf88f256186b7288b48fbb331677b33d  [home]/scratch/work/rb-rp1/wheels/mlx-0.32.4.dev202612102200+041e06f-py3-none-any.whl
+70e637e1f7610c3d3ea65cef4f4367fc18cad13a3c018bd3b089223e6343aaa4  [home]/scratch/work/rb-rp1/wheels/mlx-0.32.4.dev202612102206+8eba6d5-py3-none-any.whl
+a7384d2f09cf0a1aa36a854859acd12d7d9cd4d66215fdf01b6b78b695cf295a  [home]/scratch/work/rb-rp1/wheels/mlx-0.32.4.dev202612102212+8b17dcf-py3-none-any.whl
+1e9b9131a3074c49059722f1d32b535136c3a8507220d2268e49529603849e42  [home]/scratch/work/rb-rp1/wheels/mlx_omarchy-0.32.4.dev202612102146+cf9e151-cp314-cp314-linux_aarch64.whl
+b0f8ddadbb644263a112345d4dae18c5c62fc1a189617a1c1e39bba38774213b  [home]/scratch/work/rb-rp1/wheels/mlx_omarchy-0.32.4.dev202612102200+041e06f-cp314-cp314-linux_aarch64.whl
+1826651fb8c3dc6e457adee8e6c2b6936663af968ae3f880b61a01a004b0ccd3  [home]/scratch/work/rb-rp1/wheels/mlx_omarchy-0.32.4.dev202612102206+8eba6d5-cp314-cp314-linux_aarch64.whl
+8d23a1b1b1e2117d3f66cbb115e324b95bb7a2d52893e3ce7d43688d62dfbdb6  [home]/scratch/work/rb-rp1/wheels/mlx_omarchy-0.32.4.dev202612102212+8b17dcf-cp314-cp314-linux_aarch64.whl
+== build done

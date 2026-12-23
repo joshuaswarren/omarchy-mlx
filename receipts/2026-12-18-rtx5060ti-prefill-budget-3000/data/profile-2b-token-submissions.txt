@@ -1,0 +1,5 @@
+token 10: dispatches=176 work-groups=36110 submissions=4
+  submission: dispatches= 128 work-groups= 14746  first=GatherDequantBF16  last=QmmVecQ4ResNormBF16R2S8W2
+  submission: dispatches=  42 work-groups=  4750  first=QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast  last=QmmVecQ4ResNormBF16R2S8W2
+  submission: dispatches=   1 work-groups= 15520  first=QmmVecQ4WordSubgroupBF16R2S8W2Fast  last=QmmVecQ4WordSubgroupBF16R2S8W2Fast
+  submission: dispatches=   5 work-groups=  1094  first=LogSumExpChunkBF16  last=ArgReduceCombine

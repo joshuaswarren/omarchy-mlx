@@ -76,6 +76,15 @@ Each storage-buffer binding covers its array's bytes, not the binned allocation 
 
 `MLX_OMARCHY_MATMUL_BM32=1` selects the Vulkan 32×64×16 tile for eligible dense BF16 projections (`x @ weight.T`). It reads packed BF16 words, accumulates in FP32, and rounds to BF16 at the store. Other shapes and layouts keep the normal Vulkan matmul selection.
 
+With an affine 8-bit KV cache (group size 64), Qwen4 decode and verification use
+Split-K attention for one to eight BF16 queries. The QSA selection becomes an
+additive mask. On Apple Vulkan and RADV, each workgroup stages 64 packed
+256-element keys in 16 KiB. Two groups of four query heads share each tile.
+The shader keeps the 128-key softmax reduction and skips empty mask blocks.
+It needs 25,344 bytes of shared memory including the scores, mask and value fold.
+Set `MLX_OMARCHY_SDPA_KV8_STAGE64=0` to read keys directly with the same
+Split-K reduction. Set `MLX_OMARCHY_Q8_SDPA=0` to use the mlx-lm matrix products.
+
 The [Vulkan decode execution guide](decode-execution.md) maps graph evaluation,
 descriptor updates, submission, synchronization, and host costs to their source paths.
 
@@ -95,16 +104,16 @@ flowchart TB
     (primitives.cpp, the Vulkan backend)"]
     PRIM --> ENC["CommandEncoder buffers ops
     (encoder.cpp: dep_tracker ranges, wave scheduling)"]
-    ENC --> SHADER["kernel selection: 147 SPIR-V .comp shaders among the directory's 150 entries,
+    ENC --> SHADER["kernel selection: 368 SPIR-V .comp shaders among the directory's 372 entries,
     runtime fusion + content-addressed cache (compute.cpp shader_bytes)"]
-    SHADER --> REC["dispatch_compute_pipeline (encoder.cpp:942):
+    SHADER --> REC["dispatch_compute_pipeline (encoder.cpp:1149):
     gates, CmdBindPipeline, CmdBindDescriptorSets, CmdDispatch"]
-    REC --> WAVES["emit_pending: dependency barriers in wave order,
-    one barrier per wave head"]
-    WAVES --> SUB["submit (encoder.cpp:1734): semaphore waits/signals,
+    REC --> WAVES["emit_pending (encoder.cpp:1717): dependency barriers in wave order,
+    one per wave boundary: full, narrowed to compute-scoped when safe"]
+    WAVES --> SUB["submit (encoder.cpp:2138): semaphore waits/signals,
     timeline completions, QueueSubmit"]
   end
-  SUB -->|"VkQueueSubmit (dt.QueueSubmit, encoder.cpp:1978)"| ICD["Vulkan ICD: Honeykrisp
+  SUB -->|"VkQueueSubmit (dt.QueueSubmit, encoder.cpp:2406)"| ICD["Vulkan ICD: Honeykrisp
   (sha-pinned per chip, DRIVER-AND-KERNEL.md)"]
   ICD --> MESA["Honeykrisp userspace driver (Mesa-derived):
     command stream + AGX kernel-mode submission"]
@@ -113,8 +122,9 @@ flowchart TB
   KERN --> FW["AGX firmware (the Apple GPU microcontroller)
     firmware build pinned and identity-checked"]
   FW --> GPU["Apple GPU compute cores
-    (the G13/G14/G15 family clusters)"]
-  SUB -.->|"completion: fence + timeline::Kind::QueueSubmit"| EVAL
+    (the G13-G17 family clusters)"]
+  SUB -.->|"completion: timeline::Kind::QueueSubmit
+    (timeline semaphore, no VkFence)"| EVAL
 ```
 ## ANE integration
 
@@ -234,7 +244,7 @@ The fork map and the backport flow are in [`forks.md`](forks.md).
 
 ## Runtime identity and access
 
-Before loading Vulkan, the backend selects the Honeykrisp ICD. With no `VK_DRIVER_FILES` or `VK_ICD_FILENAMES` override, a packaged recipe ICD (`$prefix/vulkan/honeykrisp_icd.aarch64.json`, prefix `/usr/lib/omarchy-mlx`, runtime-seam `OMARCHY_MLX_SYSTEM_PREFIX`) is preferred when it exists, and the loader variables follow it; otherwise the standard system ICD directories are searched. A non-empty override value is honored when it includes Honeykrisp and the named file exists; a Honeykrisp entry whose JSON file is missing fails initialization with the exact path, and a value that excludes Honeykrisp fails with the value. One opt-in escape hatch exists for discrete non-Apple GPUs: when `MLX_OMARCHY_FOREIGN_ICD` names an absolute ICD JSON path and the override value selects exactly that file, initialization accepts it and marks the selection foreign; the raw strings must be absolute and name regular files (relative paths and symlinks never match), a software renderer (llvmpipe, lavapipe, Mesa lvp, swrast, softpipe, swiftshader) is refused by JSON markers, any `VK_PHYSICAL_DEVICE_TYPE_CPU` device is refused outright at enumeration under the hatch, and the default stays Honeykrisp-only. Runtime device information reports the selected ICD path and its source (packaged, override, search, or foreign hatch), Vulkan driver name and info, and a Mesa git SHA parsed from driver info when present. `MLX_OMARCHY_EXPECTED_HK_SHA` is enforced when set (source `env`); when unset and the packaged ICD is selected, the expected SHA comes from the packaged `mesa-git-sha` file (source `packaged file`) and a mismatch fails initialization naming both values; with no expectation the runtime records identity without enforcing it.
+Before loading Vulkan, the backend selects the Honeykrisp ICD. With no `VK_DRIVER_FILES` or `VK_ICD_FILENAMES` override, the standard system ICD directories are searched first and the first Honeykrisp ICD (the `vulkan-aurora` system driver on Omarchy) wins; the packaged recipe ICD (`$prefix/vulkan/honeykrisp_icd.aarch64.json`, prefix `/usr/lib/omarchy-mlx`, runtime-seam `OMARCHY_MLX_SYSTEM_PREFIX`) is the fallback for a host with no system Honeykrisp ICD, and the loader variables follow the selection. A non-empty override value is honored when it includes Honeykrisp and the named file exists; a Honeykrisp entry whose JSON file is missing fails initialization with the exact path, and a value that excludes Honeykrisp fails with the value. One opt-in escape hatch exists for discrete non-Apple GPUs: when `MLX_OMARCHY_FOREIGN_ICD` names an absolute ICD JSON path and the override value selects exactly that file, initialization accepts it and marks the selection foreign; the raw strings must be absolute and name regular files (relative paths and symlinks never match), a software renderer (llvmpipe, lavapipe, Mesa lvp, swrast, softpipe, swiftshader) is refused by JSON markers, any `VK_PHYSICAL_DEVICE_TYPE_CPU` device is refused outright at enumeration under the hatch, and the default stays Honeykrisp-only. Runtime device information reports the selected ICD path and its source (packaged, override, search, or foreign hatch), Vulkan driver name and info, and a Mesa git SHA parsed from driver info when present. `MLX_OMARCHY_EXPECTED_HK_SHA` is enforced when set (source `env`); when unset and the packaged ICD is selected, the expected SHA comes from the packaged `mesa-git-sha` file (source `packaged file`) and a mismatch fails initialization naming both values; with no expectation the runtime records identity without enforcing it.
 
 The default device never silently degrades to CPU. In release builds, a failed GPU backend initialization raises the recorded compatibility error instead of selecting the CPU device, so no tensor primitive can fall back to CPU evaluation. Debug builds keep the CPU fallback so development hosts without Apple GPUs can run unit logic.
 

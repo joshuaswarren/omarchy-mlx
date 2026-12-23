@@ -1,0 +1,286 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_bfloat16 : require
+
+// Large-tile twin of matmul_coopmat_xe16.comp (dense bf16 x bf16 -> bf16 on the
+// 8x16x16 XMX shape ANV advertises on Xe2). Same operands, same ordered chain of
+// 8x16x16 matmad steps over K per output element, same alpha scale at the drain,
+// so the output is bit-identical to the 32x32 build; only the work split differs:
+//   * a workgroup is 4 x 4 subgroups of 32 lanes (512 lanes), each owning 4 8-row
+//     x 2 16-column accumulator blocks: a 128 x 128 output tile per workgroup
+//     instead of 32 x 32, so each staged operand element feeds 4x more matmads
+//     and the grid makes 4x fewer passes over each operand;
+//   * a 64-wide K group is staged at a time with 16-byte coalesced loads (the
+//     32x32 build staged one 16-wide step with scalar 16-bit loads and two
+//     barriers per step), and the next group's global loads are issued before the
+//     current group's matmads;
+//   * the accumulators drain through per-subgroup slices of the dead activation
+//     tile; the static footprint is 32768 bytes.
+// Host gate (primitives.cpp): lhs row-major, K % 16 == 0, N % 8 == 0, and every
+// element offset, row gap and batch stride a multiple of 8 so each 16-byte load is
+// aligned. The rhs may be row-major (flags bit0 clear) or column-major (bit0 set).
+// Rows past matrix_m are clamped on load and masked on store; columns past
+// matrix_n and K past matrix_k stage zero; whole 16-wide K steps past matrix_k are
+// skipped, so no extra zero product is ever added to an accumulator.
+//
+// Push-constant layout matches matmul.comp. Offsets, gaps, and batch strides are
+// in ELEMENTS (bf16).
+
+#ifndef SG_M_N
+#define SG_M_N 4
+#endif
+const uint SG_M = uint(SG_M_N);
+const uint SG_N = 4u;
+const uint BPS = 4u;
+const uint NB = 2u;
+const uint MAT_M = 8u;
+const uint MAT_N = 16u;
+const uint MAT_K = 16u;
+const uint LANES = SG_M * SG_N * 32u;
+const uint TILE_M = SG_M * BPS * MAT_M;   // 128 (256 with SG_M_N=8)
+const uint TILE_N = SG_N * NB * MAT_N;    // 128
+const uint CHUNK_K = 64u;
+const uint A_STRIDE = 32u;                // uints per staged A row (64 bf16)
+const uint B_ROW_STRIDE = TILE_N / 2u;    // uints per staged row-major B row (128 bf16)
+const uint B_COL_STRIDE = 32u;            // uints per staged column-major B column (64 bf16)
+const uint A_QUADS = TILE_M * 8u / LANES; // 16-byte loads per lane per group (A)
+const uint B_QUADS = TILE_N * 8u / LANES; // 16-byte loads per lane per group (B)
+
+layout(local_size_x = SG_M_N * 4 * 32) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputA {
+  uvec4 values[];
+} input_a;
+layout(set = 0, binding = 1, std430) readonly buffer InputB {
+  uvec4 values[];
+} input_b;
+layout(set = 0, binding = 2, std430) readonly buffer InputC {
+  uint values[];
+} input_c;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+  uint lhs_gap;
+  uint rhs_gap;
+} params;
+
+shared uint a_s[TILE_M * A_STRIDE];       // TILE_M x 64 bf16 activation tile
+shared uint b_s[CHUNK_K * B_ROW_STRIDE];  // 64 x 128 (or 128 x 64) bf16 operand tile, 16 KiB
+
+uint16_t out_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+// Operands of one K group held in registers between the global loads and the
+// shared-memory stores.
+struct Stage {
+  uvec4 a[A_QUADS];
+  uvec4 b[B_QUADS];
+};
+
+// Per-lane staging addresses, computed once per tile.
+struct Lane {
+  uint aq[A_QUADS];     // uvec4 index of this lane's A quads at K group 0
+  uint a_k[A_QUADS];    // K offset (inside the group) of each A quad
+  uint bq[B_QUADS];     // uvec4 index of this lane's B quads at K group 0
+  uint b_k[B_QUADS];    // K offset (inside the group) of each B quad's first element
+  bool b_ok[B_QUADS];   // column inside matrix_n
+  uint b_inc;           // uvec4 stride between K groups of B
+};
+
+void load_stage(uint chunk, uint k_limit, in Lane ln, out Stage st) {
+  uint k_base = chunk * CHUNK_K;
+  for (uint i = 0u; i < A_QUADS; ++i) {
+    st.a[i] = (k_base + ln.a_k[i] < k_limit)
+        ? input_a.values[ln.aq[i] + chunk * 8u] : uvec4(0u);
+  }
+  for (uint i = 0u; i < B_QUADS; ++i) {
+    st.b[i] = (ln.b_ok[i] && k_base + ln.b_k[i] < k_limit)
+        ? input_b.values[ln.bq[i] + chunk * ln.b_inc] : uvec4(0u);
+  }
+}
+
+void store_stage(in Stage st, bool b_colmaj) {
+  uint lid = gl_LocalInvocationID.x;
+  for (uint i = 0u; i < A_QUADS; ++i) {
+    uint q = lid + i * LANES;
+    uint at = (q / 8u) * A_STRIDE + (q % 8u) * 4u;
+    a_s[at + 0u] = st.a[i].x;
+    a_s[at + 1u] = st.a[i].y;
+    a_s[at + 2u] = st.a[i].z;
+    a_s[at + 3u] = st.a[i].w;
+  }
+  for (uint i = 0u; i < B_QUADS; ++i) {
+    uint q = lid + i * LANES;
+    uint bt = b_colmaj ? (q / 8u) * B_COL_STRIDE + (q % 8u) * 4u
+                       : (q / 16u) * B_ROW_STRIDE + (q % 16u) * 4u;
+    b_s[bt + 0u] = st.b[i].x;
+    b_s[bt + 1u] = st.b[i].y;
+    b_s[bt + 2u] = st.b[i].z;
+    b_s[bt + 3u] = st.b[i].w;
+  }
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uint sg = gl_SubgroupID;
+  uint sg_row = sg / SG_N;
+  uint sg_col = sg % SG_N;
+  uint batch_index = gl_WorkGroupID.z;
+  uint remaining = batch_index;
+  uint a_batch = 0u;
+  uint b_batch = 0u;
+  for (uint axis = params.dims; axis > 0u; --axis) {
+    uint coord = remaining % params.shape[axis - 1u];
+    remaining /= params.shape[axis - 1u];
+    a_batch += coord * params.in_strides[axis - 1u];
+    b_batch += coord * params.out_strides[axis - 1u];
+  }
+  uint a_slice = params.lhs_offset + a_batch;
+  uint b_slice = params.rhs_offset + b_batch;
+  uint out_slice = params.output_offset + batch_index * params.matrix_m * params.matrix_n;
+  uint m_tiles = (params.matrix_m + TILE_M - 1u) / TILE_M;
+  uint n_tiles = (params.matrix_n + TILE_N - 1u) / TILE_N;
+  bool b_colmaj = (params.flags & 1u) != 0u;
+  uint k_limit = params.matrix_k;
+  uint k_chunks = (k_limit + CHUNK_K - 1u) / CHUNK_K;
+
+  for (uint tile_row = gl_WorkGroupID.y; tile_row < m_tiles;
+       tile_row += gl_NumWorkGroups.y) {
+    uint row_base = tile_row * TILE_M;
+    for (uint tile_col = gl_WorkGroupID.x; tile_col < n_tiles;
+         tile_col += gl_NumWorkGroups.x) {
+      uint col_base = tile_col * TILE_N;
+
+      Lane ln;
+      for (uint i = 0u; i < A_QUADS; ++i) {
+        uint q = lid + i * LANES;
+        uint a_row = min(row_base + q / 8u, params.matrix_m - 1u);
+        ln.a_k[i] = (q % 8u) * 8u;
+        ln.aq[i] = (a_slice + a_row * params.lhs_gap + ln.a_k[i]) / 8u;
+      }
+      for (uint i = 0u; i < B_QUADS; ++i) {
+        uint q = lid + i * LANES;
+        if (b_colmaj) {
+          uint col = col_base + q / 8u;
+          ln.b_ok[i] = col < params.matrix_n;
+          ln.b_k[i] = (q % 8u) * 8u;
+          ln.bq[i] = (b_slice + col * params.rhs_gap + ln.b_k[i]) / 8u;
+        } else {
+          uint kk = q / 16u;
+          uint col = col_base + (q % 16u) * 8u;
+          ln.b_ok[i] = col < params.matrix_n;
+          ln.b_k[i] = kk;
+          ln.bq[i] = (b_slice + kk * params.rhs_gap + col) / 8u;
+        }
+      }
+      ln.b_inc = b_colmaj ? 8u : 8u * params.rhs_gap;
+
+      coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N, gl_MatrixUseAccumulator>
+          acc[BPS][NB];
+      for (uint blk = 0u; blk < BPS; ++blk) {
+        for (uint cb = 0u; cb < NB; ++cb) {
+          acc[blk][cb] = coopmat<float, gl_ScopeSubgroup, MAT_M, MAT_N,
+              gl_MatrixUseAccumulator>(0.0);
+        }
+      }
+
+      Stage st;
+      load_stage(0u, k_limit, ln, st);
+      for (uint chunk = 0u; chunk < k_chunks; ++chunk) {
+        store_stage(st, b_colmaj);
+        barrier();
+        if (chunk + 1u < k_chunks) {
+          load_stage(chunk + 1u, k_limit, ln, st);
+        }
+        uint steps = min(CHUNK_K, k_limit - chunk * CHUNK_K) / MAT_K;
+        for (uint step = 0u; step < steps; ++step) {
+          coopmat<bfloat16_t, gl_ScopeSubgroup, MAT_K, MAT_N, gl_MatrixUseB>
+              mat_b[NB];
+          for (uint cb = 0u; cb < NB; ++cb) {
+            uint n0 = (sg_col * NB + cb) * MAT_N;
+            if (b_colmaj) {
+              coopMatLoad(mat_b[cb], b_s, n0 * B_COL_STRIDE + step * (MAT_K / 2u),
+                          B_COL_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+            } else {
+              coopMatLoad(mat_b[cb], b_s, step * MAT_K * B_ROW_STRIDE + n0 / 2u,
+                          B_ROW_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            }
+          }
+          for (uint blk = 0u; blk < BPS; ++blk) {
+            coopmat<bfloat16_t, gl_ScopeSubgroup, MAT_M, MAT_K, gl_MatrixUseA>
+                mat_a;
+            uint arow = (sg_row * BPS + blk) * MAT_M;
+            coopMatLoad(mat_a, a_s, arow * A_STRIDE + step * (MAT_K / 2u),
+                        A_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint cb = 0u; cb < NB; ++cb) {
+              acc[blk][cb] = coopMatMulAdd(mat_a, mat_b[cb], acc[blk][cb]);
+            }
+          }
+        }
+        barrier();
+      }
+
+      // Drain: each subgroup stores one 8x16 f32 block at a time into its own
+      // slice of the (dead) activation tile and scatters it to the bf16 output.
+      uint slice = sg * MAT_M * MAT_N;
+      uint lane = gl_SubgroupInvocationID;
+      uint sub_row0 = row_base + sg_row * BPS * MAT_M;
+      for (uint blk = 0u; blk < BPS; ++blk) {
+        for (uint cb = 0u; cb < NB; ++cb) {
+          coopMatStore(acc[blk][cb], a_s, slice, MAT_N,
+                       gl_CooperativeMatrixLayoutRowMajor);
+          subgroupMemoryBarrierShared();
+          subgroupBarrier();
+          uint out_row0 = sub_row0 + blk * MAT_M;
+          uint out_col0 = col_base + (sg_col * NB + cb) * MAT_N;
+          for (uint idx = lane; idx < MAT_M * MAT_N; idx += 32u) {
+            uint r = idx / MAT_N;
+            uint c = idx % MAT_N;
+            uint out_row = out_row0 + r;
+            uint out_col = out_col0 + c;
+            if (out_row < params.matrix_m && out_col < params.matrix_n) {
+              output_data.values[out_slice + out_row * params.matrix_n + out_col] =
+                  out_store(params.alpha * uintBitsToFloat(a_s[slice + idx]));
+            }
+          }
+          subgroupMemoryBarrierShared();
+          subgroupBarrier();
+        }
+      }
+      // The drain slices live in the activation tile: the next tile of a persistent
+      // loop must not restage it while another subgroup is still scattering.
+      barrier();
+    }
+  }
+}

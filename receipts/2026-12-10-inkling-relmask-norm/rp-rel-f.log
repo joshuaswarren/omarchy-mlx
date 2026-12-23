@@ -1,0 +1,16 @@
+[home]/.local/lib/python3.14/site-packages/pytest_asyncio/plugin.py:306: PytestDeprecationWarning: The configuration option "asyncio_default_fixture_loop_scope" is unset.
+The event loop scope for asynchronous fixtures will default to the fixture scope. Future versions of pytest-asyncio will default the loop scope for asynchronous fixtures to "function" scope. Set the default fixture loop scope explicitly in order to avoid unexpected behavior in the future. Valid fixture loop scopes are: "function", "class", "module", "package", "session". Set it to "fixture-scope" to keep the current behavior.
+
+  warnings.warn(PytestDeprecationWarning(_DEFAULT_FIXTURE_LOOP_SCOPE_UNSET))
+..                                                                       [100%]
+==================================== PASSES ====================================
+________ test_relmask_norm_matches_the_norm_then_mask_pair_bit_for_bit _________
+----------------------------- Captured stdout call -----------------------------
+provenance: mlx-omarchy 0.32.4.dev202612102206+8eba6d5 mx=0.32.4.dev202612102206+8eba6d5 verified=match harness=8b17dcf core.cpython-314-aarch64-linux-gnu.so=sha256:a73cc1680a6964b1 libmlx.so=sha256:6a27197b190901b3
+----------------------------- Captured stderr call -----------------------------
+[omarchy] the packaged Honeykrisp ICD (/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json) found no supported device; using the system ICD /usr/share/vulkan/icd.d/asahi_icd.aarch64.json.
+=========================== short test summary info ============================
+PASSED tests/test_inkling_relmask_norm.py::test_relmask_norm_model_patch_is_the_same_in_both_series
+PASSED tests/test_inkling_relmask_norm.py::test_relmask_norm_matches_the_norm_then_mask_pair_bit_for_bit
+2 passed in 0.24s
+pytest exit 0

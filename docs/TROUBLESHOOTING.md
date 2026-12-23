@@ -5,23 +5,33 @@ Back to the [README](../README.md).
 - `import mlx.core` fails on a missing shared library: install
   `openblas`, `lapack`, and `blas` through pacman. The installers do
   this for you; a manual wheel install has to.
-- `mlx-omarchy-info` does not report `icd_source` `packaged`: the
-  wheels do not ship the driver. Install `omarchy-mlx-vulkan` (the
-  `omarchy-mac-ml` package pulls it in). It places a private Honeykrisp
-  ICD under `/usr/lib/omarchy-mlx/vulkan/` and leaves the system Mesa
-  driver installed. See
-  [docs/install-omarchy.md](install-omarchy.md).
-- `mlx-omarchy-info` reports `icd_source` `search` and names a path in
-  `icd_fallback_from`: the packaged driver was selected but enumerated
-  no supported device on this chip, so the backend retried on the system
-  driver named by `icd_path`. Update `omarchy-mlx-vulkan` to a build that
-  knows the chip; the fallback keeps MLX working meanwhile.
-- After a `mesa-aurora` or `vulkan-aurora` upgrade, the packaged driver
-  enumerates no device and the fallback path takes over: the pinned
-  driver is built against a specific Mesa ABI, and a system Mesa
-  upgrade moves that ABI out from under it. Rebuild or re-pin
-  `omarchy-mlx-vulkan` against the new system Mesa. See
+- `mlx-omarchy-info` reports `icd_source` `search` naming the system
+  `asahi_icd` manifest: that is the expected state on Omarchy — the
+  runtime prefers the `vulkan-aurora` system driver and only falls back
+  to the legacy private ICD (`icd_source` `packaged`,
+  `/usr/lib/omarchy-mlx/vulkan/`) on a host with no system Honeykrisp
+  ICD. See [docs/install-omarchy.md](install-omarchy.md).
+- After a `mesa-aurora` or `vulkan-aurora` upgrade the system driver
+  stops enumerating a device: the packaged fallback only covers hosts
+  with no system Honeykrisp ICD at all, so fix the system package —
+  update or reinstall `vulkan-aurora`/`mesa-aurora`. See
   [docs/2026-12-03-system-mesa-upgrade-breaks-pinned-driver.md](2026-12-03-system-mesa-upgrade-breaks-pinned-driver.md).
+- The service crash-loops with `no Vulkan physical devices found` right
+  after a `vulkan-aurora` update, and
+  `/usr/lib/omarchy-mlx/vulkan/libvulkan_asahi.so` is old (seen on an M5
+  Max, 2026-12-19: 1,583 restarts of one unit). The installed `libmlx.so`
+  predates the aurora manifest rename: it does not recognise
+  `aurora_icd.aarch64.json` as Honeykrisp, so it keeps the stale packaged
+  driver and finds no system ICD to retry on. Check with
+  `strings .../mlx/lib/libmlx.so | grep -c aurora_icd` (0 means too old).
+  Fix: rebuild and reinstall omarchy-mlx from a commit that has the
+  system-first rule and the aurora names (`honeykrisp_identity.h`); the
+  system manifest is then chosen and the bundle only serves hosts without
+  one. Until then pin the system manifest in the unit with
+  `Environment=VK_DRIVER_FILES=/usr/share/vulkan/icd.d/aurora_icd.aarch64.json`,
+  and give the unit a `StartLimitBurst` so a startup failure stops instead
+  of looping. A build that has the rule but meets another renamed manifest
+  now says which system manifests it saw and how to pin one.
 - The backend refuses to start and names a non-Apple GPU. The refusal
   is on purpose. Set `MLX_OMARCHY_ALLOW_NON_APPLE=1` only on a dev
   box with software Vulkan.

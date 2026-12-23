@@ -7,14 +7,22 @@
 # eval submits in 2.87 s, 512-token chunks also 2.87 s each, 160-token chunks
 # 1.30 s - all past the cliff. Fitting the three points gives 4.5 ms/token
 # marginal plus 583 ms fixed, so the fence buys about 93 tokens on G13G-class
-# parts; the 64-token cap keeps real margin (518-869 ms modeled). Applies only
-# where the Honeykrisp heap applies - _omarchy_prefill_headroom_bytes already
-# returns None off the omarchy Vulkan build, and headroom_bytes is None there,
-# so Metal keeps upstream behavior. An explicit prefill_step_size still wins.
+# parts; the 64-token cap keeps real margin (518-869 ms modeled). Parts measured
+# faster than that calibration lift the cap per device_name tag: G17S, G15G,
+# G14G, G13C, G14C and G16S submit whole-2048 prefill evals with no fence event
+# across matched ABBA legs, so their cap is the ladder top; G13S holds 1024 and
+# G15S/G16G/G13G hold 512 at their measured knee; G17C and G18G (M6) hold 256,
+# GFX1201 (RADV, RX 9070) holds 512 and the Arc Pro B60 holds 1024 (with the tail
+# alignment below); every unmeasured part keeps 64
+# (receipts/2026-12-12-*-fence-cap.md and the receipt named at each table row).
+# Applies only where the Honeykrisp heap
+# applies - _omarchy_prefill_headroom_bytes already returns None off the
+# omarchy Vulkan build, and headroom_bytes is None there, so Metal keeps
+# upstream behavior. An explicit prefill_step_size still wins.
 # Kill switch: MLX_OMARCHY_FENCE_CAP=0.
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -61,11 +61,28 @@
+@@ -61,12 +61,107 @@
  _OMARCHY_PREFILL_SCORE_TENSOR_BYTES = 8
  _OMARCHY_PREFILL_MARGIN = 1.15
  _OMARCHY_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64)
@@ -25,10 +33,81 @@
 +# marginal plus 583 ms fixed, so the fence buys about 93 tokens on G13G-class parts;
 +# 64 keeps real margin. Applies only where the Honeykrisp heap applies (Vulkan);
 +# Metal keeps upstream behavior. Kill switch: MLX_OMARCHY_FENCE_CAP=0.
++# Parts measured faster than the G13G calibration lift the cap (matched ABBA
++# legs, bit-exact digests, zero fence events; receipts/2026-12-12-*-fence-cap.md):
++# G17S, G15G, G14G, G13C, G14C and G16S submit whole-2048 prefill evals without
++# a fence event, so their cap is the ladder top; G13S holds 1024 and G15S/G16G
++# hold 512 at their measured knee; G13G joins the 512 knee on its own
++# re-measurement (receipts/2026-12-12-w99-g13g-fence-cap.md). Every unlisted
++# part keeps 64 until measured.
 +_OMARCHY_FENCE_STEP_CAP = 64
++_OMARCHY_FENCE_STEP_CAP_BY_DEVICE = (
++    ("G17S", 2048), ("G14G", 2048), ("G13C", 2048), ("G14C", 2048),
++    ("G15G", 2048), ("G16S", 2048), ("G15S", 512), ("G16G", 512),
++    ("G13G", 512), ("G13S", 1024),
++    # G17C (Apple M5 Max): measured 2026-12-16 ladder, receipts/
++    # 2026-12-16-g17c-fence-ladder.md. Step 256: longest single GPU
++    # job 49.252 ms against the 1000 ms drm_sched timeout, zero
++    # kernel fault lines to 1024, haiku decode ids bit-identical at
++    # every rung.
++    ("G17C", 256),
++    # GFX1201 (RADV, AMD Radeon RX 9070): measured 2026-12-17 ladder,
++    # receipts/2026-12-17-vibe-rx9070-gfx1201-fence-ladder.md. Step 512:
++    # longest single GPU submission 25.2 ms against the 1000 ms
++    # drm_sched timeout, zero fence/fault lines to 2048, greedy ids
++    # identical on the measured prompt at every rung.
++    ("GFX1201", 512),
++    # Intel Arc Pro B60 (BMG G21): measured 2026-12-17 ladder, receipts/
++    # 2026-12-17-b60-prefill-tail-align.md. Longest single GPU submission
++    # under 80 ms against the 1000 ms drm_sched timeout, greedy ids identical
++    # at every rung. Pair with the tail alignment below.
++    ("Pro B60", 1024),
++    # Apple M6 (G18G B1): measured 2026-12-17 ladder, receipts/
++    # 2026-12-17-g18g-fence-ladder.md. Step 256: zero DRM scheduler
++    # timeouts on Qwen3-8B and Qwen3-14B dense Q4 (a 14B chunk is about
++    # 3.9 s), greedy ids identical at every rung. The GPU profiler cannot
++    # time jobs on this board, so there is no per-job figure.
++    ("G18G", 256),
++)
++
++
++# Tail alignment (mlx-omarchy): generate_step leaves the last prompt token for the
++# first decode step, so a prompt of N tokens prefills N - 1, and the final chunk is
++# usually not a multiple of 16 rows. On the Intel Arc Pro B60 the fast qmm prefill
++# tile (QmmPrefillIntelBF16M32) takes only 16-row multiples; a ragged chunk falls to
++# the 16x16 coopmat tile, 2.1x slower per row (receipts/2026-12-17-b60-prefill-
++# tail-align.md). Rounding the final chunk down to a 16-row multiple leaves the
++# remainder (under 16 rows) to one more small chunk. Parts listed here only; every
++# other part keeps upstream chunking. Kill switch: MLX_OMARCHY_PREFILL_ALIGN=0.
++_OMARCHY_PREFILL_ALIGN_BY_DEVICE = (("Pro B60", 16),)
++
++
++def _omarchy_prefill_align():
++    try:
++        import os
++
++        if os.environ.get("MLX_OMARCHY_PREFILL_ALIGN", "1") == "0":
++            return 0
++        dev_name = str(mx.device_info().get("device_name", ""))
++    except Exception:
++        return 0
++    for tag, rows in _OMARCHY_PREFILL_ALIGN_BY_DEVICE:
++        if tag in dev_name:
++            return rows
++    return 0
++
++
++def _omarchy_prefill_chunk(n_to_process, remaining):
++    if n_to_process != remaining:
++        return n_to_process
++    rows = _omarchy_prefill_align()
++    if rows and n_to_process > rows:
++        return n_to_process - n_to_process % rows
++    return n_to_process
  
  
- def _omarchy_prefill_step(requested, context_tokens, headroom_bytes):
+ def _omarchy_prefill_step(requested, context_tokens, headroom_bytes,
+                           retained_layers=0):
      if requested is not None:
          return requested
 +    fence_cap = None
@@ -40,11 +119,19 @@
 +        fence_enabled = True
 +    if fence_enabled and headroom_bytes is not None:
 +        fence_cap = _OMARCHY_FENCE_STEP_CAP
++        try:
++            dev_name = str(mx.device_info().get("device_name", ""))
++        except Exception:
++            dev_name = ""
++        for tag, cap in _OMARCHY_FENCE_STEP_CAP_BY_DEVICE:
++            if tag in dev_name:
++                fence_cap = cap
++                break
      if headroom_bytes is None:
          return _OMARCHY_PREFILL_STEPS[0]
      for step in _OMARCHY_PREFILL_STEPS:
-@@ -78,7 +95,7 @@
-             * _OMARCHY_PREFILL_SCORE_TENSOR_BYTES
+@@ -84,7 +179,7 @@
+             * _OMARCHY_PREFILL_RETAINED_PLANE_BYTES
          ) * _OMARCHY_PREFILL_MARGIN
          if scratch <= headroom_bytes:
 -            return step
@@ -52,3 +139,11 @@
      return _OMARCHY_PREFILL_STEPS[-1]
  
  
+@@ -693,6 +788,7 @@
+         while total_prompt_tokens - prompt_processed_tokens > 1:
+             remaining = (total_prompt_tokens - prompt_processed_tokens) - 1
+             n_to_process = min(prefill_step_size, remaining)
++            n_to_process = _omarchy_prefill_chunk(n_to_process, remaining)
+             processed = prompt[:n_to_process]
+             _model_call(
+                 input_tokens=processed[None],

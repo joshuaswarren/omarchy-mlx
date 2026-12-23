@@ -77,22 +77,36 @@ void serial_reference(const std::vector<float>& q,
 TEST_CASE("tiled gdn decode covers every state row") {
   setenv("MLX_OMARCHY_GDN_DECODE_TILE", "1", 1);
 
-  auto seed = random::seed(1234);
-  eval(seed);
+  random::seed(1234);
 
-  array q = mul(random::normal({kB, 1, kHk, kD}, float32), 0.2);
-  array k = mul(random::normal({kB, 1, kHk, kD}, float32), 0.2);
-  array v = mul(random::normal({kB, 1, kHv, kD}, float32), 0.2);
-  array gates = mul(random::normal({kB, 1, kHv}, float32), 0.05);
-  array beta = mul(random::normal({kB, 1, kHv}, float32), 0.05);
-  array state_in = mul(random::normal({kB, kHv, kD, kD}, float32), 0.2);
+  array q = multiply(random::normal({kB, 1, kHk, kD}, float32), array(0.2f));
+  array k = multiply(random::normal({kB, 1, kHk, kD}, float32), array(0.2f));
+  array v = multiply(random::normal({kB, 1, kHv, kD}, float32), array(0.2f));
+  array gates = multiply(random::normal({kB, 1, kHv}, float32), array(0.05f));
+  array beta = multiply(random::normal({kB, 1, kHv}, float32), array(0.05f));
+  array state_in =
+      multiply(random::normal({kB, kHv, kD, kD}, float32), array(0.2f));
   eval(q, k, v, gates, beta, state_in);
+
+  // Host views: mlx's array has no operator[] and item<T>() takes no indices,
+  // so read the contiguous buffers and index them with the same flat math the
+  // serial_reference() vectors above already use (kB is 1 and the leading dim
+  // is size 1, so the leading indices contribute nothing).
+  const float* q_h = q.data<float>();
+  const float* k_h = k.data<float>();
+  const float* v_h = v.data<float>();
+  const float* g_h = gates.data<float>();
+  const float* b_h = beta.data<float>();
+  const float* s_h = state_in.data<float>();
 
   auto kernel_out = fast::gated_delta_update(
       q, k, v, squeeze(gates, {1}), squeeze(beta, {1}), state_in);
   eval(kernel_out);
   auto y_k = astype(kernel_out[0], float32);
   auto s_k = astype(kernel_out[1], float32);
+  eval({y_k, s_k});
+  const float* y_h = y_k.data<float>();
+  const float* sk_h = s_k.data<float>();
 
   // CPU serial reference.
   std::vector<float> qh(kHk * kD), kh(kHk * kD);
@@ -100,18 +114,18 @@ TEST_CASE("tiled gdn decode covers every state row") {
   std::vector<float> st(kHv * kD * kD), out(kHv * kD);
   for (int h = 0; h < kHk; ++h) {
     for (int i = 0; i < kD; ++i) {
-      qh[h * kD + i] = q.item<float32>(0, 0, h, i);
-      kh[h * kD + i] = k.item<float32>(0, 0, h, i);
+      qh[h * kD + i] = q_h[h * kD + i];
+      kh[h * kD + i] = k_h[h * kD + i];
     }
   }
   for (int h = 0; h < kHv; ++h) {
-    gh[h] = gates.item<float32>(0, 0, h);
-    bh[h] = beta.item<float32>(0, 0, h);
+    gh[h] = g_h[h];
+    bh[h] = b_h[h];
     for (int i = 0; i < kD; ++i) {
-      vh[h * kD + i] = v.item<float32>(0, 0, h, i);
+      vh[h * kD + i] = v_h[h * kD + i];
       for (int r = 0; r < kD; ++r) {
         st[(static_cast<size_t>(h) * kD + i) * kD + r] =
-            state_in.item<float32>(0, h, i, r);
+            s_h[(static_cast<size_t>(h) * kD + i) * kD + r];
       }
     }
   }
@@ -121,7 +135,7 @@ TEST_CASE("tiled gdn decode covers every state row") {
   float max_dy = 0.0f;
   for (int h = 0; h < kHv; ++h) {
     for (int r = 0; r < kD; ++r) {
-      const float got = y_k.item<float32>(0, 0, h, r);
+      const float got = y_h[h * kD + r];
       const float want = out[h * kD + r];
       max_dy = std::max(max_dy, std::abs(got - want));
     }
@@ -135,7 +149,7 @@ TEST_CASE("tiled gdn decode covers every state row") {
   for (int h = 0; h < kHv; ++h) {
     for (int i = 0; i < kD; ++i) {
       for (int r = 0; r < kD; ++r) {
-        const float got = s_k.item<float32>(0, h, i, r);
+        const float got = sk_h[(static_cast<size_t>(h) * kD + i) * kD + r];
         const float want = st[(static_cast<size_t>(h) * kD + i) * kD + r];
         const float diff = std::abs(got - want);
         if (r < kD / 2) {

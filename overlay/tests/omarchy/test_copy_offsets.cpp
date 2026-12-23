@@ -13,6 +13,7 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <unordered_set>
 #include <vector>
 
 #include "mlx/types/complex.h"
@@ -1755,4 +1756,160 @@ TEST_CASE("replay output-offset patch honors the eager destination span") {
   CHECK_FALSE(replay_with(0, -1, 0));
   // A negative re-derived offset stays refused with a zero span.
   CHECK_FALSE(replay_with(-1, 0, 0));
+}
+
+TEST_CASE("replay write leaves keep their captured buffer") {
+  // plan_write_sinks restricts leaf rebinds to read bindings: a write
+  // binding covering a caller input's window is a dead store into
+  // donated storage, and rebinding it would scribble on a live array
+  // the graph never returns. Write leaves on inputs the output list
+  // does not hand back keep their captured buffer — maybe_capture pins
+  // it in Capture::held — and reads of that window after the first
+  // write follow the sink so the recipe's dataflow stays consistent.
+  using CmdEnc = omarchy::CommandEncoder;
+  const VkBuffer in_buf =
+      reinterpret_cast<VkBuffer>(static_cast<uintptr_t>(0x1000));
+  const omarchy::TrackedRange win{in_buf, 0, 16};
+  auto leaf = [&](uint32_t node, uint32_t slot, uint32_t input) {
+    return CmdEnc::ReplayLeaf{node, slot, input, in_buf, win};
+  };
+  // PendingNode is private to the encoder; fabricate through the
+  // capture's own node list and write the hazard sets directly.
+  auto add_node = [&](CmdEnc::Capture& cap, bool reads, bool writes) {
+    cap.nodes.emplace_back();
+    auto& n = cap.nodes.back();
+    if (writes) {
+      n.nw = 1;
+      n.wr[0] = win;
+    }
+    if (reads) {
+      n.nr = 1;
+      n.rd[0] = win;
+    }
+  };
+
+  {
+    // Read at node 0 sees the caller's bytes, write at node 1 sinks,
+    // and the read at node 2 follows the write onto the pinned buffer.
+    CmdEnc::Capture cap;
+    add_node(cap, true, false);
+    add_node(cap, false, true);
+    add_node(cap, true, false);
+    cap.leaves = {
+        leaf(0, CmdEnc::kReplaySrcSlot, 0),
+        leaf(1, CmdEnc::kReplayDstSlot, 0),
+        leaf(2, CmdEnc::kReplaySrcSlot, 0)};
+    std::unordered_set<uint32_t> pins;
+    CHECK(cap.plan_write_sinks({}, pins));
+    CHECK_FALSE(cap.leaves[0].sink);
+    CHECK(cap.leaves[1].sink);
+    CHECK(cap.leaves[2].sink);
+    CHECK(pins == std::unordered_set<uint32_t>{0});
+  }
+  {
+    // A dispatch binding in the node's write set is a write leaf too.
+    CmdEnc::Capture cap;
+    add_node(cap, false, true);
+    cap.leaves = {leaf(0, 0, 0)};
+    std::unordered_set<uint32_t> pins;
+    CHECK(cap.plan_write_sinks({}, pins));
+    CHECK(cap.leaves[0].sink);
+    CHECK(pins == std::unordered_set<uint32_t>{0});
+  }
+  {
+    // One binding read and written by its own node cannot split a read
+    // rebind from a write sink — the recipe must stay eager.
+    CmdEnc::Capture cap;
+    add_node(cap, true, true);
+    cap.leaves = {leaf(0, 0, 0)};
+    std::unordered_set<uint32_t> pins;
+    CHECK_FALSE(cap.plan_write_sinks({}, pins));
+  }
+  {
+    // An input the graph returns as an output takes the in-place
+    // donation contract — its write leaf rebinds normally.
+    CmdEnc::Capture cap;
+    add_node(cap, false, true);
+    cap.leaves = {leaf(0, CmdEnc::kReplayDstSlot, 0)};
+    std::unordered_set<uint32_t> pins;
+    CHECK(cap.plan_write_sinks({0}, pins));
+    CHECK_FALSE(cap.leaves[0].sink);
+    CHECK(pins.empty());
+  }
+  {
+    // Reads on a different input are untouched by another input's sink.
+    CmdEnc::Capture cap;
+    add_node(cap, false, true);
+    add_node(cap, true, false);
+    cap.leaves = {
+        leaf(0, CmdEnc::kReplayDstSlot, 0),
+        leaf(1, CmdEnc::kReplaySrcSlot, 1)};
+    std::unordered_set<uint32_t> pins;
+    CHECK(cap.plan_write_sinks({}, pins));
+    CHECK(cap.leaves[0].sink);
+    CHECK_FALSE(cap.leaves[1].sink);
+  }
+}
+
+TEST_CASE(
+    "the vkCmdCopyBuffer route declines copies Vulkan cannot express") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  Stream s = gpu_stream();
+
+  // 2-byte elements, so an odd element offset or count is a byte offset or
+  // size of 2 mod 4, which vkCmdCopyBuffer's offsets and size may not be
+  // (VUID-vkCmdCopyBuffer-srcOffset-01570 / dstOffset-01571 / size-01572).
+  std::vector<uint16_t> bits{
+      0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0x4700, 0x4800};
+  array raw(bits.begin(), Shape{8}, uint16);
+  array src = view(raw, float16, s);
+
+  auto copies = [] { return omarchy::trace::counters().vk_buffer_copies.load(); };
+
+  struct Case {
+    const char* name;
+    int64_t start;
+    int64_t stop;
+    uint64_t expect_copies;
+  };
+  // The first case is the aligned control: byte offset 4, size 8 bytes.
+  for (const Case& c : {
+           Case{"aligned offset and size", 2, 6, 1},
+           Case{"odd element offset", 1, 5, 0},
+           Case{"odd element count", 0, 3, 0}}) {
+    auto len = static_cast<size_t>(c.stop - c.start);
+    std::vector<uint16_t> dst_bits(len, 0x7c00u);
+    array dst_raw(dst_bits.begin(), Shape{static_cast<int>(len)}, uint16);
+    array dst = view(dst_raw, float16, s);
+    // clang rejects the implicit int64_t -> int narrowing in a braced Shape;
+    // the slice bounds here are small by construction.
+    array v = slice(src, {static_cast<int>(c.start)},
+                    {static_cast<int>(c.stop)}, {1}, s);
+
+    uint64_t before = copies();
+    copy_gpu_inplace(
+        v,
+        dst,
+        dst.shape(),
+        v.strides(),
+        dst.strides(),
+        /*i_offset=*/0,
+        /*o_offset=*/0,
+        CopyType::General,
+        s);
+    omarchy::get_command_encoder(s).synchronize();
+    uint64_t took_vkcmd = copies() - before;
+
+    INFO(c.name);
+    CHECK_EQ(took_vkcmd, c.expect_copies);
+    // Either route lands the same bits; the shader path is the correct one
+    // for the misaligned cases, not a silent no-op.
+    const auto* actual = dst_raw.data<uint16_t>();
+    for (size_t i = 0; i < len; ++i) {
+      CHECK_EQ(actual[i], bits[static_cast<size_t>(c.start) + i]);
+    }
+  }
 }

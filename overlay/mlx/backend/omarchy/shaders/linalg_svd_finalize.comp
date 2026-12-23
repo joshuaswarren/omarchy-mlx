@@ -59,9 +59,47 @@ layout(push_constant) uniform Params {
 } params;
 
 shared float red[256];
+shared uint redi[256];
 shared float signs[1024];
 shared float norms[1024];
 shared uint perm[1024];
+
+void col_normalize_params(
+    uint base,
+    uint r,
+    uint c,
+    uint j,
+    float norm_j,
+    out int ce,
+    out float inv_sn) {
+  ce = 0;
+  inv_sn = 0.0;
+  if (!(norm_j > 0.0)) {
+    return;
+  }
+  if (!isinf(norm_j) && norm_j >= 1e-36) {
+    frexp(norm_j, ce);
+    ce = clamp(ce, -120, 120);
+    float sn = ldexp(norm_j, -ce);
+    inv_sn = 1.0 / sn;
+    return;
+  }
+  float col_max = 0.0;
+  for (uint t = 0u; t < r; ++t) {
+    col_max = max(col_max, abs(work.values[base + t * c + j]));
+  }
+  if (col_max > 0.0 && !isinf(col_max) && !isnan(col_max)) {
+    frexp(col_max, ce);
+    ce = clamp(ce, -120, 120);
+    float part = 0.0;
+    for (uint t = 0u; t < r; ++t) {
+      float sx = ldexp(work.values[base + t * c + j], -ce);
+      part += sx * sx;
+    }
+    float sn = sqrt(part);
+    inv_sn = sn > 0.0 ? (1.0 / sn) : 0.0;
+  }
+}
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
@@ -72,17 +110,46 @@ void main() {
   // unused by every linalg shader).
   uint matrix = params.aux_offset + gl_WorkGroupID.x;
   uint base = matrix * r * c;
-  uint ubase = matrix * r * r;
-  uint vbase = matrix * c * c;
   bool wide = (params.flags & 1u) != 0u;
+  // The R x R factor is u for a tall input and vt for a wide one; the C x C
+  // factor is the other buffer. V' (the sweep's accumulator) sits in u_out
+  // at that buffer's own per-matrix stride, the same rule as
+  // linalg_svd.comp: M x M with M = C for a wide input and M = R otherwise.
+  // At a C x C stride a tall batch put matrix i's V' inside matrix 0's u
+  // region, and this pass overwrote it before matrix i read it.
+  uint ubase = matrix * r * r;
+  uint vbase = matrix * ((wide ? c : r) * (wide ? c : r));
+  uint vtbase = matrix * c * c;
 
   for (uint j = tid; j < c; j += 256u) {
-    float part = 0.0;
+    float col_max = 0.0;
+    bool nonfinite = false;
     for (uint t = 0u; t < r; ++t) {
       float x = work.values[base + t * c + j];
-      part += x * x;
+      if (isnan(x) || isinf(x)) {
+        nonfinite = true;
+      } else {
+        col_max = max(col_max, abs(x));
+      }
     }
-    norms[j] = sqrt(part);
+    if (!nonfinite && col_max > 0.0) {
+      int ce;
+      frexp(col_max, ce);
+      ce = clamp(ce, -120, 120);
+      float part = 0.0;
+      for (uint t = 0u; t < r; ++t) {
+        float sx = ldexp(work.values[base + t * c + j], -ce);
+        part += sx * sx;
+      }
+      norms[j] = ldexp(sqrt(part), ce);
+    } else {
+      float part = 0.0;
+      for (uint t = 0u; t < r; ++t) {
+        float x = work.values[base + t * c + j];
+        part += x * x;
+      }
+      norms[j] = sqrt(part);
+    }
   }
   memoryBarrierBuffer();
   barrier();
@@ -101,9 +168,13 @@ void main() {
       perm[j] = pi;
     }
     // Sign of each sorted direction: largest-|entry| of the U column.
+    // Always initialize signs[jj] (default +1.0 for zero/non-positive
+    // singular values) so V/U stores never multiply by uninitialized
+    // shared memory.
     for (uint jj = 0u; jj < c; ++jj) {
       uint j = perm[jj];
-      if (norms[j] == 0.0) {
+      if (!(norms[j] > 0.0)) {
+        signs[jj] = 1.0;
         continue;
       }
       float best = 0.0;
@@ -127,9 +198,12 @@ void main() {
     s_out.values[matrix * c + jj] = norms[j];
     if (wide) {
       // vt = U'^T (R x R); V' lives in u_out's first C x C cells.
+      int ce;
+      float inv_sn;
+      col_normalize_params(base, r, c, j, norms[j], ce, inv_sn);
       for (uint t = 0u; t < r; ++t) {
-        float u = (norms[j] > 0.0)
-            ? work.values[base + t * c + j] / norms[j]
+        float u = (inv_sn > 0.0)
+            ? ldexp(work.values[base + t * c + j], -ce) * inv_sn
             : 0.0;
         vt_out.values[ubase + jj * r + t] = u * sg;
       }
@@ -137,7 +211,7 @@ void main() {
       // vt = V^T (C x C) read out of u_out before U overwrites it.
       for (uint t = 0u; t < c; ++t) {
         float v = u_out.values[vbase + t * c + j];
-        vt_out.values[vbase + jj * c + t] = v * sg;
+        vt_out.values[vtbase + jj * c + t] = v * sg;
       }
     }
   }
@@ -156,16 +230,19 @@ void main() {
       float sg = signs[jj];
       for (uint t = 0u; t < c; ++t) {
         float v = work.values[base + t * c + j];
-        u_out.values[matrix * c * c + t * c + jj] = v * sg;
+        u_out.values[vbase + t * c + jj] = v * sg;
       }
     }
   } else {
     for (uint jj = tid; jj < c; jj += 256u) {
       uint j = perm[jj];
       float sg = signs[jj];
+      int ce;
+      float inv_sn;
+      col_normalize_params(base, r, c, j, norms[j], ce, inv_sn);
       for (uint t = 0u; t < r; ++t) {
-        float u = (norms[j] > 0.0)
-            ? work.values[base + t * c + j] / norms[j]
+        float u = (inv_sn > 0.0)
+            ? ldexp(work.values[base + t * c + j], -ce) * inv_sn
             : 0.0;
         u_out.values[ubase + t * r + jj] = u * sg;
       }
@@ -183,13 +260,50 @@ void main() {
   // sorted-direction loops never wrote (allocator garbage that varies
   // run to run and lands exactly at the k boundary).
   for (uint col = 0u; col < r; ++col) {
-    if (col < c && norms[perm[col]] > 0.0) {
+    if (col < c && !(norms[perm[col]] == 0.0)) {
       continue;
     }
     uint out_base = ubase;
     uint stride = r;
+    // Choose the standard basis vector e_b with minimum squared projection
+    // onto columns 0..col-1. Because col < r orthonormal vectors have total
+    // squared-coordinate sum equal to col, the minimum coordinate sum is at
+    // most col/r <= (r-1)/r, guaranteeing residual norm >= 1/sqrt(r) > 0
+    // (avoiding the zero-column failure when e_col lies in the span).
+    float best_proj = 3.402823466e+38;
+    uint best_row = 0xffffffffu;
     for (uint t = tid; t < r; t += 256u) {
-      float e = (t == col) ? 1.0 : 0.0;
+      float sum_sq = 0.0;
+      for (uint done = 0u; done < col; ++done) {
+        float existing = wide
+            ? vt_out.values[out_base + done * stride + t]
+            : u_out.values[out_base + t * stride + done];
+        sum_sq += existing * existing;
+      }
+      if (sum_sq < best_proj) {
+        best_proj = sum_sq;
+        best_row = t;
+      }
+    }
+    red[tid] = best_proj;
+    redi[tid] = best_row;
+    barrier();
+    for (uint stride2 = 128u; stride2 > 0u; stride2 >>= 1u) {
+      if (tid < stride2) {
+        float other_p = red[tid + stride2];
+        uint other_r = redi[tid + stride2];
+        if (other_p < red[tid] ||
+            (other_p == red[tid] && other_r < redi[tid])) {
+          red[tid] = other_p;
+          redi[tid] = other_r;
+        }
+      }
+      barrier();
+    }
+    uint basis_idx = redi[0] < r ? redi[0] : col;
+    barrier();
+    for (uint t = tid; t < r; t += 256u) {
+      float e = (t == basis_idx) ? 1.0 : 0.0;
       if (wide) {
         vt_out.values[out_base + col * stride + t] = e;
       } else {

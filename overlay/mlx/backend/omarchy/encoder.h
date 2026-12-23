@@ -25,6 +25,7 @@
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/dep_tracker.h"
 #include "mlx/backend/omarchy/device.h"
+#include "mlx/backend/omarchy/stream_budget.h"
 #include "mlx/stream.h"
 
 namespace mlx::core::omarchy {
@@ -131,7 +132,7 @@ inline int batch_first_budget() {
 }
 inline int batch_node_budget() {
   static const int v = []() {
-    const char* e = std::getenv("MLX_OMARCHY_BATCH_NODES");
+    const char* e = omarchy::env_str("MLX_OMARCHY_BATCH_NODES");
     int n = e ? std::atoi(e) : 0;
     return n > 0 ? n : kBatchNodeBudget;
   }();
@@ -171,7 +172,7 @@ inline int batch_node_budget() {
 // 4.2 ms; 0 frames over 33.3 ms beside decode, not tested on a real
 // compositor). Board codes key the rows like the direct-matmul routes
 // above (matmul_direct_select.h): G13C M1 Max, G13G 13-inch M1, G13S M1
-// Pro, G14C M2 Max, G14G M2, G15S M3 Pro, G16G M4, G16S M4 Pro, G17P A18 Pro,
+// Pro, G14C M2 Max, G14G M2, G15G M3, G15S M3 Pro, G16C M4 Max, G16G M4, G16S M4 Pro, G17P A18 Pro,
 // G18G M6. A single dispatch whose group count alone exceeds the budget
 // still runs whole: splitting happens between dispatches. Copies
 // and fills are not counted; the node and byte budgets keep those
@@ -193,14 +194,18 @@ struct BatchWorkCalibration {
   // a multi-token prefill / tiled-matrix kernel (is_prefill_work_kernel_name),
   // and used by dispatch_qmm_tile() for QMM prefill slicing. 0 reuses budget.
   uint64_t prefill_budget = 0;
-  // Optional wider work-group budget applied once a decode batch (no prefill /
-  // tiled-matrix kernel) records a 1-token MoE gather-QMM kernel
-  // (is_moe_gather_decode_kernel_name). MoE decode emits many small per-expert
-  // work-groups (~100 ns/WG on G16S vs ~390 ns/WG for dense GEMV), so a dense
-  // decode budget over-splits each token into short submissions with idle
-  // inter-submit bubbles. 0 reuses budget.
+  // Optional wider work-group budget applied once a batch records a
+  // 1-token MoE gather-QMM kernel (is_moe_gather_decode_kernel_name);
+  // the gather flag outranks a stray prefill-named kernel in the same
+  // batch because a 1-token gather is decode work by definition — MoE
+  // models dispatch QmmPrefillCoopmat* tiles inside decode
+  // (receipts/2026-12-11-w7x-g15s-batch-work-row.md). MoE decode emits
+  // many small per-expert work-groups (~100 ns/WG on G16S vs ~390 ns/WG
+  // for dense GEMV), so a dense decode budget over-splits each token
+  // into short submissions with idle inter-submit bubbles. 0 reuses
+  // budget.
   uint64_t moe_decode_budget = 0;
-  // Optional budget applied once a decode batch records an affine-4-bit
+  // Optional budget applied once a batch records an affine-4-bit
   // GatherQmmQ4* MoE gather kernel (is_moe_gather_q4_decode_kernel_name).
   // Q4 gather work-groups are far denser than the nvfp4 gathers
   // moe_decode_budget was calibrated on (Inkling-2-Mini), so one shared
@@ -211,18 +216,23 @@ struct BatchWorkCalibration {
 inline constexpr BatchWorkCalibration kBatchWorkCalibration[] = {
     {"G13S", 10000},  // M1 Pro (16-inch, 16 GB, 16 GPU cores), Borealis Mesa be147e3625: Qwen3-4B submission p50 2.50 ms, p99 36.2 ms, max 43.2 ms; 20000 raised the p99 to 72.3 ms (max 86.0, at the #19 stutter); decode +17.4% 2B and +20.6% 4B against 5000, tokens identical (receipts/2026-11-13-batch-work-g13s-g14g-g16s-g17p, /tail)
     {"G13D", 80000},  // M1 Ultra (64 GPU cores): matches G13C; 80000 beat 160000 (+5.3% to +8.2%) and 200000 on Qwen4-35B-A3B decode (receipts/2026-12-05-m1-ultra-g13d.md)
-    {"G13C", 80000, 15000, 160000, 20000},  // M1 Max (32 GPU cores): 40000 split every Qwen3-4B decode token mid-eval at layer 29 (~60k WG, 2 submits/tok); 80000 keeps the whole decode step in one submit (decode p50 10.61 ms, all-submissions including ctx=2048 prefill p99 32.05 ms / max 32.09 ms <= 33.3 ms; 200000 reached 63.72 ms prefill tail), +1.57% isolated / +2.30% with chunked vocab tail, greedy ids bit-identical to macOS (receipts/2026-11-26-g13c-batch-work-80000.md). prefill_budget=15000 (same submit-granularity mechanism as the G14C row): Qwen3-4B-4bit prefill512 +3.7% (median 684.2 vs 663.5 tok/s, 3 rounds interleaved) and prefill2048 +1.9% (609.5 vs 598.4) against the 80000 row, greedy text_sha identical in every arm; 25000/35000/50000/100000/150000 all measured slower than 15000 at 512 (receipts/2026-12-05-w9D-g13c-prefill-budget-15000.md). moe_decode_budget=160000: Inkling-2-Mini-4bit decode (nvfp4 gather-MoE, ~21 ms and 1110 dispatches per token) runs as one submission per token (3 at 60000): 20.69-20.75 vs 21.07-21.13 ms/token median, one process per arm, two passes, greedy ids identical; 200000 and uncapped equal 160000, 80000/120000 land between, 40000 is slower (receipts/2026-12-09-g13c-moe-decode-budget-160000). One submission stays near one decode token, under the 33.3 ms cap. The 60000 row (receipts/2026-12-05-g13c-moe-decode-budget-60000) dates from ~29 ms, ~1300-dispatch tokens. moe_q4_decode_budget=20000: Qwen4-35B-A3B-oQ4e decode (affine Q4 GatherQmmQ4* family) matched-wheel quiescent A/B 22.63 vs 21.12 tok/s median (+7.1%, 12x 40-tok arms under the host GPU lock, zero arm overlap, greedy text_sha identical) against moe_decode=60000 on the same G13C row; env sweep peaked at 20000 over 40000/60000/80000/120000 and uncapped OOMed (receipts/2026-12-06-g13c-moe-q4-decode-budget-20000/RECEIPT.md)
-    {"G13G", 35000, 20000},  // 13-inch M1 (8 GPU cores): 20000 split every Qwen3.8-2B decode token across 2 submits (125 dispatches); 35000 keeps 2B@512 and 2B@2048 decode in 1 submit/tok (2B@512 +1.30% / 5/5 wins, decode p50 18.81 ms / p99 21.32 ms; Qwen3-4B decode 3 submits/tok, p99 21.53 ms at ctx=512 and 21.57 ms at ctx=2048, both <= 33 ms) while prefill_budget=20000 holds 4B prefill at baseline (4B@512 all p99 45.60 vs 45.34 ms; 4B@2048 all p99 83.31 vs 83.04 ms, avoiding the 128.36 ms uncapped-prefill tail), greedy ids bit-identical to macOS (receipts/2026-11-27-g13g-batch-work-35000.md)
-    {"G14C", 200000, 50000},  // M2 Max: the 100000 row split every Qwen3.8-9B decode token mid-eval at ~181 of ~357 dispatches (1.969 submissions per token); 200000 keeps the whole step in one submit (0.984), greedy ids identical (receipts/2026-11-24-g14c-batch-work-200000). Earlier row: +0.5% (Qwen3-4B), +0.9% (Qwen3.8-2B), +1.4% (Qwen3.8-9B) decode against 40000, 0 frames over 33.3 ms beside decode (receipts/2026-11-13-g14c-batch-work). prefill_budget=50000 (env-proxied 3-round sweep, Qwen3.8-2B-4bit): prefill512 594.7 -> 663.0 tok/s median (+11.4%), prefill2048 1081 -> 1257 tok/s (+16.3%), ids_sha identical; 25000 was slower and 100000 fell to +9% — smaller submits pipeline host emit against GPU exec (receipts/2026-12-05-w7x-g14c-prefill-budget-50000.md)
-    {"G14G", 8000},  // M2 (13-inch, 8 GB, 8 GPU cores), Borealis Mesa be147e3625: Qwen3-4B submission p50 3.64 ms, p99 37.9 ms, max 47.8 ms; 10000 raised the p99 to 48.3 ms (max 56.3); decode +2.7% 2B and +2.7% 4B against 5000, tokens identical (same receipt, /tail)
-    {"G15S", 15000},  // M3 Pro (14-inch, 18 GB, 14 GPU cores), Borealis Mesa a196911147: decode +6.6% (Qwen3.8-2B, 12 -> 4 submissions per token; score_bench +6.5%) and +5.3% (Qwen3-4B-2507, 20 -> 8 submissions per token; score_bench +6.2%) against 5000, greedy ids identical; release-build submission GPU time (DRM scheduler) Qwen3-4B decode p50 3.98 ms / p99 4.31 ms / max 4.62 ms, all submissions p99 45.17 ms / max 45.52 ms (5000 floor: 44.80 / 44.89 ms), Qwen3.8-2B all p99 38.42 ms / max 38.51 ms (under 40 ms); 20000 raised 4B all-submissions p99 to 65.14 ms (2B to 43.85 ms) and 30000 reached 80.08 ms with 7.40 ms decode p50 (receipts/2026-11-22-m3-pro-g15s-batch-work)
-    {"G16G", 60000},  // M4 (MacBook Pro 14-inch, Mac16,1), system Mesa, v0.7.49: decode +35.1% (Qwen3.5 2B text, 4-bit g64, 34 -> 4 submissions per token, 36.33 -> 49.07 tok/s median of 5) against 5000, greedy ids identical (digest 90280d19); time per token is linear in the submit count (19.52 ms + 0.238 ms per submit, 7 budgets 5000-1000000, residuals under 0.7%), so the row is set by the smooth band, not a knee: about 4.9 ms GPU per decode submission; release-build submission GPU time (DRM scheduler, all submissions incl. prefill) p50 6.14 ms / p99 11.86 ms / max 18.44 ms; 120000 leaves the band (about 9.8 ms) and 1000000 doubles prefill to 0.70 s (receipts/2026-11-24-m4-g16g-batch-work)
-    {"G16S", 15000, 0, 60000},  // M4 Pro, Borealis Mesa 05ddb00f5c, 2x4 decode Qmm geometry: decode +13.1% (Qwen3-4B), +7.7% (Qwen3-8B), +17.7% (granite-4.0-1b) against 5000, greedy ids identical; release-build submission GPU time (DRM scheduler) Qwen3-4B p50 2.5 ms decode, p99 27.8 ms and max 28.5 ms over all submissions (5000: 27.2 / 28.0), Qwen3-8B max 54.7 ms (5000: 54.2); 30000 reached 94.6 ms (receipts/2026-11-15-m4-pro-g16s-batch-work). MoE decode (Qwen3.6-35B-A3B-4bit): 60000 cuts inter-submit bubbles (GPU busy 91.8% -> 96.6%, steady-state submit GPU p50 4.59 ms / p99 6.74 ms / max 6.74 ms) for +3.0%..+3.4% decode while leaving dense decode and prefill at 15000.
-    {"G17C", 100000},  // M5 Max, Borealis Mesa: calibrated on M5 — no knee above 40000 (all budgets 40000-uncapped within ~1% on Inkling-2-Mini decode), 5000 harmful at -14% (over-splits every token); 100000 sits safely mid-band (receipts/2026-12-08-nvfp4-gather-w2-variants-m5-calibration.md)
+    {"G13C", 80000, 15000, 40000, 20000},  // M1 Max (32 GPU cores): 40000 split every Qwen3-4B decode token mid-eval at layer 29 (~60k WG, 2 submits/tok); 80000 keeps the whole decode step in one submit (decode p50 10.61 ms, all-submissions including ctx=2048 prefill p99 32.05 ms / max 32.09 ms <= 33.3 ms; 200000 reached 63.72 ms prefill tail), +1.57% isolated / +2.30% with chunked vocab tail, greedy ids bit-identical to macOS (receipts/2026-11-26-g13c-batch-work-80000.md). prefill_budget=15000 (same submit-granularity mechanism as the G14C row): Qwen3-4B-4bit prefill512 +3.7% (median 684.2 vs 663.5 tok/s, 3 rounds interleaved) and prefill2048 +1.9% (609.5 vs 598.4) against the 80000 row, greedy text_sha identical in every arm; 25000/35000/50000/100000/150000 all measured slower than 15000 at 512 (receipts/2026-12-05-w9D-g13c-prefill-budget-15000.md). moe_decode_budget=40000: the optimum tracks the per-token submission cost — 60000 won at ~29 ms/~1300-dispatch tokens (receipts/2026-12-05-g13c-moe-decode-budget-60000), 160000 at ~21 ms/~1110 dispatches (receipts/2026-12-09-g13c-moe-decode-budget-160000), and the post-4afd474 head-norm decode is leaner still so the knee moved down a third time: matched-wheel ABBA on Inkling-2-Mini-4bit (nvfp4 gather-MoE) decode 53.09 vs 49.78 tok/s median (+6.6%), greedy ids_sha identical on all 18 windows; env-proxy dose 40000~60000 leads, 20000/30000 below and 80000-200000 slower. Qwen1.5-MoE-A2.7B-Chat-4bit control on the same wheels -0.9% (94.66 vs 95.55 tok/s med, ids identical) — the shared field trades a small affine-Q4 regression for the nvfp4 gain (receipts/2026-12-12-w7x-g13c-moe-decode-budget-40000.md). One submission stays near one decode token, under the 33.3 ms cap. moe_q4_decode_budget=20000: Qwen4-35B-A3B-oQ4e decode (affine Q4 GatherQmmQ4* family) matched-wheel quiescent A/B 22.63 vs 21.12 tok/s median (+7.1%, 12x 40-tok arms under the host GPU lock, zero arm overlap, greedy text_sha identical) against moe_decode=60000 on the same G13C row; env sweep peaked at 20000 over 40000/60000/80000/120000 and uncapped OOMed (receipts/2026-12-06-g13c-moe-q4-decode-budget-20000/RECEIPT.md) 24-core 14-inch part (m1max14): uniform doses 5000/40000/160000 are all below this row on Qwen3.8-2B (decode -0.3% to -11.1%, prefill -7.5% to -12.9%), while Qwen1.5-MoE-A2.7B-4bit decode peaks near a uniform 60000 (+6.8% decode, +5.8% prefill against this row, ids identical on every leg) - model-dependent against the 20000 calibration model and tails unmeasured, so the row is unchanged (receipts/2026-12-12-wFY-g13c-24core-batch-work-recur32.md).
+    {"G13G", 35000, 20000, 0, 60000},  // 13-inch M1 (8 GPU cores): 20000 split every Qwen3.8-2B decode token across 2 submits (125 dispatches); 35000 keeps 2B@512 and 2B@2048 decode in 1 submit/tok (2B@512 +1.30% / 5/5 wins, decode p50 18.81 ms / p99 21.32 ms; Qwen3-4B decode 3 submits/tok, p99 21.53 ms at ctx=512 and 21.57 ms at ctx=2048, both <= 33 ms) while prefill_budget=20000 holds 4B prefill at baseline (4B@512 all p99 45.60 vs 45.34 ms; 4B@2048 all p99 83.31 vs 83.04 ms, avoiding the 128.36 ms uncapped-prefill tail), greedy ids bit-identical to macOS (receipts/2026-11-27-g13g-batch-work-35000.md). moe_q4_decode_budget=60000: no affine-Q4 MoE fits this board's single 3.65 GiB DEVICE_LOCAL heap (Qwen1.5-MoE-4bit ~7.4 GB cannot load), so the calibration rests on a synthetic gather_qmm chain (24 layers x 3 gathers, E=60 top-8, D=2048 I=1408 — Qwen1.5-MoE dims): env-proxied dose sweep 60000 med 42.05 vs inherited-35000 base 44.62 ms/step (-5.8%), dedicated 8-pair ABBA 42.045 vs 44.621 (min-B 42.1 < max-A 44.5, zero overlap); 20000 +6.6%, 80000 -2.0%, 120000 -2.4% (receipts/2026-12-12-w94-g13g-moe-q4-decode-budget.md). moe_decode_budget unmeasured: Inkling-2-Mini (17.3 GB) cannot fit an 8 GB part.
+    {"G14C", 200000, 50000, 80000},  // M2 Max: the 100000 row split every Qwen3.8-9B decode token mid-eval at ~181 of ~357 dispatches (1.969 submissions per token); 200000 keeps the whole step in one submit (0.984), greedy ids identical (receipts/2026-11-24-g14c-batch-work-200000). Earlier row: +0.5% (Qwen3-4B), +0.9% (Qwen3.8-2B), +1.4% (Qwen3.8-9B) decode against 40000, 0 frames over 33.3 ms beside decode (receipts/2026-11-13-g14c-batch-work). prefill_budget=50000 (env-proxied 3-round sweep, Qwen3.8-2B-4bit): prefill512 594.7 -> 663.0 tok/s median (+11.4%), prefill2048 1081 -> 1257 tok/s (+16.3%), ids_sha identical; 25000 was slower and 100000 fell to +9% — smaller submits pipeline host emit against GPU exec (receipts/2026-12-05-w7x-g14c-prefill-budget-50000.md). moe_decode_budget=80000: env-proxied dose sweep + interleaved replication on Inkling-2-Mini-4bit (nvfp4 gather-MoE) decode 17.19/17.34/17.25 tok/s vs 16.09/16.57/16.56 at the inherited 200000 (+4.2% med, min-B > max-A), greedy ids_sha identical on every leg; the plateau runs 40000-100000 and falls off at 120000/160000. moe_q4_decode_budget left 0 (inherits 80000): Qwen1.5-MoE-A2.7B-Chat-4bit doses 20000-120000 all within ±1.7% of base (38.62 t/s at 80000, ids identical) — the affine-Q4 gather family is budget-insensitive on this board (receipts/2026-12-12-w82-g14c-moe-decode-budget-80000.md)
+
+    {"G14G", 8000, 30000},  // M2 (13-inch, 8 GB, 8 GPU cores), Borealis Mesa be147e3625: Qwen3-4B submission p50 3.64 ms, p99 37.9 ms, max 47.8 ms; 10000 raised the p99 to 48.3 ms (max 56.3); decode +2.7% 2B and +2.7% 4B against 5000, tokens identical (same receipt, /tail). prefill_budget=30000: env-proxied 4-pair interleaved ABBA on Qwen3.8-2B-4bit (Borealis Mesa a47a8a6766, wheel +5caa93e7ca) — pf512 +4.1% (625 vs 601 pp_tps med, min-B > max-A) and pf2048 +4.2% (601.5 vs 577), greedy ids_sha identical on every leg; dose ladder 15000 +2.8% / 30000 +4.1% / 60000 +3.4% / 120000 +0.6% / 200000 -4.3% — knee at 30000. The uniform env proxy also put decode at 30000 (gen +1.6-2.1%) but the 8000 row holds the issue-19 stutter p99 cap, so decode stays 8000 (receipts/2026-12-12-w95-g14g-capability-sweep/RECEIPT.md)
+    {"G15G", 8000},  // M3 (13-inch Air, 16 GB, 10 GPU cores), Borealis Mesa a47a8a6766: release-build submission GPU time (DRM scheduler, patched unset=8000) Qwen3-4B-Instruct-2507-4bit decode p50 29.122 ms / p99 29.899 ms / max 29.987 ms, all submissions p99 34.922 ms / max 37.364 ms (base @8000: 36.200 / 37.066 ms; <= 40 ms; 10000 raised all p99 to 51.732 ms), decode +1.55% (8 -> 5 submits/tok); Llama-3.2-3B-Instruct-4bit decode +2.12% (16 -> 12 submits/tok, dec p50 9.062 ms, all p99 28.328 ms / max 28.565 ms; 10000 raised all p99 to 42.118 ms); Qwen2.5-3B-Instruct-4bit decode +3.31% (20 -> 14 submits/tok, all p99 27.039 ms / max 27.524 ms); greedy ids identical on all three models (receipts/2026-12-09-g15g-batch-work)
+    {"G15S", 15000, 0, 0, 30000},  // M3 Pro (14-inch, 18 GB, 14 GPU cores), Borealis Mesa a196911147: decode +6.6% (Qwen3.8-2B, 12 -> 4 submissions per token; score_bench +6.5%) and +5.3% (Qwen3-4B-2507, 20 -> 8 submissions per token; score_bench +6.2%) against 5000, greedy ids identical; release-build submission GPU time (DRM scheduler) Qwen3-4B decode p50 3.98 ms / p99 4.31 ms / max 4.62 ms, all submissions p99 45.17 ms / max 45.52 ms (5000 floor: 44.80 / 44.89 ms), Qwen3.8-2B all p99 38.42 ms / max 38.51 ms (under 40 ms); 20000 raised 4B all-submissions p99 to 65.14 ms (2B to 43.85 ms) and 30000 reached 80.08 ms with 7.40 ms decode p50 (receipts/2026-11-22-m3-pro-g15s-batch-work). 18-GPU-core bin (deviceID 0x6030, Borealis Mesa a47a8a6766): dense budget stays 15000 — the device-name row cannot split M3 Pro bins, the 14-core receipt measured 15000 > 5000 by +6.6%/+5.3%, and the 18-core box measured 5000 > 15000 by only +3.4% (dedicated 5-pair ABBA 87.9 vs 84.99 tok/s, ids identical) so 15000 is the min-regret shared value; prefill doses 8000/25000/40000/80000 all measured <= 15000 so the field inherits budget (receipts/2026-12-11-w7x-g15s-batch-work-row.md). moe_q4_decode_budget=30000: Qwen1.5-MoE-A2.7B-Chat-4bit (affine Q4 GatherQmmQ4* family) env-proxied dose sweep decode medians vs the 15000 baseline: 20000 +1.7%, 30000 +6.9% (peak), 40000 +4.7%, 60000 +3.2%, 80000 -2.4%, 5000 -6.7% (dense-dose inheritance would regress MoE decode — the split field exists for this), greedy ids_sha identical in every arm. The field only reaches this model after the flag-priority fix in batch_work_budget: its decode emits QmmPrefillCoopmat* kernels (shared-expert/router tiles), which set the prefill latch and pinned every decode batch to prefill_budget — gather flags now outrank that stray prefill flag (receipts/2026-12-11-w7x-g15s-batch-work-row.md). moe_decode_budget unmeasured: Inkling-2-Mini-4bit (19 GB) cannot load on this 18 GB part (VK_ERROR_OUT_OF_DEVICE_MEMORY at ~8.8 GB active), so nvfp4 gathers inherit budget.
+    {"G16C", 5000, 0, 80000, 40000},  // M4 Max (MacBook Pro 16-inch, 32 GPU cores, G16C B1), Borealis Mesa a47a8a6766, build 7ca6e47: dense decode is fastest at the 5000 fallback (15000 -6.3%/-0.5% to -9.4%/-3.9% on Qwen3.8-2B/Qwen3-4B-2507 vs 2500 +2.3%, so the fallback already sits on the optimum) and no prefill_budget dose reached +3% (15000 gave +2.6% 2B, -0.2% 4B), so both dense fields stay at 5000. moe_decode_budget=80000: matched-wheel interleaved ABBA on Inkling-2-Mini-4bit (nvfp4 gather-MoE) gives decode +30.2% (65.20 vs 50.06 tok/s med, min-B > max-A, greedy ids_sha identical); env-proxy dose plateaus at 40000-80000 (+28.7%..+29.8%), 160000 +21.6% and 200000 +19.9% leave the plateau. moe_q4_decode_budget=40000: matched-wheel ABBA on Qwen1.5-MoE-A2.7B-Chat-4bit (affine Q4 GatherQmmQ4*) gives +9.2% (142.23 vs 130.30 tok/s med, ids identical); env-proxy dose 30000 +7.1%, 60000 +6.7%, 80000 +3.3%. Dense decode control on the same wheels: +0.06% (receipts/2026-12-11-w82-g16c-batch-work-row.md)
+    {"G16G", 60000, 15000, 0, 40000},  // M4 (MacBook Pro 14-inch, Mac16,1, and MacBook Air 13-inch j713/t8132: the row re-verified on the Air — moe_q4 40000 confirmed against env-proxied dose arms {20k,60k,80k,160k} (MLX_OMARCHY_BATCH_WORK flat-override doses every batch class, encoder.h batch_work_budget) inside ±1.1%, receipts/2026-12-12-w82-g16g-m4air-plateau-sweep.md), system Mesa, v0.7.49: decode +35.1% (Qwen3.5 2B text, 4-bit g64, 34 -> 4 submissions per token, 36.33 -> 49.07 tok/s median of 5) against 5000, greedy ids identical (digest 90280d19); time per token is linear in the submit count (19.52 ms + 0.238 ms per submit, 7 budgets 5000-1000000, residuals under 0.7%), so the row is set by the smooth band, not a knee: about 4.9 ms GPU per decode submission; release-build submission GPU time (DRM scheduler, all submissions incl. prefill) p50 6.14 ms / p99 11.86 ms / max 18.44 ms; 120000 leaves the band (about 9.8 ms) and 1000000 doubles prefill to 0.70 s (receipts/2026-11-24-m4-g16g-batch-work). prefill_budget=15000: matched-wheel interleaved ABBA (fresh process per leg) gives Qwen3.8-2B-4bit prefill ~1035tok +11.2% (671.4 vs 603.9 tok/s med) and Qwen3-4B-4bit +8.8% (288.6 vs 265.3), greedy ids_sha identical on every leg, submissions 328 -> 860 for the same eval (smaller, pipelined); env sweep dose 30000 +4.2/+4.4%, 15000 +10.0/+6.4%, 8000 +9.9% (plateau) (receipts/2026-12-11-w82-g16g-prefill-budget-15000.md). moe_q4_decode_budget=40000: the G16C dose transfers — matched-wheel env-proxied 4-pair ABBA on Qwen1.5-MoE-A2.7B-Chat-4bit (affine Q4 GatherQmmQ4*) gives decode +2.7% (69.85 vs 68.01 tok/s med) against the inherited 60000, greedy ids_sha identical on all 8 legs; the G16C dense dose 5000 does NOT transfer (60000 stays +1.2% on Qwen3.8-2B, 8/8 ids identical); the nvfp4 moe_decode field is unmeasured — Inkling-2-Mini-4bit (17.3 GB weights) exceeds this board's 16 GB unified memory (receipts/2026-12-11-w7z-g16g-moe-q4-decode-budget-40000.md)
+    {"G16S", 15000, 0, 60000, 30000},  // M4 Pro, Borealis Mesa 05ddb00f5c, 2x4 decode Qmm geometry: decode +13.1% (Qwen3-4B), +7.7% (Qwen3-8B), +17.7% (granite-4.0-1b) against 5000, greedy ids identical; release-build submission GPU time (DRM scheduler) Qwen3-4B p50 2.5 ms decode, p99 27.8 ms and max 28.5 ms over all submissions (5000: 27.2 / 28.0), Qwen3-8B max 54.7 ms (5000: 54.2); 30000 reached 94.6 ms (receipts/2026-11-15-m4-pro-g16s-batch-work). MoE decode (Qwen3.6-35B-A3B-4bit): 60000 cuts inter-submit bubbles (GPU busy 91.8% -> 96.6%, steady-state submit GPU p50 4.59 ms / p99 6.74 ms / max 6.74 ms) for +3.0%..+3.4% decode while leaving dense decode and prefill at 15000. moe_q4_decode_budget=30000: Qwen1.5-MoE-A2.7B-Chat-4bit (affine Q4 GatherQmmQ4* family) env-proxied ABBA dose sweep on G16S B1 (Mesa 26.3.0-devel 78d870ebcc) decode medians vs the inherited 60000: 20000 +1.7%, 30000 +2.5%/+3.0% across two interleaved rounds (121.2 vs 117.6 tok/s combined n=12/arm, min-dose > max-base), 40000 +1.7%, 80000 -4.2%, greedy ids_sha identical on every leg; prefill_budget stays 0 — doses 8000/25000/40000/80000 all <= +0.8% on Qwen3-4B prefill (80000 regresses -3.8%), matching the G15S/G16C dense-prefill shape; the 60000 nvfp4 row re-verified on Inkling-2-Mini-4bit (loads inside the 18.4 GiB heap budget): 40000 -0.8%, 80000 -6.4% decode (receipts/2026-12-12-w94-g16s-batch-work-row.md).
+    {"G17C", 100000, 60000, 60000, 30000},  // M5 Max, Borealis Mesa: calibrated on M5 — no knee above 40000 (all budgets 40000-uncapped within ~1% on Inkling-2-Mini decode), 5000 harmful at -14% (over-splits every token); 100000 sits safely mid-band (receipts/2026-12-08-nvfp4-gather-w2-variants-m5-calibration.md). moe_decode_budget=60000: Inkling-2-Mini-4bit decode (nvfp4 gather-MoE) env-proxied sweep measured 85.25/85.27/85.01 tok/s vs 83.58/82.26/82.54 at 100000 (+2.8% median), greedy ids_sha identical in every leg; 40000 lands on the same plateau (85.08), 80000 falls back to 83.5, 20000 to 84.0 — same one-more-split shape as G13C's 60000 row (receipts/2026-12-11-g17c-moe-decode-budget-60000). moe_q4_decode_budget=30000: Qwen4-35B-A3B-4bit (affine Q4 GatherQmmQ4* family) post-fusion R2S8 dose sweep on G17C B1: 30000=75.73 tok/s sync / 121.50 pipelined vs 60000=71.48 / 122.31 — a Pareto knee trading ~4.25 tok/s (+5.9%) sync for ~0.81 tok/s (-0.66%) pipelined (matching G15S/G16S/G17S 30000); pipelined climbs 20k→60k while sync falls past 30k; greedy ids_sha identical; matched 8-leg ABBA +10.38% sync / +9.49% pipelined vs inherited 60000 on the shipped wheels, 0-ULP (receipts/2026-12-19-g17c-qwen4-moe-router-epi-fusion.md). prefill_budget=60000 (was 15000; receipts/2026-12-17-g17c-prefill-budget-60000.md: Inkling-2-Mini 2048-token prefill A B B A x2 at step 1024 865.30 -> 940.27 tok/s (1.087x, 30000 1.062x, 100000 1.107x), step 512 703.90 -> 770.48 (1.095x), ids identical, largest command buffer 12.7 ms; Qwen3-4B-4bit +0.5 to +1.9 percent) - the earlier 15000 calibration: smaller prefill submits pipeline host emit against GPU exec — Qwen3-4B-4bit prefill512 +15.0% (paired interleaved ABBA 699.5 vs 608.2 tok/s, min-A > max-B, ids bit-identical) and prefill2048 +6.3% (431.3 vs 405.7); 5000 equal at 512, 50000/200000 worse; decode untouched (prefill flag only on prefill-kernel batches). Inkling-2-Mini carries only decode-shared kernels on 34/61 of its prefill submissions, so the per-batch flag alone produced a pathological 15000/100000 mixed cadence (172.6 vs 202.9, -15%); the per-eval latch in eval.cpp/compiled.cpp restores a uniform cadence from the first flagged submission and lands Inkling-2-Mini prefill512 at 207.6 vs 203.1 median (+2.2%, 6/7 interleaved pairs, ids bit-identical) while keeping the Qwen3-4B win (receipts/2026-12-10-w80-g17c-prefill-budget-15000.md)
     {"G17P", 5000},  // A18 Pro (MacBook Neo, 8 GB, 5 GPU cores), Borealis Mesa c208afc352: equals the fallback. Qwen3-4B submission p50 4.35 ms, p99 24.8 ms, max 47.2 ms; 8000 would raise the p99 to 48.9 ms (same receipt)
+    {"G17S", 5000, 0, 0, 30000},  // M5 Pro (14-inch, T6050, kernel 7.3.0-17.v272-28-ARCH, Borealis Mesa 78d870ebcc): dense/prefill budgets equal the fallback — measured flat, so G17C's {100000, 60000, 60000} (prefill was 15000 when this row was measured) must not be transplanted. Release wheel v0.7.56 (+9a89fad90) env-proxied sweep on m5pro14, greedy ids_sha 9c173beab671aa2b identical at every arm: Qwen3-4B-Instruct-2507-4bit decode 92.48/92.54/88.65/89.75 tok/s at 5000/15000/40000/100000 (16 -> 2.4 submissions per token, zero delta), prefill512 601.86/618.13/600.81/595.42; MLX_OMARCHY_DEFER_COMMIT on/off 93.57 vs 93.32 tok/s; synthetic gather-MoE decode (mx.gather_qmm, ~610 dispatches per token, 61x10 layers, E=64 top-8) affine Q4 337.08/339.06/338.35/339.13/339.42 ms at 5000/20000/40000/60000/100000 and nvfp4 327.63/329.10/330.86 at 5000/40000/100000 — every budget within noise, 5000 fastest. The board's submit cost is small enough that over-splitting does not register (contrast B60 +48%, G17C -14% at 5000); the 5000 row also keeps the smallest submissions for the issue-19 stutter cap (receipts/2026-12-11-w80-g17s-batch-work-5000.md). moe_q4_decode_budget=30000: real Qwen1.5-MoE-A2.7B-Chat-4bit (affine Q4 GatherQmmQ4* family — unlike w80's flat synthetic mx.gather_qmm census) env-proxied dose sweep decode medians vs the 5000 fallback: 20000 +1.1%, 30000 +2.1% (peak), 40000 +1.0%, 60000 -0.3%, 80000 -5.5%; dedicated 5-pair warm interleaved ABBA confirms the peak: B med 141.88 vs A 139.17 tok/s (+1.9%), min-B 141.64 > max-A 139.59 on all 10 legs, greedy ids_sha identical everywhere — small but real because the board's submit cost is low, matching the board-wide flat-dose character (receipts/2026-12-12-w7x-g17s-moe-q4-decode-budget.md). nvfp4 moe_decode_budget stays unmeasured: Inkling-2-Mini-4bit (17.3 GB weights) does not fit this board's 21 GB unified memory beside the runtime heap.
     {"G18G", UINT64_MAX},  // M6, uncapped: one submit per decode token. On the 4096e module the 40000 row mid-token submit boundary cost ~10% of 2B decode (6.49 -> 7.21 tok/s at one submit, ids identical; receipts/2026-11-23-g621-batch-budget-submits). The board runs headless, so the #19 stutter cap does not bind; node and byte budgets still bound large graphs.
-    {"RTX 5060 Ti", 40000},  // NVIDIA RTX 5060 Ti 16 GB, driver 615.78.08, opt-in VRAM activations, no display attached: one command buffer per Qwen3-4B decode token, decode +5.8% at 256 tokens (+8.2% from token 6) against 5000, ids identical; decode buffer 9.68 ms p50, load/prefill p99 unchanged at 17.4 ms (receipts/2026-11-21-rtx-5060ti-batch-work)
+    {"RTX 5060 Ti", 30000, 3000, 80000, 20000},  // NVIDIA RTX 5060 Ti 16 GB (ADTLINK UT4G eGPU over Thunderbolt), driver 620.73.04, opt-in VRAM activations, no display attached: budget=30000 (was 15000, 20000 before that): interleaved ABBA of the shipped 15000 row against MLX_OMARCHY_BATCH_WORK=30000 on one wheel, one discarded warm leg then 6 pairs per cell, decode tok/s median: Qwen3-4B +5.2% ctx512 / +4.6% ctx2048, Qwen3.8-9B +8.5% / +6.5%, Qwen3.5-2B +7.0% / +15.7%, Qwen3.5-0.8B +12.6% / +1.8% (4 of 6 pairs up, not separated from noise), and the full float32 logprob vector is identical at all 128 steps in every cell. The dose curve is not monotonic and has a cliff where one token's work-groups fit one submission: 35000 gains +8.7% on the 4B and loses 11% on the 0.8B, 40000 loses 8.8% on the 2B and 11% on the 0.8B, 20000 loses 6.6% on the 2B, so 30000 is the one dose positive on every model measured; models smaller than 0.8B are unmeasured and may fall into the single-submit regime (receipts/2026-12-18-rtx5060ti-batch-work-30000). Earlier calibration, dense decode 20000 — row-built-in 4-pair ABBA on the row wheel (no env vs MLX_OMARCHY_BATCH_WORK=40000) ~198.1 vs ~144.2 tok/s median (+37.4%); the underlying env-dose sweep estimates (MLX_OMARCHY_BATCH_WORK overrides all fields at once, not the shipped row) peaked at 20000 (med ~166 vs 40000 ~120 / 80000 ~126 / 10000 ~158 / 5000 ~156 tok/s under ambient load) — the decode step is ~44% host-bound over Thunderbolt, so mid-size submits pipeline host emit against GPU exec. prefill_budget=3000 (was 10000): release wheels that differ only in this row, interleaved, 5 rounds per cell, prefill_tps median against the previous row: Qwen3-4B +7.1% ctx512 / +1.8% ctx2048, Qwen3.8-9B +9.5% / +8.6%, Qwen3.5-2B +25.0% / +28.7%, Qwen3.5-0.8B +32.1% / +22.3%, and the full float32 logprob vector is identical at every step in every cell. Steady-state decode is unchanged; a fixed cost of about 15 ms at the start of decode shows as -1% to -6% tok/s over 64 to 256 tokens on Qwen3.5-2B (cause not identified). Env sweeps put the plateau at 1500 to 3000 on the small models and 5000 to 7500 on the 9B; models under 0.8B are unmeasured (receipts/2026-12-18-rtx5060ti-prefill-budget-3000). Earlier row, prefill 10000: built-in ABBA ~560.6 vs ~351.4 prefill_tps (+59.5%); env-dose sweep estimate peaked at 10000 (med ~578 vs 40000 ~355 / 20000 ~399 / 80000 ~366). moe_decode_budget=80000: Inkling-2-Mini-4bit (nvfp4 gather-MoE, ~1110 dispatches per token) dose sweep medians 80000 ~0.775 > 120000 ~0.7505 > 40000 ~0.734 > 20000 ~0.7205 (+6% over the old row). moe_q4_decode_budget=20000: row-built-in ABBA on Qwen1.5-MoE-A2.7B-Chat-4bit ~134.4 vs ~107.3 tok/s median (+25.2%). Greedy ids_sha256_16 identical on every leg on every model (the 2026-12-12 batch-work-20000 receipt for this card). The 15000 follow-up (neither value was swept above 20000 on a 4B or 9B model): 6-pair interleaved env-ABBA (MLX_OMARCHY_BATCH_WORK=15000 vs 20000, same +diag.rnpair4 wheel) resolved the 10000-20000 plateau — clean-pair medians ~209.4 vs ~205.4 tok/s (+~2%), every pair separated, ids identical on all 24 legs. Earlier 40000 row: receipts/2026-11-21-rtx-5060ti-batch-work
     {"B60", 120000},  // Intel Arc Pro B60 24 GB (BMG G21), xe on kernel 7.3.0-2-20261110.1-lab-ARCH, headless compute card: at the 5000 fallback an Inkling-2-Mini decode token split across ~58 submissions (dispatch census); 120000 folds the step into ~2 submits, +48% decode in the interleaved ABBA (8.8 -> 13.05 tok/s median, uncapped =0 won on paper but a rep hit VK_ERROR_DEVICE_LOST), greedy token ids identical to the 5000 arm on every rep (receipts/2026-12-06-b60-batch-work).
+    {"GFX1201", 40000, 10000},  // AMD Radeon RX 9070 (RDNA4, 56 CU), RADV on aarch64 host, PCIe Gen5x16: at the 5000 fallback a Qwen3.8-2B-4bit decode token split across ~35 submissions (dispatch census), 40000 folds it to ~7; same-wheel interleaved ABBA leg medians under drifting ambient load: a5000 71.4-88.1 vs b40000 68.3-79.8 tok/s (adjacent pairs -4.3/+3.4/+6.6/+3.7%); row-built-in arm 70.1-101.5 (crow-1/crow-2 ~101 in the lightest window vs no 5000 arm over 88.1; crow-bw5000 lands in the a5000 band at the same budget); quiet-window env sweep 40000->92.5, >=120000 regresses to ~75-88 as long submits leave the slow radv emit path unpipelined; gpu_busy ~0-25% during decode, sclk boosts to 3.1 GHz when active, no throttle), greedy token ids identical across same-wheel arms (receipts/2026-12-10-rx9070-batch-work).
 };
 inline constexpr uint64_t kBatchWorkBudget = 40000;
 
@@ -281,6 +291,17 @@ inline uint64_t calibrated_moe_q4_decode_batch_work(
   return best->moe_decode_budget > 0 ? best->moe_decode_budget : best->budget;
 }
 
+// The three un-tiled Matmul kernels are the small-shape fallback (ragged,
+// unaligned or 16..31-row shapes) and also run inside 1-token decode: MLA
+// attention in DeepSeek-V2 decode dispatches 54 MatmulF16 per token, so
+// counting them as prefill work put every decode submission under
+// prefill_budget (receipts/2026-12-18-scalar-matmul-not-prefill-work). Tiled
+// and direct Matmul kernels (Coopmat, Direct, Rb, Xe16) stay prefill work.
+inline constexpr bool is_scalar_matmul_fallback_kernel_name(
+    std::string_view name) {
+  return name == "MatmulF32" || name == "MatmulF16" || name == "MatmulBF16";
+}
+
 // True when a ComputeKernel name belongs to a multi-token prefill or tiled
 // matrix-multiply family (never 1-token decode GEMV/SDPA/GDN kernels). Used
 // with BatchWorkCalibration::prefill_budget so a board can keep single-submit
@@ -295,7 +316,8 @@ inline constexpr bool is_prefill_work_kernel_name(std::string_view name) {
       name.starts_with("SdpaCausalFlash") ||
       name.starts_with("GatedDeltaPrefill") ||
       name == "QmmF32" || name == "QmmF16" || name == "QmmBF16" ||
-      (name.starts_with("Matmul") && !name.starts_with("MatmulVec"));
+      (name.starts_with("Matmul") && !name.starts_with("MatmulVec") &&
+       !is_scalar_matmul_fallback_kernel_name(name));
 }
 
 // True when a ComputeKernel name belongs to a 1-token MoE gather-QMM decode
@@ -342,9 +364,9 @@ inline uint64_t batch_work_budget(
   // non-positive value disables the cap, so "set" and its value stay
   // separate statics (issue 207).
   static const bool have_env =
-      std::getenv("MLX_OMARCHY_BATCH_WORK") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_BATCH_WORK") != nullptr;
   static const long long env_value =
-      have_env ? std::atoll(std::getenv("MLX_OMARCHY_BATCH_WORK")) : 0;
+      have_env ? std::atoll(omarchy::env_str("MLX_OMARCHY_BATCH_WORK")) : 0;
   if (have_env) {
     return env_value > 0 ? static_cast<uint64_t>(env_value) : 0;
   }
@@ -362,13 +384,13 @@ inline uint64_t batch_work_budget(
   thread_local uint64_t cached_moe_q4_decode_budget = 0;
   thread_local bool cached = false;
   if (cached && cached_name == device_name) {
-    if (has_prefill) {
-      return cached_prefill_budget;
-    }
     if (has_moe_gather_q4) {
       return cached_moe_q4_decode_budget;
     }
-    return has_moe_gather ? cached_moe_decode_budget : cached_budget;
+    if (has_moe_gather) {
+      return cached_moe_decode_budget;
+    }
+    return has_prefill ? cached_prefill_budget : cached_budget;
   }
   const uint64_t budget = calibrated_batch_work(device_name);
   const uint64_t prefill = calibrated_prefill_batch_work(device_name);
@@ -383,13 +405,13 @@ inline uint64_t batch_work_budget(
       moe_q4_decode > 0 ? moe_q4_decode : batch_work_fallback();
   cached_name.assign(device_name);
   cached = true;
-  if (has_prefill) {
-    return cached_prefill_budget;
-  }
   if (has_moe_gather_q4) {
     return cached_moe_q4_decode_budget;
   }
-  return has_moe_gather ? cached_moe_decode_budget : cached_budget;
+  if (has_moe_gather) {
+    return cached_moe_decode_budget;
+  }
+  return has_prefill ? cached_prefill_budget : cached_budget;
 }
 // The one flush predicate for the open batch, shared by the eager
 // evaluator (eval.cpp) and the compiled-tape recorder (compiled.cpp) so
@@ -446,7 +468,11 @@ inline constexpr size_t kBatchByteBudgetDivisor = 16;
 // commit point. On the M5 family (G17C/G17S/G17D) the eval-boundary
 // submits were measured neutral on 2B decode (0.999x median, ids
 // identical, omarchy-mlx#1615): the 100000 batch-work row already keeps
-// a decode token inside one submit, so the default stays opt-in there —
+// a decode token inside one submit, so the default stays opt-in there.
+// GFX1201 (RX 9070, RADV on aarch64) stays opt-in too: 48 interleaved
+// ABBA legs measured +1.5% mean / +2.6-4.8% median on 2B decode, but
+// per-cycle pairing does not exclude a null effect under ambient load
+// (receipts/2026-12-15-w7p-gfx1201-defer-commit.md).
 // MLX_OMARCHY_DEFER_COMMIT=1 enables it on any part, =0 disables it
 // everywhere.
 inline std::atomic<long long>& defer_commits_test_override() {
@@ -461,12 +487,18 @@ inline bool defer_commits_enabled(std::string_view device_name) {
     return forced != 0;
   }
   static const bool have_env =
-      std::getenv("MLX_OMARCHY_DEFER_COMMIT") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_DEFER_COMMIT") != nullptr;
   if (have_env) {
     static const long long env_value =
-        std::atoll(std::getenv("MLX_OMARCHY_DEFER_COMMIT"));
+        std::atoll(omarchy::env_str("MLX_OMARCHY_DEFER_COMMIT"));
     return env_value != 0;
   }
+  // GFX1201 (RX 9070, RDNA4, RADV on aarch64) was measured here:
+  // 48 interleaved ABBA legs at +1.5% mean decode on Qwen3.8-2B-4bit,
+  // per-cycle paired ratios not excluding a null effect — measured,
+  // not established, so the default stays G18G-only and the part opts
+  // in via the env
+  // (receipts/2026-12-15-w7p-gfx1201-defer-commit.md).
   return device_name.find("G18G") != std::string_view::npos;
 }
 
@@ -484,7 +516,7 @@ MLX_API std::vector<uint32_t> wave_levels(std::span<const WaveNode> nodes);
 class MLX_API CommandEncoder
     : public std::enable_shared_from_this<CommandEncoder> {
  public:
-  explicit CommandEncoder(Device& device);
+  explicit CommandEncoder(Device& device, int stream_index = -1);
   ~CommandEncoder();
 
   CommandEncoder(const CommandEncoder&) = delete;
@@ -502,7 +534,7 @@ class MLX_API CommandEncoder
     if (!data) {
       return;
     }
-    auto* buf = static_cast<VulkanBuffer*>(data->buffer.ptr());
+    auto* buf = static_cast<VulkanBuffer*>(data->buffer().ptr());
     if (!buf) {
       return;
     }
@@ -576,6 +608,20 @@ class MLX_API CommandEncoder
   // between the tape and eager paths. Recording is single-threaded per
   // encoder, so a plain bool is safe.
   bool in_tape_recording{false};
+
+  // Per-stream GPU load balancing (ml-explore/mlx#5133).
+  // Returns false if this stream must wait for its budget before the next op.
+  bool check_budget();
+  void wait_for_budget();
+  bool stream_budget_reached() const {
+    std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+    return budget_ops_ > 0 && budget_ops_ < StreamBudget::kNoLimit &&
+        node_count_ >= budget_ops_;
+  }
+  void set_suppress_budget(bool suppress) {
+    std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
+    suppress_budget_ = suppress;
+  }
 
   // Nodes recorded in the open batch. The evaluator flushes the batch at
   // kBatchNodeBudget so a long graph cannot pin unbounded temporaries
@@ -877,6 +923,7 @@ class MLX_API CommandEncoder
   // in wave_levels() order with one full dependency barrier between
   // waves. A hazard-free node therefore runs concurrently with its wave
   // instead of serializing behind a barrier its tape neighbors induced.
+ public:
   struct PendingNode {
     enum class Kind : uint8_t { Dispatch, Copy, Fill, Update };
     Kind kind{Kind::Dispatch};
@@ -910,6 +957,8 @@ class MLX_API CommandEncoder
     uint32_t nr{0};
     uint32_t nw{0};
   };
+
+ private:
   std::vector<PendingNode> pending_;
 
  public:
@@ -932,6 +981,12 @@ class MLX_API CommandEncoder
     uint32_t input_idx;
     VkBuffer old_buffer;
     TrackedRange old_range;
+    // True when the binding keeps its captured buffer at replay instead
+    // of rebinding the caller's input — the sink contract for write
+    // leaves on inputs the graph does not return (Capture::
+    // plan_write_sinks). The captured input's data stays pinned in
+    // Capture::held, so the dead store lands on private scratch.
+    bool sink{false};
   };
   static constexpr uint32_t kReplaySrcSlot = UINT32_MAX - 1;
   static constexpr uint32_t kReplayDstSlot = UINT32_MAX - 2;
@@ -971,12 +1026,48 @@ class MLX_API CommandEncoder
     std::vector<ReplayPatchDim> dims;
   };
   struct Capture {
+    // Recipe-owned scratch for encoder-internal counter buffers bound
+    // under capture (resnorm/split tickets, sdpa merge counters). A
+    // captured node bakes one fixed offset, so sharing the encoder's
+    // rotating in-flight pool lets a replay collide with live work
+    // holding the same slot — and the captured zero-fill would clobber
+    // slots live submissions still owe a completion to. These buffers
+    // belong to the recipe entry and are freed when it dies.
+    struct RecipeBufs {
+      ~RecipeBufs() {
+        if (!runtime_alive()) {
+          return;
+        }
+        for (auto* b : {&resnorm_ticket, &split_ticket, &sdpa_counter}) {
+          if (b->ptr()) {
+            allocator().free(*b);
+          }
+        }
+      }
+      mlx::core::allocator::Buffer resnorm_ticket{nullptr};
+      mlx::core::allocator::Buffer split_ticket{nullptr};
+      mlx::core::allocator::Buffer sdpa_counter{nullptr};
+      uint32_t sdpa_counter_words{0};
+    };
     std::unordered_map<VkBuffer, ReplayLeafInput> leaf_map;
     std::vector<PendingNode> nodes;
     std::vector<ReplayLeaf> leaves;
     std::vector<ReplayPatch> patches;
     std::vector<std::shared_ptr<array::Data>> held;
+    std::shared_ptr<RecipeBufs> recipe_bufs;
     bool dirty{false};
+    // Restricts leaf rebinds to read bindings: marks |sink| on every
+    // leaf that writes a caller input's window — and on every leaf-read
+    // of that window after the first write — when the graph does not
+    // return that input as an output (no |out_src| entry names it).
+    // Inputs the graph returns rebind normally (the in-place donation
+    // contract). Returns false when a single binding is read and
+    // written by its own node — a read-modify-write leaf cannot split
+    // and the recipe must stay eager. The caller pins each surviving
+    // input's data in |held| so sunk writes land on a live buffer.
+    bool plan_write_sinks(
+        const std::vector<int>& out_src,
+        std::unordered_set<uint32_t>& pin_inputs);
   };
   bool capturing() const {
     return capture_ != nullptr;
@@ -1006,6 +1097,8 @@ class MLX_API CommandEncoder
   // Pin one array's buffer for the cache's lifetime; called from
   // add_temporary and the eval loop while capturing.
   void capture_hold(const array& arr);
+  // The in-flight capture's recipe-owned scratch, created on first use.
+  Capture::RecipeBufs& capture_bufs();
   // True while capturing when |a|'s tracked byte window equals a caller
   // input's — host-read bytes from it must not be baked into a recipe.
   bool capture_leaf_matches(const array& a) const;
@@ -1018,6 +1111,16 @@ class MLX_API CommandEncoder
   // now (same readiness gate as DynamicSliceUpdate::eval_gpu's host
   // read); nothing is emitted on failure, so the caller runs eager.
   bool replay(const Capture& cap, const std::vector<array>& inputs);
+  // The exact gate set replay() applies before emitting anything:
+  // every patch-referenced index input must pass the host-words
+  // readiness check and every leaf input must carry a real VkBuffer.
+  // import_replay::call_chain runs it once per chained copy up front —
+  // replay() emits straight into the open command buffer, so a failure
+  // discovered mid-chain could not be rolled back; with all copies
+  // pre-flighted the loop below cannot fail.
+  bool replay_preflight(
+      const Capture& cap,
+      const std::vector<array>& inputs);
   void capture_note(const PendingNode& node);
   // Emit any buffered PendingNodes into the current command buffer now
   // (replay() uses it to order output copies after the replayed list).
@@ -1047,11 +1150,22 @@ class MLX_API CommandEncoder
   uint32_t dep_have_prev_{0};
   uint64_t dep_seq_{0};
   void record_dependency_barrier();
-  // Compute-to-compute barrier for a dispatch when MLX_OMARCHY_COMPUTE_BARRIER
-  // is on and no transfer ran since the last full barrier; else the full one.
-  void record_dispatch_barrier();
+  // Compute-to-compute barrier for a dispatch boundary when
+  // MLX_OMARCHY_COMPUTE_BARRIER is on, the batch head is synced, and the
+  // hazard that fired it does not involve recorded transfer-stage work
+  // (a compute-stage barrier cannot order copies, fills or updates);
+  // else the full one.
+  void record_dispatch_barrier(bool hazard_with_transfer);
+  // RAW/WAW of |reads|/|writes| against the recorded transfer writes,
+  // plus WAR of |writes| against recorded transfer reads.
+  bool hazard_involves_transfer(
+      std::span<const TrackedRange> reads,
+      std::span<const TrackedRange> writes) const;
   static bool compute_barrier();
   void reset_dependency_tracking();
+  // Adds one dispatch to the open batch's work accounting: the work-group
+  // sum and the kernel classes that select a batch_work_budget row.
+  void add_batch_work(ComputeKernel kernel, uint64_t groups);
   DependencyTracker tracker_;
   bool head_synced_{false};
   // See find_widened_x_f32. Bounded; cleared on tracker reset.
@@ -1066,8 +1180,18 @@ class MLX_API CommandEncoder
     array widened;
   };
   std::vector<WidenEntry> widen_cache_;
-  // A copy, fill or inline update was recorded since the last full barrier.
-  bool transfer_since_barrier_{false};
+  // Byte ranges touched by transfer-stage commands (copy/fill/update)
+  // since the last full dependency barrier. A dispatch boundary takes the
+  // compute-scoped barrier only when the hazard that fired it does not
+  // involve this work; the entries stay tracked across compute barriers
+  // (which cannot order transfer commands) until a full barrier clears
+  // them. Replaces the transfer_since_barrier_ flag, which promoted every
+  // post-transfer boundary to the full barrier regardless of the hazard.
+  struct TransferAccess {
+    TrackedRange range;
+    bool write;
+  };
+  std::vector<TransferAccess> transfer_accesses_;
 
   Device& device_;
   uint16_t encoder_id_{0};
@@ -1093,6 +1217,11 @@ class MLX_API CommandEncoder
   bool batch_has_moe_gather_{false};
   bool batch_has_moe_gather_q4_{false};
   uint64_t last_completion_{0};
+  std::shared_ptr<StreamBudget> budget_;
+  int budget_ops_{0};
+  bool suppress_budget_{false};
+  VkQueryPool timestamp_pool_{VK_NULL_HANDLE};
+  bool slot_timestamp_armed_{false};
   VkDescriptorPool desc_pool_{VK_NULL_HANDLE};
   uint32_t desc_pool_remaining_{0};
   // Serializes every mutation of encoder state: deferred signals let a

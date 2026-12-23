@@ -1,0 +1,87 @@
+The driver's compiled code on the 13-inch M1 (AGX_MESA_DEBUG=shaders, Mesa shader cache off), from the doctest
+case "eager expert output GEMM folds the post-mlp combine conv-res split" (gc-test.sh).
+
+1. GatherQmmNvfp4L8S8R2ConvResEpiBF16's epilogue: the combine (eight products, then their adds in index order) and
+   the 4-tap conv.
+
+5935450f, both sums written to start from a literal +0.0: the driver starts the combine at p0 + p1 and the conv at
+s0 * w0.
+
+ 88a: 9aa150c21801           fmul     $r8, r8, u38
+ 8a0: 9aa552e21801           fmul     $r9, r9, u39
+ 8b6: 9aa954021901           fmul     $r10, r10, u40
+ 8bc: aaa150222500           fadd     $r8, r8, r9
+ 8c2: 9aa556221901           fmul     $r9, r11, u41
+ 8c8: aaa150422500           fadd     $r8, r8, r10
+ 8ce: aaa150222500           fadd     $r8, r8, r9
+ 8dc: 9aa552421901           fmul     $r9, r9, u42
+ 8ea: aaa150222500           fadd     $r8, r8, r9
+ 8f0: 9aa554621901           fmul     $r9, r10, u43
+ 8fe: aaa150222500           fadd     $r8, r8, r9
+ 904: 9aa554821901           fmul     $r9, r10, u44
+ 912: aaa150222500           fadd     $r8, r8, r9
+ 918: 9a994ca21901           fmul     $r6, r6, u45
+ 91e: aa9950c22400           fadd     $r6, r8, r6
+ 9a8: 9a8d50622400           fmul     $r3, r8, r3
+ 9ae: ba8d52e224460200       ffma     $r3, r9, r7, r3
+ 9b6: ba8d548224460200       ffma     $r3, r10, r4, r3
+ 9be: ba8d8c6225460200       ffma     $r3, $r6, r11, r3
+ 9f8: aa8d46c22400           fadd     $r3, r3, r6
+ 9fe: 9a8d46021b01           fmul     $r3, r3, u56
+ a38: aa8542622400           fadd     $r1, r1, r3
+
+527587bb, both sums start from params.beta (uniform u39, +0.0 at run time): the combine starts at u39 + p0 and the
+conv at fma(s0, w0, u39).
+
+ 88a: 9aa150021901           fmul     $r8, r8, u40
+ 8a0: 9aa552221901           fmul     $r9, r9, u41
+ 8a6: aaa18e012504           fadd     $r8, u39, r8
+ 8ac: 9aa954421901           fmul     $r10, r10, u42
+ 8c2: aaa150222500           fadd     $r8, r8, r9
+ 8c8: 9aa556621901           fmul     $r9, r11, u43
+ 8ce: aaa150422500           fadd     $r8, r8, r10
+ 8d4: aaa150222500           fadd     $r8, r8, r9
+ 8e2: 9aa552821901           fmul     $r9, r9, u44
+ 8f0: aaa150222500           fadd     $r8, r8, r9
+ 8f6: 9aa554a21901           fmul     $r9, r10, u45
+ 904: aaa150222500           fadd     $r8, r8, r9
+ 90a: 9aa554c21901           fmul     $r9, r10, u46
+ 918: aaa150222500           fadd     $r8, r8, r9
+ 91e: 9a994ce21901           fmul     $r6, r6, u47
+ 924: aa9950c22400           fadd     $r6, r8, r6
+ 9ae: ba8d5062248e4100       ffma     $r3, r8, r3, u39
+ 9b6: ba8d52e224460200       ffma     $r3, r9, r7, r3
+ 9be: ba8d548224460200       ffma     $r3, r10, r4, r3
+ 9c6: ba8d8c6225460200       ffma     $r3, $r6, r11, r3
+ a00: aa8d46c22400           fadd     $r3, r3, r6
+ a06: 9a8d46c21801           fmul     $r3, r3, u38
+ a40: aa8542622400           fadd     $r1, r1, r3
+
+2. InklingPostMlpConvResSplitCombineSg32BF16 and its last-workgroup apply variant at main 9ecfe8e3 (the case "eager
+   moe combine folds into the post-mlp conv-res split") against 527587bb: the float operations in order, SSA values
+   renumbered by first use (nir_ops.py). The split kernel has 82 operations and the apply variant 109; 2 and 3 of them
+   differ, each by the order of the two operands of an fadd.
+
+split kernel:
+40c40
+< v66 = fadd v64, v63
+---
+> v66 = fadd v63, v64
+82c82
+< v160 = fadd v157.z, v159
+---
+> v160 = fadd v159, v157.z
+
+last-workgroup apply variant:
+40c40
+< v66 = fadd v64, v63
+---
+> v66 = fadd v63, v64
+82c82
+< v160 = fadd v157.z, v159
+---
+> v160 = fadd v159, v157.z
+96c96
+< v189 = fadd v190, v186
+---
+> v189 = fadd v186, v190

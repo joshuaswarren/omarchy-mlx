@@ -37,7 +37,7 @@ import sys
 import time
 from pathlib import Path, PurePosixPath
 
-from . import budget, catalog
+from . import budget, catalog, warm_cache
 from . import _mlxlm_server as cap_shim
 
 GiB = 1024**3
@@ -216,16 +216,23 @@ def machine_soc() -> str | None:
 
 class Resolved:
     def __init__(self, target: str, entry: dict | None, local_path: Path | None,
-                 repo: str | None, revision: str | None):
+                 repo: str | None, revision: str | None, named: bool | None = None):
         self.target = target
         self.entry = entry
         self.local_path = local_path
         self.repo = repo
         self.revision = revision
+        # named_explicitly is "the user named this target", not "a target
+        # exists": the auto-pick path fills target with the chosen entry id
+        # (the budget needs the id) but the user named nothing, so it must
+        # stay False there (issue #2577 review: --yes + auto-pick bypassed
+        # the refusal). named=None keeps the old target-based reading for
+        # every pre-existing construction site.
+        self._named = self.target is not None if named is None else named
 
     @property
     def named_explicitly(self) -> bool:
-        return self.target is not None
+        return self._named
 
 
 def backend_available(entry: dict) -> bool:
@@ -319,7 +326,7 @@ def entry_estimate(entry: dict, ctx: int) -> budget.Estimate:
     # explicitly (backend_for), so it carries the chunk too.
     if (entry.get("serve") or {}).get("backend", "mlx-lm") == "mlx-lm":
         step = budget.effective_prefill_step(budget.DEFAULT_PREFILL_STEP_TOKENS, ctx)
-    return budget.estimate_required(entry["memory"], ctx, step)
+    return budget.estimate_required(entry["memory"], ctx, step, model_id=entry.get("id"))
 
 
 def resolve_target(target: str | None, cat: dict) -> Resolved:
@@ -452,7 +459,8 @@ def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
         # context) covers the largest chunk the backend can actually run.
         prefill_step = budget.effective_prefill_step(prefill_step, context_tokens)
     est = budget.estimate_required(
-        memory, context_tokens, prefill_step if backend == "mlx-lm" else None)
+        memory, context_tokens, prefill_step if backend == "mlx-lm" else None,
+        model_id=resolved.target)
     if not est.kv_known and context_tokens > budget.DEFAULT_CONTEXT_TOKENS:
         raise budget.BudgetError(
             f"KV-per-token unknown for this model, so the budget cannot honestly "
@@ -935,7 +943,11 @@ def build_resolved(args, cat) -> Resolved:
             choice = int(answer) if answer.isdigit() and 1 <= int(answer) <= len(fits) else 1
             entry = fits[choice - 1]
         print(f"serving variant: {entry['id']}")
-        resolved = Resolved(None, entry, None, entry["repo"], entry["revision"])
+        # The budget needs the id (per-model prefill scratch, issue #2553)
+        # but the user named nothing: named=False keeps approve_download's
+        # "--yes requires an explicitly named target" refusal armed.
+        resolved = Resolved(entry["id"], entry, None, entry["repo"], entry["revision"],
+                            named=False)
     return resolved
 
 
@@ -1274,14 +1286,56 @@ def approve_download(lines: list[str], *, interactive: bool, assume_yes: bool,
     return answer.strip().lower() == "yes"
 
 
+def warm_cache_gate(resolved, admission, disk_ok: bool,
+                    home: Path) -> tuple[bool, list[str]]:
+    """Warm-cache eviction at a disk-side refusal (policy: docs/serve.md).
+
+    All-or-nothing (a doomed download deletes nothing), LRU first, the
+    target repo, every pin, and every repo a live reservation mentions
+    are protected; an unreadable reservation store fails closed (evict
+    nothing). Memory refusals and local-path serves never evict.
+    Returns (disk_ok_after, evicted repo ids).
+    """
+    if disk_ok or (admission is not None and not admission.fits):
+        return disk_ok, []
+    if resolved is None or resolved.local_path is not None:
+        return disk_ok, []
+    need = disk_need_bytes(resolved)
+    if need is None:
+        return disk_ok, []
+    protected = {resolved.repo} if resolved.repo else set()
+    try:
+        for res in budget.load_reservations(home).values():
+            note = res.get("note") or ""
+            protected.update(tok for tok in note.replace("CLI launch:", " ").split()
+                             if "/" in tok)
+    except budget.BudgetError:
+        return disk_ok, []  # cannot see who is resident: evict nothing
+    evicted = warm_cache.evict_lru(hf_cache_dir(create=False), need,
+                                   warm_cache.pins_path(home), protected=protected)
+    if not evicted:
+        return disk_ok, []
+    ok, free, where = budget.disk_check(need, hf_cache_dir(create=False))
+    print(f"warm-cache eviction: removed {len(evicted)} cached model(s) "
+          f"({', '.join(sorted(evicted))}); {free / GiB:.2f} GiB free now",
+          file=sys.stderr)
+    return ok, evicted
+
+
 def cmd_serve(args, cat, home) -> int:
     (resolved, lines, admission, disk_ok, backend, module, context,
      patterns) = do_plan(args, cat, home)
     if (admission is not None and not admission.fits) or not disk_ok:
-        print("\n".join(lines), file=sys.stderr)
-        print("\nrefusing: does not fit (memory or disk); nothing was downloaded or started",
-              file=sys.stderr)
-        return 1
+        disk_ok, _evicted = warm_cache_gate(resolved, admission, disk_ok, home)
+        if (admission is not None and not admission.fits) or not disk_ok:
+            print("\n".join(lines), file=sys.stderr)
+            if not disk_ok:
+                pins = warm_cache.pins_path(home)
+                print(f"(keep a model warm by adding its repo id to {pins})",
+                      file=sys.stderr)
+            print("\nrefusing: does not fit (memory or disk); nothing was downloaded or started",
+                  file=sys.stderr)
+            return 1
 
     interactive = sys.stdin.isatty()
     if resolved.entry is not None and patterns is None and download_need_bytes(resolved):

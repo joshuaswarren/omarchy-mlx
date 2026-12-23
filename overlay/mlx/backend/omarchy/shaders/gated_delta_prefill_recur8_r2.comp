@@ -79,6 +79,15 @@ float bf16_load(uint16_t bits) {
   return uintBitsToFloat(uint(bits) << 16u);
 }
 
+float load_beta(uint idx) {
+  if ((params.flags & 16u) != 0u) {
+    uint lo = uint(b_buf.v[2u * idx]);
+    uint hi = uint(b_buf.v[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+  }
+  return bf16_load(b_buf.v[idx]);
+}
+
 vec4 unpack_bf16_u2(uvec2 p) {
   return vec4(
       uintBitsToFloat((p.x & 0xffffu) << 16u),
@@ -137,7 +146,7 @@ void main() {
 
   for (uint t = 0u; t < T; ++t) {
     float g = g_f32 ? g_buf_f.v[g_off] : bf16_load(g_buf.v[g_off]);
-    float beta = bf16_load(b_buf.v[b_off]);
+    float beta = load_beta(b_off);
     uint vw = v_buf.v[v_u32_off];
     float v0 = uintBitsToFloat((vw & 0xffffu) << 16u);
     float v1 = uintBitsToFloat(vw & 0xffff0000u);

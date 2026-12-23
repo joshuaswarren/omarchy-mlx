@@ -15,17 +15,15 @@
 // bitonic-sorts them ascending. The whole answer is one dispatch.
 //
 // Exactness contract versus the sort path: finite rows return the identical
-// k values in the identical ascending order. The radix key is the standard
-// order-preserving sign-flip map of the f32 bit pattern (f16/bf16 widen
-// exactly on load and narrow round-to-nearest-even on store, so their keys
-// are exact too), which makes the following ties deterministic where the
-// comparison-based sort leaves them incidental:
-//   - NaN keys rank above +inf, so NaNs are selected first as largest; the
-//   old path's NaN placement is unspecified. NaN payload bits are not
-//   preserved (the store narrows through the f32 value).
-//   - -0.0 keys below +0.0; both zero signs are stored exactly.
-// The leading region (positions < kth) is filled with the threshold value,
-// which satisfies the partition property; it is not the sorted remainder.
+// k values in the identical ascending order, and the whole row is a true
+// permutation of the input (matching full partition semantics). The radix
+// key is the order-preserving sign-flip map of the f32 bit pattern (f16/bf16
+// widen exactly on load), with every NaN (positive or negative) mapped above
+// +inf (0xfffffffeu, strictly below kSentinelKey):
+//   - NaNs of either sign rank above +inf, matching sort_suffix / argsort_radix.
+//   - -0.0 keys below +0.0.
+//   - Output elements are copied directly from source_data by index, so exact
+//     raw bits (including zero signs and NaN payloads) are preserved.
 
 #version 460
 
@@ -104,87 +102,52 @@ const uint WG = 256u;
 const uint NSG = WG / 32u;
 const uint kMaxTopK = 256u;
 // Pad key for unused bitonic slots: the maximal uint sorts past every real
-// key, including the NaN keys (a NaN maps to the top of the key space just
-// below all-ones), so pads can never displace a selected value. A real
-// 0x7ffffffc..0x7fffffff-payload NaN ties with it; ties store the same NaN
-// bits either way.
+// float key (NaNs map to 0xfffffffeu) and loses index tie-breaks against real
+// UINT32_MAX inputs (row indices are strictly below 0xffffffffu).
 const uint kSentinelKey = 0xffffffffu;
 
 #if defined(I32_IO)
 uint load_key(uint index) {
   return uint(source_data.values[index]) ^ 0x80000000u;
 }
-void store_key(uint index, uint key) {
-  output_data.values[index] = int(key ^ 0x80000000u);
-}
 #elif defined(U32_IO)
 uint load_key(uint index) {
   return source_data.values[index];
 }
-void store_key(uint index, uint key) {
-  output_data.values[index] = key;
-}
 #else
-#ifdef BF16_IO
-// The cast.comp conversion pair, verbatim: exact widening in, RNE out.
-float load_value(uint index) {
-  uint bits = uint(source_data.values[index]) << 16u;
-  return uintBitsToFloat(bits);
-}
-uint16_t store_bf16(float value) {
-  uint bits = floatBitsToUint(value);
-  if (isnan(value)) {
-    return uint16_t((bits >> 16) | 0x40u);
+// Order-preserving f32 key map: every NaN (either sign) maps to 0xfffffffeu
+// (above +inf = 0xff800000u and below kSentinelKey = 0xffffffffu); negative
+// non-NaN floats flip every bit and non-negative floats flip the sign bit.
+uint key_of_bits(uint bits) {
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {
+    return 0xfffffffeu;
   }
-  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
-}
-void store_value(uint index, float value) {
-  output_data.values[index] = store_bf16(value);
-}
-#elif defined(F16_IO)
-float load_value(uint index) {
-  return float(source_data.values[index]);
-}
-void store_value(uint index, float value) {
-  output_data.values[index] = float16_t(value);
-}
-#else
-float load_value(uint index) {
-  return source_data.values[index];
-}
-void store_value(uint index, float value) {
-  output_data.values[index] = value;
-}
-#endif
-
-// Order-preserving f32 key map: negative floats flip every bit,
-// non-negative floats flip the sign bit, so uint order is float order.
-uint key_of(float value) {
-  uint bits = floatBitsToUint(value);
   return (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
 }
-uint value_bits_of_key(uint key) {
-  return (key & 0x80000000u) != 0u ? (key ^ 0x80000000u) : ~key;
-}
+#ifdef BF16_IO
 uint load_key(uint index) {
-  return key_of(load_value(index));
+  return key_of_bits(uint(source_data.values[index]) << 16u);
 }
-void store_key(uint index, uint key) {
-  store_value(index, uintBitsToFloat(value_bits_of_key(key)));
+#elif defined(F16_IO)
+uint load_key(uint index) {
+  return key_of_bits(floatBitsToUint(float(source_data.values[index])));
 }
+#else
+uint load_key(uint index) {
+  return key_of_bits(floatBitsToUint(source_data.values[index]));
+}
+#endif
 #endif
 
 shared uint s_hist[NSG * 256u];
 shared uint s_hist_row[256u];
 shared uint s_prefix;
 shared uint s_rank;
-shared uint s_threshold;
 shared uint s_count;
 shared uint s_cand[kMaxTopK];
-#if defined(I32_IO) || defined(U32_IO)
+shared uint s_cand_idx[kMaxTopK];
 shared uint s_tbelow[WG];
 shared uint s_teq[WG];
-#endif
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
@@ -240,64 +203,14 @@ void main() {
     prefix = s_prefix;
     rank = s_rank;
   }
-  s_threshold = prefix;
+  uint threshold = prefix;
 
-  // Gather: keys above the threshold are candidates; the threshold itself
-  // backfills the tail. Exactly k entries result - the radix passes
-  // guarantee keys-above plus keys-equal is at least k.
+  // Gather candidates above the threshold and count below/equal elements per
+  // contiguous thread slice in one pass over the row.
   if (tid == 0u) {
     s_count = 0u;
   }
   barrier();
-  for (uint i = tid; i < n; i += WG) {
-    uint key = load_key(base + i);
-    if (key > s_threshold) {
-      uint slot = atomicAdd(s_count, 1u);
-      if (slot < k) {
-        s_cand[slot] = key;
-      }
-    }
-  }
-  barrier();
-  for (uint i = s_count + tid; i < k; i += WG) {
-    s_cand[i] = s_threshold;
-  }
-  uint kpad = 1u;
-  while (kpad < k) {
-    kpad <<= 1u;
-  }
-  barrier();
-  for (uint i = k + tid; i < kpad; i += WG) {
-    s_cand[i] = kSentinelKey;
-  }
-  barrier();
-
-  // Bitonic sort ascending over the padded candidate window; the +inf
-  // sentinels sort past the real values, so the first k slots hold the
-  // answer after the network. Comparing keys (not floats) keeps NaN
-  // candidates placed.
-  for (uint size = 2u; size <= kpad; size <<= 1u) {
-    for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
-      for (uint i = tid; i < kpad; i += WG) {
-        uint partner = i ^ stride;
-        if (partner > i) {
-          uint a = s_cand[i];
-          uint b = s_cand[partner];
-          bool up = (i & size) == 0u;
-          if (up == (a > b)) {
-            s_cand[i] = b;
-            s_cand[partner] = a;
-          }
-        }
-      }
-      barrier();
-    }
-  }
-
-#if defined(I32_IO) || defined(U32_IO)
-  // Emit a true permutation of the row so integer Partition matches full
-  // partition semantics (sort(partition(x, kth)) == sort(x)) in addition to
-  // exact ascending top-k tail order.
   uint slice = (n + WG - 1u) / WG;
   uint i0 = tid * slice;
   uint i1 = min(i0 + slice, n);
@@ -305,9 +218,15 @@ void main() {
   uint my_eq = 0u;
   for (uint i = i0; i < i1; ++i) {
     uint key = load_key(base + i);
-    if (key < s_threshold) {
+    if (key > threshold) {
+      uint slot = atomicAdd(s_count, 1u);
+      if (slot < k) {
+        s_cand[slot] = key;
+        s_cand_idx[slot] = i;
+      }
+    } else if (key < threshold) {
       my_below++;
-    } else if (key == s_threshold) {
+    } else {
       my_eq++;
     }
   }
@@ -326,21 +245,64 @@ void main() {
       run_e += te;
     }
   }
+  for (uint i = s_count + tid; i < k; i += WG) {
+    s_cand[i] = threshold;
+    s_cand_idx[i] = 0u;
+  }
+  uint kpad = 1u;
+  while (kpad < k) {
+    kpad <<= 1u;
+  }
   barrier();
+  for (uint i = k + tid; i < kpad; i += WG) {
+    s_cand[i] = kSentinelKey;
+    s_cand_idx[i] = 0xffffffffu;
+  }
+  barrier();
+
+  // Bitonic sort ascending over the padded candidate window, carrying the
+  // source index so ties resolve deterministically by row index and original
+  // raw bits (including NaN payloads and zero signs) are copied verbatim.
+  for (uint size = 2u; size <= kpad; size <<= 1u) {
+    for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+      for (uint i = tid; i < kpad; i += WG) {
+        uint partner = i ^ stride;
+        if (partner > i) {
+          uint a = s_cand[i];
+          uint b = s_cand[partner];
+          uint ia = s_cand_idx[i];
+          uint ib = s_cand_idx[partner];
+          bool up = (i & size) == 0u;
+          if (up == (a > b || (a == b && ia > ib))) {
+            s_cand[i] = b;
+            s_cand[partner] = a;
+            s_cand_idx[i] = ib;
+            s_cand_idx[partner] = ia;
+          }
+        }
+      }
+      barrier();
+    }
+  }
+
+  // Emit a true permutation of the row so Partition matches full partition
+  // semantics (sort(partition(x, kth)) == sort(x)) for every dtype while
+  // keeping the top-k tail in exact ascending key order.
   uint backfill = k - s_count;
   uint lead = s_tbelow[tid] +
       (s_teq[tid] > backfill ? s_teq[tid] - backfill : 0u);
   uint eqrank = s_teq[tid];
   for (uint i = i0; i < i1; ++i) {
     uint key = load_key(base + i);
-    if (key < s_threshold) {
-      store_key(out_base + lead, key);
+    if (key < threshold) {
+      output_data.values[out_base + lead] = source_data.values[base + i];
       lead++;
-    } else if (key == s_threshold) {
+    } else if (key == threshold) {
       if (eqrank < backfill) {
-        store_key(out_base + kth + eqrank, key);
+        output_data.values[out_base + kth + eqrank] =
+            source_data.values[base + i];
       } else {
-        store_key(out_base + lead, key);
+        output_data.values[out_base + lead] = source_data.values[base + i];
         lead++;
       }
       eqrank++;
@@ -348,11 +310,7 @@ void main() {
   }
   barrier();
   for (uint i = tid; i < s_count; i += WG) {
-    store_key(out_base + kth + backfill + i, s_cand[k - s_count + i]);
+    output_data.values[out_base + kth + backfill + i] =
+        source_data.values[base + s_cand_idx[k - s_count + i]];
   }
-#else
-  for (uint i = tid; i < n; i += WG) {
-    store_key(out_base + i, i < kth ? s_threshold : s_cand[i - kth]);
-  }
-#endif
 }

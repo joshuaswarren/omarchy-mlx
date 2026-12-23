@@ -145,9 +145,11 @@ class InklingMoeRouterFusedBatchContractTests(unittest.TestCase):
 
     def test_shader_supports_batched_fused_topk_without_divergent_barriers(self):
         src = SHADER.read_text(encoding="utf-8")
-        self.assertIn("s_score[2][256]", src)
-        self.assertIn("s_picked_s[2][16]", src)
-        self.assertIn("s_inv_d[2]", src)
+        self.assertNotIn("s_score[2][256]", src)
+        self.assertNotIn("s_picked_s[2][16]", src)
+        self.assertNotIn("s_inv_d[2]", src)
+        self.assertIn("subgroupShuffle(", src)
+        self.assertIn("subgroupBroadcast(", src)
         self.assertIn("t_base += 2u", src)
         self.assertIn("ticket.values[0] = 0u", src)
 

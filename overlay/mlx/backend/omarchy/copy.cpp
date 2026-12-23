@@ -144,7 +144,7 @@ array make_copy_axis_metadata(
   flags.row_contiguous = true;
   flags.col_contiguous = true;
   metadata.set_data(
-      omarchy::allocator().malloc(metadata.nbytes()),
+      mlx::core::allocator::malloc(metadata.nbytes()),
       metadata.size(),
       Strides{1},
       flags,
@@ -571,7 +571,7 @@ void copy_gpu_inplace(
         omarchy::unsupported("dtype converting copy", out);
       }
       array scalar({1}, in.dtype(), nullptr, {});
-      scalar.set_data(omarchy::allocator().malloc(scalar.nbytes()));
+      scalar.set_data(mlx::core::allocator::malloc(scalar.nbytes()));
       auto* scalar_buffer =
           static_cast<omarchy::VulkanBuffer*>(scalar.buffer().ptr());
       if (scalar_buffer->recycled) {
@@ -761,6 +761,33 @@ void copy_gpu_inplace(
     size_t total = 1;
     for (size_t axis = 0; axis < rank; ++axis) {
       total *= static_cast<size_t>(collapsed_shape[axis]);
+    }
+    // A strided copy that collapses to one dense run is a raw byte move:
+    // vkCmdCopyBuffer beats a compute dispatch for it. Same bytes land,
+    // so the transfer path is bit-exact with the shader it replaces.
+    // MLX_OMARCHY_COPY_VKCMD=0 restores the compute path.
+    const bool copy_vkcmd =
+        !omarchy::env_set("MLX_OMARCHY_COPY_VKCMD") ||
+        omarchy::env_flag("MLX_OMARCHY_COPY_VKCMD");
+    // vkCmdCopyBuffer needs srcOffset, dstOffset and size each a multiple
+    // of 4 (VUID-vkCmdCopyBuffer-*-01570..01572). An f16/bf16 slice at an
+    // odd element offset, or an odd element count, is unexpressible here.
+    const VkDeviceSize vkcmd_bytes =
+        static_cast<VkDeviceSize>(total) * in.itemsize();
+    if (copy_vkcmd && in.dtype() == out.dtype() && rank == 1 &&
+        collapsed_strides[0][0] == 1 && collapsed_strides[1][0] == 1 &&
+        total > 0 && buffer_handle(in) != buffer_handle(out) &&
+        vkcmd_bytes % 4 == 0 && byte_offset(in, i_offset) % 4 == 0 &&
+        byte_offset(out, o_offset) % 4 == 0) {
+      encoder.add_temporary(in);
+      encoder.add_temporary(out);
+      encoder.copy_buffer(
+          buffer_handle(in),
+          buffer_handle(out),
+          vkcmd_bytes,
+          byte_offset(in, i_offset),
+          byte_offset(out, o_offset));
+      return;
     }
     uint32_t count = checked_u32(total, "strided copy", out);
     omarchy::ComputeParams params;
@@ -1065,7 +1092,7 @@ void copy_gpu(const array& input, array& out, CopyType ctype, const Stream& s) {
       !input.flags().row_contiguous;
   if (flat_only) {
     dense = array(input.shape(), input.dtype(), nullptr, {});
-    dense->set_data(omarchy::allocator().malloc(dense->nbytes()));
+    dense->set_data(mlx::core::allocator::malloc(dense->nbytes()));
     // Pin it: this local dies at return while both dispatches that touch
     // it are still queued. Unpinned, the allocator recycled its bytes into
     // the next token's RoPE offset scalar and the strided copy wrote an
@@ -1100,7 +1127,7 @@ void copy_gpu(const array& input, array& out, CopyType ctype, const Stream& s) {
   // scratch while the destination keeps its stale fill (2026-10-07 SDPA
   // VJP isolation, receipts/2026-10-07-sdpa-vjp-fused-off).
   if (out.data_shared_ptr() == nullptr) {
-    out.set_data(omarchy::allocator().malloc(out.nbytes()));
+    out.set_data(mlx::core::allocator::malloc(out.nbytes()));
   }
   copy_gpu_inplace(
       *in, out, in->shape(), in->strides(), out.strides(), 0, 0, ctype, s);
@@ -1111,7 +1138,11 @@ void fill_gpu(const array& val, array& out, const Stream& s) {
 }
 
 
-void reshape_gpu(const array& in, array& out, Stream s) {
+void reshape_gpu(
+    const array& in,
+    array& out,
+    bool add_out_to_temporary_on_allocation,
+    Stream s) {
   auto [copy_necessary, out_strides] = prepare_reshape(in, out);
   if (!copy_necessary) {
     shared_buffer_reshape(in, out_strides, out);
@@ -1124,7 +1155,7 @@ void reshape_gpu(const array& in, array& out, Stream s) {
   // old flat buffer copy here read past the source allocation. The
   // strided-copy engine expresses both shapes for every supported
   // numeric storage width.
-  out.set_data(omarchy::allocator().malloc(out.nbytes()));
+  out.set_data(mlx::core::allocator::malloc(out.nbytes()));
   copy_gpu_inplace(
       in,
       out,
@@ -1135,5 +1166,8 @@ void reshape_gpu(const array& in, array& out, Stream s) {
       /*o_offset=*/0,
       CopyType::General,
       s);
+  if (add_out_to_temporary_on_allocation) {
+    omarchy::get_command_encoder(s).add_temporary(out);
+  }
 }
 } // namespace mlx::core

@@ -25,10 +25,11 @@ SCRIPTS = ROOT / "scripts"
 COMPUTE_H = ROOT / "overlay" / "mlx" / "backend" / "omarchy" / "compute.h"
 
 
-def test_relmask_norm_model_patch_is_the_same_in_both_series():
-    one = (ROOT / "patches" / "mlx-lm-inkling2-relmask-norm.patch").read_text(encoding="utf-8")
-    two = (ROOT / "patches" / "mlx-lm-0.32" / "mlx-lm-inkling2-relmask-norm.patch").read_text(encoding="utf-8")
-    assert one == two
+def test_relmask_norm_model_patches_are_the_same_in_both_series():
+    for name in ("mlx-lm-inkling2-relmask-norm.patch", "mlx-lm-inkling2-global-relmask-norm.patch"):
+        one = (ROOT / "patches" / name).read_text(encoding="utf-8")
+        two = (ROOT / "patches" / "mlx-lm-0.32" / name).read_text(encoding="utf-8")
+        assert one == two, name
 
 
 def kernel_id(name):
@@ -159,6 +160,6 @@ def test_relmask_norm_matches_the_norm_then_mask_pair_bit_for_bit():
 
 
 if __name__ == "__main__":
-    test_relmask_norm_model_patch_is_the_same_in_both_series()
+    test_relmask_norm_model_patches_are_the_same_in_both_series()
     test_relmask_norm_matches_the_norm_then_mask_pair_bit_for_bit()
     print("PASS test_inkling_relmask_norm")

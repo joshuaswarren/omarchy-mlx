@@ -1,43 +1,8 @@
---- a/mlx/fast.h	2026-11-03 12:54:14.291018605 -0600
-+++ b/mlx/fast.h	2026-11-03 12:54:14.292018596 -0600
-@@ -229,6 +229,34 @@
-     float qk_eps = 0.0f,
-     StreamOrDevice s = {});
- 
-+// GDN decode conv + gated-delta step as one dispatch (Qwen3.8-2B geometry:
-+// head dim 128, key heads == value heads, bf16, T == 1, B == 1). Equivalent,
-+// bit for bit, to gdn_conv_update(activate, qk norm) -> split -> reshape ->
-+// gated_delta_update_raw, which is exactly what the fallback composes.
-+// Returns {delta output [B, 1, Hv, Dv], recurrent state [B, Hv, Dv, Dk],
-+// conv carry-out state [B, K-1, C]}. `key_dim` is Hk * 128; the value width
-+// is C - 2 * key_dim.
-+// With norm_gate [B, 1, Hv, 128] and norm_weight [128] (both bf16) the first output is
-+// rms_norm_gated(delta output, norm_gate, norm_weight, norm_eps) instead: the model's
-+// gated norm folded into the same dispatch.
-+MLX_API std::vector<array> gdn_conv_delta_update(
-+    const array& conv_state,
-+    const array& qkv,
-+    const array& conv_weight,
-+    const array& a_in,
-+    const array& b_in,
-+    const array& A_log,
-+    const array& dt_bias,
-+    const array& delta_state,
-+    int key_dim,
-+    float qk_scale_q,
-+    float qk_scale_k,
-+    float qk_eps,
-+    const std::optional<array>& norm_gate = std::nullopt,
-+    const std::optional<array>& norm_weight = std::nullopt,
-+    float norm_eps = 0.0f,
-+    StreamOrDevice s = {});
-+
- // Greedy token of a transposed affine-quantized projection: the index
- // argmax(logits - logsumexp(logits, -1, keepdims=true), -1) selects, with
- // logits = quantized_matmul(x, w, scales, biases, transpose=true).
---- a/mlx/fast.cpp	2026-11-03 12:54:14.300018528 -0600
-+++ b/mlx/fast.cpp	2026-11-03 12:54:14.301018519 -0600
-@@ -2368,6 +2368,83 @@
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index f89f9d7..0a80a48 100644
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2587,6 +2587,83 @@ std::vector<array> gdn_conv_update(
        /* inputs */ std::vector<array>{state, x, weight});
  }
  
@@ -121,9 +86,50 @@
  
  std::vector<array> GatedDeltaUpdate::vjp(
      const std::vector<array>& primals,
---- a/mlx/fast_primitives.h	2026-11-03 12:54:14.309018451 -0600
-+++ b/mlx/fast_primitives.h	2026-11-03 12:54:14.311018434 -0600
-@@ -705,6 +705,105 @@
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 998598b..f527ff1 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -244,6 +244,34 @@ MLX_API std::vector<array> gdn_conv_update(
+     float qk_eps = 0.0f,
+     StreamOrDevice s = {});
+ 
++// GDN decode conv + gated-delta step as one dispatch (Qwen3.8-2B geometry:
++// head dim 128, key heads == value heads, bf16, T == 1, B == 1). Equivalent,
++// bit for bit, to gdn_conv_update(activate, qk norm) -> split -> reshape ->
++// gated_delta_update_raw, which is exactly what the fallback composes.
++// Returns {delta output [B, 1, Hv, Dv], recurrent state [B, Hv, Dv, Dk],
++// conv carry-out state [B, K-1, C]}. `key_dim` is Hk * 128; the value width
++// is C - 2 * key_dim.
++// With norm_gate [B, 1, Hv, 128] and norm_weight [128] (both bf16) the first output is
++// rms_norm_gated(delta output, norm_gate, norm_weight, norm_eps) instead: the model's
++// gated norm folded into the same dispatch.
++MLX_API std::vector<array> gdn_conv_delta_update(
++    const array& conv_state,
++    const array& qkv,
++    const array& conv_weight,
++    const array& a_in,
++    const array& b_in,
++    const array& A_log,
++    const array& dt_bias,
++    const array& delta_state,
++    int key_dim,
++    float qk_scale_q,
++    float qk_scale_k,
++    float qk_eps,
++    const std::optional<array>& norm_gate = std::nullopt,
++    const std::optional<array>& norm_weight = std::nullopt,
++    float norm_eps = 0.0f,
++    StreamOrDevice s = {});
++
+ // Greedy token of a transposed affine-quantized projection: the index
+ // argmax(logits - logsumexp(logits, -1, keepdims=true), -1) selects, with
+ // logits = quantized_matmul(x, w, scales, biases, transpose=true).
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 347dab2..47469d5 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -853,6 +853,105 @@ class GdnConvUpdate : public Custom {
    float qk_eps_{0.0f};
  };
  
@@ -229,12 +235,15 @@
  class GatedDeltaUpdateVJP : public Custom {
   public:
    GatedDeltaUpdateVJP(
---- a/python/src/fast.cpp	2026-11-03 12:54:14.320018357 -0600
-+++ b/python/src/fast.cpp	2026-11-03 12:54:14.331018263 -0600
-@@ -749,6 +749,36 @@
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index fc45fc3..b1d2d4f 100644
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -881,6 +881,36 @@ void init_fast(nb::module_& parent_module) {
+             Returns:
                  Tuple of (conv_out [B, 1, C], new_state [B, K-1, C])
          )");
-   m.def(
++  m.def(
 +      "gdn_conv_delta_update",
 +      &mlx::core::fast::gdn_conv_delta_update,
 +      "conv_state"_a,
@@ -264,7 +273,6 @@
 +            instead. Returns (delta or normed output [B, 1, Hv, Dv], recurrent
 +            state [B, Hv, Dv, Dk], conv carry-out state [B, K-1, C]).
 +        )");
-+  m.def(
+   m.def(
        "metal_kernel",
        [](const std::string& name,
-          const std::vector<std::string>& input_names,

@@ -86,6 +86,10 @@ float cbq_gather(uint row, uint xbase, bool up) {
 }
 #endif
 
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
 void main() {
   const uint step = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
   const uint experts = uint(QS_A.length()) / SB / O;
@@ -157,7 +161,7 @@ void main() {
 #if CBQ_SITU
     float u = _mlx_bf16_round(value);
     float g = _mlx_bf16_to_float(GATE[i]);
-    value = (4.0 * tanh(g / 4.0)) * (1.0 / (1.0 + exp(-g))) * (25.0 * tanh(u / 25.0));
+    value = (4.0 * safe_tanh(g / 4.0)) * (1.0 / (1.0 + exp(-g))) * (25.0 * safe_tanh(u / 25.0));
 #endif
     OUT_A[i] = _mlx_float_to_bf16(value);
 #if CBQ_GLU

@@ -1,0 +1,14 @@
+N=2048 warm A {"n": 2048, "step": 0, "prefill_tps": 1473.208, "prefill_s": 1.3902, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}
+N=2048 warm B {"n": 2048, "step": 0, "prefill_tps": 928.826, "prefill_s": 2.2049, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}
+N=2048 leg1 B {"n": 2048, "step": 0, "prefill_tps": 558.095, "prefill_s": 3.6696, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}
+N=2048 leg2 A {"n": 2048, "step": 0, "prefill_tps": 2230.197, "prefill_s": 0.9183, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}
+N=2048 leg3 A {"n": 2048, "step": 0, "prefill_tps": 1212.541, "prefill_s": 1.689, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}
+N=2048 leg4 B {"n": 2048, "step": 0, "prefill_tps": 755.56, "prefill_s": 2.7106, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}
+N=2048 leg5 B {"n": 2048, "step": 0, "prefill_tps": 926.991, "prefill_s": 2.2093, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}
+N=2048 leg6 A {"n": 2048, "step": 0, "prefill_tps": 894.755, "prefill_s": 2.2889, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}
+N=2048 leg7 A {"n": 2048, "step": 0, "prefill_tps": 2229.524, "prefill_s": 0.9186, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}
+N=2048 leg8 B {"n": 2048, "step": 0, "prefill_tps": 564.31, "prefill_s": 3.6292, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}
+N=2048 leg9 B {"n": 2048, "step": 0, "prefill_tps": 925.947, "prefill_s": 2.2118, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}
+N=2048 leg10 A {"n": 2048, "step": 0, "prefill_tps": 2233.713, "prefill_s": 0.9169, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}
+N=2048 leg11 A {"n": 2048, "step": 0, "prefill_tps": 2239.852, "prefill_s": 0.9143, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}
+N=2048 leg12 B {"n": 2048, "step": 0, "prefill_tps": 927.959, "prefill_s": 2.207, "ids_sha256_16": "e6502041557613ef", "device": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)"}

@@ -199,7 +199,7 @@ void Event::wait() {
         omarchy::timeline::SubKind::EventWait,
         0,
         value_);
-    if (std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+    if (omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
       uint64_t cnt = 0;
       omarchy::vk::device_table().GetSemaphoreCounterValue(
           event.gpu->device.handle(), event.gpu->semaphore, &cnt);
@@ -218,10 +218,12 @@ void Event::wait() {
         &event.gpu->device.completions(),
         [&event, target = value_] { return event.completion_for(target); },
         &event.gpu->device);
+    uint64_t waited_generation = 0;
     for (int join_attempt = 0; join_attempt < 8; ++join_attempt) {
       uint64_t generation = event.completion_for(value_);
       if (generation != 0) {
         event.gpu->device.completions().wait(generation);
+        waited_generation = generation;
       }
       if (event.completion_for(value_) == generation) {
         break;
@@ -235,7 +237,13 @@ void Event::wait() {
           omarchy::timeline::SubKind::InvalidateNoncoherent,
           0,
           value_);
-      omarchy::allocator().invalidate_noncoherent(event.gpu->device.handle());
+      if (waited_generation != 0) {
+        event.gpu->device.completions().invalidate_batch_writes_through(
+            event.gpu->device.handle(), waited_generation);
+      } else {
+        omarchy::allocator().invalidate_noncoherent(
+            event.gpu->device.handle());
+      }
     }
   }
   check_error();
@@ -253,7 +261,7 @@ void Event::wait(Stream s) {
         ? event.bridge_host_to_gpu(s, value())
         : event.gpu->semaphore;
     auto& encoder = omarchy::get_command_encoder(s);
-    if (std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+    if (omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
       fprintf(stderr,
               "[rtmod] EV-WAIT-ENC tid=%lu ev=%p val=%lu st=%lu\n",
               (unsigned long)syscall(SYS_gettid),
@@ -275,7 +283,7 @@ void Event::wait(Stream s) {
     });
   } else {
     uint64_t target_value = value();
-    if (std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+    if (omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
       fprintf(stderr,
               "[rtmod] EV-WAIT-TASK tid=%lu ev=%p val=%lu\n",
               (unsigned long)syscall(SYS_gettid),
@@ -303,7 +311,7 @@ void Event::signal(Stream s) {
   auto& event = cast<EventImpl>();
   event.ensure_created(s);
   const bool trace_dispatch =
-      std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr;
   if (trace_dispatch) {
     fprintf(stderr, "[rtmod] EV-SIGNAL tid=%lu ev=%p val=%lu st=%d host=%d\n",
             (unsigned long)syscall(SYS_gettid), (void*)event_.get(), (unsigned long)value(), s.index,

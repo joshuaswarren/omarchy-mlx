@@ -69,7 +69,7 @@ DATE_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 
 KINDS = ("chat", "base", "decisions", "embed", "other")
 QUANT_BITS = (2, 3, 4, 5, 6, 8)
-QUANT_MODES = ("affine", "mxfp4", "nvfp4", "mxfp8")
+QUANT_MODES = ("affine", "mxfp4", "nvfp4", "mxfp8", "mixed")
 FP_MODE_SHAPES = {  # mode -> (bits, group_size)
     "mxfp4": (4, 32),
     "nvfp4": (4, 16),
@@ -80,6 +80,7 @@ BACKENDS = ("mlx-lm", "omlx", "module")
 
 QUAL_FIELDS = ("status", "receipt", "date")
 MEM_FIELDS = ("weights_bytes", "kv_bytes_per_token", "peak_estimate_bytes")
+MEM_FIELDS_SCRATCH = "prefill_scratch_bytes_per_token"
 
 MAX_PAIRS = 8
 # A pair references model IDs and the adaptive routing policy version; the
@@ -269,7 +270,24 @@ def validate_catalog(obj) -> None:
             mode = quant["mode"]
             if mode not in QUANT_MODES:
                 _fail(f"{where}.quant.mode: unknown mode {mode!r}")
-            if mode == "affine":
+            if mode == "mixed":
+                # Heterogeneous packs (e.g. an mxfp8 trunk with mxfp4
+                # experts) carry no single bits/group_size; the per-family
+                # truth lives in extension.quant_detail.
+                if quant["bits"] is not None or quant["group_size"] is not None:
+                    _fail(f"{where}.quant: mixed requires bits=null, group_size=null")
+                ext = entry.get("extension")
+                detail = ext.get("quant_detail") if isinstance(ext, dict) else None
+                if not isinstance(detail, dict):
+                    _fail(f"{where}.quant: mixed requires extension.quant_detail")
+                for part in ("trunk", "experts"):
+                    sub = detail.get(part)
+                    if (not isinstance(sub, dict)
+                            or sub.get("mode") not in QUANT_MODES
+                            or sub.get("mode") == "mixed"):
+                        _fail(f"{where}.quant: mixed requires extension.quant_detail."
+                              f"{part}.mode naming a concrete mode")
+            elif mode == "affine":
                 _check_int(quant["bits"], f"{where}.quant.bits", 2, 8)
                 if quant["bits"] not in QUANT_BITS:
                     _fail(f"{where}.quant.bits: {quant['bits']} not a supported affine bitwidth")
@@ -288,12 +306,29 @@ def validate_catalog(obj) -> None:
             _fail(f"{where}.extension: must be an object when present")
 
         mem = entry["memory"]
-        _check_keys(mem, MEM_FIELDS, f"{where}.memory")
+        _check_keys(mem, MEM_FIELDS, f"{where}.memory", optional=(MEM_FIELDS_SCRATCH,))
+        # pre-#2553 catalogs and custom catalogs predate the per-model scratch
+        # field: normalize to None so no reader ever sees the key missing
+        mem.setdefault(MEM_FIELDS_SCRATCH, None)
         _check_int(mem["weights_bytes"], f"{where}.memory.weights_bytes", 1, 2**48)
         if mem["kv_bytes_per_token"] is not None:
             _check_int(mem["kv_bytes_per_token"], f"{where}.memory.kv_bytes_per_token", 1, 2**24)
         if mem["peak_estimate_bytes"] is not None:
             _check_int(mem["peak_estimate_bytes"], f"{where}.memory.peak_estimate_bytes", 1, 2**48)
+        if mem[MEM_FIELDS_SCRATCH] is not None:
+            _check_int(mem[MEM_FIELDS_SCRATCH],
+                       f"{where}.memory.{MEM_FIELDS_SCRATCH}", 1, 2**24)
+            # the field and the code table are two copies of one measured
+            # constant (the table is the fallback for bare-id callers); they
+            # must agree or they drift silently (issue #2577 review)
+            from mlx_omarchy_serve.budget import MODEL_PREFILL_TOKEN_BYTES
+            table_value = MODEL_PREFILL_TOKEN_BYTES.get(entry["id"])
+            if table_value is None:
+                _fail(f"{where}.memory.{MEM_FIELDS_SCRATCH}: no "
+                      f"MODEL_PREFILL_TOKEN_BYTES entry for id {entry['id']!r}")
+            elif table_value != mem[MEM_FIELDS_SCRATCH]:
+                _fail(f"{where}.memory.{MEM_FIELDS_SCRATCH}: {mem[MEM_FIELDS_SCRATCH]} "
+                      f"disagrees with MODEL_PREFILL_TOKEN_BYTES {table_value}")
 
         ctx = entry["context"]
         # trained_tokens is optional on disk (a pre-469 cache or custom catalog predates it) and

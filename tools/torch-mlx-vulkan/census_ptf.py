@@ -60,18 +60,7 @@ def run_graph(fn, args):
     return out.detach(), text
 
 
-def census(text, op, results):
-    lowered = (re.search(op + r"[^\n]*LOWERED", text)
-               or re.search(r"LOWERED[^\n]*" + op, text)
-               or (op in text and "FALLBACK" not in text.split(op)[-1][:200]))
-    results[op] = bool(lowered)
-    print(f"census {op}: {'LOWERED' if lowered else 'NOT-LOWERED-IN-LOG'}")
-    hits = [ln for ln in text.splitlines() if op in ln]
-    for ln in hits[:6]:
-        print("  log:", ln.strip()[:160])
-
-
-import re  # noqa: E402
+from census_heuristic import census  # pure core, tested in test_census_heuristic.py
 
 w = torch.randn(32, 16, requires_grad=True)
 idx = torch.randint(0, 32, (8,))

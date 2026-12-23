@@ -27,13 +27,13 @@
 #define VEC_SHIFT 3u
 #define LOAD_VALUE(x) float(x)
 #define STORE_OUTPUT(v) float16_t(v)
-void mul_vec(inout vec4 a0, inout vec4 a1, uvec4 v) {
+float prod_vec(uvec4 v) {
   vec2 p0 = unpackHalf2x16(v.x);
   vec2 p1 = unpackHalf2x16(v.y);
   vec2 p2 = unpackHalf2x16(v.z);
   vec2 p3 = unpackHalf2x16(v.w);
-  a0 *= vec4(p0, p1);
-  a1 *= vec4(p2, p3);
+  return ((p0.x * p0.y) * (p1.x * p1.y)) *
+         ((p2.x * p2.y) * (p3.x * p3.y));
 }
 #elif defined(USE_BF16)
 #extension GL_EXT_shader_16bit_storage : require
@@ -52,9 +52,11 @@ uint16_t bf16_store(float value) {
   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 #define STORE_OUTPUT(v) bf16_store(v)
-void mul_vec(inout vec4 a0, inout vec4 a1, uvec4 v) {
-  a0 *= uintBitsToFloat(v << 16u);
-  a1 *= uintBitsToFloat(v & 0xffff0000u);
+float prod_vec(uvec4 v) {
+  vec4 ev = uintBitsToFloat(v << 16u);
+  vec4 od = uintBitsToFloat(v & 0xffff0000u);
+  vec4 pair = ev * od;
+  return (pair.x * pair.y) * (pair.z * pair.w);
 }
 #else
 #define STORAGE_TYPE float
@@ -64,8 +66,8 @@ void mul_vec(inout vec4 a0, inout vec4 a1, uvec4 v) {
 #define VEC_SHIFT 2u
 #define LOAD_VALUE(x) float(x)
 #define STORE_OUTPUT(v) float(v)
-void mul_vec(inout vec4 a0, inout vec4 a1, vec4 v) {
-  a0 *= v;
+float prod_vec(vec4 v) {
+  return (v.x * v.y) * (v.z * v.w);
 }
 #endif
 
@@ -133,36 +135,44 @@ float reduce_span_prod(uint start, uint end, uint tid) {
       acc *= LOAD_VALUE(input_data.values[idx]);
     }
   } else {
-    if (start + tid < aligned_start) {
-      acc *= LOAD_VALUE(input_data.values[start + tid]);
-    }
-    if (aligned_end + tid < end) {
-      acc *= LOAD_VALUE(input_data.values[aligned_end + tid]);
+    // Accumulate short unaligned head/tail spans sequentially on distinct lanes
+    // so alternating large/small pairs cancel in order rather than colliding on
+    // lane 0 (head[0] * tail[0]) before the workgroup reduction.
+    if (tid == 0u) {
+      for (uint idx = start; idx < aligned_start; ++idx) {
+        acc *= LOAD_VALUE(input_data.values[idx]);
+      }
+    } else if (tid == 1u) {
+      for (uint idx = aligned_end; idx < end; ++idx) {
+        acc *= LOAD_VALUE(input_data.values[idx]);
+      }
     }
 
     uint v_lo = aligned_start >> VEC_SHIFT;
     uint v_hi = aligned_end >> VEC_SHIFT;
-    vec4 a0 = vec4(1.0);
-    vec4 a1 = vec4(1.0);
-    vec4 b0 = vec4(1.0);
-    vec4 b1 = vec4(1.0);
+    // Reduce each loaded vector in adjacent element order before accumulating
+    // so alternating large/small pairs (e.g. [2^80, 2^-80]) cancel immediately
+    // instead of overflowing/underflowing separate SIMD lanes into inf * 0 = NaN.
+    float acc0 = 1.0;
+    float acc1 = 1.0;
+    float acc2 = 1.0;
+    float acc3 = 1.0;
     uint vi = v_lo + tid;
     for (; vi + 768u < v_hi; vi += 1024u) {
       VEC_TYPE u0 = input_vec.values[vi];
       VEC_TYPE u1 = input_vec.values[vi + 256u];
       VEC_TYPE u2 = input_vec.values[vi + 512u];
       VEC_TYPE u3 = input_vec.values[vi + 768u];
-      mul_vec(a0, a1, u0);
-      mul_vec(b0, b1, u1);
-      mul_vec(a0, a1, u2);
-      mul_vec(b0, b1, u3);
+      acc0 *= prod_vec(u0);
+      acc1 *= prod_vec(u1);
+      acc2 *= prod_vec(u2);
+      acc3 *= prod_vec(u3);
     }
     for (; vi < v_hi; vi += 256u) {
       VEC_TYPE u = input_vec.values[vi];
-      mul_vec(a0, a1, u);
+      acc0 *= prod_vec(u);
     }
-    vec4 p = (a0 * a1) * (b0 * b1);
-    acc *= (p.x * p.y) * (p.z * p.w);
+    acc *= (acc0 * acc1) * (acc2 * acc3);
   }
   return acc;
 }

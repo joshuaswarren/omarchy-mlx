@@ -23,10 +23,11 @@
 //   flags & 2          write convolution partials
 //   flags & 4          reduce a partial level
 //   flags & 8          store the final partial level to output
-//   flags & 16         im2col (groups = 1): write the input patch matrix
-//                      A[row, product] to the output binding, one thread per
-//                      element. count = rows * products; in_strides[3] is the
-//                      first output position (row) of this block
+//   flags & 16         im2col (groups >= 1): write the input patch matrix
+//                      A[group, row, product] to the output binding, one thread
+//                      per element. count = groups * block * products;
+//                      in_strides[3] is the first output position (row) of this
+//                      block
 //   matrix_m           innermost output extent (partial reduction: tile count)
 //   matrix_n           output channels        rhs_gap   group count
 //   reduce_size        channels per group
@@ -315,11 +316,15 @@ void main() {
   uint chunk_products = write_partial ? max_chunk_products : kernel_products;
 
   if (im2col) {
+    uint per_group = groups == 1u ? params.count : params.count / groups;
     for (uint work_index = gl_GlobalInvocationID.x;
          work_index < params.count;
          work_index += stride_threads) {
-      uint row = params.in_strides[3u] + work_index / kernel_products;
-      uint flat_product = work_index % kernel_products;
+      uint group = groups == 1u ? 0u : (work_index / per_group);
+      uint local_index =
+          groups == 1u ? work_index : (work_index - group * per_group);
+      uint row = params.in_strides[3u] + local_index / kernel_products;
+      uint flat_product = local_index % kernel_products;
       uint batch = row / total_out_spatial;
       uint spatial = row % total_out_spatial;
       uint coord[3];
@@ -329,7 +334,7 @@ void main() {
       }
       uint input_index;
       float value = 0.0;
-      if (tap_input_index(flat_product, batch, 0u, coord, input_index)) {
+      if (tap_input_index(flat_product, batch, group, coord, input_index)) {
         value = LOAD_VALUE(input_x.values[input_index]);
       }
       output_data.values[work_index] = STORE_VALUE(value);

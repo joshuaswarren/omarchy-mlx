@@ -178,6 +178,10 @@ Set `MLX_OMARCHY_VRAM_WEIGHTS_LOG=1` to see allocation heaps, upload sizes, and 
 
 On a discrete GPU, general/activation buffers are also placed in unmapped `DEVICE_LOCAL` VRAM by default, with lazy CPU shadow buffers and chunked 4 MiB host-visible staging transfers on host readback/upload, and the wider `2x16` (`512`-thread) Qmm decode workgroup is selected when the device reports support (`subgroup_size == 32`, subgroup arithmetic, and `>= 512` compute workgroup invocations and X size). This route is required on cards behind a narrow BAR window, where the small device-local+host-visible heap (~256 MiB on the B60 over USB4) otherwise captures every mapped buffer until `vkAllocateMemory` fails far below real VRAM. `MLX_OMARCHY_VRAM_ACTIVATIONS=0` opts a discrete GPU out; `=1` enables the route on other devices. Apple GPUs, software Vulkan, and runs on non-discrete parts keep the default mapped path unchanged.
 
+Freed blocks serve any request they cover, not just sizes inside the upstream 2x/2-page reuse window: the strict window misses on tensors that grow a row per decode token, and every miss is a `vkAllocateMemory`/`vkFreeMemory` ioctl pair. The second chance picks the smallest covering block. `MLX_OMARCHY_NO_CACHE_WIDE=1` restores the strict window. `MLX_OMARCHY_ALLOC_STATS=1` prints reuse/miss/release counters to stderr at exit.
+
+The reuse cache defaults to a quarter of the heap on each route (`mx.set_cache_limit` clamps both at runtime). `MLX_OMARCHY_CACHE_LIMIT_MB=<MiB>` sets that cap at startup for workloads that cannot call the API — a video/avatar/VL loop on a ~62 GiB UMA heap would otherwise retain up to ~15 GiB of freed buffers next to resident weights. `0` disables reuse caching; unset keeps the heap/4 default.
+
 ## Reading a pass/fail
 
 doctest prints the summary at the end:

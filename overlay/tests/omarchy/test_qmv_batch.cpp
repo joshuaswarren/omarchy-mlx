@@ -79,7 +79,7 @@ Weight make_weight_f32(int n, int k, Stream s) {
 array gemv(const array& x, const Weight& q, bool batched, Stream s) {
   setenv("MLX_OMARCHY_QMV_BATCH", batched ? "1" : "0", 1);
   array out = quantized_matmul(
-      x, q.w, q.scales, q.biases, true, 64, 4, "affine", s);
+      x, q.w, q.scales, q.biases, true, 64, 4, "affine", std::nullopt, s);
   out.eval();
   omarchy::get_command_encoder(s).synchronize();
   unsetenv("MLX_OMARCHY_QMV_BATCH");
@@ -211,7 +211,7 @@ array short_pass(const array& x, const Weight& q, const char* small_t, Stream s)
     unsetenv("MLX_OMARCHY_QMV_SMALL_T");
   }
   array out = quantized_matmul(
-      x, q.w, q.scales, q.biases, true, 64, 4, "affine", s);
+      x, q.w, q.scales, q.biases, true, 64, 4, "affine", std::nullopt, s);
   out.eval();
   omarchy::get_command_encoder(s).synchronize();
   unsetenv("MLX_OMARCHY_QMV_SMALL_T");
@@ -365,7 +365,7 @@ std::vector<int> mma_rows_kernels(
   setenv("MLX_OMARCHY_QMV_SMALL_T", "0", 1);
   auto kernels = traced_kernels([&] {
     array out = quantized_matmul(
-        x, q.w, q.scales, q.biases, true, 64, 4, "affine", s);
+        x, q.w, q.scales, q.biases, true, 64, 4, "affine", std::nullopt, s);
     out.eval();
     omarchy::get_command_encoder(s).synchronize();
   });
@@ -581,7 +581,7 @@ TEST_CASE("wide R2S8 exact-row batch-5..8 GEMV dispatches per row count, honors 
     unsetenv("MLX_OMARCHY_QMV_BATCH8");
     unsetenv("MLX_OMARCHY_QMV_BATCH8_WIDE");
     array out = quantized_matmul(
-        x, q.w, q.scales, q.biases, true, 64, 4, "affine", s);
+        x, q.w, q.scales, q.biases, true, 64, 4, "affine", std::nullopt, s);
     out.eval();
     omarchy::get_command_encoder(s).synchronize();
     return out;
@@ -673,11 +673,13 @@ TEST_CASE("four-column batch GEMV takes 2-3 rows (default on G13C, MLX_OMARCHY_Q
     return !ran(kernels, want[0]) && !ran(kernels, want[1]);
   };
   Weight q64 = make_weight(1024, 2304, s);
-  // Unset: on for G13C only. =0: off everywhere.
+  // Unset: on for G13C and G17C. =0: off everywhere.
   unsetenv("MLX_OMARCHY_QMV_BATCH_R4");
-  const bool g13c = caps.device_name.find("G13C") != std::string::npos;
-  CHECK(ran(traced_kernels([&] { short_pass(mk(Shape{1, 2, 2304}), q64, "", s); }), want[0]) == g13c);
-  CHECK(ran(traced_kernels([&] { gemv(mk(Shape{3, 1, 2304}), q64, true, s); }), want[1]) == g13c);
+  const bool default_r4 =
+      caps.device_name.find("G13C") != std::string::npos ||
+      caps.device_name.find("G17C") != std::string::npos;
+  CHECK(ran(traced_kernels([&] { short_pass(mk(Shape{1, 2, 2304}), q64, "", s); }), want[0]) == default_r4);
+  CHECK(ran(traced_kernels([&] { gemv(mk(Shape{3, 1, 2304}), q64, true, s); }), want[1]) == default_r4);
   setenv("MLX_OMARCHY_QMV_BATCH_R4", "0", 1);
   CHECK(ran_none(traced_kernels([&] { short_pass(mk(Shape{1, 3, 2304}), q64, "", s); })));
   CHECK(ran_none(traced_kernels([&] { gemv(mk(Shape{2, 1, 2304}), q64, true, s); })));
@@ -750,7 +752,7 @@ TEST_CASE("f16x2 staged-convert batch-8 GEMV is opt-in under shader_float16, hon
   const omarchy::ComputeKernel f16xs =
       omarchy::ComputeKernel::QmmVecQ4WordSubgroupBatch8R2S8F16XsBF16;
   auto qmm = [&](const array& x) {
-    array out = quantized_matmul(x, q.w, q.scales, q.biases, true, 64, 4, "affine", s);
+    array out = quantized_matmul(x, q.w, q.scales, q.biases, true, 64, 4, "affine", std::nullopt, s);
     out.eval();
     omarchy::get_command_encoder(s).synchronize();
     return out;
@@ -936,7 +938,7 @@ TEST_CASE("q8 g64 batch-shared bf16 GEMV covers 2..8 rows, [B,1,K] batches, and 
   auto run_q8 = [&](const array& x, const Weight& q, bool enabled) {
     setenv("MLX_OMARCHY_QMV_Q8_BATCH", enabled ? "1" : "0", 1);
     array out = quantized_matmul(
-        x, q.w, q.scales, q.biases, true, 64, 8, "affine", s);
+        x, q.w, q.scales, q.biases, true, 64, 8, "affine", std::nullopt, s);
     out.eval();
     omarchy::get_command_encoder(s).synchronize();
     unsetenv("MLX_OMARCHY_QMV_Q8_BATCH");
@@ -1078,7 +1080,7 @@ TEST_CASE("mxfp4 batch-shared bf16 GEMV covers 2..8 rows, [B,1,K] batches, and s
   auto run_mxfp4 = [&](const array& x, const std::pair<array, array>& q, bool enabled) {
     setenv("MLX_OMARCHY_QMV_MXFP4_BATCH", enabled ? "1" : "0", 1);
     array out = quantized_matmul(
-        x, q.first, q.second, std::nullopt, true, 32, 4, "mxfp4", s);
+        x, q.first, q.second, std::nullopt, true, 32, 4, "mxfp4", std::nullopt, s);
     out.eval();
     omarchy::get_command_encoder(s).synchronize();
     unsetenv("MLX_OMARCHY_QMV_MXFP4_BATCH");
@@ -1184,7 +1186,7 @@ TEST_CASE("q4 g32 and g128 batch-shared bf16 GEMV covers 2..8 rows, [B,1,K] batc
     auto run_q4g = [&](const array& x, const Weight& q, bool enabled) {
       setenv("MLX_OMARCHY_QMV_Q4_GROUP_BATCH", enabled ? "1" : "0", 1);
       array out = quantized_matmul(
-          x, q.w, q.scales, q.biases, true, group_size, 4, "affine", s);
+          x, q.w, q.scales, q.biases, true, group_size, 4, "affine", std::nullopt, s);
       out.eval();
       omarchy::get_command_encoder(s).synchronize();
       unsetenv("MLX_OMARCHY_QMV_Q4_GROUP_BATCH");
@@ -1289,7 +1291,7 @@ TEST_CASE("mxfp8 batch-shared bf16 GEMV covers 1..8 rows, [B,1,K] batches, and s
   auto run_mxfp8 = [&](const array& x, const std::pair<array, array>& q, bool enabled) {
     setenv("MLX_OMARCHY_QMV_MXFP8_BATCH", enabled ? "1" : "0", 1);
     array out = quantized_matmul(
-        x, q.first, q.second, std::nullopt, true, 32, 8, "mxfp8", s);
+        x, q.first, q.second, std::nullopt, true, 32, 8, "mxfp8", std::nullopt, s);
     out.eval();
     omarchy::get_command_encoder(s).synchronize();
     unsetenv("MLX_OMARCHY_QMV_MXFP8_BATCH");
@@ -1390,7 +1392,7 @@ TEST_CASE("nvfp4 batch-shared bf16 GEMV covers 1..8 rows, [B,1,K] batches, and s
   auto run_nvfp4 = [&](const array& x, const std::pair<array, array>& q, bool enabled) {
     setenv("MLX_OMARCHY_QMV_NVFP4_BATCH", enabled ? "1" : "0", 1);
     array out = quantized_matmul(
-        x, q.first, q.second, std::nullopt, true, 16, 4, "nvfp4", s);
+        x, q.first, q.second, std::nullopt, true, 16, 4, "nvfp4", std::nullopt, s);
     out.eval();
     omarchy::get_command_encoder(s).synchronize();
     unsetenv("MLX_OMARCHY_QMV_NVFP4_BATCH");
@@ -1500,7 +1502,7 @@ TEST_CASE("q8 g32 and g128 batch-shared bf16 GEMV covers 2..8 rows, [B,1,K] batc
     auto run_q8g = [&](const array& x, const Weight& q, bool enabled) {
       setenv("MLX_OMARCHY_QMV_Q8_BATCH", enabled ? "1" : "0", 1);
       array out = quantized_matmul(
-          x, q.w, q.scales, q.biases, true, group_size, 8, "affine", s);
+          x, q.w, q.scales, q.biases, true, group_size, 8, "affine", std::nullopt, s);
       out.eval();
       omarchy::get_command_encoder(s).synchronize();
       unsetenv("MLX_OMARCHY_QMV_Q8_BATCH");

@@ -1,34 +1,20 @@
---- a/mlx/fast.h	2026-10-04 13:30:47.287060914 -0500
-+++ b/mlx/fast.h	2026-10-04 13:05:57.409799657 -0500
-@@ -186,6 +186,25 @@
-     int bits,
-     StreamOrDevice s = {});
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+index dab1ecb..5cf6a77 100644
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -195,6 +195,7 @@ NO_GPU(MaskedScatter)
  
-+// Symmetric-int8 projection with runtime-quantized activations, matching the
-+// reference W8A8 scheme: weights carry one float32 scale per output channel,
-+// activations one float32 scale per ``group`` channels of every row.
-+// Y[m, n] = bf16(bias[n] + sum_g xscale[m, g] * wscale[n] *
-+//                sum_{k in g} int(x[m, k]) * int(w[n, k])),
-+// where the inner sum is exact in int32 and the group terms accumulate in
-+// float32. ``swiglu`` expects w of shape [2N, K] with gate rows first and
-+// returns silu(gate) * value in float32 before the single bfloat16 round.
-+// Reference: TensorFold MiniMax-H3 kernels (Apache-2.0), re-implemented.
-+MLX_API array int8_matmul(
-+    const array& x,
-+    const array& xscale,
-+    const array& w,
-+    const array& wscale,
-+    const array& bias,
-+    int group,
-+    bool swiglu,
-+    StreamOrDevice s = {});
-+
- using TemplateArg = std::variant<int, bool, Dtype>;
- using ScalarArg = std::variant<bool, int, float>;
- 
---- a/mlx/fast.cpp	2026-10-04 13:30:47.288060904 -0500
-+++ b/mlx/fast.cpp	2026-10-04 13:26:25.207703720 -0500
-@@ -1763,6 +1763,107 @@
+ namespace fast {
+ NO_GPU_USE_FALLBACK(GreedyQuantizedArgmax)
++NO_GPU_USE_FALLBACK(Int8Matmul)
+ NO_GPU_USE_FALLBACK(CrossEntropy)
+ NO_GPU_MULTI(CrossEntropyVJP)
+ NO_GPU_USE_FALLBACK(LayerNorm)
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+index 34b5468..ddf63eb 100644
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -1922,6 +1922,107 @@ bool GreedyQuantizedArgmax::is_equivalent(const Primitive& other) const {
    return p.group_size_ == group_size_ && p.bits_ == bits_;
  }
  
@@ -136,9 +122,41 @@
  bool Quantize::is_equivalent(const Primitive& other) const {
    const Quantize& p_other = static_cast<const Quantize&>(other);
    return (
---- a/mlx/fast_primitives.h	2026-10-04 13:30:47.288060904 -0500
-+++ b/mlx/fast_primitives.h	2026-10-04 13:17:59.700715318 -0500
-@@ -499,6 +499,50 @@
+diff --git a/mlx/fast.h b/mlx/fast.h
+index 574269f..a81204a 100644
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -178,6 +178,25 @@ MLX_API std::vector<array> greedy_quantized_argmax(
+     int bits,
+     StreamOrDevice s = {});
+ 
++// Symmetric-int8 projection with runtime-quantized activations, matching the
++// reference W8A8 scheme: weights carry one float32 scale per output channel,
++// activations one float32 scale per ``group`` channels of every row.
++// Y[m, n] = bf16(bias[n] + sum_g xscale[m, g] * wscale[n] *
++//                sum_{k in g} int(x[m, k]) * int(w[n, k])),
++// where the inner sum is exact in int32 and the group terms accumulate in
++// float32. ``swiglu`` expects w of shape [2N, K] with gate rows first and
++// returns silu(gate) * value in float32 before the single bfloat16 round.
++// Reference: TensorFold MiniMax-H3 kernels (Apache-2.0), re-implemented.
++MLX_API array int8_matmul(
++    const array& x,
++    const array& xscale,
++    const array& w,
++    const array& wscale,
++    const array& bias,
++    int group,
++    bool swiglu,
++    StreamOrDevice s = {});
++
+ using TemplateArg = std::variant<int, bool, Dtype>;
+ using ScalarArg = std::variant<bool, int, float>;
+ 
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+index 54d5cfa..a7a97a2 100644
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -514,6 +514,50 @@ class GreedyQuantizedArgmax : public Custom {
    int bits_;
  };
  
@@ -189,22 +207,15 @@
  class GatedDeltaUpdate : public Custom {
   public:
    GatedDeltaUpdate(
---- a/mlx/backend/no_gpu/primitives.cpp	2026-10-04 13:30:47.289060894 -0500
-+++ b/mlx/backend/no_gpu/primitives.cpp	2026-10-04 13:12:24.683005862 -0500
-@@ -191,6 +191,7 @@
- 
- namespace fast {
- NO_GPU_USE_FALLBACK(GreedyQuantizedArgmax)
-+NO_GPU_USE_FALLBACK(Int8Matmul)
- NO_GPU_USE_FALLBACK(CrossEntropy)
- NO_GPU_MULTI(CrossEntropyVJP)
- NO_GPU_USE_FALLBACK(LayerNorm)
---- a/python/src/fast.cpp	2026-10-04 13:30:47.289060894 -0500
-+++ b/python/src/fast.cpp	2026-10-04 13:12:37.413881087 -0500
-@@ -583,6 +583,38 @@
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+index ec81986..186cd3d 100644
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -623,6 +623,38 @@ void init_fast(nb::module_& parent_module) {
+                 the logsumexp; 0 when composed)
          )");
  
-   m.def(
++  m.def(
 +      "int8_matmul",
 +      &mlx::core::fast::int8_matmul,
 +      "x"_a,
@@ -236,7 +247,6 @@
 +                bfloat16 [..., N] (swiglu: [..., N])
 +        )");
 +
-+  m.def(
+   m.def(
        "gdn_conv_update",
        &mlx::core::fast::gdn_conv_update,
-       "state"_a,

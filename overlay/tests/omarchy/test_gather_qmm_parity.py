@@ -12,8 +12,10 @@ Contract (upstream mlx/primitives.cpp GatherQMM::output_shapes):
 The omarchy GPU backend must reproduce the CPU backend bit-for-bit for
 every combination of:
   - m == 1 decode gather (x [B, 1, K], the real MoE shape), and
-  - m > 1 batched gather (x [B, M, K] or 2-D x), which falls off every
-    m == 1 fast path onto the shared scalar kernel, and
+  - m > 1 batched gather (x [B, M, K] or 2-D x): affine m > 1 rides the
+    m-general subgroup route (MLX_OMARCHY_GATHER_QMM_MROWS=0 restores
+    the scalar kernel); mxfp4 m > 1 still falls off every m == 1 fast
+    path onto the shared scalar kernel, and
   - 1-D and 2-D index arrays (index_count == lhs.size()), in both the
     affine (gs=64, bias) and mxfp4 (gs=32, no bias) modes.
 

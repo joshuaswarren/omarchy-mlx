@@ -158,9 +158,13 @@ void main() {
   while (id < params.output_size * chunks) {
     uint output_index = id / chunks;
     uint chunk = id - output_index * chunks;
-    uint trips = (params.reduce_size + chunks - 1u) / chunks;
+    uint trips = params.reduce_size == 0u
+        ? 0u
+        : ((params.reduce_size - 1u) / chunks) + 1u;
     uint lo = chunk * trips;
-    uint hi = min(lo + trips, params.reduce_size);
+    uint hi = (lo < params.reduce_size)
+        ? (lo + min(trips, params.reduce_size - lo))
+        : params.reduce_size;
     uint start = params.lhs_offset + output_index * params.reduce_size;
     ACC_TYPE value = init_value(params.operation);
     for (uint index = lo; index < hi; ++index) {

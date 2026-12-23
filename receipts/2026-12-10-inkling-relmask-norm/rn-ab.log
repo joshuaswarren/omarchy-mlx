@@ -1,0 +1,41 @@
+38c3a99a61ee88fbbea4388c72901c75e8a8f3130eff4a9531f07f8b4344646a  decode_steady.py
+56d23246ee98a1a5a784462de085cc383e847b372a8e7236481701064652085b  check_digests.py
+dd92927bf9dca7e139965cde5a7582f8127a9cede827d94ab1d6188497c8117d  mlx_provenance.py
+db62a79b70115070ecfe17a8b8a5de68776e269fa6b93db5123db317a19a8ee0  probe_sbits.py
+fadf03c20dbcc1e3a1c0be9c836c1356501da1275c2ce9f35b6d87ba54eb1ffc  wave_count.py
+ed158acdf16586d5a5ba3871127b8b92478d356568236ea33091dc41b7243af4  rbw/mlx-0.32.4.dev202612101854+c7d1430-py3-none-any.whl
+4f9482960835c3bd0685a17ca37f258919ae63413320eb69e75c1b0dff081738  rbw/mlx_omarchy-0.32.4.dev202612101854+c7d1430-cp314-cp314-linux_aarch64.whl
+f87c28051c6ae0171af8b2d0fb8cc3dc0ad0cc7c016ba5ec9fbe95500b4a3814  rbw/mlx-0.32.4.dev202612101900+aef885b-py3-none-any.whl
+99db21a10b48120979df51f3b15ee5fcc9f08af7136de833ccc49dee9b7e542b  rbw/mlx_omarchy-0.32.4.dev202612101900+aef885b-cp314-cp314-linux_aarch64.whl
+kernel 7.3.0-6-2-egpu-ARCH boot [redacted-uuid]
+firmware os-fw-version: 13.5
+firmware system-fw-version: 26.6.2
+firmware m1n1-stage2-version: 1.0.0b18-g3f0fcc9d
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+linux-aurora 7.3.0.aurora6-1
+	apiVersion         = 1.4.363
+	driverVersion      = 26.2.99
+	deviceName         = Apple M1 Max (G13C C0)
+	driverID           = UNKNOWN_VkDriverId_value35
+	driverName         = Borealis
+	driverInfo         = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+	conformanceVersion = 0.0.0.0
+
+patched: [home]/scratch/work/cra/venv-rnm/lib/python3.14/site-packages/mlx_lm/server.py
+venv-rnm: "verified":"match","dist_version":"0.32.4.dev202612101854+c7d1430",
+venv-rnm: inkling_rel_logits_mask_norm False
+
+patched: [home]/scratch/work/cra/venv-rnh/lib/python3.14/site-packages/mlx_lm/server.py
+venv-rnh: "verified":"match","dist_version":"0.32.4.dev202612101900+aef885b",
+venv-rnh: inkling_rel_logits_mask_norm True
+== waves (kernel ids: InklingRelLogitsMask2DBF16 1069, InklingRelLogitsMask2DNormBF16 1432)
+m: {"tokens": 16, "flushes": 1.0, "nodes": 1020.0, "waves": 749.0, "dispatches": 1006.0, "kernel_1069": 48.0, "kernel_1432": 0.0} exit 0
+h: {"tokens": 16, "flushes": 1.0, "nodes": 1020.0, "waves": 709.0, "dispatches": 1006.0, "kernel_1069": 8.0, "kernel_1432": 40.0} exit 0
+== bits
+dumped 162 op cases and 25 logits steps
+dumped 162 op cases and 25 logits steps
+A: 0.32.4.dev202612101854+c7d1430 libmlx 1a3c36b9700c30b9; B: 0.32.4.dev202612101900+aef885b libmlx edbbaf02aa245aae
+ops: 0 of 162 cases differ
+model tokens equal: True
+model: 7 of 25 logits steps differ (prefill + 24 decode steps)
+compare exit 1

@@ -27,6 +27,8 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_GOOGLE_include_directive : require
+#include "inkling_sum_sq.h"
 
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
@@ -191,9 +193,18 @@ vec4 kv_conv4(
   uint sb = (is_v ? params.rhs_size : params.lhs_size) >> 2u;
   uint wb = (is_v ? params.output_size : params.reduce_size) >> 2u;
   uint nb = (is_v ? params.dims : params.matrix_k) >> 2u;
-  uvec2 r0 = read_kv_tap(is_v, sb, x_off4, row_stride4, head_stride4, h, d4, c4, C4, t);
-  uvec2 r1 = read_kv_tap(is_v, sb, x_off4, row_stride4, head_stride4, h, d4, c4, C4, t + 1u);
-  uvec2 r2 = read_kv_tap(is_v, sb, x_off4, row_stride4, head_stride4, h, d4, c4, C4, t + 2u);
+  // Row mode (flags bit 3): workgroup t is one decode row of a [B, 1, H, D]
+  // batch, not token t of one sequence. Its whole 3-tap window is row t's
+  // own stacked [t, 3, C] state block (taps 0..2), and every row stores its
+  // shifted state.
+  const bool rows = (params.flags & 8u) != 0u;
+  if (rows) {
+    sb += t * 3u * C4;
+    nb += t * 3u * C4;
+  }
+  uvec2 r0 = read_kv_tap(is_v, sb, x_off4, row_stride4, head_stride4, h, d4, c4, C4, rows ? 0u : t);
+  uvec2 r1 = read_kv_tap(is_v, sb, x_off4, row_stride4, head_stride4, h, d4, c4, C4, rows ? 1u : t + 1u);
+  uvec2 r2 = read_kv_tap(is_v, sb, x_off4, row_stride4, head_stride4, h, d4, c4, C4, rows ? 2u : t + 2u);
   vec4 s0 = unpack_bf16_vec4(r0);
   vec4 s1 = unpack_bf16_vec4(r1);
   vec4 s2 = unpack_bf16_vec4(r2);
@@ -209,7 +220,7 @@ vec4 kv_conv4(
     conv = fma(x[i], w.w, conv);
     conv_out[i] = bf16_round_f32((bf16_round_f32(conv) + x[i]) * alpha);
   }
-  if (t + 1u == params.count) {
+  if (rows || t + 1u == params.count) {
     if (is_v) {
       vnst_data.values[nb + c4] = r1;
       vnst_data.values[nb + C4 + c4] = r2;
@@ -259,7 +270,7 @@ void main() {
         ? (unpack_bf16_vec4(q_data.values[x4_base + tid + 32u]) *
            unpack_bf16_vec4(qs_data.values[s4_base + tid + 32u]))
         : vec4(0.0);
-    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
     float factor = min(params.alpha / (sqrt(tot) + 1e-6), 1.0);
     if (a0) {
       vec4 r0 = v0 * factor;
@@ -293,7 +304,7 @@ void main() {
     vec4 v0 = a0 ? unpack_bf16_vec4(k_data.values[x4_base + tid]) : vec4(0.0);
     vec4 v1 = a1 ? unpack_bf16_vec4(k_data.values[x4_base + tid + 32u]) : vec4(0.0);
 #endif
-    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
     float factor = min(params.alpha / (sqrt(tot) + 1e-6), 1.0);
     if (a0) ko_data.values[o4_base + tid] = pack_bf16_vec4(v0 * factor);
     if (a1) ko_data.values[o4_base + tid + 32u] = pack_bf16_vec4(v1 * factor);
@@ -320,7 +331,7 @@ void main() {
     vec4 v0 = a0 ? unpack_bf16_vec4(v_data.values[x4_base + tid]) : vec4(0.0);
     vec4 v1 = a1 ? unpack_bf16_vec4(v_data.values[x4_base + tid + 32u]) : vec4(0.0);
 #endif
-    float tot = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+    float tot = subgroupAdd(inkling_sum_sq8(v0, v1));
     float inv_rms = inversesqrt(tot / float(Dq) + eps);
     if (a0) vo_data.values[o4_base + tid] = pack_bf16_vec4(v0 * inv_rms);
     if (a1) vo_data.values[o4_base + tid + 32u] = pack_bf16_vec4(v1 * inv_rms);

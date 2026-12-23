@@ -1,0 +1,15 @@
+{
+  "device": "Apple M5 Max (G17C)",
+  "backend": "Borealis Vulkan",
+  "kernel": "7.3.0-k114c-ARCH-m5-3in1r2",
+  "mesa": "26.3.0_devel.20261208.236031.78d870ebcc3-1",
+  "source": "6f25127099",
+  "diagnostic_wheel_sha256_prefix": "a093331568eb5f43",
+  "model": "mlx-community/Inkling-2-Mini-4bit",
+  "model_revision": "9c0e2960609ba7cb40daf92c6f7bf8ed56e1dd62",
+  "workload": "Default plain greedy haiku, 64 tokens. Whole diagnostic trace, including prompt; not release step timing.",
+  "trace_sha256": "ea5649398c4b1999634ccabdc9df591f34e850202f6a0ef4539f8ca3c94508ab",
+  "coreglass_commit": "662aea1728b58f5658726f7eaeae0ee3e6617df9",
+  "command": "python3 -m coreglass xray --summary --top 3 prof-A.jsonl",
+  "release_control": "../2026-12-18-g17c-inkling-decode-levers-falsified.md"
+}

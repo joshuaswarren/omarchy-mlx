@@ -40,6 +40,7 @@
 #include "mlx/backend/omarchy/allocator.h"
 #include "mlx/backend/omarchy/ane/bundle.h"
 #include "mlx/backend/omarchy/compute.h"
+#include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/m2v_route.h"
 #include "mlx/backend/omarchy/unsupported.h"
@@ -105,7 +106,7 @@ struct TemporaryFile {
     // instead of unlinking it — shader-debugging sessions diff the emitted
     // text; default stays delete-on-exit.
     static const bool keep_shader =
-        std::getenv("MLX_OMARCHY_KEEP_SHADER") != nullptr;
+        omarchy::env_str("MLX_OMARCHY_KEEP_SHADER") != nullptr;
     if (!path.empty() && !keep_shader) {
       unlink(path.c_str());
     }
@@ -1788,8 +1789,10 @@ void translate_as_type(
       return;
     }
     const auto destination = trim(code.substr(open_angle, close_angle - open_angle));
+    const bool dest_f16 =
+        destination == "half" || destination == "float16_t";
     const auto mapped = float_bitcasts.find(destination);
-    if (mapped == float_bitcasts.end()) {
+    if (!dest_f16 && mapped == float_bitcasts.end()) {
       throw std::runtime_error("unsupported MSL feature `as_type<" + destination + ">`");
     }
     const auto open_paren = code.find('(', close_angle + 1);
@@ -1800,7 +1803,9 @@ void translate_as_type(
     const auto argument =
         code.substr(open_paren + 1, close_paren - open_paren - 1);
     std::string replacement;
-    if (destination == "uint" || destination == "uint32_t" ||
+    if (dest_f16) {
+      replacement = "float16_t(unpackHalf2x16(uint(" + argument + ")).x)";
+    } else if (destination == "uint" || destination == "uint32_t" ||
         destination == "int" || destination == "int32_t") {
       const auto converted = int_conversions.find(destination);
       if (param_is_integer(argument)) {
@@ -2278,6 +2283,58 @@ std::vector<uint8_t> code_mask(const std::string& value) {
 // resolve to the kernel body's global `shared` arrays directly. Anything
 // else — an alias, an expression, a missing argument — is refused with the
 // construct named.
+//
+// Helpers may be overloaded (oMLX's inkling2 rms_inv has a scalar and a
+// multi-value form), so a call site belongs to the definition of the same
+// name and argument count. Every definition is read from the original header
+// and every edit is computed before any is applied, so one definition's
+// dropped parameters never change which definition a later call resolves to.
+
+// Top-level comma-separated [begin, end) spans between text[open] and text[close].
+std::vector<std::pair<size_t, size_t>> top_level_spans(
+    const std::string& text,
+    size_t open,
+    size_t close) {
+  std::vector<std::pair<size_t, size_t>> spans;
+  size_t start = open + 1;
+  int depth = 0;
+  for (size_t i = open + 1; i < close; ++i) {
+    const char c = text[i];
+    if (c == '(' || c == '[' || c == '{') {
+      ++depth;
+    } else if (c == ')' || c == ']' || c == '}') {
+      --depth;
+    } else if (c == ',' && depth == 0) {
+      spans.emplace_back(start, i);
+      start = i + 1;
+    }
+  }
+  if (!trim(text.substr(start, close - start)).empty() || !spans.empty()) {
+    spans.emplace_back(start, close);
+  }
+  return spans;
+}
+
+struct ThreadgroupHelper {
+  std::string name;
+  size_t open;   // '(' of the definition's parameter list
+  size_t close;  // matching ')'
+  std::vector<std::string> params;       // trimmed parameter texts
+  std::vector<size_t> shared_index;      // parameters to drop
+  std::vector<std::string> shared_name;  // their declared names
+  std::vector<std::string> shared_type;
+  size_t required = 0;  // parameters without a default argument
+  size_t calls = 0;
+};
+
+std::string join_with_comma(const std::vector<std::string>& parts) {
+  std::string out;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    out += (i ? ", " : "") + parts[i];
+  }
+  return out;
+}
+
 void specialize_threadgroup_helper_params(
     std::string& header,
     std::string& body) {
@@ -2285,142 +2342,185 @@ void specialize_threadgroup_helper_params(
       R"(\b([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\()",
       std::regex_constants::optimize);
   static const std::regex threadgroup_param(
-      R"(threadgroup\s+([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*))",
+      R"(^threadgroup\s+([A-Za-z_][A-Za-z0-9_]*)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)$)",
       std::regex_constants::optimize);
-  // Each pass erases at most one parameter; erasing invalidates match
-  // positions, so rescan from the start until no parameter remains.
-  while (true) {
-    bool erased = false;
-    const auto mask = code_mask(header);
-    for (std::sregex_iterator it(
-             header.begin(), header.end(), helper_signature);
-         it != std::sregex_iterator();
-         ++it) {
-      const std::string helper = (*it)[2].str();
-      if (!mask[(*it).position(0)]) {
+  const auto mask = code_mask(header);
+  std::vector<ThreadgroupHelper> helpers;
+  for (std::sregex_iterator it(header.begin(), header.end(), helper_signature);
+       it != std::sregex_iterator();
+       ++it) {
+    if (!mask[(*it).position(0)]) {
+      continue;
+    }
+    size_t open = (*it).position(0);
+    while (open < header.size() && !(mask[open] && header[open] == '(')) {
+      ++open;
+    }
+    if (open >= header.size()) {
+      continue;
+    }
+    ThreadgroupHelper helper;
+    helper.name = (*it)[2].str();
+    helper.open = open;
+    helper.close = matching_delimiter(header, open, '(', ')');
+    for (const auto& [begin, end] :
+         top_level_spans(header, helper.open, helper.close)) {
+      helper.params.push_back(trim(header.substr(begin, end - begin)));
+      if (helper.params.back().find('=') == std::string::npos) {
+        ++helper.required;
+      }
+      std::smatch found;
+      if (std::regex_match(helper.params.back(), found, threadgroup_param)) {
+        helper.shared_index.push_back(helper.params.size() - 1);
+        helper.shared_type.push_back(found[1].str());
+        helper.shared_name.push_back(found[2].str());
+      }
+    }
+    helpers.push_back(std::move(helper));
+  }
+  // Names with at least one shared-array definition. Same-named definitions
+  // without one are kept too, so a call is only skipped when such an overload
+  // really accepts it.
+  std::vector<std::string> names;
+  for (const auto& helper : helpers) {
+    if (!helper.shared_index.empty() &&
+        std::find(names.begin(), names.end(), helper.name) == names.end()) {
+      names.push_back(helper.name);
+    }
+  }
+  if (names.empty()) {
+    return;
+  }
+  for (const auto& helper : helpers) {
+    if (!helper.shared_index.empty() && helper.required != helper.params.size()) {
+      throw std::runtime_error(
+          "unsupported threadgroup helper parameter: `" + helper.name +
+          "` takes a shared array and a default argument (GLSL has no "
+          "default arguments)");
+    }
+  }
+
+  struct Edit {
+    size_t open;
+    size_t close;
+    std::string replacement;
+  };
+  std::vector<Edit> body_edits;
+  for (const auto& name : names) {
+    size_t search = 0;
+    while (true) {
+      const size_t call = body.find(name + "(", search);
+      if (call == std::string::npos) {
+        break;
+      }
+      if (call > 0 &&
+          (std::isalnum(static_cast<unsigned char>(body[call - 1])) ||
+           body[call - 1] == '_')) {
+        search = call + 1;
         continue;
       }
-      size_t paren = (*it).position(0);
-      while (paren < header.size() &&
-             !(mask[paren] && header[paren] == '(')) {
-        ++paren;
+      const size_t open = call + name.size();
+      const size_t close = matching_delimiter(body, open, '(', ')');
+      search = close + 1;
+      std::vector<std::string> arguments;
+      for (const auto& [begin, end] : top_level_spans(body, open, close)) {
+        arguments.push_back(trim(body.substr(begin, end - begin)));
       }
-      if (paren >= header.size()) {
-        continue;
-      }
-      const size_t close = matching_delimiter(header, paren, '(', ')');
-      const std::string params = header.substr(paren + 1, close - paren - 1);
-      std::sregex_iterator tp(
-          params.begin(), params.end(), threadgroup_param);
-      if (tp == std::sregex_iterator()) {
-        continue;
-      }
-      const std::string ptype = (*tp)[1].str();
-      const std::string pname = (*tp)[2].str();
-      const size_t param_index = static_cast<size_t>(std::count(
-          params.begin(), params.begin() + (*tp).position(0), ','));
-      // Every call site in the kernel body must pass the same-named array.
-      size_t search = 0;
-      size_t calls = 0;
-      while (true) {
-        const size_t call = body.find(helper + "(", search);
-        if (call == std::string::npos) {
-          break;
-        }
-        if (call > 0 &&
-            (std::isalnum(static_cast<unsigned char>(body[call - 1])) ||
-             body[call - 1] == '_')) {
-          search = call + 1;
+      ThreadgroupHelper* match = nullptr;
+      for (auto& helper : helpers) {
+        if (helper.name != name || arguments.size() < helper.required ||
+            arguments.size() > helper.params.size()) {
           continue;
         }
-        const size_t call_open = call + helper.size();
-        const size_t call_close =
-            matching_delimiter(body, call_open, '(', ')');
-        const auto arguments =
-            split(body.substr(call_open + 1, call_close - call_open - 1), ',');
-        if (param_index >= arguments.size()) {
+        if (match &&
+            (match->shared_index != helper.shared_index ||
+             match->shared_name != helper.shared_name)) {
           throw std::runtime_error(
-              "unsupported threadgroup helper parameter: call of `" +
-              helper + "` is missing argument " +
-              std::to_string(param_index));
+              "unsupported threadgroup helper parameter: overloads of `" +
+              name + "` with " + std::to_string(arguments.size()) +
+              " parameters disagree on which shared arrays they take");
         }
-        std::string argument = arguments[param_index];
-        argument.erase(0, argument.find_first_not_of(" \t\r\n"));
-        argument.erase(argument.find_last_not_of(" \t\r\n") + 1);
-        if (argument != pname) {
-          throw std::runtime_error(
-              "unsupported threadgroup helper parameter: call of `" +
-              helper + "` passes `" + argument + "` for shared array `" +
-              pname + "` (GLSL cannot pass shared storage as a parameter)");
-        }
-        ++calls;
-        search = call_close + 1;
+        match = &helper;
       }
-      if (calls == 0) {
+      if (!match) {
+        // No definition takes this many arguments: a call this pass cannot
+        // read (an argument with a comma inside template brackets splits
+        // wrongly) must not be left behind with its shared array.
         throw std::runtime_error(
-            "unsupported threadgroup helper parameter: `" + helper +
-            "` takes `threadgroup " + ptype + "* " + pname +
-            "` but the kernel body never calls it");
+            "unsupported threadgroup helper parameter: call of `" + name +
+            "` with " + std::to_string(arguments.size()) +
+            " arguments matches no definition of it");
       }
-      // Drop the matching argument from every call site (reverse order so
-      // the collected positions stay valid while erasing). The source
-      // separates arguments with ", ", so each preceding argument consumes
-      // its trimmed length plus the two separator characters.
-      std::vector<std::pair<size_t, size_t>> cuts;
-      search = 0;
-      while (true) {
-        const size_t call = body.find(helper + "(", search);
-        if (call == std::string::npos) {
-          break;
+      if (match->shared_index.empty()) {
+        continue;  // an overload that takes no shared array accepts it
+      }
+      for (auto& helper : helpers) {
+        if (helper.name == name && arguments.size() >= helper.required &&
+            arguments.size() <= helper.params.size()) {
+          ++helper.calls;
         }
-        if (call > 0 &&
-            (std::isalnum(static_cast<unsigned char>(body[call - 1])) ||
-             body[call - 1] == '_')) {
-          search = call + 1;
+      }
+      std::vector<std::string> kept;
+      for (size_t i = 0; i < arguments.size(); ++i) {
+        const auto at = std::find(
+            match->shared_index.begin(), match->shared_index.end(), i);
+        if (at == match->shared_index.end()) {
+          kept.push_back(arguments[i]);
           continue;
         }
-        const size_t call_open = call + helper.size();
-        const size_t call_close =
-            matching_delimiter(body, call_open, '(', ')');
-        const auto arguments =
-            split(body.substr(call_open + 1, call_close - call_open - 1), ',');
-        size_t arg_start = call_open + 1;
-        for (size_t index = 0; index < param_index; ++index) {
-          arg_start += arguments[index].size() + 2;
+        const auto& pname = match->shared_name[static_cast<size_t>(
+            at - match->shared_index.begin())];
+        if (arguments[i] != pname) {
+          throw std::runtime_error(
+              "unsupported threadgroup helper parameter: call of `" + name +
+              "` passes `" + arguments[i] + "` for shared array `" + pname +
+              "` (GLSL cannot pass shared storage as a parameter)");
         }
-        size_t begin = arg_start;
-        size_t end = begin + arguments[param_index].size();
-        if (param_index + 1 < arguments.size()) {
-          end += 2;  // ", "
-        } else if (param_index > 0) {
-          begin -= 2;  // ", "
-        }
-        cuts.emplace_back(begin, end);
-        search = call_close + 1;
       }
-      for (auto it = cuts.rbegin(); it != cuts.rend(); ++it) {
-        body.erase(it->first, it->second - it->first);
-      }
-      // Erase the parameter from this signature (with one adjacent comma).
-      const std::string bare = "threadgroup " + ptype + "* " + pname;
-      size_t at = header.find(bare, paren);
-      if (at == std::string::npos || at + bare.size() > close) {
-        throw std::runtime_error(
-            "threadgroup helper parameter vanished while rewriting");
-      }
-      size_t end = at + bare.size();
-      if (header.compare(end, 2, ", ") == 0) {
-        end += 2;
-      } else if (at > paren + 1 && header.compare(at - 2, 2, ", ") == 0) {
-        at -= 2;
-      }
-      header.erase(at, end - at);
-      erased = true;
-      break;
+      body_edits.push_back({open, close, join_with_comma(kept)});
     }
-    if (!erased) {
-      return;
+  }
+  for (const auto& helper : helpers) {
+    if (!helper.shared_index.empty() && helper.calls == 0) {
+      throw std::runtime_error(
+          "unsupported threadgroup helper parameter: `" + helper.name +
+          "` takes `threadgroup " + helper.shared_type.front() + "* " +
+          helper.shared_name.front() + "` but the kernel body never calls it");
     }
+  }
+
+  std::sort(
+      body_edits.begin(), body_edits.end(), [](const Edit& a, const Edit& b) {
+        return a.open > b.open;
+      });
+  for (size_t i = 1; i < body_edits.size(); ++i) {
+    if (body_edits[i].close > body_edits[i - 1].open) {
+      throw std::runtime_error(
+          "unsupported threadgroup helper parameter: a call of a helper that "
+          "takes shared arrays sits inside another such call's arguments");
+    }
+  }
+  for (const auto& edit : body_edits) {
+    body.replace(edit.open + 1, edit.close - edit.open - 1, edit.replacement);
+  }
+
+  std::sort(helpers.begin(), helpers.end(), [](const auto& a, const auto& b) {
+    return a.open > b.open;
+  });
+  for (const auto& helper : helpers) {
+    if (helper.shared_index.empty()) {
+      continue;
+    }
+    std::vector<std::string> kept;
+    for (size_t i = 0; i < helper.params.size(); ++i) {
+      if (std::find(
+              helper.shared_index.begin(), helper.shared_index.end(), i) ==
+          helper.shared_index.end()) {
+        kept.push_back(helper.params[i]);
+      }
+    }
+    header.replace(
+        helper.open + 1, helper.close - helper.open - 1, join_with_comma(kept));
   }
 }
 
@@ -3147,6 +3247,594 @@ constexpr std::string_view bf16_glsl_helpers =
 #include "custom_kernel_bm32.h"
 #include "custom_kernel_ssm.h"
 
+size_t skip_ws(const std::string& s, size_t i) {
+  while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) {
+    ++i;
+  }
+  return i;
+}
+
+bool word_at(const std::string& s, size_t i, const char* w) {
+  const size_t n = std::strlen(w);
+  if (s.compare(i, n, w) != 0) {
+    return false;
+  }
+  return i + n >= s.size() ||
+      !(std::isalnum(static_cast<unsigned char>(s[i + n])) ||
+        s[i + n] == '_');
+}
+
+// Recursive-descent evaluator for the constant expressions `if constexpr`
+// guards carry once template substitution has made them literal. `ok` goes
+// false on anything that is not a compile-time constant.
+struct ConstExprEval {
+  const std::string& s;
+  size_t i = 0;
+  bool ok = true;
+
+  explicit ConstExprEval(const std::string& text) : s(text) {}
+
+  void ws() {
+    while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i]))) {
+      ++i;
+    }
+  }
+  bool peek(const char* op) {
+    ws();
+    return s.compare(i, std::strlen(op), op) == 0;
+  }
+  bool take(const char* op) {
+    if (!peek(op)) {
+      return false;
+    }
+    i += std::strlen(op);
+    return true;
+  }
+  bool word(const char* w) {
+    if (!word_at(s, skip_ws(s, i), w)) {
+      return false;
+    }
+    i = skip_ws(s, i) + std::strlen(w);
+    return true;
+  }
+
+  int64_t run() {
+    const int64_t v = expr_or();
+    ws();
+    ok = ok && i == s.size();
+    return v;
+  }
+  int64_t expr_or() {
+    int64_t v = expr_and();
+    while (take("||")) v = v || expr_and();
+    return v;
+  }
+  int64_t expr_and() {
+    int64_t v = expr_bitor();
+    while (take("&&")) v = v && expr_bitor();
+    return v;
+  }
+  int64_t expr_bitor() {
+    int64_t v = expr_bitxor();
+    while (peek("|") && !peek("||")) {
+      ++i;
+      v |= expr_bitxor();
+    }
+    return v;
+  }
+  int64_t expr_bitxor() {
+    int64_t v = expr_bitand();
+    while (take("^")) v ^= expr_bitand();
+    return v;
+  }
+  int64_t expr_bitand() {
+    int64_t v = expr_eq();
+    while (peek("&") && !peek("&&")) {
+      ++i;
+      v &= expr_eq();
+    }
+    return v;
+  }
+  int64_t expr_eq() {
+    int64_t v = expr_rel();
+    for (;;) {
+      if (take("==")) {
+        v = v == expr_rel();
+      } else if (take("!=")) {
+        v = v != expr_rel();
+      } else {
+        return v;
+      }
+    }
+  }
+  int64_t expr_rel() {
+    int64_t v = expr_shift();
+    for (;;) {
+      if (take("<=")) {
+        v = v <= expr_shift();
+      } else if (take(">=")) {
+        v = v >= expr_shift();
+      } else if (take("<")) {
+        v = v < expr_shift();
+      } else if (take(">")) {
+        v = v > expr_shift();
+      } else {
+        return v;
+      }
+    }
+  }
+  int64_t expr_shift() {
+    int64_t v = expr_add();
+    for (;;) {
+      if (take("<<")) {
+        v <<= expr_add();
+      } else if (take(">>")) {
+        v >>= expr_add();
+      } else {
+        return v;
+      }
+    }
+  }
+  int64_t expr_add() {
+    int64_t v = expr_mul();
+    for (;;) {
+      if (peek("+")) {
+        ++i;
+        v += expr_mul();
+      } else if (peek("-")) {
+        ++i;
+        v -= expr_mul();
+      } else {
+        return v;
+      }
+    }
+  }
+  int64_t expr_mul() {
+    int64_t v = expr_unary();
+    for (;;) {
+      if (take("*")) {
+        v *= expr_unary();
+      } else if (take("/")) {
+        const int64_t d = expr_unary();
+        if (d == 0) {
+          ok = false;
+          return v;
+        }
+        v /= d;
+      } else if (take("%")) {
+        const int64_t d = expr_unary();
+        if (d == 0) {
+          ok = false;
+          return v;
+        }
+        v %= d;
+      } else {
+        return v;
+      }
+    }
+  }
+  int64_t expr_unary() {
+    if (take("!")) return !expr_unary();
+    if (take("~")) return ~expr_unary();
+    if (peek("+")) {
+      ++i;
+      return expr_unary();
+    }
+    if (peek("-")) {
+      ++i;
+      return -expr_unary();
+    }
+    return primary();
+  }
+  int64_t primary() {
+    ws();
+    if (i >= s.size()) {
+      ok = false;
+      return 0;
+    }
+    if (s[i] == '(') {
+      ++i;
+      const int64_t v = expr_or();
+      if (!take(")")) {
+        ok = false;
+      }
+      return v;
+    }
+    if (word("true")) return 1;
+    if (word("false")) return 0;
+    if (word("is_same_v") || word("metal::is_same_v")) {
+      ws();
+      while (i < s.size() && s[i] != '<') ++i;
+      if (i >= s.size()) {
+        ok = false;
+        return 0;
+      }
+      ++i;
+      int depth = 1;
+      size_t comma = std::string::npos;
+      const size_t start = i;
+      while (i < s.size() && depth > 0) {
+        if (s[i] == '<') {
+          ++depth;
+        } else if (s[i] == '>') {
+          if (--depth == 0) break;
+        } else if (s[i] == ',' && depth == 1) {
+          comma = i;
+        }
+        ++i;
+      }
+      if (depth != 0 || comma == std::string::npos) {
+        ok = false;
+        return 0;
+      }
+      return normalize_type(s.substr(start, comma - start)) ==
+              normalize_type(s.substr(comma + 1, i - comma - 1))
+          ? 1
+          : 0;
+    }
+    if (std::isdigit(static_cast<unsigned char>(s[i]))) {
+      char* end = nullptr;
+      const long long v = std::strtoll(s.c_str() + i, &end, 0);
+      i = static_cast<size_t>(end - s.c_str());
+      while (i < s.size() && std::strchr("uUlL", s[i])) {
+        ++i;
+      }
+      return v;
+    }
+    ok = false;
+    return 0;
+  }
+
+  static std::string normalize_type(std::string t) {
+    t.erase(
+        std::remove_if(
+            t.begin(),
+            t.end(),
+            [](unsigned char c) { return std::isspace(c); }),
+        t.end());
+    static const std::unordered_map<std::string, std::string> aliases = {
+        {"float16_t", "half"},
+        {"bfloat16", "bfloat16_t"},
+        {"int32_t", "int"},
+        {"uint32_t", "uint"},
+    };
+    const auto found = aliases.find(t);
+    return found == aliases.end() ? t : found->second;
+  }
+};
+
+// `find` that does not match inside // or /* */ comments.
+size_t find_no_comment(
+    const std::string& s,
+    const char* needle,
+    size_t from) {
+  const size_t n = std::strlen(needle);
+  for (size_t i = from; i < s.size();) {
+    const size_t m = skip_msl_comment(s, i);
+    if (m != i) {
+      i = m;
+      continue;
+    }
+    if (s.compare(i, n, needle) == 0) {
+      return i;
+    }
+    ++i;
+  }
+  return std::string::npos;
+}
+
+// End offset of the statement starting at `pos`: a brace block, a full
+// if/else chain, or a plain `…;` statement (delimiters balanced inside).
+size_t constexpr_stmt_end(const std::string& body, size_t pos) {
+  pos = skip_ws(body, pos);
+  if (pos >= body.size()) {
+    return pos;
+  }
+  if (body[pos] == '{') {
+    return matching_delimiter(body, pos, '{', '}') + 1;
+  }
+  if (word_at(body, pos, "if")) {
+    size_t p = skip_ws(body, pos + 2);
+    if (word_at(body, p, "constexpr")) {
+      p = skip_ws(body, p + 9);
+    }
+    if (p < body.size() && body[p] == '(') {
+      const size_t close = matching_delimiter(body, p, '(', ')');
+      const size_t then_end = constexpr_stmt_end(body, close + 1);
+      const size_t q = skip_ws(body, then_end);
+      if (word_at(body, q, "else")) {
+        return constexpr_stmt_end(body, q + 4);
+      }
+      return then_end;
+    }
+  }
+  int par = 0, brk = 0, brc = 0;
+  for (size_t i = pos; i < body.size(); ++i) {
+    i = skip_msl_comment(body, i);
+    if (i >= body.size()) {
+      break;
+    }
+    switch (body[i]) {
+      case '(': ++par; break;
+      case ')': --par; break;
+      case '[': ++brk; break;
+      case ']': --brk; break;
+      case '{': ++brc; break;
+      case '}':
+        if (brc == 0) {
+          return i;
+        }
+        --brc;
+        break;
+      case ';':
+        if (par == 0 && brk == 0 && brc == 0) {
+          return i + 1;
+        }
+        break;
+    }
+  }
+  return body.size();
+}
+
+// MSL `if constexpr` discards the untaken branch — which may not compile at
+// all in GLSL (`sigtab[as_type<ushort>(z)]` indexes a buffer by a bf16).
+// Template substitution has already made the condition constant, so keep
+// only the live branch; a non-constant condition becomes a plain `if`,
+// which is identical when both branches compile.
+void translate_if_constexpr(std::string& body) {
+  size_t scan = 0;
+  for (;;) {
+    const size_t pos = find_no_comment(body, "if constexpr", scan);
+    if (pos == std::string::npos) {
+      return;
+    }
+    if (pos > 0 &&
+        (std::isalnum(static_cast<unsigned char>(body[pos - 1])) ||
+         body[pos - 1] == '_')) {
+      scan = pos + 12;
+      continue;
+    }
+    const size_t open = skip_ws(body, pos + 12);
+    if (open >= body.size() || body[open] != '(') {
+      scan = pos + 12;
+      continue;
+    }
+    // A preceding `else` binds this if into an outer else-if chain — the
+    // else is part of the folded construct, not left behind to rebind the
+    // next statement.
+    size_t else_head = pos;
+    bool has_outer_else = false;
+    {
+      size_t b = pos;
+      while (b > 0 &&
+             std::isspace(static_cast<unsigned char>(body[b - 1]))) {
+        --b;
+      }
+      if (b >= 4 && word_at(body, b - 4, "else") &&
+          (b < 5 ||
+           !(std::isalnum(static_cast<unsigned char>(body[b - 5])) ||
+             body[b - 5] == '_'))) {
+        else_head = b - 4;
+        has_outer_else = true;
+      }
+    }
+    const size_t close = matching_delimiter(body, open, '(', ')');
+    const std::string condition = body.substr(open + 1, close - open - 1);
+    const size_t then_start = skip_ws(body, close + 1);
+    const size_t then_end = constexpr_stmt_end(body, then_start);
+    const size_t else_pos = skip_ws(body, then_end);
+    size_t end = then_end;
+    std::string else_branch;
+    if (word_at(body, else_pos, "else")) {
+      const size_t else_start = skip_ws(body, else_pos + 4);
+      const size_t else_end = constexpr_stmt_end(body, else_start);
+      else_branch = body.substr(else_start, else_end - else_start);
+      end = else_end;
+    }
+    ConstExprEval eval(condition);
+    const int64_t value = eval.run();
+    if (eval.ok) {
+      std::string taken;
+      if (value) {
+        taken = body.substr(then_start, then_end - then_start);
+      } else {
+        taken = else_branch;
+      }
+      if (has_outer_else) {
+        taken = taken.empty() ? "" : "else " + taken;
+        body.replace(else_head, end - else_head, taken);
+        scan = else_head;
+      } else {
+        body.replace(pos, end - pos, taken);
+        scan = pos;
+      }
+    } else {
+      body.replace(pos, 12, "if");
+      scan = pos + 2;
+    }
+  }
+}
+
+// `N ? a : b` with N a substituted template literal has no GLSL form
+// (ternary conditions must be bool) and the dead arm need not compile.
+// Folds a literal — or parenthesized literal — immediately before `?` when
+// an expression-boundary char precedes it, keeping only the live arm.
+void fold_const_ternaries(std::string& body) {
+  size_t scan = 0;
+  for (;;) {
+    const size_t q = find_no_comment(body, "?", scan);
+    if (q == std::string::npos) {
+      return;
+    }
+    size_t lit_end = q;
+    while (lit_end > 0 &&
+           std::isspace(static_cast<unsigned char>(body[lit_end - 1]))) {
+      --lit_end;
+    }
+    size_t lit_start = lit_end;
+    size_t head = lit_end; // where the replacement begins
+    if (lit_end > 0 && body[lit_end - 1] == ')') {
+      // scan back over the balanced (...) group
+      int depth = 0;
+      size_t open = std::string::npos;
+      for (size_t i = lit_end - 1;; --i) {
+        if (body[i] == ')') {
+          ++depth;
+        } else if (body[i] == '(') {
+          if (--depth == 0) {
+            open = i;
+            break;
+          }
+        }
+        if (i == 0) {
+          break;
+        }
+      }
+      if (open != std::string::npos) {
+        lit_start = skip_ws(body, open + 1);
+        while (lit_start < lit_end - 1 &&
+               (std::isdigit(static_cast<unsigned char>(body[lit_start])) ||
+                std::strchr("uUlL", body[lit_start]))) {
+          ++lit_start;
+        }
+        if (skip_ws(body, lit_start) == lit_end - 1 &&
+            lit_end - 1 > open + 1 &&
+            std::isdigit(static_cast<unsigned char>(
+                body[skip_ws(body, open + 1)]))) {
+          head = open;
+          lit_start = open + 1;
+        } else {
+          scan = q + 1;
+          continue;
+        }
+      } else {
+        scan = q + 1;
+        continue;
+      }
+    } else {
+      while (lit_start > 0 &&
+             (std::isdigit(static_cast<unsigned char>(body[lit_start - 1])) ||
+              std::strchr("uUlL", body[lit_start - 1]))) {
+        --lit_start;
+      }
+      head = lit_start;
+      if (lit_start == lit_end ||
+          !std::isdigit(static_cast<unsigned char>(body[lit_start]))) {
+        scan = q + 1;
+        continue;
+      }
+    }
+    // the literal is the whole condition only after an expression boundary
+    size_t b = head;
+    while (b > 0 && std::isspace(static_cast<unsigned char>(body[b - 1]))) {
+      --b;
+    }
+    // `=` is a boundary only when it is a plain assignment — in `!= 0 ?`,
+    // `== 0 ?` or `x += 0 ?` the literal is the right operand of a binary
+    // operator, not the whole condition.
+    bool whole =
+        b == 0 || body[b - 1] == '(' || body[b - 1] == ',' ||
+        (body[b - 1] == '=' &&
+         (b < 2 ||
+          std::strchr("=!<>+-*/%&|^", body[b - 2]) == nullptr)) ||
+        body[b - 1] == ';' || body[b - 1] == '{' ||
+        body[b - 1] == '?' || body[b - 1] == '}' ||
+        (body[b - 1] == ':' &&
+         (b < 2 || body[b - 2] != ':'));
+    if (!whole) {
+      scan = q + 1;
+      continue;
+    }
+    char* end = nullptr;
+    const int64_t value =
+        std::strtoll(body.c_str() + lit_start, &end, 0);
+    // locate our `:` — nested ternaries balance out
+    int tdepth = 0;
+    size_t colon = std::string::npos;
+    for (size_t i = q + 1; i < body.size(); ++i) {
+      i = skip_msl_comment(body, i);
+      if (i >= body.size()) {
+        break;
+      }
+      if (body[i] == '?') {
+        ++tdepth;
+      } else if (body[i] == ':' &&
+                 !(i + 1 < body.size() && body[i + 1] == ':') &&
+                 !(i > 0 && body[i - 1] == ':')) {
+        if (tdepth == 0) {
+          colon = i;
+          break;
+        }
+        --tdepth;
+      }
+    }
+    if (colon == std::string::npos) {
+      scan = q + 1;
+      continue;
+    }
+    // end of the false arm: first delimiter not enclosed by (), [] or {}
+    int par = 0, brk = 0, brc = 0;
+    size_t arm_end = std::string::npos;
+    for (size_t i = colon + 1; i < body.size(); ++i) {
+      i = skip_msl_comment(body, i);
+      if (i >= body.size()) {
+        break;
+      }
+      const char c = body[i];
+      if (c == '(') {
+        ++par;
+      } else if (c == ')') {
+        if (par == 0) {
+          arm_end = i;
+          break;
+        }
+        --par;
+      } else if (c == '[') {
+        ++brk;
+      } else if (c == ']') {
+        if (brk == 0) {
+          arm_end = i;
+          break;
+        }
+        --brk;
+      } else if (c == '{') {
+        ++brc;
+      } else if (c == '}') {
+        if (brc == 0) {
+          arm_end = i;
+          break;
+        }
+        --brc;
+      } else if (par == 0 && brk == 0 && brc == 0 && c == '?') {
+        ++tdepth;
+      } else if (par == 0 && brk == 0 && brc == 0 && c == ':' &&
+                 i > 0 && body[i - 1] != ':' && i + 1 < body.size() &&
+                 body[i + 1] != ':') {
+        if (tdepth > 0) {
+          --tdepth;
+        } else {
+          arm_end = i;
+          break;
+        }
+      } else if (par == 0 && brk == 0 && brc == 0 &&
+                 (c == ',' || c == ';')) {
+        arm_end = i;
+        break;
+      }
+    }
+    if (arm_end == std::string::npos) {
+      scan = q + 1;
+      continue;
+    }
+    const size_t arm_start = value ? q + 1 : colon + 1;
+    const size_t arm_stop = value ? colon : arm_end;
+    const std::string arm =
+        "( " + body.substr(arm_start, arm_stop - arm_start) + " )";
+    body.replace(head, arm_end - head, arm);
+    scan = head;
+  }
+}
+
 Translation translate_msl(
     const std::string& source,
     const std::tuple<int, int, int>& grid,
@@ -3284,6 +3972,8 @@ Translation translate_msl(
   replace_all(body, "simd_shuffle_up", "subgroupShuffleUp");
   replace_all(body, "simd_shuffle_xor", "subgroupShuffleXor");
   replace_all(body, "simd_shuffle", "subgroupShuffle");
+  translate_if_constexpr(body);
+  fold_const_ternaries(body);
   replace_word(body, "constexpr", "const");
   translate_types(body, parameters);
   translate_c_style_casts(body);
@@ -3485,9 +4175,13 @@ Translation translate_msl(
   bool needs_bfloat = false;
 
   // _Pragma("clang loop unroll(full)") and friends are optimization hints
-  // with no GLSL equivalent; dropping them keeps the loop semantics.
+  // with no GLSL equivalent; dropping them keeps the loop semantics. Match
+  // quoted strings first so pragmas containing nested parens such as
+  // unroll(full) are stripped completely.
+  body = std::regex_replace(body, std::regex(R"(_Pragma\s*\(\s*"[^"]*"\s*\))"), "");
   body = std::regex_replace(body, std::regex(R"(_Pragma\s*\([^()]*\))"), "");
   replace_all(header, "_Pragma", "_MLX_NO_PRAGMA");
+  header = std::regex_replace(header, std::regex(R"(_MLX_NO_PRAGMA\s*\(\s*"[^"]*"\s*\))"), "");
   header = std::regex_replace(header, std::regex(R"(_MLX_NO_PRAGMA\s*\([^()]*\))"), "");
 
   // The `device` address space has no GLSL meaning; buffer parameters are
@@ -3914,7 +4608,7 @@ Translation translate_msl(
       body.find("memory_order") != std::string::npos ||
       body.find("atomic_fetch") != std::string::npos ||
       body.find("[[") != std::string::npos) {
-    if (std::getenv("MLX_OMARCHY_TRANSLATE_DEBUG")) {
+    if (omarchy::env_str("MLX_OMARCHY_TRANSLATE_DEBUG")) {
       for (const char* tok : {"threadgroup", "memory_order", "atomic_fetch", "[["}) {
         auto pos = body.find(tok);
         if (pos != std::string::npos) {
@@ -4131,7 +4825,7 @@ constexpr char kSpirvCacheMagic[] = "MLXOSPV1";
 constexpr size_t kSpirvCacheMagicSize = 8;
 
 std::string spirv_cache_root() {
-  if (const char* configured = std::getenv("MLX_OMARCHY_SPIRV_CACHE")) {
+  if (const char* configured = omarchy::env_str("MLX_OMARCHY_SPIRV_CACHE")) {
     // Empty or "0" turns the disk layer off; any other value relocates it.
     const std::string value = configured;
     return (value.empty() || value == "0") ? std::string{} : value;
@@ -4576,7 +5270,7 @@ array metadata_array(
   flags.row_contiguous = true;
   flags.col_contiguous = true;
   metadata.set_data(
-      omarchy::allocator().malloc(metadata.nbytes()),
+      mlx::core::allocator::malloc(metadata.nbytes()),
       metadata.size(),
       Strides{1},
       flags,
@@ -4643,7 +5337,7 @@ void CustomKernel::eval_gpu(
       temporaries.emplace_back(init_value_.value(), out.dtype());
       fill_gpu(temporaries.back(), out, s);
     } else {
-      out.set_data(omarchy::allocator().malloc(out.nbytes()));
+      out.set_data(mlx::core::allocator::malloc(out.nbytes()));
     }
   }
 

@@ -1,0 +1,3 @@
+{"prompt": "chat", "flag": "MLX_OMARCHY_INKLING_GATHER_CONVRES=0", "prompt_tokens": 30, "steps": 65, "steps_differ": 0, "first": null, "tokens_equal": true}
+{"prompt": "code", "flag": "MLX_OMARCHY_INKLING_GATHER_CONVRES=0", "prompt_tokens": 30, "steps": 65, "steps_differ": 0, "first": null, "tokens_equal": true}
+{"prompt": "eng", "flag": "MLX_OMARCHY_INKLING_GATHER_CONVRES=0", "prompt_tokens": 46, "steps": 65, "steps_differ": 0, "first": null, "tokens_equal": true}
