@@ -3,7 +3,7 @@
 //
 // Metal/Vulkan quantization kernel dispatch parity
 // (overlay/tests/omarchy/quant_dispatch_parity.json,
-// scripts/ci/quant_dispatch_parity.py, docs/parity-contract.md section 9).
+// scripts/ci/quant_dispatch_parity.py, docs/parity-contract.md section 10).
 //
 // One TEST_CASE per table row: every served weight format (affine Q4,
 // affine Q8, dense BF16), both weight layouts, and both row classes (decode:

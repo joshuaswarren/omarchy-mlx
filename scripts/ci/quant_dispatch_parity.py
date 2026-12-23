@@ -6,7 +6,7 @@ served weight format (affine Q4, affine Q8, dense BF16), weight layout and
 row class. Each row pairs the dispatch class the pinned Metal backend picks
 for that operand class (decode: one row; prefill: many rows) with the
 ComputeKernel family the Omarchy backend must dispatch for the same
-operands. docs/parity-contract.md section 9 has the rules.
+operands. docs/parity-contract.md section 10 has the rules.
 
   check  static, no GPU, a few seconds.
          - the rows are exactly the table's matrix: no format, layout or
