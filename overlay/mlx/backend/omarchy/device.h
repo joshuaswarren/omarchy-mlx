@@ -1611,11 +1611,15 @@ inline bool qmm_lm_nib_or_want(const std::string& device_name) {
 }
 
 // The fast SwiGLU tiles (664 instead of 712 instructions on G13G).
-// MLX_OMARCHY_SWIGLU_NIB_OR=1 opts in. Pure.
+// MLX_OMARCHY_SWIGLU_NIB_OR=0/1 overrides; unset takes the part default. Pure.
 inline bool qmm_swiglu_nib_or_want(const std::string& device_name) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SWIGLU_NIB_OR")) {
+    if (env[0] != '\0') {
+      return std::strcmp(env, "0") != 0;
+    }
+  }
   (void)device_name;
-  const char* env = omarchy::env_str("MLX_OMARCHY_SWIGLU_NIB_OR");
-  return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+  return false;
 }
 
 inline bool qmm_resnorm_d2560_p2_want(const std::string& device_name) {
