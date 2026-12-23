@@ -75,6 +75,9 @@
 #include "elementwise_u32.h"
 #include "elementwise_f16.h"
 #include "elementwise_f32.h"
+#include "elementwise_hypot_bf16.h"
+#include "elementwise_hypot_f16.h"
+#include "elementwise_hypot_f32.h"
 #include "elementwise_power_bf16.h"
 #include "elementwise_power_f16.h"
 #include "elementwise_power_f32.h"
@@ -738,6 +741,8 @@
 #include "sdpa_vjp_odo_bf16.h"
 #include "sdpa_vjp_ds_f32.h"
 #include "sdpa_vjp_lse_f32.h"
+#include "sdpa_vjp_accum_f32.h"
+#include "sdpa_vjp_window_mask_f32.h"
 #include "sdpa_vjp_reduce_f32.h"
 #include "sdpa_vjp_reduce_f16.h"
 #include "sdpa_vjp_reduce_bf16.h"
@@ -2696,6 +2701,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {elementwise_power_f16, elementwise_power_f16_size};
     case ComputeKernel::ElementwisePowerBF16:
       return {elementwise_power_bf16, elementwise_power_bf16_size};
+    case ComputeKernel::ElementwiseHypotF32:
+      return {elementwise_hypot_f32, elementwise_hypot_f32_size};
+    case ComputeKernel::ElementwiseHypotF16:
+      return {elementwise_hypot_f16, elementwise_hypot_f16_size};
+    case ComputeKernel::ElementwiseHypotBF16:
+      return {elementwise_hypot_bf16, elementwise_hypot_bf16_size};
     case ComputeKernel::ElementwiseLiteF32:
       return {elementwise_lite_f32, elementwise_lite_f32_size};
     case ComputeKernel::ElementwiseLiteF16:
@@ -4572,6 +4583,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_vjp_ds_f32, sdpa_vjp_ds_f32_size};
     case ComputeKernel::SdpaVjpLseF32:
       return {sdpa_vjp_lse_f32, sdpa_vjp_lse_f32_size};
+    case ComputeKernel::SdpaVjpAccumF32:
+      return {sdpa_vjp_accum_f32, sdpa_vjp_accum_f32_size};
+    case ComputeKernel::SdpaVjpWindowMaskF32:
+      return {sdpa_vjp_window_mask_f32, sdpa_vjp_window_mask_f32_size};
     case ComputeKernel::SdpaVjpReduceF32:
       return {sdpa_vjp_reduce_f32, sdpa_vjp_reduce_f32_size};
     case ComputeKernel::SdpaVjpReduceF16:

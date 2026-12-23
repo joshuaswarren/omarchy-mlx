@@ -3358,6 +3358,15 @@ enum class ComputeKernel : uint16_t {
   // Fused post-norm + residual add + pre-norm
   // (rms_norm_sandwich.comp; fast::RMSNormSandwich).
   RmsNormSandwichBF16,
+  // Tiled SDPA backward and its sliding window (upstream #5214): the tile
+  // accumulate and the training forward's window mask. Appended before Count
+  // so kernel ids stay stable.
+  SdpaVjpAccumF32,
+  SdpaVjpWindowMaskF32,
+  // Hypot (elementwise.comp -DHYPOT_ONLY).
+  ElementwiseHypotF32,
+  ElementwiseHypotF16,
+  ElementwiseHypotBF16,
   // D == 5120 build of the ResNormVec4 R2S32W2 fast tile: the epilogue keeps
   // fast_norm.comp's additions, which is the standalone norm at this width
   // (qmm_vec.comp -DQMM_RESNORM_D5120), bit-identical. Appended before Count so
