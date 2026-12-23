@@ -3365,6 +3365,9 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead,
   QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead,
   QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead,
+  // The same for the N1 (RASTER_GM=1) tiles.
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1Ahead,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1Ahead,
   Count,
 };
 

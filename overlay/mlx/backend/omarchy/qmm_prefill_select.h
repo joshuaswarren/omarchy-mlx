@@ -450,29 +450,43 @@ inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
 
 // Load-ahead twin of a K64 FullM/ShiftM tile, where one exists: reads the
 // activation with plain indexing one 8x8 block before use. Bit-identical.
-// Default on G14C, the only part it is measured on;
+// On by default only where it is measured: the GM=4 tiles on G14C.
 // MLX_OMARCHY_QMM_LOAD_AHEAD=1/0 overrides. Pure.
 inline omarchy::ComputeKernel qmm_load_ahead_kernel(
     const std::string& device_name,
     omarchy::ComputeKernel kernel) {
   using K = omarchy::ComputeKernel;
-  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_LOAD_AHEAD");
-  if (env != nullptr ? env[0] != '1'
-                     : device_name.find("G14C") == std::string::npos) {
-    return kernel;
-  }
+  K ahead;
+  bool n1 = false;
   switch (kernel) {
     case K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM:
-      return K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead;
+      ahead = K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead;
+      break;
     case K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM:
-      return K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead;
+      ahead = K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead;
+      break;
     case K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM:
-      return K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead;
+      ahead = K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead;
+      break;
     case K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM:
-      return K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead;
+      ahead = K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead;
+      break;
+    case K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1:
+      ahead = K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1Ahead;
+      n1 = true;
+      break;
+    case K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1:
+      ahead = K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1Ahead;
+      n1 = true;
+      break;
     default:
       return kernel;
   }
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_LOAD_AHEAD")) {
+    return env[0] == '1' ? ahead : kernel;
+  }
+  const bool g14c = device_name.find("G14C") != std::string::npos;
+  return g14c && !n1 ? ahead : kernel;
 }
 
 // Staged-x (Xbf16) twin of the 64/128-row picks above: the staged
