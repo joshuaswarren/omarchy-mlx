@@ -21515,7 +21515,22 @@ bool dispatch_quantized_gemv_group(
           binding(*members[0].epilogue),
           binding(res_norm->weight),
           binding(res_norm->out)};
-      if ((resnorm_kernel == ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2 ||
+      if (resnorm_kernel == ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2 &&
+          params.shape[0] == 2560u && params.matrix_k % 512u == 0u &&
+          !res_norm_fn_tree && params.lhs_size != 1u &&
+          (params.rhs_offset & 7u) == 0u &&
+          (members[0].node.offset() & 3u) == 0u &&
+          (members[0].addend->offset() & 3u) == 0u &&
+          (members[0].epilogue->offset() & 15u) == 0u &&
+          (res_norm->out.offset() & 15u) == 0u &&
+          omarchy::qmm_resnorm_d2560_fast_default_part(
+              encoder.device().capabilities().device_name)) {
+        resnorm_kernel = ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2560;
+        if (res_norm->dead_qmm_out) {
+          params.flags |= 0x1000000u;
+        }
+      } else if (
+          (resnorm_kernel == ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2 ||
            resnorm_kernel == ComputeKernel::QmmVecQ4ResNormVec4BF16R2S16W2) &&
           params.matrix_k % 512u == 0u &&
           (params.shape[0] == 2048u || params.shape[0] == 4096u) &&

@@ -24,6 +24,7 @@
 #include <tuple>
 #include <unordered_set>
 #include <typeinfo>
+#include <random>
 #include <vector>
 
 #include "mlx/backend/gpu/device_info.h"
@@ -3803,6 +3804,109 @@ TEST_CASE("eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exac
   omarchy::env_note_eval();
 }
 
+
+TEST_CASE("eager q4 decode gemv residual+norm fold d2560 fast build is bit-exact with order-sensitive inputs") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // QmmVecQ4ResNormVec4BF16R2S32W2FastD2560 fetches the ten elements of a lane
+  // in two uvec4 instead of ten scalars. The order of additions must stay: the
+  // norm is one sum over the row. With ordinary values a changed order almost
+  // never reaches the bf16 output (0.1 percent of rows), so most rounds here
+  // put the energy into one group of ten: one value near 1 and nine near
+  // 2^-12, whose squares count only when they are added before the large one.
+  // The other elements are near 2^-30 and show a changed norm.
+  // The planner folds width 2560 on listed Apple parts only, so on lavapipe
+  // both arms run the composed path and this case proves nothing there; the
+  // message says so. On G13G the new kernel is required.
+  const bool g13g =
+      omarchy::get_command_encoder(stream)
+          .device()
+          .capabilities()
+          .device_name.find("G13G") != std::string::npos;
+  const auto generic_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2);
+  const auto fast_id = static_cast<int64_t>(
+      omarchy::ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2560);
+  int fused_rounds = 0;
+  const int k = 2048;
+  const int n = 2560;
+  auto down = make_linear(n, k, bfloat16, stream);
+  std::mt19937 rng(2560);
+  std::normal_distribution<float> normal(0.0f, 1.0f);
+  std::uniform_real_distribution<float> uniform(0.0f, 1.0f);
+  setenv("MLX_OMARCHY_QMM_RESIDUAL_NORM", "1", 1);
+  setenv("MLX_OMARCHY_RESNORM_VEC4", "1", 1);
+  setenv("MLX_OMARCHY_RESNORM_R2S32", "1", 1);
+  for (int round = 0; round < 40; ++round) {
+    const bool ordered = round >= 4;
+    std::vector<float> hv(k), rv(n), wv(n);
+    for (auto& v : hv) {
+      v = ordered ? 0.0f : normal(rng);
+    }
+    for (int i = 0; i < n; ++i) {
+      rv[i] = ordered
+          ? std::ldexp(1.0f + uniform(rng), -30) *
+              (uniform(rng) < 0.5f ? 1.0f : -1.0f)
+          : 8.0f * normal(rng);
+      wv[i] = 2.0f * uniform(rng) + 0.1f;
+    }
+    if (ordered) {
+      const int group = static_cast<int>(uniform(rng) * 255.0f);
+      const int large = round % 3 == 0 ? 0 : round % 3 == 1 ? 9 : round % 10;
+      for (int i = 0; i < 10; ++i) {
+        rv[10 * group + i] = i == large
+            ? 1.0f + 0.4f * uniform(rng)
+            : std::ldexp(0.75f + 0.24f * uniform(rng), -12);
+      }
+    }
+    array h = astype(array(hv.data(), Shape{1, 1, k}, float32), bfloat16, stream);
+    array resid =
+        astype(array(rv.data(), Shape{1, 1, n}, float32), bfloat16, stream);
+    array nw = astype(array(wv.data(), Shape{n}, float32), bfloat16, stream);
+    eval({h, resid, nw});
+    sync_stream(stream);
+    auto forward = [&] {
+      array sum = add(resid, project(h, down, stream), stream);
+      return std::vector<array>{sum, fast::rms_norm(sum, nw, 1e-6f, stream)};
+    };
+    auto arm = [&](const char* fast) {
+      setenv("MLX_OMARCHY_RESNORM_D2560_FAST", fast, 1);
+      omarchy::env_note_eval();
+      // A cached fold plan would re-run the other arm's kernel.
+      omarchy::clear_fold_plan_cache();
+      auto out = forward();
+      eval({out[0], out[1]});
+      sync_stream(stream);
+      return std::make_pair(
+          out, omarchy::trace::counters().last_dispatched_kernel.load());
+    };
+    auto [generic, generic_kernel] = arm("0");
+    auto [fast_out, fast_kernel] = arm("1");
+    INFO("round ", round);
+    for (size_t i = 0; i < generic.size(); ++i) {
+      INFO("output ", i);
+      expect_bit_exact(generic[i], fast_out[i], stream);
+    }
+    if (g13g) {
+      CHECK_EQ(generic_kernel, generic_id);
+    }
+    if (generic_kernel == generic_id) {
+      CHECK_EQ(fast_kernel, fast_id);
+      ++fused_rounds;
+    }
+  }
+  MESSAGE("rounds that ran the fused width-2560 kernels: ", fused_rounds,
+          " of 40");
+  unsetenv("MLX_OMARCHY_RESNORM_D2560_FAST");
+  unsetenv("MLX_OMARCHY_RESNORM_R2S32");
+  unsetenv("MLX_OMARCHY_RESNORM_VEC4");
+  unsetenv("MLX_OMARCHY_QMM_RESIDUAL_NORM");
+  omarchy::env_note_eval();
+}
 
 TEST_CASE("eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is bit-exact") {
   if (!compute_available()) {

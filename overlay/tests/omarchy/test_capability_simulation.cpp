@@ -3134,6 +3134,11 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   };
   env_bool("MLX_OMARCHY_RESNORM_D4096_MIDSB",
       [&] { return qmm_resnorm_d4096_midsb_default_part(g15g); }, false);
+  env_bool("MLX_OMARCHY_RESNORM_D2560_FAST",
+      [&] { return qmm_resnorm_d2560_fast_default_part(g15g); }, false);
+  CHECK(qmm_resnorm_d2560_fast_default_part("Apple M1 (G13G B1)"));
+  CHECK(!qmm_resnorm_d2560_fast_default_part("Apple M1 Max (G13C C0)"));
+  CHECK(!qmm_resnorm_d2560_fast_default_part("Apple M2 Max (G14C B1)"));
   env_bool("MLX_OMARCHY_RESNORM_D2560_R2S10",
       [&] { return qmm_resnorm_d2560_r2s10_default_part(g15g); }, false);
   env_bool("MLX_OMARCHY_RESNORM_D2560_R2S19",

@@ -1610,6 +1610,7 @@
 #include "sdpa_decode_native_rope_outgate_bf16_hd256.h"
 #include "gather_dequant_norm_bf16.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d2048.h"
+#include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d2560.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096_midsb.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096p2.h"
@@ -2591,6 +2592,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2Fast:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2048:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2560:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3:
@@ -6915,6 +6917,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d2048,
           qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d2048_size};
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2560:
+      return {
+          qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d2560,
+          qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d2560_size};
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096:
       return {
           qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096,
