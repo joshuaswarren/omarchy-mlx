@@ -1,0 +1,29 @@
+54 tokens, 44.10 ms/token (instrumented), 1200 dispatches, 6.02 submissions, 616 barriers per token
+sum of dispatch times 25.79 ms/token
+GPU busy 25.79, idle inside submissions 11.09, idle between submissions 6.76 ms/token
+  6.729 ms  26.1%   208.1x    32.3 us  QmmVecWordSubgroupBF16Q8G64R2S16W2
+  3.553 ms  13.8%    44.1x    80.7 us  GatherQmmNvfp4L8S8R2BF16
+  2.791 ms  10.8%   165.3x    16.9 us  CopyGeneralF32
+  1.717 ms   6.7%    32.0x    53.7 us  GatherQmmNvfp4L8S8R2ConvResEpiBF16
+  1.606 ms   6.2%    41.4x    38.7 us  SdpaDecodeSplitMsP1R3BF16Hd128
+  1.240 ms   4.8%    96.7x    12.8 us  QmmVecWordSubgroupBF16Q8G64
+  1.030 ms   4.0%    41.4x    24.9 us  InklingMoeRouterFusedVec4Sg32F32
+  0.999 ms   3.9%    82.7x    12.1 us  InklingMessageGatePreDownR2Vec4Sg32BF16
+  0.716 ms   2.8%    82.6x     8.7 us  InklingMessageGatePostR64Vec2Sg32F32
+  0.674 ms   2.6%    82.6x     8.2 us  InklingRmsNormCastVec4Sg32BF16
+  0.670 ms   2.6%    41.4x    16.2 us  InklingRelLogitsMask2DNormBF16
+  0.465 ms   1.8%    34.5x    13.5 us  InklingQkvrNormSg32KvConvBF16
+  0.462 ms   1.8%    41.4x    11.1 us  InklingPostAttnConvNormSplitSg32BF16
+  0.447 ms   1.7%    41.4x    10.8 us  SdpaDecodeSplitMsP2BF16Hd128
+  0.405 ms   1.6%    23.3x    17.3 us  DepthAttentionNormVec4ApplyFoldSg32BF16
+  0.293 ms   1.1%    14.8x    19.9 us  DepthAttentionNormVec4ApplyFoldRecomputeSg32BF16
+  0.288 ms   1.1%    20.7x    14.0 us  DepthAttentionVec4ApplyFoldSg32F32
+  0.288 ms   1.1%    17.2x    16.7 us  DepthAttentionVec4ApplyFoldRecomputeSg32F32
+  0.275 ms   1.1%    24.1x    11.4 us  DepthAttentionVec4Sg32F32
+  0.274 ms   1.1%     3.4x    80.5 us  GatherQmmQ4W2R2S8WsumBF16
+  0.247 ms   1.0%     3.4x    72.5 us  GatherQmmQ4W2R4S8BF16
+  0.133 ms   0.5%    13.8x     9.7 us  InklingDynShortConvBF16
+  0.080 ms   0.3%     6.0x    13.2 us  InklingPostMlpConvResSplitCombineSg32BF16
+  0.057 ms   0.2%     5.2x    11.1 us  FastRmsNormBF16InF32Vec4
+  0.057 ms   0.2%     6.9x     8.3 us  InklingQkvrNormSg32BF16
+  0.054 ms   0.2%     3.4x    15.6 us  DepthAttentionNormVec4Sg32BF16
