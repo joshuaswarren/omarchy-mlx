@@ -4322,7 +4322,8 @@ TEST_CASE("eager q4 decode gemv nibble-or twins are bit-exact") {
     x.eval();
     sync_stream(stream);
     auto run = [&](const char* nib_or) {
-      setenv("MLX_OMARCHY_QMM_NIB_OR", nib_or, 1);
+      setenv("MLX_OMARCHY_LM_NIB_OR", nib_or, 1);
+      setenv("MLX_OMARCHY_SWIGLU_NIB_OR", nib_or, 1);
       omarchy::env_note_eval();
       // A cached fold plan would replay the other arm's kernel.
       omarchy::clear_fold_plan_cache();
@@ -4351,7 +4352,8 @@ TEST_CASE("eager q4 decode gemv nibble-or twins are bit-exact") {
       unsetenv(key);
     }
   }
-  unsetenv("MLX_OMARCHY_QMM_NIB_OR");
+  unsetenv("MLX_OMARCHY_LM_NIB_OR");
+  unsetenv("MLX_OMARCHY_SWIGLU_NIB_OR");
   unsetenv("MLX_OMARCHY_FUSED_GEMV_SWIGLU");
   omarchy::env_note_eval();
 }

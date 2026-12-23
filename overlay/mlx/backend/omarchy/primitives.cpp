@@ -17764,7 +17764,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           vec_kernel =
               omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16W2;
         }
-        if (omarchy::qmm_nib_or_want(caps.device_name)) {
+        if (omarchy::qmm_lm_nib_or_want(caps.device_name)) {
           vec_kernel = omarchy::qmm_nib_or_twin(vec_kernel);
         }
       }
@@ -21639,7 +21639,7 @@ bool dispatch_quantized_gemv_group(
             encoder.device().capabilities().device_name)) {
       sw_k = ComputeKernel::QmmVecQ4SwigluBF16R1S8W2Fast;
     }
-    if (omarchy::qmm_nib_or_want(
+    if (omarchy::qmm_swiglu_nib_or_want(
             encoder.device().capabilities().device_name)) {
       sw_k = omarchy::qmm_nib_or_twin(sw_k);
     }
@@ -32095,7 +32095,7 @@ static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
     gemv_kernel =
         omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S8W2FastP2;
   }
-  if (omarchy::qmm_nib_or_want(caps.device_name)) {
+  if (omarchy::qmm_lm_nib_or_want(caps.device_name)) {
     gemv_kernel = omarchy::qmm_nib_or_twin(gemv_kernel);
   }
   return {gemv_kernel, gemv_groups};

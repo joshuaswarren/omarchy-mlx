@@ -3536,7 +3536,7 @@ class ComputeRuntime {
 // pipeline creation pins the width on native-wave64 drivers.
 uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel);
 // The QMM_NIB_OR twin of a Q4 decode tile, or the kernel itself when it has
-// none. Callers gate on qmm_nib_or_want (device.h).
+// none. Callers gate on qmm_lm_nib_or_want or qmm_swiglu_nib_or_want (device.h).
 ComputeKernel qmm_nib_or_twin(ComputeKernel kernel);
 
 } // namespace mlx::core::omarchy
