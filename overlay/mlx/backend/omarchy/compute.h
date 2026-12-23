@@ -3383,6 +3383,13 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodePrivateTailHd128R3,
   SdpaDecodePrivateTailHd128R4,
   SdpaDecodeSharedMergeHd64,
+  // Split-K pass 1 at head width 256 for 8 query heads per key-value head
+  // with 4, 2 or 1 of them a workgroup (sdpa_decode_split_p1.comp
+  // -DSPLIT_SHARE), bit-identical to SdpaDecodeSplitP1R8BF16Hd256. Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  SdpaDecodeSplitP1R8By4BF16Hd256,
+  SdpaDecodeSplitP1R8By2BF16Hd256,
+  SdpaDecodeSplitP1R8By1BF16Hd256,
   Count,
 };
 
