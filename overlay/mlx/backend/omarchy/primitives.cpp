@@ -19272,7 +19272,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         x_f32.set_data(
             allocate_omarchy(x_f32.nbytes()),
             x_f32.size(),
-            Strides{1},
+            x_f32.strides(),
             xf_flags,
             0);
         encoder.add_temporary(x_f32);
