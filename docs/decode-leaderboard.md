@@ -18,9 +18,9 @@ Qwen3-4B-Instruct-2507-4bit unless the cell says otherwise.
 | 2 | M5 Max | 41.665 | 220.36 | **0.189** | 2B | 512 | receipts/2026-11-23-m5-macos-mlx.md (the receipt's own method-matched wall pair (line 60: macOS 220.36 vs Linux 41.665); was a ~220 backlog reference for macOS) |
 | 3 | M2 Max 14" | 106.40 | 211.76 | **0.502** | 2B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md (rel38, method-exact pair) |
 | 4 | M2 Max 14" | 61.61 | 99.87 | **0.617** | 4B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md (rel38 cells) |
-| 5 | M3 (base, J615) | 23.32 | 37.48 | **0.622** | 4B | 512 | receipts/2026-11-24-m3-j613-j615-parity.md (cross-board pair: the receipt itself flags J615 as "a different board than the macOS baseline", so treat as a board-level signal, not a verdict) |
+| 5 | M3 (base, J615) | 23.32 | 37.48 | **0.622** | 4B | - | receipts/2026-11-24-m3-j613-j615-parity.md (J615 prompt length not recorded; cross-board pair: the receipt itself flags J615 as "a different board than the macOS baseline", so treat as a board-level signal, not a verdict) |
 | 6 | M1 Max 16" | 128.45 | 182.97 | **0.702** | 2B | 2048 | receipts/2026-11-24-gapo-m2max-9b-cells.md (same-site method pair) |
-| 7 | M3 Air (J613) | 27.39 | 37.48 | **0.731** | 4B | 512 | receipts/2026-11-24-m3-j613-j615-parity.md (J613 Linux coopmat-off vs J613 macOS - same board) |
+| 7 | M3 Air (J613) | 27.39 | 37.48 | **0.731** | 4B | 23 | receipts/2026-11-24-m3-j613-j615-parity.md (J613 Linux coopmat-off vs J613 macOS - same board; 23-token prompt on both sides (43.72 tok/s x 0.526 s, 178.08 tok/s x 0.129 s), not the receipt's "512-class") |
 | 8 | M4 Pro (J616s) | 75.71 | 94.29 | **0.803** | 4B | - | receipts/2026-11-21-pr537-j616s-parity.md (source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes) |
 | 9 | M1 Max 16" | 95.54 | 104.53 | **0.914** | 4B | 512 | receipts/2026-11-26-par45-matched-abba/;receipts/2026-11-26-jw16-macos-4b/ (matched-cell ABBA on wheel eface08, PAR-45 method-exact with DEFER_TOKENS=0 (median-of-medians; supersedes the Nov-24 row and the retracted pre-correction 107.16)) |
 | 10 | M1 13" | 44.13 | 48.018 | **0.919** | 2B | 2048 | receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md (same stock-driver run; three bounded dips (21.38/33.71/34.37) recorded with the GPU lock held through cooldowns, no collapse) |
@@ -29,9 +29,10 @@ Qwen3-4B-Instruct-2507-4bit unless the cell says otherwise.
 | 13 | M5 Max | 16.04 | - | — | 4B | - | receipts/2026-11-28-wb4b3-m5-pstate-remaining-diffs.md (before: 16.2-16.3; macOS 4B pair pending, so unranked) |
 <!-- LEADERBOARD:END -->
 
-Row 5 carries a cross-board pair and its ratio is weaker evidence than the
-number alone suggests: the receipt itself flags the board mismatch. The
-same-board M3 Air row (7) is the clean M3 comparison.
+Row 5 compares two different Macs, and its receipt doesn't say how long the
+prompt was, so the ratio is only a rough hint. Row 7 used the same Mac on both
+sides with a 23-token prompt. This page used to list both rows at 512 tokens,
+and that was wrong.
 
 ## Footnotes
 

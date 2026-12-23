@@ -15,7 +15,7 @@ index 51698b2..c2951ed 100644
  bool InklingPostAttnConvNorm::is_equivalent(const Primitive& other) const {
    const auto& p = static_cast<const InklingPostAttnConvNorm&>(other);
    return p.inv_scale_ == inv_scale_ && p.eps_ == eps_ && p.add_res_ == add_res_;
-@@ -4369,6 +4375,66 @@ std::vector<array> inkling_qkvr_norm(
+@@ -4369,6 +4375,72 @@ std::vector<array> inkling_qkvr_norm(
        {q, q_scale, k, v, r, r_scale});
  }
  
@@ -52,17 +52,23 @@ index 51698b2..c2951ed 100644
 +    throw std::invalid_argument("[fast::inkling_qkvr_conv_norm] k_raw and v_raw must have the same shape");
 +  }
 +  // The fused kernel covers decode and MTP verify (B == 1, 1 <= L <= 16)
-+  // with a 4-tap conv; everything else composes the unfused ops.
++  // with a 4-tap conv, and batched decode rows (B > 1, L == 1, one conv
++  // window per row, states stacked [B, K - 1, C]) in its row mode;
++  // everything else composes the unfused ops.
 +  const int C = k_raw.shape(2) * k_raw.shape(3);
++  const bool row_batch = q.shape(0) > 1;
 +  bool fused = !InklingQkvrConvNorm::use_fallback(s) &&
-+      q.shape(0) == 1 && q.shape(1) >= 1 && q.shape(1) <= 16 &&
-+      k_raw.shape(0) == 1 && k_raw.shape(1) == q.shape(1) &&
-+      r.shape(0) == 1 && r.shape(1) == q.shape(1) && q.shape(2) == r.shape(2) &&
++      q.shape(0) >= 1 && q.shape(1) >= 1 && q.shape(0) * q.shape(1) <= 16 &&
++      (!row_batch || (q.shape(1) == 1 && !transpose_qkv)) &&
++      k_raw.shape(0) == q.shape(0) && k_raw.shape(1) == q.shape(1) &&
++      r.shape(0) == q.shape(0) && r.shape(1) == q.shape(1) &&
++      q.shape(2) == r.shape(2) &&
 +      q.shape(3) == k_raw.shape(3) && q.shape(3) % 4 == 0 && q.shape(3) <= 256 &&
 +      r.shape(3) >= 1 && r.shape(3) <= 32 &&
 +      q_scale.shape() == Shape{q.shape(2), q.shape(3)} &&
 +      r_scale.shape() == Shape{r.shape(2), r.shape(3)} &&
-+      k_state.shape() == Shape{1, 3, C} && v_state.shape() == Shape{1, 3, C} &&
++      k_state.shape() == Shape{q.shape(0), 3, C} &&
++      v_state.shape() == Shape{q.shape(0), 3, C} &&
 +      k_weight.shape() == Shape{C, 4, 1} && v_weight.shape() == Shape{C, 4, 1};
 +  for (const auto& a : inputs) {
 +    fused = fused && a.dtype() == bfloat16;

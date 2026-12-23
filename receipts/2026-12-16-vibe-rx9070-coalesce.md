@@ -5,6 +5,22 @@ Host: jw14m2-linux (jwm2-linux, aarch64), AMD Radeon RX 9070 Navi 48
 `VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json`. Disk kept >= 22G
 free; workspace `~/rx9070-coalesce` (never `wt-*`), cleaned after.
 
+## Corrections, 2026-12-22
+
+Checked against the raw logs in `~/rx9070-coalesce/results` on the host. The medians, submission
+counts, token digests and ring sweep below all recompute exactly. These statements do not hold:
+
+- **Baseline.** A (`326ed9a`) waited after every chunk. Main has used a two-slot ping-pong upload
+  since #2658 (2026-12-20). The ring was not measured against it, so -26.6% is not a comparison
+  with current main.
+- **The ring is not on main.** Main reads neither `MLX_OMARCHY_WEIGHT_STAGING_RING` nor
+  `MLX_OMARCHY_WEIGHT_UPLOAD_COALESCE`. The code is in #2499, where head `b42827cf4` reads only the
+  first and needs a value above 2, not above 1.
+- **Run order.** a1 b1 ... a6 b6 is ABAB, not ABBA. The wall times do not overlap: A 18.22 to
+  18.53 s, B 24.86 to 25.24 s.
+- **First table.** The run with 2144 submissions had 50 `batch_over_budget`. The 43 shown is from the
+  later base run, whose total was 2137.
+
 ## What the n6 profile (omarchy-mlx#2498) actually measured
 
 `MLX_OMARCHY_TRACE_DISPATCH=1` census on the production wheel

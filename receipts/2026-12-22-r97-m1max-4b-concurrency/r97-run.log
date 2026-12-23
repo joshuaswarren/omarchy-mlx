@@ -1,0 +1,4 @@
+RESULT n1 N=1 wall=4.2s total_gen=64 aggregate_tok_s=15.26
+RESULT n1 server decode=18.01 tok/s (3497.40 ms / 64 tokens)
+RESULT n8 server slot wall=30.579s total_gen=512 aggregate_tok_s=16.74
+RESULT n8 per-slot decode tok/s: 2.15 2.15 2.28 2.28 2.28 2.28 2.28 2.28
