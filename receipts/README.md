@@ -380,3 +380,5 @@ receipt standard.
 - [2026-12-21-rx9070-sdpa-online-hd256](2026-12-21-rx9070-sdpa-online-hd256.md) — w7w: RX 9070 (RADV GFX1201) SdpaDecodeOnline HD=256 admission, cap 648 (early crossover measured on Qwen3.8-9B outgate)
 - [2026-12-21-w7w-rx9070-env-lever-sweep-2](2026-12-21-w7w-rx9070-env-lever-sweep-2.md) — w7w: RX 9070 env-lever sweep 2 — 44-lever probe census (12 fire), all firers falsified at ctx2048; SDPA_ONEDISP +7.1% is the worst regression (w7w)
 - [2026-12-21-g18g-sdpa-online-long-context](2026-12-21-g18g-sdpa-online-long-context/) — G18G (Apple M6): one-dispatch decode SDPA through 8448 keys, +5.4% to +8.6% decode past 2304 keys on Qwen3-4B and Qwen3-8B
+- [2026-12-23-g13c-recur8-r2](2026-12-23-g13c-recur8-r2/) — M1 Max (G13C): two-row GDN prefill by default, +0.8% to +2.5% prefill, bit-identical
+- [2026-12-23-g14c-recur8-r2](2026-12-23-g14c-recur8-r2/) — M2 Max (G14C): two-row GDN prefill by default, +0.7% to +2.5% prefill, bit-identical
