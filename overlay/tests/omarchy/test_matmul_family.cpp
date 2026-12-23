@@ -8395,10 +8395,12 @@ TEST_CASE("QmmPrefillCoopmat load-ahead tiles are bit-identical to coopMatLoad")
           shipped.second != ahead.second,
           "both arms dispatched the same kernel; the parity claim is untested");
       REQUIRE_EQ(shipped.first.size(), ahead.first.size());
-      // NaN never equals itself, so a tripped lane-layout guard fails here.
+      // Compare bits: float == takes -0 and +0 as equal. The shipped tile
+      // returns no NaN here, so a tripped lane-layout guard differs too.
       size_t differing = 0;
       for (size_t i = 0; i < shipped.first.size(); ++i) {
-        differing += shipped.first[i] == ahead.first[i] ? 0u : 1u;
+        differing +=
+            std::memcmp(&shipped.first[i], &ahead.first[i], sizeof(float)) != 0;
       }
       CHECK(differing == 0u);
     }
