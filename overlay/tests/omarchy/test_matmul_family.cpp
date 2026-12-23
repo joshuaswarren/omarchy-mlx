@@ -5458,9 +5458,11 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
     // build where one exists.
     pins.push_back({256, 2048, "MLX_OMARCHY_QMM_XBF16", "0",
         nullptr, nullptr,
-        omarchy::qmm_g4_pad_ratio_kernel(
-            64u, stage_sg4, stage_step_at_256, false, true, false,
-            false),
+        omarchy::qmm_load_ahead_kernel(
+            caps.device_name,
+            omarchy::qmm_g4_pad_ratio_kernel(
+                64u, stage_sg4, stage_step_at_256, false, true, false,
+                false)),
         "Rows64Widened"});
   }
   if (rows_at_1024 == 128u) {
@@ -5469,8 +5471,10 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
     // staged probe.
     pins.push_back({1024, 2048, "MLX_OMARCHY_QMM_XBF16", "0",
         nullptr, nullptr,
-        omarchy::qmm_g4_pad_ratio_kernel(
-            128u, stage_sg4, 64u, false, true, false, false),
+        omarchy::qmm_load_ahead_kernel(
+            caps.device_name,
+            omarchy::qmm_g4_pad_ratio_kernel(
+                128u, stage_sg4, 64u, false, true, false, false)),
         "Rows128Widened"});
     pins.push_back({1024, 2048, "MLX_OMARCHY_QMM_XBF16", "1",
         nullptr, nullptr,

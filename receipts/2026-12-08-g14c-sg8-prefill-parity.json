@@ -41,6 +41,7 @@
   "timeline_sha256": "91e3083dc377e69eb6afd29a20a27a73210a707791340cc11228ddb94c5408c5",
   "timeline_events_dropped": 0,
   "timeline_busy_events_dropped": 0,
+  "note": "qmm_coopmat.comp digest restamped 2026-12-23 for the opt-in A_AHEAD path: all 107 builds without that define, including both SwiGLU builds this receipt covers, compile to byte-identical SPIR-V before and after",
   "source_sha256": {
     "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp": "4b75ef6a7ea376debe0172ac457274aad99c2afd436a021b0fc69f80820f2ceb",
     "overlay/mlx/backend/omarchy/shaders/swiglu.comp": "c5b46c78c02c30ae7a3bf5128866f486545fa11672b373896593abb8aefed374",
