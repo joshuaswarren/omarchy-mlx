@@ -35,7 +35,7 @@ ROWS_PER_SLOT=2 SLOTS_PER_GROUP=32 QMM_VEC_RESNORM QMM_RESNORM_VEC4 QMM_W2
 QMM_W2_UPFRONT QMM_FAST_ONLY QMM_W2_PIPE QMM_RESNORM_EPI_HOIST
 QMM_RESNORM_PACK32 QMM_RESNORM_D4096`.
 
-## Step 2 — Lever (A): per-dispatch serial tail — FALSIFIED (ceiling + bit-exactness)
+## Step 2 — Lever (A): per-dispatch serial tail — bounded below the gate by estimate, not measured (ceiling + bit-exactness)
 
 Mechanism (`overlay/.../shaders/qmm_vec.comp`): each of the 64 WGs writes its
 column slice of `sum0` (coherent), `barrier(); memoryBarrierBuffer();`, then
@@ -64,12 +64,12 @@ single-WG `subgroupAdd -> s_resnorm_partial[8] -> subgroupAdd` tree, so the
 `norm` factor differs in the last ULP -> **not 0-ULP**. Keeping `total_sq` in
 the one elected WG (bit-exact) and only fanning out the apply pass leaves the
 pass-1 read of all 4096 `sum0` on one WG, i.e. most of the tail remains. No
-0-ULP variant of (A) clears the ceiling. **FALSIFIED.**
+0-ULP variant of (A) clears the ceiling. **Bounded below the +2.0% gate by estimate — the tail was not measured** (the 1-3 us figure assumes a ~115 GB/s single-WG L2 rate and an epilogue starting right after the last workgroup; the kernel spread min 27.68 / p95 89.28 us leaves room for a larger tail). The bit-exactness argument above is the deciding bound, not the time estimate.
 
 ## Step 3 — Lever (B): contiguous DRAM burst locality on the Q4 GEMV — FALSIFIED (not 0-ULP-feasible)
 
 The GEMV's DRAM pattern is already coalesced per the kernel header
-(`qmm_vec.comp:16-28`): each 64-lane subgroup owns one weight row and lanes
+(`qmm_vec.comp:16-28`): each subgroup (32-lane on GFX1201; this kernel family is pinned to requiredSubgroupSize=32 per the #2522 shaderstats) owns one weight row and lanes
 stride consecutive k, so consecutive lanes read consecutive x elements and
 consecutive weight-row words — one shared cache line per step. The `QMM_W2`
 path already rides the adjacent w/w+1 pair in a single 64-bit `uvec2` load
@@ -89,7 +89,7 @@ erasing the memory gain" (`qmm_vec.comp:251-258`). So lever (B) as specified
 0-ULP-feasible**; the 0-ULP-preserving version is the already-shipped strided
 `uvec2` W2 path. Prior prefetch/locality levers in this family were already
 falsified (#2510/#2511 plain-W2 prefetch, #2508 B60 R2S16 x-quad prefetch,
-#2522 Swiglu P2Up). **FALSIFIED.**
+#2522 Swiglu P2Up — listed here as prior-art only; #2522's own deciding ABBA measured +7.54% median at 0-ULP and is itself under CHANGES, so it is inconclusive, not falsified). **FALSIFIED.**
 
 ## Conclusion
 
@@ -105,4 +105,4 @@ levers do not clear the bar:
 No code change shipped. Gates: `fused_parity_gate.py check` clean,
 `proofs/verify_pin.py` 13/13 pins match. Prior falsified levers not repeated:
 #2499 staging ring, #2501/#2503/#2522 occupancy flips, #2510/#2511 pipe-depth,
-#2512 prologue-norm, #2518 greedy-word, #2522 Swiglu P2Up.
+#2512 prologue-norm, #2518 greedy-word; #2522 Swiglu P2Up is inconclusive (see Step 3), not falsified.
