@@ -653,11 +653,11 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         x = torch.tensor([[-6.0, -2.0, -0.25, 0.0], [0.5, 1.0, 4.0, -0.001]])
         cases = [
             ("elu", torch.ops.aten.elu.default, (x,)),
-            ("elu.alpha", torch.ops.aten.elu.default, (x, 2.0)),
-            ("elu.full", torch.ops.aten.elu.default, (x, 1.5, 1.2, 0.8)),
+            ("elu", torch.ops.aten.elu.default, (x, 2.0)),
+            ("elu", torch.ops.aten.elu.default, (x, 1.5, 1.2, 0.8)),
             ("selu", torch.ops.aten.selu.default, (x,)),
             ("celu", torch.ops.aten.celu.default, (x,)),
-            ("celu.alpha", torch.ops.aten.celu.default, (x, 2.5)),
+            ("celu", torch.ops.aten.celu.default, (x, 2.5)),
         ]
         np = __import__("numpy")
         for name, aten_fn, args in cases:
