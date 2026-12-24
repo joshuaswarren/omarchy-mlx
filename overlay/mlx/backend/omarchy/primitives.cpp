@@ -29151,7 +29151,10 @@ bool ScaledDotProductAttention::use_fallback(
   // tolerance-checked against. MLX_OMARCHY_NO_FUSED_VJP=1 keeps the composed
   // graph everywhere.
   static const bool disabled = omarchy::env_flag("MLX_OMARCHY_NO_FUSED_VJP");
-  if (disabled || has_arr_mask || has_sinks) {
+  // With no score rows or columns, the blocked backward may never write
+  // a nonempty gradient. Let the composed graph handle empty operands.
+  if (disabled || has_arr_mask || has_sinks ||
+      q.size() == 0 || k.size() == 0 || v.size() == 0) {
     return true;
   }
   auto dt = q.dtype();
@@ -32333,16 +32336,8 @@ void Exl3GemvMr::eval_gpu(
   // kernel only launches out_f/128 workgroups (32 at 4096), which starves
   // 64+ CU devices; in_split lifts occupancy. Summation grouping differs
   // from the single-pass accumulation chain, so this stays opt-in.
-  int in_split = 1;
-  if (const char* ks = omarchy::env_str("MLX_OMARCHY_EXL3_MR_KSPLIT")) {
-    in_split = std::atoi(ks);
-  }
-  if (in_split < 1) {
-    in_split = 1;
-  }
-  if (in_split > static_cast<int>(in_blocks)) {
-    in_split = static_cast<int>(in_blocks);
-  }
+  const int in_split = static_cast<int>(omarchy::exl3_ksplit_from_env(
+      omarchy::env_str("MLX_OMARCHY_EXL3_MR_KSPLIT"), in_blocks));
   const auto& rhw = encoder.device().hardware_capabilities();
   const auto& rcaps = encoder.device().capabilities();
   const bool sg32 = rcaps.subgroup_size == 32u ||
