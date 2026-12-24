@@ -51,7 +51,7 @@ two barriers, would double shared memory to 18 KiB per workgroup.
 
 ## The new tiles
 
-`W_AHEAD` covers both waits without more live values at the multiply peak:
+`-DEARLY_LOADS=1` is the load-ahead tile with both waits covered, without more live values at the multiply peak:
 
 - The last activation block of a chunk has no next block to request. It now requests the next chunk's weight word, scale and
   bias, which take the same four 16-bit registers. The last four multiplies cover them.
@@ -65,8 +65,10 @@ Whole and ragged 128-row GM=4 tiles only. No part uses them by default; `MLX_OMA
 - 115 of 117 builds of `qmm_coopmat.comp` compile to byte-identical SPIR-V before and after. The other two are the new ones.
 - The new builds pass `spirv-val`, with the same seven barriers and the same device capabilities as the load-ahead tiles.
 - `tests/test_qmm_coopmat_lanes.py` runs the real shader source on the CPU, 256 lanes in lockstep with bounds-checked buffers.
-  Shipped, load-ahead and new tiles return the same bits for whole, ragged, single-chunk and batched shapes. Three broken
-  versions are caught: an unclamped weight read, stale weights and a stale activation block.
+  Shipped, load-ahead and new tiles return the same bits for whole, ragged, single-chunk, batched and empty (K = 0) shapes.
+  Three broken versions are caught: an unclamped weight read, stale weights and a stale activation block.
+- The first version of the new tiles read the weights before checking for K = 0, past the end of an empty buffer. Another lane
+  found it by reading; the CPU harness reproduced it, and the K = 0 shapes now cover it.
 
 ## What to look at on a Mac
 

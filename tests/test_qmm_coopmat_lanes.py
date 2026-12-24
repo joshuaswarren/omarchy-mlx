@@ -58,17 +58,21 @@ def edit(old, new):
     return SHADER.replace(old, new)
 
 
-# Whole tiles, and a last tile shifted back over the one before it. K = 64 is a single chunk.
+# Whole tiles, and a last tile shifted back over the one before it. K = 64 is a single chunk; K = 0 has no
+# input at all and a zero output.
 @pytest.mark.parametrize(
     "tile,shapes",
-    [("fm", [(128, 64, 256, 1), (256, 32, 64, 2)]), ("fms", [(129, 64, 256, 1), (300, 32, 128, 2)])],
+    [
+        ("fm", [(128, 64, 256, 1), (256, 32, 64, 2), (128, 32, 0, 1)]),
+        ("fms", [(129, 64, 256, 1), (300, 32, 128, 2), (129, 32, 0, 1)]),
+    ],
 )
 def test_load_ahead_tiles_match_the_shipped_tile(tmp_path, tile, shapes):
-    shipped, ahead, weights_ahead = (build(tmp_path, tile + suffix) for suffix in ("", "_ahead", "_wahead"))
+    shipped, ahead, early = (build(tmp_path, tile + suffix) for suffix in ("", "_ahead", "_early"))
     for shape in shapes:
         want = run(shipped, *shape)
-        assert want.returncode == 0 and any(want.stdout)
-        for arm in (ahead, weights_ahead):
+        assert want.returncode == 0 and any(want.stdout) == (shape[2] > 0)
+        for arm in (ahead, early):
             got = run(arm, *shape)
             assert got.returncode == 0, got.stdout[:200]
             assert got.stdout == want.stdout
@@ -84,7 +88,7 @@ def test_load_ahead_tiles_match_the_shipped_tile(tmp_path, tile, shapes):
     ids=["unclamped", "stale-weights", "stale-activation"],
 )
 def test_the_harness_catches_a_wrong_request(tmp_path, old, new, code):
-    good, bad = build(tmp_path, "fm"), build(tmp_path, "fm_wahead", edit(old, new))
+    good, bad = build(tmp_path, "fm"), build(tmp_path, "fm_early", edit(old, new))
     got = run(bad, 128, 64, 256, 1)
     assert got.returncode == code, got.stdout[:200]
     assert got.stdout != run(good, 128, 64, 256, 1).stdout
