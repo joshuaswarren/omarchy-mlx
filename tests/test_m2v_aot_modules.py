@@ -107,10 +107,15 @@ SEMANTICS_UNIFORM_MEMORY, SEMANTICS_WORKGROUP_MEMORY = 0x40, 0x100
 SEMANTICS_STORAGE = 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800
 PUSH_REGIONS = {"PushConstantRegionOffset", "PushConstantRegionGroupOffset",
                 "PushConstantNumWorkgroups"}
-# Bits of one element for each Metal scalar a shipped kernel binds.
+# One element of each Metal scalar a kernel can bind, first match wins, so
+# bfloat16_t stands before float. A struct buffer has no row, and a vector
+# buffer does not match its scalar's row: each layout needs a rule of its own
+# before a module with one ships.
 METAL_ELEMENTS = (
     ("bfloat16_t", ("int", 16)),
+    ("half", ("float", 16)),
     ("int64_t", ("int", 64)),
+    ("int8_t", ("int", 8)),
     ("uint32_t", ("int", 32)),
     ("int32_t", ("int", 32)),
     ("float", ("float", 32)),
@@ -319,7 +324,9 @@ def module_problems(entry, record, data):
         want = next((e for name, e in METAL_ELEMENTS if name in metal), None)
         # clspv binds a buffer the kernel reads through more than one type as
         # bytes; then the kernel's own offsets carry the packing.
-        if want is None or (kind, bits) not in (want, ("int", 8)):
+        if want is None:
+            problems.append(f"{where}: {metal} has no row in METAL_ELEMENTS")
+        elif (kind, bits) not in (want, ("int", 8)):
             problems.append(f"{where}: {metal} is bound as {kind}{bits}")
         elif stride is not None and stride * 8 != bits:
             problems.append(f"{where}: {kind}{bits} elements at stride {stride}")
@@ -381,12 +388,22 @@ def needed_features(module):
     return features
 
 
+def without_comments(source):
+    """C++ text with its comments removed, so a commented-out line counts for
+    nothing."""
+    source = re.sub(r"/\*.*?\*/", " ", source, flags=re.S)
+    return re.sub(r"//[^\n]*", "", source)
+
+
 def features_not_enabled(modules, device_source):
-    """{feature: [bases]} for needed features device.cpp never assigns."""
+    """{feature: [bases]} for needed features device.cpp never assigns. This
+    reads the text: it sees an assignment outside comments, not whether the
+    build reaches it."""
+    code = without_comments(device_source)
     missing = {}
     for base, module in sorted(modules.items()):
         for feature in needed_features(module):
-            if not re.search(rf"\benabled\w*\.(?:features\.)?{feature}\s*=", device_source):
+            if not re.search(rf"\benabled\w*\.(?:features\.)?{feature}\s*=", code):
                 missing.setdefault(feature, []).append(base)
     return missing
 
@@ -539,6 +556,24 @@ class EachCheckFailsOnItsOwnDrift(unittest.TestCase):
         record["workgroup_size_spec_constant_ids"] = [3, 4, 5]
         self.assertProblem(self.problems(base, record=record), "spec constants 0,1,2")
 
+    def test_a_metal_type_with_no_rule(self):
+        # A type the table does not know fails by name, and a type it knows
+        # is held to its own width: half is IEEE, 16 bits, never 32.
+        base = self.with_group_op
+        record = self.changed_record(base)
+        record["kernel"]["args"][0]["metal_type"] = "const device MyStruct*"
+        self.assertProblem(self.problems(base, record=record), "MyStruct* has no row in METAL_ELEMENTS")
+        float_arg = next((b, i) for b, (_, r, d) in sorted(self.shipped.items())
+                         for i, a in enumerate(r["kernel"]["args"])
+                         if Module(d).buffer(Module(d).bound()[(0, i)])[1:3] == ("float", 32))
+        record = self.changed_record(float_arg[0])
+        record["kernel"]["args"][float_arg[1]]["metal_type"] = "const device half*"
+        self.assertProblem(self.problems(float_arg[0], record=record), "half* is bound as float32")
+        for metal, want in (("device half*", ("float", 16)), ("const device uint8_t*", ("int", 8)),
+                            ("device int8_t*", ("int", 8)), ("device bfloat16_t*", ("int", 16)),
+                            ("const constant uint32_t*", ("int", 32)), ("device float*", ("float", 32))):
+            self.assertEqual(next(e for name, e in METAL_ELEMENTS if name in metal), want, metal)
+
     def test_a_cut_or_foreign_module(self):
         data = self.shipped[self.with_barrier][2]
         self.assertProblem(self.problems(self.with_barrier, data=data[:-4]), "does not parse")
@@ -567,6 +602,10 @@ class EachCheckFailsOnItsOwnDrift(unittest.TestCase):
         device = (BACKEND / "device.cpp").read_text()
         enabled = device + "\n  enabled12.storageBuffer8BitAccess = VK_TRUE;\n"
         self.assertNotIn("storageBuffer8BitAccess", features_not_enabled(modules, enabled))
+        # A commented-out assignment enables nothing.
+        for comment in ("\n  // enabled12.storageBuffer8BitAccess = VK_TRUE;\n",
+                        "\n  /* enabled12.storageBuffer8BitAccess =\n     VK_TRUE; */\n"):
+            self.assertIn("storageBuffer8BitAccess", features_not_enabled(modules, device + comment))
         # A feature device.cpp does assign is never reported, and one it
         # stops assigning is.
         self.assertNotIn("shaderInt16", features_not_enabled(modules, device))
