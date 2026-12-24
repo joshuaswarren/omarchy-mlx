@@ -56,6 +56,9 @@ PREVIOUS_BLOCKS_SHA256 = (
     "9df653d6d9728549ea94a4f93a7b89f541d3d412694811878eb757bd277c356b",
     # request-path batch keys, but the config wait has no per-request deadline
     "32592fb23774739715b4aa9792b50696af546d8f3b876ef6b9f1ed6633ad251e",
+    # empty mlx weights load silently as the base model; PEFT pattern options
+    # that are not objects or valid regexes crash with non-ValueError types
+    "8b5ccb9b5b476c1e743d3c3d45db3e6bdd3aed93f7dbda90a386efb81e5ba59a",
 )
 
 HELPER_BLOCK = '''import math as _math_adapter_switch
@@ -265,7 +268,15 @@ def _peft_pattern_value(pattern: Optional[Dict[str, Any]], path: str, default):
     # Same rule as peft.utils.other.get_pattern_key: first key that matches the
     # whole path or a dotted suffix of it, as a regular expression.
     for key, value in (pattern or {}).items():
-        if _re_adapter_switch.match(rf"(.*\\.)?({key})$", path):
+        try:
+            matched = (
+                _re_adapter_switch.match(rf"(.*\\.)?({key})$", path) is not None
+            )
+        except _re_adapter_switch.error:
+            raise ValueError(
+                f"PEFT pattern option key {key!r} is not a valid regex"
+            ) from None
+        if matched:
             return value
     return default
 
@@ -289,6 +300,11 @@ def _peft_lora_modules(
         raise ValueError(
             f"PEFT adapter at {adapter_dir} uses unsupported options: {', '.join(unsupported)}"
         )
+    for opt in ("rank_pattern", "alpha_pattern"):
+        if config.get(opt) is not None and not isinstance(config[opt], dict):
+            raise ValueError(
+                f"PEFT adapter at {adapter_dir} has a non-object {opt} option"
+            )
 
     tensors: Dict[str, Dict[str, Any]] = {}
     for key, value in weights.items():
@@ -609,7 +625,9 @@ class _OmarchyAdapterRegistry:
 
                 adapter_modules[full_path] = lora_mod
 
-            if weights and matched_keys == 0:
+            if not weights:
+                raise ValueError(f"Adapter weights file is empty: {weights_file}")
+            if matched_keys == 0:
                 raise ValueError(
                     f"Adapter weights at {weights_file} matched no target layers on the loaded model"
                 )

@@ -113,6 +113,60 @@ def test_card_tallies_count_md_promotable_only_outside_valid(tmp_path):
     assert cells[12] == "2"   # the refused card and the truncated gsm reply
 
 
+def test_partial_turn_entries_print_reasons_never_crash(tmp_path):
+    # A turn missing page_cache or with a non-numeric load_s cannot classify
+    # cold/warm; the contract still says "not measured", not a KeyError.
+    d = receipt(turns=[{"load_s": 5.0},
+                     {"load_s": 1.0, "page_cache": None},
+                     {"load_s": "9", "page_cache": "cold"},
+                     "not-a-turn",
+                     {"load_s": 4.0, "page_cache": "warm: second boot"}])
+    cells = agg.row(write(tmp_path, d))
+    assert cells[1] == "not measured"      # no numeric cold load
+    assert cells[2] == "4.00"              # the one usable warm restart
+
+
+def test_non_dict_sections_and_entries_degrade_to_reasons(tmp_path):
+    d = receipt(perf="broken", cards={"0": "not-a-card", "1": {"expect": "card"}},
+                gsm={"q1": "not-a-result", "q2": {"truncated": True}}, ife=[1, 2])
+    cells = agg.row(write(tmp_path, d))
+    assert cells[3:8] == ["not measured"] * 5
+    assert cells[8] == "0/1 (+0 md)" and cells[9] == "0/0"
+    assert cells[10] == "0/2" and cells[11] == "not run"
+    assert cells[12] == "1"
+
+
+def test_nonstring_load_error_and_missing_label_still_render(tmp_path):
+    cells = agg.row(write(tmp_path, receipt(label=None, turns=[{"load_error": {"e": "boom"}}])))
+    assert cells[0] == "unlabeled"
+    assert cells[1].startswith("load failed: ")
+    d = receipt(turns=42, cards=None, label=None)
+    cells = agg.row(write(tmp_path, d))
+    assert cells[0] == "unlabeled" and cells[1] == "not measured" and cells[8] == "not run"
+
+
+def test_details_skips_malformed_entries_and_names_missing_label(tmp_path):
+    script = REPO / "scripts" / "bench" / "details.py"
+    d = {"cards": {"x1": {"expect": "card", "category": "chart", "full_schema": 1,
+                          "outcome": "valid-card", "tokens": 5, "truncated": False},
+                   "2": "not-a-card"},
+         "gsm": {"q1": "not-a-result", "q2": {"pass": True, "truncated": True}}}
+    out = subprocess.run([sys.executable, str(script), write(tmp_path, d)],
+                         capture_output=True, text=True, check=True).stdout
+    assert out.startswith("## ?")
+    assert "card 2: not a card entry" in out
+    assert "gsm: pass 1/2 fails=['q1'] cap_hits=['q2']" in out
+
+
+def test_scan_degenerate_tolerates_missing_label_and_partial_entries(tmp_path):
+    script = REPO / "scripts" / "bench" / "scan_degenerate.py"
+    d = {"cards": {"0": {"text": None}, "1": {"text": "ok !!!!!!!!!!!!!!!! x"}, "2": "bad"},
+         "gsm": [1]}
+    out = subprocess.run([sys.executable, str(script), write(tmp_path, d)],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    assert out == "?: degenerate 1/3 cards1@3"
+
+
 def test_details_sorts_cards_numerically_and_truncates_the_extra(tmp_path):
     script = REPO / "scripts" / "bench" / "details.py"
     d = receipt(cards={
