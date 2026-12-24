@@ -17,6 +17,8 @@ TILE = 2048
 ALL = 0xFFFFFFFF
 # (shift, bins, mask of the digits already found), as in find_digit().
 PHASES = [(21, 2048, 0), (10, 2048, 0xFFE00000), (0, 1024, 0xFFFFFC00)]
+# Fills the pick sort up to a power of two. The same bits as a NaN key.
+PAD = ALL
 
 
 def key_of(v):
@@ -26,6 +28,33 @@ def key_of(v):
     if v == 0.0:
         bits = 0
     return ~bits & ALL if bits & 0x80000000 else bits | 0x80000000
+
+
+def sort_steps(width):
+    """(size, [(lo, hi), ...]) for each step between two barriers of the pick sort."""
+    size = 2
+    while size <= width:
+        stride = size >> 1
+        while stride:
+            pairs = []
+            for tid in range(width // 2):
+                lo = ((tid & ~(stride - 1)) << 1) | (tid & (stride - 1))
+                pairs.append((lo, lo | stride))
+            yield size, pairs
+            stride >>= 1
+        size <<= 1
+
+
+def sort_picks(picks):
+    width = 1
+    while width < len(picks):
+        width <<= 1
+    s = picks + [(PAD, PAD)] * (width - len(picks))
+    for size, pairs in sort_steps(width):
+        for lo, hi in pairs:
+            if (s[lo] > s[hi]) == ((lo & size) == 0):
+                s[lo], s[hi] = s[hi], s[lo]
+    return s[: len(picks)]
 
 
 def head_select(keys, k, rng):
@@ -82,7 +111,7 @@ def head_select(keys, k, rng):
                 out[i] = i
     assert counter == k - rank
 
-    head = [i for _, i in sorted(picks)]
+    head = [i for _, i in sort_picks(picks)]
     out[:k] = head
     unpicked = sorted(set(range(k)) - set(head))
     holes = [i for i in head if i >= k]
@@ -123,7 +152,7 @@ def test_head_matches_stable_argsort_and_rest_is_a_permutation(n):
     for name, row in rows(n, rng):
         keys = [key_of(v) for v in row]
         want = sorted(range(n), key=lambda i: (keys[i], i))
-        for k in (1, 2, 255, 511, 512):
+        for k in (1, 2, 3, 255, 257, 511, 512):
             got = head_select(keys, k, rng)
             assert got[:k] == want[:k], (name, k)
             assert sorted(got) == list(range(n)), (name, k)
@@ -144,6 +173,70 @@ def test_arrival_order_does_not_change_the_output():
     first = head_select(keys, 512, random.Random(0))
     for seed in range(1, 6):
         assert head_select(keys, 512, random.Random(seed)) == first
+
+
+def test_pick_sort_sorts_every_input():
+    # 0-1 principle: compare-exchange steps that sort every input of zeros and
+    # ones sort every input. By induction over size, a block of the size loop
+    # gets an ascending half, then a descending half, so (size / 2 + 1)^2 inputs
+    # cover it. Input a * n + b has a ones at the end of the first half and b at
+    # the start of the second; that bit of wires[i] is its value at position i.
+    for width in [1 << w for w in range(1, 10)]:
+        steps = list(sort_steps(width))
+        for _, pairs in steps:
+            # No position is in two pairs, so threads of a step do not race.
+            assert sorted(i for pair in pairs for i in pair) == list(range(width))
+        for size in sorted({size for size, _ in steps}):
+            half = size // 2
+            n = half + 1
+            every = (1 << n * n) - 1
+            each_a = every // ((1 << n) - 1)
+            block = [every - ((1 << (half - i) * n) - 1) for i in range(half)]
+            block += [((1 << n) - (2 << i)) * each_a for i in range(half)]
+            wires = block * (width // size)
+            for step_size, pairs in steps:
+                if step_size != size:
+                    continue
+                for lo, hi in pairs:
+                    small, large = wires[lo] & wires[hi], wires[lo] | wires[hi]
+                    up = (lo & size) == 0
+                    wires[lo], wires[hi] = (small, large) if up else (large, small)
+            for i in range(width - 1):
+                if i // size == (i + 1) // size:
+                    up = (i & size) == 0
+                    low, high = (i, i + 1) if up else (i + 1, i)
+                    assert wires[low] & ~wires[high] == 0, (width, size, i)
+
+
+def test_nan_picks_sort_before_the_padding():
+    # Equal keys, so only the index keeps a NaN pick ahead of the padding. The
+    # host admits rows up to 2^20, so no index reaches PAD.
+    assert key_of(float("nan")) == PAD
+    last = (1 << 20) - 1
+    for k in (1, 3, 5, 129, 255, 257, 511):
+        picks = [(PAD, last - i) for i in range(k)]
+        assert sort_picks(picks) == picks[::-1]
+    host = (SHADERS.parent / "primitives.cpp").read_text()
+    guard = host[host.index("const bool head_shape_ok") :]
+    assert "row_length <= (1u << 20)" in guard[: guard.index(";")]
+
+
+def test_model_uses_the_shader_pick_sort():
+    text = " ".join((SHADERS / "argpartition_head.comp").read_text().split())
+    for line in (
+        "#define PAD 0xFFFFFFFFu",
+        "while (width < k) { width <<= 1u; }",
+        "S_KEY(i) = i < k ? cand.values[cand_key + i] : PAD;",
+        "S_IDX(i) = i < k ? cand.values[cand_idx + i] : PAD;",
+        "for (uint size = 2u; size <= width; size <<= 1u) {",
+        "for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {",
+        "if (tid < width / 2u) {",
+        "uint lo = ((tid & ~(stride - 1u)) << 1u) | (tid & (stride - 1u));",
+        "uint hi = lo | stride;",
+        "bool after = ka > kb || (ka == kb && ia > ib);",
+        "if (after == ((lo & size) == 0u)) {",
+    ):
+        assert line in text, line
 
 
 def _function(text, name):
