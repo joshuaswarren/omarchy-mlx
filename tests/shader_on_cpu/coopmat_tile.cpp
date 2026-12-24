@@ -23,12 +23,6 @@ using std::min;
 
 enum { gl_ScopeSubgroup, gl_MatrixUseA, gl_MatrixUseB, gl_MatrixUseAccumulator };
 constexpr int gl_CooperativeMatrixLayoutRowMajor = 0;
-#define gl_WorkGroupSize (uvec3{::cpu::kLanes, 1u, 1u})
-
-inline void subgroupMemoryBarrierShared() {}
-inline void subgroupBarrier() {
-  cpu::wait_at(cpu::subgroup_gates[gl_SubgroupID], cpu::kSubgroup);
-}
 
 template <typename T, int Scope, uint Rows, uint Cols, int Use>
 struct coopmat {

@@ -5,11 +5,10 @@
 // by the push constant and dispatch code of primitives.cpp. The .inc files are cut from the sources by
 // tests/test_kslab_sandwich_edge_cases.py. Reads one case per line, prints one result per line.
 
-#include "glsl_on_cpu.h"
+#include "host_on_cpu.h"
 
 #include <iostream>
 #include <sstream>
-#include <stdexcept>
 
 #include "mlx/backend/omarchy/exl3_kslab.h"
 
@@ -38,40 +37,9 @@ namespace reference {
 
 namespace mlx::core {
 
-constexpr size_t float32 = 4;
-
-struct array : cpu::array {
-  array() = default;
-  array(const std::vector<int>& shape, size_t itemsize, std::nullptr_t, const std::vector<int>&) {
-    count = 1;
-    for (int n : shape) {
-      count *= static_cast<size_t>(n);
-    }
-    item = itemsize;
-  }
-  // New memory holds all-ones, a NaN: a sum that starts from it is wrong in every bit.
-  void set_data(size_t bytes) {
-    memory = std::make_shared<cpu::Memory>();
-    memory->words.assign((bytes + 3) / 4, 0xffffffffu);
-    memory->writes.assign(memory->words.size() * 2, 0);
-  }
-};
-
-size_t allocate_omarchy(size_t bytes) {
-  return bytes;
-}
-
 namespace omarchy {
 
-#include "compute_params.inc"
-
 enum class ComputeKernel { Exl3GemvMrF32, Exl3GemvMrKslabF32, RmsNormSandwichBF16 };
-using ComputeBinding = const cpu::array*;
-uint32_t kMaxComputeGroupCountX = 65535; // a test lowers it to get fewer workgroups than rows
-
-[[noreturn]] void unsupported(const std::string& what, const array&) {
-  throw std::invalid_argument(what);
-}
 
 struct Span {
   uint64_t lowest, highest;
@@ -90,25 +58,16 @@ struct Encoder {
     cpu::Shader& shader = kernel == ComputeKernel::Exl3GemvMrF32 ? single_pass::shader
         : kernel == ComputeKernel::Exl3GemvMrKslabF32            ? kslab_pass::shader
                                                                  : sandwich::shader;
-    cpu::Memory& watched = *bindings[1]->memory;
+    cpu::Memory& watched = *bindings[1].view->memory;
     watched.lowest = UINT64_MAX;
     watched.highest = 0;
-    shader.dispatch(bindings, &params, sizeof(params), groups, only_groups);
+    const std::vector<const cpu::array*> views(bindings.begin(), bindings.end());
+    shader.dispatch(views, &params, sizeof(params), groups, only_groups);
     trellis_spans.push_back({watched.lowest, watched.highest});
   }
 };
 
 } // namespace omarchy
-
-omarchy::ComputeBinding binding(const array& a) {
-  return &a;
-}
-uint32_t checked_u32(size_t value, const std::string&, const array&) {
-  return static_cast<uint32_t>(value);
-}
-uint32_t checked_item_offset(const array& a, size_t, const std::string&, const array&) {
-  return static_cast<uint32_t>(a.first);
-}
 
 template <typename Plan>
 void gemv(
@@ -153,42 +112,6 @@ void rms_norm_sandwich(
 } // namespace mlx::core
 
 using namespace mlx::core;
-
-// --- data: a view that starts at element first, with other numbers around it ---
-
-template <typename T, typename Value>
-array make(size_t count, size_t first, Value value) {
-  array a;
-  a.count = count;
-  a.item = sizeof(T);
-  a.first = first;
-  a.memory = std::make_shared<cpu::Memory>();
-  auto& words = a.memory->words;
-  words.resize(((first + count) * sizeof(T) + 3) / 4 + 4);
-  for (size_t i = 0; i < words.size(); ++i) {
-    words[i] = cpu::mix(~uint64_t{i});
-  }
-  a.memory->writes.assign(words.size() * 2, 0);
-  for (size_t i = 0; i < count; ++i) {
-    const T v = value(i);
-    std::memcpy(reinterpret_cast<char*>(words.data()) + (first + i) * sizeof(T), &v, sizeof(T));
-  }
-  return a;
-}
-
-template <typename T>
-T* data(const array& a) {
-  return reinterpret_cast<T*>(a.memory->words.data()) + a.first;
-}
-
-// Elements that a kernel did not write exactly once.
-size_t bad_writes(const array& a) {
-  size_t bad = 0;
-  for (size_t half = a.offset() / 2; half < (a.offset() + a.nbytes()) / 2; ++half) {
-    bad += a.memory->writes[half] != 1;
-  }
-  return bad;
-}
 
 uint64_t hash(const array& a) {
   uint64_t h = 0;

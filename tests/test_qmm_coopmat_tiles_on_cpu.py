@@ -26,8 +26,19 @@ from typing import NamedTuple
 
 import pytest
 
-from tests.test_kslab_sandwich_edge_cases import CPU, OMARCHY, ROOT, as_cxx, between, block, pytestmark  # noqa: F401
-from tests.test_prefill_decode_kernel_contracts import CMAKE, CPP, PRIMITIVES, build_flags, edit, wiring
+from tests.shader_on_cpu.build import CPU, OMARCHY, ROOT, as_cxx, needs_cpu_runner
+from tests.test_prefill_decode_kernel_contracts import (
+    CMAKE,
+    CPP,
+    PRIMITIVES,
+    between,
+    block,
+    build_flags,
+    edit,
+    wiring,
+)
+
+pytestmark = needs_cpu_runner
 
 COMPUTE_H = (OMARCHY / "compute.h").read_text(encoding="utf-8")
 SELECT_H = (OMARCHY / "qmm_prefill_select.h").read_text(encoding="utf-8")
@@ -142,11 +153,6 @@ def shader_cxx(text, defines):
     ).stdout
     lanes = re.search(r"layout\(local_size_x = (\d+)\) in;", plain)[1]
     code = as_cxx(plain)
-    # Global variables of a shader belong to one invocation.
-    code, count = re.subn(
-        r"^uint (g_\w+);$", r"static uint \1_of[::cpu::kLanes];\n#define \1 \1_of[::cpu::current]", code, flags=re.MULTILINE
-    )
-    assert count == 7
     return code, lanes
 
 
