@@ -6,10 +6,12 @@ them. The mistakes checked here still build, and most of them still return the r
 - a kernel value wired to another variant's SPIR-V, or built with another variant's flags;
 - a workgroup size in the subgroup table that is not the size the shader is built with;
 - a K-slab dispatch loop and a shader that disagree about ranges or flags;
-- a sandwich RMSNorm that adds in another order than reduce_row.comp, which it replaces.
+- a sandwich RMSNorm that adds in another order than reduce_row.comp, which it replaces;
+- a prefill matmul, split because its output is too large for one binding, that reads the wrong
+  activation rows after the first piece.
 
 Every check also runs on a broken copy of the source. Needs Python, and a C++ compiler for the last
-two groups. No MLX build, no Vulkan, no GPU.
+three groups. No MLX build, no Vulkan, no GPU.
 """
 
 import importlib.util
@@ -28,6 +30,8 @@ PRIMITIVES = (OMARCHY / "primitives.cpp").read_text(encoding="utf-8")
 KSLAB_SHADER = (OMARCHY / "shaders/exl3_gemv_mr.comp").read_text(encoding="utf-8")
 SANDWICH_SHADER = (OMARCHY / "shaders/rms_norm_sandwich.comp").read_text(encoding="utf-8")
 REDUCE_SHADER = (OMARCHY / "shaders/reduce_row.comp").read_text(encoding="utf-8")
+COOPMAT_SHADER = (OMARCHY / "shaders/qmm_coopmat.comp").read_text(encoding="utf-8")
+COOPMAT_Q236_SHADER = (OMARCHY / "shaders/qmm_coopmat_q236.comp").read_text(encoding="utf-8")
 
 _spec = importlib.util.spec_from_file_location(
     "check_compute_kernel_wiring", ROOT / "scripts/check_compute_kernel_wiring.py"
@@ -529,3 +533,144 @@ def test_sandwich_check_sees_another_tree():
         "add_exact(partial[tid + stride], partial[tid])",
     )
     assert tree(flipped) != tree(REDUCE_SHADER)
+
+
+# --- prefill matmul split by output rows: each piece must read its own activation rows ---
+
+# (bits, bf16 x read in place, batch, weights per batch, M, N, K, maxStorageBufferRange). The small
+# limits split the output. The last case is all logits of 8192 rows at vocabulary 248320.
+SPLIT_CASES = [
+    (bits, staged, batch, per_batch, 600, 32, 128, limit)
+    for bits, staged in ((2, 0), (3, 0), (4, 0), (6, 0), (8, 0), (4, 1), (8, 1))
+    for batch, per_batch in ((1, 0), (3, 0), (3, 1))
+    for limit in (64 * 128, 64 * 200, 64 * 333, 2**31 - 1)
+] + [(4, 0, 1, 0, 8192, 248320, 2560, 2**31 - 1)]
+
+SPLIT_PROBE = """
+#include <cstdio>
+#include <span>
+#include <vector>
+#include "mlx/backend/omarchy/qmm_out_rows.h"
+using uint = uint32_t;
+namespace omarchy {
+using namespace mlx::core::omarchy;
+struct ComputeBinding { int buffer; uint64_t offset, range; const void* owner; };
+struct ComputeParams {
+  uint32_t count, output_size, lhs_offset, output_offset, matrix_m, matrix_n, matrix_k;
+  uint32_t shape[4];
+};
+struct Caps { uint64_t min_storage_buffer_offset_alignment, max_storage_buffer_range; };
+struct Device { Caps caps; const Caps& capabilities() const { return caps; } };
+struct CommandEncoder { Device dev; Device& device() { return dev; } };
+}
+struct array { size_t itemsize() const { return 2; } };
+@SPLIT@
+uint x_slice_f32(const omarchy::ComputeParams& params, uint b) {
+#define X_F32
+@TILE@
+#undef X_F32
+  return x_slice;
+}
+uint x_slice_bf16_words(const omarchy::ComputeParams& params, uint b) {
+#define X_BF16
+@TILE@
+#undef X_BF16
+  return x_slice;
+}
+uint x_slice_q236(const omarchy::ComputeParams& params, uint b) {
+  const uint M = params.matrix_m, K = params.matrix_k;
+  @Q236@
+  return x_slice;
+}
+int main() {
+  const uint64_t cases[][8] = {@CASES@};
+  for (const auto& c : cases) {
+    const int bits_ = int(c[0]);
+    const bool xbf16_staged = c[1] != 0;
+    const uint batch = uint(c[2]), own = uint(c[3]), m = uint(c[4]), n = uint(c[5]), k = uint(c[6]);
+    omarchy::CommandEncoder encoder{{{16, c[7]}}};
+    omarchy::ComputeParams params{m * n, m * n, 0, 0, m, n, k, {batch, own, own, 0}};
+    const uint coopmat_rows = 128;
+    std::vector<omarchy::ComputeBinding> qmm_bindings{{0, 0, uint64_t(batch) * m * n * 2, nullptr}};
+    std::vector<int> writes(size_t(batch) * m, 0);
+    int pieces = 0, wrong = 0, not_once = 0;
+    dispatch_qmm_out_rows(encoder, array{}, qmm_bindings, params, @ROUTE@
+      (void)m_groups;
+      ++pieces;
+      for (uint b = 0; b < cp.shape[0]; ++b) {
+        const uint64_t x0 = xbf16_staged ? 2ull * x_slice_bf16_words(cp, b)
+            : bits_ == 4 || bits_ == 8 ? x_slice_f32(cp, b) : x_slice_q236(cp, b);
+        const uint64_t out0 = cb.back().offset / 2 + cp.output_offset + uint64_t(b) * cp.matrix_m * n;
+        for (uint r = 0; r < cp.matrix_m; ++r) {
+          const uint64_t row = out0 / n + r;
+          ++writes.at(row);
+          wrong += x0 % k != 0 || x0 / k + r != row;
+        }
+      }
+    });
+    for (int w : writes) not_once += w != 1;
+    std::printf("%d %d %d\\n", pieces, wrong, not_once);
+  }
+}
+"""
+
+
+def split_rows(tmp_path, primitives):
+    """Run the real row split with the shaders' own x offset.
+
+    Per case: (pieces, output rows that read another row's x, output rows not written once).
+    """
+    split = between(
+        primitives, "inline omarchy::ComputeParams qmm_pack_batch_rows(", "template <typename Fire>"
+    ) + block(primitives, "\nvoid dispatch_qmm_out_rows(")
+    # The bf16 route's dispatch callback, up to its first kernel choice.
+    route = between(primitives, "          qmm_bindings,\n          params,\n", "      if (xbf16_staged) {\n")
+    route = route[route.index("[&]") : route.rindex("if (xbf16_staged)")]
+    tile = between(COOPMAT_SHADER, "  uint x_batch_rows = params.matrix_m * params.matrix_k;\n", "#endif\n")
+    q236 = re.search(r"const uint x_slice = [^;]*;", COOPMAT_Q236_SHADER)
+    assert q236, "source moved: x_slice of qmm_coopmat_q236.comp not found"
+    source = SPLIT_PROBE
+    for name, text in {
+        "@SPLIT@": split,
+        "@TILE@": tile,
+        "@Q236@": q236[0],
+        "@ROUTE@": route,
+        "@CASES@": ", ".join("{" + ", ".join(f"{v}ull" for v in case) + "}" for case in SPLIT_CASES),
+    }.items():
+        source = source.replace(name, text)
+    rows = [tuple(map(int, line.split())) for line in run_cxx(tmp_path, source).splitlines()]
+    assert len(rows) == len(SPLIT_CASES)
+    return rows
+
+
+def split_problems(rows):
+    return [
+        f"{case}: {pieces} pieces, {wrong} rows read another row's x, {not_once} rows not written once"
+        for case, (pieces, wrong, not_once) in zip(SPLIT_CASES, rows, strict=True)
+        if wrong or not_once
+    ]
+
+
+@needs_cxx
+def test_split_prefill_matmul_reads_its_own_activation_rows(tmp_path):
+    rows = split_rows(tmp_path, PRIMITIVES)
+    assert split_problems(rows) == []
+    # The cases must cover both: a split, and a dispatch that stays whole.
+    assert {pieces for pieces, _, _ in rows} >= {1, 2, 3}
+
+
+@needs_cxx
+@pytest.mark.parametrize(
+    ("old", "new", "bits", "staged"),
+    [
+        ("cp.lhs_offset *= 2u;", "", {4, 8}, 0),
+        ("if (!xbf16_staged && (bits_ == 4 || bits_ == 8)) {", "if (!xbf16_staged) {", {2, 3, 6}, 0),
+        ("if (!xbf16_staged && (bits_ == 4 || bits_ == 8)) {", "if (bits_ == 4 || bits_ == 8) {", {4, 8}, 1),
+    ],
+    ids=["elements_to_every_tile", "doubled_for_2_3_6_bits", "doubled_for_bf16_x"],
+)
+def test_split_check_sees_the_wrong_offset_unit(tmp_path, old, new, bits, staged):
+    rows = split_rows(tmp_path, edit(PRIMITIVES, old, new))
+    # Every split of the affected tiles goes wrong, and nothing else does.
+    for case, (pieces, wrong, _) in zip(SPLIT_CASES, rows, strict=True):
+        assert (wrong > 0) == (pieces > 1 and case[0] in bits and case[1] == staged), case
