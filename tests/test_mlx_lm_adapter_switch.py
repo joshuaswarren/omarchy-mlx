@@ -1270,6 +1270,27 @@ def test_repointed_link_closes_the_open_batch(tmp_path, monkeypatch, stub, where
     assert (len(load_calls), len(eval_calls)) == (1, 2)
 
 
+def test_deleted_working_directory_is_an_error_for_its_adapter_only(tmp_path, monkeypatch):
+    server_mod, load_calls, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    run = tmp_path / "run"
+    adapter = _write_peft_adapter(run / "adapters")
+    monkeypatch.chdir(run)
+    provider = server_mod.ModelProvider(_cli_args())
+    provider.load("default_model", "adapters", "default_model")
+    assert _joins_open_batch(server_mod, provider, "adapters")
+    for file in adapter.iterdir():
+        file.unlink()
+    adapter.rmdir()
+    run.rmdir()
+    # An exception here would end the worker thread, and every later request would hang.
+    assert not _joins_open_batch(server_mod, provider, "adapters")
+    with pytest.raises(FileNotFoundError, match="adapter path does not exist"):
+        provider.load("default_model", "adapters", "default_model")
+    provider.load("default_model", "", "default_model")
+    assert _joins_open_batch(server_mod, provider, "")
+    assert len(load_calls) == 1
+
+
 @pytest.mark.parametrize("adapter", ["", "adapter"])
 def test_kill_switch_keeps_the_batch_open(tmp_path, monkeypatch, adapter):
     server_mod, load_calls, _ = _load_patched_server_module(

@@ -77,7 +77,13 @@ def _normalize_adapter_key(adapter_path: Optional[str]) -> Optional[str]:
     text = str(adapter_path).strip()
     if not text:
         return None
-    return _os_adapter_switch.path.realpath(_os_adapter_switch.path.expanduser(text))
+    text = _os_adapter_switch.path.expanduser(text)
+    try:
+        return _os_adapter_switch.path.realpath(text)
+    except OSError:
+        # A relative path after the working directory was deleted. The batch check has
+        # no handler for errors, so leave it to load() to report the missing adapter.
+        return text
 
 
 def _adapter_version(adapter_key: str) -> Tuple[Any, ...]:
