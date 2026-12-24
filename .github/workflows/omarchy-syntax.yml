@@ -44,6 +44,8 @@ on:
       - 'tests/test_quant_dispatch_parity.py'
       - 'scripts/ci/shaderstats.py'
       - 'tests/test_shaderstats_parity.py'
+      - 'scripts/check_compute_kernel_wiring.py'
+      - 'tests/test_prefill_decode_kernel_*.py'
       - '.github/workflows/omarchy-syntax.yml'
   pull_request:
     paths: *backend-paths
@@ -339,6 +341,14 @@ jobs:
           ! grep -qE '[0-9]+ failed' .work/cbq-translation.out
           n=$(grep -oE '[0-9]+ passed' .work/cbq-translation.out | tail -n1 | cut -d ' ' -f1)
           test "${n:-0}" -ge 15
+      - name: Check the prefill and decode kernels against the host code
+        # Here and not only in the collectors job: this one has glslc, and it
+        # does not choose tests by what a diff is thought to affect.
+        run: |
+          set -o pipefail
+          python3 scripts/check_compute_kernel_wiring.py
+          python3 -m pytest tests/test_prefill_decode_kernel_contracts.py tests/test_prefill_decode_kernel_spirv.py -v | tee .work/kernel-contracts.out
+          ! grep -qE '[0-9]+ skipped' .work/kernel-contracts.out
       - name: Run vocabulary-tail parity tests (software Vulkan)
         env:
           MLX_OMARCHY_ALLOW_NON_APPLE: "1"

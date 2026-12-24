@@ -12,7 +12,7 @@ contract:
 - each failure class exits 1 and names the offender: undeclared
   reference, row without a shader target, shader target without a row,
   referenced value without a dispatch row, _r<N> target without the
-  matching ROWS_PER_SLOT spec constant;
+  matching ROWS_PER_SLOT spec constant, row with the size of another blob;
 - dead declared entries (profile-id placeholders) pass as INFO;
 - missing inputs fail closed.
 
@@ -155,6 +155,19 @@ class ComputeKernelWiringGate(unittest.TestCase):
             p = run_gate(d)
         self.assertEqual(p.returncode, 1)
         self.assertIn("ROWS_PER_SLOT=3", p.stderr.decode())
+
+    def test_row_with_the_size_of_another_blob_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            make_tree(d, ["ThingF32", "OtherF32"],
+                      [row("ThingF32", "thing_f32"),
+                       row("OtherF32", "other_f32").replace(
+                           "other_f32_size", "thing_f32_size")],
+                      ["omarchy_shader(thing_f32 shaders/thing.comp)",
+                       "omarchy_shader(other_f32 shaders/other.comp)"])
+            p = run_gate(d)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn("size of another blob", p.stderr.decode())
+        self.assertIn("other_f32 with thing_f32_size", p.stderr.decode())
 
     def test_missing_inputs_fail_closed(self):
         with tempfile.TemporaryDirectory() as d:
