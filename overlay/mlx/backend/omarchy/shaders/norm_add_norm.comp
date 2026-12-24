@@ -1,0 +1,174 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Residual step of a layer that norms the output of a sub-layer (Gemma-4), in one dispatch, bf16,
+// one workgroup per row, rows of at most 256 * READS elements:
+//
+//   s = bf16(residual + bf16(x * n(x) * w1))
+//   y = bf16(s * n(s) * w2)                      with -DNEXT_NORM=1
+//
+// Bit-identical to FastRmsNormBF16 (fast_norm.comp), BinaryVecBF16 and FastRmsNormBF16 in a row:
+//   - The 256 virtual threads of fast_norm.comp keep their elements (vt + 256 * j) and its tree:
+//     strides 128, 64 and 32 pair whole subgroups, strides 16 to 1 pair lanes. The partial sums meet
+//     in shared memory once and every subgroup reduces them itself: one barrier a norm, not ten.
+//   - A square of a bf16 value is exact in f32, so a fused multiply-add changes nothing there.
+//   - Elements past the row count as +0.0. The running sum starts at +0.0 and never is -0.0, so
+//     adding their squares keeps its bits.
+// All loads are unconditional, with the index clamped into the row: behind a branch each would wait
+// for the one before it.
+
+#version 460
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef READS
+#define READS 6
+#endif
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX { uint16_t values[]; } x_data;
+layout(set = 0, binding = 1, std430) readonly buffer Residual { uint16_t values[]; } res_data;
+layout(set = 0, binding = 2, std430) writeonly buffer OutSum { uint16_t values[]; } sum_data;
+layout(set = 0, binding = 3, std430) readonly buffer Weight1 { uint16_t values[]; } w1_data;
+#ifdef NEXT_NORM
+layout(set = 0, binding = 4, std430) readonly buffer Weight2 { uint16_t values[]; } w2_data;
+layout(set = 0, binding = 5, std430) writeonly buffer OutNorm { uint16_t values[]; } norm_data;
+#endif
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;    // row length
+  uint output_size;    // rows
+  uint lhs_offset;     // x
+  uint rhs_offset;     // weight 1
+  uint output_offset;  // normed output
+  uint aux_size;
+  uint aux_offset;     // residual
+  uint matrix_m;       // sum output
+  uint matrix_n;       // weight 2
+  uint matrix_k;
+  uint flags;
+  float alpha;         // eps 1
+  float beta;          // eps 2
+} params;
+
+shared float s_part[2][256];
+
+float bf16_load(uint16_t bits) {
+  return uintBitsToFloat(uint(bits) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+// The stride-128 to stride-1 tree of fast_norm.comp over the 256 partial sums. `pass` picks the
+// shared array, so the second norm cannot overwrite partials another thread still reads.
+float tree_sum(float part, uint vt, uint pass) {
+  s_part[pass][vt] = part;
+  barrier();
+  if (gl_NumSubgroups == 8u && gl_SubgroupSize == 32u) {
+    uint l = vt & 31u;
+    precise float a = (s_part[pass][l] + s_part[pass][l + 128u]) + (s_part[pass][l + 64u] + s_part[pass][l + 192u]);
+    precise float b = (s_part[pass][l + 32u] + s_part[pass][l + 160u]) + (s_part[pass][l + 96u] + s_part[pass][l + 224u]);
+    precise float s = a + b;
+    s += subgroupShuffleXor(s, 16u);
+    s += subgroupShuffleXor(s, 8u);
+    s += subgroupShuffleXor(s, 4u);
+    s += subgroupShuffleXor(s, 2u);
+    s += subgroupShuffleXor(s, 1u);
+    return s;
+  }
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (vt < stride) {
+      s_part[pass][vt] += s_part[pass][vt + stride];
+    }
+    barrier();
+  }
+  return s_part[pass][0];
+}
+
+// `precise` spreads backwards to everything its value is made of. It stays inside square_sum and
+// tree_sum: the drivers for Apple GPUs fuse sum / n + eps in fast_norm.comp into one multiply-add
+// with one rounding, and the factor here has the same bits only if it may be fused too.
+float square_sum(float v[READS]) {
+  precise float acc = 0.0;
+  [[unroll]] for (uint j = 0u; j < READS; ++j) {
+    acc += v[j] * v[j];
+  }
+  return acc;
+}
+
+float norm_factor(float sum, float eps) {
+  return inversesqrt(sum / float(params.reduce_size) + eps);
+}
+
+void main() {
+  const bool sg32 = gl_NumSubgroups == 8u && gl_SubgroupSize == 32u;
+  const uint vt = sg32 ? gl_SubgroupID * 32u + gl_SubgroupInvocationID : gl_LocalInvocationID.x;
+  const uint n = params.reduce_size;
+  const uint row = gl_WorkGroupID.x;
+  const uint base = row * n;
+
+  uint16_t x_raw[READS], r_raw[READS];
+  uint16_t w1_raw[READS];
+#ifdef NEXT_NORM
+  uint16_t w2_raw[READS];
+#endif
+  [[unroll]] for (uint j = 0u; j < READS; ++j) {
+    uint i = min(vt + 256u * j, n - 1u);
+    x_raw[j] = x_data.values[params.lhs_offset + base + i];
+    r_raw[j] = res_data.values[params.aux_offset + base + i];
+    w1_raw[j] = w1_data.values[params.rhs_offset + i];
+#ifdef NEXT_NORM
+    w2_raw[j] = w2_data.values[params.matrix_n + i];
+#endif
+  }
+
+  float x[READS];
+  [[unroll]] for (uint j = 0u; j < READS; ++j) {
+    x[j] = vt + 256u * j < n ? bf16_load(x_raw[j]) : 0.0;
+  }
+  float norm1 = norm_factor(tree_sum(square_sum(x), vt, 0u), params.alpha);
+  [[unroll]] for (uint j = 0u; j < READS; ++j) {
+    float scaled = x[j] * norm1;
+    float weighted = scaled * bf16_load(w1_raw[j]);
+    x[j] = bf16_load(bf16_store(weighted));
+  }
+
+  float s[READS];
+  uint16_t s_raw[READS];
+  [[unroll]] for (uint j = 0u; j < READS; ++j) {
+    float sum = x[j] + bf16_load(r_raw[j]);
+    s_raw[j] = bf16_store(sum);
+    s[j] = vt + 256u * j < n ? bf16_load(s_raw[j]) : 0.0;
+  }
+  [[unroll]] for (uint j = 0u; j < READS; ++j) {
+    uint i = vt + 256u * j;
+    if (i < n) {
+      sum_data.values[params.matrix_m + base + i] = s_raw[j];
+    }
+  }
+#ifdef NEXT_NORM
+  float norm2 = norm_factor(tree_sum(square_sum(s), vt, 1u), params.beta);
+  [[unroll]] for (uint j = 0u; j < READS; ++j) {
+    uint i = vt + 256u * j;
+    if (i < n) {
+      float scaled = s[j] * norm2;
+      float weighted = scaled * bf16_load(w2_raw[j]);
+      norm_data.values[params.output_offset + base + i] = bf16_store(weighted);
+    }
+  }
+#endif
+}
