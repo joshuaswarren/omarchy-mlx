@@ -33,8 +33,20 @@ struct CapabilityReport {
   uint32_t subgroup_size{32};
   uint32_t max_compute_work_group_invocations{1024}, max_compute_work_group_size[3]{1024, 1024, 1024};
   uint32_t max_compute_shared_memory_size{32768};
+  uint32_t subgroup_size_32_admitted_max_wg{0};
+  bool subgroup_size_64_admitted{false};
+  std::set<std::string> cooperative_matrix_shapes; // only those that the 16x16 route asks for
 };
 CapabilityReport capabilities;
+bool cooperative_matrix_advertises(const std::set<std::string>& shapes, const std::string& shape) {
+  return shapes.count(shape) != 0;
+}
+std::string qmm_prefill_coopmat_shape_f16x16() {
+  return "f16 16x16x16";
+}
+std::string qmm_prefill_coopmat16_bf16_shape() {
+  return "bf16 16x16x16";
+}
 struct Device {
   const CapabilityReport& capabilities() const { return omarchy::capabilities; }
   const CapabilityReport& hardware_capabilities() const { return omarchy::capabilities; }
@@ -106,6 +118,12 @@ void dispatch_qmm_out_rows(
   fire(std::span<const omarchy::ComputeBinding>(bindings), qmm_pack_batch_rows(params));
 }
 
+template <typename Bindings>
+uint32_t qmm_out_rows_per_piece(
+    omarchy::Encoder&, const array&, const Bindings&, const omarchy::ComputeParams&) {
+  return 0; // whole
+}
+
 // The route without cooperative matrices.
 template <typename... Args>
 void dispatch_qmm_tile(omarchy::Encoder&, const array& out, Args&&...) {
@@ -132,6 +150,9 @@ void prefill(
   } x{static_cast<int>(params.matrix_m), static_cast<int>(params.matrix_k)};
 #include "coopmat_gate.inc"
   if (!coopmat_reachable) {
+    // Parts without the f32 8x8x8 shape.
+    const uint32_t cmat16_min_m = omarchy::qmm_cmat16_min_m_requested(coopmat_caps.device_name);
+#include "prefill_route_16x16.inc"
     omarchy::unsupported("no coopmat tile", out);
   }
 #include "prefill_route.inc"
@@ -169,6 +190,14 @@ void tile_case(std::istream& in) {
     in >> f;
   }
   omarchy::capabilities = {device};
+  // An AMD part, by its RADV name: only the f16 16x16x16 shape. "small" allows workgroups of 128.
+  if (device.find("GFX") != std::string::npos) {
+    omarchy::capabilities.cooperative_matrix_f32_8 = false;
+    omarchy::capabilities.cooperative_matrix_shapes = {omarchy::qmm_prefill_coopmat_shape_f16x16()};
+    if (device.find("small") != std::string::npos) {
+      omarchy::capabilities.max_compute_work_group_invocations = 128;
+    }
+  }
   omarchy::tile.clear();
   omarchy::environment.clear();
   for (std::string setting; in >> setting;) {
@@ -202,6 +231,8 @@ void tile_case(std::istream& in) {
   params.shape[2] = shared_weights ? 0 : n * row_groups;
   prefill(typed_x, {binding(typed_x), binding(w), binding(scales), binding(biases), binding(out)}, out, params, bits, group);
 
+  // The 16x16x16 tiles multiply f16 operands and add in f32.
+  const bool f16_operands = omarchy::tile.starts_with("QmmPrefillCoopmat16BF16");
   size_t wrong = 0;
   std::vector<float> column(k);
   for (size_t b = 0; b < batch; ++b) {
@@ -216,6 +247,9 @@ void tile_case(std::istream& in) {
         }
         const size_t g = row * row_groups + i / group;
         column[i] = widen(data<uint16_t>(scales)[g]) * float(q) + widen(data<uint16_t>(biases)[g]);
+        if (f16_operands) { // The activations made here are exact in f16.
+          column[i] = float16_t(column[i]);
+        }
       }
       for (size_t r = 0; r < m; ++r) {
         float sum = 0;
