@@ -43,12 +43,14 @@ def load_cells(census_dir):
                 "digest": d.get("ordered_records_sha256"),
                 "tps": _rate(d, "decode_tok_rate"),
                 "pf_rate": _rate(d, "pure_prefill"),
-                "dispatches": d["trace_delta"]["vk_compute_dispatches"],
-                "barriers": d["trace_delta"]["barriers_emitted"],
-                "skipped": d["trace_delta"]["barriers_skipped"],
-                "copies": d["trace_delta"]["vk_buffer_copies"],
-                "fills": d["trace_delta"]["vk_buffer_fills"],
-                "submissions": d["trace_delta"]["vk_submissions"],
+                # a partial cell still names the counter keys it carried;
+                # absent counters read 0 like an absent wave or label does
+                "dispatches": d["trace_delta"].get("vk_compute_dispatches", 0),
+                "barriers": d["trace_delta"].get("barriers_emitted", 0),
+                "skipped": d["trace_delta"].get("barriers_skipped", 0),
+                "copies": d["trace_delta"].get("vk_buffer_copies", 0),
+                "fills": d["trace_delta"].get("vk_buffer_fills", 0),
+                "submissions": d["trace_delta"].get("vk_submissions", 0),
             }
         )
     return cells
@@ -120,7 +122,10 @@ def ab_report(pairs_path):
         line = line.strip()
         if not line.startswith("{"):
             continue
-        d = json.loads(line)
+        try:
+            d = json.loads(line)
+        except json.JSONDecodeError:
+            continue  # a torn last line of a live pairs.jsonl: skip like census does
         pairs[(d["depth"], d["prefill"])].append(d)
     print("== A/B paired deltas (cand vs ctl) ==")
     verdict = []
