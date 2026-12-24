@@ -13,6 +13,7 @@ import re
 import pytest
 
 from tests.test_prefill_decode_kernel_contracts import (
+    CMAKE,
     OMARCHY,
     PRIMITIVES,
     between,
@@ -20,11 +21,14 @@ from tests.test_prefill_decode_kernel_contracts import (
     edit,
     needs_cxx,
     run_cxx,
+    wiring,
 )
 
 DEVICE_H = (OMARCHY / "device.h").read_text(encoding="utf-8")
 INTEL_F16_SHADER = (OMARCHY / "shaders/qmm_intel_f16.comp").read_text(encoding="utf-8")
 BF16X16_SHADER = (OMARCHY / "shaders/qmm_coopmat16_bf16.comp").read_text(encoding="utf-8")
+INTEL_BF16_BIG_SHADER = (OMARCHY / "shaders/qmm_intel_bf16_big.comp").read_text(encoding="utf-8")
+COOPMAT_SHADER = (OMARCHY / "shaders/qmm_coopmat.comp").read_text(encoding="utf-8")
 
 ROUTES = ("intel_f16", "bf16x16")
 N, K = 32, 64
@@ -180,7 +184,7 @@ def replay(tmp_path, primitives):
         "    if (rb_enabled && out.dtype() == bfloat16 &&\n        !coopmat_disabled && q4_g64_transpose &&\n"
         '        x.ndim() >= 2 && x.shape(-2) > 1 &&\n        omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16")',
     )
-    # The fp16-operand arm in the same block serves any row count and is not under test.
+    # The fp16-operand arm in the same block serves any row count: see the last test.
     bf16 = bf16.replace(block(bf16, "      if (coopmat16_f16x_reachable &&"), "")
     source = PROBE
     for name, text in {
@@ -249,3 +253,28 @@ def test_shader_tiles_are_the_ones_replayed():
         assert "tile_row += gl_NumWorkGroups.y" in shader
         assert "uint m_tiles = (params.matrix_m + TILE_M - 1u) / TILE_M;" in shader
         assert "if (out_row < params.matrix_m && out_col < params.matrix_n)" in shader
+
+
+def test_routes_that_split_a_batch_anywhere_bound_every_activation_row():
+    """Two routes still take a batch split inside a tile. Their shaders must check each row they load."""
+    bypass = "(params.shape[0] > 1u || rows_per == 0u ||"
+    intel_bf16 = between(PRIMITIVES, "const bool intel_reachable =", ";")
+    fp16_operand = between(PRIMITIVES, "const bool coopmat16_f16x_reachable =", ";")
+    assert bypass in intel_bf16 and bypass in fp16_operand
+    assert PRIMITIVES.count(bypass) == 2, "another route takes a batch split inside a tile: check its shader too"
+
+    # Intel bf16, ragged pieces: the row is clamped to the last one.
+    assert "uint a_row = min(row_base + lid / 8u + i * (LANES / 8u), params.matrix_m - 1u);" in INTEL_BF16_BIG_SHADER
+    # fp16 operands: a row past the last one is staged as zero. That is the X_BF16 path, so every build needs the flag.
+    staged = between(COOPMAT_SHADER, "x_words[j] = row < params.matrix_m", ";")
+    assert re.fullmatch(r"x_words\[j\] = row < params\.matrix_m\s*\? input_x\.values\[.*\]\s*: 0u;", staged, re.S)
+    assert COOPMAT_SHADER.count("x_words[j] =") == 1
+    builds = {
+        name: args.split()
+        for name, args in wiring.parse_shader_targets(CMAKE).items()
+        if name.startswith("qmm_coopmat_c16_")
+    }
+    assert builds
+    for name, (source, *flags) in builds.items():
+        assert source.endswith("shaders/qmm_coopmat.comp"), name
+        assert {"-DX_BF16=1", "-DCMAT16=1"} <= set(flags), name
