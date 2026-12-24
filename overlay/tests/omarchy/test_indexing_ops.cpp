@@ -2222,6 +2222,141 @@ TEST_CASE("wide-row small-k partition selects the exact tail in one dispatch") {
   }
 }
 
+// argpartition(x, kth) with a small kth on long rows: the head select
+// (shaders/argpartition_head.comp) against a stable sort on the host. Not
+// against argsort on the device: with LP_NATIVE_VECTOR_WIDTH=1024 llvmpipe
+// reports 32 lanes and runs 16, and the radix argsort then returns a wrong
+// order (Mesa 22.3.6) or corrupts the heap (Mesa 25.2.8).
+TEST_CASE("argpartition head select matches the stable argsort head bit for bit") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  auto set_head = [](const char* value) {
+    setenv("MLX_OMARCHY_ARGPARTITION_HEAD", value, 1);
+    omarchy::env_note_eval();
+  };
+  auto last_kernel = [] {
+    return omarchy::trace::counters().last_dispatched_kernel.load();
+  };
+  const auto head_kernel =
+      static_cast<int64_t>(omarchy::ComputeKernel::ArgPartitionHeadF32);
+  // Zeros of either sign are equal and every NaN sorts last.
+  auto order_key = [](float value) {
+    const uint32_t bits = float_bits(value);
+    return host_key(bits == 0x80000000u ? 0u : bits);
+  };
+
+  struct Case {
+    std::string what;
+    std::function<float(int, int, float)> value; // (column, n, noise in [0, 1))
+  };
+  const std::vector<Case> cases = {
+      {"random", [](int, int, float u) { return u * 2.0f - 1.0f; }},
+      {"all equal", [](int, int, float) { return 1.5f; }},
+      {"five values", [](int, int, float u) { return std::floor(u * 5.0f); }},
+      {"signed zeros", [](int, int, float u) { return u < 0.5f ? 0.0f : -0.0f; }},
+      // Qwen4 QSA: negated relu sums, blocks past the query at +inf.
+      {"qsa",
+       [inf](int i, int n, float u) {
+         return i >= n - n / 3 ? inf : -std::max(0.0f, u - 0.6f);
+       }},
+      {"fewer visible than k",
+       [inf](int i, int, float u) { return i < 100 ? -u : inf; }},
+      {"nan and inf",
+       [inf, nan](int, int, float u) {
+         return u < 0.2f ? nan : u < 0.4f ? inf : u < 0.6f ? -inf : u;
+       }},
+      {"mostly nan", [nan](int i, int, float) { return i % 997 ? nan : 1.0f; }},
+      {"subnormal",
+       [](int, int, float u) { return (u - 0.5f) * 1e-39f; }},
+  };
+  uint64_t state = 2026;
+  set_head("1");
+  for (auto [rows, n] : std::vector<std::pair<int, int>>{
+           {1, 8193}, {3, 20001}, {1, 65536}, {1, 1 << 20}}) {
+    for (const auto& c : cases) {
+      // The longest row (512 tiles) runs one tie-heavy case.
+      if (n == 1 << 20 && c.what != "qsa") {
+        continue;
+      }
+      // One leading element, so the row starts at a nonzero offset.
+      std::vector<float> data(1 + rows * n);
+      for (int i = 0; i < rows * n; ++i) {
+        data[1 + i] = c.value(i % n, n, lcg(state));
+      }
+      array flat = array(data.begin(), Shape{1 + rows * n}, float32);
+      array x = reshape(
+          slice(flat, {1}, {1 + rows * n}, stream), {rows, n}, stream);
+      x.eval();
+      sync_gpu(stream);
+      std::vector<std::vector<uint32_t>> want(rows);
+      for (int r = 0; r < rows; ++r) {
+        const float* row = data.data() + 1 + r * n;
+        want[r].resize(n);
+        std::iota(want[r].begin(), want[r].end(), 0u);
+        std::stable_sort(
+            want[r].begin(), want[r].end(), [&](uint32_t a, uint32_t b) {
+              return order_key(row[a]) < order_key(row[b]);
+            });
+      }
+      for (int k : n == 8193 ? std::vector<int>{1, 255, 511, 512}
+                             : std::vector<int>{512}) {
+        CAPTURE(c.what);
+        CAPTURE(rows);
+        CAPTURE(n);
+        CAPTURE(k);
+        auto& dispatched = omarchy::trace::counters().vk_compute_dispatches;
+        const uint64_t before = dispatched.load();
+        array got = argpartition(x, k - 1, -1, stream);
+        got.eval();
+        sync_gpu(stream);
+        CHECK_EQ(dispatched.load() - before, 4u);
+        CHECK_EQ(last_kernel(), head_kernel);
+        const uint32_t* have = got.data<uint32_t>();
+        for (int r = 0; r < rows; ++r) {
+          std::vector<uint32_t> all(have + r * n, have + (r + 1) * n);
+          bool head = std::equal(all.begin(), all.begin() + k, want[r].begin());
+          std::sort(all.begin(), all.end());
+          bool permutation = true;
+          bool row_order = true;
+          for (int i = 0; i < n; ++i) {
+            permutation = permutation && all[i] == static_cast<uint32_t>(i);
+            row_order = row_order && (i >= k || have[r * n + i] == all[i]);
+          }
+          // A device that flushes subnormals sees equal zeros.
+          CHECK((head || (c.what == "subnormal" && row_order)));
+          CHECK(permutation);
+        }
+      }
+    }
+  }
+
+  // Off by default, and outside its limits the sort still answers: the bitonic
+  // one here, because llvmpipe cannot run the radix sort (above).
+  setenv("MLX_OMARCHY_RADIX_ARGSORT", "0", 1);
+  auto runs_head = [&](int n, int kth, Dtype dtype) {
+    auto row = smallk_pattern(n, 31);
+    array x = astype(array(row.begin(), Shape{1, n}, float32), dtype, stream);
+    x.eval();
+    argpartition(x, kth, -1, stream).eval();
+    sync_gpu(stream);
+    return last_kernel() == head_kernel;
+  };
+  set_head("1");
+  CHECK(runs_head(8193, 511, float32));
+  CHECK_FALSE(runs_head(8193, 512, float32));
+  CHECK_FALSE(runs_head(8192, 511, float32));
+  CHECK_FALSE(runs_head(8193, 511, int32));
+  unsetenv("MLX_OMARCHY_ARGPARTITION_HEAD");
+  omarchy::env_note_eval();
+  CHECK_FALSE(runs_head(8193, 511, float32));
+  unsetenv("MLX_OMARCHY_RADIX_ARGSORT");
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("wide-row small-k partition covers rows, ties, and 16-bit dtypes") {
   if (!compute_available()) {
     return;

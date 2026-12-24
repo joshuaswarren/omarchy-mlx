@@ -1,0 +1,344 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Head select for wide float32 ArgPartition: argpartition(x, kth) with a small
+// k = kth + 1 on rows longer than 8192. The first k outputs are the first k
+// entries of the stable argsort, bit for bit; the rest of the row is a
+// permutation of the other indices. Four dispatches replace the twelve of
+// argsort_radix_wide.comp, and the row is never scattered to scratch.
+//
+// Grid (tile, row), tiles of 2048 elements, 256 threads.
+//
+//   Phases 0, 1, 2 (digits of 11, 11 and 10 bits, high to low) find
+//   T, the k-th smallest key. Each tile adds its digit counts to the row
+//   histogram; the last tile to finish picks the digit. Invariant after each
+//   phase, with P the digits found so far and top(x) the same digits of x:
+//       rank = k - #{x : top(x) < P},  1 <= rank <= #{x : top(x) == P}.
+//   It holds before phase 0 (rank = k, every key matches) and the digit d with
+//       below(d) < rank <= below(d) + count(d)
+//   keeps it. After phase 2, P = T, so #{x < T} = k - rank and exactly `rank`
+//   of the keys equal to T are in the head: the first ones in row order,
+//   because the sort is stable. Phase 2 also leaves, per tile, the number of
+//   keys equal to T in earlier tiles.
+//
+//   Phase 3 collects the k picks. A key below T takes a slot from an atomic
+//   counter (at most k - rank of them exist); the e-th key equal to T takes
+//   slot k - rank + e when e < rank. The last tile sorts the picks by
+//   (key, index), a total order, so slot order does not reach the output.
+//   A row position i >= k that is not picked keeps out[i] = i. The picked
+//   positions >= k are as many as the unpicked positions < k (both are k minus
+//   the picks below k), so the j-th of one receives the j-th of the other and
+//   the row stays a permutation.
+//
+// key_of() is the text of argsort_radix_wide.comp: -0 and +0 are equal, every
+// NaN sorts last. tests/test_argpartition_head.py pins the two together.
+//
+// Host guards (primitives.cpp dispatch_sort_wide): float32, 1 <= k <= 512,
+// 8192 < row length <= 2^20, State and Cand zero-filled.
+
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+
+#define TILE_ELEMS 2048u
+#define MAX_HEAD 512u
+#define LAST_BINS 1024u
+#define STATE_WORDS 2052u
+#define PAD 0xFFFFFFFFu
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  float values[];
+} input_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  uint values[];
+} output_data;
+// Per row: ticket, T so far, rank, pick counter, then 2048 histogram bins.
+// After phase 2 bin t holds the number of keys equal to T before tile t.
+layout(set = 0, binding = 2, std430) coherent buffer State {
+  uint values[];
+} state;
+// Per row and tile: the phase 2 digit counts.
+layout(set = 0, binding = 3, std430) coherent buffer TileHist {
+  uint values[];
+} tile_hist;
+// Per row: k keys, then k indices.
+layout(set = 0, binding = 4, std430) coherent buffer Cand {
+  uint values[];
+} cand;
+
+layout(push_constant) uniform Params {
+  uint count;        // total elements (rows * N)
+  uint operation;    // phase 0..3
+  uint lhs_size;     // rows
+  uint rhs_size;     // tiles per row
+  uint reduce_size;  // row length N
+  uint output_size;  // rows
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;     // k
+} params;
+
+// Phases 0..2: digit histogram. Phase 3: pick keys, pick indices, then marks.
+shared uint s_work[2048];
+shared uint s_scan[512];
+shared uint s_last;
+shared uint s_digit;
+
+#define S_KEY(i) s_work[(i)]
+#define S_IDX(i) s_work[MAX_HEAD + (i)]
+#define S_MARK(i) s_work[2u * MAX_HEAD + (i)]
+
+uint key_of(float v) {
+  if (isnan(v)) {
+    return 0xFFFFFFFFu;
+  }
+  uint b = floatBitsToUint(v == 0.0 ? 0.0 : v);
+  return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+
+// Exclusive prefix sum of one value per thread. Every thread must call it.
+uint exclusive_scan(uint tid, uint value) {
+  s_scan[tid] = value;
+  barrier();
+  uint from = 0u;
+  for (uint step = 1u; step < 256u; step <<= 1u) {
+    uint sum = s_scan[from + tid];
+    if (tid >= step) {
+      sum += s_scan[from + tid - step];
+    }
+    from ^= 256u;
+    s_scan[from + tid] = sum;
+    barrier();
+  }
+  return s_scan[from + tid] - value;
+}
+
+// True in every thread of the last of `tiles` workgroups to get here, which
+// then sees the buffer writes of all of them.
+bool last_tile(uint tid, uint ticket, uint tiles) {
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u) {
+    s_last = atomicAdd(state.values[ticket], 1u, gl_ScopeDevice,
+                       gl_StorageSemanticsBuffer,
+                       gl_SemanticsAcquireRelease) == tiles - 1u
+        ? 1u
+        : 0u;
+  }
+  barrier();
+  bool last = s_last != 0u;
+  memoryBarrierBuffer();
+  barrier();
+  return last;
+}
+
+void find_digit(uint tid, uint row, uint tile, uint tiles, uint N, uint k) {
+  uint phase = params.operation;
+  uint shift = phase == 0u ? 21u : phase == 1u ? 10u : 0u;
+  uint bins = phase == 2u ? LAST_BINS : 2048u;
+  // The digits already found.
+  uint found = phase == 0u ? 0u : phase == 1u ? 0xFFE00000u : 0xFFFFFC00u;
+  uint row_state = row * STATE_WORDS;
+  uint row_hist = row_state + 4u;
+  uint row_tiles = row * tiles * LAST_BINS;
+  uint prefix = state.values[row_state + 1u];
+
+  for (uint b = tid; b < bins; b += 256u) {
+    s_work[b] = 0u;
+  }
+  barrier();
+  for (uint c = 0u; c < TILE_ELEMS; c += 256u) {
+    uint i = tile * TILE_ELEMS + c + tid;
+    if (i < N) {
+      uint key = key_of(input_data.values[params.lhs_offset + row * N + i]);
+      if (((key ^ prefix) & found) == 0u) {
+        atomicAdd(s_work[(key >> shift) & (bins - 1u)], 1u);
+      }
+    }
+  }
+  barrier();
+  for (uint b = tid; b < bins; b += 256u) {
+    uint n = s_work[b];
+    if (n != 0u) {
+      atomicAdd(state.values[row_hist + b], n);
+    }
+    if (phase == 2u) {
+      tile_hist.values[row_tiles + tile * LAST_BINS + b] = n;
+    }
+  }
+  if (!last_tile(tid, row_state, tiles)) {
+    return;
+  }
+
+  // Each thread owns bins / 256 neighbouring bins; the one whose bins cross
+  // `rank` finds the digit.
+  uint per = bins / 256u;
+  uint own = 0u;
+  for (uint j = 0u; j < per; ++j) {
+    uint n = state.values[row_hist + tid * per + j];
+    s_work[tid * per + j] = n;
+    own += n;
+    state.values[row_hist + tid * per + j] = 0u;
+  }
+  uint rank = phase == 0u ? k : state.values[row_state + 2u];
+  uint below = exclusive_scan(tid, own);
+  memoryBarrierBuffer();
+  barrier();
+  if (below < rank && rank <= below + own) {
+    uint j = 0u;
+    while (j + 1u < per && below + s_work[tid * per + j] < rank) {
+      below += s_work[tid * per + j];
+      ++j;
+    }
+    s_digit = tid * per + j;
+    state.values[row_state + 1u] = prefix | (s_digit << shift);
+    state.values[row_state + 2u] = rank - below;
+  }
+  barrier();
+
+  if (phase == 2u) {
+    uint t = tid * 2u;
+    uint a = t < tiles
+        ? tile_hist.values[row_tiles + t * LAST_BINS + s_digit]
+        : 0u;
+    uint b = t + 1u < tiles
+        ? tile_hist.values[row_tiles + (t + 1u) * LAST_BINS + s_digit]
+        : 0u;
+    uint before = exclusive_scan(tid, a + b);
+    state.values[row_hist + t] = before;
+    state.values[row_hist + t + 1u] = before + a;
+  }
+  if (tid == 0u) {
+    state.values[row_state] = 0u;
+  }
+}
+
+void emit(uint tid, uint row, uint tile, uint tiles, uint N, uint k) {
+  uint row_state = row * STATE_WORDS;
+  uint out_base = params.output_offset + row * N;
+  uint cand_key = row * 2u * k;
+  uint cand_idx = cand_key + k;
+  uint T = state.values[row_state + 1u];
+  uint rank = state.values[row_state + 2u];
+
+  // Eight neighbouring elements per thread, so ties count in row order.
+  uint first = tile * TILE_ELEMS + tid * 8u;
+  uint keys[8];
+  uint equal = 0u;
+  for (uint j = 0u; j < 8u; ++j) {
+    uint i = first + j;
+    keys[j] = i < N
+        ? key_of(input_data.values[params.lhs_offset + row * N + i])
+        : 0u;
+    equal += (i < N && keys[j] == T) ? 1u : 0u;
+  }
+  uint e = state.values[row_state + 4u + tile] + exclusive_scan(tid, equal);
+  for (uint j = 0u; j < 8u; ++j) {
+    uint i = first + j;
+    if (i >= N) {
+      break;
+    }
+    uint slot = k;
+    if (keys[j] < T) {
+      slot = atomicAdd(state.values[row_state + 3u], 1u);
+    } else if (keys[j] == T) {
+      slot = e < rank ? k - rank + e : k;
+      ++e;
+    }
+    if (slot < k) {
+      cand.values[cand_key + slot] = keys[j];
+      cand.values[cand_idx + slot] = i;
+    } else if (i >= k) {
+      output_data.values[out_base + i] = i;
+    }
+  }
+  if (!last_tile(tid, row_state, tiles)) {
+    return;
+  }
+
+  // Sort the picks by (key, index). PAD pairs stay behind every pick.
+  uint width = 1u;
+  while (width < k) {
+    width <<= 1u;
+  }
+  for (uint i = tid; i < MAX_HEAD; i += 256u) {
+    S_KEY(i) = i < k ? cand.values[cand_key + i] : PAD;
+    S_IDX(i) = i < k ? cand.values[cand_idx + i] : PAD;
+    S_MARK(i) = 0u;
+  }
+  barrier();
+  for (uint size = 2u; size <= width; size <<= 1u) {
+    for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+      if (tid < width / 2u) {
+        uint lo = ((tid & ~(stride - 1u)) << 1u) | (tid & (stride - 1u));
+        uint hi = lo | stride;
+        uint ka = S_KEY(lo);
+        uint kb = S_KEY(hi);
+        uint ia = S_IDX(lo);
+        uint ib = S_IDX(hi);
+        bool after = ka > kb || (ka == kb && ia > ib);
+        if (after == ((lo & size) == 0u)) {
+          S_KEY(lo) = kb;
+          S_KEY(hi) = ka;
+          S_IDX(lo) = ib;
+          S_IDX(hi) = ia;
+        }
+      }
+      barrier();
+    }
+  }
+
+  // The head, and a mark on each picked position below k.
+  for (uint i = tid; i < k; i += 256u) {
+    uint pick = S_IDX(i);
+    output_data.values[out_base + i] = pick;
+    if (pick < k) {
+      S_MARK(pick) = 1u;
+    }
+  }
+  barrier();
+
+  // S_KEY becomes the list of unpicked positions below k, ascending.
+  uint p0 = tid * 2u;
+  uint p1 = p0 + 1u;
+  uint free0 = (p0 < k && S_MARK(p0) == 0u) ? 1u : 0u;
+  uint free1 = (p1 < k && S_MARK(p1) == 0u) ? 1u : 0u;
+  uint at = exclusive_scan(tid, free0 + free1);
+  if (free0 != 0u) {
+    S_KEY(at) = p0;
+  }
+  if (free1 != 0u) {
+    S_KEY(at + free0) = p1;
+  }
+  barrier();
+
+  // Picked positions at or past k, in head order, take them.
+  uint hole0 = (p0 < k && S_IDX(p0) >= k) ? 1u : 0u;
+  uint hole1 = (p1 < k && S_IDX(p1) >= k) ? 1u : 0u;
+  at = exclusive_scan(tid, hole0 + hole1);
+  if (hole0 != 0u) {
+    output_data.values[out_base + S_IDX(p0)] = S_KEY(at);
+  }
+  if (hole1 != 0u) {
+    output_data.values[out_base + S_IDX(p1)] = S_KEY(at + hole0);
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint tile = gl_WorkGroupID.x;
+  uint row = gl_WorkGroupID.y;
+  uint tiles = params.rhs_size;
+  if (tile >= tiles || row >= params.lhs_size) {
+    return;
+  }
+  if (params.operation < 3u) {
+    find_digit(tid, row, tile, tiles, params.reduce_size, params.matrix_m);
+  } else {
+    emit(tid, row, tile, tiles, params.reduce_size, params.matrix_m);
+  }
+}
