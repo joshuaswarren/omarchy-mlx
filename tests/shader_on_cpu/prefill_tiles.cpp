@@ -1,0 +1,218 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Runs the bf16 QmmPrefillCoopmat tiles (qmm_coopmat.comp) on the CPU: the shipped shader, chosen and
+// driven by the route in primitives.cpp and the tile picker in qmm_prefill_select.h. The .inc files are
+// cut from the sources by tests/test_qmm_prefill_tiles_on_cpu.py. Reads one case per line, prints one
+// result per line.
+
+#include "coopmat_on_cpu.h"
+#include "host_on_cpu.h"
+
+#include <cstdlib>
+#include <iostream>
+#include <sstream>
+#include <string_view>
+
+// One namespace per build of the shader, named after its CMake target.
+#include "kernel_builds.inc"
+
+namespace cast {
+#include "bf16_store.inc"
+}
+
+namespace mlx::core {
+
+namespace omarchy {
+
+#include "compute_kernel.inc"
+
+struct CapabilityReport {
+  std::string device_name;
+  bool cooperative_matrix_f32_8{true};
+  uint32_t subgroup_size{32};
+  uint32_t max_compute_work_group_invocations{1024}, max_compute_work_group_size[3]{1024, 1024, 1024};
+  uint32_t max_compute_shared_memory_size{32768};
+};
+CapabilityReport capabilities;
+struct Device {
+  const CapabilityReport& capabilities() const { return omarchy::capabilities; }
+  const CapabilityReport& hardware_capabilities() const { return omarchy::capabilities; }
+};
+
+std::map<std::string, std::string> environment; // what the case sets
+const char* env_str(const char* name) {
+  const auto at = environment.find(name);
+  return at == environment.end() ? nullptr : at->second.c_str();
+}
+uint32_t compute_dispatch_group_count(uint32_t) {
+  return 1;
+}
+namespace capsim {
+template <typename... Args>
+void require_backed(Args&&...) {}
+} // namespace capsim
+
+#include "prefill_select.inc"
+
+std::string tile; // the kernel that ran
+size_t shared_bytes;
+
+struct Encoder {
+  Device device() const { return {}; }
+  void add_temporary(const array&) {}
+  const array* find_widened_x_f32(const void*, uint32_t, size_t) { return nullptr; }
+  void note_widened_x_f32(const void*, uint32_t, size_t, const array&) {}
+  template <typename Bindings>
+  void dispatch_compute(
+      ComputeKernel kernel,
+      const Bindings& bindings,
+      const ComputeParams& params,
+      uint32_t groups_x,
+      uint32_t groups_y = 1,
+      uint32_t = 1) {
+    const std::vector<const cpu::array*> views(bindings.begin(), bindings.end());
+    if (kernel == ComputeKernel::CastBF16F32) {
+      const auto* from = reinterpret_cast<const uint16_t*>(views[0]->memory->words.data());
+      for (uint32_t i = 0; i < params.count; ++i) {
+        views[2]->memory->words[params.output_offset + i] = uint32_t{from[params.lhs_offset + i]} << 16;
+      }
+      views[2]->memory->fresh = false;
+      return;
+    }
+    tile = name_of(kernel);
+    cpu::Shader& shader = shader_of(kernel);
+    shared_bytes = 0;
+    for (auto [data, size] : shader.shared) {
+      shared_bytes += size;
+    }
+    if (shared_bytes > capabilities.max_compute_shared_memory_size) {
+      cpu::fault("more shared memory than the device has");
+    }
+    shader.dispatch(views, &params, sizeof(params), groups_x, {}, groups_y);
+  }
+};
+
+} // namespace omarchy
+
+#include "decode_path_override.inc"
+#include "format_kernel.inc"
+#include "pack_batch_rows.inc"
+
+// The split of an output over the binding limit has its own test (tests/test_prefill_decode_kernel_contracts.py).
+template <typename Bindings, typename Fire>
+void dispatch_qmm_out_rows(
+    omarchy::Encoder&, const array&, const Bindings& bindings, const omarchy::ComputeParams& params, Fire&& fire) {
+  fire(std::span<const omarchy::ComputeBinding>(bindings), qmm_pack_batch_rows(params));
+}
+
+void prefill(
+    const array& x_d,
+    const std::array<omarchy::ComputeBinding, 5>& bindings,
+    const array& out,
+    omarchy::ComputeParams params,
+    int bits_,
+    int group_size_) {
+  const std::string tag = "QuantizedMatmul";
+  omarchy::Encoder encoder;
+  const auto& coopmat_caps = encoder.device().capabilities();
+  const bool rb_enabled = true, coopmat_reachable = true;
+  const bool q4_g64_transpose = bits_ == 4 && group_size_ == 64;
+#include "prefill_route.inc"
+}
+
+} // namespace mlx::core
+
+using namespace mlx::core;
+
+// +-[1, 2) * 2^exponent as bf16.
+uint16_t bf16(uint64_t seed, int exponent) {
+  const uint32_t m = cpu::mix(seed);
+  return static_cast<uint16_t>((m & 0x807fu) | static_cast<uint32_t>(127 + exponent + int((m >> 16) % 5) - 2) << 7);
+}
+float widen(uint16_t v) {
+  return uintBitsToFloat(uint(v) << 16);
+}
+
+// device, rows, columns, K, batch, 1 if the batch shares its weights, bits, group size, first elements of
+// x, w, scales, biases and output, then any NAME=VALUE for the environment
+// -> kernel, shared bytes, wrong elements, bad writes
+void tile_case(std::istream& in) {
+  std::string device;
+  size_t m, n, k, batch, first[5];
+  int shared_weights, bits, group;
+  in >> device >> m >> n >> k >> batch >> shared_weights >> bits >> group;
+  for (size_t& f : first) {
+    in >> f;
+  }
+  omarchy::capabilities = {device};
+  omarchy::tile.clear();
+  omarchy::environment.clear();
+  for (std::string setting; in >> setting;) {
+    const size_t equals = setting.find('=');
+    omarchy::environment[setting.substr(0, equals)] = setting.substr(equals + 1);
+  }
+  const size_t weights = shared_weights ? 1 : batch;
+  const size_t row_words = k * bits / 32, row_groups = k / group;
+  const array x = make<uint16_t>(batch * m * k, first[0], [](size_t i) { return bf16(i, 0); });
+  const array w = make<uint32_t>(weights * n * row_words, first[1], [](size_t i) { return cpu::mix(i + (1ull << 40)); });
+  const array scales = make<uint16_t>(weights * n * row_groups, first[2], [](size_t i) { return bf16(i + (2ull << 40), -4); });
+  const array biases = make<uint16_t>(weights * n * row_groups, first[3], [](size_t i) { return bf16(i + (3ull << 40), -1); });
+  array out = make<uint16_t>(batch * m * n, first[4], [](size_t) { return 0x7fc0; });
+  out.type = bfloat16;
+  array typed_x = x;
+  typed_x.type = bfloat16;
+
+  omarchy::ComputeParams params;
+  params.count = batch * m * n;
+  params.lhs_offset = first[0];
+  params.rhs_offset = first[1];
+  params.aux_offset = first[2];
+  params.aux_size = first[3];
+  params.output_offset = first[4];
+  params.matrix_m = m;
+  params.matrix_n = n;
+  params.matrix_k = k;
+  params.shape[0] = batch;
+  params.shape[1] = shared_weights ? 0 : n * row_words;
+  params.shape[2] = shared_weights ? 0 : n * row_groups;
+  prefill(typed_x, {binding(typed_x), binding(w), binding(scales), binding(biases), binding(out)}, out, params, bits, group);
+
+  size_t wrong = 0;
+  std::vector<float> column(k);
+  for (size_t b = 0; b < batch; ++b) {
+    for (size_t c = 0; c < n; ++c) {
+      const size_t row = (shared_weights ? 0 : b * n) + c;
+      for (size_t i = 0; i < k; ++i) {
+        const uint32_t word = data<uint32_t>(w)[row * row_words + i * bits / 32];
+        const uint32_t q = (word >> (i * bits % 32)) & ((1u << bits) - 1u);
+        const size_t g = row * row_groups + i / group;
+        column[i] = widen(data<uint16_t>(scales)[g]) * float(q) + widen(data<uint16_t>(biases)[g]);
+      }
+      for (size_t r = 0; r < m; ++r) {
+        float sum = 0;
+        for (size_t i = 0; i < k; ++i) {
+          sum = std::fma(widen(data<uint16_t>(x)[(b * m + r) * k + i]), column[i], sum);
+        }
+        wrong += data<uint16_t>(out)[(b * m + r) * n + c] != cast::bf16_store(sum);
+      }
+    }
+  }
+  std::cout << omarchy::tile << " " << omarchy::shared_bytes << " " << wrong << " " << bad_writes(out);
+}
+
+int main() {
+  for (std::string line; std::getline(std::cin, line);) {
+    std::istringstream in(line);
+    cpu::faults.clear();
+    try {
+      tile_case(in);
+    } catch (const std::invalid_argument& refused) {
+      std::cout << "refused: " << refused.what();
+    }
+    for (const std::string& fault : cpu::faults) {
+      std::cout << " | " << fault;
+    }
+    std::cout << std::endl;
+  }
+}
