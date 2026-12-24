@@ -838,8 +838,6 @@ Buffer VulkanAllocator::malloc(size_t size) {
     }
     if (cached != nullptr) {
       auto* buf = static_cast<VulkanBuffer*>(cached);
-      buf->bind_size =
-          storage_bind_size(requested_size, buf->size, bind_limit);
       buf->recycled = true;
       buf->sync_state.on_recycle();
       live_by_handle_[buf->buffer] = buf;

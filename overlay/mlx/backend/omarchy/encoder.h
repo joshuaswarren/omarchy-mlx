@@ -71,7 +71,10 @@ inline ComputeBinding binding(const array& value) {
       buffer->buffer,
       0,
       std::max<VkDeviceSize>(
-          hi > buffer->bind_size ? buffer->size : buffer->bind_size, 1),
+          hi > buffer->bind_size               ? buffer->size
+              : buffer->size > buffer->bind_size ? hi
+                                                 : buffer->bind_size,
+          1),
       buffer};
   b.tracked_offset = lo;
   b.tracked_end = hi;
