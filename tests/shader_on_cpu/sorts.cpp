@@ -173,6 +173,9 @@ array input(Dtype type, const std::string& kind, size_t n, size_t rows, size_t f
     if (kind == "special") {
       return type == float16 ? special_f16[noise % 10] : special[noise % 10];
     }
+    if (kind == "nans") { // about one number in 97, so a head of a few hundred ends in NaNs
+      return noise % 97 == 0 ? special[noise % 5 == 0 ? 7 : 6] : special[4 + noise % 2];
+    }
     if (kind == "scores") { // Qwen4 blocks: negated scores, many of them zero, then +inf past the query
       const float score = static_cast<float>(noise) * 0x1p-32f - 0.6f;
       return column >= n - n / 3 ? special[2] : std::bit_cast<uint32_t>(score > 0 ? -score : -0.0f);

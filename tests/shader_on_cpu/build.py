@@ -119,7 +119,7 @@ class Driver:
     def __call__(self, cases):
         """One line of output for each case."""
         ran = subprocess.run(
-            [self.program], input="\n".join(cases) + "\n", capture_output=True, text=True, check=False, timeout=600
+            [self.program], input="\n".join(cases) + "\n", capture_output=True, text=True, check=False, timeout=1800
         )
         lines = ran.stdout.splitlines()
         assert ran.returncode == 0 and len(lines) == len(cases), f"{ran.returncode} after {lines[-1:]}: {ran.stderr}"

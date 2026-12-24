@@ -93,7 +93,7 @@ def sort_cases():
     cases = [f"sort f32 indices {n} 1 bits 1" for n in (8193, 10240, 16384, 16385, 18431, 20737)]
     cases += [f"sort {d} {w} {17000 + i} 1 bits {i}" for i, d in enumerate(DTYPES) for w in ("indices", "values")]
     cases += [f"sort {d} {w} 16641 1 special 0" for d in ("f32", "f16", "bf16") for w in ("indices", "values")]
-    cases += [f"sort f32 indices 8449 1 {kind} 0" for kind in ("ties", "equal", "down", "scores")]
+    cases += [f"sort f32 indices 8449 1 {kind} 0" for kind in ("ties", "equal", "down", "scores", "nans")]
     cases += ["sort f32 indices 8705 3 ties 5", "sort bf16 values 8705 3 bits 7", "sort f32 indices 65537 1 scores 0"]
     # One workgroup per row up to 8192 floats or 16384 integers.
     cases += [f"sort {d} {w} {1025 + i} 2 bits {i}" for i, d in enumerate(DTYPES) for w in ("indices", "values")]
@@ -140,6 +140,8 @@ def head_cases():
     cases = [f"head {n} 1 512 scores 1" for n in (8193, 10240, 16384, 16385, 65537)]
     cases += [f"head 8449 1 {k} {kind} 0" for k in (1, 2, 3, 255, 256, 257, 511, 512) for kind in ("bits", "ties")]
     cases += [f"head 12289 1 512 {kind} 3" for kind in ("equal", "down", "special")]
+    # A NaN has the key that pads a head whose length is no power of two.
+    cases += [f"head 8449 2 {k} nans 1" for k in (3, 255, 257, 300, 511, 512)]
     cases += ["head 8705 3 512 scores 5", "head 1048576 1 512 scores 0", "head 1048575 1 300 ties 1"]
     return cases
 
@@ -156,6 +158,7 @@ HEAD_FAULTS = {
     "picks_without_indices": ("head_route", "head_rows * 2u * head_k", "head_rows * head_k"),
     "row_end": ("argpartition_head", "if (i >= N) {", "if (i > N) {"),
     "source_start": ("argpartition_head", "? key_of(input_data.values[params.lhs_offset + row * N + i])", "? key_of(input_data.values[row * N + i])"),
+    "padding_before_nans": ("argpartition_head", "S_IDX(i) = i < k ? cand.values[cand_idx + i] : PAD;", "S_IDX(i) = i < k ? cand.values[cand_idx + i] : 0u;"),
     "ties_of_other_tiles": ("argpartition_head", "uint e = state.values[row_state + 4u + tile] + exclusive_scan", "uint e = exclusive_scan"),
 }
 
@@ -164,7 +167,7 @@ HEAD_FAULTS = {
 @pytest.mark.parametrize("fault", HEAD_FAULTS)
 def test_the_head_check_sees_a_planted_fault(tmp_path, fault):
     driver = build(tmp_path, with_fault(pieces(), *HEAD_FAULTS[fault]), "ArgPartitionHeadF32")
-    cases = ["head 8449 2 512 ties 1", "head 8449 1 257 bits 1"]
+    cases = ["head 8449 2 512 ties 1", "head 8449 1 257 bits 1", "head 8449 1 257 nans 1"]
     assert problems(driver, cases, lambda _: 4)
 
 
