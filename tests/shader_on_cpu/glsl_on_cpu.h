@@ -206,7 +206,8 @@ struct Shader {
       size_t push_size,
       uint groups,
       const std::vector<uint>& only = {},
-      uint rows = 1) {
+      uint rows = 1,
+      uint layers = 1) {
     // A shader may declare only the first fields of the host's push constants.
     if (arrays.size() != bindings.size() || push_size < params_size) {
       fault("binding count or push constant size differs between host and shader");
@@ -216,20 +217,22 @@ struct Shader {
       bind(*arrays[slot]);
     }
     std::memcpy(params, push, params_size);
-    auto run = [&](uint x, uint y) {
+    auto run = [&](uint x, uint y, uint z) {
       // Shared memory is undefined when a workgroup starts. All-ones is a NaN.
       for (auto [data, size] : shared) {
         std::memset(data, 0xff, size);
       }
-      run_group(body, {x, y, 0}, {groups, rows, 1}, local_size);
+      run_group(body, {x, y, z}, {groups, rows, layers}, local_size);
     };
     // Last to first: a workgroup must not count on an earlier one having run.
-    for (uint y = rows; y-- > 0;) {
-      for (uint x = only.empty() ? groups : 0; x-- > 0;) {
-        run(x, y);
-      }
-      for (uint x : only) {
-        run(x, y);
+    for (uint z = layers; z-- > 0;) {
+      for (uint y = rows; y-- > 0;) {
+        for (uint x = only.empty() ? groups : 0; x-- > 0;) {
+          run(x, y, z);
+        }
+        for (uint x : only) {
+          run(x, y, z);
+        }
       }
     }
   }
@@ -253,6 +256,11 @@ class Buffer {
     Buffer& buffer;
     uint index;
     operator T() const { return buffer.load(index); }
+    explicit operator float() const
+      requires(std::is_class_v<T> && std::is_convertible_v<T, float>)
+    {
+      return buffer.load(index);
+    }
     Element& operator=(T value) {
       buffer.store(index, value);
       return *this;
