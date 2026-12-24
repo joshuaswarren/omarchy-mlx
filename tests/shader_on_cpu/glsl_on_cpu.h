@@ -1,10 +1,10 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Runs a compute shader on the CPU, one fiber per invocation, for shaders with local_size_x = 256 and
-// 32-lane subgroups. tests/test_kslab_sandwich_edge_cases.py turns the shipped GLSL into C++ that uses
-// these names. It checks arithmetic, indexing and synchronization. It says nothing about a driver's
-// compiler or about speed.
+// Runs a compute shader on the CPU, one fiber per invocation, for shaders with 32-lane subgroups and
+// local_size_x = CPU_LANES. as_cxx() in tests/test_kslab_sandwich_edge_cases.py turns the shipped GLSL
+// into C++ that uses these names. It checks arithmetic, indexing and synchronization. It says nothing
+// about a driver's compiler or about speed.
 //
 // Every buffer access is checked against the bytes of the array that is bound, not against its
 // allocation: an access outside the view is a fault, also where a GPU would return a value.
@@ -35,7 +35,10 @@ struct uvec3 {
 
 namespace cpu {
 
-constexpr uint kLanes = 256;
+#ifndef CPU_LANES
+#define CPU_LANES 256
+#endif
+constexpr uint kLanes = CPU_LANES;
 constexpr uint kSubgroup = 32;
 
 inline std::set<std::string> faults;
@@ -113,10 +116,10 @@ inline void trampoline() {
   lanes[current].done = true;
 }
 
-inline void run_group(void (*body)(), uint x, uint groups) {
+inline void run_group(void (*body)(), uvec3 id, uvec3 count) {
   entry = body;
-  group_id = {x, 0, 0};
-  group_count = {groups, 1, 1};
+  group_id = id;
+  group_count = count;
   group_gate = {};
   subgroup_gates = {};
   for (Lane& lane : lanes) {
@@ -179,13 +182,14 @@ struct Shader {
     body = main;
     return true;
   }
-  // only: the workgroups to run, all of them when it is empty.
+  // only: the workgroups to run in the first row of the grid, the whole grid when it is empty.
   void dispatch(
       std::span<const array* const> arrays,
       const void* push,
       size_t push_size,
       uint groups,
-      const std::vector<uint>& only = {}) {
+      const std::vector<uint>& only = {},
+      uint groups_y = 1) {
     // A shader may declare only the first fields of the host's push constants.
     if (arrays.size() != bindings.size() || push_size < params_size) {
       fault("binding count or push constant size differs between host and shader");
@@ -195,20 +199,22 @@ struct Shader {
       bind(*arrays[slot]);
     }
     std::memcpy(params, push, params_size);
-    auto run = [&](uint x) {
+    auto run = [&](uint x, uint y) {
       // Shared memory is undefined when a workgroup starts. All-ones is a NaN.
       for (auto [data, size] : shared) {
         std::memset(data, 0xff, size);
       }
-      run_group(body, x, groups);
+      run_group(body, {x, y, 0}, {groups, groups_y, 1});
     };
     if (only.empty()) {
-      for (uint x = 0; x < groups; ++x) {
-        run(x);
+      for (uint y = 0; y < groups_y; ++y) {
+        for (uint x = 0; x < groups; ++x) {
+          run(x, y);
+        }
       }
     }
     for (uint x : only) {
-      run(x);
+      run(x, 0);
     }
   }
 };
