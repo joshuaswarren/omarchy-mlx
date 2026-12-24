@@ -3368,6 +3368,9 @@ enum class ComputeKernel : uint16_t {
   // The same for the N1 (RASTER_GM=1) tiles.
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1Ahead,
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1Ahead,
+  // The fused SwiGLU tiles with plain activation reads.
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluAhead,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftMAhead,
   Count,
 };
 

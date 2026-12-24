@@ -4268,6 +4268,63 @@ TEST_CASE("eager q4 decode gemv swiglu r2s19 pipelined p2 variant is bit-exact")
   omarchy::env_note_eval();
 }
 
+TEST_CASE("eager q4 prefill swiglu load-ahead tiles are bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // Same k order as the shipped tile; only the activation reads differ. The twin
+  // returns NaN if a lane holds other matrix cells than it expects, which fails here.
+  using K = omarchy::ComputeKernel;
+  const int k = 2560;
+  const int n = 9728;
+  auto gate = make_linear(n, k, bfloat16, stream);
+  auto up = make_linear(n, k, bfloat16, stream);
+  setenv("MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU", "1", 1);
+  // Whole 128-row tiles, then a last tile shifted back over the previous one.
+  for (const int m : {256, 200, 511}) {
+    CAPTURE(m);
+    array x = astype(
+        random::normal(Shape{1, m, k}, float32, std::nullopt, stream), bfloat16, stream);
+    x.eval();
+    sync_stream(stream);
+    auto run = [&](const char* ahead) {
+      setenv("MLX_OMARCHY_QMM_LOAD_AHEAD", ahead, 1);
+      omarchy::env_note_eval();
+      omarchy::clear_fold_plan_cache();
+      array g = project(x, gate, stream);
+      array u = project(x, up, stream);
+      array out = multiply(multiply(g, sigmoid(g, stream), stream), u, stream);
+      eval({out});
+      sync_stream(stream);
+      return std::pair{out, omarchy::trace::counters().last_dispatched_kernel.load()};
+    };
+    const auto [shipped, shipped_kernel] = run("0");
+    const auto [ahead, ahead_kernel] = run("1");
+    expect_bit_exact(shipped, ahead, stream);
+    // The shipped arm is the admission probe: a runner that takes the fused tile
+    // must take its twin. Elsewhere both arms run the separate steps.
+    const bool whole = m % 128 == 0;
+    if (shipped_kernel ==
+        static_cast<int64_t>(
+            whole ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu
+                  : K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM)) {
+      CHECK_EQ(
+          ahead_kernel,
+          static_cast<int64_t>(
+              whole ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluAhead
+                    : K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftMAhead));
+    } else {
+      MESSAGE("fused SwiGLU prefill tile not admitted here; only the separate steps ran");
+    }
+  }
+  unsetenv("MLX_OMARCHY_QMM_LOAD_AHEAD");
+  unsetenv("MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU");
+  omarchy::env_note_eval();
+}
+
 TEST_CASE("eager q4 decode gemv swiglu r2s32 pipelined p2 variant is bit-exact") {
   if (!compute_available()) {
     return;

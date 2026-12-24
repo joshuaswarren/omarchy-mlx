@@ -388,3 +388,4 @@ receipt standard.
 - [2026-12-23-nvfp4-lanes-precise-scale](2026-12-23-nvfp4-lanes-precise-scale.md) — nvfp4 lanes gather: `precise` output scale, fixes the unstable CI case experts-conv-res-fold (about 5% of random inputs on lavapipe)
 - [2026-12-23-g13c-causal-attention-screen](2026-12-23-g13c-causal-attention-screen/) — M1 Max (G13C): the default causal prefill attention kernel (`Q_CHUNK=8`) beats the 16-panel and the Steel kernel by about 20%
 - [2026-12-23-g14c-qmm-load-ahead](2026-12-23-g14c-qmm-load-ahead/) — M2 Max (G14C): prefill matmul tiles that read ahead, 6% to 13% faster per kernel, bit-identical
+- [2026-12-24-g13-qmm-load-ahead](2026-12-24-g13-qmm-load-ahead/) — M1 (G13G) and M1 Max (G13C): prefill matmul tiles with plain activation reads, 6% to 13% faster per kernel, bit-identical

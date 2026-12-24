@@ -475,7 +475,7 @@ jobs:
           [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
           export VK_DRIVER_FILES="${icds[0]}"
           .work/build/tests/omarchy/omarchy_matmul_family_tests \
-            -tc='gather_qmm_tile_fp handles*,gather_qmm_tile_fp_default_part*,gather_qmm sorted-expert tile route*,gather_qmm tile route stays off*,f32 coopmat shape gate*,*load-ahead prefill tiles: default part*' \
+            -tc='gather_qmm_tile_fp handles*,gather_qmm_tile_fp_default_part*,gather_qmm sorted-expert tile route*,gather_qmm tile route stays off*,f32 coopmat shape gate*,load-ahead prefill tiles: default parts*' \
             | tee .work/gather-tile-fp.out
           if grep -q 'Skipping:' .work/gather-tile-fp.out; then
             exit 1
