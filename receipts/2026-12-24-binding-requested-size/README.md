@@ -1,4 +1,4 @@
-# Bind the requested bytes when only the allocator's rounding is over the limit
+# Bind arrays that fit the 2 GiB limit when their allocation does not
 
 **Status: the GPU check has not run.** `gpu_check.py` must pass on one Mac before this merges.
 
@@ -15,13 +15,15 @@
 ## The change
 
 `storage_bind_size()` binds the whole block when that fits the limit, as before. When it does not, and the requested
-bytes do, it binds the requested bytes.
+bytes do, it binds as much of the block as the limit allows.
 
 - **#711 stays fixed.** Concatenate writes past the view it binds, but not past the output it was given. The bound
   range is never shorter than that output.
-- **Recycled blocks.** The size belongs to the current request, so `malloc` sets it on reuse too. A block that kept
-  the size of a smaller array would drop writes without an error.
-- **Arrays that reach past their block's request** take the whole block, so they are refused by name.
+- **Loads at the end of an array.** A 16-byte load can end past an array whose size is not a multiple of 16. Binding
+  only the requested bytes would put part of it out of range (pointed out by lane w17), so the slack stays bound.
+- **Recycled blocks.** `malloc` decides again on every reuse, after either kind of cache hit, so a block never carries
+  the decision made for an earlier array.
+- **Arrays that reach past the bound range** take the whole block, so they are refused by name.
 
 ## Checked without a GPU
 
