@@ -4277,9 +4277,11 @@ TEST_CASE("eager q4 prefill swiglu load-ahead tiles are bit-exact") {
   set_compile_mode(CompileMode::disabled);
   // Same k order as the shipped tile; only the activation reads differ. The twin
   // returns NaN if a lane holds other matrix cells than it expects, which fails here.
+  // Several column tiles and K steps, not a model's width: a runner without the tile
+  // spends the whole case in the separate steps (39 s of the CI gate at 9728 x 2560).
   using K = omarchy::ComputeKernel;
-  const int k = 2560;
-  const int n = 9728;
+  const int k = 320;
+  const int n = 640;
   auto gate = make_linear(n, k, bfloat16, stream);
   auto up = make_linear(n, k, bfloat16, stream);
   setenv("MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU", "1", 1);
