@@ -946,10 +946,11 @@ def _write_peft_adapter(adapter_dir: Path, weights=None, **config) -> Path:
         "alpha_pattern": {},
         **config,
     }
-    (adapter_dir / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    # The order of save_pretrained: weights, then config.
     (adapter_dir / "adapter_model.safetensors").write_text(
         json.dumps(_peft_weights() if weights is None else weights), encoding="utf-8"
     )
+    (adapter_dir / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
     return adapter_dir
 
 
@@ -1284,6 +1285,101 @@ def test_adapter_that_changes_during_the_load_is_refused(tmp_path, monkeypatch):
     assert model(x) == base
     provider.load("default_model", str(adapter), "default_model")
     assert model.layers[0].self_attn.q_proj.scale == 1.0
+
+
+def _peft_save_halfway(tmp_path, server_mod):
+    """An adapter of scale 4 that is resident, then saved again up to the weights."""
+    adapter = _write_peft_adapter(tmp_path / "peft")
+    provider = server_mod.ModelProvider(_cli_args())
+    model, _ = provider.load("default_model", str(adapter), "default_model")
+    assert model.layers[0].self_attn.q_proj.scale == 4.0
+    config = adapter / "adapter_config.json"
+    os.utime(config, ns=(0, config.stat().st_mtime_ns - 60_000_000_000))
+    (adapter / "adapter_model.safetensors").write_text(
+        json.dumps(_peft_weights(a=PEFT_B, b=PEFT_A)), encoding="utf-8"
+    )
+    return adapter, provider, model
+
+
+@pytest.mark.parametrize("ahead", [0.0, 0.5], ids=["same_clock", "file_clock_ahead"])
+def test_load_between_the_two_writes_of_a_peft_save_waits_for_the_config(tmp_path, monkeypatch, ahead):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter, provider, model = _peft_save_halfway(tmp_path, server_mod)
+    written = (adapter / "adapter_model.safetensors").stat().st_mtime
+    monkeypatch.setattr(server_mod.time, "time", lambda: written - ahead)
+    waits = []
+
+    def write_config_on_the_third_wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 3:
+            _write_peft_adapter(adapter, _peft_weights(a=PEFT_B, b=PEFT_A), lora_alpha=2)
+
+    monkeypatch.setattr(server_mod.time, "sleep", write_config_on_the_third_wait)
+    provider.load("default_model", str(adapter), "default_model")
+    assert model.layers[0].self_attn.q_proj.scale == 1.0
+    assert len(waits) == 3
+    # The key names the files that were read, so the next request does not load again.
+    assert not server_mod._adapter_files_changed(provider.model_key)
+    provider.load("default_model", str(adapter), "default_model")
+    assert len(waits) == 3
+
+
+def test_weights_that_stay_newer_than_their_config_load_after_a_limited_wait(tmp_path, monkeypatch):
+    # A copy or a download can write the config first. That adapter must still load.
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter, provider, model = _peft_save_halfway(tmp_path, server_mod)
+    start = (adapter / "adapter_model.safetensors").stat().st_mtime
+    clock = [start]
+    monkeypatch.setattr(server_mod.time, "time", lambda: clock[0])
+    monkeypatch.setattr(server_mod.time, "sleep", lambda _: clock.append(clock.pop() + 0.5))
+    provider.load("default_model", str(adapter), "default_model")
+    assert clock[0] - start == pytest.approx(server_mod._PEFT_CONFIG_WAIT_S, abs=0.5)
+    assert model.layers[0].self_attn.q_proj.lora_a.rows != PEFT_A
+
+    # Not a new save any more: a later load does not wait.
+    before = clock[0]
+    provider._adapter_registry._resident.clear()
+    provider.load("default_model", "", "default_model")
+    provider.load("default_model", str(adapter), "default_model")
+    assert clock[0] == before
+
+
+def test_mlx_adapter_written_config_first_does_not_wait(tmp_path, monkeypatch):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter = _write_adapter(tmp_path / "a", weights=_adapter_a_weights(), keys=["self_attn.q_proj"])
+    os.utime(adapter / "adapter_config.json", ns=(0, 0))
+    monkeypatch.setattr(server_mod.time, "sleep", lambda _: pytest.fail("waited"))
+    server_mod.ModelProvider(_cli_args()).load("default_model", str(adapter), "default_model")
+
+
+@pytest.mark.parametrize("scale", [math.nan, math.inf, -math.inf, "2.0", None, True])
+def test_mlx_adapter_with_an_invalid_scale_is_refused(tmp_path, monkeypatch, scale):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    good = _write_adapter(tmp_path / "good", weights=_adapter_a_weights(), keys=["self_attn.q_proj"])
+    bad = _write_adapter(tmp_path / "bad", weights=_adapter_a_weights(), keys=["self_attn.q_proj"], scale=scale)
+    provider = server_mod.ModelProvider(_cli_args())
+    x = _FakeTensor([[1.0, -2.0]])
+    model, _ = provider.load("default_model", str(good), "default_model")
+    out, key = model(x), provider.model_key
+    with pytest.raises(ValueError, match="invalid lora_parameters.scale"):
+        provider.load("default_model", str(bad), "default_model")
+    assert (model(x), provider.model_key) == (out, key)
+
+
+@pytest.mark.parametrize("missing", ["lora_a", "lora_b"])
+@pytest.mark.parametrize("layers", [range(4), [2]], ids=["every_layer", "one_layer"])
+def test_mlx_adapter_with_half_a_pair_is_refused(tmp_path, monkeypatch, missing, layers):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    gone = {f"model.layers.{i}.self_attn.q_proj.{missing}" for i in layers}
+    weights = {k: v for k, v in _adapter_a_weights().items() if k not in gone}
+    adapter = _write_adapter(tmp_path / "a", weights=weights, keys=["self_attn.q_proj"])
+    provider = server_mod.ModelProvider(_cli_args())
+    x = _FakeTensor([[1.0, -2.0]])
+    model, _ = provider.load("default_model", None, "default_model")
+    base = model(x)
+    with pytest.raises(ValueError, match="expected lora_a and lora_b"):
+        provider.load("default_model", str(adapter), "default_model")
+    assert model(x) == base
 
 
 def test_lora_path_saved_again_as_full_finetune_reloads_once(tmp_path, monkeypatch):

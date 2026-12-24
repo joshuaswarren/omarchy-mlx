@@ -24,7 +24,10 @@ ModelProvider so:
   this path cannot reproduce is an error, never a partly applied adapter.
 - An adapter saved again to the same path is read again on its next request,
   and does not share prompt-cache entries with the old weights. If the new
-  files are broken or gone, the request is an error.
+  files are broken or gone, the request is an error. PEFT writes the weights
+  before the config, so a load that finds new weights next to an older config
+  waits up to 3 s for the config, and then loads what is there. Renaming a
+  finished directory into place needs no wait.
 - Full fine-tune adapters (fine_tune_type == "full") fall back to _load().
 - Invalid/missing adapters fail atomically without mutating the active model.
 - Kill switch: MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0 restores upstream reload.
@@ -89,6 +92,31 @@ def _adapter_version(adapter_key: str) -> Tuple[Any, ...]:
         else:
             version.append((st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
     return tuple(version)
+
+
+# Longer than the longest gap seen between the two writes of one PEFT save (2.5 s
+# on an overloaded host; the usual gap is about 2 ms).
+_PEFT_CONFIG_WAIT_S = 3.0
+
+
+def _settled_adapter_version(adapter_key: str) -> Tuple[Any, ...]:
+    """_adapter_version, once a PEFT save in progress has written its config.
+
+    save_pretrained writes the weights, then the config. In between, the new
+    weights sit next to the old config, and nothing changes while they load. A copy
+    can leave the weights newer for good, so only new weights are worth a wait.
+    The version returned is the one that was checked: a save that starts later
+    changes it, and the load then fails.
+    """
+    while True:
+        version = _adapter_version(adapter_key)
+        config, weights = version[:2]
+        if config is None or weights is None or config[2] >= weights[2]:
+            return version
+        # A file server's clock, or rounding, can put a new file slightly ahead.
+        if abs(time.time() - weights[2] / 1e9) >= _PEFT_CONFIG_WAIT_S:
+            return version
+        time.sleep(0.005)
 
 
 def _adapter_files_changed(model_key: Tuple[Any, ...]) -> bool:
@@ -476,6 +504,13 @@ class _OmarchyAdapterRegistry:
                 use_dora = fine_tune_type == "dora"
                 num_layers = config.get("num_layers", -1)
                 lora_params = dict(config["lora_parameters"])
+                scale = lora_params.get("scale")
+                if type(scale) not in (int, float) or not _math_adapter_switch.isfinite(
+                    scale
+                ):
+                    raise ValueError(
+                        f"Adapter at {adapter_dir} has invalid lora_parameters.scale {scale!r}"
+                    )
                 targets = self._select_targets(num_layers, lora_params)
                 if not targets:
                     raise ValueError(
@@ -544,6 +579,13 @@ class _OmarchyAdapterRegistry:
                     eval_arrays.append(w_val)
 
                 if sub_weights:
+                    # A missing lora_b would stay zero and answer as the base model.
+                    names = sorted(name for name, _ in sub_weights)
+                    if not {"lora_a", "lora_b"}.issubset(names):
+                        raise ValueError(
+                            f"Adapter module {full_path!r} has tensors {names}, "
+                            "expected lora_a and lora_b"
+                        )
                     lora_mod.load_weights(sub_weights, strict=False)
                     matched_keys += len(sub_weights)
 
@@ -694,6 +736,8 @@ LOAD_NEW = '''    def load(self, model_path, adapter_path=None, draft_model_path
             self._adapter_registry is None
             or not self._adapter_registry.is_resident(adapter_key, version)
         ):
+            version = _settled_adapter_version(adapter_key)
+            model_key = (model_path, adapter_key, draft_model_path, version)
             if _peek_adapter_fine_tune_type(adapter_key) == "full":
                 self._load(model_path, adapter_key, draft_model_path)
                 self.model_key = model_key
