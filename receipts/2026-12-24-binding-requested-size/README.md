@@ -30,7 +30,7 @@ bytes do, it binds as much of the block as the limit allows.
 
 - `tests/test_storage_bind_size.py`: the real `binding()` on 24,300 pairs of request and block around the bin edges of
   five limits. Nothing is bound short, a 16-byte load at the end of an array included. Nothing is bound past its block,
-  a block that fits is bound whole, and nothing over the limit is admitted. It sees each of five planted faults.
+  a block that fits is bound whole, and nothing over the limit is admitted. It sees each of six planted faults.
 - `gpu_check.py --dry-run 4194303` passes on the MLX CPU wheel, and three broken copies of it fail the right check.
 
 ## GPU check
