@@ -221,22 +221,47 @@ def test_nan_picks_sort_before_the_padding():
     assert "row_length <= (1u << 20)" in guard[: guard.index(";")]
 
 
+# sort_picks() models this text. Change both together.
+SHADER_PICK_SORT = """
+  uint width = 1u;
+  while (width < k) {
+    width <<= 1u;
+  }
+  for (uint i = tid; i < MAX_HEAD; i += 256u) {
+    S_KEY(i) = i < k ? cand.values[cand_key + i] : PAD;
+    S_IDX(i) = i < k ? cand.values[cand_idx + i] : PAD;
+    S_MARK(i) = 0u;
+  }
+  barrier();
+  for (uint size = 2u; size <= width; size <<= 1u) {
+    for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+      if (tid < width / 2u) {
+        uint lo = ((tid & ~(stride - 1u)) << 1u) | (tid & (stride - 1u));
+        uint hi = lo | stride;
+        uint ka = S_KEY(lo);
+        uint kb = S_KEY(hi);
+        uint ia = S_IDX(lo);
+        uint ib = S_IDX(hi);
+        bool after = ka > kb || (ka == kb && ia > ib);
+        if (after == ((lo & size) == 0u)) {
+          S_KEY(lo) = kb;
+          S_KEY(hi) = ka;
+          S_IDX(lo) = ib;
+          S_IDX(hi) = ia;
+        }
+      }
+      barrier();
+    }
+  }
+"""
+
+
 def test_model_uses_the_shader_pick_sort():
-    text = " ".join((SHADERS / "argpartition_head.comp").read_text().split())
-    for line in (
-        "#define PAD 0xFFFFFFFFu",
-        "while (width < k) { width <<= 1u; }",
-        "S_KEY(i) = i < k ? cand.values[cand_key + i] : PAD;",
-        "S_IDX(i) = i < k ? cand.values[cand_idx + i] : PAD;",
-        "for (uint size = 2u; size <= width; size <<= 1u) {",
-        "for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {",
-        "if (tid < width / 2u) {",
-        "uint lo = ((tid & ~(stride - 1u)) << 1u) | (tid & (stride - 1u));",
-        "uint hi = lo | stride;",
-        "bool after = ka > kb || (ka == kb && ia > ib);",
-        "if (after == ((lo & size) == 0u)) {",
-    ):
-        assert line in text, line
+    text = (SHADERS / "argpartition_head.comp").read_text()
+    assert "#define PAD 0xFFFFFFFFu\n" in text
+    start = text.index("  uint width = 1u;")
+    end = text.index("  // The head, and a mark", start)
+    assert text[start:end].split() == SHADER_PICK_SORT.split()
 
 
 def _function(text, name):
