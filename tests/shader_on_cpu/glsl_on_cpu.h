@@ -217,7 +217,7 @@ struct Shader {
       bind(*arrays[slot]);
     }
     std::memcpy(params, push, params_size);
-    auto run = [&](uint x, uint y, uint z) {
+    auto run = [&](uint x, uint y, uint z = 0) {
       // Shared memory is undefined when a workgroup starts. All-ones is a NaN.
       for (auto [data, size] : shared) {
         std::memset(data, 0xff, size);

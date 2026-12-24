@@ -1,14 +1,14 @@
-"""The bf16 QmmPrefillCoopmat tiles, run on the CPU against exact sums.
+"""The QmmPrefillCoopmat tiles, run on the CPU against exact sums.
 
-qmm_coopmat.comp is one shader with many builds. They promise the same bits: every output is one chain of
-fused multiply-adds over ascending k. The tile a Mac gets depends on its chip and on the shape. Here the
-real route (primitives.cpp) and tile picker (qmm_prefill_select.h) choose the build and the grid for a named
-chip, and the shipped shader runs on the CPU (shader_on_cpu/). Cases can set the route's switches as well.
+qmm_coopmat.comp (4 and 8 bits) and qmm_coopmat_q236.comp (2, 3 and 6 bits) are two shaders with many builds.
+They promise the same bits: every output is one chain of fused multiply-adds over ascending k. The tile a Mac
+gets depends on its chip, the shape and the type of the activations, bf16 or f16. Here the real routes
+(primitives.cpp) and tile picker (qmm_prefill_select.h) choose the build and the grid for a named chip, and
+the shipped shader runs on the CPU (shader_on_cpu/). Cases can set the route's switches as well.
 
 A wrong bit, an access outside the bound array, a read of an unwritten value, and an output written twice or
 never are failures. Needs Python and a C++ compiler on Linux. No MLX build, no GPU. Not covered: fused
-SwiGLU, f16 activations, 2/3/6-bit weights, and the split of outputs over the binding limit, which has its
-own test.
+SwiGLU, and the split of outputs over the binding limit, which has its own test.
 """
 
 import re
@@ -38,14 +38,18 @@ pytestmark = needs_cpu_runner
 
 SELECT = (OMARCHY / "qmm_prefill_select.h").read_text(encoding="utf-8")
 ROUTE = "if (rb_enabled && out.dtype() == bfloat16 && coopmat_reachable) {"
-# For f16 activations, or another shader.
-NOT_COVERED = re.compile(r"^(M16)?F16|Q[236]$|CastBF16")
+ROUTE_F16 = "if (rb_enabled && out.dtype() == float16 &&\n        (q4_g64_transpose || coopmat_reachable)) {"
+SHADERS = {"tile": "qmm_coopmat", "q236": "qmm_coopmat_q236"}
 
 
 def pieces():
     allow = block(SELECT, "inline bool qmm_prefill_allow_rows64(")
     return {
+        "coopmat_gate": between(PRIMITIVES, "bool coopmat_format = q4_g64_transpose ||", ";\n")
+        + between(PRIMITIVES, "constexpr uint32_t kQmmCoopmatSharedBytes =", ";\n")
+        + between(PRIMITIVES, "bool coopmat_reachable =", ";\n"),
         "prefill_route": block(PRIMITIVES, ROUTE),
+        "prefill_route_f16": block(PRIMITIVES, ROUTE_F16),
         "prefill_select": between(SELECT, "inline uint32_t apple_gpu_cores(", allow),
         "format_kernel": between(PRIMITIVES, "enum class QmmCoopmatRoute {", "};\n")
         + block(PRIMITIVES, "omarchy::ComputeKernel qmm_coopmat_format_kernel("),
@@ -57,18 +61,18 @@ def pieces():
 
 
 def kernels(parts):
-    """Every kernel that the route or the picker names, and those that this file covers."""
-    text = parts["prefill_route"] + parts["prefill_select"] + parts["format_kernel"]
+    """Every kernel that the routes or the picker name, and those that this file covers."""
+    text = parts["prefill_route"] + parts["prefill_route_f16"] + parts["prefill_select"] + parts["format_kernel"]
     names = sorted(set(re.findall(r"\b(?:K|ComputeKernel)::\s*(\w+)", text)))
-    return names, [name for name in names if not NOT_COVERED.search(name.removeprefix("QmmPrefillCoopmat"))]
+    return names, [name for name in names if name.startswith("QmmPrefillCoopmat")]
 
 
-def build(directory, parts, tile=None, only=None):
+def build(directory, parts, only=None):
+    """parts: see pieces(), and the text of a shader of SHADERS to run in place of the shipped one."""
     names, covered = kernels(parts)
     sources, code = kernel_code(names, [name for name in covered if only is None or name in only])
-    if tile:
-        sources["qmm_coopmat"] = tile
-    return Driver(directory, "prefill_tiles", sources, {**parts, **code})
+    sources |= {name: parts[piece] for piece, name in SHADERS.items() if piece in parts and name in sources}
+    return Driver(directory, "prefill_tiles", sources, {**{k: v for k, v in parts.items() if k not in SHADERS}, **code})
 
 
 @pytest.fixture(scope="module")
@@ -76,11 +80,11 @@ def shipped(tmp_path_factory):
     return build(tmp_path_factory.mktemp("shipped"), pieces())
 
 
-def case(chip, shape, weights=(4, 64), starts=(0, 0, 0, 0, 0), switches=""):
-    """shape: rows, columns, K, batch, 1 if the batch shares its weights. starts: first elements of x, w, scales,
-    biases and output."""
+def case(chip, shape, weights=(4, 64), starts=(0, 0, 0, 0, 0), switches="", kind="bf16"):
+    """shape: rows, columns, K, batch, 1 if the batch shares its weights. weights: bits, group size. starts: first
+    elements of x, w, scales, biases and output. kind: the type of all but the weights."""
     names = [f"MLX_OMARCHY_QMM_{switch}" for switch in switches.split()]
-    return " ".join(map(str, (chip, *shape, *weights, *starts, *names)))
+    return " ".join(map(str, (chip, *shape, *weights, kind, *starts, *names)))
 
 
 CHIPS = ["G13G", "G13C", "G14C", "G16S", "G17S", "other"]
@@ -116,6 +120,19 @@ def switch_cases():
     cases += [case("G13G", (128, 256, 64, 1, 1), switches="COOPMAT_ROWS=64sg4 COOPMAT_STEPK=64")]
     cases += [case("G13G", (141, 512, 64, 1, 1), starts=STARTS, switches=s) for s in ("SHIFT_FM=0", "XBF16=1", "N1=1")]
     return cases + [case("G13G", (256, 512, 64, 1, 1), switches="N1=1")]
+
+
+GROUPS = (32, 64, 128)
+LOW_BITS = [(bits, group) for bits in (2, 3, 6) for group in GROUPS]
+
+
+def edge_cases(formats, kind, chip="G13G"):
+    # Rows and columns one short of a 32-row tile, whole, and one past it. K of one, two, three and five steps of 64.
+    shapes = [(2, 1, 64, 1, 1), (31, 33, 192, 1, 1), (32, 32, 64, 1, 1), (33, 31, 128, 1, 1), (65, 64, 320, 1, 1)]
+    # A batch with its own weights, one that shares them, and no input at all.
+    shapes += [(33, 33, 128, 3, 0), (9, 64, 128, 3, 1), (33, 32, 0, 1, 1)]
+    return [case(chip, shape, weights, STARTS, kind=kind) for weights in formats for shape in shapes
+            if shape[2] % weights[1] == 0]
 
 
 def problems(driver, cases):
@@ -156,6 +173,42 @@ def test_every_switch_of_the_route_gives_the_same_exact_outputs(shipped):
     assert traits(ran) >= {"RASTER_GM=2", "RASTER_GM=8", "RASTER_SWAP=1", "TWO_N=1", "CHUNK_DEQ=1", "CHEAP_DEQ=1"}
 
 
+@pytest.mark.parametrize("kind", ["bf16", "f16"])
+def test_2_3_and_6_bit_weights_give_exact_outputs(shipped, kind):
+    wrong, ran = problems(shipped, edge_cases(LOW_BITS, kind))
+    assert wrong == []
+    assert ran == {f"QmmPrefillCoopmat{'F16' if kind == 'f16' else 'BF16X32'}Q{bits}" for bits in (2, 3, 6)}
+
+
+def test_f16_activations_give_exact_outputs(shipped):
+    formats = [(bits, group) for bits in (4, 8) for group in GROUPS]
+    # The M1 takes 16-row tiles for grids this small. A chip the picker does not know takes 32 rows.
+    wrong, ran = problems(shipped, edge_cases(formats, "f16") + edge_cases(formats, "f16", "other"))
+    assert wrong == []
+    suffixes = {"", "Q4G32", "Q4G128", "Q8G64", "Q8G32", "Q8G128"}
+    assert ran == {f"QmmPrefillCoopmat{rows}F16{suffix}" for rows in ("", "M16") for suffix in suffixes}
+
+
+def test_the_switches_do_not_change_the_weight_format(shipped):
+    # The kernels behind these switches are 4-bit group-64 builds. Any other format must not reach one.
+    switches = ["RASTER=2", "RASTER=swap", "TWON=1", "CHUNK=1", "LDSPAD=0", "NO_FULLN=1", "NO_RASTER=1", "PERSIST=1",
+                "COOPMAT_ROWS=64sg4 COOPMAT_STEPK=64 XBF16=1"]
+    formats = [(4, 32), (4, 128), (8, 32), (8, 64), (8, 128), (2, 64), (3, 64), (6, 64)]
+    cases = [case("G13G", (70, 64, 128, 1, 1), weights, STARTS, f"XBF16=0 {switch}") for weights in formats
+             for switch in switches]
+    assert problems(shipped, cases)[0] == []
+
+
+def test_only_whole_steps_of_64_reach_a_tile(shipped):
+    # qmm_coopmat.comp runs K / 64 steps and would leave the rest out of the sum. Groups of 64 and 128 imply it.
+    formats = [(bits, 32) for bits in (2, 3, 4, 6, 8)]
+    cases = [case("G13G", (33, 32, k, 1, 1), weights, kind=kind) for weights in formats for k in (32, 96, 160)
+             for kind in ("bf16", "f16")]
+    # One row is a decode step, which has its own kernels.
+    cases += [case("G13G", (1, 32, 64, 1, 1), (bits, 64)) for bits in (2, 3, 4, 6, 8)]
+    assert set(shipped(cases)) == {"refused: no coopmat tile"}
+
+
 BATCHES = case("G13G", (131, 256, 64, 3, 0), starts=STARTS)
 FAULTS = {
     # name: (piece, old, new, a case that must fail)
@@ -187,6 +240,32 @@ FAULTS = {
         "prefill_route", "              grid_x = n_groups * gm * ((m_groups + gm - 1u) / gm);\n              grid_y = 1u;\n              env_routed = true;\n            }\n          }",
         "              grid_x = n_groups * gm * (m_groups / gm);\n              grid_y = 1u;\n              env_routed = true;\n            }\n          }",
         case("G13G", (129, 256, 64, 1, 1))),
+    "f16_offset_in_words": (
+        "tile", "uint x_slice = params.lhs_offset + b * x_batch_rows;",
+        "uint x_slice = params.lhs_offset / 2u + b * x_batch_rows;",
+        case("G13G", (33, 32, 64, 1, 1), starts=STARTS, kind="f16")),
+    "2_bit_upper_half": (
+        "q236", "(wpart == 0u) ? packed : (packed >> 16u)", "packed", case("G13G", (33, 32, 64, 1, 1), (2, 64))),
+    "3_bit_value_across_two_words": (
+        "q236", "b_off >= 2u", "b_off >= 3u", case("G13G", (33, 32, 64, 1, 1), (3, 64))),
+    "6_bit_value_across_two_words": (
+        "q236", "((w1 & 0xFFu) << 16u)", "((w1 & 0x7Fu) << 16u)", case("G13G", (33, 32, 64, 1, 1), (6, 64))),
+    "6_bit_reads_past_w": (
+        "q236", "uint w1 = column_ok ? input_w.values[wi + 1u] : 0u;",
+        "uint w1 = column_ok ? input_w.values[wi + 1u] | (input_w.values[wi + 2u] & 0u) : 0u;",
+        case("G13G", (33, 32, 64, 1, 1), (6, 64))),
+    "low_bit_row_tail_reads_past_x": (
+        "q236", "a_tail[idx] = (gr < M) ?", "a_tail[idx] = true ?", case("G13G", (33, 32, 64, 1, 1), (3, 64))),
+    "low_bit_column_tail": (
+        "q236", "const bool column_ok = col < N;", "const bool column_ok = true;",
+        case("G13G", (32, 33, 64, 1, 1), (3, 64))),
+    "low_bit_group_size": (
+        "q236", "uint g_idx = k_base >> g_shift;", "uint g_idx = k_base >> 6u;",
+        case("G13G", (33, 32, 128, 1, 1), (3, 32))),
+    "low_bit_batch_stride": (
+        "q236", "const uint s_slice = params.aux_offset + b * params.shape[2];",
+        "const uint s_slice = params.aux_offset + b * params.shape[1];",
+        case("G13G", (33, 32, 64, 3, 0), (3, 64))),
 }
 
 
@@ -195,6 +274,17 @@ def test_a_planted_fault_is_seen(tmp_path, shipped, fault):
     piece, old, new, text = FAULTS[fault]
     good, ran = problems(shipped, [text])
     assert good == []
-    parts = with_fault({**pieces(), "tile": shader("qmm_coopmat.comp")}, piece, old, new)
-    wrong, _ = problems(build(tmp_path, parts, tile=parts.pop("tile"), only=ran), [text])
+    shaders = {piece: shader(f"{name}.comp") for piece, name in SHADERS.items()}
+    parts = with_fault({**pieces(), **shaders}, piece, old, new)
+    wrong, _ = problems(build(tmp_path, parts, only=ran), [text])
     assert wrong
+
+
+def test_a_tile_drops_the_rest_of_k_when_the_gate_lets_it_through(tmp_path, shipped):
+    def shape(k):
+        return case("G13G", (33, 32, k, 1, 1), (4, 32))
+
+    _, ran = problems(shipped, [shape(64)])
+    loose = with_fault(pieces(), "coopmat_gate", "x.shape(-1) % 64 == 0", "x.shape(-1) % 32 == 0")
+    wrong, reached = problems(build(tmp_path, loose, only=ran), [shape(96)])
+    assert reached == ran and wrong

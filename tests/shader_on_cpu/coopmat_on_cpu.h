@@ -1,7 +1,7 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// 8x8 f32 cooperative matrices of subgroup scope for glsl_on_cpu.h. Each of the 32 lanes holds two of the
+// 8x8 f32 and f16 cooperative matrices of subgroup scope for glsl_on_cpu.h. Each of the 32 lanes holds two of the
 // 64 cells, two neighbours of one row. Loads and stores touch each cell once, so the buffer checks see what
 // a GPU would touch.
 
@@ -9,11 +9,17 @@
 
 #include "glsl_on_cpu.h"
 
+// Rounds to nearest even, as the driver does. Vulkan leaves the mode to it.
+using float16_t = _Float16;
+
 struct vec2 {
   float x, y;
 };
 inline uint min(uint a, uint b) {
   return a < b ? a : b;
+}
+inline int findLSB(uint value) {
+  return value == 0 ? -1 : std::countr_zero(value);
 }
 
 constexpr int gl_ScopeSubgroup = 3;
@@ -22,11 +28,13 @@ constexpr int gl_CooperativeMatrixLayoutRowMajor = 0;
 
 template <typename T, int Scope, uint Rows, uint Cols, int Use>
 struct coopmat {
-  static_assert(Rows == 8 && Cols == 8 && std::is_same_v<T, float>);
-  float cell[2]{std::nanf(""), std::nanf("")};
+  static_assert(Rows == 8 && Cols == 8 && (std::is_same_v<T, float> || std::is_same_v<T, float16_t>));
+  T cell[2]{T(std::nanf("")), T(std::nanf(""))};
   coopmat() = default;
-  explicit coopmat(float value) : cell{value, value} {}
-  float& operator[](uint i) { return cell[i]; }
+  explicit coopmat(float value) : cell{T(value), T(value)} {}
+  template <typename From>
+  explicit coopmat(const coopmat<From, Scope, Rows, Cols, Use>& other) : cell{T(other.cell[0]), T(other.cell[1])} {}
+  T& operator[](uint i) { return cell[i]; }
   uint length() const { return 2; }
 };
 
