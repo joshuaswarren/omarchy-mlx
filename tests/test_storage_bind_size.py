@@ -144,6 +144,9 @@ def test_every_array_that_fits_is_bound_with_the_loads_at_its_end(tmp_path):
 
 
 FAULTS = {
+    # The bug that #711 fixed. Software Vulkan does not enforce the range, so only this test sees it.
+    "only the view": ("hi > buffer->bind_size ? buffer->size : buffer->bind_size",
+                      "buffer->size > buffer->bind_size ? hi : buffer->bind_size", "array is cut"),
     "whole block": ("? most : allocated;", "? allocated : allocated;", "array that fits is refused"),
     "only the request": ("? most : allocated;", "? requested : allocated;", "a 16-byte load at the end of the array is cut"),
     "request ignored": ("allocated > limit && requested <= most", "allocated > limit", "array over the limit is bound"),
