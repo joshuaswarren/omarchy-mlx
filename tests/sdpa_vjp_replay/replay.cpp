@@ -900,12 +900,55 @@ void window_mask() {
   }
 }
 
+// Exercise the actual P/dS shader without the finite-only matmul reference.
+// Nonfinite values in masked positions must not leak into dQ or dK through dS.
+void masked_nonfinite() {
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  for (bool causal : {false, true}) {
+    const Case c{1, 1, 2, 4, 1, 1, 2, causal};
+    with_label(c, [&] {
+      const Shape plane{1, 1, c.qL, c.kL};
+      // A masked score must be overwritten, not left in the in-place dS buffer.
+      array scores = operand(plane, {7, 0, 0, causal ? 7.0f : 0.0f, 7, 7, 7, 7}, false);
+      array dp = operand(plane, {inf, 8, 10, causal ? nan : 12, inf, nan, -inf, inf}, false);
+      array lse = operand({1, 1, 2, 1}, {0, -inf}, false);
+      array delta = operand({1, 1, 2, 1}, {2, inf}, false);
+      array p(plane, float32, nullptr, {});
+      p.set_data(std::make_shared<Memory>(p.size()));
+      const std::array<omarchy::ComputeBinding, 5> bindings{
+          binding(scores), binding(dp), binding(lse), binding(delta), binding(p)};
+      omarchy::ComputeParams params{};
+      params.matrix_m = c.qL;
+      params.matrix_n = c.kL;
+      params.matrix_k = 1;
+      params.flags = causal ? 1u : 0u;
+      params.alpha = 0.5f;
+      params.dims = c.kL - c.qL;
+      params.in_strides[0] = c.qL;
+      params.in_strides[1] = c.window;
+      Encoder{}.dispatch_compute(omarchy::ComputeKernel::SdpaVjpDsF32, bindings, params, 1);
+      for (int i = 0; i < c.qL; ++i) {
+        for (int j = 0; j < c.kL; ++j) {
+          const size_t n = i * c.kL + j;
+          const bool visible = i == 0 && c.visible(i, j);
+          const float want_ds = visible ? (dp.memory()->value[n] - 2.0f) * params.alpha : 0.0f;
+          if (scores.memory()->value[n] != want_ds ||
+              !p.memory()->written[n] || p.memory()->value[n] != (visible ? 1.0f : 0.0f)) {
+            fail("incorrect P/dS at row " + std::to_string(i) + ", column " + std::to_string(j));
+          }
+        }
+      }
+    });
+  }
+}
+
 int main(int argc, char** argv) {
   const std::map<std::string, void (*)()> groups{
       {"gradients", gradients},         {"workgroup_edges", workgroup_edges},
       {"grouped_heads", grouped_heads}, {"views", views},
       {"default_tiles", default_tiles}, {"binding_range", binding_range},
-      {"window_mask", window_mask}};
+      {"window_mask", window_mask},     {"masked_nonfinite", masked_nonfinite}};
   auto it = groups.find(argc == 2 ? argv[1] : "");
   if (it == groups.end()) {
     std::cerr << "usage: replay <group>\n";
