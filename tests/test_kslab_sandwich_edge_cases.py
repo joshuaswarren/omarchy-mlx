@@ -57,8 +57,11 @@ def as_cxx(glsl):
     """A shader as C++ for glsl_on_cpu.h. The arithmetic and the indexing stay as they are."""
     glsl = re.sub(r"//[^\n]*", "", glsl)
     glsl = re.sub(r"^#(version|extension)[^\n]*$", "", glsl, flags=re.MULTILINE)
-    glsl, sizes = re.subn(r"layout\(local_size_x = 256\) in;", "static ::cpu::Shader shader;", glsl)
-    assert sizes == 1, "the workgroup size is not 256"
+    glsl, sizes = re.subn(
+        r"layout\(local_size_x = (\d+)\) in;",
+        r"static_assert(::cpu::kLanes == \1);\nstatic ::cpu::Shader shader;", glsl,
+    )
+    assert sizes == 1, "one workgroup size expected"
 
     def buffer(match):
         slot = re.search(r"\bbinding = (\d+)", match[1])[1]
