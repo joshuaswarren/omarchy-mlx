@@ -46,6 +46,8 @@ on:
       - 'tests/test_shaderstats_parity.py'
       - 'scripts/check_compute_kernel_wiring.py'
       - 'tests/test_prefill_decode_kernel_*.py'
+      - 'tests/test_sdpa_vjp_replay.py'
+      - 'tests/sdpa_vjp_replay/**'
       - '.github/workflows/omarchy-syntax.yml'
   pull_request:
     paths: *backend-paths
@@ -100,6 +102,11 @@ jobs:
         # carries the flag. This runs them as subprocesses against a fake mlx
         # that records every call, so the runner needs no MLX.
         run: python3 -m unittest discover -s tests -p test_gdn_seq_pf_tools.py -v
+      - name: Replay the SDPA backward with every memory access checked
+        # The real eval_gpu body and shaders, compiled as C++. Also fails on
+        # what leaves the values right on software Vulkan: harmless reads of
+        # unwritten memory, scratch growth and a wrong binding-range limit.
+        run: python3 -m unittest discover -s tests -p test_sdpa_vjp_replay.py -v
       - name: Prepare patched MLX tree
         run: bash scripts/prepare-mlx.sh
       - name: Configure (CPU-only, omarchy backend, tests on)
@@ -347,7 +354,7 @@ jobs:
         run: |
           set -o pipefail
           python3 scripts/check_compute_kernel_wiring.py
-          python3 -m pytest tests/test_prefill_decode_kernel_contracts.py tests/test_prefill_decode_kernel_spirv.py -v | tee .work/kernel-contracts.out
+          python3 -m pytest tests/test_prefill_decode_kernel_contracts.py tests/test_prefill_decode_kernel_spirv.py tests/test_qmm_split_row_tiles.py -v | tee .work/kernel-contracts.out
           ! grep -qE '[0-9]+ skipped' .work/kernel-contracts.out
       - name: Run vocabulary-tail parity tests (software Vulkan)
         env:
