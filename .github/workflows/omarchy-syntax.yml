@@ -356,6 +356,11 @@ jobs:
           python3 scripts/check_compute_kernel_wiring.py
           python3 -m pytest tests/test_prefill_decode_kernel_contracts.py tests/test_prefill_decode_kernel_spirv.py tests/test_qmm_split_row_tiles.py tests/test_qmm_coopmat_tiles_on_cpu.py tests/test_msl_barrier_lowering.py -v | tee .work/kernel-contracts.out
           ! grep -qE '[0-9]+ skipped' .work/kernel-contracts.out
+      - name: Run the ArgPartition head select on the CPU
+        run: |
+          set -o pipefail
+          python3 -m pytest tests/test_argpartition_head.py tests/test_argpartition_head_on_cpu.py -v | tee .work/head-select.out
+          ! grep -qE '[0-9]+ skipped' .work/head-select.out
       - name: Run vocabulary-tail parity tests (software Vulkan)
         env:
           MLX_OMARCHY_ALLOW_NON_APPLE: "1"
