@@ -26,7 +26,9 @@
 #include <string>
 #include <vector>
 
+#include "mlx/allocator.h"
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/allocator.h"
 #include "mlx/backend/omarchy/capability_sim.h"
 #include "mlx/backend/omarchy/gather_tile_policy.h"
 #include "mlx/backend/omarchy/compute.h"
@@ -39,6 +41,7 @@
 #include "mlx/device.h"
 #include "mlx/fast.h"
 #include "mlx/fast_primitives.h"
+#include "mlx/memory.h"
 #include "mlx/ops.h"
 #include "mlx/random.h"
 #include "mlx/stream.h"
@@ -66,6 +69,7 @@ constexpr const char* kRadvPin32 = "radv-rdna-subgroup64-pin32";
 constexpr const char* kRdna4Radv = "rdna4-radv-coopmat16";
 constexpr const char* kM5G17C = "m5-g17c";
 constexpr const char* kNo16Bit = "no-16bit-storage";
+constexpr const char* kRangeBelowBin = "storage-range-below-bin";
 
 std::string g_profile;
 
@@ -501,6 +505,11 @@ TEST_CASE("capability report is stamped with the active profile") {
     // hardware report.
     CHECK_FALSE(c.shader_int16);
     CHECK_FALSE(c.storage_buffer_16bit_access);
+    CHECK_EQ(c.subgroup_size, h.subgroup_size);
+    CHECK(c.subgroup_operations == h.subgroup_operations);
+  } else if (profile_is(kRangeBelowBin)) {
+    // Only the storage-buffer limit is simulated.
+    CHECK_EQ(c.max_storage_buffer_range, 134217727u);
     CHECK_EQ(c.subgroup_size, h.subgroup_size);
     CHECK(c.subgroup_operations == h.subgroup_operations);
   } else {
@@ -2584,6 +2593,92 @@ TEST_CASE("kvarn k4v2 decode sdpa admits workgroup variants per the device bound
   }
 }
 
+// The allocator rounds sizes above 1 MiB up. An array whose own bytes fit
+// maxStorageBufferRange must work when only the rounded size does not, and
+// every byte of it must be reachable: a range cut too short drops writes
+// without an error on a driver that checks them.
+TEST_CASE("arrays that fit maxStorageBufferRange bind when their allocation does not") {
+  if (g_profile != kRangeBelowBin) {
+    return;
+  }
+  if (!compute_available()) {
+    return;
+  }
+  Stream s = gpu_stream();
+  const size_t limit =
+      omarchy::device().capabilities().max_storage_buffer_range;
+  // The largest array that is bound: whole 16-byte units (storage_bind_size).
+  const int n = static_cast<int>(limit / 16 * 4);
+  REQUIRE(n * sizeof(int32_t) <= limit);
+  REQUIRE(omarchy::round_size(n * sizeof(int32_t)) > limit);
+  // The first item that is not first + its index, or -1.
+  auto first_wrong = [&](const array& a, int32_t first) {
+    omarchy::get_command_encoder(s).synchronize();
+    const int32_t* items = a.data<int32_t>();
+    for (int i = 0; i < static_cast<int>(a.size()); ++i) {
+      if (items[i] != first + i) {
+        return i;
+      }
+    }
+    return -1;
+  };
+
+  SUBCASE("elementwise") {
+    array x = arange(0.0, static_cast<double>(n), 1.0, int32, s);
+    array y = add(x, array(1, int32), s);
+    eval(y);
+    CHECK(first_wrong(y, 1) == -1);
+  }
+
+  // Each copy binds a view of one part of the output and writes that part.
+  // Binding only the view lost the second part (#711).
+  SUBCASE("concatenate") {
+    const int half = n / 2;
+    array lo = arange(0.0, static_cast<double>(half), 1.0, int32, s);
+    array hi = arange(
+        static_cast<double>(half), static_cast<double>(n), 1.0, int32, s);
+    array whole = concatenate({lo, hi}, 0, s);
+    eval(whole);
+    CHECK(first_wrong(whole, 0) == -1);
+  }
+
+  // A recycled block must not keep the size of the array it held before.
+  auto recycled = [&](size_t before, int items) {
+    clear_cache();
+    const void* held = nullptr;
+    {
+      const allocator::Data block = allocator::malloc(before);
+      held = block.buffer().ptr();
+    }
+    array x = arange(0.0, static_cast<double>(items), 1.0, int32, s);
+    eval(x);
+    REQUIRE(x.buffer().ptr() == held);
+    CHECK(first_wrong(x, 0) == -1);
+  };
+  SUBCASE("block that held a smaller array") {
+    const size_t smaller = limit / 16 * 15 + 4096;
+    REQUIRE(
+        omarchy::round_size(smaller) ==
+        omarchy::round_size(n * sizeof(int32_t)));
+    recycled(smaller, n);
+  }
+  // With no closer block in the cache, a small array gets a large one.
+  SUBCASE("small array in a block over the limit") {
+    recycled(limit + limit / 4, n / 8);
+  }
+
+  SUBCASE("an array over the limit is still refused") {
+    std::string message;
+    try {
+      eval(sum(zeros({n + 1}, int32, s), s));
+    } catch (const std::invalid_argument& e) {
+      message = e.what();
+    }
+    CHECK(message.find("maxStorageBufferRange") != std::string::npos);
+    CHECK(sum(array({1, 2, 3}, int32), s).item<int32_t>() == 6);
+  }
+}
+
 TEST_CASE("lmhead q2 screen matches the f64 host bound on every profile") {
   if (!compute_available()) {
     return;
@@ -2688,7 +2783,7 @@ int main(int argc, char** argv) {
                              kSmemPairUnmet, kNoCoopmat, kG13Legacy,
                              kWorkgroup256, kWorkgroup128, kM3G15G,
                              kM3ProG15S, kM3MaxG15C, kNvidiaC16, kRadvPin32,
-                             kRdna4Radv, kM5G17C}) {
+                             kRdna4Radv, kM5G17C, kRangeBelowBin}) {
       if (omarchy::capsim::find(name) == nullptr) {
         std::cerr << "unit: profile missing from registry: " << name
                   << "\n";

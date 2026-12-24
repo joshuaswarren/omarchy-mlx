@@ -1329,7 +1329,8 @@ foreach(_capsim_profile IN ITEMS
             nvidia-c16-coopmat
             radv-rdna-subgroup64-pin32
             rdna4-radv-coopmat16
-            no-16bit-storage)
+            no-16bit-storage
+            storage-range-below-bin)
   add_test(NAME omarchy_capability_sim_tests/${_capsim_profile}
            COMMAND omarchy_capability_sim_tests ${_capsim_profile})
   set_tests_properties(omarchy_capability_sim_tests/${_capsim_profile}
