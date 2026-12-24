@@ -21,6 +21,8 @@ PRIMITIVES = (OMARCHY / "primitives.cpp").read_text(encoding="utf-8")
 COMPUTE_H = (OMARCHY / "compute.h").read_text(encoding="utf-8")
 SHADER = shader("argpartition_head.comp")
 
+# The flag, then the least a device needs: workgroup invocations, workgroup size, bytes of workgroup memory.
+LEAST = (1, 256, 256, 10248)
 KINDS = ("random", "descending", "equal", "few", "zeros", "subnormal", "qsa", "mostly_nan", "special")
 # kind, rows, row length, k, first element of the input and of the output, seed
 CASES = [
@@ -30,8 +32,12 @@ CASES = [
     *(("qsa", 1, n, 512, 0, 0, seed) for n in (16384, 32768, 65536) for seed in range(3)),
     ("qsa", 1, 1 << 20, 512, 0, 0, 0),
 ]
-# Calls that stay with the sort: a short row, k over 512, a row over 2^20.
-DECLINED = [("random", 1, 8192, 512, 0, 0, 0), ("random", 1, 8193, 513, 0, 0, 0), ("random", 1, (1 << 20) + 1, 8, 0, 0, 0)]
+SMALL = ("random", 1, 8193, 8, 0, 0, 0)
+# Calls that stay with the sort: a short row, k over 512, a row over 2^20, the flag off, a device just too small.
+DECLINED = [
+    ("random", 1, 8192, 512, 0, 0, 0), ("random", 1, 8193, 513, 0, 0, 0), ("random", 1, (1 << 20) + 1, 8, 0, 0, 0),
+    (*SMALL, 0, 256, 256, 10248), (*SMALL, 1, 255, 256, 10248), (*SMALL, 1, 256, 255, 10248), (*SMALL, 1, 256, 256, 10247),
+]
 
 
 def build(directory, primitives=PRIMITIVES, glsl=SHADER):
@@ -43,7 +49,10 @@ def build(directory, primitives=PRIMITIVES, glsl=SHADER):
         r"\bshared uint (\w+)([^;]*);",
         r"static uint \1\2; static const bool \1_shared = shader.share(&\1, sizeof(\1));", code,
     )
-    pieces = {"host": host, "shader": code, "compute_params": block(COMPUTE_H, "struct ComputeParams {") + ";"}
+    pieces = {
+        "host": host, "shader": code, "compute_params": block(COMPUTE_H, "struct ComputeParams {") + ";",
+        "index_span": block(COMPUTE_H, "constexpr bool compute_index_span_fits("),
+    }
     for name, text in pieces.items():
         (directory / f"{name}.inc").write_text(text, encoding="utf-8")
     built = subprocess.run(
@@ -57,8 +66,9 @@ def build(directory, primitives=PRIMITIVES, glsl=SHADER):
 
 def reports(program, cases):
     """One report for each case. The sanitizer stops the program at an access outside workgroup memory."""
+    lines = [" ".join(map(str, case if len(case) > 7 else (*case, *LEAST))) for case in cases]
     ran = subprocess.run(
-        [program], input="".join(" ".join(map(str, case)) + "\n" for case in cases),
+        [program], input="\n".join(lines) + "\n",
         capture_output=True, text=True, check=False, timeout=900,
     )
     lines = ran.stdout.splitlines()
@@ -107,6 +117,9 @@ FAULTS = {
         "uint e = exclusive_scan(tid, equal);", ("equal", 1, 8193, 512, 0, 0, 0), HEAD),
     "pick_slots_past_the_end": ("shader", "    if (slot < k) {\n", "    if (slot <= k) {\n", QSA, OUTSIDE),
     "picked_position_kept": ("shader", "    } else if (i >= k) {\n", "    }\n    if (i >= k) {\n", QSA, ONCE),
+    "workgroup_memory_over_the_limit_checked": (
+        "host", "(2048u + 512u + 2u) * 4u", "(2048u + 512u) * 4u", (*SMALL, 1, 256, 256, 10240),
+        "more workgroup memory than the device has"),
     "workgroup_memory_too_small": ("shader", "shared uint s_scan[512];", "shared uint s_scan[511];", QSA, "out of bounds for type"),
 }
 
@@ -130,5 +143,5 @@ def broken(tmp_path_factory):
 @pytest.mark.parametrize("name", FAULTS)
 def test_a_planted_fault_is_reported(broken, shipped, name):
     *_, case, expected = FAULTS[name]
-    assert reports(shipped, [case]) == ["ok"]
+    assert reports(shipped, [case[:7]]) == ["ok"]
     assert broken[name] != ["ok"] and expected in broken[name][-1], broken[name]
