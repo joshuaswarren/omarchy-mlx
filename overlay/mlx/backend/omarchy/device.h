@@ -1285,9 +1285,12 @@ inline bool qmm_swiglu_r1_default(const std::string& device_name) {
 // Shape-scoped R1 admission for G13G (Apple M1): at the R2S19 shapes
 // (n % 1216 == 0, the wave-exact widths that gate the 38-col tile) the
 // plain 256-thread R1S8W2 wins the slot — Qwen3-4B-4bit ctx2048 decode
-// on jwm1, 20 interleaved ABBA pairs: +1.49% median per-pair delta
-// (22.41 -> 22.67 tok/s medians), 14/20 pair wins, identical greedy
-// ids on all 40 legs
+// on jwm1, 20 interleaved ABBA pairs: +1.19% between arm medians
+// (22.41 -> 22.67 tok/s), median per-pair delta +1.49% (14/20 pair
+// wins), but the 95% CI of that median is -0.20%..+2.68% and includes
+// 0 (sign test p=0.058); identical greedy ids on all 40 legs. A
+// pre-registered 40-pair settle run keeps the slot only if the
+// 40-pair interval stays above 0 (receipt Status section).
 // (receipts/2026-12-23-w12-g13g-swiglu-r1-4b.md). The 2026-12-12
 // device-wide retraction stands off-shape: at N=3072 G13G keeps
 // R2S32W2Fast and every other width keeps its chain — the table below
