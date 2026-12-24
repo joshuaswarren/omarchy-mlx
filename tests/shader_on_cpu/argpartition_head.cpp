@@ -82,6 +82,7 @@ inline uint32_t checked_item_offset(const array& a, size_t, const char*, const a
 
 namespace omarchy {
 #include "compute_params.inc"
+#include "index_span.inc"
 enum class ComputeKernel { ArgPartitionHeadF32 };
 using ComputeBinding = const cpu::array*;
 struct Capabilities {
@@ -93,11 +94,9 @@ struct Device {
   Capabilities caps;
   const Capabilities& capabilities() const { return caps; }
 };
+inline bool flag = true;
 inline bool env_flag(const char*) {
-  return true;
-}
-inline bool compute_index_span_fits(uint64_t offset, uint64_t count) {
-  return offset + count <= std::numeric_limits<uint32_t>::max();
+  return flag;
 }
 struct CommandEncoder {
   Device dev;
@@ -110,6 +109,13 @@ struct CommandEncoder {
   void dispatch_compute(
       ComputeKernel, const std::array<ComputeBinding, 5>& bindings, const ComputeParams& params, uint32_t x, uint32_t y) {
     ++dispatches;
+    size_t shared = 0;
+    for (auto [data, size] : head::shader.shared) {
+      shared += size;
+    }
+    if (shared > dev.caps.max_compute_shared_memory_size) {
+      cpu::fault("more workgroup memory than the device has");
+    }
     std::vector<uint> order;
     if (y == 1) {
       order.resize(x);
@@ -153,7 +159,8 @@ float element(const std::string& kind, int i, int n, std::mt19937& random) {
   std::exit(2);
 }
 
-// One case for each line: kind, rows, row length, k, first element of the input and of the output, seed.
+// One case for each line: kind, rows, row length, k, first element of the input and of the output, seed,
+// then the flag and the device's workgroup invocations, workgroup size and workgroup memory.
 // Prints "ok", "sort" when the host declines, or what is wrong.
 int main() {
   for (std::string line; std::getline(std::cin, line);) {
@@ -162,7 +169,10 @@ int main() {
     size_t rows, src_first, out_first;
     int n, k;
     omarchy::CommandEncoder encoder;
-    in >> kind >> rows >> n >> k >> src_first >> out_first >> encoder.seed;
+    auto& caps = encoder.dev.caps;
+    in >> kind >> rows >> n >> k >> src_first >> out_first >> encoder.seed >> omarchy::flag >>
+        caps.max_compute_work_group_invocations >> caps.max_compute_work_group_size[0] >>
+        caps.max_compute_shared_memory_size;
     std::mt19937 random(encoder.seed);
     array src(rows * n, float32, src_first), out(rows * n, uint32, out_first);
     src.set_data({src.nbytes()});
