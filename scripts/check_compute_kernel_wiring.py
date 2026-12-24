@@ -20,7 +20,9 @@ This gate re-derives those sets from the tree and fails when:
   4. a referenced value has no dispatch row and is not a sentinel (Custom,
      Count): create_pipeline() would throw invalid_argument at runtime;
   5. a target name ending in _r<N> lacks -DROWS_PER_SLOT=<N> on its build
-     line (spec-constant/name drift).
+     line (spec-constant/name drift);
+  6. a shader_bytes() row pairs one blob with the size of another: the module
+     is cut short, or read past its end.
 
 INFO only (exit 0): declared values with no dispatch row and no reference.
 These are dead entries kept for the append-only GPU-profile id convention;
@@ -56,6 +58,7 @@ REF_RE = re.compile(r"ComputeKernel::([A-Za-z_]\w*)")
 SWITCH_HEAD_RE = re.compile(r"ShaderBytes shader_bytes\(ComputeKernel kernel\) \{")
 CASE_RE = re.compile(r"case ComputeKernel::([A-Za-z_]\w*):")
 RETURN_RE = re.compile(r"return \{\s*(\w+),")
+BLOB_SIZE_RE = re.compile(r"return\s*\{\s*(\w+),\s*(\w+)_size\s*\}")
 SHADER_RE = re.compile(r"omarchy_shader\(\s*(\w+)\s+([^)]*)\)")
 ROWS_PER_SLOT_RE = re.compile(r"_r(\d+)$")
 
@@ -379,6 +382,14 @@ def main():
         failures.append(
             "_r<N> shader targets with wrong ROWS_PER_SLOT spec constant:\n    " +
             "\n    ".join(bad_spec))
+
+    wrong_size = [
+        "%s with %s_size" % (blob, size)
+        for blob, size in BLOB_SIZE_RE.findall(cpp_text) if blob != size]
+    if wrong_size:
+        failures.append(
+            "dispatch rows with the size of another blob:\n    " +
+            "\n    ".join(wrong_size))
 
     dead = sorted(declared - set(covered) - set(break_only) - set(refs))
     dead = [v for v in dead if v not in SENTINELS]

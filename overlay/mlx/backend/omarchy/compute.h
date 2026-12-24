@@ -3358,6 +3358,25 @@ enum class ComputeKernel : uint16_t {
   // Fused post-norm + residual add + pre-norm
   // (rms_norm_sandwich.comp; fast::RMSNormSandwich).
   RmsNormSandwichBF16,
+  // Tiled SDPA backward and its sliding window (upstream #5214): the tile
+  // accumulate and the training forward's window mask. Appended before Count
+  // so kernel ids stay stable.
+  SdpaVjpAccumF32,
+  SdpaVjpWindowMaskF32,
+  // Hypot (elementwise.comp -DHYPOT_ONLY).
+  ElementwiseHypotF32,
+  ElementwiseHypotF16,
+  ElementwiseHypotBF16,
+  // PLAIN_KV twins of the KV_HEADS=1 Q_CHUNK=8 causal flash kernels
+  // (shaders/sdpa_prefill_flash_causal_coopmat.comp): K and V read with plain
+  // indexing, bit-identical. Appended before Count so kernel ids stay stable.
+  SdpaCausalFlashCoopmatBF16Qchunk8PlainKv,
+  SdpaCausalFlashCoopmatBF16Qchunk8TailPlainKv,
+  SdpaCausalFlashCoopmatBF16Qchunk8RsPlainKv,
+  SdpaCausalFlashCoopmatBF16Qchunk8RsTailPlainKv,
+  // norm_add_norm.comp: RMSNorm + residual add (+ next RMSNorm) in one dispatch.
+  NormAddBF16,
+  NormAddNormBF16,
   // Load-ahead twins of the K64 FullM / ShiftM prefill tiles (qmm_coopmat.comp
   // -DA_AHEAD), bit-identical. Appended before Count so earlier ComputeKernel
   // ids stay stable.

@@ -604,6 +604,26 @@ float safe_tanh(float x) {
   return abs(x) > 20.0 ? sign(x) : tanh(x);
 }
 
+#ifdef HYPOT_ONLY
+// Upstream Hypot, scaled by the larger magnitude so the squares neither
+// overflow nor underflow. An infinite operand wins over NaN, as in C. A
+// separate build: the shared operation switch stays byte-identical.
+float hypot_impl(float x, float y) {
+  if (isinf(x) || isinf(y)) {
+    return uintBitsToFloat(0x7f800000u);
+  }
+  if (isnan(x) || isnan(y)) {
+    return uintBitsToFloat(0x7fc00000u);
+  }
+  float larger = max(abs(x), abs(y));
+  if (larger == 0.0) {
+    return 0.0;
+  }
+  float ratio = min(abs(x), abs(y)) / larger;
+  return larger * sqrt(1.0 + ratio * ratio);
+}
+#endif
+
 void main() {
   uint index = gl_GlobalInvocationID.x;
   uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
@@ -632,6 +652,8 @@ void main() {
     float rhs = MATERIALIZE(LOAD_VALUE(input_b.values[rhs_index]));
 #ifdef LOWERED_POWER
     float value = float_power(lhs, rhs);
+#elif defined(HYPOT_ONLY)
+    float value = hypot_impl(lhs, rhs);
 #else
     float value;
 #ifndef LITE

@@ -1015,6 +1015,18 @@ struct CastNormPair {
   enum class State : uint8_t { pending, done, failed } state{State::pending};
 };
 
+// A planned RMSNorm -> residual Add (-> RMSNorm) fold: a private single-use
+// bf16 RMSNorm feeds a same-shape Add, and optionally one RMSNorm reads the
+// sum. One NormAddBF16 / NormAddNormBF16 dispatch at the first norm's tape
+// position writes the sum and the second norm; the first norm never
+// materializes. failed un-plans and every node takes its ordinary path.
+struct NormAddFold {
+  array pre;
+  array add;
+  std::optional<array> norm;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+};
+
 // A planned MessageGate channel batch: the three pre/post pairs of one
 // gate triple, pending until the first pre's eval fires both x3
 // dispatches, then done; failed un-plans and every node takes the
@@ -1703,6 +1715,8 @@ struct EagerFusionState {
   std::vector<NormNormPair> norm_norm_pairs;
   TapeIndex<size_t> cast_norm_roles;
   std::vector<CastNormPair> cast_norm_pairs;
+  TapeIndex<size_t> norm_add_roles;
+  std::vector<NormAddFold> norm_adds;
   TapeIndex<size_t> rope_norm_skip_roles;
   TapeIndex<size_t> rope_norm_roles;
   std::vector<RopeNormFold> rope_norms;
@@ -1812,6 +1826,7 @@ struct EagerFusionState {
       add_norm_roles.track_ = &role_members;
       norm_norm_roles.track_ = &role_members;
       cast_norm_roles.track_ = &role_members;
+      norm_add_roles.track_ = &role_members;
       rope_norm_skip_roles.track_ = &role_members;
       rope_norm_roles.track_ = &role_members;
       prologue_skip_roles.track_ = &role_members;
@@ -1898,6 +1913,7 @@ struct EagerFusionState {
     gdn_conv_roles.prepare(tape_size);
     norm_norm_roles.prepare(tape_size);
     cast_norm_roles.prepare(tape_size);
+    norm_add_roles.prepare(tape_size);
   }
 
   // Called when the scope ends and the state returns to the pool: drops
@@ -1916,6 +1932,7 @@ struct EagerFusionState {
     add_norm_pairs.clear();
     norm_norm_pairs.clear();
     cast_norm_pairs.clear();
+    norm_adds.clear();
     rope_norms.clear();
     prologue_folds.clear();
     gdn_ba_folds.clear();
@@ -2778,6 +2795,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_OUTGATE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_TRANSPOSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ADD_NORM_FUSE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_NORM_ADD_NORM"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROPE_NORM_FOLD"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE_ROPE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SDPA_ONLINE"));
@@ -3225,6 +3243,12 @@ struct CastNormPairTmpl {
   uint32_t norm_idx{0};
 };
 
+struct NormAddTmpl {
+  uint32_t pre_idx{0};
+  uint32_t add_idx{0};
+  std::optional<uint32_t> norm_idx;
+};
+
 struct RopeNormTmpl {
   uint32_t norm_idx{0};
   uint32_t rope_idx{0};
@@ -3456,6 +3480,7 @@ struct FoldPlanTemplate {
   std::vector<AddNormPairTmpl> add_norm_pairs;
   std::vector<NormNormPairTmpl> norm_norm_pairs;
   std::vector<CastNormPairTmpl> cast_norm_pairs;
+  std::vector<NormAddTmpl> norm_adds;
   std::vector<RopeNormTmpl> rope_norms;
   std::vector<PrologueFoldTmpl> prologue_folds;
   std::vector<GdnInProjBaTmpl> gdn_ba_folds;
@@ -3927,6 +3952,25 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       return std::nullopt;
     }
     tmpl.cast_norm_pairs.push_back(CastNormPairTmpl{*c_idx, *n_idx});
+  }
+
+  // 7d. RMSNorm -> residual Add (-> RMSNorm) folds.
+  tmpl.norm_adds.reserve(state.norm_adds.size());
+  for (const auto& f : state.norm_adds) {
+    auto p_idx = find_tape_pos(f.pre.id(), id_map);
+    auto a_idx = find_tape_pos(f.add.id(), id_map);
+    if (!p_idx || !a_idx) {
+      return std::nullopt;
+    }
+    NormAddTmpl nt{*p_idx, *a_idx, std::nullopt};
+    if (f.norm) {
+      auto n_idx = find_tape_pos(f.norm->id(), id_map);
+      if (!n_idx) {
+        return std::nullopt;
+      }
+      nt.norm_idx = *n_idx;
+    }
+    tmpl.norm_adds.push_back(nt);
   }
 
   // 8. RMSNorm -> RoPE folds.
@@ -5098,6 +5142,26 @@ bool instantiate_fold_plan(
     state.cast_norm_roles.put_if_absent(cast.id(), pi);
     state.cast_norm_roles.put_if_absent(norm.id(), pi);
     state.cast_norm_pairs.push_back(CastNormPair{{cast, norm}});
+  }
+
+  // 7d replay. RMSNorm -> residual Add (-> RMSNorm) folds: refuse the whole
+  // template when the first norm grew a second reader.
+  state.norm_adds.reserve(tmpl.norm_adds.size());
+  for (size_t fi = 0; fi < tmpl.norm_adds.size(); ++fi) {
+    const auto& ft = tmpl.norm_adds[fi];
+    const array& pre = tape[ft.pre_idx];
+    const array& add = tape[ft.add_idx];
+    if (!rope_norm_fold_node_private(pre, 1)) {
+      return false;
+    }
+    NormAddFold fold{pre, add, std::nullopt};
+    state.norm_add_roles.put_if_absent(pre.id(), fi);
+    state.norm_add_roles.put_if_absent(add.id(), fi);
+    if (ft.norm_idx) {
+      fold.norm = tape[*ft.norm_idx];
+      state.norm_add_roles.put_if_absent(fold.norm->id(), fi);
+    }
+    state.norm_adds.push_back(std::move(fold));
   }
 
   // 8. RMSNorm -> RoPE folds (revalidate view contiguity/offset).
@@ -9774,6 +9838,77 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       state->sdpa_transpose_plans.emplace(sdpa.id(), index);
       state->sdpa_transpose_skip_roles.emplace(node.id(), index);
       claimed.put_if_absent(node.id(), 1);
+    }
+  }
+
+  // RMSNorm -> residual Add (-> RMSNorm) folds: the residual step of layers
+  // that norm the output of a sub-layer (Gemma-4). The first norm must be
+  // private to the add. norm_add_fold_enabled holds the device and width
+  // gate, so a width the Apple-tree norm serves keeps its add+norm pair
+  // below. MLX_OMARCHY_NORM_ADD_NORM=0 plans nothing.
+  {
+    std::unordered_map<std::uintptr_t, const array*> next_norm;
+    auto plain_norm = [&](const array& n) {
+      return is_op(&n, typeid(fast::RMSNorm)) && n.dtype() == bfloat16 &&
+          n.ndim() > 0 && n.size() > 0 && n.inputs().size() == 2 &&
+          n.inputs()[0].dtype() == bfloat16 &&
+          n.inputs()[0].shape() == n.shape() &&
+          n.inputs()[1].dtype() == bfloat16 &&
+          n.inputs()[1].size() == static_cast<size_t>(n.shape(-1)) &&
+          !claimed.count(n.id());
+    };
+    for (const auto& node : tape) {
+      if (plain_norm(node) && is_op(&node.inputs()[0], typeid(Add))) {
+        next_norm.emplace(node.inputs()[0].id(), &node);
+      }
+    }
+    for (const auto& node : tape) {
+      if (!is_op(&node, typeid(Add)) || node.dtype() != bfloat16 ||
+          node.ndim() == 0 || node.inputs().size() != 2 ||
+          claimed.count(node.id())) {
+        continue;
+      }
+      const array* pre = nullptr;
+      for (int side = 1; side >= 0 && pre == nullptr; --side) {
+        const array& in = node.inputs()[side];
+        const array& other = node.inputs()[1 - side];
+        if (!plain_norm(in) || in.shape() != node.shape() ||
+            other.dtype() != bfloat16 || other.shape() != node.shape() ||
+            other.id() == in.id() ||
+            in.primitive().stream() != node.primitive().stream()) {
+          continue;
+        }
+        auto* u = uses.find(in.id());
+        if (u != nullptr && *u == 1 && rope_norm_fold_node_private(in, 1)) {
+          pre = &in;
+        }
+      }
+      if (pre == nullptr) {
+        continue;
+      }
+      const size_t row_length = node.shape(-1);
+      if (!norm_add_fold_enabled(
+              node.primitive().stream(),
+              row_length,
+              node.size() / row_length)) {
+        continue;
+      }
+      NormAddFold fold{*pre, node, std::nullopt};
+      auto it = next_norm.find(node.id());
+      if (it != next_norm.end() && !claimed.count(it->second->id()) &&
+          it->second->primitive().stream() == node.primitive().stream()) {
+        fold.norm = *it->second;
+      }
+      const size_t index = state->norm_adds.size();
+      state->norm_add_roles.put_if_absent(pre->id(), index);
+      state->norm_add_roles.put_if_absent(node.id(), index);
+      claimed.put_if_absent(pre->id(), 1);
+      claimed.put_if_absent(node.id(), 1);
+      if (fold.norm) {
+        state->norm_add_roles.put_if_absent(fold.norm->id(), index);
+        claimed.put_if_absent(fold.norm->id(), 1);
+      }
+      state->norm_adds.push_back(std::move(fold));
     }
   }
 
@@ -15848,6 +15983,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.reshape_redirect_roles, id) ||
         in_idx(es.rope_pair_roles, id) || in_idx(es.add_norm_roles, id) ||
         in_idx(es.norm_norm_roles, id) || in_idx(es.cast_norm_roles, id) ||
+        in_idx(es.norm_add_roles, id) ||
         in_idx(es.rope_norm_roles, id) ||
         in_idx(es.prologue_fold_roles, id) || in_idx(es.gdn_ba_roles, id) ||
         in_idx(es.moe_wsum_roles, id) || in_idx(es.moe_router_roles, id) ||
@@ -17201,6 +17337,20 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       std::fprintf(stderr, "[nn-pair] dispatch fired=%d\n", fired ? 1 : 0);
     }
     return pair.state == NormNormPair::State::done;
+  }
+  if (auto norm_add = eager_state->norm_add_roles.find(node.id());
+      norm_add != nullptr) {
+    auto& fold = eager_state->norm_adds[*norm_add];
+    if (fold.state == NormAddFold::State::pending) {
+      // A settle pass may already have evaluated the outputs.
+      const bool settled = fold.add.status() == array::Status::evaluated &&
+          (!fold.norm || fold.norm->status() == array::Status::evaluated);
+      const bool fired = settled ||
+          dispatch_norm_add_fold(
+              fold.pre, fold.add, fold.norm ? &*fold.norm : nullptr, stream);
+      fold.state = fired ? NormAddFold::State::done : NormAddFold::State::failed;
+    }
+    return fold.state == NormAddFold::State::done;
   }
   if (auto cast_norm = eager_state->cast_norm_roles.find(node.id());
       cast_norm != nullptr) {

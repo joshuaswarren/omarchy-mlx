@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -5789,7 +5790,8 @@ TEST_CASE("rms_norm_sandwich is bit-exact against the composed norms") {
     eval(got);
     // One dispatch, and it is the fused kernel: a fallback would compare the
     // composed graph with itself.
-    if (h.flags().row_contiguous && residual.flags().row_contiguous) {
+    if (h.flags().row_contiguous && residual.flags().row_contiguous &&
+        post_w.flags().row_contiguous && pre_w.flags().row_contiguous) {
       CHECK_EQ(dispatches() - before, static_cast<uint64_t>(1));
     }
     CHECK_EQ(last_kernel(), fused_kernel);
@@ -5882,6 +5884,38 @@ TEST_CASE("rms_norm_sandwich is bit-exact against the composed norms") {
       pre_w,
       1.0f,
       "transposed");
+  check(
+      wide,
+      res,
+      slice(
+          bf16(size_t{2} * dims, Shape{2 * dims}, 71, 0.4f),
+          Shape{1},
+          Shape{2 * dims},
+          Shape{2},
+          stream),
+      slice(
+          bf16(size_t{3} * dims, Shape{3 * dims}, 73, 0.4f),
+          Shape{0},
+          Shape{3 * dims},
+          Shape{3},
+          stream),
+      1.0f,
+      "strided weights");
+  // One element per row: +inf, -inf, NaN, a value whose square overflows,
+  // and a row that stays finite.
+  std::vector<float> special(size_t{5} * dims, 0.75f);
+  const float inf = std::numeric_limits<float>::infinity();
+  special[255] = inf;
+  special[dims + 256] = -inf;
+  special[2 * dims + 1023] = std::numeric_limits<float>::quiet_NaN();
+  special[3 * dims + dims - 1] = 1e30f;
+  check(
+      astype(array(special.begin(), Shape{5, dims}, float32), bfloat16, stream),
+      slice(res, {0, 0}, {5, dims}, stream),
+      post_w,
+      pre_w,
+      1.0f,
+      "infinities and NaNs");
   check(
       zeros({2, dims}, bfloat16, stream),
       zeros({2, dims}, bfloat16, stream),
