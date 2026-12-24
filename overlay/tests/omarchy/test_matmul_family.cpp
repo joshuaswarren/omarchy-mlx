@@ -8355,9 +8355,9 @@ TEST_CASE("load-ahead prefill tiles: default parts, env override, kernel map") {
     omarchy::env_note_eval();
     const K weights_ahead =
         t.shipped == K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM
-        ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMWAhead
+        ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMEarly
         : t.shipped == K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM
-        ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMWAhead
+        ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMEarly
         : t.ahead;
     CHECK(qmm_load_ahead_kernel(g14c, t.shipped) == weights_ahead);
   }
@@ -8445,9 +8445,9 @@ TEST_CASE("QmmPrefillCoopmat load-ahead tiles are bit-identical to coopMatLoad")
             static_cast<int64_t>(
                 m % 128 == 0
                     ? omarchy::ComputeKernel::
-                          QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMWAhead
+                          QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMEarly
                     : omarchy::ComputeKernel::
-                          QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMWAhead));
+                          QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMEarly));
         REQUIRE_EQ(shipped.first.size(), weights.first.size());
         CHECK(
             std::memcmp(

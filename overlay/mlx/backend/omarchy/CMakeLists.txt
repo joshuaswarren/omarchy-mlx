@@ -1251,8 +1251,8 @@ omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms_ahead ${_QDQ_BASE}
   -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1 -DFUSED_SWIGLU=1 -DA_AHEAD=1)
 # The two 128-row GM=4 load-ahead tiles with the chunk's weight loads and first
 # A block requested one phase early as well. Opt-in, same k chain.
-omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_wahead ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DA_AHEAD=1 -DW_AHEAD=1)
-omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_wahead ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1 -DA_AHEAD=1 -DW_AHEAD=1)
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_early ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DEARLY_LOADS=1)
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_early ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1 -DEARLY_LOADS=1)
 omarchy_shader(qmm_fma_f16 shaders/qmm_fma.comp)
 omarchy_shader(qmm_fma_precise_f16 shaders/qmm_fma.comp -DPRECISE_ACCUM=1)
 omarchy_shader(qmm_fma_bf16 shaders/qmm_fma.comp -DUSE_BF16=1)

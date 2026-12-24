@@ -13,7 +13,7 @@ case "${1:-}" in
     mkdir -p "$OUT"
     for tile in fm fms; do
       shift_m=""; [ $tile = fms ] && shift_m="-DSHIFT_M=1"
-      for arm in shipped: ahead:-DA_AHEAD=1 "wahead:-DA_AHEAD=1 -DW_AHEAD=1"; do
+      for arm in shipped: ahead:-DA_AHEAD=1 "early:-DEARLY_LOADS=1"; do
         out=$OUT/${tile}_${arm%%:*}.spv
         glslc -O --target-env=vulkan1.3 $FLAGS $shift_m ${arm#*:} "$S" -o "$out"
         spirv-val --target-env vulkan1.3 "$out"
@@ -29,7 +29,7 @@ case "${1:-}" in
       for spec in "fm 2048 12288 4096" "fm 2048 4096 12288" "fm 512 12288 4096" "fms 2000 12288 4096" "fms 511 12288 4096"; do
         read -r tile m n k <<<"$spec"
         timeout 120 "$OUT/tile_bench" "$m" "$n" "$k" "${ROUNDS:-8}" "$DEVICE" \
-          "$OUT/${tile}_shipped.spv:128:32:4" "$OUT/${tile}_ahead.spv:128:32:4" "$OUT/${tile}_wahead.spv:128:32:4"
+          "$OUT/${tile}_shipped.spv:128:32:4" "$OUT/${tile}_ahead.spv:128:32:4" "$OUT/${tile}_early.spv:128:32:4"
       done
     done
     ;;

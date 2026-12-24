@@ -455,7 +455,7 @@ inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
 // 64-row tile on G13G (which runs STEP_K=32 at 64 rows), every tile on G13C
 // (receipts/2026-12-23-g14c-qmm-load-ahead, 2026-12-24-g13-qmm-load-ahead).
 // MLX_OMARCHY_QMM_LOAD_AHEAD=1/0 overrides; 2 is 1 with the 128-row GM=4 tiles
-// also requesting each chunk's weights early (W_AHEAD), on no part by default.
+// also requesting each chunk's weights early (EARLY_LOADS), on no part by default.
 // Pure.
 inline omarchy::ComputeKernel qmm_load_ahead_kernel(
     const std::string& device_name,
@@ -501,9 +501,9 @@ inline omarchy::ComputeKernel qmm_load_ahead_kernel(
     if (env[0] == '2') {
       switch (kernel) {
         case K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM:
-          return K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMWAhead;
+          return K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMEarly;
         case K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM:
-          return K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMWAhead;
+          return K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMEarly;
         default:
           return ahead;
       }
