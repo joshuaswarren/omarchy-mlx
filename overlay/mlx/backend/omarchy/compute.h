@@ -3374,6 +3374,9 @@ enum class ComputeKernel : uint16_t {
   SdpaCausalFlashCoopmatBF16Qchunk8TailPlainKv,
   SdpaCausalFlashCoopmatBF16Qchunk8RsPlainKv,
   SdpaCausalFlashCoopmatBF16Qchunk8RsTailPlainKv,
+  // norm_add_norm.comp: RMSNorm + residual add (+ next RMSNorm) in one dispatch.
+  NormAddBF16,
+  NormAddNormBF16,
   Count,
 };
 
