@@ -15082,6 +15082,29 @@ inline omarchy::ComputeParams qmm_pack_batch_rows(
   return packed;
 }
 
+// Rows per piece dispatch_qmm_out_rows uses for this call, 0 when the call
+// stays whole. A route that needs whole row tiles must ask here: a batch
+// with shared weights is packed first, so it can split although each of its
+// matrices fits. Calls that keep a batch after packing have per-batch
+// w/scales and address output by batch strides, so they never split.
+inline uint32_t qmm_out_rows_per_piece(
+    omarchy::CommandEncoder& encoder,
+    const array& out,
+    std::span<const omarchy::ComputeBinding> bindings,
+    const omarchy::ComputeParams& params) {
+  const omarchy::ComputeParams packed = qmm_pack_batch_rows(params);
+  if (packed.shape[0] > 1u || bindings.empty()) {
+    return 0u;
+  }
+  const auto& caps = encoder.device().capabilities();
+  return omarchy::qmm_out_row_split(
+      packed.matrix_m,
+      uint64_t(packed.matrix_n) * out.itemsize(),
+      bindings.back().offset + uint64_t(packed.output_offset) * out.itemsize(),
+      caps.max_storage_buffer_range,
+      std::max<uint64_t>(16ull, caps.min_storage_buffer_offset_alignment));
+}
+
 template <typename Fire>
 void dispatch_qmm_out_rows(
     omarchy::CommandEncoder& encoder,
@@ -15089,28 +15112,17 @@ void dispatch_qmm_out_rows(
     std::span<const omarchy::ComputeBinding> bindings,
     const omarchy::ComputeParams& params,
     Fire&& fire) {
-  const auto& caps = encoder.device().capabilities();
-  const uint64_t align = std::max<uint64_t>(
-      16ull, caps.min_storage_buffer_offset_alignment);
   const omarchy::ComputeParams packed = qmm_pack_batch_rows(params);
-  const uint64_t row_bytes = uint64_t(packed.matrix_n) * out.itemsize();
-  const uint64_t out_byte_start =
-      bindings.empty()
-          ? 0u
-          : bindings.back().offset + uint64_t(packed.output_offset) * out.itemsize();
-  const uint32_t rows_per = omarchy::qmm_out_row_split(
-      packed.matrix_m,
-      row_bytes,
-      out_byte_start,
-      caps.max_storage_buffer_range,
-      align);
-  // Calls that still carry a batch here have per-batch w/scales and
-  // address output by batch strides, not rows, so row chunking cannot
-  // apply; they fall through to the unsplit dispatch below.
-  if (rows_per == 0u || packed.shape[0] > 1u || bindings.empty()) {
+  const uint32_t rows_per =
+      qmm_out_rows_per_piece(encoder, out, bindings, params);
+  if (rows_per == 0u) {
     fire(bindings, packed);
     return;
   }
+  const auto& caps = encoder.device().capabilities();
+  const uint64_t row_bytes = uint64_t(packed.matrix_n) * out.itemsize();
+  const uint64_t out_byte_start = bindings.back().offset +
+      uint64_t(packed.output_offset) * out.itemsize();
   std::vector<omarchy::ComputeBinding> chunk_bindings(
       bindings.begin(), bindings.end());
   for (uint32_t r0 = 0u; r0 < packed.matrix_m; r0 += rows_per) {
@@ -18937,22 +18949,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // dispatch_qmm_out_rows below can split a large call into
       // rows_per-row chunks whose tail keeps the remainder, so the
       // per-chunk matrix_m can stop being a multiple of the 16-row
-      // tile even when the call's is. The route is safe only when no
-      // split applies or every chunk stays a whole number of tiles
-      // (batched calls never split).
-      const uint64_t out_align = std::max<uint64_t>(
-          16ull, icaps.min_storage_buffer_offset_alignment);
-      const uint64_t out_byte_start =
-          bindings.empty()
-              ? 0u
-              : bindings.back().offset +
-                    uint64_t(params.output_offset) * out.itemsize();
-      const uint32_t rows_per = omarchy::qmm_out_row_split(
-          params.matrix_m,
-          uint64_t(params.matrix_n) * out.itemsize(),
-          out_byte_start,
-          icaps.max_storage_buffer_range,
-          out_align);
+      // tile even when the call's is. The dispatch below picks the tile
+      // per chunk, and the large and S16 tiles take any row count.
+      const uint32_t rows_per =
+          qmm_out_rows_per_piece(encoder, out, bindings, params);
       const bool intel_reachable =
           icaps.cooperative_matrix_bf16 && icaps.subgroup_size == 32u &&
           omarchy::cooperative_matrix_advertises(
@@ -19081,19 +19081,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         x.ndim() >= 2 && x.shape(-2) > 1 &&
         omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr) {
       const auto& rcaps = encoder.device().capabilities();
-      const uint64_t out_align = std::max<uint64_t>(
-          16ull, rcaps.min_storage_buffer_offset_alignment);
-      const uint64_t out_byte_start =
-          bindings.empty()
-              ? 0u
-              : bindings.back().offset +
-                    uint64_t(params.output_offset) * out.itemsize();
-      const uint32_t rows_per = omarchy::qmm_out_row_split(
-          params.matrix_m,
-          uint64_t(params.matrix_n) * out.itemsize(),
-          out_byte_start,
-          rcaps.max_storage_buffer_range,
-          out_align);
+      const uint32_t rows_per =
+          qmm_out_rows_per_piece(encoder, out, bindings, params);
       const bool wave64_capable =
           rcaps.subgroup_size == 64u || rcaps.subgroup_size_64_admitted;
       const bool coopmat16_shape = omarchy::cooperative_matrix_advertises(
@@ -19109,8 +19098,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           omarchy::qmm_prefill_coopmat_shape_f16x16());
       const bool coopmat16_reachable =
           wave64_capable && coopmat16_shape &&
-          (params.shape[0] > 1u || rows_per == 0u ||
-           (rows_per % 16u) == 0u) &&
+          // Whole tiles only: a partial one reads x past its last row.
+          (rows_per == 0u || (rows_per % 16u) == 0u) &&
           // w_s 16x32 bf16 dequant tile + one 16x16 f32 drain block.
           (16u * 32u * 2u + 16u * 16u * 4u) <=
               rcaps.max_compute_shared_memory_size &&
@@ -19804,25 +19793,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       intel_f16_shape.result = omarchy::CoopmatType::Float32;
       intel_f16_shape.scope = omarchy::CoopmatScope::Subgroup;
       intel_f16_shape.saturating = false;
-      const uint64_t out_align = std::max<uint64_t>(
-          16ull, icaps.min_storage_buffer_offset_alignment);
-      const uint64_t out_byte_start =
-          bindings.empty()
-              ? 0u
-              : bindings.back().offset +
-                    uint64_t(params.output_offset) * out.itemsize();
-      const uint32_t rows_per = omarchy::qmm_out_row_split(
-          params.matrix_m,
-          uint64_t(params.matrix_n) * out.itemsize(),
-          out_byte_start,
-          icaps.max_storage_buffer_range,
-          out_align);
+      const uint32_t rows_per =
+          qmm_out_rows_per_piece(encoder, out, bindings, params);
       const bool intel_f16_reachable =
           icaps.subgroup_size == 32u &&
           omarchy::cooperative_matrix_advertises(
               icaps.cooperative_matrix_shapes, intel_f16_shape) &&
-          (params.shape[0] > 1u || rows_per == 0u ||
-           (rows_per % 16u) == 0u) &&
+          // Whole tiles only: a partial one reads x past its last row.
+          (rows_per == 0u || (rows_per % 16u) == 0u) &&
           (16u * 32u * 2u + 8u * 16u * 4u) <=
               icaps.max_compute_shared_memory_size &&
           (params.lhs_offset & 7u) == 0u &&
@@ -19844,7 +19822,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                   cp,
                   std::min((cp.matrix_n + 31u) / 32u,
                            omarchy::kMaxComputeGroupCountX),
-                  std::min(cp.matrix_m / tile_rows,
+                  std::min((cp.matrix_m + tile_rows - 1u) / tile_rows,
                            omarchy::kMaxComputeGroupCountX),
                   1u);
             });
