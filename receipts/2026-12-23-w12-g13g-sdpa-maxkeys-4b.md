@@ -1,4 +1,4 @@
-# G13G: SDPA_ONLINE_MAX_KEYS 2304 cap confirmed from above (4B, 4261 keys)
+# G13G: SDPA_ONLINE_MAX_KEYS 2304 cap held from above (4B, 4261 keys)
 
 Lab host: jwm1-linux (13-inch M1, T8103), kernel `7.3.0-6-1-ARCH`.
 GPU = `Apple M1 (G13G B1)`, Asahi Vulkan ICD
@@ -47,12 +47,17 @@ on all 16 legs — the forced-online route is bit-exact, just slower.
 
 ## Verdict
 
-No device-gate change: the 2304 cap is a measured optimum, not a
-leftover. Somewhere between 2304 and 4261 keys the redundant KV
-re-reads of the single-dispatch route overtake its dispatch savings
-on the 8-core part (same crossover shape G13C documented at ctx
-4096, -7.25%). The G13G comment in `device.h` now records the upper
-measurement so the next sweep does not re-test this direction.
+No device-gate change. The forced-online route shows no gain at
+4261 keys: the cap wins 5 of 8 pairs (chance alone gives that or
+better in 36 of 100 cases), the pair median is -1.97%, and single
+pairs run from -5.9% to +3.5%. The 2304 cap therefore stays, but
+eight pairs with this spread do not settle whether the cap is
+optimal — only that this direction showed no win at this depth.
+The likely cause (unverified) is that the redundant KV re-reads of
+the single-dispatch route overtake its dispatch savings on the
+8-core part; G13C documented the same crossover shape at ctx 4096
+(-7.25%). The G13G comment in `device.h` records the upper
+measurement.
 
 ## Command
 
