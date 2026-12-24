@@ -2225,7 +2225,8 @@ TEST_CASE("wide-row small-k partition selects the exact tail in one dispatch") {
 // argpartition(x, kth) with a small kth on long rows: the head select
 // (shaders/argpartition_head.comp) against a stable sort on the host. Not
 // against argsort on the device: with LP_NATIVE_VECTOR_WIDTH=1024 llvmpipe
-// reports 32 lanes and runs 16, and the radix argsort then returns a wrong order.
+// reports 32 lanes and runs 16, and the radix argsort then returns a wrong
+// order (Mesa 22.3.6) or corrupts the heap (Mesa 25.2.8).
 TEST_CASE("argpartition head select matches the stable argsort head bit for bit") {
   if (!compute_available()) {
     return;
@@ -2333,7 +2334,9 @@ TEST_CASE("argpartition head select matches the stable argsort head bit for bit"
     }
   }
 
-  // Off by default, and outside its limits the sort still answers.
+  // Off by default, and outside its limits the sort still answers: the bitonic
+  // one here, because llvmpipe cannot run the radix sort (above).
+  setenv("MLX_OMARCHY_RADIX_ARGSORT", "0", 1);
   auto runs_head = [&](int n, int kth, Dtype dtype) {
     auto row = smallk_pattern(n, 31);
     array x = astype(array(row.begin(), Shape{1, n}, float32), dtype, stream);
@@ -2350,6 +2353,8 @@ TEST_CASE("argpartition head select matches the stable argsort head bit for bit"
   unsetenv("MLX_OMARCHY_ARGPARTITION_HEAD");
   omarchy::env_note_eval();
   CHECK_FALSE(runs_head(8193, 511, float32));
+  unsetenv("MLX_OMARCHY_RADIX_ARGSORT");
+  omarchy::env_note_eval();
 }
 
 TEST_CASE("wide-row small-k partition covers rows, ties, and 16-bit dtypes") {
