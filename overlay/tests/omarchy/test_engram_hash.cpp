@@ -96,6 +96,46 @@ TEST_CASE("engram hash: hash_step reproduces the reference row hashes") {
   for (size_t i = 0; i < 6; ++i) CHECK(rows[i] == kExpectedRows[i]);
 }
 
+// Hy4.1-Flash (tencent/Hy4.1-flash, hy_v4_flash): the released config.json's
+// engram_layer_head_vocab_sizes are EngramHashSpec::init's nth_prime_after
+// chain verbatim — 16 heads ((3-1)*8) per engram layer, ordinal-indexed from
+// engram_vocab_size base 10312000, ple_seed 0, one-based layer ids
+// {2,12,22,32}. This pins the spec the table consumer must be built with.
+constexpr uint64_t kHy4HeadVocabs[4][16] = {
+    {
+        10312007, 10312021, 10312039, 10312069, 10312091, 10312121, 10312123,
+        10312147, 10312177, 10312187, 10312207, 10312213, 10312229, 10312241,
+        10312249, 10312259,
+    },
+    {
+        10312277, 10312283, 10312301, 10312343, 10312373, 10312397, 10312409,
+        10312453, 10312457, 10312483, 10312507, 10312513, 10312531, 10312543,
+        10312567, 10312571,
+    },
+    {
+        10312613, 10312619, 10312633, 10312657, 10312681, 10312699, 10312723,
+        10312747, 10312759, 10312789, 10312811, 10312823, 10312867, 10312873,
+        10312889, 10312903,
+    },
+    {
+        10312909, 10312919, 10312927, 10312957, 10312979, 10313011, 10313021,
+        10313057, 10313063, 10313117, 10313123, 10313129, 10313161, 10313179,
+        10313189, 10313201,
+    },
+};
+
+TEST_CASE("engram hash: init reproduces the Hy4.1-flash released engram vocab tables") {
+  for (size_t ordinal = 0; ordinal < 4; ++ordinal) {
+    EngramHashSpec spec;
+    spec.init(120832, 3, 16, 8, 0, ordinal, 10312000);
+    CAPTURE(ordinal);
+    CHECK(spec.head_vocab_sizes.size() == 16);
+    for (size_t h = 0; h < 16; ++h) {
+      CHECK(spec.head_vocab_sizes[h] == kHy4HeadVocabs[ordinal][h]);
+    }
+  }
+}
+
 TEST_CASE("engram hash: dequant_ple_row reproduces the reference output bits bit-exact") {
   std::vector<uint8_t> w(128);
   for (size_t i = 0; i < 128; ++i) {
