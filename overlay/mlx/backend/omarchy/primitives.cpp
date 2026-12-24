@@ -36094,9 +36094,6 @@ void ScaledDotProductAttention::eval_gpu(
   // with, and no route below would apply the window.
   const bool window_active = omarchy::sdpa_window_active(
       window_size_, q_len, k_len, do_causal_);
-  if (window_active && !output_logsumexp_) {
-    omarchy::unsupported("sliding window " + tag, out);
-  }
   auto nonneg_strides = [](const array& a) {
     return a.strides()[0] >= 0 && a.strides()[1] >= 0 && a.strides()[2] >= 0;
   };
