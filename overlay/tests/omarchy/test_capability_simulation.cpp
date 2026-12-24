@@ -507,6 +507,11 @@ TEST_CASE("capability report is stamped with the active profile") {
     CHECK_FALSE(c.storage_buffer_16bit_access);
     CHECK_EQ(c.subgroup_size, h.subgroup_size);
     CHECK(c.subgroup_operations == h.subgroup_operations);
+  } else if (profile_is(kRangeBelowBin)) {
+    // Only the storage-buffer limit is simulated.
+    CHECK_EQ(c.max_storage_buffer_range, 134217727u);
+    CHECK_EQ(c.subgroup_size, h.subgroup_size);
+    CHECK(c.subgroup_operations == h.subgroup_operations);
   } else {
     FAIL("unhandled profile ", g_profile);
   }
