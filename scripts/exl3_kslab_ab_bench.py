@@ -30,7 +30,7 @@ import mlx.core as mx
 import numpy as np
 from ab_dispatch_census import (
     check_kslab_arm,
-    kslab_expects_slabs,
+    kslab_expected_dispatches,
     make_dispatch_reader,
 )
 
@@ -55,7 +55,7 @@ def set_arm(value):
 def measure(shape, slab_mb, rounds, calls, rng, dispatches):
     k_in, n_out, bits = (int(v) for v in shape.split("x"))
     words = k_in * n_out * bits // 16
-    slabbed = {"A": False, "B": kslab_expects_slabs(words * 2, k_in // 128, slab_mb)}
+    expected = {"A": 1, "B": kslab_expected_dispatches(words * 2, k_in // 128, slab_mb)}
     trellis = mx.array(rng.integers(0, 1 << 16, words, dtype=np.uint16))
     suh = mx.array(rng.choice([-1.0, 1.0], k_in).astype(np.float16))
     svh = mx.array(rng.uniform(0.5, 1.5, n_out).astype(np.float16))
@@ -77,7 +77,7 @@ def measure(shape, slab_mb, rounds, calls, rng, dispatches):
             run()
         before = dispatches()
         y = run()
-        per_call[name] = check_kslab_arm(name, dispatches() - before, slabbed[name], shape)
+        per_call[name] = check_kslab_arm(name, dispatches() - before, expected[name], shape)
         bits_seen[name] = np.asarray(y).view(np.uint32).copy()
     diffs = int(np.count_nonzero(bits_seen["A"] != bits_seen["B"]))
 
@@ -91,7 +91,7 @@ def measure(shape, slab_mb, rounds, calls, rng, dispatches):
                 start = time.perf_counter()
                 run()
                 samples[name].append((time.perf_counter() - start) * 1e6)
-            check_kslab_arm(name, (dispatches() - before) / calls, slabbed[name], shape)
+            check_kslab_arm(name, (dispatches() - before) / calls, expected[name], shape)
     set_arm(None)
     median = {name: statistics.median(v) for name, v in samples.items()}
     row = {
