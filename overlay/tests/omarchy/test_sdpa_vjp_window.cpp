@@ -339,11 +339,17 @@ TEST_CASE("sdpa shapeless replay refuses keys that outgrow the window") {
   }
   Stream s = gpu_stream();
   const Case traced{1, 2, 8, 8, 32, 8, true, float32};
+  // compile() returns the function as it is without this switch, and an eager
+  // call takes the composed graph. The count shows that the calls are replays.
+  int traces = 0;
+  REQUIRE(setenv("MLX_OMARCHY_ENABLE_COMPILE", "1", 1) == 0);
   auto replay = compile(
       [&](const std::vector<array>& in) {
+        ++traces;
         return std::vector<array>{attend(traced, in[0], in[1], in[2], s)};
       },
       /*shapeless=*/true);
+  REQUIRE(unsetenv("MLX_OMARCHY_ENABLE_COMPILE") == 0);
   Operands fits = operands(traced, s);
   require_zero_ulp(
       {flat(replay({fits.q, fits.k, fits.v})[0], s)},
@@ -361,6 +367,7 @@ TEST_CASE("sdpa shapeless replay refuses keys that outgrow the window") {
   CHECK_MESSAGE(
       refusal.find("sliding window") != std::string::npos,
       "refusal: '", refusal, "'");
+  CHECK_EQ(traces, 1);
 }
 
 TEST_CASE("sdpa vjp window gradients match the host reference") {

@@ -5926,13 +5926,18 @@ TEST_CASE("rms_norm_sandwich is bit-exact against the composed norms") {
       "zero");
   // A shapeless trace replays the kernel with other rows and another width. It
   // refuses inputs that no longer fit each other: the kernel would read past
-  // their ends.
+  // their ends. compile() returns the function as it is without this switch,
+  // so the traces are counted: one, and every later call is a replay.
+  int traces = 0;
+  REQUIRE(setenv("MLX_OMARCHY_ENABLE_COMPILE", "1", 1) == 0);
   auto replay = compile(
       [&](const std::vector<array>& in) {
+        ++traces;
         return fast::rms_norm_sandwich(
             in[0], in[1], in[2], post_eps, in[3], pre_eps, 1.0f, 1.0f, stream);
       },
       /*shapeless=*/true);
+  REQUIRE(unsetenv("MLX_OMARCHY_ENABLE_COMPILE") == 0);
   for (auto [rows, width] : {std::pair{2, 1024}, {5, 1024}, {1, 2304}}) {
     const size_t count = static_cast<size_t>(rows) * width;
     std::vector<array> in{
@@ -5952,6 +5957,7 @@ TEST_CASE("rms_norm_sandwich is bit-exact against the composed norms") {
     in[3] = bf16(256, Shape{256}, 97, 0.7f);
     CHECK_THROWS_AS(replay(in), std::invalid_argument);
   }
+  CHECK_EQ(traces, 1);
   REQUIRE(unsetenv("MLX_OMARCHY_SANDWICH_NORM") == 0);
   omarchy::env_note_eval();
 }
