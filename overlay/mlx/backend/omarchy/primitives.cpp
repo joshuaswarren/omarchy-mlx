@@ -39411,6 +39411,29 @@ void ScaledDotProductAttention::eval_gpu(
             break;
         }
       }
+      // Twins that read K and V with plain indexing, bit-identical: default on
+      // G13G; MLX_OMARCHY_SDPA_FLASH_PLAIN_KV=1/0 overrides.
+      if (omarchy::sdpa_causal_flash_plain_kv_requested(
+              omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_PLAIN_KV"),
+              cf_caps.device_name.c_str())) {
+        using K = omarchy::ComputeKernel;
+        switch (cf_kernel) {
+          case K::SdpaCausalFlashCoopmatBF16Qchunk8:
+            cf_kernel = K::SdpaCausalFlashCoopmatBF16Qchunk8PlainKv;
+            break;
+          case K::SdpaCausalFlashCoopmatBF16Qchunk8Tail:
+            cf_kernel = K::SdpaCausalFlashCoopmatBF16Qchunk8TailPlainKv;
+            break;
+          case K::SdpaCausalFlashCoopmatBF16Qchunk8Rs:
+            cf_kernel = K::SdpaCausalFlashCoopmatBF16Qchunk8RsPlainKv;
+            break;
+          case K::SdpaCausalFlashCoopmatBF16Qchunk8RsTail:
+            cf_kernel = K::SdpaCausalFlashCoopmatBF16Qchunk8RsTailPlainKv;
+            break;
+          default:
+            break;
+        }
+      }
       encoder.dispatch_compute(
           cf_kernel,
           cf_bindings,

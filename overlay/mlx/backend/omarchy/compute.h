@@ -3367,6 +3367,13 @@ enum class ComputeKernel : uint16_t {
   ElementwiseHypotF32,
   ElementwiseHypotF16,
   ElementwiseHypotBF16,
+  // PLAIN_KV twins of the KV_HEADS=1 Q_CHUNK=8 causal flash kernels
+  // (shaders/sdpa_prefill_flash_causal_coopmat.comp): K and V read with plain
+  // indexing, bit-identical. Appended before Count so kernel ids stay stable.
+  SdpaCausalFlashCoopmatBF16Qchunk8PlainKv,
+  SdpaCausalFlashCoopmatBF16Qchunk8TailPlainKv,
+  SdpaCausalFlashCoopmatBF16Qchunk8RsPlainKv,
+  SdpaCausalFlashCoopmatBF16Qchunk8RsTailPlainKv,
   Count,
 };
 

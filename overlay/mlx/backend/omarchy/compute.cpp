@@ -1669,6 +1669,10 @@
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_tail.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs_tail.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_plainkv.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail_plainkv.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_plainkv.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_tail_plainkv.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_steel.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_steel_hd256.h"
 #include "sdpa_prefill_flash_mask_coopmat_bf16_steel_hd256.h"
@@ -4963,6 +4967,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs_tail,
           sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs_tail_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8PlainKv:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_plainkv,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_plainkv_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8TailPlainKv:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail_plainkv,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail_plainkv_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsPlainKv:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_plainkv,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_plainkv_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsTailPlainKv:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_tail_plainkv,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_tail_plainkv_size};
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Steel:
       return {
           sdpa_prefill_flash_causal_coopmat_bf16_steel,
@@ -5198,6 +5218,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Rs:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsTail:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2RsTail:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8PlainKv:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8TailPlainKv:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsPlainKv:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsTailPlainKv:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Steel:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16SteelHd256:
     case ComputeKernel::SdpaMaskFlashCoopmatBF16SteelHd256:
