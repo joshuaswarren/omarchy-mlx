@@ -20594,11 +20594,6 @@ bool dispatch_quantized_gemv_group(
   uint32_t swiglu_cols = dedicated_swiglu_f16 ? 32u : geom.swiglu_columns;
   if (dedicated_swiglu_bf16) {
     const char* sw_r1_env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R1");
-    const bool sw_r1_on = (sw_r1_env != nullptr && sw_r1_env[0] != '\0')
-        ? (std::strcmp(sw_r1_env, "0") != 0)
-        : omarchy::qmm_swiglu_r1_default(qmm_dev_name);
-    const bool sw_r1_forced = sw_r1_env != nullptr && sw_r1_env[0] != '\0' &&
-        std::strcmp(sw_r1_env, "0") != 0;
     const uint32_t sw_n =
         static_cast<uint32_t>(members[0].node.shape(-1));
     const bool sw_wide_ok =
@@ -20606,6 +20601,13 @@ bool dispatch_quantized_gemv_group(
         (k % 512 == 0) && (sw_n % 8u) == 0u &&
         encoder.device().capabilities().max_compute_work_group_invocations >= 512u &&
         encoder.device().capabilities().max_compute_work_group_size[0] >= 512u;
+    const bool sw_r1_on = (sw_r1_env != nullptr && sw_r1_env[0] != '\0')
+        ? (std::strcmp(sw_r1_env, "0") != 0)
+        : (omarchy::qmm_swiglu_r1_default(qmm_dev_name) ||
+           (sw_wide_ok &&
+            omarchy::qmm_swiglu_r1_default_part(qmm_dev_name, sw_n)));
+    const bool sw_r1_forced = sw_r1_env != nullptr && sw_r1_env[0] != '\0' &&
+        std::strcmp(sw_r1_env, "0") != 0;
     // G13C: the 32-col R2S16W2Fast beats R1S8W2 at N % 1024 == 0 (N=12288:
     // 384 WGs = 12 exact waves on 32 cores, halved X L1 reads; +2.8% median
     // decode, 4/4 ABBA pairs, identical greedy digest). Checked before the
