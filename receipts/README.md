@@ -926,4 +926,5 @@ see docs for the repo's receipt standard.
 - [2026-12-29-nax-ane-ci-receipt](2026-12-29-nax-ane-ci-receipt/) — MLX/NAX + ANE decode/prefill receipt in CI: assembler, gate (exit 2 receipt missing, 3 malformed, 4 ANE not default-enabled) and the synthetic self-test receipt
 - [r98-kv-footprint](r98-kv-footprint/) — R98: KV-cache memory footprint per ctx, Qwen3-4B-Instruct-2507-4bit
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05
+- [2026-12-24-binding-requested-size](2026-12-24-binding-requested-size/) — Bind arrays that fit maxStorageBufferRange when their allocation does not; `gpu_check.py` not yet run on a GPU
 - [2026-12-28-g27-hybrid-offload-kv-budget](2026-12-28-g27-hybrid-offload-kv-budget.md) — G27: hybrid weight offload + VRAM KV context cap (software legs; 6 GB card leg blocked by no DRM driver)

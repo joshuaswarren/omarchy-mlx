@@ -41,6 +41,7 @@
 #include "mlx/device.h"
 #include "mlx/fast.h"
 #include "mlx/fast_primitives.h"
+#include "mlx/memory.h"
 #include "mlx/ops.h"
 #include "mlx/random.h"
 #include "mlx/stream.h"
@@ -2635,21 +2636,29 @@ TEST_CASE("arrays that fit maxStorageBufferRange bind when their allocation does
     CHECK(first_wrong(whole, 0) == -1);
   }
 
-  // A recycled block must not keep the size of the smaller array it held.
-  SUBCASE("recycled block") {
+  // A recycled block must not keep the size of the array it held before.
+  auto recycled = [&](size_t before, int items) {
+    clear_cache();
+    const void* held = nullptr;
+    {
+      const allocator::Data block = allocator::malloc(before);
+      held = block.buffer().ptr();
+    }
+    array x = arange(0.0, static_cast<double>(items), 1.0, int32, s);
+    eval(x);
+    REQUIRE(x.buffer().ptr() == held);
+    CHECK(first_wrong(x, 0) == -1);
+  };
+  SUBCASE("block that held a smaller array") {
     const size_t smaller = limit / 16 * 15 + 4096;
     REQUIRE(
         omarchy::round_size(smaller) ==
         omarchy::round_size(n * sizeof(int32_t)));
-    const void* held = nullptr;
-    {
-      const allocator::Data block = allocator::malloc(smaller);
-      held = block.buffer().ptr();
-    }
-    array x = arange(0.0, static_cast<double>(n), 1.0, int32, s);
-    eval(x);
-    REQUIRE(x.buffer().ptr() == held);
-    CHECK(first_wrong(x, 0) == -1);
+    recycled(smaller, n);
+  }
+  // With no closer block in the cache, a small array gets a large one.
+  SUBCASE("small array in a block over the limit") {
+    recycled(limit + limit / 4, n / 8);
   }
 
   SUBCASE("an array over the limit is still refused") {
