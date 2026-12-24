@@ -27,8 +27,9 @@ ModelProvider so:
   prompt-cache entries with the old weights. If the new files are broken or
   gone, the request is an error. PEFT writes the weights
   before the config, so a load that finds new weights next to an older config
-  waits up to 3 s for the config, and then loads what is there. Renaming a
-  finished directory into place needs no wait.
+  waits up to 3 s for the config. A stable pair loads after that wait;
+  files still changing are refused. Renaming a finished directory into place
+  needs no wait.
 - Full fine-tune adapters (fine_tune_type == "full") fall back to _load().
 - Invalid/missing adapters fail atomically without mutating the active model.
 - Kill switch: MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0 restores upstream reload.
@@ -53,6 +54,8 @@ PREVIOUS_BLOCKS_SHA256 = (
     "8b1c3c955da0992d56028b436add54b5ac67c5d41ed7dd0c67683ecd25c8f0d1",
     # an open batch checks the files its adapter was loaded from, not the request's path
     "9df653d6d9728549ea94a4f93a7b89f541d3d412694811878eb757bd277c356b",
+    # request-path batch keys, but the config wait has no per-request deadline
+    "32592fb23774739715b4aa9792b50696af546d8f3b876ef6b9f1ed6633ad251e",
 )
 
 HELPER_BLOCK = '''import math as _math_adapter_switch
@@ -114,18 +117,29 @@ def _settled_adapter_version(adapter_key: str) -> Tuple[Any, ...]:
     save_pretrained writes the weights, then the config. In between, the new
     weights sit next to the old config, and nothing changes while they load. A copy
     can leave the weights newer for good, so only new weights are worth a wait.
-    The version returned is the one that was checked: a save that starts later
-    changes it, and the load then fails.
+    The deadline is per request, not per version: a writer replacing the weights
+    repeatedly must not keep the generation worker waiting. The version returned
+    is the one that was checked: a save that starts later changes it, and the
+    load then fails.
     """
+    deadline = time.monotonic() + _PEFT_CONFIG_WAIT_S
+    initial = version = _adapter_version(adapter_key)
     while True:
-        version = _adapter_version(adapter_key)
         config, weights = version[:2]
         if config is None or weights is None or config[2] >= weights[2]:
             return version
         # A file server's clock, or rounding, can put a new file slightly ahead.
         if abs(time.time() - weights[2] / 1e9) >= _PEFT_CONFIG_WAIT_S:
             return version
-        time.sleep(0.005)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if version != initial:
+                raise RuntimeError(
+                    f"Adapter at {adapter_key} changed while waiting for its config; retry the request"
+                )
+            return version
+        time.sleep(min(0.005, remaining))
+        version = _adapter_version(adapter_key)
 
 
 def _peek_adapter_fine_tune_type(adapter_key: str) -> str:
@@ -792,6 +806,7 @@ BATCH_NEW = '''                    batch_generator is not None
 
 # The same condition as each earlier version of this patch left it.
 PREVIOUS_BATCHES = (
+    BATCH_NEW,
     BATCH_OLD,
     BATCH_OLD.replace(
         "== args.model\n",
