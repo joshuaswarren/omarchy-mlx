@@ -6,16 +6,24 @@ aggregate tok/s. Done when: this concurrency receipt.
 ## Result (jw16 16-inch, G13C iGPU, Vulkan1, Qwen3-4B, 9-token prompt, 64 tok/stream, temp 0)
 
 All times below are plain seconds from the server log stamps and milliseconds
-from llama's per-slot `print_timing` lines (committed alongside). No other
-clock basis is used.
+from llama's per-slot `print_timing` lines (committed alongside). Two clock
+bases appear and are always named: the server's own `eval time` (what the
+solo figure quotes) and the client's first-launch-to-last-release wall, which
+also covers prompt reading and queueing. The client timer in `r97-run.log`
+failed (wall=0.00 s for N=1, wall=5849.01 s for N=8 — `client-walls.txt`
+carries the corrected per-stream stamps), so walls come from the server
+stamps and only the server logs count.
 
 | Arm | Launch span | Release span | Wall (first launch → last release) | Per-slot eval (ms / 64 tok) | Aggregate tok/s |
 |---|---|---|---|---|---|
 | N=1 | — | — | 3.627 s | 3115.83 | 20.53 (eval basis) |
 | N=8 | 0.244 s (26.156→26.400) | 0.744 s (53.886→54.630) | **28.475 s** | 26583–27513 | 17.98 (time window) / 19.10 (eval basis) |
 
-- **Batch decode does not scale on G13C Vulkan: 0.89× by time window
-  (17.98 / 20.22 client solo), 0.93× on the eval basis (19.10 / 20.53).**
+- **Batch decode does not scale on G13C Vulkan: 1.02× by the client wall
+  basis (17.98 / 17.65 — solo by the same first-launch-to-last-release
+  window is 64 / 3.627 s = 17.65 tok/s), 0.93× on the eval basis
+  (19.10 / 20.53, the server's own numbers).** The earlier 0.89× divided
+  the N=8 wall by the solo eval-time rate — two different bases.
   Eval-basis aggregate = 2×64/27.513 + 6×64/26.583 (two slots at the long
   eval time, six at the short one).
   Either basis: no scaling, unlike the discrete-card eGPU CUDA receipt
@@ -35,4 +43,6 @@ clock basis is used.
 - Runner: `/tmp/r97-jw16-4b/` on jw16 (N=1 then N=8, curl per stream,
   temp 0, 64 tokens per stream).
 - Logs committed alongside: `server-n1.log`, `server-n8.log`,
-  `r97-run.log`, `client-walls.txt`.
+  `server-n1.log`, `server-n8.log`, `client-walls.txt` (`r97-run.log` is
+  committed for completeness; its own client timer failed — wall=0.00 s at
+  N=1, wall=5849.01 s at N=8 — and no RESULT line from it is used).
