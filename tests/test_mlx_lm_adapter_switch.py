@@ -807,6 +807,23 @@ def test_atomic_rollback_on_invalid_or_mismatched_adapter(tmp_path, monkeypatch)
     assert len(load_calls) == 1
 
 
+def test_empty_adapter_does_not_replace_active_adapter(tmp_path, monkeypatch):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    valid = _write_adapter(tmp_path / "valid", weights=_adapter_a_weights())
+    empty = _write_adapter(tmp_path / "empty", weights={})
+    provider = server_mod.ModelProvider(_cli_args())
+    model, _ = provider.load("default_model", str(valid), "default_model")
+    key = provider.model_key
+    x = _FakeTensor([[1.0, 1.0]])
+    out = model(x)
+
+    with pytest.raises(ValueError, match="matched no target layers"):
+        provider.load("default_model", str(empty), "default_model")
+
+    assert provider.model_key == key
+    assert model(x) == out
+
+
 def test_default_cli_adapter_path_and_explicit_base_override(tmp_path, monkeypatch):
     server_mod, load_calls, _ = _load_patched_server_module(tmp_path, monkeypatch)
     adapter_a = _write_adapter(
@@ -1115,6 +1132,8 @@ _Q0 = "base_model.model.model.layers.0.self_attn.q_proj"
         ({"lora_alpha": None}, {}, "invalid lora_alpha None"),
         ({"lora_alpha": math.nan}, {}, "invalid lora_alpha nan"),
         ({"alpha_pattern": {"q_proj": math.inf}}, {}, "invalid lora_alpha inf"),
+        ({"use_rslora": "false"}, {}, "use_rslora must be a boolean"),
+        ({"use_dora": "false"}, {}, "use_dora must be a boolean"),
         ({"use_dora": True}, {}, "expected .*'m'"),
         ({}, {f"{_Q0}.lora_magnitude_vector": [[1.0, 1.0]]}, "has tensors"),
         ({}, {f"{_Q0}.lora_B.weight": None}, "has tensors"),
