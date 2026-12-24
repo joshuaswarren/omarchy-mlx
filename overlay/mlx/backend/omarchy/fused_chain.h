@@ -686,6 +686,19 @@ bool dispatch_cast_norm_pair(
     std::array<array, 2>& nodes,
     const Stream& stream);
 
+// RMSNorm -> residual Add (-> RMSNorm) fold: whether this device folds a bf16
+// row of this length, and the dispatch. `norm` is null when no RMSNorm reads
+// the sum. Defined in primitives.cpp beside dispatch_add_norm_pair.
+bool norm_add_fold_enabled(
+    const Stream& stream,
+    size_t row_length,
+    size_t rows);
+bool dispatch_norm_add_fold(
+    array& pre,
+    array& add,
+    array* norm,
+    const Stream& stream);
+
 // Unit-offset RMSNorm weight fusion (Gemma-2/Gemma-3 `rms_norm(x, 1.0 + w)`):
 // eager fusion skips private `Add(base_w, 1.0)` nodes feeding eligible bf16
 // RMSNorm / AddNormPair / RopeNormFold / RopePair sites; consumers peek and

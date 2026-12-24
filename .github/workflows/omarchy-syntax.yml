@@ -354,7 +354,7 @@ jobs:
         run: |
           set -o pipefail
           python3 scripts/check_compute_kernel_wiring.py
-          python3 -m pytest tests/test_prefill_decode_kernel_contracts.py tests/test_prefill_decode_kernel_spirv.py tests/test_qmm_split_row_tiles.py -v | tee .work/kernel-contracts.out
+          python3 -m pytest tests/test_prefill_decode_kernel_contracts.py tests/test_prefill_decode_kernel_spirv.py tests/test_qmm_split_row_tiles.py tests/test_qmm_coopmat_tiles_on_cpu.py tests/test_msl_barrier_lowering.py -v | tee .work/kernel-contracts.out
           ! grep -qE '[0-9]+ skipped' .work/kernel-contracts.out
       - name: Run vocabulary-tail parity tests (software Vulkan)
         env:

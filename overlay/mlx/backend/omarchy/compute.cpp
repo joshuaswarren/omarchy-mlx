@@ -1480,6 +1480,8 @@
 #include "moe_reg_topk_renorm_f16.h"
 #include "geglu_bf16.h"
 #include "ergo_post_res_norm_bf16.h"
+#include "norm_add_bf16.h"
+#include "norm_add_norm_bf16.h"
 #include "rms_norm_sandwich_bf16.h"
 #include "fast_rms_norm_f16.h"
 #include "fast_rms_norm_bf16.h"
@@ -5827,6 +5829,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {geglu_bf16, geglu_bf16_size};
     case ComputeKernel::ErgoPostResNormBF16:
       return {ergo_post_res_norm_bf16, ergo_post_res_norm_bf16_size};
+    case ComputeKernel::NormAddBF16:
+      return {norm_add_bf16, norm_add_bf16_size};
+    case ComputeKernel::NormAddNormBF16:
+      return {norm_add_norm_bf16, norm_add_norm_bf16_size};
     case ComputeKernel::RmsNormSandwichBF16:
       return {rms_norm_sandwich_bf16, rms_norm_sandwich_bf16_size};
     case ComputeKernel::InklingRelMaskBF16:

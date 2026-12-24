@@ -11,18 +11,18 @@ bases appear and are always named: the server's own `eval time` (what the
 solo figure quotes) and the client's first-launch-to-last-release wall, which
 also covers prompt reading and queueing. The client timer in `r97-run.log`
 failed (wall=0.00 s for N=1, wall=5849.01 s for N=8 — `client-walls.txt`
-carries the corrected per-stream stamps), so walls come from the server
-stamps and only the server logs count.
+has the client wall for N=1 only), so walls come from the server stamps
+and only the server logs count.
 
 | Arm | Launch span | Release span | Wall (first launch → last release) | Per-slot eval (ms / 64 tok) | Aggregate tok/s |
 |---|---|---|---|---|---|
 | N=1 | — | — | 3.627 s | 3115.83 | 20.53 (eval basis) |
 | N=8 | 0.244 s (26.156→26.400) | 0.744 s (53.886→54.630) | **28.475 s** | 26583–27513 | 17.98 (time window) / 19.10 (eval basis) |
 
-- **Batch decode does not scale on G13C Vulkan: 1.02× by the client wall
-  basis (17.98 / 17.65 — solo by the same first-launch-to-last-release
+- **Batch decode does not scale on G13C Vulkan: 1.02× by the server
+  window, first launch to last release (17.98 / 17.65 — solo by the same
   window is 64 / 3.627 s = 17.65 tok/s), 0.93× on the eval basis
-  (19.10 / 20.53, the server's own numbers).** The earlier 0.89× divided
+  (19.10 / 20.53, computed from the server's eval times, 64 tokens each).** The earlier 0.89× divided
   the N=8 wall by the solo eval-time rate — two different bases.
   Eval-basis aggregate = 2×64/27.513 + 6×64/26.583 (two slots at the long
   eval time, six at the short one).

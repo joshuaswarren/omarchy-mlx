@@ -7126,9 +7126,9 @@ void dispatch_gather_qmm(
           omarchy::gather_qmm_fp_tile_m64_part(tile_caps.device_name);
       // The K=64 twin of the 64-row build (half the barriers per K, uvec4
       // weight loads) is the G17C default; it uses 32000 B of shared memory, so
-      // it needs a 32 KiB limit and K % 64 == 0. MLX_OMARCHY_GATHER_QMM_FP_TILE_K
-      // =64/32 pins it on/off on any part.
-      const bool v2_k64 = v2_m64 && (k % 64 == 0) &&
+      // it needs a 32 KiB limit, K % 64 == 0 and weights that start at a whole
+      // uvec4. MLX_OMARCHY_GATHER_QMM_FP_TILE_K=64/32 pins it on/off on any part.
+      const bool v2_k64 = v2_m64 && (k % 64 == 0) && (params.rhs_offset & 3u) == 0u &&
           tile_caps.max_compute_shared_memory_size >= 32768u &&
           omarchy::gather_qmm_fp_tile_k64_part(tile_caps.device_name);
       const omarchy::ComputeKernel v2_kernel = v2_k64
@@ -18702,13 +18702,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // (sX 128x72 + sW 128x72 bf16 + 4 KiB drain), gated here. The shader
       // has no K tail, and use_qmm_v2 only guarantees k % 32 == 0, so a k
       // with k % 64 == 32 would read 32 elements past the row on its last
-      // step: those fall back to the K32 build.
+      // step: those fall back to the K32 build. It reads weights four words
+      // at a time, where v2_align_ok asks only for two: a start in the middle
+      // of such a read falls back as well.
       const char* nax_v2_k64_env =
           omarchy::env_str("MLX_OMARCHY_QMM_NAX_V2_K64");
       const bool nax_v2_k64 =
           nax_v2_k64_env != nullptr &&
           std::strcmp(nax_v2_k64_env, "1") == 0 && bits_ == 4 &&
-          (k % 64 == 0) &&
+          (k % 64 == 0) && (params.rhs_offset & 3u) == 0u &&
+          (params.shape[0] <= 1u || (params.shape[1] & 3u) == 0u) &&
           coopmat_caps.max_compute_shared_memory_size >= 40960u;
       // MLX_OMARCHY_QMM_NAX_V2_PIPE=1 swaps the q4 bf16 V2 kernel for its
       // software-pipelined build: 16-k double-buffered staging so the next
@@ -20591,11 +20594,6 @@ bool dispatch_quantized_gemv_group(
   uint32_t swiglu_cols = dedicated_swiglu_f16 ? 32u : geom.swiglu_columns;
   if (dedicated_swiglu_bf16) {
     const char* sw_r1_env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R1");
-    const bool sw_r1_on = (sw_r1_env != nullptr && sw_r1_env[0] != '\0')
-        ? (std::strcmp(sw_r1_env, "0") != 0)
-        : omarchy::qmm_swiglu_r1_default(qmm_dev_name);
-    const bool sw_r1_forced = sw_r1_env != nullptr && sw_r1_env[0] != '\0' &&
-        std::strcmp(sw_r1_env, "0") != 0;
     const uint32_t sw_n =
         static_cast<uint32_t>(members[0].node.shape(-1));
     const bool sw_wide_ok =
@@ -20603,6 +20601,13 @@ bool dispatch_quantized_gemv_group(
         (k % 512 == 0) && (sw_n % 8u) == 0u &&
         encoder.device().capabilities().max_compute_work_group_invocations >= 512u &&
         encoder.device().capabilities().max_compute_work_group_size[0] >= 512u;
+    const bool sw_r1_on = (sw_r1_env != nullptr && sw_r1_env[0] != '\0')
+        ? (std::strcmp(sw_r1_env, "0") != 0)
+        : (omarchy::qmm_swiglu_r1_default(qmm_dev_name) ||
+           (sw_wide_ok &&
+            omarchy::qmm_swiglu_r1_default_part(qmm_dev_name, sw_n)));
+    const bool sw_r1_forced = sw_r1_env != nullptr && sw_r1_env[0] != '\0' &&
+        std::strcmp(sw_r1_env, "0") != 0;
     // G13C: the 32-col R2S16W2Fast beats R1S8W2 at N % 1024 == 0 (N=12288:
     // 384 WGs = 12 exact waves on 32 cores, halved X L1 reads; +2.8% median
     // decode, 4/4 ABBA pairs, identical greedy digest). Checked before the
@@ -23531,6 +23536,122 @@ bool dispatch_add_norm_pair(
   if (uw_holder) {
     commit_unit_weight(norm_in[1]);
   }
+  return true;
+}
+
+// norm_add_norm.comp replaces FastRmsNormBF16 + BinaryVecBF16 (+
+// FastRmsNormBF16) bit for bit, so it folds only shapes that take exactly
+// those kernels: one bf16 row of 513 to 1536 elements that the Apple-tree norm
+// does not serve. Default on for the measured case only, width 1536 on G13C
+// (Gemma-4 E2B; receipts/2026-12-24-g13c-norm-add-norm).
+// MLX_OMARCHY_NORM_ADD_NORM: 0 never folds, 1 folds the whole range anywhere.
+bool norm_add_fold_enabled(
+    const Stream& stream,
+    size_t row_length,
+    size_t rows) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_NORM_ADD_NORM");
+  if ((env != nullptr && env[0] == '0') ||
+      stream.device == mlx::core::Device::cpu ||
+      rows != 1 || row_length <= 512 || row_length > 1536) {
+    return false;
+  }
+  auto& device = omarchy::device(stream.device.index);
+  const auto& caps = device.capabilities();
+  constexpr VkSubgroupFeatureFlags kOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  if (apple_norm_enabled(device, row_length, rows) ||
+      !caps.storage_buffer_16bit_access ||
+      (caps.subgroup_operations & kOps) != kOps ||
+      caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u ||
+      caps.max_compute_shared_memory_size < 2048u ||
+      device.compute().binding_limit() < 6u) {
+    return false;
+  }
+  return env != nullptr ||
+      (row_length == 1536u &&
+       caps.device_name.find("G13C") != std::string::npos);
+}
+
+bool dispatch_norm_add_fold(
+    array& pre,
+    array& add,
+    array* norm,
+    const Stream& stream) {
+  const size_t row_length = add.shape(-1);
+  const size_t rows = add.size() / row_length;
+  if (!norm_add_fold_enabled(stream, row_length, rows)) {
+    return false;
+  }
+  const auto& x = pre.inputs()[0];
+  const auto& w1 = pre.inputs()[1];
+  const auto& residual = add.inputs()[add.inputs()[0].id() == pre.id() ? 1 : 0];
+  const array* w2 = norm != nullptr ? &norm->inputs()[1] : nullptr;
+  auto usable = [&](const array& a) {
+    return whole_dense(a, a.size()) && input_ready(a, stream);
+  };
+  // A weight that is a skipped `1.0 + w` node has no buffer to bind.
+  if (peek_unit_weight(w1) || (w2 != nullptr && peek_unit_weight(*w2)) ||
+      !usable(x) || !usable(residual) || !usable(w1) ||
+      (w2 != nullptr && !usable(*w2))) {
+    return false;
+  }
+  auto& encoder = omarchy::get_command_encoder(stream);
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      encoder.device().capabilities(),
+      true,
+      "NormAddNormBF16",
+      "storage_buffer_16bit_access+SHUFFLE+wg>=256+shared>=2048",
+      hw.storage_buffer_16bit_access &&
+          (hw.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0 &&
+          hw.max_compute_work_group_invocations >= 256u &&
+          hw.max_compute_work_group_size[0] >= 256u &&
+          hw.max_compute_shared_memory_size >= 2048u);
+  const std::string tag = "norm_add_norm";
+  add.set_data(allocate_omarchy(add.nbytes()));
+  if (norm != nullptr) {
+    norm->set_data(allocate_omarchy(norm->nbytes()));
+  }
+  auto eps = [](const array& n) {
+    return static_cast<const mlx::core::fast::RMSNorm&>(n.primitive())
+        .state()
+        .second;
+  };
+  omarchy::ComputeParams params;
+  params.count = checked_u32(add.size(), tag, add);
+  params.reduce_size = checked_u32(row_length, tag, add);
+  params.output_size = checked_u32(rows, tag, add);
+  params.lhs_offset = checked_item_offset(x, x.size(), tag, add);
+  params.rhs_offset = checked_item_offset(w1, w1.size(), tag, add);
+  params.aux_offset = checked_item_offset(residual, residual.size(), tag, add);
+  params.matrix_m = checked_item_offset(add, add.size(), tag, add);
+  params.alpha = eps(pre);
+  if (norm == nullptr) {
+    std::array<omarchy::ComputeBinding, 4> bindings{
+        binding(x), binding(residual), binding(add), binding(w1)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::NormAddBF16, bindings, params, params.output_size);
+  } else {
+    params.matrix_n = checked_item_offset(*w2, w2->size(), tag, add);
+    params.output_offset = checked_item_offset(*norm, norm->size(), tag, add);
+    params.beta = eps(*norm);
+    std::array<omarchy::ComputeBinding, 6> bindings{
+        binding(x),
+        binding(residual),
+        binding(add),
+        binding(w1),
+        binding(*w2),
+        binding(*norm)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::NormAddNormBF16,
+        bindings,
+        params,
+        params.output_size);
+  }
+  // Only the add read the first norm (plan gate), so it is done without data.
+  pre.set_status(array::Status::evaluated);
   return true;
 }
 

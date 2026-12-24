@@ -1996,6 +1996,8 @@ omarchy_shader(fast_add_rms_norm_bf16_vec4 shaders/fast_add_rms_norm_bf16_vec4.c
 omarchy_shader(fast_rms_norm_bf16_vec4 shaders/fast_rms_norm_bf16_vec4.comp)
 omarchy_shader(fast_rms_norm_f16 shaders/fast_norm.comp -DUSE_FP16=1)
 omarchy_shader(fast_rms_norm_bf16 shaders/fast_norm.comp -DUSE_BF16=1)
+omarchy_shader(norm_add_bf16 shaders/norm_add_norm.comp)
+omarchy_shader(norm_add_norm_bf16 shaders/norm_add_norm.comp -DNEXT_NORM=1)
 omarchy_shader(fast_rms_norm_bf16_sg shaders/fast_rms_norm_bf16_sg.comp)
 omarchy_shader(fast_rms_norm_f16_sg shaders/fast_rms_norm_f16_sg.comp)
 omarchy_shader(fast_add_rms_norm_f16_sg shaders/fast_add_rms_norm_f16_sg.comp)
@@ -2172,7 +2174,7 @@ endif()
 # cached GLSL from the previous binary. Generated into the same shaders/
 # include dir as the embedded SPIR-V headers.
 set(MLX_OMARCHY_TRANSLATOR_SOURCE_HASH "")
-foreach(source custom_kernel.cpp custom_kernel_cbq.h cbq_msl.inc custom_kernel_bm32.h bm32_msl.inc custom_kernel_ssm.h ssm_msl.inc)
+foreach(source custom_kernel.cpp custom_kernel_cbq.h cbq_msl.inc custom_kernel_bm32.h bm32_msl.inc custom_kernel_ssm.h ssm_msl.inc msl_barrier.h)
   set(path "${CMAKE_CURRENT_SOURCE_DIR}/${source}")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
   file(SHA256 "${path}" hash)

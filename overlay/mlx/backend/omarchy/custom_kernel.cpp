@@ -43,6 +43,7 @@
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/m2v_route.h"
+#include "mlx/backend/omarchy/msl_barrier.h"
 #include "mlx/backend/omarchy/unsupported.h"
 
 #include "translation_version.h"
@@ -2585,9 +2586,7 @@ void translate_header(std::string& header) {
   // such qualifier and glslang rejects it, so drop it (2026-10-08
   // KernelRecheck). Header-only: `inline` stays a legal body identifier.
   replace_word(header, "inline", "");
-  replace_all(
-      header, "threadgroup_barrier(mem_flags::mem_threadgroup)", "barrier()");
-  replace_all(header, "threadgroup_barrier(mem_flags::mem_device)", "barrier()");
+  header = omarchy::lower_msl_barriers(header);
   replace_all(header, "simd_sum", "subgroupAdd");
   replace_all(header, "simd_max", "subgroupMax");
   replace_all(header, "simd_min", "subgroupMin");
@@ -3946,8 +3945,7 @@ Translation translate_msl(
   replace_all(body, "metal::fast::", "");
   replace_all(body, "metal::", "");
   map_numeric_limits(body);
-  replace_all(body, "threadgroup_barrier(mem_flags::mem_threadgroup)", "barrier()" );
-  replace_all(body, "threadgroup_barrier(mem_flags::mem_device)", "barrier()");
+  body = omarchy::lower_msl_barriers(body);
   replace_all(body, "simd_sum", "subgroupAdd");
   replace_all(body, "simd_prefix_inclusive_sum", "subgroupInclusiveAdd");
   replace_all(body, "simd_prefix_exclusive_sum", "subgroupExclusiveAdd");
@@ -4643,6 +4641,10 @@ Translation translate_msl(
     glsl << "#extension GL_KHR_shader_subgroup_basic : require\n"
          << "#extension GL_KHR_shader_subgroup_arithmetic : require\n"
          << "#extension GL_KHR_shader_subgroup_shuffle : require\n";
+  }
+  if (omarchy::uses_scoped_barrier(body) ||
+      omarchy::uses_scoped_barrier(header)) {
+    glsl << "#extension GL_KHR_memory_scope_semantics : require\n";
   }
   glsl << "#define __FAST_MATH__ " << (compile_mode == 2 ? 1 : 0) << "\n";
   // MSL kernels use the C math-huge-value identifiers freely

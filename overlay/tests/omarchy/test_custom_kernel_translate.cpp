@@ -352,6 +352,63 @@ TEST_CASE("body threadgroup declarations become shared without helpers") {
   // MSL identifier `in` is a GLSL reserved word; renamed in the body.
   CHECK(glsl.find("_mlx_in") != std::string::npos);
 }
+
+// tests/test_msl_barrier_lowering.py reads the instruction each spelling
+// compiles to; this is the same pass inside whole kernels, body and helper.
+TEST_CASE("a barrier orders the memory its flags name") {
+  const auto kernel = [](const std::string& helper, const std::string& call) {
+    return helper +
+        "[[kernel]] void mlxserve_exchange(\n"
+        "    const device float* b0 [[buffer(0)]],\n"
+        "    device float* res [[buffer(1)]],\n"
+        "    uint thread_position_in_threadgroup "
+        "[[thread_position_in_threadgroup]]) {\n"
+        "  res[thread_position_in_threadgroup] = b0[thread_position_in_threadgroup];\n"
+        "  " + call + ";\n"
+        "}\n";
+  };
+  const auto has = [](const std::string& glsl, const char* text) {
+    return glsl.find(text) != std::string::npos;
+  };
+  const char* scoped = "#extension GL_KHR_memory_scope_semantics : require";
+
+  auto glsl = translate(
+      kernel("", "threadgroup_barrier(mem_flags::mem_threadgroup)").c_str(), 1);
+  CHECK(has(glsl, "barrier();"));
+  CHECK_FALSE(has(glsl, "controlBarrier"));
+  CHECK_FALSE(has(glsl, scoped));
+
+  const char* device =
+      "controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, "
+      "gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease)";
+  glsl = translate(
+      kernel("", "threadgroup_barrier(metal::mem_flags::mem_device)").c_str(),
+      1);
+  CHECK(has(glsl, device));
+  CHECK(has(glsl, scoped));
+  glsl = translate(
+      kernel(
+          "METAL_FUNC void sync_all() {\n"
+          "  threadgroup_barrier(mem_flags::mem_device);\n}\n",
+          "sync_all()")
+          .c_str(),
+      1);
+  CHECK(has(glsl, device));
+  CHECK(has(glsl, scoped));
+
+  glsl = translate(
+      kernel(
+          "",
+          "threadgroup_barrier(mem_flags::mem_device | "
+          "mem_flags::mem_threadgroup)")
+          .c_str(),
+      1);
+  CHECK(has(glsl, "gl_StorageSemanticsBuffer | gl_StorageSemanticsShared"));
+  glsl = translate(
+      kernel("", "simdgroup_barrier(mem_flags::mem_none)").c_str(), 1);
+  CHECK(has(glsl, "controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, "
+                  "gl_StorageSemanticsShared, gl_SemanticsAcquireRelease)"));
+}
 // ---------------------------------------------------------------------------
 // KernelRecheck 2026-10-08: the section-(b) inventory kernels on current main.
 // Each case mirrors a construct the M2 recheck run showed dying at GLSL
