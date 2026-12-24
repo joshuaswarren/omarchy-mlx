@@ -3371,6 +3371,10 @@ enum class ComputeKernel : uint16_t {
   // The fused SwiGLU tiles with plain activation reads.
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluAhead,
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftMAhead,
+  // The 128-row GM=4 load-ahead tiles with the weight word, scale, bias and
+  // first A block of a chunk requested early too (-DA_AHEAD -DW_AHEAD).
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMWAhead,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMWAhead,
   Count,
 };
 

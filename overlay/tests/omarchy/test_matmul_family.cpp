@@ -8351,6 +8351,15 @@ TEST_CASE("load-ahead prefill tiles: default parts, env override, kernel map") {
     setenv("MLX_OMARCHY_QMM_LOAD_AHEAD", "1", 1);
     omarchy::env_note_eval();
     CHECK(qmm_load_ahead_kernel(g16s, t.shipped) == t.ahead);
+    setenv("MLX_OMARCHY_QMM_LOAD_AHEAD", "2", 1);
+    omarchy::env_note_eval();
+    const K weights_ahead =
+        t.shipped == K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM
+        ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMWAhead
+        : t.shipped == K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM
+        ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMWAhead
+        : t.ahead;
+    CHECK(qmm_load_ahead_kernel(g14c, t.shipped) == weights_ahead);
   }
   // Builds without a twin pass through: a staged-tail pick must not lose its
   // bounds handling.
@@ -8427,6 +8436,25 @@ TEST_CASE("QmmPrefillCoopmat load-ahead tiles are bit-identical to coopMatLoad")
             std::memcmp(&shipped.first[i], &ahead.first[i], sizeof(float)) != 0;
       }
       CHECK(differing == 0u);
+      // The 128-row GM=4 tiles have a second twin, with the weights requested
+      // early as well.
+      if (std::string(rows) == "128sg8" && std::string(n1) == "0") {
+        const auto weights = run("2");
+        CHECK_EQ(
+            weights.second,
+            static_cast<int64_t>(
+                m % 128 == 0
+                    ? omarchy::ComputeKernel::
+                          QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMWAhead
+                    : omarchy::ComputeKernel::
+                          QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMWAhead));
+        REQUIRE_EQ(shipped.first.size(), weights.first.size());
+        CHECK(
+            std::memcmp(
+                shipped.first.data(),
+                weights.first.data(),
+                shipped.first.size() * sizeof(float)) == 0);
+      }
     }
   }
 }
