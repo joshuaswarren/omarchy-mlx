@@ -8386,10 +8386,32 @@ TEST_CASE("QmmPrefillCoopmat load-ahead tiles are bit-identical to coopMatLoad")
   array scales(scales_rt.begin(), Shape{n, k / group_size}, bfloat16);
   array biases(biases_rt.begin(), Shape{n, k / group_size}, bfloat16);
 
-  // Whole tiles, then a last tile shifted back over the previous one.
-  const std::pair<const char*, const char*> tiles[] = {
-      {"128sg8", "0"}, {"128sg8", "1"}, {"64sg4", "0"}};
-  for (const auto& [rows, n1] : tiles) {
+  // Whole tiles, then a last tile shifted back over the previous one. Each arm
+  // must run the tile named here: two arms that differ could both be the GM=4
+  // pair where the N1 pair is meant.
+  using K = omarchy::ComputeKernel;
+  struct Tile {
+    const char* rows;
+    const char* n1;
+    K whole, whole_ahead, ragged, ragged_ahead;
+  };
+  const Tile tiles[] = {
+      {"128sg8", "0",
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead},
+      {"128sg8", "1",
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1Ahead,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1Ahead},
+      {"64sg4", "0",
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM,
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead,
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM,
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead}};
+  for (const auto& [rows, n1, whole, whole_ahead, ragged, ragged_ahead] : tiles) {
     setenv("MLX_OMARCHY_QMM_N1", n1, 1);
     for (const int m : {2048, 2047, 1025}) {
       CAPTURE(rows);
@@ -8415,9 +8437,11 @@ TEST_CASE("QmmPrefillCoopmat load-ahead tiles are bit-identical to coopMatLoad")
       };
       const auto shipped = run("0");
       const auto ahead = run("1");
-      CHECK_MESSAGE(
-          shipped.second != ahead.second,
-          "both arms dispatched the same kernel; the parity claim is untested");
+      const bool full_m = m % 128 == 0;
+      CHECK_EQ(shipped.second, static_cast<int64_t>(full_m ? whole : ragged));
+      CHECK_EQ(
+          ahead.second,
+          static_cast<int64_t>(full_m ? whole_ahead : ragged_ahead));
       REQUIRE_EQ(shipped.first.size(), ahead.first.size());
       // Compare bits: float == takes -0 and +0 as equal. The shipped tile
       // returns no NaN here, so a tripped lane-layout guard differs too.
