@@ -112,9 +112,10 @@ class SandwichRuleTests(unittest.TestCase):
             with self.assertRaises(census.ArmNotEngaged):
                 census.check_sandwich_arm("B", bad, 16, "r")
 
-    def test_composed_arm_is_more_than_one_dispatch_per_boundary(self):
+    def test_composed_arm_requires_two_norms_and_a_residual_add(self):
         self.assertEqual(census.check_sandwich_arm("A", 144, 16, "r"), 144)
-        for bad in (0, 16):
+        self.assertEqual(census.check_sandwich_arm("A", 48, 16, "r"), 48)
+        for bad in (0, 16, 32, 47):
             with self.assertRaises(census.ArmNotEngaged):
                 census.check_sandwich_arm("A", bad, 16, "r")
 
@@ -273,6 +274,20 @@ class KslabBenchTests(unittest.TestCase):
             self._measure(FakeBackend(kslab=lapsing), "1")
         self.assertIn("arm B made 1", str(raised.exception))
 
+    def test_fails_when_timed_slab_counts_average_to_the_expected_value(self):
+        calls = 0
+
+        def mixed(value):
+            nonlocal calls
+            if value != "1":
+                return 1
+            calls += 1
+            # Four valid proof calls, then each block warms at 2 and times 1, 3, 2.
+            return 2 if calls <= 4 else (2, 1, 3, 2)[(calls - 5) % 4]
+
+        with self.assertRaisesRegex(SystemExit, "arm B made 1 .*expected exactly 2"):
+            self._measure(FakeBackend(kslab=mixed), "1")
+
 
 @unittest.skipIf(np is None, "numpy is not installed")
 class SandwichBenchTests(unittest.TestCase):
@@ -321,6 +336,21 @@ class SandwichBenchTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as raised:
             self._measure(FakeBackend(sandwich=lapsing))
         self.assertIn("arm B made 27", str(raised.exception))
+
+    def test_fails_when_timed_fused_counts_average_to_the_expected_value(self):
+        calls = 0
+
+        def mixed(value):
+            nonlocal calls
+            if value != "1":
+                return 9
+            calls += 1
+            # Two valid proof graphs (3 boundaries each); then each block
+            # warms at 3 and times graphs with 0, 6, 3 total dispatches.
+            return 1 if calls <= 6 else (1, 0, 2, 1)[((calls - 7) // 3) % 4]
+
+        with self.assertRaisesRegex(SystemExit, "arm B made 0 .*expected exactly 3"):
+            self._measure(FakeBackend(sandwich=mixed))
 
 
 if __name__ == "__main__":

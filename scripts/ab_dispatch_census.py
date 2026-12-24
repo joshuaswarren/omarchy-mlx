@@ -100,8 +100,7 @@ def check_sandwich_arm(arm, per_graph, chain, what):
     """Fail unless a sandwich bench arm ran the dispatch count it claims.
 
     Arm B, the fused kernel, is one dispatch per boundary. Arm A, the separate
-    ops, is at least two norms and an add per boundary. per_graph is a float:
-    the dispatches of a block over its graphs.
+    ops, is at least two norms and an add per boundary.
     """
     if arm == "B":
         ok = per_graph == chain
@@ -112,8 +111,8 @@ def check_sandwich_arm(arm, per_graph, chain, what):
             "memory)."
         )
     else:
-        ok = per_graph > chain
-        want = f"more than {chain} (the separate ops)"
+        ok = per_graph >= 3 * chain
+        want = f"at least {3 * chain} (two norms and an add per boundary)"
         hint = "The separate ops did not run."
     if not ok:
         raise ArmNotEngaged(

@@ -69,12 +69,13 @@ def measure(rows, dims, chain, rounds, calls, rng, dispatches):
         for name in "ABBA":
             set_arm(name)
             run()
-            before = dispatches()
             for _ in range(calls):
+                before = dispatches()
                 start = time.perf_counter()
                 run()
-                samples[name].append((time.perf_counter() - start) * 1e6 / chain)
-            check_sandwich_arm(name, (dispatches() - before) / calls, chain, what)
+                elapsed = time.perf_counter() - start
+                check_sandwich_arm(name, dispatches() - before, chain, what)
+                samples[name].append(elapsed * 1e6 / chain)
     set_arm("A")
     composed, fused = (statistics.median(samples[name]) for name in "AB")
     print(
