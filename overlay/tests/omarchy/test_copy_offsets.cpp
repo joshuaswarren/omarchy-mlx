@@ -1459,11 +1459,11 @@ TEST_CASE("rank-six strided casts preserve narrow values and offsets") {
   }
 }
 
-// Bindings cover the array, not its power-of-two allocation: a
-// 3/4-of-the-limit array (1.5 GiB in a 2 GiB bin on Honeykrisp) binds
-// under maxStorageBufferRange and stays exact at its last items. An array
-// one bin past the limit is refused by name instead of reaching the
-// driver, and the stream keeps working after the refusal.
+// An array that fits maxStorageBufferRange binds although its allocation is
+// rounded past it: 31/32 of the limit is 1.94 GiB in a 2 GiB block on
+// Honeykrisp. It stays exact at its last items. An array past the limit is
+// refused by name instead of reaching the driver, and the stream keeps
+// working after the refusal.
 TEST_CASE("storage-buffer bindings stay within maxStorageBufferRange") {
   if (!gpu::is_available()) {
     skip("no qualifying Vulkan device.");
@@ -1480,7 +1480,7 @@ TEST_CASE("storage-buffer bindings stay within maxStorageBufferRange") {
   Stream s = gpu_stream();
 
   {
-    const int n = static_cast<int>(limit / sizeof(int32_t) / 4 * 3);
+    const int n = static_cast<int>(limit / sizeof(int32_t) / 32 * 31);
     array x = arange(0.0, static_cast<double>(n), 1.0, int32, s);
     array tail = add(slice(x, {n - 4}, {n}, s), array(1, int32), s);
     array peak = max(x, s);
