@@ -29146,10 +29146,10 @@ bool ScaledDotProductAttention::use_fallback(
   // rebuilds S = Q K^T in float32 from the same operands the forward scaled
   // composition used, so P = exp(scale*S - lse) sees identical score words on
   // both sides. GQA (rep > 1), array masks, sinks, a query longer than its
-  // keys under a causal or window mask, and grid overflow keep the composed
-  // graph, whose autograd is the reference the fused gradients are
-  // tolerance-checked against. MLX_OMARCHY_NO_FUSED_VJP=1 keeps the composed
-  // graph everywhere.
+  // keys under a causal or window mask, and more rows than one dispatch holds
+  // (without a window) keep the composed graph, whose autograd is the reference
+  // the fused gradients are tolerance-checked against.
+  // MLX_OMARCHY_NO_FUSED_VJP=1 keeps the composed graph everywhere.
   static const bool disabled = omarchy::env_flag("MLX_OMARCHY_NO_FUSED_VJP");
   if (disabled || has_arr_mask || has_sinks) {
     return true;
@@ -29171,9 +29171,27 @@ bool ScaledDotProductAttention::use_fallback(
   if ((do_causal || window_active) && k.shape(2) < q.shape(2)) {
     return true;
   }
-  int64_t bh = q.shape(0) * heads;
-  if (bh > 65535 || bh * q.shape(2) > 65535) {
+  const int64_t bh = q.shape(0) * heads;
+  const int64_t rows = bh * q.shape(2);
+  const int64_t max_groups = omarchy::kMaxComputeGroupCountX;
+  if (bh > max_groups || q.shape(2) > max_groups) {
     return true;
+  }
+  if (rows > max_groups) {
+    // Past one dispatch of the lse and delta passes. A window is worth the
+    // extra dispatches: the backward skips the tiles it hides and holds one
+    // tile of scratch. Without a window the backward holds the whole plane
+    // five times in float32, so those shapes keep the composed graph. So does
+    // a plane the training forward could not bind: its scores are float32,
+    // the composed graph's are in the operands' dtype.
+    if (!window_active) {
+      return true;
+    }
+    const size_t plane_bytes =
+        static_cast<size_t>(rows) * k.shape(2) * sizeof(float);
+    const auto range_limit =
+        omarchy::device().capabilities().max_storage_buffer_range;
+    return range_limit > 0 && omarchy::round_size(plane_bytes) > range_limit;
   }
   return false;
 }
@@ -40877,26 +40895,36 @@ void ScaledDotProductAttention::eval_gpu(
     // Training route (ScaledDotProductAttention::use_fallback sent it
     // here): the fused VJP consumes this lse together with its own
     // rebuild of S, so it must come from the same float32 score words the
-    // backward's matmul reproduces. One workgroup per (B*H*qL) row; the
-    // causal limit mirrors the softmax's causal mode.
+    // backward's matmul reproduces. One workgroup per (B*H*qL) row, in as
+    // many dispatches as that takes; the causal limit mirrors the softmax's
+    // causal mode.
     array& lse = outputs.at(1);
     lse.set_data(allocate_omarchy(lse.nbytes()));
-    const int64_t lse_rows = static_cast<int64_t>(batch) * heads * q_len;
+    const uint32_t lse_rows =
+        checked_u32(static_cast<int64_t>(batch) * heads * q_len, tag, out);
+    const uint32_t lse_chunk = omarchy::sdpa_vjp_row_chunk(
+        q_len, omarchy::kMaxComputeGroupCountX);
+    const uint64_t logits_offset =
+        checked_item_offset(logits, logits.size(), tag, out);
+    const uint64_t lse_offset = checked_item_offset(lse, lse.size(), tag, out);
     omarchy::ComputeParams lse_params;
-    lse_params.count = checked_u32(lse_rows, tag, out);
     lse_params.matrix_m = checked_u32(q_len, tag, out);
     lse_params.matrix_n = checked_u32(k_len, tag, out);
-    lse_params.lhs_offset = checked_item_offset(logits, logits.size(), tag, out);
-    lse_params.output_offset = checked_item_offset(lse, lse.size(), tag, out);
     lse_params.flags = causal_fast ? 1u : 0u;
     lse_params.dims = causal_fast ? causal_offset : 0u;
     std::array<omarchy::ComputeBinding, 2> lse_bindings{
         binding(logits), binding(lse)};
-    encoder.dispatch_compute(
-        omarchy::ComputeKernel::SdpaVjpLseF32,
-        lse_bindings,
-        lse_params,
-        checked_u32(lse_rows, tag, out));
+    for (uint32_t row0 = 0; row0 < lse_rows; row0 += lse_chunk) {
+      lse_params.count = std::min(lse_chunk, lse_rows - row0);
+      lse_params.lhs_offset = checked_u32(
+          logits_offset + uint64_t{row0} * lse_params.matrix_n, tag, out);
+      lse_params.output_offset = checked_u32(lse_offset + row0, tag, out);
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::SdpaVjpLseF32,
+          lse_bindings,
+          lse_params,
+          lse_params.count);
+    }
   }
 
   array probs(logits.shape(), float32, nullptr, {});
@@ -41160,19 +41188,23 @@ void ScaledDotProductAttentionVJP::eval_gpu(
     return t;
   };
 
-  // delta = rowsum(o * cot_o): one workgroup per (B*H*qL) row.
+  // delta = rowsum(o * cot_o): one workgroup per (B*H*qL) row, in as many
+  // dispatches as that takes.
   Shape odo_shape = q.shape();
   odo_shape.back() = 1;
   array odo(std::move(odo_shape), float32, nullptr, {});
   odo.set_data(allocate_omarchy(odo.nbytes()));
   encoder.add_temporary(odo);
   {
+    const uint32_t rows = checked_u32(static_cast<int64_t>(BH) * qL, tag, dq);
+    const uint32_t chunk =
+        omarchy::sdpa_vjp_row_chunk(qL, omarchy::kMaxComputeGroupCountX);
+    const uint64_t o_offset = checked_item_offset(o, o.size(), tag, dq);
+    const uint64_t cot_offset =
+        checked_item_offset(cot_o, cot_o.size(), tag, dq);
+    const uint64_t odo_offset = checked_item_offset(odo, odo.size(), tag, dq);
     omarchy::ComputeParams params;
-    params.count = checked_u32(static_cast<int64_t>(BH) * qL, tag, dq);
     params.matrix_n = checked_u32(Dv, tag, dq);
-    params.lhs_offset = checked_item_offset(o, o.size(), tag, dq);
-    params.rhs_offset = checked_item_offset(cot_o, cot_o.size(), tag, dq);
-    params.output_offset = checked_item_offset(odo, odo.size(), tag, dq);
     auto odo_kernel = [](Dtype dt) {
       if (dt == float16) {
         return omarchy::ComputeKernel::SdpaVjpOdoF16;
@@ -41184,11 +41216,15 @@ void ScaledDotProductAttentionVJP::eval_gpu(
     };
     std::array<omarchy::ComputeBinding, 3> bindings{
         binding(o), binding(cot_o), binding(odo)};
-    encoder.dispatch_compute(
-        odo_kernel(o.dtype()),
-        bindings,
-        params,
-        checked_u32(static_cast<int64_t>(BH) * qL, tag, dq));
+    for (uint32_t row0 = 0; row0 < rows; row0 += chunk) {
+      const uint64_t first = uint64_t{row0} * params.matrix_n;
+      params.count = std::min(chunk, rows - row0);
+      params.lhs_offset = checked_u32(o_offset + first, tag, dq);
+      params.rhs_offset = checked_u32(cot_offset + first, tag, dq);
+      params.output_offset = checked_u32(odo_offset + row0, tag, dq);
+      encoder.dispatch_compute(
+          odo_kernel(o.dtype()), bindings, params, params.count);
+    }
   }
 
   // P = exp(scale*S - lse), dS = P*(dP - delta)*scale (dS lands in S).

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <utility>
 
 namespace mlx::core::omarchy {
@@ -57,6 +58,16 @@ sdpa_vjp_blocks(int qL, int kL, int window, int block, int bq, int bk) {
   return {
       std::max(1, std::min(bq > 0 ? bq : block, qL)),
       std::max(1, std::min(bk > 0 ? bk : block, kL))};
+}
+
+// Rows of the lse and delta passes that go into one dispatch. Those kernels
+// give every score row its own workgroup and never read the grid size, so a
+// dispatch holds at most max_groups rows. A chunk is a whole number of heads:
+// the lse kernel takes the query from row % qL. A head longer than max_groups
+// is not cut; the encoder refuses it by name.
+constexpr uint32_t sdpa_vjp_row_chunk(int qL, uint32_t max_groups) {
+  const uint32_t rows = static_cast<uint32_t>(std::max(qL, 1));
+  return std::max(max_groups / rows, 1u) * rows;
 }
 
 } // namespace mlx::core::omarchy

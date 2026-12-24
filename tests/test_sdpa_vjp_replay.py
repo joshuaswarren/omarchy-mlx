@@ -82,6 +82,10 @@ def write_sources(out: Path, backend: Path = BACKEND) -> None:
         "window_mask_dispatch": cut(
             primitives, "if (window_active) {\n    // Training only."
         ),
+        "lse_dispatch": cut(
+            primitives, "if (outputs.size() > 1) {\n    // Training route"
+        ),
+        "use_fallback": cut(primitives, "bool ScaledDotProductAttention::use_fallback("),
         "compute_params": cut(compute, "struct ComputeParams {") + ";",
         "round_size": "\n".join(sizes)
         + "\n"
@@ -144,6 +148,12 @@ class SdpaVjpReplayTest(unittest.TestCase):
 
     def test_training_forward_window_mask(self) -> None:
         self.replay("window_mask")
+
+    def test_more_rows_than_one_dispatch(self) -> None:
+        self.replay("row_chunks")
+
+    def test_which_training_shapes_are_fused(self) -> None:
+        self.replay("training_gate")
 
 
 if __name__ == "__main__":
