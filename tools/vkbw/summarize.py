@@ -27,8 +27,9 @@ for label in labels:
             rows = [r for r in f if not r.startswith("#")]
         for r in csv.DictReader(rows):
             key = (r["suite"], r["op"], int(r["width_bytes"]), int(r["wg"]), r["subgroup"], int(r["size_mib"]), int(r["stride_bytes"]))
-            cells[key][label].append(float(r["gbs_median"]))
-            if r["check"] != "ok":
+            if r["check"] == "ok":
+                cells[key][label].append(float(r["gbs_median"]))
+            else:
                 bad.append((label, key))
 
 def fmt(vals):
@@ -57,5 +58,5 @@ for suite, op in (("A", "read"), ("A", "copy")):
 ks = sorted((k for k in cells if k[0] == "B"), key=lambda k: (k[2], k[3], k[4] != "default", int(k[4]) if k[4] != "default" else 0))
 table("Suite B read: workgroup and subgroup size (coalesced, largest size)", ks, ["load B", "workgroup", "subgroup"], lambda k: (k[2], k[3], k[4]))
 if bad:
-    print(f"\nCHECK FAILED in {len(bad)} cases, for example {bad[0]}. Do not trust those rows.")
+    print(f"\nCHECK FAILED in {len(bad)} cases, for example {bad[0]}. Failed samples were excluded.")
     sys.exit(1)
