@@ -1436,8 +1436,7 @@
       },
       "capability": {
             "arch": null,
-            "min_mem_gib": 513,
-            "min_mem_gib_basis": "ceil(weights_bytes * 1.25 / 2^30); static weights floor, not a measured peak"
+            "min_mem_gib": null
       },
       "qualification": {
             "generation": {
@@ -1553,7 +1552,8 @@
             },
             "kv_basis": "per decoded token: 12 DSA layers x (kv_lora_rank 512 + rope 64) bf16 = 13824 B. Fixed cost excluded: 30 SWA layers each pool a 512-token window of 64 heads x 512 dims bf16 (~0.94 GiB total) plus compressed-indexer state.",
             "memory_note": "410.3 GiB resident bf16 weights (index total_size). min_mem_gib null: the 1.25x suite invariant lands at ~513 GiB, over the 512 schema cap; needs a >512 GB class machine or offload.",
-            "mlx_lm_backend": "mlx_lm 0.32.2 has no hy_v4_flash loader; arch lands as config contract + engram spec (omarchy_mlx/hy4_flash.py); forward is Part 2."
+            "mlx_lm_backend": "mlx_lm 0.32.2 has no hy_v4_flash loader; arch lands as config contract + engram spec (omarchy_mlx/hy4_flash.py); forward is Part 2.",
+            "min_mem_gib_basis": "ceil(weights_bytes * 1.25 / 2^30); static weights floor, not a measured peak"
       }
 }
   ],
