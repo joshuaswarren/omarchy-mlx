@@ -971,6 +971,10 @@ A Supported row must link every applicable record.
   applies the window. Inference takes the composed graph whenever the window
   hides a key. Training takes the fused VJP at rep=1, which walks the score
   plane in tiles and skips the ones outside the window (upstream #5214).
+  Past 65,535 score rows (batch x heads x queries) a window still trains
+  through the fused VJP when its float32 scores fit one storage buffer
+  (up to 1.875 GiB on Apple GPUs). Without a window such a shape trains
+  through the composed graph.
   Array masks, sinks, GQA, and a query longer than its keys train through the
   composed graph. The forward still holds the whole score plane.
 - Fused SDPA VJP: serves rep=1 (H == Hk) on the float dtypes -

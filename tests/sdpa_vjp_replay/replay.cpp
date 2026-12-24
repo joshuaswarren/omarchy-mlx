@@ -6,9 +6,9 @@
 // test_sdpa_vjp_replay.py cuts the real sources out of the tree and writes
 // them next to this file as .inc files: the body of
 // ScaledDotProductAttentionVJP::eval_gpu, the training forward's window mask
-// dispatch, ComputeParams, the allocator's size rounding, and the compute
-// shaders. This file supplies the
-// little of MLX they touch, over memory that knows what was written.
+// and lse dispatches, ScaledDotProductAttention::use_fallback, ComputeParams,
+// the allocator's size rounding, and the compute shaders. This file supplies
+// the little of MLX they touch, over memory that knows what was written.
 //
 // Every element a shader or matmul touches is checked:
 //   - it lies inside the array that was bound, not just inside its buffer. The
@@ -19,7 +19,8 @@
 // As in the encoder, a buffer is bound whole, at its rounded size, and a
 // binding past maxStorageBufferRange is refused.
 //
-// Not the real code: matmul, copies and the delta (odo) pass are plain loops.
+// Not the real code: matmul, copies and the lse and delta (odo) passes are
+// plain loops. The last two do one row per workgroup, as their shaders do.
 
 #include <algorithm>
 #include <array>
@@ -92,7 +93,10 @@ void store(Memory& m, int64_t i, float x, const char* who) {
 enum Dtype { float32, float16, bfloat16 };
 using Shape = std::vector<int>;
 using Strides = std::vector<int64_t>;
-using Stream = int;
+enum class Device { cpu, gpu };
+struct Stream {
+  Device device = Device::gpu;
+};
 enum class CopyType { Vector, General };
 
 uint64_t allocated_bytes = 0;
@@ -189,6 +193,24 @@ struct ComputeBinding {
   array value;
 };
 
+// The backend's constant, and Vulkan's floor for every device. A variable
+// here, so that a small plane can be larger than one dispatch.
+uint32_t kMaxComputeGroupCountX = 65535;
+
+bool env_flag(const char*) {
+  return false;
+}
+
+struct GateDevice {
+  struct Capabilities {
+    VkDeviceSize max_storage_buffer_range;
+  };
+  Capabilities capabilities() const { return {core::max_storage_buffer_range}; }
+};
+GateDevice device() {
+  return {};
+}
+
 enum class ComputeKernel {
   SdpaVjpOdoF32,
   SdpaVjpOdoF16,
@@ -199,6 +221,7 @@ enum class ComputeKernel {
   SdpaVjpReduceF16,
   SdpaVjpReduceBF16,
   SdpaVjpWindowMaskF32,
+  SdpaVjpLseF32,
 };
 
 [[noreturn]] void unsupported(const std::string& what, const array&) {
@@ -341,8 +364,8 @@ struct Encoder {
         fail("binds a buffer past maxStorageBufferRange");
       }
     }
-    // The limit Vulkan guarantees. Apple GPUs and lavapipe report no less.
-    if (std::max({x, y, z}) > 65535 || std::min({x, y, z}) == 0) {
+    if (std::max({x, y, z}) > omarchy::kMaxComputeGroupCountX ||
+        std::min({x, y, z}) == 0) {
       fail("dispatch grid " + std::to_string(x) + "x" + std::to_string(y) + "x" +
            std::to_string(z));
     }
@@ -359,7 +382,9 @@ struct Encoder {
       case omarchy::ComputeKernel::SdpaVjpWindowMaskF32:
         return RUN(window_mask);
       case omarchy::ComputeKernel::SdpaVjpOdoF32:
-        return odo(b, p);
+        return odo(b, p, x);
+      case omarchy::ComputeKernel::SdpaVjpLseF32:
+        return lse(b, p, x);
       default:
         fail("a 16-bit kernel for float32 operands");
     }
@@ -367,8 +392,30 @@ struct Encoder {
   }
 
  private:
-  static void odo(const std::vector<omarchy::ComputeBinding>& b, const omarchy::ComputeParams& p) {
-    for (uint32_t row = 0; row < p.count; ++row) {
+  static void lse(
+      const std::vector<omarchy::ComputeBinding>& b,
+      const omarchy::ComputeParams& p,
+      uint32_t groups) {
+    for (uint32_t row = 0; row < std::min(p.count, groups); ++row) {
+      current_invocation = row;
+      int last = int(p.matrix_n) - 1;
+      if (p.flags & 1u) {
+        last = std::min(int(row % p.matrix_m) + int(p.dims), last);
+      }
+      double sum = 0;
+      for (int j = 0; j <= last; ++j) {
+        sum += std::exp(double(
+            load(*b[0].value.memory(), p.lhs_offset + row * p.matrix_n + j, "lse")));
+      }
+      store(*b[1].value.memory(), p.output_offset + row, float(std::log(sum)), "lse");
+    }
+  }
+
+  static void odo(
+      const std::vector<omarchy::ComputeBinding>& b,
+      const omarchy::ComputeParams& p,
+      uint32_t groups) {
+    for (uint32_t row = 0; row < std::min(p.count, groups); ++row) {
       current_invocation = row;
       double sum = 0;
       for (uint32_t d = 0; d < p.matrix_n; ++d) {
@@ -508,11 +555,29 @@ struct ScaledDotProductAttentionVJP {
   bool has_sinks_;
   int window_size_;
   std::string name() const { return "ScaledDotProductAttentionVJP"; }
-  Stream stream() const { return 0; }
+  Stream stream() const { return {}; }
   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs);
 };
 
 #include "eval_gpu.inc"
+
+struct ScaledDotProductAttention {
+  static bool use_fallback(
+      const array& q,
+      const array& k,
+      const array& v,
+      bool has_mask,
+      bool has_arr_mask,
+      bool do_causal,
+      bool has_sinks,
+      int window_size,
+      bool is_training,
+      bool output_logsumexp,
+      bool force_fused,
+      Stream s);
+};
+
+#include "use_fallback.inc"
 
 void mask_scores(array scores, int q_len, int k_len, int window_size_, bool do_causal_) {
   const std::string tag = "SDPA";
@@ -520,8 +585,21 @@ void mask_scores(array scores, int q_len, int k_len, int window_size_, bool do_c
   const int batch = scores.shape(0), heads = scores.shape(1);
   const bool window_active =
       omarchy::sdpa_window_active(window_size_, q_len, k_len, do_causal_);
-  auto& encoder = omarchy::get_command_encoder(0);
+  auto& encoder = omarchy::get_command_encoder({});
 #include "window_mask_dispatch.inc"
+}
+
+// The training forward's second output, from its masked scores.
+array logsumexp(const array& logits, int q_len, int k_len, bool causal_fast) {
+  const std::string tag = "SDPA";
+  const array& out = logits;
+  const int batch = logits.shape(0), heads = logits.shape(1);
+  const uint32_t causal_offset = uint32_t(k_len - q_len);
+  std::vector<array> outputs{
+      logits, array(Shape{batch, heads, q_len, 1}, float32, nullptr, {})};
+  auto& encoder = omarchy::get_command_encoder({});
+#include "lse_dispatch.inc"
+  return outputs.at(1);
 }
 
 } // namespace mlx::core
@@ -900,12 +978,126 @@ void window_mask() {
   }
 }
 
+// More score rows than one dispatch holds: the lse and delta passes go out in
+// whole heads, and neither they nor any gradient change by one bit.
+void row_chunks() {
+  const uint32_t vulkan_floor = omarchy::kMaxComputeGroupCountX;
+  for (bool causal : {false, true}) {
+    for (int window : {-1, 1, 4}) {
+      for (int tile : {0, 3}) {
+        for (bool view : {false, true}) {
+          Case c{2, 3, 7, 11, 5, 3, window, causal, tile, tile};
+          const Problem p = problem(c);
+          const int rows = c.B * c.H * c.qL;
+          std::vector<float> scores(size_t(rows) * c.kL);
+          for (int row = 0; row < rows; ++row) {
+            const float* q = &p.q[size_t(row) * c.D];
+            const float* k = &p.k[size_t(row / c.qL) * c.kL * c.D];
+            for (int j = 0; j < c.kL; ++j) {
+              scores[size_t(row) * c.kL + j] = float(
+                  std::inner_product(q, q + c.D, k + j * c.D, 0.0) / std::sqrt(double(c.D)));
+            }
+          }
+          auto forward = [&] {
+            array logits = operand({c.B, c.H, c.qL, c.kL}, scores, false);
+            mask_scores(logits, c.qL, c.kL, c.window, c.causal);
+            dispatches.clear();
+            return logsumexp(logits, c.qL, c.kL, c.causal);
+          };
+          omarchy::kMaxComputeGroupCountX = vulkan_floor;
+          const auto whole_lse = forward().memory()->value;
+          const auto whole = backward(c, p, view);
+          for (int row = 0; row < rows; ++row) {
+            if (std::abs(whole_lse[row] - p.lse[row]) > 1e-5) {
+              fail("lse of row " + std::to_string(row));
+            }
+          }
+          for (int limit : {7, 8, 13, 14, 20, 41, 42, 43}) {
+            with_label(c, [&] {
+              omarchy::kMaxComputeGroupCountX = limit;
+              const int chunk = limit / c.qL * c.qL;
+              const int want = (rows + chunk - 1) / chunk;
+              const array lse = forward();
+              if (lse.memory()->value != whole_lse) {
+                fail("lse changes at " + std::to_string(limit) + " groups");
+              }
+              if (dispatches[omarchy::ComputeKernel::SdpaVjpLseF32] != want) {
+                fail("lse dispatches at " + std::to_string(limit) + " groups");
+              }
+              const auto got = backward(c, p, view);
+              check_gradients(c, p, got);
+              for (int t = 0; t < 3; ++t) {
+                if (got[t].memory()->value != whole[t].memory()->value) {
+                  fail("a gradient changes at " + std::to_string(limit) + " groups");
+                }
+              }
+              if (dispatches[omarchy::ComputeKernel::SdpaVjpOdoF32] != want) {
+                fail("delta dispatches at " + std::to_string(limit) + " groups");
+              }
+            });
+          }
+        }
+      }
+    }
+  }
+  omarchy::kMaxComputeGroupCountX = vulkan_floor;
+}
+
+// Which training shapes take the fused path.
+void training_gate() {
+  struct Shape5 {
+    int B, H, qL, kL, window;
+    bool fused;
+  };
+  // 2 GiB - 1, what Apple GPUs report.
+  max_storage_buffer_range = 2147483647;
+  for (auto [B, H, qL, kL, window, fused] : {
+           // One dispatch of rows: fused with and without a window.
+           Shape5{1, 32, 2047, 2047, -1, true},
+           Shape5{1, 32, 2047, 2047, 512, true},
+           // 32 heads and a 2047-key window, as Phi-3-mini has. 2048 tokens is
+           // both the first length it hides a key at and 65,536 rows.
+           Shape5{1, 32, 2048, 2048, 2047, true},
+           Shape5{1, 32, 3072, 3072, 2047, true},
+           Shape5{4, 32, 1024, 1024, 256, true},
+           // A window that hides nothing is no window.
+           Shape5{1, 32, 2048, 2048, 2048, false},
+           Shape5{1, 32, 2048, 2048, -1, false},
+           Shape5{4, 32, 1024, 1024, -1, false},
+           // 1.875 GiB of scores binds, the next size up is rounded to 2 GiB.
+           Shape5{1, 32, 3840, 4096, 512, true},
+           Shape5{1, 32, 3841, 4096, 512, false},
+           Shape5{1, 32, 4096, 4096, 512, false},
+           // Grids that rows are not the reason for.
+           Shape5{4, 16384, 2, 4, 1, false},
+           Shape5{1, 1, 65536, 65536, 1, false}}) {
+    Case c{B, H, qL, kL, 8, 8, window, true};
+    with_label(c, [&, qL = qL, kL = kL, fused = fused] {
+      auto operand = [&](int len) {
+        return array({c.B, c.H, len, c.D}, bfloat16, nullptr, {});
+      };
+      const bool composed = ScaledDotProductAttention::use_fallback(
+          operand(qL), operand(kL), operand(kL), true, false, c.causal, false,
+          c.window, true, true, false, {});
+      if (composed == fused) {
+        fail(fused ? "must take the fused path" : "must take the composed graph");
+      }
+      // What the training forward binds for a shape sent here.
+      const size_t plane = size_t(c.B) * c.H * qL * kL * sizeof(float);
+      if (fused && omarchy::round_size(plane) > max_storage_buffer_range) {
+        fail("a fused shape whose scores cannot bind");
+      }
+    });
+  }
+}
+
 int main(int argc, char** argv) {
   const std::map<std::string, void (*)()> groups{
       {"gradients", gradients},         {"workgroup_edges", workgroup_edges},
       {"grouped_heads", grouped_heads}, {"views", views},
       {"default_tiles", default_tiles}, {"binding_range", binding_range},
-      {"window_mask", window_mask}};
+      {"window_mask", window_mask},     {"row_chunks", row_chunks},
+      {"training_gate", training_gate}};
   auto it = groups.find(argc == 2 ? argv[1] : "");
   if (it == groups.end()) {
     std::cerr << "usage: replay <group>\n";

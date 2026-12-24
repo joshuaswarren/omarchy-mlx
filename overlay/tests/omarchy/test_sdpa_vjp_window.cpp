@@ -306,6 +306,15 @@ TEST_CASE("sdpa vjp tile extents") {
   CHECK(sdpa_vjp_blocks(64, 96, 8, 0, 16, 128) == P{16, 96});
 }
 
+TEST_CASE("sdpa vjp row chunks are whole heads that fit one dispatch") {
+  using omarchy::sdpa_vjp_row_chunk;
+  CHECK_EQ(sdpa_vjp_row_chunk(2048, 65535), 31u * 2048u);
+  CHECK_EQ(sdpa_vjp_row_chunk(1, 65535), 65535u);
+  CHECK_EQ(sdpa_vjp_row_chunk(65535, 65535), 65535u);
+  // Not cut: the encoder refuses the dispatch by name.
+  CHECK_EQ(sdpa_vjp_row_chunk(65536, 65535), 65536u);
+}
+
 TEST_CASE("sdpa window inference matches the host reference") {
   if (!compute_available()) {
     return;
@@ -426,6 +435,30 @@ TEST_CASE("sdpa vjp skipped tiles are 0 ULP from computed tiles") {
   auto [computed, all] = dispatches(c, x, false);
   require_zero_ulp(skipped, computed, "skip " + c.label());
   CHECK_LT(few, all);
+}
+
+TEST_CASE("sdpa vjp window gradients past 65535 score rows") {
+  // The lse and delta passes give every row a workgroup, and one dispatch
+  // holds 65535 of them. These shapes trained through the composed graph.
+  if (!compute_available()) {
+    return;
+  }
+  Stream s = gpu_stream();
+  auto& counter = omarchy::trace::counters().vk_compute_dispatches;
+  for (auto [dt, causal] : {std::pair{float32, true}, {bfloat16, false}}) {
+    Case c{2, 512, 65, 65, 8, 9, causal, dt};
+    REQUIRE(c.B * c.H * c.qL > 65535);
+    Operands x = operands(c, s);
+    const uint64_t start = counter.load();
+    auto skipped = run_vjp(c, x, s, tiles(16, 16));
+    const uint64_t middle = counter.load();
+    auto computed = run_vjp(c, x, s, tiles(16, 16, false));
+    const uint64_t end = counter.load();
+    require_host_match(skipped, host_vjp(c, x, s), tolerance(dt), c.label());
+    require_zero_ulp(skipped, computed, "skip " + c.label());
+    // The composed graph has no tiles, so the two runs would be equal there.
+    CHECK_LT(middle - start, end - middle);
+  }
 }
 
 TEST_CASE("sdpa vjp with a window that hides nothing is 0 ULP from no window") {
