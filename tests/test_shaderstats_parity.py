@@ -112,6 +112,45 @@ class ParserFormatTests(unittest.TestCase):
 
 
 class ParserNegativeTests(unittest.TestCase):
+    def test_truncated_radv_block_preserves_the_next_shader(self):
+        truncated = "Compute Shader:\n*** SHADER STATS ***\nSGPRs: 108\n"
+        for driver, sample in (("radv", RADV_SAMPLE), ("agx", AGX_SAMPLE.splitlines()[1]),
+                               ("intel", INTEL_SAMPLE)):
+            with self.subTest(driver=driver):
+                records = shaderstats.parse(truncated + sample)
+                self.assertEqual([r["driver"] for r in records], ["radv", driver])
+                self.assertNotIn("vgprs", records[0])
+                self.assertEqual(shaderstats.summary(records[1:])["records"], 1)
+                with self.assertRaises(ValueError):
+                    shaderstats.summary(records)
+
+    def test_agx_handles_a_scalar_or_unreadable_spill_count(self):
+        valid = shaderstats.parse(AGX_SAMPLE.replace("0:0 spills:fills", "spills: 2"))
+        self.assertEqual(shaderstats.summary(valid)["totals"]["spills"], 2)
+        for field in ("spills:", "spills: offline", "spills: -1", "spills_fills: 2"):
+            with self.subTest(field=field):
+                records = shaderstats.parse(AGX_SAMPLE.replace("0:0 spills:fills", field))
+                with self.assertRaises(ValueError):
+                    shaderstats.summary(records)
+
+    def test_nonfinite_stats_do_not_serialize_as_json_numbers(self):
+        for value in ("inf", "nan", "1e9999"):
+            with self.subTest(value=value):
+                records = shaderstats.parse(RADV_SAMPLE.replace("SGPRs: 108", f"SGPRs: {value}"))
+                self.assertIsNone(records[0]["sgprs"])
+                with self.assertRaises(ValueError):
+                    shaderstats.summary(records)
+
+    def test_a_pair_is_not_a_scalar_stat_and_intel_needs_a_pair(self):
+        (radv,) = shaderstats.parse(RADV_SAMPLE)
+        (intel,) = shaderstats.parse(INTEL_SAMPLE)
+        for record in (dict(radv, sgprs="1:2"), dict(radv, sgprs=float("inf")),
+                       dict(radv, sgprs=-0.25), dict(radv, sgprs=True),
+                       dict(intel, spills_fills=1)):
+            with self.subTest(driver=record["driver"]), self.assertRaises(ValueError):
+                shaderstats.summary([record])
+        self.assertEqual(shaderstats.summary([dict(radv, sgprs=0.0)])["totals"]["sgprs"], 0)
+
     def test_truncated_radv_block_has_nulls_and_is_refused(self):
         records = shaderstats.parse(
             "Compute Shader:\n*** SHADER STATS ***\nSGPRs: 108")
