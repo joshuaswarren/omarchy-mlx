@@ -43,6 +43,6 @@ and only the server logs count.
 - Runner: `/tmp/r97-jw16-4b/` on jw16 (N=1 then N=8, curl per stream,
   temp 0, 64 tokens per stream).
 - Logs committed alongside: `server-n1.log`, `server-n8.log`,
-  `server-n1.log`, `server-n8.log`, `client-walls.txt` (`r97-run.log` is
+  `client-walls.txt` (`r97-run.log` is
   committed for completeness; its own client timer failed — wall=0.00 s at
   N=1, wall=5849.01 s at N=8 — and no RESULT line from it is used).
