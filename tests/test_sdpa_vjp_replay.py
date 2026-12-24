@@ -75,12 +75,17 @@ def shader_to_cpp(source: str) -> str:
 def write_sources(out: Path, backend: Path = BACKEND) -> None:
     primitives = (backend / "primitives.cpp").read_text(encoding="utf-8")
     compute = (backend / "compute.h").read_text(encoding="utf-8")
+    allocator = (backend / "allocator.cpp").read_text(encoding="utf-8")
+    sizes = re.findall(r"(?m)^constexpr size_t k\w+ = [^;]+;", allocator)
     parts = {
         "eval_gpu": cut(primitives, "void ScaledDotProductAttentionVJP::eval_gpu("),
         "window_mask_dispatch": cut(
             primitives, "if (window_active) {\n    // Training only."
         ),
         "compute_params": cut(compute, "struct ComputeParams {") + ";",
+        "round_size": "\n".join(sizes)
+        + "\n"
+        + cut(allocator, "size_t round_size(size_t size) {"),
     }
     for name in SHADERS:
         shader = (backend / f"shaders/{name}.comp").read_text(encoding="utf-8")
@@ -124,6 +129,9 @@ class SdpaVjpReplayTest(unittest.TestCase):
 
     def test_tiles_on_both_sides_of_a_workgroup_edge(self) -> None:
         self.replay("workgroup_edges")
+
+    def test_grouped_heads(self) -> None:
+        self.replay("grouped_heads")
 
     def test_operands_that_are_views(self) -> None:
         self.replay("views")

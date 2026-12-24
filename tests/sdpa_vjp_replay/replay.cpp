@@ -6,7 +6,8 @@
 // test_sdpa_vjp_replay.py cuts the real sources out of the tree and writes
 // them next to this file as .inc files: the body of
 // ScaledDotProductAttentionVJP::eval_gpu, the training forward's window mask
-// dispatch, ComputeParams, and the compute shaders. This file supplies the
+// dispatch, ComputeParams, the allocator's size rounding, and the compute
+// shaders. This file supplies the
 // little of MLX they touch, over memory that knows what was written.
 //
 // Every element a shader or matmul touches is checked:
@@ -15,6 +16,8 @@
 //     access outside the view is unordered on a GPU;
 //   - it was written before it is read;
 //   - no other invocation of the same dispatch touches it, if one writes it.
+// As in the encoder, a buffer is bound whole, at its rounded size, and a
+// binding past maxStorageBufferRange is refused.
 //
 // Not the real code: matmul, copies and the delta (odo) pass are plain loops.
 
@@ -180,6 +183,7 @@ VkDeviceSize max_storage_buffer_range = uint64_t{1} << 32;
 namespace omarchy {
 
 #include "compute_params.inc"
+#include "round_size.inc"
 
 struct ComputeBinding {
   array value;
@@ -331,6 +335,12 @@ struct Encoder {
     std::vector<omarchy::ComputeBinding> b(bound.begin(), bound.end());
     ++current_dispatch;
     ++dispatches[kernel];
+    for (const auto& item : b) {
+      const size_t bytes = item.value.memory()->value.size() * sizeof(float);
+      if (omarchy::round_size(bytes) > core::max_storage_buffer_range) {
+        fail("binds a buffer past maxStorageBufferRange");
+      }
+    }
     // The limit Vulkan guarantees. Apple GPUs and lavapipe report no less.
     if (std::max({x, y, z}) > 65535 || std::min({x, y, z}) == 0) {
       fail("dispatch grid " + std::to_string(x) + "x" + std::to_string(y) + "x" +
@@ -416,17 +426,22 @@ int64_t element(const array& a, const Shape& at) {
   return i;
 }
 
-void copy_gpu(const array& in, array& out, CopyType, Stream) {
+void copy_gpu(const array& in, array& out, CopyType type, Stream) {
   ++current_dispatch;
-  if (in.shape() != out.shape()) {
-    fail("copy between different shapes");
+  // A Vector copy is flat: only the number of elements has to agree.
+  const bool flat = type == CopyType::Vector;
+  if (flat ? !in.flags().row_contiguous || in.size() != out.size()
+           : in.shape() != out.shape()) {
+    fail("copy between arrays that do not match");
   }
   if (out.memory() == nullptr) {
     out.set_data(allocate_omarchy(out.nbytes()));
   }
   current_invocation = 0;
+  int64_t n = 0;
   each(in.shape(), [&](const Shape& at) {
-    store(*out.memory(), element(out, at), load(*in.memory(), element(in, at), "copy"), "copy");
+    const int64_t to = flat ? out.first() + n++ : element(out, at);
+    store(*out.memory(), to, load(*in.memory(), element(in, at), "copy"), "copy");
   });
 }
 
@@ -520,9 +535,13 @@ struct Case {
   bool causal;
   int BQ = 0, BK = 0;
   bool skip = true;
+  int KV = 0; // key/value heads; 0 means H
+
+  int kv_heads() const { return KV > 0 ? KV : H; }
 
   std::string label() const {
-    return "B" + std::to_string(B) + " H" + std::to_string(H) + " q" + std::to_string(qL) +
+    return "B" + std::to_string(B) + " H" + std::to_string(H) + "/" +
+        std::to_string(kv_heads()) + " q" + std::to_string(qL) +
         " k" + std::to_string(kL) + " D" + std::to_string(D) + " v" + std::to_string(Dv) +
         " w" + std::to_string(window) + (causal ? " causal" : "") + " tiles " +
         std::to_string(BQ) + "x" + std::to_string(BK) + (skip ? "" : " no skip");
@@ -569,15 +588,16 @@ struct Problem {
 Problem problem(const Case& c) {
   Problem p;
   const int BH = c.B * c.H;
+  const int group = c.H / c.kv_heads();
   noise_state = 0x5214;
-  auto fill = [&](std::vector<float>& x, int len, int dim) {
-    x.resize(size_t(BH) * len * dim);
+  auto fill = [&](std::vector<float>& x, int heads, int len, int dim) {
+    x.resize(size_t(c.B) * heads * len * dim);
     std::generate(x.begin(), x.end(), noise);
   };
-  fill(p.q, c.qL, c.D);
-  fill(p.k, c.kL, c.D);
-  fill(p.v, c.kL, c.Dv);
-  fill(p.g, c.qL, c.Dv);
+  fill(p.q, c.H, c.qL, c.D);
+  fill(p.k, c.kv_heads(), c.kL, c.D);
+  fill(p.v, c.kv_heads(), c.kL, c.Dv);
+  fill(p.g, c.H, c.qL, c.Dv);
   p.o.resize(p.g.size());
   p.lse.resize(size_t(BH) * c.qL);
   p.want = {std::vector<double>(p.q.size()), std::vector<double>(p.k.size()),
@@ -589,8 +609,10 @@ Problem problem(const Case& c) {
       const size_t row = size_t(bh) * c.qL + i;
       const float* q = &p.q[row * c.D];
       const float* g = &p.g[row * c.Dv];
-      auto k = [&](int j) { return &p.k[(size_t(bh) * c.kL + j) * c.D]; };
-      auto v = [&](int j) { return &p.v[(size_t(bh) * c.kL + j) * c.Dv]; };
+      // Consecutive query heads share one key/value head.
+      const size_t kv_row = size_t(bh / group) * c.kL;
+      auto k = [&](int j) { return &p.k[(kv_row + j) * c.D]; };
+      auto v = [&](int j) { return &p.v[(kv_row + j) * c.Dv]; };
       double total = 0;
       for (int j = 0; j < c.kL; ++j) {
         w[j] = 0;
@@ -613,10 +635,10 @@ Problem problem(const Case& c) {
         const double ds = w[j] * (std::inner_product(g, g + c.Dv, v(j), 0.0) - delta) * scale;
         for (int d = 0; d < c.D; ++d) {
           p.want[0][row * c.D + d] += ds * k(j)[d];
-          p.want[1][(size_t(bh) * c.kL + j) * c.D + d] += ds * q[d];
+          p.want[1][(kv_row + j) * c.D + d] += ds * q[d];
         }
         for (int d = 0; d < c.Dv; ++d) {
-          p.want[2][(size_t(bh) * c.kL + j) * c.Dv + d] += w[j] * g[d];
+          p.want[2][(kv_row + j) * c.Dv + d] += w[j] * g[d];
         }
       }
     }
@@ -632,7 +654,8 @@ std::vector<array> backward(const Case& c, const Problem& p, bool views = false)
       {"MLX_SDPA_VJP_BQ", c.BQ},
       {"MLX_SDPA_VJP_BK", c.BK},
       {"MLX_OMARCHY_SDPA_VJP_NO_TILE_SKIP", c.skip ? 0 : 1}};
-  const Shape qs{c.B, c.H, c.qL, c.D}, ks{c.B, c.H, c.kL, c.D}, vs{c.B, c.H, c.kL, c.Dv},
+  const Shape qs{c.B, c.H, c.qL, c.D}, ks{c.B, c.kv_heads(), c.kL, c.D},
+      vs{c.B, c.kv_heads(), c.kL, c.Dv},
       os{c.B, c.H, c.qL, c.Dv}, ls{c.B, c.H, c.qL, 1};
   std::vector<array> in{
       operand(qs, p.q, views), operand(ks, p.k, views), operand(vs, p.v, views),
@@ -728,6 +751,24 @@ void workgroup_edges() {
   }
 }
 
+// Fewer key/value heads than query heads. use_fallback keeps these off the
+// fused path today; eval_gpu has the code for them.
+void grouped_heads() {
+  for (int KV : {1, 2, 3}) {
+    for (int window : {-1, 3}) {
+      for (bool causal : {false, true}) {
+        for (int tile : {0, 4}) {
+          Case c{2, 6, 9, 14, 5, 3, window, causal, tile, tile, true, KV};
+          with_label(c, [&] {
+            const Problem p = problem(c);
+            check_gradients(c, p, backward(c, p));
+          });
+        }
+      }
+    }
+  }
+}
+
 // Upstream #5223: an operand that is a view into a larger buffer.
 void views() {
   for (bool causal : {false, true}) {
@@ -787,13 +828,18 @@ void default_tiles() {
   }
 }
 
-// A score tile that cannot be bound is refused before anything is allocated.
-// Smaller tiles of the same plane run.
+// A score tile larger than the limit is refused before anything is allocated.
+// Smaller tiles of the same plane run. eval_gpu compares the tile's own size,
+// so the sizes here are ones the allocator does not round up.
 void binding_range() {
-  Case c{1, 2, 40, 60, 4, 4, -1, true};
+  Case c{1, 2, 64, 128, 4, 4, -1, true};
   with_label(c, [&] {
     const Problem p = problem(c);
-    const uint64_t tile = 2 * 16 * 16 * sizeof(float);
+    const uint64_t tile = 2 * 32 * 32 * sizeof(float);
+    const uint64_t plane = 2 * c.qL * c.kL * sizeof(float);
+    if (omarchy::round_size(tile) != tile || omarchy::round_size(plane) != plane) {
+      fail("the allocator rounds these sizes; pick others");
+    }
     auto refused = [&](uint64_t limit) {
       max_storage_buffer_range = limit;
       try {
@@ -811,7 +857,7 @@ void binding_range() {
     if (!refused(tile)) {
       fail("one tile over the whole plane must be refused");
     }
-    c.BQ = c.BK = 16;
+    c.BQ = c.BK = 32;
     if (refused(tile)) {
       fail("a tile of exactly the limit must run");
     }
@@ -819,7 +865,7 @@ void binding_range() {
       fail("a tile one byte over the limit must be refused");
     }
     c.BQ = c.BK = 4096;
-    if (refused(2 * c.qL * c.kL * sizeof(float))) {
+    if (refused(plane)) {
       fail("a tile larger than the plane must be cut to the plane");
     }
   });
@@ -857,8 +903,9 @@ void window_mask() {
 int main(int argc, char** argv) {
   const std::map<std::string, void (*)()> groups{
       {"gradients", gradients},         {"workgroup_edges", workgroup_edges},
-      {"views", views},                 {"default_tiles", default_tiles},
-      {"binding_range", binding_range}, {"window_mask", window_mask}};
+      {"grouped_heads", grouped_heads}, {"views", views},
+      {"default_tiles", default_tiles}, {"binding_range", binding_range},
+      {"window_mask", window_mask}};
   auto it = groups.find(argc == 2 ? argv[1] : "");
   if (it == groups.end()) {
     std::cerr << "usage: replay <group>\n";
