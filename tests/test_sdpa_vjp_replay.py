@@ -145,6 +145,9 @@ class SdpaVjpReplayTest(unittest.TestCase):
     def test_training_forward_window_mask(self) -> None:
         self.replay("window_mask")
 
+    def test_masked_scores_ignore_nonfinite_gradient_inputs(self) -> None:
+        self.replay("masked_nonfinite")
+
 
 if __name__ == "__main__":
     unittest.main()
