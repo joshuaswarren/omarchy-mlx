@@ -104,13 +104,13 @@ def kernel_code(names, built, header=""):
 class Driver:
     """A driver of this directory. shaders and code map the name of each .inc file to its text."""
 
-    def __init__(self, directory, program, shaders, code):
+    def __init__(self, directory, program, shaders, code, flags=()):
         directory.mkdir(parents=True, exist_ok=True)
         for name, text in {**{name: as_cxx(text) for name, text in shaders.items()}, **code}.items():
             (directory / f"{name}.inc").write_text(text, encoding="utf-8")
         self.program = directory / program
         built = subprocess.run(
-            ["c++", "-std=c++20", "-O1", "-ffp-contract=off", "-I", directory, "-I", CPU, "-I", ROOT / "overlay",
+            ["c++", "-std=c++20", "-O1", "-ffp-contract=off", *flags, "-I", directory, "-I", CPU, "-I", ROOT / "overlay",
              CPU / f"{program}.cpp", "-o", self.program],
             capture_output=True, text=True, check=False,
         )

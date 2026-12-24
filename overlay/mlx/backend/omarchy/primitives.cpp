@@ -7126,9 +7126,9 @@ void dispatch_gather_qmm(
           omarchy::gather_qmm_fp_tile_m64_part(tile_caps.device_name);
       // The K=64 twin of the 64-row build (half the barriers per K, uvec4
       // weight loads) is the G17C default; it uses 32000 B of shared memory, so
-      // it needs a 32 KiB limit and K % 64 == 0. MLX_OMARCHY_GATHER_QMM_FP_TILE_K
-      // =64/32 pins it on/off on any part.
-      const bool v2_k64 = v2_m64 && (k % 64 == 0) &&
+      // it needs a 32 KiB limit, K % 64 == 0 and weights that start at a whole
+      // uvec4. MLX_OMARCHY_GATHER_QMM_FP_TILE_K=64/32 pins it on/off on any part.
+      const bool v2_k64 = v2_m64 && (k % 64 == 0) && (params.rhs_offset & 3u) == 0u &&
           tile_caps.max_compute_shared_memory_size >= 32768u &&
           omarchy::gather_qmm_fp_tile_k64_part(tile_caps.device_name);
       const omarchy::ComputeKernel v2_kernel = v2_k64
@@ -18702,13 +18702,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // (sX 128x72 + sW 128x72 bf16 + 4 KiB drain), gated here. The shader
       // has no K tail, and use_qmm_v2 only guarantees k % 32 == 0, so a k
       // with k % 64 == 32 would read 32 elements past the row on its last
-      // step: those fall back to the K32 build.
+      // step: those fall back to the K32 build. It reads weights four words
+      // at a time, where v2_align_ok asks only for two: a start in the middle
+      // of such a read falls back as well.
       const char* nax_v2_k64_env =
           omarchy::env_str("MLX_OMARCHY_QMM_NAX_V2_K64");
       const bool nax_v2_k64 =
           nax_v2_k64_env != nullptr &&
           std::strcmp(nax_v2_k64_env, "1") == 0 && bits_ == 4 &&
-          (k % 64 == 0) &&
+          (k % 64 == 0) && (params.rhs_offset & 3u) == 0u &&
+          (params.shape[0] <= 1u || (params.shape[1] & 3u) == 0u) &&
           coopmat_caps.max_compute_shared_memory_size >= 40960u;
       // MLX_OMARCHY_QMM_NAX_V2_PIPE=1 swaps the q4 bf16 V2 kernel for its
       // software-pipelined build: 16-k double-buffered staging so the next
