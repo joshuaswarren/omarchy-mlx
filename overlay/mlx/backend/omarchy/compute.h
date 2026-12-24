@@ -3437,6 +3437,11 @@ enum class ComputeKernel : uint16_t {
   // The fused SwiGLU tiles with plain activation reads.
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluAhead,
   QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftMAhead,
+  // Head select for float32 ArgPartition, kth < 512, rows of 8193 to 2^20
+  // (shaders/argpartition_head.comp, MLX_OMARCHY_ARGPARTITION_HEAD=1): the
+  // first kth + 1 indices of the stable argsort, in 4 dispatches where the wide
+  // radix sort takes 12. Appended before Count so kernel ids stay stable.
+  ArgPartitionHeadF32,
   Count,
 };
 
