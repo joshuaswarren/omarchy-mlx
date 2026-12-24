@@ -9,6 +9,9 @@
 // reads the cells that its own cells need and stores only its own cells, so a missing barrier shows. The
 // products of one 8x8 multiply are added in ascending k with fma, and so are those of the reference. A
 // driver may choose otherwise; this checks which numbers are used and where they go.
+//
+// The A_AHEAD builds fill a matrix cell by cell, so there each lane holds only its own two cells and the
+// lanes exchange them in the multiply: that is the model in coopmat_on_cpu.h.
 
 #include <cstdio>
 #include <iostream>
@@ -16,6 +19,9 @@
 
 #include "glsl_on_cpu.h"
 
+#ifdef A_AHEAD
+#include "coopmat_on_cpu.h"
+#else
 struct vec2 {
   float x, y;
 };
@@ -73,6 +79,7 @@ C coopMatMulAdd(const A& a, const B& b, C sum) {
   }
   return sum;
 }
+#endif
 
 namespace tile {
 #include "shader.inc"
