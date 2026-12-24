@@ -181,7 +181,7 @@ jobs:
             omarchy_sg8_prefill_swiglu_tests omarchy_capability_sim_tests \
             omarchy_sdpa_causal_ragged_tests omarchy_sdpa_vjp_window_tests \
             omarchy_conv_gemm_decomp_tests omarchy_quant_dispatch_parity_tests \
-            omarchy_linalg_ops_tests
+            omarchy_linalg_ops_tests omarchy_indexing_ops_tests
       - name: Run the fused-kernel parity gate (software Vulkan, 150 s budget)
         # The static check validates G14C-only records. This step runs every
         # lavapipe case, with 32-lane subgroups so the Apple kernels engage.

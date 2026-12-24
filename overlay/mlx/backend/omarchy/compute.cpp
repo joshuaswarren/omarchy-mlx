@@ -325,6 +325,7 @@
 #include "argsort_radix_f32.h"
 #include "argsort_radix_i32.h"
 #include "argsort_radix_u32.h"
+#include "argpartition_head_f32.h"
 #include "argsort_radix_wide_bf16.h"
 #include "argsort_radix_wide_f16.h"
 #include "argsort_radix_wide_f32.h"
@@ -3251,6 +3252,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {argsort_radix_bf16, argsort_radix_bf16_size};
     case ComputeKernel::ArgSortRadixWideF32:
       return {argsort_radix_wide_f32, argsort_radix_wide_f32_size};
+    case ComputeKernel::ArgPartitionHeadF32:
+      return {argpartition_head_f32, argpartition_head_f32_size};
     case ComputeKernel::ArgSortRadixWideF16:
       return {argsort_radix_wide_f16, argsort_radix_wide_f16_size};
     case ComputeKernel::ArgSortRadixWideBF16:

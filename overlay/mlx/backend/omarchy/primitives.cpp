@@ -3513,6 +3513,72 @@ void dispatch_sort_wide(
         checked_u32(rows, name, out));
     return;
   }
+  // Head select (shaders/argpartition_head.comp): argpartition(x, kth) with a
+  // small positive kth, such as the Qwen4 QSA block pick
+  // argpartition(-scores, k - 1), reads only the first kth + 1 indices. Rows
+  // past 8192 otherwise take the 12-dispatch wide radix sort below. Same head,
+  // bit for bit; the rest is an unordered permutation, which is all
+  // ArgPartition promises. Opt-in: MLX_OMARCHY_ARGPARTITION_HEAD=1.
+  constexpr uint32_t kHeadTile = 2048u;
+  constexpr uint32_t kHeadStateWords = 2052u;
+  constexpr uint32_t kHeadLastBins = 1024u;
+  constexpr uint32_t kHeadSharedBytes = (2048u + 512u + 2u) * 4u;
+  const auto& head_caps = encoder.device().capabilities();
+  const bool head_shape_ok = argsort && kth >= 0 && kth < 512 &&
+      src.dtype() == float32 && out.dtype() == uint32 &&
+      row_length > 8192u && row_length <= (1u << 20) && rows <= 65535u &&
+      rows * row_length <= 32u * 1024u * 1024u &&
+      omarchy::env_flag("MLX_OMARCHY_ARGPARTITION_HEAD");
+  if (head_shape_ok &&
+      head_caps.max_compute_work_group_invocations >= 256u &&
+      head_caps.max_compute_work_group_size[0] >= 256u &&
+      head_caps.max_compute_shared_memory_size >= kHeadSharedBytes &&
+      omarchy::compute_index_span_fits(
+          checked_item_offset(src, src.size(), name, out), src.size())) {
+    const uint32_t head_rows = static_cast<uint32_t>(rows);
+    const uint32_t head_k = static_cast<uint32_t>(kth) + 1u;
+    const uint32_t head_tiles =
+        (static_cast<uint32_t>(row_length) + kHeadTile - 1u) / kHeadTile;
+    out.set_data(allocate_omarchy(out.nbytes()));
+    auto scratch = [&](uint32_t words, bool zero) {
+      array a(Shape{static_cast<int>(words)}, uint32, nullptr, {});
+      a.set_data(allocate_omarchy(a.nbytes()));
+      encoder.add_temporary(a);
+      if (zero) {
+        auto* storage = static_cast<omarchy::VulkanBuffer*>(a.buffer().ptr());
+        encoder.fill_buffer(storage->buffer, 0u, a.nbytes(), a.offset());
+      }
+      return a;
+    };
+    array head_state = scratch(head_rows * kHeadStateWords, true);
+    array head_hist = scratch(head_rows * head_tiles * kHeadLastBins, false);
+    array head_picks = scratch(head_rows * 2u * head_k, false);
+    omarchy::ComputeParams params{};
+    params.count = checked_u32(out.size(), name, out);
+    params.lhs_size = head_rows;
+    params.rhs_size = head_tiles;
+    params.reduce_size = static_cast<uint32_t>(row_length);
+    params.output_size = head_rows;
+    params.lhs_offset = checked_item_offset(src, src.size(), name, out);
+    params.output_offset = checked_item_offset(out, out.size(), name, out);
+    params.matrix_m = head_k;
+    std::array<omarchy::ComputeBinding, 5> bindings{
+        binding(src),
+        binding(out),
+        binding(head_state),
+        binding(head_hist),
+        binding(head_picks)};
+    for (uint32_t phase = 0; phase < 4u; ++phase) {
+      params.operation = phase;
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::ArgPartitionHeadF32,
+          bindings,
+          params,
+          head_tiles,
+          head_rows);
+    }
+    return;
+  }
   // Single-dispatch 8-bit LSD stable radix Sort / ArgSort for uint32 / int32
   // (up to 16384) and float rows (up to 8192) (shaders/argsort_radix.comp):
   // replaces O(log^2 N) serial bitonic merge dispatches with one 256-thread

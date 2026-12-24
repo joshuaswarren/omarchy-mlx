@@ -3374,6 +3374,11 @@ enum class ComputeKernel : uint16_t {
   SdpaCausalFlashCoopmatBF16Qchunk8TailPlainKv,
   SdpaCausalFlashCoopmatBF16Qchunk8RsPlainKv,
   SdpaCausalFlashCoopmatBF16Qchunk8RsTailPlainKv,
+  // Head select for float32 ArgPartition, kth < 512, rows of 8193 to 2^20
+  // (shaders/argpartition_head.comp, MLX_OMARCHY_ARGPARTITION_HEAD=1): the
+  // first kth + 1 indices of the stable argsort, in 4 dispatches where the wide
+  // radix sort takes 12. Appended before Count so kernel ids stay stable.
+  ArgPartitionHeadF32,
   Count,
 };
 
