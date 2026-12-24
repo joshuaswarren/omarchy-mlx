@@ -108,7 +108,8 @@ def shape_cases():
                       for rows, batch, same in ((128, 1, 1), (70, 3, 0), (70, 3, 1))]
             # Fewer workgroups than tiles: each runs several.
             cases += [case(device, (300, 270, 64, 2, 0), (bits, 64), STARTS, groups=cap) for cap in (1, 2)]
-    cases += [case(RDNA4, shape, STARTS[:0] or (4, 64), STARTS, int16=0) for shape in ((129, 130, 192, 1, 1), (256, 128, 64, 1, 1))]
+    # RADV without 16-bit integers takes the M5's 4-bit build. Both must give the same bits.
+    cases += [case(RDNA4, shape, (4, 64), STARTS, int16=0) for shape in ((129, 130, 192, 1, 1), (256, 128, 64, 1, 1))]
     for switch in (TILE_M, K64, PIPE, V1):
         for shape in ((17, 33, 64, 1, 1), (129, 130, 192, 1, 1), (70, 128, 128, 3, 0), (256, 128, 96, 1, 1)):
             group = 32 if shape[2] == 96 else 64
@@ -123,35 +124,84 @@ def test_every_build_gives_the_bits_of_a_scalar_product(shipped):
     assert sorted(set(ran)) == KERNELS
 
 
-def offset_cases():
-    """Every way that x and w can start inside a 16-byte unit, for each weight format and each switch."""
-    formats = [(bits, "") for bits in BITS] + [(4, switch) for switch in (TILE_M, K64, PIPE)]
-    return [case(device, (130, 40, 64, 1, 1), (bits, 64), (x, w, 1, 2, 3), switch)
-            for device in (M5, RDNA4) for bits, switch in formats for x in range(4) for w in range(4)]
-
-
 def test_every_start_of_x_and_w_gives_exact_outputs(shipped):
-    cases = offset_cases()
-    wrong, ran = problems(shipped, cases)
+    """x and w start at every place inside a 16-byte unit, for each weight format and each switch."""
+    formats = [(bits, "") for bits in BITS] + [(4, switch) for switch in (TILE_M, K64, PIPE)]
+    keys = [(device, bits, switch, x, w) for device in (M5, RDNA4) for bits, switch in formats
+            for x in range(4) for w in range(4)]
+    wrong, ran = problems(shipped, [
+        case(device, (130, 40, 64, 1, 1), (bits, 64), (x, w, 1, 2, 3), switch) for device, bits, switch, x, w in keys])
     assert wrong == []
-    # The fast tiles read x four at a time and must still get every start that they can take.
-    fast = {case for case, kernel in zip(cases, ran, strict=True) if kernel not in (FALLBACK, "other route")}
-    assert {c for c in cases if c.split()[-5:-3] == ["0", "0"] or " 0 0 1 2 3" in c} <= fast
-
-
-def limit_cases():
-    """Shared memory at the size of each build and one byte below it, and workgroups of 128 or 256 lanes."""
-    sizes = [size - less for size in (12288, 16384, 20480, 24576, 26624, 28672, 40960) for less in (0, 1)]
-    return [case(device, (130, 40, 64, 1, 1), (bits, 64), STARTS, switch, shared=size, lanes=lanes)
-            for device in (M5, RDNA4) for bits in BITS for switch in (("", TILE_M, K64, PIPE) if bits == 4 else ("",))
-            for size in sizes for lanes in (0, 64, 128, 256)]
+    for (_, bits, switch, x, w), kernel in zip(keys, ran, strict=True):
+        # The fast tiles read x four at a time, and w one, two or four words at a time.
+        if x == 0 and w % {4: 2, 8: 4}.get(bits, 1) == 0:
+            assert "NaxV2" in kernel
+            assert ("K64" in kernel) == (switch == K64 and w == 0)
+        else:
+            assert kernel == (FALLBACK if bits in (4, 8) else "other route")
 
 
 def test_a_device_never_gets_a_build_past_its_limits(shipped):
-    cases = limit_cases()
-    wrong, ran = problems(shipped, cases)
+    """Shared memory at the size of each build and one byte below it, and workgroups of up to 128 or 256 lanes."""
+    sizes = [size - less for size in (12288, 16384, 20480, 24576, 26624, 28672, 40960) for less in (0, 1)]
+    formats = [(bits, "") for bits in BITS] + [(4, switch) for switch in (TILE_M, K64, PIPE)]
+    keys = [(device, bits, switch, size, lanes) for device in (M5, RDNA4) for bits, switch in formats
+            for size in sizes for lanes in (0, 64, 128, 256)]
+    wrong, ran = problems(shipped, [
+        case(device, (130, 40, 64, 1, 1), (bits, 64), STARTS, switch, shared=size, lanes=lanes)
+        for device, bits, switch, size, lanes in keys])
     assert wrong == []
-    # The fallback build decodes 4 and 8 bits only.
-    low = [f"{c}: {kernel}" for c, kernel in zip(cases, ran, strict=True) if kernel == FALLBACK and " 1 1 4 64 " not in c and " 1 1 8 64 " not in c]
-    assert low == []
     assert {FALLBACK, "other route"} < set(ran)
+    # The fallback decodes 4 and 8 bits only.
+    assert {bits for (_, bits, *_), kernel in zip(keys, ran, strict=True) if kernel == FALLBACK} == {4, 8}
+
+
+V2, RADV, PIPED, OLD = (f"qmm_prefill_coopmat16_nax_{name}" for name in ("v2_bf16", "v2_radv", "v2_pipe_bf16", "bf16"))
+Q4, Q3 = "QmmPrefillQ4Coopmat16NaxV2M128K32BF16", "QmmPrefillQ3Coopmat16NaxV2M128K32BF16"
+RADV_Q4, PIPE_Q4 = "QmmPrefillQ4Coopmat16NaxV2M128K32RadvBF16", "QmmPrefillQ4Coopmat16NaxV2M128K32PipeBF16"
+K64_Q4 = "QmmPrefillQ4Coopmat16NaxV2M128K64BF16"
+RAGGED, WHOLE, OWN = (129, 130, 192, 1, 1), (256, 128, 128, 1, 1), (140, 128, 64, 2, 0)
+FAULTS = {
+    # name: (host code or shader, old, new, kernels to build, a case that must fail)
+    "k64_weight_start": ("nax_route", "(k % 64 == 0) && (params.rhs_offset & 3u) == 0u &&", "(k % 64 == 0) &&",
+                         [K64_Q4], case(M5, RAGGED, starts=(0, 2, 0, 0, 0), switches=K64)),
+    "x_start": ("nax_route", "const bool v2_align_ok = (params.lhs_offset & 3u) == 0u &&", "const bool v2_align_ok =",
+                [Q4, FALLBACK], case(M5, RAGGED, starts=(2, 0, 0, 0, 0))),
+    "low_bits_in_the_fallback": ("nax_gate", "((bits_ == 2 || bits_ == 3 || bits_ == 6) && nax_v2_pre_ok)",
+                                 "(bits_ == 2 || bits_ == 3 || bits_ == 6)", [Q3, FALLBACK],
+                                 case(M5, RAGGED, (3, 64), switches=V1)),
+    "shared_memory_bound": ("nax_route", "kQmmV2SharedBytes = 26624u", "kQmmV2SharedBytes = 20480u", [Q4, FALLBACK],
+                            case(M5, RAGGED, shared=20480)),
+    "grid_rounds_down": ("nax_route", "(cp.matrix_n + qmm_tile_n - 1u) / qmm_tile_n", "cp.matrix_n / qmm_tile_n",
+                         [Q4], case(M5, (129, 100, 64, 1, 1))),
+    "column_tail": (V2, "if (r < tile_rows && (out_col_base + c) < N) {", "if (r < tile_rows) {", [Q4], case(M5, RAGGED)),
+    "rows_of_batch_0": (V2, "(params.lhs_offset + bz * M * K) >> 2u", "params.lhs_offset >> 2u", [Q4], case(M5, OWN)),
+    "every_group_runs_every_batch": (V2, "bz += gl_NumWorkGroups.z", "bz += 1u", [Q4], case(M5, OWN)),
+    "3_bit_words": (V2, "uint wb3 = w_row_base + (k0 >> 5u) * 3u;", "uint wb3 = w_row_base + (k0 >> 5u) * 2u;", [Q3],
+                    case(M5, RAGGED, (3, 64))),
+    "no_barrier_after_staging": (V2, "          barrier();\n\n          if (sg_row_base < tile_rows) {",
+                                 "          if (sg_row_base < tile_rows) {", [Q4], case(M5, RAGGED)),
+    "radv_second_step": (RADV, "input_w.values[w_idx0 + 2u]", "input_w.values[w_idx0 + 1u]", [RADV_Q4], case(RDNA4, WHOLE)),
+    "radv_packs_one_value_twice": (RADV, "unpackUint2x16(floatBitsToUint(b)).y", "unpackUint2x16(floatBitsToUint(a)).y",
+                                   [RADV_Q4], case(RDNA4, RAGGED)),
+    "pipe_reads_the_buffer_it_fills": (PIPED, "uint cur = s & 1u;", "uint cur = 0u;", [PIPE_Q4],
+                                       case(M5, RAGGED, switches=PIPE)),
+    "old_tile_columns": (OLD, "uint n_tiles = (N + TN - 1u) / TN;", "uint n_tiles = N / TN;", [FALLBACK],
+                         case(M5, RAGGED, switches=V1)),
+}
+
+
+@pytest.mark.parametrize("fault", FAULTS)
+def test_a_planted_fault_is_seen(tmp_path, shipped, fault):
+    where, old, new, kernels, text = FAULTS[fault]
+    good, _ = problems(shipped, [text])
+    assert good == []
+    parts = pieces()
+    if where in parts:
+        driver = build(tmp_path, with_fault(parts, where, old, new), kernels)
+    else:
+        driver = build(tmp_path, parts, kernels, (where, old, new))
+    [line] = driver([text])
+    assert "no CPU build" not in line
+    wrong, _ = problems(driver, [text])
+    assert wrong
