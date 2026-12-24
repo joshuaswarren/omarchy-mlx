@@ -55,6 +55,7 @@ inline uint32_t mix(uint64_t x) {
 struct Memory {
   std::vector<uint32_t> words; // empty: word i is mix(i), for a trellis too large to allocate
   std::vector<uint8_t> writes; // per 16-bit half
+  bool fresh{false}; // allocated by the host code and not filled: read only what a shader wrote
   uint64_t lowest{UINT64_MAX}, highest{0}; // bytes touched since the last reset
 };
 
