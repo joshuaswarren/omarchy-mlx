@@ -15,23 +15,81 @@ invocation reaches are failures too. Needs Python and a C++ compiler on Linux. N
 """
 
 import re
+import shutil
+import subprocess
+import sys
 from itertools import product
+from pathlib import Path
 
 import pytest
 
-from tests.shader_on_cpu.build import (
-    OMARCHY,
-    ROOT,
-    Driver,
-    needs_cpu_runner,
-    shader,
-    with_fault,
-)
-from tests.test_prefill_decode_kernel_contracts import between, block
-
+ROOT = Path(__file__).resolve().parents[1]
+OMARCHY = ROOT / "overlay/mlx/backend/omarchy"
+CPU = ROOT / "tests/shader_on_cpu"
 MIB = 1 << 20
 
-pytestmark = needs_cpu_runner
+pytestmark = pytest.mark.skipif(
+    sys.platform != "linux" or shutil.which("c++") is None, reason="requires Linux and a C++ compiler"
+)
+
+
+def between(text, start, end):
+    """The text from start through end. Both must be there, or the source moved."""
+    assert start in text, f"source moved: {start!r} not found"
+    tail = text[text.index(start) :]
+    assert end in tail, f"source moved: {end!r} not found after {start!r}"
+    return tail[: tail.index(end) + len(end)]
+
+
+def block(text, head):
+    """The statement that starts with head, through the brace that closes it."""
+    assert text.count(head) == 1, f"source moved: {head!r} found {text.count(head)} times"
+    start = text.index(head)
+    depth = 0
+    for i in range(text.index("{", start), len(text)):
+        depth += (text[i] == "{") - (text[i] == "}")
+        if depth == 0:
+            return text[start : i + 1]
+    raise AssertionError(f"unbalanced braces after {head!r}")
+
+
+def as_cxx(glsl):
+    """A shader as C++ for glsl_on_cpu.h. The arithmetic and the indexing stay as they are."""
+    glsl = re.sub(r"//[^\n]*", "", glsl)
+    glsl = re.sub(r"^#(version|extension)[^\n]*$", "", glsl, flags=re.MULTILINE)
+    glsl, sizes = re.subn(
+        r"layout\(local_size_x = (\d+)\) in;",
+        r"static_assert(::cpu::kLanes == \1);\nstatic ::cpu::Shader shader;", glsl,
+    )
+    assert sizes == 1, "one workgroup size expected"
+
+    def buffer(match):
+        slot = re.search(r"\bbinding = (\d+)", match[1])[1]
+        element, member, instance = match[2], match[3], match[4]
+        name = f"{instance}.{member}" if instance else member
+        field = f'::cpu::Buffer<{element}> {member}{{shader, {slot}, "{name}"}};'
+        return f"static struct {{ {field} }} {instance};" if instance else f"static {field}"
+
+    glsl = re.sub(
+        r"layout\(([^)]*)\)\s*(?:readonly |writeonly )?buffer \w+ \{\s*(\w+) (\w+)\[\];\s*\}\s*(\w*);",
+        buffer, glsl,
+    )
+    glsl = glsl.replace("layout(push_constant) uniform Params {", "static struct Params {")
+    assert "layout(" not in glsl, "a declaration that this translation does not know"
+    glsl = re.sub(
+        r"\bshared float (\w+)([^;]*);",
+        r"static float \1\2; static const bool \1_shared = shader.share(&\1, sizeof(\1));", glsl,
+    )
+    glsl = re.sub(r"\b(float|uint) (\w+)\[4\] =", r"std::array<\1, 4> \2 =", glsl)
+    glsl = re.sub(r"\b(float|uint)\[4\]\(([^()]*)\)", r"std::array<\1, 4>{\2}", glsl)
+    glsl = re.sub(r"\binout float ", "float& ", glsl)
+    glsl = re.sub(r"\bprecise ", "", glsl)  # the build never contracts
+    glsl = glsl.replace("void main()", "static void shader_main()")
+    return glsl + "\nstatic const bool defined = shader.define(&params, sizeof(params), shader_main);\n"
+
+
+def shader(name):
+    return (OMARCHY / "shaders" / name).read_text(encoding="utf-8")
 
 
 def sources():
@@ -61,15 +119,33 @@ def sources():
     }
 
 
-def build(directory, pieces):
-    shaders = {name: text for name, text in pieces.items() if "void main()" in text}
-    code = {name: text for name, text in pieces.items() if name not in shaders}
-    return Driver(directory, "edge_cases", shaders, code)
+class Driver:
+    def __init__(self, directory, pieces):
+        directory.mkdir(parents=True, exist_ok=True)
+        for name, text in pieces.items():
+            glsl = name in ("exl3_gemv_mr", "rms_norm_sandwich", "reduce_row")
+            (directory / f"{name}.inc").write_text(as_cxx(text) if glsl else text, encoding="utf-8")
+        self.program = directory / "edge_cases"
+        built = subprocess.run(
+            ["c++", "-std=c++20", "-O1", "-ffp-contract=off", "-I", directory, "-I", CPU, "-I", ROOT / "overlay",
+             CPU / "edge_cases.cpp", "-o", self.program],
+            capture_output=True, text=True, check=False,
+        )
+        assert built.returncode == 0, built.stderr
+
+    def __call__(self, cases):
+        """One line of output for each case."""
+        ran = subprocess.run(
+            [self.program], input="\n".join(cases) + "\n", capture_output=True, text=True, check=False, timeout=600
+        )
+        lines = ran.stdout.splitlines()
+        assert ran.returncode == 0 and len(lines) == len(cases), f"{ran.returncode} after {lines[-1:]}: {ran.stderr}"
+        return lines
 
 
 @pytest.fixture(scope="module")
 def shipped(tmp_path_factory):
-    return build(tmp_path_factory.mktemp("shipped"), sources())
+    return Driver(tmp_path_factory.mktemp("shipped"), sources())
 
 
 # --- EXL3 GEMV ---
@@ -135,7 +211,10 @@ GEMV_FAULTS = {
 
 
 def planted(tmp_path, piece, old, new):
-    return build(tmp_path, with_fault(sources(), piece, old, new))
+    """A driver built from sources with one fault. old must be there, or the fault tests nothing."""
+    pieces = sources()
+    assert pieces[piece].count(old) == 1, f"stale fault: {old!r} found {pieces[piece].count(old)} times"
+    return Driver(tmp_path / "planted", {**pieces, piece: pieces[piece].replace(old, new)})
 
 
 @pytest.mark.parametrize("fault", GEMV_FAULTS)
