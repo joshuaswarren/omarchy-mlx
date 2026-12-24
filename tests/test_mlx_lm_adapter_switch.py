@@ -25,6 +25,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 import py_compile
 import re
 import subprocess
@@ -38,6 +39,21 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 PATCHER = REPO / "scripts" / "patch-mlx-lm-adapter-switch.py"
 APPLY_SCRIPT = REPO / "scripts" / "apply-mlx-lm-patches.sh"
+
+# The condition in ResponseGenerator._generate that adds a request to the open batch.
+BATCH_STUB = '''
+
+class ResponseGenerator:
+    def joins_open_batch(self, batch_generator, current_model, current_model_key, args):
+        return (
+                    batch_generator is not None
+                    and current_model == args.model
+                    and self._is_batchable(args)
+        )
+
+    def _is_batchable(self, args):
+        return True
+'''
 
 SERVER_STUB_031 = textwrap.dedent(
     '''\
@@ -142,7 +158,7 @@ SERVER_STUB_031 = textwrap.dedent(
 
             return self.model, self.tokenizer
     '''
-)
+) + BATCH_STUB
 
 SERVER_STUB_032 = textwrap.dedent(
     '''\
@@ -253,7 +269,7 @@ SERVER_STUB_032 = textwrap.dedent(
 
             return self.model, self.tokenizer
     '''
-)
+) + BATCH_STUB
 
 
 def _make_venv(tmp_path: Path, text: str) -> tuple[Path, Path]:
@@ -296,8 +312,16 @@ def test_patcher_applies_once_and_is_idempotent(tmp_path, series, stub):
     assert target.read_text(encoding="utf-8") == after_first
 
 
-def test_patcher_refuses_unrecognized_content(tmp_path):
-    bad = SERVER_STUB_031.replace("self._load(*model_key)", "self._reload(*model_key)")
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        ("self._load(*model_key)", "self._reload(*model_key)"),
+        ("current_model == args.model", "current_model is args.model"),
+    ],
+    ids=["load", "batch"],
+)
+def test_patcher_refuses_unrecognized_content(tmp_path, old, new):
+    bad = SERVER_STUB_031.replace(old, new)
     venv, target = _make_venv(tmp_path, bad)
     res = _run_patcher(venv)
     assert res.returncode != 0
@@ -793,7 +817,7 @@ def test_default_cli_adapter_path_and_explicit_base_override(tmp_path, monkeypat
     provider.load_default()
     assert load_calls == [("base-model", None)]
     out_default_a = provider.model(x)
-    assert provider.model_key == ("base-model", str(adapter_a.resolve()), None)
+    assert provider.model_key[:3] == ("base-model", str(adapter_a.resolve()), None)
 
     # Explicit "" requests plain base without reloading base weights
     provider.load("default_model", "", "default_model")
@@ -835,6 +859,19 @@ def test_lru_eviction_and_reload_without_base_reload(tmp_path, monkeypatch):
     provider.load("default_model", str(a), "default_model")
     assert len(load_calls) == 1
     assert len(eval_calls) == 4
+
+
+def test_resident_cap_of_one_keeps_only_the_active_adapter(tmp_path, monkeypatch):
+    server_mod, _, _ = _load_patched_server_module(
+        tmp_path, monkeypatch, env_overrides={"MLX_OMARCHY_MAX_RESIDENT_ADAPTERS": "1"}
+    )
+    provider = server_mod.ModelProvider(_cli_args())
+    for name in ("a", "b"):
+        adapter = _write_adapter(
+            tmp_path / name, weights=_adapter_a_weights(0.1), keys=["self_attn.q_proj"]
+        )
+        provider.load("default_model", str(adapter), "default_model")
+        assert provider._adapter_registry.resident_adapters == (str(adapter.resolve()),)
 
 
 def test_kill_switch_and_full_finetune_fallback(tmp_path, monkeypatch):
@@ -909,10 +946,11 @@ def _write_peft_adapter(adapter_dir: Path, weights=None, **config) -> Path:
         "alpha_pattern": {},
         **config,
     }
-    (adapter_dir / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    # The order of save_pretrained: weights, then config.
     (adapter_dir / "adapter_model.safetensors").write_text(
         json.dumps(_peft_weights() if weights is None else weights), encoding="utf-8"
     )
+    (adapter_dir / "adapter_config.json").write_text(json.dumps(cfg), encoding="utf-8")
     return adapter_dir
 
 
@@ -1031,14 +1069,14 @@ def test_peft_paths_resolve_on_multimodal_nesting(tmp_path, monkeypatch, prefix)
     model = _Nested()
     registry = server_mod._OmarchyAdapterRegistry(model)
     adapter = _write_peft_adapter(tmp_path / "peft", _peft_weights(prefix=prefix))
-    registry.activate(str(adapter))
+    registry.activate(str(adapter), server_mod._adapter_version(str(adapter)))
     assert all(isinstance(la.self_attn.q_proj, _FakeLoRALinear) for la in model.layers)
 
     vision = _write_peft_adapter(
         tmp_path / "vision", _peft_weights(prefix="model.vision_tower.layers")
     )
     with pytest.raises(ValueError, match="does not exist on the loaded model"):
-        registry.activate(str(vision))
+        registry.activate(str(vision), server_mod._adapter_version(str(vision)))
     assert registry.active_adapter == str(adapter)
 
 
@@ -1067,8 +1105,12 @@ _Q0 = "base_model.model.model.layers.0.self_attn.q_proj"
         ({"init_lora_weights": "pissa_niter_4"}, {}, "init_lora_weights=pissa_niter_4"),
         ({"layer_replication": [[0, 2]]}, {}, "layer_replication"),
         ({"r": 0}, {}, "invalid rank 0"),
-        ({"r": 4}, {}, "does not match expected"),
+        ({"r": 4}, {}, "rank 2 in lora_A and 2 in lora_B, but its config gives rank 4"),
+        ({"rank_pattern": {"layers.3.self_attn.q_proj": 1}}, {}, "layers.3.*config gives rank 1"),
+        ({}, {f"{_Q0}.lora_B.weight": [[1.0], [-2.0]]}, "rank 2 in lora_A and 1 in lora_B"),
         ({"lora_alpha": None}, {}, "invalid lora_alpha None"),
+        ({"lora_alpha": math.nan}, {}, "invalid lora_alpha nan"),
+        ({"alpha_pattern": {"q_proj": math.inf}}, {}, "invalid lora_alpha inf"),
         ({"use_dora": True}, {}, "expected .*'m'"),
         ({}, {f"{_Q0}.lora_magnitude_vector": [[1.0, 1.0]]}, "has tensors"),
         ({}, {f"{_Q0}.lora_B.weight": None}, "has tensors"),
@@ -1131,17 +1173,249 @@ def test_peft_config_without_safetensors_names_the_missing_file(tmp_path, monkey
         provider.load("default_model", str(adapter), "default_model")
 
 
-def test_patcher_upgrades_only_the_known_previous_helper_block(tmp_path, monkeypatch):
+def _save_again(write, adapter_dir: Path, *args, **kwargs) -> None:
+    """Rewrite an adapter in place, with an mtime that differs on any clock resolution."""
+    write(adapter_dir, *args, **kwargs)
+    for file in adapter_dir.iterdir():
+        stat = file.stat()
+        os.utime(file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+
+@pytest.mark.parametrize("stub", [SERVER_STUB_031, SERVER_STUB_032], ids=["0.31.3", "0.32.0"])
+@pytest.mark.parametrize("fmt", ["peft", "mlx"])
+def test_adapter_saved_again_to_the_same_path_is_read_again(tmp_path, monkeypatch, stub, fmt):
+    server_mod, load_calls, eval_calls = _load_patched_server_module(tmp_path, monkeypatch, stub=stub)
+    if fmt == "peft":
+        write, old, new = _write_peft_adapter, {}, {"lora_alpha": 2}
+    else:
+        write = _write_adapter
+        old = {"weights": _adapter_a_weights(0.25), "keys": ["self_attn.q_proj"]}
+        new = {**old, "weights": _adapter_a_weights(0.5)}
+    adapter, fresh = tmp_path / "adapter", tmp_path / "fresh"
+    write(adapter, **old)
+    write(fresh, **new)
+
+    provider = server_mod.ModelProvider(_cli_args())
+
+    def joins_open_batch():
+        """Whether a request for the bound adapter is served without another load()."""
+        return server_mod.ResponseGenerator().joins_open_batch(
+            object(), "same", provider.model_key, argparse.Namespace(model="same")
+        )
+
+    x = _FakeTensor([[1.0, -2.0]])
+    model, _ = provider.load("default_model", str(fresh), "default_model")
+    want = model(x)
+    provider.load("default_model", str(adapter), "default_model")
+    before, old_key = model(x), provider.model_key
+    assert before != want
+
+    # Unchanged files: the resident copy and its prompt-cache key are used again.
+    provider.load("default_model", "", "default_model")
+    provider.load("default_model", str(adapter), "default_model")
+    assert (model(x), provider.model_key, len(eval_calls)) == (before, old_key, 2)
+
+    # Saved again, both while another adapter is bound and while this one is.
+    provider.load("default_model", "", "default_model")
+    _save_again(write, adapter, **new)
+    provider.load("default_model", str(adapter), "default_model")
+    assert model(x) == want
+    # The server's prompt cache is keyed on model_key: old KV must not be reused.
+    assert provider.model_key != old_key
+    assert joins_open_batch()
+    _save_again(write, adapter, **old)
+    assert not joins_open_batch()
+    provider.load("default_model", str(adapter), "default_model")
+    assert model(x) == before
+    assert joins_open_batch()
+    provider.load("default_model", "", "default_model")
+    assert joins_open_batch()
+    assert len(load_calls) == 1
+
+
+def test_broken_or_deleted_resave_is_an_error_not_the_old_weights(tmp_path, monkeypatch):
+    server_mod, load_calls, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter = _write_peft_adapter(tmp_path / "peft")
+    provider = server_mod.ModelProvider(_cli_args())
+    x = _FakeTensor([[1.0, -2.0]])
+    model, _ = provider.load("default_model", None, "default_model")
+    base, base_key = model(x), provider.model_key
+    provider.load("default_model", str(adapter), "default_model")
+    good, good_key = model(x), provider.model_key
+
+    # While it is the active adapter: refused, and the binding does not move.
+    _save_again(_write_peft_adapter, adapter, r=4)
+    for _ in range(2):
+        with pytest.raises(ValueError, match="config gives rank 4"):
+            provider.load("default_model", str(adapter), "default_model")
+        assert (model(x), provider.model_key) == (good, good_key)
+
+    # From base: the resident copy of the old files is not a fallback.
+    provider.load("default_model", "", "default_model")
+    with pytest.raises(ValueError, match="config gives rank 4"):
+        provider.load("default_model", str(adapter), "default_model")
+    assert (model(x), provider.model_key) == (base, base_key)
+
+    _save_again(_write_peft_adapter, adapter)
+    provider.load("default_model", str(adapter), "default_model")
+    assert model(x) == good
+
+    for file in list(adapter.iterdir()):
+        file.unlink()
+    with pytest.raises(FileNotFoundError, match="adapter_config.json"):
+        provider.load("default_model", str(adapter), "default_model")
+    provider.load("default_model", "", "default_model")
+    assert model(x) == base
+    assert len(load_calls) == 1
+
+
+def test_adapter_that_changes_during_the_load_is_refused(tmp_path, monkeypatch):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter = _write_peft_adapter(tmp_path / "peft")
+    provider = server_mod.ModelProvider(_cli_args())
+    x = _FakeTensor([[1.0, -2.0]])
+    model, _ = provider.load("default_model", None, "default_model")
+    base = model(x)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            server_mod.mx, "eval", lambda *_: _save_again(_write_peft_adapter, adapter, lora_alpha=2)
+        )
+        with pytest.raises(RuntimeError, match="changed while it was loading"):
+            provider.load("default_model", str(adapter), "default_model")
+    assert model(x) == base
+    provider.load("default_model", str(adapter), "default_model")
+    assert model.layers[0].self_attn.q_proj.scale == 1.0
+
+
+def _peft_save_halfway(tmp_path, server_mod):
+    """An adapter of scale 4 that is resident, then saved again up to the weights."""
+    adapter = _write_peft_adapter(tmp_path / "peft")
+    provider = server_mod.ModelProvider(_cli_args())
+    model, _ = provider.load("default_model", str(adapter), "default_model")
+    assert model.layers[0].self_attn.q_proj.scale == 4.0
+    config = adapter / "adapter_config.json"
+    os.utime(config, ns=(0, config.stat().st_mtime_ns - 60_000_000_000))
+    (adapter / "adapter_model.safetensors").write_text(
+        json.dumps(_peft_weights(a=PEFT_B, b=PEFT_A)), encoding="utf-8"
+    )
+    return adapter, provider, model
+
+
+@pytest.mark.parametrize("ahead", [0.0, 0.5], ids=["same_clock", "file_clock_ahead"])
+def test_load_between_the_two_writes_of_a_peft_save_waits_for_the_config(tmp_path, monkeypatch, ahead):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter, provider, model = _peft_save_halfway(tmp_path, server_mod)
+    written = (adapter / "adapter_model.safetensors").stat().st_mtime
+    monkeypatch.setattr(server_mod.time, "time", lambda: written - ahead)
+    waits = []
+
+    def write_config_on_the_third_wait(seconds):
+        waits.append(seconds)
+        if len(waits) == 3:
+            _write_peft_adapter(adapter, _peft_weights(a=PEFT_B, b=PEFT_A), lora_alpha=2)
+
+    monkeypatch.setattr(server_mod.time, "sleep", write_config_on_the_third_wait)
+    provider.load("default_model", str(adapter), "default_model")
+    assert model.layers[0].self_attn.q_proj.scale == 1.0
+    assert len(waits) == 3
+    # The key names the files that were read, so the next request does not load again.
+    assert not server_mod._adapter_files_changed(provider.model_key)
+    provider.load("default_model", str(adapter), "default_model")
+    assert len(waits) == 3
+
+
+def test_weights_that_stay_newer_than_their_config_load_after_a_limited_wait(tmp_path, monkeypatch):
+    # A copy or a download can write the config first. That adapter must still load.
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter, provider, model = _peft_save_halfway(tmp_path, server_mod)
+    start = (adapter / "adapter_model.safetensors").stat().st_mtime
+    clock = [start]
+    monkeypatch.setattr(server_mod.time, "time", lambda: clock[0])
+    monkeypatch.setattr(server_mod.time, "sleep", lambda _: clock.append(clock.pop() + 0.5))
+    provider.load("default_model", str(adapter), "default_model")
+    assert clock[0] - start == pytest.approx(server_mod._PEFT_CONFIG_WAIT_S, abs=0.5)
+    assert model.layers[0].self_attn.q_proj.lora_a.rows != PEFT_A
+
+    # Not a new save any more: a later load does not wait.
+    before = clock[0]
+    provider._adapter_registry._resident.clear()
+    provider.load("default_model", "", "default_model")
+    provider.load("default_model", str(adapter), "default_model")
+    assert clock[0] == before
+
+
+def test_mlx_adapter_written_config_first_does_not_wait(tmp_path, monkeypatch):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter = _write_adapter(tmp_path / "a", weights=_adapter_a_weights(), keys=["self_attn.q_proj"])
+    os.utime(adapter / "adapter_config.json", ns=(0, 0))
+    monkeypatch.setattr(server_mod.time, "sleep", lambda _: pytest.fail("waited"))
+    server_mod.ModelProvider(_cli_args()).load("default_model", str(adapter), "default_model")
+
+
+@pytest.mark.parametrize("scale", [math.nan, math.inf, -math.inf, "2.0", None, True])
+def test_mlx_adapter_with_an_invalid_scale_is_refused(tmp_path, monkeypatch, scale):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    good = _write_adapter(tmp_path / "good", weights=_adapter_a_weights(), keys=["self_attn.q_proj"])
+    bad = _write_adapter(tmp_path / "bad", weights=_adapter_a_weights(), keys=["self_attn.q_proj"], scale=scale)
+    provider = server_mod.ModelProvider(_cli_args())
+    x = _FakeTensor([[1.0, -2.0]])
+    model, _ = provider.load("default_model", str(good), "default_model")
+    out, key = model(x), provider.model_key
+    with pytest.raises(ValueError, match="invalid lora_parameters.scale"):
+        provider.load("default_model", str(bad), "default_model")
+    assert (model(x), provider.model_key) == (out, key)
+
+
+@pytest.mark.parametrize("missing", ["lora_a", "lora_b"])
+@pytest.mark.parametrize("layers", [range(4), [2]], ids=["every_layer", "one_layer"])
+def test_mlx_adapter_with_half_a_pair_is_refused(tmp_path, monkeypatch, missing, layers):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    gone = {f"model.layers.{i}.self_attn.q_proj.{missing}" for i in layers}
+    weights = {k: v for k, v in _adapter_a_weights().items() if k not in gone}
+    adapter = _write_adapter(tmp_path / "a", weights=weights, keys=["self_attn.q_proj"])
+    provider = server_mod.ModelProvider(_cli_args())
+    x = _FakeTensor([[1.0, -2.0]])
+    model, _ = provider.load("default_model", None, "default_model")
+    base = model(x)
+    with pytest.raises(ValueError, match="expected lora_a and lora_b"):
+        provider.load("default_model", str(adapter), "default_model")
+    assert model(x) == base
+
+
+def test_lora_path_saved_again_as_full_finetune_reloads_once(tmp_path, monkeypatch):
+    server_mod, load_calls, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter = tmp_path / "adapter"
+    lora = {"weights": _adapter_a_weights(0.25), "keys": ["self_attn.q_proj"]}
+    _write_adapter(adapter, **lora)
+    provider = server_mod.ModelProvider(_cli_args())
+    provider.load("default_model", str(adapter), "default_model")
+    _save_again(_write_adapter, adapter, **lora, fine_tune_type="full")
+    for _ in range(2):
+        provider.load("default_model", str(adapter), "default_model")
+    assert load_calls == [("base-model", None), ("base-model", str(adapter.resolve()))]
+
+
+@pytest.mark.parametrize("stub", [SERVER_STUB_031, SERVER_STUB_032], ids=["0.31.3", "0.32.0"])
+def test_patcher_upgrades_only_known_previous_blocks(monkeypatch, stub):
     spec = importlib.util.spec_from_file_location("patch_adapter_switch", PATCHER)
     patcher = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(patcher)
-    fresh, _ = patcher.patch_text(SERVER_STUB_031)
-    previous_block = patcher.HELPER_BLOCK.replace("import math as _math_adapter_switch\n", "")
-    previous_block = previous_block.replace("_PEFT_LAYER_PATH", "_OLDER_NAME")
-    installed = fresh.replace(patcher.HELPER_BLOCK, previous_block)
-    with pytest.raises(RuntimeError, match="refusing"):
-        patcher.patch_text(installed)
-    monkeypatch.setattr(
-        patcher, "PREVIOUS_HELPER_SHA256", hashlib.sha256(previous_block.encode()).hexdigest()
-    )
-    assert patcher.patch_text(installed) == (fresh, "upgraded")
+    fresh, _ = patcher.patch_text(stub)
+    old_load = patcher.LOAD_NEW.replace("In-place adapter switch", "Older adapter switch")
+    with_math = patcher.HELPER_BLOCK.replace("_PEFT_LAYER_PATH", "_OLDER_NAME")
+    # The first version of the block had no math import, so it starts one line later.
+    without_math = with_math.replace("import math as _math_adapter_switch\n", "")
+    for old_helper in (with_math, without_math):
+        installed = (
+            fresh.replace(patcher.HELPER_BLOCK, old_helper)
+            .replace(patcher.LOAD_NEW, old_load)
+            .replace(patcher.BATCH_NEW, patcher.BATCH_OLD)
+        )
+        with pytest.raises(RuntimeError, match="refusing"):
+            patcher.patch_text(installed)
+        known = hashlib.sha256((old_helper + old_load).encode()).hexdigest()
+        with monkeypatch.context() as patch:
+            patch.setattr(patcher, "PREVIOUS_BLOCKS_SHA256", (known,))
+            assert patcher.patch_text(installed) == (fresh, "upgraded")
+            with pytest.raises(RuntimeError, match="refusing"):
+                patcher.patch_text(installed.replace("Older adapter switch", "Edited by hand"))
