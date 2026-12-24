@@ -681,10 +681,10 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         # selu/celu scale constants: selu scales by 1.0507..., celu matches
         # elu's scale but applies alpha on the celu branch.
         got_selu = np.array(ATEN_TABLE["selu"](
-            mx.array([[-3.0, 0.5]], dtype=mx.bfloat16).astype(mx.float32)))
+            mx.array([[-3.0, 0.5]], dtype=mx.bfloat16)).astype(mx.float32))
         ref_selu = torch.ops.aten.selu.default(
             torch.tensor([[-3.0, 0.5]])).numpy()
-        self.assertTrue(np.allclose(got_selu, ref_selu, atol=1e-4), got_selu)
+        self.assertTrue(np.allclose(got_selu, ref_selu, atol=1e-2), got_selu)
 
 
     def test_dir_stack_split(self):
