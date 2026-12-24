@@ -1,10 +1,10 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Runs the bf16 QmmPrefillCoopmat tiles (qmm_coopmat.comp) on the CPU: the shipped shader, chosen and
-// driven by the route in primitives.cpp and the tile picker in qmm_prefill_select.h. The .inc files are
-// cut from the sources by tests/test_qmm_prefill_tiles_on_cpu.py. Reads one case per line, prints one
-// result per line.
+// Runs the QmmPrefillCoopmat tiles (qmm_coopmat.comp, qmm_coopmat_q236.comp) on the CPU: the shipped
+// shaders, chosen and driven by the routes in primitives.cpp and the tile picker in qmm_prefill_select.h.
+// The .inc files are cut from the sources by tests/test_qmm_prefill_tiles_on_cpu.py. Reads one case per
+// line, prints one result per line.
 
 #include "coopmat_on_cpu.h"
 #include "host_on_cpu.h"
@@ -106,6 +106,12 @@ void dispatch_qmm_out_rows(
   fire(std::span<const omarchy::ComputeBinding>(bindings), qmm_pack_batch_rows(params));
 }
 
+// The route without cooperative matrices.
+template <typename... Args>
+void dispatch_qmm_tile(omarchy::Encoder&, const array& out, Args&&...) {
+  omarchy::unsupported("the scalar tile", out);
+}
+
 void prefill(
     const array& x_d,
     const std::array<omarchy::ComputeBinding, 5>& bindings,
@@ -116,9 +122,20 @@ void prefill(
   const std::string tag = "QuantizedMatmul";
   omarchy::Encoder encoder;
   const auto& coopmat_caps = encoder.device().capabilities();
-  const bool rb_enabled = true, coopmat_reachable = true;
+  const bool rb_enabled = true, tile_path = true, transpose_ = true, coopmat_disabled = false;
+  const bool coopmat_shape_advertised = true, qmm_fma_reachable = false;
   const bool q4_g64_transpose = bits_ == 4 && group_size_ == 64;
+  struct {
+    int rows, k;
+    int ndim() const { return 2; }
+    int shape(int axis) const { return axis == -1 ? k : rows; }
+  } x{static_cast<int>(params.matrix_m), static_cast<int>(params.matrix_k)};
+#include "coopmat_gate.inc"
+  if (!coopmat_reachable) {
+    omarchy::unsupported("no coopmat tile", out);
+  }
 #include "prefill_route.inc"
+#include "prefill_route_f16.inc"
 }
 
 } // namespace mlx::core
@@ -130,18 +147,24 @@ uint16_t bf16(uint64_t seed, int exponent) {
   const uint32_t m = cpu::mix(seed);
   return static_cast<uint16_t>((m & 0x807fu) | static_cast<uint32_t>(127 + exponent + int((m >> 16) % 5) - 2) << 7);
 }
-float widen(uint16_t v) {
-  return uintBitsToFloat(uint(v) << 16);
+// The same as f16, which has 10 fraction bits and 5 exponent bits.
+uint16_t f16(uint64_t seed, int exponent) {
+  const uint32_t m = cpu::mix(seed);
+  return static_cast<uint16_t>((m & 0x83ffu) | static_cast<uint32_t>(15 + exponent + int((m >> 16) % 5) - 2) << 10);
 }
 
-// device, rows, columns, K, batch, 1 if the batch shares its weights, bits, group size, first elements of
-// x, w, scales, biases and output, then any NAME=VALUE for the environment
+// device, rows, columns, K, batch, 1 if the batch shares its weights, bits, group size, type of all but the
+// weights, first elements of x, w, scales, biases and output, then any NAME=VALUE for the environment
 // -> kernel, shared bytes, wrong elements, bad writes
 void tile_case(std::istream& in) {
-  std::string device;
+  std::string device, type;
   size_t m, n, k, batch, first[5];
   int shared_weights, bits, group;
-  in >> device >> m >> n >> k >> batch >> shared_weights >> bits >> group;
+  in >> device >> m >> n >> k >> batch >> shared_weights >> bits >> group >> type;
+  const bool half = type == "f16";
+  const auto random = half ? f16 : bf16;
+  auto widen = [&](uint16_t v) { return half ? float(std::bit_cast<float16_t>(v)) : uintBitsToFloat(uint(v) << 16); };
+  auto store = [&](float v) { return half ? std::bit_cast<uint16_t>(float16_t(v)) : cast::bf16_store(v); };
   for (size_t& f : first) {
     in >> f;
   }
@@ -154,17 +177,18 @@ void tile_case(std::istream& in) {
   }
   const size_t weights = shared_weights ? 1 : batch;
   const size_t row_words = k * bits / 32, row_groups = k / group;
-  const array x = make<uint16_t>(batch * m * k, first[0], [](size_t i) { return bf16(i, 0); });
+  const array x = make<uint16_t>(batch * m * k, first[0], [&](size_t i) { return random(i, 0); });
   const array w = make<uint32_t>(weights * n * row_words, first[1], [](size_t i) { return cpu::mix(i + (1ull << 40)); });
-  const array scales = make<uint16_t>(weights * n * row_groups, first[2], [](size_t i) { return bf16(i + (2ull << 40), -4); });
-  const array biases = make<uint16_t>(weights * n * row_groups, first[3], [](size_t i) { return bf16(i + (3ull << 40), -1); });
+  const size_t groups = weights * n * row_groups;
+  const array scales = make<uint16_t>(groups, first[2], [&](size_t i) { return random(i + (2ull << 40), -4); });
+  const array biases = make<uint16_t>(groups, first[3], [&](size_t i) { return random(i + (3ull << 40), -1); });
   array out = make<uint16_t>(batch * m * n, first[4], [](size_t) { return 0x7fc0; });
-  out.type = bfloat16;
   array typed_x = x;
-  typed_x.type = bfloat16;
+  typed_x.type = out.type = half ? float16 : bfloat16;
 
   omarchy::ComputeParams params;
   params.count = batch * m * n;
+  params.reduce_size = group;
   params.lhs_offset = first[0];
   params.rhs_offset = first[1];
   params.aux_offset = first[2];
@@ -184,8 +208,12 @@ void tile_case(std::istream& in) {
     for (size_t c = 0; c < n; ++c) {
       const size_t row = (shared_weights ? 0 : b * n) + c;
       for (size_t i = 0; i < k; ++i) {
-        const uint32_t word = data<uint32_t>(w)[row * row_words + i * bits / 32];
-        const uint32_t q = (word >> (i * bits % 32)) & ((1u << bits) - 1u);
+        // Bit by bit: a 3-bit or 6-bit value can lie across two words.
+        uint32_t q = 0;
+        for (size_t bit = 0; bit < size_t(bits); ++bit) {
+          const size_t at = i * bits + bit;
+          q |= (data<uint32_t>(w)[row * row_words + at / 32] >> (at % 32) & 1u) << bit;
+        }
         const size_t g = row * row_groups + i / group;
         column[i] = widen(data<uint16_t>(scales)[g]) * float(q) + widen(data<uint16_t>(biases)[g]);
       }
@@ -194,7 +222,7 @@ void tile_case(std::istream& in) {
         for (size_t i = 0; i < k; ++i) {
           sum = std::fma(widen(data<uint16_t>(x)[(b * m + r) * k + i]), column[i], sum);
         }
-        wrong += data<uint16_t>(out)[(b * m + r) * n + c] != cast::bf16_store(sum);
+        wrong += data<uint16_t>(out)[(b * m + r) * n + c] != store(sum);
       }
     }
   }
