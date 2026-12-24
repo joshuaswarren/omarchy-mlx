@@ -29,11 +29,21 @@ REQUIRED_PATHS = {
 }
 
 
+# scripts/test_*.py that the collectors job cannot run, each with its reason.
+SCRIPT_TESTS_NOT_RUN = {
+    # imports mlx at module level; the runners have no MLX build
+    "scripts/test_qmm_residual_norm.py",
+}
+
+
 class CollectorsWorkflowTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         data = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         cls.triggers = data.get("on", data.get(True))
+        cls.script_steps = [
+            s["run"] for s in data["jobs"]["test"]["steps"]
+            if s.get("run", "").startswith("python scripts/test_")]
         cls.qkit_steps = [
             s["run"] for s in data["jobs"]["test"]["steps"]
             if s.get("run", "").startswith("python -m pytest -q qualification-kit/")]
@@ -52,6 +62,20 @@ class CollectorsWorkflowTests(unittest.TestCase):
                      for t in (ROOT / "qualification-kit").glob("test_*.py")}
         self.assertTrue(cpu_tests)
         self.assertEqual(targets, cpu_tests)
+
+    def test_every_test_beside_a_script_is_run(self):
+        """`pytest tests` does not collect scripts/. The request_key tests of
+        WB #331 (#2789) and the adapter-switch patcher tests (#2787) sat there
+        and no job ran them."""
+        run = {shlex.split(step)[1] for step in self.script_steps}
+        on_disk = {f"scripts/{t.name}"
+                   for t in (ROOT / "scripts").glob("test_*.py")}
+        self.assertTrue(SCRIPT_TESTS_NOT_RUN <= on_disk,
+                        sorted(SCRIPT_TESTS_NOT_RUN - on_disk))
+        self.assertFalse(run & SCRIPT_TESTS_NOT_RUN)
+        self.assertEqual(run, on_disk - SCRIPT_TESTS_NOT_RUN)
+        for step in self.script_steps:
+            self.assertEqual(len(shlex.split(step)), 2, step)
 
 
 if __name__ == "__main__":

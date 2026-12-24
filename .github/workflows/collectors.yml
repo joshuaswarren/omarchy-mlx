@@ -54,6 +54,14 @@ jobs:
       - run: python scripts/test_collect.py
       - run: python scripts/test_collect_macos.py
       - run: python scripts/test_m5_perf_diag.py
+      # The other stdlib-only tests that live beside the script they test.
+      # `pytest tests` does not collect scripts/, so each one is named here;
+      # tests/test_collectors_workflow.py fails when a new one is left out.
+      - run: python scripts/test_adapter_switch_request_key.py
+      - run: python scripts/test_patch_mlx_lm_adapter_switch.py
+      - run: python scripts/test_ane_soc_from_collect.py
+      - run: python scripts/test_earnings22_seam_merge.py
+      - run: python scripts/test_patch_gdn_conv_delta.py
       - run: python -m unittest discover -s tests -p test_mlx_provenance.py
       - run: python -W error::ResourceWarning -m unittest discover -s tests -p test_qualification_reference_bounds.py
       - run: python scripts/bench_matrix.py --self-test
