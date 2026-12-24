@@ -7,7 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PINS = {
     "mlx.lock": "4715d37c044b8aff5b27ef65f816e82abdfad508147c42f80a94780cbbdf5483",
     "overlay/mlx/backend/omarchy/encoder.cpp": "9e43ccb71d3a6cded15fcd2e57c182e0907f664c039246b53e14ec62f04817e7",
-    "overlay/mlx/backend/omarchy/encoder.h": "5164d93fd4cd22297b2669de1093d1cca08e99edeb11c386f526f2f925a54138",
+    "overlay/mlx/backend/omarchy/encoder.h": "59c9b82dcda43d3fdb203c91629b1a8b5bcca3f10dab0422803329515bb278de",
     "overlay/mlx/backend/omarchy/dep_tracker.h": "a74d735e1125c836652ce92d36357e4463c32ed81f82a1a17e0264e428ec353d",
     "overlay/mlx/backend/omarchy/fused_chain.cpp": "eb4505454f08ed6bb89ebfb80bf0e527357079441bbf04eb3e5af12cc89c2d30",
     "overlay/mlx/backend/omarchy/fused_chain.h": "58eb49bf4be87b54356bf8d8490083a8f1c0f9d15b29a9f25656e05546e2b6ef",

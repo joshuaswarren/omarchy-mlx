@@ -33,7 +33,7 @@ namespace mlx::core::omarchy {
 // Storage-buffer binding for |value|: its buffer from byte 0 (kernels
 // add the array's element offset themselves) through the end of the
 // allocation. When the block is past the device's maxStorageBufferRange
-// but the array it was handed out for is not, through the last 32-bit word
+// but the array it was handed out for is not, through the last 16-byte unit
 // the limit allows (storage_bind_size). dispatch_compute_pipeline refuses a
 // range that is still past the limit. Whole words matter because
 // the byte-lane kernels address whole words: a take over a 5-byte uint8

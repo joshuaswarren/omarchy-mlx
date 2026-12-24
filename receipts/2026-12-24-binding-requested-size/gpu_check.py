@@ -32,7 +32,7 @@ print("device:", info.get("device_name"), "| limit:", limit, flush=True)
 if not dry and (limit != 2**31 - 1 or mx.default_device().type != mx.DeviceType.gpu):
     sys.exit("needs the GPU of a part with a 2^31 - 1 byte limit; no result")
 
-items = limit // 4  # int32: fits the limit, and the allocator rounds it past the limit
+items = limit // 16 * 4  # int32: the largest array that is bound; the allocator rounds it past the limit
 failed = []
 
 
