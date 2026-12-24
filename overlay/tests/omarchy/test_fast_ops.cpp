@@ -33,6 +33,7 @@
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/trace.h"
+#include "mlx/compile.h"
 #include "mlx/fast.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/ops.h"
@@ -5923,6 +5924,34 @@ TEST_CASE("rms_norm_sandwich is bit-exact against the composed norms") {
       pre_w,
       1.0f,
       "zero");
+  // A shapeless trace replays the kernel with other rows and another width. It
+  // refuses inputs that no longer fit each other: the kernel would read past
+  // their ends.
+  auto replay = compile(
+      [&](const std::vector<array>& in) {
+        return fast::rms_norm_sandwich(
+            in[0], in[1], in[2], post_eps, in[3], pre_eps, 1.0f, 1.0f, stream);
+      },
+      /*shapeless=*/true);
+  for (auto [rows, width] : {std::pair{2, 1024}, {5, 1024}, {1, 2304}}) {
+    const size_t count = static_cast<size_t>(rows) * width;
+    std::vector<array> in{
+        bf16(count, Shape{rows, width}, 79, 2.0f),
+        bf16(count, Shape{rows, width}, 83, 2.0f),
+        bf16(width, Shape{width}, 89, 0.4f),
+        bf16(width, Shape{width}, 97, 0.7f)};
+    eval(in);
+    auto want = fast::rms_norm_sandwich(
+        in[0], in[1], in[2], post_eps, in[3], pre_eps, 1.0f, 1.0f, stream);
+    eval(want);
+    auto got = replay(in);
+    eval(got);
+    CHECK_EQ(last_kernel(), fused_kernel);
+    CHECK(bits(got[0]) == bits(want[0]));
+    CHECK(bits(got[1]) == bits(want[1]));
+    in[3] = bf16(256, Shape{256}, 97, 0.7f);
+    CHECK_THROWS_AS(replay(in), std::invalid_argument);
+  }
   REQUIRE(unsetenv("MLX_OMARCHY_SANDWICH_NORM") == 0);
   omarchy::env_note_eval();
 }
