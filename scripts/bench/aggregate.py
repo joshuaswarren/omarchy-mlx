@@ -12,6 +12,13 @@ def num(value, fmt="{:.2f}"):
     return fmt.format(value) if isinstance(value, (int, float)) else value
 
 
+def metric(perf, key, fmt="{:.2f}"):
+    """One perf number, or the reason it is missing - the docstring's contract,
+    kept for partial perf dicts too (a perf block without every metric)."""
+    value = (perf or {}).get(key)
+    return num(value, fmt) if value is not None else "not measured"
+
+
 def row(path: str) -> list:
     d = json.load(open(path))
     turns = d.get("turns", [])
@@ -22,6 +29,9 @@ def row(path: str) -> list:
     warm = [t["load_s"] for t in turns if "load_s" in t and t["page_cache"].startswith("warm")]
     p = d.get("perf") or {}
     ttft = p.get("ttft_card_prompt_s") or {}
+    ttft_s = (f"{ttft['median']:.2f} / {ttft['max']:.2f}"
+              if isinstance(ttft, dict) and ttft.get("median") is not None and ttft.get("max") is not None
+              else "not measured")
     cards = d.get("cards", {})
     want_card = [c for c in cards.values() if c["expect"] == "card"]
     want_prose = [c for c in cards.values() if c["expect"] == "prose"]
@@ -31,11 +41,11 @@ def row(path: str) -> list:
         d.get("label"),
         num(cold) if cold is not None else "not measured",
         num(min(warm)) if warm else "not measured",
-        num(p.get("prefill_512_tok_s"), "{:.0f}") if p else "not measured",
-        num(p.get("prefill_2048_tok_s"), "{:.0f}") if p else "not measured",
-        num((p.get("decode_after_512_tok_s") or {}).get("median"), "{:.1f}") if p else "not measured",
-        f"{ttft['median']:.2f} / {ttft['max']:.2f}" if ttft else "not measured",
-        num(p.get("peak_mem_gb_mx")) if p else "not measured",
+        metric(p, "prefill_512_tok_s", "{:.0f}"),
+        metric(p, "prefill_2048_tok_s", "{:.0f}"),
+        metric((p.get("decode_after_512_tok_s") or {}) if p else {}, "median", "{:.1f}"),
+        ttft_s,
+        metric(p, "peak_mem_gb_mx"),
         (f"{sum(c['outcome'] == 'valid-card' for c in want_card)}/{len(want_card)}"
          f" (+{sum(bool(c.get('promotable')) for c in want_card if c['outcome'] != 'valid-card')} md)")
         if cards else "not run",
