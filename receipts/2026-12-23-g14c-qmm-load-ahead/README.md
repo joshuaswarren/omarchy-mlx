@@ -67,6 +67,23 @@ TESTS=<omarchy_matmul_family_tests>  bash run.sh test
 PY=<python with this branch's build> bash run.sh abba MODEL...
 ```
 
+## Which prompts get these tiles
+
+Added 2026-12-24, from the shipped route code run on the CPU with the M2 Max's default settings; no new timing. For layers
+at least 2560 wide:
+
+| Rows (M) | Tile the M2 Max picks | Timed above |
+|---|---|---|
+| up to 127 | 32 rows or fewer, which do not read ahead | the 64-row tile at 64, 100 and 127, which no whole call picks |
+| 128 to 1023 | 64-row, reads ahead | 129, 192 and 511 rows |
+| 1024 and up | 128-row, reads ahead | 1025, 2000, 2047 and 2048 rows |
+
+- The 128-row gains at 511 and 512 rows are for a tile the default route does not use at that length.
+- At 511 rows the 128-row tile was the faster one, with and without reading ahead (`ragged.log`: 4943 against 5236 us, and
+  5476 against 5894 us). The switch at 1024 rows comes from whole prompts timed on 2026-11-29
+  (`2026-11-29-bey06-g13c-g14c-prefill`), where the 64-row tile won at 511. One kernel shape does not overturn that;
+  `MLX_OMARCHY_QMM_COOPMAT_P64_M=256` tests it on a whole prompt.
+
 ## Not checked
 
 - Whole-prompt speed.
