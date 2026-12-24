@@ -1436,7 +1436,8 @@
       },
       "capability": {
             "arch": null,
-            "min_mem_gib": null
+            "min_mem_gib": 513,
+            "min_mem_gib_basis": "ceil(weights_bytes * 1.25 / 2^30); static weights floor, not a measured peak"
       },
       "qualification": {
             "generation": {
