@@ -32,11 +32,10 @@ namespace mlx::core::omarchy {
 
 // Storage-buffer binding for |value|: its buffer from byte 0 (kernels
 // add the array's element offset themselves) through the end of the
-// allocation. When only round_size's bin (up to 12.5% above the request)
-// is past the device's maxStorageBufferRange, through the last requested
-// byte instead, rounded up to 32-bit word granularity
-// (storage_bind_size). dispatch_compute_pipeline refuses a range that is
-// still past the limit. The word round exists because
+// allocation. When the block is past the device's maxStorageBufferRange
+// but the array it was handed out for is not, through the last 32-bit word
+// the limit allows (storage_bind_size). dispatch_compute_pipeline refuses a
+// range that is still past the limit. Whole words matter because
 // the byte-lane kernels address whole words: a take over a 5-byte uint8
 // table reads input word (in_elem >> 2) and a 3-byte output merges its
 // last byte through atomicOr into word (out_elem >> 2), so a logical
@@ -51,8 +50,8 @@ inline ComputeBinding binding(const array& value) {
   // buffer whose first-half view would declare a shorter range, and
   // conformant drivers drop writes outside the descriptor range. The
   // full-allocation range removes that class entirely. bind_size is less
-  // only for a block that could not be bound whole, and still covers every
-  // byte of the array the block was allocated for.
+  // only for a block that cannot be bound whole, and still covers every
+  // byte of the array the block was handed out for.
   // The dependency tracker registers the bytes the shader can name
   // through the view, not the whole allocation: two disjoint views of
   // one buffer must not collide (the M2 stall map's ResNorm -> Word
@@ -66,7 +65,7 @@ inline ComputeBinding binding(const array& value) {
       value.strides().data(),
       static_cast<int64_t>(value.itemsize()),
       buffer->size);
-  // An array that reaches past the request takes the whole block, so it is
+  // An array that reaches past bind_size takes the whole block, so it is
   // refused by name and never bound short.
   ComputeBinding b{
       buffer->buffer,
