@@ -6,6 +6,9 @@ gets depends on its chip, the shape and the type of the activations, bf16 or f16
 (primitives.cpp) and tile picker (qmm_prefill_select.h) choose the build and the grid for a named chip, and
 the shipped shader runs on the CPU (shader_on_cpu/). Cases can set the route's switches as well.
 
+Parts that list only the f16 16x16x16 matrix shape (NVIDIA, AMD) run the CMAT16 builds of qmm_coopmat.comp. They
+round x and the dequantized weights to f16 once, so their bits differ from the other tiles by design.
+
 A wrong bit, an access outside the bound array, a read of an unwritten value, and an output written twice or
 never are failures. Needs Python and a C++ compiler on Linux. No MLX build, no GPU. Not covered: fused
 SwiGLU, and the split of outputs over the binding limit, which has its own test.
@@ -39,18 +42,23 @@ pytestmark = needs_cpu_runner
 SELECT = (OMARCHY / "qmm_prefill_select.h").read_text(encoding="utf-8")
 ROUTE = "if (rb_enabled && out.dtype() == bfloat16 && coopmat_reachable) {"
 ROUTE_F16 = "if (rb_enabled && out.dtype() == float16 &&\n        (q4_g64_transpose || coopmat_reachable)) {"
+ROUTE_16 = """if (rb_enabled && out.dtype() == bfloat16 &&
+        !coopmat_disabled && q4_g64_transpose &&
+        x.ndim() >= 2 && x.shape(-2) > 1 &&
+        omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr) {"""
 SHADERS = {"tile": "qmm_coopmat", "q236": "qmm_coopmat_q236"}
 
 
 def pieces():
-    allow = block(SELECT, "inline bool qmm_prefill_allow_rows64(")
+    last = block(SELECT, "inline omarchy::ComputeKernel qmm_cmat16_kernel(")
     return {
         "coopmat_gate": between(PRIMITIVES, "bool coopmat_format = q4_g64_transpose ||", ";\n")
         + between(PRIMITIVES, "constexpr uint32_t kQmmCoopmatSharedBytes =", ";\n")
         + between(PRIMITIVES, "bool coopmat_reachable =", ";\n"),
         "prefill_route": block(PRIMITIVES, ROUTE),
         "prefill_route_f16": block(PRIMITIVES, ROUTE_F16),
-        "prefill_select": between(SELECT, "inline uint32_t apple_gpu_cores(", allow),
+        "prefill_route_16x16": block(PRIMITIVES, ROUTE_16),
+        "prefill_select": between(SELECT, "inline uint32_t apple_gpu_cores(", last),
         "format_kernel": between(PRIMITIVES, "enum class QmmCoopmatRoute {", "};\n")
         + block(PRIMITIVES, "omarchy::ComputeKernel qmm_coopmat_format_kernel("),
         "pack_batch_rows": block(PRIMITIVES, "inline omarchy::ComputeParams qmm_pack_batch_rows("),
@@ -62,9 +70,12 @@ def pieces():
 
 def kernels(parts):
     """Every kernel that the routes or the picker name, and those that this file covers."""
-    text = parts["prefill_route"] + parts["prefill_route_f16"] + parts["prefill_select"] + parts["format_kernel"]
+    text = "".join(text for piece, text in parts.items() if piece.startswith("prefill_") or piece == "format_kernel")
     names = sorted(set(re.findall(r"\b(?:K|ComputeKernel)::\s*(\w+)", text)))
-    return names, [name for name in names if name.startswith("QmmPrefillCoopmat")]
+    targets, _ = wiring.parse_switch(CPP)
+    flags = build_flags(expanded(CMAKE))
+    ours = {f"shaders/{name}.comp" for name in SHADERS.values()}
+    return names, [name for name in names if name in targets and flags[targets[name]][0] in ours]
 
 
 def build(directory, parts, only=None):
@@ -135,6 +146,25 @@ def edge_cases(formats, kind, chip="G13G"):
             if shape[2] % weights[1] == 0]
 
 
+# What the f16 16x16x16 route picks: 128 rows with K steps of 16, 32 and 64, the 64-column tile, and the 32-row
+# tile where the workgroup limit is small.
+PICKS_16 = {
+    "CMAT16_STEPK=16": "M128",
+    "CMAT16_STEPK=32 CMAT16_TILEN=32": "M128K32",
+    "CMAT16_STEPK=32 CMAT16_TILEN=64": "M128K32N64",
+    "CMAT16_STEPK=64": "M128K64",
+}
+# Its activations must start at a multiple of 8.
+STARTS_16 = (8, 3, 1, 5, 4)
+
+
+def cases_16(switch, rows=128, chip="GFX1201"):
+    # Rows and columns below, at and past a tile. K of no step, one step of 64, two and three.
+    shapes = [(2, 1, 64, 1, 1), (rows - 1, 33, 128, 1, 1), (rows, 64, 64, 1, 1), (rows + 1, 65, 192, 1, 1)]
+    shapes += [(33, 31, 128, 3, 0), (rows // 3 + 1, 32, 64, 3, 1), (33, 32, 0, 1, 1)]
+    return [case(chip, shape, starts=STARTS_16, switches=f"CMAT16_MIN_M=2 {switch}") for shape in shapes]
+
+
 def problems(driver, cases):
     """(cases with a wrong output, a bad write or a fault, the kernels that ran)"""
     wrong, ran = [], set()
@@ -199,6 +229,40 @@ def test_the_switches_do_not_change_the_weight_format(shipped):
     assert problems(shipped, cases)[0] == []
 
 
+@pytest.mark.parametrize("switch", PICKS_16)
+def test_f16_16x16_tiles_give_exact_outputs(shipped, switch):
+    wrong, ran = problems(shipped, cases_16(switch))
+    assert wrong == []
+    assert ran == {f"QmmPrefillCoopmat16BF16{PICKS_16[switch]}"}
+
+
+def test_f16_16x16_route_defaults_and_refusals(shipped):
+    # By default an RDNA4 part takes the 64-column tile from 64 rows, other parts the 32-column one from 1024.
+    wrong, ran = problems(shipped, [case("GFX1201", (64, 33, 64, 1, 1)), case("GFX1102", (1024, 32, 64, 1, 1))])
+    assert wrong == [] and ran == {"QmmPrefillCoopmat16BF16M128K32N64", "QmmPrefillCoopmat16BF16M128K32"}
+    # A device that allows no 256-lane workgroup takes the 32-row tile.
+    wrong, ran = problems(shipped, cases_16("", rows=32, chip="small-GFX1201"))
+    assert wrong == [] and ran == {"QmmPrefillCoopmat16BF16"}
+    refused = [case("GFX1201", (63, 32, 64, 1, 1)), case("GFX1102", (1023, 32, 64, 1, 1))]
+    # The shader reads x as pairs in 32-bit words. The other formats have no 16x16 build of it.
+    refused += [case("GFX1201", (64, 32, 64, 1, 1), starts=(first, 0, 0, 0, 0)) for first in (1, 2, 4, 7)]
+    refused += [case("GFX1201", (64, 32, 128, 1, 1), weights) for weights in [(4, 32), (4, 128), (8, 64), (3, 64)]]
+    refused += [case("GFX1201", (64, 32, 64, 1, 1), kind="f16")]
+    assert set(shipped(refused)) <= {"refused: no coopmat tile", "refused: the scalar tile"}
+
+
+@pytest.mark.parametrize("rows", [64, 32])
+def test_f16_16x16_builds_that_the_route_never_picks(tmp_path, rows):
+    # The route always asks for 128 rows. These builds ship too, so they run with that one number changed.
+    default = "inline constexpr uint32_t qmm_cmat16_rows_default() {\n  return %du;"
+    parts = with_fault(pieces(), "prefill_select", default % 128, default % rows)
+    height = {64: "M64", 32: ""}[rows]
+    names = {f"QmmPrefillCoopmat16BF16{height}{step}" for step in ("", "K32", "K64")}
+    driver = build(tmp_path, parts, only=names)
+    wrong, ran = problems(driver, [text for step in (16, 32, 64) for text in cases_16(f"CMAT16_STEPK={step}", rows)])
+    assert wrong == [] and ran == names
+
+
 def test_only_whole_steps_of_64_reach_a_tile(shipped):
     # qmm_coopmat.comp runs K / 64 steps and would leave the rest out of the sum. Groups of 64 and 128 imply it.
     formats = [(bits, 32) for bits in (2, 3, 4, 6, 8)]
@@ -240,6 +304,20 @@ FAULTS = {
         "prefill_route", "              grid_x = n_groups * gm * ((m_groups + gm - 1u) / gm);\n              grid_y = 1u;\n              env_routed = true;\n            }\n          }",
         "              grid_x = n_groups * gm * (m_groups / gm);\n              grid_y = 1u;\n              env_routed = true;\n            }\n          }",
         case("G13G", (129, 256, 64, 1, 1))),
+    "16x16_lanes_share_a_weight_word": (
+        "tile", "(STEP_K * TILE_N / 256u) * (g_wpart % lanes_per_word);", "0u;", cases_16("CMAT16_STEPK=16")[2]),
+    "16x16_wide_tile_leaves_rows": (
+        "tile", "pass < MAT * TILE_N / WG_LANES;", "pass < 2u;", cases_16("CMAT16_STEPK=32 CMAT16_TILEN=64")[2]),
+    "16x16_batch_offset": (
+        "tile", "uint x_slice = (params.lhs_offset + b * x_batch_rows) / 2u;",
+        "uint x_slice = params.lhs_offset / 2u + b * x_batch_rows;", cases_16("CMAT16_STEPK=64")[4]),
+    "16x16_grid_rounds_down": (
+        "prefill_route_16x16", "(cp.matrix_m + c16_rows - 1u) / c16_rows", "cp.matrix_m / c16_rows",
+        cases_16("CMAT16_STEPK=64")[1]),
+    "16x16_weights_cut_to_bf16_first": (
+        "tile", "#define W_STORE(v) float16_t(v)",
+        "#define W_STORE(v) float16_t(uintBitsToFloat(floatBitsToUint(v) & 0xffff0000u))",
+        cases_16("CMAT16_STEPK=64")[2]),
     "f16_offset_in_words": (
         "tile", "uint x_slice = params.lhs_offset + b * x_batch_rows;",
         "uint x_slice = params.lhs_offset / 2u + b * x_batch_rows;",
