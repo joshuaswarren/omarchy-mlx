@@ -43,14 +43,15 @@ def load_cells(census_dir):
                 "digest": d.get("ordered_records_sha256"),
                 "tps": _rate(d, "decode_tok_rate"),
                 "pf_rate": _rate(d, "pure_prefill"),
-                # a partial cell still names the counter keys it carried;
-                # absent counters read 0 like an absent wave or label does
-                "dispatches": d["trace_delta"].get("vk_compute_dispatches", 0),
-                "barriers": d["trace_delta"].get("barriers_emitted", 0),
-                "skipped": d["trace_delta"].get("barriers_skipped", 0),
-                "copies": d["trace_delta"].get("vk_buffer_copies", 0),
-                "fills": d["trace_delta"].get("vk_buffer_fills", 0),
-                "submissions": d["trace_delta"].get("vk_submissions", 0),
+                # a partial cell still names the counter keys it carried; an
+                # absent counter is None (never 0 — that would read as a real
+                # count and quietly bend a per-token slope)
+                "dispatches": d["trace_delta"].get("vk_compute_dispatches"),
+                "barriers": d["trace_delta"].get("barriers_emitted"),
+                "skipped": d["trace_delta"].get("barriers_skipped"),
+                "copies": d["trace_delta"].get("vk_buffer_copies"),
+                "fills": d["trace_delta"].get("vk_buffer_fills"),
+                "submissions": d["trace_delta"].get("vk_submissions"),
             }
         )
     return cells
@@ -72,8 +73,15 @@ def per_token(cells, wave):
         return None
     out = {"wave": wave, "depth_lo": lo["depth"], "depth_hi": hi["depth"]}
     for k in ("dispatches", "barriers", "skipped", "copies", "fills", "submissions"):
+        if lo[k] is None or hi[k] is None:
+            continue  # a counter one endpoint did not record has no slope
         out[f"{k}_per_token"] = round((hi[k] - lo[k]) / n, 2)
     return out
+
+
+def _show(v):
+    """A counter for the table: None (not recorded) prints as ?, not 0."""
+    return "?" if v is None else v
 
 
 def census_report(census_dir):
@@ -90,8 +98,9 @@ def census_report(census_dir):
         print(
             f"{c['label']:>12} wave={c['wave']} depth={c['depth']} "
             f"prefill={c['prefill']} tps={c['tps']} "
-            f"disp={c['dispatches']} bar={c['barriers']} skip={c['skipped']} "
-            f"subs={c['submissions']} digest={c['digest']}"
+            f"disp={_show(c['dispatches'])} bar={_show(c['barriers'])} "
+            f"skip={_show(c['skipped'])} subs={_show(c['submissions'])} "
+            f"digest={c['digest']}"
         )
     bad = {k: v for k, v in digests.items() if len(v) > 1}
     if bad:
@@ -106,11 +115,13 @@ def census_report(census_dir):
     pf = [c for c in cells if c["depth"] == 1 and c["passes"]]
     for c in pf:
         passes = c["passes"] or 1
+        def per_pass(k):
+            return "?" if c[k] is None else f"{c[k] / passes:.1f}"
         print(
             f"== prefill wave={c['wave']} p{c['prefill']} per-pass: "
-            f"dispatches={c['dispatches'] / passes:.1f} "
-            f"barriers={c['barriers'] / passes:.1f} "
-            f"skipped={c['skipped'] / passes:.1f} =="
+            f"dispatches={per_pass('dispatches')} "
+            f"barriers={per_pass('barriers')} "
+            f"skipped={per_pass('skipped')} =="
         )
 
 
@@ -118,15 +129,22 @@ def ab_report(pairs_path):
     import collections
 
     pairs = collections.defaultdict(list)
-    for line in open(pairs_path):
+    lines = [ln for ln in open(pairs_path).read().splitlines() if ln.strip()]
+    torn = 0
+    for i, line in enumerate(lines):
         line = line.strip()
         if not line.startswith("{"):
             continue
         try:
             d = json.loads(line)
         except json.JSONDecodeError:
-            continue  # a torn last line of a live pairs.jsonl: skip like census does
+            if i == len(lines) - 1:
+                torn += 1  # a torn last line of a live pairs.jsonl
+                continue
+            raise  # a damaged line before the last is corruption, not a torn append
         pairs[(d["depth"], d["prefill"])].append(d)
+    if torn:
+        print(f"(skipped {torn} torn line at the end of {pairs_path})")
     print("== A/B paired deltas (cand vs ctl) ==")
     verdict = []
     for key in sorted(pairs):

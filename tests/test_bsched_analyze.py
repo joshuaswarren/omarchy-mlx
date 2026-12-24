@@ -64,7 +64,7 @@ class LoadCellsTests(unittest.TestCase):
             cells = analyze.load_cells(str(root))
             self.assertEqual([c["label"] for c in cells], ["a"])
 
-    def test_partial_trace_delta_reads_absent_counters_as_zero(self):
+    def test_partial_trace_delta_reads_absent_counters_as_none(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / "p.json").write_text(
@@ -72,9 +72,11 @@ class LoadCellsTests(unittest.TestCase):
             )
             (c,) = analyze.load_cells(str(root))
             self.assertEqual(c["dispatches"], 9)
+            # absent counters are None, never 0 — 0 is a real count and would
+            # quietly bend a per-token slope
             self.assertEqual(
                 (c["barriers"], c["skipped"], c["copies"], c["fills"], c["submissions"]),
-                (0, 0, 0, 0, 0),
+                (None, None, None, None, None),
             )
 
 
@@ -115,6 +117,15 @@ class PerTokenTests(unittest.TestCase):
         self.assertEqual((pt["depth_lo"], pt["depth_hi"], pt["wave"]), (32, 64, 1))
         self.assertEqual(pt["dispatches_per_token"], 0.0)
 
+    def test_slope_omits_a_counter_an_endpoint_did_not_record(self):
+        lo = loaded(label="lo", wave=1, depth=32)
+        hi = loaded(label="hi", wave=1, depth=64)
+        hi.update(dispatches=9, barriers=None)  # a partial cell: barriers never recorded
+        pt = analyze.per_token([lo, hi], 1)
+        self.assertIsNotNone(pt)
+        self.assertNotIn("barriers_per_token", pt)      # no slope, not a wrong one
+        self.assertEqual(pt["dispatches_per_token"], round((9 - 10) / 32, 2))
+
 
 def pair(delta, ctl=100.0, cand=None, depth=512, prefill=448, i=0):
     if cand is None:
@@ -150,7 +161,20 @@ class AbReportTests(unittest.TestCase):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 analyze.ab_report(str(p))
-            self.assertIn("n=1", buf.getvalue())
+            out = buf.getvalue()
+            self.assertIn("n=1", out)
+            self.assertIn("skipped 1 torn line", out)  # the skip is said out loud
+
+    def test_a_damaged_line_before_the_last_stays_an_error(self):
+        """Only the last line may be torn; a mid-file corruption must not drop a
+        pair silently and bend the verdict."""
+        bad = pair(-20.0, i=0)
+        lines = [json.dumps(bad), "{torn"] + [json.dumps(pair(2.0, i=i)) for i in range(5)]
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "pairs.jsonl"
+            p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            with self.assertRaises(json.JSONDecodeError):
+                analyze.ab_report(str(p))
 
     def test_digest_mismatch_inside_a_pair_is_loud(self):
         bad = pair(2.0)
