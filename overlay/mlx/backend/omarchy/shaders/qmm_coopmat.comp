@@ -230,7 +230,8 @@ const uint CHUNK_K = 64u;
 #else
 #define STEP_K 16
 #endif
-// Direct-load A as plain buffer reads, each requested one block ahead of use.
+// Direct-load A as plain buffer reads, each requested one block ahead of use
+// (the fused SwiGLU tile reads them at the point of use).
 #ifdef A_AHEAD
 #if !defined(X_F32) || !defined(FULL_M) || defined(CMAT16)
 #error "A_AHEAD is for the X_F32 FullM/ShiftM 8x8 builds"
@@ -489,11 +490,33 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
   const uint weight_row = col_base + g_wcol;
   const uint x_slice = b * params.shape[2];
   const uint out_slice = b * params.shape[3];
+#ifdef A_AHEAD
+  // The same lane-layout check as the plain tile below: NaN output, never a wrong number.
+  if (g_lid < MAT * MAT) {
+    w_s[g_lid] = float(g_lid);
+  }
+  barrier();
+  uint a_ptr;
+  bool a_pairs;
+  {
+    coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> cells;
+    coopMatLoad(cells, w_s, 0u, MAT, gl_CooperativeMatrixLayoutRowMajor);
+    const uint cell = uint(cells[0]);
+    a_pairs = cells.length() == 2 && cell % 2u == 0u && uint(cells[1]) == cell + 1u;
+    a_ptr = x_slice + (row_base + g_sub_rb * MAT + cell / MAT) * params.matrix_k + cell % MAT;
+  }
+  barrier();
+#endif
   coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>
       gate_acc[SUBGROUP_ROW_BLOCKS][COL_BLOCKS], up_acc[SUBGROUP_ROW_BLOCKS][COL_BLOCKS];
   for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
     for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+#ifdef A_AHEAD
+      gate_acc[rb][cb] = coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(
+          a_pairs ? 0.0f : uintBitsToFloat(0x7fc00000u));
+#else
       gate_acc[rb][cb] = coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>(0.0f);
+#endif
       up_acc[rb][cb] = gate_acc[rb][cb];
     }
   }
@@ -513,6 +536,30 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
       up_s[idx] = W_STORE(up_scale * NIB_F32((up_word >> shift) & 0xfu) + up_bias);
     }
     barrier();
+#ifdef A_AHEAD
+    // Plain A reads where they are used, not one block ahead: holding a request as well costs this
+    // two-weight tile threads, and it was slower on ragged M (M1, G13G).
+    const uint a_block = MAT * params.matrix_k;
+    const uint a_base = a_ptr + chunk * STEP_K;
+    for (uint ks = 0u; ks < STEP_K / MAT; ++ks) {
+      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> mat_a[SUBGROUP_ROW_BLOCKS];
+      for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+        const vec2 pair = A_PAIR(a_base + rb * a_block + ks * MAT);
+        mat_a[rb][0] = pair.x;
+        mat_a[rb][1] = pair.y;
+      }
+      for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+        coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> gate_b, up_b;
+        const uint offset = ks * MAT * QMM_W_STRIDE + cb * MAT;
+        coopMatLoad(gate_b, w_s, offset, QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(up_b, up_s, offset, QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+          gate_acc[rb][cb] = coopMatMulAdd(mat_a[rb], gate_b, gate_acc[rb][cb]);
+          up_acc[rb][cb] = coopMatMulAdd(mat_a[rb], up_b, up_acc[rb][cb]);
+        }
+      }
+    }
+#else
     for (uint ks = 0u; ks < STEP_K / MAT; ++ks) {
       coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> mat_a[SUBGROUP_ROW_BLOCKS];
       for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
@@ -532,6 +579,7 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
         }
       }
     }
+#endif
     barrier();
   }
   const uint sg_base = gl_SubgroupID * (COL_BLOCKS * MAT * MAT);

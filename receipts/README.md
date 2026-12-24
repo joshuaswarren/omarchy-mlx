@@ -917,7 +917,6 @@ see docs for the repo's receipt standard.
 - [2026-12-23-w12-g13g-sdpa-maxkeys-4b](2026-12-23-w12-g13g-sdpa-maxkeys-4b.md) — G13G: SDPA_ONLINE_MAX_KEYS 2304 cap held from above (4B, 4261 keys)
 - [2026-12-23-w12-g13g-swiglu-p2-falsify](2026-12-23-w12-g13g-swiglu-p2-falsify.md) — G13G: SwiGLU QMM_W2_PIPE twins falsified on the 13-inch M1
 - [2026-12-23-w12-g13g-swiglu-r1-4b](2026-12-23-w12-g13g-swiglu-r1-4b.md) — G13G: SwiGLU R1S8W2 at the R2S19 shapes (Qwen3-4B N=9728) — opt-in
-- [2026-12-23-g14c-qmm-load-ahead](2026-12-23-g14c-qmm-load-ahead/) — M2 Max (G14C): prefill matmul tiles that read ahead, 6% to 13% faster per kernel, bit-identical
 - [2026-12-23-w17-exl3-kslab-sandwich-rmsnorm](2026-12-23-w17-exl3-kslab-sandwich-rmsnorm.md) — w17: EXL3 GEMV K-slabs and fused sandwich RMSNorm (both opt-in, bit-exact, not timed on a GPU)
 - [2026-12-24-g13c-norm-add-norm](2026-12-24-g13c-norm-add-norm/) — M1 Max: norm, residual add and next norm of Gemma-4 in one dispatch
 - [2026-12-24-inkling2-oq4e-mtp-m5-abba](2026-12-24-inkling2-oq4e-mtp-m5-abba/) — Inkling-2-Mini oQ4e-mtp: M5 Max (G17C) greedy verify + ABBA decode
@@ -927,4 +926,23 @@ see docs for the repo's receipt standard.
 - [2026-12-29-nax-ane-ci-receipt](2026-12-29-nax-ane-ci-receipt/) — MLX/NAX + ANE decode/prefill receipt in CI: assembler, gate (exit 2 receipt missing, 3 malformed, 4 ANE not default-enabled) and the synthetic self-test receipt
 - [r98-kv-footprint](r98-kv-footprint/) — R98: KV-cache memory footprint per ctx, Qwen3-4B-Instruct-2507-4bit
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05
+- [2026-12-21-w7w-rx9070-env-lever-probes](2026-12-21-w7w-rx9070-env-lever-probes.md) — w7w: RX 9070 env-lever census tail — MIDSB wash, GDN_DVSPLIT regressive, TOP1_GEMV unreachable, PROLOGUE_NORM wash (w7w)
+- [2026-12-21-w7w-rx9070-sealkv-prokv](2026-12-21-w7w-rx9070-sealkv-prokv.md) — w7w: SealKV PRO-KV (pre-RoPE mean removal) on RX 9070 — 0-ULP default path, -21.6% K recon error @4-bit, ABBA decode parity (w7w)
+- [2026-12-21-rx9070-sdpa-online-hd256](2026-12-21-rx9070-sdpa-online-hd256.md) — w7w: RX 9070 (RADV GFX1201) SdpaDecodeOnline HD=256 admission, cap 648 (early crossover measured on Qwen3.8-9B outgate)
+- [2026-12-21-w7w-rx9070-env-lever-sweep-2](2026-12-21-w7w-rx9070-env-lever-sweep-2.md) — w7w: RX 9070 env-lever sweep 2 — 44-lever probe census (12 fire), all firers falsified at ctx2048; SDPA_ONEDISP +7.1% is the worst regression (w7w)
+- [2026-12-21-g18g-sdpa-online-long-context](2026-12-21-g18g-sdpa-online-long-context/) — G18G (Apple M6): one-dispatch decode SDPA through 8448 keys, +5.4% to +8.6% decode past 2304 keys on Qwen3-4B and Qwen3-8B
+- [2026-12-23-g13c-recur8-r2](2026-12-23-g13c-recur8-r2/) — M1 Max (G13C): two-row GDN prefill by default, +0.8% to +2.5% prefill, bit-identical
+- [2026-12-23-g14c-recur8-r2](2026-12-23-g14c-recur8-r2/) — M2 Max (G14C): two-row GDN prefill by default, +0.7% to +2.5% prefill, bit-identical
+- [2026-12-23-g13c-gdn-gqa-conv-burst](2026-12-23-g13c-gdn-gqa-conv-burst/) — M1 Max (G13C): GDN decode loads its conv taps in one burst, kernel -20%, Qwen3.8-9B decode +1.4%, bit-identical
+- [2026-12-23-g13c-gdn-gqa-burst-wide](2026-12-23-g13c-gdn-gqa-burst-wide/) — M1 Max (G13C): 32-word state walks while value heads <= GPU cores, kernel -10%, Qwen3.8-9B decode +0.39%, bit-identical
+- [2026-12-24-g13c-norm-add-norm](2026-12-24-g13c-norm-add-norm/) — M1 Max (G13C): norm, residual add and next norm in one dispatch, Gemma-4 E2B decode +10%, bit-identical
+- [2026-12-23-gated-delta-product](2026-12-23-gated-delta-product/) — Fused Gated DeltaProduct with a rectangular state
+- [2026-12-23-g13c-causal-attention-screen](2026-12-23-g13c-causal-attention-screen/) — M1 Max (G13C): the default causal prefill attention kernel (`Q_CHUNK=8`) beats the 16-panel and the Steel kernel by about 20%
+- [2026-12-23-g13g-sdpa-prefill-plain-kv](2026-12-23-g13g-sdpa-prefill-plain-kv/) — 13-inch M1 (G13G): causal prefill attention with plain K and V reads, kernel +36% to +45%, whole prompts up to +13%, bit-identical
+- [2026-12-23-nvfp4-lanes-precise-scale](2026-12-23-nvfp4-lanes-precise-scale.md) — nvfp4 lanes gather: `precise` output scale, fixes the unstable CI case experts-conv-res-fold (about 5% of random inputs on lavapipe)
+- [2026-12-23-w12-g13g-swiglu-r1-4b](2026-12-23-w12-g13g-swiglu-r1-4b.md) — G13G (Apple M1): SwiGLU R1S8W2 at the R2S19 shapes (N % 1216 == 0) — median per-pair +1.49% but the 20-pair CI includes 0 (p=0.058); the 40-pair settle run never landed so admission is opt-in only (`MLX_OMARCHY_SWIGLU_R1=1`) (w12)
+- [2026-12-23-g14c-qmm-load-ahead](2026-12-23-g14c-qmm-load-ahead/) — M2 Max (G14C): prefill matmul tiles that read ahead, 6% to 13% faster per kernel, bit-identical
+- [2026-12-23-w12-g13g-sdpa-maxkeys-4b](2026-12-23-w12-g13g-sdpa-maxkeys-4b.md) — G13G (Apple M1): SDPA_ONLINE_MAX_KEYS probed from above — env-forced 8448 at a 4261-key prompt shows no gain (5/8 pairs for the 2304 cap, pair median -1.97%, bit-identical ids); cap stays (w12)
+- [2026-12-23-r97-jw16-4b-concurrency](2026-12-23-r97-jw16-4b-concurrency/) — w73: jw16 4B N=8 batch decode does not scale on G13C Vulkan — 1.02× client-wall basis / 0.93× eval-basis aggregate; concurrent slots (launch span 0.24 s, release span 0.74 s); GPU busy ~13.7 s of the 28.5 s window, cause of the idle fraction unmeasured (w18-audited)
+- [2026-12-24-g13-qmm-load-ahead](2026-12-24-g13-qmm-load-ahead/) — M1 (G13G) and M1 Max (G13C): prefill matmul tiles with plain activation reads, 6% to 13% faster per kernel, bit-identical
 - [2026-12-28-g27-hybrid-offload-kv-budget](2026-12-28-g27-hybrid-offload-kv-budget.md) — G27: hybrid weight offload + VRAM KV context cap (software legs; 6 GB card leg blocked by no DRM driver)

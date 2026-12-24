@@ -8306,39 +8306,51 @@ TEST_CASE("QmmPrefillCoopmatSG8 K64 N1 raster twin is bit-identical to GM=4") {
   }
 }
 
-TEST_CASE("G14C load-ahead prefill tiles: default part, env override, kernel map") {
+TEST_CASE("load-ahead prefill tiles: default parts, env override, kernel map") {
   using K = mlx::core::omarchy::ComputeKernel;
   using mlx::core::omarchy::qmm_load_ahead_kernel;
   EnvGuard guard("MLX_OMARCHY_QMM_LOAD_AHEAD");
+  const std::string g13g = "Apple M1 (G13G B1)";
+  const std::string g13c = "Apple M1 Max (G13C C0)";
   const std::string g14c = "Apple M2 Max (G14C B1)";
-  const std::string g13c = "Apple M1 Max (G13C B1)";
-  const std::pair<K, K> twins[] = {
+  const std::string g16s = "Apple M4 Pro (G16S B1)";
+  struct Twin {
+    K shipped, ahead;
+    bool on_g13g, on_g13c, on_g14c;
+  };
+  const Twin twins[] = {
       {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM,
-       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead},
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead, true, true, true},
       {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM,
-       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead},
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead, true, true, true},
       {K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM,
-       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead},
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead, false, true, true},
       {K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM,
-       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead},
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead, false, true, true},
       {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1,
-       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1Ahead},
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1Ahead, true, true, false},
       {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1,
-       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1Ahead}};
-  for (const auto& [shipped, ahead] : twins) {
-    const bool n1 = shipped == K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1 ||
-        shipped == K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1;
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1Ahead, true, true, false},
+      {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluAhead, true, true, false},
+      {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftMAhead, true, true, false}};
+  for (const auto& t : twins) {
+    CAPTURE(static_cast<int>(t.shipped));
     unsetenv("MLX_OMARCHY_QMM_LOAD_AHEAD");
     omarchy::env_note_eval();
-    // The N1 twins are not measured on the M2 Max.
-    CHECK(qmm_load_ahead_kernel(g14c, shipped) == (n1 ? shipped : ahead));
-    CHECK(qmm_load_ahead_kernel(g13c, shipped) == shipped);
+    CHECK(qmm_load_ahead_kernel(g13g, t.shipped) == (t.on_g13g ? t.ahead : t.shipped));
+    CHECK(qmm_load_ahead_kernel(g13c, t.shipped) == (t.on_g13c ? t.ahead : t.shipped));
+    CHECK(qmm_load_ahead_kernel(g14c, t.shipped) == (t.on_g14c ? t.ahead : t.shipped));
+    CHECK(qmm_load_ahead_kernel(g16s, t.shipped) == t.shipped);
     setenv("MLX_OMARCHY_QMM_LOAD_AHEAD", "0", 1);
     omarchy::env_note_eval();
-    CHECK(qmm_load_ahead_kernel(g14c, shipped) == shipped);
+    for (const auto& part : {g13g, g13c, g14c}) {
+      CHECK(qmm_load_ahead_kernel(part, t.shipped) == t.shipped);
+    }
     setenv("MLX_OMARCHY_QMM_LOAD_AHEAD", "1", 1);
     omarchy::env_note_eval();
-    CHECK(qmm_load_ahead_kernel(g13c, shipped) == ahead);
+    CHECK(qmm_load_ahead_kernel(g16s, t.shipped) == t.ahead);
   }
   // Builds without a twin pass through: a staged-tail pick must not lose its
   // bounds handling.

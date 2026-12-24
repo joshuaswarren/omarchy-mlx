@@ -1,0 +1,38 @@
+start 2026-12-24T00:38:15Z 7.3.0-6-1-ARCH aurora driver c45a3a686a8b8009 load 2.76 2.56 2.37
+340d8e612e06db7c  tile_bench
+59b94186bb893f82  qmm_coopmat.comp
+== pass 1
+Apple M1 (G13G B1) M=2048 N=4096 K=2560 rounds=24
+spv/t128_fm.spv            groups=  2048 min=  22744.3 med=  22893.8 max=  26468.7 us   1.88 TFLOP/s   +0.00% speed  bit-identical
+spv/t128_fm.spv            groups=  2048 min=  22779.6 med=  22877.1 max=  27914.6 us   1.88 TFLOP/s   +0.07% speed  bit-identical
+spv/t128_fm_ahead.spv      groups=  2048 min=  20399.4 med=  20533.8 max=  27992.5 us   2.09 TFLOP/s  +11.49% speed  bit-identical
+Apple M1 (G13G B1) M=512 N=4096 K=2560 rounds=24
+spv/t128_fm.spv            groups=   512 min=   5862.4 med=   5934.5 max=   6280.7 us   1.81 TFLOP/s   +0.00% speed  bit-identical
+spv/t128_fm.spv            groups=   512 min=   5845.3 med=   5956.4 max=   6969.1 us   1.80 TFLOP/s   -0.37% speed  bit-identical
+spv/t128_fm_ahead.spv      groups=   512 min=   5242.7 med=   5337.9 max=   7096.6 us   2.01 TFLOP/s  +11.18% speed  bit-identical
+Apple M1 (G13G B1) M=2047 N=4096 K=2560 rounds=24
+spv/t128_fms.spv           groups=  2048 min=  22605.3 med=  22698.5 max=  25258.4 us   1.89 TFLOP/s   +0.00% speed  bit-identical
+spv/t128_fms.spv           groups=  2048 min=  22648.9 med=  22763.2 max=  25261.7 us   1.89 TFLOP/s   -0.28% speed  bit-identical
+spv/t128_fms_ahead.spv     groups=  2048 min=  20517.5 med=  20634.7 max=  28202.8 us   2.08 TFLOP/s  +10.00% speed  bit-identical
+Apple M1 (G13G B1) M=511 N=4096 K=2560 rounds=24
+spv/t128_fms.spv           groups=   512 min=   5799.7 med=   5894.7 max=   7685.6 us   1.82 TFLOP/s   +0.00% speed  bit-identical
+spv/t128_fms.spv           groups=   512 min=   5806.9 med=   5904.0 max=   7754.2 us   1.82 TFLOP/s   -0.16% speed  bit-identical
+spv/t128_fms_ahead.spv     groups=   512 min=   5273.0 med=   5457.8 max=   7844.4 us   1.96 TFLOP/s   +8.00% speed  bit-identical
+== pass 2
+Apple M1 (G13G B1) M=2048 N=4096 K=2560 rounds=24
+spv/t128_fm.spv            groups=  2048 min=  22730.7 med=  22854.4 max=  25362.5 us   1.88 TFLOP/s   +0.00% speed  bit-identical
+spv/t128_fm.spv            groups=  2048 min=  22745.0 med=  22895.8 max=  27248.0 us   1.88 TFLOP/s   -0.18% speed  bit-identical
+spv/t128_fm_ahead.spv      groups=  2048 min=  20386.4 med=  20502.4 max=  27089.4 us   2.09 TFLOP/s  +11.47% speed  bit-identical
+Apple M1 (G13G B1) M=512 N=4096 K=2560 rounds=24
+spv/t128_fm.spv            groups=   512 min=   5853.3 med=   6029.6 max=   8373.7 us   1.78 TFLOP/s   +0.00% speed  bit-identical
+spv/t128_fm.spv            groups=   512 min=   5841.7 med=   6018.7 max=   6896.6 us   1.78 TFLOP/s   +0.18% speed  bit-identical
+spv/t128_fm_ahead.spv      groups=   512 min=   5261.3 med=   5595.3 max=   6733.6 us   1.92 TFLOP/s   +7.76% speed  bit-identical
+Apple M1 (G13G B1) M=2047 N=4096 K=2560 rounds=24
+spv/t128_fms.spv           groups=  2048 min=  22606.1 med=  22744.5 max=  24649.2 us   1.89 TFLOP/s   +0.00% speed  bit-identical
+spv/t128_fms.spv           groups=  2048 min=  22630.5 med=  22770.6 max=  26585.5 us   1.89 TFLOP/s   -0.11% speed  bit-identical
+spv/t128_fms_ahead.spv     groups=  2048 min=  20575.4 med=  20703.3 max=  29463.1 us   2.07 TFLOP/s   +9.86% speed  bit-identical
+Apple M1 (G13G B1) M=511 N=4096 K=2560 rounds=24
+spv/t128_fms.spv           groups=   512 min=   5817.3 med=   5975.0 max=   6868.9 us   1.79 TFLOP/s   +0.00% speed  bit-identical
+spv/t128_fms.spv           groups=   512 min=   5848.7 med=   6010.5 max=   6907.2 us   1.78 TFLOP/s   -0.59% speed  bit-identical
+spv/t128_fms_ahead.spv     groups=   512 min=   5303.1 med=   5610.3 max=   7098.9 us   1.91 TFLOP/s   +6.50% speed  bit-identical
+end 2026-12-24T00:38:33Z load 2.81 2.58 2.38 rc=0
