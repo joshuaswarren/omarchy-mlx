@@ -31,13 +31,12 @@
 namespace mlx::core::omarchy {
 
 // Storage-buffer binding for |value|: its buffer from byte 0 (kernels
-// add the array's element offset themselves) through the last byte its
-// data reaches, rounded up to 32-bit word granularity. Not the
-// allocation size: allocator round_size bins every request above 1 MiB
-// to one of 8 sizes per power of two (up to 12.5% above the request),
-// so binding the whole allocation could reach past the device's
-// maxStorageBufferRange for an array just under it
-// (dispatch_compute_pipeline refuses those). The round exists because
+// add the array's element offset themselves) through the end of the
+// allocation. When only round_size's bin (up to 12.5% above the request)
+// is past the device's maxStorageBufferRange, through the last requested
+// byte instead, rounded up to 32-bit word granularity
+// (storage_bind_size). dispatch_compute_pipeline refuses a range that is
+// still past the limit. The word round exists because
 // the byte-lane kernels address whole words: a take over a 5-byte uint8
 // table reads input word (in_elem >> 2) and a 3-byte output merges its
 // last byte through atomicOr into word (out_elem >> 2), so a logical
@@ -51,12 +50,9 @@ inline ComputeBinding binding(const array& value) {
   // might write: the concatenate's second copy writes the upper half of a
   // buffer whose first-half view would declare a shorter range, and
   // conformant drivers drop writes outside the descriptor range. The
-  // full-allocation range removes that class entirely.
-  ComputeBinding b{
-      buffer->buffer,
-      0,
-      std::max<VkDeviceSize>(buffer->size, 1),
-      buffer};
+  // full-allocation range removes that class entirely. bind_size is less
+  // only for a block that could not be bound whole, and still covers every
+  // byte of the array the block was allocated for.
   // The dependency tracker registers the bytes the shader can name
   // through the view, not the whole allocation: two disjoint views of
   // one buffer must not collide (the M2 stall map's ResNorm -> Word
@@ -70,6 +66,14 @@ inline ComputeBinding binding(const array& value) {
       value.strides().data(),
       static_cast<int64_t>(value.itemsize()),
       buffer->size);
+  // An array that reaches past the request takes the whole block, so it is
+  // refused by name and never bound short.
+  ComputeBinding b{
+      buffer->buffer,
+      0,
+      std::max<VkDeviceSize>(
+          hi > buffer->bind_size ? buffer->size : buffer->bind_size, 1),
+      buffer};
   b.tracked_offset = lo;
   b.tracked_end = hi;
   return b;

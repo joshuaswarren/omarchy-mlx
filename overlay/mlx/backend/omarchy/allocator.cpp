@@ -176,6 +176,7 @@ VulkanBuffer make_weight_buffer(
   const auto handle = dev.handle();
   VulkanBuffer buf{};
   buf.size = size;
+  buf.bind_size = size;
   buf.inference_weight = !staging;
   VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   create.size = size;
@@ -806,6 +807,7 @@ Buffer VulkanAllocator::malloc(size_t size) {
   }
   const size_t requested_size = size;
   size = round_size(size);
+  const uint64_t bind_limit = dev.capabilities().max_storage_buffer_range;
   const bool acts_enabled = device_local_activations_enabled();
   // The residency gate applies only on the default route: an explicit
   // MLX_OMARCHY_VRAM_ACTIVATIONS=1 stays a force-on.
@@ -836,6 +838,8 @@ Buffer VulkanAllocator::malloc(size_t size) {
     }
     if (cached != nullptr) {
       auto* buf = static_cast<VulkanBuffer*>(cached);
+      buf->bind_size =
+          storage_bind_size(requested_size, buf->size, bind_limit);
       buf->recycled = true;
       buf->sync_state.on_recycle();
       live_by_handle_[buf->buffer] = buf;
@@ -928,6 +932,7 @@ Buffer VulkanAllocator::malloc(size_t size) {
 
   auto* buf = new VulkanBuffer{};
   buf->size = size;
+  buf->bind_size = storage_bind_size(requested_size, size, bind_limit);
   // Any throw before the buffer is published (CreateBuffer, an OOM after
   // the retries, BindBufferMemory, MapMemory) must release the VkBuffer
   // and VkDeviceMemory it already holds; a caller that catches the error
