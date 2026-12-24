@@ -598,19 +598,21 @@ class EachCheckFailsOnItsOwnDrift(unittest.TestCase):
         self.assertProblem(set_problems(manifest, self.gate, self.files), "not in the manifest")
 
     def test_the_feature_ratchet_moves_when_device_cpp_does(self):
+        # On device text written here, not on device.cpp: this case must keep
+        # passing on the day device.cpp enables the feature.
         modules = {base: Module(data) for base, (_, _, data) in self.shipped.items()}
-        device = (BACKEND / "device.cpp").read_text()
-        enabled = device + "\n  enabled12.storageBuffer8BitAccess = VK_TRUE;\n"
-        self.assertNotIn("storageBuffer8BitAccess", features_not_enabled(modules, enabled))
-        # A commented-out assignment enables nothing.
-        for comment in ("\n  // enabled12.storageBuffer8BitAccess = VK_TRUE;\n",
-                        "\n  /* enabled12.storageBuffer8BitAccess =\n     VK_TRUE; */\n"):
-            self.assertIn("storageBuffer8BitAccess", features_not_enabled(modules, device + comment))
-        # A feature device.cpp does assign is never reported, and one it
-        # stops assigning is.
-        self.assertNotIn("shaderInt16", features_not_enabled(modules, device))
-        self.assertIn("shaderInt16", features_not_enabled(
-            modules, device.replace("enabled2.features.shaderInt16", "enabled2.features.removed")))
+        feature = sorted(set().union(*(needed_features(m) for m in modules.values())))[0]
+        self.assertIn(feature, features_not_enabled(modules, ""))
+        for enables in (f"  enabled12.{feature} = VK_TRUE;\n",
+                        f"  enabled2.features.{feature} =\n      hw.x ? VK_TRUE : VK_FALSE;\n"):
+            self.assertNotIn(feature, features_not_enabled(modules, enables), enables)
+        # A commented-out assignment, a read of the capability and a longer
+        # name enable nothing.
+        for inert in (f"  // enabled12.{feature} = VK_TRUE;\n",
+                      f"  /* enabled12.{feature} =\n     VK_TRUE; */\n",
+                      f"  caps.{feature} = f12.{feature} == VK_TRUE;\n",
+                      f"  enabled12.{feature}Extra = VK_TRUE;\n"):
+            self.assertIn(feature, features_not_enabled(modules, inert), inert)
 
 
 if __name__ == "__main__":
