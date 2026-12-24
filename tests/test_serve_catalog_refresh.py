@@ -634,8 +634,13 @@ class BundledDataTests(unittest.TestCase):
     def test_min_mem_gib_matches_documented_floor(self):
         for entry in self.entries:
             expected = -(-entry["memory"]["weights_bytes"] * 5 // (4 * 2 ** 30))
-            self.assertEqual(entry["capability"]["min_mem_gib"], expected,
-                             entry["id"])
+            actual = entry["capability"]["min_mem_gib"]
+            if expected > 512:
+                # The schema caps min_mem_gib at 512; an over-cap floor must
+                # land as null with the basis under qualification instead.
+                self.assertIsNone(actual, entry["id"])
+            else:
+                self.assertEqual(actual, expected, entry["id"])
 
     def test_no_command_strings_in_metadata(self):
         # HF/GitHub-derived content is data only: nothing in the catalog may
