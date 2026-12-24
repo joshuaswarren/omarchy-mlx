@@ -62,7 +62,7 @@ def main(argv=None):
             if not crate:
                 print(f"  round r{r}: ctl rate is 0 - no delta, skipped")
                 continue
-            deltas.append(orate - crate)
+            deltas.append((orate - crate, crate))
             same_dig = (odig == cdig)
             ov = 0.0
             if otok and ctok and len(otok) == len(ctok):
@@ -76,8 +76,11 @@ def main(argv=None):
                   f"delta={100*(orate-crate)/crate:+.2f}% "
                   f"greedy_ident={ov:.2f}% digests_{'SAME' if same_dig else 'DIFF'}")
         if deltas:
-            med = statistics.median(deltas)
-            pct = statistics.median([100 * d / c for d, c in zip(deltas, (ctl_by_round[r][3] for r in sorted(set(ctl_by_round) & set(on_by_round))))])
+            # the denominators are the SAME rounds that produced deltas — a
+            # crate==0 skip mid-sequence must not shift later deltas onto the
+            # wrong ctl rate (or divide by zero)
+            med = statistics.median(d for d, _ in deltas)
+            pct = statistics.median([100 * d / c for d, c in deltas])
             print(f"  CTL range [{min(cr):.2f},{max(cr):.2f}] med={statistics.median(cr):.2f} | "
                   f"ON range [{min(orr):.2f},{max(orr):.2f}] med={statistics.median(orr):.2f} | "
                   f"paired delta med={med:+.3f} tok/s = {pct:+.2f}%")
