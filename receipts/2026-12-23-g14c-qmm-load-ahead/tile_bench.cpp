@@ -56,6 +56,35 @@ struct Arm {
   std::vector<double> us;
 };
 
+extern char** environ;
+
+// MLX turns the driver's load hoist on for the M2 Max before it creates the instance (should_auto_enable_agx_hoist_loads
+// in device.h). Do the same, or the arms are compiled in a way that MLX does not use. A value from the user stays.
+static void match_mlx_compiler_settings() {
+  std::ifstream dt("/proc/device-tree/compatible", std::ios::binary);
+  for (std::string token; std::getline(dt, token, '\0');) {
+    if (token == "apple,t6021") {
+      setenv("AGX_HOIST_LOADS", "1", /*overwrite=*/0);
+    }
+  }
+}
+
+// The driver build and its AGX_* switches decide how an arm is compiled, so a result means little without them.
+static void print_driver(VkPhysicalDevice gpu) {
+  VkPhysicalDeviceDriverProperties driver{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+  VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &driver};
+  vkGetPhysicalDeviceProperties2(gpu, &props);
+  std::printf("driver: %s, %s;", driver.driverName, driver.driverInfo);
+  bool any = false;
+  for (char** e = environ; *e; ++e) {
+    if (std::strncmp(*e, "AGX_", 4) == 0) {
+      std::printf(" %s", *e);
+      any = true;
+    }
+  }
+  std::printf("%s\n", any ? "" : " no AGX_* set");
+}
+
 int main(int argc, char** argv) {
   if (argc < 7) {
     std::fprintf(stderr, "usage: %s M N K ROUNDS DEVICE arm.spv:TILE_M:TILE_N:GM[:nocheck] ...\n", argv[0]);
@@ -68,6 +97,7 @@ int main(int argc, char** argv) {
     return 2;
   }
 
+  match_mlx_compiler_settings();
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.apiVersion = VK_API_VERSION_1_3;
   VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
@@ -91,6 +121,7 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "no device matching %s\n", argv[5]);
     return 2;
   }
+  print_driver(gpu);
 
   uint32_t family = UINT32_MAX;
   vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, nullptr);
