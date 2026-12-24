@@ -19493,7 +19493,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           qmm_bindings,
           params,
           [&](std::span<const omarchy::ComputeBinding> cb,
-              const omarchy::ComputeParams& cp) {
+              const omarchy::ComputeParams& chunk) {
+        omarchy::ComputeParams cp = chunk;
+        // A later row chunk starts at a nonzero x row, counted in elements.
+        // qmm_coopmat.comp counts lhs_offset in 2-byte units when x is f32;
+        // the 2/3/6-bit shader (qmm_coopmat_q236.comp) counts elements.
+        if (!xbf16_staged && (bits_ == 4 || bits_ == 8)) {
+          cp.lhs_offset *= 2u;
+        }
         const uint32_t m_groups =
             (cp.matrix_m + coopmat_rows - 1u) / coopmat_rows;
       if (xbf16_staged) {
