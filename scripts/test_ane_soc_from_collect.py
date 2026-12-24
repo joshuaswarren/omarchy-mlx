@@ -201,6 +201,107 @@ class CollectorLabelingTest(unittest.TestCase):
         self.assertEqual(sbc["ane_pwrstate_cells"][0]["offset"], 0x4018)
 
 
+class LowLevelParserEdges(unittest.TestCase):
+    """The byte/number decoders under the IRQ and reg paths, edge shapes included."""
+
+    def test_int_accepts_hex_decimal_and_passthrough(self):
+        self.assertEqual(gen._int("0x1000"), 4096)
+        self.assertEqual(gen._int("16"), 16)
+        self.assertEqual(gen._int(-3), -3)
+        self.assertEqual(gen._int(0x284000000), 0x284000000)
+
+    def test_int_refuses_a_leading_zero_decimal_instead_of_guessing(self):
+        # "08" is not valid under int(s, 0); the gate crashes loudly on a
+        # malformed community row rather than parsing it as a different number
+        with self.assertRaises(ValueError):
+            gen._int("08")
+
+    def test_parse_reg_splits_base_and_size_at_the_slash(self):
+        self.assertEqual(gen._parse_reg("0x100000000/0xc4000"), (0x100000000, 0xc4000))
+        self.assertEqual(gen._parse_reg("16/64"), (16, 64))
+
+    def test_parse_reg_without_a_size_refuses(self):
+        with self.assertRaises(ValueError):
+            gen._parse_reg("0x1000")
+
+    def test_u64le_pairs_decode_address_size_pairs_little_endian(self):
+        hexstr = ((0x284000000).to_bytes(8, "little") + (0xC4000).to_bytes(8, "little")).hex()
+        self.assertEqual(gen._u64le_pairs(hexstr), [(0x284000000, 0xC4000)])
+
+    def test_u64le_pairs_skip_zero_addresses_and_partial_trailing_pairs(self):
+        zero_skipped = ((1).to_bytes(8, "little") + (2).to_bytes(8, "little")
+                        + (0).to_bytes(8, "little") + (3).to_bytes(8, "little")
+                        + (4).to_bytes(8, "little") + (5).to_bytes(8, "little")).hex()
+        self.assertEqual(gen._u64le_pairs(zero_skipped), [(1, 2), (4, 5)])
+        self.assertEqual(gen._u64le_pairs(((1).to_bytes(8, "little") + b"\x02\x03\x04").hex()), [])  # 11 bytes: no whole pair
+        self.assertEqual(gen._u64le_pairs(""), [])
+
+    def test_irq_bytes_passes_bytes_through_and_decodes_the_hex_form(self):
+        raw = b"t\x03\x00\x00"
+        self.assertIs(gen._irq_bytes(raw), raw)
+        self.assertEqual(gen._irq_bytes("0x74030000"), raw)
+
+    def test_irq_bytes_refuses_malformed_forms_without_raising(self):
+        self.assertIsNone(gen._irq_bytes("0xzz"))            # not hex
+        self.assertIsNone(gen._irq_bytes("b'unterminated"))  # not a bytes repr
+        self.assertIsNone(gen._irq_bytes(7))                 # neither str nor bytes
+        self.assertEqual(gen._irq_bytes(""), b"")            # empty text encodes to empty bytes
+
+    def test_soc_of_linux_matches_only_apple_t_chip_strings(self):
+        self.assertEqual(gen._soc_of_linux({"chip": "apple,t6001"}), "t6001")
+        self.assertEqual(gen._soc_of_linux({"chip": "apple,t8103"}), "t8103")
+        self.assertIsNone(gen._soc_of_linux({"chip": "Apple M2 Max"}))
+        self.assertIsNone(gen._soc_of_linux({"chip": "linux,t6001"}))
+        self.assertIsNone(gen._soc_of_linux({}))
+
+    def test_macos_devtree_and_row_sha_guards(self):
+        good = {"summary": {"ane_port_detail": {
+            "macos": {"available": True, "win": "A"}, "devicetree": {"reg": "x"}}}}
+        self.assertEqual(gen._macos(good), {"available": True, "win": "A"})
+        self.assertEqual(gen._devtree(good), {"reg": "x"})
+        self.assertIsNone(gen._macos({"summary": {"ane_port_detail": {"macos": {"available": False}}}}))
+        self.assertIsNone(gen._macos({}))
+        self.assertIsNone(gen._devtree({"summary": {"ane_port_detail": {"devicetree": "nope"}}}))
+        self.assertEqual(gen._row_sha({"content_sha256": "abcdef1234567890"}), "abcdef123456")
+        self.assertEqual(gen._row_sha({}), "")
+
+    def test_reg_cells_split_an_address_into_two_cells(self):
+        self.assertEqual(gen._reg_cells(0x284000000, 0xC4000), "<0x2 0x84000000 0x0 0xc4000>")
+        self.assertEqual(gen._reg_cells(0x1000, 0x1000), "<0x0 0x1000 0x0 0x1000>")
+
+    def test_pwrstate_children_pair_set_numbers_with_offsets_and_find_the_cpu_child(self):
+        blk = {"children": [
+            {"label": "ane_set1", "name": "pmgr@3000"},
+            {"label": "ane_set0", "name": "pmgr@2000"},
+            {"label": "ane_cpu", "name": "cpu@1000"},
+            {"label": "other", "name": "x@4000"},       # wrong label
+            {"label": "ane_set9", "name": "noat"},       # no offset
+        ]}
+        self.assertEqual(gen._pwrstate_children(blk),
+                         (0x1000, [(0, 0x2000, "pmgr@2000"), (1, 0x3000, "pmgr@3000")]))
+        self.assertEqual(gen._pwrstate_children({"children": [{"label": "ane_sys_cpu", "name": "c@42"}]}),
+                         (66, []))
+        self.assertEqual(gen._pwrstate_children({}), (None, []))
+
+    def test_soc_add_unions_models_and_keeps_the_first_row_values_with_every_sha(self):
+        s = gen.Soc("t6001")
+        s.add({"model": "Mac16,1", "summary": {"ane_port_detail": {
+            "macos": {"available": True, "win": "A"}, "devicetree": {"reg": "keepme"}}}}, "sha1")
+        s.add({"model": "Mac16,2", "summary": {"ane_port_detail": {
+            "macos": {"available": True, "win": "B"}, "devicetree": {"reg": "other"}}}}, "sha2")
+        self.assertEqual((s.soc, sorted(s.models)), ("t6001", ["Mac16,1", "Mac16,2"]))
+        self.assertEqual(s.macos, {"available": True, "win": "A"})  # first row wins, field-wise
+        self.assertEqual(s.linux, {"reg": "keepme"})
+        self.assertEqual((s.macos_shas, s.linux_shas), (["sha1", "sha2"], ["sha1", "sha2"]))
+
+    def test_irq_number_forms(self):
+        self.assertEqual(gen._irq_number("0x74030000"), 884)
+        self.assertEqual(gen._irq_number("b't\\x03\\x00\\x00'"), 884)
+        self.assertEqual(gen._irq_number([b"t\x03\x00\x00"]), 884)
+        self.assertIsNone(gen._irq_number([]))
+        self.assertIsNone(gen._irq_number(""))
+
+
 if __name__ == "__main__":
     unittest.main()
 
