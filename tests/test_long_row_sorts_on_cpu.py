@@ -30,7 +30,6 @@ from tests.test_prefill_decode_kernel_contracts import (
 
 pytestmark = needs_cpu_runner
 
-HEAD_SELECT = (OMARCHY / "shaders/argpartition_head.comp").is_file()
 DTYPES = ["f32", "f16", "bf16", "i32", "u32"]
 
 
@@ -46,10 +45,6 @@ def pieces():
         "compute_params": block(compute, "struct ComputeParams {") + ";",
         "index_span": block(compute, "constexpr bool compute_index_span_fits("),
     }
-    if HEAD_SELECT:
-        end = block(PRIMITIVES, "if (head_shape_ok &&")
-        out["argpartition_head"] = shader("argpartition_head.comp")
-        out["head_route"] = between(PRIMITIVES, "constexpr uint32_t kHeadTile", end)
     return out
 
 
@@ -57,9 +52,8 @@ def build(directory, parts, only=None):
     """A driver with every kernel that the routes name, or only the one given."""
     shaders = {name: text for name, text in parts.items() if "void main()" in text}
     code = {name: text for name, text in parts.items() if name not in shaders}
-    names = sorted(set(re.findall(r"ComputeKernel::(\w+)", parts["radix_routes"] + parts.get("head_route", ""))))
-    header = "#define HEAD_SELECT 1\n" if "head_route" in parts else ""
-    _, kernels = kernel_code(names, [only] if only else names, header)
+    names = sorted(set(re.findall(r"ComputeKernel::(\w+)", parts["radix_routes"])))
+    _, kernels = kernel_code(names, [only] if only else names)
     return Driver(directory, "sorts", shaders, {**code, **kernels})
 
 
@@ -129,51 +123,3 @@ FAULT_CASES = ["sort f32 indices 10497 2 bits 3", "sort f32 indices 8449 1 ties 
 def test_the_sort_check_sees_a_planted_fault(tmp_path, fault):
     driver = build(tmp_path, with_fault(pieces(), *SORT_FAULTS[fault]), "ArgSortRadixWideF32")
     assert problems(driver, FAULT_CASES, sort_dispatches)
-
-
-# --- argpartition head select (MLX_OMARCHY_ARGPARTITION_HEAD=1) ---
-
-needs_head_select = pytest.mark.skipif(not HEAD_SELECT, reason="this tree has no argpartition_head.comp")
-
-
-def head_cases():
-    cases = [f"head {n} 1 512 scores 1" for n in (8193, 10240, 16384, 16385, 65537)]
-    cases += [f"head 8449 1 {k} {kind} 0" for k in (1, 2, 3, 255, 256, 257, 511, 512) for kind in ("bits", "ties")]
-    cases += [f"head 12289 1 512 {kind} 3" for kind in ("equal", "down", "special")]
-    # A NaN has the key that pads a head whose length is no power of two.
-    cases += [f"head 8449 2 {k} nans 1" for k in (3, 255, 257, 300, 511, 512)]
-    cases += ["head 8705 3 512 scores 5", "head 1048576 1 512 scores 0", "head 1048575 1 300 ties 1"]
-    return cases
-
-
-@needs_head_select
-def test_head_select_matches_a_stable_sort(shipped):
-    assert problems(shipped, head_cases(), lambda _: 4) == []
-    assert shipped(["head 8192 1 512 bits 0", "head 8193 1 513 bits 0", "head 1048577 1 1 equal 0"]) == ["sort"] * 3
-
-
-HEAD_FAULTS = {
-    "state_not_cleared": ("head_route", "scratch(head_rows * kHeadStateWords, true)", "scratch(head_rows * kHeadStateWords, false)"),
-    "histogram_of_one_tile": ("head_route", "head_rows * head_tiles * kHeadLastBins", "head_rows * kHeadLastBins"),
-    "picks_without_indices": ("head_route", "head_rows * 2u * head_k", "head_rows * head_k"),
-    "row_end": ("argpartition_head", "if (i >= N) {", "if (i > N) {"),
-    "source_start": ("argpartition_head", "? key_of(input_data.values[params.lhs_offset + row * N + i])", "? key_of(input_data.values[row * N + i])"),
-    "padding_before_nans": ("argpartition_head", "S_IDX(i) = i < k ? cand.values[cand_idx + i] : PAD;", "S_IDX(i) = i < k ? cand.values[cand_idx + i] : 0u;"),
-    "ties_of_other_tiles": ("argpartition_head", "uint e = state.values[row_state + 4u + tile] + exclusive_scan", "uint e = exclusive_scan"),
-}
-
-
-@needs_head_select
-@pytest.mark.parametrize("fault", HEAD_FAULTS)
-def test_the_head_check_sees_a_planted_fault(tmp_path, fault):
-    driver = build(tmp_path, with_fault(pieces(), *HEAD_FAULTS[fault]), "ArgPartitionHeadF32")
-    cases = ["head 8449 2 512 ties 1", "head 8449 1 257 bits 1", "head 8449 1 257 nans 1"]
-    assert problems(driver, cases, lambda _: 4)
-
-
-@needs_head_select
-def test_the_head_select_asks_for_the_shared_memory_that_the_shader_declares(shipped):
-    case = "head 8193 1 512 bits 0"
-    [line] = shipped([case])
-    size = int(line.split()[1])
-    assert shipped([f"limit {size} {case}", f"limit {size - 1} {case}"]) == [line, "sort"]

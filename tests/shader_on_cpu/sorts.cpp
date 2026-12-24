@@ -1,7 +1,7 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Runs the radix sorts (and the head select, when the tree has it) on the CPU: the shipped shaders,
+// Runs the radix sorts on the CPU: the shipped shaders,
 // chosen and driven by the code of dispatch_sort_wide in primitives.cpp. The .inc files are cut from
 // the sources by tests/test_long_row_sorts_on_cpu.py. Reads one case per line, prints one result per line.
 
@@ -93,21 +93,6 @@ bool radix_sort(const array& src, array& out, bool argsort, size_t row_length) {
   return !taken;
 }
 
-#ifdef HEAD_SELECT
-bool head_select(const array& src, array& out, int kth, size_t row_length) {
-  const std::string name = "ArgPartition";
-  const bool argsort = true;
-  const size_t rows = src.size() / row_length;
-  omarchy::Encoder encoder;
-  bool taken = false;
-  [&] {
-#include "head_route.inc"
-    taken = true;
-  }();
-  return !taken;
-}
-#endif
-
 } // namespace mlx::core
 
 using namespace mlx::core;
@@ -173,7 +158,7 @@ array input(Dtype type, const std::string& kind, size_t n, size_t rows, size_t f
     if (kind == "special") {
       return type == float16 ? special_f16[noise % 10] : special[noise % 10];
     }
-    if (kind == "nans") { // about one number in 97, so a head of a few hundred ends in NaNs
+    if (kind == "nans") { // about one number in 97, so a row is almost all NaNs
       return noise % 97 == 0 ? special[noise % 5 == 0 ? 7 : 6] : special[4 + noise % 2];
     }
     if (kind == "scores") { // Qwen4 blocks: negated scores, many of them zero, then +inf past the query
@@ -215,41 +200,8 @@ void sort_case(std::istream& in) {
   std::cout << omarchy::dispatches << " " << omarchy::shared_bytes << " " << wrong << " " << bad_writes(out);
 }
 
-// row length, rows, k, kind of input, first element
-// -> dispatches, shared bytes, wrong picks, rows that are no permutation, bad writes
-void head_case(std::istream& in) {
-#ifdef HEAD_SELECT
-  std::string kind;
-  size_t n, rows, k, first;
-  in >> n >> rows >> k >> kind >> first;
-  const array src = input(float32, kind, n, rows, first);
-  array out({static_cast<int>(rows), static_cast<int>(n)}, uint32, nullptr, {});
-  if (!head_select(src, out, static_cast<int>(k) - 1, n)) {
-    std::cout << "sort";
-    return;
-  }
-  size_t wrong = 0, broken = 0;
-  for (size_t row = 0; row < rows; ++row) {
-    const std::vector<uint32_t> want = stable_order(src, row * n, n);
-    for (size_t i = 0; i < k; ++i) {
-      wrong += raw(out, row * n + i) != want[i];
-    }
-    std::vector<bool> seen(n);
-    for (size_t i = 0; i < n; ++i) {
-      const uint32_t index = raw(out, row * n + i);
-      if (index < n) {
-        seen[index] = true;
-      }
-    }
-    broken += std::count(seen.begin(), seen.end(), true) != static_cast<ptrdiff_t>(n);
-  }
-  std::cout << omarchy::dispatches << " " << omarchy::shared_bytes << " " << wrong << " " << broken << " "
-            << bad_writes(out);
-#endif
-}
-
 int main() {
-  std::map<std::string, void (*)(std::istream&)> kinds{{"sort", sort_case}, {"head", head_case}};
+  std::map<std::string, void (*)(std::istream&)> kinds{{"sort", sort_case}};
   for (std::string line; std::getline(std::cin, line);) {
     std::istringstream in(line);
     std::string kind;
