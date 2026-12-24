@@ -34,7 +34,7 @@ struct VulkanBuffer {
   VkDeviceMemory memory{VK_NULL_HANDLE};
   void* data{nullptr};
   size_t size{0};
-  // Bytes a storage-buffer binding covers (storage_bind_size). Belongs to
+  // Bytes a storage-buffer binding covers (storage_bind_size). Depends on
   // the current owner's request: malloc sets it on reuse as well.
   size_t bind_size{0};
   bool inference_weight{false};
@@ -379,16 +379,17 @@ bool device_local_activations_enabled();
 size_t round_size(size_t size);
 
 // Bytes to bind of a block of |allocated| bytes handed out for a request of
-// |requested| bytes: the whole block, or the request in whole 32-bit words
-// when only the rounding is past |limit| (maxStorageBufferRange). Never less
-// than the request: concatenate writes past the view it binds (#711), but
-// not past the array it was given.
+// |requested| bytes: the whole block, or as much of it as |limit|
+// (maxStorageBufferRange) allows in 32-bit words when the request fits there.
+// Not only the request: concatenate writes past the view it binds (#711), and
+// a vec4 load can end past the array. A request over the limit keeps the
+// whole block, so its dispatch is refused by name.
 constexpr size_t storage_bind_size(
     size_t requested,
     size_t allocated,
     uint64_t limit) {
-  const size_t words = (requested + 3) & ~size_t{3};
-  return allocated > limit && words <= limit ? words : allocated;
+  const size_t most = limit & ~uint64_t{3};
+  return allocated > limit && requested <= most ? most : allocated;
 }
 
 } // namespace mlx::core::omarchy

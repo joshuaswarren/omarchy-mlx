@@ -388,4 +388,4 @@ receipt standard.
 - [2026-12-23-nvfp4-lanes-precise-scale](2026-12-23-nvfp4-lanes-precise-scale.md) — nvfp4 lanes gather: `precise` output scale, fixes the unstable CI case experts-conv-res-fold (about 5% of random inputs on lavapipe)
 - [2026-12-23-g13c-causal-attention-screen](2026-12-23-g13c-causal-attention-screen/) — M1 Max (G13C): the default causal prefill attention kernel (`Q_CHUNK=8`) beats the 16-panel and the Steel kernel by about 20%
 - [2026-12-23-g13g-sdpa-prefill-plain-kv](2026-12-23-g13g-sdpa-prefill-plain-kv/) — 13-inch M1 (G13G): causal prefill attention with plain K and V reads, kernel +36% to +45%, whole prompts up to +13%, bit-identical
-- [2026-12-24-binding-requested-size](2026-12-24-binding-requested-size/) — Bind the requested bytes when only the allocator rounding is past maxStorageBufferRange; `gpu_check.py` not yet run on a GPU
+- [2026-12-24-binding-requested-size](2026-12-24-binding-requested-size/) — Bind arrays that fit maxStorageBufferRange when their allocation does not; `gpu_check.py` not yet run on a GPU
