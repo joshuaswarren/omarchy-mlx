@@ -66,3 +66,8 @@ Acceptance was written down before any GPU run.
 - K-slabs become the RADV GFX1201 default if the median is at least 3% faster at two of the three shapes above 600 MiB, no
   shape is more than 1% slower, and the controls at or below 600 MiB stay within 1%.
 - The sandwich kernel becomes the default if its median is not slower at any of 1, 8, 64, 512 and 2048 rows at width 6656.
+
+Both scripts count the compute dispatches of each arm (`scripts/ab_dispatch_census.py`) and stop if an arm did not run
+what it claims: one dispatch per call for the single pass, one per slab for K-slabs, one per boundary for the sandwich
+kernel and more for the separate ops. Without the count, an arm that fell back gave 0 differing bits and a delta that
+was only noise. Run the K-slab script with `MLX_OMARCHY_EXL3_MR_KSPLIT` unset.
