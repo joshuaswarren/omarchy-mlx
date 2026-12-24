@@ -2607,7 +2607,8 @@ TEST_CASE("arrays that fit maxStorageBufferRange bind when their allocation does
   Stream s = gpu_stream();
   const size_t limit =
       omarchy::device().capabilities().max_storage_buffer_range;
-  const int n = static_cast<int>(limit / sizeof(int32_t));
+  // The largest array that is bound: whole 16-byte units (storage_bind_size).
+  const int n = static_cast<int>(limit / 16 * 4);
   REQUIRE(n * sizeof(int32_t) <= limit);
   REQUIRE(omarchy::round_size(n * sizeof(int32_t)) > limit);
   // The first item that is not first + its index, or -1.

@@ -20,15 +20,17 @@ bytes do, it binds as much of the block as the limit allows.
 - **#711 stays fixed.** Concatenate writes past the view it binds, but not past the output it was given. The bound
   range is never shorter than that output.
 - **Loads at the end of an array.** A 16-byte load can end past an array whose size is not a multiple of 16. Binding
-  only the requested bytes would put part of it out of range (pointed out by lane w17), so the slack stays bound.
+  only the requested bytes would put part of it out of range (pointed out by lane w17), so the slack stays bound. An
+  array that ends in the last 15 bytes below the limit has no room for that slack. It is refused by name, as before.
 - **Recycled blocks.** `malloc` decides again on every reuse, after either kind of cache hit, so a block never carries
   the decision made for an earlier array.
 - **Arrays that reach past the bound range** take the whole block, so they are refused by name.
 
 ## Checked without a GPU
 
-- 7,600 pairs of request and block around the bin edges of five limits, with the real functions: nothing bound short,
-  nothing bound past its block, no change for a block that fits, nothing over the limit admitted.
+- `tests/test_storage_bind_size.py`: the real `binding()` on 24,300 pairs of request and block around the bin edges of
+  five limits. Nothing is bound short, a 16-byte load at the end of an array included. Nothing is bound past its block,
+  a block that fits is bound whole, and nothing over the limit is admitted. It sees each of five planted faults.
 - `gpu_check.py --dry-run 4194303` passes on the MLX CPU wheel, and three broken copies of it fail the right check.
 
 ## GPU check
