@@ -34,6 +34,9 @@ struct VulkanBuffer {
   VkDeviceMemory memory{VK_NULL_HANDLE};
   void* data{nullptr};
   size_t size{0};
+  // Bytes a storage-buffer binding covers (storage_bind_size). Belongs to
+  // the current owner's request: malloc sets it on reuse as well.
+  size_t bind_size{0};
   bool inference_weight{false};
   // True when backed by non-HOST_VISIBLE DEVICE_LOCAL VRAM under the
   // discrete-GPU activation path (MLX_OMARCHY_VRAM_ACTIVATIONS).
@@ -374,5 +377,18 @@ bool device_local_activations_enabled();
 // Round a request to the allocator page so cached buffers can be reused for
 // any smaller request.
 size_t round_size(size_t size);
+
+// Bytes to bind of a block of |allocated| bytes handed out for a request of
+// |requested| bytes: the whole block, or the request in whole 32-bit words
+// when only the rounding is past |limit| (maxStorageBufferRange). Never less
+// than the request: concatenate writes past the view it binds (#711), but
+// not past the array it was given.
+constexpr size_t storage_bind_size(
+    size_t requested,
+    size_t allocated,
+    uint64_t limit) {
+  const size_t words = (requested + 3) & ~size_t{3};
+  return allocated > limit && words <= limit ? words : allocated;
+}
 
 } // namespace mlx::core::omarchy
