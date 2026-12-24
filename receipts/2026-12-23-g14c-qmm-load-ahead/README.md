@@ -57,7 +57,8 @@ separate screen (log not included).
 
 - Apple M2 Max (G14C B1), kernel 7.3.0-2-20261110.1-lab-ARCH, Asahi Vulkan ICD, under the exclusive GPU lock. The host was
   not quiet (load 2 to 4), which is why the arms are interleaved.
-- `tile_bench.cpp` times submit to fence and compares every output word.
+- `tile_bench.cpp` times submit to fence and compares every output word. Since these logs were made, it also prints the
+  driver build and the `AGX_*` settings, and turns the driver's load hoist on for the M2 Max as MLX does.
 - The tests ran on a build of this branch before it was rebased. The rebase brought in two changes from `main`: a one-line
   stride fix in `primitives.cpp` and a new M1 Max default in `device.h`.
 
@@ -69,5 +70,9 @@ PY=<python with this branch's build> bash run.sh abba MODEL...
 ## Not checked
 
 - Whole-prompt speed.
+- Which driver build the kernel times above are from, and whether its load hoist was on. The logs do not say. MLX turns the
+  hoist on for the M2 Max; the benchmark did not. Mesa 53ad9af (the build in `packaging/qualified-mesa-commit`) also hoists
+  address math and orders loads by first use, which 1650fc1a33 does not. Both change how the shipped and the new tile
+  compile, so the gains need a run on the qualified build.
 - The fused SwiGLU prefill tiles, which keep `coopMatLoad`.
 - Any part other than the M2 Max. The M1 Max uses the same shipped tiles and may gain too.
