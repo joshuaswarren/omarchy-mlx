@@ -29172,7 +29172,9 @@ bool ScaledDotProductAttention::use_fallback(
     return true;
   }
   int64_t bh = q.shape(0) * heads;
-  if (bh > 65535 || bh * q.shape(2) > 65535) {
+  constexpr int max_key_rows = omarchy::kSdpaVjpReduceRowsPerGroup *
+      static_cast<int>(omarchy::kMaxComputeGroupCountX);
+  if (bh > 65535 || bh * q.shape(2) > 65535 || k.shape(2) > max_key_rows) {
     return true;
   }
   return false;
@@ -41333,7 +41335,8 @@ void ScaledDotProductAttentionVJP::eval_gpu(
         bindings,
         params,
         (checked_u32(dim, tag, out) + 31u) / 32u,
-        (checked_u32(kL, tag, out) + 3u) / 4u,
+        (checked_u32(kL, tag, out) + omarchy::kSdpaVjpReduceRowsPerGroup - 1) /
+            omarchy::kSdpaVjpReduceRowsPerGroup,
         checked_u32(static_cast<int64_t>(B) * Hk, tag, out));
   };
   dk.set_data(allocate_omarchy(dk.nbytes()));

@@ -2,6 +2,7 @@
 shaders into C++ for the replay shim, and the anchors it cuts out of the real backend. These
 units run without a C++ build: the compile itself is SdpaVjpReplayTest's job."""
 
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -100,6 +101,21 @@ class AnchorTests(unittest.TestCase):
             shader = (ROOT / f"overlay/mlx/backend/omarchy/shaders/{name}.comp").read_text()
             self.assertEqual(shader.count("void main()"), 1, name)
             self.assertEqual(shader.count("layout(push_constant)"), 1, name)
+
+
+class GridTests(unittest.TestCase):
+    def test_training_falls_back_when_the_final_key_grid_cannot_launch(self):
+        backend = ROOT / "overlay/mlx/backend/omarchy"
+        shader = (backend / "shaders/sdpa_vjp_reduce.comp").read_text()
+        rows, = re.findall(r"local_size_y = (\d+)", shader)
+        group = "kSdpaVjpReduceRowsPerGroup"
+        self.assertIn(f"{group} = {rows};", (backend / "sdpa_vjp_tiles.h").read_text())
+        primitives = (backend / "primitives.cpp").read_text()
+        reduction = replay.cut(primitives, "auto gqa_reduce = [&](const array& tile, array& out, int dim) {")
+        self.assertRegex(reduction, rf"\(checked_u32\(kL, tag, out\) \+ omarchy::{group} - 1\)\s*/\s*omarchy::{group}")
+        fallback = replay.cut(primitives, "bool ScaledDotProductAttention::use_fallback(")
+        self.assertRegex(fallback, rf"max_key_rows = omarchy::{group} \*\s*static_cast<int>\(omarchy::kMaxComputeGroupCountX\)")
+        self.assertRegex(fallback, r"k\.shape\(2\) > max_key_rows\) \{\s*return true;")
 
 
 class WriteSourcesTests(unittest.TestCase):
