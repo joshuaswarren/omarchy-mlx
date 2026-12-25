@@ -157,17 +157,52 @@ def build_kind(version):
     return "release" if commit_stamp(version) else "unknown"
 
 
+SALT_HIDDEN = "<redacted>"
+
+
 def host_key(salt, node=None):
     """Keyed placeholder for the host name.
 
-    Two legs compare equal only for the same salt and the same host, and
-    the record says nothing about the name. The A/B driver issues one salt
-    per run; a leg without a salt records None and no verdict rests on it.
+    Two legs compare equal only for the same salt and the same host. The
+    salt is what keeps the key from being checked against a list of likely
+    host names, so no record carries it: the logged commands show
+    --host-salt <redacted> (hide_salt). The A/B driver issues one salt per
+    run; a leg without a salt records None and no verdict rests on it.
     """
     if not salt:
         return None
     node = platform.node() if node is None else node
     return hashlib.sha256(f"{salt}\0{node}".encode()).hexdigest()[:16]
+
+
+def hide_salt(argv):
+    """argv as it may be logged: the value after --host-salt withheld.
+
+    Only the token that follows --host-salt, and a --host-salt=value form,
+    are replaced, so no other argument is touched.
+    """
+    logged, next_is_salt = [], False
+    for item in argv:
+        if next_is_salt:
+            # The value's position decides, whatever the value looks like.
+            logged.append(SALT_HIDDEN)
+            next_is_salt = False
+        elif item.startswith("--host-salt="):
+            logged.append("--host-salt=" + SALT_HIDDEN)
+        else:
+            logged.append(item)
+            next_is_salt = item == "--host-salt"
+    return logged
+
+
+def leg_failure_text(caught):
+    """A failed leg's error without its command line.
+
+    str() of a TimeoutExpired repeats the whole command, salt included.
+    """
+    if isinstance(caught, subprocess.TimeoutExpired):
+        return f"timed out after {caught.timeout} seconds"
+    return str(caught)
 
 
 def caps_sim_refusal(environ=None):
@@ -886,9 +921,9 @@ def run_leg(argv=None):
     if args.repeats < 1 or args.warmup < 0:
         leg_parser().error("--repeats must be at least 1 and --warmup at least 0")
     # The logged command is the whole invocation from the repository root,
-    # runnable as it stands. The script is named by its repository path, so
-    # the record carries no local checkout path.
-    command_args = ["leg"] + list(sys.argv[1:] if argv is None else argv)
+    # with the host salt withheld (hide_salt). The script is named by its
+    # repository path, so the record carries no local checkout path.
+    command_args = hide_salt(["leg"] + list(sys.argv[1:] if argv is None else argv))
     command = shlex.join([sys.executable, TOOL] + command_args)
 
     def refuse(code, status, message):
@@ -1460,7 +1495,9 @@ def run_ab(argv=None):
                     cmd.append("--quick")
                 if args.profile:
                     cmd.append("--profile")
-                commands.append({"seq": seq, "side": side, "command": shlex.join(cmd)})
+                # The real command carries the salt; the log never does.
+                commands.append({"seq": seq, "side": side,
+                                 "command": shlex.join(hide_salt(cmd))})
                 try:
                     proc = run_leg_process(cmd, timeout=args.leg_timeout)
                 except (OSError, subprocess.TimeoutExpired) as caught:
@@ -1468,7 +1505,7 @@ def run_ab(argv=None):
                     # timeout is a leg that did not finish, never a verdict.
                     return refuse("leg-failed",
                                   f"{side} leg seq={seq} did not run to the end: "
-                                  f"{type(caught).__name__}: {caught}",
+                                  f"{type(caught).__name__}: {leg_failure_text(caught)}",
                                   EXIT_WORKLOAD,
                                   [run_header(commands, "leg-failed")] + legs)
                 if proc.returncode != 0:

@@ -1322,7 +1322,10 @@ def test_ab_alternates_the_sides_and_logs_every_command(monkeypatch, tmp_path, c
     assert records[0]["kind"] == "vulkan-speedup-run"
     assert records[0]["outcome"] == "complete"
     assert records[0]["stamps"] == {"before": BEFORE, "after": AFTER}
-    assert [c["command"] for c in records[0]["commands"]] == [shlex.join(c) for c in calls]
+    # Every command is logged as it ran, except that the salt is withheld.
+    assert [c["command"] for c in records[0]["commands"]] == [
+        shlex.join(c[:c.index("--host-salt")] + ["--host-salt", "<redacted>"]
+                   + c[c.index("--host-salt") + 2:]) for c in calls]
     assert [r["kind"] for r in records[1:-1]] == ["vulkan-speedup-leg"] * 10
     assert records[-1]["kind"] == "vulkan-speedup-verdict"
     assert records[-1]["overall"] == "speedup"
@@ -1438,10 +1441,13 @@ def test_ab_leg_past_its_timeout_refuses_and_replaces_a_stale_out(monkeypatch, t
     assert bench.run_ab(argv) == 1
     captured = capsys.readouterr()
     assert "leg-failed" in captured.err and "TimeoutExpired" in captured.err
+    # str() of a TimeoutExpired repeats the whole command, salt included.
+    assert "timed out after" in captured.err and "--host-salt" not in captured.err
     records = _out_records(argv)
     assert [r["kind"] for r in records] == ["vulkan-speedup-run", "vulkan-speedup-refusal"]
     assert records[0]["outcome"] == "leg-failed"
     assert records[-1]["status"] == "leg-failed"
+    assert "--host-salt '<redacted>'" in records[0]["commands"][0]["command"]
 
 
 def test_ab_with_a_missing_interpreter_refuses_and_replaces_a_stale_out(tmp_path, capsys):
@@ -1456,6 +1462,44 @@ def test_ab_with_a_missing_interpreter_refuses_and_replaces_a_stale_out(tmp_path
     assert [r["kind"] for r in records] == ["vulkan-speedup-run", "vulkan-speedup-refusal"]
     assert records[-1]["status"] == "leg-failed"
     assert "measured" not in out.read_text().split("vulkan-speedup-refusal")[0]
+
+
+def test_hide_salt_withholds_only_the_salt():
+    bench = _load()
+    salt = "ab" * 16
+    assert bench.hide_salt(["leg", "--host-salt", salt, "--seq", salt]) == [
+        "leg", "--host-salt", "<redacted>", "--seq", salt]
+    assert bench.hide_salt(["leg", f"--host-salt={salt}"]) == [
+        "leg", "--host-salt=<redacted>"]
+    assert bench.hide_salt(["leg", "--seq", "3"]) == ["leg", "--seq", "3"]
+    # The salt never follows a bare --host-salt twice.
+    assert bench.hide_salt(["--host-salt", "--host-salt", salt]) == [
+        "--host-salt", "<redacted>", salt]
+
+
+def test_no_leg_record_carries_the_host_salt(monkeypatch, capsys, tmp_path):
+    # host_key is sha256(salt + "\0" + node). Salt and key in one file would
+    # let a reader confirm a guessed host name, so the salt stays out.
+    salt = "5a" * 16
+    rc, records, _, written, _ = _run_leg(
+        monkeypatch, capsys, tmp_path, LEG + ["--host-salt", salt])
+    assert rc == 0 and len(written) > 1
+    logged = " ".join(r["command"] for r in records if "command" in r)
+    assert "--host-salt '<redacted>'" in logged
+    assert salt not in json.dumps(records) and salt not in json.dumps(written)
+    # Withholding the salt does not change the key.
+    assert {r["host_key"] for r in written[1:]} == {_load().host_key(salt)}
+    # The --host-salt=value form, and a refusal record, withhold it too.
+    rc, records, _, written, _ = _run_leg(
+        monkeypatch, capsys, tmp_path, LEG + ["--host-salt=" + salt])
+    assert rc == 0 and "--host-salt=<redacted>" in records[1]["command"]
+    assert salt not in json.dumps(records)
+    rc, records, _, written, _ = _run_leg(
+        monkeypatch, capsys, tmp_path, LEG + ["--host-salt", salt],
+        env={"MLX_OMARCHY_CAPS_SIM": "j314c"})
+    assert rc != 0 and written[0]["kind"] == "vulkan-speedup-refusal"
+    assert "--host-salt '<redacted>'" in written[0]["command"]
+    assert salt not in json.dumps(written) and salt not in json.dumps(records)
 
 
 # An interpreter that answers `bench_vulkan_speedup.py leg ...` the way a
@@ -1478,7 +1522,7 @@ record = {
     "seq": seq, "pair": pair, "status": "measured", "error": None,
     "stamp": stamp, "expect_stamp": stamp, "mlx_version": "0.0+" + stamp,
     "build": "release", "provenance": {"verified": "match"},
-    "command": " ".join(sys.argv),
+    "command": " ".join("<redacted>" if a == salt else a for a in sys.argv),
     "tool": {"script": "scripts/bench_vulkan_speedup.py",
              "sha256": hashlib.sha256(open(script, "rb").read()).hexdigest()},
     "env_pins": {"MLX_OMARCHY_CAPS_SIM": ""},
@@ -1499,13 +1543,17 @@ print(json.dumps(record))
 '''
 
 
-def test_ab_runs_real_leg_processes_end_to_end(tmp_path, capsys):
+def test_ab_runs_real_leg_processes_end_to_end(monkeypatch, tmp_path, capsys):
+    # A known salt, so the test can look for it in everything written.
+    SALT = "0f" * 16
+    bench = _load()
+    monkeypatch.setattr(bench.secrets, "token_hex", lambda n: SALT)
     stub = tmp_path / "python-stub"
     stub.write_text(STUB_INTERPRETER, encoding="utf-8")
     stub.chmod(0o755)
     argv = _ab_argv(tmp_path, before_python=str(stub), after_python=str(stub),
                     repeats=3, warmup=1, quick=True)
-    assert _load().main(["ab"] + argv) == 0
+    assert bench.main(["ab"] + argv) == 0
     records = _out_records(argv)
     run = records[0]
     assert run["kind"] == "vulkan-speedup-run" and len(run["commands"]) == 10
@@ -1517,7 +1565,11 @@ def test_ab_runs_real_leg_processes_end_to_end(tmp_path, capsys):
             ["before", "after", "after", "before"] * 2 + ["before", "after"])]
     assert all("--lock-held" in leg["command"] for leg in legs)
     assert records[-1]["overall"] == "speedup"
-    assert "overall: speedup" in capsys.readouterr().out
+    # The run's salt is in none of the files the driver wrote or printed.
+    out_text = pathlib.Path(argv[argv.index("--out") + 1]).read_text(encoding="utf-8")
+    printed = capsys.readouterr()
+    assert SALT not in out_text + printed.out + printed.err
+    assert "--host-salt '<redacted>'" in run["commands"][0]["command"]
 
 
 # ---------------------------------------------------------------------------
