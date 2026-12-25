@@ -348,5 +348,66 @@ class DecodeProfileDegenerateInputs(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout)["tokens"], 1)
 
 
+class DecodeProfileNonFiniteInputs(unittest.TestCase):
+    """A corrupt period_ns / --model-bytes must refuse, not emit nan or inf
+    into the receipt as if measured."""
+
+    @staticmethod
+    def _run(profile_meta, extra_args=()):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            header = root / "compute.h"
+            header.write_text(
+                "enum class ComputeKernel : uint16_t {\n"
+                "  MatmulVecBF16,\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            windows = root / "windows.jsonl"
+            windows.write_text(
+                '{"prompt":true,"start_monotonic":0}\n'
+                + "".join(f'{{"t1":{i * 10000000}}}\n' for i in range(1, 10)),
+                encoding="utf-8",
+            )
+            profile = root / "profile.jsonl"
+            profile.write_text(
+                f'{{"k":"meta","device":"Apple M4","period_ns":{profile_meta},"valid_bits":36}}\n'
+                '{"k":"s","s":1,"t":45000000}\n'
+                '{"k":"d","s":1,"e":0,"n":1,"op":0,"t0":100,"t1":20100,'
+                '"b":[[7,0,8388608]]}\n',
+                encoding="utf-8",
+            )
+            return subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools/analyze_decode_profile.py"),
+                 "--profile", str(profile), "--windows", str(windows),
+                 "--compute-h", str(header), *extra_args],
+                check=False, capture_output=True, text=True,
+            )
+
+    def test_nan_and_inf_period_refuse(self):
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            result = self._run(literal)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("period_ns must be a finite number > 0", result.stderr)
+
+    def test_zero_and_negative_period_refuse(self):
+        for literal in ("0", "-1.0"):
+            result = self._run(literal)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("period_ns must be a finite number > 0", result.stderr)
+
+    def test_model_bytes_non_finite_and_negative_refuse(self):
+        for literal in ("inf", "nan", "1" + "0" * 400, "-5"):
+            result = self._run(1.0, ("--model-bytes", literal))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--model-bytes must be a finite number >= 0", result.stderr)
+
+    def test_valid_inputs_still_pass(self):
+        result = self._run(1.0, ("--model-bytes", "8388608"))
+        self.assertEqual(result.returncode, 0)
+        output = json.loads(result.stdout)
+        self.assertEqual(output["weight_bandwidth"]["model_bytes"], 8388608)
+
+
 if __name__ == "__main__":
     unittest.main()
