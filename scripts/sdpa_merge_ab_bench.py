@@ -220,6 +220,9 @@ def main():
     ap.add_argument("--prompt-file", default="")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    if args.pairs < 1:
+        ap.error("--pairs must be at least 1: the medians and the "
+                 "logits comparison need a leg's output")
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
