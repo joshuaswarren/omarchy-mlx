@@ -237,3 +237,72 @@ def test_scan_degenerate_reports_a_clean_receipt(tmp_path):
     out = subprocess.run([sys.executable, str(script), write(tmp_path, d)],
                          capture_output=True, text=True, check=True).stdout.strip()
     assert out == "m9: degenerate 0/4"
+
+
+# chat_model_bench.perf_phase: after #2824 refused degenerate perf args and
+# stopped pricing zero-window decodes, one crash survived -- a prefill median
+# of 0 (every rep's first token inside one monotonic clock tick) still fed
+# tokens/median and ZeroDivisionErrored while writing the receipt. These hold
+# the writer to the "not measured" contract on a flat clock.
+
+spec = importlib.util.spec_from_file_location(
+    "chat_model_bench", REPO / "scripts" / "bench" / "chat_model_bench.py")
+cmb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cmb)
+
+
+class _FakeMx:
+    def get_peak_memory(self):
+        return 8e9
+
+    def get_cache_memory(self):
+        return 1e9
+
+    def get_active_memory(self):
+        return 7e9
+
+
+class _FakeTok:
+    def encode(self, text, add_special_tokens=True):
+        return [1] * 20
+
+
+class _FakeBench:
+    """run() yields `n` one-token steps 5ms apart (flat=True: all at t=0)."""
+
+    def __init__(self, flat=False):
+        self.mx, self.tok = _FakeMx(), _FakeTok()
+        self.min_mem_avail = 10**9
+        self._flat = flat
+
+    def encode_chat(self, system, user):
+        return [1, 2, 3]
+
+    def run(self, tokens, max_tokens, stop_on_eos=True):
+        n = max(0, max_tokens)
+        times = [0.0] * n if self._flat else [0.005 * (i + 1) for i in range(n)]
+        return list(range(n)), times, False
+
+
+class _Args:
+    perf_n = 5
+    prefill2048_n = 5
+    n_decode = 8
+
+
+def test_a_frozen_clock_reports_not_measured_instead_of_dividing_by_zero():
+    # Every sample at t=0: prefill median 0, decode windows 0. Was:
+    # 512 / statistics.median([0.0]*5) -> ZeroDivisionError after the run.
+    perf = cmb.perf_phase(_FakeBench(flat=True), _Args())
+    assert perf["prefill_512_s"]["median"] == 0.0          # duration cells still report
+    assert perf["prefill_512_tok_s"] == "not measured"
+    assert perf["prefill_2048_tok_s"] == "not measured"    # prefill2048_n > 0, but unpriceable
+    assert perf["decode_after_512_tok_s"] is None
+
+
+def test_prefill2048_n_zero_still_reports_skipped():
+    args = _Args()
+    args.prefill2048_n = 0
+    perf = cmb.perf_phase(_FakeBench(), args)
+    assert perf["prefill_2048_tok_s"] == "skipped (--prefill2048-n 0)"
+    assert perf["prefill_512_tok_s"] == 102400.0           # healthy path passes through
