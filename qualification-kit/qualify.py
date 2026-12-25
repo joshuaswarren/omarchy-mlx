@@ -92,6 +92,18 @@ def counts(xml):
         return None
 
 
+def _finite_nonneg(value):
+    """A receipt number usable as a timing: None for bools, non-numbers,
+    non-finite floats, and whole numbers past the float range."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        fval = float(value)
+    except OverflowError:
+        return None
+    return fval if math.isfinite(fval) and fval >= 0 else None
+
+
 def ane_result(rc, result, mac):
     summary = {'status': 'unavailable' if rc in (2, 127) else 'fail', 'exit': rc}
     # The wheel's omarchy-ane-smoke is the kit-side wrapper: its `ane`
@@ -125,7 +137,7 @@ def ane_result(rc, result, mac):
                 summary.update(status='pass', passed=20, failed=0, golden_sha256=golden)
     for key in ('min_ms', 'median_ms'):
         value = result.get(key)
-        if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
+        if _finite_nonneg(value) is not None:
             summary[key] = value
     return summary
 
@@ -141,8 +153,8 @@ def benchmark_result(result):
             or type(result.get('prompt_tokens')) is not int or result['prompt_tokens'] <= 0):
         return None
     metrics = ('decode_tps', 'prefill_tps', 'prefill_s')
-    if any(type(result.get(k)) not in (int, float) or not math.isfinite(result[k])
-           or result[k] <= 0 for k in metrics):
+    if any(_finite_nonneg(result.get(k)) is None or result[k] <= 0
+           for k in metrics):
         return None
     row = {k: result[k] for k in (*metrics, 'generated', 'prompt_tokens', 'ids_sha256_16', 'device')}
     if 'generated_ids' in result:
