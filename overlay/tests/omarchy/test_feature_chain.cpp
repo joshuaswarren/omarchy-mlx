@@ -66,6 +66,9 @@ bool seen_bf16 = false;
 VkPhysicalDeviceShaderBfloat16FeaturesKHR cap_bf16{
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR};
 #endif
+bool seen_vp = false;
+VkPhysicalDeviceVariablePointersFeatures cap_vp{
+    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES};
 
 // Count nonzero VkBool32 fields in [first_off, last_off] of struct s.
 // Feature structs lead with {sType; pNext} then run contiguous VkBool32
@@ -169,6 +172,12 @@ VkResult VKAPI_CALL capture_create_device(
         seen_bf16 = true;
         break;
 #endif
+      case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES:
+        cap_vp =
+            *reinterpret_cast<const VkPhysicalDeviceVariablePointersFeatures*>(s);
+        cap_vp.pNext = nullptr;
+        seen_vp = true;
+        break;
       default:
         unexpected_stypes.push_back(s->sType);
         break;
@@ -228,6 +237,7 @@ TEST_CASE("VkDeviceCreateInfo requests only the audited feature set") {
   CHECK_MESSAGE(seen_f12, "Vulkan 1.2 feature struct is chained");
   CHECK_MESSAGE(seen_f13, "Vulkan 1.3 feature struct is chained");
   CHECK_MESSAGE(seen_f16, "16-bit-storage feature struct is chained");
+  CHECK_MESSAGE(seen_vp, "variable-pointers feature struct is chained");
 
   // The lily-measured costly features must never be requested.
   CHECK(!cap_f2.features.robustBufferAccess);
@@ -261,7 +271,12 @@ TEST_CASE("VkDeviceCreateInfo requests only the audited feature set") {
           cap_f12, samplerMirrorClampToEdge, subgroupBroadcastDynamicId) ==
       (cap_f12.timelineSemaphore ? 1 : 0) + (cap_f12.shaderFloat16 ? 1 : 0) +
           (cap_f12.shaderInt8 ? 1 : 0) + (cap_f12.vulkanMemoryModel ? 1 : 0) +
-          (cap_f12.shaderSubgroupExtendedTypes ? 1 : 0));
+          (cap_f12.shaderSubgroupExtendedTypes ? 1 : 0) +
+          (cap_f12.storageBuffer8BitAccess ? 1 : 0));
+  CHECK(
+      TRUE_FIELDS(cap_vp, variablePointers, variablePointersStorageBuffer) ==
+      (cap_vp.variablePointers ? 1 : 0) +
+          (cap_vp.variablePointersStorageBuffer ? 1 : 0));
   CHECK(
       TRUE_FIELDS(cap_f13, robustImageAccess, maintenance4) ==
       (cap_f13.subgroupSizeControl ? 1 : 0));
