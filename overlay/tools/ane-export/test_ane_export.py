@@ -89,7 +89,7 @@ def test_a_huge_const_value_is_refused_not_a_traceback(tmp_path, tools_dir):
         assert result.returncode == 1, result.stderr
         assert "ane_export: error:" in result.stderr and "const_value" in result.stderr
         assert "Traceback" not in result.stderr
-        assert not any(out_dir.iterdir())
+        assert not out_dir.exists() or not any(out_dir.iterdir())
 
 
 def test_converter_is_called_with_the_weight_blob(tmp_path, tools_dir):
