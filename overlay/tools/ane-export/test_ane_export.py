@@ -76,6 +76,22 @@ def run_export(tmp_path, tools, descriptor=None):
     ), out_dir
 
 
+def test_a_huge_const_value_is_refused_not_a_traceback(tmp_path, tools_dir):
+    # a JSON descriptor can carry a whole number past the float range; float()
+    # raises OverflowError on it, which must be a named refusal, and a NaN or
+    # infinite constant must not reach the exported weights
+    for i, bad in enumerate((10 ** 400, float("nan"), float("inf"))):
+        run_dir = tmp_path / f"run{i}"
+        run_dir.mkdir()
+        result, out_dir = run_export(
+            run_dir, tools_dir,
+            descriptor={"op": "add", "input_shape": [1, 512], "const_value": bad})
+        assert result.returncode == 1, result.stderr
+        assert "ane_export: error:" in result.stderr and "const_value" in result.stderr
+        assert "Traceback" not in result.stderr
+        assert not any(out_dir.iterdir())
+
+
 def test_converter_is_called_with_the_weight_blob(tmp_path, tools_dir):
     # Without --weights the converter reads 64 words of blob header as
     # coefficients and drops the real tail; the export still succeeds.
