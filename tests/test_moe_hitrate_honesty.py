@@ -53,15 +53,17 @@ class TestSinglePromptWarmLoop(unittest.TestCase):
         got = rate(turns)
         self.assertIsNone(got.rate)
         self.assertIn("'a' appears 100 times", got.reason)
-        self.assertIn("max 2", got.reason)
+        self.assertIn("max 1", got.reason)
 
-    def test_repeat_boundary_is_honest(self):
-        # Each prompt at most MAX_PROMPT_REPEATS: the run survives.
+    def test_a_replay_is_a_warm_loop_not_a_boundary(self):
+        # One replay of 'a' amid distinct b and c used to aggregate as
+        # multi-turn traffic; a replay only measures the warm loop.
         turns = [T("a", 128, 256), T("a", 128, 256),
                  T("b", 32, 64), T("c", 32, 64)]
         got = rate(turns)
-        self.assertIsNone(got.reason)
-        self.assertAlmostEqual(320 / 640, got.rate)
+        self.assertIsNone(got.rate)
+        self.assertIn("'a' appears 2 times", got.reason)
+        self.assertIn("max 1", got.reason)
 
 
 class TestHonestAggregation(unittest.TestCase):

@@ -51,11 +51,11 @@ MIN_DISTINCT_TURNS = 3
 # A turn routing fewer slots than this cannot carry an aggregate.
 MIN_EXPERT_SLOTS = 64
 
-# A prompt replayed more than this many times turns the run into a warm
-# loop around that prompt no matter how many other prompts appear: the
-# deterministic router keeps re-hitting exactly the experts those
-# replays pinned, and the slot-weighted aggregate is mostly warm replays.
-MAX_PROMPT_REPEATS = 2
+# A prompt's second run is already a warm replay: the deterministic
+# router re-hits exactly the experts the first run pinned, so a replay
+# measures the warm loop, not the cache. Any repeat refuses the
+# aggregate no matter how many other prompts appear.
+MAX_PROMPT_REPEATS = 1
 
 SINGLE_PROMPT_WARM_LOOP = "single-prompt greedy warm loop: the router is deterministic, so replaying one prompt measures the warm loop, not the cache"
 TOO_FEW_DISTINCT_TURNS = f"fewer than {MIN_DISTINCT_TURNS} distinct prompts: there is no multi-turn traffic to aggregate"
@@ -70,8 +70,8 @@ def _prompt_dominated_reason(turns):
     for prompt, count in counts.items():
         if count > MAX_PROMPT_REPEATS:
             return (f"prompt {prompt!r} appears {count} times (max "
-                    f"{MAX_PROMPT_REPEATS}): the aggregate is mostly warm "
-                    "replays of a deterministic route")
+                    f"{MAX_PROMPT_REPEATS}): a replay measures the warm "
+                    "loop, not the cache")
     return None
 
 
