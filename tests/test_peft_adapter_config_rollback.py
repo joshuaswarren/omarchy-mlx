@@ -103,6 +103,7 @@ PEFT_CONFIGS_REFUSED = {
     "alpha_true": (lambda c: c.update(lora_alpha=True), "invalid lora_alpha True"),
     "alpha_text": (lambda c: c.update(lora_alpha="8"), "invalid lora_alpha '8'"),
     "alpha_missing": (lambda c: c.pop("lora_alpha") and None, "invalid lora_alpha None"),
+    "use_dora_nonboolean": (lambda c: c.update(use_dora="false"), "use_dora must be a boolean"),
     "use_dora_without_magnitudes": (lambda c: c.update(use_dora=True), "expected .*'m'"),
     "init_loftq": (lambda c: c.update(init_lora_weights="loftq"), "init_lora_weights=loftq"),
     "init_pissa_upper": (lambda c: c.update(init_lora_weights="PiSSA"), "init_lora_weights=PiSSA"),

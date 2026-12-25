@@ -817,7 +817,7 @@ def test_empty_adapter_does_not_replace_active_adapter(tmp_path, monkeypatch):
     x = _FakeTensor([[1.0, 1.0]])
     out = model(x)
 
-    with pytest.raises(ValueError, match="matched no target layers"):
+    with pytest.raises(ValueError, match="empty"):
         provider.load("default_model", str(empty), "default_model")
 
     assert provider.model_key == key
@@ -1502,6 +1502,42 @@ def test_mlx_adapter_with_half_a_pair_is_refused(tmp_path, monkeypatch, missing,
     with pytest.raises(ValueError, match="expected lora_a and lora_b"):
         provider.load("default_model", str(adapter), "default_model")
     assert model(x) == base
+
+
+def test_mlx_adapter_with_an_empty_weights_file_is_refused(tmp_path, monkeypatch):
+    # An empty adapters.safetensors must not bind as a base-equivalent adapter;
+    # the PEFT arm already refuses "no LoRA tensors", so both formats refuse.
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    good = _write_adapter(tmp_path / "good", weights=_adapter_a_weights(), keys=["self_attn.q_proj"])
+    empty = _write_adapter(tmp_path / "empty", weights={}, keys=["self_attn.q_proj"])
+    provider = server_mod.ModelProvider(_cli_args())
+    x = _FakeTensor([[1.0, -2.0]])
+    model, _ = provider.load("default_model", str(good), "default_model")
+    out, key = model(x), provider.model_key
+    with pytest.raises(ValueError, match="empty"):
+        provider.load("default_model", str(empty), "default_model")
+    assert (model(x), provider.model_key) == (out, key)
+
+
+@pytest.mark.parametrize("opt", ["rank_pattern", "alpha_pattern"])
+def test_peft_adapter_with_a_non_object_pattern_option_is_refused(tmp_path, monkeypatch, opt):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter = _write_peft_adapter(tmp_path / "peft", **{opt: ["q_proj"]})
+    provider = server_mod.ModelProvider(_cli_args())
+    x = _FakeTensor([[1.0, -2.0]])
+    model, _ = provider.load("default_model", None, "default_model")
+    base = model(x)
+    with pytest.raises(ValueError, match=f"non-object {opt}"):
+        provider.load("default_model", str(adapter), "default_model")
+    assert model(x) == base
+
+
+def test_peft_adapter_with_an_invalid_pattern_regex_is_refused(tmp_path, monkeypatch):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter = _write_peft_adapter(tmp_path / "peft", alpha_pattern={"q_proj(": 2})
+    provider = server_mod.ModelProvider(_cli_args())
+    with pytest.raises(ValueError, match="not a valid regex"):
+        provider.load("default_model", str(adapter), "default_model")
 
 
 def test_lora_path_saved_again_as_full_finetune_reloads_once(tmp_path, monkeypatch):
