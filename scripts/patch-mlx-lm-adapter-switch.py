@@ -56,7 +56,8 @@ PREVIOUS_BLOCKS_SHA256 = (
     "9df653d6d9728549ea94a4f93a7b89f541d3d412694811878eb757bd277c356b",
     # request-path batch keys, but the config wait has no per-request deadline
     "32592fb23774739715b4aa9792b50696af546d8f3b876ef6b9f1ed6633ad251e",
-    # bounded config wait, before full reloads checked their version
+    # bounded config wait, before full reloads checked their version;
+    # before rejecting empty weights and nonboolean PEFT mode flags.
     "8b5ccb9b5b476c1e743d3c3d45db3e6bdd3aed93f7dbda90a386efb81e5ba59a",
 )
 
@@ -281,6 +282,9 @@ def _peft_lora_modules(
         raise ValueError(
             f"PEFT adapter at {adapter_dir} has peft_type {peft_type!r}; only LORA is supported"
         )
+    for option in ("use_dora", "use_rslora"):
+        if not isinstance(config.get(option, False), bool):
+            raise ValueError(f"PEFT adapter at {adapter_dir}: {option} must be a boolean")
     unsupported = [name for name in _PEFT_UNSUPPORTED_OPTIONS if config.get(name)]
     if (config.get("bias") or "none") != "none":
         unsupported.append(f"bias={config['bias']}")
@@ -611,7 +615,7 @@ class _OmarchyAdapterRegistry:
 
                 adapter_modules[full_path] = lora_mod
 
-            if weights and matched_keys == 0:
+            if matched_keys == 0:
                 raise ValueError(
                     f"Adapter weights at {weights_file} matched no target layers on the loaded model"
                 )
