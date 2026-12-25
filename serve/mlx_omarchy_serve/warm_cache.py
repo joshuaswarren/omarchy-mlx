@@ -31,6 +31,7 @@ Policy (one place, referenced by the serve CLI):
 
 from __future__ import annotations
 
+import logging
 import shutil
 import stat as stat_module
 from dataclasses import dataclass
@@ -87,11 +88,17 @@ def pins_path(home: Path | None = None) -> Path:
 
 
 def read_pins(path: Path) -> set[str]:
-    """Repo ids to keep warm: one per line, ``#`` comments, blanks skipped."""
+    """Read pins, treating only a missing file as an empty policy."""
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return set()
+    except FileNotFoundError:
+        # ENOENT may mean a configured symlink has lost its target, not
+        # that the user opted out of pins.
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return set()
+        raise
     return {ln.strip() for ln in lines
             if ln.strip() and not ln.strip().startswith("#")}
 
@@ -132,10 +139,18 @@ def evict_lru(hub: Path, need_bytes: int, pins_path: Path,
 
     All-or-nothing: when the evictable set cannot cover ``need_bytes``,
     nothing is deleted and the empty list is returned. ``protected`` repo
-    ids (and any pin) are never candidates. Returns the repo ids actually
-    removed; a directory that vanished mid-plan is skipped, not fatal.
+    ids (and any pin) are never candidates. If the pin policy cannot be
+    read, skip eviction. Returns the repo ids actually removed; a directory
+    that vanished mid-plan is skipped, not fatal.
     """
-    pins = read_pins(pins_path) | set(protected)
+    try:
+        pins = read_pins(pins_path) | set(protected)
+    except (OSError, UnicodeError) as exc:
+        logging.getLogger(__name__).warning(
+            "Skipping warm-cache eviction: cannot read pins at %s: %s",
+            pins_path, exc,
+        )
+        return []
     chosen, _freed, covers = evict_plan(cache_entries(hub), need_bytes, pins)
     if not covers:
         return []
