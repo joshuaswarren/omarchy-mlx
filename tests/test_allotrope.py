@@ -89,6 +89,16 @@ class TestPolicy(unittest.TestCase):
         with self.assertRaises(ValueError):
             Format(3)
 
+    def test_cache_refuses_bad_tokens_per_block(self):
+        # update() divides buf.shape[2] by tokens_per_block; a non-positive or
+        # non-int value must refuse at construction, not mid-write.
+        for bad in (0, -4, 2.5, "16", None, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    AllotropeCache(NLAYERS, 1 << 20, tokens_per_block=bad)
+        self.assertEqual(AllotropeCache(NLAYERS, 1 << 20).tokens_per_block,
+                         TOKENS_PER_BLOCK)
+
 
 @unittest.skipUnless(_HAS_MLX, "mlx.core not installed")
 class TestCache(unittest.TestCase):
