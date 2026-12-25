@@ -59,12 +59,13 @@ def _drive(monkeypatch, times, lines):
 
 
 def test_decode_tok_s_subtracts_unrounded_wall(monkeypatch):
-    # ttft = 0.049 s, raw wall = 0.0544 s. The rounded wall (0.054) gives
-    # a 0.005 s window (800 tok/s); the true window is 0.0054 s.
+    # The clock starts at 0.0009: ttft = 0.049 s, raw wall = 0.0535 s,
+    # window = 0.0045 s. Subtracting the rounded wall (0.053) instead
+    # would give a 0.004 s window (1000 tok/s), not 888.89.
     res = _drive(monkeypatch, [0.0009, 0.0499, 0.0544],
                  _sse([_CHUNK], {"completion_tokens": 5, "prompt_tokens": 7}))
-    assert res["decode_tok_s"] == round(4 / 0.0054, 2)
-    assert res["wall_s"] == 0.054
+    assert res["decode_tok_s"] == round(4 / 0.0045, 2)
+    assert res["wall_s"] == 0.053
     assert res["ttft_s"] == 0.049
 
 

@@ -35,6 +35,8 @@ Metric definitions (all per leg, computed client-side):
                     request with the same prompt/max_tokens.
   decode_tok_s      (completion_tokens - 1) / (stream_wall - ttft).
                     Decode-slope approximation; ignores detok/HTTP tail.
+                    Missing for a single generated token or a window
+                    at/under zero — "not measured", never a rate.
   concurrency_tok_s aggregate completion_tokens / wall of N simultaneous
                     stream=true requests (--concurrency, default off).
 
