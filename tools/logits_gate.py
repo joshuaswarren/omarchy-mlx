@@ -86,6 +86,36 @@ def compare_receipts(records, other):
             "max_abs_logit_delta_prefix": max_delta}
 
 
+def _decode_steps(stream, n_steps, prompt_idx):
+    """`n_steps` tokens of the decode stream; an early end is a named
+    refusal, not a bare StopIteration — generate_step stops only at
+    max_tokens today, but a stream that ends early leaves a short
+    window, and the gate needs the full one."""
+    out = []
+    for _ in range(n_steps):
+        try:
+            tokv, _logprobs = next(stream)
+        except StopIteration:
+            raise SystemExit(
+                f"logits-gate: prompt {prompt_idx} decode stream ended "
+                f"after {len(out)} of {n_steps} steps — a gate needs "
+                "the full window") from None
+        out.append({"tok": int(tokv)})
+    return out
+
+
+def _check_top_matches(top, recorded, prompt_idx, step):
+    """The teacher-forced top-1 must reproduce the recorded token. A bare
+    assert here was stripped by `python -O`, letting a divergent second
+    pass record logits for a trajectory the model never decoded."""
+    if int(top) != recorded:
+        raise SystemExit(
+            f"logits-gate: prompt {prompt_idx} step {step}: teacher-forced "
+            f"top-1 {int(top)} != recorded token {recorded} — the second "
+            "pass cannot reproduce the decode, so no logit on it is "
+            "evidence")
+
+
 def check_coverage(other, n_prompts, n_steps):
     """Refuse a receipt whose prompt/step counts cannot match this run —
     checked before the model loads so a bad receipt does not cost a run."""
@@ -149,10 +179,7 @@ def main():
         ids = tok.encode(text)
         cache = make_prompt_cache(model)
         it = generate_step(mx.array(ids), model, prompt_cache=cache)
-        steps = []
-        for _ in range(a.steps):
-            tokv, logprobs = next(it)
-            steps.append({"tok": int(tokv)})
+        steps = _decode_steps(it, a.steps, pi)
         # Second pass teacher-forced on that trajectory to capture the top-1
         # logit per step without sampling feedback (identical context chain).
         cache = make_prompt_cache(model)
@@ -162,7 +189,7 @@ def main():
             top = mx.argmax(logits, -1)
             steps[si]["logit"] = float(
                 mx.take_along_axis(logits, top[None, None], -1).item())
-            assert int(top) == steps[si]["tok"], (pi, si, int(top), steps[si]["tok"])
+            _check_top_matches(top, steps[si]["tok"], pi, si)
             x = mx.array([steps[si]["tok"]])
         records.append({"prompt_idx": pi, "prompt_len": len(ids), "steps": steps})
 
