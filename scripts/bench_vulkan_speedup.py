@@ -175,11 +175,23 @@ def host_key(salt, node=None):
     return hashlib.sha256(f"{salt}\0{node}".encode()).hexdigest()[:16]
 
 
+def _is_salt_flag(item):
+    """--host-salt and every unambiguous prefix of it (--ho, --host-s, ...).
+
+    argparse accepts unambiguous prefixes by default, so a shortened salt
+    flag must redact like the exact one; the leg parser also refuses them
+    outright (allow_abbrev=False), and a refusal record logs its command.
+    """
+    name = item.split("=", 1)[0]
+    return name.startswith("--") and "host-salt".startswith(name[2:]) and len(name) > 2
+
+
 def hide_salt(argv):
     """argv as it may be logged: the value after --host-salt withheld.
 
-    Only the token that follows --host-salt, and a --host-salt=value form,
-    are replaced, so no other argument is touched.
+    The token that follows --host-salt, a --host-salt=value form, and the
+    same shapes over an unambiguous prefix of the flag are replaced; no
+    other argument is touched.
     """
     logged, next_is_salt = [], False
     for item in argv:
@@ -187,11 +199,11 @@ def hide_salt(argv):
             # The value's position decides, whatever the value looks like.
             logged.append(SALT_HIDDEN)
             next_is_salt = False
-        elif item.startswith("--host-salt="):
-            logged.append("--host-salt=" + SALT_HIDDEN)
+        elif "=" in item and _is_salt_flag(item):
+            logged.append(item.split("=", 1)[0] + "=" + SALT_HIDDEN)
         else:
             logged.append(item)
-            next_is_salt = item == "--host-salt"
+            next_is_salt = _is_salt_flag(item)
     return logged
 
 
@@ -890,7 +902,7 @@ def _add_common(parser):
 
 
 def leg_parser():
-    ap = argparse.ArgumentParser(prog="bench_vulkan_speedup leg")
+    ap = argparse.ArgumentParser(prog="bench_vulkan_speedup leg", allow_abbrev=False)
     ap.add_argument("--side", choices=("before", "after"), required=True)
     ap.add_argument("--expect-stamp", required=True,
                     help="short SHA of the commit this build was meant to be")

@@ -1500,6 +1500,19 @@ def test_no_leg_record_carries_the_host_salt(monkeypatch, capsys, tmp_path):
     assert rc != 0 and written[0]["kind"] == "vulkan-speedup-refusal"
     assert "--host-salt '<redacted>'" in written[0]["command"]
     assert salt not in json.dumps(written) and salt not in json.dumps(records)
+    # A shortened flag is no longer bound (allow_abbrev=False), and the
+    # refusal record hides the prefix shape too, not only the exact flag.
+    rc, records, _, written, _ = _run_leg(
+        monkeypatch, capsys, tmp_path, LEG + ["--host-s", salt])
+    assert rc != 0
+    joined = json.dumps(records) + json.dumps(written)
+    assert salt not in joined
+    redacted = [r["command"] for r in records if "command" in r] + \
+               [w["command"] for w in written if "command" in w]
+    assert any("--host-s" in c and "<redacted>" in c for c in redacted)
+    rc, records, _, written, _ = _run_leg(
+        monkeypatch, capsys, tmp_path, LEG + ["--ho=" + salt])
+    assert rc != 0 and salt not in json.dumps(records) and salt not in json.dumps(written)
 
 
 # An interpreter that answers `bench_vulkan_speedup.py leg ...` the way a
