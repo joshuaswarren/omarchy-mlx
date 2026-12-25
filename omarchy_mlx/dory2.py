@@ -1,25 +1,27 @@
-"""Dory 2.0 offline port (WB #361): the three runtime contracts behind the
-Dec 24 Dory-2.0 bring-up, as pure-Python semantics that run anywhere.
+"""Dory 2.0 offline port (WB #361): reference semantics for the three
+runtime contracts of the Dec 24 Dory-2.0 bring-up, as pure-Python code that
+runs anywhere. Nothing here reads weights, drives the engine, or touches a
+GPU; the kernel route (``mx.fast.gated_delta_update`` via
+``_omarchy_gdn_route``, which already creates its state in float32) stays
+the authority, and its Vulkan side has its own bit-parity test.
 
-1. GDP recurrent state defaults to FP32. The gated-delta-product recurrence
-   (see ``receipts/2026-12-23-gated-delta-product``) accumulates ``S`` over
-   the whole stream; carrying it in the model dtype (bfloat16) rounds every
-   step and the error compounds across the contraction into double-digit
-   percent drift by 128K tokens. States created here are float32 unless a
-   caller explicitly asks for bfloat16, and every step rounds only its
-   per-step operands - never the carried state - when float32 is in force.
-2. Loop gates are constant-folded at load. The per-step decay gates of a
-   loop are checkpoint constants, so their prefix products are computed once
-   at load and decode applies a single multiply per state element instead of
-   one multiply per step.
-3. KV cache keys are namespaced by ``(model, loop_depth, tenant_salt)``.
-   Bare model strings collide across loop depths and tenants; the canonical
+1. GDP recurrent state FP32 contract. In the gated-delta-product recurrence
+   (``receipts/2026-12-23-gated-delta-product``) the state persists across
+   the whole stream, so its precision floor is the model's memory floor:
+   under the float32 default every carried value stays binary32; a
+   bfloat16-carried state rounds to 8 mantissa bits every step and settles
+   orders of magnitude further from the float64 ground truth (0.4% versus
+   3e-7 relative error in the demo below - per-state, not compounding).
+2. Loop-gate folding for gate-only spans. Where a span of steps applies
+   only decay gates (checkpoint constants) and no key/value update, the
+   span's gates fold into one prefix product at load, so the span costs one
+   multiply per element instead of one per step. Mathematically identical,
+   a different rounding order - callers wanting the kernel's exact bits use
+   the unfused path.
+3. KV cache keys namespaced by ``(model, loop_depth, tenant_salt)``. The
    key hashes a JSON encoding of the whole triple, so keys differing in any
-   one component never collide even when names embed separator characters.
-
-Nothing here reads weights or touches a GPU; the math mirrors the fused
-kernel contract bit-for-bit at float64/float32 (the kernel's own bit-parity
-test covers the Vulkan side).
+   one component stay distinct even when names embed separator characters
+   (a plain join of the same fields does collide there - see the test).
 """
 from __future__ import annotations
 
@@ -43,8 +45,9 @@ def float32_round(x: float) -> float:
 
 
 def bfloat16_round(x: float) -> float:
-    """Truncate the binary32 mantissa to bfloat16 (top 16 bits kept)."""
+    """Round binary32 to the nearest bfloat16 value (ties to even mantissa)."""
     (b,) = struct.unpack(">I", struct.pack(">f", x))
+    b += 0x7FFF + ((b >> 16) & 1)
     return struct.unpack(">f", struct.pack(">I", b & 0xFFFF0000))[0]
 
 
@@ -58,10 +61,10 @@ def _round_to(dtype: str, x: float) -> float:
 
 # ---- 1. GDP recurrent state ------------------------------------------------
 
-def new_gdp_state(n_heads: int, dv: int, dk: int, *, dtype: str = STATE_DTYPE):
-    """A zeroed per-head ``[dv, dk]`` GDP state, FP32 unless told otherwise."""
-    if dtype not in STATE_DTYPES:
-        raise ValueError(f"state dtype must be one of {STATE_DTYPES}, got {dtype!r}")
+def new_gdp_state(n_heads: int, dv: int, dk: int) -> list[list[list[float]]]:
+    """A zeroed per-head ``[dv, dk]`` GDP state. Zeros are exact in every
+    dtype; the precision contract lives in the per-step dtype argument of
+    ``gdp_step``/``gdp_step_scalar``, which callers must pass every call."""
     if not (type(n_heads) is int and type(dv) is int and type(dk) is int):
         raise ValueError("n_heads, dv, dk must be ints")
     if n_heads < 1 or dv < 1 or dk < 1:
@@ -75,9 +78,11 @@ def gdp_step_scalar(state: float, k: float, v: float, beta: float,
 
         S <- decay * S;  S <- S + beta * (v - S * k) * k
 
-    Per-step operands are rounded to ``dtype`` (that is what bf16 math does
-    to every operand); under the float32 default the carried state keeps
-    binary32 precision end to end.
+    the decay-then-update order the fused kernel implements. Every operand
+    and every carried value is rounded to ``dtype``: under the float32
+    default the state stays at binary32; a bfloat16 call rounds it to
+    8 mantissa bits each step, which is the precision gap the FP32 default
+    avoids.
     """
     s = _round_to(dtype, decay * state)
     return _round_to(dtype, s + _round_to(dtype, beta * _round_to(dtype, v - _round_to(dtype, s * k)) * k))
@@ -107,11 +112,13 @@ def gdp_step(state, k, v, beta, decay, *, dtype: str = STATE_DTYPE):
 
 @dataclass(frozen=True)
 class FoldedLoopGates:
-    """Prefix products of a loop's per-step decay gates (checkpoint constants).
+    """Prefix products of a gate-only span's decay gates (checkpoint constants).
 
     ``prefix[i]`` is the product of the first ``i`` gates, so decaying a state
-    through ``i`` steps is one multiply by ``prefix[i]`` instead of ``i``
-    multiplies. ``ops_per_element`` is the decode-time multiply count.
+    through ``i`` gate-only steps is one multiply by ``prefix[i]`` instead of
+    ``i`` multiplies. The folded multiply reassociates the products, so the
+    result is mathematically identical but not bit-identical to stepping gate
+    by gate; code needing the kernel's exact rounding walks the span unfused.
     """
 
     prefix: tuple[float, ...]
@@ -132,7 +139,11 @@ class FoldedLoopGates:
 
 
 def fold_loop_gates(decays: Sequence[float]) -> FoldedLoopGates:
-    """Fold per-step decay gates into prefix products at load time."""
+    """Fold a gate-only span's decay gates into prefix products at load time.
+
+    A span with per-step key/value updates cannot skip them, so this is only
+    for spans that decay without updating (skipped/padded query tokens).
+    """
     gates = list(decays)
     if not gates or any(type(g) not in (int, float) or isinstance(g, bool)
                         or not math.isfinite(g) for g in gates):
@@ -171,8 +182,9 @@ def kv_key(model: str, loop_depth: int, tenant_salt: str) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def naive_join_key(model: str, loop_depth: int, tenant_salt: str) -> str:
-    """The pre-port key form: a separator join of the raw components."""
+def separator_join_key(model: str, loop_depth: int, tenant_salt: str) -> str:
+    """A naive key encoding (separator join of the raw components), kept only
+    as the collision witness the namespacing test compares against."""
     return "\x1f".join((model, str(loop_depth), tenant_salt))
 
 
