@@ -7044,6 +7044,8 @@ TEST_CASE("completed fold plan releases its member refs exactly once") {
     // The fold fired: exactly one plan ran its release block, once,
     // despite the trailing nodes each re-running the sweep.
     CHECK_EQ(omarchy::test_release_count(), 1);
+  } else {
+    skip("fold gate refused on this device; release-count check skipped.");
   }
   unsetenv("MLX_OMARCHY_ADD_NORM_FUSE");
 }
