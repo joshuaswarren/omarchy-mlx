@@ -51,6 +51,7 @@ tensors stay in their checkpoint dtype.
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import urllib.request
@@ -527,7 +528,18 @@ def sample_quality(key, w, bits, group, samples, max_params=1 << 22):
     x = mx.random.randint(0, 2, (wf.shape[-1],)).astype(mx.float32) * 2 - 1
     ref = wf @ x
     got = wd @ x
-    rel = float(mx.max(mx.abs(ref - got)) / mx.max(mx.abs(ref)))
+    ref_max = float(mx.max(mx.abs(ref)))
+    err_max = float(mx.max(mx.abs(ref - got)))
+    # An all-zero or non-finite reference (a dead-expert row, or the +-1
+    # probe vector cancelling exactly) has no relative scale: exact
+    # parity is 0.0, any residual is unbounded. Record inf so the
+    # quality gate fails loudly, never a silent NaN in the receipt.
+    if ref_max == 0.0:
+        rel = 0.0 if err_max == 0.0 else float("inf")
+    elif not (math.isfinite(ref_max) and math.isfinite(err_max)):
+        rel = float("inf")
+    else:
+        rel = err_max / ref_max
     samples[f"{probe}{kind}"] = {"key": key, "rel_matmul_err": rel}
 
 

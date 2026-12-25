@@ -304,6 +304,32 @@ def test_dequant_parity_vs_fp_baseline():
         assert mean_err < mean_tol, (bits, mean_err)
 
 
+def test_sample_quality_zero_reference_records_zero_not_nan():
+    """An all-zero weight (dead expert row) has no relative scale; the
+    probe must record exact parity as 0.0, never a silent NaN in
+    quality_sample.json."""
+    samples = {}
+    q.sample_quality(
+        "model.language_model.layers.0.self_attn.q_proj.weight",
+        mx.zeros((2, 64), dtype=mx.bfloat16), 4, 64, samples,
+    )
+    err = samples["layers.0.self_attn.q_proj"]["rel_matmul_err"]
+    assert err == 0.0
+    assert err == err  # never NaN in the receipt
+
+
+def test_sample_quality_nan_reference_records_inf():
+    """A non-finite reference has no relative scale either: record inf
+    so the quality gate fails loudly instead of storing NaN."""
+    samples = {}
+    q.sample_quality(
+        "model.language_model.layers.0.self_attn.q_proj.weight",
+        mx.full((2, 64), float("nan"), dtype=mx.bfloat16), 4, 64, samples,
+    )
+    err = samples["layers.0.self_attn.q_proj"]["rel_matmul_err"]
+    assert err == float("inf")
+
+
 # ---------------------------------------------------------------------------
 # end-to-end: the real convert + verify commands on a local mini source
 # ---------------------------------------------------------------------------
