@@ -44,11 +44,12 @@ and that was wrong.
   6.43-6.59 @ ctx2048 (receipts/2026-11-30-dec33-m6-g18g/).
 - **M6 4B**: no 2B/4B-scope pair is on file — the 1.81/32.70 pair in the same
   receipt is labeled Qwen3.5-9B 4-bit, so it stays out of this table. The
-  newest Linux-side 4B measurement is a Dec-18 R19 batch-256 ABBA read on
-  this table's own Qwen3-4B-Instruct-2507-4bit at ctx512, written up in
-  mesa-1#97 (filed, not yet merged). Its receipt never landed in either
-  repository, so those numbers stay out of this document until it does.
-  Earlier
+  newest Linux-side 4B measurement is on this table's own
+  Qwen3-4B-Instruct-2507-4bit at ctx512: **35.87 tok/s** stock / **36.26**
+  shipped-default (env=64) / **40.90** on the batch-256 bump
+  (mesa-1#97, filed, not yet merged) — the Dec-18 R19 ABBA,
+  bit-exact across arms
+  (receipts/w7Y/2026-12-18-r19-g18g-batch256-decode-abba.md). Earlier
   single-arm reads for the record: 4.07 (Nov-30 DEC-33,
   Qwen3.5-4B-MLX-4bit) and 32.28 on wheel `897feb83d` (Dec-14 fused-GDN
   default, also Qwen3.5-4B; receipts/2026-12-14-w99-g18g-gdn-raw-decode.md).
