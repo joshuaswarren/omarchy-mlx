@@ -60,9 +60,10 @@ def classes(events, per):
                 ns = None
         if ns is not None and not (math.isfinite(ns) and ns >= 0):
             ns = None
-        binds = r.get("b") or []
+        raw_b = r.get("b")
+        nb = len(raw_b) if isinstance(raw_b, (list, tuple)) else (1 if raw_b else 0)
         key = (r.get("p"), r.get("e"), r.get("gx"), r.get("gy"),
-               r.get("gz"), len(binds))
+               r.get("gz"), nb)
         c = cls[key]
         c[0] += 1
         if ns is not None:
@@ -98,7 +99,7 @@ def main():
                       "in the census and order, excluded from the times")
             for key, (cnt, tot_us, times, nb) in sorted(cls.items(), key=lambda kv: -kv[1][1]):
                 times.sort()
-                kn = names[key[1]] if key[1] < len(names) else f"enum{key[1]}"
+                kn = names[key[1]] if isinstance(key[1], int) and 0 <= key[1] < len(names) else f"enum{key[1]}"
                 med = times[len(times) // 2] if times else 0.0
                 print(f"   {cnt/12:6.1f}/tok {tot_us/12:8.1f}us/tok med={med:6.1f}us "
                       f"bar={100*nb/cnt:3.0f}%  {key[0]} | {kn} gx={key[2]},{key[3]},{key[4]} binds={key[5]}")
@@ -111,7 +112,7 @@ def main():
             # single-token in-order listing (last complete token)
             print(f"   == last-token in-order sequence (first 90 of {pt}):")
             for key in order[-pt:][:90]:
-                kn = names[key[1]] if key[1] < len(names) else f"enum{key[1]}"
+                kn = names[key[1]] if isinstance(key[1], int) and 0 <= key[1] < len(names) else f"enum{key[1]}"
                 print(f"     {key[0]} | {kn} gx={key[2]}")
 
     # KV_DIRECT delta at d64

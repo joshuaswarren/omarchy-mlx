@@ -15,7 +15,13 @@ inf, negative, a digit string too long to float, non-numeric text - and
 missing grid keys are all tolerated, never an exception.
 """
 
+import contextlib
 import importlib.util
+import io
+import json
+import os
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -94,6 +100,65 @@ class W1ClassesOptionalFields(unittest.TestCase):
         self.assertEqual(cls[(1, 5, 1, 1, 1, 1)], [2, 0.04, [0.02, 0.02], 1])
         self.assertEqual(len(order), 2)
         self.assertEqual(bad, 0)
+
+
+COMPUTE_H = """enum class ComputeKernel : uint32_t {
+    elem_add,
+    rmsnorm,
+    sdpa,
+};
+"""
+
+
+def _write_stream(dirpath, tag, records):
+    path = os.path.join(dirpath, f"prof-{tag}.ndjson")
+    with open(path, "w") as f:
+        for r in records:
+            f.write('{"k":"d","s":1' +
+                    "".join(f',"{k}":{json.dumps(v)}' for k, v in r.items()) +
+                    "}\n")
+    return path
+
+
+class W1MainTableLoop(unittest.TestCase):
+    """The table loop in main() indexes names[key[1]]: a record with a
+    missing or non-int `e`, or a scalar `b`, must not end the run."""
+
+    def _run_main(self, tail_records):
+        with tempfile.TemporaryDirectory() as d:
+            _write_stream(d, "2b-d64", [rec()])
+            filler = [rec() for _ in range(449 - len(tail_records))]
+            _write_stream(d, "2b-d512", filler + tail_records)
+            h = os.path.join(d, "compute.h")
+            with open(h, "w") as f:
+                f.write(COMPUTE_H)
+            argv = sys.argv
+            sys.argv = ["analyze_w1.py", d, h]
+            try:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    w1.main()
+            finally:
+                sys.argv = argv
+            return buf.getvalue()
+
+    def test_main_table_loop_survives_a_record_without_e(self):
+        bad = rec()
+        del bad["e"]
+        out = self._run_main([bad] + [rec()] * 11)
+        self.assertIn("class table", out)
+        self.assertIn("enumNone", out)
+
+    def test_main_table_loop_survives_text_and_negative_e(self):
+        out = self._run_main([rec(e="x"), rec(e=-1)] + [rec()] * 10)
+        self.assertIn("class table", out)
+        self.assertIn("enumx", out)
+        self.assertIn("enum-1", out)
+
+    def test_main_table_loop_survives_a_scalar_b(self):
+        out = self._run_main([rec(b=4)] + [rec()] * 11)
+        self.assertIn("class table", out)
+        self.assertIn("binds=1", out)
 
 
 if __name__ == "__main__":
