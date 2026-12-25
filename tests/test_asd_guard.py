@@ -2,10 +2,10 @@
 """ASD benchmark/policy guard (WB #374): the graphed-baseline contract.
 
 OmegaLoop's Aggressive Speculative Decoding gates drafting on a depth-1
-shallow check and verifies at the target loop depth; its headline speedup
-was measured without graph capture, so the guard refuses to credit any
-ASD ratio whose baseline arm was not graphed and checks every reported
-round against the declared contract. Pure Python: no mlx import, no GPU.
+shallow check and verifies at the target loop depth. The guard's own rule
+refuses to credit any ASD ratio whose baseline arm was not graphed, and
+checks every reported round against the contract the receipt declares.
+Pure Python: no mlx import, no GPU.
 """
 import sys
 from pathlib import Path
@@ -96,8 +96,9 @@ class TestCheck:
         assert report["findings"] == []
 
     def test_the_ungraphed_baseline_trap_is_refused(self):
-        # The 8x headline: an ASD arm against a baseline that never captured
-        # its forward path is not a speedup, whatever the ratio says.
+        # A ratio against a baseline that never captured its forward path
+        # folds dispatch overhead into the baseline's per-token time: not
+        # a speedup, whatever the measured ratio says.
         report = g.check(receipt(baseline={"graphed": False, "tok_per_s": 60.0},
                                  claimed_speedup=8.0))
         assert not report["ok"]
@@ -115,51 +116,91 @@ class TestCheck:
         assert "ungraphed-asd" in kinds(report)
         assert report["speedup"] is None
 
+    def test_findings_forbid_a_credited_speedup_even_with_graphed_arms(self):
+        # ok is false and speedup stays null for every non-arm finding too.
+        for over in (
+            {"rounds": [{"shallow_matches": [12, 2, 12]}]},
+            {"rounds": [{"shallow_matches": [12], "accepted": 99}]},
+            {"claimed_speedup": 8.0},
+        ):
+            report = g.check(receipt(**over))
+            assert not report["ok"] and report["speedup"] is None, over
+
+    def test_missing_or_empty_rounds_show_no_contract_evidence(self):
+        doc = receipt()
+        del doc["rounds"]
+        report = g.check(doc)
+        assert not report["ok"] and report["speedup"] is None
+        report = g.check(receipt(rounds=[]))
+        assert "rounds-missing" in kinds(report)
+        assert report["speedup"] is None
+
+    def test_a_config_that_is_not_an_object_flags_not_crashes(self):
+        for bad in ("text", [1, 2], 4):
+            report = g.check(receipt(config=bad))
+            assert "config-invalid" in kinds(report)
+            assert not report["ok"] and report["speedup"] is None
+
+    def test_a_ratio_past_the_float_range_is_unmeasurable(self):
+        report = g.check(receipt(baseline={"graphed": True, "tok_per_s": 1e-300},
+                                 asd={"graphed": True, "tok_per_s": 1e300}))
+        assert not report["ok"]
+        assert "unmeasurable" in kinds(report)
+        assert report["speedup"] is None and report["measured_ratio"] is None
+
     def test_missing_or_unmeasurable_arms(self):
         for arm in ({"baseline": None}, {"asd": "fast"}):
             report = g.check(receipt(**arm))
-            assert not report["ok"]
+            assert not report["ok"] and report["speedup"] is None
 
     def test_non_finite_or_nonpositive_rates_are_refused(self):
         for bad in (0, -5.0, float("nan"), float("inf"), "300", 10**400, True):
             report = g.check(receipt(asd={"graphed": True, "tok_per_s": bad}))
             assert "unmeasurable" in kinds(report), bad
+            assert report["speedup"] is None
 
     def test_a_claim_far_off_the_measured_ratio_flags(self):
         report = g.check(receipt(claimed_speedup=8.0))
         assert "inflated-claim" in kinds(report)
+        assert report["speedup"] is None
         report = g.check(receipt(claimed_speedup=2.6))
         assert "inflated-claim" not in kinds(report)
 
     def test_drafting_past_n_max_flags(self):
         report = g.check(receipt(rounds=[{"shallow_matches": [12, 12, 12, 12, 12]}]))
         assert "past-max-blocks" in kinds(report)
+        assert report["speedup"] is None
 
     def test_drafting_after_a_shallow_fail_flags(self):
         report = g.check(receipt(rounds=[{"shallow_matches": [12, 2, 12]}]))
         assert "drafted-past-shallow-fail" in kinds(report)
+        assert report["speedup"] is None
 
     def test_a_failing_last_block_is_fine(self):
         report = g.check(receipt(rounds=[{"shallow_matches": [12, 3]}]))
         assert "drafted-past-shallow-fail" not in kinds(report)
+        assert report["speedup"] == pytest.approx(2.5)
 
     def test_accepting_more_than_drafted_plus_bonus_flags(self):
         report = g.check(receipt(rounds=[{"shallow_matches": [12], "accepted": 14}]))
         assert "impossible-acceptance" in kinds(report)
+        assert report["speedup"] is None
         report = g.check(receipt(rounds=[{"shallow_matches": [12], "accepted": 13}]))
         assert "impossible-acceptance" not in kinds(report)
+        assert report["speedup"] == pytest.approx(2.5)
 
     def test_a_malformed_round_entry_flags_not_crashes(self):
         for rnd in (42, {}, {"shallow_matches": "yes"}, {"shallow_matches": [99]}, {"shallow_matches": [1.5]}):
             report = g.check(receipt(rounds=[rnd]))
             assert "round-malformed" in kinds(report), rnd
+            assert report["speedup"] is None
 
     def test_an_invalid_config_flags_and_skips_round_checks(self):
         doc = receipt()
         doc["config"]["shallow_depth"] = 48
         report = g.check(doc)
         assert "config-invalid" in kinds(report)
-        assert not report["ok"]
+        assert not report["ok"] and report["speedup"] is None
 
     def test_wrong_schema_or_non_object_is_refused_by_name(self):
         with pytest.raises(ValueError, match="schema"):

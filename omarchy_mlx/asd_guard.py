@@ -17,12 +17,12 @@ with a two-stage verify on the looped backbone:
 
 This module does not run the model. It encodes the round contract
 (``draft_blocks``, ``round_accounting``) and the receipt gate every ASD
-speedup claim must clear (``check``): a speedup is only real against a
-**graphed** baseline. OmegaLoop's headline numbers were measured without
-graph capture; an ASD arm graphed (or even ungraphed) against an
-*ungraphed* baseline folds launch/dispatch overhead into the baseline's
-per-token time and inflates the ratio — the 8x trap. The gate therefore
-refuses to credit a speedup whose baseline arm was not captured, and
+speedup claim must clear (``check``). The gate's own rule — this repo's,
+not the paper's — is that a speedup is only real against a **graphed**
+baseline: a ratio against an ungraphed baseline folds launch and dispatch
+overhead into the baseline's per-token time and inflates the measured
+speedup, the classic ungraphed-baseline trap. The gate therefore refuses
+to credit a speedup whose baseline arm was not captured, and
 cross-checks each receipt round against the contract it declares:
 
 * more drafted blocks than ``n_max``,
@@ -211,8 +211,11 @@ def check(doc: dict) -> dict:
         raise ValueError("expected an ASD bench receipt object")
     if doc.get("schema") != SCHEMA:
         raise ValueError(f"schema must be {SCHEMA!r}")
+    cfg_doc = doc.get("config")
     try:
-        cfg = config_from(doc.get("config") or {})
+        if cfg_doc is not None and not isinstance(cfg_doc, dict):
+            raise ValueError(f"config must be an object, got {type(cfg_doc).__name__}")
+        cfg = config_from(cfg_doc or {})
     except ValueError as exc:
         findings.append({"kind": "config-invalid", "detail": str(exc)})
         cfg = None
@@ -223,9 +226,12 @@ def check(doc: dict) -> dict:
     findings += found
 
     blocks = 0
-    rounds = doc.get("rounds", [])
+    rounds = doc.get("rounds")
     if not isinstance(rounds, list):
         findings.append({"kind": "rounds-malformed", "detail": "rounds must be a list"})
+    elif not rounds:
+        findings.append({"kind": "rounds-missing",
+                         "detail": "no decode rounds reported: nothing shows the contract held"})
     elif cfg is not None:
         for i, rnd in enumerate(rounds):
             findings += _check_round(cfg, i, rnd)
@@ -235,7 +241,13 @@ def check(doc: dict) -> dict:
     measured = None
     if _number(baseline.get("tok_per_s")) and baseline.get("tok_per_s", 0) > 0 \
             and _number(asd.get("tok_per_s")) and asd.get("tok_per_s", 0) > 0:
-        measured = asd["tok_per_s"] / baseline["tok_per_s"]
+        ratio = asd["tok_per_s"] / baseline["tok_per_s"]
+        if math.isfinite(ratio) and ratio > 0:
+            measured = ratio
+        else:
+            findings.append({"kind": "unmeasurable",
+                             "detail": f"tok_per_s ratio {asd['tok_per_s']!r} / "
+                                       f"{baseline['tok_per_s']!r} overflows the float range"})
     claimed = doc.get("claimed_speedup")
     if claimed is not None:
         if not (_number(claimed) and claimed > 0):
@@ -249,7 +261,7 @@ def check(doc: dict) -> dict:
         "schema": REPORT_SCHEMA,
         "prov": "measured",
         "engine": doc.get("engine"),
-        "speedup": measured if baseline.get("graphed") is True and asd.get("graphed") is True else None,
+        "speedup": measured if not findings else None,
         "measured_ratio": measured,
         "claimed_speedup": claimed,
         "blocks_drafted": blocks,
