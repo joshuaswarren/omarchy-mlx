@@ -194,6 +194,13 @@ void clear_fold_plan_cache();
 // their deferred-fallback round. Drained by the next EagerFusionScope.
 void register_skip_claim_for_test(const array& node);
 
+// Test seam: release_completed() executions of per-plan release blocks on
+// this thread. The released flag bounds each plan's release to one
+// execution no matter how many later tape nodes re-run the sweep, so an
+// eval of a tape with N terminal plans leaves the counter at exactly N.
+size_t test_release_count();
+void reset_test_release_count();
+
 // Producer-direct KV cache write window. When a SliceUpdate pair's new
 // rows can be stored by the row's PRODUCER (the RoPE kernel for keys,
 // the fused GEMV Add epilogue for values, the Inkling QKVR head norm for
