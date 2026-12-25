@@ -85,8 +85,9 @@ class CardRowTest(unittest.TestCase):
                 os.environ["MLX_OMARCHY_DEFER_TOKENS"] = saved
 
     def test_decode_window_refuses_a_short_stream(self):
-        # generate_step ends its stream at EOS: fewer than DECODE_TOKENS
-        # ids used to hit a bare assert mid-run; now it is a named refusal.
+        # A generate_step that ends its stream early (EOS is not in
+        # mlx-lm today; this guards a future change) used to hit a bare
+        # assert mid-run; now it is a named refusal.
         short = iter((t, None) for t in range(3))
         with self.assertRaises(SystemExit) as ctx:
             wheel_card_row._decode_window(short)

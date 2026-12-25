@@ -346,10 +346,12 @@ def check_guard() -> None:
 def _decode_window(with_stream):
     """One rep's (ids, window-start) for the decode leg.
 
-    generate_step ends its stream at EOS, so a model that stops before
-    DECODE_TOKENS leaves a short window. That is a card refusal, not an
-    assert: the rate formula assumes the full inter-token window, and a
-    bare AssertionError killed the run with no receipt either way."""
+    generate_step in mlx-lm today stops only at max_tokens, but a future
+    mlx-lm that ends its stream at EOS (or any other early stop) would
+    leave a short window. Guard for that: a short stream is a card
+    refusal, not an assert - the rate formula assumes the full
+    inter-token window, and a bare AssertionError killed the run with
+    no receipt either way."""
     first, _ = next(with_stream)
     t0 = perf_counter()
     seq = [int(first)]
