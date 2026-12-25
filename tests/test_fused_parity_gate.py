@@ -138,9 +138,10 @@ class FusedParityRunTests(unittest.TestCase):
         f = tempfile.NamedTemporaryFile("w", suffix=".ndjson", delete=False)
         self.addCleanup(Path(f.name).unlink)
         with f:
-            f.write(json.dumps(meta) + "\n")
-            for e in events:
-                f.write(json.dumps(e) + "\n")
+            f.write(json.dumps({"written": len(events), "busy_dropped": 0, **meta}) + "\n")
+            for seq, e in enumerate(events):
+                f.write(json.dumps({"k": "e", "seq": seq, **e}) + "\n")
+            f.write(json.dumps({"k": "summary", "totals": []}) + "\n")
         return f.name
 
     def test_the_timeline_names_dispatched_kernels(self):
