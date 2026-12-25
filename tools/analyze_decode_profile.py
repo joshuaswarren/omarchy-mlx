@@ -23,6 +23,7 @@ Method:
 """
 import argparse
 import json
+import math
 import re
 import statistics
 import sys
@@ -88,6 +89,21 @@ a = ap.parse_args()
 
 names = kernel_names(a.compute_h)
 
+def _finite_number(value):
+    """True for a number a float ratio can hold. `--model-bytes inf` or a
+    `period_ns` of NaN read fine as floats but poison every downstream
+    ratio: model_coverage/GB/s come out inf or nan and land in the receipt
+    as if measured. A bool is not a number here (True would count as 1),
+    and a 400-digit int raises OverflowError inside isfinite - caught now,
+    not a traceback."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (TypeError, OverflowError):
+        return False
+
+
 meta = None
 wins = []
 for line in open(a.windows):
@@ -139,6 +155,15 @@ for line in open(a.profile):
         begins.append(r)
     elif k == "end":
         endrec = r
+
+if not _finite_number(period_ns) or period_ns <= 0:
+    # gpu_ns = ticks * period_ns: a 0/negative/NaN period zeroes or poisons
+    # every kernel time, and the receipt would still print.
+    raise SystemExit(f"profile meta period_ns must be a finite number > 0, got {period_ns!r}")
+if a.model_bytes < 0 or not _finite_number(a.model_bytes):
+    # model_coverage / model_GB_s = model_bytes-scaled bytes over GPU ns:
+    # inf/nan emit inf/nan into the receipt, negatives fabricate coverage.
+    raise SystemExit(f"--model-bytes must be a finite number >= 0, got {a.model_bytes!r}")
 
 # Assign submissions to token windows by submit host time.
 def win_of(t):
