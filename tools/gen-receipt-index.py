@@ -62,9 +62,18 @@ def existing_descriptions():
     branch's own output; fragments (table rows from a previous bad walk) are
     skipped so they never resurrect."""
     import subprocess
-    raw = subprocess.run(
-        ["git", "show", "origin/main:receipts/README.md"],
-        capture_output=True, text=True, cwd=ROOT).stdout
+    try:
+        proc = subprocess.run(
+            ["git", "show", "origin/main:receipts/README.md"],
+            capture_output=True, text=True, cwd=ROOT)
+    except OSError as exc:  # git itself cannot run
+        raise SystemExit(f"gen-receipt-index: cannot read the baseline index ({exc})")
+    if proc.returncode != 0:
+        raise SystemExit(
+            "gen-receipt-index: cannot read the baseline index "
+            f"(git show failed: {proc.stderr.strip() or 'no stderr'}); refusing "
+            "to write an index that degrades every preserved description to a dirname")
+    raw = proc.stdout
     out = {}
     for line in raw.splitlines():
         for m in (re.match(r"^- \[([^\]]+)\]\(\1/\) — (.*)$", line),
