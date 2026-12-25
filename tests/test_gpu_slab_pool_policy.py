@@ -184,8 +184,8 @@ class TestEvictionOrder(unittest.TestCase):
             _mod.admit_slab(state, slab("a", 200))
         self.assertEqual(before, [(e.name, e.size_bytes)
                                   for e in state.probationary])
-        self.assertIn(slab("a", 10 * MiB), state.probationary)
-        self.assertIn(slab("b", 20 * MiB), state.probationary)
+        self.assertIn(slab("a", 10), state.probationary)
+        self.assertIn(slab("b", 20), state.probationary)
 
     def test_readmitting_a_name_replaces_not_duplicates(self):
         state = S()
