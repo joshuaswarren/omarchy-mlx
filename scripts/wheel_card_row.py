@@ -352,7 +352,12 @@ def _decode_window(with_stream):
     refusal, not an assert - the rate formula assumes the full
     inter-token window, and a bare AssertionError killed the run with
     no receipt either way."""
-    first, _ = next(with_stream)
+    try:
+        first, _ = next(with_stream)
+    except StopIteration:
+        raise SystemExit(
+            "decode stream produced no tokens; the card needs the full "
+            f"{DECODE_TOKENS}-token window for a comparable rate") from None
     t0 = perf_counter()
     seq = [int(first)]
     seq.extend(int(t) for t, _ in islice(with_stream, DECODE_TOKENS - 1))

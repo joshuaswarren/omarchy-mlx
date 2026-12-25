@@ -94,6 +94,11 @@ class CardRowTest(unittest.TestCase):
         self.assertIn("3 of %d" % wheel_card_row.DECODE_TOKENS,
                       str(ctx.exception))
 
+    def test_decode_window_refuses_an_empty_stream(self):
+        with self.assertRaises(SystemExit) as ctx:
+            wheel_card_row._decode_window(iter(()))
+        self.assertIn("no tokens", str(ctx.exception))
+
     def test_decode_window_returns_full_ids_and_clock_start(self):
         n = wheel_card_row.DECODE_TOKENS
         seq, t0 = wheel_card_row._decode_window(
