@@ -425,10 +425,12 @@ def main():
                 f"disjointness only; transfer/fill/alias deps invisible, "
                 f"not a barrier-correctness bound)")
 
-    waits = sorted(j["wait"] for j in joins)
-    invals = sorted(j["inval"] for j in joins)
-    subs = sorted(s["dur"] for s in submits)
-    recs = sorted(d["h"] for d in dispatches)
+    # join records carry wait/inval only when the shim measured them;
+    # an uninstrumented join skips the list instead of lying a zero
+    waits = sorted(j["wait"] for j in joins if "wait" in j)
+    invals = sorted(j["inval"] for j in joins if "inval" in j)
+    subs = sorted(s["dur"] for s in submits if "dur" in s)
+    recs = sorted(d["h"] for d in dispatches if "h" in d)
     say("")
     say("== host-side costs (instrumented)")
     if waits:
@@ -485,7 +487,7 @@ def main():
                         if (phase_of_host(j["t"]) or UNKNOWN_OUTSIDE) == ph]
             say(f"   {ph}: dispatches={len(ds)} gpu_busy={fmt_ns(dur)} "
                 f"joins={len(joins_ph)} join_wait_total="
-                f"{fmt_ns(sum(j['wait'] for j in joins_ph))}")
+                f"{fmt_ns(sum(j.get('wait', 0) for j in joins_ph))}")
         n_tok = sum(1 for m in markers if m["p"] == "tok")
         decode_ds = len(by_phase.get("decode", []))
         decode_subs = [s for s in submits
@@ -501,7 +503,7 @@ def main():
             say(f"   submissions/decode-interval: "
                 f"{len(decode_subs) / n_int:.1f} "
                 f"({len(decode_subs)} over {n_int} intervals)")
-            jw = sum(j["wait"] for j in joins
+            jw = sum(j.get("wait", 0) for j in joins
                      if phase_of_host(j["t"]) == "decode")
             say(f"   join wait per decode-interval: {fmt_ns(jw / n_int)}")
             if disp_bar:
