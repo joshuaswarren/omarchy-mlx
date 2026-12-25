@@ -82,6 +82,13 @@ def main():
     p.add_argument("--out", default=None)
     a = p.parse_args()
 
+    if a.reps < 1:
+        p.error("--reps must be at least 1: a leg's wall time is divided by reps, "
+                "so 0 raises ZeroDivisionError and <0 times nothing")
+    if a.legs < 4 or a.legs % 4:
+        p.error("--legs must be a positive multiple of 4: the A B B A block is 4 legs, "
+                "and a partial block leaves an arm untimed or unbalanced")
+
     if not hasattr(mx.fast, "gated_delta_update"):
         raise SystemExit("no gated_delta_update in this build")
     require_flag()
