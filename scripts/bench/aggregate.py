@@ -5,10 +5,21 @@ Usage: aggregate.py RUN.json [RUN.json ...]
 A missing value prints as the reason it is missing, never as a number.
 """
 import json
+import math
 import sys
 
 
+def _real(value):
+    """A measurement: an int, or a finite float - never a bool (json true is
+    not a number) and never NaN or Infinity (json.dumps writes those into run
+    files when a harness divides by zero)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and (
+        not isinstance(value, float) or math.isfinite(value))
+
+
 def num(value, fmt="{:.2f}"):
+    if isinstance(value, bool) or isinstance(value, float) and not math.isfinite(value):
+        return "not measured"
     return fmt.format(value) if isinstance(value, (int, float)) else value
 
 
@@ -29,7 +40,7 @@ def _load_times(turns, prefix: str) -> list:
         if not isinstance(t, dict):
             continue
         load_s, page_cache = t.get("load_s"), t.get("page_cache")
-        if isinstance(load_s, bool) or not isinstance(load_s, (int, float)):
+        if not _real(load_s):
             continue
         if isinstance(page_cache, str) and page_cache.startswith(prefix):
             out.append(load_s)
@@ -52,7 +63,7 @@ def row(path: str) -> list:
     p = d.get("perf") if isinstance(d.get("perf"), dict) else {}
     ttft = p.get("ttft_card_prompt_s") or {}
     ttft_s = (f"{ttft['median']:.2f} / {ttft['max']:.2f}"
-              if isinstance(ttft, dict) and ttft.get("median") is not None and ttft.get("max") is not None
+              if isinstance(ttft, dict) and _real(ttft.get("median")) and _real(ttft.get("max"))
               else "not measured")
     cards = d.get("cards") if isinstance(d.get("cards"), dict) else {}
     want_card = [c for c in cards.values()
