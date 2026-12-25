@@ -86,12 +86,13 @@ def measure(shape, slab_mb, rounds, calls, rng, dispatches):
         for name in "ABBA":
             set_arm(arms[name])
             run()  # the first call after a switch is not timed
-            before = dispatches()
             for _ in range(calls):
+                before = dispatches()
                 start = time.perf_counter()
                 run()
-                samples[name].append((time.perf_counter() - start) * 1e6)
-            check_kslab_arm(name, (dispatches() - before) / calls, expected[name], shape)
+                elapsed = time.perf_counter() - start
+                check_kslab_arm(name, dispatches() - before, expected[name], shape)
+                samples[name].append(elapsed * 1e6)
     set_arm(None)
     median = {name: statistics.median(v) for name, v in samples.items()}
     row = {
