@@ -43,21 +43,36 @@ def classes(events, per):
     tail = events[-per * 12:] if per else events
     cls = defaultdict(lambda: [0, 0.0, [], 0])
     order = []
+    bad_time = 0
     for r in tail:
-        ns = (r.get("t1", 0) - r.get("t0", 0))
-        # a NaN t1 (json NaN literal) passes load() and silently poisons the
-        # class total, median list, and every downstream bar%/slope print;
-        # grid fields are int-typed in the runtime but a truncated/garbled
-        # line can carry any scalar — skip the record instead of KeyErroring
-        # on it after the header already claimed the stream.
-        if not (math.isfinite(ns) and ns >= 0):
-            continue
+        # A damaged t0/t1 (NaN/inf JSON literal, end before start, a number
+        # too large to float, non-numeric text, a missing key) leaves the
+        # record out of the time totals only: the dispatch still counts and
+        # keeps its place in `order`, so one garbled line cannot shift every
+        # later dispatch out of its token's slot. Grid fields read with
+        # .get() defaults — a garbled line can carry any scalar.
+        ns = None
+        t0, t1 = r.get("t0"), r.get("t1")
+        if t0 is not None and t1 is not None:
+            try:
+                ns = float(t1) - float(t0)
+            except (TypeError, ValueError, OverflowError):
+                ns = None
+        if ns is not None and not (math.isfinite(ns) and ns >= 0):
+            ns = None
         binds = r.get("b") or []
-        key = (r["p"], r["e"], r["gx"], r["gy"], r["gz"], len(binds))
+        key = (r.get("p"), r.get("e"), r.get("gx"), r.get("gy"),
+               r.get("gz"), len(binds))
         c = cls[key]
-        c[0] += 1; c[1] += ns / 1000.0; c[2].append(ns / 1000.0); c[3] += 1 if r.get("bar") else 0
+        c[0] += 1
+        if ns is not None:
+            c[1] += ns / 1000.0
+            c[2].append(ns / 1000.0)
+        else:
+            bad_time += 1
+        c[3] += 1 if r.get("bar") else 0
         order.append(key)
-    return cls, order
+    return cls, order, bad_time
 
 def main():
     d, compute_h = sys.argv[1], sys.argv[2]
@@ -75,13 +90,17 @@ def main():
         if a and b:
             per = (len(b) - len(a)) / (512 - 64)
             print(f"\n== {model}: per-token dispatches (slope) = {per:.2f}")
-            cls, order = classes(b, int(round(per)))
+            cls, order, bad_time = classes(b, int(round(per)))
             tot = sum(c[0] for c in cls.values())
             print(f"   class table (tail {int(round(per))*12} dispatches, sum/tok={tot/12:.1f}):")
+            if bad_time:
+                print(f"   {bad_time} record(s) with an unusable t0/t1 kept "
+                      "in the census and order, excluded from the times")
             for key, (cnt, tot_us, times, nb) in sorted(cls.items(), key=lambda kv: -kv[1][1]):
                 times.sort()
                 kn = names[key[1]] if key[1] < len(names) else f"enum{key[1]}"
-                print(f"   {cnt/12:6.1f}/tok {tot_us/12:8.1f}us/tok med={times[len(times)//2]:6.1f}us "
+                med = times[len(times) // 2] if times else 0.0
+                print(f"   {cnt/12:6.1f}/tok {tot_us/12:8.1f}us/tok med={med:6.1f}us "
                       f"bar={100*nb/cnt:3.0f}%  {key[0]} | {kn} gx={key[2]},{key[3]},{key[4]} binds={key[5]}")
             # periodicity: block signatures of one token each
             pt = int(round(per))
