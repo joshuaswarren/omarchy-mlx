@@ -93,10 +93,14 @@ def _finite_number(value):
     """True for a number a float ratio can hold. `--model-bytes inf` or a
     `period_ns` of NaN read fine as floats but poison every downstream
     ratio: model_coverage/GB/s come out inf or nan and land in the receipt
-    as if measured."""
+    as if measured. A bool is not a number here (True would count as 1),
+    and a 400-digit int raises OverflowError inside isfinite - caught now,
+    not a traceback."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
     try:
         return math.isfinite(value)
-    except TypeError:
+    except (TypeError, OverflowError):
         return False
 
 

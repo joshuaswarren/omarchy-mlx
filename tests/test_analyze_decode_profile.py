@@ -8,6 +8,44 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+class DecodeProfileRefusalTests(unittest.TestCase):
+    def test_a_period_ns_a_float_cannot_hold_is_named_not_a_traceback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            windows = root / "windows.jsonl"
+            windows.write_text('{"prompt":true,"start_monotonic":0}\n', encoding="utf-8")
+            profile = root / "profile.jsonl"
+            profile.write_text(
+                '{"k":"meta","period_ns":' + "9" * 400 + ',"valid_bits":64}\n',
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools/analyze_decode_profile.py"),
+                 "--profile", str(profile), "--windows", str(windows)],
+                capture_output=True, text=True,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("period_ns must be a finite number", result.stderr)
+        self.assertNotIn("OverflowError", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_bool_period_ns_is_refused_not_counted_as_one(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            windows = root / "windows.jsonl"
+            windows.write_text('{"prompt":true,"start_monotonic":0}\n', encoding="utf-8")
+            profile = root / "profile.jsonl"
+            profile.write_text(
+                '{"k":"meta","period_ns":true,"valid_bits":64}\n', encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools/analyze_decode_profile.py"),
+                 "--profile", str(profile), "--windows", str(windows)],
+                capture_output=True, text=True,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("got True", result.stderr)
+
+
 class DecodeProfileEnumTests(unittest.TestCase):
     def test_cli_maps_commented_explicit_enum_and_next_implicit_id(self):
         with tempfile.TemporaryDirectory() as td:
