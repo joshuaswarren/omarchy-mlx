@@ -289,6 +289,30 @@ class Abba(unittest.TestCase):
             self.assertEqual(receipt["legs"], 4)
             self.assertEqual(receipt["shape"]["masked"], True)
 
+    def test_reps_and_legs_have_a_floor(self):
+        # --reps 0 divided a leg's wall by zero; --legs outside a whole
+        # A B B A block either indexed an empty median or timed a lopsided
+        # interleave that is not the ABBA the receipt claims
+        for args in (["--reps", "0"], ["--reps", "-1"],
+                     ["--legs", "0"], ["--legs", "1"], ["--legs", "3"], ["--legs", "6"]):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                write_fake(root, with_flag=True)
+                p, data = run(ABBA, root, with_flag=True, args=args)
+                self.assertEqual(p.returncode, 2, (args, p.stderr))
+                self.assertIn("--", p.stderr)
+                self.assertEqual(data["calls"], [], "a refused run timed no kernel")
+
+    def test_one_block_of_abba_is_the_smallest_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            write_fake(root, with_flag=True)
+            p, data = run(ABBA, root, with_flag=True,
+                          args=["--reps", "1", "--legs", "4"])
+            self.assertEqual(p.returncode, 0, p.stderr)
+            receipt = json.loads(p.stdout[p.stdout.index("{"):])
+            self.assertEqual(receipt["pattern"], [0, 1, 1, 0])
+
 
 if __name__ == "__main__":
     unittest.main()
