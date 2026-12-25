@@ -516,6 +516,7 @@ CapabilityReport collect_capabilities(
     const VkPhysicalDevice16BitStorageFeatures& f16,
     const VkPhysicalDeviceMemoryPriorityFeaturesEXT& mp,
     const VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT& pl,
+    const VkPhysicalDeviceVariablePointersFeatures& vp,
     const VkPhysicalDeviceMaintenance3Properties& m3,
     const VkPhysicalDeviceMaintenance4Properties& m4,
     const VkPhysicalDeviceSubgroupProperties& subgroup) {
@@ -591,9 +592,9 @@ CapabilityReport collect_capabilities(
   caps.shader_int64 = feats2.features.shaderInt64 == VK_TRUE;
   caps.storage_buffer_16bit_access = f16.storageBuffer16BitAccess == VK_TRUE;
   caps.storage_buffer_8bit_access = f12.storageBuffer8BitAccess == VK_TRUE;
-  caps.variable_pointers = feats2.features.variablePointers == VK_TRUE;
+  caps.variable_pointers = vp.variablePointers == VK_TRUE;
   caps.variable_pointers_storage_buffer =
-      feats2.features.variablePointersStorageBuffer == VK_TRUE;
+      vp.variablePointersStorageBuffer == VK_TRUE;
 
   caps.max_allocation_size = m3.maxMemoryAllocationSize;
   caps.max_buffer_size = m4.maxBufferSize;
@@ -1050,6 +1051,8 @@ bool Runtime::init_impl() {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT};
     VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pl{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT};
+    VkPhysicalDeviceVariablePointersFeatures vp{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES};
     VkPhysicalDeviceFeatures2 feats2{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f16.pNext = &f12;
@@ -1058,6 +1061,7 @@ bool Runtime::init_impl() {
     fa.pNext = &cm;
     cm.pNext = &mp;
     mp.pNext = &pl;
+    pl.pNext = &vp;
     feats2.pNext = &f16;
     it.GetPhysicalDeviceFeatures2(pd, &feats2);
 
@@ -1106,6 +1110,7 @@ bool Runtime::init_impl() {
         f16,
         mp,
         pl,
+        vp,
         m3,
         m4,
         subgroup);
@@ -1782,13 +1787,17 @@ Device::Device(uint32_t physical_device_index) {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   enabled2.features.shaderInt16 = hw.shader_int16 ? VK_TRUE : VK_FALSE;
   enabled2.features.shaderInt64 = hw.shader_int64 ? VK_TRUE : VK_FALSE;
-  enabled2.features.variablePointers =
-      hw.variable_pointers ? VK_TRUE : VK_FALSE;
-  enabled2.features.variablePointersStorageBuffer =
+  // VariablePointers/VariablePointersStorageBuffer are Vulkan 1.1 features,
+  // not VkPhysicalDeviceFeatures members: chain the dedicated struct.
+  VkPhysicalDeviceVariablePointersFeatures enabled_vp{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES};
+  enabled_vp.variablePointers = hw.variable_pointers ? VK_TRUE : VK_FALSE;
+  enabled_vp.variablePointersStorageBuffer =
       hw.variable_pointers_storage_buffer ? VK_TRUE : VK_FALSE;
   enabled16.pNext = &enabled12;
   enabled12.pNext = &enabled13;
-  enabled13.pNext = &enabled_fa;
+  enabled13.pNext = &enabled_vp;
+  enabled_vp.pNext = &enabled_fa;
   if (hw.cooperative_matrix_f32_8 || hw.cooperative_matrix_bf16 ||
       hw.cooperative_matrix_s8_16 || !hw.cooperative_matrix_shapes.empty()) {
     enabled_fa.pNext = &enabled_cm;

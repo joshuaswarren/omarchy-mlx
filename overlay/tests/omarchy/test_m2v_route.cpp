@@ -378,10 +378,10 @@ TEST_CASE("dispatch validation") {
   }
   SUBCASE("a declared capability needs its device feature") {
     using mlx::core::omarchy::m2v::M2vDeviceFeatures;
-    auto with_caps = [](const std::string& caps) {
+    auto with_caps = [&storage_only](const std::string& caps) {
       auto doc = std::string(storage_only);
       doc.replace(
-          doc.find("\"name\": \"k\","), 11,
+          doc.find("\"name\": \"k\","), 12,
           "\"name\": \"k\", \"capabilities\": " + caps + ",");
       return parse_reflection(doc);
     };
@@ -399,7 +399,7 @@ TEST_CASE("dispatch validation") {
   SUBCASE("a capability needing an unenabled feature refuses") {
     auto doc = std::string(storage_only);
     doc.replace(
-        doc.find("\"name\": \"k\","), 11,
+        doc.find("\"name\": \"k\","), 12,
         "\"name\": \"k\", \"capabilities\": [\"Int8\"],");
     const std::string reason =
         validate_dispatch(parse_reflection(doc), 2, {256, 1, 1}, false);
@@ -408,7 +408,7 @@ TEST_CASE("dispatch validation") {
   SUBCASE("an unmapped capability refuses") {
     auto doc = std::string(storage_only);
     doc.replace(
-        doc.find("\"name\": \"k\","), 11,
+        doc.find("\"name\": \"k\","), 12,
         "\"name\": \"k\", \"capabilities\": [\"Float64\"],");
     const std::string reason =
         validate_dispatch(parse_reflection(doc), 2, {256, 1, 1}, false);
