@@ -9,6 +9,9 @@ Fixes from the wB4 review of #2275:
   spaces, so every entry stays one line.
 - preservation: a directory with no markdown heading keeps its existing
   description from the current index instead of degrading to the dirname.
+- single-file receipts (receipts/<name>.md beside the directories) are indexed
+  too: main's index carried seven such links, and a directory-only walk drops
+  them from the index (the #2822 review finding).
 """
 import os, re, sys
 
@@ -33,18 +36,24 @@ def normalize(text):
     return text
 
 
+def _heading_from(p):
+    try:
+        for line in open(p, encoding="utf-8", errors="replace"):
+            m = re.match(r"^#\s+(.+)", line)
+            if m:
+                return normalize(m.group(1).lstrip("# ").strip())
+    except OSError:
+        pass
+    return None
+
+
 def first_heading(d):
     for name in ["README.md"] + sorted(
         f for f in os.listdir(d) if f.endswith(".md") and f != "README.md"
     ):
-        p = os.path.join(d, name)
-        try:
-            for line in open(p, encoding="utf-8", errors="replace"):
-                m = re.match(r"^#\s+(.+)", line)
-                if m:
-                    return normalize(m.group(1).lstrip("# ").strip())
-        except OSError:
-            continue
+        h = _heading_from(os.path.join(d, name))
+        if h:
+            return h
     return None
 
 
@@ -58,28 +67,38 @@ def existing_descriptions():
         capture_output=True, text=True, cwd=ROOT).stdout
     out = {}
     for line in raw.splitlines():
-        m = re.match(r"^- \[([^\]]+)\]\(\1/\) — (.*)$", line)
-        if m and not m.group(2).lstrip().startswith("|"):
-            out[m.group(1)] = normalize(m.group(2))
+        for m in (re.match(r"^- \[([^\]]+)\]\(\1/\) — (.*)$", line),
+                  re.match(r"^- \[([^\]]+)\]\(\1\.md\) — (.*)$", line)):
+            if m and not m.group(2).lstrip().startswith("|"):
+                out[m.group(1)] = normalize(m.group(2))
     return out
 
 
 def main():
     old = existing_descriptions()
-    dirs = sorted(
-        d for d in os.listdir(RECEIPTS)
-        if os.path.isdir(os.path.join(RECEIPTS, d))
-    )
+    dirs, files = [], []
+    for e in sorted(os.listdir(RECEIPTS)):
+        p = os.path.join(RECEIPTS, e)
+        if os.path.isdir(p):
+            dirs.append(e)
+        elif e.endswith(".md") and e != "README.md":
+            files.append(e)
     lines = ["# Receipt index", "",
-             "One line per receipt directory. Generated; see docs for the repo's",
-             "receipt standard.", ""]
-    for d in dirs:
-        desc = first_heading(os.path.join(RECEIPTS, d))
-        if not desc:
-            desc = normalize(old.get(d, d))
-        lines.append(f"- [{d}]({d}/) — {desc}")
+             "One line per receipt directory and single-file receipt. Generated;",
+             "see docs for the repo's receipt standard.", ""]
+    for e in sorted(dirs + [f[:-3] for f in files]):
+        if e in dirs:
+            desc = first_heading(os.path.join(RECEIPTS, e))
+            if not desc:
+                desc = normalize(old.get(e, e))
+            lines.append(f"- [{e}]({e}/) — {desc}")
+        else:
+            desc = _heading_from(os.path.join(RECEIPTS, e + ".md"))
+            if not desc:
+                desc = normalize(old.get(e, e))
+            lines.append(f"- [{e}]({e}.md) — {desc}")
     open(os.path.join(RECEIPTS, "README.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
-    print(f"indexed {len(dirs)} directories")
+    print(f"indexed {len(dirs)} directories and {len(files)} single-file receipts")
 
 
 if __name__ == "__main__":
