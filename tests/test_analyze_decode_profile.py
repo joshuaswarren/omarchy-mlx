@@ -8,6 +8,60 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+class DecodeProfileRefusalTests(unittest.TestCase):
+    def test_a_period_ns_a_float_cannot_hold_is_named_not_a_traceback(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            header = root / "compute.h"
+            header.write_text(
+                "enum class ComputeKernel : uint16_t {\n"
+                "  MatmulVecBF16,\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            windows = root / "windows.jsonl"
+            windows.write_text('{"prompt":true,"start_monotonic":0}\n', encoding="utf-8")
+            profile = root / "profile.jsonl"
+            profile.write_text(
+                '{"k":"meta","period_ns":' + "9" * 400 + ',"valid_bits":64}\n',
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools/analyze_decode_profile.py"),
+                 "--profile", str(profile), "--windows", str(windows),
+                 "--compute-h", str(header)],
+                capture_output=True, text=True,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("period_ns must be a finite number", result.stderr)
+        self.assertNotIn("OverflowError", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_a_bool_period_ns_is_refused_not_counted_as_one(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            header = root / "compute.h"
+            header.write_text(
+                "enum class ComputeKernel : uint16_t {\n"
+                "  MatmulVecBF16,\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            windows = root / "windows.jsonl"
+            windows.write_text('{"prompt":true,"start_monotonic":0}\n', encoding="utf-8")
+            profile = root / "profile.jsonl"
+            profile.write_text(
+                '{"k":"meta","period_ns":true,"valid_bits":64}\n', encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools/analyze_decode_profile.py"),
+                 "--profile", str(profile), "--windows", str(windows),
+                 "--compute-h", str(header)],
+                capture_output=True, text=True,
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("got True", result.stderr)
+
+
 class DecodeProfileEnumTests(unittest.TestCase):
     def test_cli_maps_commented_explicit_enum_and_next_implicit_id(self):
         with tempfile.TemporaryDirectory() as td:
@@ -271,6 +325,142 @@ class DecodeProfileWeightBandwidthTests(unittest.TestCase):
         self.assertIsNone(wb["model_coverage"])
         self.assertEqual(wb["weight_bytes_total"], 0)
         self.assertEqual(wb["per_kernel"][0]["weight_GB_s"], 0.0)
+
+
+class DecodeProfileDegenerateInputs(unittest.TestCase):
+    """The windows driver file must be guarded like the profile stream:
+    a blank or non-JSON line, a missing meta record, or a one-token run
+    must not crash the analyzer."""
+
+    def _write(self, root, windows, profile=None):
+        (root / "compute.h").write_text(
+            "enum class ComputeKernel : uint16_t {\n"
+            "  First,\n"
+            "  Count,\n"
+            "};\n",
+            encoding="utf-8",
+        )
+        (root / "windows.jsonl").write_text(windows, encoding="utf-8")
+        (root / "profile.jsonl").write_text(
+            profile or '{"k":"meta","period_ns":1,"valid_bits":64}\n',
+            encoding="utf-8",
+        )
+        return [
+            sys.executable, str(REPO_ROOT / "tools/analyze_decode_profile.py"),
+            "--profile", str(root / "profile.jsonl"),
+            "--windows", str(root / "windows.jsonl"),
+            "--compute-h", str(root / "compute.h"),
+        ]
+
+    def test_missing_meta_refuses_with_message(self):
+        with tempfile.TemporaryDirectory() as td:
+            argv = self._write(Path(td), '{"t1":100}\n')
+            result = subprocess.run(argv, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no meta record", result.stderr)
+        self.assertNotIn("TypeError", result.stderr + result.stdout)
+
+    def test_one_token_window_reports_without_crash(self):
+        # steady = rows[1:] is empty: medians must degrade to 0, not
+        # statistics.StatisticsError on an empty sequence.
+        with tempfile.TemporaryDirectory() as td:
+            argv = self._write(
+                Path(td),
+                '{"prompt":true,"start_monotonic":0}\n{"t1":100}\n',
+            )
+            result = subprocess.run(argv, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["tokens"], 1)
+        self.assertEqual(out["steady_tokens"], 0)
+        self.assertEqual(out["steady"]["tok_s_from_wall"], 0)
+
+    def test_blank_and_malformed_windows_lines_skipped(self):
+        with tempfile.TemporaryDirectory() as td:
+            argv = self._write(
+                Path(td),
+                '{"prompt":true,"start_monotonic":0}\n'
+                "\n"
+                "not-json\n"
+                "5\n"
+                '{"t1":100}\n{"t1":200}\n',
+            )
+            result = subprocess.run(argv, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["tokens"], 2)
+
+    def test_window_record_without_t1_skipped(self):
+        with tempfile.TemporaryDirectory() as td:
+            argv = self._write(
+                Path(td),
+                '{"prompt":true,"start_monotonic":0}\n'
+                '{"note":"no timestamp"}\n'
+                '{"t1":100}\n',
+            )
+            result = subprocess.run(argv, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["tokens"], 1)
+
+
+class DecodeProfileNonFiniteInputs(unittest.TestCase):
+    """A corrupt period_ns / --model-bytes must refuse, not emit nan or inf
+    into the receipt as if measured."""
+
+    @staticmethod
+    def _run(profile_meta, extra_args=()):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            header = root / "compute.h"
+            header.write_text(
+                "enum class ComputeKernel : uint16_t {\n"
+                "  MatmulVecBF16,\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            windows = root / "windows.jsonl"
+            windows.write_text(
+                '{"prompt":true,"start_monotonic":0}\n'
+                + "".join(f'{{"t1":{i * 10000000}}}\n' for i in range(1, 10)),
+                encoding="utf-8",
+            )
+            profile = root / "profile.jsonl"
+            profile.write_text(
+                f'{{"k":"meta","device":"Apple M4","period_ns":{profile_meta},"valid_bits":36}}\n'
+                '{"k":"s","s":1,"t":45000000}\n'
+                '{"k":"d","s":1,"e":0,"n":1,"op":0,"t0":100,"t1":20100,'
+                '"b":[[7,0,8388608]]}\n',
+                encoding="utf-8",
+            )
+            return subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools/analyze_decode_profile.py"),
+                 "--profile", str(profile), "--windows", str(windows),
+                 "--compute-h", str(header), *extra_args],
+                check=False, capture_output=True, text=True,
+            )
+
+    def test_nan_and_inf_period_refuse(self):
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            result = self._run(literal)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("period_ns must be a finite number > 0", result.stderr)
+
+    def test_zero_and_negative_period_refuse(self):
+        for literal in ("0", "-1.0"):
+            result = self._run(literal)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("period_ns must be a finite number > 0", result.stderr)
+
+    def test_model_bytes_non_finite_and_negative_refuse(self):
+        for literal in ("inf", "nan", "1" + "0" * 400, "-5"):
+            result = self._run(1.0, ("--model-bytes", literal))
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--model-bytes must be a finite number >= 0", result.stderr)
+
+    def test_valid_inputs_still_pass(self):
+        result = self._run(1.0, ("--model-bytes", "8388608"))
+        self.assertEqual(result.returncode, 0)
+        output = json.loads(result.stdout)
+        self.assertEqual(output["weight_bandwidth"]["model_bytes"], 8388608)
 
 
 if __name__ == "__main__":

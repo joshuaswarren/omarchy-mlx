@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "generated_at": "2026-12-22T04:44:28Z",
+  "generated_at": "2026-12-25T04:45:57Z",
   "source": "https://huggingface.co/api/models",
   "models": [
     {
@@ -1520,8 +1520,8 @@
       },
       "serve": null,
       "availability": {
-        "size_bytes": 440545610509,
-        "refreshed_at": "2026-12-24T00:00:00Z"
+        "size_bytes": 440533923580,
+        "refreshed_at": "2026-12-25T04:45:57Z"
       },
       "extension": {
         "scope": "Released Tencent bf16 pack; untested on this stack. Not auto-picked: no serve backend. Config contract verified in omarchy_mlx/hy4_flash.py.",
