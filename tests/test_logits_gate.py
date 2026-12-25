@@ -115,3 +115,26 @@ def test_a_refused_compare_still_writes_the_records(tmp_path):
     assert json.loads(out.read_text())["records"] == rec
     lg.write_then_compare(result, rec, str(out))
     assert json.loads(out.read_text())["compare"]["flipped_prompts"] == 0
+
+
+def test_decode_steps_refuses_an_early_end():
+    # a generate_step stream that ends before --steps leaves a short
+    # window; that was a bare StopIteration crash, now a named refusal
+    with pytest.raises(SystemExit, match="3 of 5"):
+        lg._decode_steps(iter((t, None) for t in range(3)), 5, 0)
+
+
+def test_decode_steps_collects_the_full_window():
+    steps = lg._decode_steps(iter((t, None) for t in range(9)), 5, 0)
+    assert steps == [{"tok": t} for t in range(5)]
+
+
+def test_top_mismatch_is_a_named_refusal_not_an_assert():
+    # under python -O the old assert was stripped and a divergent
+    # second pass recorded logits the decode never produced
+    with pytest.raises(SystemExit, match="step 2: teacher-forced top-1 7"):
+        lg._check_top_matches(7, 5, 0, 2)
+
+
+def test_top_match_passes():
+    lg._check_top_matches(5, 5, 0, 2)
