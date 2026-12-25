@@ -128,6 +128,13 @@ class TestDownshift(unittest.TestCase):
         large = kv_tier_footprint(NLAYERS, 4096, H, D, fine_block_fraction=1.0)
         self.assertLess(large["kv_bytes_total"], small["kv_bytes_total"])
 
+    def test_kv_tier_footprint_refuses_bad_tokens_per_block(self):
+        # n_blocks / pending divide and modulo by tokens_per_block.
+        for bad in (0, -4, 2.5, "16", None, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    kv_tier_footprint(NLAYERS, 4096, H, D, tokens_per_block=bad)
+
 
 if __name__ == "__main__":
     unittest.main()

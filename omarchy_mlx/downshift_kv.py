@@ -69,6 +69,9 @@ def kv_tier_footprint(
     fine_block_fraction: float = 0.5,
 ) -> dict[str, int]:
     """Byte budget for conductor spill: dense tail + Q8 warm + Q4 cold blocks."""
+    if not isinstance(tokens_per_block, int) or isinstance(tokens_per_block, bool) \
+            or tokens_per_block < 1:
+        raise ValueError(f"tokens_per_block must be a positive int, got {tokens_per_block!r}")
     n_blocks = max(1, (n_tokens + tokens_per_block - 1) // tokens_per_block)
     n_fine = int(n_blocks * fine_block_fraction)
     n_coarse = n_blocks - n_fine

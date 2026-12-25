@@ -207,6 +207,9 @@ class AllotropeCache:
 
     def __init__(self, n_layers: int, capacity_bytes: int, policy: Policy | None = None,
                  tokens_per_block: int = TOKENS_PER_BLOCK):
+        if not isinstance(tokens_per_block, int) or isinstance(tokens_per_block, bool) \
+                or tokens_per_block < 1:
+            raise ValueError(f"tokens_per_block must be a positive int, got {tokens_per_block!r}")
         self.n_layers = n_layers
         self.policy = policy or Policy()
         self.tokens_per_block = tokens_per_block
