@@ -13,8 +13,8 @@
 // rowsum(o * cot_o)) are float32 [B*H*qL]. The causal limit sits at
 // j == i + (kL - qL); a negative offset (prefix queries) rides the same
 // uint in two's complement. Fully masked rows carry lse == -inf; the dead
-// guard keeps exp(-inf - -inf) from producing NaN, so dead rows contribute
-// zero gradients.
+// guard keeps exp(-inf - -inf) from producing NaN. Masked scores also skip
+// the dP/delta arithmetic: zero times an overflowing cotangent is not zero.
 
 #version 460
 
@@ -62,7 +62,6 @@ void main() {
   uint qi = uint(bh) * params.in_strides[0] + params.shape[2] + uint(row);
 
   float l = lse_buf.v[params.shape[0] + qi];
-  float dlt = odo_buf.v[params.shape[1] + qi];
   bool dead = (l < 0.0f) && isinf(l);
   bool causal = (params.flags & 1u) != 0u;
   int window = int(params.in_strides[1]);
@@ -71,15 +70,16 @@ void main() {
   int dist = int(params.shape[2]) + row + int(params.dims) -
       (int(params.shape[3]) + col);
 
-  float pv;
-  if (dead || (causal && dist < 0) ||
-      (window > 0 && (dist >= window || (!causal && -dist >= window)))) {
-    pv = 0.0f;
-  } else {
+  bool masked = dead || (causal && dist < 0) ||
+      (window > 0 && (dist >= window || (!causal && -dist >= window)));
+  float pv = 0.0f;
+  float dsv = 0.0f;
+  if (!masked) {
     pv = exp(s_buf.v[params.lhs_offset + sbase + uint(col)] * params.alpha - l);
+    float dlt = odo_buf.v[params.shape[1] + qi];
+    dsv = pv * (dp_buf.v[params.rhs_offset + sbase + uint(col)] - dlt) *
+        params.alpha;
   }
-  float dsv = pv * (dp_buf.v[params.rhs_offset + sbase + uint(col)] - dlt) *
-      params.alpha;
 
   s_buf.v[params.lhs_offset + sbase + uint(col)] = dsv;
   p_buf.v[params.output_offset + sbase + uint(col)] = pv;

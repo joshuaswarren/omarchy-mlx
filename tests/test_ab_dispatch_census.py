@@ -51,7 +51,7 @@ class KslabRuleTests(unittest.TestCase):
         self.assertEqual(census.kslab_trigger_mib("303"), 303)
         self.assertEqual(census.kslab_trigger_mib("1048576"), 1 << 20)
         # "\u0663" is a digit to str.isdigit() and not to strtoul.
-        for off in ("0", "", "abc", "-5", "12x", " 1", "autox", "01", "+5", "1048577", "\u0663"):
+        for off in ("0", "", "abc", "-5", "12x", " 1", "autox", "01", "+5", "1048577", "\u0663", "9" * 5000):
             self.assertIsNone(census.kslab_trigger_mib(off), off)
 
     def test_auto_slabs_only_strictly_above_600_mib(self):
@@ -69,34 +69,36 @@ class KslabRuleTests(unittest.TestCase):
         for k_in, n_out, bits, slabs in rows:
             nbytes = k_in * n_out * bits // 8
             self.assertEqual(
-                census.kslab_expects_slabs(nbytes, k_in // 128, "auto"),
-                slabs > 1,
+                census.kslab_expected_dispatches(nbytes, k_in // 128, "auto"),
+                slabs,
                 (k_in, n_out, bits),
             )
 
     def test_a_size_is_trigger_and_one_block_is_never_slabbed(self):
-        big = 2560 * 248320  # 606 MiB at 8 bits
-        self.assertTrue(census.kslab_expects_slabs(big, 20, "303"))
-        self.assertFalse(census.kslab_expects_slabs(big, 20, "607"))
-        self.assertFalse(census.kslab_expects_slabs(big, 20, "0"))
-        self.assertFalse(census.kslab_expects_slabs(big, 1, "auto"))
-        self.assertFalse(census.kslab_expects_slabs(600 * MIB, 20, "auto"))
-        self.assertTrue(census.kslab_expects_slabs(600 * MIB + 1, 20, "auto"))
+        big = 2560 * 248320  # just over 606 MiB at 8 bits
+        self.assertEqual(census.kslab_expected_dispatches(big, 20, "303"), 3)
+        self.assertEqual(census.kslab_expected_dispatches(big, 20, "304"), 2)
+        self.assertEqual(census.kslab_expected_dispatches(big, 20, "1"), 20)  # one oversized block per slab
+        self.assertEqual(census.kslab_expected_dispatches(big, 20, "607"), 1)
+        self.assertEqual(census.kslab_expected_dispatches(big, 20, "0"), 1)
+        self.assertEqual(census.kslab_expected_dispatches(big, 1, "auto"), 1)
+        self.assertEqual(census.kslab_expected_dispatches(600 * MIB, 20, "auto"), 1)
+        self.assertEqual(census.kslab_expected_dispatches(600 * MIB + 1, 20, "auto"), 2)
 
     def test_single_pass_arm_is_exactly_one_dispatch(self):
-        self.assertEqual(census.check_kslab_arm("A", 1, False, "s"), 1)
-        self.assertEqual(census.check_kslab_arm("A", 1.0, False, "s"), 1)
+        self.assertEqual(census.check_kslab_arm("A", 1, 1, "s"), 1)
+        self.assertEqual(census.check_kslab_arm("A", 1.0, 1, "s"), 1)
         for bad in (0, 2, 1.5):
             with self.assertRaises(census.ArmNotEngaged):
-                census.check_kslab_arm("A", bad, False, "s")
+                census.check_kslab_arm("A", bad, 1, "s")
 
-    def test_slab_arm_is_a_whole_number_of_two_or_more(self):
-        self.assertEqual(census.check_kslab_arm("B", 2, True, "s"), 2)
-        self.assertEqual(census.check_kslab_arm("B", 8.0, True, "s"), 8)
+    def test_slab_arm_matches_the_planned_count(self):
+        self.assertEqual(census.check_kslab_arm("B", 2, 2, "s"), 2)
+        self.assertEqual(census.check_kslab_arm("B", 8.0, 8, "s"), 8)
         # 1: the switch did not apply. 2.5: some calls of a block ran another path.
-        for bad in (0, 1, 2.5):
+        for bad in (0, 1, 2.5, 3):
             with self.assertRaises(census.ArmNotEngaged) as raised:
-                census.check_kslab_arm("B", bad, True, "2560x248320x8")
+                census.check_kslab_arm("B", bad, 2, "2560x248320x8")
             self.assertIn("2560x248320x8 arm B", str(raised.exception))
 
     def test_failure_exits_non_zero(self):
@@ -110,9 +112,10 @@ class SandwichRuleTests(unittest.TestCase):
             with self.assertRaises(census.ArmNotEngaged):
                 census.check_sandwich_arm("B", bad, 16, "r")
 
-    def test_composed_arm_is_more_than_one_dispatch_per_boundary(self):
+    def test_composed_arm_requires_two_norms_and_a_residual_add(self):
         self.assertEqual(census.check_sandwich_arm("A", 144, 16, "r"), 144)
-        for bad in (0, 16):
+        self.assertEqual(census.check_sandwich_arm("A", 48, 16, "r"), 48)
+        for bad in (0, 16, 32, 47):
             with self.assertRaises(census.ArmNotEngaged):
                 census.check_sandwich_arm("A", bad, 16, "r")
 
@@ -241,6 +244,14 @@ class KslabBenchTests(unittest.TestCase):
             self._measure(FakeBackend(kslab=lambda value: 1), "1")
         self.assertIn(f"{self.SHAPE} arm B made 1 compute dispatches", str(raised.exception))
 
+    def test_fails_when_an_engaged_arm_dispatches_the_wrong_number_of_slabs(self):
+        # This shape has four input blocks and the 1 MiB slab fits two at a time.
+        backend = FakeBackend(kslab=lambda value: 3 if value == "1" else 1)
+        with self.assertRaises(SystemExit) as raised:
+            self._measure(backend, "1")
+        self.assertIn(f"{self.SHAPE} arm B made 3 compute dispatches", str(raised.exception))
+        self.assertIn("expected exactly 2", str(raised.exception))
+
     def test_fails_when_a_control_is_slabbed(self):
         with self.assertRaises(SystemExit) as raised:
             self._measure(FakeBackend(), "auto")
@@ -262,6 +273,20 @@ class KslabBenchTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as raised:
             self._measure(FakeBackend(kslab=lapsing), "1")
         self.assertIn("arm B made 1", str(raised.exception))
+
+    def test_fails_when_timed_slab_counts_average_to_the_expected_value(self):
+        calls = 0
+
+        def mixed(value):
+            nonlocal calls
+            if value != "1":
+                return 1
+            calls += 1
+            # Four valid proof calls, then each block warms at 2 and times 1, 3, 2.
+            return 2 if calls <= 4 else (2, 1, 3, 2)[(calls - 5) % 4]
+
+        with self.assertRaisesRegex(SystemExit, "arm B made 1 .*expected exactly 2"):
+            self._measure(FakeBackend(kslab=mixed), "1")
 
 
 @unittest.skipIf(np is None, "numpy is not installed")
@@ -311,6 +336,21 @@ class SandwichBenchTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as raised:
             self._measure(FakeBackend(sandwich=lapsing))
         self.assertIn("arm B made 27", str(raised.exception))
+
+    def test_fails_when_timed_fused_counts_average_to_the_expected_value(self):
+        calls = 0
+
+        def mixed(value):
+            nonlocal calls
+            if value != "1":
+                return 9
+            calls += 1
+            # Two valid proof graphs (3 boundaries each); then each block
+            # warms at 3 and times graphs with 0, 6, 3 total dispatches.
+            return 1 if calls <= 6 else (1, 0, 2, 1)[((calls - 7) // 3) % 4]
+
+        with self.assertRaisesRegex(SystemExit, "arm B made 0 .*expected exactly 3"):
+            self._measure(FakeBackend(sandwich=mixed))
 
 
 if __name__ == "__main__":

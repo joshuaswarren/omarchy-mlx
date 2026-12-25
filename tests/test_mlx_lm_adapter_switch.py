@@ -1416,6 +1416,37 @@ def test_weights_that_stay_newer_than_their_config_load_after_a_limited_wait(tmp
     assert clock[0] == before
 
 
+@pytest.mark.parametrize("saving", [False, True], ids=["stalled-wall-clock", "continuous-saves"])
+def test_peft_config_wait_has_a_per_request_deadline(tmp_path, monkeypatch, saving):
+    server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
+    adapter, provider, model = _peft_save_halfway(tmp_path, server_mod)
+    weights = adapter / "adapter_model.safetensors"
+    start = weights.stat().st_mtime_ns
+    old_key = provider.model_key
+    x = _FakeTensor([[1.0, -2.0]])
+    old_output = model(x)
+    elapsed = [0.0]
+    limit = server_mod._PEFT_CONFIG_WAIT_S
+    monkeypatch.setattr(server_mod.time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(server_mod.time, "time", lambda: start / 1e9 + (elapsed[0] if saving else 0))
+
+    def advance(seconds):
+        assert 0 < seconds <= limit - elapsed[0], "wait went past the request deadline"
+        elapsed[0] += 0.5
+        if saving:
+            os.utime(weights, ns=(start, start + int(elapsed[0] * 1e9)))
+
+    monkeypatch.setattr(server_mod.time, "sleep", advance)
+    if saving:
+        with pytest.raises(RuntimeError, match="changed .* waiting .* config"):
+            provider.load("default_model", str(adapter), "default_model")
+        assert (provider.model_key, model(x)) == (old_key, old_output)
+    else:
+        provider.load("default_model", str(adapter), "default_model")
+        assert model(x) != old_output
+    assert elapsed[0] == pytest.approx(limit)
+
+
 def test_mlx_adapter_written_config_first_does_not_wait(tmp_path, monkeypatch):
     server_mod, _, _ = _load_patched_server_module(tmp_path, monkeypatch)
     adapter = _write_adapter(tmp_path / "a", weights=_adapter_a_weights(), keys=["self_attn.q_proj"])
@@ -1465,6 +1496,30 @@ def test_lora_path_saved_again_as_full_finetune_reloads_once(tmp_path, monkeypat
     for _ in range(2):
         provider.load("default_model", str(adapter), "default_model")
     assert load_calls == [("base-model", None), ("base-model", str(adapter.resolve()))]
+
+
+@pytest.mark.parametrize("stub", [SERVER_STUB_031, SERVER_STUB_032], ids=["0.31.3", "0.32.0"])
+def test_full_adapter_changed_during_reload_is_not_served(tmp_path, monkeypatch, stub):
+    server_mod, load_calls, _ = _load_patched_server_module(tmp_path, monkeypatch, stub=stub)
+    adapter = tmp_path / "full"
+    options = {"weights": _adapter_a_weights(), "fine_tune_type": "full"}
+    _write_adapter(adapter, **options)
+    provider = server_mod.ModelProvider(_cli_args())
+    load = server_mod.load
+
+    def save_during_load(*args, **kwargs):
+        result = load(*args, **kwargs)
+        _save_again(_write_adapter, adapter, **options, scale=2)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server_mod, "load", save_during_load)
+        with pytest.raises(RuntimeError, match="changed while it was loading"):
+            provider.load("default_model", str(adapter), "default_model")
+    assert provider.model_key is None
+    assert provider.load("default_model", str(adapter), "default_model")[0] is provider.model
+    assert provider.model_key == provider.request_key("default_model", str(adapter))
+    assert len(load_calls) == 2
 
 
 @pytest.mark.parametrize("stub", [SERVER_STUB_031, SERVER_STUB_032], ids=["0.31.3", "0.32.0"])

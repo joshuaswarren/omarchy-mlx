@@ -19,6 +19,7 @@ import os
 _COMPUTE_DISPATCHES_INDEX = 4
 
 KSLAB_AUTO_TRIGGER_MIB = 600
+KSLAB_AUTO_TARGET_MIB = 512
 KSLAB_MAX_MIB = 1 << 20
 
 
@@ -58,36 +59,34 @@ def kslab_trigger_mib(slab_mb):
     """
     if slab_mb == "auto":
         return KSLAB_AUTO_TRIGGER_MIB
-    if slab_mb and slab_mb.isascii() and slab_mb.isdigit() and slab_mb[0] != "0":
+    if not slab_mb or len(slab_mb) > len(str(KSLAB_MAX_MIB)):
+        return None
+    if slab_mb.isascii() and slab_mb.isdigit() and slab_mb[0] != "0":
         size = int(slab_mb)
         if size <= KSLAB_MAX_MIB:
             return size
     return None
 
 
-def kslab_expects_slabs(trellis_bytes, in_blocks, slab_mb):
-    """True when this switch value must split this trellis into two or more slabs.
-
-    exl3_kslab_plan slabs a trellis of at least two input blocks that is
-    strictly above the trigger, and only then.
-    """
+def kslab_expected_dispatches(trellis_bytes, in_blocks, slab_mb):
+    """Predict the exact dispatch count of exl3_kslab_plan (one per slab)."""
     trigger = kslab_trigger_mib(slab_mb)
-    return trigger is not None and in_blocks >= 2 and trellis_bytes > trigger << 20
+    if trigger is None or in_blocks < 2 or trellis_bytes <= (trigger << 20):
+        return 1
+    target = KSLAB_AUTO_TARGET_MIB if slab_mb == "auto" else trigger
+    block_bytes = (trellis_bytes + in_blocks - 1) // in_blocks
+    max_blocks = max(1, (target << 20) // block_bytes)
+    return (in_blocks + max_blocks - 1) // max_blocks
 
 
-def check_kslab_arm(arm, per_call, expects_slabs, what):
-    """Fail unless a K-slab bench arm ran the dispatch count it claims.
-
-    The single pass is one dispatch per call and K-slabs are one dispatch per
-    slab. per_call is a float: the dispatches of a block over its calls.
-    """
-    if expects_slabs:
-        ok = per_call >= 2 and per_call == int(per_call)
-        want = "two or more (one per slab)"
-    else:
-        ok = per_call == 1
-        want = "exactly one (the single pass)"
-    if not ok:
+def check_kslab_arm(arm, per_call, expected_dispatches, what):
+    """Fail unless a K-slab bench arm dispatched exactly the planned slabs."""
+    if per_call != expected_dispatches:
+        want = (
+            f"exactly {expected_dispatches} (one per slab)"
+            if expected_dispatches > 1
+            else "exactly one (the single pass)"
+        )
         raise ArmNotEngaged(
             f"FAIL: {what} arm {arm} made {per_call:g} compute dispatches per call, "
             f"expected {want}. The arms would compare a kernel with itself or with "
@@ -101,8 +100,7 @@ def check_sandwich_arm(arm, per_graph, chain, what):
     """Fail unless a sandwich bench arm ran the dispatch count it claims.
 
     Arm B, the fused kernel, is one dispatch per boundary. Arm A, the separate
-    ops, is at least two norms and an add per boundary. per_graph is a float:
-    the dispatches of a block over its graphs.
+    ops, is at least two norms and an add per boundary.
     """
     if arm == "B":
         ok = per_graph == chain
@@ -113,8 +111,8 @@ def check_sandwich_arm(arm, per_graph, chain, what):
             "memory)."
         )
     else:
-        ok = per_graph > chain
-        want = f"more than {chain} (the separate ops)"
+        ok = per_graph >= 3 * chain
+        want = f"at least {3 * chain} (two norms and an add per boundary)"
         hint = "The separate ops did not run."
     if not ok:
         raise ArmNotEngaged(
