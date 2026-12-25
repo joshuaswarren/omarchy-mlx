@@ -95,17 +95,19 @@ def main():
     lines = ["# Receipt index", "",
              "One line per receipt directory and single-file receipt. Generated;",
              "see docs for the repo's receipt standard.", ""]
-    for e in sorted(dirs + [f[:-3] for f in files]):
-        if e in dirs:
-            desc = first_heading(os.path.join(RECEIPTS, e))
-            if not desc:
-                desc = normalize(old.get(e, e))
-            lines.append(f"- [{e}]({e}/) — {desc}")
+    # keyed on the full source name: a directory `foo/` and a single-file
+    # `foo.md` are two entries, not one basename emitting the dir line twice
+    # and silently dropping the file
+    entries = [(d, True, d + "/") for d in dirs]
+    entries += [(f[:-3], False, f) for f in files]
+    for name, is_dir, src in sorted(entries, key=lambda t: (t[0], not t[1])):
+        if is_dir:
+            desc = first_heading(os.path.join(RECEIPTS, name))
         else:
-            desc = _heading_from(os.path.join(RECEIPTS, e + ".md"))
-            if not desc:
-                desc = normalize(old.get(e, e))
-            lines.append(f"- [{e}]({e}.md) — {desc}")
+            desc = _heading_from(os.path.join(RECEIPTS, src))
+        if not desc:
+            desc = normalize(old.get(name, name))
+        lines.append(f"- [{name}]({src}) — {desc}")
     open(os.path.join(RECEIPTS, "README.md"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
     print(f"indexed {len(dirs)} directories and {len(files)} single-file receipts")
 
