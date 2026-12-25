@@ -396,12 +396,16 @@ def main():
             a["durs"].append(dur)
         say("")
         say("== top kernels by cumulative GPU time")
+        if busy == 0.0 and kernels_ns:
+            say("   WARNING: busy time clamped to zero for every kernel "
+                "(degenerate capture: zero-length tick spans or a period "
+                "coarser than the kernels) - shares are meaningless")
         for e, a in sorted(agg.items(),
                            key=lambda kv: -kv[1]["total"])[:15]:
             durs = sorted(a["durs"])
             say(f"   {kname(e):<26} n={a['n']:<6} "
                 f"total={fmt_ns(a['total']):<10} "
-                f"share={a['total'] / busy * 100:5.1f}% "
+                f"share={a['total'] / busy * 100 if busy else 0.0:5.1f}% "
                 f"mean={fmt_ns(a['total'] / a['n']):<9} "
                 f"p50={fmt_ns(pct(durs, .5))}")
 
