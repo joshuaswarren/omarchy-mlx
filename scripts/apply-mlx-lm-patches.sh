@@ -125,6 +125,7 @@ SERIES_PATCHES=(
   mlx-lm-nested-cachelist-uniform-quant.patch
   mlx-lm-inkling2-prefill-tiling.patch
   mlx-lm-inkling2-dflash2.patch
+  mlx-lm-dflash2-tree.patch
   mlx-lm-maya.patch
   mlx-lm-trackk-kv.patch
   mlx-lm-sealkv-prokv.patch
@@ -817,6 +818,7 @@ apply mlx-lm-inkling2-prefill-tiling.patch
 # 3 Vulkan-compatible mx.fast.metal_kernel dispatches with pure-MLX fallback,
 # common-script DraftVocabulary, and fixed-block binary plain-decode gate.
 apply mlx-lm-inkling2-dflash2.patch
+apply mlx-lm-dflash2-tree.patch
 # Keep request policies shared between the two generator APIs.
 cp "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
    "$ROOT/scripts/omarchy_drafter.py" "$SITE/mlx_lm/"

@@ -19,6 +19,10 @@ default (B) in ABBA order, for each gate setting. Check every target
 width from 2 to 8 against the same single-row context before timing.
 Use a release wheel without GPU profiling for this measurement.
 
+--tree-parity PROMPT --tokens N compares the seven-proposal tree to plain
+greedy on one prompt. It replays each ancestor path with a fresh target cache,
+so it checks isolation and token parity rather than packed target throughput.
+
 Done rules: every drafted run token-identical to plain decode, and 0 bit
 diffs between M=1 and M=8 rows. Draft+verify is greedy-exact by
 construction, so any divergence is a defect, not a slower kernel.
@@ -145,6 +149,8 @@ def main():
     ap.add_argument("--alignment-ab", default=None, help="drafter NAME to rerun with sample_from_anchor off")
     ap.add_argument("--slot-probe", default=None, help="prompt name: teacher-forced slot probe instead of timing")
     ap.add_argument("--verify-abba", choices=PROMPTS, help="fixed vs adaptive verification on one prompt")
+    ap.add_argument("--tree-parity", choices=PROMPTS,
+                    help="seven-node tree path-replay parity on one prompt (no timing; use --tokens 2..64)")
     ap.add_argument("--out", default=None, help="also append JSON lines here")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
@@ -156,6 +162,14 @@ def main():
             ap.error("--verify-abba requires a separate run")
         if args.tokens <= SKIP or args.rounds < 1:
             ap.error("--verify-abba requires more than four tokens and at least one round")
+        from mlx_provenance import require_match
+
+        print(require_match(), file=sys.stderr)
+    if args.tree_parity:
+        if args.verify_abba or args.slot_probe or args.alignment_ab or args.fp8_check:
+            ap.error("--tree-parity requires a separate run")
+        if not 2 <= args.tokens <= 64:
+            ap.error("--tree-parity requires --tokens between 2 and 64")
         from mlx_provenance import require_match
 
         print(require_match(), file=sys.stderr)
@@ -232,6 +246,21 @@ def run(args, trepo, trev, specs, out):
     for p, text in PROMPTS.items():
         enc = tok.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True)
         ids[p] = [int(i) for i in (enc["input_ids"] if hasattr(enc, "keys") else enc)]
+
+    if args.tree_parity:
+        from mlx_lm.generate import generate_step
+
+        pid = ids[args.tree_parity]
+        ref = [int(token) for token, _ in generate_step(
+            mx.array(pid), model, max_tokens=args.tokens)
+        ]
+        for name, d in drafts.items():
+            tokens, counts = tree_replay(model, d, pid, args.tokens)
+            ok, first = parity(tokens, ref)
+            record(kind="tree_replay", prompt=args.tree_parity, drafter=name,
+                   parity=ok and len(ref) == len(tokens) == args.tokens,
+                   first_diff=first, tokens=len(tokens), sha=sha16(tokens), **counts)
+        return rows
 
     def plain(pid, n):
         toks, t0 = [], None
@@ -333,6 +362,85 @@ def _last_tap(capture):
     """The block-readout last tap: the pre-norm out_raw readout when the
     capture armed it (loopahead builds), else the normed out."""
     return capture.get("out_raw", capture["out"])
+
+
+def tree_replay(model, drafter, prompt, limit):
+    """Parity oracle for real Inkling weights; target dispatch is path-by-path."""
+    import mlx.core as mx
+    from mlx_lm.models.omarchy_dflash2_tree import (
+        MAX_PROPOSALS,
+        VerificationTree,
+        greedy_commit,
+        replay_rows,
+    )
+
+    if not prompt or limit < 1 or drafter.block_size < 2:
+        raise ValueError("tree replay requires a prompt, a positive limit, and a drafter with >= 2 rows")
+    visits = set(drafter.target_layer_ids[:-1])
+    draft_cache = drafter.make_cache()
+
+    def capture_step(cache, tokens):
+        capture = {"tap_visits": visits, "taps": []}
+        logits = model(mx.array([tokens], dtype=mx.uint32), cache=cache, capture=capture)
+        taps = mx.concatenate(capture["taps"] + [_last_tap(capture)], axis=-1)
+        return logits, taps
+
+    def prefix_cache(*, ingest=False):
+        cache = model.make_cache()
+        prefix = prompt[:-1]
+        for start in range(0, len(prefix), 2048):
+            chunk = prefix[start:start + 2048]
+            if ingest:
+                _, taps = capture_step(cache, chunk)
+                drafter.observe(taps, draft_cache)
+                mx.eval([c.state for c in draft_cache])
+            else:
+                model(mx.array([chunk], dtype=mx.uint32), cache=cache)
+            mx.eval([c.state for c in cache])
+        return cache
+
+    def row(cache, token):
+        logits, taps = capture_step(cache, [token])
+        prediction = mx.argmax(logits[0, -1])
+        mx.eval(prediction, taps)
+        return int(prediction.item()), taps
+
+    anchor, ctx = row(prefix_cache(ingest=True), prompt[-1])
+    emitted = [anchor]
+    counts = dict(cycles=0, branched_cycles=0, target_rows=0, accepted_drafts=0)
+    for _ in range(limit - 1):
+        remaining = limit - len(emitted)
+        if not remaining:
+            break
+        # Every accepted draft is accompanied by one bonus token. Cap the
+        # proposal at remaining-1, and don't draft a final bonus-only step.
+        count = min(MAX_PROPOSALS, drafter.block_size - 1, remaining - 1)
+        if count:
+            tree = drafter.draft_tree(anchor, ctx, draft_cache, model, proposal_count=count)
+        else:
+            tree = VerificationTree((anchor,), (-1,))
+
+        def evaluate(path):
+            cache = prefix_cache()
+            # Replay only committed tokens plus this row's ancestors. No
+            # rotating KV or convolution state is rewound across siblings.
+            tokens = [prompt[-1]] + emitted[:-1] + list(path)
+            for token in tokens[:-1]:
+                mx.eval(model(mx.array([[token]], dtype=mx.uint32), cache=cache))
+            return row(cache, tokens[-1])
+
+        results = replay_rows(tree, evaluate)
+        commit = greedy_commit(tree, [prediction for prediction, _ in results])
+        accepted = commit.rows[1:]
+        emitted.extend(tree.tokens[i] for i in accepted)
+        anchor = commit.next_token
+        emitted.append(anchor)
+        ctx = mx.concatenate([results[i][1] for i in commit.rows], axis=1)
+        counts["cycles"] += 1
+        counts["branched_cycles"] += tree.parents[1:] != tuple(range(len(tree.tokens) - 1))
+        counts["target_rows"] += len(tree.tokens)
+        counts["accepted_drafts"] += len(accepted)
+    return emitted, counts
 
 
 def probe(args, mx, model, pid, plain, drafts, make_prompt_cache, record):
