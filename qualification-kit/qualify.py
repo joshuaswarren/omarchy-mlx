@@ -478,6 +478,20 @@ def run_benchmark(args, work, env, py, wheel):
     return result
 
 
+def ane_smoke_argv(py, mac):
+    """The `ane` step command. On a Mac it is the bundled coreml_smoke.py;
+    on Linux it is `omarchy-ane-smoke` from the venv's bin when the wheel
+    ships it, else the bare name on PATH (the omarchy-ane-dkms driver's own
+    script) so a machine without the new wheel entry point still reports
+    the driver's real answer instead of 127."""
+    if mac:
+        return [py, str(BENCH.parent / 'coreml_smoke.py')]
+    venv_smoke = Path(py).parent / 'omarchy-ane-smoke'
+    if venv_smoke.is_file():
+        return [str(venv_smoke), '--timeout', '60']
+    return ['omarchy-ane-smoke', '--timeout', '60']
+
+
 def run(args, work, mac, env, r):
     if args.icd:
         env.update(VK_DRIVER_FILES=str(args.icd), VK_ICD_FILENAMES=str(args.icd))
@@ -495,8 +509,7 @@ def run(args, work, mac, env, r):
     code = 'import mlx.core as mx; mx.set_default_device(mx.gpu); exec(open("correctness.py").read())'
     rc, out = command([py, '-c', code], env, 100, BENCH.parent)
     failed = correctness_checks(rc, out, r)
-    ane = [py, BENCH.parent / 'coreml_smoke.py'] if mac else \
-        [str(Path(py).parent / 'omarchy-ane-smoke'), '--timeout', '60']
+    ane = ane_smoke_argv(py, mac)
     rc, out = command(ane, env, 105, work)
     r['ane'] = ane_result(rc, read_json(out), mac)
     if rc not in (0, 1, 2, 127):

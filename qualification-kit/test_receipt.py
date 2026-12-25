@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import qualify
-from qualify import ane_result, benchmark_result, counts
+from qualify import ane_result, ane_smoke_argv, benchmark_result, counts
 
 from scripts import bench_decode, mlx_provenance
 
@@ -79,6 +79,42 @@ class ReceiptTest(unittest.TestCase):
         self.assertEqual(summary['reason'], 'ane_unavailable')
         self.assertNotIn('someone', repr(summary))
         self.assertEqual(ane_result(1, {'ane': 'mismatch', 'error': '/x'}, False)['reason'], 'ane_mismatch')
+
+    def test_ane_argv_prefers_the_venv_script_then_path(self):
+        # The kit's `ane` step must run the wheel's own omarchy-ane-smoke
+        # when the venv has it, but fall back to the bare PATH name when the
+        # pinned wheel predates the entry point - a hardcoded venv path would
+        # answer 127 unavailable on every Linux run.
+        with tempfile.TemporaryDirectory() as td:
+            bindir = Path(td) / 'bin'
+            bindir.mkdir()
+            py = str(bindir / 'python')
+            (bindir / 'python').touch()
+            self.assertEqual(ane_smoke_argv(py, False),
+                             ['omarchy-ane-smoke', '--timeout', '60'])
+            (bindir / 'omarchy-ane-smoke').touch()
+            self.assertEqual(ane_smoke_argv(py, False),
+                             [str(bindir / 'omarchy-ane-smoke'), '--timeout', '60'])
+        mac_argv = ane_smoke_argv('/x/bin/python', True)
+        self.assertEqual(mac_argv[0], '/x/bin/python')
+        self.assertTrue(mac_argv[1].endswith('coreml_smoke.py'))
+
+    def test_wheel_entry_point_chain_is_complete(self):
+        # The console script reaches a built wheel only if every link holds:
+        # the setup.py patch names it, prepare-mlx.sh applies that patch, and
+        # the module it points at exists and defines main(). A dropped link
+        # must fail here, not at a wheel install weeks later.
+        root = Path(__file__).resolve().parent.parent
+        patch = root / 'patches' / 'mlx-omarchy-ane-smoke-entry.patch'
+        self.assertTrue(patch.is_file())
+        text = patch.read_text()
+        self.assertIn('console_scripts', text)
+        self.assertIn('omarchy-ane-smoke = mlx._omarchy_ane_smoke:main', text)
+        self.assertIn('mlx-omarchy-ane-smoke-entry.patch',
+                      (root / 'scripts' / 'prepare-mlx.sh').read_text())
+        module = root / 'overlay' / 'python' / 'mlx' / '_omarchy_ane_smoke.py'
+        self.assertTrue(module.is_file())
+        self.assertRegex(module.read_text(), r'def main\(')
         good = {'ane': 'match', 'errors': 0, 'calls': 20, 'sha256': 'a' * 64, 'golden_sha256': 'a' * 64}
         self.assertEqual(ane_result(0, good, False)['status'], 'pass')
         self.assertEqual(ane_result(0, dict(good, calls=19), False)['status'], 'fail')
