@@ -354,6 +354,8 @@ class QueryCliTests(SnapshotTestCase):
             {"n": 512, "median_ms": 10 ** 400},
             {"n": 512, "min_ms": float("nan")},
             {"n": 512, "max_ms": float("inf")},
+            {"n": 512, "tflops": float("nan")},
+            {"n": 512, "tflops": float("inf")},
             {"n": 512, "tflops": 12.5},
         ]
         with open(self.snapshot / "latest.jsonl", "ab") as fh:
