@@ -58,6 +58,14 @@
         "FastRopeNormBF16W128"
       ]
     },
+    "norm-add-norm": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "norm+add(+norm) fold matches the separate kernels bit-exactly",
+      "kernels": [
+        "NormAddBF16",
+        "NormAddNormBF16"
+      ]
+    },
     "rms-norm-sandwich": {
       "binary": "omarchy_fast_ops_tests",
       "case": "rms_norm_sandwich is bit-exact against the composed norms",

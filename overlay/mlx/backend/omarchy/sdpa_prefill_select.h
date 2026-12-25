@@ -163,6 +163,20 @@ inline bool sdpa_causal_flash_regsm_requested(
       std::strstr(device_name, "Apple") != nullptr;
 }
 
+// Dispatch decision for the PLAIN_KV twins of the KV_HEADS=1 Q_CHUNK=8 causal
+// flash kernels (K and V read with plain indexing instead of coopMatLoad,
+// bit-identical). Unset selects them on G13G, the part they are measured on;
+// "1" forces them on any part, any other value disables them. Pure.
+inline bool sdpa_causal_flash_plain_kv_requested(
+    const char* env,
+    const char* device_name) {
+  if (env != nullptr) {
+    return std::strcmp(env, "1") == 0;
+  }
+  return device_name != nullptr &&
+      std::strstr(device_name, "G13G") != nullptr;
+}
+
 // Dispatch decision for the shared-KV 256-thread causal flash prefill kernel
 // (SdpaCausalFlashCoopmatBF16Steel, shaders/sdpa_prefill_flash_steel.comp):
 // 8 subgroups cover 64 query rows per workgroup, cooperatively staging 24-key

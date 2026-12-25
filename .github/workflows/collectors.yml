@@ -54,6 +54,16 @@ jobs:
       - run: python scripts/test_collect.py
       - run: python scripts/test_collect_macos.py
       - run: python scripts/test_m5_perf_diag.py
+      # The other stdlib-only tests that live beside the script they test.
+      # `pytest tests` does not collect scripts/, so each one is named here;
+      # tests/test_collectors_workflow.py fails when a new one is left out.
+      - run: python scripts/test_adapter_switch_request_key.py
+      - run: python scripts/test_patch_mlx_lm_adapter_switch.py
+      - run: python scripts/test_ane_soc_from_collect.py
+      - run: python scripts/test_earnings22_seam_merge.py
+      - run: python scripts/test_patch_gdn_conv_delta.py
+      - run: python scripts/test_refresh_decode_leaderboard.py
+      - run: python scripts/test_refresh_decode_leaderboard_prose.py
       - run: python -m unittest discover -s tests -p test_mlx_provenance.py
       - run: python -W error::ResourceWarning -m unittest discover -s tests -p test_qualification_reference_bounds.py
       - run: python scripts/bench_matrix.py --self-test
@@ -152,6 +162,7 @@ jobs:
             tests/test_mlx_lm_inkling2_loopahead.py \
             tests/test_mlx_lm_load_global_scale.py \
             tests/test_mlx_lm_trackk_kv.py \
+            tests/test_peft_adapter_parity.py \
             --junitxml="$RUNNER_TEMP/installer-cpu.xml"
           # pytest returns success for an all-skipped run. The speculative
           # file gates its TOY/ROUTE subprocess cases on mlx.core and
@@ -167,8 +178,8 @@ jobs:
           import xml.etree.ElementTree as ET
 
           cases = ET.parse(sys.argv[1]).findall(".//testcase")
-          if len(cases) != 78 or any(case.find("skipped") is not None for case in cases):
-              sys.exit("Expected one host-offset, two BitLinear, sixteen speculative-lookup, six maya-generation, eight omarchy-shortlist, two transformers-advisory, one chat-torch-free, twenty kv-presize, two nested KV, two tiled prefill, four inkling2 q8 KV, six inkling2 LoopAhead, two global-scale load and six trackk-kv CPU regressions")
+          if len(cases) != 86 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Expected one host-offset, two BitLinear, eighteen speculative-lookup, six maya-generation, eight omarchy-shortlist, two transformers-advisory, one chat-torch-free, twenty kv-presize, two nested KV, two tiled prefill, four inkling2 q8 KV, six inkling2 LoopAhead, two global-scale load, six trackk-kv and six PEFT adapter parity CPU regressions")
           PY
       # The rank-3 port is reshape and gather on mlx arrays. It needs no
       # Vulkan device. The installer step above leaves mlx[cpu] installed

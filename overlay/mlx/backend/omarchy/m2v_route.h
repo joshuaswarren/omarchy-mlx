@@ -105,6 +105,9 @@ struct M2vPushRegion {
 struct M2vReflection {
   std::string name;  // the entry point name inside the module
   bool uses_cooperative_matrix{false};
+  // The OpCapability names the module declares; every capability that
+  // requires a device feature must map onto M2vDeviceFeatures.
+  std::vector<std::string> capabilities;
   // Fixed workgroup size when the module declares one.
   std::optional<std::array<int, 3>> workgroup_size;
   // The three spec constant ids for x, y, z when the size is
@@ -132,6 +135,23 @@ std::string aot_dir();
 // std::runtime_error naming the field on a malformed document.
 M2vReflection parse_reflection(const std::string& json);
 
+// The device features a module's declared SPIR-V capabilities can
+// require (SPIR-V for Vulkan maps each capability onto a feature or
+// extension): the logical device enables exactly these fields, so a
+// module that needs one the device lacks must be refused (#2763).
+struct M2vDeviceFeatures {
+  bool shader_int8{false};
+  bool shader_int16{false};
+  bool shader_int64{false};
+  bool shader_float16{false};
+  bool shader_float64{false};
+  bool storage_buffer_16bit_access{false};
+  bool variable_pointers{false};
+  bool variable_pointers_storage_buffer{false};
+  bool vulkan_memory_model{false};
+  bool cooperative_matrix{false};
+};
+
 // Dispatch-time check of a resolved module against what the encoder will
 // bind: every argument a storage buffer at its own position, a push
 // constant block inside the shared pipeline layout whose regions
@@ -139,13 +159,17 @@ M2vReflection parse_reflection(const std::string& json);
 // |cooperative_matrix_f32_8| is the device fact from CapabilityReport: an
 // 8x8x8 all-fp32 subgroup-scope cooperative-matrix shape is advertised, the
 // only shape family the clspv lowering emits.
+// |features| is the set the logical device enables; a declared OpCapability
+// needing one that is off, or one the route does not know, refuses the
+// dispatch so the kernel falls back to the translator.
 // Returns an empty string when the dispatch is safe, else the reason the
 // metal2vk route must not run this module.
 std::string validate_dispatch(
     const M2vReflection& reflection,
     size_t binding_count,
     const std::array<uint32_t, 3>& threadgroup,
-    bool cooperative_matrix_f32_8);
+    bool cooperative_matrix_f32_8,
+    M2vDeviceFeatures features = {});
 
 // Writes the push-constant words a clspv module reads into |data| (|size|
 // bytes, zeroed by the caller). The offset regions stay zero because the

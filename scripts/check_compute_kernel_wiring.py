@@ -19,8 +19,11 @@ This gate re-derives those sets from the tree and fails when:
   3. an omarchy_shader() target is never returned by any row (counts drift);
   4. a referenced value has no dispatch row and is not a sentinel (Custom,
      Count): create_pipeline() would throw invalid_argument at runtime;
-  5. a target name ending in _r<N> lacks -DROWS_PER_SLOT=<N> on its build
-     line (spec-constant/name drift).
+  5. a target name ending in _r<N> has missing, conflicting, or incorrect
+     -DROWS_PER_SLOT defines (spec-constant/name drift);
+  6. a shader_bytes() row pairs one blob with the size of another: the module
+     is cut short, or read past its end;
+  7. an omarchy_shader() target names a missing literal shader source.
 
 INFO only (exit 0): declared values with no dispatch row and no reference.
 These are dead entries kept for the append-only GPU-profile id convention;
@@ -56,6 +59,7 @@ REF_RE = re.compile(r"ComputeKernel::([A-Za-z_]\w*)")
 SWITCH_HEAD_RE = re.compile(r"ShaderBytes shader_bytes\(ComputeKernel kernel\) \{")
 CASE_RE = re.compile(r"case ComputeKernel::([A-Za-z_]\w*):")
 RETURN_RE = re.compile(r"return \{\s*(\w+),")
+BLOB_SIZE_RE = re.compile(r"return\s*\{\s*(\w+),\s*(\w+)_size\s*\}")
 SHADER_RE = re.compile(r"omarchy_shader\(\s*(\w+)\s+([^)]*)\)")
 ROWS_PER_SLOT_RE = re.compile(r"_r(\d+)$")
 
@@ -370,15 +374,34 @@ def main():
             "(create_pipeline would throw):\n    " +
             "\n    ".join("%s (e.g. %s)" % (v, refs[v][0]) for v in unbacked))
 
-    bad_spec = []
+    bad_spec, missing_sources = [], []
     for name, defs in sorted(targets.items()):
+        source, *flags = [arg.strip('"') for arg in defs.split()] or [""]
+        # shortcut: check literal shader paths; use CMake's output if generated sources need checking.
+        if source.startswith("shaders/") and not (omarchy / source).is_file():
+            missing_sources.append(f"{name} -> {source}")
         m = ROWS_PER_SLOT_RE.search(name)
-        if m and "-DROWS_PER_SLOT=%s" % m.group(1) not in defs:
-            bad_spec.append("%s: missing -DROWS_PER_SLOT=%s" % (name, m.group(1)))
+        if m:
+            expected = f"-DROWS_PER_SLOT={m[1]}"
+            if [flag for flag in flags if flag.startswith("-DROWS_PER_SLOT=")] != [expected]:
+                bad_spec.append(f"{name}: expected exactly one {expected}")
     if bad_spec:
         failures.append(
             "_r<N> shader targets with wrong ROWS_PER_SLOT spec constant:\n    " +
             "\n    ".join(bad_spec))
+
+    if missing_sources:
+        failures.append(
+            "omarchy_shader targets with no source file:\n    " +
+            "\n    ".join(missing_sources))
+
+    wrong_size = [
+        "%s with %s_size" % (blob, size)
+        for blob, size in BLOB_SIZE_RE.findall(cpp_text) if blob != size]
+    if wrong_size:
+        failures.append(
+            "dispatch rows with the size of another blob:\n    " +
+            "\n    ".join(wrong_size))
 
     dead = sorted(declared - set(covered) - set(break_only) - set(refs))
     dead = [v for v in dead if v not in SENTINELS]

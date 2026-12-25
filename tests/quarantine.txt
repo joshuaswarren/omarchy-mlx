@@ -37,9 +37,9 @@ tests/test_apply_mlxlm_series.py::test_series_markers_per_line[0.32.0]
 tests/test_server_logprob_skip.py::TestWiring::test_apply_script_skips_on_0313
 tests/test_server_logprob_skip.py::TestWiring::test_apply_script_applies_on_032
 
-# Red 6x across 2 PR branches, 2026-11-26 -> 11-28: the real-tree wiring
-# gate red on unrelated overlay edits; green on main at f6fc1ab.
-tests/test_compute_kernel_wiring.py::ComputeKernelWiringGate::test_real_tree_is_wired
+# (removed: test_real_tree_is_wired is a text scan of the tree, not a
+# flake. Red means a kernel is wired wrong on that branch, and the mute
+# hid that from CI.)
 
 # (removed: G17C drift was real, not stale-base flake — fixed by adding
 # G17C to word_route in mlx-lm-greedy-prune.patch; unquarantined so the

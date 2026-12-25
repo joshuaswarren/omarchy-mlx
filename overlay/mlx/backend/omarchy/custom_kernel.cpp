@@ -43,6 +43,7 @@
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/m2v_route.h"
+#include "mlx/backend/omarchy/msl_barrier.h"
 #include "mlx/backend/omarchy/unsupported.h"
 
 #include "translation_version.h"
@@ -2585,9 +2586,7 @@ void translate_header(std::string& header) {
   // such qualifier and glslang rejects it, so drop it (2026-10-08
   // KernelRecheck). Header-only: `inline` stays a legal body identifier.
   replace_word(header, "inline", "");
-  replace_all(
-      header, "threadgroup_barrier(mem_flags::mem_threadgroup)", "barrier()");
-  replace_all(header, "threadgroup_barrier(mem_flags::mem_device)", "barrier()");
+  header = omarchy::lower_msl_barriers(header);
   replace_all(header, "simd_sum", "subgroupAdd");
   replace_all(header, "simd_max", "subgroupMax");
   replace_all(header, "simd_min", "subgroupMin");
@@ -3946,8 +3945,7 @@ Translation translate_msl(
   replace_all(body, "metal::fast::", "");
   replace_all(body, "metal::", "");
   map_numeric_limits(body);
-  replace_all(body, "threadgroup_barrier(mem_flags::mem_threadgroup)", "barrier()" );
-  replace_all(body, "threadgroup_barrier(mem_flags::mem_device)", "barrier()");
+  body = omarchy::lower_msl_barriers(body);
   replace_all(body, "simd_sum", "subgroupAdd");
   replace_all(body, "simd_prefix_inclusive_sum", "subgroupInclusiveAdd");
   replace_all(body, "simd_prefix_exclusive_sum", "subgroupExclusiveAdd");
@@ -4643,6 +4641,10 @@ Translation translate_msl(
     glsl << "#extension GL_KHR_shader_subgroup_basic : require\n"
          << "#extension GL_KHR_shader_subgroup_arithmetic : require\n"
          << "#extension GL_KHR_shader_subgroup_shuffle : require\n";
+  }
+  if (omarchy::uses_scoped_barrier(body) ||
+      omarchy::uses_scoped_barrier(header)) {
+    glsl << "#extension GL_KHR_memory_scope_semantics : require\n";
   }
   glsl << "#define __FAST_MATH__ " << (compile_mode == 2 ? 1 : 0) << "\n";
   // MSL kernels use the C math-huge-value identifiers freely
@@ -5412,15 +5414,31 @@ void CustomKernel::eval_gpu(
     try {
       m2v_attempted = true;
       const auto& module = m2v::cached_module(source_, entry_name);
+      const auto& m2v_caps = encoder.device().hardware_capabilities();
+      m2v::M2vDeviceFeatures m2v_features;
+      m2v_features.shader_int8 = m2v_caps.shader_int8;
+      m2v_features.shader_int16 = m2v_caps.shader_int16;
+      m2v_features.shader_int64 = m2v_caps.shader_int64;
+      m2v_features.shader_float16 = m2v_caps.shader_float16;
+      m2v_features.storage_buffer_16bit_access =
+          m2v_caps.storage_buffer_16bit_access;
+      m2v_features.variable_pointers = m2v_caps.variable_pointers;
+      m2v_features.variable_pointers_storage_buffer =
+          m2v_caps.variable_pointers_storage_buffer;
+      m2v_features.vulkan_memory_model = m2v_caps.vulkan_memory_model;
+      m2v_features.cooperative_matrix =
+          m2v_caps.cooperative_matrix_f32_8 || m2v_caps.cooperative_matrix_bf16 ||
+          m2v_caps.cooperative_matrix_s8_16 ||
+          m2v_caps.cooperative_matrix_s8_m8n16k32 ||
+          !m2v_caps.cooperative_matrix_shapes.empty();
       const std::string problem = m2v::validate_dispatch(
           module.reflection,
           bindings.size(),
           {static_cast<uint32_t>(local_x),
            static_cast<uint32_t>(local_y),
            static_cast<uint32_t>(local_z)},
-          encoder.device()
-              .hardware_capabilities()
-              .cooperative_matrix_f32_8);
+          m2v_caps.cooperative_matrix_f32_8,
+          m2v_features);
       if (!problem.empty()) {
         throw std::runtime_error(problem);
       }

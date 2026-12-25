@@ -20,6 +20,7 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <random>
 #include <string>
 #include <tuple>
 #include <unordered_set>
@@ -4277,9 +4278,11 @@ TEST_CASE("eager q4 prefill swiglu load-ahead tiles are bit-exact") {
   set_compile_mode(CompileMode::disabled);
   // Same k order as the shipped tile; only the activation reads differ. The twin
   // returns NaN if a lane holds other matrix cells than it expects, which fails here.
+  // Several column tiles and K steps, not a model's width: a runner without the tile
+  // spends the whole case in the separate steps (39 s of the CI gate at 9728 x 2560).
   using K = omarchy::ComputeKernel;
-  const int k = 2560;
-  const int n = 9728;
+  const int k = 320;
+  const int n = 640;
   auto gate = make_linear(n, k, bfloat16, stream);
   auto up = make_linear(n, k, bfloat16, stream);
   setenv("MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU", "1", 1);
@@ -7036,6 +7039,157 @@ TEST_CASE("fused add+rmsnorm pair matches composed path bit-exactly") {
     }
   }
   unsetenv("MLX_OMARCHY_ADD_NORM_FUSE");
+}
+
+namespace {
+// bf16 row from raw bits: normal values times `scale`, fixed seed.
+array norm_add_row(int width, uint32_t seed, float scale, bool specials) {
+  std::mt19937 gen(seed);
+  std::normal_distribution<float> dist(0.0f, scale);
+  std::vector<uint16_t> bits(width);
+  for (auto& b : bits) {
+    float v = dist(gen);
+    uint32_t u;
+    std::memcpy(&u, &v, sizeof(u));
+    b = static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+  }
+  if (specials) {
+    bits[3] = 0x8000; // -0.0
+    bits[5] = 0x7fc1; // NaN with a payload
+    bits[7] = 0x7f80; // +inf
+  }
+  return view(array(bits.data(), Shape{1, 1, width}, uint16), bfloat16);
+}
+
+// The raw words: NaN payloads and the sign of zero count too.
+void expect_same_words(const array& a, const array& b, Stream stream) {
+  expect_bit_exact(view(a, uint16, stream), view(b, uint16, stream), stream);
+}
+} // namespace
+
+TEST_CASE("norm+add(+norm) fold matches the separate kernels bit-exactly") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  constexpr int kLayers = 4;
+  for (int width : {1536, 1152, 1000, 513}) {
+    for (bool next : {true, false}) {
+      for (bool residual_first : {true, false}) {
+        for (int kind = 0; kind < 4; ++kind) {
+          const float scale = std::array<float, 4>{1.0f, 1e-3f, 3e4f, 1.0f}[kind];
+          std::vector<array> x, r, w1, w2;
+          for (int l = 0; l < kLayers; ++l) {
+            const uint32_t s = 1000u * kind + 10u * l;
+            x.push_back(norm_add_row(width, s + 1, scale, false));
+            r.push_back(norm_add_row(width, s + 2, 4.0f * scale, kind == 3 && l == 2));
+            w1.push_back(reshape(norm_add_row(width, s + 3, 1.0f, false), {width}));
+            w2.push_back(reshape(norm_add_row(width, s + 4, 1.0f, false), {width}));
+          }
+          for (auto* group : {&x, &r, &w1, &w2}) {
+            eval(*group);
+          }
+          sync_stream(stream);
+          auto forward = [&]() {
+            std::vector<array> outs;
+            array h = x[0];
+            for (int l = 0; l < kLayers; ++l) {
+              array p = fast::rms_norm(next ? h : x[l], w1[l], 1e-6, stream);
+              array s = residual_first ? add(r[l], p, stream) : add(p, r[l], stream);
+              outs.push_back(s);
+              if (next) {
+                h = fast::rms_norm(s, w2[l], 1e-5, stream);
+                outs.push_back(h);
+              }
+            }
+            return outs;
+          };
+          auto run = [&](uint64_t& dispatches) {
+            auto outs = forward();
+            const uint64_t before = counters().vk_compute_dispatches.load();
+            eval(outs);
+            sync_stream(stream);
+            dispatches = counters().vk_compute_dispatches.load() - before;
+            return outs;
+          };
+          uint64_t separate = 0, first = 0, replayed = 0;
+          setenv("MLX_OMARCHY_NORM_ADD_NORM", "0", 1);
+          auto baseline = run(separate);
+          setenv("MLX_OMARCHY_NORM_ADD_NORM", "1", 1);
+          auto candidate = run(first);
+          // Asked after the eval: environment reads are cached per eval.
+          const bool folds = omarchy::norm_add_fold_enabled(stream, width, 1);
+          auto again = run(replayed); // through the plan cache
+          INFO("width ", width, " next ", next, " residual_first ", residual_first, " kind ", kind, " separate ", separate, " folded ", first, " ", replayed);
+          if (folds) {
+            CHECK_EQ(first, uint64_t(kLayers));
+            CHECK_EQ(replayed, uint64_t(kLayers));
+            CHECK_GT(separate, first);
+          } else {
+            CHECK_EQ(first, separate);
+          }
+          for (size_t i = 0; i < baseline.size(); ++i) {
+            INFO("output ", i);
+            expect_same_words(baseline[i], candidate[i], stream);
+            expect_same_words(baseline[i], again[i], stream);
+          }
+        }
+      }
+    }
+  }
+  unsetenv("MLX_OMARCHY_NORM_ADD_NORM");
+}
+
+TEST_CASE("norm+add fold leaves a first norm with another reader alone") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const int width = 1536;
+  array x = norm_add_row(width, 1, 1.0f, false);
+  array r = norm_add_row(width, 2, 4.0f, false);
+  array w = reshape(norm_add_row(width, 3, 1.0f, false), {width});
+  eval({x, r, w});
+  sync_stream(stream);
+  setenv("MLX_OMARCHY_NORM_ADD_NORM", "0", 1);
+  array p0 = fast::rms_norm(x, w, 1e-6, stream);
+  array s0 = add(r, p0, stream);
+  eval({s0, p0});
+  sync_stream(stream);
+  setenv("MLX_OMARCHY_NORM_ADD_NORM", "1", 1);
+  SUBCASE("the first norm is an output of the same eval") {
+    array p = fast::rms_norm(x, w, 1e-6, stream);
+    array s = add(r, p, stream);
+    eval({s, p});
+    sync_stream(stream);
+    expect_same_words(s0, s, stream);
+    expect_same_words(p0, p, stream);
+  }
+  SUBCASE("the caller reads the first norm in a later eval") {
+    array p = fast::rms_norm(x, w, 1e-6, stream);
+    array s = add(r, p, stream);
+    eval({s});
+    sync_stream(stream);
+    array later = add(p, p, stream);
+    array expected = add(p0, p0, stream);
+    eval({later, expected});
+    sync_stream(stream);
+    expect_same_words(s0, s, stream);
+    expect_same_words(expected, later, stream);
+  }
+  SUBCASE("the add reads the first norm twice") {
+    array p = fast::rms_norm(x, w, 1e-6, stream);
+    array s = add(p, p, stream);
+    array expected = add(p0, p0, stream);
+    eval({s, expected});
+    sync_stream(stream);
+    expect_same_words(expected, s, stream);
+  }
+  unsetenv("MLX_OMARCHY_NORM_ADD_NORM");
 }
 
 TEST_CASE("fused rmsnorm+rmsnorm pair128 matches solo dispatches bit-exactly") {

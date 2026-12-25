@@ -624,6 +624,8 @@ inline uint32_t coopmat_tile_rows(
   // threads/core) suffices.
   if (allow_rows64 && qmm_coopmat_rows64_requested(caps) &&
       matrix_m >= 128u) {
+    const uint32_t rows64_threads =
+        qmm_coopmat_sg4_requested(caps) ? 128u : 64u;
     uint32_t m_groups_64 = (matrix_m + 63u) / 64u;
     const bool max_class_sg4 =
         (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
@@ -631,9 +633,11 @@ inline uint32_t coopmat_tile_rows(
     uint32_t r64_per_core = (per_core != 0u && max_class_sg4)
         ? std::min(per_core, 4u)
         : per_core;
-    if (cores == 0u || r64_per_core == 0u ||
-        static_cast<uint64_t>(m_groups_64) * n_groups >=
-            static_cast<uint64_t>(cores) * r64_per_core) {
+    if (caps.max_compute_work_group_invocations >= rows64_threads &&
+        caps.max_compute_work_group_size[0] >= rows64_threads &&
+        (cores == 0u || r64_per_core == 0u ||
+         static_cast<uint64_t>(m_groups_64) * n_groups >=
+             static_cast<uint64_t>(cores) * r64_per_core)) {
       return 64u;
     }
   }

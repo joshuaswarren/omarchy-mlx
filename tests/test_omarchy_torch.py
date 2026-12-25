@@ -641,6 +641,51 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         got = np.array(ATEN_TABLE["threshold"](mx.zeros((2,)), 0.0, -3.0))
         self.assertTrue((got == -3.0).all(), got)
 
+    def test_elu_selu_celu_activations(self):
+        """PT-AL-a: the wheel backend lowers the ELU activation family —
+        aten.elu, aten.selu, aten.celu — with the correct alpha / scale /
+        input_scale parameters per the aten spec, fp32/bf16 parity against
+        the aten CPU ops."""
+        import mlx.core as mx
+        import torch
+
+        from mlx.omarchy_torch import ATEN_TABLE
+        x = torch.tensor([[-6.0, -2.0, -0.25, 0.0], [0.5, 1.0, 4.0, -0.001]])
+        cases = [
+            ("elu", torch.ops.aten.elu.default, (x,)),
+            ("elu", torch.ops.aten.elu.default, (x, 2.0)),
+            ("elu", torch.ops.aten.elu.default, (x, 1.5, 1.2, 0.8)),
+            ("selu", torch.ops.aten.selu.default, (x,)),
+            ("celu", torch.ops.aten.celu.default, (x,)),
+            ("celu", torch.ops.aten.celu.default, (x, 2.5)),
+        ]
+        np = __import__("numpy")
+        for name, aten_fn, args in cases:
+            lowering = ATEN_TABLE[name]
+            for dtype in (torch.float32, torch.bfloat16):
+                targs = [a.to(dtype) if torch.is_tensor(a) else a
+                         for a in args]
+                margs = [
+                    mx.array(a.float().numpy()).astype(
+                        mx.float32 if dtype == torch.float32 else mx.bfloat16)
+                    if torch.is_tensor(a) else a for a in targs
+                ]
+                ref = aten_fn(*targs)
+                got = torch.from_numpy(
+                    np.array(lowering(*margs).astype(mx.float32)))
+                tol = dict(atol=1e-6, rtol=1e-5) if dtype == torch.float32 \
+                    else dict(atol=1e-2, rtol=1e-2)
+                self.assertTrue(
+                    torch.allclose(got, ref.float(), **tol),
+                    (name, dtype, float((got - ref.float()).abs().max())))
+        # selu/celu scale constants: selu scales by 1.0507..., celu matches
+        # elu's scale but applies alpha on the celu branch.
+        got_selu = np.array(ATEN_TABLE["selu"](
+            mx.array([[-3.0, 0.5]], dtype=mx.bfloat16)).astype(mx.float32))
+        ref_selu = torch.ops.aten.selu.default(
+            torch.tensor([[-3.0, 0.5]])).numpy()
+        self.assertTrue(np.allclose(got_selu, ref_selu, atol=1e-2), got_selu)
+
 
     def test_dir_stack_split(self):
         """Q-60: the wheel backend lowers the directional stack/split

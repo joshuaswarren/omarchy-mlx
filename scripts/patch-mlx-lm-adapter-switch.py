@@ -22,13 +22,21 @@ ModelProvider so:
   PEFT scaling is lora_alpha / r, or lora_alpha / sqrt(r) with use_rslora, and
   rank_pattern / alpha_pattern apply per module. A PEFT option or tensor that
   this path cannot reproduce is an error, never a partly applied adapter.
+- An adapter saved again to the same path, or a symlink in the path that points
+  somewhere new, is read again on its next request, and does not share
+  prompt-cache entries with the old weights. If the new files are broken or
+  gone, the request is an error. PEFT writes the weights
+  before the config, so a load that finds new weights next to an older config
+  waits up to 3 s for the config. A stable pair loads after that wait;
+  files still changing are refused. Renaming a finished directory into place
+  needs no wait.
 - Full fine-tune adapters (fine_tune_type == "full") fall back to _load().
 - Invalid/missing adapters fail atomically without mutating the active model.
 - Kill switch: MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0 restores upstream reload.
 
-Supports both the mlx-lm 0.31.3 and 0.32.x server.py shapes.
-Idempotent; upgrades the mlx-lm-format-only version of this patch in place;
-refuses unrecognized content. Usage: patch <venv>
+Supports the mlx-lm 0.31.3 and 0.32.0 server.py shapes.
+Idempotent; upgrades earlier versions of this patch in place; refuses
+unrecognized content. Usage: patch <venv>
 """
 
 import glob
@@ -37,10 +45,20 @@ import sys
 
 MARKER = "class _OmarchyAdapterRegistry:"
 
-# sha256 of the HELPER_BLOCK an earlier version of this patch wrote (mlx-lm
-# adapter format only): an upgrade replaces that block with the one below.
-PREVIOUS_HELPER_SHA256 = (
-    "2c382342915f30b50ab4e9588bde80c9d1b09dbf72889bbe3f19c80bd98c0a66"
+# sha256 of HELPER_BLOCK + LOAD_NEW as earlier versions of this patch wrote
+# them: an upgrade replaces both blocks with the ones below.
+PREVIOUS_BLOCKS_SHA256 = (
+    # mlx-lm adapter format only
+    "d386e1a3642dd1328ea787fce25b2980ad30feb0baf41d59fb777b2dfed44295",
+    # PEFT adapters; resident adapters keyed on their path alone
+    "8b1c3c955da0992d56028b436add54b5ac67c5d41ed7dd0c67683ecd25c8f0d1",
+    # an open batch checks the files its adapter was loaded from, not the request's path
+    "9df653d6d9728549ea94a4f93a7b89f541d3d412694811878eb757bd277c356b",
+    # request-path batch keys, but the config wait has no per-request deadline
+    "32592fb23774739715b4aa9792b50696af546d8f3b876ef6b9f1ed6633ad251e",
+    # bounded config wait, before full reloads checked their version;
+    # before rejecting empty weights and nonboolean PEFT mode flags.
+    "8b5ccb9b5b476c1e743d3c3d45db3e6bdd3aed93f7dbda90a386efb81e5ba59a",
 )
 
 HELPER_BLOCK = '''import math as _math_adapter_switch
@@ -65,7 +83,66 @@ def _normalize_adapter_key(adapter_path: Optional[str]) -> Optional[str]:
     text = str(adapter_path).strip()
     if not text:
         return None
-    return _os_adapter_switch.path.realpath(_os_adapter_switch.path.expanduser(text))
+    text = _os_adapter_switch.path.expanduser(text)
+    try:
+        return _os_adapter_switch.path.realpath(text)
+    except OSError:
+        # A relative path after the working directory was deleted. The batch check has
+        # no handler for errors, so leave it to load() to report the missing adapter.
+        return text
+
+
+def _adapter_version(adapter_key: str) -> Tuple[Any, ...]:
+    """Identify the adapter files on disk, to notice an adapter saved again in place."""
+    version = []
+    for name in (
+        "adapter_config.json",
+        "adapter_model.safetensors",
+        "adapters.safetensors",
+    ):
+        try:
+            st = _os_adapter_switch.stat(_os_adapter_switch.path.join(adapter_key, name))
+        except OSError:
+            version.append(None)
+        else:
+            version.append((st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(version)
+
+
+# Longer than the longest gap seen between the two writes of one PEFT save (2.5 s
+# on an overloaded host; the usual gap is about 2 ms).
+_PEFT_CONFIG_WAIT_S = 3.0
+
+
+def _settled_adapter_version(adapter_key: str) -> Tuple[Any, ...]:
+    """_adapter_version, once a PEFT save in progress has written its config.
+
+    save_pretrained writes the weights, then the config. In between, the new
+    weights sit next to the old config, and nothing changes while they load. A copy
+    can leave the weights newer for good, so only new weights are worth a wait.
+    The deadline is per request, not per version: a writer replacing the weights
+    repeatedly must not keep the generation worker waiting. The version returned
+    is the one that was checked: a save that starts later changes it, and the
+    load then fails.
+    """
+    deadline = time.monotonic() + _PEFT_CONFIG_WAIT_S
+    initial = version = _adapter_version(adapter_key)
+    while True:
+        config, weights = version[:2]
+        if config is None or weights is None or config[2] >= weights[2]:
+            return version
+        # A file server's clock, or rounding, can put a new file slightly ahead.
+        if abs(time.time() - weights[2] / 1e9) >= _PEFT_CONFIG_WAIT_S:
+            return version
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if version != initial:
+                raise RuntimeError(
+                    f"Adapter at {adapter_key} changed while waiting for its config; retry the request"
+                )
+            return version
+        time.sleep(min(0.005, remaining))
+        version = _adapter_version(adapter_key)
 
 
 def _peek_adapter_fine_tune_type(adapter_key: str) -> str:
@@ -191,7 +268,15 @@ def _peft_pattern_value(pattern: Optional[Dict[str, Any]], path: str, default):
     # Same rule as peft.utils.other.get_pattern_key: first key that matches the
     # whole path or a dotted suffix of it, as a regular expression.
     for key, value in (pattern or {}).items():
-        if _re_adapter_switch.match(rf"(.*\\.)?({key})$", path):
+        try:
+            matched = (
+                _re_adapter_switch.match(rf"(.*\\.)?({key})$", path) is not None
+            )
+        except _re_adapter_switch.error:
+            raise ValueError(
+                f"PEFT pattern option key {key!r} is not a valid regex"
+            ) from None
+        if matched:
             return value
     return default
 
@@ -205,6 +290,9 @@ def _peft_lora_modules(
         raise ValueError(
             f"PEFT adapter at {adapter_dir} has peft_type {peft_type!r}; only LORA is supported"
         )
+    for option in ("use_dora", "use_rslora"):
+        if not isinstance(config.get(option, False), bool):
+            raise ValueError(f"PEFT adapter at {adapter_dir}: {option} must be a boolean")
     unsupported = [name for name in _PEFT_UNSUPPORTED_OPTIONS if config.get(name)]
     if (config.get("bias") or "none") != "none":
         unsupported.append(f"bias={config['bias']}")
@@ -215,6 +303,11 @@ def _peft_lora_modules(
         raise ValueError(
             f"PEFT adapter at {adapter_dir} uses unsupported options: {', '.join(unsupported)}"
         )
+    for opt in ("rank_pattern", "alpha_pattern"):
+        if config.get(opt) is not None and not isinstance(config[opt], dict):
+            raise ValueError(
+                f"PEFT adapter at {adapter_dir} has a non-object {opt} option"
+            )
 
     tensors: Dict[str, Dict[str, Any]] = {}
     for key, value in weights.items():
@@ -257,7 +350,14 @@ def _peft_lora_modules(
         )
         if type(rank) is not int or rank <= 0:
             raise ValueError(f"PEFT adapter module {path!r} has invalid rank {rank!r}")
-        if type(alpha) not in (int, float):
+        rank_a = module_tensors["lora_a"].shape[1]
+        rank_b = module_tensors["lora_b"].shape[0]
+        if (rank_a, rank_b) != (rank, rank):
+            raise ValueError(
+                f"PEFT adapter module {path!r} has rank {rank_a} in lora_A and {rank_b} "
+                f"in lora_B, but its config gives rank {rank}"
+            )
+        if type(alpha) not in (int, float) or not _math_adapter_switch.isfinite(alpha):
             raise ValueError(
                 f"PEFT adapter module {path!r} has invalid lora_alpha {alpha!r}"
             )
@@ -273,7 +373,8 @@ class _OmarchyAdapterRegistry:
         self._model = model
         self._max_resident = max(1, int(max_resident))
         self._base_slots: Dict[str, Tuple[Any, Any, bool, Any]] = {}
-        self._resident: "_AdapterOrderedDict[str, Dict[str, Any]]" = (
+        # adapter key -> (version of its files, wrapped modules by path)
+        self._resident: "_AdapterOrderedDict[str, Tuple[Any, Dict[str, Any]]]" = (
             _AdapterOrderedDict()
         )
         self._active_key: Optional[str] = None
@@ -287,8 +388,12 @@ class _OmarchyAdapterRegistry:
     def resident_adapters(self) -> Tuple[str, ...]:
         return tuple(self._resident.keys())
 
+    def is_resident(self, adapter_key: str, version) -> bool:
+        entry = self._resident.get(adapter_key)
+        return entry is not None and entry[0] == version
+
     def _bind(self, adapter_key: Optional[str]) -> None:
-        target = {} if adapter_key is None else self._resident[adapter_key]
+        target = {} if adapter_key is None else self._resident[adapter_key][1]
         for path in self._active_paths:
             if path not in target:
                 parent, key, is_list, base_mod = self._base_slots[path]
@@ -383,7 +488,7 @@ class _OmarchyAdapterRegistry:
             selected[peft_path] = (path, module)
         return selected
 
-    def _load_adapter(self, adapter_key: str) -> Dict[str, Any]:
+    def _load_adapter(self, adapter_key: str, version) -> None:
         adapter_dir = Path(adapter_key)
         if not adapter_dir.is_dir():
             raise FileNotFoundError(f"The adapter path does not exist: {adapter_dir}")
@@ -436,6 +541,13 @@ class _OmarchyAdapterRegistry:
                 use_dora = fine_tune_type == "dora"
                 num_layers = config.get("num_layers", -1)
                 lora_params = dict(config["lora_parameters"])
+                scale = lora_params.get("scale")
+                if type(scale) not in (int, float) or not _math_adapter_switch.isfinite(
+                    scale
+                ):
+                    raise ValueError(
+                        f"Adapter at {adapter_dir} has invalid lora_parameters.scale {scale!r}"
+                    )
                 targets = self._select_targets(num_layers, lora_params)
                 if not targets:
                     raise ValueError(
@@ -504,40 +616,47 @@ class _OmarchyAdapterRegistry:
                     eval_arrays.append(w_val)
 
                 if sub_weights:
+                    # A missing lora_b would stay zero and answer as the base model.
+                    names = sorted(name for name, _ in sub_weights)
+                    if not {"lora_a", "lora_b"}.issubset(names):
+                        raise ValueError(
+                            f"Adapter module {full_path!r} has tensors {names}, "
+                            "expected lora_a and lora_b"
+                        )
                     lora_mod.load_weights(sub_weights, strict=False)
                     matched_keys += len(sub_weights)
 
                 adapter_modules[full_path] = lora_mod
 
-            if weights and matched_keys == 0:
+            if not weights:
+                raise ValueError(f"Adapter weights file is empty: {weights_file}")
+            if matched_keys == 0:
                 raise ValueError(
                     f"Adapter weights at {weights_file} matched no target layers on the loaded model"
                 )
 
             if eval_arrays:
                 mx.eval(*eval_arrays)
+            # A save in progress can pair the old config with the new tensors.
+            if _adapter_version(adapter_key) != version:
+                raise RuntimeError(
+                    f"Adapter at {adapter_dir} changed while it was loading; retry the request"
+                )
 
             self._base_slots.update(new_slots)
-            self._resident[adapter_key] = adapter_modules
-            self._resident.move_to_end(adapter_key)
-            while len(self._resident) > self._max_resident:
-                evict_key = next(
-                    (k for k in self._resident if k != adapter_key and k != prev_key),
-                    None,
-                )
-                if evict_key is None:
-                    break
-                del self._resident[evict_key]
-            return adapter_modules
+            self._resident[adapter_key] = (version, adapter_modules)
         except Exception:
             if prev_key is not None:
                 self._bind(prev_key)
             raise
 
-    def activate(self, adapter_key: Optional[str]) -> None:
-        if adapter_key is not None and adapter_key not in self._resident:
-            self._load_adapter(adapter_key)
+    def activate(self, adapter_key: Optional[str], version) -> None:
+        if adapter_key is not None and not self.is_resident(adapter_key, version):
+            self._load_adapter(adapter_key, version)
         self._bind(adapter_key)
+        # _bind moved the active adapter to the end, so it is never the one evicted.
+        while len(self._resident) > self._max_resident:
+            self._resident.popitem(last=False)
 
 
 class ModelProvider:
@@ -617,7 +736,8 @@ LOAD_032_OLD = '''    def load(self, model_path, adapter_path=None, draft_model_
         return self.model, self.tokenizer
 '''
 
-LOAD_NEW = '''    def load(self, model_path, adapter_path=None, draft_model_path=None):
+LOAD_NEW = '''    def request_key(self, model_path, adapter_path=None, draft_model_path=None):
+        """The model_key that serves this request, from the adapter files on disk now."""
         raw_model_path = model_path
         model_path = self._model_map.get(model_path, model_path)
         if adapter_path is None:
@@ -627,18 +747,25 @@ LOAD_NEW = '''    def load(self, model_path, adapter_path=None, draft_model_path
         draft_model_path = self._draft_model_map.get(draft_model_path, draft_model_path)
 
         if not _INPLACE_ADAPTER_SWITCH:
-            adapter_path = adapter_path or None
-            model_key = (model_path, adapter_path, draft_model_path)
-            if self.model_key != model_key:
-                self._load(*model_key)
-                self._base_load_count += 1
-            return self.model, self.tokenizer
-
+            return (model_path, adapter_path or None, draft_model_path)
         adapter_key = _normalize_adapter_key(adapter_path)
-        model_key = (model_path, adapter_key, draft_model_path)
+        if adapter_key is None:
+            return (model_path, None, draft_model_path)
+        # The server keys its prompt cache on model_key, so the version keeps KV
+        # computed with an adapter's old weights away from its new ones.
+        return (model_path, adapter_key, draft_model_path, _adapter_version(adapter_key))
+
+    def load(self, model_path, adapter_path=None, draft_model_path=None):
+        model_key = self.request_key(model_path, adapter_path, draft_model_path)
         if self.model_key == model_key:
             return self.model, self.tokenizer
+        if not _INPLACE_ADAPTER_SWITCH:
+            self._load(*model_key)
+            self._base_load_count += 1
+            return self.model, self.tokenizer
 
+        model_path, adapter_key, draft_model_path = model_key[:3]
+        version = None if adapter_key is None else model_key[3]
         if self.is_distributed and (
             adapter_key is not None or draft_model_path is not None
         ):
@@ -648,10 +775,18 @@ LOAD_NEW = '''    def load(self, model_path, adapter_path=None, draft_model_path
 
         if adapter_key is not None and (
             self._adapter_registry is None
-            or adapter_key not in self._adapter_registry.resident_adapters
+            or not self._adapter_registry.is_resident(adapter_key, version)
         ):
+            version = _settled_adapter_version(adapter_key)
+            model_key = (model_path, adapter_key, draft_model_path, version)
             if _peek_adapter_fine_tune_type(adapter_key) == "full":
                 self._load(model_path, adapter_key, draft_model_path)
+                if _adapter_version(adapter_key) != version:
+                    self.model_key = None
+                    raise RuntimeError(
+                        f"Adapter at {adapter_key} changed while it was loading; retry the request"
+                    )
+                self.model_key = model_key
                 self._base_load_count += 1
                 return self.model, self.tokenizer
 
@@ -667,7 +802,7 @@ LOAD_NEW = '''    def load(self, model_path, adapter_path=None, draft_model_path
             self._base_load_count += 1
 
         t0 = time.perf_counter()
-        self._adapter_registry.activate(adapter_key)
+        self._adapter_registry.activate(adapter_key, version)
         self._last_adapter_switch_ms = (time.perf_counter() - t0) * 1000.0
         self.model_key = model_key
         logging.info(
@@ -679,17 +814,63 @@ LOAD_NEW = '''    def load(self, model_path, adapter_path=None, draft_model_path
 '''
 
 
+# The server answers consecutive requests for one adapter from an open batch and
+# does not call load() again. The batch matches on the adapter path as the client
+# wrote it, so a request whose path leads to other files now closes the batch first.
+BATCH_OLD = '''                    batch_generator is not None
+                    and current_model == args.model
+                    and self._is_batchable(args)
+'''
+
+BATCH_NEW = '''                    batch_generator is not None
+                    and current_model == args.model
+                    and current_model_key == self.model_provider.request_key(
+                        args.model.model, args.model.adapter, args.model.draft
+                    )
+                    and self._is_batchable(args)
+'''
+
+# The same condition as each earlier version of this patch left it.
+PREVIOUS_BATCHES = (
+    BATCH_NEW,
+    BATCH_OLD,
+    BATCH_OLD.replace(
+        "== args.model\n",
+        "== args.model\n                    and not _adapter_files_changed(current_model_key)\n",
+    ),
+)
+
+# First and last lines of the installed blocks. The first version of the patch had
+# no math import, and versions before request_key start at load.
+HELPER_STARTS = ("import math as _math_adapter_switch\n", "import os as _os_adapter_switch\n")
+LOAD_STARTS = tuple(block[: block.index("\n") + 1] for block in (LOAD_NEW, LOAD_031_OLD))
+LOAD_END = LOAD_NEW[LOAD_NEW.index("            self._last_adapter_switch_ms,\n") :]
+
+
+def _installed_block(text: str, starts: tuple[str, ...], end: str) -> str:
+    """Text from the first start line present through end, or "" if either is absent."""
+    start = next((i for i in map(text.find, starts) if i >= 0), -1)
+    stop = text.find(end, start)
+    return "" if start < 0 or stop < 0 else text[start : stop + len(end)]
+
+
 def patch_text(text: str, path: str = "<memory>") -> tuple[str, str]:
     """Patch mlx_lm/server.py source text. Returns (new_text, status)."""
     if MARKER in text:
-        if LOAD_NEW in text and INIT_NEW in text:
-            if HELPER_BLOCK in text:
+        if INIT_NEW in text:
+            if HELPER_BLOCK in text and LOAD_NEW in text and BATCH_NEW in text:
                 return text, "already patched"
-            start = text.find("import os as _os_adapter_switch\n")
-            end = text.find(CLASS_ANCHOR) + len(CLASS_ANCHOR)
-            previous = text[start:end].encode("utf-8")
-            if hashlib.sha256(previous).hexdigest() == PREVIOUS_HELPER_SHA256:
-                return text[:start] + HELPER_BLOCK + text[end:], "upgraded"
+            helper = _installed_block(text, HELPER_STARTS, CLASS_ANCHOR)
+            load = _installed_block(text, LOAD_STARTS, LOAD_END)
+            digest = hashlib.sha256((helper + load).encode("utf-8")).hexdigest()
+            batch = next((b for b in PREVIOUS_BATCHES if text.count(b) == 1), None)
+            if digest in PREVIOUS_BLOCKS_SHA256 and batch is not None:
+                upgraded = (
+                    text.replace(helper, HELPER_BLOCK, 1)
+                    .replace(load, LOAD_NEW, 1)
+                    .replace(batch, BATCH_NEW, 1)
+                )
+                return upgraded, "upgraded"
         raise RuntimeError(
             f"patched content not recognized in {path}; refusing to patch"
         )
@@ -702,6 +883,9 @@ def patch_text(text: str, path: str = "<memory>") -> tuple[str, str]:
         raise RuntimeError(
             f"ModelProvider.__init__ anchor not unique in {path}; refusing to patch"
         )
+
+    if text.count(BATCH_OLD) != 1:
+        raise RuntimeError(f"batch anchor not unique in {path}; refusing to patch")
 
     if text.count(RESET_032_OLD) == 1:
         reset_old, reset_new = RESET_032_OLD, RESET_032_NEW
@@ -726,6 +910,7 @@ def patch_text(text: str, path: str = "<memory>") -> tuple[str, str]:
         .replace(INIT_OLD, INIT_NEW, 1)
         .replace(reset_old, reset_new, 1)
         .replace(load_old, LOAD_NEW, 1)
+        .replace(BATCH_OLD, BATCH_NEW, 1)
     )
     return patched, "patched"
 

@@ -1,0 +1,97 @@
+== 1. kernel: bits, broken versions, time (kernel_bench.c)
+bits 1152 READS 8: Apple M1 Max (G13C C0) width 1152 mode nan: 0 of 1492992 words differ
+bits 1152 READS 8: Apple M1 Max (G13C C0) width 1152 mode na: 0 of 746496 words differ
+bits 1152 READS 8: Apple M1 Max (G13C C0) width 1152 mode an: 0 of 1492992 words differ
+bits 1536 READS 6: Apple M1 Max (G13C C0) width 1536 mode nan: 0 of 1990656 words differ
+bits 1536 READS 6: Apple M1 Max (G13C C0) width 1536 mode na: 0 of 995328 words differ
+bits 1536 READS 6: Apple M1 Max (G13C C0) width 1536 mode an: 0 of 1990656 words differ
+bits 1536 READS 8: Apple M1 Max (G13C C0) width 1536 mode nan: 0 of 1990656 words differ
+bits 1536 READS 8: Apple M1 Max (G13C C0) width 1536 mode na: 0 of 995328 words differ
+bits 1536 READS 8: Apple M1 Max (G13C C0) width 1536 mode an: 0 of 1990656 words differ
+bits 2816 READS 12: Apple M1 Max (G13C C0) width 2816 mode nan: 0 of 3649536 words differ
+bits 2816 READS 12: Apple M1 Max (G13C C0) width 2816 mode na: 0 of 1824768 words differ
+bits 2816 READS 12: Apple M1 Max (G13C C0) width 2816 mode an: 0 of 3649536 words differ
+bits 5376 READS 24: Apple M1 Max (G13C C0) width 5376 mode nan: 0 of 6967296 words differ
+bits 5376 READS 24: Apple M1 Max (G13C C0) width 5376 mode na: 0 of 3483648 words differ
+bits 5376 READS 24: Apple M1 Max (G13C C0) width 5376 mode an: 0 of 6967296 words differ
+bits 1000 READS 8: Apple M1 Max (G13C C0) width 1000 mode nan: 0 of 1296000 words differ
+bits 1000 READS 8: Apple M1 Max (G13C C0) width 1000 mode na: 0 of 648000 words differ
+bits 1000 READS 8: Apple M1 Max (G13C C0) width 1000 mode an: 0 of 1296000 words differ
+bits 300 READS 8: Apple M1 Max (G13C C0) width 300 mode nan: 0 of 388800 words differ
+bits 300 READS 8: Apple M1 Max (G13C C0) width 300 mode na: 0 of 194400 words differ
+bits 300 READS 8: Apple M1 Max (G13C C0) width 300 mode an: 0 of 388800 words differ
+f32 control: Apple M1 Max (G13C C0) width 1152 mode an: 0 of 2985984 words differ
+f32 control: Apple M1 Max (G13C C0) width 1536 mode an: 0 of 3981312 words differ
+f32 control: Apple M1 Max (G13C C0) width 2816 mode an: 0 of 7299072 words differ
+f32 control: Apple M1 Max (G13C C0) width 5376 mode an: 0 of 13934592 words differ
+f32 control: Apple M1 Max (G13C C0) width 1000 mode an: 0 of 2592000 words differ
+f32 control: Apple M1 Max (G13C C0) width 300 mode an: 0 of 777600 words differ
+f32 mutant two_roundings: Apple M1 Max (G13C C0) width 1536 mode an: 233675 of 3981312 words differ
+f32 mutant shared_pairing: Apple M1 Max (G13C C0) width 1536 mode an: 21728 of 3981312 words differ
+f32 mutant group_pairing: Apple M1 Max (G13C C0) width 1536 mode an: 40523 of 3981312 words differ
+f32 mutant lane_order: Apple M1 Max (G13C C0) width 1536 mode an: 501266 of 3981312 words differ
+f32 mutant last_two_swapped: Apple M1 Max (G13C C0) width 1536 mode an: 388761 of 3981312 words differ
+f32 mutant partials_reversed: Apple M1 Max (G13C C0) width 1536 mode an: 18790 of 3981312 words differ
+time run 1 READS 6: Apple M1 Max (G13C C0) width 1536 mode nan: 0 of 73728 words differ | GPU ticks: separate 18.54 us, fused 5.08 us, -72.6% | wall: separate 19.14 (19.10 to 19.15), fused 5.66 (5.64 to 5.69), -70.4%
+time run 1 READS 8: Apple M1 Max (G13C C0) width 1536 mode nan: 0 of 73728 words differ | GPU ticks: separate 18.63 us, fused 5.69 us, -69.4% | wall: separate 19.16 (19.15 to 19.19), fused 6.21 (6.19 to 6.25), -67.6%
+time run 1 READS 6 norm-add: Apple M1 Max (G13C C0) width 1536 mode na: 0 of 36864 words differ | GPU ticks: separate 11.63 us, fused 3.98 us, -65.7% | wall: separate 12.15 (12.14 to 12.20), fused 4.50 (4.47 to 4.53), -63.0%
+time run 1: Apple M1 Max (G13C C0) width 1152 mode nan: 0 of 55296 words differ | GPU ticks: separate 16.33 us, fused 5.63 us, -65.5% | wall: separate 16.92 (16.89 to 16.94), fused 6.21 (6.18 to 6.23), -63.3%
+time run 1: Apple M1 Max (G13C C0) width 2816 mode nan: 0 of 135168 words differ | GPU ticks: separate 25.02 us, fused 7.50 us, -70.0% | wall: separate 25.56 (25.55 to 25.59), fused 8.02 (8.00 to 8.03), -68.6%
+time run 1: Apple M1 Max (G13C C0) width 5376 mode nan: 0 of 258048 words differ | GPU ticks: separate 38.19 us, fused 13.75 us, -64.0% | wall: separate 38.78 (38.77 to 38.82), fused 14.32 (14.29 to 14.35), -63.1%
+time run 2 READS 6: Apple M1 Max (G13C C0) width 1536 mode nan: 0 of 73728 words differ | GPU ticks: separate 18.45 us, fused 5.10 us, -72.3% | wall: separate 19.05 (19.03 to 19.06), fused 5.68 (5.65 to 5.69), -70.2%
+time run 2 READS 8: Apple M1 Max (G13C C0) width 1536 mode nan: 0 of 73728 words differ | GPU ticks: separate 18.60 us, fused 5.72 us, -69.2% | wall: separate 19.13 (19.12 to 19.17), fused 6.24 (6.23 to 6.26), -67.4%
+time run 2 READS 6 norm-add: Apple M1 Max (G13C C0) width 1536 mode na: 0 of 36864 words differ | GPU ticks: separate 11.64 us, fused 4.00 us, -65.6% | wall: separate 12.16 (12.14 to 12.18), fused 4.51 (4.49 to 4.53), -62.9%
+time run 2: Apple M1 Max (G13C C0) width 1152 mode nan: 0 of 55296 words differ | GPU ticks: separate 16.34 us, fused 5.67 us, -65.3% | wall: separate 16.91 (16.86 to 16.95), fused 6.23 (6.21 to 6.26), -63.1%
+time run 2: Apple M1 Max (G13C C0) width 2816 mode nan: 0 of 135168 words differ | GPU ticks: separate 25.03 us, fused 7.53 us, -69.9% | wall: separate 25.61 (25.58 to 25.64), fused 8.07 (8.05 to 8.11), -68.5%
+time run 2: Apple M1 Max (G13C C0) width 5376 mode nan: 0 of 258048 words differ | GPU ticks: separate 38.22 us, fused 13.73 us, -64.1% | wall: separate 38.79 (38.77 to 38.84), fused 14.26 (14.23 to 14.39), -63.2%
+KB-COMPLETE 2026-12-24T05:42:13Z
+GPU-TIMEOUTS after=0 delta=0
+
+== 2. backend: device tests, route, decode without the chat format
+0.34.0.dev202612240554+lab.7c49ecf8 0.31.3 Apple M1 Max (G13C C0)
+== unit tests on this GPU
+[doctest] test cases:      4 |      4 passed | 0 failed | 155 skipped
+[doctest] assertions: 836751 | 836751 passed | 0 failed |
+== route and tokens
+prompt 1 arm A ids 568d4c0ebb3bfb9b NormAddBF16=0 NormAddNormBF16=0 FastRmsNormBF16=8695 BinaryVecBF16=13553
+prompt 1 arm B ids 568d4c0ebb3bfb9b NormAddBF16=3430 NormAddNormBF16=1715 FastRmsNormBF16=1835 BinaryVecBF16=10136
+prompt 2 arm A ids 568d4c0ebb3bfb9b NormAddBF16=0 NormAddNormBF16=0 FastRmsNormBF16=8695 BinaryVecBF16=13500
+prompt 2 arm B ids 568d4c0ebb3bfb9b NormAddBF16=3430 NormAddNormBF16=1715 FastRmsNormBF16=1835 BinaryVecBF16=10127
+prompt 3 arm A ids 78a85148b321215a NormAddBF16=0 NormAddNormBF16=0 FastRmsNormBF16=8695 BinaryVecBF16=13346
+prompt 3 arm B ids 78a85148b321215a NormAddBF16=3430 NormAddNormBF16=1715 FastRmsNormBF16=1835 BinaryVecBF16=10020
+== decode A B B A
+mlx 0.34.0.dev202612240554+lab.7c49ecf8
+mlx_lm 0.31.3 device Apple M1 Max (G13C C0)
+BASE median 14.7123 ms/token = 67.97 tok/s
+NULL pairs 20 median gain +0.014% p10 -0.395% p90 +0.250% faster 11/20
+TEST pairs 40 median gain +10.242% p10 +9.760% p90 +10.544% faster 40/40
+IDS identical in every leg b4fdb79754b5152d
+BLOCKS test 20 mean +10.079% median +10.038% sd 0.360% faster 20/20 95% interval [+9.926, +10.235]
+BLOCKS null 10 mean -0.049% median -0.004% sd 0.242% faster 5/10 95% interval [-0.192, +0.094]
+VERDICT PASS: tokens identical and the 95% interval is above zero
+DEC-COMPLETE 2026-12-24T06:11:54Z
+GPU-TIMEOUTS after=0 delta=0
+
+== 3. backend: raw logits (logits_check.py) and decode on chat text (decode_abba.py)
+mlx 0.34.0.dev202612240554+lab.7c49ecf8 device Apple M1 Max (G13C C0)
+prompt 22 tokens, 96 steps, 69 different tokens, 25165824 logit words: default differs in 0 words, again 0 | own choice of default equal: True | sha 802c05cfbcda9c31
+   text: '<|channel>thought\nHere\'s a thinking process that leads to the suggested explanation:\n\n1.  **Deconstruct the Request:** The core request is "Explain how a lighthouse works."\n\n2.  **Determine the Goal/Audience:** The explanation should be clear, informative, and cover the fundamental principles
+prompt 26 tokens, 96 steps, 66 different tokens, 25165824 logit words: default differs in 0 words, again 0 | own choice of default equal: True | sha da65a853a16d6536
+   text: "<|channel>thought\nHere's a thinking process that leads to the suggested solution:\n\n1.  **Understand the Goal:** The request is to write a Python function that merges two *sorted* lists.\n\n2.  **Analyze the Input and Output:**\n    *   Input: Two lists, `list1` and `list2`. Both lists are assume
+prompt 28 tokens, 96 steps, 69 different tokens, 25165824 logit words: default differs in 0 words, again 0 | own choice of default equal: True | sha 9af5757c57311acc
+   text: '<|channel>thought\nThinking Process:\n\n1.  **Analyze the Request:** The user wants a summary of the causes of the French Revolution, limited to three sentences.\n\n2.  **Identify Key Causes (Brainstorming):**\n    *   Social Inequality (The Estates System: Clergy/Nobility vs. Third Estate).\n    *
+control, one weight moved by one step: 15446439 words differ in 96 of 96 steps
+LOGITS PASS
+== decode A B B A on chat text
+mlx 0.34.0.dev202612240554+lab.7c49ecf8
+mlx_lm 0.31.3 device Apple M1 Max (G13C C0)
+text '<|channel>thought\nHere\'s a thinking process that leads to the suggested explanation:\n\n1.  **Deconstruct the Request:** The core request is "Explain how a lighthouse works."\n\n2.  **Determine the Goal/Audience:** The explanation should
+BASE median 14.8147 ms/token = 67.50 tok/s
+NULL pairs 14 median gain +0.093% p10 -0.145% p90 +0.436% faster 10/14
+TEST pairs 28 median gain +9.987% p10 +9.421% p90 +10.424% faster 28/28
+IDS identical in every leg fc16339f6052f3e2
+BLOCKS test 14 mean +9.981% median +9.945% sd 0.292% faster 14/14 95% interval [+9.833, +10.125]
+BLOCKS null 7 mean +0.059% median +0.178% sd 0.439% faster 4/7 95% interval [-0.246, +0.349]
+VERDICT PASS: tokens identical and the 95% interval is above zero
+DEC-COMPLETE 2026-12-24T06:21:16Z
+GPU-TIMEOUTS after=0 delta=0

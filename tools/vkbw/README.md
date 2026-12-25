@@ -47,7 +47,9 @@ across workgroup and subgroup sizes.
 
 The source buffer holds `hash(i)` in word `i`. Each pass sums every loaded element, and the host compares the sum with
 the CPU sum of the same pattern. A copy case also reads the destination back and checks its sum, after zeroing it first.
-A row marked `BAD` in the `check` column means the read or copy was wrong. Do not use that row.
+A row marked `BAD` in the `check` column means the read or copy was wrong. The summarizer excludes those rows
+and rows whose `gbs_median` is missing, non-numeric, non-finite, or non-positive. It still shows valid samples
+but exits nonzero if it excluded a failed check or an invalid measurement.
 
 ## Limits
 
