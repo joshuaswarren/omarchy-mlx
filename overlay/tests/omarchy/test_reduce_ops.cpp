@@ -3452,3 +3452,121 @@ TEST_CASE("scan_suffix and scan_general handle >65535 rows with 256 rows/WG") {
     }
   }
 }
+
+// A reduction that is deterministic must give one row the same bits whether it
+// ran alone or beside other rows: an order that depends on the batch count is
+// what speculative verify and prefill-versus-decode parity cannot survive.
+// Every comparison here is on the output bits, so -0.0 and +0.0 differ.
+TEST_CASE("a reduced row keeps the batch-1 bits inside a batch") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+
+  auto bits = [&](array a) {
+    eval(a);
+    sync(stream);
+    const auto* p = static_cast<const uint8_t*>(a.data<void>());
+    return std::vector<uint8_t>(p, p + a.nbytes());
+  };
+  // Deterministic, cheaply-made row values that keep fp16 sums finite.
+  auto value = [](size_t i, size_t j) {
+    uint32_t h = static_cast<uint32_t>(i * 2654435761u) ^
+                 static_cast<uint32_t>(j * 2246822519u);
+    return (static_cast<float>(h & 0xffff) / 65536.0f - 0.5f) / 64.0f;
+  };
+
+  const size_t ns[] = {1, 5, 255, 256, 1023, 4095, 8193};
+  const size_t batches[] = {1, 4, 32};
+  for (const Dtype dtype : {float32, float16, bfloat16}) {
+    for (size_t n : ns) {
+      for (size_t rows : batches) {
+        std::vector<float> raw(rows * n);
+        for (size_t i = 0; i < rows; ++i) {
+          for (size_t j = 0; j < n; ++j) {
+            raw[i * n + j] = value(i, j);
+          }
+        }
+        array x(raw.begin(), Shape{static_cast<int>(rows), static_cast<int>(n)},
+                dtype);
+        // Each reduction op walks its own kernel family: the row path, the
+        // chunked pair, or the general kernel.
+        auto op = [&](int which, const array& in) {
+          switch (which) {
+            case 0:
+              return sum(in, std::vector<int>{1}, false, stream);
+            case 1:
+              return prod(in, std::vector<int>{1}, false, stream);
+            case 2:
+              return min(in, std::vector<int>{1}, false, stream);
+            default:
+              return max(in, std::vector<int>{1}, false, stream);
+          }
+        };
+        for (int which = 0; which < 4; ++which) {
+          array batched = op(which, x);
+          std::vector<uint8_t> single;
+          for (size_t i = 0; i < rows; ++i) {
+            array one = slice(
+                x, {static_cast<int>(i), 0},
+                {static_cast<int>(i) + 1, static_cast<int>(n)}, stream);
+            auto row_bits = bits(op(which, one));
+            single.insert(single.end(), row_bits.begin(), row_bits.end());
+          }
+          auto batched_bits = bits(batched);
+          INFO("dtype=", static_cast<int>(dtype.val()), " n=", n, " rows=", rows, " op=", which);
+          CHECK(batched_bits == single);
+        }
+      }
+    }
+  }
+
+  // Identical rows in every slot: batch-dependent chunking or grid mapping
+  // would still show up as rows that differ inside one call.
+  const size_t n = 8191;
+  const size_t rows = 64;
+  std::vector<float> raw(rows * n);
+  for (size_t i = 0; i < rows; ++i) {
+    for (size_t j = 0; j < n; ++j) {
+      raw[i * n + j] = value(0, j);
+    }
+  }
+  array x(raw.begin(), Shape{static_cast<int>(rows), static_cast<int>(n)},
+          float32);
+  array batched = sum(x, std::vector<int>{1}, false, stream);
+  auto batched_bits = bits(batched);
+  array one = slice(x, {0, 0}, {1, static_cast<int>(n)}, stream);
+  auto row_bits = bits(sum(one, std::vector<int>{1}, false, stream));
+  const size_t item = batched_bits.size() / rows;
+  for (size_t i = 0; i < rows; ++i) {
+    INFO("identical row ", i);
+    CHECK(std::vector<uint8_t>(
+              batched_bits.begin() + i * item,
+              batched_bits.begin() + (i + 1) * item) == row_bits);
+  }
+
+  // A leading-axis reduce: a column alone must keep its batched bits too.
+  for (size_t n_inner : {size_t(3), size_t(1024)}) {
+    const size_t cols = 16;
+    std::vector<float> col_raw(n_inner * cols);
+    for (size_t i = 0; i < n_inner; ++i) {
+      for (size_t j = 0; j < cols; ++j) {
+        col_raw[i * cols + j] = value(i, j);
+      }
+    }
+    array xc(col_raw.begin(),
+             Shape{static_cast<int>(n_inner), static_cast<int>(cols)},
+             float32);
+    array bsum = sum(xc, std::vector<int>{0}, false, stream);
+    std::vector<uint8_t> single;
+    for (size_t j = 0; j < cols; ++j) {
+      array col = slice(
+          xc, {0, static_cast<int>(j)},
+          {static_cast<int>(n_inner), static_cast<int>(j) + 1}, stream);
+      auto cb = bits(sum(col, std::vector<int>{0}, false, stream));
+      single.insert(single.end(), cb.begin(), cb.end());
+    }
+    INFO("column reduce n=", n_inner);
+    CHECK(bits(bsum) == single);
+  }
+}

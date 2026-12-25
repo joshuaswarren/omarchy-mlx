@@ -29151,7 +29151,10 @@ bool ScaledDotProductAttention::use_fallback(
   // tolerance-checked against. MLX_OMARCHY_NO_FUSED_VJP=1 keeps the composed
   // graph everywhere.
   static const bool disabled = omarchy::env_flag("MLX_OMARCHY_NO_FUSED_VJP");
-  if (disabled || has_arr_mask || has_sinks) {
+  // With no score rows or columns, the blocked backward may never write
+  // a nonempty gradient. Let the composed graph handle empty operands.
+  if (disabled || has_arr_mask || has_sinks ||
+      q.size() == 0 || k.size() == 0 || v.size() == 0) {
     return true;
   }
   auto dt = q.dtype();
@@ -29172,7 +29175,9 @@ bool ScaledDotProductAttention::use_fallback(
     return true;
   }
   int64_t bh = q.shape(0) * heads;
-  if (bh > 65535 || bh * q.shape(2) > 65535) {
+  constexpr int max_key_rows = omarchy::kSdpaVjpReduceRowsPerGroup *
+      static_cast<int>(omarchy::kMaxComputeGroupCountX);
+  if (bh > 65535 || bh * q.shape(2) > 65535 || k.shape(2) > max_key_rows) {
     return true;
   }
   return false;
@@ -32333,22 +32338,17 @@ void Exl3GemvMr::eval_gpu(
   // kernel only launches out_f/128 workgroups (32 at 4096), which starves
   // 64+ CU devices; in_split lifts occupancy. Summation grouping differs
   // from the single-pass accumulation chain, so this stays opt-in.
-  int in_split = 1;
-  if (const char* ks = omarchy::env_str("MLX_OMARCHY_EXL3_MR_KSPLIT")) {
-    in_split = std::atoi(ks);
-  }
-  if (in_split < 1) {
-    in_split = 1;
-  }
-  if (in_split > static_cast<int>(in_blocks)) {
-    in_split = static_cast<int>(in_blocks);
-  }
+  const int in_split = static_cast<int>(omarchy::exl3_ksplit_from_env(
+      omarchy::env_str("MLX_OMARCHY_EXL3_MR_KSPLIT"), in_blocks));
   const auto& rhw = encoder.device().hardware_capabilities();
   const auto& rcaps = encoder.device().capabilities();
-  const bool sg32 = rcaps.subgroup_size == 32u ||
-      rcaps.subgroup_size_32_admitted_max_wg >= 256u;
-  const bool sg32_backed = rhw.subgroup_size == 32u ||
-      rhw.subgroup_size_32_admitted_max_wg >= 256u;
+  // All four kernels also shuffle values between the lanes of a subgroup.
+  const bool sg32 = (rcaps.subgroup_size == 32u ||
+                     rcaps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (rcaps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+  const bool sg32_backed = (rhw.subgroup_size == 32u ||
+                            rhw.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (rhw.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
   // MLX_OMARCHY_EXL3_KSLAB_MB (default off, exl3_kslab.h): a chain of
   // dispatches over contiguous input ranges, bit-identical to the single
   // pass. An explicit K-split request keeps its own two-pass path.
@@ -32365,7 +32365,7 @@ void Exl3GemvMr::eval_gpu(
         rcaps,
         sg32,
         kslab.slabs > 1 ? "Exl3GemvMrKslabF32" : "Exl3GemvMrF32",
-        "subgroup_size==32||pin32_wg>=256",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]",
         sg32_backed);
   } else {
     // Name the kernels that will actually dispatch so a simulated
@@ -32375,19 +32375,22 @@ void Exl3GemvMr::eval_gpu(
         rcaps,
         sg32,
         "Exl3GemvMrKsplitF32",
-        "subgroup_size==32||pin32_wg>=256",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]",
         sg32_backed);
     omarchy::capsim::require_backed(
         encoder.device(),
         rcaps,
         sg32,
         "Exl3GemvMrKsplitReduceF32",
-        "subgroup_size==32||pin32_wg>=256",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]",
         sg32_backed);
   }
   if (!sg32) {
     omarchy::unsupported(
-        tag + " subgroupSize 32 (native or pin32 workgroup >= 256)", out);
+        tag +
+            " subgroupSize 32 (native or pin32 workgroup >= 256) with "
+            "subgroup shuffle",
+        out);
   }
   if (in_split == 1 && kslab.slabs > 1) {
     // Two f32 accumulators per invocation and row, 256 invocations per
@@ -41334,7 +41337,8 @@ void ScaledDotProductAttentionVJP::eval_gpu(
         bindings,
         params,
         (checked_u32(dim, tag, out) + 31u) / 32u,
-        (checked_u32(kL, tag, out) + 3u) / 4u,
+        (checked_u32(kL, tag, out) + omarchy::kSdpaVjpReduceRowsPerGroup - 1) /
+            omarchy::kSdpaVjpReduceRowsPerGroup,
         checked_u32(static_cast<int64_t>(B) * Hk, tag, out));
   };
   dk.set_data(allocate_omarchy(dk.nbytes()));
@@ -46418,7 +46422,7 @@ bool RMSNormSandwich::use_fallback(Stream s) {
   const auto& caps = dev.capabilities();
   return !(
       dev.compute().binding_limit() >= 6u && caps.storage_buffer_16bit_access &&
-      caps.max_compute_work_group_invocations >= 256u &&
+      caps.shader_int16 && caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
       caps.max_compute_shared_memory_size >= 1028u);
 }
@@ -46447,8 +46451,8 @@ void RMSNormSandwich::eval_gpu(
       caps,
       true,
       "RmsNormSandwichBF16",
-      "storage_buffer_16bit_access+max_wg>=256+shared>=1028",
-      hw.storage_buffer_16bit_access &&
+      "storage_buffer_16bit_access+shader_int16+max_wg>=256+shared>=1028",
+      hw.storage_buffer_16bit_access && hw.shader_int16 &&
           hw.max_compute_work_group_invocations >= 256u &&
           hw.max_compute_work_group_size[0] >= 256u &&
           hw.max_compute_shared_memory_size >= 1028u);

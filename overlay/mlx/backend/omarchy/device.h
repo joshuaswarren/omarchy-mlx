@@ -159,6 +159,13 @@ struct CapabilityReport {
   bool shader_int16{false};
   bool shader_int64{false};
   bool storage_buffer_16bit_access{false};
+  // VkPhysicalDeviceVulkan12Features::storageBuffer8BitAccess and the
+  // Vulkan 1.1 variable-pointer pair: shipped m2v AOT modules declare
+  // Int8/VariablePointers capabilities and bind 8-bit storage buffers,
+  // so the route's modules are only legal where these are enabled.
+  bool storage_buffer_8bit_access{false};
+  bool variable_pointers{false};
+  bool variable_pointers_storage_buffer{false};
   // True when the device exposes VK_EXT_shader_atomic_float with the
   // shaderBufferFloat32AtomicAdd feature: measured true on llvmpipe;
   // the M1 G13G B1 Honeykrisp does not advertise the extension at all
@@ -3546,7 +3553,10 @@ inline uint32_t sdpa_split_p1kv_default(
 // against shipped split-K wins +4.67% at ctx 256 (3/3), +2.88% at ctx 512
 // (5/5), +3.12% at ctx 1024 (2/3), and +2.68% at ctx 2048 (3/3) with
 // bit-identical greedy token IDs; capped at 2304 keys to leave ctx 4096 on
-// split-K. HD=256 on G13G stays 0 until calibrated.
+// split-K. Probed from above: env-forced 8448 at a 4261-key prompt shows
+// no gain (5/8 pairs for the cap, pair median -1.97% vs split-K —
+// receipts/2026-12-23-w12-g13g-sdpa-maxkeys-4b.md). HD=256 on G13G stays
+// 0 until calibrated.
 // G14C (Apple M2 Max, 38 GPU cores, 48 MB SLC):
 //   HD=128 (Qwen3-4B 4-bit): 1-dispatch online-softmax (with G13CB4) beats
 //   split-K from ctx 512 through ctx 8192 (+11.14% at 1024, +9.55% at 2048,

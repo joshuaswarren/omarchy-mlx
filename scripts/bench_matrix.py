@@ -69,9 +69,9 @@ CONTENDED_NAMES = (
 )
 
 DECODE_RE = re.compile(
-    r"decode ([0-9.]+) tok/s over (\d+) tokens \((\d+) requested")
-PREFILL_RE = re.compile(r"prefill ([0-9.]+)s")
-PER_TOKEN_RE = re.compile(r"decode mean per-token ([0-9.]+) ms")
+    r"decode ([0-9]+(?:\.[0-9]+)?) tok/s over (\d+) tokens \((\d+) requested")
+PREFILL_RE = re.compile(r"prefill ([0-9]+(?:\.[0-9]+)?)s")
+PER_TOKEN_RE = re.compile(r"decode mean per-token ([0-9]+(?:\.[0-9]+)?) ms")
 PROV_LINE_RE = re.compile(r"provenance: (.+)")
 IDS_RE = re.compile(r"generated_ids sha256:([0-9a-f]+) n=(\d+)")
 PROMPT_TOKENS_RE = re.compile(r"prompt_tokens (\d+)")
@@ -767,7 +767,11 @@ def parse_bench_output(stdout):
         # to half a percent of pure rounding. Never re-derive timings
         # from printed output when the JSON beside it carries them.
         if result_json.get("prefill_s"):
-            m["prefill_s"] = float(result_json["prefill_s"])
+            try:
+                if not isinstance(result_json["prefill_s"], bool):
+                    m["prefill_s"] = float(result_json["prefill_s"])
+            except (TypeError, ValueError):
+                pass  # a truthy non-numeric override keeps the human prefill
         if "defer_tokens" in result_json:
             m["defer_tokens"] = result_json["defer_tokens"]
     return m

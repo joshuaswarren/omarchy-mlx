@@ -1261,6 +1261,16 @@ add_executable(omarchy_xe16_big_tile_tests test_xe16_big_tile.cpp)
 target_link_libraries(omarchy_xe16_big_tile_tests PRIVATE mlx doctest)
 doctest_discover_tests(omarchy_xe16_big_tile_tests)
 add_test(NAME omarchy_xe16_big_tile_tests COMMAND omarchy_xe16_big_tile_tests)
+# Pure dispatch helpers of qmm_prefill_select.h that no other suite pins: the
+# tile-family capability probe, the CMAT16 device defaults, the prefer-64 and
+# rows128 M floors, the cheap-dequant env read and the occupancy floor. No GPU:
+# the cases that read the environment run in a forked child.
+add_executable(omarchy_qmm_prefill_dispatch_env_tests
+               test_qmm_prefill_dispatch_env.cpp)
+target_link_libraries(omarchy_qmm_prefill_dispatch_env_tests PRIVATE mlx doctest)
+doctest_discover_tests(omarchy_qmm_prefill_dispatch_env_tests)
+add_test(NAME omarchy_qmm_prefill_dispatch_env_tests
+         COMMAND omarchy_qmm_prefill_dispatch_env_tests)
 
 # WrongValueSweep: float-to-bool casts decide from encoded bits (driver
 # denorm flush turned f32/bf16 subnormals into False), and same-mode
