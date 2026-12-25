@@ -1365,7 +1365,7 @@
       "repo": "mlx-community/Qwen4-35B-A3B-4bit",
       "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
       "kind": "chat",
-      "priority": 15,
+      "priority": 16,
       "recommended": false,
       "license": "apache-2.0",
       "quant": {
@@ -1477,7 +1477,7 @@
         "refreshed_at": "2026-12-22T04:44:28Z"
       }
     },
-{
+    {
       "id": "hy4.1-flash-bf16",
       "repo": "tencent/Hy4.1-flash",
       "revision": "e08355106a4203e212bc512c809912a28d2509ff",
@@ -1488,137 +1488,137 @@
       "family": "hy4.1-flash",
       "quant": null,
       "memory": {
-            "weights_bytes": 440533691524,
-            "kv_bytes_per_token": 13824,
-            "peak_estimate_bytes": null,
-            "prefill_scratch_bytes_per_token": null
+        "weights_bytes": 440533691524,
+        "kv_bytes_per_token": 13824,
+        "peak_estimate_bytes": null,
+        "prefill_scratch_bytes_per_token": null
       },
       "context": {
-            "max_tokens": 1048576,
-            "trained_tokens": null
+        "max_tokens": 1048576,
+        "trained_tokens": null
       },
       "capability": {
-            "arch": null,
-            "min_mem_gib": null
+        "arch": null,
+        "min_mem_gib": null
       },
       "qualification": {
-            "generation": {
-                  "status": "untested",
-                  "receipt": null,
-                  "date": null
-            },
-            "http": {
-                  "status": "untested",
-                  "receipt": null,
-                  "date": null
-            },
-            "managed": {
-                  "status": "untested",
-                  "receipt": null,
-                  "date": null
-            }
+        "generation": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        },
+        "http": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        },
+        "managed": {
+          "status": "untested",
+          "receipt": null,
+          "date": null
+        }
       },
       "serve": null,
       "availability": {
-            "size_bytes": 440545610509,
-            "refreshed_at": "2026-12-24T00:00:00Z"
+        "size_bytes": 440545610509,
+        "refreshed_at": "2026-12-24T00:00:00Z"
       },
       "extension": {
-            "scope": "Released Tencent bf16 pack; untested on this stack. Not auto-picked: no serve backend. Config contract verified in omarchy_mlx/hy4_flash.py.",
-            "model_type": "hy_v4_flash",
-            "model_architecture": "HYV4FlashForCausalLM",
-            "source_base_repo": "tencent/Hy4.1-flash",
-            "source_base_revision": "e08355106a4203e212bc512c809912a28d2509ff",
-            "multimodal": true,
-            "image_token_id": 120120,
-            "context_note": "1M positions (max_position_embeddings 1048576); vision tower rides along in the pack",
-            "trunk": {
-                  "num_hidden_layers": 42,
-                  "hidden_size": 3072,
-                  "attention": "gated MLA, elementwise gate: 12 deepseek_sparse_attention layers at [0,1,5,9,13,17,21,25,29,33,37,41] (32 heads, q_lora 1024, kv_lora 512, qk 192+64, v 256) interleaved with 30 sliding_attention layers (64 heads, same dims, window 512)",
-                  "compressed_indexer": {
-                        "compress_ratio": 4,
-                        "group_topk": 512,
-                        "candidate_topk": 2048,
-                        "num_attention_heads": 16,
-                        "head_dim": 128
-                  },
-                  "ihc": {
-                        "enable": true,
-                        "hc_mult": 4,
-                        "hc_eps": 1e-06,
-                        "hc_magnitude": 2.0
-                  }
-            },
-            "latent_moe": {
-                  "dense_layers": [
-                        0
-                  ],
-                  "n_routed_experts": 512,
-                  "num_experts_per_tok": 16,
-                  "n_shared_experts": 1,
-                  "routed_expert_hidden_size": 1536,
-                  "moe_intermediate_size": 1536,
-                  "router": "sigmoid + e_score_correction_bias, norm_topk_prob, swiglu_limit 10.0, routed_scaling_factor 3.998"
-            },
-            "engram": {
-                  "layer_ids": [
-                        2,
-                        12,
-                        22,
-                        32
-                  ],
-                  "layer_ids_basis": "one-based; zero-based tensors sit at model.layers.{1,11,21,31}",
-                  "max_ngram_size": 3,
-                  "n_head_per_ngram": 8,
-                  "n_embed_per_ngram": 768,
-                  "head_vocab_sizes_basis": "per-head prime table = EngramHashSpec::init nth_prime_after chain from engram_vocab_size base 10312000, ple_seed 0, ordinal-indexed (see omarchy_mlx/hy4_flash.py + overlay test)",
-                  "rows": [
-                        165007164,
-                        165008742,
-                        165008190,
-                        165008942
-                  ],
-                  "fp8_embedding": false
-            },
-            "dfly": {
-                  "variant": "DFly2.1",
-                  "num_hidden_layers": 5,
-                  "block_size": 8,
-                  "target_index_layer": [
-                        25,
-                        29,
-                        33,
-                        37,
-                        41
-                  ],
-                  "target_kv_layers": [
-                        25,
-                        29,
-                        33,
-                        37,
-                        41
-                  ],
-                  "target_index_topk": 2048,
-                  "mtp_fusion": "fuse012",
-                  "mlp_type": "dense",
-                  "intermediate_size": 9216,
-                  "mask_token_id": 120009,
-                  "confidence_head": true,
-                  "logit_correction": {
-                        "enable": true,
-                        "rank": 128,
-                        "intermediate_size": 3072,
-                        "num_slots": 7
-                  },
-                  "hidden_correction": false
-            },
-            "kv_basis": "per decoded token: 12 DSA layers x (kv_lora_rank 512 + rope 64) bf16 = 13824 B. Fixed cost excluded: 30 SWA layers each pool a 512-token window of 64 heads x 512 dims bf16 (~0.94 GiB total) plus compressed-indexer state.",
-            "memory_note": "410.3 GiB resident bf16 weights (index total_size). min_mem_gib null: the 1.25x suite invariant lands at ~513 GiB, over the 512 schema cap; needs a >512 GB class machine or offload.",
-            "mlx_lm_backend": "mlx_lm 0.32.2 has no hy_v4_flash loader; arch lands as config contract + engram spec (omarchy_mlx/hy4_flash.py); forward is Part 2.",
-            "min_mem_gib_basis": "ceil(weights_bytes * 1.25 / 2^30); static weights floor, not a measured peak"
+        "scope": "Released Tencent bf16 pack; untested on this stack. Not auto-picked: no serve backend. Config contract verified in omarchy_mlx/hy4_flash.py.",
+        "model_type": "hy_v4_flash",
+        "model_architecture": "HYV4FlashForCausalLM",
+        "source_base_repo": "tencent/Hy4.1-flash",
+        "source_base_revision": "e08355106a4203e212bc512c809912a28d2509ff",
+        "multimodal": true,
+        "image_token_id": 120120,
+        "context_note": "1M positions (max_position_embeddings 1048576); vision tower rides along in the pack",
+        "trunk": {
+          "num_hidden_layers": 42,
+          "hidden_size": 3072,
+          "attention": "gated MLA, elementwise gate: 12 deepseek_sparse_attention layers at [0,1,5,9,13,17,21,25,29,33,37,41] (32 heads, q_lora 1024, kv_lora 512, qk 192+64, v 256) interleaved with 30 sliding_attention layers (64 heads, same dims, window 512)",
+          "compressed_indexer": {
+            "compress_ratio": 4,
+            "group_topk": 512,
+            "candidate_topk": 2048,
+            "num_attention_heads": 16,
+            "head_dim": 128
+          },
+          "ihc": {
+            "enable": true,
+            "hc_mult": 4,
+            "hc_eps": 1e-06,
+            "hc_magnitude": 2.0
+          }
+        },
+        "latent_moe": {
+          "dense_layers": [
+            0
+          ],
+          "n_routed_experts": 512,
+          "num_experts_per_tok": 16,
+          "n_shared_experts": 1,
+          "routed_expert_hidden_size": 1536,
+          "moe_intermediate_size": 1536,
+          "router": "sigmoid + e_score_correction_bias, norm_topk_prob, swiglu_limit 10.0, routed_scaling_factor 3.998"
+        },
+        "engram": {
+          "layer_ids": [
+            2,
+            12,
+            22,
+            32
+          ],
+          "layer_ids_basis": "one-based; zero-based tensors sit at model.layers.{1,11,21,31}",
+          "max_ngram_size": 3,
+          "n_head_per_ngram": 8,
+          "n_embed_per_ngram": 768,
+          "head_vocab_sizes_basis": "per-head prime table = EngramHashSpec::init nth_prime_after chain from engram_vocab_size base 10312000, ple_seed 0, ordinal-indexed (see omarchy_mlx/hy4_flash.py + overlay test)",
+          "rows": [
+            165007164,
+            165008742,
+            165008190,
+            165008942
+          ],
+          "fp8_embedding": false
+        },
+        "dfly": {
+          "variant": "DFly2.1",
+          "num_hidden_layers": 5,
+          "block_size": 8,
+          "target_index_layer": [
+            25,
+            29,
+            33,
+            37,
+            41
+          ],
+          "target_kv_layers": [
+            25,
+            29,
+            33,
+            37,
+            41
+          ],
+          "target_index_topk": 2048,
+          "mtp_fusion": "fuse012",
+          "mlp_type": "dense",
+          "intermediate_size": 9216,
+          "mask_token_id": 120009,
+          "confidence_head": true,
+          "logit_correction": {
+            "enable": true,
+            "rank": 128,
+            "intermediate_size": 3072,
+            "num_slots": 7
+          },
+          "hidden_correction": false
+        },
+        "kv_basis": "per decoded token: 12 DSA layers x (kv_lora_rank 512 + rope 64) bf16 = 13824 B. Fixed cost excluded: 30 SWA layers each pool a 512-token window of 64 heads x 512 dims bf16 (~0.94 GiB total) plus compressed-indexer state.",
+        "memory_note": "410.3 GiB resident bf16 weights (index total_size). min_mem_gib null: the 1.25x suite invariant lands at ~513 GiB, over the 512 schema cap; needs a >512 GB class machine or offload.",
+        "mlx_lm_backend": "mlx_lm 0.32.2 has no hy_v4_flash loader; arch lands as config contract + engram spec (omarchy_mlx/hy4_flash.py); forward is Part 2.",
+        "min_mem_gib_basis": "ceil(weights_bytes * 1.25 / 2^30); static weights floor, not a measured peak"
       }
-}
+    }
   ],
   "pairs": [
     {
