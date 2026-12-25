@@ -343,6 +343,31 @@ def check_guard() -> None:
             "Re-run inside `env MLX_OMARCHY_DEFER_TOKENS=0 ...`.")
 
 
+def _decode_window(with_stream):
+    """One rep's (ids, window-start) for the decode leg.
+
+    generate_step in mlx-lm today stops only at max_tokens, but a future
+    mlx-lm that ends its stream at EOS (or any other early stop) would
+    leave a short window. Guard for that: a short stream is a card
+    refusal, not an assert - the rate formula assumes the full
+    inter-token window, and a bare AssertionError killed the run with
+    no receipt either way."""
+    try:
+        first, _ = next(with_stream)
+    except StopIteration:
+        raise SystemExit(
+            "decode stream produced no tokens; the card needs the full "
+            f"{DECODE_TOKENS}-token window for a comparable rate") from None
+    t0 = perf_counter()
+    seq = [int(first)]
+    seq.extend(int(t) for t, _ in islice(with_stream, DECODE_TOKENS - 1))
+    if len(seq) != DECODE_TOKENS:
+        raise SystemExit(
+            f"decode stream ended after {len(seq)} of {DECODE_TOKENS} "
+            "tokens; the card needs the full window for a comparable rate")
+    return seq, t0
+
+
 def run_cell(model_label: str, ctx: int, out_dir: Path, local_only: bool) -> dict:
     check_guard()
     import mlx.core as mx
@@ -386,12 +411,7 @@ def run_cell(model_label: str, ctx: int, out_dir: Path, local_only: bool) -> dic
                 with_stream = generate_step(tokens, model,
                                             max_tokens=DECODE_TOKENS,
                                             prompt_cache=cache)
-                first, _ = next(with_stream)
-                seq = [int(first)]
-                t0 = perf_counter()
-                seq.extend(int(t) for t, _ in islice(with_stream,
-                                                     DECODE_TOKENS - 1))
-                assert len(seq) == DECODE_TOKENS
+                seq, t0 = _decode_window(with_stream)
                 mx.synchronize()
                 rate = (DECODE_TOKENS - 1) / (perf_counter() - t0)
             else:
