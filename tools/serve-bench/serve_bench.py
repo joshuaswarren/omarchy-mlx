@@ -271,12 +271,20 @@ def chat_stream(port: int, body: dict, timeout: int) -> dict:
                     pass
     except Exception as e:
         return {"error": f"{type(e).__name__}: {e}", "wall_s": round(time.time() - t0, 3)}
-    wall = round(time.time() - t0, 3)
+    wall_raw = time.time() - t0
+    ctoks = usage.get("completion_tokens")
+    # The decode window is the unrounded wall minus ttft: subtracting the
+    # rounded wall print value can go negative or under one clock tick.
+    # One generated token has no window at all — none of those is a rate;
+    # all are "not measured" (None), never a signed or inflated number.
+    decode_window = wall_raw - (t_first - t0) if t_first else None
+    decode_tok_s = (round((ctoks - 1) / decode_window, 2)
+                    if ctoks and ctoks > 1 and decode_window
+                    and decode_window > 0 else None)
     return {"ttft_s": round(t_first - t0, 3) if t_first else None,
-            "wall_s": wall, "chunks": chunks,
+            "wall_s": round(wall_raw, 3), "chunks": chunks,
             "completion_tokens": usage.get("completion_tokens"),
-            "decode_tok_s": (round((usage.get("completion_tokens", 0) - 1) / (wall - (t_first - t0)), 2)
-                             if t_first and usage.get("completion_tokens") else None)}
+            "decode_tok_s": decode_tok_s}
 
 
 def summarize(rounds: list[dict], streams: list[dict], conc: dict | None) -> dict:
