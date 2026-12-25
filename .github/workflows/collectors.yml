@@ -120,6 +120,12 @@ jobs:
       - name: Check the Core ML overlay import contract
         if: runner.os == 'Linux'
         run: python -m pytest -q tests/coreml/test_import_contract.py
+      # The 16-byte grid of the storage-buffer binding at the 2 GiB limit:
+      # `pytest tests` does not collect the file (not named test_*), so it is
+      # named here, like the scripts above.
+      - name: Check the 16-byte grid at the 2 GiB binding limit
+        if: runner.os == 'Linux'
+        run: python -m pytest -q tests/vulkan/buffer_alignment.py
       # The --no-deps voice wheels (a few MB) against requirements-lock.in and
       # requirements-buildwheel.in (sdist-only packages like docopt, built into
       # wheels at release time): a version bump that adds a dependency fails
