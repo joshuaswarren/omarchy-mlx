@@ -274,7 +274,7 @@ TEST_CASE("VkDeviceCreateInfo requests only the audited feature set") {
           (cap_f12.shaderSubgroupExtendedTypes ? 1 : 0) +
           (cap_f12.storageBuffer8BitAccess ? 1 : 0));
   CHECK(
-      TRUE_FIELDS(cap_vp, variablePointers, variablePointersStorageBuffer) ==
+      TRUE_FIELDS(cap_vp, variablePointersStorageBuffer, variablePointers) ==
       (cap_vp.variablePointers ? 1 : 0) +
           (cap_vp.variablePointersStorageBuffer ? 1 : 0));
   CHECK(
