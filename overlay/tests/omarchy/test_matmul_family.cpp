@@ -8306,32 +8306,51 @@ TEST_CASE("QmmPrefillCoopmatSG8 K64 N1 raster twin is bit-identical to GM=4") {
   }
 }
 
-TEST_CASE("G14C load-ahead prefill tiles: default part, env override, kernel map") {
+TEST_CASE("load-ahead prefill tiles: default parts, env override, kernel map") {
   using K = mlx::core::omarchy::ComputeKernel;
   using mlx::core::omarchy::qmm_load_ahead_kernel;
   EnvGuard guard("MLX_OMARCHY_QMM_LOAD_AHEAD");
+  const std::string g13g = "Apple M1 (G13G B1)";
+  const std::string g13c = "Apple M1 Max (G13C C0)";
   const std::string g14c = "Apple M2 Max (G14C B1)";
-  const std::string g13c = "Apple M1 Max (G13C B1)";
-  const std::pair<K, K> twins[] = {
+  const std::string g16s = "Apple M4 Pro (G16S B1)";
+  struct Twin {
+    K shipped, ahead;
+    bool on_g13g, on_g13c, on_g14c;
+  };
+  const Twin twins[] = {
       {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM,
-       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead},
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead, true, true, true},
       {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM,
-       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead},
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead, true, true, true},
       {K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM,
-       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead},
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead, false, true, true},
       {K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM,
-       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead}};
-  for (const auto& [shipped, ahead] : twins) {
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead, false, true, true},
+      {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1Ahead, true, true, false},
+      {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1Ahead, true, true, false},
+      {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluAhead, true, true, false},
+      {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftMAhead, true, true, false}};
+  for (const auto& t : twins) {
+    CAPTURE(static_cast<int>(t.shipped));
     unsetenv("MLX_OMARCHY_QMM_LOAD_AHEAD");
     omarchy::env_note_eval();
-    CHECK(qmm_load_ahead_kernel(g14c, shipped) == ahead);
-    CHECK(qmm_load_ahead_kernel(g13c, shipped) == shipped);
+    CHECK(qmm_load_ahead_kernel(g13g, t.shipped) == (t.on_g13g ? t.ahead : t.shipped));
+    CHECK(qmm_load_ahead_kernel(g13c, t.shipped) == (t.on_g13c ? t.ahead : t.shipped));
+    CHECK(qmm_load_ahead_kernel(g14c, t.shipped) == (t.on_g14c ? t.ahead : t.shipped));
+    CHECK(qmm_load_ahead_kernel(g16s, t.shipped) == t.shipped);
     setenv("MLX_OMARCHY_QMM_LOAD_AHEAD", "0", 1);
     omarchy::env_note_eval();
-    CHECK(qmm_load_ahead_kernel(g14c, shipped) == shipped);
+    for (const auto& part : {g13g, g13c, g14c}) {
+      CHECK(qmm_load_ahead_kernel(part, t.shipped) == t.shipped);
+    }
     setenv("MLX_OMARCHY_QMM_LOAD_AHEAD", "1", 1);
     omarchy::env_note_eval();
-    CHECK(qmm_load_ahead_kernel(g13c, shipped) == ahead);
+    CHECK(qmm_load_ahead_kernel(g16s, t.shipped) == t.ahead);
   }
   // Builds without a twin pass through: a staged-tail pick must not lose its
   // bounds handling.
@@ -8352,6 +8371,7 @@ TEST_CASE("QmmPrefillCoopmat load-ahead tiles are bit-identical to coopMatLoad")
   EnvGuard ahead_guard("MLX_OMARCHY_QMM_LOAD_AHEAD");
   EnvGuard rows_guard("MLX_OMARCHY_QMM_COOPMAT_ROWS");
   EnvGuard step_guard("MLX_OMARCHY_QMM_COOPMAT_STEPK");
+  EnvGuard n1_guard("MLX_OMARCHY_QMM_N1");
   setenv("MLX_OMARCHY_QMM_COOPMAT_STEPK", "64", 1);
 
   const int n = 2560, k = 1024, group_size = 64, bits = 4;
@@ -8366,10 +8386,36 @@ TEST_CASE("QmmPrefillCoopmat load-ahead tiles are bit-identical to coopMatLoad")
   array scales(scales_rt.begin(), Shape{n, k / group_size}, bfloat16);
   array biases(biases_rt.begin(), Shape{n, k / group_size}, bfloat16);
 
-  // Whole tiles, then a last tile shifted back over the previous one.
-  for (const char* rows : {"128sg8", "64sg4"}) {
+  // Whole tiles, then a last tile shifted back over the previous one. Each arm
+  // must run the tile named here: two arms that differ could both be the GM=4
+  // pair where the N1 pair is meant.
+  using K = omarchy::ComputeKernel;
+  struct Tile {
+    const char* rows;
+    const char* n1;
+    K whole, whole_ahead, ragged, ragged_ahead;
+  };
+  const Tile tiles[] = {
+      {"128sg8", "0",
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead},
+      {"128sg8", "1",
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1Ahead,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1Ahead},
+      {"64sg4", "0",
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM,
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead,
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM,
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead}};
+  for (const auto& [rows, n1, whole, whole_ahead, ragged, ragged_ahead] : tiles) {
+    setenv("MLX_OMARCHY_QMM_N1", n1, 1);
     for (const int m : {2048, 2047, 1025}) {
       CAPTURE(rows);
+      CAPTURE(n1);
       CAPTURE(m);
       setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", rows, 1);
       std::vector<float> x_values(static_cast<size_t>(m) * k);
@@ -8391,9 +8437,11 @@ TEST_CASE("QmmPrefillCoopmat load-ahead tiles are bit-identical to coopMatLoad")
       };
       const auto shipped = run("0");
       const auto ahead = run("1");
-      CHECK_MESSAGE(
-          shipped.second != ahead.second,
-          "both arms dispatched the same kernel; the parity claim is untested");
+      const bool full_m = m % 128 == 0;
+      CHECK_EQ(shipped.second, static_cast<int64_t>(full_m ? whole : ragged));
+      CHECK_EQ(
+          ahead.second,
+          static_cast<int64_t>(full_m ? whole_ahead : ragged_ahead));
       REQUIRE_EQ(shipped.first.size(), ahead.first.size());
       // Compare bits: float == takes -0 and +0 as equal. The shipped tile
       // returns no NaN here, so a tripped lane-layout guard differs too.

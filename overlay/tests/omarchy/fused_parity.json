@@ -341,6 +341,15 @@
       },
       "kernels": []
     },
+    "sg8-prefill-q4-swiglu-ahead": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 prefill swiglu load-ahead tiles are bit-exact",
+      "kernels_admission": {
+        "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluAhead": "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu",
+        "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftMAhead": "QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM"
+      },
+      "kernels": []
+    },
     "swiglu-r2s32-w2pipe-p2": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager q4 decode gemv swiglu r2s32 pipelined p2 variant is bit-exact",

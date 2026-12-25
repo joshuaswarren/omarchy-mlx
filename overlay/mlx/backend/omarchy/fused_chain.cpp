@@ -15351,10 +15351,11 @@ bool dispatch_sg8_swiglu(array& node, const GatherQmmSwigluFold& fold, const Str
   // RASTER_GM=4 walks row tiles in groups of 4; a ragged M runs the shifted-last-tile twin.
   const uint32_t m_tiles = (params.matrix_m + kSg8SwigluTileRows - 1u) / kSg8SwigluTileRows;
   const uint32_t groups = (m_tiles + 3u) / 4u * 4u * (params.matrix_n / kSg8SwigluTileCols);
+  const ComputeKernel tile = params.matrix_m % kSg8SwigluTileRows == 0
+      ? ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu
+      : ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM;
   encoder.dispatch_compute(
-      params.matrix_m % kSg8SwigluTileRows == 0
-          ? ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu
-          : ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM,
+      omarchy::qmm_load_ahead_kernel(caps.device_name, tile),
       buffers, params, std::min(groups, kMaxComputeGroupCountX));
   return true;
 }
