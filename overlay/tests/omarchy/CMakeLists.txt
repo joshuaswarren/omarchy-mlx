@@ -952,6 +952,23 @@ doctest_discover_tests(omarchy_trig_reduction_tests)
 add_test(NAME omarchy_trig_reduction_tests
          COMMAND omarchy_trig_reduction_tests)
 
+# P15 boundary audit probe: memory-type census + selector routing legs
+# (L2/cached-bind policy) and trig/RoPE vs float64 legs (trig
+# invariance). Selector legs run host-only; device legs self-skip
+# without a qualifying Vulkan device.
+add_executable(omarchy_boundary_audit_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_boundary_audit.cpp)
+target_link_libraries(omarchy_boundary_audit_tests PRIVATE mlx doctest)
+target_include_directories(omarchy_boundary_audit_tests PRIVATE
+                           ${Vulkan_INCLUDE_DIRS})
+target_compile_options(omarchy_boundary_audit_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_boundary_audit_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+doctest_discover_tests(omarchy_boundary_audit_tests)
+add_test(NAME omarchy_boundary_audit_tests
+         COMMAND omarchy_boundary_audit_tests)
+
 doctest_discover_tests(omarchy_conv_tests)
 add_test(NAME omarchy_conv_tests COMMAND omarchy_conv_tests)
 
