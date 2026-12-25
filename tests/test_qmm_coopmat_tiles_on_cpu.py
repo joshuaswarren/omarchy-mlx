@@ -92,6 +92,12 @@ CASES = [
       for device in (M1, M1_MAX, M5_PRO) for m in (40, 300) for n in (64, 72) for limit in (65535, 3)),
     # The builds without the row raster. M1 and M1 Max take them from K = 8192 on their own.
     *(Case(M1, m, n, env=f"{ANY_WIDTH},MLX_OMARCHY_QMM_N1=1") for m in (256, 257, 300) for n in (32, 64)),
+    # The read-ahead twins are the default on G13C (every tile) and G13G (all but the 64-row tile). With the
+    # twins off, the plain whole and shifted tiles stay covered: SG8 on G13G, SG4 on G13C, and the N1 pair.
+    *(Case(M1, m, env=f"{ANY_WIDTH},MLX_OMARCHY_QMM_LOAD_AHEAD=0") for m in (129, 256, 257)),
+    *(Case(M1_MAX, m, env=f"{ANY_WIDTH},MLX_OMARCHY_QMM_LOAD_AHEAD=0") for m in (128, 191, 256, 257)),
+    *(Case(M1, m, n, env=f"{ANY_WIDTH},MLX_OMARCHY_QMM_N1=1,MLX_OMARCHY_QMM_LOAD_AHEAD=0")
+      for m in (256, 257) for n in (32, 64)),
     # The shift-back tile off: a ragged last tile goes through the staged copy instead.
     *(Case(M1_MAX, m, env=f"{ANY_WIDTH},MLX_OMARCHY_QMM_SHIFT_FM=0") for m in (129, 191, 257, 261)),
     # A whole number of tiles, split into pieces that are not; and short calls that end inside a column tile.
@@ -273,9 +279,14 @@ REACHED = {
     # 64 and 128 rows, 4-bit group 64: staged last tile, whole tiles only, last tile shifted back
     "M64BF16X32FullNLdsPadK32", "SG4BF16X32FullNLdsPadK32",
     *(f"SG4BF16X32FullNLdsPadK64{tail}" for tail in ("", "FullM", "ShiftM")),
-    *(f"SG8BF16X32FullNLdsPadK64{tail}" for tail in ("", "FullM", "ShiftM", "FullMN1", "ShiftMN1")),
-    # the same whole and shifted tiles, reading the activation one block ahead
+    *(f"SG8BF16X32FullNLdsPadK64{tail}" for tail in ("", "FullM", "ShiftM")),
+    # the same whole and shifted tiles, reading the activation one block ahead: the default on G13C (every
+    # tile) and G13G (all but the 64-row tile, receipts/2026-12-23-g14c-qmm-load-ahead,
+    # 2026-12-24-g13-qmm-load-ahead). The plain tiles above stay reachable with MLX_OMARCHY_QMM_LOAD_AHEAD=0.
     *(f"SG{size}BF16X32FullNLdsPadK64{tail}Ahead" for size in (4, 8) for tail in ("FullM", "ShiftM")),
+    # the N1 raster-off pair: read ahead on G13G by default, plain with the twins off
+    *(f"SG8BF16X32FullNLdsPadK64{tail}" for tail in ("FullMN1", "ShiftMN1")),
+    *(f"SG8BF16X32FullNLdsPadK64{tail}Ahead" for tail in ("FullMN1", "ShiftMN1")),
     # 16 and 32 rows, bf16 activations read in place
     *(f"{rows}BF16Xbf16FullN{fmt}" for rows in ("", "M16") for fmt in ("", "Q4G32", "Q8G32", "Q8G64", "Q8G128")),
     *(f"{rows}BF16Xbf16{fmt}" for rows in ("", "M16") for fmt in ("Q8G32", "Q8G64", "Q8G128")),
@@ -331,7 +342,9 @@ FAULTS = {
         "shader", "      subgroupMemoryBarrierShared();\n      subgroupBarrier();\n      uint r_base", "      uint r_base",
         Case(M1_MAX, 256), WRONG),
     "same_k_block_every_step": (
-        "shader", "x_row_ptr[rb] + k_base + ks * MAT", "x_row_ptr[rb] + k_base", Case(M1_MAX, 256), WRONG),
+        # the plain build: G13C reads ahead by default, and the ahead read has its own fault below
+        "shader", "x_row_ptr[rb] + k_base + ks * MAT", "x_row_ptr[rb] + k_base",
+        Case(M1_MAX, 256, env=f"{ANY_WIDTH},MLX_OMARCHY_QMM_LOAD_AHEAD=0"), WRONG),
     "read_ahead_repeats_a_row_block": (
         "shader", "A_PAIR(a_ptr + (rb + 1u) * a_block", "A_PAIR(a_ptr + rb * a_block", Case(M2_MAX, 128), WRONG),
     "read_ahead_repeats_a_k_block": (
