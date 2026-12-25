@@ -18,6 +18,21 @@ Gate (contract + kernel-flags.md): 0 flips AND max prefix delta within
 """
 import argparse
 import json
+import math
+
+
+def _finite_logit(v, where):
+    """A NaN/inf logit (or a JSON whole number past the float range, which
+    raises OverflowError in math.isfinite) is a broken record, not a 0.0
+    delta: max(0.0, nan) keeps the 0.0 and the gate would pass on it."""
+    ok = isinstance(v, (int, float)) and not isinstance(v, bool)
+    if ok:
+        try:
+            ok = math.isfinite(v)
+        except OverflowError:
+            ok = False
+    if not ok:
+        raise ValueError(f"{where}: logit must be a finite number, got {v!r}")
 
 
 def compare_receipts(records, other):
@@ -25,8 +40,13 @@ def compare_receipts(records, other):
 
     Refuses (ValueError) any coverage mismatch: a zip that truncates to
     the shorter side would pass a gate on fewer prompts or fewer steps
-    than the run actually covered.
+    than the run actually covered. A run with no prompts or no steps is
+    refused too — 0 flips on zero evidence is not a pass.
     """
+    if not records or not other:
+        raise ValueError(
+            "a comparison needs prompt records on both sides; an empty "
+            "run would report 0 flips on no evidence")
     if len(records) != len(other):
         raise ValueError(
             f"receipt has {len(other)} prompt records, this run has "
@@ -41,6 +61,10 @@ def compare_receipts(records, other):
                 f"{mine.get('prompt_len')} vs receipt's "
                 f"{theirs.get('prompt_len')} — the runs must cover the "
                 "same prompt set")
+        if not mine["steps"]:
+            raise ValueError(
+                f"prompt {mine.get('prompt_idx')} has no steps — a gate "
+                "needs at least one step of evidence")
         if len(mine["steps"]) != len(theirs["steps"]):
             raise ValueError(
                 f"prompt {mine.get('prompt_idx')} has "
@@ -48,6 +72,8 @@ def compare_receipts(records, other):
                 f"{len(mine['steps'])} here — step counts must match")
         ff = None
         for si, (s1, s2) in enumerate(zip(mine["steps"], theirs["steps"])):
+            _finite_logit(s1["logit"], f"prompt {mine.get('prompt_idx')} step {si}")
+            _finite_logit(s2["logit"], f"prompt {mine.get('prompt_idx')} step {si} of the receipt")
             if s1["tok"] != s2["tok"]:
                 ff = si
                 break
@@ -58,6 +84,31 @@ def compare_receipts(records, other):
     return {"flipped_prompts": flips,
             "first_flips": first_flips,
             "max_abs_logit_delta_prefix": max_delta}
+
+
+def check_coverage(other, n_prompts, n_steps):
+    """Refuse a receipt whose prompt/step counts cannot match this run —
+    checked before the model loads so a bad receipt does not cost a run."""
+    if len(other) != n_prompts:
+        raise ValueError(
+            f"receipt has {len(other)} prompt records, this run covers "
+            f"{n_prompts} — the runs must cover the same prompt set")
+    for o in other:
+        if len(o.get("steps") or ()) != n_steps:
+            raise ValueError(
+                f"receipt prompt {o.get('prompt_idx')} has "
+                f"{len(o.get('steps') or ())} steps vs --steps {n_steps} "
+                "— step counts must match")
+
+
+def write_then_compare(result, other, out_path):
+    """Write the run's records first, then compare: a coverage refusal
+    must not throw away a finished run. Returns the compare report."""
+    json.dump(result, open(out_path, "w"))
+    compare = compare_receipts(result["records"], other)
+    result["compare"] = compare
+    json.dump(result, open(out_path, "w"))
+    return compare
 
 
 def main():
@@ -75,8 +126,23 @@ def main():
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
-    model, tok = load(a.model)
     prompts = [json.loads(l)["text"] for l in open(a.prompts) if l.strip()][: a.limit]
+    if not prompts:
+        raise SystemExit(
+            "logits-gate: no prompts to run (empty prompts file or --limit 0) "
+            "— a gate needs evidence")
+    if a.steps < 1:
+        raise SystemExit("logits-gate: --steps must be at least 1")
+
+    other = None
+    if a.compare:
+        other = json.load(open(a.compare))["records"]
+        try:
+            check_coverage(other, len(prompts), a.steps)
+        except ValueError as e:
+            raise SystemExit(f"logits-gate: {e}")
+
+    model, tok = load(a.model)
 
     records = []
     for pi, text in enumerate(prompts):
@@ -102,13 +168,13 @@ def main():
 
     result = {"model": a.model, "limit": a.limit, "steps": a.steps,
               "records": records}
-    if a.compare:
-        other = json.load(open(a.compare))["records"]
+    if other is None:
+        json.dump(result, open(a.out, "w"))
+    else:
         try:
-            result["compare"] = compare_receipts(records, other)
+            write_then_compare(result, other, a.out)
         except ValueError as e:
             raise SystemExit(f"logits-gate: {e}")
-    json.dump(result, open(a.out, "w"))
     print(json.dumps(result.get("compare", {"wrote": a.out}), indent=1))
 
 
