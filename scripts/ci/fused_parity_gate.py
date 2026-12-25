@@ -107,13 +107,19 @@ def runner_gates(table, runner):
             if gate.get("runner", LAVAPIPE_RUNNER) == runner}
 
 
+def gate_kernels(gate):
+    """Every kernel a gate names: the ones it requires, and the ones it requires once their base tile dispatched."""
+    admitted = gate.get("kernels_admission", {})
+    return gate.get("kernels", []) + (list(admitted) if isinstance(admitted, dict) else [])
+
+
 def fp16_bit_parity_gates(table, runner):
-    """The gates a one-bit FP16 break must fail: an FP16 kernel, a bit-exact differential case and no
-    declared tolerance, among the cases this runner executes."""
+    """The gates a one-bit FP16 break must fail: an FP16 kernel (required, or admitted with its base tile), a
+    bit-exact differential case and no declared tolerance, among the cases this runner executes."""
     tolerances = table["tolerances"]
     return {gid: gate for gid, gate in runner_gates(table, runner).items()
-            if any(FP16_KERNEL.search(k) for k in gate.get("kernels", []))
-            and not set(gate.get("kernels", [])) & set(tolerances)
+            if any(FP16_KERNEL.search(k) for k in gate_kernels(gate))
+            and not set(gate_kernels(gate)) & set(tolerances)
             and BIT_EXACT_CASE.search(gate["case"])}
 
 
@@ -190,7 +196,7 @@ def check(table, kernels, cases, root, *, verify_g14c=True):
             errors.append(f"gate {gid}: unknown runner {runner!r}")
         elif runner == G14C_RUNNER and verify_g14c and (error := g14c_receipt_error(gate, root)):
             errors.append(f"gate {gid}: {error}")
-        for k in gate.get("kernels", []) + list(gate.get("kernels_admission", {})):
+        for k in gate_kernels(gate):
             covered.setdefault(k, []).append(gid)
     for k in sorted(set(covered) - set(kernels)):
         errors.append("%s: gated but not a ComputeKernel (renamed or removed)" % k)
@@ -309,19 +315,26 @@ def judge(gid, gate, output, returncode, seen):
         errors.append("%s: no assertions ran or some failed (%s)" % (gid, asserts.group(0) if asserts else "none"))
     if returncode != 0:
         errors.append("%s: exit status %d" % (gid, returncode))
+    errors += dispatch_errors(gid, gate, seen)
+    return errors
+
+
+def dispatch_errors(gid, gate, seen):
+    """What a run's step timeline fails to prove: no complete timeline, a kernel the gate names that never
+    dispatched, or a kernels_admission kernel missing although its base tile dispatched."""
     if seen is None:
-        errors.append("%s: missing or incomplete step timeline, so kernel coverage is unproven" % gid)
-    else:
-        missing = sorted(set(gate.get("kernels", [])) - seen)
-        if missing:
-            errors.append("%s: the case never dispatched %s" % (gid, ", ".join(missing)))
-        adm = gate.get("kernels_admission", {})
-        if isinstance(adm, dict):
-            for k, base in sorted(adm.items()):
-                if base in seen and k not in seen:
-                    errors.append(
-                        "%s: the case dispatched %s, so the runner admits the tile and %s was required but never dispatched"
-                        % (gid, base, k))
+        return ["%s: missing or incomplete step timeline, so kernel coverage is unproven" % gid]
+    errors = []
+    missing = sorted(set(gate.get("kernels", [])) - seen)
+    if missing:
+        errors.append("%s: the case never dispatched %s" % (gid, ", ".join(missing)))
+    adm = gate.get("kernels_admission", {})
+    if isinstance(adm, dict):
+        for k, base in sorted(adm.items()):
+            if base in seen and k not in seen:
+                errors.append(
+                    "%s: the case dispatched %s, so the runner admits the tile and %s was required but never dispatched"
+                    % (gid, base, k))
     return errors
 
 
@@ -345,12 +358,7 @@ def judge_break(gid, gate, output, returncode, seen):
     elif returncode < 0:
         errors.append("%s: the control run died with status %d, which is not a rejected parity break" % (
             gid, returncode))
-    if seen is None:
-        errors.append("%s: the step timeline dropped events, so the kernel dispatch is unproven" % gid)
-    else:
-        missing = sorted(set(gate.get("kernels", [])) - seen)
-        if missing:
-            errors.append("%s: the control run never dispatched %s" % (gid, ", ".join(missing)))
+    errors += dispatch_errors(gid, gate, seen)
     return errors
 
 

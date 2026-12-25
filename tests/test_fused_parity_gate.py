@@ -286,9 +286,27 @@ class FusedParityNegativeControlTests(unittest.TestCase):
     def test_a_break_before_the_kernel_dispatched_is_not_a_catch(self):
         g = table()["gates"]["swiglu"]
         self.assertEqual(gate.judge_break("swiglu", g, FAILED, 1, set()),
-                         ["swiglu: the control run never dispatched SwigluBF16"])
+                         ["swiglu: the case never dispatched SwigluBF16"])
         errs = gate.judge_break("swiglu", g, FAILED, 1, None)
-        self.assertTrue(any("dropped events" in e for e in errs), errs)
+        self.assertTrue(any("kernel coverage is unproven" in e for e in errs), errs)
+
+    def test_an_admitted_kernel_counts_like_a_required_one(self):
+        # A gate may require its kernel only once the base tile dispatched; the control breaks it all the same.
+        g = {"binary": "b", "case": "word r2s32w2 is bit-exact", "kernels": [],
+             "kernels_admission": {"QmmVecQ4WordSubgroupF16R2S32W2": "QmmVecQ4WordSubgroupF16R2S4W2"}}
+        t = table()
+        t["gates"]["word"] = g
+        self.assertEqual(list(gate.fp16_bit_parity_gates(t, gate.LAVAPIPE_RUNNER)), ["word"])
+        base = "QmmVecQ4WordSubgroupF16R2S4W2"
+        word = "QmmVecQ4WordSubgroupF16R2S32W2"
+        fell_back = {base}  # the base tile dispatched, the admitted kernel did not
+        errs = gate.judge_break("word", g, FAILED, 1, fell_back)
+        self.assertTrue(any("%s was required but never dispatched" % word in e for e in errs), errs)
+        errs = gate.judge("word", g, PASSED, 0, fell_back)  # the honest judge refuses the same run
+        self.assertTrue(any("%s was required but never dispatched" % word in e for e in errs), errs)
+        self.assertEqual(gate.judge_break("word", g, FAILED, 1, {base, word}), [])
+        self.assertEqual(gate.gate_kernels(g), [word])
+        self.assertEqual(gate.gate_kernels(table()["gates"]["swiglu"]), ["SwigluBF16"])
 
     def test_every_broken_table_is_rejected(self):
         self.assertEqual(gate.check_breaks(*self.repository(), gate.ROOT), [])
