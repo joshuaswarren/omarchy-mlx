@@ -80,19 +80,6 @@ def _fail(message: str) -> TdtControlError:
     return TdtControlError(f"[omarchy-parakeet] {message}")
 
 
-def _joint_argmax_pair(token_logits, duration_logits, mx) -> tuple[int, int]:
-    """Argmax both joint heads and read the two ids back in one host drain.
-
-    Stacking the two scalar argmaxes into one array materializes both with a
-    single device-to-host read; two separate ``.item()`` calls would pay one
-    round trip each on every joint invocation in the decode loop.
-    """
-    with mx.stream(mx.gpu):
-        pair = mx.stack([mx.argmax(token_logits), mx.argmax(duration_logits)])
-    ids = np.asarray(pair)
-    return int(ids[0]), int(ids[1])
-
-
 def _validate(valid_frames: int, config: TdtConfig) -> None:
     if not isinstance(valid_frames, int) or valid_frames < 0:
         raise _fail(f"valid frame count must be a nonnegative integer, got {valid_frames!r}")
@@ -453,10 +440,11 @@ def compare_vulkan_capture(
             decoder_state,
             package_path=model_dir / "joint.mlpackage",
         )
-        token_id, duration_index = _joint_argmax_pair(
-            result.token_logits, result.duration_logits, mx
-        )
-        return JointDecision(token_id, duration_index)
+        with mx.stream(mx.gpu):
+            token_id = mx.argmax(result.token_logits)
+            duration_index = mx.argmax(result.duration_logits)
+        mx.eval(token_id, duration_index)
+        return JointDecision(int(token_id.item()), int(duration_index.item()))
 
     output = greedy_tdt_decode(
         valid_frames=encoder.shape[1],
