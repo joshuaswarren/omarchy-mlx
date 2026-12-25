@@ -77,7 +77,7 @@ CASE_TIMEOUT_S = 120.0  # per case when run has no budget
 MUST_FORBID = {"affine": "^Matmul", "dense": "^Qmm"}
 GAP_KINDS = ("dispatch", "numerics")
 NUMERICS_GAP_BOUND = re.compile(
-    r"^(?:[^\n]*/)?test_quant_dispatch_parity\.cpp:\d+:[ \t]+ERROR:[ \t]+"
+    r"^(?:\S*/)?test_quant_dispatch_parity\.cpp:\d+:[ \t]+ERROR:[ \t]+"
     r"CHECK\([ \t]*max_diff[ \t]*<=[ \t]*bound[ \t]*\) is NOT correct![ \t]*$", re.M,
 )
 # The enum declaration itself is not a use of a kernel.
