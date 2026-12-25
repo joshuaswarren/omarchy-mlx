@@ -123,6 +123,8 @@ def encode_questions(tok, state, questions: dict, max_len: int, head_max_len: in
             raise ValueError(
                 "question %r: options do not fit in head_max_len=%d tokens" % (qid, head_max_len)
             )
+        if not markers:
+            raise ValueError("question %r: no options to answer" % qid)
         items.append(
             {
                 "ids": seq,

@@ -277,12 +277,29 @@ class DecisionsValidationTests(unittest.TestCase):
             ("score", {"criteria": "abc"}),
             ("noul", {"criteria": "x"}),
             ("noul", {"criteria": {"true": 1}}),
+            # zero options: markers==options==0 satisfies the count check, then
+            # z.max()/p.argmax() on an empty slice died 500 mid-forward before
+            ("choice", {"criteria": {}}),
+            ("choice", {"criteria": []}),
+            ("score", {"criteria": []}),
         ]
         for qtype, fields in cases:
             with self.subTest(qtype=qtype, fields=fields):
                 code, out = self._post(self._question(qtype, **fields))
                 self.assertEqual(code, 400)
                 self.assertTrue(out["error"].startswith("question 'q': 'criteria' must be"), out)
+
+    def test_zero_option_question_fails_named_before_the_forward(self):
+        # encode_questions itself refuses an empty option set, so the guard
+        # also holds for callers that bypass the HTTP validation.
+        for qtype, crit in (("choice", {}), ("choice", []), ("score", [])):
+            with self.subTest(qtype=qtype, crit=crit):
+                with self.assertRaises(ValueError):
+                    encode_questions(
+                        self._Tok(), "s",
+                        {"q": {"type": qtype, "instructions": "i", "criteria": crit}},
+                        max_len=256, head_max_len=128,
+                    )
 
     def test_renderable_criteria_reach_the_engine(self):
         cases = [
@@ -349,6 +366,27 @@ class DecisionsSerializationTests(unittest.TestCase):
             t.join()
         self.assertEqual(statuses, [200] * 4)
         self.assertEqual(seen["max"], 1)
+
+
+@unittest.skipUnless(HAS_MLX, "needs mlx (api imports it)")
+class TemperatureConfigTests(unittest.TestCase):
+    """A softmax temperature divides logits; the config fails closed at load
+    instead of putting NaN into a 200 response's probabilities."""
+
+    def test_positive_finite_refuses_bad_temperatures(self):
+        from mlx_omarchy_laya.api import _positive_finite
+
+        for bad in (0, -1.0, float("nan"), float("inf"), "1", None, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    _positive_finite(bad, "temperature")
+
+    def test_positive_finite_accepts_real_temperatures(self):
+        from mlx_omarchy_laya.api import _positive_finite
+
+        for good in (1, 0.01, 1.5):
+            with self.subTest(good=good):
+                self.assertEqual(_positive_finite(good, "temperature"), float(good))
 
 
 @unittest.skipUnless(HAS_MLX, "needs mlx (the server imports it)")
