@@ -284,23 +284,30 @@ def load_jsonl(path: Path) -> list[dict]:
 def load_state(out: Path, model_id: str, revision: str, model_label: str) -> dict:
     """Resume a checkpoint whose header matches, else start fresh.
 
-    A file with a matching header but a missing 'turns' key resumes with an
-    empty list (nothing to lose); a 'turns' that is not a list of objects is
+    A file with a matching header but a missing or null 'turns' key resumes
+    with an empty list (nothing to lose); a 'turns' that is not a list of
+    objects, or a checkpoint whose top level is not a JSON object at all, is
     refused by name - a hand-edited checkpoint must not crash the run with a
     KeyError/AttributeError at the page_cache scan or the append."""
     state = json.loads(out.read_text()) if out.exists() else {}
+    if not isinstance(state, dict):
+        raise SystemExit(
+            f"refused: {out}: checkpoint must be a JSON object "
+            f"(found {type(state).__name__}); refusing to resume a "
+            "hand-edited checkpoint")
     if (state.get("model_id"), state.get("revision"), state.get("harness_version")) != (
             model_id, revision, HARNESS_VERSION):
         return {"model_id": model_id, "revision": revision, "label": model_label,
                 "harness_version": HARNESS_VERSION, "turns": []}
     turns = state.get("turns")
-    if turns is not None and (not isinstance(turns, list)
-                              or not all(isinstance(t, dict) for t in turns)):
+    if turns is None:
+        state["turns"] = []
+    elif not isinstance(turns, list) or not all(
+            isinstance(t, dict) for t in turns):
         raise SystemExit(
             f"refused: {out}: 'turns' must be a list of objects "
             f"(found {type(turns).__name__}); refusing to resume a "
             "hand-edited checkpoint")
-    state.setdefault("turns", [])
     return state
 
 

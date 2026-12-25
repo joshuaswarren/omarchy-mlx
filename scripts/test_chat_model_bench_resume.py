@@ -78,6 +78,23 @@ class ResumeState(unittest.TestCase):
         finally:
             p.unlink()
 
+    def test_a_null_turns_resumes_empty(self):
+        p = self.state_file({**HEADER, "turns": None})
+        try:
+            state = cmb.load_state(p, "org/model", "abc123", "probe")
+        finally:
+            p.unlink()
+        self.assertEqual(state["turns"], [])
+
+    def test_a_top_level_list_is_refused(self):
+        p = self.state_file([{"turns": []}])
+        try:
+            with self.assertRaises(SystemExit) as ctx:
+                cmb.load_state(p, "org/model", "abc123", "probe")
+        finally:
+            p.unlink()
+        self.assertIn("must be a JSON object", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
