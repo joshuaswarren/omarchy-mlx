@@ -409,10 +409,11 @@ class TestJudge(unittest.TestCase):
             path = Path(tmp) / "steps.ndjson"
             kernels = ["Copy", "QmmVecQ4WordBF16", "MatmulBF16"]
             events = [
-                json.dumps({"kind": "meta"}),
-                json.dumps({"kind": "cmd_record", "sub": "pipeline", "d": 2}),
-                json.dumps({"kind": "cmd_record", "sub": "dispatch", "d": 1}),
-                json.dumps({"kind": "cmd_record", "sub": "dispatch", "d": 0}),
+                json.dumps({"k": "meta", "written": 3, "dropped": 0, "busy_dropped": 0}),
+                json.dumps({"k": "e", "seq": 0, "kind": "cmd_record", "sub": "pipeline", "d": 2}),
+                json.dumps({"k": "e", "seq": 1, "kind": "cmd_record", "sub": "dispatch", "d": 1}),
+                json.dumps({"k": "e", "seq": 2, "kind": "cmd_record", "sub": "dispatch", "d": 0}),
+                json.dumps({"k": "summary", "totals": []}),
             ]
             path.write_text("\n".join(events) + "\n")
             self.assertEqual(gate.timeline_kernels(path, kernels),

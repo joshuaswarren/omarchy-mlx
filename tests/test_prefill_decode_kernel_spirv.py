@@ -1,4 +1,4 @@
-"""The compiled Q4 GEMV + RMSNorm, K-slab, sandwich RMSNorm and SDPA backward shaders against the host code.
+"""The compiled Q4 GEMV + RMSNorm, K-slab, sandwich RMSNorm, norm-add and SDPA backward shaders against the host code.
 
 Compiles each kernel with the flags in CMakeLists.txt and compares the SPIR-V with what the host
 assumes about it: workgroup size, shared memory, bindings, which buffers it reads and writes, and
@@ -145,6 +145,30 @@ def test_sandwich_gate_asks_for_what_the_kernel_uses(tmp_path):
     assert access == {0: "r", 1: "r", 2: "r", 3: "r", 4: "rw", 5: "w"}
 
 
+
+@pytest.mark.parametrize(
+    "kernel,expected",
+    [
+        ("NormAddBF16", {0: "r", 1: "r", 2: "w", 3: "r"}),
+        ("NormAddNormBF16", {0: "r", 1: "r", 2: "w", 3: "r", 4: "r", 5: "w"}),
+    ],
+)
+def test_norm_add_gate_asks_for_what_the_kernels_use(kernel, expected, tmp_path):
+    lanes, shared, access = compile_kernel(kernel, tmp_path)
+    assert access == expected
+    gate = block(PRIMITIVES, "bool norm_add_fold_enabled(")
+    asked = [
+        int(re.search(rf"{name} < (\d+)u", gate)[1])
+        for name in (
+            r"max_compute_work_group_invocations",
+            r"max_compute_shared_memory_size",
+            r"binding_limit\(\)",
+        )
+    ]
+    assert asked[:2] == [lanes, shared]
+    assert asked[2] >= len(access)
+
+
 # What the host has to ask the device for before it dispatches a kernel with this SPIR-V capability.
 # Every Vulkan 1.1 compute device has the two that are left out: Shader and GroupNonUniform.
 FEATURES = {
@@ -162,10 +186,20 @@ def feature_gates(primitives):
         between(block(primitives, "bool RMSNormSandwich::use_fallback(Stream s) {"), "return !(", ";"),
         between(block(primitives, "void RMSNormSandwich::eval_gpu("), "hw.storage_buffer", ";"),
     ]
+    norm_add = [
+        block(primitives, "bool norm_add_fold_enabled("),
+        between(block(primitives, "bool dispatch_norm_add_fold("), "hw.storage_buffer", ";"),
+    ]
     gemvs = ("Exl3GemvMrF32", "Exl3GemvMrKslabF32", "Exl3GemvMrKsplitF32", "Exl3GemvMrKsplitReduceF32")
     # The SDPA backward dispatches these without asking for a feature.
     backward = ("SdpaVjpLseF32", "SdpaVjpWindowMaskF32", "SdpaVjpOdoF32", "SdpaVjpDsF32", "SdpaVjpAccumF32")
-    return {"RmsNormSandwichBF16": sandwich, **{k: exl3 for k in gemvs}, **{k: [""] for k in backward}}
+    return {
+        "RmsNormSandwichBF16": sandwich,
+        "NormAddBF16": norm_add,
+        "NormAddNormBF16": norm_add,
+        **{k: exl3 for k in gemvs},
+        **{k: [""] for k in backward},
+    }
 
 
 def ungated(kernel, tmp_path, primitives=PRIMITIVES):
@@ -185,6 +219,8 @@ def test_gates_ask_for_every_feature_the_kernel_declares(kernel, tmp_path):
     [
         ("RmsNormSandwichBF16", "caps.shader_int16 && caps.max_compute", "Int16"),
         ("RmsNormSandwichBF16", "hw.shader_int16 &&\n          hw.max_compute", "Int16"),
+        ("NormAddNormBF16", "!caps.shader_int16 ||\n      (caps.subgroup_operations", "Int16"),
+        ("NormAddNormBF16", "hw.shader_int16 &&\n          (hw.subgroup_operations", "Int16"),
         (
             "Exl3GemvMrKslabF32",
             "(rcaps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;\n  const bool sg32_backed",
@@ -196,7 +232,7 @@ def test_gates_ask_for_every_feature_the_kernel_declares(kernel, tmp_path):
             "GroupNonUniformShuffle",
         ),
     ],
-    ids=["sandwich-claimed", "sandwich-hardware", "gemv-claimed", "gemv-hardware"],
+    ids=["sandwich-claimed", "sandwich-hardware", "norm-add-claimed", "norm-add-hardware", "gemv-claimed", "gemv-hardware"],
 )
 def test_feature_check_sees_a_dropped_condition(kernel, old, missing, tmp_path):
     broken = edit(PRIMITIVES, old, re.sub(r"\w*\.?(shader_int16|\w+ & VK_\w+)", "true", old))

@@ -1,0 +1,117 @@
+"""tools/logits_gate.py: --compare refuses receipts that do not cover the
+same prompt set.
+
+The gate contract is "0 flips on the corpus". zip() truncates to the
+shorter side, so a receipt with fewer prompt records, a different prompt,
+or fewer steps used to compare partially and still report
+flipped_prompts: 0 — a pass on evidence the run never produced.
+"""
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location(
+    "logits_gate", REPO / "tools" / "logits_gate.py")
+lg = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(lg)
+
+
+def _record(idx, prompt_len, toks, logits=None):
+    logits = logits or [1.0] * len(toks)
+    return {"prompt_idx": idx, "prompt_len": prompt_len,
+            "steps": [{"tok": t, "logit": l} for t, l in zip(toks, logits)]}
+
+
+def test_compare_refuses_fewer_prompt_records():
+    mine = [_record(0, 5, [1, 2]), _record(1, 4, [3, 4])]
+    with pytest.raises(ValueError, match="prompt records"):
+        lg.compare_receipts(mine, mine[:1])
+
+
+def test_compare_refuses_different_prompt():
+    mine = [_record(0, 5, [1, 2])]
+    other = [_record(0, 9, [1, 2])]
+    with pytest.raises(ValueError, match="prompt_len"):
+        lg.compare_receipts(mine, other)
+
+
+def test_compare_refuses_fewer_steps():
+    mine = [_record(0, 5, [1, 2, 3])]
+    other = [_record(0, 5, [1, 2])]
+    with pytest.raises(ValueError, match="steps"):
+        lg.compare_receipts(mine, other)
+
+
+def test_compare_matched_prefix_counts_first_flip():
+    # flip at step 1; only the step-0 prefix delta counts
+    mine = [_record(0, 3, [1, 5, 9], logits=[2.0, 1.0, 0.5])]
+    other = [_record(0, 3, [1, 7, 9], logits=[2.05, 1.2, 0.5])]
+    rep = lg.compare_receipts(mine, other)
+    assert rep["flipped_prompts"] == 1
+    assert rep["first_flips"] == [{"prompt_idx": 0, "step": 1}]
+    assert rep["max_abs_logit_delta_prefix"] == pytest.approx(0.05)
+
+
+def test_compare_identical_runs_report_zero_flips():
+    mine = [_record(0, 3, [1, 2, 3], logits=[2.0, 1.0, 0.5])]
+    rep = lg.compare_receipts(mine, [_record(0, 3, [1, 2, 3],
+                                             logits=[2.01, 0.9, 0.5])])
+    assert rep["flipped_prompts"] == 0
+    assert rep["first_flips"] == []
+    assert rep["max_abs_logit_delta_prefix"] == pytest.approx(0.1)
+
+
+def test_compare_refuses_a_run_with_no_evidence():
+    # an empty prompt file or --limit 0 used to zip two empty lists into
+    # "0 flips" — a pass on evidence the run never produced
+    rec = [_record(0, 3, [1, 2])]
+    for mine, other in [([], []), ([], rec), (rec, [])]:
+        with pytest.raises(ValueError, match="no evidence"):
+            lg.compare_receipts(mine, other)
+
+
+def test_compare_refuses_zero_step_records():
+    rec = [_record(0, 3, [])]
+    with pytest.raises(ValueError, match="no steps"):
+        lg.compare_receipts(rec, rec)
+
+
+def test_compare_refuses_nan_and_out_of_range_logits():
+    # identical tokens with NaN logits gave max(0.0, nan) == 0.0 — a pass.
+    # A JSON whole number past the float range raises OverflowError in
+    # math.isfinite, which must also be a named refusal.
+    nan = [_record(0, 3, [1, 2], logits=[float("nan"), float("nan")])]
+    with pytest.raises(ValueError, match="finite"):
+        lg.compare_receipts(nan, nan)
+    big = [_record(0, 3, [1, 2], logits=[10 ** 400, 1.0])]
+    ok = [_record(0, 3, [1, 2], logits=[1.0, 1.0])]
+    with pytest.raises(ValueError, match="finite"):
+        lg.compare_receipts(ok, big)
+
+
+def test_coverage_is_checked_before_the_run(tmp_path):
+    # prompt/step counts are refuseable before the model loads — a bad
+    # receipt must not cost a run
+    rec = [_record(0, 3, [1, 2])]
+    with pytest.raises(ValueError, match="prompt records"):
+        lg.check_coverage(rec, 2, 2)
+    with pytest.raises(ValueError, match="step counts"):
+        lg.check_coverage(rec, 1, 5)
+    lg.check_coverage(rec, 1, 2)
+
+
+def test_a_refused_compare_still_writes_the_records(tmp_path):
+    # the run's records are on disk even when the receipt does not fit —
+    # the model's work is not thrown away
+    rec = [_record(0, 3, [1, 2])]
+    result = {"records": rec}
+    out = tmp_path / "out.json"
+    bad = [_record(0, 9, [1, 2])]
+    with pytest.raises(ValueError, match="prompt_len"):
+        lg.write_then_compare(result, bad, str(out))
+    assert json.loads(out.read_text())["records"] == rec
+    lg.write_then_compare(result, rec, str(out))
+    assert json.loads(out.read_text())["compare"]["flipped_prompts"] == 0
