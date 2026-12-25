@@ -36,9 +36,11 @@ from mlx_omarchy_laya.sequence import (  # noqa: E402
     collate,
     confidence_from_probs,
     encode_questions,
+    positive_finite,
     render_options,
     serialize_state,
     temp_bucket,
+    temperatures_from_config,
     to_internal,
 )
 
@@ -368,25 +370,56 @@ class DecisionsSerializationTests(unittest.TestCase):
         self.assertEqual(seen["max"], 1)
 
 
-@unittest.skipUnless(HAS_MLX, "needs mlx (api imports it)")
 class TemperatureConfigTests(unittest.TestCase):
     """A softmax temperature divides logits; the config fails closed at load
-    instead of putting NaN into a 200 response's probabilities."""
+    instead of putting NaN into a 200 response's probabilities.
+
+    The checks live in sequence.py (no mlx import), so this class runs in
+    every CI job, gated or not."""
 
     def test_positive_finite_refuses_bad_temperatures(self):
-        from mlx_omarchy_laya.api import _positive_finite
-
         for bad in (0, -1.0, float("nan"), float("inf"), "1", None, True):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
-                    _positive_finite(bad, "temperature")
+                    positive_finite(bad, "temperature")
 
     def test_positive_finite_accepts_real_temperatures(self):
-        from mlx_omarchy_laya.api import _positive_finite
-
         for good in (1, 0.01, 1.5):
             with self.subTest(good=good):
-                self.assertEqual(_positive_finite(good, "temperature"), float(good))
+                self.assertEqual(positive_finite(good, "temperature"), float(good))
+
+    def test_temperature_must_be_a_list_with_one_slot_per_qtype(self):
+        for bad in (1.0, "warm", {"choice": 1.0}, [1.0], [1.0, 1.0]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    temperatures_from_config({"temperature": bad})
+
+    def test_temperature_slots_must_each_be_positive_finite(self):
+        for bad in (0, -0.5, float("inf"), "1", True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    temperatures_from_config({"temperature": [1.0, bad, 1.0]})
+
+    def test_temperature_by_options_must_be_an_object(self):
+        for bad in ([1.0], "x", 1.0, [("choice:2", 1.5)]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    temperatures_from_config({"temperature_by_options": bad})
+
+    def test_temperature_by_options_values_must_be_positive_finite(self):
+        for bad in (0, -1.0, float("nan"), "1", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    temperatures_from_config({"temperature_by_options": {"choice:2": bad}})
+
+    def test_absent_or_valid_temperatures_parse(self):
+        temperature, by_options = temperatures_from_config({})
+        self.assertEqual(temperature, [1.0] * len(QTYPES))
+        self.assertEqual(by_options, {})
+        temperature, by_options = temperatures_from_config(
+            {"temperature": [0.5, 2, 1.0, 9.0], "temperature_by_options": {"score:1": 0.75}})
+        self.assertEqual(temperature, [0.5, 2.0, 1.0])  # extra slots ignored
+        self.assertEqual(by_options, {"score:1": 0.75})
 
 
 @unittest.skipUnless(HAS_MLX, "needs mlx (the server imports it)")

@@ -10,7 +10,6 @@ escalate/answer action head, output_tokens always 0 (single forward pass).
 
 from __future__ import annotations
 
-import math
 import time
 from pathlib import Path
 
@@ -19,15 +18,13 @@ import numpy as np
 
 from . import model as laya_model
 from .jsonfile import read_json_object
-from .sequence import QTYPES, LayaTokenizer, collate, encode_questions, temp_bucket
-
-
-def _positive_finite(value, where):
-    """A softmax temperature must divide logits: refuse 0, negative, non-finite, non-number."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or \
-            not math.isfinite(value) or value <= 0:
-        raise ValueError("rl_agent_config.json: %s must be a positive finite number" % where)
-    return float(value)
+from .sequence import (
+    LayaTokenizer,
+    collate,
+    encode_questions,
+    temp_bucket,
+    temperatures_from_config,
+)
 
 
 class LayaEngine:
@@ -45,22 +42,7 @@ class LayaEngine:
         self.max_len = int(self.cfg["max_len"])
         self.head_max_len = int(self.cfg["head_max_len"])
         self.head_layers = int(self.cfg["head_layers"])
-        # temperature[qt] and temperature_by_options values divide logits in
-        # system_one's softmax; a 0 or missing qtype slot would put NaN into
-        # every answer's probabilities, so the config fails closed at load.
-        temps = self.cfg.get("temperature", [1.0, 1.0, 1.0])
-        if not isinstance(temps, (list, tuple)) or len(temps) < len(QTYPES):
-            raise ValueError("rl_agent_config.json: 'temperature' must list %d positive numbers"
-                             % len(QTYPES))
-        self.temperature = [_positive_finite(t, "'temperature'[%d]" % i)
-                            for i, t in enumerate(temps[: len(QTYPES)])]
-        temp_opts = self.cfg.get("temperature_by_options", {})
-        if not isinstance(temp_opts, dict):
-            raise ValueError("rl_agent_config.json: 'temperature_by_options' must be an object")
-        self.temperature_by_options = {
-            str(k): _positive_finite(v, "'temperature_by_options'[%r]" % k)
-            for k, v in temp_opts.items()
-        }
+        self.temperature, self.temperature_by_options = temperatures_from_config(self.cfg)
         self.tok = LayaTokenizer(model_dir / "tokenizer")
         self.enc_cfg = laya_model.load_encoder_config(model_dir / "encoder")
         if dtype is None:
