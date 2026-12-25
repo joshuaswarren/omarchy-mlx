@@ -72,6 +72,7 @@ jobs:
       - run: python scripts/bench_matrix.py --self-test
       - run: python -m pytest -q qualification-kit/test_receipt.py qualification-kit/test_reference.py qualification-kit/test_m5_kit.py qualification-kit/test_decode_harness.py qualification-kit/test_decode_pair.py qualification-kit/test_qualify_metrics.py
       - run: python -m pytest -q tools/test_ane_smoke.py
+      - run: python -m pytest -q tools/test_serve_bench.py
       # tests/ covers the serve, assistant and ANE stack, which runs on Linux
       # only (/proc, /usr/bin/bash, process start times). The macOS legs keep
       # the collector steps above.
