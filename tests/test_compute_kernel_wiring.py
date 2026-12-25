@@ -70,9 +70,15 @@ def make_tree(root, values, rows_, targets, extra_src=""):
     (omarchy / "compute.h").write_text(HEADER.replace("@VALUES@", ",\n  ".join(values)))
     (omarchy / "compute.cpp").write_text(CPP.replace("@ROWS@", "\n".join(rows_)))
     (omarchy / "CMakeLists.txt").write_text(CMAKE.replace("@TARGETS@", "\n".join(targets)))
+    for target in targets:
+        source = target.split(maxsplit=2)[1].rstrip(")")
+        if source.startswith("shaders/"):
+            shader = omarchy / source
+            shader.parent.mkdir(parents=True, exist_ok=True)
+            shader.touch()
     if extra_src:
         (omarchy / "user.cpp").write_text(extra_src)
-    return root
+    return omarchy
 
 
 def run_gate(root):
@@ -108,6 +114,16 @@ class ComputeKernelWiringGate(unittest.TestCase):
         self.assertEqual(p.returncode, 1)
         self.assertIn("no omarchy_shader target", p.stderr.decode())
         self.assertIn("thing_f32", p.stderr.decode())
+
+    def test_target_with_missing_shader_source_fails(self):
+        with tempfile.TemporaryDirectory() as d:
+            source = "shaders/sandwich.comp"
+            omarchy = make_tree(d, ["ThingF32"], [row("ThingF32", "thing_f32")],
+                                [f"omarchy_shader(thing_f32 {source})"])
+            (omarchy / source).unlink()
+            p = run_gate(d)
+        self.assertEqual(p.returncode, 1)
+        self.assertIn(f"thing_f32 -> {source}", p.stderr.decode())
 
     def test_target_without_row_fails(self):
         with tempfile.TemporaryDirectory() as d:
@@ -146,15 +162,18 @@ class ComputeKernelWiringGate(unittest.TestCase):
         self.assertIn("1 dead entries", out)
         self.assertIn("PlaceholderF32", out)
 
-    def test_rn_target_requires_rows_per_slot(self):
-        with tempfile.TemporaryDirectory() as d:
-            make_tree(d, ["ThingF32", "Custom", "Count"],
-                      [row("ThingF32", "thing_f32")],
-                      ["omarchy_shader(thing_f32 shaders/thing.comp)",
-                       "omarchy_shader(wide_r3 shaders/wide.comp -DUSE_SUBGROUP=1)"])
-            p = run_gate(d)
-        self.assertEqual(p.returncode, 1)
-        self.assertIn("ROWS_PER_SLOT=3", p.stderr.decode())
+    def test_rn_target_requires_exact_rows_per_slot(self):
+        for flag, status in (("-DROWS_PER_SLOT=3", 0),
+                             ("-DUSE_SUBGROUP=1", 1),
+                             ("-DROWS_PER_SLOT=30", 1),
+                             ("-DROWS_PER_SLOT=3 -DROWS_PER_SLOT=30", 1)):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as d:
+                make_tree(d, ["WideR3"], [row("WideR3", "wide_r3")],
+                          [f"omarchy_shader(wide_r3 shaders/wide.comp {flag})"])
+                p = run_gate(d)
+                self.assertEqual(p.returncode, status, p.stderr.decode())
+                if status:
+                    self.assertIn("ROWS_PER_SLOT=3", p.stderr.decode())
 
     def test_row_with_the_size_of_another_blob_fails(self):
         with tempfile.TemporaryDirectory() as d:
