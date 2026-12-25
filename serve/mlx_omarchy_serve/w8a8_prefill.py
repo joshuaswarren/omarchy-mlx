@@ -682,8 +682,13 @@ def install_w8a8_prefill_shadow(server_module: Any) -> None:
     def _wrapped_load(self, *args, **kwargs):
         result = orig_load(self, *args, **kwargs)
         model = result[0] if isinstance(result, tuple) and result else result
-        if model is not None and hasattr(model, "named_modules"):
+        # mlx_lm.server calls load() for every request it does not batch (a seed, a draft model) and
+        # gets the loaded model back, so attach once per model. The mark sits on the model: a
+        # reference held here would keep a replaced model's weights in memory.
+        if (model is not None and hasattr(model, "named_modules")
+                and not getattr(model, "_w8a8_shadow_decided", False)):
             try:
+                model._w8a8_shadow_decided = True
                 if group_env == "auto":
                     probe = plan_w8a8_shadow(
                         model, group=DEFAULT_GROUP, require_nax=False, allow_gdn=True,

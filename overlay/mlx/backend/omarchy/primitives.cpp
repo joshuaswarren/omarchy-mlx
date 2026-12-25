@@ -23560,7 +23560,7 @@ bool norm_add_fold_enabled(
   constexpr VkSubgroupFeatureFlags kOps =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
   if (apple_norm_enabled(device, row_length, rows) ||
-      !caps.storage_buffer_16bit_access ||
+      !caps.storage_buffer_16bit_access || !caps.shader_int16 ||
       (caps.subgroup_operations & kOps) != kOps ||
       caps.max_compute_work_group_invocations < 256u ||
       caps.max_compute_work_group_size[0] < 256u ||
@@ -23603,8 +23603,8 @@ bool dispatch_norm_add_fold(
       encoder.device().capabilities(),
       true,
       "NormAddNormBF16",
-      "storage_buffer_16bit_access+SHUFFLE+wg>=256+shared>=2048",
-      hw.storage_buffer_16bit_access &&
+      "storage_buffer_16bit_access+shader_int16+SHUFFLE+wg>=256+shared>=2048",
+      hw.storage_buffer_16bit_access && hw.shader_int16 &&
           (hw.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0 &&
           hw.max_compute_work_group_invocations >= 256u &&
           hw.max_compute_work_group_size[0] >= 256u &&

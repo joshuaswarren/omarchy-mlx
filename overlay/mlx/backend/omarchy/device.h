@@ -159,6 +159,13 @@ struct CapabilityReport {
   bool shader_int16{false};
   bool shader_int64{false};
   bool storage_buffer_16bit_access{false};
+  // VkPhysicalDeviceVulkan12Features::storageBuffer8BitAccess and the
+  // Vulkan 1.1 variable-pointer pair: shipped m2v AOT modules declare
+  // Int8/VariablePointers capabilities and bind 8-bit storage buffers,
+  // so the route's modules are only legal where these are enabled.
+  bool storage_buffer_8bit_access{false};
+  bool variable_pointers{false};
+  bool variable_pointers_storage_buffer{false};
   // True when the device exposes VK_EXT_shader_atomic_float with the
   // shaderBufferFloat32AtomicAdd feature: measured true on llvmpipe;
   // the M1 G13G B1 Honeykrisp does not advertise the extension at all

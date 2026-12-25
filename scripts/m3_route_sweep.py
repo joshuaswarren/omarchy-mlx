@@ -76,8 +76,8 @@ from pathlib import Path
 SCHEMA = "m3-route-sweep/1"
 CARD = "M3-03"
 
-DECODE_RE = re.compile(r"decode ([0-9.]+) tok/s")
-PREFILL_RE = re.compile(r"prefill ([0-9.]+)s")
+DECODE_RE = re.compile(r"decode ([0-9]+(?:\.[0-9]+)?) tok/s")
+PREFILL_RE = re.compile(r"prefill ([0-9]+(?:\.[0-9]+)?)s")
 IDS_RE = re.compile(r"generated_ids sha256:([0-9a-f]+) n=(\d+)")
 PROV_LINE_RE = re.compile(r"provenance: (.+)")
 UCLAMP_RE = re.compile(r"^uclamp: (.+)$")

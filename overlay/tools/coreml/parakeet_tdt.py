@@ -219,8 +219,9 @@ def tdt_decode(
     false value the GPU megakernel (``vulkan_tdt_loop.run_tdt_loop``)
     serves instead, and otherwise the host control loop
     (``greedy_tdt_decode``) runs.  The returned ``TdtOutput`` records the
-    active path and, whenever the chain is skipped or fails to launch,
-    the reason.
+    active path and, whenever the chain fails to launch, the reason, on
+    every path that serves instead.  Switching the chain off in the
+    environment is a choice, not a fallback, and records no reason.
     """
 
     _validate(valid_frames, config)
@@ -275,20 +276,18 @@ def tdt_decode(
                 final_frame=int(chain.final_frame),
                 slots_used=int(chain.slots_used),
             )
-    if chain_failure is not None and not explicit_gpu:
-        try:
-            return run_host(chain_failure)
-        except TdtControlError:
-            pass
+    has_callbacks = run_decoder is not None and run_joint is not None
+    if chain_failure is not None and not explicit_gpu and has_callbacks:
+        return run_host(chain_failure)
 
-    reason: str | None
+    reasons = [] if chain_failure is None else [chain_failure]
     if not explicit_gpu:
         # Host control loop: the default (env unset), or an explicit
         # --tdt-host / MLX_OMARCHY_TDT_HOST request. A caller without
         # decoder/joint callbacks cannot drive the host loop: an explicit
         # request is a named error, the default falls through to the GPU
         # loop below.
-        if run_decoder is not None and run_joint is not None:
+        if has_callbacks:
             if force_host:
                 return run_host("--tdt-host")
             if raw is not None:
@@ -297,9 +296,7 @@ def tdt_decode(
         if force_host or raw is not None:
             raise _fail("host fallback needs decoder/joint callbacks: "
                         f"{'--tdt-host' if force_host else f'{_TDT_HOST_ENV}={raw}'}")
-        reason = "host control loop needs decoder/joint callbacks"
-    else:
-        reason = None
+        reasons.append("host control loop needs decoder/joint callbacks")
     blockers = tdt_loop_blockers()
     if not blockers:
         from .vulkan_tdt_loop import run_tdt_loop
@@ -314,7 +311,7 @@ def tdt_decode(
                 initial_cell=initial_cell,
             )
         except Exception as exc:  # launch-time capability failures
-            return run_host(f"gpu loop launch failed: {exc}")
+            return run_host("; ".join([*reasons, f"gpu loop launch failed: {exc}"]))
         return TdtOutput(
             token_ids=looped.token_ids,
             frame_indices=looped.frame_indices,
@@ -322,12 +319,9 @@ def tdt_decode(
             hidden=looped.hidden,
             cell=looped.cell,
             decode_path="gpu-loop",
+            fallback_reason=chain_failure,
         )
-    if reason is not None:
-        reason = f"{reason}; {'; '.join(blockers)}"
-    else:
-        reason = "; ".join(blockers)
-    return run_host(reason)
+    return run_host("; ".join([*reasons, *blockers]))
 
 
 def _sha256(data: bytes) -> str:

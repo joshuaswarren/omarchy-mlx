@@ -162,6 +162,11 @@ def main():
                     help="KEY=VALUE set only on arm B legs, e.g. "
                          "MLX_OMARCHY_GATHER_QMM_COOPMAT16=0 for the 5-bit MoE tile")
     args = ap.parse_args()
+    if args.pairs < 1:
+        ap.error("--pairs must be at least 1: the medians and the "
+                 "logits comparison need a leg's output")
+    if "=" not in args.arm_b_env:
+        ap.error("--arm-b-env must be KEY=VALUE")
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

@@ -933,6 +933,11 @@ void FusedChain::evaluate_tail(const Stream& stream) {
 
 namespace {
 
+// Release-at-fire test seam counter (issue #1385): the planref runtime
+// path increments it from the add-norm release sites, so it lives in
+// this translation-unit-local block alongside them.
+thread_local size_t test_release_count_ = 0;
+
 // fork: a sibling interior member that consumes no chain input (a second
 // branch head — e.g. the second sigmoid of mul(sigma(a), sigma(b))). It
 // joins the open chain without consuming the tail's register.
@@ -979,6 +984,10 @@ struct RopePair {
   // bit-identical data over it.
   enum class State : uint8_t { pending, dispatching, done, failed } state{
       State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // A planned residual Add -> RMSNorm fold (M2D-2): the add produces the
@@ -989,6 +998,10 @@ struct RopePair {
 struct AddNormPair {
   std::array<array, 2> nodes;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // A planned RMSNorm + RMSNorm pair (DEC-29): two same-shape same-eps
@@ -1001,6 +1014,10 @@ struct AddNormPair {
 struct NormNormPair {
   std::array<array, 2> nodes;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // A planned AsType(bf16 -> f32) -> RMSNorm fold: a private single-use
@@ -1013,6 +1030,10 @@ struct NormNormPair {
 struct CastNormPair {
   std::array<array, 2> nodes;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // A planned RMSNorm -> residual Add (-> RMSNorm) fold: a private single-use
@@ -1025,6 +1046,10 @@ struct NormAddFold {
   array add;
   std::optional<array> norm;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // A planned MessageGate channel batch: the three pre/post pairs of one
@@ -1035,6 +1060,10 @@ struct InklingMgBatchFold {
   InklingMgBatchPlan plan;
   enum class State : uint8_t { pending, dispatching, done, failed } state{
       State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // The RMSNorm -> RoPE fold never gives the norm (or the view between it
@@ -1068,6 +1097,10 @@ struct RopeNormFold {
   std::shared_ptr<Primitive> view_prim;
   float eps;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // A planned quantized-embedding prologue fold: a dequantize-direction
@@ -1103,6 +1136,10 @@ struct PrologueFold {
   float norm_eps = 0.0f;
   bool norm_done = false;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // A planned decode GEMV group: pending until its first member
@@ -1129,6 +1166,10 @@ struct GemvGroup {
   std::optional<RopeEpiPlan> rope_epi;
   bool rope_epi_done{false};
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 struct DenseGemvGroup {
@@ -1139,6 +1180,10 @@ struct DenseGemvGroup {
   // own buffer).
   std::vector<std::optional<KvDirectWindow>> sum_windows;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 struct SliceUpdatePair {
@@ -1182,6 +1227,10 @@ struct SdpaTransposeFold {
 struct SdpaOutgateFold {
   SdpaOutgatePlan plan;
   bool fired{false};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 struct SdpaOnlineRopePlan {
@@ -1219,6 +1268,10 @@ struct SdpaOnlineRopePlan {
   bool q_fold_only{false};
   enum class State : uint8_t { pending, k_bound, done, failed } state{
       State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 struct GdnInProjBaFold {
@@ -1231,6 +1284,10 @@ struct GdnInProjBaFold {
   std::shared_ptr<Primitive> b_prim;
   std::vector<array> b_inputs;
   State state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // Fused MoE weighted expert combination:
@@ -1259,6 +1316,10 @@ struct MoeWeightedSumFold {
   bool scores_f32{false};
   std::vector<ReplayStep> replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // Fused MoE softmax + top-K argpartition + take_along_axis [+ renorm]:
@@ -1302,6 +1363,10 @@ struct MoeRouterFold {
   std::uintptr_t router_w_parent_id{0};
   uint32_t router_k_dim{0};
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // Fused approximate GELU / GeGLU eager pass:
@@ -1322,6 +1387,10 @@ struct GegluFold {
   float c_sqrt2pi{0.0f};
   std::vector<ReplayStep> replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // Unit-offset RMSNorm weight fold (`rms_norm(x, 1.0 + w)`):
@@ -1334,6 +1403,10 @@ struct UnitWeightFold {
   std::shared_ptr<Primitive> prim;
   std::vector<array> inputs;
   enum class State : uint8_t { pending, done, replayed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // Fused MoE GatherQMM(gate) + GatherQMM(up) + SwiGLU:
@@ -1364,6 +1437,10 @@ struct GatherQmmSwigluFold {
   bool lhs_const_zero{false};
   std::vector<ReplayStep> replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // Fused bf16-weight -> f32-logits router linear projection:
@@ -1389,6 +1466,10 @@ struct Bf16RouterMatmulFold {
   uint32_t k_dim{0};
   std::vector<ReplayStep> replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 // Fused FP GatherQMM (nvfp4/mxfp4/mxfp8, m == 1) + InklingSwigluInterleaved:
@@ -1402,6 +1483,10 @@ struct GatherFpSwigluFold {
   float gate_cap{0.0f};
   float up_cap{0.0f};
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 // Fused FP GatherQMM (nvfp4 lanes, m == 1) + InklingMoeCombine: skips the
 // private GatherQMM node and dispatches the combine gather matvec which
@@ -1422,6 +1507,10 @@ struct GatherFpCombineFold {
   // m == 1 squeeze), in producer-to-consumer order for failure replay.
   std::vector<ReplayStep> extra_replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 // InklingMoeCombine + InklingPostMlpConvRes (decode, L == 1): skips the
 // private combine node; the conv-res split kernel forms x from the combine's
@@ -1442,6 +1531,10 @@ struct MoeCombineConvResFold {
   // is not folded.
   std::vector<GatherFpCombineFold::ReplayStep> gather_steps;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 // QuantizedMatmul (the o_proj) + InklingPostAttnConvNorm (decode, B == L ==
 // 1): skips the private o_proj node; one GEMV dispatch with the conv-norm
@@ -1455,6 +1548,10 @@ struct QmmConvResFold {
   std::vector<array> qmm_inputs;
   array conv_node;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 // InklingPostAttnConvNorm / InklingPostMlpConvRes + DepthAttention(Norm):
 // the producer's split pass skips its NormApply and the consumer's vec4
@@ -1512,6 +1609,10 @@ struct GdnEagerConvFold {
   std::vector<ReplayStep> pre_replay;
   std::vector<array> post_skips;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 
@@ -1567,6 +1668,10 @@ struct GatherQmmWsumFold {
   bool has_hc_inject{false};
   std::vector<ReplayStep> replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 // Fused eager RMSNorm + sigmoid/silu gate (bf16 -> f32 -> bf16):
 //   normed = fast::RMSNorm(x, w, eps)                     (bf16)
@@ -1591,6 +1696,10 @@ struct NormGatedFold {
   bool sigmoid_only{true};
   std::vector<ReplayStep> replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
 };
 
 
@@ -1784,6 +1893,10 @@ struct EagerFusionState {
     float eps{1e-6f};
     std::vector<ReplayStep> replay;
     enum class State : uint8_t { pending, done, failed } state{State::pending};
+    // Set by release_completed() once this plan's refs are
+    // dropped: the per-node sweep skips it instead of
+    // re-releasing every finished plan on every node.
+    bool released{false};
   };
   TapeIndex<uint32_t> grouped_rms_roles;
   std::vector<GroupedRmsNormFold> grouped_rms_folds;
@@ -1966,6 +2079,498 @@ struct EagerFusionState {
     sdpa_online_rope_skip_roles.clear();
     sdpa_online_rope_su_roles.clear();
     sdpa_online_rope_roles.clear();
+    detachable_members.clear();
+  }
+
+  // Claimed members whose owning plan reached a terminal state before
+  // the member's own settle dispatch: the settle loop detaches them
+  // right after they run, so their inputs() stop pinning producers.
+  std::unordered_set<std::uintptr_t> detachable_members;
+
+  // Drop the planner's array handles on plans that reached a terminal
+  // state. Claim checks early-return on done/failed before reading the
+  // stashed nodes, so the refs are dead weight once a plan fires: each
+  // is a strong array copy and holds its buffer live (and counted) until
+  // reset() at scope end. Releasing at fire lets the buffers die at last
+  // use like unclaimed nodes; the batch binding keeps them physically
+  // alive until submit regardless (issue #1385: +0.6 GB at 512-token
+  // prefill on 4B). Runs once per tape node. slice_update_pairs,
+  // sdpa_transpose_folds (self-releasing) and elem_chains are excluded:
+  // the first re-pends for replay, the chains own their own lifecycle.
+  void release_completed() {
+    const array dead(0.0f);
+    // Producer handles: drop the plan's copy only. Member handles
+    // (claimed tape nodes the plan owns): also clear the shared desc's
+    // input list — member/skip nodes are excluded from the settle-path
+    // detach, so their inputs() keep producer intermediates live until
+    // reset() without this. Clearing inputs on a member copy is safe at
+    // terminal states: claims are unique per node, so no pending plan
+    // can need the member's inputs again.
+    auto release = [&dead](array& a) { a = dead; };
+    // Member handles (claimed tape nodes): the member still dispatches at
+    // its own settle position and reads inputs() there, so clearing is
+    // only legal once the member itself has run. Dispatched members are
+    // cleared in place; pending members are recorded so the settle loop
+    // detaches them right after their own dispatch instead of retaining
+    // producer intermediates until reset().
+    auto release_member = [this, &dead](array& a) {
+      if (a.status() != array::Status::unscheduled ||
+          a.data_shared_ptr() != nullptr) {
+        a.inputs().clear();
+      } else {
+        detachable_members.insert(a.id());
+      }
+      a = dead;
+    };
+    auto release_member_opt = [this, &dead](std::optional<array>& a) {
+      if (a) {
+        if (a->status() != array::Status::unscheduled ||
+            a->data_shared_ptr() != nullptr) {
+          a->inputs().clear();
+        } else {
+          detachable_members.insert(a->id());
+        }
+        a = dead;
+      }
+    };
+    auto release_opt = [&dead](std::optional<array>& a) {
+      if (a) {
+        a = dead;
+      }
+    };
+    auto release_window = [&release_member](KvDirectWindow& w) {
+      release_member(w.node);
+      release_member(w.base);
+    };
+    auto release_window_opt = [&release_member](std::optional<KvDirectWindow>& w) {
+      if (w) {
+        release_member(w->node);
+        release_member(w->base);
+      }
+    };
+    auto release_steps = [&dead, &release_member](auto& steps) {
+      for (auto& step : steps) {
+        release_member(step.node);
+        step.inputs.clear();
+      }
+      steps.clear();
+    };
+    for (auto& pair : add_norm_pairs) {
+      if ((pair.state == AddNormPair::State::done ||
+          pair.state == AddNormPair::State::failed) &&
+          !pair.released) {
+          pair.released = true;
+          ++test_release_count_;
+        for (auto& n : pair.nodes) {
+          release_member(n);
+        }
+      }
+    }
+    for (auto& fold : norm_adds) {
+      if ((fold.state == NormAddFold::State::done ||
+          fold.state == NormAddFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.pre);
+        release_member(fold.add);
+        release_member_opt(fold.norm);
+      }
+    }
+    for (auto& pair : norm_norm_pairs) {
+      if ((pair.state == NormNormPair::State::done ||
+          pair.state == NormNormPair::State::failed) &&
+          !pair.released) {
+          pair.released = true;
+          ++test_release_count_;
+        for (auto& n : pair.nodes) {
+          release_member(n);
+        }
+      }
+    }
+    for (auto& pair : cast_norm_pairs) {
+      if ((pair.state == CastNormPair::State::done ||
+          pair.state == CastNormPair::State::failed) &&
+          !pair.released) {
+          pair.released = true;
+          ++test_release_count_;
+        for (auto& n : pair.nodes) {
+          release_member(n);
+        }
+      }
+    }
+    for (auto& pair : rope_pairs) {
+      if ((pair.state == RopePair::State::done ||
+          pair.state == RopePair::State::failed) &&
+          !pair.released) {
+          pair.released = true;
+          ++test_release_count_;
+        // A norm-carrying member shares its desc with the linked
+        // rope_norms fold: detach the member only once that fold is
+        // terminal too, else a pending fold's replay loses its inputs.
+        for (int i = 0; i < 2; ++i) {
+          const int fi = pair.norm_folds[i];
+          const bool folded =
+              fi >= 0 && fi < static_cast<int>(rope_norms.size()) &&
+              (rope_norms[fi].state == RopeNormFold::State::done ||
+               rope_norms[fi].state == RopeNormFold::State::failed);
+          if (fi < 0 || folded) {
+            release_member(pair.nodes[i]);
+          } else {
+            release(pair.nodes[i]);
+          }
+        }
+      }
+    }
+    for (auto& fold : rope_norms) {
+      if ((fold.state == RopeNormFold::State::done ||
+          fold.state == RopeNormFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.norm);
+        release_member(fold.rope);
+        release_member_opt(fold.view);
+        release(fold.x);
+        release(fold.w);
+      }
+    }
+    for (auto& fold : prologue_folds) {
+      if ((fold.state == PrologueFold::State::done ||
+          fold.state == PrologueFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release(fold.quant);
+        release(fold.ids);
+        release(fold.w);
+        release(fold.scales);
+        release(fold.biases);
+        release_steps(fold.replay);
+        release_opt(fold.norm_out);
+        release_opt(fold.norm_weight);
+      }
+    }
+    for (auto& fold : gdn_ba_folds) {
+      if ((fold.state == GdnInProjBaFold::State::done ||
+          fold.state == GdnInProjBaFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release(fold.plan.x);
+        release(fold.plan.w_a);
+        release(fold.plan.s_a);
+        release(fold.plan.b_a);
+        release(fold.plan.w_b);
+        release(fold.plan.s_b);
+        release(fold.plan.b_b);
+        release_member(fold.a_node);
+        fold.a_inputs.clear();
+        release_member(fold.b_node);
+        fold.b_inputs.clear();
+      }
+    }
+    for (auto& group : gemv_groups) {
+      if ((group.state == GemvGroup::State::done ||
+          group.state == GemvGroup::State::failed) &&
+          !group.released) {
+          group.released = true;
+          ++test_release_count_;
+        for (auto& member : group.members) {
+          release_member(member.node);
+          release_member_opt(member.epilogue);
+          release_member_opt(member.addend);
+          release_window_opt(member.sum_window);
+          if (member.out_view) {
+            release_member(member.out_view->parent);
+            member.out_view.reset();
+          }
+        }
+        release_member_opt(group.swiglu_out);
+        if (group.outgate) {
+          release(group.outgate->gate);
+          release(group.outgate->out);
+          release_member(group.outgate->x);
+          group.outgate.reset();
+        }
+        if (group.res_norm) {
+          release_member(group.res_norm->out);
+          release(group.res_norm->weight);
+          group.res_norm.reset();
+        }
+        if (group.rope_epi) {
+          for (auto* side : {&group.rope_epi->q, &group.rope_epi->k}) {
+            release_member(side->rope);
+            side->view_chain.clear();
+            release_window_opt(side->window);
+          }
+          group.rope_epi.reset();
+        }
+      }
+    }
+    for (auto& group : dense_gemv_groups) {
+      if ((group.state == DenseGemvGroup::State::done ||
+          group.state == DenseGemvGroup::State::failed) &&
+          !group.released) {
+          group.released = true;
+          ++test_release_count_;
+        for (auto& n : group.nodes) {
+          release_member(n);
+        }
+        release_opt(group.input);
+        for (auto& w : group.sum_windows) {
+          release_window_opt(w);
+        }
+      }
+    }
+    for (auto& plan : sdpa_online_rope_plans) {
+      if ((plan.state == SdpaOnlineRopePlan::State::done ||
+          plan.state == SdpaOnlineRopePlan::State::failed) &&
+          !plan.released) {
+          plan.released = true;
+          ++test_release_count_;
+        release_member(plan.q_rope);
+        release_member(plan.k_rope);
+        release_member(plan.sdpa);
+        release(plan.q_raw);
+        release(plan.k_raw);
+        release(plan.offset);
+        release_opt(plan.q_weight);
+        release_opt(plan.k_weight);
+        release_member_opt(plan.q_view);
+        release_member_opt(plan.k_view);
+        plan.q_rope_inputs.clear();
+        plan.k_rope_inputs.clear();
+      }
+    }
+    for (auto& fold : sdpa_outgate_folds) {
+      if ((fold.fired) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.plan.tail);
+        release(fold.plan.gate_src);
+      }
+    }
+    for (auto& fold : moe_wsum_folds) {
+      if ((fold.state == MoeWeightedSumFold::State::done ||
+          fold.state == MoeWeightedSumFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.out);
+        release(fold.experts);
+        release(fold.scores);
+        release_opt(fold.addend);
+        release_steps(fold.replay);
+      }
+    }
+    for (auto& fold : moe_router_folds) {
+      if ((fold.state == MoeRouterFold::State::done ||
+          fold.state == MoeRouterFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.logits);
+        release_member(fold.inds_out);
+        release_member(fold.scores_out);
+        release_steps(fold.pre_replay);
+        fold.post_skips.clear();
+        release_opt(fold.router_x);
+        release_opt(fold.router_w);
+      }
+    }
+    for (auto& fold : geglu_folds) {
+      if ((fold.state == GegluFold::State::done ||
+          fold.state == GegluFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.out);
+        release(fold.gate);
+        release_opt(fold.up);
+        release_steps(fold.replay);
+      }
+    }
+    for (auto& fold : unit_weight_folds) {
+      if ((fold.state == UnitWeightFold::State::done ||
+          fold.state == UnitWeightFold::State::replayed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.add_node);
+        release(fold.base_w);
+        fold.inputs.clear();
+      }
+    }
+    for (auto& fold : gather_swiglu_folds) {
+      if ((fold.state == GatherQmmSwigluFold::State::done ||
+          fold.state == GatherQmmSwigluFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.out);
+        release(fold.x);
+        release(fold.gate_w);
+        release(fold.gate_s);
+        release(fold.gate_b);
+        release(fold.up_w);
+        release(fold.up_s);
+        release(fold.up_b);
+        release_opt(fold.lhs);
+        release_opt(fold.rhs);
+        release_steps(fold.replay);
+      }
+    }
+    for (auto& fold : router_bf16w_folds) {
+      if ((fold.state == Bf16RouterMatmulFold::State::done ||
+          fold.state == Bf16RouterMatmulFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.out);
+        release(fold.x);
+        release(fold.w);
+        release_steps(fold.replay);
+      }
+    }
+    for (auto& fold : gather_fp_swiglu_folds) {
+      if ((fold.state == GatherFpSwigluFold::State::done ||
+          fold.state == GatherFpSwigluFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.gather_node);
+        fold.gather_inputs.clear();
+        release_member(fold.swiglu_node);
+      }
+    }
+    for (auto& fold : gather_fp_combine_folds) {
+      if ((fold.state == GatherFpCombineFold::State::done ||
+          fold.state == GatherFpCombineFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.gather_node);
+        fold.gather_inputs.clear();
+        release_member(fold.combine_node);
+        release(fold.wt);
+        release_steps(fold.extra_replay);
+      }
+    }
+    for (auto& fold : moe_combine_convres_folds) {
+      if ((fold.state == MoeCombineConvResFold::State::done ||
+          fold.state == MoeCombineConvResFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.combine_node);
+        fold.combine_inputs.clear();
+        release_member(fold.conv_node);
+        release_steps(fold.gather_steps);
+      }
+    }
+    for (auto& fold : qmm_convres_folds) {
+      if ((fold.state == QmmConvResFold::State::done ||
+          fold.state == QmmConvResFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.qmm_node);
+        fold.qmm_inputs.clear();
+        release_member(fold.conv_node);
+      }
+    }
+    for (auto& fold : grouped_rms_folds) {
+      if ((fold.state == GroupedRmsNormFold::State::done ||
+          fold.state == GroupedRmsNormFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.out);
+        release(fold.x);
+        release(fold.w_one);
+        release(fold.w);
+        release_steps(fold.replay);
+      }
+    }
+    for (auto& fold : norm_gated_folds) {
+      if ((fold.state == NormGatedFold::State::done ||
+          fold.state == NormGatedFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.out);
+        release(fold.x);
+        release(fold.w);
+        release(fold.gate);
+        release_steps(fold.replay);
+      }
+    }
+    for (auto& fold : gather_wsum_folds) {
+      if ((fold.state == GatherQmmWsumFold::State::done ||
+          fold.state == GatherQmmWsumFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.out);
+        release(fold.x);
+        release(fold.w);
+        release(fold.s);
+        release(fold.b);
+        release_opt(fold.lhs);
+        release(fold.rhs);
+        release(fold.scores);
+        release_opt(fold.shared_expert);
+        release_opt(fold.shared_gate);
+        release_opt(fold.hyper);
+        release_opt(fold.inject);
+        release_steps(fold.replay);
+      }
+    }
+    for (auto& fold : gdn_conv_folds) {
+      if ((fold.state == GdnEagerConvFold::State::done ||
+          fold.state == GdnEagerConvFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.y_out);
+        release_member(fold.hf_out);
+        release_member_opt(fold.conv_state_out);
+        release(fold.conv_state);
+        release(fold.mixed_qkv);
+        release(fold.conv_w);
+        release(fold.a_in);
+        release(fold.b_in);
+        release(fold.A_log);
+        release(fold.dt_bias);
+        release(fold.h0);
+        release(fold.norm_gate);
+        release(fold.norm_w);
+        release_steps(fold.pre_replay);
+        fold.post_skips.clear();
+      }
+    }
+    for (auto& fold : inkling_mg_batch_folds) {
+      if ((fold.state == InklingMgBatchFold::State::done ||
+          fold.state == InklingMgBatchFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        for (auto& n : fold.plan.pre) {
+          release_member(n);
+        }
+        for (auto& n : fold.plan.post) {
+          release_member(n);
+        }
+        for (auto& v : fold.plan.pre_in) {
+          v.clear();
+        }
+        for (auto& v : fold.plan.post_in) {
+          v.clear();
+        }
+      }
+    }
   }
 };
 
@@ -6057,6 +6662,14 @@ FoldPlanKey compute_fold_plan_key(const std::deque<array>& tape) {
   env_note_eval();
   static thread_local TapeIndex<uint32_t> standalone_id_map;
   return compute_fold_plan_key_impl(tape, standalone_id_map);
+}
+
+size_t test_release_count() {
+  return test_release_count_;
+}
+
+void reset_test_release_count() {
+  test_release_count_ = 0;
 }
 
 FoldPlanCacheStats fold_plan_cache_stats() {
@@ -16128,8 +16741,9 @@ bool dispatch_inkling_mg_batch(
         for (auto& sib : n.siblings()) {
           sib.set_status(array::Status::evaluated);
         }
-        if (!n.is_tracer() && !member_claimed(n.id()) &&
-            !skip_claimed(n.id())) {
+        if (!n.is_tracer() && !skip_claimed(n.id()) &&
+            (!member_claimed(n.id()) ||
+             es.detachable_members.count(n.id()))) {
           n.detach();
         }
       }
@@ -16467,6 +17081,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
   if (!eager_state) {
     return false;
   }
+  eager_state->release_completed();
   if (role_prefilter_on &&
       eager_state->role_members.find(node.id()) == nullptr) {
     return false;

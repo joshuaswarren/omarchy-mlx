@@ -177,21 +177,53 @@ def doctest_filter(name):
 
 
 def timeline_kernels(path, kernels):
-    """Kernel names the run recorded into a command buffer, from an MLX_OMARCHY_STEP_TIMELINE file; None when
-    events were dropped. A cmd_record/dispatch event carries the ComputeKernel index in d. Pipeline lookups do not
-    count: a creation probe looks a pipeline up and can still fall back without dispatching it."""
+    """Kernel names recorded in a complete MLX_OMARCHY_STEP_TIMELINE, or None.
+
+    An incomplete trace cannot prove a dispatch was absent. Match the
+    producer's snapshot count and sequence and require its final summary.
+    Only cmd_record/dispatch counts, not pipeline lookups.
+    """
     seen = set()
-    with open(path) as f:
-        meta = json.loads(f.readline())
-        if meta.get("dropped") or meta.get("busy_dropped"):
-            return None
-        for line in f:
-            event = json.loads(line)
-            if event.get("kind") == "cmd_record" and event.get("sub") == "dispatch":
-                d = event.get("d", -1)
-                if 0 <= d < len(kernels):
-                    seen.add(kernels[d])
-    return seen
+    records, complete = 0, False
+    try:
+        with open(path, encoding="utf-8") as f:
+            meta = json.loads(f.readline())
+            if not isinstance(meta, dict) or meta.get("k") != "meta":
+                return None
+            written = meta.get("written")
+            if type(written) is not int or written < 0:
+                return None
+            for key in ("dropped", "busy_dropped"):
+                value = meta.get(key)
+                if type(value) is not int or value != 0:
+                    return None
+
+            for line in f:
+                event = json.loads(line)
+                if complete or not isinstance(event, dict):
+                    return None
+                if event.get("k") == "summary":
+                    if not isinstance(event.get("totals"), list):
+                        return None
+                    complete = True
+                    continue
+                sequence = event.get("seq")
+                if (event.get("k") != "e" or type(sequence) is not int
+                        or sequence != records or records >= written):
+                    return None
+                records += 1
+                kind, sub = event.get("kind"), event.get("sub")
+                if not isinstance(kind, str) or not isinstance(sub, str):
+                    return None
+                if kind == "cmd_record" and sub == "dispatch":
+                    d = event.get("d")
+                    if type(d) is not int or d < 0:
+                        return None
+                    if d < len(kernels):
+                        seen.add(kernels[d])
+    except (OSError, ValueError, RecursionError):
+        return None
+    return seen if complete and records == written else None
 
 
 def run_case(binary, case, env, timeout):
@@ -226,7 +258,7 @@ def judge(gid, gate, output, returncode, seen):
     if returncode != 0:
         errors.append("%s: exit status %d" % (gid, returncode))
     if seen is None:
-        errors.append("%s: the step timeline dropped events, so kernel coverage is unproven" % gid)
+        errors.append("%s: missing or incomplete step timeline, so kernel coverage is unproven" % gid)
     else:
         missing = sorted(set(gate.get("kernels", [])) - seen)
         if missing:
@@ -298,7 +330,7 @@ def run(table, kernels, build, budget, runner=LAVAPIPE_RUNNER):
             break
         output, rc, timeline = run_case(binary, gate["case"], env, left)
         try:
-            seen = timeline_kernels(timeline, kernels) if os.path.exists(timeline) else set()
+            seen = timeline_kernels(timeline, kernels)
         finally:
             if os.path.exists(timeline):
                 os.unlink(timeline)

@@ -539,6 +539,89 @@ class GpuClientCapTests(unittest.TestCase):
                              int(6.67 * GiB))
 
 
+class DeadHolderTransactionTests(unittest.TestCase):
+    """A killed serve leaves its reservation in the file. The pair batch and
+    the resize must skip that entry the way admit() and admit_and_reserve()
+    do, and must keep counting a holder that is live or has no identity."""
+
+    # Above the kernel's PID_MAX_LIMIT (4194304), so /proc never has it.
+    DEAD = {"pid": 4194305, "starttime": 1}
+    STALE_BYTES = int(6.7 * GiB)
+    CHAT = 4 * GiB
+    DECISION = 1 * GiB
+    # 1 GiB to spare without the other holder; far too little with it.
+    AVAILABLE = budget.SAFETY_RESERVE_BYTES + CHAT + DECISION + 1 * GiB
+    NO_CAP = 64 * GiB
+
+    def _hold(self, home, identity):
+        budget.set_reservation("other-launch", self.STALE_BYTES, "CLI launch",
+                               home, owner=budget.generate_owner(),
+                               identity=identity)
+
+    def _admit_pair(self, home, chat_bytes=CHAT):
+        return budget.admit_and_reserve_batch(
+            [("chat", chat_bytes, "chat"), ("decision", self.DECISION, "decision")],
+            pair_id="compact", home=home, available_bytes=self.AVAILABLE,
+            gpu_client_cap_bytes=self.NO_CAP)
+
+    def _live_identity(self):
+        ident = budget.proc_identity(os.getpid())
+        self.assertIsNotNone(ident)
+        return ident
+
+    def test_batch_skips_dead_holder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self._hold(home, self.DEAD)
+            records = self._admit_pair(home)
+            self.assertEqual([r["name"] for r in records], ["chat", "decision"])
+
+    def test_batch_agrees_with_single_admission_about_dead_holder(self):
+        total = self.CHAT + self.DECISION
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self._hold(home, self.DEAD)
+            with unittest.mock.patch.object(budget, "mem_available",
+                                            lambda: self.AVAILABLE):
+                self.assertTrue(budget.admit(total, home).fits)
+            self._admit_pair(home)
+
+    def test_batch_still_counts_live_and_unidentified_holders(self):
+        for label, identity in (("live", self._live_identity()), ("legacy", None)):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                self._hold(home, identity)
+                with self.assertRaisesRegex(budget.BudgetError, "pair does not fit"):
+                    self._admit_pair(home)
+                self.assertEqual(set(budget.load_reservations(home)),
+                                 {"other-launch"})
+
+    def test_resize_skips_dead_holder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            owner = self._admit_pair(home, chat_bytes=2 * GiB)[0]["owner"]
+            self._hold(home, self.DEAD)
+            budget.resize_reservation(
+                "chat", self.CHAT, owner=owner, home=home,
+                available_bytes=self.AVAILABLE, gpu_client_cap_bytes=self.NO_CAP)
+            self.assertEqual(budget.load_reservations(home)["chat"]["bytes"],
+                             self.CHAT)
+
+    def test_resize_still_counts_live_and_unidentified_holders(self):
+        for label, identity in (("live", self._live_identity()), ("legacy", None)):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                owner = self._admit_pair(home, chat_bytes=2 * GiB)[0]["owner"]
+                self._hold(home, identity)
+                with self.assertRaisesRegex(budget.BudgetError, "does not fit"):
+                    budget.resize_reservation(
+                        "chat", self.CHAT, owner=owner, home=home,
+                        available_bytes=self.AVAILABLE,
+                        gpu_client_cap_bytes=self.NO_CAP)
+                self.assertEqual(budget.load_reservations(home)["chat"]["bytes"],
+                                 2 * GiB)
+
+
 class DiskTests(unittest.TestCase):
     def test_disk_check_compares_free_to_need(self):
         with tempfile.TemporaryDirectory() as tmp:

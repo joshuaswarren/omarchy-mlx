@@ -6982,6 +6982,74 @@ TEST_CASE("fused add+rmsnorm pair matches composed path bit-exactly") {
   unsetenv("MLX_OMARCHY_ADD_NORM_FUSE");
 }
 
+// A fold plan releases its stashed member refs once when it reaches its
+// final state, not once per later tape node. release_completed() runs
+// on every node eval; the released flag bounds each plan's release
+// block to a single execution. Before the flag, a plan done at node k
+// was re-released by every one of the remaining tape nodes; before the
+// release path existed the counter never moved at all. Both ancestors
+// fail this check.
+TEST_CASE("completed fold plan releases its member refs exactly once") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  Shape shape{2, 2048};
+  array x = astype(
+      random::normal(shape, float32, std::nullopt, stream), bfloat16,
+      stream);
+  array r = astype(
+      random::normal(shape, float32, std::nullopt, stream), bfloat16,
+      stream);
+  array w = astype(
+      random::normal(Shape{shape.back()}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  eval({x, r, w});
+  sync_stream(stream);
+  // The pair's plan completes at the add's tape position; the trailing
+  // elementwise nodes give release_completed() more nodes to sweep.
+  // First confirm the fold fired on this device (one dispatch saved
+  // vs the unfused run), then count release-block executions.
+  auto forward = [&]() {
+    array h = add(x, r, stream);
+    array out = fast::rms_norm(h, w, 1e-5, stream);
+    array tail = add(out, r, stream);
+    array tail2 = add(tail, x, stream);
+    return std::vector<array>{out, multiply(tail2, tail2, stream)};
+  };
+  setenv("MLX_OMARCHY_ADD_NORM_FUSE", "0", 1);
+  auto off = forward();
+  eval(off);
+  sync_stream(stream);
+  uint64_t before = counters().vk_compute_dispatches.load();
+  auto off2 = forward();
+  eval(off2);
+  sync_stream(stream);
+  uint64_t per_node = counters().vk_compute_dispatches.load() - before;
+  setenv("MLX_OMARCHY_ADD_NORM_FUSE", "1", 1);
+  auto on = forward();
+  eval(on);
+  sync_stream(stream);
+  before = counters().vk_compute_dispatches.load();
+  omarchy::reset_test_release_count();
+  auto on2 = forward();
+  eval(on2);
+  sync_stream(stream);
+  uint64_t fused = counters().vk_compute_dispatches.load() - before;
+  INFO("per_node ", per_node, " fused ", fused,
+       " releases ", omarchy::test_release_count());
+  if (fused < per_node) {
+    // The fold fired: exactly one plan ran its release block, once,
+    // despite the trailing nodes each re-running the sweep.
+    CHECK_EQ(omarchy::test_release_count(), 1);
+  } else {
+    skip("fold gate refused on this device; release-count check skipped.");
+  }
+  unsetenv("MLX_OMARCHY_ADD_NORM_FUSE");
+}
+
 namespace {
 // bf16 row from raw bits: normal values times `scale`, fixed seed.
 array norm_add_row(int width, uint32_t seed, float scale, bool specials) {

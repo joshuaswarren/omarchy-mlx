@@ -6,6 +6,7 @@ medians and, in brackets, the lowest and highest per-run median. With exactly tw
 Usage: summarize.py results/*.csv
 """
 import csv
+import math
 import re
 import statistics
 import sys
@@ -21,16 +22,27 @@ labels = sorted(groups)
 
 cells = defaultdict(lambda: defaultdict(list))  # key -> label -> [gbs per run]
 bad = []
+invalid = 0
 for label in labels:
     for path in groups[label]:
         with open(path) as f:
             rows = [r for r in f if not r.startswith("#")]
         for r in csv.DictReader(rows):
             key = (r["suite"], r["op"], int(r["width_bytes"]), int(r["wg"]), r["subgroup"], int(r["size_mib"]), int(r["stride_bytes"]))
-            if r["check"] == "ok":
-                cells[key][label].append(float(r["gbs_median"]))
-            else:
+            if r["check"] != "ok":
                 bad.append((label, key))
+                continue
+            # The checksum validates buffer contents, not the timing or CSV.
+            raw = r.get("gbs_median")
+            try:
+                gbs = float(raw)
+            except (TypeError, ValueError):
+                gbs = math.nan
+            if not math.isfinite(gbs) or gbs <= 0:
+                print(f"{path}: invalid gbs_median {raw!r} for {key!r}; sample excluded", file=sys.stderr)
+                invalid += 1
+                continue
+            cells[key][label].append(gbs)
 
 def fmt(vals):
     if not vals:
@@ -59,4 +71,5 @@ ks = sorted((k for k in cells if k[0] == "B"), key=lambda k: (k[2], k[3], k[4] !
 table("Suite B read: workgroup and subgroup size (coalesced, largest size)", ks, ["load B", "workgroup", "subgroup"], lambda k: (k[2], k[3], k[4]))
 if bad:
     print(f"\nCHECK FAILED in {len(bad)} cases, for example {bad[0]}. Failed samples were excluded.")
+if bad or invalid:
     sys.exit(1)

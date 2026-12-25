@@ -1,0 +1,296 @@
+--- a/mlx_lm/models/inkling2/dflash2.py
++++ b/mlx_lm/models/inkling2/dflash2.py
+@@ -629,6 +629,36 @@
+             chosen.append(pred)
+         return mx.stack(chosen, axis=0)
+
++    def select_tree(self, hidden, logits, anchor_id, id_map=None):
++        from ..omarchy_dflash2_tree import build_tree
++
++        row_logits = logits[0].astype(mx.float32)
++        count, vocab = row_logits.shape
++        k = max(1, min(self.top_k, 64, vocab))
++        indices = mx.argpartition(-row_logits, kth=k - 1, axis=-1)[:, :k]
++        unary = mx.take_along_axis(row_logits, indices, axis=-1)
++        candidates = indices if id_map is None else id_map[indices]
++
++        # The first depth is conditioned on the anchor. At each later depth,
++        # score the same shortlist under every predecessor from the prior depth.
++        predecessors = mx.concatenate(
++            (mx.full((1, k), anchor_id, dtype=candidates.dtype), candidates[:-1]), axis=0,
++        )
++        pred = self.predecessor_codebook.weight[predecessors].astype(mx.float32)
++        succ = self.successor_codebook.weight[candidates].astype(mx.float32)
++        projection = self.hidden_projection(hidden)[0].astype(mx.float32)
++        scores = unary[:, None, :] + (pred * projection[:, None, :]) @ succ.transpose(0, 2, 1)
++        mx.eval(scores, candidates)
++        ids, conditional = candidates.tolist(), scores.tolist()
++        parent_rows = [{anchor_id: 0}] + [
++            {token: row for row, token in enumerate(previous)} for previous in ids[:-1]
++        ]
++
++        def children(depth, parent):
++            return zip(ids[depth], conditional[depth][parent_rows[depth][parent]])
++
++        return build_tree(int(anchor_id), children, budget=count)
++
+
+ class Inkling2DFlash2(nn.Module):
+     """DFlash2 block-diffusion drafter for Inkling-2 (layer count from the config)."""
+@@ -730,6 +760,28 @@
+         *,
+         proposal_count: Optional[int] = None,
+     ) -> mx.array:
++        h, logits, ids = self._draft_logits(
++            anchor_id, ctx_hidden, cache, target_model, block_size, draft_vocab,
++            non_common, proposal_count=proposal_count,
++        )
++        return self.candidate_selector.select_greedy(h, logits, int(anchor_id), id_map=ids)
++
++    def draft_tree(self, anchor_id, ctx_hidden, cache, target_model, *, proposal_count):
++        """Build a tree from one forward; observe incoming context only once."""
++        from ..omarchy_dflash2_tree import MAX_PROPOSALS
++
++        block_size = min(self.block_size, MAX_PROPOSALS + 1)
++        h, logits, ids = self._draft_logits(
++            anchor_id, ctx_hidden, cache, target_model, block_size,
++            # The parity harness always projects the full serving vocabulary.
++            non_common=True, proposal_count=proposal_count,
++        )
++        return self.candidate_selector.select_tree(h, logits, anchor_id, id_map=ids)
++
++    def _draft_logits(
++        self, anchor_id, ctx_hidden, cache, target_model, block_size,
++        draft_vocab=None, non_common=False, *, proposal_count=None,
++    ):
+         prop_len = int(block_size) - 1
+         count = prop_len if proposal_count is None else proposal_count
+         if not 1 <= count <= prop_len:
+@@ -771,9 +823,7 @@
+             if vv is not None and logits.shape[-1] > int(vv):
+                 logits = logits[..., : int(vv)]
+             id_map = None
+-        return self.candidate_selector.select_greedy(
+-            h, logits, int(anchor_id), id_map=id_map
+-        )
++        return h, logits, id_map
+
+
+ class _DFlash2Gate:
+--- /dev/null
++++ b/mlx_lm/models/omarchy_dflash2_tree.py
+@@ -0,0 +1,214 @@
++# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
++# Licensed under the MIT License.
++"""Eight-row DFlash2 verifier geometry and DeltaNet short convolution.
++
++Algorithm reference: ANEMLL, Tree Speculative Decoding on a Split ANE + GPU
++Target (https://huggingface.co/blog/anemll/tree-speculative-decoding-apple-m6).
++The anchor is row zero; the budget is seven *additional* rows across branches.
++No target cache is shared by the portable path-replay verifier.
++"""
++
++from dataclasses import dataclass
++import heapq
++import math
++
++
++MAX_PROPOSALS = 7
++
++
++def _token_id(token):
++    if type(token) is not int or token < 0:
++        raise ValueError("expected a nonnegative integer token ID")
++    return token
++
++
++@dataclass(frozen=True)
++class VerificationTree:
++    tokens: tuple[int, ...]
++    parents: tuple[int, ...]
++
++    def __post_init__(self):
++        object.__setattr__(self, "tokens", tuple(self.tokens))
++        object.__setattr__(self, "parents", tuple(self.parents))
++        size = len(self.tokens)
++        if not 1 <= size <= MAX_PROPOSALS + 1 or len(self.parents) != size:
++            raise ValueError("expected an anchor and up to seven proposal rows")
++        if type(self.parents[0]) is not int or self.parents[0] != -1:
++            raise ValueError("the anchor must have parent -1")
++        edges = set()
++        for row, (token, parent) in enumerate(zip(self.tokens, self.parents)):
++            _token_id(token)
++            if row:
++                if type(parent) is not int or not 0 <= parent < row:
++                    raise ValueError("parents must precede their children")
++                if (parent, token) in edges:
++                    raise ValueError("siblings must have distinct tokens")
++                edges.add((parent, token))
++
++    def paths(self) -> tuple[tuple[int, ...], ...]:
++        paths = [(0,)]
++        for row, parent in enumerate(self.parents[1:], 1):
++            paths.append(paths[parent] + (row,))
++        return tuple(paths)
++
++    def positions(self, offset: int) -> tuple[int, ...]:
++        """RoPE positions: siblings share a position, regardless of row order."""
++        return tuple(offset + len(path) - 1 for path in self.paths())
++
++    def attention_mask(self, prefix_length: int = 0) -> tuple[tuple[bool, ...], ...]:
++        """True = visible, including the cached prefix and the row itself."""
++        if prefix_length < 0:
++            raise ValueError("prefix length must be nonnegative")
++        prefix = (True,) * prefix_length
++        return tuple(prefix + tuple(i in path for i in range(len(self.tokens)))
++                     for path in self.paths())
++
++    def conv_sources(self, width: int) -> tuple[tuple[int, ...], ...]:
++        """Index each oldest-to-newest window into [history, packed rows]."""
++        if type(width) is not int or width < 1:
++            raise ValueError("convolution width must be a positive integer")
++        history = tuple(range(width - 1))
++        return tuple((history + tuple(width - 1 + i for i in path))[-width:]
++                     for path in self.paths())
++
++
++def build_tree(anchor, score_children, *, budget=MAX_PROPOSALS, fanout=4, temperature=1.5):
++    """Build best-first by cumulative log probability, not by raw edge score.
++
++    score_children(depth, parent_token) gives (token, selector score) pairs
++    for the full shortlist at zero-based draft depth. Its scores are normalized
++    before pruning to fanout. An empty shortlist ends that branch.
++    """
++    _token_id(anchor)
++    if type(budget) is not int or not 0 <= budget <= MAX_PROPOSALS:
++        raise ValueError("proposal budget must be between zero and seven")
++    if type(fanout) is not int or fanout < 1:
++        raise ValueError("fanout must be a positive integer")
++    if not math.isfinite(temperature) or temperature <= 0:
++        raise ValueError("temperature must be finite and positive")
++
++    tokens, parents = [anchor], [-1]
++    frontier = []
++
++    def enqueue(row, depth, path_cost):
++        candidates = tuple(score_children(depth, tokens[row]))
++        if not candidates:
++            return
++        ids = set()
++        for token, score in candidates:
++            _token_id(token)
++            if token in ids or not math.isfinite(score):
++                raise ValueError("selector shortlist must have distinct IDs and finite scores")
++            ids.add(token)
++        ranked = sorted(candidates, key=lambda item: (-item[1], item[0]))
++        maximum = ranked[0][1]
++        scaled = [(token, (score - maximum) / temperature) for token, score in ranked]
++        log_denom = math.log(math.fsum(math.exp(score) for _, score in scaled))
++        for token, score in scaled[:fanout]:
++            heapq.heappush(frontier, (path_cost + log_denom - score, row, token, depth))
++
++    if budget:
++        enqueue(0, 0, 0.0)
++    for _ in range(budget):
++        if not frontier:
++            break
++        cost, parent, token, depth = heapq.heappop(frontier)
++        tokens.append(token)
++        parents.append(parent)
++        if len(tokens) <= budget and depth + 1 < budget:
++            enqueue(len(tokens) - 1, depth + 1, cost)
++    return VerificationTree(tuple(tokens), tuple(parents))
++
++
++@dataclass(frozen=True)
++class GreedyCommit:
++    rows: tuple[int, ...]  # includes anchor, excludes the unverified bonus token
++    next_token: int
++
++
++def greedy_commit(tree: VerificationTree, next_tokens) -> GreedyCommit:
++    """Walk one greedy path using the argmax at each visited verifier row."""
++    next_tokens = tuple(next_tokens)
++    if len(next_tokens) != len(tree.tokens):
++        raise ValueError("expected one target prediction per verifier row")
++    for token in next_tokens:
++        _token_id(token)
++    children = {(parent, token): row for row, (parent, token)
++                in enumerate(zip(tree.parents, tree.tokens)) if row}
++    rows = [0]
++    for _ in tree.parents[1:]:
++        child = children.get((rows[-1], next_tokens[rows[-1]]))
++        if child is None:
++            break
++        rows.append(child)
++    return GreedyCommit(tuple(rows), next_tokens[rows[-1]])
++
++
++def replay_rows(tree: VerificationTree, evaluate):
++    """Reference harness: evaluate each root-to-row path from the same prefix.
++
++    The callback must start from a fresh prefix state on every invocation. It
++    returns the row's target prediction and an opaque payload (e.g. draft taps).
++    This is a parity oracle, not a packed target execution path.
++    """
++    return tuple(evaluate(tuple(tree.tokens[row] for row in path)) for path in tree.paths())
++
++
++def deltanet_corrx0(conv, history, raw, tree: VerificationTree):
++    """Apply the DeltaNet depthwise Conv1d before SiLU, in packed tree order.
++
++    ``conv`` is the served, valid depthwise convolution with weight [C,K,1];
++    history [B,K-1,C] holds raw projected inputs before the anchor and raw
++    [B,R,C] holds this cycle's projections, not convolved or SiLU'd outputs.
++    Preserve the served result on rows with the same taps as a chain. For other
++    rows add the weighted difference between ancestor and chain tap selectors.
++    Uses MLX ops on the input device (including Linux Vulkan), not Metal/ANE.
++    """
++    import mlx.core as mx
++
++    channels, width, groups_in = conv.weight.shape
++    if (width < 1 or groups_in != 1 or raw.ndim != 3
++            or raw.shape[1:] != (len(tree.tokens), channels)
++            or history.shape != (raw.shape[0], width - 1, channels)
++            or history.dtype != raw.dtype):
++        raise ValueError("DeltaNet convolution expects matching [B,K-1,C] and [B,R,C] inputs")
++    rows = mx.concatenate((history, raw), axis=1)
++    served = conv(rows)
++    if served.shape != raw.shape:
++        raise ValueError("DeltaNet convolution must be valid with unit stride and dilation")
++    sources = tree.conv_sources(width)
++    changed = [any(src != row + tap for tap, src in enumerate(window))
++               for row, window in enumerate(sources)]
++    if not any(changed):
++        return served
++
++    # D is tap-major: for each output row subtract its chain source and add
++    # its ancestor source. Flatten [K, R+K-1] so there is one correction matmul.
++    length, count = rows.shape[1], raw.shape[1]
++    delta = [[0] * count for _ in range(width * length)]
++    for row, window in enumerate(sources):
++        for tap, src in enumerate(window):
++            delta[tap * length + src][row] += 1
++            delta[tap * length + row + tap][row] -= 1
++    weighted = (rows.astype(mx.float32).transpose(0, 2, 1)[:, :, None, :]
++                * conv.weight[:, :, 0].astype(mx.float32)[None, :, :, None])
++    correction = (weighted.reshape(raw.shape[0], channels, width * length)
++                  @ mx.array(delta, dtype=mx.float32)).transpose(0, 2, 1)
++    corrected = (served.astype(mx.float32) + correction).astype(served.dtype)
++    return mx.where(mx.array(changed, dtype=mx.bool_)[None, :, None], corrected, served)
++
++
++def deltanet_commit_history(history, raw, tree: VerificationTree, commit: GreedyCommit):
++    """Keep only the last K-1 raw inputs on the selected path, not packed rows."""
++    import mlx.core as mx
++
++    if not commit.rows or not 0 <= commit.rows[-1] < len(tree.tokens):
++        raise ValueError("commit must end at a verifier row")
++    row = commit.rows[-1]
++    if commit.rows != tree.paths()[row]:
++        raise ValueError("commit rows must form one root-to-row path")
++    width = history.shape[1] + 1
++    sources = tree.conv_sources(width)[row][1:]
++    if not sources:
++        return history
++    return mx.take(mx.concatenate((history, raw), axis=1), mx.array(sources, dtype=mx.int32), axis=1)
