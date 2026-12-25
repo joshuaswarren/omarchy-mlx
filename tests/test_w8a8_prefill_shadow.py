@@ -393,9 +393,45 @@ def test_a_failed_shadow_build_is_not_repeated_on_every_request(monkeypatch):
     assert len(attempts) == 1
 
 
-def test_the_hook_does_not_keep_a_replaced_model_in_memory(monkeypatch):
-    provider = _hooked_provider(monkeypatch, lambda layer: ("w_i8", "w_scale"))
-    replaced = weakref.ref(provider.load("a")[0])
-    provider.load("b")
+def _fake_shadow_buffers(layer):
+    rows, packed_cols = layer["weight"].shape
+    return _FakeArray((rows, packed_cols * (32 // layer.bits))), _FakeArray((rows,), 4)
+
+
+def _shadow_refs(layer):
+    state = layer._w8a8_shadow_state
+    weight, scale, bias, *_ = state.dense[id(layer)]
+    return tuple(weakref.ref(obj) for obj in (state, weight, scale, bias))
+
+
+def test_replacing_a_model_releases_its_shadow_buffers(monkeypatch):
+    provider = _hooked_provider(monkeypatch, _fake_shadow_buffers)
+    old, _ = provider.load("a")
+    replaced = weakref.ref(old)
+    refs = _shadow_refs(old.layer)
+    new, _ = provider.load("b")
+    # An in-flight owner may still be using the old model. Holding it through
+    # the switch also rules out Python reusing its id for the new model.
+    assert new is not old
+    assert all(ref() is not None for ref in refs)
+    del old
     gc.collect()
     assert replaced() is None
+    assert all(ref() is None for ref in refs)
+    assert id(new.layer) in new.layer._w8a8_shadow_state.dense
+
+
+def test_explicit_detach_releases_shadow_without_unloading_base(monkeypatch):
+    provider = _hooked_provider(monkeypatch, _fake_shadow_buffers)
+    from mlx_omarchy_serve.w8a8_prefill import detach_w8a8_prefill_shadow
+
+    model, _ = provider.load("a")
+    refs = _shadow_refs(model.layer)
+    base_weight = model.layer["weight"]
+
+    detach_w8a8_prefill_shadow(model)
+    gc.collect()
+    assert not hasattr(model.layer, "_w8a8_shadow_state")
+    assert all(ref() is None for ref in refs)
+    assert provider.model is model
+    assert model.layer["weight"] is base_weight

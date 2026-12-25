@@ -428,6 +428,8 @@ def _dequantize_and_quantize_channelwise_i8(
 
 
 class _W8A8ShadowState:
+    """Owned by the layers it serves so replacing the model can free its shadow."""
+
     def __init__(self, group: int, min_prefill_tokens: int):
         self.group = group
         self.min_prefill_tokens = min_prefill_tokens
@@ -435,7 +437,6 @@ class _W8A8ShadowState:
         self.moe: dict[int, tuple[mx.array, mx.array, int]] = {}
 
 
-_ACTIVE_STATES: dict[int, _W8A8ShadowState] = {}
 _PATCHED_CLASSES = False
 _ORIG_QL_CALL = None
 _ORIG_QS_CALL = None
@@ -620,13 +621,11 @@ def attach_w8a8_prefill_shadow(
             except Exception:
                 pass
 
-    _ACTIVE_STATES[id(model)] = state
     return plan, time.perf_counter() - t0
 
 
 def detach_w8a8_prefill_shadow(model: Any) -> None:
     """Remove any attached W8A8 prefill shadow weights and release GPU buffers."""
-    _ACTIVE_STATES.pop(id(model), None)
     for _, mod in model.named_modules():
         if hasattr(mod, "_w8a8_shadow_state"):
             delattr(mod, "_w8a8_shadow_state")
