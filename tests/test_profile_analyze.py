@@ -441,6 +441,63 @@ class CalibrationRecordTests(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn("malformed cal record", r.stderr)
 
+    def test_cal_non_finite_values_exit_2_not_traceback(self):
+        # isinstance(nan, float) is True, so the old check let NaN/Inf
+        # through to int(floor), which raises ValueError.
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            for field in ("floor_ns", "samples"):
+                cal = {"k": "cal", "floor_ns": 90000, "samples": 32}
+                cal[field] = bad
+                with self.subTest(field=field, bad=bad):
+                    with tempfile.TemporaryDirectory() as td:
+                        profile, _ = write_fixture(td, PROFILE + [cal])
+                        r = run_analyzer(profile)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertIn("malformed cal record", r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
+
+    def test_non_utf8_files_exit_2_not_traceback(self):
+        # A file truncated mid-write can be invalid UTF-8; iterating the
+        # text stream used to die on UnicodeDecodeError.
+        for use_markers in (False, True):
+            with self.subTest(markers=use_markers):
+                with tempfile.TemporaryDirectory() as td:
+                    bad = Path(td) / "bad.jsonl"
+                    bad.write_bytes(b'{"k":"meta"}\n\xff\xfe\n')
+                    if use_markers:
+                        profile, _ = write_fixture(td, PROFILE)
+                        r = run_analyzer(profile, markers_path=bad)
+                    else:
+                        r = run_analyzer(bad)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("UTF-8", r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+
+    def test_u64_overflow_fields_exit_2_not_traceback(self):
+        # Producer integer fields are %u/PRIu64. A >u64 value survived the
+        # is_int check and crashed the float math later (OverflowError:
+        # int too large to convert to float).
+        big = 10 ** 400
+        cases = (
+            {"k": "d", "s": 1, "e": 5, "h": big},
+            {"k": "d", "s": 1, "e": 5, "bar": big},
+            {"k": "d", "s": 1, "e": 5, "t0": big, "t1": big},
+            {"k": "j", "s": 1, "t": 8000, "wait": big},
+            {"k": "j", "s": 1, "t": 8000, "inval": big},
+            {"k": "s", "s": 1, "t": 3500, "dur": big},
+            {"k": "meta", "device": "x", "period_ns": big,
+             "valid_bits": 64},
+        )
+        for rec in cases:
+            with self.subTest(rec=rec):
+                with tempfile.TemporaryDirectory() as td:
+                    records = [rec] if rec["k"] == "meta" else [
+                        PROFILE[0], rec]
+                    profile, _ = write_fixture(td, records)
+                    r = run_analyzer(profile)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+
 
 class HoneykrispDt1Tests(unittest.TestCase):
     def test_apple_device_auto_uses_dt1_within_submit(self):

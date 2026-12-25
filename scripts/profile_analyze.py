@@ -130,69 +130,81 @@ def main():
     def is_int(v):
         return isinstance(v, int) and not isinstance(v, bool)
 
+    # Producer integer fields are %u/PRIu64; a larger value can only come
+    # from a corrupt file and would crash the float conversions below.
+    def is_u64(v):
+        return is_int(v) and 0 <= v < (1 << 64)
+
     def refuse(what, lineno):
         print(f"malformed profile line {lineno}: {what}", file=sys.stderr)
         sys.exit(2)
 
-    with open(args.profile, "r", encoding="utf-8") as f:
-        for line in f:
-            lineno += 1
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError as exc:
-                refuse(exc, lineno)
-            if not isinstance(rec, dict):
-                refuse("record is not a JSON object", lineno)
-            kind = rec.get("k")
-            if kind == "meta":
-                meta = rec
-            elif kind == "d":
-                if not is_int(rec.get("s")) or not is_int(rec.get("e")):
-                    refuse("dispatch s/e missing or not an integer", lineno)
-                for field in ("h", "bar"):
-                    if field in rec and not is_int(rec[field]):
-                        refuse(f"dispatch {field} is not an integer", lineno)
-                if ("t0" in rec) != ("t1" in rec):
-                    refuse("dispatch has only one of t0/t1", lineno)
-                if ("t0" in rec
-                        and not (is_int(rec["t0"]) and is_int(rec["t1"]))):
-                    refuse("dispatch t0/t1 are not integers", lineno)
-                if "b" in rec and not (
-                        isinstance(rec["b"], list) and all(
-                            isinstance(x, (list, tuple)) and x
-                            and is_int(x[0]) for x in rec["b"])):
-                    refuse("dispatch b is not a list of binding entries", lineno)
-                dispatches.append(rec)
-            elif kind == "j":
-                if not is_int(rec.get("t")):
-                    refuse("join t missing or not an integer", lineno)
-                for field in ("wait", "inval"):
-                    if field in rec and not is_int(rec[field]):
-                        refuse(f"join {field} is not an integer", lineno)
-                joins.append(rec)
-            elif kind == "s":
-                if not is_int(rec.get("s")) or not is_int(rec.get("t")):
-                    refuse("submit s/t missing or not an integer", lineno)
-                if "dur" in rec and not is_int(rec["dur"]):
-                    refuse("submit dur is not an integer", lineno)
-                submits.append(rec)
-            elif kind == "q" and rec.get("close") == 0:
-                if not is_int(rec.get("s")):
-                    refuse("queue-close s missing or not an integer", lineno)
-                empty_subs.add(rec["s"])
-            elif kind == "cal":
-                cal = rec
-            elif kind == "kn":
-                kn = rec
-            elif kind == "end":
-                if "barriers" in rec and not (
-                        is_int(rec.get("barriers"))
-                        and is_int(rec.get("barriers_skipped"))):
-                    refuse("end barriers counts missing or not integers", lineno)
-                end_rec = rec
+    try:
+        with open(args.profile, "r", encoding="utf-8") as f:
+            profile_lines = f.read().splitlines()
+    except UnicodeDecodeError as exc:
+        print(f"malformed profile: not UTF-8 text ({exc})",
+              file=sys.stderr)
+        sys.exit(2)
+
+    for line in profile_lines:
+        lineno += 1
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError as exc:
+            refuse(exc, lineno)
+        if not isinstance(rec, dict):
+            refuse("record is not a JSON object", lineno)
+        kind = rec.get("k")
+        if kind == "meta":
+            meta = rec
+        elif kind == "d":
+            if not is_int(rec.get("s")) or not is_int(rec.get("e")):
+                refuse("dispatch s/e missing or not an integer", lineno)
+            for field in ("h", "bar"):
+                if field in rec and not is_u64(rec[field]):
+                    refuse(f"dispatch {field} is not a u64 integer", lineno)
+            if ("t0" in rec) != ("t1" in rec):
+                refuse("dispatch has only one of t0/t1", lineno)
+            if ("t0" in rec
+                    and not (is_u64(rec["t0"]) and is_u64(rec["t1"]))):
+                refuse("dispatch t0/t1 are not u64 integers", lineno)
+            if "b" in rec and not (
+                    isinstance(rec["b"], list) and all(
+                        isinstance(x, (list, tuple)) and x
+                        and is_int(x[0]) for x in rec["b"])):
+                refuse("dispatch b is not a list of binding entries", lineno)
+            dispatches.append(rec)
+        elif kind == "j":
+            if not is_int(rec.get("t")):
+                refuse("join t missing or not an integer", lineno)
+            for field in ("wait", "inval"):
+                if field in rec and not is_u64(rec[field]):
+                    refuse(f"join {field} is not a u64 integer", lineno)
+            joins.append(rec)
+        elif kind == "s":
+            if not is_int(rec.get("s")) or not is_int(rec.get("t")):
+                refuse("submit s/t missing or not an integer", lineno)
+            if "dur" in rec and not is_u64(rec["dur"]):
+                refuse("submit dur is not a u64 integer", lineno)
+            submits.append(rec)
+        elif kind == "q" and rec.get("close") == 0:
+            if not is_int(rec.get("s")):
+                refuse("queue-close s missing or not an integer", lineno)
+            empty_subs.add(rec["s"])
+        elif kind == "cal":
+            cal = rec
+        elif kind == "kn":
+            kn = rec
+        elif kind == "end":
+            if "barriers" in rec and not (
+                    is_int(rec.get("barriers"))
+                    and is_int(rec.get("barriers_skipped"))):
+                refuse("end barriers counts missing or not integers", lineno)
+            end_rec = rec
 
     if meta is None:
         print("no meta line; not a profile file", file=sys.stderr)
@@ -206,6 +218,7 @@ def main():
             sys.exit(3)
     period = meta.get("period_ns")
     if (not isinstance(period, (int, float)) or isinstance(period, bool)
+            or (isinstance(period, int) and not 0 <= period < (1 << 64))
             or not math.isfinite(period)):
         print("malformed meta: period_ns missing or not a finite number",
               file=sys.stderr)
@@ -254,27 +267,33 @@ def main():
 
     markers = []
     if args.markers:
+        try:
+            with open(args.markers, "r", encoding="utf-8") as f:
+                marker_lines = f.read().splitlines()
+        except UnicodeDecodeError as exc:
+            print(f"malformed markers file: not UTF-8 text ({exc})",
+                  file=sys.stderr)
+            sys.exit(2)
         mlineno = 0
-        with open(args.markers, "r", encoding="utf-8") as f:
-            for line in f:
-                mlineno += 1
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    m = json.loads(line)
-                except json.JSONDecodeError as exc:
-                    print(f"malformed markers line {mlineno}: {exc}",
-                          file=sys.stderr)
-                    sys.exit(2)
-                if (not isinstance(m, dict)
-                        or not isinstance(m.get("t"), int)
-                        or isinstance(m.get("t"), bool)
-                        or not isinstance(m.get("p"), str)):
-                    print(f"malformed markers line {mlineno}: needs an "
-                          "integer t and a string p", file=sys.stderr)
-                    sys.exit(2)
-                markers.append(m)
+        for line in marker_lines:
+            mlineno += 1
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                m = json.loads(line)
+            except json.JSONDecodeError as exc:
+                print(f"malformed markers line {mlineno}: {exc}",
+                      file=sys.stderr)
+                sys.exit(2)
+            if (not isinstance(m, dict)
+                    or not isinstance(m.get("t"), int)
+                    or isinstance(m.get("t"), bool)
+                    or not isinstance(m.get("p"), str)):
+                print(f"malformed markers line {mlineno}: needs an "
+                      "integer t and a string p", file=sys.stderr)
+                sys.exit(2)
+            markers.append(m)
 
     submit_by_s = {}
     for s in submits:
@@ -339,10 +358,16 @@ def main():
     if cal is not None:
         floor = cal.get("floor_ns")
         samples = cal.get("samples")
-        if not isinstance(floor, (int, float)) or not isinstance(
-                samples, (int, float)):
+
+        def cal_num_ok(v):
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                return False
+            if isinstance(v, int) and not 0 <= v < (1 << 64):
+                return False
+            return math.isfinite(v)
+        if not cal_num_ok(floor) or not cal_num_ok(samples):
             print("malformed cal record: floor_ns/samples missing or "
-                  "not numeric", file=sys.stderr)
+                  "not a finite u64-range number", file=sys.stderr)
             sys.exit(2)
         say(f"   calibrated floor={int(floor)}ns "
             f"({int(samples)} lone-submit samples)"
