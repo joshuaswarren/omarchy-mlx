@@ -37,7 +37,7 @@ class FakePath:
 
 def with_fake(module, attr, text, fn):
     original = module.Path
-    module.Path = FakePath(text)
+    module.Path = lambda _path: FakePath(text)
     try:
         return fn()
     finally:
