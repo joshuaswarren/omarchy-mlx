@@ -36,6 +36,7 @@ from dataclasses import dataclass
 __all__ = [
     "MIN_DISTINCT_TURNS",
     "MIN_EXPERT_SLOTS",
+    "MAX_PROMPT_REPEATS",
     "SINGLE_PROMPT_WARM_LOOP",
     "TOO_FEW_DISTINCT_TURNS",
     "TURN_TOO_THIN",
@@ -50,9 +51,28 @@ MIN_DISTINCT_TURNS = 3
 # A turn routing fewer slots than this cannot carry an aggregate.
 MIN_EXPERT_SLOTS = 64
 
+# A prompt replayed more than this many times turns the run into a warm
+# loop around that prompt no matter how many other prompts appear: the
+# deterministic router keeps re-hitting exactly the experts those
+# replays pinned, and the slot-weighted aggregate is mostly warm replays.
+MAX_PROMPT_REPEATS = 2
+
 SINGLE_PROMPT_WARM_LOOP = "single-prompt greedy warm loop: the router is deterministic, so replaying one prompt measures the warm loop, not the cache"
 TOO_FEW_DISTINCT_TURNS = f"fewer than {MIN_DISTINCT_TURNS} distinct prompts: there is no multi-turn traffic to aggregate"
 TURN_TOO_THIN = f"a turn routed fewer than {MIN_EXPERT_SLOTS} expert slots"
+
+
+def _prompt_dominated_reason(turns):
+    """The refusal reason when one prompt's replays dominate, else None."""
+    counts = {}
+    for turn in turns:
+        counts[turn.prompt] = counts.get(turn.prompt, 0) + 1
+    for prompt, count in counts.items():
+        if count > MAX_PROMPT_REPEATS:
+            return (f"prompt {prompt!r} appears {count} times (max "
+                    f"{MAX_PROMPT_REPEATS}): the aggregate is mostly warm "
+                    "replays of a deterministic route")
+    return None
 
 
 @dataclass(frozen=True)
@@ -112,6 +132,9 @@ def honest_hit_rate(turns: list[TurnHitRate]) -> HonestRate:
         return HonestRate(rate=None, reason=SINGLE_PROMPT_WARM_LOOP, turns=len(turns))
     if len(distinct) < MIN_DISTINCT_TURNS:
         return HonestRate(rate=None, reason=TOO_FEW_DISTINCT_TURNS, turns=len(turns))
+    dominated = _prompt_dominated_reason(turns)
+    if dominated is not None:
+        return HonestRate(rate=None, reason=dominated, turns=len(turns))
     for index, turn in enumerate(turns):
         if turn.routed < MIN_EXPERT_SLOTS:
             return HonestRate(rate=None, reason=TURN_TOO_THIN, turns=len(turns))

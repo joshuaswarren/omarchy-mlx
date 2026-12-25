@@ -171,6 +171,37 @@ class TestEvictionOrder(unittest.TestCase):
         self.assertEqual([slab("a", 60)], state.probationary)
         self.assertEqual(60 * MiB, state.used())
 
+    def test_readmitting_a_name_replaces_not_duplicates(self):
+        state = S()
+        _mod.admit_slab(state, slab("model", 60))
+        _mod.admit_slab(state, slab("model", 60))
+        self.assertEqual(60 * MiB, state.used())
+        self.assertEqual(["model"], [e.name for e in state.probationary])
+
+    def test_oversized_hit_stays_probationary_and_cap_holds(self):
+        state = S()
+        _mod.admit_slab(state, slab("big", 100))   # > 64 MiB protected cap
+        _mod.admit_slab(state, slab("small", 20))
+        # The hit must not demote the whole protected segment and then
+        # break the cap: it refreshes probationary recency instead.
+        self.assertEqual("probationary", _mod.hit_slab(state, "big"))
+        self.assertLessEqual(
+            sum(e.size_bytes for e in state.protected), _mod.protected_limit())
+        self.assertEqual(["small", "big"],
+                         [e.name for e in state.probationary])
+
+    def test_eviction_head_is_untouched_probationary_even_with_big_slabs(self):
+        state = S()
+        _mod.admit_slab(state, slab("big", 100))
+        _mod.admit_slab(state, slab("small", 20))
+        _mod.hit_slab(state, "big")       # oversized: probationary refresh
+        plan = _mod.evict_for(state, slab("new", 40))
+        # required = 120 + 40 - 128 = 32; the head is small(20), then big.
+        self.assertEqual(("small", "big"),
+                         tuple(e.name for e in plan.evicted))
+        self.assertEqual(120 * MiB, plan.freed_bytes)
+        self.assertEqual(32 * MiB, plan.required_bytes)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -122,9 +122,9 @@ def evict_for(state: SlabPoolState, incoming: SlabEntry,
               limit_bytes: int = SLAB_POOL_LIMIT_BYTES) -> EvictionPlan:
     """The all-or-nothing eviction plan that makes room for ``incoming``.
 
-    Probationary LRU leaves first, then protected LRU. When a promotion
-    would overfill the protected segment, its LRU tail is demoted to
-    probationary inside the plan before any slab is evicted. Raises
+    Probationary LRU leaves first, then protected LRU. The plan only
+    evicts: segment re-balancing belongs to promotion (``hit_slab``),
+    because admission always lands in probationary. Raises
     ``PoolRefusalError`` when ``incoming`` is larger than the pool —
     a doomed admission never flushes the pool for zero benefit.
     """
@@ -136,25 +136,12 @@ def evict_for(state: SlabPoolState, incoming: SlabEntry,
             f"slab {incoming.name!r} needs {incoming.size_bytes} bytes but the "
             f"pool is bounded at {limit_bytes}; refusing instead of flushing")
 
-    prot_cap = protected_limit(limit_bytes)
-    probationary = list(state.probationary)
-    protected = list(state.protected)
-
-    # Demote protected LRU tail until the protected segment could hold the
-    # promoted incoming slab; demoted slabs return to probationary LRU order.
-    demoted: list[SlabEntry] = []
-    while sum(e.size_bytes for e in protected) + incoming.size_bytes > prot_cap and protected:
-        demoted.append(protected.pop(0))
-    # Demoted slabs re-enter probationary at its MOST-RECENT end: they were
-    # just used, so the untouched probationary head is still the eviction
-    # victim and the working set survives the demotion.
-    probationary = probationary + demoted
-
-    target = list(probationary) + protected
+    target = list(state.probationary) + list(state.protected)
     evicted: list[SlabEntry] = []
     freed = 0
-    # The demotions above stay in the pool, so the pre-eviction total is
-    # simply every entry the state still tracks; incoming cannot be evicted.
+    # Admission lands in probationary, so no segment re balancing happens
+    # here - the plan only evicts. The protected cap is enforced where
+    # promotion actually happens: hit_slab.
     needed = max(0, sum(e.size_bytes for e in target)
                  + incoming.size_bytes - limit_bytes)
     while needed > 0 and target:
@@ -176,10 +163,20 @@ def admit_slab(state: SlabPoolState, incoming: SlabEntry,
                limit_bytes: int = SLAB_POOL_LIMIT_BYTES) -> EvictionPlan:
     """Apply :func:`evict_for` to ``state`` and admit the slab.
 
+    A name that is already pinned anywhere in the pool is REPLACED, not
+    duplicated: the old entry leaves first (no eviction is planned for
+    those bytes), so a re-admission never counts its bytes twice.
+
     Returns the executed plan (evicted slabs, possibly empty). Raises
     ``PoolRefusalError`` for a slab larger than the pool, mirroring the
     plan refusal.
     """
+    for segment in _SEGMENTS:
+        entries = state.segment(segment)
+        for index, entry in enumerate(entries):
+            if entry.name == incoming.name:
+                entries.pop(index)
+                break
     plan = evict_for(state, incoming, limit_bytes)
     if not plan.feasible:  # pragma: no cover - evict_for refuses first
         raise PoolRefusalError(f"cannot admit {incoming.name!r}: plan freed "
@@ -210,11 +207,18 @@ def hit_slab(state: SlabPoolState, name: str,
 
     for index, entry in enumerate(state.probationary):
         if entry.name == name:
-            state.probationary.pop(index)
             prot_cap = protected_limit(limit_bytes)
+            if entry.size_bytes > prot_cap:
+                # A slab larger than the whole protected segment cannot be
+                # promoted without breaking "segments hold bytes exactly".
+                # The hit refreshes its probationary recency instead.
+                state.probationary.append(state.probationary.pop(index))
+                return "probationary"
+            state.probationary.pop(index)
             while (sum(e.size_bytes for e in state.protected) + entry.size_bytes
                    > prot_cap and state.protected):
-                # Same most-recent re-entry as evict_for's demotion path.
+                # Demoted slabs re-enter probationary at the most-recent
+                # end: the untouched probationary head stays the victim.
                 demoted = state.protected.pop(0)
                 state.probationary.append(demoted)
             state.protected.append(entry)

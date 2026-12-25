@@ -45,6 +45,24 @@ class TestSinglePromptWarmLoop(unittest.TestCase):
         self.assertIsNone(got.rate)
         self.assertEqual(_mod.SINGLE_PROMPT_WARM_LOOP, got.reason)
 
+    def test_replays_dominating_three_prompts_still_refused(self):
+        # A replayed 100x plus B and C once each has three distinct prompts;
+        # the old distinct-only check would aggregate a mostly-warm rate.
+        turns = [T("a", 256, 256) for _ in range(100)] + [T("b", 32, 64),
+                                                          T("c", 32, 64)]
+        got = rate(turns)
+        self.assertIsNone(got.rate)
+        self.assertIn("'a' appears 100 times", got.reason)
+        self.assertIn("max 2", got.reason)
+
+    def test_repeat_boundary_is_honest(self):
+        # Each prompt at most MAX_PROMPT_REPEATS: the run survives.
+        turns = [T("a", 128, 256), T("a", 128, 256),
+                 T("b", 32, 64), T("c", 32, 64)]
+        got = rate(turns)
+        self.assertIsNone(got.reason)
+        self.assertAlmostEqual(320 / 640, got.rate)
+
 
 class TestHonestAggregation(unittest.TestCase):
     def test_three_distinct_turns_aggregate_slot_weighted(self):
