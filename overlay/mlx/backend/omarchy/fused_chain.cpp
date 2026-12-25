@@ -1966,7 +1966,13 @@ struct EagerFusionState {
     sdpa_online_rope_skip_roles.clear();
     sdpa_online_rope_su_roles.clear();
     sdpa_online_rope_roles.clear();
+    detachable_members.clear();
   }
+
+  // Claimed members whose owning plan reached a terminal state before
+  // the member's own settle dispatch: the settle loop detaches them
+  // right after they run, so their inputs() stop pinning producers.
+  std::unordered_set<std::uintptr_t> detachable_members;
 
   // Drop the planner's array handles on plans that reached a terminal
   // state. Claim checks early-return on done/failed before reading the
@@ -1988,13 +1994,29 @@ struct EagerFusionState {
     // terminal states: claims are unique per node, so no pending plan
     // can need the member's inputs again.
     auto release = [&dead](array& a) { a = dead; };
-    auto release_member = [&dead](array& a) {
-      a.inputs().clear();
+    // Member handles (claimed tape nodes): the member still dispatches at
+    // its own settle position and reads inputs() there, so clearing is
+    // only legal once the member itself has run. Dispatched members are
+    // cleared in place; pending members are recorded so the settle loop
+    // detaches them right after their own dispatch instead of retaining
+    // producer intermediates until reset().
+    auto release_member = [this, &dead](array& a) {
+      if (a.status() != array::Status::unscheduled ||
+          a.data_shared_ptr() != nullptr) {
+        a.inputs().clear();
+      } else {
+        detachable_members.insert(a.id());
+      }
       a = dead;
     };
-    auto release_member_opt = [&dead](std::optional<array>& a) {
+    auto release_member_opt = [this, &dead](std::optional<array>& a) {
       if (a) {
-        a->inputs().clear();
+        if (a->status() != array::Status::unscheduled ||
+            a->data_shared_ptr() != nullptr) {
+          a->inputs().clear();
+        } else {
+          detachable_members.insert(a->id());
+        }
         a = dead;
       }
     };
@@ -16517,8 +16539,9 @@ bool dispatch_inkling_mg_batch(
         for (auto& sib : n.siblings()) {
           sib.set_status(array::Status::evaluated);
         }
-        if (!n.is_tracer() && !member_claimed(n.id()) &&
-            !skip_claimed(n.id())) {
+        if (!n.is_tracer() && !skip_claimed(n.id()) &&
+            (!member_claimed(n.id()) ||
+             es.detachable_members.count(n.id()))) {
           n.detach();
         }
       }
