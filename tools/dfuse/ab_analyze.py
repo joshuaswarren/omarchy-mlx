@@ -2,31 +2,45 @@
 """DispatchFuse A/B analyzer: paired deltas, ranges, greedy-token overlap
 (numerics gate), digest flags from a run_ab results dir.
 usage: ab_analyze.py <results-dir> [results-dir ...]
+Supply directories from one logical sweep. Repeated model/depth/round/arm
+cells are ambiguous; analyze independent sweeps separately.
 """
-import glob
 import json
 import re
 import statistics
 import sys
+from pathlib import Path
 
 LABEL = re.compile(r"^(?:\w+-)?d(\d+)-r(\d+)-(ctl|on|neu)(\d\w*)$")
 
 
+class AmbiguousReceipt(ValueError):
+    """Two complete receipts claim the same sweep cell."""
+
+
 def main(argv=None):
     dirs = sys.argv[1:] if argv is None else argv
-    rows = {}  # (depth, kind) -> list of (dir, label, round, rate, dig, toks)
-    for d in dirs:
-        for p in sorted(glob.glob(f"{d}/*.json")):
-            lab = p.split("/")[-1][:-5]
+    rows = {}  # (model, depth, kind) -> list of (dir, label, round, rate, dig, toks)
+    sources = {}  # (model, depth, round, kind) -> path to the complete receipt
+    for d in dict.fromkeys(Path(arg).resolve() for arg in dirs):
+        for p in sorted(d.glob("*.json")):
+            lab = p.stem
             m = LABEL.match(lab)
             if not m:
                 continue
             depth, rnd, kind, model = int(m.group(1)), int(m.group(2)), m.group(3), m.group(4)
-            with open(p) as f:
+            with p.open(encoding="utf-8") as f:
                 r = json.load(f)
             rate = (r.get("decode_tok_rate") or {}).get("median")
             if rate is None:
                 continue  # a partial cell: named like an arm but never finished a decode
+            key = (model, depth, rnd, kind)
+            if key in sources:
+                raise AmbiguousReceipt(
+                    f"ambiguous receipt for model={model} depth={depth} round={rnd} arm={kind}: "
+                    f"{sources[key]} and {p}. Analyze independent sweeps separately."
+                )
+            sources[key] = p
             dig = r.get("ordered_records_sha256")
             toks = [rec.get("output_ids") or [] for rec in r.get("per_prompt", [])]
             rows.setdefault((model, depth, kind), []).append((d, lab, rnd, rate, dig, toks))
@@ -88,4 +102,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except AmbiguousReceipt as error:
+        sys.exit(f"ab_analyze: {error}")
