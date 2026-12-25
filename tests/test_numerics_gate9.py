@@ -72,6 +72,50 @@ class NumericsGate9PairShape(unittest.TestCase):
         self.assertIn("unreadable receipt pair", r.stderr)
         self.assertNotIn("Traceback", r.stderr)
 
+    def test_both_sides_empty_refuses_not_zerodivision(self):
+        with tempfile.TemporaryDirectory() as td:
+            r = run_dir(td, [], [])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("empty output_ids pair", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+        self.assertNotIn("identical=", r.stdout)
+
+    def test_non_list_output_ids_refuses_with_a_message(self):
+        for raw in ('{"per_prompt": [{"output_ids": null}]}',
+                    '{"per_prompt": [{"output_ids": 5}]}',
+                    '{"per_prompt": [5]}',
+                    '["not", "an", "object"]'):
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as td:
+                r = run_dir(td, [1, 2, 3], None, raw_on=raw)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("unreadable receipt pair", r.stderr)
+            self.assertNotIn("Traceback", r.stderr)
+
+    def test_non_utf8_receipt_refuses_with_a_message(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "a-ctl.json"), "w") as f:
+                json.dump({"per_prompt": [{"output_ids": [1, 2, 3]}]}, f)
+            with open(os.path.join(td, "b-on.json"), "wb") as f:
+                f.write(b'\xff\xfe{"per_prompt"')
+            r = subprocess.run(
+                [sys.executable, str(TOOL), td],
+                capture_output=True, text=True, check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("unreadable receipt pair", r.stderr)
+        self.assertNotIn("Traceback", r.stderr)
+
+    def test_a_bad_dir_does_not_hide_the_dirs_after_it(self):
+        with tempfile.TemporaryDirectory() as bad, \
+                tempfile.TemporaryDirectory() as good:
+            run_dir(bad, [1, 2, 3], [1, 2])
+            run_dir(good, [1, 2, 3], [1, 2, 3])
+            r = subprocess.run(
+                [sys.executable, str(TOOL), bad, good],
+                capture_output=True, text=True, check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("output length mismatch", r.stderr)
+        self.assertIn("len=3 identical=3", r.stdout)
+
     def test_missing_directory_is_still_a_silent_skip(self):
         with tempfile.TemporaryDirectory() as td:
             r = subprocess.run(
