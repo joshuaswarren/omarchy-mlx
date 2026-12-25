@@ -24,12 +24,37 @@ section 8 has the rules.
          kernel is required in the step timeline iff the run dispatched
          base - i.e. the runner provably admitted that tile class.
 
+  A gate that has never been deliberately broken is unverified, so both
+  commands take --negative-control. It feeds the gate a known-bad input and
+  requires a rejection, prints gate_caught: true|false per break, and exits 1
+  on any false.
+    check --negative-control  breaks copies of the real table five ways: a
+                               fused kernel without a gate, a gate naming a
+                               kernel that is not a ComputeKernel, a gate
+                               naming a case that does not exist, a tolerance
+                               without its reason and receipt, and a grown
+                               unverified list.
+    run --negative-control    [GATE ...] flips one bit of the fused output
+                               after the kernel ran (overlay/tests/omarchy/
+                               parity_negative_control.h) in each bit-exact
+                               FP16 gate: an FP16 kernel, a bit-exact case
+                               and no declared tolerance. The case must fail
+                               at an assertion once its timeline shows the
+                               kernel dispatched. A pass, a skip, a crash or
+                               a timeout is not a catch.
+
 Usage:
-  fused_parity_gate.py check
-  fused_parity_gate.py run --build .work/build [--budget 90]
+  binaries  prints the test binaries the runner's gates execute, so a build
+            target list is read from the table and not copied from it.
+
+Usage:
+  fused_parity_gate.py check [--negative-control]
+  fused_parity_gate.py run --build .work/build [--budget 90] [--negative-control [GATE ...]]
+  fused_parity_gate.py binaries
 Exit: 0 pass, 1 gate failure, 2 usage error.
 """
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -52,6 +77,9 @@ ASSERT_RE = re.compile(r"assertions:\s*(\d+)\s*\|\s*(\d+) passed\s*\|\s*(\d+) fa
 LAVAPIPE_RUNNER = "lavapipe"
 G14C_RUNNER = "g14c-fp32-coopmat"
 G14C_DEVICE = "Apple M2 Max (G14C B1)"
+FP16_KERNEL = re.compile(r"(?<!B)F16")  # an FP16 kernel; a BF16 name carries the leading B
+BIT_EXACT_CASE = re.compile(r"bit-exact|bitwise", re.IGNORECASE)
+NEGATIVE_CONTROL_ENV = "MLX_OMARCHY_PARITY_NEGATIVE_CONTROL"
 
 
 def kernel_names(source):
@@ -77,6 +105,30 @@ def test_cases(test_dir):
 def runner_gates(table, runner):
     return {gid: gate for gid, gate in table["gates"].items()
             if gate.get("runner", LAVAPIPE_RUNNER) == runner}
+
+
+def fp16_bit_parity_gates(table, runner):
+    """The gates a one-bit FP16 break must fail: an FP16 kernel, a bit-exact differential case and no
+    declared tolerance, among the cases this runner executes."""
+    tolerances = table["tolerances"]
+    return {gid: gate for gid, gate in runner_gates(table, runner).items()
+            if any(FP16_KERNEL.search(k) for k in gate.get("kernels", []))
+            and not set(gate.get("kernels", [])) & set(tolerances)
+            and BIT_EXACT_CASE.search(gate["case"])}
+
+
+def binaries(table, runner):
+    """Each test binary the runner's gates execute, once."""
+    return sorted({g["binary"] for g in runner_gates(table, runner).values()})
+
+
+def gate_env(runner):
+    """The environment every gate case runs in."""
+    env = dict(os.environ)
+    if runner == LAVAPIPE_RUNNER:
+        env["MLX_OMARCHY_ALLOW_NON_APPLE"] = "1"
+        env.setdefault("LP_NATIVE_VECTOR_WIDTH", LAVAPIPE_VECTOR_BITS)
+    return env
 
 
 def g14c_receipt_error(gate, root):
@@ -273,6 +325,43 @@ def judge(gid, gate, output, returncode, seen):
     return errors
 
 
+def judge_break(gid, gate, output, returncode, seen):
+    """Why a deliberate one-bit FP16 break was NOT caught by `gid`, or an empty list. The break counts only
+    when the differential case rejected the corrupted output at an assertion: a pass, a skip, a crash, a
+    timeout or a run without the kernel dispatch fails for another reason and proves nothing."""
+    errors = []
+    summary = SUMMARY_RE.search(output)
+    asserts = ASSERT_RE.search(output)
+    if "Skipping:" in output:
+        errors.append("%s: the control run skipped on this device" % gid)
+    if summary is None or summary.groups() != ("1", "0", "1"):
+        errors.append("%s: the one-bit break must fail the case, got %r" % (
+            gid, summary.group(0) if summary else "no doctest summary"))
+    if asserts is None or int(asserts.group(1)) == 0 or int(asserts.group(3)) < 1:
+        errors.append("%s: the one-bit break must fail an assertion (%s)" % (
+            gid, asserts.group(0) if asserts else "none"))
+    if returncode <= 0:
+        errors.append("%s: exit status %d with a one-bit FP16 difference" % (gid, returncode))
+    if seen is None:
+        errors.append("%s: the step timeline dropped events, so the kernel dispatch is unproven" % gid)
+    else:
+        missing = sorted(set(gate.get("kernels", [])) - seen)
+        if missing:
+            errors.append("%s: the control run never dispatched %s" % (gid, ", ".join(missing)))
+    return errors
+
+
+def run_case_and_read(binary, case, env, timeout, kernels):
+    """One case in its own process; (output, exit status, kernels dispatched into a command buffer)."""
+    output, returncode, timeline = run_case(binary, case, env, timeout)
+    try:
+        seen = timeline_kernels(timeline, kernels)
+    finally:
+        if os.path.exists(timeline):
+            os.unlink(timeline)
+    return output, returncode, seen
+
+
 def provenance(build, binaries, root=ROOT):
     """(lines to print, errors) for the build the gate is about to run. The timeline names kernels by this checkout's
     ComputeKernel order, so the build must have compiled the same compute.h, and every binary must postdate it."""
@@ -315,10 +404,7 @@ def run(table, kernels, build, budget, runner=LAVAPIPE_RUNNER):
         print("fused-parity: " + line)
     if errors:
         return errors
-    env = dict(os.environ)
-    if runner == LAVAPIPE_RUNNER:
-        env["MLX_OMARCHY_ALLOW_NON_APPLE"] = "1"
-        env.setdefault("LP_NATIVE_VECTOR_WIDTH", LAVAPIPE_VECTOR_BITS)
+    env = gate_env(runner)
     start = time.monotonic()
     gates = list(selected.items())
     for n, (gid, gate) in enumerate(gates):
@@ -328,12 +414,7 @@ def run(table, kernels, build, budget, runner=LAVAPIPE_RUNNER):
         if left <= 0:
             errors.append("the %.0f s budget ran out before %s and %d more cases" % (budget, gid, len(gates) - n - 1))
             break
-        output, rc, timeline = run_case(binary, gate["case"], env, left)
-        try:
-            seen = timeline_kernels(timeline, kernels)
-        finally:
-            if os.path.exists(timeline):
-                os.unlink(timeline)
+        output, rc, seen = run_case_and_read(binary, gate["case"], env, left, kernels)
         found = judge(gid, gate, output, rc, seen)
         print("%-34s %5.1f s  %s" % (gid, time.monotonic() - t, "FAIL" if found else "ok"), flush=True)
         if found:
@@ -350,24 +431,114 @@ def run(table, kernels, build, budget, runner=LAVAPIPE_RUNNER):
     return errors
 
 
+def table_breaks(table, kernels):
+    """Deliberately broken copies of `table`: (what broke, the error the gate must raise, the broken table,
+    the ComputeKernel names to check it against)."""
+    gated = next(k for g in table["gates"].values() for k in g.get("kernels", []))
+    first = next(iter(table["gates"]))
+    ungated = gated + "ControlBreak"  # still matches fused_kernel_pattern, and no gate names it
+    renamed = copy.deepcopy(table)
+    renamed["gates"][first]["kernels"] = [gated + "Renamed"]
+    nocase = copy.deepcopy(table)
+    nocase["gates"][first]["case"] = "a case that does not exist"
+    unreasoned = copy.deepcopy(table)
+    unreasoned["tolerances"][gated] = {"bound": "within 1 ULP", "reason": "",
+                                       "token_parity_receipt": "receipts/control-break.md"}
+    grown = copy.deepcopy(table)
+    grown["unverified"] = sorted(grown["unverified"] + [ungated])
+    return [
+        ("a fused kernel without a parity gate", "new fused kernel without a parity gate", table, kernels + [ungated]),
+        ("a gate naming a kernel that is not a ComputeKernel", "gated but not a ComputeKernel", renamed, kernels),
+        ("a gate naming a case that does not exist", "no TEST_CASE named", nocase, kernels),
+        ("a tolerance without its reason and receipt", "missing reason", unreasoned, kernels),
+        ("the unverified list growing by one kernel", "over the cap", grown, kernels),
+    ]
+
+
+def check_breaks(table, kernels, cases, root, *, verify_g14c=True):
+    """Run the static gate over each broken table; returns the breaks it let through."""
+    let_through = []
+    for what, must_say, broken, enum in table_breaks(table, kernels):
+        found = check(broken, enum, cases, root, verify_g14c=verify_g14c)
+        caught = any(must_say in e for e in found)
+        print("gate_caught: %-5s %s" % ("true" if caught else "false", what), flush=True)
+        if not caught:
+            let_through.append("negative control: %s was not rejected (%s)" % (what, "; ".join(found) or "no error"))
+    return let_through
+
+
+def run_breaks(table, kernels, build, budget, runner, targets):
+    """Run each target's case with one bit of the fused output flipped; `judge_break` must report nothing."""
+    selected = [(gid, table["gates"][gid]) for gid in targets]
+    lines, errors = provenance(build, [g["binary"] for _, g in selected])
+    for line in lines:
+        print("fused-parity: " + line)
+    if errors:
+        return errors
+    env = dict(gate_env(runner), **{NEGATIVE_CONTROL_ENV: "1"})
+    start = time.monotonic()
+    caught = 0
+    for n, (gid, gate) in enumerate(selected):
+        binary = Path(build) / "tests/omarchy" / gate["binary"]
+        t = time.monotonic()
+        left = budget - (t - start) if budget else CASE_TIMEOUT_S
+        if left <= 0:
+            errors.append("the %.0f s budget ran out before the one-bit break in %s and %d more cases" % (
+                budget, gid, len(selected) - n - 1))
+            break
+        output, rc, seen = run_case_and_read(binary, gate["case"], env, left, kernels)
+        missed = judge_break(gid, gate, output, rc, seen)
+        print("%-34s %5.1f s  gate_caught: %s" % (gid, time.monotonic() - t, "false" if missed else "true"),
+              flush=True)
+        if missed:
+            print(output[-3000:], file=sys.stderr)
+        else:
+            caught += 1
+        errors += missed
+    print("fused-parity: negative control caught %d of %d one-bit FP16 breaks" % (caught, len(selected)))
+    return errors
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="fused-kernel differential parity merge gate")
     sub = parser.add_subparsers(dest="cmd", required=True)
-    sub.add_parser("check")
+    c = sub.add_parser("check")
+    c.add_argument("--negative-control", action="store_true",
+                   help="break copies of the table and require the gate to reject each break")
     r = sub.add_parser("run")
     r.add_argument("--build", required=True)
     r.add_argument("--budget", type=float, default=0.0, help="seconds; 0 means no limit")
     r.add_argument("--runner", choices=(LAVAPIPE_RUNNER, G14C_RUNNER), default=LAVAPIPE_RUNNER)
+    r.add_argument("--negative-control", action="store_true",
+                   help="flip one bit of the fused output in each bit-exact FP16 gate and require the gate to fail")
+    r.add_argument("gates", nargs="*",
+                   help="with --negative-control: the gates to break; default every bit-exact FP16 gate")
+    b = sub.add_parser("binaries", help="print, space-separated, the test binaries the runner's gates execute")
+    b.add_argument("--runner", choices=(LAVAPIPE_RUNNER, G14C_RUNNER), default=LAVAPIPE_RUNNER)
     args = parser.parse_args(argv)
     table = json.loads(TABLE.read_text())
     kernels = kernel_names(ENUM_SOURCE.read_text())
+    cases = test_cases(TEST_SOURCES)
     runner = getattr(args, "runner", LAVAPIPE_RUNNER)
-    errors = check(table, kernels, test_cases(TEST_SOURCES), ROOT, verify_g14c=runner != G14C_RUNNER)
-    if not errors and args.cmd == "run":
+    if args.cmd == "binaries":
+        print(" ".join(binaries(table, runner)))
+        return 0
+    control = getattr(args, "negative_control", False)
+    if control and args.cmd == "run" and [g for g in args.gates if g not in table["gates"]]:
+        parser.error("no gate named %s" % ", ".join(g for g in args.gates if g not in table["gates"]))
+    errors = check(table, kernels, cases, ROOT, verify_g14c=runner != G14C_RUNNER)
+    if not errors and control:
+        if args.cmd == "check":
+            errors = check_breaks(table, kernels, cases, ROOT, verify_g14c=runner != G14C_RUNNER)
+        else:
+            targets = args.gates or list(fp16_bit_parity_gates(table, runner))
+            errors = [] if targets else ["no bit-exact FP16 gate on runner %s to break" % runner]
+            errors += run_breaks(table, kernels, args.build, args.budget, runner, targets)
+    elif not errors and args.cmd == "run":
         errors = run(table, kernels, args.build, args.budget, runner)
     for e in errors:
         print("fused-parity: " + e, file=sys.stderr)
-    if args.cmd == "check" and not errors:
+    if args.cmd == "check" and not errors and not control:
         gated = {k for g in table["gates"].values() for k in g.get("kernels", [])}
         print("fused-parity: %d gated kernels, %d tolerances, %d unverified" % (
             len(gated), len(table["tolerances"]), len(table["unverified"])))

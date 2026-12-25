@@ -43,6 +43,8 @@
 #include "mlx/stream.h"
 #include "mlx/transforms.h"
 
+#include "parity_negative_control.h"
+
 using namespace mlx::core;
 using mlx::core::omarchy::trace::counters;
 
@@ -126,6 +128,7 @@ void check_compiled_matches_eager(
     eager32.eval();
     compiled32.eval();
     sync_stream(stream);
+    parity_control::break_parity(compiled32);
     if (epsilon < 0.0) {
       const uint32_t* eager =
           reinterpret_cast<const uint32_t*>(eager32.data<float>());
@@ -1970,6 +1973,7 @@ void expect_bit_exact(const array& a, const array& b, const Stream& stream) {
   a32.eval();
   b32.eval();
   sync_stream(stream);
+  parity_control::break_parity(b32);
   REQUIRE_EQ(a32.size(), b32.size());
   for (size_t i = 0; i < a32.size(); ++i) {
     INFO("mismatch at ", i);

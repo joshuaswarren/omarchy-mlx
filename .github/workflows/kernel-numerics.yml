@@ -1,0 +1,129 @@
+name: Kernel numerics spec
+
+# The merge gate for kernel numerics. docs/parity-contract.md section 8 is
+# the contract: overlay/tests/omarchy/fused_parity.json names every fused
+# ComputeKernel and the differential case that compares it with its unfused
+# or composed reference, and a kernel is bitwise equal to that reference
+# unless the table carries a tolerance with its bound, reduction-order reason
+# and token-parity receipt.
+#
+# Two jobs, both required on main by the ruleset "main: kernel numerics spec":
+#
+#   numerics spec    Static, seconds, on every pull request and push to
+#                    main: the table satisfies every rule in
+#                    scripts/ci/fused_parity_gate.py, and the gate rejects a
+#                    deliberately broken table.
+#   FP16 bit-parity  Builds the differential binaries, runs every lavapipe
+#                    gate, then flips one bit of the fused output in each
+#                    bit-exact FP16 gate and requires the gate to reject it.
+#                    It runs when the change touches a kernel input
+#                    (scripts/ci/kernel_numerics_scope.py) and is skipped
+#                    otherwise. A skipped job satisfies a required check,
+#                    and a change that touches no kernel input cannot move a
+#                    kernel's bits.
+#
+# There is no `paths:` filter on purpose. A required status check from a
+# path-filtered workflow stays "Expected" on a pull request the filter
+# skips, and that pull request can never merge.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: kernel-numerics-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  spec:
+    name: numerics spec
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      kernels: ${{ steps.scope.outputs.kernels }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The scope step diffs the change against its base commit.
+          fetch-depth: 0
+      - name: Test the gate and the kernel-input scope
+        run: |
+          python3 -m unittest discover -s tests -p test_fused_parity_gate.py -v
+          python3 -m unittest discover -s tests -p test_kernel_numerics_scope.py -v
+      - name: Check the fused-kernel parity table
+        run: python3 scripts/ci/fused_parity_gate.py check
+      - name: Negative control (a broken table must be rejected)
+        run: python3 scripts/ci/fused_parity_gate.py check --negative-control
+      - name: Decide whether the change touches a kernel input
+        id: scope
+        # A pull request starts from its base commit and a push from the
+        # commit it replaced. Anything else (a new branch, a manual run) has
+        # no known base and runs the parity job.
+        run: |
+          python3 scripts/ci/kernel_numerics_scope.py \
+            --base-ref "${{ github.event.pull_request.base.sha || github.event.before }}" \
+            --head "${{ github.sha }}" \
+            --github-output "$GITHUB_OUTPUT"
+
+  parity:
+    name: FP16 bit-parity
+    needs: spec
+    if: needs.spec.outputs.kernels == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache pinned MLX source archive
+        uses: actions/cache@v4
+        with:
+          path: .work/mlx-*.tar.gz
+          key: mlx-archive-${{ hashFiles('mlx.lock') }}
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build glslang-tools libvulkan-dev \
+            libopenblas-dev libblas-dev liblapack-dev liblapacke-dev mesa-vulkan-drivers
+      - name: Prepare patched MLX tree
+        run: bash scripts/prepare-mlx.sh
+      - name: Configure (CPU-only, omarchy backend, tests on)
+        env:
+          CMAKE_INCLUDE_PATH: /usr/include/openblas
+        run: |
+          cmake -S .work/mlx -B .work/build -G Ninja \
+            -DMLX_BUILD_OMARCHY=ON -DMLX_BUILD_CPU=ON \
+            -DMLX_BUILD_METAL=OFF -DMLX_BUILD_CUDA=OFF \
+            -DMLX_BUILD_TESTS=ON -DMLX_BUILD_EXAMPLES=OFF \
+            -DMLX_BUILD_BENCHMARKS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_BUILD_TYPE=Release
+      - name: Build embedded shader headers
+        run: cmake --build .work/build --target omarchy_shaders
+      - name: Build every binary the lavapipe gates execute
+        # Read from the table through the gate, so a gate added for a new
+        # binary is built without an edit here.
+        run: |
+          targets="$(python3 scripts/ci/fused_parity_gate.py binaries)"
+          echo "targets: $targets"
+          cmake --build .work/build --target $targets
+      - name: Select the software Vulkan driver
+        # Lavapipe, with the 1024-bit vectors the gate sets, reports 32-lane
+        # subgroups so the Apple kernels engage.
+        run: |
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
+      - name: Run the fused-kernel parity gate (software Vulkan, 150 s budget)
+        # A case passes only when it ran alone with assertions, skipped
+        # nothing, and its timeline shows every kernel the gate credits it
+        # with.
+        run: python3 scripts/ci/fused_parity_gate.py run --build .work/build --budget 150
+      - name: Negative control (a one-bit FP16 break must fail every bit-exact FP16 gate)
+        run: python3 scripts/ci/fused_parity_gate.py run --build .work/build --budget 150 --negative-control
