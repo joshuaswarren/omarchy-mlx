@@ -118,6 +118,32 @@ class ParseBenchOutput(unittest.TestCase):
         self.assertEqual(m["generated_ids_sha256_16"], "deadbeef")
         self.assertEqual(m["generated_ids_n"], 64)
 
+    def test_malformed_decimals_are_ignored_not_crashed(self):
+        # The trailing literal (s / tok/s / ms) keeps a doubled dot from
+        # matching a partial prefix, so each field stays None.
+        for line in ("decode 1.2.3 tok/s over 5 tokens (5 requested",
+                     "prefill ..5s",
+                     "prefill 1.2.3s",
+                     "decode mean per-token 24.2.5 ms"):
+            m = bench_matrix.parse_bench_output(line)
+            self.assertEqual(m, FULL_NONE, line)
+
+    def test_wellformed_lines_still_parse(self):
+        m = bench_matrix.parse_bench_output(
+            "decode 41 tok/s over 5 tokens (5 requested\nprefill 2s\n"
+            "decode mean per-token 24 ms")
+        self.assertEqual(m["decode_tok_s"], 41.0)
+        self.assertEqual(m["prefill_s"], 2.0)
+        self.assertEqual(m["decode_mean_per_token_ms"], 24.0)
+
+    def test_nonnumeric_json_prefill_keeps_the_human_prefill(self):
+        # The JSON line is well formed but its prefill_s cannot convert:
+        # the override is skipped, never a crash.
+        for bad in ("warm", {"ns": 123456}, [1], True):
+            out = "\n".join(["prefill 0.7s", json.dumps({"prefill_s": bad})])
+            m = bench_matrix.parse_bench_output(out)
+            self.assertEqual(m["prefill_s"], 0.7, bad)
+
 
 if __name__ == "__main__":
     unittest.main()
