@@ -72,6 +72,13 @@ class ReceiptTest(unittest.TestCase):
         self.assertEqual(ane_result(0, {'ane': 'absent'}, False)['status'], 'absent')
         self.assertEqual(ane_result(1, {'ane': 'unavailable', 'error': 'x'}, False)['status'], 'unavailable')
         self.assertEqual(ane_result(1, {'ane': 'mismatch', 'error': 'x'}, False)['status'], 'fail')
+        # receipt reasons are fixed codes: the wrapper's free-form error
+        # text (which can carry a local path) stays in the private log
+        leaky = {'ane': 'unavailable', 'error': '/home/someone/bin/omarchy-ane-smoke failed'}
+        summary = ane_result(1, leaky, False)
+        self.assertEqual(summary['reason'], 'ane_unavailable')
+        self.assertNotIn('someone', repr(summary))
+        self.assertEqual(ane_result(1, {'ane': 'mismatch', 'error': '/x'}, False)['reason'], 'ane_mismatch')
         good = {'ane': 'match', 'errors': 0, 'calls': 20, 'sha256': 'a' * 64, 'golden_sha256': 'a' * 64}
         self.assertEqual(ane_result(0, good, False)['status'], 'pass')
         self.assertEqual(ane_result(0, dict(good, calls=19), False)['status'], 'fail')

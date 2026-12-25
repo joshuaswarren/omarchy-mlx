@@ -71,6 +71,8 @@ def test_present_node_runs_the_driver_smoke_and_reports_match(accel_node):
     assert answer["sha256"] == "a" * 64
     assert answer["golden_sha256"] == "b" * 64
     assert seen["timeout"] == ane_smoke.RUN_TIMEOUT_S
+    assert seen["env"]["ANE_DEVICE"] == "3"
+    assert seen["env"][ane_smoke.WRAP_MARK] == "1"
 
 
 def test_mismatch_is_a_failure_with_the_driver_reason(accel_node):
@@ -130,7 +132,7 @@ def test_non_list_sha256_is_unavailable(accel_node):
 
 
 def test_missing_smoke_binary_is_unavailable(accel_node, monkeypatch):
-    monkeypatch.setattr(ane_smoke.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(ane_smoke, "driver_path", lambda: None)
     answer = ane_smoke.check(node=accel_node)
     assert answer["ane"] == "unavailable"
     assert "omarchy-ane-smoke" in answer["error"]
@@ -238,6 +240,14 @@ def test_empty_stdout_and_stderr_names_the_exit_status(monkeypatch):
     payload = ane_smoke.run_smoke(60, {})
     assert payload["available"] is False
     assert "2" in payload["reason"]
+
+
+def test_a_nested_wrapper_call_is_unavailable(accel_node, monkeypatch):
+    """The wheel copy found as the driver must not run the smoke again."""
+    monkeypatch.setenv(ane_smoke.WRAP_MARK, "1")
+    answer = ane_smoke.check(node=accel_node)
+    assert answer["ane"] == "unavailable"
+    assert "driver smoke" in answer["error"]
 
 
 def test_driver_path_skips_the_running_script(tmp_path, monkeypatch):

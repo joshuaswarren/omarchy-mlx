@@ -49,6 +49,9 @@ DT_COMPATIBLE = "sys/firmware/devicetree/base/compatible"
 RUN_TIMEOUT_S = 120
 NO_JSON = "the driver smoke printed no JSON"
 ACCEL_PREFIX = "/dev/accel/accel"
+# Set in the child environment when the driver smoke runs: a second
+# wrapper found on PATH answers unavailable instead of recursing.
+WRAP_MARK = "OMARCHY_ANE_SMOKE_CHILD"
 
 
 def pick_node(candidates: tuple[str, ...] | None = None) -> str | None:
@@ -126,7 +129,7 @@ def run_smoke(timeout: int, env: dict) -> dict:
         cmd,
         capture_output=True,
         text=True,
-        timeout=timeout + 60,
+        timeout=timeout + 30,
         check=False,
         env=env,
     )
@@ -141,6 +144,9 @@ def run_smoke(timeout: int, env: dict) -> dict:
 
 def check(node: str | None = None, smoke_runner=None, timeout: int = RUN_TIMEOUT_S) -> dict:
     """One smoke answer: absent, match, mismatch, or unavailable (+why)."""
+    if os.environ.get(WRAP_MARK):
+        return {"ane": "unavailable",
+                "error": "omarchy-ane-smoke cannot be the driver smoke"}
     if node is None:
         node = pick_node()
     if node is None:
@@ -163,7 +169,7 @@ def check(node: str | None = None, smoke_runner=None, timeout: int = RUN_TIMEOUT
             answer["error"] = f"{SMOKE} is missing. Reinstall omarchy-ane-dkms."
             return answer
         smoke_runner = run_smoke
-    env = {**os.environ, "ANE_DEVICE": str(device)}
+    env = {**os.environ, "ANE_DEVICE": str(device), WRAP_MARK: "1"}
     try:
         payload = smoke_runner(timeout, env)
     except Exception as err:  # noqa: BLE001 - one line, named, exit 1

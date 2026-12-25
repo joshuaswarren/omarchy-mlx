@@ -98,13 +98,13 @@ def ane_result(rc, result, mac):
     # answer is absent/match/mismatch/unavailable (tools/ane_smoke.py).
     answer = result.get('ane')
     if answer == 'absent':
-        summary.update(status='absent', reason=result.get('error'))
+        summary.update(status='absent', reason='ane_absent')
         return summary
     if answer == 'unavailable':
-        summary.update(status='unavailable', reason=result.get('error'))
+        summary.update(status='unavailable', reason='ane_unavailable')
         return summary
     if answer == 'mismatch':
-        summary.update(status='fail', reason=result.get('error'))
+        summary.update(status='fail', reason='ane_mismatch')
         return summary
     if answer == 'match':
         calls = result.get('calls')
@@ -495,7 +495,8 @@ def run(args, work, mac, env, r):
     code = 'import mlx.core as mx; mx.set_default_device(mx.gpu); exec(open("correctness.py").read())'
     rc, out = command([py, '-c', code], env, 100, BENCH.parent)
     failed = correctness_checks(rc, out, r)
-    ane = [py, BENCH.parent / 'coreml_smoke.py'] if mac else ['omarchy-ane-smoke']
+    ane = [py, BENCH.parent / 'coreml_smoke.py'] if mac else \
+        [str(Path(py).parent / 'omarchy-ane-smoke'), '--timeout', '60']
     rc, out = command(ane, env, 105, work)
     r['ane'] = ane_result(rc, read_json(out), mac)
     if rc not in (0, 1, 2, 127):
