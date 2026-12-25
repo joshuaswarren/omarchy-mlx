@@ -149,9 +149,21 @@ def ab_report(pairs_path):
     verdict = []
     for key in sorted(pairs):
         ds = pairs[key]
+        group_digest = None
         for d in ds:
-            assert d.get("ctl_digest") == d.get("cand_digest"), (
-                f"digest mismatch in pair: {d}")
+            # a pair only means something when its two arms produced the same
+            # records; never an assert - `python -O` would strip the guard and
+            # a mismatched pair would reach the verdict unchecked
+            if d.get("ctl_digest") != d.get("cand_digest"):
+                raise ValueError(f"digest mismatch in pair: {d}")
+            # pairs pooled into one median must all have observed the same
+            # records: a group mixing digests pools unlike outputs and would
+            # still print the first pair's digest as the group's
+            if group_digest is None:
+                group_digest = d.get("ctl_digest")
+            elif d.get("ctl_digest") != group_digest:
+                raise ValueError(
+                    f"pairs pooled at {key} observed different records: {d}")
         deltas = [d["delta_pct"] for d in ds]
         ctl = [d["ctl_tps"] for d in ds]
         cand = [d["cand_tps"] for d in ds]

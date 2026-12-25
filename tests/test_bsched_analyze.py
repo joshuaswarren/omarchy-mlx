@@ -176,11 +176,29 @@ class AbReportTests(unittest.TestCase):
             with self.assertRaises(json.JSONDecodeError):
                 analyze.ab_report(str(p))
 
-    def test_digest_mismatch_inside_a_pair_is_loud(self):
+    def test_digest_mismatch_inside_a_pair_refuses(self):
+        """A pair whose arms produced different records is corrupt data, so it
+        is a hard refuse - and an explicit one, since `python -O` strips assert
+        statements and would let the pair reach the verdict."""
         bad = pair(2.0)
         bad["cand_digest"] = "x" * 64
-        with self.assertRaises(AssertionError):
+        with self.assertRaises(ValueError):
             ab_output([bad])
+
+    def test_pairs_pooling_different_digests_refuse(self):
+        """Each pair may be internally consistent while the group mixes two
+        different outputs; pooling them into one median is just as invalid as
+        a single mismatched pair."""
+        a = pair(2.0, i=0)
+        b = pair(2.1, i=1)
+        b["ctl_digest"] = b["cand_digest"] = "y" * 64
+        with self.assertRaises(ValueError):
+            ab_output([a, b])
+
+    def test_groups_with_a_uniform_digest_still_pass(self):
+        good = [pair(2.0, i=i) for i in range(5)]
+        out = ab_output(good)
+        self.assertIn("PASS-candidate", out)
 
     def test_bar_is_at_least_one_point_five_disjoint_and_five_pairs(self):
         at_bar = [pair(1.5, i=i) for i in range(5)]
