@@ -12,6 +12,13 @@ class DecodeProfileRefusalTests(unittest.TestCase):
     def test_a_period_ns_a_float_cannot_hold_is_named_not_a_traceback(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            header = root / "compute.h"
+            header.write_text(
+                "enum class ComputeKernel : uint16_t {\n"
+                "  MatmulVecBF16,\n"
+                "};\n",
+                encoding="utf-8",
+            )
             windows = root / "windows.jsonl"
             windows.write_text('{"prompt":true,"start_monotonic":0}\n', encoding="utf-8")
             profile = root / "profile.jsonl"
@@ -21,7 +28,8 @@ class DecodeProfileRefusalTests(unittest.TestCase):
             )
             result = subprocess.run(
                 [sys.executable, str(REPO_ROOT / "tools/analyze_decode_profile.py"),
-                 "--profile", str(profile), "--windows", str(windows)],
+                 "--profile", str(profile), "--windows", str(windows),
+                 "--compute-h", str(header)],
                 capture_output=True, text=True,
             )
         self.assertNotEqual(result.returncode, 0)
@@ -32,6 +40,13 @@ class DecodeProfileRefusalTests(unittest.TestCase):
     def test_a_bool_period_ns_is_refused_not_counted_as_one(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
+            header = root / "compute.h"
+            header.write_text(
+                "enum class ComputeKernel : uint16_t {\n"
+                "  MatmulVecBF16,\n"
+                "};\n",
+                encoding="utf-8",
+            )
             windows = root / "windows.jsonl"
             windows.write_text('{"prompt":true,"start_monotonic":0}\n', encoding="utf-8")
             profile = root / "profile.jsonl"
@@ -39,7 +54,8 @@ class DecodeProfileRefusalTests(unittest.TestCase):
                 '{"k":"meta","period_ns":true,"valid_bits":64}\n', encoding="utf-8")
             result = subprocess.run(
                 [sys.executable, str(REPO_ROOT / "tools/analyze_decode_profile.py"),
-                 "--profile", str(profile), "--windows", str(windows)],
+                 "--profile", str(profile), "--windows", str(windows),
+                 "--compute-h", str(header)],
                 capture_output=True, text=True,
             )
         self.assertNotEqual(result.returncode, 0)
