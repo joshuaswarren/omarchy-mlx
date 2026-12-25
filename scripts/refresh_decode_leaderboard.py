@@ -6,8 +6,10 @@ each cited receipt exists in omarchy-mplus-private/receipts/ (or omarchy-mlx
 receipts/, or an absolute path), spot-checks that the cited decode numbers
 appear in the receipt text for verify=1 rows (a presence check — it does not
 prove the two arms form a matched pair), ranks by Linux/macOS ratio
-ascending, rewrites the table between the LEADERBOARD markers, and verifies
-prose "row (N)" references against the rendered ranks.
+ascending, rewrites the table between the LEADERBOARD markers, verifies
+prose "row (N)" references against the rendered ranks, and applies the
+same receipt-existence check to receipts/ citations in prose and
+footnotes outside the markers.
 
 Usage: scripts/refresh_decode_leaderboard.py [--check]
   --check   verify + report only; exit 1 on any drift (missing receipt,
@@ -104,6 +106,15 @@ def main():
                     problems.append(
                         f"{DOC}: \"row ({rank})\" names {r['mac']} but it ranks {i}")
                 break
+    # Footnotes and prose cite receipts too; apply the same existence check
+    # as TSV rows so an unverifiable citation cannot pass --check.
+    for m in re.finditer(r"receipts/[\w./-]+", prose):
+        cite_in_prose = m.group(0).rstrip(".,;:!?)")
+        if not cite_in_prose.removeprefix("receipts/").rstrip("/"):
+            continue  # template text like `receipts/...`, not a citation
+        if receipt_path(cite_in_prose) is None:
+            problems.append(
+                f"{DOC}: prose cites missing receipt: {cite_in_prose}")
     new = doc[:doc.index(BEGIN)] + BEGIN + "\n" + "\n".join(out) + "\n" \
         + doc[doc.index(END):]
     if check:
