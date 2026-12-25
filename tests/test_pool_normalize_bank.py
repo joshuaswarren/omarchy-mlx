@@ -95,6 +95,18 @@ class TestBf16Kernel(unittest.TestCase):
             self.assertEqual(pooled[i], pnb.bf16_add(bits[i],
                                                      bits[i ^ 8]))
 
+    def test_pool_rejects_rows_that_cannot_pair_at_distance_8(self):
+        """Regression (w17): an 8-lane row raised IndexError because
+        lane i ^ 8 lands outside the row. Rows must be a non-zero
+        multiple of 16 lanes."""
+        with self.assertRaises(ValueError):
+            pnb.pool_row_unfused([pnb.BF16_ONE] * 8)
+        with self.assertRaises(ValueError):
+            pnb.pool_row_unfused([])
+        # 16 lanes is the minimum legal shape.
+        pooled = pnb.pool_row_unfused([pnb.BF16_ONE] * 16)
+        self.assertEqual(len(pooled), 16)
+
 
 class TestParityContract(unittest.TestCase):
     """The fusion must be bit-identical: storage changes, not math."""

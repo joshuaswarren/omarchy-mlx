@@ -21,14 +21,16 @@ The contract is device-agnostic and runs model-free:
    - ``portable`` — the scalar portable tier (Quench: FP32
      ``simd_shuffle``).
 
-2. For every (group, tier) case, pre-fill the output buffer with a
-   poison sentinel (``0xff`` at startup; tuning microbenches use the
-   ``0xa5`` / bitwise-NOT pair), dispatch the case, and require the
-   result to match a CPU-computed reference *byte for byte*. A buffer
-   that still carries sentinel bytes did not get written (a silently
-   skipped fallback); any other wrong byte is silent corruption. Both
-   fail the case — the poison makes "quietly wrong" impossible to
-   ship as "fast".
+2. For every (group, tier) case, allocate the output buffer here and
+   pre-fill it with a poison sentinel (``0xff`` at startup; tuning
+   microbenches use the ``0xa5`` / bitwise-NOT pair), then hand it to
+   the dispatcher to fill IN PLACE, and require the result to match a
+   CPU-computed reference *byte for byte*. The module owns the
+   buffer, so a dispatcher that never writes leaves sentinel bytes
+   behind (a silently skipped fallback) and a dispatcher that reuses
+   its own stale bytes cannot fake a pass; any other wrong byte is
+   silent corruption. Both failures are verdicts — the poison makes
+   "quietly wrong" impossible to ship as "fast".
 
 3. Selection (Quench's exact rules): a passing native tier keeps
    priority. A failing native tier promotes ``block-8x8`` only when
@@ -98,6 +100,7 @@ __all__ = [
     "select_backend",
     "select_shared_layout",
     "cache_key",
+    "decisions_stable_under_alternation",
     "startup_decision",
     "report",
 ]
@@ -261,14 +264,20 @@ def run_case(decision: Decision, dispatch, sentinel_byte: int = POISON_STARTUP,
              elapsed_us: float = 0.0) -> CaseReport:
     """Poison, dispatch one case, and classify the produced bytes.
 
-    ``dispatch`` receives ``(group_id, tier, payload_bytes)`` and
-    returns the produced buffer. The injected callable owns all device
-    work; offline tests inject a CPU emulator.
+    The contract OWNS the output buffer: it is allocated here,
+    pre-filled with the sentinel, and handed to ``dispatch`` as
+    ``(group_id, tier, payload_bytes, buffer)`` for the dispatcher to
+    fill in place. A dispatcher that never writes leaves the sentinel
+    intact and fails as ``poison-left`` — a dispatcher that returns or
+    reuses its own bytes cannot sneak a stale pass past the poison.
+    The injected callable owns all device work; offline tests inject a
+    CPU emulator that writes the reference payload into the buffer.
     """
     sentinel = poison_sentinel(decision.payload_bytes, sentinel_byte)
-    produced = dispatch(decision.group_id, decision.tier,
-                        decision.payload_bytes)
-    verdict, first_bad = classify_case(decision.expected, bytes(produced),
+    buffer = bytearray(sentinel)
+    dispatch(decision.group_id, decision.tier, decision.payload_bytes,
+             buffer)
+    verdict, first_bad = classify_case(decision.expected, bytes(buffer),
                                        sentinel)
     return CaseReport(decision.group_id, decision.tier, verdict,
                       elapsed_us, first_bad)
@@ -290,6 +299,12 @@ def run_qualification(decisions: list[Decision], dispatch,
     tier dispatch order is ``TIERS`` on even groups and
     ``reversed(TIERS)`` on odd groups when ``alternate`` is set.
     Reports come back grouped by ``group_id`` then ``TIERS`` order.
+
+    To prove order-independence, run the whole plan twice with
+    opposite ``alternate`` values and require
+    ``decisions_stable_under_alternation(startup_decision(a),
+    startup_decision(b))`` — this module never assumes it on the
+    caller's behalf.
     """
     timings = timings or {}
     grouped: dict[int, dict[str, Decision]] = {}
@@ -379,15 +394,23 @@ def select_shared_layout(reports: list[CaseReport],
 
     Quench allows one layout for every group only when the block tier
     passed ALL groups and beat portable by more than 10% everywhere.
-    Returns ``TIER_BLOCK_8X8`` for a shared block layout,
-    ``TIER_PORTABLE`` for a shared portable layout, or ``None`` to
-    tell the caller to use the per-group decision instead.
+    Returns ``TIER_BLOCK_8X8`` for a shared block layout, or ``None``
+    to tell the caller to use the per-group decision instead.
+
+    A shared decision may only OVERRIDE groups whose native tier
+    failed: if any group's native tier passed, the answer is ``None``
+    so ``select_backend``'s per-group decision keeps native there.
+    In particular a healthy machine where every tier passes never
+    gets demoted to the portable tier by this shortcut.
     """
     timings = timings or {}
     by_group: dict[int, dict[str, CaseReport]] = {}
     for r in reports:
         by_group.setdefault(r.group_id, {})[r.tier] = r
     if not by_group:
+        return None
+    if any(tiers.get(TIER_NATIVE) is not None and tiers[TIER_NATIVE].passed
+           for tiers in by_group.values()):
         return None
 
     def _all_pass(tier: str) -> bool:
@@ -415,7 +438,10 @@ def select_shared_layout(reports: list[CaseReport],
                 break
         if margins_ok:
             return TIER_BLOCK_8X8
-    return TIER_PORTABLE
+    # Native failed everywhere but block-8x8 did not win shared: the
+    # per-group decision (block where it won, portable elsewhere) is
+    # strictly better than forcing portable everywhere.
+    return None
 
 
 def cache_key(version: str, gpu: str, os_build: str,
@@ -424,13 +450,18 @@ def cache_key(version: str, gpu: str, os_build: str,
 
     Mirrors Quench's key shape: contract version, GPU, OS build, and
     one content digest per candidate shader library, so any library
-    rebuild re-qualifies. Fields are joined with ``\\x1f`` and reject
-    control characters and the separator itself so keys cannot collide
-    by concatenation.
+    rebuild re-qualifies. Library entries are length-prefixed
+    (``len(name):name=digest``) so names containing ``=`` cannot
+    collide with values that do; fields are joined with ``\\x1f`` and
+    reject control characters so keys cannot collide by concatenation.
     """
+    if not library_digests:
+        raise ValueError("library digests must be non-empty (a key "
+                         "without digests would not re-qualify on a "
+                         "library rebuild)")
     fields = [version, gpu, os_build]
     fields.extend(
-        f"{name}={library_digests[name]}"
+        f"{len(name)}:{name}={library_digests[name]}"
         for name in sorted(library_digests))
     for f in fields:
         if not f or "\x1f" in f or any(ord(ch) < 0x20 for ch in f):
@@ -442,6 +473,20 @@ def cache_key(version: str, gpu: str, os_build: str,
                              "non-empty (a missing digest would break "
                              "re-qualification on rebuild)")
     return "\x1f".join(fields)
+
+
+def decisions_stable_under_alternation(
+        first: dict[int | str, str],
+        second: dict[int | str, str]) -> bool:
+    """Paired A/B check: two opposite-order runs must decide alike.
+
+    ``run_qualification(alternate=...)`` permutes the dispatch order;
+    exact-match verdicts must not depend on it. Run the whole plan
+    twice (``alternate=False`` then ``alternate=True``), build a
+    ``startup_decision`` mapping from each, and require this to hold —
+    mirroring Quench's reversed-round qualification runs.
+    """
+    return first == second
 
 
 def startup_decision(reports: list[CaseReport],
@@ -492,10 +537,12 @@ def report(group_reports: dict[int, str],
         "contract": CONTRACT_VERSION,
         "gpu": gpu,
         "os_build": os_build,
-        "host": "<redacted>",
         "groups": {str(g): t for g, t in sorted(group_reports.items())},
         "cases": cases,
     }
     if extra:
         payload.update(extra)
+    # The host is redacted LAST, unconditionally: this repository is
+    # public and `extra` never gets to name a host.
+    payload["host"] = "<redacted>"
     return payload

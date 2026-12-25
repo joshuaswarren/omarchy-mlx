@@ -85,14 +85,37 @@ class TestParityContract(unittest.TestCase):
     def test_accepted_flip_is_recorded_and_applied(self):
         base = _base([1.0, 2.0], ids=[10, 11])
         result = mtp.apply_correction(base, [5.0, -2.0])
-        # Corrected scores [6.0, 0.0]: argmax moves 1 -> 0; the win is
-        # the corrected margin over the base pick, 6.0 - 0.0 = 6.0.
-        self.assertEqual(result.token_ids, [10, 0])
+        # Corrected scores [6.0, 0.0]: argmax moves 1 -> 0; the token
+        # that lands in the output is candidate 0's OWN id, 10.
+        self.assertEqual(result.token_ids, [10, 10])
         self.assertEqual(len(result.flips), 1)
         flip = result.flips[0]
         self.assertEqual((flip.position, flip.base_id, flip.corrected_id),
-                         (1, 11, 0))
+                         (1, 11, 10))
         self.assertEqual(flip.margin, 6.0)
+
+    def test_flip_writes_token_not_score_index(self):
+        """Regression (w17): the corrected argmax INDEX used to be
+        stored as if it were a token id (ids [101, 205, 77] once
+        produced [101, 2, 77])."""
+        base = mtp.DraftProposal(mtp.DEPTH_BASE, [101, 205, 77],
+                                 [0.1, 0.9, 0.3])
+        result = mtp.apply_correction(base, [0.0, 0.0, 1.0])
+        # Corrected scores [0.1, 0.9, 1.3]: pick moves to candidate 2,
+        # whose token id is 77.
+        self.assertEqual(result.token_ids, [101, 77, 77])
+        self.assertEqual(result.flips[0].corrected_id, 77)
+
+    def test_default_ids_no_longer_hide_the_bug(self):
+        """With the default range ids the old bug was invisible; an
+        explicit non-identity token table must be the documented
+        behavior: the candidate's own token lands in the output."""
+        base = mtp.DraftProposal(mtp.DEPTH_BASE, [50, 60, 70, 80],
+                                 [1.0, 2.0, 3.0, 4.0])
+        # Corrected scores [1.0, 2.0, 9.0, 4.0]: the pick moves from
+        # candidate 3 to candidate 2, whose token id is 70.
+        result = mtp.apply_correction(base, [0.0, 0.0, 6.0, 0.0])
+        self.assertEqual(result.token_ids, [50, 60, 70, 70])
 
     def test_margin_gate_blocks_small_flips(self):
         base = _base([1.0, 2.0], ids=[10, 11])
@@ -106,9 +129,9 @@ class TestParityContract(unittest.TestCase):
         # Win exactly 2.0 must NOT flip at margin 2.0.
         result = mtp.apply_correction(base, [2.0, -1.0], margin=2.0)
         self.assertEqual(result.token_ids, [10, 11])
-        # One epsilon more flips.
+        # One epsilon more flips; candidate 0's token is 10.
         result = mtp.apply_correction(base, [2.001, -1.0], margin=2.0)
-        self.assertEqual(result.token_ids, [10, 0])
+        self.assertEqual(result.token_ids, [10, 10])
 
     def test_correction_rejects_depth2_base(self):
         depth2 = mtp.DraftProposal(mtp.DEPTH_CORRECTION, [0], [1.0])

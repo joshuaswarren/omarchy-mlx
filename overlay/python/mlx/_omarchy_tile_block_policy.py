@@ -22,17 +22,22 @@ reproduced on Omarchy hardware):
 Policy (this module, decoupled from
 ``_omarchy_tile_qualification`` by accepting verdict strings):
 
-- The 8x8 direct-block fallback exists only for the M1-M4 family
-  (Apple7-Apple10 in this repository's family vocabulary). M5/M6
-  parts are native-first: their wide per-vendor tier qualified live
-  in Quench, so the fallback is a qualification outcome there, not a
-  static policy (and M2/M3/M4 remain unverified on live hardware —
-  the policy selects for them, but nothing here claims it ran).
+- The 8x8 direct-block fallback exists only for chips the caller
+  marks ``nax=False`` (M1-M4 here). M5/M6 parts are native-first:
+  their wide per-vendor tier qualified live in Quench, so the
+  fallback is a qualification outcome there, not a static policy
+  (and M2/M3/M4 remain unverified on live hardware — the policy
+  selects for them, but nothing here claims it ran). Family is
+  decided solely by ``ChipSpec.nax``; the module does not depend on
+  how any other module maps arch numbers to marketing names.
 - A group falls back to 8x8 blocks only when the qualification
-  contract (``_omarchy_tile_qualification``) did NOT select the
-  native tier for that group. A policy override may force the
-  fallback for measurement builds, and the kill switch disables the
-  fallback entirely.
+  contract PASSED the block-8x8 tier for that group AND did not
+  select native, AND the active path spills. A group that qualified
+  portable or unqualified keeps that verdict — this policy never
+  resurrects a tier qualification demoted or rejected. A measurement
+  build may force the fallback where those conditions allow, and the
+  kill switch disables the fallback entirely (a block-qualified
+  group degrades to portable while debugging).
 - The fallback must keep the zero-spill envelope: a candidate block
   variant that spills, or exceeds the register/code-size envelope,
   is rejected and the group stays on the portable tier. Shipping a
@@ -158,29 +163,42 @@ def select_block_dispatch(chip: ChipSpec,
                           candidate_spill_bytes: int = BLOCK_8X8_SPILL_BYTES,
                           candidate_code_bytes: int = BLOCK_8X8_CODE_BYTES,
                           candidate_regs: int = BLOCK_8X8_REGS,
+                          block_passed: bool | None = None,
                           environ: dict[str, str] | None = None,
                           ) -> BlockDispatch:
     """Resolve one group's fallback decision with a full audit trail.
 
     ``qualification_tier`` is the tier the startup qualification
     contract selected for this group (``native``, ``block-8x8``,
-    ``portable``, or ``unqualified``). The fallback triggers only
-    when the active path leaves the zero-spill envelope; the
-    candidate 8x8 variant must itself stay inside the envelope.
+    ``portable``, or ``unqualified``); ``block_passed`` says whether
+    the block-8x8 tier PASSED qualification for the group (default:
+    derived, true only when the qualification picked ``block-8x8``).
+    This policy never overrides a tier decision qualification made:
+    a group that qualified portable stays there unless the block tier
+    itself passed qualification AND the active path spills; a group
+    that qualified unqualified (no passing tier at all) stays
+    unqualified — the caller must refuse its fast path. Spill is the
+    only active-path trigger — the emulated 16x32 cliff this policy
+    exists to avoid is spill, not raw code size; code-size/register
+    checks still guard the CANDIDATE 8x8 variant. The fallback
+    triggers only on M1-M4 chips, and the candidate 8x8 variant must
+    itself stay inside the zero-spill envelope.
     """
     env = os.environ if environ is None else environ
+    if block_passed is None:
+        block_passed = qualification_tier == TIER_BLOCK_8X8
 
     if block_8x8_kill_switch(env):
+        tier = TIER_NATIVE if qualification_tier == TIER_NATIVE \
+            else TIER_PORTABLE
         return BlockDispatch(
-            qualification_tier if qualification_tier else TIER_PORTABLE,
-            None, None, False,
-            "kill switch MLX_OMARCHY_NO_BLOCK_8X8 disables the fallback")
+            tier, None, None, False,
+            "kill switch MLX_OMARCHY_NO_BLOCK_8X8: the 8x8 fallback "
+            "is never selected (a block-qualified group degrades to "
+            "portable while debugging)")
 
     forced = block_8x8_force_flag(env)
     active_spills = spill_bytes_per_thread > BLOCK_8X8_SPILL_BYTES
-    active_breaches = (active_spills
-                       or code_bytes > BLOCK_8X8_CODE_BYTES
-                       or regs > BLOCK_8X8_REGS)
 
     if not is_fallback_family(chip):
         return BlockDispatch(
@@ -189,20 +207,31 @@ def select_block_dispatch(chip: ChipSpec,
             "wide per-vendor tier stays primary (native-first)")
 
     if qualification_tier == TIER_NATIVE:
-        if not forced:
-            return BlockDispatch(
-                TIER_NATIVE, None, None, not active_breaches,
-                "native tier passed qualification; keeping priority")
         return BlockDispatch(
-            TIER_NATIVE, None, None, not active_breaches,
-            "forced flag cannot override a passing native tier")
+            TIER_NATIVE, None, None, not active_spills,
+            "forced flag cannot override a passing native tier"
+            if forced else
+            "native tier passed qualification; keeping priority")
 
-    needs_fallback = active_breaches or forced
+    if qualification_tier == "unqualified":
+        # An unqualified group has no passing fast tier at all: the
+        # caller must refuse the fast path for it (exact compatibility
+        # error upstream). No policy input may hand it block-8x8.
+        return BlockDispatch(
+            "unqualified", None, None, False,
+            "no tier passed qualification for this group; the caller "
+            "must refuse the fast path regardless of spill state")
+
+    needs_fallback = (block_passed and qualification_tier != TIER_NATIVE
+                      and (active_spills or forced))
 
     if not needs_fallback:
         return BlockDispatch(
             qualification_tier, None, None, False,
-            "no zero-spill envelope breach and forced fallback flag "
+            ("block-8x8 did not pass qualification for this group; "
+             "keeping " + (qualification_tier or "portable"))
+            if not block_passed else
+            "no spill on the active path and forced fallback flag "
             "not set; keeping "
             f"{qualification_tier or 'portable'}")
 

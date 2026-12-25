@@ -11,27 +11,33 @@ materializing per-dispatch pooled copies.
 
 Quench's measured receipts for that fusion (external, WB #359):
 
-- ``0 / 131,072`` BF16 bit diffs against the unfused path — the fused
-  path is bit-identical, which is the parity contract below;
+- ``0 / 131,072`` BF16 bit diffs against the unfused path on the M5
+  Max GPU kernel — external evidence this module's list-level parity
+  does not reproduce or replace;
 - KV + indexer memory at 131K context cut by 81.25 MiB (89.375 MiB,
   reported as 89.38, with MTP resident);
 - block-pooling dispatches halved, 20 -> 10.
 
 This module provides the offline reference: both data layouts over a
 deterministic integer-domain BF16 arithmetic kernel, the parity
-checker, the dispatch accounting, and the memory accounting. The GPU
-kernel itself is not part of this change (nothing here has run on a
-GPU); the reference exists so the later kernel port has a bit-exact
-oracle and an audited envelope.
+checker, the dispatch accounting, and the memory accounting. Read its
+parity result honestly: both layouts here call the SAME three Python
+functions, so the 0-diff parity proves only that the two storage
+layouts share one arithmetic and one reduction order — it is NOT
+evidence about any future GPU kernel. Quench's GPU-level 0-bit receipt
+stays external (WB #359); a later kernel port must produce its own
+bit-exact receipt, using this module only as the arithmetic and
+layout reference. Nothing here has run on a GPU.
 
-The memory-savings path: ``savings_bytes`` fits the two reported
-receipt points with a linear per-token model (650 B/token, plus
-65 B/token when the MTP bank stays resident). That model reproduces
-both receipt numbers exactly at 131,072 tokens and is an
-extrapolation aid for sizing, not an independent measurement; the
-helper's own buffer accounting (``intermediate_bytes_saved``) covers
-only the per-row intermediate copies this layout removes, which is
-the part a kernel port can claim directly.
+The memory-savings path: ``savings_bytes`` is a line through the
+origin whose slopes are pinned one-per-receipt — 650 B/token plain,
+plus 65 B/token with the MTP bank resident, one receipt point each.
+It reproduces both receipt numbers exactly at 131,072 tokens by
+construction and is an extrapolation aid for sizing, not an
+independent measurement or a two-point fit; the helper's own buffer
+accounting (``intermediate_bytes_saved``) covers only the per-row
+intermediate copies this layout removes, which is the part a kernel
+port can claim directly.
 """
 
 from __future__ import annotations
@@ -98,13 +104,20 @@ def bf16_div(a: int, b: int) -> int:
 
 
 def pool_row_unfused(row: list[int]) -> list[int]:
-    """One 32-lane xor-8 pooling pass, written to its own buffer.
+    """One xor-8 pooling pass over a whole number of 16-lane pairs.
 
     Lane ``i`` combines with lane ``i ^ POOL_XOR_MASK`` (the
-    ``simd_shuffle_xor(v, 8)`` shape). The pass runs twice per pair in
-    the reference so the unfused path materializes a full pooled copy
-    — exactly the intermediate buffer the fused path removes.
+    ``simd_shuffle_xor(v, 8)`` shape); a row shorter than 16 lanes
+    would pair a lane with a nonexistent one 8 lanes away, so lane
+    counts must be non-zero multiples of ``2 * POOL_XOR_MASK``
+    (production rows are ``LANES`` = 32). The pass runs once per lane
+    in the reference so the unfused path materializes a full pooled
+    copy — exactly the intermediate buffer the fused path removes.
     """
+    if not len(row) or len(row) % (2 * POOL_XOR_MASK):
+        raise ValueError(
+            "pool rows need a non-zero multiple of "
+            f"{2 * POOL_XOR_MASK} lanes, got {len(row)}")
     return [bf16_add(row[i], row[i ^ POOL_XOR_MASK]) for i in
             range(len(row))]
 

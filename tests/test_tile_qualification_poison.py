@@ -132,7 +132,11 @@ class TestRunCase(unittest.TestCase):
     def test_emulated_correct_dispatch_passes(self):
         payload = qual.integer_payload([7, 8, 9])
         case = _decision(3, qual.TIER_NATIVE, payload)
-        report = qual.run_case(case, lambda g, t, n: payload)
+
+        def dispatch(g, t, n, buffer):
+            buffer[:] = payload
+
+        report = qual.run_case(case, dispatch)
         self.assertTrue(report.passed)
         self.assertEqual(report.group_id, 3)
         self.assertEqual(report.tier, qual.TIER_NATIVE)
@@ -140,20 +144,19 @@ class TestRunCase(unittest.TestCase):
     def test_unwritten_dispatch_reports_poison_left(self):
         payload = qual.integer_payload([7, 8, 9])
         case = _decision(0, qual.TIER_BLOCK_8X8, payload)
-        report = qual.run_case(
-            case, lambda g, t, n: qual.poison_sentinel(n))
+        report = qual.run_case(case, lambda g, t, n, buffer: None)
         self.assertEqual(report.verdict, qual.VERDICT_POISON_LEFT)
         self.assertFalse(report.passed)
 
     def test_corrupting_dispatch_reports_mismatch(self):
         payload = qual.integer_payload([7, 8, 9])
-        corrupt = bytearray(payload)
-        corrupt[0] ^= 0x01
 
-        def dispatch(g, t, n):
+        def dispatch(g, t, n, buffer):
             # Prove the dispatch ran and wrote, just wrongly.
-            self.assertEqual((g, t, n), (0, qual.TIER_BLOCK_8X8, len(payload)))
-            return bytes(corrupt)
+            self.assertEqual((g, t, n),
+                             (0, qual.TIER_BLOCK_8X8, len(payload)))
+            buffer[:] = payload
+            buffer[0] ^= 0x01
 
         report = qual.run_case(_decision(0, qual.TIER_BLOCK_8X8, payload),
                                dispatch)
@@ -163,8 +166,38 @@ class TestRunCase(unittest.TestCase):
         payload = qual.integer_payload([1, 2])
         case = _decision(1, qual.TIER_PORTABLE, payload)
         report = qual.run_case(
-            case, lambda g, t, n: qual.poison_sentinel(n, 0x5A), 0x5A)
+            case, lambda g, t, n, buffer: None, 0x5A)
         self.assertEqual(report.verdict, qual.VERDICT_POISON_LEFT)
+
+    def test_buffer_arrives_pre_poisoned(self):
+        """The contract owns the buffer: dispatch gets sentinel bytes."""
+        payload = qual.integer_payload([1, 2])
+        seen = {}
+
+        def dispatch(g, t, n, buffer):
+            seen["contents"] = bytes(buffer)
+
+        qual.run_case(_decision(1, qual.TIER_PORTABLE, payload), dispatch)
+        self.assertEqual(seen["contents"], qual.poison_sentinel(len(payload)))
+
+    def test_stale_buffer_cannot_fake_a_pass(self):
+        """A dispatcher returning its own old bytes must NOT pass.
+
+        Regression for the w17 finding: the old protocol let a
+        dispatcher return a buffer that was never poisoned, so a
+        kernel writing nothing reused the previous run's bytes and
+        passed. The contract-owned poisoned buffer makes that a
+        poison-left failure.
+        """
+        payload = qual.integer_payload([1, 2, 3])
+
+        def stale_dispatcher(g, t, n, buffer):
+            return payload  # ignores the poisoned buffer entirely
+
+        report = qual.run_case(_decision(0, qual.TIER_NATIVE, payload),
+                               stale_dispatcher)
+        self.assertEqual(report.verdict, qual.VERDICT_POISON_LEFT)
+        self.assertFalse(report.passed)
 
 
 class TestRunQualificationPlan(unittest.TestCase):
@@ -181,10 +214,11 @@ class TestRunQualificationPlan(unittest.TestCase):
                                     qual.TIER_PORTABLE)):
         order = []
 
-        def dispatch(group, tier, nbytes):
+        def dispatch(group, tier, nbytes, buffer):
             order.append((group, tier))
-            payload = qual.integer_payload([group, group + 1, group + 2])
-            return payload if tier in ok else qual.poison_sentinel(nbytes)
+            if tier in ok:
+                buffer[:] = qual.integer_payload([group, group + 1,
+                                                  group + 2])
 
         return dispatch, order
 
@@ -340,21 +374,60 @@ class TestSelectSharedLayout(unittest.TestCase):
         timings[(7, qual.TIER_BLOCK_8X8)] = 0.95  # only 5%: under 10%
         chosen = qual.select_shared_layout(
             self._all_groups_reports(block_ok_all=True), timings)
-        self.assertEqual(chosen, qual.TIER_PORTABLE)
+        # Native failed everywhere and block-8x8 did not win shared:
+        # the per-group decision decides, never a forced portable.
+        self.assertIsNone(chosen)
 
     def test_exactly_ten_percent_is_not_enough(self):
         timings = self._fast_block_timings()
         timings[(3, qual.TIER_BLOCK_8X8)] = 0.90  # exactly 10%
         chosen = qual.select_shared_layout(
             self._all_groups_reports(block_ok_all=True), timings)
-        self.assertEqual(chosen, qual.TIER_PORTABLE)
+        self.assertIsNone(chosen)
 
     def test_block_failing_one_group_rejects_shared(self):
         chosen = qual.select_shared_layout(
             self._all_groups_reports(block_ok_all=True,
                                      block_slow_group=5),
             self._fast_block_timings())
-        self.assertEqual(chosen, qual.TIER_PORTABLE)
+        self.assertIsNone(chosen)
+
+    def test_passing_native_anywhere_blocks_shared_shortcut(self):
+        """Regression for the w17 finding: a shared decision must not
+        take a passing native tier away. All three tiers pass, block
+        only 2% faster: the healthy machine stays native."""
+        reports = []
+        timings = {}
+        for group in range(qual.GROUP_COUNT):
+            for tier, ok in ((qual.TIER_NATIVE, True),
+                             (qual.TIER_BLOCK_8X8, True),
+                             (qual.TIER_PORTABLE, True)):
+                reports.append(qual.CaseReport(
+                    group, tier,
+                    qual.VERDICT_PASS if ok else qual.VERDICT_POISON_LEFT))
+            timings[(group, qual.TIER_BLOCK_8X8)] = 0.98
+            timings[(group, qual.TIER_PORTABLE)] = 1.0
+            timings[(group, qual.TIER_NATIVE)] = 1.0
+        self.assertIsNone(qual.select_shared_layout(reports, timings))
+        decision = qual.startup_decision(reports, timings)
+        self.assertEqual(decision["layout"], "mixed")
+        self.assertEqual(
+            {decision[g] for g in range(qual.GROUP_COUNT)},
+            {qual.TIER_NATIVE})
+
+    def test_passing_native_with_fast_block_stays_native_per_group(self):
+        """Block 20% faster but native passing: per-group keeps native."""
+        reports = []
+        timings = {}
+        for group in range(qual.GROUP_COUNT):
+            for tier in qual.TIERS:
+                reports.append(qual.CaseReport(group, tier,
+                                               qual.VERDICT_PASS))
+            timings[(group, qual.TIER_BLOCK_8X8)] = 0.80
+            timings[(group, qual.TIER_PORTABLE)] = 1.0
+        self.assertIsNone(qual.select_shared_layout(reports, timings))
+        decision = qual.startup_decision(reports, timings)
+        self.assertEqual(decision[0], qual.TIER_NATIVE)
 
     def test_portable_not_passing_everywhere_gives_none(self):
         chosen = qual.select_shared_layout(
@@ -399,6 +472,38 @@ class TestCacheKey(unittest.TestCase):
             qual.cache_key("v", "gpu\n", "os", {})
         with self.assertRaises(ValueError):
             qual.cache_key("v", "gpu", "os", {"lib": ""})
+
+    def test_equals_in_name_cannot_collide_with_value(self):
+        """Regression: `{"a=b": "c"}` and `{"a": "b=c"}` once produced
+        the same joined field `a=b=c`. Length-prefixed names differ."""
+        a = qual.cache_key("v", "gpu", "os", {"a=b": "c"})
+        b = qual.cache_key("v", "gpu", "os", {"a": "b=c"})
+        self.assertNotEqual(a, b)
+
+    def test_empty_digest_map_rejected(self):
+        """Regression: a key without digests would survive a library
+        rebuild without re-qualifying."""
+        with self.assertRaises(ValueError):
+            qual.cache_key("v", "gpu", "os", {})
+
+
+class TestReportRedaction(unittest.TestCase):
+    def test_extra_cannot_override_redacted_host(self):
+        """Regression: `extra` merged after the host field used to let
+        a caller un-redact the host. Redaction is applied last."""
+        payload = qual.report({0: qual.TIER_NATIVE}, [],
+                              extra={"host": "omarchy-lab-3"})
+        self.assertEqual(payload["host"], "<redacted>")
+
+
+class TestAlternationStability(unittest.TestCase):
+    def test_helper_compares_full_decisions(self):
+        a = {0: qual.TIER_NATIVE, "layout": "mixed"}
+        self.assertTrue(
+            qual.decisions_stable_under_alternation(a, dict(a)))
+        self.assertFalse(
+            qual.decisions_stable_under_alternation(
+                a, {0: qual.TIER_PORTABLE, "layout": "mixed"}))
 
 
 def qual_cache_key_args():

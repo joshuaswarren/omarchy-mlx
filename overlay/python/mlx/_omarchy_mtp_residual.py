@@ -159,10 +159,15 @@ def apply_correction(base: DraftProposal, residual: list[float],
         win = (corrected_scores[corrected_best]
                - corrected_scores[base_best])
         if win > margin:
-            position = min(base_best, len(base_ids) - 1)
-            out_ids[position] = corrected_best
+            # The correction moves the pick to candidate
+            # ``corrected_best``; the token that lands in the output is
+            # that candidate's OWN token id, never the candidate index
+            # (``DraftProposal`` keeps ids and scores aligned, so the
+            # index is valid for ``token_ids`` too).
+            position = base_best
+            out_ids[position] = base_ids[corrected_best]
             flips.append(CorrectionFlip(position, base_ids[position],
-                                        corrected_best, win))
+                                        base_ids[corrected_best], win))
     return CorrectionResult(out_ids, flips)
 
 
