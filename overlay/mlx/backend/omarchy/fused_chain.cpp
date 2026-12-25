@@ -1967,6 +1967,358 @@ struct EagerFusionState {
     sdpa_online_rope_su_roles.clear();
     sdpa_online_rope_roles.clear();
   }
+
+  // Drop the planner's array handles on plans that reached a terminal
+  // state. Claim checks early-return on done/failed before reading the
+  // stashed nodes, so the refs are dead weight once a plan fires: each
+  // is a strong array copy and holds its buffer live (and counted) until
+  // reset() at scope end. Releasing at fire lets the buffers die at last
+  // use like unclaimed nodes; the batch binding keeps them physically
+  // alive until submit regardless (issue #1385: +0.6 GB at 512-token
+  // prefill on 4B). Runs once per tape node. slice_update_pairs,
+  // sdpa_transpose_folds (self-releasing) and elem_chains are excluded:
+  // the first re-pends for replay, the chains own their own lifecycle.
+  void release_completed() {
+    const array dead(0.0f);
+    auto release = [&dead](array& a) { a = dead; };
+    auto release_opt = [&dead](std::optional<array>& a) {
+      if (a) {
+        a = dead;
+      }
+    };
+    auto release_window = [&release](KvDirectWindow& w) {
+      release(w.node);
+      release(w.base);
+    };
+    for (auto& pair : add_norm_pairs) {
+      if (pair.state == AddNormPair::State::done ||
+          pair.state == AddNormPair::State::failed) {
+        pair.nodes.fill(dead);
+      }
+    }
+    for (auto& fold : norm_adds) {
+      if (fold.state == NormAddFold::State::done ||
+          fold.state == NormAddFold::State::failed) {
+        release(fold.pre);
+        release(fold.add);
+        release_opt(fold.norm);
+      }
+    }
+    for (auto& pair : norm_norm_pairs) {
+      if (pair.state == NormNormPair::State::done ||
+          pair.state == NormNormPair::State::failed) {
+        pair.nodes.fill(dead);
+      }
+    }
+    for (auto& pair : cast_norm_pairs) {
+      if (pair.state == CastNormPair::State::done ||
+          pair.state == CastNormPair::State::failed) {
+        pair.nodes.fill(dead);
+      }
+    }
+    for (auto& pair : rope_pairs) {
+      if (pair.state == RopePair::State::done ||
+          pair.state == RopePair::State::failed) {
+        pair.nodes.fill(dead);
+      }
+    }
+    for (auto& fold : rope_norms) {
+      if (fold.state == RopeNormFold::State::done ||
+          fold.state == RopeNormFold::State::failed) {
+        release(fold.norm);
+        release(fold.rope);
+        release_opt(fold.view);
+        release(fold.x);
+        release(fold.w);
+      }
+    }
+    for (auto& fold : prologue_folds) {
+      if (fold.state == PrologueFold::State::done ||
+          fold.state == PrologueFold::State::failed) {
+        release(fold.quant);
+        release(fold.ids);
+        release(fold.w);
+        release(fold.scales);
+        release(fold.biases);
+        for (auto& step : fold.replay) {
+          release(step.node);
+          step.inputs.clear();
+        }
+        fold.replay.clear();
+        release_opt(fold.norm_out);
+        release_opt(fold.norm_weight);
+      }
+    }
+    for (auto& fold : gdn_ba_folds) {
+      if (fold.state == GdnInProjBaFold::State::done ||
+          fold.state == GdnInProjBaFold::State::failed) {
+        release(fold.a_node);
+        fold.a_inputs.clear();
+        release(fold.b_node);
+        fold.b_inputs.clear();
+      }
+    }
+    for (auto& group : gemv_groups) {
+      if (group.state == GemvGroup::State::done ||
+          group.state == GemvGroup::State::failed) {
+        for (auto& m : group.members) {
+          release(m.node);
+          release_opt(m.epilogue);
+          release_opt(m.addend);
+          if (m.sum_window) {
+            release_window(*m.sum_window);
+          }
+          if (m.out_view) {
+            release(m.out_view->parent);
+          }
+        }
+        release_opt(group.swiglu_out);
+        if (group.outgate) {
+          release(group.outgate->gate);
+          release(group.outgate->out);
+          release(group.outgate->x);
+        }
+        if (group.res_norm) {
+          release(group.res_norm->out);
+          release(group.res_norm->weight);
+        }
+        if (group.rope_epi) {
+          for (auto* side : {&group.rope_epi->q, &group.rope_epi->k}) {
+            release(side->rope);
+            side->view_chain.clear();
+            if (side->window) {
+              release_window(*side->window);
+            }
+          }
+        }
+      }
+    }
+    for (auto& group : dense_gemv_groups) {
+      if (group.state == DenseGemvGroup::State::done ||
+          group.state == DenseGemvGroup::State::failed) {
+        group.nodes.clear();
+        release_opt(group.input);
+        for (auto& w : group.sum_windows) {
+          if (w) {
+            release_window(*w);
+          }
+        }
+      }
+    }
+    for (auto& fold : inkling_mg_batch_folds) {
+      if (fold.state == InklingMgBatchFold::State::done ||
+          fold.state == InklingMgBatchFold::State::failed) {
+        fold.plan.pre.fill(dead);
+        fold.plan.post.fill(dead);
+        for (auto& v : fold.plan.pre_in) {
+          v.clear();
+        }
+        for (auto& v : fold.plan.post_in) {
+          v.clear();
+        }
+      }
+    }
+    for (auto& plan : sdpa_online_rope_plans) {
+      if (plan.state == SdpaOnlineRopePlan::State::done ||
+          plan.state == SdpaOnlineRopePlan::State::failed) {
+        release(plan.q_rope);
+        release(plan.k_rope);
+        release(plan.sdpa);
+        release(plan.q_raw);
+        release(plan.k_raw);
+        release(plan.offset);
+        release_opt(plan.q_weight);
+        release_opt(plan.k_weight);
+        release_opt(plan.q_view);
+        release_opt(plan.k_view);
+        plan.q_rope_inputs.clear();
+        plan.k_rope_inputs.clear();
+      }
+    }
+    for (auto& fold : sdpa_outgate_folds) {
+      if (fold.fired) {
+        release(fold.plan.tail);
+        release(fold.plan.gate_src);
+      }
+    }
+    for (auto& fold : moe_wsum_folds) {
+      if (fold.state == MoeWeightedSumFold::State::done ||
+          fold.state == MoeWeightedSumFold::State::failed) {
+        release(fold.out);
+        release(fold.experts);
+        release(fold.scores);
+        release_opt(fold.addend);
+        fold.replay.clear();
+      }
+    }
+    for (auto& fold : moe_router_folds) {
+      if (fold.state == MoeRouterFold::State::done ||
+          fold.state == MoeRouterFold::State::failed) {
+        release(fold.logits);
+        release(fold.inds_out);
+        release(fold.scores_out);
+        for (auto& step : fold.pre_replay) {
+          release(step.node);
+          step.inputs.clear();
+        }
+        fold.pre_replay.clear();
+        fold.post_skips.clear();
+        release_opt(fold.router_x);
+        release_opt(fold.router_w);
+      }
+    }
+    for (auto& fold : geglu_folds) {
+      if (fold.state == GegluFold::State::done ||
+          fold.state == GegluFold::State::failed) {
+        release(fold.out);
+        release(fold.gate);
+        release_opt(fold.up);
+        fold.replay.clear();
+      }
+    }
+    for (auto& fold : unit_weight_folds) {
+      if (fold.state == UnitWeightFold::State::done ||
+          fold.state == UnitWeightFold::State::replayed) {
+        release(fold.add_node);
+        release(fold.base_w);
+        fold.inputs.clear();
+      }
+    }
+    for (auto& fold : gather_swiglu_folds) {
+      if (fold.state == GatherQmmSwigluFold::State::done ||
+          fold.state == GatherQmmSwigluFold::State::failed) {
+        release(fold.out);
+        release(fold.x);
+        release(fold.gate_w);
+        release(fold.gate_s);
+        release(fold.gate_b);
+        release(fold.up_w);
+        release(fold.up_s);
+        release(fold.up_b);
+        release_opt(fold.lhs);
+        release_opt(fold.rhs);
+        fold.replay.clear();
+      }
+    }
+    for (auto& fold : router_bf16w_folds) {
+      if (fold.state == Bf16RouterMatmulFold::State::done ||
+          fold.state == Bf16RouterMatmulFold::State::failed) {
+        release(fold.out);
+        release(fold.x);
+        release(fold.w);
+        fold.replay.clear();
+      }
+    }
+    for (auto& fold : gather_fp_swiglu_folds) {
+      if (fold.state == GatherFpSwigluFold::State::done ||
+          fold.state == GatherFpSwigluFold::State::failed) {
+        release(fold.gather_node);
+        fold.gather_inputs.clear();
+        release(fold.swiglu_node);
+      }
+    }
+    for (auto& fold : gather_fp_combine_folds) {
+      if (fold.state == GatherFpCombineFold::State::done ||
+          fold.state == GatherFpCombineFold::State::failed) {
+        release(fold.gather_node);
+        fold.gather_inputs.clear();
+        release(fold.combine_node);
+        release(fold.wt);
+        for (auto& step : fold.extra_replay) {
+          release(step.node);
+          step.inputs.clear();
+        }
+        fold.extra_replay.clear();
+      }
+    }
+    for (auto& fold : moe_combine_convres_folds) {
+      if (fold.state == MoeCombineConvResFold::State::done ||
+          fold.state == MoeCombineConvResFold::State::failed) {
+        release(fold.combine_node);
+        fold.combine_inputs.clear();
+        release(fold.conv_node);
+        for (auto& step : fold.gather_steps) {
+          release(step.node);
+          step.inputs.clear();
+        }
+        fold.gather_steps.clear();
+      }
+    }
+    for (auto& fold : qmm_convres_folds) {
+      if (fold.state == QmmConvResFold::State::done ||
+          fold.state == QmmConvResFold::State::failed) {
+        release(fold.qmm_node);
+        fold.qmm_inputs.clear();
+        release(fold.conv_node);
+      }
+    }
+    for (auto& fold : grouped_rms_folds) {
+      if (fold.state == GroupedRmsNormFold::State::done ||
+          fold.state == GroupedRmsNormFold::State::failed) {
+        release(fold.out);
+        release(fold.x);
+        release(fold.w_one);
+        release(fold.w);
+        for (auto& step : fold.replay) {
+          release(step.node);
+          step.inputs.clear();
+        }
+        fold.replay.clear();
+      }
+    }
+    for (auto& fold : norm_gated_folds) {
+      if (fold.state == NormGatedFold::State::done ||
+          fold.state == NormGatedFold::State::failed) {
+        release(fold.out);
+        release(fold.x);
+        release(fold.w);
+        release(fold.gate);
+        fold.replay.clear();
+      }
+    }
+    for (auto& fold : gather_wsum_folds) {
+      if (fold.state == GatherQmmWsumFold::State::done ||
+          fold.state == GatherQmmWsumFold::State::failed) {
+        release(fold.out);
+        release(fold.x);
+        release(fold.w);
+        release(fold.s);
+        release(fold.b);
+        release_opt(fold.lhs);
+        release(fold.rhs);
+        release(fold.scores);
+        release_opt(fold.shared_expert);
+        release_opt(fold.shared_gate);
+        release_opt(fold.hyper);
+        release_opt(fold.inject);
+        fold.replay.clear();
+      }
+    }
+    for (auto& fold : gdn_conv_folds) {
+      if (fold.state == GdnEagerConvFold::State::done ||
+          fold.state == GdnEagerConvFold::State::failed) {
+        release(fold.y_out);
+        release(fold.hf_out);
+        release_opt(fold.conv_state_out);
+        release(fold.conv_state);
+        release(fold.mixed_qkv);
+        release(fold.conv_w);
+        release(fold.a_in);
+        release(fold.b_in);
+        release(fold.A_log);
+        release(fold.dt_bias);
+        release(fold.h0);
+        release(fold.norm_gate);
+        release(fold.norm_w);
+        for (auto& step : fold.pre_replay) {
+          release(step.node);
+          step.inputs.clear();
+        }
+        fold.pre_replay.clear();
+        fold.post_skips.clear();
+      }
+    }
+  }
 };
 
 thread_local EagerFusionState* eager_state = nullptr;
@@ -16467,6 +16819,7 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
   if (!eager_state) {
     return false;
   }
+  eager_state->release_completed();
   if (role_prefilter_on &&
       eager_state->role_members.find(node.id()) == nullptr) {
     return false;
