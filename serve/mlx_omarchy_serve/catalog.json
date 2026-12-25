@@ -1365,7 +1365,7 @@
       "repo": "mlx-community/Qwen4-35B-A3B-4bit",
       "revision": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
       "kind": "chat",
-      "priority": 15,
+      "priority": 16,
       "recommended": false,
       "license": "apache-2.0",
       "quant": {
