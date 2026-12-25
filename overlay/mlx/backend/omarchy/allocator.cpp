@@ -335,9 +335,12 @@ void Device::upload_weights(
     // in tests. Every pending slot's copy must be covered by a synchronize
     // on the encoder that recorded it before the buffers are destroyed.
     for (size_t i = 0; i < weight_staging_ring_pending_.size(); ++i) {
-      if (weight_staging_ring_pending_[i] &&
-          weight_staging_ring_encoder_[i] != nullptr) {
-        weight_staging_ring_encoder_[i]->synchronize("inference weight upload");
+      if (weight_staging_ring_pending_[i]) {
+        if (auto enc = weight_staging_ring_encoder_[i].lock()) {
+          enc->synchronize("inference weight upload");
+        }
+        // An expired entry needs no synchronize: its destructor drained the
+        // recorded batch (clear_streams() or thread exit).
       }
     }
     weight_staging_ring_pending_count_ = 0;
@@ -362,19 +365,30 @@ void Device::upload_weights(
     const size_t slot = weight_staging_ring_cursor_ % slots;
     if (weight_staging_ring_pending_[slot]) {
       // This slot's previous chunk may still be read by the GPU from the
-      // mapped staging memory. Synchronize on the encoder that recorded it
-      // (committing its open batch and joining its completion timeline), so
-      // the host write below can never race that copy. One synchronize covers
-      // every pending slot, not just this one.
-      CommandEncoder* slot_encoder =
-          weight_staging_ring_encoder_[slot] != nullptr
-              ? weight_staging_ring_encoder_[slot]
-              : &encoder;
-      slot_encoder->synchronize("inference weight upload");
-      std::fill(weight_staging_ring_pending_.begin(),
-                weight_staging_ring_pending_.end(), char{0});
-      weight_staging_ring_pending_count_ = 0;
-      weight_staging_in_flight_ = false;
+      // mapped staging memory. Synchronize ONLY the encoder that recorded
+      // this slot (committing its open batch and joining its completion
+      // timeline) so the host write below can never race that copy, and
+      // clear only THIS slot's pending bit: other slots may still hold
+      // copies recorded by their own (not-yet-synchronized) encoders.
+      std::shared_ptr<CommandEncoder> slot_encoder =
+          weight_staging_ring_encoder_[slot].lock();
+      if (slot_encoder) {
+        slot_encoder->synchronize("inference weight upload");
+      } else {
+        // The recording encoder is gone (clear_streams() or thread exit);
+        // its destructor drained the recorded batch, so the copy is
+        // complete. Synchronize the current encoder as a safety net before
+        // the host write: cheap when it has no uncommitted batch.
+        encoder.synchronize("inference weight upload");
+      }
+      weight_staging_ring_pending_[slot] = 0;
+      weight_staging_ring_pending_count_ =
+          weight_staging_ring_pending_count_ > 0
+              ? weight_staging_ring_pending_count_ - 1
+              : 0;
+      if (weight_staging_ring_pending_count_ == 0) {
+        weight_staging_in_flight_ = false;
+      }
     }
     auto* data = static_cast<char*>(weight_staging_ring_data_[slot]);
     reader.read(data, chunk.read_bytes, file_offset + offset);
@@ -396,7 +410,7 @@ void Device::upload_weights(
       abandon_weight_staging_ring();
       throw;
     }
-    weight_staging_ring_encoder_[slot] = &encoder;
+    weight_staging_ring_encoder_[slot] = encoder.shared_from_this();
     weight_staging_ring_pending_[slot] = 1;
     weight_staging_ring_pending_count_++;
     weight_staging_in_flight_ = true;

@@ -702,7 +702,9 @@ class Device {
   std::vector<VkBuffer> weight_staging_ring_;
   std::vector<VkDeviceMemory> weight_staging_ring_memory_;
   std::vector<void*> weight_staging_ring_data_;
-  std::vector<CommandEncoder*> weight_staging_ring_encoder_;
+  // weak_ptr: the encoder registries own the shared_ptrs (thread-local or
+  // global); a raw pointer here can dangle after clear_streams() or thread exit.
+  std::vector<std::weak_ptr<CommandEncoder>> weight_staging_ring_encoder_;
   std::vector<char> weight_staging_ring_pending_;
   size_t weight_staging_ring_cursor_{0};
   size_t weight_staging_ring_pending_count_{0};
