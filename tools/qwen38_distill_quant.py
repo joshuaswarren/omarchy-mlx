@@ -533,7 +533,7 @@ def sample_quality(key, w, bits, group, samples, max_params=1 << 22):
     # An all-zero or non-finite reference (a dead-expert row, or the +-1
     # probe vector cancelling exactly) has no relative scale: exact
     # parity is 0.0, any residual is unbounded. Record inf so the
-    # quality gate fails loudly, never a silent NaN in the receipt.
+    # receipt marks it unbounded, never a silent NaN.
     if ref_max == 0.0:
         rel = 0.0 if err_max == 0.0 else float("inf")
     elif not (math.isfinite(ref_max) and math.isfinite(err_max)):

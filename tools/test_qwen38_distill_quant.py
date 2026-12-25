@@ -320,7 +320,7 @@ def test_sample_quality_zero_reference_records_zero_not_nan():
 
 def test_sample_quality_nan_reference_records_inf():
     """A non-finite reference has no relative scale either: record inf
-    so the quality gate fails loudly instead of storing NaN."""
+    so the receipt marks it unbounded instead of storing NaN."""
     samples = {}
     q.sample_quality(
         "model.language_model.layers.0.self_attn.q_proj.weight",
