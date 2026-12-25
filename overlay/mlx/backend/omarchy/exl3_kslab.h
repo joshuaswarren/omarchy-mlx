@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -81,6 +83,19 @@ inline Exl3KslabPlan exl3_kslab_plan_from_env(
     }
   }
   return Exl3KslabPlan{1, in_blocks};
+}
+
+// Only a valid split count can override K-slabbing. atoi accepted junk
+// after a number and had undefined behavior on overflow.
+inline uint32_t exl3_ksplit_from_env(const char* env, uint32_t in_blocks) {
+  if (env == nullptr || in_blocks < 2) {
+    return 1u;
+  }
+  const char* last = env + std::strlen(env);
+  uint32_t n = 0;
+  const auto [end, ec] = std::from_chars(env, last, n);
+  return ec == std::errc{} && end == last && n > 1
+      ? std::min(n, in_blocks) : 1u;
 }
 
 } // namespace mlx::core::omarchy

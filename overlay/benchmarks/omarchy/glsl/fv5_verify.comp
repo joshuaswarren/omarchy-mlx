@@ -1,0 +1,57 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Five-value gather GEMV benchmark; layout and FP32 order in fv5_ref.py.
+// Dispatch ceil(gather_rows / 32) workgroups on X, 1 on Y/Z. Bind canonical
+// packed [weight_rows, ceil(K/13)], FP32 [M, K], uint32 [gather_rows], and
+// FP32 [M, gather_rows], respectively. Identity indices do ungathered GEMV.
+// fv5_ref.prepare_verify checks the input contract. A Vulkan caller must also
+// check device-specific descriptor ranges and dispatch limits before submit.
+// Each lane decodes one gathered row once and reuses its digits for all M.
+#version 450
+layout(local_size_x = 32) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Weight { uint data[]; } weight;
+layout(set = 0, binding = 1, std430) readonly buffer Input { float data[]; } x;
+layout(set = 0, binding = 2, std430) readonly buffer Indices { uint data[]; } indices;
+layout(set = 0, binding = 3, std430) writeonly buffer Output { float data[]; } y;
+
+layout(push_constant) uniform Params {
+    uint k;
+    uint m;
+    uint weight_rows;
+    uint gather_rows;
+} params;
+
+void main() {
+    uint row = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationID.x;
+    if (row >= params.gather_rows || params.k == 0u || params.m == 0u || params.m > 16u) {
+        return;
+    }
+    uint source = indices.data[row];
+    if (source >= params.weight_rows) {
+        return;
+    }
+    uint words = params.k / 13u + uint(params.k % 13u != 0u);
+    precise float sums[16];
+    for (uint r = 0u; r < params.m; ++r) {
+        sums[r] = 0.0;
+    }
+    for (uint block = 0u; block < words; ++block) {
+        uint code = weight.data[source * words + block];
+        uint base = block * 13u;
+        uint remaining = params.k - base;
+        uint count = remaining < 13u ? remaining : 13u;
+        for (uint lane = 0u; lane < count; ++lane) {
+            float w = float(int(code % 5u) - 2);
+            code /= 5u;
+            for (uint r = 0u; r < params.m; ++r) {
+                precise float term = x.data[r * params.k + base + lane] * w;
+                sums[r] += term;
+            }
+        }
+    }
+    for (uint r = 0u; r < params.m; ++r) {
+        y.data[r * params.gather_rows + row] = sums[r];
+    }
+}

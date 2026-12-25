@@ -1,7 +1,8 @@
-"""The compiled Q4 GEMV + RMSNorm, K-slab and sandwich RMSNorm shaders against the host code.
+"""The compiled Q4 GEMV + RMSNorm, K-slab, sandwich RMSNorm and SDPA backward shaders against the host code.
 
 Compiles each kernel with the flags in CMakeLists.txt and compares the SPIR-V with what the host
-assumes about it: workgroup size, shared memory, bindings, and which buffers it reads and writes.
+assumes about it: workgroup size, shared memory, bindings, which buffers it reads and writes, and
+which optional device features it needs.
 Needs glslc and the SPIR-V tools; no MLX build, no GPU.
 """
 
@@ -17,6 +18,7 @@ from tests.test_prefill_decode_kernel_contracts import (
     CPP,
     OMARCHY,
     PRIMITIVES,
+    between,
     block,
     build_flags,
     edit,
@@ -75,7 +77,7 @@ def reflect(asm):
     return lanes, shared, {b: "rw" if len(a) > 1 else a.pop() for b, a in access.items()}
 
 
-def compile_kernel(kernel, tmp_path, text=None):
+def assembly(kernel, tmp_path, text=None):
     source, defines = FLAGS[BLOBS[kernel]]
     path = OMARCHY / source
     if text is not None:
@@ -89,7 +91,11 @@ def compile_kernel(kernel, tmp_path, text=None):
     ):
         done = subprocess.run(command, capture_output=True, text=True, check=False)
         assert done.returncode == 0, done.stderr
-    return reflect(subprocess.check_output(["spirv-dis", "--raw-id", spv], text=True))
+    return subprocess.check_output(["spirv-dis", "--raw-id", spv], text=True)
+
+
+def compile_kernel(kernel, tmp_path, text=None):
+    return reflect(assembly(kernel, tmp_path, text))
 
 
 def bound_buffers(kernel):
@@ -137,6 +143,64 @@ def test_sandwich_gate_asks_for_what_the_kernel_uses(tmp_path):
     assert (lanes, shared, len(access)) == sandwich_limits()
     # Binding 4, the residual, is written and read back in one dispatch.
     assert access == {0: "r", 1: "r", 2: "r", 3: "r", 4: "rw", 5: "w"}
+
+
+# What the host has to ask the device for before it dispatches a kernel with this SPIR-V capability.
+# Every Vulkan 1.1 compute device has the two that are left out: Shader and GroupNonUniform.
+FEATURES = {
+    "Int16": "shader_int16",
+    "StorageBuffer16BitAccess": "storage_buffer_16bit_access",
+    "GroupNonUniformShuffle": "VK_SUBGROUP_FEATURE_SHUFFLE_BIT",
+}
+
+
+def feature_gates(primitives):
+    """Kernel -> the conditions that must all hold before primitives.cpp dispatches it."""
+    gemv = block(primitives, "void Exl3GemvMr::eval_gpu(")
+    exl3 = [between(gemv, f"const bool {name} = ", ";") for name in ("sg32", "sg32_backed")]
+    sandwich = [
+        between(block(primitives, "bool RMSNormSandwich::use_fallback(Stream s) {"), "return !(", ";"),
+        between(block(primitives, "void RMSNormSandwich::eval_gpu("), "hw.storage_buffer", ";"),
+    ]
+    gemvs = ("Exl3GemvMrF32", "Exl3GemvMrKslabF32", "Exl3GemvMrKsplitF32", "Exl3GemvMrKsplitReduceF32")
+    # The SDPA backward dispatches these without asking for a feature.
+    backward = ("SdpaVjpLseF32", "SdpaVjpWindowMaskF32", "SdpaVjpOdoF32", "SdpaVjpDsF32", "SdpaVjpAccumF32")
+    return {"RmsNormSandwichBF16": sandwich, **{k: exl3 for k in gemvs}, **{k: [""] for k in backward}}
+
+
+def ungated(kernel, tmp_path, primitives=PRIMITIVES):
+    """Capabilities the kernel declares that one of its gates does not ask for."""
+    declared = set(re.findall(r"OpCapability (\w+)", assembly(kernel, tmp_path))) - {"Shader", "GroupNonUniform"}
+    gates = feature_gates(primitives)[kernel]
+    return sorted(c for c in declared if not all(FEATURES.get(c, c) in gate for gate in gates))
+
+
+@pytest.mark.parametrize("kernel", feature_gates(PRIMITIVES))
+def test_gates_ask_for_every_feature_the_kernel_declares(kernel, tmp_path):
+    assert ungated(kernel, tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "kernel,old,missing",
+    [
+        ("RmsNormSandwichBF16", "caps.shader_int16 && caps.max_compute", "Int16"),
+        ("RmsNormSandwichBF16", "hw.shader_int16 &&\n          hw.max_compute", "Int16"),
+        (
+            "Exl3GemvMrKslabF32",
+            "(rcaps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;\n  const bool sg32_backed",
+            "GroupNonUniformShuffle",
+        ),
+        (
+            "Exl3GemvMrF32",
+            "(rhw.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;\n  // MLX_OMARCHY_EXL3_KSLAB_MB",
+            "GroupNonUniformShuffle",
+        ),
+    ],
+    ids=["sandwich-claimed", "sandwich-hardware", "gemv-claimed", "gemv-hardware"],
+)
+def test_feature_check_sees_a_dropped_condition(kernel, old, missing, tmp_path):
+    broken = edit(PRIMITIVES, old, re.sub(r"\w*\.?(shader_int16|\w+ & VK_\w+)", "true", old))
+    assert ungated(kernel, tmp_path, broken) == [missing]
 
 
 @pytest.mark.parametrize(

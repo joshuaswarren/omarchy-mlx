@@ -45,8 +45,16 @@ def per_sentence_tokens(url):
         status, reply, _ = post(url, {"messages": [{"role": "user", "content": filler(count)}], "max_tokens": 1}, 120)
         if status != 200 or not isinstance(reply, dict):
             raise RuntimeError(f"per_sentence_tokens({count}) failed: HTTP {status}: {str(reply)[:200]}")
-        return reply["usage"]["prompt_tokens"]
+        tokens = reply.get("usage", {}).get("prompt_tokens")
+        if not isinstance(tokens, int):
+            raise RuntimeError(
+                f"per_sentence_tokens({count}): reply carries no usage.prompt_tokens: {str(reply)[:200]}")
+        return tokens
     low, high = used(50), used(200)
+    if high <= low:
+        raise RuntimeError(
+            f"per_sentence_tokens: prompt_tokens did not grow ({low} -> {high}); the server is "
+            "clamping or ignoring prompt size, so a per-sentence rate cannot be measured")
     return (high - low) / 150
 
 

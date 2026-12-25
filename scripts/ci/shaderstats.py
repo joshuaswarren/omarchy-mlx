@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from collections.abc import Iterable, Iterator
@@ -38,9 +39,10 @@ def _number(value: str) -> int | float | None:
         return int(value)
     except ValueError:
         try:
-            return float(value)
+            parsed = float(value)
         except ValueError:
             return None
+        return parsed if math.isfinite(parsed) else None
 
 
 def _kv_pairs(body: str) -> dict[str, Any]:
@@ -75,10 +77,11 @@ def _agx_record(body: str) -> dict[str, Any]:
                           "spilled_vgprs", "spilled_sgprs"}
                 or canonical in {"instrs", "alu", "code_size", "loops"}):
             record[canonical] = value
-        elif canonical in {"spills", "spills_fills", "spills_fills_pair"}:
-            spills, _, _fills = value.partition(":")
-            record["spills"] = _number(spills)
+        elif canonical == "spills":
+            record["spills"] = value
+        elif canonical in {"spills_fills", "spills_fills_pair"}:
             record["spills_fills"] = value
+            record["spills"] = _number(value.split(":", 1)[0]) if isinstance(value, str) else None
     record.setdefault("spills", None)
     return record
 
@@ -135,12 +138,14 @@ def iter_records(text: str) -> Iterator[dict[str, Any]]:
             continue
         if RADV_HEADER_RE.match(line):
             end = index + 1
-            while end < len(lines) and not RADV_END_RE.match(lines[end]):
+            while end < len(lines) and not any(
+                marker.match(lines[end])
+                for marker in (RADV_END_RE, RADV_HEADER_RE, AGX_RE, INTEL_RE)
+            ):
                 end += 1
-            # A truncated dump has no final marker: preserve the block rather
-            # than silently dropping it, so validation can expose the nulls.
-            block = lines[index:end + 1]
-            index = end + 1
+            # A truncated block must not consume the next shader.
+            block = lines[index:end]
+            index = end
             if any(RADV_STATS_RE.match(part) for part in block):
                 yield _radv_record(block)
             continue
@@ -157,7 +162,7 @@ def parse_file(path: str | Path) -> list[dict[str, Any]]:
 
 REQUIRED = {
     "agx": ("instrs", "alu", "code_size", "gprs", "uniforms", "scratch",
-            "threads", "loops"),
+            "threads", "loops", "spills"),
     "radv": ("sgprs", "vgprs", "spilled_sgprs", "spilled_vgprs",
              "code_size", "lds_size", "scratch_size", "subgroups_per_simd"),
     "intel": ("instrs", "code_size", "sends", "loops", "cycles",
@@ -168,10 +173,9 @@ REQUIRED = {
 def _nonnegative(value: Any) -> bool:
     if isinstance(value, bool):
         return False
-    if isinstance(value, str):
-        # ``spills:fills`` is a paired field; both sides are numeric.
-        return bool(re.fullmatch(r"\d+:\d+", value))
-    return isinstance(value, (int, float)) and value >= 0
+    if isinstance(value, float):
+        return math.isfinite(value) and value >= 0
+    return isinstance(value, int) and value >= 0
 
 
 def validate(record: dict[str, Any]) -> list[str]:
@@ -180,15 +184,15 @@ def validate(record: dict[str, Any]) -> list[str]:
     if driver not in REQUIRED:
         return [f"unknown driver: {driver!r}"]
     for key in REQUIRED[driver]:
-        value = record.get(key, None)
         if key not in record:
             errors.append(f"{driver}: missing {key}")
+            continue
+        value = record[key]
+        if key == "spills_fills":
+            if not isinstance(value, str) or not re.fullmatch(r"\d+:\d+", value):
+                errors.append(f"{driver}: {key} is not a spills:fills pair")
         elif not _nonnegative(value):
             errors.append(f"{driver}: {key} is not numeric and non-negative")
-    if errors:
-        return errors
-    if driver == "agx" and record.get("spills") is None:
-        errors.append("agx: spills is not numeric")
     return errors
 
 

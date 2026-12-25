@@ -69,12 +69,13 @@ def measure(rows, dims, chain, rounds, calls, rng, dispatches):
         for name in "ABBA":
             set_arm(name)
             run()
-            before = dispatches()
             for _ in range(calls):
+                before = dispatches()
                 start = time.perf_counter()
                 run()
-                samples[name].append((time.perf_counter() - start) * 1e6 / chain)
-            check_sandwich_arm(name, (dispatches() - before) / calls, chain, what)
+                elapsed = time.perf_counter() - start
+                check_sandwich_arm(name, dispatches() - before, chain, what)
+                samples[name].append(elapsed * 1e6 / chain)
     set_arm("A")
     composed, fused = (statistics.median(samples[name]) for name in "AB")
     print(
@@ -104,6 +105,14 @@ def main():
     ap.add_argument("--calls", type=int, default=10, help="timed calls per block")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
+    if args.dims < 1:
+        ap.error("--dims must be at least 1")
+    if any(r < 1 for r in args.rows):
+        ap.error("--rows values must be at least 1")
+    if args.chain < 1:
+        ap.error("--chain must be at least 1: per-boundary time divides by it")
+    if args.rounds < 1 or args.calls < 1:
+        ap.error("--rounds and --calls must be at least 1: the medians need samples")
 
     provenance = Path(__file__).with_name("mlx_provenance.py")
     line = subprocess.run(
