@@ -171,14 +171,25 @@ def admit_slab(state: SlabPoolState, incoming: SlabEntry,
     ``PoolRefusalError`` for a slab larger than the pool, mirroring the
     plan refusal.
     """
+    # The old entry leaves only after the plan is known feasible: a refused
+    # re-admission must leave the pool exactly as it was, not silently drop
+    # the slab it was going to replace.
+    replaced = None
     for segment in _SEGMENTS:
         entries = state.segment(segment)
         for index, entry in enumerate(entries):
             if entry.name == incoming.name:
-                entries.pop(index)
+                replaced = (segment, index, entries.pop(index))
                 break
-    plan = evict_for(state, incoming, limit_bytes)
+    try:
+        plan = evict_for(state, incoming, limit_bytes)
+    except PoolRefusalError:
+        if replaced is not None:
+            state.segment(replaced[0]).insert(replaced[1], replaced[2])
+        raise
     if not plan.feasible:  # pragma: no cover - evict_for refuses first
+        if replaced is not None:
+            state.segment(replaced[0]).insert(replaced[1], replaced[2])
         raise PoolRefusalError(f"cannot admit {incoming.name!r}: plan freed "
                                f"{plan.freed_bytes} of {incoming.size_bytes}")
     for victim in plan.evicted:

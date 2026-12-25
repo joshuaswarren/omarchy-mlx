@@ -171,6 +171,22 @@ class TestEvictionOrder(unittest.TestCase):
         self.assertEqual([slab("a", 60)], state.probationary)
         self.assertEqual(60 * MiB, state.used())
 
+    def test_refused_readmission_keeps_the_old_slab_exactly(self):
+        # w71: admit a(10), b(20), then re-admit a at 200 MiB. The refusal
+        # used to leave only b in the pool - a's old 10 MiB entry was popped
+        # before evict_for refused. The pool must be byte- and
+        # position-identical after the refusal.
+        state = S()
+        _mod.admit_slab(state, slab("a", 10))
+        _mod.admit_slab(state, slab("b", 20))
+        before = [(e.name, e.size_bytes) for e in state.probationary]
+        with self.assertRaises(_mod.PoolRefusalError):
+            _mod.admit_slab(state, slab("a", 200))
+        self.assertEqual(before, [(e.name, e.size_bytes)
+                                  for e in state.probationary])
+        self.assertIn(slab("a", 10 * MiB), state.probationary)
+        self.assertIn(slab("b", 20 * MiB), state.probationary)
+
     def test_readmitting_a_name_replaces_not_duplicates(self):
         state = S()
         _mod.admit_slab(state, slab("model", 60))
