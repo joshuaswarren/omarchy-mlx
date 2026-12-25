@@ -60,11 +60,20 @@ def provenance() -> str:
 
 def mem_available_mib() -> int:
     m = re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())
+    if m is None:
+        raise RuntimeError(
+            "/proc/meminfo: no MemAvailable line (lxcfs-style or reduced "
+            "meminfo); refusing to record a receipt without the host-memory "
+            "figure")
     return int(m.group(1)) // 1024
 
 
 def rss_mib() -> int:
     m = re.search(r"VmRSS:\s+(\d+)", Path("/proc/self/status").read_text())
+    if m is None:
+        raise RuntimeError(
+            "/proc/self/status: no VmRSS line; refusing to record a receipt "
+            "without the rss figure")
     return int(m.group(1)) // 1024
 
 
