@@ -14,10 +14,10 @@ Policy (one place, referenced by the serve CLI):
 - Eviction runs ONLY at a would-be disk refusal for a new download,
   never proactively and never for memory admission (the memory gate
   stays conservative and refuses instead).
-- All-or-nothing: the plan must be able to free at least ``need_bytes``
-  from evictable entries, or NOTHING is deleted — a doomed download
-  never destroys the cache for zero benefit. The caller re-checks the
-  disk and refuses with the pins path named when the plan cannot cover.
+- All-or-nothing: the plan must estimate at least ``need_bytes`` of
+  reclaimable data, or NOTHING is deleted. Snapshot symlinks and
+  multiply linked files do not contribute. The caller re-checks the
+  disk after eviction.
 - Order: least-recently-used first, where recency is the newest file
   mtime inside the model's cache directory (a refresh of any shard
   counts as use).
@@ -45,28 +45,36 @@ PREFIX = "models--"
 class CacheEntry:
     name: str  # directory name, e.g. models--org--repo
     repo_id: str  # best-effort decode; ambiguous when the id itself has "--"
-    size_bytes: int
-    mtime: float  # newest file mtime inside the directory
+    size_bytes: int  # regular file bytes with no other links
+    mtime: float  # newest regular file mtime inside the directory
 
 
 def cache_entries(hub: Path) -> list[CacheEntry]:
-    """Every ``models--*`` cache directory with size and recency."""
+    """Scan real ``models--*`` directories for candidate bytes and recency."""
     entries: list[CacheEntry] = []
     if not hub.is_dir():
         return entries
     for d in hub.iterdir():
-        if not d.is_dir() or not d.name.startswith(PREFIX):
+        if not d.name.startswith(PREFIX):
+            continue
+        try:
+            if not stat_module.S_ISDIR(d.lstat().st_mode):
+                continue
+        except OSError:
             continue
         size = 0
         newest = 0.0
         for f in d.rglob("*"):
             try:
-                st = f.stat()
+                st = f.lstat()
             except OSError:
                 continue  # raced lock/partial file: skip the entry, keep the scan
             if stat_module.S_ISREG(st.st_mode):
-                size += st.st_size
                 newest = max(newest, st.st_mtime)
+                # HF snapshots reference blobs via symlinks, which add no
+                # reclaimable file bytes. Hardlinks may survive outside d.
+                if st.st_nlink == 1:
+                    size += st.st_size
         entries.append(CacheEntry(d.name, d.name[len(PREFIX):].replace("--", "/"),
                                   size, newest))
     return entries
@@ -109,7 +117,7 @@ def evict_plan(entries: list[CacheEntry], need_bytes: int,
     chosen: list[CacheEntry] = []
     freed = 0
     for e in sorted(entries, key=lambda e: (e.mtime, e.name)):
-        if pin_matches(e, pinned):
+        if e.size_bytes <= 0 or pin_matches(e, pinned):
             continue
         chosen.append(e)
         freed += e.size_bytes

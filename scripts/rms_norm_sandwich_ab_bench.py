@@ -105,6 +105,14 @@ def main():
     ap.add_argument("--calls", type=int, default=10, help="timed calls per block")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
+    if args.dims < 1:
+        ap.error("--dims must be at least 1")
+    if any(r < 1 for r in args.rows):
+        ap.error("--rows values must be at least 1")
+    if args.chain < 1:
+        ap.error("--chain must be at least 1: per-boundary time divides by it")
+    if args.rounds < 1 or args.calls < 1:
+        ap.error("--rounds and --calls must be at least 1: the medians need samples")
 
     provenance = Path(__file__).with_name("mlx_provenance.py")
     line = subprocess.run(

@@ -273,5 +273,80 @@ class DecodeProfileWeightBandwidthTests(unittest.TestCase):
         self.assertEqual(wb["per_kernel"][0]["weight_GB_s"], 0.0)
 
 
+class DecodeProfileDegenerateInputs(unittest.TestCase):
+    """The windows driver file must be guarded like the profile stream:
+    a blank or non-JSON line, a missing meta record, or a one-token run
+    must not crash the analyzer."""
+
+    def _write(self, root, windows, profile=None):
+        (root / "compute.h").write_text(
+            "enum class ComputeKernel : uint16_t {\n"
+            "  First,\n"
+            "  Count,\n"
+            "};\n",
+            encoding="utf-8",
+        )
+        (root / "windows.jsonl").write_text(windows, encoding="utf-8")
+        (root / "profile.jsonl").write_text(
+            profile or '{"k":"meta","period_ns":1,"valid_bits":64}\n',
+            encoding="utf-8",
+        )
+        return [
+            sys.executable, str(REPO_ROOT / "tools/analyze_decode_profile.py"),
+            "--profile", str(root / "profile.jsonl"),
+            "--windows", str(root / "windows.jsonl"),
+            "--compute-h", str(root / "compute.h"),
+        ]
+
+    def test_missing_meta_refuses_with_message(self):
+        with tempfile.TemporaryDirectory() as td:
+            argv = self._write(Path(td), '{"t1":100}\n')
+            result = subprocess.run(argv, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no meta record", result.stderr)
+        self.assertNotIn("TypeError", result.stderr + result.stdout)
+
+    def test_one_token_window_reports_without_crash(self):
+        # steady = rows[1:] is empty: medians must degrade to 0, not
+        # statistics.StatisticsError on an empty sequence.
+        with tempfile.TemporaryDirectory() as td:
+            argv = self._write(
+                Path(td),
+                '{"prompt":true,"start_monotonic":0}\n{"t1":100}\n',
+            )
+            result = subprocess.run(argv, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out = json.loads(result.stdout)
+        self.assertEqual(out["tokens"], 1)
+        self.assertEqual(out["steady_tokens"], 0)
+        self.assertEqual(out["steady"]["tok_s_from_wall"], 0)
+
+    def test_blank_and_malformed_windows_lines_skipped(self):
+        with tempfile.TemporaryDirectory() as td:
+            argv = self._write(
+                Path(td),
+                '{"prompt":true,"start_monotonic":0}\n'
+                "\n"
+                "not-json\n"
+                "5\n"
+                '{"t1":100}\n{"t1":200}\n',
+            )
+            result = subprocess.run(argv, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["tokens"], 2)
+
+    def test_window_record_without_t1_skipped(self):
+        with tempfile.TemporaryDirectory() as td:
+            argv = self._write(
+                Path(td),
+                '{"prompt":true,"start_monotonic":0}\n'
+                '{"note":"no timestamp"}\n'
+                '{"t1":100}\n',
+            )
+            result = subprocess.run(argv, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["tokens"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
