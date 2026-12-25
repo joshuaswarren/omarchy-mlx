@@ -65,6 +65,8 @@ jobs:
       - run: python scripts/test_refresh_decode_leaderboard.py
       - run: python scripts/test_profile_analyze_degenerate.py
       - run: python scripts/test_refresh_decode_leaderboard_prose.py
+      - run: python scripts/test_chat_model_bench_meminfo.py
+      - run: python scripts/test_chat_model_bench_resume.py
       - run: python -m unittest discover -s tests -p test_mlx_provenance.py
       - run: python -W error::ResourceWarning -m unittest discover -s tests -p test_qualification_reference_bounds.py
       - run: python scripts/bench_matrix.py --self-test

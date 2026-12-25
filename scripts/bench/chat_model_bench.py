@@ -60,11 +60,20 @@ def provenance() -> str:
 
 def mem_available_mib() -> int:
     m = re.search(r"MemAvailable:\s+(\d+)", Path("/proc/meminfo").read_text())
+    if m is None:
+        raise RuntimeError(
+            "/proc/meminfo: no MemAvailable line (lxcfs-style or reduced "
+            "meminfo); refusing to record a receipt without the host-memory "
+            "figure")
     return int(m.group(1)) // 1024
 
 
 def rss_mib() -> int:
     m = re.search(r"VmRSS:\s+(\d+)", Path("/proc/self/status").read_text())
+    if m is None:
+        raise RuntimeError(
+            "/proc/self/status: no VmRSS line; refusing to record a receipt "
+            "without the rss figure")
     return int(m.group(1)) // 1024
 
 
@@ -272,6 +281,36 @@ def load_jsonl(path: Path) -> list[dict]:
     return [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()]
 
 
+def load_state(out: Path, model_id: str, revision: str, model_label: str) -> dict:
+    """Resume a checkpoint whose header matches, else start fresh.
+
+    A file with a matching header but a missing or null 'turns' key resumes
+    with an empty list (nothing to lose); a 'turns' that is not a list of
+    objects, or a checkpoint whose top level is not a JSON object at all, is
+    refused by name - a hand-edited checkpoint must not crash the run with a
+    KeyError/AttributeError at the page_cache scan or the append."""
+    state = json.loads(out.read_text()) if out.exists() else {}
+    if not isinstance(state, dict):
+        raise SystemExit(
+            f"refused: {out}: checkpoint must be a JSON object "
+            f"(found {type(state).__name__}); refusing to resume a "
+            "hand-edited checkpoint")
+    if (state.get("model_id"), state.get("revision"), state.get("harness_version")) != (
+            model_id, revision, HARNESS_VERSION):
+        return {"model_id": model_id, "revision": revision, "label": model_label,
+                "harness_version": HARNESS_VERSION, "turns": []}
+    turns = state.get("turns")
+    if turns is None:
+        state["turns"] = []
+    elif not isinstance(turns, list) or not all(
+            isinstance(t, dict) for t in turns):
+        raise SystemExit(
+            f"refused: {out}: 'turns' must be a list of objects "
+            f"(found {type(turns).__name__}); refusing to resume a "
+            "hand-edited checkpoint")
+    return state
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-id", required=True)
@@ -296,11 +335,7 @@ def main() -> int:
     phases = args.phases.split(",")
 
     out = Path(args.out)
-    state = json.loads(out.read_text()) if out.exists() else {}
-    if (state.get("model_id"), state.get("revision"), state.get("harness_version")) != (
-            args.model_id, args.revision, HARNESS_VERSION):
-        state = {"model_id": args.model_id, "revision": args.revision, "label": args.model_label,
-                 "harness_version": HARNESS_VERSION, "turns": []}
+    state = load_state(out, args.model_id, args.revision, args.model_label)
 
     def save():
         tmp = out.with_suffix(".tmp")
