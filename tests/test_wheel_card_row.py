@@ -84,6 +84,22 @@ class CardRowTest(unittest.TestCase):
             else:
                 os.environ["MLX_OMARCHY_DEFER_TOKENS"] = saved
 
+    def test_decode_window_refuses_a_short_stream(self):
+        # generate_step ends its stream at EOS: fewer than DECODE_TOKENS
+        # ids used to hit a bare assert mid-run; now it is a named refusal.
+        short = iter((t, None) for t in range(3))
+        with self.assertRaises(SystemExit) as ctx:
+            wheel_card_row._decode_window(short)
+        self.assertIn("3 of %d" % wheel_card_row.DECODE_TOKENS,
+                      str(ctx.exception))
+
+    def test_decode_window_returns_full_ids_and_clock_start(self):
+        n = wheel_card_row.DECODE_TOKENS
+        seq, t0 = wheel_card_row._decode_window(
+            iter((t, None) for t in range(n + 5)))
+        self.assertEqual(seq, list(range(n)))
+        self.assertIsInstance(t0, float)
+
     def test_digest_is_stable_sha256(self):
         self.assertEqual(
             wheel_card_row.digest([1, 2, 3]),
