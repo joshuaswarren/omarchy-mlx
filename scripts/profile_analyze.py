@@ -396,12 +396,16 @@ def main():
             a["durs"].append(dur)
         say("")
         say("== top kernels by cumulative GPU time")
+        if busy == 0.0 and kernels_ns:
+            say("   WARNING: busy time clamped to zero for every kernel "
+                "(degenerate capture: zero-length tick spans or a period "
+                "coarser than the kernels) - shares are meaningless")
         for e, a in sorted(agg.items(),
                            key=lambda kv: -kv[1]["total"])[:15]:
             durs = sorted(a["durs"])
             say(f"   {kname(e):<26} n={a['n']:<6} "
                 f"total={fmt_ns(a['total']):<10} "
-                f"share={a['total'] / busy * 100:5.1f}% "
+                f"share={a['total'] / busy * 100 if busy else 0.0:5.1f}% "
                 f"mean={fmt_ns(a['total'] / a['n']):<9} "
                 f"p50={fmt_ns(pct(durs, .5))}")
 
@@ -421,10 +425,12 @@ def main():
                 f"disjointness only; transfer/fill/alias deps invisible, "
                 f"not a barrier-correctness bound)")
 
-    waits = sorted(j["wait"] for j in joins)
-    invals = sorted(j["inval"] for j in joins)
-    subs = sorted(s["dur"] for s in submits)
-    recs = sorted(d["h"] for d in dispatches)
+    # join records carry wait/inval only when the shim measured them;
+    # an uninstrumented join skips the list instead of lying a zero
+    waits = sorted(j["wait"] for j in joins if "wait" in j)
+    invals = sorted(j["inval"] for j in joins if "inval" in j)
+    subs = sorted(s["dur"] for s in submits if "dur" in s)
+    recs = sorted(d["h"] for d in dispatches if "h" in d)
     say("")
     say("== host-side costs (instrumented)")
     if waits:
@@ -479,9 +485,10 @@ def main():
             dur = sum(dur_by_id.get(id(d), 0.0) for d in ds)
             joins_ph = [j for j in joins
                         if (phase_of_host(j["t"]) or UNKNOWN_OUTSIDE) == ph]
+            waits_ph = [j["wait"] for j in joins_ph if "wait" in j]
             say(f"   {ph}: dispatches={len(ds)} gpu_busy={fmt_ns(dur)} "
                 f"joins={len(joins_ph)} join_wait_total="
-                f"{fmt_ns(sum(j['wait'] for j in joins_ph))}")
+                f"{fmt_ns(sum(waits_ph)) if waits_ph else 'not measured'}")
         n_tok = sum(1 for m in markers if m["p"] == "tok")
         decode_ds = len(by_phase.get("decode", []))
         decode_subs = [s for s in submits
@@ -497,9 +504,10 @@ def main():
             say(f"   submissions/decode-interval: "
                 f"{len(decode_subs) / n_int:.1f} "
                 f"({len(decode_subs)} over {n_int} intervals)")
-            jw = sum(j["wait"] for j in joins
-                     if phase_of_host(j["t"]) == "decode")
-            say(f"   join wait per decode-interval: {fmt_ns(jw / n_int)}")
+            decode_waits = [j["wait"] for j in joins
+                            if "wait" in j and phase_of_host(j["t"]) == "decode"]
+            say(f"   join wait per decode-interval: "
+                f"{fmt_ns(sum(decode_waits) / n_int) if decode_waits else 'not measured'}")
             if disp_bar:
                 db = sum(d["bar"] for d in by_phase.get("decode", [])
                          if "bar" in d)
