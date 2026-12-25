@@ -26,6 +26,7 @@
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/sdpa_vjp_tiles.h"
 #include "mlx/backend/omarchy/trace.h"
+#include "mlx/compile.h"
 #include "mlx/config.h"
 #include "mlx/dtype_utils.h"
 #include "mlx/fast.h"
@@ -328,6 +329,45 @@ TEST_CASE("sdpa window inference matches the host reference") {
       }
     }
   }
+}
+
+TEST_CASE("sdpa shapeless replay refuses keys that outgrow the window") {
+  // Traced while the window hides nothing, the call is the fused primitive,
+  // and no inference kernel applies a window.
+  if (!compute_available()) {
+    return;
+  }
+  Stream s = gpu_stream();
+  const Case traced{1, 2, 8, 8, 32, 8, true, float32};
+  // compile() returns the function as it is without this switch, and an eager
+  // call takes the composed graph. The count shows that the calls are replays.
+  int traces = 0;
+  REQUIRE(setenv("MLX_OMARCHY_ENABLE_COMPILE", "1", 1) == 0);
+  auto replay = compile(
+      [&](const std::vector<array>& in) {
+        ++traces;
+        return std::vector<array>{attend(traced, in[0], in[1], in[2], s)};
+      },
+      /*shapeless=*/true);
+  REQUIRE(unsetenv("MLX_OMARCHY_ENABLE_COMPILE") == 0);
+  Operands fits = operands(traced, s);
+  require_zero_ulp(
+      {flat(replay({fits.q, fits.k, fits.v})[0], s)},
+      {flat(attend(traced, fits.q, fits.k, fits.v, s), s)},
+      "replay " + traced.label());
+
+  // One more token than the window holds, as a growing cache brings it.
+  Operands longer = operands(Case{1, 2, 1, 9, 32, 8, true, float32}, s);
+  std::string refusal;
+  try {
+    eval(replay({longer.q, longer.k, longer.v}));
+  } catch (const std::exception& e) {
+    refusal = e.what();
+  }
+  CHECK_MESSAGE(
+      refusal.find("sliding window") != std::string::npos,
+      "refusal: '", refusal, "'");
+  CHECK_EQ(traces, 1);
 }
 
 TEST_CASE("sdpa vjp window gradients match the host reference") {

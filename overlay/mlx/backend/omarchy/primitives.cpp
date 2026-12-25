@@ -32342,10 +32342,13 @@ void Exl3GemvMr::eval_gpu(
       omarchy::env_str("MLX_OMARCHY_EXL3_MR_KSPLIT"), in_blocks));
   const auto& rhw = encoder.device().hardware_capabilities();
   const auto& rcaps = encoder.device().capabilities();
-  const bool sg32 = rcaps.subgroup_size == 32u ||
-      rcaps.subgroup_size_32_admitted_max_wg >= 256u;
-  const bool sg32_backed = rhw.subgroup_size == 32u ||
-      rhw.subgroup_size_32_admitted_max_wg >= 256u;
+  // All four kernels also shuffle values between the lanes of a subgroup.
+  const bool sg32 = (rcaps.subgroup_size == 32u ||
+                     rcaps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (rcaps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+  const bool sg32_backed = (rhw.subgroup_size == 32u ||
+                            rhw.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (rhw.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
   // MLX_OMARCHY_EXL3_KSLAB_MB (default off, exl3_kslab.h): a chain of
   // dispatches over contiguous input ranges, bit-identical to the single
   // pass. An explicit K-split request keeps its own two-pass path.
@@ -32362,7 +32365,7 @@ void Exl3GemvMr::eval_gpu(
         rcaps,
         sg32,
         kslab.slabs > 1 ? "Exl3GemvMrKslabF32" : "Exl3GemvMrF32",
-        "subgroup_size==32||pin32_wg>=256",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]",
         sg32_backed);
   } else {
     // Name the kernels that will actually dispatch so a simulated
@@ -32372,19 +32375,22 @@ void Exl3GemvMr::eval_gpu(
         rcaps,
         sg32,
         "Exl3GemvMrKsplitF32",
-        "subgroup_size==32||pin32_wg>=256",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]",
         sg32_backed);
     omarchy::capsim::require_backed(
         encoder.device(),
         rcaps,
         sg32,
         "Exl3GemvMrKsplitReduceF32",
-        "subgroup_size==32||pin32_wg>=256",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]",
         sg32_backed);
   }
   if (!sg32) {
     omarchy::unsupported(
-        tag + " subgroupSize 32 (native or pin32 workgroup >= 256)", out);
+        tag +
+            " subgroupSize 32 (native or pin32 workgroup >= 256) with "
+            "subgroup shuffle",
+        out);
   }
   if (in_split == 1 && kslab.slabs > 1) {
     // Two f32 accumulators per invocation and row, 256 invocations per
@@ -46415,7 +46421,7 @@ bool RMSNormSandwich::use_fallback(Stream s) {
   const auto& caps = dev.capabilities();
   return !(
       dev.compute().binding_limit() >= 6u && caps.storage_buffer_16bit_access &&
-      caps.max_compute_work_group_invocations >= 256u &&
+      caps.shader_int16 && caps.max_compute_work_group_invocations >= 256u &&
       caps.max_compute_work_group_size[0] >= 256u &&
       caps.max_compute_shared_memory_size >= 1028u);
 }
@@ -46444,8 +46450,8 @@ void RMSNormSandwich::eval_gpu(
       caps,
       true,
       "RmsNormSandwichBF16",
-      "storage_buffer_16bit_access+max_wg>=256+shared>=1028",
-      hw.storage_buffer_16bit_access &&
+      "storage_buffer_16bit_access+shader_int16+max_wg>=256+shared>=1028",
+      hw.storage_buffer_16bit_access && hw.shader_int16 &&
           hw.max_compute_work_group_invocations >= 256u &&
           hw.max_compute_work_group_size[0] >= 256u &&
           hw.max_compute_shared_memory_size >= 1028u);

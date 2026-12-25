@@ -108,7 +108,7 @@ diff --git a/mlx/fast.h b/mlx/fast.h
 diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
 --- a/mlx/fast_primitives.h
 +++ b/mlx/fast_primitives.h
-@@ -2455,4 +2455,41 @@
+@@ -2455,4 +2455,54 @@
    int block_size_;
  };
  
@@ -137,6 +137,19 @@ diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
 +
 +  DEFINE_NAME(RMSNormSandwich);
 +  bool is_equivalent(const Primitive& other) const override;
++  // A shapeless replay gets here without the checks of rms_norm_sandwich().
++  // The kernel reads every input by the shape of h, so they are repeated.
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs)
++      override {
++    const auto& h = inputs[0].shape();
++    if (inputs[1].shape() != h || inputs[2].shape() != Shape{h.back()} ||
++        inputs[3].shape() != Shape{h.back()}) {
++      throw std::invalid_argument(
++          "[rms_norm_sandwich] h and residual must have the same shape and "
++          "the weights must be vectors as wide as h.");
++    }
++    return {h, h};
++  }
 +  auto state() const {
 +    return std::make_tuple(
 +        nullptr, post_eps_, pre_eps_, post_offset_, pre_offset_);
