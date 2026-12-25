@@ -75,6 +75,11 @@ VIEWS = (6, 5, 3, 7, 24)  # the output starts on a 16-byte boundary, or it could
 CASES = [
     *(Case(device, m) for device in (M1, M1_MAX, M4_PRO, M5_PRO) for m in EDGES),
     *(Case(device, m) for device in (M1_MAX, M2_MAX) for m in (1024, 1025)),  # their first 128-row tiles
+    # The M2 Max read-ahead tiles: 64 and 128 rows, whole and shifted back, over one to three 64-wide steps.
+    # They start at 128 rows, so three packed matrices of 70 rows take one and a single matrix does not.
+    *(Case(M2_MAX, m, k=k, starts=VIEWS) for m in (127, 128, 129, 191) for k in (64, 128, 192)),
+    *(Case(M2_MAX, m, 64, 128, starts=VIEWS) for m in (1024, 1151)),
+    *(Case(M2_MAX, m, k=128, batch=3, own=own, starts=VIEWS) for m in (70, 130) for own in (0, 1)),
     # Split outputs, ragged pieces among them. The last piece of 300 rows after 260 is shorter than the
     # tile that was picked for the whole call.
     *(Case(device, m, fit=fit, starts=VIEWS)
@@ -269,6 +274,8 @@ REACHED = {
     "M64BF16X32FullNLdsPadK32", "SG4BF16X32FullNLdsPadK32",
     *(f"SG4BF16X32FullNLdsPadK64{tail}" for tail in ("", "FullM", "ShiftM")),
     *(f"SG8BF16X32FullNLdsPadK64{tail}" for tail in ("", "FullM", "ShiftM", "FullMN1", "ShiftMN1")),
+    # the same whole and shifted tiles, reading the activation one block ahead
+    *(f"SG{size}BF16X32FullNLdsPadK64{tail}Ahead" for size in (4, 8) for tail in ("FullM", "ShiftM")),
     # 16 and 32 rows, bf16 activations read in place
     *(f"{rows}BF16Xbf16FullN{fmt}" for rows in ("", "M16") for fmt in ("", "Q4G32", "Q8G32", "Q8G64", "Q8G128")),
     *(f"{rows}BF16Xbf16{fmt}" for rows in ("", "M16") for fmt in ("Q8G32", "Q8G64", "Q8G128")),
@@ -325,6 +332,16 @@ FAULTS = {
         Case(M1_MAX, 256), WRONG),
     "same_k_block_every_step": (
         "shader", "x_row_ptr[rb] + k_base + ks * MAT", "x_row_ptr[rb] + k_base", Case(M1_MAX, 256), WRONG),
+    "read_ahead_repeats_a_row_block": (
+        "shader", "A_PAIR(a_ptr + (rb + 1u) * a_block", "A_PAIR(a_ptr + rb * a_block", Case(M2_MAX, 128), WRONG),
+    "read_ahead_repeats_a_k_block": (
+        "shader", "A_PAIR(a_ptr + k_base + (ks + 1u) * MAT)", "A_PAIR(a_ptr + k_base + ks * MAT)",
+        Case(M2_MAX, 128), WRONG),
+    "read_ahead_forgets_the_lane_column": (
+        "shader", "(cell / MAT) * params.matrix_k + cell % MAT;", "(cell / MAT) * params.matrix_k;",
+        Case(M2_MAX, 191), WRONG),
+    "read_ahead_layout_check_fails": (  # a failed check has to spoil the output, not pass unseen
+        "shader", "a_pairs = cells.length() == 2 &&", "a_pairs = cells.length() == 1 &&", Case(M2_MAX, 1025), WRONG),
     "weight_tile_without_its_padding": (
         "shader", "shared W_T w_s[QMM_W_ROWS * QMM_W_STRIDE];", "shared W_T w_s[QMM_W_ROWS * TILE_N];",
         Case(M1_MAX, 256), "out of bounds for type"),

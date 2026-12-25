@@ -3377,6 +3377,13 @@ enum class ComputeKernel : uint16_t {
   // norm_add_norm.comp: RMSNorm + residual add (+ next RMSNorm) in one dispatch.
   NormAddBF16,
   NormAddNormBF16,
+  // Load-ahead twins of the K64 FullM / ShiftM prefill tiles (qmm_coopmat.comp
+  // -DA_AHEAD), bit-identical. Appended before Count so earlier ComputeKernel
+  // ids stay stable.
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead,
+  QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead,
+  QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead,
   Count,
 };
 

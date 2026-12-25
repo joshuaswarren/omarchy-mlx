@@ -1,0 +1,22 @@
+683515bbc43eeafdf95eaeedbf7f0b634d0bdcae975d172d8d586cb5e3d717d1  libmlx.so
+BUILD-DONE d9e28e9ece862c226cc0a23d623dd39dd43dde0e 2026-12-23T14:53:49Z
+== SwiGLU parity
+===============================================================================
+[doctest] test cases: 1 | 1 passed | 0 failed | 0 skipped
+[doctest] assertions: 8 | 8 passed | 0 failed |
+[doctest] Status: SUCCESS!
+start 2026-12-23T14:53:49Z
+== load-ahead=off: [doctest] test cases:       40 |       31 passed |  9 failed | 94 skipped
+== load-ahead=default: [doctest] test cases:       40 |       31 passed |  9 failed | 94 skipped
+== failed cases that differ between arms:
+none
+== my cases, verbose
+TEST CASE:  G14C load-ahead prefill tiles: default part, env override, kernel map
+TEST CASE:  QmmPrefillCoopmat load-ahead tiles are bit-identical to coopMatLoad
+[doctest] Status: SUCCESS!
+[doctest] assertions: 47 | 47 passed | 0 failed |
+[doctest] test cases:  2 |  2 passed | 0 failed | 132 skipped
+end 2026-12-23T14:54:38Z
+TESTS-DONE rc=0
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-USED count=0

@@ -5458,9 +5458,11 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
     // build where one exists.
     pins.push_back({256, 2048, "MLX_OMARCHY_QMM_XBF16", "0",
         nullptr, nullptr,
-        omarchy::qmm_g4_pad_ratio_kernel(
-            64u, stage_sg4, stage_step_at_256, false, true, false,
-            false),
+        omarchy::qmm_load_ahead_kernel(
+            caps.device_name,
+            omarchy::qmm_g4_pad_ratio_kernel(
+                64u, stage_sg4, stage_step_at_256, false, true, false,
+                false)),
         "Rows64Widened"});
   }
   if (rows_at_1024 == 128u) {
@@ -5469,8 +5471,10 @@ TEST_CASE("coopmat prefill dispatch pins M16, 32-row and TwoN builds") {
     // staged probe.
     pins.push_back({1024, 2048, "MLX_OMARCHY_QMM_XBF16", "0",
         nullptr, nullptr,
-        omarchy::qmm_g4_pad_ratio_kernel(
-            128u, stage_sg4, 64u, false, true, false, false),
+        omarchy::qmm_load_ahead_kernel(
+            caps.device_name,
+            omarchy::qmm_g4_pad_ratio_kernel(
+                128u, stage_sg4, 64u, false, true, false, false)),
         "Rows128Widened"});
     pins.push_back({1024, 2048, "MLX_OMARCHY_QMM_XBF16", "1",
         nullptr, nullptr,
@@ -8299,6 +8303,107 @@ TEST_CASE("QmmPrefillCoopmatSG8 K64 N1 raster twin is bit-identical to GM=4") {
   REQUIRE_EQ(gm4.first.size(), n1.first.size());
   for (size_t i = 0; i < gm4.first.size(); ++i) {
     REQUIRE(gm4.first[i] == n1.first[i]);
+  }
+}
+
+TEST_CASE("G14C load-ahead prefill tiles: default part, env override, kernel map") {
+  using K = mlx::core::omarchy::ComputeKernel;
+  using mlx::core::omarchy::qmm_load_ahead_kernel;
+  EnvGuard guard("MLX_OMARCHY_QMM_LOAD_AHEAD");
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string g13c = "Apple M1 Max (G13C B1)";
+  const std::pair<K, K> twins[] = {
+      {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullM,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead},
+      {K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftM,
+       K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead},
+      {K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullM,
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead},
+      {K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftM,
+       K::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead}};
+  for (const auto& [shipped, ahead] : twins) {
+    unsetenv("MLX_OMARCHY_QMM_LOAD_AHEAD");
+    omarchy::env_note_eval();
+    CHECK(qmm_load_ahead_kernel(g14c, shipped) == ahead);
+    CHECK(qmm_load_ahead_kernel(g13c, shipped) == shipped);
+    setenv("MLX_OMARCHY_QMM_LOAD_AHEAD", "0", 1);
+    omarchy::env_note_eval();
+    CHECK(qmm_load_ahead_kernel(g14c, shipped) == shipped);
+    setenv("MLX_OMARCHY_QMM_LOAD_AHEAD", "1", 1);
+    omarchy::env_note_eval();
+    CHECK(qmm_load_ahead_kernel(g13c, shipped) == ahead);
+  }
+  // Builds without a twin pass through: a staged-tail pick must not lose its
+  // bounds handling.
+  CHECK(qmm_load_ahead_kernel(g14c, K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64) ==
+        K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64);
+}
+
+TEST_CASE("QmmPrefillCoopmat load-ahead tiles are bit-identical to coopMatLoad") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  if (!caps.cooperative_matrix_f32_8 || caps.subgroup_size != 32u) {
+    skip("no f32 8x8x8 cooperative matrix; K64 tiles unavailable");
+    return;
+  }
+  Stream stream = gpu_stream();
+  EnvGuard ahead_guard("MLX_OMARCHY_QMM_LOAD_AHEAD");
+  EnvGuard rows_guard("MLX_OMARCHY_QMM_COOPMAT_ROWS");
+  EnvGuard step_guard("MLX_OMARCHY_QMM_COOPMAT_STEPK");
+  setenv("MLX_OMARCHY_QMM_COOPMAT_STEPK", "64", 1);
+
+  const int n = 2560, k = 1024, group_size = 64, bits = 4;
+  std::mt19937 gen(0xa4ead);
+  std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+  std::vector<float> matrix(static_cast<size_t>(n) * k);
+  for (auto& v : matrix) v = dist(gen);
+  HostQuantizedWeights host = host_affine_quantize(matrix, n, k, group_size, bits);
+  std::vector<float> scales_rt = round_trip(stream, host.scales, bfloat16);
+  std::vector<float> biases_rt = round_trip(stream, host.biases, bfloat16);
+  array w_words(host.words.begin(), Shape{n, k * bits / 32}, uint32);
+  array scales(scales_rt.begin(), Shape{n, k / group_size}, bfloat16);
+  array biases(biases_rt.begin(), Shape{n, k / group_size}, bfloat16);
+
+  // Whole tiles, then a last tile shifted back over the previous one.
+  for (const char* rows : {"128sg8", "64sg4"}) {
+    for (const int m : {2048, 2047, 1025}) {
+      CAPTURE(rows);
+      CAPTURE(m);
+      setenv("MLX_OMARCHY_QMM_COOPMAT_ROWS", rows, 1);
+      std::vector<float> x_values(static_cast<size_t>(m) * k);
+      for (auto& v : x_values) v = dist(gen);
+      array x = astype(
+          array(x_values.begin(), Shape{m, k}, float32), bfloat16, stream);
+      auto run = [&](const char* ahead) {
+        setenv("MLX_OMARCHY_QMM_LOAD_AHEAD", ahead, 1);
+        omarchy::env_note_eval();
+        array out = quantized_matmul(
+            x, w_words, scales, biases, true, group_size, bits, "affine",
+            std::nullopt, stream);
+        out.eval();
+        omarchy::get_command_encoder(stream).synchronize();
+        REQUIRE_MESSAGE(evaluation_error(out).empty(), evaluation_error(out));
+        const int64_t dispatched =
+            omarchy::trace::counters().last_dispatched_kernel.load();
+        return std::pair{readback_f32(stream, out), dispatched};
+      };
+      const auto shipped = run("0");
+      const auto ahead = run("1");
+      CHECK_MESSAGE(
+          shipped.second != ahead.second,
+          "both arms dispatched the same kernel; the parity claim is untested");
+      REQUIRE_EQ(shipped.first.size(), ahead.first.size());
+      // Compare bits: float == takes -0 and +0 as equal. The shipped tile
+      // returns no NaN here, so a tripped lane-layout guard differs too.
+      size_t differing = 0;
+      for (size_t i = 0; i < shipped.first.size(); ++i) {
+        differing +=
+            std::memcmp(&shipped.first[i], &ahead.first[i], sizeof(float)) != 0;
+      }
+      CHECK(differing == 0u);
+    }
   }
 }
 
