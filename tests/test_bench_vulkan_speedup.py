@@ -1535,8 +1535,10 @@ def test_ab_leg_failed_records_carry_no_account_path(monkeypatch, tmp_path, caps
     error = _out_records(argv)[-1]["error"]
     assert "/home/<user>/venvs/x/lib" in error and _home("josh") + "/" not in error
     assert not HOME_NAME.search(text)
-    # The real subprocess: no interpreter exists at that path.
-    missing = str(tmp_path / "venvs" / "b" / "bin" / "python")
+    # The real subprocess, with no interpreter at that path. The path is
+    # named here and not built from tmp_path: on a CI runner the temp
+    # directory is not under anyone's home, and nothing would be withheld.
+    missing = _home("nobody-xyz", "venvs", "b", "bin", "python")
     monkeypatch.setattr(bench, "run_leg_process", _load().run_leg_process)
     argv = _ab_argv(tmp_path, before_python=missing)
     assert bench.run_ab(argv) == bench.EXIT_WORKLOAD
