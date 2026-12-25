@@ -2155,6 +2155,7 @@ struct EagerFusionState {
           pair.state == AddNormPair::State::failed) &&
           !pair.released) {
           pair.released = true;
+          ++test_release_count_;
         for (auto& n : pair.nodes) {
           release_member(n);
         }
@@ -2165,6 +2166,7 @@ struct EagerFusionState {
           fold.state == NormAddFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.pre);
         release_member(fold.add);
         release_member_opt(fold.norm);
@@ -2175,6 +2177,7 @@ struct EagerFusionState {
           pair.state == NormNormPair::State::failed) &&
           !pair.released) {
           pair.released = true;
+          ++test_release_count_;
         for (auto& n : pair.nodes) {
           release_member(n);
         }
@@ -2185,6 +2188,7 @@ struct EagerFusionState {
           pair.state == CastNormPair::State::failed) &&
           !pair.released) {
           pair.released = true;
+          ++test_release_count_;
         for (auto& n : pair.nodes) {
           release_member(n);
         }
@@ -2195,6 +2199,7 @@ struct EagerFusionState {
           pair.state == RopePair::State::failed) &&
           !pair.released) {
           pair.released = true;
+          ++test_release_count_;
         // A norm-carrying member shares its desc with the linked
         // rope_norms fold: detach the member only once that fold is
         // terminal too, else a pending fold's replay loses its inputs.
@@ -2217,6 +2222,7 @@ struct EagerFusionState {
           fold.state == RopeNormFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.norm);
         release_member(fold.rope);
         release_member_opt(fold.view);
@@ -2229,6 +2235,7 @@ struct EagerFusionState {
           fold.state == PrologueFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release(fold.quant);
         release(fold.ids);
         release(fold.w);
@@ -2244,6 +2251,7 @@ struct EagerFusionState {
           fold.state == GdnInProjBaFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release(fold.plan.x);
         release(fold.plan.w_a);
         release(fold.plan.s_a);
@@ -2262,6 +2270,7 @@ struct EagerFusionState {
           group.state == GemvGroup::State::failed) &&
           !group.released) {
           group.released = true;
+          ++test_release_count_;
         for (auto& member : group.members) {
           release_member(member.node);
           release_member_opt(member.epilogue);
@@ -2299,6 +2308,7 @@ struct EagerFusionState {
           group.state == DenseGemvGroup::State::failed) &&
           !group.released) {
           group.released = true;
+          ++test_release_count_;
         for (auto& n : group.nodes) {
           release_member(n);
         }
@@ -2313,6 +2323,7 @@ struct EagerFusionState {
           plan.state == SdpaOnlineRopePlan::State::failed) &&
           !plan.released) {
           plan.released = true;
+          ++test_release_count_;
         release_member(plan.q_rope);
         release_member(plan.k_rope);
         release_member(plan.sdpa);
@@ -2331,6 +2342,7 @@ struct EagerFusionState {
       if ((fold.fired) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.plan.tail);
         release(fold.plan.gate_src);
       }
@@ -2340,6 +2352,7 @@ struct EagerFusionState {
           fold.state == MoeWeightedSumFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.out);
         release(fold.experts);
         release(fold.scores);
@@ -2352,6 +2365,7 @@ struct EagerFusionState {
           fold.state == MoeRouterFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.logits);
         release_member(fold.inds_out);
         release_member(fold.scores_out);
@@ -2366,6 +2380,7 @@ struct EagerFusionState {
           fold.state == GegluFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.out);
         release(fold.gate);
         release_opt(fold.up);
@@ -2377,6 +2392,7 @@ struct EagerFusionState {
           fold.state == UnitWeightFold::State::replayed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.add_node);
         release(fold.base_w);
         fold.inputs.clear();
@@ -2387,6 +2403,7 @@ struct EagerFusionState {
           fold.state == GatherQmmSwigluFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.out);
         release(fold.x);
         release(fold.gate_w);
@@ -2405,6 +2422,7 @@ struct EagerFusionState {
           fold.state == Bf16RouterMatmulFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.out);
         release(fold.x);
         release(fold.w);
@@ -2416,6 +2434,7 @@ struct EagerFusionState {
           fold.state == GatherFpSwigluFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.gather_node);
         fold.gather_inputs.clear();
         release_member(fold.swiglu_node);
@@ -2426,6 +2445,7 @@ struct EagerFusionState {
           fold.state == GatherFpCombineFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.gather_node);
         fold.gather_inputs.clear();
         release_member(fold.combine_node);
@@ -2438,6 +2458,7 @@ struct EagerFusionState {
           fold.state == MoeCombineConvResFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.combine_node);
         fold.combine_inputs.clear();
         release_member(fold.conv_node);
@@ -2449,6 +2470,7 @@ struct EagerFusionState {
           fold.state == QmmConvResFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.qmm_node);
         fold.qmm_inputs.clear();
         release_member(fold.conv_node);
@@ -2459,6 +2481,7 @@ struct EagerFusionState {
           fold.state == GroupedRmsNormFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.out);
         release(fold.x);
         release(fold.w_one);
@@ -2471,6 +2494,7 @@ struct EagerFusionState {
           fold.state == NormGatedFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.out);
         release(fold.x);
         release(fold.w);
@@ -2483,6 +2507,7 @@ struct EagerFusionState {
           fold.state == GatherQmmWsumFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.out);
         release(fold.x);
         release(fold.w);
@@ -2503,6 +2528,7 @@ struct EagerFusionState {
           fold.state == GdnEagerConvFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         release_member(fold.y_out);
         release_member(fold.hf_out);
         release_member_opt(fold.conv_state_out);
@@ -2525,6 +2551,7 @@ struct EagerFusionState {
           fold.state == InklingMgBatchFold::State::failed) &&
           !fold.released) {
           fold.released = true;
+          ++test_release_count_;
         for (auto& n : fold.plan.pre) {
           release_member(n);
         }
@@ -2543,6 +2570,7 @@ struct EagerFusionState {
 };
 
 thread_local EagerFusionState* eager_state = nullptr;
+thread_local size_t test_release_count_ = 0;
 thread_local std::vector<std::uintptr_t> test_skip_claims;
 thread_local double eager_dispatch_us = 0.0;
 thread_local size_t eager_dispatch_calls = 0;
@@ -6630,6 +6658,14 @@ FoldPlanKey compute_fold_plan_key(const std::deque<array>& tape) {
   env_note_eval();
   static thread_local TapeIndex<uint32_t> standalone_id_map;
   return compute_fold_plan_key_impl(tape, standalone_id_map);
+}
+
+size_t test_release_count() {
+  return test_release_count_;
+}
+
+void reset_test_release_count() {
+  test_release_count_ = 0;
 }
 
 FoldPlanCacheStats fold_plan_cache_stats() {
