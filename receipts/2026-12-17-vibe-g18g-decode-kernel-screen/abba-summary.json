@@ -1,0 +1,149 @@
+{
+ "legs": 13,
+ "timed_legs": 12,
+ "schedule": "1 untimed warmup (arm A) + intended (B A A B) x 3. NOT fully interleaved: legs 10-13 (A1b, A2a, A3a, A2b) are re-runs appended after all B legs completed (first-pass A legs returned empty output). Same-host re-run on wheel mlx_omarchy-0.32.4.dev202612170403+9fe37e0c0 with a different prompt than the screening legs (ids ce9fad8561f6565d vs e783ff5c201d1dfd); first-pass aggregate preserved in abba-summary-first-pass.json (+0.81%, per-leg logs lost).",
+ "parity_0ulp": true,
+ "ids": [
+  "ce9fad8561f6565d"
+ ],
+ "b_rates": [
+  24.9206,
+  25.1814,
+  25.3498,
+  24.93,
+  24.7741,
+  24.8133
+ ],
+ "a_rates": [
+  25.0852,
+  24.888,
+  24.9916,
+  24.9474,
+  24.2238,
+  24.7701
+ ],
+ "b_median": 24.9253,
+ "a_median": 24.9177,
+ "median_delta_pct": 0.031,
+ "legs_detail": [
+  {
+   "order": 1,
+   "arm": "A-warmup",
+   "tag": "warmupA",
+   "timed": false,
+   "decode_tps": 25.1259,
+   "ids_sha256_16": "ce9fad8561f6565d",
+   "rerun": false
+  },
+  {
+   "order": 2,
+   "arm": "B",
+   "tag": "B1",
+   "timed": true,
+   "decode_tps": 24.9206,
+   "ids_sha256_16": "ce9fad8561f6565d",
+   "rerun": false
+  },
+  {
+   "order": 3,
+   "arm": "A",
+   "tag": "A1a",
+   "timed": true,
+   "decode_tps": 25.0852,
+   "ids_sha256_16": "ce9fad8561f6565d",
+   "rerun": false
+  },
+  {
+   "order": 4,
+   "arm": "B",
+   "tag": "B1b",
+   "timed": true,
+   "decode_tps": 25.1814,
+   "ids_sha256_16": "ce9fad8561f6565d",
+   "rerun": false
+  },
+  {
+   "order": 5,
+   "arm": "B",
+   "tag": "B2",
+   "timed": true,
+   "decode_tps": 25.3498,
+   "ids_sha256_16": "ce9fad8561f6565d",
+   "rerun": false
+  },
+  {
+   "order": 6,
+   "arm": "B",
+   "tag": "B2b",
+   "timed": true,
+   "decode_tps": 24.93,
+   "ids_sha256_16": "ce9fad8561f6565d",
+   "rerun": false
+  },
+  {
+   "order": 7,
+   "arm": "B",
+   "tag": "B3",
+   "timed": true,
+   "decode_tps": 24.7741,
+   "ids_sha256_16": "ce9fad8561f6565d",
+   "rerun": false
+  },
+  {
+   "order": 8,
+   "arm": "A",
+   "tag": "A3b",
+   "timed": true,
+   "decode_tps": 24.888,
+   "ids_sha256_16": "ce9fad8561f6565d",
+   "rerun": false
+  },
+  {
+   "order": 9,
+   "arm": "B",
+   "tag": "B3b",
+   "timed": true,
+   "decode_tps": 24.8133,
+   "ids_sha256_16": "ce9fad8561f6565d",
+   "rerun": false
+  },
+  {
+   "order": 10,
+   "arm": "A",
+   "tag": "A1b",
+   "timed": true,
+   "decode_tps": 24.9916,
+   "ids_sha256_16": "ce9fad8561f6565d",
+   "rerun": true
+  },
+  {
+   "order": 11,
+   "arm": "A",
+   "tag": "A2a",
+   "timed": true,
+   "decode_tps": 24.9474,
+   "ids_sha256_16": "ce9fad8561f6565d",
+   "rerun": true
+  },
+  {
+   "order": 12,
+   "arm": "A",
+   "tag": "A3a",
+   "timed": true,
+   "decode_tps": 24.2238,
+   "ids_sha256_16": "ce9fad8561f6565d",
+   "rerun": true
+  },
+  {
+   "order": 13,
+   "arm": "A",
+   "tag": "A2b",
+   "timed": true,
+   "decode_tps": 24.7701,
+   "ids_sha256_16": "ce9fad8561f6565d",
+   "rerun": true
+  }
+ ],
+ "note": "Re-run 2026-12-18 on the same host class (Apple M6 G18G) after the original per-leg logs were found not retained; wheel mlx_omarchy-0.32.4.dev202612170403+9fe37e0c0 (same performance class as the d826c74 diag wheel, ~25.2 tok/s default), mlx-community/Qwen3-8B-4bit snapshot 545dc425, 512-token prompt + 64 greedy tokens, MLX_DISABLE_COMPILE=1 MLX_OMARCHY_DEFER_TOKENS=0 seed 0. ids hash differs from the screening legs (different prompt text) but is identical across all 13 legs.",
+ "mean_delta_pct": 0.714
+}

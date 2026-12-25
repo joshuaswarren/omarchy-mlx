@@ -1,4 +1,8 @@
-"""mlx_omarchy_muse: load the published Muse Spark Open community checkpoints through mlx-lm.
+"""Load Muse Glimmer 1.5 and Muse Spark Open text models through mlx-lm.
+
+For Muse Glimmer 1.5 INT4, register the adapter before mlx_lm.load(). Pass the local checkpoint
+directory with its original config.json. The adapter preserves the packed fractional Q4 codes.
+Use the model's default cache for 4-bit global attention and BF16 sliding windows.
 
 The mlx-community Muse Spark Open quantizations (3bit, 4bit) carry model_type "muse_spark" and the
 Hugging Face text_config layout. mlx-lm main has no loader for that name: its muse_spark_open class
@@ -11,7 +15,7 @@ The licence text is LICENSES/mlx-lm.txt.
 
     import mlx_omarchy_muse
     mlx_omarchy_muse.register()
-    # mlx_lm.load(...) now resolves model_type "muse_spark"
+    # mlx_lm.load(...) now resolves "muse_glimmer" and "muse_spark"
 
 register() installs this class as mlx_lm.models.muse_spark, also when the installed mlx-lm ships its own module of that name. mlx-lm 0.32.2 and later do: that module
 reads the native checkpoint layout and imports the eight fused Metal kernels, so it does not load the community checkpoints on a Vulkan backend. Set
@@ -31,6 +35,8 @@ __version__ = "0.1.0"
 MODEL_NAME = "mlx_lm.models.muse_spark"
 MODEL_PATH = Path(__file__).with_name("muse_spark.py")
 SOURCE_SHA256 = "9b507590febd23224368b794d73baf0b2f2003e9b78cabf9200a781f7f1dc749"
+GLIMMER_NAME = "mlx_lm.models.muse_glimmer"
+GLIMMER_PATH = Path(__file__).with_name("muse_glimmer.py")
 PRUNE_ENV = "MLX_OMARCHY_PIPELINE_PRUNE"
 
 
@@ -91,28 +97,51 @@ def is_registered() -> bool:
     return module is not None and getattr(module, "__file__", None) == str(MODEL_PATH)
 
 
-def register() -> bool:
-    """Install the vendored class as mlx_lm.models.muse_spark. Return True when it was installed or replaced an mlx-lm module."""
-    if is_registered() or os.environ.get("MLX_OMARCHY_MUSE_UPSTREAM") == "1":
-        return False
-    spec = importlib.util.spec_from_file_location(MODEL_NAME, MODEL_PATH)
+def _install(name: str, path: Path, attr: str) -> bool:
+    """Load a vendored family file and expose it as mlx_lm.models.<attr>."""
+    spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load {MODEL_PATH}")
+        raise ImportError(f"cannot load {path}")
     module = importlib.util.module_from_spec(spec)
-    previous = sys.modules.get(MODEL_NAME)
-    sys.modules[MODEL_NAME] = module
+    previous = sys.modules.get(name)
+    sys.modules[name] = module
     try:
         spec.loader.exec_module(module)
     except BaseException:
         if previous is None:
-            del sys.modules[MODEL_NAME]
+            del sys.modules[name]
         else:
-            sys.modules[MODEL_NAME] = previous
+            sys.modules[name] = previous
         raise
-    if os.environ.get(PRUNE_ENV) == "1":
-        _install_prune(module)
-    setattr(importlib.import_module("mlx_lm.models"), "muse_spark", module)
+    setattr(importlib.import_module("mlx_lm.models"), attr, module)
     return True
 
 
-__all__ = ["MODEL_NAME", "MODEL_PATH", "SOURCE_SHA256", "is_registered", "register"]
+def register() -> bool:
+    """Install the vendored classes as mlx_lm.models.muse_spark and
+    mlx_lm.models.muse_glimmer. Return True when either was installed or
+    replaced an mlx-lm module."""
+    if os.environ.get("MLX_OMARCHY_MUSE_UPSTREAM") == "1":
+        return False
+    installed = False
+    if not is_registered():
+        _install(MODEL_NAME, MODEL_PATH, "muse_spark")
+        if os.environ.get(PRUNE_ENV) == "1":
+            _install_prune(sys.modules[MODEL_NAME])
+        installed = True
+    glimmer = sys.modules.get(GLIMMER_NAME)
+    if glimmer is None or getattr(glimmer, "__file__", None) != str(GLIMMER_PATH):
+        _install(GLIMMER_NAME, GLIMMER_PATH, "muse_glimmer")
+        installed = True
+    return installed
+
+
+__all__ = [
+    "MODEL_NAME",
+    "MODEL_PATH",
+    "SOURCE_SHA256",
+    "GLIMMER_NAME",
+    "GLIMMER_PATH",
+    "is_registered",
+    "register",
+]

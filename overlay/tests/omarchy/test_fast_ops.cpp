@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -32,6 +33,7 @@
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/trace.h"
+#include "mlx/compile.h"
 #include "mlx/fast.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/ops.h"
@@ -740,6 +742,47 @@ TEST_CASE("fused rope_rms_norm is bit-exact against the composed chain") {
       "odd width 127 rope_rms_norm leg must refuse with the named fuse error");
 }
 
+// Focused regression: one Llama-projection cell (D=128, T=9) must keep the
+// fused rope_rms_norm contract bit-exact to the composed chain and dispatch
+// FastRopeNormBF16W128. The broad sweep above covers dispatch edges; this
+// narrow case keeps the merge-gate budget under control.
+TEST_CASE("fused rope_rms_norm matches composed at the Llama projection shape") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const int rows = 9;
+  const int width = 128;
+  const float eps = 1e-6f;
+  auto x_data = pattern(static_cast<size_t>(rows) * width, width + 31);
+  auto w_data = pattern(width, width + 47);
+  array x = astype(
+      array(x_data.data(), Shape{1, rows, 1, width}, float32),
+      bfloat16,
+      stream);
+  array w = astype(
+      array(w_data.data(), Shape{width}, float32), bfloat16, stream);
+  array fused = fast::rope_rms_norm(
+      x, width, w, eps, false, 10000.0f, 1.0f, 0, stream);
+  eval(fused);
+  omarchy::get_command_encoder(stream).synchronize();
+  CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(),
+           static_cast<int64_t>(omarchy::ComputeKernel::FastRopeNormBF16W128));
+  array composed = fast::rope(
+      fast::rms_norm(x, w, eps, stream), width, false, 10000.0f, 1.0f, 0);
+  array fused32 = astype(fused, float32, stream);
+  array composed32 = astype(composed, float32, stream);
+  eval(fused32);
+  eval(composed32);
+  omarchy::get_command_encoder(stream).synchronize();
+  REQUIRE(fused32.shape() == composed32.shape());
+  const float* pa = fused32.data<float>();
+  const float* pb = composed32.data<float>();
+  for (size_t i = 0; i < fused32.size(); ++i) {
+    INFO("mismatch at ", i, " fused=", pa[i], " composed=", pb[i]);
+    CHECK_EQ(pa[i], pb[i]);
+  }
+}
 TEST_CASE("rope_rms_norm vjp matches the composed chain and host differences") {
   if (!compute_available()) {
     return;
@@ -5689,6 +5732,289 @@ TEST_CASE("RMSNormVJP and LayerNormVJP tiled dw/db reduction matches host math a
       require_close(got_ln_db, want_ln_db, tol, "tiled layer vjp db");
     }
   }
+}
+
+TEST_CASE("rms_norm_sandwich is bit-exact against the composed norms") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  REQUIRE(setenv("MLX_OMARCHY_SANDWICH_NORM", "1", 1) == 0);
+  omarchy::env_note_eval();
+  auto bits = [&](const array& value) {
+    array copy = contiguous(view(value, uint16, stream), false, stream);
+    copy.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint16_t* data = copy.data<uint16_t>();
+    return std::vector<uint16_t>(data, data + copy.size());
+  };
+  auto dispatches = [] {
+    return omarchy::trace::counters().vk_compute_dispatches.load();
+  };
+  auto last_kernel = [] {
+    return omarchy::trace::counters().last_dispatched_kernel.load();
+  };
+  const auto fused_kernel =
+      static_cast<int64_t>(omarchy::ComputeKernel::RmsNormSandwichBF16);
+  // The reference is written out here so it cannot share a defect with the
+  // primitive's own fallback.
+  auto norm = [&](const array& x, const array& w, float eps, float offset) {
+    array x32 = astype(x, float32, stream);
+    array w32 = astype(w, float32, stream);
+    if (offset != 0.0f) {
+      w32 = add(array(offset, float32), w32, stream);
+    }
+    array inv = rsqrt(
+        add(mean(square(x32, stream), -1, true, stream),
+            array(eps, float32),
+            stream),
+        stream);
+    return astype(
+        multiply(multiply(x32, inv, stream), w32, stream), bfloat16, stream);
+  };
+  const float post_eps = 1e-6f;
+  const float pre_eps = 1e-5f;
+  auto check = [&](const array& h,
+                   const array& residual,
+                   const array& post_w,
+                   const array& pre_w,
+                   float offset,
+                   const std::string& what) {
+    eval({h, residual, post_w, pre_w});
+    array want_r = add(residual, norm(h, post_w, post_eps, offset), stream);
+    array want_out = norm(want_r, pre_w, pre_eps, offset);
+    eval({want_r, want_out});
+    CHECK_NE(last_kernel(), fused_kernel);
+    const uint64_t before = dispatches();
+    auto got = fast::rms_norm_sandwich(
+        h, residual, post_w, post_eps, pre_w, pre_eps, offset, offset, stream);
+    eval(got);
+    // One dispatch, and it is the fused kernel: a fallback would compare the
+    // composed graph with itself.
+    if (h.flags().row_contiguous && residual.flags().row_contiguous &&
+        post_w.flags().row_contiguous && pre_w.flags().row_contiguous) {
+      CHECK_EQ(dispatches() - before, static_cast<uint64_t>(1));
+    }
+    CHECK_EQ(last_kernel(), fused_kernel);
+    size_t r_diffs = 0;
+    size_t out_diffs = 0;
+    auto gr = bits(got[0]);
+    auto wr = bits(want_r);
+    auto go = bits(got[1]);
+    auto wo = bits(want_out);
+    REQUIRE_EQ(gr.size(), wr.size());
+    REQUIRE_EQ(go.size(), wo.size());
+    for (size_t i = 0; i < wr.size(); ++i) {
+      r_diffs += gr[i] != wr[i];
+      out_diffs += go[i] != wo[i];
+    }
+    CHECK_MESSAGE(r_diffs == 0, what, " residual bit diffs: ", r_diffs);
+    CHECK_MESSAGE(out_diffs == 0, what, " norm bit diffs: ", out_diffs);
+  };
+  auto bf16 = [&](size_t count, Shape shape, uint32_t seed, float scale) {
+    auto values = pattern(count, seed);
+    array a(values.begin(), std::move(shape), float32);
+    return astype(multiply(a, array(scale), stream), bfloat16, stream);
+  };
+  // 6656 is Muse Glimmer's width; the others cover the grouped walk, its
+  // tail, odd widths and both ends of the admitted range.
+  for (int dims :
+       {256, 257, 384, 1000, 1023, 1024, 1025, 2304, 3584, 6656, 8192, 16384}) {
+    array post_w = bf16(dims, Shape{dims}, 17, 0.4f);
+    array pre_w = bf16(dims, Shape{dims}, 19, 0.7f);
+    for (int rows : {1, 2, 5}) {
+      const size_t count = static_cast<size_t>(rows) * dims;
+      for (float scale : {1.0f, 37.5f, 1e-3f}) {
+        for (float offset : {0.0f, 1.0f}) {
+          check(
+              bf16(count, Shape{1, rows, dims}, 23 + rows, scale),
+              bf16(count, Shape{1, rows, dims}, 29 + rows, 8.0f),
+              post_w,
+              pre_w,
+              offset,
+              "D=" + std::to_string(dims) + " rows=" + std::to_string(rows) +
+                  " scale=" + std::to_string(scale) +
+                  " offset=" + std::to_string(offset));
+        }
+      }
+    }
+  }
+  // bf16 rounding hides most float32 differences: one ULP in a row's scale
+  // changes about one output in 65536. These grids have enough elements, and
+  // enough spread between them, that a different summation order in either
+  // norm shows up in several rows.
+  auto spread = [&](int rows, int dims, uint32_t seed) {
+    auto values = pattern(static_cast<size_t>(rows) * dims, seed);
+    uint32_t state = seed;
+    for (auto& value : values) {
+      state = state * 1664525u + 1013904223u;
+      value = std::ldexp(value, static_cast<int>((state >> 20) % 13u) - 6);
+    }
+    array a(values.begin(), Shape{rows, dims}, float32);
+    return astype(a, bfloat16, stream);
+  };
+  for (auto [rows, dims] : {std::pair{128, 6656}, {256, 2304}, {64, 16384}}) {
+    check(
+        spread(rows, dims, 59),
+        spread(rows, dims, 61),
+        bf16(dims, Shape{dims}, 17, 0.4f),
+        bf16(dims, Shape{dims}, 19, 0.7f),
+        1.0f,
+        "spread D=" + std::to_string(dims));
+  }
+  // Odd element offsets, a strided input, and all-zero rows.
+  const int dims = 1536;
+  array post_w = slice(
+      bf16(dims + 3, Shape{dims + 3}, 31, 0.4f), {3}, {dims + 3}, stream);
+  array pre_w = slice(
+      bf16(dims + 1, Shape{dims + 1}, 37, 0.4f), {1}, {dims + 1}, stream);
+  array wide = bf16(size_t{7} * dims, Shape{7, dims}, 41, 2.0f);
+  array res = bf16(size_t{7} * dims, Shape{7, dims}, 43, 2.0f);
+  check(
+      slice(wide, {3, 0}, {6, dims}, stream),
+      slice(res, {1, 0}, {4, dims}, stream),
+      post_w,
+      pre_w,
+      1.0f,
+      "sliced");
+  check(
+      transpose(
+          bf16(size_t{7} * dims, Shape{dims, 7}, 47, 2.0f), {1, 0}, stream),
+      res,
+      post_w,
+      pre_w,
+      1.0f,
+      "transposed");
+  check(
+      wide,
+      res,
+      slice(
+          bf16(size_t{2} * dims, Shape{2 * dims}, 71, 0.4f),
+          Shape{1},
+          Shape{2 * dims},
+          Shape{2},
+          stream),
+      slice(
+          bf16(size_t{3} * dims, Shape{3 * dims}, 73, 0.4f),
+          Shape{0},
+          Shape{3 * dims},
+          Shape{3},
+          stream),
+      1.0f,
+      "strided weights");
+  // One element per row: +inf, -inf, NaN, a value whose square overflows,
+  // and a row that stays finite.
+  std::vector<float> special(size_t{5} * dims, 0.75f);
+  const float inf = std::numeric_limits<float>::infinity();
+  special[255] = inf;
+  special[dims + 256] = -inf;
+  special[2 * dims + 1023] = std::numeric_limits<float>::quiet_NaN();
+  special[3 * dims + dims - 1] = 1e30f;
+  check(
+      astype(array(special.begin(), Shape{5, dims}, float32), bfloat16, stream),
+      slice(res, {0, 0}, {5, dims}, stream),
+      post_w,
+      pre_w,
+      1.0f,
+      "infinities and NaNs");
+  check(
+      zeros({2, dims}, bfloat16, stream),
+      zeros({2, dims}, bfloat16, stream),
+      post_w,
+      pre_w,
+      1.0f,
+      "zero");
+  // A shapeless trace replays the kernel with other rows and another width. It
+  // refuses inputs that no longer fit each other: the kernel would read past
+  // their ends. compile() returns the function as it is without this switch,
+  // so the traces are counted: one, and every later call is a replay.
+  int traces = 0;
+  REQUIRE(setenv("MLX_OMARCHY_ENABLE_COMPILE", "1", 1) == 0);
+  auto replay = compile(
+      [&](const std::vector<array>& in) {
+        ++traces;
+        return fast::rms_norm_sandwich(
+            in[0], in[1], in[2], post_eps, in[3], pre_eps, 1.0f, 1.0f, stream);
+      },
+      /*shapeless=*/true);
+  REQUIRE(unsetenv("MLX_OMARCHY_ENABLE_COMPILE") == 0);
+  for (auto [rows, width] : {std::pair{2, 1024}, {5, 1024}, {1, 2304}}) {
+    const size_t count = static_cast<size_t>(rows) * width;
+    std::vector<array> in{
+        bf16(count, Shape{rows, width}, 79, 2.0f),
+        bf16(count, Shape{rows, width}, 83, 2.0f),
+        bf16(width, Shape{width}, 89, 0.4f),
+        bf16(width, Shape{width}, 97, 0.7f)};
+    eval(in);
+    auto want = fast::rms_norm_sandwich(
+        in[0], in[1], in[2], post_eps, in[3], pre_eps, 1.0f, 1.0f, stream);
+    eval(want);
+    auto got = replay(in);
+    eval(got);
+    CHECK_EQ(last_kernel(), fused_kernel);
+    CHECK(bits(got[0]) == bits(want[0]));
+    CHECK(bits(got[1]) == bits(want[1]));
+    in[3] = bf16(256, Shape{256}, 97, 0.7f);
+    CHECK_THROWS_AS(replay(in), std::invalid_argument);
+  }
+  CHECK_EQ(traces, 1);
+  REQUIRE(unsetenv("MLX_OMARCHY_SANDWICH_NORM") == 0);
+  omarchy::env_note_eval();
+}
+
+TEST_CASE("rms_norm_sandwich keeps the composed graph outside its range") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto fused_kernel =
+      static_cast<int64_t>(omarchy::ComputeKernel::RmsNormSandwichBF16);
+  auto runs_fused = [&](int dims, Dtype dtype) {
+    auto values = pattern(static_cast<size_t>(dims), 53);
+    array x = astype(
+        array(values.begin(), Shape{1, dims}, float32), dtype, stream);
+    array w =
+        astype(array(values.begin(), Shape{dims}, float32), dtype, stream);
+    eval({x, w});
+    auto got = fast::rms_norm_sandwich(
+        x, x, w, 1e-6f, w, 1e-5f, 0.0f, 0.0f, stream);
+    eval(got);
+    CHECK_EQ(got[0].dtype(), dtype);
+    CHECK_EQ(got[1].dtype(), dtype);
+    return omarchy::trace::counters().last_dispatched_kernel.load() ==
+        fused_kernel;
+  };
+  CHECK_FALSE(runs_fused(256, bfloat16)); // off by default
+  REQUIRE(setenv("MLX_OMARCHY_SANDWICH_NORM", "1", 1) == 0);
+  omarchy::env_note_eval();
+  CHECK(runs_fused(256, bfloat16));
+  CHECK_FALSE(runs_fused(128, bfloat16));
+  CHECK_FALSE(runs_fused(256, float32));
+  REQUIRE(unsetenv("MLX_OMARCHY_SANDWICH_NORM") == 0);
+  omarchy::env_note_eval();
+
+  array x = zeros({2, 256}, bfloat16, stream);
+  array w = zeros({256}, bfloat16, stream);
+  CHECK_THROWS(fast::rms_norm_sandwich(
+      x,
+      zeros({1, 256}, bfloat16, stream),
+      w,
+      1e-6f,
+      w,
+      1e-5f,
+      0.0f,
+      0.0f,
+      stream));
+  CHECK_THROWS(fast::rms_norm_sandwich(
+      x,
+      x,
+      zeros({128}, bfloat16, stream),
+      1e-6f,
+      w,
+      1e-5f,
+      0.0f,
+      0.0f,
+      stream));
 }
 
 TEST_CASE("scaled_dot_product_attention tiles queries past the score binding range") {

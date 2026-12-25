@@ -1208,15 +1208,19 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 60000);
 
-  // G17C narrows MoE-gather decode batches to 60000 while dense decode
-  // keeps 100000 (receipts/2026-12-11-g17c-moe-decode-budget-60000);
-  // prefill-only batches cap at 15000, while a batch holding a gather
-  // decode kernel routes to the MoE budget even when a prefill-named
+  // G17C narrows nvfp4 MoE-gather decode batches to 60000 and affine-Q4
+  // GatherQmmQ4* batches to 30000 while dense decode keeps 100000;
+  // prefill-only batches cap at 60000, while a batch holding a gather
+  // decode kernel routes to its MoE budget even when a prefill-named
   // kernel shares the batch (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M5 Max (G17C B1)") == 30000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, false) == 100000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true, true) == 30000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true, false) == 60000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, false) == 60000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, true, true) == 30000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true) == 35000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true, true) == 35000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true, true) == 60000);

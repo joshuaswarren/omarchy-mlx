@@ -1,0 +1,16 @@
+--- a/mlx/backend/cuda/quantized/fp_quantize.cuh
++++ b/mlx/backend/cuda/quantized/fp_quantize.cuh
+@@ -251,10 +251,10 @@
+   // Note: 128 byte alignment is a requirement for shared memory buffers
+   // if only we use swizzling while tma copy
+   // if swizzling is not used, pointers must be 16 byte aligned
+-  __shared__ alignas(16) T in_smem[BUFF_ELEMS * BUFFS_NUM];
+-  __shared__ alignas(16) uint8_t out_smem[BUFF_ELEMS * BUFFS_NUM];
++  alignas(16) __shared__ T in_smem[BUFF_ELEMS * BUFFS_NUM];
++  alignas(16) __shared__ uint8_t out_smem[BUFF_ELEMS * BUFFS_NUM];
+ 
+-  __shared__ alignas(8) uint64_t mbar[STEPS];
++  alignas(8) __shared__ uint64_t mbar[STEPS];
+ 
+   T thread_data[TILE_M];
+   uint32_t rbits = 0; // Reserved for stochastic rounding

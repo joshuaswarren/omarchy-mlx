@@ -136,7 +136,7 @@ bool CommandEncoder::wave_sched() {
   // a node's inputs are final once its hazard sources complete, and every
   // hazard source of a node sits in a strictly earlier wave.
   static const bool on = []() {
-    const char* e = std::getenv("MLX_OMARCHY_WAVE_SCHED");
+    const char* e = omarchy::env_str("MLX_OMARCHY_WAVE_SCHED");
     const bool want = e != nullptr
         ? env_flag("MLX_OMARCHY_WAVE_SCHED")
         : wave_sched_default_part(
@@ -152,7 +152,7 @@ bool CommandEncoder::wave_diag() {
   // max-level hazard source) and print a compact histogram. Counts only;
   // inert for recording.
   static const bool on = []() {
-    const char* e = std::getenv("MLX_OMARCHY_WAVE_DIAG");
+    const char* e = omarchy::env_str("MLX_OMARCHY_WAVE_DIAG");
     return e != nullptr && env_flag("MLX_OMARCHY_WAVE_DIAG");
   }();
   return on;
@@ -167,14 +167,14 @@ bool CommandEncoder::export_dep_masks() {
 }
 bool CommandEncoder::dep_dump() {
   static const int n = []() {
-    const char *v = getenv("MLX_OMARCHY_DEP_DUMP");
+    const char *v = omarchy::env_str("MLX_OMARCHY_DEP_DUMP");
     return v ? atoi(v) : 0;
   }();
   return n > 0;
 }
 int CommandEncoder::dep_dump_n() {
   static const int n = []() {
-    const char *v = getenv("MLX_OMARCHY_DEP_DUMP");
+    const char *v = omarchy::env_str("MLX_OMARCHY_DEP_DUMP");
     return v ? atoi(v) : 0;
   }();
   return n;
@@ -187,7 +187,7 @@ bool CommandEncoder::gated_barriers() {
   // shapes recorded commands, so flipping it mid-batch would desync the
   // tracker from the command buffer.
   static const bool on = []() {
-    return std::getenv("MLX_OMARCHY_GATED_BARRIERS") == nullptr ||
+    return omarchy::env_str("MLX_OMARCHY_GATED_BARRIERS") == nullptr ||
         env_flag("MLX_OMARCHY_GATED_BARRIERS");
   }();
   return on;
@@ -225,7 +225,7 @@ bool CommandEncoder::compute_barrier() {
   // batch head or a copy, fill or inline update since the last full barrier
   // keeps the full barrier.
   static const bool on = []() {
-    const int setting = std::getenv("MLX_OMARCHY_COMPUTE_BARRIER") == nullptr
+    const int setting = omarchy::env_str("MLX_OMARCHY_COMPUTE_BARRIER") == nullptr
         ? -1
         : (env_flag("MLX_OMARCHY_COMPUTE_BARRIER") ? 1 : 0);
     return select_compute_barrier(
@@ -598,12 +598,24 @@ void CommandEncoder::ensure_recording() {
         cmd_, slots_[chosen].started, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
     slot_timestamp_armed_ = false;
     if (timestamp_pool_ != VK_NULL_HANDLE) {
-      auto& dt = vk::device_table();
-      const uint32_t qbase = static_cast<uint32_t>(chosen * 2);
-      dt.CmdResetQueryPool(cmd_, timestamp_pool_, qbase, 2u);
-      dt.CmdWriteTimestamp(
-          cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamp_pool_, qbase);
-      slot_timestamp_armed_ = true;
+      // Only pay per-submit vkCmdResetQueryPool + vkCmdWriteTimestamp barriers
+      // when StreamBudget is actively rate-limiting this stream (or explicitly
+      // forced via MLX_OMARCHY_SUBMIT_TIMESTAMPS=1). Unlimited streams still
+      // account wall-clock usage in the completion handler without stalling the
+      // GPU pipeline on every submission (~1.2 ms saved per M=8 Inkling step
+      // and +3.3 tok/s on M=1 decode on Apple M5 Max G17C).
+      const char* ts_env = omarchy::env_str("MLX_OMARCHY_SUBMIT_TIMESTAMPS");
+      const bool want_submit_ts = (ts_env != nullptr && ts_env[0] != '\0')
+          ? (std::strcmp(ts_env, "0") != 0)
+          : (budget_ && budget_->is_limited());
+      if (want_submit_ts) {
+        auto& dt = vk::device_table();
+        const uint32_t qbase = static_cast<uint32_t>(chosen * 2);
+        dt.CmdResetQueryPool(cmd_, timestamp_pool_, qbase, 2u);
+        dt.CmdWriteTimestamp(
+            cmd_, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamp_pool_, qbase);
+        slot_timestamp_armed_ = true;
+      }
     }
   }
   prof::get().on_begin(
@@ -3013,7 +3025,7 @@ bool CommandEncoder::replay(
     const Capture& cap,
     const std::vector<array>& inputs) {
   std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
-  static const bool replay_dbg = std::getenv("MLX_OMARCHY_REPLAY_DEBUG");
+  static const bool replay_dbg = omarchy::env_str("MLX_OMARCHY_REPLAY_DEBUG");
   if (replay_dbg) {
     std::fprintf(
         stderr,

@@ -38,8 +38,11 @@
 #include "mlx/backend/omarchy/gather_tile_policy.h"
 #include "mlx/backend/omarchy/device_local_activations.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/exl3_kslab.h"
 #include "mlx/backend/omarchy/inference_weights.h"
+#include "mlx/backend/omarchy/omarchy.h"
 #include "mlx/backend/omarchy/sdpa_prefill_select.h"
+#include "mlx/backend/omarchy/sdpa_vjp_tiles.h"
 #include "mlx/backend/omarchy/slicing.h"
 // Per-operation i64/u64 elementwise blobs for the G18G packer
 // fallback in dispatch_int_elementwise_to (aurora-silicon/mesa#739).
@@ -92,6 +95,7 @@
 #include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/gpu/eval.h"
 #include "mlx/backend/cpu/eval.h"
+#include "mlx/config.h"
 #include "mlx/primitives.h"
 #include "mlx/ops.h"
 
@@ -547,6 +551,8 @@ enum ElementwiseOperation : uint32_t {
   AbsFloatOperation,
   DivQuotientFloatOperation,
   FloorDivideFloatOperation,
+  // Its own build of elementwise.comp (-DHYPOT_ONLY), not a case.
+  HypotFloatOperation,
 };
 static_assert(PowerFloatOperation == omarchy::kFloatPowerOperation);
 
@@ -815,7 +821,7 @@ array materialize_batched_matrix(
 // Env kill switch: MLX_OMARCHY_INKLING_STRIDED=0 restores the old
 // materialize-always behavior (also the ABBA B arm).
 bool inkling_strided_ok() {
-  const char* env = std::getenv("MLX_OMARCHY_INKLING_STRIDED");
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_STRIDED");
   return env == nullptr || std::strcmp(env, "0") != 0;
 }
 
@@ -2444,6 +2450,13 @@ void dispatch_float_elementwise_to(
         omarchy::ComputeKernel::ElementwisePowerF32,
         omarchy::ComputeKernel::ElementwisePowerF16,
         omarchy::ComputeKernel::ElementwisePowerBF16);
+  }
+  if (operation == HypotFloatOperation) {
+    kernel = select_float_kernel(
+        out.dtype(),
+        omarchy::ComputeKernel::ElementwiseHypotF32,
+        omarchy::ComputeKernel::ElementwiseHypotF16,
+        omarchy::ComputeKernel::ElementwiseHypotBF16);
   }
   encoder.dispatch_compute(
       kernel, bindings, params, omarchy::compute_dispatch_group_count(count));
@@ -4095,25 +4108,41 @@ void dispatch_softmax(
   std::optional<array> dense_sinks;
   if (sinks != nullptr) {
     if (sinks->ndim() == 2) {
-      // Per-query sinks have shape (q_len, heads); softmax rows are ordered
-      // (batch, heads, q_len, k_len), so transpose to contiguous (heads, q_len)
-      // and index with (row / 1) % (heads * q_len) = h * q_len + qi.
       const array& s2d = ensure_dense(
           *sinks, sinks->flags().row_contiguous, dense_sinks_in, encoder, s);
       const int sq = s2d.shape(0);
       const int sh = s2d.shape(1);
-      array sinks_t(Shape{sh, sq}, s2d.dtype(), nullptr, {});
-      sinks_t.copy_shared_buffer(
-          s2d,
-          Strides{1, sh},
-          array::Flags{true, false, true},
-          s2d.data_size(),
-          0);
-      sinks = &ensure_dense(sinks_t, false, dense_sinks, encoder, s);
-      params.operation = 1u;
-      params.rhs_offset = checked_item_offset(*sinks, sinks->size(), name, out);
-      params.matrix_m = 1u;
-      params.matrix_n = checked_u32(sinks->size(), name, out);
+      if (q_len == 1 && sq > 1) {
+        // Per-row sinks of shape (batch, heads) for batched decode
+        // (q_len == 1, batch > 1): a per-query table would need
+        // shape(0) == q_len == 1, so sq > 1 can only be the per-row form.
+        // Softmax rows are ordered (batch, heads) here, so the contiguous
+        // table indexes directly: head = row % (batch * heads) = row.
+        sinks = &s2d;
+        params.operation = 1u;
+        params.rhs_offset =
+            checked_item_offset(s2d, s2d.size(), name, out);
+        params.matrix_m = 1u;
+        params.matrix_n = checked_u32(s2d.size(), name, out);
+      } else {
+        // Per-query sinks have shape (q_len, heads); softmax rows are
+        // ordered (batch, heads, q_len, k_len), so transpose to contiguous
+        // (heads, q_len) and index with
+        // (row / 1) % (heads * q_len) = h * q_len + qi.
+        array sinks_t(Shape{sh, sq}, s2d.dtype(), nullptr, {});
+        sinks_t.copy_shared_buffer(
+            s2d,
+            Strides{1, sh},
+            array::Flags{true, false, true},
+            s2d.data_size(),
+            0);
+        sinks = &ensure_dense(sinks_t, false, dense_sinks, encoder, s);
+        params.operation = 1u;
+        params.rhs_offset =
+            checked_item_offset(*sinks, sinks->size(), name, out);
+        params.matrix_m = 1u;
+        params.matrix_n = checked_u32(sinks->size(), name, out);
+      }
     } else {
       sinks = &ensure_dense(
           *sinks, sinks->flags().row_contiguous, dense_sinks, encoder, s);
@@ -5366,24 +5395,25 @@ std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_lanes8_kernel(
 // and the 2026-12-04 M1 Max MTP-verify ABBA measured lanes-8 ~12% faster
 // end-to-end than the W2 path at both dispatch sites (the earlier "lanes
 // slower" sweep predates the Group4 split and used different shapes).
-// Apple G17C (M5 Max) keeps the W2 kernels: the nvfp4 lanes kernels are
-// not row-count bit-exact — gather_qmm_nvfp4_group4_lanes.comp emits
+// Apple G17C (M5 Max) takes lanes-8 with the R2 Group4 kernel
+// (GatherQmmNvfp4Group4L8S8R2BF16). Earlier lanes kernels were not
+// row-count bit-exact: gather_qmm_nvfp4_group4_lanes.comp emitted
 // different bf16 bits for the same (row, expert) cell depending on
-// whether the cell lands in a cnt>=2 expert group or a singleton (the
-// singleton/direct-site lanes accumulate in one order, the grouped path
-// in the W2 order), so multi-row MTP verify rounds diverge from 1-row
-// greedy decode on nvfp4 (oQ4e) models (w7W INK-MTP probe: down_proj
-// 1-ULP cell diffs, verify ids diverged at token 41; LANES=32 is bitwise
-// row-invariant and ids-exact end-to-end). W2 also measured faster on
-// the 2026-12-15 oQ4e decode A/B (69.56 vs 68.51 tok/s), superseding the
-// 2026-12-11 lanes-16 pin taken on the 4bit quant. G13C/G13D keep
-// lanes-8 (a measured win) but carry the same latent verify hazard on
-// nvfp4 — force MLX_OMARCHY_GATHER_NVFP4_LANES=32 there for MTP verify.
+// whether the cell landed in a cnt>=2 expert group or a singleton, so
+// multi-row MTP verify diverged from 1-row greedy decode on nvfp4 (oQ4e)
+// models (verify ids diverged at token 41), and G17C moved to W2 on
+// 2026-12-15. Matching the R2 reduction across M=1 and M=2..8 removes
+// the R1/R2 1-ULP mismatch: 0 uint16 bit diffs for M=1..8 on
+// Inkling-2-Mini-4bit and Inkling-2-Mini-oQ4e-mtp
+// (receipts/2026-12-19-g17c-inkling-m5-130tps.md). G13C/G13D keep lanes-8
+// (a measured win) but still carry the older verify hazard on nvfp4:
+// force MLX_OMARCHY_GATHER_NVFP4_LANES=32 there for MTP verify.
 // MLX_OMARCHY_GATHER_NVFP4_LANES=8/16 forces a lanes kernel,
 // =0/32 keeps the W2 kernels, on any part.
 int nvfp4_direct_lanes_mode(const omarchy::CapabilityReport& caps) {
   int mode = (caps.device_name.find("G13C") != std::string::npos ||
-              caps.device_name.find("G13D") != std::string::npos)
+              caps.device_name.find("G13D") != std::string::npos ||
+              caps.device_name.find("G17C") != std::string::npos)
       ? 8
       : 32;
   if (const char* s = omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_LANES");
@@ -5409,7 +5439,8 @@ std::pair<omarchy::ComputeKernel, uint32_t> nvfp4_group4_lanes8_kernel(
   const char* r2_env = omarchy::env_str("MLX_OMARCHY_GATHER_NVFP4_GROUP4_R2");
   const bool use_r2 = (r2_env != nullptr && r2_env[0] != '\0')
       ? (std::strcmp(r2_env, "0") != 0)
-      : (device_name.find("G13C") != std::string::npos);
+      : (device_name.find("G13C") != std::string::npos ||
+         device_name.find("G17C") != std::string::npos);
   if (!use_r2) {
     return {omarchy::ComputeKernel::GatherQmmNvfp4Group4L8S8BF16, 32u};
   }
@@ -5448,6 +5479,41 @@ std::pair<omarchy::ComputeKernel, uint32_t> mxfp4_group4_lanes8_kernel(
   }
   return {omarchy::ComputeKernel::GatherQmmMxfp4Group4L8S8R2BF16, 64u};
 }
+
+// The V2 sorted-expert affine gather walks a row window's expert runs one after
+// another. On G17C a prefill chunk is 256 tokens (fence cap), so top-8 routing
+// over 256 experts gives ~8 rows per expert and a 64-row window holds ~8 runs.
+// Grid z spreads a window's runs over that many workgroups (at most 8); 1 keeps
+// the serial walk. Pure: the expected runs per window, tile_m * experts / rows.
+constexpr uint32_t gather_v2_run_slots(uint32_t tile_m, size_t experts,
+                                       size_t rows) {
+  if (experts == 0 || rows == 0) {
+    return 1u;
+  }
+  const size_t runs = (static_cast<size_t>(tile_m) * experts + rows - 1) / rows;
+  return runs > 8 ? 8u : (runs < 1 ? 1u : static_cast<uint32_t>(runs));
+}
+static_assert(gather_v2_run_slots(64u, 256, 2048) == 8u, "G17C chunk: ~8 rows/expert");
+static_assert(gather_v2_run_slots(64u, 256, 256) == 8u, "capped at 8");
+static_assert(gather_v2_run_slots(128u, 4, 256) == 2u, "64 rows/expert, M128");
+static_assert(gather_v2_run_slots(64u, 4, 4096) == 1u, "long runs keep one walk");
+static_assert(gather_v2_run_slots(64u, 0, 2048) == 1u, "no expert count");
+
+// MLX_OMARCHY_GATHER_V2_SLOTS=N (1..64) overrides the run slots for A/B;
+// N=1 restores the serial walk.
+static uint32_t gather_v2_dispatch_slots(uint32_t tile_m, size_t experts,
+                                         size_t rows) {
+  const char* v = omarchy::env_str("MLX_OMARCHY_GATHER_V2_SLOTS");
+  if (v != nullptr && *v != '\0') {
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(v, &end, 10);
+    if (end != v && *end == '\0' && parsed >= 1 && parsed <= 64) {
+      return static_cast<uint32_t>(parsed);
+    }
+  }
+  return gather_v2_run_slots(tile_m, experts, rows);
+}
+
 // Shared body for the gathered quantized matmuls: GatherQMM (scale +
 // bias), GatherQQMM and the quantized-weight QQMatmul path (scale
 // only, no_bias) in the affine modes, and GatherQMM / GatherQQMM in
@@ -5834,7 +5900,8 @@ void dispatch_gather_qmm(
              (fp_mode
                   ? omarchy::gather_qmm_tile_coopmat16_fp_min_rows_per_expert(
                         tile_caps.device_name)
-                  : size_t{8}) *
+                  : omarchy::gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
+                        tile_caps.device_name)) *
                  tile_experts);
   const bool use_tile_coopmat16 = right_sorted && m == 1 && transpose &&
       !fp4_g4_prefill &&
@@ -5967,7 +6034,11 @@ void dispatch_gather_qmm(
     const bool aff_tile_disabled = tile_env != nullptr && tile_env[0] == '0';
     const bool aff_rows_ok = aff_forced
         ? (index_count >= 16)
-        : (index_count >= 64 && index_count >= 8 * tile_experts);
+        : (index_count >= 64 &&
+           index_count >=
+               omarchy::gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
+                   tile_aff_caps.device_name) *
+                   tile_experts);
     const bool aff_fmt_ok = (bits == 4 || bits == 8) &&
         (group_size == 32 || group_size == 64 || group_size == 128);
     const bool use_tile_affine_coopmat16_f16 = right_sorted && !fp_mode &&
@@ -6036,9 +6107,13 @@ void dispatch_gather_qmm(
       const bool nax_v2_enabled =
           (nax_v2_env == nullptr || std::strcmp(nax_v2_env, "0") != 0);
       const char* tm_env = omarchy::env_str("MLX_OMARCHY_GATHER_AFFINE_V2_TM");
+      const bool radv_q4_part = bits == 4 && tile_aff_caps.shader_int16 &&
+          omarchy::gather_qmm_tile_affine_q4_v2_radv_default_part(
+              tile_aff_caps.device_name);
+      const size_t m128_rpe = radv_q4_part ? size_t{64} : size_t{32};
       const bool want_m128 = tm_env != nullptr
           ? (std::strcmp(tm_env, "128") == 0)
-          : (tile_experts > 0 && index_count >= 32u * tile_experts);
+          : (tile_experts > 0 && index_count >= m128_rpe * tile_experts);
       const uint32_t v2_shared_bytes = want_m128 ? 26624u : 20480u;
       const bool v2_wg256_ok =
           (tile_aff_caps.subgroup_size == 32u ||
@@ -6067,21 +6142,52 @@ void dispatch_gather_qmm(
                 coop_hw.max_compute_work_group_invocations >= 256u &&
                 coop_hw.max_compute_work_group_size[0] >= 256u &&
                 coop_hw.max_compute_shared_memory_size >= v2_shared_bytes);
+        const uint32_t v2_tm = want_m128 ? 128u : 64u;
+        const uint32_t radv_win = v2_tm >> 1u;
+        const bool use_v2_radv_f16 = radv_q4_part &&
+            ((index_count + radv_win - 1u) / radv_win) <=
+                omarchy::kMaxComputeGroupCountX;
+        if (use_v2_radv_f16) {
+          omarchy::capsim::require_backed(
+              encoder.device(),
+              tile_aff_caps,
+              true,
+              want_m128 ? "GatherQmmTileAffineQ4Coopmat16V2M128K32RadvF16"
+                        : "GatherQmmTileAffineQ4Coopmat16V2M64K32RadvF16",
+              "shader_int16+cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=256+max_wg>=256",
+              coop_hw.storage_buffer_16bit_access && coop_hw.shader_float16 &&
+                  coop_hw.shader_int16 && coop_hw.vulkan_memory_model &&
+                  omarchy::cooperative_matrix_advertises(
+                      coop_hw.cooperative_matrix_shapes,
+                      omarchy::matmul_direct_coopmat_shape_c16(
+                          omarchy::CoopmatType::Float16)) &&
+                  (coop_hw.subgroup_size == 32u ||
+                   coop_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                  coop_hw.max_compute_work_group_invocations >= 256u &&
+                  coop_hw.max_compute_work_group_size[0] >= 256u &&
+                  coop_hw.max_compute_shared_memory_size >= v2_shared_bytes);
+        }
         const omarchy::ComputeKernel v2_k = want_m128
             ? (bits == 4
-                   ? omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32F16
+                   ? (use_v2_radv_f16
+                          ? omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32RadvF16
+                          : omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32F16)
                    : omarchy::ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M128K32F16)
             : (bits == 4
-                   ? omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M64K32F16
+                   ? (use_v2_radv_f16
+                          ? omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M64K32RadvF16
+                          : omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M64K32F16)
                    : omarchy::ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M64K32F16);
-        const uint32_t v2_tm = want_m128 ? 128u : 64u;
+        const uint32_t v2_step = use_v2_radv_f16 ? radv_win : v2_tm;
         encoder.dispatch_compute(
             v2_k,
             affine_tile_bindings,
             params,
             checked_u32((n + 127u) / 128u, tag, out),
-            static_cast<uint32_t>((index_count + v2_tm - 1u) / v2_tm),
-            1u);
+            static_cast<uint32_t>((index_count + v2_step - 1u) / v2_step),
+            use_v2_radv_f16 ? 1u
+                            : gather_v2_dispatch_slots(v2_tm, tile_experts,
+                                                       index_count));
         return;
       }
       encoder.dispatch_compute(
@@ -6236,6 +6342,81 @@ void dispatch_gather_qmm(
       params.shape[3] = checked_u32(biases_d->offset() / 2, tag, out);
       params.in_strides[0] = checked_u32(lhs_d.offset() / 4, tag, out);
       params.out_strides[0] = checked_u32(rhs_d.offset() / 4, tag, out);
+      constexpr uint32_t kGatherQmmExpertGroup4SharedBytes = 128u * 3u * 4u;
+      const char* q8_g4_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_Q8_GROUP4");
+      const bool q8_g4_requested =
+          q8_g4_env != nullptr && std::strcmp(q8_g4_env, "1") == 0;
+      const bool use_q8_group4 = q8_g4_requested &&
+          index_count >= 16 && index_count <= 128 &&
+          (q8_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
+          q8_caps.max_compute_shared_memory_size >=
+              kGatherQmmExpertGroup4SharedBytes;
+      if (use_q8_group4) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            q8_caps,
+            true,
+            out.dtype() == float16 ? "GatherQmmQ8W4Group4F16"
+                                   : "GatherQmmQ8W4Group4BF16",
+            out.dtype() == float16
+                ? "storage_buffer_16bit+shader_float16+subgroup_size==32||pin32_wg>=256+ARITHMETIC+SHUFFLE+max_wg>=256+shared_memory>=1536"
+                : "storage_buffer_16bit+shader_int16+subgroup_size==32||pin32_wg>=256+ARITHMETIC+SHUFFLE+max_wg>=256+shared_memory>=1536",
+            hw.storage_buffer_16bit_access && hw_type_ok &&
+                (hw.subgroup_size == 32u ||
+                 hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                (hw.subgroup_operations &
+                 (VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+                  VK_SUBGROUP_FEATURE_SHUFFLE_BIT)) ==
+                    (VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+                     VK_SUBGROUP_FEATURE_SHUFFLE_BIT) &&
+                hw.max_compute_work_group_invocations >= 256u &&
+                hw.max_compute_work_group_size[0] >= 256u &&
+                hw.max_compute_shared_memory_size >=
+                    kGatherQmmExpertGroup4SharedBytes);
+        array group_table(
+            Shape{static_cast<int>(1 + 10 * index_count)}, uint32, nullptr, {});
+        array::Flags gt_flags;
+        gt_flags.contiguous = true;
+        gt_flags.row_contiguous = true;
+        gt_flags.col_contiguous = true;
+        group_table.set_data(
+            allocate_omarchy(group_table.nbytes()),
+            group_table.size(),
+            Strides{1},
+            gt_flags,
+            0);
+        encoder.add_temporary(group_table);
+        std::array<omarchy::ComputeBinding, 3> group_p1_bindings{
+            binding(lhs_d), binding(rhs_d), binding(group_table)};
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::GatherQmmExpertGroup4,
+            group_p1_bindings,
+            params,
+            1u,
+            1u,
+            1u);
+        std::array<omarchy::ComputeBinding, 6> group_p2_bindings{
+            binding(x_d),
+            binding(scales_d),
+            binding(w_d),
+            binding(out),
+            binding(*biases_d),
+            binding(group_table)};
+        const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
+        const uint32_t total_wgs = checked_u32(
+            static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
+        encoder.dispatch_compute(
+            out.dtype() == float16
+                ? omarchy::ComputeKernel::GatherQmmQ8W4Group4F16
+                : omarchy::ComputeKernel::GatherQmmQ8W4Group4BF16,
+            group_p2_bindings,
+            params,
+            std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+            1u,
+            (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+                omarchy::kMaxComputeGroupCountX);
+        return;
+      }
       std::array<omarchy::ComputeBinding, 7> q8_bindings{
           binding(x_d),
           binding(scales_d),
@@ -6324,6 +6505,82 @@ void dispatch_gather_qmm(
       params.in_strides[0] = checked_u32(lhs_d.offset() / 4, tag, out);
       params.out_strides[0] = checked_u32(rhs_d.offset() / 4, tag, out);
       const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
+      constexpr uint32_t kQ4Group4SharedBytes = 128u * 3u * 4u;
+      const char* q4_g4_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_Q4_GROUP4");
+      const bool q4_g4_enabled =
+          (q4_g4_env != nullptr && q4_g4_env[0] == '1');
+      const bool q4_g4_sg32_ok = q4g_caps.subgroup_size_fixed_32 ||
+          q4g_caps.subgroup_size_32_admitted_max_wg >= 256u;
+      const bool use_q4_group4 = q4_g4_enabled && !right_sorted &&
+          q4_g4_sg32_ok && k >= 1024 && index_count >= 64 &&
+          index_count <= 128 &&
+          q4g_caps.max_compute_shared_memory_size >= kQ4Group4SharedBytes;
+      if (use_q4_group4) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            q4g_caps,
+            true,
+            out.dtype() == float16 ? "GatherQmmQ4W2Group4F16(g32/g128)"
+                                   : "GatherQmmQ4W2Group4BF16(g32/g128)",
+            out.dtype() == float16
+                ? "storage_buffer_16bit+shader_float16+fixed_sg32||pin32_wg>=256+ARITHMETIC+max_wg>=256+shared_memory>=1536"
+                : "storage_buffer_16bit+shader_int16+fixed_sg32||pin32_wg>=256+ARITHMETIC+max_wg>=256+shared_memory>=1536",
+            hw.storage_buffer_16bit_access && hw_type_ok &&
+                (hw.subgroup_size_fixed_32 ||
+                 hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+                hw.max_compute_work_group_invocations >= 256u &&
+                hw.max_compute_work_group_size[0] >= 256u &&
+                hw.max_compute_shared_memory_size >= kQ4Group4SharedBytes);
+        const omarchy::ComputeKernel q4_g4_kernel = out.dtype() == float16
+            ? omarchy::ComputeKernel::GatherQmmQ4W2Group4F16
+            : omarchy::ComputeKernel::GatherQmmQ4W2Group4BF16;
+        // The dispatch gate caps index_count <= 128, so pass 1 always
+        // covers the whole index set in one slice (one group table).
+        const size_t slice_rows = static_cast<size_t>(index_count);
+        omarchy::ComputeParams slice_params = params;
+        slice_params.shape[0] = checked_u32(slice_rows, tag, out);
+        array group_table(
+            Shape{static_cast<int>(1 + 10 * slice_rows)}, uint32, nullptr, {});
+        array::Flags gt_flags;
+        gt_flags.contiguous = true;
+        gt_flags.row_contiguous = true;
+        gt_flags.col_contiguous = true;
+        group_table.set_data(
+            allocate_omarchy(group_table.nbytes()),
+            group_table.size(),
+            Strides{1},
+            gt_flags,
+            0);
+        encoder.add_temporary(group_table);
+        std::array<omarchy::ComputeBinding, 3> group_p1_bindings{
+            binding(lhs_d), binding(rhs_d), binding(group_table)};
+        encoder.dispatch_compute(
+            omarchy::ComputeKernel::GatherQmmExpertGroup4,
+            group_p1_bindings,
+            slice_params,
+            1u,
+            1u,
+            1u);
+        std::array<omarchy::ComputeBinding, 6> group_p2_bindings{
+            binding(x_d),
+            binding(scales_d),
+            binding(w_d),
+            binding(out),
+            binding(*biases_d),
+            binding(group_table)};
+        const uint32_t slice_wgs = checked_u32(
+            static_cast<uint64_t>(slice_rows) * wg_per_batch, tag, out);
+        encoder.dispatch_compute(
+            q4_g4_kernel,
+            group_p2_bindings,
+            slice_params,
+            std::min(slice_wgs, omarchy::kMaxComputeGroupCountX),
+            1u,
+            (slice_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+                omarchy::kMaxComputeGroupCountX);
+        return;
+      }
       const uint32_t total_wgs = checked_u32(
           static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
       if (out.dtype() == float16) {
@@ -6483,6 +6740,95 @@ void dispatch_gather_qmm(
           return;
         }
         const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
+        // Grouped duplicate-expert Q4 gather matvec for multi-token decode /
+        // speculative MTP verify (k >= 1024, 64 <= index_count <= 128; note
+        // enclosing use_q4_w2 requires n % 8 == 0 on g64 while g32/g128 accepts
+        // any n > 0): reuses GatherQmmExpertGroup4 to group colliding expert
+        // assignments (cnt in 1..4) so each expert weight/scale/bias matrix
+        // streams once per group. 0-ULP bit-exact to GatherQmmQ4W2R4S8{BF16,F16}.
+        // Default OFF (opt-in until pool>=128 ABBA receipts exist);
+        // MLX_OMARCHY_GATHER_QMM_Q4_GROUP4=1 enables.
+        constexpr uint32_t kQ4Group4SharedBytes = 128u * 3u * 4u;
+        const char* q4_g4_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_Q4_GROUP4");
+        const bool q4_g4_enabled =
+            (q4_g4_env != nullptr && q4_g4_env[0] == '1');
+        const bool q4_g4_type_ok = word_caps.storage_buffer_16bit_access &&
+            (out.dtype() == float16 ? word_caps.shader_float16
+                                    : word_caps.shader_int16);
+        const bool hw_g4_type_ok = hw.storage_buffer_16bit_access &&
+            (out.dtype() == float16 ? hw.shader_float16 : hw.shader_int16);
+        const bool q4_g4_sg32_ok = word_caps.subgroup_size_fixed_32 ||
+            word_caps.subgroup_size_32_admitted_max_wg >= 256u;
+        const bool use_q4_group4 = q4_g4_enabled && !right_sorted &&
+            q4_g4_type_ok && q4_g4_sg32_ok && k >= 1024 && index_count >= 64 &&
+            index_count <= 128 &&
+            word_caps.max_compute_shared_memory_size >= kQ4Group4SharedBytes;
+        if (use_q4_group4) {
+          omarchy::capsim::require_backed(
+              encoder.device(),
+              word_caps,
+              true,
+              out.dtype() == float16 ? "GatherQmmQ4W2Group4F16"
+                                     : "GatherQmmQ4W2Group4BF16",
+              out.dtype() == float16
+                  ? "storage_buffer_16bit+shader_float16+fixed_sg32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shared_memory>=1536"
+                  : "storage_buffer_16bit+shader_int16+fixed_sg32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shared_memory>=1536",
+              hw_g4_type_ok &&
+                  (hw.subgroup_size_fixed_32 ||
+                   hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                  (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+                  hw.max_compute_work_group_invocations >= 256u &&
+                  hw.max_compute_work_group_size[0] >= 256u &&
+                  hw.max_compute_shared_memory_size >= kQ4Group4SharedBytes);
+          const omarchy::ComputeKernel q4_g4_kernel = out.dtype() == float16
+              ? omarchy::ComputeKernel::GatherQmmQ4W2Group4F16
+              : omarchy::ComputeKernel::GatherQmmQ4W2Group4BF16;
+          // The dispatch gate caps index_count <= 128, so pass 1 always
+          // covers the whole index set in one slice (one group table).
+          const size_t slice_rows = static_cast<size_t>(index_count);
+          omarchy::ComputeParams slice_params = params;
+          slice_params.shape[0] = checked_u32(slice_rows, tag, out);
+          array group_table(
+              Shape{static_cast<int>(1 + 10 * slice_rows)}, uint32, nullptr, {});
+          array::Flags gt_flags;
+          gt_flags.contiguous = true;
+          gt_flags.row_contiguous = true;
+          gt_flags.col_contiguous = true;
+          group_table.set_data(
+              allocate_omarchy(group_table.nbytes()),
+              group_table.size(),
+              Strides{1},
+              gt_flags,
+              0);
+          encoder.add_temporary(group_table);
+          std::array<omarchy::ComputeBinding, 3> group_p1_bindings{
+              binding(lhs_d), binding(rhs_d), binding(group_table)};
+          encoder.dispatch_compute(
+              omarchy::ComputeKernel::GatherQmmExpertGroup4,
+              group_p1_bindings,
+              slice_params,
+              1u,
+              1u,
+              1u);
+          std::array<omarchy::ComputeBinding, 6> group_p2_bindings{
+              binding(x_d),
+              binding(scales_d),
+              binding(w_d),
+              binding(out),
+              binding(*biases_d),
+              binding(group_table)};
+          const uint32_t slice_wgs = checked_u32(
+              static_cast<uint64_t>(slice_rows) * wg_per_batch, tag, out);
+          encoder.dispatch_compute(
+              q4_g4_kernel,
+              group_p2_bindings,
+              slice_params,
+              std::min(slice_wgs, omarchy::kMaxComputeGroupCountX),
+              1u,
+              (slice_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+                  omarchy::kMaxComputeGroupCountX);
+          return;
+        }
         const uint32_t total_wgs = checked_u32(
             static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
         if (out.dtype() == float16) {
@@ -6622,9 +6968,13 @@ void dispatch_gather_qmm(
       const bool nax_v2_enabled =
           (nax_v2_env == nullptr || std::strcmp(nax_v2_env, "0") != 0);
       const char* tm_env = omarchy::env_str("MLX_OMARCHY_GATHER_AFFINE_V2_TM");
+      const bool radv_q4_part = bits == 4 && tile_caps.shader_int16 &&
+          omarchy::gather_qmm_tile_affine_q4_v2_radv_default_part(
+              tile_caps.device_name);
+      const size_t m128_rpe = radv_q4_part ? size_t{64} : size_t{32};
       const bool want_m128 = tm_env != nullptr
           ? (std::strcmp(tm_env, "128") == 0)
-          : (tile_experts > 0 && index_count >= 32u * tile_experts);
+          : (tile_experts > 0 && index_count >= m128_rpe * tile_experts);
       const uint32_t v2_shared_bytes = want_m128 ? 26624u : 20480u;
       const bool v2_wg256_ok =
           (tile_caps.subgroup_size == 32u ||
@@ -6654,21 +7004,50 @@ void dispatch_gather_qmm(
                 coop_hw.max_compute_work_group_invocations >= 256u &&
                 coop_hw.max_compute_work_group_size[0] >= 256u &&
                 coop_hw.max_compute_shared_memory_size >= v2_shared_bytes);
+        const uint32_t v2_tm = want_m128 ? 128u : 64u;
+        const uint32_t radv_win = v2_tm >> 1u;
+        const bool use_v2_radv_bf16 = radv_q4_part &&
+            ((index_count + radv_win - 1u) / radv_win) <=
+                omarchy::kMaxComputeGroupCountX;
+        if (use_v2_radv_bf16) {
+          omarchy::capsim::require_backed(
+              encoder.device(),
+              tile_caps,
+              true,
+              want_m128 ? "GatherQmmTileAffineQ4Coopmat16V2M128K32RadvBF16"
+                        : "GatherQmmTileAffineQ4Coopmat16V2M64K32RadvBF16",
+              "shader_int16+cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=256+max_wg>=256",
+              coop_hw.shader_int16 && coop_hw.cooperative_matrix_bf16 &&
+                  omarchy::cooperative_matrix_advertises(
+                      coop_hw.cooperative_matrix_shapes,
+                      omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+                  (coop_hw.subgroup_size == 32u ||
+                   coop_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                  coop_hw.max_compute_work_group_invocations >= 256u &&
+                  coop_hw.max_compute_work_group_size[0] >= 256u &&
+                  coop_hw.max_compute_shared_memory_size >= v2_shared_bytes);
+        }
         const omarchy::ComputeKernel v2_k = want_m128
             ? (bits == 4
-                   ? omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32BF16
+                   ? (use_v2_radv_bf16
+                          ? omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32RadvBF16
+                          : omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32BF16)
                    : omarchy::ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M128K32BF16)
             : (bits == 4
-                   ? omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M64K32BF16
+                   ? (use_v2_radv_bf16
+                          ? omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M64K32RadvBF16
+                          : omarchy::ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M64K32BF16)
                    : omarchy::ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M64K32BF16);
-        const uint32_t v2_tm = want_m128 ? 128u : 64u;
+        const uint32_t v2_step = use_v2_radv_bf16 ? radv_win : v2_tm;
         encoder.dispatch_compute(
             v2_k,
             affine_tile_bindings,
             params,
             checked_u32((n + 127u) / 128u, tag, out),
-            static_cast<uint32_t>((index_count + v2_tm - 1u) / v2_tm),
-            1u);
+            static_cast<uint32_t>((index_count + v2_step - 1u) / v2_step),
+            use_v2_radv_bf16 ? 1u
+                             : gather_v2_dispatch_slots(v2_tm, tile_experts,
+                                                        index_count));
         return;
       }
       encoder.dispatch_compute(
@@ -6747,9 +7126,9 @@ void dispatch_gather_qmm(
           omarchy::gather_qmm_fp_tile_m64_part(tile_caps.device_name);
       // The K=64 twin of the 64-row build (half the barriers per K, uvec4
       // weight loads) is the G17C default; it uses 32000 B of shared memory, so
-      // it needs a 32 KiB limit and K % 64 == 0. MLX_OMARCHY_GATHER_QMM_FP_TILE_K
-      // =64/32 pins it on/off on any part.
-      const bool v2_k64 = v2_m64 && (k % 64 == 0) &&
+      // it needs a 32 KiB limit, K % 64 == 0 and weights that start at a whole
+      // uvec4. MLX_OMARCHY_GATHER_QMM_FP_TILE_K=64/32 pins it on/off on any part.
+      const bool v2_k64 = v2_m64 && (k % 64 == 0) && (params.rhs_offset & 3u) == 0u &&
           tile_caps.max_compute_shared_memory_size >= 32768u &&
           omarchy::gather_qmm_fp_tile_k64_part(tile_caps.device_name);
       const omarchy::ComputeKernel v2_kernel = v2_k64
@@ -7169,10 +7548,8 @@ void dispatch_gather_qmm(
     // I64/K2048/N768; lanes-16 is 3987us and loses badly), while the nvfp4
     // direct lanes site loses on G13G. Default Group4 lanes-8 on G13G
     // regardless of what the direct site resolved. Apple G17C (M5 Max)
-    // follows the direct-site mode (W2 default): the lanes Group4 kernel
-    // is not row-count bit-exact with the direct lanes kernels — see
-    // nvfp4_direct_lanes_mode — which breaks MTP greedy-exactness on
-    // nvfp4 (oQ4e); the +0.9% Group4L16 pin from
+    // follows the direct-site mode (lanes-8 with the R2 Group4 kernel, row-exact
+    // across M=1..8, see nvfp4_direct_lanes_mode); the +0.9% Group4L16 pin from
     // receipts/2026-12-11-g17c-gather-nvfp4-group4-lanes16 is superseded.
     // An env-forced lanes mode still reaches the Group4 site for A/B.
     int fp4_g4_lanes_mode =
@@ -8185,6 +8562,7 @@ void ArcTan::eval_gpu(const std::vector<array>& inputs, array& out) {
   dispatch_elementwise(name(), ArcTanOperation, inputs, out, stream());
 }
 OMARCHY_BINARY(ArcTan2, ArcTan2Operation)
+OMARCHY_BINARY(Hypot, HypotFloatOperation)
 OMARCHY_UNARY(ArcTanh, ArcTanhOperation)
 void ArgPartition::eval_gpu(const std::vector<array>& inputs, array& out) {
   const array& input = inputs.at(0);
@@ -8911,9 +9289,11 @@ static std::optional<omarchy::ComputeKernel> qmv_batch_r4_kernel(
     bool bf16_out,
     const omarchy::ComputeParams& params) {
   const int forced = decode_path_override("MLX_OMARCHY_QMV_BATCH_R4");
+  const std::string& dev = encoder.device().capabilities().device_name;
   const bool enabled = forced >= 0
       ? forced != 0
-      : encoder.device().capabilities().device_name.find("G13C") != std::string::npos;
+      : (dev.find("G13C") != std::string::npos ||
+         dev.find("G17C") != std::string::npos);
   if (!enabled || !bf16_out || rows < 2u || rows > 3u ||
       params.matrix_k % 64u != 0u || params.matrix_n % 8u != 0u ||
       (params.lhs_offset & 7u) != 0u || (params.in_strides[0] & 7u) != 0u ||
@@ -8944,11 +9324,11 @@ static bool gdn_decode_tile_enabled(omarchy::CommandEncoder& encoder) {
 // unchanged).
 static constexpr uint32_t kWalkLegacyFlag = 0x80000000u;
 
-static bool walk_prefetch_enabled(omarchy::CommandEncoder& encoder) {
-  int override_value =
-      decode_path_override("MLX_OMARCHY_LSE_ARGREDUCE_PREFETCH");
-  return override_value >= 0 ? override_value != 0
-                             : !g13_legacy_part(encoder);
+// On for every part. The G13 parts other than G13C and G13D used to ask for
+// the legacy walk here, but the shaders read the flag from the wrong
+// push-constant word, so they always ran the prefetch walk.
+static bool walk_prefetch_enabled() {
+  return decode_path_override("MLX_OMARCHY_LSE_ARGREDUCE_PREFETCH") != 0;
 }
 
 // Chunked routes for long rows (argreduce_chunk.comp + argreduce_combine.comp,
@@ -8980,6 +9360,36 @@ static uint32_t chunked_row_chunks(size_t row_length, size_t rows) {
   return rows * chunks <= omarchy::kMaxComputeGroupCountX
       ? static_cast<uint32_t>(chunks)
       : 0;
+}
+
+// Workgroups per row of the two wide logsumexp_lanes.comp passes: 256 lanes,
+// LANES_PER_SUBGROUP (8) per 32-lane subgroup, four subgroups each.
+static constexpr uint32_t kLseLaneGroups = 8;
+
+// Whether a LogSumExp row takes the lane-split route. MLX_OMARCHY_LSE_LANES
+// decides when it is set. Unset, the part default applies, but only where
+// the chunked route is off and MLX_OMARCHY_LSE_CHUNKED is unset, so
+// MLX_OMARCHY_LSE_CHUNKED=0 still restores the single-workgroup kernel.
+static bool lse_lanes_route(
+    omarchy::CommandEncoder& encoder,
+    size_t row_length,
+    size_t rows,
+    bool chunked) {
+  const auto& caps = encoder.device().capabilities();
+  if (!omarchy::lse_lanes_default(caps.device_name, row_length)) {
+    return false;
+  }
+  if (omarchy::env_str("MLX_OMARCHY_LSE_LANES") == nullptr &&
+      (chunked || omarchy::env_str("MLX_OMARCHY_LSE_CHUNKED") != nullptr)) {
+    return false;
+  }
+  constexpr VkSubgroupFeatureFlags kOps = VK_SUBGROUP_FEATURE_BASIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+  return chunked_row_chunks(row_length, rows) != 0 &&
+      rows * kLseLaneGroups <= omarchy::kMaxComputeGroupCountX &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+      (caps.subgroup_operations & kOps) == kOps;
 }
 
 // softmax(x) = exp(x - m) / s over the chunked vocab-tail route: phase 1
@@ -9100,7 +9510,7 @@ void dispatch_arg_reduce_suffix(
   params.lhs_offset = checked_item_offset(
       src, src.size(), operation_name, out);
   params.output_offset = checked_item_offset(out, out.size(), operation_name, out);
-  if (!walk_prefetch_enabled(encoder)) {
+  if (!walk_prefetch_enabled()) {
     params.flags |= kWalkLegacyFlag;
   }
   bool chunkable_row = src.dtype() == float32 || src.dtype() == float16 ||
@@ -9109,7 +9519,8 @@ void dispatch_arg_reduce_suffix(
   uint32_t chunks = chunkable_row &&
           chunked_flag_enabled(
               "MLX_OMARCHY_ARGREDUCE_CHUNKED",
-              omarchy::vocab_tail_chunked_default(encoder.device().capabilities().device_name))
+              omarchy::argreduce_chunked_default(
+                  encoder.device().capabilities().device_name, row_length))
       ? chunked_row_chunks(row_length, rows)
       : 0;
   if (chunks != 0) {
@@ -9904,17 +10315,44 @@ omarchy::ComputeKernel linalg_g18_kernel(
 // workgroup clamp, and each chunk carries its first matrix index in
 // aux_offset (the field is unused by every linalg shader). Batch <= 65535
 // stays a single dispatch with aux_offset == 0, identical to the old path.
+// `begin` runs only the matrices [begin, begin + batch).
 void dispatch_linalg_batch(
     omarchy::CommandEncoder& encoder,
     omarchy::ComputeKernel kernel,
     std::span<const omarchy::ComputeBinding> bindings,
     omarchy::ComputeParams& params,
-    uint32_t batch) {
-  for (uint32_t first = 0; first < batch;) {
+    uint32_t batch,
+    uint32_t begin = 0) {
+  const uint32_t end = begin + batch;
+  for (uint32_t first = begin; first < end;) {
     const uint32_t groups =
-        std::min(batch - first, omarchy::kMaxComputeGroupCountX);
+        std::min(end - first, omarchy::kMaxComputeGroupCountX);
     params.aux_offset = first;
     encoder.dispatch_compute(kernel, bindings, params, groups);
+    first += groups;
+  }
+}
+
+// dispatch_linalg_batch with fixed extra grid dimensions: the tile
+// dimensions of the blocked linalg phases ride WG.y/WG.z (both far below
+// the 65535 clamp for every supported tile size) while WG.x still chunks
+// the batch with aux_offset.
+void dispatch_linalg_batch_grid(
+    omarchy::CommandEncoder& encoder,
+    omarchy::ComputeKernel kernel,
+    std::span<const omarchy::ComputeBinding> bindings,
+    omarchy::ComputeParams& params,
+    uint32_t batch,
+    uint32_t groups_y,
+    uint32_t groups_z,
+    uint32_t begin = 0) {
+  const uint32_t end = begin + batch;
+  for (uint32_t first = begin; first < end;) {
+    const uint32_t groups =
+        std::min(end - first, omarchy::kMaxComputeGroupCountX);
+    params.aux_offset = first;
+    encoder.dispatch_compute(
+        kernel, bindings, params, groups, groups_y, groups_z);
     first += groups;
   }
 }
@@ -9960,6 +10398,70 @@ void linalg_check_status(
   }
 }
 
+// WB #299: scratch layout of the bidiagonal SVD path, in u32 words per
+// matrix: 4 header words, d, e, the rotation records, and the 32x32
+// blocked-WY T. linalg_svd.comp and linalg_svd_finalize.comp recompute the
+// same stride; a host value that differs corrupts neighbouring matrices.
+size_t svd_bidiag_record_words(size_t c) {
+  return std::max<size_t>(480u * c, 10u * c * c + 8u * c);
+}
+
+size_t svd_bidiag_scratch_words(size_t c) {
+  return 4u + 2u * c + svd_bidiag_record_words(c) + 1024u;
+}
+
+// Matrices per bidiagonal-SVD slice: the slice's scratch is one binding, so
+// it must fit maxStorageBufferRange, and 256 MiB bounds the allocation on
+// devices with a larger range. A single matrix past the range keeps the
+// encoder's named refusal.
+uint32_t svd_bidiag_slice(
+    omarchy::CommandEncoder& encoder,
+    size_t scratch_words,
+    uint32_t batch) {
+  constexpr uint64_t kMaxSliceBytes = 256ull << 20;
+  const uint64_t limit = std::min<uint64_t>(
+      kMaxSliceBytes, encoder.device().capabilities().max_storage_buffer_range);
+  const uint64_t fit = limit / (scratch_words * sizeof(uint32_t));
+  return static_cast<uint32_t>(std::clamp<uint64_t>(fit, 1u, batch));
+}
+
+// Only the first word of each per-matrix scratch region is a status.
+void linalg_check_status_strided(
+    array& scratch,
+    size_t ss,
+    uint32_t batch,
+    omarchy::CommandEncoder& encoder,
+    const char* message,
+    const array& out,
+    uint32_t chase_c) {
+  encoder.synchronize();
+  const uint32_t* words = scratch.data<uint32_t>();
+  for (uint32_t i = 0; i < batch; ++i) {
+    if (words[i * ss] != 0) {
+      std::string msg(message);
+      if (words[i * ss] == 3u && chase_c > 0u) {
+        // op 15 parks (en, e[en-1], d[en-1], d[en]) in the record
+        // region's tail when the chase stalls; surface it together
+        // with the accumulated record count either way.
+        const size_t dmp =
+            i * ss + 4u + 2u * chase_c + svd_bidiag_record_words(chase_c) - 4u;
+        auto f = [](uint32_t w) {
+          float v;
+          std::memcpy(&v, &w, sizeof(v));
+          return v;
+        };
+        msg += " [records=" + std::to_string(words[i * ss + 1u]) +
+            " saved_en=" + std::to_string(words[i * ss + 3u]) +
+            " en=" + std::to_string(words[dmp]) +
+            " e=" + std::to_string(f(words[dmp + 1u])) +
+            " d1=" + std::to_string(f(words[dmp + 2u])) +
+            " d2=" + std::to_string(f(words[dmp + 3u])) + "]";
+      }
+      throw std::runtime_error(msg);
+    }
+  }
+}
+
 } // namespace
 
 void Cholesky::eval_gpu(const std::vector<array>& inputs, array& out) {
@@ -9979,14 +10481,43 @@ void Cholesky::eval_gpu(const std::vector<array>& inputs, array& out) {
   linalg_copy_dense(in, out, out.primitive().stream());
   auto scratch = make_u32_scratch(std::max<size_t>(batch, 1u), encoder);
   dispatch_clear_u32(scratch, 0, encoder);
+  const uint32_t ntile = (n + 31u) / 32u;
   omarchy::ComputeParams params;
   params.matrix_n = n;
+  params.matrix_m = ntile;
   params.output_size = batch;
   params.flags = state() ? 1u : 0u;
   std::array<omarchy::ComputeBinding, 2> bindings{
       binding(out), binding(scratch)};
-  dispatch_linalg_batch(
-      encoder, omarchy::ComputeKernel::LinalgCholeskyF32, bindings, params, batch);
+  // Blocked left-looking factorization: per tile column t, phase 0
+  // factors the 32x32 diagonal tile, phase 1 solves the panels below it,
+  // and phase 2 subtracts L[i,t] L[j,t]^T from every trailing tile pair
+  // (including i > j). Dispatch boundaries are the grid-wide barriers;
+  // the batch rides WG.x under the same 65535 clamp as the legacy kernel.
+  auto kernel = omarchy::ComputeKernel::LinalgCholeskyF32;
+  for (uint32_t t = 0; t < ntile; ++t) {
+    params.matrix_k = 0u;  // diag tile POTRF, one WG per matrix
+    params.dims = t;
+    dispatch_linalg_batch(encoder, kernel, bindings, params, batch);
+    if (t + 1u >= ntile) {
+      break;
+    }
+    params.matrix_k = 1u;  // panel TRSM, WG.y = tile row below the diag
+    dispatch_linalg_batch_grid(
+        encoder, kernel, bindings, params, batch, ntile - t - 1u, 1u);
+    params.matrix_k = 2u;  // trailing update, WG.yz = tile pair (i, j)
+    dispatch_linalg_batch_grid(
+        encoder,
+        kernel,
+        bindings,
+        params,
+        batch,
+        ntile - t - 1u,
+        ntile - t - 1u);
+  }
+  params.matrix_k = 3u;  // tail: zero the strict upper, transpose if upper
+  params.dims = 0u;
+  dispatch_linalg_batch(encoder, kernel, bindings, params, batch);
   linalg_check_status(
       scratch,
       encoder,
@@ -12717,7 +13248,7 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
   // stride) rides the vec4 row gather directly - the shader takes the real
   // row stride in in_strides[0] and the densify copy disappears.
   {
-    const char* sv4_env = std::getenv("MLX_OMARCHY_TAKE_ROW_VEC4_STRIDED");
+    const char* sv4_env = omarchy::env_str("MLX_OMARCHY_TAKE_ROW_VEC4_STRIDED");
     const bool sv4_enabled =
         (sv4_env == nullptr || std::strcmp(sv4_env, "0") != 0);
     bool strided_ok = sv4_enabled && !bool_table && !byte_table &&
@@ -13018,7 +13549,7 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
   // Vectorized 16-byte row-gather fast path (TakeRowVec4) for axis-0 contiguous
   // row takes (embeddings, MoE token sort/unsort): 1 index decode per row,
   // zero integer divisions, 16-byte uvec4 bitwise copy (0-ULP bit-exact).
-  const char* take_v4_env = std::getenv("MLX_OMARCHY_TAKE_ROW_VEC4");
+  const char* take_v4_env = omarchy::env_str("MLX_OMARCHY_TAKE_ROW_VEC4");
   const bool take_v4_enabled =
       (take_v4_env == nullptr || std::strcmp(take_v4_env, "0") != 0);
   bool full_trailing_slice =
@@ -13163,7 +13694,7 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
   // genuinely exotic layouts densify. The read element sequence is the
   // flat output walk, so results stay bit-exact.
   const char* idx_stride_env =
-      std::getenv("MLX_OMARCHY_GATHER_AXIS_IDX_STRIDES");
+      omarchy::env_str("MLX_OMARCHY_GATHER_AXIS_IDX_STRIDES");
   bool idx_strided = idx_stride_env == nullptr ||
       std::strcmp(idx_stride_env, "0") != 0;
   idx_strided = idx_strided && indices.ndim() == out.ndim() &&
@@ -13879,7 +14410,7 @@ void LogSumExp::eval_gpu(const std::vector<array>& inputs, array& out) {
       src, src.size(), "LogSumExp", out);
   params.output_offset = checked_item_offset(
       out, out.size(), "LogSumExp", out);
-  if (!walk_prefetch_enabled(encoder)) {
+  if (!walk_prefetch_enabled()) {
     params.flags |= kWalkLegacyFlag;
   }
   uint32_t chunks = chunked_flag_enabled(
@@ -13887,6 +14418,49 @@ void LogSumExp::eval_gpu(const std::vector<array>& inputs, array& out) {
                         omarchy::vocab_tail_chunked_default(encoder.device().capabilities().device_name))
       ? chunked_row_chunks(row_length, rows)
       : 0;
+  if (lse_lanes_route(encoder, row_length, rows, chunks != 0)) {
+    // Lane maxima, lane sums (which need the row maximum), then the two
+    // 256-leaf trees: 2 * 256 float32 per row in between.
+    array lanes(Shape{static_cast<int>(rows * 512)}, float32, nullptr, {});
+    lanes.set_data(allocate_omarchy(lanes.nbytes()));
+    omarchy::ComputeParams lane_params = params;
+    lane_params.flags = 0;
+    std::array<omarchy::ComputeBinding, 2> wide_bindings{
+        binding(src), binding(lanes)};
+    const uint32_t wide_groups =
+        static_cast<uint32_t>(rows) * kLseLaneGroups;
+    encoder.dispatch_compute(
+        select_float_kernel(
+            out.dtype(),
+            omarchy::ComputeKernel::LogSumExpLanesMaxF32,
+            omarchy::ComputeKernel::LogSumExpLanesMaxF16,
+            omarchy::ComputeKernel::LogSumExpLanesMaxBF16),
+        wide_bindings,
+        lane_params,
+        wide_groups);
+    encoder.dispatch_compute(
+        select_float_kernel(
+            out.dtype(),
+            omarchy::ComputeKernel::LogSumExpLanesSumF32,
+            omarchy::ComputeKernel::LogSumExpLanesSumF16,
+            omarchy::ComputeKernel::LogSumExpLanesSumBF16),
+        wide_bindings,
+        lane_params,
+        wide_groups);
+    std::array<omarchy::ComputeBinding, 2> merge_bindings{
+        binding(lanes), binding(out)};
+    encoder.dispatch_compute(
+        select_float_kernel(
+            out.dtype(),
+            omarchy::ComputeKernel::LogSumExpLanesMergeF32,
+            omarchy::ComputeKernel::LogSumExpLanesMergeF16,
+            omarchy::ComputeKernel::LogSumExpLanesMergeBF16),
+        merge_bindings,
+        lane_params,
+        output_size);
+    encoder.add_temporary(lanes);
+    return;
+  }
   if (chunks != 0) {
     // Phase 1: one (max, sum of exp) pair per (row, chunk); phase 2 merges
     // the pairs of each row.
@@ -14291,13 +14865,6 @@ void QRF::eval_gpu(
     std::vector<array>& outputs) {
   const array& in = inputs.at(0);
   auto& q = outputs.at(0);
-  // Batched inputs are gated: single-matrix factors verify against
-  // Q^T Q = I and QR = A, but the batch>1 path returns garbage whose
-  // root cause is not yet identified. Refuse by name instead.
-  if (linalg_batch_count(in.shape()) != 1) {
-    omarchy::unsupported(
-        "[QRF] batched input gated pending numeric verification", q);
-  }
   auto& r = outputs.at(1);
   auto& encoder = omarchy::get_command_encoder(q.primitive().stream());
   linalg_require_f32(name(), in, q);
@@ -14323,11 +14890,50 @@ void QRF::eval_gpu(
   params.output_size = batch;
   std::array<omarchy::ComputeBinding, 3> bindings{
       binding(work), binding(q), binding(r)};
-  encoder.dispatch_compute(
-      linalg_g18_kernel(encoder, omarchy::ComputeKernel::LinalgQrF32),
-      bindings,
-      params,
-      batch);
+  // Blocked WY QR: per 32-column panel, phase 0 runs the sequential
+  // Householder inside the panel and phase 1 applies Q^T = I - V T^T V^T
+  // to the trailing columns (WG.y = trailing column blocks). The Q
+  // accumulation (phase 2, WG.y = Q column blocks) then replays the
+  // panels in reverse orgqr order. Same batch chunking convention as the
+  // legacy single-workgroup kernel.
+  const auto kernel = linalg_g18_kernel(
+      encoder, omarchy::ComputeKernel::LinalgQrF32);
+  const uint32_t un = checked_u32(n, name(), q);
+  const uint32_t uk = checked_u32(k, name(), q);
+  params.operation = 4u;  // init Q to identity
+  params.dims = 0u;
+  dispatch_linalg_batch(encoder, kernel, bindings, params, batch);
+  for (uint32_t b0 = 0; b0 < uk; b0 += 32u) {
+    const uint32_t b1 = std::min(b0 + 32u, uk);
+    params.operation = 0u;  // panel Householder, one WG per matrix
+    params.dims = b0;
+    dispatch_linalg_batch(encoder, kernel, bindings, params, batch);
+    if (b1 < un) {
+      params.operation = 1u;  // trailing apply
+      params.dims = b0;
+      dispatch_linalg_batch_grid(
+          encoder,
+          kernel,
+          bindings,
+          params,
+          batch,
+          (un - b1 + 31u) / 32u,
+          1u);
+    }
+  }
+  for (uint32_t b0 = ((uk + 31u) / 32u - 1u) * 32u; b0 < uk;
+       b0 -= 32u) {
+    params.operation = 2u;  // Q accumulation, reverse panel order
+    params.dims = b0;
+    dispatch_linalg_batch_grid(
+        encoder, kernel, bindings, params, batch, (uk + 31u) / 32u, 1u);
+    if (b0 == 0u) {
+      break;
+    }
+  }
+  params.operation = 3u;  // R extraction
+  params.dims = 0u;
+  dispatch_linalg_batch(encoder, kernel, bindings, params, batch);
 }
 namespace {
 
@@ -14476,6 +15082,29 @@ inline omarchy::ComputeParams qmm_pack_batch_rows(
   return packed;
 }
 
+// Rows per piece dispatch_qmm_out_rows uses for this call, 0 when the call
+// stays whole. A route that needs whole row tiles must ask here: a batch
+// with shared weights is packed first, so it can split although each of its
+// matrices fits. Calls that keep a batch after packing have per-batch
+// w/scales and address output by batch strides, so they never split.
+inline uint32_t qmm_out_rows_per_piece(
+    omarchy::CommandEncoder& encoder,
+    const array& out,
+    std::span<const omarchy::ComputeBinding> bindings,
+    const omarchy::ComputeParams& params) {
+  const omarchy::ComputeParams packed = qmm_pack_batch_rows(params);
+  if (packed.shape[0] > 1u || bindings.empty()) {
+    return 0u;
+  }
+  const auto& caps = encoder.device().capabilities();
+  return omarchy::qmm_out_row_split(
+      packed.matrix_m,
+      uint64_t(packed.matrix_n) * out.itemsize(),
+      bindings.back().offset + uint64_t(packed.output_offset) * out.itemsize(),
+      caps.max_storage_buffer_range,
+      std::max<uint64_t>(16ull, caps.min_storage_buffer_offset_alignment));
+}
+
 template <typename Fire>
 void dispatch_qmm_out_rows(
     omarchy::CommandEncoder& encoder,
@@ -14483,28 +15112,17 @@ void dispatch_qmm_out_rows(
     std::span<const omarchy::ComputeBinding> bindings,
     const omarchy::ComputeParams& params,
     Fire&& fire) {
-  const auto& caps = encoder.device().capabilities();
-  const uint64_t align = std::max<uint64_t>(
-      16ull, caps.min_storage_buffer_offset_alignment);
   const omarchy::ComputeParams packed = qmm_pack_batch_rows(params);
-  const uint64_t row_bytes = uint64_t(packed.matrix_n) * out.itemsize();
-  const uint64_t out_byte_start =
-      bindings.empty()
-          ? 0u
-          : bindings.back().offset + uint64_t(packed.output_offset) * out.itemsize();
-  const uint32_t rows_per = omarchy::qmm_out_row_split(
-      packed.matrix_m,
-      row_bytes,
-      out_byte_start,
-      caps.max_storage_buffer_range,
-      align);
-  // Calls that still carry a batch here have per-batch w/scales and
-  // address output by batch strides, not rows, so row chunking cannot
-  // apply; they fall through to the unsplit dispatch below.
-  if (rows_per == 0u || packed.shape[0] > 1u || bindings.empty()) {
+  const uint32_t rows_per =
+      qmm_out_rows_per_piece(encoder, out, bindings, params);
+  if (rows_per == 0u) {
     fire(bindings, packed);
     return;
   }
+  const auto& caps = encoder.device().capabilities();
+  const uint64_t row_bytes = uint64_t(packed.matrix_n) * out.itemsize();
+  const uint64_t out_byte_start = bindings.back().offset +
+      uint64_t(packed.output_offset) * out.itemsize();
   std::vector<omarchy::ComputeBinding> chunk_bindings(
       bindings.begin(), bindings.end());
   for (uint32_t r0 = 0u; r0 < packed.matrix_m; r0 += rows_per) {
@@ -14592,9 +15210,15 @@ void dispatch_qmm_tile(
 #ifdef MLX_OMARCHY_BF16_DIRECT
 // Small-M / MTP verify NAX 16x32x32 BF16 cooperative-matrix gate
 // (MLX_OMARCHY_QMM_NAX_VERIFY, read live):
-//   unset or "0" -> disabled (0) until M5 Max live ABBA locks crossover
-//   "1"          -> minimum M = 5 (covers L=5..8 MTP verify and M=9..16)
-//   "2".."16"    -> explicit minimum M for crossover sweeps in one build
+//   unset or "0" -> disabled (0): the M5 Max live op-level ABBA
+//     (2026-12-21, palindromic legs, q4 g64 bf16, Inkling-2 shapes)
+//     locked the crossover AGAINST this tile — the simdgroup batch-8
+//     kernels beat it +21..104% at M=5..8 and the NaxBF16 64x64 tile
+//     beats it +46..83% at M=16..32, so it stays opt-in for bisection
+//   "1"          -> minimum M = 5 (covers L=5..8 MTP verify and M=9..32)
+//   "2".."32"    -> explicit minimum M for crossover sweeps in one build
+// The kernel strides 16-row tiles over gl_WorkGroupID.y, so M in 17..32
+// runs the same arithmetic as two stacked M<=16 tiles.
 int qmm_nax_verify_min_m() {
   const char* env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_VERIFY");
   if (env == nullptr || env[0] == '\0' || std::strcmp(env, "0") == 0) {
@@ -14605,7 +15229,7 @@ int qmm_nax_verify_min_m() {
   }
   char* end = nullptr;
   long parsed = std::strtol(env, &end, 10);
-  if (end != env && *end == '\0' && parsed >= 2 && parsed <= 16) {
+  if (end != env && *end == '\0' && parsed >= 2 && parsed <= 32) {
     return static_cast<int>(parsed);
   }
   return 0;
@@ -14630,6 +15254,39 @@ bool qmm_nax_m16_device_ready(
 }
 #endif
 } // namespace
+
+bool omarchy::use_q2_mixed_constants(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& biases,
+    int bits,
+    int group_size,
+    bool transpose) {
+  if (bits != 2 || group_size != 64 || !transpose || x.dtype() != float32 ||
+      (scales.dtype() != float16 && scales.dtype() != bfloat16) ||
+      biases.dtype() != scales.dtype() || w.dtype() != uint32 ||
+      w.ndim() != 2 || scales.ndim() != 2 || biases.ndim() != 2 ||
+      x.ndim() < 1 || x.ndim() > 3 || x.shape(-1) <= 0 ||
+      x.size() != static_cast<size_t>(x.shape(-1)) || x.shape(-1) % 64 ||
+      w.shape(0) <= 0 || w.shape(0) > 8 * kMaxComputeGroupCountX ||
+      !is_available()) {
+    return false;
+  }
+  const auto& caps = device().capabilities();
+  const char* word = env_str("MLX_OMARCHY_QMM_VEC_Q4_WORD");
+  return (!word || std::strcmp(word, "1") == 0) &&
+      caps.device_name.find("G13G") != std::string::npos &&
+      caps.subgroup_size == 32 &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) &&
+      caps.storage_buffer_16bit_access &&
+      (scales.dtype() == float16 ? caps.shader_float16 : caps.shader_int16);
+}
+
+namespace fast {
+array cast_float_in_eval(
+    const array&, Dtype, omarchy::CommandEncoder&, const Stream&);
+}
 
 void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   const std::string tag = name();
@@ -15381,8 +16038,17 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (w.dtype() != uint32) {
     omarchy::unsupported(tag + " weight layout", out);
   }
-  if (scales.dtype() != out.dtype() || biases.dtype() != out.dtype()) {
-    // ops.cpp promotes x, scales, and biases to one affine dtype.
+  const bool mixed = scales.dtype() != out.dtype();
+  if (mixed && out.dtype() == float32 && scales.dtype() == biases.dtype() &&
+      (scales.dtype() == float16 || scales.dtype() == bfloat16)) {
+    // A word-path override can change between graph construction and eval.
+    if (!omarchy::use_q2_mixed_constants(
+            x, w, scales, biases, bits_, group_size_, transpose_)) {
+      auto s = fast::cast_float_in_eval(scales, float32, encoder, stream());
+      auto b = fast::cast_float_in_eval(biases, float32, encoder, stream());
+      return eval_gpu({x, w, s, b}, out);
+    }
+  } else if (mixed || biases.dtype() != out.dtype()) {
     omarchy::unsupported(tag + " scales dtype", out);
   }
   // Rank >3 batched operands arrive from the GQA-expanded quantized
@@ -15759,7 +16425,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         out.dtype() == bfloat16 && x.dtype() == bfloat16 &&
         scales.dtype() == bfloat16 && biases.dtype() == bfloat16 &&
         x.ndim() >= 2 && small_t_rows >= nax_verify_min_m &&
-        small_t_rows <= 16 && out_n > 0 && x_k > 0 &&
+        small_t_rows <= 32 && out_n > 0 && x_k > 0 &&
         (x_k % 32 == 0) && (x_k % group_size_ == 0) &&
         omarchy::qmm_prefill_nax_bf16_default_part(coopmat_caps.device_name) &&
         qmm_nax_m16_device_ready(
@@ -16267,7 +16933,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     const char* nax_bf16_env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_BF16");
     const bool nax_bf16_forced = nax_bf16_env != nullptr &&
         nax_bf16_env[0] != '\0' && nax_bf16_env[0] != '0';
-    const int nax_min_m = nax_bf16_forced ? 8 : 16;
+    const int nax_min_m = nax_bf16_forced ? 8
+        : omarchy::qmm_prefill_nax_min_m_requested(coopmat_caps.device_name);
     const char* nax_v2_pre_env = omarchy::env_str("MLX_OMARCHY_NAX_V2");
     const bool nax_v2_pre_ok =
         (nax_v2_pre_env == nullptr || std::strcmp(nax_v2_pre_env, "0") != 0) &&
@@ -16794,7 +17461,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       omarchy::ComputeKernel w23_kernel = bits_ == 2
           ? select_float_kernel(
                 out.dtype(),
-                omarchy::ComputeKernel::QmmVecQ2WordSubgroupF32,
+                select_float_kernel(
+                    scales.dtype(),
+                    omarchy::ComputeKernel::QmmVecQ2WordSubgroupF32,
+                    omarchy::ComputeKernel::QmmVecQ2WordSubgroupF32ConstF16,
+                    omarchy::ComputeKernel::QmmVecQ2WordSubgroupF32ConstBF16),
                 omarchy::ComputeKernel::QmmVecQ2WordSubgroupF16,
                 omarchy::ComputeKernel::QmmVecQ2WordSubgroupBF16)
           : select_float_kernel(
@@ -17265,7 +17936,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         // 0-ULP), so no part takes it by default; it stays compiled for
         // parts where paired weight loads win. =0 vetoes.
         const char* r2s16w2_env =
-            std::getenv("MLX_OMARCHY_WORD_R2S16W2");
+            omarchy::env_str("MLX_OMARCHY_WORD_R2S16W2");
         if (vec_kernel ==
                 omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S16 &&
             (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u &&
@@ -17284,6 +17955,27 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         (params.rhs_offset & 1u) == 0u && (params.shape[1] & 1u) == 0u) {
       vec_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2;
       qmm_groups = (params.matrix_n + 7u) / 8u;
+    }
+    // Wide 64-col/WG (1024-lane) F16 lm_head twin of BF16 R2S32W2: same
+    // qmm_lm_r2s32_want gate and 1024-lane sg32 admission as BF16.
+    if (vec_kernel == omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S4W2 &&
+        batch == 1u && params.matrix_n >= 65536u) {
+      const auto& lm_hw = encoder.device().hardware_capabilities();
+      const bool sg32_1024 =
+          lm_hw.subgroup_size == 32u ||
+          lm_hw.subgroup_size_32_admitted_max_wg >= 1024u;
+      const bool lm_r2s32_admitted = sg32_1024 &&
+          omarchy::qmm_lm_wg_fits(
+              1024u, caps.max_compute_work_group_invocations,
+              caps.max_compute_work_group_size[0]);
+      const bool past_grid = qmm_groups > omarchy::kMaxComputeGroupCountX;
+      if (lm_r2s32_admitted &&
+          (past_grid ||
+           omarchy::qmm_lm_r2s32_want(
+               caps.device_name, omarchy::env_str("MLX_OMARCHY_LM_R2S32")))) {
+        vec_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupF16R2S32W2;
+        qmm_groups = (params.matrix_n + 63u) / 64u;
+      }
     }
     // Every vec build maps each workgroup to fixed columns. A head that no
     // admitted build covers within the X limit is refused, not truncated.
@@ -17791,7 +18483,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       const char* nax_f16_env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_F16");
       const bool nax_f16_forced = nax_f16_env != nullptr &&
           nax_f16_env[0] != '\0' && nax_f16_env[0] != '0';
-      const int nax_min_m = nax_f16_forced ? 8 : 16;
+      const int nax_min_m = nax_f16_forced ? 8
+          : omarchy::qmm_prefill_nax_min_m_requested(coopmat_caps.device_name);
       const char* nax_v2_f16_pre_env = omarchy::env_str("MLX_OMARCHY_NAX_V2");
       const bool nax_v2_f16_pre_ok =
           (nax_v2_f16_pre_env == nullptr ||
@@ -17880,6 +18573,28 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                   nax_hw.max_compute_work_group_size[0] >= 256u &&
                   nax_hw.max_compute_shared_memory_size >= kQmmV2F16SharedBytes);
         }
+        const bool use_qmm_v2_radv_f16 = use_qmm_v2_f16 && bits_ == 4 &&
+            coopmat_caps.shader_int16 &&
+            omarchy::qmm_prefill_q4_nax_v2_radv_default_part(
+                coopmat_caps.device_name);
+        if (use_qmm_v2_radv_f16) {
+          omarchy::capsim::require_backed(
+              encoder.device(),
+              coopmat_caps,
+              true,
+              "QmmPrefillQ4Coopmat16NaxV2M128K32RadvF16",
+              "shader_int16+cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=256+max_wg>=256",
+              nax_hw.shader_int16 && nax_hw.storage_buffer_16bit_access &&
+                  nax_hw.shader_float16 && nax_hw.vulkan_memory_model &&
+                  omarchy::cooperative_matrix_advertises(
+                      nax_hw.cooperative_matrix_shapes,
+                      omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
+                  (nax_hw.subgroup_size == 32u ||
+                   nax_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                  nax_hw.max_compute_work_group_invocations >= 256u &&
+                  nax_hw.max_compute_work_group_size[0] >= 256u &&
+                  nax_hw.max_compute_shared_memory_size >= kQmmV2F16SharedBytes);
+        }
         const omarchy::ComputeKernel qmm_nax_f16_kernel = !use_qmm_v2_f16
             ? omarchy::ComputeKernel::QmmPrefillCoopmat16NaxF16
             : (bits_ == 2
@@ -17887,7 +18602,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                    : bits_ == 3
                    ? omarchy::ComputeKernel::QmmPrefillQ3Coopmat16NaxV2M128K32F16
                    : bits_ == 4
-                   ? omarchy::ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32F16
+                   ? (use_qmm_v2_radv_f16
+                          ? omarchy::ComputeKernel::
+                                QmmPrefillQ4Coopmat16NaxV2M128K32RadvF16
+                          : omarchy::ComputeKernel::
+                                QmmPrefillQ4Coopmat16NaxV2M128K32F16)
                    : bits_ == 6
                    ? omarchy::ComputeKernel::QmmPrefillQ6Coopmat16NaxV2M128K32F16
                    : omarchy::ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32F16);
@@ -17983,13 +18702,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // (sX 128x72 + sW 128x72 bf16 + 4 KiB drain), gated here. The shader
       // has no K tail, and use_qmm_v2 only guarantees k % 32 == 0, so a k
       // with k % 64 == 32 would read 32 elements past the row on its last
-      // step: those fall back to the K32 build.
+      // step: those fall back to the K32 build. It reads weights four words
+      // at a time, where v2_align_ok asks only for two: a start in the middle
+      // of such a read falls back as well.
       const char* nax_v2_k64_env =
           omarchy::env_str("MLX_OMARCHY_QMM_NAX_V2_K64");
       const bool nax_v2_k64 =
           nax_v2_k64_env != nullptr &&
           std::strcmp(nax_v2_k64_env, "1") == 0 && bits_ == 4 &&
-          (k % 64 == 0) &&
+          (k % 64 == 0) && (params.rhs_offset & 3u) == 0u &&
+          (params.shape[0] <= 1u || (params.shape[1] & 3u) == 0u) &&
           coopmat_caps.max_compute_shared_memory_size >= 40960u;
       // MLX_OMARCHY_QMM_NAX_V2_PIPE=1 swaps the q4 bf16 V2 kernel for its
       // software-pipelined build: 16-k double-buffered staging so the next
@@ -18005,6 +18727,28 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           std::strcmp(nax_v2_pipe_env, "1") == 0 && bits_ == 4 &&
           !nax_v2_k64 &&
           coopmat_caps.max_compute_shared_memory_size >= 28672u;
+      const bool use_qmm_v2_radv_bf16 = use_qmm_v2 && bits_ == 4 &&
+          !qmm_m64 && !nax_v2_k64 && !nax_v2_pipe &&
+          coopmat_caps.shader_int16 &&
+          omarchy::qmm_prefill_q4_nax_v2_radv_default_part(
+              coopmat_caps.device_name);
+      if (use_qmm_v2_radv_bf16) {
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            coopmat_caps,
+            true,
+            "QmmPrefillQ4Coopmat16NaxV2M128K32RadvBF16",
+            "shader_int16+cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=256+max_wg>=256",
+            nax_hw.shader_int16 && nax_hw.cooperative_matrix_bf16 &&
+                omarchy::cooperative_matrix_advertises(
+                    nax_hw.cooperative_matrix_shapes,
+                    omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+                (nax_hw.subgroup_size == 32u ||
+                 nax_hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+                nax_hw.max_compute_work_group_invocations >= 256u &&
+                nax_hw.max_compute_work_group_size[0] >= 256u &&
+                nax_hw.max_compute_shared_memory_size >= kQmmV2SharedBytes);
+      }
       const omarchy::ComputeKernel qmm_nax_kernel = !use_qmm_v2
           ? omarchy::ComputeKernel::QmmPrefillCoopmat16NaxBF16
           : qmm_m64
@@ -18020,6 +18764,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                         : nax_v2_pipe
                         ? omarchy::ComputeKernel::
                               QmmPrefillQ4Coopmat16NaxV2M128K32PipeBF16
+                        : use_qmm_v2_radv_bf16
+                        ? omarchy::ComputeKernel::
+                              QmmPrefillQ4Coopmat16NaxV2M128K32RadvBF16
                         : omarchy::ComputeKernel::
                               QmmPrefillQ4Coopmat16NaxV2M128K32BF16)
                  : bits_ == 6
@@ -18205,22 +18952,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // dispatch_qmm_out_rows below can split a large call into
       // rows_per-row chunks whose tail keeps the remainder, so the
       // per-chunk matrix_m can stop being a multiple of the 16-row
-      // tile even when the call's is. The route is safe only when no
-      // split applies or every chunk stays a whole number of tiles
-      // (batched calls never split).
-      const uint64_t out_align = std::max<uint64_t>(
-          16ull, icaps.min_storage_buffer_offset_alignment);
-      const uint64_t out_byte_start =
-          bindings.empty()
-              ? 0u
-              : bindings.back().offset +
-                    uint64_t(params.output_offset) * out.itemsize();
-      const uint32_t rows_per = omarchy::qmm_out_row_split(
-          params.matrix_m,
-          uint64_t(params.matrix_n) * out.itemsize(),
-          out_byte_start,
-          icaps.max_storage_buffer_range,
-          out_align);
+      // tile even when the call's is. The dispatch below picks the tile
+      // per chunk, and the large and S16 tiles take any row count.
+      const uint32_t rows_per =
+          qmm_out_rows_per_piece(encoder, out, bindings, params);
       const bool intel_reachable =
           icaps.cooperative_matrix_bf16 && icaps.subgroup_size == 32u &&
           omarchy::cooperative_matrix_advertises(
@@ -18349,19 +19084,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         x.ndim() >= 2 && x.shape(-2) > 1 &&
         omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr) {
       const auto& rcaps = encoder.device().capabilities();
-      const uint64_t out_align = std::max<uint64_t>(
-          16ull, rcaps.min_storage_buffer_offset_alignment);
-      const uint64_t out_byte_start =
-          bindings.empty()
-              ? 0u
-              : bindings.back().offset +
-                    uint64_t(params.output_offset) * out.itemsize();
-      const uint32_t rows_per = omarchy::qmm_out_row_split(
-          params.matrix_m,
-          uint64_t(params.matrix_n) * out.itemsize(),
-          out_byte_start,
-          rcaps.max_storage_buffer_range,
-          out_align);
+      const uint32_t rows_per =
+          qmm_out_rows_per_piece(encoder, out, bindings, params);
       const bool wave64_capable =
           rcaps.subgroup_size == 64u || rcaps.subgroup_size_64_admitted;
       const bool coopmat16_shape = omarchy::cooperative_matrix_advertises(
@@ -18377,8 +19101,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           omarchy::qmm_prefill_coopmat_shape_f16x16());
       const bool coopmat16_reachable =
           wave64_capable && coopmat16_shape &&
-          (params.shape[0] > 1u || rows_per == 0u ||
-           (rows_per % 16u) == 0u) &&
+          // Whole tiles only: a partial one reads x past its last row.
+          (rows_per == 0u || (rows_per % 16u) == 0u) &&
           // w_s 16x32 bf16 dequant tile + one 16x16 f32 drain block.
           (16u * 32u * 2u + 16u * 16u * 4u) <=
               rcaps.max_compute_shared_memory_size &&
@@ -18691,7 +19415,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         // first coopmat dispatch instead of each paying the boundary.
         // MLX_OMARCHY_QMM_XF32_DEDUP=0 restores one widen per call.
         static const bool dedup_widen = [] {
-          const char* e = std::getenv("MLX_OMARCHY_QMM_XF32_DEDUP");
+          const char* e = omarchy::env_str("MLX_OMARCHY_QMM_XF32_DEDUP");
           return e == nullptr || e[0] != '0';
         }();
         const uint32_t x_elem_off =
@@ -18709,7 +19433,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         x_f32.set_data(
             allocate_omarchy(x_f32.nbytes()),
             x_f32.size(),
-            Strides{1},
+            x_f32.strides(),
             xf_flags,
             0);
         encoder.add_temporary(x_f32);
@@ -18761,7 +19485,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           qmm_bindings,
           params,
           [&](std::span<const omarchy::ComputeBinding> cb,
-              const omarchy::ComputeParams& cp) {
+              const omarchy::ComputeParams& chunk) {
+        omarchy::ComputeParams cp = chunk;
+        // A later row chunk starts at a nonzero x row, counted in elements.
+        // qmm_coopmat.comp counts lhs_offset in 2-byte units when x is f32;
+        // the 2/3/6-bit shader (qmm_coopmat_q236.comp) counts elements.
+        if (!xbf16_staged && (bits_ == 4 || bits_ == 8)) {
+          cp.lhs_offset *= 2u;
+        }
         const uint32_t m_groups =
             (cp.matrix_m + coopmat_rows - 1u) / coopmat_rows;
       if (xbf16_staged) {
@@ -19072,25 +19803,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       intel_f16_shape.result = omarchy::CoopmatType::Float32;
       intel_f16_shape.scope = omarchy::CoopmatScope::Subgroup;
       intel_f16_shape.saturating = false;
-      const uint64_t out_align = std::max<uint64_t>(
-          16ull, icaps.min_storage_buffer_offset_alignment);
-      const uint64_t out_byte_start =
-          bindings.empty()
-              ? 0u
-              : bindings.back().offset +
-                    uint64_t(params.output_offset) * out.itemsize();
-      const uint32_t rows_per = omarchy::qmm_out_row_split(
-          params.matrix_m,
-          uint64_t(params.matrix_n) * out.itemsize(),
-          out_byte_start,
-          icaps.max_storage_buffer_range,
-          out_align);
+      const uint32_t rows_per =
+          qmm_out_rows_per_piece(encoder, out, bindings, params);
       const bool intel_f16_reachable =
           icaps.subgroup_size == 32u &&
           omarchy::cooperative_matrix_advertises(
               icaps.cooperative_matrix_shapes, intel_f16_shape) &&
-          (params.shape[0] > 1u || rows_per == 0u ||
-           (rows_per % 16u) == 0u) &&
+          // Whole tiles only: a partial one reads x past its last row.
+          (rows_per == 0u || (rows_per % 16u) == 0u) &&
           (16u * 32u * 2u + 8u * 16u * 4u) <=
               icaps.max_compute_shared_memory_size &&
           (params.lhs_offset & 7u) == 0u &&
@@ -19112,7 +19832,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                   cp,
                   std::min((cp.matrix_n + 31u) / 32u,
                            omarchy::kMaxComputeGroupCountX),
-                  std::min(cp.matrix_m / tile_rows,
+                  std::min((cp.matrix_m + tile_rows - 1u) / tile_rows,
                            omarchy::kMaxComputeGroupCountX),
                   1u);
             });
@@ -19339,7 +20059,7 @@ bool dispatch_quantized_gemv_group(
     *rope_epi_done = false;
   }
   if (rope_epi != nullptr &&
-      std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
+      omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
     static int tre = 0;
     if (tre++ < 4) {
       std::fprintf(
@@ -19584,7 +20304,7 @@ bool dispatch_quantized_gemv_group(
           kQmmVecMultiBindings + 1u) {
     rope_epi_active = true;
     const bool epi_ctrace =
-        std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr;
+        omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr;
     const RopeEpiSide* epi_sides[2] = {&rope_epi->q, &rope_epi->k};
     for (size_t s = 0; s < 2u && rope_epi_active; ++s) {
       const auto& side = *epi_sides[s];
@@ -19740,7 +20460,7 @@ bool dispatch_quantized_gemv_group(
           win.base.offset() % win.base.itemsize() != 0 ||
           (win.offset & 1u) != 0u ||
           !input_ready(win.base, stream)) {
-        if (std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
+        if (omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
           static int trv = 0;
           if (trv++ < 4) {
             std::fprintf(
@@ -19771,7 +20491,7 @@ bool dispatch_quantized_gemv_group(
       // the A/B knob is toggled per eval in tests. rows/lhs_offset
       // constraints match the member kernels' PACKED_ROPE_TOKEN
       // dispatch table; lhs_offset is x.offset()/x.itemsize().
-      const char* epi_member_env = std::getenv("MLX_OMARCHY_ROPE_EPI_MEMBER");
+      const char* epi_member_env = omarchy::env_str("MLX_OMARCHY_ROPE_EPI_MEMBER");
       const bool epi_member_route = epi_member_env == nullptr ||
           epi_member_env[0] == '\0' || std::strcmp(epi_member_env, "0") != 0;
       member_route = epi_member_route && rows <= 4u &&
@@ -19802,7 +20522,7 @@ bool dispatch_quantized_gemv_group(
     }
   } else if (
       rope_epi != nullptr &&
-      std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
+      omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
     static int trg = 0;
     if (trg++ < 4) {
       std::fprintf(
@@ -19823,7 +20543,7 @@ bool dispatch_quantized_gemv_group(
   }
   {
     static const bool epi_dispatch_off = []() {
-      const char* env = std::getenv("MLX_OMARCHY_ROPE_EPI_DISPATCH");
+      const char* env = omarchy::env_str("MLX_OMARCHY_ROPE_EPI_DISPATCH");
       return env != nullptr && env[0] == '0';
     }();
     if (epi_dispatch_off) {
@@ -19831,7 +20551,7 @@ bool dispatch_quantized_gemv_group(
     }
   }
   if (rope_epi != nullptr && !rope_epi_active) {
-    if (std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
+    if (omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
       static int trr = 0;
       if (trr++ < 4) {
         std::fprintf(stderr, "[epi-ctr] refuse: contract dead\n");
@@ -19874,11 +20594,6 @@ bool dispatch_quantized_gemv_group(
   uint32_t swiglu_cols = dedicated_swiglu_f16 ? 32u : geom.swiglu_columns;
   if (dedicated_swiglu_bf16) {
     const char* sw_r1_env = omarchy::env_str("MLX_OMARCHY_SWIGLU_R1");
-    const bool sw_r1_on = (sw_r1_env != nullptr && sw_r1_env[0] != '\0')
-        ? (std::strcmp(sw_r1_env, "0") != 0)
-        : omarchy::qmm_swiglu_r1_default(qmm_dev_name);
-    const bool sw_r1_forced = sw_r1_env != nullptr && sw_r1_env[0] != '\0' &&
-        std::strcmp(sw_r1_env, "0") != 0;
     const uint32_t sw_n =
         static_cast<uint32_t>(members[0].node.shape(-1));
     const bool sw_wide_ok =
@@ -19886,6 +20601,13 @@ bool dispatch_quantized_gemv_group(
         (k % 512 == 0) && (sw_n % 8u) == 0u &&
         encoder.device().capabilities().max_compute_work_group_invocations >= 512u &&
         encoder.device().capabilities().max_compute_work_group_size[0] >= 512u;
+    const bool sw_r1_on = (sw_r1_env != nullptr && sw_r1_env[0] != '\0')
+        ? (std::strcmp(sw_r1_env, "0") != 0)
+        : (omarchy::qmm_swiglu_r1_default(qmm_dev_name) ||
+           (sw_wide_ok &&
+            omarchy::qmm_swiglu_r1_default_part(qmm_dev_name, sw_n)));
+    const bool sw_r1_forced = sw_r1_env != nullptr && sw_r1_env[0] != '\0' &&
+        std::strcmp(sw_r1_env, "0") != 0;
     // G13C: the 32-col R2S16W2Fast beats R1S8W2 at N % 1024 == 0 (N=12288:
     // 384 WGs = 12 exact waves on 32 cores, halved X L1 reads; +2.8% median
     // decode, 4/4 ABBA pairs, identical greedy digest). Checked before the
@@ -20563,12 +21285,12 @@ bool dispatch_quantized_gemv_group(
             (static_cast<uint32_t>(epi_pattern[route_side]) << 1u);
         {
           static const bool epi_no_tail =
-              std::getenv("MLX_OMARCHY_ROPE_EPI_NOTAIL") != nullptr;
+              omarchy::env_str("MLX_OMARCHY_ROPE_EPI_NOTAIL") != nullptr;
           if (epi_no_tail) {
             mp.flags |= 4u;
           }
           static const bool epi_no_rows =
-              std::getenv("MLX_OMARCHY_ROPE_EPI_NOROWS") != nullptr;
+              omarchy::env_str("MLX_OMARCHY_ROPE_EPI_NOROWS") != nullptr;
           if (epi_no_rows) {
             mp.flags |= 8u;
           }
@@ -20639,12 +21361,12 @@ bool dispatch_quantized_gemv_group(
         (epi_pattern[1] != 0 ? 2u : 0u);
     {
       static const bool epi_no_tail =
-          std::getenv("MLX_OMARCHY_ROPE_EPI_NOTAIL") != nullptr;
+          omarchy::env_str("MLX_OMARCHY_ROPE_EPI_NOTAIL") != nullptr;
       if (epi_no_tail) {
         params.flags |= 4u;
       }
       static const bool epi_no_rows =
-          std::getenv("MLX_OMARCHY_ROPE_EPI_NOROWS") != nullptr;
+          omarchy::env_str("MLX_OMARCHY_ROPE_EPI_NOROWS") != nullptr;
       if (epi_no_rows) {
         params.flags |= 8u;
       }
@@ -20685,7 +21407,7 @@ bool dispatch_quantized_gemv_group(
     epi_bindings[24] = binding(window.node);
     epi_bindings[kQmmVecMultiBindings] =
         encoder.resnorm_ticket_binding();
-    if (std::getenv("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
+    if (omarchy::env_str("MLX_OMARCHY_ROPE_EPI_TRACE") != nullptr) {
       static int trd = 0;
       if (trd++ < 4) {
         std::fprintf(
@@ -20855,11 +21577,16 @@ bool dispatch_quantized_gemv_group(
           }
         }
         if (resnorm_kernel ==
-                ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096 &&
-            omarchy::qmm_resnorm_d4096_p2_want(
-                encoder.device().capabilities().device_name)) {
-          resnorm_kernel =
-              ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2;
+            ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096) {
+          const std::string& rn_dev =
+              encoder.device().capabilities().device_name;
+          if (omarchy::qmm_resnorm_d4096_p3_want(rn_dev)) {
+            resnorm_kernel =
+                ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3;
+          } else if (omarchy::qmm_resnorm_d4096_p2_want(rn_dev)) {
+            resnorm_kernel =
+                ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2;
+          }
         }
         if (res_norm->dead_qmm_out) {
           params.flags |= 0x1000000u;
@@ -21272,6 +21999,38 @@ bool dispatch_quantized_gemv_group(
         }
         params.count = static_cast<uint32_t>(total_groups);
       }
+      // G14C-probe 256-thread (8 cols/WG) R1 sibling of the 3-member
+      // Fast3w pick: identical UPFIFO+3W code path and in-slot
+      // per-column reduction tree, so the upgrade is 0-ULP
+      // bit-identical; only the per-WG column count changes (16 -> 8,
+      // halving per-lane register state and doubling the grid).
+      // Recomputes the joint grid (host ceil-per-member formula
+      // matches the shader's groups_i).
+      if (kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w &&
+          omarchy::qmm_multi_3w_r1s8_default_part(qmm_dev_name, 0u)) {
+        kernel = ComputeKernel::QmmVecQ4MultiSubgroupBF16R1S8W2Fast3w;
+        total_groups = 0;
+        for (size_t mi = 0; mi < members.size(); ++mi) {
+          total_groups += (params.shape[mi] + 7u) / 8u;
+        }
+        params.count = static_cast<uint32_t>(total_groups);
+      }
+      // G14C-probe 128-thread (4 cols/WG) R2 sibling of the 3-member
+      // Fast3w pick: identical UPFIFO+3W code path and in-slot
+      // per-column reduction tree, so the upgrade is 0-ULP
+      // bit-identical; keeps R2's per-lane work and doubles the grid
+      // (8 -> 4 cols/WG) — the grid-starvation arm. Recomputes the
+      // joint grid (host ceil-per-member formula matches the shader's
+      // groups_i).
+      if (kernel == ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w &&
+          omarchy::qmm_multi_3w_r2s4_default_part(qmm_dev_name, 0u)) {
+        kernel = ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w;
+        total_groups = 0;
+        for (size_t mi = 0; mi < members.size(); ++mi) {
+          total_groups += (params.shape[mi] + 3u) / 4u;
+        }
+        params.count = static_cast<uint32_t>(total_groups);
+      }
     }
   }
   if (token_route && rows > 8u) {
@@ -21342,7 +22101,7 @@ bool dispatch_quantized_gemv_group(
     // member-specialized group naming the member kernels that ran.
     // Measurement instrument for the DEC-05 dispatch selection; off by
     // default (same shape as MLX_OMARCHY_TAPE_CENSUS).
-    if (const char* census_path = std::getenv("MLX_OMARCHY_QMM_DISPATCH_CENSUS")) {
+    if (const char* census_path = omarchy::env_str("MLX_OMARCHY_QMM_DISPATCH_CENSUS")) {
       static FILE* qmm_census_out = std::fopen(census_path, "a");
       if (qmm_census_out) {
         std::fprintf(qmm_census_out, "MEMBER rows=%u members=%zu kernels=",
@@ -22777,6 +23536,122 @@ bool dispatch_add_norm_pair(
   if (uw_holder) {
     commit_unit_weight(norm_in[1]);
   }
+  return true;
+}
+
+// norm_add_norm.comp replaces FastRmsNormBF16 + BinaryVecBF16 (+
+// FastRmsNormBF16) bit for bit, so it folds only shapes that take exactly
+// those kernels: one bf16 row of 513 to 1536 elements that the Apple-tree norm
+// does not serve. Default on for the measured case only, width 1536 on G13C
+// (Gemma-4 E2B; receipts/2026-12-24-g13c-norm-add-norm).
+// MLX_OMARCHY_NORM_ADD_NORM: 0 never folds, 1 folds the whole range anywhere.
+bool norm_add_fold_enabled(
+    const Stream& stream,
+    size_t row_length,
+    size_t rows) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_NORM_ADD_NORM");
+  if ((env != nullptr && env[0] == '0') ||
+      stream.device == mlx::core::Device::cpu ||
+      rows != 1 || row_length <= 512 || row_length > 1536) {
+    return false;
+  }
+  auto& device = omarchy::device(stream.device.index);
+  const auto& caps = device.capabilities();
+  constexpr VkSubgroupFeatureFlags kOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+  if (apple_norm_enabled(device, row_length, rows) ||
+      !caps.storage_buffer_16bit_access ||
+      (caps.subgroup_operations & kOps) != kOps ||
+      caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u ||
+      caps.max_compute_shared_memory_size < 2048u ||
+      device.compute().binding_limit() < 6u) {
+    return false;
+  }
+  return env != nullptr ||
+      (row_length == 1536u &&
+       caps.device_name.find("G13C") != std::string::npos);
+}
+
+bool dispatch_norm_add_fold(
+    array& pre,
+    array& add,
+    array* norm,
+    const Stream& stream) {
+  const size_t row_length = add.shape(-1);
+  const size_t rows = add.size() / row_length;
+  if (!norm_add_fold_enabled(stream, row_length, rows)) {
+    return false;
+  }
+  const auto& x = pre.inputs()[0];
+  const auto& w1 = pre.inputs()[1];
+  const auto& residual = add.inputs()[add.inputs()[0].id() == pre.id() ? 1 : 0];
+  const array* w2 = norm != nullptr ? &norm->inputs()[1] : nullptr;
+  auto usable = [&](const array& a) {
+    return whole_dense(a, a.size()) && input_ready(a, stream);
+  };
+  // A weight that is a skipped `1.0 + w` node has no buffer to bind.
+  if (peek_unit_weight(w1) || (w2 != nullptr && peek_unit_weight(*w2)) ||
+      !usable(x) || !usable(residual) || !usable(w1) ||
+      (w2 != nullptr && !usable(*w2))) {
+    return false;
+  }
+  auto& encoder = omarchy::get_command_encoder(stream);
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      encoder.device().capabilities(),
+      true,
+      "NormAddNormBF16",
+      "storage_buffer_16bit_access+SHUFFLE+wg>=256+shared>=2048",
+      hw.storage_buffer_16bit_access &&
+          (hw.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0 &&
+          hw.max_compute_work_group_invocations >= 256u &&
+          hw.max_compute_work_group_size[0] >= 256u &&
+          hw.max_compute_shared_memory_size >= 2048u);
+  const std::string tag = "norm_add_norm";
+  add.set_data(allocate_omarchy(add.nbytes()));
+  if (norm != nullptr) {
+    norm->set_data(allocate_omarchy(norm->nbytes()));
+  }
+  auto eps = [](const array& n) {
+    return static_cast<const mlx::core::fast::RMSNorm&>(n.primitive())
+        .state()
+        .second;
+  };
+  omarchy::ComputeParams params;
+  params.count = checked_u32(add.size(), tag, add);
+  params.reduce_size = checked_u32(row_length, tag, add);
+  params.output_size = checked_u32(rows, tag, add);
+  params.lhs_offset = checked_item_offset(x, x.size(), tag, add);
+  params.rhs_offset = checked_item_offset(w1, w1.size(), tag, add);
+  params.aux_offset = checked_item_offset(residual, residual.size(), tag, add);
+  params.matrix_m = checked_item_offset(add, add.size(), tag, add);
+  params.alpha = eps(pre);
+  if (norm == nullptr) {
+    std::array<omarchy::ComputeBinding, 4> bindings{
+        binding(x), binding(residual), binding(add), binding(w1)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::NormAddBF16, bindings, params, params.output_size);
+  } else {
+    params.matrix_n = checked_item_offset(*w2, w2->size(), tag, add);
+    params.output_offset = checked_item_offset(*norm, norm->size(), tag, add);
+    params.beta = eps(*norm);
+    std::array<omarchy::ComputeBinding, 6> bindings{
+        binding(x),
+        binding(residual),
+        binding(add),
+        binding(w1),
+        binding(*w2),
+        binding(*norm)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::NormAddNormBF16,
+        bindings,
+        params,
+        params.output_size);
+  }
+  // Only the add read the first norm (plan gate), so it is done without data.
+  pre.set_status(array::Status::evaluated);
   return true;
 }
 
@@ -27323,7 +28198,7 @@ void SliceUpdate::eval_gpu(const std::vector<array>& inputs, array& out) {
   // full-cache copy per member per token. Same donation rule as
   // kv_window_in_place; MLX_OMARCHY_KV_INPLACE=0 forces the copy.
   if (reduce_type_ == SliceUpdate::None && inputs.size() == 2 &&
-      (std::getenv("MLX_OMARCHY_KV_INPLACE") == nullptr ||
+      (omarchy::env_str("MLX_OMARCHY_KV_INPLACE") == nullptr ||
        omarchy::env_flag("MLX_OMARCHY_KV_INPLACE")) &&
       in.is_donatable() && in.flags().row_contiguous &&
       in.size() == in.data_size() && in.offset() % in.itemsize() == 0 &&
@@ -27473,7 +28348,7 @@ void DynamicSliceUpdate::eval_gpu(
     if (in.is_donatable() && in.flags().row_contiguous &&
         in.size() == in.data_size() && in.offset() % in.itemsize() == 0 &&
         upd.data_shared_ptr() != in.data_shared_ptr() &&
-        (std::getenv("MLX_OMARCHY_KV_INPLACE") == nullptr ||
+        (omarchy::env_str("MLX_OMARCHY_KV_INPLACE") == nullptr ||
          omarchy::env_flag("MLX_OMARCHY_KV_INPLACE"))) {
       out.copy_shared_buffer(in);
     } else {
@@ -27632,13 +28507,18 @@ void SVD::eval_gpu(
   const int m = in.shape(-2);
   const int n = in.shape(-1);
   const int k = std::min(m, n);
-  if (k > 1024) {
-    omarchy::unsupported(std::string(name()) + " matrix size", outputs.at(0));
-  }
+  // WB #299 removed the legacy 1024 cap: C > 1024 runs the bidiagonal
+  // path, whose sort state lives in the u32 scratch instead of shared
+  // arrays (the finalize takes flags bit 1 for it below).
   const uint32_t batch =
       checked_u32(linalg_batch_count(in.shape()), name(), outputs.at(0));
   const bool wide = m < n;
   const bool compute_uv = state();
+  // Dual-path switch: small C stays on the single-workgroup Jacobi sweep
+  // (one status word per matrix, so large batches of small matrices need
+  // no per-matrix scratch); C > 64 takes the multi-workgroup
+  // Householder-bidiagonal + shifted-bidiagonal-QR path.
+  const bool bidiag = k > 64;
   // The sweeps always run on an R x C copy with R >= C: tall inputs use
   // A itself, wide inputs use a dense transposed copy.
   Shape work_shape = in.shape();
@@ -27686,11 +28566,276 @@ void SVD::eval_gpu(
     if (batch == 0) {
       return;
     }
+    if (bidiag) {
+      // Path B: multi-workgroup bidiagonalization + recorded-rotation
+      // sweeps + blocked-WY accumulation, then the shared finalize. The
+      // record region holds the WHOLE accumulated rotation stream so the
+      // U-side fold can replay it in one pass.
+      const size_t ss = svd_bidiag_scratch_words(static_cast<size_t>(k));
+      const uint32_t slice = svd_bidiag_slice(encoder, ss, batch);
+      auto scratch = make_u32_scratch(static_cast<size_t>(slice) * ss, encoder);
+      const auto kernel = omarchy::ComputeKernel::LinalgSvdF32;
+      std::array<omarchy::ComputeBinding, 5> core_bindings{
+          binding(work),
+          binding(work),
+          binding(work),
+          binding(scratch),
+          binding(scratch)};
+      const uint32_t ur = checked_u32(wide ? n : m, name(), u);
+      const uint32_t uc = checked_u32(k, name(), u);
+      // Dedicated V-accumulator temp (C x C per matrix): the chunk loop
+      // folds R records and V records in the same pass, and for tall
+      // inputs the V-accumulator's first C x C cells would otherwise
+      // collide with the U-side R x R accumulator living in u.
+      array v_acc(
+          {static_cast<int>(static_cast<size_t>(batch) * uc * uc)},
+          u.dtype(),
+          nullptr,
+          {});
+      v_acc.set_data(allocate_omarchy(v_acc.nbytes()));
+      encoder.add_temporary(v_acc);
+      for (uint32_t lo = 0u; lo < batch; lo += slice) {
+        const uint32_t count = std::min(slice, batch - lo);
+        params.aux_size = lo;
+        params.flags = wide ? 1u : 0u;
+        dispatch_clear_u32(scratch, 0, encoder);
+        params.operation = 10u;
+        params.dims = 0u;
+        dispatch_linalg_batch(
+            encoder, kernel, core_bindings, params, count, lo);
+        for (uint32_t t = 0; t < uc; ++t) {
+          params.dims = t;
+          params.operation = 11u;
+          dispatch_linalg_batch(
+              encoder, kernel, core_bindings, params, count, lo);
+          if (t + 1u < uc) {
+            params.operation = 12u;
+            dispatch_linalg_batch_grid(
+                encoder,
+                kernel,
+                core_bindings,
+                params,
+                count,
+                (uc - t - 1u + 31u) / 32u,
+                1u,
+                lo);
+            params.operation = 13u;
+            dispatch_linalg_batch(
+                encoder, kernel, core_bindings, params, count, lo);
+            params.operation = 14u;
+            dispatch_linalg_batch_grid(
+                encoder,
+                kernel,
+                core_bindings,
+                params,
+                count,
+                (ur - t - 1u + 63u) / 64u,
+                1u,
+                lo);
+          }
+        }
+        // Chunked shifted-QR sweeps: the scalar chase needs O(C) sweeps
+        // (a deflation every 1-3 sweeps), and each dispatch APPENDS its
+        // recorded rotations to the persistent stream in scratch (word 1
+        // holds the running total). The folds below replay the complete
+        // stream exactly once each, in the composition order the two
+        // accumulator products require.
+        const uint32_t sweeps_per = 8u;
+        const uint32_t sweeps_total = std::max(64u, 3u * uc + 32u);
+        // U-side accumulator (R x R factor buffer: u for tall inputs, vt
+        // for wide ones): seed identity, then fold each chunk's recorded
+        // L stream (reversed, transposed pairs) into it.
+        auto& rside = wide ? vt : u;
+        std::array<omarchy::ComputeBinding, 5> rside_bindings{
+            binding(work),
+            binding(rside),
+            binding(work),
+            binding(scratch),
+            binding(scratch)};
+        params.operation = 16u;
+        params.dims = 0u;
+        dispatch_linalg_batch_grid(
+            encoder,
+            kernel,
+            rside_bindings,
+            params,
+            count,
+            (ur + 63u) / 64u,
+            1u,
+            lo);
+        std::array<omarchy::ComputeBinding, 5> vside_bindings{
+            binding(work),
+            binding(u),
+            binding(v_acc),
+            binding(scratch),
+            binding(scratch)};
+        // Seed the V accumulator to the identity now: the record count is
+        // still zero so op 23's replay is a no-op, and the Qr blocks can
+        // right-multiply onto this identity after the sweeps, producing
+        // V = V_bidiag . R' in the composition order the finalize reads.
+        params.flags = (wide ? 1u : 0u) | 2u;
+        params.operation = 23u;
+        params.dims = 0u;
+        dispatch_linalg_batch_grid(
+            encoder,
+            kernel,
+            vside_bindings,
+            params,
+            count,
+            (uc + 63u) / 64u,
+            1u,
+            lo);
+        for (uint32_t done = 0u; done < sweeps_total; done += sweeps_per) {
+          // Flag bit 1 = V-acc stride is C x C (ops 23/20/21); bit 2 =
+          // final sweep chunk (op 15 may then report the sweep-limit
+          // status if the chase is still deflating).
+          params.operation = 15u;
+          params.dims = sweeps_per;
+          params.flags = (wide ? 1u : 0u) | 2u |
+              ((done + sweeps_per >= sweeps_total) ? 4u : 0u);
+          dispatch_linalg_batch(
+              encoder, kernel, core_bindings, params, count, lo);
+        }
+        linalg_check_status_strided(
+            scratch,
+            ss,
+            count,
+            encoder,
+            "[SVD::eval_gpu] bidiagonal sweep limit exceeded without"
+            " convergence.",
+            u,
+            uc);
+        // Right reflectors are built interleaved with the left chain and do
+        // not satisfy the nesting property the blocked WY identity needs
+        // (|w_i . w_j| up to 0.6 |w_i||w_j| in simulation), so compose
+        // V_bidiag = K_{c-1} ... K_0 with one right-multiply per reflector,
+        // descending (op 21, dims = t). The sweep stream replay (op 23,
+        // dims = 1 replays without reseeding) then right-multiplies R' on
+        // top, giving V = V_bidiag . R'. Op 25 moves V' home for the
+        // finalize afterwards.
+        for (uint32_t tb = 0u; tb < uc; ++tb) {
+          params.dims = tb;
+          params.operation = 21u;
+          dispatch_linalg_batch_grid(
+              encoder,
+              kernel,
+              vside_bindings,
+              params,
+              count,
+              (uc + 63u) / 64u,
+              1u,
+              lo);
+        }
+        params.flags = (wide ? 1u : 0u) | 2u;
+        params.operation = 23u;
+        params.dims = 1u;
+        dispatch_linalg_batch_grid(
+            encoder,
+            kernel,
+            vside_bindings,
+            params,
+            count,
+            (uc + 63u) / 64u,
+            1u,
+            lo);
+        // Ql blocks in reverse order left-multiply the U accumulator.
+        for (uint32_t b0 = ((uc + 31u) / 32u - 1u) * 32u;; b0 -= 32u) {
+          params.dims = b0;
+          params.operation = 18u;
+          dispatch_linalg_batch(
+              encoder, kernel, rside_bindings, params, count, lo);
+          params.operation = 19u;
+          dispatch_linalg_batch_grid(
+              encoder,
+              kernel,
+              rside_bindings,
+              params,
+              count,
+              (ur + 31u) / 32u,
+              1u,
+              lo);
+          if (b0 == 0u) {
+            break;
+          }
+        }
+        // Fold the complete recorded L stream into the U accumulator as
+        // forward column mixes (U = Ql . L': the chase's B <- G_k B gives
+        // U a right factor G_k^T per record). The replay must see the WHOLE
+        // accumulated stream AND run after the WY fold above, so it happens
+        // exactly once here.
+        params.flags = (wide ? 1u : 0u) | 2u;
+        params.operation = 17u;
+        params.dims = 0u;
+        dispatch_linalg_batch_grid(
+            encoder,
+            kernel,
+            rside_bindings,
+            params,
+            count,
+            (ur + 63u) / 64u,
+            1u,
+            lo);
+        // Economy write-back: work columns = U_econ diag(d) 2^se so the
+        // finalize's column norms are the true singular values. Safe now:
+        // both reflector sets are consumed and the U accumulator (read
+        // here) was never clobbered - the V side parked in the dedicated
+        // C x C temp.
+        params.operation = 22u;
+        params.dims = 0u;
+        dispatch_linalg_batch_grid(
+            encoder,
+            kernel,
+            rside_bindings,
+            params,
+            count,
+            (ur + 63u) / 64u,
+            1u,
+            lo);
+        // Move V' home into u_out's first C x C cells (the finalize reads
+        // it there, packed at row stride C).
+        params.flags = wide ? 1u : 0u;
+        params.operation = 25u;
+        params.dims = 0u;
+        dispatch_linalg_batch_grid(
+            encoder,
+            kernel,
+            vside_bindings,
+            params,
+            count,
+            (uc + 63u) / 64u,
+            1u,
+            lo);
+        params.operation = 2u;
+        params.dims = 0u;
+        params.flags = wide ? 1u : 0u;
+        if (k > 1024) {
+          params.flags |= 2u;
+        }
+        std::array<omarchy::ComputeBinding, 5> final_bindings{
+            binding(work),
+            binding(u),
+            binding(vt),
+            binding(s),
+            binding(scratch)};
+        dispatch_linalg_batch(
+            encoder,
+            omarchy::ComputeKernel::LinalgSvdFinalizeF32,
+            final_bindings,
+            params,
+            count,
+            lo);
+      }
+      return;
+    }
     auto scratch = make_u32_scratch(batch, encoder);
     dispatch_clear_u32(scratch, 0, encoder);
     params.operation = 0u;
-    std::array<omarchy::ComputeBinding, 4> sweep_bindings{
-        binding(work), binding(u), binding(work), binding(scratch)};
+    std::array<omarchy::ComputeBinding, 5> sweep_bindings{
+        binding(work),
+        binding(u),
+        binding(work),
+        binding(scratch),
+        binding(scratch)};
     dispatch_linalg_batch(
         encoder,
         omarchy::ComputeKernel::LinalgSvdF32,
@@ -27704,8 +28849,8 @@ void SVD::eval_gpu(
         " without convergence.",
         u);
     params.operation = 2u;
-    std::array<omarchy::ComputeBinding, 4> final_bindings{
-        binding(work), binding(u), binding(vt), binding(s)};
+    std::array<omarchy::ComputeBinding, 5> final_bindings{
+        binding(work), binding(u), binding(vt), binding(s), binding(scratch)};
     dispatch_linalg_batch(
         encoder,
         omarchy::ComputeKernel::LinalgSvdFinalizeF32,
@@ -27718,11 +28863,96 @@ void SVD::eval_gpu(
     if (batch == 0 || s.size() == 0) {
       return;
     }
+    if (bidiag) {
+      // Path B values-only: bidiagonalize + sweep, then sort |d| (op 24).
+      const size_t ss = svd_bidiag_scratch_words(static_cast<size_t>(k));
+      const uint32_t slice = svd_bidiag_slice(encoder, ss, batch);
+      auto scratch = make_u32_scratch(static_cast<size_t>(slice) * ss, encoder);
+      const auto kernel = omarchy::ComputeKernel::LinalgSvdF32;
+      std::array<omarchy::ComputeBinding, 5> core_bindings{
+          binding(work),
+          binding(work),
+          binding(s),
+          binding(scratch),
+          binding(scratch)};
+      for (uint32_t lo = 0u; lo < batch; lo += slice) {
+        const uint32_t count = std::min(slice, batch - lo);
+        params.aux_size = lo;
+        params.flags = wide ? 1u : 0u;
+        dispatch_clear_u32(scratch, 0, encoder);
+        params.operation = 10u;
+        params.dims = 0u;
+        dispatch_linalg_batch(
+            encoder, kernel, core_bindings, params, count, lo);
+        for (uint32_t t = 0; t < checked_u32(k, name(), s); ++t) {
+          params.dims = t;
+          params.operation = 11u;
+          dispatch_linalg_batch(
+              encoder, kernel, core_bindings, params, count, lo);
+          if (static_cast<uint32_t>(t) + 1u < static_cast<uint32_t>(k)) {
+            params.operation = 12u;
+            dispatch_linalg_batch_grid(
+                encoder,
+                kernel,
+                core_bindings,
+                params,
+                count,
+                (static_cast<uint32_t>(k) - t - 1u + 31u) / 32u,
+                1u,
+                lo);
+            params.operation = 13u;
+            dispatch_linalg_batch(
+                encoder, kernel, core_bindings, params, count, lo);
+            params.operation = 14u;
+            dispatch_linalg_batch_grid(
+                encoder,
+                kernel,
+                core_bindings,
+                params,
+                count,
+                (checked_u32(wide ? n : m, name(), s) - t - 1u + 63u) / 64u,
+                1u,
+                lo);
+          }
+        }
+        // Chunked sweeps (no record folding: the values-only route only
+        // consumes the converged diagonal via op 24's sort).
+        const uint32_t sweeps_per = 8u;
+        const uint32_t sweeps_total =
+            std::max(64u, 3u * static_cast<uint32_t>(k) + 32u);
+        for (uint32_t done = 0u; done < sweeps_total; done += sweeps_per) {
+          params.operation = 15u;
+          params.dims = sweeps_per;
+          params.flags = (wide ? 1u : 0u) |
+              ((done + sweeps_per >= sweeps_total) ? 4u : 0u);
+          dispatch_linalg_batch(
+              encoder, kernel, core_bindings, params, count, lo);
+        }
+        linalg_check_status_strided(
+            scratch,
+            ss,
+            count,
+            encoder,
+            "[SVD::eval_gpu] bidiagonal sweep limit exceeded without"
+            " convergence.",
+            s,
+            checked_u32(k, name(), s));
+        params.operation = 24u;
+        params.dims = 0u;
+        dispatch_linalg_batch(
+            encoder, kernel, core_bindings, params, count, lo);
+      }
+      return;
+    }
     auto scratch = make_u32_scratch(batch, encoder);
     dispatch_clear_u32(scratch, 0, encoder);
     params.operation = 1u;
-    std::array<omarchy::ComputeBinding, 4> bindings{
-        binding(work), binding(work), binding(s), binding(scratch)};
+    std::array<omarchy::ComputeBinding, 5> bindings{
+        binding(work),
+        binding(work),
+        binding(s),
+        binding(scratch),
+        binding(scratch)};
     dispatch_linalg_batch(
         encoder, omarchy::ComputeKernel::LinalgSvdF32, bindings, params, batch);
     linalg_check_status(
@@ -27904,25 +29134,27 @@ bool ScaledDotProductAttention::use_fallback(
   (void)has_sinks;
   (void)has_mask;
   (void)is_training;
+  // No inference kernel applies a sliding window, so a window that hides a
+  // key takes the composed graph, which does.
+  const bool window_active = omarchy::sdpa_window_active(
+      window_size, q.shape(2), k.shape(2), do_causal);
   if (!output_logsumexp) {
-    return false;
+    return window_active;
   }
-  // Training: the fused VJP (SdpaVjp*) serves causal maskless attention on
-  // the float dtypes. The backward rebuilds S = Q K^T in float32 from the
-  // same operands the forward scaled composition used, so P = exp(scale*S
-  // - lse) sees identical score words on both sides. Everything else -
-  // array masks, sinks, prefix-query causal (rows with zero admissible
-  // keys normalize differently under the composed path) - keeps the
-  // composed graph, whose autograd is the reference the fused gradients
-  // are tolerance-checked against. MLX_OMARCHY_NO_FUSED_VJP=1 keeps the
-  // composed graph everywhere.
-  // Training routes to the fused VJP at rep=1 on the float dtypes
-  // (dk fd-proven on hardware; dv verified by the fd legs); GQA
-  // (rep > 1) stays composed until the reduce/matmul shortfall is
-  // fixed. Masks, sinks, prefix-query causal, and grid overflow keep
-  // the composed graph.
+  // Training: the fused VJP (SdpaVjp*) serves maskless, causal and
+  // sliding-window attention at rep=1 on the float dtypes. The backward
+  // rebuilds S = Q K^T in float32 from the same operands the forward scaled
+  // composition used, so P = exp(scale*S - lse) sees identical score words on
+  // both sides. GQA (rep > 1), array masks, sinks, a query longer than its
+  // keys under a causal or window mask, and grid overflow keep the composed
+  // graph, whose autograd is the reference the fused gradients are
+  // tolerance-checked against. MLX_OMARCHY_NO_FUSED_VJP=1 keeps the composed
+  // graph everywhere.
   static const bool disabled = omarchy::env_flag("MLX_OMARCHY_NO_FUSED_VJP");
-  if (disabled || has_arr_mask || has_sinks) {
+  // With no score rows or columns, the blocked backward may never write
+  // a nonempty gradient. Let the composed graph handle empty operands.
+  if (disabled || has_arr_mask || has_sinks ||
+      q.size() == 0 || k.size() == 0 || v.size() == 0) {
     return true;
   }
   auto dt = q.dtype();
@@ -27937,11 +29169,15 @@ bool ScaledDotProductAttention::use_fallback(
   if (heads != kv_heads) {
     return true;
   }
-  if (do_causal && k.shape(2) < q.shape(2)) {
+  // A query past the keys' start can have no visible key; the composed graph
+  // defines those rows.
+  if ((do_causal || window_active) && k.shape(2) < q.shape(2)) {
     return true;
   }
   int64_t bh = q.shape(0) * heads;
-  if (bh > 65535 || bh * q.shape(2) > 65535) {
+  constexpr int max_key_rows = omarchy::kSdpaVjpReduceRowsPerGroup *
+      static_cast<int>(omarchy::kMaxComputeGroupCountX);
+  if (bh > 65535 || bh * q.shape(2) > 65535 || k.shape(2) > max_key_rows) {
     return true;
   }
   return false;
@@ -27995,12 +29231,17 @@ bool GatedDeltaUpdate::use_fallback(
     const int Dv,
     const bool has_mask,
     Stream s,
-    const bool raw_gates) {
+    const bool raw_gates,
+    const int steps) {
   // The mask rides into the primitive (scalar per-token validity): the
   // fused kernels apply load+skip, so a mask no longer forces the
-  // composed fallback on its own.
-  (void)has_mask;
-  if (Dk != 128 || Dv != 128 || Hk <= 0 || Hv % Hk != 0) {
+  // composed fallback on its own. Any other step count or state shape needs
+  // the product kernel: no mask, no raw gates, Dk 64 or 128 and Dv in whole
+  // 32-row workgroups.
+  const bool one_step_square = steps == 1 && Dk == 128 && Dv == 128;
+  const bool product = !has_mask && !raw_gates && (Dk == 64 || Dk == 128) &&
+      Dv > 0 && Dv % 32 == 0;
+  if (!(one_step_square || product) || Hk <= 0 || Hv % Hk != 0) {
     return true;
   }
   // G18G (Apple M6): the fused forward miscomputes there
@@ -28349,6 +29590,11 @@ void GatedDeltaUpdate::eval_gpu(
   int Dk = q.shape(3);
   int Hv = v.shape(2);
   int Dv = v.shape(3);
+  // (k, v, beta) steps per query token. Several steps (Gated DeltaProduct) or
+  // a state other than 128 x 128 is served only by the scan at the end of this
+  // function; use_fallback admitted the shape.
+  const int steps = T > 0 ? k.shape(1) / T : 1;
+  const bool product = steps > 1 || Dk != 128 || Dv != 128;
 
   // Batched decode (T == 1, no padding mask) runs the fused decode kernel
   // over B * Hv heads; every per-sequence input is [B, 1, Hv, .]. Masked
@@ -28357,9 +29603,8 @@ void GatedDeltaUpdate::eval_gpu(
   static const bool gdn_decode_batch =
       decode_path_override("MLX_OMARCHY_GDN_DECODE_BATCH") != 0;
   bool fused_ready =
-      (B == 1 || (gdn_decode_batch && T == 1 && !has_mask)) && Hk > 0 &&
-      Hv % Hk == 0 &&
-      Dk == 128 && Dv == 128 &&
+      (B == 1 || (gdn_decode_batch && T == 1 && !product && !has_mask)) &&
+      Hk > 0 && Hv % Hk == 0 &&
       q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
       v.dtype() == bfloat16 &&
       ((h0.dtype() == float32 && outputs.at(1).dtype() == float32) ||
@@ -28376,10 +29621,15 @@ void GatedDeltaUpdate::eval_gpu(
         (A_log.dtype() == bfloat16 || A_log.dtype() == float32) &&
         dt_bias.dtype() == bfloat16;
   } else {
-    fused_ready = fused_ready && beta.dtype() == bfloat16;
+    // Upstream MLX v0.33.0 keeps beta in float32 alongside g (mlx/fast.cpp);
+    // prefill shaders load float32 beta via flag bit 16u while preserving
+    // bfloat16 compatibility for callers and exported graphs.
+    fused_ready = fused_ready &&
+        (beta.dtype() == bfloat16 || beta.dtype() == float32);
   }
-  bool decode_shape = fused_ready && T == 1 &&
-      (raw_gates_mode || g.dtype() == bfloat16);
+  bool decode_shape = fused_ready && T == 1 && !product &&
+      (raw_gates_mode ||
+       (g.dtype() == bfloat16 && beta.dtype() == bfloat16));
   // compute_g produces float32 gates (exp of f32), so the fused path
   // takes g in f32 or bf16; the shader selects by flag bit2. Raw-gates
   // mode carries no precomputed g.
@@ -28391,9 +29641,9 @@ void GatedDeltaUpdate::eval_gpu(
   // token axis (one workgroup per head, sequential scan; state rides hf).
   // g is [B,T,H] (scalar decay) or [B,T,H,Dk] (per-channel decay; the
   // kernel takes a push-constant flag).
-  bool prefill_shape = !raw_gates_mode && fused_ready && T > 1 &&
+  bool prefill_shape = !raw_gates_mode && fused_ready && (T > 1 || product) &&
       (g.ndim() == 3 || g.ndim() == 4) &&
-      outputs.at(0).shape() == v.shape();
+      (product || outputs.at(0).shape() == v.shape());
   if (decode_shape || prefill_shape) {
     // Strided inputs (in-model callers pass v sliced from a fused qkv
     // projection) are materialized below into dense temporaries recorded
@@ -28609,6 +29859,7 @@ void GatedDeltaUpdate::eval_gpu(
       ? (recur32_vec4_env[0] != '0')
       : recur32_vec4_default;
   const bool pre_will_recur32 = fused_ready && !decode_shape && prefill_shape &&
+      !product &&
       !has_mask && g.ndim() == 3 && B == 1 && Dk == 128 && Dv == 128 &&
       h0.dtype() == float32 && hf.dtype() == float32 &&
       pre_recur32_mode != 0 && static_cast<uint32_t>(T) >= pre_recur32_min_t &&
@@ -28617,9 +29868,16 @@ void GatedDeltaUpdate::eval_gpu(
       (gdn_coal_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
           0u &&
       gdn_coal_caps.storage_buffer_16bit_access;
-  const bool pre_will_recur8 = pre_will_recur32 &&
-      (omarchy::env_str("MLX_OMARCHY_GDN_RECUR8") == nullptr ||
-       omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8")) &&
+  // Recur8 trades reduction order for throughput and is not greedy-bit-identical
+  // to recur32 on measured Qwen3.8-4B/9B 128-token runs; RADV GFX1201 keeps
+  // recur32 (or vec4) as the default prefill route after beta=f32 admission.
+  const char* recur8_pre_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR8");
+  const bool recur8_pre_default =
+      gdn_coal_caps.device_name.find("RADV GFX1201") == std::string::npos;
+  const bool recur8_pre_on = recur8_pre_env == nullptr
+      ? recur8_pre_default
+      : omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8");
+  const bool pre_will_recur8 = pre_will_recur32 && recur8_pre_on &&
       static_cast<uint32_t>(T) >= 128u && (Dv % 16u) == 0u &&
       (gdn_coal_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) !=
           0u &&
@@ -28634,12 +29892,12 @@ void GatedDeltaUpdate::eval_gpu(
       !use_gdn_dec_coal && !use_recur32_vec4) {
     const int rep = Hv / Hk;
     auto expand = [&](const array& x) {
-      array wide(Shape{B, T, Hv, Dk}, x.dtype(), nullptr, {});
+      array wide(Shape{B, x.shape(1), Hv, Dk}, x.dtype(), nullptr, {});
       wide.set_data(allocate_omarchy(wide.nbytes()));
       copy_gpu_inplace(
           x,
           wide,
-          Shape{B * T, Hk, rep, Dk},
+          Shape{B * x.shape(1), Hk, rep, Dk},
           Strides{static_cast<int64_t>(Hk) * Dk, Dk, 0, 1},
           Strides{static_cast<int64_t>(Hv) * Dk, static_cast<int64_t>(rep) * Dk, Dk, 1},
           /*i_offset=*/0,
@@ -28888,7 +30146,7 @@ void GatedDeltaUpdate::eval_gpu(
              ? 2
              : (omarchy::env_flag("MLX_OMARCHY_GDN_RECUR32") ? 1 : 0));
   const uint32_t gdn_recur32_min_t = gdn_recur32_mode == 2 ? 2u : 64u;
-  const bool gdn_recur32 = gdn_recur32_mode != 0 &&
+  const bool gdn_recur32 = gdn_recur32_mode != 0 && !product &&
       g.ndim() == 3 && static_cast<uint32_t>(T) >= gdn_recur32_min_t &&
       (gdn_caps.subgroup_size == 32u ||
        gdn_caps.subgroup_size_32_admitted_max_wg >= 128u);
@@ -28911,9 +30169,10 @@ void GatedDeltaUpdate::eval_gpu(
     params.shape[2] = checked_item_offset(hf, hf.size(), tag, out);
     params.dims = static_cast<uint32_t>(T);
     // Scalar g only: [B=1, T, Hv] (ndim gate; B==1 comes from fused_ready).
-    // Bit2 selects the f32 gate load. A mask (offset in shape[3]) selects the
-    // MASKED build of the kernel below.
-    params.flags = (g.dtype() == float32 ? 4u : 0u);
+    // Bit2 selects the f32 gate load, bit4 selects the f32 beta load. A mask
+    // (offset in shape[3]) selects the MASKED build of the kernel below.
+    params.flags = (g.dtype() == float32 ? 4u : 0u) |
+        (beta.dtype() == float32 ? 16u : 0u);
     if (has_mask) {
       params.shape[3] = checked_item_offset(*mask, mask->size(), tag, out);
     }
@@ -28940,19 +30199,24 @@ void GatedDeltaUpdate::eval_gpu(
     // for A/B (read per call like RECUR32: the battery toggles it
     // in-process). Outputs are NOT bit-identical to recur32 (3-step
     // vs 5-step reduction trees) - same fp64 tolerance gate.
-    const bool gdn_recur8 = !has_mask &&
-        (omarchy::env_str("MLX_OMARCHY_GDN_RECUR8") == nullptr ||
-         omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8")) &&
+    const char* recur8_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR8");
+    const bool recur8_default =
+        gdn_caps.device_name.find("RADV GFX1201") == std::string::npos;
+    const bool recur8_on = recur8_env == nullptr ? recur8_default
+                                                  : omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8");
+    const bool gdn_recur8 = !has_mask && recur8_on &&
         static_cast<uint32_t>(T) >= 128u && (Dv % 16u) == 0u &&
         (gdn_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u &&
         (params.shape[1] % 4u) == 0u && (params.shape[2] % 4u) == 0u;
     // 2-row-per-group vectorized 8-lane recurrence (uvec4 K/Q, uint V/Y,
     // 64 threads = 16 rows/WG, bit-identical to GatedDeltaPrefillRecur8BF16).
-    // Default ON on G16S; MLX_OMARCHY_GDN_RECUR8_R2=1/0 overrides anywhere.
+    // MLX_OMARCHY_GDN_RECUR8_R2=1/0 overrides the part default.
+    const bool staged_requested =
+        omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8_STAGED");
     const char* recur8_r2_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR8_R2");
     const bool gdn_recur8_r2_req = recur8_r2_env != nullptr
         ? omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8_R2")
-        : (gdn_caps.device_name.find("G16S") != std::string::npos);
+        : omarchy::gdn_recur8_r2_default(gdn_caps.device_name, staged_requested);
     const bool gdn_recur8_r2 = gdn_recur8 && gdn_recur8_r2_req && Dk == 128 &&
         (params.lhs_offset % 8u) == 0u && (params.rhs_offset % 8u) == 0u &&
         (params.aux_size % 2u) == 0u && (params.output_offset % 2u) == 0u;
@@ -28961,12 +30225,9 @@ void GatedDeltaUpdate::eval_gpu(
     // K/Q/V/g/beta enter shared memory once per block via coalesced u32
     // pairs instead of sixteen scalar loads per token per row. Needs
     // even K/Q/V element offsets and Dv == 128; bit-identical output.
-    // Default ON where recur8 runs; MLX_OMARCHY_GDN_RECUR8_STAGED=0
-    // A/Bs back to recur8 (read per call like RECUR8).
+    // Opt-in only: staged is 0-ULP to recur8 but not to recur32.
     const bool gdn_recur8_staged = gdn_recur8 && !gdn_recur8_r2 &&
-        Dv == 128u &&
-        (omarchy::env_str("MLX_OMARCHY_GDN_RECUR8_STAGED") == nullptr ||
-         omarchy::env_flag("MLX_OMARCHY_GDN_RECUR8_STAGED")) &&
+        Dv == 128u && staged_requested &&
         (params.lhs_offset % 2u) == 0u && (params.rhs_offset % 2u) == 0u &&
         (params.aux_size % 2u) == 0u;
     // One 128-thread workgroup per four (hv, dv) rows (recur32), or
@@ -29027,7 +30288,7 @@ void GatedDeltaUpdate::eval_gpu(
     const bool gdn_nax_sg32 = (gdn_caps.subgroup_size == 32u ||
                                gdn_caps.subgroup_size_32_admitted_max_wg >= 32u) &&
         (gdn_caps.subgroup_operations & kGdnNaxSgFeatures) == kGdnNaxSgFeatures;
-    if (fused_ready && T >= kGdnCoopmatMinTokens && !has_mask &&
+    if (fused_ready && T >= kGdnCoopmatMinTokens && !product && !has_mask &&
         g.ndim() == 3 && !coopmat_gdn_disabled &&
         h0.dtype() == float32 && hf.dtype() == float32 &&
         Dk == 128 && Dv == 128 && Hv > 0 &&
@@ -29076,7 +30337,8 @@ void GatedDeltaUpdate::eval_gpu(
       params.shape[1] = checked_item_offset(h0, h0.size(), tag, out);
       params.shape[2] = checked_item_offset(hf, hf.size(), tag, out);
       params.dims = static_cast<uint32_t>(T);
-      params.flags = (g.dtype() == float32 ? 4u : 0u);
+      params.flags = (g.dtype() == float32 ? 4u : 0u) |
+          (beta.dtype() == float32 ? 16u : 0u);
       std::array<omarchy::ComputeBinding, 11> bindings{
           binding(q),      // 0 QBuf
           binding(k),      // 1 KBuf
@@ -29101,7 +30363,7 @@ void GatedDeltaUpdate::eval_gpu(
   }
 #endif
   const bool gdn_coopmat = fused_ready && T >= kGdnCoopmatMinTokens &&
-      !has_mask && g.ndim() == 3 && !coopmat_gdn_disabled &&
+      !product && !has_mask && g.ndim() == 3 && !coopmat_gdn_disabled &&
       gdn_caps.cooperative_matrix_f32_8 && gdn_caps.subgroup_size == 32u;
   const bool gdn_batch = gdn_coopmat && gdn_batch_env &&
       kGdnCoopmatBatchSharedBytes <= gdn_caps.max_compute_shared_memory_size;
@@ -29128,7 +30390,8 @@ void GatedDeltaUpdate::eval_gpu(
     params.dims = static_cast<uint32_t>(T);
     // Scalar g only: [B=1, T, Hv] (ndim gate; B==1 comes from fused_ready).
     // Bit2 selects the f32 gate load.
-    params.flags = (g.dtype() == float32 ? 4u : 0u);
+    params.flags = (g.dtype() == float32 ? 4u : 0u) |
+        (beta.dtype() == float32 ? 16u : 0u);
     std::array<omarchy::ComputeBinding, 11> bindings{
         binding(q),      // 0 QBuf
         binding(k),      // 1 KBuf
@@ -29251,6 +30514,8 @@ void GatedDeltaUpdate::eval_gpu(
   // about 1.3x pass 0 alone and beats pass 0 plus the chunk-parallel pass 1
   // (3.2 ms against 5.2 ms at T = 1024 on the Arc Pro B60).
   // MLX_OMARCHY_GDN_PREFILL_CHUNKED=1 restores the 64-token chunks.
+  // The scan walks recurrence steps, so T counts them from here on.
+  T *= steps;
   static const bool gdn_chunked =
       omarchy::env_flag("MLX_OMARCHY_GDN_PREFILL_CHUNKED");
   const uint32_t kGdnChunk =
@@ -29292,9 +30557,12 @@ void GatedDeltaUpdate::eval_gpu(
   params.shape[1] = checked_item_offset(h0, h0.size(), tag, out);
   params.shape[2] = checked_item_offset(hf, hf.size(), tag, out);
   params.dims = static_cast<uint32_t>(T);
+  params.reduce_size = static_cast<uint32_t>(steps);
   params.lhs_gap = kGdnChunk;
   params.rhs_gap = chunks;
-  uint32_t g_flags = (g.ndim() == 4 ? 1u : 0u) | (g.dtype() == float32 ? 4u : 0u);
+  uint32_t g_flags = (g.ndim() == 4 ? 1u : 0u) |
+      (g.dtype() == float32 ? 4u : 0u) |
+      (beta.dtype() == float32 ? 16u : 0u);
   if (has_mask) {
     params.shape[3] =
         checked_item_offset(*mask, mask->size(), tag, out);
@@ -29316,10 +30584,15 @@ void GatedDeltaUpdate::eval_gpu(
       snapshot_binding};
   // The hoisted-products build is bit-identical to the previous form (see the
   // shader header); MLX_OMARCHY_GDN_PREFILL_LEGACY=1 runs the previous build.
-  static const omarchy::ComputeKernel scan_kernel =
+  static const omarchy::ComputeKernel one_step_kernel =
       omarchy::env_flag("MLX_OMARCHY_GDN_PREFILL_LEGACY")
       ? omarchy::ComputeKernel::GatedDeltaPrefillLegacyBF16
       : omarchy::ComputeKernel::GatedDeltaPrefillBF16;
+  const omarchy::ComputeKernel scan_kernel = !product ? one_step_kernel
+      : Dk == 64 ? omarchy::ComputeKernel::GatedDeltaProductK64BF16
+                 : omarchy::ComputeKernel::GatedDeltaProductBF16;
+  const uint32_t scan_groups_x = static_cast<uint32_t>(Hv) *
+      (product ? static_cast<uint32_t>(Dv) / 32u : kGdnWorkgroupsPerHead);
   // Pass 0: prefix scan, snapshots at chunk boundaries. A single chunk
   // has no boundary to snapshot, so pass 1 restores from h0 directly and
   // pass 0 is skipped (it wrote nothing).
@@ -29329,7 +30602,7 @@ void GatedDeltaUpdate::eval_gpu(
         scan_kernel,
         bindings,
         params,
-        static_cast<uint32_t>(Hv) * kGdnWorkgroupsPerHead,
+        scan_groups_x,
         1,
         1);
   }
@@ -29339,7 +30612,7 @@ void GatedDeltaUpdate::eval_gpu(
       scan_kernel,
       bindings,
       params,
-      static_cast<uint32_t>(Hv) * kGdnWorkgroupsPerHead,
+      scan_groups_x,
       chunks,
       1);
 }
@@ -29506,8 +30779,9 @@ void Int8Matmul::eval_gpu(
   params.shape[3] = 0u;
   const auto& caps = encoder.device().capabilities();
   // 8x16x32 SINT8 cooperative-matrix route (shaders/int8_matmul_coop_i8.comp,
-  // Intel Battlemage DPAS): opt-in via MLX_OMARCHY_INT8_COOP_I8=1 while the
-  // hardware parity and perf rows run. Gates mirror the s8coop16 route:
+  // Intel Battlemage DPAS): default-on on the measured part (BMG), env
+  // MLX_OMARCHY_INT8_COOP_I8 overrides - "0" kills it, =1/=2 pick an arm on
+  // any part. Gates mirror the s8coop16 route:
   // the exact M8 N16 K32 s8->s32 subgroup shape, subgroup size 32 (the
   // 64-lane workgroup carries a requiredSubgroupSize pin), group and K
   // multiples of the 32-byte MMA step with whole 64-byte groups, the
@@ -29641,7 +30915,20 @@ void Int8Matmul::eval_gpu(
         1u);
     return;
   }
-  const bool coop_i8_ready = int8_coop_i8_env != 0u && int8_coop_i8_env <= 2u &&
+  // Default on the measured part (Intel Arc Pro B60 / BMG G21, matching
+  // upstream llama.cpp #35560's Xe2 int8 coopmat route): bit-exact to the
+  // scalar routes and 2.4x-61x the previous default at m >= 16
+  // (receipts/2026-12-22-b60-int8-coop-i8-default). "0" kills the route,
+  // =1/=2 pick an arm on any part advertising the shape. The automatic
+  // arm also stands down under the INT8_IMAD / INT8_F32FMA route pins.
+  const char* coop_i8_env_raw = omarchy::env_str("MLX_OMARCHY_INT8_COOP_I8");
+  const bool coop_i8_forced_off =
+      coop_i8_env_raw != nullptr && coop_i8_env_raw[0] == '0';
+  const bool coop_i8_arm = int8_coop_i8_env == 1u || int8_coop_i8_env == 2u ||
+      (!coop_i8_forced_off && !int8_imad_forced() &&
+       !int8_f32fma_forced() &&
+       caps.device_name.find("BMG") != std::string::npos);
+  const bool coop_i8_ready = coop_i8_arm &&
       !fused &&
       wsd.ndim() == 1 &&
       caps.cooperative_matrix_s8_m8n16k32 && caps.subgroup_size == 32u &&
@@ -29711,6 +30998,12 @@ void Int8Matmul::eval_gpu(
   const bool coop_s8_16_base = !int8_imad_forced() &&
       !int8_f32fma_forced() && !int8_nax_disabled() &&
       encoder.device().capabilities().cooperative_matrix_s8_16 &&
+      // int8_matmul_s8coop16.comp stages through four 32-lane
+      // subgroups; the kernel_subgroup32_workgroup pin supplies them,
+      // so the route needs the pin admitted for its 128-lane workgroup
+      // (or a native 32-lane subgroup) and falls back otherwise.
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       (params.matrix_k % 64u) == 0u && (params.reduce_size % 64u) == 0u &&
       params.reduce_size >= 64u && params.reduce_size <= 131072u &&
       params.matrix_m >= 16u && params.matrix_n >= 32u;
@@ -29852,6 +31145,9 @@ void Int8Matmul::eval_gpu(
       !int8_f32fma_forced() && !int8_coopf32_disabled() &&
       !int8_coopf32_direct_disabled() &&
       encoder.device().capabilities().cooperative_matrix_f32_8 &&
+      (encoder.device().capabilities().subgroup_size == 32u ||
+       encoder.device().capabilities().subgroup_size_32_admitted_max_wg >=
+           128u) &&
       (params.matrix_k % 32u) == 0u && (params.reduce_size % 32u) == 0u &&
       params.reduce_size >= 32u && params.reduce_size <= 131072u &&
       params.matrix_m >= 16u && params.matrix_n >= 32u &&
@@ -29868,13 +31164,20 @@ void Int8Matmul::eval_gpu(
         1u);
     return;
   }
+  const auto& int8_f32coop_caps = encoder.device().capabilities();
   const bool coop_f32_base = !int8_imad_forced() && !int8_f32fma_forced() &&
       !int8_coopf32_disabled() &&
-      encoder.device().capabilities().cooperative_matrix_f32_8 &&
+      int8_f32coop_caps.cooperative_matrix_f32_8 &&
+      // int8_matmul_f32coop.comp stages through four 32-lane subgroups;
+      // the kernel_subgroup32_workgroup pin supplies them, so the route
+      // needs the pin admitted for its 128-lane workgroup (or a native
+      // 32-lane subgroup) and falls back otherwise.
+      (int8_f32coop_caps.subgroup_size == 32u ||
+       int8_f32coop_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       (params.matrix_k % 8u) == 0u && (params.reduce_size % 8u) == 0u &&
       params.reduce_size >= 32u && params.reduce_size <= 131072u &&
       params.matrix_m >= 32u && params.matrix_n >= 32u &&
-      encoder.device().capabilities().max_compute_shared_memory_size >= 32768u;
+      int8_f32coop_caps.max_compute_shared_memory_size >= 32768u;
   const bool coop_f32_ready = coop_f32_base && !fused;
   const bool coop_f32_swiglu = coop_f32_base && fused;
   if (coop_f32_ready || coop_f32_swiglu) {
@@ -30412,11 +31715,15 @@ void GatherInt8Matmul::eval_gpu(
   const uint32_t m_tiles = (rows + 31u) / 32u;
   const bool use_nax_s8 = !int8_nax_disabled() &&
       encoder.device().capabilities().cooperative_matrix_s8_16 &&
+      (gcaps0.subgroup_size == 32u ||
+       gcaps0.subgroup_size_32_admitted_max_wg >= 128u) &&
       (k_dim % 64u) == 0u && (grp % 64u) == 0u &&
       grp >= 64u && grp <= 131072u &&
       encoder.device().capabilities().max_compute_shared_memory_size >= 18560u;
   const bool use_coop = !gather_int8_coopf32_disabled() &&
       encoder.device().capabilities().cooperative_matrix_f32_8 &&
+      (gcaps0.subgroup_size == 32u ||
+       gcaps0.subgroup_size_32_admitted_max_wg >= 128u) &&
       (k_dim % 32u) == 0u && (grp % 32u) == 0u &&
       grp >= 32u && grp <= 131072u &&
       encoder.device().capabilities().max_compute_shared_memory_size >= 31360u;
@@ -31031,29 +32338,34 @@ void Exl3GemvMr::eval_gpu(
   // kernel only launches out_f/128 workgroups (32 at 4096), which starves
   // 64+ CU devices; in_split lifts occupancy. Summation grouping differs
   // from the single-pass accumulation chain, so this stays opt-in.
-  int in_split = 1;
-  if (const char* ks = omarchy::env_str("MLX_OMARCHY_EXL3_MR_KSPLIT")) {
-    in_split = std::atoi(ks);
-  }
-  if (in_split < 1) {
-    in_split = 1;
-  }
-  if (in_split > static_cast<int>(in_blocks)) {
-    in_split = static_cast<int>(in_blocks);
-  }
+  const int in_split = static_cast<int>(omarchy::exl3_ksplit_from_env(
+      omarchy::env_str("MLX_OMARCHY_EXL3_MR_KSPLIT"), in_blocks));
   const auto& rhw = encoder.device().hardware_capabilities();
   const auto& rcaps = encoder.device().capabilities();
-  const bool sg32 = rcaps.subgroup_size == 32u ||
-      rcaps.subgroup_size_32_admitted_max_wg >= 256u;
-  const bool sg32_backed = rhw.subgroup_size == 32u ||
-      rhw.subgroup_size_32_admitted_max_wg >= 256u;
+  // All four kernels also shuffle values between the lanes of a subgroup.
+  const bool sg32 = (rcaps.subgroup_size == 32u ||
+                     rcaps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (rcaps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+  const bool sg32_backed = (rhw.subgroup_size == 32u ||
+                            rhw.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (rhw.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
+  // MLX_OMARCHY_EXL3_KSLAB_MB (default off, exl3_kslab.h): a chain of
+  // dispatches over contiguous input ranges, bit-identical to the single
+  // pass. An explicit K-split request keeps its own two-pass path.
+  omarchy::Exl3KslabPlan kslab{1, in_blocks};
+  if (in_split == 1) {
+    kslab = omarchy::exl3_kslab_plan_from_env(
+        omarchy::env_str("MLX_OMARCHY_EXL3_KSLAB_MB"),
+        td.nbytes(),
+        in_blocks);
+  }
   if (in_split == 1) {
     omarchy::capsim::require_backed(
         encoder.device(),
         rcaps,
         sg32,
-        "Exl3GemvMrF32",
-        "subgroup_size==32||pin32_wg>=256",
+        kslab.slabs > 1 ? "Exl3GemvMrKslabF32" : "Exl3GemvMrF32",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]",
         sg32_backed);
   } else {
     // Name the kernels that will actually dispatch so a simulated
@@ -31063,19 +32375,46 @@ void Exl3GemvMr::eval_gpu(
         rcaps,
         sg32,
         "Exl3GemvMrKsplitF32",
-        "subgroup_size==32||pin32_wg>=256",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]",
         sg32_backed);
     omarchy::capsim::require_backed(
         encoder.device(),
         rcaps,
         sg32,
         "Exl3GemvMrKsplitReduceF32",
-        "subgroup_size==32||pin32_wg>=256",
+        "subgroup_size==32||pin32_wg>=256+subgroup_ops_mask[SHUFFLE]",
         sg32_backed);
   }
   if (!sg32) {
     omarchy::unsupported(
-        tag + " subgroupSize 32 (native or pin32 workgroup >= 256)", out);
+        tag +
+            " subgroupSize 32 (native or pin32 workgroup >= 256) with "
+            "subgroup shuffle",
+        out);
+  }
+  if (in_split == 1 && kslab.slabs > 1) {
+    // Two f32 accumulators per invocation and row, 256 invocations per
+    // 128-output block: 16 bytes per output element and row.
+    array acc(
+        {static_cast<int>(n_blocks), 256, rows, 2}, float32, nullptr, {});
+    acc.set_data(allocate_omarchy(acc.nbytes()));
+    encoder.add_temporary(acc);
+    std::array<omarchy::ComputeBinding, 6> sbindings{
+        binding(xd), binding(td), binding(shd),
+        binding(svd), binding(out), binding(acc)};
+    for (uint32_t slab = 0; slab < kslab.slabs; ++slab) {
+      params.shape[2] = slab * kslab.blocks_per_slab;
+      params.shape[3] =
+          std::min(in_blocks, params.shape[2] + kslab.blocks_per_slab);
+      params.flags = (slab > 0 ? 1u : 0u) |
+          (slab + 1 < kslab.slabs ? 2u : 0u);
+      encoder.dispatch_compute(
+          omarchy::ComputeKernel::Exl3GemvMrKslabF32,
+          sbindings,
+          params,
+          n_blocks);
+    }
+    return;
   }
   if (in_split == 1) {
     std::array<omarchy::ComputeBinding, 5> bindings{
@@ -31383,11 +32722,18 @@ static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
   const char* lm_r2s32_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32");
   const bool lm_r2s32_want =
       omarchy::qmm_lm_r2s32_want(caps.device_name, lm_r2s32_env);
-  // R2S32W2's 1024-lane workgroup is over the 512-lane bound the 32-pin
-  // admission was derived at: native-32 only, checked on hardware truth so a
-  // simulated subgroup_size cannot arm it.
+  // Mirror QuantizedMatmul's subgroup-32 pin admission (primitives.cpp:17198):
+  // native-32 parts and wave64 drivers with requiredSubgroupSize=32 pin up to
+  // 512 / 1024 lanes (e.g. RADV GFX1201) take the same wide lm_head tiles.
+  const auto& lm_hw = encoder.device().hardware_capabilities();
+  const bool sg32 =
+      lm_hw.subgroup_size == 32u ||
+      lm_hw.subgroup_size_32_admitted_max_wg >= 512u;
+  const bool sg32_1024 =
+      lm_hw.subgroup_size == 32u ||
+      lm_hw.subgroup_size_32_admitted_max_wg >= 1024u;
   const bool lm_r2s32_admitted = n >= 65536u && (rhs_offset % 2u == 0u) &&
-      encoder.device().hardware_capabilities().subgroup_size == 32u &&
+      sg32_1024 &&
       omarchy::qmm_lm_wg_fits(
           1024u, caps.max_compute_work_group_invocations,
           caps.max_compute_work_group_size[0]);
@@ -31395,7 +32741,7 @@ static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
       caps.device_name, lm_r2s16_env, lm_r2s32_env, lm_r2s32_admitted);
   if (lm_r2s16_want && n >= 65536u && (rhs_offset % 2u == 0u) &&
       (k % 512u == 0u) && (n % 8u == 0u) && x_size == static_cast<size_t>(k) &&
-      encoder.device().hardware_capabilities().subgroup_size == 32u &&
+      sg32 &&
       omarchy::qmm_lm_wg_fits(
           512u, caps.max_compute_work_group_invocations,
           caps.max_compute_work_group_size[0])) {
@@ -31861,6 +33207,73 @@ omarchy::ComputeParams norm_params(
 }
 
 } // namespace
+
+// 2-bit Lloyd-Max LM-head screen GEMV, shaders/lmhead_q2_screen.comp.
+// Ported concept: ROCm/plasm k_head_screen_2bit - one lane per vocab row
+// streams its 2-bit codes once (lane-per-row, like int8_matmul_gemv_i8's
+// measured-fastest access shape). Opt-in only: nothing routes here by
+// default; callers compose screen -> top-K -> exact rescore themselves.
+// Outputs are approximate screening scores, not logits - see
+// receipts/2026-12-16-lmhead-q2-screen.md for containment data.
+bool LmHeadQ2Screen::use_fallback(Stream s) {
+  return s.device == Device::cpu;
+}
+
+void LmHeadQ2Screen::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  const array& x = inputs.at(0);
+  const array& w = inputs.at(1);
+  const array& scales = inputs.at(2);
+  array& out = outputs.at(0);
+  std::optional<array> x_temp, w_temp, sc_temp;
+  // Shader reads x as vec4 and codes as uvec4; element offsets must be
+  // multiples of 4 or scores silently skew.
+  auto vec4_row_dense = [](const array& value) {
+    if (!value.flags().row_contiguous) {
+      return false;
+    }
+    return (value.offset() / value.itemsize()) % 4u == 0u;
+  };
+  const array& xd = ensure_dense(x, vec4_row_dense(x), x_temp, encoder, s);
+  const array& wd = ensure_dense(w, vec4_row_dense(w), w_temp, encoder, s);
+  const array& scd =
+      ensure_dense(scales, vec4_row_dense(scales), sc_temp, encoder, s);
+  const uint32_t V = static_cast<uint32_t>(wd.shape(0));
+  const uint32_t K = static_cast<uint32_t>(xd.shape(-1));
+  const uint32_t B = static_cast<uint32_t>(xd.size() / K);
+  out.set_data(allocate_omarchy(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+  omarchy::ComputeParams params;
+  params.count = B;
+  params.reduce_size = checked_u32(K, tag, out);
+  params.matrix_n = checked_u32(V, tag, out);
+  params.matrix_k = checked_u32(K, tag, out);
+  params.lhs_offset = checked_item_offset(xd, xd.size(), tag, out);
+  params.rhs_offset = checked_item_offset(wd, wd.size(), tag, out);
+  params.aux_offset = checked_item_offset(scd, scd.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+  // Strides ride in the shader's view units: x vec4s, codes uvec4s,
+  // scales f32s.
+  params.in_strides[0] = checked_u32(K / 4u, tag, out);
+  params.in_strides[1] = checked_u32(K / 64u, tag, out);
+  params.in_strides[2] = checked_u32(K / 128u, tag, out);
+  std::array<omarchy::ComputeBinding, 4> bindings{
+      binding(xd), binding(wd), binding(scd), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::LmHeadQ2ScreenF32,
+      bindings,
+      params,
+      checked_u32((V + 127u) / 128u, tag, out),
+      B,
+      1u);
+}
+
 bool CrossEntropy::use_fallback(Stream s) {
   // Issue 1023: the fused Vulkan kernel is unreachable on a CPU stream,
   // so the old unconditional false left mlx core's bare NYI as the only
@@ -32778,6 +34191,25 @@ void GdnConvDeltaUpdate::eval_gpu(
                  : omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16Pf)
       : (pf_wide ? omarchy::ComputeKernel::GatedDeltaDecodeConvBF16PfWide
                  : omarchy::ComputeKernel::GatedDeltaDecodeConvBF16Pf);
+  // Same kernel, same bits, conv taps loaded in one burst (mode 1), and the
+  // state walks thirty-two words at a time (mode 2). The builds have the four
+  // taps written out, so any other kernel width keeps the loop.
+  if (kernel == omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqa &&
+      params.operation == 4u && params.lhs_size == 3u) {
+    switch (omarchy::gdn_conv_burst_mode(
+        device_name,
+        encoder.device().capabilities().shader_core_count,
+        static_cast<uint32_t>(Hv))) {
+      case 1:
+        kernel = omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurst;
+        break;
+      case 2:
+        kernel = omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurstWide;
+        break;
+      default:
+        break;
+    }
+  }
   if (gdn_coal_sg32_ok &&
       (params.shape[1] % 4u) == 0u && (params.shape[2] % 4u) == 0u) {
     const char* sg32_fast_env = omarchy::env_str("MLX_OMARCHY_GDN_SG32_FAST");
@@ -32885,17 +34317,19 @@ void HcResidualMix::eval_gpu(
   array& inject = outputs.at(1);
   mixed.set_data(allocate_omarchy(mixed.nbytes()));
   inject.set_data(allocate_omarchy(inject.nbytes()));
+  const uint32_t matrix_m = static_cast<uint32_t>(lowrank + hc);
+  const uint32_t n_wg = (matrix_m + 1u) / 2u;
   omarchy::ComputeParams p{};
   p.shape[0] = d;
   p.shape[1] = static_cast<uint32_t>(hc);
   p.shape[2] = static_cast<uint32_t>(lowrank);
-  p.shape[3] = 32u;                 // K1 workgroup count (8192/32 = 256)
-  p.matrix_m = static_cast<uint32_t>(lowrank + hc);
+  p.shape[3] = n_wg;                // 2 output rows per WG (130 WGs on Qwen4)
+  p.matrix_m = matrix_m;
   p.matrix_n = hd;
   p.matrix_k = hd / 64u;
   p.lhs_offset = checked_item_offset(inputs.at(0), hd, tag, mixed);
   p.rhs_offset = checked_item_offset(inputs.at(1), hd, tag, mixed);
-  p.flags = 32u * 8u;               // total subgroup count for row spread
+  p.flags = n_wg;
   p.alpha = eps_;
   std::array<omarchy::ComputeBinding, 8> down_bindings{
       binding(inputs.at(0)),
@@ -32917,14 +34351,15 @@ void HcResidualMix::eval_gpu(
               : omarchy::ComputeKernel::HcMixDownGateBF16,
       down_bindings,
       p,
-      32u,
+      n_wg,
       rows,
       1);
   omarchy::ComputeParams p2{};
-  const uint32_t isw = 256u / static_cast<uint32_t>(hc);
+  // 8 subgroups/WG, 1 output channel per subgroup (256 WGs at d=2048).
+  const uint32_t k2_wgs = d / 8u;
   p2.shape[0] = d;
   p2.shape[1] = static_cast<uint32_t>(hc);
-  p2.shape[2] = isw;                // i-stripe width per workgroup
+  p2.shape[2] = 8u;                 // i-stripe width per workgroup
   p2.matrix_m = hd;
   p2.matrix_n = static_cast<uint32_t>(lowrank);
   p2.matrix_k = static_cast<uint32_t>(lowrank / 64);
@@ -32940,7 +34375,7 @@ void HcResidualMix::eval_gpu(
             : omarchy::ComputeKernel::HcMixUpCombineBF16,
       up_bindings,
       p2,
-      d / isw,
+      k2_wgs,
       rows,
       1);
 }
@@ -32982,7 +34417,9 @@ void HcInject::eval_gpu(
       omarchy::ComputeKernel::HcInjectBF16,
       bindings,
       p,
-      omarchy::compute_dispatch_group_count(hd),
+      std::min(
+          omarchy::compute_dispatch_group_count(n),
+          omarchy::kMaxComputeGroupCountX),
       1,
       1);
 }
@@ -33019,7 +34456,9 @@ void MoeSharedResidual::eval_gpu(
       omarchy::ComputeKernel::MoeSharedResidualBF16,
       bindings,
       p,
-      omarchy::compute_dispatch_group_count(n),
+      std::min(
+          omarchy::compute_dispatch_group_count(n),
+          omarchy::kMaxComputeGroupCountX),
       1,
       1);
 }
@@ -34519,6 +35958,24 @@ void IndexerScore::eval_gpu(
     ip.output_offset = checked_item_offset(out, out.size(), tag, out);
     std::array<omarchy::ComputeBinding, 3> bindings{
         binding(q), binding(bk), binding(out)};
+    // The bf16 row kernel reads two keys per word, so rows start on a word.
+    const bool whole_words = bk.dtype() != bfloat16 ||
+        ((ip.rhs_offset | ip.in_strides[0] | ip.in_strides[1]) & 1u) == 0u;
+    constexpr int kMaxGroups = 65535; // the least any Vulkan device allows
+    if (decode_path_override("MLX_OMARCHY_INDEXER_SCORE_ROW") == 1 &&
+        H % 4 == 0 && D % 8 == 0 && whole_words && S <= kMaxGroups &&
+        B <= kMaxGroups &&
+        omarchy::compute_dispatch_group_count(ip.matrix_n) <= kMaxGroups) {
+      encoder.dispatch_compute(
+          bk.dtype() == bfloat16 ? omarchy::ComputeKernel::IndexerScoreRowBF16
+                                 : omarchy::ComputeKernel::IndexerScoreRowF32,
+          bindings,
+          ip,
+          omarchy::compute_dispatch_group_count(ip.matrix_n),
+          ip.reduce_size,
+          checked_u32(B, tag, out));
+      return;
+    }
     encoder.dispatch_compute(
         bk.dtype() == bfloat16 ? omarchy::ComputeKernel::IndexerScoreBF16
                                : omarchy::ComputeKernel::IndexerScoreF32,
@@ -34629,11 +36086,27 @@ void ScaledDotProductAttention::eval_gpu(
     out.set_data(allocate_omarchy(out.nbytes()));
     return;
   }
+  // use_fallback sends inference with an active window to the composed graph.
+  // A shapeless trace can still bring longer keys here than it was traced
+  // with, and no route below would apply the window.
+  const bool window_active = omarchy::sdpa_window_active(
+      window_size_, q_len, k_len, do_causal_);
+  if (window_active && !output_logsumexp_) {
+    omarchy::unsupported("sliding window " + tag, out);
+  }
   auto nonneg_strides = [](const array& a) {
     return a.strides()[0] >= 0 && a.strides()[1] >= 0 && a.strides()[2] >= 0;
   };
   const bool qkv_nonneg_strides =
       nonneg_strides(q) && nonneg_strides(k) && nonneg_strides(v);
+
+  // Batched decode rows (batch > 1, q_len 1, bf16): the SDPA_ROWS single-ms
+  // twins run one workgroup per (head, row) with per-operand batch strides,
+  // each row bit-identical to the batch-1 single-ms call it replaces.
+  // Opt-in: MLX_OMARCHY_SDPA_SINGLE_MS_ROWS=1 (unset/0 keeps shipped routes).
+  const bool sdpa_ms_rows =
+      decode_path_override("MLX_OMARCHY_SDPA_SINGLE_MS_ROWS") > 0 &&
+      batch > 1 && q_len == 1;
 
   // Lazy bool -> additive mask converter used only when a call with a boolean
   // mask falls through to routes that consume floating-point additive masks.
@@ -34783,6 +36256,7 @@ void ScaledDotProductAttention::eval_gpu(
     uint32_t gate_offset{0u};
     uint32_t gate_head_stride{0u};
     uint32_t gate_q_stride{0u};
+    uint32_t gate_batch_stride{0u};
     uint32_t out_head_stride{0u};
     uint32_t out_q_stride{0u};
     // The InklingGatedMul tail computes x*sigmoid(g) in f32 with a single
@@ -34792,7 +36266,8 @@ void ScaledDotProductAttention::eval_gpu(
   };
   auto resolve_sdpa_outgate =
       [&](bool allow_multitoken = false) -> std::optional<ResolvedSdpaOutgate> {
-    if (batch != 1 || q_len < 1 || (q_len > 1 && (!allow_multitoken || q_len > 8)) ||
+    if (batch != 1 || q_len < 1 ||
+        (q_len > 1 && (!allow_multitoken || q_len > 8)) ||
         out.dtype() != bfloat16) {
       return std::nullopt;
     }
@@ -34843,14 +36318,17 @@ void ScaledDotProductAttention::eval_gpu(
     }
     uint32_t g_head_stride = 0u;
     uint32_t g_q_stride = 0u;
+    uint32_t g_batch_stride = 0u;
     if (q_len == 1) {
       if (g.ndim() == 4 && g.shape() == Shape{1, 1, heads, head_dim} &&
           g.strides()[3] == 1 && g.strides()[2] >= 0) {
         g_head_stride = checked_u32(g.strides()[2], tag, out);
       } else if (
-          g.size() == static_cast<size_t>(heads * head_dim) &&
+          g.size() == static_cast<size_t>(heads * head_dim) *
+                  static_cast<size_t>(batch) &&
           g.flags().row_contiguous) {
         g_head_stride = checked_u32(head_dim, tag, out);
+        g_batch_stride = checked_u32(heads * head_dim, tag, out);
       } else {
         return std::nullopt;
       }
@@ -34879,6 +36357,7 @@ void ScaledDotProductAttention::eval_gpu(
     }
     const uint32_t g_offset = checked_item_offset(g, g.size(), tag, out);
     const uint64_t g_max_idx = static_cast<uint64_t>(g_offset) +
+        static_cast<uint64_t>(batch - 1) * g_batch_stride +
         static_cast<uint64_t>(heads - 1) * g_head_stride +
         static_cast<uint64_t>(q_len - 1) * g_q_stride +
         static_cast<uint64_t>(head_dim);
@@ -34891,6 +36370,7 @@ void ScaledDotProductAttention::eval_gpu(
     r.gate_offset = g_offset;
     r.gate_head_stride = g_head_stride;
     r.gate_q_stride = g_q_stride;
+    r.gate_batch_stride = g_batch_stride;
     r.out_head_stride = (q_len == 1 || tail_tok_major)
         ? checked_u32(head_dim, tag, out)
         : checked_u32(q_len * head_dim, tag, out);
@@ -35130,14 +36610,29 @@ void ScaledDotProductAttention::eval_gpu(
                 rp,
                 rp.matrix_m * split_k);
           } else {
+            const bool rdna_fast = omarchy::rdna_decode_fast_admitted(
+                encoder.device().capabilities().device_name.c_str(),
+                heads,
+                kv_heads,
+                q_len,
+                static_cast<int>(rp.matrix_k),
+                head_dim);
             const bool sdpa_g13c =
+                rdna_fast &&
                 !is_hd256 &&
                 omarchy::sdpa_g13c_fast_default_part(
-                    encoder.device().capabilities().device_name);
-            const bool sdpa_hd256_fast = is_hd256 &&
+                    encoder.device().capabilities().device_name, rp.matrix_k);
+            const bool sdpa_hd256_fast = rdna_fast && is_hd256 &&
                 (rot_half & 1u) == 0u &&
                 omarchy::sdpa_g14c_hd256_fast_default_part(
                     encoder.device().capabilities().device_name);
+            // Not gated on rdna_fast. sdpa_online_rope_max_keys() admits the
+            // HD=256 outgate fold up to kSdpaNativeRopeHd256MaxKeys wherever
+            // sdpa_native_rope_hd256_part() holds, and to 319 keys where it does
+            // not, because the arms below are the online-softmax kernels, which
+            // are not bit-exact past that bound. An RDNA GQA refusal here would
+            // select one of them inside a fold admitted to 7168 keys (RX 9070,
+            // 32 query heads, one KV head, HD 256, ctx 1024).
             const bool sdpa_native_rope = is_hd256 &&
                 rp.matrix_k <= omarchy::kSdpaNativeRopeHd256MaxKeys &&
                 omarchy::sdpa_native_rope_hd256_part(
@@ -35179,11 +36674,19 @@ void ScaledDotProductAttention::eval_gpu(
               binding(qw),
               binding(kw),
               binding(off)};
+          const bool rdna_fast = omarchy::rdna_decode_fast_admitted(
+              encoder.device().capabilities().device_name.c_str(),
+              heads,
+              kv_heads,
+              q_len,
+              static_cast<int>(rp.matrix_k),
+              head_dim);
           const bool sdpa_g13c =
+              rdna_fast &&
               !is_hd256 &&
               omarchy::sdpa_g13c_fast_default_part(
-                  encoder.device().capabilities().device_name);
-          const bool sdpa_hd256_fast = is_hd256 &&
+                  encoder.device().capabilities().device_name, rp.matrix_k);
+          const bool sdpa_hd256_fast = rdna_fast && is_hd256 &&
               (rot_half & 1u) == 0u &&
               omarchy::sdpa_g14c_hd256_fast_default_part(
                   encoder.device().capabilities().device_name);
@@ -35213,27 +36716,22 @@ void ScaledDotProductAttention::eval_gpu(
                                break;
                            }
                            // BEY-05: at k_len>=1024 the default is BLK=4 on
-                           // every sdpa_g13c part except G13D. The earlier
-                           // G13C BLK=8 carve-out (+0.5% on Honeykrisp) is
-                           // superseded by the 2026-12-13 Borealis
-                           // re-measurement on the same box: interleaved ABBA
-                           // on Qwen3-4B-4bit ctx2048 decode, BLK=4 10.89 vs
-                           // BLK=8 10.97 ms/tok median (+0.7%, 2/3 pairs +
-                           // one tie), toksha identical; BLK=4 is also the
-                           // 1-bf16-ULP-exact tile vs baseline where BLK=8
-                           // drifts to 2 ULP. G13D keeps BLK=8 unmeasured.
-                           if (rp.matrix_k >= 1024u) {
-                             return encoder.device()
-                                            .capabilities()
-                                            .device_name.find("G13D") !=
-                                        std::string::npos
-                                 ? omarchy::ComputeKernel::
-                                       SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8
-                                 : omarchy::ComputeKernel::
-                                       SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4;
+                           // every sdpa_g13c part except G13D (BLK=8) and
+                           // RADV GFX1201 (BLK=2: wave32 VGPR pressure makes
+                           // larger BLK monotonically slower on RDNA4).
+                           switch (omarchy::sdpa_g13c_default_blk(
+                               encoder.device().capabilities().device_name,
+                               rp.matrix_k)) {
+                             case 8u:
+                               return omarchy::ComputeKernel::
+                                   SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8;
+                             case 4u:
+                               return omarchy::ComputeKernel::
+                                   SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4;
+                             default:
+                               return omarchy::ComputeKernel::
+                                   SdpaDecodeOnlineRopeSg32BF16Hd128G13C;
                            }
-                           return omarchy::ComputeKernel::
-                               SdpaDecodeOnlineRopeSg32BF16Hd128G13C;
                          }()
                      : omarchy::ComputeKernel::
                            SdpaDecodeOnlineRopeSg32BF16Hd128);
@@ -35684,7 +37182,11 @@ void ScaledDotProductAttention::eval_gpu(
   // non-empty value other than "0" selects it ahead of the routes below, "0" or unset keeps them unchanged. Needs 8-byte K
   // and V loads (element offsets, head strides and key strides multiples of 4), a 32-lane subgroup with arithmetic ops,
   // and 16-bit storage plus shaderInt16 (the kernel's SPIR-V declares Int16 and StorageBuffer16BitAccess).
-  // Shapes or alignment outside the gate keep the old path unchanged.
+  // Shapes or alignment outside the gate keep the old path unchanged. Cost note (omarchy-mlx#985,
+  // measured 2026-12-21 on G13C): opting in also defers the online_rope fold, so each routed call
+  // stands alone while rope falls back to two standalone dispatches - three dispatches per
+  // layer-token against the fused default's one. Keep opt-in for measurement; it is not a speedup
+  // on hosts whose default route carries the rope fold.
   {
     const int onedisp_env = decode_path_override("MLX_OMARCHY_SDPA_ONEDISP");
     constexpr VkSubgroupFeatureFlags kOnedispSubgroupFeatures =
@@ -35694,16 +37196,39 @@ void ScaledDotProductAttention::eval_gpu(
         decode_caps.max_compute_work_group_size[0] >= 32u &&
         (decode_caps.subgroup_operations & kOnedispSubgroupFeatures) == kOnedispSubgroupFeatures &&
         decode_caps.shader_int16 && decode_caps.storage_buffer_16bit_access;
-    if (onedisp_env > 0 && onedisp_device_ready &&
-        (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
-        q.dtype() == bfloat16 && k.dtype() == bfloat16 && v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
-        inputs.size() == 3 && !has_sinks_ && !output_logsumexp_ && batch == 1 && q_len == 1 &&
-        heads == 32 && kv_heads == 8 && head_dim == 128 && v_dim == head_dim &&
-        k_len >= 512 && k_len <= 640 &&
-        qkv_nonneg_strides &&
-        q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 && out.strides()[3] == 1 &&
-        k.strides()[1] % 4 == 0 && k.strides()[2] % 4 == 0 &&
-        v.strides()[1] % 4 == 0 && v.strides()[2] % 4 == 0) {
+    // The gate clauses evaluate through omarchy::sdpa_onedisp_refusal so a
+    // refused opt-in call can name its veto: MLX_OMARCHY_SDPA_ONEDISP_DEBUG
+    // (non-"0") prints one line per refused call with the reason and the
+    // gate values (omarchy-mlx#985 - the kernel fired on synthetic gate
+    // shapes but not in real Qwen3-4B decode; the line shows which clause
+    // declined without a debugger).
+    omarchy::SdpaOnedispGate onedisp_gate;
+    onedisp_gate.env_on = onedisp_env > 0;
+    onedisp_gate.device_ready = onedisp_device_ready;
+    onedisp_gate.decode_env_allows =
+        decode_env == nullptr || std::strcmp(decode_env, "0") != 0;
+    onedisp_gate.dtypes_bf16 = q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
+        v.dtype() == bfloat16 && out.dtype() == bfloat16;
+    onedisp_gate.inputs = inputs.size();
+    onedisp_gate.has_sinks = has_sinks_;
+    onedisp_gate.output_logsumexp = output_logsumexp_;
+    onedisp_gate.batch = batch;
+    onedisp_gate.q_len = q_len;
+    onedisp_gate.heads = heads;
+    onedisp_gate.kv_heads = kv_heads;
+    onedisp_gate.head_dim = head_dim;
+    onedisp_gate.v_dim = v_dim;
+    onedisp_gate.k_len = k_len;
+    onedisp_gate.qkv_nonneg_strides = qkv_nonneg_strides;
+    onedisp_gate.last_strides_unit = q.strides()[3] == 1 && k.strides()[3] == 1 &&
+        v.strides()[3] == 1 && out.strides()[3] == 1;
+    onedisp_gate.kv_strides_aligned = k.strides()[1] % 4 == 0 && k.strides()[2] % 4 == 0 &&
+        v.strides()[1] % 4 == 0 && v.strides()[2] % 4 == 0;
+    const char* onedisp_refused = omarchy::sdpa_onedisp_refusal(onedisp_gate);
+    auto onedisp_debug = [env = omarchy::env_str("MLX_OMARCHY_SDPA_ONEDISP_DEBUG")] {
+      return env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0;
+    };
+    if (onedisp_refused == nullptr) {
       omarchy::ComputeParams onedisp_params;
       onedisp_params.lhs_offset = checked_item_offset(q, q.size(), tag, out);
       onedisp_params.rhs_offset = checked_item_offset(k, k.size(), tag, out);
@@ -35724,8 +37249,48 @@ void ScaledDotProductAttention::eval_gpu(
         std::array<omarchy::ComputeBinding, 4> onedisp_bindings{binding(q), binding(k), binding(v), binding(out)};
         encoder.dispatch_compute(
             omarchy::ComputeKernel::SdpaDecodeOnedispBF16Hd128, onedisp_bindings, onedisp_params, onedisp_params.matrix_m);
+        // Debug symmetry: refusals print per call, engagement printed once
+        // per process (omarchy-mlx#985 - a "no refuse lines" log is otherwise
+        // ambiguous between "kernel fired" and "gate never evaluated").
+        if (onedisp_debug()) {
+          static std::atomic<bool> engaged_reported{false};
+          if (!engaged_reported.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(
+                stderr,
+                "SDPA-ONEDISP engaged k_len=%d heads=%d kv=%d\n",
+                int(k_len),
+                heads,
+                kv_heads);
+          }
+        }
         return;
       }
+      onedisp_refused = "kv_offsets4";
+    }
+    if (onedisp_gate.env_on && onedisp_debug()) {
+      std::fprintf(
+          stderr,
+          "SDPA-ONEDISP refuse=%s inputs=%zu dtypes=%d/%d/%d/%d batch=%d "
+          "q_len=%d heads=%d kv=%d hd=%d/%d k_len=%d sinks=%d lse=%d "
+          "nonneg=%d s3=%d kv4=%d\n",
+          onedisp_refused,
+          onedisp_gate.inputs,
+          int(q.dtype() == bfloat16),
+          int(k.dtype() == bfloat16),
+          int(v.dtype() == bfloat16),
+          int(out.dtype() == bfloat16),
+          onedisp_gate.batch,
+          onedisp_gate.q_len,
+          onedisp_gate.heads,
+          onedisp_gate.kv_heads,
+          onedisp_gate.head_dim,
+          onedisp_gate.v_dim,
+          int(onedisp_gate.k_len),
+          int(onedisp_gate.has_sinks),
+          int(onedisp_gate.output_logsumexp),
+          int(onedisp_gate.qkv_nonneg_strides),
+          int(onedisp_gate.last_strides_unit),
+          int(onedisp_gate.kv_strides_aligned));
     }
   }
   // Single-dispatch online-softmax bf16 decode route (HD=128 or HD=256,
@@ -35869,7 +37434,8 @@ void ScaledDotProductAttention::eval_gpu(
         encoder.device().compute().binding_limit() >= 6u &&
         q.dtype() == bfloat16 && k.dtype() == bfloat16 &&
         v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
-        batch == 1 && q_len >= 1 && q_len <= 16 && head_dim == 128 && v_dim == 128 &&
+        (batch == 1 || sdpa_ms_rows) && q_len >= 1 && q_len <= 16 &&
+        head_dim == 128 && v_dim == 128 &&
         k_len > 0 && kv_heads > 0 && heads % kv_heads == 0 &&
         qkv_nonneg_strides &&
         q.strides()[3] == 1 && k.strides()[3] == 1 && v.strides()[3] == 1 &&
@@ -35894,7 +37460,9 @@ void ScaledDotProductAttention::eval_gpu(
           has_sinks_ ? &inputs.at(inputs.size() - 1) : nullptr;
       const bool mask_ok = mask_arr == nullptr ||
           (mask_arr->dtype() == bfloat16 && mask_arr->ndim() == 4 &&
-           mask_arr->shape(0) == 1 &&
+           (mask_arr->shape(0) == 1 ||
+            (sdpa_ms_rows && mask_arr->shape(0) == batch &&
+             mask_arr->strides()[0] >= 0)) &&
            (mask_arr->shape(1) == 1 || mask_arr->shape(1) == heads) &&
            (mask_arr->shape(2) == 1 || mask_arr->shape(2) == q_len) &&
            mask_arr->shape(3) == k_len &&
@@ -35911,7 +37479,15 @@ void ScaledDotProductAttention::eval_gpu(
           sinks_arr->shape(0) == q_len && sinks_arr->shape(1) == heads &&
           sinks_arr->offset() >= 0 && (sinks_arr->offset() % 2) == 0 &&
           sinks_arr->strides()[0] >= 0 && sinks_arr->strides()[1] >= 0;
-      const bool sinks_ok = sinks_arr == nullptr || sinks_1d || sinks_2d;
+      // SDPA_ROWS per-row sinks table [batch, heads] (shared [1, heads] /
+      // [heads] sinks stay covered by the broadcast arms above).
+      const bool sinks_rows = sdpa_ms_rows && sinks_arr != nullptr &&
+          sinks_arr->dtype() == bfloat16 && sinks_arr->ndim() == 2 &&
+          sinks_arr->shape(0) == batch && sinks_arr->shape(1) == heads &&
+          sinks_arr->offset() >= 0 && (sinks_arr->offset() % 2) == 0 &&
+          sinks_arr->strides()[0] >= 0 && sinks_arr->strides()[1] >= 0;
+      const bool sinks_ok =
+          sinks_arr == nullptr || sinks_1d || sinks_2d || sinks_rows;
       if (ms_device_ready && mask_ok && sinks_ok) {
         omarchy::abort_sdpa_online_rope(out, s);
         omarchy::ComputeParams ms_params;
@@ -35944,6 +37520,8 @@ void ScaledDotProductAttention::eval_gpu(
             q_len >= 1 && q_len <= 8 &&
             kv_heads > 0 && (heads % kv_heads) == 0 &&
             out.strides()[1] >= 0 && out.strides()[2] >= 0 &&
+            (!sdpa_ms_rows ||
+             ((k.strides()[0] % 8) == 0 && (v.strides()[0] % 4) == 0)) &&
             (ms_params.rhs_offset % 8u) == 0u &&
             (k.strides()[1] % 8) == 0 && (k.strides()[2] % 8) == 0 &&
             (ms_params.aux_offset % 4u) == 0u &&
@@ -36088,12 +37666,29 @@ void ScaledDotProductAttention::eval_gpu(
           }
           if (sinks_arr != nullptr) {
             sp.lhs_size = checked_u32(sinks_arr->offset() / 2, tag, out);
-            sp.dims = sinks_2d
+            sp.dims = (sinks_2d || sinks_rows)
                 ? checked_u32(sinks_arr->strides()[1], tag, out)
                 : checked_u32(sinks_arr->strides()[0], tag, out);
             sp.reduce_size = sinks_2d
                 ? checked_u32(sinks_arr->strides()[0], tag, out)
                 : 0u;
+          }
+          if (sdpa_ms_rows) {
+            // SDPA_ROWS: batch_strides[0..6] = q, k, v, mask, sinks,
+            // (gate unused), out — they ride the lhs_gap..q_headstride
+            // slots. Shared sinks broadcast via a zero row stride.
+            sp.lhs_gap = checked_u32(q.strides()[0], tag, out);
+            sp.rhs_gap = checked_u32(k.strides()[0], tag, out);
+            sp.q_rowstride = checked_u32(v.strides()[0], tag, out);
+            sp.k_rowstride = mask_arr != nullptr &&
+                    mask_arr->shape(0) == batch
+                ? checked_u32(mask_arr->strides()[0], tag, out)
+                : 0u;
+            sp.v_rowstride = sinks_rows
+                ? checked_u32(sinks_arr->strides()[0], tag, out)
+                : 0u;
+            sp.o_rowstride = 0u;
+            sp.q_headstride = checked_u32(out.strides()[0], tag, out);
           }
           std::array<omarchy::ComputeBinding, 6> sb{
               binding(q),
@@ -36103,18 +37698,26 @@ void ScaledDotProductAttention::eval_gpu(
               mask_arr != nullptr ? binding(*mask_arr) : binding(q),
               sinks_arr != nullptr ? binding(*sinks_arr) : binding(q)};
           encoder.dispatch_compute(
-              shuffle_p
-                  ? omarchy::ComputeKernel::SdpaDecodeSingleMsShufflePBF16Hd128
-                  : omarchy::ComputeKernel::SdpaDecodeSingleMsBF16Hd128,
+              sdpa_ms_rows
+                  ? (shuffle_p
+                         ? omarchy::ComputeKernel::
+                               SdpaDecodeSingleMsRowsShufflePBF16Hd128
+                         : omarchy::ComputeKernel::
+                               SdpaDecodeSingleMsRowsBF16Hd128)
+                  : (shuffle_p
+                         ? omarchy::ComputeKernel::
+                               SdpaDecodeSingleMsShufflePBF16Hd128
+                         : omarchy::ComputeKernel::
+                               SdpaDecodeSingleMsBF16Hd128),
               sb,
               sp,
               checked_u32(heads, tag, out),
-              checked_u32(q_len, tag, out),
+              checked_u32(sdpa_ms_rows ? batch : q_len, tag, out),
               1u);
           return;
         }
-        if (split_ms_wanted && q_len >= 1 && q_len <= 8 && ms_group_ok &&
-            k_len > 0 && k_len < 1048577 &&
+        if (split_ms_wanted && batch == 1 && q_len >= 1 && q_len <= 64 &&
+            ms_group_ok && k_len > 0 && k_len < 1048577 &&
             out.strides()[1] >= 0 && out.strides()[2] >= 0 &&
             (ms_params.rhs_offset % 8u) == 0u &&
             (k.strides()[1] % 8) == 0 && (k.strides()[2] % 8) == 0 &&
@@ -36136,8 +37739,8 @@ void ScaledDotProductAttention::eval_gpu(
           const uint32_t nblocks =
               static_cast<uint32_t>((static_cast<size_t>(k_len) + 127u) / 128u);
           array scratch(
-              Shape{static_cast<int>(q_len), static_cast<int>(heads),
-                    static_cast<int>(nblocks), 132},
+              Shape{static_cast<int>(std::min<int64_t>(q_len, 8)),
+                    static_cast<int>(heads), static_cast<int>(nblocks), 132},
               float32,
               nullptr,
               {});
@@ -36183,13 +37786,6 @@ void ScaledDotProductAttention::eval_gpu(
               binding(v),
               binding(scratch),
               mask_arr != nullptr ? binding(*mask_arr) : binding(q)};
-          encoder.dispatch_compute(
-              p1_kernel,
-              b1,
-              p1,
-              checked_u32(kv_heads, tag, out),
-              nblocks,
-              checked_u32(q_len, tag, out));
 
           omarchy::ComputeParams p2;
           array& p2_out = og.has_value() ? *og->tail : out;
@@ -36225,19 +37821,70 @@ void ScaledDotProductAttention::eval_gpu(
               binding(p2_out),
               sinks_arr != nullptr ? binding(*sinks_arr) : binding(scratch),
               og.has_value() ? binding(*og->gate) : binding(scratch)};
-          encoder.dispatch_compute(
-              omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
-              b2,
-              p2,
-              checked_u32(heads, tag, out),
-              checked_u32(q_len, tag, out),
-              1u);
+
+          // Row-chunked dispatch: the SPLIT_R kernels pack <=8 query rows
+          // per workgroup, so verify windows wider than 8 rows run
+          // consecutive 8-row chunks over the same scratch tile instead of
+          // dropping off the packed GQA route into the serial per-row
+          // kernel below.
+          for (int64_t row0 = 0; row0 < q_len; row0 += 8) {
+            const uint32_t rows = checked_u32(
+                static_cast<size_t>(std::min<int64_t>(q_len - row0, 8)),
+                tag, out);
+            omarchy::ComputeParams p1c = p1;
+            p1c.lhs_offset = checked_u32(
+                static_cast<size_t>(p1.lhs_offset) +
+                    static_cast<size_t>(row0) *
+                        static_cast<size_t>(q.strides()[2]),
+                tag, out);
+            if (mask_arr != nullptr) {
+              p1c.aux_size = checked_u32(
+                  static_cast<size_t>(p1.aux_size) +
+                      static_cast<size_t>(row0) *
+                          static_cast<size_t>(p1.out_strides[1]),
+                  tag, out);
+            }
+            encoder.dispatch_compute(
+                p1_kernel,
+                b1,
+                p1c,
+                checked_u32(kv_heads, tag, out),
+                nblocks,
+                rows);
+            omarchy::ComputeParams p2c = p2;
+            p2c.output_offset = checked_u32(
+                static_cast<size_t>(p2.output_offset) +
+                    static_cast<size_t>(row0) *
+                        static_cast<size_t>(p2.out_strides[2]),
+                tag, out);
+            if (sinks_arr != nullptr) {
+              p2c.aux_size = checked_u32(
+                  static_cast<size_t>(p2.aux_size) +
+                      static_cast<size_t>(row0) *
+                          static_cast<size_t>(p2.out_strides[1]),
+                  tag, out);
+            }
+            if (og.has_value()) {
+              p2c.rhs_size = checked_u32(
+                  static_cast<size_t>(p2.rhs_size) +
+                      static_cast<size_t>(row0) *
+                          static_cast<size_t>(p2.operation),
+                  tag, out);
+            }
+            encoder.dispatch_compute(
+                omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
+                b2,
+                p2c,
+                checked_u32(heads, tag, out),
+                rows,
+                1u);
+          }
           if (og.has_value()) {
             omarchy::commit_sdpa_outgate(out);
           }
           return;
         }
-        if ((ms_params.rhs_offset % 4u) == 0u &&
+        if (batch == 1 && (ms_params.rhs_offset % 4u) == 0u &&
             (ms_params.aux_offset % 4u) == 0u) {
           out.set_data(allocate_omarchy(out.nbytes()));
           ms_params.count = checked_u32(out.size(), tag, out);
@@ -36545,7 +38192,7 @@ void ScaledDotProductAttention::eval_gpu(
         // Coalesced-K+V split-K pass 1 (MLX_OMARCHY_SDPA_SPLIT_P1KV=32|64|128,
         // otherwise omarchy::sdpa_split_p1kv_default).
         const int p1kv_bk = [&]() -> int {
-          const char* raw = std::getenv("MLX_OMARCHY_SDPA_SPLIT_P1KV");
+          const char* raw = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_P1KV");
           if (raw == nullptr || raw[0] == '\0') {
             return static_cast<int>(omarchy::sdpa_split_p1kv_default(
                 decode_caps.device_name,
@@ -37873,6 +39520,29 @@ void ScaledDotProductAttention::eval_gpu(
             break;
         }
       }
+      // Twins that read K and V with plain indexing, bit-identical: default on
+      // G13G; MLX_OMARCHY_SDPA_FLASH_PLAIN_KV=1/0 overrides.
+      if (omarchy::sdpa_causal_flash_plain_kv_requested(
+              omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_PLAIN_KV"),
+              cf_caps.device_name.c_str())) {
+        using K = omarchy::ComputeKernel;
+        switch (cf_kernel) {
+          case K::SdpaCausalFlashCoopmatBF16Qchunk8:
+            cf_kernel = K::SdpaCausalFlashCoopmatBF16Qchunk8PlainKv;
+            break;
+          case K::SdpaCausalFlashCoopmatBF16Qchunk8Tail:
+            cf_kernel = K::SdpaCausalFlashCoopmatBF16Qchunk8TailPlainKv;
+            break;
+          case K::SdpaCausalFlashCoopmatBF16Qchunk8Rs:
+            cf_kernel = K::SdpaCausalFlashCoopmatBF16Qchunk8RsPlainKv;
+            break;
+          case K::SdpaCausalFlashCoopmatBF16Qchunk8RsTail:
+            cf_kernel = K::SdpaCausalFlashCoopmatBF16Qchunk8RsTailPlainKv;
+            break;
+          default:
+            break;
+        }
+      }
       encoder.dispatch_compute(
           cf_kernel,
           cf_bindings,
@@ -39147,6 +40817,26 @@ void ScaledDotProductAttention::eval_gpu(
       bf16_direct ? omarchy::ComputeKernel::MatmulF32CoopmatQkBF16
                   : omarchy::ComputeKernel::Count);
   encoder.add_temporary(scores);
+  if (window_active) {
+    // Training only. The causal side stays with the lse and softmax passes'
+    // causal mode.
+    omarchy::ComputeParams mask_params;
+    mask_params.matrix_m = checked_u32(q_len, tag, out);
+    mask_params.matrix_n = checked_u32(k_len, tag, out);
+    mask_params.output_offset =
+        checked_item_offset(scores, scores.size(), tag, out);
+    mask_params.flags = do_causal_ ? 1u : 0u;
+    mask_params.dims = checked_u32(k_len - q_len, tag, out);
+    mask_params.in_strides[0] = checked_u32(window_size_, tag, out);
+    std::array<omarchy::ComputeBinding, 1> mask_bindings{binding(scores)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::SdpaVjpWindowMaskF32,
+        mask_bindings,
+        mask_params,
+        (mask_params.matrix_n + 15u) / 16u,
+        (mask_params.matrix_m + 7u) / 8u,
+        checked_u32(static_cast<int64_t>(batch) * heads, tag, out));
+  }
 
   std::optional<array> masked;
   const array* sinks = has_sinks_ ? &inputs.at(inputs.size() - 1) : nullptr;
@@ -39253,10 +40943,11 @@ void ScaledDotProductAttention::eval_gpu(
 // the same dispatch_matmul calls the forward composition uses (the
 // forward's lse comes from those score words), dS lands in S's buffer,
 // and dK/dV tiles reduce over the repeat axis into the output dtype.
-// The full-length float32 score buffers mirror the composed fallback's
-// own footprint; kL/qL tiling is the named next lever, not a correctness
-// need. Masks and sinks never reach this eval (the forward's use_fallback
-// routed them to the composed graph).
+// The score plane is walked in tiles (upstream #5214): a sliding window gets
+// small ones and skips those it hides, everything else gets a single tile
+// unless MLX_SDPA_VJP_BLOCK (or _BQ / _BK) asks for more. Array masks and
+// sinks never reach this eval (the forward's use_fallback routed them to the
+// composed graph).
 void ScaledDotProductAttentionVJP::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
@@ -39368,42 +41059,109 @@ void ScaledDotProductAttentionVJP::eval_gpu(
     v5 = reshape_in_eval(v32, Shape{B, Hk, 1, kL, Dv}, s);
     encoder.add_temporary(v5);
   }
-  Shape score_shape = q5.shape();
-  score_shape.back() = kL;
-  array S(score_shape, float32, nullptr, {});
-  array dP(score_shape, float32, nullptr, {});
-  array P(score_shape, float32, nullptr, {});
-  // Same refusal the forward's composed path takes: a score plane that
+  // Score tiles (upstream sdpa_vjp_blocked): the backward walks the qL x kL
+  // plane in BQ x BK tiles and skips the ones the causal mask or the window
+  // hides completely. One tile over the whole plane is the default without a
+  // window; it writes its gradients directly, with no accumulate pass.
+  const int window =
+      omarchy::sdpa_window_active(window_size_, qL, kL, do_causal_)
+      ? window_size_
+      : 0;
+  const auto [BQ, BK] = omarchy::sdpa_vjp_blocks(
+      qL,
+      kL,
+      window,
+      config::get("MLX_SDPA_VJP_BLOCK", 0),
+      config::get("MLX_SDPA_VJP_BQ", 0),
+      config::get("MLX_SDPA_VJP_BK", 0));
+  const int n_i = (qL + BQ - 1) / BQ;
+  const int n_j = (kL + BK - 1) / BK;
+  const bool tiled = n_i > 1 || n_j > 1;
+  // Diagnostic: compute the hidden tiles too. The gradients are the same.
+  const bool skip_hidden =
+      config::get("MLX_OMARCHY_SDPA_VJP_NO_TILE_SKIP", 0) == 0;
+
+  // Dense float32 [batch axes of q5, rows, cols].
+  auto plane_shape = [&](int rows, int cols) {
+    Shape shape = q5.shape();
+    shape[shape.size() - 2] = rows;
+    shape.back() = cols;
+    return shape;
+  };
+  // Same refusal the forward's composed path takes: a score tile that
   // cannot fit one storage-buffer binding can never dispatch, and the
   // oversized vkAllocateMemory for it crashes some drivers outright
-  // (wave-3 RTX 5090 SIGSEGV at seq>=64k). Refuse before allocating
-  // three copies of it.
+  // (wave-3 RTX 5090 SIGSEGV at seq>=64k). Refuse before allocating it.
   {
+    const uint64_t tile_bytes =
+        static_cast<uint64_t>(BH) * BQ * BK * sizeof(float);
     const VkDeviceSize range_limit =
         encoder.device().capabilities().max_storage_buffer_range;
-    if (range_limit > 0 &&
-        static_cast<uint64_t>(S.nbytes()) > range_limit) {
+    if (range_limit > 0 && tile_bytes > range_limit) {
       throw std::invalid_argument(
           "[omarchy] " + tag + " materializes a " +
-          std::to_string(S.nbytes()) +
+          std::to_string(tile_bytes) +
           "-byte score matrix; this device's maxStorageBufferRange is " +
           std::to_string(range_limit) +
           " bytes, so the composed score buffer can never bind.");
     }
   }
-  S.set_data(allocate_omarchy(S.nbytes()));
-  dP.set_data(allocate_omarchy(dP.nbytes()));
-  P.set_data(allocate_omarchy(P.nbytes()));
-  encoder.add_temporary(S);
-  encoder.add_temporary(dP);
-  encoder.add_temporary(P);
+  auto dense_f32 = [&](int rows, int cols) {
+    array a(plane_shape(rows, cols), float32, nullptr, {});
+    a.set_data(allocate_omarchy(a.nbytes()));
+    encoder.add_temporary(a);
+    return a;
+  };
+  // The tiles share one set of scratch buffers, so the backward holds one
+  // tile's scores instead of the whole plane's. The encoder orders each reuse.
+  array S_buf = dense_f32(BQ, BK);
+  array dP_buf = dense_f32(BQ, BK);
+  array P_buf = dense_f32(BQ, BK);
+  array St_buf = dense_f32(BK, BQ);
+  array Pt_buf = dense_f32(BK, BQ);
+  // Full-length gradients, and one tile's share of them when tiled. The dK
+  // and dV rows are keys (kL), not the score plane's qL rows.
+  array dq5 = dense_f32(qL, D);
+  array dkt = dense_f32(kL, D);
+  array dvt = dense_f32(kL, Dv);
+  array dq_tile = tiled ? dense_f32(BQ, D) : dq5;
+  array dk_tile = tiled ? dense_f32(BK, D) : dkt;
+  array dv_tile = tiled ? dense_f32(BK, Dv) : dvt;
 
-  array keys_t = swapaxes_in_eval(k5, -1, -2);
-  encoder.add_temporary(keys_t);
-  array values_t = swapaxes_in_eval(v5, -1, -2);
-  encoder.add_temporary(values_t);
-  dispatch_matmul(tag, {q5, keys_t}, S, 1.0f, 0.0f, false, s);
-  dispatch_matmul(tag, {co5, values_t}, dP, 1.0f, 0.0f, false, s);
+  // A dense [rows, cols] tile at the start of a scratch buffer.
+  auto tile_view = [&](const array& buf, int rows, int cols) {
+    if (buf.shape(-2) == rows && buf.shape(-1) == cols) {
+      return buf;
+    }
+    array view(plane_shape(rows, cols), float32, nullptr, {});
+    const Strides strides = view.strides();
+    view.copy_shared_buffer(buf, strides, {true, true, false}, view.size());
+    encoder.add_temporary(view);
+    return view;
+  };
+  // Rows [start, start + rows) of an operand, sharing its buffer.
+  auto row_view = [&](const array& base, int start, int rows) {
+    const int axis = base.ndim() - 2;
+    if (base.shape(axis) == rows) {
+      return base;
+    }
+    Shape shape = base.shape();
+    shape[axis] = rows;
+    array view(std::move(shape), float32, nullptr, {});
+    view.copy_shared_buffer(
+        base,
+        base.strides(),
+        {false, false, false},
+        view.size(),
+        static_cast<int64_t>(start) * base.strides()[axis]);
+    encoder.add_temporary(view);
+    return view;
+  };
+  auto transposed = [&](const array& x) {
+    array t = swapaxes_in_eval(x, -1, -2);
+    encoder.add_temporary(t);
+    return t;
+  };
 
   // delta = rowsum(o * cot_o): one workgroup per (B*H*qL) row.
   Shape odo_shape = q.shape();
@@ -39437,76 +41195,124 @@ void ScaledDotProductAttentionVJP::eval_gpu(
   }
 
   // P = exp(scale*S - lse), dS = P*(dP - delta)*scale (dS lands in S).
-  {
+  auto dispatch_ds = [&](const array& S,
+                         const array& dP,
+                         const array& P,
+                         int i0,
+                         int j0) {
+    const int bq = S.shape(-2);
+    const int bk = S.shape(-1);
     omarchy::ComputeParams params;
-    params.matrix_m = checked_u32(qL, tag, dq);
-    params.matrix_n = checked_u32(kL, tag, dq);
+    params.matrix_m = checked_u32(bq, tag, dq);
+    params.matrix_n = checked_u32(bk, tag, dq);
     params.matrix_k = checked_u32(BH, tag, dq);
     params.alpha = scale_;
-    params.dims = checked_u32(static_cast<uint32_t>(diag_off), tag, dq);
+    params.dims = static_cast<uint32_t>(diag_off);
     params.flags = do_causal_ ? 1u : 0u;
     params.lhs_offset = checked_item_offset(S, S.size(), tag, dq);
     params.rhs_offset = checked_item_offset(dP, dP.size(), tag, dq);
     params.output_offset = checked_item_offset(P, P.size(), tag, dq);
     params.shape[0] = checked_item_offset(lse, lse.size(), tag, dq);
     params.shape[1] = checked_item_offset(odo, odo.size(), tag, dq);
+    params.shape[2] = static_cast<uint32_t>(i0);
+    params.shape[3] = static_cast<uint32_t>(j0);
+    params.in_strides[0] = checked_u32(qL, tag, dq);
+    params.in_strides[1] = static_cast<uint32_t>(window);
     std::array<omarchy::ComputeBinding, 5> bindings{
         binding(S), binding(dP), binding(lse), binding(odo), binding(P)};
     encoder.dispatch_compute(
         omarchy::ComputeKernel::SdpaVjpDsF32,
         bindings,
         params,
-        (checked_u32(kL, tag, dq) + 15u) / 16u,
-        (checked_u32(qL, tag, dq) + 7u) / 8u,
+        (params.matrix_n + 15u) / 16u,
+        (params.matrix_m + 7u) / 8u,
+        params.matrix_k);
+  };
+
+  // Rows [row0, row0 + tile rows) of a full-length gradient take the tile:
+  // stored by the first tile that reaches the block, added by the others.
+  enum AccumMode : uint32_t { AccumStore, AccumAdd, AccumZero };
+  auto accumulate = [&](const array& tile, array& acc, int row0, AccumMode mode) {
+    omarchy::ComputeParams params;
+    params.matrix_m = checked_u32(tile.shape(-2), tag, dq);
+    params.matrix_n = checked_u32(tile.shape(-1), tag, dq);
+    params.matrix_k = checked_u32(acc.shape(-2), tag, dq);
+    params.dims = static_cast<uint32_t>(row0);
+    params.flags = mode;
+    params.lhs_offset = checked_item_offset(tile, tile.size(), tag, dq);
+    params.output_offset = checked_item_offset(acc, acc.size(), tag, dq);
+    std::array<omarchy::ComputeBinding, 2> bindings{binding(tile), binding(acc)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::SdpaVjpAccumF32,
+        bindings,
+        params,
+        (params.matrix_n + 31u) / 32u,
+        (params.matrix_m + 3u) / 4u,
         checked_u32(BH, tag, dq));
+  };
+
+  std::vector<char> key_block_set(n_j, 0);
+  for (int ii = 0; ii < n_i; ++ii) {
+    const int i0 = ii * BQ;
+    const int bq = std::min(BQ, qL - i0);
+    array q_i = row_view(q5, i0, bq);
+    array co_i = row_view(co5, i0, bq);
+    bool query_block_set = false;
+    for (int jj = 0; jj < n_j; ++jj) {
+      const int j0 = jj * BK;
+      const int bk = std::min(BK, kL - j0);
+      if (tiled && skip_hidden &&
+          omarchy::sdpa_vjp_tile_hidden(
+              i0, bq, j0, bk, diag_off, window, do_causal_)) {
+        continue;
+      }
+      array k_j = row_view(k5, j0, bk);
+      array v_j = row_view(v5, j0, bk);
+      array S = tile_view(S_buf, bq, bk);
+      array dP = tile_view(dP_buf, bq, bk);
+      array P = tile_view(P_buf, bq, bk);
+      dispatch_matmul(tag, {q_i, transposed(k_j)}, S, 1.0f, 0.0f, false, s);
+      dispatch_matmul(tag, {co_i, transposed(v_j)}, dP, 1.0f, 0.0f, false, s);
+      dispatch_ds(S, dP, P, i0, j0);
+
+      // dQ = dS K (the K repeat axis broadcasts).
+      array dq_t = tile_view(dq_tile, bq, D);
+      dispatch_matmul(tag, {S, k_j}, dq_t, 1.0f, 0.0f, false, s);
+
+      // dK = dS^T Q and dV = P^T dO (the cotangent, not the output o). The
+      // matmul kernels take an rhs stride view but not an lhs one, so the
+      // transposes materialize as dense copies.
+      array s_t = tile_view(St_buf, bk, bq);
+      copy_gpu(transposed(S), s_t, CopyType::General, s);
+      array p_t = tile_view(Pt_buf, bk, bq);
+      copy_gpu(transposed(P), p_t, CopyType::General, s);
+      array dk_t = tile_view(dk_tile, bk, D);
+      array dv_t = tile_view(dv_tile, bk, Dv);
+      dispatch_matmul(tag, {s_t, q_i}, dk_t, 1.0f, 0.0f, false, s);
+      dispatch_matmul(tag, {p_t, co_i}, dv_t, 1.0f, 0.0f, false, s);
+
+      if (tiled) {
+        accumulate(dq_t, dq5, i0, query_block_set ? AccumAdd : AccumStore);
+        const AccumMode key_mode = key_block_set[jj] ? AccumAdd : AccumStore;
+        accumulate(dk_t, dkt, j0, key_mode);
+        accumulate(dv_t, dvt, j0, key_mode);
+      }
+      query_block_set = true;
+      key_block_set[jj] = 1;
+    }
   }
-
-  // dQ = dS K (the K repeat axis broadcasts; the flat result is [B,H,qL,D]).
-  Shape dq5_shape = q5.shape();
-  array dq5(std::move(dq5_shape), float32, nullptr, {});
-  dq5.set_data(allocate_omarchy(dq5.nbytes()));
-  encoder.add_temporary(dq5);
-  dispatch_matmul(tag, {S, k5}, dq5, 1.0f, 0.0f, false, s);
+  // Keys no query can see (kL > qL with a short window) get zero gradients.
+  // Every query sees at least the key it is aligned to, so dQ has no such
+  // block.
+  for (int jj = 0; jj < n_j; ++jj) {
+    if (!key_block_set[jj]) {
+      const int j0 = jj * BK;
+      const int bk = std::min(BK, kL - j0);
+      accumulate(tile_view(dk_tile, bk, D), dkt, j0, AccumZero);
+      accumulate(tile_view(dv_tile, bk, Dv), dvt, j0, AccumZero);
+    }
+  }
   copy_gpu(dq5, dq, CopyType::Vector, s);
-
-  // dK = dS^T Q and dV = P^T dO per query head, GQA-summed into the
-  // KV-head outputs. The tiles share the score plane's RANK: 5-D with
-  // the GQA group axis, plain 4-D at rep=1 where head_split was a
-  // no-op — but the ROW extent is kL (the transpose puts keys first:
-  // dK = [kL,qL]x[qL,D]), NOT the score plane's qL rows. Taking the
-  // whole S shape here allocated [B,H,qL,D]; at qL < kL the matmul's
-  // batch_count = out.size()/(kL*D) undercounts (0 at qL=1, kL=2), the
-  // dispatch launches no workgroups, and dk/dv keep their stale fill
-  // while every earlier plane is correct (2026-10-07, receipts/
-  // 2026-10-07-sdpa-vjp-fused-off; the 2026-10-03 zeros at rep=1 and
-  // the B=2 half-written signature are this bug).
-  Shape tile_shape = S.shape();
-  tile_shape[tile_shape.size() - 2] = kL;
-  tile_shape.back() = D;
-  array dkt(tile_shape, float32, nullptr, {});
-  tile_shape.back() = Dv;
-  array dvt(tile_shape, float32, nullptr, {});
-  dkt.set_data(allocate_omarchy(dkt.nbytes()));
-  dvt.set_data(allocate_omarchy(dvt.nbytes()));
-  encoder.add_temporary(dkt);
-  encoder.add_temporary(dvt);
-  // The dK/dV gemms need the transpose as the LEFT operand; the matmul
-  // kernels take an rhs stride view but not an lhs one, so the
-  // transposes materialize as dense copies (same footprint class as
-  // the composed fallback's own transposed matmul copies).
-  array s_t = swapaxes_in_eval(S, -1, -2);
-  array s_t_dense(s_t.shape(), float32, nullptr, {});
-  s_t_dense.set_data(allocate_omarchy(s_t_dense.nbytes()));
-  copy_gpu(s_t, s_t_dense, CopyType::General, s);
-  encoder.add_temporary(s_t_dense);
-  array p_t = swapaxes_in_eval(P, -1, -2);
-  array p_t_dense(p_t.shape(), float32, nullptr, {});
-  p_t_dense.set_data(allocate_omarchy(p_t_dense.nbytes()));
-  copy_gpu(p_t, p_t_dense, CopyType::General, s);
-  encoder.add_temporary(p_t_dense);
-  dispatch_matmul(tag, {s_t_dense, q5}, dkt, 1.0f, 0.0f, false, s);
-  // dV = P^T dO - the COTANGENT, not the forward output o.
-  dispatch_matmul(tag, {p_t_dense, co5}, dvt, 1.0f, 0.0f, false, s);
 
   auto reduce_kernel = [](Dtype dt) {
     if (dt == float16) {
@@ -39530,7 +41336,8 @@ void ScaledDotProductAttentionVJP::eval_gpu(
         bindings,
         params,
         (checked_u32(dim, tag, out) + 31u) / 32u,
-        (checked_u32(kL, tag, out) + 3u) / 4u,
+        (checked_u32(kL, tag, out) + omarchy::kSdpaVjpReduceRowsPerGroup - 1) /
+            omarchy::kSdpaVjpReduceRowsPerGroup,
         checked_u32(static_cast<int64_t>(B) * Hk, tag, out));
   };
   dk.set_data(allocate_omarchy(dk.nbytes()));
@@ -39783,7 +41590,7 @@ void Quantize::eval_gpu(
 namespace {
 
 bool inkling_fuse_disabled() {
-  const char* env = std::getenv("MLX_OMARCHY_INKLING_FUSE");
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_FUSE");
   return env != nullptr && std::strcmp(env, "0") == 0;
 }
 
@@ -39804,7 +41611,7 @@ bool inkling_caps_ok(
 }
 
 bool inkling_sg32_ok(omarchy::Device& dev, uint32_t wg_size) {
-  const char* env = std::getenv("MLX_OMARCHY_INKLING_SG32");
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_SG32");
   if (env != nullptr && std::strcmp(env, "0") == 0) {
     return false;
   }
@@ -39821,7 +41628,7 @@ bool inkling_sg32_ok(omarchy::Device& dev, uint32_t wg_size) {
 // one full sweep over every row per query. Byte-identical to the (N, Q, 1)
 // grid, which "0" pins. 65535 is the spec-minimum maxComputeWorkGroupCount[0].
 bool depth_vec4_q_major(size_t N, int Q) {
-  const char* env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_QMAJOR");
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_DEPTH_QMAJOR");
   if (env != nullptr && std::strcmp(env, "0") == 0) {
     return false;
   }
@@ -39927,7 +41734,7 @@ static array dispatch_split_sumsq(
 }
 
 bool DepthAttention::use_fallback(Stream s) {
-  const char* env = std::getenv("MLX_OMARCHY_DEPTH_ATTENTION");
+  const char* env = omarchy::env_str("MLX_OMARCHY_DEPTH_ATTENTION");
   if (env != nullptr && std::strcmp(env, "0") == 0) {
     return true;
   }
@@ -39993,10 +41800,10 @@ static void depth_attention(
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
   const bool split_forced =
       split_env != nullptr && std::strcmp(split_env, "1") == 0;
-  const char* vec4_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
+  const char* vec4_env = omarchy::env_str("MLX_OMARCHY_INKLING_DEPTH_VEC4");
   const bool vec4_on =
       !(vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0);
   const bool vec4 = use_sg32 && vec4_on && !split_forced && D <= 3072 &&
@@ -40378,7 +42185,7 @@ void InklingMessageGatePost::eval_gpu(
 
   std::array<omarchy::ComputeBinding, 6> bindings{
       binding(st), binding(wf), binding(wm), binding(h), binding(msg), binding(out)};
-  const char* prefill_env = std::getenv("MLX_OMARCHY_INKLING_PREFILL_TILE");
+  const char* prefill_env = omarchy::env_str("MLX_OMARCHY_INKLING_PREFILL_TILE");
   const bool prefill_tile =
       (prefill_env == nullptr || std::strcmp(prefill_env, "0") != 0);
   const auto& post_caps = encoder.device().capabilities();
@@ -40755,9 +42562,9 @@ void InklingMoeRouter::eval_gpu(
   params.output_offset = checked_item_offset(idx_out, idx_out.size(), tag, idx_out);
   params.aux_size = checked_item_offset(wt_out, wt_out.size(), tag, idx_out);
 
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_ROUTER_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_ROUTER_SPLIT");
   const bool split_enabled = (split_env == nullptr || split_env[0] != '0');
-  const char* prefill_env = std::getenv("MLX_OMARCHY_INKLING_PREFILL_TILE");
+  const char* prefill_env = omarchy::env_str("MLX_OMARCHY_INKLING_PREFILL_TILE");
   const bool prefill_tile =
       (prefill_env == nullptr || std::strcmp(prefill_env, "0") != 0);
   const auto& router_caps = encoder.device().capabilities();
@@ -40883,8 +42690,16 @@ void InklingMoeRouter::eval_gpu(
                  decode_path_override("MLX_OMARCHY_INKLING_ROUTER_VEC4") != 0) {
         const auto& rt_caps = encoder.device().capabilities();
         const auto& rt_hw = encoder.device().hardware_capabilities();
-        const bool allow_batch =
-            decode_path_override("MLX_OMARCHY_MOE_ROUTER_BATCH") != 0;
+        // On Apple G17C (M5 Max, 40 GPU cores, 48 MB SLC), serializing 2..8
+        // router rows into 64 workgroups under-subscribes the GPU (~51 us vs
+        // ~10 us parallel); default to parallel grid=(ceil(E/2), N) fused
+        // Vec4+TopK (0-ULP bit-identical to N == 1). MLX_OMARCHY_MOE_ROUTER_BATCH=0/1
+        // still forces either path on any part.
+        const int router_batch_env =
+            decode_path_override("MLX_OMARCHY_MOE_ROUTER_BATCH");
+        const bool allow_batch = router_batch_env >= 0
+            ? (router_batch_env != 0)
+            : (rt_caps.device_name.find("G17C") == std::string::npos);
         const bool use_b4 = allow_batch && N >= 2u && N <= 4u;
         const bool use_b8 = allow_batch && N >= 5u && N <= 8u;
         // Keep N=5..8 on split ScoresBatch8 + parallel TopK (measured 0.82x on
@@ -41478,7 +43293,7 @@ bool InklingMessageGatePostNorm::use_fallback(Stream s) {
   // InklingMessageGatePostSg32F32 + InklingRmsNormCastBF16): on Apple M1 Max,
   // 1-WG MessageGatePostNorm serializes 113.2 MB/tok onto 1 GPU core (+14.5 ms/tok
   // slower). Set MLX_OMARCHY_INKLING_FUSE_MGNORM=1 to opt into 1-dispatch fusion.
-  const char* env = std::getenv("MLX_OMARCHY_INKLING_FUSE_MGNORM");
+  const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_FUSE_MGNORM");
   if (env == nullptr || std::strcmp(env, "1") != 0) {
     return true;
   }
@@ -41830,13 +43645,18 @@ void dispatch_qkvr_norm(
       (params.aux_size & 3u) == 0u &&
       inkling_sg32_ok(encoder.device(), 32u) &&
       decode_path_override("MLX_OMARCHY_INKLING_QKVR_SG32") != 0;
+  // Batched decode rows ([B, 1, H, D] inputs with stacked [B, 3, C] conv
+  // states, B = N > 1): the sg32 kv-conv kernel runs one workgroup per row
+  // in row mode (flags bit 3). Cache-window pairing maps a single
+  // sequence's [1, L, Hkv, D] outputs and never applies to stacked rows.
+  const bool row_mode = conv != nullptr && q_in.shape(0) > 1;
   // Producer-direct KV write (1 <= N tokens): when the planner paired k and v
   // with a SliceUpdate pair, the sg32 kernel stores token t of head h straight
   // into its cache window at offset + h * head_stride + t * Dq (flags bit 2,
   // head strides in operation and out_strides[3]) and k and v become strided
   // views of the windows, so the pair's paste dispatch goes away. The 4-elem
   // window alignment keeps the kernel on its uvec2 stores.
-  const bool kv_direct_eligible = N >= 1u &&
+  const bool kv_direct_eligible = !row_mode && N >= 1u &&
       N <= omarchy::kMaxComputeGroupCountX &&
       (conv == nullptr || N <= 16u) && sg32_inputs &&
       (checked_item_offset(qo, qo.size(), tag, qo) & 3u) == 0u;
@@ -41925,6 +43745,9 @@ void dispatch_qkvr_norm(
     require_sg32_backed("InklingQkvrNormSg32KvConvBF16");
     uint32_t conv_bits = 0u;
     std::memcpy(&conv_bits, &conv->inv_scale, sizeof(uint32_t));
+    if (row_mode) {
+      params.flags |= 8u;
+    }
     params.lhs_size = checked_item_offset(conv->k_state, conv->k_state.size(), tag, qo);
     params.rhs_size = checked_item_offset(conv->v_state, conv->v_state.size(), tag, qo);
     params.reduce_size = checked_item_offset(conv->k_weight, conv->k_weight.size(), tag, qo);
@@ -42119,7 +43942,7 @@ static void post_attn_conv_norm(
   constexpr uint32_t kSplitChunk = 256u;
   const uint32_t nch = static_cast<uint32_t>(
       (C + kSplitChunk - 1u) / kSplitChunk);
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   if (use_sg32 && !split_off && nch > 1u &&
       inkling_caps_ok(s, 8u, 256u, 64u)) {
@@ -42237,7 +44060,7 @@ static bool post_attn_conv_norm_qmm(
   }
   constexpr uint32_t kSplitChunk = 256u;
   const uint32_t nch = static_cast<uint32_t>((C + kSplitChunk - 1u) / kSplitChunk);
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   const auto& caps = encoder.device().capabilities();
   const bool subgroup_ready =
@@ -42346,7 +44169,7 @@ static bool post_mlp_conv_res(
   constexpr uint32_t kSplitChunk = 256u;
   const uint32_t nch = static_cast<uint32_t>(
       (C + kSplitChunk - 1u) / kSplitChunk);
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   const bool split = use_sg32 && !split_off && nch > 1u &&
       inkling_caps_ok(s, 8u, 256u, 64u);
@@ -42602,7 +44425,7 @@ static bool gather_post_mlp_conv_res(
   // post_mlp_conv_res's split route.
   constexpr uint32_t kSplitChunk = 256u;
   const uint32_t nch = static_cast<uint32_t>((C + kSplitChunk - 1u) / kSplitChunk);
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_CONVRES_SPLIT");
   const bool split_off = split_env != nullptr && std::strcmp(split_env, "0") == 0;
   if (split_off || nch <= 1u || !inkling_sg32_ok(encoder.device(), 256u) ||
       !inkling_caps_ok(s, 8u, 256u, 64u)) {
@@ -43231,7 +45054,7 @@ void InklingMessageGatePreDown::eval_gpu(
 
 
 bool DepthAttentionNorm::use_fallback(Stream s) {
-  const char* env = std::getenv("MLX_OMARCHY_DEPTH_ATTENTION");
+  const char* env = omarchy::env_str("MLX_OMARCHY_DEPTH_ATTENTION");
   if (env != nullptr && std::strcmp(env, "0") == 0) {
     return true;
   }
@@ -43296,10 +45119,10 @@ static void depth_attention_norm(
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
   const bool use_sg32 = inkling_sg32_ok(encoder.device(), 256u);
-  const char* split_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
+  const char* split_env = omarchy::env_str("MLX_OMARCHY_INKLING_DEPTH_SPLIT");
   const bool split_forced =
       split_env != nullptr && std::strcmp(split_env, "1") == 0;
-  const char* vec4_env = std::getenv("MLX_OMARCHY_INKLING_DEPTH_VEC4");
+  const char* vec4_env = omarchy::env_str("MLX_OMARCHY_INKLING_DEPTH_VEC4");
   const bool vec4_on =
       !(vec4_env != nullptr && std::strcmp(vec4_env, "0") == 0);
   const bool vec4 = use_sg32 && vec4_on && !split_forced && D <= 3072 &&
@@ -43612,9 +45435,9 @@ void QuantizedSdpaDecode::eval_gpu(
 
   // Split-K affine-q8 decode/verify SDPA with GQA K/V sharing (fixed 128-key
   // chunks, deterministic fold via SdpaDecodeSplitMsP2BF16Hd128, rep in
-  // {1,2,3,4,8}, 1 <= q_len <= 8). Replaces the single-WG-per-head serial loop
-  // at long context (k_len >= 1024) and handles all multi-token verify passes
-  // (q_len in [2, 8]) without dequantizing K/V to bf16.
+  // {1,2,3,4,8}, 1 <= q_len <= 64 in 8-row dispatch chunks). Replaces the
+  // single-WG-per-head serial loop at long context (k_len >= 1024) and
+  // handles all multi-token verify passes without dequantizing K/V to bf16.
   // MLX_OMARCHY_SDPA_SPLIT_Q8=0/1 controls q8; MLX_OMARCHY_SDPA_SPLIT_Q4=0/1 controls q4.
   const int split_q_env = decode_path_override(
       bits_ == 4 ? "MLX_OMARCHY_SDPA_SPLIT_Q4" : "MLX_OMARCHY_SDPA_SPLIT_Q8");
@@ -43629,7 +45452,7 @@ void QuantizedSdpaDecode::eval_gpu(
       ? (split_q_env != 0)
       : (split_q_env > 0 || (split_q_env < 0 && (k_len >= 1024 || q_len >= 2)));
   const auto& q8_caps = encoder.device().capabilities();
-  if ((bits_ == 8 || bits_ == 4) && split_q_wanted && q_len >= 1 && q_len <= 8 && q8_group_ok &&
+  if ((bits_ == 8 || bits_ == 4) && split_q_wanted && q_len >= 1 && q_len <= 64 && q8_group_ok &&
       k_len > 0 && k_len < 1048577 &&
       out.strides()[1] >= 0 && out.strides()[2] >= 0 &&
       kv_heads > 0 && kv_heads <= 65535 && heads > 0 && heads <= 65535 &&
@@ -43641,8 +45464,9 @@ void QuantizedSdpaDecode::eval_gpu(
     const uint32_t nblocks =
         static_cast<uint32_t>((static_cast<size_t>(k_len) + 127u) / 128u);
     array scratch(
-        Shape{static_cast<int>(q_len), static_cast<int>(heads),
-              static_cast<int>(nblocks), hd256 ? 260 : 132},
+        Shape{static_cast<int>(std::min<int64_t>(q_len, 8)),
+              static_cast<int>(heads), static_cast<int>(nblocks),
+              hd256 ? 260 : 132},
         float32,
         nullptr,
         {});
@@ -43656,6 +45480,14 @@ void QuantizedSdpaDecode::eval_gpu(
     p1.dims = (mask != nullptr && mask->shape(2) > 1)
         ? checked_u32(mask->strides()[2], tag, out)
         : 0u;
+    // 64 packed keys, 128 mask entries, scores, maxima/sums and the PV fold.
+    constexpr uint32_t kStage64Bytes =
+        64u * 256u + (128u + 8u * 128u + 2u * 8u * 4u + 4u * 256u) * sizeof(float);
+    const bool stage64 = hd256 && bits_ == 8 && q8_group == 8u &&
+        q8_caps.max_compute_shared_memory_size >= kStage64Bytes &&
+        (omarchy::is_apple_driver_id(q8_caps.driver_id) ||
+         q8_caps.driver_id == VK_DRIVER_ID_MESA_RADV) &&
+        decode_path_override("MLX_OMARCHY_SDPA_KV8_STAGE64") != 0;
     const omarchy::ComputeKernel p1_kernel = hd256
         ? (bits_ == 4
                ? (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R1BF16Hd256
@@ -43665,7 +45497,8 @@ void QuantizedSdpaDecode::eval_gpu(
                : (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R1BF16Hd256
                   : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R2BF16Hd256
                   : q8_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd256
-                                   : omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd256))
+                  : stage64 ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R8Stage64BF16Hd256
+                            : omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd256))
         : (bits_ == 4
                ? (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R1BF16Hd128
                   : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R2BF16Hd128
@@ -43687,14 +45520,6 @@ void QuantizedSdpaDecode::eval_gpu(
         binding(vb),
         binding(scratch),
         mask != nullptr ? binding(*mask) : binding(q)};
-    encoder.dispatch_compute(
-        p1_kernel,
-        b1,
-        p1,
-        nblocks,
-        static_cast<uint32_t>(kv_heads),
-        static_cast<uint32_t>(q_len));
-
     omarchy::ComputeParams p2;
     p2.count = checked_u32(out.size(), tag, out);
     p2.matrix_m = p.matrix_m;
@@ -43716,14 +45541,55 @@ void QuantizedSdpaDecode::eval_gpu(
         binding(out),
         sinks != nullptr ? binding(*sinks) : binding(out),
         binding(scratch)};
-    encoder.dispatch_compute(
-        hd256 ? omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd256
-              : omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
-        b2,
-        p2,
-        static_cast<uint32_t>(heads),
-        static_cast<uint32_t>(q_len),
-        1u);
+
+    // Row-chunked dispatch: the SPLIT_R kernels pack <=8 query rows per
+    // workgroup, so verify windows wider than 8 rows run consecutive 8-row
+    // chunks over the same scratch tile instead of missing the Split-K
+    // admission gate entirely.
+    for (int64_t row0 = 0; row0 < q_len; row0 += 8) {
+      const uint32_t rows = checked_u32(
+          static_cast<size_t>(std::min<int64_t>(q_len - row0, 8)), tag, out);
+      omarchy::ComputeParams p1c = p1;
+      p1c.lhs_offset = checked_u32(
+          static_cast<size_t>(p1.lhs_offset) +
+              static_cast<size_t>(row0) *
+                  static_cast<size_t>(q.strides()[2]),
+          tag, out);
+      if (mask != nullptr) {
+        p1c.shape[3] = checked_u32(
+            static_cast<size_t>(p1.shape[3]) +
+                static_cast<size_t>(row0) * static_cast<size_t>(p1.dims),
+            tag, out);
+      }
+      encoder.dispatch_compute(
+          p1_kernel,
+          b1,
+          p1c,
+          nblocks,
+          static_cast<uint32_t>(kv_heads),
+          rows);
+      omarchy::ComputeParams p2c = p2;
+      p2c.output_offset = checked_u32(
+          static_cast<size_t>(p2.output_offset) +
+              static_cast<size_t>(row0) *
+                  static_cast<size_t>(p2.out_strides[2]),
+          tag, out);
+      if (sinks != nullptr) {
+        p2c.aux_size = checked_u32(
+            static_cast<size_t>(p2.aux_size) +
+                static_cast<size_t>(row0) *
+                    static_cast<size_t>(p2.out_strides[1]),
+            tag, out);
+      }
+      encoder.dispatch_compute(
+          hd256 ? omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd256
+                : omarchy::ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128,
+          b2,
+          p2c,
+          static_cast<uint32_t>(heads),
+          rows,
+          1u);
+    }
     return;
   }
 
@@ -43768,7 +45634,7 @@ uint32_t kvarn_sdpa_sg(omarchy::Device& dev) {
   auto fits = [&caps](uint32_t sg) {
     return omarchy::kvarn_sdpa_sg_fit_part(caps, sg) != 0u;
   };
-  const char* env = std::getenv("MLX_OMARCHY_KVARN_SDPA_SG");
+  const char* env = omarchy::env_str("MLX_OMARCHY_KVARN_SDPA_SG");
   const uint32_t want =
       env != nullptr && std::strcmp(env, "32") == 0
           ? 32u
@@ -44269,7 +46135,7 @@ bool ergo_fusion_caps_ok(Stream s, uint32_t min_bindings) {
   if (s.device == Device::cpu) {
     return false;
   }
-  const char* env = std::getenv("MLX_OMARCHY_ERGO_FUSE");
+  const char* env = omarchy::env_str("MLX_OMARCHY_ERGO_FUSE");
   if (env != nullptr && std::strcmp(env, "0") == 0) {
     return false;
   }
@@ -44535,6 +46401,107 @@ void ErgoPostResNorm::eval_gpu(
       1u,
       (wgs + omarchy::kMaxComputeGroupCountX - 1u) /
           omarchy::kMaxComputeGroupCountX);
+}
+
+bool RMSNormSandwich::use_fallback(Stream s) {
+  if (s.device == Device::cpu) {
+    return true;
+  }
+  // Opt-in: MLX_OMARCHY_SANDWICH_NORM=1. Otherwise the composed graph runs.
+  const char* env = omarchy::env_str("MLX_OMARCHY_SANDWICH_NORM");
+  if (env == nullptr || std::strcmp(env, "1") != 0) {
+    return true;
+  }
+  // The kernel reproduces the reduce_row.comp summation order, so it only
+  // stands in for the composed graph while that route is on.
+  if (!omarchy_row_reduce_enabled()) {
+    return true;
+  }
+  auto& dev = omarchy::device(s.device.index);
+  const auto& caps = dev.capabilities();
+  return !(
+      dev.compute().binding_limit() >= 6u && caps.storage_buffer_16bit_access &&
+      caps.shader_int16 && caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 1028u);
+}
+
+void RMSNormSandwich::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+  array& r = outputs.at(0);
+  array& out = outputs.at(1);
+  for (const auto& in : inputs) {
+    if (in.dtype() != bfloat16) {
+      omarchy::unsupported(tag + " dtype (bfloat16)", out);
+    }
+  }
+  const size_t dims = static_cast<size_t>(inputs.at(0).shape(-1));
+  if (dims < 256 || dims > 16384) {
+    omarchy::unsupported(tag + " row length (256..16384)", out);
+  }
+  const auto& caps = encoder.device().capabilities();
+  const auto& hw = encoder.device().hardware_capabilities();
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      caps,
+      true,
+      "RmsNormSandwichBF16",
+      "storage_buffer_16bit_access+shader_int16+max_wg>=256+shared>=1028",
+      hw.storage_buffer_16bit_access && hw.shader_int16 &&
+          hw.max_compute_work_group_invocations >= 256u &&
+          hw.max_compute_work_group_size[0] >= 256u &&
+          hw.max_compute_shared_memory_size >= 1028u);
+  std::array<std::optional<array>, 4> temps;
+  auto dense = [&](size_t i) -> const array& {
+    return ensure_dense(
+        inputs[i], inputs[i].flags().row_contiguous, temps[i], encoder, s);
+  };
+  const array& h = dense(0);
+  const array& residual = dense(1);
+  const array& post_w = dense(2);
+  const array& pre_w = dense(3);
+  r.set_data(allocate_omarchy(r.nbytes()));
+  out.set_data(allocate_omarchy(out.nbytes()));
+  for (const auto* a :
+       std::vector<const array*>{&h, &residual, &post_w, &pre_w, &r, &out}) {
+    encoder.add_temporary(*a);
+  }
+  auto float_bits = [](float value) {
+    uint32_t bits;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+  };
+  omarchy::ComputeParams params;
+  params.count = checked_u32(out.size(), tag, out);
+  params.reduce_size = checked_u32(dims, tag, out);
+  params.output_size = checked_u32(out.size() / dims, tag, out);
+  params.lhs_offset = checked_item_offset(h, h.size(), tag, out);
+  params.rhs_offset = checked_item_offset(residual, residual.size(), tag, out);
+  params.aux_offset = checked_item_offset(post_w, post_w.size(), tag, out);
+  params.matrix_k = checked_item_offset(pre_w, pre_w.size(), tag, out);
+  params.matrix_m = checked_item_offset(r, r.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+  params.alpha = post_eps_;
+  params.beta = pre_eps_;
+  params.shape[0] = float_bits(post_offset_);
+  params.shape[1] = float_bits(pre_offset_);
+  // mean() multiplies by this same double-rounded reciprocal.
+  params.shape[2] =
+      float_bits(static_cast<float>(1.0 / static_cast<double>(dims)));
+  params.flags =
+      (post_offset_ != 0.0f ? 1u : 0u) | (pre_offset_ != 0.0f ? 2u : 0u);
+  std::array<omarchy::ComputeBinding, 6> bindings{
+      binding(h), binding(residual), binding(post_w),
+      binding(pre_w), binding(r), binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::RmsNormSandwichBF16,
+      bindings,
+      params,
+      std::min(params.output_size, omarchy::kMaxComputeGroupCountX));
 }
 
 bool QmmQ4Top1::use_fallback(Stream s) {

@@ -123,8 +123,6 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-array-desc-use-count.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
-  < "$ROOT/patches/mlx-export-dense-constants.patch"
-patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-linalg-gpu.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-python-buffer.patch"
@@ -136,6 +134,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-bool-mask-floor.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-omarchy-metal-kernel.patch"
+# Metal safe_tanh: precise::tanh(+/-inf) returns NaN on Apple GPUs; guard the
+# argument (bit-identical for every finite input, NaN still propagates).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-metal-safe-tanh.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-gated-delta-raw-gates.patch"
 # B > 1 GDN prefill: run the batch row by row through the B = 1 fused route
@@ -285,6 +287,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # series: its context lines span edits from the earlier fast.* patches.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-greedy-high-bits.patch"
+# 2-bit Lloyd-Max LM-head screen (shaders/lmhead_q2_screen.comp). Composed
+# fallback in fast.cpp chunks the dequant+GEMV over vocab rows. Applies
+# after greedy-high-bits: its hunks anchor on that patch's additions.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-lmhead-q2-screen.patch"
 # ring data sockets: MSG_NOSIGNAL writes (a dead peer returns EPIPE instead
 # of killing the process with SIGPIPE), EINTR/EWOULDBLOCK no longer count as
 # connection errors, idle waits poll the socket instead of spinning, and the
@@ -362,6 +369,13 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-cuda-quantize-strided-input.patch"
 
+# `__shared__` is a GNU attribute macro under HIP, so a C++11 alignas placed
+# after it lands among the decl-specifiers and ROCm 7.2's clang-21 rejects it
+# (Project Maya #1864: RX 7900 XTX / gfx1100 build stop). alignas-first is
+# accepted by nvcc, HIP clang, and SYCL alike.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-cuda-fp-quantize-alignas-order.patch"
+
 # InklingRelLogitsMask on raw relative states with the rel-head norm folded in
 # (fast::inkling_rel_logits_mask_norm), so the mask does not wait for
 # InklingQkvrConvNorm. Written against the tree above; the omarchy eval and
@@ -429,6 +443,27 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # intermediate_states, and the backend/gpu Metal include guard under omarchy.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-omarchy-033-api-port.patch"
+# M2Optimizer (arXiv:2612.29715): export the overlay module from
+# mlx.optimizers; the module itself arrives via overlay/python/.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-m2-optimizer.patch"
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-q2-mixed-constants.patch"
+# LFM3 gated-delta sequential path: extra-threadgroup SLC prefetch
+# (MLX_OMARCHY_GDN_SEQ_PF=1 adds one 128-thread threadgroup per (b,hv) that
+# streams the head's q/k/v/state/g/beta into the system cache ahead of the
+# compute threadgroups). Applies last in the series: its context is the
+# fully patched gated_delta_update.cpp.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-gdn-seq-slc-prefetch.patch"
+# Gated DeltaProduct: gated_delta_update takes R (k, v, beta) steps per query
+# token (one decay before, one readout after); use_fallback gains `steps`.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-gated-delta-product.patch"
+# Fused sandwich RMSNorm: post-norm, residual add and next pre-norm in one
+# dispatch (fast::rms_norm_sandwich).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-rms-norm-sandwich.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.

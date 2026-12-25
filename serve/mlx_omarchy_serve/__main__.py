@@ -37,7 +37,7 @@ import sys
 import time
 from pathlib import Path, PurePosixPath
 
-from . import budget, catalog
+from . import budget, catalog, warm_cache
 from . import _mlxlm_server as cap_shim
 
 GiB = 1024**3
@@ -1286,14 +1286,56 @@ def approve_download(lines: list[str], *, interactive: bool, assume_yes: bool,
     return answer.strip().lower() == "yes"
 
 
+def warm_cache_gate(resolved, admission, disk_ok: bool,
+                    home: Path) -> tuple[bool, list[str]]:
+    """Warm-cache eviction at a disk-side refusal (policy: docs/serve.md).
+
+    All-or-nothing (a doomed download deletes nothing), LRU first, the
+    target repo, every pin, and every repo a live reservation mentions
+    are protected; an unreadable reservation store fails closed (evict
+    nothing). Memory refusals and local-path serves never evict.
+    Returns (disk_ok_after, evicted repo ids).
+    """
+    if disk_ok or (admission is not None and not admission.fits):
+        return disk_ok, []
+    if resolved is None or resolved.local_path is not None:
+        return disk_ok, []
+    need = disk_need_bytes(resolved)
+    if need is None:
+        return disk_ok, []
+    protected = {resolved.repo} if resolved.repo else set()
+    try:
+        for res in budget.load_reservations(home).values():
+            note = res.get("note") or ""
+            protected.update(tok for tok in note.replace("CLI launch:", " ").split()
+                             if "/" in tok)
+    except budget.BudgetError:
+        return disk_ok, []  # cannot see who is resident: evict nothing
+    evicted = warm_cache.evict_lru(hf_cache_dir(create=False), need,
+                                   warm_cache.pins_path(home), protected=protected)
+    if not evicted:
+        return disk_ok, []
+    ok, free, where = budget.disk_check(need, hf_cache_dir(create=False))
+    print(f"warm-cache eviction: removed {len(evicted)} cached model(s) "
+          f"({', '.join(sorted(evicted))}); {free / GiB:.2f} GiB free now",
+          file=sys.stderr)
+    return ok, evicted
+
+
 def cmd_serve(args, cat, home) -> int:
     (resolved, lines, admission, disk_ok, backend, module, context,
      patterns) = do_plan(args, cat, home)
     if (admission is not None and not admission.fits) or not disk_ok:
-        print("\n".join(lines), file=sys.stderr)
-        print("\nrefusing: does not fit (memory or disk); nothing was downloaded or started",
-              file=sys.stderr)
-        return 1
+        disk_ok, _evicted = warm_cache_gate(resolved, admission, disk_ok, home)
+        if (admission is not None and not admission.fits) or not disk_ok:
+            print("\n".join(lines), file=sys.stderr)
+            if not disk_ok:
+                pins = warm_cache.pins_path(home)
+                print(f"(keep a model warm by adding its repo id to {pins})",
+                      file=sys.stderr)
+            print("\nrefusing: does not fit (memory or disk); nothing was downloaded or started",
+                  file=sys.stderr)
+            return 1
 
     interactive = sys.stdin.isatty()
     if resolved.entry is not None and patterns is None and download_need_bytes(resolved):

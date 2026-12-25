@@ -81,6 +81,15 @@ float bf16_load(uint16_t bits) {
   return uintBitsToFloat(uint(bits) << 16u);
 }
 
+float load_beta(uint idx) {
+  if ((params.flags & 16u) != 0u) {
+    uint lo = uint(b_buf.v[2u * idx]);
+    uint hi = uint(b_buf.v[2u * idx + 1u]);
+    return uintBitsToFloat(lo | (hi << 16u));
+  }
+  return bf16_load(b_buf.v[idx]);
+}
+
 float bf16_word_lo(uint word) {
   return uintBitsToFloat((word & 0xffffu) << 16u);
 }
@@ -228,7 +237,7 @@ void main() {
     if (lane < C) {
       gamma_s[sg][lane] = subgroupInclusiveAdd(gv);
       beta_s[sg][lane] = lane < valid
-          ? bf16_load(b_buf.v[b_off + (t0 + lane) * hv + head])
+          ? load_beta(b_off + (t0 + lane) * hv + head)
           : 0.0f;
     }
     barrier();

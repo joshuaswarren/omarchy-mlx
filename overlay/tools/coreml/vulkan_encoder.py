@@ -1092,10 +1092,6 @@ class EncoderRunner:
         self.island_a = {s.index: (i, s, c) for i, (s, c) in enumerate(zip(scores, content))}
         self.island_a_partner = {c.index: s.index for s, c in zip(scores, content)}
         self.island_b = {s.index: (i, s) for i, s in enumerate(mask_select)}
-        # The mask select for layer i depends only on constants and the
-        # shared cond -- never on island A's output -- so island A can
-        # carry it in the same pipelined write.
-        self.island_b_layer = {i: s for i, s in enumerate(mask_select)}
         self.island_c = {o.index: (i, o) for i, o in enumerate(attn_out)}
 
         oproj_w = re.compile(
@@ -1561,43 +1557,22 @@ class EncoderRunner:
                 },
             )
         ]
-        sel_stmt = self.island_b_layer.get(layer)
-        b_pending = (
-            sel_stmt is not None
-            and "B" in self.placed
-            and not sel_stmt.done
-            and sel_stmt.names[0] not in self.values
-        )
-        if b_pending:
-            # The mask select reads only constants and the shared cond
-            # -- never island A's output -- so it rides the same
-            # pipelined write and its exec overlaps A's readback.
-            jobs.append(
-                (
-                    "island-select-8head", f"L{layer:02d}-B",
-                    self._island_b_inputs(sel_stmt, layer),
-                    {"attention_mask_9": (sel_stmt.shape, "fp16")},
-                )
-            )
         results = self.island.submit_many(jobs)
         self.values[scores_stmt.names[0]] = results[0]["attention_scores_1"]
         self.values[content_stmt.names[0]] = results[0]["matmul_0"]
         content_stmt.done = True
         self.executed += 2
         self.ane_ops += 2
-        if b_pending:
-            self.values[sel_stmt.names[0]] = results[1]["attention_mask_9"]
-            sel_stmt.done = True
-            self.executed += 1
-            self.ane_ops += 1
 
     def _run_island_b(self, stmt: Statement) -> None:
         """The -inf attention-mask select, one submit per layer.
 
-        Only reached when the select's consumer ensured it before its
-        layer's island A ran -- when A ran first, A already carried
-        the select in its pipelined write and marked the statement
-        done, so this path never re-submits.
+        The select's ``b`` operand is ``matrix_bd_*`` -- the rel-pos
+        bias chain (pad/reshape/slice/mul) rooted at this layer's
+        island-A ``attention_scores_*`` output -- so B can only run
+        after A has produced that tensor. It submits at its own
+        statement, once the chain has materialized the bias on the
+        device and the marshal has drained it.
         """
         layer, sel_stmt = self.island_b[stmt.index]
         results = self.island.submit(

@@ -40,7 +40,9 @@ def test_parameter_views_patch_is_the_same_in_both_series():
 def test_parameter_views_patch_is_applied_last_in_the_script():
     script = (ROOT / "scripts" / "apply-mlx-lm-patches.sh").read_text(encoding="utf-8")
     series = script.split("SERIES_PATCHES=(", 1)[1].split("\n)", 1)[0].split()
-    assert series[-1] == NAME
+    # parameter-views stays last among the structural patches; the single
+    # successor it permits is looptopk, whose hunks anchor on its output.
+    assert series[-2:] == [NAME, "mlx-lm-inkling2-looptopk.patch"]
     assert script.count(f"apply {NAME}") == 1
 
 

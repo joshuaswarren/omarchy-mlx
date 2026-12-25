@@ -35,12 +35,14 @@ NEW = """    def __call__(self, x) -> mx.array:
         # opt in with MLX_OMARCHY_EAGER_SWIGLU_ROWS=N (1..8). Prefill rows the
         # SG8 Q4 tile folds (MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU) take the same ops.
         rows = x.shape[-2]
-        n, k = self.gate_proj.weight.shape[0], x.shape[-1]
+        k = x.shape[-1]
         prefill_fold = (
-            rows >= 128 and n % 32 == 0 and k % 64 == 0
+            rows >= 128 and k % 64 == 0
             and (x.ndim == 2 or (x.ndim == 3 and x.shape[0] == 1))
             and getattr(self.gate_proj, "bits", None) == 4
             and getattr(self.gate_proj, "group_size", None) == 64
+            and getattr(self.up_proj, "bits", None) == 4
+            and (n := self.gate_proj.weight.shape[0]) % 32 == 0
             and self.gate_proj.weight.shape == (n, k // 8)
             and self.up_proj.weight.shape == (n, k // 8)
             and (mode := os.environ.get("MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU")) != "0"
@@ -53,6 +55,27 @@ NEW = """    def __call__(self, x) -> mx.array:
             return self.down_proj(gate * mx.sigmoid(gate) * self.up_proj(x))
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 """
+
+# The block this script installed while it read gate_proj.weight on every call, which fails
+# on a LoRA-wrapped gate_proj or up_proj: the wrapper has no weight of its own.
+PREV_UNGUARDED_NEW = NEW.replace(
+    """        k = x.shape[-1]
+        prefill_fold = (
+            rows >= 128 and k % 64 == 0
+            and (x.ndim == 2 or (x.ndim == 3 and x.shape[0] == 1))
+            and getattr(self.gate_proj, "bits", None) == 4
+            and getattr(self.gate_proj, "group_size", None) == 64
+            and getattr(self.up_proj, "bits", None) == 4
+            and (n := self.gate_proj.weight.shape[0]) % 32 == 0
+""",
+    """        n, k = self.gate_proj.weight.shape[0], x.shape[-1]
+        prefill_fold = (
+            rows >= 128 and n % 32 == 0 and k % 64 == 0
+            and (x.ndim == 2 or (x.ndim == 3 and x.shape[0] == 1))
+            and getattr(self.gate_proj, "bits", None) == 4
+            and getattr(self.gate_proj, "group_size", None) == 64
+""",
+)
 
 # The block this script installed before prefill rows could take the SG8 tile.
 PREV_ROWS_NEW = """    def __call__(self, x) -> mx.array:
@@ -110,7 +133,7 @@ if MARKER in text:
     if NEW in text and ROWS_LINE in text:
         print("already patched:", path)
         sys.exit(0)
-    for prev in (PREV_ROWS_NEW, PREV8_NEW, PREV_NEW):
+    for prev in (PREV_UNGUARDED_NEW, PREV_ROWS_NEW, PREV8_NEW, PREV_NEW):
         if text.count(prev) == 1:
             new_text = text.replace(prev, NEW, 1)
             if ROWS_LINE not in new_text:

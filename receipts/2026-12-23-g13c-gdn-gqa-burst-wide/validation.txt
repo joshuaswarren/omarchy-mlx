@@ -1,0 +1,27 @@
+== parity seeds=4 layers=24
+hv/hk=32 16 flags=8 final_ rc=0 identical=8/8
+hv/hk=32 16 flags=8 probe_ rc=0 identical=8/8
+hv/hk=32 16 flags=520 final_ rc=0 identical=8/8
+hv/hk=32 16 flags=520 probe_ rc=0 identical=8/8
+hv/hk=16 16 flags=8 final_ rc=0 identical=8/8
+hv/hk=16 16 flags=8 probe_ rc=0 identical=8/8
+hv/hk=16 16 flags=520 final_ rc=0 identical=8/8
+hv/hk=16 16 flags=520 probe_ rc=0 identical=8/8
+hv/hk=48 16 flags=8 final_ rc=0 identical=8/8
+hv/hk=48 16 flags=8 probe_ rc=0 identical=8/8
+hv/hk=48 16 flags=520 final_ rc=0 identical=8/8
+hv/hk=48 16 flags=520 probe_ rc=0 identical=8/8
+== broken builds
+order REJECTED
+zero REJECTED
+state REJECTED
+walk_index REJECTED
+walk_order REJECTED
+== GDN unit tests, one process per case
+cases passed=18 failed=0
+== 9B route and tokens
+0.33.0.dev202612230932+lab.c9564917 0.32.0 Apple M1 Max (G13C C0)
+mode 0 ids 150f4097e92e57a1 loop=792 burst=0 wide=0
+mode 1 ids 150f4097e92e57a1 loop=0 burst=792 wide=0
+mode 2 ids 150f4097e92e57a1 loop=0 burst=0 wide=792
+mode default ids 150f4097e92e57a1 loop=0 burst=0 wide=792

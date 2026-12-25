@@ -642,7 +642,7 @@ class GpuProfiler {
   }
 
   void open_output(const Device& device) {
-    const char* path = std::getenv("MLX_OMARCHY_GPU_PROFILE");
+    const char* path = omarchy::env_str("MLX_OMARCHY_GPU_PROFILE");
     if (path == nullptr || path[0] == '\0') {
       return;
     }
@@ -652,7 +652,7 @@ class GpuProfiler {
           stderr, "[prof] cannot open MLX_OMARCHY_GPU_PROFILE path %s\n", path);
       return;
     }
-    const char* dispatch_env = std::getenv("MLX_OMARCHY_GPU_PROFILE_DISPATCH");
+    const char* dispatch_env = omarchy::env_str("MLX_OMARCHY_GPU_PROFILE_DISPATCH");
     dispatch_enabled_ =
         dispatch_env == nullptr || std::strcmp(dispatch_env, "0") != 0;
     valid_bits_ = device.capabilities().queue_timestamp_valid_bits;
@@ -667,7 +667,7 @@ class GpuProfiler {
     }
     device_ = device.handle();
     host_t0_ = host_ns();
-    const char* label = std::getenv("MLX_OMARCHY_GPU_PROFILE_LABEL");
+    const char* label = omarchy::env_str("MLX_OMARCHY_GPU_PROFILE_LABEL");
     emitf("{\"k\":\"meta\",\"device\":\"%s\",\"period_ns\":%.6f"
           ",\"valid_bits\":%u,\"pool\":%u,\"label\":\"%s\",\"host_t0\":%"
           PRIu64 ",\"wheel\":\"%s\",\"tag\":\"%s\"}\n",

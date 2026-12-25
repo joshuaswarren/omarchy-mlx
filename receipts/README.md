@@ -368,5 +368,27 @@ receipt standard.
 - [2026-12-12-w95-g16g-rsi1-r2](2026-12-12-w95-g16g-rsi1-r2/) — G16G (base M4, J604) RSI-1 round 2 — coopmat8 rel-attn capability PASS, perf cells memory-walled
 - [2026-12-12-w95-g16g-rsi1-r3](2026-12-12-w95-g16g-rsi1-r3/) — G16G (base M4, J604) RSI-1 round 3 — 10-cell env sweep, all bit-exact, no new admissions
 - [2026-12-12-inkling2-mtp-m5-abba](2026-12-12-inkling2-mtp-m5-abba/) — Inkling-2-Mini MTP draft+verify on M5 Max (G17C): greedy-exact verify, ABBA decode 0.7698x
+- [2026-12-17-g13c-9b-decode-profile-screen](2026-12-17-g13c-9b-decode-profile-screen/) — G13C (Apple M1 Max) Qwen3.8-9B-4bit decode: kernel profile and env-arm screen, 2026-12-17
+- [2026-12-17-g18g-batch-work-ladder](2026-12-17-g18g-batch-work-ladder/) — G18G (Apple M6): MLX_OMARCHY_BATCH_WORK ladder on Qwen3-8B-4bit, 2026-12-17
+- [2026-12-17-vibe-g18g-decode-kernel-screen](2026-12-17-vibe-g18g-decode-kernel-screen/) — G18G decode kernel lever hunt — all geometry/load levers FALSIFIED, no env lever moved decode (receipts-only)
+- [2026-12-17-vibe-rx9070-r29-gdn-dvsplit2](2026-12-17-vibe-rx9070-r29-gdn-dvsplit2/) — RX 9070 2-way Dv-split GDN decode (GDN_DVSPLIT2): raw legs; gate not met, see the .md of the same name
+- [2026-12-22-r97-m1max-4b-concurrency](2026-12-22-r97-m1max-4b-concurrency/) — R97 — batch decode concurrency on 16-inch M1 Max (G13C) 4B (N=8)
 - [r98-kv-footprint](r98-kv-footprint/) — R98: KV-cache memory footprint per ctx, Qwen3-4B-Instruct-2507-4bit
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05
+- [2026-12-21-w7w-rx9070-env-lever-probes](2026-12-21-w7w-rx9070-env-lever-probes.md) — w7w: RX 9070 env-lever census tail — MIDSB wash, GDN_DVSPLIT regressive, TOP1_GEMV unreachable, PROLOGUE_NORM wash (w7w)
+- [2026-12-21-w7w-rx9070-sealkv-prokv](2026-12-21-w7w-rx9070-sealkv-prokv.md) — w7w: SealKV PRO-KV (pre-RoPE mean removal) on RX 9070 — 0-ULP default path, -21.6% K recon error @4-bit, ABBA decode parity (w7w)
+- [2026-12-21-rx9070-sdpa-online-hd256](2026-12-21-rx9070-sdpa-online-hd256.md) — w7w: RX 9070 (RADV GFX1201) SdpaDecodeOnline HD=256 admission, cap 648 (early crossover measured on Qwen3.8-9B outgate)
+- [2026-12-21-w7w-rx9070-env-lever-sweep-2](2026-12-21-w7w-rx9070-env-lever-sweep-2.md) — w7w: RX 9070 env-lever sweep 2 — 44-lever probe census (12 fire), all firers falsified at ctx2048; SDPA_ONEDISP +7.1% is the worst regression (w7w)
+- [2026-12-21-g18g-sdpa-online-long-context](2026-12-21-g18g-sdpa-online-long-context/) — G18G (Apple M6): one-dispatch decode SDPA through 8448 keys, +5.4% to +8.6% decode past 2304 keys on Qwen3-4B and Qwen3-8B
+- [2026-12-23-g13c-recur8-r2](2026-12-23-g13c-recur8-r2/) — M1 Max (G13C): two-row GDN prefill by default, +0.8% to +2.5% prefill, bit-identical
+- [2026-12-23-g14c-recur8-r2](2026-12-23-g14c-recur8-r2/) — M2 Max (G14C): two-row GDN prefill by default, +0.7% to +2.5% prefill, bit-identical
+- [2026-12-23-g13c-gdn-gqa-conv-burst](2026-12-23-g13c-gdn-gqa-conv-burst/) — M1 Max (G13C): GDN decode loads its conv taps in one burst, kernel -20%, Qwen3.8-9B decode +1.4%, bit-identical
+- [2026-12-23-g13c-gdn-gqa-burst-wide](2026-12-23-g13c-gdn-gqa-burst-wide/) — M1 Max (G13C): 32-word state walks while value heads <= GPU cores, kernel -10%, Qwen3.8-9B decode +0.39%, bit-identical
+- [2026-12-24-g13c-norm-add-norm](2026-12-24-g13c-norm-add-norm/) — M1 Max (G13C): norm, residual add and next norm in one dispatch, Gemma-4 E2B decode +10%, bit-identical
+- [2026-12-23-gated-delta-product](2026-12-23-gated-delta-product/) — Fused Gated DeltaProduct with a rectangular state
+- [2026-12-23-g13c-causal-attention-screen](2026-12-23-g13c-causal-attention-screen/) — M1 Max (G13C): the default causal prefill attention kernel (`Q_CHUNK=8`) beats the 16-panel and the Steel kernel by about 20%
+- [2026-12-23-g13g-sdpa-prefill-plain-kv](2026-12-23-g13g-sdpa-prefill-plain-kv/) — 13-inch M1 (G13G): causal prefill attention with plain K and V reads, kernel +36% to +45%, whole prompts up to +13%, bit-identical
+- [2026-12-23-nvfp4-lanes-precise-scale](2026-12-23-nvfp4-lanes-precise-scale.md) — nvfp4 lanes gather: `precise` output scale, fixes the unstable CI case experts-conv-res-fold (about 5% of random inputs on lavapipe)
+- [2026-12-23-w12-g13g-swiglu-r1-4b](2026-12-23-w12-g13g-swiglu-r1-4b.md) — G13G (Apple M1): SwiGLU R1S8W2 at the R2S19 shapes (N % 1216 == 0) — median per-pair +1.49% but the 20-pair CI includes 0 (p=0.058); the 40-pair settle run never landed so admission is opt-in only (`MLX_OMARCHY_SWIGLU_R1=1`) (w12)
+- [2026-12-23-w12-g13g-sdpa-maxkeys-4b](2026-12-23-w12-g13g-sdpa-maxkeys-4b.md) — G13G (Apple M1): SDPA_ONLINE_MAX_KEYS probed from above — env-forced 8448 at a 4261-key prompt shows no gain (5/8 pairs for the 2304 cap, pair median -1.97%, bit-identical ids); cap stays (w12)
+- [2026-12-23-r97-jw16-4b-concurrency](2026-12-23-r97-jw16-4b-concurrency/) — w73: jw16 4B N=8 batch decode does not scale on G13C Vulkan — 1.02× client-wall basis / 0.93× eval-basis aggregate; concurrent slots (launch span 0.24 s, release span 0.74 s); GPU busy ~13.7 s of the 28.5 s window, cause of the idle fraction unmeasured (w18-audited)

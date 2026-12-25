@@ -11,6 +11,8 @@
 #include <cstring>
 #include <string>
 
+#include "env.h"
+
 namespace mlx::core::omarchy {
 
 // Experimental direct W2 gather geometry for the measured single-token down projection.
@@ -20,7 +22,7 @@ inline bool gather_nvfp4_direct_r8(
       device_name.find("G17C") == std::string::npos) {
     return false;
   }
-  const char* env = std::getenv("MLX_OMARCHY_GATHER_FP4_DOWN_R8");
+  const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_FP4_DOWN_R8");
   return env != nullptr && std::strcmp(env, "1") == 0;
 }
 
@@ -48,7 +50,7 @@ inline size_t gather_qmm_tile_coopmat16_fp_min_rows_per_expert(
 // on for G17C only; MLX_OMARCHY_INKLING_PREDOWN_PREFILL=gemm restores
 // pre + GEMM and =token forces the fused op on any part. Pure.
 inline bool inkling_predown_prefill_fused_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_INKLING_PREDOWN_PREFILL");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_PREDOWN_PREFILL");
       env != nullptr && env[0] != '\0') {
     return std::strcmp(env, "gemm") != 0;
   }
@@ -66,7 +68,7 @@ inline bool inkling_predown_prefill_fused_part(const std::string& device_name) {
 // unchanged. Default on for G17C only; MLX_OMARCHY_GATHER_QMM_FP_TILE_M=64
 // forces it on and =128 off on any part. Pure.
 inline bool gather_qmm_fp_tile_m64_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP_TILE_M");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP_TILE_M");
       env != nullptr && env[0] != '\0') {
     return std::strcmp(env, "64") == 0;
   }
@@ -82,7 +84,7 @@ inline bool gather_qmm_fp_tile_m64_part(const std::string& device_name) {
 // or off on any part. The caller still requires K % 64 == 0 and 32 KiB of
 // shared memory. Pure.
 inline bool gather_qmm_fp_tile_k64_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP_TILE_K");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP_TILE_K");
       env != nullptr && env[0] != '\0') {
     return std::strcmp(env, "64") == 0;
   }
@@ -96,7 +98,7 @@ inline bool gather_qmm_fp_tile_k64_part(const std::string& device_name) {
 // GEMM route at step 128 costs about 0.13 ms per dispatch. Other parts keep
 // 128. MLX_OMARCHY_INKLING_ROUTER_COOPMAT_MIN_ROWS=<n> pins it on any part. Pure.
 inline size_t inkling_router_coopmat_min_rows(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_INKLING_ROUTER_COOPMAT_MIN_ROWS");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_INKLING_ROUTER_COOPMAT_MIN_ROWS");
       env != nullptr && env[0] != '\0') {
     char* end = nullptr;
     const unsigned long long v = std::strtoull(env, &end, 10);
@@ -122,12 +124,51 @@ inline constexpr size_t kQmmPrefillM64MaxRows = 128u;
 inline bool qmm_prefill_q4_tile_m64_part(
     const std::string& device_name,
     size_t rows) {
-  if (const char* env = std::getenv("MLX_OMARCHY_QMM_PREFILL_TILE_M");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_PREFILL_TILE_M");
       env != nullptr && env[0] != '\0') {
     return std::strcmp(env, "64") == 0;
   }
   return device_name.find("G17C") != std::string::npos &&
       rows <= kQmmPrefillM64MaxRows;
+}
+
+// RADV GFX1201 (RDNA4, RX 9070, Mesa 26.3.1) specialized Q4 128x128x32
+// cooperative-matrix prefill kernels (QmmPrefillQ4Coopmat16NaxV2M128K32Radv{F16,BF16}):
+// 20,480 B LDS (3 workgroups/CU vs 2 WGs/CU on 64 KiB CU LDS; 2-way
+// bank-conflict-free stride 36), packed uint32 sX/sW staging with ubyte0..3 Q4
+// extraction, unbranched WMMA loop, and 64-K scale/bias reuse. Default ON for
+// RADV GFX1201 with zero opt-in flags; 0-ULP bit-exact to
+// QmmPrefillQ4Coopmat16NaxV2M128K32{F16,BF16}. Pure.
+inline bool qmm_prefill_q4_nax_v2_radv_default_part(
+    const std::string& device_name) {
+  return device_name.find("RADV GFX1201") != std::string::npos;
+}
+
+// RADV GFX1201 (RDNA4, RX 9070, Mesa 26.3.1) specialized expert-aligned Q4
+// 16x16x16 cooperative-matrix affine MoE prefill kernels
+// (GatherQmmTileAffineQ4Coopmat16V2M{64,128}K32Radv{F16,BF16}):
+// expert-aligned chunk partitioning (WIN = TILE_M / 2 windows, eliminating
+// fixed-tile boundary splits across experts), 15,872 B LDS for TM=64 and 20,480 B LDS for
+// TM=128 with 2-way bank-conflict-free stride 36, packed uint32 sX/sW staging,
+// ubyte0..3 Q4 extraction, 1x8 (TM=64) / interleaved 2x4 (TM=128) subgroup
+// layouts, and branchless clamped-X 64-K scale/bias reuse. Default ON for RADV
+// GFX1201 with zero opt-in flags; 0-ULP bit-exact to
+// GatherQmmTileAffineQ4Coopmat16V2M{64,128}K32{F16,BF16}. Pure.
+inline bool gather_qmm_tile_affine_q4_v2_radv_default_part(
+    const std::string& device_name) {
+  return device_name.find("RADV GFX1201") != std::string::npos;
+}
+
+// Minimum average rows per expert (index_count / tile_experts) for unforced
+// affine 16x16x16 cooperative-matrix MoE prefill (used identically in both
+// GatherQMM dispatch and fused GatherQMM+SwiGLU prefill yield). RADV GFX1201's
+// expert-aligned 1x8 TM=64 RADV tile activates all 8 subgroups even at
+// run_len <= 16 and eliminates fixed-tile boundary splits, beating the
+// per-row decode GEMV fallback down to 6 rows/expert (+20% at 6 r/e, +235%
+// on real 115-token 7.7 r/e MoE tail chunks). Every other part keeps 8. Pure.
+inline size_t gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
+    const std::string& device_name) {
+  return device_name.find("RADV GFX1201") != std::string::npos ? 6u : 8u;
 }
 
 // Largest average rows per expert (index_count over the leading weight batch)
@@ -147,7 +188,7 @@ inline bool qmm_prefill_q4_tile_m64_part(
 // any part. Pure.
 inline size_t gather_qmm_fp4_group4_prefill_max_rows_per_expert(
     const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_GATHER_QMM_FP4_GROUP4_PREFILL_RPE");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_FP4_GROUP4_PREFILL_RPE");
       env != nullptr && env[0] != '\0') {
     char* end = nullptr;
     const unsigned long long v = std::strtoull(env, &end, 10);
@@ -191,7 +232,7 @@ inline bool norm_apple_shape_selected(
 inline bool norm_apple_all_rows_part(
     const std::string& device_name,
     size_t row_length) {
-  if (const char* env = std::getenv("MLX_OMARCHY_NORM_APPLE_ALL_ROWS");
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_NORM_APPLE_ALL_ROWS");
       env != nullptr && env[0] != '\0') {
     return std::strcmp(env, "0") != 0;
   }

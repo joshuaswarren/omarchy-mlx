@@ -16,6 +16,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "serve"))
@@ -506,15 +507,10 @@ class PreEvalTests(unittest.TestCase):
 
         fake_mx = types.SimpleNamespace(eval=lambda *a: evals.append(a))
         fake_pkg = types.ModuleType("mlx")
-        real_core = sys.modules.get("mlx.core")
-        real_pkg = sys.modules.get("mlx")
-        sys.modules["mlx"] = fake_pkg
-        sys.modules["mlx.core"] = fake_mx
-        self.addCleanup(sys.modules.pop, "mlx.core", None)
-        self.addCleanup(sys.modules.pop, "mlx", None)
-        for name, real in (("mlx.core", real_core), ("mlx", real_pkg)):
-            if real is not None:
-                self.addCleanup(sys.modules.__setitem__, name, real)
+        # puts the real modules back: importing mlx.core twice aborts Python
+        patcher = mock.patch.dict(sys.modules, {"mlx": fake_pkg, "mlx.core": fake_mx})
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
         class FakeGen:
             def __init__(self, script):
@@ -770,6 +766,102 @@ class YieldControlBodyTests(unittest.TestCase):
                        b'"ack_timeout": null}'),
             (200, {"released": True}))
         self.assertFalse(self.gate._desire)
+
+
+class ReadyWeightsTests(unittest.TestCase):
+    """/health says ready only when every weight is in memory. Upstream loads
+    on the generation thread while HTTP already answers, and evaluates only
+    model.parameters(), which leaves out underscore-named arrays."""
+
+    def _provider(self, load):
+        class ModelProvider:
+            model = None
+            _load = load
+
+        captured = {}
+
+        def run(host, port, response_generator, server_class=None, handler_class=None):
+            captured["handler"] = handler_class
+
+        mod = types.SimpleNamespace(ThreadingHTTPServer=object, APIHandler=FakeHandler,
+                                    ModelProvider=ModelProvider, _run_http_server=run)
+        shim.install_ready_weights(mod)
+        shim.install_health_route(mod)
+        mod._run_http_server(1, 2, None)
+        provider = ModelProvider()
+
+        def ready():
+            gen = FakeGenerator("some/model")
+            gen.model_provider = provider
+            h = captured["handler"](gen)
+            h.path = "/health"
+            h.do_GET()
+            return json.loads(h.wfile.getvalue())["ready"]
+
+        return provider, ready
+
+    def _mlx(self, evaluate):
+        core = types.SimpleNamespace(eval=evaluate)
+        return mock.patch.dict(sys.modules, {"mlx": types.SimpleNamespace(core=core), "mlx.core": core})
+
+    def test_ready_follows_the_evaluation_of_the_whole_model(self):
+        seen = []
+
+        def load(self, path, adapter_path=None, draft_model_path=None):
+            self.model, self.draft_model = f"model {path}", draft_model_path
+
+        provider, ready = self._provider(load)
+        self.assertFalse(ready())
+        with self._mlx(lambda *models: seen.append((models, ready()))):
+            provider._load("a", draft_model_path="draft")
+        self.assertEqual(seen, [(("model a", "draft"), False)])
+        self.assertTrue(ready())
+
+    def test_real_mlx_loads_underscore_arrays_too(self):
+        try:
+            import mlx.core as mx
+            from mlx import nn
+            mx.eval(mx.zeros(1))
+        except (ImportError, RuntimeError) as exc:
+            self.skipTest(f"no working mlx: {exc}")
+        count = 1 << 20  # 4 MiB of float32
+
+        class Layer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = mx.ones((count,)) * 2
+                self._private = mx.ones((count,)) * 3
+
+        class Model(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers = [Layer()]
+                self._hidden = Layer()
+
+        def load(self, path):
+            self.model = Model()
+            mx.eval(self.model.parameters())  # what upstream load() does
+
+        provider, ready = self._provider(load)
+        before = mx.get_active_memory()
+        provider._load("m")
+        mx.synchronize()
+        self.assertGreaterEqual(mx.get_active_memory() - before, 4 * 4 * count)
+        self.assertTrue(ready())
+
+    def test_a_failed_reload_is_not_ready(self):
+        def load(self, path):
+            if path == "bad":
+                raise RuntimeError("no such model")
+            self.model = path
+
+        provider, ready = self._provider(load)
+        with self._mlx(lambda *models: None):
+            provider._load("good")
+            self.assertTrue(ready())
+            with self.assertRaises(RuntimeError):
+                provider._load("bad")
+        self.assertFalse(ready())
 
 
 class HealthTpsTests(unittest.TestCase):

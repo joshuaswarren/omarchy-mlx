@@ -1,20 +1,23 @@
 """The NVFP4 gather's lanes default per part.
 
-The M5 Max (G17C) takes the W2 family: the lanes gather kernels are not
-row-count bit-exact - gather_qmm_nvfp4_group4_lanes emits two bit
-families per launch (grouped cells vs singleton cells), so a row's
-result depends on expert sharing, which compounds in conv state across
-verify rounds and breaks MTP greedy-exactness on nvfp4 (oQ4e diverged
-at index 41). W2 also measured faster on the 2026-12-15 oQ4e decode A/B
-(69.56 vs 68.51 tok/s), superseding the 2026-12-11 lanes-16 pin taken on
-the 4bit quant. The M1 Max (G13C) and G13D keep lanes-8. The G17C Group4
-site (index_count>=16 gather shapes: prefill and MTP draft-verify
-batches) follows the direct-site mode for the same reason; G13G keeps
-its Group4 lanes-8 exception. The fused-SwiGLU and combine gather sites
-keep G17C on the W2 path: those sites were not re-measured on the part.
+The M5 Max (G17C) takes the row-exact lanes-8 family on the direct and
+Group4 sites. The older lanes kernels were not row-count bit-exact:
+gather_qmm_nvfp4_group4_lanes emitted two bit families per launch
+(grouped cells vs singleton cells), so a row's result depended on expert
+sharing and broke MTP greedy-exactness on nvfp4 (oQ4e diverged at index
+41), which is why G17C used the W2 family from 2026-12-15. The L8R2 +
+Group4L8S8R2 pair matches the R2 reduction across M=1 and M=2..8 and
+measured 0 uint16 bit diffs on both Inkling-2-Mini-4bit and
+Inkling-2-Mini-oQ4e-mtp (receipts/2026-12-19-g17c-inkling-m5-130tps.md).
+The M1 Max (G13C) and G13D keep lanes-8. The G17C Group4 site
+(index_count>=16 gather shapes: prefill and MTP draft-verify batches)
+follows the direct-site mode; G13G keeps its Group4 lanes-8 exception.
+The fused-SwiGLU and combine gather sites keep G17C on the W2 path:
+those sites were not re-measured on the part.
 
-This pins that at every NVFP4 dispatch site: no site names G17C, the
-direct decision keeps G13C/G13D on lanes-8, every site keeps the env
+This pins that at every NVFP4 dispatch site: only the direct decision
+names G17C (with G13C/G13D, on lanes-8), the SwiGLU and combine sites
+stay off it, every site keeps the env
 override, and the Group4 site can still be steered independently. The
 direct site's decision lives in nvfp4_direct_lanes_mode, which the
 expert output GEMM conv-res fold shares.
@@ -48,9 +51,9 @@ def test_nvfp4_lanes_default_sites():
     direct, swiglu, combine = (m.group(1) for m in matches)
     assert "nvfp4_direct_lanes_mode(" in direct, direct
     direct = _direct_decision(text)
-    # No G17C pin: the part resolves to the W2 (32) default because the
-    # lanes kernels are not row-count bit-exact (oQ4e MTP verify).
-    assert '"G17C"' not in direct, direct
+    # G17C takes lanes-8 with the R2 Group4 kernel: row-exact across
+    # M=1..8 (see the module docstring).
+    assert '"G17C"' in direct, direct
     assert '"G13C"' in direct, direct
     assert '"G13D"' in direct, direct
     assert re.search(r"\?\s*8\s*:\s*32", direct), direct
@@ -72,9 +75,8 @@ def test_g17c_group4_pin_yields_to_env():
     m = re.search(r"int fp4_g4_lanes_mode =(.*?);", text, re.DOTALL)
     assert m, "fp4_g4_lanes_mode site not found"
     block = m.group(1)
-    # No G17C pin: the Group4 site follows the direct-site mode (W2
-    # default) because the lanes Group4 kernel is not row-count
-    # bit-exact with the direct lanes kernels. G13G keeps lanes-8.
+    # No G17C pin here: the Group4 site follows the direct-site mode.
+    # G13G keeps lanes-8.
     assert '"G17C"' not in block, block
     assert re.search(
         r'"G13G".*?\?\s*8\s*:\s*fp4_lanes_mode', block, re.DOTALL

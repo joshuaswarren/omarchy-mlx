@@ -1,0 +1,283 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused MoE down-projection GatherQMM(Q4, gs={32,64,128}, m==1, bf16) +
+// weighted expert sum (InklingMoeCombine / ReduceSum) + optional
+// MoeSharedResidual (flags & 32u) + optional HcInject (flags & 64u).
+//
+// Zero shared memory, zero workgroup barriers, 2 rows/subgroup x 4 subgroups
+// = 128 threads (8 columns/WG; 256 WGs at N=2048 = 6.4 WGs/core on 40-core
+// M5 Max). Keeps register pressure well under the 104-GPR AGX occupancy cliff
+// (89 GPRs, 1024 threads/core, 0 scratch) while amortizing x loads across
+// 2 columns/subgroup and parallelizing HcInject across subgroup lanes.
+//
+// Preserves 0-ULP bit-exact parity with the unfused chain:
+//   1. GatherQmmQ4W2R4S8BF16 exact Q4_QUAD_ACC + MIDSB + subgroupAdd order,
+//      rounded through bf16 per expert.
+//   2. InklingMoeCombineBF16 exact left-to-right f32 accumulation of
+//      precise (bf16_expert * weight) products, rounded to bf16.
+//   3. Optional MoeSharedResidualBF16 exact double-rounded bf16
+//      residual + bf16(expert * bf16(sigmoid(gate))).
+//   4. Optional HcInjectBF16 exact double-rounded bf16
+//      hyper[s] + bf16(x * inject[s]) for s in 0..hc-1 (parallel across lanes).
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifndef WSUM_SUBGROUPS
+#define WSUM_SUBGROUPS 4u
+#endif
+const uint WSUM_ROWS = 2u;
+const uint SUBGROUPS = uint(WSUM_SUBGROUPS);
+const uint WSUM_COLS_PER_WG = SUBGROUPS * WSUM_ROWS;
+layout(local_size_x = WSUM_SUBGROUPS * 32) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX { uvec4 values[]; } input_x;
+layout(set = 0, binding = 1, std430) readonly buffer Scales { uint16_t values[]; } scales;
+layout(set = 0, binding = 2, std430) readonly buffer InputW { uvec2 values[]; } input_w;
+layout(set = 0, binding = 3, std430) writeonly buffer Output { uint16_t values[]; } output_data;
+layout(set = 0, binding = 4, std430) readonly buffer Biases { uint16_t values[]; } biases;
+layout(set = 0, binding = 5, std430) readonly buffer LhsIndex { uint values[]; } lhs_index;
+layout(set = 0, binding = 6, std430) readonly buffer RhsIndex { uint values[]; } rhs_index;
+layout(set = 0, binding = 7, std430) readonly buffer RouterWeights { uint16_t values[]; } router_weights;
+layout(set = 0, binding = 8, std430) readonly buffer SharedExpert { uint16_t values[]; } shared_expert;
+layout(set = 0, binding = 9, std430) readonly buffer SharedGate { uint16_t values[]; } shared_gate;
+layout(set = 0, binding = 10, std430) readonly buffer HyperIn { uint16_t values[]; } hyper_in;
+layout(set = 0, binding = 11, std430) readonly buffer InjectIn { uint16_t values[]; } inject_in;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;    // group_size (32, 64, 128)
+  uint output_size;
+  uint lhs_offset;     // x u16 offset (multiple of 8)
+  uint rhs_offset;     // w u32 offset (even)
+  uint output_offset;  // out u16 offset
+  uint aux_size;       // router weights element offset (f32 if flags&2 else u16)
+  uint aux_offset;     // shared_gate u16 offset (when flags & 32)
+  uint matrix_m;       // hc streams (when flags & 64)
+  uint matrix_n;       // D (output columns)
+  uint matrix_k;       // K (input dim, multiple of 64)
+  uint flags;          // bit 0: wsum, bit 1: w_is_f32, bit 2: prod_round_bf16,
+                       // bit 3: lhs_ident, bit 4: lhs_zero,
+                       // bit 5 (32): shared_residual, bit 6 (64): hc_inject
+  float alpha;
+  float beta;
+  uint dims;           // top_k
+  uint shape[4];       // [0]=m_tokens, [1]=shared_expert u16 off, [2]=scales u16 off, [3]=biases u16 off
+  uint in_strides[4];  // [0]=lhs u32 off, [1]=hyper u16 off, [2]=inject u16 off, [3]=inject row stride
+  uint out_strides[4]; // [0]=rhs u32 off
+} params;
+
+float bf16_load(uint16_t v) {
+  return uintBitsToFloat(uint(v) << 16u);
+}
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16u) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u);
+}
+
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  float x0 = uintBitsToFloat(((lo) & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((lo) & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((hi) & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((hi) & 0xFFFF0000u);
+
+#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
+#define Q4_NIB(p, shift) \
+  (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
+#define Q4_QUAD_ACC(p, x0, x1, x2, x3, dst) { \
+  uint _pv = (p); \
+  dst += fma((x3), Q4_NIB(_pv, 12u), \
+      fma((x2), Q4_NIB(_pv, 8u), \
+          fma((x1), Q4_NIB(_pv, 4u), \
+              (x0) * Q4_NIB(_pv, 0u)))); \
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg_in_wg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint k = params.matrix_k;
+  uint n = params.matrix_n;
+  uint pairs_per_row = k >> 4u;
+  uint group_shift =
+      (params.reduce_size == 32u) ? 1u : ((params.reduce_size == 128u) ? 3u : 2u);
+  uint groups_per_row = pairs_per_row >> group_shift;
+  uint g_step = 32u >> group_shift;
+  uint w_base_pair = params.rhs_offset >> 1u;
+  uint g0 = lane >> group_shift;
+  uint sb_delta = params.shape[3] - params.shape[2];
+
+  uint top_k = params.dims;
+  uint m_tokens = params.shape[0];
+  uint wg_per_tok = (n + WSUM_COLS_PER_WG - 1u) / WSUM_COLS_PER_WG;
+  uint total_wgs = m_tokens * wg_per_tok;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  if (wg_idx >= total_wgs) {
+    return;
+  }
+  uint tok = wg_idx / wg_per_tok;
+  uint col0 = (wg_idx - tok * wg_per_tok) * WSUM_COLS_PER_WG + sg_in_wg * WSUM_ROWS;
+  uint col_count = (col0 < n) ? min(WSUM_ROWS, n - col0) : 0u;
+  bool w_is_f32 = (params.flags & 2u) != 0u;
+  bool prod_round_bf16 = (params.flags & 4u) != 0u;
+  bool lhs_ident = (params.flags & 8u) != 0u;
+  bool lhs_zero = (params.flags & 16u) != 0u;
+
+  precise float out_acc0 = 0.0;
+  precise float out_acc1 = 0.0;
+
+  for (uint e = 0u; e < top_k; ++e) {
+    uint idx = tok * top_k + e;
+    uint lhs = lhs_ident
+        ? idx
+        : (lhs_zero ? 0u : lhs_index.values[params.in_strides[0] + idx]);
+    uint rhs = rhs_index.values[params.out_strides[0] + idx];
+    uint c0 = min(col0, n - 1u);
+    uint c1 = min(col0 + 1u, n - 1u);
+    uint row0 = rhs * n + c0;
+    uint row1 = rhs * n + c1;
+    uint wp0 = w_base_pair + row0 * pairs_per_row + lane;
+    uint wp1 = w_base_pair + row1 * pairs_per_row + lane;
+    uint sp0 = params.shape[2] + row0 * groups_per_row + g0;
+    uint sp1 = params.shape[2] + row1 * groups_per_row + g0;
+    uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane << 1u);
+    precise float acc0 = 0.0;
+    precise float acc1 = 0.0;
+    for (uint p = lane; p < pairs_per_row; p += 32u) {
+      uvec2 wv0 = input_w.values[wp0]; wp0 += 32u;
+      uvec2 wv1 = input_w.values[wp1]; wp1 += 32u;
+      uvec4 xa = input_x.values[xp];
+      uvec4 xb = input_x.values[xp + 1u];
+      xp += 64u;
+      precise float input_sum = 0.0;
+      precise float dot0 = 0.0;
+      precise float dot1 = 0.0;
+      {
+        UNPACK_X4(xa.x, xa.y, x0, x1, x2, x3)
+        input_sum += ((x0 + x1) + x2) + x3;
+        Q4_QUAD_ACC(wv0.x, x0, x1, x2, x3, dot0)
+        Q4_QUAD_ACC(wv1.x, x0, x1, x2, x3, dot1)
+      }
+      {
+        UNPACK_X4(xa.z, xa.w, x0, x1, x2, x3)
+        input_sum += ((x0 + x1) + x2) + x3;
+        Q4_QUAD_ACC(wv0.x >> 16u, x0, x1, x2, x3, dot0)
+        Q4_QUAD_ACC(wv1.x >> 16u, x0, x1, x2, x3, dot1)
+      }
+      float sc0 = bf16_load(scales.values[sp0]);
+      float bi0 = bf16_load(biases.values[sp0 + sb_delta]);
+      sp0 += g_step;
+      float sc1 = bf16_load(scales.values[sp1]);
+      float bi1 = bf16_load(biases.values[sp1 + sb_delta]);
+      sp1 += g_step;
+      {
+        UNPACK_X4(xb.x, xb.y, x0, x1, x2, x3)
+        input_sum += ((x0 + x1) + x2) + x3;
+        Q4_QUAD_ACC(wv0.y, x0, x1, x2, x3, dot0)
+        Q4_QUAD_ACC(wv1.y, x0, x1, x2, x3, dot1)
+      }
+      {
+        UNPACK_X4(xb.z, xb.w, x0, x1, x2, x3)
+        input_sum += ((x0 + x1) + x2) + x3;
+        Q4_QUAD_ACC(wv0.y >> 16u, x0, x1, x2, x3, dot0)
+        Q4_QUAD_ACC(wv1.y >> 16u, x0, x1, x2, x3, dot1)
+      }
+      precise float bt0 = input_sum * bi0;
+      precise float bt1 = input_sum * bi1;
+      acc0 += fma(sc0, dot0, bt0);
+      acc1 += fma(sc1, dot1, bt1);
+    }
+
+    float t0 = subgroupAdd(acc0);
+    float t1 = subgroupAdd(acc1);
+    if (lane == 0u) {
+      float we = 0.0;
+      if (w_is_f32) {
+        uint wi = (params.aux_size + idx) << 1u;
+        uint lo = uint(router_weights.values[wi]);
+        uint hi = uint(router_weights.values[wi + 1u]);
+        we = uintBitsToFloat(lo | (hi << 16u));
+      } else {
+        we = bf16_load(router_weights.values[params.aux_size + idx]);
+      }
+      if (0u < col_count) {
+        float ev = bf16_load(bf16_store(t0));
+        precise float prod = ev * we;
+        if (prod_round_bf16) prod = bf16_load(bf16_store(prod));
+        out_acc0 += prod;
+      }
+      if (1u < col_count) {
+        float ev = bf16_load(bf16_store(t1));
+        precise float prod = ev * we;
+        if (prod_round_bf16) prod = bf16_load(bf16_store(prod));
+        out_acc1 += prod;
+      }
+    }
+  }
+
+  uint16_t val0 = uint16_t(0u);
+  uint16_t val1 = uint16_t(0u);
+  if (lane == 0u) {
+    if (0u < col_count) val0 = bf16_store(out_acc0);
+    if (1u < col_count) val1 = bf16_store(out_acc1);
+    if ((params.flags & 32u) != 0u) {
+      float g = bf16_load(bf16_store(
+          1.0 / (1.0 + exp(-bf16_load(shared_gate.values[params.aux_offset + tok])))));
+      uint exp_row = params.shape[1] + tok * n;
+      if (0u < col_count) {
+        float res0 = bf16_load(val0);
+        float prod0 = bf16_load(shared_expert.values[exp_row + col0]) * g;
+        float prod0_r = bf16_load(bf16_store(prod0));
+        val0 = bf16_store(res0 + prod0_r);
+      }
+      if (1u < col_count) {
+        float res1 = bf16_load(val1);
+        float prod1 = bf16_load(shared_expert.values[exp_row + col0 + 1u]) * g;
+        float prod1_r = bf16_load(bf16_store(prod1));
+        val1 = bf16_store(res1 + prod1_r);
+      }
+    }
+  }
+  if ((params.flags & 64u) != 0u) {
+    float x0 = subgroupShuffle(bf16_load(val0), 0u);
+    float x1 = subgroupShuffle(bf16_load(val1), 0u);
+    uint hc = params.matrix_m;
+    uint hyper_row = tok * hc * n;
+    uint inj_row = params.in_strides[2] + tok * params.in_strides[3];
+    for (uint s = lane; s < hc; s += 32u) {
+      float inj = bf16_load(inject_in.values[inj_row + s]);
+      uint base = hyper_row + s * n + col0;
+      if (0u < col_count) {
+        float prod_r = bf16_load(bf16_store(x0 * inj));
+        float hv = bf16_load(hyper_in.values[params.in_strides[1] + base]);
+        output_data.values[params.output_offset + base] = bf16_store(hv + prod_r);
+      }
+      if (1u < col_count) {
+        float prod_r = bf16_load(bf16_store(x1 * inj));
+        float hv = bf16_load(hyper_in.values[params.in_strides[1] + base + 1u]);
+        output_data.values[params.output_offset + base + 1u] = bf16_store(hv + prod_r);
+      }
+    }
+  } else if (lane == 0u) {
+    if (0u < col_count) {
+      output_data.values[params.output_offset + tok * n + col0] = val0;
+    }
+    if (1u < col_count) {
+      output_data.values[params.output_offset + tok * n + col0 + 1u] = val1;
+    }
+  }
+}

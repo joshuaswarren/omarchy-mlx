@@ -12,6 +12,13 @@
 
 #version 460
 
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer GateBuf {
@@ -66,7 +73,7 @@ uint eval_one(float x, float u, bool has_up, float c_cubic, float c_sqrt2pi) {
   float ax3 = bf16_round(x3 * c_cubic);
   float inner = bf16_round(x + ax3);
   float scaled = bf16_round(inner * c_sqrt2pi);
-  float th = bf16_round(tanh(scaled));
+  float th = bf16_round(safe_tanh(scaled));
   float one_p = bf16_round(th + 1.0);
   float g = bf16_round(hx * one_p);
   float res = has_up ? bf16_round(g * u) : g;

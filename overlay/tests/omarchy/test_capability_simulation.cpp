@@ -28,6 +28,7 @@
 
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/backend/omarchy/capability_sim.h"
+#include "mlx/backend/omarchy/gather_tile_policy.h"
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/dep_tracker.h"
 #include "mlx/backend/omarchy/device.h"
@@ -1048,6 +1049,49 @@ TEST_CASE("f16 q4 g64 prefill routes per the profile") {
   array out = quantized_matmul(
       x, w_words, scales, biases, true, 64, 4, "affine", std::nullopt, stream);
   std::string error = evaluation_error(out);
+  // Capability-gated NAX f16 admission: qmm_prefill_nax_f16_default_part
+  // returns true for every device name when the env is unset, so profiles
+  // outside the historical {G17C, RADV GFX1201} allowlist newly reach
+  // use_qmm_nax_f16 and hit its require_backed refusal on software
+  // Vulkan. Historically-admitted profiles keep the expectations below
+  // because their dispatch is unchanged. Mirrors the arm's
+  // capability-variable clauses; the fixed-input clauses (f16 affine
+  // q4 g64, m=64, k=128, transposed, rb on) hold for every profile in
+  // this case, as does the binding-limit floor.
+  const auto& c = caps();
+  const bool nax_f16_newly_admitted =
+      c.device_name.find("G17C") == std::string::npos &&
+      c.device_name.find("RADV GFX1201") == std::string::npos;
+  const auto& nax_f16_hw = hw();
+  const bool nax_f16_backed =
+      nax_f16_hw.storage_buffer_16bit_access &&
+      nax_f16_hw.shader_float16 && nax_f16_hw.vulkan_memory_model &&
+      omarchy::cooperative_matrix_advertises(
+          nax_f16_hw.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
+      (nax_f16_hw.subgroup_size == 32u ||
+       nax_f16_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+      nax_f16_hw.max_compute_work_group_invocations >= 128u &&
+      nax_f16_hw.max_compute_work_group_size[0] >= 128u &&
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u <=
+          nax_f16_hw.max_compute_shared_memory_size;
+  if (nax_f16_newly_admitted && c.storage_buffer_16bit_access &&
+      c.shader_float16 && c.vulkan_memory_model &&
+      omarchy::cooperative_matrix_advertises(
+          c.cooperative_matrix_shapes,
+          omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
+      (c.subgroup_size == 32u ||
+       c.subgroup_size_32_admitted_max_wg >= 128u) &&
+      c.max_compute_work_group_invocations >= 128u &&
+      c.max_compute_work_group_size[0] >= 128u &&
+      (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u <=
+          c.max_compute_shared_memory_size &&
+      !nax_f16_backed) {
+    expect_simulated_refusal(
+        error, "QmmPrefillCoopmat16NaxF16",
+        "cooperative_matrix_fp16_16x16x16+subgroup_size==32||pin32_wg>=128");
+    return;
+  }
   if (f16_coopmat_claim && !coopmat_backed()) {
     std::cout << "[capsim q4-prefill] profile=" << g_profile
               << " -> named refusal\n";
@@ -1119,7 +1163,36 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
     array out = quantized_matmul(
         x, w_words, scales, biases, true, 64, 4, "affine", std::nullopt, stream);
     std::string error = evaluation_error(out);
-    const bool coopmat_arm = coopmat_reachable && !rb;
+    // NAX 16x16x16 bf16 arm (dispatch's use_qmm_nax_bf16 mirror —
+    // primitives.cpp dispatches it ahead of BOTH the fp32 coopmat route
+    // and the CMAT16 twins, so on a capability-admitted 32-lane part it
+    // is the pick even where coopmat_reachable also holds): bf16
+    // operands end to end, native-32 subgroup or a >=128-lane pin-32
+    // admission, the bf16 16x16x16 subgroup shape advertised, m above
+    // the device's NAX floor (qmm_prefill_nax_min_m), k % 32 and
+    // k % group_size, the 12,288 B staging budget, 16-bit storage
+    // access, and the per-part switch (qmm_prefill_nax_bf16_default_part
+    // — a capability gate, not a name list). The m=64/k=128/gs=64 cell
+    // clears every clause it does not discriminate on.
+    const char* nax_env = omarchy::env_str("MLX_OMARCHY_QMM_NAX_BF16");
+    const bool nax_bf16_arm = !rb &&
+        !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+        ((nax_env == nullptr &&
+          omarchy::qmm_prefill_nax_bf16_default_part(c.device_name)) ||
+         (nax_env != nullptr && nax_env[0] != '\0' &&
+          nax_env[0] != '0')) &&
+        c.storage_buffer_16bit_access &&
+        c.cooperative_matrix_bf16 &&
+        omarchy::cooperative_matrix_advertises(
+            c.cooperative_matrix_shapes,
+            omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+        (c.subgroup_size == 32u ||
+         c.subgroup_size_32_admitted_max_wg >= 128u) &&
+        ((64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u) <=
+            c.max_compute_shared_memory_size &&
+        m >= omarchy::qmm_prefill_nax_min_m_requested(c.device_name) &&
+        k % 32 == 0 && k % 64 == 0;
+    const bool coopmat_arm = coopmat_reachable && !rb && !nax_bf16_arm;
     if (coopmat_arm && !coopmat_backed()) {
       expect_simulated_refusal(error, "QmmPrefillCoopmatBF16");
       continue;
@@ -1139,7 +1212,7 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
     const bool cmat16_subgroup_ok =
         c.subgroup_size == 32u || c.subgroup_size == 64u ||
         c.subgroup_size_32_admitted_max_wg >= 128u;
-    const bool coopmat16_arm = !rb && !coopmat_reachable &&
+    const bool coopmat16_arm = !rb && !coopmat_reachable && !nax_bf16_arm &&
         !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
         omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr &&
         c.cooperative_matrix_bf16 &&
@@ -1169,7 +1242,7 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
     // satisfies the %16/%64 alignment, so only the capability clauses
     // discriminate.
     const bool coopmat16_wave64_arm = !rb && !coopmat_reachable &&
-        !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+        !nax_bf16_arm && !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
         omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr &&
         (m % 16 == 0) && (k % 64 == 0) &&
         (c.subgroup_size == 64u || c.subgroup_size_64_admitted) &&
@@ -1189,6 +1262,44 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
           "cooperative_matrix_bf16_16x16x16_wave64");
       continue;
     }
+    // V2 build pick (use_qmm_v2 mirror): enabled unless
+    // MLX_OMARCHY_NAX_V2=0, a 256-lane workgroup budget, 26,624 B of
+    // staging, and buffer alignment this cell satisfies by construction.
+    const char* nax_v2_env = omarchy::env_str("MLX_OMARCHY_NAX_V2");
+    const bool nax_v2_arm =
+        (nax_v2_env == nullptr || nax_v2_env[0] != '0') &&
+        (c.subgroup_size == 32u ||
+         c.subgroup_size_32_admitted_max_wg >= 256u) &&
+        c.max_compute_work_group_invocations >= 256u &&
+        c.max_compute_work_group_size[0] >= 256u &&
+        c.max_compute_shared_memory_size >= 26624u;
+    if (nax_bf16_arm &&
+        !(hw().cooperative_matrix_bf16 &&
+          omarchy::cooperative_matrix_advertises(
+              hw().cooperative_matrix_shapes,
+              omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+          (hw().subgroup_size == 32u ||
+              hw().subgroup_size_32_admitted_max_wg >= 128u))) {
+      expect_simulated_refusal(
+          error, "QmmPrefillCoopmat16NaxBF16",
+          "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=128");
+      continue;
+    }
+    if (nax_bf16_arm && nax_v2_arm &&
+        !(hw().cooperative_matrix_bf16 &&
+          omarchy::cooperative_matrix_advertises(
+              hw().cooperative_matrix_shapes,
+              omarchy::qmm_prefill_coopmat16_bf16_shape()) &&
+          (hw().subgroup_size == 32u ||
+              hw().subgroup_size_32_admitted_max_wg >= 256u) &&
+          hw().max_compute_work_group_invocations >= 256u &&
+          hw().max_compute_work_group_size[0] >= 256u &&
+          hw().max_compute_shared_memory_size >= 26624u)) {
+      expect_simulated_refusal(
+          error, "QmmPrefillCoopmat16NaxV2BF16",
+          "cooperative_matrix_bf16_16x16x16+subgroup_size==32||pin32_wg>=256+max_wg>=256");
+      continue;
+    }
     REQUIRE_MESSAGE(error.empty(), error);
     omarchy::get_command_encoder(stream).synchronize();
     const int64_t kernel =
@@ -1199,6 +1310,27 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
     };
     if (rb) {
       CHECK_EQ(kernel, id(omarchy::ComputeKernel::QmmTileBF16));
+    } else if (nax_bf16_arm) {
+      // The NAX arm precedes the fp32 coopmat arm in dispatch order, so
+      // it wins even where coopmat_reachable also holds (m5-g17c). The
+      // K64/PIPE builds are env opt-ins and RADV is part-gated, so under
+      // a clean env the pick reduces to M64 vs M128 by the device's
+      // qmm_prefill_q4_tile_m64_part crossover.
+      CHECK_EQ(
+          kernel,
+          id(!nax_v2_arm
+                 ? omarchy::ComputeKernel::QmmPrefillCoopmat16NaxBF16
+             : omarchy::qmm_prefill_q4_tile_m64_part(
+                   c.device_name, static_cast<size_t>(m))
+                 ? omarchy::ComputeKernel::
+                       QmmPrefillQ4Coopmat16NaxV2M64K32BF16
+             : c.shader_int16 &&
+                     omarchy::qmm_prefill_q4_nax_v2_radv_default_part(
+                         c.device_name)
+                 ? omarchy::ComputeKernel::
+                       QmmPrefillQ4Coopmat16NaxV2M128K32RadvBF16
+                 : omarchy::ComputeKernel::
+                       QmmPrefillQ4Coopmat16NaxV2M128K32BF16));
     } else if (coopmat_reachable) {
       // One of the cooperative-matrix bf16 prefill kernels (the tile-row
       // and direct-load variants are picked by shape); never the FMA or
@@ -2452,6 +2584,71 @@ TEST_CASE("kvarn k4v2 decode sdpa admits workgroup variants per the device bound
   }
 }
 
+TEST_CASE("lmhead q2 screen matches the f64 host bound on every profile") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // The kernel takes no subgroup, shared-memory, or extension path, so
+  // EVERY simulated profile must produce the same correct scores. A
+  // profile that could break it would falsify the port claim directly.
+  constexpr int V = 4;
+  constexpr int K = 256; // two 128-code groups
+  std::mt19937 gen(20261216);
+  std::uniform_real_distribution<float> wdist(-1.5f, 1.5f);
+  std::uniform_real_distribution<float> sdist(0.01f, 0.5f);
+  std::uniform_real_distribution<float> xdist(-2.0f, 2.0f);
+  // Host-side Lloyd-Max-style 2-bit pack: nearest level of
+  // {-1.5,-0.5,0.5,1.5} * scale per 128-code group.
+  std::vector<uint32_t> words(V * (K / 16), 0u);
+  std::vector<float> scales(V * (K / 128));
+  std::vector<float> x_values(K);
+  std::vector<double> expected(V, 0.0);
+  for (int v = 0; v < V; ++v) {
+    for (int g = 0; g < K / 128; ++g) {
+      float s = sdist(gen);
+      scales[v * (K / 128) + g] = s;
+      for (int k = 0; k < 128; ++k) {
+        float w = wdist(gen);
+        float u = w / s + 1.5f;
+        uint32_t c = static_cast<uint32_t>(std::clamp(
+            static_cast<int>(std::lround(u)), 0, 3));
+        words[v * (K / 16) + (g * 128 + k) / 16] |=
+            c << (((g * 128 + k) % 16) * 2);
+      }
+    }
+  }
+  for (auto& v : x_values) {
+    v = xdist(gen);
+  }
+  // The reference scores use the packed codes, not the source w - the
+  // screen contract includes the quantization error.
+  for (int v = 0; v < V; ++v) {
+    for (int k = 0; k < K; ++k) {
+      uint32_t c =
+          (words[v * (K / 16) + k / 16] >> ((k % 16) * 2)) & 3u;
+      expected[v] += (static_cast<double>(c) - 1.5) *
+          scales[v * (K / 128) + k / 128] * x_values[k];
+    }
+  }
+  array x(x_values.begin(), Shape{1, K}, float32);
+  array w(words.begin(), Shape{V, K / 16}, uint32);
+  array sc(scales.begin(), Shape{V, K / 128}, float32);
+  array out = fast::lmhead_q2_screen(x, w, sc, stream);
+  std::string err = evaluation_error(out);
+  CHECK_MESSAGE(
+      err.empty(),
+      "lmhead_q2_screen refused under a caps-free kernel: " << err);
+  if (!err.empty()) {
+    return;
+  }
+  auto outv = readback_f32(stream, out);
+  REQUIRE_EQ(outv.size(), static_cast<size_t>(V));
+  for (int v = 0; v < V; ++v) {
+    CHECK(outv[v] == doctest::Approx(expected[v]).epsilon(1e-4));
+  }
+}
+
 int main(int argc, char** argv) {
   // --- Unit checks that need no device, run before any backend init.
   {
@@ -2827,6 +3024,7 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   CHECK(!qmm_g13c_multi_4m_r2s15_default_part(g15g));
   CHECK(!qmm_swiglu_r2s16_default_part(g15g, 1024u));
   CHECK(!qmm_swiglu_r2s19_default_part(g15g, 1216u));
+  CHECK(!qmm_swiglu_r1_default_part(g15g, 1216u));
   CHECK(!qmm_lm_r2s16_midsb_default_part(g15g));
   CHECK(!resnorm_vec_default_part(g15g));
   CHECK(!qmm_fast_only_default_part(g15g));
@@ -2880,6 +3078,8 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
   }
   // Catch-all-true rows: unlisted parts take the enabled default.
   CHECK(vocab_tail_chunked_default(g15g));
+  CHECK(argreduce_chunked_default(g15g, 32000));
+  CHECK_FALSE(lse_lanes_default(g15g, 32000));
   CHECK(wave_sched_default_part(g15g));
   CHECK(sdpa_decode_f16_without_coopmat_part(g15g, 512u));
   CHECK(gather_qmm_sub_default_part(g15g, ""));
@@ -2971,6 +3171,10 @@ TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridabl
       [&] { return prologue_norm_default_part(g15g); }, false);
   env_bool("MLX_OMARCHY_VOCAB_TAIL_CHUNKED",
       [&] { return vocab_tail_chunked_default(g15g); }, true);
+  env_bool("MLX_OMARCHY_VOCAB_TAIL_CHUNKED",
+      [&] { return argreduce_chunked_default(g15g, 32000); }, true);
+  env_bool("MLX_OMARCHY_LSE_LANES",
+      [&] { return lse_lanes_default(g15g, 32000); }, false);
   env_bool("MLX_OMARCHY_WAVE_SCHED",
       [&] { return wave_sched_default_part(g15g); }, true);
   env_bool("MLX_OMARCHY_GATHER_QMM_SUB",
@@ -3131,6 +3335,36 @@ TEST_CASE("G17S takes the equal-head GDN coalesced admission") {
   CHECK(!gdn_conv_dvsplit_default(g17s));
   CHECK(!gdn_decode_coalesced_default(g17s, 8, 4));
   CHECK(!gdn_decode_coalesced_default(g17s, 8, 8));
+}
+
+TEST_CASE("G13G prefers two-row recur8 unless staged was requested") {
+  using omarchy::gdn_recur8_r2_default;
+  const std::string m1 = "Apple M1 (G13G B1)";
+  CHECK(gdn_recur8_r2_default(m1, false));
+  CHECK(!gdn_recur8_r2_default(m1, true));
+  CHECK(!gdn_recur8_r2_default("unknown", false));
+  CHECK(gdn_recur8_r2_default("Apple M4 Pro (G16S B1)", false));
+  CHECK(gdn_recur8_r2_default("Apple M4 Pro (G16S B1)", true));
+}
+
+// receipts/2026-12-23-g14c-recur8-r2: bit-identical to recur8 and staged on three models.
+TEST_CASE("G14C prefers two-row recur8 unless staged was requested") {
+  using omarchy::gdn_recur8_r2_default;
+  const std::string m2_max = "Apple M2 Max (G14C B1)";
+  CHECK(gdn_recur8_r2_default(m2_max, false));
+  CHECK(!gdn_recur8_r2_default(m2_max, true));
+  // Not measured: the base M2 keeps recur8.
+  CHECK(!gdn_recur8_r2_default("Apple M2 (G14G B1)", false));
+}
+
+TEST_CASE("G13C prefers two-row recur8 unless staged was requested") {
+  using omarchy::gdn_recur8_r2_default;
+  const std::string m1_max = "Apple M1 Max (G13C C0)";
+  CHECK(gdn_recur8_r2_default(m1_max, false));
+  CHECK(!gdn_recur8_r2_default(m1_max, true));
+  // Not measured: M1 Pro and M1 Ultra keep recur8.
+  CHECK(!gdn_recur8_r2_default("Apple M1 Pro (G13S C0)", false));
+  CHECK(!gdn_recur8_r2_default("Apple M1 Ultra (G13D C0)", false));
 }
 
 // G16C (Apple M4 Max) admission: maskless GDN prefill takes recur32
@@ -3433,6 +3667,60 @@ TEST_CASE("capsim g13c swiglu r2s19 prefers over r1") {
   omarchy::env_note_eval();
 }
 
+// G13G (Apple M1) at the R2S19 shapes: the 256-thread R1S8W2 was
+// measured +1.49% median per-pair decode delta over R2S19W2Fast on
+// jwm1 (20 ABBA pairs, 14/20 wins, identical greedy ids) but the
+// 95% CI of the median includes 0 (p=0.058) and the pre-registered
+// 40-pair settle run never landed, so per the pre-registered rule
+// qmm_swiglu_r1_default_part admits nothing — R1 is opt-in only via
+// SWIGLU_R1=1 (receipts/2026-12-23-w12-g13g-swiglu-r1-4b.md). R2S19
+// keeps the slot by default.
+TEST_CASE("capsim g13g swiglu r1 opt-in over r2s19") {
+  using namespace omarchy;
+  const std::string g13g = "Apple M1 (G13G B1)";
+  const std::string g13c = "Apple M1 Max (G13C C0)";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const char* off = "0";
+  const char* on = "1";
+
+  EnvScope r1("MLX_OMARCHY_SWIGLU_R1");
+  EnvScope r19("MLX_OMARCHY_SWIGLU_R2S19");
+  unsetenv("MLX_OMARCHY_SWIGLU_R1");
+  omarchy::env_note_eval();
+  unsetenv("MLX_OMARCHY_SWIGLU_R2S19");
+  omarchy::env_note_eval();
+
+  // The part table admits nothing: no default R1 at any width.
+  CHECK(!qmm_swiglu_r1_default_part(g13g, 9728u));
+  CHECK(!qmm_swiglu_r1_default_part(g13g, 1216u));
+  CHECK(!qmm_swiglu_r1_default_part(g13g, 3072u));
+  CHECK(!qmm_swiglu_r1_default_part(g13g, 12288u));
+  CHECK(!qmm_swiglu_r1_default_part(g13c, 9728u));
+  CHECK(!qmm_swiglu_r1_default_part(g14c, 9728u));
+  CHECK(!qmm_swiglu_r1_default(g13g));
+
+  // The R2S19 row stays in the part table.
+  CHECK(qmm_swiglu_r2s19_default_part(g13g, 9728u));
+
+  // Default route: R2S19 keeps the slot at the R2S19 widths and the
+  // non-matching widths never had the row.
+  CHECK(qmm_swiglu_r2s19_want(g13g, 9728u, nullptr, nullptr));
+  CHECK(qmm_swiglu_r2s19_want(g13g, 1216u, nullptr, nullptr));
+  CHECK(!qmm_swiglu_r2s19_want(g13g, 3072u, nullptr, nullptr));
+  CHECK(!qmm_swiglu_r2s19_want(g13g, 12288u, nullptr, nullptr));
+
+  // SWIGLU_R1=0 keeps R2S19; =1 forces R1 (the opt-in);
+  // SWIGLU_R2S19=1/0 still overrides.
+  CHECK(qmm_swiglu_r2s19_want(g13g, 9728u, off, nullptr));
+  CHECK(!qmm_swiglu_r2s19_want(g13g, 9728u, on, nullptr));
+  CHECK(qmm_swiglu_r2s19_want(g13g, 9728u, nullptr, on));
+  CHECK(!qmm_swiglu_r2s19_want(g13g, 9728u, nullptr, off));
+
+  // G13C/G18G rows are untouched.
+  CHECK(qmm_swiglu_r2s19_want(g13c, 9728u, nullptr, nullptr));
+  omarchy::env_note_eval();
+}
+
 // G18G (Apple M6) non-upfront 608-thread S19 slot-scaled siblings: the
 // qkv 3-member multi (QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w) and the
 // resnorm mirror (QmmVecQ4ResNormBF16R2S19W2Vec) — same code paths as
@@ -3484,6 +3772,13 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
   CHECK(!resnorm_vec_default_part(rx9070_no_drv));
   CHECK(sdpa_g14c_hd256_fast_default_part(rx9070));
   CHECK(!sdpa_g14c_hd256_fast_default_part(rx9070_no_drv));
+  // G13C HD=128 on GFX1201: off without k_len / short ctx; on at k_len>=1024.
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070));
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070_no_drv));
+  CHECK(sdpa_g13c_fast_default_part(rx9070, 1341u));
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070, 512u));
+  CHECK_FALSE(sdpa_g13c_fast_default_part(rx9070, 1023u));
+  CHECK(sdpa_g13c_fast_default_part(rx9070, 1024u));
   CHECK(qmm_word_r2s4_default(rx9070));
   CHECK(!qmm_word_r2s4_default(rx9070_no_drv));
   CHECK(gdn_decode_coalesced_default(rx9070, 8, 4));
@@ -3573,7 +3868,8 @@ TEST_CASE("capsim radv gfx1201 fast-path defaults") {
     CHECK(!qmm_radv_resnorm_d4096_fast_default_part(rx9070, 4096u));
     CHECK(!qmm_g14c_fast_only_default_part(rx9070));
   }
-  CHECK(!qmm_g14c_fast_only_default_part(rx9070));
+  CHECK(qmm_g14c_fast_only_default_part(rx9070));
+  CHECK(!qmm_g14c_fast_only_default_part(rx9070_no_drv));
   CHECK(qmm_resnorm_r2s32_default(rx9070, 4096u));
   CHECK(!qmm_resnorm_r2s32_default(rx9070, 2048u));
   CHECK(!qmm_resnorm_r2s32_default(rx9070_no_drv, 4096u));
@@ -3864,15 +4160,17 @@ TEST_CASE("capsim cmat16 min_m per-device floors") {
 // RTX 5060 Ti NAX prefill admissions (receipts/
 // 2026-12-11-rtx-5060ti-nax-prefill.md): the fused bf16 16x16x16
 // coopmat qmm and GDN prefill arms, measured +31.7%/+43% e2e prefill
-// bit-exact vs the CMAT16 arm at pp=1024/1537. Other NVIDIA parts stay
-// unadmitted (unmeasured).
+// bit-exact vs the CMAT16 arm at pp=1024/1537. The qmm default is now
+// capability-gated (Main directive 2026-12-20): unset returns true for
+// every device name and the dispatch caps decide; the GDN arm keeps its
+// measured-parts name list.
 TEST_CASE("capsim rtx 5060 ti nax prefill defaults") {
   using namespace omarchy;
   const std::string nv = "NVIDIA GeForce RTX 5060 Ti";
   const std::string nv_other = "NVIDIA GeForce RTX 4090";
 
   CHECK(qmm_prefill_nax_bf16_default_part(nv));
-  CHECK(!qmm_prefill_nax_bf16_default_part(nv_other));
+  CHECK(qmm_prefill_nax_bf16_default_part(nv_other));
   CHECK(gdn_prefill_coopmat16_nax_default_part(nv));
   CHECK(!gdn_prefill_coopmat16_nax_default_part(nv_other));
 
@@ -3882,6 +4180,7 @@ TEST_CASE("capsim rtx 5060 ti nax prefill defaults") {
     setenv("MLX_OMARCHY_QMM_NAX_BF16", "0", 1);
     omarchy::env_note_eval();
     CHECK(!qmm_prefill_nax_bf16_default_part(nv));
+    CHECK(!qmm_prefill_nax_bf16_default_part(nv_other));
     setenv("MLX_OMARCHY_QMM_NAX_BF16", "1", 1);
     omarchy::env_note_eval();
     CHECK(qmm_prefill_nax_bf16_default_part(nv_other));
@@ -3895,6 +4194,36 @@ TEST_CASE("capsim rtx 5060 ti nax prefill defaults") {
     omarchy::env_note_eval();
     CHECK(gdn_prefill_coopmat16_nax_default_part(nv_other));
   }
+}
+
+// G17C (M5 Max) hybrid NAX selector floor (Workbook #136 / Joshua
+// #14830, live op-level ABBA 2026-12-21): simdgroup batch kernels win
+// the decode/verify band M<=8 while the NAX 64x64 tile wins M=9..15 by
+// 10..36% on every affine projection tested, so the bf16/f16 QMM
+// prefill floor is 9 on G17C and 16 everywhere else.
+TEST_CASE("capsim qmm nax min_m per-device floors") {
+  using namespace omarchy;
+  CHECK(qmm_prefill_nax_min_m_part("Apple M5 Max (G17C B1)") == 9);
+  CHECK(qmm_prefill_nax_min_m_part("Apple M1 Max (G13C B1)") == 16);
+  CHECK(qmm_prefill_nax_min_m_part(
+            "AMD Radeon RX 9070 (RADV GFX1201)") == 16);
+  CHECK(qmm_prefill_nax_min_m_part(
+            "NVIDIA GeForce RTX 5060 Ti") == 16);
+  CHECK(qmm_prefill_nax_min_m_requested("Apple M5 Max (G17C B1)") == 9);
+  {
+    EnvScope scope("MLX_OMARCHY_QMM_NAX_MIN_M");
+    // Env reads are cached per eval boundary (see the cmat16 floor
+    // case above); cross the boundary after each change.
+    setenv("MLX_OMARCHY_QMM_NAX_MIN_M", "16", 1);
+    omarchy::env_note_eval();
+    CHECK(qmm_prefill_nax_min_m_requested("Apple M5 Max (G17C B1)") ==
+          16);
+    setenv("MLX_OMARCHY_QMM_NAX_MIN_M", "4", 1);
+    omarchy::env_note_eval();
+    CHECK(qmm_prefill_nax_min_m_requested(
+              "Apple M1 Max (G13C B1)") == 4);
+  }
+  omarchy::env_note_eval();
 }
 
 // MessageGatePreDown kernel select (primitives.cpp eval_gpu):
@@ -4399,6 +4728,51 @@ TEST_CASE("swiglu r2s32 pipelined p2 default part") {
   CHECK(!qmm_swiglu_r2s32_p2_want(g14c));
 }
 
+// 512-lane RMSNorm-epilogue twin of the pipelined D4096 ResNormVec4 tile
+// (QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3): same QMM_W2_PIPE dot loop as
+// the P2 tile, QMM_RESNORM_D4096_512T epilogue. Its 8-term/16-partial
+// reduction tree is a different f32 association order than P2's
+// 16-term/8-partial, so it is
+// not bit-exact, and llvmpipe executes compute at 16 lanes wide so no
+// parity gate can run it - env opt-in only, no device default. The env is
+// tri-state: =1 opts any part in, =0 or unset keeps the P2 epilogue, and
+// an empty string behaves as unset.
+TEST_CASE("resnorm d4096 512-lane epilogue p3 opt-in") {
+  using namespace omarchy;
+  const std::string radv = "AMD Radeon RX 9070 (RADV GFX1201)";
+  const std::string radv_no_drv = "AMD Radeon RX 9070";
+  const std::string g14c = "Apple M2 Max (G14C B1)";
+  const std::string b60 = "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)";
+  const std::string llp = "llvmpipe (LLVM 15.0.6, 256 bits)";
+
+  EnvScope p3("MLX_OMARCHY_RESNORM_D4096_P3");
+  unsetenv("MLX_OMARCHY_RESNORM_D4096_P3");
+  omarchy::env_note_eval();
+
+  // Unset or empty: no part takes the 512-lane epilogue, RADV included -
+  // every part keeps the 256-lane P2 epilogue.
+  CHECK(!qmm_resnorm_d4096_p3_want(radv));
+  CHECK(!qmm_resnorm_d4096_p3_want(radv_no_drv));
+  CHECK(!qmm_resnorm_d4096_p3_want(g14c));
+  CHECK(!qmm_resnorm_d4096_p3_want(b60));
+  CHECK(!qmm_resnorm_d4096_p3_want(llp));
+
+  // =1 opts any part in; =0 vetoes even an opted-in part.
+  setenv("MLX_OMARCHY_RESNORM_D4096_P3", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(qmm_resnorm_d4096_p3_want(radv));
+  CHECK(qmm_resnorm_d4096_p3_want(g14c));
+  CHECK(qmm_resnorm_d4096_p3_want(b60));
+  CHECK(qmm_resnorm_d4096_p3_want(llp));
+  setenv("MLX_OMARCHY_RESNORM_D4096_P3", "0", 1);
+  omarchy::env_note_eval();
+  CHECK(!qmm_resnorm_d4096_p3_want(radv));
+  setenv("MLX_OMARCHY_RESNORM_D4096_P3", "", 1);
+  omarchy::env_note_eval();
+  CHECK(!qmm_resnorm_d4096_p3_want(radv));
+  CHECK(!qmm_resnorm_d4096_p3_want(g14c));
+}
+
 // QMM_W2_PIPE twin of the plain-W2 R2S8W2 fast word tile
 // (QmmVecQ4WordSubgroupBF16R2S8W2FastP2): env opt-in on every part. The
 // BMG default was falsified by the jw16mbp1-linux Arc Pro B60 matched
@@ -4671,4 +5045,41 @@ TEST_CASE("G14C GQA GDN coalesced and G14C/RADV norm_gated_sg128 row thresholds"
   CHECK(norm_gated_sg128_default(radv, 4096u));
   CHECK(!norm_gated_sg128_default(g13c, 65536u));
   CHECK(!norm_gated_sg128_default(navi31, 65536u));
+}
+
+TEST_CASE("RADV GFX1201 Q4 NAX V2 prefill default part policy") {
+  using namespace omarchy;
+  CHECK(qmm_prefill_q4_nax_v2_radv_default_part(
+      "AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK(!qmm_prefill_q4_nax_v2_radv_default_part(
+      "Apple M5 Max (G17C B0)"));
+  CHECK(!qmm_prefill_q4_nax_v2_radv_default_part(
+      "NVIDIA GeForce RTX 5060 Ti"));
+  CHECK(!qmm_prefill_q4_nax_v2_radv_default_part(
+      "Intel(R) Arc(TM) Pro B60 Graphics (BMG G21)"));
+  CHECK(!qmm_prefill_q4_nax_v2_radv_default_part(
+      "AMD Radeon RX 7600 (RADV NAVI33)"));
+}
+
+TEST_CASE("RADV GFX1201 Q4 affine gather_qmm V2 default part and min_rpe policy") {
+  using namespace omarchy;
+  CHECK(gather_qmm_tile_affine_q4_v2_radv_default_part(
+      "AMD Radeon RX 9070 (RADV GFX1201)"));
+  CHECK(!gather_qmm_tile_affine_q4_v2_radv_default_part(
+      "Apple M5 Max (G17C B0)"));
+  CHECK(!gather_qmm_tile_affine_q4_v2_radv_default_part(
+      "NVIDIA GeForce RTX 5060 Ti"));
+  CHECK(!gather_qmm_tile_affine_q4_v2_radv_default_part(
+      "Intel(R) Arc(TM) Pro B60 Graphics (BMG G21)"));
+  CHECK(!gather_qmm_tile_affine_q4_v2_radv_default_part(
+      "AMD Radeon RX 7600 (RADV NAVI33)"));
+
+  CHECK(gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
+      "AMD Radeon RX 9070 (RADV GFX1201)") == 6u);
+  CHECK(gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
+      "Apple M5 Max (G17C B0)") == 8u);
+  CHECK(gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
+      "NVIDIA GeForce RTX 5060 Ti") == 8u);
+  CHECK(gather_qmm_tile_coopmat16_affine_min_rows_per_expert(
+      "AMD Radeon RX 7600 (RADV NAVI33)") == 8u);
 }

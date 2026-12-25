@@ -434,6 +434,92 @@ TEST_CASE("one-dispatch subgroup decode SDPA (issue omarchy-mlx#985): key window
   }
 }
 
+TEST_CASE("one-dispatch gate refusal names the vetoed clause (omarchy-mlx#985 debug line)") {
+  // The eval_gpu gate delegates its clause order to
+  // omarchy::sdpa_onedisp_refusal so MLX_OMARCHY_SDPA_ONEDISP_DEBUG can name
+  // the veto; this matrix pins every reason string in order.
+  omarchy::SdpaOnedispGate ok;
+  ok.env_on = true;
+  ok.device_ready = true;
+  ok.decode_env_allows = true;
+  ok.dtypes_bf16 = true;
+  ok.inputs = 3;
+  ok.has_sinks = false;
+  ok.output_logsumexp = false;
+  ok.batch = 1;
+  ok.q_len = 1;
+  ok.heads = 32;
+  ok.kv_heads = 8;
+  ok.head_dim = 128;
+  ok.v_dim = 128;
+  ok.k_len = 512;
+  ok.qkv_nonneg_strides = true;
+  ok.last_strides_unit = true;
+  ok.kv_strides_aligned = true;
+  CHECK(omarchy::sdpa_onedisp_refusal(ok) == nullptr);
+
+  omarchy::SdpaOnedispGate g = ok;
+  g.env_on = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "env") == 0);
+  g = ok;
+  g.device_ready = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "device") == 0);
+  g = ok;
+  g.decode_env_allows = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "decode_env") == 0);
+  g = ok;
+  g.dtypes_bf16 = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "dtype") == 0);
+  g = ok;
+  g.inputs = 4;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "inputs") == 0);
+  g = ok;
+  g.has_sinks = true;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "sinks") == 0);
+  g = ok;
+  g.output_logsumexp = true;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "logsumexp") == 0);
+  g = ok;
+  g.batch = 2;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "batch") == 0);
+  g = ok;
+  g.q_len = 4;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "q_len") == 0);
+  g = ok;
+  g.kv_heads = 4;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "heads") == 0);
+  g = ok;
+  g.head_dim = 256;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "head_dim") == 0);
+  g = ok;
+  g.v_dim = 64;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "head_dim") == 0);
+  g = ok;
+  g.k_len = 511;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "k_len") == 0);
+  g = ok;
+  g.k_len = 641;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "k_len") == 0);
+  g = ok;
+  g.qkv_nonneg_strides = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "strides") == 0);
+  g = ok;
+  g.last_strides_unit = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "stride3") == 0);
+  g = ok;
+  g.kv_strides_aligned = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "kv_strides4") == 0);
+  // Order: an early clause masks a later failure so the named reason is the
+  // actual veto.
+  g = ok;
+  g.inputs = 5;
+  g.k_len = 9999;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "inputs") == 0);
+  // The remaining debug reason, "kv_offsets4", is emitted eval-side: it
+  // fires only after the gate accepts, when the K/V buffer offsets are not
+  // 4-aligned, so the pure helper never returns it (primitives.cpp).
+}
+
 TEST_CASE("split-K decode SDPA: head width 256 (the Qwen3.5 and Qwen3.8 full-attention layers), groups 1, 2, 4 and 8") {
   if (!compute_available()) {
     return;
@@ -1121,6 +1207,11 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 512u, 256));
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1024u, 256));
   CHECK(!omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1025u, 256));
+  CHECK(omarchy::sdpa_online_default("Apple M6 (G18G B1)", 2305u, 128));
+  CHECK(omarchy::sdpa_online_default("Apple M6 (G18G B1)", 8448u, 128));
+  CHECK(!omarchy::sdpa_online_default("Apple M6 (G18G B1)", 8449u, 128));
+  CHECK(omarchy::sdpa_online_default("Apple M6 (G18G B1)", 1024u, 256));
+  CHECK(!omarchy::sdpa_online_default("Apple M6 (G18G B1)", 1025u, 256));
   // BMG G21 (Intel Arc Pro B60 eGPU): online replaces the native decode
   // route below 512 keys and wins the Split-K band through the measured
   // 3071-key cap (receipt 2026-12-08-b60-sdpa-online). HD=256 measured
@@ -1179,6 +1270,9 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
            ShapeCase{32, 8, 128, 513, false},
            ShapeCase{32, 8, 128, 544, false},
            ShapeCase{32, 8, 128, 2048, false},
+           ShapeCase{32, 8, 128, 2305, false},
+           ShapeCase{32, 8, 128, 4097, false},
+           ShapeCase{32, 8, 128, 8448, false},
            ShapeCase{8, 2, 256, 1, false},
            ShapeCase{8, 2, 256, 15, false},
            ShapeCase{8, 2, 256, 16, false},
@@ -4488,7 +4582,7 @@ TEST_CASE("InklingMoeRouterFusedBatch4 matches split Scores+TopK bitwise for N=2
       array x = make_arr({1, N, c.D}, bfloat16, 0.5f);
       x.eval();
       unsetenv("MLX_OMARCHY_INKLING_ROUTER_FUSED");
-      unsetenv("MLX_OMARCHY_MOE_ROUTER_BATCH");
+      setenv("MLX_OMARCHY_MOE_ROUTER_BATCH", "1", 1);
       setenv("MLX_OMARCHY_INKLING_ROUTER_FUSED_BATCH", "1", 1);
       const uint64_t d0 = dispatches();
       auto fused = fast::inkling_moe_router(x, w, b, c.K, 8.0f, 1e-20f, stream);
@@ -4502,6 +4596,7 @@ TEST_CASE("InklingMoeRouterFusedBatch4 matches split Scores+TopK bitwise for N=2
       eval(split);
       omarchy::get_command_encoder(stream).synchronize();
       const uint64_t dc_split = dispatches() - d1;
+      unsetenv("MLX_OMARCHY_MOE_ROUTER_BATCH");
 
       INFO("E=" << c.E << " D=" << c.D << " K=" << c.K << " N=" << N);
       CHECK(array_equal(fused[0], split[0], stream).item<bool>());

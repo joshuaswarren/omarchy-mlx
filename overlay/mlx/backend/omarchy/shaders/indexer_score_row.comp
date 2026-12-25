@@ -1,0 +1,129 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Row-layout twin of indexer_score.comp: same result, bit for bit. One
+// workgroup scores 256 blocks of ONE query row, so the query address is uniform
+// and a driver with a scalar cache (RADV: SMEM) loads the query into scalar
+// registers. Each key is read once for four heads, not once per head.
+//
+// The layout follows ROCm/plasm k_qsa_score (MIT, PR 104). Its v_fma_mix_f32
+// key widening needs f16 keys; these keys are bf16, so they are widened with a
+// shift or a mask instead.
+//
+// Host guards (primitives.cpp IndexerScore::eval_gpu): those of
+// indexer_score.comp, heads % 4 == 0, width % 8 == 0, and for bf16 an even key
+// offset and even key strides, because two keys share one word.
+
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Query {
+  float values[];
+} query_data;
+#ifdef BK_BF16
+layout(set = 0, binding = 1, std430) readonly buffer BlockKeys {
+  uint words[];
+} key_data;
+#else
+layout(set = 0, binding = 1, std430) readonly buffer BlockKeys {
+  float values[];
+} key_data;
+#endif
+layout(set = 0, binding = 2, std430) writeonly buffer Output {
+  float values[];
+} output_data;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+#define NEG_INF uintBitsToFloat(0xff800000u)
+
+// Keys `index` and `index + 1`.
+vec2 key_pair(uint index) {
+#ifdef BK_BF16
+  uint word = key_data.words[index >> 1u];
+  return uintBitsToFloat(uvec2(word << 16u, word & 0xffff0000u));
+#else
+  return vec2(key_data.values[index], key_data.values[index + 1u]);
+#endif
+}
+
+// Dimension `d` of four consecutive heads.
+vec4 query_heads(uint d, uint stride) {
+  return vec4(
+      query_data.values[d],
+      query_data.values[d + stride],
+      query_data.values[d + 2u * stride],
+      query_data.values[d + 3u * stride]);
+}
+
+void main() {
+  uint n = gl_GlobalInvocationID.x;
+  uint s = gl_WorkGroupID.y;
+  uint b = gl_WorkGroupID.z;
+  uint heads = params.matrix_m;
+  uint nb = params.matrix_n;
+  uint width = params.matrix_k;
+  uint rows = params.reduce_size;
+  if (n >= nb) {
+    return;
+  }
+  uint out_index = params.output_offset + (b * rows + s) * nb + n;
+  if (n >= (params.operation + 1u + s) / params.dims) {
+    output_data.values[out_index] = NEG_INF;
+    return;
+  }
+
+  uint key_base =
+      params.rhs_offset + b * params.in_strides[0] + n * params.in_strides[1];
+  uint query_base = params.lhs_offset + b * params.shape[0] +
+      s * params.shape[2];
+  uint stride = params.shape[1];
+  float acc = 0.0;
+  for (uint h = 0u; h < heads; h += 4u) {
+    uint q0 = query_base + h * stride;
+    vec4 dots = vec4(0.0);
+    for (uint d = 0u; d < width; d += 8u) {
+      vec2 k0 = key_pair(key_base + d);
+      vec2 k1 = key_pair(key_base + d + 2u);
+      vec2 k2 = key_pair(key_base + d + 4u);
+      vec2 k3 = key_pair(key_base + d + 6u);
+      dots += query_heads(q0 + d, stride) * k0.x;
+      dots += query_heads(q0 + d + 1u, stride) * k0.y;
+      dots += query_heads(q0 + d + 2u, stride) * k1.x;
+      dots += query_heads(q0 + d + 3u, stride) * k1.y;
+      dots += query_heads(q0 + d + 4u, stride) * k2.x;
+      dots += query_heads(q0 + d + 5u, stride) * k2.y;
+      dots += query_heads(q0 + d + 6u, stride) * k3.x;
+      dots += query_heads(q0 + d + 7u, stride) * k3.y;
+    }
+    dots = max(dots, vec4(0.0));
+    acc += dots.x;
+    acc += dots.y;
+    acc += dots.z;
+    acc += dots.w;
+  }
+  output_data.values[out_index] = acc * params.alpha;
+}

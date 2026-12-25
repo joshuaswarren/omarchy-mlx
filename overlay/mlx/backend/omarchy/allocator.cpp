@@ -125,7 +125,7 @@ constexpr auto kOomRetrySettle = std::chrono::seconds(3);
 
 // Test-only hook: simulate one or more vkAllocateMemory OOM results.
 bool consume_test_oom() {
-  const char* env = std::getenv("MLX_OMARCHY_TEST_OOM_REMAINING");
+  const char* env = omarchy::env_str("MLX_OMARCHY_TEST_OOM_REMAINING");
   if (env == nullptr || *env == '\0') {
     return false;
   }
@@ -147,7 +147,7 @@ bool consume_test_oom() {
 // so runtime tests can verify timeout handling, in-flight lifetime
 // preservation, and late-completion recovery on real Vulkan drivers.
 bool consume_test_staging_timeout() {
-  const char* env = std::getenv("MLX_OMARCHY_TEST_STAGING_TIMEOUT");
+  const char* env = omarchy::env_str("MLX_OMARCHY_TEST_STAGING_TIMEOUT");
   if (env == nullptr || *env == '\0') {
     return false;
   }
@@ -260,42 +260,73 @@ void Device::upload_weights(
   if (weight_staging_in_flight_) {
     throw std::runtime_error("[omarchy] previous weight upload did not complete");
   }
-  if (weight_staging_ == VK_NULL_HANDLE) {
-    const auto staging = make_weight_buffer(*this, kWeightStagingBytes, true, 0);
-    weight_staging_ = staging.buffer;
-    weight_staging_memory_ = staging.memory;
-    weight_staging_data_ = staging.data;
-    weight_staging_coherent_ = staging.coherent;
-  }
-  auto* data = static_cast<char*>(weight_staging_data_);
+  // Ping-pong staging: the host fills slot A while the device copies out of
+  // slot B, so each 4 MiB chunk serializes on max(host fill, device copy)
+  // instead of fill + copy + join. A slot is refilled only after its
+  // submission's completion value drains.
+  uint64_t slot_completion[2] = {0, 0};
   size_t copies = 0;
-  for (size_t offset = 0; offset < bytes;) {
-    const auto chunk = weight_upload_chunk(bytes, offset);
-    reader.read(data, chunk.read_bytes, file_offset + offset);
-    std::memset(data + chunk.read_bytes, 0, chunk.copy_bytes - chunk.read_bytes);
-    if (!weight_staging_coherent_) {
-      VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-      range.memory = weight_staging_memory_;
-      range.size = VK_WHOLE_SIZE;
-      VKX_CHECK(vk::device_table().FlushMappedMemoryRanges(device_, 1, &range));
+  uint32_t slot = 0;
+  InFlightFlag in_flight(weight_staging_in_flight_);
+  try {
+    for (size_t offset = 0; offset < bytes;) {
+      const auto chunk = weight_upload_chunk(bytes, offset);
+      if (weight_staging_[slot] == VK_NULL_HANDLE) {
+        const auto staging =
+            make_weight_buffer(*this, kWeightStagingBytes, true, 0);
+        weight_staging_[slot] = staging.buffer;
+        weight_staging_memory_[slot] = staging.memory;
+        weight_staging_data_[slot] = staging.data;
+        weight_staging_coherent_[slot] = staging.coherent;
+      }
+      if (slot_completion[slot] != 0) {
+        // The device may still be reading this slot's mapped bytes; join
+        // that submission before overwriting them. Flush deferred signal
+        // producers first so a queued producer cannot stall the wait -
+        // the same reason join_last_completion flushes before blocking.
+        flush_deferred_signal_encoders();
+        completions().wait(slot_completion[slot]);
+        slot_completion[slot] = 0;
+      }
+      auto* data = static_cast<char*>(weight_staging_data_[slot]);
+      reader.read(data, chunk.read_bytes, file_offset + offset);
+      std::memset(
+          data + chunk.read_bytes, 0, chunk.copy_bytes - chunk.read_bytes);
+      if (!weight_staging_coherent_[slot]) {
+        VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
+        range.memory = weight_staging_memory_[slot];
+        range.size = VK_WHOLE_SIZE;
+        VKX_CHECK(
+            vk::device_table().FlushMappedMemoryRanges(device_, 1, &range));
+      }
+      encoder.copy_buffer(
+          weight_staging_[slot], destination, chunk.copy_bytes, 0, offset);
+      encoder.commit("inference weight upload");
+      slot_completion[slot] = encoder.last_submitted_completion();
+      slot ^= 1u;
+      offset += chunk.read_bytes;
+      ++copies;
     }
-    InFlightFlag in_flight(weight_staging_in_flight_);
-    try {
-      encoder.copy_buffer(weight_staging_, destination, chunk.copy_bytes, 0, offset);
+    if (copies > 0) {
+      // One join at the end: drains the newest chunk's copy and runs the
+      // scoped invalidation for every destination write through its value.
       encoder.synchronize("inference weight upload");
-    } catch (...) {
-      // The submitted copy may still read the staging buffer. Leave it
-      // unreferenced so the next upload allocates fresh storage instead of
-      // overwriting mapped memory the GPU is reading; DestroyDevice reclaims
-      // the abandoned allocation at teardown.
-      weight_staging_ = VK_NULL_HANDLE;
-      weight_staging_memory_ = VK_NULL_HANDLE;
-      weight_staging_data_ = nullptr;
-      weight_staging_coherent_ = false;
-      throw;
     }
-    offset += chunk.read_bytes;
-    ++copies;
+  } catch (...) {
+    // A submitted copy may still read either staging slot. Leave undrained
+    // slots unreferenced so the next upload allocates fresh storage instead
+    // of overwriting mapped memory the GPU is reading; DestroyDevice
+    // reclaims the abandoned allocations at teardown.
+    for (uint32_t s = 0; s < 2; ++s) {
+      if (slot_completion[s] != 0 &&
+          completions().drained_value() < slot_completion[s]) {
+        weight_staging_[s] = VK_NULL_HANDLE;
+        weight_staging_memory_[s] = VK_NULL_HANDLE;
+        weight_staging_data_[s] = nullptr;
+        weight_staging_coherent_[s] = false;
+      }
+    }
+    throw;
   }
   if (env_flag("MLX_OMARCHY_VRAM_WEIGHTS_LOG")) {
     std::fprintf(stderr, "[omarchy-weights] uploaded_bytes=%zu copies=%zu\n", bytes, copies);
@@ -681,7 +712,7 @@ uint32_t VulkanAllocator::find_memory_type(
 // Returns SIZE_MAX when unset or malformed so the caller keeps the
 // heap-derived default.
 size_t env_cache_limit_bytes() {
-  const char* v = std::getenv("MLX_OMARCHY_CACHE_LIMIT_MB");
+  const char* v = omarchy::env_str("MLX_OMARCHY_CACHE_LIMIT_MB");
   if (v == nullptr || *v == '\0') {
     return SIZE_MAX;
   }
@@ -739,7 +770,7 @@ VulkanAllocator::VulkanAllocator()
 // ioctls on a 17 GB model, ~0.43 tok/s on an RTX 5060 Ti).
 size_t cache_floor_bytes() {
   static const size_t floor = [] {
-    const char* env = std::getenv("MLX_OMARCHY_CACHE_FLOOR_MB");
+    const char* env = omarchy::env_str("MLX_OMARCHY_CACHE_FLOOR_MB");
     if (env == nullptr || *env == '\0') {
       return size_t{512} << 20;
     }

@@ -76,6 +76,7 @@ SERIES_PATCHES=(
   mlx-lm-gated-delta-fast-route.patch
   mlx-lm-gated-delta-fast-route-repeat.patch
   mlx-lm-gated-delta-raw.patch
+  mlx-lm-gated-delta-ops-fallback.patch
   mlx-lm-greedy-prune.patch
   mlx-lm-qwen35-qk-scaled.patch
   mlx-lm-qwen35-gdn-conv.patch
@@ -89,6 +90,7 @@ SERIES_PATCHES=(
   mlx-lm-fence-step-cap.patch
   mlx-lm-kv-presize.patch
   mlx-lm-speculative-verify.patch
+  mlx-lm-dspark-serve-ids.patch
   mlx-lm-gdn-verify-seq.patch
   mlx-lm-spec-split-rows.patch
   mlx-lm-kv-host-offset.patch
@@ -113,6 +115,7 @@ SERIES_PATCHES=(
   mlx-lm-deferred-yield-timing.patch
   mlx-lm-q8-sdpa-decode.patch
   mlx-lm-q4-sdpa-decode.patch
+  mlx-lm-kv8-qsa.patch
   mlx-lm-inkling2-q4kv-decode.patch
   mlx-lm-kvarn-kv.patch
   mlx-lm-sealkv.patch
@@ -121,7 +124,12 @@ SERIES_PATCHES=(
   mlx-lm-prefill-keep-cache-b60.patch
   mlx-lm-nested-cachelist-uniform-quant.patch
   mlx-lm-inkling2-prefill-tiling.patch
+  mlx-lm-inkling2-dflash2.patch
+  mlx-lm-maya.patch
+  mlx-lm-trackk-kv.patch
+  mlx-lm-sealkv-prokv.patch
   mlx-lm-inkling2-parameter-views.patch
+  mlx-lm-inkling2-looptopk.patch
 )
 series_already_applied() {
   local name="$1"
@@ -259,6 +267,13 @@ apply() {
   if (( forward_rc == 127 )); then
     echo "error: patch(1) is not installed; install it (e.g. pacman -S patch) and rerun." >&2
     exit 6
+  elif (( forward_rc == 0 )) && patch --dry-run --directory="$SITE" --strip=1 \
+      --reverse --force --fuzz=0 < "$ROOT/$SERIES/$name" >/dev/null 2>&1; then
+    # Applies forward AND reverses exactly: its hunks are already in place and
+    # their context recurs, so applying again would duplicate them. The q4
+    # sdpa-decode block repeats the q8 block's lines, so a second run used to
+    # add a second def _q4_sdpa_decode_ok (#2562).
+    echo "already applied: $name"
   elif (( forward_rc == 0 )); then
     patch --directory="$SITE" --strip=1 --forward --fuzz=0 \
       < "$ROOT/$SERIES/$name"
@@ -309,6 +324,14 @@ apply mlx-lm-gated-delta-fast-route.patch
 # per-token fallback without this; A/B 42 -> 317 tok/s prefill 512 on M2.
 apply mlx-lm-gated-delta-fast-route-repeat.patch
 apply mlx-lm-gated-delta-raw.patch
+# Non-Metal composed fallback behind the fast route: the 0.31.3 fast-route
+# patch dropped upstream's `not mx.metal.is_available()` guard, so a wheel
+# without the fused op on a non-Metal part called the (None) Metal kernel
+# instead of gated_delta_ops. The 0.32 twin carries the guard inside its own
+# fast-route patch; a separate patch here so already-patched venvs get it.
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-gated-delta-ops-fallback.patch
+fi
 # Serve-path GDN prefill fallback fix: the batched route's ArraysCache sets
 # left_padding=[0]*B even unpadded, so make_mask hands an all-True mask into
 # gated_delta_update and the fused coopmat prefill loses its maskless gate
@@ -472,17 +495,28 @@ python3 "$ROOT/scripts/patch-mlx-lm-gdn-raw-repeat.py" "$VENV"
 # or the C ABI symbol composes the old path, so applying it everywhere is safe. Apply it
 # after the conv, norm and raw-gates patches above. MLX_OMARCHY_GDN_CONV_DELTA=0 turns it off.
 python3 "$ROOT/scripts/patch-mlx-lm-qwen35-gdn-conv-delta.py" "$VENV"
-# Qwen4-35B hyper-connection mixers (qwen4_exp/layers.py): the GatedResidual
-# chain (group RMSNorm + two Q8-g64 mixer GEMVs + silu/sigmoid combine) runs as
-# two fused dispatches through mx.fast.hc_residual_mix. Decode geometry only;
-# every other shape/dtype keeps the composed ops, and a wheel without the op
-# or an mlx-lm without qwen4_exp is a no-op. Kill switch MLX_OMARCHY_HC_MIX=0.
+# Vendored model packages (Qwen4-35B "qwen4_moe" and its qwen4_exp trunk):
+# every mlx-lm line this script supports predates those modules, so
+# `import mlx_lm.models.qwen4_moe` fails out of the box in a packaged venv
+# (Darkhorse launch blocker, 2026-12-13). Own script: the packaged flow
+# (install.sh --system / --patch-venv) can also call it directly. Installed
+# here, before the three Qwen4 patchers below that edit these files: run
+# after them, a fresh venv skipped all three and only a second run patched
+# qwen4_exp (#2562).
+bash "$ROOT/scripts/install-vendored-mlx-lm-models.sh" "$VENV"
+# Qwen4-35B hyper-connection mixers + inject (qwen4_exp/layers.py): the
+# GatedResidual chain (group RMSNorm + two Q4/Q8-g64 affine mixer GEMVs +
+# silu/sigmoid combine) runs as two fused dispatches through
+# mx.fast.hc_residual_mix on 1..8 row decode/verify geometry, and _inject
+# runs as one fused dispatch through mx.fast.hc_inject. Every other shape/dtype
+# keeps the composed ops, and a wheel without the ops or an mlx-lm without
+# qwen4_exp is a no-op. Kill switch MLX_OMARCHY_HC_MIX=0.
 python3 "$ROOT/scripts/patch-mlx-lm-qwen4-hc-mix.py" "$VENV"
-# Qwen4-35B MoE expert combine (qwen4_exp/layers.py): the per-layer
-# (experts * weights).sum(-2).astype chain runs as one fused dispatch
-# through mx.fast.inkling_moe_combine, bit-identical to the composed ops.
-# Wheels without the op or mlx-lm without qwen4_exp are a no-op. Kill
-# switch MLX_OMARCHY_MOE_COMBINE=0.
+# Qwen4-35B MoE expert combine + shared-expert residual (qwen4_exp/layers.py):
+# (experts * weights).sum(-2).astype runs as one fused dispatch through
+# mx.fast.inkling_moe_combine and out + sigmoid(gate) * shared_expert runs as
+# one fused dispatch through mx.fast.moe_shared_residual, bit-identical to the
+# composed ops. Kill switch MLX_OMARCHY_MOE_COMBINE=0.
 python3 "$ROOT/scripts/patch-mlx-lm-qwen4-moe-combine.py" "$VENV"
 # Qwen4-35B looped-core sidecar (qwen4_exp/model.py + new loop.py): a model
 # directory bundling loop_adapter_mlx.json + loop_adapter_mlx.safetensors
@@ -494,6 +528,14 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen4-moe-combine.py" "$VENV"
 # Max G14C: adapter attaches, syndrome early-exit engages (pass histogram
 # 24/15/26 over 65 decode tokens), coherent output.
 python3 "$ROOT/scripts/patch-mlx-lm-qwen4-loop.py" "$VENV"
+# Sabi Noema-1.5 LoopRes (R=2) sidecar for qwen3_5: a model directory
+# bundling loopres_adapter/ (adapter_config.json + adapter.safetensors,
+# sabicap/sabi-noema-1.5 layout) replays its middle-layer core R=2 passes
+# with SEPARATE per-pass KV + GDN state slots (A_FULL) and the FP32
+# depth-wise router from the adapter. No bundled adapter means
+# byte-for-byte stock behavior. MLX_OMARCHY_LOOPRES overrides the pass
+# count (1 disables); MLX_OMARCHY_NO_LOOPRES=1 skips attachment.
+python3 "$ROOT/scripts/patch-mlx-lm-qwen35-loopres.py" "$VENV"
 # Qwen3-Next dense MLP, single-token rows: write silu(gate) * up as raw ops so
 # the backend's GEMV store-epilogue fold fires (32 fewer dispatches per
 # Qwen3.5-9B decode token). Same operands and bf16 rounding as the compiled
@@ -515,6 +557,13 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen3-eager-swiglu.py" "$VENV"
 # stream_generate). Both series; the 0.32 file carries the same change on the
 # newer generate.py API (direct cache imports, the stream parameter).
 apply mlx-lm-speculative-verify.patch
+# DSpark draft shim (serve/mlx_omarchy_ergo/mtp.py): its peaked vocab-wide
+# logits are a -1e9 fill whose argmax is the id the shim already served, and
+# the speculative loop discards draft logprobs. _prefill and _draft_generate
+# take serve_token_id/serve_token_ids from the shim when present and no
+# logits_processors are installed, skipping the fill and the full-vocab
+# logsumexp per drafted token. Both series.
+apply mlx-lm-dspark-serve-ids.patch
 # Qwen3.5 GDN layers in a verify pass: the S > 1 route (conv1d over the window and the
 # multi-token gated delta) does not give the S == 1 route's bits, so prompt lookup
 # changed the greedy ids of a hybrid model (Qwen3.8-2B code prompt). Verify and replay
@@ -704,6 +753,8 @@ apply mlx-lm-q8-sdpa-decode.patch
 # mirrored-gate contract as the q8 patch. Opt out:
 # MLX_OMARCHY_Q4_SDPA_DECODE=0.
 apply mlx-lm-q4-sdpa-decode.patch
+# Route HD256, eight queries per KV head, before the generic QMM path scales Q.
+apply mlx-lm-kv8-qsa.patch
 # Admit affine-q4 KV caches (bits == 4) into the fused
 # mx.fast.quantized_sdpa_decode decode block: the C++ kernel family gained
 # the bits==4 sibling this cycle (SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128),
@@ -761,6 +812,34 @@ else
 fi
 apply mlx-lm-nested-cachelist-uniform-quant.patch
 apply mlx-lm-inkling2-prefill-tiling.patch
+# Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2
+# (mlx_lm/models/inkling2/dflash2.py): fused context K/V + QKV + gate/up,
+# 3 Vulkan-compatible mx.fast.metal_kernel dispatches with pure-MLX fallback,
+# common-script DraftVocabulary, and fixed-block binary plain-decode gate.
+apply mlx-lm-inkling2-dflash2.patch
+# Keep request policies shared between the two generator APIs.
+cp "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
+   "$ROOT/scripts/omarchy_drafter.py" "$SITE/mlx_lm/"
+apply mlx-lm-maya.patch
+# Track K compact KV (robbiemu/sufficient-work, MIT): asymmetric K10/V6
+# per-channel affine tile seals, 128-row tiles at ~52% of dense BF16 with
+# per-32-row Euclidean error bounds. --trackk-kv converts KVCache leaves on
+# layers --trackk-start-layer and beyond; earlier layers stay dense BF16.
+# Both 0.31.3 and 0.32 series.
+apply mlx-lm-trackk-kv.patch
+# PRO-KV (arXiv:2603.11090) pre-RoPE mean removal on the SealKV cache,
+# opt-in via MLX_OMARCHY_SEALKV_PROKV=1: the cache removes one per-channel
+# mean c as the rotated offset o_j = R_j c before quantizing keys (values
+# keep block-mean subtraction) and adds it back at decode -- the fused
+# Split-K kernel takes the score correction q . o through its existing
+# mask bias slot, so no new kernel or shader is needed. Its hunks anchor
+# on the post-SealKV cache.py and rope_utils.py -- neither file is touched
+# by parameter-views, which must stay the last apply.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-sealkv-prokv.patch
+else
+  echo "sealkv-prokv: 0.32 series only; skipped on $SERIES"
+fi
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
 # graph nodes per loop visit on a value that never changes. The view is now kept
@@ -770,19 +849,29 @@ apply mlx-lm-inkling2-prefill-tiling.patch
 # bit-identical. Applies last: its hunks anchor on the final layers.py.
 apply mlx-lm-inkling2-parameter-views.patch
 
+# LoopSpec draft/verify expert scheduling for the looped inkling2 (layers.py,
+# config.py, model.py): a loop pass named in loop_config["loopspec"]
+# ["draft_passes"] (default: pass 0, the LoopSpec Pass-1 draft) routes
+# draft_top_k experts instead of num_experts_per_tok while the verification
+# passes keep the full k. The L1 renormalization still scales to route_scale
+# (8.0 on Inkling-2), so the draft keeps the verify path's expert mass. The
+# pass index comes from the visit a _run_layers call serves (_LOOP_PASS),
+# never from a cached routing result: every router call recomputes under the
+# serving pass's own top_k, the anti-freeze guard against a loop-1 draft
+# selection carried into loops 2-3. Off without a loopspec section; the
+# draft is a proposal only - committed tokens always come from full-k
+# passes, so greedy decode stays lossless. Applies after parameter-views:
+# its anchors sit on the final layers.py.
+apply mlx-lm-inkling2-looptopk.patch
+
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the
 # original unwrapped base layers for no-adapter requests (bit-identical to
-# unadapted base). Applies to both 0.31.3 and 0.32 series; kill switch
+# unadapted base). Loads mlx-lm and Hugging Face PEFT adapter directories.
+# Applies to both 0.31.3 and 0.32 series; kill switch
 # MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0.
 python3 "$ROOT/scripts/patch-mlx-lm-adapter-switch.py" "$VENV"
-# Vendored model packages (Qwen4-35B "qwen4_moe" and its qwen4_exp trunk):
-# every mlx-lm line this script supports predates those modules, so
-# `import mlx_lm.models.qwen4_moe` fails out of the box in a packaged venv
-# (Darkhorse launch blocker, 2026-12-13). Own script: the packaged flow
-# (install.sh --system / --patch-venv) can also call it directly.
-bash "$ROOT/scripts/install-vendored-mlx-lm-models.sh" "$VENV"
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"

@@ -187,7 +187,7 @@ run record in [receipts/2026-10-11-non-apple-gpu-run/README.md](receipts/2026-10
 | GPU | Driver | Result |
 |---|---|---|
 | Intel UHD 770 | Mesa ANV 26.2.4 | 55/55 `omarchy_runtime_tests`; op check clean |
-| RTX 5060 Ti | NVIDIA 615.71.09 (suite run); 615.78.08 (decode row); 620.73.04 (December kernel receipts) | 54/55; the independent-streams timing check (0.78-0.88 vs a 0.95 floor), see [Non-Apple GPUs](docs/compatibility.md#non-apple-gpus-development-drivers); Qwen3-4B 4-bit decode 98.78 tok/s on 615.78.08 ([receipt](receipts/2026-11-21-rtx-5060ti-batch-work/README.md)) |
+| RTX 5060 Ti | NVIDIA 615.71.09 (suite run); 615.78.08 (decode row); 620.73.04 (December kernel receipts) | 54/55; the independent-streams timing check (0.78-0.88 vs a 0.95 floor), see [Non-Apple GPUs](docs/compatibility.md#non-apple-gpus-development-drivers); Qwen3-4B 4-bit decode 98.78 tok/s on 615.78.08 ([receipt](receipts/2026-11-21-rtx-5060ti-batch-work/README.md)); on 620.73.04 with wheel `0.32.4.dev202612160710+diag.4914025` the December baseline legs read 130.50 (ctx512) and 119.25 (ctx2048) tok/s ([receipt](receipts/2026-12-18-rtx5060ti-batch-work-30000/README.md)) |
 
 Wheel commits `0.32.4.dev202611220031+40ee0fd15` and `0.32.4.dev202611220038+3a02ec62a` are recorded per run in the RTX 5060 Ti receipt.
 

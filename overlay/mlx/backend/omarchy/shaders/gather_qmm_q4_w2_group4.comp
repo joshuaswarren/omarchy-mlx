@@ -1,0 +1,314 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Pass 2 of grouped duplicate-expert affine 4-bit (group 32/64/128) gathered
+// matvec for unsorted multi-token decode / speculative MTP verify (m == 1,
+// transposed weights, K % 32 == 0, K % group_size == 0, N > 0, even rhs_offset,
+// lhs_offset % 8 == 0).
+//
+// Reads group_table produced by gather_qmm_expert_group4.comp: each workgroup
+// handles one expert group of cnt in 1..4 tokens (WG-uniform, zero divergence)
+// across COLS=4 columns per subgroup (32 cols/WG, matching GatherQmmQ4W2R4S8).
+// Coalesced uvec2 weight loads, Q4 nibble-to-float dequantization, and scalar
+// scale/bias loads run ONCE per group and are shared across all cnt tokens
+// while preserving exact Q4_QUAD_ACC left-associative summation order (0-ULP
+// bit-identical to GatherQmmQ4W2R4S8{BF16,F16}).
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) float16_t(f)
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  vec2 _p0 = unpackHalf2x16(lo); \
+  vec2 _p1 = unpackHalf2x16(hi); \
+  float x0 = _p0.x; float x1 = _p0.y; \
+  float x2 = _p1.x; float x3 = _p1.y;
+#else
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+#define STORE_VALUE(f) bf16_store(f)
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  float x0 = uintBitsToFloat(((lo) & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((lo) & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((hi) & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((hi) & 0xFFFF0000u);
+#endif
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+#ifndef ROWS_PER_SG
+#define ROWS_PER_SG 4u
+#endif
+#ifndef SUBGROUPS
+#define SUBGROUPS 8u
+#endif
+const uint COLS_PER_WG = uint(SUBGROUPS) * uint(ROWS_PER_SG);
+layout(local_size_x = SUBGROUPS * 32u) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  uvec4 values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer Scales {
+  STORAGE_TYPE values[];
+} scales;
+layout(set = 0, binding = 2, std430) readonly buffer InputW {
+  uvec2 values[];
+} input_w;
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  STORAGE_TYPE values[];
+} output_data;
+layout(set = 0, binding = 4, std430) readonly buffer Biases {
+  STORAGE_TYPE values[];
+} biases;
+layout(set = 0, binding = 5, std430) readonly buffer GroupTable {
+  uint values[];
+} group_table;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
+#define Q4_NIB(p, shift) \
+  (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
+#define Q4_QUAD_ACC(p, x0, x1, x2, x3, dst) { \
+  uint _pv = (p); \
+  dst += fma((x3), Q4_NIB(_pv, 12u), \
+      fma((x2), Q4_NIB(_pv, 8u), \
+          fma((x1), Q4_NIB(_pv, 4u), \
+              (x0) * Q4_NIB(_pv, 0u)))); \
+}
+#define DECODE4(p) \
+  vec4(Q4_NIB((p), 0u), Q4_NIB((p), 4u), Q4_NIB((p), 8u), Q4_NIB((p), 12u))
+#define QUAD_ACC(nq, x0, x1, x2, x3, dst) \
+  dst += fma((x3), (nq).w, fma((x2), (nq).z, fma((x1), (nq).y, (x0) * (nq).x)));
+
+// One quad of the outer product: unpack CNT x quads once, then decode 1 column
+// quad at a time (keeps live nibble decode to 4 GPRs instead of 4*ROWS_PER_SG).
+#define OUTER_QUAD_LOWREG(WSEL, XLO, XHI, CNT) { \
+  float _x0[CNT], _x1[CNT], _x2[CNT], _x3[CNT]; \
+  [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+    UNPACK_X4(XLO, XHI, a0, a1, a2, a3) \
+    insum[t] += ((a0 + a1) + a2) + a3; \
+    _x0[t] = a0; _x1[t] = a1; _x2[t] = a2; _x3[t] = a3; \
+  } \
+  [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+    vec4 nq = DECODE4(WSEL); \
+    [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+      QUAD_ACC(nq, _x0[t], _x1[t], _x2[t], _x3[t], dot[t][r]) \
+    } \
+  } \
+}
+
+#define RUN_Q4_SINGLE() { \
+  uint lhs0 = group_table.values[base + 2u]; \
+  uint out_batch0 = group_table.values[base + 6u]; \
+  uint xp = ((params.lhs_offset + lhs0 * k) >> 3u) + (lane << 1u); \
+  precise float acc[ROWS_PER_SG]; \
+  [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+    acc[r] = 0.0; \
+  } \
+  for (uint p = lane; p < pairs_per_row; p += 32u) { \
+    uvec2 wv[ROWS_PER_SG]; \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      wv[r] = input_w.values[wrow[r] + p]; \
+    } \
+    uvec4 xa = input_x.values[xp]; \
+    uvec4 xb = input_x.values[xp + 1u]; \
+    xp += 64u; \
+    precise float input_sum = 0.0; \
+    precise float dot[ROWS_PER_SG]; \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      dot[r] = 0.0; \
+    } \
+    { \
+      UNPACK_X4(xa.x, xa.y, x0, x1, x2, x3) \
+      input_sum += ((x0 + x1) + x2) + x3; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        Q4_QUAD_ACC(wv[r].x, x0, x1, x2, x3, dot[r]) \
+      } \
+    } \
+    { \
+      UNPACK_X4(xa.z, xa.w, x0, x1, x2, x3) \
+      input_sum += ((x0 + x1) + x2) + x3; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        Q4_QUAD_ACC(wv[r].x >> 16u, x0, x1, x2, x3, dot[r]) \
+      } \
+    } \
+    { \
+      UNPACK_X4(xb.x, xb.y, x0, x1, x2, x3) \
+      input_sum += ((x0 + x1) + x2) + x3; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        Q4_QUAD_ACC(wv[r].y, x0, x1, x2, x3, dot[r]) \
+      } \
+    } \
+    { \
+      UNPACK_X4(xb.z, xb.w, x0, x1, x2, x3) \
+      input_sum += ((x0 + x1) + x2) + x3; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        Q4_QUAD_ACC(wv[r].y >> 16u, x0, x1, x2, x3, dot[r]) \
+      } \
+    } \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      uint spr = srow[r] + (p >> group_shift); \
+      float sc = LOAD_VALUE(scales.values[spr]); \
+      float bi = LOAD_VALUE(biases.values[spr + sb_delta]); \
+      precise float bt = input_sum * bi; \
+      acc[r] += fma(sc, dot[r], bt); \
+    } \
+  } \
+  [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+    float total = subgroupAdd(acc[r]); \
+    if (lane == 0u && (col0 + r) < n) { \
+      output_data.values[params.output_offset + out_batch0 * n + col0 + r] = \
+          STORE_VALUE(total); \
+    } \
+  } \
+}
+
+// Unified grouped outer-product pass over TOK tokens (cnt in 2..4, unused lanes
+// padded with lhs[0] by gather_qmm_expert_group4.comp and skipped on store).
+// Runs TOK=3 for cnt in 2..3 and TOK=4 for cnt == 4 with hoisted 1-vec4 Q4
+// dequant and scalar scale/bias loads to keep VGPR pressure flat.
+#define RUN_Q4_GROUPED(TOK) { \
+  uint xb_t[TOK]; \
+  [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+    uint lhs_t = group_table.values[base + 2u + t]; \
+    xb_t[t] = (params.lhs_offset + lhs_t * k) >> 3u; \
+  } \
+  precise float acc[TOK][ROWS_PER_SG]; \
+  [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      acc[t][r] = 0.0; \
+    } \
+  } \
+  for (uint p = lane; p < pairs_per_row; p += 32u) { \
+    uvec2 wv[ROWS_PER_SG]; \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      wv[r] = input_w.values[wrow[r] + p]; \
+    } \
+    uvec4 xv[TOK]; \
+    [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+      xv[t] = input_x.values[xb_t[t] + (p << 1u)]; \
+    } \
+    precise float insum[TOK]; \
+    precise float dot[TOK][ROWS_PER_SG]; \
+    [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+      insum[t] = 0.0; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        dot[t][r] = 0.0; \
+      } \
+    } \
+    OUTER_QUAD_LOWREG(wv[r].x, xv[t].x, xv[t].y, TOK) \
+    OUTER_QUAD_LOWREG(wv[r].x >> 16u, xv[t].z, xv[t].w, TOK) \
+    [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+      xv[t] = input_x.values[xb_t[t] + (p << 1u) + 1u]; \
+    } \
+    OUTER_QUAD_LOWREG(wv[r].y, xv[t].x, xv[t].y, TOK) \
+    OUTER_QUAD_LOWREG(wv[r].y >> 16u, xv[t].z, xv[t].w, TOK) \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      uint spr = srow[r] + (p >> group_shift); \
+      float sc = LOAD_VALUE(scales.values[spr]); \
+      float bi = LOAD_VALUE(biases.values[spr + sb_delta]); \
+      [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+        precise float bt = insum[t] * bi; \
+        acc[t][r] += fma(sc, dot[t][r], bt); \
+      } \
+    } \
+  } \
+  [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+    if (t < cnt) { \
+      uint out_batch = group_table.values[base + 6u + t]; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        float total = subgroupAdd(acc[t][r]); \
+        if (lane == 0u && (col0 + r) < n) { \
+          output_data.values[params.output_offset + out_batch * n + col0 + r] = \
+              STORE_VALUE(total); \
+        } \
+      } \
+    } \
+  } \
+}
+
+void main() {
+  uint sg_in_wg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
+  uint k = params.matrix_k;
+  uint n = params.matrix_n;
+  uint wg_per_batch = (n + COLS_PER_WG - 1u) / COLS_PER_WG;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  uint group_count = group_table.values[0];
+  uint group_idx = wg_idx / wg_per_batch;
+  if (group_idx >= group_count) {
+    return;
+  }
+
+  uint col0 =
+      (wg_idx - group_idx * wg_per_batch) * COLS_PER_WG + sg_in_wg * uint(ROWS_PER_SG);
+  if (col0 >= n) {
+    return;
+  }
+
+  uint base = 1u + group_idx * 10u;
+  uint rhs = group_table.values[base + 0u];
+  uint cnt = group_table.values[base + 1u];
+
+  uint pairs_per_row = k >> 4u;
+  uint group_shift =
+      (params.reduce_size == 32u) ? 1u : ((params.reduce_size == 128u) ? 3u : 2u);
+  uint groups_per_row = pairs_per_row >> group_shift;
+  uint w_base_pair = params.rhs_offset >> 1u;
+  uint sb_delta = params.shape[3] - params.shape[2];
+
+  uint wrow[ROWS_PER_SG];
+  uint srow[ROWS_PER_SG];
+  [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+    uint c = min(col0 + r, n - 1u);
+    uint row = rhs * n + c;
+    wrow[r] = w_base_pair + row * pairs_per_row;
+    srow[r] = params.shape[2] + row * groups_per_row;
+  }
+
+  if (cnt == 1u) {
+    RUN_Q4_SINGLE()
+  } else if (cnt <= 3u) {
+    RUN_Q4_GROUPED(3u)
+  } else {
+    RUN_Q4_GROUPED(4u)
+  }
+}

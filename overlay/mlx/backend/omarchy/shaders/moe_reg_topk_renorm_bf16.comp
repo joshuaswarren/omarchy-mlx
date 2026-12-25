@@ -256,15 +256,17 @@ void main() {
   uint E = params.matrix_n;
   uint K = params.matrix_k;
 
-  float x[8];
-  uint key[8];
-  bool taken[8];
-  uint top_idx[16];
-  float top_val[16];
+  uint my_idx = 0u;
+  float my_val = 0.0;
 
   if ((params.flags & 2u) != 0u) {
     // Mode 1: f32 top-K selection (descending logit, ascending element
-    // index on ties) then softmax over the selected K.
+    // index on ties) then softmax over the selected K. Keep avail as a
+    // scalar bitmask and top_idx/top_val as per-lane scalars so compilers
+    // never spill dynamically-indexed local arrays to scratch memory.
+    float x[8];
+    uint key[8];
+    uint avail = 0u;
     [[unroll]] for (uint s = 0u; s < 8u; ++s) {
       uint i = lane + (s << 5u);
       if (i < E) {
@@ -273,45 +275,47 @@ void main() {
         uint u1 = uint(logit_data.values[base + 1u]);
         x[s] = uintBitsToFloat(u0 | (u1 << 16u));
         key[s] = f32_to_ord(x[s]);
-        taken[s] = false;
+        avail |= (1u << s);
       } else {
         x[s] = uintBitsToFloat(0xff800000u);
         key[s] = 0u;
-        taken[s] = true;
       }
     }
     for (uint r = 0u; r < K; ++r) {
       uint lo = 0u;
       uint li = 0xffffffffu;
-      uint ls = 0u;
       [[unroll]] for (uint s = 0u; s < 8u; ++s) {
-        if (!taken[s]) {
+        if ((avail & (1u << s)) != 0u) {
           uint i = lane + (s << 5u);
           if (key[s] > lo || (key[s] == lo && i < li)) {
             lo = key[s];
             li = i;
-            ls = s;
           }
         }
       }
       uint best_ord = wg_max_u32(lo, lane);
       uint best_i =
           wg_min_u32((lo == best_ord) ? li : 0xffffffffu, lane);
-      if (li == best_i) {
-        taken[ls] = true;
+      float win_x = 0.0;
+      [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+        uint i = lane + (s << 5u);
+        if ((avail & (1u << s)) != 0u && i == best_i) {
+          win_x = x[s];
+          avail &= ~(1u << s);
+        }
       }
-      float wv = wg_fetch_f32(
-          (li == best_i) ? x[ls] : 0.0, best_i & 31u, lane);
-      top_idx[r] = best_i;
-      top_val[r] = wv;
+      float wv = wg_fetch_f32(win_x, best_i & 31u, lane);
+      if (lane == r) {
+        my_idx = best_i;
+        my_val = wv;
+      }
     }
-    float vmax = top_val[0];
-    float ex = (lane < K) ? exp(top_val[lane] - vmax) : 0.0;
+    float vmax = wg_fetch_f32(my_val, 0u, lane);
+    float ex = (lane < K) ? exp(my_val - vmax) : 0.0;
     precise float normalizer = 1.0 / wg_sum_f32(ex, lane);
     if (lane < K) {
       float sc = ex * normalizer;
-      inds_data.values[params.rhs_offset + row * K + lane] =
-          top_idx[lane];
+      inds_data.values[params.rhs_offset + row * K + lane] = my_idx;
       uint sb = floatBitsToUint(sc);
       uint oidx = params.output_offset + 2u * (row * K + lane);
       score_data.values[oidx] = uint16_t(sb & 0xffffu);
@@ -321,86 +325,135 @@ void main() {
   }
 
   // Mode 0: exact fp32 softmax, storage-dtype probability rounding, then
-  // K rounds of key-packed subgroupMax selection.
-  [[unroll]] for (uint s = 0u; s < 8u; ++s) {
-    uint i = lane + (s << 5u);
-    x[s] = (i < E)
-        ? io_load(logit_data.values[params.lhs_offset + row * E + i])
-        : uintBitsToFloat(0xff800000u);
-  }
-  float m = x[0];
-  [[unroll]] for (uint s = 1u; s < 8u; ++s) {
-    m = max(m, x[s]);
-  }
-  float row_max = wg_max_f32(m, lane);
-
-  precise float ex[8];
-  [[unroll]] for (uint s = 0u; s < 8u; ++s) {
-    uint i = lane + (s << 5u);
-    ex[s] = (i < E) ? exp(x[s] - row_max) : 0.0;
-  }
-  // Exact 256-thread halving tree replayed lane-locally: thread L of
-  // subgroup 0 in the reference kernel reduces s_exp over
-  // {L, L+32, ..., L+224} — exactly this lane's slots.
-  precise float a0 = ex[0] + ex[4];
-  precise float a1 = ex[1] + ex[5];
-  precise float a2 = ex[2] + ex[6];
-  precise float a3 = ex[3] + ex[7];
-  precise float b0 = a0 + a2;
-  precise float b1 = a1 + a3;
-  precise float col_sum = b0 + b1;
-  precise float normalizer = 1.0 / wg_sum_f32(col_sum, lane);
-
-  // Pack ((p_bits << 16) | tie_key) so larger probability wins; the tie
-  // key and the destination slot follow the emitting pattern: the
-  // ascending-partition form (flags & 4 == 0) prefers the larger index on
-  // ties and lands the winner of round r at slot K-1-r, while the
-  // negated-partition form (flags & 4 != 0) prefers the smaller index and
-  // lands at slot r — both matching ArgSort's stable ordering.
+  // K rounds of key-packed subgroupMax selection. Every valid key has a
+  // unique non-zero tie_key in its low 16 bits, so clearing key[s] = 0u
+  // replaces taken[] without dynamic indexing.
   const bool desc_inds = (params.flags & 4u) != 0u;
-  [[unroll]] for (uint s = 0u; s < 8u; ++s) {
-    uint i = lane + (s << 5u);
-    if (i < E) {
-      uint p_bits = io_round_bits(ex[s] * normalizer);
-      key[s] =
-          (p_bits << 16u) | (desc_inds ? (0xffffu - i) : (i + 1u));
-      taken[s] = false;
-    } else {
-      key[s] = 0u;
-      taken[s] = true;
+  if (E <= 64u) {
+    // 2-slot fast path (e.g. E=60 qwen2_moe): slots 2..7 are exact
+    // padding (+0.0 in exp, -inf in max), so the 256-thread halving tree
+    // reduces identically to ex0 + ex1 using plain scalar registers only.
+    uint i0 = lane;
+    uint i1 = lane + 32u;
+    float x0 = (i0 < E)
+        ? io_load(logit_data.values[params.lhs_offset + row * E + i0])
+        : uintBitsToFloat(0xff800000u);
+    float x1 = (i1 < E)
+        ? io_load(logit_data.values[params.lhs_offset + row * E + i1])
+        : uintBitsToFloat(0xff800000u);
+    float m = max(max(x0, x1), uintBitsToFloat(0xff800000u));
+    float row_max = wg_max_f32(m, lane);
+    precise float ex0 = (i0 < E) ? exp(x0 - row_max) : 0.0;
+    precise float ex1 = (i1 < E) ? exp(x1 - row_max) : 0.0;
+    precise float col_sum = ex0 + ex1;
+    precise float normalizer = 1.0 / wg_sum_f32(col_sum, lane);
+    uint k0 = 0u;
+    uint k1 = 0u;
+    if (i0 < E) {
+      uint p_bits = io_round_bits(ex0 * normalizer);
+      k0 = (p_bits << 16u) | (desc_inds ? (0xffffu - i0) : (i0 + 1u));
     }
-  }
-  for (uint r = 0u; r < K; ++r) {
-    uint lo = 0u;
-    uint ls = 0u;
-    [[unroll]] for (uint s = 0u; s < 8u; ++s) {
-      if (!taken[s] && key[s] > lo) {
-        lo = key[s];
-        ls = s;
+    if (i1 < E) {
+      uint p_bits = io_round_bits(ex1 * normalizer);
+      k1 = (p_bits << 16u) | (desc_inds ? (0xffffu - i1) : (i1 + 1u));
+    }
+    for (uint r = 0u; r < K; ++r) {
+      uint lo = max(k0, k1);
+      uint best = wg_max_u32(lo, lane);
+      if (k0 == best) {
+        k0 = 0u;
+      }
+      if (k1 == best) {
+        k1 = 0u;
+      }
+      uint dst = desc_inds ? r : (K - 1u - r);
+      if (lane == dst) {
+        my_idx = desc_inds ? (0xffffu - (best & 0xffffu))
+                           : ((best & 0xffffu) - 1u);
+        my_val = io_load(uint16_t(best >> 16u));
       }
     }
-    uint best = wg_max_u32(lo, lane);
-    if (lo == best) {
-      taken[ls] = true;
+  } else {
+    float x[8];
+    uint key[8];
+    [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+      uint i = lane + (s << 5u);
+      x[s] = (i < E)
+          ? io_load(logit_data.values[params.lhs_offset + row * E + i])
+          : uintBitsToFloat(0xff800000u);
     }
-    uint dst = desc_inds ? r : (K - 1u - r);
-    top_idx[dst] = desc_inds ? (0xffffu - (best & 0xffffu))
+    float m = x[0];
+    [[unroll]] for (uint s = 1u; s < 8u; ++s) {
+      m = max(m, x[s]);
+    }
+    float row_max = wg_max_f32(m, lane);
+
+    precise float ex[8];
+    [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+      uint i = lane + (s << 5u);
+      ex[s] = (i < E) ? exp(x[s] - row_max) : 0.0;
+    }
+    // Exact 256-thread halving tree replayed lane-locally: thread L of
+    // subgroup 0 in the reference kernel reduces s_exp over
+    // {L, L+32, ..., L+224} — exactly this lane's slots.
+    precise float a0 = ex[0] + ex[4];
+    precise float a1 = ex[1] + ex[5];
+    precise float a2 = ex[2] + ex[6];
+    precise float a3 = ex[3] + ex[7];
+    precise float b0 = a0 + a2;
+    precise float b1 = a1 + a3;
+    precise float col_sum = b0 + b1;
+    precise float normalizer = 1.0 / wg_sum_f32(col_sum, lane);
+
+    // Pack ((p_bits << 16) | tie_key) so larger probability wins; the tie
+    // key and the destination slot follow the emitting pattern: the
+    // ascending-partition form (flags & 4 == 0) prefers the larger index on
+    // ties and lands the winner of round r at slot K-1-r, while the
+    // negated-partition form (flags & 4 != 0) prefers the smaller index and
+    // lands at slot r — both matching ArgSort's stable ordering.
+    [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+      uint i = lane + (s << 5u);
+      if (i < E) {
+        uint p_bits = io_round_bits(ex[s] * normalizer);
+        key[s] =
+            (p_bits << 16u) | (desc_inds ? (0xffffu - i) : (i + 1u));
+      } else {
+        key[s] = 0u;
+      }
+    }
+    for (uint r = 0u; r < K; ++r) {
+      uint lo = 0u;
+      [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+        lo = max(lo, key[s]);
+      }
+      uint best = wg_max_u32(lo, lane);
+      [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+        if (key[s] == best) {
+          key[s] = 0u;
+        }
+      }
+      uint dst = desc_inds ? r : (K - 1u - r);
+      if (lane == dst) {
+        my_idx = desc_inds ? (0xffffu - (best & 0xffffu))
                            : ((best & 0xffffu) - 1u);
-    top_val[dst] = io_load(uint16_t(best >> 16u));
+        my_val = io_load(uint16_t(best >> 16u));
+      }
+    }
   }
 
+  float ssum = 0.0;
+  if ((params.flags & 1u) != 0u) {
+    for (uint i = 0u; i < K; ++i) {
+      ssum += wg_fetch_f32(my_val, i, lane);
+    }
+  }
   if (lane < K) {
-    uint idx_val = top_idx[lane];
-    float sc = top_val[lane];
+    float sc = my_val;
     if ((params.flags & 1u) != 0u) {
-      float ssum = 0.0;
-      for (uint i = 0u; i < K; ++i) {
-        ssum += top_val[i];
-      }
       float ssum_io = io_load(uint16_t(io_round_bits(ssum)));
       sc = sc / ssum_io;
     }
-    inds_data.values[params.rhs_offset + row * K + lane] = idx_val;
+    inds_data.values[params.rhs_offset + row * K + lane] = my_idx;
     score_data.values[params.output_offset + row * K + lane] =
         uint16_t(io_round_bits(sc));
   }

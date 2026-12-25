@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/step_timeline.h"
 #include "mlx/backend/omarchy/vulkan.h"
 
@@ -74,6 +75,9 @@
 #include "elementwise_u32.h"
 #include "elementwise_f16.h"
 #include "elementwise_f32.h"
+#include "elementwise_hypot_bf16.h"
+#include "elementwise_hypot_f16.h"
+#include "elementwise_hypot_f32.h"
 #include "elementwise_power_bf16.h"
 #include "elementwise_power_f16.h"
 #include "elementwise_power_f32.h"
@@ -221,6 +225,15 @@
 #include "logsumexp_combine_f32.h"
 #include "logsumexp_combine_f16.h"
 #include "logsumexp_combine_bf16.h"
+#include "logsumexp_lanes_max_f32.h"
+#include "logsumexp_lanes_max_f16.h"
+#include "logsumexp_lanes_max_bf16.h"
+#include "logsumexp_lanes_sum_f32.h"
+#include "logsumexp_lanes_sum_f16.h"
+#include "logsumexp_lanes_sum_bf16.h"
+#include "logsumexp_lanes_merge_f32.h"
+#include "logsumexp_lanes_merge_f16.h"
+#include "logsumexp_lanes_merge_bf16.h"
 #include "reduce_row_f16.h"
 #include "reduce_row_f32.h"
 #include "hadamard_bf16.h"
@@ -230,6 +243,7 @@
 #include "exl3_decode_f16.h"
 #include "exl3_decode_f32.h"
 #include "exl3_gemv_mr_f32.h"
+#include "exl3_gemv_mr_kslab_f32.h"
 #include "exl3_gemv_mr_ksplit_f32.h"
 #include "exl3_gemv_mr_ksplit_reduce_f32.h"
 #include "exl3_slc_plan.h"
@@ -563,6 +577,8 @@
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_fast.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s8w2_fast_3w.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s19w2_fast_3w.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r1s8w2_fast_3w.h"
+#include "qmm_vec_q4_multi_subgroup_bf16_r2s4w2_fast_3w.h"
 #include "qmm_vec_q4_swiglu_bf16_r2s8w2.h"
 #include "qmm_vec_q4_swiglu_bf16_r2s8w2_fast.h"
 #include "qmm_vec_q4_swiglu_bf16_r1s8w2.h"
@@ -701,6 +717,8 @@
 #include "sdpa_decode_online_outgate_sg16_bf16_hd256.h"
 #include "indexer_score_bf16.h"
 #include "indexer_score_f32.h"
+#include "indexer_score_row_bf16.h"
+#include "indexer_score_row_f32.h"
 #include "indexer_expand.h"
 #include "sdpa_decode_split_p2_outgate_hd128.h"
 #include "sdpa_decode_split_p2_outgate_hd256.h"
@@ -723,6 +741,8 @@
 #include "sdpa_vjp_odo_bf16.h"
 #include "sdpa_vjp_ds_f32.h"
 #include "sdpa_vjp_lse_f32.h"
+#include "sdpa_vjp_accum_f32.h"
+#include "sdpa_vjp_window_mask_f32.h"
 #include "sdpa_vjp_reduce_f32.h"
 #include "sdpa_vjp_reduce_f16.h"
 #include "sdpa_vjp_reduce_bf16.h"
@@ -762,8 +782,12 @@
 #include "gated_delta_decode_perrow_pfw_conv_norm_bf16.h"
 #include "gated_delta_decode_perrow_pf_conv_gqa_bf16.h"
 #include "gated_delta_decode_perrow_pf_conv_norm_gqa_bf16.h"
+#include "gated_delta_decode_perrow_pf_conv_norm_gqa_burst_bf16.h"
+#include "gated_delta_decode_perrow_pfw_conv_norm_gqa_burst_bf16.h"
 #include "gated_delta_prefill_bf16.h"
 #include "gated_delta_prefill_legacy_bf16.h"
+#include "gated_delta_product_bf16.h"
+#include "gated_delta_product_k64_bf16.h"
 #include "gated_delta_prefill_coopmat_bf16.h"
 #include "gated_delta_prefill_coopmat_batch_bf16.h"
 #include "gated_delta_prefill_coopmat_split_prep_bf16.h"
@@ -884,6 +908,8 @@
 #include "gated_delta_decode_perrow_pf_bf16.h"
 #include "gated_delta_prefill_bf16.h"
 #include "gated_delta_prefill_legacy_bf16.h"
+#include "gated_delta_product_bf16.h"
+#include "gated_delta_product_k64_bf16.h"
 #include "qmm_fma_precise_f16.h"
 #include "matmul_fma_bf16.h"
 #include "qmm_fma_f16.h"
@@ -1150,6 +1176,8 @@
 #include "qmm_vec_word_subgroup_bf16_q8g64_r2s16w2.h"
 #include "qmm_vec_word_subgroup_bf16_q8g32_r2s16w2.h"
 #include "qmm_vec_q2_word_subgroup_f32.h"
+#include "qmm_vec_q2_word_subgroup_f32_const_f16.h"
+#include "qmm_vec_q2_word_subgroup_f32_const_bf16.h"
 #include "qmm_vec_q2_word_subgroup_f16.h"
 #include "qmm_vec_q2_word_subgroup_bf16.h"
 #include "qmm_vec_q3_word_subgroup_f32.h"
@@ -1179,6 +1207,8 @@
 #include "gather_qmm_nvfp4_w2_group4_bf16.h"
 #include "gather_qmm_mxfp4_w2_group4_bf16.h"
 #include "gather_qmm_mxfp8_w4_group4_bf16.h"
+#include "gather_qmm_q4_w2_group4_bf16.h"
+#include "gather_qmm_q4_w2_group4_f16.h"
 #include "depth_attention_f32.h"
 #include "inkling_short_conv_bf16.h"
 #include "inkling_message_gate_pre_bf16.h"
@@ -1248,6 +1278,7 @@
 #include "sdpa_decode_split_q8_ms_p1_r2_bf16_hd256.h"
 #include "sdpa_decode_split_q8_ms_p1_r4_bf16_hd256.h"
 #include "sdpa_decode_split_q8_ms_p1_r8_bf16_hd256.h"
+#include "sdpa_decode_split_q8_ms_p1_r8_stage64_bf16_hd256.h"
 #include "sdpa_decode_split_q4_ms_p1_r1_bf16_hd256.h"
 #include "sdpa_decode_split_q4_ms_p1_r2_bf16_hd256.h"
 #include "sdpa_decode_split_q4_ms_p1_r4_bf16_hd256.h"
@@ -1345,6 +1376,9 @@
 #include "sdpa_decode_single_ms_shufflep_bf16_hd128.h"
 #include "sdpa_decode_single_ms_outgate_shufflep_bf16_hd128.h"
 #include "sdpa_decode_single_ms_selfnorm_shufflep_bf16_hd128.h"
+#include "sdpa_decode_single_ms_rows_bf16_hd128.h"
+#include "sdpa_decode_single_ms_rows_shufflep_bf16_hd128.h"
+#include "lmhead_q2_screen.h"
 #include "gather_qmm_nvfp4_w2_r2s8_bf16.h"
 #include "gather_qmm_nvfp4_w2_r8s8_bf16.h"
 #include "gather_qmm_nvfp4_l8s8_bf16.h"
@@ -1403,9 +1437,12 @@
 #include "gather_qmm_q4_w2_r4s8_f16.h"
 #include "gather_qmm_q8_w4_r4s8_bf16.h"
 #include "gather_qmm_q8_w4_r4s8_f16.h"
+#include "gather_qmm_q8_w4_group4_bf16.h"
+#include "gather_qmm_q8_w4_group4_f16.h"
 #include "gather_qmm_q4_w2_r2s8_swiglu_bf16.h"
 #include "gather_qmm_q4_w2_r2s8_swiglu_f16.h"
 #include "gather_qmm_q4_w2_r2s8_wsum_bf16.h"
+#include "gather_qmm_q4_w2_r2s4_moe_epi_bf16.h"
 #include "gather_qmm_q4_w2_r2s8_wsum_f16.h"
 #include "gather_qmm_word2_bf16.h"
 #include "gather_qmm_word2_f16.h"
@@ -1443,6 +1480,9 @@
 #include "moe_reg_topk_renorm_f16.h"
 #include "geglu_bf16.h"
 #include "ergo_post_res_norm_bf16.h"
+#include "norm_add_bf16.h"
+#include "norm_add_norm_bf16.h"
+#include "rms_norm_sandwich_bf16.h"
 #include "fast_rms_norm_f16.h"
 #include "fast_rms_norm_bf16.h"
 #include "fast_rms_norm_apple_bf16.h"
@@ -1535,6 +1575,7 @@
 #include "matmul_coopmat16_nax_f16.h"
 #include "qmm_prefill_coopmat16_nax_f16.h"
 #include "qmm_prefill_q4_coopmat16_nax_v2_m128k32_f16.h"
+#include "qmm_prefill_q4_coopmat16_nax_v2_m128k32_radv_f16.h"
 #include "qmm_prefill_q8_coopmat16_nax_v2_m128k32_f16.h"
 #include "qmm_coopmat_f16_q2.h"
 #include "qmm_coopmat_x32_q2.h"
@@ -1561,6 +1602,7 @@
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s32w2_up_fast_3m.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r4s8w2_up_fast_3m.h"
 #include "qwen4_router_scores_f32.h"
+#include "qwen4_router_fused_topk_renorm_bf16.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s31w2_fast_d4096_t512.h"
 #include "qmm_vec_q4_multi_subgroup_bf16_r2s15w2_up_fast_4m.h"
@@ -1580,8 +1622,10 @@
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096_midsb.h"
 #include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096p2.h"
+#include "qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096p3.h"
 #include "qmm_vec_q4_swiglu_bf16_r2s16w2_fast.h"
 #include "qmm_vec_q4_swiglu_f16_r2s16w2_fast.h"
+#include "qmm_vec_q4_word_subgroup_f16_r2s32w2.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s16w2_fast_midsb_b1.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s4w2_fast_b1.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s4w2_fast_b1_convres_epi.h"
@@ -1602,6 +1646,8 @@
 #include "gather_qmm_tile_affine_q8_coopmat16_v2_m64k32_f16.h"
 #include "gather_qmm_tile_affine_q4_coopmat16_v2_m128k32_f16.h"
 #include "gather_qmm_tile_affine_q8_coopmat16_v2_m128k32_f16.h"
+#include "gather_qmm_tile_affine_q4_coopmat16_v2_m64k32_radv_f16.h"
+#include "gather_qmm_tile_affine_q4_coopmat16_v2_m128k32_radv_f16.h"
 #ifdef MLX_OMARCHY_BF16_DIRECT
 #include "matmul_direct_bf16_nn.h"
 #include "matmul_direct_bf16_nt.h"
@@ -1625,6 +1671,10 @@
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_tail.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs_tail.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_plainkv.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail_plainkv.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_plainkv.h"
+#include "sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_tail_plainkv.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_steel.h"
 #include "sdpa_prefill_flash_causal_coopmat_bf16_steel_hd256.h"
 #include "sdpa_prefill_flash_mask_coopmat_bf16_steel_hd256.h"
@@ -1660,6 +1710,8 @@
 #include "gather_qmm_tile_affine_q8_coopmat16_v2_m64k32_bf16.h"
 #include "gather_qmm_tile_affine_q4_coopmat16_v2_m128k32_bf16.h"
 #include "gather_qmm_tile_affine_q8_coopmat16_v2_m128k32_bf16.h"
+#include "gather_qmm_tile_affine_q4_coopmat16_v2_m64k32_radv_bf16.h"
+#include "gather_qmm_tile_affine_q4_coopmat16_v2_m128k32_radv_bf16.h"
 #include "gather_qmm_tile_affine_coopmat8_bf16.h"
 #include "gather_qmm_tile_affine_coopmat8_exp_bf16.h"
 #include "qmm_prefill_fp_coopmat16_nax_bf16.h"
@@ -1674,6 +1726,7 @@
 #include "qmm_prefill_q4_coopmat16_nax_v2_m64k32_bf16.h"
 #include "qmm_prefill_q4_coopmat16_nax_v2_m128k64_bf16.h"
 #include "qmm_prefill_q4_coopmat16_nax_v2_m128k32_pipe_bf16.h"
+#include "qmm_prefill_q4_coopmat16_nax_v2_m128k32_radv_bf16.h"
 #include "qmm_prefill_q8_coopmat16_nax_v2_m128k32_bf16.h"
 #include "qmm_prefill_q2_coopmat16_nax_v2_m128k32_bf16.h"
 #include "qmm_prefill_q3_coopmat16_nax_v2_m128k32_bf16.h"
@@ -1759,6 +1812,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     // exl3_gemv_mr.comp: 256-lane workgroup (8x32-lane warps); the
     // row-quad xor-reduce and s_p staging both assume subgroupSize 32.
     case ComputeKernel::Exl3GemvMrF32:
+    case ComputeKernel::Exl3GemvMrKslabF32:
     // exl3_gemv_mr_ksplit{,_reduce}.comp: same 256-lane (8x32) workgroup.
     case ComputeKernel::Exl3GemvMrKsplitF32:
     case ComputeKernel::Exl3GemvMrKsplitReduceF32:
@@ -1794,6 +1848,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4MultiSubgroupF16R2S4W2:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S4W2:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w:
     case ComputeKernel::QmmVecQ4MultiOutgateBF16:
     case ComputeKernel::QmmVecQ4SwigluBF16R1S4W2:
     case ComputeKernel::QmmVecQ4SwigluBF16R1S4W2Fast:
@@ -1953,6 +2008,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSingleMsShufflePBF16Hd128:
     case ComputeKernel::SdpaDecodeSingleMsOutgateShufflePBF16Hd128:
     case ComputeKernel::SdpaDecodeSingleMsSelfNormShufflePBF16Hd128:
+    case ComputeKernel::SdpaDecodeSingleMsRowsBF16Hd128:
+    case ComputeKernel::SdpaDecodeSingleMsRowsShufflePBF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP1R4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP1R8BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitMsP2BF16Hd128:
@@ -1970,6 +2027,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R2BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R8Stage64BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitQ4MsP1R1BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitQ4MsP1R2BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitQ4MsP1R4BF16Hd256:
@@ -2000,8 +2058,10 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSealKvK4V2P1R4BF16Hd256:
     case ComputeKernel::SdpaDecodeSealKvK4V2P1R8BF16Hd256:
     case ComputeKernel::GatherQmmExpertGroup4:
-    // 128-lane workgroups (four 32-lane subgroups, four experts per WG).
+    // 128-lane workgroups (four 32-lane subgroups, four experts/cols per WG).
     case ComputeKernel::Qwen4RouterScoresF32:
+    case ComputeKernel::Qwen4RouterFusedTopkRenormBF16:
+    case ComputeKernel::GatherQmmQ4W2R2S4MoeEpiBF16:
     // Multi-WG barrier-free coalesced GDN decode (4 subgroups x 32 lanes).
     case ComputeKernel::GatedDeltaDecodeBF16Sg32:
     // 128-lane workgroups (four 32-lane subgroups, four rows per WG).
@@ -2020,6 +2080,21 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastAddRmsNormF32Sg:
     case ComputeKernel::FastAddRmsNormF16Sg:
     case ComputeKernel::FastAddRmsNormBF16Sg:
+    // fast_add_layer_norm_f32_sg.comp: 128 threads = four 32-lane
+    // subgroups, four rows per workgroup; the row select, the 32-lane
+    // shuffle reduce and the lane + 32*k element map all assume 32.
+    case ComputeKernel::FastAddLayerNormF32Sg:
+    // int8_matmul_f32coop.comp: 128 threads = four 32-lane subgroups,
+    // each owning a 32x32 quarter of the 64x64 tile.
+    case ComputeKernel::Int8MatmulF32CoopOp:
+    // logsumexp_lanes.comp wide passes: 128 threads = four 32-lane
+    // subgroups; the lane map and the segment shuffles assume 32.
+    case ComputeKernel::LogSumExpLanesMaxF32:
+    case ComputeKernel::LogSumExpLanesMaxF16:
+    case ComputeKernel::LogSumExpLanesMaxBF16:
+    case ComputeKernel::LogSumExpLanesSumF32:
+    case ComputeKernel::LogSumExpLanesSumF16:
+    case ComputeKernel::LogSumExpLanesSumBF16:
       return 128u;
 
     // 256-lane workgroups (SLOTS_PER_GROUP=8, the APPLE_REDUCTION and
@@ -2081,6 +2156,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecNvfp4Batch7F16:
     case ComputeKernel::QmmVecNvfp4Batch8F16:
     case ComputeKernel::QmmVecQ2WordSubgroupF32:
+    case ComputeKernel::QmmVecQ2WordSubgroupF32ConstF16:
+    case ComputeKernel::QmmVecQ2WordSubgroupF32ConstBF16:
     case ComputeKernel::QmmVecQ2WordSubgroupF16:
     case ComputeKernel::QmmVecQ2WordSubgroupBF16:
     case ComputeKernel::QmmVecQ3WordSubgroupF32:
@@ -2217,6 +2294,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Fast3w:
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R1S8W2Fast3w:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2Upfront:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M:
@@ -2369,6 +2447,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmQ4W2RowsT3C4F16:
     case ComputeKernel::GatherQmmQ8W4R4S8BF16:
     case ComputeKernel::GatherQmmQ8W4R4S8F16:
+    case ComputeKernel::GatherQmmQ8W4Group4BF16:
+    case ComputeKernel::GatherQmmQ8W4Group4F16:
     case ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16:
     case ComputeKernel::GatherQmmQ4W2R2S8SwigluF16:
     case ComputeKernel::GatherQmmQ4W2R2S8WsumBF16:
@@ -2412,6 +2492,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmNvfp4W2Group4BF16:
     case ComputeKernel::GatherQmmMxfp4W2Group4BF16:
     case ComputeKernel::GatherQmmMxfp8W4Group4BF16:
+    case ComputeKernel::GatherQmmQ4W2Group4BF16:
+    case ComputeKernel::GatherQmmQ4W2Group4F16:
     case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32BF16:
     case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M64K32BF16:
     case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M64K64BF16:
@@ -2428,10 +2510,15 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M64K32BF16:
     case ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32BF16:
     case ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M128K32BF16:
+    case ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M64K32RadvF16:
+    case ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32RadvF16:
+    case ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M64K32RadvBF16:
+    case ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32RadvBF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M64K32BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K64BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32PipeBF16:
+    case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32RadvBF16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ2Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ3Coopmat16NaxV2M128K32BF16:
@@ -2440,6 +2527,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherInt8MatmulS8Coop16V2Op:
     case ComputeKernel::Int8MatmulS8Coop16V2RawF32Op:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32F16:
+    case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32RadvF16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32F16:
     case ComputeKernel::QmmPrefillQ2Coopmat16NaxV2M128K32F16:
     case ComputeKernel::QmmPrefillQ3Coopmat16NaxV2M128K32F16:
@@ -2519,6 +2607,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2048:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2:
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096Midsb:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M:
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast:
@@ -2536,6 +2625,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13C:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB4:
+    case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB6:
+    case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd128G13CB8:
     case ComputeKernel::SdpaDecodeOnlineSg32BF16Hd256:
     case ComputeKernel::SdpaDecodeIndexedSg32BF16Hd256:
     case ComputeKernel::SdpaDecodeOnlineRopeSg32BF16Hd256:
@@ -2583,6 +2674,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
 
     case ComputeKernel::QmmVecQ4SwigluBF16R2S32W2Fast:
     case ComputeKernel::QmmVecQ4SwigluBF16R2S32W2FastP2:
+    case ComputeKernel::QmmVecQ4WordSubgroupF16R2S32W2:
       return 1024u;
 
     default:
@@ -2613,6 +2705,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {elementwise_power_f16, elementwise_power_f16_size};
     case ComputeKernel::ElementwisePowerBF16:
       return {elementwise_power_bf16, elementwise_power_bf16_size};
+    case ComputeKernel::ElementwiseHypotF32:
+      return {elementwise_hypot_f32, elementwise_hypot_f32_size};
+    case ComputeKernel::ElementwiseHypotF16:
+      return {elementwise_hypot_f16, elementwise_hypot_f16_size};
+    case ComputeKernel::ElementwiseHypotBF16:
+      return {elementwise_hypot_bf16, elementwise_hypot_bf16_size};
     case ComputeKernel::ElementwiseLiteF32:
       return {elementwise_lite_f32, elementwise_lite_f32_size};
     case ComputeKernel::ElementwiseLiteF16:
@@ -2972,6 +3070,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {exl3_decode_bf16, exl3_decode_bf16_size};
     case ComputeKernel::Exl3GemvMrF32:
       return {exl3_gemv_mr_f32, exl3_gemv_mr_f32_size};
+    case ComputeKernel::Exl3GemvMrKslabF32:
+      return {exl3_gemv_mr_kslab_f32, exl3_gemv_mr_kslab_f32_size};
     case ComputeKernel::Exl3GemvMrKsplitF32:
       return {exl3_gemv_mr_ksplit_f32, exl3_gemv_mr_ksplit_f32_size};
     case ComputeKernel::Exl3GemvMrKsplitReduceF32:
@@ -3448,6 +3548,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gated_delta_decode_perrow_pf_conv_norm_gqa_bf16,
           gated_delta_decode_perrow_pf_conv_norm_gqa_bf16_size};
+    case ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurst:
+      return {
+          gated_delta_decode_perrow_pf_conv_norm_gqa_burst_bf16,
+          gated_delta_decode_perrow_pf_conv_norm_gqa_burst_bf16_size};
+    case ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurstWide:
+      return {
+          gated_delta_decode_perrow_pfw_conv_norm_gqa_burst_bf16,
+          gated_delta_decode_perrow_pfw_conv_norm_gqa_burst_bf16_size};
     case ComputeKernel::GatedDeltaDecodeStateBF16:
       return {gated_delta_decode_state_bf16, gated_delta_decode_state_bf16_size};
     case ComputeKernel::GatedDeltaDecodeGqaStateBF16:
@@ -3530,6 +3638,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeIndexedSg32BF16Hd256:
       return {sdpa_decode_indexed_sg32_bf16_hd256,
               sdpa_decode_indexed_sg32_bf16_hd256_size};
+    case ComputeKernel::IndexerScoreRowBF16:
+      return {indexer_score_row_bf16, indexer_score_row_bf16_size};
+    case ComputeKernel::IndexerScoreRowF32:
+      return {indexer_score_row_f32, indexer_score_row_f32_size};
     case ComputeKernel::IndexerScoreBF16:
       return {indexer_score_bf16, indexer_score_bf16_size};
     case ComputeKernel::IndexerScoreF32:
@@ -3765,6 +3877,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_word_subgroup_f16_r2s4w2,
           qmm_vec_q4_word_subgroup_f16_r2s4w2_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupF16R2S32W2:
+      return {
+          qmm_vec_q4_word_subgroup_f16_r2s32w2,
+          qmm_vec_q4_word_subgroup_f16_r2s32w2_size};
     case ComputeKernel::QmmVecQ4WordSubgroupBF16G128:
       return {
           qmm_vec_q4_word_subgroup_bf16_g128,
@@ -3968,6 +4084,11 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gated_delta_prefill_legacy_bf16,
           gated_delta_prefill_legacy_bf16_size};
+    case ComputeKernel::GatedDeltaProductBF16:
+      return {gated_delta_product_bf16, gated_delta_product_bf16_size};
+    case ComputeKernel::GatedDeltaProductK64BF16:
+      return {
+          gated_delta_product_k64_bf16, gated_delta_product_k64_bf16_size};
     case ComputeKernel::GatedDeltaPrefillCoopmatBF16:
       return {
           gated_delta_prefill_coopmat_bf16,
@@ -4466,6 +4587,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_vjp_ds_f32, sdpa_vjp_ds_f32_size};
     case ComputeKernel::SdpaVjpLseF32:
       return {sdpa_vjp_lse_f32, sdpa_vjp_lse_f32_size};
+    case ComputeKernel::SdpaVjpAccumF32:
+      return {sdpa_vjp_accum_f32, sdpa_vjp_accum_f32_size};
+    case ComputeKernel::SdpaVjpWindowMaskF32:
+      return {sdpa_vjp_window_mask_f32, sdpa_vjp_window_mask_f32_size};
     case ComputeKernel::SdpaVjpReduceF32:
       return {sdpa_vjp_reduce_f32, sdpa_vjp_reduce_f32_size};
     case ComputeKernel::SdpaVjpReduceF16:
@@ -4739,6 +4864,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_tile_affine_q8_coopmat16_v2_m128k32_f16,
           gather_qmm_tile_affine_q8_coopmat16_v2_m128k32_f16_size};
+    case ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M64K32RadvF16:
+      return {
+          gather_qmm_tile_affine_q4_coopmat16_v2_m64k32_radv_f16,
+          gather_qmm_tile_affine_q4_coopmat16_v2_m64k32_radv_f16_size};
+    case ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32RadvF16:
+      return {
+          gather_qmm_tile_affine_q4_coopmat16_v2_m128k32_radv_f16,
+          gather_qmm_tile_affine_q4_coopmat16_v2_m128k32_radv_f16_size};
     case ComputeKernel::MatmulF16Coopmat16Nax:
       return {matmul_coopmat16_nax_f16, matmul_coopmat16_nax_f16_size};
     case ComputeKernel::QmmPrefillCoopmat16NaxF16:
@@ -4747,6 +4880,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_prefill_q4_coopmat16_nax_v2_m128k32_f16,
           qmm_prefill_q4_coopmat16_nax_v2_m128k32_f16_size};
+    case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32RadvF16:
+      return {
+          qmm_prefill_q4_coopmat16_nax_v2_m128k32_radv_f16,
+          qmm_prefill_q4_coopmat16_nax_v2_m128k32_radv_f16_size};
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32F16:
       return {
           qmm_prefill_q8_coopmat16_nax_v2_m128k32_f16,
@@ -4832,6 +4969,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs_tail,
           sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_heads2_rs_tail_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8PlainKv:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_plainkv,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_plainkv_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8TailPlainKv:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail_plainkv,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_tail_plainkv_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsPlainKv:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_plainkv,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_plainkv_size};
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsTailPlainKv:
+      return {
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_tail_plainkv,
+          sdpa_prefill_flash_causal_coopmat_bf16_qchunk8_rs_tail_plainkv_size};
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Steel:
       return {
           sdpa_prefill_flash_causal_coopmat_bf16_steel,
@@ -4940,6 +5093,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_tile_affine_q8_coopmat16_v2_m128k32_bf16,
           gather_qmm_tile_affine_q8_coopmat16_v2_m128k32_bf16_size};
+    case ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M64K32RadvBF16:
+      return {
+          gather_qmm_tile_affine_q4_coopmat16_v2_m64k32_radv_bf16,
+          gather_qmm_tile_affine_q4_coopmat16_v2_m64k32_radv_bf16_size};
+    case ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32RadvBF16:
+      return {
+          gather_qmm_tile_affine_q4_coopmat16_v2_m128k32_radv_bf16,
+          gather_qmm_tile_affine_q4_coopmat16_v2_m128k32_radv_bf16_size};
     case ComputeKernel::GatherQmmTileAffineCoopmat8BF16:
       return {
           gather_qmm_tile_affine_coopmat8_bf16,
@@ -4996,6 +5157,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_prefill_q4_coopmat16_nax_v2_m128k32_pipe_bf16,
           qmm_prefill_q4_coopmat16_nax_v2_m128k32_pipe_bf16_size};
+    case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32RadvBF16:
+      return {
+          qmm_prefill_q4_coopmat16_nax_v2_m128k32_radv_bf16,
+          qmm_prefill_q4_coopmat16_nax_v2_m128k32_radv_bf16_size};
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
       return {
           qmm_prefill_q8_coopmat16_nax_v2_m128k32_bf16,
@@ -5055,6 +5220,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2Rs:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsTail:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8Heads2RsTail:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8PlainKv:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8TailPlainKv:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsPlainKv:
+    case ComputeKernel::SdpaCausalFlashCoopmatBF16Qchunk8RsTailPlainKv:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16Steel:
     case ComputeKernel::SdpaCausalFlashCoopmatBF16SteelHd256:
     case ComputeKernel::SdpaMaskFlashCoopmatBF16SteelHd256:
@@ -5090,6 +5259,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M64K32BF16:
     case ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32BF16:
     case ComputeKernel::GatherQmmTileAffineQ8Coopmat16V2M128K32BF16:
+    case ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M64K32RadvBF16:
+    case ComputeKernel::GatherQmmTileAffineQ4Coopmat16V2M128K32RadvBF16:
     case ComputeKernel::GatherQmmTileAffineCoopmat8BF16:
     case ComputeKernel::GatherQmmTileAffineCoopmat8ExpBF16:
     case ComputeKernel::QmmPrefillFpCoopmat16NaxBF16:
@@ -5101,6 +5272,7 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M64K32BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K64BF16:
     case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32PipeBF16:
+    case ComputeKernel::QmmPrefillQ4Coopmat16NaxV2M128K32RadvBF16:
     case ComputeKernel::QmmPrefillQ8Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ2Coopmat16NaxV2M128K32BF16:
     case ComputeKernel::QmmPrefillQ3Coopmat16NaxV2M128K32BF16:
@@ -5546,6 +5718,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ2WordSubgroupF32:
       return {qmm_vec_q2_word_subgroup_f32,
               qmm_vec_q2_word_subgroup_f32_size};
+    case ComputeKernel::QmmVecQ2WordSubgroupF32ConstF16:
+      return {qmm_vec_q2_word_subgroup_f32_const_f16,
+              qmm_vec_q2_word_subgroup_f32_const_f16_size};
+    case ComputeKernel::QmmVecQ2WordSubgroupF32ConstBF16:
+      return {qmm_vec_q2_word_subgroup_f32_const_bf16,
+              qmm_vec_q2_word_subgroup_f32_const_bf16_size};
     case ComputeKernel::QmmVecQ2WordSubgroupF16:
       return {qmm_vec_q2_word_subgroup_f16,
               qmm_vec_q2_word_subgroup_f16_size};
@@ -5609,6 +5787,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_mxfp4_w2_group4_bf16, gather_qmm_mxfp4_w2_group4_bf16_size};
     case ComputeKernel::GatherQmmMxfp8W4Group4BF16:
       return {gather_qmm_mxfp8_w4_group4_bf16, gather_qmm_mxfp8_w4_group4_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2Group4BF16:
+      return {gather_qmm_q4_w2_group4_bf16, gather_qmm_q4_w2_group4_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2Group4F16:
+      return {gather_qmm_q4_w2_group4_f16, gather_qmm_q4_w2_group4_f16_size};
     case ComputeKernel::DepthAttentionF32:
       return {depth_attention_f32, depth_attention_f32_size};
     case ComputeKernel::InklingShortConvBF16:
@@ -5647,6 +5829,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {geglu_bf16, geglu_bf16_size};
     case ComputeKernel::ErgoPostResNormBF16:
       return {ergo_post_res_norm_bf16, ergo_post_res_norm_bf16_size};
+    case ComputeKernel::NormAddBF16:
+      return {norm_add_bf16, norm_add_bf16_size};
+    case ComputeKernel::NormAddNormBF16:
+      return {norm_add_norm_bf16, norm_add_norm_bf16_size};
+    case ComputeKernel::RmsNormSandwichBF16:
+      return {rms_norm_sandwich_bf16, rms_norm_sandwich_bf16_size};
     case ComputeKernel::InklingRelMaskBF16:
       return {inkling_rel_mask_bf16, inkling_rel_mask_bf16_size};
     case ComputeKernel::InklingDynShortConvBF16:
@@ -5785,6 +5973,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_split_q8_ms_p1_r4_bf16_hd256, sdpa_decode_split_q8_ms_p1_r4_bf16_hd256_size};
     case ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd256:
       return {sdpa_decode_split_q8_ms_p1_r8_bf16_hd256, sdpa_decode_split_q8_ms_p1_r8_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSplitQ8MsP1R8Stage64BF16Hd256:
+      return {sdpa_decode_split_q8_ms_p1_r8_stage64_bf16_hd256,
+              sdpa_decode_split_q8_ms_p1_r8_stage64_bf16_hd256_size};
     case ComputeKernel::SdpaDecodeSplitQ4MsP1R1BF16Hd256:
       return {sdpa_decode_split_q4_ms_p1_r1_bf16_hd256, sdpa_decode_split_q4_ms_p1_r1_bf16_hd256_size};
     case ComputeKernel::SdpaDecodeSplitQ4MsP1R2BF16Hd256:
@@ -6003,6 +6194,16 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           sdpa_decode_single_ms_selfnorm_shufflep_bf16_hd128,
           sdpa_decode_single_ms_selfnorm_shufflep_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSingleMsRowsBF16Hd128:
+      return {
+          sdpa_decode_single_ms_rows_bf16_hd128,
+          sdpa_decode_single_ms_rows_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSingleMsRowsShufflePBF16Hd128:
+      return {
+          sdpa_decode_single_ms_rows_shufflep_bf16_hd128,
+          sdpa_decode_single_ms_rows_shufflep_bf16_hd128_size};
+    case ComputeKernel::LmHeadQ2ScreenF32:
+      return {lmhead_q2_screen, lmhead_q2_screen_size};
     case ComputeKernel::GatherQmmNvfp4W2R2S8BF16:
       return {
           gather_qmm_nvfp4_w2_r2s8_bf16,
@@ -6257,6 +6458,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_q8_w4_r4s8_bf16, gather_qmm_q8_w4_r4s8_bf16_size};
     case ComputeKernel::GatherQmmQ8W4R4S8F16:
       return {gather_qmm_q8_w4_r4s8_f16, gather_qmm_q8_w4_r4s8_f16_size};
+    case ComputeKernel::GatherQmmQ8W4Group4BF16:
+      return {gather_qmm_q8_w4_group4_bf16, gather_qmm_q8_w4_group4_bf16_size};
+    case ComputeKernel::GatherQmmQ8W4Group4F16:
+      return {gather_qmm_q8_w4_group4_f16, gather_qmm_q8_w4_group4_f16_size};
     case ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16:
       return {
           gather_qmm_q4_w2_r2s8_swiglu_bf16,
@@ -6269,6 +6474,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           gather_qmm_q4_w2_r2s8_wsum_bf16,
           gather_qmm_q4_w2_r2s8_wsum_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2R2S4MoeEpiBF16:
+      return {
+          gather_qmm_q4_w2_r2s4_moe_epi_bf16,
+          gather_qmm_q4_w2_r2s4_moe_epi_bf16_size};
     case ComputeKernel::GatherQmmQ4W2R2S8WsumF16:
       return {
           gather_qmm_q4_w2_r2s8_wsum_f16,
@@ -6309,6 +6518,24 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {logsumexp_combine_f16, logsumexp_combine_f16_size};
     case ComputeKernel::LogSumExpCombineBF16:
       return {logsumexp_combine_bf16, logsumexp_combine_bf16_size};
+    case ComputeKernel::LogSumExpLanesMaxF32:
+      return {logsumexp_lanes_max_f32, logsumexp_lanes_max_f32_size};
+    case ComputeKernel::LogSumExpLanesMaxF16:
+      return {logsumexp_lanes_max_f16, logsumexp_lanes_max_f16_size};
+    case ComputeKernel::LogSumExpLanesMaxBF16:
+      return {logsumexp_lanes_max_bf16, logsumexp_lanes_max_bf16_size};
+    case ComputeKernel::LogSumExpLanesSumF32:
+      return {logsumexp_lanes_sum_f32, logsumexp_lanes_sum_f32_size};
+    case ComputeKernel::LogSumExpLanesSumF16:
+      return {logsumexp_lanes_sum_f16, logsumexp_lanes_sum_f16_size};
+    case ComputeKernel::LogSumExpLanesSumBF16:
+      return {logsumexp_lanes_sum_bf16, logsumexp_lanes_sum_bf16_size};
+    case ComputeKernel::LogSumExpLanesMergeF32:
+      return {logsumexp_lanes_merge_f32, logsumexp_lanes_merge_f32_size};
+    case ComputeKernel::LogSumExpLanesMergeF16:
+      return {logsumexp_lanes_merge_f16, logsumexp_lanes_merge_f16_size};
+    case ComputeKernel::LogSumExpLanesMergeBF16:
+      return {logsumexp_lanes_merge_bf16, logsumexp_lanes_merge_bf16_size};
     case ComputeKernel::GatherQmmWord2BF16:
       return {gather_qmm_word2_bf16, gather_qmm_word2_bf16_size};
     case ComputeKernel::GatherQmmWord2F16:
@@ -6435,6 +6662,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s19w2_fast_3w,
           qmm_vec_q4_multi_subgroup_bf16_r2s19w2_fast_3w_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r2s4w2_fast_3w,
+          qmm_vec_q4_multi_subgroup_bf16_r2s4w2_fast_3w_size};
+    case ComputeKernel::QmmVecQ4MultiSubgroupBF16R1S8W2Fast3w:
+      return {
+          qmm_vec_q4_multi_subgroup_bf16_r1s8w2_fast_3w,
+          qmm_vec_q4_multi_subgroup_bf16_r1s8w2_fast_3w_size};
     case ComputeKernel::QmmVecQ4SwigluBF16R2S8W2Fast:
       return {
           qmm_vec_q4_swiglu_bf16_r2s8w2_fast,
@@ -6680,6 +6915,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
           qmm_vec_q4_multi_subgroup_bf16_r4s8w2_up_fast_3m_size};
     case ComputeKernel::Qwen4RouterScoresF32:
       return {qwen4_router_scores_f32, qwen4_router_scores_f32_size};
+    case ComputeKernel::Qwen4RouterFusedTopkRenormBF16:
+      return {
+          qwen4_router_fused_topk_renorm_bf16,
+          qwen4_router_fused_topk_renorm_bf16_size};
     case ComputeKernel::QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M:
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s31w2_up_fast_3m,
@@ -6740,6 +6979,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096p2,
           qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096p2_size};
+    case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P3:
+      return {
+          qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096p3,
+          qmm_vec_q4_resnorm_vec4_bf16_r2s32w2_fast_d4096p3_size};
     case ComputeKernel::QmmVecQ4SwigluBF16R2S16W2Fast:
       return {
           qmm_vec_q4_swiglu_bf16_r2s16w2_fast,
@@ -6810,7 +7053,8 @@ ComputeRuntime::ComputeRuntime(
     bool subgroup_size_32_admitted,
     bool subgroup_size_64_admitted,
     bool subgroup_size_32_wide_admitted,
-    uint32_t subgroup_size_32_admitted_max_wg)
+    uint32_t subgroup_size_32_admitted_max_wg,
+    bool subgroup_size_fixed_32)
     : device_(device),
       binding_limit_(binding_limit),
       subgroup_size_(subgroup_size),
@@ -6820,7 +7064,8 @@ ComputeRuntime::ComputeRuntime(
       subgroup_size_64_admitted_(subgroup_size_64_admitted),
       subgroup_size_32_wide_admitted_(subgroup_size_32_wide_admitted),
       subgroup_size_32_admitted_max_wg_(
-          subgroup_size_32_admitted_max_wg) {
+          subgroup_size_32_admitted_max_wg),
+      subgroup_size_fixed_32_(subgroup_size_fixed_32) {
   auto& dt = vk::device_table();
   if (binding_limit_ == 0 || binding_limit_ > kComputeBindingBudget) {
     throw std::invalid_argument("[omarchy] invalid compute binding budget.");
@@ -6838,7 +7083,7 @@ ComputeRuntime::ComputeRuntime(
   // allocated from it and every dispatch pushes its descriptors inline.
   // MLX_OMARCHY_PUSH_DESCRIPTORS=0 stays on the classic pool-allocated
   // path; the bit is all-or-nothing for the layout.
-  const char* push_env = std::getenv("MLX_OMARCHY_PUSH_DESCRIPTORS");
+  const char* push_env = omarchy::env_str("MLX_OMARCHY_PUSH_DESCRIPTORS");
   push_descriptors_ = !(push_env != nullptr && push_env[0] == '0') &&
       dt.CmdPushDescriptorSetKHR != nullptr;
 
@@ -6978,7 +7223,9 @@ VkPipeline ComputeRuntime::create_pipeline(ComputeKernel kernel) {
   // runs about 1.8x faster in 16-lane subgroups than in the device-wide 32-lane
   // pin (the driver picks 16 for it when unpinned). Where 16 is not legal it
   // keeps the global pin. The legacy build stays on the global pin.
-  if (kernel == ComputeKernel::GatedDeltaPrefillBF16 &&
+  if ((kernel == ComputeKernel::GatedDeltaPrefillBF16 ||
+       kernel == ComputeKernel::GatedDeltaProductBF16 ||
+       kernel == ComputeKernel::GatedDeltaProductK64BF16) &&
       subgroup_size_16_admitted_) {
     return create_pipeline(
         std::span<const uint32_t>{
@@ -7058,6 +7305,36 @@ VkPipeline ComputeRuntime::create_pipeline(ComputeKernel kernel) {
   // native-32 device takes the default below; anything else fails
   // closed rather than running the workgroup at the wrong width.
   const uint32_t subgroup32_wg = kernel_subgroup32_workgroup(kernel);
+  if ((kernel == ComputeKernel::GatherQmmQ4W2Group4BF16 ||
+       kernel == ComputeKernel::GatherQmmQ4W2Group4F16) &&
+      subgroup32_wg != 0u) {
+    // Pin requiredSubgroupSize = 32 whenever legally admitted (even on
+    // native-32 devices) so SPIR-V 1.6 varying subgroup sizes cannot widen
+    // the 32-lane compaction/reduction passes; otherwise require fixed-width
+    // 32-lane hardware and fail closed on unpinnable varying-width devices.
+    if (subgroup32_wg <= subgroup_size_32_admitted_max_wg_) {
+      return create_pipeline(
+          std::span<const uint32_t>{
+              reinterpret_cast<const uint32_t*>(bytes),
+              size / sizeof(uint32_t)},
+          "main",
+          nullptr,
+          32u);
+    }
+    if (!subgroup_size_fixed_32_) {
+      throw std::runtime_error(
+          "[omarchy] Group4 kernel requires a guaranteed 32-lane subgroup in a " +
+          std::to_string(subgroup32_wg) +
+          "-lane workgroup; hardware is neither fixed-32 nor legally pinnable to 32.");
+    }
+    return create_pipeline(
+        std::span<const uint32_t>{
+            reinterpret_cast<const uint32_t*>(bytes),
+            size / sizeof(uint32_t)},
+        "main",
+        nullptr,
+        0u);
+  }
   if (subgroup32_wg != 0u && subgroup_size_ != 32u) {
     if (subgroup32_wg > subgroup_size_32_admitted_max_wg_) {
       throw std::runtime_error(
@@ -7092,7 +7369,7 @@ VkPipeline ComputeRuntime::create_pipeline(ComputeKernel kernel) {
 static ComputeRuntime::BindingAccess reflect_binding_access(
     std::span<const uint32_t> spirv) {
   ComputeRuntime::BindingAccess out;
-  if (const char* v = std::getenv("MLX_OMARCHY_DEP_RW");
+  if (const char* v = omarchy::env_str("MLX_OMARCHY_DEP_RW");
       v != nullptr && v[0] == '0') {
     return out;
   }

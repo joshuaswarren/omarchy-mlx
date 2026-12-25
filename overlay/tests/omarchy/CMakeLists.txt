@@ -260,10 +260,19 @@ target_include_directories(omarchy_fitq_container_lavapipe_tests PRIVATE
 add_test(NAME omarchy_fitq_container_lavapipe_tests COMMAND omarchy_fitq_container_lavapipe_tests)
 set_tests_properties(omarchy_fitq_container_lavapipe_tests PROPERTIES TIMEOUT 300)
 
+add_executable(omarchy_quant_amax_bits_tests test_quant_amax_bits.cpp)
+target_include_directories(omarchy_quant_amax_bits_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+add_test(NAME omarchy_quant_amax_bits_tests COMMAND omarchy_quant_amax_bits_tests)
 add_executable(omarchy_sdpa_prefill_select_tests test_sdpa_prefill_select.cpp)
 target_include_directories(omarchy_sdpa_prefill_select_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
 add_test(NAME omarchy_sdpa_prefill_select_tests COMMAND omarchy_sdpa_prefill_select_tests)
+
+add_executable(omarchy_rdna_fa_select_tests test_rdna_fa_select.cpp)
+target_include_directories(omarchy_rdna_fa_select_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+add_test(NAME omarchy_rdna_fa_select_tests COMMAND omarchy_rdna_fa_select_tests)
 
 add_executable(omarchy_inference_weight_tests test_inference_weights.cpp)
 target_include_directories(omarchy_inference_weight_tests PRIVATE
@@ -441,6 +450,17 @@ doctest_discover_tests(omarchy_dep_tracker_tests)
 add_test(NAME omarchy_dep_tracker_tests
          COMMAND omarchy_dep_tracker_tests)
 
+# Per-eval env cache: pure host logic inside libmlx (device.cpp), no GPU.
+add_executable(omarchy_env_cache_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_env_cache.cpp)
+target_link_libraries(omarchy_env_cache_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_env_cache_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_env_cache_tests PRIVATE ${SANITIZER_LINK_FLAGS})
+
+doctest_discover_tests(omarchy_env_cache_tests)
+add_test(NAME omarchy_env_cache_tests COMMAND omarchy_env_cache_tests)
+
 # KernelRecheck debug entry: translate one generated-MSL file from argv.
 add_executable(omarchy_custom_kernel_translate_dump
                ${CMAKE_CURRENT_SOURCE_DIR}/translate_dump_main.cpp
@@ -607,6 +627,20 @@ target_link_options(omarchy_matmul_family_tests
 doctest_discover_tests(omarchy_matmul_family_tests)
 add_test(NAME omarchy_matmul_family_tests
          COMMAND omarchy_matmul_family_tests)
+# Metal/Vulkan quantization kernel dispatch parity (quant_dispatch_parity.json).
+# One TEST_CASE per table row; scripts/ci/quant_dispatch_parity.py run reads
+# each case's dispatch from its MLX_OMARCHY_STEP_TIMELINE file.
+add_executable(omarchy_quant_dispatch_parity_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_quant_dispatch_parity.cpp)
+target_link_libraries(omarchy_quant_dispatch_parity_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_quant_dispatch_parity_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_quant_dispatch_parity_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+
+doctest_discover_tests(omarchy_quant_dispatch_parity_tests)
+add_test(NAME omarchy_quant_dispatch_parity_tests
+         COMMAND omarchy_quant_dispatch_parity_tests)
 
 add_executable(omarchy_distributed_tests
                ${CMAKE_CURRENT_SOURCE_DIR}/test_distributed_ops.cpp
@@ -981,6 +1015,20 @@ doctest_discover_tests(omarchy_sdpa_causal_ragged_tests)
 add_test(NAME omarchy_sdpa_causal_ragged_tests
          COMMAND omarchy_sdpa_causal_ragged_tests)
 
+# Sliding-window SDPA and its tiled backward (upstream #5214, #5223): values
+# against a double host reference, and 0-ULP parity of the tile skip.
+add_executable(omarchy_sdpa_vjp_window_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_sdpa_vjp_window.cpp)
+target_link_libraries(omarchy_sdpa_vjp_window_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_sdpa_vjp_window_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_sdpa_vjp_window_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+
+doctest_discover_tests(omarchy_sdpa_vjp_window_tests)
+add_test(NAME omarchy_sdpa_vjp_window_tests
+         COMMAND omarchy_sdpa_vjp_window_tests)
+
 # ScatterDeterminism: float scatter reductions (hardware fp32 atomicAdd
 # for Sum, CAS fp32 multiply for Prod, fp32 scratch for half types),
 # bool Scatter (packed-byte deterministic RMW), and non-dense layout
@@ -1064,20 +1112,31 @@ target_include_directories(omarchy_sdpa_decode_mask_flag_tests PRIVATE
 add_test(NAME omarchy_sdpa_decode_mask_flag_tests
          COMMAND omarchy_sdpa_decode_mask_flag_tests)
 
-# Whole-step host timeline ring: header-only, pure C++, no GPU and no mlx
-# linkage. Covers disabled zero-clock cost, ring wrap-around, concurrency,
-# and env-gated atexit NDJSON dump.
+# Whole-step host timeline ring: pure C++ unit tests (no GPU), but timeline
+# gates read env_str() in device.cpp so this target links mlx for the symbol.
 find_package(Threads REQUIRED)
 add_executable(omarchy_step_timeline_tests test_step_timeline.cpp)
 target_include_directories(omarchy_step_timeline_tests PRIVATE
                            ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
-target_link_libraries(omarchy_step_timeline_tests PRIVATE Threads::Threads)
+target_link_libraries(omarchy_step_timeline_tests PRIVATE mlx Threads::Threads)
 target_compile_options(omarchy_step_timeline_tests
                        PRIVATE ${SANITIZER_COMPILE_FLAGS})
 target_link_options(omarchy_step_timeline_tests
                     PRIVATE ${SANITIZER_LINK_FLAGS})
 add_test(NAME omarchy_step_timeline_tests
          COMMAND omarchy_step_timeline_tests)
+
+# ICD selection policy (system Honeykrisp ICD beats the packaged driver, retry
+# onto the system ICD, actionable error). Header-only, no mlx linkage; it was
+# only runnable by hand (tests/run-identity-tests.sh) before this target.
+add_executable(omarchy_honeykrisp_identity_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy/tests/honeykrisp_identity_test.cpp)
+target_compile_options(omarchy_honeykrisp_identity_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_honeykrisp_identity_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+add_test(NAME omarchy_honeykrisp_identity_tests
+         COMMAND omarchy_honeykrisp_identity_tests)
 
 # One-op GPU eval ordering test: proves eval.cpp stamps step_begin/batch_open
 # before the first primitive's pipeline_lookup/desc_update/cmd_begin/cmd_record.
@@ -1202,6 +1261,16 @@ add_executable(omarchy_xe16_big_tile_tests test_xe16_big_tile.cpp)
 target_link_libraries(omarchy_xe16_big_tile_tests PRIVATE mlx doctest)
 doctest_discover_tests(omarchy_xe16_big_tile_tests)
 add_test(NAME omarchy_xe16_big_tile_tests COMMAND omarchy_xe16_big_tile_tests)
+# Pure dispatch helpers of qmm_prefill_select.h that no other suite pins: the
+# tile-family capability probe, the CMAT16 device defaults, the prefer-64 and
+# rows128 M floors, the cheap-dequant env read and the occupancy floor. No GPU:
+# the cases that read the environment run in a forked child.
+add_executable(omarchy_qmm_prefill_dispatch_env_tests
+               test_qmm_prefill_dispatch_env.cpp)
+target_link_libraries(omarchy_qmm_prefill_dispatch_env_tests PRIVATE mlx doctest)
+doctest_discover_tests(omarchy_qmm_prefill_dispatch_env_tests)
+add_test(NAME omarchy_qmm_prefill_dispatch_env_tests
+         COMMAND omarchy_qmm_prefill_dispatch_env_tests)
 
 # WrongValueSweep: float-to-bool casts decide from encoded bits (driver
 # denorm flush turned f32/bf16 subnormals into False), and same-mode

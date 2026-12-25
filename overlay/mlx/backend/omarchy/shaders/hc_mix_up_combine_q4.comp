@@ -8,15 +8,14 @@
 //   up[o]     = sum_i u[i] * (q4[o,i]*scale[o,i/64] + bias[o,i/64])
 //   mixed[i]  = (1/hc) * sum_c bf16( bf16(sigmoid(up[c*d+i])) * normed[c*d+i] )
 //
-// The GEMV replays qmm_vec.comp's per-word non-fast Q4_ROW
-// path): a lane owns one eight-element word, per-quad chain sums into
-// input_sum, the two nibble-quad fma ladders into dot, per-word
-// fma(scale, dot, sum*bias), subgroupAdd.
-//
-// Grid: d/isw workgroups x 256 lanes, isw = 256/hc i-elements per WG.
-// Each WG covers the hc*isw = 256 rows {c*d + wg*isw + i}, subgroup s
-// owns rows 32s..32s+31 of that set and stages the bf16 outputs in
-// shared; lanes < isw then fold the hc products per output element.
+// Zero shared memory, zero barriers.
+// Grid: (d / 8, rows, 1) x 256 lanes (8 subgroups): each subgroup owns one
+// output channel i = wg * 8 + sg across all hc streams. For the Qwen4
+// geometry (lowrank == 256, hc == 4, hd % 8 == 0), ALL 32 lanes are active:
+// lanes 0..15 own streams (0, 1) and lanes 16..31 own streams (2, 3), each
+// half running exact 2W Q4_ROW FMAs + 16-lane butterfly reduction (exact
+// 0-ULP match to 32-lane subgroupAdd with zero upper half), halving GPRs
+// and doubling SIMD utilization vs 16-active-lane execution.
 
 #version 460
 
@@ -31,12 +30,18 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer UIn {
   uint16_t v[];
 } u_in;
+layout(set = 0, binding = 0, std430) readonly buffer UInV {
+  uvec4 v[];
+} u_in_v;
 layout(set = 0, binding = 1, std430) readonly buffer Normed {
   uint16_t v[];
 } normed;
 layout(set = 0, binding = 2, std430) readonly buffer WU {
   uint v[];
 } w_u;
+layout(set = 0, binding = 2, std430) readonly buffer WUV {
+  uvec2 v[];
+} w_u_v;
 layout(set = 0, binding = 3, std430) readonly buffer SU {
   uint16_t v[];
 } s_u;
@@ -66,7 +71,7 @@ layout(push_constant) uniform Params {
   float alpha;
   float beta_f;
   uint dims;
-  uint shape[4];       // d, hc, isw, unused
+  uint shape[4];       // d, hc, isw (8), unused
   uint in_strides[4];
   uint out_strides[4];
 } params;
@@ -77,10 +82,9 @@ float bf16_load(uint16_t bits) {
 
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
-  if (isnan(value)) {
-    return uint16_t((bits >> 16) | 0x40u);
-  }
-  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+  uint rounded = (bits + 0x7fffu + ((bits >> 16u) & 1u)) >> 16u;
+  uint qnan = (bits >> 16u) | 0x40u;
+  return uint16_t(((bits & 0x7fffffffu) > 0x7f800000u) ? qnan : rounded);
 }
 
 #define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
@@ -88,76 +92,186 @@ uint16_t bf16_store(float value) {
   (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
    FIELD_UNIT(shift))
 
-shared uint16_t up_sh[256];
+#define UNPACK_UVEC4_BF16(V, X0, X1, X2, X3, X4, X5, X6, X7) \
+  const float X0 = uintBitsToFloat(((V).x & 0xFFFFu) << 16u); \
+  const float X1 = uintBitsToFloat((V).x & 0xFFFF0000u); \
+  const float X2 = uintBitsToFloat(((V).y & 0xFFFFu) << 16u); \
+  const float X3 = uintBitsToFloat((V).y & 0xFFFF0000u); \
+  const float X4 = uintBitsToFloat(((V).z & 0xFFFFu) << 16u); \
+  const float X5 = uintBitsToFloat((V).z & 0xFFFF0000u); \
+  const float X6 = uintBitsToFloat(((V).w & 0xFFFFu) << 16u); \
+  const float X7 = uintBitsToFloat((V).w & 0xFFFF0000u);
+
+#define Q4_2W_DOT(WW, A0, A1, A2, A3, A4, A5, A6, A7, B0, B1, B2, B3, B4, B5, B6, B7, OUT_DOT) { \
+  const uint _wah = (WW).x >> 16u; \
+  const uint _wbh = (WW).y >> 16u; \
+  precise float _d = 0.0; \
+  _d += fma((A3), Q4_NIB((WW).x, 12u), fma((A2), Q4_NIB((WW).x, 8u), \
+      fma((A1), Q4_NIB((WW).x, 4u), (A0) * Q4_NIB((WW).x, 0u)))); \
+  _d += fma((A7), Q4_NIB(_wah, 12u), fma((A6), Q4_NIB(_wah, 8u), \
+      fma((A5), Q4_NIB(_wah, 4u), (A4) * Q4_NIB(_wah, 0u)))); \
+  _d += fma((B3), Q4_NIB((WW).y, 12u), fma((B2), Q4_NIB((WW).y, 8u), \
+      fma((B1), Q4_NIB((WW).y, 4u), (B0) * Q4_NIB((WW).y, 0u)))); \
+  _d += fma((B7), Q4_NIB(_wbh, 12u), fma((B6), Q4_NIB(_wbh, 8u), \
+      fma((B5), Q4_NIB(_wbh, 4u), (B4) * Q4_NIB(_wbh, 0u)))); \
+  OUT_DOT = _d; \
+}
 
 void main() {
   const uint d = params.shape[0];
   const uint hc = params.shape[1];
-  const uint isw = params.shape[2];      // i-stripe = 256/hc
   const uint lowrank = params.matrix_n;
+  const uint hd = params.matrix_m;
   const uint row_words = lowrank >> 3u;
   const uint groups_per_row = params.matrix_k;
   const uint wg = gl_WorkGroupID.x;
   const uint row = gl_WorkGroupID.y;
-  const uint lane = gl_LocalInvocationID.x;
   const uint sg = gl_SubgroupID;
   const uint sgl = gl_SubgroupInvocationID;
 
-  // GEMV: rows {c*d + wg*isw + i_local}, subgroup s owns j in [32s, 32s+32)
-  // with c = j/isw, i_local = j%isw.
-  for (uint j = sg * 32u; j < sg * 32u + 32u; ++j) {
-    const uint o = (j / isw) * d + wg * isw + (j % isw);
+  const uint i = wg * 8u + sg;
+  if (i >= d) {
+    return;
+  }
+
+  const bool use_2w = ((lowrank & 63u) == 0u) && ((hd & 7u) == 0u);
+
+  // Fast path: Qwen4 geometry (lowrank == 256, hc == 4, exact 2W).
+  // All 32 lanes active: lanes 0..15 compute streams (0, 1), lanes 16..31
+  // compute streams (2, 3), cutting GPRs ~2x and removing all lane_on guards.
+  if (lowrank == 256u && hc == 4u && use_2w) {
+    const uint half_sg = sgl >> 4u;
+    const uint kl = sgl & 15u;
+    const uint grp = kl >> 2u;
+    const uint oA = (half_sg * 2u) * d + i;
+    const uint oB = oA + d;
+
+    // Issue cold weight/scale/bias loads upfront before unpacking u_in.
+    const uvec2 wwA = w_u_v.v[oA * 16u + kl];
+    const uvec2 wwB = w_u_v.v[oB * 16u + kl];
+    const uint16_t scA_h = s_u.v[oA * 4u + grp];
+    const uint16_t biA_h = b_u.v[oA * 4u + grp];
+    const uint16_t scB_h = s_u.v[oB * 4u + grp];
+    const uint16_t biB_h = b_u.v[oB * 4u + grp];
+
+    const uvec4 xa = u_in_v.v[row * 32u + kl * 2u];
+    const uvec4 xb = u_in_v.v[row * 32u + kl * 2u + 1u];
+    UNPACK_UVEC4_BF16(xa, a0, a1, a2, a3, a4, a5, a6, a7)
+    UNPACK_UVEC4_BF16(xb, b0, b1, b2, b3, b4, b5, b6, b7)
+
+    precise float input_sum = 0.0;
+    input_sum += ((a0 + a1) + a2) + a3;
+    input_sum += ((a4 + a5) + a6) + a7;
+    input_sum += ((b0 + b1) + b2) + b3;
+    input_sum += ((b4 + b5) + b6) + b7;
+
+    float dA, dB;
+    Q4_2W_DOT(wwA, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, dA)
+    Q4_2W_DOT(wwB, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, dB)
+
+    precise float btA = input_sum * bf16_load(biA_h);
+    precise float btB = input_sum * bf16_load(biB_h);
+    precise float ta = fma(bf16_load(scA_h), dA, btA);
+    precise float tb = fma(bf16_load(scB_h), dB, btB);
+
+    // 16-lane butterfly reduction matching AGX subgroupAdd tree (xor 1,2,4,8).
+    ta += subgroupShuffleXor(ta, 1u);
+    ta += subgroupShuffleXor(ta, 2u);
+    ta += subgroupShuffleXor(ta, 4u);
+    ta += subgroupShuffleXor(ta, 8u);
+    tb += subgroupShuffleXor(tb, 1u);
+    tb += subgroupShuffleXor(tb, 2u);
+    tb += subgroupShuffleXor(tb, 4u);
+    tb += subgroupShuffleXor(tb, 8u);
+
+    const float t0 = ta;
+    const float t1 = tb;
+    const float t2 = subgroupShuffle(ta, 16u);
+    const float t3 = subgroupShuffle(tb, 16u);
+
+    if (sgl == 0u) {
+      const uint nb = row * hd;
+      const float u0 = bf16_load(bf16_store(t0));
+      const float u1 = bf16_load(bf16_store(t1));
+      const float u2 = bf16_load(bf16_store(t2));
+      const float u3 = bf16_load(bf16_store(t3));
+      const float g0 = bf16_load(bf16_store(1.0 / (1.0 + exp(-u0))));
+      const float g1 = bf16_load(bf16_store(1.0 / (1.0 + exp(-u1))));
+      const float g2 = bf16_load(bf16_store(1.0 / (1.0 + exp(-u2))));
+      const float g3 = bf16_load(bf16_store(1.0 / (1.0 + exp(-u3))));
+      precise float mix = 0.0;
+      mix += bf16_load(bf16_store(g0 * bf16_load(normed.v[nb + i])));
+      mix += bf16_load(bf16_store(g1 * bf16_load(normed.v[nb + d + i])));
+      mix += bf16_load(bf16_store(g2 * bf16_load(normed.v[nb + 2u * d + i])));
+      mix += bf16_load(bf16_store(g3 * bf16_load(normed.v[nb + 3u * d + i])));
+      // Canonicalize -0.0 to +0.0 to match ReduceGeneral's +0.0-seeded sum.
+      if (mix == 0.0) {
+        mix = 0.0;
+      }
+      const float sumv = bf16_load(bf16_store(mix));
+      mixed.v[row * d + i] = bf16_store(sumv * 0.25);
+    }
+    return;
+  }
+
+  // General path: any lowrank % 64 == 0, any hc <= 8.
+  precise float mix = 0.0;
+  for (uint c = 0u; c < hc; ++c) {
+    const uint o = c * d + i;
     precise float acc = 0.0;
-    for (uint w = sgl; w < (lowrank >> 3u); w += 32u) {
-      const uint xb = w << 3u;
-      const float x0 = bf16_load(u_in.v[row * lowrank + xb + 0u]);
-      const float x1 = bf16_load(u_in.v[row * lowrank + xb + 1u]);
-      const float x2 = bf16_load(u_in.v[row * lowrank + xb + 2u]);
-      const float x3 = bf16_load(u_in.v[row * lowrank + xb + 3u]);
-      const float x4 = bf16_load(u_in.v[row * lowrank + xb + 4u]);
-      const float x5 = bf16_load(u_in.v[row * lowrank + xb + 5u]);
-      const float x6 = bf16_load(u_in.v[row * lowrank + xb + 6u]);
-      const float x7 = bf16_load(u_in.v[row * lowrank + xb + 7u]);
-      precise float input_sum = 0.0;
-      input_sum += ((x0 + x1) + x2) + x3;
-      input_sum += ((x4 + x5) + x6) + x7;
-      const uint word = w_u.v[o * row_words + w];
-      const uint word_hi = word >> 16u;
-      precise float dot = 0.0;
-      dot += fma(x3, Q4_NIB(word, 12u), fma(x2, Q4_NIB(word, 8u),
-          fma(x1, Q4_NIB(word, 4u), x0 * Q4_NIB(word, 0u))));
-      dot += fma(x7, Q4_NIB(word_hi, 12u), fma(x6, Q4_NIB(word_hi, 8u),
-          fma(x5, Q4_NIB(word_hi, 4u), x4 * Q4_NIB(word_hi, 0u))));
-      const uint grp = w >> 3u;
-      const float scale = bf16_load(s_u.v[o * groups_per_row + grp]);
-      const float bias = bf16_load(b_u.v[o * groups_per_row + grp]);
-      precise float bias_term = input_sum * bias;
-      acc += fma(scale, dot, bias_term);
+    if (use_2w) {
+      const uint pairs_per_row = row_words >> 1u;
+      for (uint w = sgl * 2u; w < row_words; w += 64u) {
+        const uvec4 xa = u_in_v.v[row * row_words + w];
+        const uvec4 xb = u_in_v.v[row * row_words + w + 1u];
+        UNPACK_UVEC4_BF16(xa, a0, a1, a2, a3, a4, a5, a6, a7)
+        UNPACK_UVEC4_BF16(xb, b0, b1, b2, b3, b4, b5, b6, b7)
+        precise float input_sum = 0.0;
+        input_sum += ((a0 + a1) + a2) + a3;
+        input_sum += ((a4 + a5) + a6) + a7;
+        input_sum += ((b0 + b1) + b2) + b3;
+        input_sum += ((b4 + b5) + b6) + b7;
+        const uvec2 ww = w_u_v.v[o * pairs_per_row + (w >> 1u)];
+        float dot;
+        Q4_2W_DOT(ww, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, dot)
+        const uint grp = w >> 3u;
+        const float scale = bf16_load(s_u.v[o * groups_per_row + grp]);
+        const float bias = bf16_load(b_u.v[o * groups_per_row + grp]);
+        precise float bias_term = input_sum * bias;
+        acc += fma(scale, dot, bias_term);
+      }
+    } else {
+      for (uint w = sgl; w < row_words; w += 32u) {
+        const uvec4 xw = u_in_v.v[row * row_words + w];
+        UNPACK_UVEC4_BF16(xw, x0, x1, x2, x3, x4, x5, x6, x7)
+        precise float input_sum = 0.0;
+        input_sum += ((x0 + x1) + x2) + x3;
+        input_sum += ((x4 + x5) + x6) + x7;
+        const uint word = w_u.v[o * row_words + w];
+        const uint word_hi = word >> 16u;
+        precise float dot = 0.0;
+        dot += fma(x3, Q4_NIB(word, 12u), fma(x2, Q4_NIB(word, 8u),
+            fma(x1, Q4_NIB(word, 4u), x0 * Q4_NIB(word, 0u))));
+        dot += fma(x7, Q4_NIB(word_hi, 12u), fma(x6, Q4_NIB(word_hi, 8u),
+            fma(x5, Q4_NIB(word_hi, 4u), x4 * Q4_NIB(word_hi, 0u))));
+        const uint grp = w >> 3u;
+        const float scale = bf16_load(s_u.v[o * groups_per_row + grp]);
+        const float bias = bf16_load(b_u.v[o * groups_per_row + grp]);
+        precise float bias_term = input_sum * bias;
+        acc += fma(scale, dot, bias_term);
+      }
     }
     const float total = subgroupAdd(acc);
     if (sgl == 0u) {
-      // The unfused GEMV rounds its output to bf16 before sigmoid reads it.
-      up_sh[j] = bf16_store(total);
-    }
-  }
-  barrier();
-  // Combine: mean(axis=-2) of sigmoid(up)*normed = f32 sum in c order,
-  // scaled by 1/hc. Each product rounds to bf16 first.
-  if (lane < isw) {
-    const uint i_local = lane;
-    precise float mix = 0.0;
-    for (uint c = 0u; c < hc; ++c) {
-      const float upv = bf16_load(up_sh[c * isw + i_local]);
-      const float sgv =
-          bf16_load(bf16_store(1.0 / (1.0 + exp(-upv))));
-      const float nv =
-          bf16_load(normed.v[row * hc * d + c * d + wg * isw + i_local]);
+      const float upv = bf16_load(bf16_store(total));
+      const float sgv = bf16_load(bf16_store(1.0 / (1.0 + exp(-upv))));
+      const float nv = bf16_load(normed.v[row * hd + o]);
       mix += bf16_load(bf16_store(sgv * nv));
     }
-    // mean = multiply(sum, normalizer): the sum output rounds to bf16
-    // before the bf16 normalizer multiply.
+  }
+  if (sgl == 0u) {
     const float sumv = bf16_load(bf16_store(mix));
-    mixed.v[row * d + wg * isw + i_local] =
+    mixed.v[row * d + i] =
         bf16_store(sumv * bf16_load(bf16_store(1.0 / float(hc))));
   }
 }
