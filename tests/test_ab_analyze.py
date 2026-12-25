@@ -123,6 +123,22 @@ class AbAnalyzeTests(unittest.TestCase):
             out = self.run_analyze([a])
             self.assertIn("greedy_ident=0.00%", out)
 
+    def test_missing_or_shortened_outputs_do_not_claim_identity(self):
+        with tempfile.TemporaryDirectory() as td:
+            a = Path(td)
+            (a / "d512-r1-ctl0.json").write_text(cell(100.0, "", [[]]))
+            (a / "d512-r1-on0.json").write_text(cell(110.0, "", [[]]))
+            (a / "d512-r2-ctl0.json").write_text(cell(100.0, "a", [[1, 2, 3, 4]]))
+            (a / "d512-r2-on0.json").write_text(cell(110.0, "b", [[1, 2, 3]]))
+            for rnd, (ctl, on) in enumerate((("", "b"), ("a", "")), 3):
+                (a / f"d512-r{rnd}-ctl0.json").write_text(cell(100.0, ctl, [[1]]))
+                (a / f"d512-r{rnd}-on0.json").write_text(cell(110.0, on, [[1]]))
+            out = self.run_analyze([a])
+            self.assertEqual(out.count("digests_MISSING"), 3)
+            self.assertIn("greedy_ident=0.00% digests_MISSING", out)
+            self.assertIn("greedy_ident=75.00% digests_DIFF", out)
+            self.assertIn("greedy_min_ident=0.00% all_digests_same=False", out)
+
     def test_disjoint_ranges_and_neu_median_lines(self):
         with tempfile.TemporaryDirectory() as td:
             a = Path(td) / "a"

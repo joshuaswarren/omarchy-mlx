@@ -12,16 +12,6 @@ import sys
 LABEL = re.compile(r"^(?:\w+-)?d(\d+)-r(\d+)-(ctl|on|neu)(\d\w*)$")
 
 
-def digests(path):
-    r = json.load(open(path))
-    return r.get("ordered_records_sha256", "")
-
-
-def tokens(path):
-    r = json.load(open(path))
-    return [rec.get("output_ids") or [] for rec in r.get("per_prompt", [])]
-
-
 def main(argv=None):
     dirs = sys.argv[1:] if argv is None else argv
     rows = {}  # (depth, kind) -> list of (dir, label, round, rate, dig, toks)
@@ -32,12 +22,14 @@ def main(argv=None):
             if not m:
                 continue
             depth, rnd, kind, model = int(m.group(1)), int(m.group(2)), m.group(3), m.group(4)
-            r = json.load(open(p))
+            with open(p) as f:
+                r = json.load(f)
             rate = (r.get("decode_tok_rate") or {}).get("median")
             if rate is None:
                 continue  # a partial cell: named like an arm but never finished a decode
-            rows.setdefault((model, depth, kind), []).append(
-                (d, lab, rnd, rate, digests(p), tokens(p)))
+            dig = r.get("ordered_records_sha256")
+            toks = [rec.get("output_ids") or [] for rec in r.get("per_prompt", [])]
+            rows.setdefault((model, depth, kind), []).append((d, lab, rnd, rate, dig, toks))
     for (model, depth) in sorted({(k[0], k[1]) for k in rows}):
         ctl = rows.get((model, depth, "ctl"), [])
         on = rows.get((model, depth, "on"), [])
@@ -63,18 +55,18 @@ def main(argv=None):
                 print(f"  round r{r}: ctl rate is 0 - no delta, skipped")
                 continue
             deltas.append((orate - crate, crate))
-            same_dig = (odig == cdig)
+            digest_state = "MISSING" if not odig or not cdig else "SAME" if odig == cdig else "DIFF"
             ov = 0.0
             if otok and ctok and len(otok) == len(ctok):
                 tot = same = 0
                 for a, b in zip(otok, ctok):
-                    tot += min(len(a), len(b))
+                    tot += max(len(a), len(b))
                     same += sum(1 for x, y in zip(a, b) if x == y)
-                ov = 100.0 * same / tot if tot else 100.0
-            overlaps.append((ov, same_dig))
+                ov = 100.0 * same / tot if tot else 0.0
+            overlaps.append((ov, digest_state == "SAME"))
             print(f"  pair r{r}: on={orate:.2f} ctl={crate:.2f} "
                   f"delta={100*(orate-crate)/crate:+.2f}% "
-                  f"greedy_ident={ov:.2f}% digests_{'SAME' if same_dig else 'DIFF'}")
+                  f"greedy_ident={ov:.2f}% digests_{digest_state}")
         if deltas:
             # the denominators are the SAME rounds that produced deltas — a
             # crate==0 skip mid-sequence must not shift later deltas onto the

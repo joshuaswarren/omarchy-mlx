@@ -7,6 +7,9 @@
 #include <utility>
 
 namespace mlx::core::omarchy {
+// local_size_y in sdpa_vjp_reduce.comp, including the ungrouped KV case.
+inline constexpr int kSdpaVjpReduceRowsPerGroup = 4;
+
 
 // Sliding-window attention geometry, shared by the SDPA fallback gate, the
 // training forward and the tiled backward. Queries are aligned to the end of

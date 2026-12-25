@@ -56,6 +56,8 @@ PREVIOUS_BLOCKS_SHA256 = (
     "9df653d6d9728549ea94a4f93a7b89f541d3d412694811878eb757bd277c356b",
     # request-path batch keys, but the config wait has no per-request deadline
     "32592fb23774739715b4aa9792b50696af546d8f3b876ef6b9f1ed6633ad251e",
+    # bounded config wait, before full reloads checked their version
+    "8b5ccb9b5b476c1e743d3c3d45db3e6bdd3aed93f7dbda90a386efb81e5ba59a",
 )
 
 HELPER_BLOCK = '''import math as _math_adapter_switch
@@ -760,6 +762,11 @@ LOAD_NEW = '''    def request_key(self, model_path, adapter_path=None, draft_mod
             model_key = (model_path, adapter_key, draft_model_path, version)
             if _peek_adapter_fine_tune_type(adapter_key) == "full":
                 self._load(model_path, adapter_key, draft_model_path)
+                if _adapter_version(adapter_key) != version:
+                    self.model_key = None
+                    raise RuntimeError(
+                        f"Adapter at {adapter_key} changed while it was loading; retry the request"
+                    )
                 self.model_key = model_key
                 self._base_load_count += 1
                 return self.model, self.tokenizer
