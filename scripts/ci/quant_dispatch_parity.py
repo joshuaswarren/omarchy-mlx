@@ -371,7 +371,7 @@ def judge(row, output, returncode, seen):
     """Why one row's run fails, or an empty list."""
     errors = case_errors(row["id"], output, returncode)
     if seen is None:
-        errors.append("%s: the step timeline dropped events, so the dispatch is unproven"
+        errors.append("%s: missing or incomplete step timeline, so the dispatch is unproven"
                       % row["id"])
         return errors
     return errors + dispatch_errors(row, seen)
@@ -381,7 +381,7 @@ def judge_gap(gap, row, output, returncode, seen):
     """Why a known-gap row's run is not exactly the recorded gap, or an empty list."""
     gid = gap["id"]
     if seen is None:
-        return ["%s: the step timeline dropped events, so the gap is unproven" % gid]
+        return ["%s: missing or incomplete step timeline, so the gap is unproven" % gid]
     errors = []
     unrecorded = [p for p in gap["dispatched"] if not any(re.search(p, k) for k in seen)]
     changed = ("%s: the gap changed: the recorded dispatch %s no longer ran (dispatched: %s)"
@@ -452,7 +452,7 @@ def run(table, kernels, build, budget, runner):
             break
         output, rc, timeline = run_case(binary, row["case"], env, left)
         try:
-            seen = timeline_kernels(timeline, kernels) if os.path.exists(timeline) else set()
+            seen = timeline_kernels(timeline, kernels)
         finally:
             if os.path.exists(timeline):
                 os.unlink(timeline)

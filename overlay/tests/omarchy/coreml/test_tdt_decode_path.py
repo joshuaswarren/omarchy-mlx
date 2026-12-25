@@ -179,7 +179,7 @@ class TdtDecodeRoutingTest(unittest.TestCase):
                               "coreml.vulkan_tdt_loop": loop}):
             output = self._decode_without_callbacks()
         self.assertEqual(output.decode_path, "gpu-loop")
-        self.assertIsNone(output.fallback_reason)
+        self.assertIn("slot budget exhausted", output.fallback_reason)
         self.assertEqual(output.token_ids, [7, 9])
 
     def test_loop_launch_failure_falls_back_to_host(self):

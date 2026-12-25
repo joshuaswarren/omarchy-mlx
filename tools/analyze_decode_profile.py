@@ -23,6 +23,7 @@ Method:
 """
 import argparse
 import json
+import math
 import re
 import statistics
 import sys
@@ -88,15 +89,40 @@ a = ap.parse_args()
 
 names = kernel_names(a.compute_h)
 
+def _finite_number(value):
+    """True for a number a float ratio can hold. `--model-bytes inf` or a
+    `period_ns` of NaN read fine as floats but poison every downstream
+    ratio: model_coverage/GB/s come out inf or nan and land in the receipt
+    as if measured. A bool is not a number here (True would count as 1),
+    and a 400-digit int raises OverflowError inside isfinite - caught now,
+    not a traceback."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except (TypeError, OverflowError):
+        return False
+
+
 meta = None
 wins = []
 for line in open(a.windows):
-    r = json.loads(line)
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        r = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if not isinstance(r, dict):
+        continue
     if "prompt" in r:
         meta = r
-    else:
+    elif "t1" in r:
         wins.append(r)
 
+if meta is None or "start_monotonic" not in meta:
+    raise SystemExit(f"no meta record with start_monotonic in {a.windows}")
 start = meta["start_monotonic"]
 edges = [start] + [w["t1"] for w in wins]
 period_ns = 1.0
@@ -129,6 +155,15 @@ for line in open(a.profile):
         begins.append(r)
     elif k == "end":
         endrec = r
+
+if not _finite_number(period_ns) or period_ns <= 0:
+    # gpu_ns = ticks * period_ns: a 0/negative/NaN period zeroes or poisons
+    # every kernel time, and the receipt would still print.
+    raise SystemExit(f"profile meta period_ns must be a finite number > 0, got {period_ns!r}")
+if a.model_bytes < 0 or not _finite_number(a.model_bytes):
+    # model_coverage / model_GB_s = model_bytes-scaled bytes over GPU ns:
+    # inf/nan emit inf/nan into the receipt, negatives fabricate coverage.
+    raise SystemExit(f"--model-bytes must be a finite number >= 0, got {a.model_bytes!r}")
 
 # Assign submissions to token windows by submit host time.
 def win_of(t):
@@ -211,7 +246,7 @@ for sid, s in subs.items():
 
 steady = rows[4:] if len(rows) > 8 else rows[1:]
 sumr = lambda k: sum(r[k] for r in steady)
-med = lambda k: statistics.median([r[k] for r in steady])
+med = lambda k: statistics.median([r[k] for r in steady]) if steady else 0
 wall_ms = sumr("wall_ns") / 1e6
 gpu_ms = sumr("gpu_ns") / 1e6
 

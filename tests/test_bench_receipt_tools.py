@@ -48,6 +48,35 @@ def test_num_formats_numbers_and_passes_everything_else_through():
     assert agg.num(None) is None and agg.num("n/a") == "n/a"
 
 
+def test_nan_bool_and_infinity_print_the_reason_never_a_number():
+    # json.dumps writes NaN/Infinity literals into run files when a harness
+    # divides by zero, and json true decodes as a bool; the table contract
+    # says a value that is not a real measurement prints as a reason.
+    assert agg.num(float("nan")) == "not measured"
+    assert agg.num(float("inf")) == "not measured"
+    assert agg.num(True) == "not measured"
+    r = receipt(perf={"prefill_512_tok_s": float("nan"),
+                      "prefill_2048_tok_s": True,
+                      "decode_after_512_tok_s": {"median": float("nan")},
+                      "ttft_card_prompt_s": {"median": float("nan"), "max": 0.5},
+                      "peak_mem_gb_mx": 6.25},
+                turns=[{"load_s": float("nan"), "page_cache": "cold"},
+                       {"load_s": float("inf"), "page_cache": "warm"},
+                       {"load_s": 2.5, "page_cache": "warm"}])
+    cells = agg.row(write(_tmp(), r))
+    assert cells[1] == "not measured"          # cold load was NaN
+    assert cells[2] == "2.50"                  # the inf warm turn is skipped
+    assert cells[3] == "not measured" and cells[4] == "not measured"
+    assert cells[5] == "not measured"          # decode median was NaN
+    assert cells[6] == "not measured"          # ttft median was NaN (max real)
+    assert cells[7] == "6.25"                  # untouched cells stay numbers
+
+
+def _tmp():
+    import tempfile
+    return Path(tempfile.mkdtemp())
+
+
 def test_a_full_receipt_renders_every_cell(tmp_path):
     cells = agg.row(write(tmp_path, receipt()))
     assert len(cells) == 13

@@ -62,10 +62,16 @@ jobs:
       - run: python scripts/test_ane_soc_from_collect.py
       - run: python scripts/test_earnings22_seam_merge.py
       - run: python scripts/test_patch_gdn_conv_delta.py
+      - run: python scripts/test_refresh_decode_leaderboard.py
+      - run: python scripts/test_profile_analyze_degenerate.py
+      - run: python scripts/test_refresh_decode_leaderboard_prose.py
+      - run: python scripts/test_chat_model_bench_meminfo.py
+      - run: python scripts/test_chat_model_bench_resume.py
       - run: python -m unittest discover -s tests -p test_mlx_provenance.py
       - run: python -W error::ResourceWarning -m unittest discover -s tests -p test_qualification_reference_bounds.py
       - run: python scripts/bench_matrix.py --self-test
       - run: python -m pytest -q qualification-kit/test_receipt.py qualification-kit/test_reference.py qualification-kit/test_m5_kit.py qualification-kit/test_decode_harness.py qualification-kit/test_decode_pair.py
+      - run: python -m pytest -q tools/test_ane_smoke.py
       # tests/ covers the serve, assistant and ANE stack, which runs on Linux
       # only (/proc, /usr/bin/bash, process start times). The macOS legs keep
       # the collector steps above.

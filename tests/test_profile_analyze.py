@@ -459,5 +459,22 @@ class HoneykrispDt1Tests(unittest.TestCase):
             self.assertIn("dependency proxy [all]: 2/2 consecutive pairs fully disjoint", r.stdout)
 
 
+class OptionalHostCostTests(unittest.TestCase):
+    def test_uninstrumented_joins_report_not_measured_not_zero(self):
+        # joins without wait/inval fields must read "not measured", never a
+        # fabricated 0ns total (w71 CHANGES on 5a781b8)
+        rec = [dict(r) for r in PROFILE if r["k"] != "j"]
+        rec.insert(-1, {"k": "j", "s": 1, "t": 8000})
+        rec.insert(-1, {"k": "j", "s": 3, "t": 21000})
+        with tempfile.TemporaryDirectory() as td:
+            profile, markers_path = write_fixture(td, rec, MARKERS)
+            r = run_analyzer(profile, markers_path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("join_wait_total=not measured", r.stdout)
+        self.assertIn("join wait per decode-interval: not measured", r.stdout)
+        self.assertNotIn("join_wait_total=0ns", r.stdout)
+        self.assertNotIn("join wait per decode-interval: 0ns", r.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

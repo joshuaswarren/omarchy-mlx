@@ -224,6 +224,9 @@ def main():
     ap.add_argument("--kernel", default="SdpaCausalFlashCoopmat16BF16")
     ap.add_argument("--kernel-arm", choices=["A", "B"], default="A")
     args = ap.parse_args()
+    if args.pairs < 1:
+        ap.error("--pairs must be at least 1: the medians and the "
+                 "logits comparison need a leg's output")
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

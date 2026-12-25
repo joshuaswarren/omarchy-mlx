@@ -878,9 +878,13 @@ class AneIsland:
         ]
         in_bytes = 0
         marshal_started = time.monotonic_ns()
+        tensors = [
+            value for value in inputs.values() if isinstance(value, mx.array)
+        ]
+        if tensors:
+            mx.eval(*tensors)
         for name, value in inputs.items():
             if isinstance(value, mx.array):
-                mx.eval(value)
                 payload = np.ascontiguousarray(np.asarray(value)).tobytes()
             elif isinstance(value, np.ndarray):
                 payload = np.ascontiguousarray(value).tobytes()

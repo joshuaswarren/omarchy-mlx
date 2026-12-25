@@ -43,6 +43,7 @@
 #include <vector>
 
 #include "benchmarks/omarchy/json_io.h"
+#include "benchmarks/omarchy/q4k_gemv_contract.h"
 #include "benchmarks/omarchy/reference.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/vulkan.h"
@@ -512,31 +513,46 @@ class Context {
     // 16-bit storage. Require both storage and arithmetic support together.
     VkPhysicalDeviceVulkan12Features f12{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-    VkPhysicalDeviceShaderFloat16Int8Features f16f{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
     VkPhysicalDevice16BitStorageFeatures storage16{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
     VkPhysicalDeviceFeatures2 feats2{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     feats2.pNext = &storage16;
-    storage16.pNext = &f16f;
-    f16f.pNext = &f12;
+    storage16.pNext = &f12;
     it_.GetPhysicalDeviceFeatures2(pd_, &feats2);
     fp16_math_ = storage16.storageBuffer16BitAccess == VK_TRUE &&
-        f12.shaderFloat16 == VK_TRUE && f16f.shaderFloat16 == VK_TRUE;
+        f12.shaderFloat16 == VK_TRUE;
+
+    VkPhysicalDeviceSubgroupProperties subgroup{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceProperties2 subgroup_props{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    subgroup_props.pNext = &subgroup;
+    it_.GetPhysicalDeviceProperties2(pd_, &subgroup_props);
+    const char* reason = omarchy::bench::q4k_gemv_refusal({
+        subgroup.subgroupSize,
+        (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0,
+        (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0,
+        (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0,
+        f12.shaderInt8 == VK_TRUE,
+    });
+    if (reason) {
+      die(std::string("[omarchy] ") + reason + " (reported subgroup size " +
+              std::to_string(subgroup.subgroupSize) + ").", 1);
+    }
+
+    // Float16 and Int8 are promoted to Vulkan 1.2. Do not chain the alias
+    // VkPhysicalDeviceShaderFloat16Int8Features beside the core structure.
     VkPhysicalDeviceVulkan12Features enabled12{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     enabled12.timelineSemaphore = VK_TRUE;
     enabled12.shaderFloat16 = fp16_math_ ? VK_TRUE : VK_FALSE;
-    VkPhysicalDeviceShaderFloat16Int8Features enabled16{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES};
-    enabled16.shaderFloat16 = fp16_math_ ? VK_TRUE : VK_FALSE;
-    enabled16.pNext = &enabled12;
+    enabled12.shaderInt8 = f12.shaderInt8;
     VkPhysicalDevice16BitStorageFeatures enabled_storage16{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
     enabled_storage16.storageBuffer16BitAccess =
         fp16_math_ ? VK_TRUE : VK_FALSE;
-    enabled_storage16.pNext = &enabled16;
+    enabled_storage16.pNext = &enabled12;
 
     uint32_t qfamily = 0;
     uint32_t qcount = 0;

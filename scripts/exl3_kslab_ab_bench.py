@@ -126,6 +126,14 @@ def main():
     ap.add_argument("--calls", type=int, default=20, help="timed calls per block")
     ap.add_argument("--out", type=Path)
     args = ap.parse_args()
+    if args.rounds < 1 or args.calls < 1:
+        ap.error("--rounds and --calls must be at least 1: the medians need samples")
+    shapes = args.shape or list(SHAPES)
+    for s in shapes:
+        parts = s.split("x")
+        if len(parts) != 3 or not all(p.isdigit() and int(p) > 0 for p in parts):
+            ap.error("--shape must be K_INxN_OUTxBITS with positive integers, "
+                     "got %r" % s)
 
     provenance = Path(__file__).with_name("mlx_provenance.py")
     line = subprocess.run(
@@ -139,7 +147,7 @@ def main():
     dispatches = make_dispatch_reader()
     rows = [
         measure(shape, args.slab_mb, args.rounds, args.calls, rng, dispatches)
-        for shape in args.shape or SHAPES
+        for shape in shapes
     ]
     if args.out:
         args.out.write_text(

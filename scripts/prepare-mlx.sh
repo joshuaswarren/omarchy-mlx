@@ -464,6 +464,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # dispatch (fast::rms_norm_sandwich).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-rms-norm-sandwich.patch"
+# Ship the kit-side ANE smoke as the `omarchy-ane-smoke` console script
+# (overlay/python/mlx/_omarchy_ane_smoke.py): the qualification kit's `ane`
+# step runs it on PATH and without it reports exit 127.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-omarchy-ane-smoke-entry.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
