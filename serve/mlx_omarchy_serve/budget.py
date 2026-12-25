@@ -387,6 +387,15 @@ def _contribution(r: dict) -> int:
     return r["bytes"] if floor is None else max(r["bytes"] - floor, 0)
 
 
+def _held_bytes(data: dict[str, dict], *, exclude: str | None = None) -> int:
+    """Bytes all reservations except `exclude` hold against a new admission.
+    Every fit check uses this sum, so they agree on who counts: an entry
+    whose process is provably gone holds nothing; a live, uncertain or
+    unidentified holder still counts."""
+    return sum(_contribution(r) for name, r in data.items()
+               if name != exclude and not identity_dead(r.get("identity")))
+
+
 def _transaction(mutate, home: Path | None, available_bytes: int | None = None):
     """One exclusive lock spans the read, the fit check, and the write:
     the shared atomic budget transaction. No coordinator beyond this.
@@ -542,8 +551,7 @@ class Admission:
 def admit(required: int, home: Path | None = None) -> Admission:
     """Fit check against MemAvailable with aggregate reservations."""
     available = mem_available()
-    reserved = sum(_contribution(r) for r in load_reservations(home).values()
-                   if not identity_dead(r.get("identity")))
+    reserved = _held_bytes(load_reservations(home))
     headroom = available - SAFETY_RESERVE_BYTES - reserved - required
     lines = [
         f"MemAvailable:      {available / GiB:.2f} GiB",
@@ -622,8 +630,7 @@ def admit_and_reserve(
                 f"reservation {name!r} already held ({holder}); two processes "
                 "may not serve the same catalog id"
             )
-        others = sum(_contribution(r) for key, r in data.items()
-                     if key != name and not identity_dead(r.get("identity")))
+        others = _held_bytes(data, exclude=name)
         headroom = available - SAFETY_RESERVE_BYTES - others - byte_count
         lines = [
             f"MemAvailable:      {available / GiB:.2f} GiB",
@@ -750,7 +757,7 @@ def admit_and_reserve_batch(items, *, pair_id: str, home: Path | None = None,
             raise BudgetError(
                 f"reservation {clash!r} already held ({holder}); two processes "
                 "may not serve the same model")
-        others = sum(_contribution(r) for r in data.values())
+        others = _held_bytes(data)
         headroom = available - SAFETY_RESERVE_BYTES - others - total
         lines = [
             f"MemAvailable:      {available / GiB:.2f} GiB",
@@ -861,7 +868,7 @@ def resize_reservation(name: str, byte_count: int, *, owner: str,
             holder = entry.get("owner") or "an unowned manual reservation"
             raise BudgetError(
                 f"reservation {name!r} is owned by another holder ({holder})")
-        others = sum(_contribution(r) for key, r in data.items() if key != name)
+        others = _held_bytes(data, exclude=name)
         headroom = available - SAFETY_RESERVE_BYTES - others - byte_count
         if headroom < 0:
             raise BudgetError(
