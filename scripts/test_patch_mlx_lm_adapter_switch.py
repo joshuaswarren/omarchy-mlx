@@ -247,5 +247,27 @@ class PatchTextTests(unittest.TestCase):
             patcher.patch_text(text)
 
 
+class PeftPatternTests(unittest.TestCase):
+    def setUp(self):
+        self.ns = helper_namespace()
+
+    def test_a_pattern_key_that_is_not_a_regex_is_a_value_error(self):
+        value = self.ns["_peft_pattern_value"]
+        with self.assertRaises(ValueError):
+            value({"q_proj(": 2}, "model.layers.0.self_attn.q_proj", 8)
+        # an unbalanced-but-valid regex and a literal key still match as before
+        self.assertEqual(
+            value({"q_proj": 2}, "model.layers.0.self_attn.q_proj", 8), 2
+        )
+        self.assertEqual(value({"q_proj": 2}, "model.layers.0.v_proj", 8), 8)
+
+    def test_a_non_object_pattern_option_is_named_before_any_tensor_read(self):
+        fn = self.ns["_peft_lora_modules"]
+        for opt in ("rank_pattern", "alpha_pattern"):
+            config = {"peft_type": "LORA", "r": 2, "lora_alpha": 8, opt: ["q_proj"]}
+            with self.assertRaisesRegex(ValueError, f"non-object {opt}"):
+                fn(config, {}, Path("/nonexistent-adapter-zz"))
+
+
 if __name__ == "__main__":
     unittest.main()

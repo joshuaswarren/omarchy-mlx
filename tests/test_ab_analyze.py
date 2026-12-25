@@ -7,15 +7,15 @@ import contextlib
 import importlib.util
 import io
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-_spec = importlib.util.spec_from_file_location(
-    "ab_analyze", HERE.parent / "tools" / "dfuse" / "ab_analyze.py"
-)
+SCRIPT = HERE.parent / "tools" / "dfuse" / "ab_analyze.py"
+_spec = importlib.util.spec_from_file_location("ab_analyze", SCRIPT)
 assert _spec is not None and _spec.loader is not None
 ab_analyze = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ab_analyze)
@@ -68,6 +68,66 @@ class AbAnalyzeTests(unittest.TestCase):
             out = self.run_analyze([a, b])
             self.assertIn("pair r1: on=110.00 ctl=100.00 delta=+10.00%", out)
             self.assertIn("pair r2: on=190.00 ctl=200.00 delta=-5.00%", out)
+
+    def test_duplicate_round_arm_refuses_ambiguous_comparison(self):
+        for arm in ("ctl", "on", "neu"):
+            with self.subTest(arm=arm), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                a, b = root / "a", root / "b"
+                a.mkdir()
+                b.mkdir()
+                (a / "d512-r1-ctl0.json").write_text(cell(100.0, "baseline", [[1]]))
+                (a / "d512-r1-on0.json").write_text(cell(110.0, "baseline", [[1]]))
+                name = f"d512-r1-{arm}0.json"
+                if arm == "neu":
+                    (a / name).write_text(cell(105.0))
+                (b / name).write_text(cell(900.0, "other-run", [[9]]))
+
+                result = subprocess.run([sys.executable, str(SCRIPT), str(a), str(b)],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("ambiguous receipt", result.stderr)
+                self.assertIn(str(a / name), result.stderr)
+                self.assertIn(str(b / name), result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
+    def test_duplicate_round_from_prefixed_filenames_in_same_directory_refuses(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "d512-r1-ctl0.json").write_text(cell(100.0))
+            (root / "retry-d512-r1-ctl0.json").write_text(cell(99.0))
+            (root / "d512-r1-on0.json").write_text(cell(110.0))
+            result = subprocess.run([sys.executable, str(SCRIPT), str(root)],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stdout, "")
+            self.assertIn("retry-d512-r1-ctl0.json", result.stderr)
+
+    def test_same_directory_supplied_twice_does_not_reweight_rounds(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "d512-r1-ctl0.json").write_text(cell(100.0))
+            (root / "d512-r1-on0.json").write_text(cell(110.0))
+            self.assertEqual(self.run_analyze([root]), self.run_analyze([root, root / "."]))
+
+    def test_partial_duplicate_does_not_hide_the_completed_cell(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "d512-r1-ctl0.json").write_text(cell(100.0))
+            (root / "d512-r1-on0.json").write_text(cell(110.0))
+            (root / "retry-d512-r1-on0.json").write_text(cell(rate=None))
+            self.assertIn("pair r1: on=110.00 ctl=100.00 delta=+10.00%", self.run_analyze([root]))
+
+    def test_round_numbers_can_repeat_across_models_and_depths(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for model, depth in (("0", 512), ("0", 128), ("4b", 512)):
+                (root / f"d{depth}-r1-ctl{model}.json").write_text(cell(100.0))
+                (root / f"d{depth}-r1-on{model}.json").write_text(cell(110.0))
+            out = self.run_analyze([root])
+            self.assertEqual(out.count("pair r1: on=110.00 ctl=100.00 delta=+10.00%"), 3)
+
 
     def test_a_round_on_one_side_only_is_skipped_loudly(self):
         with tempfile.TemporaryDirectory() as td:

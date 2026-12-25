@@ -268,7 +268,15 @@ def _peft_pattern_value(pattern: Optional[Dict[str, Any]], path: str, default):
     # Same rule as peft.utils.other.get_pattern_key: first key that matches the
     # whole path or a dotted suffix of it, as a regular expression.
     for key, value in (pattern or {}).items():
-        if _re_adapter_switch.match(rf"(.*\\.)?({key})$", path):
+        try:
+            matched = (
+                _re_adapter_switch.match(rf"(.*\\.)?({key})$", path) is not None
+            )
+        except _re_adapter_switch.error:
+            raise ValueError(
+                f"PEFT pattern option key {key!r} is not a valid regex"
+            ) from None
+        if matched:
             return value
     return default
 
@@ -295,6 +303,11 @@ def _peft_lora_modules(
         raise ValueError(
             f"PEFT adapter at {adapter_dir} uses unsupported options: {', '.join(unsupported)}"
         )
+    for opt in ("rank_pattern", "alpha_pattern"):
+        if config.get(opt) is not None and not isinstance(config[opt], dict):
+            raise ValueError(
+                f"PEFT adapter at {adapter_dir} has a non-object {opt} option"
+            )
 
     tensors: Dict[str, Dict[str, Any]] = {}
     for key, value in weights.items():
@@ -615,6 +628,8 @@ class _OmarchyAdapterRegistry:
 
                 adapter_modules[full_path] = lora_mod
 
+            if not weights:
+                raise ValueError(f"Adapter weights file is empty: {weights_file}")
             if matched_keys == 0:
                 raise ValueError(
                     f"Adapter weights at {weights_file} matched no target layers on the loaded model"
