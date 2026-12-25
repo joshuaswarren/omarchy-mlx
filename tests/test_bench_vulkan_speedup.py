@@ -21,6 +21,7 @@ import json
 import os
 import pathlib
 import random
+import re
 import shlex
 import subprocess
 import sys
@@ -43,6 +44,16 @@ DEFAULT_DEVICE_INFO = {
 
 LEG = ["--side", "before", "--expect-stamp", BEFORE, "--quick",
        "--repeats", "3", "--warmup", "1"]
+
+# privacy_check.py blocks these in anything committed; a record is meant to
+# be committed as evidence, so none may carry an account's home directory.
+HOME_NAME = re.compile(r"/(?:home|Users)/[A-Za-z0-9_.-]+/")
+
+
+def _home(*parts, root="home"):
+    """A home-directory path for a fixture, built here so that the tree
+    carries none: the rule privacy_check.py enforces on committed content."""
+    return "/" + "/".join((root,) + parts)
 
 MATCHED = {
     "schema": "vulkan-speedup/1",
@@ -1332,9 +1343,11 @@ def test_ab_alternates_the_sides_and_logs_every_command(monkeypatch, tmp_path, c
     assert records[0]["kind"] == "vulkan-speedup-run"
     assert records[0]["outcome"] == "complete"
     assert records[0]["stamps"] == {"before": BEFORE, "after": AFTER}
-    # Every command is logged as it ran, except that the salt is withheld.
+    # Every command is logged as it ran, except that the salt is withheld
+    # and the script is named as the repository names it, not by its path.
     assert [c["command"] for c in records[0]["commands"]] == [
-        shlex.join(c[:c.index("--host-salt")] + ["--host-salt", "<redacted>"]
+        shlex.join([c[0], "scripts/bench_vulkan_speedup.py"]
+                   + c[2:c.index("--host-salt")] + ["--host-salt", "<redacted>"]
                    + c[c.index("--host-salt") + 2:]) for c in calls]
     assert [r["kind"] for r in records[1:-1]] == ["vulkan-speedup-leg"] * 10
     assert records[-1]["kind"] == "vulkan-speedup-verdict"
@@ -1474,6 +1487,81 @@ def test_ab_with_a_missing_interpreter_refuses_and_replaces_a_stale_out(tmp_path
     assert "measured" not in out.read_text().split("vulkan-speedup-refusal")[0]
 
 
+def test_ab_refuses_its_own_bad_arguments_and_replaces_a_stale_out(monkeypatch, tmp_path, capsys):
+    # These used to exit through argparse or a bare SystemExit before any
+    # refusal was written, so an earlier verdict survived in --out.
+    bench = _load()
+    monkeypatch.setattr(bench, "run_leg_process",
+                        lambda *a, **k: pytest.fail("no leg may run"))
+    bad = {
+        "workload": "no-such-workload",
+        "pairs": 0,
+    }
+    for key, value in bad.items():
+        argv = _ab_argv(tmp_path, **{key: value})
+        _stale_verdict(tmp_path, argv)
+        assert bench.run_ab(argv) == bench.EXIT_ENVIRONMENT
+        capsys.readouterr()
+        records = _out_records(argv)
+        assert [r["kind"] for r in records] == ["vulkan-speedup-refusal"]
+        assert records[0]["status"] == "usage-refused"
+    argv = [a for a in _ab_argv(tmp_path) if a not in ("--after-stamp", AFTER)]
+    out = _stale_verdict(tmp_path, argv)
+    assert bench.run_ab(argv) == bench.EXIT_ENVIRONMENT
+    capsys.readouterr()
+    assert [r["status"] for r in _out_records(argv)] == ["usage-refused"]
+    assert "measured" not in out.read_text().split("vulkan-speedup-refusal")[0]
+    with pytest.raises(SystemExit) as caught:
+        bench.run_ab(["--help"])
+    assert caught.value.code == 0
+
+
+def test_ab_leg_failed_records_carry_no_account_path(monkeypatch, tmp_path, capsys):
+    # A child's traceback names its source files; a missing interpreter's
+    # error names the interpreter. Both used to reach the record as they
+    # were, under /home/<account>/.
+    bench = _load()
+    traceback = ('Traceback (most recent call last):\n  File "'
+                 + _home("josh", "venvs", "x", "lib", "python3.11", "site-packages",
+                         "mlx", "core.py")
+                 + '", line 3, in <module>\nValueError: boom\n')
+    monkeypatch.setattr(
+        bench, "run_leg_process",
+        lambda cmd, env=None, timeout=3600.0: subprocess.CompletedProcess(cmd, 1, "", traceback))
+    argv = _ab_argv(tmp_path)
+    assert bench.run_ab(argv) == bench.EXIT_WORKLOAD
+    capsys.readouterr()
+    text = pathlib.Path(argv[argv.index("--out") + 1]).read_text(encoding="utf-8")
+    error = _out_records(argv)[-1]["error"]
+    assert "/home/<user>/venvs/x/lib" in error and _home("josh") + "/" not in error
+    assert not HOME_NAME.search(text)
+    # The real subprocess: no interpreter exists at that path.
+    missing = str(tmp_path / "venvs" / "b" / "bin" / "python")
+    monkeypatch.setattr(bench, "run_leg_process", _load().run_leg_process)
+    argv = _ab_argv(tmp_path, before_python=missing)
+    assert bench.run_ab(argv) == bench.EXIT_WORKLOAD
+    captured = capsys.readouterr()
+    text = pathlib.Path(argv[argv.index("--out") + 1]).read_text(encoding="utf-8")
+    error = _out_records(argv)[-1]["error"]
+    assert "FileNotFoundError" in error and "/home/<user>/" in error
+    assert not HOME_NAME.search(text) and not HOME_NAME.search(captured.err)
+
+
+def test_ab_logs_the_script_as_the_repository_names_it(monkeypatch, tmp_path, capsys):
+    # The real command needs the script's path on disk; the log names the
+    # script as the repository does, so no local path rides along.
+    bench = _load()
+    calls = _fake_leg_process(monkeypatch, bench)
+    argv = _ab_argv(tmp_path)
+    assert bench.run_ab(argv) == 0
+    capsys.readouterr()
+    logged = [c["command"] for c in _out_records(argv)[0]["commands"]]
+    assert len(logged) == 10
+    assert all(" scripts/bench_vulkan_speedup.py leg --side " in c for c in logged)
+    assert not any(HOME_NAME.search(c) for c in logged)
+    assert calls[0][1] == str(SCRIPT)
+
+
 def test_hide_salt_withholds_only_the_salt():
     bench = _load()
     salt = "ab" * 16
@@ -1524,6 +1612,55 @@ def test_no_leg_record_carries_the_host_salt(monkeypatch, capsys, tmp_path):
         assert "unrecognized arguments" in written[0]["error"]
         assert salt not in json.dumps(records) + json.dumps(written)
         assert salt not in captured.out + captured.err
+
+
+def test_an_unknown_workload_is_refused_before_any_device_is_looked_at(monkeypatch, capsys, tmp_path):
+    # find_workload used to run after the header was emitted; an unknown id
+    # then exited without a record. It is named with the command line now.
+    rc, records, _, written, _ = _run_leg(
+        monkeypatch, capsys, tmp_path, LEG + ["--workload", "no-such-workload"])
+    assert rc == _load().EXIT_ENVIRONMENT
+    assert records == []
+    assert written[0]["kind"] == "vulkan-speedup-refusal"
+    assert written[0]["status"] == "usage-refused"
+    assert "no workload 'no-such-workload'" in written[0]["error"]
+
+
+def test_no_record_line_leaves_with_an_account_path():
+    bench = _load()
+    assert bench.record_line({"a": _home("alice", "x", "y"),
+                              "b": _home("bob", "x", root="Users")}) == (
+        '{"a": "/home/<user>/x/y", "b": "/Users/<user>/x"}\n')
+    assert not HOME_NAME.search(bench.record_line({"a": _home("alice", "x", "y")}))
+    assert bench.withhold_local_paths("x " + _home("Bob.Mc-1", "z", root="Users")) == (
+        "x /Users/<user>/z")
+
+
+def test_logged_interpreter_without_an_executable_is_a_name():
+    bench = _load()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(bench.sys, "executable", None)
+        assert bench.logged_interpreter() == "python"
+
+
+def test_compare_refuses_a_leg_log_it_cannot_read_and_replaces_a_stale_out(tmp_path, capsys):
+    bench = _load()
+    out = tmp_path / "matched.ndjson"
+    argv = ["--legs", str(tmp_path / "no-such-legs.ndjson"), "--out", str(out)]
+    out.write_text('{"kind": "vulkan-speedup-verdict", "overall": "speedup"}\n', encoding="utf-8")
+    assert bench.run_compare(argv) == bench.EXIT_ENVIRONMENT
+    capsys.readouterr()
+    assert [r["status"] for r in _out_records(argv)] == ["legs-unreadable"]
+    legs = tmp_path / "legs.ndjson"
+    legs.write_text('{"kind": "provenance"}\n', encoding="utf-8")
+    assert bench.run_compare(["--legs", str(legs), "--out", str(out)]) == bench.EXIT_ENVIRONMENT
+    capsys.readouterr()
+    assert [r["status"] for r in _out_records(argv)] == ["no-leg-records"]
+    # A command line the parser refuses is a refusal record as well.
+    out.write_text('{"kind": "vulkan-speedup-verdict", "overall": "speedup"}\n', encoding="utf-8")
+    assert bench.run_compare(["--out", str(out)]) == bench.EXIT_ENVIRONMENT
+    capsys.readouterr()
+    assert [r["status"] for r in _out_records(argv)] == ["usage-refused"]
 
 
 def test_a_refused_command_line_replaces_a_stale_out(monkeypatch, capsys, tmp_path):
@@ -1611,7 +1748,9 @@ def test_ab_runs_real_leg_processes_end_to_end(monkeypatch, tmp_path, capsys):
     records = _out_records(argv)
     run = records[0]
     assert run["kind"] == "vulkan-speedup-run" and len(run["commands"]) == 10
-    assert run["commands"][0]["command"].startswith(str(stub))
+    # The interpreter's path is logged with the account name withheld.
+    assert run["commands"][0]["command"].startswith(
+        bench.withhold_local_paths(str(stub)) + " scripts/bench_vulkan_speedup.py")
     assert " leg --side before --expect-stamp " + BEFORE in run["commands"][0]["command"]
     legs = records[1:-1]
     assert [(leg["side"], leg["seq"]) for leg in legs] == [

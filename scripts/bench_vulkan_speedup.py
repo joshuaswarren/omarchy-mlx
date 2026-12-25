@@ -207,6 +207,27 @@ def hide_salt(argv):
     return logged
 
 
+HOME_PATH = re.compile(r"/(?:home|Users)/[A-Za-z0-9_.-]+")
+
+
+def withhold_local_paths(text):
+    """text with the account name in a home directory withheld.
+
+    /home/<name>/... and /Users/<name>/... become /home/<user>/... and
+    /Users/<user>/...: the pattern privacy_check.py blocks. A child's
+    traceback or a missing interpreter's path would otherwise put it into
+    a record meant to be committed as evidence.
+    """
+    return HOME_PATH.sub(lambda found: found.group(0).rsplit("/", 1)[0] + "/<user>",
+                         text)
+
+
+def record_line(record):
+    """One record as the one JSON line that may leave the process: with no
+    account path, whatever put one there."""
+    return withhold_local_paths(json.dumps(record, sort_keys=True)) + "\n"
+
+
 def salt_values(argv):
     """Every argv token in a host salt's position, longest first."""
     values, next_is_salt = [], False
@@ -228,15 +249,16 @@ def withhold_salt_values(text, argv):
     return text
 
 
-class LegUsage(Exception):
-    """A command line the leg parser refuses. The message carries no salt."""
+class UsageRefused(Exception):
+    """A command line a subcommand's parser refuses. The message carries no
+    salt."""
 
 
-class _LegParser(argparse.ArgumentParser):
-    """The leg parser.
+class _RefusingParser(argparse.ArgumentParser):
+    """A subcommand's parser.
 
-    No flag prefix is bound, and a usage error raises LegUsage instead of
-    printing argparse's text, which repeats the offending arguments: an
+    No flag prefix is bound, and a usage error raises UsageRefused instead
+    of printing argparse's text, which repeats the offending arguments: an
     unknown or shortened salt flag would print the salt in clear.
     """
 
@@ -245,7 +267,7 @@ class _LegParser(argparse.ArgumentParser):
         self._argv = list(argv)
 
     def error(self, message):
-        raise LegUsage(withhold_salt_values(message, self._argv))
+        raise UsageRefused(withhold_salt_values(message, self._argv))
 
 
 def leg_failure_text(caught):
@@ -892,7 +914,7 @@ class GpuLock:
 
 
 def emit(record):
-    sys.stdout.write(json.dumps(record, sort_keys=True) + "\n")
+    sys.stdout.write(record_line(record))
     sys.stdout.flush()
 
 
@@ -903,7 +925,7 @@ def write_out(path, records):
         return
     with open(path, "w", encoding="utf-8") as handle:
         for record in records:
-            handle.write(json.dumps(record, sort_keys=True) + "\n")
+            handle.write(record_line(record))
 
 
 def leg_records(text):
@@ -943,7 +965,7 @@ def _add_common(parser):
 
 
 def leg_parser(argv=()):
-    ap = _LegParser(argv, prog="bench_vulkan_speedup leg", allow_abbrev=False)
+    ap = _RefusingParser(argv, prog="bench_vulkan_speedup leg", allow_abbrev=False)
     ap.add_argument("--side", choices=("before", "after"), required=True)
     ap.add_argument("--expect-stamp", required=True,
                     help="short SHA of the commit this build was meant to be")
@@ -976,7 +998,7 @@ def logged_interpreter():
     python); anywhere else only by its file name, so the record carries no
     local path. The command is then a description, not something to paste.
     """
-    executable = Path(sys.executable)
+    executable = Path(sys.executable or "python")
     root = Path(__file__).resolve().parents[1]
     if executable.parent == root or root in executable.parents:
         return executable.relative_to(root).as_posix()
@@ -1020,10 +1042,19 @@ def run_leg(argv=None):
         args = parser.parse_args(raw)
         if args.repeats < 1 or args.warmup < 0:
             parser.error("--repeats must be at least 1 and --warmup at least 0")
-    except LegUsage as caught:
+        # The workloads are named before any device is touched, so an
+        # unknown one is refused here and not after the header is out.
+        selected = ([find_workload(workload_id) for workload_id in args.workload]
+                    or list(WORKLOADS))
+    except UsageRefused as caught:
         # A refused command line is a refusal record like any other, with
         # the salt withheld from the message as from the command.
         return refuse(EXIT_ENVIRONMENT, "usage-refused", str(caught))
+    except SystemExit as caught:
+        # find_workload exits with its message as the code; --help exits 0.
+        if caught.code in (0, None):
+            raise
+        return refuse(EXIT_ENVIRONMENT, "usage-refused", str(caught.code))
     target["out"] = args.out
 
     refusal = caps_sim_refusal()
@@ -1053,7 +1084,6 @@ def run_leg(argv=None):
     emit(header)
 
     dims = dict(QUICK if args.quick else FULL)
-    selected = [find_workload(w) for w in args.workload] or list(WORKLOADS)
     specs = [workload_spec(w, dims) for w in selected]
     stamp = commit_stamp(getattr(mx, "__version__", None))
     vulkan = vulkan_identity(mx)
@@ -1117,8 +1147,9 @@ def run_leg(argv=None):
         for record in records:
             emit(record)
         write_out(args.out, [header] + records)
-        sys.stderr.write(f"bench_vulkan_speedup: {status}: {message}; "
-                         f"refusing to emit speedup metrics\n")
+        sys.stderr.write(withhold_local_paths(
+            f"bench_vulkan_speedup: {status}: {message}; "
+            f"refusing to emit speedup metrics\n"))
         return code
 
     lock = GpuLock(args.lock, args.lock_wait)
@@ -1463,7 +1494,8 @@ def finish_comparison(records, out, min_gain_pct, noise_floor_pct,
                    "overall": "refused", "refusals": refusals}
         write_out(out, records + [verdict])
         for refusal in refusals:
-            sys.stderr.write(f"bench_vulkan_speedup: REFUSED {refusal}\n")
+            sys.stderr.write(withhold_local_paths(
+                f"bench_vulkan_speedup: REFUSED {refusal}\n"))
         return EXIT_UNMATCHED
     document = compare_document(legs, min_gain_pct, noise_floor_pct)
     write_out(out, records + [document])
@@ -1472,8 +1504,8 @@ def finish_comparison(records, out, min_gain_pct, noise_floor_pct,
     return EXIT_OK
 
 
-def run_compare(argv=None):
-    ap = argparse.ArgumentParser(prog="bench_vulkan_speedup compare")
+def compare_parser(argv=()):
+    ap = _RefusingParser(argv, prog="bench_vulkan_speedup compare", allow_abbrev=False)
     ap.add_argument("--legs", required=True, help="leg log with both sides")
     ap.add_argument("--out", default=None, help="also write the verdict here")
     ap.add_argument("--min-gain-pct", type=float, default=0.0,
@@ -1484,10 +1516,37 @@ def run_compare(argv=None):
                          "and a pair that straddles boots is refused")
     ap.add_argument("--min-legs", type=int, default=MIN_LEGS,
                     help="fewest legs each side needs for a verdict")
-    args = ap.parse_args(argv)
-    records = leg_records(Path(args.legs).read_text(encoding="utf-8"))
+    return ap
+
+
+def run_compare(argv=None):
+    raw = list(sys.argv[1:] if argv is None else argv)
+    try:
+        args = compare_parser(raw).parse_args(raw)
+    except UsageRefused as caught:
+        message = str(caught)
+        write_out(_named_out(raw), [{
+            "schema": SCHEMA, "kind": "vulkan-speedup-refusal",
+            "status": "usage-refused", "error": withhold_local_paths(message)}])
+        sys.stderr.write(f"bench_vulkan_speedup: usage-refused: "
+                         f"{withhold_local_paths(message)}\n")
+        return EXIT_ENVIRONMENT
+    try:
+        text = Path(args.legs).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as caught:
+        # A leg log that cannot be read is a refusal record too, so an
+        # earlier verdict never survives in --out as if it were this one's.
+        message = withhold_local_paths(f"{type(caught).__name__}: {caught}")
+        write_out(args.out, [{"schema": SCHEMA, "kind": "vulkan-speedup-refusal",
+                              "status": "legs-unreadable", "error": message}])
+        sys.stderr.write(f"bench_vulkan_speedup: legs-unreadable: {message}\n")
+        return EXIT_ENVIRONMENT
+    records = leg_records(text)
     if not records:
-        sys.stderr.write(f"bench_vulkan_speedup: no leg records in {args.legs}\n")
+        message = "no vulkan-speedup-leg records in the leg log"
+        write_out(args.out, [{"schema": SCHEMA, "kind": "vulkan-speedup-refusal",
+                              "status": "no-leg-records", "error": message}])
+        sys.stderr.write(f"bench_vulkan_speedup: no-leg-records: {message}\n")
         return EXIT_ENVIRONMENT
     return finish_comparison(records, args.out, args.min_gain_pct,
                              args.noise_floor_pct, args.min_legs)
@@ -1502,8 +1561,8 @@ def run_leg_process(cmd, env=None, timeout=3600.0):
                           timeout=timeout, check=False)
 
 
-def run_ab(argv=None):
-    ap = argparse.ArgumentParser(prog="bench_vulkan_speedup ab")
+def ab_parser(argv=()):
+    ap = _RefusingParser(argv, prog="bench_vulkan_speedup ab", allow_abbrev=False)
     ap.add_argument("--before-python", required=True,
                     help="interpreter with the before wheel installed")
     ap.add_argument("--before-stamp", required=True)
@@ -1523,13 +1582,15 @@ def run_ab(argv=None):
                     help="smallest per-side noise band, as a percent of the median")
     ap.add_argument("--min-legs", type=int, default=MIN_LEGS,
                     help="fewest legs each side needs for a verdict")
-    args = ap.parse_args(argv)
-    if args.pairs < 1 or args.repeats < 1 or args.warmup < 0:
-        ap.error("--pairs and --repeats must be at least 1 and --warmup at least 0")
-    for workload_id in args.workload:
-        find_workload(workload_id)
+    return ap
 
+
+def run_ab(argv=None):
+    raw = list(sys.argv[1:] if argv is None else argv)
     started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    # Before the parser has run, only a --out named on the command line can
+    # have a stale verdict to replace.
+    target = {"out": _named_out(raw)}
 
     def run_header(commands, outcome):
         return {"schema": SCHEMA, "kind": "vulkan-speedup-run",
@@ -1542,11 +1603,28 @@ def run_ab(argv=None):
     def refuse(status, message, code, records=()):
         """No verdict: the log ends with a refusal record, so an earlier
         run's verdict never survives as if it were this one's."""
-        write_out(args.out, list(records) + [{
+        write_out(target["out"], list(records) + [{
             "schema": SCHEMA, "kind": "vulkan-speedup-refusal",
-            "status": status, "error": message}])
-        sys.stderr.write(f"bench_vulkan_speedup: {status}: {message}\n")
+            "status": status, "error": withhold_local_paths(message)}])
+        sys.stderr.write(withhold_local_paths(
+            f"bench_vulkan_speedup: {status}: {message}\n"))
         return code
+
+    try:
+        parser = ab_parser(raw)
+        args = parser.parse_args(raw)
+        if args.pairs < 1 or args.repeats < 1 or args.warmup < 0:
+            parser.error("--pairs and --repeats must be at least 1 and --warmup at least 0")
+        for workload_id in args.workload:
+            find_workload(workload_id)
+    except UsageRefused as caught:
+        return refuse("usage-refused", str(caught), EXIT_ENVIRONMENT)
+    except SystemExit as caught:
+        # find_workload exits with its message as the code; --help exits 0.
+        if caught.code in (0, None):
+            raise
+        return refuse("usage-refused", str(caught.code), EXIT_ENVIRONMENT)
+    target["out"] = args.out
 
     if args.before_stamp == args.after_stamp:
         return refuse("stamps-equal",
@@ -1585,9 +1663,12 @@ def run_ab(argv=None):
                     cmd.append("--quick")
                 if args.profile:
                     cmd.append("--profile")
-                # The real command carries the salt; the log never does.
+                # The real command carries the salt and the script's local
+                # path; the log has neither. It names the script as the
+                # repository does, runnable from the repository root.
+                logged = [cmd[0], TOOL] + cmd[2:]
                 commands.append({"seq": seq, "side": side,
-                                 "command": shlex.join(hide_salt(cmd))})
+                                 "command": shlex.join(hide_salt(logged))})
                 try:
                     proc = run_leg_process(cmd, timeout=args.leg_timeout)
                 except (OSError, subprocess.TimeoutExpired) as caught:
