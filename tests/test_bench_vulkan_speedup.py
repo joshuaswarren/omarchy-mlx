@@ -1597,8 +1597,11 @@ def test_no_leg_record_carries_the_host_salt(monkeypatch, capsys, tmp_path):
     rc, records, _, written, _ = _run_leg(
         monkeypatch, capsys, tmp_path, LEG + ["--host-salt", salt],
         env={"MLX_OMARCHY_CAPS_SIM": "j314c"})
-    assert rc != 0 and written[0]["kind"] == "vulkan-speedup-refusal"
-    assert "--host-salt '<redacted>'" in written[0]["command"]
+    # --out already holds the legs measured above, so the refusal is the
+    # file's newest record, after them.
+    assert rc != 0 and written[-1]["kind"] == "vulkan-speedup-refusal"
+    assert written[1]["kind"] == "vulkan-speedup-leg"
+    assert "--host-salt '<redacted>'" in written[-1]["command"]
     assert salt not in json.dumps(written) and salt not in json.dumps(records)
     # A shortened flag is not bound (allow_abbrev=False). The command line
     # is refused as a record, and neither the record nor stderr has the
@@ -1607,11 +1610,11 @@ def test_no_leg_record_carries_the_host_salt(monkeypatch, capsys, tmp_path):
         rc, records, captured, written, _ = _run_leg(
             monkeypatch, capsys, tmp_path, LEG + shape)
         assert rc == _load().EXIT_ENVIRONMENT
-        assert written[0]["kind"] == "vulkan-speedup-refusal"
-        assert written[0]["status"] == "usage-refused"
-        assert "<redacted>" in written[0]["command"]
-        assert shape[0].split("=")[0] in written[0]["command"]
-        assert "unrecognized arguments" in written[0]["error"]
+        assert written[-1]["kind"] == "vulkan-speedup-refusal"
+        assert written[-1]["status"] == "usage-refused"
+        assert "<redacted>" in written[-1]["command"]
+        assert shape[0].split("=")[0] in written[-1]["command"]
+        assert "unrecognized arguments" in written[-1]["error"]
         assert salt not in json.dumps(records) + json.dumps(written)
         assert salt not in captured.out + captured.err
 
@@ -1752,6 +1755,84 @@ def test_a_compare_refusal_that_cannot_be_appended_leaves_the_file_alone(tmp_pat
     written = [json.loads(line) for line in captured.out.splitlines()]
     assert [one["status"] for one in written] == ["legs-unreadable"]
     assert path.read_text(encoding="utf-8") == '{"kind": "provenance"}\n'
+
+
+def _legs_intact(path, legs):
+    lines = path.read_text(encoding="utf-8").splitlines()
+    return lines[:len(legs)] == legs
+
+
+def test_a_typo_in_legs_itself_never_costs_the_legs(tmp_path, capsys):
+    # The protection looks at the file, not at the flags. A command line
+    # that names --legs wrongly, or not at all, or twice with the log last,
+    # gives the flags nothing or the wrong file to compare --out with.
+    bench = _load()
+    path, text = _legs_file(tmp_path)
+    legs = text.splitlines()
+    other = tmp_path / "other.ndjson"
+    other.write_text(text, encoding="utf-8")
+    for argv in (["--leg", str(path), "--out", str(path)],
+                 ["--out", str(path)],
+                 ["--out=" + str(path)],
+                 ["--legs", str(other), "--legs", str(path), "--out", str(path), "--min-legz", "5"]):
+        path.write_text(text, encoding="utf-8")
+        assert bench.run_compare(argv) == bench.EXIT_ENVIRONMENT
+        assert "usage-refused" in capsys.readouterr().err
+        assert _legs_intact(path, legs)
+        last = json.loads(path.read_text(encoding="utf-8").splitlines()[-1])
+        assert last["status"] == "usage-refused" and last["appended"] is True
+
+
+def test_an_appended_refusal_starts_on_its_own_line(tmp_path, capsys):
+    # A log with no line break at its end: a refusal written straight after
+    # it would land on the last leg's line, and that leg could not be read.
+    bench = _load()
+    path, text = _legs_file(tmp_path)
+    count = text.count("\n")
+    path.write_text(text.rstrip("\n"), encoding="utf-8")
+    argv = ["--legs", str(path), "--out", str(path), "--min-legz", "5"]
+    assert bench.run_compare(argv) == bench.EXIT_ENVIRONMENT
+    capsys.readouterr()
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == count + 1
+    assert [json.loads(one)["kind"] for one in lines] == (
+        ["vulkan-speedup-leg"] * count + ["vulkan-speedup-refusal"])
+
+
+def test_ab_and_leg_refusals_keep_legs_already_in_out(monkeypatch, tmp_path, capsys):
+    # The same rule for the other two entry points: a refusal that carries no
+    # leg of its own never replaces legs already in --out.
+    bench = _load()
+    path, text = _legs_file(tmp_path)
+    legs = text.splitlines()
+    for extra in ({"pairs": 0}, {"workload": "bogus"}):
+        calls = _fake_leg_process(monkeypatch, bench)
+        argv = _ab_argv(tmp_path, out=str(path), **extra)
+        path.write_text(text, encoding="utf-8")
+        assert bench.run_ab(argv) == bench.EXIT_ENVIRONMENT
+        assert "usage-refused" in capsys.readouterr().err
+        assert _legs_intact(path, legs) and calls == []
+        assert json.loads(path.read_text(encoding="utf-8").splitlines()[-1])["appended"] is True
+    # A refusal after a leg of this run's ran writes that leg, as before:
+    # the run's own legs, then the refusal, in place of what the file held.
+    _fake_leg_process(monkeypatch, bench, fail_at=2)
+    argv = _ab_argv(tmp_path, out=str(path))
+    path.write_text(text, encoding="utf-8")
+    assert bench.run_ab(argv) == 1
+    capsys.readouterr()
+    lines = path.read_text(encoding="utf-8").splitlines()
+    kinds = [json.loads(one)["kind"] for one in lines]
+    assert "vulkan-speedup-run" in kinds and kinds[-1] == "vulkan-speedup-refusal"
+    assert sum(one == "vulkan-speedup-leg" for one in kinds) == 1
+    # leg: its own --out is a summary, so the rule is the same there.
+    bench = _bench(monkeypatch, FakeMlx(Clock()))
+    path.write_text(text, encoding="utf-8")
+    argv = LEG + ["--host-salt", "ab" * 16, "--lock", str(tmp_path / "gpu.lock"),
+                  "--lock-wait", "0", "--out", str(path), "--repeats", "0"]
+    assert bench.run_leg(argv) == bench.EXIT_ENVIRONMENT
+    assert "usage-refused" in capsys.readouterr().err
+    assert _legs_intact(path, legs)
+    assert json.loads(path.read_text(encoding="utf-8").splitlines()[-1])["status"] == "usage-refused"
 
 
 def test_a_refused_command_line_replaces_a_stale_out(monkeypatch, capsys, tmp_path):

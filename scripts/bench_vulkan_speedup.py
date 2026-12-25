@@ -939,21 +939,50 @@ def _same_file(a, b):
         return os.path.realpath(a) == os.path.realpath(b)
 
 
+def _holds_leg_records(path):
+    """True when a file holds measured legs, whatever the command line says."""
+    try:
+        return bool(leg_records(Path(path).read_text(encoding="utf-8")))
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def _lacks_line_break(path):
+    """True when a file has content and no line break at its end."""
+    try:
+        with open(path, "rb") as existing:
+            if existing.seek(0, os.SEEK_END) == 0:
+                return False
+            existing.seek(-1, os.SEEK_END)
+            return existing.read(1) != b"\n"
+    except OSError:
+        return False
+
+
 def write_refusal(path, record, legs=None):
     """A refusal replaces --out, so a verdict from an earlier run never
     survives there as if it were this one's -- unless --out is the legs log
-    the run read. A refusal knows only its own record, and that file's legs
-    are never dropped: there the refusal is appended, so the file's newest
-    record is still this run's outcome. If the append fails, the record goes
-    to stdout and the file is left as it is."""
-    if _same_file(path, legs):
+    the run read or already holds measured legs. A refusal knows only its own
+    record, and legs are never dropped for it: there the refusal is appended
+    after what the file holds, so the file's newest record is still this run's
+    outcome. The test is on the file, not on the flags, so a typo in --legs
+    cannot defeat it. If nothing can be written, the record goes to stdout and
+    the file is left as it is."""
+    if not path:
+        return
+    if _same_file(path, legs) or _holds_leg_records(path):
+        record = dict(record, appended=True)
         try:
+            lead = "\n" if _lacks_line_break(path) else ""
             with open(path, "a", encoding="utf-8") as handle:
-                handle.write(record_line(record))
+                handle.write(lead + record_line(record))
         except OSError:
             emit(record)
         return
-    write_out(path, [record])
+    try:
+        write_out(path, [record])
+    except OSError:
+        emit(record)
 
 
 def leg_records(text):
@@ -1063,9 +1092,9 @@ def run_leg(argv=None):
     def refuse(code, status, message):
         """No number: one refusal record where the numbers would have been,
         so a file from an earlier run never survives as if it were this one."""
-        write_out(target["out"], [{"schema": SCHEMA, "kind": "vulkan-speedup-refusal",
-                                   "status": status, "error": message,
-                                   "command": command}])
+        write_refusal(target["out"], {"schema": SCHEMA, "kind": "vulkan-speedup-refusal",
+                                      "status": status, "error": message,
+                                      "command": command})
         sys.stderr.write(f"bench_vulkan_speedup: {status}: {message}; "
                          f"refusing to emit speedup metrics\n")
         return code
@@ -1638,10 +1667,14 @@ def run_ab(argv=None):
 
     def refuse(status, message, code, records=()):
         """No verdict: the log ends with a refusal record, so an earlier
-        run's verdict never survives as if it were this one's."""
-        write_out(target["out"], list(records) + [{
-            "schema": SCHEMA, "kind": "vulkan-speedup-refusal",
-            "status": status, "error": withhold_local_paths(message)}])
+        run's verdict never survives as if it were this one's. With no leg
+        of this run's to write, legs already in --out stay where they are."""
+        record = {"schema": SCHEMA, "kind": "vulkan-speedup-refusal",
+                  "status": status, "error": withhold_local_paths(message)}
+        if records:
+            write_out(target["out"], list(records) + [record])
+        else:
+            write_refusal(target["out"], record)
         sys.stderr.write(withhold_local_paths(
             f"bench_vulkan_speedup: {status}: {message}\n"))
         return code
