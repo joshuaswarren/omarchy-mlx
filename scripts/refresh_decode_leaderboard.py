@@ -6,14 +6,16 @@ each cited receipt exists in omarchy-mplus-private/receipts/ (or omarchy-mlx
 receipts/, or an absolute path), spot-checks that the cited decode numbers
 appear in the receipt text for verify=1 rows (a presence check — it does not
 prove the two arms form a matched pair), ranks by Linux/macOS ratio
-ascending, rewrites the table between the LEADERBOARD markers, and verifies
-prose "row (N)" references against the rendered ranks.
+ascending, rewrites the table between the LEADERBOARD markers, verifies
+prose "row (N)" references against the rendered ranks, and applies the
+same receipt-existence check to receipts/ citations in prose and
+footnotes outside the markers.
 
 Usage: scripts/refresh_decode_leaderboard.py [--check]
   --check   verify + report only; exit 1 on any drift (missing receipt,
             missing number, or the rendered table differing from the file).
 """
-import os, re, sys, pathlib, subprocess
+import math, os, re, sys, pathlib, subprocess
 
 ROOT = pathlib.Path(subprocess.check_output(
     ["git", "rev-parse", "--show-toplevel"], cwd=pathlib.Path(__file__).parent,
@@ -39,6 +41,17 @@ def receipt_path(cite):
 def number_present(text, tok):
     tok = tok.lstrip("~")
     return re.search(r"(?<![\d.])%s(?![\d.])" % re.escape(tok), text) is not None
+
+def tok_value(text):
+    """A tok/s field as a number, or None when it is not a finite positive one.
+    "-" (no pair) is decided by the caller; "~" marks an approximate figure on
+    either column, and "nan", "inf" or 0 would otherwise crash float()/the
+    division or rank a row by a meaningless ratio."""
+    try:
+        v = float(text.lstrip("~"))
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
 
 def main():
     check = "--check" in sys.argv
@@ -68,8 +81,15 @@ def main():
                 if tok != "-" and not number_present(text, tok):
                     problems.append(
                         f"{mac} ({model}): {label} {tok} not found in {cite}")
-        ratio = (float(linux) / float(macos.lstrip("~"))
-                 if linux != "-" and macos != "-" else None)
+        if linux == "-" or macos == "-":
+            ratio = None
+        else:
+            lv, mv = tok_value(linux), tok_value(macos)
+            ratio = lv / mv if lv is not None and mv is not None else None
+            if ratio is None:
+                problems.append(
+                    f"{mac} ({model}): tok/s fields must be finite positive "
+                    f"numbers, got linux={linux!r} macos={macos!r}")
         rows.append(dict(mac=mac, linux=linux, macos=macos, model=model,
                          ctx=ctx, cite=cite, note=note, ratio=ratio))
 
@@ -104,6 +124,15 @@ def main():
                     problems.append(
                         f"{DOC}: \"row ({rank})\" names {r['mac']} but it ranks {i}")
                 break
+    # Footnotes and prose cite receipts too; apply the same existence check
+    # as TSV rows so an unverifiable citation cannot pass --check.
+    for m in re.finditer(r"receipts/[\w./-]+", prose):
+        cite_in_prose = m.group(0).rstrip(".,;:!?)")
+        if not cite_in_prose.removeprefix("receipts/").rstrip("/"):
+            continue  # template text like `receipts/...`, not a citation
+        if receipt_path(cite_in_prose) is None:
+            problems.append(
+                f"{DOC}: prose cites missing receipt: {cite_in_prose}")
     new = doc[:doc.index(BEGIN)] + BEGIN + "\n" + "\n".join(out) + "\n" \
         + doc[doc.index(END):]
     if check:

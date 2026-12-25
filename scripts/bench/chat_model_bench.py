@@ -151,15 +151,25 @@ def perf_phase(bench: Bench, args) -> dict:
     ttft_prompt = bench.encode_chat(card_system, TTFT_USER)
     for _ in range(2):
         bench.run(ttft_prompt, 8)
-    ttft = [bench.run(ttft_prompt, 8)[1][0] for _ in range(args.perf_n)]
+    ttft = []
+    for _ in range(args.perf_n):
+        times = bench.run(ttft_prompt, 8)[1]
+        if times:
+            ttft.append(times[0])
 
     def prefill_decode(n_prompt: int, reps: int):
         prompt = synthetic_prompt(bench.tok, n_prompt)
         prefill, decode = [], []
         for _ in range(reps):
             _, times, _ = bench.run(prompt, args.n_decode, stop_on_eos=False)
+            if not times:
+                continue  # a run that yields nothing is no sample, not a 0
             prefill.append(times[0])
-            decode.append((len(times) - 1) / (times[-1] - times[0]))
+            # The rate divides by the decode window: one token has no window,
+            # and two samples inside one clock tick divide by zero. Neither
+            # is a rate; both are "not measured".
+            if times[-1] > times[0]:
+                decode.append((len(times) - 1) / (times[-1] - times[0]))
         return prefill, decode
 
     bench.run(synthetic_prompt(bench.tok, 512), 8, stop_on_eos=False)
@@ -168,9 +178,12 @@ def perf_phase(bench: Bench, args) -> dict:
     return {
         "defer_tokens": defer_tokens,
         "ttft_card_prompt_s": stats(ttft), "ttft_prompt_tokens": len(ttft_prompt),
-        "prefill_512_s": stats(p512), "prefill_512_tok_s": 512 / statistics.median(p512),
+        "prefill_512_s": stats(p512),
+        "prefill_512_tok_s": 512 / statistics.median(p512) if p512 else "not measured",
         "prefill_2048_s": stats(p2048),
-        "prefill_2048_tok_s": 2048 / statistics.median(p2048) if p2048 else "skipped (--prefill2048-n 0)",
+        "prefill_2048_tok_s": (2048 / statistics.median(p2048) if p2048
+                              else "skipped (--prefill2048-n 0)" if args.prefill2048_n == 0
+                              else "not measured"),
         "decode_after_512_tok_s": stats(d512), "decode_after_2048_tok_s": stats(d2048),
         "decode_tokens": args.n_decode,
         "peak_mem_gb_mx": mx.get_peak_memory() / 1e9,
@@ -272,6 +285,14 @@ def main() -> int:
     ap.add_argument("--prefill2048-n", type=int, default=5)
     ap.add_argument("--phases", default="perf,cards,gsm,ife")
     args = ap.parse_args()
+    if args.max_tokens < 1:
+        ap.error("--max-tokens must be at least 1")
+    if args.n_decode < 2:
+        ap.error("--n-decode must be at least 2: the decode rate divides by the span between two samples")
+    if args.perf_n < 1:
+        ap.error("--perf-n must be at least 1")
+    if args.prefill2048_n < 0:
+        ap.error("--prefill2048-n must be at least 0")
     phases = args.phases.split(",")
 
     out = Path(args.out)
