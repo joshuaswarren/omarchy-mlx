@@ -22,9 +22,9 @@ Qwen3-4B-Instruct-2507-4bit unless the cell says otherwise.
 | 6 | M1 Max 16" | 128.45 | 182.97 | **0.702** | 2B | 2048 | receipts/2026-11-24-gapo-m2max-9b-cells.md (same-site method pair) |
 | 7 | M3 Air (J613) | 27.39 | 37.48 | **0.731** | 4B | 23 | receipts/2026-11-24-m3-j613-j615-parity.md (J613 Linux coopmat-off vs J613 macOS - same board; 23-token prompt on both sides (43.72 tok/s x 0.526 s, 178.08 tok/s x 0.129 s), not the receipt's "512-class") |
 | 8 | M4 Pro (J616s) | 75.71 | 94.29 | **0.803** | 4B | - | receipts/2026-11-21-pr537-j616s-parity.md (source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes) |
-| 9 | M1 Max 16" | 95.54 | 104.53 | **0.914** | 4B | 512 | receipts/2026-11-26-par45-matched-abba/;receipts/2026-11-26-jw16-macos-4b/ (matched-cell ABBA on wheel eface08, PAR-45 method-exact with DEFER_TOKENS=0 (median-of-medians; supersedes the Nov-24 row and the retracted pre-correction 107.16)) |
-| 10 | M1 13" | 44.13 | 48.018 | **0.919** | 2B | 2048 | receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md (same stock-driver run; three bounded dips (21.38/33.71/34.37) recorded with the GPU lock held through cooldowns, no collapse) |
-| 11 | M1 13" | 49.20 | 49.062 | **1.003** | 2B | 512 | receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md (R70 refresh on wheel 891a9d0c4 (2026-12-05), SYSTEM driver - the packaged Honeykrisp pin is still broken after the Dec-3 mesa 26.3.x ABI upgrade; pinned-driver row was 49.905/50.030 (12-03)) |
+| 9 | M1 13" | 43.67 | 48.018 | **0.909** | 2B | 2048 | receipts/2026-12-13-wAY-r70-g13g-2b-card-row-refresh.md (same stock-driver run; median of 30 legs, macOS ref 48.018 from the same receipt) |
+| 10 | M1 Max 16" | 95.54 | 104.53 | **0.914** | 4B | 512 | receipts/2026-11-26-par45-matched-abba/;receipts/2026-11-26-jw16-macos-4b/ (matched-cell ABBA on wheel eface08, PAR-45 method-exact with DEFER_TOKENS=0 (median-of-medians; supersedes the Nov-24 row and the retracted pre-correction 107.16)) |
+| 11 | M1 13" | 48.34 | 49.062 | **0.985** | 2B | 512 | receipts/2026-12-13-wAY-r70-g13g-2b-card-row-refresh.md (R70 refresh on wheel 5d1eb186 (2026-12-13), stock driver; median of 30 legs, macOS ref 49.062 from the same receipt) |
 | 12 | M1 13" | 24.374 | 23.172 | **1.052** | 4B | 512 | receipts/2026-11-27-jwm1-final-parity-d56f6af03f/README.md (the receipt's own matched pair (macOS 23.172 vs Linux 24.374, +5.19% macOS-faster, pinned Mesa); supersedes the mixed-receipt pairing) |
 | 13 | M5 Max | 16.04 | - | — | 4B | - | receipts/2026-11-28-wb4b3-m5-pstate-remaining-diffs.md (before: 16.2-16.3; macOS 4B pair pending, so unranked) |
 <!-- LEADERBOARD:END -->
@@ -84,11 +84,14 @@ and that was wrong.
   macOS decode (~67%) on the current-main wheel — consistent direction with
   the rel38 row (receipts/2026-11-24-par30-m2-4b-prefill.md). The 9B story
   inverts (gap closes to ~4-8%); outside this table's 2B/4B scope.
+  A Dec-15 128-token greedy pair reads 122.78 vs macOS 124.5 (0.986) on a
+  different harness, so it is not mixed into the ranked card row
+  (receipts/2026-12-15-m2-2b-macos-parity.md).
 
 Method: paired rows share the harness (greedy, temp 0, fixed seed, digest
 recorded) across Linux (Honeykrisp/Aurora Vulkan) and macOS (Metal) unless a
-note says otherwise. A ratio of 1.0 is parity. As of the 2026-12-05 refresh the
-M1 13" 2B@512 row is still >= 1.0 (1.003) but now measured on the system
-driver — the packaged Honeykrisp pin has been broken since the Dec-3 mesa
-26.3.x ABI upgrade; the pinned-driver row read 49.905-50.030 vs 49.062
-(receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md).
+note says otherwise. A ratio of 1.0 is parity. As of the 2026-12-13 card the
+M1 13" 2B@512 row is 0.985 (48.34 / 49.062) on the system driver —
+the packaged Honeykrisp pin has been broken since the Dec-3 mesa
+26.3.x ABI upgrade
+(receipts/2026-12-13-wAY-r70-g13g-2b-card-row-refresh.md).
