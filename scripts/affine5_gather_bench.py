@@ -63,6 +63,13 @@ def main():
     ap.add_argument("--group-size", type=int, default=64)
     ap.add_argument("--reps", type=int, default=10)
     args = ap.parse_args()
+    for name, value in [("experts", args.experts), ("top_k", args.top_k),
+                        ("k", args.k), ("n", args.n),
+                        ("group_size", args.group_size), ("reps", args.reps)]:
+        if value < 1:
+            ap.error("--%s must be at least 1" % name.replace("_", "-"))
+    if any(t < 1 for t in args.tokens):
+        ap.error("--tokens values must be at least 1")
     print(f"mlx {mx.__version__} device {mx.default_device()}")
     for tokens in args.tokens:
         data = build(args.experts, tokens, args.top_k, args.k, args.n, args.group_size, tokens)
