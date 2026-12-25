@@ -1,0 +1,62 @@
+start 2026-12-23T22:07:19Z kernel 7.3.0-6-1-ARCH load 2.00 2.51 2.67
+mlx 0.33.0.dev202612232112+810d71456 Apple M1 (G13G B1)
+test_sdpa_prefill_flash.cpp:1837: MESSAGE: [plain kv] repeats 4, square regsm false: kernels 688/1712 mismatches 0 of 8388608
+test_sdpa_prefill_flash.cpp:1837: MESSAGE: [plain kv] key offset 2048 regsm false: kernels 688/1712 mismatches 0 of 1048576
+test_sdpa_prefill_flash.cpp:1837: MESSAGE: [plain kv] repeats 2, q_len % 32 = 17, key offset 7 regsm false: kernels 688/1712 mismatches 0 of 2114560
+test_sdpa_prefill_flash.cpp:1837: MESSAGE: [plain kv] ragged square (tail twin) regsm false: kernels 845/1713 mismatches 0 of 523264
+test_sdpa_prefill_flash.cpp:1837: MESSAGE: [plain kv] repeats 1, ragged k_len, key offset 32 regsm false: kernels 845/1713 mismatches 0 of 33280
+test_sdpa_prefill_flash.cpp:1837: MESSAGE: [plain kv] repeats 4, square regsm true: kernels 1092/1714 mismatches 0 of 8388608
+test_sdpa_prefill_flash.cpp:1837: MESSAGE: [plain kv] key offset 2048 regsm true: kernels 1092/1714 mismatches 0 of 1048576
+test_sdpa_prefill_flash.cpp:1837: MESSAGE: [plain kv] repeats 2, q_len % 32 = 17, key offset 7 regsm true: kernels 1092/1714 mismatches 0 of 2114560
+test_sdpa_prefill_flash.cpp:1837: MESSAGE: [plain kv] ragged square (tail twin) regsm true: kernels 1094/1715 mismatches 0 of 523264
+test_sdpa_prefill_flash.cpp:1837: MESSAGE: [plain kv] repeats 1, ragged k_len, key offset 32 regsm true: kernels 1094/1715 mismatches 0 of 33280
+[doctest] test cases:   5 |   5 passed | 0 failed | 19 skipped
+[doctest] assertions: 229 | 229 passed | 0 failed |
+[doctest] Status: SUCCESS!
+doctest rc 0
+{"device": "Apple M1 (G13G B1)", "mlx": "0.33.0.dev202612232112+810d71456", "model": "mlx-community/Qwen3-1.7B-4bit"}
+{"T": 512, "round": 0, "tps": [["off", 601.48], ["on", 607.05], ["on", 612.05], ["off", 599.67]]}
+{"T": 512, "round": 1, "tps": [["off", 597.48], ["on", 612.07], ["on", 612.9], ["off", 599.72]]}
+{"T": 512, "round": 2, "tps": [["off", 598.08], ["on", 611.48], ["on", 609.92], ["off", 598.93]]}
+{"T": 512, "round": 3, "tps": [["off", 601.48], ["on", 605.77], ["on", 611.27], ["off", 596.99]]}
+{"T": 512, "round": 4, "tps": [["off", 601.86], ["on", 608.22], ["on", 612.32], ["off", 596.25]]}
+{"T": 512, "round": 5, "tps": [["off", 601.85], ["on", 611.06], ["on", 612.73], ["off", 601.14]]}
+{"T": 512, "median_tps": {"off": 599.14, "on": 610.49}, "vs_off_pct": {"on": 1.89}, "rounds_won": {"on": 6}, "rounds": 6, "bit_exact": true}
+{"T": 2048, "round": 0, "tps": [["off", 527.89], ["on", 554.09], ["on", 552.43], ["off", 527.78]]}
+{"T": 2048, "round": 1, "tps": [["off", 528.86], ["on", 560.38], ["on", 556.83], ["off", 524.97]]}
+{"T": 2048, "round": 2, "tps": [["off", 521.48], ["on", 544.75], ["on", 548.95], ["off", 527.74]]}
+{"T": 2048, "round": 3, "tps": [["off", 516.91], ["on", 556.86], ["on", 553.13], ["off", 516.18]]}
+{"T": 2048, "round": 4, "tps": [["off", 528.52], ["on", 555.28], ["on", 552.93], ["off", 518.15]]}
+{"T": 2048, "round": 5, "tps": [["off", 519.85], ["on", 554.0], ["on", 544.2], ["off", 522.67]]}
+{"T": 2048, "median_tps": {"off": 523.97, "on": 553.68}, "vs_off_pct": {"on": 5.67}, "rounds_won": {"on": 6}, "rounds": 6, "bit_exact": true}
+{"T": 2101, "round": 0, "tps": [["off", 500.42], ["on", 525.55], ["on", 525.26], ["off", 503.1]]}
+{"T": 2101, "round": 1, "tps": [["off", 498.84], ["on", 529.11], ["on", 522.57], ["off", 497.34]]}
+{"T": 2101, "round": 2, "tps": [["off", 498.72], ["on", 527.14], ["on", 521.71], ["off", 499.03]]}
+{"T": 2101, "round": 3, "tps": [["off", 504.32], ["on", 526.65], ["on", 526.26], ["off", 505.74]]}
+{"T": 2101, "round": 4, "tps": [["off", 504.17], ["on", 526.82], ["on", 534.45], ["off", 508.87]]}
+{"T": 2101, "round": 5, "tps": [["off", 507.2], ["on", 530.64], ["on", 528.07], ["off", 508.95]]}
+{"T": 2101, "median_tps": {"off": 503.4, "on": 526.15}, "vs_off_pct": {"on": 4.52}, "rounds_won": {"on": 6}, "rounds": 6, "bit_exact": true}
+{"device": "Apple M1 (G13G B1)", "mlx": "0.33.0.dev202612232112+810d71456", "model": "mlx-community/Qwen3-0.6B-4bit"}
+{"T": 512, "round": 0, "tps": [["off", 1504.21], ["on", 1583.96], ["on", 1587.75], ["off", 1515.11]]}
+{"T": 512, "round": 1, "tps": [["off", 1511.16], ["on", 1592.13], ["on", 1584.17], ["off", 1517.94]]}
+{"T": 512, "round": 2, "tps": [["off", 1509.57], ["on", 1576.3], ["on", 1550.42], ["off", 1517.21]]}
+{"T": 512, "round": 3, "tps": [["off", 1519.31], ["on", 1585.74], ["on", 1576.49], ["off", 1510.92]]}
+{"T": 512, "round": 4, "tps": [["off", 1514.1], ["on", 1577.61], ["on", 1579.34], ["off", 1519.49]]}
+{"T": 512, "round": 5, "tps": [["off", 1514.36], ["on", 1587.8], ["on", 1584.27], ["off", 1503.21]]}
+{"T": 512, "median_tps": {"off": 1513.97, "on": 1583.49}, "vs_off_pct": {"on": 4.59}, "rounds_won": {"on": 6}, "rounds": 6, "bit_exact": true}
+{"T": 2048, "round": 0, "tps": [["off", 1147.19], ["on", 1295.73], ["on", 1299.1], ["off", 1145.68]]}
+{"T": 2048, "round": 1, "tps": [["off", 1144.72], ["on", 1295.2], ["on", 1284.38], ["off", 1150.3]]}
+{"T": 2048, "round": 2, "tps": [["off", 1149.25], ["on", 1294.8], ["on", 1300.72], ["off", 1146.48]]}
+{"T": 2048, "round": 3, "tps": [["off", 1148.48], ["on", 1299.51], ["on", 1300.92], ["off", 1144.87]]}
+{"T": 2048, "round": 4, "tps": [["off", 1146.61], ["on", 1296.46], ["on", 1298.85], ["off", 1145.79]]}
+{"T": 2048, "round": 5, "tps": [["off", 1145.5], ["on", 1295.43], ["on", 1297.32], ["off", 1146.75]]}
+{"T": 2048, "median_tps": {"off": 1146.56, "on": 1297.54}, "vs_off_pct": {"on": 13.17}, "rounds_won": {"on": 6}, "rounds": 6, "bit_exact": true}
+{"T": 2101, "round": 0, "tps": [["off", 1089.2], ["on", 1220.95], ["on", 1222.35], ["off", 1093.42]]}
+{"T": 2101, "round": 1, "tps": [["off", 1091.79], ["on", 1223.14], ["on", 1215.15], ["off", 1096.19]]}
+{"T": 2101, "round": 2, "tps": [["off", 1093.6], ["on", 1223.43], ["on", 1223.09], ["off", 1091.42]]}
+{"T": 2101, "round": 3, "tps": [["off", 1092.01], ["on", 1219.71], ["on", 1224.01], ["off", 1096.37]]}
+{"T": 2101, "round": 4, "tps": [["off", 1093.63], ["on", 1225.1], ["on", 1221.17], ["off", 1086.36]]}
+{"T": 2101, "round": 5, "tps": [["off", 1094.92], ["on", 1220.39], ["on", 1218.0], ["off", 1091.63]]}
+{"T": 2101, "median_tps": {"off": 1092.89, "on": 1221.76}, "vs_off_pct": {"on": 11.79}, "rounds_won": {"on": 6}, "rounds": 6, "bit_exact": true}
+end 2026-12-23T22:13:21Z load 2.37 2.58 2.67
+GPU timeouts during the run: 0

@@ -175,6 +175,11 @@ def compare(capture_dir: Path, package_path: Path) -> dict[str, Any]:
             key: _load_array(snapshots, manifest, paths[key], key)
             for key in _KEYS
         }
+        for key, value in arrays.items():
+            if not np.isfinite(value).all():
+                raise ComparisonError(
+                    f"trace {trace['index']}: captured {key} contains non-finite values"
+                )
         output = run_joint(
             mx.array(arrays["joint_encoder_frame"]),
             mx.array(arrays["joint_decoder_state"]),
@@ -192,6 +197,12 @@ def compare(capture_dir: Path, package_path: Path) -> dict[str, Any]:
                 raise ComparisonError(
                     f"runtime {key} must be {expected_dtype}{expected_shape}, "
                     f"got {value.dtype}{value.shape}"
+                )
+            # NumPy can select a NaN as argmax, so matching the recorded
+            # token alone does not establish parity on a broken tensor.
+            if not np.isfinite(value).all():
+                raise ComparisonError(
+                    f"trace {trace['index']}: runtime {key} contains non-finite values"
                 )
         golden_token = arrays["joint_token_logits"]
         golden_duration = arrays["joint_duration_logits"]
@@ -286,7 +297,10 @@ def main() -> int:
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    result = compare(args.capture_dir, args.package)
+    try:
+        result = compare(args.capture_dir, args.package)
+    except ComparisonError as error:
+        parser.exit(2, f"compare_vulkan_joint_golden: {error}\n")
     text = json.dumps(result, indent=2, sort_keys=True) + "\n"
     if args.output is None:
         print(text, end="")

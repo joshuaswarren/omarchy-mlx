@@ -1015,6 +1015,20 @@ doctest_discover_tests(omarchy_sdpa_causal_ragged_tests)
 add_test(NAME omarchy_sdpa_causal_ragged_tests
          COMMAND omarchy_sdpa_causal_ragged_tests)
 
+# Sliding-window SDPA and its tiled backward (upstream #5214, #5223): values
+# against a double host reference, and 0-ULP parity of the tile skip.
+add_executable(omarchy_sdpa_vjp_window_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_sdpa_vjp_window.cpp)
+target_link_libraries(omarchy_sdpa_vjp_window_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_sdpa_vjp_window_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_sdpa_vjp_window_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+
+doctest_discover_tests(omarchy_sdpa_vjp_window_tests)
+add_test(NAME omarchy_sdpa_vjp_window_tests
+         COMMAND omarchy_sdpa_vjp_window_tests)
+
 # ScatterDeterminism: float scatter reductions (hardware fp32 atomicAdd
 # for Sum, CAS fp32 multiply for Prod, fp32 scratch for half types),
 # bool Scatter (packed-byte deterministic RMW), and non-dense layout
@@ -1247,6 +1261,16 @@ add_executable(omarchy_xe16_big_tile_tests test_xe16_big_tile.cpp)
 target_link_libraries(omarchy_xe16_big_tile_tests PRIVATE mlx doctest)
 doctest_discover_tests(omarchy_xe16_big_tile_tests)
 add_test(NAME omarchy_xe16_big_tile_tests COMMAND omarchy_xe16_big_tile_tests)
+# Pure dispatch helpers of qmm_prefill_select.h that no other suite pins: the
+# tile-family capability probe, the CMAT16 device defaults, the prefer-64 and
+# rows128 M floors, the cheap-dequant env read and the occupancy floor. No GPU:
+# the cases that read the environment run in a forked child.
+add_executable(omarchy_qmm_prefill_dispatch_env_tests
+               test_qmm_prefill_dispatch_env.cpp)
+target_link_libraries(omarchy_qmm_prefill_dispatch_env_tests PRIVATE mlx doctest)
+doctest_discover_tests(omarchy_qmm_prefill_dispatch_env_tests)
+add_test(NAME omarchy_qmm_prefill_dispatch_env_tests
+         COMMAND omarchy_qmm_prefill_dispatch_env_tests)
 
 # WrongValueSweep: float-to-bool casts decide from encoded bits (driver
 # denorm flush turned f32/bf16 subnormals into False), and same-mode

@@ -1,10 +1,12 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
-"""SoloSpec two-pass decode: matched ABBA against unsteered decode on one model.
+"""SoloSpec / FuseSpec decode: matched ABBA against unsteered decode on one model.
 
 Arm A is the unsteered path (the stock model call, one committed token per forward). Arm B is
-`omarchy_mlx.solospec.decode` with a NVIDIA SoloSpec PEFT adapter attached: the draft pass toggles
-the LoRA on over an all-visible masked block, the frozen base verifies causally with it off.
+`omarchy_mlx.solospec.decode` with a NVIDIA SoloSpec PEFT adapter attached: the LoRA drafts a
+masked block and the frozen base verifies it causally with the LoRA off. `--schedule` picks the
+single-pass fused schedule, the two-pass sequential one, or `auto` (fused where the trunk allows
+it); the receipt records the one that ran.
 Parity is the SHA-256 of each arm's emitted token ids, which must match exactly.
 
 Usage:
@@ -58,6 +60,7 @@ def main():
     p.add_argument("--temp", type=float, default=0.0)
     p.add_argument("--seed", type=int, default=41)
     p.add_argument("--mask-token", default="<|fim_pad|>")
+    p.add_argument("--schedule", choices=("auto", "fused", "sequential"), default="auto")
     p.add_argument("--out", default=None)
     args = p.parse_args()
 
@@ -92,11 +95,12 @@ def main():
                 t0 = time.perf_counter()
                 res = decode(model, tokenizer, mx.array(prefix, dtype=mx.int32), adapter,
                              width=args.width, max_new_tokens=args.max_new,
-                             mask_token=args.mask_token, sampler=sampler(args.seed) if args.temp > 0 else None)
+                             mask_token=args.mask_token, sampler=sampler(args.seed) if args.temp > 0 else None,
+                             fused={"auto": None, "fused": True, "sequential": False}[args.schedule])
                 wall = time.perf_counter() - t0
                 arms[arm] = {"tokens": res.tokens, "terminal": res.terminal,
                              "wall_s": round(wall, 3), "n": len(res.tokens),
-                             "rounds": len(res.rounds),
+                             "schedule": res.schedule, "rounds": len(res.rounds),
                              "accepted_mean": round(sum(r.accepted for r in res.rounds) / max(1, len(res.rounds)), 2),
                              "tokens_per_round": round(len(res.tokens) / max(1, len(res.rounds)), 2)}
         run = {"prompt": prompt[:64], "order": order,
