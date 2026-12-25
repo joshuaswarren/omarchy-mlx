@@ -263,6 +263,16 @@ def test_measured_leg_logs_the_matched_number_fields(monkeypatch, capsys, tmp_pa
         assert ("scripts/bench_vulkan_speedup.py leg --side before --expect-stamp "
                 + BEFORE) in leg["command"]
         assert str(SCRIPT) not in leg["command"]
+        # The interpreter is named from the repository root, or by name
+        # only: no local path, home directory included, rides along.
+        bench = _load()
+        named = bench.logged_interpreter()
+        assert leg["command"].startswith(named + " scripts/bench_vulkan_speedup.py")
+        assert str(SCRIPT.parents[1]) not in leg["command"]
+        # A bare name, or a path from the repository root: never absolute,
+        # never out of the checkout.
+        assert not pathlib.PurePosixPath(named).is_absolute()
+        assert ".." not in pathlib.PurePosixPath(named).parts
         assert "MLX_OMARCHY_CAPS_SIM" in leg["env_pins"]
         # Same machine, kernel, driver, governor, boot: what compare checks.
         assert {"chip", "compatible", "os", "kernel", "governor",
@@ -1500,19 +1510,50 @@ def test_no_leg_record_carries_the_host_salt(monkeypatch, capsys, tmp_path):
     assert rc != 0 and written[0]["kind"] == "vulkan-speedup-refusal"
     assert "--host-salt '<redacted>'" in written[0]["command"]
     assert salt not in json.dumps(written) and salt not in json.dumps(records)
-    # A shortened flag is no longer bound (allow_abbrev=False), and the
-    # refusal record hides the prefix shape too, not only the exact flag.
-    rc, records, _, written, _ = _run_leg(
-        monkeypatch, capsys, tmp_path, LEG + ["--host-s", salt])
-    assert rc != 0
-    joined = json.dumps(records) + json.dumps(written)
-    assert salt not in joined
-    redacted = [r["command"] for r in records if "command" in r] + \
-               [w["command"] for w in written if "command" in w]
-    assert any("--host-s" in c and "<redacted>" in c for c in redacted)
-    rc, records, _, written, _ = _run_leg(
-        monkeypatch, capsys, tmp_path, LEG + ["--ho=" + salt])
-    assert rc != 0 and salt not in json.dumps(records) and salt not in json.dumps(written)
+    # A shortened flag is not bound (allow_abbrev=False). The command line
+    # is refused as a record, and neither the record nor stderr has the
+    # salt: argparse's own error text repeats the unrecognized arguments.
+    for shape in (["--host-s", salt], ["--ho=" + salt]):
+        rc, records, captured, written, _ = _run_leg(
+            monkeypatch, capsys, tmp_path, LEG + shape)
+        assert rc == _load().EXIT_ENVIRONMENT
+        assert written[0]["kind"] == "vulkan-speedup-refusal"
+        assert written[0]["status"] == "usage-refused"
+        assert "<redacted>" in written[0]["command"]
+        assert shape[0].split("=")[0] in written[0]["command"]
+        assert "unrecognized arguments" in written[0]["error"]
+        assert salt not in json.dumps(records) + json.dumps(written)
+        assert salt not in captured.out + captured.err
+
+
+def test_a_refused_command_line_replaces_a_stale_out(monkeypatch, capsys, tmp_path):
+    # The parser refuses before anything is parsed, so the stale file is
+    # found from the command line itself, in either --out shape.
+    salt = "3c" * 16
+    bench = _bench(monkeypatch, FakeMlx(Clock()))
+    for out_shape in ("--out=", "--out "):
+        out = tmp_path / ("legs-" + out_shape.strip("=").strip() + ".ndjson")
+        out.write_text('{"kind": "vulkan-speedup-verdict", "overall": "speedup"}\n',
+                       encoding="utf-8")
+        argv = LEG + ["--host-sa=" + salt, "--lock", str(tmp_path / "gpu.lock"),
+                      "--lock-wait", "0"] + ([out_shape + str(out)] if out_shape.endswith("=")
+                                              else ["--out", str(out)])
+        assert bench.run_leg(argv) == bench.EXIT_ENVIRONMENT
+        captured = capsys.readouterr()
+        written = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+        assert [r["kind"] for r in written] == ["vulkan-speedup-refusal"]
+        assert written[0]["status"] == "usage-refused"
+        assert "--host-sa=<redacted>" in written[0]["command"]
+        assert salt not in json.dumps(written) + captured.out + captured.err
+    # Help is help.
+    with pytest.raises(SystemExit) as caught:
+        bench.run_leg(["--help"])
+    assert caught.value.code == 0
+    capsys.readouterr()
+    # The repeats check is the same kind of refusal, not a traceback.
+    rc, _, _, written, _ = _run_leg(monkeypatch, capsys, tmp_path, LEG + ["--repeats", "0"])
+    assert rc == bench.EXIT_ENVIRONMENT and written[0]["status"] == "usage-refused"
+    assert "--repeats must be at least 1" in written[0]["error"]
 
 
 # An interpreter that answers `bench_vulkan_speedup.py leg ...` the way a

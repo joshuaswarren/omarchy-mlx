@@ -207,6 +207,47 @@ def hide_salt(argv):
     return logged
 
 
+def salt_values(argv):
+    """Every argv token in a host salt's position, longest first."""
+    values, next_is_salt = [], False
+    for item in argv:
+        if next_is_salt:
+            values.append(item)
+            next_is_salt = False
+        elif "=" in item and _is_salt_flag(item):
+            values.append(item.split("=", 1)[1])
+        else:
+            next_is_salt = _is_salt_flag(item)
+    return sorted((value for value in values if value), key=len, reverse=True)
+
+
+def withhold_salt_values(text, argv):
+    """text with every argv token in a host salt's position withheld."""
+    for value in salt_values(argv):
+        text = text.replace(value, SALT_HIDDEN)
+    return text
+
+
+class LegUsage(Exception):
+    """A command line the leg parser refuses. The message carries no salt."""
+
+
+class _LegParser(argparse.ArgumentParser):
+    """The leg parser.
+
+    No flag prefix is bound, and a usage error raises LegUsage instead of
+    printing argparse's text, which repeats the offending arguments: an
+    unknown or shortened salt flag would print the salt in clear.
+    """
+
+    def __init__(self, argv, **kwargs):
+        super().__init__(**kwargs)
+        self._argv = list(argv)
+
+    def error(self, message):
+        raise LegUsage(withhold_salt_values(message, self._argv))
+
+
 def leg_failure_text(caught):
     """A failed leg's error without its command line.
 
@@ -901,8 +942,8 @@ def _add_common(parser):
     parser.add_argument("--out", default=None, help="also write the JSON lines here")
 
 
-def leg_parser():
-    ap = argparse.ArgumentParser(prog="bench_vulkan_speedup leg", allow_abbrev=False)
+def leg_parser(argv=()):
+    ap = _LegParser(argv, prog="bench_vulkan_speedup leg", allow_abbrev=False)
     ap.add_argument("--side", choices=("before", "after"), required=True)
     ap.add_argument("--expect-stamp", required=True,
                     help="short SHA of the commit this build was meant to be")
@@ -928,25 +969,62 @@ def refusal_record(common, spec, status, message):
     return record
 
 
+def logged_interpreter():
+    """The interpreter as a record may name it.
+
+    Inside the checkout it is named from the repository root (.venv/bin/
+    python); anywhere else only by its file name, so the record carries no
+    local path. The command is then a description, not something to paste.
+    """
+    executable = Path(sys.executable)
+    root = Path(__file__).resolve().parents[1]
+    if executable.parent == root or root in executable.parents:
+        return executable.relative_to(root).as_posix()
+    return executable.name
+
+
+def _named_out(argv):
+    """The --out a command line names, read without the parser."""
+    for position, item in enumerate(argv):
+        if item == "--out" and position + 1 < len(argv):
+            return argv[position + 1]
+        if item.startswith("--out="):
+            return item.split("=", 1)[1]
+    return None
+
+
 def run_leg(argv=None):
-    args = leg_parser().parse_args(argv)
-    if args.repeats < 1 or args.warmup < 0:
-        leg_parser().error("--repeats must be at least 1 and --warmup at least 0")
+    raw = list(sys.argv[1:] if argv is None else argv)
     # The logged command is the whole invocation from the repository root,
     # with the host salt withheld (hide_salt). The script is named by its
-    # repository path, so the record carries no local checkout path.
-    command_args = hide_salt(["leg"] + list(sys.argv[1:] if argv is None else argv))
-    command = shlex.join([sys.executable, TOOL] + command_args)
+    # repository path and the interpreter as logged_interpreter names it,
+    # so the record carries no local path.
+    command_args = hide_salt(["leg"] + raw)
+    command = shlex.join([logged_interpreter(), TOOL] + command_args)
+    # Before the parser has run, only a --out named on the command line can
+    # have a stale record to replace.
+    target = {"out": _named_out(raw)}
 
     def refuse(code, status, message):
         """No number: one refusal record where the numbers would have been,
         so a file from an earlier run never survives as if it were this one."""
-        write_out(args.out, [{"schema": SCHEMA, "kind": "vulkan-speedup-refusal",
-                              "status": status, "error": message,
-                              "command": command}])
+        write_out(target["out"], [{"schema": SCHEMA, "kind": "vulkan-speedup-refusal",
+                                   "status": status, "error": message,
+                                   "command": command}])
         sys.stderr.write(f"bench_vulkan_speedup: {status}: {message}; "
                          f"refusing to emit speedup metrics\n")
         return code
+
+    try:
+        parser = leg_parser(raw)
+        args = parser.parse_args(raw)
+        if args.repeats < 1 or args.warmup < 0:
+            parser.error("--repeats must be at least 1 and --warmup at least 0")
+    except LegUsage as caught:
+        # A refused command line is a refusal record like any other, with
+        # the salt withheld from the message as from the command.
+        return refuse(EXIT_ENVIRONMENT, "usage-refused", str(caught))
+    target["out"] = args.out
 
     refusal = caps_sim_refusal()
     if refusal:
