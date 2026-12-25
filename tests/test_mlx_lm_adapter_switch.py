@@ -1518,6 +1518,30 @@ def test_lora_path_saved_again_as_full_finetune_reloads_once(tmp_path, monkeypat
 
 
 @pytest.mark.parametrize("stub", [SERVER_STUB_031, SERVER_STUB_032], ids=["0.31.3", "0.32.0"])
+def test_full_adapter_changed_during_reload_is_not_served(tmp_path, monkeypatch, stub):
+    server_mod, load_calls, _ = _load_patched_server_module(tmp_path, monkeypatch, stub=stub)
+    adapter = tmp_path / "full"
+    options = {"weights": _adapter_a_weights(), "fine_tune_type": "full"}
+    _write_adapter(adapter, **options)
+    provider = server_mod.ModelProvider(_cli_args())
+    load = server_mod.load
+
+    def save_during_load(*args, **kwargs):
+        result = load(*args, **kwargs)
+        _save_again(_write_adapter, adapter, **options, scale=2)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(server_mod, "load", save_during_load)
+        with pytest.raises(RuntimeError, match="changed while it was loading"):
+            provider.load("default_model", str(adapter), "default_model")
+    assert provider.model_key is None
+    assert provider.load("default_model", str(adapter), "default_model")[0] is provider.model
+    assert provider.model_key == provider.request_key("default_model", str(adapter))
+    assert len(load_calls) == 2
+
+
+@pytest.mark.parametrize("stub", [SERVER_STUB_031, SERVER_STUB_032], ids=["0.31.3", "0.32.0"])
 def test_patcher_upgrades_only_known_previous_blocks(monkeypatch, stub):
     spec = importlib.util.spec_from_file_location("patch_adapter_switch", PATCHER)
     patcher = importlib.util.module_from_spec(spec)
