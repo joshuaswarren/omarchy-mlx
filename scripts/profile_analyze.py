@@ -485,9 +485,10 @@ def main():
             dur = sum(dur_by_id.get(id(d), 0.0) for d in ds)
             joins_ph = [j for j in joins
                         if (phase_of_host(j["t"]) or UNKNOWN_OUTSIDE) == ph]
+            waited_ph = [j["wait"] for j in joins_ph if "wait" in j]
             say(f"   {ph}: dispatches={len(ds)} gpu_busy={fmt_ns(dur)} "
                 f"joins={len(joins_ph)} join_wait_total="
-                f"{fmt_ns(sum(j.get('wait', 0) for j in joins_ph))}")
+                f"{fmt_ns(sum(waited_ph)) if waited_ph else 'not measured'}")
         n_tok = sum(1 for m in markers if m["p"] == "tok")
         decode_ds = len(by_phase.get("decode", []))
         decode_subs = [s for s in submits
@@ -503,9 +504,13 @@ def main():
             say(f"   submissions/decode-interval: "
                 f"{len(decode_subs) / n_int:.1f} "
                 f"({len(decode_subs)} over {n_int} intervals)")
-            jw = sum(j.get("wait", 0) for j in joins
-                     if phase_of_host(j["t"]) == "decode")
-            say(f"   join wait per decode-interval: {fmt_ns(jw / n_int)}")
+            jw = [j["wait"] for j in joins
+                  if phase_of_host(j["t"]) == "decode" and "wait" in j]
+            if jw:
+                say(f"   join wait per decode-interval: "
+                    f"{fmt_ns(sum(jw) / n_int)}")
+            else:
+                say("   join wait per decode-interval: not measured")
             if disp_bar:
                 db = sum(d["bar"] for d in by_phase.get("decode", [])
                          if "bar" in d)

@@ -63,5 +63,63 @@ class DegenerateZeroBusy(unittest.TestCase):
         self.assertRegex(r.stdout, r"share= *[0-9]+\.[0-9]%")
 
 
+
+def write_profile_markers(tmp, waits):
+    """Join records whose 'wait' key follows `waits` (None = uninstrumented
+    join), plus a markers file that brackets a decode phase."""
+    lines = [
+        {"k": "meta", "device": "Apple M2", "period_ns": 24, "valid_bits": 64},
+        {"k": "kn", "names": ["sdpa_decode"]},
+        {"k": "s", "s": 1, "t": 1000},
+        {"k": "d", "s": 1, "e": 0, "t0": 500, "t1": 600},
+        {"k": "j", "s": 1, "t": 1100,
+         **({} if waits[0] is None else {"wait": waits[0]})},
+        {"k": "q", "s": 1, "close": 1},
+        {"k": "s", "s": 2, "t": 2000},
+        {"k": "d", "s": 2, "e": 0, "t0": 700, "t1": 830},
+        {"k": "j", "s": 2, "t": 2100,
+         **({} if waits[1] is None else {"wait": waits[1]})},
+        {"k": "q", "s": 2, "close": 1},
+    ]
+    profile = tmp / "profile.jsonl"
+    profile.write_text("".join(json.dumps(r) + "\n" for r in lines))
+    markers = tmp / "markers.jsonl"
+    markers.write_text("".join(json.dumps(m) + "\n" for m in [
+        {"p": "decode_start", "t": 900},
+        {"p": "tok", "t": 1500},
+        {"p": "tok", "t": 2500},
+    ]))
+    return profile, markers
+
+
+class UninstrumentedJoinWaits(unittest.TestCase):
+    """A shim that never measured join waits must not print 0ns for them."""
+
+    def run_script(self, profile, markers):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), str(profile),
+             "--markers", str(markers)],
+            capture_output=True, text=True, timeout=60, check=False)
+
+    def test_joins_without_wait_say_not_measured_not_zero(self):
+        with tempfile.TemporaryDirectory(prefix="pa-nowait-") as td:
+            tmp = pathlib.Path(td)
+            p, m = write_profile_markers(tmp, [None, None])
+            r = self.run_script(p, m)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("join_wait_total=not measured", r.stdout)
+        self.assertIn("join wait per decode-interval: not measured",
+                      r.stdout)
+        self.assertNotIn("join_wait_total=0ns", r.stdout)
+        self.assertNotIn("per decode-interval: 0ns", r.stdout)
+
+    def test_measured_join_waits_still_total(self):
+        with tempfile.TemporaryDirectory(prefix="pa-waits-") as td:
+            tmp = pathlib.Path(td)
+            p, m = write_profile_markers(tmp, [40, 60])
+            r = self.run_script(p, m)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("join_wait_total=100ns", r.stdout)
+
 if __name__ == "__main__":
     unittest.main()
