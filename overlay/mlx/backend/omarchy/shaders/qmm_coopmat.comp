@@ -4,6 +4,10 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#ifdef EARLY_LOADS
+#define A_AHEAD 1
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#endif
 
 // Direct-global-load qmm prefill coopmat: whenever x can feed the
 // matrix unit exactly, the A (x) tiles are coopMatLoad'ed straight
@@ -237,6 +241,15 @@ const uint CHUNK_K = 64u;
 #error "A_AHEAD is for the X_F32 FullM/ShiftM 8x8 builds"
 #endif
 #define A_PAIR(i) vec2(input_x.values[i], input_x.values[(i) + 1u])
+#endif
+// A_AHEAD, with the chunk's other two buffer waits covered as well: the next
+// chunk's packed word, scale and bias are requested with the last A block, and
+// the chunk's first A block is requested before the dequant stores.
+#ifdef EARLY_LOADS
+#if !defined(SG8) || STEP_K != 64 || !defined(FULL_N) || \
+    defined(FUSED_SWIGLU) || QBITS != 4 || QGROUP != 64
+#error "EARLY_LOADS is for the 128-row K64 4-bit group-64 tiles"
+#endif
 #endif
 #ifdef CMAT16
 const uint MAT = 16u;
@@ -716,10 +729,26 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
     }
   }
 
+#ifdef EARLY_LOADS
+  // Held as loaded: converting a value here would wait for its load.
+  uint w_next = 0u;
+  uint16_t scale_next = uint16_t(0u);
+  uint16_t bias_next = uint16_t(0u);
+  // K = 0 has no chunk and no weights to read.
+  if (g_k_chunks != 0u) {
+    w_next = input_w.values[w_row + g_wpart];
+    scale_next = scales.values[scale_row];
+    bias_next = biases.values[bias_row];
+  }
+#endif
   for (uint chunk = 0u; chunk < g_k_chunks; ++chunk) {
     float scale = 0.0;
     float bias = 0.0;
-#if QGROUP == 64
+#ifdef EARLY_LOADS
+    vec2 a_next = A_PAIR(a_ptr + chunk * CHUNK_K);
+    scale = SCALE_LOAD(scale_next);
+    bias = SCALE_LOAD(bias_next);
+#elif QGROUP == 64
     if (column_ok) {
       scale = SCALE_LOAD(scales.values[scale_row + chunk]);
       bias = SCALE_LOAD(biases.values[bias_row + chunk]);
@@ -861,8 +890,12 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
 #if (STEP_K / 8) % (256 / TILE_N) == 0
       for (uint wi = 0u; wi < (STEP_K / 8u) / (256u / TILE_N); ++wi) {
         uint word = g_wpart + (256u / TILE_N) * wi;
+#ifdef EARLY_LOADS
+        uint packed = w_next;
+#else
         uint packed = column_ok
             ? input_w.values[w_row + k_base / 8u + word] : 0u;
+#endif
         uint w_base = 8u * word * QMM_W_STRIDE + g_wcol;
         w_s[w_base + 0u * QMM_W_STRIDE] = W_STORE(scale * NIB_F32(packed & 0xFu) + bias);
         w_s[w_base + 1u * QMM_W_STRIDE] =
@@ -1037,7 +1070,9 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
       // Hold one A block and one request, not a whole step of each, and
       // compute the row-block pointer: fewer registers, so more threads fit.
       const uint a_block = MAT * params.matrix_k;
+#ifndef EARLY_LOADS
       vec2 a_next = A_PAIR(a_ptr + k_base);
+#endif
       for (uint ks = 0u; ks < STEP_K / MAT; ++ks) {
         coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> mat_b[4];
         for (uint cb = 0u; cb < 4u; ++cb) {
@@ -1055,6 +1090,17 @@ void qmm_tile(uint tile_row, uint tile_col, uint b) {
           } else if (ks + 1u < STEP_K / MAT) {
             a_next = A_PAIR(a_ptr + k_base + (ks + 1u) * MAT);
           }
+#ifdef EARLY_LOADS
+          else {
+            // Takes the registers of the A request this block does not make.
+            // The last chunk reads its own values again: a clamped index, not
+            // a branch, because the driver waits for loads at a block's end.
+            const uint next = min(chunk + 1u, g_k_chunks - 1u);
+            w_next = input_w.values[w_row + next * (CHUNK_K / 8u) + g_wpart];
+            scale_next = scales.values[scale_row + next];
+            bias_next = biases.values[bias_row + next];
+          }
+#endif
           for (uint cb = 0u; cb < 4u; ++cb) {
             acc[rb][cb] = coopMatMulAdd(mat_a, mat_b[cb], acc[rb][cb]);
           }
