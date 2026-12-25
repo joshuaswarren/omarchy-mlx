@@ -928,6 +928,34 @@ def write_out(path, records):
             handle.write(record_line(record))
 
 
+def _same_file(a, b):
+    """True when two command-line paths name one file."""
+    if not a or not b:
+        return False
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        # One of them does not exist yet: compare what the names resolve to.
+        return os.path.realpath(a) == os.path.realpath(b)
+
+
+def write_refusal(path, record, legs=None):
+    """A refusal replaces --out, so a verdict from an earlier run never
+    survives there as if it were this one's -- unless --out is the legs log
+    the run read. A refusal knows only its own record, and that file's legs
+    are never dropped: there the refusal is appended, so the file's newest
+    record is still this run's outcome. If the append fails, the record goes
+    to stdout and the file is left as it is."""
+    if _same_file(path, legs):
+        try:
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(record_line(record))
+        except OSError:
+            emit(record)
+        return
+    write_out(path, [record])
+
+
 def leg_records(text):
     """The workload records in a leg's stdout or leg log."""
     records = []
@@ -1005,14 +1033,19 @@ def logged_interpreter():
     return executable.name
 
 
-def _named_out(argv):
-    """The --out a command line names, read without the parser."""
+def _named_value(argv, flag):
+    """The value a command line gives a flag, read without the parser."""
     for position, item in enumerate(argv):
-        if item == "--out" and position + 1 < len(argv):
+        if item == flag and position + 1 < len(argv):
             return argv[position + 1]
-        if item.startswith("--out="):
+        if item.startswith(flag + "="):
             return item.split("=", 1)[1]
     return None
+
+
+def _named_out(argv):
+    """The --out a command line names, read without the parser."""
+    return _named_value(argv, "--out")
 
 
 def run_leg(argv=None):
@@ -1525,9 +1558,12 @@ def run_compare(argv=None):
         args = compare_parser(raw).parse_args(raw)
     except UsageRefused as caught:
         message = str(caught)
-        write_out(_named_out(raw), [{
+        # --out may be the legs log itself (`compare --legs run.jsonl --out
+        # run.jsonl`): a typo in another flag must not cost the legs.
+        write_refusal(_named_out(raw), {
             "schema": SCHEMA, "kind": "vulkan-speedup-refusal",
-            "status": "usage-refused", "error": withhold_local_paths(message)}])
+            "status": "usage-refused", "error": withhold_local_paths(message)},
+            _named_value(raw, "--legs"))
         sys.stderr.write(f"bench_vulkan_speedup: usage-refused: "
                          f"{withhold_local_paths(message)}\n")
         return EXIT_ENVIRONMENT
@@ -1537,15 +1573,15 @@ def run_compare(argv=None):
         # A leg log that cannot be read is a refusal record too, so an
         # earlier verdict never survives in --out as if it were this one's.
         message = withhold_local_paths(f"{type(caught).__name__}: {caught}")
-        write_out(args.out, [{"schema": SCHEMA, "kind": "vulkan-speedup-refusal",
-                              "status": "legs-unreadable", "error": message}])
+        write_refusal(args.out, {"schema": SCHEMA, "kind": "vulkan-speedup-refusal",
+                                 "status": "legs-unreadable", "error": message}, args.legs)
         sys.stderr.write(f"bench_vulkan_speedup: legs-unreadable: {message}\n")
         return EXIT_ENVIRONMENT
     records = leg_records(text)
     if not records:
         message = "no vulkan-speedup-leg records in the leg log"
-        write_out(args.out, [{"schema": SCHEMA, "kind": "vulkan-speedup-refusal",
-                              "status": "no-leg-records", "error": message}])
+        write_refusal(args.out, {"schema": SCHEMA, "kind": "vulkan-speedup-refusal",
+                                 "status": "no-leg-records", "error": message}, args.legs)
         sys.stderr.write(f"bench_vulkan_speedup: no-leg-records: {message}\n")
         return EXIT_ENVIRONMENT
     return finish_comparison(records, args.out, args.min_gain_pct,

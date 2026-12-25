@@ -1665,6 +1665,95 @@ def test_compare_refuses_a_leg_log_it_cannot_read_and_replaces_a_stale_out(tmp_p
     assert [r["status"] for r in _out_records(argv)] == ["usage-refused"]
 
 
+def _legs_file(folder, name="run.jsonl"):
+    path = folder / name
+    legs = matched_pair()
+    path.write_text("".join(json.dumps(one) + "\n" for one in legs), encoding="utf-8")
+    return path, path.read_text(encoding="utf-8")
+
+
+def _kinds(text):
+    return [json.loads(line)["kind"] for line in text.splitlines()]
+
+
+def test_a_typo_in_compare_never_costs_the_legs_when_out_is_the_legs_log(tmp_path, capsys, monkeypatch):
+    # `compare --legs run.jsonl --out run.jsonl` is a sensible call, because a
+    # verdict file keeps every leg. A refusal knows only its own record, so
+    # written over that file it would leave the legs gone. It is appended.
+    bench = _load()
+    typo = ["--min-legz", "5"]
+    path, text = _legs_file(tmp_path)
+    legs = [line for line in text.splitlines()]
+    shapes = [(["--legs", str(path)], ["--out", str(path)]),
+              (["--legs", str(path)], ["--out=" + str(path)]),
+              (["--legs=" + str(path)], ["--out", str(path)])]
+    for legs_arg, out_args in shapes:
+        path.write_text(text, encoding="utf-8")
+        assert bench.run_compare(legs_arg + out_args + typo) == bench.EXIT_ENVIRONMENT
+        captured = capsys.readouterr()
+        assert "usage-refused" in captured.err and "--min-legz" in captured.err
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert lines[:len(legs)] == legs
+        assert _kinds(path.read_text(encoding="utf-8"))[-1] == "vulkan-speedup-refusal"
+        assert json.loads(lines[-1])["status"] == "usage-refused"
+    # However the one file is named twice: a relative name, and a symlink.
+    monkeypatch.chdir(tmp_path)
+    link = tmp_path / "link.jsonl"
+    link.symlink_to(path)
+    for legs_name, out_name in (("run.jsonl", "./run.jsonl"), ("run.jsonl", "link.jsonl")):
+        path.write_text(text, encoding="utf-8")
+        assert bench.run_compare(["--legs", legs_name, "--out", out_name] + typo) == bench.EXIT_ENVIRONMENT
+        capsys.readouterr()
+        assert path.read_text(encoding="utf-8").splitlines()[:len(legs)] == legs
+        assert _kinds(path.read_text(encoding="utf-8"))[-1] == "vulkan-speedup-refusal"
+    assert link.is_symlink()
+    # The verdict path into the same file is unchanged: every leg, then the verdict.
+    path.write_text(text, encoding="utf-8")
+    assert bench.run_compare(["--legs", "run.jsonl", "--out", "run.jsonl"]) == 0
+    # (that path rewrites each leg through record_line, so compare them parsed)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert ([json.loads(one) for one in lines[:len(legs)]] == [json.loads(one) for one in legs]
+            and _kinds(path.read_text(encoding="utf-8"))[-1] == "vulkan-speedup-verdict")
+
+
+def test_every_compare_refusal_into_the_legs_log_is_appended(tmp_path, capsys):
+    bench = _load()
+    path = tmp_path / "run.jsonl"
+    # No legs in the log: what is there stays, the refusal follows it.
+    path.write_text('{"kind": "provenance"}\n', encoding="utf-8")
+    argv = ["--legs", str(path), "--out", str(path)]
+    assert bench.run_compare(argv) == bench.EXIT_ENVIRONMENT
+    capsys.readouterr()
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == '{"kind": "provenance"}'
+    assert json.loads(lines[-1])["status"] == "no-leg-records"
+    # A separate --out is still replaced, verdict and all.
+    out = tmp_path / "verdict.ndjson"
+    out.write_text('{"kind": "vulkan-speedup-verdict", "overall": "speedup"}\n', encoding="utf-8")
+    assert bench.run_compare(["--legs", str(path), "--out", str(out)]) == bench.EXIT_ENVIRONMENT
+    capsys.readouterr()
+    assert _kinds(out.read_text(encoding="utf-8")) == ["vulkan-speedup-refusal"]
+
+
+def test_a_compare_refusal_that_cannot_be_appended_leaves_the_file_alone(tmp_path, capsys):
+    if os.geteuid() == 0:
+        pytest.skip("root reads and writes past the permissions this test sets")
+    bench = _load()
+    path = tmp_path / "run.jsonl"
+    path.write_text('{"kind": "provenance"}\n', encoding="utf-8")
+    path.chmod(0)
+    try:
+        argv = ["--legs", str(path), "--out", str(path)]
+        assert bench.run_compare(argv) == bench.EXIT_ENVIRONMENT
+    finally:
+        path.chmod(0o644)
+    captured = capsys.readouterr()
+    assert "legs-unreadable" in captured.err
+    written = [json.loads(line) for line in captured.out.splitlines()]
+    assert [one["status"] for one in written] == ["legs-unreadable"]
+    assert path.read_text(encoding="utf-8") == '{"kind": "provenance"}\n'
+
+
 def test_a_refused_command_line_replaces_a_stale_out(monkeypatch, capsys, tmp_path):
     # The parser refuses before anything is parsed, so the stale file is
     # found from the command line itself, in either --out shape.
