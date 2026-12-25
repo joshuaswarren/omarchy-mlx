@@ -590,6 +590,10 @@ CapabilityReport collect_capabilities(
   caps.shader_int16 = feats2.features.shaderInt16 == VK_TRUE;
   caps.shader_int64 = feats2.features.shaderInt64 == VK_TRUE;
   caps.storage_buffer_16bit_access = f16.storageBuffer16BitAccess == VK_TRUE;
+  caps.storage_buffer_8bit_access = f12.storageBuffer8BitAccess == VK_TRUE;
+  caps.variable_pointers = feats2.features.variablePointers == VK_TRUE;
+  caps.variable_pointers_storage_buffer =
+      feats2.features.variablePointersStorageBuffer == VK_TRUE;
 
   caps.max_allocation_size = m3.maxMemoryAllocationSize;
   caps.max_buffer_size = m4.maxBufferSize;
@@ -1761,12 +1765,15 @@ Device::Device(uint32_t physical_device_index) {
   enabled12.shaderSubgroupExtendedTypes =
       hw.shader_subgroup_extended_types ? VK_TRUE : VK_FALSE;
   // Int8 shader capability is consumed by the 16x16x16 and 8x16x32
-  // s8->s32 cooperative-matrix shaders; request it only when one of
-  // those shapes is present.
-  enabled12.shaderInt8 = (hw.cooperative_matrix_s8_16 ||
-                          hw.cooperative_matrix_s8_m8n16k32)
-                             ? VK_TRUE
-                             : VK_FALSE;
+  // s8->s32 cooperative-matrix shaders and by m2v AOT modules that
+  // declare OpCapability Int8; enable it wherever the hardware offers it.
+  enabled12.shaderInt8 = hw.shader_int8 ? VK_TRUE : VK_FALSE;
+  // Shipped m2v AOT modules bind 8-bit storage buffers and declare
+  // OpCapability VariablePointers/VariablePointersStorageBuffer; a
+  // module using a capability without its device feature is outside
+  // what Vulkan defines even on drivers that tolerate it (#2763).
+  enabled12.storageBuffer8BitAccess =
+      hw.storage_buffer_8bit_access ? VK_TRUE : VK_FALSE;
   VkPhysicalDeviceVulkan13Features enabled13{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   enabled13.subgroupSizeControl =
@@ -1775,6 +1782,10 @@ Device::Device(uint32_t physical_device_index) {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   enabled2.features.shaderInt16 = hw.shader_int16 ? VK_TRUE : VK_FALSE;
   enabled2.features.shaderInt64 = hw.shader_int64 ? VK_TRUE : VK_FALSE;
+  enabled2.features.variablePointers =
+      hw.variable_pointers ? VK_TRUE : VK_FALSE;
+  enabled2.features.variablePointersStorageBuffer =
+      hw.variable_pointers_storage_buffer ? VK_TRUE : VK_FALSE;
   enabled16.pNext = &enabled12;
   enabled12.pNext = &enabled13;
   enabled13.pNext = &enabled_fa;
