@@ -13,7 +13,7 @@ Usage: scripts/refresh_decode_leaderboard.py [--check]
   --check   verify + report only; exit 1 on any drift (missing receipt,
             missing number, or the rendered table differing from the file).
 """
-import os, re, sys, pathlib, subprocess
+import math, os, re, sys, pathlib, subprocess
 
 ROOT = pathlib.Path(subprocess.check_output(
     ["git", "rev-parse", "--show-toplevel"], cwd=pathlib.Path(__file__).parent,
@@ -39,6 +39,17 @@ def receipt_path(cite):
 def number_present(text, tok):
     tok = tok.lstrip("~")
     return re.search(r"(?<![\d.])%s(?![\d.])" % re.escape(tok), text) is not None
+
+def tok_value(text):
+    """A tok/s field as a number, or None when it is not a finite positive one.
+    "-" (no pair) is decided by the caller; "~" marks an approximate figure on
+    either column, and "nan", "inf" or 0 would otherwise crash float()/the
+    division or rank a row by a meaningless ratio."""
+    try:
+        v = float(text.lstrip("~"))
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) and v > 0 else None
 
 def main():
     check = "--check" in sys.argv
@@ -68,8 +79,15 @@ def main():
                 if tok != "-" and not number_present(text, tok):
                     problems.append(
                         f"{mac} ({model}): {label} {tok} not found in {cite}")
-        ratio = (float(linux) / float(macos.lstrip("~"))
-                 if linux != "-" and macos != "-" else None)
+        if linux == "-" or macos == "-":
+            ratio = None
+        else:
+            lv, mv = tok_value(linux), tok_value(macos)
+            ratio = lv / mv if lv is not None and mv is not None else None
+            if ratio is None:
+                problems.append(
+                    f"{mac} ({model}): tok/s fields must be finite positive "
+                    f"numbers, got linux={linux!r} macos={macos!r}")
         rows.append(dict(mac=mac, linux=linux, macos=macos, model=model,
                          ctx=ctx, cite=cite, note=note, ratio=ratio))
 
