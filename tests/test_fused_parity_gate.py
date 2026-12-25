@@ -279,6 +279,7 @@ class FusedParityNegativeControlTests(unittest.TestCase):
         for output, rc in (("Segmentation fault", -11), ("[killed after 120 s]", -9)):
             errs = gate.judge_break("swiglu", g, output, rc, seen)
             self.assertTrue(any("no doctest summary" in e for e in errs), errs)
+            self.assertTrue(any("died with status %d" % rc in e for e in errs), errs)
         errs = gate.judge_break("swiglu", g, FAILED + "Skipping: no device\n", 1, seen)
         self.assertTrue(any("skipped" in e for e in errs), errs)
 
@@ -334,6 +335,12 @@ class FusedParityNegativeControlTests(unittest.TestCase):
         self.assertEqual(out.getvalue().split(),
                          gate.binaries(json.loads(gate.TABLE.read_text()), gate.LAVAPIPE_RUNNER))
 
+    def test_the_control_refuses_a_runner_with_no_gate_to_break(self):
+        # A control with nothing to break must not print "caught 0 of 0" and pass.
+        table_, kernels, _ = self.repository()
+        with mock.patch.object(gate, "fp16_bit_parity_gates", return_value={}), self.assertRaises(SystemExit) as stopped:
+            gate.main(["run", "--build", "unused", "--negative-control"])
+        self.assertEqual(stopped.exception.code, 2)
     def test_the_control_refuses_a_gate_that_does_not_exist(self):
         with self.assertRaises(SystemExit) as stopped:
             gate.main(["run", "--build", "unused", "--negative-control", "no-such-gate"])

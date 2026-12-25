@@ -20,7 +20,9 @@ Prints each changed kernel input, then kernels=true or kernels=false. With
 --github-output the verdict is also appended to FILE as `kernels=<verdict>`.
 An unknown base (a new branch, a manual run) is a change. A diff that cannot
 be computed exits 2: the job fails, and a required check that did not run
-blocks the merge instead of passing it.
+blocks the merge instead of passing it. Only the two commits' trees are
+compared, so a shallow checkout plus the base commit is all the history the
+job needs.
 
 Exit: 0 decided, 2 cannot decide.
 """
@@ -45,12 +47,14 @@ KERNEL_INPUTS = (
 
 
 def changed_files(base, head, root=ROOT):
-    """Paths that differ between the merge base of `base` and `head` and `head`. A rename is two paths.
-    Raises RuntimeError when git cannot name them."""
-    diff = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "--no-renames", f"{base}...{head}"],
+    """Paths that differ between the trees of `base` and `head`; no history beyond the two commits is read.
+    For a pull request `head` is the merge commit GitHub builds from the pull request onto `base`, so this is
+    the pull request's change; for a push it is the pushed change. A rename is two paths. Raises RuntimeError
+    when git cannot name them."""
+    diff = subprocess.run(["git", "-C", str(root), "diff", "--name-only", "--no-renames", base, head],
                           capture_output=True, text=True, check=False)
     if diff.returncode != 0:
-        raise RuntimeError("git diff %s...%s: %s" % (base, head, diff.stderr.strip()))
+        raise RuntimeError("git diff %s %s: %s" % (base, head, diff.stderr.strip()))
     return [line for line in diff.stdout.splitlines() if line]
 
 

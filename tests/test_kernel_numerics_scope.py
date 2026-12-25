@@ -50,11 +50,12 @@ class KernelInputsTests(unittest.TestCase):
 
 
 class ChangedFilesTests(unittest.TestCase):
-    def test_changed_files_asks_git_for_the_merge_base_diff_without_rename_detection(self):
+    def test_changed_files_diffs_the_two_trees_without_history_or_rename_detection(self):
+        # Two commits, not base...head: a shallow checkout has no merge base to find.
         run = mock.Mock(return_value=mock.Mock(returncode=0, stdout="a.md\noverlay/x.comp\n", stderr=""))
         with mock.patch.object(scope.subprocess, "run", run):
             self.assertEqual(scope.changed_files("base", "head", "/repo"), ["a.md", "overlay/x.comp"])
-        run.assert_called_once_with(["git", "-C", "/repo", "diff", "--name-only", "--no-renames", "base...head"],
+        run.assert_called_once_with(["git", "-C", "/repo", "diff", "--name-only", "--no-renames", "base", "head"],
                                     capture_output=True, text=True, check=False)
 
     def test_changed_files_refuses_a_failed_diff(self):

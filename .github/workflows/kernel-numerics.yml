@@ -49,8 +49,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          # The scope step diffs the change against its base commit.
-          fetch-depth: 0
+          # Shallow: the scope step compares two trees, so the base commit
+          # below is all the extra history this job fetches.
+          fetch-depth: 1
       - name: Test the gate and the kernel-input scope
         run: |
           python3 -m unittest discover -s tests -p test_fused_parity_gate.py -v
@@ -63,10 +64,15 @@ jobs:
         id: scope
         # A pull request starts from its base commit and a push from the
         # commit it replaced. Anything else (a new branch, a manual run) has
-        # no known base and runs the parity job.
+        # no known base and runs the parity job. The scope script compares
+        # the base and head trees, so one commit of history is fetched.
         run: |
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -n "$base" ] && ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$base"
+          fi
           python3 scripts/ci/kernel_numerics_scope.py \
-            --base-ref "${{ github.event.pull_request.base.sha || github.event.before }}" \
+            --base-ref "$base" \
             --head "${{ github.sha }}" \
             --github-output "$GITHUB_OUTPUT"
 

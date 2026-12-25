@@ -340,8 +340,11 @@ def judge_break(gid, gate, output, returncode, seen):
     if asserts is None or int(asserts.group(1)) == 0 or int(asserts.group(3)) < 1:
         errors.append("%s: the one-bit break must fail an assertion (%s)" % (
             gid, asserts.group(0) if asserts else "none"))
-    if returncode <= 0:
-        errors.append("%s: exit status %d with a one-bit FP16 difference" % (gid, returncode))
+    if returncode == 0:
+        errors.append("%s: the case passed with a one-bit FP16 difference (exit status 0)" % gid)
+    elif returncode < 0:
+        errors.append("%s: the control run died with status %d, which is not a rejected parity break" % (
+            gid, returncode))
     if seen is None:
         errors.append("%s: the step timeline dropped events, so the kernel dispatch is unproven" % gid)
     else:
@@ -532,8 +535,9 @@ def main(argv=None):
             errors = check_breaks(table, kernels, cases, ROOT, verify_g14c=runner != G14C_RUNNER)
         else:
             targets = args.gates or list(fp16_bit_parity_gates(table, runner))
-            errors = [] if targets else ["no bit-exact FP16 gate on runner %s to break" % runner]
-            errors += run_breaks(table, kernels, args.build, args.budget, runner, targets)
+            if not targets:
+                parser.error("no bit-exact FP16 gate on runner %s to break" % runner)
+            errors = run_breaks(table, kernels, args.build, args.budget, runner, targets)
     elif not errors and args.cmd == "run":
         errors = run(table, kernels, args.build, args.budget, runner)
     for e in errors:
