@@ -103,6 +103,52 @@ class ExecuteTest(unittest.TestCase):
             self.assertFalse(d_old.exists())
             self.assertTrue(d_new.exists())
 
+    def test_unreadable_pin_policy_never_plans_eviction(self):
+        def dangling(path):
+            path.symlink_to(path.with_name("absent-target"))
+
+        for name, setup in (
+            ("directory", lambda p: p.mkdir()),
+            ("invalid UTF-8", lambda p: p.write_bytes(b"org/old\n\xff")),
+            ("dangling symlink", dangling),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                hub = Path(td, "hub")
+                old = make_model(hub, "org/old", 2, 100.0)
+                new = make_model(hub, "org/new", 2, 300.0)
+                pins = Path(td, "pins")
+                setup(pins)
+                with mock.patch.object(warm_cache, "cache_entries", wraps=warm_cache.cache_entries) as scan, \
+                     self.assertLogs(warm_cache.__name__, level="WARNING") as logs:
+                    self.assertEqual(warm_cache.evict_lru(hub, 1, pins), [])
+                scan.assert_not_called()
+                self.assertIn("cannot read pins", logs.output[0])
+                self.assertTrue(old.is_dir() and new.is_dir())
+
+    def test_permission_error_does_not_discard_pins(self):
+        with tempfile.TemporaryDirectory() as td:
+            hub = Path(td, "hub")
+            old = make_model(hub, "org/old", 2, 100.0)
+            pins = Path(td, "pins")
+            pins.write_text("org/old\n", encoding="utf-8")
+            with mock.patch.object(Path, "read_text", side_effect=PermissionError("unreadable")), \
+                 self.assertLogs(warm_cache.__name__, level="WARNING"):
+                self.assertEqual(warm_cache.evict_lru(hub, 1, pins), [])
+            self.assertTrue(old.is_dir())
+
+    def test_readable_symlink_pins_still_protect_models(self):
+        with tempfile.TemporaryDirectory() as td:
+            hub = Path(td, "hub")
+            old = make_model(hub, "org/old", 2, 100.0)
+            new = make_model(hub, "org/new", 2, 300.0)
+            target = Path(td, "policy")
+            target.write_text("org/old\n", encoding="utf-8")
+            pins = Path(td, "pins")
+            pins.symlink_to(target)
+            self.assertEqual(warm_cache.evict_lru(hub, 1, pins), ["org/new"])
+            self.assertTrue(old.is_dir())
+            self.assertFalse(new.exists())
+
     def test_pins_file_format(self):
         with tempfile.TemporaryDirectory() as td:
             p = Path(td, "pins")
@@ -186,6 +232,19 @@ class GateTest(unittest.TestCase):
         self.assertEqual(evicted, [])
         ev.assert_called_once()
         chk.assert_not_called()  # nothing removed -> no recheck needed
+
+    def test_unreadable_pin_policy_keeps_the_disk_refusal(self):
+        hub = self.home / "hub"
+        old = make_model(hub, "org/old", 5, 100.0)
+        warm_cache.pins_path(self.home).mkdir()
+        with mock.patch.object(serve_main, "hf_cache_dir", return_value=hub), \
+             mock.patch.object(serve_main, "disk_need_bytes", return_value=5), \
+             mock.patch.object(budget, "load_reservations", return_value={}), \
+             mock.patch.object(budget, "disk_check") as recheck, \
+             self.assertLogs(warm_cache.__name__, level="WARNING"):
+            self.assertEqual(self.gate(None), (False, []))
+        recheck.assert_not_called()
+        self.assertTrue(old.is_dir())
 
     def test_unreadable_reservations_fail_closed(self):
         with tempfile.TemporaryDirectory() as td:
