@@ -8,6 +8,11 @@ default "auto" (above 600 MiB, slabs of at most 512 MiB). Rounds run A B B A. Bo
 Shapes at or below 600 MiB are controls: "auto" runs the same
 single pass in both arms there, so their delta is the noise floor.
 
+Every arm's compute dispatches are counted, before the bit comparison and in
+each timed block: one per call for the single pass, one per slab for K-slabs.
+The run fails if an arm did not dispatch what it claims, so a switch that did
+not take effect cannot report a delta.
+
     python3 scripts/exl3_kslab_ab_bench.py --out result.json
     python3 scripts/exl3_kslab_ab_bench.py --slab-mb 256 --shape 2560x248320x8
 """
@@ -23,6 +28,11 @@ from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
+from ab_dispatch_census import (
+    check_kslab_arm,
+    kslab_expected_dispatches,
+    make_dispatch_reader,
+)
 
 KNOB = "MLX_OMARCHY_EXL3_KSLAB_MB"
 SHAPES = (
@@ -42,9 +52,10 @@ def set_arm(value):
         os.environ[KNOB] = value
 
 
-def measure(shape, slab_mb, rounds, calls, rng):
+def measure(shape, slab_mb, rounds, calls, rng, dispatches):
     k_in, n_out, bits = (int(v) for v in shape.split("x"))
     words = k_in * n_out * bits // 16
+    expected = {"A": 1, "B": kslab_expected_dispatches(words * 2, k_in // 128, slab_mb)}
     trellis = mx.array(rng.integers(0, 1 << 16, words, dtype=np.uint16))
     suh = mx.array(rng.choice([-1.0, 1.0], k_in).astype(np.float16))
     svh = mx.array(rng.uniform(0.5, 1.5, n_out).astype(np.float16))
@@ -59,10 +70,14 @@ def measure(shape, slab_mb, rounds, calls, rng):
 
     arms = {"A": "0", "B": slab_mb}
     bits_seen = {}
+    per_call = {}
     for name, value in arms.items():
         set_arm(value)
         for _ in range(3):
-            y = run()
+            run()
+        before = dispatches()
+        y = run()
+        per_call[name] = check_kslab_arm(name, dispatches() - before, expected[name], shape)
         bits_seen[name] = np.asarray(y).view(np.uint32).copy()
     diffs = int(np.count_nonzero(bits_seen["A"] != bits_seen["B"]))
 
@@ -72,15 +87,20 @@ def measure(shape, slab_mb, rounds, calls, rng):
             set_arm(arms[name])
             run()  # the first call after a switch is not timed
             for _ in range(calls):
+                before = dispatches()
                 start = time.perf_counter()
                 run()
-                samples[name].append((time.perf_counter() - start) * 1e6)
+                elapsed = time.perf_counter() - start
+                check_kslab_arm(name, dispatches() - before, expected[name], shape)
+                samples[name].append(elapsed * 1e6)
     set_arm(None)
     median = {name: statistics.median(v) for name, v in samples.items()}
     row = {
         "shape": shape,
         "mib": round(mib, 1),
         "bit_diffs": diffs,
+        "single_dispatches": per_call["A"],
+        "slab_dispatches": per_call["B"],
         "single_us": round(median["A"], 1),
         "slab_us": round(median["B"], 1),
         "single_gb_s": round(words * 2 / median["A"] / 1e3, 1),
@@ -92,7 +112,7 @@ def measure(shape, slab_mb, rounds, calls, rng):
         f"{shape:>16} {row['mib']:7.1f} MiB  single {row['single_us']:8.1f} us"
         f" ({row['single_gb_s']:6.1f} GB/s)  slab {row['slab_us']:8.1f} us"
         f" ({row['slab_gb_s']:6.1f} GB/s)  {row['delta_pct']:+6.2f}%"
-        f"  bit diffs {diffs}",
+        f"  slabs {per_call['B']}  bit diffs {diffs}",
         flush=True,
     )
     return row
@@ -116,8 +136,9 @@ def main():
     print(f"device: {device.get('device_name', device)}  slab: {args.slab_mb}")
 
     rng = np.random.default_rng(332)
+    dispatches = make_dispatch_reader()
     rows = [
-        measure(shape, args.slab_mb, args.rounds, args.calls, rng)
+        measure(shape, args.slab_mb, args.rounds, args.calls, rng, dispatches)
         for shape in args.shape or SHAPES
     ]
     if args.out:

@@ -967,6 +967,12 @@ A Supported row must link every applicable record.
   SdpaVjpFix fd sweep reproduces the same element signature on
   llvmpipe at additional rep=1 shapes (e.g. 1x2x5x4, 2x5x7x8) - the
   defect is broader than the three documented shapes.
+- Sliding windows: `mx.fast.scaled_dot_product_attention(window_size=W)`
+  applies the window. Inference takes the composed graph whenever the window
+  hides a key. Training takes the fused VJP at rep=1, which walks the score
+  plane in tiles and skips the ones outside the window (upstream #5214).
+  Array masks, sinks, GQA, and a query longer than its keys train through the
+  composed graph. The forward still holds the whole score plane.
 - Fused SDPA VJP: serves rep=1 (H == Hk) on the float dtypes -
   dq/dk/dv finite-difference-proven on M2 G14X real hardware
   (b4152c19; the fd legs in omarchy_fast_ops_tests measure the fused

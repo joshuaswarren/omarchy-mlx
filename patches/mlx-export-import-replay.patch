@@ -1,10 +1,10 @@
 diff --git a/mlx/export.cpp b/mlx/export.cpp
-index b2f74ab..0c82571 100644
+index 6cd7cb0..7ff0d53 100644
 --- a/mlx/export.cpp
 +++ b/mlx/export.cpp
-@@ -7,6 +7,9 @@
- #include "mlx/ops.h"
+@@ -8,6 +8,9 @@
  #include "mlx/primitives.h"
+ #include "mlx/transforms.h"
  #include "mlx/transforms_impl.h"
 +#ifdef MLX_OMARCHY_BACKEND
 +#include "mlx/backend/omarchy/fused_chain.h"
@@ -12,7 +12,7 @@ index b2f74ab..0c82571 100644
  #include "mlx/utils.h"
  #include "mlx/version.h"
  
-@@ -1076,9 +1079,40 @@ std::vector<array> ImportedFunction::operator()(
+@@ -1077,9 +1080,40 @@ std::vector<array> ImportedFunction::operator()(
    for (auto& [_, v] : sorted_kwargs) {
      inputs.push_back(v);
    }

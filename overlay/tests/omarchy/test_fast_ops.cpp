@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -32,6 +33,7 @@
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/trace.h"
+#include "mlx/compile.h"
 #include "mlx/fast.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/ops.h"
@@ -5789,7 +5791,8 @@ TEST_CASE("rms_norm_sandwich is bit-exact against the composed norms") {
     eval(got);
     // One dispatch, and it is the fused kernel: a fallback would compare the
     // composed graph with itself.
-    if (h.flags().row_contiguous && residual.flags().row_contiguous) {
+    if (h.flags().row_contiguous && residual.flags().row_contiguous &&
+        post_w.flags().row_contiguous && pre_w.flags().row_contiguous) {
       CHECK_EQ(dispatches() - before, static_cast<uint64_t>(1));
     }
     CHECK_EQ(last_kernel(), fused_kernel);
@@ -5883,12 +5886,78 @@ TEST_CASE("rms_norm_sandwich is bit-exact against the composed norms") {
       1.0f,
       "transposed");
   check(
+      wide,
+      res,
+      slice(
+          bf16(size_t{2} * dims, Shape{2 * dims}, 71, 0.4f),
+          Shape{1},
+          Shape{2 * dims},
+          Shape{2},
+          stream),
+      slice(
+          bf16(size_t{3} * dims, Shape{3 * dims}, 73, 0.4f),
+          Shape{0},
+          Shape{3 * dims},
+          Shape{3},
+          stream),
+      1.0f,
+      "strided weights");
+  // One element per row: +inf, -inf, NaN, a value whose square overflows,
+  // and a row that stays finite.
+  std::vector<float> special(size_t{5} * dims, 0.75f);
+  const float inf = std::numeric_limits<float>::infinity();
+  special[255] = inf;
+  special[dims + 256] = -inf;
+  special[2 * dims + 1023] = std::numeric_limits<float>::quiet_NaN();
+  special[3 * dims + dims - 1] = 1e30f;
+  check(
+      astype(array(special.begin(), Shape{5, dims}, float32), bfloat16, stream),
+      slice(res, {0, 0}, {5, dims}, stream),
+      post_w,
+      pre_w,
+      1.0f,
+      "infinities and NaNs");
+  check(
       zeros({2, dims}, bfloat16, stream),
       zeros({2, dims}, bfloat16, stream),
       post_w,
       pre_w,
       1.0f,
       "zero");
+  // A shapeless trace replays the kernel with other rows and another width. It
+  // refuses inputs that no longer fit each other: the kernel would read past
+  // their ends. compile() returns the function as it is without this switch,
+  // so the traces are counted: one, and every later call is a replay.
+  int traces = 0;
+  REQUIRE(setenv("MLX_OMARCHY_ENABLE_COMPILE", "1", 1) == 0);
+  auto replay = compile(
+      [&](const std::vector<array>& in) {
+        ++traces;
+        return fast::rms_norm_sandwich(
+            in[0], in[1], in[2], post_eps, in[3], pre_eps, 1.0f, 1.0f, stream);
+      },
+      /*shapeless=*/true);
+  REQUIRE(unsetenv("MLX_OMARCHY_ENABLE_COMPILE") == 0);
+  for (auto [rows, width] : {std::pair{2, 1024}, {5, 1024}, {1, 2304}}) {
+    const size_t count = static_cast<size_t>(rows) * width;
+    std::vector<array> in{
+        bf16(count, Shape{rows, width}, 79, 2.0f),
+        bf16(count, Shape{rows, width}, 83, 2.0f),
+        bf16(width, Shape{width}, 89, 0.4f),
+        bf16(width, Shape{width}, 97, 0.7f)};
+    eval(in);
+    auto want = fast::rms_norm_sandwich(
+        in[0], in[1], in[2], post_eps, in[3], pre_eps, 1.0f, 1.0f, stream);
+    eval(want);
+    auto got = replay(in);
+    eval(got);
+    CHECK_EQ(last_kernel(), fused_kernel);
+    CHECK(bits(got[0]) == bits(want[0]));
+    CHECK(bits(got[1]) == bits(want[1]));
+    in[3] = bf16(256, Shape{256}, 97, 0.7f);
+    CHECK_THROWS_AS(replay(in), std::invalid_argument);
+  }
+  CHECK_EQ(traces, 1);
   REQUIRE(unsetenv("MLX_OMARCHY_SANDWICH_NORM") == 0);
   omarchy::env_note_eval();
 }

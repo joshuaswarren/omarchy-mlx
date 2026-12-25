@@ -112,5 +112,7 @@ and every generation of the three runs.
 ## Not measured
 
 An M1 Max with 24 cores takes the wide kernel up to 24 value heads and the burst
-above, by the same rule; only the 32-core part was timed. M1 (G13G) and M1 Pro
-keep the loop. Qwen3.8-27B (48 value heads) keeps the burst here.
+above, by the same rule; only the 32-core part was timed. On M1 (G13G) both
+kernels give identical bits and identical 9B tokens (`validation-m1.txt`), but
+there is no timing, so M1 keeps the loop. M1 Pro was not tested and keeps it
+too. Qwen3.8-27B (48 value heads) keeps the burst here.

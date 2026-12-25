@@ -6,6 +6,11 @@ the separate norms and the residual add. Arm B sets it to 1. Each timed graph
 chains several boundaries, each one feeding the next, as a decoder does.
 Rounds run A B B A. Both arms must return the same bits or the run fails.
 
+Every arm's compute dispatches are counted, before the bit comparison and in
+each timed block: one per boundary for the fused kernel, more for the separate
+ops. The run fails if an arm did not dispatch what it claims, so a fused arm
+that fell back cannot report a delta.
+
     python3 scripts/rms_norm_sandwich_ab_bench.py --out result.json
 """
 
@@ -20,6 +25,7 @@ from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
+from ab_dispatch_census import check_sandwich_arm, make_dispatch_reader
 
 KNOB = "MLX_OMARCHY_SANDWICH_NORM"
 
@@ -28,7 +34,9 @@ def set_arm(name):
     os.environ[KNOB] = "1" if name == "B" else "0"
 
 
-def measure(rows, dims, chain, rounds, calls, rng):
+def measure(rows, dims, chain, rounds, calls, rng, dispatches):
+    what = f"rows {rows} D {dims}"
+
     def bf16(shape, scale):
         return mx.array(rng.normal(0, scale, shape).astype(np.float32), mx.bfloat16)
 
@@ -46,10 +54,14 @@ def measure(rows, dims, chain, rounds, calls, rng):
         return x, y
 
     seen = {}
+    per_graph = {}
     for name in "AB":
         set_arm(name)
         run()  # the switch applies from the next graph on
-        seen[name] = [np.asarray(v.view(mx.uint16)).copy() for v in run()]
+        before = dispatches()
+        outputs = run()
+        per_graph[name] = check_sandwich_arm(name, dispatches() - before, chain, what)
+        seen[name] = [np.asarray(v.view(mx.uint16)).copy() for v in outputs]
     diffs = sum(int(np.count_nonzero(a != b)) for a, b in zip(seen["A"], seen["B"]))
 
     samples = {"A": [], "B": []}
@@ -58,9 +70,12 @@ def measure(rows, dims, chain, rounds, calls, rng):
             set_arm(name)
             run()
             for _ in range(calls):
+                before = dispatches()
                 start = time.perf_counter()
                 run()
-                samples[name].append((time.perf_counter() - start) * 1e6 / chain)
+                elapsed = time.perf_counter() - start
+                check_sandwich_arm(name, dispatches() - before, chain, what)
+                samples[name].append(elapsed * 1e6 / chain)
     set_arm("A")
     composed, fused = (statistics.median(samples[name]) for name in "AB")
     print(
@@ -72,6 +87,8 @@ def measure(rows, dims, chain, rounds, calls, rng):
         "rows": rows,
         "dims": dims,
         "bit_diffs": diffs,
+        "composed_dispatches": per_graph["A"],
+        "fused_dispatches": per_graph["B"],
         "composed_us": round(composed, 2),
         "fused_us": round(fused, 2),
         "delta_pct": round((fused / composed - 1) * 100, 2),
@@ -98,8 +115,9 @@ def main():
     print(f"device: {device.get('device_name', device)}  per-boundary medians")
 
     rng = np.random.default_rng(835)
+    dispatches = make_dispatch_reader()
     rows = [
-        measure(r, args.dims, args.chain, args.rounds, args.calls, rng)
+        measure(r, args.dims, args.chain, args.rounds, args.calls, rng, dispatches)
         for r in args.rows
     ]
     if args.out:
