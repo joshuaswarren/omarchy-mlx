@@ -76,6 +76,10 @@ CASE_TIMEOUT_S = 120.0  # per case when run has no budget
 # dense matmul never becomes a quantized kernel.
 MUST_FORBID = {"affine": "^Matmul", "dense": "^Qmm"}
 GAP_KINDS = ("dispatch", "numerics")
+NUMERICS_GAP_BOUND = re.compile(
+    r"^(?:[^\n]*/)?test_quant_dispatch_parity\.cpp:\d+:[ \t]+ERROR:[ \t]+"
+    r"CHECK\([ \t]*max_diff[ \t]*<=[ \t]*bound[ \t]*\) is NOT correct![ \t]*$", re.M,
+)
 # The enum declaration itself is not a use of a kernel.
 ENUM_FILE = "compute.h"
 
@@ -377,6 +381,24 @@ def judge(row, output, returncode, seen):
     return errors + dispatch_errors(row, seen)
 
 
+def is_recorded_bound_failure(output, returncode):
+    """The case ran to completion and the only failed assertion was the bf16 bound."""
+    if returncode != 1 or "Skipping:" in output:
+        return False
+    # Doctest counts cases excluded by -tc in its trailing "skipped" total.
+    cases = SUMMARY_RE.search(output)
+    if cases is None or cases.groups() != ("1", "0", "1"):
+        return False
+    assertions = ASSERT_RE.search(output)
+    if assertions is None:
+        return False
+    total, passed, failed = map(int, assertions.groups())
+    return (
+        failed == 1 and passed > 0 and total == passed + failed
+        and len(NUMERICS_GAP_BOUND.findall(output)) == 1
+    )
+
+
 def judge_gap(gap, row, output, returncode, seen):
     """Why a known-gap row's run is not exactly the recorded gap, or an empty list."""
     gid = gap["id"]
@@ -397,10 +419,9 @@ def judge_gap(gap, row, output, returncode, seen):
     else:
         if unrecorded:
             errors.append(changed)
-        bound_failed = "CHECK( max_diff <= bound ) is NOT correct" in output
         if passed_cleanly:
             errors.append("%s: the gap closed: the case passes; remove the known gap" % gid)
-        elif not bound_failed or returncode == 0:
+        elif not is_recorded_bound_failure(output, returncode):
             errors.append("%s: the gap changed: the case fails on something other than the "
                           "recorded numerics bound" % gid)
     return errors
