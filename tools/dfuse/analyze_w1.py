@@ -11,7 +11,7 @@ Outputs per stream:
   - the in-order single-token dispatch sequence (last steady token)
   - KV_DIRECT on/off dispatch delta at d64
 """
-import json, re, sys, glob, hashlib
+import json, math, re, sys, glob, hashlib
 from collections import Counter, defaultdict
 
 def kernel_names(compute_h):
@@ -45,9 +45,17 @@ def classes(events, per):
     order = []
     for r in tail:
         ns = (r.get("t1", 0) - r.get("t0", 0))
-        key = (r["p"], r["e"], r["gx"], r["gy"], r["gz"], len(r["b"]))
+        # a NaN t1 (json NaN literal) passes load() and silently poisons the
+        # class total, median list, and every downstream bar%/slope print;
+        # grid fields are int-typed in the runtime but a truncated/garbled
+        # line can carry any scalar — skip the record instead of KeyErroring
+        # on it after the header already claimed the stream.
+        if not (math.isfinite(ns) and ns >= 0):
+            continue
+        binds = r.get("b") or []
+        key = (r["p"], r["e"], r["gx"], r["gy"], r["gz"], len(binds))
         c = cls[key]
-        c[0] += 1; c[1] += ns / 1000.0; c[2].append(ns / 1000.0); c[3] += 1 if r["bar"] else 0
+        c[0] += 1; c[1] += ns / 1000.0; c[2].append(ns / 1000.0); c[3] += 1 if r.get("bar") else 0
         order.append(key)
     return cls, order
 
