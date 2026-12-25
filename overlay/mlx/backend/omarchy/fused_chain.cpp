@@ -933,6 +933,11 @@ void FusedChain::evaluate_tail(const Stream& stream) {
 
 namespace {
 
+// Release-at-fire test seam counter (issue #1385): the planref runtime
+// path increments it from the add-norm release sites, so it lives in
+// this translation-unit-local block alongside them.
+thread_local size_t test_release_count_ = 0;
+
 // fork: a sibling interior member that consumes no chain input (a second
 // branch head — e.g. the second sigmoid of mul(sigma(a), sigma(b))). It
 // joins the open chain without consuming the tail's register.
@@ -2570,7 +2575,6 @@ struct EagerFusionState {
 };
 
 thread_local EagerFusionState* eager_state = nullptr;
-thread_local size_t test_release_count_ = 0;
 thread_local std::vector<std::uintptr_t> test_skip_claims;
 thread_local double eager_dispatch_us = 0.0;
 thread_local size_t eager_dispatch_calls = 0;
