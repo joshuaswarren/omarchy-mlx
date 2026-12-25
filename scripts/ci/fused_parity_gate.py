@@ -34,14 +34,16 @@ section 8 has the rules.
                                naming a case that does not exist, a tolerance
                                without its reason and receipt, and a grown
                                unverified list.
-    run --negative-control    [GATE ...] flips one bit of the fused output
-                               after the kernel ran (overlay/tests/omarchy/
-                               parity_negative_control.h) in each bit-exact
-                               FP16 gate: an FP16 kernel, a bit-exact case
-                               and no declared tolerance. The case must fail
-                               at an assertion once its timeline shows the
-                               kernel dispatched. A pass, a skip, a crash or
-                               a timeout is not a catch.
+    run --negative-control    [GATE ...] flips the low mantissa bit of the
+                               fused output after the kernel ran
+                               (overlay/tests/omarchy/parity_negative_control.h)
+                               in each bit-exact FP16 gate: an FP16 kernel,
+                               a bit-exact case and no declared tolerance.
+                               That bit is a step below one bit of the FP16
+                               value. The case must fail at an assertion once
+                               its timeline shows the kernel dispatched. A
+                               pass, a skip, a crash or a timeout is not a
+                               catch.
 
 Usage:
   binaries  prints the test binaries the runner's gates execute, so a build
@@ -114,7 +116,7 @@ def gate_kernels(gate):
 
 
 def fp16_bit_parity_gates(table, runner):
-    """The gates a one-bit FP16 break must fail: an FP16 kernel (required, or admitted with its base tile), a
+    """The gates a planted FP16 break must fail: an FP16 kernel (required, or admitted with its base tile), a
     bit-exact differential case and no declared tolerance, among the cases this runner executes."""
     tolerances = table["tolerances"]
     return {gid: gate for gid, gate in runner_gates(table, runner).items()
@@ -339,7 +341,7 @@ def dispatch_errors(gid, gate, seen):
 
 
 def judge_break(gid, gate, output, returncode, seen):
-    """Why a deliberate one-bit FP16 break was NOT caught by `gid`, or an empty list. The break counts only
+    """Why a deliberate FP16 break was NOT caught by `gid`, or an empty list. The break counts only
     when the differential case rejected the corrupted output at an assertion: a pass, a skip, a crash, a
     timeout or a run without the kernel dispatch fails for another reason and proves nothing."""
     errors = []
@@ -348,13 +350,13 @@ def judge_break(gid, gate, output, returncode, seen):
     if "Skipping:" in output:
         errors.append("%s: the control run skipped on this device" % gid)
     if summary is None or summary.groups() != ("1", "0", "1"):
-        errors.append("%s: the one-bit break must fail the case, got %r" % (
+        errors.append("%s: the planted break must fail the case, got %r" % (
             gid, summary.group(0) if summary else "no doctest summary"))
     if asserts is None or int(asserts.group(1)) == 0 or int(asserts.group(3)) < 1:
-        errors.append("%s: the one-bit break must fail an assertion (%s)" % (
+        errors.append("%s: the planted break must fail an assertion (%s)" % (
             gid, asserts.group(0) if asserts else "none"))
     if returncode == 0:
-        errors.append("%s: the case passed with a one-bit FP16 difference (exit status 0)" % gid)
+        errors.append("%s: the case passed with a planted FP16 difference (exit status 0)" % gid)
     elif returncode < 0:
         errors.append("%s: the control run died with status %d, which is not a rejected parity break" % (
             gid, returncode))
@@ -479,7 +481,8 @@ def check_breaks(table, kernels, cases, root, *, verify_g14c=True):
 
 
 def run_breaks(table, kernels, build, budget, runner, targets):
-    """Run each target's case with one bit of the fused output flipped; `judge_break` must report nothing."""
+    """Run each target's case with the low mantissa bit of the fused output flipped; `judge_break` must report
+    nothing."""
     selected = [(gid, table["gates"][gid]) for gid in targets]
     lines, errors = provenance(build, [g["binary"] for _, g in selected])
     for line in lines:
@@ -494,7 +497,7 @@ def run_breaks(table, kernels, build, budget, runner, targets):
         t = time.monotonic()
         left = budget - (t - start) if budget else CASE_TIMEOUT_S
         if left <= 0:
-            errors.append("the %.0f s budget ran out before the one-bit break in %s and %d more cases" % (
+            errors.append("the %.0f s budget ran out before the planted break in %s and %d more cases" % (
                 budget, gid, len(selected) - n - 1))
             break
         output, rc, seen = run_case_and_read(binary, gate["case"], env, left, kernels)
@@ -506,7 +509,7 @@ def run_breaks(table, kernels, build, budget, runner, targets):
         else:
             caught += 1
         errors += missed
-    print("fused-parity: negative control caught %d of %d one-bit FP16 breaks" % (caught, len(selected)))
+    print("fused-parity: negative control caught %d of %d planted FP16 breaks" % (caught, len(selected)))
     return errors
 
 
@@ -521,7 +524,8 @@ def main(argv=None):
     r.add_argument("--budget", type=float, default=0.0, help="seconds; 0 means no limit")
     r.add_argument("--runner", choices=(LAVAPIPE_RUNNER, G14C_RUNNER), default=LAVAPIPE_RUNNER)
     r.add_argument("--negative-control", action="store_true",
-                   help="flip one bit of the fused output in each bit-exact FP16 gate and require the gate to fail")
+                   help="flip the low mantissa bit of the fused output in each bit-exact FP16 gate and require "
+                        "the gate to fail")
     r.add_argument("gates", nargs="*",
                    help="with --negative-control: the gates to break; default every bit-exact FP16 gate")
     b = sub.add_parser("binaries", help="print, space-separated, the test binaries the runner's gates execute")

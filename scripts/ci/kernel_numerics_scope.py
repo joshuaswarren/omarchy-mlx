@@ -7,11 +7,15 @@ job runs in seconds on every pull request and asks this script whether the
 change touches an input of those binaries, of the gate or of the job itself,
 so the build is skipped only when it provably cannot matter.
 
-The binaries are scripts/prepare-mlx.sh over the mlx.lock archive, patches/
-and overlay/ (the backend, the shaders, the differential cases and
-fused_parity.json). Nothing else on the list is an input to them: scripts/ci/
-and tests/ hold the gate and its tests, and the workflow is listed so an
-edit to this skip rule is itself exercised.
+The binaries are scripts/prepare-mlx.sh over the mlx.lock archive, patches/,
+overlay/ (the backend, the shaders, the differential cases and
+fused_parity.json) and the reviewed MSL bodies under
+tools/kernel_recheck/sources, which the script hashes into the tree. The
+skip rule is sound only while it knows every one of those inputs, so
+tests/test_kernel_numerics_scope.py reads prepare-mlx.sh and holds this list
+to each path the script uses. Nothing else on the list is an input to them:
+scripts/ci/ and tests/ hold the gate and its tests, and the workflow is
+listed so an edit to this skip rule is itself exercised.
 
 Usage:
   kernel_numerics_scope.py --head SHA [--base-ref REF] [--github-output FILE]
@@ -36,6 +40,7 @@ ROOT = Path(__file__).resolve().parents[2]
 KERNEL_INPUTS = (
     "overlay/",
     "patches/",
+    "tools/kernel_recheck/sources/",
     "mlx.lock",
     "scripts/prepare-mlx.sh",
     "scripts/ci/fused_parity_gate.py",
@@ -58,11 +63,17 @@ def changed_files(base, head, root=ROOT):
     return [line for line in diff.stdout.splitlines() if line]
 
 
+def is_kernel_input(path, item):
+    """A file input is that file alone. A directory input (trailing slash) is the directory and everything
+    below it, so a change to the directory itself counts too."""
+    if not item.endswith("/"):
+        return path == item
+    return path == item[:-1] or path.startswith(item)
+
+
 def kernel_inputs(paths):
-    """The changed paths that are, or are under, an input of the parity binaries, the gate or the job.
-    A directory input (trailing slash) covers everything below it; a file input is that file alone."""
-    return sorted(p for p in paths
-                  if any(p == i or (i.endswith("/") and p.startswith(i)) for i in KERNEL_INPUTS))
+    """The changed paths that are, or are under, an input of the parity binaries, the gate or the job."""
+    return sorted(p for p in paths if any(is_kernel_input(p, i) for i in KERNEL_INPUTS))
 
 
 def main(argv=None):

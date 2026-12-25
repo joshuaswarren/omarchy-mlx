@@ -14,13 +14,14 @@ name: Kernel numerics spec
 #                    scripts/ci/fused_parity_gate.py, and the gate rejects a
 #                    deliberately broken table.
 #   FP16 bit-parity  Builds the differential binaries, runs every lavapipe
-#                    gate, then flips one bit of the fused output in each
-#                    bit-exact FP16 gate and requires the gate to reject it.
-#                    It runs when the change touches a kernel input
-#                    (scripts/ci/kernel_numerics_scope.py) and is skipped
-#                    otherwise. A skipped job satisfies a required check,
-#                    and a change that touches no kernel input cannot move a
-#                    kernel's bits.
+#                    gate, then flips the low mantissa bit of the fused
+#                    output in each bit-exact FP16 gate and requires the
+#                    gate to reject it. It runs when the change touches a
+#                    kernel input (scripts/ci/kernel_numerics_scope.py; a
+#                    test holds that list to every path prepare-mlx.sh reads)
+#                    and is skipped otherwise. A skipped job satisfies a
+#                    required check, and a change that touches no kernel
+#                    input cannot move a kernel's bits.
 #
 # There is no `paths:` filter on purpose. A required status check from a
 # path-filtered workflow stays "Expected" on a pull request the filter
@@ -131,5 +132,5 @@ jobs:
         # nothing, and its timeline shows every kernel the gate credits it
         # with.
         run: python3 scripts/ci/fused_parity_gate.py run --build .work/build --budget 150
-      - name: Negative control (a one-bit FP16 break must fail every bit-exact FP16 gate)
+      - name: Negative control (a planted FP16 break must fail every bit-exact FP16 gate)
         run: python3 scripts/ci/fused_parity_gate.py run --build .work/build --budget 150 --negative-control

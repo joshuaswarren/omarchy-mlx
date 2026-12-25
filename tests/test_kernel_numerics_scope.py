@@ -1,6 +1,7 @@
 import contextlib
 import io
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -29,9 +30,23 @@ class KernelInputsTests(unittest.TestCase):
     def test_kernel_inputs_and_everything_under_them_count(self):
         changed = ["overlay/mlx/backend/omarchy/shaders/qmm.comp", "overlay/tests/omarchy/fused_parity.json",
                    "patches/mlx-build.patch", "mlx.lock", "scripts/prepare-mlx.sh", "overlay/benchmarks/x",
+                   "tools/kernel_recheck/sources/ssm_kernel.msl", "tools/kernel_recheck/sources",
                    "scripts/ci/fused_parity_gate.py", "tests/test_fused_parity_gate.py",
                    ".github/workflows/kernel-numerics.yml"]
         self.assertEqual(scope.kernel_inputs(changed), sorted(changed))
+
+    def test_every_path_prepare_mlx_sh_reads_is_a_kernel_input(self):
+        # The skip rule is sound only while it knows each input of the build. A change to a reviewed MSL
+        # body that the rule did not list skipped the parity job, counted as passed, and broke the build.
+        script = (ROOT / "scripts/prepare-mlx.sh").read_text()
+        used = set(re.findall(r"\$\{?ROOT\}?/([A-Za-z0-9_./-]+)", script))
+        written = {p for p in used if p == ".work" or p.startswith(".work/")}
+        self.assertEqual(written, {".work"}, written)  # the one place the script writes
+        read = used - written
+        self.assertIn("tools/kernel_recheck/sources", read)
+        self.assertIn("overlay/.", read)
+        self.assertEqual(scope.kernel_inputs(sorted(read)), sorted(read))
+        self.assertEqual(scope.kernel_inputs(["tools/kernel_recheck/README.md"]), [])
 
     def test_unrelated_paths_do_not_count(self):
         changed = ["README.md", "docs/parity-contract.md", "tools/bench_decode.py",

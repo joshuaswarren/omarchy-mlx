@@ -8,9 +8,10 @@
 // A gate that has never been broken is unverified. The control runs each
 // bit-exact FP16 differential case with MLX_OMARCHY_PARITY_NEGATIVE_CONTROL
 // set. The differential comparators call break_parity() on one side, so the
-// two values under comparison differ by exactly one bit, as they would if a
-// fused kernel's FP16 output missed its reference by that bit. The case must
-// then fail at an assertion.
+// two float32-widened values under comparison differ by the low mantissa
+// bit. That step is smaller than one bit of the FP16 value the kernel wrote,
+// so a comparator that rejects it rejects any one-bit FP16 miss. The case
+// must then fail at an assertion.
 //
 // Without the variable both functions are no-ops, so an honest case compares
 // what the kernels wrote.
