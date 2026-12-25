@@ -94,6 +94,26 @@ def counts(xml):
 
 def ane_result(rc, result, mac):
     summary = {'status': 'unavailable' if rc in (2, 127) else 'fail', 'exit': rc}
+    # The wheel's omarchy-ane-smoke is the kit-side wrapper: its `ane`
+    # answer is absent/match/mismatch/unavailable (tools/ane_smoke.py).
+    answer = result.get('ane')
+    if answer == 'absent':
+        summary.update(status='absent', reason=result.get('error'))
+        return summary
+    if answer == 'unavailable':
+        summary.update(status='unavailable', reason=result.get('error'))
+        return summary
+    if answer == 'mismatch':
+        summary.update(status='fail', reason=result.get('error'))
+        return summary
+    if answer == 'match':
+        calls = result.get('calls')
+        golden = result.get('golden_sha256')
+        if (result.get('errors') == 0 and calls == 20
+                and golden and result.get('sha256') == golden):
+            summary.update(status='pass', passed=20, failed=0,
+                           golden_sha256=golden)
+        return summary
     if rc == 0 and result.get('available') is True:
         if mac:
             summary.update(status='coreml_pass_placement_unverified', passed=20, failed=0)

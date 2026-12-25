@@ -66,6 +66,17 @@ class ReceiptTest(unittest.TestCase):
         self.assertEqual(ane_result(0, {'available': True, 'errors': 0, 'sha256': ['a'] * 20, 'golden_sha256': 'a'}, False)['status'], 'pass')
         self.assertEqual(ane_result(0, {'available': True}, True)['status'], 'coreml_pass_placement_unverified')
 
+    def test_ane_wrapper_answers_map_to_status(self):
+        # The wheel's omarchy-ane-smoke is the kit-side wrapper: its `ane`
+        # field is the answer, not a bare exit code.
+        self.assertEqual(ane_result(0, {'ane': 'absent'}, False)['status'], 'absent')
+        self.assertEqual(ane_result(1, {'ane': 'unavailable', 'error': 'x'}, False)['status'], 'unavailable')
+        self.assertEqual(ane_result(1, {'ane': 'mismatch', 'error': 'x'}, False)['status'], 'fail')
+        good = {'ane': 'match', 'errors': 0, 'calls': 20, 'sha256': 'a' * 64, 'golden_sha256': 'a' * 64}
+        self.assertEqual(ane_result(0, good, False)['status'], 'pass')
+        self.assertEqual(ane_result(0, dict(good, calls=19), False)['status'], 'fail')
+        self.assertEqual(ane_result(0, dict(good, sha256='b' * 64), False)['status'], 'fail')
+
     def test_decode_needs_full_run_and_finite_rates(self):
         r = dict(generated=64, prompt_tokens=12, decode_tps=12, prefill_tps=50,
                  prefill_s=0.24, ids_sha256_16='0123456789abcdef', device='Apple M1')

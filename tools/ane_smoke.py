@@ -100,9 +100,28 @@ def smoke_json(lines: list[str]) -> dict:
     return {"available": False, "reason": NO_JSON}
 
 
+def driver_path() -> str | None:
+    """The driver's `omarchy-ane-smoke` on PATH, else None.
+
+    The mlx-omarchy wheel ships this file as the `omarchy-ane-smoke`
+    console script, so the first PATH hit can be this script itself;
+    that candidate is skipped or the smoke would recursively run the
+    wrapper until the timeout.
+    """
+    own = Path(sys.argv[0]).resolve() if sys.argv and sys.argv[0] else None
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        candidate = Path(entry) / SMOKE
+        if not (candidate.is_file() and os.access(candidate, os.X_OK)):
+            continue
+        if own is not None and candidate.resolve() == own:
+            continue
+        return str(candidate)
+    return None
+
+
 def run_smoke(timeout: int, env: dict) -> dict:
     """One `omarchy-ane-smoke` call, parsed from its one JSON stdout line."""
-    cmd = [shutil.which(SMOKE) or SMOKE, "--timeout", str(timeout)]
+    cmd = [driver_path() or SMOKE, "--timeout", str(timeout)]
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -140,7 +159,7 @@ def check(node: str | None = None, smoke_runner=None, timeout: int = RUN_TIMEOUT
         )
         return answer
     if smoke_runner is None:
-        if shutil.which(SMOKE) is None:
+        if driver_path() is None:
             answer["error"] = f"{SMOKE} is missing. Reinstall omarchy-ane-dkms."
             return answer
         smoke_runner = run_smoke
@@ -182,7 +201,8 @@ def check(node: str | None = None, smoke_runner=None, timeout: int = RUN_TIMEOUT
     return answer
 
 
-def main(argv: list[str]) -> int:
+def main(argv: list[str] | None = None) -> int:
+    # console_scripts call main() with no arguments.
     parser = argparse.ArgumentParser(
         description=(__doc__ or "").splitlines()[0],
     )
@@ -200,7 +220,7 @@ def main(argv: list[str]) -> int:
         default=RUN_TIMEOUT_S,
         help=f"seconds for the driver's smoke (default {RUN_TIMEOUT_S})",
     )
-    args = parser.parse_args(argv[1:])
+    args = parser.parse_args(sys.argv[1:] if argv is None else argv[1:])
     answer = check(node=args.ane_node, timeout=args.timeout)
     json.dump(answer, sys.stdout)
     sys.stdout.write("\n")
