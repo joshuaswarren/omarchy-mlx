@@ -36,7 +36,7 @@ def tdt(monkeypatch):
     monkeypatch.delenv("MLX_OMARCHY_TDT_HOST", raising=False)
     monkeypatch.delenv("MLX_OMARCHY_TDT_CHAIN", raising=False)
     monkeypatch.syspath_prepend(str(TOOLS))
-    from coreml import parakeet_tdt
+    import coreml.parakeet_tdt as parakeet_tdt
 
     return parakeet_tdt
 
