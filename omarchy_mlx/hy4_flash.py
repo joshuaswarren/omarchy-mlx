@@ -77,7 +77,12 @@ def _float(d: Mapping[str, Any], key: str, default: float | None = None) -> floa
     v = d.get(key, default)
     if not isinstance(v, (int, float)) or isinstance(v, bool):
         raise ValueError(f"hy_v4_flash: {key} must be a number, got {v!r}")
-    return float(v)
+    try:
+        return float(v)
+    except OverflowError:
+        # a JSON whole number has no size limit: past the float range float()
+        # raises OverflowError, which is not this module's named refusal
+        raise ValueError(f"hy_v4_flash: {key} must be a number, got {v!r}") from None
 
 
 def _bool(d: Mapping[str, Any], key: str, default: bool | None = None) -> bool:

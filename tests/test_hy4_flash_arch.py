@@ -222,3 +222,22 @@ def test_weight_name_contract():
           len([n for n in dfly if n.startswith("model.dfly_layers.0.")]) == 15 and
           "model.dfly_layers.mtp_fusion.eh_proj.weight" in dfly and
           not any("hidden_correction" in n for n in dfly))  # release disables it
+
+
+def test_a_number_past_the_float_range_is_refused_by_name():
+    """A JSON whole number has no size limit: float() raised OverflowError out of
+    from_dict, which is not this module's named refusal, so a config.json with a
+    400-digit swiglu_limit ended in a traceback instead of naming the field."""
+    for key in ("swiglu_limit", "routed_scaling_factor"):
+        broken = json.loads(CONFIG.read_text())
+        broken["text_config"][key] = 10 ** 400
+        try:
+            hy4.Hy4FlashConfig.from_dict(broken)
+        except ValueError as e:
+            check(f"{key} past the float range is refused by name", key in str(e), str(e)[:80])
+        else:
+            raise AssertionError(f"{key} past the float range was accepted")
+    ok = json.loads(CONFIG.read_text())
+    ok["text_config"]["swiglu_limit"] = 7
+    cfg = hy4.Hy4FlashConfig.from_dict(ok)
+    check("an integer inside the float range still parses", cfg.text_config.swiglu_limit == 7.0)
