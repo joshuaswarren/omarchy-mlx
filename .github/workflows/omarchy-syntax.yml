@@ -26,6 +26,12 @@ name: Omarchy backend syntax gate
 # configure time picks the state, so the gate always validates the exact
 # state a build on that toolchain would compile; glslc-only coverage comes
 # from the jw16 gate builds.
+#
+# The gate job also runs the metal-xray spill/occupancy spec suite
+# (scripts/ci/spill_occupancy_gate.py): it regenerates the committed
+# Coreglass v1 bundle from the pinned shaderdb receipts with a pinned
+# coreglass commit, holds the regeneration to the committed bundle, and
+# fails the build on any ceiling violation.
 
 on:
   push:
@@ -45,6 +51,9 @@ on:
       - 'tests/test_parity_timeline_completeness.py'
       - 'scripts/ci/shaderstats.py'
       - 'tests/test_shaderstats_parity.py'
+      - 'scripts/ci/spill_occupancy_gate.py'
+      - 'tests/test_spill_occupancy_gate.py'
+      - 'receipts/2026-12-25-g14-spill-occupancy-ci/**'
       - 'scripts/check_compute_kernel_wiring.py'
       - 'tests/test_prefill_decode_kernel_*.py'
       - 'tests/test_sdpa_vjp_replay.py'
@@ -100,6 +109,31 @@ jobs:
         # The parser controls run offline; the anchors run the static
         # fused and quantization gates in subprocesses.
         run: python3 -m unittest discover -s tests -p test_shaderstats_parity.py -v
+      - name: Test the metal-xray spill/occupancy spec suite rules
+        # The suite's own controls, offline against synthetic bundles: a
+        # violating, truncated or foreign-schema bundle fails, a clean one
+        # passes, and the committed receipt bundle itself must always pass.
+        run: python3 -m unittest discover -s tests -p test_spill_occupancy_gate.py -v
+      - name: Run the spill/occupancy spec suite against a fresh Coreglass v1 bundle
+        # Regenerates receipts/2026-12-25-g14-spill-occupancy-ci/
+        # coreglass-v1-bundle.json from the pinned metal-xray/shaderdb
+        # receipt captures with a pinned coreglass (stdlib-only, no
+        # GPU needed: the captures are parsed offline). The regeneration
+        # must equal the committed bundle — a receipt edit or a coreglass
+        # bump cannot silently move a ceiling — and the suite then fails
+        # the build on any ceiling violation.
+        run: |
+          mkdir -p .work
+          python3 -m pip install --quiet --disable-pip-version-check \
+            "coreglass @ git+https://github.com/joshuaswarren/coreglass@f7cbf5931807ddc7be8e7136fb0fcaf3c4657b2b"
+          python3 -m coreglass xray \
+            receipts/2026-12-17-b60-prefill-xray/cs_shader_stats.txt \
+            receipts/2026-12-21-m1-gdn-scan/shaderdb.log \
+            --bundle .work/coreglass-v1.json > /dev/null
+          python3 scripts/ci/spill_occupancy_gate.py compare \
+            receipts/2026-12-25-g14-spill-occupancy-ci/coreglass-v1-bundle.json \
+            .work/coreglass-v1.json
+          python3 scripts/ci/spill_occupancy_gate.py check .work/coreglass-v1.json
       - name: Test the gdn-seq-pf tools against a fake mlx
         # The two MLX_OMARCHY_GDN_SEQ_PF scripts need a Metal build that
         # carries the flag. This runs them as subprocesses against a fake mlx
