@@ -343,6 +343,35 @@ class QueryCliTests(SnapshotTestCase):
         self.assertEqual(group["median"], 3.0)
         self.assertEqual(group["max"], 22.0)
 
+    def test_compare_skips_boolean_oversized_and_nonfinite_values(self):
+        # Community uploads are third-party. On main a bool counts as a
+        # measurement (float(True) -> 1.0 tflops), one huge JSON whole number
+        # kills the whole compare with a raw OverflowError, and a NaN poisons
+        # min/median/max by insertion order. None of them is a row.
+        poisoned = deep_m1_record()
+        poisoned["payload"]["benchmark"]["matmul"] = [
+            {"n": 512, "tflops": True},
+            {"n": 512, "median_ms": 10 ** 400},
+            {"n": 512, "min_ms": float("nan")},
+            {"n": 512, "max_ms": float("inf")},
+            {"n": 512, "tflops": float("nan")},
+            {"n": 512, "tflops": float("inf")},
+            {"n": 512, "tflops": 12.5},
+        ]
+        with open(self.snapshot / "latest.jsonl", "ab") as fh:
+            fh.write(json.dumps(poisoned).encode() + b"\n")
+        rc, out, err = self.run_cli("--source", "local",
+                                    "--snapshot", str(self.snapshot),
+                                    "--json", "compare", "--metric", "tflops",
+                                    "--size", "512")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("NaN", out)
+        group = next(g for g in json.loads(out)["groups"]
+                     if g["device"] == "Apple M1")
+        # exactly one row survived the gates: the 12.5 tflops measurement
+        self.assertEqual(group["count"], 2)  # the fixture's 89.4784 plus 12.5
+        self.assertEqual(group["max"], 89.4784)
+
     def test_compare_without_data(self):
         rc, out, _ = self.run_cli("--source", "local",
                                   "--snapshot", str(self.snapshot),
