@@ -91,11 +91,7 @@ STORAGE_WIDTH_FEATURES = {8: "storageBuffer8BitAccess", 16: "storageBuffer16BitA
 # contract still asks for the feature. This is a ratchet: it may only shrink.
 # When device.cpp enables one of these, delete its line. A new module must
 # not add to it.
-FEATURES_NOT_ENABLED = {
-    "storageBuffer8BitAccess": 6,
-    "variablePointers": 12,
-    "variablePointersStorageBuffer": 12,
-}
+FEATURES_NOT_ENABLED = {}
 
 DECORATION_SPEC_ID, DECORATION_ARRAY_STRIDE, DECORATION_NON_WRITABLE = 1, 6, 24
 DECORATION_BINDING, DECORATION_DESCRIPTOR_SET = 33, 34
@@ -485,6 +481,21 @@ class ShippedModules(unittest.TestCase):
         missing = features_not_enabled(modules, (BACKEND / "device.cpp").read_text())
         self.assertEqual({feature: len(bases) for feature, bases in missing.items()},
                          FEATURES_NOT_ENABLED, missing)
+
+    def test_validate_dispatch_maps_every_capability_the_modules_declare(self):
+        # The route-side half of the same contract (#2763): every capability a
+        # shipped record declares is either core (no device feature) or named in
+        # m2v_route.cpp's capability->feature map, so a module needing a feature
+        # the device lacks is refused instead of handed to the driver.
+        source = (BACKEND / "m2v_route.cpp").read_text()
+        mapped = set(re.findall(r'\{"(\w+)",\s*&M2vDeviceFeatures::', source))
+        declared = {capability
+                    for _, record, _ in self.shipped.values()
+                    for capability in record.get("capabilities", [])}
+        core = {capability for capability in declared
+                if capability == "Shader" or capability.startswith("GroupNonUniform")}
+        unmapped = declared - mapped - core
+        self.assertEqual(unmapped, set(), unmapped)
 
 
 class EachCheckFailsOnItsOwnDrift(unittest.TestCase):

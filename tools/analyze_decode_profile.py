@@ -91,12 +91,22 @@ names = kernel_names(a.compute_h)
 meta = None
 wins = []
 for line in open(a.windows):
-    r = json.loads(line)
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        r = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if not isinstance(r, dict):
+        continue
     if "prompt" in r:
         meta = r
-    else:
+    elif "t1" in r:
         wins.append(r)
 
+if meta is None or "start_monotonic" not in meta:
+    raise SystemExit(f"no meta record with start_monotonic in {a.windows}")
 start = meta["start_monotonic"]
 edges = [start] + [w["t1"] for w in wins]
 period_ns = 1.0
@@ -211,7 +221,7 @@ for sid, s in subs.items():
 
 steady = rows[4:] if len(rows) > 8 else rows[1:]
 sumr = lambda k: sum(r[k] for r in steady)
-med = lambda k: statistics.median([r[k] for r in steady])
+med = lambda k: statistics.median([r[k] for r in steady]) if steady else 0
 wall_ms = sumr("wall_ns") / 1e6
 gpu_ms = sumr("gpu_ns") / 1e6
 
