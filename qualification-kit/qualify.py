@@ -125,8 +125,7 @@ def ane_result(rc, result, mac):
                 and golden and result.get('sha256') == golden):
             summary.update(status='pass', passed=20, failed=0,
                            golden_sha256=golden)
-        return summary
-    if rc == 0 and result.get('available') is True:
+    elif rc == 0 and result.get('available') is True:
         if mac:
             summary.update(status='coreml_pass_placement_unverified', passed=20, failed=0)
         else:
