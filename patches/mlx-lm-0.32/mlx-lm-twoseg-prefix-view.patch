@@ -1,0 +1,11 @@
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -710,6 +710,8 @@
+     def keys_and_values(self):
+         if self.prefix_keys is not None:
+             tail = self.offset - self.prefix_offset
++            if tail == 0:
++                return self.prefix_keys[...], self.prefix_values[...]
+             return (
+                 mx.concatenate(
+                     [self.prefix_keys, self.keys[..., :tail, :]], axis=2
