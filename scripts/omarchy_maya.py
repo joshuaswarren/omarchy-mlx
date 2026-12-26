@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Generation options and indexed suffix proposals for the patched mlx-lm CLI."""
 
+from itertools import islice
 from pathlib import Path
 
 # Project Maya's NemoChonk policy. Use --quantized-kv-start on smaller devices.
@@ -15,10 +16,26 @@ class PromptCopy:
             raise ValueError('Expected 1 <= minimum <= maximum for prompt copy')
         self.minimum = minimum
         self.maximum = maximum
-        self.tokens = []
         self.ends = {}
-        for token in tokens:
-            self.append(token)
+        if minimum in (2, 3):
+            # The usual lookup and --prompt-copy widths. Zip the prompt
+            # columns once instead of slicing/tuple-copying each suffix and
+            # dispatching append() per prefilled token.
+            self.tokens = list(tokens)
+            columns = [islice(self.tokens, i, None) for i in range(minimum)]
+            # The final window has no committed continuation yet.
+            for end, key in zip(range(minimum, len(self.tokens)), zip(*columns)):
+                positions = self.ends.get(key)
+                if positions is None:
+                    self.ends[key] = [end]
+                else:
+                    if len(positions) == 4:
+                        positions.pop(0)
+                    positions.append(end)
+        else:
+            self.tokens = []
+            for token in tokens:
+                self.append(token)
 
     def append(self, token):
         # Only index a suffix once we know the token that followed it.
@@ -38,10 +55,15 @@ class PromptCopy:
         best, length = 0, 0
         for end in reversed(self.ends.get(tuple(tokens[-self.minimum:]), ())):
             n = self.minimum
-            while n < min(end, self.maximum) and tokens[end - n - 1] == tokens[-n - 1]:
+            limit = min(end, self.maximum)
+            while n < limit and tokens[end - n - 1] == tokens[-n - 1]:
                 n += 1
             if n > length:
                 best, length = end, n
+                # Positions run newest first. No older hit can beat this
+                # length, and a tie cannot replace the newer winner.
+                if length == self.maximum:
+                    break
         return tokens[best:best + count] if length else []
 
 

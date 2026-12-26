@@ -236,6 +236,34 @@ class DSparkShimTests(unittest.TestCase):
             self.assertEqual(served._served, peaked._served)
             self.assertEqual(list(served._pending), list(peaked._pending))
 
+    def test_direct_proposal_burst_refills_from_last_id_and_discards_stale_tail(self):
+        with tempfile.TemporaryDirectory() as td:
+            model, draft = self._model_with_draft(td)
+            model.model._mtp_capture.clear()
+            draft._served = [7]
+            draft._pending.extend([11, draft.args.vocab_size])
+            anchors = []
+
+            def refill(tokens):
+                anchors.append(int(tokens.reshape(-1)[-1]))
+                model.model._mtp_capture.clear()
+                draft._served.clear()
+                draft._pending.extend([19, 23, 29])
+
+            with patch.object(draft, "_sync", side_effect=refill):
+                self.assertEqual(draft.serve_token_ids(mx.array([7]), 0).tolist(), [])
+                self.assertEqual(draft.serve_token_ids(mx.array([7]), 4).tolist(), [11, 0, 19, 23])
+                self.assertEqual(anchors, [0])
+                self.assertEqual(draft._served, [19, 23])
+                self.assertEqual(list(draft._pending), [29])
+
+                # A new target capture invalidates the tail even when the
+                # anchor happens to match the previous continuation token.
+                model.model._mtp_capture.append(mx.zeros((1,)))
+                self.assertEqual(draft.serve_token_ids(mx.array([23]), 1).tolist(), [19])
+                self.assertEqual(anchors, [0, 23])
+                self.assertEqual(list(draft._pending), [23, 29])
+
     def test_serve_token_id_advances_like_call(self):
         """``serve_token_id`` (the prefill-side serve) runs the same queue
         bookkeeping as ``__call__`` for the same chunk sequence, without

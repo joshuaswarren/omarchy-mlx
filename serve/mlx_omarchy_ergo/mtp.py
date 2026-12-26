@@ -468,10 +468,19 @@ class ErgoMTPDraft(nn.Module):
         capped) draft vocab marks no 30.0 entry and argmaxes to 0, which
         ``_peaked_id`` reproduces."""
         ids = []
-        for _ in range(num_draft):
-            tok = self._serve(y)
+        while len(ids) < num_draft:
+            # Check for a new target capture or anchor once at block entry.
+            # If this call exhausts the block, the normal sync path needs
+            # the previous token to start the next one.
+            tok = self._serve(y if not ids else mx.array([ids[-1]], mx.uint32))
             ids.append(tok)
-            y = mx.array([tok], mx.uint32)
+            # The remaining proposals are already Python ids. There is no
+            # target forward within this burst, and its continuation token
+            # is exactly the id just recorded in _served.
+            for _ in range(min(len(self._pending), num_draft - len(ids))):
+                tok = self._peaked_id(self._pending.popleft())
+                self._served.append(tok)
+                ids.append(tok)
         return mx.array(ids, mx.uint32)
 
     def _sync(self, tokens):
