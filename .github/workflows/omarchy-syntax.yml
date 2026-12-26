@@ -290,7 +290,7 @@ jobs:
           [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
           export VK_DRIVER_FILES="${icds[0]}"
           ctest --test-dir .work/build -R '^omarchy_sdpa_causal_ragged_tests$' --no-tests=error --output-on-failure
-      - name: Run the SDPA backward tests (software Vulkan)
+      - name: Run SDPA backward and KDA decode tests (software Vulkan)
         # Sliding windows and the tiled backward against a double host
         # reference, the 0-ULP tile-skip parity, and the older finite
         # difference and causal cases of the same primitive.
@@ -302,6 +302,8 @@ jobs:
           export VK_DRIVER_FILES="${icds[0]}"
           .work/build/tests/omarchy/omarchy_sdpa_vjp_window_tests
           .work/build/tests/omarchy/omarchy_fast_ops_tests --test-case="*sdpa vjp*"
+          LING33_REQUIRE_GPU=1 .work/build/tests/omarchy/omarchy_fast_ops_tests \
+            --test-case="Ling KDA single-token*"
       - name: Run the sandwich RMSNorm route test (software Vulkan)
         # The FP16 bit-parity job (kernel-numerics.yml) runs the bit-exact
         # case. This one covers the switch, the row length, the dtype and
