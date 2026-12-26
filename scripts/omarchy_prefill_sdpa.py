@@ -26,6 +26,7 @@ it. Only ``chunked_attention`` needs mlx; the tile and cache helpers are
 pure Python so they stay testable without it.
 """
 
+import functools
 import json
 import os
 import time
@@ -75,6 +76,7 @@ def _bucket(n):
     return 256 if n <= 256 else 1 << (n - 1).bit_length()
 
 
+@functools.lru_cache(maxsize=1)
 def _device_label():
     try:
         info = _require_mlx().device_info()
@@ -87,11 +89,30 @@ def _cache_file():
     return Path(os.environ.get("MLX_OMARCHY_PREFILL_TILE_CACHE", str(CACHE_PATH)))
 
 
+# resolve_tiles runs once per chunked attention call (every layer of every
+# prefill step), so the tile cache is read once per (path, mtime, size)
+# change instead of once per call. record_tile rewrites the file, which
+# bumps the stamp and makes the next read fresh.
+_TILE_CACHE_MEMO = {}
+
+
 def load_tile_cache():
+    path = _cache_file()
     try:
-        return json.loads(_cache_file().read_text())
-    except Exception:
+        stat = path.stat()
+    except (OSError, ValueError):
+        _TILE_CACHE_MEMO.pop(path, None)
         return {}
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    hit = _TILE_CACHE_MEMO.get(path)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    try:
+        data = json.loads(path.read_text())
+    except Exception:
+        data = {}
+    _TILE_CACHE_MEMO[path] = (stamp, data)
+    return data
 
 
 def record_tile(key, q_tile, kv_tile, ms):

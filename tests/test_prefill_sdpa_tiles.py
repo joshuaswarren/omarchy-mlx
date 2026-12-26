@@ -74,6 +74,27 @@ class TileHelpersTests(_EnvPatch):
         os.environ.pop("X_T")
         self.assertIsNone(ops._env_int("X_T"))
 
+    def test_load_tile_cache_memo_follows_rewrite(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "tiles.json"
+            os.environ["MLX_OMARCHY_PREFILL_TILE_CACHE"] = str(path)
+            # Missing file resolves to {} on every call.
+            self.assertEqual(ops.load_tile_cache(), {})
+            self.assertEqual(ops.load_tile_cache(), {})
+            path.write_text(json.dumps({"k1": {"best": [1, 2]}}))
+            self.assertEqual(ops.load_tile_cache()["k1"]["best"], [1, 2])
+            # A rewrite bumps (mtime, size) and the next read is fresh.
+            path.write_text(json.dumps({"k2": {"best": [333, 444]}}))
+            got = ops.load_tile_cache()
+            self.assertNotIn("k1", got)
+            self.assertEqual(got["k2"]["best"], [333, 444])
+            # Unparsable content still resolves to {}.
+            path.write_text("{not json")
+            self.assertEqual(ops.load_tile_cache(), {})
+            path.unlink()
+            self.assertEqual(ops.load_tile_cache(), {})
+
     def test_heuristic_tiles_bounded_and_capped(self):
         q_tile, kv_tile = ops.heuristic_tiles(1, 16, 8192, 8192)
         self.assertLessEqual(
