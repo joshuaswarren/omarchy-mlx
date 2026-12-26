@@ -1,9 +1,9 @@
 diff --git a/mlx_lm/models/inkling2/dflash2.py b/mlx_lm/models/inkling2/dflash2.py
 new file mode 100644
-index 0000000..1111111 100644
+index 0000000..d2c95c5 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1323 @@
+@@ -0,0 +1,1382 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
@@ -43,6 +43,7 @@ index 0000000..1111111 100644
 +from __future__ import annotations
 +
 +from collections import deque
++from functools import lru_cache
 +import importlib
 +import json
 +import os
@@ -71,45 +72,16 @@ index 0000000..1111111 100644
 +
 +
 +_CONV_KERNEL = None
-+_TOP16_KERNEL = None
 +_SELECT_GREEDY_KERNEL = None
 +
 +
-+def _get_kernels():
-+    global _CONV_KERNEL, _TOP16_KERNEL, _SELECT_GREEDY_KERNEL
-+    if _CONV_KERNEL is not None:
-+        return _CONV_KERNEL, _TOP16_KERNEL, _SELECT_GREEDY_KERNEL
-+
-+    _CONV_KERNEL = mx.fast.metal_kernel(
-+        name="omarchy_dflash2_conv",
-+        input_names=["x", "dyn", "base"],
-+        output_names=["out"],
-+        source="""
-+            uint e = thread_position_in_grid.x;
-+            uint c = e % H;
-+            uint t = (e / H) % L;
-+            uint bl = e / H;
-+            uint g = c / GS;
-+            T acc = T(0);
-+            for (int o = 0; o < KS; ++o) {
-+                T xv = int(t) >= o ? x[e - uint(o) * H] : T(0);
-+                T k = static_cast<T>(
-+                    float(base[(SET * KS + o) * H + c]) +
-+                    float(dyn[((bl * 2 + SET) * KS + o) * G + g]));
-+                T prod = static_cast<T>(float(k) * float(xv));
-+                acc = static_cast<T>(float(acc) + float(prod));
-+            }
-+            out[e] = acc;
-+        """,
-+    )
-+
-+    # Single-pass 256-thread workgroup top-16 extraction per row (zero
-+    # simd_broadcast so it translates cleanly on Vulkan subgroup-32 devices).
-+    _TOP16_KERNEL = mx.fast.metal_kernel(
-+        name="omarchy_dflash2_top16",
-+        input_names=["logits"],
-+        output_names=["ids", "vals"],
-+        source="""
++@lru_cache(maxsize=2)
++def _get_top16_kernel(hierarchical: bool):
++    # Both kernels keep the same four entries per lane. A workgroup cannot
++    # consume more than 16 entries from any one SIMD group, so pre-merging
++    # each group's first 16 entries is sufficient. Exhausted queues only
++    # produce the same (-1e30, token 0) padding as the legacy selector.
++    scan = """
 +            uint row = threadgroup_position_in_grid.x;
 +            uint tid = thread_index_in_threadgroup;
 +            uint lane = thread_index_in_simdgroup;
@@ -134,6 +106,51 @@ index 0000000..1111111 100644
 +                    }
 +                }
 +            }
++        """
++    if hierarchical:
++        merge = """
++            // Rank-major scratch: the merge reads one lane per subgroup,
++            // with distinct word offsets modulo 8 even as heads diverge.
++            threadgroup float s_v[8 * 16];
++            threadgroup int s_i[8 * 16];
++            // Only this SIMD group needs each result until its list is ready.
++            for (uint k = 0; k < 16u; ++k) {
++                float best = simd_max(v0);
++                uint pick = (v0 == best) ? lane : 32u;
++                uint wlane = simd_min(pick);
++                if (lane == wlane) {
++                    s_v[k * 8u + sg] = best;
++                    s_i[k * 8u + sg] = i0;
++                    v0 = v1; i0 = i1;
++                    v1 = v2; i1 = i2;
++                    v2 = v3; i2 = i3;
++                    v3 = -1e30f; i3 = 0;
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (sg == 0u) {
++                uint head = 0u;
++                for (uint k = 0; k < 16u; ++k) {
++                    float score = -2e30f; // below any entry, including empty slots
++                    if (lane < 8u) {
++                        score = s_v[head * 8u + lane];
++                    }
++                    float best = simd_max(score);
++                    uint pick = (score == best) ? lane : 32u;
++                    uint winner = simd_min(pick);
++                    if (lane == winner) {
++                        ids[row * 16u + k] = s_i[head * 8u + lane];
++                        // Store the winning list's bits, not the reduction's
++                        // bits: the legacy strict > merge keeps ties (including
++                        // mixed signed zeros) from the lowest subgroup.
++                        vals[row * 16u + k] = score;
++                        ++head;
++                    }
++                }
++            }
++        """
++    else:
++        merge = """
 +            threadgroup float s_v[8];
 +            threadgroup int s_i[8];
 +            threadgroup int win_tid;
@@ -164,6 +181,52 @@ index 0000000..1111111 100644
 +                    v3 = -1e30f; i3 = 0;
 +                }
 +            }
++        """
++    return mx.fast.metal_kernel(
++        name="omarchy_dflash2_top16_hierarchical" if hierarchical else "omarchy_dflash2_top16",
++        input_names=["logits"],
++        output_names=["ids", "vals"],
++        source=scan + merge,
++    )
++
++
++def _top16_candidates(logits: mx.array, *, hierarchical: bool):
++    positions, vocab = logits.shape
++    return _get_top16_kernel(hierarchical)(
++        inputs=[logits],
++        template=[("T", logits.dtype), ("V", vocab)],
++        grid=(positions * 256, 1, 1),
++        threadgroup=(256, 1, 1),
++        output_shapes=[(positions, 16), (positions, 16)],
++        output_dtypes=[mx.int32, mx.float32],
++    )
++
++
++def _get_kernels():
++    global _CONV_KERNEL, _SELECT_GREEDY_KERNEL
++    if _CONV_KERNEL is not None:
++        return _CONV_KERNEL, _SELECT_GREEDY_KERNEL
++
++    _CONV_KERNEL = mx.fast.metal_kernel(
++        name="omarchy_dflash2_conv",
++        input_names=["x", "dyn", "base"],
++        output_names=["out"],
++        source="""
++            uint e = thread_position_in_grid.x;
++            uint c = e % H;
++            uint t = (e / H) % L;
++            uint bl = e / H;
++            uint g = c / GS;
++            T acc = T(0);
++            for (int o = 0; o < KS; ++o) {
++                T xv = int(t) >= o ? x[e - uint(o) * H] : T(0);
++                T k = static_cast<T>(
++                    float(base[(SET * KS + o) * H + c]) +
++                    float(dyn[((bl * 2 + SET) * KS + o) * G + g]));
++                T prod = static_cast<T>(float(k) * float(xv));
++                acc = static_cast<T>(float(acc) + float(prod));
++            }
++            out[e] = acc;
 +        """,
 +    )
 +
@@ -212,7 +275,7 @@ index 0000000..1111111 100644
 +        """,
 +    )
 +
-+    return _CONV_KERNEL, _TOP16_KERNEL, _SELECT_GREEDY_KERNEL
++    return _CONV_KERNEL, _SELECT_GREEDY_KERNEL
 +
 +
 +def _gpt2_byte_decoder() -> dict[str, int]:
@@ -347,7 +410,7 @@ index 0000000..1111111 100644
 +    def _apply_set(self, x: mx.array, dyn: mx.array, set_idx: int) -> mx.array:
 +        B, L, H = x.shape
 +        if _kernels_enabled():
-+            conv_k, _, _ = _get_kernels()
++            conv_k, _ = _get_kernels()
 +            return conv_k(
 +                inputs=[x, dyn, self.base_kernel],
 +                template=[
@@ -584,14 +647,10 @@ index 0000000..1111111 100644
 +        P = int(logits.shape[1])
 +        V = int(logits.shape[2])
 +        if _kernels_enabled() and V >= 16 and self.top_k == 16 and self.rank % 32 == 0:
-+            _, top16_k, sel_k = _get_kernels()
-+            cands, unary = top16_k(
-+                inputs=[logits[0]],
-+                template=[("T", logits.dtype), ("V", V)],
-+                grid=(P * 256, 1, 1),
-+                threadgroup=(256, 1, 1),
-+                output_shapes=[(P, 16), (P, 16)],
-+                output_dtypes=[mx.int32, mx.float32],
++            _, sel_k = _get_kernels()
++            cands, unary = _top16_candidates(
++                logits[0],
++                hierarchical=os.environ.get("MLX_OMARCHY_DFLASH2_HIERARCHICAL_TOP16") == "1",
 +            )
 +            if id_map is not None:
 +                cands = id_map[cands]
