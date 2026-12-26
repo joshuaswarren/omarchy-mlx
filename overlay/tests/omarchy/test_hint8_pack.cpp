@@ -13,8 +13,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest/doctest.h"
 
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -200,6 +202,148 @@ TEST_CASE("hint8 pack: D8 Inkling-2-Mini hidden-2304 parity and 1152-col contrac
   CHECK_THROWS_AS(mlx::core::omarchy::pack_hint8_pc(src.data(), 1, 0, kSeed,
                                                     sink_i8, sink_scales),
                   std::runtime_error);
+}
+
+TEST_CASE("hint8 pack: fwht256 radix-16 and rotate_hint8_block_forward are 0-ULP bit-exact") {
+  auto ref_fwht256 = [](std::vector<float> &buf) {
+    for (uint32_t half = 1; half < 256; half <<= 1) {
+      for (uint32_t base = 0; base < 256; base += half << 1) {
+        for (uint32_t j = 0; j < half; ++j) {
+          float a = buf[base + j], b = buf[base + j + half];
+          buf[base + j] = a + b;
+          buf[base + j + half] = a - b;
+        }
+      }
+    }
+    for (uint32_t i = 0; i < 256; ++i) buf[i] *= 0.0625f;
+  };
+
+  uint32_t state = 0x9e3779b9u;
+  auto next_f = [&state]() {
+    state = state * 1664525u + 1013904223u;
+    return static_cast<float>(static_cast<int32_t>(state >> 8)) / 8388608.0f;
+  };
+
+  for (int trial = 0; trial < 8; ++trial) {
+    std::vector<float> ref(256);
+    for (float &v : ref) v = next_f();
+    std::vector<float> got = ref;
+    ref_fwht256(ref);
+    mlx::core::omarchy::fwht256_in_place(got.data());
+    for (size_t i = 0; i < 256; ++i) {
+      CHECK(f32_bits(got[i]) == f32_bits(ref[i]));
+    }
+  }
+
+  // rotate_hint8_block_forward out-of-place (non-zero col_base) and in-place (src == dst).
+  std::vector<float> src(512);
+  for (float &v : src) v = next_f();
+  for (uint32_t col_base : {0u, 256u}) {
+    std::vector<float> ref(256);
+    for (uint32_t c = 0; c < 256; ++c) {
+      ref[c] = src[col_base + c] * mlx::core::omarchy::hint8_hadamard_sign(col_base + c, kSeed);
+    }
+    ref_fwht256(ref);
+    std::vector<float> got(256);
+    mlx::core::omarchy::rotate_hint8_block_forward(src.data(), got.data(), col_base, kSeed);
+    for (size_t i = 0; i < 256; ++i) {
+      CHECK(f32_bits(got[i]) == f32_bits(ref[i]));
+    }
+  }
+  std::vector<float> inplace(src.begin(), src.begin() + 256);
+  std::vector<float> outofplace(256);
+  mlx::core::omarchy::rotate_hint8_block_forward(src.data(), outofplace.data(), 0u, kSeed);
+  mlx::core::omarchy::rotate_hint8_block_forward(inplace.data(), inplace.data(), 0u, kSeed);
+  for (size_t i = 0; i < 256; ++i) {
+    CHECK(f32_bits(inplace[i]) == f32_bits(outofplace[i]));
+  }
+}
+
+TEST_CASE("hint8 pack: RNE rounding-mode independence and adversarial NaN/Inf/zero rows") {
+  auto ref_rne = [](float x) -> int8_t {
+    if (!std::isfinite(x)) return 0;
+    float clamped = x > 127.0f ? 127.0f : (x < -127.0f ? -127.0f : x);
+    float floor_v = std::floor(clamped);
+    float frac = clamped - floor_v;
+    float v;
+    if (frac > 0.5f) v = floor_v + 1.0f;
+    else if (frac < 0.5f) v = floor_v;
+    else {
+      int32_t fi = static_cast<int32_t>(floor_v);
+      v = (std::abs(fi) & 1) ? floor_v + 1.0f : floor_v;
+    }
+    v = v > 127.0f ? 127.0f : (v < -127.0f ? -127.0f : v);
+    return static_cast<int8_t>(v);
+  };
+
+  std::vector<float> edge_vals = {
+      0.0f, -0.0f, std::numeric_limits<float>::denorm_min(),
+      -std::numeric_limits<float>::denorm_min(),
+      std::nextafter(0.5f, 0.0f), 0.5f, std::nextafter(0.5f, 1.0f),
+      std::nextafter(-0.5f, 0.0f), -0.5f, std::nextafter(-0.5f, -1.0f),
+      1.5f, -1.5f, 2.5f, -2.5f, 126.5f, -126.5f, 127.0f, -127.0f,
+      127.5f, -127.5f, 128.0f, -128.0f, 1e20f, -1e20f,
+      std::numeric_limits<float>::infinity(),
+      -std::numeric_limits<float>::infinity(),
+      std::numeric_limits<float>::quiet_NaN(),
+  };
+  for (int i = -127; i <= 126; ++i) {
+    edge_vals.push_back(static_cast<float>(i) + 0.5f);
+  }
+
+  const int saved_round = std::fegetround();
+  std::fesetround(FE_TONEAREST);
+  std::vector<int8_t> expected_rne;
+  expected_rne.reserve(edge_vals.size());
+  for (float x : edge_vals) expected_rne.push_back(ref_rne(x));
+
+  for (int mode : {FE_TONEAREST, FE_DOWNWARD, FE_UPWARD, FE_TOWARDZERO}) {
+    std::fesetround(mode);
+    for (size_t i = 0; i < edge_vals.size(); ++i) {
+      CHECK(mlx::core::omarchy::round_to_nearest_even_i8(edge_vals[i]) == expected_rne[i]);
+    }
+  }
+  std::fesetround(saved_round);
+
+  // Adversarial rows in pack_hint8_pc: +0, -0, sub-floor, +Inf, -Inf, mixed NaN, all NaN, overflow.
+  constexpr uint32_t kAdvRows = 8u;
+  constexpr uint32_t kAdvCols = 512u;
+  std::vector<float> adv(kAdvRows * kAdvCols, 0.0f);
+  std::fill(adv.begin() + 1 * kAdvCols, adv.begin() + 2 * kAdvCols, -0.0f);
+  std::fill(adv.begin() + 2 * kAdvCols, adv.begin() + 3 * kAdvCols, 1e-30f);
+  adv[3 * kAdvCols + 7] = std::numeric_limits<float>::infinity();
+  adv[4 * kAdvCols + 300] = -std::numeric_limits<float>::infinity();
+  // Row 5: qNaN in block 0, finite values in block 1 -> block 1 defines scale, block 0 quantizes to 0.
+  adv[5 * kAdvCols + 3] = std::numeric_limits<float>::quiet_NaN();
+  for (uint32_t c = 256; c < kAdvCols; ++c) {
+    adv[5 * kAdvCols + c] = static_cast<float>(static_cast<int32_t>(c) - 384) * 0.01f;
+  }
+  std::fill(adv.begin() + 6 * kAdvCols, adv.begin() + 7 * kAdvCols,
+            std::numeric_limits<float>::quiet_NaN());
+  std::fill(adv.begin() + 7 * kAdvCols, adv.begin() + 8 * kAdvCols, 1e38f);
+
+  std::vector<int8_t> got_i8;
+  std::vector<float> got_scales;
+  mlx::core::omarchy::pack_hint8_pc(adv.data(), kAdvRows, kAdvCols, kSeed, got_i8, got_scales);
+
+  // Rows 0, 1, 3, 4, 6, 7 must produce scale 0 and all-zero i8 output.
+  for (uint32_t r : {0u, 1u, 3u, 4u, 6u, 7u}) {
+    CHECK(f32_bits(got_scales[r]) == 0u);
+    for (uint32_t c = 0; c < kAdvCols; ++c) {
+      CHECK(got_i8[r * kAdvCols + c] == 0);
+    }
+  }
+  // Row 2 (sub-floor): finite tiny scale > 0, all-zero i8 output.
+  CHECK(got_scales[2] > 0.0f);
+  CHECK(std::isfinite(got_scales[2]));
+  for (uint32_t c = 0; c < kAdvCols; ++c) CHECK(got_i8[2 * kAdvCols + c] == 0);
+  // Row 5 (mixed NaN in block 0, finite in block 1): finite scale from block 1, block 0 all zero, block 1 non-zero.
+  CHECK(got_scales[5] > 0.0f);
+  CHECK(std::isfinite(got_scales[5]));
+  for (uint32_t c = 0; c < 256; ++c) CHECK(got_i8[5 * kAdvCols + c] == 0);
+  bool any_nonzero = false;
+  for (uint32_t c = 256; c < kAdvCols; ++c) any_nonzero |= (got_i8[5 * kAdvCols + c] != 0);
+  CHECK(any_nonzero);
 }
 
 } // namespace
