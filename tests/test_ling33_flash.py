@@ -80,7 +80,7 @@ def test_hybrid_model_full_chunked_and_decode_logits():
     model = Model(tiny_args())
     tokens = mx.array([[3, 8, 12, 16, 3, 11, 16, 2, 8]], dtype=mx.int32)
     cache = model.make_cache()
-    assert [type(c) for c in cache] == [ArraysCache, KVCache, ArraysCache]
+    assert [type(c.inner) for c in cache] == [ArraysCache, KVCache, ArraysCache]
     assert [layer.is_linear for layer in model.layers] == [True, False, True]
     ref = model(tokens)
     chunks = [model(tokens[:, 0:3], cache=cache), model(tokens[:, 3:7], cache=cache)]
@@ -93,6 +93,18 @@ def test_hybrid_model_full_chunked_and_decode_logits():
     assert cache[0][3].shape == (1, 2, 4, 4)
     np.testing.assert_allclose(np.asarray(got), np.asarray(ref), atol=3e-4, rtol=3e-4)
 
+
+def test_make_cache_hides_merge_so_server_stays_unbatched():
+    """mlx_lm.server batch-wraps every request when all prompt caches expose
+    merge; the wrappers hide it and delegate everything else."""
+    model = Model(tiny_args())
+    cache = model.make_cache()
+    assert not all(hasattr(c, "merge") for c in cache)
+    assert [type(c.inner) for c in cache] == [ArraysCache, KVCache, ArraysCache]
+    assert cache[1].offset == 0
+    state = mx.zeros((1, 2, 4, 4))
+    cache[0][0] = state
+    assert cache[0][0] is state
 
 def test_sanitize_text_fp8_expert_banks_and_convolution_layout():
     model = Model(tiny_args())
