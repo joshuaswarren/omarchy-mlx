@@ -702,6 +702,10 @@ class InclusiveExpertCache:
         self._freq: dict[int, dict[int, int]] = {}
         self._recency_seq = 0
         self._recency: dict[tuple[int, int], int] = {}
+        # Per-tier layer -> ((freq, recency) score, anchor key) maps, kept live on
+        # every membership/score change so eviction never rescans the tables.
+        self._host_anchors: dict[int, tuple[tuple[int, int], tuple[int, int]]] = {}
+        self._gpu_anchors: dict[int, tuple[tuple[int, int], tuple[int, int]]] = {}
         self.stats = CacheStats()
 
     def close(self) -> None:
@@ -716,6 +720,58 @@ class InclusiveExpertCache:
         layer_freq[expert] = layer_freq.get(expert, 0) + 1
         self._recency_seq += 1
         self._recency[key] = self._recency_seq
+        self._note_anchor_locked(self._host_anchors, self._host, key)
+        self._note_anchor_locked(self._gpu_anchors, self._gpu, key)
+
+    def _anchor_score_locked(self, key: tuple[int, int]) -> tuple[int, int]:
+        return (
+            self._freq.get(key[0], {}).get(key[1], 0),
+            self._recency.get(key, 0),
+        )
+
+    def _note_anchor_locked(
+        self,
+        anchors: dict[int, tuple[tuple[int, int], tuple[int, int]]],
+        table: OrderedDict[tuple[int, int], Any],
+        key: tuple[int, int],
+    ) -> None:
+        """Update anchors[layer] for a membership/score change on key. Scores only
+        grow (freq and recency are monotonic), so the incumbent loses only to a
+        strictly better score. A layer with no recorded access has no anchor —
+        matching the rescan this replaces."""
+        if (
+            self.anchor_per_layer <= 0
+            or key not in table
+            or not self._freq.get(key[0])
+        ):
+            return
+        score = self._anchor_score_locked(key)
+        incumbent = anchors.get(key[0])
+        if incumbent is None or score > incumbent[0]:
+            anchors[key[0]] = (score, key)
+
+    def _drop_anchor_locked(
+        self,
+        anchors: dict[int, tuple[tuple[int, int], tuple[int, int]]],
+        table: OrderedDict[tuple[int, int], Any],
+        key: tuple[int, int],
+    ) -> None:
+        """Repair anchors[layer] after key left table — only reached when the
+        evicted key was itself the anchor, which the LRU victim scan never picks."""
+        incumbent = anchors.get(key[0])
+        if incumbent is None or incumbent[1] != key:
+            return
+        best = None
+        for cand in table:
+            if cand[0] != key[0]:
+                continue
+            score = self._anchor_score_locked(cand)
+            if best is None or score > best[0]:
+                best = (score, cand)
+        if best is None:
+            del anchors[key[0]]
+        else:
+            anchors[key[0]] = best
 
     def layer_anchor(self, layer: int, tier: str = "gpu") -> tuple[int, int] | None:
         """Return the current protected anchor key for `layer` in the chosen tier, if any."""
@@ -723,6 +779,12 @@ class InclusiveExpertCache:
             return self._layer_anchor_locked(layer, self._gpu if tier == "gpu" else self._host)
 
     def _layer_anchor_locked(self, layer: int, table: OrderedDict[tuple[int, int], Any]) -> tuple[int, int] | None:
+        anchors = self._gpu_anchors if table is self._gpu else self._host_anchors
+        incumbent = anchors.get(layer)
+        return incumbent[1] if incumbent is not None else None
+
+    def _scan_layer_anchor_locked(self, layer: int, table: OrderedDict[tuple[int, int], Any]) -> tuple[int, int] | None:
+        """Reference per-eviction rescan, kept as the assert_invariants oracle."""
         if self.anchor_per_layer <= 0:
             return None
         layer_freq = self._freq.get(layer)
@@ -740,15 +802,8 @@ class InclusiveExpertCache:
         return best_key
 
     def _protected_anchors_locked(self, table: OrderedDict[tuple[int, int], Any]) -> set[tuple[int, int]]:
-        if self.anchor_per_layer <= 0:
-            return set()
-        layers = {k[0] for k in table}
-        anchors: set[tuple[int, int]] = set()
-        for layer in layers:
-            a = self._layer_anchor_locked(layer, table)
-            if a is not None:
-                anchors.add(a)
-        return anchors
+        anchors = self._gpu_anchors if table is self._gpu else self._host_anchors
+        return {pair[1] for pair in anchors.values()}
 
     def _evict_one_gpu_locked(self) -> int:
         anchors = self._protected_anchors_locked(self._gpu)
@@ -773,6 +828,7 @@ class InclusiveExpertCache:
         if skipped_anchor:
             self.stats.anchor_protections += 1
         gslot = self._gpu.pop(victim)
+        self._drop_anchor_locked(self._gpu_anchors, self._gpu, victim)
         self._free_gpu_slot_ids.append(gslot.slot_id)
         hslot = self._host.get(victim)
         if hslot is not None:
@@ -810,6 +866,7 @@ class InclusiveExpertCache:
         if skipped_anchor:
             self.stats.anchor_protections += 1
         self._host.pop(victim)
+        self._drop_anchor_locked(self._host_anchors, self._host, victim)
         self.stats.host_evictions += 1
 
     def _prefetch_slots_locked(self) -> int:
@@ -889,6 +946,7 @@ class InclusiveExpertCache:
             step_pins=1 if pin_step else 0,
         )
         self._host[key] = slot
+        self._note_anchor_locked(self._host_anchors, self._host, key)
         return slot
 
     def _install_gpu_locked(self, key: tuple[int, int], device_banks: Mapping[str, Any], nbytes: int) -> _GpuSlot:
@@ -903,6 +961,7 @@ class InclusiveExpertCache:
         slot_id = self._free_gpu_slot_ids.pop()
         gslot = _GpuSlot(slot_id=slot_id, key=key, device_banks=device_banks, nbytes=nbytes, step_pins=1)
         self._gpu[key] = gslot
+        self._note_anchor_locked(self._gpu_anchors, self._gpu, key)
         self._host[key].gpu_resident = True
         return gslot
 
@@ -1065,6 +1124,15 @@ class InclusiveExpertCache:
                 assert hslot.inflight_h2d_refs >= 0 and hslot.step_pins >= 0
                 if hslot.gpu_resident:
                     assert key in self._gpu, f"stale gpu_resident flag on host slot {key}"
+            for anchors, table in ((self._host_anchors, self._host), (self._gpu_anchors, self._gpu)):
+                for layer, (score, key) in anchors.items():
+                    assert key in table and key[0] == layer, f"stale anchor {key} for layer {layer}"
+                    assert score == self._anchor_score_locked(key), f"stale anchor score for {key}"
+                for layer in {k[0] for k in table}:
+                    live = anchors.get(layer)
+                    rescan = self._scan_layer_anchor_locked(layer, table)
+                    assert (live[1] if live is not None else None) == rescan, (
+                        f"anchor map drifted for layer {layer}: {live} != {rescan}")
 
 
 class DraftExpertPlanner:
