@@ -1,0 +1,180 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -42,6 +42,7 @@
+ )
+ from .models.cache import LRUPromptCache, make_prompt_cache
+ from .sample_utils import make_logits_processors, make_sampler
++from .tokenizer_utils import TokenizerWrapper
+ from .utils import (
+     _parse_size,
+     load,
+@@ -57,6 +58,10 @@
+ # top_tokens=None; generated tokens are unchanged. MLX_OMARCHY_SERVER_LOGPROB_READ=1
+ # restores the unconditional upstream read (read once at import).
+ _LOGPROB_READ_FORCED = os.environ.get("MLX_OMARCHY_SERVER_LOGPROB_READ") == "1"
++_SERVER_ROLLING_BATCH = os.environ.get("MLX_OMARCHY_SERVER_ROLLING_BATCH") == "1"
++_SERVER_ASYNC_DETOKENIZE = (
++    os.environ.get("MLX_OMARCHY_SERVER_ASYNC_DETOKENIZE") == "1"
++)
+
+
+ def get_system_fingerprint():
+@@ -232,6 +237,7 @@
+     prompt_cache_count: int = -1
+
+     _should_stop: bool = False
++    _batch_tokenizer: Optional[TokenizerWrapper] = None
+
+     def stop(self):
+         self._should_stop = True
+@@ -244,6 +250,15 @@
+     logprob: Optional[float]
+     finish_reason: Optional[str]
+     top_tokens: Optional[Tuple[Dict[str, Any]]]
++
++
++def _batch_text(detokenizer, token, finish_reason):
++    # Stop IDs are not text. A length finish includes its last ID before flush.
++    if finish_reason != "stop":
++        detokenizer.add_token(token)
++    if finish_reason is not None:
++        detokenizer.finalize()
++    return detokenizer.last_segment
+
+
+ class TimeBudget:
+@@ -688,6 +703,9 @@
+         batch_generator = None
+         drain_batch = False
+         batch_results = {}
++        # Leave distributed scheduling/collective ordering untouched.
++        rolling_batch = _SERVER_ROLLING_BATCH and not self._is_distributed
++        async_detokenize = _SERVER_ASYNC_DETOKENIZE and not self._is_distributed
+
+         unprocessed_requests = []
+
+@@ -703,7 +721,14 @@
+
+         while not self._stop:
+             request = None
+-            if not drain_batch:
++            # Keep excess requests in the host ingress queue, not in the model
++            # batch with an already tokenized prompt and a restored cache.
++            batch_full = (
++                rolling_batch
++                and batch_generator is not None
++                and len(batch_results) >= batch_generator.completion_batch_size
++            )
++            if not drain_batch and not batch_full:
+                 timeout = (
+                     None
+                     if (batch_generator is not None and len(batch_results) > 0)
+@@ -757,6 +782,7 @@
+                         initial_state=initial_state,
+                         prompt=prompt,
+                         prompt_cache_count=prompt_cache_count,
++                        _batch_tokenizer=current_tokenizer if async_detokenize else None,
+                     )
+                     rqueue.put(ctx)
+
+@@ -772,7 +798,9 @@
+                     batch_results[uid] = {
+                         "ctx": ctx,
+                         "rqueue": rqueue,
+-                        "detokenizer": current_tokenizer.detokenizer,
++                        "detokenizer": (
++                            None if async_detokenize else current_tokenizer.detokenizer
++                        ),
+                         "segment_types": segment_types[::-1],
+                         "top_logprobs": args.top_logprobs,
+                         # mlx-omarchy: computed once per request so the decode
+@@ -903,35 +931,23 @@
+                     for r in gen_responses:
+                         result = batch_results[r.uid]
+
+-                        # Don't decode the final stop token
+-                        if r.finish_reason == "stop":
+-                            result["detokenizer"].finalize()
+-                            text = result["detokenizer"].last_segment
+-                        elif r.finish_reason == "length":
+-                            result["detokenizer"].add_token(r.token)
+-                            result["detokenizer"].finalize()
+-                            text = result["detokenizer"].last_segment
+-                        else:
+-                            result["detokenizer"].add_token(r.token)
+-                            text = result["detokenizer"].last_segment
+-
++                        # In consumer mode only Python values cross the queue;
++                        # no model/cache/MLX arrays escape the generation thread.
++                        text = "" if async_detokenize else _batch_text(
++                            result["detokenizer"], r.token, r.finish_reason
++                        )
++                        top_n = result["top_logprobs"]
+                         result["rqueue"].put(
+                             Response(
+                                 text,
+                                 r.token,
+-                                # mlx-omarchy: skip the gather-plus-device-read
+-                                # when no consumer asked for it (see
+-                                # _LOGPROB_READ_FORCED); the flag is precomputed
+-                                # in batch_results[uid].
+                                 r.logprobs[r.token].item()
+                                 if result["need_logprobs"]
+                                 else None,
+                                 r.finish_reason,
+-                                _format_top_logprobs(
+-                                    r.logprobs,
+-                                    result["top_logprobs"],
+-                                    current_tokenizer,
+-                                ),
++                                _format_top_logprobs(r.logprobs, top_n, current_tokenizer)
++                                if top_n > 0
++                                else None,
+                             )
+                         )
+
+@@ -954,6 +970,15 @@
+                     # keep it reachable through the next `batch_generator.next()` and
+                     # until a later request rebinds them.
+                     prompt_responses = gen_responses = r = result = None
++
++                    # Refill at the next model-step boundary when a slot is
++                    # available, rather than waiting out the 500 ms budget.
++                    if rolling_batch and (
++                        uids_to_remove
++                        or (not drain_batch and
++                            len(batch_results) < batch_generator.completion_batch_size)
++                    ):
++                        break
+
+                 if batch_generator is None:
+                     mx.clear_cache()
+@@ -1125,6 +1150,13 @@
+         self.requests.put((response_queue, request, generation_args))
+
+         def _inner():
++            detokenizer = None
++            if ctx._batch_tokenizer is not None:
++                try:
++                    detokenizer = ctx._batch_tokenizer.detokenizer
++                except Exception:
++                    ctx.stop()
++                    raise
+             while True:
+                 response = self._await_response(response_queue)
+                 if response is None:
+@@ -1135,6 +1167,14 @@
+                     if progress_callback is not None:
+                         progress_callback(*response)
+                     continue
++                if detokenizer is not None:
++                    try:
++                        response.text = _batch_text(
++                            detokenizer, response.token, response.finish_reason
++                        )
++                    except Exception:
++                        ctx.stop()
++                        raise
+                 yield response
+
+         ctx = self._await_response(response_queue)
