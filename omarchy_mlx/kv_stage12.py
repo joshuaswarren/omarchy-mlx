@@ -28,6 +28,8 @@ import math
 import struct
 from typing import Iterable, Sequence
 
+import numpy as np
+
 STAGING_BITS = 12
 DENSE_BITS = 16
 SCALE = math.ldexp(1.0, -112)
@@ -157,8 +159,8 @@ def word_to_bf16_bits(code: int) -> int:
     return float_to_bf16_bits(decode_word(code))
 
 
-def pack_words(codes: Iterable[int]) -> bytes:
-    """Pack 12-bit words little-endian; four words fill six bytes (48 bits)."""
+def _pack_words_ref(codes: Iterable[int]) -> bytes:
+    """Scalar reference of ``pack_words``: the ABBA bench's legacy arm."""
     out = bytearray()
     acc = 0
     nbits = 0
@@ -177,8 +179,8 @@ def pack_words(codes: Iterable[int]) -> bytes:
     return bytes(out)
 
 
-def unpack_words(data: bytes, count: int) -> list[int]:
-    """Inverse of ``pack_words`` for ``count`` words."""
+def _unpack_words_ref(data: bytes, count: int) -> list[int]:
+    """Scalar reference of ``unpack_words``: the ABBA bench's legacy arm."""
     if count < 0:
         raise ValueError("count must be >= 0")
     out: list[int] = []
@@ -196,14 +198,112 @@ def unpack_words(data: bytes, count: int) -> list[int]:
     return out
 
 
+@functools.cache
+def _word_bits_lut() -> np.ndarray:
+    """``uint16[CODE_WORDS]``: staging word -> BFloat16 bits (NaN -> 0x7FC0)."""
+    return np.array([word_to_bf16_bits(c) for c in range(CODE_WORDS)], dtype=np.uint16)
+
+
+@functools.cache
+def _bits_word_lut() -> np.ndarray:
+    """``int32[1 << 16]``: BFloat16 bits -> canonical word, -1 off the grid."""
+    table = np.full(1 << 16, -1, dtype=np.int32)
+    for bits, code in _grid().items():
+        table[bits] = code
+    return table
+
+
+def _pack_words_arr(words: np.ndarray) -> bytes:
+    """Bit-pack validated words; two words fill three bytes exactly."""
+    n = int(words.shape[0])
+    if n == 0:
+        return b""
+    a = words.astype(np.uint16)
+    if n & 1:
+        a = np.concatenate([a, np.zeros(1, np.uint16)])
+    p = a.reshape(-1, 2)
+    out = np.stack(
+        (
+            p[:, 0] & 0xFF,
+            (p[:, 0] >> 8) | ((p[:, 1] & 0xF) << 4),
+            p[:, 1] >> 4,
+        ),
+        axis=1,
+    ).astype(np.uint8)
+    return out.reshape(-1)[: (n * STAGING_BITS + 7) // 8].tobytes()
+
+
+def pack_words(codes: Iterable[int]) -> bytes:
+    """Pack 12-bit words little-endian; four words fill six bytes (48 bits)."""
+    raw = list(codes)
+    arr = np.asarray(raw)
+    if arr.dtype.kind in "iub":
+        words = arr.astype(np.int64, copy=False)
+        bad = np.flatnonzero((words < 0) | (words >= CODE_WORDS))
+        if bad.size:
+            raise ValueError(f"12-bit word out of range: {raw[int(bad[0])]}")
+    else:
+        vals = []
+        for c in raw:
+            w = int(c)
+            if not 0 <= w < CODE_WORDS:
+                raise ValueError(f"12-bit word out of range: {c}")
+            vals.append(w)
+        words = np.asarray(vals, dtype=np.int64)
+    return _pack_words_arr(words)
+
+
+def _unpack_words_arr(data: bytes, count: int) -> np.ndarray:
+    """Extract ``count`` 12-bit words; three bytes hold two words exactly."""
+    avail = len(data) * 8 // STAGING_BITS
+    if avail < count:
+        raise ValueError(f"need {count} words, buffer holds {avail}")
+    buf = np.frombuffer(data[: (count * STAGING_BITS + 7) // 8], dtype=np.uint8)
+    pad = -buf.size % 3
+    if pad:
+        buf = np.concatenate([buf, np.zeros(pad, np.uint8)])
+    t = buf.reshape(-1, 3).astype(np.uint16)
+    words = np.empty(t.shape[0] * 2, np.uint16)
+    words[0::2] = t[:, 0] | ((t[:, 1] & 0xF) << 8)
+    words[1::2] = (t[:, 1] >> 4) | (t[:, 2] << 4)
+    return words[:count]
+
+
+def unpack_words(data: bytes, count: int) -> list[int]:
+    """Inverse of ``pack_words`` for ``count`` words."""
+    if count < 0:
+        raise ValueError("count must be >= 0")
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        data = bytes(data)
+    return _unpack_words_arr(data, count).tolist()
+
+
 def pack_bf16_bits(bits: Iterable[int]) -> bytes:
     """Pack BFloat16 bit patterns into the 12-bit staging form (bit-exact)."""
-    return pack_words(bf16_bits_to_word(b) for b in bits)
+    raw = list(bits)
+    arr = np.asarray(raw)
+    if arr.dtype.kind in "iub":
+        vals = arr.astype(np.int64, copy=False)
+    else:
+        vals = np.asarray([int(b) for b in raw], dtype=np.int64)
+    ok = (vals >= 0) & (vals <= 0xFFFF)
+    words = np.where(ok, _bits_word_lut()[np.clip(vals, 0, 0xFFFF)], -1)
+    bad = np.flatnonzero(words < 0)
+    if bad.size:
+        i = int(bad[0])
+        raise NotAStagingValueError(
+            f"bf16 bits 0x{int(raw[i]):04x} is not a 12-bit staging value"
+        )
+    return _pack_words_arr(words.astype(np.uint16))
 
 
 def unpack_bf16_bits(data: bytes, count: int) -> list[int]:
     """Unpack ``count`` BFloat16 bit patterns from the 12-bit staging form."""
-    return [word_to_bf16_bits(c) for c in unpack_words(data, count)]
+    if count < 0:
+        raise ValueError("count must be >= 0")
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        data = bytes(data)
+    return _word_bits_lut()[_unpack_words_arr(data, count)].tolist()
 
 
 def staging_nbytes(count: int) -> int:

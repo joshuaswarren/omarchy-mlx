@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import math
+import random
 import unittest
 
+from omarchy_mlx import kv_stage12
 from omarchy_mlx.kv_stage12 import (
     CODE_WORDS,
     FINITE_WORDS,
@@ -183,3 +185,82 @@ class TestBFloat16StagingRoundTrip(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestVectorizedParity(unittest.TestCase):
+    """The numpy batch paths are bit-identical to the scalar reference twins."""
+
+    def test_pack_words_matches_scalar_over_random_counts(self):
+        rng = random.Random(7)
+        for n in list(range(17)) + [255, 256, 257, 4096, 4097]:
+            words = [rng.randrange(CODE_WORDS) for _ in range(n)]
+            self.assertEqual(pack_words(words), kv_stage12._pack_words_ref(words), n)
+
+    def test_unpack_words_matches_scalar(self):
+        rng = random.Random(11)
+        for n in (1, 2, 3, 4, 5, 127, 1024):
+            words = [rng.randrange(CODE_WORDS) for _ in range(n)]
+            packed = pack_words(words)
+            self.assertEqual(
+                unpack_words(packed, n),
+                kv_stage12._unpack_words_ref(packed, n),
+            )
+        packed = pack_words(list(range(CODE_WORDS))) + b"\xaa\xbb"
+        self.assertEqual(
+            unpack_words(packed, CODE_WORDS),
+            kv_stage12._unpack_words_ref(packed, CODE_WORDS),
+        )
+
+    def test_unpack_short_buffer_error_text_matches(self):
+        for data, count in ((b"\x01\x02", 5), (b"", 1), (pack_words([1, 2]), 3)):
+            with self.assertRaises(ValueError) as got:
+                unpack_words(data, count)
+            with self.assertRaises(ValueError) as want:
+                kv_stage12._unpack_words_ref(data, count)
+            self.assertEqual(str(got.exception), str(want.exception))
+
+    def test_pack_words_error_reports_first_bad_code(self):
+        for bad in ([1, 2, 4096, 3], [-1] + [0] * 3):
+            with self.assertRaises(ValueError) as got:
+                pack_words(bad)
+            with self.assertRaises(ValueError) as want:
+                kv_stage12._pack_words_ref(bad)
+            self.assertEqual(str(got.exception), str(want.exception))
+
+    def test_pack_words_takes_generators_and_coercible_inputs(self):
+        words = [7, 8, 9, 10]
+        self.assertEqual(pack_words(iter(words)), pack_words(words))
+        self.assertEqual(pack_words([True, 2.9]), pack_words([1, 2]))
+        self.assertEqual(unpack_words(bytearray(pack_words(words)), 4), words)
+        self.assertEqual(unpack_words(list(pack_words(words)), 4), words)
+
+    def test_bf16_paths_match_scalar_composition(self):
+        rng = random.Random(13)
+        words = [
+            w
+            for w in (rng.randrange(CODE_WORDS) for _ in range(4097))
+            if not is_nan_word(w)
+        ]
+        bits = [word_to_bf16_bits(w) for w in words]
+        packed = pack_bf16_bits(bits)
+        self.assertEqual(
+            packed,
+            kv_stage12._pack_words_ref(bf16_bits_to_word(b) for b in bits),
+        )
+        self.assertEqual(
+            unpack_bf16_bits(packed, len(bits)),
+            [word_to_bf16_bits(c) for c in unpack_words(packed, len(bits))],
+        )
+        self.assertEqual(unpack_bf16_bits(packed, len(bits)), bits)
+
+    def test_nan_words_unpack_to_canonical_bf16_nan(self):
+        packed = pack_words([0x07F, 0x0FF, 0x17F, 0xFFF])
+        self.assertEqual(unpack_bf16_bits(packed, 4), [0x7FC0, 0x7FC0, 0x7FC0, 0x7FC0])
+
+    def test_off_grid_bits_error_matches_scalar(self):
+        for bits in ([float_to_bf16_bits(1.0), 3, 4], [0xFFFF, 0x1234]):
+            with self.assertRaises(NotAStagingValueError) as got:
+                pack_bf16_bits(bits)
+            with self.assertRaises(NotAStagingValueError) as want:
+                kv_stage12._pack_words_ref(bf16_bits_to_word(b) for b in bits)
+            self.assertEqual(str(got.exception), str(want.exception))
