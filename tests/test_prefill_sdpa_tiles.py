@@ -1,0 +1,288 @@
+# SPDX-License-Identifier: MIT
+"""Chunked prefill attention: parity, routing, tile-cache, patch contract.
+
+omarchy_prefill_sdpa recomputes mx.fast.scaled_dot_product_attention's
+dense contract over query x key tiles with an online softmax, so the
+peak score buffer is a bounded tile instead of B*H*L*S. These tests pin
+numeric parity against a composed f32 reference (and the fused primitive
+itself), the sdpa_prefill routing gates, tile-pick precedence
+(env > measured cache > heuristic), and the base.py patch's anchors.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import pathlib
+import sys
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import omarchy_prefill_sdpa as ops  # noqa: E402
+
+HAS_MLX = importlib.util.find_spec("mlx") is not None
+
+if HAS_MLX:
+    import mlx.core as mx
+
+
+class _EnvPatch(unittest.TestCase):
+    def setUp(self):
+        self._saved = dict(os.environ)
+
+    def tearDown(self):
+        os.environ.clear()
+        os.environ.update(self._saved)
+
+
+class TileHelpersTests(_EnvPatch):
+    def test_bucket_next_pow2_floor_256(self):
+        self.assertEqual(ops._bucket(1), 256)
+        self.assertEqual(ops._bucket(256), 256)
+        self.assertEqual(ops._bucket(300), 512)
+        self.assertEqual(ops._bucket(33000), 65536)
+
+    def test_env_int(self):
+        os.environ["X_T"] = "512"
+        self.assertEqual(ops._env_int("X_T"), 512)
+        for bad in ("0", "-4", "abc", ""):
+            os.environ["X_T"] = bad
+            self.assertIsNone(ops._env_int("X_T"))
+        os.environ.pop("X_T")
+        self.assertIsNone(ops._env_int("X_T"))
+
+    def test_heuristic_tiles_bounded_and_capped(self):
+        q_tile, kv_tile = ops.heuristic_tiles(1, 16, 8192, 8192)
+        self.assertLessEqual(
+            ops.estimate_tile_bytes(1, 16, q_tile, kv_tile),
+            ops.TILE_TARGET_BYTES)
+        self.assertGreaterEqual(q_tile, 64)
+        # tiles never exceed the problem
+        q_tile, kv_tile = ops.heuristic_tiles(1, 16, 300, 300)
+        self.assertEqual((q_tile, kv_tile), (300, 300))
+        # many heads squeeze kv_tile first, never below 512
+        q_tile, kv_tile = ops.heuristic_tiles(1, 64, 32768, 32768)
+        self.assertGreaterEqual(kv_tile, 512)
+
+    def test_tile_key_buckets(self):
+        a = ops.tile_key("M3", "bfloat16", 1, 16, 128, 4096, 4096)
+        b = ops.tile_key("M3", "bfloat16", 1, 16, 128, 4000, 4096)
+        self.assertEqual(a, b)  # same pow2 bucket
+        c = ops.tile_key("M3", "bfloat16", 1, 16, 128, 8193, 4096)
+        self.assertNotEqual(a, c)
+
+    def test_resolve_tiles_precedence(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            os.environ["MLX_OMARCHY_PREFILL_TILE_CACHE"] = str(
+                pathlib.Path(td) / "tiles.json")
+            # heuristic first
+            expected = ops.heuristic_tiles(1, 16, 8192, 8192)
+            self.assertEqual(
+                ops.resolve_tiles(1, 16, 128, 8192, 8192, "bf16",
+                                  device="testdev"), expected)
+            # measured cache beats heuristic
+            key = ops.tile_key("testdev", "bf16", 1, 16, 128, 8192, 8192)
+            ops.record_tile(key, 512, 2048, 9.0)
+            ops.record_tile(key, 256, 1024, 4.0)
+            self.assertEqual(
+                ops.resolve_tiles(1, 16, 128, 8192, 8192, "bf16",
+                                  device="testdev"), (256, 1024))
+            self.assertTrue(json.loads(
+                (pathlib.Path(td) / "tiles.json").read_text())[
+                    key]["best"] == [256, 1024])
+            # env override beats everything (capped to the problem)
+            os.environ["MLX_OMARCHY_PREFILL_QTILE"] = "128"
+            os.environ["MLX_OMARCHY_PREFILL_KVTILE"] = "99999"
+            self.assertEqual(
+                ops.resolve_tiles(1, 16, 128, 8192, 8192, "bf16",
+                                  device="testdev"), (128, 8192))
+            # one-sided env falls through to cache
+            os.environ.pop("MLX_OMARCHY_PREFILL_KVTILE")
+            self.assertEqual(
+                ops.resolve_tiles(1, 16, 128, 8192, 8192, "bf16",
+                                  device="testdev"), (256, 1024))
+
+
+def _ref_sdpa(q, k, v, scale, causal=True, mask=None, sinks=None):
+    """Composed f32 reference for chunked_attention's contract."""
+    B, Hq, L, D = q.shape
+    Hkv, S = k.shape[1], k.shape[2]
+    G = Hq // Hkv
+    qf, kf, vf = (x.astype(mx.float32) for x in (q, k, v))
+    if G > 1:
+        qf = qf.reshape(B, Hkv, G, L, D)
+        kt = kf.swapaxes(-1, -2)[:, :, None]
+        vf = vf[:, :, None].broadcast_to((B, Hkv, G, S, v.shape[-1]))
+    else:
+        kt = kf.swapaxes(-1, -2)
+    s = (qf @ kt) * scale
+    if causal:
+        i = mx.arange(L)[:, None]
+        j = mx.arange(S)[None, :]
+        s = s + mx.where(j <= (S - L) + i, 0.0, -float("inf"))
+    elif mask is not None:
+        m = mask
+        if m.dtype == mx.bool_:
+            m = mx.where(m, 0.0, -float("inf"))
+        if G > 1 and m.ndim == 4:
+            m_head = m.shape[1]
+            m = m[:, :, None] if m_head in (1, Hkv) else \
+                m.reshape(B, Hkv, G, L, S)
+        s = s + m.astype(mx.float32)
+    if sinks is not None:
+        sk = sinks.astype(mx.float32)
+        sk = sk.reshape(B, Hkv, G, L, 1) if G > 1 else sk[..., None]
+        s = mx.concatenate([s, sk], axis=-1)
+        zv = mx.zeros(vf.shape[:-2] + (1, vf.shape[-1]), mx.float32)
+        vf = mx.concatenate([vf, zv], axis=-2)
+    p = mx.softmax(s, axis=-1, precise=True)
+    out = p @ vf
+    if G > 1:
+        out = out.reshape(B, Hq, L, v.shape[-1])
+    return out.astype(q.dtype)
+
+
+@unittest.skipUnless(HAS_MLX, "requires mlx")
+class ChunkedAttentionParityTests(_EnvPatch):
+    def _close(self, out, ref, tol=2e-4):
+        self.assertEqual(out.shape, ref.shape)
+        self.assertEqual(out.dtype, ref.dtype)
+        diff = mx.max(mx.abs(out.astype(mx.float32) - ref.astype(mx.float32)))
+        self.assertLess(float(diff), tol)
+
+    def test_causal_matches_reference_multi_tile(self):
+        mx.random.seed(3)
+        q = mx.random.normal((1, 4, 96, 32), mx.bfloat16)
+        k = mx.random.normal((1, 4, 96, 32), mx.bfloat16)
+        v = mx.random.normal((1, 4, 96, 32), mx.bfloat16)
+        ref = _ref_sdpa(q, k, v, 32**-0.5)
+        # tiny tiles exercise the online-softmax merge across many tiles
+        out = ops.chunked_attention(q, k, v, 32**-0.5, mask="causal",
+                                    q_tile=17, kv_tile=13)
+        self._close(out, ref)
+        out = ops.chunked_attention(q, k, v, 32**-0.5, mask="causal",
+                                    q_tile=96, kv_tile=96)
+        self._close(out, ref)
+
+    def test_gqa_and_sinks_match_reference(self):
+        mx.random.seed(4)
+        q = mx.random.normal((1, 8, 64, 32), mx.bfloat16)
+        k = mx.random.normal((1, 2, 64, 32), mx.bfloat16)
+        v = mx.random.normal((1, 2, 64, 32), mx.bfloat16)
+        sinks = mx.random.normal((1, 8, 64), mx.bfloat16)
+        ref = _ref_sdpa(q, k, v, 32**-0.5, sinks=sinks)
+        out = ops.chunked_attention(q, k, v, 32**-0.5, mask="causal",
+                                    sinks=sinks, q_tile=24, kv_tile=40)
+        self._close(out, ref, tol=4e-4)
+
+    def test_continuation_prefill_kv_offset(self):
+        """L < S with a causal mask: row i sees keys <= (S-L) + i."""
+        mx.random.seed(5)
+        q = mx.random.normal((1, 2, 10, 32), mx.float32)
+        k = mx.random.normal((1, 2, 50, 32), mx.float32)
+        v = mx.random.normal((1, 2, 50, 32), mx.float32)
+        ref = _ref_sdpa(q, k, v, 32**-0.5)
+        out = ops.chunked_attention(q, k, v, 32**-0.5, mask="causal",
+                                    q_tile=4, kv_tile=7)
+        self._close(out, ref, tol=1e-4)
+
+    def test_additive_and_bool_array_masks(self):
+        mx.random.seed(6)
+        q = mx.random.normal((1, 2, 32, 16), mx.float32)
+        k = mx.random.normal((1, 2, 32, 16), mx.float32)
+        v = mx.random.normal((1, 2, 32, 16), mx.float32)
+        bias = mx.random.normal((1, 1, 32, 32), mx.float32) * 0.5
+        keep = mx.random.uniform(0, 1, (1, 1, 32, 32)) > 0.3
+        keep[:, :, mx.arange(32), mx.arange(32)] = True  # no all-masked rows
+        for m in (bias, keep):
+            ref = _ref_sdpa(q, k, v, 16**-0.5, causal=False, mask=m)
+            out = ops.chunked_attention(q, k, v, 16**-0.5, mask=m,
+                                        q_tile=12, kv_tile=11)
+            self._close(out, ref, tol=1e-4)
+
+    def test_matches_fused_primitive(self):
+        mx.random.seed(7)
+        q = mx.random.normal((1, 4, 64, 32), mx.bfloat16)
+        k = mx.random.normal((1, 4, 64, 32), mx.bfloat16)
+        v = mx.random.normal((1, 4, 64, 32), mx.bfloat16)
+        ref = mx.fast.scaled_dot_product_attention(
+            q, k, v, scale=32**-0.5, mask="causal")
+        out = ops.chunked_attention(q, k, v, 32**-0.5, mask="causal",
+                                    q_tile=16, kv_tile=16)
+        diff = mx.max(mx.abs(out.astype(mx.float32) - ref.astype(mx.float32)))
+        self.assertLess(float(diff), 5e-3)
+
+
+@unittest.skipUnless(HAS_MLX, "requires mlx")
+class SdpaPrefillRouteTests(_EnvPatch):
+    def _mk(self, l=64, s=64, hq=4, hkv=4, dtype=None):
+        dtype = dtype or mx.bfloat16
+        mx.random.seed(8)
+        return (mx.random.normal((1, hq, l, 32), dtype),
+                mx.random.normal((1, hkv, s, 32), dtype),
+                mx.random.normal((1, hkv, s, 32), dtype))
+
+    def test_under_budget_and_decode_rows_keep_upstream(self):
+        q, k, v = self._mk()
+        self.assertIsNone(ops.sdpa_prefill(q, k, v, 32**-0.5,
+                                           mask="causal"))  # under budget
+        q1 = mx.random.normal((1, 4, 1, 32), mx.bfloat16)
+        self.assertIsNone(ops.sdpa_prefill(q1, k, v, 32**-0.5, mask=None,
+                                           min_bytes=1))
+        q, k, v = self._mk(hkv=3)
+        self.assertIsNone(ops.sdpa_prefill(q, k, v, 32**-0.5, mask="causal",
+                                           min_bytes=1))  # Hq % Hkv != 0
+
+    def test_over_budget_routes_and_matches_chunked(self):
+        q, k, v = self._mk()
+        out = ops.sdpa_prefill(q, k, v, 32**-0.5, mask="causal", min_bytes=1)
+        self.assertIsNotNone(out)
+        ref = ops.chunked_attention(q, k, v, 32**-0.5, mask="causal")
+        diff = mx.max(mx.abs(out.astype(mx.float32) - ref.astype(mx.float32)))
+        self.assertEqual(float(diff), 0.0)
+
+    def test_env_kill_switch_and_bad_mask_fallback(self):
+        q, k, v = self._mk()
+        os.environ["MLX_OMARCHY_PREFILL_CHUNK"] = "0"
+        self.assertIsNone(ops.sdpa_prefill(q, k, v, 32**-0.5, mask="causal",
+                                           min_bytes=1))
+        os.environ["MLX_OMARCHY_PREFILL_CHUNK"] = "1"
+        bad = mx.random.normal((1, 1, 16, 16), mx.float32)  # wrong shape
+        self.assertIsNone(ops.sdpa_prefill(q, k, v, 32**-0.5, mask=bad,
+                                           min_bytes=1))
+
+
+class PatchContractTests(unittest.TestCase):
+    def test_patch_anchors_and_apply_registration(self):
+        for series in ("patches", "patches/mlx-lm-0.32"):
+            patch = (ROOT / series
+                     / "mlx-lm-prefill-sdpa-tiles.patch").read_text()
+            # hunk 2 lands before the upstream single-call fallback
+            self.assertIn(
+                "out = _prefill_sdpa_route(queries, keys, values, mask, sinks, scale)",
+                patch)
+            helper = patch.index("def _prefill_sdpa_route")
+            call = patch.index("out = _prefill_sdpa_route(")
+            fused = patch.index("mx.fast.scaled_dot_product_attention(")
+            self.assertLess(helper, call)
+            self.assertLess(call, fused)
+        # 0.32 hunk anchors on the post-sealkv hook
+        patch32 = (ROOT / "patches" / "mlx-lm-0.32"
+                   / "mlx-lm-prefill-sdpa-tiles.patch").read_text()
+        self.assertIn("out = fused(queries, keys, values, scale, mask, sinks)",
+                      patch32)
+        # apply script: registered after twoseg, both series, module copied
+        script = (ROOT / "scripts" / "apply-mlx-lm-patches.sh").read_text()
+        list_pos = script.index("  mlx-lm-prefill-sdpa-tiles.patch\n")
+        twoseg_pos = script.index("  mlx-lm-twoseg-kv.patch\n")
+        self.assertGreater(list_pos, twoseg_pos)
+        self.assertIn("apply mlx-lm-prefill-sdpa-tiles.patch", script)
+        self.assertIn("omarchy_prefill_sdpa.py", script)
+
+
+if __name__ == "__main__":
+    unittest.main()
