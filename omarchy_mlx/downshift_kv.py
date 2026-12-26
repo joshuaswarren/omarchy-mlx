@@ -56,6 +56,11 @@ def packed_span_nbytes(
     return q_b + sc_b + sc_b
 
 
+def _pages_per_batch(page: Page, dense_bytes: int) -> int:
+    page_bytes = packed_span_nbytes(page.shape, page.dtype, Precision.FP16)
+    return max(1, dense_bytes // page_bytes)
+
+
 def kv_tier_footprint(
     n_layers: int,
     n_tokens: int,
@@ -176,29 +181,24 @@ class DownshiftCache(AllotropeCache):
         after = int(packed.size)
         return max(0, before - after)
 
-    def downshift_cold_blocks(self, keep_warm_blocks: int) -> int:
-        """Downshift all but the last ``keep_warm_blocks`` per (layer, k/v).
-
-        Batch compatible coarse pages within each (layer, k/v), reducing
-        blocking evals from one per page to one per layout. Stacking adds
-        only an outer axis, so the last-dimension quantization groups and
-        per-page packed bytes stay identical to the single-block path.
-        """
+    def downshift_cold_blocks(
+        self, keep_warm_blocks: int, *, batch_dense_bytes: int = 0
+    ) -> int:
+        """Retier cold pages serially unless a positive dense-stack budget is given."""
         saved = 0
         for layer in range(self.n_layers):
             for which in ("k", "v"):
                 pages = self.vpt.pages(layer, which)
-                n = len(pages)
-                cold = list(range(max(0, n - keep_warm_blocks)))
-                if len(cold) > 1:
-                    saved += self._downshift_batch(layer, which, pages, cold)
+                cold = range(max(0, len(pages) - keep_warm_blocks))
+                if batch_dense_bytes > 0 and len(cold) > 1:
+                    saved += self._downshift_batch(layer, which, pages, cold, batch_dense_bytes)
                     continue
                 for bi in cold:
                     saved += self.downshift_block(layer, which, bi)
         return saved
 
     def _downshift_batch(
-        self, layer: int, which: str, pages: list[Page], cold: list[int]
+        self, layer: int, which: str, pages: list[Page], cold: range, dense_bytes: int
     ) -> int:
         """Partition cold pages before stacking or choosing their fine format."""
         groups: dict[tuple[tuple, mx.Dtype, int], list[int]] = {}
@@ -210,10 +210,13 @@ class DownshiftCache(AllotropeCache):
 
         saved = 0
         for group in groups.values():
-            if len(group) == 1:
-                saved += self.downshift_block(layer, which, group[0])
-            else:
-                saved += self._downshift_group(pages, group)
+            size = _pages_per_batch(pages[group[0]], dense_bytes)
+            for start in range(0, len(group), size):
+                batch = group[start:start + size]
+                if len(batch) == 1:
+                    saved += self.downshift_block(layer, which, batch[0])
+                else:
+                    saved += self._downshift_group(pages, batch)
         return saved
 
     def _downshift_group(self, pages: list[Page], group: list[int]) -> int:
@@ -222,7 +225,6 @@ class DownshiftCache(AllotropeCache):
         dense = mx.stack([self._read_block(pages[block_index]) for block_index in group])
         q, sc, bias = mx.quantize(dense, group_size=fine_fmt.group_size, bits=fine_fmt.bits)
         packed = _pack_quantized(q, sc, bias)
-        mx.eval(packed)
         # _pack_quantized lays the stacked bytes out region-major: all q
         # words, then all scales, then all biases. Page i's span payload is
         # therefore three per-page slices, one per region — never one
@@ -245,6 +247,9 @@ class DownshiftCache(AllotropeCache):
                 page.span, fine_fmt, page.n_tokens, page.dtype, page.shape
             )
             saved += max(0, page.span.nbytes - int(run.size))
+        # Materialize the writes now so later batches don't retain this packed buffer.
+        chunks = {pages[i].span.offset // self.slab.CHUNK for i in group}
+        mx.eval([self.slab.chunks[i] for i in chunks])
         return saved
 
     def tier_stats(self) -> dict[str, int]:

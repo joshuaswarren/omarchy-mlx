@@ -24,7 +24,11 @@ from statistics import median
 import mlx.core as mx
 
 from omarchy_mlx.allotrope import TOKENS_PER_BLOCK, Slab
-from omarchy_mlx.downshift_kv import DownshiftCache, DownshiftPolicy, packed_span_nbytes
+from omarchy_mlx.downshift_kv import (
+    DownshiftCache, DownshiftPolicy, _pages_per_batch, packed_span_nbytes,
+)
+
+BATCH_DENSE_BYTES = 8 << 20
 
 
 def _build(layers: int, blocks: int, seed: int) -> DownshiftCache:
@@ -55,7 +59,7 @@ def _loop(cache: DownshiftCache) -> int:
 
 
 def _batch(cache: DownshiftCache) -> int:
-    return cache.downshift_cold_blocks(keep_warm_blocks=0)
+    return cache.downshift_cold_blocks(keep_warm_blocks=0, batch_dense_bytes=BATCH_DENSE_BYTES)
 
 
 def _check_parity(layers: int, blocks: int) -> tuple[int, int]:
@@ -73,7 +77,8 @@ def _check_parity(layers: int, blocks: int) -> tuple[int, int]:
         for page in ap:
             if not mx.array_equal(a.slab.read(page.span), b.slab.read(page.span)).item():
                 raise RuntimeError(f"downshift bytes differ at {key}, offset {page.span.offset}")
-    return sum(per_table), len(per_table)
+    size = _pages_per_batch(a.vpt.pages(0, "k")[0], BATCH_DENSE_BYTES)
+    return sum(per_table), len(per_table) * ((blocks + size - 1) // size)
 
 
 def _time_arm(arm, layers: int, blocks: int, seed: int) -> float:
@@ -123,6 +128,7 @@ def main() -> None:
         "layers": args.layers,
         "blocks_per_layer": args.blocks,
         "tokens_per_block": TOKENS_PER_BLOCK,
+        "batch_dense_bytes": BATCH_DENSE_BYTES,
         "repeat": args.repeat,
         "evals_loop": evals_loop,
         "evals_batch": evals_batch,
