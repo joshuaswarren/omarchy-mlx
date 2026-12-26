@@ -1,18 +1,121 @@
---- a/mlx_lm/generate.py	2026-10-01 04:44:20.000000000 -0500
-+++ b/mlx_lm/generate.py	2026-12-26 14:06:09.973006365 -0600
-@@ -1194,8 +1194,19 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -170,7 +170,7 @@
+
+
+ def _omarchy_prefill_step(requested, context_tokens, headroom_bytes,
+-                          retained_layers=0):
++                          retained_layers=0, *, batch_size=1):
+     if requested is not None:
+         return requested
+     fence_cap = None
+@@ -192,8 +192,15 @@
+                 break
+     if headroom_bytes is None:
+         return _OMARCHY_PREFILL_STEPS[0]
+-    for step in _OMARCHY_PREFILL_STEPS:
+-        tokens = min(step, context_tokens)
++    # The fence ladder was measured with one row. Split that work budget
++    # across the padded rows and charge all rows to the heap estimate.
++    if fence_cap is not None:
++        fence_cap = max(1, fence_cap // batch_size)
++    floor = max(1, _OMARCHY_PREFILL_STEPS[-1] // batch_size)
++    for step in (*_OMARCHY_PREFILL_STEPS, floor):
++        if fence_cap is not None:
++            step = min(step, fence_cap)
++        tokens = batch_size * min(step, context_tokens)
+         scratch = (
+             tokens * _OMARCHY_PREFILL_TOKEN_BYTES
+             + tokens
+@@ -207,8 +214,8 @@
+             * _OMARCHY_PREFILL_RETAINED_PLANE_BYTES
+         ) * _OMARCHY_PREFILL_MARGIN
+         if scratch <= headroom_bytes:
+-            return min(step, fence_cap) if fence_cap is not None else step
+-    return _OMARCHY_PREFILL_STEPS[-1]
++            return step
++    return min(floor, fence_cap) if fence_cap is not None else floor
+
+
+ def _omarchy_prefill_headroom_bytes():
+@@ -1526,6 +1533,8 @@
+     else:
+         kwargs.pop("max_kv_size", None)
+         kwargs.pop("prompt_progress_callback", None)
++        if "prefill_step_size" in kwargs and kwargs["prefill_step_size"] is None:
++            kwargs["prefill_step_size"] = 2048  # previous server default
+         token_generator = speculative_generate_step(
+             prompt, model, draft_model, stream, **kwargs
+         )
+@@ -1877,6 +1886,15 @@
+     return TextStateMachine(transitions or None)
+
+
++def _omarchy_single_cache_length(entry):
++    if isinstance(entry, CacheList):
++        return max(map(_omarchy_single_cache_length, entry.caches), default=0)
++    # Only inspect unmerged per-request caches. A rotating cache's scalar
++    # offset is absolute, unlike its resident size or a merged batch cursor.
++    offset = getattr(entry, "offset", None)
++    return offset if isinstance(offset, int) else 0
++
++
+ class PromptProcessingBatch:
+     """
+     A batch processor for prompt tokens with support for incremental processing.
+@@ -1907,8 +1925,12 @@
+     ):
+         self.model = model
+         self.uids = uids
+-        self.prompt_cache = _merge_caches(caches)
+         self.tokens = tokens if tokens is not None else [[] for _ in uids]
++        self._omarchy_lengths = [
++            max(len(history), max(map(_omarchy_single_cache_length, cache), default=0))
++            for history, cache in zip(self.tokens, caches)
++        ]
++        self.prompt_cache = _merge_caches(caches)
+
+         self.prefill_step_size = prefill_step_size
+         self.samplers = samplers if samplers is not None else []
+@@ -1937,6 +1959,7 @@
+         self.uids.extend(batch.uids)
+         self.prompt_cache = _extend_cache(self.prompt_cache, batch.prompt_cache)
+         self.tokens.extend(batch.tokens)
++        self._omarchy_lengths.extend(batch._omarchy_lengths)
+         self.samplers.extend(batch.samplers)
+         self.logits_processors.extend(batch.logits_processors)
+         self.max_tokens.extend(batch.max_tokens)
+@@ -1948,6 +1971,7 @@
+         new_batch.uids = list(self.uids)
+         new_batch.prompt_cache = copy.deepcopy(self.prompt_cache)
+         new_batch.tokens = list(self.tokens)
++        new_batch._omarchy_lengths = list(self._omarchy_lengths)
+         new_batch.prefill_step_size = self.prefill_step_size
+         new_batch.samplers = list(self.samplers)
+         new_batch.fallback_sampler = self.fallback_sampler
+@@ -1973,6 +1997,7 @@
+             for c in self.prompt_cache:
+                 c.filter(keep)
+         self.tokens = [self.tokens[idx] for idx in keep]
++        self._omarchy_lengths = [self._omarchy_lengths[idx] for idx in keep]
+         self.samplers = [self.samplers[idx] for idx in keep]
+         self.logits_processors = [self.logits_processors[idx] for idx in keep]
+         self.max_tokens = [self.max_tokens[idx] for idx in keep]
+@@ -2012,13 +2037,30 @@
              tokens = mx.array(tokens)
- 
+
          # Actual prompt processing loop
-+        step = _omarchy_prefill_step(
-+            self.prefill_step_size,
-+            tokens.shape[1]
-+            + max(
-+                (getattr(c, "offset", 0) for c in self.prompt_cache), default=0
-+            ),
-+            _omarchy_prefill_headroom_bytes(),
-+            _omarchy_prefill_retained_layers(self.model),
-+        )
++        step = self.prefill_step_size
++        if step is None:
++            # Charge the widest prefix plus the padded chunk; never reduce a
++            # device offset array or confuse a sliding window with position.
++            step = _omarchy_prefill_step(
++                None,
++                max(self._omarchy_lengths, default=0) + max_length,
++                _omarchy_prefill_headroom_bytes(),
++                _omarchy_prefill_retained_layers(self.model),
++                batch_size=len(lengths),
++            )
          while tokens.shape[1] > 0:
 -            n_to_process = min(self.prefill_step_size, tokens.shape[1])
 +            n_to_process = _omarchy_prefill_chunk(
@@ -21,7 +124,16 @@
              self.model(tokens[:, :n_to_process], cache=self.prompt_cache)
              mx.eval([c.state for c in self.prompt_cache])
              mx.clear_cache()
-@@ -1841,7 +1852,7 @@
+             tokens = tokens[:, n_to_process:]
+
++        self._omarchy_lengths = [
++            previous + added for previous, added in zip(self._omarchy_lengths, lengths)
++        ]
++
+         # Finalize the cache if there was any padding
+         if max_padding > 0:
+             for c in self.prompt_cache:
+@@ -2705,7 +2747,7 @@
                  self._prompt_batch.uids[i], 0, False, False
              )
              segments = seq[0]
@@ -30,9 +142,9 @@
              prompts.append(segments[0][:n])
              segments[0] = segments[0][n:]
              if len(segments[0]) == 0:
---- a/mlx_lm/server.py	2026-10-01 04:44:20.000000000 -0500
-+++ b/mlx_lm/server.py	2026-12-26 14:06:09.974581877 -0600
-@@ -1887,8 +1887,9 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -2736,8 +2736,9 @@
      parser.add_argument(
          "--prefill-step-size",
          type=int,
