@@ -23,16 +23,16 @@ import mlx.core as mx
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "scripts")]
 
-import mlx_provenance
+import mlx_provenance  # noqa: E402
 
-from omarchy_mlx.hybrid_dspark import (
+from omarchy_mlx.hybrid_dspark import (  # noqa: E402
     FULL_ATTENTION_TAPS,
     MAX_DRAFT,
     decode,
     full_attention_layers,
     load_drafter,
 )
-from omarchy_mlx.solospec import _split, stop_ids
+from omarchy_mlx.solospec import _split, stop_ids  # noqa: E402
 
 
 def plain(model, prompt, max_new, stops, prefill_step=512):
@@ -90,7 +90,10 @@ def main():
     stops = stop_ids(model, tokenizer)
     taps = drafter.args.target_layer_ids
     full = full_attention_layers(_split(model)[1])
-    provenance = mlx_provenance.provenance_line(mlx_provenance.installed_provenance())
+    build = mlx_provenance.installed_provenance()
+    if build["verified"] == "no-metadata":  # stock MLX, not the mlx-omarchy wheel
+        build = mlx_provenance.native_provenance(upstream_cpu=sys.platform == "linux")
+    provenance = mlx_provenance.provenance_line(build)
     print(provenance)
     report = {
         "provenance": provenance, "device": str(mx.default_device()), "model": args.model,
