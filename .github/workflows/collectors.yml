@@ -138,6 +138,11 @@ jobs:
           if len(cases) != 93 or any(case.find("skipped") is not None for case in cases):
               sys.exit("Expected one host-offset, two BitLinear, eighteen speculative-lookup, six maya-generation, eight omarchy-shortlist, two transformers-advisory, one chat-torch-free, twenty kv-presize, five two-segment SealKV, two nested KV, two tiled prefill, four inkling2 q8 KV, six inkling2 LoopAhead, two global-scale load, six trackk-kv, six PEFT adapter parity and two qwen38-distill-quant sample-quality CPU regressions")
           PY
+      - name: Check tiled prefill parity and compiled training on upstream MLX CPU
+        if: runner.os == 'Linux' && matrix.python == '3.11'
+        run: |
+          python -c 'import mlx.core'
+          python -m unittest discover -s tests -p test_prefill_sdpa_tiles.py -v
       - name: Check GPU suffix semantics on upstream MLX CPU
         if: runner.os == 'Linux' && matrix.python == '3.11'
         run: |

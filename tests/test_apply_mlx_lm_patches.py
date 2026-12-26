@@ -59,7 +59,8 @@ def make_fixture(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     # tree) it skips.
     installer_dir = root / "scripts"
     installer_dir.mkdir()
-    for module in ("omarchy_maya.py", "omarchy_shortlist.py", "omarchy_drafter.py"):
+    for module in ("omarchy_maya.py", "omarchy_shortlist.py", "omarchy_drafter.py",
+             "omarchy_prefill_sdpa.py"):
         shutil.copy(REPO / "scripts" / module, installer_dir)
     shutil.copy(REPO / "scripts" / "install-vendored-mlx-lm-models.sh",
                 installer_dir / "install-vendored-mlx-lm-models.sh")
