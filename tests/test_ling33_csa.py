@@ -317,7 +317,7 @@ def test_batch_broadcast_parity():
     model, args = _model()
     x = mx.random.normal((2, 24, args.hidden_size))
     batched = np.asarray(model(x))
-    single = np.stack(
+    single = np.concatenate(
         [np.asarray(model(x[i : i + 1])) for i in range(2)], axis=0
     )
     np.testing.assert_allclose(batched, single, atol=1e-4, rtol=1e-4)
