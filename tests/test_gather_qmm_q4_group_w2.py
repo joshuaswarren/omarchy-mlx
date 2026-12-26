@@ -74,6 +74,7 @@ class TestGatherQmmQ4GroupW2(unittest.TestCase):
         ver = subprocess.run([glslc, "--version"], capture_output=True, text=True, timeout=15, check=False)
         is_glslang_cli = "Glslang Version:" in (ver.stdout + ver.stderr)
         spirv_val = shutil.which("spirv-val")
+        spirv_dis = shutil.which("spirv-dis")
 
         variants = (
             ("r4s8_bf16", ["-DROWS_PER_SG=4", "-DSUBGROUPS=8"]),
@@ -97,6 +98,10 @@ class TestGatherQmmQ4GroupW2(unittest.TestCase):
                         capture_output=True, text=True, timeout=30, check=False,
                     )
                     self.assertEqual(rv.returncode, 0, f"spirv-val {tag}: {rv.stderr}")
+                if spirv_dis is not None:
+                    asm = subprocess.check_output([spirv_dis, str(out)], text=True, timeout=30)
+                    bindings = {int(b) for b in re.findall(r"OpDecorate \S+ Binding (\d+)", asm)}
+                    self.assertEqual(bindings, set(range(8 if tag.startswith("wsum") else 7)), tag)
 
     def test_exact_affine_gather_across_pair_and_subgroup_tails(self) -> None:
         if not _gpu_available():
