@@ -198,6 +198,8 @@ def chunked_attention(queries, keys, values, scale, mask=None, sinks=None,
         raise ValueError(f"unsupported mask {mask!r}")
     if causal and S < L:
         raise ValueError("chunked causal attention requires at least as many keys as queries")
+    if Hq % Hkv != 0:
+        raise ValueError(f"query heads {Hq} must be a multiple of key heads {Hkv}")
     kv_off = S - L  # causal origin for continuation prefills
 
     def mask_addend(r0, r1, c0, c1):
@@ -259,7 +261,7 @@ def chunked_attention(queries, keys, values, scale, mask=None, sinks=None,
                 sink_tile = sink_tile[..., None]
             zero_v = mx.zeros(sink_tile.shape[:-2] + (1, Dv), mx.float32)
             acc, m, l = _merge_tile(acc, m, l, sink_tile.astype(mx.float32), zero_v)
-        out = acc / l
+        out = mx.where(l > 0, acc / l, 0.0)
         if G > 1:
             out = out.reshape(B, Hq, r1 - r0, Dv)
         outs.append(out)
