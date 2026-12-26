@@ -7,12 +7,14 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -479,6 +481,99 @@ class TestInclusiveCacheAndAnchors(unittest.TestCase):
             finally:
                 anchored.close()
                 flat.close()
+
+    def test_live_anchor_maps_match_per_eviction_rescan(self):
+        # The maintained anchor maps must pick exactly the same victims as the
+        # O(layers x cache) rescan they replace: twin caches run identical
+        # traffic and must stay byte-for-byte identical, counters included.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            dst = Path(tmp) / "pack"
+            src.mkdir()
+            _make_ergo_mxfp4_checkpoint(src, n_layers=4, n_experts=16)
+            pack = lumi.AlignedExpertPack.build_from_safetensors(
+                src, dst, lumi.discover_ergo_bindings(src, [0, 1, 2, 3])
+            )
+
+            def make_cache(*, rescan: bool, apl: int = 1):
+                c = lumi.InclusiveExpertCache(
+                    pack, gpu_slots=6, host_slots=18, anchor_per_layer=apl,
+                    h2d_upload=_host_copy_uploader,
+                )
+                if rescan:
+                    def protected(self, table):
+                        return {
+                            a for layer in {k[0] for k in table}
+                            for a in (self._scan_layer_anchor_locked(layer, table),)
+                            if a is not None
+                        }
+                    c._protected_anchors_locked = types.MethodType(protected, c)
+                return c
+
+            rng = random.Random(7)
+            hot = {layer: list(range(4)) for layer in range(4)}
+            script = []
+            for _ in range(160):
+                layer = rng.randrange(4)
+                if rng.random() < 0.2:
+                    hot[layer].pop(0)
+                    hot[layer].append(rng.randrange(16))
+                picked = [rng.choice(hot[layer]) for _ in range(rng.randrange(1, 5))]
+                script.append((layer, picked))
+
+            def drive(c):
+                drng = random.Random(11)  # same hint sequence on both arms
+                outs = []
+                for layer, experts in script:
+                    outs.append(c.fetch_experts(layer, experts))
+                    if drng.random() < 0.3:
+                        fut = c.prefetch([(layer, drng.randrange(16))])
+                        if fut is not None:
+                            fut.result()  # join so the hint order is deterministic
+                return outs
+
+            results = {}
+            for tag in ("live", "rescan"):
+                c = make_cache(rescan=(tag == "rescan"))
+                try:
+                    outs = drive(c)
+                    c.assert_invariants()
+                    results[tag] = (
+                        outs,
+                        c.resident_gpu_keys(),
+                        c.resident_host_keys(),
+                        c.stats,
+                    )
+                finally:
+                    c.close()
+            for (a_out, a_gpu, a_host, a_stats), (b_out, b_gpu, b_host, b_stats) in (
+                (results["live"], results["rescan"]),
+            ):
+                self.assertEqual(a_gpu, b_gpu)
+                self.assertEqual(a_host, b_host)
+                for field in (
+                    "gpu_hits", "host_hits", "ssd_misses", "gpu_evictions",
+                    "host_evictions", "anchor_protections",
+                ):
+                    self.assertEqual(getattr(a_stats, field), getattr(b_stats, field), field)
+                for oa, ob in zip(a_out, b_out):
+                    self.assertEqual(sorted(oa), sorted(ob))
+                    for e in oa:
+                        for bank in oa[e]:
+                            np.testing.assert_array_equal(oa[e][bank], ob[e][bank])
+
+            # Edge twin: anchor_per_layer=0 must stay a pure LRU — inserts may
+            # not fabricate anchors the rescan arm never had.
+            edge = {}
+            for tag in ("live", "rescan"):
+                c = make_cache(rescan=(tag == "rescan"), apl=0)
+                try:
+                    drive(c)
+                    c.assert_invariants()
+                    edge[tag] = (c.resident_gpu_keys(), c.resident_host_keys())
+                finally:
+                    c.close()
+            self.assertEqual(edge["live"], edge["rescan"])
 
     def test_no_speculative_prefetch_only_requested_experts_read(self):
         with tempfile.TemporaryDirectory() as tmp:
