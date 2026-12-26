@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1314 @@
+@@ -0,0 +1,1323 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
@@ -1009,6 +1009,7 @@ index 0000000..1111111 100644
 +    """DFlash2 speculative generator for Inkling-2.
 +
 +    Yields ``(token, logprobs, from_draft)`` like ``mtp_generate_step``.
++    Logprobs include any logits processors applied before sampling.
 +    With a greedy sampler the emitted tokens are bit-identical to plain
 +    ``generate_step`` for the same prompt and cache.
 +    """
@@ -1243,6 +1244,7 @@ index 0000000..1111111 100644
 +                logits, taps = _run(ver)
 +                _set_conv_capture(model_cache, False)
 +
++                sampled_lps = None
 +                if is_greedy and not logits_processors:
 +                    ta = mx.argmax(logits[0, :b], axis=-1)
 +                    mx.eval(ta, da)
@@ -1254,6 +1256,7 @@ index 0000000..1111111 100644
 +                    mx.eval(lps_rows, da)
 +                    drafts = da.tolist()
 +                    toks = []
++                    sampled_lps = []
 +                    h_cur = history
 +                    for i in range(b):
 +                        row_lp = lps_rows[i]
@@ -1265,6 +1268,7 @@ index 0000000..1111111 100644
 +                        s_tok = sampler(row_lp[None])[0]
 +                        tid = int(s_tok.item()) if hasattr(s_tok, "item") else int(s_tok)
 +                        toks.append(tid)
++                        sampled_lps.append(row_lp)
 +                        if h_cur is not None:
 +                            h_cur = mx.concatenate(
 +                                [h_cur, mx.array([tid], dtype=mx.uint32)]
@@ -1273,11 +1277,17 @@ index 0000000..1111111 100644
 +                            break
 +                r_ms = (time.perf_counter() - t_r0) * 1e3
 +
++                def logprobs_at(i):
++                    # Reuse the exact distribution sampled, including processor effects.
++                    if sampled_lps is not None:
++                        return sampled_lps[i]
++                    raw = logits[0, i].astype(mx.float32)
++                    return raw - mx.logsumexp(raw, -1, keepdims=True)
++
 +                n_acc = 0
 +                while n_acc < b - 1 and n_acc < len(toks) and toks[n_acc] == drafts[n_acc]:
 +                    t_out = int(toks[n_acc])
-+                    raw_i = logits[0, n_acc].astype(mx.float32)
-+                    lp_i = raw_i - mx.logsumexp(raw_i, -1, keepdims=True)
++                    lp_i = logprobs_at(n_acc)
 +                    if history is not None:
 +                        history = mx.concatenate(
 +                            [history, mx.array([t_out], dtype=mx.uint32)]
@@ -1291,8 +1301,7 @@ index 0000000..1111111 100644
 +
 +                if max_tokens < 0 or ntoks < max_tokens:
 +                    t_bonus = int(toks[n_acc])
-+                    raw_i = logits[0, n_acc].astype(mx.float32)
-+                    lp_i = raw_i - mx.logsumexp(raw_i, -1, keepdims=True)
++                    lp_i = logprobs_at(n_acc)
 +                    observe(t_bonus)
 +                    if history is not None:
 +                        history = mx.concatenate(
