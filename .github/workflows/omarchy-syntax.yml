@@ -64,6 +64,8 @@ on:
       - 'tests/test_prefill_decode_kernel_*.py'
       - 'tests/test_sdpa_vjp_replay.py'
       - 'tests/sdpa_vjp_replay/**'
+      - 'scripts/bench_quantized_sdpa_verify.py'
+      - 'tests/test_sdpa_wide_verify.py'
       - '.github/workflows/omarchy-syntax.yml'
   pull_request:
     paths: *backend-paths
@@ -95,8 +97,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang ninja-build glslang-tools libvulkan-dev \
+            clang ninja-build glslang-tools libvulkan-dev python3-numpy \
             libopenblas-dev libblas-dev liblapack-dev liblapacke-dev mesa-vulkan-drivers
+      - name: Test quantized SDPA wide-verify dispatch and mask contracts
+        run: python3 -m unittest discover -s tests -p test_sdpa_wide_verify.py -v
       - name: Test syntax-check command handling
         run: python3 -m unittest discover -s tests -p test_omarchy_syntax_check.py -v
       - name: Check the fused-kernel parity table

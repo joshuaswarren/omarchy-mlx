@@ -42,6 +42,7 @@
 #include "mlx/backend/omarchy/inference_weights.h"
 #include "mlx/backend/omarchy/omarchy.h"
 #include "mlx/backend/omarchy/sdpa_prefill_select.h"
+#include "mlx/backend/omarchy/sdpa_verify_rows.h"
 #include "mlx/backend/omarchy/sdpa_vjp_tiles.h"
 #include "mlx/backend/omarchy/slicing.h"
 // Per-operation i64/u64 elementwise blobs for the G18G packer
@@ -45575,9 +45576,8 @@ void QuantizedSdpaDecode::eval_gpu(
         : checked_u32(sinks->strides()[0], tag, out);
   }
 
-  // Split-K affine-q8 decode/verify SDPA with GQA K/V sharing (fixed 128-key
-  // chunks, deterministic fold via SdpaDecodeSplitMsP2BF16Hd128, rep in
-  // {1,2,3,4,8}, 1 <= q_len <= 64 in 8-row dispatch chunks). Replaces the
+  // Split-K affine-q4/q8 decode/verify SDPA with GQA K/V sharing (fixed
+  // 128-key chunks, deterministic fold, 1 <= q_len <= 64). Replaces the
   // single-WG-per-head serial loop at long context (k_len >= 1024) and
   // handles all multi-token verify passes without dequantizing K/V to bf16.
   // MLX_OMARCHY_SDPA_SPLIT_Q8=0/1 controls q8; MLX_OMARCHY_SDPA_SPLIT_Q4=0/1 controls q4.
@@ -45605,10 +45605,19 @@ void QuantizedSdpaDecode::eval_gpu(
       encoder.device().compute().binding_limit() >= 9) {
     const uint32_t nblocks =
         static_cast<uint32_t>((static_cast<size_t>(k_len) + 127u) / 128u);
+    const uint32_t head_dim = hd256 ? 256u : 128u;
+    const uint32_t row_batch = omarchy::quantized_sdpa_verify_rows(
+        static_cast<uint32_t>(q_len),
+        static_cast<uint32_t>(heads),
+        nblocks,
+        head_dim,
+        q8_caps.max_storage_buffer_range,
+        q_len > omarchy::kQuantizedSdpaLegacyRows &&
+            decode_path_override("MLX_OMARCHY_SDPA_WIDE_VERIFY") > 0);
     array scratch(
-        Shape{static_cast<int>(std::min<int64_t>(q_len, 8)),
+        Shape{static_cast<int>(row_batch),
               static_cast<int>(heads), static_cast<int>(nblocks),
-              hd256 ? 260 : 132},
+              static_cast<int>(head_dim + 4u)},
         float32,
         nullptr,
         {});
@@ -45684,13 +45693,11 @@ void QuantizedSdpaDecode::eval_gpu(
         sinks != nullptr ? binding(*sinks) : binding(out),
         binding(scratch)};
 
-    // Row-chunked dispatch: the SPLIT_R kernels pack <=8 query rows per
-    // workgroup, so verify windows wider than 8 rows run consecutive 8-row
-    // chunks over the same scratch tile instead of missing the Split-K
-    // admission gate entirely.
-    for (int64_t row0 = 0; row0 < q_len; row0 += 8) {
-      const uint32_t rows = checked_u32(
-          static_cast<size_t>(std::min<int64_t>(q_len - row0, 8)), tag, out);
+    // The shaders use one workgroup row per query. Batch the row grid
+    // without changing its strides, splitting only to reuse bounded scratch.
+    for (int64_t row0 = 0; row0 < q_len; row0 += row_batch) {
+      const uint32_t rows =
+          static_cast<uint32_t>(std::min<int64_t>(q_len - row0, row_batch));
       omarchy::ComputeParams p1c = p1;
       p1c.lhs_offset = checked_u32(
           static_cast<size_t>(p1.lhs_offset) +
