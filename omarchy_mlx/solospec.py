@@ -225,10 +225,9 @@ def _snapshot(cache):
     its speculative writes then persist, which is detectable only as a parity failure."""
     snap = []
     for c in cache:
-        if c is None:
-            snap.append(None)
-        elif hasattr(c, "state") and isinstance(getattr(c, "state", None), (list, tuple)):
-            snap.append(("state", _copy_containers(c.state)))
+        state = getattr(c, "state", None)
+        if isinstance(state, (list, tuple)):
+            snap.append(("state", _copy_containers(state)))
         elif hasattr(c, "offset"):
             snap.append(("offset", c.offset))
         else:
