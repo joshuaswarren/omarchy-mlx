@@ -306,6 +306,12 @@ void main() {
         ACC_T acc31 = ACC_T(0.0);
 #endif
 
+#if QMM_BITS == 4 && TILE_K == 32
+        // Both 16-element lanes for a column use the same affine pair.
+        // Keep it across K32 steps within the same group (32/64/128).
+        float sc = 0.0;
+        float bi = 0.0;
+#endif
         for (uint k0 = 0u; k0 < K; k0 += TK) {
           if (x_valid) {
             uint x_idx = x_row_v4 + (k0 >> 2u);
@@ -324,13 +330,23 @@ void main() {
           }
 
           if (col_ok) {
-#if TILE_K == 32
-            uint g = k0 >> g_shift;
+#if QMM_BITS == 4 && TILE_K == 32
+            // k0 is uniform and starts at zero, so a lane never consumes an
+            // affine pair before it is loaded. A ragged column still loads none.
+            if ((k0 & (params.reduce_size - 1u)) == 0u) {
+              uint g = k0 >> g_shift;
+              sc = float(scales.values[s_batch_base + sb_row_base + g]);
+              bi = float(biases.values[b_batch_base + sb_row_base + g]);
+            }
 #else
+  #if TILE_K == 32
+            uint g = k0 >> g_shift;
+  #else
             uint g = (k0 + (kh << 5u)) >> g_shift;
-#endif
+  #endif
             float sc = float(scales.values[s_batch_base + sb_row_base + g]);
             float bi = float(biases.values[b_batch_base + sb_row_base + g]);
+#endif
 #if QMM_BITS == 4
   #if TILE_K == 32
             uvec2 w2 = input_w.values[w_row_base + (k0 >> 4u) + kh];
