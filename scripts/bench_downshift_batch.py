@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Matched A/B benchmark: batched vs per-block KV cold downshift.
+"""Matched ABBA benchmark: batched vs per-block KV cold downshift.
 
-Measures the sync-stall removal the batched retier buys: the per-block
-path runs one full read->dequantize->quantize->pack->eval->write round
-trip per page (one blocking ``mx.eval`` per block); the batched path
-amortizes all of that into one round trip per (layer, k/v).
+Builds exactly --blocks full coarse pages per layer for each K and V. Ingest
+and its materialization are outside the timer. The timed arm includes the
+retier and evaluation of the resulting slab writes. Parity is checked on both
+arms before timing (and serves as a warmup).
 
-Run on any machine with the MLX wheel (CPU or GPU backend):
+    python -m scripts.bench_downshift_batch --blocks 64 --layers 8
 
-    python scripts/bench_downshift_batch.py --blocks 64 --layers 8
-
-Reports seconds per arm, eval counts, and asserts byte parity of the
-resulting slabs before timing (a parity break fails the run, not the
-receipt). The receipt carries no token text and no host addresses.
+The receipt includes arm medians, median paired ABBA speedup, and all legs.
+Eval counts describe the blocking evals inside the retier, not fixture ingest
+or the shared final eval of writes. Anchor/sink pages are disabled so every
+page in this synthetic workload exercises the same cold retier.
 """
 
 from __future__ import annotations
@@ -20,89 +19,121 @@ from __future__ import annotations
 import argparse
 import json
 import time
+from statistics import median
 
 import mlx.core as mx
 
-from omarchy_mlx.downshift_kv import DownshiftCache, DownshiftPolicy
+from omarchy_mlx.allotrope import TOKENS_PER_BLOCK, Slab
+from omarchy_mlx.downshift_kv import DownshiftCache, DownshiftPolicy, packed_span_nbytes
 
 
 def _build(layers: int, blocks: int, seed: int) -> DownshiftCache:
-    pol = DownshiftPolicy(anchor_layers=1, sink_blocks=0)
-    cache = DownshiftCache(layers, 1 << 26, pol)
-    key = mx.random.key(seed)
+    policy = DownshiftPolicy(anchor_layers=0, sink_blocks=0)
+    block_shape = (1, 4, TOKENS_PER_BLOCK, 128)
+    page_bytes = max(
+        packed_span_nbytes(block_shape, mx.bfloat16, bits)
+        for bits in (policy.coarse_bits, policy.fine_bits)
+    )
+    # The slab does not let pages cross chunk boundaries.
+    chunks, rest = divmod(layers * 2 * blocks, Slab.CHUNK // page_bytes)
+    cache = DownshiftCache(layers, chunks * Slab.CHUNK + rest * page_bytes, policy)
+    shape = (1, 4, blocks * cache.tokens_per_block, 128)
     for layer in range(layers):
-        k = mx.random.normal((1, 4, 128, 128), dtype=mx.bfloat16, key=key)
-        v = mx.random.normal((1, 4, 128, 128), dtype=mx.bfloat16, key=key)
+        k = mx.random.normal(shape, dtype=mx.bfloat16, key=mx.random.key(seed + 2 * layer))
+        v = mx.random.normal(shape, dtype=mx.bfloat16, key=mx.random.key(seed + 2 * layer + 1))
         cache.update(layer, k, v)
+    mx.eval(cache.slab.chunks)
     return cache
 
 
-def _loop_arm(layers: int, blocks: int, seed: int) -> float:
-    cache = _build(layers, blocks, seed)
-    t0 = time.perf_counter()
-    for layer in range(layers):
-        for which in ("k", "v"):
-            pages = cache.vpt.pages(layer, which)
-            for bi in range(len(pages)):
-                cache.downshift_block(layer, which, bi)
-    mx.eval(cache.slab.chunks)
-    return time.perf_counter() - t0
+def _loop(cache: DownshiftCache) -> int:
+    return sum(
+        cache.downshift_block(layer, which, bi)
+        for (layer, which), pages in cache.vpt.all_pages()
+        for bi in range(len(pages))
+    )
 
 
-def _batch_arm(layers: int, blocks: int, seed: int) -> float:
+def _batch(cache: DownshiftCache) -> int:
+    return cache.downshift_cold_blocks(keep_warm_blocks=0)
+
+
+def _check_parity(layers: int, blocks: int) -> tuple[int, int]:
+    a = _build(layers, blocks, 7)
+    b = _build(layers, blocks, 7)
+    per_table = [len(pages) for _, pages in a.vpt.all_pages()]
+    if per_table != [blocks] * (layers * 2):
+        raise RuntimeError(f"expected {blocks} stored blocks per K/V; got {per_table}")
+    if _loop(a) != _batch(b):
+        raise RuntimeError("downshift saved-byte counts differ")
+    mx.eval(a.slab.chunks, b.slab.chunks)
+    for (key, ap), (other_key, bp) in zip(a.vpt.all_pages(), b.vpt.all_pages(), strict=True):
+        if key != other_key or ap != bp:
+            raise RuntimeError(f"downshift page metadata differs at {key}")
+        for page in ap:
+            if not mx.array_equal(a.slab.read(page.span), b.slab.read(page.span)).item():
+                raise RuntimeError(f"downshift bytes differ at {key}, offset {page.span.offset}")
+    return sum(per_table), len(per_table)
+
+
+def _time_arm(arm, layers: int, blocks: int, seed: int) -> float:
     cache = _build(layers, blocks, seed)
-    t0 = time.perf_counter()
-    cache.downshift_cold_blocks(keep_warm_blocks=0)
+    start = time.perf_counter()
+    arm(cache)
     mx.eval(cache.slab.chunks)
-    return time.perf_counter() - t0
+    return time.perf_counter() - start
+
+
+def _measure_abba(layers: int, blocks: int, repeat: int) -> list[dict]:
+    rows = []
+    order = (_loop, _batch, _batch, _loop)
+    for cycle in range(repeat):
+        seed = 11 + cycle
+        a1, b1, b2, a2 = (_time_arm(arm, layers, blocks, seed) for arm in order)
+        rows.append({"seed": seed, "per_block_s": [a1, a2], "batched_s": [b1, b2]})
+    return rows
+
+
+def _summarize(rows: list[dict]) -> dict:
+    return {
+        "arms": {
+            "per_block_median_s": median(v for row in rows for v in row["per_block_s"]),
+            "batched_median_s": median(v for row in rows for v in row["batched_s"]),
+        },
+        "speedup": median(sum(row["per_block_s"]) / sum(row["batched_s"]) for row in rows),
+    }
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--layers", type=int, default=8)
     ap.add_argument("--blocks", type=int, default=32)
-    ap.add_argument("--repeat", type=int, default=5)
+    ap.add_argument("--repeat", type=int, default=5, help="number of matched ABBA cycles")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
+    if min(args.layers, args.blocks, args.repeat) < 1:
+        ap.error("--layers, --blocks and --repeat must all be positive")
 
-    # Parity first: one loop pass and one batch pass must produce
-    # byte-identical slabs, or the run fails here.
-    a = _build(args.layers, args.blocks, 7)
-    for layer in range(args.layers):
-        for which in ("k", "v"):
-            for bi in range(len(a.vpt.pages(layer, which))):
-                a.downshift_block(layer, which, bi)
-    b = _build(args.layers, args.blocks, 7)
-    b.downshift_cold_blocks(keep_warm_blocks=0)
-    for layer in range(args.layers):
-        for which in ("k", "v"):
-            pa = a.vpt.pages(layer, which)
-            pb = b.vpt.pages(layer, which)
-            assert [p.fmt.bits for p in pa] == [p.fmt.bits for p in pb]
-            for x, y in zip(pa, pb):
-                xa = a.slab.read(x.span)
-                xb = b.slab.read(y.span)
-                mx.eval(xa, xb)
-                assert xa.tolist() == xb.tolist(), (layer, which, x.span.offset)
-
-    loop_s = min(_loop_arm(args.layers, args.blocks, 11) for _ in range(args.repeat))
-    batch_s = min(_batch_arm(args.layers, args.blocks, 11) for _ in range(args.repeat))
+    evals_loop, evals_batch = _check_parity(args.layers, args.blocks)
+    rows = _measure_abba(args.layers, args.blocks, args.repeat)
     receipt = {
-        "arms": {
-            "per_block_min_s": round(loop_s, 4),
-            "batched_min_s": round(batch_s, 4),
-        },
-        "speedup": round(loop_s / batch_s, 3) if batch_s else None,
+        **_summarize(rows),
+        "device": str(mx.default_device()),
+        "mlx_version": mx.__version__,
         "layers": args.layers,
         "blocks_per_layer": args.blocks,
+        "tokens_per_block": TOKENS_PER_BLOCK,
         "repeat": args.repeat,
-        "evals_loop": args.layers * 2 * args.blocks,
-        "evals_batch": args.layers * 2,
+        "evals_loop": evals_loop,
+        "evals_batch": evals_batch,
+        "byte_parity": True,
+        "abba": rows,
     }
     print(json.dumps(receipt, indent=2))
     if args.out:
-        with open(args.out, "w") as fh:
+        with open(args.out, "w", encoding="utf-8") as fh:
             json.dump(receipt, fh, indent=2)
+            fh.write("\n")
 
 
 if __name__ == "__main__":

@@ -124,11 +124,13 @@ class DownshiftCache(AllotropeCache):
         self.downshift_policy: DownshiftPolicy = pol
 
     def _alloc_quantized_span(
-        self, shape: tuple, dtype: mx.Dtype, coarse_bits: int
+        self, shape: tuple, dtype: mx.Dtype, coarse_fmt: Format
     ) -> Span:
-        """Reserve span sized for coarse tier; must still hold a later fine pack."""
-        coarse = packed_span_nbytes(shape, dtype, coarse_bits)
-        fine = packed_span_nbytes(shape, dtype, self.downshift_policy.fine_bits)
+        """Reserve a span for either tier at the page's group size."""
+        coarse = packed_span_nbytes(shape, dtype, coarse_fmt.bits, coarse_fmt.group_size)
+        fine = packed_span_nbytes(
+            shape, dtype, self.downshift_policy.fine_bits, coarse_fmt.group_size
+        )
         return self.slab.alloc(max(coarse, fine))
 
     def _store_block(self, layer: int, which: str, block_idx: int, x: mx.array) -> None:
@@ -143,7 +145,7 @@ class DownshiftCache(AllotropeCache):
             return
         q, sc, bi = mx.quantize(x, group_size=fmt.group_size, bits=fmt.bits)
         packed = _pack_quantized(q, sc, bi)
-        sp = self._alloc_quantized_span(tuple(x.shape), x.dtype, fmt.bits)
+        sp = self._alloc_quantized_span(tuple(x.shape), x.dtype, fmt)
         self.slab.write(sp, _pad_to_span(packed, sp.nbytes))
         self.vpt.append(
             layer, which, Page(sp, fmt, int(x.shape[2]), x.dtype, tuple(x.shape))
@@ -177,14 +179,10 @@ class DownshiftCache(AllotropeCache):
     def downshift_cold_blocks(self, keep_warm_blocks: int) -> int:
         """Downshift all but the last ``keep_warm_blocks`` per (layer, k/v).
 
-        The batched path retiers a whole (layer, k/v) cold set in one
-        stacked read -> one dequantize -> one quantize -> one pack -> one
-        ``mx.eval`` -> per-span writes, instead of one full GPU round trip
-        with a blocking eval per block. Pages keep their exact per-block
-        bytes: stacking adds an outer axis and both quantize and dequantize
-        work along the last dim, so every page's scales, biases and packed
-        words are computed from its own groups exactly as the per-block
-        path computes them (pinned by tests).
+        Batch compatible coarse pages within each (layer, k/v), reducing
+        blocking evals from one per page to one per layout. Stacking adds
+        only an outer axis, so the last-dimension quantization groups and
+        per-page packed bytes stay identical to the single-block path.
         """
         saved = 0
         for layer in range(self.n_layers):
@@ -199,26 +197,39 @@ class DownshiftCache(AllotropeCache):
                     saved += self.downshift_block(layer, which, bi)
         return saved
 
-    def _downshift_batch(self, layer, which, pages, cold) -> int:
-        """Retier ``cold`` block indexes of one (layer, k/v) in one pass."""
-        group = [bi for bi in cold if pages[bi].fmt.bits == self.downshift_policy.coarse_bits]
-        skipped = sum(self.downshift_block(layer, which, bi)
-                      for bi in cold if pages[bi].fmt.bits != self.downshift_policy.coarse_bits)
-        if not group:
-            return skipped
-        fine_fmt = Format(self.downshift_policy.fine_bits, pages[group[0]].fmt.group_size)
-        dense = mx.stack([self._read_block(pages[bi]) for bi in group])
-        q, sc, bi = mx.quantize(dense, group_size=fine_fmt.group_size, bits=fine_fmt.bits)
-        packed = _pack_quantized(q, sc, bi)
+    def _downshift_batch(
+        self, layer: int, which: str, pages: list[Page], cold: list[int]
+    ) -> int:
+        """Partition cold pages before stacking or choosing their fine format."""
+        groups: dict[tuple[tuple, mx.Dtype, int], list[int]] = {}
+        for block_index in cold:
+            page = pages[block_index]
+            if page.fmt.bits == self.downshift_policy.coarse_bits:
+                key = (page.shape, page.dtype, page.fmt.group_size)
+                groups.setdefault(key, []).append(block_index)
+
+        saved = 0
+        for group in groups.values():
+            if len(group) == 1:
+                saved += self.downshift_block(layer, which, group[0])
+            else:
+                saved += self._downshift_group(pages, group)
+        return saved
+
+    def _downshift_group(self, pages: list[Page], group: list[int]) -> int:
+        first = pages[group[0]]
+        fine_fmt = Format(self.downshift_policy.fine_bits, first.fmt.group_size)
+        dense = mx.stack([self._read_block(pages[block_index]) for block_index in group])
+        q, sc, bias = mx.quantize(dense, group_size=fine_fmt.group_size, bits=fine_fmt.bits)
+        packed = _pack_quantized(q, sc, bias)
         mx.eval(packed)
         # _pack_quantized lays the stacked bytes out region-major: all q
         # words, then all scales, then all biases. Page i's span payload is
         # therefore three per-page slices, one per region — never one
         # contiguous run.
-        shape = tuple(dense.shape[1:])
-        q_b, sc_b, bi_b = _packed_sizes(shape, dense.dtype, fine_fmt)
+        q_b, sc_b, bi_b = _packed_sizes(first.shape, first.dtype, fine_fmt)
         n = len(group)
-        saved = skipped
+        saved = 0
         for i, block_index in enumerate(group):
             page = pages[block_index]
             q_lo, q_hi = i * q_b, (i + 1) * q_b

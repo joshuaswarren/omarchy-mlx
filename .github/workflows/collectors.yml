@@ -150,6 +150,11 @@ jobs:
           if len(cases) != 5 or any(case.find("skipped") is not None for case in cases):
               sys.exit("Expected five non-skipped installer-backed suffix regressions")
           PY
+      - name: Check batched KV downshift and benchmark on MLX CPU
+        if: runner.os == 'Linux' && matrix.python == '3.11'
+        run: |
+          python -c 'import mlx.core'
+          python -m pytest -q tests/test_downshift_kv.py -k 'TestBatchedDownshift or TestDownshiftBenchmark'
       # The rank-3 port is reshape and gather on mlx arrays. It needs no
       # Vulkan device. The installer step above leaves mlx[cpu] installed
       # and must stay torch-free, so torch is installed here, after it.
