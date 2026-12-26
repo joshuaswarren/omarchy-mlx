@@ -26,7 +26,7 @@ mx.set_default_device(mx.cpu)
 sys.path.insert(0, str(Path(sys.argv[1]).parent))
 from mlx_lm.generate import stream_generate
 from mlx_lm.models.cache import KVCache
-from mlx_lm.omarchy_suffix import AdaptiveVerification, SuffixCorpus
+from mlx_lm.omarchy_suffix import MAX_DEPTH, AdaptiveVerification, SuffixCorpus, _prefix_count
 from mlx_lm.tokenizer_utils import TokenizerWrapper
 
 
@@ -45,6 +45,13 @@ def proposal(c, prompt, cap=7):
 
 
 def test_local():
+    # All first-mismatch offsets, including no mismatch. Later matches must
+    # not extend the prefix, and this covers the full device lookup depth.
+    depth = mx.arange(1, MAX_DEPTH + 1, dtype=mx.int32)
+    matches = depth[None, :] != depth[:, None]
+    matches = mx.concatenate([matches, mx.ones((1, MAX_DEPTH), dtype=mx.bool_)])
+    assert _prefix_count(matches, depth).tolist() == list(range(MAX_DEPTH + 1))
+
     c = corpus()
     assert SuffixCorpus().nbytes == 36 * 1024**2
     assert proposal(c, [8, 9, 1, 8, 9, 2, 8, 9]) == ([2, 8, 9], 0, 2)
