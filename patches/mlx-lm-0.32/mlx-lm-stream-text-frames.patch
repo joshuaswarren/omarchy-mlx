@@ -1,0 +1,36 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -43,4 +43,5 @@
+ from .models.cache import LRUPromptCache, make_prompt_cache
+ from .sample_utils import make_logits_processors, make_sampler
++from .omarchy_stream_frames import text_delta_encoder
+ from .utils import (
+     _parse_size,
+@@ -2243,4 +2244,5 @@
+         # Tool call formatter
+         tool_formatter = ToolCallFormatter(ctx.tool_parser, request.tools, self.stream)
++        frame_text = text_delta_encoder(self.generate_response) if self.stream else None
+
+         # Initialize the text state machine
+@@ -2303,11 +2305,14 @@
+                     and (text or tool_calls or reasoning_text)
+                 ):
+-                    resp = self.generate_response(
+-                        text,
+-                        None,
+-                        tool_calls=tool_formatter(tool_calls),
+-                        reasoning_text=reasoning_text,
+-                    )
+-                    self.wfile.write(f"data: {json.dumps(resp)}\n\n".encode())
++                    if frame_text is not None and text and not (tool_calls or reasoning_text):
++                        self.wfile.write(frame_text(text))
++                    else:
++                        resp = self.generate_response(
++                            text,
++                            None,
++                            tool_calls=tool_formatter(tool_calls),
++                            reasoning_text=reasoning_text,
++                        )
++                        self.wfile.write(f"data: {json.dumps(resp)}\n\n".encode())
+                     self.wfile.flush()
+                     reasoning_text = ""

@@ -83,11 +83,11 @@ fetch_patch_assets() {
   # Every helper the apply script calls, .py and .sh alike: it runs from
   # $PREFIX, so a helper left out of the prefix is a step that fails with
   # "No such file or directory" (the vendored-model installer is a .sh).
-  # The list comes from the "$ROOT/scripts/..." invocations, not from every
+  # The list comes from explicit script/module paths under "$ROOT", not from every
   # path the file names: a path in a comment or an error message is not a
   # call, and fetching one of those fails the install on a tag that does not
   # ship it.
-  for s in $(grep -oE '\$ROOT/scripts/[a-z0-9_.-]+' "$PREFIX/apply-mlx-lm-patches.sh" \
+  for s in $(grep -oE '\$ROOT/(scripts|omarchy_mlx)/[a-z0-9_.-]+' "$PREFIX/apply-mlx-lm-patches.sh" \
                | sed 's|^\$ROOT/||' | sort -u); do
     curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/$s" -o "$PREFIX/$s"
   done
