@@ -418,6 +418,43 @@ class DSparkShimTests(unittest.TestCase):
             self.assertEqual(draft._pos, 0)
             for layer in model.mtp.layers:
                 self.assertIsNone(layer.self_attn._ck)
+                self.assertEqual(layer.self_attn._offset, 0)
+
+    def test_step_grown_kv_matches_concat_reference(self):
+        from mlx_omarchy_ergo.mtp import DSparkArgs, DSparkAttention
+
+        args = DSparkArgs.from_dict(DSPARK_CFG)
+        attn = DSparkAttention(args)
+        attn.kv_step = 8
+        mx.eval(attn.parameters())
+        rng = np.random.RandomState(11)
+        ck_ref, cv_ref = None, None
+        pos = 0
+        for rows in (5, 3, 4, 3):
+            ctx = mx.array(rng.standard_normal((rows, args.hidden_size)).astype(np.float32))
+            x = mx.array(rng.standard_normal((1, args.block_size, args.hidden_size)).astype(np.float32))
+            rk = attn.k_norm(attn.k_proj(ctx).reshape(rows, attn.n_kv, attn.head_dim)).transpose(1, 0, 2)[None]
+            rv = attn.v_proj(ctx).reshape(rows, attn.n_kv, attn.head_dim).transpose(1, 0, 2)[None]
+            rk = attn.rope(rk.astype(mx.float32), offset=pos).astype(rv.dtype)
+            ck_ref = rk if ck_ref is None else mx.concatenate([ck_ref, rk], axis=2)
+            cv_ref = rv if cv_ref is None else mx.concatenate([cv_ref, rv], axis=2)
+
+            attn.observe(ctx, pos)
+            pos += rows
+            got = attn.block(x, pos)
+
+            B = x.shape[1]
+            q = attn.q_norm(attn.q_proj(x).reshape(1, B, attn.n_heads, attn.head_dim)).transpose(0, 2, 1, 3)
+            bk = attn.k_norm(attn.k_proj(x).reshape(1, B, attn.n_kv, attn.head_dim)).transpose(0, 2, 1, 3)
+            bv = attn.v_proj(x).reshape(1, B, attn.n_kv, attn.head_dim).transpose(0, 2, 1, 3)
+            q = attn.rope(q.astype(mx.float32), offset=pos).astype(x.dtype)
+            bk = attn.rope(bk.astype(mx.float32), offset=pos).astype(x.dtype)
+            o = mx.fast.scaled_dot_product_attention(
+                q, mx.concatenate([ck_ref, bk], axis=2), mx.concatenate([cv_ref, bv], axis=2), scale=attn.scale
+            )
+            want = attn.o_proj(o.transpose(0, 2, 1, 3).reshape(1, B, -1))
+            mx.eval(got, want)
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
 
 
 class DSparkRingTests(unittest.TestCase):
