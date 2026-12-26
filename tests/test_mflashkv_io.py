@@ -2,6 +2,7 @@
 
 import os
 import unittest
+from unittest import mock
 
 from omarchy_mlx import mflashkv_io
 
@@ -27,9 +28,7 @@ class TestExpertReaderFallback(unittest.TestCase):
 
         self.tmp = tempfile.mkdtemp()
         self.path, self.data = make_file(self.tmp)
-        self.reader = mflashkv_io.ExpertReader()
-        if self.reader._ring is None:
-            self.FALLBACK = True
+        self.reader = mflashkv_io.ExpertReader(force_pread=True)
 
     def tearDown(self):
         self.reader.close()
@@ -42,15 +41,23 @@ class TestExpertReaderFallback(unittest.TestCase):
         self.assertEqual(self.reader.pread_bytes + self.reader.ring_bytes, 4096 + 70000 + 1000)
 
     def test_single_slice_uses_calling_thread(self):
-        from unittest.mock import patch
-
-        with patch.object(self.reader._fallback, "map") as pool_map:
+        with mock.patch.object(self.reader._fallback, "map") as pool_map:
             self.assertEqual(
                 self.reader.read_slices([(self.path, 15, 120)]),
                 [self.data[15:135]],
             )
         pool_map.assert_not_called()
         self.assertEqual(self.reader.pread_bytes, 120)
+
+    def test_fallback_submits_builtin_reads_in_order(self):
+        wants = [(self.path, 4096, 17), (self.path, 1, 32)]
+        pool = self.reader._fallback
+        assert pool is not None
+        with mock.patch.object(pool, "map", wraps=pool.map) as submit:
+            self.assertEqual(self.reader.read_slices(wants), [self.data[4096:4113], self.data[1:33]])
+            self.assertIs(submit.call_args.args[0], os.pread)
+        self.assertEqual(self.reader.read_slices([]), [])
+        self.assertEqual(self.reader.pread_bytes, 49)
 
     def test_short_read_at_eof_raises(self):
         with self.assertRaises(OSError):
