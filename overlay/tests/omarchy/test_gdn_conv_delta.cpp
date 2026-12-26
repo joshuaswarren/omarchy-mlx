@@ -569,6 +569,46 @@ TEST_CASE("GdnConvUpdate reads offset-carrying inputs, not flat bindings") {
   }
 }
 
+TEST_CASE("GdnConvUpdate reuses convolution taps for the raw carry") {
+  if (!have_gpu()) return;
+  const Stream s = gpu_stream();
+  // Two batches and a partial workgroup. Tap-specific dyadic values keep the
+  // convolution reference exact and distinguish every tap and batch.
+  constexpr int batches = 2, channels = 133;
+  for (int taps : {2, 4, 5}) {
+    CAPTURE(taps);
+    std::vector<float> state(batches * (taps - 1) * channels);
+    std::vector<float> x(batches * channels);
+    std::vector<float> weights(channels * taps);
+    for (int b = 0; b < batches; ++b) {
+      for (int c = 0; c < channels; ++c) {
+        x[b * channels + c] = ((c & 1) ? -1.0f : 1.0f) * (b + 1) / 4;
+        for (int t = 0; t < taps - 1; ++t) {
+          state[(b * (taps - 1) + t) * channels + c] =
+              (2 * b - t + c % 5) / 8.0f;
+        }
+        state[b * (taps - 1) * channels + c] = -0.0f;
+      }
+    }
+    for (int c = 0; c < channels; ++c) {
+      for (int t = 0; t < taps; ++t) {
+        weights[c * taps + t] = (t - c % 3) / 8.0f;
+      }
+    }
+    // Include signed zero in the part that survives the shift as well.
+    x[0] = -0.0f;
+    auto a = astype(array(state.data(), {batches, taps - 1, channels}), bfloat16, s);
+    auto row = astype(array(x.data(), {batches, 1, channels}), bfloat16, s);
+    auto w = astype(array(weights.data(), {channels, taps, 1}), bfloat16, s);
+    auto joined = concatenate({a, row}, 1, s);
+    auto ref = conv1d(joined, w, 1, 0, 1, channels, s);
+    auto carry = slice(joined, {0, 1, 0}, {batches, taps, channels}, s);
+    auto got = fast::gdn_conv_update(a, row, w, false, 0, 1.0f, 1.0f, EPS, s);
+    CHECK(array_equal(got[0], ref, s).item<bool>());
+    CHECK(array_equal(view(got[1], uint16, s), view(carry, uint16, s), s).item<bool>());
+  }
+}
+
 TEST_CASE("coalesced GDN Sg32 default policy, accuracy, dispatch count, and off-switch") {
   // Chip default: G14C, G13G and G13C equal-head only; other parts and unequal-head GQA stay off.
   CHECK(omarchy::gdn_conv_coalesced_default("Apple M2 Max (G14C B1)", 16, 16));

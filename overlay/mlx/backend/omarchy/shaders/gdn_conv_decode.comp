@@ -116,18 +116,25 @@ void main() {
        work_index += stride_threads) {
     uint batch = work_index / channels;
     uint channel = work_index % channels;
-    uint state_base = batch * km1 * channels;
-    uint x_base = batch * channels;
+    uint state_base = batch * km1 * channels + channel;
+    uint x_base = batch * channels + channel;
+    uint w_base = params.aux_offset + channel * params.operation;
     float accumulator = 0.0;
-    for (uint tap = 0u; tap < params.operation; ++tap) {
-      float value = tap < km1
-          ? LOAD_VALUE(in_state.values
-                [params.lhs_offset + state_base + tap * channels + channel])
-          : LOAD_VALUE(
-                in_x.values[params.rhs_offset + x_base + channel]);
-      accumulator += value *
-          LOAD_VALUE(weight.values
-              [params.aux_offset + channel * params.operation + tap]);
+    for (uint tap = 0u; tap < km1; ++tap) {
+      uint at = state_base + tap * channels;
+      STORAGE_TYPE value = in_state.values[params.lhs_offset + at];
+      accumulator += LOAD_VALUE(value) * LOAD_VALUE(weight.values[w_base + tap]);
+      if (tap != 0u) {
+        // The carry is a separate buffer. Reuse the raw bits already loaded
+        // for this tap instead of reading the state a second time.
+        state_out.values[params.in_strides[0] + at - channels] = value;
+      }
+    }
+    STORAGE_TYPE x = in_x.values[params.rhs_offset + x_base];
+    accumulator += LOAD_VALUE(x) * LOAD_VALUE(weight.values[w_base + km1]);
+    if (km1 != 0u) {
+      state_out.values[params.in_strides[0] + state_base +
+                       (km1 - 1u) * channels] = x;
     }
     // Flag bit 0 (GdnConvUpdate `activate`): fold the model's nn.silu
     // into this dispatch. Bit-exact to the standalone swiglu.comp
@@ -225,13 +232,5 @@ void main() {
 #endif
     }
     output_data.values[params.output_offset + work_index] = activated;
-    for (uint row = 0u; row + 1u < km1; ++row) {
-      state_out.values[params.in_strides[0] + state_base + row * channels +
-                       channel] = in_state.values
-          [params.lhs_offset + state_base + (row + 1u) * channels + channel];
-    }
-    state_out.values[params.in_strides[0] + state_base +
-                     (km1 - 1u) * channels + channel] =
-        in_x.values[params.rhs_offset + x_base + channel];
   }
 }
