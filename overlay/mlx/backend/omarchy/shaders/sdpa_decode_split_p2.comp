@@ -182,10 +182,18 @@ void main() {
   packed.x = packHalf2x16(vec2(total[0], total[1]) / denominator);
   packed.y = packHalf2x16(vec2(total[2], total[3]) / denominator);
 #else
-  packed.x = uint(bf16_store(total[0] / denominator)) |
-      (uint(bf16_store(total[1] / denominator)) << 16u);
-  packed.y = uint(bf16_store(total[2] / denominator)) |
-      (uint(bf16_store(total[3] / denominator)) << 16u);
+#ifdef SDPA_SEG_AGENTS
+  if ((params.flags & 1u) != 0u) {
+    packed.x = packHalf2x16(vec2(total[0], total[1]) / denominator);
+    packed.y = packHalf2x16(vec2(total[2], total[3]) / denominator);
+  } else
+#endif
+  {
+    packed.x = uint(bf16_store(total[0] / denominator)) |
+        (uint(bf16_store(total[1] / denominator)) << 16u);
+    packed.y = uint(bf16_store(total[2] / denominator)) |
+        (uint(bf16_store(total[3] / denominator)) << 16u);
+  }
 #endif
   output_data.values[out_base >> 2u] = packed;
 }
