@@ -4,18 +4,15 @@
 // Native-shape pass 2 of the long-context decode SDPA: the merge half of
 // the fused SdpaDecodeNativeF16 two-pass, reading the block partials that
 // sdpa_decode_native_p1.comp wrote to the scratch binding instead of
-// shared memory. Everything else - the stride-fold lane/block loops, the
-// exp factors, the shared-memory transpose, the SIMD reductions, and the
-// f16 output-pair stores - is the fused kernel's pass-2 code unchanged,
-// so the two-dispatch pair is bit-identical to the fused two-pass it
-// replaces. One 1024-thread workgroup per head, as before. f16 only: the
-// bf16 arm always runs one-pass (see the fused kernel comment).
+// shared memory. Keep the native fold and SIMD reduction order, but
+// transpose all output components with one workgroup barrier.
+// One 1024-thread workgroup per head. The bf16 arm is one-pass.
 
 #version 460
 
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
-#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 
@@ -66,7 +63,13 @@ const float FINITE_MIN = -3.4028234663852886e38;
 const uint PAIRS = SDPA_DIM / 64u;
 const uint SCRATCH_STRIDE_FACTOR = 2u + SIMD * PAIRS;
 
-shared float s_outputs[SIMD * SIMD];
+// A padded row keeps column writes from aliasing the same shared bank;
+// readers still take consecutive columns. Separate component planes let
+// both halves of each packed pair (and of hd128) share one barrier.
+// At hd128 this uses 4 * 32 * 33 * 4 = 16896 bytes, below the existing
+// native kernel's 21504-byte dispatch gate.
+const uint TRANSPOSE_STRIDE = SIMD + 1u;
+shared float s_outputs[2u * PAIRS][SIMD * TRANSPOSE_STRIDE];
 
 float native_exp(float x) {
   return exp(x);
@@ -113,29 +116,32 @@ void main() {
   }
   denominator = subgroupAdd(denominator);
 
-  // Each SIMD first folds blocks sgid+32*b for each lane's output pair,
-  // preserving pass 2's loop order, then the native shared transpose and
-  // SIMD reduction merge the 32 partial streams for output pair sgid.
-  for (uint p = 0u; p < PAIRS; ++p) {
-    float o0 = 0.0;
-    float o1 = 0.0;
-    for (uint block = sgid; block < blocks; block += SIMD) {
-      float factor = native_exp(
-          uintBitsToFloat(scratch_data.values[head_base + block]) - merged_max);
+  // Fold the same ordered block stream for every component; for hd128
+  // both output pairs use the same per-block exponential.
+  vec2 acc[PAIRS];
+  [[unroll]] for (uint p = 0u; p < PAIRS; ++p) {
+    acc[p] = vec2(0.0);
+  }
+  for (uint block = sgid; block < blocks; block += SIMD) {
+    float factor = native_exp(
+        uintBitsToFloat(scratch_data.values[head_base + block]) - merged_max);
+    [[unroll]] for (uint p = 0u; p < PAIRS; ++p) {
       vec2 partial = unpackHalf2x16(scratch_data.values[
           head_base + 2u * blocks + (p * blocks + block) * SIMD + lane]);
-      o0 = fma(factor, partial.x, o0);
-      o1 = fma(factor, partial.y, o1);
+      acc[p] = fma(vec2(factor), partial, acc[p]);
     }
-    s_outputs[lane * SIMD + sgid] = o0;
-    barrier();
-    float merged0 = subgroupAdd(s_outputs[sgid * SIMD + lane]);
-    barrier();
-    s_outputs[lane * SIMD + sgid] = o1;
-    barrier();
-    float merged1 = subgroupAdd(s_outputs[sgid * SIMD + lane]);
+  }
+
+  uint write_at = lane * TRANSPOSE_STRIDE + sgid;
+  [[unroll]] for (uint p = 0u; p < PAIRS; ++p) {
+    s_outputs[2u * p][write_at] = acc[p].x;
+    s_outputs[2u * p + 1u][write_at] = acc[p].y;
+  }
+  barrier();
+  uint read_at = sgid * TRANSPOSE_STRIDE + lane;
+  [[unroll]] for (uint p = 0u; p < PAIRS; ++p) {
+    float merged0 = subgroupAdd(s_outputs[2u * p][read_at]);
+    float merged1 = subgroupAdd(s_outputs[2u * p + 1u][read_at]);
     store_pair(head, lane, p, merged0, merged1, denominator);
-    // The next pair's write must not start before this pair's read ends.
-    barrier();
   }
 }
