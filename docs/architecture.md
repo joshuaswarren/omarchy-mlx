@@ -243,6 +243,12 @@ eligible for hot residency. Lookup reloads cold blocks on demand. Recent reuse
 decays by access count, and a cold candidate only displaces a hot block if its
 score is at least as high.
 
+Stock MLX-LM 0.32 can amortize growth of affine Q4/Q8 KV backing during
+prefill with `MLX_OMARCHY_PACKED_KV_GROWTH=1`. The append increment is one
+quarter of the used prefix, capped at 2,048 tokens, unless the input itself
+needs more. Single-token decode keeps its usual 256-token increment. The
+attention path sees only valid tokens; idle storage is not part of the mask.
+
 `MLXBlockCodec` stores dense tensors or existing affine quantization planes
 without changing their bits. The cold tier is serialized host RAM by default
 or scratch files in a caller-provided directory. The file tier uses `F_NOCACHE`
