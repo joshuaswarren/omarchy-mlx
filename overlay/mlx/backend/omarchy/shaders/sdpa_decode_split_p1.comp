@@ -136,6 +136,11 @@ float bf16_load(uint16_t bits) {
 #ifdef USE_F16
   return unpackHalf2x16(uint(bits)).x;
 #else
+#ifdef SDPA_SEG_AGENTS
+  if ((params.flags & 1u) != 0u) {
+    return unpackHalf2x16(uint(bits)).x;
+  }
+#endif
   return uintBitsToFloat(uint(bits) << 16u);
 #endif
 }
@@ -158,6 +163,17 @@ void main() {
   uint sblock = block;
 #endif
   uint sg = gl_SubgroupID;
+  uint agent_head = 0u;
+  uint q_offset = params.lhs_offset;
+  uint k_offset = params.rhs_offset;
+  uint v_offset = params.aux_offset;
+#ifdef SDPA_SEG_AGENTS
+  uint agent = gl_WorkGroupID.z;
+  agent_head = agent * params.matrix_m;
+  q_offset += agent * params.lhs_size;
+  k_offset += agent * params.rhs_size;
+  v_offset += agent * params.aux_size;
+#endif
 
 #ifdef SDPA_QROPE
 #if HD != 256 && HD != 128
@@ -372,11 +388,16 @@ void main() {
   }
 #endif
 #else
-#if HD == 128
+#if HD <= 128
   for (uint r = 0u; r < SPLIT_R; ++r) {
     uint head = kv_head * SPLIT_R + r;
+#if HD == 64
+    if (t >= D) {
+      break;
+    }
+#endif
     s_q[r * D + t] = params.alpha * bf16_load(
-        query_data.values[params.lhs_offset + head * params.shape[0] + t * params.shape[3]]);
+        query_data.values[q_offset + head * params.shape[0] + t * params.shape[3]]);
   }
 #else
   for (uint r = 0u; r < SPLIT_R; ++r) {
@@ -384,7 +405,7 @@ void main() {
     for (uint d = 0u; d < DPT; ++d) {
       uint dim = d * 128u + t;
       s_q[r * D + dim] = params.alpha * bf16_load(
-          query_data.values[params.lhs_offset + head * params.shape[0] + dim * params.shape[3]]);
+          query_data.values[q_offset + head * params.shape[0] + dim * params.shape[3]]);
     }
   }
 #endif
@@ -398,7 +419,7 @@ void main() {
     score[r] = 0.0;
   }
   if (valid) {
-    uint k_base = (params.rhs_offset + kv_head * params.shape[1] + key * params.shape[2]) >> 3u;
+    uint k_base = (k_offset + kv_head * params.shape[1] + key * params.shape[2]) >> 3u;
     for (uint c = 0u; c < D / 8u; ++c) {
       uvec4 w = key_data.values[k_base + c];
       float kf[8];
@@ -415,6 +436,11 @@ void main() {
       kf[5] = k45.y;
       kf[6] = k67.x;
       kf[7] = k67.y;
+#elif defined(SDPA_SEG_AGENTS)
+      for (uint j = 0u; j < 4u; ++j) {
+        kf[2u * j] = bf16_load(uint16_t(w[j] & 0xffffu));
+        kf[2u * j + 1u] = bf16_load(uint16_t(w[j] >> 16u));
+      }
 #else
       kf[0] = uintBitsToFloat(w.x << 16u);
       kf[1] = uintBitsToFloat(w.x & 0xffff0000u);
@@ -460,9 +486,16 @@ void main() {
 
   uint nk = min(BK, k_len - block * BK);
   uint v_stride = params.in_strides[2];
-  uint v_base = params.aux_offset + kv_head * params.in_strides[1] +
+  uint v_base = v_offset + kv_head * params.in_strides[1] +
       block * BK * v_stride + t * params.in_strides[3];
-#if HD == 128
+#if HD <= 128
+#if HD == 64
+  // The upper lanes participated in the 128-key softmax. Only 64 lanes
+  // are needed to accumulate values; no workgroup barriers follow.
+  if (t >= D) {
+    return;
+  }
+#endif
   float o[SPLIT_R];
   for (uint r = 0u; r < SPLIT_R; ++r) {
     o[r] = 0.0;
@@ -517,13 +550,13 @@ void main() {
 
   for (uint r = 0u; r < SPLIT_R; ++r) {
     uint head = kv_head * SPLIT_R + r;
-    uint base = (head * nblocks + sblock) * (D + 4u);
+    uint base = ((agent_head + head) * nblocks + sblock) * (D + 4u);
     if (t == 0u) {
       scratch_data.values[base + D] = block_max[r];
       scratch_data.values[base + D + 1u] = s_sum[r * SUBGROUPS] + s_sum[r * SUBGROUPS + 1u] +
           s_sum[r * SUBGROUPS + 2u] + s_sum[r * SUBGROUPS + 3u];
     }
-#if HD == 128
+#if HD <= 128
     scratch_data.values[base + t] = o[r];
 #else
     for (uint d = 0u; d < DPT; ++d) {
