@@ -135,6 +135,7 @@ SERIES_PATCHES=(
   mlx-lm-sealkv-prokv.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
+  mlx-lm-server-consumer-detokenize.patch
 )
 series_already_applied() {
   local name="$1"
@@ -902,6 +903,9 @@ apply mlx-lm-inkling2-looptopk.patch
 # Applies to both 0.31.3 and 0.32 series; kill switch
 # MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0.
 python3 "$ROOT/scripts/patch-mlx-lm-adapter-switch.py" "$VENV"
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-server-consumer-detokenize.patch
+fi
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
