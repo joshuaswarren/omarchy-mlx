@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+import random
 import unittest
 
 from omarchy_mlx.kv_stage12 import (
@@ -179,6 +180,33 @@ class TestBFloat16StagingRoundTrip(unittest.TestCase):
             self.assertLess(staging_nbytes(n), dense_nbytes(n))
         self.assertEqual(staging_nbytes(256), 384)
         self.assertEqual(dense_nbytes(256), 512)
+    def _pair_parity_bytes(self, words):
+        """Reference bytes from a carry-free big-int shift, independent of the
+        production walk: the words are one 12n-bit little-endian number."""
+        n = len(words)
+        value = 0
+        for i in range(n - 1, -1, -1):
+            value = (value << 12) | words[i]
+        return value.to_bytes((n * 12 + 7) // 8, "little")
+
+    def test_pack_words_matches_one_bigint_shift_at_odd_sizes(self):
+        rng = random.Random(20261225)
+        for n in (0, 1, 2, 3, 5, 8, 31, 64, 4095, 4097):
+            words = [rng.randrange(0, CODE_WORDS) for _ in range(n)]
+            self.assertEqual(pack_words(words), self._pair_parity_bytes(words), n)
+            self.assertEqual(unpack_words(pack_words(words), n), words, n)
+
+    def test_unpack_words_odd_tail_reads_two_bytes_not_one(self):
+        # a lone trailing word needs its high nibble from the next byte
+        words = [0xABC, 0xDEF]
+        packed = pack_words(words)
+        self.assertEqual(len(packed), 3)
+        self.assertEqual(unpack_words(packed, 2), words)
+        # truncating the tail byte loses the second word outright, old and new
+        with self.assertRaises(ValueError):
+            unpack_words(packed[:2], 2)
+        with self.assertRaises(ValueError):
+            unpack_words(packed[:1], 2)
 
 
 if __name__ == "__main__":
