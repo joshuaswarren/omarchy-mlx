@@ -1,0 +1,97 @@
+name: Metal batched RoPE A/B
+
+on:
+  pull_request:
+    paths:
+      - 'patches/mlx-metal-rope-batch16.patch'
+      - 'overlay/benchmarks/omarchy/metal/bench_rope_batch16.mm'
+      - 'scripts/prepare-mlx.sh'
+      - 'mlx.lock'
+      - '.github/workflows/metal-rope-batch.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  abba:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare and compile base and head kernel builds
+        id: build
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test "$BASE_SHA" != "$HEAD_SHA"
+          git cat-file -e "$BASE_SHA^{commit}" || git fetch --no-tags origin "$BASE_SHA"
+          git worktree add --detach "$RUNNER_TEMP/rope-base" "$BASE_SHA"
+          test "$(git -C "$RUNNER_TEMP/rope-base" rev-parse HEAD)" = "$BASE_SHA"
+          brew install coreutils findutils gpatch
+          mkdir -p "$RUNNER_TEMP/rope-tools" "$RUNNER_TEMP/rope-receipt"
+          ln -s "$(command -v gpatch)" "$RUNNER_TEMP/rope-tools/patch"
+          export PATH="$RUNNER_TEMP/rope-tools:$(brew --prefix coreutils)/libexec/gnubin:$(brew --prefix findutils)/libexec/gnubin:$PATH"
+          bash "$RUNNER_TEMP/rope-base/scripts/prepare-mlx.sh" > "$RUNNER_TEMP/rope-base-prepare.log" || { tail -80 "$RUNNER_TEMP/rope-base-prepare.log"; exit 1; }
+          bash scripts/prepare-mlx.sh > "$RUNNER_TEMP/rope-head-prepare.log" || { tail -80 "$RUNNER_TEMP/rope-head-prepare.log"; exit 1; }
+          for arm in base head; do
+            if [ "$arm" = base ]; then root="$RUNNER_TEMP/rope-base/.work/mlx"; else root="$GITHUB_WORKSPACE/.work/mlx"; fi
+            xcrun -sdk macosx metal -std=metal3.1 -fno-fast-math -Wno-c++17-extensions -Wno-c++20-extensions \
+              -I"$root" -c "$root/mlx/backend/metal/kernels/rope.metal" -o "$RUNNER_TEMP/rope-$arm.air"
+            xcrun -sdk macosx metallib "$RUNNER_TEMP/rope-$arm.air" -o "$RUNNER_TEMP/rope-$arm.metallib"
+          done
+          header=mlx/backend/metal/kernels/rope.metal
+          base_header="$RUNNER_TEMP/rope-base/.work/mlx/$header"
+          head_header="$GITHUB_WORKSPACE/.work/mlx/$header"
+          if cmp -s "$base_header" "$head_header"; then
+            echo 'changed=false' >> "$GITHUB_OUTPUT"
+          else
+            if cmp -s "$RUNNER_TEMP/rope-base.metallib" "$RUNNER_TEMP/rope-head.metallib"; then
+              echo 'Changed kernel source produced identical metallibs' >&2; exit 1
+            fi
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+          {
+            printf 'base_commit=%s\nhead_commit=%s\n' "$BASE_SHA" "$HEAD_SHA"
+            printf 'base_shader_sha256=%s\n' "$(sha256sum "$base_header" | cut -d' ' -f1)"
+            printf 'head_shader_sha256=%s\n' "$(sha256sum "$head_header" | cut -d' ' -f1)"
+            xcodebuild -version
+            sw_vers -productVersion
+            cd "$RUNNER_TEMP"
+            sha256sum rope-base.metallib rope-head.metallib
+          } | tee "$RUNNER_TEMP/rope-receipt/provenance.txt"
+          xcrun clang++ -std=c++20 -O3 -fobjc-arc -framework Foundation -framework Metal \
+            overlay/benchmarks/omarchy/metal/bench_rope_batch16.mm -o "$RUNNER_TEMP/bench_rope_batch16"
+      - name: Check batched RoPE bit parity including aliased output
+        shell: bash
+        run: |
+          cat "$RUNNER_TEMP/rope-receipt/provenance.txt"
+          "$RUNNER_TEMP/bench_rope_batch16" "$RUNNER_TEMP/rope-base.metallib" "$RUNNER_TEMP/rope-head.metallib" --test \
+            2>&1 | tee "$RUNNER_TEMP/rope-receipt/parity.txt"
+      - name: Measure matched GPU ABBA pairs after reopening device
+        if: steps.build.outputs.changed == 'true'
+        shell: bash
+        run: |
+          cat "$RUNNER_TEMP/rope-receipt/provenance.txt"
+          "$RUNNER_TEMP/bench_rope_batch16" "$RUNNER_TEMP/rope-base.metallib" "$RUNNER_TEMP/rope-head.metallib" --benchmark \
+            > "$RUNNER_TEMP/rope-receipt/pairs.csv" 2> "$RUNNER_TEMP/rope-receipt/summary.txt" || {
+              cat "$RUNNER_TEMP/rope-receipt/summary.txt"; exit 1;
+            }
+          cat "$RUNNER_TEMP/rope-receipt/summary.txt" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: metal-rope-batch16
+          path: ${{ runner.temp }}/rope-receipt/
