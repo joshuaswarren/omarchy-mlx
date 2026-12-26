@@ -226,6 +226,11 @@ def _stochastic_verify_tokens_sparse(
     return _verify_on_support(ids, logp, drafts, draft_accept_lps, limit)
 
 
+# Below this crossover, the per-row gather graph costs more than stacking.
+_DENSE_Q_MIN_VOCAB = 65_536
+_DENSE_Q_MIN_STACK_BYTES = 8 << 20
+
+
 def _q_at_and_sup(ids_k, d, draft_accept_lps_list):
     k = int(d.shape[1])
     if all(isinstance(q, SparseDraftQ) for q in draft_accept_lps_list):
@@ -265,6 +270,30 @@ def _q_at_and_sup(ids_k, d, draft_accept_lps_list):
         q_sup = mx.sum(mx.where(match, mx.exp(q_lp)[:, :, None, :], 0.0), axis=-1)
         return q_at, q_sup
     if not any(isinstance(q, SparseDraftQ) for q in draft_accept_lps_list):
+        batch = len(draft_accept_lps_list)
+        # The crossover is measured only on CPU. Preserve the GPU graph,
+        # where additional gather dispatches carry a different cost.
+        if batch > 1 and mx.default_device() == mx.cpu:
+            first = draft_accept_lps_list[0]
+            first = first if isinstance(first, mx.array) else first[0]
+            vocab = first.shape[-1]
+            if (
+                vocab >= _DENSE_Q_MIN_VOCAB
+                and batch * k * vocab * first.itemsize >= _DENSE_Q_MIN_STACK_BYTES
+            ):
+                # Only the proposed token and target support affect the packet.
+                # Gather them before stacking the batch-by-depth rows.
+                positions = mx.concatenate([d[:, :, None], ids_k], axis=-1)
+                selected = []
+                for q, ids in zip(draft_accept_lps_list, positions):
+                    if isinstance(q, mx.array):
+                        selected.append(mx.take_along_axis(q[:k], ids, axis=-1))
+                    else:
+                        selected.append(
+                            mx.stack([mx.take(row, cols) for row, cols in zip(q[:k], ids)])
+                        )
+                gathered = mx.stack(selected)
+                return gathered[:, :, 0], mx.exp(gathered[:, :, 1:].astype(mx.float32))
         q_rows = mx.stack([mx.stack(q[:k]) for q in draft_accept_lps_list])
         q_at = mx.take_along_axis(q_rows, d[:, :, None], axis=-1).squeeze(-1)
         q_sup = mx.exp(mx.take_along_axis(q_rows, ids_k, axis=-1).astype(mx.float32))

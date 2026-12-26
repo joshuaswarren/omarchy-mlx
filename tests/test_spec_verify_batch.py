@@ -48,6 +48,81 @@ class _S:
         return mx.random.categorical(out / t)
 
 
+def _stack_dense_q_reference(ids, drafts, q_rows):
+    full = mx.stack([mx.stack(q[: drafts.shape[1]]) for q in q_rows])
+    at = mx.take_along_axis(full, drafts[:, :, None], axis=-1).squeeze(-1)
+    support = mx.exp(mx.take_along_axis(full, ids, axis=-1).astype(mx.float32))
+    return at, support
+
+
+def _assert_same_bits(result, reference):
+    assert result.shape == reference.shape
+    assert result.dtype == reference.dtype
+    assert mx.array_equal(result.view(mx.uint8), reference.view(mx.uint8)).item()
+
+
+@pytest.fixture
+def cpu_dense_gather(monkeypatch):
+    previous = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    # Exercise the large-workload path with tiny, exact fixtures.
+    monkeypatch.setattr(sv, "_DENSE_Q_MIN_VOCAB", 1)
+    monkeypatch.setattr(sv, "_DENSE_Q_MIN_STACK_BYTES", 1)
+    try:
+        yield
+    finally:
+        mx.set_default_device(previous)
+
+
+@pytest.mark.parametrize("mixed_sparse", [False, True])
+def test_dense_acceptance_gathers_only_selected_values(mixed_sparse, cpu_dense_gather, monkeypatch):
+    # Include rows past the active verification depth, mixed dtypes and
+    # storage, repeated ids, and -inf / signed-zero log probabilities.
+    row = mx.array([0.0, -0.0, -float("inf"), -0.125, -0.25, -0.75, -2.0])
+    a = mx.stack([row, row[::-1], row]).astype(mx.bfloat16)
+    b = [row[::-1].astype(mx.float16), (row - 0.5).astype(mx.float16), row]
+    drafts = mx.array([[1, 6], [0, 2]], dtype=mx.int32)
+    ids = mx.array([[[2, 1, 2], [5, 4, 6]], [[0, 4, 1], [6, 2, 2]]])
+    if mixed_sparse:
+        # An equivalent sparse row with the whole sorted id set. The mixed
+        # path verifies each row independently and promotes on concatenate.
+        b = sv.SparseDraftQ(mx.broadcast_to(mx.arange(7), (3, 7)), mx.stack(b), 7)
+        q_at, q_sup = _stack_dense_q_reference(ids, drafts, [a, b.logq])
+    else:
+        q_at, q_sup = _stack_dense_q_reference(ids, drafts, [a, b])
+        stack = mx.stack
+
+        def stack_selected(rows):
+            assert all(row.shape[-1] <= ids.shape[-1] + 1 for row in rows)
+            return stack(rows)
+
+        monkeypatch.setattr(mx, "stack", stack_selected)
+    for result, reference in zip(sv._q_at_and_sup(ids, drafts, [a, b]), (q_at, q_sup)):
+        _assert_same_bits(result, reference)
+
+
+def test_dense_acceptance_preserves_seeded_verify_packet(cpu_dense_gather, monkeypatch):
+    target = mx.array([0.07, 0.18, 0.32, 0.43])
+    draft_q = mx.log(mx.array([0.1, 0.4, 0.2, 0.3]))
+    logits = mx.broadcast_to(mx.log(target), (2, 3, 4))
+    samplers = [_S(top_k=2), _S(top_k=3, temp=0.8)]
+    drafts = mx.array([[1, 2], [3, 0]], dtype=mx.int32)
+    dense = [mx.stack([draft_q, draft_q]), [draft_q, draft_q[::-1]]]
+
+    def packets():
+        for seed in (17, 43, 211):
+            mx.random.seed(seed)
+            packet, lp = sv.verify_stochastic_batch(samplers, logits, drafts, dense)
+            assert lp is None
+            mx.eval(packet)
+            yield packet
+
+    actual = list(packets())
+    monkeypatch.setattr(sv, "_q_at_and_sup", _stack_dense_q_reference)
+    for packet, reference in zip(actual, packets()):
+        _assert_same_bits(packet, reference)
+
+
 def test_batched_sparse_support_matches_per_row_mixed_params():
     mx.random.seed(41)
     logits = mx.random.normal((4, 5, 4096)).astype(mx.bfloat16) * 2.0

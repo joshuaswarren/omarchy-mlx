@@ -6,11 +6,11 @@ Subject: perf(speculative): batch sampled draft verification across
 
 Ported-from: f6f8c5190 upstream; conflicts resolved semantically (imports union; _stochastic_verify_tokens_sparse -> shared _sparse_support/_verify_on_support helpers; batched _verify_on_support_batch axis semantics; fused_batch rows -> _verify_stochastic_batch + m_arr anchors).
 ---
- omlx/patches/mlx_lm_mtp/batch_generator.py | 309 +++++++++++++++++----
+ omlx/patches/mlx_lm_mtp/batch_generator.py | 338 +++++++++++++++++----
  omlx/patches/mlx_lm_mtp/fused_batch.py     |  31 ++-
  omlx/utils/sampling.py                     |  32 +++
  tests/test_sampling.py                     | 233 ++++++++++++++++
- 4 files changed, 547 insertions(+), 58 deletions(-)
+ 4 files changed, 576 insertions(+), 58 deletions(-)
 
 diff --git a/omlx/patches/mlx_lm_mtp/batch_generator.py b/omlx/patches/mlx_lm_mtp/batch_generator.py
 index a6c96f89a..6929d91c0 100644
@@ -75,7 +75,7 @@ index a6c96f89a..6929d91c0 100644
  ):
      """``_stochastic_verify_tokens`` on the target's top-k support only.
  
-@@ -3847,72 +3888,246 @@ def _stochastic_verify_tokens_sparse(
+@@ -3847,72 +3888,275 @@ def _stochastic_verify_tokens_sparse(
      draft densities q are read at the needed ids, so no vocab-wide op runs
      after the top-k selection. The sampled distributions are unchanged.
      """
@@ -84,6 +84,11 @@ index a6c96f89a..6929d91c0 100644
 -    from omlx.utils.sampling import top_k_indices
 +    ids, logp = _sparse_support(combined_lp, [top_k], [sampler], normalize=normalize)
 +    return _verify_on_support(ids, logp, drafts, draft_accept_lps, limit)
++
++
++# Below this crossover, the per-row gather graph costs more than stacking.
++_DENSE_Q_MIN_VOCAB = 65_536
++_DENSE_Q_MIN_STACK_BYTES = 8 << 20
 +
 +
 +def _q_at_and_sup(ids_k, d, draft_accept_lps_list):
@@ -129,6 +134,30 @@ index a6c96f89a..6929d91c0 100644
 +        q_sup = mx.sum(mx.where(match, mx.exp(q_lp)[:, :, None, :], 0.0), axis=-1)
 +        return q_at, q_sup
 +    if not any(isinstance(q, SparseDraftQ) for q in draft_accept_lps_list):
++        batch = len(draft_accept_lps_list)
++        # The crossover is measured only on CPU. Preserve the GPU graph,
++        # where additional gather dispatches carry a different cost.
++        if batch > 1 and mx.default_device() == mx.cpu:
++            first = draft_accept_lps_list[0]
++            first = first if isinstance(first, mx.array) else first[0]
++            vocab = first.shape[-1]
++            if (
++                vocab >= _DENSE_Q_MIN_VOCAB
++                and batch * k * vocab * first.itemsize >= _DENSE_Q_MIN_STACK_BYTES
++            ):
++                # Only the proposed token and target support affect the packet.
++                # Gather them before stacking the batch-by-depth rows.
++                positions = mx.concatenate([d[:, :, None], ids_k], axis=-1)
++                selected = []
++                for q, ids in zip(draft_accept_lps_list, positions):
++                    if isinstance(q, mx.array):
++                        selected.append(mx.take_along_axis(q[:k], ids, axis=-1))
++                    else:
++                        selected.append(
++                            mx.stack([mx.take(row, cols) for row, cols in zip(q[:k], ids)])
++                        )
++                gathered = mx.stack(selected)
++                return gathered[:, :, 0], mx.exp(gathered[:, :, 1:].astype(mx.float32))
 +        q_rows = mx.stack([mx.stack(q[:k]) for q in draft_accept_lps_list])
 +        q_at = mx.take_along_axis(q_rows, d[:, :, None], axis=-1).squeeze(-1)
 +        q_sup = mx.exp(mx.take_along_axis(q_rows, ids_k, axis=-1).astype(mx.float32))
