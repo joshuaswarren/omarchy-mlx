@@ -34,8 +34,8 @@ def swiglu_step(x, gw, gs, gb, uw, us, ub, inds, lhs=None):
         u = mx.gather_qmm(x, uw, us, ub, lhs_indices=lhs, rhs_indices=inds, transpose=True, group_size=64, bits=4, mode="affine")
     return nn.silu(g) * u
 
-gw, gs, gb = make_q4(32, 512, 2048, 1)
-uw, us, ub = make_q4(32, 512, 2048, 2)
+gw, gs, gb = make_q4(32, 520, 2048, 1)
+uw, us, ub = make_q4(32, 520, 2048, 2)
 mx.random.seed(3)
 x1 = mx.random.normal((1, 1, 1, 1, 2048)).astype(mx.bfloat16)
 inds1 = mx.array([[[0, 5, 11, 17, 23, 29, 3, 14]]], dtype=mx.uint32)
@@ -55,6 +55,7 @@ print(json.dumps({
         env_off["MLX_OMARCHY_GATHER_QMM_SWIGLU"] = "0"
         env_on = os.environ.copy()
         env_on["MLX_OMARCHY_GATHER_QMM_SWIGLU"] = "1"
+        env_on["MLX_OMARCHY_MOE_Q4_ROWS4"] = "0"
         r_off = subprocess.run(
             [sys.executable, "-c", script],
             env=env_off,
@@ -73,6 +74,11 @@ print(json.dumps({
         d_on = json.loads(r_on.stdout)
         for k in d_off:
             self.assertEqual(d_off[k], d_on[k], f"0-ULP mismatch on {k}")
+        env_on["MLX_OMARCHY_MOE_Q4_ROWS4"] = "1"
+        tiled = subprocess.check_output(
+            [sys.executable, "-c", script], env=env_on, text=True, timeout=120,
+        )
+        self.assertEqual(json.loads(tiled), d_on, "4-row SwiGLU is not bit-exact")
 
     def test_plan_cache_arange_distinct_0ulp(self):
         try:

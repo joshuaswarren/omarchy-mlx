@@ -33,6 +33,7 @@
 #include "mlx/backend/omarchy/coopmat_select.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/gather_q4_moe_tile.h"
 #include "mlx/backend/omarchy/gather_tile_policy.h"
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
 #include "mlx/backend/omarchy/tape_index.h"
@@ -3520,6 +3521,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_GROUPED_RMSNORM_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_NORM_GATED_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_Q4_WSUM"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_MOE_Q4_ROWS4"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_Q4_MOE_EPI"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_WORD"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SWIGLU_PAIR_EXTRACT"));
@@ -16299,8 +16301,11 @@ bool dispatch_gather_qmm_swiglu_fold(
       return false;
     }
   }
-  const uint64_t wg_per_batch = (static_cast<uint64_t>(fold.n_dim) + 7u) / 8u;
-  const uint64_t total_wgs = static_cast<uint64_t>(fold.index_count) * wg_per_batch;
+  const bool swiglu_f16 = node.dtype() == float16;
+  const auto tile = gather_q4_swiglu_tile(
+      swiglu_f16, env_flag("MLX_OMARCHY_MOE_Q4_ROWS4"));
+  const uint64_t total_wgs =
+      static_cast<uint64_t>(fold.index_count) * tile.groups_per_item(fold.n_dim);
   const uint64_t max32 = std::numeric_limits<uint32_t>::max();
   if (total_wgs == 0u || total_wgs > max32 ||
       (x.offset() / 2u) > max32 || (gw.offset() / 4u) > max32 ||
@@ -16361,7 +16366,6 @@ bool dispatch_gather_qmm_swiglu_fold(
   // f16 twin keeps the same bindings/params layout (all u16 offsets are
   // dtype-agnostic). Default-on for f16; MLX_OMARCHY_GATHER_SWIGLU_F16=0 is
   // the kill switch (0-ULP vs unfused either way, so this only moves speed).
-  const bool swiglu_f16 = node.dtype() == float16;
   if (swiglu_f16) {
     const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_SWIGLU_F16");
     if (env != nullptr && env[0] == 0x30 && env[1] == 0x00) {
@@ -16369,8 +16373,7 @@ bool dispatch_gather_qmm_swiglu_fold(
     }
   }
   encoder.dispatch_compute(
-      swiglu_f16 ? ComputeKernel::GatherQmmQ4W2R2S8SwigluF16
-                 : ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16,
+      tile.kernel,
       bindings,
       params,
       std::min(wgs, kMaxComputeGroupCountX),
@@ -16543,10 +16546,10 @@ bool dispatch_gather_qmm_wsum_fold(
     ij_off = static_cast<uint32_t>(ij_ptr->offset() / 2u);
     ij_stride = ij_ptr->size() == fold.hc_streams ? 0u : fold.hc_streams;
   }
-  const uint64_t cols_per_wg = use_moe_epi ? 8u : 16u;
-  const uint64_t wg_per_tok =
-      (static_cast<uint64_t>(fold.n_dim) + cols_per_wg - 1u) / cols_per_wg;
-  const uint64_t total_wgs = static_cast<uint64_t>(fold.m_tokens) * wg_per_tok;
+  const auto tile = gather_q4_wsum_tile(
+      fold.is_f16, env_flag("MLX_OMARCHY_MOE_Q4_ROWS4"), use_moe_epi);
+  const uint64_t total_wgs =
+      static_cast<uint64_t>(fold.m_tokens) * tile.groups_per_item(fold.n_dim);
   if (total_wgs == 0u || total_wgs > max32 ||
       (x.offset() / 2u) > max32 || (w.offset() / 4u) > max32 ||
       (s.offset() / 2u) > max32 || (b.offset() / 2u) > max32 ||
@@ -16645,7 +16648,7 @@ bool dispatch_gather_qmm_wsum_fold(
         binding(*hy_ptr),
         binding(*ij_ptr)};
     encoder.dispatch_compute(
-        ComputeKernel::GatherQmmQ4W2R2S4MoeEpiBF16,
+        tile.kernel,
         epi_bindings,
         params,
         std::min(wgs, kMaxComputeGroupCountX),
@@ -16662,8 +16665,7 @@ bool dispatch_gather_qmm_wsum_fold(
         binding(rhs),
         binding(scores)};
     encoder.dispatch_compute(
-        fold.is_f16 ? ComputeKernel::GatherQmmQ4W2R2S8WsumF16
-                    : ComputeKernel::GatherQmmQ4W2R2S8WsumBF16,
+        tile.kernel,
         bindings,
         params,
         std::min(wgs, kMaxComputeGroupCountX),
