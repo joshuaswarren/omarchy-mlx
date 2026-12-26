@@ -118,15 +118,22 @@ class DSparkAttention(nn.Module):
     """Qwen3-style GQA attention whose K/V is ``cat(context_kv, block_kv)``.
 
     Context K/V rows (projected fused target-hidden taps) are appended by
-    ``observe`` at their absolute rope positions and kept per layer; block
-    rows are re-projected every draft call and never cached.
+    ``observe`` at their absolute rope positions into a pre-allocated
+    step-grown buffer (``kv_step`` tokens per allocation) so neither
+    ``observe`` nor ``block`` reallocates or copies the whole context cache
+    on every draft round. Block rows write into the scratch tail past
+    ``_offset`` and are overwritten by the next ``observe``.
     """
+
+    KV_STEP = 256
 
     def __init__(self, args: DSparkArgs):
         super().__init__()
         self.n_heads = args.num_attention_heads
         self.n_kv = args.num_key_value_heads
         self.head_dim = args.head_dim
+        self.block_size = args.block_size
+        self.kv_step = self.KV_STEP
         self.scale = self.head_dim**-0.5
         self.q_proj = nn.Linear(args.hidden_size, self.n_heads * self.head_dim, bias=args.attention_bias)
         self.k_proj = nn.Linear(args.hidden_size, self.n_kv * self.head_dim, bias=args.attention_bias)
@@ -137,18 +144,43 @@ class DSparkAttention(nn.Module):
         self.rope = nn.RoPE(self.head_dim, traditional=True, base=args.rope_theta)
         self._ck = None
         self._cv = None
+        self._offset = 0
+
+    def reset(self):
+        self._ck = None
+        self._cv = None
+        self._offset = 0
+
+    def _ensure_capacity(self, needed: int, dtype):
+        if self._ck is not None and self._ck.shape[2] >= needed:
+            return
+        step = self.kv_step
+        new_cap = ((needed + step - 1) // step) * step
+        if self._ck is None:
+            shape = (1, self.n_kv, new_cap, self.head_dim)
+            self._ck = mx.zeros(shape, dtype=dtype)
+            self._cv = mx.zeros(shape, dtype=dtype)
+        else:
+            pad = new_cap - self._ck.shape[2]
+            pad_shape = (1, self.n_kv, pad, self.head_dim)
+            self._ck = mx.concatenate([self._ck, mx.zeros(pad_shape, dtype=self._ck.dtype)], axis=2)
+            self._cv = mx.concatenate([self._cv, mx.zeros(pad_shape, dtype=self._cv.dtype)], axis=2)
 
     def observe(self, ctx: mx.array, pos0: int):
         """Append ``ctx`` [rows, hidden] fused features as context K/V at positions pos0..pos0+rows-1."""
         rows = ctx.shape[0]
+        if rows == 0:
+            return
         k = self.k_norm(self.k_proj(ctx).reshape(rows, self.n_kv, self.head_dim)).transpose(1, 0, 2)[None]
         v = self.v_proj(ctx).reshape(rows, self.n_kv, self.head_dim).transpose(1, 0, 2)[None]
         k = self.rope(k.astype(mx.float32), offset=pos0).astype(v.dtype)
-        if self._ck is None:
-            self._ck, self._cv = k, v
-        else:
-            self._ck = mx.concatenate([self._ck, k], axis=2)
-            self._cv = mx.concatenate([self._cv, v], axis=2)
+        start = self._offset
+        end = start + rows
+        # Reserve block_size scratch headroom past end so the next block() avoids growing/copying.
+        self._ensure_capacity(end + self.block_size, v.dtype)
+        self._ck[:, :, start:end, :] = k
+        self._cv[:, :, start:end, :] = v
+        self._offset = end
 
     def block(self, x: mx.array, pos0: int) -> mx.array:
         """Bidirectional attention for the [anchor | MASK*] noise block: every block row attends all context + all block rows."""
@@ -158,9 +190,19 @@ class DSparkAttention(nn.Module):
         v = self.v_proj(x).reshape(1, B, self.n_kv, self.head_dim).transpose(0, 2, 1, 3)
         q = self.rope(q.astype(mx.float32), offset=pos0).astype(x.dtype)
         k = self.rope(k.astype(mx.float32), offset=pos0).astype(x.dtype)
-        if self._ck is not None:
-            k = mx.concatenate([self._ck, k], axis=2)
-            v = mx.concatenate([self._cv, v], axis=2)
+        if self._offset > 0 and self._ck is not None:
+            n = self._offset
+            if (k.dtype == self._ck.dtype or self._ck.dtype == mx.float32) and (
+                v.dtype == self._cv.dtype or self._cv.dtype == mx.float32
+            ):
+                self._ensure_capacity(n + B, self._ck.dtype)
+                self._ck[:, :, n : n + B, :] = k.astype(self._ck.dtype) if k.dtype != self._ck.dtype else k
+                self._cv[:, :, n : n + B, :] = v.astype(self._cv.dtype) if v.dtype != self._cv.dtype else v
+                k = self._ck[:, :, : n + B, :]
+                v = self._cv[:, :, : n + B, :]
+            else:
+                k = mx.concatenate([self._ck[:, :, :n, :], k], axis=2)
+                v = mx.concatenate([self._cv[:, :, :n, :], v], axis=2)
         o = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
         return self.o_proj(o.transpose(0, 2, 1, 3).reshape(1, B, -1))
 
@@ -255,8 +297,7 @@ class DSparkDraft(nn.Module):
 
     def reset(self):
         for layer in self.layers:
-            layer.self_attn._ck = None
-            layer.self_attn._cv = None
+            layer.self_attn.reset()
 
     def observe(self, taps: mx.array, pos0: int):
         """Commit target-hidden taps [rows, len(target_layer_ids), hidden] into the context K/V ring."""
@@ -288,16 +329,18 @@ class DSparkDraft(nn.Module):
             # Capped draft vocab: score and argmax on the first
             # ``vocab_size`` rows; those ids are already global target ids.
             base = base[..., : self.args.vocab_size]
+        if self.markov_head is None:
+            top = mx.argmax(base[: self.block_size], axis=-1).tolist()
+            return [sl.decode(int(j)) if use_sl else int(j) for j in top]
         prev = anchor_id
         proposals = []
         for i in range(self.block_size):
             logits = base[i]
-            if self.markov_head is not None:
-                bias = sl.markov_bias(prev) if use_sl else None
-                if bias is not None:
-                    logits = logits + bias
-                elif prev < self.args.vocab_size:
-                    logits = logits + self.markov_head.bias(prev)
+            bias = sl.markov_bias(prev) if use_sl else None
+            if bias is not None:
+                logits = logits + bias
+            elif prev < self.args.vocab_size:
+                logits = logits + self.markov_head.bias(prev)
             j = int(mx.argmax(logits))
             proposals.append(sl.decode(j) if use_sl else j)
             prev = proposals[-1]

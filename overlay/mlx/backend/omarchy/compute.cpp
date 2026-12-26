@@ -642,6 +642,11 @@
 #include "sdpa_decode_split_p1_g4.h"
 #include "sdpa_decode_split_p1_g8.h"
 #include "sdpa_decode_split_p1_seg_g4.h"
+#include "sdpa_decode_shared_prefix.h"
+#include "sdpa_decode_private_tail_hd64_g4.h"
+#include "sdpa_decode_private_tail_hd128_g3.h"
+#include "sdpa_decode_private_tail_hd128_g4.h"
+#include "sdpa_decode_shared_merge_hd64.h"
 #include "sdpa_decode_split_p1_g1_qrope.h"
 #include "sdpa_decode_split_p1_g2_qrope.h"
 #include "sdpa_decode_split_p1_g4_qrope.h"
@@ -1892,6 +1897,11 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitP1VBk64R4BF16Hd128Qrope:
     case ComputeKernel::SdpaDecodeSplitP1MR4BF16Hd128:
     case ComputeKernel::SdpaDecodeSplitP1SegR4BF16Hd128:
+    case ComputeKernel::SdpaDecodeSharedPrefix:
+    case ComputeKernel::SdpaDecodePrivateTailHd64R4:
+    case ComputeKernel::SdpaDecodePrivateTailHd128R3:
+    case ComputeKernel::SdpaDecodePrivateTailHd128R4:
+    case ComputeKernel::SdpaDecodeSharedMergeHd64:
     case ComputeKernel::SdpaDecodeSplitP1R1BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitP1R2BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitP1R4BF16Hd256:
@@ -4514,6 +4524,16 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitP1SegR4BF16Hd128:
       return {
           sdpa_decode_split_p1_seg_g4, sdpa_decode_split_p1_seg_g4_size};
+    case ComputeKernel::SdpaDecodeSharedPrefix:
+      return {sdpa_decode_shared_prefix, sdpa_decode_shared_prefix_size};
+    case ComputeKernel::SdpaDecodePrivateTailHd64R4:
+      return {sdpa_decode_private_tail_hd64_g4, sdpa_decode_private_tail_hd64_g4_size};
+    case ComputeKernel::SdpaDecodePrivateTailHd128R3:
+      return {sdpa_decode_private_tail_hd128_g3, sdpa_decode_private_tail_hd128_g3_size};
+    case ComputeKernel::SdpaDecodePrivateTailHd128R4:
+      return {sdpa_decode_private_tail_hd128_g4, sdpa_decode_private_tail_hd128_g4_size};
+    case ComputeKernel::SdpaDecodeSharedMergeHd64:
+      return {sdpa_decode_shared_merge_hd64, sdpa_decode_shared_merge_hd64_size};
     case ComputeKernel::SdpaDecodeOnedispBF16Hd128:
       return {sdpa_decode_onedisp_bf16_hd128, sdpa_decode_onedisp_bf16_hd128_size};
     case ComputeKernel::SdpaDecodeSplitP1R1BF16Hd256:

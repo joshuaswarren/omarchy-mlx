@@ -36924,6 +36924,148 @@ void ScaledDotProductAttention::eval_gpu(
       return a.strides()[0] >= 0 && a.strides()[1] >= 0 &&
           a.strides()[2] >= 0 && a.strides()[3] == 1;
     };
+    // WB #386: one 8-agent tile per KV head and prefix block. Two tiles
+    // for 16 agents address the same prefix bytes (available for L2 reuse).
+    constexpr uint32_t kSharedBlock = 64u;
+    constexpr uint32_t kSharedBytes = 29u * 1024u;
+    constexpr uint32_t kAgentsPerTile = 8u;
+    const bool shared_mode =
+        decode_path_override("MLX_OMARCHY_SDPA_SHARED_PREFIX") == 1;
+    const bool shared_shape =
+        (batch == 8 || batch == 16) && q_len == 1 && head_dim == v_dim &&
+        ((head_dim == 64 && repeats == 4) ||
+         (head_dim == 128 && (repeats == 3 || repeats == 4))) &&
+        pk.shape(0) == batch && pv.shape(0) == batch &&
+        pk.shape(1) == kv_heads && pv.shape(1) == kv_heads &&
+        pk.shape(3) == head_dim && pv.shape(3) == v_dim &&
+        pv.shape(2) == p_len && p_len > 0;
+    constexpr VkSubgroupFeatureFlags kSharedFeatures =
+        VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+    const auto& shared_hw = encoder.device().hardware_capabilities();
+    if (shared_mode && shared_shape &&
+        (decode_env == nullptr || std::strcmp(decode_env, "0") != 0) &&
+        decode_path_override("MLX_OMARCHY_SDPA_DECODE_SPLIT") != 0 &&
+        !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
+        decode_caps.cooperative_matrix_f32_8 &&
+        shared_hw.cooperative_matrix_f32_8 &&
+        decode_caps.subgroup_size == 32u && shared_hw.subgroup_size == 32u &&
+        decode_caps.max_compute_work_group_invocations >= 128u &&
+        decode_caps.max_compute_work_group_size[0] >= 128u &&
+        decode_caps.max_compute_shared_memory_size >= kSharedBytes &&
+        (decode_caps.subgroup_operations & kSharedFeatures) == kSharedFeatures &&
+        decode_caps.storage_buffer_16bit_access && decode_caps.shader_int16 &&
+        (q.dtype() == float16 || q.dtype() == bfloat16) &&
+        pk.dtype() == q.dtype() && pv.dtype() == q.dtype() &&
+        !has_sinks_ && !do_causal_ && !output_logsumexp_ &&
+        encoder.device().compute().binding_limit() >= 4u &&
+        seg_strides_ok(q) && seg_strides_ok(k) && seg_strides_ok(v) &&
+        seg_strides_ok(pk) && seg_strides_ok(pv) &&
+        pk.strides()[0] == 0 && pv.strides()[0] == 0 &&
+        (k_len == 0 ||
+         (k.offset() % 16u == 0 &&
+          (k.strides()[0] | k.strides()[1] | k.strides()[2]) % 8u == 0)) &&
+        omarchy::find_sdpa_split_qrope(out, s) == nullptr) {
+      const uint64_t prefix_blocks =
+          (static_cast<uint64_t>(p_len) + kSharedBlock - 1u) / kSharedBlock;
+      const uint64_t tail_blocks =
+          (static_cast<uint64_t>(k_len) + kSegBlock - 1u) / kSegBlock;
+      const uint64_t blocks = prefix_blocks + tail_blocks;
+      const uint64_t rows = static_cast<uint64_t>(batch) * heads;
+      const uint64_t grid_cap = omarchy::kMaxComputeGroupCountX;
+      // The shaders index each binding in elements. Check the physical
+      // strided extent (not the logical size of a broadcast prefix).
+      auto view_fits = [&](const array& a) {
+        if (a.size() == 0) {
+          return true;
+        }
+        uint64_t span = a.shape(3);
+        for (int i = 0; i < 3; ++i) {
+          const auto stride = static_cast<uint64_t>(a.strides()[i]);
+          if (stride > std::numeric_limits<uint32_t>::max()) {
+            return false;
+          }
+          span += stride * static_cast<uint64_t>(a.shape(i) - 1);
+        }
+        return a.offset() % a.itemsize() == 0 &&
+            omarchy::compute_index_span_fits(a.offset() / a.itemsize(), span) &&
+            binding(a).range <= decode_caps.max_storage_buffer_range;
+      };
+      if (rows <= grid_cap && prefix_blocks <= grid_cap &&
+          tail_blocks <= grid_cap && view_fits(q) && view_fits(pk) &&
+          view_fits(pv) && view_fits(k) && view_fits(v)) {
+        const uint64_t scratch_floats = rows * blocks * (head_dim + 4u);
+        if (scratch_floats <= std::numeric_limits<int>::max() &&
+            scratch_floats * sizeof(float) <= decode_caps.max_storage_buffer_range) {
+          using K = omarchy::ComputeKernel;
+          const bool f16 = q.dtype() == float16;
+          omarchy::ComputeParams p;
+          p.count = checked_u32(out.size(), tag, out);
+          p.matrix_m = heads;
+          p.matrix_n = kv_heads;
+          p.reduce_size = head_dim;
+          p.dims = static_cast<uint32_t>(blocks);
+          p.flags = f16 ? 1u : 0u;
+          p.alpha = scale_;
+          p.lhs_offset = checked_item_offset(q, 0, tag, out);
+          p.shape[0] = static_cast<uint32_t>(q.strides()[1]);
+          auto set_kv = [&](const array& key, const array& value) {
+            p.matrix_k = key.shape(2);
+            p.rhs_offset = checked_item_offset(key, 0, tag, out);
+            p.aux_offset = checked_item_offset(value, 0, tag, out);
+            p.shape[1] = static_cast<uint32_t>(key.strides()[1]);
+            p.shape[2] = static_cast<uint32_t>(key.strides()[2]);
+            p.in_strides[1] = static_cast<uint32_t>(value.strides()[1]);
+            p.in_strides[2] = static_cast<uint32_t>(value.strides()[2]);
+            p.in_strides[3] = 1u;
+          };
+          array scratch(
+              Shape{static_cast<int>(scratch_floats)}, float32, nullptr, {});
+          scratch.set_data(allocate_omarchy(scratch.nbytes()));
+          out.set_data(allocate_omarchy(out.nbytes()));
+          encoder.add_temporary(scratch);
+          set_kv(pk, pv);
+          p.shape[3] = static_cast<uint32_t>(q.strides()[0]);
+          encoder.dispatch_compute(
+              K::SdpaDecodeSharedPrefix,
+              std::array{binding(q), binding(pk), binding(pv), binding(scratch)},
+              p,
+              batch / kAgentsPerTile,
+              kv_heads,
+              static_cast<uint32_t>(prefix_blocks));
+          if (tail_blocks != 0) {
+            set_kv(k, v);
+            p.shape[3] = 1u;
+            p.operation = static_cast<uint32_t>(prefix_blocks);
+            p.lhs_size = static_cast<uint32_t>(q.strides()[0]);
+            p.rhs_size = static_cast<uint32_t>(k.strides()[0]);
+            p.aux_size = static_cast<uint32_t>(v.strides()[0]);
+            const auto tail = head_dim == 64 ? K::SdpaDecodePrivateTailHd64R4
+                : repeats == 3 ? K::SdpaDecodePrivateTailHd128R3
+                               : K::SdpaDecodePrivateTailHd128R4;
+            encoder.dispatch_compute(
+                tail,
+                std::array{binding(q), binding(k), binding(v), binding(scratch)},
+                p,
+                kv_heads,
+                static_cast<uint32_t>(tail_blocks),
+                batch);
+          }
+          // Pass 2 derives the number of partials from matrix_k in
+          // 128-key units; partial records themselves do not encode size.
+          p.matrix_k = static_cast<uint32_t>(blocks) * kSegBlock;
+          p.output_offset = checked_item_offset(out, out.size(), tag, out);
+          const auto merge = head_dim == 64 ? K::SdpaDecodeSharedMergeHd64
+              : f16 ? K::SdpaDecodeSplitP2F16Hd128
+                    : K::SdpaDecodeSplitP2BF16Hd128;
+          encoder.dispatch_compute(
+              merge,
+              std::array{binding(scratch), binding(out)},
+              p,
+              static_cast<uint32_t>(rows));
+          return;
+        }
+      }
+    }
     const uint32_t pk_item_off =
         seg_strides_ok(pk) ? checked_item_offset(pk, pk.size(), tag, out) : 0u;
     const uint32_t pv_item_off =

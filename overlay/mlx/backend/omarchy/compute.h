@@ -3377,6 +3377,12 @@ enum class ComputeKernel : uint16_t {
   // norm_add_norm.comp: RMSNorm + residual add (+ next RMSNorm) in one dispatch.
   NormAddBF16,
   NormAddNormBF16,
+  // WB #386: eight-agent 8x8 cooperative prefix, private tail, split merge.
+  SdpaDecodeSharedPrefix,
+  SdpaDecodePrivateTailHd64R4,
+  SdpaDecodePrivateTailHd128R3,
+  SdpaDecodePrivateTailHd128R4,
+  SdpaDecodeSharedMergeHd64,
   DequantKvPagesBF16,
   Count,
 };
