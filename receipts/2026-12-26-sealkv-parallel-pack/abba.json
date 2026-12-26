@@ -1,0 +1,167 @@
+{
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 3090",
+    "driver": "595.112.07",
+    "vulkan_api": "1.4.329",
+    "vbios": "94.02.42.C0.10",
+    "kernel": "6.8.0-155-generic",
+    "mesa": "not used (NVIDIA ICD)",
+    "memory": "device-local, host-visible, host-coherent VRAM"
+  },
+  "a": {
+    "commit": "7fbeee0313f4b7413b23c774ff266dcf89b2ca8d",
+    "sha256_spirv": "d7a2bfc32a50a8832d76da2673e96a8c03a2ddc1db471d240cf0319158fc4c31"
+  },
+  "b": {
+    "commit": "940c8b6527773e588949ec980eaed40f4b972cc2",
+    "sha256_spirv": "66eff0408fa803b95be39462246de7e701f73232e24f50d82c31bba96b9435c1"
+  },
+  "build": [
+    "git show 7fbeee0313f4b7413b23c774ff266dcf89b2ca8d:overlay/mlx/backend/omarchy/shaders/sealkv_seal_blocks_bf16.comp > a.comp",
+    "git show 940c8b6527773e588949ec980eaed40f4b972cc2:overlay/mlx/backend/omarchy/shaders/sealkv_seal_blocks_bf16.comp > b.comp",
+    "glslc -O --target-env=vulkan1.3 a.comp -o a.spv",
+    "glslc -O --target-env=vulkan1.3 b.comp -o b.spv",
+    "sha256sum a.spv b.spv",
+    "g++ -std=c++20 -O2 receipts/2026-12-26-sealkv-parallel-pack/bench.cpp -l:libvulkan.so.1 -o seal",
+    "export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json"
+  ],
+  "glslc": "2026.4",
+  "workload": "Synthetic BF16 KV; no model weights. MT19937 seed 1337, block_size=16; pattern 3 has two batches, three padding rows per head and a seven-element input offset.",
+  "timing": "8 warmup dispatches per arm, then nine ABBA rounds per case. Same device, buffers, push constants and SPIR-V toolchain. Vulkan compute dispatch plus its dependency barrier; host allocation, pipeline creation, upload and queue submission excluded. Medians over per-round arm means; speedup is the median of paired ratios.",
+  "thermal": {
+    "procedure": "Idle check before timing; warmed each arm. No clocks forced. Record nvidia-smi temperature and P-state before and after the sweep.",
+    "before": "NVIDIA GeForce RTX 3090, 595.112.07, 94.02.42.C0.10, 52, P8, 210 MHz, 0 %",
+    "after": "NVIDIA GeForce RTX 3090, 595.112.07, 94.02.42.C0.10, 57, P2, 1725 MHz, 57 %"
+  },
+  "dispatch": "Direct vkCmdDispatch(ceil(N/16), B*H, 1) of the embedded production shader source, local size 128. No MLX graph or other kernels in the timed interval.",
+  "device_reopen": "Fresh Vulkan instance, device and queue for every case; all cases created and destroyed them successfully.",
+  "cases": [
+    {
+      "shape_bhnd": [
+        1,
+        8,
+        16,
+        128
+      ],
+      "group_size": 64,
+      "bits": 4,
+      "pattern": 0,
+      "command": "./seal 128 16 64 4 a.spv 9 128 0 b.spv",
+      "matched_bytes": 11264,
+      "median_a_us": 19.07,
+      "median_b_us": 7.291,
+      "median_paired_speedup": 2.616,
+      "wins": 9,
+      "us_per_dispatch_abba": [
+        [19.0862, 7.29225, 7.2885, 19.0715],
+        [19.0695, 7.28875, 7.29375, 19.0685],
+        [19.0725, 7.2935, 7.287, 19.0697],
+        [19.074, 7.29125, 7.29325, 19.0693],
+        [19.072, 7.29025, 7.2915, 19.0673],
+        [19.0742, 7.29275, 7.2945, 19.0665],
+        [19.0637, 7.294, 7.29275, 19.069],
+        [19.0703, 7.28825, 7.2915, 19.0693],
+        [19.071, 7.28675, 7.293, 19.0682]
+      ]
+    },
+    {
+      "shape_bhnd": [
+        2,
+        8,
+        256,
+        128
+      ],
+      "group_size": 64,
+      "bits": 4,
+      "pattern": 3,
+      "command": "./seal 128 256 64 4 a.spv 9 72 3 b.spv",
+      "matched_bytes": 360448,
+      "median_a_us": 20.927,
+      "median_b_us": 10.174,
+      "median_paired_speedup": 2.056,
+      "wins": 9,
+      "us_per_dispatch_abba": [
+        [20.9338, 10.192, 10.1716, 20.9271],
+        [20.9249, 10.1822, 10.1773, 20.932],
+        [20.9209, 10.1782, 10.1693, 20.9227],
+        [20.9151, 10.1689, 10.172, 20.9293],
+        [20.9311, 10.1649, 10.1609, 20.9249],
+        [20.9178, 10.176, 10.1769, 20.9236],
+        [20.9333, 10.164, 10.1742, 20.92],
+        [20.9244, 10.172, 10.1711, 20.9302],
+        [20.9196, 10.1836, 10.1764, 20.9258]
+      ]
+    },
+    {
+      "shape_bhnd": [
+        1,
+        8,
+        2048,
+        256
+      ],
+      "group_size": 64,
+      "bits": 8,
+      "pattern": 0,
+      "command": "./seal 256 2048 64 8 a.spv 9 48 0 b.spv",
+      "matched_bytes": 4980736,
+      "median_a_us": 105.501,
+      "median_b_us": 57.544,
+      "median_paired_speedup": 1.833,
+      "wins": 9,
+      "us_per_dispatch_abba": [
+        [105.355, 57.578, 57.634, 105.869],
+        [105.072, 57.506, 57.586, 105.359],
+        [105.383, 57.5753, 57.608, 105.697],
+        [105.235, 57.4453, 57.6047, 105.183],
+        [105.315, 57.5153, 57.5733, 105.687],
+        [105.505, 57.682, 57.4913, 105.692],
+        [104.968, 57.618, 57.4133, 105.331],
+        [105.317, 57.4733, 57.388, 105.816],
+        [104.359, 57.5327, 57.3993, 104.647]
+      ]
+    },
+    {
+      "shape_bhnd": [
+        1,
+        8,
+        2048,
+        256
+      ],
+      "group_size": 32,
+      "bits": 4,
+      "pattern": 0,
+      "command": "./seal 256 2048 32 4 a.spv 9 48 0 b.spv",
+      "matched_bytes": 3145728,
+      "median_a_us": 67.173,
+      "median_b_us": 60.134,
+      "median_paired_speedup": 1.117,
+      "wins": 9,
+      "us_per_dispatch_abba": [
+        [67.136, 60.1967, 59.942, 67.2353],
+        [67.0933, 60.124, 60.182, 67.2533],
+        [67.2927, 60.2587, 60.1627, 67.1407],
+        [67.2427, 60.3267, 60.0787, 67.1327],
+        [67.1747, 60.1353, 60.1333, 67.1873],
+        [67.1213, 60.066, 60.0127, 67.148],
+        [67.176, 60.198, 60.1207, 67.036],
+        [67.02, 60.25, 59.9733, 66.966],
+        [67.188, 60.0147, 60.146, 67.0533]
+      ]
+    }
+  ],
+  "parity": {
+    "cases": 126,
+    "matched_bytes": 4415488,
+    "result": "No bit differences in packed codes, scales, biases or block means.",
+    "command": "for d in 64 128 256; do for g in 32 64; do for b in 2 4 8; do for p in 0 1 2 3 4 5 6; do ./seal \"$d\" 32 \"$g\" \"$b\" a.spv 0 1 \"$p\" b.spv || exit 1; done; done; done; done",
+    "patterns": [
+      "random plus channel ramp",
+      "constant negative",
+      "alternating signed zero",
+      "random padded and offset",
+      "small finite",
+      "large finite",
+      "sparse infinities and NaNs"
+    ]
+  }
+}
