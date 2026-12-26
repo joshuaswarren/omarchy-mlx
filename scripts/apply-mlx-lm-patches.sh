@@ -121,6 +121,7 @@ SERIES_PATCHES=(
   mlx-lm-sealkv.patch
   mlx-lm-twoseg-kv.patch
   mlx-lm-twoseg-sealkv.patch
+  mlx-lm-prefill-sdpa-tiles.patch
   mlx-lm-prefill-keep-cache.patch
   mlx-lm-prefill-keep-cache-b60.patch
   mlx-lm-nested-cachelist-uniform-quant.patch
@@ -800,6 +801,17 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
 else
   echo "twoseg-kv: 0.32 series only; skipped on $SERIES"
 fi
+# Chunked prefill attention: base.py's dense scaled_dot_product_attention
+# route materializes B*H*L*S f32 scores in one call (~64 GiB at 32Kx32K/16
+# heads), so long prefill can exhaust memory. Opted-in dense serving calls
+# can use mlx_lm.omarchy_prefill_sdpa: query x key tiles merged with
+# an online softmax in f32, tile sizes from a per-device measured cache
+# (MLX_OMARCHY_PREFILL_QTILE/KVTILE overrides,
+# scripts/bench_prefill_sdpa_tiles.py --autotune populates it). Both
+# series; the 0.32 hunks anchor on the post-sealkv hook, the 0.31.3 hunks
+# on the bare else branch -- so this applies after twoseg-kv.
+# MLX_OMARCHY_PREFILL_CHUNK=1 opts in; cacheless training stays upstream.
+apply mlx-lm-prefill-sdpa-tiles.patch
 # Prefill keeps the allocator cache between chunks: mx.clear_cache() after every
 # chunk returned the chunk's scratch to the system (37 to 148 ms per call on
 # Inkling-2-Mini, G17C), and the next chunk allocated it again. The last chunk
@@ -825,7 +837,8 @@ apply mlx-lm-inkling2-dflash2.patch
 apply mlx-lm-dflash2-tree.patch
 # Keep request policies shared between the two generator APIs.
 cp "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
-   "$ROOT/scripts/omarchy_drafter.py" "$SITE/mlx_lm/"
+   "$ROOT/scripts/omarchy_drafter.py" "$ROOT/scripts/omarchy_prefill_sdpa.py" \
+   "$SITE/mlx_lm/"
 apply mlx-lm-maya.patch
 # Opt-in GPU-resident suffix corpus, using the existing single-sequence verifier.
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
