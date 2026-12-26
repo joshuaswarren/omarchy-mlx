@@ -21,9 +21,52 @@ import sys
 
 import numpy as np
 
+_SHIFTS16 = np.arange(16, dtype=np.uint32) * 2  # lane index -> code bit offset
+# Per-row-chunk element budget for the unpacked intermediates: ~256k lanes
+# keeps the widened arrays inside cache instead of streaming main memory.
+_CHUNK_ELEMS = 1 << 18
+
 
 def dequant_affine(weight, scales, biases, group=64, bits=4):
     """MLX affine layout -> f32 [V, K]. Packs 32 // bits codes/word, LSB first."""
+    if bits not in (2, 4, 8):
+        raise ValueError(f"unsupported affine bitwidth: {bits} (expected 2, 4, or 8)")
+    if group <= 0:
+        raise ValueError(f"group size must be positive, got {group}")
+    weight = np.asarray(weight, np.uint32)
+    scales = np.asarray(scales, np.float32)
+    biases = np.asarray(biases, np.float32)
+    if weight.ndim != 2 or scales.ndim != 2 or biases.ndim != 2:
+        raise ValueError("weight, scales, and biases must be 2D arrays")
+    V, words = weight.shape
+    per_word = 32 // bits
+    mask = (1 << bits) - 1
+    K = words * per_word
+    if K == 0 or K % group != 0:
+        raise ValueError(f"K={K} must be a positive multiple of group={group}")
+    expected_groups = (V, K // group)
+    if scales.shape != expected_groups or biases.shape != expected_groups:
+        raise ValueError(
+            f"scales {scales.shape} and biases {biases.shape} must match {expected_groups}")
+    # Column k lives at lane (k % per_word) of word (k // per_word): one
+    # broadcast shift/mask unpacks all lanes, reshape orders them row-major.
+    # Row chunks keep the unpacked lane array cache-resident at large V.
+    shifts = np.arange(per_word, dtype=np.uint32) * bits
+    W = np.empty((V, K), np.float32)
+    rows_per = max(1, _CHUNK_ELEMS // K)
+    for v0 in range(0, V, rows_per):
+        nv = min(rows_per, V - v0)
+        c = (weight[v0 : v0 + nv, :, None] >> shifts) & np.uint32(mask)
+        c = c.reshape(nv, K // group, group)
+        W[v0 : v0 + nv] = (
+            c.astype(np.float32) * scales[v0 : v0 + nv, :, None]
+            + biases[v0 : v0 + nv, :, None]
+        ).reshape(nv, K)
+    return W
+
+
+def _dequant_affine_ref(weight, scales, biases, group=64, bits=4):
+    """Original per-column loop; kept as the parity oracle."""
     if bits not in (2, 4, 8):
         raise ValueError(f"unsupported affine bitwidth: {bits} (expected 2, 4, or 8)")
     if group <= 0:
@@ -67,6 +110,45 @@ def pack2(W):
     if not np.all(np.isfinite(W)):
         raise ValueError("W must contain only finite values")
     G = K // 128
+    scales = np.empty((V, G), np.float32)
+    codes = np.empty((V, K // 16), np.uint32)
+    # Row chunks keep the f64 intermediates cache-resident at large V; each
+    # 128-code block is independent, so the split never changes the math.
+    rows_per = max(1, _CHUNK_ELEMS // K)
+    for v0 in range(0, V, rows_per):
+        nv = min(rows_per, V - v0)
+        blocks = W[v0 : v0 + nv].reshape(nv, G, 128)
+        # s32 = np.float32(max|blk| / 1.5): f64 reduce, f64 divide, f32 cast.
+        s32 = (np.abs(blocks).max(axis=2) / 1.5).astype(np.float32)
+        live = s32 != 0.0
+        scales[v0 : v0 + nv] = np.where(live, s32, np.float32(0.0))
+        # Dead blocks divide by a stand-in 1.0 and are masked to zero codes;
+        # live blocks divide by float(s32) exactly as the reference loop did.
+        s64 = np.where(live, s32.astype(np.float64), 1.0)
+        d = blocks / s64[:, :, None]
+        d += 1.5
+        np.rint(d, out=d)
+        np.clip(d, 0, 3, out=d)
+        c = d.astype(np.uint32)
+        c *= live[:, :, None]
+        # Codes pack low pair first, 16 codes per word: lane i of the
+        # 16-lane group shifts by 2*i; OR over lanes is the loop's |=.
+        words = np.bitwise_or.reduce(c.reshape(nv, G, 8, 16) << _SHIFTS16, axis=3)
+        codes[v0 : v0 + nv] = words.reshape(nv, K // 16)
+    return codes, scales
+
+
+def _pack2_ref(W):
+    """Original per-block/per-code loop; kept as the parity oracle."""
+    W = np.asarray(W, np.float64)
+    if W.ndim != 2:
+        raise ValueError(f"W must be 2D, got shape {W.shape}")
+    V, K = W.shape
+    if K == 0 or K % 128 != 0:
+        raise ValueError(f"K={K} must be a positive multiple of 128")
+    if not np.all(np.isfinite(W)):
+        raise ValueError("W must contain only finite values")
+    G = K // 128
     codes = np.zeros((V, K // 16), np.uint32)
     scales = np.zeros((V, G), np.float32)
     for v in range(V):
@@ -85,6 +167,29 @@ def pack2(W):
 
 def dequant2(codes, scales):
     """Reference unpack - the exact math the shader computes (f64)."""
+    codes = np.asarray(codes, np.uint32)
+    scales = np.asarray(scales, np.float64)
+    if codes.ndim != 2 or scales.ndim != 2:
+        raise ValueError("codes and scales must be 2D arrays")
+    if codes.shape[0] != scales.shape[0] or codes.shape[1] != scales.shape[1] * 8:
+        raise ValueError(
+            f"incompatible codes {codes.shape} and scales {scales.shape}")
+    V = codes.shape[0]
+    K = scales.shape[1] * 128
+    W = np.empty((V, K), np.float64)
+    rows_per = max(1, _CHUNK_ELEMS // K)
+    for v0 in range(0, V, rows_per):
+        nv = min(rows_per, V - v0)
+        c = (codes[v0 : v0 + nv, :, None] >> _SHIFTS16) & np.uint32(3)
+        c = c.reshape(nv, scales.shape[1], 128)
+        W[v0 : v0 + nv] = (
+            (c.astype(np.float64) - 1.5) * scales[v0 : v0 + nv, :, None]
+        ).reshape(nv, K)
+    return W
+
+
+def _dequant2_ref(codes, scales):
+    """Original per-column loop; kept as the parity oracle."""
     codes = np.asarray(codes, np.uint32)
     scales = np.asarray(scales, np.float64)
     if codes.ndim != 2 or scales.ndim != 2:
@@ -119,6 +224,11 @@ def self_test():
         x = rng.standard_normal(K)
         s_true, s_scr = W @ x, W2 @ x
         assert np.abs(s_scr - s_true).max() < np.abs(s_true).max()
+        # Vectorized paths must equal the scalar reference twins bit for bit.
+        codes_ref, scales_ref = _pack2_ref(W)
+        assert np.array_equal(codes, codes_ref)
+        assert np.array_equal(scales, scales_ref)
+        assert np.array_equal(W2, _dequant2_ref(codes, scales))
     print("self-test OK: pack/dequant shapes + deterministic error bound")
 
 
