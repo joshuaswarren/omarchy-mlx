@@ -460,6 +460,9 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # token (one decay before, one readout after); use_fallback gains `steps`.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-gated-delta-product.patch"
+# Pack independent one-token product updates into one FP32-state scan.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-gated-delta-pack-decode.patch"
 # Fused sandwich RMSNorm: post-norm, residual add and next pre-norm in one
 # dispatch (fast::rms_norm_sandwich).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \

@@ -101,10 +101,10 @@ EXIT_UNMATCHED = 5
 
 # Decode- and prefill-shaped work, sized for any Apple Silicon machine.
 FULL = {"k": 4096, "n": 4096, "t": 256, "heads": 8, "kv": 512, "dim": 64,
-        "group": 64}
+        "group": 64, "gdp_batch": 8}
 # --quick: the same kernels at smoke size, for a first run on a machine.
 QUICK = {"k": 256, "n": 256, "t": 16, "heads": 2, "kv": 32, "dim": 32,
-         "group": 64}
+         "group": 64, "gdp_batch": 2}
 
 # (metric, path in the leg record, role). Every metric is a cost, so a
 # lower number is faster. "time" decides the overall verdict. "counts" are
@@ -508,6 +508,34 @@ def _make_sdpa(mx, d):
         q, k, v, scale=d["dim"] ** -0.5)
 
 
+def _gdp_decode_workload(workload_id, *, steps, key_heads, value_heads, key_dim, value_dim):
+    """One maskless token per request, including the returned FP32 cache."""
+    def make(mx, d):
+        b = d["gdp_batch"]
+        q = (mx.random.normal((b, 1, key_heads, key_dim)) / key_dim).astype(mx.bfloat16)
+        k = (mx.random.normal((b, steps, key_heads, key_dim)) / key_dim**0.5).astype(mx.bfloat16)
+        v = mx.random.normal((b, steps, value_heads, value_dim)).astype(mx.bfloat16)
+        g = mx.random.uniform(0.9, 1.0, (b, 1, value_heads), dtype=mx.float32)
+        beta = mx.random.uniform(0.05, 0.95, (b, steps, value_heads), dtype=mx.float32)
+        h0 = mx.random.normal((b, value_heads, value_dim, key_dim), dtype=mx.float32) * 0.1
+        realize_inputs(mx, q, k, v, g, beta, h0)
+
+        def forward():
+            y, state = mx.fast.gated_delta_update(q, k, v, g, beta, h0)
+            # Reinterpret the readout bits without a BF16-to-float conversion.
+            return mx.view(y, mx.uint16), state
+
+        return forward
+
+    return {
+        "id": workload_id, "op": "gated_delta_update", "make": make,
+        "dims": ("gdp_batch",), "opt_in": True,
+        "fixed": {"dtype": "bfloat16", "state_dtype": "float32", "tokens": 1,
+                  "steps": steps, "key_heads": key_heads, "value_heads": value_heads,
+                  "key_dim": key_dim, "value_dim": value_dim},
+    }
+
+
 WORKLOADS = (
     {"id": "gemv-dense", "op": "matmul", "make": _make_gemv, "dims": ("k", "n")},
     {"id": "gemm-prefill", "op": "matmul", "make": _make_gemm, "dims": ("t", "k", "n")},
@@ -516,6 +544,10 @@ WORKLOADS = (
                                             "weight_layout": "(n, k), transpose=True"}},
     {"id": "sdpa-decode", "op": "scaled_dot_product_attention", "make": _make_sdpa,
      "dims": ("heads", "kv", "dim")},
+    _gdp_decode_workload("gdp-decode-r1", steps=1, key_heads=24, value_heads=24,
+                         key_dim=128, value_dim=64),
+    _gdp_decode_workload("gdp-decode-r3", steps=3, key_heads=96, value_heads=96,
+                         key_dim=64, value_dim=32),
 )
 
 
@@ -1107,7 +1139,7 @@ def run_leg(argv=None):
         # The workloads are named before any device is touched, so an
         # unknown one is refused here and not after the header is out.
         selected = ([find_workload(workload_id) for workload_id in args.workload]
-                    or list(WORKLOADS))
+                    or [w for w in WORKLOADS if not w.get("opt_in")])
     except UsageRefused as caught:
         # A refused command line is a refusal record like any other, with
         # the salt withheld from the message as from the command.

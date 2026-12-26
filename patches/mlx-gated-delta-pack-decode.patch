@@ -1,0 +1,53 @@
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -2,4 +2,5 @@
+ #include <cassert>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
+ #include <numeric>
+@@ -2344,4 +2345,44 @@
+       (product &&
+        (state_step > 0 || g.ndim() != 3 || out_dtype != bfloat16));
++#ifdef MLX_OMARCHY_BACKEND
++  // The product scan indexes independent heads. At T=1, lay parallel
++  // requests out as additional heads of one token, without changing the
++  // recurrence, per-step gates or FP32 state. Q/g/state and the results
++  // need only a reshape. K/V/beta become step-major if R > 1.
++  // The existing product grid uses one X group per (head, 32 Dv rows).
++  // Keep the row path if the packed grid would exceed the Vulkan limit.
++  if (product && !composed && B > 1 && T == 1 && !mask_.has_value() &&
++      s.device == Device::gpu &&
++      static_cast<int64_t>(B) * Hv <= 65535 / (Dv / 32) &&
++      !config::get("MLX_GATED_DELTA_FALLBACK", 0)) {
++    const char* pack = std::getenv("MLX_OMARCHY_GDP_PACK_DECODE");
++    if (pack != nullptr && std::strcmp(pack, "1") == 0) {
++      const auto pack_steps = [&](const array& x, int heads) {
++        auto shape = x.shape();
++        shape[0] = 1;
++        shape[1] = R;
++        shape[2] = B * heads;
++        return reshape(R == 1 ? x : swapaxes(x, 0, 1, s), shape, s);
++      };
++      std::optional<array> packed_state;
++      if (initial_state.has_value()) {
++        packed_state = reshape(*initial_state, {1, B * Hv, Dv, Dk}, s);
++      }
++      auto r = gated_delta_update(
++          reshape(q, {1, 1, B * Hk, Dk}, s),
++          pack_steps(k, Hk),
++          pack_steps(v, Hv),
++          reshape(g, {1, 1, B * Hv}, s),
++          pack_steps(beta, Hv),
++          packed_state,
++          std::nullopt,
++          std::nullopt,
++          false,
++          s);
++      return {reshape(r[0], {B, 1, Hv, Dv}, s),
++              reshape(r[1], {B, Hv, Dv, Dk}, s)};
++    }
++  }
++#endif
+   if (B > 1 && state_step == 0 && out_dtype == bfloat16 &&
+       (product || (T > 1 && Hk == Hv)) && !composed) {
