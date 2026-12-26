@@ -1,0 +1,54 @@
+#### bits and route
+SETTLE runnable=1.3939 SETTLE-SKIPPED
+0.34.0.dev202612240554+lab.7c49ecf8 0.31.3 Apple M1 (G13G B1)
+== unit tests on this GPU
+[doctest] test cases:      4 |      4 passed | 0 failed | 155 skipped
+[doctest] assertions: 836751 | 836751 passed | 0 failed |
+== raw logits
+mlx 0.34.0.dev202612240554+lab.7c49ecf8 device Apple M1 (G13G B1)
+prompt 22 tokens, 96 steps, 69 different tokens, 25165824 logit words: default differs in 0 words, again 0 | own choice of default equal: True | sha 802c05cfbcda9c31
+prompt 26 tokens, 96 steps, 66 different tokens, 25165824 logit words: default differs in 0 words, again 0 | own choice of default equal: True | sha da65a853a16d6536
+prompt 28 tokens, 96 steps, 69 different tokens, 25165824 logit words: default differs in 0 words, again 0 | own choice of default equal: True | sha 9af5757c57311acc
+control, one weight moved by one step: 15446439 words differ in 96 of 96 steps
+LOGITS PASS
+== route
+arm A ids 8fb8c4c25eec615e NormAddBF16=0 NormAddNormBF16=0 FastRmsNormBF16=8695 BinaryVecBF16=13785
+arm B ids 8fb8c4c25eec615e NormAddBF16=3430 NormAddNormBF16=1715 FastRmsNormBF16=1835 BinaryVecBF16=10366
+load 2.77 2.76 3.32
+NAN-COMPLETE bits 2026-12-26T11:03:24Z
+
+#### decode, prompt 1
+SETTLE runnable=1.8980 SETTLED
+0.34.0.dev202612240554+lab.7c49ecf8 0.31.3 Apple M1 (G13G B1)
+== decode A B B A: Explain how a lighthouse works.
+mlx 0.34.0.dev202612240554+lab.7c49ecf8
+mlx_lm 0.31.3 device Apple M1 (G13G B1)
+BASE median 32.7484 ms/token = 30.54 tok/s
+NULL pairs 14 median gain -0.476% p10 -2.744% p90 +2.360% faster 6/14
+TEST pairs 28 median gain +2.694% p10 +0.264% p90 +5.225% faster 25/28
+IDS identical in every leg fc16339f6052f3e2
+BLOCKS test 14 mean +2.693% median +2.688% sd 0.580% faster 14/14 95% interval [+2.411, +2.997]
+BLOCKS null 7 mean -0.006% median -0.004% sd 0.796% faster 3/7 95% interval [-0.540, +0.542]
+VERDICT PASS: tokens identical and the 95% interval is above zero
+load 2.63 2.62 2.74
+NAN-COMPLETE time1 2026-12-26T11:26:19Z
+other GPU work during the run: 101.2 s (desktop display program)
+VOID-FOREIGN class=perf foreign-used=3 foreign-start=3 foreign-end=3 2026-12-26T11:26:19Z
+
+#### decode, prompt 2
+SETTLE runnable=1.1582 SETTLED
+0.34.0.dev202612240554+lab.7c49ecf8 0.31.3 Apple M1 (G13G B1)
+== decode A B B A: Write a Python function that merges two sorted lists.
+mlx 0.34.0.dev202612240554+lab.7c49ecf8
+mlx_lm 0.31.3 device Apple M1 (G13G B1)
+BASE median 32.8335 ms/token = 30.46 tok/s
+NULL pairs 14 median gain +0.974% p10 -3.754% p90 +3.105% faster 8/14
+TEST pairs 28 median gain +2.135% p10 -0.248% p90 +4.628% faster 21/28
+IDS identical in every leg 704935b4dabe616b
+BLOCKS test 14 mean +2.581% median +2.634% sd 0.542% faster 14/14 95% interval [+2.296, +2.836]
+BLOCKS null 7 mean +0.151% median -0.095% sd 0.873% faster 3/7 95% interval [-0.412, +0.793]
+VERDICT PASS: tokens identical and the 95% interval is above zero
+load 2.85 2.72 3.01
+NAN-COMPLETE time2 2026-12-26T11:12:29Z
+other GPU work during the run: 82.6 s (desktop display program)
+VOID-FOREIGN class=perf foreign-used=3 foreign-start=3 foreign-end=3 2026-12-26T11:12:29Z

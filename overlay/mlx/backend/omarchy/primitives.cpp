@@ -23542,8 +23542,7 @@ bool dispatch_add_norm_pair(
 // norm_add_norm.comp replaces FastRmsNormBF16 + BinaryVecBF16 (+
 // FastRmsNormBF16) bit for bit, so it folds only shapes that take exactly
 // those kernels: one bf16 row of 513 to 1536 elements that the Apple-tree norm
-// does not serve. Default on for the measured case only, width 1536 on G13C
-// (Gemma-4 E2B; receipts/2026-12-24-g13c-norm-add-norm).
+// does not serve. Default on for the measured cases only (norm_add_fold_default).
 // MLX_OMARCHY_NORM_ADD_NORM: 0 never folds, 1 folds the whole range anywhere.
 bool norm_add_fold_enabled(
     const Stream& stream,
@@ -23569,8 +23568,7 @@ bool norm_add_fold_enabled(
     return false;
   }
   return env != nullptr ||
-      (row_length == 1536u &&
-       caps.device_name.find("G13C") != std::string::npos);
+      omarchy::norm_add_fold_default(caps.device_name, row_length);
 }
 
 bool dispatch_norm_add_fold(

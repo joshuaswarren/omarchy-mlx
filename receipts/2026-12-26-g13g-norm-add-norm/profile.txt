@@ -1,0 +1,113 @@
+leg   GPU ms per token   dispatches per token   the four norm and add kernels, us per token
+1A             37.980                 1519.5                     3047.2
+2B             36.926                 1412.7                     2131.9
+3B             37.692                 1413.0                     2151.4
+4A             39.706                 1519.5                     3016.1
+
+kernel                                      calls A  calls B     us A     us B    change us
+FastRmsNormBF16                               179.6     37.6   1757.7    392.0      -1365.8
+NormAddBF16                                     0.0     71.0      0.0    442.3       +442.3
+FusedChainBF16                                251.8    216.5   2665.0   2301.6       -363.4
+NormAddNormBF16                                 0.0     35.5      0.0    308.4       +308.4
+BinaryVecBF16                                 285.0    213.9   1273.9    999.0       -274.8
+QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast     50.7     50.7  11624.4  11379.3       -245.1
+BinarySimpleBF16                              219.7    255.1   1111.6   1275.5       +163.8
+QmmVecQ4WordSubgroupBF16R2S8W2Fast            106.4    106.4   8626.0   8494.5       -131.6
+QmmVecQ4WordSubgroupBF16R2S32W2FastB1           1.0      1.0   4268.4   4203.2        -65.2
+QmmPrefillCoopmatBF16Xbf16FullN                 1.3      1.3    745.9    779.8        +33.9
+QmmVecQ4WordSubgroupBF16R2S4W2FastB1           21.3     21.3   1176.2   1160.6        -15.6
+CastBF16F32                                    21.3     21.3    108.1    102.4         -5.7
+
+largest kernels, arm A
+QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast  11624.4 us  29.9%
+QmmVecQ4WordSubgroupBF16R2S8W2Fast           8626.0 us  22.2%
+QmmVecQ4WordSubgroupBF16R2S32W2FastB1        4268.4 us  11.0%
+FusedChainBF16                               2665.0 us   6.9%
+ElementwiseBF16                              1955.8 us   5.0%
+FastRmsNormBF16                              1757.7 us   4.5%
+BinaryVecBF16                                1273.9 us   3.3%
+QmmVecQ4WordSubgroupBF16R2S4W2FastB1         1176.2 us   3.0%
+
+#### coreglass f7cbf59, xray --diff 1A (fold off) 2B (fold on) --compare
+# xray diff
+
+before: omarchy-mlx:gpu-profile  |  after: omarchy-mlx:gpu-profile
+
+| delta | direction | unit | component | label | before | after | share delta |
+|---|---|---|---|---|---|---|---|
+| -163.4 us/dispatch | improvement | us/dispatch | host | dispatch record, median | 6267.4 | 6104.0 | – |
+| -157.299 ms | improvement | ms | gpu | BinaryVecBF16 | 478.375791 | 321.077134 | -0.0344 |
+| 129.043 ms | regression | ms | gpu | BinarySimpleBF16 | 269.361126 | 398.4038 | +0.0350 |
+| -84.653 ms | improvement | ms | host | command-buffer begin | 1526.35 | 1441.697 | -0.0081 |
+| -63.876 ms | improvement | ms | gpu | ElementwiseBF16 | 322.78573 | 258.909399 | -0.0127 |
+| 63.75 ms | regression | ms | gpu | QmmVecQ4WordSubgroupBF16R2S8W2Fast | 632.304595 | 696.054846 | +0.0224 |
+| -48.429 ms | improvement | ms | gpu | FusedChainBF16 | 436.69552 | 388.266467 | -0.0076 |
+| 24.837 ms | regression | ms | gpu | QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast | 743.131029 | 767.967776 | +0.0138 |
+| -17.3 GFLOP/s | regression | GFLOP/s | gpu | prefill matmul, 21 rows, 1536 in, 2048 out | 414.2 | 396.9 | – |
+| -17.135 ms | improvement | ms | host | submit | 477.402 | 460.267 | -0.0011 |
+
+## New in after
+
+| label | unit | value |
+|---|---|---|
+| NormAddBF16 | ms | 110.401161 |
+| decode weight reads, QmmVecQ4WordSubgroupBF16R2S8W2Fast, 0.2109 MiB | GB/s | 6.095 |
+
+## Removed from after
+
+| label | unit | value |
+|---|---|---|
+| FastRmsNormBF16 | ms | 365.852118 |
+| decode weight reads, QmmVecQ4WordSubgroupBF16R2S8W2Fast, 3.375 MiB | GB/s | 21.39 |
+
+## Value totals
+
+| unit | before | after | delta |
+|---|---|---|---|
+| dispatches | 202 | 203 | 1 |
+| ms | 5951.834144 | 5542.908935 | -408.925209 |
+| us/dispatch | 6267.4 | 6104.0 | -163.4 |
+
+counts: 31 matched, 28 changed, 3 unchanged, 2 new, 2 removed
+
+#### coreglass f7cbf59, xray --diff 4A (fold off) 3B (fold on) --compare
+# xray diff
+
+before: omarchy-mlx:gpu-profile  |  after: omarchy-mlx:gpu-profile
+
+| delta | direction | unit | component | label | before | after | share delta |
+|---|---|---|---|---|---|---|---|
+| -277.9 us/dispatch | improvement | us/dispatch | host | dispatch record, median | 6567.1 | 6289.2 | – |
+| -147.966 ms | improvement | ms | gpu | BinaryVecBF16 | 472.275594 | 324.309782 | -0.0309 |
+| 127.762 ms | regression | ms | gpu | BinarySimpleBF16 | 268.626335 | 396.388417 | +0.0347 |
+| -65.553 ms | improvement | ms | host | command-buffer begin | 1551.207 | 1485.654 | -0.0048 |
+| -65.5 GFLOP/s | regression | GFLOP/s | gpu | prefill matmul, 21 rows, 1536 in, 6144 out | 532.3 | 466.8 | – |
+| -58.951 ms | improvement | ms | gpu | ElementwiseBF16 | 319.244277 | 260.292932 | -0.0108 |
+| -41.568 ms | improvement | ms | gpu | FusedChainBF16 | 431.379621 | 389.811968 | -0.0052 |
+| 36.46 ms | regression | ms | gpu | QmmVecQ4WordSubgroupBF16R2S8W2Fast | 675.597244 | 712.057044 | +0.0170 |
+| -34.1 GFLOP/s | regression | GFLOP/s | gpu | prefill matmul, all shapes | 400.4 | 366.3 | – |
+| -33.6 GFLOP/s | regression | GFLOP/s | gpu | prefill matmul, 21 rows, 6080..6144 in, 1536 out | 421.0 | 387.4 | – |
+
+## New in after
+
+| label | unit | value |
+|---|---|---|
+| NormAddBF16 | ms | 111.601016 |
+| decode weight reads, QmmVecQ4WordSubgroupBF16R2S8W2Fast, 0.2109 MiB | GB/s | 5.973 |
+
+## Removed from after
+
+| label | unit | value |
+|---|---|---|
+| FastRmsNormBF16 | ms | 362.784148 |
+| decode weight reads, QmmVecQ4WordSubgroupBF16R2S8W2Fast, 3.375 MiB | GB/s | 19.73 |
+
+## Value totals
+
+| unit | before | after | delta |
+|---|---|---|---|
+| dispatches | 202 | 203 | 1 |
+| ms | 6081.809418 | 5646.48198 | -435.327438 |
+| us/dispatch | 6567.1 | 6289.2 | -277.9 |
+
+counts: 31 matched, 28 changed, 3 unchanged, 2 new, 2 removed

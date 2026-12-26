@@ -33,6 +33,7 @@
 #include "mlx/backend/omarchy/dep_tracker.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/fused_chain.h"
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
 #include "mlx/backend/omarchy/sdpa_prefill_select.h"
 #include "mlx/backend/omarchy/trace.h"
@@ -3515,6 +3516,26 @@ TEST_CASE("G16G takes recur32 mode 1 on maskless GDN prefill") {
   CHECK(gdn_recur32_default_mode("Apple M2 Max (G14C B1)", false, false) == 2);
   CHECK(gdn_recur32_default_mode("Apple M3 Pro (G15S B1)", false, false) == 1);
   CHECK(gdn_recur32_default_mode("Apple M3 (G15G B1)", false, false) == 0);
+}
+
+// The norm+add(+norm) fold is on without a flag only where Gemma-4 E2B decode
+// was measured: width 1536 on the M1 Max and the 13-inch M1.
+TEST_CASE("norm+add+norm fold defaults on at width 1536 of G13C and G13G only") {
+  using namespace omarchy;
+  for (const char* part : {"Apple M1 Max (G13C C0)", "Apple M1 (G13G B1)"}) {
+    INFO(part);
+    CHECK(norm_add_fold_default(part, 1536));
+    CHECK_FALSE(norm_add_fold_default(part, 1535));
+    CHECK_FALSE(norm_add_fold_default(part, 1024));
+    CHECK_FALSE(norm_add_fold_default(part, 2560));
+  }
+  for (const char* part :
+       {"Apple M1 Pro (G13S C0)", "Apple M1 Ultra (G13D C0)",
+        "Apple M2 Max (G14C B1)", "Apple M3 (G15G B1)", "Apple M6 (G18G B1)",
+        "llvmpipe (LLVM 23.1.1, 128 bits)", ""}) {
+    INFO(part);
+    CHECK_FALSE(norm_add_fold_default(part, 1536));
+  }
 }
 
 // G13S (Apple M1 Pro) admission: maskless GDN prefill takes recur32 mode 1
