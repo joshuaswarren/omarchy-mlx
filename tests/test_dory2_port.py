@@ -14,6 +14,7 @@ contracts in ``omarchy_mlx/dory2.py``.
 
 Pure Python: no mlx import, no GPU, no weights.
 """
+import struct
 import sys
 from pathlib import Path
 
@@ -194,3 +195,95 @@ def test_kv_key_validates_triple_components():
         d2.kv_key("dory", 2.0, "salt")
     with pytest.raises(ValueError):
         d2.kv_key("dory", 2, "")
+
+
+# ---- 4. vector row rounding (gdp_step fast path) ----------------------------
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import bench_dory2_gdp as gdp_bench  # noqa: E402
+
+
+def _to_bits(vals):
+    return b"".join(struct.pack(">d", x) for x in vals)
+
+
+def test_round_vec_matches_scalar_round_to_per_element():
+    rand = _lcg(23)
+    for dtype in ("float32", "bfloat16"):
+        for _ in range(400):
+            row = [next(rand) * (10 ** (next(rand) * 6)) for _ in range(37)]
+            got = d2._round_vec(dtype, row)
+            want = [d2._round_to(dtype, x) for x in row]
+            assert _to_bits(got) == _to_bits(want)
+
+
+def test_round_vec_special_exponent_rows_match_scalar():
+    import math
+
+    def arm(fn, row):
+        try:
+            return _to_bits(fn(row))
+        except Exception as e:
+            return type(e).__name__
+
+    rows = [
+        [math.inf, 1.5, -2.25],
+        [math.nan, 0.5],
+        [1e300, -1e300, 3.0],           # f32 overflow lanes: scalar raises
+        [3.4e38, -0.0, 1e-45],          # near-max finite + subnormal + -0
+    ]
+    for dtype in ("float32", "bfloat16"):
+        for row in rows:
+            got = arm(lambda r: d2._round_vec(dtype, r), row)
+            want = arm(lambda r: [d2._round_to(dtype, x) for x in r], row)
+            assert got == want, (dtype, row, got, want)
+
+
+def test_round_vec_rejects_unknown_dtype_like_scalar():
+    with pytest.raises(ValueError):
+        d2._round_vec("float64", [1.0])
+
+
+def test_gdp_step_bit_identical_to_scalar_loop_stream():
+    # Multi-head stream, both dtypes: every step's state must match the
+    # pre-change per-element _round_to chain bit for bit.
+    for dtype in ("float32", "bfloat16"):
+        rand = _lcg(31)
+        state_old = d2.new_gdp_state(3, 8, 12)
+        state_new = d2.new_gdp_state(3, 8, 12)
+        for _ in range(24):
+            k = [1.0 + 0.25 * next(rand) for _ in range(12)]
+            v = [[next(rand) + 0.001 * j for j in range(8)] for _ in range(3)]
+            for h in range(3):
+                state_old[h] = gdp_bench._old_gdp_step(
+                    state_old[h], k, v[h], 0.05, 0.99995, dtype=dtype)
+                state_new[h] = d2.gdp_step(
+                    state_new[h], k, v[h], 0.05, 0.99995, dtype=dtype)
+        assert _to_bits([x for hd in state_new for row in hd for x in row]) == \
+               _to_bits([x for hd in state_old for row in hd for x in row])
+
+
+def test_gdp_step_bfloat16_carry_boundaries():
+    # Rows whose packed bfloat16 lanes sit at the round-half-even carry
+    # boundary: hi=0x7FFF/0xFFFF patterns must not bleed between lanes.
+    rand = _lcg(41)
+    head = d2.new_gdp_state(1, 4, 4)[0]
+    k = [1e20, -1e20, 0.0, 1.0]
+    v = [1.0, -2.0, 3.4028235e38, 6.0e-8]
+    out_new = d2.gdp_step(head, k, v, 0.5, 1.5, dtype="bfloat16")
+    out_old = gdp_bench._old_gdp_step(head, k, v, 0.5, 1.5, dtype="bfloat16")
+    assert _to_bits([x for row in out_new for x in row]) == \
+           _to_bits([x for row in out_old for x in row])
+
+
+def test_gdp_step_overflow_row_raises_like_scalar_chain():
+    # A state value whose decayed product overflows binary32: the scalar
+    # chain raises OverflowError from struct.pack; the vector path must
+    # surface the same failure rather than silently saturating to inf.
+    state = [[1e300] * 4 for _ in range(4)]
+    k = [1.0] * 4
+    v = [0.0] * 4
+    with pytest.raises(OverflowError):
+        gdp_bench._old_gdp_step(state, k, v, 0.5, 2.0, dtype="float32")
+    with pytest.raises(OverflowError):
+        d2.gdp_step(state, k, v, 0.5, 2.0, dtype="float32")
