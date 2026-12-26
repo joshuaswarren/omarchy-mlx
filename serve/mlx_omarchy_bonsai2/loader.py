@@ -484,9 +484,54 @@ def load_text_model(pack_dir, *, admitted=None):
     return model, info
 
 
+def _detokenizer_class_for(pack_dir):
+    """The streaming detokenizer class mlx_lm.load would pick, or None.
+
+    Constructing TokenizerWrapper directly (as this loader does) skips
+    mlx_lm.load's auto-detection and falls back to the naive class, which
+    re-decodes every token of the current line on each streamed segment.
+    Replaying the same tokenizer.json dispatch here keeps the pack's
+    serving path on the linear classes mlx_lm intended. None keeps the
+    naive default for anything unrecognized.
+    """
+    from mlx_lm.tokenizer_utils import (
+        BPEStreamingDetokenizer,
+        NaiveStreamingDetokenizer,
+        SPMStreamingDetokenizer,
+        _is_bpe_decoder,
+        _is_spm_decoder,
+        _is_spm_decoder_no_space,
+    )
+
+    tokenizer_json = Path(pack_dir) / "tokenizer.json"
+    try:
+        tokenizer_content = json.loads(tokenizer_json.read_text())
+    except (OSError, ValueError):
+        return NaiveStreamingDetokenizer
+    if "decoder" not in tokenizer_content:
+        return NaiveStreamingDetokenizer
+    decoder = tokenizer_content["decoder"]
+    if _is_spm_decoder(decoder):
+        return SPMStreamingDetokenizer
+    if _is_spm_decoder_no_space(decoder):
+        from functools import partial
+
+        return partial(SPMStreamingDetokenizer, trim_space=False)
+    if _is_bpe_decoder(decoder):
+        return BPEStreamingDetokenizer
+    return NaiveStreamingDetokenizer
+
+
 def load_tokenizer(pack_dir):
     """Pack tokenizer as an mlx_lm TokenizerWrapper (chat template included)."""
     from transformers import AutoTokenizer
     from mlx_lm.tokenizer_utils import TokenizerWrapper
 
-    return TokenizerWrapper(AutoTokenizer.from_pretrained(str(pack_dir)))
+    wrapper = TokenizerWrapper(AutoTokenizer.from_pretrained(str(pack_dir)))
+    # Opt-in (default OFF): use the streaming detokenizer class mlx_lm.load
+    # would have picked. The naive default re-decodes every token of the
+    # current line on each streamed segment, which is quadratic per line on
+    # the serve path; the detected classes are linear.
+    if os.environ.get("MLX_OMARCHY_SERVE_FAST_DETOK") == "1":
+        wrapper._detokenizer_class = _detokenizer_class_for(pack_dir)
+    return wrapper
