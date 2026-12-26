@@ -16,12 +16,27 @@ layout(set = 0, binding = 2, std430) readonly buffer Value { uint16_t x[]; } v;
 layout(set = 0, binding = 3, std430) writeonly buffer Partials { float x[]; } part;
 
 layout(push_constant) uniform Params {
-  uint count, operation, lhs_size, rhs_size, reduce_size, output_size;
-  uint lhs_offset, rhs_offset, output_offset, aux_size, aux_offset;
-  uint matrix_m, matrix_n, matrix_k, flags;
-  float alpha, beta;
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
   uint dims;
-  uint shape[4], in_strides[4], out_strides[4];
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
 } params;
 
 #define TileA coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
