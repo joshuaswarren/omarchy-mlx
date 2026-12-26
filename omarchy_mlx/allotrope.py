@@ -169,25 +169,33 @@ class Page:
 
 
 class VirtualPageTable:
-    """(layer, which) -> ordered list of Pages; the logical->physical map."""
+    """Page lists grouped by layer so eviction only touches that layer."""
 
     def __init__(self):
-        self._pages: dict[tuple[int, str], list[Page]] = {}
+        self._pages: dict[int, dict[str, list[Page]]] = {}
 
     def append(self, layer: int, which: str, page: Page) -> None:
-        self._pages.setdefault((layer, which), []).append(page)
+        try:
+            row = self._pages[layer][which]
+        except KeyError:
+            row = self._pages.setdefault(layer, {}).setdefault(which, [])
+        row.append(page)
 
     def pages(self, layer: int, which: str) -> list[Page]:
-        return self._pages.get((layer, which), [])
+        try:
+            return self._pages[layer][which]
+        except KeyError:
+            return []
 
     def all_pages(self):
-        for key in sorted(self._pages):
-            yield key, self._pages[key]
+        for layer, rows in sorted(self._pages.items()):
+            for which, pages in sorted(rows.items()):
+                yield (layer, which), pages
 
     def clear_layer(self, layer: int) -> list[Page]:
         out = []
-        for key in [k for k in self._pages if k[0] == layer]:
-            out.extend(self._pages.pop(key))
+        for pages in self._pages.pop(layer, {}).values():
+            out.extend(pages)
         return out
 
 
