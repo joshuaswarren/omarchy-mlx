@@ -132,6 +132,7 @@ SERIES_PATCHES=(
   mlx-lm-maya.patch
   mlx-lm-gpu-suffix.patch
   mlx-lm-trackk-kv.patch
+  mlx-lm-batch-kv-compress.patch
   mlx-lm-sealkv-prokv.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
@@ -857,6 +858,17 @@ fi
 # layers --trackk-start-layer and beyond; earlier layers stay dense BF16.
 # Both 0.31.3 and 0.32 series.
 apply mlx-lm-trackk-kv.patch
+# Long-context batched serving (32K/4 fix): adds BatchQuantizedKVCache (Q4/Q8
+# continuous batching with Qwen4 _omarchy_indexer preservation), auto-tiled
+# dense & quantized prefill SDPA below Vulkan's 2 GiB maxStorageBufferRange,
+# batch-aware chunked prefill sizing, and memory/token-bounded admission in
+# BatchGenerator so excess 32K requests queue gracefully instead of failing
+# the batch with generation_failed. 0.32 series only.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-batch-kv-compress.patch
+else
+  echo "batch-kv-compress: 0.32 series only; skipped on $SERIES"
+fi
 # PRO-KV (arXiv:2603.11090) pre-RoPE mean removal on the SealKV cache,
 # opt-in via MLX_OMARCHY_SEALKV_PROKV=1: the cache removes one per-channel
 # mean c as the rotated offset o_j = R_j c before quantizing keys (values
