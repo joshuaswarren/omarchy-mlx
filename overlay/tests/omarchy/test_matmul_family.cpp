@@ -10932,6 +10932,80 @@ TEST_CASE("qmm_prefill_fp_nax_bf16_default_part is capability-gated with env ove
   omarchy::env_note_eval();
 }
 
+TEST_CASE("G17C wide MXFP4 verify matches the already shipped NAX kernel bit for bit") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto& caps = omarchy::device(0).capabilities();
+  if (caps.device_name.find("G17C") == std::string::npos) {
+    return;
+  }
+  EnvGuard wide("MLX_OMARCHY_QMM_FP_NAX_WIDE_VERIFY");
+  EnvGuard force("MLX_OMARCHY_QMM_FP_NAX_BF16");
+  EnvGuard v2("MLX_OMARCHY_QMM_FP_NAX_V2");
+  EnvGuard tile("MLX_OMARCHY_QMM_TILE");
+  setenv("MLX_OMARCHY_QMM_FP_NAX_V2", "0", 1);
+  unsetenv("MLX_OMARCHY_QMM_TILE");
+  Stream stream = gpu_stream();
+  constexpr int k = 2304;
+  constexpr int max_m = 16;
+  constexpr int64_t nax = static_cast<int64_t>(
+      omarchy::ComputeKernel::QmmPrefillFpCoopmat16NaxBF16);
+
+  for (int n : {2304, 8600}) {
+    std::vector<uint32_t> packed(static_cast<size_t>(n) * (k / 8));
+    std::vector<uint8_t> scale(static_cast<size_t>(n) * (k / 32));
+    uint32_t state = 32987u;
+    for (auto& word : packed) {
+      state = state * 1664525u + 1013904223u;
+      word = state;
+    }
+    for (size_t i = 0; i < scale.size(); ++i) {
+      scale[i] = static_cast<uint8_t>(124 + i % 5);
+    }
+    array w(packed.data(), Shape{n, k / 8}, uint32);
+    array scales(scale.data(), Shape{n, k / 32}, uint8);
+    std::vector<float> input(max_m * k);
+    for (auto& value : input) {
+      state = state * 1664525u + 1013904223u;
+      value = static_cast<float>(state >> 24) / 128.0f - 1.0f;
+    }
+    for (int m : {8, 9, 12, 15, 16}) {
+      CAPTURE(m, n);
+      array x = astype(
+          array(input.data(), Shape{m, k}, float32), bfloat16, stream);
+      REQUIRE(evaluation_error(x).empty());
+      auto run = [&](bool enable_wide, bool force_nax) {
+        setenv("MLX_OMARCHY_QMM_FP_NAX_WIDE_VERIFY", enable_wide ? "1" : "0", 1);
+        if (force_nax) {
+          setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", "1", 1);
+        } else {
+          unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
+        }
+        omarchy::env_note_eval();
+        auto out = quantized_matmul(
+            x, w, scales, std::nullopt, true, 32, 4, "mxfp4", std::nullopt, stream);
+        REQUIRE(evaluation_error(out).empty());
+        const auto kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+        return std::make_pair(readback_f32(stream, out), kernel);
+      };
+      const auto baseline = run(false, false);
+      const auto tuned = run(true, false);
+      CHECK_EQ(baseline.second == nax, m >= 16);
+      const bool in_band = n == 8600 && m >= 9 && m < 16;
+      if (in_band) {
+        REQUIRE_EQ(tuned.second, nax);
+        const auto forced = run(false, true);
+        REQUIRE_EQ(forced.second, nax);
+        CHECK(bits_identical(tuned.first, forced.first));
+      } else {
+        CHECK_EQ(tuned.second, baseline.second);
+        CHECK(bits_identical(tuned.first, baseline.first));
+      }
+    }
+  }
+}
+
 TEST_CASE("qmm_prefill_fp_coopmat16_nax_bf16 handles nvfp4, mxfp4, and mxfp8 prefill accurately") {
   if (!compute_available()) {
     return;

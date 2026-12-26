@@ -15698,10 +15698,14 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       const auto& fp_nax_caps = fp_encoder.device().capabilities();
       constexpr uint32_t kQmmFpNaxSharedBytes =
           (64u * 32u + 32u * 64u) * 2u + 4u * 16u * 16u * 4u;
-      const char* fp_nax_env = omarchy::env_str("MLX_OMARCHY_QMM_FP_NAX_BF16");
-      const bool fp_nax_forced = fp_nax_env != nullptr &&
-          fp_nax_env[0] != '\0' && fp_nax_env[0] != '0';
-      const uint32_t fp_nax_min_m = fp_nax_forced ? 8u : 16u;
+      const uint32_t fp_nax_min_m =
+          omarchy::qmm_prefill_fp_nax_bf16_min_m_requested(
+              fp_nax_caps.device_name,
+              params.matrix_k,
+              params.matrix_n,
+              bits_,
+              group_size_,
+              w_d.ndim() == 2);
       const char* tile_env_fp = omarchy::env_str("MLX_OMARCHY_QMM_TILE");
       const bool tile_ok_fp =
           tile_env_fp == nullptr || std::strcmp(tile_env_fp, "0") != 0;

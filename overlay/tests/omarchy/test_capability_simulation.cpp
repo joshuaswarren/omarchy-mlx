@@ -4201,6 +4201,40 @@ TEST_CASE("capsim rtx 5060 ti nax prefill defaults") {
 // the decode/verify band M<=8 while the NAX 64x64 tile wins M=9..15 by
 // 10..36% on every affine projection tested, so the bf16/f16 QMM
 // prefill floor is 9 on G17C and 16 everywhere else.
+TEST_CASE("MXFP4 wide verify lowers only the measured G17C NAX floor") {
+  using namespace omarchy;
+  EnvScope fp_nax("MLX_OMARCHY_QMM_FP_NAX_BF16");
+  EnvScope wide("MLX_OMARCHY_QMM_FP_NAX_WIDE_VERIFY");
+  constexpr auto g17c = "Apple M5 Max (G17C B1)";
+  const auto floor = qmm_prefill_fp_nax_bf16_min_m_requested;
+  unsetenv("MLX_OMARCHY_QMM_FP_NAX_BF16");
+  unsetenv("MLX_OMARCHY_QMM_FP_NAX_WIDE_VERIFY");
+  env_note_eval();
+  CHECK(floor(g17c, 2304, 8600, 4, 32, true) == 16);
+
+  setenv("MLX_OMARCHY_QMM_FP_NAX_WIDE_VERIFY", "1", 1);
+  env_note_eval();
+  CHECK(floor(g17c, 2304, 8600, 4, 32, true) == 9);
+  CHECK(floor(g17c, 2304, 2304, 4, 32, true) == 16);
+  CHECK(floor(g17c, 2304, 8608, 4, 32, true) == 16);
+  CHECK(floor(g17c, 2336, 8600, 4, 32, true) == 16);
+  CHECK(floor(g17c, 2304, 8600, 8, 32, true) == 16);
+  CHECK(floor(g17c, 2304, 8600, 4, 16, true) == 16);
+  CHECK(floor(g17c, 2304, 8600, 4, 32, false) == 16);
+  CHECK(floor("Apple M2 Max (G14C B1)", 2304, 8600, 4, 32, true) == 16);
+  CHECK(floor("AMD Radeon RX 9070 (RADV GFX1201)", 2304, 8600, 4, 32, true) == 16);
+
+  setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", "0", 1);
+  env_note_eval();
+  CHECK_FALSE(qmm_prefill_fp_nax_bf16_default_part(g17c));
+  CHECK(floor(g17c, 2304, 8600, 4, 32, true) == 16);
+  setenv("MLX_OMARCHY_QMM_FP_NAX_BF16", "1", 1);
+  env_note_eval();
+  CHECK(qmm_prefill_fp_nax_bf16_default_part(g17c));
+  CHECK(floor(g17c, 2304, 8600, 4, 32, true) == 8);
+  CHECK(floor(g17c, 2304, 2304, 4, 32, true) == 8);
+}
+
 TEST_CASE("capsim qmm nax min_m per-device floors") {
   using namespace omarchy;
   CHECK(qmm_prefill_nax_min_m_part("Apple M5 Max (G17C B1)") == 9);
