@@ -41,6 +41,17 @@ class TestExpertReaderFallback(unittest.TestCase):
             self.assertEqual(b, self.data[off : off + n])
         self.assertEqual(self.reader.pread_bytes + self.reader.ring_bytes, 4096 + 70000 + 1000)
 
+    def test_single_slice_uses_calling_thread(self):
+        from unittest.mock import patch
+
+        with patch.object(self.reader._fallback, "map") as pool_map:
+            self.assertEqual(
+                self.reader.read_slices([(self.path, 15, 120)]),
+                [self.data[15:135]],
+            )
+        pool_map.assert_not_called()
+        self.assertEqual(self.reader.pread_bytes, 120)
+
     def test_short_read_at_eof_raises(self):
         with self.assertRaises(OSError):
             self.reader.read_slices([(self.path, BIG - 100, 500)])
