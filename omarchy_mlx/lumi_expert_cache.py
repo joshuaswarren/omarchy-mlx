@@ -466,6 +466,10 @@ class SafetensorsExpertSource:
         start, end = int(info["data_offsets"][0]), int(info["data_offsets"][1])
         shape = tuple(int(x) for x in info["shape"])
         if bind.stacked_axis0:
+            # Discovery gets the expert count from one bank. A shorter bank
+            # must not turn a routed expert into a read of the next tensor.
+            if not shape or not 0 <= expert < shape[0]:
+                raise ValueError(f"expert {expert} out of bounds for {bind.tensor_name} shape {shape}")
             slice_bytes = (end - start) // shape[0]
             return str(self.root / shard_name), base + start + expert * slice_bytes, slice_bytes, dtype, shape[1:]
         return str(self.root / shard_name), base + start, end - start, dtype, shape
