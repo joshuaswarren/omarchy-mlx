@@ -86,6 +86,11 @@
       "sha031": "0deee677c0ff7a0da8b9622645a9a0ab10f614da3d598d095700cdd9b1a5c504",
       "sha032": "62d11b6542e532e0fdec2cb8d6ec3554a9dc30e2bbc03f611264a77cf4ccb08f",
       "reason": "0.32 generate.py API: unqualified cache helpers (make_prompt_cache, can_trim_prompt_cache, trim_prompt_cache), the `stream` parameter name, and the greedy_sampler default"
+    },
+    "mlx-lm-server-skip-logprob-read.patch": {
+      "sha031": "acb17c0a4d2636f375ef215dac8bbf3f985c09be64c1d4ca14b6d341973c49f9",
+      "sha032": "218fb033ecaf843af2162bd0e5ecf8fe1918f734c6eb9237ce6a9c1ea827fa93",
+      "reason": "0.31.3 ports the request-level logprob gate onto the pinned batched path and needs the alias patch's os import first; 0.32 patches upstream's server loop directly, so the two copies differ by series layout"
     }
   }
 }
