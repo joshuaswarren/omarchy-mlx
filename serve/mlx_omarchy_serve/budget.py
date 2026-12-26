@@ -362,10 +362,11 @@ def _validate_reservations(obj) -> dict[str, dict]:
                 continue
             if (not isinstance(ident, dict)
                     or isinstance(ident.get("pid"), bool) or not isinstance(ident.get("pid"), int)
+                    or ident["pid"] <= 0
                     or isinstance(ident.get("starttime"), bool)
                     or not isinstance(ident.get("starttime"), int)):
                 raise BudgetError(
-                    f"reservation {name!r}: {label} must be {{pid: int, starttime: int}}")
+                    f"reservation {name!r}: {label} must be {{pid: int > 0, starttime: int}}")
         out[str(name)] = {"bytes": val["bytes"], "note": str(val.get("note", "")),
                           "state": state, "resident_floor_bytes": floor, "owner": owner,
                           "pair_id": pair_id, "parent": parent, "claimed": claimed,
@@ -620,6 +621,8 @@ def admit_and_reserve(
         raise BudgetError("admit_and_reserve needs a name and positive integer bytes")
     if not owner:
         raise BudgetError("admit_and_reserve needs an owner token (generate_owner())")
+    if state not in RESERVATION_STATES:
+        raise BudgetError(f"reservation state must be one of {RESERVATION_STATES}")
     _validate_floor(byte_count, resident_floor_bytes)
 
     def mutate(data, available):
@@ -669,8 +672,10 @@ def proc_identity(pid: int) -> dict | None:
     """Identity of a live process: pid plus its kernel start time, read from
     /proc/<pid>/stat (field 22). Returns None once the process is gone, so a
     recycled PID never passes for the recorded worker."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
     try:
-        stat = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except (OSError, ValueError):
         return None
     # comm may contain spaces and parentheses: parse after the last ')'.
@@ -679,7 +684,7 @@ def proc_identity(pid: int) -> dict | None:
         starttime = int(after[19])  # field 22 overall; state is field 3
     except (IndexError, ValueError):
         return None
-    return {"pid": int(pid), "starttime": starttime}
+    return {"pid": pid, "starttime": starttime}
 
 
 def identity_alive(ident: dict | None) -> bool:
@@ -687,7 +692,7 @@ def identity_alive(ident: dict | None) -> bool:
     An unreadable /proc entry is uncertain, not dead: retain."""
     if not isinstance(ident, dict):
         return False
-    live = proc_identity(ident.get("pid", -1))
+    live = proc_identity(ident.get("pid"))
     if live is None:
         return False
     return live == ident
@@ -699,9 +704,8 @@ def identity_dead(ident: dict | None) -> bool:
     malformed records) return False: an uncertain reservation still counts."""
     if not isinstance(ident, dict):
         return False
-    try:
-        pid = int(ident.get("pid", -1))
-    except (TypeError, ValueError):
+    pid = ident.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     try:
         Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
