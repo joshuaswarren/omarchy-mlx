@@ -84,6 +84,32 @@
  
          y, logprobs = _step(input_tokens=prompt, input_embeddings=input_embeddings)
          if greedy:
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -1193,6 +1210,22 @@
+         else:
+             tokens = mx.array(tokens)
+ 
++        # KV reserve (mlx-omarchy, batched route): the loop below grows each
++        # KVCache one step-block per chunk, and every growth builds the larger
++        # buffer while the old one is still alive. At long context with
++        # concurrency (a 32768-token prompt at decode_concurrency 4) the
++        # old-plus-new transient can exceed what admission budgeted; the failed
++        # allocation raises out of BatchGenerator.next() and the server turns
++        # it into generation_failed for the whole batch. Set the same reserve
++        # generate_step uses so the first chunk allocates the prompt once.
++        decode_reserve = _OMARCHY_KV_DECODE_RESERVE
++        bounded = [mt for mt in self.max_tokens if mt is not None and mt >= 0]
++        if bounded:
++            decode_reserve = min(max(bounded), decode_reserve)
++        for c in self.prompt_cache:
++            if isinstance(c, KVCache):
++                c.reserve = c.offset + max_length + decode_reserve
++
+         # Actual prompt processing loop
+         while tokens.shape[1] > 0:
+             n_to_process = min(self.prefill_step_size, tokens.shape[1])
+ 
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
 @@ -338,6 +338,7 @@
