@@ -2401,10 +2401,10 @@ TEST_CASE("current gelu_approx and GeGLU are bit-exact in one dispatch") {
     sync_stream(stream);
     return std::make_pair(out, counters().vk_compute_dispatches.load() - before);
   };
-  // One word for every NaN: the separate kernels do not agree on its payload.
+  // Each bf16 word as a float32, which holds it exactly, and one value for every NaN.
   auto words = [&](const array& a) {
-    return where(isnan(a, stream), array(uint16_t{0x7FC0}, uint16),
-        view(a, uint16, stream), stream);
+    return where(isnan(a, stream), array(-1.0f),
+        astype(view(a, uint16, stream), float32, stream), stream);
   };
   for (Kind kind : {Gelu, GateUp, UpGate, KeepClip, OtherCubic, OtherBound, OddSize}) {
     auto [separate, off] = run(kind, "0");
