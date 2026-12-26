@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1323 @@
+@@ -0,0 +1,1371 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
@@ -1004,6 +1004,8 @@ index 0000000..1111111 100644
 +    kv_bits=None,
 +    kv_group_size: int = 64,
 +    quantized_kv_start: int = 0,
++    internal_repair: Optional[bool] = None,
++    repair_stats: Optional[dict[str, int]] = None,
 +    **kwargs,
 +) -> Generator[Tuple[int, mx.array, bool], None, None]:
 +    """DFlash2 speculative generator for Inkling-2.
@@ -1012,6 +1014,11 @@ index 0000000..1111111 100644
 +    Logprobs include any logits processors applied before sampling.
 +    With a greedy sampler the emitted tokens are bit-identical to plain
 +    ``generate_step`` for the same prompt and cache.
++
++    Opt in to one suffix re-verification with ``internal_repair=True`` or
++    ``MLX_OMARCHY_DFLASH2_INTERNAL_REPAIR=1``. Unlike FloMoT's nucleus
++    membership ablation, every emitted token still comes from the existing
++    target sampler. ``repair_stats``, if supplied, counts completed draft rounds.
 +    """
 +    if prompt.ndim > 2 or (prompt.ndim == 2 and prompt.shape[0] != 1):
 +        raise ValueError(
@@ -1022,6 +1029,8 @@ index 0000000..1111111 100644
 +    sampler = sampler or _greedy_sampler
 +    is_greedy = sampler is _greedy_sampler
 +    use_io = expert_io is not None and is_greedy and not logits_processors
++    if internal_repair is None:
++        internal_repair = os.environ.get("MLX_OMARCHY_DFLASH2_INTERNAL_REPAIR", "0") == "1"
 +    bs = min(
 +        MAX_VERIFY_ROWS,
 +        dflash.block_size if block_size is None else max(2, int(block_size)),
@@ -1237,92 +1246,131 @@ index 0000000..1111111 100644
 +                if use_io:
 +                    da = da[:expert_io.prefix(da.tolist())]
 +                    b = da.size + 1
-+                ver = mx.concatenate(
-+                    [mx.array([anchor], dtype=mx.uint32), da.astype(mx.uint32)]
-+                )
-+                _set_conv_capture(model_cache, True)
-+                logits, taps = _run(ver)
-+                _set_conv_capture(model_cache, False)
++                draft_rows = b - 1
++                may_repair = internal_repair and not copied and expert_io is None
++                first_acc = recovered = 0
++                first_ms = round_ms = 0.0
++                repaired = False
++                for pass_idx in range(2 if may_repair else 1):
++                    ver = mx.concatenate(
++                        [mx.array([anchor], dtype=mx.uint32), da.astype(mx.uint32)]
++                    )
++                    _set_conv_capture(model_cache, True)
++                    logits, taps = _run(ver)
++                    _set_conv_capture(model_cache, False)
 +
-+                sampled_lps = None
-+                if is_greedy and not logits_processors:
-+                    ta = mx.argmax(logits[0, :b], axis=-1)
-+                    mx.eval(ta, da)
-+                    toks = ta.tolist()
-+                    drafts = da.tolist()
-+                else:
-+                    raw_rows = logits[0, :b].astype(mx.float32)
-+                    lps_rows = raw_rows - mx.logsumexp(raw_rows, -1, keepdims=True)
-+                    mx.eval(lps_rows, da)
-+                    drafts = da.tolist()
-+                    toks = []
-+                    sampled_lps = []
-+                    h_cur = history
-+                    for i in range(b):
-+                        row_lp = lps_rows[i]
-+                        if logits_processors and h_cur is not None:
-+                            row_raw = raw_rows[i]
-+                            for proc in logits_processors:
-+                                row_raw = proc(h_cur, row_raw[None])[0]
-+                            row_lp = row_raw - mx.logsumexp(row_raw, -1, keepdims=True)
-+                        s_tok = sampler(row_lp[None])[0]
-+                        tid = int(s_tok.item()) if hasattr(s_tok, "item") else int(s_tok)
-+                        toks.append(tid)
-+                        sampled_lps.append(row_lp)
-+                        if h_cur is not None:
-+                            h_cur = mx.concatenate(
-+                                [h_cur, mx.array([tid], dtype=mx.uint32)]
-+                            )
-+                        if i < b - 1 and tid != drafts[i]:
-+                            break
-+                r_ms = (time.perf_counter() - t_r0) * 1e3
++                    sampled_lps = None
++                    if is_greedy and not logits_processors:
++                        ta = mx.argmax(logits[0, :b], axis=-1)
++                        mx.eval(ta, da)
++                        toks = ta.tolist()
++                        drafts = da.tolist()
++                    else:
++                        raw_rows = logits[0, :b].astype(mx.float32)
++                        lps_rows = raw_rows - mx.logsumexp(raw_rows, -1, keepdims=True)
++                        mx.eval(lps_rows, da)
++                        drafts = da.tolist()
++                        toks = []
++                        sampled_lps = []
++                        h_cur = history
++                        for i in range(b):
++                            row_lp = lps_rows[i]
++                            if logits_processors and h_cur is not None:
++                                row_raw = raw_rows[i]
++                                for proc in logits_processors:
++                                    row_raw = proc(h_cur, row_raw[None])[0]
++                                row_lp = row_raw - mx.logsumexp(row_raw, -1, keepdims=True)
++                            s_tok = sampler(row_lp[None])[0]
++                            tid = int(s_tok.item()) if hasattr(s_tok, "item") else int(s_tok)
++                            toks.append(tid)
++                            sampled_lps.append(row_lp)
++                            if h_cur is not None:
++                                h_cur = mx.concatenate(
++                                    [h_cur, mx.array([tid], dtype=mx.uint32)]
++                                )
++                            if i < b - 1 and tid != drafts[i]:
++                                break
++                    pass_ms = (time.perf_counter() - t_r0) * 1e3
 +
-+                def logprobs_at(i):
-+                    # Reuse the exact distribution sampled, including processor effects.
-+                    if sampled_lps is not None:
-+                        return sampled_lps[i]
-+                    raw = logits[0, i].astype(mx.float32)
-+                    return raw - mx.logsumexp(raw, -1, keepdims=True)
++                    def logprobs_at(i):
++                        # Reuse the exact distribution sampled, including processor effects.
++                        if sampled_lps is not None:
++                            return sampled_lps[i]
++                        raw = logits[0, i].astype(mx.float32)
++                        return raw - mx.logsumexp(raw, -1, keepdims=True)
 +
-+                n_acc = 0
-+                while n_acc < b - 1 and n_acc < len(toks) and toks[n_acc] == drafts[n_acc]:
-+                    t_out = int(toks[n_acc])
-+                    lp_i = logprobs_at(n_acc)
-+                    if history is not None:
-+                        history = mx.concatenate(
-+                            [history, mx.array([t_out], dtype=mx.uint32)]
-+                        )
-+                    observe(t_out)
-+                    ntoks += 1
-+                    n_acc += 1
-+                    yield t_out, lp_i, True
-+                    if ntoks == max_tokens:
++                    n_acc = 0
++                    try:
++                        while n_acc < b - 1 and n_acc < len(toks) and toks[n_acc] == drafts[n_acc]:
++                            t_out = int(toks[n_acc])
++                            lp_i = logprobs_at(n_acc)
++                            if history is not None:
++                                history = mx.concatenate(
++                                    [history, mx.array([t_out], dtype=mx.uint32)]
++                                )
++                            observe(t_out)
++                            ntoks += 1
++                            n_acc += 1
++                            yield t_out, lp_i, True
++                            if ntoks == max_tokens:
++                                break
++
++                        if max_tokens < 0 or ntoks < max_tokens:
++                            t_bonus = int(toks[n_acc])
++                            lp_i = logprobs_at(n_acc)
++                            observe(t_bonus)
++                            if history is not None:
++                                history = mx.concatenate(
++                                    [history, mx.array([t_bonus], dtype=mx.uint32)]
++                                )
++                            yield t_bonus, lp_i, False
++                            ntoks += 1
++                            anchor = t_bonus
++
++                    finally:
++                        # Preserve the issued prefix even when a streaming
++                        # consumer closes on the repair anchor or accepted tail.
++                        keep = n_acc + 1
++                        if use_io:
++                            expert_io.record(draft_rows, n_acc)
++                        _rewind_kv_cache(model_cache, b - keep)
++                        _rewind_conv_states(model_cache, keep)
++                        quantize()
++                    kept_taps = taps[:, :keep, :]
++                    round_ms += pass_ms
++                    if pass_idx == 0:
++                        first_acc, first_ms = n_acc, pass_ms
++                        ctx_h = kept_taps
++                    else:
++                        recovered = n_acc
++                        ctx_h = mx.concatenate([ctx_h, kept_taps], axis=1)
++
++                    # n_acc is the rejected proposal index. Its replacement
++                    # has already been sampled/yielded as the next anchor. Only
++                    # reuse original tokens strictly after it, and only after
++                    # rolling back all stale target KV and conv rows.
++                    if (
++                        pass_idx != 0 or not may_repair or not 0 < n_acc < b - 2
++                        or (max_tokens >= 0 and ntoks >= max_tokens)
++                    ):
 +                        break
++                    repaired = True
++                    t_r0 = time.perf_counter()
++                    da = da[n_acc + 1:]
++                    b = da.size + 1
 +
-+                if max_tokens < 0 or ntoks < max_tokens:
-+                    t_bonus = int(toks[n_acc])
-+                    lp_i = logprobs_at(n_acc)
-+                    observe(t_bonus)
-+                    if history is not None:
-+                        history = mx.concatenate(
-+                            [history, mx.array([t_bonus], dtype=mx.uint32)]
-+                        )
-+                    yield t_bonus, lp_i, False
-+                    ntoks += 1
-+                    anchor = t_bonus
-+
-+                keep = n_acc + 1
-+                if use_io:
-+                    expert_io.record(b - 1, n_acc)
-+                _rewind_kv_cache(model_cache, (b - 1) - n_acc)
-+                _rewind_conv_states(model_cache, keep)
-+                quantize()
-+                ctx_h = taps[:, :keep, :]
-+                gate_ctrl.record_round(keep, r_ms)
++                gate_ctrl.record_round(first_acc + recovered + 1 + int(repaired), round_ms)
 +                if width is not None and not copied:
-+                    width.update(b - 1, n_acc)
++                    width.update(draft_rows, first_acc)
 +                    width.time_plain(gate_ctrl.plain_ms)
-+                    width.time_round(b - 1, r_ms, keep)
++                    width.time_round(draft_rows, first_ms, first_acc + 1)
++                if repair_stats is not None:
++                    for key, delta in (
++                        ("proposals", 1), ("accepted_drafts", first_acc + recovered),
++                        ("repair_attempts", int(repaired)), ("repair_hits", int(recovered > 0)),
++                        ("recovered_drafts", recovered), ("verify_passes", 1 + int(repaired)),
++                    ):
++                        repair_stats[key] = repair_stats.get(key, 0) + delta
 +        finally:
 +            if _bf_set:
 +                os.environ.pop("MLX_OMARCHY_BATCH_FIRST", None)
