@@ -27,7 +27,7 @@
       "name": "pytest",
       "at": "manual",
       "runner": "pytest",
-      "description": "tests/ suite; CI runs `squeal run pytest --base origin/<base>` on pull requests"
+      "description": "tests/ suite; CI runs the whole suite with pytest"
     }
   ]
 }
