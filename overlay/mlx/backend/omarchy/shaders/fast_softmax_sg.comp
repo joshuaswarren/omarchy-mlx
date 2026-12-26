@@ -194,7 +194,9 @@ void main() {
         for (uint j = 0u; j < 2u; ++j) {
           uint index = lane + 32u * k + 256u * j;
           if (index < valid) {
-            local_sum += exp(cache[k][j] - row_max);
+            // The numerator replaces its input after the last use of x.
+            cache[k][j] = exp(cache[k][j] - row_max);
+            local_sum += cache[k][j];
           }
         }
         acc[k] = local_sum;
@@ -231,9 +233,7 @@ void main() {
         for (uint j = 0u; j < 2u; ++j) {
           uint index = lane + 32u * k + 256u * j;
           if (index < row_length) {
-            float value = index < valid
-                ? exp(cache[k][j] - row_max) * normalizer
-                : 0.0;
+            float value = index < valid ? cache[k][j] * normalizer : 0.0;
             output_data
                 .values[params.output_offset + row * row_length + index] =
                 STORE_VALUE(value);
