@@ -8,22 +8,29 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
+
 
 REPO = Path(__file__).resolve().parents[1]
 
 
-def test_rolling_decode_parity(tmp_path):
+@pytest.fixture(scope="module")
+def site(tmp_path_factory):
     from tests.test_apply_mlxlm_series import _patched_mlx_lm
 
-    site = _patched_mlx_lm(tmp_path, "0.32.0").parent
+    return _patched_mlx_lm(tmp_path_factory.mktemp("rolling"), "0.32.0").parent
+
+
+@pytest.mark.parametrize("width", [1, 4])
+def test_rolling_decode_parity(site, width):
     results = []
     for arm in ("0", "1"):
         run = subprocess.run(
-            [sys.executable, __file__, str(site), str(REPO / "scripts")],
+            [sys.executable, __file__, str(site), str(REPO / "scripts"), str(width)],
             env=dict(os.environ, MLX_OMARCHY_SERVER_ROLLING_BATCH=arm,
                      MLX_OMARCHY_SERVER_ASYNC_DETOKENIZE=arm,
                      MLX_OMARCHY_SERVER_LOGPROB_READ="0"),
-            text=True, capture_output=True, timeout=60, check=False,
+            text=True, capture_output=True, timeout=120, check=False,
         )
         assert run.returncode == 0, run.stdout + run.stderr
         print(run.stdout, end="")
@@ -32,7 +39,7 @@ def test_rolling_decode_parity(tmp_path):
     baseline, candidate = results
     assert baseline["responses"] == candidate["responses"]
     assert baseline["pending_at_first_step"] == 0
-    assert candidate["pending_at_first_step"] == 4
+    assert candidate["pending_at_first_step"] == 8 - width
     assert baseline["detok"] == ["worker"]
     assert candidate["detok"] == [f"request-{i}" for i in range(8)]
     for result in results:
@@ -43,7 +50,7 @@ def test_rolling_decode_parity(tmp_path):
         assert eos == [[5, "", "stop", None, None]]
 
 
-def _run(site, scripts):
+def _run(site, scripts, width):
     from concurrent.futures import ThreadPoolExecutor
     from queue import Queue
     import threading
@@ -63,7 +70,8 @@ def _run(site, scripts):
     ready = threading.Event()
     detok_threads = set()
     first_step = []
-    width = 4
+    width = int(width)
+    clients_count = 8
 
     class Model:
         layers = [None]
@@ -86,7 +94,7 @@ def _run(site, scripts):
     class Ingress(Queue):
         def put(self, item):
             super().put(item)
-            if self.qsize() == 2 * width:
+            if self.qsize() == clients_count:
                 ready.set()
 
     raw = Tokenizer(models.WordLevel({"?": 0, "x": 1, "y": 2, "z": 3, "stop": 4, "<eos>": 5},
@@ -101,7 +109,7 @@ def _run(site, scripts):
         is_batchable = True
         model_key = ("test", None, None)
         cli_args = NS(prompt_cache_bytes=None, decode_concurrency=width,
-                      prompt_concurrency=width, prefill_step_size=16, kv_bits=None)
+                      prompt_concurrency=width, prefill_step_size=512, kv_bits=None)
 
         def request_key(self, *_):
             return self.model_key
@@ -158,14 +166,15 @@ def _run(site, scripts):
             stop_words=[], max_tokens=5, num_draft_tokens=0, logprobs=(i == 1),
             top_logprobs=int(i == 1), seed=None, chat_template_kwargs=None,
         )
-        prompt = {1: "y x", 2: "x stop"}.get(i, "x x")
+        prompt = ("y " if i == 1 else "x ") + "x " * 4094 + ("stop" if i == 2 else "x")
         req = sm.CompletionRequest("text", prompt, None, None, None)
-        _, responses = server.generate(req, args)
+        ctx, responses = server.generate(req, args)
+        assert len(ctx.prompt) == 4096
         return [(r.token, r.text, r.finish_reason, r.logprob, r.top_tokens) for r in responses]
 
     try:
-        with ThreadPoolExecutor(2 * width) as clients:
-            output = list(clients.map(request, range(2 * width)))
+        with ThreadPoolExecutor(clients_count) as clients:
+            output = list(clients.map(request, range(clients_count)))
     finally:
         server.stop_and_join()
     print(json.dumps(dict(responses=output, pending_at_first_step=first_step[0],
