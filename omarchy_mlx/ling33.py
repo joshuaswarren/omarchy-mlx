@@ -148,6 +148,39 @@ class DecoderLayer(nn.Module):
         return x + self.mlp(self.post_attention_layernorm(x))
 
 
+class _UnbatchableCache:
+    """Hide ``merge`` so ``mlx_lm.server`` never wraps these caches.
+
+    The server marks a model batchable when every prompt cache exposes
+    ``merge`` and then routes *every* request - even a single prompt -
+    through the padded ``BatchGenerator`` path, which supplies
+    ``BatchKVCache``/padded ``ArraysCache`` objects this model cannot use
+    (contiguous causal geometry only).  Wrapping the made caches hides the
+    attribute, so requests take the ordinary unpadded generator path; every
+    other attribute and the ``ArraysCache`` slot indexing delegate to the
+    real cache, which the decoder unwraps before its type check.
+    """
+
+    __slots__ = ("inner",)
+
+    def __init__(self, inner):
+        object.__setattr__(self, "inner", inner)
+
+    def __getattr__(self, name):
+        if name == "merge":
+            raise AttributeError(name)
+        return getattr(self.inner, name)
+
+    def __setattr__(self, name, value):
+        setattr(self.inner, name, value)
+
+    def __getitem__(self, index):
+        return self.inner[index]
+
+    def __setitem__(self, index, value):
+        self.inner[index] = value
+
+
 class _Decoder(nn.Module):
     def __init__(self, args):
         super().__init__()
@@ -160,9 +193,15 @@ class _Decoder(nn.Module):
         cache = [None] * len(self.layers) if cache is None else cache
         for layer, layer_cache in zip(self.layers, cache, strict=True):
             if layer_cache is not None:
+                inner = (
+                    layer_cache.inner
+                    if isinstance(layer_cache, _UnbatchableCache)
+                    else layer_cache
+                )
                 expected = ArraysCache if layer.is_linear else KVCache
-                if type(layer_cache) is not expected:
+                if type(inner) is not expected:
                     raise ValueError("Ling-3.3-flash requires its unpadded per-layer prompt caches")
+                layer_cache = inner
             x = layer(x, cache=layer_cache)
         return self.norm(x)
 
@@ -197,7 +236,10 @@ class Model(nn.Module):
         return self.model.word_embeddings.as_linear(hidden) if self.lm_head is None else self.lm_head(hidden)
 
     def make_cache(self):
-        return [ArraysCache(size=4) if layer.is_linear else KVCache() for layer in self.layers]
+        return [
+            _UnbatchableCache(ArraysCache(size=4) if layer.is_linear else KVCache())
+            for layer in self.layers
+        ]
 
     @property
     def quant_predicate(self):
