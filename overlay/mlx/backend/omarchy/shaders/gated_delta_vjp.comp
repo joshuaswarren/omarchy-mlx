@@ -110,7 +110,7 @@ float bf16_load(uint16_t bits) {
 
 uint16_t bf16_store(float value) {
   uint bits = floatBitsToUint(value);
-  if ((bits & 0x7fff0000u) == 0x7f800000u) {
+  if ((bits & 0x7fffffffu) > 0x7f800000u) {  // NaN only: Inf stays Inf
     return uint16_t((bits >> 16) | 0x40u);
   }
   return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
@@ -155,7 +155,7 @@ void main() {
   uint qk_head = head / gqa;
   uint qk_stride = (params.matrix_k / gqa) * DK;
   uint v_stride = hv * DV;
-  uint slice_base = head * DV * DK + row * DK + sub * SLICE;
+  uint slice_base = (b * hv + head) * DV * DK + row * DK + sub * SLICE;
 
   float st[SLICE];
   for (uint i = 0u; i < SLICE; ++i) {
@@ -170,7 +170,7 @@ void main() {
         cache_buf.v[base + i] = st[i];
       }
     }
-    float gamma = load_g(t, head);
+    float gamma = load_g(b * T + t, head);
     float beta = bf16_load(b_buf.v[params.aux_offset + (b * T + t) * hv + head]);
     uint t_head = b * T + t;
     uint kt = params.rhs_offset + t_head * qk_stride + qk_head * DK;
@@ -279,7 +279,6 @@ void main() {
   uint t_base_q = params.lhs_offset + b * T * qk_stride + qk_head * DK;
   uint t_base_k = params.rhs_offset + b * T * qk_stride + qk_head * DK;
   uint t_base_v = params.aux_size + b * T * v_stride + head * DV + row;
-  uint t_base_g = params.shape[0] + b * T * hv + head;
   uint t_base_b = params.aux_offset + b * T * hv + head;
   uint t_base_o = params.output_offset + b * T * v_stride + head * DV + row;
 
@@ -306,7 +305,7 @@ void main() {
       for (uint i = 0u; i < NPT; ++i) {
         segst[j][i] = st[i];
       }
-      float gamma = load_g(t, head);
+      float gamma = load_g(b * T + t, head);
       float beta = bf16_load(b_buf.v[t_base_b + t * hv]);
       uint kt = t_base_k + t * qk_stride;
       float k_slice[NPT];
@@ -326,6 +325,8 @@ void main() {
       for (uint x = 0u; x < 32u; ++x) {
         kv_total += s_kv[x][lrow];
       }
+      // Every lane must finish reading s_kv before the next step rewrites it.
+      barrier();
       precise float delta = (bf16_load(v_buf.v[t_base_v + t * v_stride]) - kv_total) * beta;
       for (uint i = 0u; i < NPT; ++i) {
         precise float ns = fma(delta, k_slice[i], st[i] * gamma);
@@ -336,7 +337,7 @@ void main() {
     // Backward over the same steps, newest first.
     for (uint j = seg_len; j-- > 0u;) {
       const uint t = t0 + j;
-      float gamma = load_g(t, head);
+      float gamma = load_g(b * T + t, head);
       float beta = bf16_load(b_buf.v[t_base_b + t * hv]);
       float co = bf16_load(co_buf.v[t_base_o + t * v_stride]);
       uint kt = t_base_k + t * qk_stride;

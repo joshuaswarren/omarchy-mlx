@@ -196,6 +196,20 @@ TEST_CASE("indexer scores match the composed relu-sum masked matmul") {
   }
 }
 
+TEST_CASE("indexer scores write every element past the group-count clamp") {
+  if (!have_gpu()) return;
+  auto s = gpu_stream();
+  // 2048 x 8192 = 65536 groups of 256, one more than the host dispatches.
+  const int S = 2048, nb = 8192, r = 4, D = 8;
+  const int offset = nb * r - S;
+  auto q = pattern({1, 4, S, D}, 7u, 0.5f, 0.0f);
+  auto bk = pattern({1, nb, D}, 11u, 0.4f, 0.0f);
+  auto want = composed_scores(q, bk, offset, r, 1.0f, s);
+  auto got = fast::indexer_scores(q, bk, offset, r, 1.0f, s);
+  eval(want, got);
+  CHECK(max_diff(got, want) <= 1e-3f);
+}
+
 TEST_CASE("row-layout indexer scores are bit-identical to the per-thread kernel") {
   if (!have_gpu()) return;
   using omarchy::ComputeKernel;
