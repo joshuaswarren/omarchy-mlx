@@ -221,6 +221,27 @@ print("AUX", np.array(aux.view(mx.uint16)).ravel().tobytes().hex())
 
 
 class TestGatherQ4WsumShaderContract(unittest.TestCase):
+    def test_q4_moe_epilogue_shader_compiles(self) -> None:
+        shader = (
+            pathlib.Path(__file__).resolve().parents[1]
+            / "overlay/mlx/backend/omarchy/shaders/gather_qmm_q4_w2_moe_epi.comp"
+        )
+        compilers = [
+            [path, "--target-env=vulkan1.3", "-O"]
+            for path in [shutil.which("glslc")] if path
+        ] + [
+            [path, "-V", "--target-env", "vulkan1.3", "-Os"]
+            for path in [shutil.which("glslangValidator")] if path
+        ]
+        if not compilers:
+            self.skipTest("glslc/glslangValidator not installed")
+        with tempfile.TemporaryDirectory() as td:
+            for compiler in compilers:
+                subprocess.run(
+                    [*compiler, str(shader), "-o", str(pathlib.Path(td) / "moe_epi.spv")],
+                    check=True, capture_output=True, text=True, timeout=60,
+                )
+
     def test_wsum_only_shaders_compile_bf16_and_f16(self) -> None:
         glslc = shutil.which("glslc")
         glslang = shutil.which("glslangValidator")
