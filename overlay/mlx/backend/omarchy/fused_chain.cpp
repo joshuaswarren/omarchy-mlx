@@ -11808,7 +11808,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // Fused MoE down-projection GatherQMM(Q4, gs=64, m==1, bf16) + weighted
   // expert sum (Form A: f32 scores + bf16 cast; Form B: bf16 scores).
   // Runs before MoeWeightedSumFold so Q4 decode/small-M sites fold directly
-  // into GatherQmmQ4W2R4S8BF16 (params.flags & 1u, 0-ULP bit-exact).
+  // into the dedicated GatherQmmQ4W2R2S8Wsum kernels (0-ULP bit-exact).
   // Default ON; MLX_OMARCHY_GATHER_Q4_WSUM=0 or MLX_OMARCHY_GATHER_QMM_WORD=0 disables.
   {
     const char* gqw_env = omarchy::env_str("MLX_OMARCHY_GATHER_Q4_WSUM");

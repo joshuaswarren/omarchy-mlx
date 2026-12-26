@@ -11,7 +11,7 @@
 // MIDSB latency hiding, and exact dense qmv left-associative summation order
 // (0-ULP bit-identical to dense quantized_matmul for bf16).
 //
-// Optional fused weighted-expert reduction (BF16 only, params.flags & 1u):
+// Dedicated fused weighted-expert reduction build (GATHER_Q4_WSUM_ONLY):
 // computes sum_{e=0..top_k-1} w[tok, e] * gather_qmm(x, W, lhs, rhs)[tok, e, :]
 // directly in registers, eliminating the [M, top_k, N] intermediate buffer and
 // trailing cast/multiply/reduce/cast dispatches with 0-ULP parity.
@@ -76,7 +76,7 @@ layout(set = 0, binding = 3, std430) writeonly buffer Output { STORAGE_TYPE valu
 layout(set = 0, binding = 4, std430) readonly buffer Biases { STORAGE_TYPE values[]; } biases;
 layout(set = 0, binding = 5, std430) readonly buffer LhsIndex { uint values[]; } lhs_index;
 layout(set = 0, binding = 6, std430) readonly buffer RhsIndex { uint values[]; } rhs_index;
-#if !defined(USE_FP16) || defined(GATHER_Q4_WSUM_ONLY)
+#ifdef GATHER_Q4_WSUM_ONLY
 layout(set = 0, binding = 7, std430) readonly buffer RouterWeights { uint16_t values[]; } router_weights;
 #endif
 
@@ -182,10 +182,8 @@ void main() {
   uint g0 = lane >> group_shift;
   uint sb_delta = params.shape[3] - params.shape[2];
 
-#if !defined(USE_FP16) || defined(GATHER_Q4_WSUM_ONLY)
-#ifndef GATHER_Q4_WSUM_ONLY
-  if ((params.flags & 1u) != 0u) {
-#endif
+#ifdef GATHER_Q4_WSUM_ONLY
+  {
     // 2 columns per subgroup (2 * SUBGROUPS = 16 columns/WG) balances x reuse
     // with high grid occupancy (128 WGs at N=2048 vs 64 at 4 cols/sg) across
     // M1..M6 GPUs during the serial top_k reduction loop.
@@ -310,13 +308,8 @@ void main() {
             STORE_VALUE(out_acc[1]);
       }
     }
-    return;
-#ifndef GATHER_Q4_WSUM_ONLY
   }
-#endif
-#endif
-
-#ifndef GATHER_Q4_WSUM_ONLY
+#else
   uint index_count = params.shape[0];
   uint wg_per_batch = (n + COLS_PER_WG - 1u) / COLS_PER_WG;
   uint total_wgs = index_count * wg_per_batch;
