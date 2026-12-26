@@ -64,19 +64,41 @@ class ExpertStore:
         self._recency_seq = getattr(self, "_recency_seq", 0) + 1
         self._recency[(layer, fc, expert)] = self._recency_seq
 
-    def _evict_one(self):
+    def _anchor_score(self, key):
+        freq_map = getattr(self, "_freq", None) or {}
+        return (
+            freq_map.get(key[:2], {}).get(key[2], 0),
+            getattr(self, "_recency", {}).get(key, 0),
+        )
+
+    def _protecting(self):
+        """Anchor protection is on only with a positive anchor_per_layer and recorded accesses."""
+        return getattr(self, "anchor_per_layer", 0) > 0 and bool(
+            getattr(self, "_freq", None)
+        )
+
+    def _anchors(self):
+        """grp -> (score, key) of the (freq, recency)-hottest cached key per
+        (layer, fc) — the map _evict_one protects. Its inputs only move in
+        _record_access and on cache membership changes, so a caller can keep it
+        live across a burst: update it on each insert and let _evict_one repair
+        the rare group whose anchor the popitem fallback removes."""
+        if not self._protecting():
+            return {}
+        anchors = {}
+        for key in self.cache:
+            grp = key[:2]
+            score = self._anchor_score(key)
+            if grp not in anchors or score > anchors[grp][0]:
+                anchors[grp] = (score, key)
+        return anchors
+
+    def _evict_one(self, anchors=None):
         """Evict the LRU entry while protecting 1 hottest anchor per (layer, fc) when non-anchors exist."""
-        anchor_per_layer = getattr(self, "anchor_per_layer", 0)
-        freq_map = getattr(self, "_freq", None)
-        recency = getattr(self, "_recency", {})
-        if anchor_per_layer > 0 and freq_map:
-            anchors = {}
-            for key in self.cache:
-                grp = (key[0], key[1])
-                score = (freq_map.get(grp, {}).get(key[2], 0), recency.get(key, 0))
-                if grp not in anchors or score > anchors[grp][0]:
-                    anchors[grp] = (score, key)
-            protected = {pair[1] for pair in anchors.values()}
+        if anchors is None:
+            anchors = self._anchors()
+        protected = {key for _, key in anchors.values()}
+        if protected:
             skipped = False
             for key in self.cache:
                 if key in protected:
@@ -87,8 +109,22 @@ class ExpertStore:
                 old = self.cache.pop(key)
                 self.held -= old[0].nbytes + old[1].nbytes
                 return
-        _, old = self.cache.popitem(last=False)
+        key, old = self.cache.popitem(last=False)
         self.held -= old[0].nbytes + old[1].nbytes
+        # The fallback can evict a protected anchor; repair that group's entry
+        # from the cache's next-hottest member so the caller's map stays exact.
+        grp = key[:2]
+        if grp in anchors and anchors[grp][1] == key:
+            best = None
+            for cand in self.cache:
+                if cand[:2] == grp:
+                    score = self._anchor_score(cand)
+                    if best is None or score > best[0]:
+                        best = (score, cand)
+            if best is None:
+                anchors.pop(grp, None)
+            else:
+                anchors[grp] = best
 
     def _tensor(self, name):
         """(fd, absolute byte offset, shape) of a one-byte-per-element tensor in its shard."""
@@ -133,6 +169,10 @@ class ExpertStore:
                 self.cache.move_to_end((layer, *k))
                 pairs[k] = hit
         missing = [k for k in dict.fromkeys(wanted) if k not in pairs]
+        # The anchor map changes only via this call's inserts/evictions — every
+        # _record_access ran in the hit pass above — so keep it live here instead
+        # of rescanning the whole cache inside every _evict_one.
+        anchors = None
         for fc in {fc for fc, _ in missing}:  # open shards and parse headers before the threads share them
             stem = f"layers.{layer}.feed_forward.{_PROJ[fc]}"
             self._tensor(stem), self._tensor(stem + "_scale")
@@ -173,9 +213,21 @@ class ExpertStore:
                 self.read_bytes += size
                 if size <= self.cache_bytes:
                     while self.cache and self.held + size > self.cache_bytes:
-                        self._evict_one()
-                    self.cache[(layer, *k)] = pair
+                        if anchors is None:
+                            anchors = self._anchors()
+                        self._evict_one(anchors)
+                    key = (layer, *k)
+                    self.cache[key] = pair
                     self.held += size
+                    # Gate on _protecting(), not map truthiness: with protection
+                    # off the map must stay empty or inserts would fabricate
+                    # anchors the rescan arm never had; with it on, the map can
+                    # legitimately drain empty and must keep tracking inserts.
+                    if anchors is not None and self._protecting():
+                        grp = key[:2]
+                        score = self._anchor_score(key)
+                        if grp not in anchors or score > anchors[grp][0]:
+                            anchors[grp] = (score, key)
                 pairs[k] = pair
         self.misses += len(missing)
         self.hits += len(dict.fromkeys(wanted)) - len(missing)
