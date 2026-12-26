@@ -76,6 +76,9 @@ layout(push_constant) uniform Params {
 } params;
 
 shared float block_values[256];
+// Publish the last reduction step outside the scratch array so lanes can
+// read the result while other lanes begin overwriting their scratch slots.
+shared float row_stat;
 // Per-row sink broadcast under the G18G thread-0 guard (see main()).
 shared float sink_bcast;
 
@@ -124,18 +127,19 @@ void main() {
     block_values[thread] = local_max;
     barrier();
     float sink_value = has_sink ? sink_bcast : 0.0;
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    for (uint stride = 128u; stride > 1u; stride >>= 1u) {
       if (thread < stride) {
         block_values[thread] =
             nan_max(block_values[thread], block_values[thread + stride]);
       }
       barrier();
     }
-    float row_max = block_values[0];
-    if (has_sink) {
-      row_max = nan_max(row_max, sink_value);
+    if (thread == 0u) {
+      float maximum = nan_max(block_values[0], block_values[1]);
+      row_stat = has_sink ? nan_max(maximum, sink_value) : maximum;
     }
     barrier();
+    float row_max = row_stat;
 
     float local_sum = 0.0;
     for (uint index = thread; index < valid; index += 256u) {
@@ -146,14 +150,17 @@ void main() {
     }
     block_values[thread] = local_sum;
     barrier();
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    for (uint stride = 128u; stride > 1u; stride >>= 1u) {
       if (thread < stride) {
         block_values[thread] += block_values[thread + stride];
       }
       barrier();
     }
-    float normalizer = 1.0 / block_values[0];
+    if (thread == 0u) {
+      row_stat = 1.0 / (block_values[0] + block_values[1]);
+    }
     barrier();
+    float normalizer = row_stat;
 
     for (uint index = thread; index < row_length; index += 256u) {
       float value = index < valid
