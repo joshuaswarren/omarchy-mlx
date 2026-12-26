@@ -1038,6 +1038,86 @@ class DraftShortlistUnitTests(unittest.TestCase):
         self.assertEqual(sl.size, base_size)
         self._parity(head, x, sl)
 
+    def test_tail_ring_grows_in_place(self):
+        """Ring tail: record() scatters into reserved rows, no reallocation."""
+        mx.random.seed(11)
+        h, v = 8, 64
+        head = nn.Linear(h, v, bias=False)
+        head.weight = mx.random.normal((v, h))
+        x = mx.random.normal((3, h))
+        sl = self._sl(head)
+        self.assertTrue(sl.enabled)
+        for b in sl._banks:
+            self.assertTrue(b.use_ring)
+            self.assertEqual(b.w.shape[0], b.base_count + self.ENV_TAIL)
+        w0 = sl._banks[0].w
+        sl.record([20, 21])
+        self.assertIs(sl._banks[0].w, w0)  # scatter, not concatenate
+        sl.record([40])
+        self.assertIs(sl._banks[0].w, w0)
+        self._parity(head, x, sl)
+
+    def test_tail_ring_reset_reuses_capacity(self):
+        """truncate() under the ring is a count move; re-record overwrites."""
+        mx.random.seed(12)
+        h, v = 8, 64
+        head = nn.Linear(h, v, bias=False)
+        head.weight = mx.random.normal((v, h))
+        x = mx.random.normal((2, h))
+        sl = self._sl(head)
+        w0 = sl._banks[0].w
+        base_size = sl.size
+        sl.record([20, 21, 22])
+        sl.reset()
+        self.assertEqual(sl.size, base_size)
+        self.assertIs(sl._banks[0].w, w0)  # no slicing back
+        self._parity(head, x, sl)
+        sl.record([30, 31])
+        self.assertIs(sl._banks[0].w, w0)
+        self.assertEqual(sl.size, base_size + 2)
+        self._parity(head, x, sl)
+
+    def test_tail_ring_matches_legacy_outputs(self):
+        """Ring and concat arms produce identical cols and logits, bit-exact."""
+        mx.random.seed(13)
+        h, v = 8, 64
+        head = nn.Linear(h, v, bias=False)
+        head.weight = mx.random.normal((v, h))
+        x = mx.random.normal((4, h))
+        ring = self._sl(head, MLX_OMARCHY_DRAFT_TAIL_RING="1")
+        legacy = self._sl(head, MLX_OMARCHY_DRAFT_TAIL_RING="0")
+        self.assertEqual(ring._col_ids, legacy._col_ids)
+        for ids in ([20, 21], [5, 40, 41], [20, 42]):
+            ring.record(ids)
+            legacy.record(ids)
+            self.assertEqual(ring._col_ids, legacy._col_ids)
+            self.assertTrue(bool(mx.all(ring.logits(x) == legacy.logits(x))))
+        ring.reset()
+        legacy.reset()
+        self.assertEqual(ring._col_ids, legacy._col_ids)
+        self.assertTrue(bool(mx.all(ring.logits(x) == legacy.logits(x))))
+
+    def test_tail_ring_cap_boundary(self):
+        """Past-tail-max record() is a no-op; in-range adds stay in place."""
+        mx.random.seed(14)
+        h, v = 8, 64
+        head = nn.Linear(h, v, bias=False)
+        head.weight = mx.random.normal((v, h))
+        x = mx.random.normal((2, h))
+        sl = self._sl(head)
+        w0 = sl._banks[0].w
+        tail_max = int(self.ENV["MLX_OMARCHY_DRAFT_TAIL_MAX"])
+        sl.record(list(range(16, 16 + tail_max + 4)))  # overlaps lead range
+        self.assertLessEqual(sl.size, 16 + 8 + tail_max)
+        self._parity(head, x, sl)
+        size_full = sl.size
+        sl.record([17, 18, 19, 43])
+        self.assertEqual(sl.size, size_full)  # tail full: no growth
+        self.assertIs(sl._banks[0].w, w0)
+        self._parity(head, x, sl)
+
+    ENV_TAIL = 16  # MLX_OMARCHY_DRAFT_TAIL_MAX above
+
 
 class DraftShortlistShimTests(unittest.TestCase):
     """End-to-end: shortlist drafting + _mtp_preds accept accounting."""
