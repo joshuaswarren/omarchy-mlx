@@ -4,6 +4,7 @@
 // Verifies one-op batch_open timestamp ordering through the real GPU eval
 // path (eval.cpp -> encoder.cpp -> compute.cpp -> step_timeline.h).
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -17,6 +18,8 @@
 #include "mlx/mlx.h"
 
 namespace mx = mlx::core;
+
+extern "C" void mlx_omarchy_step_timeline_mark(int is_end, std::uint64_t step_id);
 
 namespace {
 
@@ -60,6 +63,9 @@ int run_child_one_op() {
   auto c = mx::add(a, b, stream);
   mx::eval(c);
   mx::synchronize(stream);
+  mlx_omarchy_step_timeline_mark(0, 1);
+  mx::synchronize(stream);
+  mlx_omarchy_step_timeline_mark(1, 1);
   const float* data = c.data<float>();
   if (data[0] != 6.0f || data[3] != 12.0f) {
     std::fprintf(stderr, "one-op add mismatch: %f %f\n", data[0], data[3]);
@@ -117,6 +123,8 @@ int main() {
   uint64_t min_first_op_t0 = UINT64_MAX;
   bool have_step_end = false;
   uint64_t max_step_end_t0 = 0;
+  bool repeated_sync = false;
+  bool repeated_join = false;
 
   std::istringstream iss(out);
   std::string line;
@@ -126,6 +134,14 @@ int main() {
     }
     const std::string kind = extract_str_field(line, "\"kind\":\"");
     const std::string sub = extract_str_field(line, "\"sub\":\"");
+    if (sub == "marker") {
+      repeated_sync = kind == "step_begin";
+    } else if (repeated_sync && sub == "sync_join") {
+      repeated_join = true;
+    } else if (repeated_sync && sub == "timeline_wait") {
+      std::fprintf(stderr, "repeat synchronize waited on a drained timeline\n");
+      return 1;
+    }
     uint64_t t0 = 0;
     if (!extract_u64_field(line, "\"t0\":", t0)) {
       std::fprintf(stderr, "event missing t0: %s\n", line.c_str());
@@ -149,6 +165,11 @@ int main() {
         max_step_end_t0 = t0;
       }
     }
+  }
+
+  if (!repeated_join) {
+    std::fprintf(stderr, "repeat synchronize did not join a submission\n");
+    return 1;
   }
 
   if (!have_batch_open || !have_first_op || !have_step_end) {
