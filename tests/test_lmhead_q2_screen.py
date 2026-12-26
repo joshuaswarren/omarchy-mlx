@@ -331,8 +331,44 @@ def test_lmhead_q2_pack_dequant_affine_bits_and_cli(tmp_path):
     assert np.array_equal(out["scales"], want_scales)
 
 
+def test_lmhead_q2_pack_vectorized_reference_parity():
+    np = pytest.importorskip("numpy")
+    packer = _load_packer()
+
+    rng = np.random.default_rng(31337)
+    for V, K in ((5, 128), (37, 1024), (64, 2304)):
+        W = rng.standard_normal((V, K)).astype(np.float32)
+        W[0, :128] = 0.0  # dead block
+        W[1, 128:256] = 1e-40  # scale underflows f32 to 0
+        codes, scales = packer.pack2(W)
+        codes_ref, scales_ref = packer._pack2_ref(W)
+        assert codes.dtype == codes_ref.dtype and scales.dtype == scales_ref.dtype
+        assert np.array_equal(codes, codes_ref)
+        assert np.array_equal(scales, scales_ref)
+        assert np.array_equal(
+            packer.dequant2(codes, scales), packer._dequant2_ref(codes, scales)
+        )
+
+    for bits in (2, 4, 8):
+        for group in (32, 64, 128):
+            V, words = 4, 8
+            K = words * (32 // bits)
+            if K % group:
+                continue
+            weight = rng.integers(0, 2**32, (V, words), dtype=np.uint32)
+            scales = rng.standard_normal((V, K // group)).astype(np.float32)
+            biases = rng.standard_normal((V, K // group)).astype(np.float32)
+            got = packer.dequant_affine(weight, scales, biases, group=group, bits=bits)
+            want = packer._dequant_affine_ref(
+                weight, scales, biases, group=group, bits=bits
+            )
+            assert got.dtype == want.dtype
+            assert np.array_equal(got, want), f"bits={bits} group={group}"
+
+
 if __name__ == "__main__":
     test_kernel_is_registered_end_to_end()
     test_lmhead_q2_pack_zero_blocks_and_validation()
+    test_lmhead_q2_pack_vectorized_reference_parity()
     test_lmhead_q2_screen_matches_the_packed_reference()
     print("PASS test_lmhead_q2_screen")
