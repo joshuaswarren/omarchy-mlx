@@ -460,6 +460,12 @@ class PatchFetchTests(unittest.TestCase):
             fetched32 = {p.name for p in (prefix / "patches" / "mlx-lm-0.32").iterdir()}
             self.assertIn("mlx-lm-greedy-prune.patch", fetched32)
             self.assertEqual(only_032 - fetched32, set())
+            # Chunked prefill ships the base.py hook in both series and its
+            # shared helper alongside the installer.
+            prefill_patch = "mlx-lm-prefill-sdpa-tiles.patch"
+            self.assertIn(prefill_patch, needed)
+            self.assertIn(prefill_patch, fetched & fetched32)
+            self.assertTrue((prefix / "scripts" / "omarchy_prefill_sdpa.py").is_file())
 
 
 if __name__ == "__main__":

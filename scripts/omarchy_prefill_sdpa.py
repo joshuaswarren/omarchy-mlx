@@ -180,8 +180,8 @@ def chunked_attention(queries, keys, values, scale, mask=None, sinks=None,
     bounded memory: query tiles of q_tile rows against key tiles of
     kv_tile columns, merged with an online softmax in f32.
 
-    mask accepts None (full attention), "causal" (key j visible to query
-    i when j <= (S - L) + i), a bool keep-mask, or an additive float
+    mask accepts None (full attention), "causal" (S >= L, key j visible to
+    query i when j <= (S - L) + i), a bool keep-mask, or an additive float
     mask broadcastable to (B, Hq, L, S). sinks accepts (B, Hq, L): one
     unscaled extra logit per query row, merged like an extra key column
     whose value is zero — the same denominator term the fused primitive
@@ -196,6 +196,8 @@ def chunked_attention(queries, keys, values, scale, mask=None, sinks=None,
     causal = isinstance(mask, str)
     if causal and mask != "causal":
         raise ValueError(f"unsupported mask {mask!r}")
+    if causal and S < L:
+        raise ValueError("chunked causal attention requires at least as many keys as queries")
     kv_off = S - L  # causal origin for continuation prefills
 
     def mask_addend(r0, r1, c0, c1):
@@ -275,13 +277,16 @@ def sdpa_prefill(queries, keys, values, scale, mask=None, sinks=None,
         return None
     B, Hq, L, D = queries.shape
     Hkv, S = keys.shape[1], keys.shape[2]
-    if L <= 1 or S == 0 or Hq % Hkv != 0:
+    causal = isinstance(mask, str) and mask == "causal"
+    # With S < L the leading queries see no key at all; leave those calls
+    # to the upstream primitive instead of starting an empty online merge.
+    if L <= 1 or S == 0 or Hq % Hkv != 0 or (causal and S < L):
         return None
     if keys.dtype != queries.dtype or values.dtype != keys.dtype:
         return None
     if estimate_score_bytes(B, Hq, L, S) < min_bytes:
         return None
-    if mask is not None and not (isinstance(mask, str) and mask == "causal"):
+    if mask is not None and not causal:
         if not isinstance(mask, mx.array) or mask.ndim < 2 or mask.ndim > 4:
             return None
         if mask.shape[-2:] != (L, S):

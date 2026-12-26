@@ -128,7 +128,8 @@ def main():
 
     if ref is not None:
         diff = mx.max(mx.abs(out.astype(mx.float32) - ref.astype(mx.float32)))
-        report["max_abs_diff"] = float(mx.eval(diff))
+        mx.eval(diff)
+        report["max_abs_diff"] = float(diff.item())
 
     if args.autotune:
         report["autotune"] = ops.autotune(q, k, v, scale, mask="causal",

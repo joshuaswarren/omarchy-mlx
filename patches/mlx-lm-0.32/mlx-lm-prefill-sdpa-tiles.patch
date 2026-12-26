@@ -15,7 +15,7 @@
 +    if os.environ.get("MLX_OMARCHY_PREFILL_CHUNK", "1") == "0":
 +        return None
 +    try:
-+        from .omarchy_prefill_sdpa import sdpa_prefill
++        from mlx_lm.omarchy_prefill_sdpa import sdpa_prefill
 +    except ImportError:
 +        return None
 +    return sdpa_prefill(queries, keys, values, scale, mask=mask, sinks=sinks)

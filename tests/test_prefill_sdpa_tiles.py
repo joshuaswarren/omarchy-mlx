@@ -17,6 +17,8 @@ import os
 import pathlib
 import sys
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -256,11 +258,40 @@ class SdpaPrefillRouteTests(_EnvPatch):
                                            min_bytes=1))
 
 
+class CausalShapeTests(_EnvPatch):
+    def test_short_kv_causal_falls_back_before_tiling(self):
+        os.environ["MLX_OMARCHY_PREFILL_CHUNK"] = "1"
+        q = SimpleNamespace(shape=(1, 4, 64, 32), dtype="float16")
+        k = SimpleNamespace(shape=(1, 4, 8, 32), dtype="float16")
+        v = SimpleNamespace(shape=k.shape, dtype=k.dtype)
+        with (
+            mock.patch.object(ops, "_require_mlx"),
+            mock.patch.object(ops, "resolve_tiles", return_value=(16, 8)) as tiles,
+            mock.patch.object(ops, "chunked_attention") as chunked,
+        ):
+            self.assertIsNone(ops.sdpa_prefill(q, k, v, 1, mask="causal", min_bytes=1))
+            tiles.assert_not_called()
+            chunked.assert_not_called()
+            # The same shape is valid with full attention.
+            self.assertIs(ops.sdpa_prefill(q, k, v, 1, min_bytes=1), chunked.return_value)
+
+    def test_direct_chunked_causal_rejects_short_kv(self):
+        q = SimpleNamespace(shape=(1, 4, 64, 32))
+        k = SimpleNamespace(shape=(1, 4, 8, 32))
+        with (
+            mock.patch.object(ops, "_require_mlx"),
+            self.assertRaisesRegex(ValueError, "at least as many keys as queries"),
+        ):
+            ops.chunked_attention(q, k, k, 1, mask="causal", q_tile=16, kv_tile=8)
+
+
 class PatchContractTests(unittest.TestCase):
     def test_patch_anchors_and_apply_registration(self):
         for series in ("patches", "patches/mlx-lm-0.32"):
             patch = (ROOT / series
                      / "mlx-lm-prefill-sdpa-tiles.patch").read_text()
+            # models/base.py imports the helper installed at the package root.
+            self.assertIn("from mlx_lm.omarchy_prefill_sdpa import sdpa_prefill", patch)
             # hunk 2 lands before the upstream single-call fallback
             self.assertIn(
                 "out = _prefill_sdpa_route(queries, keys, values, mask, sinks, scale)",
