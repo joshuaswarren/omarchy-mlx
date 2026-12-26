@@ -14,6 +14,12 @@
 #include "env.h"
 
 namespace mlx::core::omarchy {
+// Split sparse decode work into more groups without changing the four rows per subgroup.
+inline constexpr size_t gather_qmm_q4_w2_cols_per_group(
+    size_t assignments, bool r4s4_enabled) {
+  return r4s4_enabled && assignments > 0 && assignments <= 8 ? 16u : 32u;
+}
+
 
 // Experimental direct W2 gather geometry for the measured single-token down projection.
 inline bool gather_nvfp4_direct_r8(

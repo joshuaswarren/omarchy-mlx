@@ -67,6 +67,25 @@ class TestGatherQmmQ4GroupW2(unittest.TestCase):
         self.assertIn("GatherQmmQ4W2R4S8F16(g32/g128)", pr)
         self.assertIn("GatherQmmQ4W2R4S8BF16(g32/g128)", pr)
 
+    def test_sparse_q4_workgroup_policy(self) -> None:
+        cxx = shutil.which("c++")
+        if cxx is None:
+            self.skipTest("C++ compiler not installed")
+        source = """
+#include "gather_tile_policy.h"
+using mlx::core::omarchy::gather_qmm_q4_w2_cols_per_group;
+static_assert(gather_qmm_q4_w2_cols_per_group(0, true) == 32);
+static_assert(gather_qmm_q4_w2_cols_per_group(1, true) == 16);
+static_assert(gather_qmm_q4_w2_cols_per_group(8, true) == 16);
+static_assert(gather_qmm_q4_w2_cols_per_group(8, false) == 32);
+static_assert(gather_qmm_q4_w2_cols_per_group(9, true) == 32);
+static_assert(gather_qmm_q4_w2_cols_per_group(64, true) == 32);
+"""
+        subprocess.run(
+            [cxx, "-std=c++17", "-fsyntax-only", "-x", "c++", f"-I{SHADER_DIR.parent}", "-"],
+            input=source, text=True, check=True, timeout=30,
+        )
+
     def test_shader_compiles_all_variants(self) -> None:
         glslc = shutil.which("glslc")
         if glslc is None:
@@ -79,6 +98,7 @@ class TestGatherQmmQ4GroupW2(unittest.TestCase):
         variants = (
             ("r4s8_bf16", ["-DROWS_PER_SG=4", "-DSUBGROUPS=8"]),
             ("r4s8_f16", ["-DROWS_PER_SG=4", "-DSUBGROUPS=8", "-DUSE_FP16=1"]),
+            ("r4s4_bf16", ["-DROWS_PER_SG=4", "-DSUBGROUPS=4"]),
             ("wsum_bf16", ["-DROWS_PER_SG=2", "-DSUBGROUPS=8", "-DGATHER_Q4_WSUM_ONLY=1"]),
             ("wsum_f16", ["-DROWS_PER_SG=2", "-DSUBGROUPS=8", "-DUSE_FP16=1", "-DGATHER_Q4_WSUM_ONLY=1"]),
         )
@@ -102,6 +122,8 @@ class TestGatherQmmQ4GroupW2(unittest.TestCase):
                     asm = subprocess.check_output([spirv_dis, str(out)], text=True, timeout=30)
                     bindings = {int(b) for b in re.findall(r"OpDecorate \S+ Binding (\d+)", asm)}
                     self.assertEqual(bindings, set(range(8 if tag.startswith("wsum") else 7)), tag)
+                    threads = 128 if tag == "r4s4_bf16" else 256
+                    self.assertRegex(asm, rf"LocalSize(?: {threads}|Id %uint_{threads})\b")
 
     def test_runtime_dispatch_and_parity(self) -> None:
         if not _gpu_available():

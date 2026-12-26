@@ -1711,6 +1711,7 @@ omarchy_shader(qmm_vec6_c1r8_bf16 shaders/qmm_vec6.comp -DUSE_BF16=1 -DCOLS=1 -D
 omarchy_shader(gather_qmm_word_bf16 shaders/gather_qmm_word.comp)
 omarchy_shader(gather_qmm_word_f16 shaders/gather_qmm_word.comp -DUSE_FP16=1)
 omarchy_shader(gather_qmm_q4_w2_r4s8_bf16 shaders/gather_qmm_q4_w2.comp -DROWS_PER_SG=4 -DSUBGROUPS=8)
+omarchy_shader(gather_qmm_q4_w2_r4s4_bf16 shaders/gather_qmm_q4_w2.comp -DROWS_PER_SG=4 -DSUBGROUPS=4)
 omarchy_shader(gather_qmm_q4_w2_r4s8_f16 shaders/gather_qmm_q4_w2.comp -DROWS_PER_SG=4 -DSUBGROUPS=8 -DUSE_FP16=1)
 omarchy_shader(gather_qmm_q4_w2_rows_t3c4_bf16 shaders/gather_qmm_q4_w2_rows.comp -DTOK=3 -DCOLS=4 -DSUBGROUPS=8)
 omarchy_shader(gather_qmm_q4_w2_rows_t3c4_f16 shaders/gather_qmm_q4_w2_rows.comp -DTOK=3 -DCOLS=4 -DSUBGROUPS=8 -DUSE_FP16=1)

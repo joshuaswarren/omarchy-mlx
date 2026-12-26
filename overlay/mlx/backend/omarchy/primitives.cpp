@@ -6720,7 +6720,6 @@ void dispatch_gather_qmm(
                   omarchy::kMaxComputeGroupCountX);
           return;
         }
-        const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
         // Grouped duplicate-expert Q4 gather matvec for multi-token decode /
         // speculative MTP verify (k >= 1024, 64 <= index_count <= 128; note
         // enclosing use_q4_w2 requires n % 8 == 0 on g64 while g32/g128 accepts
@@ -6798,6 +6797,7 @@ void dispatch_gather_qmm(
               binding(out),
               binding(*biases_d),
               binding(group_table)};
+          const uint64_t wg_per_batch = (static_cast<uint64_t>(n) + 31u) / 32u;
           const uint32_t slice_wgs = checked_u32(
               static_cast<uint64_t>(slice_rows) * wg_per_batch, tag, out);
           encoder.dispatch_compute(
@@ -6810,11 +6810,20 @@ void dispatch_gather_qmm(
                   omarchy::kMaxComputeGroupCountX);
           return;
         }
+        const bool enable_r4s4 = out.dtype() == bfloat16 &&
+            omarchy::env_flag("MLX_OMARCHY_GATHER_Q4_R4S4");
+        const uint64_t cols_per_wg =
+            omarchy::gather_qmm_q4_w2_cols_per_group(index_count, enable_r4s4);
+        const uint64_t wg_per_batch =
+            (static_cast<uint64_t>(n) + cols_per_wg - 1u) / cols_per_wg;
+        const auto q4_kernel = out.dtype() == float16
+            ? omarchy::ComputeKernel::GatherQmmQ4W2R4S8F16
+            : (cols_per_wg == 16u ? omarchy::ComputeKernel::GatherQmmQ4W2R4S4BF16
+                                 : omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16);
         const uint32_t total_wgs = checked_u32(
             static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
         encoder.dispatch_compute(
-            out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmQ4W2R4S8F16
-                                   : omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16,
+            q4_kernel,
             direct_bindings,
             params,
             std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
