@@ -47,3 +47,22 @@
                                  r.finish_reason,
                                  _format_top_logprobs(
                                      r.logprobs,
+@@ -959,6 +966,9 @@
+             # Make the sampler and logit processor
+             sampler = _make_sampler(args, tokenizer)
+             logits_processors = _make_logits_processors(args)
++            need_logprobs = (
++                _LOGPROB_READ_FORCED or args.logprobs or args.top_logprobs > 0
++            )
+ 
+             # Load the KV cache
+             self._log_cache_stats()
+@@ -996,7 +1006,7 @@
+                         gen.token,
+                         current_state,
+                         match_sequence,
+-                        gen.logprobs[gen.token].item(),
++                        gen.logprobs[gen.token].item() if need_logprobs else None,
+                         finish_reason,
+                         _format_top_logprobs(
+                             gen.logprobs, args.top_logprobs, tokenizer

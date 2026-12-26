@@ -78,7 +78,7 @@
       "reason": "0.31.3 adds a module-level `import os` on purpose (9ae64f9e59, pinned by tests/test_server_alias_key_patch.py: insurance for later env-read defaults); 0.32 keeps the inline `import os as _os`"
     },
     "mlx-lm-server-skip-logprob-read.patch": {
-      "sha031": "1a8de45909852f5d19ab0341d9d0bc81c3a919cb8ccf108abe04ad8a0e1f2707",
+      "sha031": "a01058da51618f7da4a746a3b157bb1001cc70a6529b5f8312308b6d6b0a63d5",
       "sha032": "218fb033ecaf843af2162bd0e5ecf8fe1918f734c6eb9237ce6a9c1ea827fa93",
       "reason": "0.31.3 copy keeps the original need_logprob result key and minimal comments; the 0.32 copy uses need_logprobs, widens top_tokens to Optional, and carries the fuller comment block (series-specific server.py layouts)"
     },

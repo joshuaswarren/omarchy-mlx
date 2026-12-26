@@ -99,7 +99,7 @@ def one(rg, n):
             "text": "".join(texts), "logprobs": lps, "top_first": tops_first}
 
 
-def driver(host, port, response_generator, server_class=None, handler_class=None):
+def driver(host, port, response_generator, server_class=None, handler_class=None, **kwargs):
     rg = response_generator
     try:
         warm = one(rg, 8)
