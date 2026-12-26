@@ -26,7 +26,7 @@ from __future__ import annotations
 import functools
 import math
 import struct
-from typing import Iterable, Sequence
+from collections.abc import Iterable
 
 import numpy as np
 
@@ -75,12 +75,12 @@ def e4m3fn_to_float(code: int) -> float:
     return sign * (1.0 + mant / 8.0) * math.ldexp(1.0, exp - 7)
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _e2m1_table() -> tuple[float, ...]:
     return tuple(e2m1_to_float(c) for c in range(E2M1_CODES))
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _e4m3fn_table() -> tuple[float, ...]:
     return tuple(e4m3fn_to_float(c) for c in range(E4M3FN_CODES))
 
@@ -127,7 +127,7 @@ def bf16_bits_to_float(bits: int) -> float:
     return struct.unpack("<f", struct.pack("<I", bits << 16))[0]
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _grid() -> dict[int, int]:
     """BFloat16 bits -> canonical 12-bit word, over the 4,064 finite words."""
     grid: dict[int, int] = {}
@@ -233,10 +233,26 @@ def _pack_words_arr(words: np.ndarray) -> bytes:
     return out.reshape(-1)[: (n * STAGING_BITS + 7) // 8].tobytes()
 
 
+def _pack_input(values: Iterable[int]) -> tuple[list[int], np.ndarray]:
+    """Materialize an iterable without losing its dimensionality."""
+    message = "packing requires a one-dimensional input"
+    # Converting an empty array to a list would lose its original shape.
+    if getattr(values, "ndim", 1) != 1:
+        raise TypeError(message)
+    raw = list(values)
+    try:
+        arr = np.asarray(raw)
+    except ValueError as exc:
+        # NumPy cannot infer a shape for ragged nested sequences.
+        raise TypeError(message) from exc
+    if arr.ndim != 1:
+        raise TypeError(message)
+    return raw, arr
+
+
 def pack_words(codes: Iterable[int]) -> bytes:
-    """Pack 12-bit words little-endian; four words fill six bytes (48 bits)."""
-    raw = list(codes)
-    arr = np.asarray(raw)
+    """Pack 1D 12-bit words little-endian; four words fill six bytes (48 bits)."""
+    raw, arr = _pack_input(codes)
     if arr.dtype.kind in "iub":
         words = arr.astype(np.int64, copy=False)
         bad = np.flatnonzero((words < 0) | (words >= CODE_WORDS))
@@ -279,9 +295,8 @@ def unpack_words(data: bytes, count: int) -> list[int]:
 
 
 def pack_bf16_bits(bits: Iterable[int]) -> bytes:
-    """Pack BFloat16 bit patterns into the 12-bit staging form (bit-exact)."""
-    raw = list(bits)
-    arr = np.asarray(raw)
+    """Pack 1D BFloat16 bit patterns into the 12-bit staging form (bit-exact)."""
+    raw, arr = _pack_input(bits)
     if arr.dtype.kind in "iub":
         vals = arr.astype(np.int64, copy=False)
     else:

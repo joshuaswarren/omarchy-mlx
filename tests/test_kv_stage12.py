@@ -7,6 +7,8 @@ import math
 import random
 import unittest
 
+import numpy as np
+
 from omarchy_mlx import kv_stage12
 from omarchy_mlx.kv_stage12 import (
     CODE_WORDS,
@@ -183,10 +185,6 @@ class TestBFloat16StagingRoundTrip(unittest.TestCase):
         self.assertEqual(dense_nbytes(256), 512)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestVectorizedParity(unittest.TestCase):
     """The numpy batch paths are bit-identical to the scalar reference twins."""
 
@@ -264,3 +262,27 @@ class TestVectorizedParity(unittest.TestCase):
             with self.assertRaises(NotAStagingValueError) as want:
                 kv_stage12._pack_words_ref(bf16_bits_to_word(b) for b in bits)
             self.assertEqual(str(got.exception), str(want.exception))
+
+
+class TestPackingDimensions(unittest.TestCase):
+    def test_packers_reject_non_1d_arrays(self):
+        for pack in (pack_bf16_bits, pack_words):
+            for shape in ((4, 4), (2, 2, 2), (0, 4), ()):
+                with (
+                    self.subTest(packer=pack.__name__, shape=shape),
+                    self.assertRaisesRegex(TypeError, "one-dimensional"),
+                ):
+                    pack(np.zeros(shape, dtype=np.uint16))
+
+    def test_packers_reject_nested_lists(self):
+        for pack in (pack_bf16_bits, pack_words):
+            for values in ([[0, 1, 2, 3], [4, 5, 6, 7]], [[0], [1, 2]]):
+                with (
+                    self.subTest(packer=pack.__name__, values=values),
+                    self.assertRaisesRegex(TypeError, "one-dimensional"),
+                ):
+                    pack(values)
+
+
+if __name__ == "__main__":
+    unittest.main()
