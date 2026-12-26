@@ -567,6 +567,8 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" && -f "$qwen4_layers" ]] &&
     grep -Fq 'cache._omarchy_indexer = True' "$qwen4_layers"; then
   apply mlx-lm-qwen4-split-prefix.patch
 fi
+# Qwen4 DeltaNet: opt-in BF16 decode conv, SiLU and carry update in one dispatch.
+python3 "$ROOT/scripts/patch-mlx-lm-qwen4-gdn-conv.py" "$VENV"
 # Qwen4-35B looped-core sidecar (qwen4_exp/model.py + new loop.py): a model
 # directory bundling loop_adapter_mlx.json + loop_adapter_mlx.safetensors
 # (mlx_serve_looped_qwen4_exp_v1) replays its middle-layer core for extra
