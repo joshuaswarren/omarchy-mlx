@@ -1,6 +1,14 @@
 {
   "fused_kernel_pattern": "Fused|Fold|Online|RopeNorm|ResNorm|AddRmsNorm|AddLayerNorm|AddNorm|NormSandwich|Epi|Outgate|TopK|Topk|Router|Swiglu|Combine|Chain|Pair|QmmVecQ4Multi(?!Token)|MatmulVecMulti",
   "gates": {
+    "gdp-packed-decode": {
+      "binary": "omarchy_gdn_maskless_correctness_tests",
+      "case": "packed delta product decode is bit-exact with row-by-row decode",
+      "kernels": [
+        "GatedDeltaProductK64BF16",
+        "GatedDeltaProductBF16"
+      ]
+    },
     "swiglu-bf16": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager bf16 swiglu is bit-exact and one dispatch",
