@@ -52,14 +52,23 @@ layout(push_constant) uniform Params {
   uint flags;
 } params;
 
-// Long-row variant of the suffix scan: one 256-lane workgroup owns one row.
-// Lane l owns the contiguous tile [l*tile, min((l+1)*tile, row_length)). Each
-// lane sums its tile, a Hillis-Steele pass over shared turns the 256 tile
-// sums into inclusive prefixes, and each lane re-walks its tile emitting the
-// scan with its exclusive prefix. The accumulator stays float32 for every
-// dtype, the same rule scan_suffix.comp follows; only the summation order
-// changes (tile-serial then cross-tile), not the storage or rounding.
-shared float tile_sums[256];
+// Coalesced tiled suffix scan (one 256-lane workgroup per row):
+// - Rows with n <= 256 take a direct 1-element/lane path (2 barriers, zero
+//   s_tile traffic) used by Pass 2 of the two-level chunked scan.
+// - Rows with n > 256 stream 1024-element tiles (4 elements/lane) through
+//   bank-swizzled shared memory so every global load and store is 100%
+//   unit-stride coalesced (1 read + 1 write per element vs 2 uncoalesced
+//   reads + 1 uncoalesced write in baseline).
+// - Cross-lane exclusive prefix uses a 2-level 16x16 forward-addition scan
+//   (2 barriers vs 16 barriers in Hillis-Steele) with zero subtraction so
+//   fl(a + b) - a cancellation and inf - inf NaNs cannot occur.
+// - Total Workgroup memory: 5,188 B (< 5.1 KiB, zero subgroup extensions).
+#define S_IDX(i) ((i) ^ (((i) >> 5u) & 3u))
+
+shared float s_tile[1024];
+shared float s_sum[256];
+shared float s_grp[16];
+shared float s_tile_total;
 
 void main() {
   uint row = gl_WorkGroupID.x;
@@ -67,79 +76,174 @@ void main() {
     return;
   }
   uint n = params.reduce_size;
+  if (n == 0u) {
+    return;
+  }
+
+  uint tid = gl_LocalInvocationID.x;
+  bool rev = (params.flags & 1u) != 0u;
+  bool inclusive = (params.operation == 0u);
   uint start = params.lhs_offset + row * n;
   uint out_start = params.output_offset + row * n;
-  // ceil(n / 256) without overflow at n = 2^32 - 1; lane*tile stays < 2^32.
-  uint tile = n / 256u + (n % 256u != 0u ? 1u : 0u);
-  uint t0 = gl_LocalInvocationID.x * tile;
-  // min(t0 + tile, n) without overflow when t0 + tile wraps at n = 2^32 - 1.
-  uint t1 = (t0 >= n || n - t0 <= tile) ? n : t0 + tile;
+  uint slot = rev ? (255u - tid) : tid;
 
-  float acc = 0.0;
-  for (uint i = t0; i < t1; ++i) {
-    acc += LOAD_VALUE(input_data.values[start + i]);
+  // Fast path for short rows (n <= 256, including Pass 2 block-total scans):
+  // 1 coalesced load, 2-barrier 16x16 exclusive scan, 1 coalesced store.
+  if (n <= 256u) {
+    bool valid = tid < n;
+    float v = valid ? LOAD_VALUE(input_data.values[start + tid]) : 0.0;
+    s_sum[slot] = v;
+    barrier();
+
+    if (tid < 16u) {
+      uint base = tid << 4u;
+      float run = 0.0;
+      for (uint k = 0u; k < 16u; ++k) {
+        float x = s_sum[base + k];
+        s_sum[base + k] = run;
+        run += x;
+      }
+      s_grp[tid] = run;
+    }
+    barrier();
+
+    if (tid == 0u) {
+      float run = 0.0;
+      for (uint k = 0u; k < 16u; ++k) {
+        float x = s_grp[k];
+        s_grp[k] = run;
+        run += x;
+      }
+    }
+    barrier();
+
+    if (valid) {
+      float excl = s_grp[slot >> 4u] + s_sum[slot];
+      float res = inclusive ? (excl + v) : excl;
+      output_data.values[out_start + tid] = STORE_VALUE(res);
+    }
+    return;
   }
-  tile_sums[gl_LocalInvocationID.x] = acc;
-  barrier();
 
-  if ((params.flags & 1u) == 0u) {
-    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
-      float carry = gl_LocalInvocationID.x >= offset
-          ? tile_sums[gl_LocalInvocationID.x - offset]
-          : 0.0;
-      barrier();
-      tile_sums[gl_LocalInvocationID.x] += carry;
+  // Long-row coalesced 1024-element tiled scan (n > 256).
+  uint n_tiles = (n / 1024u) + ((n % 1024u) != 0u ? 1u : 0u);
+  float carry = 0.0;
+
+  for (uint tile_idx = 0u; tile_idx < n_tiles; ++tile_idx) {
+    if (tile_idx > 0u) {
       barrier();
     }
-  } else {
-    // Reverse scan: the cross-tile pass builds suffix sums so each tile's
-    // prefix is the sum of the tiles that follow it.
-    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
-      float carry = gl_LocalInvocationID.x + offset < 256u
-          ? tile_sums[gl_LocalInvocationID.x + offset]
-          : 0.0;
-      barrier();
-      tile_sums[gl_LocalInvocationID.x] += carry;
-      barrier();
+    uint tile_off;
+    uint tile_len;
+    if (!rev) {
+      tile_off = tile_idx * 1024u;
+      uint rem = n - tile_off;
+      tile_len = rem < 1024u ? rem : 1024u;
+    } else {
+      uint rem = n - tile_idx * 1024u;
+      tile_len = rem < 1024u ? rem : 1024u;
+      tile_off = rem - tile_len;
     }
-  }
-  // tile_sums[lane] holds the inclusive tile prefix (forward) or suffix
-  // (reverse). The exclusive carry is the previous (forward) or next
-  // (reverse) lane's inclusive value - read it instead of subtracting
-  // acc, since fl(a + b) - a can erase b entirely and inf - inf NaNs
-  // the tile's outputs.
-  float prefix = (params.flags & 1u) == 0u
-      ? (gl_LocalInvocationID.x > 0u
-             ? tile_sums[gl_LocalInvocationID.x - 1u]
-             : 0.0)
-      : (gl_LocalInvocationID.x < 255u
-             ? tile_sums[gl_LocalInvocationID.x + 1u]
-             : 0.0);
 
-  if ((params.flags & 1u) != 0u) {
-    // Reverse: walk the tile high to low.
-    if (params.operation == 0u) {
-      for (uint i = t1; i-- > t0;) {
-        prefix += LOAD_VALUE(input_data.values[start + i]);
-        output_data.values[out_start + i] = STORE_VALUE(prefix);
+    // 1) Coalesced unit-stride global load into bank-swizzled shared tile.
+    if (tile_len == 1024u) {
+      s_tile[S_IDX(tid)]        = LOAD_VALUE(input_data.values[start + tile_off + tid]);
+      s_tile[S_IDX(tid + 256u)] = LOAD_VALUE(input_data.values[start + tile_off + tid + 256u]);
+      s_tile[S_IDX(tid + 512u)] = LOAD_VALUE(input_data.values[start + tile_off + tid + 512u]);
+      s_tile[S_IDX(tid + 768u)] = LOAD_VALUE(input_data.values[start + tile_off + tid + 768u]);
+    } else {
+      for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (k << 8u) + tid;
+        s_tile[S_IDX(idx)] = (idx < tile_len)
+            ? LOAD_VALUE(input_data.values[start + tile_off + idx])
+            : 0.0;
+      }
+    }
+    barrier();
+
+    // 2) Load 4 contiguous elements per lane (zero bank conflicts) and sum.
+    uint e0 = tid << 2u;
+    float v0 = s_tile[S_IDX(e0 + 0u)];
+    float v1 = s_tile[S_IDX(e0 + 1u)];
+    float v2 = s_tile[S_IDX(e0 + 2u)];
+    float v3 = s_tile[S_IDX(e0 + 3u)];
+    float t_sum = rev ? (((v3 + v2) + v1) + v0) : (((v0 + v1) + v2) + v3);
+    s_sum[slot] = t_sum;
+    barrier();
+
+    // 3) 2-level 16x16 exclusive scan over 256 lane totals (zero subtraction).
+    if (tid < 16u) {
+      uint base = tid << 4u;
+      float run = 0.0;
+      for (uint k = 0u; k < 16u; ++k) {
+        float x = s_sum[base + k];
+        s_sum[base + k] = run;
+        run += x;
+      }
+      s_grp[tid] = run;
+    }
+    barrier();
+
+    if (tid == 0u) {
+      float run = 0.0;
+      for (uint k = 0u; k < 16u; ++k) {
+        float x = s_grp[k];
+        s_grp[k] = run;
+        run += x;
+      }
+      s_tile_total = run;
+    }
+    barrier();
+
+    float my_excl = carry + (s_grp[slot >> 4u] + s_sum[slot]);
+    carry += s_tile_total;
+
+    // 4) Emit 4 scanned outputs in exact direction/inclusivity order.
+    float o0, o1, o2, o3;
+    if (!rev) {
+      if (inclusive) {
+        o0 = my_excl + v0;
+        o1 = o0 + v1;
+        o2 = o1 + v2;
+        o3 = o2 + v3;
+      } else {
+        o0 = my_excl;
+        o1 = my_excl + v0;
+        o2 = o1 + v1;
+        o3 = o2 + v2;
       }
     } else {
-      for (uint i = t1; i-- > t0;) {
-        output_data.values[out_start + i] = STORE_VALUE(prefix);
-        prefix += LOAD_VALUE(input_data.values[start + i]);
+      if (inclusive) {
+        o3 = my_excl + v3;
+        o2 = o3 + v2;
+        o1 = o2 + v1;
+        o0 = o1 + v0;
+      } else {
+        o3 = my_excl;
+        o2 = my_excl + v3;
+        o1 = o2 + v2;
+        o0 = o1 + v1;
       }
     }
-  } else if (params.operation == 0u) {
-    // Inclusive: the running sum covers the current element.
-    for (uint i = t0; i < t1; ++i) {
-      prefix += LOAD_VALUE(input_data.values[start + i]);
-      output_data.values[out_start + i] = STORE_VALUE(prefix);
-    }
-  } else {
-    // Exclusive: the running sum covers only earlier elements.
-    for (uint i = t0; i < t1; ++i) {
-      output_data.values[out_start + i] = STORE_VALUE(prefix);
-      prefix += LOAD_VALUE(input_data.values[start + i]);
+    s_tile[S_IDX(e0 + 0u)] = o0;
+    s_tile[S_IDX(e0 + 1u)] = o1;
+    s_tile[S_IDX(e0 + 2u)] = o2;
+    s_tile[S_IDX(e0 + 3u)] = o3;
+    barrier();
+
+    // 5) Coalesced unit-stride global store from shared tile.
+    if (tile_len == 1024u) {
+      output_data.values[out_start + tile_off + tid]        = STORE_VALUE(s_tile[S_IDX(tid)]);
+      output_data.values[out_start + tile_off + tid + 256u] = STORE_VALUE(s_tile[S_IDX(tid + 256u)]);
+      output_data.values[out_start + tile_off + tid + 512u] = STORE_VALUE(s_tile[S_IDX(tid + 512u)]);
+      output_data.values[out_start + tile_off + tid + 768u] = STORE_VALUE(s_tile[S_IDX(tid + 768u)]);
+    } else {
+      for (uint k = 0u; k < 4u; ++k) {
+        uint idx = (k << 8u) + tid;
+        if (idx < tile_len) {
+          output_data.values[out_start + tile_off + idx] = STORE_VALUE(s_tile[S_IDX(idx)]);
+        }
+      }
     }
   }
 }
