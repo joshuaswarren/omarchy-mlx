@@ -1,5 +1,6 @@
 # Copyright © 2026 Apple Inc.
 
+from copy import copy
 import math
 from typing import Any
 
@@ -8,6 +9,7 @@ import mlx.nn as nn
 
 from mlx_lm.models.qwen4_exp import _sparse_attention as sparse_attention
 from mlx_lm.models.base import scaled_dot_product_attention
+from mlx_lm.models.cache import ArraysCache, CacheList
 from mlx_lm.models.switch_layers import SwitchGLU
 from mlx_lm.models.gated_delta import gated_delta_update
 from mlx_lm.models.qwen4_exp.config import TextArgs
@@ -732,6 +734,18 @@ def _inject(hyper: mx.array, x: mx.array, inject: mx.array) -> mx.array:
     return hyper + (x[..., None, :] * inject[..., None]).reshape(*x.shape[:-1], -1)
 
 
+def _fork_cache(cache):
+    if isinstance(cache, CacheList):
+        return CacheList(*(_fork_cache(part) for part in cache.caches))
+    branch = copy(cache)
+    if isinstance(cache, ArraysCache):
+        branch.cache = cache.cache.copy()
+    elif cache.keys is not None:
+        # Slice assignment replaces an MLX array's handle, even when its data is shared.
+        branch.keys, branch.values = cache.keys[:], cache.values[:]
+    return branch
+
+
 class DecoderLayer(nn.Module):
     def __init__(self, args: TextArgs, *, layer_idx: int):
         super().__init__()
@@ -767,7 +781,40 @@ class DecoderLayer(nn.Module):
             x = self.linear_attn(x, conv_mask, cache)
         else:
             x = self.self_attn(x, mask, cache)
-        h = _inject(h, x, inject)
+        return self._moe_residual(_inject(h, x, inject))
 
+    def _moe_residual(self, h):
         x, inject = self.mlp_hyper_connection(h)
         return _inject(h, self.mlp(x), inject)
+
+    def verify_tree(self, h, ids, parents, prefix):
+        # Only sequence mixers take branch-local state; hyper-connections and
+        # expert matmuls see all tree rows in one dispatch graph.
+        states = [None] * len(parents)
+        if self.ple is not None:
+            h = self._tree_ple(h, ids, parents, prefix, states)
+
+        x, inject = self.attn_hyper_connection(h)
+
+        outputs = []
+        for i, parent in enumerate(parents):
+            source = prefix if parent == -1 else states[parent]
+            row = x[:, i : i + 1]
+            if self.layer_type == "linear_attention":
+                state = states[i] if self.ple is not None else _fork_cache(source)
+                state[0], state[1] = source[0], source[1]
+                outputs.append(self.linear_attn(row, cache=state))
+            else:
+                state = _fork_cache(source)
+                outputs.append(self.self_attn(row, cache=state))
+            states[i] = state
+        return self._moe_residual(_inject(h, mx.concatenate(outputs, axis=1), inject)), states
+
+    def _tree_ple(self, h, ids, parents, prefix, states):
+        rows = []
+        for i, parent in enumerate(parents):
+            state = _fork_cache(prefix if parent == -1 else states[parent])
+            row = h[:, i : i + 1]
+            rows.append(row + self.ple(row, ids[:, i : i + 1], state))
+            states[i] = state
+        return mx.concatenate(rows, axis=1)

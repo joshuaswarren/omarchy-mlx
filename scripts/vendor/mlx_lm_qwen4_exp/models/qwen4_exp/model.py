@@ -54,6 +54,15 @@ class Qwen4ExpModel(nn.Module):
             h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
         return self.hyper_connection_mixer(h)
 
+    def verify_tree(self, tree, cache):
+        ids = mx.array([tree.tokens], dtype=mx.uint32)
+        h = mx.tile(self.embed_tokens(ids), (1, 1, self.hc))
+        layer_states = []
+        for layer, c in zip(self.layers, cache, strict=True):
+            h, states = layer.verify_tree(h, ids, tree.parents, c)
+            layer_states.append(states)
+        return self.hyper_connection_mixer(h), [list(row) for row in zip(*layer_states)]
+
 
 class Model(nn.Module):
     model_args = ModelArgs
@@ -74,10 +83,17 @@ class Model(nn.Module):
         cache: list[Any] | None = None,
         input_embeddings: mx.array | None = None,
     ) -> mx.array:
-        out = self.model(inputs, cache, input_embeddings)
+        return self._logits(self.model(inputs, cache, input_embeddings))
+
+    def verify_tree(self, tree, cache):
+        """Score one packed VerificationTree against an unpadded make_cache() prefix."""
+        h, states = self.model.verify_tree(tree, cache)
+        return self._logits(h), states
+
+    def _logits(self, h):
         if self.args.text.tie_word_embeddings:
-            return self.model.embed_tokens.as_linear(out)
-        return self.lm_head(out)
+            return self.model.embed_tokens.as_linear(h)
+        return self.lm_head(h)
 
     def sanitize(self, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         return checkpoint.sanitize(self, weights)
