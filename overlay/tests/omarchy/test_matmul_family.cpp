@@ -11029,7 +11029,8 @@ TEST_CASE("G17C wide MXFP4 verify matches the already shipped NAX kernel bit for
       value = static_cast<float>(state >> 24) / 128.0f - 1.0f;
     }
     for (int m : {8, 9, 12, 15, 16}) {
-      CAPTURE(m, n);
+      CAPTURE(m);
+      CAPTURE(n);
       array x = astype(
           array(input.data(), Shape{m, k}, float32), bfloat16, stream);
       REQUIRE(evaluation_error(x).empty());
