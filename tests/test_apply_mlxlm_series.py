@@ -866,3 +866,136 @@ for sparse_min in (1, 32768):
                 for cache, (keys, values) in zip(restored.caches, prefixes):
                     assert cache.prefix_keys is keys and cache.prefix_values is values
 """, site)
+
+def test_stock_vulkan_32k_admits_four_and_caps_prefill(tmp_path):
+    """Real HTTP/worker queues, deterministic stream stand-in (no Vulkan claim)."""
+    site = _patched_mlx_lm(tmp_path, "0.32.0")
+    _run_patched(r'''
+import concurrent.futures
+import functools
+import json
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+import mlx.core as mx
+from mlx_provenance import native_provenance, provenance_line
+prov = native_provenance(upstream_cpu=True)
+print(provenance_line(prov), flush=True)
+assert prov["verified"] == "match", prov
+mx.set_default_device(mx.cpu)
+sys.path.insert(0, str(__import__('pathlib').Path(sys.argv[1]).parent))
+from mlx_lm import server
+
+N = 32768
+
+class Tokenizer:
+    has_thinking = has_tool_calling = False
+    tool_parser = None
+    structural_markers = ()
+    eos_token_ids = {0}
+
+    def encode(self, text, **kwargs):
+        return [1] if text == "\n" else [int(text)] * N
+
+class Provider:
+    is_batchable = True
+    model_key = ('test', None, None)
+    model = object()
+    tokenizer = Tokenizer()
+    draft_model = None
+
+    def __init__(self, args):
+        self.cli_args = args
+
+    def load_default(self): pass
+    def load(self, *args): return self.model, self.tokenizer
+    def reset(self): pass
+
+class NoRetention:
+    def fetch_nearest_cache(self, *args): raise AssertionError('retained KV lookup')
+    def insert_cache(self, *args): raise AssertionError('retained KV insert')
+
+
+def run(bits):
+    options = NS(omarchy_kv_pressure="auto", kv_bits=bits, quantized_kv_start=None,
+                 prefill_step_size=None if bits is None else 64, kv_group_size=64, max_tokens=1,
+                 num_draft_tokens=0, temp=0.0, top_p=1.0, top_k=0,
+                 min_p=0.0, allowed_origins=[])
+    with patch.object(mx, 'default_device', return_value=mx.gpu):
+        server._configure_omarchy_kv_pressure(options)
+    assert options.omarchy_kv_pressure and options.kv_bits == (bits or 8)
+    assert options.quantized_kv_start == 0
+    started, release = threading.Event(), threading.Event()
+    visits = []
+
+    def fake_stream(**kw):
+        row = kw['prompt'][0]
+        assert len(kw['prompt']) == N
+        assert kw['prefill_step_size'] == (256 if bits is None else 64), kw['prefill_step_size']
+        assert kw['kv_bits'] == (bits or 8) and kw['quantized_kv_start'] == 0
+        if not visits:
+            started.set()
+            assert release.wait(15)
+        visits.append(row)
+        if row == 99:
+            raise RuntimeError('injected generation failure')
+        yield NS(text='ok', token=42, finish_reason='length', logprobs=None)
+
+    with patch.object(server, 'make_prompt_cache', return_value=[]), \
+            patch.object(server, 'stream_generate', fake_stream):
+        rg = server.ResponseGenerator(Provider(options), NoRetention())
+        handler = functools.partial(server.APIHandler, rg, system_fingerprint='cpu')
+        with server.ThreadingHTTPServer(('127.0.0.1', 0), handler) as httpd:
+            thread = threading.Thread(target=httpd.serve_forever)
+            thread.start()
+
+            def request(row):
+                url = f'http://127.0.0.1:{httpd.server_port}/v1/completions'
+                req = urllib.request.Request(url, json.dumps({'prompt': str(row)}).encode(),
+                                             {'Content-Type': 'application/json'})
+                try:
+                    with urllib.request.urlopen(req, timeout=20) as res:
+                        return res.status, json.load(res), res.headers.get('Retry-After')
+                except urllib.error.HTTPError as err:
+                    with err:
+                        return err.code, json.load(err), err.headers.get('Retry-After')
+
+            try:
+                with concurrent.futures.ThreadPoolExecutor(4) as pool:
+                    jobs = [pool.submit(request, row) for row in range(1, 5)]
+                    try:
+                        assert started.wait(10)
+                        deadline = time.monotonic() + 5
+                        while rg.requests.qsize() < 3 and time.monotonic() < deadline:
+                            time.sleep(.01)
+                        assert rg.requests.qsize() == 3 and not visits
+                        assert request(5) == (503, {'error': 'server_busy'}, '1')
+                    finally:
+                        release.set()
+                    for job in jobs:
+                        status, body, _ = job.result(timeout=20)
+                        assert status == 200 and body['usage']['prompt_tokens'] == N, body
+                        assert body['choices'][0]['finish_reason'] == 'length', body
+                assert sorted(visits) == [1, 2, 3, 4]
+                assert request(99)[:2] == (500, {'error': 'generation_failed'})
+                assert request(6)[0] == 200
+            finally:
+                httpd.shutdown()
+                thread.join()
+                rg.stop_and_join()
+
+with patch.object(mx, 'device_info', return_value={'device_name': 'Apple G17C'}), \
+        patch.object(server, '_omarchy_prefill_headroom_bytes', return_value=4 << 30), \
+        patch.object(server, '_omarchy_prefill_retained_layers', return_value=0):
+    run(None)
+    run(4)
+    off = NS(omarchy_kv_pressure='off', kv_bits=None, quantized_kv_start=None)
+    server._configure_omarchy_kv_pressure(off)
+    assert not off.omarchy_kv_pressure and off.kv_bits is None
+    assert off.quantized_kv_start == server.DEFAULT_QUANTIZED_KV_START
+''', site)

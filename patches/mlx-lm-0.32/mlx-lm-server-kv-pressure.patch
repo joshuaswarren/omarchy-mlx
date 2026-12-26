@@ -1,0 +1,240 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -16,7 +16,7 @@
+ from pathlib import Path
+ from queue import Empty as QueueEmpty
+ from queue import Queue
+-from threading import Thread
++from threading import BoundedSemaphore, Thread
+ from typing import (
+     Any,
+     Callable,
+@@ -36,6 +36,9 @@
+     DEFAULT_QUANTIZED_KV_START,
+     BatchGenerator,
+     TextStateMachine,
++    _omarchy_prefill_headroom_bytes,
++    _omarchy_prefill_retained_layers,
++    _omarchy_prefill_step,
+     make_stop_sequences,
+     make_text_state_machine,
+     stream_generate,
+@@ -1110,16 +1113,48 @@
+     )
+ 
+ 
++# The stock quantized cache has no BatchGenerator merge contract. Keep one
++# active generation and admit three more callers without creating any KV for
++# them until the worker begins their request. Hold permits in the worker, not
++# the HTTP connection, so a disconnect cannot overbook the queue.
++_OMARCHY_INFLIGHT_LIMIT = 4
++
++
++class _AdmissionFull(RuntimeError):
++    pass
++
++
++def _configure_omarchy_kv_pressure(args):
++    args.omarchy_kv_pressure = (
++        args.omarchy_kv_pressure == "auto"
++        and platform.system() == "Linux"
++        and mx.default_device() == mx.gpu
++        and _omarchy_prefill_headroom_bytes() is not None
++    )
++    if args.omarchy_kv_pressure and args.kv_bits is None:
++        args.kv_bits = 8
++    if args.quantized_kv_start is None:
++        args.quantized_kv_start = (
++            0 if args.omarchy_kv_pressure else DEFAULT_QUANTIZED_KV_START
++        )
++
++
+ class ResponseGenerator:
+     def __init__(self, model_provider: ModelProvider, prompt_cache: LRUPromptCache):
+         self.model_provider = model_provider
+         self.prompt_cache = prompt_cache
+         self.requests = Queue()
++        self._kv_pressure = getattr(model_provider.cli_args, "omarchy_kv_pressure", False)
+         self._state_machine_cache = {}
+ 
+         self._time_budget = TimeBudget()
+         self._is_distributed = mx.distributed.init().size() > 1
+         self._rank = mx.distributed.init().rank()
++        # Only rank zero accepts HTTP requests; peers receive the shared work.
++        self._admission = (
++            BoundedSemaphore(_OMARCHY_INFLIGHT_LIMIT)
++            if self._kv_pressure and self._rank == 0 else None
++        )
+         self._stop = False
+         self._generation_failed = False
+         self._generation_thread = Thread(target=self._run_generate)
+@@ -1329,7 +1364,8 @@
+ 
+     def _is_batchable(self, args):
+         return (
+-            self.model_provider.is_batchable
++            not self._kv_pressure
++            and self.model_provider.is_batchable
+             and args.seed is None
+             and self.cli_args.kv_bits is None
+         )
+@@ -1386,6 +1422,21 @@
+             if request is not None:
+                 rqueue, request, args = request
+ 
++                if self._kv_pressure:
++                    try:
++                        try:
++                            self.model_provider.load(
++                                args.model.model, args.model.adapter, args.model.draft
++                            )
++                        except Exception as error:
++                            rqueue.put(error)
++                        else:
++                            self._serve_single((rqueue, request, args), generation_stream)
++                    finally:
++                        if self._admission is not None:
++                            self._admission.release()
++                    continue
++
+                 # Can it be added to the current batch?
+                 if (
+                     batch_generator is not None
+@@ -1707,13 +1758,16 @@
+                 _LOGPROB_READ_FORCED or args.logprobs or args.top_logprobs > 0
+             )
+ 
+-            # Load the KV cache
+-            self._log_cache_stats()
+-            cache, rest = self.prompt_cache.fetch_nearest_cache(
+-                self.model_provider.model_key, prompt
+-            )
++            # Do not hold a previous 32K cache alongside the active request.
++            if self._kv_pressure:
++                cache, rest = None, prompt
++            else:
++                self._log_cache_stats()
++                cache, rest = self.prompt_cache.fetch_nearest_cache(
++                    self.model_provider.model_key, prompt
++                )
+             ctx.prompt_cache_count = len(prompt) - len(rest)
+-            cache_key = prompt[:]
++            cache_key = None if self._kv_pressure else prompt[:]
+             if cache is None:
+                 cache = make_prompt_cache(self.model_provider.model)
+                 if self.model_provider.draft_model is not None:
+@@ -1722,6 +1776,15 @@
+             # Process the prompt and generate tokens
+             # Own matcher: the automaton is cached across requests.
+             stop_matcher = stop_sequences.matcher()
++            prefill_step = self.cli_args.prefill_step_size
++            if self._kv_pressure:
++                safe_step = _omarchy_prefill_step(
++                    None,
++                    len(prompt),
++                    _omarchy_prefill_headroom_bytes(),
++                    _omarchy_prefill_retained_layers(model),
++                )
++                prefill_step = safe_step if prefill_step is None else min(prefill_step, safe_step)
+             for gen in stream_generate(
+                 model=model,
+                 stream=stream,
+@@ -1734,7 +1797,7 @@
+                 draft_model=draft_model,
+                 num_draft_tokens=args.num_draft_tokens,
+                 prompt_progress_callback=progress,
+-                prefill_step_size=self.cli_args.prefill_step_size,
++                prefill_step_size=prefill_step,
+                 kv_bits=self.cli_args.kv_bits,
+                 kv_group_size=self.cli_args.kv_group_size,
+                 quantized_kv_start=self.cli_args.quantized_kv_start,
+@@ -1756,7 +1819,8 @@
+                         ),
+                     )
+                 )
+-                cache_key.append(gen.token)
++                if cache_key is not None:
++                    cache_key.append(gen.token)
+ 
+                 if ctx._should_stop:
+                     if self._is_distributed:
+@@ -1768,10 +1832,10 @@
+ 
+             rqueue.put(None)
+ 
+-            # Save the KV cache again
+-            self.prompt_cache.insert_cache(
+-                self.model_provider.model_key, cache_key, cache
+-            )
++            if cache_key is not None:
++                self.prompt_cache.insert_cache(
++                    self.model_provider.model_key, cache_key, cache
++                )
+ 
+         except Exception as error:
+             logging.error("Single generation failed: %s", type(error).__name__)
+@@ -1796,6 +1860,8 @@
+         response_queue = Queue()
+         if not self.generation_available():
+             raise RuntimeError("generation thread died")
++        if self._admission is not None and not self._admission.acquire(blocking=False):
++            raise _AdmissionFull()
+         self.requests.put((response_queue, request, generation_args))
+ 
+         def _inner():
+@@ -2220,6 +2286,14 @@
+                 args,
+                 progress_callback=keepalive_callback,
+             )
++        except _AdmissionFull:
++            payload = b'{"error": "server_busy"}'
++            self._set_completion_headers(503)
++            self.send_header("Retry-After", "1")
++            self.send_header("Content-Length", str(len(payload)))
++            self.end_headers()
++            self.wfile.write(payload)
++            return
+         except Exception as e:
+             if isinstance(e, RuntimeError) and str(e) == "generation_failed":
+                 self._send_generation_error()
+@@ -2756,7 +2830,8 @@
+         default=None,
+         help="Number of bits for KV cache quantization (e.g., 4 or 8). "
+         "Reduces memory usage for long contexts. Disables batching, so "
+-        "requests are served one at a time. Default: None (full precision)",
++        "requests are served one at a time. Default: 8 with the Omarchy "
++        "KV pressure profile, full precision otherwise.",
+     )
+     parser.add_argument(
+         "--kv-group-size",
+@@ -2767,11 +2842,18 @@
+     parser.add_argument(
+         "--quantized-kv-start",
+         type=int,
+-        default=DEFAULT_QUANTIZED_KV_START,
++        default=None,
+         help="Token position to start KV cache quantization "
+-        f"(default: {DEFAULT_QUANTIZED_KV_START})",
++        f"(default: 0 with the Omarchy profile, {DEFAULT_QUANTIZED_KV_START} otherwise)",
+     )
+     parser.add_argument(
++        "--omarchy-kv-pressure",
++        choices=("auto", "off"),
++        default="auto",
++        help="On Omarchy Vulkan, cap prefill chunks, disable retained KV, and admit "
++        "four requests (one active). Use off to restore the stock server policy.",
++    )
++    parser.add_argument(
+         "--pipeline",
+         action="store_true",
+         help="Use pipelining instead of tensor parallelism",
+@@ -2791,6 +2873,9 @@
+         help="Require this bearer key on every route but /health",
+     )
+     args = parser.parse_args()
++    if args.prefill_step_size is not None and args.prefill_step_size < 1:
++        parser.error("--prefill-step-size must be positive")
++    _configure_omarchy_kv_pressure(args)
+     if args.moe_top_k is not None:
+         os.environ["MLX_OMARCHY_MOE_TOP_K"] = str(args.moe_top_k)
+     _ = maybe_set_recommended_wired_limit()
