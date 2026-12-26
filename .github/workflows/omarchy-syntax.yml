@@ -20,6 +20,11 @@ name: Omarchy backend syntax gate
 # two jobs ran merged from 2026-11 until this re-split, and the 30-day CI
 # baseline showed the merged job averaging ~68 min wall per run.
 #
+# The fused-kernel parity cases are not in this workflow: they run in
+# kernel-numerics.yml, whose FP16 bit-parity job is required on main. A
+# required status check cannot come from a path-filtered workflow, because
+# a pull request the filter skips never reports it.
+#
 # Preprocessor-state limitation: the backend's bf16 direct GEMM path is
 # enabled only when the configured shader compiler accepts GL_EXT_bfloat16
 # (shaderc/glslc and recent glslang do; glslang 12 does not). The probe at
@@ -216,7 +221,9 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release
       - name: Build embedded shader headers
         run: cmake --build .work/build --target omarchy_shaders
-      - name: Build translator, vocabulary-tail, mask-layout, step-timeline, vram-activations, runtime, fused-mask, matmul, row-reduce, fused-parity, quantization-dispatch-parity and capability-simulation unit tests
+      - name: Build translator, vocabulary-tail, mask-layout, step-timeline, vram-activations, runtime, fused-mask, matmul, row-reduce, quantization-dispatch-parity and capability-simulation unit tests
+        # The fused-chain differential cases are not built here: the required
+        # FP16 bit-parity job (kernel-numerics.yml) builds and runs them.
         run: |
           cmake --build .work/build --target omarchy_custom_kernel_translate_tests \
             omarchy_vocab_tail_tests omarchy_sdpa_decode_mask_layout_tests \
@@ -224,19 +231,11 @@ jobs:
             omarchy_honeykrisp_identity_tests \
             omarchy_vram_activations_tests omarchy_runtime_tests \
             omarchy_sdpa_decode_fused_tests omarchy_sdpa_split_tests omarchy_matmul_family_tests \
-            omarchy_reduce_row_tests omarchy_fused_chain_tests omarchy_fast_ops_tests \
+            omarchy_reduce_row_tests omarchy_fast_ops_tests \
             omarchy_sg8_prefill_swiglu_tests omarchy_capability_sim_tests \
             omarchy_sdpa_causal_ragged_tests omarchy_sdpa_vjp_window_tests \
             omarchy_conv_gemm_decomp_tests omarchy_quant_dispatch_parity_tests \
             omarchy_linalg_ops_tests
-      - name: Run the fused-kernel parity gate (software Vulkan, 150 s budget)
-        # The static check validates G14C-only records. This step runs every
-        # lavapipe case, with 32-lane subgroups so the Apple kernels engage.
-        run: |
-          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
-          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
-          export VK_DRIVER_FILES="${icds[0]}"
-          python3 scripts/ci/fused_parity_gate.py run --build .work/build --budget 150
       - name: Run the quantization dispatch parity gate (software Vulkan, 120 s budget)
         # One doctest case per table row (affine Q4, affine Q8, dense BF16;
         # both weight layouts; decode and prefill rows). Each case's
@@ -304,8 +303,9 @@ jobs:
           .work/build/tests/omarchy/omarchy_sdpa_vjp_window_tests
           .work/build/tests/omarchy/omarchy_fast_ops_tests --test-case="*sdpa vjp*"
       - name: Run the sandwich RMSNorm route test (software Vulkan)
-        # The fused parity gate above runs the bit-exact case. This one covers the switch, the row length,
-        # the dtype and the shape checks.
+        # The FP16 bit-parity job (kernel-numerics.yml) runs the bit-exact
+        # case. This one covers the switch, the row length, the dtype and
+        # the shape checks.
         env:
           MLX_OMARCHY_ALLOW_NON_APPLE: "1"
         run: |
@@ -438,7 +438,7 @@ jobs:
           grep -Eq 'assertions: *[1-9][0-9]* \| *[1-9][0-9]* passed \| 0 failed' .work/sdpa-decode-masked.out
       - name: Run the MTP verify-rows exactness test (software Vulkan, 32-lane subgroups)
         # The two decode SDPA kernels this test compares need 32-lane subgroups. Lavapipe's subgroup size is its
-        # vector width over 32, so it runs with 1024-bit vectors, as the fused parity gate does.
+        # vector width over 32, so it runs with 1024-bit vectors, as the FP16 bit-parity job does.
         env:
           MLX_OMARCHY_ALLOW_NON_APPLE: "1"
           LP_NATIVE_VECTOR_WIDTH: "1024"
