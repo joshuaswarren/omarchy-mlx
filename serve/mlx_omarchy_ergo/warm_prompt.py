@@ -34,6 +34,19 @@ from collections import OrderedDict
 from typing import Callable, List
 
 
+def encode_rendered(tokenizer, text: str) -> List[int]:
+    """Tokenize a rendered prompt with the string route's special-token
+    policy. mlx-lm's ``stream_generate`` (0.31.3+) passes
+    ``add_special_tokens=False`` when the rendered text already starts with
+    ``bos_token``, so a tokenizer whose post-processor inserts BOS cannot
+    produce a second one. The warm-prompt array path and its self-check must
+    observe the same ids — a default ``encode`` would diverge exactly on
+    those tokenizers."""
+    bos = getattr(tokenizer, "bos_token", None)
+    return tokenizer.encode(
+        text, add_special_tokens=bos is None or not text.startswith(bos))
+
+
 class WarmPrompt:
     """Pre-tokenized prompt prefixes keyed on the rendered text itself.
 

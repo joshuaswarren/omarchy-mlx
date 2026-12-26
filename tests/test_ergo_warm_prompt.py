@@ -19,7 +19,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "serve"))
 sys.path.insert(0, str(REPO / "tests" / "fixtures" / "ergo"))
 
-from mlx_omarchy_ergo.warm_prompt import WarmPrompt  # noqa: E402
+from mlx_omarchy_ergo.warm_prompt import WarmPrompt, encode_rendered  # noqa: E402
 
 LABELS = {"system": "System", "user": "User", "assistant": "Assistant"}
 
@@ -187,6 +187,38 @@ class Boundary(unittest.TestCase):
         for text in convo(3):
             warm.tokens(text)
         self.assertEqual(warm.extensions, 0)
+
+
+class RenderedPolicy(unittest.TestCase):
+    """encode_rendered mirrors stream_generate's string-prompt policy: a
+    post-processor that inserts BOS must not add a second one when the
+    render already starts with bos_token text."""
+
+    class BosTok:
+        bos_token = "<s>"
+
+        def encode(self, text, add_special_tokens=True):
+            ids = [ord(c) for c in text]
+            return ([9] + ids) if add_special_tokens else ids
+
+    class NoBos:
+        bos_token = None
+
+        def encode(self, text, add_special_tokens=True):
+            ids = [ord(c) for c in text]
+            return ([9] + ids) if add_special_tokens else ids
+
+    def test_bos_starting_render_gets_no_second_bos(self):
+        tok = self.BosTok()
+        self.assertEqual(encode_rendered(tok, "<s>hi"), [ord(c) for c in "<s>hi"])
+
+    def test_non_bos_render_takes_the_post_processor_bos(self):
+        tok = self.BosTok()
+        self.assertEqual(encode_rendered(tok, "hi"), [9, ord("h"), ord("i")])
+
+    def test_missing_bos_token_attr_means_specials_always(self):
+        tok = self.NoBos()
+        self.assertEqual(encode_rendered(tok, "hi"), [9, ord("h"), ord("i")])
 
 
 class ErgoTokenizer(unittest.TestCase):

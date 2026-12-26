@@ -26,7 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "serve"))
 
-from mlx_omarchy_ergo.warm_prompt import WarmPrompt
+from mlx_omarchy_ergo.warm_prompt import WarmPrompt, encode_rendered
 
 LABELS = {"system": "System", "user": "User", "assistant": "Assistant"}
 MARKER = "\nAssistant<ctrl0><ctrl1>"
@@ -54,7 +54,7 @@ def make_encoder(vocab_size=32_000, seed=0):
                "you terse question answer about x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 ask say context round step").split()}
     specials = {f"<ctrl{n}>": vocab_size + n for n in range(256)}
 
-    def encode(text):
+    def encode(text, add_special_tokens=True):
         ids, pieces = [], []
         i = 0  # split control tokens out so they are atomic, like special tokens
         for m in __import__("re").finditer(r"<ctrl\d+>", text):
@@ -77,7 +77,23 @@ def load_encode(path):
         return make_encoder()
     tokenizers = __import__("tokenizers")
     tok = tokenizers.Tokenizer.from_file(str(Path(path) / "tokenizer.json"))
-    return lambda s: tok.encode(s).ids
+    return lambda s, add_special_tokens=True: tok.encode(
+        s, add_special_tokens=add_special_tokens).ids
+
+
+class BenchTokenizer:
+    """Tokenizer-shaped view over a bench encoder so the arms observe the
+    same special-token policy calls run.py makes. Neither the synthetic
+    vocab nor the ergo fixture has a BOS-inserting post-processor, so
+    ``bos_token`` stays unset and ``encode_rendered`` passes ``True``."""
+
+    bos_token = None
+
+    def __init__(self, encode):
+        self._encode = encode
+
+    def encode(self, text, add_special_tokens=True):
+        return self._encode(text, add_special_tokens=add_special_tokens)
 
 
 def conversation(rng, turns, turn_chars):
@@ -96,15 +112,14 @@ def conversation(rng, turns, turn_chars):
 
 
 def before_arm(closeds, encode, marker_ids):
-    for text in closeds:
-        ids = encode(text) + marker_ids
-    return ids
+    """The retired path, verbatim: the full generation render encoded as
+    one string, per turn — not the spliced form the new path produces."""
+    return [encode(text + MARKER) for text in closeds]
 
 
 def after_arm(closeds, encode, marker_ids):
     warm = WarmPrompt(encode, boundary=BOUNDARY)
-    for text in closeds:
-        ids = warm.tokens(text) + marker_ids
+    ids = [warm.tokens(text) + marker_ids for text in closeds]
     return ids, (warm.hits, warm.extensions, warm.misses)
 
 
@@ -119,8 +134,11 @@ def main():
     p.add_argument("--seed", type=int, default=7)
     a = p.parse_args()
 
-    encode = load_encode(a.tokenizer)
-    marker_ids = encode(MARKER)
+    tokenizer = BenchTokenizer(load_encode(a.tokenizer))
+    encode = lambda text: encode_rendered(tokenizer, text)
+    # The marker is a mid-prompt segment, as in run.py: no post-processor
+    # specials or a BOS-inserter would break the splice.
+    marker_ids = tokenizer.encode(MARKER, add_special_tokens=False)
     rng = random.Random(a.seed)
     convos = [conversation(rng, a.turns, a.turn_chars) for _ in range(a.agents)]
     # Interleave the conversations: agent 0 turn 0, agent 1 turn 0, ...

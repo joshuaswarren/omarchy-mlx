@@ -142,7 +142,7 @@ def main(argv=None):
     # closed + marker against the real render — a template that composes differently keeps the plain path.
     warm = None  # (WarmPrompt, generation marker text, generation marker ids)
     if a.chat:
-        from .warm_prompt import WarmPrompt
+        from .warm_prompt import WarmPrompt, encode_rendered
 
         try:
             sentinel = " warm-probe"
@@ -153,7 +153,11 @@ def main(argv=None):
                                                   add_generation_prompt=False, **CHAT_TEMPLATE_KWARGS)
             boundary = probe.split(sentinel, 1)[1] if marker and sentinel in probe else ""
             if marker and boundary:
-                warm = (WarmPrompt(tokenizer.encode, boundary), marker, tokenizer.encode(marker))
+                enc = lambda text: encode_rendered(tokenizer, text)
+                # The marker is a mid-prompt segment: no post-processor
+                # specials, or a BOS-inserter would break the splice.
+                warm = (WarmPrompt(enc, boundary), marker,
+                        tokenizer.encode(marker, add_special_tokens=False))
         except Exception:
             warm = None  # a template that will not probe stays on the plain path
 
@@ -173,7 +177,7 @@ def main(argv=None):
                 # id level — a seam merge on either side would corrupt the spliced ids.
                 full = tokenizer.apply_chat_template(messages, add_generation_prompt=True,
                                                      **CHAT_TEMPLATE_KWARGS)
-                if closed + marker == full and ids + marker_ids == tokenizer.encode(full):
+                if closed + marker == full and ids + marker_ids == encode_rendered(tokenizer, full):
                     verified = True
                     prompt = mx.array(ids + marker_ids)
                 else:
@@ -182,7 +186,7 @@ def main(argv=None):
             elif table.ends_on_boundary(ids):
                 prompt = mx.array(ids + marker_ids)
             else:
-                prompt = mx.array(tokenizer.encode(closed + marker))
+                prompt = mx.array(encode_rendered(tokenizer, closed + marker))
         else:
             prompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True,
                                                    **CHAT_TEMPLATE_KWARGS)
