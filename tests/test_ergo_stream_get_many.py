@@ -109,6 +109,17 @@ elif scenario == "oversized":
     assert len(out) == 1
     assert len(store.cache) == 0 and store.held == 0
 
+elif scenario == "protected_anchor_eviction":
+    store._freq = {}
+    store._recency = {}
+    store._recency_seq = 0
+    store.anchor_per_layer = 1
+    store.anchor_protections = 0
+    store.cache_bytes = 2 * sum(a.nbytes for a in store._read(1, "fc1", 3))
+    store.get_many(1, [("fc1", 3)])
+    store.get_many(1, [("fc2", 3), ("fc1", 3), ("fc1", 1), ("fc2", 1)])
+    assert list(store.cache) == [(1, "fc1", 1), (1, "fc2", 1)], list(store.cache)
+
 elif scenario == "anchor_burst":
     # Live-anchor eviction (get_many keeps `anchors` across its burst) must pick
     # exactly the same victims as the per-call rescan it replaced: two stores run
@@ -220,6 +231,9 @@ class GetManyTests(unittest.TestCase):
 
     def test_live_anchor_map_matches_per_eviction_rescan(self):
         self._scenario("anchor_burst")
+
+    def test_live_anchor_map_repairs_evicted_protected_key(self):
+        self._scenario("protected_anchor_eviction")
 
 
 if __name__ == "__main__":
