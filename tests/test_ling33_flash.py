@@ -9,7 +9,9 @@ pytest.importorskip("mlx_lm.models.bailing_moe_v3")
 from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.gated_delta import compute_lower_bound_g, gated_delta_update
 
-from omarchy_mlx.ling33 import Model, ModelArgs, RELEASE_SCHEDULE, _swiglu, layer_schedule
+from omarchy_mlx.ling33 import (Model, ModelArgs, RELEASE_SCHEDULE,
+                                _swiglu, layer_schedule,
+                                _UnbatchableArraysCache, _UnbatchableKVCache)
 
 
 def tiny_args():
@@ -80,7 +82,8 @@ def test_hybrid_model_full_chunked_and_decode_logits():
     model = Model(tiny_args())
     tokens = mx.array([[3, 8, 12, 16, 3, 11, 16, 2, 8]], dtype=mx.int32)
     cache = model.make_cache()
-    assert [type(c.inner) for c in cache] == [ArraysCache, KVCache, ArraysCache]
+    assert [type(c) for c in cache] == [_UnbatchableArraysCache, _UnbatchableKVCache,
+                                        _UnbatchableArraysCache]
     assert [layer.is_linear for layer in model.layers] == [True, False, True]
     ref = model(tokens)
     chunks = [model(tokens[:, 0:3], cache=cache), model(tokens[:, 3:7], cache=cache)]
@@ -96,15 +99,43 @@ def test_hybrid_model_full_chunked_and_decode_logits():
 
 def test_make_cache_hides_merge_so_server_stays_unbatched():
     """mlx_lm.server batch-wraps every request when all prompt caches expose
-    merge; the wrappers hide it and delegate everything else."""
+    merge; the made caches hide it but stay ordinary KVCache/ArraysCache
+    instances otherwise."""
     model = Model(tiny_args())
     cache = model.make_cache()
     assert not all(hasattr(c, "merge") for c in cache)
-    assert [type(c.inner) for c in cache] == [ArraysCache, KVCache, ArraysCache]
+    assert [type(c) for c in cache] == [_UnbatchableArraysCache, _UnbatchableKVCache,
+                                       _UnbatchableArraysCache]
+    # save_prompt_cache serializes type(c).__name__; the pinned names are the
+    # wire names load_prompt_cache resolves back to the plain classes.
+    assert [type(c).__name__ for c in cache] == ["ArraysCache", "KVCache", "ArraysCache"]
     assert cache[1].offset == 0
     state = mx.zeros((1, 2, 4, 4))
     cache[0][0] = state
     assert cache[0][0] is state
+
+
+def test_prompt_cache_deepcopy_both_copies_decode():
+    """The server deepcopies a stored cache on every cache-hit turn; both
+    copies must keep working and stay merge-hidden."""
+    import copy
+
+    model = Model(tiny_args())
+    cache = model.make_cache()
+    tokens = mx.array([[3, 8, 12, 16]], dtype=mx.int32)
+    model(tokens, cache=cache)
+    clone = copy.deepcopy(cache)
+    assert type(clone[1]) is _UnbatchableKVCache and not hasattr(clone[1], "merge")
+    assert clone[1] is not cache[1]
+    np.testing.assert_array_equal(np.asarray(cache[0][0]), np.asarray(clone[0][0]))
+    for c in (cache, clone):
+        out = model(tokens[:, :2], cache=c)
+        assert np.isfinite(np.asarray(out)).all()
+    # copies are independent: decoding different suffixes leaves no shared state
+    model(mx.array([[1, 2]], dtype=mx.int32), cache=cache)
+    model(mx.array([[4, 5, 6]], dtype=mx.int32), cache=clone)
+    assert np.isfinite(np.asarray(model(tokens[:, :1], cache=cache))).all()
+    assert np.isfinite(np.asarray(model(tokens[:, :1], cache=clone))).all()
 
 def test_sanitize_text_fp8_expert_banks_and_convolution_layout():
     model = Model(tiny_args())

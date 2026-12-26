@@ -149,36 +149,46 @@ class DecoderLayer(nn.Module):
 
 
 class _UnbatchableCache:
-    """Hide ``merge`` so ``mlx_lm.server`` never wraps these caches.
+    """A prompt cache that hides ``merge`` so ``mlx_lm.server`` stays unpadded.
 
     The server marks a model batchable when every prompt cache exposes
     ``merge`` and then routes *every* request - even a single prompt -
     through the padded ``BatchGenerator`` path, which supplies
     ``BatchKVCache``/padded ``ArraysCache`` objects this model cannot use
-    (contiguous causal geometry only).  Wrapping the made caches hides the
-    attribute, so requests take the ordinary unpadded generator path; every
-    other attribute and the ``ArraysCache`` slot indexing delegate to the
-    real cache, which the decoder unwraps before its type check.
+    (contiguous causal geometry only).  Refusing the attribute keeps the
+    ordinary unpadded generator.  ``merge`` is a batching-only classmethod,
+    so nothing else is lost.  A subclass - not a wrapper - so copy, pickle
+    and ``deepcopy`` (which the server runs on every cache-hit turn) work
+    untouched, and ``type(c).__name__`` is pinned so ``save_prompt_cache``
+    writes the wire name ``load_prompt_cache`` can rebuild the plain class
+    from - a loaded cache is an ordinary cache.
     """
 
-    __slots__ = ("inner",)
-
-    def __init__(self, inner):
-        object.__setattr__(self, "inner", inner)
-
-    def __getattr__(self, name):
+    def __getattribute__(self, name):
         if name == "merge":
             raise AttributeError(name)
-        return getattr(self.inner, name)
+        return super().__getattribute__(name)
 
-    def __setattr__(self, name, value):
-        setattr(self.inner, name, value)
 
-    def __getitem__(self, index):
-        return self.inner[index]
+class _UnbatchableKVCache(_UnbatchableCache, KVCache):
+    pass
 
-    def __setitem__(self, index, value):
-        self.inner[index] = value
+
+_UnbatchableKVCache.__name__ = "KVCache"
+
+
+class _UnbatchableArraysCache(_UnbatchableCache, ArraysCache):
+    pass
+
+
+_UnbatchableArraysCache.__name__ = "ArraysCache"
+
+
+# Exact cache types each layer kind accepts: the plain class, or the
+# unbatchable subclass ``make_cache`` produces.  BatchKVCache, CacheList and
+# every other wrapper still fail closed.
+_CACHE_TYPES = {KVCache: (KVCache, _UnbatchableKVCache),
+                ArraysCache: (ArraysCache, _UnbatchableArraysCache)}
 
 
 class _Decoder(nn.Module):
@@ -193,15 +203,9 @@ class _Decoder(nn.Module):
         cache = [None] * len(self.layers) if cache is None else cache
         for layer, layer_cache in zip(self.layers, cache, strict=True):
             if layer_cache is not None:
-                inner = (
-                    layer_cache.inner
-                    if isinstance(layer_cache, _UnbatchableCache)
-                    else layer_cache
-                )
                 expected = ArraysCache if layer.is_linear else KVCache
-                if type(inner) is not expected:
+                if type(layer_cache) not in _CACHE_TYPES[expected]:
                     raise ValueError("Ling-3.3-flash requires its unpadded per-layer prompt caches")
-                layer_cache = inner
             x = layer(x, cache=layer_cache)
         return self.norm(x)
 
@@ -237,7 +241,7 @@ class Model(nn.Module):
 
     def make_cache(self):
         return [
-            _UnbatchableCache(ArraysCache(size=4) if layer.is_linear else KVCache())
+            _UnbatchableArraysCache(size=4) if layer.is_linear else _UnbatchableKVCache()
             for layer in self.layers
         ]
 
