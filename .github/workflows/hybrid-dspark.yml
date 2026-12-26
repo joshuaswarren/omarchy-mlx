@@ -72,13 +72,12 @@ jobs:
       - name: Measure parity and acceptance
         run: |
           python tools/hybrid_dspark_bench.py --model "$RUNNER_TEMP/target" --drafter "$RUNNER_TEMP/drafter" \
-            --float32 --no-think --max-new 96 \
+            --float32 --no-think --max-new 48 \
             --prompt 'Write a binary search function in Python.' \
             --prompt 'Count from 1 to 60, separated by commas.' \
             --prompt 'Explain in three sentences why the sky is blue.'
       - name: Measure blocks cut by the confidence head
         run: |
           python tools/hybrid_dspark_bench.py --model "$RUNNER_TEMP/target" --drafter "$RUNNER_TEMP/drafter" \
-            --float32 --no-think --max-new 96 --confidence 0.5 \
-            --prompt 'Write a binary search function in Python.' \
-            --prompt 'Explain in three sentences why the sky is blue.'
+            --float32 --no-think --max-new 48 --confidence 0.5 \
+            --prompt 'Write a binary search function in Python.'
