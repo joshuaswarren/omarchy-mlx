@@ -70,6 +70,89 @@ PackError = loader.PackError
 PackChangedError = loader.PackChangedError
 
 
+class _NaiveDetokenizer:
+    def __init__(self, tokenizer):
+        self.tokenizer = tokenizer
+
+
+class _LinearDetokenizer(_NaiveDetokenizer):
+    pass
+
+
+class _EagerTokenizerWrapper:
+    """mlx-lm 0.32 builds the detokenizer during wrapper construction."""
+
+    def __init__(self, tokenizer, detokenizer_class=_NaiveDetokenizer):
+        self._detokenizer = detokenizer_class(tokenizer)
+
+    @property
+    def detokenizer(self):
+        return self._detokenizer
+
+
+class _LazyTokenizerWrapper:
+    """mlx-lm 0.31 passes the wrapper itself to its stored factory."""
+
+    def __init__(self, tokenizer, detokenizer_class=_NaiveDetokenizer):
+        self._tokenizer = tokenizer
+        self._detokenizer_class = detokenizer_class
+
+    @property
+    def detokenizer(self):
+        return self._detokenizer_class(self)
+
+
+class LoadTokenizerTests(unittest.TestCase):
+    def _load(self, content, wrapper=_EagerTokenizerWrapper, *, opt_out=False):
+        tokenizer_utils = types.ModuleType("mlx_lm.tokenizer_utils")
+        tokenizer_utils.TokenizerWrapper = wrapper
+        tokenizer_utils.NaiveStreamingDetokenizer = _NaiveDetokenizer
+        tokenizer_utils.BPEStreamingDetokenizer = _LinearDetokenizer
+        tokenizer_utils.SPMStreamingDetokenizer = _LinearDetokenizer
+        # Like the dependency, the shape matchers expect a decoder object.
+        tokenizer_utils._is_bpe_decoder = lambda decoder: decoder.get("type") == "ByteLevel"
+        tokenizer_utils._is_spm_decoder = lambda decoder: decoder.get("type") == "SPM"
+        tokenizer_utils._is_spm_decoder_no_space = lambda decoder: decoder.get("type") == "SPMNoSpace"
+        mlx_lm = types.ModuleType("mlx_lm")
+        mlx_lm.__path__ = []
+        mlx_lm.tokenizer_utils = tokenizer_utils
+        transformers = types.ModuleType("transformers")
+        tokenizer = object()
+        load = mock.Mock(return_value=tokenizer)
+        transformers.AutoTokenizer = types.SimpleNamespace(from_pretrained=load)
+        stubs = {"mlx_lm": mlx_lm, "mlx_lm.tokenizer_utils": tokenizer_utils, "transformers": transformers}
+        env = {"MLX_OMARCHY_SERVE_FAST_DETOK": "0"} if opt_out else {}
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td)
+            (pack / "tokenizer.json").write_text(json.dumps(content), encoding="utf-8")
+            with mock.patch.dict(os.environ, env, clear=True), mock.patch.dict(sys.modules, stubs):
+                result = loader.load_tokenizer(pack)
+            load.assert_called_once_with(str(pack))
+        return result, tokenizer
+
+    def test_linear_detokenizer_is_served_by_default_on_both_wrapper_contracts(self):
+        for wrapper in (_EagerTokenizerWrapper, _LazyTokenizerWrapper):
+            with self.subTest(wrapper=wrapper.__name__):
+                loaded, tokenizer = self._load({"decoder": {"type": "ByteLevel"}}, wrapper)
+                self.assertIs(type(loaded.detokenizer), _LinearDetokenizer)
+                if wrapper is _EagerTokenizerWrapper:
+                    self.assertIs(loaded.detokenizer.tokenizer, tokenizer)
+                else:
+                    self.assertIs(loaded.detokenizer.tokenizer, loaded)
+
+    def test_kill_switch_keeps_the_naive_wrapper_default(self):
+        with mock.patch.object(loader, "_detokenizer_class_for") as select:
+            loaded, _ = self._load({"decoder": {"type": "ByteLevel"}}, opt_out=True)
+        select.assert_not_called()
+        self.assertIs(type(loaded.detokenizer), _NaiveDetokenizer)
+
+    def test_non_object_and_null_decoder_stay_naive(self):
+        for content in (None, ["decoder"], "decoder", {}, {"decoder": None}, {"decoder": []}):
+            with self.subTest(content=content):
+                loaded, _ = self._load(content)
+                self.assertIs(type(loaded.detokenizer), _NaiveDetokenizer)
+
+
 def _run_bounded(fn, timeout: float = 5.0):
     """Run fn on a 4 MiB stack daemon thread with a hard timeout."""
     outcome = {}
