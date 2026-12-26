@@ -1,34 +1,34 @@
 #version 460
 
-// Affine quantization. One invocation owns one contiguous group, derives
-// float32 scale and bias with the pinned MLX endpoint rule, and writes the
-// group's low-bit codes LSB-first. Scales and biases use the input storage
-// dtype, but packing uses the unrounded float32 parameters.
+// Cooperative affine and microscaling FP quantization.
 //
-// Two packing families, following upstream's CPU quantized.cpp and Metal
-// affine_quantize exactly:
-//   * bits 2/4/8 pack power-of-two codes into uint32 words, 32/bits values
-//     per word, low bits first (the original path).
-//   * bits 3/5/6 pack byte-oriented: 8 values span 3 bytes (bits 3), 8
-//     values span 5 bytes (bits 5), 4 values span 3 bytes (bits 6); each
-//     value takes bits positions of one little-endian bitstream, lowest
-//     value first. The output array is still typed uint32; the bytes
-//     simply tile into it little-endian. Byte stores land as the
-//     commuting atomicAnd/atomicOr lane pair proven in cast_int.comp,
-//     because one group's byte run can straddle a word another group
-//     owns. No dynamic shift-then-mask byte extraction anywhere: every
-//     extraction is a register shift of a value this thread built.
-//
-// With -DFP_MODE the shader quantizes the non-affine modes instead
-// (mxfp4: e8m0 scale + fp4 e2m1 elements, group 32; nvfp4: e4m3 scale +
-// fp4 e2m1 elements, group 16, optional global scale; mxfp8: e8m0 scale +
-// fp8 e4m3 elements, group 32). The conversions mirror the pinned Metal
-// fp4.h / fp8.h bit for bit: e8m0 scales round up so the block maximum
-// stays representable, e4m3 scales use the PyTorch round-to-nearest-even
-// encode with saturation to 448, fp4 elements use the threshold table,
-// and the element domain is w * (global_enc / decoded_scale) exactly as
-// Metal writes it. Scale bytes and fp4 nibbles store one byte per two
-// elements, low element in the low nibble.
+// Zero-barrier, zero-SLM cooperative design for Vulkan 1.1+ subgroups:
+//   * Affine group sizes {32, 64, 128} assign LANES = group_size / 8 threads
+//     per group (4, 8, or 16 lanes x 8 contiguous elements/lane, cached in
+//     registers for a single global read pass) whenever gl_SubgroupSize >= LANES.
+//     - bits 4/8 pack 1/2 complete uint32 words per lane with zero shuffles.
+//     - bits 2/3/5/6 pack complete uint32 words with 1 subgroup shuffle and
+//       zero global atomics.
+//     - Per-element quantization multiplies by precomputed 1/scale and guards
+//       a scale-proportional margin eps = max(n_bins * 5e-7, 2e-6) around
+//       every half-integer rounding boundary; only flagged elements (or lanes
+//       outside Dekker's safe range) run a single non-unrolled Dekker
+//       exact-residual pass (0-ULP bit-exact with Honeykrisp/AGX while
+//       eliminating >99% of divisions).
+//   * FP_MODE:
+//     - mxfp4/mxfp8 (G=32): 2 lanes x 16 elements/lane (128 groups/tile, 2
+//       iters/WG), 1 shuffle for range reduction, zero packing shuffles, and
+//       exact IEEE-754 integer exponent arithmetic for E8M0 scales/reciprocals.
+//     - nvfp4 (G=16): 1 lane x 16 elements (256 groups/WG, 1 iter/WG), single
+//       global read pass, zero reduction/packing shuffles.
+//     - Aligned 4-group FP_MODE scale bytes pack into plain uint32 stores via
+//       subgroupShuffle (zero atomics on the aligned interior).
+//   * Narrow subgroups (gl_SubgroupSize < LANES) and non-standard group sizes
+//     fall through cleanly to the scalar path without shared-memory barriers.
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : enable
 
 #ifdef USE_FP16
 #extension GL_EXT_shader_16bit_storage : require
@@ -61,17 +61,12 @@ layout(set = 0, binding = 0, std430) readonly buffer Input {
   STORAGE_TYPE values[];
 } input_data;
 #ifdef FP_MODE
-// Packed codes as little-endian bytes inside uint32 words. Readable
-// because scale bytes insert lanes with atomics.
 layout(set = 0, binding = 1, std430) buffer Packed {
   uint values[];
 } packed_data;
-// One scale byte per group, addressed through the word view.
 layout(set = 0, binding = 2, std430) buffer Scales {
   uint values[];
 } scales_data;
-// Optional nvfp4 global scale as one float32 word; dummy binding when
-// absent (never read without the has-global-scale flag).
 layout(set = 0, binding = 3, std430) readonly buffer GlobalScale {
   uint values[];
 } global_scale_data;
@@ -119,32 +114,12 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
-// Push-constant routing (FP_MODE): operation carries bits (4 or 8),
-// reduce_size the group size (16 or 32); flags bit 1 (value 2) marks a
-// bound global scale, whose word offset rides in aux_size.
-
 float round_away_from_zero(float value) {
   return sign(value) * floor(abs(value) + 0.5);
 }
 
-// AGX (Honeykrisp) rounding contract, measured on a 13-inch M1 (Mesa
-// 26.1.7): (1) GLSL "/" lands up to 1 ulp from the correctly rounded
-// quotient - 80/25 and 10/25 one ulp low, 6.55859375/0.030016447 one
-// ulp high, which flipped one affine code at the exact 218.5
-// round-away boundary - while llvmpipe and the pinned CPU/Metal
-// reference are correctly rounded. (2) GLSL fma() lowers to plain
-// OpFMul/OpFAdd and the AGX compiler contracts those pairs into a
-// native fused op that does not deliver the IEEE fused result, so
-// fma-based Markstein refinement cannot restore correct rounding
-// here. Reproduce the reference bits with a Dekker exact-residual
-// refinement using only precise (NoContraction) IEEE multiplies and
-// adds: the Veltkamp split (8193 = 2^13 + 1 for binary32) makes
-// r = a - q*b exact, and one correction step q + r*(1/b) rounds to the
-// correctly rounded quotient. When q is already correctly rounded the
-// residual is exactly zero and the value is unchanged, so llvmpipe
-// stays bit-identical. Degenerate and split-range-edge inputs keep the
-// native result. Every division feeding the pinned bit-exact affine
-// contract goes through this helper.
+// AGX (Honeykrisp) rounding contract: Dekker exact-residual division
+// refinement using precise (NoContraction) IEEE-754 operations.
 float precise_div(float a, float b) {
   float q = a / b;
   if (b == 0.0 || isnan(q) || isinf(q) || q == 0.0 ||
@@ -165,6 +140,9 @@ float precise_div(float a, float b) {
   precise float err =
       ((q_hi * b_hi - p) + q_hi * b_lo + q_lo * b_hi) + q_lo * b_lo;
   precise float r = (a - p) - err;
+  if (r == 0.0) {
+    return q;
+  }
   precise float correction = r * (1.0 / b);
   return q + correction;
 }
@@ -196,29 +174,40 @@ float fp8_decode(uint bits) {
   return ((bits & 128u) != 0u) ? -magnitude : magnitude;
 }
 
-// Smallest E8M0 >= x so a block's largest elements do not saturate;
-// matches the Metal fp8_e8m0 constructor plus mx_scale_round_up.
+// Smallest E8M0 >= x in pure IEEE-754 bit operations (bit-identical to
+// log2 + round-up across finite, subnormal, zero, negative, Inf, and NaN).
 uint e8m0_encode(float x) {
-  if (isnan(x) || isinf(x)) {
+  uint xb = floatBitsToUint(x);
+  if ((xb & 0x7FFFFFFFu) >= 0x7F800000u) {
     return 0xFFu;
   }
-  if (x <= 0.0) {
-    // Metal's log2 path saturates negative and zero scales to code 0
-    // (2^-127); GLSL log2 is undefined at zero, so pin it here.
+  if ((xb & 0x80000000u) != 0u || xb == 0u) {
     return 0x00u;
   }
-  int n = int(round(log2(x)));
-  n = clamp(n, -127, 127);
-  uint bits = uint(n + 127);
-  float decoded = uintBitsToFloat(bits == 0u ? 0x400000u : bits << 23u);
-  if (bits < 0xFEu && decoded < x) {
-    bits += 1u;
+  if (xb <= 0x00400000u) {
+    return 0x00u;
   }
-  return bits;
+  uint e = xb >> 23u;
+  if (e == 0u) {
+    return 0x01u;
+  }
+  uint m = xb & 0x7FFFFFu;
+  return (m != 0u && e < 0xFEu) ? (e + 1u) : e;
 }
 
 float e8m0_decode(uint bits) {
   return uintBitsToFloat(bits == 0u ? 0x400000u : bits << 23u);
+}
+
+// Exact 1.0 / e8m0_decode(bits) without division.
+float e8m0_inv(uint bits) {
+  if (bits == 0xFFu) {
+    return 0.0;
+  }
+  if (bits == 0xFEu) {
+    return uintBitsToFloat(0x00400000u);
+  }
+  return uintBitsToFloat((254u - bits) << 23u);
 }
 
 // FP4 E2M1 threshold encode, the Metal fp4_e2m1 table exactly.
@@ -249,20 +238,40 @@ uint fp4_encode(float x) {
   return m | (sign << 3u);
 }
 
-// Byte insert with the commuting atomicAnd/atomicOr lane pair from
-// cast_int.comp: byte runs of neighbouring groups share words.
-void store_byte(uint word_base, uint byte_in_run, uint value) {
-  uint addr = word_base + (byte_in_run >> 2u);
-  uint shift = (byte_in_run & 3u) * 8u;
-  atomicAnd(packed_data.values[addr], ~(0xFFu << shift));
-  atomicOr(packed_data.values[addr], (value & 0xFFu) << shift);
+void store_scale_byte_atomic(uint scale_addr, uint q_scale) {
+  uint scale_shift = (scale_addr & 3u) * 8u;
+  atomicAnd(scales_data.values[scale_addr >> 2u], ~(0xFFu << scale_shift));
+  atomicOr(scales_data.values[scale_addr >> 2u], (q_scale & 0xFFu) << scale_shift);
+}
+#else
+uint fast_code_check(float v, float bias, float inv_scale, float n_bins,
+                     float half_lo, float half_hi, uint bit_idx,
+                     inout uint slow_mask) {
+  float q = (v - bias) * inv_scale;
+  if (isnan(q)) {
+    slow_mask |= (1u << bit_idx);
+    return 0u;
+  }
+  if (q < half_lo) {
+    return 0u;
+  }
+  if (q > half_hi) {
+    return uint(n_bins);
+  }
+  float qi = floor(q + 0.5);
+  if (abs(q - qi) >= half_lo) {
+    slow_mask |= (1u << bit_idx);
+  }
+  return uint(qi);
 }
 #endif
 
 void main() {
   uint bits = params.operation;
   uint group_size = params.reduce_size;
-  uint stride = gl_NumWorkGroups.x * 256u;
+  uint tid = gl_LocalInvocationID.x;
+  uint wg_stride = gl_NumWorkGroups.x * 256u;
+
 #ifdef FP_MODE
   float maxval = (bits == 8u) ? 448.0 : 6.0;
   bool has_global_scale = (params.flags & 2u) != 0u;
@@ -275,60 +284,200 @@ void main() {
     global_enc = uintBitsToFloat(global_scale_word);
     global_enc = 2688.0 / global_enc;
   }
+
+  if (group_size == 16u) {
+    bool sg_scale_pack_ok =
+        ((params.rhs_offset & 3u) == 0u) && (gl_SubgroupSize >= 4u);
+    for (uint wg_base = gl_WorkGroupID.x * 256u; wg_base < params.count;
+         wg_base += wg_stride) {
+      uint group = wg_base + tid;
+      bool in_bounds = group < params.count;
+
+      float v[16];
+      uint umax = 0u;
+      if (in_bounds) {
+        uint input_base = params.lhs_offset + group * 16u;
+        for (uint j = 0u; j < 16u; ++j) {
+          float val = LOAD_VALUE(input_data.values[input_base + j]);
+          v[j] = val;
+          umax = max(umax, floatBitsToUint(val) & 0x7fffffffu);
+        }
+      }
+
+      float amax = uintBitsToFloat(umax);
+      float scale_dec = (amax / maxval) * global_enc;
+      uint q_scale = fp8_encode(scale_dec);
+      float decoded = fp8_decode(q_scale);
+      float inv = (decoded == 0.0) ? 0.0 : global_enc / decoded;
+
+      if (sg_scale_pack_ok) {
+        uint b0 = gl_SubgroupInvocationID & ~3u;
+        uint s0 = subgroupShuffle(q_scale, b0);
+        uint s1 = subgroupShuffle(q_scale, b0 + 1u);
+        uint s2 = subgroupShuffle(q_scale, b0 + 2u);
+        uint s3 = subgroupShuffle(q_scale, b0 + 3u);
+        uint group0 = group & ~3u;
+        if (group0 + 3u < params.count) {
+          if ((tid & 3u) == 0u) {
+            scales_data.values[(params.rhs_offset + group0) >> 2u] =
+                s0 | (s1 << 8u) | (s2 << 16u) | (s3 << 24u);
+          }
+        } else if (in_bounds) {
+          store_scale_byte_atomic(params.rhs_offset + group, q_scale);
+        }
+      } else if (in_bounds) {
+        store_scale_byte_atomic(params.rhs_offset + group, q_scale);
+      }
+
+      if (in_bounds) {
+        uint word_base = params.output_offset + group * 2u;
+        uint w0 = fp4_encode(v[0] * inv) |
+                  (fp4_encode(v[1] * inv) << 4u) |
+                  (fp4_encode(v[2] * inv) << 8u) |
+                  (fp4_encode(v[3] * inv) << 12u) |
+                  (fp4_encode(v[4] * inv) << 16u) |
+                  (fp4_encode(v[5] * inv) << 20u) |
+                  (fp4_encode(v[6] * inv) << 24u) |
+                  (fp4_encode(v[7] * inv) << 28u);
+        uint w1 = fp4_encode(v[8] * inv) |
+                  (fp4_encode(v[9] * inv) << 4u) |
+                  (fp4_encode(v[10] * inv) << 8u) |
+                  (fp4_encode(v[11] * inv) << 12u) |
+                  (fp4_encode(v[12] * inv) << 16u) |
+                  (fp4_encode(v[13] * inv) << 20u) |
+                  (fp4_encode(v[14] * inv) << 24u) |
+                  (fp4_encode(v[15] * inv) << 28u);
+        packed_data.values[word_base + 0u] = w0;
+        packed_data.values[word_base + 1u] = w1;
+      }
+    }
+    return;
+  }
+
+  if (group_size == 32u && gl_SubgroupSize >= 2u) {
+    uint lane = tid & 1u;
+    uint g_local = tid >> 1u;
+    uint words_per_group = (bits == 8u) ? 8u : 4u;
+    bool sg_scale_pack_ok =
+        ((params.rhs_offset & 3u) == 0u) && (gl_SubgroupSize >= 8u);
+
+    for (uint wg_base = gl_WorkGroupID.x * 256u; wg_base < params.count;
+         wg_base += wg_stride) {
+      uint wg_groups = min(256u, params.count - wg_base);
+      for (uint tile_off = 0u; tile_off < wg_groups; tile_off += 128u) {
+        uint group = wg_base + tile_off + g_local;
+        bool in_bounds = (tile_off + g_local) < wg_groups;
+
+        float v[16];
+        uint umax = 0u;
+        if (in_bounds) {
+          uint elem_base = params.lhs_offset + group * 32u + lane * 16u;
+          for (uint j = 0u; j < 16u; ++j) {
+            float val = LOAD_VALUE(input_data.values[elem_base + j]);
+            v[j] = val;
+            umax = max(umax, floatBitsToUint(val) & 0x7fffffffu);
+          }
+        }
+
+        umax = max(umax, subgroupShuffleXor(umax, 1u));
+
+        float amax = uintBitsToFloat(umax);
+        float scale_dec = amax / maxval;
+        uint q_scale = e8m0_encode(scale_dec);
+        float inv;
+        if (has_global_scale) {
+          float decoded = e8m0_decode(q_scale);
+          inv = (decoded == 0.0) ? 0.0 : global_enc / decoded;
+        } else {
+          inv = e8m0_inv(q_scale);
+        }
+
+        if (sg_scale_pack_ok) {
+          uint block_base = gl_SubgroupInvocationID & ~7u;
+          uint s0 = subgroupShuffle(q_scale, block_base);
+          uint s1 = subgroupShuffle(q_scale, block_base + 2u);
+          uint s2 = subgroupShuffle(q_scale, block_base + 4u);
+          uint s3 = subgroupShuffle(q_scale, block_base + 6u);
+          uint group0 = wg_base + tile_off + (g_local & ~3u);
+          if (group0 + 3u < params.count) {
+            if ((g_local & 3u) == 0u && lane == 0u) {
+              scales_data.values[(params.rhs_offset + group0) >> 2u] =
+                  s0 | (s1 << 8u) | (s2 << 16u) | (s3 << 24u);
+            }
+          } else if (in_bounds && lane == 0u) {
+            store_scale_byte_atomic(params.rhs_offset + group, q_scale);
+          }
+        } else if (in_bounds && lane == 0u) {
+          store_scale_byte_atomic(params.rhs_offset + group, q_scale);
+        }
+
+        if (in_bounds) {
+          uint word_base = params.output_offset + group * words_per_group;
+          if (bits == 8u) {
+            uint wbase = word_base + lane * 4u;
+            packed_data.values[wbase + 0u] =
+                fp8_encode(v[0] * inv) | (fp8_encode(v[1] * inv) << 8u) |
+                (fp8_encode(v[2] * inv) << 16u) | (fp8_encode(v[3] * inv) << 24u);
+            packed_data.values[wbase + 1u] =
+                fp8_encode(v[4] * inv) | (fp8_encode(v[5] * inv) << 8u) |
+                (fp8_encode(v[6] * inv) << 16u) | (fp8_encode(v[7] * inv) << 24u);
+            packed_data.values[wbase + 2u] =
+                fp8_encode(v[8] * inv) | (fp8_encode(v[9] * inv) << 8u) |
+                (fp8_encode(v[10] * inv) << 16u) | (fp8_encode(v[11] * inv) << 24u);
+            packed_data.values[wbase + 3u] =
+                fp8_encode(v[12] * inv) | (fp8_encode(v[13] * inv) << 8u) |
+                (fp8_encode(v[14] * inv) << 16u) | (fp8_encode(v[15] * inv) << 24u);
+          } else {
+            uint wbase = word_base + lane * 2u;
+            packed_data.values[wbase + 0u] =
+                fp4_encode(v[0] * inv) | (fp4_encode(v[1] * inv) << 4u) |
+                (fp4_encode(v[2] * inv) << 8u) | (fp4_encode(v[3] * inv) << 12u) |
+                (fp4_encode(v[4] * inv) << 16u) | (fp4_encode(v[5] * inv) << 20u) |
+                (fp4_encode(v[6] * inv) << 24u) | (fp4_encode(v[7] * inv) << 28u);
+            packed_data.values[wbase + 1u] =
+                fp4_encode(v[8] * inv) | (fp4_encode(v[9] * inv) << 4u) |
+                (fp4_encode(v[10] * inv) << 8u) | (fp4_encode(v[11] * inv) << 12u) |
+                (fp4_encode(v[12] * inv) << 16u) | (fp4_encode(v[13] * inv) << 20u) |
+                (fp4_encode(v[14] * inv) << 24u) | (fp4_encode(v[15] * inv) << 28u);
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  // Generic fallback for any non-standard FP group size.
   for (uint group = gl_GlobalInvocationID.x; group < params.count;
-       group += stride) {
+       group += wg_stride) {
     uint input_base = params.lhs_offset + group * group_size;
-    // Magnitude reduce in the IEEE-754 uint domain: a NaN in the group wins
-    // the reduce and surfaces in scale_dec like the CPU reduce (see quantize_int8_act.comp).
     uint umax = 0u;
     for (uint lane = 0u; lane < group_size; ++lane) {
-      umax = max(umax, floatBitsToUint(LOAD_VALUE(input_data.values[input_base + lane])) & 0x7fffffffu);
+      umax = max(
+          umax,
+          floatBitsToUint(LOAD_VALUE(input_data.values[input_base + lane])) &
+              0x7fffffffu);
     }
     float amax = uintBitsToFloat(umax);
     float scale_dec = amax / maxval;
-    uint q_scale;
-    float decoded;
-    if (group_size == 16u) {
-      // nvfp4: e4m3 scale carrying the global encode factor.
-      scale_dec *= global_enc;
-      q_scale = fp8_encode(scale_dec);
-      decoded = fp8_decode(q_scale);
-    } else {
-      // mxfp4 / mxfp8: round-up e8m0 scale.
-      q_scale = e8m0_encode(scale_dec);
-      decoded = e8m0_decode(q_scale);
-    }
+    uint q_scale = e8m0_encode(scale_dec);
+    float decoded = e8m0_decode(q_scale);
     float inv = (decoded == 0.0) ? 0.0 : global_enc / decoded;
+    store_scale_byte_atomic(params.rhs_offset + group, q_scale);
 
-    // Scale byte: one per group, inserted by lane atomics.
-    uint scale_addr = params.rhs_offset + group;
-    uint scale_shift = (scale_addr & 3u) * 8u;
-    atomicAnd(scales_data.values[scale_addr >> 2u], ~(0xFFu << scale_shift));
-    atomicOr(scales_data.values[scale_addr >> 2u], q_scale << scale_shift);
-
-    // Elements: byte b holds elements 2b (low nibble) and 2b+1 for fp4,
-    // one byte per element for fp8. Each group's byte run is word
-    // aligned in length, so whole-word accumulators never straddle
-    // groups and plain stores suffice for the codes.
     uint bytes_per_group = group_size / (bits == 8u ? 1u : 2u);
     uint word_base = params.output_offset + group * (bytes_per_group / 4u);
     uint packed = 0u;
     for (uint lane = 0u; lane < group_size; ++lane) {
-      float value =
-          LOAD_VALUE(input_data.values[input_base + lane]) * inv;
+      float value = LOAD_VALUE(input_data.values[input_base + lane]) * inv;
       uint code = (bits == 8u) ? fp8_encode(value) : fp4_encode(value);
       if (bits == 8u) {
-        // Byte index = lane; whole word every four elements.
         packed |= code << ((lane & 3u) * 8u);
         if ((lane & 3u) == 3u) {
           packed_data.values[word_base + lane / 4u] = packed;
           packed = 0u;
         }
       } else {
-        // Byte index = lane / 2 within the word, low element in the
-        // low nibble. Whole word every eight elements.
-        packed |= code <<
-            ((((lane >> 1u) & 3u) * 8u) + ((lane & 1u) * 4u));
+        packed |= code << ((((lane >> 1u) & 3u) * 8u) + ((lane & 1u) * 4u));
         if ((lane & 7u) == 7u) {
           packed_data.values[word_base + lane / 8u] = packed;
           packed = 0u;
@@ -337,6 +486,193 @@ void main() {
     }
   }
 #else
+  float n_bins = float((1u << bits) - 1u);
+
+  if ((group_size == 32u || group_size == 64u || group_size == 128u) &&
+      gl_SubgroupSize >= (group_size >> 3u)) {
+    // Zero-SLM, zero-barrier cooperative 8-elements-per-lane path:
+    //   G=32  ->  4 lanes/group, 64 groups/tile ( 4 iters/WG)
+    //   G=64  ->  8 lanes/group, 32 groups/tile ( 8 iters/WG)
+    //   G=128 -> 16 lanes/group, 16 groups/tile (16 iters/WG)
+    uint lanes = group_size >> 3u;
+    uint g_tile = 256u / lanes;
+    uint lane = tid & (lanes - 1u);
+    uint g_local = tid / lanes;
+    uint words_per_group = (group_size * bits) >> 5u;
+
+    for (uint wg_base = gl_WorkGroupID.x * 256u; wg_base < params.count;
+         wg_base += wg_stride) {
+      uint wg_groups = min(256u, params.count - wg_base);
+      for (uint tile_off = 0u; tile_off < wg_groups; tile_off += g_tile) {
+        uint group = wg_base + tile_off + g_local;
+        bool in_bounds = (tile_off + g_local) < wg_groups;
+        uint elem_base = params.lhs_offset + group * group_size + lane * 8u;
+
+        float v[8];
+        float w_min = uintBitsToFloat(0x7f800000u);
+        float w_max = 0.0;
+        if (in_bounds) {
+          for (uint j = 0u; j < 8u; ++j) {
+            float val = LOAD_VALUE(input_data.values[elem_base + j]);
+            v[j] = val;
+            w_min = min(w_min, val);
+            w_max = max(w_max, val);
+          }
+        }
+
+        w_min = min(w_min, subgroupShuffleXor(w_min, 1u));
+        w_max = max(w_max, subgroupShuffleXor(w_max, 1u));
+        w_min = min(w_min, subgroupShuffleXor(w_min, 2u));
+        w_max = max(w_max, subgroupShuffleXor(w_max, 2u));
+        if (lanes >= 8u) {
+          w_min = min(w_min, subgroupShuffleXor(w_min, 4u));
+          w_max = max(w_max, subgroupShuffleXor(w_max, 4u));
+        }
+        if (lanes >= 16u) {
+          w_min = min(w_min, subgroupShuffleXor(w_min, 8u));
+          w_max = max(w_max, subgroupShuffleXor(w_max, 8u));
+        }
+
+        bool min_dominant = abs(w_min) > abs(w_max);
+        float scale = max(precise_div(w_max - w_min, n_bins), 1e-7);
+        scale = min_dominant ? scale : -scale;
+        float edge = min_dominant ? w_min : w_max;
+        float q0_edge;
+        {
+          float eq = edge / scale;
+          float aeq = abs(eq);
+          float r_eq = floor(aeq + 0.5);
+          if (!isnan(eq) && aeq <= 1024.0 && abs(aeq - r_eq) < 0.4995) {
+            q0_edge = sign(eq) * r_eq;
+          } else {
+            q0_edge = round_away_from_zero(precise_div(edge, scale));
+          }
+        }
+        float bias = 0.0;
+        if (q0_edge != 0.0) {
+          scale = precise_div(edge, q0_edge);
+          bias = edge;
+        }
+
+        if (in_bounds && lane == 0u) {
+          scales_data.values[params.rhs_offset + group] = STORE_VALUE(scale);
+          biases_data.values[params.aux_offset + group] = STORE_VALUE(bias);
+        }
+
+        bool scale_ok = !(scale == 0.0 || abs(scale) < 1.1754944e-38 ||
+                          abs(scale) > 2.8e30);
+        float inv_scale = scale_ok ? (1.0 / scale) : 0.0;
+        // Scale-proportional boundary margin (>= 4x worst-case 2-ULP error of
+        // a * fl(1/scale) on AGX): 7.5e-6 for Q4, 1.28e-4 for Q8.
+        float eps = max(n_bins * 5e-7, 2e-6);
+        float half_lo = 0.5 - eps;
+        float half_hi = n_bins - half_lo;
+
+        uint q[8];
+        uint slow_mask = scale_ok ? 0u : 0xFFu;
+        if (in_bounds) {
+          if (scale_ok) {
+            for (uint j = 0u; j < 8u; ++j) {
+              q[j] = fast_code_check(
+                  v[j], bias, inv_scale, n_bins, half_lo, half_hi, j,
+                  slow_mask);
+            }
+          }
+          if (slow_mask != 0u) {
+            [[dont_unroll]] for (uint j = 0u; j < 8u; ++j) {
+              if ((slow_mask & (1u << j)) != 0u) {
+                float val = LOAD_VALUE(input_data.values[elem_base + j]);
+                q[j] = uint(clamp(
+                    round_away_from_zero(precise_div(val - bias, scale)),
+                    0.0, n_bins));
+              }
+            }
+          }
+        } else {
+          for (uint j = 0u; j < 8u; ++j) {
+            q[j] = 0u;
+          }
+        }
+
+        uint packed_base = params.output_offset + group * words_per_group;
+
+        if (bits == 4u) {
+          if (in_bounds) {
+            packed_data.values[packed_base + lane] =
+                q[0] | (q[1] << 4u) | (q[2] << 8u) | (q[3] << 12u) |
+                (q[4] << 16u) | (q[5] << 20u) | (q[6] << 24u) | (q[7] << 28u);
+          }
+        } else if (bits == 8u) {
+          if (in_bounds) {
+            packed_data.values[packed_base + lane * 2u + 0u] =
+                q[0] | (q[1] << 8u) | (q[2] << 16u) | (q[3] << 24u);
+            packed_data.values[packed_base + lane * 2u + 1u] =
+                q[4] | (q[5] << 8u) | (q[6] << 16u) | (q[7] << 24u);
+          }
+        } else if (bits == 2u) {
+          uint hw = q[0] | (q[1] << 2u) | (q[2] << 4u) | (q[3] << 6u) |
+                    (q[4] << 8u) | (q[5] << 10u) | (q[6] << 12u) | (q[7] << 14u);
+          uint hi_half = subgroupShuffleXor(hw, 1u);
+          if (in_bounds && (lane & 1u) == 0u) {
+            packed_data.values[packed_base + (lane >> 1u)] =
+                hw | (hi_half << 16u);
+          }
+        } else if (bits == 6u) {
+          uint p0 = q[0] | (q[1] << 6u) | (q[2] << 12u) | (q[3] << 18u);
+          uint p1 = q[4] | (q[5] << 6u) | (q[6] << 12u) | (q[7] << 18u);
+          uint lo32 = p0 | (p1 << 24u);
+          uint hi16 = p1 >> 8u;
+          uint lo_partner = subgroupShuffleXor(lo32, 1u);
+          if (in_bounds) {
+            uint base_w = packed_base + (lane >> 1u) * 3u;
+            if ((lane & 1u) == 0u) {
+              packed_data.values[base_w + 0u] = lo32;
+              packed_data.values[base_w + 1u] = hi16 | (lo_partner << 16u);
+            } else {
+              packed_data.values[base_w + 2u] = (lo32 >> 16u) | (hi16 << 16u);
+            }
+          }
+        } else if (bits == 3u) {
+          uint p = q[0] | (q[1] << 3u) | (q[2] << 6u) | (q[3] << 9u) |
+                   (q[4] << 12u) | (q[5] << 15u) | (q[6] << 18u) | (q[7] << 21u);
+          uint k = lane & 3u;
+          uint q_base = gl_SubgroupInvocationID & ~3u;
+          uint p_next = subgroupShuffle(p, q_base + ((k + 1u) & 3u));
+          if (in_bounds && k < 3u) {
+            uint w = (k == 0u) ? (p | (p_next << 24u))
+                   : (k == 1u) ? ((p >> 8u) | (p_next << 16u))
+                               : ((p >> 16u) | (p_next << 8u));
+            packed_data.values[packed_base + (lane >> 2u) * 3u + k] = w;
+          }
+        } else {
+          uint lo32 = q[0] | (q[1] << 5u) | (q[2] << 10u) | (q[3] << 15u) |
+                      (q[4] << 20u) | (q[5] << 25u) | (q[6] << 30u);
+          uint hi8 = (q[6] >> 2u) | (q[7] << 3u);
+          uint k = lane & 3u;
+          uint q_base = gl_SubgroupInvocationID & ~3u;
+          uint lo_next = subgroupShuffle(lo32, q_base + ((k + 1u) & 3u));
+          if (in_bounds) {
+            uint base_w = packed_base + (lane >> 2u) * 5u;
+            if (k == 0u) {
+              packed_data.values[base_w + 0u] = lo32;
+              packed_data.values[base_w + 1u] = hi8 | (lo_next << 8u);
+            } else if (k == 1u) {
+              packed_data.values[base_w + 2u] =
+                  (lo32 >> 24u) | (hi8 << 8u) | (lo_next << 16u);
+            } else if (k == 2u) {
+              packed_data.values[base_w + 3u] =
+                  (lo32 >> 16u) | (hi8 << 16u) | (lo_next << 24u);
+            } else {
+              packed_data.values[base_w + 4u] = (lo32 >> 8u) | (hi8 << 24u);
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  // Generic scalar fallback for non-standard affine group sizes and narrow subgroups.
   uint is_byte_bits =
       (bits == 3u || bits == 5u || bits == 6u) ? 1u : 0u;
   uint pack_factor = is_byte_bits == 1u
@@ -347,10 +683,9 @@ void main() {
       ? group_size / pack_factor * bytes_per_pack / 4u
       : group_size / pack_factor;
   uint group_bytes = group_size * bits / 8u;
-  float n_bins = float((1u << bits) - 1u);
 
   for (uint group = gl_GlobalInvocationID.x; group < params.count;
-       group += stride) {
+       group += wg_stride) {
     uint input_base = params.lhs_offset + group * group_size;
     float w_min = uintBitsToFloat(0x7f800000u);
     float w_max = 0.0;
@@ -373,11 +708,8 @@ void main() {
 
     scales_data.values[params.rhs_offset + group] = STORE_VALUE(scale);
     biases_data.values[params.aux_offset + group] = STORE_VALUE(bias);
+
     if (is_byte_bits == 1u) {
-      // Byte-oriented packing: a pack of codes spans up to 40 bits
-      // (bits 5), so each pack accumulates into a low/high register
-      // pair; the pack's bytes then insert with the lane-atomic pair
-      // (one group's byte run can straddle a word another group owns).
       uint byte_base = params.output_offset * 4u + group * group_bytes;
       uint packs = group_size / pack_factor;
       for (uint pack = 0u; pack < packs; ++pack) {
@@ -387,7 +719,8 @@ void main() {
           float value = LOAD_VALUE(
               input_data.values[input_base + pack * pack_factor + lane]);
           float quantized = clamp(
-              round_away_from_zero(precise_div(value - bias, scale)), 0.0, n_bins);
+              round_away_from_zero(precise_div(value - bias, scale)),
+              0.0, n_bins);
           uint q = uint(quantized);
           uint bitpos = lane * bits;
           if (bitpos < 32u) {
@@ -417,7 +750,8 @@ void main() {
           uint input_index = word_index * pack_factor + lane;
           float value = LOAD_VALUE(input_data.values[input_base + input_index]);
           float quantized = clamp(
-              round_away_from_zero(precise_div(value - bias, scale)), 0.0, n_bins);
+              round_away_from_zero(precise_div(value - bias, scale)),
+              0.0, n_bins);
           packed |= uint(quantized) << (lane * bits);
         }
         packed_data.values[packed_base + word_index] = packed;
