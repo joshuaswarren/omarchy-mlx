@@ -1,0 +1,173 @@
+{
+  "source_commit": "c1ebd8157a2a6fedb2e7266e64c9d4b0701b1653",
+  "platform": "Linux x86_64",
+  "python": "3.11.2",
+  "cold_tier": "files",
+  "payload": {
+    "codec": "safetensors",
+    "mlx": "0.32.4",
+    "device": "Device(cpu, 0)"
+  },
+  "seed": 18222,
+  "turns": 48,
+  "block_bytes": 65536,
+  "hot_bytes": 524288,
+  "abba": [
+    {
+      "policy": "lru",
+      "lookups": {
+        "hot": 192,
+        "cold": 272,
+        "miss": 0
+      },
+      "hot_hit_rate": 0.41379310344827586,
+      "lookup": {
+        "count": 464,
+        "p50_us": 5655.4535,
+        "p95_us": 301857.084
+      },
+      "hot": {
+        "count": 192,
+        "p50_us": 1.28,
+        "p95_us": 5.79
+      },
+      "cold": {
+        "count": 272,
+        "p50_us": 28989.083,
+        "p95_us": 504840.706
+      },
+      "pause": {
+        "count": 48,
+        "p50_us": 161678.7495,
+        "p95_us": 1387199.248
+      },
+      "put": {
+        "count": 352,
+        "p50_us": 13942.0955,
+        "p95_us": 306143.249
+      },
+      "eviction": {
+        "count": 624,
+        "p50_us": 33139.335,
+        "p95_us": 446730.301
+      }
+    },
+    {
+      "policy": "frequency",
+      "lookups": {
+        "hot": 384,
+        "cold": 80,
+        "miss": 0
+      },
+      "hot_hit_rate": 0.8275862068965517,
+      "lookup": {
+        "count": 464,
+        "p50_us": 2.3895,
+        "p95_us": 5142.438
+      },
+      "hot": {
+        "count": 384,
+        "p50_us": 2.07,
+        "p95_us": 11.66
+      },
+      "cold": {
+        "count": 80,
+        "p50_us": 2678.0485,
+        "p95_us": 41016.265
+      },
+      "pause": {
+        "count": 48,
+        "p50_us": 53641.087,
+        "p95_us": 227971.238
+      },
+      "put": {
+        "count": 352,
+        "p50_us": 3728.824,
+        "p95_us": 45467.699
+      },
+      "eviction": {
+        "count": 432,
+        "p50_us": 8480.8155,
+        "p95_us": 64653.882
+      }
+    },
+    {
+      "policy": "frequency",
+      "lookups": {
+        "hot": 384,
+        "cold": 80,
+        "miss": 0
+      },
+      "hot_hit_rate": 0.8275862068965517,
+      "lookup": {
+        "count": 464,
+        "p50_us": 2.365,
+        "p95_us": 7564.679
+      },
+      "hot": {
+        "count": 384,
+        "p50_us": 2.045,
+        "p95_us": 11.64
+      },
+      "cold": {
+        "count": 80,
+        "p50_us": 3605.5055,
+        "p95_us": 28324.118
+      },
+      "pause": {
+        "count": 48,
+        "p50_us": 83168.64,
+        "p95_us": 500506.872
+      },
+      "put": {
+        "count": 352,
+        "p50_us": 2804.227,
+        "p95_us": 90932.836
+      },
+      "eviction": {
+        "count": 432,
+        "p50_us": 8063.229,
+        "p95_us": 128905.256
+      }
+    },
+    {
+      "policy": "lru",
+      "lookups": {
+        "hot": 192,
+        "cold": 272,
+        "miss": 0
+      },
+      "hot_hit_rate": 0.41379310344827586,
+      "lookup": {
+        "count": 464,
+        "p50_us": 2208.222,
+        "p95_us": 116804.415
+      },
+      "hot": {
+        "count": 192,
+        "p50_us": 1.41,
+        "p95_us": 5.9
+      },
+      "cold": {
+        "count": 272,
+        "p50_us": 10261.361,
+        "p95_us": 148576.995
+      },
+      "pause": {
+        "count": 48,
+        "p50_us": 82728.3935,
+        "p95_us": 426578.97
+      },
+      "put": {
+        "count": 352,
+        "p50_us": 2211.3675,
+        "p95_us": 102402.072
+      },
+      "eviction": {
+        "count": 624,
+        "p50_us": 11036.865,
+        "p95_us": 135111.735
+      }
+    }
+  ]
+}
