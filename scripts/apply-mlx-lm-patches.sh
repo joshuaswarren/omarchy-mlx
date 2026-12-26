@@ -78,6 +78,7 @@ SERIES_PATCHES=(
   mlx-lm-release-finished.patch
   mlx-lm-skip-disabled-segment-kv.patch
   mlx-lm-batch-processor-slots.patch
+  mlx-lm-batch-cache-export.patch
   mlx-lm-gated-delta-fast-route.patch
   mlx-lm-gated-delta-fast-route-repeat.patch
   mlx-lm-gated-delta-raw.patch
@@ -358,6 +359,8 @@ if [[ "$SERIES" == "patches" ]]; then
   # a batch. The 0.32 series already includes upstream MLX-LM #1772 and #1826.
   apply mlx-lm-batch-processor-slots.patch
 fi
+# Skip row and segment snapshots when the stock server disables prompt caching.
+apply mlx-lm-batch-cache-export.patch
 apply mlx-lm-gated-delta-fast-route.patch
 # GDN fast-route Hk!=Hv repeat: Qwen3.5-9B (Hk=16, Hv=32) hit the composed
 # per-token fallback without this; A/B 42 -> 317 tok/s prefill 512 on M2.
