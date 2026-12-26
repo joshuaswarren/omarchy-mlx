@@ -36,8 +36,8 @@ index 442bb7e..98b018b 100644
 -        in[0], k, v, scale, "", std::nullopt, std::nullopt, false, stream)};
 +        in[0], k, v, scale, -1, "", std::nullopt, std::nullopt, false, stream)};
    };
-   std::vector<array> inputs{
-       queries, tail_keys, tail_values, prefix_keys, prefix_values};
+   auto broadcast_prefix = [batch, stream](const array& x) {
+     if (x.shape(0) == batch) {
 @@ -2161,6 +2161,7 @@ array scaled_dot_product_attention_two_segment(
            false,
            false,

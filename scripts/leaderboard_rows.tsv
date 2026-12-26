@@ -6,7 +6,7 @@
 # (presence check only; it does not prove the two arms form a matched pair).
 M6	3.38	128.17	2B	512	receipts/2026-11-24-m6-linux-macos-gpu-table.md	same-box pair	1
 M5 Max	41.665	220.36	2B	512	receipts/2026-11-23-m5-macos-mlx.md	the receipt's own method-matched wall pair (line 60: macOS 220.36 vs Linux 41.665); was a ~220 backlog reference for macOS	1
-M2 Max 14"	106.40	211.76	2B	512	receipts/2026-11-24-gapo-m2max-9b-cells.md	rel38, method-exact pair	1
+M2 Max 14"	119.888	124.5	2B	512	receipts/2026-12-20-p27-score-q2b-prod-venv/;receipts/2026-12-15-m2-2b-macos-parity.md	score-q2b one_load_5_rounds pair on prod wheel 91d2d06; macOS arm is the window-6 same-box scorecard anchor (Dec-15 same-wheel read 122.78, scratch +25588e2 hit 124.50 = exact parity); supersedes the Nov-24 rel38 method-exact pair 106.40/211.76	1
 M2 Max 14"	61.61	99.87	4B	512	receipts/2026-11-24-gapo-m2max-9b-cells.md	rel38 cells	1
 M3 (base, J615)	23.32	37.48	4B	-	receipts/2026-11-24-m3-j613-j615-parity.md	J615 prompt length not recorded; cross-board pair: the receipt itself flags J615 as "a different board than the macOS baseline", so treat as a board-level signal, not a verdict	1
 M1 Max 16"	128.45	182.97	2B	2048	receipts/2026-11-24-gapo-m2max-9b-cells.md	same-site method pair	1

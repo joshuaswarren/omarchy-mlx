@@ -863,6 +863,15 @@ omarchy_shader(sdpa_decode_split_p1_g1 shaders/sdpa_decode_split_p1.comp -DSPLIT
 omarchy_shader(sdpa_decode_split_p1_g2 shaders/sdpa_decode_split_p1.comp -DSPLIT_R=2)
 omarchy_shader(sdpa_decode_split_p1_g4 shaders/sdpa_decode_split_p1.comp -DSPLIT_R=4)
 omarchy_shader(sdpa_decode_split_p1_seg_g4 shaders/sdpa_decode_split_p1.comp -DSPLIT_R=4 -DSDPA_SEG=1)
+omarchy_shader(sdpa_decode_shared_prefix shaders/sdpa_decode_shared_prefix.comp)
+omarchy_shader(sdpa_decode_private_tail_hd64_g4 shaders/sdpa_decode_split_p1.comp
+    -DHD=64 -DSPLIT_R=4 -DSDPA_SEG=1 -DSDPA_SEG_AGENTS=1)
+omarchy_shader(sdpa_decode_private_tail_hd128_g3 shaders/sdpa_decode_split_p1.comp
+    -DSPLIT_R=3 -DSDPA_SEG=1 -DSDPA_SEG_AGENTS=1)
+omarchy_shader(sdpa_decode_private_tail_hd128_g4 shaders/sdpa_decode_split_p1.comp
+    -DSPLIT_R=4 -DSDPA_SEG=1 -DSDPA_SEG_AGENTS=1)
+omarchy_shader(sdpa_decode_shared_merge_hd64 shaders/sdpa_decode_split_p2.comp
+    -DHD=64 -DSDPA_SEG_AGENTS=1)
 omarchy_shader(sdpa_decode_split_p1_g8 shaders/sdpa_decode_split_p1.comp -DSPLIT_R=8)
 omarchy_shader(sdpa_decode_split_p1_g1_qrope shaders/sdpa_decode_split_p1.comp -DSPLIT_R=1 -DSDPA_QROPE=1)
 omarchy_shader(sdpa_decode_split_p1_g2_qrope shaders/sdpa_decode_split_p1.comp -DSPLIT_R=2 -DSDPA_QROPE=1)
