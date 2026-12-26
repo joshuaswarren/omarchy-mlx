@@ -194,6 +194,22 @@ The runtime rebinds per-step inputs and tears down residency after a graph, shap
 The partitioner runs before `mx.compile` fusion.
 It replaces selected regions with opaque `AneRegion` primitives and fuses the remaining graph for Vulkan.
 
+## Agentic KV residency
+
+`omarchy_mlx.kv_hot_cold.TieredKV` holds immutable named KV blocks in a byte-budgeted
+hot cache. A trusted namespace isolates tenants and model configurations. Pausing
+a session spills blocks with no remaining active owner; shared blocks remain
+eligible for hot residency. Lookup reloads cold blocks on demand. Recent reuse
+decays by access count, and a cold candidate only displaces a hot block if its
+score is at least as high.
+
+`MLXBlockCodec` stores dense tensors or existing affine quantization planes
+without changing their bits. The cold tier is serialized host RAM by default
+or scratch files in a caller-provided directory. The file tier uses `F_NOCACHE`
+on macOS and Linux page-cache discard advice after reads and synchronized writes.
+Closing the last owner releases its blocks. No attention kernel changes are
+needed to use either tier.
+
 ## Failure rules
 
 - An ANE-ineligible region stays on Vulkan.
