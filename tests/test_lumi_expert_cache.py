@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 
@@ -174,6 +175,76 @@ class TestAlignedExpertPack(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             bad.validate()
+
+
+class TestSafetensorsExpertSource(unittest.TestCase):
+    def test_discovered_expert_must_fit_each_stacked_bank(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stem = "layers.0.feed_forward."
+            up = np.arange(24, dtype=np.uint8).reshape(3, 2, 4)
+            scales = np.arange(8, dtype=np.uint8).reshape(2, 2, 2)
+            down = np.full((3, 2, 4), 42, dtype=np.uint8)
+            down_scales = np.full((3, 2, 2), 127, dtype=np.uint8)
+            _write_safetensors(
+                root / "model.safetensors",
+                {
+                    stem + "up_proj": ("U8", up),
+                    # Reading expert 2 from this bank used to return the
+                    # first four bytes of down_proj without a short read.
+                    stem + "up_proj_scale": ("U8", scales),
+                    stem + "down_proj": ("U8", down),
+                    stem + "down_proj_scale": ("U8", down_scales),
+                },
+            )
+            bindings = lumi.discover_ergo_bindings(root, [0])
+            self.assertIn((0, 2), bindings)
+            source = lumi.SafetensorsExpertSource(root, bindings)
+
+            mock_reader = Mock(spec=lumi.mflashkv_io.ExpertReader)
+            error = r"expert 2 out of bounds for .*up_proj_scale shape \(2, 2, 2\)"
+            with self.assertRaisesRegex(ValueError, error):
+                source.read_size((0, 2))
+            with self.assertRaisesRegex(ValueError, error):
+                source.read_experts([(0, 1), (0, 2)], mock_reader)
+            mock_reader.read_slices.assert_not_called()
+
+            reader = lumi.mflashkv_io.ExpertReader(force_pread=True)
+            try:
+                (payload,) = source.read_experts([(0, 1)], reader)
+            finally:
+                reader.close()
+            self.assertEqual((payload.layer, payload.expert), (0, 1))
+            self.assertEqual(payload.nbytes, source.read_size((0, 1)))
+            np.testing.assert_array_equal(payload.banks["fc1.weight"], up[1].view(np.uint32))
+            np.testing.assert_array_equal(payload.banks["fc1.scales"], scales[1])
+            np.testing.assert_array_equal(payload.banks["fc2.weight"], down[1].view(np.uint32))
+            np.testing.assert_array_equal(payload.banks["fc2.scales"], down_scales[1])
+
+    def test_invalid_stacked_axis_is_rejected_before_io(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_safetensors(
+                root / "model.safetensors",
+                {
+                    "stack": ("U8", np.zeros((2, 4), dtype=np.uint8)),
+                    "scalar": ("U8", np.array(3, dtype=np.uint8)),
+                    "empty": ("U8", np.empty((0, 4), dtype=np.uint8)),
+                },
+            )
+            valid = lumi.ExpertTensorBinding("weight", "stack", stacked_axis0=True)
+            for name, expert in (("stack", -1), ("scalar", 1), ("empty", 1)):
+                with self.subTest(name=name, expert=expert):
+                    invalid = lumi.ExpertTensorBinding("weight", name, stacked_axis0=True)
+                    source = lumi.SafetensorsExpertSource(
+                        root, {(0, 0): (valid,), (0, expert): (invalid,)}
+                    )
+                    reader = Mock(spec=lumi.mflashkv_io.ExpertReader)
+                    with self.assertRaisesRegex(
+                        ValueError, rf"expert {expert} out of bounds for {name} shape"
+                    ):
+                        source.read_experts([(0, expert)], reader)
+                    reader.read_slices.assert_not_called()
 
 
 class TestDraftExpertIO(unittest.TestCase):

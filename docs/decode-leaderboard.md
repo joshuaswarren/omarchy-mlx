@@ -16,14 +16,14 @@ Qwen3-4B-Instruct-2507-4bit unless the cell says otherwise.
 |---|---|---|---|---|---|---|---|
 | 1 | M6 | 3.38 | 128.17 | **0.026** | 2B | 512 | receipts/2026-11-24-m6-linux-macos-gpu-table.md (same-box pair) |
 | 2 | M5 Max | 41.665 | 220.36 | **0.189** | 2B | 512 | receipts/2026-11-23-m5-macos-mlx.md (the receipt's own method-matched wall pair (line 60: macOS 220.36 vs Linux 41.665); was a ~220 backlog reference for macOS) |
-| 3 | M2 Max 14" | 106.40 | 211.76 | **0.502** | 2B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md (rel38, method-exact pair) |
-| 4 | M2 Max 14" | 61.61 | 99.87 | **0.617** | 4B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md (rel38 cells) |
-| 5 | M3 (base, J615) | 23.32 | 37.48 | **0.622** | 4B | - | receipts/2026-11-24-m3-j613-j615-parity.md (J615 prompt length not recorded; cross-board pair: the receipt itself flags J615 as "a different board than the macOS baseline", so treat as a board-level signal, not a verdict) |
-| 6 | M1 Max 16" | 128.45 | 182.97 | **0.702** | 2B | 2048 | receipts/2026-11-24-gapo-m2max-9b-cells.md (same-site method pair) |
-| 7 | M3 Air (J613) | 27.39 | 37.48 | **0.731** | 4B | 23 | receipts/2026-11-24-m3-j613-j615-parity.md (J613 Linux coopmat-off vs J613 macOS - same board; 23-token prompt on both sides (43.72 tok/s x 0.526 s, 178.08 tok/s x 0.129 s), not the receipt's "512-class") |
-| 8 | M4 Pro (J616s) | 75.71 | 94.29 | **0.803** | 4B | - | receipts/2026-11-21-pr537-j616s-parity.md (source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes) |
-| 9 | M1 Max 16" | 95.54 | 104.53 | **0.914** | 4B | 512 | receipts/2026-11-26-par45-matched-abba/;receipts/2026-11-26-jw16-macos-4b/ (matched-cell ABBA on wheel eface08, PAR-45 method-exact with DEFER_TOKENS=0 (median-of-medians; supersedes the Nov-24 row and the retracted pre-correction 107.16)) |
-| 10 | M1 13" | 44.13 | 48.018 | **0.919** | 2B | 2048 | receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md (same stock-driver run; three bounded dips (21.38/33.71/34.37) recorded with the GPU lock held through cooldowns, no collapse) |
+| 3 | M2 Max 14" | 61.61 | 99.87 | **0.617** | 4B | 512 | receipts/2026-11-24-gapo-m2max-9b-cells.md (rel38 cells) |
+| 4 | M3 (base, J615) | 23.32 | 37.48 | **0.622** | 4B | - | receipts/2026-11-24-m3-j613-j615-parity.md (J615 prompt length not recorded; cross-board pair: the receipt itself flags J615 as "a different board than the macOS baseline", so treat as a board-level signal, not a verdict) |
+| 5 | M1 Max 16" | 128.45 | 182.97 | **0.702** | 2B | 2048 | receipts/2026-11-24-gapo-m2max-9b-cells.md (same-site method pair) |
+| 6 | M3 Air (J613) | 27.39 | 37.48 | **0.731** | 4B | 23 | receipts/2026-11-24-m3-j613-j615-parity.md (J613 Linux coopmat-off vs J613 macOS - same board; 23-token prompt on both sides (43.72 tok/s x 0.526 s, 178.08 tok/s x 0.129 s), not the receipt's "512-class") |
+| 7 | M4 Pro (J616s) | 75.71 | 94.29 | **0.803** | 4B | - | receipts/2026-11-21-pr537-j616s-parity.md (source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes) |
+| 8 | M1 Max 16" | 95.54 | 104.53 | **0.914** | 4B | 512 | receipts/2026-11-26-par45-matched-abba/;receipts/2026-11-26-jw16-macos-4b/ (matched-cell ABBA on wheel eface08, PAR-45 method-exact with DEFER_TOKENS=0 (median-of-medians; supersedes the Nov-24 row and the retracted pre-correction 107.16)) |
+| 9 | M1 13" | 44.13 | 48.018 | **0.919** | 2B | 2048 | receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md (same stock-driver run; three bounded dips (21.38/33.71/34.37) recorded with the GPU lock held through cooldowns, no collapse) |
+| 10 | M2 Max 14" | 119.888 | 124.5 | **0.963** | 2B | 512 | receipts/2026-12-20-p27-score-q2b-prod-venv/;receipts/2026-12-15-m2-2b-macos-parity.md (score-q2b one_load_5_rounds pair on prod wheel 91d2d06; macOS arm is the window-6 same-box scorecard anchor (Dec-15 same-wheel read 122.78, scratch +25588e2 hit 124.50 = exact parity); supersedes the Nov-24 rel38 method-exact pair 106.40/211.76) |
 | 11 | M1 13" | 49.20 | 49.062 | **1.003** | 2B | 512 | receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md (R70 refresh on wheel 891a9d0c4 (2026-12-05), SYSTEM driver - the packaged Honeykrisp pin is still broken after the Dec-3 mesa 26.3.x ABI upgrade; pinned-driver row was 49.905/50.030 (12-03)) |
 | 12 | M1 13" | 24.374 | 23.172 | **1.052** | 4B | 512 | receipts/2026-11-27-jwm1-final-parity-d56f6af03f/README.md (the receipt's own matched pair (macOS 23.172 vs Linux 24.374, +5.19% macOS-faster, pinned Mesa); supersedes the mixed-receipt pairing) |
 | 13 | M5 Max | 16.04 | - | — | 4B | - | receipts/2026-11-28-wb4b3-m5-pstate-remaining-diffs.md (before: 16.2-16.3; macOS 4B pair pending, so unranked) |
@@ -77,13 +77,34 @@ and that was wrong.
   (receipts/2026-12-01-dec33-jw16-2b-context-curve/). The ranked 2B row
   keeps the 2026-11-24 method-exact pair; these single-arm lines are the
   drift record, not a parity claim.
-- **M2 Max 14" 2B/4B cells are the Nov-6 wheel (rel38)** — the only
-  method-exact pairs on file. The current-wheel scorecard reads 2B at 123.34
-  (different harness, not method-identical; ~0.58 ratio if taken at face
-  value). The Nov-24 par30 same-runner 4B pair read ~80.5 Linux vs ~119.6
-  macOS decode (~67%) on the current-main wheel — consistent direction with
-  the rel38 row (receipts/2026-11-24-par30-m2-4b-prefill.md). The 9B story
+- **M2 Max 14" 2B: the fused-GatedDelta wheel closed most of the score
+  gap.** The ranked cell is now the score-q2b `one_load_5_rounds` pair —
+  119.888 vs the window-6 same-box macOS scorecard anchor 124.5 (0.963)
+  on prod wheel `91d2d06`
+  (receipts/2026-12-20-p27-score-q2b-prod-venv/,
+  receipts/2026-12-15-m2-2b-macos-parity.md,
+  receipts/w9C/2026-11-13-window6-summary.md). Same-wheel Dec-15 read:
+  122.78 (0.986); the scratch `+25588e2` build hit 124.50 = exact 1.00×
+  parity. The 4B cell keeps the Nov-24 rel38 method-exact pair (0.617);
+  a fresher same-box 4B pair exists on the lvPRp4b fixture — 91.15 vs
+  122.79 = 0.742, greedy ids bit-identical across the OS boundary — but
+  its receipt lives on ane-linux-experiments branch `w93/par1-census`
+  (receipt `2026-11-29-m2-macos-4b-decode-pair.md`, wAX OPEN-ne-7), not
+  in the receipts repo, so it is a footnote, not a row. Historical
+  method-exact anchors: Nov-24 rel38 2B pair 106.40/211.76 (0.502) and
+  the par30 same-runner 4B pair ~80.5 vs ~119.6 (~0.67)
+  (receipts/2026-11-24-gapo-m2max-9b-cells.md,
+  receipts/2026-11-24-par30-m2-4b-prefill.md). The residual 2B gap is
+  per-dispatch launch overhead, not bandwidth — ~12 µs fixed cost per
+  Honeykrisp dispatch, ~35 % of the 2B GPU span
+  (receipts/2026-12-21-w7w-g14c-dispatch-launch-floor.md). The 9B story
   inverts (gap closes to ~4-8%); outside this table's 2B/4B scope.
+- **P21 legs, macOS arm pending**: the Dec-19 P21 matrix banked fresh
+  Linux reads on the card model — jw16 (M1 Max) 160.05 / 159.49 decode
+  @ pf512/pf2048 and jwm1 (M1) 48.95 / 49.56 — digest-anchored, macOS
+  Metal arm blocked on SSH at run time, so these stay unranked until
+  the same-box digest match lands
+  (receipts/2026-12-19-p21-matrix/).
 
 Method: paired rows share the harness (greedy, temp 0, fixed seed, digest
 recorded) across Linux (Honeykrisp/Aurora Vulkan) and macOS (Metal) unless a
@@ -91,4 +112,10 @@ note says otherwise. A ratio of 1.0 is parity. As of the 2026-12-05 refresh the
 M1 13" 2B@512 row is still >= 1.0 (1.003) but now measured on the system
 driver — the packaged Honeykrisp pin has been broken since the Dec-3 mesa
 26.3.x ABI upgrade; the pinned-driver row read 49.905-50.030 vs 49.062
-(receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md).
+(receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md). The 2026-12-26 refresh
+re-verified every ranked arm against its cited receipt and scanned the
+2026-12-17..26 receipts — the one ranked-row change is the M2 Max 2B cell
+moving to the score-q2b pair (above); `r8-9b-decode-abba` is out of scope
+(9B), `w7w-g14c-dispatch-launch-floor` is the profile behind the M2 footnote,
+`p21-*` legs lack their macOS arm, and the rest of the window is
+non-card-model or non-decode traffic.

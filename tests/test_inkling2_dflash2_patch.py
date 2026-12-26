@@ -13,6 +13,11 @@ import tempfile
 import types
 import unittest
 
+try:
+    import mlx.core as mx
+except (ImportError, OSError):
+    mx = None
+
 REPO = Path(__file__).resolve().parents[1]
 PATCH_031 = REPO / "patches" / "mlx-lm-inkling2-dflash2.patch"
 PATCH_032 = REPO / "patches" / "mlx-lm-0.32" / "mlx-lm-inkling2-dflash2.patch"
@@ -92,6 +97,7 @@ def _stubbed_dflash2(src: str):
         "mlx.core": stub_core,
         "mlx.nn": stub_nn,
         "mlx_lm": pkg_root,
+        "mlx_lm.generate": types.ModuleType("mlx_lm.generate"),
         "mlx_lm.models": pkg_models,
         "mlx_lm.models.cache": pkg_cache,
         "mlx_lm.models.inkling2": pkg_ink,
@@ -162,6 +168,59 @@ class TestInkling2DFlash2Patch(unittest.TestCase):
         self.assertIn("mx.default_device()", src)
         # Must obey MAX_VERIFY_ROWS cap for 0-ULP greedy exactness.
         self.assertIn("MAX_VERIFY_ROWS", src)
+
+    @unittest.skipIf(mx is None, "requires MLX")
+    def test_verify_reports_the_distribution_used_for_sampling(self) -> None:
+        raw = mx.array([3.0, 2.0, 1.0, 0.0])
+
+        class Target:
+            def make_cache(self):
+                return []
+
+            def __call__(self, tokens, *, cache, capture):
+                capture["out"] = mx.zeros((*tokens.shape, 1))
+                return mx.broadcast_to(raw, (*tokens.shape, raw.size))
+
+        cases = (
+            ((0,), [(1, False), (2, False)]),  # first draft rejected
+            ((2, 0), [(1, False), (2, True), (3, False)]),  # partial acceptance
+            ((2, 3), [(1, False), (2, True), (3, True), (0, False)]),  # full acceptance
+        )
+        for drafts, expected in cases:
+            with self.subTest(drafts=drafts), _stubbed_dflash2(_extract_added_file(PATCH_031)) as mod:
+                mod.mx = mx
+                histories, sampled = [], []
+                ids = mx.arange(raw.size)
+
+                def processor(history, logits):
+                    histories.append(history.tolist())
+                    chosen = (history.size - 1) % raw.size
+                    return mx.where(
+                        ids == (chosen + 1) % raw.size, -float("inf"),
+                        logits + 8.0 * (ids == chosen),
+                    )
+
+                def sampler(logprobs):
+                    sampled.append(logprobs[0])
+                    return mx.argmax(logprobs, axis=-1)
+
+                drafter = types.SimpleNamespace(
+                    block_size=3, target_layer_ids=(), draft_vocab=None,
+                    make_cache=list, observe=lambda *_: None,
+                    draft_block=lambda *_, proposal_count: mx.array(drafts[:proposal_count]),
+                )
+                prompt = [0, 3]
+                results = list(mod.dflash2_generate_step(
+                    mx.array(prompt), Target(), drafter, block_size=3, gate=False,
+                    max_tokens=len(expected), sampler=sampler, logits_processors=[processor],
+                ))
+                self.assertEqual([(token, accepted) for token, _, accepted in results], expected)
+                tokens = [token for token, _ in expected]
+                self.assertEqual(histories, [prompt + tokens[:i] for i in range(len(tokens))])
+                self.assertEqual(len(sampled), len(results))
+                for (token, reported, _), used in zip(results, sampled):
+                    self.assertTrue(mx.array_equal(reported, used).item(), f"token {token}")
+                    self.assertEqual(reported[(token + 1) % raw.size].item(), -float("inf"))
 
     def test_gate_stays_on_for_fast_runs_and_triggers_plain_for_slow(self) -> None:
         src = _extract_added_file(PATCH_031)
