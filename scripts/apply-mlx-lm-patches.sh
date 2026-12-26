@@ -121,6 +121,7 @@ SERIES_PATCHES=(
   mlx-lm-sealkv.patch
   mlx-lm-twoseg-kv.patch
   mlx-lm-twoseg-sealkv.patch
+  mlx-lm-twoseg-affine-quant.patch
   mlx-lm-prefill-sdpa-tiles.patch
   mlx-lm-prefill-keep-cache.patch
   mlx-lm-prefill-keep-cache-b60.patch
@@ -798,6 +799,7 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-twoseg-kv.patch
   # Repair the SealKV conversion on fresh and already patched installs.
   apply mlx-lm-twoseg-sealkv.patch
+  apply mlx-lm-twoseg-affine-quant.patch
 else
   echo "twoseg-kv: 0.32 series only; skipped on $SERIES"
 fi

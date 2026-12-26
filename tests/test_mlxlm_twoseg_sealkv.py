@@ -1,6 +1,6 @@
 # Copyright © 2026 Joshua Warren / omarchy-mlx contributors.
 # SPDX-License-Identifier: MIT
-"""SealKV conversion must consume the logical KV sequence after state restore."""
+"""KV quantization must consume the logical prefix and tail after state restore."""
 
 import pytest
 
@@ -54,6 +54,27 @@ if tail:
 live += tail
 assert cache.offset == live
 
+# Affine quantization must preserve packed words, scales and biases, not just
+# the dequantized values. Use a dense copy of the logical sequence as oracle.
+if live:
+    for group_size, bits in ((32, 4), (64, 8)):
+        dense = KVCache()
+        dense.update_and_fetch(expected_k, expected_v)
+        expected = dense.to_quantized(group_size, bits)
+        quant = cache.to_quantized(group_size, bits)
+        assert quant.offset == expected.offset
+        add_k, add_v = k[..., -17:, :], v[..., -17:, :]
+        for step in range(2):
+            for actual, reference in zip(quant.keys_and_values(), expected.keys_and_values()):
+                for a, b in zip(actual, reference):
+                    assert a.dtype == b.dtype and mx.array_equal(a, b).item()
+            if step == 0:
+                quant.update_and_fetch(add_k, add_v)
+                expected.update_and_fetch(add_k, add_v)
+else:
+    quant = cache.to_quantized()
+    assert quant.offset == 0 and quant.empty()
+
 # Compare the real conversion route with sealing the same arrays directly.
 # Equality tests the boundary between prefix and tail, not quantization error.
 ref = SealedQuantizedKVCache(group_size=64, bits=4, v_bits=2)
@@ -101,5 +122,5 @@ if restore:
     ],
     ids=["unsplit", "empty-restore", "prefix-only", "prefix-and-tail", "trim-into-prefix"],
 )
-def test_sealkv_conversion_preserves_restored_kv(site, case):
+def test_quantization_preserves_restored_kv(site, case):
     _run_patched(f"CASE = {case!r}\n{CHILD}", site)
