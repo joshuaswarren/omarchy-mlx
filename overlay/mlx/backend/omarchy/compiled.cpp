@@ -309,7 +309,7 @@ void eval_compiled_tape(
             dispatches_before,
         std::memory_order_relaxed);
     const auto tail = chain->tail_id();
-    chain.emplace(true);
+    chain->reset_for_eval();
     if (fused) {
       resolved.emplace(tail, *fused);
       if (output_ids.find(tail) == output_ids.end()) {
