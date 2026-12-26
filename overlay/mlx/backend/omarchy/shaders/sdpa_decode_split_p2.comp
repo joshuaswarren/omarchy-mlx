@@ -8,9 +8,8 @@
 // Block stride is D+4 floats: the D weighted-value floats sit at offset 0 so each block's value row is 16-byte aligned, then (block max, block exp
 // sum, two pad floats). The workgroup splits into BLOCK_LANES lane groups of D/4 threads; a thread owns one uvec4 of four output dimensions and
 // walks every BLOCK_LANES-th block, so pass 2 reads each value row with 16-byte loads and each lane group's partial lands in shared memory for
-// the first LANES threads to fold. The global max and the exp-sum denominator are scalar per head: every thread strides the blocks once for a
-// partial, the subgroup folds it (NaN maps to +inf, which poisons the output the same way the old serial walk did), and a shared broadcast hands
-// every thread the pair.
+// the first LANES threads to fold. The denominator pass also caches the block rescale weights when each thread handles at most one header.
+// Only the output lanes need the denominator; they fold its subgroup partials after the value-merge barrier.
 
 #version 460
 
@@ -74,7 +73,8 @@ const uint LANES = D / 4u;          // uvec4 lanes covering one block's value ro
 const uint BLOCK_LANES = 128u / LANES;  // lane groups, each walking a strided block subset
 
 shared float s_part[16u];  // 8 subgroups max at 128-wide/16-lane: max slots 0..7, den slots 8..15
-shared float s_head[2u];
+shared float s_global_max;
+shared float s_weight[128u];
 shared vec4 s_acc[128u];
 
 uint16_t bf16_store(float value) {
@@ -127,30 +127,33 @@ void main() {
     for (uint s = 1u; s < gl_NumSubgroups; ++s) {
       gmax = max(gmax, s_part[s]);
     }
-    s_head[0] = gmax;
+    s_global_max = gmax;
   }
   barrier();
-  float global_max = s_head[0];
-  // Denominator = sum_b exp_sum_b * w_b, w_b = exp(max_b - global_max); same cooperative stride.
+  float global_max = s_global_max;
+  // Denominator = sum_b exp_sum_b * w_b, w_b = exp(max_b - global_max).
+  // Cache one weight per thread for <=128 blocks. Larger contexts retain the
+  // strided loops without paying for a workgroup barrier per tile.
+  bool cache_weights = nblocks <= 128u;
   float part_den = 0.0;
-  for (uint b = t; b < nblocks; b += 128u) {
-    vec4 hdr = scratch_data.values4[(base + b * STRIDE) / 4u + D / 4u];
-    part_den += hdr.y * exp(hdr.x - global_max);
+  if (cache_weights) {
+    if (t < nblocks) {
+      vec4 hdr = scratch_data.values4[(base + t * STRIDE) / 4u + D / 4u];
+      float w = exp(hdr.x - global_max);
+      s_weight[t] = w;
+      part_den += hdr.y * w;
+    }
+    barrier();
+  } else {
+    for (uint b = t; b < nblocks; b += 128u) {
+      vec4 hdr = scratch_data.values4[(base + b * STRIDE) / 4u + D / 4u];
+      part_den += hdr.y * exp(hdr.x - global_max);
+    }
   }
   part_den = subgroupAdd(part_den);
   if (gl_SubgroupInvocationID == 0u) {
     s_part[8u + sg] = part_den;
   }
-  barrier();
-  if (t == 0u) {
-    float gden = s_part[8u];
-    for (uint s = 1u; s < gl_NumSubgroups; ++s) {
-      gden += s_part[8u + s];
-    }
-    s_head[1] = gden;
-  }
-  barrier();
-  float denominator = s_head[1];
   // Merge: this thread's vec4 of output dims, over its strided block subset. Each (b_lane, dim4) thread's acc covers only
   // its own block subset, so the partials gather in shared memory and the first LANES threads fold them before storing.
   uint b_lane = t / LANES;
@@ -158,13 +161,22 @@ void main() {
   vec4 acc = vec4(0.0);
   for (uint b = b_lane; b < nblocks; b += BLOCK_LANES) {
     uint at4 = (base + b * STRIDE) / 4u;
-    vec4 hdr = scratch_data.values4[at4 + D / 4u];
-    acc += scratch_data.values4[at4 + dim4] * exp(hdr.x - global_max);
+    float w;
+    if (cache_weights) {
+      w = s_weight[b];
+    } else {
+      w = exp(scratch_data.values4[at4 + D / 4u].x - global_max);
+    }
+    acc += scratch_data.values4[at4 + dim4] * w;
   }
   s_acc[t] = acc;
   barrier();
   if (t >= LANES) {
     return;
+  }
+  float denominator = s_part[8u];
+  for (uint s = 1u; s < gl_NumSubgroups; ++s) {
+    denominator += s_part[8u + s];
   }
   vec4 total = s_acc[t];
   for (uint l = 1u; l < BLOCK_LANES; ++l) {
