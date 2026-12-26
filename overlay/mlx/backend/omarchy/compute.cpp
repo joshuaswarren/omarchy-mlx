@@ -386,6 +386,8 @@
 #include "scan_rows_block_emit_bf16.h"
 #include "scan_rows_i32.h"
 #include "scan_rows_u32.h"
+#include "scan_rows_interleaved_i32.h"
+#include "scan_rows_interleaved_u32.h"
 #include "scan_rows_i64.h"
 #include "scan_rows_u64.h"
 #include "scan_rows_bool_sum.h"
@@ -2978,6 +2980,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {scan_rows_i32, scan_rows_i32_size};
     case ComputeKernel::ScanRowsU32:
       return {scan_rows_u32, scan_rows_u32_size};
+    case ComputeKernel::ScanRowsInterleavedI32:
+      return {scan_rows_interleaved_i32, scan_rows_interleaved_i32_size};
+    case ComputeKernel::ScanRowsInterleavedU32:
+      return {scan_rows_interleaved_u32, scan_rows_interleaved_u32_size};
     case ComputeKernel::ScanRowsI64:
       return {scan_rows_i64, scan_rows_i64_size};
     case ComputeKernel::ScanRowsU64:

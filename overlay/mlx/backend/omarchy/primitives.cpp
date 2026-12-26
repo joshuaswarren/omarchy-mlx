@@ -26466,6 +26466,22 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
       encoder.add_temporary(scanned);
       return;
     }
+    const auto axis_stride = input.strides()[axis];
+    if ((input.dtype() == int32 || input.dtype() == uint32) &&
+        input.flags().row_contiguous && out.flags().row_contiguous &&
+        axis_length <= 1280 && lines <= 8 && axis_stride > 1 &&
+        axis_stride <= 4) {
+      params.matrix_n = static_cast<uint32_t>(axis_stride);
+      params.lhs_offset = checked_item_offset(input, input.size(), "Scan", out);
+      params.output_offset = checked_item_offset(out, out.size(), "Scan", out);
+      std::array<omarchy::ComputeBinding, 3> bindings{
+          binding(input), binding(input), binding(out)};
+      const auto kernel = input.dtype() == int32
+          ? omarchy::ComputeKernel::ScanRowsInterleavedI32
+          : omarchy::ComputeKernel::ScanRowsInterleavedU32;
+      encoder.dispatch_compute(kernel, bindings, params, output_size);
+      return;
+    }
     if (axis_effective_last && out.flags().row_contiguous) {
       std::optional<array> dense_temp;
       const array& src = ensure_dense(

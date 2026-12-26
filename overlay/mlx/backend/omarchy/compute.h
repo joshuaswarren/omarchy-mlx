@@ -3383,6 +3383,8 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodePrivateTailHd128R3,
   SdpaDecodePrivateTailHd128R4,
   SdpaDecodeSharedMergeHd64,
+  ScanRowsInterleavedI32,
+  ScanRowsInterleavedU32,
   Count,
 };
 

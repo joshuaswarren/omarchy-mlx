@@ -433,6 +433,8 @@ omarchy_shader(scan_rows_block_emit_f16 shaders/scan_suffix_rows_chunk.comp -DPA
 omarchy_shader(scan_rows_block_emit_bf16 shaders/scan_suffix_rows_chunk.comp -DPASS_BLOCK_EMIT=1 -DUSE_BF16=1)
 omarchy_shader(scan_rows_i32 shaders/scan_suffix_rows_ops.comp -DUSE_I32=1)
 omarchy_shader(scan_rows_u32 shaders/scan_suffix_rows_ops.comp -DUSE_U32=1)
+omarchy_shader(scan_rows_interleaved_i32 shaders/scan_suffix_rows_ops.comp -DUSE_I32=1 -DSCAN_INTERLEAVED=1)
+omarchy_shader(scan_rows_interleaved_u32 shaders/scan_suffix_rows_ops.comp -DUSE_U32=1 -DSCAN_INTERLEAVED=1)
 omarchy_shader(scan_rows_i64 shaders/scan_suffix_rows_ops.comp -DUSE_I64=1)
 omarchy_shader(scan_rows_u64 shaders/scan_suffix_rows_ops.comp -DUSE_U64=1)
 omarchy_shader(scan_rows_bool_sum shaders/scan_suffix_rows_ops.comp -DUSE_BOOL_SUM=1)
