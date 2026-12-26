@@ -18,6 +18,8 @@
 //   with pure FMA and zero exp/branches.
 // - STAGE_K64: two pairs of subgroups share 64 packed keys per step. Each
 //   pair scores four heads. Keep all 128 score slots for the original fold.
+// - Q4_STAGE_KEYS: cooperatively load packed K and V in separate phases,
+//   preserving each subgroup's original 32-key accumulation order.
 
 #version 460
 
@@ -121,6 +123,26 @@ shared uint s_k[TILE * WORDS];
 shared float s_bias[BK];
 #else
 const uint SCORE_R = uint(SPLIT_R);
+#endif
+
+#ifdef Q4_STAGE_KEYS
+const uint Q4_WORDS = D / 8u;
+const uint Q4_TILE = uint(Q4_STAGE_KEYS);
+const uint Q4_KEYS_PER_SG = Q4_TILE / SUBGROUPS;
+shared uint s_q4[Q4_TILE * Q4_WORDS];
+
+void stage_q4(bool value, uint base, uint step, uint tile, uint nk) {
+  // With a 64-key tile each subgroup processes half of its own 32 keys.
+  for (uint i = gl_LocalInvocationID.x; i < Q4_TILE * Q4_WORDS; i += 128u) {
+    uint row = i / Q4_WORDS;
+    uint key = (row / Q4_KEYS_PER_SG) * 32u + tile + row % Q4_KEYS_PER_SG;
+    if (key < nk) {
+      uint src = base + key * step + i % Q4_WORDS;
+      s_q4[i] = value ? val_q.values[src] : key_q.values[src];
+    }
+  }
+  barrier();
+}
 #endif
 
 float bf16_load(uint16_t raw) {
@@ -229,6 +251,15 @@ void main() {
       uint score_end = min(end, score_start + 32u);
       uint k_start = block_k0 + score_start;
       uint kq_idx = (score_start - tile) * WORDS + lane;
+#elif defined(Q4_STAGE_KEYS)
+    bool odd_lane = (lane & 1u) != 0u;
+    uint k_base = params.rhs_offset + kv_head * params.shape[1] + block_k0 * kq_step;
+    for (uint tile = 0u; tile < 32u; tile += Q4_KEYS_PER_SG) {
+      stage_q4(false, k_base, kq_step, tile, nk);
+      uint score_start = k_local_start + tile;
+      uint score_end = min(k_local_end, score_start + Q4_KEYS_PER_SG);
+      uint k_start = block_k0 + score_start;
+      uint kq_idx = sg * Q4_KEYS_PER_SG * Q4_WORDS + (lane >> 1u);
 #else
     uint score_start = k_local_start;
     uint score_end = k_local_end;
@@ -270,6 +301,8 @@ void main() {
       } else {
 #ifdef STAGE_K64
         uint kw = s_k[kq_idx];
+#elif defined(Q4_STAGE_KEYS)
+        uint kw = s_q4[kq_idx];
 #else
         uint kw = key_q.values[kq_idx];
 #endif
@@ -283,7 +316,11 @@ void main() {
             fma(float((kw_half >> 8u) & 0xFu), ks, kb),
             fma(float((kw_half >> 12u) & 0xFu), ks, kb));
 #if HEAD_DIM == 256
+#ifdef Q4_STAGE_KEYS
+        uint kw1 = s_q4[kq_idx + 16u];
+#else
         uint kw1 = key_q.values[kq_idx + 16u];
+#endif
         float ks1 = bf16_load(key_scales.values[ks_idx + g1_step]);
         float kb1 = bf16_load(key_biases.values[kb_idx + g1_step]);
         uint kw1_half = odd_lane ? (kw1 >> 16u) : kw1;
@@ -347,13 +384,20 @@ void main() {
       }
 #ifdef STAGE_K64
       kq_idx += WORDS;
+#elif defined(Q4_STAGE_KEYS)
+      kq_idx += Q4_WORDS;
 #else
       kq_idx += kq_step;
 #endif
       ks_idx += ks_step;
       kb_idx += ks_step;
     }
-#ifdef STAGE_K64
+#ifdef Q4_STAGE_KEYS
+      if (Q4_TILE == 64u && tile == 0u) {
+        barrier();
+      }
+    }
+#elif defined(STAGE_K64)
     }
 #endif
   }
@@ -399,10 +443,24 @@ void main() {
     o1[r] = vec4(0.0);
 #endif
   }
+#ifdef Q4_STAGE_KEYS
+  uint vq_step = params.out_strides[2];
+  uint v_base = params.lhs_size + kv_head * params.out_strides[0] + block_k0 * vq_step;
+  for (uint tile = 0u; tile < 32u; tile += Q4_KEYS_PER_SG) {
+    stage_q4(true, v_base, vq_step, tile, nk);
+    uint value_start = k_local_start + tile;
+    uint value_end = min(k_local_end, value_start + Q4_KEYS_PER_SG);
+    uint vq_idx = sg * Q4_KEYS_PER_SG * Q4_WORDS + (lane >> 1u);
+    bool odd_lane = (lane & 1u) != 0u;
+#else
   if (k_local_start < k_local_end) {
     uint vq_step = params.out_strides[2];
+    uint value_start = k_local_start;
+    uint value_end = k_local_end;
+#endif
     uint vs_step = params.reduce_size;
-    uint k_start = block_k0 + k_local_start;
+    uint k_start = block_k0 + value_start;
+#ifndef Q4_STAGE_KEYS
 #if SPLIT_BITS == 4
     bool odd_lane = (lane & 1u) != 0u;
     uint vq_idx = params.lhs_size + kv_head * params.out_strides[0] +
@@ -411,12 +469,17 @@ void main() {
     uint vq_idx = params.lhs_size + kv_head * params.out_strides[0] +
         k_start * vq_step + lane;
 #endif
+#endif
     uint vs_off = kv_head * params.rhs_size + k_start * vs_step + g;
     uint vs_idx = params.output_size + vs_off;
     uint vb_idx = params.out_strides[3] + vs_off;
 
-    for (uint kk = k_local_start; kk < k_local_end; ++kk) {
+    for (uint kk = value_start; kk < value_end; ++kk) {
+#ifdef Q4_STAGE_KEYS
+      uint vw = s_q4[vq_idx];
+#else
       uint vw = val_q.values[vq_idx];
+#endif
       float vs = bf16_load(val_scales.values[vs_idx]);
       float vb = bf16_load(val_biases.values[vb_idx]);
 #if SPLIT_BITS == 4
@@ -427,7 +490,11 @@ void main() {
           fma(float((vw_half >> 8u) & 0xFu), vs, vb),
           fma(float((vw_half >> 12u) & 0xFu), vs, vb));
 #if HEAD_DIM == 256
+#ifdef Q4_STAGE_KEYS
+      uint vw1 = s_q4[vq_idx + 16u];
+#else
       uint vw1 = val_q.values[vq_idx + 16u];
+#endif
       float vs1 = bf16_load(val_scales.values[vs_idx + g1_step]);
       float vb1 = bf16_load(val_biases.values[vb_idx + g1_step]);
       uint vw1_half = odd_lane ? (vw1 >> 16u) : vw1;
@@ -461,10 +528,19 @@ void main() {
         o1[r] = fma(wp, vv1, o1[r]);
 #endif
       }
+#ifdef Q4_STAGE_KEYS
+      vq_idx += Q4_WORDS;
+#else
       vq_idx += vq_step;
+#endif
       vs_idx += vs_step;
       vb_idx += vs_step;
     }
+#ifdef Q4_STAGE_KEYS
+    if (Q4_TILE == 64u && tile == 0u) {
+      barrier();
+    }
+#endif
   }
 
   // Phase 4: Fold 4 subgroup partials per query head and write scratch.

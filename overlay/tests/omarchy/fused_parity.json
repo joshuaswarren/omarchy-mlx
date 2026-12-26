@@ -322,6 +322,20 @@
         "SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128"
       ]
     },
+    "sdpa-split-q4-kv-staging": {
+      "binary": "omarchy_sdpa_split_tests",
+      "case": "staged q4 split decode is bit-exact at long context",
+      "kernels": [
+        "SdpaDecodeSplitQ4MsP1R4Stage64BF16Hd128",
+        "SdpaDecodeSplitQ4MsP1R4Stage128BF16Hd128",
+        "SdpaDecodeSplitQ4MsP1R8Stage64BF16Hd128",
+        "SdpaDecodeSplitQ4MsP1R8Stage128BF16Hd128",
+        "SdpaDecodeSplitQ4MsP1R4Stage64BF16Hd256",
+        "SdpaDecodeSplitQ4MsP1R4Stage128BF16Hd256",
+        "SdpaDecodeSplitQ4MsP1R8Stage64BF16Hd256",
+        "SdpaDecodeSplitQ4MsP1R8Stage128BF16Hd256"
+      ]
+    },
     "resnorm-d4096-w2-pipe-p2": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager q4 decode gemv residual+norm fold d4096 pipelined p2 variant is bit-exact",

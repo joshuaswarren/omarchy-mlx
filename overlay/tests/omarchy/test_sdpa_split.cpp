@@ -4319,6 +4319,75 @@ TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
   }
 }
 
+TEST_CASE("staged q4 split decode is bit-exact at long context") {
+  if (!compute_available() || !split_device_ready()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::device(0).capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+      caps.max_compute_shared_memory_size < 24832u ||
+      split_binding_limit(stream) < 9u) {
+    return;
+  }
+
+  struct Case { int width, repeats, keys; bool broadcast, all_masked; };
+  for (const auto& c : std::array{
+           Case{128, 4, 8192, false, false},
+           Case{128, 8, 8193, true, true},
+           Case{256, 4, 16449, true, false},
+           Case{256, 8, 32768, false, false},
+       }) {
+    CAPTURE(c.width);
+    CAPTURE(c.repeats);
+    CAPTURE(c.keys);
+    const int heads = 2 * c.repeats;
+    const int mask_heads = c.broadcast ? 1 : heads;
+    auto q = make_bf16(pattern(heads * c.width, 11, 0.7f),
+                       {1, heads, 1, c.width}, stream);
+    auto k = make_bf16(pattern(2 * c.keys * c.width, 23, 0.7f),
+                       {1, 2, c.keys, c.width}, stream);
+    auto v = make_bf16(pattern(2 * c.keys * c.width, 37, 0.7f),
+                       {1, 2, c.keys, c.width}, stream);
+    auto kq = quantize(k.x, 64, 4, "affine", std::nullopt, stream);
+    auto vq = quantize(v.x, 64, 4, "affine", std::nullopt, stream);
+    for (auto& a : kq) a.eval();
+    for (auto& a : vq) a.eval();
+    auto m = pattern(mask_heads * c.keys, 53, 1.5f);
+    for (size_t i = 0; i < m.size(); ++i) {
+      if (c.all_masked || i % 7 == 5) {
+        m[i] = -std::numeric_limits<float>::infinity();
+      }
+    }
+    auto mask = make_bf16(m, {1, mask_heads, 1, c.keys}, stream);
+    auto sinks = make_bf16(pattern(heads, 79, 1.0f), {heads}, stream);
+
+    auto run = [&](const char* stage) {
+      setenv("MLX_OMARCHY_SDPA_KV4_STAGE", stage, 1);
+      const uint64_t before = dispatches();
+      auto out = fast::quantized_sdpa_decode(
+          q.x, kq[0], kq[1], kq[2], vq[0], vq[1], vq[2],
+          1.0f / std::sqrt(static_cast<float>(c.width)), 64, 4,
+          mask.x, sinks.x, stream);
+      out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      unsetenv("MLX_OMARCHY_SDPA_KV4_STAGE");
+      REQUIRE_EQ(dispatches() - before, 2u);
+      return flat(out, stream);
+    };
+    auto ref = run("0");
+    for (const char* stage : {"64", "128"}) {
+      CAPTURE(stage);
+      auto staged = run(stage);
+      REQUIRE_EQ(staged.size(), ref.size());
+      CHECK(std::memcmp(staged.data(), ref.data(), ref.size() * sizeof(float)) == 0);
+    }
+    if (c.all_masked) {
+      CHECK(std::all_of(ref.begin(), ref.end(), [](float x) { return x == 0.0f; }));
+    }
+  }
+}
+
 TEST_CASE("inkling_relative_attention prefill matches the composed float32 reference") {
   if (!compute_available()) {
     return;
