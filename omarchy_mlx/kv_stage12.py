@@ -218,7 +218,7 @@ def _pack_words_arr(words: np.ndarray) -> bytes:
     n = int(words.shape[0])
     if n == 0:
         return b""
-    a = words.astype(np.uint16)
+    a = words.astype(np.uint16, copy=False)
     if n & 1:
         a = np.concatenate([a, np.zeros(1, np.uint16)])
     p = a.reshape(-1, 2)
@@ -233,12 +233,14 @@ def _pack_words_arr(words: np.ndarray) -> bytes:
     return out.reshape(-1)[: (n * STAGING_BITS + 7) // 8].tobytes()
 
 
-def _pack_input(values: Iterable[int]) -> tuple[list[int], np.ndarray]:
-    """Materialize an iterable without losing its dimensionality."""
+def _pack_input(values: Iterable[int]) -> tuple[list[int] | np.ndarray, np.ndarray]:
+    """Use a typed integer buffer directly, or materialize a generic iterable."""
     message = "packing requires a one-dimensional input"
     # Converting an empty array to a list would lose its original shape.
     if getattr(values, "ndim", 1) != 1:
         raise TypeError(message)
+    if type(values) is np.ndarray and values.dtype.kind in "iub":
+        return values, values
     raw = list(values)
     try:
         arr = np.asarray(raw)
@@ -297,12 +299,17 @@ def unpack_words(data: bytes, count: int) -> list[int]:
 def pack_bf16_bits(bits: Iterable[int]) -> bytes:
     """Pack 1D BFloat16 bit patterns into the 12-bit staging form (bit-exact)."""
     raw, arr = _pack_input(bits)
-    if arr.dtype.kind in "iub":
-        vals = arr.astype(np.int64, copy=False)
+    table = _bits_word_lut()
+    if arr.dtype.kind == "u" and arr.dtype.itemsize == 2:
+        # Every uint16 bit pattern is in range for the lookup.
+        words = table[arr]
     else:
-        vals = np.asarray([int(b) for b in raw], dtype=np.int64)
-    ok = (vals >= 0) & (vals <= 0xFFFF)
-    words = np.where(ok, _bits_word_lut()[np.clip(vals, 0, 0xFFFF)], -1)
+        if arr.dtype.kind in "iub":
+            vals = arr.astype(np.int64, copy=False)
+        else:
+            vals = np.asarray([int(b) for b in raw], dtype=np.int64)
+        ok = (vals >= 0) & (vals <= 0xFFFF)
+        words = np.where(ok, table[np.clip(vals, 0, 0xFFFF)], -1)
     bad = np.flatnonzero(words < 0)
     if bad.size:
         i = int(bad[0])

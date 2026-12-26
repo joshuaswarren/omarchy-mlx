@@ -264,6 +264,33 @@ class TestVectorizedParity(unittest.TestCase):
             self.assertEqual(str(got.exception), str(want.exception))
 
 
+class TestPackingArrayInputs(unittest.TestCase):
+    def test_strided_readonly_integer_buffers_match_iterables(self):
+        for pack, values in (
+            (pack_words, [0, 0x123, 0xFFF, 0xABC, 42]),
+            (pack_bf16_bits, [word_to_bf16_bits(x) for x in (0, 1, 2, 3, 4)]),
+        ):
+            for dtype in ("<u2", ">u2", "i4", "u8"):
+                backing = np.zeros(2 * len(values), dtype=dtype)
+                view = backing[-1::-2]
+                view[:] = values
+                view.flags.writeable = False
+                self.assertEqual(pack(view), pack(values))
+                self.assertEqual(pack(view[:0]), b"")
+
+    def test_first_invalid_integer_keeps_the_same_error(self):
+        for pack, dtype, values in (
+            (pack_words, "u8", [0, 2**64 - 1, 4096]),
+            (pack_bf16_bits, ">u2", [word_to_bf16_bits(0), 3, 0xFFFF]),
+        ):
+            with self.assertRaises(ValueError) as array_error:
+                pack(np.array(values, dtype=dtype))
+            with self.assertRaises(ValueError) as iterable_error:
+                pack(values)
+            self.assertIs(type(array_error.exception), type(iterable_error.exception))
+            self.assertEqual(str(array_error.exception), str(iterable_error.exception))
+
+
 class TestPackingDimensions(unittest.TestCase):
     def test_packers_reject_non_1d_arrays(self):
         for pack in (pack_bf16_bits, pack_words):
