@@ -1,6 +1,13 @@
 {
   "fused_kernel_pattern": "Fused|Fold|Online|RopeNorm|ResNorm|AddRmsNorm|AddLayerNorm|AddNorm|NormSandwich|Epi|Outgate|TopK|Topk|Router|Swiglu|Combine|Chain|Pair|QmmVecQ4Multi(?!Token)|MatmulVecMulti",
   "gates": {
+    "affine-kv-pages-bf16": {
+      "binary": "omarchy_quant_dispatch_parity_tests",
+      "case": "Q4 Q8 KV page strides match dense BF16 dequantization bit-exactly",
+      "kernels": [
+        "DequantKvPagesBF16"
+      ]
+    },
     "swiglu-bf16": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager bf16 swiglu is bit-exact and one dispatch",

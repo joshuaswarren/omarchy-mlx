@@ -161,6 +161,34 @@ class Page:
     shape: tuple  # [B, H, T, D] of the stored block
 
 
+def _page_runs(pages: list[Page], chunk_bytes: int):
+    """Consecutive logical pages with a common physical stride in one chunk."""
+    run: list[Page] = []
+    step = 0
+    for page in pages:
+        eligible = (page.fmt.bits in (Precision.Q4, Precision.Q8) and page.fmt.group_size == 64
+                    and page.dtype == mx.bfloat16 and page.span.offset % 4 == 0)
+        if not eligible:
+            if run:
+                yield run
+                run, step = [], 0
+            yield [page]
+            continue
+        if run:
+            first, last = run[0], run[-1]
+            gap = page.span.offset - last.span.offset
+            if (page.fmt != first.fmt or page.shape != first.shape or page.span.nbytes != first.span.nbytes
+                    or page.span.offset // chunk_bytes != first.span.offset // chunk_bytes
+                    or gap < first.span.nbytes or (step and gap != step)):
+                yield run
+                run, step = [], 0
+            else:
+                step = gap
+        run.append(page)
+    if run:
+        yield run
+
+
 class VirtualPageTable:
     """(layer, which) -> ordered list of Pages; the logical->physical map."""
 
@@ -262,12 +290,48 @@ class AllotropeCache:
         bi = mx.reshape(mx.view(raw[q_b + sc_b : end], page.dtype), (b, h, t, d // page.fmt.group_size))
         return mx.dequantize(q, sc, bi, group_size=page.fmt.group_size, bits=page.fmt.bits)
 
-    def dense_view(self, layer: int) -> tuple[mx.array, mx.array]:
-        """Composable readout: every page format lands back in one contiguous
-        dense tensor — the input contract fused SDPA kernels already have."""
+    def _read_run(self, pages: list[Page]) -> mx.array:
+        first, last = pages[0], pages[-1]
+        step = pages[1].span.offset - first.span.offset
+        raw = self.slab.read(Span(first.span.offset, last.span.offset + last.span.nbytes - first.span.offset))
+        b, h, t, d = first.shape
+        count = len(pages)
+        q_b, sc_b, _ = _packed_sizes(first.shape, first.dtype, first.fmt)
+
+        def view(dtype, item_bytes, width, offset):
+            # View the whole enclosing byte span before making the
+            # [B,H,page,T,width] strided alias; no packing or transpose copy.
+            typed = mx.view(raw, dtype)
+            return mx.as_strided(typed, (b, h, count, t, width),
+                                 (h * t * width, t * width, step // item_bytes, width, 1),
+                                 offset // item_bytes)
+
+        group_size, bits = first.fmt.group_size, first.fmt.bits
+        groups = d // group_size
+        q = view(mx.uint32, 4, d * bits // 32, 0)
+        scales = view(first.dtype, 2, groups, q_b)
+        biases = view(first.dtype, 2, groups, q_b + sc_b)
+        dense = mx.dequantize(q, scales, biases, group_size=group_size, bits=bits)
+        return dense.reshape(b, h, count * t, d)
+
+    def dense_view(self, layer: int, *, coalesce: bool = False) -> tuple[mx.array, mx.array]:
+        """Stage pages in token order for fused SDPA.
+
+        Coalescing uses one dequantization per regular Q4/Q8 BF16 run.
+        Enable MLX_OMARCHY_KV_PAGE_DEQUANT=1 on Vulkan for direct slab reads.
+        """
         out = []
         for which in ("k", "v"):
-            parts = [self._read_block(p) for p in self.vpt.pages(layer, which)]
+            pages = self.vpt.pages(layer, which)
+            if coalesce:
+                # Very short runs do not amortize the path change. Dense,
+                # misaligned, irregular and cross-chunk pages stay on the
+                # original path.
+                parts = [part for run in _page_runs(pages, self.slab.CHUNK)
+                         for part in ([self._read_run(run)] if len(run) >= 4
+                                      else [self._read_block(p) for p in run])]
+            else:
+                parts = [self._read_block(p) for p in pages]
             pend = self._pending.get((layer, which))
             if pend is not None:
                 parts.append(pend)

@@ -89,6 +89,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 SCHEMA = "vulkan-speedup/1"
 TOOL = "scripts/bench_vulkan_speedup.py"
+ENTRY_SCRIPT = Path(__file__).resolve()
 DEFAULT_LOCK = "/tmp/m1-gpu.lock"
 SEED = 0
 
@@ -452,7 +453,7 @@ def wait_quiescent(max_load=0.5, max_psi=0.0, timeout=300.0, poll=5.0,
 def tool_identity():
     """The harness beside the wheel: the script's own digest."""
     return {"script": TOOL,
-            "sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+            "sha256": hashlib.sha256(ENTRY_SCRIPT.read_bytes()).hexdigest()}
 
 
 # ---------------------------------------------------------------------------
@@ -789,7 +790,7 @@ def profile_pass(workload, dims, warmup, repeats, timeout=1800,
         marks = os.path.join(tmp, "windows.json")
         env["MLX_OMARCHY_GPU_PROFILE"] = stream
         env["MLX_OMARCHY_GPU_PROFILE_LABEL"] = f"vulkan-speedup:{workload['id']}"
-        cmd = [sys.executable, str(Path(__file__).resolve()), "_profile-child",
+        cmd = [sys.executable, str(ENTRY_SCRIPT), "_profile-child",
                "--workload", workload["id"], "--repeats", str(repeats),
                "--warmup", str(warmup), "--out", marks,
                "--dims", json.dumps(dims)]
@@ -1716,7 +1717,7 @@ def run_ab(argv=None):
         salt = secrets.token_hex(16)
         sides = (("before", args.before_python, args.before_stamp),
                  ("after", args.after_python, args.after_stamp))
-        script = str(Path(__file__).resolve())
+        script = str(ENTRY_SCRIPT)
         commands, legs = [], []
         seq = 0
         for pair in range(args.pairs):

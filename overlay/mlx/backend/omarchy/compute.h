@@ -3377,6 +3377,7 @@ enum class ComputeKernel : uint16_t {
   // norm_add_norm.comp: RMSNorm + residual add (+ next RMSNorm) in one dispatch.
   NormAddBF16,
   NormAddNormBF16,
+  DequantKvPagesBF16,
   Count,
 };
 
