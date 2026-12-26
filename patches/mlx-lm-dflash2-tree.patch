@@ -1,6 +1,6 @@
 --- a/mlx_lm/models/inkling2/dflash2.py
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -629,6 +629,36 @@
+@@ -629,6 +629,41 @@
              chosen.append(pred)
          return mx.stack(chosen, axis=0)
 
@@ -23,21 +23,26 @@
 +        succ = self.successor_codebook.weight[candidates].astype(mx.float32)
 +        projection = self.hidden_projection(hidden)[0].astype(mx.float32)
 +        scores = unary[:, None, :] + (pred * projection[:, None, :]) @ succ.transpose(0, 2, 1)
++        scores = mx.contiguous(scores)
 +        mx.eval(scores, candidates)
-+        ids, conditional = candidates.tolist(), scores.tolist()
++        ids = candidates.tolist()
++        # The frontier visits at most `count` parents out of count * k.
++        # Keep the evaluated scores packed and unpack only requested rows.
++        conditional = memoryview(scores).cast("B").cast("f")
 +        parent_rows = [{anchor_id: 0}] + [
 +            {token: row for row, token in enumerate(previous)} for previous in ids[:-1]
 +        ]
 +
 +        def children(depth, parent):
-+            return zip(ids[depth], conditional[depth][parent_rows[depth][parent]])
++            start = (depth * k + parent_rows[depth][parent]) * k
++            return zip(ids[depth], conditional[start:start + k])
 +
 +        return build_tree(int(anchor_id), children, budget=count)
 +
 
  class Inkling2DFlash2(nn.Module):
      """DFlash2 block-diffusion drafter for Inkling-2 (layer count from the config)."""
-@@ -730,6 +760,28 @@
+@@ -730,6 +765,28 @@
          *,
          proposal_count: Optional[int] = None,
      ) -> mx.array:
@@ -66,7 +71,7 @@
          prop_len = int(block_size) - 1
          count = prop_len if proposal_count is None else proposal_count
          if not 1 <= count <= prop_len:
-@@ -771,9 +823,7 @@
+@@ -771,9 +828,7 @@
              if vv is not None and logits.shape[-1] > int(vv):
                  logits = logits[..., : int(vv)]
              id_map = None

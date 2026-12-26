@@ -212,6 +212,34 @@ class TreeTests(unittest.TestCase):
             self.assertIn((1, 4, 6), paths)
             self.assertNotIn((1, 4, 5), paths)
 
+            # Read every parent row, including nonzero rows at the last depth.
+            # Compare the packed read to eager conversion of the score tensor.
+            original = self.api.build_tree
+            for id_map in (None, ids):
+                row_logits = logits[0]
+                columns = mx.argpartition(-row_logits, kth=1, axis=-1)[:, :2]
+                candidates = columns if id_map is None else id_map[columns]
+                unary = mx.take_along_axis(row_logits, columns, axis=-1)
+                predecessors = mx.concatenate((mx.full((1, 2), 1), candidates[:-1]))
+                pred = selector.predecessor_codebook.weight[predecessors]
+                succ = selector.successor_codebook.weight[candidates]
+                scores = (unary[:, None, :] + pred @ succ.transpose(0, 2, 1)).tolist()
+                tokens = candidates.tolist()
+
+                def check_rows(anchor, children, *, budget, tokens=tokens, scores=scores):
+                    for depth in range(budget):
+                        parents = [anchor] if depth == 0 else tokens[depth - 1]
+                        for row, parent in enumerate(parents):
+                            self.assertEqual(
+                                list(children(depth, parent)),
+                                list(zip(tokens[depth], scores[depth][row])),
+                            )
+                    return original(anchor, children, budget=budget)
+
+                with patch.object(self.api, "build_tree", side_effect=check_rows) as build:
+                    selector.select_tree(mx.ones((1, 7, 1)), logits, 1, id_map=id_map)
+                    build.assert_called_once()
+
     @unittest.skipIf(mx is None, "requires MLX")
     def test_benchmark_replay_commits_only_selected_taps_and_honors_limit(self):
         bench = _load("wb376_bench", REPO / "scripts/inkling2_dflash2_bench.py")
