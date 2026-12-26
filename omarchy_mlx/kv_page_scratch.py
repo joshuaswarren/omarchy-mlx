@@ -92,8 +92,7 @@ class ScratchPool:
         self._alloc = alloc
         self._flat = [0] * (self.batch_size * self.max_pages)
         self._lengths = [0] * self.batch_size
-        self._tokens = [0] * self.batch_size
-        self._alive = [False] * self.batch_size
+        self._tokens: list[int | None] = [None] * self.batch_size
         self.page_allocs = 0
 
     def _slot(self, slot):
@@ -103,35 +102,33 @@ class ScratchPool:
 
     def begin(self, slot):
         slot = self._slot(slot)
-        if self._alive[slot]:
+        if self._tokens[slot] is not None:
             raise ValueError(f"slot {slot} already holds a live sequence")
-        self._alive[slot] = True
-        self._lengths[slot] = 0
         self._tokens[slot] = 0
         return slot
 
     def append(self, slot):
         """One decode token. Mints a page id only on a page crossing."""
         slot = self._slot(slot)
-        if not self._alive[slot]:
+        tokens = self._tokens[slot]
+        if tokens is None:
             raise ValueError(f"slot {slot} is not active")
-        if self._tokens[slot] % self.page_size == 0:
+        if tokens % self.page_size == 0:
             npages = self._lengths[slot]
             if npages == self.max_pages:
                 raise OverflowError(f"slot {slot} exhausted its {self.max_pages}-page row")
             self._flat[slot * self.max_pages + npages] = self._alloc()
             self._lengths[slot] = npages + 1
             self.page_allocs += 1
-        self._tokens[slot] += 1
+        self._tokens[slot] = tokens + 1
 
     def release(self, slot):
         """Free the slot for a new sequence. Row bytes stay for reuse."""
         slot = self._slot(slot)
-        if not self._alive[slot]:
+        if self._tokens[slot] is None:
             raise ValueError(f"slot {slot} is not active")
-        self._alive[slot] = False
         self._lengths[slot] = 0
-        self._tokens[slot] = 0
+        self._tokens[slot] = None
 
     def page_ids(self, slot):
         """A list copy for tests and tooling; the hot path uses materialize()."""
@@ -140,7 +137,7 @@ class ScratchPool:
         return self._flat[base:base + self._lengths[slot]]
 
     def tokens(self, slot):
-        return self._tokens[self._slot(slot)]
+        return self._tokens[self._slot(slot)] or 0
 
     def materialize(self):
         """The same (flat, stride, lengths) objects on every call — no rebuild."""

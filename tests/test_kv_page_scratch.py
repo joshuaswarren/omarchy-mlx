@@ -111,9 +111,14 @@ class PageScratchTest(unittest.TestCase):
 
     def test_append_on_dead_slot_refuses(self):
         pool = ScratchPool(1, 4, 4, Alloc())
+        self.assertEqual(pool.tokens(0), 0)
         self.assertRaises(ValueError, pool.append, 0)
         pool.begin(0)
+        self.assertEqual(pool.tokens(0), 0)
+        pool.append(0)
         pool.release(0)
+        self.assertEqual(pool.tokens(0), 0)
+        self.assertRaises(ValueError, pool.release, 0)
         self.assertRaises(ValueError, pool.append, 0)
 
     def test_double_begin_and_bad_slots_refuse(self):
