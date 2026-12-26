@@ -324,7 +324,8 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-server-skip-logprob-read.patch
   apply mlx-lm-batch-decode-history.patch
 else
-  echo "server-skip-logprob-read: 0.32 series only; skipped on $SERIES"
+  # The 0.31.3 port: the same request-level gate on the pinned batched path.
+  apply mlx-lm-server-skip-logprob-read.patch
 fi
 # Generation worker failures (#240): generic waiter error, class-only log,
 # released batch state, tolerant batch close; both series.

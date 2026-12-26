@@ -182,20 +182,19 @@ A/B gating and qualification, not for normal operation.
   The sketch holds 3 bits per
   code, three quarters of the packed codes (190.7 MB for Qwen3.8-2B's
   248320-row head), built once per process at the first greedy call.
-- `mlx-lm-server-skip-logprob-read.patch` (0.32 series only) — **default
-  ON.** The server's decode loops read the sampled token's logprob off the
+- `mlx-lm-server-skip-logprob-read.patch` — **default ON.** The server's
+  decode loops read the sampled token's logprob off the
   device for every token — a gather graph plus a blocking `.item()` read,
   3.48 ms/token of the 19% serve-loop decode gap on a 13-inch M1 with
   gemma-4-E4B (receipt `receipts/2026-10-18-serve-loop-13inch/`) — even when the request asked for neither `logprobs` nor
   `top_logprobs > 0`; the handler reads `Response.logprob` only when
   `logprobs` is set and `Response.top_tokens` only when `top_logprobs >
   0`. The per-request flag rides the existing `batch_results` entry (and a
-  hoisted local on the single path); skipped Responses carry
+  hoisted local on the 0.32 single path); skipped Responses carry
   `logprob=None` / `top_tokens=None`. Generated token ids are unchanged
   (`tests/test_server_logprob_skip.py` drives the real ResponseGenerator
   on the CPU tiny model). Kill switch `MLX_OMARCHY_SERVER_LOGPROB_READ=1`
-  (read once at import) restores the upstream always-read; the 0.31.3
-  series keeps upstream behavior.
+  (read once at import) restores the upstream always-read.
 - `mlx-lm-kv-presize.patch`, default on. `KVCache` grows by one block of 256 tokens for every prefill chunk, and each growth
   builds the larger buffer while the old one is still alive. `generate_step` now gives each `KVCache` a reserve: the prompt
   plus the first 1024 decode tokens, or `max_tokens` when that is smaller. Prefill then allocates the cache once and the
