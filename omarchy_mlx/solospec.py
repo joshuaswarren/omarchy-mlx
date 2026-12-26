@@ -451,7 +451,10 @@ def decode(
     if tokenizer.convert_ids_to_tokens(mask_id) != mask_token:
         raise ValueError(f"the tokenizer has no {mask_token} token")
     stops = stop_ids(model, tokenizer)
-    if sampler is None:
+    from .spec_verify_batch import verify_greedy
+
+    greedy = sampler is None
+    if greedy:
         sampler = lambda row: int(mx.argmax(row))
     if width < 1:
         raise ValueError("width must be at least 1")
@@ -475,8 +478,14 @@ def decode(
             input_embeddings=embeddings,
         )[0]
 
-    def verify(proposal, logits):
-        """(accepted draft tokens, the base's token for the first position not accepted)."""
+    def verify(proposal, logits, *, reject_nan=False):
+        """(accepted draft tokens, first unmatched target token), or None for a bad pass."""
+        if greedy:
+            return verify_greedy(proposal, logits, reject_nan=reject_nan)
+        if reject_nan and mx.isnan(logits).any().item():
+            return None
+        # User samplers may consume RNG or have side effects. Draw only until
+        # the first rejection (or the bonus), in the original row order.
         accepted, nxt = 0, None
         for j in range(len(proposal) - 1):
             draw = sampler(logits[j])
@@ -579,7 +588,8 @@ def decode(
                 _restore(cache, snap)
                 state["schedule"] = "sequential"
                 return sequential(proposal[0])
-            if mx.isnan(out[:n]).any().item():
+            verified = verify(proposal, out[:n], reject_nan=True)
+            if verified is None:
                 # The mask gives a drafting row the weight 0, and 0 * Inf or 0 * NaN is NaN: a
                 # draft that overflows in this pass reaches the verification rows. A separate
                 # drafting pass cannot do that, so drop every row and go on with two passes.
@@ -589,7 +599,7 @@ def decode(
                     c.trim(n + width)
                 state["schedule"] = "sequential"
                 return sequential(proposal[0])
-            accepted, nxt = verify(proposal, out[:n])
+            accepted, nxt = verified
             count = 1 + accepted
             for c in cache:  # keep the accepted verification rows, drop the rest and the block
                 c.trim(n + width - count)

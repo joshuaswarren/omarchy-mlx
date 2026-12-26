@@ -14,6 +14,23 @@ mx = pytest.importorskip("mlx.core", reason="needs an MLX GPU backend")
 from omarchy_mlx import spec_verify_batch as sv
 
 
+@pytest.mark.parametrize(
+    ("proposal", "expected"),
+    [([99], (0, 1)), ([99, 2, 0], (0, 1)),
+     ([99, 1, 1], (1, 0)), ([99, 1, 0], (2, 2))],
+)
+@pytest.mark.parametrize("reject_nan", [False, True])
+def test_greedy_prefix_and_bonus(proposal, expected, reject_nan):
+    # Row 1 ties; keep MLX's original first-maximum argmax behavior.
+    logits = mx.array([[0, 1, -1], [7, -1, 7], [-1, -1, 2]], dtype=mx.bfloat16)
+    assert sv.verify_greedy(proposal, logits[:len(proposal)], reject_nan=reject_nan) == expected
+
+
+def test_greedy_fused_guard_checks_rows_after_a_mismatch():
+    logits = mx.array([[0.0, 1.0], [float("nan"), 2.0]])
+    assert sv.verify_greedy([99, 0], logits, reject_nan=True) is None
+
+
 class _S:
     def __init__(self, temp=1.0, top_p=0.0, top_k=0, min_p=0.0, xtc=0.0,
                  sampling_logits=None):
