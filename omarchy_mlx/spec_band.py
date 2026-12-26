@@ -97,8 +97,9 @@ def _efficient(draft, model):
 def snap_num_draft(num_draft, cap):
     """Return ``num_draft`` snapped to an efficient verify-row count.
 
-    ``cap`` is the largest allowed draft count (``num_draft_tokens`` clipped
-    by the remaining ``max_tokens``). Identity unless
+    ``cap`` is the largest available draft count. A model drafter can use
+    its configured limit clipped to the remaining token budget; a lookup
+    drafter uses the length of the proposal it already found. Identity unless
     ``MLX_OMARCHY_SPEC_BAND`` is ``up`` or ``down`` and a banded verify route
     is active.
     """

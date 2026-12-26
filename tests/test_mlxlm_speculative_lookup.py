@@ -15,7 +15,7 @@ import sys
 
 import pytest
 
-from tests.test_apply_mlxlm_series import SCRIPT, _pristine_venv
+from tests.test_apply_mlxlm_series import SCRIPT, _pristine_venv, _run_patched
 
 
 @pytest.fixture(scope="module", params=["0.31.3", "0.32.0"])
@@ -339,6 +339,58 @@ def test_greedy_output_matches_plain_decode(site, tmp_path):
     env.pop("MLX_OMARCHY_FULL_LOGITS", None)
     r = subprocess.run([sys.executable, "-c", TOY], env=env, capture_output=True, text=True, timeout=300)
     assert r.returncode == 0 and "ok" in r.stdout, r.stdout[-600:] + r.stderr[-1200:]
+
+
+def test_prompt_lookup_verify_band(site):
+    pytest.importorskip("mlx.core")
+    pytest.importorskip("transformers")
+    _run_patched(r"""
+import os
+import mlx.core as mx
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+from mlx_lm.generate import speculative_generate_step
+from mlx_lm.models.cache import ArraysCache, KVCache
+
+class Toy:
+    layers = [0, 1]
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, x, cache):
+        self.calls.append(x.size)
+        kv, state = cache
+        row = x.reshape(1, 1, -1, 1).astype(mx.float32)
+        kv.update_and_fetch(row, row)
+        state[0] = mx.sum(x) + (0 if state[0] is None else state[0])
+        return mx.where(mx.arange(16) == ((x + 1) % 16)[..., None], 0.0, -1000.0)
+
+prompt = [1, 2, 3, 4, 5, 6, 1, 2]
+os.environ["MLX_OMARCHY_SPEC_BAND_ROWS"] = "3,8"
+
+def run(mode):
+    os.environ["MLX_OMARCHY_SPEC_BAND"] = mode
+    model, caches = Toy(), [KVCache(), ArraysCache(1)]
+    gen = speculative_generate_step(
+        mx.array(prompt), model, None, num_draft_tokens=4, max_tokens=8,
+        lookup_min_hit_rate=0.0, prompt_cache=caches,
+    )
+    tokens = [int(tok) for tok, _, _ in gen]
+    kv, state = caches
+    # The final sampled token may still be pending, but whatever was committed
+    # to either cache must be the exact input prefix.
+    committed = (prompt + tokens)[:kv.offset]
+    assert kv.state[0][..., :kv.offset, :].reshape(-1).tolist() == committed
+    assert state[0].item() == sum(committed), (mode, kv.offset, model.calls)
+    return tokens, model.calls[1]
+
+assert run("") == (list(range(3, 11)), 5)
+assert run("down") == (list(range(3, 11)), 3)
+assert run("up") == (list(range(3, 11)), 5)
+""", site)
 
 
 ROUTE = r"""

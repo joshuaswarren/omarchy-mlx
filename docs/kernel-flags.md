@@ -233,8 +233,9 @@ A/B gating and qualification, not for normal operation.
   (`MLX_OMARCHY_QMM_NAX_VERIFY` on G17C / RADV GFX1201 / RTX 5060 Ti,
   `MLX_OMARCHY_QMM_NAX_BF16` overrides); rows 1..8 stay on the per-row GEMV unless NAX claims
   them. `up` raises a mid-band count to the band's top within `num_draft_tokens` (never
-  lowers), `down` drops it to the largest efficient count below (never raises). Unset keeps
-  the count, and so does a part with no banded verify route. `MLX_OMARCHY_SPEC_BAND_ROWS`
+  lowers), `down` drops it to the largest efficient count below (never raises). Prompt lookup
+  and GPU suffix lookup can shorten an existing proposal with `down`; `up` never extends it.
+  Unset keeps the count, and so does a part with no banded verify route. `MLX_OMARCHY_SPEC_BAND_ROWS`
   ("m,...") replaces the model with an explicit efficient verify-row list for shapes it does
   not cover. The same snap runs in the Ergo pipeline verify (`mtp.py`); it is opt-in pending
   an ABBA receipt on the target part.
