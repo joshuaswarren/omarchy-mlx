@@ -18,6 +18,7 @@
 #include <deque>
 #include <functional>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <random>
@@ -2226,6 +2227,125 @@ TEST_CASE("eager q4 decode gemv swiglu epilogue folds gate/up in every 16-bit dt
   }
   unsetenv("MLX_OMARCHY_FUSED_GEMV");
 }
+TEST_CASE("eager q4 clipped GeGLU gate-up is bit-exact in one dispatch") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  struct RestoreEnv {
+    std::vector<std::pair<std::string, std::optional<std::string>>> entries;
+    void set(const char* name, const char* value) {
+      const char* old = std::getenv(name);
+      entries.emplace_back(name, old ? std::optional<std::string>(old) : std::nullopt);
+      setenv(name, value, 1);
+    }
+    ~RestoreEnv() {
+      for (auto it = entries.rbegin(); it != entries.rend(); ++it) {
+        if (it->second) {
+          setenv(it->first.c_str(), it->second->c_str(), 1);
+        } else {
+          unsetenv(it->first.c_str());
+        }
+      }
+      omarchy::env_note_eval();
+    }
+  } env;
+  env.set("MLX_OMARCHY_FUSED_CHAIN", "1");
+  env.set("MLX_OMARCHY_FUSED_GEMV", "1");
+  env.set("MLX_OMARCHY_FUSED_GEMV_SWIGLU", "1");
+  env.set("MLX_OMARCHY_QMM_GEGLU_FUSION", "1");
+  env.set("MLX_OMARCHY_QMM_GEGLU_CLIP", "0");
+  env.set("MLX_OMARCHY_QMM_GEOM", "2x8w2");
+  env.set("MLX_OMARCHY_SWIGLU_R1", "0");
+  env.set("MLX_OMARCHY_QMM_FAST_ONLY", "0");
+  omarchy::env_note_eval();
+
+  constexpr int k = 896;
+  constexpr int n = 512;
+  // q=0, scale=0 and a one-hot input make the first group's affine
+  // bias the exact GEMV readout. Drive both sides of +/-10 as well as
+  // the interior so the test checks the omitted clamp, not just the fold.
+  constexpr float gates[] = {
+      -64.0f, -12.0f, -10.0625f, -10.0f, -9.9375f, -3.0f, -0.25f,
+      0.0f, 0.25f, 3.0f, 9.9375f, 10.0f, 10.0625f, 12.0f, 64.0f};
+  constexpr float values[] = {-2.0f, -0.25f, 0.125f, 2.0f};
+  auto linear = [&](const auto& pattern) {
+    QuantizedLinear linear;
+    std::vector<float> biases(n * (k / 64), 0.0f);
+    for (int row = 0; row < n; ++row) {
+      biases[row * (k / 64)] = pattern[row % std::size(pattern)];
+    }
+    linear.w = zeros({n, k / 8}, uint32, stream);
+    linear.scales = zeros({n, k / 64}, bfloat16, stream);
+    linear.biases = astype(
+        array(biases.data(), {n, k / 64}, float32), bfloat16, stream);
+    eval({linear.w, linear.scales, linear.biases});
+    return linear;
+  };
+  auto gate = linear(gates);
+  auto up = linear(values);
+  std::vector<float> input(k, 0.0f);
+  input[0] = 1.0f;
+  auto x = astype(array(input.data(), {1, 1, k}, float32), bfloat16, stream);
+  eval({x});
+  sync_stream(stream);
+
+  auto build = [&](bool retain_gate, float cubic) {
+    const auto bf = [](float value) { return array(value, bfloat16); };
+    const auto g = project(x, gate, stream);
+    const auto u = project(x, up, stream);
+    const auto t = clip(g, bf(-10.0f), bf(10.0f), stream);
+    const auto factor = add(bf(1.0f), tanh(multiply(
+        bf(std::sqrt(2.0f / 3.14159265358979323846f)),
+        add(t, multiply(bf(cubic), power(t, bf(3.0f), stream), stream), stream),
+        stream), stream), stream);
+    const auto stopped = stop_gradient(factor, stream);
+    const auto activation = add(
+        multiply(multiply(bf(0.5f), g, stream), stopped, stream),
+        multiply(multiply(bf(0.5f), t, stream), subtract(factor, stopped, stream), stream),
+        stream);
+    std::vector<array> result{multiply(activation, u, stream)};
+    if (retain_gate) {
+      result.push_back(g);
+    }
+    return result;
+  };
+  auto run = [&](const char* flag, bool retain = false, float cubic = 0.044715f) {
+    setenv("MLX_OMARCHY_QMM_GEGLU_CLIP", flag, 1);
+    omarchy::env_note_eval();
+    auto result = build(retain, cubic);
+    const auto before = counters().vk_compute_dispatches.load();
+    eval(result);
+    sync_stream(stream);
+    return std::make_pair(
+        result, counters().vk_compute_dispatches.load() - before);
+  };
+  auto exact = [&](const std::vector<array>& ref, const std::vector<array>& got) {
+    REQUIRE_EQ(ref.size(), got.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+      expect_bit_exact(view(ref[i], uint16, stream), view(got[i], uint16, stream), stream);
+    }
+  };
+
+  auto [baseline, baseline_dispatches] = run("0");
+  CHECK_GT(baseline_dispatches, 1u);
+  // A second identical tape exercises fold-plan instantiation, not
+  // just the cold matcher. Both must avoid every intermediate store.
+  for (int i = 0; i < 2; ++i) {
+    auto [candidate, dispatches] = run("1");
+    CHECK_EQ(dispatches, 1u);
+    exact(baseline, candidate);
+  }
+  for (const auto& [retain, cubic] :
+       {std::pair{true, 0.044715f}, std::pair{false, 0.01f}}) {
+    auto [ref, off] = run("0", retain, cubic);
+    auto [got, on] = run("1", retain, cubic);
+    CHECK_GT(on, 1u);
+    CHECK_EQ(on, off);
+    exact(ref, got);
+  }
+}
+
 TEST_CASE("eager q4 decode gemv swiglu epilogue env gate off keeps the chain") {
   if (!compute_available()) {
     return;

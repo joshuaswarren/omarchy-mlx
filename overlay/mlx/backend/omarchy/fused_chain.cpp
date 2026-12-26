@@ -3420,6 +3420,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_MOE_WEIGHTED_SUM"));
   mix_env(omarchy::env_str("MLX_OMARCHY_MOE_ROUTER_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_QMM_GEGLU_FUSION"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_QMM_GEGLU_CLIP"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GEGLU_FUSION"));
   mix_env(omarchy::env_str("MLX_OMARCHY_RMSNORM_UNIT_WEIGHT"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU"));
@@ -9046,8 +9047,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   //   out  = ((0.5 * gate) * (1.0 + tanh(c_sqrt2pi * (gate + c_cubic * gate^3)))) * up
   // Fuses gate_proj + up_proj + all 9 GeGLU ops into ONE paired GEMV dispatch
   // (QmmVecQ4Swiglu / QmmVecQ4Multi with flags bit 25, 0-ULP bit-identical).
-  // Default ON; MLX_OMARCHY_QMM_GEGLU_FUSION=0 disables.
+  // Default ON; MLX_OMARCHY_QMM_GEGLU_FUSION=0 disables. The newer
+  // clipped GELU graph (e.g. Gemma4) is separately opt-in.
   {
+    const bool clipped_enabled = omarchy::env_flag("MLX_OMARCHY_QMM_GEGLU_CLIP");
     const char* qg_env = omarchy::env_str("MLX_OMARCHY_QMM_GEGLU_FUSION");
     const bool qg_enabled =
         (qg_env == nullptr || qg_env[0] == '\0' || std::strcmp(qg_env, "0") != 0);
@@ -9079,11 +9082,25 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         return false;
       };
-      auto is_private_geglu_node = [&](const array* n, const array& anchor) -> bool {
-        return n != nullptr && !claimed.count(n->id()) &&
+      auto is_private_geglu_node = [&](const array* n,
+                                       const array& anchor,
+                                       size_t edges = 1) -> bool {
+        return n != nullptr && n->has_primitive() && !claimed.count(n->id()) &&
             n->dtype() == bfloat16 && n->shape() == anchor.shape() &&
             n->primitive().stream() == anchor.primitive().stream() &&
-            use_count(*n) == 1 && rope_norm_fold_node_private(*n, 1);
+            use_count(*n) == edges && rope_norm_fold_node_private(*n, edges);
+      };
+      auto except_scalar = [&](const array* n, float scalar) -> const array* {
+        if (!n || n->inputs().size() != 2) {
+          return nullptr;
+        }
+        float actual;
+        for (int operand = 0; operand < 2; ++operand) {
+          if (read_bf16_scalar(n->inputs()[operand], actual) && actual == scalar) {
+            return &n->inputs()[1 - operand];
+          }
+        }
+        return nullptr;
       };
       struct GemvGegluPlan {
         std::uintptr_t gate_id;
@@ -9091,7 +9108,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         array out;
         float c_cubic;
         float c_sqrt2pi;
-        std::array<std::uintptr_t, 9> role_ids;
+        size_t gate_edges;
+        size_t role_count;
+        std::array<std::uintptr_t, 16> role_ids;
       };
       std::vector<GemvGegluPlan> geglu_plans;
       bool has_eligible_group = false;
@@ -9118,37 +9137,110 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           for (int side = 0; side < 2; ++side) {
             const array* s_node = lookup(u_node.inputs()[side]);
             const array& up_ref = u_node.inputs()[1 - side];
-            if (!is_op(s_node, typeid(Multiply)) ||
+            const bool clipped = clipped_enabled && u_node.ndim() > 0 &&
+                u_node.size() == static_cast<size_t>(u_node.shape(-1)) &&
+                is_op(s_node, typeid(Add));
+            if ((!clipped && !is_op(s_node, typeid(Multiply))) ||
                 !is_private_geglu_node(s_node, u_node) ||
                 s_node->inputs().size() != 2) {
               continue;
             }
-            const array* s0 = lookup(s_node->inputs()[0]);
-            const array* s1 = lookup(s_node->inputs()[1]);
+
+            // Current nn.gelu_approx:
+            // t = clip(gate, -10, 10), u = 1 + tanh(c * (t + a * t^3)),
+            // v = stop_gradient(u), gelu = (0.5 * gate) * v + (0.5 * t) * (u - v).
+            // The derivative correction matters to autograd, but at eval
+            // u and v carry identical values. Only consume this exact graph.
+            const array* primary = s_node;
+            const array* correction = nullptr;
+            if (clipped) {
+              primary = nullptr;
+              for (int term = 0; term < 2; ++term) {
+                const array* candidate = lookup(s_node->inputs()[term]);
+                if (is_op(candidate, typeid(Multiply)) &&
+                    candidate->inputs().size() == 2 &&
+                    (is_op(lookup(candidate->inputs()[0]), typeid(StopGradient)) ||
+                     is_op(lookup(candidate->inputs()[1]), typeid(StopGradient)))) {
+                  primary = candidate;
+                  correction = lookup(s_node->inputs()[1 - term]);
+                  break;
+                }
+              }
+              if (!is_private_geglu_node(primary, u_node) ||
+                  !is_op(correction, typeid(Multiply)) ||
+                  !is_private_geglu_node(correction, u_node) ||
+                  correction->inputs().size() != 2) {
+                continue;
+              }
+            }
+
             const array* d_node = nullptr;
-            const array* r_node = nullptr;
-            if (is_op(s0, typeid(Multiply)) && is_op(s1, typeid(Add))) {
-              d_node = s0;
-              r_node = s1;
-            } else if (is_op(s1, typeid(Multiply)) && is_op(s0, typeid(Add))) {
-              d_node = s1;
-              r_node = s0;
-            } else {
+            const array* u_or_v = nullptr;
+            for (int term = 0; term < 2; ++term) {
+              const array* mul = lookup(primary->inputs()[term]);
+              const array* rhs = lookup(primary->inputs()[1 - term]);
+              if (is_op(mul, typeid(Multiply)) &&
+                  is_op(rhs, clipped ? typeid(StopGradient) : typeid(Add))) {
+                d_node = mul;
+                u_or_v = rhs;
+                break;
+              }
+            }
+            if (!is_private_geglu_node(d_node, u_node)) {
               continue;
             }
-            if (!is_private_geglu_node(d_node, u_node) ||
-                !is_private_geglu_node(r_node, u_node) ||
-                d_node->inputs().size() != 2 || r_node->inputs().size() != 2) {
+            const array* gate_ref = except_scalar(d_node, 0.5f);
+            if (!gate_ref) {
               continue;
             }
-            float c_half = 0.0f;
-            const array* gate_ref = nullptr;
-            if (read_bf16_scalar(d_node->inputs()[0], c_half) && c_half == 0.5f) {
-              gate_ref = &d_node->inputs()[1];
-            } else if (read_bf16_scalar(d_node->inputs()[1], c_half) &&
-                       c_half == 0.5f) {
-              gate_ref = &d_node->inputs()[0];
-            } else {
+            const array* r_node = u_or_v;
+            const array* center = gate_ref;
+            std::array<const array*, 7> clip_roles{};
+            if (clipped) {
+              if (!is_private_geglu_node(u_or_v, u_node, 2) ||
+                  u_or_v->inputs().size() != 1) {
+                continue;
+              }
+              r_node = lookup(u_or_v->inputs()[0]);
+              const array* delta = nullptr;
+              const array* half_t = nullptr;
+              for (int term = 0; term < 2; ++term) {
+                const array* sub = lookup(correction->inputs()[term]);
+                const array* half = lookup(correction->inputs()[1 - term]);
+                if (is_op(sub, typeid(Subtract)) && is_op(half, typeid(Multiply))) {
+                  delta = sub;
+                  half_t = half;
+                  break;
+                }
+              }
+              if (!is_private_geglu_node(delta, u_node) ||
+                  !is_private_geglu_node(half_t, u_node) ||
+                  delta->inputs().size() != 2 || !r_node ||
+                  delta->inputs()[0].id() != r_node->id() ||
+                  delta->inputs()[1].id() != u_or_v->id()) {
+                continue;
+              }
+              center = except_scalar(half_t, 0.5f);
+              const array* hi = center ? lookup(*center) : nullptr;
+              if (!is_op(hi, typeid(Minimum)) ||
+                  !is_private_geglu_node(hi, u_node, 3)) {
+                continue;
+              }
+              const array* lo_ref = except_scalar(hi, 10.0f);
+              const array* lo = lo_ref ? lookup(*lo_ref) : nullptr;
+              if (!is_op(lo, typeid(Maximum)) ||
+                  !is_private_geglu_node(lo, u_node)) {
+                continue;
+              }
+              const array* unclipped = except_scalar(lo, -10.0f);
+              if (!unclipped || unclipped->id() != gate_ref->id()) {
+                continue;
+              }
+              clip_roles = {primary, correction, delta, half_t, hi, lo, u_or_v};
+            }
+            if (!is_op(r_node, typeid(Add)) ||
+                !is_private_geglu_node(r_node, u_node, clipped ? 2 : 1) ||
+                r_node->inputs().size() != 2) {
               continue;
             }
             float c_one = 0.0f;
@@ -9187,9 +9279,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
               continue;
             }
             const array* j_node = nullptr;
-            if (k_node->inputs()[0].id() == gate_ref->id()) {
+            if (k_node->inputs()[0].id() == center->id()) {
               j_node = lookup(k_node->inputs()[1]);
-            } else if (k_node->inputs()[1].id() == gate_ref->id()) {
+            } else if (k_node->inputs()[1].id() == center->id()) {
               j_node = lookup(k_node->inputs()[0]);
             } else {
               continue;
@@ -9211,7 +9303,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             if (!is_op(g_node, typeid(Power)) ||
                 !is_private_geglu_node(g_node, u_node) ||
                 g_node->inputs().size() != 2 ||
-                g_node->inputs()[0].id() != gate_ref->id()) {
+                g_node->inputs()[0].id() != center->id()) {
               continue;
             }
             float c_exp = 0.0f;
@@ -9223,12 +9315,23 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
                 up_ref.shape() != u_node.shape()) {
               continue;
             }
+            // At +/-10 the canonical tanh rounds to +/-1 in BF16.
+            // Beyond the clamp the same-sign cubic only increases its
+            // magnitude, so the existing unclipped epilogue yields
+            // the same activation for finite BF16 gate values.
+            if (clipped &&
+                ((c_cubic != 0.044677734375f && c_cubic != 0.044715f) ||
+                 (c_sqrt2pi != 0.796875f && c_sqrt2pi != 0.7978845608f))) {
+              continue;
+            }
             geglu_plans.push_back(GemvGegluPlan{
                 gate_ref->id(),
                 up_ref.id(),
                 u_node,
                 c_cubic,
                 c_sqrt2pi,
+                clipped ? 2u : 3u,
+                clipped ? 16u : 9u,
                 {d_node->id(),
                  g_node->id(),
                  j_node->id(),
@@ -9238,6 +9341,12 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
                  r_node->id(),
                  s_node->id(),
                  u_node.id()}});
+            if (clipped) {
+              size_t slot = 9;
+              for (const array* n : clip_roles) {
+                geglu_plans.back().role_ids[slot++] = n->id();
+              }
+            }
             break;
           }
         }
@@ -9262,8 +9371,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
                                              : group.members[0].node;
             const array& up_node = swapped ? group.members[0].node
                                            : group.members[1].node;
-            if (use_count(gate_node) != 3 ||
-                !rope_norm_fold_node_private(gate_node, 4) ||
+            if (use_count(gate_node) != plan.gate_edges ||
+                !rope_norm_fold_node_private(gate_node, plan.gate_edges + 1) ||
                 use_count(up_node) != 1 ||
                 !rope_norm_fold_node_private(up_node, 2)) {
               continue;
@@ -9273,7 +9382,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             }
             group.swiglu_out = plan.out;
             group.geglu = GegluParams{plan.c_cubic, plan.c_sqrt2pi};
-            for (std::uintptr_t id : plan.role_ids) {
+            for (size_t role = 0; role < plan.role_count; ++role) {
+              const auto id = plan.role_ids[role];
               state->gemv_roles.put_if_absent(id, gi);
               claimed.put_if_absent(id, 1);
             }

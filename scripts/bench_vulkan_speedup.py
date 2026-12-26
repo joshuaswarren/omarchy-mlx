@@ -519,12 +519,43 @@ WORKLOADS = (
 )
 
 
+def _make_qgeglu_clip(mx, _dims):
+    """Gemma-style clipped GELU over two affine-Q4 BF16 decode projections."""
+    from mlx.nn import gelu_approx
+
+    k, n = 2560, 10240
+    x = mx.random.normal((1, 1, k)).astype(mx.bfloat16)
+
+    def weight():
+        q, s, b = mx.quantize(mx.random.normal((n, k)) * 0.05, group_size=64, bits=4)
+        return q, s.astype(mx.bfloat16), b.astype(mx.bfloat16)
+
+    gate, up = weight(), weight()
+    realize_inputs(mx, x, *gate, *up)
+
+    def forward():
+        g = mx.quantized_matmul(x, *gate, transpose=True, group_size=64, bits=4)
+        u = mx.quantized_matmul(x, *up, transpose=True, group_size=64, bits=4)
+        return mx.view(gelu_approx(g) * u, mx.uint16)
+
+    return forward
+
+
+GEGLU_WORKLOAD = {
+    "id": "qgeglu-clip", "op": "quantized_matmul+gelu_approx", "make": _make_qgeglu_clip,
+    "dims": (), "fixed": {"k": 2560, "n": 10240, "group": 64, "bits": 4,
+                          "mode": "affine", "dtype": "bfloat16",
+                          "activation": "clipped-tanh-gelu"},
+}
+
+
 def find_workload(workload_id):
-    for workload in WORKLOADS:
+    workloads = (*WORKLOADS, GEGLU_WORKLOAD)
+    for workload in workloads:
         if workload["id"] == workload_id:
             return workload
     raise SystemExit(f"bench_vulkan_speedup: no workload '{workload_id}'; "
-                     f"choose from {[w['id'] for w in WORKLOADS]}")
+                     f"choose from {[w['id'] for w in workloads]}")
 
 
 def workload_spec(workload, dims, seed=SEED):
