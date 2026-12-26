@@ -5378,8 +5378,8 @@ TEST_CASE("fused categorical matches composed sampling bit for bit") {
   // gumbel+argmax branch this op fuses.
   const std::vector<std::pair<int, int>> cases{
       {0, 1}, {0, 7}, {0, 255}, {0, 256}, {0, 4096},
-      {0, 4097}, {0, 8192}, {0, 32000},
-      {4, 32000}, {3, 4097}, {2, 255}, {7, 61}};
+      {0, 4097}, {0, 8192}, {0, 8193}, {0, 32000},
+      {4, 32000}, {3, 8193}, {3, 4097}, {2, 255}, {7, 61}};
   for (auto [rows, n] : cases) {
     const int row_count = rows == 0 ? 1 : rows;
     // Repeating pattern: negatives, exact duplicate values (tie order),
@@ -5389,7 +5389,17 @@ TEST_CASE("fused categorical matches composed sampling bit for bit") {
       lv[index] =
           (static_cast<float>((index * 37) % 97) - 48.0f) * 0.25f;
     }
-    if (n > 5) {
+    if (n == 8193) {
+      // Sparse top-p masks exercise both counters and the odd middle
+      // word without a NaN overriding the random winner.
+      for (int r = 0; r < row_count; ++r) {
+        for (int i = 0; i < n; ++i) {
+          if (i % 17 != 0 && i != n / 2 && i != n - 1) {
+            lv[r * n + i] = -std::numeric_limits<float>::infinity();
+          }
+        }
+      }
+    } else if (n > 5) {
       for (int r = 0; r < row_count; ++r) {
         lv[r * n + 3] = -std::numeric_limits<float>::infinity();
         lv[r * n + 4] = std::numeric_limits<float>::quiet_NaN();

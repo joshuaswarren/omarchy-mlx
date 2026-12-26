@@ -96,10 +96,7 @@ uvec2 threefry2x32(uvec2 key, uvec2 count) {
   return count;
 }
 
-bool challenges(float next, float incumbent) {
-  return isnan(next) ? !isnan(incumbent)
-                     : (!isnan(incumbent) && next > incumbent);
-}
+#define MASKED_LOGIT uintBitsToFloat(0xff800000u)
 
 bool challenges_at(
     float next, float incumbent, uint next_index, uint incumbent_index) {
@@ -108,6 +105,16 @@ bool challenges_at(
       : (!isnan(incumbent) &&
          (next > incumbent ||
           (next == incumbent && next_index < incumbent_index)));
+}
+
+void consider(uint bits, float logit, uint i, inout float best, inout uint index) {
+  float u = min(float(bits) / float(0xFFFFFFFFu),
+                uintBitsToFloat(0x3F7FFFFFu));
+  float v = -log(-log(u)) + logit;
+  if (challenges_at(v, best, i, index)) {
+    best = v;
+    index = i;
+  }
 }
 
 void main() {
@@ -123,52 +130,54 @@ void main() {
   uint row = gl_WorkGroupID.x / chunks;
   uint chunk_length = params.matrix_m;
   uint begin = chunk * chunk_length;
-  uint end = min(begin + chunk_length, row_len);
 
   uvec2 key = uvec2(
       keys_data.values[params.rhs_offset],
       keys_data.values[params.rhs_offset + 1u]);
 
-  // random_bits.comp's counter schedule for one key, width 4: word g of
-  // total is fed by counter pair (g, g + half + (even ? 0 : 1)) for
-  // g < half (.x out), (g - half, g) for even g >= half (.y out),
-  // (half, 0) for the odd middle word (.x out), and (g - half - 1, g)
-  // for the rest (.y out).
   uint half_count = total / 2u;
-  bool even = (total & 1u) == 0u;
-
-  float local_value = uintBitsToFloat(0xff800000u);
+  uint odd = total & 1u;
+  uint second_base = half_count + odd;
+  float local_value = MASKED_LOGIT;
   uint local_index = 0u;
-  for (uint k = 0u; k < 16u; ++k) {
-    uint i = begin + thread + k * 256u;
-    if (i >= end) {
-      continue;
+  if (row_len == total) {
+    // RandomBits' two words for counter (i, j) land at i and j in the
+    // flat logits row. Consume them together, including the odd middle
+    // word whose unused second counter is zero.
+    uint end = min(begin + chunk_length, second_base);
+    for (uint i = begin + thread; i < end; i += 256u) {
+      uint j = i + second_base;
+      float a = LOAD_VALUE(input_data.values[params.lhs_offset + i]);
+      float b = MASKED_LOGIT;
+      if (j < total) {
+        b = LOAD_VALUE(input_data.values[params.lhs_offset + j]);
+      }
+      if (a == MASKED_LOGIT && b == MASKED_LOGIT) {
+        continue;
+      }
+      uvec2 bits = threefry2x32(key, uvec2(i, j < total ? j : 0u));
+      if (a != MASKED_LOGIT) {
+        consider(bits.x, a, i, local_value, local_index);
+      }
+      if (b != MASKED_LOGIT) {
+        consider(bits.y, b, j, local_value, local_index);
+      }
     }
-    uint g = row * row_len + i;
-    uvec2 counter;
-    bool use_first;
-    if (g < half_count) {
-      counter = uvec2(g, g + half_count + (even ? 0u : 1u));
-      use_first = true;
-    } else if (even) {
-      counter = uvec2(g - half_count, g);
-      use_first = false;
-    } else if (g == half_count) {
-      counter = uvec2(half_count, 0u);
-      use_first = true;
-    } else {
-      counter = uvec2(g - half_count - 1u, g);
-      use_first = false;
-    }
-    uvec2 bits = threefry2x32(key, counter);
-    uint bits_out = use_first ? bits.x : bits.y;
-    float u = min(float(bits_out) / float(0xFFFFFFFFu),
-                  uintBitsToFloat(0x3F7FFFFFu));
-    float v = -log(-log(u)) + LOAD_VALUE(input_data.values[
-        params.lhs_offset + g]);
-    if (challenges(v, local_value)) {
-      local_value = v;
-      local_index = i;
+  } else {
+    // For batched draws a counter can span two different rows.
+    uint end = min(begin + chunk_length, row_len);
+    for (uint i = begin + thread; i < end; i += 256u) {
+      uint g = row * row_len + i;
+      float logit = LOAD_VALUE(input_data.values[params.lhs_offset + g]);
+      if (logit == MASKED_LOGIT) {
+        continue;
+      }
+      bool first = g < second_base;
+      uvec2 counter = first
+          ? uvec2(g, g == half_count ? 0u : g + second_base)
+          : uvec2(g - second_base, g);
+      uvec2 bits = threefry2x32(key, counter);
+      consider(first ? bits.x : bits.y, logit, i, local_value, local_index);
     }
   }
   block_values[thread] = local_value;

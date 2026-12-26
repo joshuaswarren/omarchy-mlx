@@ -32622,7 +32622,7 @@ void CategoricalGumbelArgmax::eval_gpu(
       checked_item_offset(key_d, key_d.size(), tag, token);
   params.output_offset =
       checked_item_offset(token, token.size(), tag, token);
-  params.matrix_m = kCategoricalChunk;
+  params.matrix_m = rows == 1 ? kCategoricalChunk / 2 : kCategoricalChunk;
   params.matrix_n = static_cast<uint32_t>(chunks);
   omarchy::ComputeKernel kernel;
   switch (logits_d.dtype()) {
