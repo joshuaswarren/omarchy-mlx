@@ -1,0 +1,53 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -717,5 +717,10 @@
+         while not self._stop:
+             request = None
+-            if not drain_batch:
++            batch_full = (
++                batch_generator is not None
++                and getattr(self.cli_args, "bounded_batching", False)
++                and len(batch_results) >= batch_generator.completion_batch_size
++            )
++            if not drain_batch and not batch_full:
+                 timeout = (
+                     None
+@@ -1741,5 +1746,13 @@
+ ):
+     group = mx.distributed.init()
+-    prompt_cache = LRUPromptCache(model_provider.cli_args.prompt_cache_size)
++    args = model_provider.cli_args
++    if args.prompt_cache_hot_mib is None:
++        prompt_cache = LRUPromptCache(args.prompt_cache_size)
++    else:
++        from omarchy_mlx.prefix_kv import TieredPromptCache
++
++        prompt_cache = TieredPromptCache(
++            args.prompt_cache_size, args.prompt_cache_hot_mib << 20
++        )
+     response_generator = ResponseGenerator(model_provider, prompt_cache)
+     if group.rank() == 0:
+@@ -1876,4 +1889,14 @@
+     )
+     parser.add_argument(
++        "--bounded-batching",
++        action="store_true",
++        help="Leave requests in the ingress queue until a decode slot opens",
++    )
++    parser.add_argument(
++        "--prompt-cache-hot-mib",
++        type=int,
++        help="Hot prompt KV budget in MiB; spill retained checkpoints to RAM",
++    )
++    parser.add_argument(
+         "--prompt-cache-bytes",
+         type=_parse_size,
+@@ -1886,4 +1909,8 @@
+     )
+     args = parser.parse_args()
++    if args.prompt_cache_hot_mib is not None and (
++        args.prompt_cache_hot_mib < 0 or args.prompt_cache_size < 1
++    ):
++        parser.error("--prompt-cache-hot-mib requires a nonnegative value and a positive cache size")
+     if mx.metal.is_available():
+         wired_limit = mx.device_info()["max_recommended_working_set_size"]

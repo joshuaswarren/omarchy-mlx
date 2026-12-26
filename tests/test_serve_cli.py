@@ -391,6 +391,22 @@ class PlanTests(CliTestBase):
             float(cached_line.rsplit(":", 1)[1].strip().split()[0]),
             float(base_line.rsplit(":", 1)[1].strip().split()[0]))
 
+    def test_parallel_decode_and_hot_cache_budget(self):
+        code, out, _ = self.run_cli([
+            "plan", "test-chat-4b", "--decode-concurrency", "2",
+            "--prompt-cache-size", "3", "--prompt-cache-hot-mib", "8",
+        ])
+        self.assertEqual(code, 0)
+        self.assertIn("2 decode slots", out)
+        self.assertIn("3 retained entries", out)
+        argv = serve_cli.server_argv(
+            "mlx-lm", None, Path("model"), "localhost", 8080, 4096,
+            prompt_cache_size=3, decode_concurrency=2, prompt_cache_hot_mib=8,
+        )
+        self.assertIn("--bounded-batching", argv)
+        self.assertEqual(argv[argv.index("--decode-concurrency") + 1], "2")
+        self.assertEqual(argv[argv.index("--prompt-cache-hot-mib") + 1], "8")
+
     def test_prompt_cache_with_unknown_kv_refuses(self):
         FIXTURE["models"].append(fixture_entry(
             id="no-kv-cache", repo="mlx-community/NoKv2", recommended=False,

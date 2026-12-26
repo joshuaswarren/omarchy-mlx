@@ -428,7 +428,8 @@ def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
                weights_override: int | None, home: Path | None,
                prompt_cache_size: int = 0,
                prefill_step_tokens: int | None = None,
-               patterns: list[str] | None = None) -> tuple[list[str], budget.Admission | None, bool]:
+               patterns: list[str] | None = None,
+               decode_concurrency: int = 1) -> tuple[list[str], budget.Admission | None, bool]:
     lines: list[str] = []
     est = None
     admission = None
@@ -467,6 +468,14 @@ def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
             f"cover {context_tokens} tokens; use --context <= "
             f"{budget.DEFAULT_CONTEXT_TOKENS} or a catalog entry with KV facts"
         )
+    if decode_concurrency > 1:
+        if not est.kv_known:
+            raise budget.BudgetError("--decode-concurrency needs a model with known KV per token")
+        # Each live slot must be admitted before the worker can pull its request.
+        extra = (decode_concurrency - 1) * (est.kv + est.workspace)
+        est = budget.Estimate(est.weights, est.kv, est.kv_known,
+                              est.workspace + extra, est.peak_override, est.total + extra)
+        lines.append(f"active batch: +{extra / GiB:.2f} GiB ({decode_concurrency} decode slots)")
     cache_extra = 0
     if backend == "mlx-lm" and prompt_cache_size > 0:
         # Retained prompt-cache entries hold their own KV (each <= the
@@ -744,7 +753,9 @@ def server_argv(backend: str, module: str | None, model_dir: Path, host: str,
                 port: int, context_tokens: int,
                 prompt_cache_size: int = 0,
                 prefill_step_tokens: int | None = None,
-                max_questions: int | None = None) -> list[str]:
+                max_questions: int | None = None,
+                decode_concurrency: int = 1,
+                prompt_cache_hot_mib: int | None = None) -> list[str]:
     if backend == "mlx-lm":
         # Upstream --max-tokens is only a per-request default (client
         # overridable, verified in the 0.31.3 wheel), so the REAL total
@@ -752,11 +763,7 @@ def server_argv(backend: str, module: str | None, model_dir: Path, host: str,
         # enforced at tokenization). The flag remains as the default for
         # clients that omit max_tokens. --trust-remote-code exists on
         # this server; it is never passed.
-        # Aggregate bound: concurrency 1 means exactly one request's
-        # tokens are resident; prompt cache 0 means no retained KV caches
-        # -- so the aggregate equals the admitted context. A larger
-        # --prompt-cache-size re-enables caching at a documented
-        # (cache + 1) x context worst case.
+        # The budget covers every active decode slot and retained checkpoint.
         # The --max-tokens DEFAULT is bounded to min(512, context): a
         # client that omits max_tokens inherits it, and inheriting the
         # full context would make the shim reject every nonempty prompt
@@ -766,7 +773,7 @@ def server_argv(backend: str, module: str | None, model_dir: Path, host: str,
                 "--model", str(model_dir),
                 "--host", host, "--port", str(port),
                 "--max-tokens", str(min(512, context_tokens)),
-                "--decode-concurrency", "1",
+                "--decode-concurrency", str(decode_concurrency),
                 "--prompt-concurrency", "1",
                 "--prompt-cache-size", str(prompt_cache_size),
                 # Pin the chunk size the admission budget sized its
@@ -777,6 +784,10 @@ def server_argv(backend: str, module: str | None, model_dir: Path, host: str,
                 str(budget.effective_prefill_step(
                     prefill_step_tokens or budget.DEFAULT_PREFILL_STEP_TOKENS,
                     context_tokens))]
+        if decode_concurrency > 1:
+            argv.append("--bounded-batching")
+        if prompt_cache_hot_mib is not None:
+            argv.extend(("--prompt-cache-hot-mib", str(prompt_cache_hot_mib)))
         return argv
     if backend == "omlx":
         return [sys.executable, "-m", "omlx.server", "--model-dir", str(model_dir),
@@ -835,8 +846,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                             "(positive, finite; the FULL artifact)")
         p.add_argument("--prompt-cache-size", type=int, default=0,
                        help="mlx-lm prompt cache entries; 0 (default) keeps the "
-                            "aggregate KV bound at the admitted context, N raises "
-                            "the worst case to (N+1) x context and is budgeted")
+                            "aggregate KV bound at the live decode slots; each retained "
+                            "entry reserves another context of KV")
+        p.add_argument("--decode-concurrency", type=int, default=1,
+                       help="mlx-lm live decode slots (default 1)")
+        p.add_argument("--prompt-cache-hot-mib", type=int,
+                       help="mlx-lm hot prefix KV budget; retain other checkpoints in RAM")
         p.add_argument("--prefill-step-size", type=int, default=None, dest="prefill_step_size",
                        help="tokens per mlx-lm prefill chunk; default 512. The admission "
                             "workspace sizes prefill scratch for the step the backend "
@@ -976,6 +991,14 @@ def do_plan(args, cat, home) -> tuple[Resolved, list[str], budget.Admission | No
         raise budget.BudgetError(
             "--prompt-cache-size applies only to the mlx-lm backend"
         )
+    decode_concurrency = getattr(args, "decode_concurrency", 1)
+    hot_mib = getattr(args, "prompt_cache_hot_mib", None)
+    if decode_concurrency < 1 or (decode_concurrency != 1 and backend != "mlx-lm"):
+        raise budget.BudgetError("--decode-concurrency requires mlx-lm and a positive slot count")
+    if hot_mib is not None and (backend != "mlx-lm" or hot_mib < 0 or cache_size == 0):
+        raise budget.BudgetError(
+            "--prompt-cache-hot-mib requires mlx-lm, a nonnegative budget and --prompt-cache-size > 0"
+        )
     patterns = download_patterns_for(resolved.entry)
     lines, admission, disk_ok = plan_lines(
         resolved, context, backend, module, args.host, args.port,
@@ -983,6 +1006,7 @@ def do_plan(args, cat, home) -> tuple[Resolved, list[str], budget.Admission | No
         prompt_cache_size=cache_size,
         prefill_step_tokens=getattr(args, "prefill_step_size", None),
         patterns=patterns,
+        decode_concurrency=decode_concurrency,
     )
     return resolved, lines, admission, disk_ok, backend, module, context, patterns
 
@@ -1427,7 +1451,9 @@ def cmd_serve(args, cat, home) -> int:
     # admission cannot double-count the child's RAM.
     argv = server_argv(backend, module, model_dir, args.host, args.port, context,
                        prompt_cache_size=max(int(getattr(args, "prompt_cache_size", 0) or 0), 0),
-                       prefill_step_tokens=getattr(args, "prefill_step_size", None))
+                       prefill_step_tokens=getattr(args, "prefill_step_size", None),
+                       decode_concurrency=getattr(args, "decode_concurrency", 1),
+                       prompt_cache_hot_mib=getattr(args, "prompt_cache_hot_mib", None))
     child_env = dict(os.environ)
     if backend == "mlx-lm":
         child_env[cap_shim.LIMIT_ENV] = str(context)

@@ -705,6 +705,8 @@ install_system() {
     mkdir -p "$site_dir/$pkg"
     cp -a "$serve_src/$pkg/." "$site_dir/$pkg/"
   done
+  mkdir -p "$site_dir/omarchy_mlx"
+  cp "$ROOT/omarchy_mlx/"{kv_hot_cold,prefix_kv}.py "$site_dir/omarchy_mlx/"
   cp "$ROOT/serve/mlx_omarchy_paths.py" "$site_dir/mlx_omarchy_paths.py"
   # Stamp the serve copies so _mlxlm_server can refuse a mismatched wheel both
   # at staging time and after a later wheel-only upgrade:
@@ -1172,6 +1174,15 @@ for serve_file in __init__.py catalog.py budget.py warm_cache.py perf_placement.
   else
     rm -f "$SERVE_PKG/$serve_file"
     note_tag_skip "serve/mlx_omarchy_serve/$serve_file"
+  fi
+done
+for kv_file in kv_hot_cold.py prefix_kv.py; do
+  if in_tag_tree "omarchy_mlx/$kv_file"; then
+    mkdir -p "$PREFIX/omarchy_mlx"
+    curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/omarchy_mlx/$kv_file" \
+      -o "$PREFIX/omarchy_mlx/$kv_file"
+  else
+    rm -f "$PREFIX/omarchy_mlx/$kv_file"
   fi
 done
 # Laya typed-decisions server (serve/mlx_omarchy_laya/), same release tag;
