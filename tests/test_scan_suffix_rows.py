@@ -56,7 +56,13 @@ def _sim_rows_scan(
 def test_shader_contract() -> None:
     src = SHADER.read_text()
     assert "layout(local_size_x = 256) in;" in src
-    assert "shared float tile_sums[256];" in src
+    # Tiled shared layout: the streamed tile buffer, the per-lane sums, the
+    # 16-lane scan groups, and the tile total (test_scan_rows_spirv.py
+    # additionally compiles all 9 variants and pins the shared budget).
+    assert "shared float s_tile[1024];" in src
+    assert "shared float s_sum[256];" in src
+    assert "shared float s_grp[16];" in src
+    assert "shared float s_tile_total;" in src
     # Prefix-compatible push-constant layout with scan_suffix.comp: the
     # rows variant appends fields through `flags` for its reverse arm.
     suffix = (OMARCHY / "shaders" / "scan_suffix.comp").read_text()
@@ -69,12 +75,11 @@ def test_shader_contract() -> None:
         suffix, re.S)
     assert params_old and params.group(1).startswith(params_old.group(1))
     assert "binding = 0" in src and "binding = 2" in src
-    # Barriers only inside the cross-tile pass; the early row return is
-    # before any barrier and uniform across the workgroup. One barrier
-    # after the tile-sum store plus two inside each direction's pass.
+    # The early row return is before any barrier and uniform across the
+    # workgroup; every barrier sits inside a tile pass on the same path.
     first_barrier = src.index("barrier();")
     assert src.index("if (row >= params.output_size)") < first_barrier
-    assert src.count("barrier();") == 5
+    assert src.count("barrier();") == 9
 
 
 def test_host_gate_and_wiring() -> None:
