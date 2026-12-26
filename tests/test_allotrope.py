@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import unittest
+from unittest.mock import patch
 
 try:
     import mlx.core as mx
@@ -145,6 +146,27 @@ class TestCache(unittest.TestCase):
             mx.eval(ak, av, rk, rv)
             self.assertTrue(bool(mx.all(ak == rk).item()))
             self.assertTrue(bool(mx.all(av == rv).item()))
+
+    def test_coalesced_q4_q8_readout_matches_bits_across_sinks_chunks_and_tails(self):
+        # Two batches and three heads force [page,B,H,T,D] -> [B,H,page*T,D]
+        # reordering. With 8-token pages this small slab chunk fits only a
+        # few pages and crosses physical chunks partway through the trace.
+        with patch.object(Slab, "CHUNK", 1 << 16):
+            for bits in (Precision.Q4, Precision.Q8):
+                with self.subTest(bits=bits):
+                    policy = Policy(anchor_layers=0, mid_bits=bits, sink_blocks=1)
+                    cache = AllotropeCache(1, 1 << 20, policy, tokens_per_block=8)
+                    for seed, tokens in ((0, 8 * 13), (20, 8 * 4 + 3)):
+                        x = mx.random.normal((2, 3, tokens, D), dtype=mx.bfloat16, key=mx.random.key(seed))
+                        y = mx.random.normal(x.shape, dtype=mx.bfloat16, key=mx.random.key(seed + 1))
+                        cache.update(0, x, y)
+                    with patch.object(cache, "_read_run", wraps=cache._read_run) as read_run:
+                        candidate = cache.dense_view(0, coalesce=True)
+                    self.assertGreater(read_run.call_count, 0)
+                    expected = cache.dense_view(0)
+                    for got, want in zip(candidate, expected):
+                        self.assertEqual(got.shape, (2, 3, 139, D))
+                        self.assertEqual(_sha(got), _sha(want))
 
     def test_decode_steps_mint_no_pages(self):
         """One-token updates (the decode contract): a sub-block tail buffers

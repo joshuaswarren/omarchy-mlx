@@ -447,7 +447,11 @@ def run(table, kernels, build, budget, runner=LAVAPIPE_RUNNER):
 def table_breaks(table, kernels):
     """Deliberately broken copies of `table`: (what broke, the error the gate must raise, the broken table,
     the ComputeKernel names to check it against)."""
-    gated = next(k for g in table["gates"].values() for k in g.get("kernels", []))
+    # Explicit gates can cover kernels outside the name-based fused census.
+    gated = next(
+        k for g in table["gates"].values() for k in g.get("kernels", [])
+        if re.search(table["fused_kernel_pattern"], k)
+    )
     first = next(iter(table["gates"]))
     ungated = gated + "ControlBreak"  # still matches fused_kernel_pattern, and no gate names it
     renamed = copy.deepcopy(table)

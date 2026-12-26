@@ -981,6 +981,7 @@
 #include "quantize_f32.h"
 #include "quantize_f16.h"
 #include "dequant_bf16.h"
+#include "dequant_kv_pages_bf16.h"
 #include "dequant_q4_bf16_v.h"
 #include "dequant_q4_bf16_t.h"
 #include "quantize_bf16.h"
@@ -3357,6 +3358,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {quantize_bf16, quantize_bf16_size};
     case ComputeKernel::DequantBF16:
       return {dequant_bf16, dequant_bf16_size};
+    case ComputeKernel::DequantKvPagesBF16:
+      return {dequant_kv_pages_bf16, dequant_kv_pages_bf16_size};
     case ComputeKernel::DequantQ4BF16V:
       return {dequant_q4_bf16_v, dequant_q4_bf16_v_size};
     case ComputeKernel::DequantQ4BF16T:

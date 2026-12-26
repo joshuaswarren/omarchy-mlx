@@ -642,6 +642,18 @@ doctest_discover_tests(omarchy_quant_dispatch_parity_tests)
 add_test(NAME omarchy_quant_dispatch_parity_tests
          COMMAND omarchy_quant_dispatch_parity_tests)
 
+# Fused-parity coverage, separate from the Metal/Vulkan dispatch matrix.
+add_executable(omarchy_kv_page_dequant_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_kv_page_dequant.cpp)
+target_link_libraries(omarchy_kv_page_dequant_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_kv_page_dequant_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_kv_page_dequant_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+doctest_discover_tests(omarchy_kv_page_dequant_tests)
+add_test(NAME omarchy_kv_page_dequant_tests
+         COMMAND omarchy_kv_page_dequant_tests)
+
 add_executable(omarchy_distributed_tests
                ${CMAKE_CURRENT_SOURCE_DIR}/test_distributed_ops.cpp
                ${CMAKE_CURRENT_SOURCE_DIR}/distributed/test_ring_socket_contract.cpp)

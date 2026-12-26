@@ -5260,15 +5260,32 @@ void dispatch_affine_dequantize(
     int group_size,
     const Stream& s) {
   auto& encoder = omarchy::get_command_encoder(s);
+  // Logical [B,H,page,T,columns] with the physical rows of each page
+  // contiguous in [B,H,T,columns] order. Recognize the view geometry so
+  // the native shader can read the slab without three dense input copies.
+  const auto page_view = [](const array& a) {
+    if (a.ndim() != 5 || a.shape(2) <= 1 || a.shape(3) <= 0 ||
+        a.shape(4) <= 0) {
+      return false;
+    }
+    const auto& st = a.strides();
+    const int64_t head = static_cast<int64_t>(a.shape(3)) * a.shape(4);
+    const int64_t batch = head * a.shape(1);
+    return st[4] == 1 && st[3] == a.shape(4) && st[1] == head &&
+        st[0] == batch && st[2] >= batch * a.shape(0);
+  };
+  const bool paged = (bits == 4 || bits == 8) && group_size == 64 &&
+      out.dtype() == bfloat16 && omarchy::env_flag("MLX_OMARCHY_KV_PAGE_DEQUANT") &&
+      page_view(in_w) && page_view(in_scales) && page_view(in_biases);
   std::optional<array> w_temp;
   std::optional<array> scales_temp;
   std::optional<array> biases_temp;
-  const array& w =
-      ensure_dense(in_w, in_w.flags().row_contiguous, w_temp, encoder, s);
+  const array& w = ensure_dense(
+      in_w, paged || in_w.flags().row_contiguous, w_temp, encoder, s);
   const array& scales = ensure_dense(
-      in_scales, in_scales.flags().row_contiguous, scales_temp, encoder, s);
+      in_scales, paged || in_scales.flags().row_contiguous, scales_temp, encoder, s);
   const array& biases = ensure_dense(
-      in_biases, in_biases.flags().row_contiguous, biases_temp, encoder, s);
+      in_biases, paged || in_biases.flags().row_contiguous, biases_temp, encoder, s);
   out.set_data(allocate_omarchy(out.nbytes()));
   if (out.size() == 0 || w.size() == 0) {
     return;
@@ -5291,16 +5308,16 @@ void dispatch_affine_dequantize(
   params.rhs_size = checked_u32(scales.size(), tag, out);
   params.reduce_size = static_cast<uint32_t>(group_size);
   params.output_size = checked_u32(out.size(), tag, out);
-  params.lhs_offset = checked_item_offset(w, w.size(), tag, out);
+  params.lhs_offset = checked_item_offset(w, paged ? w.data_size() : w.size(), tag, out);
   if (byte_bits &&
       !omarchy::compute_index_span_fits(
           static_cast<uint64_t>(params.lhs_offset) * 4u,
           static_cast<uint64_t>(w.size()) * 4u)) {
     omarchy::unsupported(tag + " index span", out);
   }
-  params.rhs_offset = checked_item_offset(scales, scales.size(), tag, out);
+  params.rhs_offset = checked_item_offset(scales, paged ? scales.data_size() : scales.size(), tag, out);
   params.aux_size = checked_u32(biases.size(), tag, out);
-  params.aux_offset = checked_item_offset(biases, biases.size(), tag, out);
+  params.aux_offset = checked_item_offset(biases, paged ? biases.data_size() : biases.size(), tag, out);
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
   params.matrix_n =
       checked_u32(static_cast<uint64_t>(words_per_row) * 4u / bytes_per_pack,
@@ -5309,6 +5326,17 @@ void dispatch_affine_dequantize(
   params.matrix_k = checked_u32(groups_per_row, tag, out);
   std::array<omarchy::ComputeBinding, 4> bindings{
       binding(w), binding(scales), binding(biases), binding(out)};
+  if (paged) {
+    params.shape[0] = checked_u32(w.shape(3), tag, out);
+    params.shape[1] = checked_u32(w.shape(2), tag, out);
+    params.in_strides[0] = checked_u32(w.strides()[2], tag, out);
+    params.in_strides[1] = checked_u32(scales.strides()[2], tag, out);
+    params.in_strides[2] = checked_u32(biases.strides()[2], tag, out);
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::DequantKvPagesBF16,
+        bindings, params, omarchy::compute_dispatch_group_count(params.count));
+    return;
+  }
   // Vectorized 4-bit/group-64 bf16 twin (MLX_OMARCHY_DEQUANT_VEC, read
   // live; unset or any value but 0 selects it): one uvec4 of codes in,
   // four uvec4 of bf16 out, bit-identical to the scalar kernel. Needs
