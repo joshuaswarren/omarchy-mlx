@@ -18,17 +18,36 @@ permissions:
 
 jobs:
   tests:
+    name: tests (mlx-lm ${{ matrix.mlx-lm }}${{ matrix.patched && ', patched' || '' }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mlx-lm: '0.32.0'
+          - mlx-lm: '0.31.3'
+          # What install.sh sets up. Its verify passes feed gated-delta layers one row at a time.
+          - mlx-lm: '0.31.3'
+            patched: true
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      VENV: ${{ github.workspace }}/../venv
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m pip install 'mlx[cpu]==0.32.4' 'mlx-lm==0.32.0'
+      - run: |
+          python -m venv "$VENV"
+          "$VENV/bin/pip" install 'mlx[cpu]==0.32.4' 'mlx-lm==${{ matrix.mlx-lm }}'
+      - if: matrix.patched
+        run: |
+          bash scripts/apply-mlx-lm-patches.sh "$VENV"
+          "$VENV/bin/python" -c 'import importlib; importlib.import_module("mlx_lm.generate")._omarchy_verify_pass'
       # The tests skip themselves without mlx-lm, so a broken install must fail here.
-      - run: python -c 'import mlx_lm.models.bailing_hybrid, mlx_lm.models.kimi_linear, mlx_lm.models.qwen3_5'
-      - run: python -m unittest -v tests/test_hybrid_dspark.py
+      - run: >-
+          "$VENV/bin/python" -c 'import mlx_lm.models.bailing_moe_linear, mlx_lm.models.kimi_linear, mlx_lm.models.qwen3_5'
+      - run: '"$VENV/bin/python" -m unittest -v tests/test_hybrid_dspark.py'
 
   # Acceptance and parity do not depend on the GPU, so a CPU runner measures them on a real hybrid
   # model with a public DeepSpec drafter. Its speed says nothing about Apple Silicon.

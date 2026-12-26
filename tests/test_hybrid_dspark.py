@@ -5,6 +5,7 @@
 The models are tiny and random. Scripted drafters propose the target's own continuation up to a
 chosen point, so every kind of round (all accepted, some, none) runs on each hybrid family."""
 
+import importlib.util
 import itertools
 import json
 import tempfile
@@ -15,7 +16,7 @@ from unittest import mock
 try:
     import mlx.core as mx
     from mlx.utils import tree_flatten
-    from mlx_lm.models import bailing_hybrid, kimi_linear, qwen3, qwen3_5
+    from mlx_lm.models import bailing_moe_linear, kimi_linear, qwen3, qwen3_5
     from mlx_lm.models.cache import make_prompt_cache
 
     from omarchy_mlx import hybrid_dspark
@@ -65,6 +66,18 @@ def _kimi(layers=8):
 
 
 def _ling(layers=8):
+    return bailing_moe_linear.Model(bailing_moe_linear.ModelArgs(
+        model_type="bailing_moe_linear", hidden_size=HIDDEN, intermediate_size=128, moe_intermediate_size=32,
+        num_hidden_layers=layers, num_attention_heads=2, num_key_value_heads=2, num_experts=4,
+        num_experts_per_tok=2, num_shared_experts=1, norm_topk_prob=True, topk_group=1,
+        first_k_dense_replace=1, layer_group_size=4, group_norm_size=1, vocab_size=VOCAB,
+        rms_norm_eps=1e-6, rope_theta=10000.0, max_position_embeddings=512, head_dim=32,
+    ))
+
+
+def _ling_mla(layers=8):
+    from mlx_lm.models import bailing_hybrid
+
     return bailing_hybrid.Model(bailing_hybrid.ModelArgs(
         model_type="bailing_hybrid", hidden_size=HIDDEN, intermediate_size=128, moe_intermediate_size=32,
         num_hidden_layers=layers, num_attention_heads=2, num_key_value_heads=2, num_experts=4,
@@ -84,6 +97,8 @@ def _dense(layers=4):
 
 
 FAMILIES = {"qwen3.5": _qwen35, "kimi": _kimi, "ling": _ling, "dense": _dense}
+if importlib.util.find_spec("mlx_lm") and importlib.util.find_spec("mlx_lm.models.bailing_hybrid"):
+    FAMILIES["ling-mla"] = _ling_mla  # mlx-lm 0.32
 
 
 def _config(**extra):
@@ -304,7 +319,8 @@ class DecodeTest(unittest.TestCase):
                         pairs = zip(a.cache, b.cache)
                     else:
                         self.assertEqual(a.offset, b.offset)
-                        pairs = zip(a.keys_and_values(), b.keys_and_values())
+                        n = b.offset
+                        pairs = [(a.keys[..., :n, :], b.keys[..., :n, :]), (a.values[..., :n, :], b.values[..., :n, :])]
                     for x, y in pairs:
                         self.assertTrue(mx.allclose(x, y, rtol=1e-3, atol=1e-4).item(), f"layer {i}")
 
@@ -321,6 +337,13 @@ class DecodeTest(unittest.TestCase):
                 drafter = _scripted(model, PROMPT, answer, right)
                 got = decode(model, PROMPT, drafter, limit)
                 self.assertEqual((got.tokens, got.terminal), (answer[:limit], None))
+
+    def test_looped_models_are_refused(self):
+        model = _qwen35()
+        drafter = _drafter(model)
+        _split(model)[1].loopres = object()
+        with self.assertRaisesRegex(ValueError, "LoopRes"):
+            decode(model, PROMPT, drafter, 4)
 
     def test_confidence_zero_cut_falls_back_to_one_token_rounds(self):
         model = _qwen35()

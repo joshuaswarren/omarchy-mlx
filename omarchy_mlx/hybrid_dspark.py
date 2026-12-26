@@ -46,7 +46,7 @@ def recurrent_mixers(trunk):
     """{layer index: its recurrent mixer} for the trunk's recurrent layers.
 
     Covers the mlx-lm hybrids: Qwen3-Next and Qwen3.5 (`linear_attn`), Kimi Linear (`self_attn`),
-    and Ling's bailing_hybrid (`attention`, on layers that are not `is_global`)."""
+    and Ling (`attention`, on layers that are not `is_global`)."""
     mixers = {}
     for i, layer in enumerate(trunk.layers):
         if getattr(layer, "is_linear", not getattr(layer, "is_global", True)):
@@ -330,6 +330,8 @@ def decode(
     from mlx_lm.models.cache import make_prompt_cache
 
     caller, trunk = _split(model)
+    if getattr(trunk, "loopres", None) is not None:
+        raise ValueError("a LoopRes model keeps second-pass caches that a rejected draft cannot leave")
     cache = make_prompt_cache(model)
     mixers = recurrent_mixers(trunk)
     recurrent = [cache[i] for i in mixers]
