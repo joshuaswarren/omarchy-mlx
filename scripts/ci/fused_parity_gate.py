@@ -447,8 +447,16 @@ def run(table, kernels, build, budget, runner=LAVAPIPE_RUNNER):
 def table_breaks(table, kernels):
     """Deliberately broken copies of `table`: (what broke, the error the gate must raise, the broken table,
     the ComputeKernel names to check it against)."""
-    gated = next(k for g in table["gates"].values() for k in g.get("kernels", []))
-    first = next(iter(table["gates"]))
+    fused_pattern = re.compile(table["fused_kernel_pattern"])
+    # Explicit gates can also cover kernels outside the automatic fused
+    # inventory (e.g. DeltaProduct). The planted ungated kernel must be
+    # in that inventory, regardless of manifest order.
+    first, gated = next(
+        (gate_id, k)
+        for gate_id, gate in table["gates"].items()
+        for k in gate_kernels(gate)
+        if fused_pattern.search(k)
+    )
     ungated = gated + "ControlBreak"  # still matches fused_kernel_pattern, and no gate names it
     renamed = copy.deepcopy(table)
     renamed["gates"][first]["kernels"] = [gated + "Renamed"]
