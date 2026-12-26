@@ -1,0 +1,209 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -35,6 +35,7 @@
+ from .generate import (
+     DEFAULT_QUANTIZED_KV_START,
+     BatchGenerator,
++    _omarchy_prefill_headroom_bytes,
+     TextStateMachine,
+     make_stop_sequences,
+     make_text_state_machine,
+@@ -1110,6 +1111,75 @@
+     )
+
+
++class _Qwen4BatchBudget:
++    # 32K/2 is the last known-good stock cell. Keep long requests in at
++    # most two slots, separate from short requests (batch KV is padded to
++    # a common length). Two long rows can still batch their decode.
++    _long_context = 16384
++    _workspace = 1 << 30
++
++    def __init__(self, text, headroom):
++        layers = text.layer_types.count("full_attention")
++        # BF16 keys + values. QSA's indexer also stores raw keys and block
++        # summaries in its own full-length cache, even when attention is sparse.
++        self.kv_bytes = 4 * layers * (
++            text.num_key_value_heads * text.head_dim
++            + text.indexer_kv_heads * text.indexer_head_dim
++        )
++        self.score_bytes = 8 * text.num_attention_heads  # two FP32 score planes
++        self.headroom = headroom
++        self.long_slots = 2
++        self.long_query_rows = 512
++
++    @classmethod
++    def for_model(cls, model):
++        if getattr(model, "model_type", None) not in ("qwen4_exp", "qwen4_moe"):
++            return None
++        headroom = _omarchy_prefill_headroom_bytes()
++        if headroom is not None:
++            return cls(model.args.text, headroom)
++        return None
++
++    def plan(self, active, context, requested_step):
++        longest = max(context, *active) if active else context
++        long = longest >= self._long_context
++        if not long and self.long_slots == 2:
++            return requested_step, None
++
++        rows = len(active) + 1
++        # Cache growth and batch extend can overlap the old and new buffers.
++        # BatchKVCache grows in 256-token blocks. Budget that padding too.
++        padded_tokens = (longest + 255) // 256 * 256
++        kv_peak = 3 * rows * padded_tokens * self.kv_bytes
++        free = self.headroom - kv_peak - self._workspace
++        bytes_per_query = rows * padded_tokens * self.score_bytes
++        if active and (
++            rows > self.long_slots
++            or min(active + [context]) < self._long_context <= longest
++            or free < bytes_per_query * 64
++        ):
++            return None
++
++        # Prefill policy bounds the dense fallback, not just resident KV.
++        # Keep one slot runnable even when the estimate says there is no room.
++        rows_per_step = min(self.long_query_rows // rows, free // bytes_per_query)
++        step = min(requested_step, max(64, rows_per_step // 64 * 64))
++        idle_bytes = max(0, free - bytes_per_query * step)
++        return step, idle_bytes
++
++    def backoff(self, error):
++        message = str(error)
++        if isinstance(error, MemoryError) or any(
++            code in message for code in (
++                "VK_ERROR_OUT_OF_DEVICE_MEMORY", "VK_ERROR_OUT_OF_HOST_MEMORY", "std::bad_alloc"
++            )
++        ):
++            self.long_slots = 1
++            self.long_query_rows = max(64, self.long_query_rows // 2)
++            return True
++        return False
++
++
+ class ResponseGenerator:
+     def __init__(self, model_provider: ModelProvider, prompt_cache: LRUPromptCache):
+         self.model_provider = model_provider
+@@ -1361,7 +1431,17 @@
+         batch_results = {}
+
+         unprocessed_requests = []
++        prepared_prompt = None
++        budget_deferred = False
++        batch_budget_key = None
++        batch_budget = None
++        idle_cache_bytes = None
+
++        def backoff(error):
++            if batch_budget is not None and batch_budget.backoff(error):
++                self.prompt_cache.trim_to(n_bytes=0)
++                logging.warning("Vulkan allocation pressure: limiting Qwen4 batch to one slot")
++
+         def get_next_request(timeout=None):
+             if unprocessed_requests:
+                 return unprocessed_requests.pop()
+@@ -1374,13 +1454,14 @@
+
+         while not self._stop:
+             request = None
+-            if not drain_batch:
++            if not drain_batch and not (budget_deferred and batch_results):
+                 timeout = (
+                     None
+                     if (batch_generator is not None and len(batch_results) > 0)
+                     else 0.1
+                 )
+                 request = get_next_request(timeout=timeout)
++                budget_deferred = False
+
+             # We got a request
+             if request is not None:
+@@ -1395,13 +1476,30 @@
+                     )
+                     and self._is_batchable(args)
+                 ):
+-                    try:
+-                        prompt, segments, segment_types, initial_state = self._tokenize(
+-                            current_tokenizer, request, args
++                    if prepared_prompt is None:
++                        try:
++                            prepared_prompt = self._tokenize(current_tokenizer, request, args)
++                        except Exception as e:
++                            rqueue.put(e)
++                            continue
++                    prompt, segments, segment_types, initial_state = prepared_prompt
++                    context = len(prompt) + args.max_tokens
++                    if batch_budget is not None:
++                        plan = batch_budget.plan(
++                            [r["context_tokens"] for r in batch_results.values()],
++                            context,
++                            self.cli_args.prefill_step_size,
+                         )
+-                    except Exception as e:
+-                        rqueue.put(e)
+-                        continue
++                        if plan is None:
++                            # Defer before fetching/copying KV or publishing a
++                            # stream context; run the resident wave first.
++                            unprocessed_requests.append((rqueue, request, args))
++                            budget_deferred = True
++                            continue
++                        batch_generator.prefill_step_size, idle_cache_bytes = plan
++                        if idle_cache_bytes is not None:
++                            self.prompt_cache.trim_to(n_bytes=idle_cache_bytes)
++                    prepared_prompt = None
+
+                     stop_sequences, text_sm = self._make_state_machine(
+                         self.model_provider.model_key,
+@@ -1448,6 +1546,7 @@
+                         "rqueue": rqueue,
+                         "detokenizer": current_tokenizer.detokenizer,
+                         "segment_types": segment_types[::-1],
++                        "context_tokens": context,
+                         "top_logprobs": args.top_logprobs,
+                         # mlx-omarchy: computed once per request so the decode
+                         # loop needs no new lookups per token.
+@@ -1485,6 +1584,10 @@
+                     current_model = args.model
+                     current_tokenizer = tokenizer
+                     current_model_key = self.model_provider.model_key
++                    if not self._is_distributed and current_model_key != batch_budget_key:
++                        batch_budget = _Qwen4BatchBudget.for_model(model)
++                        batch_budget_key = current_model_key
++                    idle_cache_bytes = None
+                     batch_results = {}
+                     batch_generator = BatchGenerator(
+                         model,
+@@ -1520,6 +1623,7 @@
+                     try:
+                         prompt_responses, gen_responses = batch_generator.next()
+                     except Exception as error:
++                        backoff(error)
+                         self._fail_batch(
+                             batch_generator, batch_results, type(error).__name__
+                         )
+@@ -1551,6 +1655,7 @@
+                     try:
+                         caches = batch_generator.extract_cache(eos_ids)
+                     except Exception as error:
++                        backoff(error)
+                         self._fail_batch(
+                             batch_generator, batch_results, type(error).__name__
+                         )
+@@ -1628,6 +1733,8 @@
+                     # keep it reachable through the next `batch_generator.next()` and
+                     # until a later request rebinds them.
+                     prompt_responses = gen_responses = r = result = None
++                    if idle_cache_bytes is not None:
++                        self.prompt_cache.trim_to(n_bytes=idle_cache_bytes)
+
+                 if batch_generator is None:
+                     mx.clear_cache()
+@@ -1637,6 +1744,7 @@
+                     try:
+                         batch_generator.remove(uids_to_remove)
+                     except Exception as error:
++                        backoff(error)
+                         self._fail_batch(
+                             batch_generator, batch_results, type(error).__name__
+                         )
