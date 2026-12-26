@@ -1,0 +1,384 @@
+{
+  "benchmark": "ergo-dspark-proposal-drain",
+  "scope": "already-drafted proposal ID handoff with real MLX array evaluation",
+  "device": "cpu",
+  "arch": "x86_64",
+  "python": "3.11.2",
+  "baseline_commit": "8d8ab4fda3242c01c44b0575a25f1edc4d91a884",
+  "candidate_commit": "59660fa80ac989b6f02c4b5180c363cef53f762a",
+  "baseline_source_sha256": "64d609106035345566a9232c4751a9ed54217ac8e23e264202b9186da9aadc38",
+  "candidate_source_sha256": "b045daa03c1f4802db3583f057cb13fea5332831a3255340627b8139641edea3",
+  "runtime": {
+    "dist": "mlx",
+    "dist_version": "0.32.4",
+    "mx_version": "0.32.4",
+    "version_match": true,
+    "files": [
+      {
+        "path": "core.cpython-311-x86_64-linux-gnu.so",
+        "sha256": "1e99e5ce3969f6d40906a3a87cb0b4b4303faf3deaa83b6d0fb7252791e54628",
+        "record_sha256": [
+          "1e99e5ce3969f6d40906a3a87cb0b4b4303faf3deaa83b6d0fb7252791e54628"
+        ],
+        "match": true
+      },
+      {
+        "path": "libmlx.so",
+        "sha256": "20f8ff465a7bbc991e90d87776bc18ee3e0ee772c70e9a320c4f8f31cc614ab7",
+        "record_sha256": [
+          "20f8ff465a7bbc991e90d87776bc18ee3e0ee772c70e9a320c4f8f31cc614ab7"
+        ],
+        "match": true
+      }
+    ],
+    "verified": "match",
+    "mismatch": null,
+    "note": null,
+    "packages": {
+      "mlx": {
+        "version": "0.32.4",
+        "installer": "uv",
+        "record_available": true
+      },
+      "mlx-cpu": {
+        "version": "0.32.4",
+        "installer": "uv",
+        "record_available": true
+      }
+    }
+  },
+  "cycles_per_case": 7,
+  "handoffs_per_leg": 128,
+  "cases": [
+    {
+      "proposals_per_handoff": 1,
+      "baseline_median_us": 84.70416015625,
+      "host_drain_median_us": 75.71055859375,
+      "paired_median_speedup": 1.1480943783552298,
+      "proposal_and_queue_parity": true,
+      "abba": [
+        {
+          "baseline_us": [
+            79.5045078125,
+            100.63184375
+          ],
+          "host_drain_us": [
+            86.2783671875,
+            84.296734375
+          ]
+        },
+        {
+          "baseline_us": [
+            100.540203125,
+            98.7119296875
+          ],
+          "host_drain_us": [
+            72.2223046875,
+            69.83271875
+          ]
+        },
+        {
+          "baseline_us": [
+            92.253546875,
+            77.4382734375
+          ],
+          "host_drain_us": [
+            70.7291171875,
+            77.07390625
+          ]
+        },
+        {
+          "baseline_us": [
+            83.30034375,
+            76.7718046875
+          ],
+          "host_drain_us": [
+            83.3888515625,
+            77.9156171875
+          ]
+        },
+        {
+          "baseline_us": [
+            75.4665,
+            141.93228125
+          ],
+          "host_drain_us": [
+            73.2839375,
+            82.1917578125
+          ]
+        },
+        {
+          "baseline_us": [
+            58.7438203125,
+            83.3255
+          ],
+          "host_drain_us": [
+            48.11640625,
+            72.2563671875
+          ]
+        },
+        {
+          "baseline_us": [
+            90.7009765625,
+            86.0828203125
+          ],
+          "host_drain_us": [
+            74.3472109375,
+            85.38775
+          ]
+        }
+      ]
+    },
+    {
+      "proposals_per_handoff": 4,
+      "baseline_median_us": 318.59667578125,
+      "host_drain_median_us": 86.8828125,
+      "paired_median_speedup": 3.487447631786854,
+      "proposal_and_queue_parity": true,
+      "abba": [
+        {
+          "baseline_us": [
+            331.460359375,
+            342.7463671875
+          ],
+          "host_drain_us": [
+            95.7460234375,
+            97.5778046875
+          ]
+        },
+        {
+          "baseline_us": [
+            283.6831640625,
+            299.5033515625
+          ],
+          "host_drain_us": [
+            76.6902421875,
+            76.61421875
+          ]
+        },
+        {
+          "baseline_us": [
+            313.4685546875,
+            323.724796875
+          ],
+          "host_drain_us": [
+            95.3707109375,
+            100.711140625
+          ]
+        },
+        {
+          "baseline_us": [
+            280.77553125,
+            290.85178125
+          ],
+          "host_drain_us": [
+            85.24696875,
+            82.8664296875
+          ]
+        },
+        {
+          "baseline_us": [
+            192.40359375,
+            307.05353125
+          ],
+          "host_drain_us": [
+            77.4960078125,
+            96.1981328125
+          ]
+        },
+        {
+          "baseline_us": [
+            336.642109375,
+            463.035625
+          ],
+          "host_drain_us": [
+            79.8081796875,
+            91.5219921875
+          ]
+        },
+        {
+          "baseline_us": [
+            399.6970703125,
+            372.18471875
+          ],
+          "host_drain_us": [
+            88.51865625,
+            74.58275
+          ]
+        }
+      ]
+    },
+    {
+      "proposals_per_handoff": 8,
+      "baseline_median_us": 623.4265078125,
+      "host_drain_median_us": 91.281640625,
+      "paired_median_speedup": 6.924311295746647,
+      "proposal_and_queue_parity": true,
+      "abba": [
+        {
+          "baseline_us": [
+            622.622921875,
+            765.570203125
+          ],
+          "host_drain_us": [
+            94.8314921875,
+            98.0389765625
+          ]
+        },
+        {
+          "baseline_us": [
+            578.3852265625,
+            614.763296875
+          ],
+          "host_drain_us": [
+            114.3868828125,
+            83.336359375
+          ]
+        },
+        {
+          "baseline_us": [
+            594.1229921875,
+            550.87615625
+          ],
+          "host_drain_us": [
+            91.9405,
+            78.4142890625
+          ]
+        },
+        {
+          "baseline_us": [
+            584.4799453125,
+            650.0455078125
+          ],
+          "host_drain_us": [
+            90.62278125,
+            87.6657734375
+          ]
+        },
+        {
+          "baseline_us": [
+            627.2262421875,
+            705.2069375
+          ],
+          "host_drain_us": [
+            80.977078125,
+            78.2197578125
+          ]
+        },
+        {
+          "baseline_us": [
+            1110.5622421875,
+            608.1364765625
+          ],
+          "host_drain_us": [
+            117.6881796875,
+            100.172078125
+          ]
+        },
+        {
+          "baseline_us": [
+            632.316984375,
+            624.23009375
+          ],
+          "host_drain_us": [
+            85.5596953125,
+            96.9718671875
+          ]
+        }
+      ]
+    },
+    {
+      "proposals_per_handoff": 16,
+      "baseline_median_us": 1283.26486328125,
+      "host_drain_median_us": 96.236015625,
+      "paired_median_speedup": 13.640435201732082,
+      "proposal_and_queue_parity": true,
+      "abba": [
+        {
+          "baseline_us": [
+            1335.44440625,
+            1426.6067109375
+          ],
+          "host_drain_us": [
+            95.3189921875,
+            85.1925078125
+          ]
+        },
+        {
+          "baseline_us": [
+            1386.8496953125,
+            1380.483328125
+          ],
+          "host_drain_us": [
+            99.0384140625,
+            103.838765625
+          ]
+        },
+        {
+          "baseline_us": [
+            1362.8280078125,
+            1299.1863359375
+          ],
+          "host_drain_us": [
+            110.2305859375,
+            113.506734375
+          ]
+        },
+        {
+          "baseline_us": [
+            1544.4334921875,
+            1220.4201796875
+          ],
+          "host_drain_us": [
+            125.845078125,
+            123.49165625
+          ]
+        },
+        {
+          "baseline_us": [
+            1251.001890625,
+            1254.441078125
+          ],
+          "host_drain_us": [
+            95.2882890625,
+            86.2284375
+          ]
+        },
+        {
+          "baseline_us": [
+            1267.343390625,
+            1120.9916953125
+          ],
+          "host_drain_us": [
+            80.492859375,
+            97.1530390625
+          ]
+        },
+        {
+          "baseline_us": [
+            1153.6276015625,
+            1185.0046875
+          ],
+          "host_drain_us": [
+            81.8941015625,
+            87.3001484375
+          ]
+        }
+      ]
+    }
+  ],
+  "execution": {
+    "cpu_model": "AMD EPYC 7443P",
+    "cpu_affinity": [
+      18
+    ],
+    "omp_threads": 1,
+    "clock": "perf_counter_ns including mx.eval",
+    "leg_order": [
+      "baseline",
+      "host_drain",
+      "host_drain",
+      "baseline"
+    ]
+  }
+}
