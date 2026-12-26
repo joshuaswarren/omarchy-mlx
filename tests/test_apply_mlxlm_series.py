@@ -866,3 +866,166 @@ for sparse_min in (1, 32768):
                 for cache, (keys, values) in zip(restored.caches, prefixes):
                     assert cache.prefix_keys is keys and cache.prefix_values is values
 """, site)
+
+@pytest.fixture(scope="module")
+def qwen4_batch_site(tmp_path_factory):
+    return _patched_mlx_lm(tmp_path_factory.mktemp("qwen4-batch"), "0.32.0")
+
+
+def test_prefill_and_decode_share_slots(qwen4_batch_site):
+    _run_patched('''
+import sys
+sys.path.insert(0, str(__import__('pathlib').Path(sys.argv[1]).parent))
+import mlx.core as mx
+from mlx_lm.generate import BatchGenerator
+from mlx_lm.models.cache import KVCache
+
+class Model:
+    def make_cache(self):
+        return [KVCache()]
+
+    def __call__(self, tokens, cache):
+        rows = tokens[:, None, :, None].astype(mx.float32)
+        cache[0].update_and_fetch(rows, rows)
+        return mx.broadcast_to(mx.array([0., 1.]), (*tokens.shape, 2))
+
+gen = BatchGenerator(Model(), completion_batch_size=2, prefill_batch_size=2,
+                     prefill_step_size=4)
+uids = gen.insert([[0] * n for n in (5, 12, 13, 14)], max_tokens=[5] * 4)
+received = {uid: [] for uid in uids}
+overlap = False
+for _ in range(64):
+    prompts, tokens = gen.next()
+    assert len(gen._prompt_batch) + len(gen._generation_batch) <= 2
+    overlap |= bool(prompts and tokens)
+    for r in tokens:
+        received[r.uid].append(r.token)
+    if not prompts and not tokens:
+        break
+assert received == {uid: [1] * 5 for uid in uids}
+assert overlap
+''', qwen4_batch_site)
+
+
+def test_q8_planes_and_long_context_cap(qwen4_batch_site):
+    _run_patched('''
+import sys
+sys.path.insert(0, str(__import__('pathlib').Path(sys.argv[1]).parent))
+import mlx.core as mx
+from mlx_lm.models.cache import CacheList, KVCache, ArraysCache, QuantizedKVCache
+from mlx_lm.models._omarchy_qwen4_batch_kv import (
+    make_q8_cache, validate_context,
+)
+
+stack = [CacheList(KVCache(), KVCache()), ArraysCache(2)]
+cache = make_q8_cache(stack[:])
+assert cache[0][1] is stack[0][1] and cache[1] is stack[1]
+assert isinstance(cache[0][0], QuantizedKVCache) and cache[0][0].bits == 8
+batch = cache[0][0].merge([cache[0][0], make_q8_cache(stack)[0][0]])
+rows = mx.arange(384, dtype=mx.float32).reshape(2, 1, 3, 64)
+batch.prepare(right_padding=[0, 1])
+k, v = batch.update_and_fetch(rows, -rows)
+for actual, expected in zip(k + v, (*mx.quantize(rows, bits=8), *mx.quantize(-rows, bits=8))):
+    assert mx.array_equal(actual, expected).item()
+batch.finalize()
+batch.filter([1])
+assert batch.offset.tolist() == [2]
+extracted = batch.extract(0)
+assert extracted.offset == 2
+for actual, expected in zip(extracted.keys, mx.quantize(rows[1:, :, :2], bits=8)):
+    assert mx.array_equal(actual, expected).item()
+empty = make_q8_cache(stack)[0][0]
+other = empty.merge([empty])
+other.update_and_fetch(rows[:1], -rows[:1])
+batch.extend(other)
+assert batch.offset.tolist() == [2, 3]
+assert batch.extract(0).offset == 2 and batch.extract(1).offset == 3
+assert batch.nbytes < 2 * 2 * 256 * 64 * mx.float32.size
+validate_context(32768, 2048)
+for prompt, decode in [(32769, 1), (32768, 2049)]:
+    try:
+        validate_context(prompt, decode)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError('context beyond the Q8 batch limit')
+''', qwen4_batch_site)
+
+
+def test_qwen4_server_batches_q8_without_retaining_kv(qwen4_batch_site):
+    _run_patched('''
+import sys
+from pathlib import Path
+from types import SimpleNamespace as NS
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import mlx.core as mx
+from mlx_lm import server
+from mlx_lm.generate import StopSequences
+from mlx_lm.models.cache import CacheList, KVCache
+
+class Model:
+    def make_cache(self):
+        return [CacheList(KVCache(), KVCache())]
+
+    def __call__(self, tokens, cache):
+        assert cache[0][0].bits == 8 and not hasattr(cache[0][1], 'bits')
+        assert tokens.shape[0] <= 4 and tokens.shape[1] <= 64
+        rows.append(tokens.shape[0])
+        x = mx.broadcast_to(tokens[:, None, :, None].astype(mx.float32),
+                            (tokens.shape[0], 1, tokens.shape[1], 64))
+        for c in cache[0].caches:
+            c.update_and_fetch(x, x)
+        return mx.broadcast_to(mx.array([0., 1.]), (*tokens.shape, 2))
+
+class Queue(list):
+    def put(self, value):
+        if isinstance(value, Exception):
+            raise value
+        self.append(value)
+        rg._stop = all(q and q[-1] is None for q in queues)
+
+model = Model()
+rows = []
+cli = NS(kv_bits=None, kv_group_size=64, quantized_kv_start=server.DEFAULT_QUANTIZED_KV_START,
+         decode_concurrency=32, prompt_concurrency=8, prefill_step_size=2048)
+Model.__module__ = 'mlx_lm.models.qwen4_exp.model'
+default_device, device_info = mx.default_device, mx.device_info
+mx.default_device = lambda: mx.gpu
+mx.device_info = lambda: {'device_name': 'Apple G17C'}
+assert server.qwen4_kv.enabled(model, cli, server.DEFAULT_QUANTIZED_KV_START)
+cli.kv_bits = 4
+assert not server.qwen4_kv.enabled(model, cli, server.DEFAULT_QUANTIZED_KV_START)
+cli.kv_bits = 8
+assert server.qwen4_kv.enabled(model, cli, server.DEFAULT_QUANTIZED_KV_START)
+mx.default_device, mx.device_info = default_device, device_info
+server.qwen4_kv.enabled = lambda *args: True
+server._make_sampler = lambda *args: lambda logits: mx.argmax(logits, axis=-1)
+server._make_logits_processors = lambda *args: []
+tok = NS(has_tool_calling=False, has_thinking=False, tool_parser=None,
+         detokenizer=NS(add_token=lambda *a: None, finalize=lambda: None, last_segment=''))
+rg = server.ResponseGenerator.__new__(server.ResponseGenerator)
+rg.model_provider = NS(model=model, model_key='qwen', is_batchable=True, cli_args=cli,
+                       load_default=lambda: None, load=lambda *a: (model, tok),
+                       reset=lambda: None, request_key=lambda *a: 'qwen')
+rg.prompt_cache = NS(trim_to=lambda *, n_sequences: None)  # Any lookup/write fails.
+rg._stop = rg._is_distributed = False
+rg._time_budget = range(1)
+rg._share_object = lambda obj: obj
+rg._tokenize = lambda tokenizer, n, args: ([0]*n, [[0]*(n-1), [0]], ['user'], None)
+rg._make_state_machine = lambda *args: (StopSequences(None), None)
+args = NS(model=NS(model='qwen', adapter=None, draft=None), seed=None,
+          stop_words=[], max_tokens=12, top_logprobs=0, logprobs=False)
+queues = [Queue() for _ in range(5)]
+requests = iter(zip(queues, [65, 66, 67, 68, 69], [args]*5))
+def next_request(timeout=None):
+    request = next(requests, None)
+    if request is not None and request[0] is queues[-1]:
+        assert any(q and q[-1] is None for q in queues[:4])
+    return request
+
+rg._next_request = next_request
+rg._generate()
+assert max(rows) == 4
+for q in queues:
+    assert [r.token for r in q if isinstance(r, server.Response)] == [1]*12
+''', qwen4_batch_site)

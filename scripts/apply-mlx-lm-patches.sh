@@ -151,6 +151,7 @@ SERIES_PATCHES=(
   mlx-lm-batch-rotating-kv.patch
   mlx-lm-request-admission.patch
   mlx-lm-moe-mixed-experts.patch
+  mlx-lm-qwen4-batch-kv.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
 )
@@ -1001,6 +1002,10 @@ mkdir -p "$SITE/omarchy_mlx"
 cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
    "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
 apply mlx-lm-cold-prefix-kv.patch
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  cp "$ROOT/omarchy_mlx/qwen4_batch_kv.py" "$SITE/mlx_lm/models/_omarchy_qwen4_batch_kv.py"
+  apply mlx-lm-qwen4-batch-kv.patch
+fi
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
