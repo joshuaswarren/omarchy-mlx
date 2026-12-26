@@ -884,6 +884,88 @@ TEST_CASE("gated delta product is bit-identical to the host reference") {
   }
 }
 
+TEST_CASE("packed delta product decode is bit-exact with row-by-row decode") {
+  if (!compute_available()) return;
+  Stream stream = gpu_stream();
+  constexpr auto flag = "MLX_OMARCHY_GDP_PACK_DECODE";
+  struct RestoreEnv {
+    const char* name;
+    std::optional<std::string> old;
+    ~RestoreEnv() {
+      if (old) {
+        setenv(name, old->c_str(), 1);
+      } else {
+        unsetenv(name);
+      }
+    }
+  };
+  const char* old = std::getenv(flag);
+  RestoreEnv restore{flag, old ? std::optional<std::string>(old) : std::nullopt};
+
+  // A dense R=1 batch needs no repack and must use exactly one GPU
+  // dispatch per token. The other shapes exercise step-major repacking,
+  // grouped key heads, offset views and the zero-initialized FP32 state.
+  for (const auto& s : {ProductShape{2, 1, 1, 4, 4, 64, 32},
+                       ProductShape{4, 1, 3, 3, 6, 64, 32},
+                       ProductShape{3, 1, 2, 4, 4, 128, 64}}) {
+    CAPTURE(s.B);
+    CAPTURE(s.R);
+    CAPTURE(s.Dk);
+    auto a = product_arrays(s, product_inputs(s), stream);
+    if (s.Hk != s.Hv) {
+      auto offset_view = [&](const array& x) {
+        auto doubled = concatenate({zeros_like(x, stream), x}, -1, stream);
+        Shape start(x.ndim(), 0), stop = doubled.shape();
+        start.back() = x.shape().back();
+        return slice(doubled, start, stop, stream);
+      };
+      a[0] = offset_view(a[0]);
+      a[1] = offset_view(a[1]);
+    }
+    eval(a);
+
+    auto run = [&](const char* value) {
+      setenv(flag, value, 1);
+      auto& counters = omarchy::trace::counters();
+      const auto before = counters.vk_compute_dispatches.load();
+      std::optional<array> state;
+      if (s.Dk == 64) {
+        state = a[5];
+      }
+      std::vector<array> out;
+      for (int token = 0; token < 2; ++token) {
+        auto r = fast::gated_delta_update(
+            a[0], a[1], a[2], a[3], a[4], state, std::nullopt, std::nullopt, false, stream);
+        eval(r);
+        CHECK_EQ(r[0].shape(), Shape{s.B, 1, s.Hv, s.Dv});
+        CHECK_EQ(r[1].shape(), Shape{s.B, s.Hv, s.Dv, s.Dk});
+        CHECK_EQ(r[1].dtype(), float32);
+        state = r[1];
+        out.insert(out.end(), r.begin(), r.end());
+      }
+      return std::make_tuple(
+          std::move(out),
+          counters.vk_compute_dispatches.load() - before,
+          counters.last_dispatched_kernel.load());
+    };
+
+    const auto [rows, row_dispatches, row_last] = run("0");
+    const auto [packed, packed_dispatches, packed_last] = run("1");
+    CHECK_EQ(packed_last, static_cast<int64_t>(
+        s.Dk == 64 ? omarchy::ComputeKernel::GatedDeltaProductK64BF16
+                   : omarchy::ComputeKernel::GatedDeltaProductBF16));
+    if (s.R == 1) {
+      CHECK_EQ(packed_dispatches, 2u);
+      CHECK_GE(row_dispatches, 2u * s.B);
+    }
+    for (size_t i = 0; i < packed.size(); ++i) {
+      CAPTURE(i);
+      CHECK_EQ(bits_differing(materialize_f32(packed[i], stream),
+                              materialize_f32(rows[i], stream)), 0u);
+    }
+  }
+}
+
 TEST_CASE("gated delta product: gradient, raw gates and step-count check") {
   if (!compute_available()) return;
   Stream stream = gpu_stream();
