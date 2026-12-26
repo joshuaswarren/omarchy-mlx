@@ -1,0 +1,32 @@
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -1876,6 +1876,29 @@
+         if max_length == 0:
+             return BatchKVCache([0] * len(caches))
+
++        if len(caches) == 1:
++            source = caches[0]
++            if (
++                type(source) is KVCache
++                and source.prefix_keys is None
++                and source.keys is not None
++                and source.values is not None
++                and source.keys.shape[0] == source.values.shape[0] == 1
++                and min(source.keys.shape[2], source.values.shape[2]) >= max_length
++            ):
++                # A single dense row needs no padding or packing. Use new
++                # array handles so setitem in either cache cannot rebind the
++                # other's arrays. Slicing also excludes any unused tail.
++                cache = cls([0])
++                cache.keys, cache.values = (
++                    copy.copy(x) if x.shape[2] == max_length
++                    else x[..., :max_length, :]
++                    for x in (source.keys, source.values)
++                )
++                cache._shift_offset(cache.offset + max_length, max_length)
++                cache._idx = max_length
++                return cache
++
+         padding = [max_length - l for l in lengths]
+         B = len(caches)
+         H = max(c.keys.shape[1] for c in caches if c.keys is not None)
