@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import unittest
+from unittest.mock import patch
 
 try:
     import mlx.core as mx
@@ -21,6 +22,7 @@ try:
         Slab,
         SlabFull,
         TOKENS_PER_BLOCK,
+        _packed_sizes,
     )
 
     _HAS_MLX = True
@@ -39,6 +41,14 @@ def _sha(a: mx.array) -> str:
 
 def _block(seed: int, t: int, dtype=None) -> mx.array:
     return mx.random.normal((B, H, t, D), dtype=dtype or mx.bfloat16, key=mx.random.key(seed))
+
+
+@unittest.skipUnless(_HAS_MLX, "mlx.core not installed")
+class TestPackedSizes(unittest.TestCase):
+    def test_uses_dtype_metadata_without_allocating_an_array(self):
+        with patch.object(mx, "array", side_effect=AssertionError("size lookup allocated an array")):
+            self.assertEqual(_packed_sizes((1, 4, 64, 128), mx.bfloat16, Format(Precision.Q4)), (16384, 1024, 1024))
+            self.assertEqual(_packed_sizes((1, 4, 64, 128), mx.float32, Format(Precision.Q8)), (32768, 2048, 2048))
 
 
 @unittest.skipUnless(_HAS_MLX, "mlx.core not installed")

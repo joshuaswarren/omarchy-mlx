@@ -289,6 +289,20 @@ class TestDraftExpertIO(unittest.TestCase):
         self.assertEqual(self.policy(0).prefix([1, 4]), 1)
         self.assertEqual(self.policy().prefix([]), 0)
 
+    def test_prefix_does_not_visit_tokens_after_a_rejected_proposal(self):
+        visited = []
+
+        class TrackedTokens(list):
+            def __iter__(self):
+                for token in super().__iter__():
+                    visited.append(token)
+                    yield token
+
+        self.cache.prefetch = Mock()
+        self.assertEqual(self.policy().prefix(TrackedTokens([1, 3, 4, 2])), 2)
+        self.assertEqual(visited, [1, 3, 4])
+        self.cache.prefetch.assert_called_once_with([(0, 1)])
+
     def test_equal_gain_stops_and_successful_probes_raise_the_cutoff(self):
         policy = self.policy()
         self.assertEqual(policy.plan_tree({(1,): .25}, max_nodes=1), [])
