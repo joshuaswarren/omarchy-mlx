@@ -17,15 +17,21 @@ import math
 import os
 import sys
 from collections import OrderedDict
-from collections.abc import Hashable, Iterable
+from collections.abc import Hashable, Iterable, Iterator
 from dataclasses import dataclass, field
+from itertools import islice
 from operator import itemgetter
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import BinaryIO, Generic, Protocol, TypeVar
 
+from omarchy_mlx import mflashkv_io
+
 T = TypeVar("T")
 Key = tuple[Hashable, Hashable]
+
+_PREFETCH_BLOCKS = 4
+_PREFETCH_BYTES = 4 << 20  # per file, 16 MiB across a full window
 
 
 class BlockCodec(Protocol[T]):
@@ -251,6 +257,38 @@ class TieredKV(Generic[T]):
             entry.owners += 1
             entry.active += 1
         return value
+
+    def iter_blocks(
+        self, session: Hashable, blocks: Iterable[Hashable]
+    ) -> Iterator[T | None]:
+        """Yield lookups in caller order, issuing bounded Linux scratch read-ahead.
+
+        The iterator may consume up to four keys from ``blocks`` before yielding.
+        Hints are advisory: each lookup still uses ``get`` and performs the same
+        admission and ownership updates. Fully consume the iterator to restore
+        the whole batch; an abandoned window may leave hinted pages cached.
+        """
+        if self._directory is None or sys.platform != "linux":
+            for block in blocks:
+                yield self.get(session, block)
+            return
+
+        pending = iter(blocks)
+        while window := tuple(islice(pending, _PREFETCH_BLOCKS)):
+            owner = self._active_session(session)
+            for block in dict.fromkeys(window):
+                key = (owner.namespace, block)
+                entry = self._entries.get(key)
+                if (
+                    entry is not None
+                    and key not in self._hot
+                    and isinstance(entry.cold, Path)
+                ):
+                    mflashkv_io.prefetch_prefix(
+                        entry.cold, min(entry.size, _PREFETCH_BYTES)
+                    )
+            for block in window:
+                yield self.get(session, block)
 
     def _decayed(self, entry: _Entry) -> float:
         return entry.score * 2.0 ** (-(self._tick - entry.tick) / self._half_life)
