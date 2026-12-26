@@ -326,11 +326,12 @@ class DependencyTracker {
       slots_ = decltype(slots_){};
       sets_ = decltype(sets_){};
     } else {
-      slots_.clear();
-      for (auto& s : sets_) {
+      // Only the assigned slots can have ranges since the previous clear.
+      for (auto& s : std::span(sets_).first(slots_.count())) {
         s.reads.clear();
         s.writes.clear();
       }
+      slots_.clear();
     }
     tracked_accesses_ = 0;
   }
