@@ -15,6 +15,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "mlx/backend/omarchy/device.h"
 #include "mlx/mlx.h"
 
 namespace mx = mlx::core;
@@ -63,8 +64,14 @@ int run_child_one_op() {
   auto c = mx::add(a, b, stream);
   mx::eval(c);
   mx::synchronize(stream);
+  auto& completions = mx::omarchy::device(stream.device.index).completions();
+  const auto drained = completions.drained_value();
+  if (drained == 0) {
+    std::fprintf(stderr, "one-op GPU batch did not drain a submission\n");
+    return 2;
+  }
   mlx_omarchy_step_timeline_mark(0, 1);
-  mx::synchronize(stream);
+  completions.wait(drained);
   mlx_omarchy_step_timeline_mark(1, 1);
   const float* data = c.data<float>();
   if (data[0] != 6.0f || data[3] != 12.0f) {
@@ -123,8 +130,8 @@ int main() {
   uint64_t min_first_op_t0 = UINT64_MAX;
   bool have_step_end = false;
   uint64_t max_step_end_t0 = 0;
-  bool repeated_sync = false;
-  bool repeated_join = false;
+  bool rechecking_drain = false;
+  bool checked_drain = false;
 
   std::istringstream iss(out);
   std::string line;
@@ -135,11 +142,10 @@ int main() {
     const std::string kind = extract_str_field(line, "\"kind\":\"");
     const std::string sub = extract_str_field(line, "\"sub\":\"");
     if (sub == "marker") {
-      repeated_sync = kind == "step_begin";
-    } else if (repeated_sync && sub == "sync_join") {
-      repeated_join = true;
-    } else if (repeated_sync && sub == "timeline_wait") {
-      std::fprintf(stderr, "repeat synchronize waited on a drained timeline\n");
+      checked_drain = rechecking_drain && kind == "step_end";
+      rechecking_drain = kind == "step_begin";
+    } else if (rechecking_drain && sub == "timeline_wait") {
+      std::fprintf(stderr, "dispatcher waited on an already drained timeline\n");
       return 1;
     }
     uint64_t t0 = 0;
@@ -167,8 +173,8 @@ int main() {
     }
   }
 
-  if (!repeated_join) {
-    std::fprintf(stderr, "repeat synchronize did not join a submission\n");
+  if (!checked_drain) {
+    std::fprintf(stderr, "missing drained-completion trace markers\n");
     return 1;
   }
 
