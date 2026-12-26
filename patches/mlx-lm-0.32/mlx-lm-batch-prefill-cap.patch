@@ -1,0 +1,46 @@
+--- a/mlx_lm/generate.py	2026-10-01 04:44:20.000000000 -0500
++++ b/mlx_lm/generate.py	2026-12-26 14:06:09.973006365 -0600
+@@ -1194,8 +1194,19 @@
+             tokens = mx.array(tokens)
+ 
+         # Actual prompt processing loop
++        step = _omarchy_prefill_step(
++            self.prefill_step_size,
++            tokens.shape[1]
++            + max(
++                (getattr(c, "offset", 0) for c in self.prompt_cache), default=0
++            ),
++            _omarchy_prefill_headroom_bytes(),
++            _omarchy_prefill_retained_layers(self.model),
++        )
+         while tokens.shape[1] > 0:
+-            n_to_process = min(self.prefill_step_size, tokens.shape[1])
++            n_to_process = _omarchy_prefill_chunk(
++                min(step, tokens.shape[1]), tokens.shape[1]
++            )
+             self.model(tokens[:, :n_to_process], cache=self.prompt_cache)
+             mx.eval([c.state for c in self.prompt_cache])
+             mx.clear_cache()
+@@ -1841,7 +1852,7 @@
+                 self._prompt_batch.uids[i], 0, False, False
+             )
+             segments = seq[0]
+-            n = min(len(segments[0]), self.prefill_step_size)
++            n = min(len(segments[0]), self.prefill_step_size or 2048)
+             prompts.append(segments[0][:n])
+             segments[0] = segments[0][n:]
+             if len(segments[0]) == 0:
+--- a/mlx_lm/server.py	2026-10-01 04:44:20.000000000 -0500
++++ b/mlx_lm/server.py	2026-12-26 14:06:09.974581877 -0600
+@@ -1887,8 +1887,9 @@
+     parser.add_argument(
+         "--prefill-step-size",
+         type=int,
+-        default=2048,
+-        help="Step size for prefill processing (default: 2048)",
++        default=None,
++        help="Step size for prefill processing (default: up to 2048, "
++        "smaller when the GPU heap or fence budget is short)",
+     )
+     parser.add_argument(
+         "--prompt-cache-size",

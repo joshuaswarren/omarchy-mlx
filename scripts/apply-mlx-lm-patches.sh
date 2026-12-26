@@ -96,6 +96,7 @@ SERIES_PATCHES=(
   mlx-lm-prefill-step-memory.patch
   mlx-lm-fence-step-cap.patch
   mlx-lm-kv-presize.patch
+  mlx-lm-batch-prefill-cap.patch
   mlx-lm-speculative-verify.patch
   mlx-lm-dspark-serve-ids.patch
   mlx-lm-gdn-verify-seq.patch
@@ -498,6 +499,16 @@ apply mlx-lm-fence-step-cap.patch
 # completed with the cache allocated once. Quantized KV and other cache classes are unchanged.
 # Kill switch MLX_OMARCHY_KV_PRESIZE=0.
 apply mlx-lm-kv-presize.patch
+# Batch serve path: the memory ladder and fence cap only reached generate_step;
+# PromptProcessingBatch.prompt chunked each prefill eval by the raw
+# --prefill-step-size (2048) and the server never passed None, so a bundled
+# [B x 2048] prompt eval over a 32K context submitted past the 1000 ms
+# drm_sched fence on G17C (cap 256) and generation_failed took down every
+# queued chat. The batch loop now resolves the same auto step per prompt
+# batch, the CLI default becomes None (explicit --prefill-step-size still
+# wins), and segment slicing falls back to 2048 when unset. Off the omarchy
+# build headroom is None and the resolved step is 2048 = upstream.
+apply mlx-lm-batch-prefill-cap.patch
 # Both pins carry the non-Metal BitLinear gate from ml-explore/mlx-lm #2088.
 # Apply the precision correction separately so existing venvs get it too.
 apply mlx-lm-bitlinear-cpu-fallback.patch mlx-lm-bitlinear-fp32.patch
