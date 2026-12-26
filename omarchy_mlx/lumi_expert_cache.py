@@ -1195,8 +1195,43 @@ class WavePrefillScheduler:
 
     def plan_waves(self, indices: np.ndarray) -> list[list[int]]:
         """Partition only the unique experts routed by `indices` into deterministic waves."""
-        unique = [int(e) for e in np.unique(np.asarray(indices, dtype=np.int64))]
-        return [unique[i : i + self.wave_size] for i in range(0, len(unique), self.wave_size)]
+        return self._plan_waves_with_positions(indices)[0]
+
+    def _plan_waves_with_positions(
+        self, indices: np.ndarray
+    ) -> tuple[list[list[int]], list[np.ndarray]]:
+        """Group routed experts into waves and their flat route positions in
+        one pass.
+
+        One stable argsort replaces the unique() + per-wave isin() pair:
+        equal expert ids land adjacently, so the unique ids, their counts
+        and every wave's flat route positions fall out of a single sort.
+        Same waves (ascending ids, `wave_size` per wave) and the same
+        ascending flat positions as the old two-pass grouping (pinned by
+        the parity test), without the O(routes x unique) mask scans that
+        dominated the old path at realistic route counts.
+        """
+        idx = np.asarray(indices, dtype=np.int64).reshape(-1)
+        order = np.argsort(idx, kind="stable")
+        sorted_ids = idx[order]
+        if sorted_ids.size == 0:
+            return [], []
+        boundary = np.empty(sorted_ids.shape, dtype=bool)
+        boundary[0] = True
+        boundary[1:] = sorted_ids[1:] != sorted_ids[:-1]
+        starts = np.nonzero(boundary)[0]
+        unique_ids = sorted_ids[starts]
+        total = sorted_ids.size
+        waves: list[list[int]] = []
+        positions: list[np.ndarray] = []
+        first = 0
+        while first < unique_ids.size:
+            last = min(first + self.wave_size, unique_ids.size)
+            stop = starts[last] if last < starts.size else total
+            waves.append([int(x) for x in unique_ids[first:last]])
+            positions.append(np.sort(order[starts[first]:stop]))
+            first = last
+        return waves, positions
 
     def run_layer(
         self,
@@ -1212,15 +1247,9 @@ class WavePrefillScheduler:
         order so callers scatter into the output tensor bit-identically to resident execution.
         """
         idx_arr = np.asarray(indices, dtype=np.int64).reshape(-1)
-        waves = self.plan_waves(idx_arr)
+        waves, wave_positions = self._plan_waves_with_positions(idx_arr)
         if not waves:
             return []
-
-        # Precompute route positions per wave once on the host.
-        wave_positions: list[np.ndarray] = []
-        for wave in waves:
-            mask = np.isin(idx_arr, wave)
-            wave_positions.append(np.nonzero(mask)[0])
 
         can_overlap = len(waves) > 1 and (2 * self.wave_size <= self.cache.gpu_slots)
         if not can_overlap:
