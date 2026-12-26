@@ -82,6 +82,20 @@ def test_frequency_beats_lru_on_bursty_agents():
     assert hits("lru") == 0
 
 
+@pytest.mark.parametrize("incoming", [b"n", b"new"])
+def test_frequency_admission_spills_oldest_tied_blocks_first(incoming):
+    # At this half-life, the first few ticks round to the same score.
+    with TieredKV(4, BytesCodec(), half_life=1e30) as cache:
+        cache.open_session("a", "model")
+        for block, payload in enumerate((b"a", b"bb", b"c")):
+            cache.put("a", block, payload)
+        cache.put("a", "new", incoming)
+        evicted = [cache.tier("a", block) for block in range(3)]
+        assert evicted == ["cold", "hot" if len(incoming) == 1 else "cold", "hot"]
+        assert cache.hot_bytes == 4
+        assert cache.get("a", "new") == incoming
+
+
 def test_decay_and_cold_access_eventually_promote_new_working_set():
     with TieredKV(1, BytesCodec(), half_life=2) as cache:
         cache.open_session("a", "model")
