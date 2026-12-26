@@ -662,6 +662,23 @@ it needs a separately configured compatible proxy. Do not assume an
 OpenAI URL alone makes that protocol work. Stop a foreground server with
 Ctrl-C.
 
+### Interactive priority for dedicated MLX-LM workers
+
+On the patched MLX-LM 0.31.3 server, `--interactive-priority` replaces native
+batching with cooperative scheduling for a dedicated resident model.
+`X-Darkhorse-Priority: background` (also `p1` and `p2`) marks work that can
+yield; unmarked requests and `p0` stay interactive. A waiting interactive
+request for the same model/adapter can run at a background prefill chunk or
+decode token boundary, then the background request resumes without replaying
+its prompt or dropping its stream. The worker retains both requests' state
+during the handoff.
+
+The option is off by default. Use it only with enough memory for one paused
+background cache plus the active interactive cache. Distributed and
+speculative-draft requests do not hand off in flight. Model/adapter changes
+and pairs that would share mutable sampling state also wait for the active
+request to finish.
+
 ## Historical server measurements — not current model recommendations
 
 The 2026-09-19 comparison used **Qwen2.5-7B-Instruct-4bit**, v0.7.1 on
