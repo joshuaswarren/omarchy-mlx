@@ -10853,3 +10853,267 @@ TEST_CASE("qwen4 fused bf16 router topk fold is bit-exact") {
   unsetenv("MLX_OMARCHY_QWEN4_ROUTER_FUSED");
   omarchy::env_note_eval();
 }
+
+namespace {
+void run_q4_gather_group4_swiglu_case(Dtype dt, omarchy::ComputeKernel expected_k) {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+
+  // Exact SwitchGLU B=4, top_k=8 (index_count=32) multi-token decode geometry:
+  // gate_proj and up_proj independently construct Broadcast(Reshape(Arange(B)))
+  // with colliding active experts exercising cnt in {1, 2, 3, 4}.
+  const int E = 16, K = 512, N = 256, B = 4, TOPK = 8;
+  const uint32_t ids[32] = {
+      0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u,
+      0u, 1u, 2u, 3u, 8u, 5u, 9u, 10u,
+      0u, 1u, 11u, 3u, 4u, 5u, 12u, 13u,
+      0u, 14u, 15u, 3u, 6u, 7u, 11u, 12u,
+  };
+  array wg = multiply(
+      random::normal(Shape{E, N, K}, float32, std::nullopt, stream),
+      array(0.05f), stream);
+  array wu = multiply(
+      random::normal(Shape{E, N, K}, float32, std::nullopt, stream),
+      array(0.05f), stream);
+  auto qg = quantize(wg, 64, 4, "affine", std::nullopt, stream);
+  auto qu = quantize(wu, 64, 4, "affine", std::nullopt, stream);
+  array gs = astype(qg[1], dt, stream);
+  array gb = astype(qg[2], dt, stream);
+  array us = astype(qu[1], dt, stream);
+  array ub = astype(qu[2], dt, stream);
+  array x = astype(
+      random::normal(Shape{B, 1, 1, 1, K}, float32, std::nullopt, stream),
+      dt, stream);
+  array rhs = array(ids, Shape{B, 1, TOPK}, uint32);
+  eval({qg[0], qu[0], gs, gb, us, ub, x, rhs});
+  sync_stream(stream);
+
+  auto forward = [&] {
+    array lhs_g = broadcast_to(
+        reshape(arange(B, uint32, stream), Shape{B, 1, 1}, stream),
+        Shape{B, 1, TOPK}, stream);
+    array lhs_u = broadcast_to(
+        reshape(arange(B, uint32, stream), Shape{B, 1, 1}, stream),
+        Shape{B, 1, TOPK}, stream);
+    array g = gather_qmm(
+        x, qg[0], gs, gb, lhs_g, rhs, true, 64, 4, "affine", std::nullopt,
+        false, stream);
+    array u = gather_qmm(
+        x, qu[0], us, ub, lhs_u, rhs, true, 64, 4, "affine", std::nullopt,
+        false, stream);
+    return multiply(multiply(sigmoid(g, stream), g, stream), u, stream);
+  };
+
+  // Baseline: completely unfused GatherQMM(gate) + GatherQMM(up) + SwiGLU.
+  setenv("MLX_OMARCHY_GATHER_QMM_SWIGLU", "0", 1);
+  unsetenv("MLX_OMARCHY_GATHER_QMM_SWIGLU_GROUP4");
+  omarchy::env_note_eval();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  array baseline = forward();
+  eval({baseline});
+  sync_stream(stream);
+  uint64_t base_dispatches = counters().vk_compute_dispatches.load() - before;
+
+  // Grouped fused: GatherQmmExpertGroup4 + GatherQmmQ4W2Group4Swiglu*.
+  // Run before any expect_bit_exact assertion so parity negative-control always
+  // observes the credited kernel in the step timeline before breaking parity.
+  unsetenv("MLX_OMARCHY_GATHER_QMM_SWIGLU");
+  unsetenv("MLX_OMARCHY_GATHER_QMM_SWIGLU_GROUP4");
+  omarchy::env_note_eval();
+  before = counters().vk_compute_dispatches.load();
+  array grouped = forward();
+  eval({grouped});
+  sync_stream(stream);
+  uint64_t grouped_dispatches = counters().vk_compute_dispatches.load() - before;
+  const int64_t last_k =
+      omarchy::trace::counters().last_dispatched_kernel.load();
+
+  // Second eval exercises FoldPlanTemplate cache instantiation.
+  array grouped2 = forward();
+  eval({grouped2});
+  sync_stream(stream);
+
+  // Ungrouped fused: GatherQmmQ4W2R2S8Swiglu{BF16,F16} with lhs_div_stride.
+  setenv("MLX_OMARCHY_GATHER_QMM_SWIGLU_GROUP4", "0", 1);
+  omarchy::env_note_eval();
+  before = counters().vk_compute_dispatches.load();
+  array ungrouped = forward();
+  eval({ungrouped});
+  sync_stream(stream);
+  uint64_t ungrouped_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+
+  CHECK_LT(ungrouped_dispatches, base_dispatches);
+  CHECK_LT(grouped_dispatches, base_dispatches);
+  INFO("group4 fused vs unfused");
+  expect_bit_exact(baseline, grouped, stream);
+  INFO("group4 cached template vs unfused");
+  expect_bit_exact(baseline, grouped2, stream);
+  INFO("ungrouped fused vs unfused");
+  expect_bit_exact(baseline, ungrouped, stream);
+
+  const auto& caps = omarchy::device(stream.device.index).capabilities();
+  if (caps.storage_buffer_16bit_access &&
+      (dt == float16 ? caps.shader_float16 : caps.shader_int16) &&
+      (caps.subgroup_size_fixed_32 ||
+       caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 1536u) {
+    CHECK_EQ(last_k, static_cast<int64_t>(expected_k));
+  }
+  unsetenv("MLX_OMARCHY_GATHER_QMM_SWIGLU");
+  unsetenv("MLX_OMARCHY_GATHER_QMM_SWIGLU_GROUP4");
+  omarchy::env_note_eval();
+}
+} // namespace
+
+TEST_CASE("q4 gather_qmm group4 swiglu bf16 fold is bit-exact") {
+  run_q4_gather_group4_swiglu_case(
+      bfloat16, omarchy::ComputeKernel::GatherQmmQ4W2Group4SwigluBF16);
+}
+
+TEST_CASE("q4 gather_qmm group4 swiglu f16 fold is bit-exact") {
+  run_q4_gather_group4_swiglu_case(
+      float16, omarchy::ComputeKernel::GatherQmmQ4W2Group4SwigluF16);
+}
+
+TEST_CASE("batched gdn eager conv fold is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+
+  const int B = 4, HK = 4, HV = 8, D = 128;
+  const int key_dim = HK * D;
+  const int conv_dim = (2 * HK + HV) * D;
+  array conv_state = astype(
+      multiply(random::normal(Shape{B, 3, conv_dim}, float32, std::nullopt, stream),
+               array(0.2f), stream),
+      bfloat16, stream);
+  array mixed_qkv = astype(
+      multiply(random::normal(Shape{B, 1, conv_dim}, float32, std::nullopt, stream),
+               array(0.2f), stream),
+      bfloat16, stream);
+  array conv_w = astype(
+      multiply(random::normal(Shape{conv_dim, 4, 1}, float32, std::nullopt, stream),
+               array(0.2f), stream),
+      bfloat16, stream);
+  array a_in = astype(
+      multiply(random::normal(Shape{B, 1, HV}, float32, std::nullopt, stream),
+               array(0.2f), stream),
+      bfloat16, stream);
+  array b_in = astype(
+      multiply(random::normal(Shape{B, 1, HV}, float32, std::nullopt, stream),
+               array(0.2f), stream),
+      bfloat16, stream);
+  array A_log = multiply(
+      random::normal(Shape{HV}, float32, std::nullopt, stream),
+      array(0.3f), stream);
+  array dt_bias = astype(
+      multiply(random::normal(Shape{HV}, float32, std::nullopt, stream),
+               array(0.3f), stream),
+      bfloat16, stream);
+  array h0 = multiply(
+      random::normal(Shape{B, HV, D, D}, float32, std::nullopt, stream),
+      array(0.1f), stream);
+  array norm_gate = astype(
+      multiply(random::normal(Shape{B, 1, HV, D}, float32, std::nullopt, stream),
+               array(0.5f), stream),
+      bfloat16, stream);
+  array norm_w = astype(
+      add(array(1.0f),
+          multiply(random::normal(Shape{D}, float32, std::nullopt, stream),
+                   array(0.1f), stream),
+          stream),
+      bfloat16, stream);
+  eval({conv_state, mixed_qkv, conv_w, a_in, b_in, A_log, dt_bias, h0,
+        norm_gate, norm_w});
+  sync_stream(stream);
+
+  const float inv_scale = 1.0f / std::sqrt(static_cast<float>(D));
+  const float rms_eps = 1e-6f * inv_scale * inv_scale;
+  auto forward = [&] {
+    array conv_input = concatenate({conv_state, mixed_qkv}, 1, stream);
+    array cso = contiguous(
+        slice(conv_input, Shape{0, 1, 0}, Shape{B, 4, conv_dim}, stream),
+        false, stream);
+    array conv_out = conv1d(conv_input, conv_w, 1, 0, 1, conv_dim, stream);
+    array silu_out = multiply(conv_out, sigmoid(conv_out, stream), stream);
+    auto parts = split(silu_out, Shape{key_dim, 2 * key_dim}, -1, stream);
+    array q = reshape(parts[0], Shape{B, 1, HK, D}, stream);
+    array k = reshape(parts[1], Shape{B, 1, HK, D}, stream);
+    array v = reshape(parts[2], Shape{B, 1, HV, D}, stream);
+    q = multiply(
+        astype(array(inv_scale * inv_scale), bfloat16, stream),
+        fast::rms_norm(q, std::nullopt, rms_eps, stream),
+        stream);
+    k = multiply(
+        astype(array(inv_scale), bfloat16, stream),
+        fast::rms_norm(k, std::nullopt, rms_eps, stream),
+        stream);
+    auto gdn = fast::gated_delta_update_raw(
+        q, k, v, a_in, b_in, A_log, dt_bias, h0, std::nullopt, stream);
+    array normed = fast::rms_norm(gdn[0], norm_w, 1e-6f, stream);
+    array y = astype(
+        multiply(astype(normed, float32, stream),
+                 sigmoid(astype(norm_gate, float32, stream), stream),
+                 stream),
+        bfloat16, stream);
+    return std::tuple<array, array, array>{y, gdn[1], cso};
+  };
+
+  setenv("MLX_OMARCHY_GDN_EAGER_CONV_FUSE", "0", 1);
+  omarchy::env_note_eval();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  auto [ref_y, ref_hf, ref_cso] = forward();
+  eval({ref_y, ref_hf, ref_cso});
+  sync_stream(stream);
+  uint64_t ref_dispatches = counters().vk_compute_dispatches.load() - before;
+
+  unsetenv("MLX_OMARCHY_GDN_EAGER_CONV_FUSE");
+  omarchy::env_note_eval();
+  before = counters().vk_compute_dispatches.load();
+  auto [got_y, got_hf, got_cso] = forward();
+  eval({got_y, got_hf, got_cso});
+  sync_stream(stream);
+  uint64_t fus_dispatches = counters().vk_compute_dispatches.load() - before;
+
+  // Second eval exercises FoldPlanTemplate cache instantiation.
+  auto [got2_y, got2_hf, got2_cso] = forward();
+  eval({got2_y, got2_hf, got2_cso});
+  sync_stream(stream);
+
+  const auto& caps = omarchy::device(stream.device.index).capabilities();
+  constexpr VkSubgroupFeatureFlags kGdnSgOps =
+      VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
+      VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT;
+  if (omarchy::gdn_conv_delta_norm_default_part(caps.device_name) &&
+      (caps.subgroup_size == 32u ||
+       caps.subgroup_size_32_admitted_max_wg >= 1024u) &&
+      (caps.subgroup_operations & kGdnSgOps) == kGdnSgOps &&
+      caps.max_compute_work_group_invocations >= 1024u &&
+      caps.max_compute_work_group_size[0] >= 1024u &&
+      omarchy::device(stream.device.index).compute().binding_limit() >= 13u) {
+    CHECK_LT(fus_dispatches, ref_dispatches);
+  }
+  INFO("batched gdn cso");
+  expect_bit_exact(ref_cso, got_cso, stream);
+  expect_bit_exact(ref_cso, got2_cso, stream);
+  INFO("batched gdn y and state");
+  expect_close(ref_y, got_y, 2e-2f, 2e-2f, stream);
+  expect_close(ref_y, got2_y, 2e-2f, 2e-2f, stream);
+  expect_close(ref_hf, got_hf, 2e-2f, 2e-2f, stream);
+  expect_close(ref_hf, got2_hf, 2e-2f, 2e-2f, stream);
+  unsetenv("MLX_OMARCHY_GDN_EAGER_CONV_FUSE");
+  omarchy::env_note_eval();
+}
+

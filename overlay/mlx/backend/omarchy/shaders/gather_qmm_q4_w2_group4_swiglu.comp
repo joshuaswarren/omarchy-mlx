@@ -1,0 +1,385 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Pass 2 of grouped duplicate-expert fused 4-bit group-64 gathered affine
+// SwiGLU matvec for multi-token MoE decode (16 <= index_count <= 128):
+//   gate = GatherQMM(x, gate_w, gate_s, gate_b, lhs, rhs, transpose=true, bits=4, gs=64)
+//   up   = GatherQMM(x, up_w,   up_s,   up_b,   lhs, rhs, transpose=true, bits=4, gs=64)
+//   out  = silu(gate) * up
+//
+// Reads group_table produced by gather_qmm_expert_group4.comp: each workgroup
+// handles one active expert group of cnt in 1..4 colliding tokens (WG-uniform,
+// zero divergence), loading gate_w[e], up_w[e], and their scales/biases ONCE
+// per group and sharing both weight loads and Q4 nibble dequantization across
+// all cnt tokens before applying the fused SiLU * up epilogue in registers.
+//
+// Preserves exact 0-ULP bit-exact parity with GatherQmmQ4W2R4S8{BF16,F16} +
+// Swiglu{BF16,F16} and GatherQmmQ4W2R2S8Swiglu{BF16,F16}.
+
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_GOOGLE_include_directive : require
+#ifdef USE_FP16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#endif
+
+#ifndef ROWS_PER_SG
+#define ROWS_PER_SG 1u
+#endif
+#ifndef SUBGROUPS
+#define SUBGROUPS 8u
+#endif
+const uint COLS_PER_WG = uint(SUBGROUPS) * uint(ROWS_PER_SG);
+layout(local_size_x = SUBGROUPS * 32) in;
+
+#ifdef USE_FP16
+#include "omarchy_half.h"
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) float16_t(f)
+#define ROUND_INTERMEDIATE(f) omarchy_round_f16(f)
+#define GATE_ROUND(v) omarchy_round_f16(v)
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  vec2 _p0 = unpackHalf2x16(lo); \
+  vec2 _p1 = unpackHalf2x16(hi); \
+  float x0 = _p0.x; float x1 = _p0.y; \
+  float x2 = _p1.x; float x3 = _p1.y;
+#else
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+#define STORE_VALUE(f) bf16_store(f)
+#define ROUND_INTERMEDIATE(f) bf16_round_f32(f)
+#define GATE_ROUND(v) LOAD_VALUE(STORE_VALUE(v))
+#define UNPACK_X4(lo, hi, x0, x1, x2, x3) \
+  float x0 = uintBitsToFloat(((lo) & 0xFFFFu) << 16u); \
+  float x1 = uintBitsToFloat((lo) & 0xFFFF0000u); \
+  float x2 = uintBitsToFloat(((hi) & 0xFFFFu) << 16u); \
+  float x3 = uintBitsToFloat((hi) & 0xFFFF0000u);
+
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+float bf16_round_f32(float value) {
+  return uintBitsToFloat(uint(bf16_store(value)) << 16u);
+}
+#endif
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX { uvec4 values[]; } input_x;
+layout(set = 0, binding = 1, std430) readonly buffer GateW { uvec2 values[]; } gate_w;
+layout(set = 0, binding = 2, std430) readonly buffer GateScales { STORAGE_TYPE values[]; } gate_s;
+layout(set = 0, binding = 3, std430) readonly buffer GateBiases { STORAGE_TYPE values[]; } gate_b;
+layout(set = 0, binding = 4, std430) readonly buffer UpW { uvec2 values[]; } up_w;
+layout(set = 0, binding = 5, std430) readonly buffer UpScales { STORAGE_TYPE values[]; } up_s;
+layout(set = 0, binding = 6, std430) readonly buffer UpBiases { STORAGE_TYPE values[]; } up_b;
+layout(set = 0, binding = 7, std430) readonly buffer GroupTable { uint values[]; } group_table;
+layout(set = 0, binding = 8, std430) writeonly buffer Output { STORAGE_TYPE values[]; } output_data;
+
+layout(push_constant) uniform Params {
+  uint count; uint operation; uint lhs_size; uint rhs_size; uint reduce_size; uint output_size;
+  uint lhs_offset;     // x element offset (multiple of 8)
+  uint rhs_offset;     // gate_w uint32 offset (even)
+  uint output_offset;  // out uint16 offset
+  uint aux_size;
+  uint aux_offset;     // up_w uint32 offset (even)
+  uint matrix_m;
+  uint matrix_n;       // N (multiple of 8)
+  uint matrix_k;       // K (multiple of 64)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];       // [0]=index_count, [1]=gate_s u16 off, [2]=gate_b u16 off, [3]=up_s u16 off
+  uint in_strides[4];  // [0]=up_b u16 off
+  uint out_strides[4];
+} params;
+
+#ifdef USE_FP16
+float materialize_f32(float v) {
+  float opaque_one = 1.0;
+  if (params.matrix_n == 0u) {
+    opaque_one = 2.0;
+  }
+  return v * (2.0 * opaque_one) * (0.5 * opaque_one);
+}
+#else
+float materialize_f32(float v) { return v; }
+#endif
+
+#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
+#define Q4_NIB(p, shift) \
+  (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
+#define Q4_QUAD_ACC(p, x0, x1, x2, x3, dst) { \
+  uint _pv = (p); \
+  dst += fma((x3), Q4_NIB(_pv, 12u), \
+      fma((x2), Q4_NIB(_pv, 8u), \
+          fma((x1), Q4_NIB(_pv, 4u), \
+              (x0) * Q4_NIB(_pv, 0u)))); \
+}
+#define DECODE4(p) \
+  vec4(Q4_NIB((p), 0u), Q4_NIB((p), 4u), Q4_NIB((p), 8u), Q4_NIB((p), 12u))
+#define QUAD_ACC(nq, x0, x1, x2, x3, dst) \
+  dst += fma((x3), (nq).w, fma((x2), (nq).z, fma((x1), (nq).y, (x0) * (nq).x)));
+
+// One quad of the grouped SwiGLU outer product: unpack CNT x-quads once, then
+// decode gate and up weights one column at a time so live nibble registers
+// stay bounded to 8 floats regardless of ROWS_PER_SG.
+#define SWIGLU_OUTER_QUAD(GWSEL, UWSEL, XLO, XHI, CNT) { \
+  float _x0[CNT], _x1[CNT], _x2[CNT], _x3[CNT]; \
+  [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+    UNPACK_X4(XLO, XHI, a0, a1, a2, a3) \
+    insum[t] += ((a0 + a1) + a2) + a3; \
+    _x0[t] = a0; _x1[t] = a1; _x2[t] = a2; _x3[t] = a3; \
+  } \
+  [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+    vec4 gnq = DECODE4(GWSEL); \
+    vec4 unq = DECODE4(UWSEL); \
+    [[unroll]] for (uint t = 0u; t < (CNT); ++t) { \
+      QUAD_ACC(gnq, _x0[t], _x1[t], _x2[t], _x3[t], gdot[t][r]) \
+      QUAD_ACC(unq, _x0[t], _x1[t], _x2[t], _x3[t], udot[t][r]) \
+    } \
+  } \
+}
+
+#define RUN_SWIGLU_SINGLE() { \
+  uint lhs0 = group_table.values[base + 2u]; \
+  uint out_batch0 = group_table.values[base + 6u]; \
+  uint xp = ((params.lhs_offset + lhs0 * k) >> 3u) + (lane << 1u); \
+  precise float gacc[ROWS_PER_SG]; \
+  precise float uacc[ROWS_PER_SG]; \
+  [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+    gacc[r] = 0.0; \
+    uacc[r] = 0.0; \
+  } \
+  for (uint p = lane; p < pairs_per_row; p += 32u) { \
+    uvec2 gwv[ROWS_PER_SG]; \
+    uvec2 uwv[ROWS_PER_SG]; \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      gwv[r] = gate_w.values[gwp[r]]; \
+      gwp[r] += 32u; \
+      uwv[r] = up_w.values[uwp[r]]; \
+      uwp[r] += 32u; \
+    } \
+    uvec4 xa = input_x.values[xp]; \
+    uvec4 xb = input_x.values[xp + 1u]; \
+    xp += 64u; \
+    precise float input_sum = 0.0; \
+    precise float gdot[ROWS_PER_SG]; \
+    precise float udot[ROWS_PER_SG]; \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      gdot[r] = 0.0; \
+      udot[r] = 0.0; \
+    } \
+    { \
+      UNPACK_X4(xa.x, xa.y, x0, x1, x2, x3) \
+      input_sum += ((x0 + x1) + x2) + x3; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        Q4_QUAD_ACC(gwv[r].x, x0, x1, x2, x3, gdot[r]) \
+        Q4_QUAD_ACC(uwv[r].x, x0, x1, x2, x3, udot[r]) \
+      } \
+    } \
+    { \
+      UNPACK_X4(xa.z, xa.w, x0, x1, x2, x3) \
+      input_sum += ((x0 + x1) + x2) + x3; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        Q4_QUAD_ACC(gwv[r].x >> 16u, x0, x1, x2, x3, gdot[r]) \
+        Q4_QUAD_ACC(uwv[r].x >> 16u, x0, x1, x2, x3, udot[r]) \
+      } \
+    } \
+    float gsc[ROWS_PER_SG], gbi[ROWS_PER_SG]; \
+    float usc[ROWS_PER_SG], ubi[ROWS_PER_SG]; \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      gsc[r] = LOAD_VALUE(gate_s.values[gsp[r]]); \
+      gbi[r] = LOAD_VALUE(gate_b.values[gbp[r]]); \
+      usc[r] = LOAD_VALUE(up_s.values[usp[r]]); \
+      ubi[r] = LOAD_VALUE(up_b.values[ubp[r]]); \
+      gsp[r] += 8u; \
+      gbp[r] += 8u; \
+      usp[r] += 8u; \
+      ubp[r] += 8u; \
+    } \
+    { \
+      UNPACK_X4(xb.x, xb.y, x0, x1, x2, x3) \
+      input_sum += ((x0 + x1) + x2) + x3; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        Q4_QUAD_ACC(gwv[r].y, x0, x1, x2, x3, gdot[r]) \
+        Q4_QUAD_ACC(uwv[r].y, x0, x1, x2, x3, udot[r]) \
+      } \
+    } \
+    { \
+      UNPACK_X4(xb.z, xb.w, x0, x1, x2, x3) \
+      input_sum += ((x0 + x1) + x2) + x3; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        Q4_QUAD_ACC(gwv[r].y >> 16u, x0, x1, x2, x3, gdot[r]) \
+        Q4_QUAD_ACC(uwv[r].y >> 16u, x0, x1, x2, x3, udot[r]) \
+      } \
+    } \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      precise float gbt = input_sum * gbi[r]; \
+      gacc[r] += fma(gsc[r], gdot[r], gbt); \
+      precise float ubt = input_sum * ubi[r]; \
+      uacc[r] += fma(usc[r], udot[r], ubt); \
+    } \
+  } \
+  [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+    float g = GATE_ROUND(subgroupAdd(gacc[r])); \
+    float u = GATE_ROUND(subgroupAdd(uacc[r])); \
+    if (lane == 0u && r < col_count) { \
+      float sig = ROUND_INTERMEDIATE(1.0 / (1.0 + exp(-materialize_f32(g)))); \
+      float silu = ROUND_INTERMEDIATE(g * sig); \
+      output_data.values[params.output_offset + out_batch0 * n + col0 + r] = \
+          STORE_VALUE(silu * u); \
+    } \
+  } \
+}
+
+#define RUN_SWIGLU_GROUPED(TOK) { \
+  uint xb_t[TOK]; \
+  [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+    uint lhs_t = group_table.values[base + 2u + t]; \
+    xb_t[t] = (params.lhs_offset + lhs_t * k) >> 3u; \
+  } \
+  precise float gacc[TOK][ROWS_PER_SG]; \
+  precise float uacc[TOK][ROWS_PER_SG]; \
+  [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      gacc[t][r] = 0.0; \
+      uacc[t][r] = 0.0; \
+    } \
+  } \
+  for (uint p = lane; p < pairs_per_row; p += 32u) { \
+    uvec2 gwv[ROWS_PER_SG]; \
+    uvec2 uwv[ROWS_PER_SG]; \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      gwv[r] = gate_w.values[gwp[r]]; \
+      gwp[r] += 32u; \
+      uwv[r] = up_w.values[uwp[r]]; \
+      uwp[r] += 32u; \
+    } \
+    uvec4 xv[TOK]; \
+    [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+      xv[t] = input_x.values[xb_t[t] + (p << 1u)]; \
+    } \
+    precise float insum[TOK]; \
+    precise float gdot[TOK][ROWS_PER_SG]; \
+    precise float udot[TOK][ROWS_PER_SG]; \
+    [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+      insum[t] = 0.0; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        gdot[t][r] = 0.0; \
+        udot[t][r] = 0.0; \
+      } \
+    } \
+    SWIGLU_OUTER_QUAD(gwv[r].x, uwv[r].x, xv[t].x, xv[t].y, TOK) \
+    SWIGLU_OUTER_QUAD(gwv[r].x >> 16u, uwv[r].x >> 16u, xv[t].z, xv[t].w, TOK) \
+    float gsc[ROWS_PER_SG], gbi[ROWS_PER_SG]; \
+    float usc[ROWS_PER_SG], ubi[ROWS_PER_SG]; \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      gsc[r] = LOAD_VALUE(gate_s.values[gsp[r]]); \
+      gbi[r] = LOAD_VALUE(gate_b.values[gbp[r]]); \
+      usc[r] = LOAD_VALUE(up_s.values[usp[r]]); \
+      ubi[r] = LOAD_VALUE(up_b.values[ubp[r]]); \
+      gsp[r] += 8u; \
+      gbp[r] += 8u; \
+      usp[r] += 8u; \
+      ubp[r] += 8u; \
+    } \
+    [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+      xv[t] = input_x.values[xb_t[t] + (p << 1u) + 1u]; \
+    } \
+    SWIGLU_OUTER_QUAD(gwv[r].y, uwv[r].y, xv[t].x, xv[t].y, TOK) \
+    SWIGLU_OUTER_QUAD(gwv[r].y >> 16u, uwv[r].y >> 16u, xv[t].z, xv[t].w, TOK) \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+        precise float gbt = insum[t] * gbi[r]; \
+        gacc[t][r] += fma(gsc[r], gdot[t][r], gbt); \
+        precise float ubt = insum[t] * ubi[r]; \
+        uacc[t][r] += fma(usc[r], udot[t][r], ubt); \
+      } \
+    } \
+  } \
+  [[unroll]] for (uint t = 0u; t < (TOK); ++t) { \
+    if (t < cnt) { \
+      uint out_batch = group_table.values[base + 6u + t]; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        float g = GATE_ROUND(subgroupAdd(gacc[t][r])); \
+        float u = GATE_ROUND(subgroupAdd(uacc[t][r])); \
+        if (lane == 0u && r < col_count) { \
+          float sig = ROUND_INTERMEDIATE(1.0 / (1.0 + exp(-materialize_f32(g)))); \
+          float silu = ROUND_INTERMEDIATE(g * sig); \
+          output_data.values[params.output_offset + out_batch * n + col0 + r] = \
+              STORE_VALUE(silu * u); \
+        } \
+      } \
+    } \
+  } \
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg_in_wg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint k = params.matrix_k;
+  uint n = params.matrix_n;
+  uint wg_per_batch = (n + COLS_PER_WG - 1u) / COLS_PER_WG;
+  uint wg_idx = gl_WorkGroupID.x + gl_WorkGroupID.z * 65535u;
+  uint group_count = group_table.values[0];
+  uint group_idx = wg_idx / wg_per_batch;
+  if (group_idx >= group_count) {
+    return;
+  }
+
+  uint col0 = (wg_idx - group_idx * wg_per_batch) * COLS_PER_WG +
+      sg_in_wg * uint(ROWS_PER_SG);
+  uint col_count = (col0 < n) ? min(uint(ROWS_PER_SG), n - col0) : 0u;
+  if (col_count == 0u) {
+    return;
+  }
+
+  uint base = 1u + group_idx * 10u;
+  uint rhs = group_table.values[base + 0u];
+  uint cnt = group_table.values[base + 1u];
+
+  uint pairs_per_row = k >> 4u;
+  uint groups_per_row = k >> 6u;
+  uint gw_base = params.rhs_offset >> 1u;
+  uint uw_base = params.aux_offset >> 1u;
+  uint g0 = lane >> 2u;
+
+  uint gwp[ROWS_PER_SG];
+  uint uwp[ROWS_PER_SG];
+  uint gsp[ROWS_PER_SG];
+  uint gbp[ROWS_PER_SG];
+  uint usp[ROWS_PER_SG];
+  uint ubp[ROWS_PER_SG];
+  [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
+    uint c = min(col0 + r, n - 1u);
+    uint row = rhs * n + c;
+    gwp[r] = gw_base + row * pairs_per_row + lane;
+    uwp[r] = uw_base + row * pairs_per_row + lane;
+    uint grp_off = row * groups_per_row + g0;
+    gsp[r] = params.shape[1] + grp_off;
+    gbp[r] = params.shape[2] + grp_off;
+    usp[r] = params.shape[3] + grp_off;
+    ubp[r] = params.in_strides[0] + grp_off;
+  }
+
+  if (cnt == 1u) {
+    RUN_SWIGLU_SINGLE()
+  } else if (cnt == 2u) {
+    RUN_SWIGLU_GROUPED(2u)
+  } else if (cnt == 3u) {
+    RUN_SWIGLU_GROUPED(3u)
+  } else {
+    RUN_SWIGLU_GROUPED(4u)
+  }
+}

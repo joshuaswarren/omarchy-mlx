@@ -64,14 +64,27 @@ layout(push_constant) uniform Params {
 
 shared uint s_lhs[128];
 shared uint s_rhs[128];
-shared uint s_sg_sum[4];
+shared uint s_head[128];
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
   uint m = params.shape[0];
   uint e = 0u;
   if (tid < m) {
-    s_lhs[tid] = lhs_index.values[params.in_strides[0] + tid];
+    // params.dims == 0: dense lhs_index[offset + tid] (default).
+    // params.dims == 0xFFFFFFFF: constant-zero lhs.
+    // params.dims == 0xFFFFFFFE: broadcast-scalar lhs_index[offset].
+    // params.dims in 1..0xFFFFFFFD: strided-repeat Arange lhs = tid / dims.
+    uint mode = params.dims;
+    if (mode == 0u) {
+      s_lhs[tid] = lhs_index.values[params.in_strides[0] + tid];
+    } else if (mode == 0xFFFFFFFFu) {
+      s_lhs[tid] = 0u;
+    } else if (mode == 0xFFFFFFFEu) {
+      s_lhs[tid] = lhs_index.values[params.in_strides[0]];
+    } else {
+      s_lhs[tid] = tid / mode;
+    }
     e = rhs_index.values[params.out_strides[0] + tid];
     s_rhs[tid] = e;
   }
@@ -88,24 +101,21 @@ void main() {
     is_head = ((occ & 3u) == 0u) ? 1u : 0u;
   }
 
-  uint sg = gl_SubgroupID;
-  uint lane = gl_SubgroupInvocationID;
-  uint sg_excl = subgroupExclusiveAdd(is_head);
-  if (lane == 31u) {
-    s_sg_sum[sg] = sg_excl + is_head;
+  s_head[tid] = is_head;
+  barrier();
+
+  if (tid == 0u) {
+    uint acc = 0u;
+    for (uint i = 0u; i < m; ++i) {
+      uint h = s_head[i];
+      s_head[i] = acc;
+      acc += h;
+    }
+    group_table.values[0] = acc;
   }
   barrier();
 
-  uint sg_base = 0u;
-  if (sg >= 1u) sg_base += s_sg_sum[0];
-  if (sg >= 2u) sg_base += s_sg_sum[1];
-  if (sg >= 3u) sg_base += s_sg_sum[2];
-  uint g = sg_base + sg_excl;
-
-  if (tid == 0u) {
-    group_table.values[0] =
-        s_sg_sum[0] + s_sg_sum[1] + s_sg_sum[2] + s_sg_sum[3];
-  }
+  uint g = s_head[tid];
 
   if (is_head != 0u) {
     uint l0 = s_lhs[tid];

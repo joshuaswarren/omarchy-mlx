@@ -3385,6 +3385,13 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSharedMergeHd64,
   ScanRowsInterleavedI32,
   ScanRowsInterleavedU32,
+  // Pass 2 of grouped duplicate-expert fused Q4 g64 SwiGLU matvec
+  // (shaders/gather_qmm_q4_w2_group4_swiglu.comp): reuses GatherQmmExpertGroup4
+  // for multi-token MoE decode (16 <= index_count <= 128, cnt in 1..4 tokens
+  // per active expert group). 0-ULP bit-exact to GatherQmmQ4W2R2S8Swiglu{BF16,F16}
+  // and unfused GatherQmmQ4W2R4S8{BF16,F16} + Swiglu{BF16,F16}. Appended before Count.
+  GatherQmmQ4W2Group4SwigluBF16,
+  GatherQmmQ4W2Group4SwigluF16,
   Count,
 };
 

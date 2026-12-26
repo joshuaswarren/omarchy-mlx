@@ -1216,6 +1216,8 @@
 #include "gather_qmm_mxfp8_w4_group4_bf16.h"
 #include "gather_qmm_q4_w2_group4_bf16.h"
 #include "gather_qmm_q4_w2_group4_f16.h"
+#include "gather_qmm_q4_w2_group4_swiglu_bf16.h"
+#include "gather_qmm_q4_w2_group4_swiglu_f16.h"
 #include "depth_attention_f32.h"
 #include "inkling_short_conv_bf16.h"
 #include "inkling_message_gate_pre_bf16.h"
@@ -2506,6 +2508,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::GatherQmmMxfp8W4Group4BF16:
     case ComputeKernel::GatherQmmQ4W2Group4BF16:
     case ComputeKernel::GatherQmmQ4W2Group4F16:
+    case ComputeKernel::GatherQmmQ4W2Group4SwigluBF16:
+    case ComputeKernel::GatherQmmQ4W2Group4SwigluF16:
     case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M128K32BF16:
     case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M64K32BF16:
     case ComputeKernel::GatherQmmTileNvfp4Coopmat16V2M64K64BF16:
@@ -5817,6 +5821,14 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {gather_qmm_q4_w2_group4_bf16, gather_qmm_q4_w2_group4_bf16_size};
     case ComputeKernel::GatherQmmQ4W2Group4F16:
       return {gather_qmm_q4_w2_group4_f16, gather_qmm_q4_w2_group4_f16_size};
+    case ComputeKernel::GatherQmmQ4W2Group4SwigluBF16:
+      return {
+          gather_qmm_q4_w2_group4_swiglu_bf16,
+          gather_qmm_q4_w2_group4_swiglu_bf16_size};
+    case ComputeKernel::GatherQmmQ4W2Group4SwigluF16:
+      return {
+          gather_qmm_q4_w2_group4_swiglu_f16,
+          gather_qmm_q4_w2_group4_swiglu_f16_size};
     case ComputeKernel::DepthAttentionF32:
       return {depth_attention_f32, depth_attention_f32_size};
     case ComputeKernel::InklingShortConvBF16:
@@ -7332,7 +7344,9 @@ VkPipeline ComputeRuntime::create_pipeline(ComputeKernel kernel) {
   // closed rather than running the workgroup at the wrong width.
   const uint32_t subgroup32_wg = kernel_subgroup32_workgroup(kernel);
   if ((kernel == ComputeKernel::GatherQmmQ4W2Group4BF16 ||
-       kernel == ComputeKernel::GatherQmmQ4W2Group4F16) &&
+       kernel == ComputeKernel::GatherQmmQ4W2Group4F16 ||
+       kernel == ComputeKernel::GatherQmmQ4W2Group4SwigluBF16 ||
+       kernel == ComputeKernel::GatherQmmQ4W2Group4SwigluF16) &&
       subgroup32_wg != 0u) {
     // Pin requiredSubgroupSize = 32 whenever legally admitted (even on
     // native-32 devices) so SPIR-V 1.6 varying subgroup sizes cannot widen

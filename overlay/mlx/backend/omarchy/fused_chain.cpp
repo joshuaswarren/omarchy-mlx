@@ -1435,6 +1435,7 @@ struct GatherQmmSwigluFold {
   uint32_t n_dim{0};
   uint32_t k_dim{0};
   bool lhs_const_zero{false};
+  uint32_t lhs_div_stride{0};
   std::vector<ReplayStep> replay;
   enum class State : uint8_t { pending, done, failed } state{State::pending};
   // Set by release_completed() once this plan's refs are
@@ -1590,6 +1591,7 @@ struct GdnEagerConvFold {
   array h0;
   array norm_gate;
   array norm_w;
+  uint32_t batch_size{1};
   uint32_t hk{0};
   uint32_t hv{0};
   uint32_t key_dim{0};
@@ -3956,6 +3958,7 @@ struct GatherQmmSwigluTmpl {
   uint32_t n_dim{0};
   uint32_t k_dim{0};
   bool lhs_const_zero{false};
+  uint32_t lhs_div_stride{0};
   std::vector<uint32_t> replay_indices;
 };
 
@@ -4009,6 +4012,7 @@ struct GdnEagerConvTmpl {
   NodeRef h0;
   NodeRef norm_gate;
   NodeRef norm_w;
+  uint32_t batch_size{1};
   uint32_t hk{0};
   uint32_t hv{0};
   uint32_t key_dim{0};
@@ -5034,6 +5038,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         f.n_dim,
         f.k_dim,
         f.lhs_const_zero,
+        f.lhs_div_stride,
         std::move(replay_indices)});
   }
 
@@ -5366,6 +5371,7 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
         *r_h0,
         *r_ng,
         *r_nw,
+        f.batch_size,
         f.hk,
         f.hv,
         f.key_dim,
@@ -6186,6 +6192,7 @@ bool instantiate_fold_plan(
         gt.n_dim,
         gt.k_dim,
         gt.lhs_const_zero,
+        gt.lhs_div_stride,
         std::move(replay),
         GatherQmmSwigluFold::State::pending});
   }
@@ -6584,6 +6591,7 @@ bool instantiate_fold_plan(
         gt.h0.resolve(tape),
         gt.norm_gate.resolve(tape),
         gt.norm_w.resolve(tape),
+        gt.batch_size,
         gt.hk,
         gt.hv,
         gt.key_dim,
@@ -6978,14 +6986,18 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             (gdn.sibling_position() == 1) ? gdn : gdn.siblings()[0];
         if (gdn_out.dtype() != bfloat16 || hf_out.dtype() != float32 ||
             gdn_out.ndim() != 4 || hf_out.ndim() != 4 ||
-            gdn_out.shape(0) != 1 || gdn_out.shape(1) != 1 ||
-            gdn_out.shape(3) != 128 || hf_out.shape(0) != 1 ||
+            gdn_out.shape(0) < 1 || gdn_out.shape(0) > 64 ||
+            gdn_out.shape(1) != 1 || gdn_out.shape(3) != 128 ||
+            hf_out.shape(0) != gdn_out.shape(0) ||
             hf_out.shape(2) != 128 || hf_out.shape(3) != 128 ||
             use_cnt(gdn_out) != 1 || !is_priv_sibling(gdn_out, 1)) {
           continue;
         }
+        const uint32_t batch_size = static_cast<uint32_t>(gdn_out.shape(0));
         const uint32_t hv = static_cast<uint32_t>(gdn_out.shape(2));
-        if (static_cast<uint32_t>(hf_out.shape(1)) != hv) {
+        if (static_cast<uint32_t>(hf_out.shape(1)) != hv ||
+            static_cast<uint64_t>(batch_size) * static_cast<uint64_t>(hv) >
+                kMaxComputeGroupCountX) {
           continue;
         }
         const array& q_in = gdn.inputs()[0];
@@ -7001,11 +7013,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             b_in.dtype() != bfloat16 || dt_bias.dtype() != bfloat16 ||
             (A_log.dtype() != bfloat16 && A_log.dtype() != float32) ||
             h0.dtype() != float32 || q_in.ndim() != 4 || k_in.ndim() != 4 ||
-            v_in.ndim() != 4 || q_in.shape(0) != 1 || q_in.shape(1) != 1 ||
-            q_in.shape(3) != 128 || k_in.shape() != q_in.shape() ||
-            v_in.shape() != gdn_out.shape() || h0.shape() != hf_out.shape() ||
-            a_in.size() != hv || b_in.size() != hv || A_log.size() != hv ||
-            dt_bias.size() != hv) {
+            v_in.ndim() != 4 || q_in.shape(0) != static_cast<int>(batch_size) ||
+            q_in.shape(1) != 1 || q_in.shape(3) != 128 ||
+            k_in.shape() != q_in.shape() || v_in.shape() != gdn_out.shape() ||
+            h0.shape() != hf_out.shape() ||
+            a_in.size() != static_cast<size_t>(batch_size) * hv ||
+            b_in.size() != static_cast<size_t>(batch_size) * hv ||
+            A_log.size() != hv || dt_bias.size() != hv) {
           continue;
         }
         const uint32_t hk = static_cast<uint32_t>(q_in.shape(2));
@@ -7174,7 +7188,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           continue;
         }
 
-        // Match Concatenate(conv_state[1,3,C], mixed_qkv[1,1,C], axis=1)
+        // Match Concatenate(conv_state[B,3,C], mixed_qkv[B,1,C], axis=1)
         // plus optional Slice(-3:) [-> Contiguous] for conv_state_out.
         const array* concat_node = lookup(conv_node->inputs()[0]);
         if (concat_node == nullptr || claimed.count(concat_node->id()) ||
@@ -7182,7 +7196,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             concat_node->primitive().stream() != st ||
             concat_node->inputs().size() != 2 ||
             concat_node->dtype() != bfloat16 || concat_node->ndim() != 3 ||
-            concat_node->shape(0) != 1 || concat_node->shape(1) != 4 ||
+            concat_node->shape(0) != static_cast<int>(batch_size) ||
+            concat_node->shape(1) != 4 ||
             concat_node->shape(2) != static_cast<int>(conv_dim)) {
           continue;
         }
@@ -7195,9 +7210,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const array& mixed_qkv = concat_node->inputs()[1];
         if (conv_state.dtype() != bfloat16 || mixed_qkv.dtype() != bfloat16 ||
             conv_state.ndim() != 3 || mixed_qkv.ndim() != 3 ||
-            conv_state.shape(0) != 1 || conv_state.shape(1) != 3 ||
+            conv_state.shape(0) != static_cast<int>(batch_size) ||
+            conv_state.shape(1) != 3 ||
             conv_state.shape(2) != static_cast<int>(conv_dim) ||
-            mixed_qkv.shape(0) != 1 || mixed_qkv.shape(1) != 1 ||
+            mixed_qkv.shape(0) != static_cast<int>(batch_size) ||
+            mixed_qkv.shape(1) != 1 ||
             mixed_qkv.shape(2) != static_cast<int>(conv_dim)) {
           continue;
         }
@@ -7222,7 +7239,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
               claimed.count((*it_s)->id()) || !is_op(*it_s, typeid(Slice)) ||
               (*it_s)->primitive().stream() != st ||
               (*it_s)->dtype() != bfloat16 || (*it_s)->ndim() != 3 ||
-              (*it_s)->shape(0) != 1 || (*it_s)->shape(1) != 3 ||
+              (*it_s)->shape(0) != static_cast<int>(batch_size) ||
+              (*it_s)->shape(1) != 3 ||
               (*it_s)->shape(2) != static_cast<int>(conv_dim)) {
             continue;
           }
@@ -7230,7 +7248,8 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
               static_cast<const Slice&>((*it_s)->primitive()).state();
           if (sl_start.size() != 3 || sl_end.size() != 3 ||
               sl_strides.size() != 3 || sl_start[0] != 0 || sl_start[1] != 1 ||
-              sl_start[2] != 0 || sl_end[0] != 1 || sl_end[1] != 4 ||
+              sl_start[2] != 0 ||
+              sl_end[0] != static_cast<int>(batch_size) || sl_end[1] != 4 ||
               sl_end[2] != static_cast<int>(conv_dim) ||
               sl_strides[0] != 1 || sl_strides[1] != 1 || sl_strides[2] != 1) {
             continue;
@@ -7515,6 +7534,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             h0,
             norm_gate,
             norm_w,
+            batch_size,
             hk,
             hv,
             key_dim,
@@ -8605,7 +8625,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             plan.out, x, gate->inputs()[1], gate->inputs()[2], gate->inputs()[3],
             up->inputs()[1], up->inputs()[2], up->inputs()[3], std::nullopt, std::nullopt,
             0, static_cast<uint32_t>(plan.out.shape(-1)), static_cast<uint32_t>(x.shape(-1)),
-            false, std::move(replay)});
+            false, 0u, std::move(replay)});
       }
     }
     const bool swiglu_trace =
@@ -8762,6 +8782,94 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         return false;
       };
+      // Match Arange(0, M, 1) -> {Reshape, ExpandDims, Broadcast}* where every
+      // Broadcast only expands trailing unit axes strictly right of all non-unit
+      // axes of its input, proving flat element a[batch] == batch / out_div for
+      // all 0 <= batch < index_count (covers both B>=2 SwitchGLU unsorted
+      // Broadcast(Reshape(Arange(0,B,1),(B,1,1)),(B,1,top_k)) with div=top_k
+      // and sorted identity Arange(0,M,1) with div=1).
+      auto is_div_arange_lhs = [&](const array& a, uint32_t& out_div,
+                                   int64_t& out_m) -> bool {
+        out_div = 0u;
+        out_m = 0;
+        std::vector<const array*> chain;
+        const array* cur = &a;
+        const array* arange_node = nullptr;
+        for (int hop = 0; hop < 4; ++hop) {
+          const array* tn = lookup(*cur);
+          if (tn == nullptr) {
+            return false;
+          }
+          if (is_op(tn, typeid(Broadcast)) || is_op(tn, typeid(Reshape)) ||
+              is_op(tn, typeid(ExpandDims))) {
+            if (tn->inputs().size() != 1) {
+              return false;
+            }
+            chain.push_back(tn);
+            cur = &tn->inputs()[0];
+            continue;
+          }
+          if (is_op(tn, typeid(Arange)) && tn->dtype() == uint32 &&
+              tn->size() >= 1) {
+            const auto [st, sp, step] =
+                static_cast<const Arange&>(tn->primitive()).state();
+            if (st == 0.0 && step == 1.0) {
+              arange_node = tn;
+              break;
+            }
+          }
+          return false;
+        }
+        if (arange_node == nullptr) {
+          return false;
+        }
+        uint64_t div = 1u;
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+          const array* tn = *it;
+          if (!is_op(tn, typeid(Broadcast))) {
+            continue;
+          }
+          const array& inp = tn->inputs()[0];
+          const int rank = tn->ndim();
+          const int pad = rank - inp.ndim();
+          if (pad < 0) {
+            return false;
+          }
+          int last_non1 = -1;
+          for (int ax = 0; ax < rank; ++ax) {
+            int64_t d_in = (ax < pad) ? 1 : inp.shape(ax - pad);
+            if (d_in > 1) {
+              last_non1 = ax;
+            }
+          }
+          uint64_t factor = 1u;
+          for (int ax = 0; ax < rank; ++ax) {
+            int64_t d_in = (ax < pad) ? 1 : inp.shape(ax - pad);
+            int64_t d_out = tn->shape(ax);
+            if (d_in == 1 && d_out > 1) {
+              if (last_non1 >= 0 && ax <= last_non1) {
+                return false;
+              }
+              factor *= static_cast<uint64_t>(d_out);
+            } else if (d_in != d_out) {
+              return false;
+            }
+          }
+          div *= factor;
+          if (div == 0u || div > std::numeric_limits<uint32_t>::max()) {
+            return false;
+          }
+        }
+        const int64_t m_leaf = static_cast<int64_t>(arange_node->size());
+        if (static_cast<uint64_t>(m_leaf) * div !=
+            static_cast<uint64_t>(a.size())) {
+          return false;
+        }
+        out_div = static_cast<uint32_t>(div);
+        out_m = m_leaf;
+        return true;
+      };
+
       for (const auto& plan : swiglu_plans) {
         if (state->gemv_roles.find(plan.out.id()) != nullptr ||
             state->gather_swiglu_roles.find(plan.out.id()) != nullptr ||
@@ -8826,15 +8934,11 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const bool const_zero_lhs =
             is_const_zero_lhs(lhs_g, arange_g) &&
             is_const_zero_lhs(lhs_u, arange_u);
-        // f16 folds only lhs pairs that are provably identical in
-        // content (const-zero decode lhs, or two equal Arange leaves):
-        // the eager f16 gather for a distinct index array picks a
-        // different kernel family whose reduction order does not match
-        // this kernel, so folding those would not be bit-exact. bf16
-        // keeps the existing identical-lhs form.
-        if (!const_zero_lhs &&
-            (swiglu_dt == float16 ? !lhs_same(lhs_g, lhs_u)
-                                  : lhs_g.id() != lhs_u.id())) {
+        // Fold only lhs pairs that are provably identical in content (same
+        // array id, const-zero decode lhs, or two equal Arange view chains).
+        // SwitchGLU builds gate/up lhs independently as two equal Arange/
+        // Broadcast chains whose array ids differ for B >= 2.
+        if (!const_zero_lhs && !lhs_same(lhs_g, lhs_u)) {
           continue;
         }
         const int64_t k_dim = x.shape(-1);
@@ -8842,8 +8946,21 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const int64_t index_count = rhs.size();
         if (k_dim < 64 || (k_dim % 64) != 0 || n_dim < 8 || (n_dim % 8) != 0 ||
             index_count < 1 ||
+            static_cast<int64_t>(lhs_g.size()) != index_count ||
+            static_cast<int64_t>(lhs_u.size()) != index_count ||
             static_cast<int64_t>(gate->size()) != index_count * n_dim) {
           continue;
+        }
+        uint32_t lhs_div_stride = 0u;
+        if (!const_zero_lhs) {
+          uint32_t div_g = 0u, div_u = 0u;
+          int64_t m_g = 0, m_u = 0;
+          if (is_div_arange_lhs(lhs_g, div_g, m_g) &&
+              is_div_arange_lhs(lhs_u, div_u, m_u) &&
+              div_g > 0u && div_g == div_u && m_g == m_u &&
+              static_cast<int64_t>(x.size()) >= m_g * k_dim) {
+            lhs_div_stride = div_g;
+          }
         }
         const Device* dev = stream_device(plan.out);
         if (dev == nullptr) {
@@ -8993,7 +9110,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             cur = &tn->inputs()[0];
           }
         };
-        if (const_zero_lhs) {
+        if (const_zero_lhs || lhs_div_stride > 0u) {
           maybe_skip_const_zero_chain(lhs_g);
           if (lhs_u.id() != lhs_g.id()) {
             maybe_skip_const_zero_chain(lhs_u);
@@ -9031,12 +9148,15 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             up_w,
             up_s,
             up_b,
-            const_zero_lhs ? std::optional<array>{} : std::optional<array>{lhs_g},
+            (const_zero_lhs || lhs_div_stride > 0u)
+                ? std::optional<array>{}
+                : std::optional<array>{lhs_g},
             rhs,
             static_cast<uint32_t>(index_count),
             static_cast<uint32_t>(n_dim),
             static_cast<uint32_t>(k_dim),
             const_zero_lhs,
+            lhs_div_stride,
             std::move(replay),
             GatherQmmSwigluFold::State::pending});
       }
@@ -16120,6 +16240,8 @@ bool dispatch_gather_qmm_swiglu_fold(
   uint32_t lhs_off = 0u;
   if (fold.lhs_const_zero) {
     flags |= 2u;
+  } else if (fold.lhs_div_stride > 0u) {
+    flags |= 8u;
   } else {
     if (!fold.lhs || fold.lhs->data_shared_ptr() == nullptr ||
         (fold.lhs->offset() % 4u) != 0u) {
@@ -16157,7 +16279,15 @@ bool dispatch_gather_qmm_swiglu_fold(
   }
   auto& encoder = get_command_encoder(stream);
   const auto& caps = encoder.device().capabilities();
+  const bool swiglu_f16 = node.dtype() == float16;
+  if (swiglu_f16) {
+    const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_SWIGLU_F16");
+    if (env != nullptr && env[0] == 0x30 && env[1] == 0x00) {
+      return false;
+    }
+  }
   if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+      (swiglu_f16 && !caps.shader_float16) ||
       (caps.subgroup_size != 32u && caps.subgroup_size_32_admitted_max_wg < 256u) ||
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u ||
       caps.max_compute_work_group_invocations < 256u ||
@@ -16174,7 +16304,7 @@ bool dispatch_gather_qmm_swiglu_fold(
   encoder.add_temporary(us);
   encoder.add_temporary(ub);
   encoder.add_temporary(rhs);
-  if (!fold.lhs_const_zero) {
+  if (!fold.lhs_const_zero && fold.lhs_div_stride == 0u) {
     encoder.add_temporary(*lhs_ptr);
   }
   ComputeParams params{};
@@ -16185,6 +16315,7 @@ bool dispatch_gather_qmm_swiglu_fold(
   params.matrix_n = fold.n_dim;
   params.matrix_k = fold.k_dim;
   params.flags = flags;
+  params.dims = fold.lhs_div_stride;
   params.shape[0] = fold.index_count;
   params.shape[1] = static_cast<uint32_t>(gs.offset() / 2u);
   params.shape[2] = static_cast<uint32_t>(gb.offset() / 2u);
@@ -16192,6 +16323,95 @@ bool dispatch_gather_qmm_swiglu_fold(
   params.in_strides[0] = static_cast<uint32_t>(ub.offset() / 2u);
   params.in_strides[1] = lhs_off;
   params.out_strides[0] = static_cast<uint32_t>(rhs.offset() / 4u);
+  const uint32_t wgs = static_cast<uint32_t>(total_wgs);
+
+  // Active-expert duplicate grouping for multi-token MoE decode (16..128
+  // expert slots, e.g. B=2..16 at top_k=8): packs colliding rhs_index experts
+  // into groups of 1..4 tokens so gate_w[e] + up_w[e] + scales/biases stream
+  // ONCE per active expert group. 0-ULP bit-exact to GatherQmmQ4W2R2S8Swiglu*.
+  // Default ON; MLX_OMARCHY_GATHER_QMM_SWIGLU_GROUP4=0 disables.
+  constexpr uint32_t kSwigluGroup4SharedBytes = 128u * 3u * 4u;
+  const char* g4_env = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU_GROUP4");
+  const bool g4_enabled =
+      (g4_env == nullptr || g4_env[0] == '\0' || std::strcmp(g4_env, "0") != 0);
+  const bool g4_sg32_ok = caps.subgroup_size_fixed_32 ||
+      caps.subgroup_size_32_admitted_max_wg >= 256u;
+  const bool use_group4 = g4_enabled && !fold.lhs_const_zero &&
+      fold.index_count >= 16u && fold.index_count <= 128u && g4_sg32_ok &&
+      caps.max_compute_shared_memory_size >= kSwigluGroup4SharedBytes;
+  if (use_group4) {
+    const auto& hw = encoder.device().hardware_capabilities();
+    omarchy::capsim::require_backed(
+        encoder.device(),
+        caps,
+        true,
+        swiglu_f16 ? "GatherQmmQ4W2Group4SwigluF16"
+                   : "GatherQmmQ4W2Group4SwigluBF16",
+        swiglu_f16
+            ? "storage_buffer_16bit+shader_float16+fixed_sg32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shared_memory>=1536"
+            : "storage_buffer_16bit+shader_int16+fixed_sg32||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]+max_wg>=256+shared_memory>=1536",
+        hw.storage_buffer_16bit_access &&
+            (swiglu_f16 ? hw.shader_float16 : hw.shader_int16) &&
+            (hw.subgroup_size_fixed_32 ||
+             hw.subgroup_size_32_admitted_max_wg >= 256u) &&
+            (hw.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
+            hw.max_compute_work_group_invocations >= 256u &&
+            hw.max_compute_work_group_size[0] >= 256u &&
+            hw.max_compute_shared_memory_size >= kSwigluGroup4SharedBytes);
+    array group_table(
+        Shape{static_cast<int>(1u + 10u * fold.index_count)}, uint32, nullptr, {});
+    array::Flags gt_flags;
+    gt_flags.contiguous = true;
+    gt_flags.row_contiguous = true;
+    gt_flags.col_contiguous = true;
+    group_table.set_data(
+        mlx::core::allocator::malloc(group_table.nbytes()),
+        group_table.size(),
+        Strides{1},
+        gt_flags,
+        0);
+    encoder.add_temporary(group_table);
+    ComputeParams p1_params{};
+    p1_params.shape[0] = fold.index_count;
+    p1_params.in_strides[0] = lhs_off;
+    p1_params.out_strides[0] = static_cast<uint32_t>(rhs.offset() / 4u);
+    if (fold.lhs_div_stride > 0u) {
+      p1_params.dims = fold.lhs_div_stride;
+    } else if ((flags & 4u) != 0u) {
+      p1_params.dims = 0xFFFFFFFEu;
+    } else {
+      p1_params.dims = 0u;
+    }
+    std::array<ComputeBinding, 3> p1_bindings{
+        binding(*lhs_ptr), binding(rhs), binding(group_table)};
+    encoder.dispatch_compute(
+        ComputeKernel::GatherQmmExpertGroup4,
+        p1_bindings,
+        p1_params,
+        1u,
+        1u,
+        1u);
+    std::array<ComputeBinding, 9> p2_bindings{
+        binding(x),
+        binding(gw),
+        binding(gs),
+        binding(gb),
+        binding(uw),
+        binding(us),
+        binding(ub),
+        binding(group_table),
+        binding(node)};
+    encoder.dispatch_compute(
+        swiglu_f16 ? ComputeKernel::GatherQmmQ4W2Group4SwigluF16
+                   : ComputeKernel::GatherQmmQ4W2Group4SwigluBF16,
+        p2_bindings,
+        params,
+        std::min(wgs, kMaxComputeGroupCountX),
+        1u,
+        (wgs + kMaxComputeGroupCountX - 1u) / kMaxComputeGroupCountX);
+    return true;
+  }
+
   std::array<ComputeBinding, 10> bindings{
       binding(x),
       binding(gw),
@@ -16203,17 +16423,6 @@ bool dispatch_gather_qmm_swiglu_fold(
       binding(*lhs_ptr),
       binding(rhs),
       binding(node)};
-  const uint32_t wgs = static_cast<uint32_t>(total_wgs);
-  // f16 twin keeps the same bindings/params layout (all u16 offsets are
-  // dtype-agnostic). Default-on for f16; MLX_OMARCHY_GATHER_SWIGLU_F16=0 is
-  // the kill switch (0-ULP vs unfused either way, so this only moves speed).
-  const bool swiglu_f16 = node.dtype() == float16;
-  if (swiglu_f16) {
-    const char* env = omarchy::env_str("MLX_OMARCHY_GATHER_SWIGLU_F16");
-    if (env != nullptr && env[0] == 0x30 && env[1] == 0x00) {
-      return false;
-    }
-  }
   encoder.dispatch_compute(
       swiglu_f16 ? ComputeKernel::GatherQmmQ4W2R2S8SwigluF16
                  : ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16,
@@ -17032,9 +17241,13 @@ bool dispatch_gdn_eager_conv_fold(
       !is_dense_ready(h0) || !is_dense_ready(ng) || !is_dense_ready(nw)) {
     return false;
   }
+  const uint64_t total_heads =
+      static_cast<uint64_t>(fold.batch_size) * static_cast<uint64_t>(fold.hv);
   const uint64_t h0_off = static_cast<uint64_t>(h0.offset() / 4u);
   const uint64_t max32 = std::numeric_limits<uint32_t>::max();
-  if ((h0_off % 4u) != 0u || h0_off > max32) {
+  if (total_heads == 0u || total_heads > kMaxComputeGroupCountX ||
+      (h0_off % 4u) != 0u || h0_off > max32 ||
+      h0_off + total_heads * 16384u > max32) {
     return false;
   }
   auto& encoder = get_command_encoder(stream);
@@ -17065,7 +17278,10 @@ bool dispatch_gdn_eager_conv_fold(
   array& hf = fold.hf_out;
   hf.set_data(mlx::core::allocator::malloc(hf.nbytes()));
   array cso_tmp(
-      Shape{1, 3, static_cast<int>(fold.conv_dim)}, bfloat16, nullptr, {});
+      Shape{static_cast<int>(fold.batch_size), 3, static_cast<int>(fold.conv_dim)},
+      bfloat16,
+      nullptr,
+      {});
   array& cso = fold.conv_state_out ? *fold.conv_state_out : cso_tmp;
   cso.set_data(mlx::core::allocator::malloc(cso.nbytes()));
 
@@ -17096,11 +17312,11 @@ bool dispatch_gdn_eager_conv_fold(
   params.aux_offset = static_cast<uint32_t>(b_in.offset() / 2u);
   params.matrix_m = 128u;
   params.matrix_n = 128u;
-  params.matrix_k = fold.hv;
+  params.matrix_k = static_cast<uint32_t>(total_heads);
   params.flags = 8u | (fold.a_log_f32 ? 512u : 0u) |
       (fold.sigmoid_gate ? 1024u : 0u);
   params.alpha = fold.norm_eps;
-  params.dims = 1u;
+  params.dims = fold.batch_size;
   params.shape[0] = static_cast<uint32_t>(a_in.offset() / 2u);
   params.shape[1] = static_cast<uint32_t>(h0_off);
   params.shape[2] = static_cast<uint32_t>(hf.offset() / 4u);
@@ -17139,7 +17355,7 @@ bool dispatch_gdn_eager_conv_fold(
       gdn_conv_kernel,
       bindings,
       params,
-      fold.hv,
+      static_cast<uint32_t>(total_heads),
       1u,
       1u);
 

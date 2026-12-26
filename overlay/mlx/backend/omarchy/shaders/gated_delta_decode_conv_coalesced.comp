@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT
 //
 // Coalesced-state fused GDN decode conv + gated-delta + gated-RMSNorm kernel
-// (Dk == Dv == 128, bf16 qkv/gates/out, f32 state, K == 4, B == 1; 1024 threads,
+// (Dk == Dv == 128, bf16 qkv/gates/out, f32 state, K == 4, B >= 1; 1024 threads,
 // 32 subgroups x 32 lanes = 4 Dv rows per subgroup).
 //
 // Eliminates the 512-byte inter-lane stride and 128-register live state tile
@@ -138,25 +138,27 @@ float tree_reduce32(float v) {
 #endif
 }
 
-uint16_t gdn_conv_channel(uint channel) {
+uint16_t gdn_conv_channel(uint batch_idx, uint channel) {
   const uint km1 = params.lhs_size;
   const uint channels = params.reduce_size;
+  const uint s_batch = batch_idx * km1 * channels;
+  const uint x_batch = batch_idx * channels;
   float accumulator = 0.0;
   if (params.operation == 4u && km1 == 3u) {
     uint wb = params.aux_size + channel * 4u;
-    uint sb = params.lhs_offset + channel;
+    uint sb = params.lhs_offset + s_batch + channel;
     accumulator += bf16_load(conv_state.v[sb]) * bf16_load(conv_w.v[wb]);
     accumulator += bf16_load(conv_state.v[sb + channels]) *
         bf16_load(conv_w.v[wb + 1u]);
     accumulator += bf16_load(conv_state.v[sb + 2u * channels]) *
         bf16_load(conv_w.v[wb + 2u]);
-    accumulator += bf16_load(conv_x.v[params.rhs_offset + channel]) *
+    accumulator += bf16_load(conv_x.v[params.rhs_offset + x_batch + channel]) *
         bf16_load(conv_w.v[wb + 3u]);
   } else {
     for (uint tap = 0u; tap < params.operation; ++tap) {
       float value = tap < km1
-          ? bf16_load(conv_state.v[params.lhs_offset + tap * channels + channel])
-          : bf16_load(conv_x.v[params.rhs_offset + channel]);
+          ? bf16_load(conv_state.v[params.lhs_offset + s_batch + tap * channels + channel])
+          : bf16_load(conv_x.v[params.rhs_offset + x_batch + channel]);
       accumulator += value *
           bf16_load(conv_w.v[params.aux_size + channel * params.operation + tap]);
     }
@@ -180,24 +182,28 @@ uint16_t gdn_conv_qk_norm(uint16_t activated, float sum_squares, uint scale_bits
   return gdn_conv_bf16_store(normed * scale);
 }
 
-void gdn_conv_state_out(uint channel) {
+void gdn_conv_state_out(uint batch_idx, uint channel) {
   const uint km1 = params.lhs_size;
   const uint channels = params.reduce_size;
+  const uint s_batch = batch_idx * km1 * channels;
+  const uint x_batch = batch_idx * channels;
   for (uint r = 0u; r + 1u < km1; ++r) {
-    conv_state_out.v[params.out_strides[0] + r * channels + channel] =
-        conv_state.v[params.lhs_offset + (r + 1u) * channels + channel];
+    conv_state_out.v[params.out_strides[0] + s_batch + r * channels + channel] =
+        conv_state.v[params.lhs_offset + s_batch + (r + 1u) * channels + channel];
   }
-  conv_state_out.v[params.out_strides[0] + (km1 - 1u) * channels + channel] =
-      conv_x.v[params.rhs_offset + channel];
+  conv_state_out.v[params.out_strides[0] + s_batch + (km1 - 1u) * channels + channel] =
+      conv_x.v[params.rhs_offset + x_batch + channel];
 }
 
 #ifdef GDN_SG32_FAST
 // Fused conv + conv_state_out for K==4 (km1==3): loads conv_state[0..2],
 // conv_x, and conv_w[0..3] once up front, writes shifted conv_state_out from
 // registers (zero redundant global loads/waits), and computes bit-exact SiLU.
-uint16_t gdn_conv_channel_and_state(uint channel, bool write_state) {
+uint16_t gdn_conv_channel_and_state(uint batch_idx, uint channel, bool write_state) {
   const uint km1 = params.lhs_size;
   const uint channels = params.reduce_size;
+  const uint s_batch = batch_idx * km1 * channels;
+  const uint x_batch = batch_idx * channels;
 #ifdef GDN_POW2_TRIM
   // Host guarantees K==4 (operation==4, km1==3) when GDN_POW2_TRIM is active.
   {
@@ -205,17 +211,17 @@ uint16_t gdn_conv_channel_and_state(uint channel, bool write_state) {
   if (params.operation == 4u && km1 == 3u) {
 #endif
     uint wb = params.aux_size + channel * 4u;
-    uint sb = params.lhs_offset + channel;
+    uint sb = params.lhs_offset + s_batch + channel;
     uint16_t s0_b = conv_state.v[sb];
     uint16_t s1_b = conv_state.v[sb + channels];
     uint16_t s2_b = conv_state.v[sb + 2u * channels];
-    uint16_t x_b = conv_x.v[params.rhs_offset + channel];
+    uint16_t x_b = conv_x.v[params.rhs_offset + x_batch + channel];
     uint16_t w0_b = conv_w.v[wb];
     uint16_t w1_b = conv_w.v[wb + 1u];
     uint16_t w2_b = conv_w.v[wb + 2u];
     uint16_t w3_b = conv_w.v[wb + 3u];
     if (write_state) {
-      uint ob = params.out_strides[0] + channel;
+      uint ob = params.out_strides[0] + s_batch + channel;
       conv_state_out.v[ob] = s1_b;
       conv_state_out.v[ob + channels] = s2_b;
       conv_state_out.v[ob + 2u * channels] = x_b;
@@ -233,9 +239,9 @@ uint16_t gdn_conv_channel_and_state(uint channel, bool write_state) {
     return gdn_conv_bf16_store(silu);
   }
 #ifndef GDN_POW2_TRIM
-  uint16_t act = gdn_conv_channel(channel);
+  uint16_t act = gdn_conv_channel(batch_idx, channel);
   if (write_state) {
-    gdn_conv_state_out(channel);
+    gdn_conv_state_out(batch_idx, channel);
   }
   return act;
 #endif
@@ -250,7 +256,7 @@ float gdn_compute_beta_from_b(float b_in) {
 
 float gdn_compute_g_from_a(uint head, float a_in) {
 #ifdef GDN_POW2_TRIM
-  uint ph = head;
+  uint ph = head & (params.in_strides[2] - 1u);
 #else
   uint ph = head % params.in_strides[2];
 #endif
@@ -373,7 +379,7 @@ vec2 gdn_compute_gates(uint head) {
     beta = bf16_load(bf16_store(beta_f));
     float a_in = bf16_load(g_buf.v[params.shape[0] + head]);
 #ifdef GDN_POW2_TRIM
-    uint ph = head;
+    uint ph = head & (params.in_strides[2] - 1u);
 #else
     uint ph = head % params.in_strides[2];
 #endif
@@ -418,18 +424,22 @@ void main() {
   uint sg = tid >> 5u;
   uint lane = tid & 31u;
 
-  uint khead = head;
+  uint hv_b = params.in_strides[2];
 #ifdef GDN_POW2_TRIM
+  uint hv_shift = uint(findLSB(hv_b));
+  uint batch_idx = head >> hv_shift;
+  uint ph = head & (hv_b - 1u);
   uint gqa_shift = (params.in_strides[3] != 0u)
-      ? (uint(findLSB(params.in_strides[2])) -
-         uint(findLSB(params.in_strides[3])))
+      ? (hv_shift - uint(findLSB(params.in_strides[3])))
       : 0u;
-  khead = head >> gqa_shift;
+  uint lkh = ph >> gqa_shift;
 #else
+  uint batch_idx = head / hv_b;
+  uint ph = head - batch_idx * hv_b;
+  uint lkh = ph;
   if (params.in_strides[3] != 0u) {
-    uint hv_b = params.in_strides[2];
     uint hk_b = params.in_strides[3];
-    khead = (head / hv_b) * hk_b + (head % hv_b) / (hv_b / hk_b);
+    lkh = ph / (hv_b / hk_b);
   }
 #endif
 
@@ -477,24 +487,22 @@ void main() {
     const uint c = tid & 127u;
     bool lead = true;
 #ifdef GDN_POW2_TRIM
-    lead = (head & ((1u << gqa_shift) - 1u)) == 0u;
+    lead = (ph & ((1u << gqa_shift) - 1u)) == 0u;
 #else
     if (params.in_strides[3] != 0u) {
-      lead = (head % params.in_strides[2]) %
-              (params.in_strides[2] / params.in_strides[3]) ==
-          0u;
+      lead = (ph % (hv_b / params.in_strides[3])) == 0u;
     }
 #endif
     const bool is_slice0 = (row_base == 0u);
-    uint ch = (tid < 128u) ? (khead * 128u + c)
-                           : (key_dim + khead * 128u + c);
-    act_val = gdn_conv_channel_and_state(ch, lead && is_slice0);
+    uint ch = (tid < 128u) ? (lkh * 128u + c)
+                           : (key_dim + lkh * 128u + c);
+    act_val = gdn_conv_channel_and_state(batch_idx, ch, lead && is_slice0);
     float v_act = bf16_load(act_val);
     s_norm_buf[tid] = v_act * v_act;
     if (tid < 128u) {
       // act_val keeps the q conv result for the QK-norm stage below.
       uint16_t v_val = gdn_conv_channel_and_state(
-          2u * key_dim + head * 128u + c, is_slice0);
+          batch_idx, 2u * key_dim + ph * 128u + c, is_slice0);
       sv[c] = bf16_load(v_val);
     }
   }
@@ -504,28 +512,26 @@ void main() {
     const uint c = tid & 127u;
     bool lead = true;
 #ifdef GDN_POW2_TRIM
-    lead = (head & ((1u << gqa_shift) - 1u)) == 0u;
+    lead = (ph & ((1u << gqa_shift) - 1u)) == 0u;
 #else
     if (params.in_strides[3] != 0u) {
-      lead = (head % params.in_strides[2]) %
-              (params.in_strides[2] / params.in_strides[3]) ==
-          0u;
+      lead = (ph % (hv_b / params.in_strides[3])) == 0u;
     }
 #endif
 #ifdef GDN_SG32_FAST
     uint ch;
     bool write_state;
     if (tid < 128u) {
-      ch = khead * 128u + c;
+      ch = lkh * 128u + c;
       write_state = lead;
     } else if (tid < 256u) {
-      ch = key_dim + khead * 128u + c;
+      ch = key_dim + lkh * 128u + c;
       write_state = lead;
     } else {
-      ch = 2u * key_dim + head * 128u + c;
+      ch = 2u * key_dim + ph * 128u + c;
       write_state = true;
     }
-    act_val = gdn_conv_channel_and_state(ch, write_state);
+    act_val = gdn_conv_channel_and_state(batch_idx, ch, write_state);
     float v_act = bf16_load(act_val);
     if (tid < 256u) {
       s_norm_buf[tid] = v_act * v_act;
@@ -534,26 +540,26 @@ void main() {
     }
 #else
     if (tid < 128u) {
-      const uint ch = khead * 128u + c;
-      act_val = gdn_conv_channel(ch);
+      const uint ch = lkh * 128u + c;
+      act_val = gdn_conv_channel(batch_idx, ch);
       float qv = bf16_load(act_val);
       s_norm_buf[c] = qv * qv;
       if (lead) {
-        gdn_conv_state_out(ch);
+        gdn_conv_state_out(batch_idx, ch);
       }
     } else if (tid < 256u) {
-      const uint ch = key_dim + khead * 128u + c;
-      act_val = gdn_conv_channel(ch);
+      const uint ch = key_dim + lkh * 128u + c;
+      act_val = gdn_conv_channel(batch_idx, ch);
       float kv = bf16_load(act_val);
       s_norm_buf[128u + c] = kv * kv;
       if (lead) {
-        gdn_conv_state_out(ch);
+        gdn_conv_state_out(batch_idx, ch);
       }
     } else {
-      const uint ch = 2u * key_dim + head * 128u + c;
-      act_val = gdn_conv_channel(ch);
+      const uint ch = 2u * key_dim + ph * 128u + c;
+      act_val = gdn_conv_channel(batch_idx, ch);
       sv[c] = bf16_load(act_val);
-      gdn_conv_state_out(ch);
+      gdn_conv_state_out(batch_idx, ch);
     }
 #endif
   }

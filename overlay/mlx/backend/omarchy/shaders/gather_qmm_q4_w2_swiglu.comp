@@ -99,10 +99,11 @@ layout(push_constant) uniform Params {
   uint matrix_m;
   uint matrix_n;       // N (multiple of 8)
   uint matrix_k;       // K (multiple of 64)
-  uint flags;          // bit 1 (2u): lhs == 0 constant; bit 2 (4u): lhs broadcast scalar
+  uint flags;          // bit 1 (2u): lhs == 0 constant; bit 2 (4u): lhs broadcast scalar;
+                       // bit 3 (8u): lhs = batch / params.dims
   float alpha;
   float beta;
-  uint dims;
+  uint dims;           // lhs_div_stride when (flags & 8u) != 0u
   uint shape[4];       // [0]=index_count, [1]=gate_s u16 off, [2]=gate_b u16 off, [3]=up_s u16 off
   uint in_strides[4];  // [0]=up_b u16 off, [1]=lhs u32 off
   uint out_strides[4]; // [0]=rhs u32 off
@@ -156,9 +157,11 @@ void main() {
   uint col_count = (col0 < n) ? min(uint(ROWS_PER_SG), n - col0) : 0u;
   uint lhs = ((params.flags & 2u) != 0u)
       ? 0u
-      : (((params.flags & 4u) != 0u)
-             ? lhs_index.values[params.in_strides[1]]
-             : lhs_index.values[params.in_strides[1] + batch]);
+      : (((params.flags & 8u) != 0u)
+             ? (batch / params.dims)
+             : (((params.flags & 4u) != 0u)
+                    ? lhs_index.values[params.in_strides[1]]
+                    : lhs_index.values[params.in_strides[1] + batch]));
   uint rhs = rhs_index.values[params.out_strides[0] + batch];
 
   uint pairs_per_row = k >> 4u;
