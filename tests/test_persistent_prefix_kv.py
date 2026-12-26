@@ -1,6 +1,9 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
 import os
+import struct
+from hashlib import sha256
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -51,6 +54,65 @@ def test_disk_budget_and_corrupt_checkpoint_fall_back(tmp_path):
         assert store.fetch([2, 4])[1] == [4]
         next(tmp_path.glob("*.safetensors")).write_bytes(b"malformed")
         assert store.fetch([2, 4]) == (None, [2, 4])
+
+
+def test_resume_uses_existing_filename_index_and_falls_back(tmp_path, monkeypatch):
+    # Write prior-format files directly; no manifest or raw tokens on disk.
+    tag = sha256(b"model-a").hexdigest()
+
+    def checkpoint(tokens, value):
+        data = struct.pack(f"<{len(tokens)}I", *tokens)
+        path = tmp_path / f"kv1-{tag}-{len(tokens)}-{sha256(data).hexdigest()}.safetensors"
+        cache_module.save_prompt_cache(str(path), make_cache(value))
+        return path
+
+    shorter = checkpoint([1, 2], 3)
+    longest = checkpoint([1, 2, 3], 5)
+    checkpoint([4, 5], 7)  # Same length as shorter, different digest.
+    longest.write_bytes(b"corrupt")
+    (tmp_path / f"kv1-{tag}-9oops-invalid.safetensors").touch()
+    os.utime(shorter, ns=(1, 1))
+
+    class Prompt(list):
+        def __init__(self, tokens):
+            super().__init__(tokens)
+            self.slices = []
+
+        def __getitem__(self, index):
+            if isinstance(index, slice):
+                self.slices.append(index)
+            return super().__getitem__(index)
+
+    with PrefixKVStore(tmp_path, "model-a") as store:
+        def no_glob(*args, **kwargs):
+            raise AssertionError("resume must not enumerate the directory")
+
+        monkeypatch.setattr(Path, "glob", no_glob)
+        prompt = Prompt([1, 2, 3, 4])
+        restored, rest = store.fetch(prompt)
+        assert rest == [3, 4]
+        assert restored[0].state[0].tolist() == make_cache(3)[0].state[0].tolist()
+        assert prompt.slices == [slice(None, 3), slice(2, None)]
+        assert shorter.stat().st_mtime_ns > 1
+        assert store.fetch(prompt, min_prefix=2) == (None, prompt)
+
+
+def test_checkpoint_catalog_stops_probing_evicted_paths(tmp_path, monkeypatch):
+    with PrefixKVStore(tmp_path, "model-a", max_entries=1) as store:
+        store.put([1], make_cache(2))
+        store.put([1, 2], make_cache(3))
+        load = cache_module.load_prompt_cache
+        loads = []
+
+        def record_load(path):
+            loads.append(Path(path))
+            return load(path)
+
+        monkeypatch.setattr(cache_module, "load_prompt_cache", record_load)
+        assert store.fetch([1, 3]) == (None, [1, 3])
+        assert not loads
+        assert store.fetch([1, 2, 3])[1] == [3]
+        assert loads == list(tmp_path.glob("*.safetensors"))
 
 
 def test_cache_directory_is_private_and_has_one_writer(tmp_path):

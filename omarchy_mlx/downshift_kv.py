@@ -214,7 +214,10 @@ class DownshiftCache(AllotropeCache):
 
 
 class PrefixKVStore:
-    """Bounded, lossless MLX-LM prefix checkpoints in a private single-worker directory."""
+    """Bounded MLX-LM checkpoints, indexed once under the single-worker lock.
+
+    Only the owning store may add or evict files while the directory is locked.
+    """
 
     def __init__(self, directory, namespace, *, max_entries=8, max_bytes=8 << 30):
         self.directory = Path(directory)
@@ -231,6 +234,12 @@ class PrefixKVStore:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             for temporary in self.directory.glob(".kv1-*.tmp.safetensors"):
                 temporary.unlink()
+            self._digests: dict[int, set[str]] = {}
+            for path in self.directory.glob(f"kv1-{self.tag}-*.safetensors"):
+                key = self._checkpoint_key(path)
+                if key is not None:
+                    count, digest = key
+                    self._digests.setdefault(count, set()).add(digest)
         except BaseException:
             self.close()
             raise
@@ -244,34 +253,68 @@ class PrefixKVStore:
     def _path(self, count, digest):
         return self.directory / f"kv1-{self.tag}-{count}-{digest}.safetensors"
 
+    def _checkpoint_key(self, path):
+        prefix = f"kv1-{self.tag}-"
+        if not path.name.startswith(prefix):
+            return None
+        count, _, digest = path.stem[len(prefix):].partition("-")
+        if not count.isascii() or not count.isdecimal():
+            return None
+        size = int(count)
+        if str(size) != count or len(digest) != 64 or any(
+            ch not in "0123456789abcdef" for ch in digest
+        ):
+            return None
+        return size, digest
+
+    def _forget(self, count, digest):
+        digests = self._digests.get(count)
+        if digests is not None:
+            digests.discard(digest)
+            if not digests:
+                del self._digests[count]
+
     @staticmethod
-    def _hash(tokens):
+    def _pack_tokens(tokens):
         packed = array("I", tokens)
         if sys.byteorder != "little":
             packed.byteswap()
-        return sha256(packed)
+        return packed
+
+    def _candidates(self, tokens, min_prefix):
+        lengths = sorted(count for count in self._digests if min_prefix < count < len(tokens))
+        if not lengths:
+            return []
+        # Copy/pack once, then hash only the newly covered tokens at each
+        # checkpoint boundary. Digests remain compatible with existing files.
+        packed = self._pack_tokens(tokens[:lengths[-1]])
+        data = memoryview(packed).cast("B")
+        hashed = sha256()
+        matches = []
+        start = 0
+        for count in lengths:
+            end = count * packed.itemsize
+            hashed.update(data[start:end])
+            digest = hashed.hexdigest()
+            if digest in self._digests[count]:
+                matches.append((count, digest))
+            start = end
+        return matches
 
     def fetch(self, tokens, min_prefix=0):
         from mlx_lm.models.cache import load_prompt_cache
 
         from omarchy_mlx.mflashkv_io import drop_file_pages
 
-        lengths = {
-            int(path.name.split("-")[2])
-            for path in self.directory.glob(f"kv1-{self.tag}-[0-9]*-*.safetensors")
-        }
-        for count in sorted(lengths, reverse=True):
-            if not min_prefix < count < len(tokens):
-                continue
-            path = self._path(count, self._hash(tokens[:count]).hexdigest())
-            if not path.is_file():
-                continue
+        for count, digest in reversed(self._candidates(tokens, min_prefix)):
+            path = self._path(count, digest)
             try:
                 cache = load_prompt_cache(str(path))
                 mx.eval([layer.state for layer in cache])
-                drop_file_pages(path)
-                path.touch()
+                drop_file_pages(path, touch=True)
                 return cache, tokens[count:]
+            except FileNotFoundError:
+                self._forget(count, digest)
             except (OSError, ValueError, RuntimeError, KeyError) as exc:
                 logging.warning("Prefix KV restore failed: %s", exc)
         return None, tokens
@@ -281,7 +324,8 @@ class PrefixKVStore:
 
         from omarchy_mlx.mflashkv_io import drop_file_pages
 
-        path = self._path(len(tokens), self._hash(tokens).hexdigest())
+        count, digest = len(tokens), sha256(self._pack_tokens(tokens)).hexdigest()
+        path = self._path(count, digest)
         if path.is_file() or sum(layer.nbytes for layer in cache) > self.max_bytes:
             return
         temporary = None
@@ -302,8 +346,12 @@ class PrefixKVStore:
                 if remaining < self.max_entries and total <= self.max_bytes:
                     break
                 old.unlink()
+                key = self._checkpoint_key(old)
+                if key is not None:
+                    self._forget(*key)
                 total -= info.st_size
             temporary.replace(path)
+            self._digests.setdefault(count, set()).add(digest)
         except (OSError, ValueError, RuntimeError) as exc:
             logging.warning("Prefix KV checkpoint failed: %s", exc)
         finally:

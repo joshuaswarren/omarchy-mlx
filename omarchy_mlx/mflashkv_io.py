@@ -34,13 +34,17 @@ SLOTS = 1024  # fixed-buffer table entries; a buffer past them is read unregiste
 READERS = 4  # the pread fallback's thread count (stream.py's READERS)
 
 
-def drop_file_pages(path, *, sync=False):
-    """Drop only this checkpoint's pages, after writes are clean or reads complete."""
+def drop_file_pages(path, *, sync=False, touch=False):
+    """Drop a completed checkpoint's pages and optionally mark it recently used."""
     with open(path, "rb") as file:
+        fd = file.fileno()
         if sync:
-            os.fsync(file.fileno())
+            os.fsync(fd)
         if platform.system() == "Linux":
-            os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        if touch:
+            os.utime(fd, None)
+
 
 _lib_cache = []
 
