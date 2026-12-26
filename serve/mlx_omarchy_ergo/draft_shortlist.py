@@ -347,9 +347,9 @@ class DraftShortlist:
         xin = x.astype(self._x_dtype) if self._x_dtype is not None else x
         parts = []
         for b in self._banks:
-            if b.w is None:
-                continue
             n = len(b.members)
+            if n == 0 or b.w is None:
+                continue
             if b.kind == "quant":
                 y = mx.quantized_matmul(
                     xin,
@@ -373,7 +373,11 @@ class DraftShortlist:
         if self._markov is not None:
             w1, _ = self._markov
             v = w1(mx.array([prev_id], dtype=mx.int32)).reshape(-1)
-            parts = [b.mw2[: len(b.members)] @ v for b in self._banks if b.mw2 is not None]
+            parts = [
+                b.mw2[: len(b.members)] @ v
+                for b in self._banks
+                if b.members and b.mw2 is not None
+            ]
             return mx.concatenate(parts, axis=-1) if len(parts) > 1 else parts[0]
         if self._markov_fallback is not None:
             if self._col_ids_arr is None:

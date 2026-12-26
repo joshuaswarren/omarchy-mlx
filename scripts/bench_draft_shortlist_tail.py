@@ -56,6 +56,7 @@ def check_parity(ring_leg, concat_leg):
     ok = (
         ring_leg["col_ids"] == concat_leg["col_ids"]
         and ring_leg["logits_equal_self_check"]
+        and concat_leg["logits_equal_self_check"]
     )
     return ok
 
@@ -111,7 +112,8 @@ def run_leg(arm, mx, head, x, cand_ids, rounds, per, tail_max):
     full = head(x)
     sub = sl.logits(x)
     ids_arr = mx.array(sl._col_ids, dtype=mx.int32)
-    eq = bool(mx.all(sub == mx.take(full, ids_arr, axis=-1)))
+    oracle = mx.take(full, ids_arr, axis=-1)
+    eq = sub.dtype == oracle.dtype and bool(mx.array_equal(sub.view(mx.uint8), oracle.view(mx.uint8)))
     return {
         "col_ids": list(sl._col_ids),
         "logits_equal_self_check": eq,
@@ -134,6 +136,8 @@ def self_test():
     rings = [r for a, r in legs if a == "ring"]
     cats = [r for a, r in legs if a == "concat"]
     assert all(check_parity(r, c) for r in rings for c in cats)
+    assert not check_parity(rings[0], {**cats[0], "logits_equal_self_check": False})
+    assert not check_parity({**rings[0], "logits_equal_self_check": False}, cats[0])
     s = summarize(legs)
     assert s["speedup"] > 1.0
     print(json.dumps({"self_test": "ok", "summary": s}))
