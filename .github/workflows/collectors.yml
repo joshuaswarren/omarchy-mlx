@@ -161,6 +161,7 @@ jobs:
             tests/test_transformers_advisory.py \
             tests/test_chat_torch_free.py \
             tests/test_mlxlm_kv_presize.py \
+            tests/test_mlxlm_twoseg_sealkv.py \
             tests/test_nested_uniform_kv.py \
             tests/test_mlx_lm_inkling2_prefill_tiling.py \
             tests/test_mlx_lm_inkling2_q8kv_routing.py \
@@ -185,8 +186,8 @@ jobs:
           import xml.etree.ElementTree as ET
 
           cases = ET.parse(sys.argv[1]).findall(".//testcase")
-          if len(cases) != 88 or any(case.find("skipped") is not None for case in cases):
-              sys.exit("Expected one host-offset, two BitLinear, eighteen speculative-lookup, six maya-generation, eight omarchy-shortlist, two transformers-advisory, one chat-torch-free, twenty kv-presize, two nested KV, two tiled prefill, four inkling2 q8 KV, six inkling2 LoopAhead, two global-scale load, six trackk-kv, six PEFT adapter parity and two qwen38-distill-quant sample-quality CPU regressions")
+          if len(cases) != 93 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Expected one host-offset, two BitLinear, eighteen speculative-lookup, six maya-generation, eight omarchy-shortlist, two transformers-advisory, one chat-torch-free, twenty kv-presize, five two-segment SealKV, two nested KV, two tiled prefill, four inkling2 q8 KV, six inkling2 LoopAhead, two global-scale load, six trackk-kv, six PEFT adapter parity and two qwen38-distill-quant sample-quality CPU regressions")
           PY
       # The rank-3 port is reshape and gather on mlx arrays. It needs no
       # Vulkan device. The installer step above leaves mlx[cpu] installed
