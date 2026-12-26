@@ -138,6 +138,31 @@ class TestDownshift(unittest.TestCase):
 
 @unittest.skipUnless(_HAS_MLX, "requires the MLX wheel")
 class TestBatchedDownshift(unittest.TestCase):
+    def test_batch_opt_in_and_dense_byte_budget_preserve_serial_result(self):
+        def run(**kwargs):
+            cache = DownshiftCache(1, 1 << 20, DownshiftPolicy(anchor_layers=0, sink_blocks=0))
+            key = _block(1, 5 * TOKENS_PER_BLOCK)
+            cache.update(0, key, _block(2, 5 * TOKENS_PER_BLOCK))
+            with patch.object(cache, "_downshift_group", wraps=cache._downshift_group) as batch:
+                saved = cache.downshift_cold_blocks(0, **kwargs)
+            payloads = [
+                cache.slab.read(page.span)
+                for _, pages in cache.vpt.all_pages() for page in pages
+            ]
+            return saved, payloads, [len(call.args[1]) for call in batch.call_args_list]
+
+        serial_saved, serial_bytes, serial_batches = run()
+        self.assertEqual(serial_batches, [])
+        self.assertGreater(serial_saved, 0)
+        page_bytes = _block(1, TOKENS_PER_BLOCK).nbytes
+        for budget, sizes in ((page_bytes - 1, []), (2 * page_bytes, [2, 2, 2, 2])):
+            with self.subTest(budget=budget):
+                saved, payloads, batches = run(batch_dense_bytes=budget)
+                self.assertEqual(batches, sizes)
+                self.assertEqual(saved, serial_saved)
+                for actual, expected in zip(payloads, serial_bytes, strict=True):
+                    self.assertTrue(mx.array_equal(actual, expected).item())
+
     def test_batched_downshift_page_bytes_match_loop(self):
         """The batched cold pass writes the same slab bytes and metadata as the loop."""
 
@@ -155,7 +180,7 @@ class TestBatchedDownshift(unittest.TestCase):
                             continue
                         saved += c.downshift_block(layer, which, bi)
             if batched:
-                saved = c.downshift_cold_blocks(keep_warm_blocks=0)
+                saved = c.downshift_cold_blocks(keep_warm_blocks=0, batch_dense_bytes=1 << 20)
             snapshot = [
                 (p.span.offset, p.span.nbytes,
                  bytes(c.slab.read(p.span).tolist()))
@@ -184,7 +209,7 @@ class TestBatchedDownshift(unittest.TestCase):
         # the read path only touches it in _read_block, which evals nothing).
         c.downshift_block(1, "k", 0)
         coarse_before = pages[1].fmt.bits
-        saved = c.downshift_cold_blocks(keep_warm_blocks=0)
+        saved = c.downshift_cold_blocks(keep_warm_blocks=0, batch_dense_bytes=1 << 20)
         # Page 0 was already fine: the batch must not touch it again.
         self.assertEqual(pages[0].fmt.bits, c.downshift_policy.fine_bits)
         self.assertEqual(pages[1].fmt.bits, c.downshift_policy.fine_bits)
@@ -206,8 +231,8 @@ class TestBatchedDownshift(unittest.TestCase):
         (the batch needs at least two pages to pay off)."""
         pol = DownshiftPolicy(anchor_layers=1, sink_blocks=0)
         c = DownshiftCache(NLAYERS, 1 << 23, pol)
-        c.update(1, _block(1, 128), _block(101, 128))
-        saved = c.downshift_cold_blocks(keep_warm_blocks=0)
+        c.update(1, _block(1, TOKENS_PER_BLOCK), _block(101, TOKENS_PER_BLOCK))
+        saved = c.downshift_cold_blocks(keep_warm_blocks=0, batch_dense_bytes=1 << 20)
         self.assertGreater(saved, 0)
         page = c.vpt.pages(1, "k")[0]
         self.assertEqual(page.fmt.bits, c.downshift_policy.fine_bits)
@@ -219,7 +244,9 @@ class TestBatchedDownshift(unittest.TestCase):
             for bi in range(len(pages) - keep_warm_blocks)
         )
         self.assertGreater(expected, 0)
-        self.assertEqual(batched.downshift_cold_blocks(keep_warm_blocks), expected)
+        self.assertEqual(
+            batched.downshift_cold_blocks(keep_warm_blocks, batch_dense_bytes=1 << 20), expected
+        )
         self.assertEqual(batched.tier_stats(), reference.tier_stats())
         targets = list(batched.vpt.all_pages())
         self.assertEqual(targets, list(reference.vpt.all_pages()))
@@ -263,7 +290,7 @@ class TestBatchedDownshift(unittest.TestCase):
         cache = DownshiftCache(1, 1 << 20, DownshiftPolicy(anchor_layers=0, sink_blocks=0))
         k, v = _block(7, tokens), _block(9, tokens)
         cache.update(0, k, v)
-        self.assertGreater(cache.downshift_cold_blocks(keep_warm_blocks=0), 0)
+        self.assertGreater(cache.downshift_cold_blocks(0, batch_dense_bytes=1 << 20), 0)
         self.assertEqual(cache.n_tokens(0), tokens)
         for which, data in (("k", k), ("v", v)):
             self.assertEqual(len(cache.vpt.pages(0, which)), 2)
