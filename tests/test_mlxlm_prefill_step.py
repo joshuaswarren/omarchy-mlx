@@ -25,7 +25,8 @@ FENCE = "mlx-lm-fence-step-cap.patch"
 GIB = 1024 ** 3
 HELPERS = {"_omarchy_prefill_step", "_omarchy_prefill_headroom_bytes",
            "_omarchy_prefill_retained_layers", "_omarchy_prefill_align",
-           "_omarchy_prefill_chunk", "_omarchy_prefill_keep_cache"}
+           "_omarchy_prefill_chunk", "_omarchy_prefill_keep_cache",
+           "_omarchy_backend_packaged"}
 
 
 @pytest.fixture(scope="module", params=["0.31.3", "0.32.0"])
@@ -349,6 +350,43 @@ def test_headroom_uses_device_local_heap_on_discrete(patched, monkeypatch):
 
 def test_headroom_is_none_off_omarchy(patched, monkeypatch):
     assert headroom_fn(patched[1], monkeypatch, installed=False)() is None
+
+
+def test_backend_probe_runs_once_per_process(patched, monkeypatch):
+    # version() walks every installed distribution's metadata (tens of ms on a
+    # populated environment); the answer cannot change inside a process, so the
+    # second headroom call must not pay the scan again.
+    import importlib.metadata as md
+    calls = []
+
+    def counting(name):
+        calls.append(name)
+        return "0.32.4.dev"
+
+    monkeypatch.setattr(md, "version", counting)
+    ns = namespace(patched[1], mx=SimpleNamespace(
+        device_info=lambda: {"unified_memory": 1, "total_memory": 8 * GIB},
+        get_active_memory=lambda: 0))
+    fn = ns["_omarchy_prefill_headroom_bytes"]
+    assert fn() == 8 * GIB == fn()
+    assert calls == ["mlx-omarchy"]
+
+
+def test_backend_probe_caches_the_absent_answer_too(patched, monkeypatch):
+    import importlib.metadata as md
+    calls = []
+
+    def counting(name):
+        calls.append(name)
+        raise md.PackageNotFoundError(name)
+
+    monkeypatch.setattr(md, "version", counting)
+    ns = namespace(patched[1], mx=SimpleNamespace(
+        device_info=lambda: {"total_memory": 8 * GIB},
+        get_active_memory=lambda: 0))
+    fn = ns["_omarchy_prefill_headroom_bytes"]
+    assert fn() is None and fn() is None
+    assert calls == ["mlx-omarchy"]
 
 
 def test_headroom_is_none_when_the_memory_api_is_missing_or_unusable(patched, monkeypatch):
