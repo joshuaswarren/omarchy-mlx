@@ -150,6 +150,71 @@ d6 = KVCache()
 d6.update_and_fetch(k[:, :, :64], v[:, :, :64])
 out["skip_start"] = trackk_entry(d6, 128) is d6
 
+# batched multi-tile seal_tile parity vs per-tile seal_tile
+kb = (mx.random.normal((B, H, 4 * 128, D)) * 0.4).astype(mx.bfloat16)
+vb = (mx.random.normal((B, H, 4 * 128, D)) * 0.3).astype(mx.bfloat16)
+p_bat, h_bat, m_bat, vb_bat = seal_tile(
+    kb.reshape(B, H, 4, 128, D).astype(mx.float32),
+    vb.reshape(B, H, 4, 128, D).astype(mx.float32),
+)
+single_tiles = [
+    seal_tile(
+        kb[:, :, i * 128 : (i + 1) * 128, :].astype(mx.float32),
+        vb[:, :, i * 128 : (i + 1) * 128, :].astype(mx.float32),
+    )
+    for i in range(4)
+]
+mx.eval(p_bat, h_bat, m_bat, vb_bat)
+out["batch_seal_exact"] = all(
+    bool(mx.all(p_bat[:, :, i] == single_tiles[i][0]).item())
+    and bool(mx.all(h_bat[:, :, i] == single_tiles[i][1]).item())
+    and bool(mx.all(m_bat[:, :, i] == single_tiles[i][2]).item())
+    and bool(mx.all(vb_bat[:, :, i] == single_tiles[i][3]).item())
+    for i in range(4)
+)
+
+# multi-tile trim across 10+ tiles, exact tile boundary, full wipe, and re-append
+k_long = (mx.random.normal((B, H, 2000, D)) * 0.4).astype(mx.bfloat16)
+v_long = (mx.random.normal((B, H, 2000, D)) * 0.3).astype(mx.bfloat16)
+tc = TrackKKVCache()
+tc.update_and_fetch(k_long, v_long)
+k_full, v_full = tc.keys_and_values()
+mx.eval(k_full, v_full)
+tc.trim(1350)  # 2000 -> 650 (5 sealed tiles + 10 tail, crossing 10 sealed tiles)
+k_mid, v_mid = tc.keys_and_values()
+mx.eval(k_mid, v_mid)
+mid_ok = (
+    tc.offset == 650
+    and tc.sealed_tiles == 5
+    and tc._tail == 10
+    and bool(mx.all(k_mid == k_full[:, :, :650, :]).item())
+    and bool(mx.all(v_mid == v_full[:, :, :650, :]).item())
+)
+tc.trim(138)  # 650 -> 512 (exact tile boundary: 4 sealed tiles + 0 tail)
+k_exact, v_exact = tc.keys_and_values()
+mx.eval(k_exact, v_exact)
+exact_ok = (
+    tc.offset == 512
+    and tc.sealed_tiles == 4
+    and tc._tail == 0
+    and bool(mx.all(k_exact == k_full[:, :, :512, :]).item())
+    and bool(mx.all(v_exact == v_full[:, :, :512, :]).item())
+)
+tc.update_and_fetch(k_long[:, :, 512:700, :], v_long[:, :, 512:700, :])
+k_reapp, _ = tc.keys_and_values()
+mx.eval(k_reapp)
+reapp_ok = tc.offset == 700 and tc.sealed_tiles == 5 and tc._tail == 60
+tc.trim(9999)
+wipe_ok = tc.offset == 0 and tc.sealed_tiles == 0 and tc._tail == 0
+out["multi_trim_ok"] = mid_ok and exact_ok and reapp_ok and wipe_ok
+
+# out-of-range operands still refuse before returning
+try:
+    seal_tile(mx.full((1, 1, 128, 128), 1e6, mx.float32), mx.zeros((1, 1, 128, 128), mx.float32))
+    out["range_refusal"] = False
+except ValueError as exc:
+    out["range_refusal"] = "finite magnitude limit" in str(exc)
+
 print(json.dumps(out))
 """
 
@@ -337,6 +402,9 @@ class TrackKCodecTests(unittest.TestCase):
                 self.assertTrue(out["convert_ok"])
                 self.assertTrue(out["skip_dim"])
                 self.assertTrue(out["skip_start"])
+                self.assertTrue(out["batch_seal_exact"])
+                self.assertTrue(out["multi_trim_ok"])
+                self.assertTrue(out["range_refusal"])
                 for s, sealed, tail in (
                     (255, 1, 127),
                     (256, 2, 0),
