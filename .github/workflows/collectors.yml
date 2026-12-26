@@ -188,6 +188,18 @@ jobs:
           if len(cases) != 88 or any(case.find("skipped") is not None for case in cases):
               sys.exit("Expected one host-offset, two BitLinear, eighteen speculative-lookup, six maya-generation, eight omarchy-shortlist, two transformers-advisory, one chat-torch-free, twenty kv-presize, two nested KV, two tiled prefill, four inkling2 q8 KV, six inkling2 LoopAhead, two global-scale load, six trackk-kv, six PEFT adapter parity and two qwen38-distill-quant sample-quality CPU regressions")
           PY
+      - name: Check GPU suffix semantics on upstream MLX CPU
+        if: runner.os == 'Linux' && matrix.python == '3.11'
+        run: |
+          python -m pytest -q tests/test_mlxlm_gpu_suffix.py \
+            --junitxml="$RUNNER_TEMP/gpu-suffix.xml"
+          python - "$RUNNER_TEMP/gpu-suffix.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if len(cases) != 5 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Expected five non-skipped installer-backed suffix regressions")
+          PY
       # The rank-3 port is reshape and gather on mlx arrays. It needs no
       # Vulkan device. The installer step above leaves mlx[cpu] installed
       # and must stay torch-free, so torch is installed here, after it.
