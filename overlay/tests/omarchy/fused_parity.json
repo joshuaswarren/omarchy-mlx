@@ -333,6 +333,13 @@
       },
       "kernels": []
     },
+    "geglu-current-form": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "current gelu_approx and GeGLU are bit-exact in one dispatch",
+      "kernels": [
+        "GegluBF16"
+      ]
+    },
     "q4-geglu-clipped-gate-up": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager q4 clipped GeGLU gate-up is bit-exact in one dispatch",
