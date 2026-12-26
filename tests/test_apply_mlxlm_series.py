@@ -151,6 +151,46 @@ runner.close()
     )
 
 
+@pytest.mark.parametrize("version", VERSIONS)
+def test_server_selects_disk_prompt_cache(tmp_path, version):
+    site = _patched_mlx_lm(tmp_path, version)
+    _run_patched(r'''
+import inspect
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+site = Path(sys.argv[1]).parent
+sys.path.insert(0, str(site))
+from mlx_lm import server
+from omarchy_mlx.prefix_kv import TieredPromptCache
+assert Path(inspect.getfile(TieredPromptCache)).parent == site / "omarchy_mlx"
+
+server.mx.distributed.init = lambda: SimpleNamespace(rank=lambda: 0)
+server.ModelProvider = lambda args: SimpleNamespace(cli_args=args)
+server.ResponseGenerator = lambda provider, cache: cache
+selected = []
+server._run_http_server = lambda host, port, cache, **kwargs: selected.append(cache)
+
+sys.argv = ["mlx_lm.server"]
+server.main()
+assert type(selected.pop()) is server.LRUPromptCache
+
+sys.argv += ["--prompt-cache-cold-dir", str(Path(server.__file__).parent),
+             "--prompt-cache-hot-mib", "0", "--prompt-cache-bytes", "1M"]
+server.main()
+cache = selected.pop()
+assert type(cache) is TieredPromptCache
+layer = server.make_prompt_cache(SimpleNamespace(layers=[None]))[0]
+keys = server.mx.ones((1, 1, 3, 4))
+layer.update_and_fetch(keys, keys)
+cache.insert_cache("model", [1, 2, 3], [layer])
+state, rest = cache.fetch_nearest_cache("model", [1, 2, 3, 4])
+assert cache.hot_bytes == 0 and rest == [4] and state[0].offset == 3
+merged = layer.merge(state)
+assert merged.keys[0, 0, :3, :].sum().item() == 12
+''', site)
+
+
 def test_full_series_applies(venv):
     venv_root, version = venv
     r = _apply(venv_root)
