@@ -98,6 +98,7 @@ SERIES_PATCHES=(
   mlx-lm-readback-chunk.patch
   mlx-lm-deferred-token-yield.patch
   mlx-lm-server-alias-key.patch
+  mlx-lm-interactive-priority.patch
   mlx-lm-inkling2-loop.patch
   mlx-lm-load-global-scale.patch
   mlx-lm-inkling2-mtp.patch
@@ -645,6 +646,11 @@ fi
 # wheel and the 94cdcae fork tree).
 
 apply mlx-lm-server-alias-key.patch
+
+# This serving option is currently scoped to the packaged 0.31.3 API.
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-interactive-priority.patch
+fi
 
 # Watch Your Norms (EMNLP 2026) Eq. 4 MoE top-r rescaling for afmoe (Qwen4-35B-A3B):
 # MLX_OMARCHY_MOE_TOP_K (or --moe-top-k on the patched generate/server CLI) serves
