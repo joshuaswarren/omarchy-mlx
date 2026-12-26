@@ -1,9 +1,9 @@
 diff --git a/mlx_lm/models/inkling2/dflash2.py b/mlx_lm/models/inkling2/dflash2.py
 new file mode 100644
-index 0000000..cc28050 100644
+index 0000000..d2c95c5 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1380 @@
+@@ -0,0 +1,1382 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
@@ -109,6 +109,8 @@ index 0000000..cc28050 100644
 +        """
 +    if hierarchical:
 +        merge = """
++            // Rank-major scratch: the merge reads one lane per subgroup,
++            // with distinct word offsets modulo 8 even as heads diverge.
 +            threadgroup float s_v[8 * 16];
 +            threadgroup int s_i[8 * 16];
 +            // Only this SIMD group needs each result until its list is ready.
@@ -117,8 +119,8 @@ index 0000000..cc28050 100644
 +                uint pick = (v0 == best) ? lane : 32u;
 +                uint wlane = simd_min(pick);
 +                if (lane == wlane) {
-+                    s_v[sg * 16u + k] = best;
-+                    s_i[sg * 16u + k] = i0;
++                    s_v[k * 8u + sg] = best;
++                    s_i[k * 8u + sg] = i0;
 +                    v0 = v1; i0 = i1;
 +                    v1 = v2; i1 = i2;
 +                    v2 = v3; i2 = i3;
@@ -131,13 +133,13 @@ index 0000000..cc28050 100644
 +                for (uint k = 0; k < 16u; ++k) {
 +                    float score = -2e30f; // below any entry, including empty slots
 +                    if (lane < 8u) {
-+                        score = s_v[lane * 16u + head];
++                        score = s_v[head * 8u + lane];
 +                    }
 +                    float best = simd_max(score);
 +                    uint pick = (score == best) ? lane : 32u;
 +                    uint winner = simd_min(pick);
 +                    if (lane == winner) {
-+                        ids[row * 16u + k] = s_i[lane * 16u + head];
++                        ids[row * 16u + k] = s_i[head * 8u + lane];
 +                        // Store the winning list's bits, not the reduction's
 +                        // bits: the legacy strict > merge keeps ties (including
 +                        // mixed signed zeros) from the lowest subgroup.
