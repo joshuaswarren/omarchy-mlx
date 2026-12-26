@@ -2174,6 +2174,44 @@ TEST_CASE("long-axis workgroup scans cover int32, uint32, and bool cumsum") {
       cumsum(abool_2d, 0, false, true, stream), exp_bool_2d, stream);
 }
 
+TEST_CASE("long integer scans preserve interleaved columns and batch offsets") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto stream = gpu_stream();
+  constexpr int n = 1025;
+  constexpr int cols = 3;
+  constexpr int batches = 2;
+  constexpr uint32_t seed = 0x93acde21u;
+  std::vector<uint32_t> source((batches + 1) * n * cols);
+  uint32_t value = seed;
+  for (auto& item : source) {
+    value = value * 1664525u + 1013904223u;
+    item = value;
+  }
+  const array padded(source.begin(), {batches + 1, n, cols}, uint32);
+  const auto input = slice(padded, {1, 0, 0}, {batches + 1, n, cols}, stream);
+  std::vector<uint32_t> expected(batches * n * cols);
+  for (bool reverse : {false, true}) {
+    for (bool inclusive : {false, true}) {
+      for (int batch = 0; batch < batches; ++batch) {
+        for (int col = 0; col < cols; ++col) {
+          uint32_t sum = 0;
+          for (int i = 0; i < n; ++i) {
+            const int t = reverse ? n - 1 - i : i;
+            const int dst = (batch * n + t) * cols + col;
+            const auto item = source[n * cols + dst];
+            expected[dst] = inclusive ? sum + item : sum;
+            sum += item;
+          }
+        }
+      }
+      check_uint32_values(
+          cumsum(input, 1, reverse, inclusive, stream), expected, stream);
+    }
+  }
+}
+
 TEST_CASE("long-axis workgroup scans cover float cummin, cummax, and non-last axes") {
   if (!compute_available()) {
     return;

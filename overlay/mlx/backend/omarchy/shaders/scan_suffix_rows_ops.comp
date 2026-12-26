@@ -8,7 +8,8 @@
 // Push-constant contract matches scan_suffix_rows.comp with aux_size carrying
 // the scan op selector (0 = Sum, 1 = Prod, 2 = Min, 3 = Max, 4 = LogAddExp),
 // operation carrying inclusivity (0 = inclusive, 1 = exclusive), and flags bit 0
-// carrying direction (0 = forward, 1 = reverse).
+// carrying direction (0 = forward, 1 = reverse). SCAN_INTERLEAVED reads
+// matrix_n as the number of interleaved scan lines per slab.
 #version 460
 
 #ifdef USE_FP16
@@ -223,8 +224,17 @@ void main() {
   uint n = params.reduce_size;
   uint op = params.aux_size;
   bool reverse = (params.flags & 1u) != 0u;
+#ifdef SCAN_INTERLEAVED
+  uint step = params.matrix_n;
+  uint column = row % step;
+  uint base = (row - column) * n + column;
+  uint start = params.lhs_offset + base;
+  uint out_start = params.output_offset + base;
+#else
+  const uint step = 1u;
   uint start = params.lhs_offset + row * n;
   uint out_start = params.output_offset + row * n;
+#endif
   // ceil(n / 256) without overflow at n = 2^32 - 1; lane*tile stays < 2^32.
   uint tile = n / 256u + (n % 256u != 0u ? 1u : 0u);
   uint t0 = gl_LocalInvocationID.x * tile;
@@ -234,11 +244,11 @@ void main() {
   ACC_TYPE acc = id;
   if (reverse) {
     for (uint i = t1; i-- > t0;) {
-      acc = combine_op(acc, load_elem(start + i), op);
+      acc = combine_op(acc, load_elem(start + i * step), op);
     }
   } else {
     for (uint i = t0; i < t1; ++i) {
-      acc = combine_op(acc, load_elem(start + i), op);
+      acc = combine_op(acc, load_elem(start + i * step), op);
     }
   }
   tile_vals[gl_LocalInvocationID.x] = acc;
@@ -279,24 +289,24 @@ void main() {
   if (reverse) {
     if (params.operation == 0u) {
       for (uint i = t1; i-- > t0;) {
-        prefix = combine_op(prefix, load_elem(start + i), op);
-        output_data.values[out_start + i] = STORE_VALUE(prefix);
+        prefix = combine_op(prefix, load_elem(start + i * step), op);
+        output_data.values[out_start + i * step] = STORE_VALUE(prefix);
       }
     } else {
       for (uint i = t1; i-- > t0;) {
-        output_data.values[out_start + i] = STORE_VALUE(prefix);
-        prefix = combine_op(prefix, load_elem(start + i), op);
+        output_data.values[out_start + i * step] = STORE_VALUE(prefix);
+        prefix = combine_op(prefix, load_elem(start + i * step), op);
       }
     }
   } else if (params.operation == 0u) {
     for (uint i = t0; i < t1; ++i) {
-      prefix = combine_op(prefix, load_elem(start + i), op);
-      output_data.values[out_start + i] = STORE_VALUE(prefix);
+      prefix = combine_op(prefix, load_elem(start + i * step), op);
+      output_data.values[out_start + i * step] = STORE_VALUE(prefix);
     }
   } else {
     for (uint i = t0; i < t1; ++i) {
-      output_data.values[out_start + i] = STORE_VALUE(prefix);
-      prefix = combine_op(prefix, load_elem(start + i), op);
+      output_data.values[out_start + i * step] = STORE_VALUE(prefix);
+      prefix = combine_op(prefix, load_elem(start + i * step), op);
     }
   }
 }
