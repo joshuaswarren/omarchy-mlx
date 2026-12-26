@@ -230,8 +230,17 @@ def _q_at_and_sup(ids_k, d, draft_accept_lps_list):
     k = int(d.shape[1])
     if all(isinstance(q, SparseDraftQ) for q in draft_accept_lps_list):
         widths = [int(q.ids.shape[-1]) for q in draft_accept_lps_list]
-        max_c = max(widths)
-        if min(widths) == max_c:
+        min_c, max_c = min(widths), max(widths)
+        if min_c == max_c == 1:
+            # Prompt-copy drafts have one candidate per position. Keep the
+            # general sparse log-density (not necessarily zero), but there
+            # is no candidate axis to broadcast over or reduce.
+            q_ids = mx.stack([q.ids[:k, 0].astype(mx.int32) for q in draft_accept_lps_list])
+            q_lp = mx.stack([q.logq[:k, 0].astype(mx.float32) for q in draft_accept_lps_list])
+            q_at = mx.where(q_ids == d, q_lp, -float("inf"))
+            q_sup = mx.where(ids_k == q_ids[..., None], mx.exp(q_lp)[..., None], 0.0)
+            return q_at, q_sup
+        if min_c == max_c:
             q_ids = mx.stack([q.ids[:k].astype(mx.int32) for q in draft_accept_lps_list])
             q_lp = mx.stack([q.logq[:k].astype(mx.float32) for q in draft_accept_lps_list])
         else:

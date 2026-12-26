@@ -106,6 +106,23 @@ def test_batched_nucleus_support_matches_per_row_and_flags_inexact_row():
         assert mx.array_equal(b_logp[i], r_logp).item()
 
 
+def test_single_candidate_sparse_draft_probability_and_support():
+    drafts = mx.array([[1, 3], [0, 1]], dtype=mx.int32)
+    support = mx.array([[[0, 1], [2, 3]], [[0, 3], [2, 3]]], dtype=mx.int32)
+    first = sv._copy_draft_q([1, 2, 0], 4)
+    second = sv.SparseDraftQ(
+        mx.array([[0], [1], [3]], dtype=mx.uint32),
+        mx.array([[-1.0], [-float("inf")], [0.0]], dtype=mx.bfloat16),
+        4,
+    )
+    logq, q_support = sv._q_at_and_sup(support, drafts, [first, second])
+
+    assert logq.tolist() == [[0.0, -float("inf")], [-1.0, -float("inf")]]
+    p = mx.exp(mx.array(-1.0)).item()
+    expected = mx.array([[[0.0, 1.0], [1.0, 0.0]], [[p, 0.0], [0.0, 0.0]]])
+    assert mx.array_equal(q_support, expected).item()
+
+
 def test_batched_verify_skips_logprobs_and_handles_heterogeneous_q(monkeypatch):
     previous_device = mx.default_device()
     mx.set_default_device(mx.cpu)
