@@ -9,16 +9,37 @@ max |delta top-1 logit| over the matched prefix (before the first flip) —
 the cascade after a flip is uninformative by construction.
 
 The compare refuses a receipt that does not cover the same prompt set:
-a shorter ``records`` list, a different prompt length, or a shorter step
-list would silently truncate the zip and report ``flipped_prompts: 0``
-on a partial comparison.
+a shorter ``records`` list, a different prompt length or token digest, or
+a shorter step list would silently truncate the zip or compare unrelated
+prompts and report ``flipped_prompts: 0`` on a partial or mismatched run.
 
 Gate (contract + kernel-flags.md): 0 flips AND max prefix delta within
 2 bf16 quanta of the top-1 logit scale.
 """
 import argparse
+import hashlib
 import json
 import math
+
+
+def prompt_digest(ids):
+    """Stable SHA-256 hex digest of a prompt's token ID sequence."""
+    payload = json.dumps(
+        [int(t) for t in ids], separators=(",", ":")
+    ).encode("ascii")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _valid_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _require_prompt_sha256(record, where):
+    digest = record.get("prompt_sha256")
+    if not isinstance(digest, str) or not digest.strip():
+        raise ValueError(
+            f"{where} is missing prompt_sha256 — cannot verify prompt identity")
+    return digest
 
 
 def _finite_logit(v, where):
@@ -55,12 +76,28 @@ def compare_receipts(records, other):
     first_flips = []
     max_delta = 0.0
     for mine, theirs in zip(records, other):
-        if mine.get("prompt_len") != theirs.get("prompt_len"):
+        m_idx = mine.get("prompt_idx")
+        t_idx = theirs.get("prompt_idx")
+        if not _valid_int(m_idx) or not _valid_int(t_idx) or m_idx != t_idx:
             raise ValueError(
-                f"prompt {mine.get('prompt_idx')} prompt_len "
-                f"{mine.get('prompt_len')} vs receipt's "
-                f"{theirs.get('prompt_len')} — the runs must cover the "
+                f"prompt_idx {m_idx} vs receipt's "
+                f"{t_idx} — the runs must cover the "
                 "same prompt set")
+        m_len = mine.get("prompt_len")
+        t_len = theirs.get("prompt_len")
+        if not _valid_int(m_len) or not _valid_int(t_len) or m_len != t_len:
+            raise ValueError(
+                f"prompt {m_idx} prompt_len "
+                f"{m_len} vs receipt's "
+                f"{t_len} — the runs must cover the "
+                "same prompt set")
+        m_sha = _require_prompt_sha256(mine, f"prompt {m_idx}")
+        t_sha = _require_prompt_sha256(theirs, f"receipt prompt {t_idx}")
+        if m_sha != t_sha:
+            raise ValueError(
+                f"prompt {m_idx} prompt_sha256 "
+                f"{m_sha[:12]} vs receipt's {t_sha[:12]} — the runs must "
+                "cover the same prompt set")
         if not mine["steps"]:
             raise ValueError(
                 f"prompt {mine.get('prompt_idx')} has no steps — a gate "
@@ -117,13 +154,21 @@ def _check_top_matches(top, recorded, prompt_idx, step):
 
 
 def check_coverage(other, n_prompts, n_steps):
-    """Refuse a receipt whose prompt/step counts cannot match this run —
-    checked before the model loads so a bad receipt does not cost a run."""
+    """Refuse a receipt whose prompt/step counts or prompt identity fields
+    cannot match this run — checked before the model loads so a bad
+    receipt does not cost a run."""
+    if n_prompts < 1 or not other:
+        raise ValueError(
+            "a comparison needs prompt records on both sides; an empty "
+            "run would report 0 flips on no evidence")
+    if n_steps < 1:
+        raise ValueError("a gate needs at least one step of evidence")
     if len(other) != n_prompts:
         raise ValueError(
             f"receipt has {len(other)} prompt records, this run covers "
             f"{n_prompts} — the runs must cover the same prompt set")
     for o in other:
+        _require_prompt_sha256(o, f"receipt prompt {o.get('prompt_idx')}")
         if len(o.get("steps") or ()) != n_steps:
             raise ValueError(
                 f"receipt prompt {o.get('prompt_idx')} has "
@@ -131,13 +176,46 @@ def check_coverage(other, n_prompts, n_steps):
                 "— step counts must match")
 
 
+def check_prompt_identities(other, encoded_prompts):
+    """Verify each encoded prompt's index, length, and SHA-256 digest
+    against a comparison receipt before running decode."""
+    if not encoded_prompts or not other:
+        raise ValueError(
+            "a comparison needs prompt records on both sides; an empty "
+            "run would report 0 flips on no evidence")
+    if len(other) != len(encoded_prompts):
+        raise ValueError(
+            f"receipt has {len(other)} prompt records, this run covers "
+            f"{len(encoded_prompts)} — the runs must cover the same prompt set")
+    for pi, (ids, o) in enumerate(zip(encoded_prompts, other)):
+        t_idx = o.get("prompt_idx")
+        if not _valid_int(t_idx) or t_idx != pi:
+            raise ValueError(
+                f"prompt_idx {pi} vs receipt's {t_idx} — "
+                "the runs must cover the same prompt set")
+        t_len = o.get("prompt_len")
+        if not _valid_int(t_len) or t_len != len(ids):
+            raise ValueError(
+                f"prompt {pi} prompt_len {len(ids)} vs receipt's "
+                f"{t_len} — the runs must cover the same "
+                "prompt set")
+        m_sha = prompt_digest(ids)
+        t_sha = _require_prompt_sha256(o, f"receipt prompt {t_idx}")
+        if m_sha != t_sha:
+            raise ValueError(
+                f"prompt {pi} prompt_sha256 {m_sha[:12]} vs receipt's "
+                f"{t_sha[:12]} — the runs must cover the same prompt set")
+
+
 def write_then_compare(result, other, out_path):
     """Write the run's records first, then compare: a coverage refusal
     must not throw away a finished run. Returns the compare report."""
-    json.dump(result, open(out_path, "w"))
+    with open(out_path, "w") as f:
+        json.dump(result, f)
     compare = compare_receipts(result["records"], other)
     result["compare"] = compare
-    json.dump(result, open(out_path, "w"))
+    with open(out_path, "w") as f:
+        json.dump(result, f)
     return compare
 
 
@@ -156,7 +234,8 @@ def main():
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
 
-    prompts = [json.loads(l)["text"] for l in open(a.prompts) if l.strip()][: a.limit]
+    with open(a.prompts) as f:
+        prompts = [json.loads(l)["text"] for l in f if l.strip()][: a.limit]
     if not prompts:
         raise SystemExit(
             "logits-gate: no prompts to run (empty prompts file or --limit 0) "
@@ -166,17 +245,23 @@ def main():
 
     other = None
     if a.compare:
-        other = json.load(open(a.compare))["records"]
+        with open(a.compare) as f:
+            other = json.load(f)["records"]
         try:
             check_coverage(other, len(prompts), a.steps)
         except ValueError as e:
             raise SystemExit(f"logits-gate: {e}")
 
     model, tok = load(a.model)
+    encoded = [tok.encode(text) for text in prompts]
+    if other is not None:
+        try:
+            check_prompt_identities(other, encoded)
+        except ValueError as e:
+            raise SystemExit(f"logits-gate: {e}")
 
     records = []
-    for pi, text in enumerate(prompts):
-        ids = tok.encode(text)
+    for pi, ids in enumerate(encoded):
         cache = make_prompt_cache(model)
         it = generate_step(mx.array(ids), model, prompt_cache=cache)
         steps = _decode_steps(it, a.steps, pi)
@@ -191,12 +276,18 @@ def main():
                 mx.take_along_axis(logits, top[None, None], -1).item())
             _check_top_matches(top, steps[si]["tok"], pi, si)
             x = mx.array([steps[si]["tok"]])
-        records.append({"prompt_idx": pi, "prompt_len": len(ids), "steps": steps})
+        records.append({
+            "prompt_idx": pi,
+            "prompt_len": len(ids),
+            "prompt_sha256": prompt_digest(ids),
+            "steps": steps,
+        })
 
     result = {"model": a.model, "limit": a.limit, "steps": a.steps,
               "records": records}
     if other is None:
-        json.dump(result, open(a.out, "w"))
+        with open(a.out, "w") as f:
+            json.dump(result, f)
     else:
         try:
             write_then_compare(result, other, a.out)
