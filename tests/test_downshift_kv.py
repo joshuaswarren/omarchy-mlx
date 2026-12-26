@@ -6,11 +6,12 @@ from __future__ import annotations
 
 import unittest
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 if TYPE_CHECKING:
     import mlx.core as mx
 
-    from omarchy_mlx.allotrope import GROUP_SIZE, TOKENS_PER_BLOCK, Precision
+    from omarchy_mlx.allotrope import GROUP_SIZE, TOKENS_PER_BLOCK, Format, Precision
     from omarchy_mlx.downshift_kv import (
         DownshiftCache,
         DownshiftPolicy,
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
 try:
     import mlx.core as mx
 
-    from omarchy_mlx.allotrope import GROUP_SIZE, TOKENS_PER_BLOCK, Precision
+    from omarchy_mlx.allotrope import GROUP_SIZE, TOKENS_PER_BLOCK, Format, Precision
     from omarchy_mlx.downshift_kv import (
         DownshiftCache,
         DownshiftPolicy,
@@ -135,13 +136,10 @@ class TestDownshift(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     kv_tier_footprint(NLAYERS, 4096, H, D, tokens_per_block=bad)
 
+@unittest.skipUnless(_HAS_MLX, "requires the MLX wheel")
+class TestBatchedDownshift(unittest.TestCase):
     def test_batched_downshift_page_bytes_match_loop(self):
-        """The batched cold pass writes page-for-page the same slab bytes as
-        calling downshift_block per page — same spans, same page records,
-        same saved count (runs wherever mlx imports; the numeric core is
-        device-independent)."""
-        if not _HAS_MLX:
-            self.skipTest("requires the MLX wheel")
+        """The batched cold pass writes the same slab bytes and metadata as the loop."""
 
         def run(batched: bool):
             pol = DownshiftPolicy(anchor_layers=1, sink_blocks=0)
@@ -177,8 +175,6 @@ class TestDownshift(unittest.TestCase):
     def test_batched_downshift_mixed_tiers_keeps_fine_pages(self):
         """A page already at the fine tier is left alone inside a batch, and
         the batch's saved count still matches the per-block path."""
-        if not _HAS_MLX:
-            self.skipTest("requires the MLX wheel")
         pol = DownshiftPolicy(anchor_layers=1, sink_blocks=0)
         c = DownshiftCache(NLAYERS, 1 << 23, pol)
         for layer in range(NLAYERS):
@@ -208,8 +204,6 @@ class TestDownshift(unittest.TestCase):
     def test_batched_downshift_single_block_uses_loop_path(self):
         """A one-candidate cold set goes through downshift_block unchanged
         (the batch needs at least two pages to pay off)."""
-        if not _HAS_MLX:
-            self.skipTest("requires the MLX wheel")
         pol = DownshiftPolicy(anchor_layers=1, sink_blocks=0)
         c = DownshiftCache(NLAYERS, 1 << 23, pol)
         c.update(1, _block(1, 128), _block(101, 128))
@@ -217,6 +211,118 @@ class TestDownshift(unittest.TestCase):
         self.assertGreater(saved, 0)
         page = c.vpt.pages(1, "k")[0]
         self.assertEqual(page.fmt.bits, c.downshift_policy.fine_bits)
+
+    def _assert_loop_parity(self, reference, batched, keep_warm_blocks):
+        expected = sum(
+            reference.downshift_block(layer, which, bi)
+            for (layer, which), pages in reference.vpt.all_pages()
+            for bi in range(len(pages) - keep_warm_blocks)
+        )
+        self.assertGreater(expected, 0)
+        self.assertEqual(batched.downshift_cold_blocks(keep_warm_blocks), expected)
+        self.assertEqual(batched.tier_stats(), reference.tier_stats())
+        targets = list(batched.vpt.all_pages())
+        self.assertEqual(targets, list(reference.vpt.all_pages()))
+        for key, pages in targets:
+            for page in pages:
+                self.assertTrue(mx.array_equal(
+                    batched.slab.read(page.span), reference.slab.read(page.span)
+                ).item(), (key, page.span))
+
+    def test_partial_stored_page_with_full_pages(self):
+        tokens = 2 * TOKENS_PER_BLOCK + 13
+
+        def build():
+            cache = DownshiftCache(1, 1 << 20, DownshiftPolicy(anchor_layers=0, sink_blocks=0))
+            cache.update(0, _block(7, tokens), _block(9, tokens))
+            for which in ("k", "v"):
+                # update() normally keeps this tail dense. Store it explicitly
+                # to exercise a page table with a materialized short block.
+                tail = cache._pending.pop((0, which))
+                cache._store_block(0, which, 2, tail)
+                self.assertEqual([page.n_tokens for page in cache.vpt.pages(0, which)],
+                                 [TOKENS_PER_BLOCK, TOKENS_PER_BLOCK, 13])
+            return cache
+
+        for keep in (0, 1):
+            batched = build()
+            with (
+                self.subTest(keep_warm_blocks=keep),
+                patch.object(batched, "downshift_block", wraps=batched.downshift_block) as single,
+            ):
+                self._assert_loop_parity(build(), batched, keep)
+                self.assertEqual([c.args for c in single.call_args_list],
+                                 [] if keep else [(0, "k", 2), (0, "v", 2)])
+                self.assertEqual(batched.n_tokens(0), tokens)
+                for which in ("k", "v"):
+                    expected = Precision.Q8 if keep else Precision.Q4
+                    self.assertEqual(batched.vpt.pages(0, which)[-1].fmt.bits, expected)
+
+    def test_partial_dense_tail_stays_untouched(self):
+        tokens = 2 * TOKENS_PER_BLOCK + 13
+        cache = DownshiftCache(1, 1 << 20, DownshiftPolicy(anchor_layers=0, sink_blocks=0))
+        k, v = _block(7, tokens), _block(9, tokens)
+        cache.update(0, k, v)
+        self.assertGreater(cache.downshift_cold_blocks(keep_warm_blocks=0), 0)
+        self.assertEqual(cache.n_tokens(0), tokens)
+        for which, data in (("k", k), ("v", v)):
+            self.assertEqual(len(cache.vpt.pages(0, which)), 2)
+            self.assertTrue(mx.array_equal(cache._pending[(0, which)], data[:, :, -13:, :]).item())
+
+    def test_downshift_stacks_separate_dtypes_and_group_sizes(self):
+        group_sizes = (32, 64, 32, 64, 64, 64, 128)
+
+        class MixedGroups(DownshiftPolicy):
+            def format_for(self, layer, n_layers, block_idx):
+                return Format(self.coarse_bits, group_sizes[block_idx])
+
+        dtypes = (mx.bfloat16,) * 4 + (mx.float16,) * 2 + (mx.float32,)
+
+        def build():
+            cache = DownshiftCache(1, 1 << 20, MixedGroups())
+            for bi, dtype in enumerate(dtypes):
+                k = _block(bi, TOKENS_PER_BLOCK).astype(dtype)
+                v = _block(bi + 30, TOKENS_PER_BLOCK).astype(dtype)
+                cache.update(0, k, v)
+            return cache
+
+        batched = build()
+        self._assert_loop_parity(build(), batched, keep_warm_blocks=0)
+        for which in ("k", "v"):
+            pages = batched.vpt.pages(0, which)
+            self.assertEqual([p.fmt for p in pages], [Format(Precision.Q4, g) for g in group_sizes])
+            self.assertEqual([p.dtype for p in pages], list(dtypes))
+
+
+@unittest.skipUnless(_HAS_MLX, "requires the MLX wheel")
+class TestDownshiftBenchmark(unittest.TestCase):
+    def test_fixture_uses_requested_block_count(self):
+        from scripts.bench_downshift_batch import _build, _check_parity
+
+        cache = _build(layers=2, blocks=3, seed=7)
+        for layer in range(2):
+            self.assertEqual(cache.n_tokens(layer), 3 * TOKENS_PER_BLOCK)
+            for which in ("k", "v"):
+                pages = cache.vpt.pages(layer, which)
+                self.assertEqual(len(pages), 3)
+                self.assertTrue(all(p.fmt.bits == Precision.Q8 for p in pages))
+        self.assertEqual(_check_parity(layers=2, blocks=3), (12, 4))
+
+    def test_benchmark_uses_paired_abba_medians(self):
+        from scripts import bench_downshift_batch as bench
+
+        durations = [9, 2, 2, 11, 1, 4, 4, 1, 10, 5, 6, 12]
+        with patch.object(bench, "_time_arm", side_effect=durations) as time_arm:
+            rows = bench._measure_abba(layers=2, blocks=3, repeat=3)
+        self.assertEqual([c.args for c in time_arm.call_args_list], [
+            (arm, 2, 3, seed)
+            for seed in (11, 12, 13)
+            for arm in (bench._loop, bench._batch, bench._batch, bench._loop)
+        ])
+        self.assertEqual(bench._summarize(rows), {
+            "arms": {"per_block_median_s": 9.5, "batched_median_s": 4.0},
+            "speedup": 2.0,
+        })
 
 
 if __name__ == "__main__":
