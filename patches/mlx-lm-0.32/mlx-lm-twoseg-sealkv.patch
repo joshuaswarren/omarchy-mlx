@@ -1,9 +1,6 @@
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -765,9 +765,9 @@ def to_sealed(
-         c = SealedQuantizedKVCache(
-             group_size=group_size, bits=bits, v_bits=v_bits
-         )
+@@ -781,6 +781,6 @@
          if self.keys is not None and self.offset:
 -            c.update_and_fetch(
 -                self.keys[..., : self.offset, :],
