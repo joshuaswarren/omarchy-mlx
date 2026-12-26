@@ -688,6 +688,61 @@ for n in (4096, 32768):
 """, site)
 
 
+def test_prompt_radix_extension_survives_mutations_without_read_scan(tmp_path):
+    site = _patched_mlx_lm(tmp_path, "0.32.0")
+    _run_patched("""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+from mlx_lm.models.cache import PromptTrie
+
+class NoScan(dict):
+    def values(self):
+        raise AssertionError("lookup visited unrelated radix branches")
+
+trie = PromptTrie()
+model = "model"
+prefix = list(range(32))
+a, b, c = (prefix + suffix for suffix in (
+    [100, 110, 120], [100, 111, 121], [101, 112, 122],
+))
+for path in (a, b, c):
+    trie.add(model, path, path[-1])
+
+query = prefix + [999]
+
+def check(winner):
+    result = trie.search(model, query)
+    assert result.longer == winner
+    assert result.common_prefix == len(prefix)
+
+branch = trie._trie[model].children[prefix[0]]
+children = branch.children
+branch.children = NoScan(children)
+check(c)
+branch.children = children
+
+assert trie.pop(model, c) == c[-1]
+check(b)
+assert trie.search(model, prefix + [100, 111, 999]).longer == b
+short = prefix + [100]
+trie.add(model, short, "short")
+check(short)
+assert trie.pop_prefixes(model, b) == [(len(short), "short")]
+check(b)
+assert trie.pop(model, b) == b[-1]
+check(a)
+trie.add(model, b, "new right")
+check(b)
+
+trie.add(model, prefix, "prefix")
+assert trie.search(model, prefix).exact == prefix
+check(prefix)
+assert trie.pop(model, prefix) == "prefix"
+check(b)
+""", site)
+
+
 @pytest.mark.parametrize("venv", ["0.31.3"], indirect=True)
 def test_legacy_cache_constructs_with_only_the_offset_patch(venv, tmp_path):
     """Do not let the preceding SSM patch supply imports to this patch."""
