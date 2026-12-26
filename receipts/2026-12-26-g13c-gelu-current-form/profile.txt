@@ -1,0 +1,83 @@
+leg   GPU ms per token   dispatches per token   GELU and element-wise kernels, us per token
+1A             19.058                 1363.9                     7470.8
+2B             12.427                  631.1                     1063.1
+3B             12.578                  631.1                     1069.6
+4A             18.817                 1364.1                     7374.6
+5A             18.747                 1340.6                     7355.1
+6B             12.270                  631.1                     1052.3
+7B             12.461                  631.1                     1063.3
+8A             18.542                 1340.8                     7280.3
+
+kernel                                      calls A  calls B     us A     us B    change us
+FusedChainBF16                                210.3      1.2   2884.8     21.5      -2863.4
+ElementwiseBF16                               136.6      0.7   1525.3      9.2      -1516.1
+BinarySimpleBF16                              241.6     38.0   1498.1    250.3      -1247.8
+BinaryVecBF16                                 204.4      1.8   1230.8     13.2      -1217.6
+GegluBF16                                       0.0     68.0      0.0    766.0       +766.0
+ElementwiseLiteBF16                            34.0      0.2    231.2      1.9       -229.3
+QmmVecQ4WordSubgroupBF16R2S8W2Fast            102.5    101.7   2218.0   2176.9        -41.0
+QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M     48.8     48.4   2777.1   2742.5        -34.6
+QmmPrefillCoopmatM16BF16Xbf16FullN              1.6      1.6    427.2    444.4        +17.1
+AnyAllBool                                      0.1      0.1    120.1    108.4        -11.6
+QmmVecQ4WordSubgroupBF16R2S4W2FastB1           20.5     20.3    315.5    325.0         +9.5
+QmmPrefillCoopmatBF16Xbf16FullN                 0.5      0.5    155.4    164.9         +9.4
+
+largest kernels, arm A
+FusedChainBF16                               2884.8 us  15.4%
+QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M   2777.1 us  14.8%
+QmmVecQ4WordSubgroupBF16R2S8W2Fast           2218.0 us  11.8%
+ElementwiseBF16                              1525.3 us   8.1%
+BinarySimpleBF16                             1498.1 us   8.0%
+BinaryVecBF16                                1230.8 us   6.5%
+SdpaDecodeNativeBF16Hd256                     964.3 us   5.1%
+QmmVecQ4WordSubgroupBF16R2S32W2FastB1         687.6 us   3.7%
+
+#### coreglass f7cbf59, xray --diff 1A (fold off) 2B (fold on) --compare
+# xray diff
+
+before: omarchy-mlx:gpu-profile  |  after: omarchy-mlx:gpu-profile
+
+| delta | direction | unit | component | label | before | after | share delta |
+|---|---|---|---|---|---|---|---|
+| -11711.0 us/dispatch | improvement | us/dispatch | host | dispatch record, median | 24381.5 | 12670.5 | – |
+| -504.73 ms | improvement | ms | host | submit | 1052.335 | 547.605 | -0.0379 |
+| -238.196 ms | improvement | ms | gpu | BinarySimpleBF16 | 286.129959 | 47.933819 | -0.0796 |
+| -90.0 GFLOP/s | regression | GFLOP/s | gpu | prefill matmul, 21 rows, 1536 in, 6144 out | 1121.0 | 1031.0 | – |
+| -82.7 GFLOP/s | regression | GFLOP/s | gpu | prefill matmul, 21 rows, 6080..6144 in, 1536 out | 537.2 | 454.5 | – |
+| -38.5 GFLOP/s | regression | GFLOP/s | gpu | prefill matmul, all shapes | 573.6 | 535.1 | – |
+| 31.61 GB/s | improvement | GB/s | gpu | decode weight reads, QmmVecQ4WordSubgroupBF16R2S8W2Fast, 5.062 MiB | 91.39 | 123.0 | – |
+| -29.944 ms | improvement | ms | gpu | QmmVecQ4WordSubgroupBF16R2S8W2Fast | 217.80899 | 187.865082 | +0.0662 |
+| -28.919 ms | improvement | ms | gpu | QmmVecQ4WordSubgroupBF16R2S8W2 | 63.165204 | 34.245896 | +0.0023 |
+| 28.9 GB/s | improvement | GB/s | gpu | decode weight reads, QmmVecQ4WordSubgroupBF16R2S8W2Fast, 10.12 MiB | 154.3 | 183.2 | – |
+
+## New in after
+
+| label | unit | value |
+|---|---|---|
+| GegluBF16 | ms | 84.356685 |
+| QmmVecQ4WordSubgroupBF16R2S32W2FastB1 | ms | 44.008038 |
+| MatmulF32 | ms | 42.741675 |
+| NormAddNormBF16 | ms | 41.229843 |
+| decode weight reads, QmmVecQ4WordSubgroupBF16R2S8W2Fast, 1.688 MiB | GB/s | 70.85 |
+| no measured time: QmmVecQ4WordSubgroupBF16R2S8W2 | dispatches | 1 |
+
+## Removed from after
+
+| label | unit | value |
+|---|---|---|
+| FusedChainBF16 | ms | 368.740723 |
+| BinaryVecBF16 | ms | 306.29805 |
+| ElementwiseBF16 | ms | 199.415171 |
+| ElementwiseLiteBF16 | ms | 46.142128 |
+| decode weight reads, QmmVecQ4WordSubgroupBF16R2S8W2, 0.2109 MiB | GB/s | 7.177 |
+| no measured time: BinarySimpleBF16 | dispatches | 3 |
+
+## Value totals
+
+| unit | before | after | delta |
+|---|---|---|---|
+| dispatches | 82 | 78 | -4 |
+| ms | 3145.103351 | 1579.795921 | -1565.30743 |
+| us/dispatch | 24381.5 | 12670.5 | -11711.0 |
+
+counts: 27 matched, 25 changed, 2 unchanged, 6 new, 6 removed

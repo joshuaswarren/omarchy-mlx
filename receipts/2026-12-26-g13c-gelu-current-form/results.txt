@@ -1,0 +1,36 @@
+#### tests, logits and route, release wheel
+SETTLE runnable=2.5800 SETTLE-SKIPPED
+0.34.0.dev202612261336+e0f4052e 0.31.3 Apple M1 Max (G13C C0)
+== all 65,536 inputs and the controls, on this GPU
+[doctest] test cases:      2 |      2 passed | 0 failed | 160 skipped
+[doctest] assertions: 920216 | 920216 passed | 0 failed |
+== raw logits
+mlx 0.34.0.dev202612261336+e0f4052e device Apple M1 Max (G13C C0)
+prompt 22 tokens, 96 steps, 69 different tokens, 25165824 logit words: default differs in 0 words, again 0 | own choice of default equal: True | sha 802c05cfbcda9c31
+prompt 26 tokens, 96 steps, 66 different tokens, 25165824 logit words: default differs in 0 words, again 0 | own choice of default equal: True | sha da65a853a16d6536
+prompt 28 tokens, 96 steps, 69 different tokens, 25165824 logit words: default differs in 0 words, again 0 | own choice of default equal: True | sha 9af5757c57311acc
+control, one weight moved by one step: 15446439 words differ in 96 of 96 steps
+LOGITS PASS
+== route, 48 tokens
+arm A ids 8fb8c4c25eec615e all=67849 GegluBF16=0 NormAddBF16=3430 NormAddNormBF16=1715 FusedChainBF16=10735 ElementwiseBF16=6815 BinarySimpleBF16=12031 BinaryVecBF16=10128
+arm B ids 8fb8c4c25eec615e all=32070 GegluBF16=3444 NormAddBF16=3430 NormAddNormBF16=1715 FusedChainBF16=64 ElementwiseBF16=44 BinarySimpleBF16=1935 BinaryVecBF16=112
+load 2.81 2.98 3.04
+GELU-COMPLETE bits 2026-12-26T17:05:25Z
+FOREIGN-GPU-USED count=0
+
+#### profile legs, diagnostics wheel of the same commit
+SETTLE runnable=3.1985 SETTLE-SKIPPED
+0.34.0.dev202612261847+diag.e0f4052 Apple M1 Max (G13C C0)
+leg 1A ids 87a56dafdcefac44 lines 86215
+leg 2B ids 87a56dafdcefac44 lines 40036
+leg 3B ids 87a56dafdcefac44 lines 40036
+leg 4A ids 87a56dafdcefac44 lines 86226
+leg 5A ids 87a56dafdcefac44 lines 84749
+leg 6B ids 87a56dafdcefac44 lines 40036
+leg 7B ids 87a56dafdcefac44 lines 40036
+leg 8A ids 87a56dafdcefac44 lines 84760
+GELU-COMPLETE profile 2026-12-26T18:56:30Z
+FOREIGN-GPU-USED count=0
+
+#### decode run, gave up on the quiet-host check
+SETTLE runnable=2.5591 SETTLE-TIMEOUT
