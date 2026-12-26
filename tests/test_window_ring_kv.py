@@ -120,6 +120,63 @@ class TestWindowRing:
         assert c.overwrites == 196         # 200 blocks - 4 slots
         assert c.live_spans == 4
 
+    def test_large_prefill_skips_doomed_blocks(self):
+        # One extend larger than the whole window: its first
+        # n_blocks - n_slots blocks are rewritten by later blocks of the
+        # same call, so they must never materialize spans; survivors, view
+        # and stats stay identical to the append-all baseline.
+        naive = NaiveWindowCache(8)
+        c = WindowRingCache(8, 4)  # 2 slots
+        c.extend(range(6))         # partially filled ring: block 0 + tail [4, 5]
+        naive.extend(range(6))
+        assert c.live_spans == 1 and c.span_allocs == 1
+
+        stream = range(6, 29)      # tail [4, 5] + 23 new tokens: 6 full blocks
+        c.extend(stream)           # flush, 1 remainder token (28) stays in tail
+        naive.extend(stream)
+        assert c.live_spans == 2
+        assert c.dense_view() == naive.dense_view() == tuple(range(21, 29))
+        assert c.span_allocs == 2 and c.span_frees == 0
+        assert c.overwrites == 5            # 7 total pushes - 2 slots
+        assert c.retained_tokens == 9
+
+        # follow-up push forming one full block wraps normally
+        c.extend([29, 30, 31])     # tail [28, 29, 30, 31] -> 1 full block
+        naive.extend([29, 30, 31])
+        assert c.dense_view() == naive.dense_view() == tuple(range(24, 32))
+        assert c.overwrites == 6 and c.span_allocs == 2
+        assert c.retained_tokens == 8
+
+        # full ring from one huge prefill: spans bounded by the slot count
+        c2, n2 = WindowRingCache(64, 16), NaiveWindowCache(64)  # 4 slots
+        c2.extend(range(16 * 40 + 7))
+        n2.extend(range(16 * 40 + 7))
+        assert c2.dense_view() == n2.dense_view() == tuple(range(583, 647))
+        assert c2.span_allocs == 4 and c2.span_frees == 0
+        assert c2.overwrites == 36          # 40 blocks - 4 slots
+        assert c2.retained_tokens == 64 + 7
+    def test_large_prefill_push_count_bounded(self):
+        # Regression: _push_block must run only for surviving blocks, so
+        # unoptimized materialize-everything code fails this count.
+        calls = []
+
+        class Counting(WindowRingCache):
+            def _push_block(self, block):
+                calls.append(block)
+                super()._push_block(block)
+
+        c = Counting(64, 16)             # 4 slots
+        c.extend(range(16 * 40 + 7))     # one call: 40 full blocks + 7 tail
+        assert calls == [
+            tuple(range(576, 592)),
+            tuple(range(592, 608)),
+            tuple(range(608, 624)),
+            tuple(range(624, 640)),
+        ]
+        assert c.span_allocs == 4 and c.overwrites == 36
+        assert c.span_frees == 0 and c.live_spans == 4
+        assert c.retained_tokens == 64 + 7
+
     def test_memory_bound(self):
         c = WindowRingCache(W)
         c.extend(range(W * 16))
