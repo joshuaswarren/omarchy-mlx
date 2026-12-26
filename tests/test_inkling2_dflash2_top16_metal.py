@@ -17,20 +17,20 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from test_inkling2_dflash2_patch import (
-    PATCH_032,
-    REDHAT_DFLASH2_CONFIG,
-    _extract_added_file,
-    _stubbed_dflash2,
-    mx,
-)
+if __package__:
+    from . import test_inkling2_dflash2_patch as patch_fixture
+else:
+    import test_inkling2_dflash2_patch as patch_fixture
 
 
 MODE = "MLX_OMARCHY_DFLASH2_HIERARCHICAL_TOP16"
+mx = patch_fixture.mx
 
 
 def _load():
-    with _stubbed_dflash2(_extract_added_file(PATCH_032)) as module:
+    with patch_fixture._stubbed_dflash2(
+        patch_fixture._extract_added_file(patch_fixture.PATCH_032)
+    ) as module:
         module.mx = mx
     mx.set_default_device(mx.gpu)
     return module
@@ -150,7 +150,7 @@ def _write_benchmark(output: Path):
         raise RuntimeError("ABBA measurement requires a Metal GPU; CPU timing is not valid")
     module = _load()
     mx.random.seed(297)
-    vocab = REDHAT_DFLASH2_CONFIG["draft_vocab_size"]
+    vocab = patch_fixture.REDHAT_DFLASH2_CONFIG["draft_vocab_size"]
     # The production common-token shortlist keeps about 54% of this vocabulary.
     cases = [(1, vocab), (4, vocab), (8, vocab), (8, vocab * 54 // 100)]
     results = [_benchmark(module._top16_candidates, mx.random.normal(shape).astype(mx.bfloat16))
