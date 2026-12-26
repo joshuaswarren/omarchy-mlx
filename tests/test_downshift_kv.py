@@ -135,6 +135,89 @@ class TestDownshift(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     kv_tier_footprint(NLAYERS, 4096, H, D, tokens_per_block=bad)
 
+    def test_batched_downshift_page_bytes_match_loop(self):
+        """The batched cold pass writes page-for-page the same slab bytes as
+        calling downshift_block per page — same spans, same page records,
+        same saved count (runs wherever mlx imports; the numeric core is
+        device-independent)."""
+        if not _HAS_MLX:
+            self.skipTest("requires the MLX wheel")
+
+        def run(batched: bool):
+            pol = DownshiftPolicy(anchor_layers=1, sink_blocks=0)
+            c = DownshiftCache(NLAYERS, 1 << 23, pol)
+            for layer in range(NLAYERS):
+                c.update(layer, _block(layer, 128), _block(layer + 100, 128))
+            saved = 0
+            for layer in range(NLAYERS):
+                for which in ("k", "v"):
+                    pages = c.vpt.pages(layer, which)
+                    for bi in range(len(pages)):
+                        if batched:
+                            continue
+                        saved += c.downshift_block(layer, which, bi)
+            if batched:
+                saved = c.downshift_cold_blocks(keep_warm_blocks=0)
+            snapshot = [
+                (p.span.offset, p.span.nbytes,
+                 bytes(c.slab.read(p.span).tolist()))
+                for layer in range(NLAYERS)
+                for which in ("k", "v")
+                for p in c.vpt.pages(layer, which)
+            ]
+            stats = c.tier_stats()
+            return saved, snapshot, stats
+
+        saved_loop, snap_loop, stats_loop = run(batched=False)
+        saved_batch, snap_batch, stats_batch = run(batched=True)
+        self.assertEqual(saved_loop, saved_batch)
+        self.assertEqual(snap_loop, snap_batch)
+        self.assertEqual(stats_loop, stats_batch)
+
+    def test_batched_downshift_mixed_tiers_keeps_fine_pages(self):
+        """A page already at the fine tier is left alone inside a batch, and
+        the batch's saved count still matches the per-block path."""
+        if not _HAS_MLX:
+            self.skipTest("requires the MLX wheel")
+        pol = DownshiftPolicy(anchor_layers=1, sink_blocks=0)
+        c = DownshiftCache(NLAYERS, 1 << 23, pol)
+        for layer in range(NLAYERS):
+            c.update(layer, _block(layer, 128), _block(layer + 100, 128))
+        pages = c.vpt.pages(1, "k")
+        # Move the middle cold page to the fine tier by hand (no eval needed:
+        # the read path only touches it in _read_block, which evals nothing).
+        c.downshift_block(1, "k", 0)
+        coarse_before = pages[1].fmt.bits
+        saved = c.downshift_cold_blocks(keep_warm_blocks=0)
+        # Page 0 was already fine: the batch must not touch it again.
+        self.assertEqual(pages[0].fmt.bits, c.downshift_policy.fine_bits)
+        self.assertEqual(pages[1].fmt.bits, c.downshift_policy.fine_bits)
+        self.assertEqual(coarse_before, c.downshift_policy.coarse_bits)
+
+        reference = DownshiftCache(NLAYERS, 1 << 23, pol)
+        for layer in range(NLAYERS):
+            reference.update(layer, _block(layer, 128), _block(layer + 100, 128))
+        reference.downshift_block(1, "k", 0)
+        expected = 0
+        for layer in range(NLAYERS):
+            for which in ("k", "v"):
+                for bi in range(len(reference.vpt.pages(layer, which))):
+                    expected += reference.downshift_block(layer, which, bi)
+        self.assertEqual(saved, expected)
+
+    def test_batched_downshift_single_block_uses_loop_path(self):
+        """A one-candidate cold set goes through downshift_block unchanged
+        (the batch needs at least two pages to pay off)."""
+        if not _HAS_MLX:
+            self.skipTest("requires the MLX wheel")
+        pol = DownshiftPolicy(anchor_layers=1, sink_blocks=0)
+        c = DownshiftCache(NLAYERS, 1 << 23, pol)
+        c.update(1, _block(1, 128), _block(101, 128))
+        saved = c.downshift_cold_blocks(keep_warm_blocks=0)
+        self.assertGreater(saved, 0)
+        page = c.vpt.pages(1, "k")[0]
+        self.assertEqual(page.fmt.bits, c.downshift_policy.fine_bits)
+
 
 if __name__ == "__main__":
     unittest.main()
