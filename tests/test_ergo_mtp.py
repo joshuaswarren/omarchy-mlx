@@ -1077,6 +1077,55 @@ class DraftShortlistUnitTests(unittest.TestCase):
         self.assertEqual(sl.size, base_size + 2)
         self._parity(head, x, sl)
 
+    def test_reset_skips_allocated_banks_with_no_active_rows(self):
+        h, v, r = 8, 96, 4
+        weights = (mx.arange(v * h).reshape(v, h) % 11).astype(mx.float32)
+
+        class Chunked:
+            dtype = mx.float32
+            slices = [weights[:32], weights[32:64], weights[64:]]
+
+        class Markov:
+            markov_w1 = nn.Embedding(v, r)
+            markov_w2 = nn.Linear(r, v, bias=False)
+
+        class EmptyBankRows:
+            def __getitem__(self, _index):
+                raise AssertionError("an empty shortlist bank must not be sliced")
+
+        head, markov = Chunked(), Markov()
+        markov.markov_w1.weight = (mx.arange(v * r).reshape(v, r) % 5).astype(mx.float32)
+        markov.markov_w2.weight = (mx.arange(v * r).reshape(v, r) % 7).astype(mx.float32)
+        x = mx.ones((2, h), dtype=mx.float32)
+        prev_id = 7
+        full_markov = markov.markov_w2(
+            markov.markov_w1(mx.array([prev_id], dtype=mx.int32))
+        )[0]
+
+        for ring in ("1", "0"):
+            with self.subTest(ring=ring):
+                sl = self._sl(head, markov, MLX_OMARCHY_DRAFT_TAIL_RING=ring)
+                middle = sl._banks[1]
+                self.assertEqual(middle.members, [])
+                sl.record([40])
+                self.assertEqual(middle.members, [40])
+                self._parity(head, x, sl)
+
+                sl.reset()
+                self.assertEqual(middle.members, [])
+                self.assertIsNotNone(middle.w)
+                self.assertIsNotNone(middle.mw2)
+                ids = mx.array(sl._col_ids, dtype=mx.int32)
+                with patch.object(middle, "w", EmptyBankRows()), patch.object(
+                    middle, "mw2", EmptyBankRows()
+                ):
+                    self._parity(head, x, sl)
+                    self.assertTrue(bool(mx.all(sl.markov_bias(prev_id) == full_markov[ids])))
+
+                sl.record([41])
+                self.assertEqual(middle.members, [41])
+                self._parity(head, x, sl)
+
     def test_tail_ring_matches_legacy_outputs(self):
         """Ring and concat arms produce identical cols and logits, bit-exact."""
         mx.random.seed(13)
