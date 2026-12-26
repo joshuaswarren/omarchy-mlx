@@ -333,6 +333,13 @@
       },
       "kernels": []
     },
+    "q4-geglu-clipped-gate-up": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 clipped GeGLU gate-up is bit-exact in one dispatch",
+      "kernels": [
+        "QmmVecQ4SwigluBF16R2S8W2"
+      ]
+    },
     "swiglu-r2s19-w2pipe-p2": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager q4 decode gemv swiglu r2s19 pipelined p2 variant is bit-exact",
@@ -403,7 +410,7 @@
       "token_parity_receipt": "receipts/2026-12-13-kvarn-k4v2-sdpa-parity.md"
     }
   },
-  "unverified_cap": 152,
+  "unverified_cap": 151,
   "unverified": [
     "ArgReduceCombine",
     "ErgoMoeCombineBF16",
@@ -507,7 +514,6 @@
     "QmmVecQ4SwigluBF16R2S16W2Fast",
     "QmmVecQ4SwigluBF16R2S19W2Fast",
     "QmmVecQ4SwigluBF16R2S32W2Fast",
-    "QmmVecQ4SwigluBF16R2S8W2",
     "QmmVecQ4SwigluBF16R2S8W2Fast",
     "Qwen4RouterScoresF32",
     "ReduceRowCombineBF16",
