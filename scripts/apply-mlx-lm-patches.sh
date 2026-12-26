@@ -151,9 +151,9 @@ SERIES_PATCHES=(
   mlx-lm-batch-rotating-kv.patch
   mlx-lm-request-admission.patch
   mlx-lm-moe-mixed-experts.patch
+  mlx-lm-prompt-cache-reuse-budget.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
-  mlx-lm-prompt-cache-reuse-budget.patch
 )
 series_already_applied() {
   local name="$1"
