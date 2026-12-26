@@ -27,12 +27,15 @@ reference used by the parity gate.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
+from operator import attrgetter
 
 import mlx.core as mx
 
 GROUP_SIZE = 64
 TOKENS_PER_BLOCK = 64
+_SPAN_OFFSET = attrgetter("offset")
 
 
 class Precision:
@@ -139,17 +142,21 @@ class Slab:
         raise SlabFull(f"{nbytes} bytes requested, {self.capacity - self.used_bytes} free")
 
     def free(self, span: Span) -> None:
-        self._free.append(span)
-        self._free.sort(key=lambda s: s.offset)
-        merged = [self._free[0]]
-        for s in self._free[1:]:
-            last = merged[-1]
-            same_chunk = last.offset // self.CHUNK == s.offset // self.CHUNK
-            if same_chunk and last.offset + last.nbytes == s.offset:
-                last.nbytes += s.nbytes
-            else:
-                merged.append(s)
-        self._free = merged
+        free = self._free
+        start, end = span.offset, span.offset + span.nbytes
+        chunk = start // self.CHUNK
+        i = bisect_right(free, start, key=_SPAN_OFFSET)
+        if i < len(free) and (right := free[i]).offset == end and end // self.CHUNK == chunk:
+            right.offset = start
+            right.nbytes += span.nbytes
+        else:
+            right = Span(start, span.nbytes)
+            free.insert(i, right)
+        if i:
+            left = free[i - 1]
+            if left.offset + left.nbytes == start and left.offset // self.CHUNK == chunk:
+                left.nbytes += right.nbytes
+                free.pop(i)
 
 
 @dataclass
