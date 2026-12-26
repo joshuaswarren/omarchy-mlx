@@ -62,10 +62,15 @@ def _prefix_count(matches, axis=-1):
 
 
 def _local(history, length, tail, depth, rows):
-    ends = mx.arange(history.size, dtype=mx.int32)
+    # A suffix start at or after `length` can never win: the score zeroes it. Scoring
+    # only the starts before `length` is exact and skips the rest of the storage, which
+    # is the part that grows: the history buffer doubles in pow2 steps, so a session
+    # spends its early and middle steps at 1.1-2x less scan per propose (the decode
+    # frontier fills the buffer only at the very end of a storage epoch).
+    ends = mx.arange(length, dtype=mx.int32)
     left = ends[:, None] - depth[None, :]
     count = _prefix_count((left >= 0) & (history[mx.maximum(left, 0)] == tail))
-    score = mx.where((ends < length) & (count >= 2), count * history.size + ends, 0)
+    score = mx.where(count >= 2, count * history.size + ends, 0)
     best = mx.max(score)
     end = best % history.size
     return best // history.size, history[mx.minimum(end + rows, history.size - 1)], mx.where(
