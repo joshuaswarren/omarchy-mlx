@@ -1,0 +1,45 @@
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -1777,26 +1777,37 @@
+         """
+         In-place filter to keep just the given indices in the cache.
+         """
++        rows, padding = _host_list(batch_indices), self.left_padding_list
++        if rows is not None and padding is not None:
++            # A prompt wave moving to decode often keeps every row in order.
++            # With no common left padding, the cache is already the result.
++            if rows == list(range(len(padding))) and 0 in padding:
++                return
++            padding = [padding[i] for i in rows]
++        else:
++            padding = None
+         if self.keys is not None:
+             self.keys = self.keys[batch_indices]
+             self.values = self.values[batch_indices]
+-        rows, mirror = _host_list(batch_indices), self.offset_list
++        mirror = self.offset_list
+         self._set_offset(
+             self.offset[batch_indices], None if rows is None or mirror is None else [mirror[i] for i in rows]
+         )
+         self.left_padding = self.left_padding[batch_indices]
+
+         # Shift left to reduce padding
+-        mirror = self.left_padding.tolist()
+-        self.left_padding_list = mirror
+-        min_left_pad = min(mirror)
++        # Python row selections can reuse the host mirror rather than
++        # synchronizing the GPU to read the same metadata again per layer.
++        padding = self.left_padding.tolist() if padding is None else padding
++        self.left_padding_list = padding
++        min_left_pad = min(padding)
+         if min_left_pad > 0:
+             if self.keys is not None:
+                 self.keys = self.keys[..., min_left_pad:, :]
+                 self.values = self.values[..., min_left_pad:, :]
+             self._idx -= min_left_pad
+             self.left_padding -= min_left_pad
+-            self.left_padding_list = [p - min_left_pad for p in mirror]
++            self.left_padding_list = [p - min_left_pad for p in padding]
+
+     def extend(self, other):
+         """
