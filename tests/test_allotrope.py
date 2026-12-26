@@ -156,6 +156,24 @@ class TestCache(unittest.TestCase):
             self.assertTrue(bool(mx.all(ak == rk).item()))
             self.assertTrue(bool(mx.all(av == rv).item()))
 
+    def test_count_uses_full_pages_and_pending_tail_without_walking_pages(self):
+        class NoIteration(list):
+            def __iter__(self):
+                raise AssertionError("counting tokens must not walk sealed pages")
+
+        a = AllotropeCache(2, 1 << 20, tokens_per_block=16)
+        x = _block(3, 35)
+        a.update(0, x, x)
+        pages = a.vpt.pages
+        with patch.object(a.vpt, "pages", side_effect=lambda *key: NoIteration(pages(*key))):
+            self.assertEqual(a.n_tokens(0), 35)
+            self.assertEqual(a.n_tokens(1), 0)
+
+        a.evict_layer(0)
+        self.assertEqual(a.n_tokens(0), 0)
+        a.update(0, x[:, :, :7], x[:, :, :7])
+        self.assertEqual(a.n_tokens(0), 7)
+
     def test_decode_steps_mint_no_pages(self):
         """One-token updates (the decode contract): a sub-block tail buffers
         dense until a full block lands — no page per token, no O(tokens) concat."""
