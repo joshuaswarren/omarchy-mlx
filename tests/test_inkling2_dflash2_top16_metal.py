@@ -151,7 +151,8 @@ def _write_benchmark(output: Path):
     module = _load()
     mx.random.seed(297)
     vocab = REDHAT_DFLASH2_CONFIG["draft_vocab_size"]
-    cases = [(1, vocab), (4, vocab), (8, vocab)]
+    # The production common-token shortlist keeps about 54% of this vocabulary.
+    cases = [(1, vocab), (4, vocab), (8, vocab), (8, vocab * 54 // 100)]
     results = [_benchmark(module._top16_candidates, mx.random.normal(shape).astype(mx.bfloat16))
                for shape in cases]
     report = {
