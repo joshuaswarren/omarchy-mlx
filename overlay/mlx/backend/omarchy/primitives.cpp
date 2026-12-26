@@ -32589,7 +32589,13 @@ void CategoricalGumbelArgmax::eval_gpu(
   array& token = outputs.at(0);
   const uint64_t n = logits.shape(-1);
   const uint64_t rows = logits.size() / n;
-  const uint64_t chunks = (n + kCategoricalChunk - 1) / kCategoricalChunk;
+  // Single-row draws with n >= 2 pair index i in [0, n/2) with its partner
+  // j = i + n/2 + (n & 1) under the exact same Threefry2x32 counter, halving
+  // PRNG hashes, workgroups, and combine partials while keeping 0-ULP parity.
+  const bool paired = rows == 1 && n >= 2 &&
+      !omarchy::env_flag("MLX_OMARCHY_NO_CATEGORICAL_PAIRED");
+  const uint64_t span = paired ? (n / 2) : n;
+  const uint64_t chunks = (span + kCategoricalChunk - 1) / kCategoricalChunk;
   const bool routed = logits.ndim() >= 1 && n > 0 && rows >= 1 &&
       logits.dtype() != bool_ && key.dtype() == uint32 &&
       key.size() == 2 && chunks <= kCategoricalMaxChunks &&
@@ -32633,6 +32639,7 @@ void CategoricalGumbelArgmax::eval_gpu(
       checked_item_offset(token, token.size(), tag, token);
   params.matrix_m = kCategoricalChunk;
   params.matrix_n = static_cast<uint32_t>(chunks);
+  params.flags = paired ? 1u : 0u;
   omarchy::ComputeKernel kernel;
   switch (logits_d.dtype()) {
     case float16:
