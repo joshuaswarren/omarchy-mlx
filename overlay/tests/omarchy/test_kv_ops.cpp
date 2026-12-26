@@ -10,8 +10,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -948,4 +952,81 @@ TEST_CASE("safetensors load round-trips bf16 bit patterns") {
   CHECK_EQ(values[2], 0.5f);
   CHECK_EQ(values[3], -4.0f);
   std::remove(path.c_str());
+}
+
+TEST_CASE("Q4 Q8 KV page strides match dense BF16 dequantization bit-exactly") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto stream = gpu_stream();
+  const auto& capabilities = omarchy::device(0).capabilities();
+  if (!capabilities.storage_buffer_16bit_access || !capabilities.shader_int16) {
+    skip("Vulkan device lacks required BF16 storage features.");
+    return;
+  }
+  // Different batch/head/page extents and distinct typed offsets/pitches
+  // expose mistakes in logical->physical row and slab address calculation.
+  constexpr int b = 2, h = 3, pages = 5, t = 7, d = 128;
+  struct Env {
+    const char* key = "MLX_OMARCHY_KV_PAGE_DEQUANT";
+    std::optional<std::string> previous;
+    Env() {
+      if (const char* value = std::getenv(key)) {
+        previous = value;
+      }
+      setenv(key, "1", 1);
+    }
+    ~Env() {
+      if (previous) {
+        setenv(key, previous->c_str(), 1);
+      } else {
+        unsetenv(key);
+      }
+    }
+  } enable;
+  for (const int bits : {4, 8}) {
+    CAPTURE(bits);
+    const int width = d * bits / 32;
+    const int groups = d / 64;
+    const int packed_stride = b * h * t * width + 32;
+    const int scale_stride = b * h * t * groups + 12;
+    const int bias_stride = b * h * t * groups + 19;
+    std::vector<uint32_t> codes(11 + pages * packed_stride);
+    std::vector<float> scales(17 + pages * scale_stride);
+    std::vector<float> biases(7 + pages * bias_stride);
+    for (size_t i = 0; i < codes.size(); ++i) {
+      codes[i] = static_cast<uint32_t>(i * 0x9e3779b9u);
+    }
+    for (size_t i = 0; i < scales.size(); ++i) {
+      scales[i] = static_cast<float>(i % 79 + 1) * 0.0078125f;
+    }
+    for (size_t i = 0; i < biases.size(); ++i) {
+      biases[i] = static_cast<float>(static_cast<int>(i % 33) - 16) * 0.125f;
+    }
+    const auto view = [&](array flat, int cols, int pitch, int offset) {
+      return as_strided(
+          flat, {b, h, pages, t, cols}, {h * t * cols, t * cols, pitch, cols, 1},
+          offset, stream);
+    };
+    auto w = view(array(codes.begin(), {static_cast<int>(codes.size())}, uint32),
+                  width, packed_stride, 11);
+    auto s = view(array(scales.begin(), {static_cast<int>(scales.size())}, bfloat16),
+                  groups, scale_stride, 17);
+    auto v = view(array(biases.begin(), {static_cast<int>(biases.size())}, bfloat16),
+                  groups, bias_stride, 7);
+    auto got = dequantize(w, s, v, 64, bits, "affine", {}, {}, stream);
+    auto expect = dequantize(
+        contiguous(w, false, stream), contiguous(s, false, stream),
+        contiguous(v, false, stream), 64, bits, "affine", {}, {}, stream);
+    got.eval();
+    expect.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    REQUIRE_EQ(got.dtype(), bfloat16);
+    REQUIRE_EQ(expect.dtype(), bfloat16);
+    REQUIRE_EQ(got.size(), static_cast<size_t>(b * h * pages * t * d));
+    REQUIRE_EQ(got.shape(), expect.shape());
+    CHECK_EQ(std::memcmp(
+                 got.data<bfloat16_t>(), expect.data<bfloat16_t>(), got.nbytes()),
+             0);
+  }
 }

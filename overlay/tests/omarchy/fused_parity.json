@@ -11,6 +11,13 @@
       "case": "float32 -> bfloat16 GPU stores round to nearest even",
       "kernels": ["CastF32BF16", "CastIntW4W2"]
     },
+    "affine-kv-pages-bf16": {
+      "binary": "omarchy_kv_ops_tests",
+      "case": "Q4 Q8 KV page strides match dense BF16 dequantization bit-exactly",
+      "kernels": [
+        "DequantKvPagesBF16"
+      ]
+    },
     "swiglu-bf16": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager bf16 swiglu is bit-exact and one dispatch",
