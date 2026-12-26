@@ -16,8 +16,9 @@
 //   th * sh = ph - pad_h + (Kh - 1 - kh) * dh
 //   tw * sw = pw - pad_w + (Kw - 1 - kw) * dw
 // for 0 <= th < H_in, 0 <= kh < Kh, 0 <= tw < W_in, 0 <= kw < Kw.
-// Taps are accumulated in ascending (kh, kw) order (matching conv.comp) in
-// float32 until the single final store to out.dtype().
+// Divisible stride/dilation pairs reduce to a unit-dilation grid. Otherwise,
+// valid width taps recur every sw / gcd(sw, dw) once the first one is found.
+// Both walks accumulate in ascending (kh,kw) order in float32, as in conv.comp.
 //
 // Push constants (fixed omarchy::ComputeParams layout):
 //   count         B * H_out * W_out * C_out output elements
@@ -93,6 +94,41 @@ layout(push_constant) uniform Params {
   uint shape[4];
 } params;
 
+float sum_lattice(
+    int uh, int uw, int sh, int sw, uint kh_ext, uint kw_ext,
+    uint h_in, uint w_in, uint base, uint row_stride) {
+  int num_h = uh - int(kh_ext) + 1;
+  int th_min = num_h > 0 ? (num_h + sh - 1) / sh : 0;
+  int th_max = min(int(h_in) - 1, uh / sh);
+  int num_w = uw - int(kw_ext) + 1;
+  int tw_min = num_w > 0 ? (num_w + sw - 1) / sw : 0;
+  int tw_max = min(int(w_in) - 1, uw / sw);
+  uint row_start = base + uint(th_max) * w_in * row_stride +
+      uint(uh - th_max * sh) * kw_ext + uint(tw_max) * row_stride +
+      uint(uw - tw_max * sw);
+  uint row_step = w_in * row_stride - uint(sh) * kw_ext;
+  uint col_step = row_stride - uint(sw);
+  float acc = 0.0;
+  for (int th = th_max; th >= th_min; --th) {
+    uint addr = row_start;
+    for (int tw = tw_max; tw >= tw_min; --tw) {
+      acc += input_y.values[addr];
+      addr -= col_step;
+    }
+    row_start -= row_step;
+  }
+  return acc;
+}
+
+uint gcd(uint a, uint b) {
+  while (b != 0u) {
+    uint rem = a % b;
+    a = b;
+    b = rem;
+  }
+  return a;
+}
+
 void main() {
   const uint kh_ext = params.operation;
   const uint kw_ext = params.lhs_size;
@@ -128,39 +164,45 @@ void main() {
 
     if (dh == 1u && dw == 1u) {
       if (uh >= 0 && uw >= 0) {
-        int num_h = uh - int(kh_ext) + 1;
-        int th_min = num_h > 0 ? (num_h + int(sh) - 1) / int(sh) : 0;
-        int th_max = min(int(h_in) - 1, uh / int(sh));
-        int num_w = uw - int(kw_ext) + 1;
-        int tw_min = num_w > 0 ? (num_w + int(sw) - 1) / int(sw) : 0;
-        int tw_max = min(int(w_in) - 1, uw / int(sw));
-        for (int th = th_max; th >= th_min; --th) {
-          uint kh = uint(uh - th * int(sh));
-          uint row_h_base =
-              base + uint(th) * w_in * row_stride + kh * kw_ext;
-          for (int tw = tw_max; tw >= tw_min; --tw) {
-            uint kw = uint(uw - tw * int(sw));
-            acc += input_y.values[row_h_base + uint(tw) * row_stride + kw];
-          }
-        }
+        acc = sum_lattice(
+            uh, uw, int(sh), int(sw), kh_ext, kw_ext, h_in, w_in,
+            base, row_stride);
       }
-    } else {
+    } else if (sh % dh == 0u && sw % dw == 0u) {
+      if (uh >= 0 && uw >= 0 &&
+          uint(uh) % dh == 0u && uint(uw) % dw == 0u) {
+        acc = sum_lattice(
+            int(uint(uh) / dh), int(uint(uw) / dw), int(sh / dh), int(sw / dw),
+            kh_ext, kw_ext, h_in, w_in, base, row_stride);
+      }
+    } else if (uh >= 0 && uw >= 0) {
       int in_h_dil = int((h_in - 1u) * sh + 1u);
       int in_w_dil = int((w_in - 1u) * sw + 1u);
-      for (uint kh = 0u; kh < kh_ext; ++kh) {
-        int in_h = uh - int(kh * dh);
-        if (in_h < 0 || in_h >= in_h_dil || (in_h % int(sh)) != 0) {
-          continue;
+      uint kw_last = min(kw_ext - 1u, uint(uw) / dw);
+      uint kw = 0u;
+      for (; kw <= kw_last; ++kw) {
+        int in_w = uw - int(kw * dw);
+        if (in_w < in_w_dil && (uint(in_w) % sw) == 0u) {
+          break;
         }
-        uint th = uint(in_h) / sh;
-        uint row_h_base = base + th * w_in * row_stride + kh * kw_ext;
-        for (uint kw = 0u; kw < kw_ext; ++kw) {
-          int in_w = uw - int(kw * dw);
-          if (in_w < 0 || in_w >= in_w_dil || (in_w % int(sw)) != 0) {
+      }
+      if (kw <= kw_last) {
+        uint divisor = gcd(sw, dw);
+        uint kw_step = sw / divisor;
+        uint tw = uint(uw - int(kw * dw)) / sw;
+        uint col_offset = tw * row_stride + kw;
+        uint col_step = (dw / divisor) * row_stride - kw_step;
+        for (uint kh = 0u; kh < kh_ext; ++kh) {
+          int in_h = uh - int(kh * dh);
+          if (in_h < 0 || in_h >= in_h_dil || (uint(in_h) % sh) != 0u) {
             continue;
           }
-          uint tw = uint(in_w) / sw;
-          acc += input_y.values[row_h_base + tw * row_stride + kw];
+          uint th = uint(in_h) / sh;
+          uint addr = base + th * w_in * row_stride + kh * kw_ext + col_offset;
+          for (uint tap = kw; tap <= kw_last; tap += kw_step) {
+            acc += input_y.values[addr];
+            addr -= col_step;
+          }
         }
       }
     }

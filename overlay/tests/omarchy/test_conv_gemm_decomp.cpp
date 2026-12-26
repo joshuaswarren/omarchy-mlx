@@ -904,6 +904,45 @@ TEST_CASE("conv_transpose2d single-gemm ola matches cpu across dtypes shapes dil
   }
 }
 
+TEST_CASE("dilated overlap-add matches scalar scatter with clipped and empty cells") {
+  if (!compute_available()) {
+    return;
+  }
+  const auto gpu = new_stream(Device::gpu);
+  constexpr int h = 3, w = 5, kh = 5, kw = 7, dh = 2, dw = 4, ph = 1, pw = 3;
+  std::vector<float> input(h * w), weights(kh * kw);
+  for (int i = 0; i < h * w; ++i) {
+    input[i] = static_cast<float>(i % 7 - 2);
+  }
+  for (int i = 0; i < kh * kw; ++i) {
+    weights[i] = static_cast<float>(i % 9 - 4);
+  }
+  const array x(input.begin(), {1, h, w, 1}, float16);
+  const array kernel(weights.begin(), {1, kh, kw, 1}, float16);
+  for (auto [sh, sw] : {std::pair{4, 8}, std::pair{3, 6}}) {
+    const int oh = (h - 1) * sh - 2 * ph + (kh - 1) * dh + 1;
+    const int ow = (w - 1) * sw - 2 * pw + (kw - 1) * dw + 1;
+    std::vector<float> expected(oh * ow);
+    for (int ih = 0; ih < h; ++ih) {
+      for (int iw = 0; iw < w; ++iw) {
+        for (int j = 0; j < kh; ++j) {
+          const int row = ih * sh + j * dh - ph;
+          for (int i = 0; i < kw; ++i) {
+            const int col = iw * sw + i * dw - pw;
+            if (row >= 0 && row < oh && col >= 0 && col < ow) {
+              expected[row * ow + col] += input[ih * w + iw] * weights[j * kw + i];
+            }
+          }
+        }
+      }
+    }
+    const auto out = conv_transpose2d(
+        x, kernel, {sh, sw}, {ph, pw}, {dh, dw}, {0, 0}, 1, gpu);
+    REQUIRE(out.shape() == Shape{1, oh, ow, 1});
+    CHECK(flat(out, gpu) == expected);
+  }
+}
+
 // Review-regression pin: on f32/bf16 inputs a single (tap, channel) dot can
 // reach +/-3.4e38 and overflow the f32 Y scratch even when the direct
 // kernel's flat tap-by-channel accumulation stays finite after
