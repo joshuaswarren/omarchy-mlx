@@ -485,14 +485,14 @@ def load_text_model(pack_dir, *, admitted=None):
 
 
 def _detokenizer_class_for(pack_dir):
-    """The streaming detokenizer class mlx_lm.load would pick, or None.
+    """The streaming detokenizer class mlx_lm.load would pick.
 
     Constructing TokenizerWrapper directly (as this loader does) skips
     mlx_lm.load's auto-detection and falls back to the naive class, which
     re-decodes every token of the current line on each streamed segment.
     Replaying the same tokenizer.json dispatch here keeps the pack's
-    serving path on the linear classes mlx_lm intended. None keeps the
-    naive default for anything unrecognized.
+    serving path on the linear classes mlx_lm intended. Unrecognized
+    metadata keeps the naive default.
     """
     from mlx_lm.tokenizer_utils import (
         BPEStreamingDetokenizer,
@@ -508,9 +508,9 @@ def _detokenizer_class_for(pack_dir):
         tokenizer_content = json.loads(tokenizer_json.read_text())
     except (OSError, ValueError):
         return NaiveStreamingDetokenizer
-    if "decoder" not in tokenizer_content:
+    decoder = tokenizer_content.get("decoder") if isinstance(tokenizer_content, dict) else None
+    if not isinstance(decoder, dict):
         return NaiveStreamingDetokenizer
-    decoder = tokenizer_content["decoder"]
     if _is_spm_decoder(decoder):
         return SPMStreamingDetokenizer
     if _is_spm_decoder_no_space(decoder):
@@ -527,11 +527,9 @@ def load_tokenizer(pack_dir):
     from transformers import AutoTokenizer
     from mlx_lm.tokenizer_utils import TokenizerWrapper
 
-    wrapper = TokenizerWrapper(AutoTokenizer.from_pretrained(str(pack_dir)))
-    # Opt-in (default OFF): use the streaming detokenizer class mlx_lm.load
-    # would have picked. The naive default re-decodes every token of the
-    # current line on each streamed segment, which is quadratic per line on
-    # the serve path; the detected classes are linear.
-    if os.environ.get("MLX_OMARCHY_SERVE_FAST_DETOK") == "1":
-        wrapper._detokenizer_class = _detokenizer_class_for(pack_dir)
-    return wrapper
+    tokenizer = AutoTokenizer.from_pretrained(str(pack_dir))
+    if os.environ.get("MLX_OMARCHY_SERVE_FAST_DETOK") == "0":
+        return TokenizerWrapper(tokenizer)
+    # Both mlx-lm series take the class at construction; 0.32 builds the
+    # streaming detokenizer immediately rather than on first access.
+    return TokenizerWrapper(tokenizer, detokenizer_class=_detokenizer_class_for(pack_dir))
