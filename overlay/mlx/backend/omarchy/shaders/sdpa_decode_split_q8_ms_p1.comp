@@ -1,7 +1,7 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Two-phase Split-K pass 1 for affine-q8 KV decode/verify SDPA (1 <= q_len <= 8,
+// Two-phase Split-K pass 1 for affine-q4/q8 KV decode/verify SDPA (1 <= q_len <= 8,
 // head_dim=128 or 256, group_size=32 or 64, bits=4 or 8) with optional additive BF16 mask.
 // Feeds directly into sdpa_decode_split_ms_p2.comp (which folds optional
 // 1D/2D BF16 attention sinks and guards all-masked chunks against NaN).
@@ -9,20 +9,32 @@
 // Compile-time specialization: SPLIT_R in {1, 2, 3, 4, 8} (GQA repeats = Hq / Hkv).
 //
 // Grid = (ceil(k_len / 128), kv_heads, q_len), local_size_x = 128 (4 subgroups of 32).
-// - Phase 1 (Score): each subgroup walks 32 contiguous keys with coalesced
-//   128-byte K reads, dequantizing K once across all SPLIT_R query heads and
-//   storing scores in s_p (only Q[SPLIT_R] live -> zero register spill).
-// - Softmax: 128 threads compute exact block max, 1 exp() per key, and sums.
-// - Phase 2 (Value): Q is dead; each subgroup walks 32 keys with coalesced
-//   128-byte V reads, dequantizing V once across all SPLIT_R accumulators
-//   with pure FMA and zero exp/branches.
-// - STAGE_K64: two pairs of subgroups share 64 packed keys per step. Each
-//   pair scores four heads. Keep all 128 score slots for the original fold.
+// - Phase 1 (Score):
+//     * Q4 HD=128: 16-lane half-subgroup per key (2 keys/subgroup per load,
+//       128-byte coalesced K loads, zero duplicate uint32 reads, 4-key unrolled
+//       prefetch + 4-stage butterfly reduce-scatter -> 5x fewer shuffles).
+//     * Q4 HD=256: 32 lanes each own 1 unique uint32 (8 nibbles = 8 dims ->
+//       128-byte coalesced K load, zero duplicate reads, 2x fewer scale/bias
+//       loads) + 2-key prefetch + 2-key butterfly reduce-scatter (zero spill).
+//     * Q8 HD=128: 4-key batched prefetch + 4-key butterfly reduce-scatter
+//       (6 shuffles per 4 keys vs 20 -> 3.33x fewer shuffles).
+//     * Q8 HD=256 (direct & STAGE_K64): 2-key batched prefetch + 2-key
+//       butterfly reduce-scatter (zero register spill, 0-ULP bit-identical
+//       between direct and STAGE_K64).
+//     * Unmasked fast path hoisted outside K and V loops; broadcast-mask empty
+//       blocks early-exit before any K/V reads.
+// - Phase 2 (Softmax): 128 threads compute exact block max, 1 exp() per key, and sums.
+// - Phase 3 (Value): unmasked straight-line batched V prefetch; masked path
+//   skips zero-weight keys uniformly across the subgroup.
+// - Phase 4 (Fold): Multi-head subgroup-partitioned shared fold (reusing dead
+//   s_p / s_k) cutting workgroup barriers from 2*SPLIT_R down to 1-3 barriers,
+//   with coalesced scratch stores.
 
 #version 460
 
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_control_flow_attributes : require
@@ -45,6 +57,17 @@
 
 #if HEAD_DIM != 128 && HEAD_DIM != 256
 #error "sdpa_decode_split_q8_ms_p1.comp supports HEAD_DIM=128 or HEAD_DIM=256 only"
+#endif
+
+#if SPLIT_BITS == 4 && HEAD_DIM == 128
+#define Q4_HD128_HALF 1
+#define Q4_HD256_WORD 0
+#elif SPLIT_BITS == 4 && HEAD_DIM == 256
+#define Q4_HD128_HALF 0
+#define Q4_HD256_WORD 1
+#else
+#define Q4_HD128_HALF 0
+#define Q4_HD256_WORD 0
 #endif
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
@@ -108,8 +131,9 @@ const uint SUBGROUPS = 4u;
 shared float s_p[SPLIT_R * BK];
 shared float s_max[SPLIT_R * SUBGROUPS];
 shared float s_sum[SPLIT_R * SUBGROUPS];
-shared float s_o[SUBGROUPS * D];
 
+// Shared fold scratch kept strictly within host shared-memory gates:
+// HD=128 <= 8192 B, HD=256 <= 12288 B, STAGE_K64 <= 25088 B.
 #ifdef STAGE_K64
 #if HEAD_DIM != 256 || SPLIT_BITS != 8 || SPLIT_R != 8
 #error "STAGE_K64 requires affine Q8, D=256 and eight query heads per KV head"
@@ -121,10 +145,189 @@ shared uint s_k[TILE * WORDS];
 shared float s_bias[BK];
 #else
 const uint SCORE_R = uint(SPLIT_R);
+#if HEAD_DIM == 128
+#if SPLIT_R == 1
+shared float s_o[3u * D];
+#elif SPLIT_R == 2
+shared float s_o[6u * D];
+#elif SPLIT_R == 3
+shared float s_o[9u * D];
+#elif SPLIT_R == 4
+shared float s_o[8u * D];
+#else
+shared float s_o[4u * D];
+#endif
+#else
+#if SPLIT_R == 1
+shared float s_o[3u * D];
+#elif SPLIT_R == 2
+shared float s_o[6u * D];
+#else
+shared float s_o[4u * D];
+#endif
+#endif
 #endif
 
 float bf16_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
+}
+
+#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
+#define Q4_NIB(p, shift) \
+  (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
+#define Q8_BYTE_LOW(p, shift) \
+  (uintBitsToFloat(((p) & (0xffu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
+
+vec4 dequant_q4_lo(uint w, float s, float b) {
+  return vec4(
+      fma(Q4_NIB(w, 0u), s, b),
+      fma(Q4_NIB(w, 4u), s, b),
+      fma(Q4_NIB(w, 8u), s, b),
+      fma(Q4_NIB(w, 12u), s, b));
+}
+
+vec4 dequant_q4_hi(uint w, float s, float b) {
+  uint hi = w >> 16u;
+  return vec4(
+      fma(Q4_NIB(hi, 0u), s, b),
+      fma(Q4_NIB(hi, 4u), s, b),
+      fma(Q4_NIB(hi, 8u), s, b),
+      fma(Q4_NIB(hi, 12u), s, b));
+}
+
+vec4 dequant_q8(uint w, float s, float b) {
+  uint hi = w >> 16u;
+  return vec4(
+      fma(Q8_BYTE_LOW(w, 0u), s, b),
+      fma(Q8_BYTE_LOW(w, 8u), s, b),
+      fma(Q8_BYTE_LOW(hi, 0u), s, b),
+      fma(Q8_BYTE_LOW(hi, 8u), s, b));
+}
+
+// 4-key butterfly reduce-scatter across 32 lanes (6 shuffles vs 20):
+// lane 0 -> sum(d0), lane 8 -> sum(d1), lane 16 -> sum(d2), lane 24 -> sum(d3).
+float reduce_scatter_4x32(float d0, float d1, float d2, float d3, uint lane) {
+  bool hi16 = (lane & 16u) != 0u;
+  bool hi8 = (lane & 8u) != 0u;
+  float p0 = subgroupShuffleXor(hi16 ? d0 : d2, 16u);
+  float p1 = subgroupShuffleXor(hi16 ? d1 : d3, 16u);
+  float a0 = (hi16 ? d2 : d0) + p0;
+  float a1 = (hi16 ? d3 : d1) + p1;
+  float q0 = subgroupShuffleXor(hi8 ? a0 : a1, 8u);
+  float s = (hi8 ? a1 : a0) + q0;
+  s += subgroupShuffleXor(s, 4u);
+  s += subgroupShuffleXor(s, 2u);
+  s += subgroupShuffleXor(s, 1u);
+  return s;
+}
+
+// 2-key butterfly reduce-scatter across 32 lanes (5 shuffles vs 10):
+// lane 0 -> sum(d0), lane 16 -> sum(d1).
+float reduce_scatter_2x32(float d0, float d1, uint lane) {
+  bool hi16 = (lane & 16u) != 0u;
+  float peer = subgroupShuffleXor(hi16 ? d0 : d1, 16u);
+  float s = (hi16 ? d1 : d0) + peer;
+  s += subgroupShuffleXor(s, 8u);
+  s += subgroupShuffleXor(s, 4u);
+  s += subgroupShuffleXor(s, 2u);
+  s += subgroupShuffleXor(s, 1u);
+  return s;
+}
+
+// 2-key-per-half (4-key total) butterfly reduce-scatter for 16-lane half-subgroups
+// (4 shuffles vs 20): lane 0->k0, lane 8->k2, lane 16->k1, lane 24->k3.
+float reduce_scatter_2x16(float dA, float dB, uint lane) {
+  bool hi8 = (lane & 8u) != 0u;
+  float peer = subgroupShuffleXor(hi8 ? dA : dB, 8u);
+  float s = (hi8 ? dB : dA) + peer;
+  s += subgroupShuffleXor(s, 4u);
+  s += subgroupShuffleXor(s, 2u);
+  s += subgroupShuffleXor(s, 1u);
+  return s;
+}
+
+float reduce_1x16(float d) {
+  d += subgroupShuffleXor(d, 8u);
+  d += subgroupShuffleXor(d, 4u);
+  d += subgroupShuffleXor(d, 2u);
+  d += subgroupShuffleXor(d, 1u);
+  return d;
+}
+
+void fold_pool_store_vec4(uint slot_idx, uint d_off, vec4 v) {
+#if !defined(STAGE_K64) && HEAD_DIM == 128 && (SPLIT_R == 4 || SPLIT_R == 8)
+  if (slot_idx < (uint(SPLIT_R == 4 ? 8 : 4))) {
+    uint base = slot_idx * D + d_off;
+    s_o[base + 0u] = v.x;
+    s_o[base + 1u] = v.y;
+    s_o[base + 2u] = v.z;
+    s_o[base + 3u] = v.w;
+  } else {
+    uint base = (slot_idx - (uint(SPLIT_R == 4 ? 8 : 4))) * D + d_off;
+    s_p[base + 0u] = v.x;
+    s_p[base + 1u] = v.y;
+    s_p[base + 2u] = v.z;
+    s_p[base + 3u] = v.w;
+  }
+#elif !defined(STAGE_K64) && HEAD_DIM == 256 && (SPLIT_R == 4 || SPLIT_R == 8)
+  if (slot_idx < 4u) {
+    uint base = slot_idx * D + d_off;
+    s_o[base + 0u] = v.x;
+    s_o[base + 1u] = v.y;
+    s_o[base + 2u] = v.z;
+    s_o[base + 3u] = v.w;
+  } else {
+    uint base = (slot_idx - 4u) * D + d_off;
+    s_p[base + 0u] = v.x;
+    s_p[base + 1u] = v.y;
+    s_p[base + 2u] = v.z;
+    s_p[base + 3u] = v.w;
+  }
+#elif defined(STAGE_K64)
+  uint base = slot_idx * D + d_off;
+  s_k[base + 0u] = floatBitsToUint(v.x);
+  s_k[base + 1u] = floatBitsToUint(v.y);
+  s_k[base + 2u] = floatBitsToUint(v.z);
+  s_k[base + 3u] = floatBitsToUint(v.w);
+#else
+  uint base = slot_idx * D + d_off;
+  s_o[base + 0u] = v.x;
+  s_o[base + 1u] = v.y;
+  s_o[base + 2u] = v.z;
+  s_o[base + 3u] = v.w;
+#endif
+}
+
+vec4 fold_pool_load_vec4(uint slot_idx, uint d_off) {
+#if !defined(STAGE_K64) && HEAD_DIM == 128 && (SPLIT_R == 4 || SPLIT_R == 8)
+  if (slot_idx < (uint(SPLIT_R == 4 ? 8 : 4))) {
+    uint base = slot_idx * D + d_off;
+    return vec4(s_o[base + 0u], s_o[base + 1u], s_o[base + 2u], s_o[base + 3u]);
+  } else {
+    uint base = (slot_idx - (uint(SPLIT_R == 4 ? 8 : 4))) * D + d_off;
+    return vec4(s_p[base + 0u], s_p[base + 1u], s_p[base + 2u], s_p[base + 3u]);
+  }
+#elif !defined(STAGE_K64) && HEAD_DIM == 256 && (SPLIT_R == 4 || SPLIT_R == 8)
+  if (slot_idx < 4u) {
+    uint base = slot_idx * D + d_off;
+    return vec4(s_o[base + 0u], s_o[base + 1u], s_o[base + 2u], s_o[base + 3u]);
+  } else {
+    uint base = (slot_idx - 4u) * D + d_off;
+    return vec4(s_p[base + 0u], s_p[base + 1u], s_p[base + 2u], s_p[base + 3u]);
+  }
+#elif defined(STAGE_K64)
+  uint base = slot_idx * D + d_off;
+  return vec4(
+      uintBitsToFloat(s_k[base + 0u]),
+      uintBitsToFloat(s_k[base + 1u]),
+      uintBitsToFloat(s_k[base + 2u]),
+      uintBitsToFloat(s_k[base + 3u]));
+#else
+  uint base = slot_idx * D + d_off;
+  return vec4(s_o[base + 0u], s_o[base + 1u], s_o[base + 2u], s_o[base + 3u]);
+#endif
 }
 
 void main() {
@@ -140,37 +343,43 @@ void main() {
   uint t = gl_LocalInvocationID.x;
   uint sg = t >> 5u;
   uint lane = t & 31u;
-  uint group_shift = (params.operation == 64u) ? 4u : 3u;
-  uint g = lane >> group_shift;
-#if HEAD_DIM == 256
-  uint g1_step = (params.operation == 64u) ? 2u : 4u;
-#endif
-
   const float NEGINF = uintBitsToFloat(0xff800000u);
   uint head0 = kv_head * uint(SPLIT_R);
   uint block_k0 = block * BK;
   uint nk = min(BK, k_len - block_k0);
   uint k_local_start = sg * 32u;
   uint k_local_end = min(nk, k_local_start + 32u);
+  bool has_mask = (params.flags & 1u) != 0u;
+  bool score_add_bias = false;
 
   // Phase 1: Score. No V or output accumulators live yet.
   {
-    bool has_mask = (params.flags & 1u) != 0u;
     uint mask_h_stride = params.in_strides[0];
     uint mask_k_stride = params.in_strides[3];
     uint mask_base = params.shape[3] + head0 * mask_h_stride + q_row * params.dims;
     bool bcast_mask = has_mask && (mask_h_stride == 0u);
-#ifdef STAGE_K64
-    uint first_r = (sg >> 1u) * SCORE_R;
-    // QSA uses a shared mask. Empty blocks contribute neither mass nor values.
+
+    // Broadcast-mask early exit + dense-block fast-path promotion:
+    // - If every valid key in the block is -inf, emit an empty block and exit.
+    // - If no valid key in the block is -inf (e.g. all full history blocks of a
+    //   causal verify mask or finite additive bias), promote to the unrolled
+    //   multi-key Phase 1 & Phase 3 fast paths and fold the scalar bias per key.
     if (bcast_mask) {
       float bias = t < nk
           ? bf16_load(mask_data.values[mask_base + (block_k0 + t) * mask_k_stride])
           : NEGINF;
+#ifdef STAGE_K64
       s_bias[t] = bias;
-      float live = subgroupMax(bias == NEGINF ? 0.0 : 1.0);
+#else
+      s_o[t] = bias;
+#endif
+      bool is_neg_inf = isinf(bias) && bias < 0.0;
+      bool is_bad = !(bias > NEGINF);
+      float live = subgroupMax(is_neg_inf ? 0.0 : 1.0);
+      float any_bad = subgroupMax((t < nk && is_bad) ? 1.0 : 0.0);
       if (lane == 0u) {
         s_max[sg] = live;
+        s_sum[sg] = any_bad;
       }
       barrier();
       if (max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3])) == 0.0) {
@@ -178,13 +387,361 @@ void main() {
           uint base = ((q_row * params.matrix_m + head0 + t) * nblocks + block) * (D + 4u);
           scratch_data.values[base + D] = NEGINF;
           scratch_data.values[base + D + 1u] = 0.0;
+          scratch_data.values[base + D + 2u] = 0.0;
+          scratch_data.values[base + D + 3u] = 0.0;
         }
         return;
       }
+      if (max(max(s_sum[0], s_sum[1]), max(s_sum[2], s_sum[3])) == 0.0) {
+        has_mask = false;
+        bcast_mask = false;
+        score_add_bias = true;
+      }
     }
+
+#if Q4_HD128_HALF
+    // Q4 HD=128: 16 lanes/key x 2 keys/subgroup (128B coalesced K loads).
+    uint half_id = lane >> 4u;
+    uint lane16 = lane & 15u;
+    uint g16 = (params.operation == 64u) ? (lane16 >> 3u) : (lane16 >> 2u);
+
+    vec4 q_lo[SPLIT_R];
+    vec4 q_hi[SPLIT_R];
+    float scale = params.alpha;
+    [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+      uint q_base = params.lhs_offset + (head0 + r) * params.shape[0] +
+          q_row * params.aux_size + lane16 * 8u;
+      q_lo[r] = vec4(
+          bf16_load(query_data.values[q_base + 0u]),
+          bf16_load(query_data.values[q_base + 1u]),
+          bf16_load(query_data.values[q_base + 2u]),
+          bf16_load(query_data.values[q_base + 3u])) * scale;
+      q_hi[r] = vec4(
+          bf16_load(query_data.values[q_base + 4u]),
+          bf16_load(query_data.values[q_base + 5u]),
+          bf16_load(query_data.values[q_base + 6u]),
+          bf16_load(query_data.values[q_base + 7u])) * scale;
+    }
+
+    uint kq_step = params.shape[2];
+    uint ks_step = params.in_strides[2];
+    uint k_start = block_k0 + k_local_start;
+    uint kq_base = params.rhs_offset + kv_head * params.shape[1] +
+        (k_start + half_id) * kq_step + lane16;
+    uint ks_off = kv_head * params.in_strides[1] +
+        (k_start + half_id) * ks_step + g16;
+    uint ks_base = params.aux_offset + ks_off;
+    uint kb_base = params.out_strides[1] + ks_off;
+
+    uint kq_step2 = kq_step * 2u;
+    uint ks_step2 = ks_step * 2u;
+    uint kq_step4 = kq_step * 4u;
+    uint ks_step4 = ks_step * 4u;
+
+    if (!has_mask) {
+      uint kk = k_local_start;
+      for (; kk + 4u <= k_local_end; kk += 4u) {
+        uint kwA = key_q.values[kq_base];
+        uint kwB = key_q.values[kq_base + kq_step2];
+        float ksA = bf16_load(key_scales.values[ks_base]);
+        float kbA = bf16_load(key_biases.values[kb_base]);
+        float ksB = bf16_load(key_scales.values[ks_base + ks_step2]);
+        float kbB = bf16_load(key_biases.values[kb_base + ks_step2]);
+        kq_base += kq_step4;
+        ks_base += ks_step4;
+        kb_base += ks_step4;
+
+        vec4 kvA_lo = dequant_q4_lo(kwA, ksA, kbA);
+        vec4 kvA_hi = dequant_q4_hi(kwA, ksA, kbA);
+        vec4 kvB_lo = dequant_q4_lo(kwB, ksB, kbB);
+        vec4 kvB_hi = dequant_q4_hi(kwB, ksB, kbB);
+
+        uint k_out = kk + half_id + ((lane & 8u) >> 2u);
+        float mb_out = score_add_bias ? s_o[k_out] : 0.0;
+        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+          float dA = fma(q_lo[r].x, kvA_lo.x,
+              fma(q_lo[r].y, kvA_lo.y,
+                  fma(q_lo[r].z, kvA_lo.z,
+                      fma(q_lo[r].w, kvA_lo.w,
+                          fma(q_hi[r].x, kvA_hi.x,
+                              fma(q_hi[r].y, kvA_hi.y,
+                                  fma(q_hi[r].z, kvA_hi.z, q_hi[r].w * kvA_hi.w)))))));
+          float dB = fma(q_lo[r].x, kvB_lo.x,
+              fma(q_lo[r].y, kvB_lo.y,
+                  fma(q_lo[r].z, kvB_lo.z,
+                      fma(q_lo[r].w, kvB_lo.w,
+                          fma(q_hi[r].x, kvB_hi.x,
+                              fma(q_hi[r].y, kvB_hi.y,
+                                  fma(q_hi[r].z, kvB_hi.z, q_hi[r].w * kvB_hi.w)))))));
+          float sc = reduce_scatter_2x16(dA, dB, lane);
+          if ((lane & 7u) == 0u) {
+            if (score_add_bias) {
+              sc += mb_out;
+            }
+            s_p[r * BK + k_out] = (sc > NEGINF) ? sc : NEGINF;
+          }
+        }
+      }
+      for (; kk < k_local_end; kk += 2u) {
+        bool ok_k = (kk + half_id) < k_local_end;
+        uint kwA = ok_k ? key_q.values[kq_base] : 0u;
+        float ksA = ok_k ? bf16_load(key_scales.values[ks_base]) : 0.0;
+        float kbA = ok_k ? bf16_load(key_biases.values[kb_base]) : 0.0;
+        kq_base += kq_step2;
+        ks_base += ks_step2;
+        kb_base += ks_step2;
+        vec4 kvA_lo = dequant_q4_lo(kwA, ksA, kbA);
+        vec4 kvA_hi = dequant_q4_hi(kwA, ksA, kbA);
+        float mb_t = (score_add_bias && ok_k) ? s_o[kk + half_id] : 0.0;
+        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+          float dA = fma(q_lo[r].x, kvA_lo.x,
+              fma(q_lo[r].y, kvA_lo.y,
+                  fma(q_lo[r].z, kvA_lo.z,
+                      fma(q_lo[r].w, kvA_lo.w,
+                          fma(q_hi[r].x, kvA_hi.x,
+                              fma(q_hi[r].y, kvA_hi.y,
+                                  fma(q_hi[r].z, kvA_hi.z, q_hi[r].w * kvA_hi.w)))))));
+          float sc = reduce_1x16(dA);
+          if (lane16 == 0u && ok_k) {
+            if (score_add_bias) {
+              sc += mb_t;
+            }
+            s_p[r * BK + kk + half_id] = (sc > NEGINF) ? sc : NEGINF;
+          }
+        }
+      }
+    } else if (bcast_mask) {
+      for (uint kk = k_local_start; kk < k_local_end; kk += 2u) {
+        uint k_loc = kk + half_id;
+        bool ok_k = k_loc < k_local_end;
+        float mb = ok_k ? s_o[k_loc] : NEGINF;
+        bool live_k = ok_k && !(isinf(mb) && mb < 0.0);
+        uint kwA = live_k ? key_q.values[kq_base] : 0u;
+        float ksA = live_k ? bf16_load(key_scales.values[ks_base]) : 0.0;
+        float kbA = live_k ? bf16_load(key_biases.values[kb_base]) : 0.0;
+        kq_base += kq_step2;
+        ks_base += ks_step2;
+        kb_base += ks_step2;
+        vec4 kvA_lo = dequant_q4_lo(kwA, ksA, kbA);
+        vec4 kvA_hi = dequant_q4_hi(kwA, ksA, kbA);
+        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+          float dA = fma(q_lo[r].x, kvA_lo.x,
+              fma(q_lo[r].y, kvA_lo.y,
+                  fma(q_lo[r].z, kvA_lo.z,
+                      fma(q_lo[r].w, kvA_lo.w,
+                          fma(q_hi[r].x, kvA_hi.x,
+                              fma(q_hi[r].y, kvA_hi.y,
+                                  fma(q_hi[r].z, kvA_hi.z, q_hi[r].w * kvA_hi.w)))))));
+          float sc = reduce_1x16(dA) + mb;
+          if (lane16 == 0u && ok_k) {
+            s_p[r * BK + k_loc] = (live_k && (sc > NEGINF)) ? sc : NEGINF;
+          }
+        }
+      }
+    } else {
+      for (uint kk = k_local_start; kk < k_local_end; kk += 2u) {
+        uint k_loc = kk + half_id;
+        bool ok_k = k_loc < k_local_end;
+        uint key = block_k0 + k_loc;
+        uint kwA = ok_k ? key_q.values[kq_base] : 0u;
+        float ksA = ok_k ? bf16_load(key_scales.values[ks_base]) : 0.0;
+        float kbA = ok_k ? bf16_load(key_biases.values[kb_base]) : 0.0;
+        kq_base += kq_step2;
+        ks_base += ks_step2;
+        kb_base += ks_step2;
+        vec4 kvA_lo = dequant_q4_lo(kwA, ksA, kbA);
+        vec4 kvA_hi = dequant_q4_hi(kwA, ksA, kbA);
+        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+          float dA = fma(q_lo[r].x, kvA_lo.x,
+              fma(q_lo[r].y, kvA_lo.y,
+                  fma(q_lo[r].z, kvA_lo.z,
+                      fma(q_lo[r].w, kvA_lo.w,
+                          fma(q_hi[r].x, kvA_hi.x,
+                              fma(q_hi[r].y, kvA_hi.y,
+                                  fma(q_hi[r].z, kvA_hi.z, q_hi[r].w * kvA_hi.w)))))));
+          float red = reduce_1x16(dA);
+          if (lane16 == 0u && ok_k) {
+            float mb = bf16_load(mask_data.values[mask_base + r * mask_h_stride + key * mask_k_stride]);
+            float sc = (isinf(mb) && mb < 0.0) ? NEGINF : (red + mb);
+            s_p[r * BK + k_loc] = (sc > NEGINF) ? sc : NEGINF;
+          }
+        }
+      }
+    }
+#elif Q4_HD256_WORD
+    // Q4 HD=256: 32 lanes each own 1 unique uint32 (8 nibbles = 8 dims ->
+    // 128B coalesced K load, zero duplicate reads, 1 scale/bias per lane).
+    // Scalar 2-key reduce-scatter keeps live registers minimal (zero spill).
+    uint g256 = (params.operation == 64u) ? (lane >> 3u) : (lane >> 2u);
+    vec4 q_lo[SPLIT_R];
+    vec4 q_hi[SPLIT_R];
+    float scale = params.alpha;
+    [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+      uint q_base = params.lhs_offset + (head0 + r) * params.shape[0] +
+          q_row * params.aux_size + lane * 8u;
+      q_lo[r] = vec4(
+          bf16_load(query_data.values[q_base + 0u]),
+          bf16_load(query_data.values[q_base + 1u]),
+          bf16_load(query_data.values[q_base + 2u]),
+          bf16_load(query_data.values[q_base + 3u])) * scale;
+      q_hi[r] = vec4(
+          bf16_load(query_data.values[q_base + 4u]),
+          bf16_load(query_data.values[q_base + 5u]),
+          bf16_load(query_data.values[q_base + 6u]),
+          bf16_load(query_data.values[q_base + 7u])) * scale;
+    }
+
+    uint kq_step = params.shape[2];
+    uint ks_step = params.in_strides[2];
+    uint k_start = block_k0 + k_local_start;
+    uint kq_idx = params.rhs_offset + kv_head * params.shape[1] +
+        k_start * kq_step + lane;
+    uint ks_off = kv_head * params.in_strides[1] + k_start * ks_step + g256;
+    uint ks_idx = params.aux_offset + ks_off;
+    uint kb_idx = params.out_strides[1] + ks_off;
+
+    if (!has_mask) {
+      uint kk = k_local_start;
+      for (; kk + 2u <= k_local_end; kk += 2u) {
+        uint kw0 = key_q.values[kq_idx];
+        uint kw1 = key_q.values[kq_idx + kq_step];
+        float ks0 = bf16_load(key_scales.values[ks_idx]);
+        float kb0 = bf16_load(key_biases.values[kb_idx]);
+        float ks1 = bf16_load(key_scales.values[ks_idx + ks_step]);
+        float kb1 = bf16_load(key_biases.values[kb_idx + ks_step]);
+        kq_idx += 2u * kq_step;
+        ks_idx += 2u * ks_step;
+        kb_idx += 2u * ks_step;
+
+        vec4 kv0_lo = dequant_q4_lo(kw0, ks0, kb0);
+        vec4 kv0_hi = dequant_q4_hi(kw0, ks0, kb0);
+        vec4 kv1_lo = dequant_q4_lo(kw1, ks1, kb1);
+        vec4 kv1_hi = dequant_q4_hi(kw1, ks1, kb1);
+
+        uint k_out = kk + (lane >> 4u);
+        float mb_out = score_add_bias ? s_o[k_out] : 0.0;
+        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+          float d0 = fma(q_lo[r].x, kv0_lo.x,
+              fma(q_lo[r].y, kv0_lo.y,
+                  fma(q_lo[r].z, kv0_lo.z,
+                      fma(q_lo[r].w, kv0_lo.w,
+                          fma(q_hi[r].x, kv0_hi.x,
+                              fma(q_hi[r].y, kv0_hi.y,
+                                  fma(q_hi[r].z, kv0_hi.z, q_hi[r].w * kv0_hi.w)))))));
+          float d1 = fma(q_lo[r].x, kv1_lo.x,
+              fma(q_lo[r].y, kv1_lo.y,
+                  fma(q_lo[r].z, kv1_lo.z,
+                      fma(q_lo[r].w, kv1_lo.w,
+                          fma(q_hi[r].x, kv1_hi.x,
+                              fma(q_hi[r].y, kv1_hi.y,
+                                  fma(q_hi[r].z, kv1_hi.z, q_hi[r].w * kv1_hi.w)))))));
+          float sc = reduce_scatter_2x32(d0, d1, lane);
+          if ((lane & 15u) == 0u) {
+            if (score_add_bias) {
+              sc += mb_out;
+            }
+            s_p[r * BK + k_out] = (sc > NEGINF) ? sc : NEGINF;
+          }
+        }
+      }
+      for (; kk < k_local_end; ++kk) {
+        uint kw = key_q.values[kq_idx];
+        float ks = bf16_load(key_scales.values[ks_idx]);
+        float kb = bf16_load(key_biases.values[kb_idx]);
+        vec4 kv_lo = dequant_q4_lo(kw, ks, kb);
+        vec4 kv_hi = dequant_q4_hi(kw, ks, kb);
+        float mb_t = score_add_bias ? s_o[kk] : 0.0;
+        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+          float dot = fma(q_lo[r].x, kv_lo.x,
+              fma(q_lo[r].y, kv_lo.y,
+                  fma(q_lo[r].z, kv_lo.z,
+                      fma(q_lo[r].w, kv_lo.w,
+                          fma(q_hi[r].x, kv_hi.x,
+                              fma(q_hi[r].y, kv_hi.y,
+                                  fma(q_hi[r].z, kv_hi.z, q_hi[r].w * kv_hi.w)))))));
+          float sc = subgroupAdd(dot);
+          if (lane == 0u) {
+            if (score_add_bias) {
+              sc += mb_t;
+            }
+            s_p[r * BK + kk] = (sc > NEGINF) ? sc : NEGINF;
+          }
+        }
+        kq_idx += kq_step;
+        ks_idx += ks_step;
+        kb_idx += ks_step;
+      }
+    } else {
+      for (uint kk = k_local_start; kk < k_local_end; ++kk) {
+        uint key = block_k0 + kk;
+        float bcast_bias = 0.0;
+        bool skip_key = false;
+        if (bcast_mask) {
+          bcast_bias = s_o[kk];
+          if (isinf(bcast_bias) && bcast_bias < 0.0) {
+            skip_key = true;
+          }
+        }
+        if (skip_key) {
+          if (lane == 0u) {
+            [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+              s_p[r * BK + kk] = NEGINF;
+            }
+          }
+        } else {
+          uint kw = key_q.values[kq_idx];
+          float ks = bf16_load(key_scales.values[ks_idx]);
+          float kb = bf16_load(key_biases.values[kb_idx]);
+          vec4 kv_lo = dequant_q4_lo(kw, ks, kb);
+          vec4 kv_hi = dequant_q4_hi(kw, ks, kb);
+          [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+            float m_bias = bcast_bias;
+            bool head_ok = true;
+            if (!bcast_mask) {
+              m_bias = bf16_load(
+                  mask_data.values[mask_base + r * mask_h_stride + key * mask_k_stride]);
+              if (isinf(m_bias) && m_bias < 0.0) {
+                head_ok = false;
+              }
+            }
+            float sc_val = NEGINF;
+            if (head_ok) {
+              float dot = fma(q_lo[r].x, kv_lo.x,
+                  fma(q_lo[r].y, kv_lo.y,
+                      fma(q_lo[r].z, kv_lo.z,
+                          fma(q_lo[r].w, kv_lo.w,
+                              fma(q_hi[r].x, kv_hi.x,
+                                  fma(q_hi[r].y, kv_hi.y,
+                                      fma(q_hi[r].z, kv_hi.z, q_hi[r].w * kv_hi.w)))))));
+              sc_val = subgroupAdd(dot) + m_bias;
+              if (!(sc_val > NEGINF)) {
+                sc_val = NEGINF;
+              }
+            }
+            if (lane == 0u) {
+              s_p[r * BK + kk] = sc_val;
+            }
+          }
+        }
+        kq_idx += kq_step;
+        ks_idx += ks_step;
+        kb_idx += ks_step;
+      }
+    }
+#else
+    // Q8 HD=128 and Q8 HD=256 (including STAGE_K64):
+    // Scalar-register butterfly reduce-scatter (no 2D arrays -> zero spill).
+    uint group_shift = (params.operation == 64u) ? 4u : 3u;
+    uint g = lane >> group_shift;
+#if HEAD_DIM == 256
+    uint g1_step = (params.operation == 64u) ? 2u : 4u;
+#endif
+#ifdef STAGE_K64
+    uint first_r = (sg >> 1u) * SCORE_R;
 #else
     const uint first_r = 0u;
 #endif
+
     vec4 q[SCORE_R];
 #if HEAD_DIM == 256
     vec4 q1[SCORE_R];
@@ -217,7 +774,7 @@ void main() {
       }
       uint end = min(nk, tile + TILE);
       for (uint i = tile + sg; i < end; i += SUBGROUPS) {
-        if (!bcast_mask || s_bias[i] != NEGINF) {
+        if (!bcast_mask || !(isinf(s_bias[i]) && s_bias[i] < 0.0)) {
           uint src = k_base + i * kq_step + lane;
           uint dst = (i - tile) * WORDS + lane;
           s_k[dst] = key_q.values[src];
@@ -229,132 +786,227 @@ void main() {
       uint score_end = min(end, score_start + 32u);
       uint k_start = block_k0 + score_start;
       uint kq_idx = (score_start - tile) * WORDS + lane;
+      const uint kq_stride = WORDS;
 #else
     uint score_start = k_local_start;
     uint score_end = k_local_end;
     uint k_start = block_k0 + score_start;
-#if SPLIT_BITS == 4
-    bool odd_lane = (lane & 1u) != 0u;
-    uint kq_idx = params.rhs_offset + kv_head * params.shape[1] +
-        k_start * kq_step + (lane >> 1u);
-#else
     uint kq_idx = params.rhs_offset + kv_head * params.shape[1] +
         k_start * kq_step + lane;
-#endif
+    uint kq_stride = kq_step;
 #endif
     uint ks_off = kv_head * params.in_strides[1] + k_start * ks_step + g;
     uint ks_idx = params.aux_offset + ks_off;
     uint kb_idx = params.out_strides[1] + ks_off;
 
-    for (uint kk = score_start; kk < score_end; ++kk) {
-      uint key = block_k0 + kk;
-      float bcast_bias = 0.0;
-      bool skip_key = false;
-      if (bcast_mask) {
-#ifdef STAGE_K64
-        bcast_bias = s_bias[kk];
-#else
-        bcast_bias = bf16_load(mask_data.values[mask_base + key * mask_k_stride]);
-#endif
-        if (isinf(bcast_bias) && bcast_bias < 0.0) {
-          skip_key = true;
-        }
-      }
+    if (!has_mask) {
+      uint kk = score_start;
+#if HEAD_DIM == 128
+      // HD=128 Q8: 4-key unroll with scalar d0..d3 -> 3.33x fewer shuffles, zero spill.
+      for (; kk + 4u <= score_end; kk += 4u) {
+        uint kw0 = key_q.values[kq_idx];
+        uint kw1 = key_q.values[kq_idx + kq_stride];
+        uint kw2 = key_q.values[kq_idx + 2u * kq_stride];
+        uint kw3 = key_q.values[kq_idx + 3u * kq_stride];
+        float ks0 = bf16_load(key_scales.values[ks_idx]);
+        float kb0 = bf16_load(key_biases.values[kb_idx]);
+        float ks1 = bf16_load(key_scales.values[ks_idx + ks_step]);
+        float kb1 = bf16_load(key_biases.values[kb_idx + ks_step]);
+        float ks2 = bf16_load(key_scales.values[ks_idx + 2u * ks_step]);
+        float kb2 = bf16_load(key_biases.values[kb_idx + 2u * ks_step]);
+        float ks3 = bf16_load(key_scales.values[ks_idx + 3u * ks_step]);
+        float kb3 = bf16_load(key_biases.values[kb_idx + 3u * ks_step]);
+        kq_idx += 4u * kq_stride;
+        ks_idx += 4u * ks_step;
+        kb_idx += 4u * ks_step;
 
-      if (skip_key) {
-        if (lane == 0u) {
-          [[unroll]] for (uint r = 0u; r < SCORE_R; ++r) {
-            s_p[(first_r + r) * BK + kk] = NEGINF;
+        vec4 kv0 = dequant_q8(kw0, ks0, kb0);
+        vec4 kv1 = dequant_q8(kw1, ks1, kb1);
+        vec4 kv2 = dequant_q8(kw2, ks2, kb2);
+        vec4 kv3 = dequant_q8(kw3, ks3, kb3);
+
+        uint k_out = kk + (lane >> 3u);
+        float mb_out = score_add_bias ? s_o[k_out] : 0.0;
+        [[unroll]] for (uint r = 0u; r < SCORE_R; ++r) {
+          float d0 = fma(q[r].x, kv0.x, fma(q[r].y, kv0.y, fma(q[r].z, kv0.z, q[r].w * kv0.w)));
+          float d1 = fma(q[r].x, kv1.x, fma(q[r].y, kv1.y, fma(q[r].z, kv1.z, q[r].w * kv1.w)));
+          float d2 = fma(q[r].x, kv2.x, fma(q[r].y, kv2.y, fma(q[r].z, kv2.z, q[r].w * kv2.w)));
+          float d3 = fma(q[r].x, kv3.x, fma(q[r].y, kv3.y, fma(q[r].z, kv3.z, q[r].w * kv3.w)));
+          float sc = reduce_scatter_4x32(d0, d1, d2, d3, lane);
+          if ((lane & 7u) == 0u) {
+            if (score_add_bias) {
+              sc += mb_out;
+            }
+            s_p[(first_r + r) * BK + k_out] = (sc > NEGINF) ? sc : NEGINF;
           }
         }
-      } else {
+      }
+#else
+      // HD=256 Q8 (direct & STAGE_K64): 2-key scalar reduce-scatter -> zero spill,
+      // 2x fewer shuffles, and 0-ULP bit-identical between direct and STAGE_K64.
+      for (; kk + 2u <= score_end; kk += 2u) {
+#ifdef STAGE_K64
+        uint kw0 = s_k[kq_idx];
+        uint kw0_1 = s_k[kq_idx + 32u];
+        uint kw1 = s_k[kq_idx + kq_stride];
+        uint kw1_1 = s_k[kq_idx + kq_stride + 32u];
+#else
+        uint kw0 = key_q.values[kq_idx];
+        uint kw0_1 = key_q.values[kq_idx + 32u];
+        uint kw1 = key_q.values[kq_idx + kq_stride];
+        uint kw1_1 = key_q.values[kq_idx + kq_stride + 32u];
+#endif
+        float ks0 = bf16_load(key_scales.values[ks_idx]);
+        float kb0 = bf16_load(key_biases.values[kb_idx]);
+        float ks0_1 = bf16_load(key_scales.values[ks_idx + g1_step]);
+        float kb0_1 = bf16_load(key_biases.values[kb_idx + g1_step]);
+        float ks1 = bf16_load(key_scales.values[ks_idx + ks_step]);
+        float kb1 = bf16_load(key_biases.values[kb_idx + ks_step]);
+        float ks1_1 = bf16_load(key_scales.values[ks_idx + ks_step + g1_step]);
+        float kb1_1 = bf16_load(key_biases.values[kb_idx + ks_step + g1_step]);
+        kq_idx += 2u * kq_stride;
+        ks_idx += 2u * ks_step;
+        kb_idx += 2u * ks_step;
+
+        vec4 kv0 = dequant_q8(kw0, ks0, kb0);
+        vec4 kv0_1 = dequant_q8(kw0_1, ks0_1, kb0_1);
+        vec4 kv1 = dequant_q8(kw1, ks1, kb1);
+        vec4 kv1_1 = dequant_q8(kw1_1, ks1_1, kb1_1);
+
+        uint k_out = kk + (lane >> 4u);
+#ifdef STAGE_K64
+        float mb_out = score_add_bias ? s_bias[k_out] : 0.0;
+#else
+        float mb_out = score_add_bias ? s_o[k_out] : 0.0;
+#endif
+        [[unroll]] for (uint r = 0u; r < SCORE_R; ++r) {
+          float d0 = fma(q[r].x, kv0.x, fma(q[r].y, kv0.y, fma(q[r].z, kv0.z, q[r].w * kv0.w)));
+          d0 = fma(q1[r].x, kv0_1.x, fma(q1[r].y, kv0_1.y, fma(q1[r].z, kv0_1.z, fma(q1[r].w, kv0_1.w, d0))));
+          float d1 = fma(q[r].x, kv1.x, fma(q[r].y, kv1.y, fma(q[r].z, kv1.z, q[r].w * kv1.w)));
+          d1 = fma(q1[r].x, kv1_1.x, fma(q1[r].y, kv1_1.y, fma(q1[r].z, kv1_1.z, fma(q1[r].w, kv1_1.w, d1))));
+          float sc = reduce_scatter_2x32(d0, d1, lane);
+          if ((lane & 15u) == 0u) {
+            if (score_add_bias) {
+              sc += mb_out;
+            }
+            s_p[(first_r + r) * BK + k_out] = (sc > NEGINF) ? sc : NEGINF;
+          }
+        }
+      }
+#endif
+
+      for (; kk < score_end; ++kk) {
 #ifdef STAGE_K64
         uint kw = s_k[kq_idx];
+        float mb_t = score_add_bias ? s_bias[kk] : 0.0;
 #else
         uint kw = key_q.values[kq_idx];
+        float mb_t = score_add_bias ? s_o[kk] : 0.0;
 #endif
-        float ks = bf16_load(key_scales.values[ks_idx]);
-        float kb = bf16_load(key_biases.values[kb_idx]);
-#if SPLIT_BITS == 4
-        uint kw_half = odd_lane ? (kw >> 16u) : kw;
-        vec4 kv = vec4(
-            fma(float(kw_half & 0xFu), ks, kb),
-            fma(float((kw_half >> 4u) & 0xFu), ks, kb),
-            fma(float((kw_half >> 8u) & 0xFu), ks, kb),
-            fma(float((kw_half >> 12u) & 0xFu), ks, kb));
-#if HEAD_DIM == 256
-        uint kw1 = key_q.values[kq_idx + 16u];
-        float ks1 = bf16_load(key_scales.values[ks_idx + g1_step]);
-        float kb1 = bf16_load(key_biases.values[kb_idx + g1_step]);
-        uint kw1_half = odd_lane ? (kw1 >> 16u) : kw1;
-        vec4 kv1 = vec4(
-            fma(float(kw1_half & 0xFu), ks1, kb1),
-            fma(float((kw1_half >> 4u) & 0xFu), ks1, kb1),
-            fma(float((kw1_half >> 8u) & 0xFu), ks1, kb1),
-            fma(float((kw1_half >> 12u) & 0xFu), ks1, kb1));
-#endif
-#else
-        vec4 kv = vec4(
-            fma(float(kw & 0xFFu), ks, kb),
-            fma(float((kw >> 8u) & 0xFFu), ks, kb),
-            fma(float((kw >> 16u) & 0xFFu), ks, kb),
-            fma(float(kw >> 24u), ks, kb));
+        vec4 kv = dequant_q8(kw, bf16_load(key_scales.values[ks_idx]), bf16_load(key_biases.values[kb_idx]));
 #if HEAD_DIM == 256
 #ifdef STAGE_K64
         uint kw1 = s_k[kq_idx + 32u];
 #else
         uint kw1 = key_q.values[kq_idx + 32u];
 #endif
-        float ks1 = bf16_load(key_scales.values[ks_idx + g1_step]);
-        float kb1 = bf16_load(key_biases.values[kb_idx + g1_step]);
-        vec4 kv1 = vec4(
-            fma(float(kw1 & 0xFFu), ks1, kb1),
-            fma(float((kw1 >> 8u) & 0xFFu), ks1, kb1),
-            fma(float((kw1 >> 16u) & 0xFFu), ks1, kb1),
-            fma(float(kw1 >> 24u), ks1, kb1));
+        vec4 kv1 = dequant_q8(kw1, bf16_load(key_scales.values[ks_idx + g1_step]), bf16_load(key_biases.values[kb_idx + g1_step]));
 #endif
-#endif
-
         [[unroll]] for (uint r = 0u; r < SCORE_R; ++r) {
-          float m_bias = bcast_bias;
-          bool head_ok = true;
-          if (has_mask && !bcast_mask) {
-            m_bias = bf16_load(
-                mask_data.values[mask_base + (first_r + r) * mask_h_stride + key * mask_k_stride]);
-            if (isinf(m_bias) && m_bias < 0.0) {
-              head_ok = false;
-            }
-          }
-          float sc_val = NEGINF;
-          if (head_ok) {
-            float dot = fma(
-                q[r].x, kv.x,
-                fma(q[r].y, kv.y, fma(q[r].z, kv.z, q[r].w * kv.w)));
+          float dot = fma(
+              q[r].x, kv.x,
+              fma(q[r].y, kv.y, fma(q[r].z, kv.z, q[r].w * kv.w)));
 #if HEAD_DIM == 256
-            dot = fma(
-                q1[r].x, kv1.x,
-                fma(q1[r].y, kv1.y, fma(q1[r].z, kv1.z, fma(q1[r].w, kv1.w, dot))));
+          dot = fma(
+              q1[r].x, kv1.x,
+              fma(q1[r].y, kv1.y, fma(q1[r].z, kv1.z, fma(q1[r].w, kv1.w, dot))));
 #endif
-            sc_val = subgroupAdd(dot) + (has_mask ? m_bias : 0.0);
-            if (!(sc_val > NEGINF)) {
-              sc_val = NEGINF;
-            }
-          }
+          float sc = subgroupAdd(dot);
           if (lane == 0u) {
-            s_p[(first_r + r) * BK + kk] = sc_val;
+            if (score_add_bias) {
+              sc += mb_t;
+            }
+            s_p[(first_r + r) * BK + kk] = (sc > NEGINF) ? sc : NEGINF;
           }
         }
+        kq_idx += kq_stride;
+        ks_idx += ks_step;
+        kb_idx += ks_step;
       }
+    } else {
+      for (uint kk = score_start; kk < score_end; ++kk) {
+        uint key = block_k0 + kk;
+        float bcast_bias = 0.0;
+        bool skip_key = false;
+        if (bcast_mask) {
 #ifdef STAGE_K64
-      kq_idx += WORDS;
+          bcast_bias = s_bias[kk];
 #else
-      kq_idx += kq_step;
+          bcast_bias = s_o[kk];
 #endif
-      ks_idx += ks_step;
-      kb_idx += ks_step;
+          if (isinf(bcast_bias) && bcast_bias < 0.0) {
+            skip_key = true;
+          }
+        }
+        if (skip_key) {
+          if (lane == 0u) {
+            [[unroll]] for (uint r = 0u; r < SCORE_R; ++r) {
+              s_p[(first_r + r) * BK + kk] = NEGINF;
+            }
+          }
+        } else {
+#ifdef STAGE_K64
+          uint kw = s_k[kq_idx];
+#else
+          uint kw = key_q.values[kq_idx];
+#endif
+          vec4 kv = dequant_q8(kw, bf16_load(key_scales.values[ks_idx]), bf16_load(key_biases.values[kb_idx]));
+#if HEAD_DIM == 256
+#ifdef STAGE_K64
+          uint kw1 = s_k[kq_idx + 32u];
+#else
+          uint kw1 = key_q.values[kq_idx + 32u];
+#endif
+          vec4 kv1 = dequant_q8(kw1, bf16_load(key_scales.values[ks_idx + g1_step]), bf16_load(key_biases.values[kb_idx + g1_step]));
+#endif
+          [[unroll]] for (uint r = 0u; r < SCORE_R; ++r) {
+            float m_bias = bcast_bias;
+            bool head_ok = true;
+            if (!bcast_mask) {
+              m_bias = bf16_load(
+                  mask_data.values[mask_base + (first_r + r) * mask_h_stride + key * mask_k_stride]);
+              if (isinf(m_bias) && m_bias < 0.0) {
+                head_ok = false;
+              }
+            }
+            float sc_val = NEGINF;
+            if (head_ok) {
+              float dot = fma(
+                  q[r].x, kv.x,
+                  fma(q[r].y, kv.y, fma(q[r].z, kv.z, q[r].w * kv.w)));
+#if HEAD_DIM == 256
+              dot = fma(
+                  q1[r].x, kv1.x,
+                  fma(q1[r].y, kv1.y, fma(q1[r].z, kv1.z, fma(q1[r].w, kv1.w, dot))));
+#endif
+              sc_val = subgroupAdd(dot) + m_bias;
+              if (!(sc_val > NEGINF)) {
+                sc_val = NEGINF;
+              }
+            }
+            if (lane == 0u) {
+              s_p[(first_r + r) * BK + kk] = sc_val;
+            }
+          }
+        }
+        kq_idx += kq_stride;
+        ks_idx += ks_step;
+        kb_idx += ks_step;
+      }
     }
 #ifdef STAGE_K64
     }
+#endif
 #endif
   }
   barrier();
@@ -388,7 +1040,205 @@ void main() {
   }
   barrier();
 
-  // Phase 3: Value phase (Q is dead; pure FMA with coalesced 128-byte V loads).
+  // Phase 3: Value phase (Q is dead; straight-line unmasked prefetch, zero-weight skip when masked).
+#if Q4_HD128_HALF
+  uint half_id_v = lane >> 4u;
+  uint lane16_v = lane & 15u;
+  uint g16_v = (params.operation == 64u) ? (lane16_v >> 3u) : (lane16_v >> 2u);
+  vec4 o_lo[SPLIT_R];
+  vec4 o_hi[SPLIT_R];
+  [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+    o_lo[r] = vec4(0.0);
+    o_hi[r] = vec4(0.0);
+  }
+  if (k_local_start < k_local_end) {
+    uint vq_step = params.out_strides[2];
+    uint vs_step = params.reduce_size;
+    uint k_start = block_k0 + k_local_start;
+    uint vq_base = params.lhs_size + kv_head * params.out_strides[0] +
+        (k_start + half_id_v) * vq_step + lane16_v;
+    uint vs_off = kv_head * params.rhs_size + (k_start + half_id_v) * vs_step + g16_v;
+    uint vs_base = params.output_size + vs_off;
+    uint vb_base = params.out_strides[3] + vs_off;
+    uint vq_step2 = vq_step * 2u;
+    uint vs_step2 = vs_step * 2u;
+    uint vq_step4 = vq_step * 4u;
+    uint vs_step4 = vs_step * 4u;
+
+    if (!has_mask) {
+      uint kk = k_local_start;
+      for (; kk + 4u <= k_local_end; kk += 4u) {
+        uint vwA = val_q.values[vq_base];
+        uint vwB = val_q.values[vq_base + vq_step2];
+        float vsA = bf16_load(val_scales.values[vs_base]);
+        float vbA = bf16_load(val_biases.values[vb_base]);
+        float vsB = bf16_load(val_scales.values[vs_base + vs_step2]);
+        float vbB = bf16_load(val_biases.values[vb_base + vs_step2]);
+        vq_base += vq_step4;
+        vs_base += vs_step4;
+        vb_base += vs_step4;
+
+        vec4 vvA_lo = dequant_q4_lo(vwA, vsA, vbA);
+        vec4 vvA_hi = dequant_q4_hi(vwA, vsA, vbA);
+        vec4 vvB_lo = dequant_q4_lo(vwB, vsB, vbB);
+        vec4 vvB_hi = dequant_q4_hi(vwB, vsB, vbB);
+        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+          vec4 wpA = vec4(s_p[r * BK + kk + half_id_v]);
+          vec4 wpB = vec4(s_p[r * BK + kk + 2u + half_id_v]);
+          o_lo[r] = fma(wpB, vvB_lo, fma(wpA, vvA_lo, o_lo[r]));
+          o_hi[r] = fma(wpB, vvB_hi, fma(wpA, vvA_hi, o_hi[r]));
+        }
+      }
+      for (; kk < k_local_end; kk += 2u) {
+        if ((kk + half_id_v) < k_local_end) {
+          uint vwA = val_q.values[vq_base];
+          float vsA = bf16_load(val_scales.values[vs_base]);
+          float vbA = bf16_load(val_biases.values[vb_base]);
+          vec4 vvA_lo = dequant_q4_lo(vwA, vsA, vbA);
+          vec4 vvA_hi = dequant_q4_hi(vwA, vsA, vbA);
+          [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+            vec4 wp = vec4(s_p[r * BK + kk + half_id_v]);
+            o_lo[r] = fma(wp, vvA_lo, o_lo[r]);
+            o_hi[r] = fma(wp, vvA_hi, o_hi[r]);
+          }
+        }
+        vq_base += vq_step2;
+        vs_base += vs_step2;
+        vb_base += vs_step2;
+      }
+    } else {
+      for (uint kk = k_local_start; kk < k_local_end; kk += 2u) {
+        bool ok_k = (kk + half_id_v) < k_local_end;
+        float sumA = 0.0;
+        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+          sumA += ok_k ? s_p[r * BK + kk + half_id_v] : 0.0;
+        }
+        if (sumA > 0.0) {
+          uint vwA = val_q.values[vq_base];
+          float vsA = bf16_load(val_scales.values[vs_base]);
+          float vbA = bf16_load(val_biases.values[vb_base]);
+          vec4 vvA_lo = dequant_q4_lo(vwA, vsA, vbA);
+          vec4 vvA_hi = dequant_q4_hi(vwA, vsA, vbA);
+          [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+            vec4 wp = vec4(s_p[r * BK + kk + half_id_v]);
+            o_lo[r] = fma(wp, vvA_lo, o_lo[r]);
+            o_hi[r] = fma(wp, vvA_hi, o_hi[r]);
+          }
+        }
+        vq_base += vq_step2;
+        vs_base += vs_step2;
+        vb_base += vs_step2;
+      }
+    }
+  }
+
+  vec4 o[SPLIT_R];
+  [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+    o_lo[r] += subgroupShuffleXor(o_lo[r], 16u);
+    o_hi[r] += subgroupShuffleXor(o_hi[r], 16u);
+    o[r] = (half_id_v == 0u) ? o_lo[r] : o_hi[r];
+  }
+  uint d_lane_off = lane16_v * 8u + half_id_v * 4u;
+#elif Q4_HD256_WORD
+  uint g256_v = (params.operation == 64u) ? (lane >> 3u) : (lane >> 2u);
+  vec4 o[SPLIT_R];
+  vec4 o1[SPLIT_R];
+  [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+    o[r] = vec4(0.0);
+    o1[r] = vec4(0.0);
+  }
+  if (k_local_start < k_local_end) {
+    uint vq_step = params.out_strides[2];
+    uint vs_step = params.reduce_size;
+    uint k_start = block_k0 + k_local_start;
+    uint vq_idx = params.lhs_size + kv_head * params.out_strides[0] +
+        k_start * vq_step + lane;
+    uint vs_off = kv_head * params.rhs_size + k_start * vs_step + g256_v;
+    uint vs_idx = params.output_size + vs_off;
+    uint vb_idx = params.out_strides[3] + vs_off;
+
+    if (!has_mask) {
+      uint kk = k_local_start;
+      for (; kk + 2u <= k_local_end; kk += 2u) {
+        uint vw0 = val_q.values[vq_idx];
+        uint vw1 = val_q.values[vq_idx + vq_step];
+        uint16_t vs0_r = val_scales.values[vs_idx];
+        uint16_t vb0_r = val_biases.values[vb_idx];
+        uint16_t vs1_r = val_scales.values[vs_idx + vs_step];
+        uint16_t vb1_r = val_biases.values[vb_idx + vs_step];
+        vq_idx += 2u * vq_step;
+        vs_idx += 2u * vs_step;
+        vb_idx += 2u * vs_step;
+
+        {
+          float vs0 = bf16_load(vs0_r);
+          float vb0 = bf16_load(vb0_r);
+          vec4 vv0_lo = dequant_q4_lo(vw0, vs0, vb0);
+          vec4 vv0_hi = dequant_q4_hi(vw0, vs0, vb0);
+          [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+            vec4 wp0 = vec4(s_p[r * BK + kk]);
+            o[r] = fma(wp0, vv0_lo, o[r]);
+            o1[r] = fma(wp0, vv0_hi, o1[r]);
+          }
+        }
+        {
+          float vs1 = bf16_load(vs1_r);
+          float vb1 = bf16_load(vb1_r);
+          vec4 vv1_lo = dequant_q4_lo(vw1, vs1, vb1);
+          vec4 vv1_hi = dequant_q4_hi(vw1, vs1, vb1);
+          [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+            vec4 wp1 = vec4(s_p[r * BK + kk + 1u]);
+            o[r] = fma(wp1, vv1_lo, o[r]);
+            o1[r] = fma(wp1, vv1_hi, o1[r]);
+          }
+        }
+      }
+      for (; kk < k_local_end; ++kk) {
+        uint vw0 = val_q.values[vq_idx];
+        float vs0 = bf16_load(val_scales.values[vs_idx]);
+        float vb0 = bf16_load(val_biases.values[vb_idx]);
+        vec4 vv0_lo = dequant_q4_lo(vw0, vs0, vb0);
+        vec4 vv0_hi = dequant_q4_hi(vw0, vs0, vb0);
+        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+          vec4 wp0 = vec4(s_p[r * BK + kk]);
+          o[r] = fma(wp0, vv0_lo, o[r]);
+          o1[r] = fma(wp0, vv0_hi, o1[r]);
+        }
+        vq_idx += vq_step;
+        vs_idx += vs_step;
+        vb_idx += vs_step;
+      }
+    } else {
+      for (uint kk = k_local_start; kk < k_local_end; ++kk) {
+        float ps = 0.0;
+        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+          ps += s_p[r * BK + kk];
+        }
+        if (ps > 0.0) {
+          uint vw0 = val_q.values[vq_idx];
+          float vs0 = bf16_load(val_scales.values[vs_idx]);
+          float vb0 = bf16_load(val_biases.values[vb_idx]);
+          vec4 vv0_lo = dequant_q4_lo(vw0, vs0, vb0);
+          vec4 vv0_hi = dequant_q4_hi(vw0, vs0, vb0);
+          [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+            vec4 wp0 = vec4(s_p[r * BK + kk]);
+            o[r] = fma(wp0, vv0_lo, o[r]);
+            o1[r] = fma(wp0, vv0_hi, o1[r]);
+          }
+        }
+        vq_idx += vq_step;
+        vs_idx += vs_step;
+        vb_idx += vs_step;
+      }
+    }
+  }
+  uint d_lane_off = lane * 8u;
+#else
+  uint group_shift_v = (params.operation == 64u) ? 4u : 3u;
+  uint g_v = lane >> group_shift_v;
+#if HEAD_DIM == 256
+  uint g1_step_v = (params.operation == 64u) ? 2u : 4u;
+#endif
   vec4 o[SPLIT_R];
 #if HEAD_DIM == 256
   vec4 o1[SPLIT_R];
@@ -403,104 +1253,321 @@ void main() {
     uint vq_step = params.out_strides[2];
     uint vs_step = params.reduce_size;
     uint k_start = block_k0 + k_local_start;
-#if SPLIT_BITS == 4
-    bool odd_lane = (lane & 1u) != 0u;
-    uint vq_idx = params.lhs_size + kv_head * params.out_strides[0] +
-        k_start * vq_step + (lane >> 1u);
-#else
     uint vq_idx = params.lhs_size + kv_head * params.out_strides[0] +
         k_start * vq_step + lane;
-#endif
-    uint vs_off = kv_head * params.rhs_size + k_start * vs_step + g;
+    uint vs_off = kv_head * params.rhs_size + k_start * vs_step + g_v;
     uint vs_idx = params.output_size + vs_off;
     uint vb_idx = params.out_strides[3] + vs_off;
 
-    for (uint kk = k_local_start; kk < k_local_end; ++kk) {
-      uint vw = val_q.values[vq_idx];
-      float vs = bf16_load(val_scales.values[vs_idx]);
-      float vb = bf16_load(val_biases.values[vb_idx]);
-#if SPLIT_BITS == 4
-      uint vw_half = odd_lane ? (vw >> 16u) : vw;
-      vec4 vv = vec4(
-          fma(float(vw_half & 0xFu), vs, vb),
-          fma(float((vw_half >> 4u) & 0xFu), vs, vb),
-          fma(float((vw_half >> 8u) & 0xFu), vs, vb),
-          fma(float((vw_half >> 12u) & 0xFu), vs, vb));
-#if HEAD_DIM == 256
-      uint vw1 = val_q.values[vq_idx + 16u];
-      float vs1 = bf16_load(val_scales.values[vs_idx + g1_step]);
-      float vb1 = bf16_load(val_biases.values[vb_idx + g1_step]);
-      uint vw1_half = odd_lane ? (vw1 >> 16u) : vw1;
-      vec4 vv1 = vec4(
-          fma(float(vw1_half & 0xFu), vs1, vb1),
-          fma(float((vw1_half >> 4u) & 0xFu), vs1, vb1),
-          fma(float((vw1_half >> 8u) & 0xFu), vs1, vb1),
-          fma(float((vw1_half >> 12u) & 0xFu), vs1, vb1));
-#endif
-#else
-      vec4 vv = vec4(
-          fma(float(vw & 0xFFu), vs, vb),
-          fma(float((vw >> 8u) & 0xFFu), vs, vb),
-          fma(float((vw >> 16u) & 0xFFu), vs, vb),
-          fma(float(vw >> 24u), vs, vb));
-#if HEAD_DIM == 256
-      uint vw1 = val_q.values[vq_idx + 32u];
-      float vs1 = bf16_load(val_scales.values[vs_idx + g1_step]);
-      float vb1 = bf16_load(val_biases.values[vb_idx + g1_step]);
-      vec4 vv1 = vec4(
-          fma(float(vw1 & 0xFFu), vs1, vb1),
-          fma(float((vw1 >> 8u) & 0xFFu), vs1, vb1),
-          fma(float((vw1 >> 16u) & 0xFFu), vs1, vb1),
-          fma(float(vw1 >> 24u), vs1, vb1));
-#endif
-#endif
-      [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
-        vec4 wp = vec4(s_p[r * BK + kk]);
-        o[r] = fma(wp, vv, o[r]);
-#if HEAD_DIM == 256
-        o1[r] = fma(wp, vv1, o1[r]);
-#endif
+    if (!has_mask) {
+      uint kk = k_local_start;
+#if HEAD_DIM == 128
+      for (; kk + 4u <= k_local_end; kk += 4u) {
+        uint vw0 = val_q.values[vq_idx];
+        uint vw1 = val_q.values[vq_idx + vq_step];
+        uint vw2 = val_q.values[vq_idx + 2u * vq_step];
+        uint vw3 = val_q.values[vq_idx + 3u * vq_step];
+        float vs0 = bf16_load(val_scales.values[vs_idx]);
+        float vb0 = bf16_load(val_biases.values[vb_idx]);
+        float vs1 = bf16_load(val_scales.values[vs_idx + vs_step]);
+        float vb1 = bf16_load(val_biases.values[vb_idx + vs_step]);
+        float vs2 = bf16_load(val_scales.values[vs_idx + 2u * vs_step]);
+        float vb2 = bf16_load(val_biases.values[vb_idx + 2u * vs_step]);
+        float vs3 = bf16_load(val_scales.values[vs_idx + 3u * vs_step]);
+        float vb3 = bf16_load(val_biases.values[vb_idx + 3u * vs_step]);
+        vq_idx += 4u * vq_step;
+        vs_idx += 4u * vs_step;
+        vb_idx += 4u * vs_step;
+
+        vec4 vv0 = dequant_q8(vw0, vs0, vb0);
+        vec4 vv1 = dequant_q8(vw1, vs1, vb1);
+        vec4 vv2 = dequant_q8(vw2, vs2, vb2);
+        vec4 vv3 = dequant_q8(vw3, vs3, vb3);
+        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+          o[r] = fma(vec4(s_p[r * BK + kk + 0u]), vv0, o[r]);
+          o[r] = fma(vec4(s_p[r * BK + kk + 1u]), vv1, o[r]);
+          o[r] = fma(vec4(s_p[r * BK + kk + 2u]), vv2, o[r]);
+          o[r] = fma(vec4(s_p[r * BK + kk + 3u]), vv3, o[r]);
+        }
       }
-      vq_idx += vq_step;
-      vs_idx += vs_step;
-      vb_idx += vs_step;
+#else
+      for (; kk + 2u <= k_local_end; kk += 2u) {
+        uint vw0 = val_q.values[vq_idx];
+        uint vw0_1 = val_q.values[vq_idx + 32u];
+        uint vw1 = val_q.values[vq_idx + vq_step];
+        uint vw1_1 = val_q.values[vq_idx + vq_step + 32u];
+        uint16_t vs0_r = val_scales.values[vs_idx];
+        uint16_t vb0_r = val_biases.values[vb_idx];
+        uint16_t vs0_1_r = val_scales.values[vs_idx + g1_step_v];
+        uint16_t vb0_1_r = val_biases.values[vb_idx + g1_step_v];
+        uint16_t vs1_r = val_scales.values[vs_idx + vs_step];
+        uint16_t vb1_r = val_biases.values[vb_idx + vs_step];
+        uint16_t vs1_1_r = val_scales.values[vs_idx + vs_step + g1_step_v];
+        uint16_t vb1_1_r = val_biases.values[vb_idx + vs_step + g1_step_v];
+        vq_idx += 2u * vq_step;
+        vs_idx += 2u * vs_step;
+        vb_idx += 2u * vs_step;
+
+        {
+          vec4 vv0 = dequant_q8(vw0, bf16_load(vs0_r), bf16_load(vb0_r));
+          vec4 vv0_1 = dequant_q8(vw0_1, bf16_load(vs0_1_r), bf16_load(vb0_1_r));
+          [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+            vec4 wp0 = vec4(s_p[r * BK + kk]);
+            o[r] = fma(wp0, vv0, o[r]);
+            o1[r] = fma(wp0, vv0_1, o1[r]);
+          }
+        }
+        {
+          vec4 vv1 = dequant_q8(vw1, bf16_load(vs1_r), bf16_load(vb1_r));
+          vec4 vv1_1 = dequant_q8(vw1_1, bf16_load(vs1_1_r), bf16_load(vb1_1_r));
+          [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+            vec4 wp1 = vec4(s_p[r * BK + kk + 1u]);
+            o[r] = fma(wp1, vv1, o[r]);
+            o1[r] = fma(wp1, vv1_1, o1[r]);
+          }
+        }
+      }
+#endif
+      for (; kk < k_local_end; ++kk) {
+        vec4 vv = dequant_q8(val_q.values[vq_idx], bf16_load(val_scales.values[vs_idx]), bf16_load(val_biases.values[vb_idx]));
+#if HEAD_DIM == 256
+        vec4 vv1 = dequant_q8(val_q.values[vq_idx + 32u], bf16_load(val_scales.values[vs_idx + g1_step_v]), bf16_load(val_biases.values[vb_idx + g1_step_v]));
+#endif
+        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+          vec4 wp = vec4(s_p[r * BK + kk]);
+          o[r] = fma(wp, vv, o[r]);
+#if HEAD_DIM == 256
+          o1[r] = fma(wp, vv1, o1[r]);
+#endif
+        }
+        vq_idx += vq_step;
+        vs_idx += vs_step;
+        vb_idx += vs_step;
+      }
+    } else {
+      for (uint kk = k_local_start; kk < k_local_end; ++kk) {
+        float ps = 0.0;
+        [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+          ps += s_p[r * BK + kk];
+        }
+        if (ps > 0.0) {
+          vec4 vv = dequant_q8(val_q.values[vq_idx], bf16_load(val_scales.values[vs_idx]), bf16_load(val_biases.values[vb_idx]));
+#if HEAD_DIM == 256
+          vec4 vv1 = dequant_q8(val_q.values[vq_idx + 32u], bf16_load(val_scales.values[vs_idx + g1_step_v]), bf16_load(val_biases.values[vb_idx + g1_step_v]));
+#endif
+          [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+            vec4 wp = vec4(s_p[r * BK + kk]);
+            o[r] = fma(wp, vv, o[r]);
+#if HEAD_DIM == 256
+            o1[r] = fma(wp, vv1, o1[r]);
+#endif
+          }
+        }
+        vq_idx += vq_step;
+        vs_idx += vs_step;
+        vb_idx += vs_step;
+      }
     }
   }
-
-  // Phase 4: Fold 4 subgroup partials per query head and write scratch.
-  [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
-    uint dst = sg * D + lane * 4u;
-    s_o[dst + 0u] = o[r].x;
-    s_o[dst + 1u] = o[r].y;
-    s_o[dst + 2u] = o[r].z;
-    s_o[dst + 3u] = o[r].w;
-#if HEAD_DIM == 256
-    s_o[dst + 128u + 0u] = o1[r].x;
-    s_o[dst + 128u + 1u] = o1[r].y;
-    s_o[dst + 128u + 2u] = o1[r].z;
-    s_o[dst + 128u + 3u] = o1[r].w;
+  uint d_lane_off = lane * 4u;
 #endif
-    barrier();
 
-    uint head = head0 + r;
-    uint base = ((q_row * params.matrix_m + head) * nblocks + block) * (D + 4u);
-    scratch_data.values[base + t] =
-        s_o[0u * D + t] + s_o[1u * D + t] +
-        s_o[2u * D + t] + s_o[3u * D + t];
-#if HEAD_DIM == 256
-    uint t1 = t + 128u;
-    scratch_data.values[base + t1] =
-        s_o[0u * D + t1] + s_o[1u * D + t1] +
-        s_o[2u * D + t1] + s_o[3u * D + t1];
+  // Phase 4: Multi-head subgroup-partitioned fold (1-3 barriers instead of 2*SPLIT_R).
+#if !defined(STAGE_K64) && (SPLIT_R == 4 || SPLIT_R == 8)
+  barrier();
 #endif
-    if (t == 0u) {
-      scratch_data.values[base + D] = block_max[r];
-      scratch_data.values[base + D + 1u] =
-          s_sum[r * SUBGROUPS + 0u] + s_sum[r * SUBGROUPS + 1u] +
-          s_sum[r * SUBGROUPS + 2u] + s_sum[r * SUBGROUPS + 3u];
-      scratch_data.values[base + D + 2u] = 0.0;
-      scratch_data.values[base + D + 3u] = 0.0;
-    }
-    barrier();
-  }
+
+#if HEAD_DIM == 128
+#define FOLD_BATCH_HD128(R0)                                                     \
+  do {                                                                           \
+    const uint _r0 = uint(R0);                                                   \
+    const uint _bn = ((_r0 + 4u) <= uint(SPLIT_R)) ? 4u : (uint(SPLIT_R) - _r0); \
+    const uint _i0 = _r0;                                                        \
+    const uint _i1 = (_bn > 1u) ? (_r0 + 1u) : _r0;                              \
+    const uint _i2 = (_bn > 2u) ? (_r0 + 2u) : _r0;                              \
+    const uint _i3 = (_bn > 3u) ? (_r0 + 3u) : _r0;                              \
+    if (sg != 0u) {                                                              \
+      fold_pool_store_vec4(sg - 1u, d_lane_off, o[_i0]);                         \
+    }                                                                            \
+    if (_bn > 1u && sg != 1u) {                                                  \
+      fold_pool_store_vec4(3u + (sg < 1u ? sg : (sg - 1u)), d_lane_off, o[_i1]); \
+    }                                                                            \
+    if (_bn > 2u && sg != 2u) {                                                  \
+      fold_pool_store_vec4(6u + (sg < 2u ? sg : (sg - 1u)), d_lane_off, o[_i2]); \
+    }                                                                            \
+    if (_bn > 3u && sg != 3u) {                                                  \
+      fold_pool_store_vec4(9u + sg, d_lane_off, o[_i3]);                         \
+    }                                                                            \
+    barrier();                                                                   \
+    if (sg < _bn) {                                                              \
+      uint head = head0 + _r0 + sg;                                              \
+      uint base = ((q_row * params.matrix_m + head) * nblocks + block) * (D + 4u); \
+      uint bslot = sg * 3u;                                                      \
+      vec4 v0 = (sg == 0u) ? o[_i0] : fold_pool_load_vec4(bslot + 0u, d_lane_off); \
+      vec4 v1 = (sg == 1u) ? o[_i1] : fold_pool_load_vec4(bslot + (sg < 1u ? 0u : 1u), d_lane_off); \
+      vec4 v2 = (sg == 2u) ? o[_i2] : fold_pool_load_vec4(bslot + (sg < 2u ? 1u : 2u), d_lane_off); \
+      vec4 v3 = (sg == 3u) ? o[_i3] : fold_pool_load_vec4(bslot + 2u, d_lane_off); \
+      vec4 total = ((v0 + v1) + v2) + v3;                                        \
+      scratch_data.values[base + d_lane_off + 0u] = total.x;                     \
+      scratch_data.values[base + d_lane_off + 1u] = total.y;                     \
+      scratch_data.values[base + d_lane_off + 2u] = total.z;                     \
+      scratch_data.values[base + d_lane_off + 3u] = total.w;                     \
+      if (lane == 0u) {                                                          \
+        float bmax = (sg == 0u) ? block_max[_i0]                                 \
+                   : (sg == 1u) ? block_max[_i1]                                 \
+                   : (sg == 2u) ? block_max[_i2]                                 \
+                   : block_max[_i3];                                             \
+        scratch_data.values[base + D] = bmax;                                    \
+        scratch_data.values[base + D + 1u] =                                     \
+            s_sum[(_r0 + sg) * SUBGROUPS + 0u] + s_sum[(_r0 + sg) * SUBGROUPS + 1u] + \
+            s_sum[(_r0 + sg) * SUBGROUPS + 2u] + s_sum[(_r0 + sg) * SUBGROUPS + 3u]; \
+        scratch_data.values[base + D + 2u] = 0.0;                                \
+        scratch_data.values[base + D + 3u] = 0.0;                                \
+      }                                                                          \
+    }                                                                            \
+  } while (false)
+
+  FOLD_BATCH_HD128(0);
+#if SPLIT_R > 4
+  barrier();
+  FOLD_BATCH_HD128(4);
+#endif
+#undef FOLD_BATCH_HD128
+#else
+#if Q4_HD256_WORD
+  const uint D_SECOND_OFF = 4u;
+#else
+  const uint D_SECOND_OFF = 128u;
+#endif
+#ifdef STAGE_K64
+#define FOLD_BATCH_HD256_4(R0)                                                   \
+  do {                                                                           \
+    const uint _r0 = uint(R0);                                                   \
+    if (sg != 0u) {                                                              \
+      fold_pool_store_vec4(sg - 1u, d_lane_off, o[_r0 + 0u]);                    \
+      fold_pool_store_vec4(sg - 1u, d_lane_off + D_SECOND_OFF, o1[_r0 + 0u]);    \
+    }                                                                            \
+    if (sg != 1u) {                                                              \
+      uint _s1 = 3u + (sg < 1u ? sg : (sg - 1u));                                \
+      fold_pool_store_vec4(_s1, d_lane_off, o[_r0 + 1u]);                        \
+      fold_pool_store_vec4(_s1, d_lane_off + D_SECOND_OFF, o1[_r0 + 1u]);        \
+    }                                                                            \
+    if (sg != 2u) {                                                              \
+      uint _s2 = 6u + (sg < 2u ? sg : (sg - 1u));                                \
+      fold_pool_store_vec4(_s2, d_lane_off, o[_r0 + 2u]);                        \
+      fold_pool_store_vec4(_s2, d_lane_off + D_SECOND_OFF, o1[_r0 + 2u]);        \
+    }                                                                            \
+    if (sg != 3u) {                                                              \
+      fold_pool_store_vec4(9u + sg, d_lane_off, o[_r0 + 3u]);                    \
+      fold_pool_store_vec4(9u + sg, d_lane_off + D_SECOND_OFF, o1[_r0 + 3u]);    \
+    }                                                                            \
+    barrier();                                                                   \
+    {                                                                            \
+      uint head = head0 + _r0 + sg;                                              \
+      uint base = ((q_row * params.matrix_m + head) * nblocks + block) * (D + 4u); \
+      uint bslot = sg * 3u;                                                      \
+      vec4 v0 = (sg == 0u) ? o[_r0 + 0u] : fold_pool_load_vec4(bslot + 0u, d_lane_off); \
+      vec4 v1 = (sg == 1u) ? o[_r0 + 1u] : fold_pool_load_vec4(bslot + (sg < 1u ? 0u : 1u), d_lane_off); \
+      vec4 v2 = (sg == 2u) ? o[_r0 + 2u] : fold_pool_load_vec4(bslot + (sg < 2u ? 1u : 2u), d_lane_off); \
+      vec4 v3 = (sg == 3u) ? o[_r0 + 3u] : fold_pool_load_vec4(bslot + 2u, d_lane_off); \
+      vec4 total = ((v0 + v1) + v2) + v3;                                        \
+      scratch_data.values[base + d_lane_off + 0u] = total.x;                     \
+      scratch_data.values[base + d_lane_off + 1u] = total.y;                     \
+      scratch_data.values[base + d_lane_off + 2u] = total.z;                     \
+      scratch_data.values[base + d_lane_off + 3u] = total.w;                     \
+      vec4 u0 = (sg == 0u) ? o1[_r0 + 0u] : fold_pool_load_vec4(bslot + 0u, d_lane_off + D_SECOND_OFF); \
+      vec4 u1 = (sg == 1u) ? o1[_r0 + 1u] : fold_pool_load_vec4(bslot + (sg < 1u ? 0u : 1u), d_lane_off + D_SECOND_OFF); \
+      vec4 u2 = (sg == 2u) ? o1[_r0 + 2u] : fold_pool_load_vec4(bslot + (sg < 2u ? 1u : 2u), d_lane_off + D_SECOND_OFF); \
+      vec4 u3 = (sg == 3u) ? o1[_r0 + 3u] : fold_pool_load_vec4(bslot + 2u, d_lane_off + D_SECOND_OFF); \
+      vec4 total1 = ((u0 + u1) + u2) + u3;                                       \
+      scratch_data.values[base + d_lane_off + D_SECOND_OFF + 0u] = total1.x;     \
+      scratch_data.values[base + d_lane_off + D_SECOND_OFF + 1u] = total1.y;     \
+      scratch_data.values[base + d_lane_off + D_SECOND_OFF + 2u] = total1.z;     \
+      scratch_data.values[base + d_lane_off + D_SECOND_OFF + 3u] = total1.w;     \
+      if (lane == 0u) {                                                          \
+        float bmax = (sg == 0u) ? block_max[_r0 + 0u]                            \
+                   : (sg == 1u) ? block_max[_r0 + 1u]                            \
+                   : (sg == 2u) ? block_max[_r0 + 2u]                            \
+                   : block_max[_r0 + 3u];                                        \
+        scratch_data.values[base + D] = bmax;                                    \
+        scratch_data.values[base + D + 1u] =                                     \
+            s_sum[(_r0 + sg) * SUBGROUPS + 0u] + s_sum[(_r0 + sg) * SUBGROUPS + 1u] + \
+            s_sum[(_r0 + sg) * SUBGROUPS + 2u] + s_sum[(_r0 + sg) * SUBGROUPS + 3u]; \
+        scratch_data.values[base + D + 2u] = 0.0;                                \
+        scratch_data.values[base + D + 3u] = 0.0;                                \
+      }                                                                          \
+    }                                                                            \
+  } while (false)
+
+  FOLD_BATCH_HD256_4(0);
+  barrier();
+  FOLD_BATCH_HD256_4(4);
+#undef FOLD_BATCH_HD256_4
+#else
+#define FOLD_BATCH_HD256_2(R0)                                                   \
+  do {                                                                           \
+    const uint _r0 = uint(R0);                                                   \
+    const uint _bn = ((_r0 + 2u) <= uint(SPLIT_R)) ? 2u : 1u;                    \
+    const uint _i0 = _r0;                                                        \
+    const uint _i1 = (_bn > 1u) ? (_r0 + 1u) : _r0;                              \
+    if (sg != 0u) {                                                              \
+      fold_pool_store_vec4(sg - 1u, d_lane_off, o[_i0]);                         \
+      fold_pool_store_vec4(sg - 1u, d_lane_off + D_SECOND_OFF, o1[_i0]);         \
+    }                                                                            \
+    if (_bn > 1u && sg != 1u) {                                                  \
+      uint _s1 = 3u + (sg < 1u ? sg : (sg - 1u));                                \
+      fold_pool_store_vec4(_s1, d_lane_off, o[_i1]);                             \
+      fold_pool_store_vec4(_s1, d_lane_off + D_SECOND_OFF, o1[_i1]);             \
+    }                                                                            \
+    barrier();                                                                   \
+    if (sg < _bn) {                                                              \
+      uint head = head0 + _r0 + sg;                                              \
+      uint base = ((q_row * params.matrix_m + head) * nblocks + block) * (D + 4u); \
+      uint bslot = sg * 3u;                                                      \
+      vec4 v0 = (sg == 0u) ? o[_i0] : fold_pool_load_vec4(bslot + 0u, d_lane_off); \
+      vec4 v1 = (sg == 1u) ? o[_i1] : fold_pool_load_vec4(bslot + (sg < 1u ? 0u : 1u), d_lane_off); \
+      vec4 v2 = fold_pool_load_vec4(bslot + 1u, d_lane_off);                     \
+      vec4 v3 = fold_pool_load_vec4(bslot + 2u, d_lane_off);                     \
+      vec4 total = ((v0 + v1) + v2) + v3;                                        \
+      scratch_data.values[base + d_lane_off + 0u] = total.x;                     \
+      scratch_data.values[base + d_lane_off + 1u] = total.y;                     \
+      scratch_data.values[base + d_lane_off + 2u] = total.z;                     \
+      scratch_data.values[base + d_lane_off + 3u] = total.w;                     \
+      vec4 u0 = (sg == 0u) ? o1[_i0] : fold_pool_load_vec4(bslot + 0u, d_lane_off + D_SECOND_OFF); \
+      vec4 u1 = (sg == 1u) ? o1[_i1] : fold_pool_load_vec4(bslot + (sg < 1u ? 0u : 1u), d_lane_off + D_SECOND_OFF); \
+      vec4 u2 = fold_pool_load_vec4(bslot + 1u, d_lane_off + D_SECOND_OFF);      \
+      vec4 u3 = fold_pool_load_vec4(bslot + 2u, d_lane_off + D_SECOND_OFF);      \
+      vec4 total1 = ((u0 + u1) + u2) + u3;                                       \
+      scratch_data.values[base + d_lane_off + D_SECOND_OFF + 0u] = total1.x;     \
+      scratch_data.values[base + d_lane_off + D_SECOND_OFF + 1u] = total1.y;     \
+      scratch_data.values[base + d_lane_off + D_SECOND_OFF + 2u] = total1.z;     \
+      scratch_data.values[base + d_lane_off + D_SECOND_OFF + 3u] = total1.w;     \
+      if (lane == 0u) {                                                          \
+        float bmax = (sg == 0u) ? block_max[_i0] : block_max[_i1];               \
+        scratch_data.values[base + D] = bmax;                                    \
+        scratch_data.values[base + D + 1u] =                                     \
+            s_sum[(_r0 + sg) * SUBGROUPS + 0u] + s_sum[(_r0 + sg) * SUBGROUPS + 1u] + \
+            s_sum[(_r0 + sg) * SUBGROUPS + 2u] + s_sum[(_r0 + sg) * SUBGROUPS + 3u]; \
+        scratch_data.values[base + D + 2u] = 0.0;                                \
+        scratch_data.values[base + D + 3u] = 0.0;                                \
+      }                                                                          \
+    }                                                                            \
+  } while (false)
+
+  FOLD_BATCH_HD256_2(0);
+#if SPLIT_R > 2
+  barrier();
+  FOLD_BATCH_HD256_2(2);
+#endif
+#if SPLIT_R > 4
+  barrier();
+  FOLD_BATCH_HD256_2(4);
+#endif
+#if SPLIT_R > 6
+  barrier();
+  FOLD_BATCH_HD256_2(6);
+#endif
+#undef FOLD_BATCH_HD256_2
+#endif
+#endif
 }

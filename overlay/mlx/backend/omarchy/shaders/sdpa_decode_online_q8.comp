@@ -5,24 +5,24 @@
 // with optional per-head/broadcast additive BF16 mask and learned per-head
 // BF16 attention sinks (group_size 32 or 64, bits == 8).
 //
-// Architecture mirrors sdpa_decode_online.comp (SDPA_MASK_SINKS):
 // - Grid = (heads, 1, 1): one 1024-thread (32-subgroup) workgroup per query
 //   head, zero scratch buffer, zero atomics, one workgroup barrier.
 // - Each lane holds 4 query/output elements (D = 128) and reads ONE uint32
-//   word (4 packed uint8 codes) per K and V key — half the KV memory traffic
-//   of BF16 — plus the subgroup-half/quarter-uniform BF16 affine scale and
-//   bias for group_size 64 (g = lane >> 4) or 32 (g = lane >> 3).
-// - Reads directly from preallocated / sliced QuantizedKVCache or
-//   RotatingQuantizedKVCache tensors via explicit head/key strides (zero copy
-//   when inner stride == 1).
+//   word (4 packed uint8 codes) per K and V key.
+// - Unmasked fast path tiles 4 keys per subgroup step with 4-key prefetch,
+//   factored scale/bias dot and V algebra, magic-float Q8 byte unpack,
+//   4-key butterfly reduce-scatter (3.3x fewer shuffles), and 1 online-softmax
+//   rescale per 4 keys (4x fewer rescales).
 // - Arithmetic is float32 throughout with RNE bf16 output stores.
 
 #version 460
 
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_control_flow_attributes : require
 
 #ifndef SUBGROUPS
 #define SUBGROUPS 32
@@ -111,6 +111,35 @@ uint16_t bf16_store(float v) {
   return uint16_t((bits + rounding_bias) >> 16u);
 }
 
+#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
+#define Q8_BYTE_LOW(p, shift) \
+  (uintBitsToFloat(((p) & (0xffu << (shift))) + ((150u - (shift)) << 23u)) - \
+   FIELD_UNIT(shift))
+
+vec4 q8_unpack4(uint w) {
+  uint hi = w >> 16u;
+  return vec4(
+      Q8_BYTE_LOW(w, 0u),
+      Q8_BYTE_LOW(w, 8u),
+      Q8_BYTE_LOW(hi, 0u),
+      Q8_BYTE_LOW(hi, 8u));
+}
+
+float reduce_scatter_4x32(float d0, float d1, float d2, float d3, uint lane) {
+  bool hi16 = (lane & 16u) != 0u;
+  bool hi8 = (lane & 8u) != 0u;
+  float p0 = subgroupShuffleXor(hi16 ? d0 : d2, 16u);
+  float p1 = subgroupShuffleXor(hi16 ? d1 : d3, 16u);
+  float a0 = (hi16 ? d2 : d0) + p0;
+  float a1 = (hi16 ? d3 : d1) + p1;
+  float q0 = subgroupShuffleXor(hi8 ? a0 : a1, 8u);
+  float s = (hi8 ? a1 : a0) + q0;
+  s += subgroupShuffleXor(s, 4u);
+  s += subgroupShuffleXor(s, 2u);
+  s += subgroupShuffleXor(s, 1u);
+  return s;
+}
+
 void main() {
   uint head = gl_WorkGroupID.x;
   uint heads = params.matrix_m;
@@ -129,20 +158,21 @@ void main() {
   uint group_shift = (params.operation == 64u) ? 4u : 3u;
   uint g = lane >> group_shift;
 
+  const float NEGINF = uintBitsToFloat(0xff800000u);
   float s_scale = params.alpha * LOG2E;
-  float m_i = uintBitsToFloat(0xff800000u);
+  float m_i = NEGINF;
   float l_i = 0.0;
+  float vb_acc = 0.0;
 
   uint q_base = params.lhs_offset + head * params.shape[0] + lane * 4u;
-  float q0 = bf16_load(query_data.values[q_base + 0u]) * s_scale;
-  float q1 = bf16_load(query_data.values[q_base + 1u]) * s_scale;
-  float q2 = bf16_load(query_data.values[q_base + 2u]) * s_scale;
-  float q3 = bf16_load(query_data.values[q_base + 3u]) * s_scale;
+  vec4 qv = vec4(
+      bf16_load(query_data.values[q_base + 0u]),
+      bf16_load(query_data.values[q_base + 1u]),
+      bf16_load(query_data.values[q_base + 2u]),
+      bf16_load(query_data.values[q_base + 3u])) * s_scale;
+  float q_sum = (qv.x + qv.y) + (qv.z + qv.w);
 
-  float o0 = 0.0;
-  float o1 = 0.0;
-  float o2 = 0.0;
-  float o3 = 0.0;
+  vec4 ov = vec4(0.0);
 
   if (sg < k_len) {
     uint kq_step = uint(SUBGROUPS) * params.shape[2];
@@ -166,68 +196,123 @@ void main() {
     uint mask_base = params.shape[3] + head * params.in_strides[0];
     uint mask_k_stride = params.in_strides[3];
 
-    for (uint key = sg; key < k_len; key += uint(SUBGROUPS)) {
-      float m_bias = 0.0;
-      if (has_mask) {
-        m_bias = bf16_load(mask_data.values[mask_base + key * mask_k_stride]);
+    if (!has_mask) {
+      uint key = sg;
+      for (; key + 3u * uint(SUBGROUPS) < k_len; key += 4u * uint(SUBGROUPS)) {
+        uint kw[4], vw[4];
+        float ks_v[4], kb_v[4], vs_v[4], vb_v[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+          kw[j] = key_q.values[kq_idx + j * kq_step];
+          ks_v[j] = bf16_load(key_scales.values[ks_idx + j * ks_step]);
+          kb_v[j] = bf16_load(key_biases.values[kb_idx + j * ks_step]);
+          vw[j] = val_q.values[vq_idx + j * vq_step];
+          vs_v[j] = bf16_load(val_scales.values[vs_idx + j * vs_step]);
+          vb_v[j] = bf16_load(val_biases.values[vb_idx + j * vs_step]);
+        }
+        kq_idx += 4u * kq_step;
+        ks_idx += 4u * ks_step;
+        kb_idx += 4u * ks_step;
+        vq_idx += 4u * vq_step;
+        vs_idx += 4u * vs_step;
+        vb_idx += 4u * vs_step;
+
+        float d[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+          vec4 kn = q8_unpack4(kw[j]);
+          float raw = fma(qv.x, kn.x, fma(qv.y, kn.y, fma(qv.z, kn.z, qv.w * kn.w)));
+          d[j] = fma(ks_v[j], raw, kb_v[j] * q_sum);
+        }
+        float red = reduce_scatter_4x32(d[0], d[1], d[2], d[3], lane);
+        float s0 = subgroupShuffle(red, 0u);
+        float s1 = subgroupShuffle(red, 8u);
+        float s2 = subgroupShuffle(red, 16u);
+        float s3 = subgroupShuffle(red, 24u);
+
+        float bmax = max(max(s0, s1), max(s2, s3));
+        float new_max = (l_i == 0.0) ? bmax : max(m_i, bmax);
+        float factor = (l_i == 0.0) ? 0.0 : exp2(m_i - new_max);
+        float p0 = exp2(s0 - new_max);
+        float p1 = exp2(s1 - new_max);
+        float p2 = exp2(s2 - new_max);
+        float p3 = exp2(s3 - new_max);
+        m_i = new_max;
+        l_i = fma(l_i, factor, (p0 + p1) + (p2 + p3));
+
+        ov = ov * factor;
+        ov = fma(vec4(p0 * vs_v[0]), q8_unpack4(vw[0]), ov);
+        ov = fma(vec4(p1 * vs_v[1]), q8_unpack4(vw[1]), ov);
+        ov = fma(vec4(p2 * vs_v[2]), q8_unpack4(vw[2]), ov);
+        ov = fma(vec4(p3 * vs_v[3]), q8_unpack4(vw[3]), ov);
+        vb_acc = fma(vb_acc, factor,
+            fma(p0, vb_v[0], fma(p1, vb_v[1], fma(p2, vb_v[2], p3 * vb_v[3]))));
       }
-      if (!has_mask || !isinf(m_bias) || m_bias > 0.0) {
+
+      for (; key < k_len; key += uint(SUBGROUPS)) {
         uint kw = key_q.values[kq_idx];
         uint vw = val_q.values[vq_idx];
         float ks = bf16_load(key_scales.values[ks_idx]);
         float kb = bf16_load(key_biases.values[kb_idx]);
         float vs = bf16_load(val_scales.values[vs_idx]);
         float vb = bf16_load(val_biases.values[vb_idx]);
-
-        float k0 = fma(float(kw & 0xFFu), ks, kb);
-        float k1 = fma(float((kw >> 8u) & 0xFFu), ks, kb);
-        float k2 = fma(float((kw >> 16u) & 0xFFu), ks, kb);
-        float k3 = fma(float(kw >> 24u), ks, kb);
-
-        float dot = fma(q0, k0, fma(q1, k1, fma(q2, k2, q3 * k3)));
-        float score = subgroupAdd(dot) + (has_mask ? m_bias * LOG2E : 0.0);
-
-        float v0 = fma(float(vw & 0xFFu), vs, vb);
-        float v1 = fma(float((vw >> 8u) & 0xFFu), vs, vb);
-        float v2 = fma(float((vw >> 16u) & 0xFFu), vs, vb);
-        float v3 = fma(float(vw >> 24u), vs, vb);
-
-        if (l_i == 0.0) {
-          m_i = score;
-          l_i = 1.0;
-          o0 = v0;
-          o1 = v1;
-          o2 = v2;
-          o3 = v3;
-        } else {
-          float new_max = max(m_i, score);
-          float factor = exp2(m_i - new_max);
+        vec4 kn = q8_unpack4(kw);
+        float raw = fma(qv.x, kn.x, fma(qv.y, kn.y, fma(qv.z, kn.z, qv.w * kn.w)));
+        float score = subgroupAdd(fma(ks, raw, kb * q_sum));
+        float new_max = (l_i == 0.0) ? score : max(m_i, score);
+        float factor = (l_i == 0.0) ? 0.0 : exp2(m_i - new_max);
+        float p = exp2(score - new_max);
+        m_i = new_max;
+        l_i = fma(l_i, factor, p);
+        ov = fma(vec4(p * vs), q8_unpack4(vw), ov * factor);
+        vb_acc = fma(vb_acc, factor, p * vb);
+        kq_idx += kq_step;
+        ks_idx += ks_step;
+        kb_idx += ks_step;
+        vq_idx += vq_step;
+        vs_idx += vs_step;
+        vb_idx += vs_step;
+      }
+    } else {
+      for (uint key = sg; key < k_len; key += uint(SUBGROUPS)) {
+        float m_bias = bf16_load(mask_data.values[mask_base + key * mask_k_stride]);
+        if (!isinf(m_bias) || m_bias > 0.0) {
+          uint kw = key_q.values[kq_idx];
+          uint vw = val_q.values[vq_idx];
+          float ks = bf16_load(key_scales.values[ks_idx]);
+          float kb = bf16_load(key_biases.values[kb_idx]);
+          float vs = bf16_load(val_scales.values[vs_idx]);
+          float vb = bf16_load(val_biases.values[vb_idx]);
+          vec4 kn = q8_unpack4(kw);
+          float raw = fma(qv.x, kn.x, fma(qv.y, kn.y, fma(qv.z, kn.z, qv.w * kn.w)));
+          float score = subgroupAdd(fma(ks, raw, kb * q_sum)) + m_bias * LOG2E;
+          float new_max = (l_i == 0.0) ? score : max(m_i, score);
+          float factor = (l_i == 0.0) ? 0.0 : exp2(m_i - new_max);
           float p = exp2(score - new_max);
           m_i = new_max;
           l_i = fma(l_i, factor, p);
-          o0 = fma(o0, factor, p * v0);
-          o1 = fma(o1, factor, p * v1);
-          o2 = fma(o2, factor, p * v2);
-          o3 = fma(o3, factor, p * v3);
+          ov = fma(vec4(p * vs), q8_unpack4(vw), ov * factor);
+          vb_acc = fma(vb_acc, factor, p * vb);
         }
+        kq_idx += kq_step;
+        ks_idx += ks_step;
+        kb_idx += ks_step;
+        vq_idx += vq_step;
+        vs_idx += vs_step;
+        vb_idx += vs_step;
       }
-      kq_idx += kq_step;
-      ks_idx += ks_step;
-      kb_idx += ks_step;
-      vq_idx += vq_step;
-      vs_idx += vs_step;
-      vb_idx += vs_step;
     }
 
+    if (l_i > 0.0) {
+      ov += vec4(vb_acc);
+    }
     if (lane == 0u) {
       s_max[sg] = m_i;
       s_sum[sg] = l_i;
     }
     uint obase = sg * S_O_STRIDE + lane * 4u;
-    s_o[obase + 0u] = o0;
-    s_o[obase + 1u] = o1;
-    s_o[obase + 2u] = o2;
-    s_o[obase + 3u] = o3;
+    s_o[obase + 0u] = ov.x;
+    s_o[obase + 1u] = ov.y;
+    s_o[obase + 2u] = ov.z;
+    s_o[obase + 3u] = ov.w;
   }
 
   barrier();
@@ -237,10 +322,10 @@ void main() {
     bool lane_active = lane < active_sg;
     float ls = lane_active ? s_sum[lane] : 0.0;
     bool lane_valid = lane_active && (ls > 0.0);
-    float m = lane_valid ? s_max[lane] : uintBitsToFloat(0xff800000u);
+    float m = lane_valid ? s_max[lane] : NEGINF;
     float gmax = subgroupMax(m);
     bool has_sinks = (params.flags & 2u) != 0u;
-    float sink_m = uintBitsToFloat(0xff800000u);
+    float sink_m = NEGINF;
     if (has_sinks) {
       sink_m = bf16_load(sinks_data.values[params.aux_size + head * params.dims]) * LOG2E;
       gmax = max(gmax, sink_m);
