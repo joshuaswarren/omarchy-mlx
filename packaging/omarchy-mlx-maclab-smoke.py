@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import statistics
 import subprocess
@@ -90,7 +91,23 @@ def main() -> None:
     if len(digests) != 1:
         print(json.dumps({"available": True, "errors": 1, "detail": "ids_sha256_16 differ across runs"}, sort_keys=True))
         raise SystemExit(1)
-    rates = [float(r["decode_tps"]) for r in rows]
+    # A row whose decode rate is missing or non-finite (older producers
+    # emitted a bare NaN literal for a zero-length decode window) must not
+    # reach the median: NaN compares false against every bound, so the
+    # smoke receipt would report a garbage number instead of failing.
+    rates = []
+    for r in rows:
+        tps = r.get("decode_tps")
+        if isinstance(tps, bool) or not isinstance(tps, (int, float)):
+            continue
+        if not math.isfinite(tps):
+            continue
+        rates.append(float(tps))
+    if not rates:
+        print(json.dumps({"available": True, "errors": 1,
+                          "detail": "no finite decode_tps across runs"},
+                         sort_keys=True))
+        raise SystemExit(1)
     out = {
         "available": True,
         "model": model,

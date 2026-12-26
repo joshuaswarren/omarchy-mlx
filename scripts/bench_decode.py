@@ -139,7 +139,8 @@ def result_line(decode_tps, ids, prefill_ns, prompt_tokens=None,
     """One machine-readable JSON line per run (parse with json.loads)."""
     payload = {
         "engine": "bench_decode",
-        "decode_tps": round(decode_tps, 4),
+        "decode_tps": (round(decode_tps, 4)
+                       if decode_tps is not None else None),
         "defer_tokens": defer_tokens,
         "generated": len(ids),
         "ids_sha256_16": ids_digest(ids),
@@ -176,9 +177,17 @@ def report(prefill_ns, token_times, requested, ids=None,
 
     decode_gaps = [b - a for a, b in zip(token_times, token_times[1:])]
     decode_ns = sum(decode_gaps)
-    decode_tps = (n - 1) / (decode_ns / 1e9) if decode_ns else float("nan")
-    print(f"decode {decode_tps:.2f} tok/s over {n - 1} tokens "
-          f"({n} requested, EOS suppressed)")
+    # A zero elapsed time yields no measurement, not an infinite rate: the
+    # JSON line below must stay strict-JSON (json.dumps would emit a bare
+    # NaN literal that non-Python consumers reject), matching prefill_tps's
+    # None convention for its own degenerate case.
+    decode_tps = (n - 1) / (decode_ns / 1e9) if decode_ns else None
+    if decode_tps is None:
+        print("decode unmeasured (no elapsed decode time) "
+              f"over {n - 1} tokens ({n} requested, EOS suppressed)")
+    else:
+        print(f"decode {decode_tps:.2f} tok/s over {n - 1} tokens "
+              f"({n} requested, EOS suppressed)")
     if defer_tokens is not None:
         print(f"defer_tokens {defer_tokens}")
     if prefill_ns:
