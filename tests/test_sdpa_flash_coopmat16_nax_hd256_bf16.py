@@ -65,8 +65,10 @@ def _sim_hd256_nax(q, k, v, scale):
                     cnt = max(0, min(16, lk - kb_base))
                     if cnt > 0:
                         k_blk[:cnt] = k_bf[kb_base:kb_base + cnt]
-                    # Two 128-wide halves summed in float32
-                    sc = q_tile[:, :128] @ k_blk[:, :128].T + q_tile[:, 128:] @ k_blk[:, 128:].T
+                    # Walk 16-wide column blocks in the shader's MMA order.
+                    sc = np.zeros((16, 16), dtype=np.float32)
+                    for d in range(0, hd, 16):
+                        sc += q_tile[:, d:d+16] @ k_blk[:, d:d+16].T
                     s_tile[:, c * 16:(c + 1) * 16] = sc * np.float32(scale)
 
             p_hi_t = np.zeros((16, 32), dtype=np.float32)
@@ -121,9 +123,14 @@ def test_wiring_and_contract() -> None:
     assert "coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>" in src
     assert "coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>" in src
     assert "coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>" not in src
-    # Shared memory: s_q 8192 + s_kv 4096 + s_o_hi 8192 + s_s 2048 + s_p 1024 + s_pl 1024 + s_c 1024 = 25600 B
-    shmem = 16 * 256 * 2 + 16 * 128 * 2 + 16 * 128 * 4 + 16 * 32 * 4 + 16 * 32 * 2 * 2 + 16 * 16 * 4
-    assert shmem == 25600 <= 32768
+    assert "s_kv[MAT * HD]" in src
+    assert "s_kv, d * MAT, HD, gl_CooperativeMatrixLayoutColumnMajor" in src
+    assert "s_kv, HALF_HD + d * MAT, HD, gl_CooperativeMatrixLayoutRowMajor" in src
+    # Full-width Q and K/V tiles, upper accumulator, scores, p_hi/lo, and correction.
+    shmem = 2 * 16 * 256 * 2 + 16 * 128 * 4 + 16 * 32 * (4 + 2 + 2) + 16 * 16 * 4
+    select = PRIMITIVES_CPP.with_name("sdpa_prefill_select.h").read_text()
+    assert f"kSdpaCausalNaxHd256SharedBytes = {shmem}u;" in select
+    assert shmem <= 32768
 
     assert "sdpa_prefill_flash_causal_coopmat16_nax_hd256_bf16" in CMAKE.read_text()
     assert "SdpaCausalFlashCoopmat16NaxBF16Hd256" in COMPUTE_CPP.read_text()
@@ -144,7 +151,7 @@ def test_wiring_and_contract() -> None:
 def test_numerical_parity_hd256() -> None:
     rng = np.random.default_rng(20261202)
     scale = 1.0 / math.sqrt(256.0)
-    for lq, lk in ((16, 16), (64, 64), (73, 73), (37, 89), (128, 257)):
+    for lq, lk in ((16, 16), (16, 31), (17, 33), (64, 64), (73, 73), (37, 89), (128, 257)):
         q = rng.normal(0, 0.25, (lq, 256)).astype(np.float32)
         k = rng.normal(0, 0.25, (lk, 256)).astype(np.float32)
         v = rng.normal(0, 0.5, (lk, 256)).astype(np.float32)

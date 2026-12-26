@@ -39323,7 +39323,8 @@ void ScaledDotProductAttention::eval_gpu(
         (nax_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0u;
     const bool nax_hd_ok =
         (head_dim == 128 && v_dim == 128) || (head_dim == 256 && v_dim == 256);
-    const uint32_t nax_shared_bytes = head_dim == 256 ? 25600u : 9216u;
+    const uint32_t nax_shared_bytes =
+        head_dim == 256 ? omarchy::kSdpaCausalNaxHd256SharedBytes : 9216u;
     const uint64_t nax_q_groups_u64 =
         q_len > 0 ? (static_cast<uint64_t>(q_len) + 15ull) / 16ull : 0ull;
     auto nax_fits_u31 = [&](const array& a) -> bool {

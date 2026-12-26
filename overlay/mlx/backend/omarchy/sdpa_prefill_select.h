@@ -16,6 +16,9 @@
 
 namespace mlx::core::omarchy {
 
+// Keep in sync with the workgroup arrays in the HD256 NAX causal shader.
+inline constexpr uint32_t kSdpaCausalNaxHd256SharedBytes = 29696u;
+
 // |coopmat_composed_capable| is the device-capability half of
 // composed_ready in eval_gpu: cooperative_matrix_f32_8 with a subgroup
 // of 32 and MLX_OMARCHY_NO_COOPMAT unset. |prefill_shaped| distinguishes

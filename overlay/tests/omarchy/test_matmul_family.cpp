@@ -14488,7 +14488,8 @@ TEST_CASE("SdpaCausalFlashCoopmat16NaxBF16Hd256 default gate and numerical parit
       (caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) == 0u ||
       caps.max_compute_work_group_invocations < 32u ||
       caps.max_compute_work_group_size[0] < 32u ||
-      caps.max_compute_shared_memory_size < 25600u) {
+      caps.max_compute_shared_memory_size <
+          omarchy::kSdpaCausalNaxHd256SharedBytes) {
     return;
   }
 
@@ -14551,6 +14552,7 @@ TEST_CASE("SdpaCausalFlashCoopmat16NaxBF16Hd256 default gate and numerical parit
   run_sdpa_hd256(1, 8, 2, 64, 64);
   run_sdpa_hd256(1, 8, 2, 73, 73);
   run_sdpa_hd256(2, 4, 2, 37, 89);
+  run_sdpa_hd256(1, 8, 2, 17, 4097);
 }
 TEST_CASE("qmm_prefill_nax_bf16_default_part is capability-gated with env override") {
   unsetenv("MLX_OMARCHY_QMM_NAX_BF16");
