@@ -85,6 +85,13 @@ It needs 25,344 bytes of shared memory including the scores, mask and value fold
 Set `MLX_OMARCHY_SDPA_KV8_STAGE64=0` to read keys directly with the same
 Split-K reduction. Set `MLX_OMARCHY_Q8_SDPA=0` to use the mlx-lm matrix products.
 
+For affine Q4/Q8 Split-K verification with more than eight queries,
+`MLX_OMARCHY_SDPA_WIDE_VERIFY=1` widens the query grid for both dispatches,
+using at most 32 MiB of scratch or the device's storage-binding limit,
+whichever is smaller. Calls whose existing eight-row scratch exceeds that
+budget keep the existing size. Single-token decode and the per-row
+128-key fold are unchanged.
+
 The [Vulkan decode execution guide](decode-execution.md) maps graph evaluation,
 descriptor updates, submission, synchronization, and host costs to their source paths.
 
