@@ -3399,6 +3399,16 @@ enum class ComputeKernel : uint16_t {
   // stable.
   QmmVecQ4WordSubgroupBF16B1HcInjectEpi,
   QmmVecQ4WordSubgroupBF16R2S4W2FastB1HcInjectEpi,
+  // Lean-4-certified 3-stage decoupled parallel Schur-Euler WY Gated
+  // DeltaProduct (R = 3) cooperative-matrix prefill (C = 8, M = 24 = 3x8,
+  // shaders/gated_delta_product_wy.comp, proofs/SchurEulerWy.lean).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatedDeltaProductWyPrepBF16,
+  GatedDeltaProductWyScanBF16,
+  GatedDeltaProductWyOutBF16,
+  GatedDeltaProductWyPrepK64BF16,
+  GatedDeltaProductWyScanK64BF16,
+  GatedDeltaProductWyOutK64BF16,
   Count,
 };
 

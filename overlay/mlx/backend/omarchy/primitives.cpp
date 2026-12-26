@@ -30521,6 +30521,120 @@ void GatedDeltaUpdate::eval_gpu(
     return;
   }
 
+  // Lean-4-certified 3-stage decoupled parallel Schur-Euler WY Gated
+  // DeltaProduct (R = 3) cooperative-matrix prefill (C = 8, M = 24 = 3x8,
+  // shaders/gated_delta_product_wy.comp, proofs/SchurEulerWy.lean).
+  // Opt-in via MLX_OMARCHY_GDP_EULER_WY=1 (default off until qualified on
+  // Linux Borealis Vulkan hardware; keeps scalar GatedDeltaProductBF16 exact
+  // default unchanged).
+  if (fused_ready && product && steps == 3 && !has_mask && g.ndim() == 3 &&
+      !coopmat_gdn_disabled && omarchy::env_flag("MLX_OMARCHY_GDP_EULER_WY") &&
+      h0.dtype() == float32 && hf.dtype() == float32 &&
+      (Dk == 128 || Dk == 64) && Dv >= 8 && (Dv % 8) == 0 && Hv > 0 &&
+      gdn_caps.cooperative_matrix_f32_8 && gdn_caps.subgroup_size == 32u &&
+      gdn_caps.storage_buffer_16bit_access && gdn_caps.vulkan_memory_model &&
+      (gdn_caps.subgroup_operations &
+       (VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+        VK_SUBGROUP_FEATURE_BALLOT_BIT)) ==
+          (VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
+           VK_SUBGROUP_FEATURE_BALLOT_BIT) &&
+      gdn_caps.max_compute_work_group_invocations >= 128u &&
+      gdn_caps.max_compute_work_group_size[0] >= 32u &&
+      gdn_caps.max_compute_work_group_size[1] >= 4u &&
+      gdn_caps.max_compute_shared_memory_size >=
+          (Dk == 128 ? 19456u : 11264u)) {
+    const uint32_t q_off = checked_item_offset(q, q.size(), tag, out);
+    const uint32_t k_off = checked_item_offset(k, k.size(), tag, out);
+    const uint32_t v_off = checked_item_offset(v, v.size(), tag, out);
+    const uint32_t y_off = checked_item_offset(out, out.size(), tag, out);
+    const uint32_t n_chunks = (static_cast<uint32_t>(T) + 7u) / 8u;
+    const uint64_t n_dv8 = static_cast<uint64_t>(Dv) / 8ull;
+    const uint64_t ws_floats = static_cast<uint64_t>(Hv) * n_chunks *
+        (56ull * static_cast<uint64_t>(Dk) + 208ull + 256ull * n_dv8);
+    const uint64_t ws_bytes = ws_floats * sizeof(float);
+    if ((q_off & 1u) == 0u && (k_off & 1u) == 0u && (v_off & 1u) == 0u &&
+        (y_off & 1u) == 0u &&
+        static_cast<uint64_t>(Hv) <= omarchy::kMaxComputeGroupCountX &&
+        static_cast<uint64_t>(n_chunks) <= omarchy::kMaxComputeGroupCountY &&
+        n_dv8 <= omarchy::kMaxComputeGroupCountZ &&
+        ws_floats < (1ull << 31) &&
+        ws_bytes <= gdn_caps.max_storage_buffer_range) {
+      array wy_ws(
+          Shape{static_cast<int>(ws_floats)}, float32, nullptr, {});
+      array::Flags ws_flags;
+      ws_flags.contiguous = true;
+      ws_flags.row_contiguous = true;
+      wy_ws.set_data(
+          allocate_omarchy(wy_ws.nbytes()),
+          wy_ws.size(),
+          Strides{1},
+          ws_flags,
+          0);
+      encoder.add_temporary(wy_ws);
+
+      omarchy::ComputeParams params;
+      params.count = Dv;
+      params.lhs_size = checked_u32(q.data_size(), tag, out);
+      params.rhs_size = checked_u32(h0.data_size(), tag, out);
+      params.reduce_size = static_cast<uint32_t>(steps);
+      params.output_size = checked_u32(hf.data_size(), tag, out);
+      params.matrix_m = checked_u32(Dk, tag, out);
+      params.matrix_n = checked_u32(Dv, tag, out);
+      params.matrix_k = checked_u32(Hv, tag, out);
+      params.lhs_offset = q_off;
+      params.rhs_offset = k_off;
+      params.aux_size = v_off;
+      params.aux_offset = checked_item_offset(beta, beta.size(), tag, out);
+      params.output_offset = y_off;
+      params.shape[0] = checked_item_offset(g, g.size(), tag, out);
+      params.shape[1] = checked_item_offset(h0, h0.size(), tag, out);
+      params.shape[2] = checked_item_offset(hf, hf.size(), tag, out);
+      params.dims = static_cast<uint32_t>(T);
+      params.lhs_gap = 8u;
+      params.rhs_gap = n_chunks;
+      params.flags = (g.dtype() == float32 ? 4u : 0u) |
+          (beta.dtype() == float32 ? 16u : 0u);
+      std::array<omarchy::ComputeBinding, 11> wy_bindings{
+          binding(q),      // 0 QBuf
+          binding(k),      // 1 KBuf
+          binding(v),      // 2 VBuf
+          binding(g),      // 3 GBuf
+          binding(beta),   // 4 BBuf
+          binding(h0),     // 5 SIn
+          binding(out),    // 6 YBuf
+          binding(hf),     // 7 SOut
+          binding(out),    // 8 MBuf - unused (maskless gate)
+          binding(g),      // 9 GBufF - unused when g is bf16
+          binding(wy_ws)}; // 10 WsBuf
+      const bool k64 = (Dk == 64);
+      encoder.dispatch_compute(
+          k64 ? omarchy::ComputeKernel::GatedDeltaProductWyPrepK64BF16
+              : omarchy::ComputeKernel::GatedDeltaProductWyPrepBF16,
+          wy_bindings,
+          params,
+          static_cast<uint32_t>(Hv),
+          n_chunks,
+          1u);
+      encoder.dispatch_compute(
+          k64 ? omarchy::ComputeKernel::GatedDeltaProductWyScanK64BF16
+              : omarchy::ComputeKernel::GatedDeltaProductWyScanBF16,
+          wy_bindings,
+          params,
+          static_cast<uint32_t>(Hv),
+          static_cast<uint32_t>(Dv / 8),
+          1u);
+      encoder.dispatch_compute(
+          k64 ? omarchy::ComputeKernel::GatedDeltaProductWyOutK64BF16
+              : omarchy::ComputeKernel::GatedDeltaProductWyOutBF16,
+          wy_bindings,
+          params,
+          static_cast<uint32_t>(Hv),
+          n_chunks,
+          static_cast<uint32_t>(Dv / 8));
+      return;
+    }
+  }
+
   // Scan over the tokens: with a chunk size below T this is a chunked
   // two-pass scan: pass 0 (one workgroup per head) computes the per-chunk
   // initial states into a snapshot scratch; pass 1 (heads x chunks) replays
