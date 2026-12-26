@@ -34,6 +34,11 @@ class FinalChunk(unittest.TestCase):
 
 
 class MixAtSnr(unittest.TestCase):
+    def setUp(self):
+        # Every test that passes a draw helper starts from a fresh ledger,
+        # so a refusal path that never draws asserts an empty one cleanly.
+        self.draws = []
+
     def _draw(self, low, high):
         self.draws.append((low, high))
         return low
