@@ -72,7 +72,7 @@ def test_frequent_prefix_stays_hot_and_total_trim_unlinks(tmp_path):
 
 def test_slot_cap_and_exact_byte_limit(tmp_path):
     layer = ArraysCache(1)
-    store = _store(tmp_path, size=2, total=2)
+    store = _store(tmp_path, size=2, total=4)
     store.insert_cache("model", [0], [layer])
     assert len(store) == 0
     layer[0] = mx.array([7], dtype=mx.uint8)
