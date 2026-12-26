@@ -100,6 +100,40 @@ def test_controller():
         ctl.observe(1, 8, 7, 7, context=100, elapsed=100e-3)
     assert ctl.choose(1, 8, 7, 100) < 7
 
+    # Hybrid non-trimmable cache (GDN/recurrent): moderate acceptance (p0=0.5)
+    # that pays off on trimmable caches is net negative once replay cost is
+    # included, whereas high-acceptance buckets still draft full width.
+    hybrid = AdaptiveVerification()
+    for _ in range(20):
+        hybrid.observe(0, 2, 1, 1)
+        hybrid.observe(0, 2, 1, 0)
+    for _ in range(40):
+        hybrid.observe(1, 8, 7, 7)
+    assert hybrid.choose(0, 2, 7, 100, trimmable=True) >= 1
+    assert hybrid.choose(0, 2, 7, 100, trimmable=False) == 0
+    assert hybrid.choose(1, 8, 7, 100, trimmable=False) == 7
+    # Measured replay cost increases conservatism when replay is slow.
+    for _ in range(6):
+        hybrid.observe(1, 8, 0, 0, context=100, elapsed=1e-3)
+        hybrid.observe(1, 8, 7, 6, context=100, elapsed=1.5e-3, replay_elapsed=80e-3)
+    assert 100 .bit_length() in hybrid.replay_timings
+    assert hybrid.choose(1, 8, 7, 100, trimmable=False) < 7
+
+    # Unseen repeating bucket on hybrid cache ramps from k=2 up to k>=5 without
+    # getting trapped at k=1 by the Laplace replay prior, while a novel prose
+    # bucket turns off immediately after one miss.
+    ramp = AdaptiveVerification()
+    ks = []
+    for _ in range(18):
+        k = ramp.choose(1, 8, 7, 1024, trimmable=False)
+        ks.append(k)
+        ramp.observe(1, 8, k, k, context=1024, elapsed=1.0 + 0.18 * k)
+    assert max(ks) >= 5, f"expected hybrid ramp >= 5, got {ks}"
+    prose = AdaptiveVerification()
+    assert prose.choose(0, 2, 7, 1024, trimmable=False) == 1
+    prose.observe(0, 2, 1, 0, context=1024, elapsed=1.18, replay_elapsed=0.85)
+    assert prose.choose(0, 2, 7, 1024, trimmable=False) == 0
+
 
 class Detokenizer:
     last_segment = ""
@@ -157,10 +191,47 @@ def test_stream():
     assert untouched.cursor == 1
 
 
+class RecurrentCache:
+    # Minimal non-trimmable recurrent cache mirroring hybrid GDN ArraysCache.
+
+    def __init__(self):
+        self.state = [mx.array([0], dtype=mx.int32)]
+
+    def is_trimmable(self):
+        return False
+
+
+class ToyHybrid:
+    layers = [0]
+
+    def make_cache(self):
+        return [RecurrentCache()]
+
+    def __call__(self, x, cache=None):
+        step = cache[0].state[0]
+        cache[0].state = [step + x.shape[1]]
+        want = ((x + 1) % 11)[..., None]
+        return mx.where(mx.arange(11) == want, 0.0, -1000.0)
+
+
+def test_hybrid_stream():
+    os.environ.pop("MLX_OMARCHY_PROMPT_LOOKUP", None)
+    tokens = arr([4, 7, 8])
+    plain = [g.token for g in stream_generate(ToyHybrid(), Tokenizer(), tokens, max_tokens=12)]
+    c = SuffixCorpus(64, 64, adaptive=True)
+    # Seed a wrong continuation to force a hybrid rejection + replay measurement.
+    c.ingest(arr([4, 7, 8, 2, 3, 4]))
+    got = list(stream_generate(ToyHybrid(), Tokenizer(), tokens, max_tokens=12, suffix_corpus=c))
+    assert [g.token for g in got] == plain
+    assert c.controller.replay_timings, "expected hybrid rejection to record replay timing"
+
+
 globals()["test_" + CASE]()
 """
 
 
-@pytest.mark.parametrize("case", ["local", "corpus", "wrap_collision", "controller", "stream"])
+@pytest.mark.parametrize(
+    "case", ["local", "corpus", "wrap_collision", "controller", "stream", "hybrid_stream"]
+)
 def test_gpu_suffix_port(site, case):
     _run_patched(f"CASE = {case!r}\n{CHILD}", site)

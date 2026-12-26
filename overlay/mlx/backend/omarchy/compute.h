@@ -3411,6 +3411,10 @@ enum class ComputeKernel : uint16_t {
   GatedDeltaProductWyPrepK64BF16,
   GatedDeltaProductWyScanK64BF16,
   GatedDeltaProductWyOutK64BF16,
+  // WB #388: fused 36 MiB GPU-resident suffix speculator ingest & propose.
+  SuffixIngestU32,
+  SuffixProposeU32,
+
   Count,
 };
 

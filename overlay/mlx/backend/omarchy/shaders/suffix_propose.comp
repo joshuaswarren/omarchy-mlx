@@ -1,0 +1,351 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused single-dispatch GPU-resident suffix proposal (vLLM MRV2 / WB #388).
+//
+// Executes in one 256-thread workgroup (~3.3 KiB shared memory, zero global
+// intermediates, zero optional Vulkan extensions):
+//   1. Stages the newest MAX_DEPTH=24 tail tokens into shared memory.
+//   2. Scans the request's local history (up to 32K tokens) with a coalesced
+//      2-token early-reject filter, exact backward extension up to 24 tokens,
+//      and a parallel 256-thread tree reduction for the longest/newest match.
+//   3. When include_corpus != 0, probes both 2-token and 4-token 8-way hash
+//      tiers in the 36 MiB persistent corpus (16 slots), removes duplicate
+//      positions, extends backward with boundary/stale checks, loads up to
+//      MAX_DRAFT=7 continuation tokens, and executes the exact 7-step
+//      frequency-weighted continuation vote in 16-bit lane bitmasks.
+//   4. Emits draft_out[7] (uint32) and meta_out[3] = [source, match, avail]
+//      (int32), bit-identical to scripts/omarchy_suffix.py::_propose.
+
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer HistoryBuf {
+  uint values[];
+} history_buf;
+
+layout(set = 0, binding = 1, std430) readonly buffer RingBuf {
+  uint values[];
+} ring_buf;
+
+layout(set = 0, binding = 2, std430) readonly buffer TableBuf {
+  uint values[];
+} table_buf;
+
+layout(set = 0, binding = 3, std430) writeonly buffer DraftBuf {
+  uint values[];
+} draft_buf;
+
+layout(set = 0, binding = 4, std430) writeonly buffer MetaBuf {
+  int values[];
+} meta_buf;
+
+layout(push_constant) uniform Params {
+  uint count;         // history_len (0..history_size)
+  uint operation;     // include_corpus (0 = local only, 1 = local + corpus)
+  uint lhs_size;      // history_size (>= 1)
+  uint rhs_size;      // ring_mask (ring_size - 1)
+  uint reduce_size;   // buckets (table_size / 16)
+  uint output_size;   // first (oldest live ring position)
+  uint lhs_offset;    // history_offset
+  uint rhs_offset;    // ring_offset
+  uint output_offset; // draft_offset
+  uint aux_size;      // stop (exclusive ring cursor)
+  uint aux_offset;    // table_offset
+  uint matrix_m;      // meta_offset
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const uint MAX_DEPTH = 24u;
+const uint MAX_DRAFT = 7u;
+const uint WAYS = 8u;
+const uint SLOTS = 16u;
+const uint BOUNDARY = 0xFFFFFFFFu;
+const uint FNV_PRIME = 16777619u;
+const uint VOTE_SCALE = 720720u; // lcm(1..16)
+
+shared uint s_tail[MAX_DEPTH];
+shared uint s_lmatch[256];
+shared uint s_lend[256];
+
+shared uint s_pos[SLOTS];
+shared uint s_cmatch[SLOTS];
+shared uint s_cont[SLOTS][MAX_DRAFT];
+shared uint s_vis_slot[SLOTS];
+shared uint s_vis_mask[MAX_DRAFT];
+shared uint s_vote_key[SLOTS];
+shared uint s_vote_cnt[SLOTS];
+shared uint s_vote_chain[SLOTS][MAX_DRAFT];
+shared uint s_max_pos_slot;
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint hist_len = params.count;
+  uint hist_size = params.lhs_size;
+  uint hist_off = params.lhs_offset;
+
+  // Phase 1: stage the newest MAX_DEPTH tokens (index 0 = most recent).
+  if (tid < MAX_DEPTH) {
+    s_tail[tid] = (tid < hist_len)
+        ? history_buf.values[hist_off + (hist_len - 1u - tid)]
+        : BOUNDARY;
+  }
+  barrier();
+
+  // Phase 2: local suffix search over history[2 .. hist_len - 1].
+  // A valid local match requires count >= 2, so end < 2 can never qualify.
+  uint best_cnt = 0u;
+  uint best_end = 0u;
+  if (hist_len >= 3u) {
+    uint t0 = s_tail[0];
+    uint t1 = s_tail[1];
+    for (uint end = 2u + tid; end < hist_len; end += 256u) {
+      if (history_buf.values[hist_off + end - 1u] == t0 &&
+          history_buf.values[hist_off + end - 2u] == t1) {
+        uint cnt = 2u;
+        uint max_d = min(MAX_DEPTH, end);
+        for (uint d = 2u; d < max_d; ++d) {
+          if (history_buf.values[hist_off + end - 1u - d] == s_tail[d]) {
+            cnt += 1u;
+          } else {
+            break;
+          }
+        }
+        if (cnt > best_cnt || (cnt == best_cnt && end > best_end)) {
+          best_cnt = cnt;
+          best_end = end;
+        }
+      }
+    }
+  }
+  s_lmatch[tid] = best_cnt;
+  s_lend[tid] = best_end;
+  barrier();
+
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (tid < s) {
+      uint oc = s_lmatch[tid + s];
+      uint oe = s_lend[tid + s];
+      uint mc = s_lmatch[tid];
+      uint me = s_lend[tid];
+      if (oc > mc || (oc == mc && oe > me)) {
+        s_lmatch[tid] = oc;
+        s_lend[tid] = oe;
+      }
+    }
+    barrier();
+  }
+
+  // Phase 3: persistent 36 MiB corpus lookup, exact backward verification,
+  // and 7-step frequency-weighted continuation voting.
+  // Branch on push constant params.operation is dynamically uniform.
+  if (params.operation != 0u) {
+    uint ring_mask = params.rhs_size;
+    uint buckets = params.reduce_size;
+    uint bucket_mask = buckets - 1u;
+    uint first = params.output_size;
+    uint stop = params.aux_size;
+    uint ring_off = params.rhs_offset;
+    uint table_off = params.aux_offset;
+
+    if (tid < SLOTS) {
+      uint h2 = (s_tail[0] * FNV_PRIME ^ s_tail[1]) * FNV_PRIME;
+      uint addr;
+      if (tid < WAYS) {
+        addr = (h2 & bucket_mask) * WAYS + tid;
+      } else {
+        uint h4 = ((h2 ^ s_tail[2]) * FNV_PRIME ^ s_tail[3]) * FNV_PRIME;
+        addr = ((h4 & bucket_mask) + buckets) * WAYS + (tid - WAYS);
+      }
+      s_pos[tid] = table_buf.values[table_off + addr];
+    }
+    barrier();
+
+    if (tid == 0u) {
+      uint max_p = s_pos[0];
+      uint max_s = 0u;
+      for (uint j = 1u; j < SLOTS; ++j) {
+        if (s_pos[j] > max_p) {
+          max_p = s_pos[j];
+          max_s = j;
+        }
+      }
+      s_max_pos_slot = max_s;
+    }
+    if (tid < SLOTS) {
+      uint pos = s_pos[tid];
+      bool dup = false;
+      for (uint j = 0u; j < tid; ++j) {
+        if (s_pos[j] == pos) {
+          dup = true;
+          break;
+        }
+      }
+
+      uint m = 0u;
+      if (!dup && pos >= first && pos < stop) {
+        for (uint d = 0u; d < MAX_DEPTH; ++d) {
+          uint t = s_tail[d];
+          if (t == BOUNDARY) {
+            break;
+          }
+          uint left = pos - (d + 1u);
+          if (left < first || left >= pos) {
+            break;
+          }
+          uint earlier = ring_buf.values[ring_off + (left & ring_mask)];
+          if (earlier == BOUNDARY || earlier != t) {
+            break;
+          }
+          m += 1u;
+        }
+        uint min_m = (tid < WAYS) ? 2u : 4u;
+        if (m < min_m) {
+          m = 0u;
+        }
+      }
+      s_cmatch[tid] = m;
+
+      bool vis = true;
+      uint vbits = 0u;
+      for (uint r = 0u; r < MAX_DRAFT; ++r) {
+        uint rhs = pos + r;
+        uint tok = ring_buf.values[ring_off + (rhs & ring_mask)];
+        vis = vis && (rhs < stop) && (tok != BOUNDARY);
+        s_cont[tid][r] = tok;
+        if (vis) {
+          vbits |= (1u << r);
+        }
+      }
+      s_vis_slot[tid] = vbits;
+    }
+    barrier();
+
+    if (tid < MAX_DRAFT) {
+      uint mask = 0u;
+      uint bit = 1u << tid;
+      for (uint s = 0u; s < SLOTS; ++s) {
+        if ((s_vis_slot[s] & bit) != 0u) {
+          mask |= (1u << s);
+        }
+      }
+      s_vis_mask[tid] = mask;
+    }
+    barrier();
+
+    if (tid < SLOTS) {
+      uint mt = s_cmatch[tid];
+      uint active_mask = 0u;
+      if (mt > 0u) {
+        for (uint j = 0u; j < SLOTS; ++j) {
+          if (s_cmatch[j] >= mt) {
+            active_mask |= (1u << j);
+          }
+        }
+      }
+      uint score = 0u;
+      uint cnt = 0u;
+      for (uint i = 0u; i < MAX_DRAFT; ++i) {
+        active_mask &= s_vis_mask[i];
+        if (active_mask == 0u) {
+          s_vote_chain[tid][i] = s_cont[s_max_pos_slot][i];
+          continue;
+        }
+        uint pop = uint(bitCount(active_mask));
+        uint win_votes = 0u;
+        uint best_pos = 0u;
+        uint win_tok = s_cont[0][i];
+        uint rem = active_mask;
+        while (rem != 0u) {
+          uint j = uint(findLSB(rem));
+          rem &= rem - 1u;
+          uint tok_j = s_cont[j][i];
+          uint v = 0u;
+          uint m = active_mask;
+          while (m != 0u) {
+            uint k = uint(findLSB(m));
+            m &= m - 1u;
+            v += uint(s_cont[k][i] == tok_j);
+          }
+          uint pj = s_pos[j];
+          if (v > win_votes || (v == win_votes && pj > best_pos)) {
+            win_votes = v;
+            best_pos = pj;
+            win_tok = tok_j;
+          }
+        }
+        score += win_votes * (VOTE_SCALE / pop);
+        cnt += 1u;
+        s_vote_chain[tid][i] = win_tok;
+
+        uint next_active = 0u;
+        uint m = active_mask;
+        while (m != 0u) {
+          uint k = uint(findLSB(m));
+          m &= m - 1u;
+          if (s_cont[k][i] == win_tok) {
+            next_active |= (1u << k);
+          }
+        }
+        active_mask = next_active;
+      }
+      s_vote_key[tid] = score * (MAX_DEPTH + 1u) + mt;
+      s_vote_cnt[tid] = cnt;
+    }
+    barrier();
+  }
+
+  // Phase 4: arbitrate corpus vs local match and write outputs.
+  if (tid == 0u) {
+    uint lmatch = s_lmatch[0];
+    uint lend = s_lend[0];
+    uint ln = (lmatch > 0u) ? min(MAX_DRAFT, hist_len - lend) : 0u;
+
+    uint cmatch = 0u;
+    uint cn = 0u;
+    uint best_row = 0u;
+    if (params.operation != 0u) {
+      uint best_key = s_vote_key[0];
+      for (uint t = 1u; t < SLOTS; ++t) {
+        uint k = s_vote_key[t];
+        if (k > best_key) {
+          best_key = k;
+          best_row = t;
+        }
+      }
+      cmatch = s_cmatch[best_row];
+      cn = s_vote_cnt[best_row];
+    }
+
+    bool use_corpus =
+        (params.operation != 0u) && (cn > 0u) && ((ln == 0u) || (cmatch > lmatch));
+    uint draft_off = params.output_offset;
+    uint meta_off = params.matrix_m;
+    if (use_corpus) {
+      for (uint r = 0u; r < MAX_DRAFT; ++r) {
+        draft_buf.values[draft_off + r] = s_vote_chain[best_row][r];
+      }
+      meta_buf.values[meta_off + 0u] = 1;
+      meta_buf.values[meta_off + 1u] = int(cmatch);
+      meta_buf.values[meta_off + 2u] = int(cn);
+    } else {
+      uint last_idx = hist_size - 1u;
+      for (uint r = 0u; r < MAX_DRAFT; ++r) {
+        uint idx = min(lend + r, last_idx);
+        draft_buf.values[draft_off + r] = history_buf.values[hist_off + idx];
+      }
+      meta_buf.values[meta_off + 0u] = 0;
+      meta_buf.values[meta_off + 1u] = int(lmatch);
+      meta_buf.values[meta_off + 2u] = int(ln);
+    }
+  }
+}

@@ -1,0 +1,579 @@
+diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.cpp
+--- a/mlx/backend/no_gpu/primitives.cpp
++++ b/mlx/backend/no_gpu/primitives.cpp
+@@ -256,6 +256,8 @@
+ NO_GPU_USE_FALLBACK(QmmQ4Top1)
+ NO_GPU_MULTI(SealKvSdpaDecode)
+ NO_GPU_MULTI(SealKvSealBlocks)
++NO_GPU_USE_FALLBACK(SuffixIngest)
++NO_GPU_USE_FALLBACK(SuffixPropose)
+ } // namespace fast
+
+ namespace distributed {
+diff --git a/mlx/fast.h b/mlx/fast.h
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -986,4 +986,31 @@
+     float pre_offset = 0.0f,
+     StreamOrDevice s = {});
+
++// GPU-resident 36 MiB suffix corpus ingestion (vLLM MRV2 / WB #388).
++// Updates the power-of-two uint32 ring buffer and 2-tier x 8-way hash index
++// with `data` starting at monotonic uint32 cursor `start` in way `way` (0..7).
++// Returns {ring_out, table_out}; donates uniquely owned input buffers in place.
++MLX_API std::vector<array> suffix_ingest(
++    const array& ring,
++    const array& table,
++    const array& data,
++    uint32_t start,
++    int way,
++    StreamOrDevice s = {});
++
++// GPU-resident suffix proposal (vLLM MRV2 / WB #388).
++// Scans local `history[0..length)` and (when `include_corpus` is true) probes
++// the 2/4-token 8-way corpus `table` + `ring` over `[first, stop)` with exact
++// backward extension (up to 24 tokens) and 7-step continuation voting.
++// Returns {draft[7] (uint32), meta[3] (int32: [source, match_len, avail])}.
++MLX_API std::vector<array> suffix_propose(
++    const array& history,
++    int length,
++    const array& ring,
++    const array& table,
++    uint32_t first,
++    uint32_t stop,
++    bool include_corpus = true,
++    StreamOrDevice s = {});
++
+ } // namespace mlx::core::fast
+diff --git a/mlx/fast_primitives.h b/mlx/fast_primitives.h
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -2505,4 +2505,74 @@
+   float pre_offset_;
+ };
+
++class SuffixIngest : public Custom {
++ public:
++  SuffixIngest(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      uint32_t start,
++      int way)
++      : Custom(stream, std::move(fallback)), start_(start), way_(way) {}
++
++  static bool use_fallback(Stream s);
++
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
++    throw std::runtime_error("[SuffixIngest] CPU eval uses fallback");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++
++  DEFINE_NAME(SuffixIngest);
++  bool is_equivalent(const Primitive& other) const override;
++  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
++    return {inputs[0].shape(), inputs[1].shape()};
++  }
++  auto state() const {
++    return std::make_tuple(nullptr, start_, way_);
++  }
++
++ private:
++  uint32_t start_;
++  int way_;
++};
++
++class SuffixPropose : public Custom {
++ public:
++  SuffixPropose(
++      Stream stream,
++      std::function<std::vector<array>(std::vector<array>)> fallback,
++      int length,
++      uint32_t first,
++      uint32_t stop,
++      bool include_corpus)
++      : Custom(stream, std::move(fallback)),
++        length_(length),
++        first_(first),
++        stop_(stop),
++        include_corpus_(include_corpus) {}
++
++  static bool use_fallback(Stream s);
++
++  void eval_cpu(const std::vector<array>&, std::vector<array>&) override {
++    throw std::runtime_error("[SuffixPropose] CPU eval uses fallback");
++  }
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override;
++
++  DEFINE_NAME(SuffixPropose);
++  bool is_equivalent(const Primitive& other) const override;
++  std::vector<Shape> output_shapes(const std::vector<array>&) override {
++    return {Shape{7}, Shape{3}};
++  }
++  auto state() const {
++    return std::make_tuple(nullptr, length_, first_, stop_, include_corpus_);
++  }
++
++ private:
++  int length_;
++  uint32_t first_;
++  uint32_t stop_;
++  bool include_corpus_;
++};
++
+ } // namespace mlx::core::fast
+diff --git a/mlx/fast.cpp b/mlx/fast.cpp
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -5795,4 +5795,393 @@
+       std::move(inputs));
+ }
+
++namespace {
++
++constexpr int kSuffixMaxDepth = 24;
++constexpr int kSuffixMaxDraft = 7;
++constexpr int kSuffixWays = 8;
++constexpr uint32_t kSuffixBoundary = 0xFFFFFFFFu;
++constexpr uint32_t kSuffixFnvPrime = 16777619u;
++constexpr int kSuffixVoteScale = 720720; // lcm(1..16)
++
++bool is_power_of_two(size_t n) {
++  return n > 0 && (n & (n - 1)) == 0;
++}
++
++array suffix_hash_2d(const array& tokens, uint32_t mask, const Stream& s) {
++  const int rows = tokens.shape(0);
++  const int width = tokens.shape(1);
++  array h = zeros({rows}, uint32, s);
++  for (int i = width - 1; i >= 0; --i) {
++    array col = squeeze(slice(tokens, {0, i}, {rows, i + 1}, s), -1, s);
++    h = multiply(bitwise_xor(h, col, s), array(kSuffixFnvPrime, uint32), s);
++  }
++  return astype(bitwise_and(h, array(mask, uint32), s), int32, s);
++}
++
++array suffix_hash_tail(const array& tail, int width, uint32_t mask, const Stream& s) {
++  array h = array(0u, uint32);
++  for (int i = 0; i < width; ++i) {
++    array elem = squeeze(slice(tail, {i}, {i + 1}, s), 0, s);
++    h = multiply(bitwise_xor(h, elem, s), array(kSuffixFnvPrime, uint32), s);
++  }
++  return astype(bitwise_and(h, array(mask, uint32), s), int32, s);
++}
++
++array suffix_prefix_count(const array& matches, const Stream& s) {
++  return sum(
++      cumprod(astype(matches, int32, s), -1, false, true, std::nullopt, s),
++      -1,
++      false,
++      s);
++}
++
++} // namespace
++
++bool SuffixIngest::is_equivalent(const Primitive& other) const {
++  const auto& o = static_cast<const SuffixIngest&>(other);
++  return start_ == o.start_ && way_ == o.way_;
++}
++
++bool SuffixPropose::is_equivalent(const Primitive& other) const {
++  const auto& o = static_cast<const SuffixPropose&>(other);
++  return length_ == o.length_ && first_ == o.first_ && stop_ == o.stop_ &&
++      include_corpus_ == o.include_corpus_;
++}
++
++std::vector<array> suffix_ingest(
++    const array& ring,
++    const array& table,
++    const array& data,
++    uint32_t start,
++    int way,
++    StreamOrDevice s_ /* = {} */) {
++  if (ring.ndim() != 1 || ring.dtype() != uint32 || ring.size() < 8 ||
++      !is_power_of_two(ring.size())) {
++    throw std::invalid_argument(
++        "[suffix_ingest] ring must be 1-D uint32 with power-of-two size >= 8.");
++  }
++  if (table.ndim() != 1 || table.dtype() != uint32 || table.size() < 16 ||
++      (table.size() % 16) != 0 || !is_power_of_two(table.size() / 16)) {
++    throw std::invalid_argument(
++        "[suffix_ingest] table must be 1-D uint32 of size 16 * power-of-two buckets.");
++  }
++  if (data.ndim() != 1 || data.dtype() != uint32 || data.size() > ring.size()) {
++    throw std::invalid_argument(
++        "[suffix_ingest] data must be 1-D uint32 with size <= ring.size.");
++  }
++  if (way < 0 || way >= kSuffixWays) {
++    throw std::invalid_argument("[suffix_ingest] way must be in [0, 8).");
++  }
++  auto s = to_stream(s_);
++  auto fallback = [start, way, s](std::vector<array> ins) -> std::vector<array> {
++    const array& ring_in = ins[0];
++    const array& table_in = ins[1];
++    const array& data_in = ins[2];
++    const int data_len = static_cast<int>(data_in.size());
++    if (data_len == 0) {
++      return {ring_in, table_in};
++    }
++    const uint32_t ring_mask = static_cast<uint32_t>(ring_in.size() - 1);
++    const uint32_t buckets = static_cast<uint32_t>(table_in.size() / 16);
++    const uint32_t bucket_mask = buckets - 1u;
++
++    array positions = add(
++        array(start, uint32), arange(0, data_len, 1, uint32, s), s);
++    array ring_idx = astype(
++        bitwise_and(positions, array(ring_mask, uint32), s), int32, s);
++    array ring_out =
++        scatter(ring_in, ring_idx, expand_dims(data_in, -1, s), 0, s);
++
++    std::vector<array> slots;
++    std::vector<array> records;
++    for (int tier = 0; tier < 2; ++tier) {
++      const int width = tier == 0 ? 2 : 4;
++      if (data_len <= width + 1) {
++        continue;
++      }
++      array end = arange(width, data_len - 1, 1, int32, s);
++      array offs = arange(width, 0, -1, int32, s);
++      array idx2d =
++          subtract(expand_dims(end, 1, s), expand_dims(offs, 0, s), s);
++      array before = take(data_in, idx2d, s);
++      array b = suffix_hash_2d(before, bucket_mask, s);
++      array sl = add(
++          add(multiply(b, array(kSuffixWays, int32), s), array(way, int32), s),
++          array(static_cast<int>(tier * buckets * kSuffixWays), int32),
++          s);
++      slots.push_back(sl);
++      records.push_back(take(positions, end, s));
++    }
++    array table_out = table_in;
++    if (!slots.empty()) {
++      array all_slots = slots.size() == 1 ? slots[0] : concatenate(slots, 0, s);
++      array all_recs =
++          records.size() == 1 ? records[0] : concatenate(records, 0, s);
++      table_out = scatter_max(
++          table_out, all_slots, expand_dims(all_recs, -1, s), 0, s);
++    }
++    return {ring_out, table_out};
++  };
++
++  std::vector<array> inputs{ring, table, data};
++  if (SuffixIngest::use_fallback(s)) {
++    return fallback(std::move(inputs));
++  }
++  return array::make_arrays(
++      {ring.shape(), table.shape()},
++      {uint32, uint32},
++      std::make_shared<SuffixIngest>(s, fallback, start, way),
++      std::move(inputs));
++}
++
++std::vector<array> suffix_propose(
++    const array& history,
++    int length,
++    const array& ring,
++    const array& table,
++    uint32_t first,
++    uint32_t stop,
++    bool include_corpus /* = true */,
++    StreamOrDevice s_ /* = {} */) {
++  if (history.ndim() != 1 || history.dtype() != uint32 || history.size() < 1) {
++    throw std::invalid_argument(
++        "[suffix_propose] history must be non-empty 1-D uint32.");
++  }
++  if (length < 0 || static_cast<size_t>(length) > history.size()) {
++    throw std::invalid_argument(
++        "[suffix_propose] length must be in [0, history.size].");
++  }
++  if (include_corpus) {
++    if (ring.ndim() != 1 || ring.dtype() != uint32 || ring.size() < 8 ||
++        !is_power_of_two(ring.size())) {
++      throw std::invalid_argument(
++          "[suffix_propose] ring must be 1-D uint32 with power-of-two size >= 8.");
++    }
++    if (table.ndim() != 1 || table.dtype() != uint32 || table.size() < 16 ||
++        (table.size() % 16) != 0 || !is_power_of_two(table.size() / 16)) {
++      throw std::invalid_argument(
++          "[suffix_propose] table must be 1-D uint32 of size 16 * power-of-two buckets.");
++    }
++  }
++  auto s = to_stream(s_);
++  auto fallback = [length, first, stop, include_corpus, s](
++                      std::vector<array> ins) -> std::vector<array> {
++    const array& hist = ins[0];
++    const array& ring_in = ins[1];
++    const array& table_in = ins[2];
++    const int hsize = static_cast<int>(hist.size());
++    array depth = arange(1, kSuffixMaxDepth + 1, 1, int32, s);
++    array rows = arange(0, kSuffixMaxDraft, 1, int32, s);
++    array at = subtract(array(length, int32), depth, s);
++    array boundary = array(kSuffixBoundary, uint32);
++    array tail = where(
++        greater_equal(at, array(0, int32), s),
++        take(hist, maximum(at, array(0, int32), s), s),
++        boundary,
++        s);
++
++    // Local match.
++    array ends = arange(0, hsize, 1, int32, s);
++    array l_left =
++        subtract(expand_dims(ends, 1, s), expand_dims(depth, 0, s), s);
++    array l_eq = logical_and(
++        greater_equal(l_left, array(0, int32), s),
++        equal(take(hist, maximum(l_left, array(0, int32), s), s), tail, s),
++        s);
++    array l_count = suffix_prefix_count(l_eq, s);
++    array l_score = where(
++        logical_and(
++            less(ends, array(length, int32), s),
++            greater_equal(l_count, array(2, int32), s),
++            s),
++        add(multiply(l_count, array(hsize, int32), s), ends, s),
++        array(0, int32),
++        s);
++    array l_best = max(l_score, s);
++    array l_end = remainder(l_best, array(hsize, int32), s);
++    array lmatch = floor_divide(l_best, array(hsize, int32), s);
++    array local_draft = take(
++        hist,
++        minimum(add(l_end, rows, s), array(hsize - 1, int32), s),
++        s);
++    array ln = where(
++        greater(l_best, array(0, int32), s),
++        minimum(
++            array(kSuffixMaxDraft, int32),
++            subtract(array(length, int32), l_end, s),
++            s),
++        array(0, int32),
++        s);
++    if (!include_corpus) {
++      return {local_draft, stack({array(0, int32), lmatch, ln}, 0, s)};
++    }
++
++    // Corpus lookup + 7-step vote.
++    const uint32_t ring_mask = static_cast<uint32_t>(ring_in.size() - 1);
++    const uint32_t buckets = static_cast<uint32_t>(table_in.size() / 16);
++    const uint32_t bucket_mask = buckets - 1u;
++    array ways = arange(0, kSuffixWays, 1, int32, s);
++    array a0 = add(
++        multiply(suffix_hash_tail(tail, 2, bucket_mask, s), array(kSuffixWays, int32), s),
++        ways,
++        s);
++    array a1 = add(
++        multiply(
++            add(suffix_hash_tail(tail, 4, bucket_mask, s),
++                array(static_cast<int>(buckets), int32),
++                s),
++            array(kSuffixWays, int32),
++            s),
++        ways,
++        s);
++    array addresses = concatenate({a0, a1}, 0, s);
++    array positions = take(table_in, addresses, s); // [16]
++    array slot = arange(0, 2 * kSuffixWays, 1, int32, s);
++    array duplicate = any(
++        logical_and(
++            equal(expand_dims(positions, 1, s), expand_dims(positions, 0, s), s),
++            greater(expand_dims(slot, 1, s), expand_dims(slot, 0, s), s),
++            s),
++        -1,
++        false,
++        s);
++    array c_left = subtract(
++        expand_dims(positions, 1, s), astype(depth, uint32, s), s);
++    array earlier = take(
++        ring_in,
++        astype(bitwise_and(c_left, array(ring_mask, uint32), s), int32, s),
++        s);
++    array c_ok = logical_and(
++        logical_and(
++            greater_equal(c_left, array(first, uint32), s),
++            less(c_left, expand_dims(positions, 1, s), s),
++            s),
++        logical_and(
++            logical_and(
++                not_equal(earlier, boundary, s),
++                not_equal(tail, boundary, s),
++                s),
++            equal(earlier, tail, s),
++            s),
++        s);
++    array match = suffix_prefix_count(c_ok, s);
++    array min_m = where(
++        less(slot, array(kSuffixWays, int32), s),
++        array(2, int32),
++        array(4, int32),
++        s);
++    array valid = logical_and(
++        logical_and(
++            greater_equal(positions, array(first, uint32), s),
++            less(positions, array(stop, uint32), s),
++            s),
++        greater_equal(match, min_m, s),
++        s);
++    match = where(
++        logical_and(valid, logical_not(duplicate, s), s),
++        match,
++        array(0, int32),
++        s);
++
++    array rhs = add(expand_dims(positions, 1, s), astype(rows, uint32, s), s);
++    array cont = take(
++        ring_in,
++        astype(bitwise_and(rhs, array(ring_mask, uint32), s), int32, s),
++        s);
++    array vis_raw = logical_and(
++        less(rhs, array(stop, uint32), s), not_equal(cont, boundary, s), s);
++    array visible = not_equal(
++        cumprod(astype(vis_raw, int32, s), -1, false, true, std::nullopt, s),
++        array(0, int32),
++        s);
++
++    // Continuation vote across all 16 threshold rows.
++    array active = logical_and(
++        greater(expand_dims(match, 1, s), array(0, int32), s),
++        greater_equal(expand_dims(match, 0, s), expand_dims(match, 1, s), s),
++        s);
++    array score = zeros_like(match, s);
++    array count = zeros_like(match, s);
++    std::vector<array> chain;
++    chain.reserve(kSuffixMaxDraft);
++    for (int i = 0; i < kSuffixMaxDraft; ++i) {
++      array ids = squeeze(slice(cont, {0, i}, {2 * kSuffixWays, i + 1}, s), -1, s);
++      array vis_i =
++          squeeze(slice(visible, {0, i}, {2 * kSuffixWays, i + 1}, s), -1, s);
++      active = logical_and(active, expand_dims(vis_i, 0, s), s);
++      array same =
++          equal(expand_dims(ids, 1, s), expand_dims(ids, 0, s), s);
++      array votes = sum(
++          astype(
++              logical_and(expand_dims(active, 1, s), expand_dims(same, 0, s), s),
++              int32,
++              s),
++          -1,
++          false,
++          s);
++      votes = where(active, votes, array(0, int32), s);
++      array win_votes = max(votes, -1, false, s);
++      array newest = argmax(
++          where(
++              equal(votes, expand_dims(win_votes, 1, s), s),
++              expand_dims(positions, 0, s),
++              array(0u, uint32),
++              s),
++          -1,
++          false,
++          s);
++      array token = take(ids, newest, s);
++      array pop = sum(astype(active, int32, s), -1, false, s);
++      score = add(
++          score,
++          multiply(
++              win_votes,
++              floor_divide(
++                  array(kSuffixVoteScale, int32),
++                  maximum(pop, array(1, int32), s),
++                  s),
++              s),
++          s);
++      count = add(
++          count, astype(greater(win_votes, array(0, int32), s), int32, s), s);
++      active = logical_and(
++          active,
++          equal(expand_dims(ids, 0, s), expand_dims(token, 1, s), s),
++          s);
++      chain.push_back(token);
++    }
++    array vote_key = add(
++        multiply(score, array(kSuffixMaxDepth + 1, int32), s), match, s);
++    array best_row = argmax(vote_key, false, s);
++    array cmatch = take(match, best_row, s);
++    array shared_draft = take(stack(chain, 1, s), best_row, 0, s);
++    array cn = take(count, best_row, s);
++
++    array use_corpus = logical_and(
++        greater(cn, array(0, int32), s),
++        logical_or(
++            equal(ln, array(0, int32), s), greater(cmatch, lmatch, s), s),
++        s);
++    array result = where(use_corpus, shared_draft, local_draft, s);
++    array meta = stack(
++        {astype(use_corpus, int32, s),
++         where(use_corpus, cmatch, lmatch, s),
++         where(use_corpus, cn, ln, s)},
++        0,
++        s);
++    return {result, meta};
++  };
++
++  std::vector<array> inputs{history, ring, table};
++  if (SuffixPropose::use_fallback(s)) {
++    return fallback(std::move(inputs));
++  }
++  return array::make_arrays(
++      {Shape{kSuffixMaxDraft}, Shape{3}},
++      {uint32, int32},
++      std::make_shared<SuffixPropose>(s, fallback, length, first, stop, include_corpus),
++      std::move(inputs));
++}
++
+ } // namespace mlx::core::fast
+diff --git a/python/src/fast.cpp b/python/src/fast.cpp
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -1683,4 +1683,53 @@
+         pre_eps)``. ``norm(x, w, eps)`` is ``x * rsqrt(mean(x**2) + eps) * w``
+         in float32, rounded to the dtype of ``h`` once, after the scale.
+       )");
++  m.def(
++      "suffix_ingest",
++      [](const mx::array& ring,
++         const mx::array& table,
++         const mx::array& data,
++         uint32_t start,
++         int way,
++         mx::StreamOrDevice s) {
++        auto res = mx::fast::suffix_ingest(ring, table, data, start, way, s);
++        return nb::make_tuple(res[0], res[1]);
++      },
++      "ring"_a,
++      "table"_a,
++      "data"_a,
++      "start"_a,
++      "way"_a,
++      nb::kw_only(),
++      "stream"_a = nb::none(),
++      R"(
++        Ingest a bounded token slice into a GPU-resident suffix ring and
++        2-tier x 8-way hash table in one compute dispatch.
++      )");
++  m.def(
++      "suffix_propose",
++      [](const mx::array& history,
++         int length,
++         const mx::array& ring,
++         const mx::array& table,
++         uint32_t first,
++         uint32_t stop,
++         bool include_corpus,
++         mx::StreamOrDevice s) {
++        auto res = mx::fast::suffix_propose(
++            history, length, ring, table, first, stop, include_corpus, s);
++        return nb::make_tuple(res[0], res[1]);
++      },
++      "history"_a,
++      "length"_a,
++      "ring"_a,
++      "table"_a,
++      "first"_a,
++      "stop"_a,
++      nb::kw_only(),
++      "include_corpus"_a = true,
++      "stream"_a = nb::none(),
++      R"(
++        Propose up to 7 speculative draft tokens from local request history
++        and a 36 MiB GPU-resident suffix corpus in one compute dispatch.
++      )");
+ }

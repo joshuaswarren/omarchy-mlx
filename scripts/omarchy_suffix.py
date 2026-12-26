@@ -14,9 +14,18 @@ with a full token prompt enter the corpus; no draft model is required.
 """
 
 import math
+import os
 from dataclasses import dataclass
 
 import mlx.core as mx
+
+
+def _use_native_suffix():
+    return (
+        os.environ.get("MLX_OMARCHY_SUFFIX_VULKAN", "1") != "0"
+        and hasattr(mx.fast, "suffix_propose")
+        and hasattr(mx.fast, "suffix_ingest")
+    )
 
 MAX_DEPTH = 24
 MAX_DRAFT = 7  # Seven proposals plus the existing verifier's anchor row.
@@ -169,26 +178,41 @@ class VerificationCost:
 
 
 class AdaptiveVerification:
-    """Maximize (1 + sum of prefix survival) / target-pass cost, at batch one."""
+    """Maximize (1 + sum of prefix survival) / expected step cost, at batch one.
+
+    For trimmable caches (pure attention), step cost is the single target verify
+    pass. For non-trimmable hybrid caches (GDN / recurrent state), a rejection
+    at position j < k triggers a synchronous replay of j + 1 tokens; the
+    controller includes the expected replay cost sum_{j<k} (S_j - S_{j+1}) *
+    C_replay(j) using measured replay timings.
+    """
 
     def __init__(self, cost=VerificationCost()):
         self.cost = cost
         self.stats = {}
         self.timings = {}
+        self.replay_timings = {}
         self.steps = 0
 
     @staticmethod
     def bucket(source, match):
         return source, min(4, match.bit_length() - 1)
 
-    def choose(self, source, match, available, context):
+    def choose(self, source, match, available, context, *, trimmable=True):
         if not available:
             return 0
         # Small, infrequent probes avoid permanently censoring tail positions.
         if self.steps % 64 == 63:
             return available
         table = self.stats.get(self.bucket(source, match), ())
-        timings = self.timings.get(context.bit_length(), {})
+        # On non-trimmable (hybrid GDN) caches, the neutral 0.5 prior sits just
+        # below the replay break-even; probe each unseen bucket once so
+        # high-acceptance code buckets activate immediately while misses turn off.
+        if not trimmable and (not table or table[0][1] == 0):
+            return min(available, 2 if match >= 4 else 1)
+        ctx_key = context.bit_length()
+        timings = self.timings.get(ctx_key, {})
+        replay_timings = self.replay_timings.get(ctx_key, {})
         # Bootstrap with the cost profile, then compare observed target-pass
         # time at this context scale. Convert unobserved widths into seconds
         # using the median relative cost of the sampled widths.
@@ -202,24 +226,45 @@ class AdaptiveVerification:
             elapsed, count = timings.get(k, (0.0, 0))
             return elapsed if count >= 4 else scale * self.cost(k + 1, context)
 
+        def replay_cost(j):
+            elapsed, count = replay_timings.get(j, (0.0, 0))
+            return elapsed if count >= 4 else 0.85 * cost(j)
+
         best_k = 0
         best = 1.0 / cost(0)
         survival = expected = 1.0
+        replay_expected = 0.0
         for i in range(available):
             hits, seen = table[i] if i < len(table) else (0, 0)
-            survival *= (hits + 1) / (seen + 2)
+            next_survival = survival * ((hits + 1) / (seen + 2))
+            if not trimmable:
+                replay_expected += (survival - next_survival) * replay_cost(i)
+            survival = next_survival
             expected += survival
-            score = expected / cost(i + 1)
+            score = expected / (cost(i + 1) + replay_expected)
             if score > best:
                 best_k, best = i + 1, score
+        # On non-trimmable caches, an unseen or 100%-accepting next frontier
+        # slot has a pessimistic Laplace replay prior; probe one slot further
+        # while the frontier has zero rejections so repeating code ramps to k=7.
+        if not trimmable and 0 < best_k < available:
+            nxt_hits, nxt_seen = table[best_k] if best_k < len(table) else (0, 0)
+            if nxt_hits == nxt_seen:
+                return best_k + 1
         return best_k
 
-    def observe(self, source, match, verified, accepted, *, context=0, elapsed=None):
+    def observe(self, source, match, verified, accepted, *, context=0, elapsed=None,
+                replay_elapsed=None):
         self.steps += 1
+        ctx_key = context.bit_length()
         if elapsed is not None and elapsed > 0:
-            timings = self.timings.setdefault(context.bit_length(), {})
+            timings = self.timings.setdefault(ctx_key, {})
             average, count = timings.get(verified, (elapsed, 0))
             timings[verified] = (0.875 * average + 0.125 * elapsed, count + 1)
+        if replay_elapsed is not None and replay_elapsed > 0:
+            rtimings = self.replay_timings.setdefault(ctx_key, {})
+            average, count = rtimings.get(accepted, (replay_elapsed, 0))
+            rtimings[accepted] = (0.875 * average + 0.125 * replay_elapsed, count + 1)
         if self.steps % 1024 == 0:
             for table in self.stats.values():
                 table[:] = [(hits // 2, seen // 2) for hits, seen in table]
@@ -269,17 +314,30 @@ class SuffixCorpus:
                                mx.array([_BOUNDARY], dtype=mx.uint32)])
         if self.cursor + data.size + MAX_DRAFT >= 1 << 32:
             self.reset()
-        self.ring, self.table = _ingest(self.ring, self.table, data,
-                                        mx.array(self.cursor, mx.uint32), mx.array(self.way, mx.int32))
+        if _use_native_suffix():
+            # Hand off sole ownership so SuffixIngest donates the 36 MiB ring
+            # and hash table buffers in place instead of copying them.
+            ring, table = self.ring, self.table
+            self.ring = self.table = None
+            self.ring, self.table = mx.fast.suffix_ingest(
+                ring, table, data, int(self.cursor), int(self.way)
+            )
+            del ring, table
+        else:
+            self.ring, self.table = _ingest(
+                self.ring, self.table, data,
+                mx.array(self.cursor, mx.uint32), mx.array(self.way, mx.int32),
+            )
         self.cursor += data.size
         self.way = (self.way + 1) % WAYS
         mx.eval(self.ring, self.table)
 
 
 class SuffixSession:
-    def __init__(self, corpus, prompt):
+    def __init__(self, corpus, prompt, *, trimmable=True):
         self.corpus = corpus
         self.controller = corpus.controller
+        self.trimmable = bool(trimmable)
         self.context = prompt.size
         prompt = prompt[-REQUEST_TOKENS:].astype(mx.uint32)
         self.length = prompt.size
@@ -288,6 +346,9 @@ class SuffixSession:
         self.generated = 0
         self.source = self.match = 0
         self.verified = self.accepted = self.rounds = 0
+
+    def set_trimmable(self, trimmable):
+        self.trimmable = bool(trimmable)
 
     @staticmethod
     def _storage(length):
@@ -316,29 +377,46 @@ class SuffixSession:
     def propose(self, limit):
         self._flush()
         if limit <= 0 or self.length < 2:
+            self.source = self.match = 0
             return self.history[:0]
         corpus = self.corpus
-        length = mx.array(self.length, mx.int32)
-        if corpus.cursor == 1:
-            draft, meta = _propose_local(self.history, length)
-        else:
-            draft, meta = _propose(
-                self.history, length, corpus.ring, corpus.table,
-                mx.array(max(1, corpus.cursor - corpus.ring_tokens), mx.uint32),
-                mx.array(corpus.cursor, mx.uint32),
+        if _use_native_suffix():
+            draft, meta = mx.fast.suffix_propose(
+                self.history,
+                int(self.length),
+                corpus.ring,
+                corpus.table,
+                int(max(1, corpus.cursor - corpus.ring_tokens)),
+                int(corpus.cursor),
+                include_corpus=(corpus.cursor > 1),
             )
+        else:
+            length = mx.array(self.length, mx.int32)
+            if corpus.cursor == 1:
+                draft, meta = _propose_local(self.history, length)
+            else:
+                draft, meta = _propose(
+                    self.history, length, corpus.ring, corpus.table,
+                    mx.array(max(1, corpus.cursor - corpus.ring_tokens), mx.uint32),
+                    mx.array(corpus.cursor, mx.uint32),
+                )
         # The host verifier needs the row count, not the candidate token IDs.
         self.source, self.match, available = meta.tolist()
         k = min(available, limit)
         if corpus.adaptive:
-            k = self.controller.choose(self.source, self.match, k, self.context)
+            k = self.controller.choose(
+                self.source, self.match, k, self.context, trimmable=self.trimmable
+            )
         return draft[:k]
 
-    def observe(self, verified, accepted, elapsed=None):
+    def observe(self, verified, accepted, elapsed=None, replay_elapsed=None):
         if self.corpus.adaptive:
             # Append callbacks already advanced the history for accepted rows.
-            self.controller.observe(self.source, self.match, verified, accepted,
-                                    context=self.context - accepted, elapsed=elapsed)
+            self.controller.observe(
+                self.source, self.match, verified, accepted,
+                context=self.context - accepted, elapsed=elapsed,
+                replay_elapsed=replay_elapsed,
+            )
         self.verified += verified
         self.accepted += accepted
         self.rounds += 1
