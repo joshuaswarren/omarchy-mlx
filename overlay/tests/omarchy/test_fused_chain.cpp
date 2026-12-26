@@ -7200,6 +7200,26 @@ void expect_same_words(const array& a, const array& b, Stream stream) {
 }
 } // namespace
 
+// The norm+add(+norm) fold is on without a flag only where Gemma-4 E2B decode
+// was measured: width 1536 on the M1 Max and the 13-inch M1.
+TEST_CASE("norm+add+norm fold defaults on at width 1536 of G13C and G13G only") {
+  using namespace omarchy;
+  for (const char* part : {"Apple M1 Max (G13C C0)", "Apple M1 (G13G B1)"}) {
+    INFO(part);
+    CHECK(norm_add_fold_default(part, 1536));
+    CHECK_FALSE(norm_add_fold_default(part, 1535));
+    CHECK_FALSE(norm_add_fold_default(part, 1024));
+    CHECK_FALSE(norm_add_fold_default(part, 2560));
+  }
+  for (const char* part :
+       {"Apple M1 Pro (G13S C0)", "Apple M1 Ultra (G13D C0)",
+        "Apple M2 Max (G14C B1)", "Apple M3 (G15G B1)", "Apple M6 (G18G B1)",
+        "llvmpipe (LLVM 23.1.1, 128 bits)", ""}) {
+    INFO(part);
+    CHECK_FALSE(norm_add_fold_default(part, 1536));
+  }
+}
+
 TEST_CASE("norm+add(+norm) fold matches the separate kernels bit-exactly") {
   if (!compute_available()) {
     return;

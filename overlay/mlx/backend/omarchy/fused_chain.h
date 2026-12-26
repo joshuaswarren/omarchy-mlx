@@ -693,6 +693,16 @@ bool dispatch_cast_norm_pair(
     std::array<array, 2>& nodes,
     const Stream& stream);
 
+// Parts where the norm+add(+norm) fold (norm_add_norm.comp) is on without a
+// flag: width 1536 on G13C and G13G, both measured on Gemma-4 E2B decode
+// (receipts/2026-12-24-g13c-norm-add-norm, receipts/2026-12-26-g13g-norm-add-norm).
+inline bool norm_add_fold_default(
+    const std::string& device_name, size_t row_length) {
+  return row_length == 1536u &&
+      (device_name.find("G13C") != std::string::npos ||
+       device_name.find("G13G") != std::string::npos);
+}
+
 // RMSNorm -> residual Add (-> RMSNorm) fold: whether this device folds a bf16
 // row of this length, and the dispatch. `norm` is null when no RMSNorm reads
 // the sum. Defined in primitives.cpp beside dispatch_add_norm_pair.
