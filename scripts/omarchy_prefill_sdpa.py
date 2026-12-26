@@ -12,8 +12,9 @@ online softmax, so the live score peak is ``B*H*Cq*Ckv`` plus the output
 accumulator — roughly 1% of the monolithic form at 32K.
 
 ``sdpa_prefill(queries, keys, values, scale=..., mask=..., sinks=...)`` is
-the drop-in the base.py patch calls when the dense score buffer would
-exceed ``CHUNK_MIN_BYTES``; it returns None for shapes the upstream call
+the opt-in serving route the base.py patch calls with a KV cache when the
+dense score buffer would exceed ``CHUNK_MIN_BYTES``. Enable it with
+``MLX_OMARCHY_PREFILL_CHUNK=1``. It returns None for shapes the upstream call
 should keep (decode rows, unsupported masks, quantized caches — those are
 handled before this route anyway). ``chunked_attention`` is the primitive.
 ``resolve_tiles`` picks ``(q_tile, kv_tile)`` from, in order:
@@ -224,16 +225,16 @@ def chunked_attention(queries, keys, values, scale, mask=None, sinks=None,
             if m_head == 1 or m_head == Hkv:
                 tile = tile[:, :, None]
             else:
-                tile = tile.reshape(B, Hkv, G, r1 - r0, c1 - c0)
+                tile = tile.reshape(tile.shape[0], Hkv, G, r1 - r0, c1 - c0)
         return tile.astype(mx.float32)
 
     def score_tile(qt, kt, r0, r1, c0, c1):
+        kt = kt.astype(mx.float32).swapaxes(-1, -2)
         if G > 1:
-            scores = (qt.reshape(B, Hkv, G, r1 - r0, D)
-                      @ kt.swapaxes(-1, -2)[:, :, None])
+            scores = qt.reshape(B, Hkv, G, r1 - r0, D) @ kt[:, :, None]
         else:
-            scores = qt @ kt.swapaxes(-1, -2)
-        scores = scores.astype(mx.float32) * scale
+            scores = qt @ kt
+        scores = scores * scale
         add = mask_addend(r0, r1, c0, c1)
         if add is not None:
             scores = scores + add
@@ -242,7 +243,9 @@ def chunked_attention(queries, keys, values, scale, mask=None, sinks=None,
     outs = []
     for r0 in range(0, L, q_tile):
         r1 = min(L, r0 + q_tile)
-        qt = q[:, :, r0:r1]
+        # Widen Q and K before the dot product: casting the logits after a
+        # float16 matmul cannot recover a value that already overflowed.
+        qt = q[:, :, r0:r1].astype(mx.float32)
         acc = m = l = None
         for c0 in range(0, S, kv_tile):
             c1 = min(S, c0 + kv_tile)
@@ -261,7 +264,9 @@ def chunked_attention(queries, keys, values, scale, mask=None, sinks=None,
                 sink_tile = sink_tile[..., None]
             zero_v = mx.zeros(sink_tile.shape[:-2] + (1, Dv), mx.float32)
             acc, m, l = _merge_tile(acc, m, l, sink_tile.astype(mx.float32), zero_v)
-        out = mx.where(l > 0, acc / l, 0.0)
+        # Only a zero denominator denotes an empty row; don't hide a NaN
+        # from a visible score by treating it as an empty attention row.
+        out = mx.where(l == 0, 0.0, acc / l)
         if G > 1:
             out = out.reshape(B, Hq, r1 - r0, Dv)
         outs.append(out)
@@ -272,10 +277,10 @@ def chunked_attention(queries, keys, values, scale, mask=None, sinks=None,
 
 def sdpa_prefill(queries, keys, values, scale, mask=None, sinks=None,
                  min_bytes=CHUNK_MIN_BYTES):
-    """The base.py drop-in: the chunked call when the dense score buffer
-    would exceed `min_bytes`, else None so the upstream route keeps it."""
+    """The opt-in chunked call when the dense score buffer would exceed
+    `min_bytes`, else None so the upstream route keeps it."""
     _require_mlx()
-    if os.environ.get("MLX_OMARCHY_PREFILL_CHUNK", "1") == "0":
+    if os.environ.get("MLX_OMARCHY_PREFILL_CHUNK") != "1":
         return None
     B, Hq, L, D = queries.shape
     Hkv, S = keys.shape[1], keys.shape[2]

@@ -5,14 +5,14 @@
  
  
 +# Chunked prefill attention (mlx-omarchy). The dense fallback materializes
-+# B*H*L*S f32 scores in one call -- ~64 GiB at 32Kx32K/16 heads -- so long
-+# prefill dies at dispatch or collapses into swap even where a fused flash
-+# kernel exists. mlx_lm.omarchy_prefill_sdpa recomputes the same attention
-+# over query x key tiles with an online softmax: the live score peak is a
-+# bounded tile whose size comes from a per-device measured cache.
-+# MLX_OMARCHY_PREFILL_CHUNK=0 restores the upstream single-call route.
-+def _prefill_sdpa_route(queries, keys, values, mask, sinks, scale):
-+    if os.environ.get("MLX_OMARCHY_PREFILL_CHUNK", "1") == "0":
++# B*H*L*S f32 scores in one call -- ~64 GiB at 32Kx32K/16 heads.
++# MLX_OMARCHY_PREFILL_CHUNK=1 enables an opt-in tiled serving route.
++# The normal fused/composed route remains the default. The trainer
++# does not pass a KV cache, and the tiled call's mx.eval cannot run
++# inside the compiled training step.
++#
++def _prefill_sdpa_route(queries, keys, values, mask, sinks, scale, cache):
++    if cache is None or os.environ.get("MLX_OMARCHY_PREFILL_CHUNK") != "1":
 +        return None
 +    try:
 +        from mlx_lm.omarchy_prefill_sdpa import sdpa_prefill
@@ -28,7 +28,7 @@
              bits=cache.bits,
          )
      else:
-+        out = _prefill_sdpa_route(queries, keys, values, mask, sinks, scale)
++        out = _prefill_sdpa_route(queries, keys, values, mask, sinks, scale, cache)
 +        if out is not None:
 +            return out
          return mx.fast.scaled_dot_product_attention(

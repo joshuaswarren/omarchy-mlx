@@ -1,0 +1,181 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+// Adapts Hemant's llama.blood attn_prefix.metal (7b6319636494, MIT).
+// See docs/wb386-shared-prefix.md for provenance and the upstream notice.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0, std430) readonly buffer Query { uint16_t x[]; } q;
+layout(set = 0, binding = 1, std430) readonly buffer Key { uint16_t x[]; } k;
+layout(set = 0, binding = 2, std430) readonly buffer Value { uint16_t x[]; } v;
+layout(set = 0, binding = 3, std430) writeonly buffer Partials { float x[]; } part;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+#define TileA coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA>
+#define TileB coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>
+#define TileC coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>
+
+const uint AGENTS = 8u;
+const uint KEYS = 64u;
+// Pad score rows to avoid every agent's row starting at the same bank.
+const uint SCORE_STRIDE = KEYS + 8u;
+// 29 KiB at D=128, R=4. K and V reuse the same staging array.
+shared float queries[32 * 128];
+shared float scores[32 * SCORE_STRIDE];
+shared float kv[8 * 128];
+
+float widen(uint16_t bits) {
+  return (params.flags & 1u) != 0u ? unpackHalf2x16(uint(bits)).x
+                                  : uintBitsToFloat(uint(bits) << 16u);
+}
+
+void main() {
+  uint t = gl_LocalInvocationIndex;
+  uint sg = gl_SubgroupID;
+  uint kv_head = gl_WorkGroupID.y;
+  uint prefix_block = gl_WorkGroupID.z;
+  uint agent0 = gl_WorkGroupID.x * AGENTS;
+  uint width = params.reduce_size;
+  uint repeats = params.matrix_m / params.matrix_n;
+  uint head0 = kv_head * repeats;
+  uint first = prefix_block * KEYS;
+  uint used = min(KEYS, params.matrix_k - first);
+  uint row_stride = params.dims * (width + 4u);
+  uint agent_stride = params.matrix_m * row_stride;
+  uint block_base = (agent0 * params.matrix_m + head0) * row_stride +
+      prefix_block * (width + 4u);
+
+  // [query head within the KV head, agent, feature]. The agent axis is
+  // the eight rows of every matrix tile, independent of the Q batch stride.
+  for (uint i = t; i < AGENTS * repeats * width; i += 128u) {
+    uint row = i / width;
+    uint agent = agent0 + row % AGENTS;
+    uint head = head0 + row / AGENTS;
+    uint q_at = params.lhs_offset + agent * params.shape[3] +
+        head * params.shape[0] + i % width;
+    queries[i] = params.alpha * widen(q.x[q_at]);
+  }
+  barrier();
+
+  // One subgroup per query head. Each key tile is widened from global
+  // memory just once by the workgroup, then read by all head tiles.
+  for (uint base = 0u; base < used; base += AGENTS) {
+    for (uint i = t; i < AGENTS * width; i += 128u) {
+      uint token = base + i / width;
+      kv[i] = token < used
+          ? widen(k.x[params.rhs_offset + kv_head * params.shape[1] +
+                      (first + token) * params.shape[2] + i % width])
+          : 0.0;
+    }
+    barrier();
+    if (sg < repeats) {
+      TileC acc = TileC(0.0);
+      for (uint d = 0u; d < width; d += 8u) {
+        TileA qt;
+        TileB kt;
+        coopMatLoad(qt, queries, sg * AGENTS * width + d, width,
+                    gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(kt, kv, d, width, gl_CooperativeMatrixLayoutColumnMajor);
+        acc = coopMatMulAdd(qt, kt, acc);
+      }
+      coopMatStore(acc, scores, sg * AGENTS * SCORE_STRIDE + base,
+                   SCORE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+  }
+
+  // A stable softmax within each key block. The existing split-K pass 2
+  // rebases the maxima across all prefix and private-tail blocks.
+  if (t < AGENTS * repeats) {
+    uint s = t * SCORE_STRIDE;
+    float top = scores[s];
+    for (uint i = 1u; i < used; ++i) {
+      top = max(top, scores[s + i]);
+    }
+    float sum = 0.0;
+    for (uint i = 0u; i < KEYS; ++i) {
+      float p = i < used ? exp(scores[s + i] - top) : 0.0;
+      scores[s + i] = p;
+      sum += p;
+    }
+    uint at = block_base + (t % AGENTS) * agent_stride +
+        (t / AGENTS) * row_stride;
+    part.x[at + width] = top;
+    part.x[at + width + 1u] = sum;
+    part.x[at + width + 2u] = 0.0;
+    part.x[at + width + 3u] = 0.0;
+  }
+  barrier();
+
+  // Now a subgroup owns an output-column stripe. Each V tile is staged
+  // once for all 8 x R rows. Accumulators stay in registers across V tiles.
+  uint tiles = width / 32u;
+  uint col0 = sg * (width / 4u);
+  TileC accum[4][4];
+  for (uint r = 0u; r < repeats; ++r) {
+    for (uint j = 0u; j < tiles; ++j) {
+      accum[r][j] = TileC(0.0);
+    }
+  }
+  for (uint base = 0u; base < used; base += AGENTS) {
+    for (uint i = t; i < AGENTS * width; i += 128u) {
+      uint token = base + i / width;
+      kv[i] = token < used
+          ? widen(v.x[params.aux_offset + kv_head * params.in_strides[1] +
+                      (first + token) * params.in_strides[2] + i % width])
+          : 0.0;
+    }
+    barrier();
+    TileB vt[4];
+    for (uint j = 0u; j < tiles; ++j) {
+      coopMatLoad(vt[j], kv, col0 + j * 8u, width,
+                  gl_CooperativeMatrixLayoutRowMajor);
+    }
+    for (uint r = 0u; r < repeats; ++r) {
+      TileA pt;
+      coopMatLoad(pt, scores, r * AGENTS * SCORE_STRIDE + base,
+                  SCORE_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      for (uint j = 0u; j < tiles; ++j) {
+        accum[r][j] = coopMatMulAdd(pt, vt[j], accum[r][j]);
+      }
+    }
+    barrier();
+  }
+
+  // Direct, strided stores: each tile spans eight agents in pass-2 layout.
+  for (uint r = 0u; r < repeats; ++r) {
+    for (uint j = 0u; j < tiles; ++j) {
+      coopMatStore(accum[r][j], part.x,
+                   block_base + r * row_stride + col0 + j * 8u,
+                   agent_stride, gl_CooperativeMatrixLayoutRowMajor);
+    }
+  }
+}

@@ -31,6 +31,24 @@ if HAS_MLX:
     import mlx.core as mx
 
 
+PATCH_SERIES = ("patches", "patches/mlx-lm-0.32")
+
+
+def _prefill_patch(series):
+    return ROOT / series / "mlx-lm-prefill-sdpa-tiles.patch"
+
+
+def _load_prefill_route(series):
+    # The first hunk adds the complete helper, which can be exercised
+    # without installing mlx-lm and all of its model dependencies.
+    patch = _prefill_patch(series)
+    helper_hunk = patch.read_text().split("\n@@ ", 2)[1]
+    source = "\n".join(line[1:] for line in helper_hunk.splitlines() if line.startswith("+"))
+    namespace = {"os": os}
+    exec(compile(source, str(patch), "exec"), namespace)
+    return namespace["_prefill_sdpa_route"]
+
+
 class _EnvPatch(unittest.TestCase):
     def setUp(self):
         self._saved = dict(os.environ)
@@ -118,7 +136,7 @@ def _ref_sdpa(q, k, v, scale, causal=True, mask=None, sinks=None):
     if G > 1:
         qf = qf.reshape(B, Hkv, G, L, D)
         kt = kf.swapaxes(-1, -2)[:, :, None]
-        vf = vf[:, :, None].broadcast_to((B, Hkv, G, S, v.shape[-1]))
+        vf = mx.broadcast_to(vf[:, :, None], (B, Hkv, G, S, v.shape[-1]))
     else:
         kt = kf.swapaxes(-1, -2)
     s = (qf @ kt) * scale
@@ -133,7 +151,7 @@ def _ref_sdpa(q, k, v, scale, causal=True, mask=None, sinks=None):
         if G > 1 and m.ndim == 4:
             m_head = m.shape[1]
             m = m[:, :, None] if m_head in (1, Hkv) else \
-                m.reshape(B, Hkv, G, L, S)
+                m.reshape(m.shape[0], Hkv, G, L, S)
         s = s + m.astype(mx.float32)
     if sinks is not None:
         sk = sinks.astype(mx.float32)
@@ -158,9 +176,9 @@ class ChunkedAttentionParityTests(_EnvPatch):
 
     def test_causal_matches_reference_multi_tile(self):
         mx.random.seed(3)
-        q = mx.random.normal((1, 4, 96, 32), mx.bfloat16)
-        k = mx.random.normal((1, 4, 96, 32), mx.bfloat16)
-        v = mx.random.normal((1, 4, 96, 32), mx.bfloat16)
+        q = mx.random.normal((1, 4, 96, 32), mx.float32)
+        k = mx.random.normal((1, 4, 96, 32), mx.float32)
+        v = mx.random.normal((1, 4, 96, 32), mx.float32)
         ref = _ref_sdpa(q, k, v, 32**-0.5)
         # tiny tiles exercise the online-softmax merge across many tiles
         out = ops.chunked_attention(q, k, v, 32**-0.5, mask="causal",
@@ -170,12 +188,22 @@ class ChunkedAttentionParityTests(_EnvPatch):
                                     q_tile=96, kv_tile=96)
         self._close(out, ref)
 
+    def test_float16_long_prompt_does_not_lose_attention_rows(self):
+        # A raw dot product is 128 * 23**2 = 67,712, above fp16's
+        # 65,504 maximum, but its scaled value and attention are finite.
+        q = mx.full((1, 2, 256, 128), 23, mx.float16)
+        k = mx.full(q.shape, 23, mx.float16)
+        v = mx.full(q.shape, 0.75, mx.float16)
+        scale = 128**-0.5
+        out = ops.chunked_attention(q, k, v, scale, mask="causal", q_tile=64, kv_tile=32)
+        self._close(out, _ref_sdpa(q, k, v, scale), tol=1e-3)
+
     def test_gqa_and_sinks_match_reference(self):
         mx.random.seed(4)
-        q = mx.random.normal((1, 8, 64, 32), mx.bfloat16)
-        k = mx.random.normal((1, 2, 64, 32), mx.bfloat16)
-        v = mx.random.normal((1, 2, 64, 32), mx.bfloat16)
-        sinks = mx.random.normal((1, 8, 64), mx.bfloat16)
+        q = mx.random.normal((1, 8, 64, 32), mx.float32)
+        k = mx.random.normal((1, 2, 64, 32), mx.float32)
+        v = mx.random.normal((1, 2, 64, 32), mx.float32)
+        sinks = mx.random.normal((1, 8, 64), mx.float32)
         ref = _ref_sdpa(q, k, v, 32**-0.5, sinks=sinks)
         out = ops.chunked_attention(q, k, v, 32**-0.5, mask="causal",
                                     sinks=sinks, q_tile=24, kv_tile=40)
@@ -206,11 +234,32 @@ class ChunkedAttentionParityTests(_EnvPatch):
                                         q_tile=12, kv_tile=11)
             self._close(out, ref, tol=1e-4)
 
+    def test_gqa_batch_shared_per_query_head_mask(self):
+        mx.random.seed(7)
+        q = mx.random.normal((2, 4, 12, 32), mx.float32)
+        k = mx.random.normal((2, 2, 16, 32), mx.float32)
+        v = mx.random.normal((2, 2, 16, 32), mx.float32)
+        mask = mx.random.normal((1, 4, 12, 16), mx.float32)
+        scale = 32**-0.5
+        os.environ["MLX_OMARCHY_PREFILL_CHUNK"] = "1"
+        with mock.patch.object(ops, "resolve_tiles", return_value=(5, 7)):
+            out = ops.sdpa_prefill(q, k, v, scale, mask=mask, min_bytes=1)
+        self.assertIsNotNone(out)
+        self._close(out, _ref_sdpa(q, k, v, scale, causal=False, mask=mask), tol=1e-4)
+
+    def test_empty_mask_rows_are_zero_but_invalid_visible_scores_are_not_hidden(self):
+        q = mx.array([[[[1.0], [float("inf")]]]])
+        k = mx.ones((1, 1, 2, 1))
+        mask = mx.array([[False, False], [True, True]])
+        out = ops.chunked_attention(q, k, k, 1.0, mask=mask, q_tile=1, kv_tile=1)
+        self.assertEqual(out[0, 0, 0, 0].item(), 0.0)
+        self.assertTrue(mx.isnan(out[0, 0, 1, 0]).item())
+
     def test_matches_fused_primitive(self):
         mx.random.seed(7)
-        q = mx.random.normal((1, 4, 64, 32), mx.bfloat16)
-        k = mx.random.normal((1, 4, 64, 32), mx.bfloat16)
-        v = mx.random.normal((1, 4, 64, 32), mx.bfloat16)
+        q = mx.random.normal((1, 4, 64, 32), mx.float32)
+        k = mx.random.normal((1, 4, 64, 32), mx.float32)
+        v = mx.random.normal((1, 4, 64, 32), mx.float32)
         ref = mx.fast.scaled_dot_product_attention(
             q, k, v, scale=32**-0.5, mask="causal")
         out = ops.chunked_attention(q, k, v, 32**-0.5, mask="causal",
@@ -221,6 +270,10 @@ class ChunkedAttentionParityTests(_EnvPatch):
 
 @unittest.skipUnless(HAS_MLX, "requires mlx")
 class SdpaPrefillRouteTests(_EnvPatch):
+    def setUp(self):
+        super().setUp()
+        os.environ["MLX_OMARCHY_PREFILL_CHUNK"] = "1"
+
     def _mk(self, l=64, s=64, hq=4, hkv=4, dtype=None):
         dtype = dtype or mx.bfloat16
         mx.random.seed(8)
@@ -258,6 +311,42 @@ class SdpaPrefillRouteTests(_EnvPatch):
                                            min_bytes=1))
 
 
+@unittest.skipUnless(HAS_MLX, "requires mlx")
+class CompiledTrainingTests(_EnvPatch):
+    def test_enabled_tiling_does_not_enter_compiled_cacheless_training(self):
+        os.environ["MLX_OMARCHY_PREFILL_CHUNK"] = "1"
+        mx.random.seed(9)
+        q = mx.random.normal((1, 2, 16, 32), mx.float32)
+        k = mx.random.normal(q.shape, mx.float32)
+        v = mx.random.normal(q.shape, mx.float32)
+        scale = 32**-0.5
+
+        def upstream_loss(queries):
+            return mx.fast.scaled_dot_product_attention(
+                queries, k, v, scale=scale, mask="causal").sum()
+
+        # Force a small shape above the route's byte threshold if the helper
+        # accidentally enters the eager path under mx.compile.
+        def eager_route(queries, keys, values, scale, mask=None, sinks=None):
+            return ops.sdpa_prefill(queries, keys, values, scale, mask=mask,
+                                    sinks=sinks, min_bytes=1)
+
+        def compiled_gradient(route):
+            def training_loss(queries):
+                out = route(queries, k, v, "causal", None, scale, cache=None)
+                return upstream_loss(queries) if out is None else out.sum()
+
+            return mx.compile(mx.grad(training_loss))(q)
+
+        ref = mx.grad(upstream_loss)(q)
+        module = SimpleNamespace(sdpa_prefill=eager_route)
+        with mock.patch.dict(sys.modules, {"mlx_lm.omarchy_prefill_sdpa": module}):
+            for series in PATCH_SERIES:
+                with self.subTest(series=series):
+                    grad = compiled_gradient(_load_prefill_route(series))
+                    self.assertTrue(mx.allclose(grad, ref, atol=1e-5, rtol=1e-5).item())
+
+
 class CausalShapeTests(_EnvPatch):
     def test_short_kv_causal_falls_back_before_tiling(self):
         os.environ["MLX_OMARCHY_PREFILL_CHUNK"] = "1"
@@ -285,16 +374,29 @@ class CausalShapeTests(_EnvPatch):
             ops.chunked_attention(q, k, k, 1, mask="causal", q_tile=16, kv_tile=8)
 
 
-class PatchContractTests(unittest.TestCase):
+class PatchContractTests(_EnvPatch):
+    def test_cacheless_and_default_serving_skip_eager_attention(self):
+        for series in PATCH_SERIES:
+            route = _load_prefill_route(series)
+            eager = mock.Mock()
+            module = SimpleNamespace(sdpa_prefill=eager)
+            args = (object(), object(), object(), "causal", None, 1.0)
+            with mock.patch.dict(sys.modules, {"mlx_lm.omarchy_prefill_sdpa": module}):
+                os.environ.pop("MLX_OMARCHY_PREFILL_CHUNK", None)
+                self.assertIsNone(route(*args, cache=object()))
+                os.environ["MLX_OMARCHY_PREFILL_CHUNK"] = "1"
+                self.assertIsNone(route(*args, cache=None))
+                eager.assert_not_called()
+                self.assertIs(route(*args, cache=object()), eager.return_value)
+
     def test_patch_anchors_and_apply_registration(self):
-        for series in ("patches", "patches/mlx-lm-0.32"):
-            patch = (ROOT / series
-                     / "mlx-lm-prefill-sdpa-tiles.patch").read_text()
+        for series in PATCH_SERIES:
+            patch = _prefill_patch(series).read_text()
             # models/base.py imports the helper installed at the package root.
             self.assertIn("from mlx_lm.omarchy_prefill_sdpa import sdpa_prefill", patch)
             # hunk 2 lands before the upstream single-call fallback
             self.assertIn(
-                "out = _prefill_sdpa_route(queries, keys, values, mask, sinks, scale)",
+                "out = _prefill_sdpa_route(queries, keys, values, mask, sinks, scale, cache)",
                 patch)
             helper = patch.index("def _prefill_sdpa_route")
             call = patch.index("out = _prefill_sdpa_route(")
@@ -306,12 +408,13 @@ class PatchContractTests(unittest.TestCase):
                    / "mlx-lm-prefill-sdpa-tiles.patch").read_text()
         self.assertIn("out = fused(queries, keys, values, scale, mask, sinks)",
                       patch32)
-        # apply script: registered after twoseg, both series, module copied
+        # Keep both main's two-segment SealKV repair and the tiled route.
         script = (ROOT / "scripts" / "apply-mlx-lm-patches.sh").read_text()
         list_pos = script.index("  mlx-lm-prefill-sdpa-tiles.patch\n")
-        twoseg_pos = script.index("  mlx-lm-twoseg-kv.patch\n")
-        self.assertGreater(list_pos, twoseg_pos)
-        self.assertIn("apply mlx-lm-prefill-sdpa-tiles.patch", script)
+        repair_pos = script.index("  mlx-lm-twoseg-sealkv.patch\n")
+        self.assertGreater(list_pos, repair_pos)
+        self.assertGreater(script.index("apply mlx-lm-prefill-sdpa-tiles.patch"),
+                           script.index("apply mlx-lm-twoseg-sealkv.patch"))
         self.assertIn("omarchy_prefill_sdpa.py", script)
 
 
