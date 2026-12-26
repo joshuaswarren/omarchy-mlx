@@ -13006,8 +13006,12 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // Approximate GELU / GeGLU eager fold:
   //   gelu_approx(x) = (0.5 * x) * (1.0 + tanh(c_sqrt2pi * (x + c_cubic * x^3)))
   //   [optional: * up]
-  // Replaces 8 or 9 serial elementwise dispatches with one 8-bf16 uvec4
-  // GegluBF16 dispatch (0-ULP bit-exact). Default ON;
+  // or the current nn.gelu_approx, which clips x for tanh and adds a term that
+  // only the gradient needs:
+  //   t = clip(x, -10, 10), u = 1.0 + tanh(c_sqrt2pi * (t + c_cubic * t^3))
+  //   v = stop_gradient(u), gelu_approx(x) = (0.5 * x) * v + (0.5 * t) * (u - v)
+  // Replaces 8 or 9 (current form: 14 or 15) serial elementwise dispatches with
+  // one 8-bf16 uvec4 GegluBF16 dispatch (0-ULP bit-exact). Default ON;
   // MLX_OMARCHY_GEGLU_FUSION=0 disables.
   {
     const char* geglu_env = omarchy::env_str("MLX_OMARCHY_GEGLU_FUSION");
@@ -13062,11 +13066,13 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         return false;
       };
-      auto is_private_node = [&](const array* n, const array& anchor) -> bool {
+      auto is_private_node = [&](const array* n,
+                                 const array& anchor,
+                                 size_t edges = 1) -> bool {
         return n != nullptr && !claimed.count(n->id()) &&
             n->dtype() == bfloat16 && n->shape() == anchor.shape() &&
             n->primitive().stream() == anchor.primitive().stream() &&
-            use_count(*n) == 1 && rope_norm_fold_node_private(*n, 1);
+            use_count(*n) == edges && rope_norm_fold_node_private(*n, edges);
       };
       auto match_bin_scalar = [&](const array& bin,
                                   const array*& out_var,
@@ -13084,36 +13090,120 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         }
         return false;
       };
+      // The nodes only the current form has. `half_x` and `u` are the d and r
+      // nodes of the older form, and `t` stands where it reads x.
+      struct CurrentForm {
+        const array* half_x{nullptr};
+        const array* u{nullptr};
+        const array* v{nullptr};
+        const array* primary{nullptr};
+        const array* t{nullptr};
+        const array* lo{nullptr};
+        const array* x{nullptr};
+        const array* half_t{nullptr};
+        const array* delta{nullptr};
+        const array* correction{nullptr};
+      };
+      auto match_current_form =
+          [&](const array& s) -> std::optional<CurrentForm> {
+        // `node` is a private Multiply whose inputs, in either order, are a
+        // `kind` node and a private Multiply; returns {kind node, multiply}.
+        auto split = [&](const array* node, const std::type_info& kind)
+            -> std::pair<const array*, const array*> {
+          if (is_op(node, typeid(Multiply)) && is_private_node(node, s)) {
+            for (int i = 0; i < 2; ++i) {
+              const array* a = lookup(node->inputs()[i]);
+              const array* b = lookup(node->inputs()[1 - i]);
+              if (is_op(a, kind) && is_op(b, typeid(Multiply)) &&
+                  is_private_node(b, s)) {
+                return {a, b};
+              }
+            }
+          }
+          return {nullptr, nullptr};
+        };
+        for (int i = 0; i < 2; ++i) {
+          CurrentForm f;
+          f.primary = lookup(s.inputs()[i]);
+          f.correction = lookup(s.inputs()[1 - i]);
+          const auto value = split(f.primary, typeid(StopGradient));
+          const auto zero = split(f.correction, typeid(Subtract));
+          f.v = value.first;
+          f.half_x = value.second;
+          f.delta = zero.first;
+          f.half_t = zero.second;
+          if (f.v == nullptr || f.delta == nullptr ||
+              !is_private_node(f.v, s, 2) || !is_private_node(f.delta, s)) {
+            continue;
+          }
+          f.u = lookup(f.v->inputs()[0]);
+          const array* t_ref = nullptr;
+          const array* lo_ref = nullptr;
+          float c = 0.0f;
+          if (!is_op(f.u, typeid(Add)) || !is_private_node(f.u, s, 2) ||
+              f.delta->inputs()[0].id() != f.u->id() ||
+              f.delta->inputs()[1].id() != f.v->id() ||
+              !match_bin_scalar(*f.half_t, t_ref, c) || c != 0.5f) {
+            continue;
+          }
+          f.t = lookup(*t_ref);
+          if (!is_op(f.t, typeid(Minimum)) || !is_private_node(f.t, s, 3) ||
+              !match_bin_scalar(*f.t, lo_ref, c) || c != 10.0f) {
+            continue;
+          }
+          f.lo = lookup(*lo_ref);
+          if (!is_op(f.lo, typeid(Maximum)) || !is_private_node(f.lo, s) ||
+              !match_bin_scalar(*f.lo, f.x, c) || c != -10.0f) {
+            continue;
+          }
+          return f;
+        }
+        return std::nullopt;
+      };
       for (const auto& s_node : tape) {
-        if (!is_op(&s_node, typeid(Multiply)) || claimed.count(s_node.id()) ||
-            s_node.dtype() != bfloat16 || s_node.inputs().size() != 2 ||
-            s_node.size() == 0 || (s_node.size() % 8u) != 0u) {
+        const bool is_sum = is_op(&s_node, typeid(Add));
+        if ((!is_sum && !is_op(&s_node, typeid(Multiply))) ||
+            claimed.count(s_node.id()) || s_node.dtype() != bfloat16 ||
+            s_node.inputs().size() != 2 || s_node.size() == 0 ||
+            (s_node.size() % 8u) != 0u) {
           continue;
         }
-        const array* in0 = lookup(s_node.inputs()[0]);
-        const array* in1 = lookup(s_node.inputs()[1]);
         const array* d_node = nullptr;
         const array* r_node = nullptr;
-        if (is_op(in0, typeid(Multiply)) && is_op(in1, typeid(Add))) {
-          d_node = in0;
-          r_node = in1;
-        } else if (is_op(in1, typeid(Multiply)) && is_op(in0, typeid(Add))) {
-          d_node = in1;
-          r_node = in0;
+        std::optional<CurrentForm> current;
+        if (is_sum) {
+          current = match_current_form(s_node);
+          if (!current) {
+            continue;
+          }
+          d_node = current->half_x;
+          r_node = current->u;
         } else {
-          continue;
-        }
-        if (!is_private_node(d_node, s_node) ||
-            !is_private_node(r_node, s_node)) {
-          continue;
+          const array* in0 = lookup(s_node.inputs()[0]);
+          const array* in1 = lookup(s_node.inputs()[1]);
+          if (is_op(in0, typeid(Multiply)) && is_op(in1, typeid(Add))) {
+            d_node = in0;
+            r_node = in1;
+          } else if (is_op(in1, typeid(Multiply)) && is_op(in0, typeid(Add))) {
+            d_node = in1;
+            r_node = in0;
+          } else {
+            continue;
+          }
+          if (!is_private_node(d_node, s_node) ||
+              !is_private_node(r_node, s_node)) {
+            continue;
+          }
         }
         const array* gate_ref = nullptr;
         float c_half = 0.0f;
         if (!match_bin_scalar(*d_node, gate_ref, c_half) || c_half != 0.5f ||
             gate_ref->dtype() != bfloat16 ||
-            gate_ref->shape() != s_node.shape()) {
+            gate_ref->shape() != s_node.shape() ||
+            (current && current->x->id() != gate_ref->id())) {
           continue;
         }
+        const std::uintptr_t center = current ? current->t->id() : gate_ref->id();
         const array* o_ref = nullptr;
         float c_one = 0.0f;
         if (!match_bin_scalar(*r_node, o_ref, c_one) || c_one != 1.0f) {
@@ -13140,9 +13230,9 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           continue;
         }
         const array* j_ref = nullptr;
-        if (k_node->inputs()[0].id() == gate_ref->id()) {
+        if (k_node->inputs()[0].id() == center) {
           j_ref = &k_node->inputs()[1];
-        } else if (k_node->inputs()[1].id() == gate_ref->id()) {
+        } else if (k_node->inputs()[1].id() == center) {
           j_ref = &k_node->inputs()[0];
         } else {
           continue;
@@ -13160,7 +13250,14 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const array* g_node = lookup(*g_ref);
         if (!is_op(g_node, typeid(Power)) || !is_private_node(g_node, s_node) ||
             g_node->inputs().size() != 2 ||
-            g_node->inputs()[0].id() != gate_ref->id()) {
+            g_node->inputs()[0].id() != center) {
+          continue;
+        }
+        // The shader does not clip. With nn.gelu_approx's own coefficients
+        // tanh is +-1 in bf16 from |x| = 10 on, clipped or not.
+        if (current &&
+            ((c_cubic != 0.044677734375f && c_cubic != 0.044715f) ||
+             (c_sqrt2pi != 0.796875f && c_sqrt2pi != 0.7978845608f))) {
           continue;
         }
         float c_exp = 0.0f;
@@ -13170,9 +13267,19 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
         const array* out_node = &s_node;
         std::optional<array> up_arr;
         std::vector<GegluFold::ReplayStep> replay;
-        replay.reserve(8);
+        replay.reserve(current ? 15 : 8);
+        // Evaluation order; the plan cache finds x through the first step.
+        auto add_steps = [&](std::initializer_list<const array*> nodes) {
+          for (const array* n : nodes) {
+            replay.push_back(
+                GegluFold::ReplayStep{*n, n->primitive_ptr(), n->inputs()});
+          }
+        };
         replay.push_back(GegluFold::ReplayStep{
             *d_node, d_node->primitive_ptr(), d_node->inputs()});
+        if (current) {
+          add_steps({current->lo, current->t});
+        }
         replay.push_back(GegluFold::ReplayStep{
             *g_node, g_node->primitive_ptr(), g_node->inputs()});
         replay.push_back(GegluFold::ReplayStep{
@@ -13185,6 +13292,10 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
             *o_node, o_node->primitive_ptr(), o_node->inputs()});
         replay.push_back(GegluFold::ReplayStep{
             *r_node, r_node->primitive_ptr(), r_node->inputs()});
+        if (current) {
+          add_steps({current->v, current->primary, current->half_t,
+                     current->delta, current->correction});
+        }
         if (use_count(s_node) == 1 && rope_norm_fold_node_private(s_node, 1)) {
           const array* u_cand = get_single_consumer(s_node);
           if (u_cand != nullptr && is_op(u_cand, typeid(Multiply)) &&

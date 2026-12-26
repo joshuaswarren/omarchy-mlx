@@ -2346,6 +2346,86 @@ TEST_CASE("eager q4 clipped GeGLU gate-up is bit-exact in one dispatch") {
   }
 }
 
+// nn.gelu_approx of the pinned MLX, op by op, over every bf16 value.
+TEST_CASE("current gelu_approx and GeGLU are bit-exact in one dispatch") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  const char* old_flag = std::getenv("MLX_OMARCHY_GEGLU_FUSION");
+  const std::string restore = old_flag ? old_flag : "";
+
+  const auto index = arange(0, 65536, uint32, stream);
+  const auto x = view(astype(index, uint16, stream), bfloat16, stream);
+  const auto up = astype(
+      multiply(sin(astype(index, float32, stream), stream), array(3.0f), stream),
+      bfloat16, stream);
+  const auto odd = astype(reshape(sin(arange(0, 39, float32, stream), stream), {3, 13}, stream), bfloat16, stream);
+  eval({x, up, odd});
+  sync_stream(stream);
+
+  enum Kind { Gelu, GateUp, UpGate, KeepClip, OtherCubic, OtherBound, OddSize };
+  auto build = [&](Kind kind) {
+    const auto bf = [](float value) { return array(value, bfloat16); };
+    const array& g = kind == OddSize ? odd : x;
+    const auto t = clip(
+        g, bf(-10.0f), bf(kind == OtherBound ? 3.0f : 10.0f), stream);
+    const auto cube = multiply(
+        bf(kind == OtherCubic ? 0.01f : 0.044715f),
+        power(t, bf(3.0f), stream), stream);
+    const auto u = add(bf(1.0f),
+        tanh(multiply(bf(0.7978845608f), add(t, cube, stream), stream), stream),
+        stream);
+    const auto v = stop_gradient(u, stream);
+    const auto gelu = add(
+        multiply(multiply(bf(0.5f), g, stream), v, stream),
+        multiply(multiply(bf(0.5f), t, stream), subtract(u, v, stream), stream),
+        stream);
+    std::vector<array> out{
+        kind == GateUp     ? multiply(gelu, up, stream)
+            : kind == UpGate ? multiply(up, gelu, stream)
+                             : gelu};
+    if (kind == KeepClip) {
+      out.push_back(t);
+    }
+    return out;
+  };
+  auto run = [&](Kind kind, const char* flag) {
+    setenv("MLX_OMARCHY_GEGLU_FUSION", flag, 1);
+    omarchy::env_note_eval();
+    auto out = build(kind);
+    const auto before = counters().vk_compute_dispatches.load();
+    eval(out);
+    sync_stream(stream);
+    return std::make_pair(out, counters().vk_compute_dispatches.load() - before);
+  };
+  // One word for every NaN: the separate kernels do not agree on its payload.
+  auto words = [&](const array& a) {
+    return where(isnan(a, stream), array(uint16_t{0x7FC0}, uint16),
+        view(a, uint16, stream), stream);
+  };
+  for (Kind kind : {Gelu, GateUp, UpGate, KeepClip, OtherCubic, OtherBound, OddSize}) {
+    auto [separate, off] = run(kind, "0");
+    for (int pass = 0; pass < 2; ++pass) { // the second pass replays the cached plan
+      auto [folded, on] = run(kind, "1");
+      INFO("kind ", int(kind), " pass ", pass, " dispatches ", off, " ", on);
+      CHECK_GT(off, 1u);
+      CHECK_EQ(on, kind <= UpGate ? 1u : off);
+      REQUIRE_EQ(folded.size(), separate.size());
+      for (size_t i = 0; i < folded.size(); ++i) {
+        expect_bit_exact(words(separate[i]), words(folded[i]), stream);
+      }
+    }
+  }
+  if (old_flag) {
+    setenv("MLX_OMARCHY_GEGLU_FUSION", restore.c_str(), 1);
+  } else {
+    unsetenv("MLX_OMARCHY_GEGLU_FUSION");
+  }
+}
+
 TEST_CASE("eager q4 decode gemv swiglu epilogue env gate off keeps the chain") {
   if (!compute_available()) {
     return;
