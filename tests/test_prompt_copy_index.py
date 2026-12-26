@@ -62,6 +62,15 @@ class TestPromptCopyIndex(unittest.TestCase):
                             copy.append(stream[i])
                             tokens.append(stream[i])
 
+    def test_long_match_can_beat_a_newer_partial_match(self):
+        long = list(range(50000, 50040))
+        near = [1] + long[-21:]
+        for maximum, expected in ((3, [101]), (21, [101]), (22, [100]), (40, [100]), (90, [100])):
+            tokens = long + [100] + near + [101] + long
+            self.assertEqual(PromptCopy(tokens, 3, maximum).propose(1), expected)
+            tokens = long + [100] + long + [101] + long
+            self.assertEqual(PromptCopy(tokens, 3, maximum).propose(1), [101])
+
     def test_evicts_old_suffix_and_prefers_latest_exact_tie(self):
         tokens = [42, 1, 2, 100, 0, 1, 2, 101, 0, 1, 2, 102,
                   0, 1, 2, 103, 42, 1, 2, 104, 42, 1, 2, 105, 42, 1, 2]

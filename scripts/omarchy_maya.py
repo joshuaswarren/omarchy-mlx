@@ -42,29 +42,45 @@ class PromptCopy:
         end = len(self.tokens)
         if end >= self.minimum:
             key = tuple(self.tokens[-self.minimum:])
-            positions = self.ends.setdefault(key, [])
-            if len(positions) == 4:
-                positions.pop(0)
-            positions.append(end)
+            positions = self.ends.get(key)
+            if positions is None:
+                self.ends[key] = [end]
+            else:
+                if len(positions) == 4:
+                    positions.pop(0)
+                positions.append(end)
         self.tokens.append(token)
 
     def propose(self, count):
         tokens = self.tokens
-        if count <= 0 or len(tokens) <= self.minimum:
+        minimum = self.minimum
+        if count <= 0 or len(tokens) <= minimum:
             return []
-        best, length = 0, 0
-        for end in reversed(self.ends.get(tuple(tokens[-self.minimum:]), ())):
-            n = self.minimum
-            limit = min(end, self.maximum)
+        positions = self.ends.get(tuple(tokens[-minimum:]))
+        if not positions:
+            return []
+
+        best, length = positions[-1], minimum
+        maximum = self.maximum
+        for end in reversed(positions):
+            limit = maximum if end >= maximum else end
+            if limit <= length or tokens[end - length - 1] != tokens[-length - 1]:
+                continue
+            if length > minimum and tokens[end - length:end - minimum] != tokens[-length:-minimum]:
+                continue
+            n = length + 1
+            if limit - n >= 8:
+                if tokens[end - limit:end - n] == tokens[-limit:-n]:
+                    n = limit
+                else:
+                    while limit - n >= 8 and tokens[end - n - 8:end - n] == tokens[-n - 8:-n]:
+                        n += 8
             while n < limit and tokens[end - n - 1] == tokens[-n - 1]:
                 n += 1
-            if n > length:
-                best, length = end, n
-                # Positions run newest first. No older hit can beat this
-                # length, and a tie cannot replace the newer winner.
-                if length == self.maximum:
-                    break
-        return tokens[best:best + count] if length else []
+            best, length = end, n
+            if n == maximum:
+                break
+        return tokens[best:best + count]
 
 
 def add_options(parser):
