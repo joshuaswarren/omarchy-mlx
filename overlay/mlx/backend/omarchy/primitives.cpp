@@ -29627,9 +29627,10 @@ void GatedDeltaUpdate::eval_gpu(
     fused_ready = fused_ready &&
         (beta.dtype() == bfloat16 || beta.dtype() == float32);
   }
+  const bool channel_decay = !raw_gates_mode && g.ndim() == 4;
   bool decode_shape = fused_ready && T == 1 && !product &&
       (raw_gates_mode ||
-       (g.dtype() == bfloat16 && beta.dtype() == bfloat16));
+       (!channel_decay && g.dtype() == bfloat16 && beta.dtype() == bfloat16));
   // compute_g produces float32 gates (exp of f32), so the fused path
   // takes g in f32 or bf16; the shader selects by flag bit2. Raw-gates
   // mode carries no precomputed g.
@@ -29641,8 +29642,12 @@ void GatedDeltaUpdate::eval_gpu(
   // token axis (one workgroup per head, sequential scan; state rides hf).
   // g is [B,T,H] (scalar decay) or [B,T,H,Dk] (per-channel decay; the
   // kernel takes a push-constant flag).
-  bool prefill_shape = !raw_gates_mode && fused_ready && (T > 1 || product) &&
-      (g.ndim() == 3 || g.ndim() == 4) &&
+  // Ling/KDA uses a decay per key channel even at T=1. The scalar
+  // decode kernel cannot read that gate; the serial scan can process
+  // one token directly with its f32 gate and beta. Its grid is B=1.
+  bool prefill_shape = !raw_gates_mode && fused_ready &&
+      (T > 1 || product || (channel_decay && B == 1)) &&
+      (g.ndim() == 3 || channel_decay) &&
       (product || outputs.at(0).shape() == v.shape());
   if (decode_shape || prefill_shape) {
     // Strided inputs (in-model callers pass v sliced from a fused qkv

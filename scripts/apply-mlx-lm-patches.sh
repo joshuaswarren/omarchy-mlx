@@ -823,6 +823,17 @@ apply mlx-lm-inkling2-prefill-tiling.patch
 # common-script DraftVocabulary, and fixed-block binary plain-decode gate.
 apply mlx-lm-inkling2-dflash2.patch
 apply mlx-lm-dflash2-tree.patch
+# Ling-3.3-flash uses the Bailing KDA model delivered on the 0.32 line.
+# Register the in-tree text decoder under the release's model_type.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" && -f "$SITE/mlx_lm/models/bailing_moe_v3.py" &&
+      ! -e "$SITE/mlx_lm/models/bailing_moe_v3_vl/__init__.py" ]]; then
+  LING_MODEL="$SITE/mlx_lm/models/bailing_moe_v3_vl.py"
+  if [[ ! -e "$LING_MODEL" ]] || grep -q 'inclusionAI/Ling-3.3-flash (Bailing MoE V3.3)' "$LING_MODEL"; then
+    cp "$ROOT/omarchy_mlx/ling33_csa.py" "$SITE/mlx_lm/models/ling33_csa.py"
+    cp "$ROOT/omarchy_mlx/ling33-csa-license.txt" "$SITE/mlx_lm/models/ling33_csa.LICENSE"
+    cp "$ROOT/omarchy_mlx/ling33.py" "$LING_MODEL"
+  fi
+fi
 # Keep request policies shared between the two generator APIs.
 cp "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
    "$ROOT/scripts/omarchy_drafter.py" "$SITE/mlx_lm/"

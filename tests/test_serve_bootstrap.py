@@ -461,6 +461,10 @@ class PatchFetchTests(unittest.TestCase):
             fetched32 = {p.name for p in (prefix / "patches" / "mlx-lm-0.32").iterdir()}
             self.assertIn("mlx-lm-greedy-prune.patch", fetched32)
             self.assertEqual(only_032 - fetched32, set())
+            # The Ling registry entry imports the sibling CSA module on
+            # mlx-lm 0.32; a piped install must fetch both source assets.
+            for module in ("ling33.py", "ling33_csa.py", "ling33-csa-license.txt"):
+                self.assertTrue((prefix / "omarchy_mlx" / module).is_file(), module)
 
 
 if __name__ == "__main__":

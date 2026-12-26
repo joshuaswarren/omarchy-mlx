@@ -3708,6 +3708,65 @@ TEST_CASE("sdpa bf16 fast scale==1.0 stays bit-identical to the pre-fix alpha==1
   CHECK_EQ(digest, 0xf1f70dbd2f2be747ull);
 }
 
+TEST_CASE("Ling KDA single-token Vulkan scan preserves per-channel decay") {
+  if (!compute_available()) {
+    REQUIRE(std::getenv("LING33_REQUIRE_GPU") == nullptr);
+    return;
+  }
+  const auto stream = gpu_stream();
+  auto& encoder = omarchy::get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16) {
+    REQUIRE(std::getenv("LING33_REQUIRE_GPU") == nullptr);
+    return;
+  }
+  constexpr int heads = 2, width = 128;
+  const Shape qshape{1, 1, heads, width};
+  const Shape state_shape{1, heads, width, width};
+  std::vector<float> q_values(heads * width, 0.0f);
+  std::vector<float> decay(heads * width, 0.125f);
+  for (int h = 0; h < heads; ++h) {
+    q_values[h * width] = 1.0f;
+    q_values[h * width + 1] = 1.0f;
+    decay[h * width] = h == 0 ? 0.25f : 0.5f;
+    decay[h * width + 1] = h == 0 ? 0.5f : 1.0f;
+  }
+  auto q = astype(array(q_values.data(), qshape, float32), bfloat16, stream);
+  auto zeros_qkv = zeros(qshape, bfloat16, stream);
+  auto state = ones(state_shape, float32, stream);
+  for (Dtype gate_type : {float32, bfloat16}) {
+    CAPTURE(gate_type);
+    auto g = astype(array(decay.data(), qshape, float32), gate_type, stream);
+    auto beta = ones({1, 1, heads}, gate_type, stream);
+    eval({q, zeros_qkv, state, g, beta});
+    encoder.synchronize();
+    auto result = fast::gated_delta_update(
+        q, zeros_qkv, zeros_qkv, g, beta, state,
+        std::nullopt, std::nullopt, false, stream);
+    eval(result);
+    encoder.synchronize();
+    if (!fast::GatedDeltaUpdate::use_fallback(heads, width, heads, width, false, stream, false, 1)) {
+      const auto dispatched = omarchy::trace::counters().last_dispatched_kernel.load();
+      CHECK((dispatched == static_cast<int>(omarchy::ComputeKernel::GatedDeltaPrefillBF16) ||
+             dispatched == static_cast<int>(omarchy::ComputeKernel::GatedDeltaPrefillLegacyBF16)));
+    }
+
+    // k=v=0 gives exactly state*=g followed by the q readout. Values are
+    // dyadic, so this catches either head-scalar gating or a stride error
+    // without making the test depend on BF16/F32 reduction roundoff.
+    const auto y = flat(result[0], stream);
+    const auto h_next = flat(result[1], stream);
+    for (int h = 0; h < heads; ++h) {
+      for (int dv = 0; dv < width; ++dv) {
+        CHECK_EQ(y[h * width + dv], h == 0 ? 0.75f : 1.5f);
+        for (int dk : {0, 1, width - 1}) {
+          CHECK_EQ(h_next[(h * width + dv) * width + dk], decay[h * width + dk]);
+        }
+      }
+    }
+  }
+}
+
 TEST_CASE("sdpa and gated delta gradients hold the zero CPU dispatch contract") {
   if (!compute_available()) {
     return;

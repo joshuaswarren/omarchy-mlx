@@ -96,6 +96,17 @@ def test_full_series_applies(venv):
     assert r.returncode == 0, f"series failed on mlx-lm {version}:\n{detail}"
     expected_series = "patches/mlx-lm-0.32" if version == "0.32.0" else "patches"
     assert f"mlx-lm patch series: {expected_series}" in r.stdout
+    models = venv_root / "lib" / "python3.11" / "site-packages" / "mlx_lm" / "models"
+    assets = {
+        "bailing_moe_v3_vl.py": "ling33.py",
+        "ling33_csa.py": "ling33_csa.py",
+        "ling33_csa.LICENSE": "ling33-csa-license.txt",
+    }
+    for installed, source in assets.items():
+        if version == "0.32.0":
+            assert (models / installed).read_bytes() == (REPO / "omarchy_mlx" / source).read_bytes()
+        else:
+            assert not (models / installed).exists()
 
 
 def test_second_run_is_idempotent(venv):
