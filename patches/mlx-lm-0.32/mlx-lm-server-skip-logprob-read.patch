@@ -10,7 +10,11 @@
  import pickle
  import platform
  import socket
-@@ -48,6 +49,15 @@
+@@ -30,2 +31,3 @@
+ import mlx.core as mx
++import numpy as np
+ from huggingface_hub import scan_cache_dir
+@@ -48,6 +50,15 @@
      sharded_load,
  )
  
@@ -26,7 +30,7 @@
  
  def get_system_fingerprint():
      gpu_arch = mx.device_info()["architecture"]
-@@ -230,9 +240,9 @@
+@@ -230,9 +241,9 @@
  class Response:
      text: str
      token: int
@@ -38,7 +42,24 @@
  
  
  class TimeBudget:
-@@ -754,6 +764,13 @@
+@@ -418,6 +429,16 @@
+     """Returns info dicts for the top `top_n` tokens from `logprobs`"""
+     if top_n <= 0:
+         return ()
++    if top_n == 1 and mx.default_device() == mx.cpu:
++        # A single unique winner does not need a vocabulary-size partition
++        # or index buffer. Use the CPU buffer directly; widening half types
++        # to float32 is exact. Ties keep upstream's partition ordering.
++        row = np.asarray(logprobs.astype(mx.float32))
++        index = int(row.argmax())
++        value = row[index]
++        if np.count_nonzero(row == value) == 1:
++            token = tokenizer.convert_ids_to_tokens([index])[0]
++            return ({"id": index, "token": token, "logprob": float(value)},)
+     sorted_indices = mx.argpartition(-logprobs, kth=top_n - 1)
+     top_indices = sorted_indices[:top_n].tolist()
+     top_probs = logprobs[top_indices].tolist()
+@@ -754,6 +775,13 @@
                          "detokenizer": current_tokenizer.detokenizer,
                          "segment_types": segment_types[::-1],
                          "top_logprobs": args.top_logprobs,
@@ -52,7 +73,7 @@
                      }
                      # just making sure we don't leave a reference around
                      del cache
-@@ -863,7 +880,13 @@
+@@ -863,7 +891,13 @@
                              Response(
                                  text,
                                  r.token,
@@ -67,7 +88,7 @@
                                  r.finish_reason,
                                  _format_top_logprobs(
                                      r.logprobs,
-@@ -939,6 +962,12 @@
+@@ -939,6 +973,12 @@
              # Make the sampler and logit processor
              sampler = _make_sampler(args, tokenizer)
              logits_processors = _make_logits_processors(args)
@@ -80,7 +101,7 @@
  
              # Load the KV cache
              self._log_cache_stats()
-@@ -982,7 +1011,7 @@
+@@ -982,7 +1022,7 @@
                      Response(
                          gen.text,
                          gen.token,

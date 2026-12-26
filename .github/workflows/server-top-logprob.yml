@@ -1,0 +1,35 @@
+name: Server top-logprob parity
+
+on:
+  push:
+    branches: [main]
+    paths: &logprob-paths
+      - 'patches/mlx-lm-0.32/mlx-lm-server-skip-logprob-read.patch'
+      - 'scripts/bench_server_top_logprob.py'
+      - 'tests/test_server_top_logprob.py'
+      - '.github/workflows/server-top-logprob.yml'
+  pull_request:
+    paths: *logprob-paths
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-parity:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      OMP_NUM_THREADS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install pinned binary wheels and pristine server fixture
+        run: |
+          python -m pip install --only-binary=:all: 'mlx[cpu]==0.32.4' numpy==2.4.6 pytest==9.2.0
+          python -m pip install --only-binary=:all: --no-deps mlx-lm==0.32.0
+      - name: Check packaged formatter parity and dispatch
+        run: |
+          python -c 'import mlx.core, numpy'
+          python -m pytest -q tests/test_server_top_logprob.py
