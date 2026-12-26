@@ -1,0 +1,706 @@
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -1288,14 +1288,20 @@
+             return cache
+ 
+         for e in range(n_state):
+-            c_init = next(iter(c[e] for c in caches if c[e] is not None))
+-            shape = list(c_init.shape)
+-            shape[0] = B
+-            cache[e] = mx.zeros(shape, c_init.dtype)
+-            for i in range(B):
+-                if caches[i][e] is None:
+-                    continue
+-                cache[e][i : i + 1] = caches[i][e]
++            c_init = next((c[e] for c in caches if c[e] is not None), None)
++            if c_init is None:
++                continue
++            if B == 1:
++                cache[e] = copy.copy(caches[0][e])
++                continue
++            zero_shape = (1,) + c_init.shape[1:]
++            cache[e] = mx.concatenate(
++                [
++                    c[e] if c[e] is not None else mx.zeros(zero_shape, c_init.dtype)
++                    for c in caches
++                ],
++                axis=0,
++            )
+         return cache
+ 
+     def empty(self):
+@@ -1878,18 +1884,37 @@
+ 
+         padding = [max_length - l for l in lengths]
+         B = len(caches)
+-        H = max(c.keys.shape[1] for c in caches if c.keys is not None)
+-        Dk = max(c.keys.shape[3] for c in caches if c.keys is not None)
+-        Dv = max(c.values.shape[3] for c in caches if c.values is not None)
+-        dt = next(iter(c.keys.dtype for c in caches if c.keys is not None))
+-
+-        keys = mx.zeros((B, H, max_length, Dk), dtype=dt)
+-        values = mx.zeros((B, H, max_length, Dv), dtype=dt)
+-        for i, (p, c) in enumerate(zip(padding, caches)):
+-            if c.keys is None:
+-                continue
+-            keys[i : i + 1, :, p : p + c.offset] = c.keys[..., : c.offset, :]
+-            values[i : i + 1, :, p : p + c.offset] = c.values[..., : c.offset, :]
++
++        def _kv_slice(c, length):
++            if getattr(c, "prefix_keys", None) is not None:
++                return c.keys_and_values()
++            return c.keys[..., :length, :], c.values[..., :length, :]
++
++        if B == 1:
++            keys, values = _kv_slice(caches[0], lengths[0])
++        else:
++            H = max(c.keys.shape[1] for c in caches if c.keys is not None)
++            Dk = max(c.keys.shape[3] for c in caches if c.keys is not None)
++            Dv = max(c.values.shape[3] for c in caches if c.values is not None)
++            dt = next(iter(c.keys.dtype for c in caches if c.keys is not None))
++
++            key_rows = []
++            val_rows = []
++            for p, l, c in zip(padding, lengths, caches):
++                if c.keys is None or l == 0:
++                    key_rows.append(mx.zeros((1, H, max_length, Dk), dtype=dt))
++                    val_rows.append(mx.zeros((1, H, max_length, Dv), dtype=dt))
++                    continue
++                k, v = _kv_slice(c, l)
++                if p > 0:
++                    pad = [(0, 0), (0, 0), (p, 0), (0, 0)]
++                    k = mx.pad(k, pad)
++                    v = mx.pad(v, pad)
++                key_rows.append(k)
++                val_rows.append(v)
++
++            keys = mx.concatenate(key_rows, axis=0)
++            values = mx.concatenate(val_rows, axis=0)
+ 
+         cache = cls(padding)
+         cache.keys = keys
+@@ -2339,23 +2364,40 @@
+ 
+         padding = [max_length - l for l in lengths]
+         B = len(caches)
+-        H = max(c.keys.shape[1] for c in caches if c.keys is not None)
+-        Dk = max(c.keys.shape[3] for c in caches if c.keys is not None)
+-        Dv = max(c.values.shape[3] for c in caches if c.values is not None)
+-        dt = next(iter(c.keys.dtype for c in caches if c.keys is not None))
+-
+-        keys = mx.zeros((B, H, max_length, Dk), dtype=dt)
+-        values = mx.zeros((B, H, max_length, Dv), dtype=dt)
+-        for i, (p, l, c) in enumerate(zip(padding, lengths, caches)):
+-            if c.keys is None:
+-                continue
+-            keys[i : i + 1, :, p : p + l] = c._temporal_order(c.keys)[..., -l:, :]
+-            values[i : i + 1, :, p : p + l] = c._temporal_order(c.values)[..., -l:, :]
++        if B == 1:
++            c = caches[0]
++            l = lengths[0]
++            keys = c._temporal_order(c.keys)[..., -l:, :]
++            values = c._temporal_order(c.values)[..., -l:, :]
++        else:
++            H = max(c.keys.shape[1] for c in caches if c.keys is not None)
++            Dk = max(c.keys.shape[3] for c in caches if c.keys is not None)
++            Dv = max(c.values.shape[3] for c in caches if c.values is not None)
++            dt = next(iter(c.keys.dtype for c in caches if c.keys is not None))
++
++            key_rows = []
++            val_rows = []
++            for p, l, c in zip(padding, lengths, caches):
++                if c.keys is None or l == 0:
++                    key_rows.append(mx.zeros((1, H, max_length, Dk), dtype=dt))
++                    val_rows.append(mx.zeros((1, H, max_length, Dv), dtype=dt))
++                    continue
++                k = c._temporal_order(c.keys)[..., -l:, :]
++                v = c._temporal_order(c.values)[..., -l:, :]
++                if p > 0:
++                    pad = [(0, 0), (0, 0), (p, 0), (0, 0)]
++                    k = mx.pad(k, pad)
++                    v = mx.pad(v, pad)
++                key_rows.append(k)
++                val_rows.append(v)
++
++            keys = mx.concatenate(key_rows, axis=0)
++            values = mx.concatenate(val_rows, axis=0)
+ 
+         cache = cls(caches[0].max_size, padding)
+         cache.keys = keys
+         cache.values = values
+-        cache.offset = mx.array(offsets)
++        cache._set_offset(mx.array(offsets), list(offsets))
+         cache._idx = keys.shape[2]
+         cache._offset = keys.shape[2]
+ 
+@@ -2517,27 +2559,115 @@
+         prompt_cache: List[Any]
+         nbytes: int
+         cache_type: str
++        entry_id: int = 0
++
++    @staticmethod
++    def _copy_array_tree(x, array_type):
++        if x is None:
++            return None
++        if array_type is not None and isinstance(x, array_type):
++            return copy.copy(x)
++        if isinstance(x, tuple):
++            return tuple(
++                LRUPromptCache._copy_array_tree(v, array_type) for v in x
++            )
++        if isinstance(x, list):
++            return [LRUPromptCache._copy_array_tree(v, array_type) for v in x]
++        return copy.deepcopy(x)
++
++    @staticmethod
++    def _clone_cache_layer(c):
++        g = globals()
++        mx_mod = g.get("mx")
++        array_type = None if mx_mod is None else getattr(mx_mod, "array", None)
++        if array_type is None:
++            return copy.deepcopy(c)
++        cls = type(c)
++        if cls is g.get("KVCache"):
++            out = cls.__new__(cls)
++            out.__dict__.update(c.__dict__)
++            out.keys = LRUPromptCache._copy_array_tree(c.keys, array_type)
++            out.values = LRUPromptCache._copy_array_tree(c.values, array_type)
++            out.prefix_keys = LRUPromptCache._copy_array_tree(
++                c.prefix_keys, array_type
++            )
++            out.prefix_values = LRUPromptCache._copy_array_tree(
++                c.prefix_values, array_type
++            )
++            return out
++        if cls is g.get("RotatingKVCache") or cls is g.get("QuantizedKVCache"):
++            out = cls.__new__(cls)
++            out.__dict__.update(c.__dict__)
++            out.keys = LRUPromptCache._copy_array_tree(c.keys, array_type)
++            out.values = LRUPromptCache._copy_array_tree(c.values, array_type)
++            return out
++        if cls is g.get("ArraysCache"):
++            out = cls.__new__(cls)
++            out.__dict__.update(c.__dict__)
++            out.cache = [
++                LRUPromptCache._copy_array_tree(x, array_type) for x in c.cache
++            ]
++            out._left_padding = LRUPromptCache._copy_array_tree(
++                c._left_padding, array_type
++            )
++            out.lengths = LRUPromptCache._copy_array_tree(c.lengths, array_type)
++            lp = c.left_padding_list
++            out.left_padding_list = None if lp is None else list(lp)
++            return out
++        if cls is g.get("CacheList"):
++            return cls(*(LRUPromptCache._clone_cache_layer(sub) for sub in c.caches))
++        return copy.deepcopy(c)
++
++    @classmethod
++    def _clone_prompt_cache(cls, prompt_cache):
++        return [cls._clone_cache_layer(c) for c in prompt_cache]
+ 
+     class CacheOrder:
+         def __init__(self, ordering: Optional[List[str]] = None):
+             self._ordering = (
+                 ["assistant", "user", "system"] if ordering is None else ordering
+             )
+-            self._lrus = {k: deque() for k in self._ordering}
++            # Insertion-ordered dict keyed by monotonic entry_id gives O(1)
++            # push, touch (move-to-end), remove, and pop-oldest without hashing
++            # or comparing 32K-token lists.
++            self._lrus = {k: {} for k in self._ordering}
++            self._next_anon_id = -1
+ 
+         def __len__(self):
+             return sum(len(lru) for lru in self._lrus.values())
+ 
++        def push_entry(
++            self,
++            entry_id: int,
++            model: Any,
++            tokens: List[Any],
++            cache_type: str = "assistant",
++        ):
++            self._lrus[cache_type][entry_id] = (model, tokens)
++
++        def touch_entry(self, entry_id: int, cache_type: str):
++            lru = self._lrus.get(cache_type)
++            if lru is not None and entry_id in lru:
++                lru[entry_id] = lru.pop(entry_id)
++
++        def remove_entry(self, entry_id: int, cache_type: str):
++            lru = self._lrus.get(cache_type)
++            if lru is not None:
++                lru.pop(entry_id, None)
++
+         def push(self, model: Any, tokens: List[Any], cache_type: str = "assistant"):
+-            self._lrus[cache_type].append((model, tokens))
++            eid = self._next_anon_id
++            self._next_anon_id -= 1
++            self._lrus[cache_type][eid] = (model, tokens)
+ 
+         def remove(self, model: Any, tokens: List[Any]):
++            target = (model, tokens)
+             for cache_type in self._ordering:
+-                try:
+-                    self._lrus[cache_type].remove((model, tokens))
+-                    break
+-                except ValueError:
+-                    pass
++                lru = self._lrus[cache_type]
++                for eid, pair in lru.items():
++                    if pair == target:
++                        del lru[eid]
++                        return
+ 
+         def pop(self):
+             i = 0
+@@ -2545,9 +2675,9 @@
+                 lru_a = self._lrus[self._ordering[i]]
+                 lru_b = self._lrus[self._ordering[i + 1]]
+                 if lru_a and len(lru_a) >= len(lru_b):
+-                    return lru_a.popleft()
++                    return lru_a.pop(next(iter(lru_a)))
+                 i += 1
+-            return lru_b.popleft()
++            return lru_b.pop(next(iter(lru_b)))
+ 
+     def __init__(self, max_size: int = 10, max_bytes: int = 1 << 63):
+         self.max_size = max_size
+@@ -2556,6 +2686,7 @@
+         self._lru = LRUPromptCache.CacheOrder()
+         self._n_bytes = 0
+         self._n_bytes_by_type = {k: 0 for k in self._lru._ordering}
++        self._next_id = 1
+ 
+     def __len__(self):
+         return len(self._lru)
+@@ -2564,17 +2695,28 @@
+     def nbytes(self):
+         return self._n_bytes
+ 
++    def touch_exact(self, model: Any, tokens: List[int]) -> bool:
++        """Refresh LRU recency if an exact entry is cached, without cloning KV."""
++        try:
++            cache_entry = self._trie.get(model, tokens)
++        except KeyError:
++            return False
++        self._lru.touch_entry(cache_entry.entry_id, cache_entry.cache_type)
++        return True
++
+     def fetch_nearest_cache(self, model: Any, tokens: List[int]):
+         result = self._trie.search(model, tokens)
+         if result.exact is not None:
+             cache_entry = self._trie.get(result.model, result.exact)
+-            return copy.deepcopy(cache_entry.prompt_cache), []
++            self._lru.touch_entry(cache_entry.entry_id, cache_entry.cache_type)
++            return self._clone_prompt_cache(cache_entry.prompt_cache), []
+ 
+         short_length = len(result.shorter) if result.shorter is not None else 0
+         if result.longer is not None and result.common_prefix > short_length:
+             cache_entry = self._trie.get(result.model, result.longer)
+             if can_trim_prompt_cache(cache_entry.prompt_cache):
+-                cache = copy.deepcopy(cache_entry.prompt_cache)
++                self._lru.touch_entry(cache_entry.entry_id, cache_entry.cache_type)
++                cache = self._clone_prompt_cache(cache_entry.prompt_cache)
+                 prefix = min(len(tokens) - 1, result.common_prefix)
+                 num_to_trim = len(result.longer) - prefix
+                 trim_prompt_cache(cache, num_to_trim)
+@@ -2582,7 +2724,11 @@
+ 
+         if short_length > 0:
+             cache_entry = self._trie.get(result.model, result.shorter)
+-            return copy.deepcopy(cache_entry.prompt_cache), tokens[short_length:]
++            self._lru.touch_entry(cache_entry.entry_id, cache_entry.cache_type)
++            return (
++                self._clone_prompt_cache(cache_entry.prompt_cache),
++                tokens[short_length:],
++            )
+ 
+         return None, tokens
+ 
+@@ -2593,11 +2739,27 @@
+         prompt_cache: List[Any],
+         *,
+         cache_type: str = "assistant",
++        max_bytes: Optional[int] = None,
+     ):
+-        # Make the cache entry
+-        entry = LRUPromptCache.CacheEntry(
+-            prompt_cache, sum(c.nbytes for c in prompt_cache), cache_type
++        byte_limit = (
++            self.max_bytes
++            if max_bytes is None
++            else min(self.max_bytes, max(0, max_bytes))
+         )
++        nbytes = sum(c.nbytes for c in prompt_cache)
++
++        # Refuse disabled caches or single entries larger than the byte budget
++        # before mutating the trie, so one oversized completion never evicts
++        # every warm shared prefix to zero.
++        if self.max_size <= 0 or byte_limit <= 0 or nbytes > byte_limit:
++            if self._n_bytes > byte_limit:
++                self.trim_to(n_bytes=byte_limit)
++            return
++
++        # Make the cache entry
++        entry_id = self._next_id
++        self._next_id += 1
++        entry = LRUPromptCache.CacheEntry(prompt_cache, nbytes, cache_type, entry_id)
+ 
+         # Insert into the trie and update the byte counter and lru position
+         self._n_bytes += entry.nbytes
+@@ -2606,28 +2768,28 @@
+         if prev is not None:
+             self._n_bytes -= prev.nbytes
+             self._n_bytes_by_type[prev.cache_type] -= prev.nbytes
+-            self._lru.remove(model, tokens)
+-        self._lru.push(model, tokens, cache_type)
++            self._lru.remove_entry(prev.entry_id, prev.cache_type)
++        self._lru.push_entry(entry_id, model, tokens, cache_type)
+ 
+         # If it is a trimmable cache remove all prefixes cause they just take
+         # space
+         if can_trim_prompt_cache(prompt_cache):
+-            for prefix_len, entry in self._trie.pop_prefixes(model, tokens):
+-                self._n_bytes -= entry.nbytes
+-                self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
+-                self._lru.remove(model, tokens[:prefix_len])
++            for _prefix_len, popped in self._trie.pop_prefixes(model, tokens):
++                self._n_bytes -= popped.nbytes
++                self._n_bytes_by_type[popped.cache_type] -= popped.nbytes
++                self._lru.remove_entry(popped.entry_id, popped.cache_type)
+ 
+         # Ensure we match the constraints
+-        if len(self._lru) > self.max_size:
+-            model, tokens = self._lru.pop()
+-            entry = self._trie.pop(model, tokens)
+-            self._n_bytes -= entry.nbytes
+-            self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
+-        while self._n_bytes > self.max_bytes:
+-            model, tokens = self._lru.pop()
+-            entry = self._trie.pop(model, tokens)
+-            self._n_bytes -= entry.nbytes
+-            self._n_bytes_by_type[entry.cache_type] -= entry.nbytes
++        while len(self._lru) > self.max_size:
++            evict_model, evict_tokens = self._lru.pop()
++            evicted = self._trie.pop(evict_model, evict_tokens)
++            self._n_bytes -= evicted.nbytes
++            self._n_bytes_by_type[evicted.cache_type] -= evicted.nbytes
++        while self._n_bytes > byte_limit:
++            evict_model, evict_tokens = self._lru.pop()
++            evicted = self._trie.pop(evict_model, evict_tokens)
++            self._n_bytes -= evicted.nbytes
++            self._n_bytes_by_type[evicted.cache_type] -= evicted.nbytes
+ 
+     def trim_to(
+         self, *, n_sequences: Optional[int] = None, n_bytes: Optional[int] = None
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -2100,6 +2100,8 @@
+         prompt_cache: Optional[List[Any]]
+         all_tokens: Optional[List[int]]
+ 
++    extract_finished_caches: bool = True
++
+     def __init__(
+         self,
+         model: nn.Module,
+@@ -2331,7 +2333,11 @@
+                         token=tokens[i],
+                         logprobs=logprobs[i],
+                         finish_reason=finish_reason,
+-                        prompt_cache=self.extract_cache(i),
++                        prompt_cache=(
++                            self.extract_cache(i)
++                            if self.extract_finished_caches
++                            else None
++                        ),
+                         all_tokens=self.tokens[i],
+                     )
+                 )
+@@ -2420,6 +2426,7 @@
+             prefill_step_size=prefill_step_size,
+         )
+         self._generation_batch = GenerationBatch.empty(self.model, self.sampler)
++        self._extract_finished_caches = True
+         self._unprocessed_sequences = deque()
+         self._currently_processing = []
+ 
+@@ -2431,6 +2438,15 @@
+     def stream(self):
+         return self._stream
+ 
++    @property
++    def extract_finished_caches(self) -> bool:
++        return self._extract_finished_caches
++
++    @extract_finished_caches.setter
++    def extract_finished_caches(self, value: bool):
++        self._extract_finished_caches = bool(value)
++        self._generation_batch.extract_finished_caches = self._extract_finished_caches
++
+     def close(self):
+         if self._old_wired_limit is not None:
+             mx.synchronize(self._stream)
+@@ -2687,6 +2703,7 @@
+             progress = [(self._currently_processing[i][2],) * 2 for i in split]
+             self._currently_processing = [self._currently_processing[i] for i in keep]
+             gen_batch = self._prompt_batch.split(split).generate(last_inputs)
++            gen_batch.extract_finished_caches = self._extract_finished_caches
+             for i, p in enumerate(progress):
+                 prompt_responses.append(
+                     PromptProcessingBatch.Response(
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -1361,6 +1361,45 @@
+         batch_results = {}
+ 
+         unprocessed_requests = []
++        _cache_is_lru = hasattr(self.prompt_cache, "touch_exact")
++        _seg_priority = {"system": 0, "user": 1, "assistant": 2}
++
++        def _cache_disabled():
++            return _cache_is_lru and (
++                self.prompt_cache.max_size <= 0 or self.prompt_cache.max_bytes <= 0
++            )
++
++        def _idle_budget(active_bytes):
++            total_bytes = self.model_provider.cli_args.prompt_cache_bytes
++            max_bytes = getattr(self.prompt_cache, "max_bytes", 1 << 63)
++            if total_bytes is None:
++                return max_bytes
++            return max(0, min(max_bytes, total_bytes - active_bytes))
++
++        def _estimate_row_nbytes(batch_cache, idx, batch_size):
++            if batch_size <= 0:
++                return 0
++            est = 0
++            for layer in batch_cache:
++                if layer is None:
++                    continue
++                sub = getattr(layer, "caches", None)
++                if sub is not None:
++                    est += _estimate_row_nbytes(sub, idx, batch_size)
++                    continue
++                nb = getattr(layer, "nbytes", 0)
++                if nb <= 0:
++                    continue
++                keys = getattr(layer, "keys", None)
++                lp = getattr(layer, "left_padding_list", None)
++                if keys is not None and hasattr(layer, "_idx") and lp is not None:
++                    cap = keys.shape[2]
++                    if cap > 0 and idx < len(lp):
++                        live = max(0, layer._idx - max(0, lp[idx]))
++                        est += (nb // batch_size) * live // cap
++                        continue
++                est += nb // batch_size
++            return est
+ 
+         def get_next_request(timeout=None):
+             if unprocessed_requests:
+@@ -1493,6 +1532,8 @@
+                         prefill_step_size=self.cli_args.prefill_step_size,
+                         stream=generation_stream,
+                     )
++                    if _cache_disabled():
++                        batch_generator.extract_finished_caches = False
+                     unprocessed_requests.append((rqueue, request, args))
+                     continue
+ 
+@@ -1548,8 +1589,100 @@
+                         and not r.end_of_prompt
+                         and batch_results[r.uid]["segment_types"]
+                     ]
++                    eos_seg_types = {
++                        uid: batch_results[uid]["segment_types"].pop()
++                        for uid in eos_ids
++                    }
++                    extract_ids = eos_ids
++                    total_budget = self.model_provider.cli_args.prompt_cache_bytes
++                    idle_budget = None
++                    if not eos_ids or _cache_disabled():
++                        extract_ids = []
++                    elif _cache_is_lru and hasattr(batch_generator, "_find_uids"):
++                        active_bytes = getattr(
++                            batch_generator, "prompt_cache_nbytes", 0
++                        )
++                        idle_budget = _idle_budget(active_bytes)
++                        if total_budget is not None and idle_budget <= 0:
++                            extract_ids = []
++                        else:
++                            located = batch_generator._find_uids(eos_ids)
++                            ordered = sorted(
++                                eos_ids,
++                                key=lambda u: _seg_priority.get(
++                                    eos_seg_types[u], 3
++                                ),
++                            )
++                            seen_keys = set()
++                            extract_ids = []
++                            planned_bytes = 0
++                            for uid in ordered:
++                                loc = located.get(uid)
++                                if loc is None:
++                                    extract_ids.append(uid)
++                                    continue
++                                stage, idx = loc
++                                if stage == 0:
++                                    toks = batch_generator._unprocessed_sequences[
++                                        idx
++                                    ][4]
++                                    row_bytes = sum(
++                                        c.nbytes
++                                        for c in batch_generator._unprocessed_sequences[
++                                            idx
++                                        ][
++                                            3
++                                        ]
++                                    )
++                                elif stage == 1:
++                                    toks = batch_generator._prompt_batch.tokens[idx]
++                                    row_bytes = _estimate_row_nbytes(
++                                        batch_generator._prompt_batch.prompt_cache,
++                                        idx,
++                                        len(batch_generator._prompt_batch),
++                                    )
++                                else:
++                                    toks = (
++                                        batch_generator._generation_batch.tokens[
++                                            idx
++                                        ]
++                                    )
++                                    row_bytes = _estimate_row_nbytes(
++                                        batch_generator._generation_batch.prompt_cache,
++                                        idx,
++                                        len(batch_generator._generation_batch),
++                                    )
++                                key = tuple(toks)
++                                if key in seen_keys:
++                                    continue
++                                if self.prompt_cache.touch_exact(
++                                    current_model_key, toks
++                                ):
++                                    seen_keys.add(key)
++                                    continue
++                                if total_budget is not None and (
++                                    row_bytes > idle_budget
++                                    or planned_bytes + row_bytes > idle_budget
++                                ):
++                                    continue
++                                seen_keys.add(key)
++                                planned_bytes += row_bytes
++                                extract_ids.append(uid)
++                            if (
++                                extract_ids
++                                and total_budget is not None
++                                and self.prompt_cache.nbytes
++                                > max(0, idle_budget - planned_bytes)
++                            ):
++                                self.prompt_cache.trim_to(
++                                    n_bytes=max(0, idle_budget - planned_bytes)
++                                )
+                     try:
+-                        caches = batch_generator.extract_cache(eos_ids)
++                        caches = (
++                            batch_generator.extract_cache(extract_ids)
++                            if extract_ids
++                            else {}
++                        )
+                     except Exception as error:
+                         self._fail_batch(
+                             batch_generator, batch_results, type(error).__name__
+@@ -1562,12 +1695,27 @@
+                         drain_batch = False
+                         break
+                     for uid, (cache, cache_key) in caches.items():
+-                        self.prompt_cache.insert_cache(
+-                            self.model_provider.model_key,
+-                            cache_key[:],
+-                            cache,
+-                            cache_type=batch_results[uid]["segment_types"].pop(),
+-                        )
++                        if _cache_is_lru and total_budget is not None:
++                            self.prompt_cache.insert_cache(
++                                current_model_key,
++                                cache_key[:],
++                                cache,
++                                cache_type=eos_seg_types[uid],
++                                max_bytes=_idle_budget(
++                                    getattr(
++                                        batch_generator,
++                                        "prompt_cache_nbytes",
++                                        0,
++                                    )
++                                ),
++                            )
++                        else:
++                            self.prompt_cache.insert_cache(
++                                self.model_provider.model_key,
++                                cache_key[:],
++                                cache,
++                                cache_type=eos_seg_types[uid],
++                            )
+                     del caches
+                     # The loop variables keep the last extracted segment cache (the
+                     # whole prompt's KV with --prompt-cache-size 0) bound through
+@@ -1611,12 +1759,28 @@
+ 
+                         if r.finish_reason is not None:
+                             result["rqueue"].put(None)
+-                            self.prompt_cache.insert_cache(
+-                                current_model_key,
+-                                r.all_tokens[:],
+-                                r.prompt_cache,
+-                                cache_type="assistant",
+-                            )
++                            if r.prompt_cache is not None and not _cache_disabled():
++                                if _cache_is_lru and total_budget is not None:
++                                    self.prompt_cache.insert_cache(
++                                        current_model_key,
++                                        r.all_tokens[:],
++                                        r.prompt_cache,
++                                        cache_type="assistant",
++                                        max_bytes=_idle_budget(
++                                            getattr(
++                                                batch_generator,
++                                                "prompt_cache_nbytes",
++                                                0,
++                                            )
++                                        ),
++                                    )
++                                else:
++                                    self.prompt_cache.insert_cache(
++                                        current_model_key,
++                                        r.all_tokens[:],
++                                        r.prompt_cache,
++                                        cache_type="assistant",
++                                    )
+                             del batch_results[r.uid]
+ 
+                         if result["ctx"]._should_stop:
+@@ -1718,6 +1882,10 @@
+                 cache = make_prompt_cache(self.model_provider.model)
+                 if self.model_provider.draft_model is not None:
+                     cache += make_prompt_cache(self.model_provider.draft_model)
++            if self.model_provider.cli_args.prompt_cache_bytes is not None:
++                total = self.model_provider.cli_args.prompt_cache_bytes
++                active = sum(c.nbytes for c in cache)
++                self.prompt_cache.trim_to(n_bytes=total - active)
+ 
+             # Process the prompt and generate tokens
+             # Own matcher: the automaton is cached across requests.
+@@ -2596,7 +2764,11 @@
+     handler_class=APIHandler,
+ ):
+     group = mx.distributed.init()
+-    prompt_cache = LRUPromptCache(model_provider.cli_args.prompt_cache_size)
++    prompt_cache_bytes = model_provider.cli_args.prompt_cache_bytes
++    prompt_cache = LRUPromptCache(
++        model_provider.cli_args.prompt_cache_size,
++        max_bytes=(1 << 63) if prompt_cache_bytes is None else prompt_cache_bytes,
++    )
+     response_generator = ResponseGenerator(model_provider, prompt_cache)
+     if group.rank() == 0:
+         _run_http_server(
