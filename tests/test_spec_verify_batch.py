@@ -14,6 +14,41 @@ mx = pytest.importorskip("mlx.core", reason="needs an MLX GPU backend")
 from omarchy_mlx import spec_verify_batch as sv
 
 
+@pytest.mark.parametrize("reject_nan", [False, True])
+@pytest.mark.parametrize(
+    ("proposal", "expected"),
+    [([99], (0, 1)), ([99, 2, 0], (0, 1)), ([99, 1, 2], (1, 0)),
+     ([99, 1, 0], (2, 2))],
+)
+def test_greedy_verify_matches_scalar_rows(proposal, expected, reject_nan):
+    rows = mx.array([[0, 6, 6], [5, 2, 0], [-1, -2, 4]], dtype=mx.bfloat16)
+    rows = rows[:len(proposal)]
+    assert sv.verify_greedy(proposal, rows, reject_nan=reject_nan) == expected
+
+
+def test_greedy_verify_flag_catches_nan_after_first_rejection():
+    rows = mx.array([[0.0, 6.0, 0.0], [0.0, float("nan"), 1.0]])
+    # Match the fused schedule's contract: even an unaccepted row can poison it.
+    assert sv.verify_greedy([99, 2], rows, reject_nan=True) is None
+
+
+def test_greedy_verify_only_expands_after_accepting(monkeypatch):
+    logits = mx.ones((16, 2))
+    argmax = mx.argmax
+    widths = []
+
+    def track(rows, **kwargs):
+        widths.append(rows.shape[0])
+        return argmax(rows, **kwargs)
+
+    monkeypatch.setattr(mx, "argmax", track)
+    assert sv.verify_greedy([0, 1] + [0] * 14, logits) == (0, 0)
+    assert widths == [1]
+    widths.clear()
+    assert sv.verify_greedy([0] * 16, logits) == (15, 0)
+    assert widths == [1, 2, 4, 8, 1]
+
+
 class _S:
     def __init__(self, temp=1.0, top_p=0.0, top_k=0, min_p=0.0, xtc=0.0,
                  sampling_logits=None):

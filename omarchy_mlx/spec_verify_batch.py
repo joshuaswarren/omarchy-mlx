@@ -17,7 +17,8 @@ Two fast paths, then fallbacks (same shape as upstream):
 - anything else, or mixed sampler kinds: the existing per-row functions.
 
 Draft densities q may be sparse (SparseDraftQ, possibly of different widths
-in one batch), dense, or a mix. Greedy requests are not touched.
+in one batch), dense, or a mix. Greedy requests do not use the stochastic
+paths; SoloSpec uses the separate ``verify_greedy`` packet helper below.
 
 Sampler duck-typing: the fast paths key off omlx sampler attributes
 (_mtp_sampling_logits for the nucleus path, _mtp_sampling_density for the
@@ -34,6 +35,34 @@ import math
 from typing import List
 
 import mlx.core as mx
+
+
+def verify_greedy(proposal, logits, *, reject_nan=False):
+    """Return (accepted draft count, bonus token), or None for a poisoned pass.
+
+    ``proposal[0]`` is authoritative; row j predicts the token after
+    ``proposal[j]``. Start with one row and double the packet width while
+    the proposal agrees: a first-token rejection never reduces unused
+    rows, and a long accepted prefix takes logarithmically many readbacks.
+    Fused passes carry the full NaN check in the first readback.
+    """
+    n = len(proposal)
+    start, width = 0, 1
+    while start < n:
+        end = min(start + width, n)
+        tokens = mx.argmax(logits[start:end], axis=-1)
+        if start == 0 and reject_nan:
+            poisoned = mx.isnan(logits).any().astype(tokens.dtype).reshape(1)
+            packet = mx.concatenate([poisoned, tokens]).tolist()
+            if packet[0]:
+                return None
+            draws = packet[1:]
+        else:
+            draws = tokens.tolist()
+        for j, token in enumerate(draws, start):
+            if j + 1 == n or proposal[j + 1] != token:
+                return j, token
+        start, width = end, width * 2
 
 
 # --- plain-MLX sampling helpers (no Metal kernels) ---
