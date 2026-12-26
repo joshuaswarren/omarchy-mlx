@@ -1,0 +1,90 @@
+diff --git a/mlx/backend/metal/kernels/quantized.h b/mlx/backend/metal/kernels/quantized.h
+--- a/mlx/backend/metal/kernels/quantized.h
++++ b/mlx/backend/metal/kernels/quantized.h
+@@ -632,6 +632,32 @@
+   }
+ }
+
++// Four adjacent affine Q6 weights occupy three little-endian bytes. Keep
++// the byte-split multiply/add sequence used by qdot<T, ..., 6>; recombining
++// them into four integers first would change floating-point rounding.
++METAL_FUNC float q6_tile_quad(float acc, uint p, const thread float* x) {
++  const uint a = p & 0xffu;
++  const uint b = (p >> 8) & 0xffu;
++  const uint c = p >> 16;
++  acc += (a & 0x3fu) * x[0];
++  acc += (a & 0xc0u) * x[1];
++  acc += (b & 0x0fu) * (x[1] * 256.0f);
++  acc += (b & 0xf0u) * x[2];
++  acc += (c & 0x03u) * (x[2] * 256.0f);
++  acc += (c & 0xfcu) * x[3];
++  return acc;
++}
++
++METAL_FUNC float q6_tile_dot(
++    packed_ushort3 words, const thread float* x, float scale, float bias,
++    float sum) {
++  const uint lo = uint(words.x) | ((uint(words.y) & 0xffu) << 16);
++  const uint hi = (uint(words.y) >> 8) | (uint(words.z) << 8);
++  float acc = q6_tile_quad(0.0f, lo, x);
++  acc = q6_tile_quad(acc, hi, x + 4);
++  return scale * acc + sum * bias;
++}
++
+ template <typename T, int group_size, int bits, bool partial_rows = false>
+ METAL_FUNC void qmv_fast_impl(
+     const device uint32_t* w,
+@@ -687,7 +713,31 @@
+
+   const int aligned_end = (in_vec_size / block_size) * block_size;
+
++  // Two Q6 packs per lane = six contiguous bytes. Row strides and
++  // per-lane offsets are even, so packed_ushort3 is aligned without
++  // reading outside the tile. Other bit widths keep their existing loop.
++  constexpr int w_step = block_size * bytes_per_pack / pack_factor;
++  packed_ushort3 q6_tile[bits == 6 ? results_per_simdgroup : 1];
++  if constexpr (bits == 6) {
++    if (aligned_end > 0) {
++      for (int row = 0; row < results_per_simdgroup; row++) {
++        const int src = partial_rows ? min(row, last_row) : row;
++        q6_tile[row] = *(const device packed_ushort3*)(ws + src * in_vec_size_w);
++      }
++    }
++  }
++
+   for (int k = 0; k < aligned_end; k += block_size) {
++    packed_ushort3 q6_next[bits == 6 ? results_per_simdgroup : 1];
++    if constexpr (bits == 6) {
++      if (k + block_size < aligned_end) {
++        for (int row = 0; row < results_per_simdgroup; row++) {
++          const int src = partial_rows ? min(row, last_row) : row;
++          q6_next[row] = *(const device packed_ushort3*)(
++              ws + w_step + src * in_vec_size_w);
++        }
++      }
++    }
+     U sum = load_vector<T, U, values_per_thread, bits>(x, x_thread);
+
+     for (int row = 0; row < results_per_simdgroup; row++) {
+@@ -701,10 +751,17 @@
+
+       U s = sl[0];
+       U b = bl[0];
+-      result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s, b, sum);
+-    }
+-
+-    ws += block_size * bytes_per_pack / pack_factor;
++      if constexpr (bits == 6) {
++        result[row] += q6_tile_dot(q6_tile[row], x_thread, s, b, sum);
++        if (k + block_size < aligned_end) {
++          q6_tile[row] = q6_next[row];
++        }
++      } else {
++        result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s, b, sum);
++      }
++    }
++
++    ws += w_step;
+     scales += block_size / group_size;
+     biases += block_size / group_size;
+     x += block_size;
