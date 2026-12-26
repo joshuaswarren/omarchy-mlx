@@ -1,0 +1,461 @@
+{
+  "benchmark": "mlxlm-server-top-one-logprob",
+  "scope": "sampled token logprob plus top-one metadata for a ready decode row",
+  "mlx_lm": "0.32.0",
+  "numpy": "2.4.6",
+  "device": "CPU",
+  "cpu": "AMD EPYC 7443P 24-Core Processor",
+  "baseline_commit": "8d8ab4fda3242c01c44b0575a25f1edc4d91a884",
+  "candidate_commit": "bc08f638f34323717309fd10d861ac489813f2e0",
+  "wheel_server_sha256": "57392576de114af80ede723976b9dd156dc234f856b9943b8b44b8b78bc27f79",
+  "baseline_applied_sha256": "b26e04ce619de59e705b90d5b115879464f94228325cce6835e2d2b1457d886c",
+  "candidate_applied_sha256": "3c3df6a3dfb13b0e6cf68a2c47cfa9c43671bb35d535095a493f6f348b1556eb",
+  "runtime": {
+    "dist": "mlx",
+    "dist_version": "0.32.4",
+    "mx_version": "0.32.4",
+    "version_match": true,
+    "files": [
+      {
+        "path": "core.cpython-311-x86_64-linux-gnu.so",
+        "sha256": "1e99e5ce3969f6d40906a3a87cb0b4b4303faf3deaa83b6d0fb7252791e54628",
+        "record_sha256": [
+          "1e99e5ce3969f6d40906a3a87cb0b4b4303faf3deaa83b6d0fb7252791e54628"
+        ],
+        "match": true
+      },
+      {
+        "path": "libmlx.so",
+        "sha256": "20f8ff465a7bbc991e90d87776bc18ee3e0ee772c70e9a320c4f8f31cc614ab7",
+        "record_sha256": [
+          "20f8ff465a7bbc991e90d87776bc18ee3e0ee772c70e9a320c4f8f31cc614ab7"
+        ],
+        "match": true
+      }
+    ],
+    "verified": "match",
+    "mismatch": null,
+    "note": null,
+    "packages": {
+      "mlx": {
+        "version": "0.32.4",
+        "installer": "uv",
+        "record_available": true
+      },
+      "mlx-cpu": {
+        "version": "0.32.4",
+        "installer": "uv",
+        "record_available": true
+      }
+    }
+  },
+  "cycles": 7,
+  "iterations_per_leg": 48,
+  "cases": [
+    {
+      "vocab": 32768,
+      "dtype": "mlx.core.float32",
+      "tied_control": false,
+      "response_parity": true,
+      "baseline_median_us": 466.85682291666666,
+      "candidate_median_us": 114.84927083333334,
+      "paired_median_speedup": 4.182317018637,
+      "abba": [
+        {
+          "baseline_us": [
+            459.7766875,
+            476.33239583333335
+          ],
+          "candidate_us": [
+            93.38654166666667,
+            143.69945833333333
+          ]
+        },
+        {
+          "baseline_us": [
+            436.5866458333333,
+            520.6536875
+          ],
+          "candidate_us": [
+            123.56377083333334,
+            133.479125
+          ]
+        },
+        {
+          "baseline_us": [
+            519.1951666666666,
+            444.32972916666665
+          ],
+          "candidate_us": [
+            123.594,
+            106.78664583333334
+          ]
+        },
+        {
+          "baseline_us": [
+            470.651375,
+            553.9721666666667
+          ],
+          "candidate_us": [
+            103.04875,
+            106.546625
+          ]
+        },
+        {
+          "baseline_us": [
+            448.39408333333336,
+            534.47525
+          ],
+          "candidate_us": [
+            102.31729166666666,
+            120.7844375
+          ]
+        },
+        {
+          "baseline_us": [
+            431.664625,
+            521.155375
+          ],
+          "candidate_us": [
+            104.55497916666667,
+            109.07472916666667
+          ]
+        },
+        {
+          "baseline_us": [
+            463.06227083333334,
+            453.6217291666667
+          ],
+          "candidate_us": [
+            120.6238125,
+            132.2833125
+          ]
+        }
+      ]
+    },
+    {
+      "vocab": 131072,
+      "dtype": "mlx.core.bfloat16",
+      "tied_control": false,
+      "response_parity": true,
+      "baseline_median_us": 1728.0184791666666,
+      "candidate_median_us": 190.91189583333335,
+      "paired_median_speedup": 8.980972944260825,
+      "abba": [
+        {
+          "baseline_us": [
+            2179.9252291666667,
+            1643.2577083333333
+          ],
+          "candidate_us": [
+            191.43635416666666,
+            193.2134375
+          ]
+        },
+        {
+          "baseline_us": [
+            1644.9852083333333,
+            1663.7273541666666
+          ],
+          "candidate_us": [
+            180.63435416666667,
+            184.77433333333335
+          ]
+        },
+        {
+          "baseline_us": [
+            1699.0487083333333,
+            1722.4595625
+          ],
+          "candidate_us": [
+            184.0651875,
+            171.79839583333333
+          ]
+        },
+        {
+          "baseline_us": [
+            1733.5773958333334,
+            1755.8536875
+          ],
+          "candidate_us": [
+            201.07254166666667,
+            189.607625
+          ]
+        },
+        {
+          "baseline_us": [
+            1863.12425,
+            1749.7822708333333
+          ],
+          "candidate_us": [
+            216.12825,
+            212.49745833333333
+          ]
+        },
+        {
+          "baseline_us": [
+            1686.866125,
+            1680.5955208333332
+          ],
+          "candidate_us": [
+            190.3874375,
+            184.56766666666667
+          ]
+        },
+        {
+          "baseline_us": [
+            1826.2074791666666,
+            1762.7850833333334
+          ],
+          "candidate_us": [
+            197.99566666666666,
+            208.90247916666667
+          ]
+        }
+      ]
+    },
+    {
+      "vocab": 151936,
+      "dtype": "mlx.core.float16",
+      "tied_control": false,
+      "response_parity": true,
+      "baseline_median_us": 3865.09928125,
+      "candidate_median_us": 440.04371875000004,
+      "paired_median_speedup": 8.855872876927672,
+      "abba": [
+        {
+          "baseline_us": [
+            4273.966375,
+            3810.2443125
+          ],
+          "candidate_us": [
+            521.6007708333333,
+            438.9512291666667
+          ]
+        },
+        {
+          "baseline_us": [
+            3639.5925625,
+            5589.4269583333335
+          ],
+          "candidate_us": [
+            441.13620833333334,
+            416.14204166666667
+          ]
+        },
+        {
+          "baseline_us": [
+            4067.4230625,
+            3919.95425
+          ],
+          "candidate_us": [
+            494.61454166666664,
+            508.41025
+          ]
+        },
+        {
+          "baseline_us": [
+            3473.4857916666665,
+            4357.492166666667
+          ],
+          "candidate_us": [
+            353.9854583333333,
+            369.9205416666667
+          ]
+        },
+        {
+          "baseline_us": [
+            5746.115479166667,
+            5453.51225
+          ],
+          "candidate_us": [
+            661.0365208333334,
+            832.8890833333334
+          ]
+        },
+        {
+          "baseline_us": [
+            3680.4518333333335,
+            3785.8095
+          ],
+          "candidate_us": [
+            401.69675,
+            441.389125
+          ]
+        },
+        {
+          "baseline_us": [
+            3685.674270833333,
+            3640.5500625
+          ],
+          "candidate_us": [
+            362.1316458333333,
+            395.44325
+          ]
+        }
+      ]
+    },
+    {
+      "vocab": 248320,
+      "dtype": "mlx.core.float32",
+      "tied_control": false,
+      "response_parity": true,
+      "baseline_median_us": 3380.6274791666665,
+      "candidate_median_us": 202.36451041666666,
+      "paired_median_speedup": 17.96565407773872,
+      "abba": [
+        {
+          "baseline_us": [
+            3381.1252916666667,
+            3289.703125
+          ],
+          "candidate_us": [
+            184.58870833333333,
+            173.17275
+          ]
+        },
+        {
+          "baseline_us": [
+            3251.0034166666665,
+            3380.1296666666667
+          ],
+          "candidate_us": [
+            212.5549375,
+            235.11602083333332
+          ]
+        },
+        {
+          "baseline_us": [
+            3329.721125,
+            3496.9366458333334
+          ],
+          "candidate_us": [
+            312.54058333333336,
+            275.6717291666667
+          ]
+        },
+        {
+          "baseline_us": [
+            4257.599229166667,
+            3957.2077083333334
+          ],
+          "candidate_us": [
+            237.420375,
+            170.80110416666668
+          ]
+        },
+        {
+          "baseline_us": [
+            3252.0515416666667,
+            3281.9438125
+          ],
+          "candidate_us": [
+            187.97952083333334,
+            175.7141875
+          ]
+        },
+        {
+          "baseline_us": [
+            3303.6879791666665,
+            3914.9397083333333
+          ],
+          "candidate_us": [
+            192.17408333333333,
+            185.04204166666668
+          ]
+        },
+        {
+          "baseline_us": [
+            4423.281416666667,
+            4312.9791875
+          ],
+          "candidate_us": [
+            339.5826666666667,
+            401.8590208333333
+          ]
+        }
+      ]
+    },
+    {
+      "vocab": 131072,
+      "dtype": "mlx.core.float32",
+      "tied_control": true,
+      "response_parity": true,
+      "baseline_median_us": 1462.542625,
+      "candidate_median_us": 1569.78603125,
+      "paired_median_speedup": 0.9592965694120053,
+      "abba": [
+        {
+          "baseline_us": [
+            1637.5629583333334,
+            1459.9787916666667
+          ],
+          "candidate_us": [
+            1598.1782916666666,
+            1622.6233125
+          ]
+        },
+        {
+          "baseline_us": [
+            1452.9865416666667,
+            1492.9147708333333
+          ],
+          "candidate_us": [
+            1543.1816666666666,
+            1818.8767083333332
+          ]
+        },
+        {
+          "baseline_us": [
+            1499.1997291666667,
+            1483.2956875
+          ],
+          "candidate_us": [
+            1596.3903958333333,
+            1649.3368125
+          ]
+        },
+        {
+          "baseline_us": [
+            1465.1064583333334,
+            1473.2272083333332
+          ],
+          "candidate_us": [
+            2274.560916666667,
+            1923.020875
+          ]
+        },
+        {
+          "baseline_us": [
+            1552.09825,
+            1433.8112916666666
+          ],
+          "candidate_us": [
+            1507.3798541666667,
+            1499.0463958333332
+          ]
+        },
+        {
+          "baseline_us": [
+            1423.2453333333333,
+            1426.1659375
+          ],
+          "candidate_us": [
+            1520.3516458333334,
+            1449.9615625
+          ]
+        },
+        {
+          "baseline_us": [
+            1406.5267291666667,
+            1382.9454375
+          ],
+          "candidate_us": [
+            1455.6900833333334,
+            1428.366125
+          ]
+        }
+      ]
+    }
+  ]
+}
