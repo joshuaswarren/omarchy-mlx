@@ -28,8 +28,8 @@
       "reason": "0.32 additionally widens upstream's fp8 ue8m0 weight_block_size gate to accept [1,32] blocks; 0.31.3's utils.py has no such branch to widen"
     },
     "mlx-lm-kv-presize.patch": {
-      "sha031": "d44d036177bba3be1d6e3180826e49d23c686b2a57474a6b0a8e0955e374646d",
-      "sha032": "bc5e3549e9ef23b7c6035d998c2477ffec500a8bab539a073d8854e8e7b44af7",
+      "sha031": "716ccd8f7f38ed73a1b1ca2fbda1213aa7bba246ee0995ea68e24c0ad5f9b175",
+      "sha032": "40c304584380c667f986417278dc341572313bceebb5d0ea3c9ddf42ef7476c8",
       "reason": "0.32's generate.py needs an explicit KVCache import added for the isinstance check; 0.31.3 already imports KVCache"
     },
     "mlx-lm-load-global-scale.patch": {
