@@ -80,8 +80,8 @@ def run_contract_checks() -> None:
     assert "q_len >= 1 && q_len <= 64" in prims, (
         "primitives.cpp must admit chunked q_len in [1, 64]"
     )
-    assert "for (int64_t row0 = 0; row0 < q_len; row0 += 8)" in prims, (
-        "primitives.cpp must row-chunk Split-K dispatch in 8-row tiles"
+    assert "for (int64_t row0 = 0; row0 < q_len; row0 += row_batch)" in prims, (
+        "quantized Split-K must advance by its selected scratch batch"
     )
     assert "q_len <= 64" in patch, (
         "fast.cpp patch must admit chunked q_len up to 64"
