@@ -952,6 +952,40 @@ for prompt, decode in [(32769, 1), (32768, 2049)]:
 ''', qwen4_batch_site)
 
 
+def test_qwen4_indexer_reuses_unpadded_layout(qwen4_batch_site):
+    _run_patched('''
+import sys
+from pathlib import Path
+from types import SimpleNamespace as NS
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import mlx.core as mx
+from mlx_lm.models.cache import BatchKVCache
+from mlx_lm.models.qwen4_exp.layers import QSAIndexer
+
+idx = QSAIndexer(NS(hidden_size=32, head_dim=16, indexer_n_heads=2, indexer_kv_heads=1,
+                   indexer_head_dim=16, indexer_budget=8, indexer_compress_ratio=4,
+                   rms_norm_eps=1e-5, partial_rotary_factor=0.5, rope_theta=10000))
+original = QSAIndexer._update_cache
+pads = []
+def record(self, raw_keys, cache, pad):
+    pads.append(pad)
+    return original(self, raw_keys, cache, pad)
+QSAIndexer._update_cache = record
+
+mx.random.seed(13)
+prompt = mx.random.normal((4, 16, 32))
+step = mx.random.normal((4, 1, 32))
+for padding in ([0, 0, 0, 0], [0, 1, 2, 3]):
+    fast, reference = BatchKVCache(padding), BatchKVCache(padding)
+    mx.eval(idx(prompt, fast), idx(prompt, reference))
+    reference.left_padding = reference.left_padding  # Forget the host mirror.
+    actual, expected = idx(step, fast), idx(step, reference)
+    assert all(mx.array_equal(a, b).item() for a, b in zip(actual, expected))
+    assert (pads[-2] is None) == (not any(padding))
+    assert pads[-1] is not None
+''', qwen4_batch_site)
+
+
 def test_qwen4_server_batches_q8_without_retaining_kv(qwen4_batch_site):
     _run_patched('''
 import sys
