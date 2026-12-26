@@ -17,6 +17,8 @@ namespace mlx::core::omarchy {
 
 inline constexpr uint32_t kComputeThreadsPerGroup = 256;
 inline constexpr uint32_t kMaxComputeGroupCountX = 65535;
+// Spec-minimum maxComputeWorkGroupCount[1]: same value as X, a different axis.
+inline constexpr uint32_t kMaxComputeGroupCountY = 65535;
 // Spec-minimum maxComputeWorkGroupCount[2]: same value as X, a different axis.
 inline constexpr uint32_t kMaxComputeGroupCountZ = 65535;
 inline constexpr uint32_t kFloatPowerOperation = 37;
