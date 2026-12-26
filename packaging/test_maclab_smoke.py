@@ -67,6 +67,63 @@ class MaclabSmokeInterpreterTest(unittest.TestCase):
             self.assertEqual(out.get("errors"), 0)
             self.assertEqual(out.get("ids_sha256_16"), "deadbeefdeadbeef")
 
+    def test_nonfinite_decode_tps_fails_the_smoke_closed(self) -> None:
+        # A zero-length decode window used to make the producer emit a bare
+        # NaN literal (invalid strict JSON) and the smoke median swallow it.
+        # The smoke gate must refuse instead of reporting a garbage median.
+        shim = CHILD_SHIM.replace('"decode_tps": 2.0', '"decode_tps": float("nan")')
+        with tempfile.TemporaryDirectory() as td:
+            py = Path(td) / "python"
+            py.write_text(shim, encoding="utf-8")
+            py.chmod(0o755)
+            env = {**os.environ, "OMARCHY_MLX_PYTHON": str(py), "MLX_DISABLE_COMPILE": "1"}
+            done = subprocess.run(
+                [sys.executable, str(SMOKE), "--model", "/models/test"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=REPO,
+                check=False,
+            )
+            self.assertEqual(done.returncode, 1, msg=done.stderr)
+            out = json.loads(done.stdout.strip())
+            self.assertTrue(out.get("available"))
+            self.assertEqual(out.get("errors"), 1)
+            self.assertIn("no finite decode_tps", out.get("detail", ""))
+
+    def test_mixed_finite_and_nonfinite_rates_median_is_finite(self) -> None:
+        # One poisoned row must not poison the survivors' median: the first
+        # call emits the legacy NaN literal, the next two are finite, and the
+        # median must come out over the finite rows only.
+        shim = CHILD_SHIM.replace(
+            '"decode_tps": 2.0',
+            '"decode_tps": (_state["calls"] == 0 and float("nan")) or (2.0 if _state["calls"] == 1 else 4.0)'
+        ).replace(
+            "import sys\n",
+            "import sys\n_calls_path = __file__ + '.calls'\n"
+            "try:\n    _n = int(open(_calls_path).read())\nexcept OSError:\n    _n = 0\n"
+            "open(_calls_path, 'w').write(str(_n + 1))\n_state = {'calls': _n}\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            py = Path(td) / "python"
+            py.write_text(shim, encoding="utf-8")
+            py.chmod(0o755)
+            env = {**os.environ, "OMARCHY_MLX_PYTHON": str(py), "MLX_DISABLE_COMPILE": "1"}
+            done = subprocess.run(
+                [sys.executable, str(SMOKE), "--model", "/models/test"],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                cwd=REPO,
+                check=False,
+            )
+            self.assertEqual(done.returncode, 0, msg=done.stderr)
+            out = json.loads(done.stdout.strip())
+            self.assertEqual(out.get("errors"), 0)
+            self.assertEqual(out.get("decode_tps_median"), 3.0)
+
 
 if __name__ == "__main__":
     unittest.main()
