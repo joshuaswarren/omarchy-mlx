@@ -931,3 +931,51 @@ print("ok")
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWaveGroupingArgsort(unittest.TestCase):
+    """The one-pass argsort wave grouping matches the unique()+isin() pair
+    exactly — same waves, same ascending flat positions — on shapes the
+    scheduler sees in practice."""
+
+    def _old_plan(self, idx, wave_size):
+        unique = [int(e) for e in np.unique(idx)]
+        waves = [unique[i : i + wave_size] for i in range(0, len(unique), wave_size)]
+        positions = []
+        for wave in waves:
+            mask = np.isin(idx, wave)
+            positions.append(np.nonzero(mask)[0])
+        return waves, positions
+
+    def test_parity_random_route_tables(self):
+        rng = np.random.default_rng(0)
+        for _ in range(120):
+            span = int(rng.integers(1, 200))
+            n = int(rng.integers(1, 4000))
+            idx = rng.integers(0, span, size=n)
+            wave_size = int(rng.integers(1, 20))
+            store = object.__new__(lumi.WavePrefillScheduler)
+            store.wave_size = wave_size
+            got_waves, got_pos = store._plan_waves_with_positions(idx)
+            exp_waves, exp_pos = self._old_plan(idx, wave_size)
+            self.assertEqual(got_waves, exp_waves)
+            self.assertEqual(len(got_pos), len(exp_pos))
+            for got, exp in zip(got_pos, exp_pos):
+                self.assertTrue(np.array_equal(got, exp))
+
+    def test_routed_subset_and_empty(self):
+        store = object.__new__(lumi.WavePrefillScheduler)
+        store.wave_size = 2
+        # Experts 6..9 unrouted (the overlap-test shape).
+        idx = np.array([5, 0, 1, 4, 2, 3, 0, 2, 4, 5, 3, 1], dtype=np.int64)
+        waves, positions = store._plan_waves_with_positions(idx)
+        exp_waves, exp_pos = self._old_plan(idx, 2)
+        self.assertEqual(waves, exp_waves)
+        for got, exp in zip(positions, exp_pos):
+            self.assertTrue(np.array_equal(got, exp))
+        self.assertEqual(store.plan_waves(idx), exp_waves)
+        # Empty input yields no waves, like np.unique on an empty array.
+        empty = np.array([], dtype=np.int64)
+        self.assertEqual(store.plan_waves(empty), [])
+        waves, positions = store._plan_waves_with_positions(empty)
+        self.assertEqual((waves, positions), ([], []))
