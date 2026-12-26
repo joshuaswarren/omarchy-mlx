@@ -32,7 +32,6 @@ mods = [load(arm, p) for arm, p in zip(('stock', 'rows'), sources)]
 
 for width in (1, 4):
     import struct
-    digests = set()
     def run(arm, n, v):
         mod = mods[arm]
         values = mx.arange(v)
@@ -52,13 +51,14 @@ for width in (1, 4):
         return ((thread_time_ns()-begin_cpu)/n/1000,
                 (perf_counter_ns()-begin_wall)/n/1000, digest.hexdigest())
     for v in (128, 32768):
+        digests = set()
         for arm in (0, 1):
             run(arm, 24, v)
         for arm in (0,1,1,0):
-            rows = [run(arm, 512, v) for _ in range(5)]
+            rows = [run(arm, 256, v) for _ in range(3)]
             digests.update(r[2] for r in rows)
             print(json.dumps({'arm':arm,'batch':width,'vocab':v,
                               'median_cpu_us':statistics.median(r[0] for r in rows),
                               'median_wall_us':statistics.median(r[1] for r in rows),
                               'runs':rows}), flush=True)
-    assert len(digests) == 1, digests
+        assert len(digests) == 1, digests
