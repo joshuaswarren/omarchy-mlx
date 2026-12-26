@@ -9,6 +9,7 @@ on:
       - 'scripts/inkling2_dflash2_bench.py'
       - 'tests/test_dflash2_tree.py'
       - 'tests/test_inkling2_dflash2_patch.py'
+      - 'tests/test_inkling2_dflash2_top16_metal.py'
       - '.github/workflows/dflash2-tree.yml'
   push:
     branches: [main]
@@ -33,3 +34,28 @@ jobs:
           python -c 'import mlx.core; import mlx.nn'
           python -m unittest discover -s tests -p test_dflash2_tree.py -v
           python -m unittest discover -s tests -p test_inkling2_dflash2_patch.py -v
+
+  metal-top16:
+    runs-on: macos-15
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install upstream MLX with Metal
+        run: python -m pip install 'mlx==0.32.4'
+      - name: Check candidate bits and greedy selector parity on Metal
+        run: |
+          python -c 'import mlx.core as mx; assert mx.metal.is_available(), "No Metal GPU"'
+          python tests/test_inkling2_dflash2_top16_metal.py -v
+      - name: Alternate baseline and hierarchical GPU launches (ABBA)
+        run: |
+          set -o pipefail
+          python tests/test_inkling2_dflash2_top16_metal.py --benchmark dflash2-top16-abba.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dflash2-top16-metal-abba
+          path: dflash2-top16-abba.json
+          if-no-files-found: error
+          retention-days: 14
