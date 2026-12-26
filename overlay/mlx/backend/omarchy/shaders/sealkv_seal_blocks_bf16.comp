@@ -68,6 +68,9 @@ layout(push_constant) uniform Params {
 shared float s_mu[256u];
 shared float s_part[16u];
 shared float s_m_scale;
+const uint GROUP_LANES = 4u;
+const uint MAX_GROUPS = 16u * 256u / 32u;
+shared vec2 s_range[MAX_GROUPS * GROUP_LANES];
 
 float bf16_load(uint16_t raw) {
   return uintBitsToFloat(uint(raw) << 16u);
@@ -188,20 +191,39 @@ void main() {
   uint words_per_group = group_size / pack_factor;
   float n_bins = float((1u << bits) - 1u);
 
-  for (uint g_local = t; g_local < total_groups; g_local += 128u) {
+  // Four invocations per affine group interleave the range scan. After
+  // publishing those partial ranges, assign whole packed words to lanes.
+  const uint GROUPS_PER_WG = 128u / GROUP_LANES;
+  uint lane = t % GROUP_LANES;
+  uint first_group = t / GROUP_LANES;
+  for (uint g_local = first_group; g_local < total_groups; g_local += GROUPS_PER_WG) {
     uint tok_in_blk = g_local / groups_per_tok;
-    uint g_in_tok = g_local - tok_in_blk * groups_per_tok;
-    uint col0 = g_in_tok * group_size;
+    uint col0 = (g_local % groups_per_tok) * group_size;
     uint x_row_base = x_blk_base + tok_in_blk * x_tok_stride + col0;
-
     float w_min = uintBitsToFloat(0x7f800000u);
     float w_max = 0.0;
-    for (uint lane = 0u; lane < group_size; ++lane) {
+    for (uint idx = lane; idx < group_size; idx += GROUP_LANES) {
       float val = bf16_round(
-          bf16_load(input_data.values[x_row_base + lane]) - s_mu[col0 + lane]);
+          bf16_load(input_data.values[x_row_base + idx]) - s_mu[col0 + idx]);
       w_min = min(w_min, val);
       w_max = max(w_max, val);
     }
+    s_range[g_local * GROUP_LANES + lane] = vec2(w_min, w_max);
+  }
+  barrier();
+
+  for (uint g_local = first_group; g_local < total_groups; g_local += GROUPS_PER_WG) {
+    uint tok_in_blk = g_local / groups_per_tok;
+    uint col0 = (g_local % groups_per_tok) * group_size;
+    uint x_row_base = x_blk_base + tok_in_blk * x_tok_stride + col0;
+    uint group_base = g_local * GROUP_LANES;
+    vec2 range = s_range[group_base];
+    for (uint i = 1u; i < GROUP_LANES; ++i) {
+      vec2 part = s_range[group_base + i];
+      range = vec2(min(range.x, part.x), max(range.y, part.y));
+    }
+    float w_min = range.x;
+    float w_max = range.y;
 
     bool min_dominant = abs(w_min) > abs(w_max);
     float scale = max(precise_div(w_max - w_min, n_bins), 1e-7);
@@ -215,19 +237,21 @@ void main() {
     }
 
     uint global_group = blk_global * total_groups + g_local;
-    scales_data.values[global_group] = bf16_store(scale);
-    biases_data.values[global_group] = bf16_store(bias);
+    if (lane == 0u) {
+      scales_data.values[global_group] = bf16_store(scale);
+      biases_data.values[global_group] = bf16_store(bias);
+    }
 
     uint packed_base = global_group * words_per_group;
-    for (uint wi = 0u; wi < words_per_group; ++wi) {
+    for (uint wi = lane; wi < words_per_group; wi += GROUP_LANES) {
       uint packed = 0u;
-      for (uint lane = 0u; lane < pack_factor; ++lane) {
-        uint idx = wi * pack_factor + lane;
+      for (uint e = 0u; e < pack_factor; ++e) {
+        uint idx = wi * pack_factor + e;
         float val = bf16_round(
             bf16_load(input_data.values[x_row_base + idx]) - s_mu[col0 + idx]);
         float quantized = clamp(
             round_away_from_zero(precise_div(val - bias, scale)), 0.0, n_bins);
-        packed |= uint(quantized) << (lane * bits);
+        packed |= uint(quantized) << (e * bits);
       }
       packed_data.values[packed_base + wi] = packed;
     }
