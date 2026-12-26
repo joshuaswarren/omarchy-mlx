@@ -7,7 +7,7 @@ end-to-end tokens/s. The baseline is loaded verbatim from the named commit;
 the candidate is the committed checkout. No model weights are needed.
 
     python scripts/bench_dspark_proposal_drain.py --base <git-ref> \
-        --cycles 9 --reps 2048 --output proposal-drain.json
+        --cycles 7 --reps 128 --output proposal-drain.json
 """
 
 import argparse
@@ -121,8 +121,8 @@ def bench_case(mx, baseline_cls, candidate_cls, count, cycles, reps):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", required=True, help="commit with the original serve_token_ids")
-    parser.add_argument("--cycles", type=int, default=9)
-    parser.add_argument("--reps", type=int, default=2048)
+    parser.add_argument("--cycles", type=int, default=7)
+    parser.add_argument("--reps", type=int, default=128)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if args.cycles < 1 or args.reps < 1:
