@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import math
+import random
 import sys
 import unittest
 
+from omarchy_mlx import phase_gate
 from omarchy_mlx.phase_gate import (
     PHASE_POST,
     PHASE_PRE,
@@ -181,6 +184,54 @@ class TestAlgebraicLoraFold(unittest.TestCase):
     def test_fold_rejects_ragged_rows(self):
         with self.assertRaises(ValueError):
             fold_wo_a_into_wo_b([[1.0, 2.0], [3.0]], [[1.0], [2.0]])
+
+    def test_fold_matches_scalar_bit_for_bit(self):
+        def same(x, y):
+            return all(
+                (a == b) or (math.isnan(a) and math.isnan(b))
+                for rx, ry in zip(x, y)
+                for a, b in zip(rx, ry)
+            )
+
+        rng = random.Random(3)
+        for k, n, m in ((1, 1, 1), (3, 4, 5), (17, 9, 33), (64, 64, 8)):
+            w = [
+                [rng.choice([0.0, -0.0, rng.uniform(-2, 2)]) for _ in range(n)]
+                for _ in range(k)
+            ]
+            a = [[rng.uniform(-1, 1) for _ in range(m)] for _ in range(k)]
+            self.assertTrue(
+                same(
+                    fold_wo_a_into_wo_b(w, a),
+                    phase_gate._fold_wo_a_into_wo_b_ref(w, a),
+                ),
+                (k, n, m),
+            )
+
+    def test_fold_matches_scalar_with_non_finite_a(self):
+        def same(x, y):
+            return all(
+                (a == b) or (math.isnan(a) and math.isnan(b))
+                for rx, ry in zip(x, y)
+                for a, b in zip(rx, ry)
+            )
+
+        w = [[0.0, 1.5], [2.0, 0.0], [0.0, 0.0]]
+        a = [[math.inf, -math.inf], [math.nan, 1.0], [3.0, 4.0]]
+        self.assertTrue(
+            same(
+                fold_wo_a_into_wo_b(w, a),
+                phase_gate._fold_wo_a_into_wo_b_ref(w, a),
+            )
+        )
+        w = [[-0.0, 0.0], [0.0, -1.0]]
+        a = [[-1.0, 2.0], [0.0, -0.0]]
+        self.assertTrue(
+            same(
+                fold_wo_a_into_wo_b(w, a),
+                phase_gate._fold_wo_a_into_wo_b_ref(w, a),
+            )
+        )
 
 
 if __name__ == "__main__":

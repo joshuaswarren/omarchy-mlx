@@ -26,6 +26,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
+import numpy as np
+
 PHASE_PRE = "pre"
 PHASE_THINK = "think"
 PHASE_POST = "post"
@@ -200,13 +202,8 @@ def _to_rows(matrix) -> list[list[float]]:
     return rows
 
 
-def fold_wo_a_into_wo_b(w_wo_a, a_wo_b) -> list[list[float]]:
-    """Algebraic wo_a-into-wo_b LoRA fold: ``M = W_wo_a^T @ A_wo_b``.
-
-    ``w_wo_a`` is the wo_a weight as (k, n) and ``a_wo_b`` is the wo_b LoRA A
-    factor as (k, m); the folded product M is (n, m).  Both operands are
-    sequences of rows; the result is plain lists of floats.
-    """
+def _fold_wo_a_into_wo_b_ref(w_wo_a, a_wo_b) -> list[list[float]]:
+    """Scalar reference of ``fold_wo_a_into_wo_b``: the ABBA bench's legacy arm."""
     rows_w = _to_rows(w_wo_a)
     rows_a = _to_rows(a_wo_b)
     k = len(rows_w)
@@ -226,6 +223,42 @@ def fold_wo_a_into_wo_b(w_wo_a, a_wo_b) -> list[list[float]]:
             for j in range(m):
                 out_row[j] += wv * a_row[j]
     return out
+
+
+def fold_wo_a_into_wo_b(w_wo_a, a_wo_b) -> list[list[float]]:
+    """Algebraic wo_a-into-wo_b LoRA fold: ``M = W_wo_a^T @ A_wo_b``.
+
+    ``w_wo_a`` is the wo_a weight as (k, n) and ``a_wo_b`` is the wo_b LoRA A
+    factor as (k, m); the folded product M is (n, m).  Both operands are
+    sequences of rows; the result is plain lists of floats.
+
+    One rank-1 update per ``k`` row in float64, accumulating in the reference
+    loop's order, so the result is bit-for-bit the scalar fold's.  The scalar
+    loop skips zero ``wv`` entries; with a non-finite ``A`` row ``0.0 * inf``
+    would be NaN where the skip is not, so that case zeroes the dead product
+    rows before adding.  ``+= 0.0`` is otherwise an exact no-op here: the
+    accumulator can never become -0.0.
+    """
+    rows_w = _to_rows(w_wo_a)
+    rows_a = _to_rows(a_wo_b)
+    k = len(rows_w)
+    if len(rows_a) != k:
+        raise ValueError(f"W_wo_a^T needs {k} rows in A_wo_b, got {len(rows_a)}")
+    n = len(rows_w[0])
+    m = len(rows_a[0])
+    W = np.asarray(rows_w, dtype=np.float64)
+    A = np.asarray(rows_a, dtype=np.float64)
+    out = np.zeros((n, m), dtype=np.float64)
+    tmp = np.empty((n, m), dtype=np.float64)
+    finite_a = bool(np.isfinite(A).all())
+    with np.errstate(invalid="ignore"):
+        for kk in range(k):
+            wk = W[kk]
+            np.multiply(wk[:, None], A[kk], out=tmp)
+            if not finite_a:
+                tmp[wk == 0.0] = 0.0
+            np.add(out, tmp, out=out)
+    return out.tolist()
 
 
 def fold_wo_a_into_wo_b_mlx(w_wo_a, a_wo_b):
