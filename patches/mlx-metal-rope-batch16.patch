@@ -1,0 +1,112 @@
+diff --git a/mlx/backend/metal/kernels/rope.metal b/mlx/backend/metal/kernels/rope.metal
+--- a/mlx/backend/metal/kernels/rope.metal
++++ b/mlx/backend/metal/kernels/rope.metal
+@@ -81,7 +81,7 @@
+   rope_single_impl<T>(in, out, offset, inv_freq, scale, stride, pos, grid);
+ }
+
+-template <typename T, typename IdxT, int N = 4>
++template <typename T, typename IdxT, int N = 4, bool DecodeBatch = false>
+ void rope_impl(
+     const device T* in,
+     device T* out,
+@@ -94,9 +94,19 @@
+     constant const int& n_head,
+     uint3 pos,
+     uint3 grid) {
+-  auto n_head_up = N * ((n_head + N - 1) / N);
+-  auto head_idx = static_cast<int>((pos.z * N) % n_head_up);
+-  auto batch_idx = (pos.z * N) / n_head_up;
++  int head_idx;
++  uint batch_idx;
++  if constexpr (DecodeBatch) {
++    // T == 1: grid.y indexes a pack of heads, grid.z the sequence.
++    // Avoid runtime division/remainder and share this phase across N heads.
++    head_idx = static_cast<int>(pos.y * N);
++    batch_idx = pos.z;
++    pos.y = 0;
++  } else {
++    auto n_head_up = N * ((n_head + N - 1) / N);
++    head_idx = static_cast<int>((pos.z * N) % n_head_up);
++    batch_idx = (pos.z * N) / n_head_up;
++  }
+   auto batch_offset = offset[batch_idx * offset_stride];
+   float L = scale * static_cast<float>(pos.y + batch_offset);
+   auto mat_idx = batch_idx * n_head + head_idx;
+@@ -151,7 +161,7 @@
+   }
+ }
+
+-template <typename T, typename IdxT, int N = 4>
++template <typename T, typename IdxT, int N = 4, bool DecodeBatch = false>
+ [[kernel]] void rope(
+     const device T* in [[buffer(0)]],
+     device T* out [[buffer(1)]],
+@@ -166,7 +176,7 @@
+     uint3 grid [[threads_per_grid]]) {
+   float d = static_cast<float>(pos.x) / static_cast<float>(grid.x);
+   float inv_freq = metal::exp2(-d * base);
+-  rope_impl<T, IdxT, N>(
++  rope_impl<T, IdxT, N, DecodeBatch>(
+       in,
+       out,
+       offset,
+@@ -222,7 +232,8 @@
+
+ #define instantiate_rope(name, type) \
+   instantiate_rope_s(name, type)     \
+-  instantiate_rope_g(name, type)
++  instantiate_rope_g(name, type)     \
++  instantiate_kernel("rope_decode_batch16_" #name, rope, type, int32_t, 16, true)
+
+ instantiate_rope(float16, half)
+ instantiate_rope(bfloat16, bfloat16_t)
+diff --git a/mlx/backend/metal/rope.cpp b/mlx/backend/metal/rope.cpp
+--- a/mlx/backend/metal/rope.cpp
++++ b/mlx/backend/metal/rope.cpp
+@@ -2,6 +2,9 @@
+ #include "mlx/backend/gpu/copy.h"
+ #include "mlx/backend/metal/utils.h"
+ #include "mlx/fast_primitives.h"
++
++#include <algorithm>
++#include <cstdlib>
+
+ namespace mlx::core::fast {
+
+@@ -102,12 +105,19 @@
+   bool single = in.flags().row_contiguous && T == 1 && offset.size() == 1;
+
+   bool with_freqs = inputs.size() == 3;
++  const char* decode_tile = std::getenv("MLX_OMARCHY_METAL_BATCH_ROPE");
++  // Keep small launches and arbitrary strides on the established route.
++  // On the tiled path each group is one head pack of one sequence.
++  const bool decode_batch = decode_tile && decode_tile[0] == '1' &&
++      forward_ && B >= 8 && N >= 16 && T == 1 && D >= 64 && dims_ == D &&
++      offset.size() == static_cast<size_t>(B) && in.flags().row_contiguous &&
++      !large && !with_freqs;
+   std::string kname;
+   kname.reserve(32);
+   concatenate(
+       kname,
+       "rope_",
+-      single ? "single_" : "",
++      decode_batch ? "decode_batch16_" : (single ? "single_" : ""),
+       (with_freqs) ? "freqs_" : "",
+       large ? "large_" : "",
+       type_to_name(in));
+@@ -153,10 +163,11 @@
+     compute_encoder.set_bytes(offset_stride, 6);
+     compute_encoder.set_bytes(N, 7);
+     uint32_t dim0 = dims_ / 2;
+-    uint32_t dim1 = T;
+-    uint32_t dim2 = B * ((N + n_per_thread - 1) / n_per_thread);
+-    group_dims = get_block_dims(dim0, dim1, dim2);
++    uint32_t dim1 = decode_batch ? (N + 15) / 16 : T;
++    uint32_t dim2 = decode_batch ? B : B * ((N + n_per_thread - 1) / n_per_thread);
++    group_dims = decode_batch ? MTL::Size(std::min(dim0, 64u), 1, 1)
++                              : get_block_dims(dim0, dim1, dim2);
+     grid_dims = MTL::Size(dim0, dim1, dim2);
+   }
+
+   if (with_freqs) {
