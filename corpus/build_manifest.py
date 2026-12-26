@@ -56,7 +56,12 @@ def collect_libri(root, max_clips):
                 flac = chapter / f"{utt_id}.flac"
                 if not flac.is_file():
                     continue
-                rate, frames, ch, subtype = read_wav_meta(flac)
+                try:
+                    rate, frames, ch, subtype = read_wav_meta(flac)
+                except Exception:
+                    continue  # collect_midlands skips unreadable audio the same way
+                if rate <= 0:
+                    continue
                 dur = frames / rate
                 words = text.split()
                 entries.append({
@@ -101,6 +106,8 @@ def collect_midlands(root, max_clips):
         try:
             rate, frames, ch, subtype = read_wav_meta(wav)
         except Exception:
+            continue
+        if rate <= 0:
             continue
         dur = frames / rate
         entries.append({
