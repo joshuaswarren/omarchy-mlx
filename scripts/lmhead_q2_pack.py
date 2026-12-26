@@ -177,7 +177,7 @@ def dequant2(codes, scales):
     V = codes.shape[0]
     K = scales.shape[1] * 128
     W = np.empty((V, K), np.float64)
-    rows_per = max(1, _CHUNK_ELEMS // K)
+    rows_per = max(1, _CHUNK_ELEMS // max(1, K))
     for v0 in range(0, V, rows_per):
         nv = min(rows_per, V - v0)
         c = (codes[v0 : v0 + nv, :, None] >> _SHIFTS16) & np.uint32(3)

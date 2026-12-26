@@ -246,6 +246,12 @@ def test_lmhead_q2_pack_zero_blocks_and_validation():
     assert s_tiny[0, 0] == 0.0
     assert np.all(packer.dequant2(c_tiny, s_tiny) == 0.0)
 
+    # Zero-width layouts still dequantize to an empty [V, 0] array.
+    empty = packer.dequant2(np.empty((3, 0), np.uint32), np.empty((3, 0), np.float32))
+    assert empty.shape == (3, 0)
+    assert np.array_equal(empty, packer._dequant2_ref(np.empty((3, 0), np.uint32),
+                                                    np.empty((3, 0), np.float32)))
+
     with pytest.raises(ValueError):
         packer.pack2(np.zeros((256,), dtype=np.float32))
     with pytest.raises(ValueError):
