@@ -89,7 +89,8 @@ For affine Q4/Q8 Split-K verification with more than eight queries,
 `MLX_OMARCHY_SDPA_WIDE_VERIFY=1` widens the query grid for both dispatches,
 using at most 32 MiB of scratch or the device's storage-binding limit,
 whichever is smaller. Calls whose existing eight-row scratch exceeds that
-budget keep the existing size. Single-token decode and the per-row
+budget keep the existing size. The planner uses the smallest batch that
+achieves the reduced dispatch count. Single-token decode and the per-row
 128-key fold are unchanged.
 
 The [Vulkan decode execution guide](decode-execution.md) maps graph evaluation,

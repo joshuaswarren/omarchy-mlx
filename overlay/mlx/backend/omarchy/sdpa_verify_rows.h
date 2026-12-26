@@ -28,7 +28,15 @@ constexpr uint32_t quantized_sdpa_verify_rows(
   }
   const uint64_t row_bytes = uint64_t{heads} * blocks * (head_dim + 4u) * sizeof(float);
   const uint64_t budget = std::min(kQuantizedSdpaWideScratchBytes, storage_range);
-  return static_cast<uint32_t>(std::clamp<uint64_t>(budget / row_bytes, legacy, queries));
+  const auto capacity =
+      static_cast<uint32_t>(std::clamp<uint64_t>(budget / row_bytes, legacy, queries));
+  const uint32_t batches = (queries + capacity - 1u) / capacity;
+  if (batches == (queries + legacy - 1u) / legacy) {
+    return legacy;
+  }
+  // Use the smallest tile that achieves the dispatch count. Equal work for
+  // the queue does not justify keeping the entire capacity live in scratch.
+  return (queries + batches - 1u) / batches;
 }
 
 } // namespace mlx::core::omarchy

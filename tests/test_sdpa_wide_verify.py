@@ -26,7 +26,7 @@ class VerifyPlan(unittest.TestCase):
     def test_capacity_creates_tail_in_both_passes(self):
         cell = Cell(4, 19, 8193, dim=256)
         grids = expected_grids(cell, True, RANGE)
-        self.assertEqual([entry[1:] for entry in grids], [(65, 8, 15), (32, 15, 1), (65, 8, 4), (32, 4, 1)])
+        self.assertEqual([entry[1:] for entry in grids], [(65, 8, 10), (32, 10, 1), (65, 8, 9), (32, 9, 1)])
         trace = [(ids[0], *xyz) for ids, *xyz in grids]
         self.assertEqual(checked_trace(trace, grids), trace)
         with self.assertRaisesRegex(AssertionError, "unexpected P1/P2"):
@@ -35,6 +35,10 @@ class VerifyPlan(unittest.TestCase):
             checked_trace([*trace[:-1], (trace[-1][0], 32, 8, 1)], grids)
         with self.assertRaisesRegex(AssertionError, "unexpected P1/P2"):
             checked_trace([trace[1], trace[0], *trace[2:]], grids)
+
+    def test_capacity_growth_without_dispatch_reduction_is_unused(self):
+        cell = Cell(8, 15, 8193, dim=256)
+        self.assertEqual(expected_grids(cell, False, 30 << 20), expected_grids(cell, True, 30 << 20))
 
     def test_tree_mask_blocks_sibling_paths(self):
         cell = Cell(4, 9, 129, heads=8, kv_heads=2, mask="heads")

@@ -749,9 +749,10 @@ TEST_CASE("quantized SDPA verify batches rows within the scratch budget") {
 
   // A whole row must fit both the descriptor limit and the widening budget.
   constexpr uint64_t row = 32ull * 65 * (256 + 4) * sizeof(float);
-  CHECK(quantized_sdpa_verify_rows(19, 32, 65, 256, 15 * row - 1, true) == 14);
-  CHECK(quantized_sdpa_verify_rows(19, 32, 65, 256, 15 * row, true) == 15);
-  CHECK(quantized_sdpa_verify_rows(19, 32, 65, 256, range, true) == 15);
+  CHECK(quantized_sdpa_verify_rows(19, 32, 65, 256, 10 * row - 1, true) == 8);
+  CHECK(quantized_sdpa_verify_rows(19, 32, 65, 256, 10 * row, true) == 10);
+  CHECK(quantized_sdpa_verify_rows(19, 32, 65, 256, range, true) == 10);
+  CHECK(quantized_sdpa_verify_rows(15, 32, 65, 256, 14 * row, true) == 8);
   CHECK(quantized_sdpa_verify_rows(64, 32, 8192, 256, range, true) == 8);
 }
 
