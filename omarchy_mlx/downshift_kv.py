@@ -175,14 +175,65 @@ class DownshiftCache(AllotropeCache):
         return max(0, before - after)
 
     def downshift_cold_blocks(self, keep_warm_blocks: int) -> int:
-        """Downshift all but the last ``keep_warm_blocks`` per (layer, k/v)."""
+        """Downshift all but the last ``keep_warm_blocks`` per (layer, k/v).
+
+        The batched path retiers a whole (layer, k/v) cold set in one
+        stacked read -> one dequantize -> one quantize -> one pack -> one
+        ``mx.eval`` -> per-span writes, instead of one full GPU round trip
+        with a blocking eval per block. Pages keep their exact per-block
+        bytes: stacking adds an outer axis and both quantize and dequantize
+        work along the last dim, so every page's scales, biases and packed
+        words are computed from its own groups exactly as the per-block
+        path computes them (pinned by tests).
+        """
         saved = 0
         for layer in range(self.n_layers):
             for which in ("k", "v"):
                 pages = self.vpt.pages(layer, which)
                 n = len(pages)
-                for bi in range(max(0, n - keep_warm_blocks)):
+                cold = list(range(max(0, n - keep_warm_blocks)))
+                if len(cold) > 1:
+                    saved += self._downshift_batch(layer, which, pages, cold)
+                    continue
+                for bi in cold:
                     saved += self.downshift_block(layer, which, bi)
+        return saved
+
+    def _downshift_batch(self, layer, which, pages, cold) -> int:
+        """Retier ``cold`` block indexes of one (layer, k/v) in one pass."""
+        group = [bi for bi in cold if pages[bi].fmt.bits == self.downshift_policy.coarse_bits]
+        skipped = sum(self.downshift_block(layer, which, bi)
+                      for bi in cold if pages[bi].fmt.bits != self.downshift_policy.coarse_bits)
+        if not group:
+            return skipped
+        fine_fmt = Format(self.downshift_policy.fine_bits, pages[group[0]].fmt.group_size)
+        dense = mx.stack([self._read_block(pages[bi]) for bi in group])
+        q, sc, bi = mx.quantize(dense, group_size=fine_fmt.group_size, bits=fine_fmt.bits)
+        packed = _pack_quantized(q, sc, bi)
+        mx.eval(packed)
+        # _pack_quantized lays the stacked bytes out region-major: all q
+        # words, then all scales, then all biases. Page i's span payload is
+        # therefore three per-page slices, one per region — never one
+        # contiguous run.
+        shape = tuple(dense.shape[1:])
+        q_b, sc_b, bi_b = _packed_sizes(shape, dense.dtype, fine_fmt)
+        n = len(group)
+        saved = skipped
+        for i, block_index in enumerate(group):
+            page = pages[block_index]
+            q_lo, q_hi = i * q_b, (i + 1) * q_b
+            run = mx.concatenate([
+                packed[q_lo:q_hi],
+                packed[n * q_b + i * sc_b : n * q_b + (i + 1) * sc_b],
+                packed[n * (q_b + sc_b) + i * bi_b : n * (q_b + sc_b) + (i + 1) * bi_b],
+            ])
+            if int(run.size) > page.span.nbytes:
+                raise ValueError("fine pack exceeds coarse span")
+            self.slab.write(page.span, _pad_to_span(run, page.span.nbytes))
+            pages[block_index] = Page(
+                page.span, fine_fmt, page.n_tokens, page.dtype, page.shape
+            )
+            saved += max(0, page.span.nbytes - int(run.size))
         return saved
 
     def tier_stats(self) -> dict[str, int]:
