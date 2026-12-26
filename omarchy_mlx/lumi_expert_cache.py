@@ -1214,10 +1214,11 @@ class WavePrefillScheduler:
         idx = np.asarray(indices, dtype=np.int64).reshape(-1)
         order = np.argsort(idx, kind="stable")
         sorted_ids = idx[order]
+        if sorted_ids.size == 0:
+            return [], []
         boundary = np.empty(sorted_ids.shape, dtype=bool)
         boundary[0] = True
-        if sorted_ids.size > 1:
-            boundary[1:] = sorted_ids[1:] != sorted_ids[:-1]
+        boundary[1:] = sorted_ids[1:] != sorted_ids[:-1]
         starts = np.nonzero(boundary)[0]
         unique_ids = sorted_ids[starts]
         total = sorted_ids.size
