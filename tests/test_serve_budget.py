@@ -439,6 +439,57 @@ class AdmissionTests(unittest.TestCase):
         self.assertFalse(budget.identity_dead("garbage"))
         self.assertFalse(budget.identity_dead(budget.proc_identity(os.getpid())))
 
+    def test_identity_dead_treats_malformed_or_nonpositive_pid_as_uncertain(self):
+        # Missing, non-positive, boolean, float, or string PIDs must never read
+        # as provably dead (previously {} defaulted to pid=-1 -> /proc/-1/stat
+        # FileNotFoundError -> True, dropping the reservation from accounting).
+        for malformed in (
+            {},
+            {"pid": None, "starttime": 1},
+            {"pid": 0, "starttime": 1},
+            {"pid": -1, "starttime": 1},
+            {"pid": False, "starttime": 1},
+            {"pid": True, "starttime": 1},
+            {"pid": "999999", "starttime": 1},
+            {"pid": 999999.5, "starttime": 1},
+        ):
+            with self.subTest(malformed=malformed):
+                self.assertFalse(budget.identity_dead(malformed))
+        self.assertIsNone(budget.proc_identity(False))
+        self.assertIsNone(budget.proc_identity(True))
+        self.assertIsNone(budget.proc_identity(0))
+        self.assertIsNone(budget.proc_identity(-1))
+        self.assertFalse(budget.identity_alive({"pid": True, "starttime": 1}))
+
+    def test_validate_reservations_refuses_nonpositive_identity_pid(self):
+        for bad_pid in (0, -1, False, True):
+            with self.subTest(bad_pid=bad_pid), tempfile.TemporaryDirectory() as tmp:
+                home = Path(tmp)
+                budget.reservations_path(home).write_text(
+                    json.dumps({
+                        "svc": {
+                            "bytes": GiB,
+                            "note": "bad pid",
+                            "state": "pending",
+                            "identity": {"pid": bad_pid, "starttime": 1},
+                        }
+                    }),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(budget.BudgetError):
+                    budget.load_reservations(home)
+
+    def test_admit_and_reserve_refuses_invalid_state_before_writing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            with self.assertRaisesRegex(budget.BudgetError, "reservation state"):
+                budget.admit_and_reserve(
+                    "gemma", GiB, owner=budget.generate_owner(), home=home,
+                    state="active", available_bytes=16 * GiB,
+                    gpu_client_cap_bytes=16 * GiB)
+            # Refusal wrote nothing, so the reservations file stays readable.
+            self.assertEqual(budget.load_reservations(home), {})
+
 
 class GpuClientCapTests(unittest.TestCase):
     def test_gpu_client_cap_reads_sysfs(self):

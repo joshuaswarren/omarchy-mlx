@@ -128,6 +128,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-dflash2.patch
   mlx-lm-dflash2-tree.patch
   mlx-lm-maya.patch
+  mlx-lm-gpu-suffix.patch
   mlx-lm-trackk-kv.patch
   mlx-lm-sealkv-prokv.patch
   mlx-lm-inkling2-parameter-views.patch
@@ -826,6 +827,11 @@ apply mlx-lm-dflash2-tree.patch
 cp "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
    "$ROOT/scripts/omarchy_drafter.py" "$SITE/mlx_lm/"
 apply mlx-lm-maya.patch
+# Opt-in GPU-resident suffix corpus, using the existing single-sequence verifier.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  cp "$ROOT/scripts/omarchy_suffix.py" "$SITE/mlx_lm/omarchy_suffix.py"
+  apply mlx-lm-gpu-suffix.patch
+fi
 # Track K compact KV (robbiemu/sufficient-work, MIT): asymmetric K10/V6
 # per-channel affine tile seals, 128-row tiles at ~52% of dense BF16 with
 # per-32-row Euclidean error bounds. --trackk-kv converts KVCache leaves on
