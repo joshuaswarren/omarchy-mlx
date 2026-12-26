@@ -56,6 +56,11 @@ def packed_span_nbytes(
     return q_b + sc_b + sc_b
 
 
+def _pages_per_batch(page: Page, dense_bytes: int) -> int:
+    page_bytes = packed_span_nbytes(page.shape, page.dtype, Precision.FP16)
+    return max(1, dense_bytes // page_bytes)
+
+
 def kv_tier_footprint(
     n_layers: int,
     n_tokens: int,
@@ -124,11 +129,13 @@ class DownshiftCache(AllotropeCache):
         self.downshift_policy: DownshiftPolicy = pol
 
     def _alloc_quantized_span(
-        self, shape: tuple, dtype: mx.Dtype, coarse_bits: int
+        self, shape: tuple, dtype: mx.Dtype, coarse_fmt: Format
     ) -> Span:
-        """Reserve span sized for coarse tier; must still hold a later fine pack."""
-        coarse = packed_span_nbytes(shape, dtype, coarse_bits)
-        fine = packed_span_nbytes(shape, dtype, self.downshift_policy.fine_bits)
+        """Reserve a span for either tier at the page's group size."""
+        coarse = packed_span_nbytes(shape, dtype, coarse_fmt.bits, coarse_fmt.group_size)
+        fine = packed_span_nbytes(
+            shape, dtype, self.downshift_policy.fine_bits, coarse_fmt.group_size
+        )
         return self.slab.alloc(max(coarse, fine))
 
     def _store_block(self, layer: int, which: str, block_idx: int, x: mx.array) -> None:
@@ -143,7 +150,7 @@ class DownshiftCache(AllotropeCache):
             return
         q, sc, bi = mx.quantize(x, group_size=fmt.group_size, bits=fmt.bits)
         packed = _pack_quantized(q, sc, bi)
-        sp = self._alloc_quantized_span(tuple(x.shape), x.dtype, fmt.bits)
+        sp = self._alloc_quantized_span(tuple(x.shape), x.dtype, fmt)
         self.slab.write(sp, _pad_to_span(packed, sp.nbytes))
         self.vpt.append(
             layer, which, Page(sp, fmt, int(x.shape[2]), x.dtype, tuple(x.shape))
@@ -174,15 +181,75 @@ class DownshiftCache(AllotropeCache):
         after = int(packed.size)
         return max(0, before - after)
 
-    def downshift_cold_blocks(self, keep_warm_blocks: int) -> int:
-        """Downshift all but the last ``keep_warm_blocks`` per (layer, k/v)."""
+    def downshift_cold_blocks(
+        self, keep_warm_blocks: int, *, batch_dense_bytes: int = 0
+    ) -> int:
+        """Retier cold pages serially unless a positive dense-stack budget is given."""
         saved = 0
         for layer in range(self.n_layers):
             for which in ("k", "v"):
                 pages = self.vpt.pages(layer, which)
-                n = len(pages)
-                for bi in range(max(0, n - keep_warm_blocks)):
+                cold = range(max(0, len(pages) - keep_warm_blocks))
+                if batch_dense_bytes > 0 and len(cold) > 1:
+                    saved += self._downshift_batch(layer, which, pages, cold, batch_dense_bytes)
+                    continue
+                for bi in cold:
                     saved += self.downshift_block(layer, which, bi)
+        return saved
+
+    def _downshift_batch(
+        self, layer: int, which: str, pages: list[Page], cold: range, dense_bytes: int
+    ) -> int:
+        """Partition cold pages before stacking or choosing their fine format."""
+        groups: dict[tuple[tuple, mx.Dtype, int], list[int]] = {}
+        for block_index in cold:
+            page = pages[block_index]
+            if page.fmt.bits == self.downshift_policy.coarse_bits:
+                key = (page.shape, page.dtype, page.fmt.group_size)
+                groups.setdefault(key, []).append(block_index)
+
+        saved = 0
+        for group in groups.values():
+            size = _pages_per_batch(pages[group[0]], dense_bytes)
+            for start in range(0, len(group), size):
+                batch = group[start:start + size]
+                if len(batch) == 1:
+                    saved += self.downshift_block(layer, which, batch[0])
+                else:
+                    saved += self._downshift_group(pages, batch)
+        return saved
+
+    def _downshift_group(self, pages: list[Page], group: list[int]) -> int:
+        first = pages[group[0]]
+        fine_fmt = Format(self.downshift_policy.fine_bits, first.fmt.group_size)
+        dense = mx.stack([self._read_block(pages[block_index]) for block_index in group])
+        q, sc, bias = mx.quantize(dense, group_size=fine_fmt.group_size, bits=fine_fmt.bits)
+        packed = _pack_quantized(q, sc, bias)
+        # _pack_quantized lays the stacked bytes out region-major: all q
+        # words, then all scales, then all biases. Page i's span payload is
+        # therefore three per-page slices, one per region — never one
+        # contiguous run.
+        q_b, sc_b, bi_b = _packed_sizes(first.shape, first.dtype, fine_fmt)
+        n = len(group)
+        saved = 0
+        for i, block_index in enumerate(group):
+            page = pages[block_index]
+            q_lo, q_hi = i * q_b, (i + 1) * q_b
+            run = mx.concatenate([
+                packed[q_lo:q_hi],
+                packed[n * q_b + i * sc_b : n * q_b + (i + 1) * sc_b],
+                packed[n * (q_b + sc_b) + i * bi_b : n * (q_b + sc_b) + (i + 1) * bi_b],
+            ])
+            if int(run.size) > page.span.nbytes:
+                raise ValueError("fine pack exceeds coarse span")
+            self.slab.write(page.span, _pad_to_span(run, page.span.nbytes))
+            pages[block_index] = Page(
+                page.span, fine_fmt, page.n_tokens, page.dtype, page.shape
+            )
+            saved += max(0, page.span.nbytes - int(run.size))
+        # Materialize the writes now so later batches don't retain this packed buffer.
+        chunks = {pages[i].span.offset // self.slab.CHUNK for i in group}
+        mx.eval([self.slab.chunks[i] for i in chunks])
         return saved
 
     def tier_stats(self) -> dict[str, int]:
