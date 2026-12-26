@@ -1,5 +1,8 @@
 #include "sdpa_prefill_select.h"
 
+#include <cstdint>
+#include <initializer_list>
+
 using namespace mlx::core::omarchy;
 
 // maxComputeSharedMemorySize the Apple parts report.
@@ -210,6 +213,126 @@ int main() {
       sdpa_mask_flash_requested(nullptr, "Apple M5 Pro (G17S B1)", true, false) ||
       sdpa_mask_flash_requested(nullptr, nullptr, true, false)) {
     return 16;
+  }
+
+  // --- sdpa_causal_flash_lengths_admitted ---
+  // An empty prompt and every q_len below 64 keep the composed route,
+  // whatever k_len and whichever twins are available: the shader shifts a
+  // partial subgroup back to q_len - 8 in unsigned arithmetic.
+  for (int q_len : {0, 1, 7, 8, 31, 32, 63}) {
+    for (int k_len : {q_len, 64, 4096}) {
+      for (int twins = 0; twins < 4; ++twins) {
+        if (sdpa_causal_flash_lengths_admitted(
+                q_len, k_len, (twins & 1) != 0, (twins & 2) != 0)) {
+          return 40;
+        }
+      }
+    }
+  }
+  // From 64 rows up every q_len is admitted with an aligned k_len, whether
+  // or not q_len is a multiple of 8 or of the 32-row workgroup.
+  for (int q_len = 64; q_len <= 300; ++q_len) {
+    const int k_len = (q_len + 7) & ~7;
+    if (!sdpa_causal_flash_lengths_admitted(q_len, k_len, false, false)) {
+      return 41;
+    }
+  }
+  // k_len below q_len would wrap the key offset k_len - q_len: refused even
+  // with the tail twins and Steel available.
+  if (sdpa_causal_flash_lengths_admitted(128, 120, false, false) ||
+      sdpa_causal_flash_lengths_admitted(128, 127, true, true) ||
+      sdpa_causal_flash_lengths_admitted(65, 64, true, true) ||
+      sdpa_causal_flash_lengths_admitted(64, 0, true, true)) {
+    return 42;
+  }
+  // A k_len that is not a multiple of 8 needs the tail twins or Steel.
+  for (int ragged = 1; ragged < 8; ++ragged) {
+    if (sdpa_causal_flash_lengths_admitted(64, 64 + ragged, false, false) ||
+        !sdpa_causal_flash_lengths_admitted(64, 64 + ragged, true, false) ||
+        !sdpa_causal_flash_lengths_admitted(64, 64 + ragged, false, true)) {
+      return 43;
+    }
+  }
+  if (!sdpa_causal_flash_lengths_admitted(64, 64, false, false) ||
+      !sdpa_causal_flash_lengths_admitted(2065, 2072, false, false)) {
+    return 44;
+  }
+
+  // --- sdpa_causal_flash_out_extent_admitted ---
+  // 32 heads x 2048 rows x head_dim 128 is 2^23 elements per batch entry:
+  // a batch of 255 fits the 32-bit output index, 256 reaches 2^31.
+  if (!sdpa_causal_flash_out_extent_admitted(1, 32, 2048, 128) ||
+      !sdpa_causal_flash_out_extent_admitted(2, 32, 2048, 128) ||
+      !sdpa_causal_flash_out_extent_admitted(255, 32, 2048, 128) ||
+      sdpa_causal_flash_out_extent_admitted(256, 32, 2048, 128)) {
+    return 45;
+  }
+  // Batches whose element count wraps a 32-bit product (512 gives 2^32) are
+  // refused, not admitted as zero.
+  if (sdpa_causal_flash_out_extent_admitted(512, 32, 2048, 128) ||
+      sdpa_causal_flash_out_extent_admitted(1 << 20, 32, 2048, 128)) {
+    return 46;
+  }
+  // The bound is strict at 2^31 elements.
+  if (!sdpa_causal_flash_out_extent_admitted(1, 1, 16777215, 128) ||
+      sdpa_causal_flash_out_extent_admitted(1, 1, 16777216, 128)) {
+    return 47;
+  }
+  if (sdpa_causal_flash_out_extent_admitted(-1, 32, 64, 128) ||
+      sdpa_causal_flash_out_extent_admitted(1, 32, -64, 128)) {
+    return 48;
+  }
+
+  // --- sdpa_causal_flash_grid_x ---
+  // Enough workgroups for every row and no workgroup without one, at 32
+  // rows (128-thread kernels) and 64 rows (Steel). An empty prompt would be
+  // a zero-size dispatch, which is why the length gate refuses it first.
+  if (sdpa_causal_flash_grid_x(0u, 32u) != 0u ||
+      sdpa_causal_flash_grid_x(64u, 32u) != 2u ||
+      sdpa_causal_flash_grid_x(65u, 32u) != 3u ||
+      sdpa_causal_flash_grid_x(2065u, 32u) != 65u ||
+      sdpa_causal_flash_grid_x(64u, 64u) != 1u ||
+      sdpa_causal_flash_grid_x(65u, 64u) != 2u) {
+    return 49;
+  }
+  for (uint32_t wg_rows : {32u, 64u}) {
+    for (uint32_t q_len = 64u; q_len <= 1100u; ++q_len) {
+      const uint32_t grid = sdpa_causal_flash_grid_x(q_len, wg_rows);
+      if (grid * wg_rows < q_len || (grid - 1u) * wg_rows >= q_len) {
+        return 50;
+      }
+    }
+  }
+  // Row coverage of the 128-thread kernels on that grid, as
+  // shaders/sdpa_prefill_flash_causal_coopmat.comp lays it out: subgroup s
+  // of workgroup g starts at (grid - 1 - g) * 32 + 8 * s, a start at or
+  // past q_len is skipped, and the others are clamped to q_len - 8. Every
+  // admitted q_len must have each row written and no row past the end.
+  for (uint32_t q_len = 64u; q_len <= 300u; ++q_len) {
+    const uint32_t grid = sdpa_causal_flash_grid_x(q_len, 32u);
+    bool written[300] = {};
+    for (uint32_t g = 0u; g < grid; ++g) {
+      for (uint32_t s = 0u; s < 4u; ++s) {
+        uint32_t row0 = (grid - 1u - g) * 32u + s * 8u;
+        if (row0 >= q_len) {
+          continue;
+        }
+        if (row0 > q_len - 8u) {
+          row0 = q_len - 8u;
+        }
+        for (uint32_t r = 0u; r < 8u; ++r) {
+          if (row0 + r >= q_len) {
+            return 51;
+          }
+          written[row0 + r] = true;
+        }
+      }
+    }
+    for (uint32_t row = 0u; row < q_len; ++row) {
+      if (!written[row]) {
+        return 52;
+      }
+    }
   }
   return 0;
 }

@@ -39360,8 +39360,10 @@ void ScaledDotProductAttention::eval_gpu(
         cf_caps.max_compute_work_group_invocations >= 128u &&
         cf_caps.max_compute_shared_memory_size >= 9216u &&
         inputs.size() == 3 && do_causal_ && !has_sinks_ &&
-        !output_logsumexp_ && q_len >= 64 && k_len >= q_len &&
-        (k_len % 8 == 0 || cf_tail_ok || steel_selected) && q.dtype() == bfloat16 &&
+        !output_logsumexp_ &&
+        omarchy::sdpa_causal_flash_lengths_admitted(
+            q_len, k_len, cf_tail_ok, steel_selected) &&
+        q.dtype() == bfloat16 &&
         k.dtype() == bfloat16 &&
         v.dtype() == bfloat16 && out.dtype() == bfloat16 &&
         head_dim == v_dim &&
@@ -39381,9 +39383,8 @@ void ScaledDotProductAttention::eval_gpu(
         checked_item_offset(k, k.size(), tag, out) % 8 == 0 &&
         checked_item_offset(v, v.size(), tag, out) % 8 == 0 &&
         checked_item_offset(out, out.size(), tag, out) % 8 == 0 &&
-        static_cast<uint64_t>(batch) * heads * q_len *
-                static_cast<uint64_t>(head_dim) <
-            (1ull << 31) &&
+        omarchy::sdpa_causal_flash_out_extent_admitted(
+            batch, heads, q_len, head_dim) &&
         static_cast<uint64_t>(k.shape(0)) * k.strides()[0] < (1ull << 31) &&
         static_cast<uint64_t>(v.shape(0)) * v.strides()[0] < (1ull << 31) &&
         static_cast<uint64_t>(q.shape(0)) * q.strides()[0] < (1ull << 31)) {
@@ -39410,8 +39411,8 @@ void ScaledDotProductAttention::eval_gpu(
         const omarchy::ComputeKernel steel_kernel = head_dim == 256
             ? omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16SteelHd256
             : omarchy::ComputeKernel::SdpaCausalFlashCoopmatBF16Steel;
-        const uint32_t wg_x =
-            (static_cast<uint32_t>(q_len) + kSteelWgRows - 1u) / kSteelWgRows;
+        const uint32_t wg_x = omarchy::sdpa_causal_flash_grid_x(
+            static_cast<uint32_t>(q_len), kSteelWgRows);
         if (batch == 1) {
           if (const array* transpose_plan =
                   omarchy::find_sdpa_transpose_out(out);
@@ -39547,8 +39548,8 @@ void ScaledDotProductAttention::eval_gpu(
           cf_kernel,
           cf_bindings,
           params,
-          (static_cast<uint32_t>(q_len) + kCausalFlashWgRows - 1u) /
-              kCausalFlashWgRows,
+          omarchy::sdpa_causal_flash_grid_x(
+              static_cast<uint32_t>(q_len), kCausalFlashWgRows),
           cf_grid_y,
           static_cast<uint32_t>(batch));
       return;

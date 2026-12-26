@@ -250,4 +250,48 @@ inline int sdpa_causal_flash_pad_stage_rows(int k_len, int q_len) {
   return ((k_len + (q_len_pad - q_len) + 15) & ~15) + 16;
 }
 
+// Length contract of the causal flash prefill route
+// (shaders/sdpa_prefill_flash_causal_coopmat.comp and its twins). The
+// shader computes the key offset as k_len - q_len and shifts a subgroup
+// whose eight rows run past the end back to q_len - 8, both in unsigned
+// arithmetic, and a workgroup covers 32 query rows. So an empty or short
+// prompt (q_len < 64) and k_len < q_len keep the composed route. A k_len
+// that is not a multiple of 8 needs the TAIL_K twins (|tail_ok|) or the
+// Steel kernel (|steel_selected|), which stage the partial key block
+// themselves. Batch and head counts do not enter: they are the Z and Y
+// extents of the dispatch grid. Pure.
+inline bool sdpa_causal_flash_lengths_admitted(
+    int q_len,
+    int k_len,
+    bool tail_ok,
+    bool steel_selected) {
+  return q_len >= 64 && k_len >= q_len &&
+      (k_len % 8 == 0 || tail_ok || steel_selected);
+}
+
+// The causal flash kernels index the output with 32-bit element offsets:
+// output_offset + (batch * heads + head) * q_len * head_dim. The whole
+// output must stay below 2^31 elements, so a large batch falls back to the
+// composed route instead of wrapping. Pure.
+inline bool sdpa_causal_flash_out_extent_admitted(
+    int batch,
+    int heads,
+    int q_len,
+    int head_dim) {
+  if (batch < 0 || heads < 0 || q_len < 0 || head_dim < 0) {
+    return false;
+  }
+  return static_cast<uint64_t>(batch) * static_cast<uint64_t>(heads) *
+          static_cast<uint64_t>(q_len) * static_cast<uint64_t>(head_dim) <
+      (1ull << 31);
+}
+
+// Workgroups along X for |q_len| query rows at |wg_rows| rows per workgroup
+// (32 for the 128-thread kernels, 64 for Steel): every row gets a workgroup,
+// and the last one is partial when q_len is not a multiple of |wg_rows|.
+// Pure.
+inline uint32_t sdpa_causal_flash_grid_x(uint32_t q_len, uint32_t wg_rows) {
+  return (q_len + wg_rows - 1u) / wg_rows;
+}
+
 } // namespace mlx::core::omarchy
