@@ -872,4 +872,25 @@ inline IntelQmmTile intel_qmm_ragged_tile(
   return IntelQmmTile::M32;
 }
 
+// Scoped MXFP4 verify crossover from the G17C matched ABBA receipt, not
+// a blanket NAX floor change: the square 2304x2304 projection regressed.
+// Keep this opt-in until decode/logit parity across the new band is qualified.
+inline uint32_t qmm_prefill_fp_nax_bf16_min_m_requested(
+    const std::string& device_name,
+    uint32_t matrix_k,
+    uint32_t matrix_n,
+    int bits,
+    int group_size,
+    bool single_weight) {
+  if (const char* mode = omarchy::env_str("MLX_OMARCHY_QMM_FP_NAX_BF16")) {
+    return mode[0] != '\0' && mode[0] != '0' ? 8u : 16u;
+  }
+  const char* wide = omarchy::env_str("MLX_OMARCHY_QMM_FP_NAX_WIDE_VERIFY");
+  return wide != nullptr && std::strcmp(wide, "1") == 0 && single_weight &&
+          device_name.find("G17C") != std::string::npos && bits == 4 &&
+          group_size == 32 && matrix_k == 2304 && matrix_n == 8600
+      ? 9u
+      : 16u;
+}
+
 } // namespace mlx::core::omarchy
