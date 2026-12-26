@@ -73,6 +73,7 @@ SERIES_PATCHES=(
   mlx-lm-server-skip-logprob-read.patch
   mlx-lm-generation-failure.patch
   mlx-lm-release-finished.patch
+  mlx-lm-skip-disabled-segment-kv.patch
   mlx-lm-gated-delta-fast-route.patch
   mlx-lm-gated-delta-fast-route-repeat.patch
   mlx-lm-gated-delta-raw.patch
@@ -324,6 +325,9 @@ apply mlx-lm-generation-failure.patch
 # Finished-request KV (#245): drop the last responses before the worker idles,
 # so the extracted KV is not held until the next request; both series.
 apply mlx-lm-release-finished.patch
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-skip-disabled-segment-kv.patch
+fi
 apply mlx-lm-gated-delta-fast-route.patch
 # GDN fast-route Hk!=Hv repeat: Qwen3.5-9B (Hk=16, Hv=32) hit the composed
 # per-token fallback without this; A/B 42 -> 317 tok/s prefill 512 on M2.

@@ -20,7 +20,7 @@ import weakref
 import pytest
 
 from tests.test_apply_mlxlm_series import _pristine_venv
-from tests.test_mlxlm_generation_failure import extract
+from tests.test_mlxlm_generation_failure import extract, prompt_cache
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -30,7 +30,10 @@ def patched_source(request, tmp_path_factory):
     root = _pristine_venv(tmp_path_factory.mktemp("release-finished"), request.param)
     series = "patches" if request.param == "0.31.3" else "patches/mlx-lm-0.32"
     site = root / "lib/python3.11/site-packages"
-    for name in ("mlx-lm-generation-failure.patch", "mlx-lm-release-finished.patch"):
+    names = ["mlx-lm-generation-failure.patch", "mlx-lm-release-finished.patch"]
+    if request.param == "0.31.3":
+        names.append("mlx-lm-skip-disabled-segment-kv.patch")
+    for name in names:
         subprocess.run(["patch", "--directory", str(site), "--strip=1", "--fuzz=0", "--quiet"],
                        input=(REPO / series / name).read_bytes(), check=True)
     return site / "mlx_lm/server.py"
@@ -46,7 +49,7 @@ class Buffer:
         return False
 
 
-def run_worker(server_source, segmented, steps=1):
+def run_worker(server_source, segmented, steps=1, stock_cache_size=None):
     """One request through the patched worker. Returns (finished-response KV alive while waiting,
     segment KV alive during decode, segment KV alive while waiting)."""
     queue = Queue()
@@ -101,12 +104,17 @@ def run_worker(server_source, segmented, steps=1):
                  "Response": lambda *args: args, "logging": logging,
                  "_make_sampler": lambda *args: None, "_make_logits_processors": lambda *args: None,
                  "_format_top_logprobs": lambda *args: [], "gc": gc}
+    stock_cache = prompt_cache(server_source)
+    namespace["LRUPromptCache"] = type(stock_cache)
     cls = extract(server_source, "ResponseGenerator", {"_generate", "cli_args", "_fail_batch"}, namespace)
     worker = cls()
     worker.model_provider = provider
     # a zero-size prompt cache, as `serve` runs (--prompt-cache-size 0): nothing keeps the extracted KV
     worker.prompt_cache = SimpleNamespace(insert_cache=lambda *a, **k: None, fetch_nearest_cache=lambda *a, **k: ([], a[1]),
                                           nbytes=0, trim_to=lambda **k: None, __len__=lambda self: 0)
+    if stock_cache_size is not None:
+        stock_cache.max_size = stock_cache_size
+        worker.prompt_cache = stock_cache
     worker._is_distributed = False
     worker._stop = False
     worker._time_budget = [None] * steps
@@ -134,8 +142,9 @@ def run_worker(server_source, segmented, steps=1):
     worker._generate()
     assert final, "the fake batch never produced a finished response"
     assert seen["final_waiting"], "the worker never reached its idle wait"
-    if segmented:
+    if segmented and stock_cache_size != 0:
         assert segment and seen["decode"] and seen["waiting"], "the segment extraction never ran"
+    seen["segment_extractions"] = len(segment)
     if steps > 1:
         assert seen["next_step"], "the second decode step never ran"
     return seen
@@ -151,6 +160,13 @@ def test_segment_cache_released_during_decode_and_while_waiting(patched_source):
     assert not any(seen["final_waiting"]), "a finished request's KV is still reachable while the worker waits"
     assert not any(seen["decode"]), "the extracted segment cache (the prompt's KV) is still bound during decode"
     assert not any(seen["waiting"]), "the extracted segment cache (the prompt's KV) is still bound while the worker waits"
+
+
+@pytest.mark.parametrize("patched_source", ["0.31.3"], indirect=True)
+@pytest.mark.parametrize("size", [0, 1])
+def test_stock_cache_captures_prompt_segments_only_when_enabled(patched_source, size):
+    seen = run_worker(patched_source, segmented=True, stock_cache_size=size)
+    assert seen["segment_extractions"] == size
 
 
 def test_finished_response_released_before_the_next_decode_step(patched_source):
