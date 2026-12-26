@@ -1,0 +1,273 @@
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -1777,10 +1777,18 @@
+         """
+         In-place filter to keep just the given indices in the cache.
+         """
++        rows = _host_list(batch_indices)
++        padding = self.left_padding_list
++        if (
++            rows == list(range(self.offset.shape[0]))
++            and padding is not None
++            and min(padding) == 0
++        ):
++            return
+         if self.keys is not None:
+             self.keys = self.keys[batch_indices]
+             self.values = self.values[batch_indices]
+-        rows, mirror = _host_list(batch_indices), self.offset_list
++        mirror = self.offset_list
+         self._set_offset(
+             self.offset[batch_indices], None if rows is None or mirror is None else [mirror[i] for i in rows]
+         )
+@@ -1860,8 +1868,10 @@
+ 
+     def extract(self, idx):
+         cache = KVCache()
+-        mx.eval(self.left_padding)
+-        padding = self.left_padding.tolist()[idx]
++        padding = self.left_padding_list
++        if padding is None:
++            padding = self.left_padding.tolist()
++        padding = padding[idx]
+         cache.keys = mx.contiguous(self.keys[idx : idx + 1, :, padding : self._idx])
+         cache.values = mx.contiguous(self.values[idx : idx + 1, :, padding : self._idx])
+         cache.offset = cache.keys.shape[2]
+@@ -2420,95 +2430,152 @@
+     common_prefix: int  # Length of common prefix with any path
+ 
+ 
++class _PromptRadixNode:
++    __slots__ = ("label", "children", "tokens", "value")
++
++    def __init__(self, label):
++        self.label = label
++        self.children = {}
++        self.tokens = None
++        self.value = None
++
++    def compact(self):
++        if self.tokens is None and len(self.children) == 1:
++            child = next(iter(self.children.values()))
++            self.label += child.label
++            self.children = child.children
++            self.tokens = child.tokens
++            self.value = child.value
++
++
++def _prompt_edge_match(label, tokens, start):
++    # Compare runs in list code instead of visiting each token in Python.
++    lo, hi = 0, min(len(label), len(tokens) - start)
++    if label[:hi] == tokens[start : start + hi]:
++        return hi
++    while lo + 1 < hi:
++        mid = (lo + hi) // 2
++        if label[lo:mid] == tokens[start + lo : start + mid]:
++            lo = mid
++        else:
++            hi = mid
++    return lo
++
++
+ class PromptTrie:
+     def __init__(self):
+         self._trie = {}
+ 
+     def add(self, model: Any, tokens: List[int], value: Any):
+-        if model not in self._trie:
+-            self._trie[model] = {}
+-
+-        current = self._trie[model]
+-        for tok in tokens:
+-            if tok not in current:
+-                current[tok] = {}
+-            current = current[tok]
+-        prev = current.get("__value__", None)
+-        current["__value__"] = value
++        node = self._trie.get(model)
++        if node is None:
++            self._trie[model] = node = _PromptRadixNode([])
++        i = 0
++        while i < len(tokens):
++            tok = tokens[i]
++            child = node.children.get(tok)
++            if child is None:
++                node.children[tok] = node = _PromptRadixNode(tokens[i:])
++                break
++            n = _prompt_edge_match(child.label, tokens, i)
++            if n < len(child.label):
++                branch = _PromptRadixNode(child.label[:n])
++                child.label = child.label[n:]
++                branch.children[child.label[0]] = child
++                node.children[tok] = child = branch
++            node = child
++            i += n
++        prev = node.value
++        node.tokens = list(tokens)
++        node.value = value
+         return prev
+ 
++    def _path(self, model, tokens):
++        node = self._trie[model]
++        path = [(0, node)]
++        i = 0
++        while i < len(tokens):
++            child = node.children[tokens[i]]
++            end = i + len(child.label)
++            if child.label != tokens[i:end]:
++                raise KeyError(tokens[i])
++            node, i = child, end
++            path.append((i, node))
++        return path
++
+     def get(self, model: Any, tokens: List[int]):
+-        current = self._trie[model]
+-        for tok in tokens:
+-            current = current[tok]
+-        return current["__value__"]
++        _, node = self._path(model, tokens)[-1]
++        if node.tokens is None:
++            raise KeyError("__value__")
++        return node.value
+ 
+     def pop(self, model: Any, tokens: List[int]):
+-        path = [self._trie[model]]
+-        for tok in tokens:
+-            path.append(path[-1][tok])
+-        value = path[-1].pop("__value__")
+-        for i in range(len(tokens), 0, -1):
+-            node = path[i]
+-            parent = path[i - 1]
+-            tok = tokens[i - 1]
+-            if len(node) > 0:
++        path = self._path(model, tokens)
++        _, node = path[-1]
++        if node.tokens is None:
++            raise KeyError("__value__")
++        value = node.value
++        node.tokens = node.value = None
++        for j in range(len(path) - 1, 0, -1):
++            _, node = path[j]
++            if node.tokens is None and not node.children:
++                del path[j - 1][1].children[node.label[0]]
++            else:
++                node.compact()
+                 break
+-            del parent[tok]
++        if path[0][1].tokens is None and not path[0][1].children:
++            del self._trie[model]
+         return value
+ 
+     def pop_prefixes(self, model: Any, tokens: List[int]):
++        path = self._path(model, tokens)[:-1]
+         values = []
+-        current = self._trie[model]
+-        for i, tok in enumerate(tokens):
+-            if "__value__" in current:
+-                values.append((i, current.pop("__value__")))
+-            current = current[tok]
++        for n, node in path:
++            if node.tokens is not None:
++                values.append((n, node.value))
++                node.tokens = node.value = None
++        for _, node in reversed(path[1:]):
++            node.compact()
+         return values
+ 
+     def search(self, model: Any, tokens: List[int]) -> PromptTrieResult:
+-        if model not in self._trie:
++        node = self._trie.get(model)
++        if node is None:
+             return PromptTrieResult(model, None, None, None, 0)
+ 
+-        current = self._trie[model]
+-
+-        if not tokens and "__value__" in current:
+-            return PromptTrieResult(model, [], None, None, 0)
+-
+-        # Walk the tokens as far as we can
+-        last_index = -1
+-        index = 0
+-        while index < len(tokens) and tokens[index] in current:
+-            current = current[tokens[index]]
+-            if "__value__" in current:
+-                last_index = index
+-            index += 1
+-
+-        # Got an exact match
+-        if last_index == len(tokens) - 1 >= 0:
++        shorter = None
++        i = 0
++        while i < len(tokens):
++            child = node.children.get(tokens[i])
++            if child is None:
++                break
++            n = _prompt_edge_match(child.label, tokens, i)
++            i += n
++            node = child
++            if n < len(child.label):
++                break
++            if node.tokens is not None:
++                shorter = node.tokens
++        if node.tokens is not None and len(node.tokens) == i == len(tokens):
+             return PromptTrieResult(model, tokens, None, None, 0)
+ 
+-        # Check if we found a prefix at any point
+-        shorter = None
+-        if last_index > 0:
+-            shorter = tokens[: last_index + 1]
+-
+-        # Check for sequences that are longer
++        # Retain the traversal order for ties between equally short extensions.
+         longer = None
+-        common_prefix = index
+-        if index > 0:
+-            best = None
+-            stack = [(current, [])]
+-            while stack:
+-                current, extra = stack.pop()
+-                if "__value__" in current:
+-                    if best is None or len(extra) < len(best):
+-                        best = extra
+-                elif best is None or len(extra) < len(best):
+-                    for tok in current:
+-                        stack.append((current[tok], extra + [tok]))
+-            longer = tokens[:index] + best
+-        return PromptTrieResult(model, None, shorter, longer, common_prefix)
++        stack = [node] if i else []
++        while stack:
++            child = stack.pop()
++            if child.tokens is not None:
++                if longer is None or len(child.tokens) < len(longer):
++                    longer = child.tokens
++            else:
++                stack.extend(child.children.values())
++        return PromptTrieResult(
++            model,
++            None,
++            None if shorter is None else shorter[:],
++            None if longer is None else longer[:],
++            i,
++        )
+ 
+ 
+ class LRUPromptCache:
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -1958,7 +1958,15 @@
+ 
+     def split(self, indices: List[int]):
+         indices = sorted(indices)
+-        indices_left = sorted(set(range(len(self.uids))) - set(indices))
++        all_rows = list(range(len(self.uids)))
++        if indices == all_rows:
++            # Transfer ownership when prefill hands the whole cohort to decode.
++            new_batch = copy.copy(self)
++            self.prompt_cache = []
++            self.filter([])
++            new_batch.filter(indices)
++            return new_batch
++        indices_left = sorted(set(all_rows) - set(indices))
+         new_batch = self._copy()
+         self.filter(indices_left)
+         new_batch.filter(indices)

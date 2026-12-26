@@ -533,6 +533,94 @@ else:
     assert r.returncode == 0, f"behavior check failed on {version}:\n{r.stderr[-400:]}"
 
 
+@pytest.mark.parametrize("venv", ["0.32.0"], indirect=True)
+def test_prompt_radix_and_four_row_handoff(venv):
+    pytest.importorskip("mlx.core")
+    pytest.importorskip("transformers")
+    root, _ = venv
+    result = _apply(root)
+    assert result.returncode == 0, result.stdout + result.stderr
+    _run_patched(
+        """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import mlx.core as mx
+from mlx_lm.generate import PromptProcessingBatch
+from mlx_lm.models.cache import BatchKVCache, KVCache, LRUPromptCache, PromptTrie
+
+prefix = list(range(32768))
+a, b = prefix + [90, 91], prefix + [92, 93]
+t = PromptTrie()
+t.add("a", a, "left")
+t.add("a", b, "right")
+t.add("a", prefix[:1], "one")
+t.add("b", a, "other model")
+assert t.search("a", a).exact == a
+assert t.search("b", b).longer == a
+m = t.search("a", prefix + [94])
+assert (m.shorter, m.longer, m.common_prefix) == (prefix[:1], b, len(prefix))
+assert t.pop("a", b) == "right"
+m = t.search("a", prefix[:-1])
+assert (m.shorter, m.longer, m.common_prefix) == (prefix[:1], a, len(prefix) - 1)
+assert t.pop_prefixes("a", a) == [(1, "one")]
+assert t.get("a", a) == "left"
+assert t.pop("a", a) == "left"
+assert t.search("a", a).exact is None
+assert t.get("b", a) == "other model"
+
+def kv(row, n):
+    c = KVCache()
+    k = mx.full((1, 2, n, 4), row, dtype=mx.float32)
+    c.update_and_fetch(k, k + 100)
+    return c
+
+lru = LRUPromptCache(max_size=2)
+lru.insert_cache("a", [1, 2], [kv(1, 2)])
+lru.insert_cache("a", [1, 2, 3, 4], [kv(2, 4)])
+assert len(lru) == 1
+c, rest = lru.fetch_nearest_cache("a", [1, 2, 3, 9])
+assert c[0].offset == 3 and rest == [9]
+c, rest = lru.fetch_nearest_cache("a", [1, 2, 3, 4])
+assert c[0].offset == 4 and rest == []
+lru.trim_to(n_sequences=0)
+assert lru.nbytes == 0 and lru.fetch_nearest_cache("a", [1, 2]) == (None, [1, 2])
+
+mx.set_default_device(mx.cpu)
+sizes = [32768, 32765, 32767, 32764]
+batch = PromptProcessingBatch(
+    None, [0, 1, 2, 3], [[kv(i, n)] for i, n in enumerate(sizes)],
+    samplers=[None] * 4, logits_processors=[None] * 4,
+)
+source = batch.prompt_cache[0]
+backing = source.keys
+moved = batch.split([3, 2, 1, 0])
+assert batch.uids == [] and not batch.prompt_cache
+assert moved.prompt_cache[0] is source and source.keys is backing
+assert source.offset.tolist() == sizes
+for row, n in enumerate(sizes):
+    c = moved.extract_cache(row)[0]
+    assert c.offset == n
+    assert mx.all(c.keys == row).item() and mx.all(c.values == row + 100).item()
+source.left_padding = mx.array([0, 3, 1, 4])
+assert source.extract(1).offset == sizes[1]  # Outside assignment clears the host mirror.
+partial = moved.split([3, 1])
+assert moved.uids == [0, 2] and partial.uids == [1, 3]
+for part in (moved, partial):
+    for i, row in enumerate(part.uids):
+        c = part.extract_cache(i)[0]
+        assert c.offset == sizes[row] and mx.all(c.keys == row).item()
+# Full but padded in every row must still normalize padding, not skip filter.
+c = BatchKVCache([2, 3])
+k = mx.ones((2, 1, 5, 4))
+c.update_and_fetch(k, k)
+c.filter([0, 1])
+assert c._idx == 3 and c.left_padding.tolist() == [0, 1]
+""",
+        root / "lib/python3.11/site-packages/mlx_lm",
+    )
+
+
 @pytest.mark.parametrize("venv", ["0.31.3"], indirect=True)
 def test_legacy_cache_constructs_with_only_the_offset_patch(venv, tmp_path):
     """Do not let the preceding SSM patch supply imports to this patch."""
