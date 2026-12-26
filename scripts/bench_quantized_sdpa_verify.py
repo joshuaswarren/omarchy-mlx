@@ -123,7 +123,11 @@ def capture(mx, run):
 def expected_grids(cell, wide, max_range):
     blocks = (cell.keys + 127) // 128
     row_bytes = cell.heads * blocks * (cell.dim + 4) * 4
-    batch = min(cell.rows, max(8, min(max_range, 32 << 20) // row_bytes) if wide else 8)
+    legacy = min(8, cell.rows)
+    capacity = min(cell.rows, max(legacy, min(max_range, 32 << 20) // row_bytes)) if wide else legacy
+    legacy_batches = (cell.rows + legacy - 1) // legacy
+    batches = (cell.rows + capacity - 1) // capacity
+    batch = (cell.rows + batches - 1) // batches if batches < legacy_batches else legacy
     p1_name = f"SdpaDecodeSplitQ{cell.bits}MsP1R{cell.heads // cell.kv_heads}BF16Hd{cell.dim}"
     p1 = [kernel_id_by_name(p1_name)]
     if (cell.bits, cell.dim, cell.heads // cell.kv_heads) == (8, 256, 8):
