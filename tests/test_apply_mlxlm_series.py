@@ -866,3 +866,105 @@ for sparse_min in (1, 32768):
                 for cache, (keys, values) in zip(restored.caches, prefixes):
                     assert cache.prefix_keys is keys and cache.prefix_values is values
 """, site)
+
+
+def test_batch_dense_filter_crops_before_gather(tmp_path):
+    mlx_lm_dir = _patched_mlx_lm(tmp_path, "0.32.0")
+    code = """
+import pathlib
+import sys
+sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent))
+import mlx.core as mx
+from mlx_lm.models.cache import BatchKVCache
+
+cache = BatchKVCache([0, 2048, 3072, 4096])
+k = mx.arange(4 * 4353).reshape(4, 1, 4353, 1)
+cache.update_and_fetch(k, -k)
+old_nbytes = cache.nbytes
+# An MLX index exercises the fallback when no host row metadata is supplied.
+cache.filter(mx.array([3, 1]))
+assert cache.size() == 2305
+assert cache.left_padding_list == [2048, 0]
+assert cache.offset.tolist() == [257, 2305]
+assert cache.nbytes < old_nbytes / 3
+keys, values = cache.keys_and_values()
+assert mx.array_equal(keys, k[..., 2048:, :][[3, 1]]).item()
+assert mx.array_equal(values, -keys).item()
+assert mx.array_equal(cache.make_mask(1)[:, 0, 0],
+                      mx.arange(2306)[None, :] >= mx.array([[2048], [0]])).item()
+new = mx.array([[[[123]]], [[[456]]]])
+cache.update_and_fetch(new, new)
+assert cache.offset.tolist() == [258, 2306]
+assert mx.array_equal(cache.keys_and_values()[0][..., -1:, :], new).item()
+
+# Filtering can occur before all of the original left padding was consumed.
+cache = BatchKVCache([0, 1024])
+cache.update_and_fetch(k[:2, :, :128], -k[:2, :, :128])
+cache.filter([1])
+assert cache.size() == 0 and cache.left_padding_list == [896]
+assert cache.offset_list == [-896]
+cache.update_and_fetch(new[:1], new[:1])
+assert cache.size() == 1 and cache.offset_list == [-895]
+"""
+    _run_patched(code, mlx_lm_dir)
+
+
+def test_live_prefill_matches_fixed_chunks_at_32k(tmp_path):
+    mlx_lm_dir = _patched_mlx_lm(tmp_path, "0.32.0")
+    code = """
+import importlib
+import os
+import pathlib
+import sys
+sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent))
+import mlx.core as mx
+from mlx_lm.models.cache import KVCache
+
+gen = importlib.import_module("mlx_lm.generate")
+
+class Model:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, tokens, cache):
+        self.calls.append(tokens.shape)
+        values = tokens[:, None, :, None]
+        for c in cache:
+            c.update_and_fetch(values, values)
+        return mx.zeros((*tokens.shape, 5))
+
+
+def run(width, live):
+    model = Model()
+    prompts = [[(j + i) % 5 for j in range(32768)] for i in range(width)]
+    os.environ["MLX_OMARCHY_LIVE_PREFILL"] = "1" if live else "0"
+    batch = gen.PromptProcessingBatch(model, list(range(width)),
+                                     [[KVCache()] for _ in range(width)],
+                                     prefill_step_size=512)
+    batch.prompt(prompts)
+    assert all(b == width for b, _ in model.calls)
+    assert sum(n for _, n in model.calls) == 32768
+    return batch.prompt_cache[0], [n for _, n in model.calls]
+
+# Model a 256 MiB scratch budget after the live KV/workspace charge. Do not
+# change the actual tensor device: this fixture uses MLX CPU arrays.
+gen.mx.default_device = lambda: mx.gpu
+gen._omarchy_prefill_heap_bytes = lambda: (1 << 30) + (256 << 20)
+gen.mx.get_active_memory = lambda: 0
+gen._omarchy_prefill_retained_layers = lambda model: 0
+gen.mx.device_info = lambda: {"device_name": "G17C"}
+for width in (1, 4):
+    fixed, stock_calls = run(width, False)
+    live, live_calls = run(width, True)
+    assert stock_calls == [512] * 64
+    assert live_calls[0] == 256 // width
+    assert live_calls[-1] <= live_calls[0] // 2
+    assert mx.array_equal(fixed.keys_and_values()[0], live.keys_and_values()[0]).item()
+    assert live.offset_list == [32768] * width
+    assert mx.array_equal(fixed.make_mask(1, return_array=True), live.make_mask(1, return_array=True)).item()
+
+# Score estimates must charge every padded row, not just the logical prompt.
+size = gen._omarchy_live_prefill_size
+assert size(512, 30000, 4, 512, 256 << 20, 0) < size(512, 30000, 1, 512, 256 << 20, 0)
+"""
+    _run_patched(code, mlx_lm_dir)

@@ -1,0 +1,179 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -212,7 +212,13 @@
+
+
+ def _omarchy_prefill_headroom_bytes():
+-    """Allocatable heap bytes not held by live arrays, or None where this does not apply.
++    """Allocatable Vulkan heap bytes not held by live arrays, or None."""
++    heap = _omarchy_prefill_heap_bytes()
++    return None if heap is None else heap - mx.get_active_memory()
++
++
++def _omarchy_prefill_heap_bytes():
++    """Allocator heap size, or None where this does not apply.
+
+     The heap is the one the backend reports: total_memory on unified hosts, device_local_memory on discrete parts
+     (total_memory there sums every heap incl. the host-mapped BAR). Not re-derived here: the backend raises it for
+@@ -230,7 +236,7 @@
+                        info["total_memory"])
+         if heap <= 0:
+             return None
+-        return heap - mx.get_active_memory()
++        return heap
+     except (
+         importlib.metadata.PackageNotFoundError,
+         KeyError,
+@@ -270,6 +276,47 @@
+ # resident, and generate_step then chooses the chunk again from the headroom that is left. The new choice never exceeds the old.
+ _OMARCHY_KV_DECODE_RESERVE = 1024
+ _OMARCHY_PREFILL_WORKSPACE_BYTES = 1 << 30
++
++
++def _omarchy_live_prefill_size(remaining, cached, batch, limit, headroom, retained):
++    """Estimate the next causal score shape [B, H, Q, cached + Q]."""
++    score_row = _OMARCHY_PREFILL_SCORE_HEADS * (
++        _OMARCHY_PREFILL_SCORE_TENSOR_BYTES
++        + retained * _OMARCHY_PREFILL_RETAINED_PLANE_BYTES
++    )
++    for step in (*_OMARCHY_PREFILL_STEPS, 32, 16, 8, 4, 2, 1):
++        rows = min(step, limit, remaining)
++        scratch = batch * rows * (
++            _OMARCHY_PREFILL_TOKEN_BYTES + (cached + rows) * score_row
++        )
++        if scratch * _OMARCHY_PREFILL_MARGIN <= headroom:
++            return rows
++    return 1
++
++
++def _omarchy_live_prefill_policy(model, requested, batch):
++    # Enable explicitly on Vulkan; a user chunk is an upper limit in this mode.
++    if os.environ.get("MLX_OMARCHY_LIVE_PREFILL") != "1" or mx.default_device() != mx.gpu:
++        return None
++    heap = _omarchy_prefill_heap_bytes()
++    if heap is None:
++        return None
++    # A small synthetic width makes the existing device fence, not the
++    # terminal prompt length, bound the total rows in a single submission.
++    fence = _omarchy_prefill_step(None, 1, heap)
++    limit = max(1, fence // batch)
++    if requested is not None:
++        limit = min(limit, requested)
++    retained = _omarchy_prefill_retained_layers(model)
++
++    def choose(remaining, cached):
++        return _omarchy_live_prefill_size(
++            remaining, cached, batch, limit,
++            heap - mx.get_active_memory() - _OMARCHY_PREFILL_WORKSPACE_BYTES,
++            retained,
++        )
++
++    return choose
+
+
+ def _omarchy_reserve_kv(prompt_cache, prompt_tokens, max_tokens, kv_bits):
+@@ -887,12 +934,14 @@
+
+     prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
+
+-    _omarchy_auto_step = prefill_step_size is None
++    live_prefill = _omarchy_live_prefill_policy(model, prefill_step_size, 1)
++    _omarchy_auto_step = live_prefill is None and prefill_step_size is None
++    cached_tokens = max((getattr(c, "offset", 0) for c in prompt_cache), default=0)
+
+     prefill_step_size = _omarchy_prefill_step(
+         prefill_step_size,
+         (len(input_embeddings) if input_embeddings is not None else len(prompt))
+-        + max((getattr(c, "offset", 0) for c in prompt_cache), default=0),
++        + cached_tokens,
+         _omarchy_prefill_headroom_bytes(),
+         _omarchy_prefill_retained_layers(model),
+     )
+@@ -976,7 +1025,10 @@
+         prompt_progress_callback(prompt_processed_tokens, total_prompt_tokens)
+         while total_prompt_tokens - prompt_processed_tokens > 1:
+             remaining = (total_prompt_tokens - prompt_processed_tokens) - 1
+-            n_to_process = min(prefill_step_size, remaining)
++            n_to_process = (
++                live_prefill(remaining, cached_tokens + prompt_processed_tokens)
++                if live_prefill is not None else min(prefill_step_size, remaining)
++            )
+             n_to_process = _omarchy_prefill_chunk(n_to_process, remaining)
+             processed = prompt[:n_to_process]
+             _model_call(
+@@ -2011,9 +2063,18 @@
+         else:
+             tokens = mx.array(tokens)
+
+-        # Actual prompt processing loop
++        # Charge every padded row and choose again after KV grows. The
++        # cache size is a host integer (unlike a batch's device RoPE offsets).
++        live_prefill = _omarchy_live_prefill_policy(
++            self.model, self.prefill_step_size, tokens.shape[0]
++        )
+         while tokens.shape[1] > 0:
+-            n_to_process = min(self.prefill_step_size, tokens.shape[1])
++            remaining = tokens.shape[1]
++            if live_prefill is None:
++                n_to_process = min(self.prefill_step_size, remaining)
++            else:
++                cached = max((c.size() for c in self.prompt_cache), default=0)
++                n_to_process = _omarchy_prefill_chunk(live_prefill(remaining, cached), remaining)
+             self.model(tokens[:, :n_to_process], cache=self.prompt_cache)
+             mx.eval([c.state for c in self.prompt_cache])
+             mx.clear_cache()
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -1774,29 +1774,32 @@
+         )
+
+     def filter(self, batch_indices):
+-        """
+-        In-place filter to keep just the given indices in the cache.
+-        """
++        """Keep the given rows, gathering only the retained KV columns."""
++        rows = _host_list(batch_indices)
++        offsets, pads = self.offset_list, self.left_padding_list
++        if rows is not None and pads is not None:
++            pads = [pads[i] for i in rows]
++        else:
++            pads = self.left_padding[batch_indices].tolist()
++        # A split can happen while left padding is only partly consumed.
++        drop = min(self._idx, min(pads, default=0))
+         if self.keys is not None:
+-            self.keys = self.keys[batch_indices]
+-            self.values = self.values[batch_indices]
+-        rows, mirror = _host_list(batch_indices), self.offset_list
++            if drop > 0:
++                # Bound the gather output, not just a view of the gathered
++                # allocation. Leave one block of existing append headroom.
++                end = self._idx + self.step
++                self.keys = self.keys[..., drop:end, :][batch_indices]
++                self.values = self.values[..., drop:end, :][batch_indices]
++            else:
++                self.keys = self.keys[batch_indices]
++                self.values = self.values[batch_indices]
+         self._set_offset(
+-            self.offset[batch_indices], None if rows is None or mirror is None else [mirror[i] for i in rows]
++            self.offset[batch_indices],
++            None if rows is None or offsets is None else [offsets[i] for i in rows],
+         )
+-        self.left_padding = self.left_padding[batch_indices]
+-
+-        # Shift left to reduce padding
+-        mirror = self.left_padding.tolist()
+-        self.left_padding_list = mirror
+-        min_left_pad = min(mirror)
+-        if min_left_pad > 0:
+-            if self.keys is not None:
+-                self.keys = self.keys[..., min_left_pad:, :]
+-                self.values = self.values[..., min_left_pad:, :]
+-            self._idx -= min_left_pad
+-            self.left_padding -= min_left_pad
+-            self.left_padding_list = [p - min_left_pad for p in mirror]
++        self._idx -= drop
++        self.left_padding = mx.array([p - drop for p in pads], dtype=self.left_padding.dtype)
++        self.left_padding_list = [p - drop for p in pads]
+
+     def extend(self, other):
+         """

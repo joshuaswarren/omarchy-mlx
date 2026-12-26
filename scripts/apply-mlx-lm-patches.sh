@@ -151,6 +151,7 @@ SERIES_PATCHES=(
   mlx-lm-batch-rotating-kv.patch
   mlx-lm-request-admission.patch
   mlx-lm-moe-mixed-experts.patch
+  mlx-lm-live-prefill-kv.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
 )
@@ -988,6 +989,11 @@ apply mlx-lm-inkling2-parameter-views.patch
 # passes, so greedy decode stays lossless. Applies after parameter-views:
 # its anchors sit on the final layers.py.
 apply mlx-lm-inkling2-looptopk.patch
+
+# Dense KV filtering and optional live Vulkan prefill sizing, on 0.32 only.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-live-prefill-kv.patch
+fi
 
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
