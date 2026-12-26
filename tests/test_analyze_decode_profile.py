@@ -227,6 +227,52 @@ class DecodeProfileEnumTests(unittest.TestCase):
         self.assertEqual(output["timing_mode"], "t1-t0")
         self.assertAlmostEqual(output["steady"]["gpu_ms_total"], 40000.0, places=3)
 
+    def test_negative_bool_and_nonint_enum_ids_fall_back_not_wrap(self):
+        # e=-1 must not resolve to names[-1] ("Count") and silently credit
+        # the last kernel; e=true and a string id must not alias names[1]
+        # or crash either — every invalid id takes the e<id> fallback.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            header = root / "compute.h"
+            header.write_text(
+                "enum class ComputeKernel : uint16_t {\n"
+                "  First,\n"
+                "  Last,\n"
+                "  Count,\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            windows = root / "windows.jsonl"
+            windows.write_text(
+                '{"prompt":true,"start_monotonic":0}\n'
+                + "".join(f'{{"t1":{i * 10000000}}}\n' for i in range(1, 10)),
+                encoding="utf-8",
+            )
+            profile = root / "profile.jsonl"
+            profile.write_text(
+                '{"k":"meta","period_ns":1.0,"valid_bits":64}\n'
+                '{"k":"s","s":1,"t":45000000}\n'
+                '{"k":"d","s":1,"e":0,"n":1,"op":0,"t0":100,"t1":200}\n'
+                '{"k":"d","s":1,"e":-1,"n":1,"op":0,"t0":300,"t1":400}\n'
+                '{"k":"d","s":1,"e":true,"n":1,"op":0,"t0":500,"t1":600}\n'
+                '{"k":"d","s":1,"e":"2","n":1,"op":0,"t0":700,"t1":800}\n',
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "tools/analyze_decode_profile.py"),
+                 "--profile", str(profile), "--windows", str(windows),
+                 "--compute-h", str(header)],
+                check=True, capture_output=True, text=True,
+            )
+        output = json.loads(result.stdout)
+        keys = {k for k, _, _ in output["top_kernels_by_count"]}
+        self.assertIn("First|n=1|op=0", keys)
+        self.assertIn("e-1|n=1|op=0", keys)
+        self.assertIn("eTrue|n=1|op=0", keys)
+        self.assertIn("e2|n=1|op=0", keys)
+        self.assertNotIn("Last|n=1|op=0", keys)
+        self.assertNotIn("Count|n=1|op=0", keys)
+
 
 class DecodeProfileWeightBandwidthTests(unittest.TestCase):
     def test_weight_kernel_gbs_from_binding_ranges_and_model_coverage(self):

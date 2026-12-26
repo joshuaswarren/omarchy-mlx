@@ -218,7 +218,10 @@ for sid, s in subs.items():
         else:
             prev_t1 = None
         r["gpu_ns"] += gpu
-        kn = names[d["e"]] if d["e"] < len(names) else f"e{d['e']}"
+        e = d.get("e")
+        kn = (names[e]
+              if isinstance(e, int) and not isinstance(e, bool) and 0 <= e < len(names)
+              else f"e{e}")
         key = f"{kn}|n={d['n']}|op={d['op']}"
         r["kern"][key] = r["kern"].get(key, 0.0) + gpu
         r["kc"][key] = r["kc"].get(key, 0) + 1
