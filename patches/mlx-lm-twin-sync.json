@@ -28,9 +28,9 @@
       "reason": "0.32 additionally widens upstream's fp8 ue8m0 weight_block_size gate to accept [1,32] blocks; 0.31.3's utils.py has no such branch to widen"
     },
     "mlx-lm-kv-presize.patch": {
-      "sha031": "d44d036177bba3be1d6e3180826e49d23c686b2a57474a6b0a8e0955e374646d",
-      "sha032": "bc5e3549e9ef23b7c6035d998c2477ffec500a8bab539a073d8854e8e7b44af7",
-      "reason": "0.32's generate.py needs an explicit KVCache import added for the isinstance check; 0.31.3 already imports KVCache"
+      "sha031": "af2cfcc9d783ec95e91f1afadb593c9a4e0e974b95988dc48ae4505a72d4dd79",
+      "sha032": "b379350441c17019dfa148635a5b5db46d42612a890c252771a0e015688b4acb",
+      "reason": "0.32's generate.py imports KVCache and BatchKVCache explicitly and uses stop_sequences (0.31.3 uses state_machines) in BatchGenerator._make_batch, and 0.32's BatchKVCache.merge uses _shift_offset (0.31.3 uses _advance_offset)"
     },
     "mlx-lm-load-global-scale.patch": {
       "sha031": "01ee4114323250e9446dd5137bc9009c1f00770f037b856003166fe4545d08d6",
