@@ -188,6 +188,11 @@ class GatedDeltaNet(nn.Module):
 class QSAIndexer(nn.Module):
     """Select, per query, a budget of compressed key blocks."""
 
+    # Bound each [B, n_heads, q_rows, step] f32 score slab so batched
+    # long-context prefill (e.g. 32K/4) stays well below Vulkan's 2 GiB
+    # maxStorageBufferRange and device memory limits.
+    _SCORE_BYTES = 64 * 1024 * 1024
+
     def __init__(self, args: TextArgs):
         super().__init__()
         self.n_heads = args.indexer_n_heads
@@ -297,24 +302,68 @@ class QSAIndexer(nn.Module):
         # verify) score all key blocks at once.
         k = min(self.block_topk, n_blocks)
         step = n_blocks if S <= 16 else max(_TOPK_KEY_BLOCK, k)
-        best = ids = None
-        for s0 in range(0, n_blocks, step):
-            kb = block_keys[:, s0 : s0 + step]
-            if best is not None:
-                kb = mx.depends(kb, best)
-            scores = q @ kb[:, None].astype(mx.float32).swapaxes(-1, -2)
-            scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.head_dim)
-            cols = mx.arange(s0, s0 + kb.shape[1])
-            if not all_visible:
-                scores = mx.where(cols < n_complete[..., None], scores, -mx.inf)
-            cols = mx.broadcast_to(cols, scores.shape)
-            if best is not None:
-                scores = mx.concatenate([best, scores], axis=-1)
-                cols = mx.concatenate([ids, cols], axis=-1)
-            top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
-            top = mx.stop_gradient(top)
-            best = mx.take_along_axis(scores, top, axis=-1)
-            ids = mx.take_along_axis(cols, top, axis=-1)
+        # Bound each [B, n_heads, q_rows, step] f32 score slab to _SCORE_BYTES
+        # so batched long-context prefill (e.g. 32K/4) never exceeds Vulkan's
+        # maxStorageBufferRange (2 GiB) or exhausts device memory.
+        score_bytes = self._SCORE_BYTES
+        col_span = min(step, n_blocks)
+        if 4 * B * self.n_heads * col_span > score_bytes:
+            step = max(k, score_bytes // max(1, 4 * B * self.n_heads))
+            col_span = min(step, n_blocks)
+        q_step = max(1, score_bytes // max(1, 4 * B * self.n_heads * col_span))
+        kb_single = (
+            block_keys[:, None].astype(mx.float32).swapaxes(-1, -2)
+            if (q_step < S and n_blocks <= step)
+            else None
+        )
+
+        def _topk_rows(
+            q_sub: mx.array, nc_sub: mx.array | None
+        ) -> tuple[mx.array, mx.array]:
+            best_sub = ids_sub = None
+            for s0 in range(0, n_blocks, step):
+                if kb_single is not None:
+                    kb_t = kb_single
+                    col_count = n_blocks
+                else:
+                    kb = block_keys[:, s0 : s0 + step]
+                    if best_sub is not None:
+                        kb = mx.depends(kb, best_sub)
+                    col_count = kb.shape[1]
+                    kb_t = kb[:, None].astype(mx.float32).swapaxes(-1, -2)
+                scores = q_sub @ kb_t
+                scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.head_dim)
+                cols = mx.arange(s0, s0 + col_count)
+                if not all_visible:
+                    scores = mx.where(cols < nc_sub, scores, -mx.inf)
+                cols = mx.broadcast_to(cols, scores.shape)
+                if best_sub is not None:
+                    scores = mx.concatenate([best_sub, scores], axis=-1)
+                    cols = mx.concatenate([ids_sub, cols], axis=-1)
+                top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
+                top = mx.stop_gradient(top)
+                best_sub = mx.take_along_axis(scores, top, axis=-1)
+                ids_sub = mx.take_along_axis(cols, top, axis=-1)
+            return best_sub, ids_sub
+
+        if q_step >= S:
+            best, ids = _topk_rows(q, None if all_visible else n_complete[..., None])
+        else:
+            best_tiles = []
+            ids_tiles = []
+            for q0 in range(0, S, q_step):
+                q1 = min(S, q0 + q_step)
+                q_tile = q[:, :, q0:q1]
+                if best_tiles:
+                    q_tile = mx.depends(q_tile, best_tiles[-1])
+                nc_tile = None if all_visible else n_complete[:, q0:q1, None]
+                best_q, ids_q = _topk_rows(q_tile, nc_tile)
+                if not self.training:
+                    mx.eval(best_q, ids_q)
+                best_tiles.append(best_q)
+                ids_tiles.append(ids_q)
+            best = mx.concatenate(best_tiles, axis=1)
+            ids = mx.concatenate(ids_tiles, axis=1)
 
         # The picked blocks, then each query's own partial block (the reference's
         # `tail`): its positions up to the query.
