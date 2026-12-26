@@ -28,37 +28,30 @@ class Qwen4HcMixPatchContract(unittest.TestCase):
         target.write_text(layers_src)
         return td, venv, target
 
-    def test_hc_mix_and_inject_apply_and_are_idempotent_on_vendored_layers(self):
+    def _assert_patch_is_idempotent(self, script):
         td, venv, target = self._make_venv(VENDOR_LAYERS.read_text())
-        try:
-            r1 = subprocess.run([sys.executable, str(PATCH_HC), str(venv)], capture_output=True, text=True, check=True)
+        with td:
+            cmd = (sys.executable, str(script), str(venv))
+            r1 = subprocess.run(cmd, capture_output=True, text=True, check=True)
             self.assertIn("applied", r1.stdout)
             patched = target.read_text()
-            self.assertIn("mx.fast.hc_residual_mix(", patched)
-            self.assertIn("w_down.bits in (4, 8)", patched)
-            self.assertIn("w_up.bits in (4, 8)", patched)
-            self.assertIn("mx.fast.hc_inject(", patched)
-
-            r2 = subprocess.run([sys.executable, str(PATCH_HC), str(venv)], capture_output=True, text=True, check=True)
+            r2 = subprocess.run(cmd, capture_output=True, text=True, check=True)
             self.assertIn("already applied", r2.stdout)
             self.assertEqual(target.read_text(), patched)
-        finally:
-            td.cleanup()
+            return patched
+
+    def test_hc_mix_and_inject_apply_and_are_idempotent_on_vendored_layers(self):
+        patched = self._assert_patch_is_idempotent(PATCH_HC)
+        self.assertIn("mx.fast.hc_residual_mix(", patched)
+        self.assertIn("w_down.bits in (4, 8)", patched)
+        self.assertIn("w_up.bits in (4, 8)", patched)
+        self.assertIn("mx.fast.hc_inject(", patched)
 
     def test_moe_combine_and_shared_residual_apply_and_are_idempotent(self):
-        td, venv, target = self._make_venv(VENDOR_LAYERS.read_text())
-        try:
-            r1 = subprocess.run([sys.executable, str(PATCH_MOE), str(venv)], capture_output=True, text=True, check=True)
-            self.assertIn("applied", r1.stdout)
-            patched = target.read_text()
-            self.assertIn("mx.fast.inkling_moe_combine(", patched)
-            self.assertIn("mx.fast.moe_shared_residual(", patched)
-
-            r2 = subprocess.run([sys.executable, str(PATCH_MOE), str(venv)], capture_output=True, text=True, check=True)
-            self.assertIn("already applied", r2.stdout)
-            self.assertEqual(target.read_text(), patched)
-        finally:
-            td.cleanup()
+        patched = self._assert_patch_is_idempotent(PATCH_MOE)
+        self.assertIn("mx.fast.inkling_moe_combine(", patched)
+        self.assertIn("mx.fast.moe_shared_residual(", patched)
+        self.assertIn("mx.fast.qwen4_moe_combine_shared(", patched)
 
     def test_upgrade_from_previous_patch_versions(self):
         # Verify an already-patched venv from pre-PR main upgrades cleanly
@@ -70,15 +63,16 @@ class Qwen4HcMixPatchContract(unittest.TestCase):
         spec.loader.exec_module(mod)
         src = VENDOR_LAYERS.read_text()
         self.assertIn(mod.OLD, src)
-        pre_pr_patched = src.replace(mod.OLD, mod.OLD_PREV, 1)
-        td, venv, target = self._make_venv(pre_pr_patched)
-        try:
-            r1 = subprocess.run([sys.executable, str(PATCH_MOE), str(venv)], capture_output=True, text=True, check=True)
-            self.assertIn("applied", r1.stdout)
-            self.assertIn("mx.fast.moe_shared_residual(", target.read_text())
-            compile(target.read_text(), str(target), "exec")
-        finally:
-            td.cleanup()
+        for old in (mod.OLD_PREV, mod.OLD_SHARED):
+            with self.subTest(previous=old.splitlines()[-1]):
+                td, venv, target = self._make_venv(src.replace(mod.OLD, old, 1))
+                try:
+                    result = subprocess.run([sys.executable, str(PATCH_MOE), str(venv)], capture_output=True, text=True, check=True)
+                    self.assertIn("moe-combine: applied to", result.stdout)
+                    self.assertIn("mx.fast.qwen4_moe_combine_shared(", target.read_text())
+                    compile(target.read_text(), str(target), "exec")
+                finally:
+                    td.cleanup()
 
     def test_both_patchers_chain_cleanly_in_installer_order(self):
         td, venv, target = self._make_venv(VENDOR_LAYERS.read_text())

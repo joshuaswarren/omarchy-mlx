@@ -1225,6 +1225,7 @@
 #include "inkling_swiglu_interleaved_bf16.h"
 #include "inkling_moe_router_f32.h"
 #include "inkling_moe_combine_bf16.h"
+#include "qwen4_moe_combine_shared_bf16.h"
 #include "inkling_rel_mask_bf16.h"
 #include "inkling_dyn_short_conv_bf16.h"
 #include "inkling_rms_norm_cast_bf16.h"
@@ -5835,6 +5836,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {inkling_moe_router_f32, inkling_moe_router_f32_size};
     case ComputeKernel::InklingMoeCombineBF16:
       return {inkling_moe_combine_bf16, inkling_moe_combine_bf16_size};
+    case ComputeKernel::Qwen4MoeCombineSharedBF16:
+      return {qwen4_moe_combine_shared_bf16, qwen4_moe_combine_shared_bf16_size};
     case ComputeKernel::ErgoMoeInvRmsBF16:
       return {ergo_moe_inv_rms_bf16, ergo_moe_inv_rms_bf16_size};
     case ComputeKernel::ErgoMoeInvRmsF16:

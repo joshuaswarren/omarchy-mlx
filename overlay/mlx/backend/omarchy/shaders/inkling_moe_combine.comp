@@ -18,6 +18,10 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0, std430) readonly buffer ExpBuf { uint16_t values[]; } exp_data;
 layout(set = 0, binding = 1, std430) readonly buffer WtBuf { float values[]; } wt_data;
 layout(set = 0, binding = 2, std430) writeonly buffer OutBuf { uint16_t values[]; } out_data;
+#ifdef SHARED_RESIDUAL
+layout(set = 0, binding = 3, std430) readonly buffer SharedBuf { uint16_t values[]; } shared_data;
+layout(set = 0, binding = 4, std430) readonly buffer GateBuf { uint16_t values[]; } gate_data;
+#endif
 
 layout(push_constant) uniform Params {
   uint count;        // N * D
@@ -87,6 +91,13 @@ void element(uint idx) {
     precise float prod = bf16_load(exp_data.values[e_base + k * D]) * wt_data.values[w_base + k];
     acc += prod;
   }
+#ifdef SHARED_RESIDUAL
+  // Preserve the split combine, sigmoid and multiply BF16 stores in registers.
+  float gate = bf16_load(gate_data.values[params.aux_offset + t]);
+  float g = bf16_load(bf16_store(1.0 / (1.0 + exp(-gate))));
+  float expert = bf16_load(shared_data.values[params.shape[0] + idx]);
+  acc = bf16_load(bf16_store(acc)) + bf16_load(bf16_store(expert * g));
+#endif
   out_data.values[params.output_offset + idx] = bf16_store(acc);
 }
 

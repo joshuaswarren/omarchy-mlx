@@ -42993,8 +42993,8 @@ void InklingMoeRouter::eval_gpu(
       1u);
 }
 
-bool InklingMoeCombine::use_fallback(Stream s) {
-  return !inkling_caps_ok(s, 3u, 256u, 0u);
+bool InklingMoeCombine::use_fallback(Stream s, bool shared) {
+  return !inkling_caps_ok(s, shared ? 5u : 3u, 256u, 0u);
 }
 
 void InklingMoeCombine::eval_gpu(
@@ -43037,9 +43037,23 @@ void InklingMoeCombine::eval_gpu(
   params.rhs_offset = checked_item_offset(wv, wv.size(), tag, out);
   params.output_offset = checked_item_offset(out, out.size(), tag, out);
 
+  const uint32_t gx = element_group_count(total);
+  if (inputs.size() == 4) {
+    std::optional<array> shared_temp, gate_temp;
+    const array& shared = ensure_dense(
+        inputs[2], inputs[2].flags().row_contiguous, shared_temp, encoder, s);
+    const array& gate = ensure_dense(
+        inputs[3], inputs[3].flags().row_contiguous, gate_temp, encoder, s);
+    params.shape[0] = checked_item_offset(shared, shared.size(), tag, out);
+    params.aux_offset = checked_item_offset(gate, gate.size(), tag, out);
+    std::array<omarchy::ComputeBinding, 5> bindings{
+        binding(ev), binding(wv), binding(out), binding(shared), binding(gate)};
+    encoder.dispatch_compute(
+        omarchy::ComputeKernel::Qwen4MoeCombineSharedBF16, bindings, params, gx, 1u, 1u);
+    return;
+  }
   std::array<omarchy::ComputeBinding, 3> bindings{
       binding(ev), binding(wv), binding(out)};
-  const uint32_t gx = element_group_count(total);
   encoder.dispatch_compute(
       omarchy::ComputeKernel::InklingMoeCombineBF16, bindings, params, gx, 1u, 1u);
 }

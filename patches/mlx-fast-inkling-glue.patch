@@ -2,7 +2,7 @@ diff --git a/mlx/backend/no_gpu/primitives.cpp b/mlx/backend/no_gpu/primitives.c
 index 59fb861..2c5bdf6 100644
 --- a/mlx/backend/no_gpu/primitives.cpp
 +++ b/mlx/backend/no_gpu/primitives.cpp
-@@ -217,6 +217,22 @@ NO_GPU_MULTI(CustomKernel)
+@@ -217,6 +217,23 @@ NO_GPU_MULTI(CustomKernel)
  NO_GPU_MULTI(BonsaiQ1AffineQmv)
  NO_GPU_MULTI(BonsaiQmvWide)
  NO_GPU_MULTI(BonsaiQ1Dequantize)
@@ -14,7 +14,8 @@ index 59fb861..2c5bdf6 100644
 +NO_GPU_USE_FALLBACK(InklingGatedMul)
 +NO_GPU_USE_FALLBACK(InklingSwigluInterleaved)
 +NO_GPU_USE_FALLBACK(InklingMoeRouter)
-+NO_GPU_USE_FALLBACK(InklingMoeCombine)
++bool InklingMoeCombine::use_fallback(Stream, bool) { return true; }
++NO_GPU_MULTI(InklingMoeCombine)
 +NO_GPU_USE_FALLBACK(InklingRelMask)
 +NO_GPU_USE_FALLBACK(InklingDynShortConv)
 +NO_GPU_USE_FALLBACK(InklingRmsNormCast)
@@ -29,7 +30,7 @@ diff --git a/mlx/fast.cpp b/mlx/fast.cpp
 index 0a80a48..4b10778 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -3447,4 +3447,508 @@ array bonsai_q1_dequantize(
+@@ -3447,4 +3447,540 @@ array bonsai_q1_dequantize(
    return std::move(outputs[0]);
  }
  
@@ -280,6 +281,14 @@ index 0a80a48..4b10778 100644
 +      {x, weight, bias});
 +}
 +
++static bool inkling_combine_shape(const array& experts, const array& weights) {
++  return experts.ndim() >= 2 && weights.ndim() == experts.ndim() - 1 &&
++      experts.dtype() == bfloat16 && weights.dtype() == float32 &&
++      experts.shape(-2) == weights.shape(-1) && experts.shape(-2) >= 1 &&
++      experts.shape(-2) <= 16 &&
++      std::equal(experts.shape().begin(), experts.shape().end() - 2, weights.shape().begin());
++}
++
 +array inkling_moe_combine(const array& experts, const array& weights, StreamOrDevice s_) {
 +  auto s = to_stream(s_);
 +  auto fallback = [s](std::vector<array> in) {
@@ -287,11 +296,7 @@ index 0a80a48..4b10778 100644
 +    array w = expand_dims(in[1], -1, s);
 +    return std::vector<array>{astype(sum(multiply(e, w, s), {-2}, false, s), in[0].dtype(), s)};
 +  };
-+  if (InklingMoeCombine::use_fallback(s) || experts.ndim() < 2 ||
-+      weights.ndim() != experts.ndim() - 1 || experts.dtype() != bfloat16 ||
-+      weights.dtype() != float32 || experts.shape(-2) != weights.shape(-1) ||
-+      !std::equal(experts.shape().begin(), experts.shape().end() - 2, weights.shape().begin()) ||
-+      experts.shape(-2) < 1 || experts.shape(-2) > 16) {
++  if (InklingMoeCombine::use_fallback(s) || !inkling_combine_shape(experts, weights)) {
 +    return fallback({experts, weights})[0];
 +  }
 +  Shape out_shape = experts.shape();
@@ -300,6 +305,34 @@ index 0a80a48..4b10778 100644
 +      {out_shape}, {bfloat16},
 +      std::make_shared<InklingMoeCombine>(s, fallback),
 +      {experts, weights})[0];
++}
++
++array qwen4_moe_combine_shared(
++    const array& experts, const array& weights, const array& shared,
++    const array& gate, StreamOrDevice s_) {
++  auto s = to_stream(s_);
++  auto fallback = [s](std::vector<array> in) {
++    return std::vector<array>{moe_shared_residual(
++        inkling_moe_combine(in[0], in[1], s), in[2], in[3], s)};
++  };
++  std::vector<array> inputs{experts, weights, shared, gate};
++  if (!inkling_combine_shape(experts, weights) || experts.shape(-1) == 0 ||
++      weights.size() / weights.shape(-1) <= 16 ||
++      shared.dtype() != bfloat16 || gate.dtype() != bfloat16 ||
++      InklingMoeCombine::use_fallback(s, true)) {
++    return fallback(std::move(inputs))[0];
++  }
++  Shape out_shape = experts.shape();
++  out_shape.erase(out_shape.end() - 2);
++  Shape gate_shape = out_shape;
++  gate_shape.back() = 1;
++  if (shared.shape() != out_shape || gate.shape() != gate_shape) {
++    return fallback(std::move(inputs))[0];
++  }
++  return array::make_arrays(
++      {out_shape}, {bfloat16},
++      std::make_shared<InklingMoeCombine>(s, fallback),
++      std::move(inputs))[0];
 +}
 +
 +array inkling_rel_mask(
@@ -542,7 +575,7 @@ diff --git a/mlx/fast.h b/mlx/fast.h
 index f527ff1..d0cccb2 100644
 --- a/mlx/fast.h
 +++ b/mlx/fast.h
-@@ -460,6 +460,135 @@ MLX_API array bonsai_q1_dequantize(
+@@ -460,6 +460,142 @@ MLX_API array bonsai_q1_dequantize(
      Dtype dtype,
      StreamOrDevice s = {});
  
@@ -605,6 +638,13 @@ index f527ff1..d0cccb2 100644
 +MLX_API array inkling_moe_combine(
 +    const array& experts,
 +    const array& weights,
++    StreamOrDevice s = {});
++
++MLX_API array qwen4_moe_combine_shared(
++    const array& experts,
++    const array& weights,
++    const array& shared,
++    const array& gate,
 +    StreamOrDevice s = {});
 +
 +MLX_API array inkling_rel_mask(
@@ -814,7 +854,7 @@ index 47469d5..aa1c8e7 100644
 + public:
 +  InklingMoeCombine(Stream stream, std::function<std::vector<array>(std::vector<array>)> fallback)
 +      : Custom(stream, std::move(fallback)) {}
-+  static bool use_fallback(Stream s);
++  static bool use_fallback(Stream s, bool shared = false);
 +  void eval_cpu(const std::vector<array>&, std::vector<array>&) override { throw std::runtime_error("NYI"); }
 +  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs) override;
 +  DEFINE_NAME(InklingMoeCombine);
@@ -960,7 +1000,7 @@ diff --git a/python/src/fast.cpp b/python/src/fast.cpp
 index b1d2d4f..f6b7289 100644
 --- a/python/src/fast.cpp
 +++ b/python/src/fast.cpp
-@@ -1324,4 +1324,37 @@ void init_fast(nb::module_& parent_module) {
+@@ -1324,4 +1324,39 @@ void init_fast(nb::module_& parent_module) {
              Returns:
                  dequantized output of shape and dtype
          )");
@@ -983,6 +1023,8 @@ index b1d2d4f..f6b7289 100644
 +        "x"_a, "weight"_a, "bias"_a, "top_k"_a, "route_scale"_a, "eps"_a = 1e-20f, nb::kw_only(), "stream"_a = nb::none());
 +  m.def("inkling_moe_combine", &mlx::core::fast::inkling_moe_combine,
 +        "experts"_a, "weights"_a, nb::kw_only(), "stream"_a = nb::none());
++  m.def("qwen4_moe_combine_shared", &mlx::core::fast::qwen4_moe_combine_shared,
++        "experts"_a, "weights"_a, "shared"_a, "gate"_a, nb::kw_only(), "stream"_a = nb::none());
 +  m.def("inkling_rel_mask", &mlx::core::fast::inkling_rel_mask,
 +        "pos_bias"_a, "query_pos"_a, "key_end"_a, "rot_idx"_a, "num_keys"_a, "sliding_window"_a, "is_rotating"_a, nb::kw_only(), "stream"_a = nb::none());
 +  m.def("inkling_dyn_short_conv", &mlx::core::fast::inkling_dyn_short_conv,

@@ -104,3 +104,34 @@ TEST_CASE("moe_shared_residual is byte-exact against the composed chain") {
   CHECK_GT(compute_dispatches() - before3, 1u);
   CHECK(array_equal(got3, ref3, s).item<bool>());
 }
+
+TEST_CASE("Qwen4 routed combine folds the shared residual only after 16 rows") {
+  Stream s = gpu_stream();
+  for (int rows : {16, 17, 128}) {
+    CAPTURE(rows);
+    auto routed = bf16({2, rows, 8, D}, 21, 2.0f, s);
+    auto weights = pattern({2, rows, 8}, 22, 0.4f, 0.1f);
+    auto shared = bf16({2, rows, D}, 23, 0.5f, s);
+    auto gate = bf16({2, rows, 1}, 24, 8.0f, s);
+    // Slice a non-zero batch offset and test the 16/17-token boundary.
+    routed = slice(routed, {1, 0, 0, 0}, {2, rows, 8, D}, s);
+    weights = slice(weights, {1, 0, 0}, {2, rows, 8}, s);
+    shared = slice(shared, {1, 0, 0}, {2, rows, D}, s);
+    gate = slice(gate, {1, 0, 0}, {2, rows, 1}, s);
+    eval({routed, weights, shared, gate});
+
+    const auto before_split = compute_dispatches();
+    auto ref = fast::moe_shared_residual(
+        fast::inkling_moe_combine(routed, weights, s), shared, gate, s);
+    eval(ref);
+    REQUIRE_EQ(compute_dispatches() - before_split, 2u);
+
+    const auto before = compute_dispatches();
+    auto got = fast::qwen4_moe_combine_shared(routed, weights, shared, gate, s);
+    eval(got);
+    CHECK_EQ(compute_dispatches() - before, rows == 16 ? 2u : 1u);
+    REQUIRE_EQ(got.shape(), ref.shape());
+    REQUIRE_EQ(got.dtype(), bfloat16);
+    CHECK(array_equal(got, ref, s).item<bool>());
+  }
+}
