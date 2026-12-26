@@ -133,6 +133,7 @@ SERIES_PATCHES=(
   mlx-lm-gpu-suffix.patch
   mlx-lm-trackk-kv.patch
   mlx-lm-sealkv-prokv.patch
+  mlx-lm-batch-kv-reserve.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
 )
@@ -867,6 +868,7 @@ apply mlx-lm-trackk-kv.patch
 # by parameter-views, which must stay the last apply.
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-sealkv-prokv.patch
+  apply mlx-lm-batch-kv-reserve.patch
 else
   echo "sealkv-prokv: 0.32 series only; skipped on $SERIES"
 fi

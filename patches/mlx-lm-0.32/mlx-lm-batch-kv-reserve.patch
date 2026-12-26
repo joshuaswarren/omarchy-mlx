@@ -1,0 +1,48 @@
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -1617,6 +1617,7 @@
+ 
+ class BatchKVCache(_BaseCache):
+     step = 256
++    reserve = 0
+ 
+     # Assigning left_padding clears the host mirror; in-class sites rebuild
+     # it after they assign, so a write from anywhere else disables the
+@@ -1688,7 +1689,11 @@
+         if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
+             B, n_kv_heads, _, k_head_dim = keys.shape
+             v_head_dim = values.shape[3]
+-            n_steps = (self.step + keys.shape[2] - 1) // self.step
++            size = keys.shape[2]
++            if self.keys is None:
++                size = max(size, self.reserve)
++                self.reserve = 0
++            n_steps = (size + self.step - 1) // self.step
+             k_shape = (B, n_kv_heads, n_steps * self.step, k_head_dim)
+             v_shape = (B, n_kv_heads, n_steps * self.step, v_head_dim)
+             new_k = mx.zeros(k_shape, keys.dtype)
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -21,6 +21,7 @@
+ 
+ from .generate_utils import BatchCounters, BatchCountersSnapshot, BatchStats
+ from .models.cache import (
++    BatchKVCache,
+     CacheList,
+     RotatingKVCache,
+     KVCache,
+@@ -2698,6 +2699,14 @@
+                 )
+             self._generation_batch.extend(gen_batch)
+ 
++        # Reserve just the current prefill segment on cold dense caches. This
++        # avoids growing every layer through a chain of full batch copies.
++        if self._currently_processing:
++            segment_length = max(len(seq[0][0]) for seq in self._currently_processing)
++            for c in self._prompt_batch.prompt_cache:
++                if isinstance(c, BatchKVCache) and c.empty():
++                    c.reserve = segment_length
++
+         # Extract the next prompts input
+         prompts = []
+         for i, seq in enumerate(self._currently_processing):
