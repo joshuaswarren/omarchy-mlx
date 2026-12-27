@@ -287,6 +287,7 @@ def validate_args(parser, args):
 
 
 def main(argv=None):
+    mlx_omarchy_paths.apply_acceleration_defaults()
     parser = build_parser()
     args = parser.parse_args(argv)
     if os.environ.get("MLX_OMARCHY_TTFT_TRACE") == "1":

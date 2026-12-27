@@ -304,6 +304,34 @@ class BootstrapTests(unittest.TestCase):
             self.assertFalse(
                 (prefix / "mlx_omarchy_assistant" / "gpu_stt_tdt.py").exists())
 
+    def test_launcher_acceleration_defaults_and_opt_out(self):
+        # Inspect the environment at --help exit, after launcher bootstrap
+        # but without starting a coordinator, loading MLX or touching devices.
+        flags = ("MLX_OMARCHY_NAX_V2", "MLX_OMARCHY_ANE_DEVICE",
+                 "MLX_OMARCHY_WHOLE_ENCODER", "MLX_OMARCHY_ANE_RELAY_BYPASS")
+        with tempfile.TemporaryDirectory() as probe:
+            Path(probe, "sitecustomize.py").write_text(
+                "import atexit, os\n"
+                f"flags = {flags!r}\n"
+                "@atexit.register\n"
+                "def report():\n"
+                "    print('acceleration:', *(os.getenv(k) for k in flags))\n"
+            )
+            for launcher in ("mlx-omarchy-chat", "mlx-omarchy-serve"):
+                for override in (None, "0"):
+                    with self.subTest(launcher=launcher, override=override):
+                        env = dict(self.launcher_env(), PYTHONPATH=probe)
+                        for key in flags:
+                            env.pop(key, None)
+                            if override is not None:
+                                env[key] = override
+                        result = subprocess.run(
+                            [str(self.bin_dir / launcher), "--help"], env=env,
+                            cwd=probe, capture_output=True, text=True, timeout=30, check=False)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        expected = " ".join([override or "1"] * len(flags))
+                        self.assertIn(f"acceleration: {expected}", result.stdout.splitlines())
+
     def test_installed_assistant_launcher_help_needs_no_mlx(self):
         if not self.assistant_merged:
             self.skipTest("assistant package not merged into this checkout yet")
