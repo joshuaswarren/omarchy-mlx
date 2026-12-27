@@ -78,9 +78,21 @@ jobs:
       #
       # Pull requests run the whole suite too. Squeal 0.1.812 used to pick the
       # test files of a pull request. It ran a few of them, left out the rest,
-      # and reported a file with a failing subTest as passed.
-      - run: pytest tests -q
+      # and reported a file with a failing subTest as passed. The scan_rows
+      # SPIR-V contract has its own toolchain-controlled step immediately
+      # below: installing glslc for the whole suite would unmask unrelated
+      # shader probes whose compiler-version behavior is outside this PR.
+      - run: pytest tests -q --ignore=tests/test_scan_rows_spirv.py
         if: runner.os == 'Linux'
+      - name: Install scan rows shader toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            glslc glslang-tools spirv-tools
+      - name: Run scan rows SPIR-V contract
+        if: runner.os == 'Linux'
+        run: python -m pytest -q tests/test_scan_rows_spirv.py
       - name: Check the Core ML overlay import contract
         if: runner.os == 'Linux'
         run: python -m pytest -q tests/coreml/test_import_contract.py

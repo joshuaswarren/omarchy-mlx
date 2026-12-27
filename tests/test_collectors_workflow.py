@@ -47,6 +47,7 @@ class CollectorsWorkflowTests(unittest.TestCase):
         cls.qkit_steps = [
             s["run"] for s in data["jobs"]["test"]["steps"]
             if s.get("run", "").startswith("python -m pytest -q qualification-kit/")]
+        cls.steps = data["jobs"]["test"]["steps"]
 
     def test_code_trees_trigger_the_workflow(self):
         for event in ("pull_request", "push"):
@@ -62,6 +63,21 @@ class CollectorsWorkflowTests(unittest.TestCase):
                      for t in (ROOT / "qualification-kit").glob("test_*.py")}
         self.assertTrue(cpu_tests)
         self.assertEqual(targets, cpu_tests)
+
+    def test_scan_rows_spirv_has_a_toolchain_controlled_step(self):
+        """test_scan_rows_spirv.py must not vacuously pass in collectors."""
+        names = [s.get("name", "") for s in self.steps]
+        runs = [s.get("run", "") for s in self.steps]
+        whole_suite = runs.index("pytest tests -q --ignore=tests/test_scan_rows_spirv.py")
+        toolchain = names.index("Install scan rows shader toolchain")
+        contract = names.index("Run scan rows SPIR-V contract")
+        self.assertLess(whole_suite, toolchain)
+        self.assertLess(toolchain, contract)
+        self.assertEqual(runs[contract], "python -m pytest -q tests/test_scan_rows_spirv.py")
+        for index in (toolchain, contract):
+            self.assertEqual(self.steps[index].get("if"), "runner.os == 'Linux'")
+        for package in ("glslc", "glslang-tools", "spirv-tools"):
+            self.assertIn(package, runs[toolchain])
 
     def test_every_test_beside_a_script_is_run(self):
         """`pytest tests` does not collect scripts/. The request_key tests of
