@@ -26,7 +26,8 @@ out=${1:?usage: seal-qualification-kit.sh <out-dir> [tag]}
 tag=${2:-$(git -C "$root" describe --tags --always --dirty 2>/dev/null || echo untagged)}
 name="omarchy-mlx-qualification-kit-$tag"
 stage="$out/$name"
-mkdir -p "$stage/scripts" "$stage/patches"
+mkdir -p "$stage/scripts" "$stage/patches" "$stage/omarchy_mlx"
+cp "$root"/omarchy_mlx/{__init__,kv_hot_cold,prefix_kv}.py "$stage/omarchy_mlx/"
 cp -R "$root/qualification-kit" "$stage/qualification-kit"
 cp "$root/scripts/apply-mlx-lm-patches.sh" "$stage/scripts/"
 cp "$root/scripts/install-vendored-mlx-lm-models.sh" "$stage/scripts/"

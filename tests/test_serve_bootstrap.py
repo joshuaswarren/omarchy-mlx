@@ -463,6 +463,9 @@ class PatchFetchTests(unittest.TestCase):
             # a venv moved to mlx-lm 0.32 must be patchable from the prefix.
             fetched32 = {p.name for p in (prefix / "patches" / "mlx-lm-0.32").iterdir()}
             self.assertIn("mlx-lm-greedy-prune.patch", fetched32)
+            self.assertIn("mlx-lm-cold-prefix-kv.patch", fetched & fetched32)
+            for module in ("__init__.py", "prefix_kv.py", "kv_hot_cold.py"):
+                self.assertTrue((prefix / "omarchy_mlx" / module).is_file())
             self.assertEqual(only_032 - fetched32, set())
             # Chunked prefill ships the base.py hook in both series and its
             # shared helper alongside the installer.
