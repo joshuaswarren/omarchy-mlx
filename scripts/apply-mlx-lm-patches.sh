@@ -131,6 +131,7 @@ SERIES_PATCHES=(
   mlx-lm-dflash2-tree.patch
   mlx-lm-maya.patch
   mlx-lm-gpu-suffix.patch
+  mlx-lm-batch-kv-reserve.patch
   mlx-lm-trackk-kv.patch
   mlx-lm-sealkv-prokv.patch
   mlx-lm-inkling2-parameter-views.patch
@@ -850,6 +851,10 @@ apply mlx-lm-maya.patch
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   cp "$ROOT/scripts/omarchy_suffix.py" "$SITE/mlx_lm/omarchy_suffix.py"
   apply mlx-lm-gpu-suffix.patch
+fi
+# Reserve cold dense batched KV for the current prefill segment (0.32 API).
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-batch-kv-reserve.patch
 fi
 # Track K compact KV (robbiemu/sufficient-work, MIT): asymmetric K10/V6
 # per-channel affine tile seals, 128-row tiles at ~52% of dense BF16 with
