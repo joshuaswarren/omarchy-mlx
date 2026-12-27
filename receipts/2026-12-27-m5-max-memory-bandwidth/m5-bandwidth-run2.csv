@@ -1,0 +1,52 @@
+# vkbw device: Apple M5 Max (G17C B1) (integrated)
+# driver: Borealis Mesa 27.0.0-devel (git-d3ab9bb2a0), Borealis | api 1.4.370
+# vendor 0x10005 device 0x6050 | subgroup default 32, controllable yes (32..32) | max workgroup invocations 1024
+# storage buffer 16-bit access: yes | largest buffer used 512 MiB
+# GB/s is 1e9 bytes per second of useful bytes (read, plus written for copy), from wall time; stride_bytes is the distance between neighbouring lanes
+suite,op,width_bytes,wg,subgroup,size_mib,stride_bytes,gbs_median,gbs_min,gbs_max,ms_per_pass,check
+A,read,2,128,default,512,2,406.37,401.78,406.68,1.333,ok
+A,read,2,128,default,512,32,133.18,127.63,206.43,3.309,ok
+A,read,4,128,default,512,4,445.31,436.25,554.11,1.213,ok
+A,read,4,128,default,512,32,306.41,284.97,346.17,1.711,ok
+A,read,8,128,default,512,8,468.99,430.89,486.86,1.145,ok
+A,read,8,128,default,512,32,334.87,325.73,338.63,1.648,ok
+A,read,16,128,default,512,16,551.84,541.42,554.28,0.969,ok
+A,read,16,128,default,512,32,415.34,393.19,464.36,1.165,ok
+A,copy,2,128,default,512,2,327.80,325.14,328.55,3.276,ok
+A,copy,2,128,default,512,32,12.07,11.91,12.46,88.978,ok
+A,copy,4,128,default,512,4,417.84,397.22,434.29,2.553,ok
+A,copy,4,128,default,512,32,24.32,24.27,24.44,44.037,ok
+A,copy,8,128,default,512,8,422.50,413.00,453.64,2.600,ok
+A,copy,8,128,default,512,32,48.99,48.42,49.76,22.176,ok
+A,copy,16,128,default,512,16,434.36,407.61,450.60,2.634,ok
+A,copy,16,128,default,512,32,127.18,124.83,127.99,8.442,ok
+B,read,2,32,default,512,2,407.23,393.52,412.18,1.364,ok
+B,read,2,32,32,512,2,399.80,395.19,402.37,1.338,ok
+B,read,2,64,default,512,2,402.27,399.07,402.64,1.333,ok
+B,read,2,64,32,512,2,401.48,399.03,404.49,1.337,ok
+B,read,2,128,default,512,2,397.59,395.81,400.41,1.341,ok
+B,read,2,128,32,512,2,394.73,392.11,400.60,1.362,ok
+B,read,2,256,default,512,2,397.17,394.78,397.74,1.351,ok
+B,read,2,256,32,512,2,396.52,395.35,398.86,1.354,ok
+B,read,2,512,default,512,2,392.38,389.68,393.58,1.368,ok
+B,read,2,512,32,512,2,393.25,392.20,394.63,1.365,ok
+B,read,4,32,default,512,4,508.76,463.89,541.65,1.157,ok
+B,read,4,32,32,512,4,539.06,536.99,542.41,0.996,ok
+B,read,4,64,default,512,4,546.23,537.74,548.91,0.978,ok
+B,read,4,64,32,512,4,544.12,533.61,545.50,0.987,ok
+B,read,4,128,default,512,4,546.12,535.51,547.70,0.986,ok
+B,read,4,128,32,512,4,547.17,535.49,549.99,1.003,ok
+B,read,4,256,default,512,4,546.07,535.15,550.09,0.995,ok
+B,read,4,256,32,512,4,544.98,535.21,547.49,0.984,ok
+B,read,4,512,default,512,4,544.51,532.87,548.37,0.994,ok
+B,read,4,512,32,512,4,541.15,534.74,546.01,0.992,ok
+B,read,16,32,default,512,16,512.41,501.90,514.17,1.044,ok
+B,read,16,32,32,512,16,509.39,499.08,514.84,1.076,ok
+B,read,16,64,default,512,16,521.88,511.67,531.29,1.032,ok
+B,read,16,64,32,512,16,527.34,518.14,530.27,1.013,ok
+B,read,16,128,default,512,16,546.38,540.92,553.42,0.983,ok
+B,read,16,128,32,512,16,547.31,541.00,547.73,0.981,ok
+B,read,16,256,default,512,16,557.58,554.24,560.38,0.966,ok
+B,read,16,256,32,512,16,554.45,548.38,558.01,0.979,ok
+B,read,16,512,default,512,16,553.30,543.01,560.37,0.989,ok
+B,read,16,512,32,512,16,555.73,545.05,556.87,0.964,ok
