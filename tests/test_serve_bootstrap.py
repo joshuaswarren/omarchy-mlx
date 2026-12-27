@@ -469,6 +469,10 @@ class PatchFetchTests(unittest.TestCase):
             self.assertIn(prefill_patch, needed)
             self.assertIn(prefill_patch, fetched & fetched32)
             self.assertTrue((prefix / "scripts" / "omarchy_prefill_sdpa.py").is_file())
+            # The Ling registry entry imports the sibling CSA module on
+            # mlx-lm 0.32; a piped install must fetch both source assets.
+            for module in ("ling33.py", "ling33_csa.py", "ling33-csa-license.txt"):
+                self.assertTrue((prefix / "omarchy_mlx" / module).is_file(), module)
 
 
 if __name__ == "__main__":
