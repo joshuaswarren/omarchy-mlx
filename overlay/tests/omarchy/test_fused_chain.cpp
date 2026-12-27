@@ -6814,6 +6814,104 @@ TEST_CASE("inkling qkvr norm stores the k/v rows into the cache windows") {
   unsetenv("MLX_OMARCHY_FOLD_PLAN_CACHE");
 }
 
+// A Q4 decode step's q/k/v projections store the new rows straight into the
+// caches. Binding the window gives each cache SliceUpdate its storage when
+// the projections fire, before the SliceUpdate's own turn, which still reads
+// its inputs to alias the cache: releasing the fired plan must not have
+// cleared them.
+TEST_CASE("q4 qkv projections store the k/v rows into owned caches in place") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  constexpr int K = 512, H = 4, D = 128, CAP = 32;
+  auto make = [&](Shape shape, float scale) {
+    return astype(
+        random::normal(shape, float32, std::nullopt, stream) * scale,
+        bfloat16,
+        stream);
+  };
+  std::vector<std::vector<array>> proj;
+  for (int i = 0; i < 3; ++i) {
+    proj.push_back(quantize(
+        make({H * D, K}, 0.05f), 64, 4, "affine", std::nullopt, stream));
+  }
+  array q_weight = make({D}, 1.0f), k_weight = make({D}, 1.0f);
+  array kc_init = make({1, H, CAP, D}, 1.0f), vc_init = make({1, H, CAP, D}, 1.0f);
+  std::vector<array> xs;
+  for (int i = 0; i < 3; ++i) {
+    xs.push_back(make({1, 1, K}, 1.0f));
+  }
+  std::vector<array> leaves{q_weight, k_weight, kc_init, vc_init};
+  for (const auto& p : proj) {
+    leaves.insert(leaves.end(), p.begin(), p.end());
+  }
+  leaves.insert(leaves.end(), xs.begin(), xs.end());
+  eval(leaves);
+  sync_stream(stream);
+  auto fresh = [&](const array& init) {
+    array cache = astype(astype(init, float32, stream), bfloat16, stream);
+    eval({cache});
+    sync_stream(stream);
+    return cache;
+  };
+  auto step = [&](const array& x, const array& kc, const array& vc, int pos) {
+    auto heads = [&](int i) {
+      return transpose(
+          reshape(
+              quantized_matmul(
+                  x, proj[i][0], proj[i][1], proj[i][2], true, 64, 4, "affine",
+                  std::nullopt, stream),
+              Shape{1, 1, H, D},
+              stream),
+          {0, 2, 1, 3},
+          stream);
+    };
+    auto rope = [&](const array& h, const array& w) {
+      return fast::rope(
+          fast::rms_norm(h, w, 1e-6f, stream), D, false, 10000.0f, 1.0f, pos,
+          std::nullopt, stream);
+    };
+    array q = rope(heads(0), q_weight);
+    array k = rope(heads(1), k_weight);
+    const Shape lo{0, 0, pos, 0}, hi{1, H, pos + 1, D};
+    return std::vector<array>{
+        slice_update(kc, k, lo, hi, stream),
+        slice_update(vc, heads(2), lo, hi, stream),
+        q};
+  };
+  std::vector<array> rows[2];
+  int in_place = 0;
+  for (int arm = 0; arm < 2; ++arm) {
+    setenv("MLX_OMARCHY_KV_DIRECT", arm == 0 ? "0" : "1", 1);
+    omarchy::clear_fold_plan_cache();
+    array kc = fresh(kc_init);
+    array vc = fresh(vc_init);
+    for (int i = 0; i < 3; ++i) {
+      auto outs = step(xs[i], kc, vc, 5 + i);
+      const void* k_buf = kc.buffer().ptr();
+      kc = array(0.0f);
+      vc = array(0.0f);
+      eval(outs);
+      sync_stream(stream);
+      in_place += arm == 1 && outs[0].buffer().ptr() == k_buf;
+      kc = outs[0];
+      vc = outs[1];
+      rows[arm].push_back(outs[2]);
+    }
+    rows[arm].push_back(kc);
+    rows[arm].push_back(vc);
+  }
+  unsetenv("MLX_OMARCHY_KV_DIRECT");
+  CHECK_EQ(in_place, 3);
+  for (size_t i = 0; i < rows[0].size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(rows[0][i], rows[1][i], stream);
+  }
+}
+
 TEST_CASE("inkling qkvr norm stores multi-token k/v rows into cache windows") {
   if (!compute_available()) {
     return;

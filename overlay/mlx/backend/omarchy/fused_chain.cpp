@@ -2164,15 +2164,22 @@ struct EagerFusionState {
         a = dead;
       }
     };
-    auto release_window = [&release_member](KvDirectWindow& w) {
-      release_member(w.node);
-      release_member(w.base);
-    };
-    auto release_window_opt = [&release_member](std::optional<KvDirectWindow>& w) {
-      if (w) {
-        release_member(w->node);
-        release_member(w->base);
+    // A window's node is the cache SliceUpdate. bind_kv_window_storage gives
+    // it storage when its producer fires, ahead of the node's own turn, and
+    // that turn still reads inputs()[0] to alias the output to the cache. So
+    // storage does not show that the node ran; only its status does.
+    auto release_window_opt = [this, &dead, &release_member](
+                                  std::optional<KvDirectWindow>& w) {
+      if (!w) {
+        return;
       }
+      if (w->node.status() != array::Status::unscheduled) {
+        w->node.inputs().clear();
+      } else {
+        detachable_members.insert(w->node.id());
+      }
+      w->node = dead;
+      release_member(w->base);
     };
     auto release_steps = [&dead, &release_member](auto& steps) {
       for (auto& step : steps) {

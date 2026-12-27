@@ -171,6 +171,13 @@
         "GatherQmmQ4W2R2S4MoeEpiBF16"
       ]
     },
+    "q4-qkv-cache-in-place": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "q4 qkv projections store the k/v rows into owned caches in place",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R2S16"
+      ]
+    },
     "q4-projection-hc-inject": {
       "binary": "omarchy_fused_chain_tests",
       "case": "q4 output projection folds hc_inject on the plain column",
