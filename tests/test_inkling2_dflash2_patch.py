@@ -79,6 +79,7 @@ def _stubbed_dflash2(src: str):
     pkg_models = types.ModuleType("mlx_lm.models")
     pkg_cache = types.ModuleType("mlx_lm.models.cache")
     pkg_cache.RotatingKVCache = object
+    pkg_cache.make_prompt_cache = lambda *a, **k: []
     pkg_ink = types.ModuleType("mlx_lm.models.inkling2")
     pkg_mtp = types.ModuleType("mlx_lm.models.inkling2.mtp")
     pkg_mtp.MAX_VERIFY_ROWS = 8

@@ -93,6 +93,11 @@ class TestStandardTargetContract:
         # No Inkling-only attribute access remains unguarded in the generator.
         assert "target_model.model.language_model\n" not in src
         assert 'lm = getattr(target_model.model, "language_model", target_model.model)' in src
+        # Standard mlx-lm models have no make_cache(); the verify rows take the
+        # split-rows SDPA route so a multi-row pass equals single-row decode.
+        assert "model.make_cache()" not in src
+        assert "make_prompt_cache(model)" in src
+        assert "MLX_OMARCHY_SDPA_SPLIT_ROWS" in src
 
     def test_qwen3_speculators_config_maps_to_the_nested_schema(self) -> None:
         with _stubbed_dflash2(_extract_added_file(PATCH_031)) as mod:

@@ -31,6 +31,7 @@ import contextlib
 import hashlib
 import importlib
 import json
+import os
 import statistics
 import sys
 import time
@@ -207,6 +208,9 @@ def main():
 
 
 def run(args, trepo, trev, specs, out):
+    # The verify pass runs on the split-rows SDPA route, like speculative_generate_step:
+    # a multi-row verify forward must be bit-equal to decoding the same tokens alone.
+    os.environ.setdefault("MLX_OMARCHY_SDPA_SPLIT_ROWS", "1")
     import mlx.core as mx
     from huggingface_hub import try_to_load_from_cache
     from mlx_lm import utils
@@ -240,7 +244,8 @@ def run(args, trepo, trev, specs, out):
     is_bf16 = dtype == mx.bfloat16
     record(kind="env", mlx=mx.__version__, target=f"{trepo}@{trev}", target_dtype=str(dtype),
            drafters={n: f"{r}@{v}" for n, r, v in specs}, tokens=args.tokens, rounds=args.rounds,
-           dflash2_custom_kernels=df2._kernels_enabled())
+           dflash2_custom_kernels=df2._kernels_enabled(),
+           sdpa_split_rows=os.environ.get("MLX_OMARCHY_SDPA_SPLIT_ROWS"))
     record(kind="dtype", bf16=is_bf16)
     if not is_bf16 and not args.allow_non_bf16:
         print(f"target dtype is {dtype}, not bfloat16; pass --allow-non-bf16 to measure anyway", file=sys.stderr)
