@@ -1,0 +1,73 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -41,6 +41,7 @@
+     stream_generate,
+ )
+ from .models.cache import LRUPromptCache, make_prompt_cache
++from .tokenizer_utils import StreamingDetokenizer
+ from .sample_utils import make_logits_processors, make_sampler
+ from .utils import (
+     _parse_size,
+@@ -232,6 +233,7 @@
+     prompt_cache_count: int = -1
+ 
+     _should_stop: bool = False
++    _detokenizer: Optional[StreamingDetokenizer] = None
+ 
+     def stop(self):
+         self._should_stop = True
+@@ -1431,6 +1433,7 @@
+                         initial_state=initial_state,
+                         prompt=prompt,
+                         prompt_cache_count=prompt_cache_count,
++                        _detokenizer=current_tokenizer.detokenizer,
+                     )
+                     rqueue.put(ctx)
+ 
+@@ -1446,7 +1449,6 @@
+                     batch_results[uid] = {
+                         "ctx": ctx,
+                         "rqueue": rqueue,
+-                        "detokenizer": current_tokenizer.detokenizer,
+                         "segment_types": segment_types[::-1],
+                         "top_logprobs": args.top_logprobs,
+                         # mlx-omarchy: computed once per request so the decode
+@@ -1577,21 +1579,9 @@
+                     for r in gen_responses:
+                         result = batch_results[r.uid]
+ 
+-                        # Don't decode the final stop token
+-                        if r.finish_reason == "stop":
+-                            result["detokenizer"].finalize()
+-                            text = result["detokenizer"].last_segment
+-                        elif r.finish_reason == "length":
+-                            result["detokenizer"].add_token(r.token)
+-                            result["detokenizer"].finalize()
+-                            text = result["detokenizer"].last_segment
+-                        else:
+-                            result["detokenizer"].add_token(r.token)
+-                            text = result["detokenizer"].last_segment
+-
+                         result["rqueue"].put(
+                             Response(
+-                                text,
++                                "",
+                                 r.token,
+                                 # mlx-omarchy: skip the gather-plus-device-read
+                                 # when no consumer asked for it (see
+@@ -1809,6 +1799,15 @@
+                     if progress_callback is not None:
+                         progress_callback(*response)
+                     continue
++                # Batched responses carry only host data. Decode on the
++                # request thread, not on the thread submitting model steps.
++                detokenizer = ctx._detokenizer
++                if detokenizer is not None:
++                    if response.finish_reason != "stop":
++                        detokenizer.add_token(response.token)
++                    if response.finish_reason is not None:
++                        detokenizer.finalize()
++                    response.text = detokenizer.last_segment
+                 yield response
+ 
+         ctx = self._await_response(response_queue)

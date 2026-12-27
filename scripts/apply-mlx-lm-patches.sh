@@ -134,6 +134,7 @@ SERIES_PATCHES=(
   mlx-lm-batch-kv-reserve.patch
   mlx-lm-trackk-kv.patch
   mlx-lm-sealkv-prokv.patch
+  mlx-lm-server-consumer-detokenize.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
 )
@@ -874,6 +875,10 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-sealkv-prokv.patch
 else
   echo "sealkv-prokv: 0.32 series only; skipped on $SERIES"
+fi
+# Decode batched responses on the request thread (0.32 server API).
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-server-consumer-detokenize.patch
 fi
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
