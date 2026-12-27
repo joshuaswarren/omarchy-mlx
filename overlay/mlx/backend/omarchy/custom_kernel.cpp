@@ -2036,6 +2036,9 @@ void strip_msl_comments(std::string& text) {
         out.append(text, i, n - i);
         break;
       }
+      // A block comment separates preprocessing tokens: `if/**/constexpr`
+      // must not become the single identifier `ifconstexpr`.
+      out += ' ';
       i = end + 2;
     } else {
       out += c;
@@ -3583,19 +3586,26 @@ size_t constexpr_stmt_end(const std::string& body, size_t pos) {
 void translate_if_constexpr(std::string& body) {
   size_t scan = 0;
   for (;;) {
-    const size_t pos = find_no_comment(body, "if constexpr", scan);
+    const size_t pos = find_no_comment(body, "if", scan);
     if (pos == std::string::npos) {
       return;
     }
-    if (pos > 0 &&
-        (std::isalnum(static_cast<unsigned char>(body[pos - 1])) ||
-         body[pos - 1] == '_')) {
-      scan = pos + 12;
+    scan = pos + 2;
+    if (!word_at(body, pos, "if") ||
+        (pos > 0 &&
+         (std::isalnum(static_cast<unsigned char>(body[pos - 1])) ||
+          body[pos - 1] == '_'))) {
       continue;
     }
-    const size_t open = skip_ws(body, pos + 12);
+    // MSL separates the two tokens with any whitespace (including
+    // stripped comments). Missing the fold would emit invalid `if const`.
+    const size_t keyword = skip_ws(body, scan);
+    if (!word_at(body, keyword, "constexpr")) {
+      continue;
+    }
+    const size_t keyword_end = keyword + 9;
+    const size_t open = skip_ws(body, keyword_end);
     if (open >= body.size() || body[open] != '(') {
-      scan = pos + 12;
       continue;
     }
     // A preceding `else` binds this if into an outer else-if chain — the
@@ -3648,8 +3658,7 @@ void translate_if_constexpr(std::string& body) {
         scan = pos;
       }
     } else {
-      body.replace(pos, 12, "if");
-      scan = pos + 2;
+      body.replace(pos, keyword_end - pos, "if");
     }
   }
 }
