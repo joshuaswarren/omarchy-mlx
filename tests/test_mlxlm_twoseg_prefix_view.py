@@ -18,6 +18,7 @@ mx.set_default_device(mx.cpu)
 sys.path.insert(0, str(Path(sys.argv[1]).parent))
 
 from mlx_lm.models.cache import KVCache
+import mlx_lm.models.cache as cache_module
 
 k = mx.arange(2 * 19 * 8).reshape(1, 2, 19, 8).astype(mx.float16)
 v = -k[..., :4]
@@ -25,6 +26,17 @@ src = KVCache()
 src.update_and_fetch(k, v)
 cache = KVCache()
 cache.state = src.state
+
+real_concatenate = cache_module.mx.concatenate
+def no_concatenate(*args, **kwargs):
+    raise AssertionError("prefix-only snapshot concatenated")
+cache_module.mx.concatenate = no_concatenate
+try:
+    direct_k, direct_v = cache.keys_and_values()
+    assert mx.array_equal(direct_k, k).item()
+    assert mx.array_equal(direct_v, v).item()
+finally:
+    cache_module.mx.concatenate = real_concatenate
 
 
 def check(expected_k, expected_v):
@@ -37,6 +49,11 @@ def check(expected_k, expected_v):
     restored_k, restored_v = cache.keys_and_values()
     assert mx.array_equal(restored_k, expected_k).item()
     assert mx.array_equal(restored_v, expected_v).item()
+    restored_k[..., :1, :] = -2000
+    restored_v[..., :1, :] = 2000
+    reread_k, reread_v = cache.keys_and_values()
+    assert mx.array_equal(reread_k, expected_k).item()
+    assert mx.array_equal(reread_v, expected_v).item()
 
 
 check(k, v)
