@@ -1,10 +1,12 @@
 """No external worker, build, or GitHub access needed for the routing checks."""
 import importlib.util
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 CI = Path(__file__).resolve().parents[1] / 'scripts' / 'ci'
 POOLS = CI / 'darkhorse-pools.json'
@@ -29,6 +31,33 @@ class DarkhorseBuild(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertEqual(proc.stdout, '')
             self.assertFalse((Path(run) / 'build.log').exists())
+
+    @unittest.skipUnless(importlib.util.find_spec('darkhorse'), 'requires Darkhorse Crew')
+    def test_timer_fetches_main_and_skips_only_successful_heads(self):
+        from scripts.ci.darkhorse_build import REPO, upstream
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            origin = run / 'origin'
+            subprocess.run(['git', 'init', '-q', '-b', 'main', origin], check=True)
+            git = ['git', '-C', origin]
+            subprocess.run([*git, 'commit', '--allow-empty', '-qm', 'initial'], check=True)
+            head = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True)
+            last_pass = run / 'last-pass'
+            last_pass.write_text(SHA)
+            # Exercise real ls-remote and a shallow clone without network access.
+            with patch.dict(os.environ, {
+                'GIT_CONFIG_COUNT': '1',
+                'GIT_CONFIG_KEY_0': f'url.{origin.as_uri()}.insteadOf',
+                'GIT_CONFIG_VALUE_0': f'https://github.com/{REPO}.git',
+                'GIT_ALLOW_PROTOCOL': 'file',
+            }):
+                checkout = upstream(run, last_pass)
+                self.assertEqual(subprocess.check_output(
+                    ['git', '-C', checkout, 'rev-parse', 'HEAD'], text=True), head)
+                self.assertEqual(last_pass.read_text(), SHA)
+                last_pass.write_text(head)
+                self.assertIsNone(upstream(run, last_pass))
 
     @unittest.skipUnless(importlib.util.find_spec('darkhorse'), 'requires Darkhorse Crew')
     def test_picker_fails_closed(self):
