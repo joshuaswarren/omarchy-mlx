@@ -87,7 +87,7 @@ fetch_patch_assets() {
   # path the file names: a path in a comment or an error message is not a
   # call, and fetching one of those fails the install on a tag that does not
   # ship it.
-  for s in $(grep -oE '\$ROOT/(scripts|omarchy_mlx)/[a-z0-9_.-]+' "$PREFIX/apply-mlx-lm-patches.sh" \
+  for s in $(grep -oE '\$ROOT/scripts/[a-z0-9_.-]+' "$PREFIX/apply-mlx-lm-patches.sh" \
                | sed 's|^\$ROOT/||' | sort -u); do
     curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/$s" -o "$PREFIX/$s"
   done
