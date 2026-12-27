@@ -674,6 +674,33 @@ TEST_CASE("STQ validates the pack and does not fall back to MCG") {
   for (size_t i = 0; i < stq.size(); ++i) {
     REQUIRE_EQ(stq.data<float>()[i], 0.0f);
   }
+
+  // With all bits set, every window is the table's maximum codeword.
+  // Alternating rows decode to the same pair (a,b); H128 on both axes
+  // leaves only [0,0] = 64*(a+b) and [1,0] = 64*(a-b). SPEC1 has a=b.
+  struct Golden {
+    int bits;
+    const char* table;
+    float sum;
+    float diff;
+  };
+  for (auto g : {Golden{3, "pair1-w16-v1", -30.28125f, -127.71875f},
+                 Golden{4, "pair1-w16-v1", 121.25f, -8.25f},
+                 Golden{6, "spec1-w15", 197.5f, 0.0f},
+                 Golden{6, "spec1-w16", 75.5f, 0.0f}}) {
+    CAPTURE(g.table);
+    CAPTURE(g.bits);
+    std::vector<uint16_t> ones(1024 * g.bits, 0xFFFF);
+    array bank(ones.data(), Shape{1024 * g.bits}, uint16);
+    auto decoded = fast::stq_decode(
+        bank, scale, scale, 128, 128, g.bits, g.table, float32, gs);
+    eval(decoded);
+    const float* values = decoded.data<float>();
+    for (size_t i = 0; i < decoded.size(); ++i) {
+      const float expected = (i == 0 ? g.sum : (i == 128 ? g.diff : 0.0f));
+      REQUIRE_LT(std::abs(values[i] - expected), 0.0005f);
+    }
+  }
 }
 
 TEST_CASE("exl3 decode rejects malformed inputs") {
