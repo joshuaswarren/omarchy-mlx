@@ -793,6 +793,16 @@ bool dispatch_qmm_post_attn_conv_norm(
     const std::vector<array>& conv_inputs,
     std::vector<array>& outputs,
     NormApplyDeferral& deferral);
+// QuantizedMatmul (a sublayer's Q4 g64 output projection) + HcInject fold
+// (decode, one row): one GEMV dispatch writes hyper + x * inject per stream
+// into `out`, with the bits of the two dispatches. Returns false having
+// allocated nothing where the projection would not take a word column.
+bool dispatch_qmm_hc_inject(
+    const Primitive& qmm_prim,
+    const std::vector<array>& qmm_inputs,
+    Primitive& inject_prim,
+    const std::vector<array>& inject_inputs,
+    array& out);
 // The expert output GEMM (a private nvfp4 GatherQMM) + InklingMoeCombine +
 // InklingPostMlpConvRes fold (decode, B == L == 1, 8 index rows): one
 // lanes-8 gather dispatch with the combine and the split pass as an

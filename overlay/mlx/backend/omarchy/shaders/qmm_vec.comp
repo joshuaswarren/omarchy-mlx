@@ -5703,6 +5703,37 @@ void inkling_convres_store(uint c, float total) {
   cr_nst.values[ns + 2u * C] = x_bits;
 }
 #endif
+#if defined(QMM_VEC_HC_INJECT) && \
+    (!defined(QMM_WORD_BATCH1) || !defined(USE_BF16) || \
+     defined(QMM_VEC_INKLING_CONVRES))
+#error "QMM_VEC_HC_INJECT builds on the plain bf16 batch-1 word column"
+#endif
+#ifdef QMM_VEC_HC_INJECT
+// Sublayer output projection -> fast::HcInject at decode (one row), folded
+// onto the projection's columns: stream s of channel c = column + r gets
+//   hyper[s * N + c] + bf16(bf16(total) * inject[s])
+// rounded to bf16, hc_inject.comp's double rounding on the bf16 value the
+// projection would have stored. subgroupAdd leaves the total in every lane,
+// so lane s writes stream s: no shared memory, no barrier. The host keeps
+// the stream count (shape[3]) at or below the subgroup width. Offsets:
+// in_strides[0] hyper, in_strides[1] inject, output_offset the hyper-sized
+// output. Bindings 5 and 6 ride the free slots above the single-weight set.
+layout(set = 0, binding = 5, std430) readonly buffer HcHyper {
+  uint16_t values[];
+} hc_hyper;
+layout(set = 0, binding = 6, std430) readonly buffer HcGate {
+  uint16_t values[];
+} hc_gate;
+void hc_inject_store(uint stream, uint c, float total) {
+  float prod = LOAD_VALUE(STORE_VALUE(total)) *
+      LOAD_VALUE(hc_gate.values[params.in_strides[1] + stream]);
+  float prod_rounded = LOAD_VALUE(STORE_VALUE(prod));
+  uint index = stream * params.matrix_n + c;
+  output_data.values[params.output_offset + index] = STORE_VALUE(
+      LOAD_VALUE(hc_hyper.values[params.in_strides[0] + index]) +
+      prod_rounded);
+}
+#endif
 void main() {
   uint lane = gl_LocalInvocationID.x;
   uint column_slot = lane / LANES;
@@ -5739,6 +5770,10 @@ void main() {
 #ifdef QMM_VEC_INKLING_CONVRES
       if (lane_in_slot == r && column + r < n) {
         inkling_convres_store(column + r, total);
+      }
+#elif defined(QMM_VEC_HC_INJECT)
+      if (lane_in_slot < params.shape[3] && column + r < n) {
+        hc_inject_store(lane_in_slot, column + r, total);
       }
 #else
       if (lane_in_slot == 0u && column + r < n) {
