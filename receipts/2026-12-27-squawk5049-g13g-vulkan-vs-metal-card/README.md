@@ -88,7 +88,7 @@ refusals. The refusal is host memory pressure from the resident engines on a
 | Host | 13-inch M1 (G13G B1), 8 GPU cores, 15 GB, Linux 7.3.0-6-1-ARCH, up 10 days |
 | Driver | Mesa 27.0.0-devel Borealis, git `bd50f40123` (system package `mesa-aurora 26.3.0_devel.20261201`), system aurora ICD, Vulkan 1.4.370; not the qualified pin `53ad9af196f5` the 2026-11-27 Linux rows used |
 | Firmware | not captured: the Vulkan device reports no firmware identity |
-| Model files | 2B `model.safetensors` sha256 `b0d5de688567bf4acd5e421027acd410dabcdc255a5bd46fdbf06c75dc2e6863`, 4B `model.safetensors` sha256 `2a73c6c248601ab904e035548abd8e6abb65ea27dcb5f342fb0a8910eb44173f` (the Hub's LFS blob ids of the pinned revisions) |
+| Model files | 2B `model.safetensors` sha256 `b0d5de688567bf4acd5e421027acd410dabcdc255a5bd46fdbf06c75dc2e6863` (1,059,404,429 bytes), 4B `model.safetensors` sha256 `2a73c6c248601ab904e035548abd8e6abb65ea27dcb5f342fb0a8910eb44173f` (2,263,022,417 bytes): the Hub's LFS oids at the pinned revisions, confirmed against the Hub API on 2026-12-27. A local Hub cache may store the same bytes under another name, so read the hash from the Hub, not from a cache file name |
 | Wheel | `mlx_omarchy-0.32.4.dev202612181529+850e994a-cp314-cp314-linux_aarch64.whl`, release v0.7.57, sha256 checked against the release `SHA256SUMS` |
 | Loaded binaries | `libmlx.so` `8688cbbe73ac0935...`, `core.cpython-314-aarch64-linux-gnu.so` `bb56eabc4725e0fe...`; `mlx_provenance.py` `verified=match` |
 | mlx-lm | 0.31.3 with the installer's vendored serve patches (`scripts/apply-mlx-lm-patches.sh`, series `patches`), transformers 5.16.1 |
