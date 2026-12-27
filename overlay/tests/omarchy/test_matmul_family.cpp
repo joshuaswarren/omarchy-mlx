@@ -8780,6 +8780,64 @@ TEST_CASE("gather_qmm multi-output decode rows give the one-output kernel's outp
   }
 }
 
+TEST_CASE("gather_qmm staged mixed quantization only clears padded parameter buffers") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  // Two rows per index keep these formats on the staged scalar path.
+  // Select the first and last groups with one-hot rows. All codes are
+  // maximal, and all results are integers exactly representable in bf16.
+  constexpr int experts = 3, n = 3, k = 128;
+  std::vector<float> xv(2 * 2 * k, 0.0f);
+  xv[0] = xv[2 * k - 1] = 1.0f;
+  xv[2 * k] = xv[4 * k - 1] = 2.0f;
+  array x(xv.begin(), Shape{2, 2, k}, bfloat16);
+  array lhs({1u, 0u, 0u}, uint32);
+  array rhs({2u, 0u, 2u}, uint32);
+  const auto& counters = omarchy::trace::counters();
+  struct Layer {
+    int bits;
+    int group_size;
+    int fills;
+  };
+  // Nine parameters per plane at group 128 leave a half-word gap
+  // after both scales and biases, even though their sum is word-aligned.
+  for (auto [bits, group_size, fills] :
+       {Layer{4, 32, 0}, Layer{5, 128, 1}, Layer{3, 64, 0}}) {
+    INFO("bits=" << bits << " group_size=" << group_size);
+    const int groups = k / group_size;
+    const int words = k * bits / 32;
+    std::vector<uint32_t> packed(experts * n * words, ~0u);
+    std::vector<float> sv(experts * n * groups), bv(sv.size());
+    for (int i = 0; i < experts * n * groups; ++i) {
+      sv[i] = 1 + i % groups;
+      bv[i] = i / groups;
+    }
+    array w(packed.begin(), Shape{experts, n, words}, uint32);
+    array scales(sv.begin(), Shape{experts, n, groups}, bfloat16);
+    array biases(bv.begin(), Shape{experts, n, groups}, bfloat16);
+    const auto fills_before = counters.vk_buffer_fills.load();
+    const auto copies_before = counters.vk_buffer_copies.load();
+    auto out = gather_qmm(x, w, scales, biases, lhs, rhs, true,
+                          group_size, bits, "affine", std::nullopt, false, stream);
+    REQUIRE(evaluation_error(out).empty());
+    CHECK(counters.vk_buffer_copies.load() == copies_before + 4);
+    CHECK(counters.vk_buffer_fills.load() == fills_before + fills);
+
+    std::vector<float> expected;
+    for (auto [expert, activation] : {std::pair{2, 2}, {0, 1}, {2, 1}}) {
+      for (int scale : {1, groups}) {
+        for (int col = 0; col < n; ++col) {
+          const int bias = expert * n + col;
+          expected.push_back(activation * (((1 << bits) - 1) * scale + bias));
+        }
+      }
+    }
+    CHECK(bits_identical(readback_f32(stream, out), expected));
+  }
+}
+
 TEST_CASE("gather_qmm staged index broadcast: every output row uses its own lhs/rhs element") {
   if (!compute_available()) {
     return;

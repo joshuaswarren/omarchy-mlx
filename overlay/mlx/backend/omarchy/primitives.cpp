@@ -8079,8 +8079,12 @@ void dispatch_gather_qmm(
       Strides{1},
       packed_flags,
       0);
-  encoder.add_temporary(packed);
-  encoder.fill_buffer(binding(packed).buffer, 0, packed_bytes, 0);
+  // Indices and global scales are whole words. Unless aligning the scale
+  // or bias plane left a gap, the copies below overwrite every byte.
+  if (index_base != scale_bytes + bias_bytes) {
+    encoder.add_temporary(packed);
+    encoder.fill_buffer(binding(packed).buffer, 0, packed_bytes, 0);
+  }
   encoder.add_temporary(scales_d);
   encoder.add_temporary(packed);
   encoder.copy_buffer(
