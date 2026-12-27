@@ -56,7 +56,8 @@ with 4x6, 8x6 and 16x6 workgroups against 2x6 for kernel 662. All 30 earlier bui
 - Apple M2 Max, 38 GPU cores (G14C B1). Kernel 7.3.0-2-20261110.1-lab-ARCH. Driver vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3,
   libvulkan_asahi.so sha256 d85408e6e7fbcb6a01d2ad1ed265412304dd0f3e26ed997f3378d109824767b0. Firmware identity: not captured.
 - Wheel 0.34.0.dev202612262000+lab.471aef67, commit 471aef67b0, sha256 1ed99f9b37d0e6c1a50861920bccbfbe6551197f98d3746082c57031066c6609, provenance match.
-  That commit had the switch off by default; the commit after it only sets the G14C default, its test and the docs.
+  That commit had the switch off by default. The branch was then rebased onto main and got the G14C default (`sdpa_split_share_select.h`), its test and the
+  docs. The three shared shaders and today's shader compile to the same SPIR-V before and after.
 - Cut model.safetensors sha256 f447e4b2152a6292024273d99885b10ae31bd52bccb88cf1b89bedcca85a88d7, made by `cut_qwen4.py`.
 - GPU timeouts 0, foreign GPU use 0. Temperature: not captured.
 

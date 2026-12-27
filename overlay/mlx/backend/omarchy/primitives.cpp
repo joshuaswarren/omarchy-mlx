@@ -42,6 +42,7 @@
 #include "mlx/backend/omarchy/inference_weights.h"
 #include "mlx/backend/omarchy/omarchy.h"
 #include "mlx/backend/omarchy/sdpa_prefill_select.h"
+#include "mlx/backend/omarchy/sdpa_split_share_select.h"
 #include "mlx/backend/omarchy/sdpa_vjp_tiles.h"
 #include "mlx/backend/omarchy/slicing.h"
 // Per-operation i64/u64 elementwise blobs for the G18G packer
@@ -38281,7 +38282,7 @@ void ScaledDotProductAttention::eval_gpu(
         }
         // Eight query heads in one workgroup leave most cores idle on a short cache; share them out.
         const uint32_t split_share = split_bf16 && split_wide && split_group == 8u
-            ? omarchy::sdpa_split_head_share(decode_caps.device_name, static_cast<uint32_t>(k_len))
+            ? omarchy::sdpa_split_head_share(omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_SHARE"), decode_caps.device_name, static_cast<uint32_t>(k_len))
             : 1u;
         if (split_share > 1u) {
           split_p1 = split_share == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitP1R8By4BF16Hd256
