@@ -2,77 +2,43 @@
 // SPDX-License-Identifier: MIT
 //
 // Small-k wide-row value Partition (the mx.topk route: partition(a, -k)
-// plus a tail slice). The wide-row sort path answers every k by sorting the
-// whole padded row through a pad-and-copy, a 1024-wide chunk sort and one
-// merge dispatch per bitonic stage - about ten dispatches for a 152k
-// vocabulary row. Sampling never wants that: k is tiny and only the tail k
-// values are observable (upstream topk slices them; the leading region is
-// unspecified beyond the partition property "nothing left of kth larger
-// than value[kth]").
-//
-// One workgroup per row radix-selects the k-th largest key in four 8-bit
-// passes over the row, then gathers the k candidates into shared memory and
-// bitonic-sorts them ascending. The whole answer is one dispatch.
+// plus a tail slice). One workgroup per row selects the k-th largest key
+// using 11-bit (2048-bin) radix passes (max 2 passes for native 16-bit
+// f16/bf16 keys, max 3 passes for 32-bit keys) with early exit whenever the
+// surviving candidate set fits in kEarlyCandMax (256; 1 radix pass on typical
+// LLM logit rows), then runs a single coalesced 4-wide gather+scatter pass
+// with double-buffered subgroup prefix scans and bitonic-sorts the small
+// candidate window in shared memory.
 //
 // Exactness contract versus the sort path: finite rows return the identical
 // k values in the identical ascending order, and the whole row is a true
-// permutation of the input (matching full partition semantics). The radix
-// key is the order-preserving sign-flip map of the f32 bit pattern (f16/bf16
-// widen exactly on load), with every NaN (positive or negative) mapped above
-// +inf (0xfffffffeu, strictly below kSentinelKey):
-//   - NaNs of either sign rank above +inf, matching sort_suffix / argsort_radix.
-//   - -0.0 keys below +0.0.
-//   - Output elements are copied directly from source_data by index, so exact
-//     raw bits (including zero signs and NaN payloads) are preserved.
+// permutation of the input (matching full partition semantics). NaNs of
+// either sign rank above +inf, -0.0 keys below +0.0, ties resolve by
+// ascending row index, and raw element bits (including zero signs and NaN
+// payloads) are copied verbatim.
 
 #version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
 
-#ifdef F16_IO
-#extension GL_EXT_shader_16bit_storage : require
-#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
-#elif defined(BF16_IO)
+#if defined(F16_IO) || defined(BF16_IO)
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define KEY16 1
+#define RAW_TYPE uint16_t
+#else
+#define KEY16 0
+#define RAW_TYPE uint
 #endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-#ifdef F16_IO
 layout(set = 0, binding = 0, std430) readonly buffer Source {
-  float16_t values[];
+  RAW_TYPE values[];
 } source_data;
 layout(set = 0, binding = 1, std430) writeonly buffer Output {
-  float16_t values[];
+  RAW_TYPE values[];
 } output_data;
-#elif defined(BF16_IO)
-layout(set = 0, binding = 0, std430) readonly buffer Source {
-  uint16_t values[];
-} source_data;
-layout(set = 0, binding = 1, std430) writeonly buffer Output {
-  uint16_t values[];
-} output_data;
-#elif defined(I32_IO)
-layout(set = 0, binding = 0, std430) readonly buffer Source {
-  int values[];
-} source_data;
-layout(set = 0, binding = 1, std430) writeonly buffer Output {
-  int values[];
-} output_data;
-#elif defined(U32_IO)
-layout(set = 0, binding = 0, std430) readonly buffer Source {
-  uint values[];
-} source_data;
-layout(set = 0, binding = 1, std430) writeonly buffer Output {
-  uint values[];
-} output_data;
-#else
-layout(set = 0, binding = 0, std430) readonly buffer Source {
-  float values[];
-} source_data;
-layout(set = 0, binding = 1, std430) writeonly buffer Output {
-  float values[];
-} output_data;
-#endif
 
 layout(push_constant) uniform Params {
   uint count;
@@ -99,183 +65,115 @@ layout(push_constant) uniform Params {
 } params;
 
 const uint WG = 256u;
-const uint NSG = WG / 32u;
 const uint kMaxTopK = 256u;
-// Pad key for unused bitonic slots: the maximal uint sorts past every real
-// float key (NaNs map to 0xfffffffeu) and loses index tie-breaks against real
-// UINT32_MAX inputs (row indices are strictly below 0xffffffffu).
+const uint kHistBins = 2048u;
 const uint kSentinelKey = 0xffffffffu;
 
 #if defined(I32_IO)
-uint load_key(uint index) {
-  return uint(source_data.values[index]) ^ 0x80000000u;
+uint key_of_raw(uint raw) {
+  return raw ^ 0x80000000u;
 }
 #elif defined(U32_IO)
-uint load_key(uint index) {
-  return source_data.values[index];
+uint key_of_raw(uint raw) {
+  return raw;
+}
+#elif defined(BF16_IO)
+uint key_of_raw(uint16_t raw) {
+  uint u = uint(raw);
+  if ((u & 0x7fffu) > 0x7f80u) {
+    return 0xffffu;
+  }
+  return (u & 0x8000u) != 0u ? ((~u) & 0xffffu) : (u | 0x8000u);
+}
+#elif defined(F16_IO)
+uint key_of_raw(uint16_t raw) {
+  uint u = uint(raw);
+  if ((u & 0x7fffu) > 0x7c00u) {
+    return 0xffffu;
+  }
+  return (u & 0x8000u) != 0u ? ((~u) & 0xffffu) : (u | 0x8000u);
 }
 #else
-// Order-preserving f32 key map: every NaN (either sign) maps to 0xfffffffeu
-// (above +inf = 0xff800000u and below kSentinelKey = 0xffffffffu); negative
-// non-NaN floats flip every bit and non-negative floats flip the sign bit.
-uint key_of_bits(uint bits) {
+uint key_of_raw(uint bits) {
   if ((bits & 0x7fffffffu) > 0x7f800000u) {
     return 0xfffffffeu;
   }
   return (bits & 0x80000000u) != 0u ? ~bits : (bits | 0x80000000u);
 }
-#ifdef BF16_IO
-uint load_key(uint index) {
-  return key_of_bits(uint(source_data.values[index]) << 16u);
-}
-#elif defined(F16_IO)
-uint load_key(uint index) {
-  return key_of_bits(floatBitsToUint(float(source_data.values[index])));
-}
-#else
-uint load_key(uint index) {
-  return key_of_bits(floatBitsToUint(source_data.values[index]));
-}
-#endif
 #endif
 
-shared uint s_hist[NSG * 256u];
-shared uint s_hist_row[256u];
-shared uint s_prefix;
-shared uint s_rank;
-shared uint s_count;
-shared uint s_cand[kMaxTopK];
+shared uint s_hist[kHistBins];
+shared uint s_sg[2][64];
+shared uint s_cand_key[kMaxTopK];
 shared uint s_cand_idx[kMaxTopK];
-shared uint s_tbelow[WG];
-shared uint s_teq[WG];
+shared uint s_bucket;
+shared uint s_rank;
+shared uint s_bucket_count;
+shared uint s_count;
+shared uint s_eq_lo;
+shared uint s_eq_hi;
 
-void main() {
-  uint tid = gl_LocalInvocationID.x;
-  uint row = gl_WorkGroupID.x;
-  uint n = params.matrix_k;      // row length
-  uint kth = params.matrix_m;    // the kth position Partition must place
-  uint k = params.matrix_n;      // tail size: n - kth
-  uint base = params.lhs_offset + row * n;
-  uint out_base = params.output_offset + row * n;
-
-  // Four 8-bit radix passes from the top: narrow the candidate bucket that
-  // holds the rank-th largest key until the full key is known.
-  uint prefix = 0u;
-  uint rank = k;
-  for (uint pass = 0u; pass < 4u; ++pass) {
-    uint shift = 24u - 8u * pass;
-    for (uint i = tid; i < NSG * 256u; i += WG) {
-      s_hist[i] = 0u;
-    }
-    barrier();
-    uint sg = tid / 32u;
-    for (uint i = tid; i < n; i += WG) {
-      uint key = load_key(base + i);
-      bool in_prefix = pass == 0u ||
-          ((key >> (32u - 8u * pass)) == (prefix >> (32u - 8u * pass)));
-      if (in_prefix) {
-        atomicAdd(s_hist[sg * 256u + ((key >> shift) & 0xffu)], 1u);
-      }
-    }
-    barrier();
-    if (tid < 256u) {
-      uint total = 0u;
-      for (uint sgi = 0u; sgi < NSG; ++sgi) {
-        total += s_hist[sgi * 256u + tid];
-      }
-      s_hist_row[tid] = total;
-    }
-    barrier();
-    if (tid == 0u) {
-      uint seen = 0u;
-      uint bucket = 0u;
-      for (uint b = 256u; b > 0u; --b) {
-        seen += s_hist_row[b - 1u];
-        if (seen >= rank) {
-          bucket = b - 1u;
-          break;
-        }
-      }
-      s_prefix = prefix | (bucket << shift);
-      s_rank = rank - (seen - s_hist_row[bucket]);
-    }
-    barrier();
-    prefix = s_prefix;
-    rank = s_rank;
+void select_bucket(uint tid, uint num_bins, uint rank, uint parity) {
+  uint bins_per_t = (num_bins + WG - 1u) / WG;
+  uint t_lo = tid * bins_per_t;
+  uint t_hi = min(t_lo + bins_per_t, num_bins);
+  uint local_sum = 0u;
+  for (uint d = t_lo; d < t_hi; ++d) {
+    local_sum += s_hist[num_bins - 1u - d];
   }
-  uint threshold = prefix;
-
-  // Gather candidates above the threshold and count below/equal elements per
-  // contiguous thread slice in one pass over the row.
-  if (tid == 0u) {
-    s_count = 0u;
+  uint sg_excl = subgroupExclusiveAdd(local_sum);
+  uint sg_tot = subgroupAdd(local_sum);
+  uint sg_id = gl_SubgroupID;
+  if (subgroupElect()) {
+    s_sg[parity][sg_id] = sg_tot;
   }
   barrier();
-  uint slice = (n + WG - 1u) / WG;
-  uint i0 = tid * slice;
-  uint i1 = min(i0 + slice, n);
-  uint my_below = 0u;
-  uint my_eq = 0u;
-  for (uint i = i0; i < i1; ++i) {
-    uint key = load_key(base + i);
-    if (key > threshold) {
-      uint slot = atomicAdd(s_count, 1u);
-      if (slot < k) {
-        s_cand[slot] = key;
-        s_cand_idx[slot] = i;
+  uint wg_excl = 0u;
+  for (uint s = 0u; s < sg_id; ++s) {
+    wg_excl += s_sg[parity][s];
+  }
+  uint seen_before = wg_excl + sg_excl;
+  uint seen_after = seen_before + local_sum;
+  if (seen_before < rank && seen_after >= rank) {
+    uint seen = seen_before;
+    for (uint d = t_lo; d < t_hi; ++d) {
+      uint b = num_bins - 1u - d;
+      uint c = s_hist[b];
+      seen += c;
+      if (seen >= rank) {
+        s_bucket = b;
+        s_rank = rank - (seen - c);
+        s_bucket_count = c;
+        break;
       }
-    } else if (key < threshold) {
-      my_below++;
-    } else {
-      my_eq++;
     }
   }
-  s_tbelow[tid] = my_below;
-  s_teq[tid] = my_eq;
   barrier();
-  if (tid == 0u) {
-    uint run_b = 0u;
-    uint run_e = 0u;
-    for (uint t = 0u; t < WG; ++t) {
-      uint tb = s_tbelow[t];
-      uint te = s_teq[t];
-      s_tbelow[t] = run_b;
-      s_teq[t] = run_e;
-      run_b += tb;
-      run_e += te;
-    }
-  }
-  for (uint i = s_count + tid; i < k; i += WG) {
-    s_cand[i] = threshold;
-    s_cand_idx[i] = 0u;
-  }
+}
+
+void bitonic_sort_candidates(uint tid, uint count) {
   uint kpad = 1u;
-  while (kpad < k) {
+  while (kpad < count) {
     kpad <<= 1u;
   }
-  barrier();
-  for (uint i = k + tid; i < kpad; i += WG) {
-    s_cand[i] = kSentinelKey;
+  for (uint i = count + tid; i < kpad; i += WG) {
+    s_cand_key[i] = kSentinelKey;
     s_cand_idx[i] = 0xffffffffu;
   }
   barrier();
-
-  // Bitonic sort ascending over the padded candidate window, carrying the
-  // source index so ties resolve deterministically by row index and original
-  // raw bits (including NaN payloads and zero signs) are copied verbatim.
   for (uint size = 2u; size <= kpad; size <<= 1u) {
     for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
       for (uint i = tid; i < kpad; i += WG) {
         uint partner = i ^ stride;
         if (partner > i) {
-          uint a = s_cand[i];
-          uint b = s_cand[partner];
+          uint a = s_cand_key[i];
+          uint b = s_cand_key[partner];
           uint ia = s_cand_idx[i];
           uint ib = s_cand_idx[partner];
           bool up = (i & size) == 0u;
           if (up == (a > b || (a == b && ia > ib))) {
-            s_cand[i] = b;
-            s_cand[partner] = a;
+            s_cand_key[i] = b;
+            s_cand_key[partner] = a;
             s_cand_idx[i] = ib;
             s_cand_idx[partner] = ia;
           }
@@ -284,33 +182,379 @@ void main() {
       barrier();
     }
   }
+}
 
-  // Emit a true permutation of the row so Partition matches full partition
-  // semantics (sort(partition(x, kth)) == sort(x)) for every dtype while
-  // keeping the top-k tail in exact ascending key order.
-  uint backfill = k - s_count;
-  uint lead = s_tbelow[tid] +
-      (s_teq[tid] > backfill ? s_teq[tid] - backfill : 0u);
-  uint eqrank = s_teq[tid];
-  for (uint i = i0; i < i1; ++i) {
-    uint key = load_key(base + i);
-    if (key < threshold) {
-      output_data.values[out_base + lead] = source_data.values[base + i];
-      lead++;
-    } else if (key == threshold) {
-      if (eqrank < backfill) {
-        output_data.values[out_base + kth + eqrank] =
-            source_data.values[base + i];
-      } else {
-        output_data.values[out_base + lead] = source_data.values[base + i];
-        lead++;
-      }
-      eqrank++;
-    }
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint row = gl_WorkGroupID.x;
+  uint n = params.matrix_k;      // row length
+  uint kth = params.matrix_m;    // partition split position
+  uint k = params.matrix_n;      // tail size: n - kth (1..256)
+  uint base = params.lhs_offset + row * n;
+  uint out_base = params.output_offset + row * n;
+
+  uint prefix = 0u;
+  uint rank = k;
+  uint early_mode = 0u; // 0 = exact full radix; 1 = broke after pass 0; 2 = broke after pass 1
+
+  // Pass 0: top 11 bits (2048 bins), 4x unrolled unit-stride coalesced loads.
+  for (uint i = tid; i < kHistBins; i += WG) {
+    s_hist[i] = 0u;
   }
   barrier();
-  for (uint i = tid; i < s_count; i += WG) {
-    output_data.values[out_base + kth + backfill + i] =
-        source_data.values[base + s_cand_idx[k - s_count + i]];
+  uint n_vec = n & ~(WG * 4u - 1u);
+  for (uint tile = 0u; tile < n_vec; tile += WG * 4u) {
+    RAW_TYPE r0 = source_data.values[base + tile + tid];
+    RAW_TYPE r1 = source_data.values[base + tile + WG + tid];
+    RAW_TYPE r2 = source_data.values[base + tile + 2u * WG + tid];
+    RAW_TYPE r3 = source_data.values[base + tile + 3u * WG + tid];
+#if KEY16
+    atomicAdd(s_hist[key_of_raw(r0) >> 5u], 1u);
+    atomicAdd(s_hist[key_of_raw(r1) >> 5u], 1u);
+    atomicAdd(s_hist[key_of_raw(r2) >> 5u], 1u);
+    atomicAdd(s_hist[key_of_raw(r3) >> 5u], 1u);
+#else
+    atomicAdd(s_hist[key_of_raw(r0) >> 21u], 1u);
+    atomicAdd(s_hist[key_of_raw(r1) >> 21u], 1u);
+    atomicAdd(s_hist[key_of_raw(r2) >> 21u], 1u);
+    atomicAdd(s_hist[key_of_raw(r3) >> 21u], 1u);
+#endif
+  }
+  for (uint i = n_vec + tid; i < n; i += WG) {
+    uint key = key_of_raw(source_data.values[base + i]);
+#if KEY16
+    atomicAdd(s_hist[key >> 5u], 1u);
+#else
+    atomicAdd(s_hist[key >> 21u], 1u);
+#endif
+  }
+  barrier();
+  select_bucket(tid, kHistBins, rank, 0u);
+#if KEY16
+  prefix |= (s_bucket << 5u);
+#else
+  prefix |= (s_bucket << 21u);
+#endif
+  rank = s_rank;
+  uint gt_so_far = k - rank;
+  if (gt_so_far + s_bucket_count <= kMaxTopK) {
+    early_mode = 1u;
+  }
+
+#if KEY16
+  if (early_mode == 0u) {
+    if (tid < 32u) {
+      s_hist[tid] = 0u;
+    }
+    barrier();
+    uint hi_prefix = prefix >> 5u;
+    for (uint i = tid; i < n; i += WG) {
+      uint key = key_of_raw(source_data.values[base + i]);
+      if ((key >> 5u) == hi_prefix) {
+        atomicAdd(s_hist[key & 0x1fu], 1u);
+      }
+    }
+    barrier();
+    select_bucket(tid, 32u, rank, 1u);
+    prefix |= s_bucket;
+    rank = s_rank;
+  }
+#else
+  if (early_mode == 0u) {
+    for (uint i = tid; i < kHistBins; i += WG) {
+      s_hist[i] = 0u;
+    }
+    barrier();
+    uint hi_prefix = prefix >> 21u;
+    for (uint i = tid; i < n; i += WG) {
+      uint key = key_of_raw(source_data.values[base + i]);
+      if ((key >> 21u) == hi_prefix) {
+        atomicAdd(s_hist[(key >> 10u) & 0x7ffu], 1u);
+      }
+    }
+    barrier();
+    select_bucket(tid, kHistBins, rank, 1u);
+    prefix |= (s_bucket << 10u);
+    rank = s_rank;
+    gt_so_far = k - rank;
+    if (gt_so_far + s_bucket_count <= kMaxTopK) {
+      early_mode = 2u;
+    }
+  }
+  if (early_mode == 0u) {
+    for (uint i = tid; i < 1024u; i += WG) {
+      s_hist[i] = 0u;
+    }
+    barrier();
+    uint hi_prefix = prefix >> 10u;
+    for (uint i = tid; i < n; i += WG) {
+      uint key = key_of_raw(source_data.values[base + i]);
+      if ((key >> 10u) == hi_prefix) {
+        atomicAdd(s_hist[key & 0x3ffu], 1u);
+      }
+    }
+    barrier();
+    select_bucket(tid, 1024u, rank, 0u);
+    prefix |= s_bucket;
+    rank = s_rank;
+  }
+#endif
+
+  if (tid == 0u) {
+    s_count = 0u;
+  }
+  barrier();
+
+  uint sg_id = gl_SubgroupID;
+  uint num_sg = gl_NumSubgroups;
+  uint running_lt = 0u;
+  uint running_eq = 0u;
+  uint tile_parity = 0u;
+
+  if (early_mode != 0u) {
+#if KEY16
+    uint cut = prefix >> 5u;
+#else
+    uint cut = (early_mode == 1u) ? (prefix >> 21u) : (prefix >> 10u);
+#endif
+    // Full 1024-element tiles (zero bounds branches in hot path).
+    for (uint tile = 0u; tile < n_vec; tile += WG * 4u) {
+      uint i0 = tile + tid * 4u;
+      RAW_TYPE r0 = source_data.values[base + i0];
+      RAW_TYPE r1 = source_data.values[base + i0 + 1u];
+      RAW_TYPE r2 = source_data.values[base + i0 + 2u];
+      RAW_TYPE r3 = source_data.values[base + i0 + 3u];
+      uint k0 = key_of_raw(r0);
+      uint k1 = key_of_raw(r1);
+      uint k2 = key_of_raw(r2);
+      uint k3 = key_of_raw(r3);
+#if KEY16
+      bool b0 = (k0 >> 5u) < cut;
+      bool b1 = (k1 >> 5u) < cut;
+      bool b2 = (k2 >> 5u) < cut;
+      bool b3 = (k3 >> 5u) < cut;
+#else
+      bool b0 = ((early_mode == 1u) ? (k0 >> 21u) : (k0 >> 10u)) < cut;
+      bool b1 = ((early_mode == 1u) ? (k1 >> 21u) : (k1 >> 10u)) < cut;
+      bool b2 = ((early_mode == 1u) ? (k2 >> 21u) : (k2 >> 10u)) < cut;
+      bool b3 = ((early_mode == 1u) ? (k3 >> 21u) : (k3 >> 10u)) < cut;
+#endif
+      uint n_lt = uint(b0) + uint(b1) + uint(b2) + uint(b3);
+      if (n_lt != 4u) {
+        if (!b0) { uint slot = atomicAdd(s_count, 1u); s_cand_key[slot] = k0; s_cand_idx[slot] = i0; }
+        if (!b1) { uint slot = atomicAdd(s_count, 1u); s_cand_key[slot] = k1; s_cand_idx[slot] = i0 + 1u; }
+        if (!b2) { uint slot = atomicAdd(s_count, 1u); s_cand_key[slot] = k2; s_cand_idx[slot] = i0 + 2u; }
+        if (!b3) { uint slot = atomicAdd(s_count, 1u); s_cand_key[slot] = k3; s_cand_idx[slot] = i0 + 3u; }
+      }
+      uint sg_excl = subgroupExclusiveAdd(n_lt);
+      uint sg_tot = subgroupAdd(n_lt);
+      if (subgroupElect()) {
+        s_sg[tile_parity][sg_id] = sg_tot;
+      }
+      barrier();
+      uint wg_excl = 0u;
+      for (uint s = 0u; s < sg_id; ++s) {
+        wg_excl += s_sg[tile_parity][s];
+      }
+      uint tile_tot = wg_excl;
+      for (uint s = sg_id; s < num_sg; ++s) {
+        tile_tot += s_sg[tile_parity][s];
+      }
+      uint lead = running_lt + wg_excl + sg_excl;
+      if (n_lt == 4u) {
+        output_data.values[out_base + lead] = r0;
+        output_data.values[out_base + lead + 1u] = r1;
+        output_data.values[out_base + lead + 2u] = r2;
+        output_data.values[out_base + lead + 3u] = r3;
+      } else {
+        if (b0) { output_data.values[out_base + lead] = r0; lead++; }
+        if (b1) { output_data.values[out_base + lead] = r1; lead++; }
+        if (b2) { output_data.values[out_base + lead] = r2; lead++; }
+        if (b3) { output_data.values[out_base + lead] = r3; lead++; }
+      }
+      running_lt += tile_tot;
+      tile_parity ^= 1u;
+    }
+
+    // Remainder tail (< 1024 elements).
+    if (n_vec < n) {
+      RAW_TYPE rv[4];
+      bool below[4];
+      uint n_lt = 0u;
+      uint i0 = n_vec + tid * 4u;
+      for (uint c = 0u; c < 4u; ++c) {
+        uint idx = i0 + c;
+        if (idx < n) {
+          RAW_TYPE raw = source_data.values[base + idx];
+          uint key = key_of_raw(raw);
+          rv[c] = raw;
+#if KEY16
+          uint hi = key >> 5u;
+#else
+          uint hi = (early_mode == 1u) ? (key >> 21u) : (key >> 10u);
+#endif
+          if (hi < cut) {
+            below[c] = true;
+            n_lt++;
+          } else {
+            below[c] = false;
+            uint slot = atomicAdd(s_count, 1u);
+            s_cand_key[slot] = key;
+            s_cand_idx[slot] = idx;
+          }
+        } else {
+          below[c] = false;
+        }
+      }
+      uint sg_excl = subgroupExclusiveAdd(n_lt);
+      uint sg_tot = subgroupAdd(n_lt);
+      if (subgroupElect()) {
+        s_sg[tile_parity][sg_id] = sg_tot;
+      }
+      barrier();
+      uint wg_excl = 0u;
+      for (uint s = 0u; s < sg_id; ++s) {
+        wg_excl += s_sg[tile_parity][s];
+      }
+      uint tile_tot = wg_excl;
+      for (uint s = sg_id; s < num_sg; ++s) {
+        tile_tot += s_sg[tile_parity][s];
+      }
+      uint lead = running_lt + wg_excl + sg_excl;
+      for (uint c = 0u; c < 4u; ++c) {
+        if (below[c]) {
+          output_data.values[out_base + lead] = rv[c];
+          lead++;
+        }
+      }
+      running_lt += tile_tot;
+    }
+
+    barrier();
+    uint cand_total = s_count;
+    bitonic_sort_candidates(tid, cand_total);
+
+    uint thresh = s_cand_key[cand_total - k];
+    if (tid == 0u) {
+      uint lo = cand_total - k;
+      while (lo > 0u && s_cand_key[lo - 1u] == thresh) {
+        lo--;
+      }
+      uint hi = cand_total - k + 1u;
+      while (hi < cand_total && s_cand_key[hi] == thresh) {
+        hi++;
+      }
+      s_eq_lo = lo;
+      s_eq_hi = hi;
+    }
+    barrier();
+    uint eq_lo = s_eq_lo;
+    uint eq_hi = s_eq_hi;
+    uint gt_cnt = cand_total - eq_hi;
+    uint backfill = k - gt_cnt;
+    uint eq_excess = (eq_hi - eq_lo) - backfill;
+
+    for (uint i = tid; i < eq_lo; i += WG) {
+      output_data.values[out_base + running_lt + i] =
+          source_data.values[base + s_cand_idx[i]];
+    }
+    for (uint i = tid; i < eq_excess; i += WG) {
+      output_data.values[out_base + running_lt + eq_lo + i] =
+          source_data.values[base + s_cand_idx[eq_lo + backfill + i]];
+    }
+    for (uint i = tid; i < backfill; i += WG) {
+      output_data.values[out_base + kth + i] =
+          source_data.values[base + s_cand_idx[eq_lo + i]];
+    }
+    for (uint i = tid; i < gt_cnt; i += WG) {
+      output_data.values[out_base + kth + backfill + i] =
+          source_data.values[base + s_cand_idx[eq_hi + i]];
+    }
+  } else {
+    uint threshold = prefix;
+    uint backfill = rank;
+    for (uint tile = 0u; tile < n; tile += WG * 4u) {
+      RAW_TYPE rv[4];
+      uint cls[4];
+      uint n_lt = 0u;
+      uint n_eq = 0u;
+      uint i0 = tile + tid * 4u;
+      for (uint c = 0u; c < 4u; ++c) {
+        uint idx = i0 + c;
+        if (idx < n) {
+          RAW_TYPE raw = source_data.values[base + idx];
+          uint key = key_of_raw(raw);
+          rv[c] = raw;
+          if (key < threshold) {
+            cls[c] = 1u;
+            n_lt++;
+          } else if (key == threshold) {
+            cls[c] = 2u;
+            n_eq++;
+          } else {
+            cls[c] = 0u;
+            uint slot = atomicAdd(s_count, 1u);
+            if (slot < k) {
+              s_cand_key[slot] = key;
+              s_cand_idx[slot] = idx;
+            }
+          }
+        } else {
+          cls[c] = 0u;
+        }
+      }
+      uint packed = (n_eq << 16u) | n_lt;
+      uint sg_excl = subgroupExclusiveAdd(packed);
+      uint sg_tot = subgroupAdd(packed);
+      if (subgroupElect()) {
+        s_sg[tile_parity][sg_id] = sg_tot;
+      }
+      barrier();
+      uint wg_excl = 0u;
+      for (uint s = 0u; s < sg_id; ++s) {
+        wg_excl += s_sg[tile_parity][s];
+      }
+      uint tile_tot = wg_excl;
+      for (uint s = sg_id; s < num_sg; ++s) {
+        tile_tot += s_sg[tile_parity][s];
+      }
+      uint my_excl = wg_excl + sg_excl;
+      uint lt_pos = running_lt + (my_excl & 0xffffu);
+      uint eq_pos = running_eq + (my_excl >> 16u);
+      uint lead = lt_pos + (eq_pos > backfill ? (eq_pos - backfill) : 0u);
+      if (n_lt == 4u) {
+        output_data.values[out_base + lead] = rv[0];
+        output_data.values[out_base + lead + 1u] = rv[1];
+        output_data.values[out_base + lead + 2u] = rv[2];
+        output_data.values[out_base + lead + 3u] = rv[3];
+      } else {
+        for (uint c = 0u; c < 4u; ++c) {
+          if (cls[c] == 1u) {
+            output_data.values[out_base + lead] = rv[c];
+            lead++;
+          } else if (cls[c] == 2u) {
+            if (eq_pos < backfill) {
+              output_data.values[out_base + kth + eq_pos] = rv[c];
+            } else {
+              output_data.values[out_base + lead] = rv[c];
+              lead++;
+            }
+            eq_pos++;
+          }
+        }
+      }
+      running_lt += tile_tot & 0xffffu;
+      running_eq += tile_tot >> 16u;
+      tile_parity ^= 1u;
+    }
+    barrier();
+    uint gt_cnt = s_count;
+    if (gt_cnt > 0u) {
+      bitonic_sort_candidates(tid, gt_cnt);
+      for (uint i = tid; i < gt_cnt; i += WG) {
+        output_data.values[out_base + kth + backfill + i] =
+            source_data.values[base + s_cand_idx[i]];
+      }
+    }
   }
 }

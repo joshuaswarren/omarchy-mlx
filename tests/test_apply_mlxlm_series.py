@@ -89,6 +89,65 @@ def _run_patched(code: str, site: pathlib.Path):
     assert r.returncode == 0, r.stderr[-1200:]
 
 
+def test_cold_four_chat_prefill_reserves_only_the_current_segment(tmp_path):
+    pytest.importorskip("transformers")
+    site = _patched_mlx_lm(tmp_path, "0.32.0")
+    _run_patched(
+        """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import mlx.core as mx
+from mlx_lm.generate import BatchGenerator
+from mlx_lm.models.cache import KVCache
+
+class EchoKV:
+    def make_cache(self):
+        return [KVCache()]
+
+    def __call__(self, tokens, cache):
+        b, n = tokens.shape
+        k = mx.broadcast_to(tokens[:, None, :, None].astype(mx.float32), (b, 1, n, 4))
+        cache[0].update_and_fetch(k, k + 20)
+        return mx.broadcast_to(mx.arange(16, dtype=mx.float32), (b, n, 16))
+
+mx.set_default_device(mx.cpu)
+runner = BatchGenerator(EchoKV(), prefill_batch_size=4, completion_batch_size=4,
+                        prefill_step_size=2048, max_tokens=3)
+prefix = 32767
+uids = runner.insert_segments([[[i] * prefix, [i + 4]] for i in range(1, 5)])
+runner.next()
+cache = runner._prompt_batch.prompt_cache[0]
+assert cache.size() == 2048 and cache.offset.tolist() == [2048] * 4
+assert cache.keys.shape == (4, 1, 32768, 4)
+for _ in range(15):
+    runner.next()
+    assert cache.keys.shape[2] == 32768
+assert cache.size() == prefix
+assert cache.keys[:, 0, prefix - 1, 0].tolist() == [1, 2, 3, 4]
+assert cache.values[:, 0, prefix - 1, 0].tolist() == [21, 22, 23, 24]
+runner.next()  # Move the four rows from prefill to decode.
+seen = {u: [] for u in uids}
+for _ in range(3):
+    _, out = runner.next()
+    for row in out:
+        seen[row.uid].append(row.token)
+assert list(seen.values()) == [[15] * 3] * 4
+runner.close()
+
+# The first cache allocation is based on the current segment, not the
+# request's total length across multiple segments or the decode budget.
+runner = BatchGenerator(EchoKV(), prefill_step_size=256)
+runner.insert_segments([[[2] * 513, [3] * 4097]])
+runner.next()
+cache = runner._prompt_batch.prompt_cache[0]
+assert cache.size() == 256 and cache.keys.shape[2] == 768
+runner.close()
+""",
+        site,
+    )
+
+
 def test_full_series_applies(venv):
     venv_root, version = venv
     r = _apply(venv_root)

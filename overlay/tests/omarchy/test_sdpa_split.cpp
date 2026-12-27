@@ -21,6 +21,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,7 @@
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/env.h"
+#include "mlx/backend/omarchy/sdpa_split_share_select.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/fast.h"
 #include "mlx/fast_primitives.h"
@@ -539,6 +541,49 @@ TEST_CASE("split-K decode SDPA: head width 256 (the Qwen3.5 and Qwen3.8 full-att
   check_shape(16, 4, 333, 640, 24, 1.0f, false, 256);
 }
 
+TEST_CASE("split-K decode SDPA: sharing out 8 query heads of width 256 keeps every bit") {
+  if (!compute_available() || !split_device_ready()) {
+    return;
+  }
+  Stream stream = new_stream(Device::gpu);
+  const char* was = std::getenv("MLX_OMARCHY_SDPA_SPLIT_SHARE");
+  const std::optional<std::string> before = was ? std::optional<std::string>(was) : std::nullopt;
+  const int width = 256;
+  const float scale = 1.0f / 16.0f;
+  for (int kv_heads : {1, 2, 3}) {
+    const int heads = 8 * kv_heads;
+    // Both sides of a block edge and of the eight-key value step.
+    for (int keys : {1, 7, 127, 128, 129, 555, 1024, 4097}) {
+      CAPTURE(kv_heads);
+      CAPTURE(keys);
+      // A cache longer than its keys, as the model has it.
+      const int capacity = keys + 40;
+      Stored q = make_bf16(pattern(size_t(heads) * width, 3, 2.0f), {1, heads, 1, width}, stream);
+      Stored kfull = make_bf16(pattern(size_t(kv_heads) * capacity * width, 5, 2.0f), {1, kv_heads, capacity, width}, stream);
+      Stored vfull = make_bf16(pattern(size_t(kv_heads) * capacity * width, 7, 2.0f), {1, kv_heads, capacity, width}, stream);
+      array k = slice(kfull.x, {0, 0, 0, 0}, {1, kv_heads, keys, width}, stream);
+      array v = slice(vfull.x, {0, 0, 0, 0}, {1, kv_heads, keys, width}, stream);
+      setenv("MLX_OMARCHY_SDPA_SPLIT_SHARE", "1", 1);
+      Run whole = run_attention(q.x, k, v, scale, "1", stream);
+      CHECK(whole.launched == 2);
+      for (const char* share : {"2", "4", "8"}) {
+        CAPTURE(share);
+        setenv("MLX_OMARCHY_SDPA_SPLIT_SHARE", share, 1);
+        Run shared = run_attention(q.x, k, v, scale, "1", stream);
+        CHECK(shared.launched == 2);
+        REQUIRE(shared.out.size() == whole.out.size());
+        CHECK(std::memcmp(shared.out.data(), whole.out.data(), whole.out.size() * sizeof(float)) == 0);
+      }
+    }
+  }
+  unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+  if (before) {
+    setenv("MLX_OMARCHY_SDPA_SPLIT_SHARE", before->c_str(), 1);
+  } else {
+    unsetenv("MLX_OMARCHY_SDPA_SPLIT_SHARE");
+  }
+}
+
 TEST_CASE("split-K decode SDPA: head width 256 one-hot values and uniform scores expose a dropped or doubled key") {
   if (!compute_available()) {
     return;
@@ -666,6 +711,15 @@ TEST_CASE("split-K decode SDPA default: the part rule and its key thresholds") {
   CHECK_FALSE(omarchy::sdpa_split_default("Apple M2 Max (G14C B1)", 767, 256));
   CHECK(omarchy::sdpa_split_default("Apple M2 Max (G14C B1)", 768, 256));
   CHECK(omarchy::sdpa_split_wide_min_keys("Apple M5 Max (G17C B1)") == 768);
+  // Workgroups that share 8 query heads at width 256: measured on G14C only.
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M2 Max (G14C B1)", 768) == 4);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M2 Max (G14C B1)", 2048) == 4);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M2 Max (G14C B1)", 2049) == 2);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M2 Max (G14C B1)", 4096) == 2);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M2 Max (G14C B1)", 4097) == 1);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M5 Max (G17C B1)", 1024) == 1);
+  CHECK(omarchy::sdpa_split_head_share("8", "Apple M5 Max (G17C B1)", 1024) == 8);
+  CHECK(omarchy::sdpa_split_head_share("1", "Apple M2 Max (G14C B1)", 768) == 1);
   CHECK_FALSE(omarchy::sdpa_split_default("Apple M5 Max (G17C B1)", 767, 256));
   CHECK(omarchy::sdpa_split_default("Apple M5 Max (G17C B1)", 768, 256));
   CHECK(omarchy::sdpa_split_default("Apple M4 Pro (G16S B1)", 320, 128));

@@ -1778,14 +1778,14 @@ TEST_CASE("a brace inside a block comment does not truncate the kernel body") {
 }
 
 TEST_CASE("a comma inside a comment in a bf16 initializer is not a declarator separator") {
-  // Review finding: `bfloat16_t v = in[c] /* comma, here */;` lost its ')'.
+  // A comment counts as whitespace, and its comma must not remove the ')'.
   const char* source =
       "[[kernel]] void glue_comment_comma(\n"
       "    const device float* in [[buffer(0)]],\n"
       "    device float* y [[buffer(1)]],\n"
       "    uint3 thread_position_in_grid [[thread_position_in_grid]]) {\n"
       "  uint c = thread_position_in_grid.x;\n"
-      "  bfloat16_t v = in[c] /* comma, here */;\n"
+      "  bfloat16_t v = in[c]/* comma, here */;\n"
       "  y[c] = v;\n"
       "}\n";
   auto glsl = translate(source, 1);
@@ -2592,6 +2592,58 @@ TEST_CASE("if constexpr folds to the live branch and drops the dead one") {
   CHECK(glsl.find("float(12.0f)") == std::string::npos);
   CHECK(glsl.find("float(13.0f)") != std::string::npos);
   CHECK(glsl.find("else") == std::string::npos);
+}
+
+TEST_CASE("BF16 GDN prework tab and arithmetic branches compile as GLSL") {
+  // Reduce mlxserve_gdn_prework2 to its unbraced sigmoid-table branch.
+  // Keep the template instantiation, BF16 buffers and reported prefill grid.
+  const std::string prefix = R"(
+template <typename T, int TAB>
+[[kernel]] void custom_kernel_gdn_prework(
+    const device bfloat16_t* qkv [[buffer(0)]],
+    const device bfloat16_t* sigtab [[buffer(1)]],
+    device bfloat16_t* q_out [[buffer(2)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]]) {
+  uint t = thread_position_in_grid.y;
+  const T conv = T(qkv[t]);
+  T sig;
+  if)";
+  const std::string suffix = R"(constexpr (TAB) sig = sigtab[as_type<ushort>(conv)];
+  else {
+    T sy = T(1) / (T(1) + metal::exp(metal::abs(conv)));
+    sig = conv < T(0) ? sy : T(1) - sy;
+  }
+  q_out[t] = T(conv * sig);
+}
+template [[host_name("custom_kernel_gdn_prework")]] [[kernel]]
+)";
+  const bool have_glslc = glslc_present();
+  if (!have_glslc) {
+    MESSAGE("glslc not found: checking GLSL lowering only");
+  }
+  for (int tab : {0, 1}) {
+    CAPTURE(tab);
+    const auto specialization =
+        "custom_kernel_gdn_prework<bfloat16_t, " + std::to_string(tab) + ">";
+    const auto instantiate = "decltype(" + specialization + ") " +
+        specialization + ";\n";
+    std::string canonical;
+    for (const std::string gap : {" ", "\n    ", "\t", "/* table? */"}) {
+      CAPTURE(gap);
+      const auto glsl = mlx::core::fast::mlx_omarchy_translate_msl_for_test(
+          prefix + gap + suffix + instantiate, 32, 4077, 64, 32, 1, 1, 1);
+      if (canonical.empty()) {
+        canonical = glsl;
+        CHECK((glsl.find("_b1.data[") != std::string::npos) == (tab == 1));
+        CHECK((glsl.find("exp(") != std::string::npos) == (tab == 0));
+        if (have_glslc) {
+          CHECK(glslc_status(glsl, "gdn-prework-" + std::to_string(tab)) == 0);
+        }
+      } else {
+        CHECK((glsl == canonical));
+      }
+    }
+  }
 }
 
 TEST_CASE("literal ternary conditions fold; runtime conditions survive") {
