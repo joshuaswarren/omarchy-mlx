@@ -61,7 +61,8 @@ UNPINNED_ENV = "MLX_OMARCHY_ALLOW_UNPINNED_MLXLM"
 STAMP_ENV = "MLX_OMARCHY_ALLOW_SERVE_DRIFT"
 STAMP_FILE = ".build-commit"  # written by install.sh next to this module
 SUPPORTED_MLXLM_VERSIONS = ("0.31.3",)
-THERMAL_STEP_ENV = "MLX_OMARCHY_THERMAL_STEP"  # 0 keeps the admitted chunk when the SoC is hot
+# 0 keeps every admitted size and admits every request when the SoC is hot
+THERMAL_STEP_ENV = "MLX_OMARCHY_THERMAL_STEP"
 
 
 def _wheel_commit(version: str | None) -> str | None:
@@ -582,56 +583,184 @@ def _thermal():
     return thermal
 
 
-def install_thermal_step(server_module) -> None:
-    """Halve the prefill chunk per request while SoC thermal pressure is
-    over the threshold (thermal.py); back to the admitted size below it.
+def _occupied(batch) -> int:
+    """Sequences the live batch generator holds: decoding, prefilling, or
+    waiting in its own queue (pinned 0.31.3 BatchGenerator). A closed
+    generator holds nothing; an unknown layout never reads as full."""
+    if batch is None or getattr(batch, "_omarchy_closed", False):
+        return 0
+    total = 0
+    for name in ("_generation_batch", "_prompt_batch", "_unprocessed_sequences"):
+        part = getattr(batch, name, None)
+        if part is None:
+            return 0
+        total += len(part)
+    return total
 
-    mlx-lm reads the chunk from two places: the single stream takes
-    cli_args.prefill_step_size on every request, the batch generator keeps
-    the instance attribute it was built with (copied into each batch). Both
-    are set at tokenization, the last project-owned point before the prefill
-    loop runs. The admitted size is recorded once, so a hot run never
-    compounds. Kill switch MLX_OMARCHY_THERMAL_STEP=0.
+
+def _holds(decision, batch) -> bool:
+    """True while a new request would take the live batch past the size the
+    governor lets run."""
+    return (decision.queueing and decision.batch_size is not None
+            and _occupied(batch) >= decision.batch_size)
+
+
+def install_thermal_governor(server_module):
+    """Close the loop from SoC pressure to the batch (thermal.py's
+    BatchGovernor); returns the governor, or None when it is off.
+
+    Over the threshold every size mlx-lm's batch generator reads on each
+    step halves: the prefill chunk (``prefill_step_size``, copied into each
+    batch it builds), the decode batch (``completion_batch_size``) and the
+    prefill batch (``prefill_batch_size``). The single stream takes
+    ``cli_args.prefill_step_size`` on every request, so that follows too.
+    The admitted sizes are recorded once, so a hot run never compounds.
+
+    While hot, a request that would take the live batch past the shrunken
+    size is not tokenized and inserted: the poll holds it on the server
+    (``_omarchy_held``) and it goes in first, ahead of newer arrivals, once
+    the batch drains below that size or the pressure stands down. Sequences
+    decoding, prefilling, or waiting in the generator's own queue all count
+    towards the size. A request the loop itself parked while it loaded a
+    model or drained a batch (upstream's ``unprocessed_requests``) re-enters
+    without passing the poll; the batch it joins is still governed.
+
+    A distributed server is left as launched: ranks must admit the same
+    requests in the same turn on the same sizes, so one rank's hot die
+    cannot shrink its batch alone, and nothing is held.
+
+    The loop takes a turn at tokenization and on every poll of the request
+    queue, sensing at most once per SAMPLE_INTERVAL_S. Kill switch
+    MLX_OMARCHY_THERMAL_STEP=0 installs nothing.
     """
     generator = getattr(server_module, "ResponseGenerator", None)
     if generator is None:
-        return  # stub servers (tests) have no generator surface
+        return None  # stub servers (tests) have no generator surface
     original = getattr(generator, "_tokenize", None)
     if not callable(original) or getattr(original, "_omarchy_thermal_step", False):
-        return
-    enabled = os.environ.get(THERMAL_STEP_ENV, "").lower() not in ("0", "off", "false", "no")
-    state = {"admitted": None, "batch": None}
+        return None
+    if os.environ.get(THERMAL_STEP_ENV, "").lower() in ("0", "off", "false", "no"):
+        return None
+    from collections import deque as _deque
+
+    thermal = _thermal()
+    governor = thermal.BatchGovernor()
+    # None until the loop's first turn says whether this server governs its
+    # batch alone; nothing is governed before that.
+    state = {"batch": None, "solo": None}
+
+    def solo(self) -> bool:
+        """True on a server whose batch this process governs alone. Learned
+        on the first poll or tokenization, before the loop builds its first
+        generator; once known, it stands."""
+        if state["solo"] is None:
+            state["solo"] = not bool(getattr(self, "_is_distributed", False))
+        return state["solo"]
+
+    def apply(decision, cli, batch):
+        step = decision.prefill_step
+        if cli is not None and isinstance(step, int) and step > 0:
+            cli.prefill_step_size = step
+        if batch is None:
+            return
+        for name, size in (("completion_batch_size", decision.batch_size),
+                           ("prefill_batch_size", decision.prefill_batch_size),
+                           ("prefill_step_size", step)):
+            if isinstance(size, int) and size > 0 and getattr(batch, name, None) != size:
+                setattr(batch, name, size)
+
     real_batch = getattr(server_module, "BatchGenerator", None)
     if real_batch is not None and not getattr(real_batch, "_omarchy_thermal_step", False):
-        class _ThermalBatchGenerator(real_batch):
+        has_close = callable(getattr(real_batch, "close", None))
+
+        class _GovernedBatchGenerator(real_batch):
             _omarchy_thermal_step = True
 
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
-                state["batch"] = weakref.ref(self)  # upstream keeps one live per model; never pin a swapped-out one
+                governor.admit(batch_size=getattr(self, "completion_batch_size", None),
+                               prefill_batch_size=getattr(self, "prefill_batch_size", None),
+                               prefill_step=getattr(self, "prefill_step_size", None))
+                # Upstream keeps one live per model; never pin a swapped-out one.
+                state["batch"] = weakref.ref(self)
+                if state["solo"]:
+                    apply(governor.observe(), None, self)  # built while hot: starts governed
 
-        server_module.BatchGenerator = _ThermalBatchGenerator
+            if has_close:
+                def close(self, *args, **kwargs):
+                    # A closed generator holds nothing: the queue must not wait on it.
+                    self._omarchy_closed = True
+                    return super().close(*args, **kwargs)
+
+        server_module.BatchGenerator = _GovernedBatchGenerator
+
+    def live_batch():
+        return state["batch"]() if state["batch"] is not None else None
 
     @functools.wraps(original)
     def _tokenize(self, tokenizer, request, args):
         cli = getattr(self, "cli_args", None)  # stub generators carry none
-        if cli is not None and state["admitted"] is None:
-            state["admitted"] = getattr(cli, "prefill_step_size", None)
-        step = state["admitted"]
-        if enabled and isinstance(step, int) and step > 0:
-            thermal = _thermal()
-            step = thermal.step_cap(step, thermal.read_sample().pressure)
-            cli.prefill_step_size = step
-            batch = state["batch"]() if state["batch"] is not None else None
-            if batch is not None:
-                batch.prefill_step_size = step
+        if solo(self):
+            step = getattr(cli, "prefill_step_size", None)
+            if isinstance(step, int) and step > 0:
+                governor.admit(prefill_step=step)
+            apply(governor.observe(), cli, live_batch())
         return original(self, tokenizer, request, args)
 
     _tokenize._omarchy_thermal_step = True  # noqa: B010 - guard flag
     generator._tokenize = _tokenize
 
+    original_next = getattr(generator, "_next_request", None)
+    if callable(original_next) and not getattr(original_next, "_omarchy_thermal_queue", False):
+        @functools.wraps(original_next)
+        def _next_request(self, timeout=None):
+            if not solo(self):
+                return original_next(self, timeout)
+            batch = live_batch()
+            decision = governor.observe()
+            apply(decision, getattr(self, "cli_args", None), batch)
+            held = getattr(self, "_omarchy_held", None)
+            if held:
+                if _holds(decision, batch):
+                    return None  # still hot and full: the batch runs on, the request waits
+                return held.popleft()  # the oldest waiting request goes before any newer arrival
+            request = original_next(self, timeout)
+            if request is not None and _holds(decision, batch):
+                if held is None:
+                    held = self._omarchy_held = _deque()
+                held.append(request)
+                return None
+            return request
 
-def install_health_route(server_module) -> None:
+        _next_request._omarchy_thermal_queue = True  # noqa: B010 - guard flag
+        generator._next_request = _next_request
+
+    return governor
+
+
+def _health_thermal(governor, response_generator) -> dict:
+    """The thermal block of /health: the reading, the chunk the loop runs,
+    and under the governor the batch sizes and the requests it holds.
+    Without the governor (off, a stub server, or a distributed server,
+    which it leaves as launched) the reading is bare and nothing is
+    governed. Under it every size is the governor's current decision, which
+    the generation thread applies on its next turn."""
+    cli = getattr(response_generator, "cli_args", None)
+    step = getattr(cli, "prefill_step_size", None)
+    if governor is None or getattr(response_generator, "_is_distributed", False):
+        return {"thermal": dataclasses.asdict(_thermal().read_sample()),
+                "prefill_step": step, "batch_size": None, "prefill_batch_size": None,
+                "queueing": False, "queued": 0}
+    decision = governor.observe()
+    return {"thermal": dataclasses.asdict(decision.sample),
+            "prefill_step": step if decision.prefill_step is None else decision.prefill_step,
+            "batch_size": decision.batch_size,
+            "prefill_batch_size": decision.prefill_batch_size,
+            "queueing": decision.queueing,
+            "queued": len(getattr(response_generator, "_omarchy_held", ()))}
+
+
+def install_health_route(server_module, governor=None) -> None:
     """GET /health with per-model queue depth and decode tok/s p50 (R71).
 
     `ready` turns true when the model's weights are in memory
@@ -643,7 +772,11 @@ def install_health_route(server_module) -> None:
     sends its tokens to a queue), and the batched path's per-uid token rate
     across BatchGenerator.next steps. The queue depth is the in-flight
     request count (a threading server has no shared request queue to poll).
-    Zero-model / zero-request states return honest zeros."""
+    Zero-model / zero-request states return honest zeros.
+
+    With the thermal governor the thermal block is its current decision:
+    the reading (never older than SAMPLE_INTERVAL_S), the batch sizes and
+    the requests it holds."""
     import threading as _threading
     from collections import deque as _deque
 
@@ -725,7 +858,7 @@ def install_health_route(server_module) -> None:
                         window = sorted(tracker["tps_window"])
                         in_flight = tracker["in_flight"]
                     p50 = window[len(window) // 2] if window else 0.0
-                    sample = _thermal().read_sample()
+                    thermal_block = _health_thermal(governor, self.response_generator)
                     payload = {
                         "status": "ok",
                         "ready": getattr(
@@ -735,10 +868,12 @@ def install_health_route(server_module) -> None:
                         "queue_depth": in_flight,
                         "decode_tok_s_p50": round(p50, 2),
                         "samples": len(window),
-                        "thermal": dataclasses.asdict(sample),
-                        "prefill_step": getattr(
-                            getattr(self.response_generator, "cli_args", None),
-                            "prefill_step_size", None),
+                        "thermal": thermal_block["thermal"],
+                        "prefill_step": thermal_block["prefill_step"],
+                        "batch_size": thermal_block["batch_size"],
+                        "prefill_batch_size": thermal_block["prefill_batch_size"],
+                        "queueing": thermal_block["queueing"],
+                        "queued": thermal_block["queued"],
                     }
                     raw = json.dumps(payload).encode("utf-8")
                     self._set_completion_headers(200)
@@ -1448,8 +1583,8 @@ def main() -> None:
         print(f"warning: w8a8 prefill shadow hook unavailable: {exc}", file=sys.stderr)
     install(server_module, limit, trained=trained)
     # Before the yield gate, so the gate's proxy delegates to the tracked
-    # batch generator whose chunk this hook sets per request.
-    install_thermal_step(server_module)
+    # batch generator whose sizes the governor sets.
+    governor = install_thermal_governor(server_module)
     gate = None
     if getattr(server_module, "BatchGenerator", None) is not None and getattr(server_module, "_run_http_server", None) is not None:
         gate = YieldGate()
@@ -1465,7 +1600,7 @@ def main() -> None:
     # guard above still inspects the original upstream function.
     install_models_route(server_module)
     install_ready_weights(server_module)
-    install_health_route(server_module)
+    install_health_route(server_module, governor)
     probe_wanted = os.environ.get(PROBE_ENV) == "1"
     print(f"shim: PROBE_ENV={os.environ.get(PROBE_ENV)!r} "
           f"installing={probe_wanted}", file=sys.stderr, flush=True)
