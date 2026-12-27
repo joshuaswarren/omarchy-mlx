@@ -83,8 +83,8 @@
       "reason": "0.31.3 copy keeps the original need_logprob result key and minimal comments; the 0.32 copy uses need_logprobs, widens top_tokens to Optional, and carries the fuller comment block (series-specific server.py layouts)"
     },
     "mlx-lm-speculative-verify.patch": {
-      "sha031": "0deee677c0ff7a0da8b9622645a9a0ab10f614da3d598d095700cdd9b1a5c504",
-      "sha032": "62d11b6542e532e0fdec2cb8d6ec3554a9dc30e2bbc03f611264a77cf4ccb08f",
+      "sha031": "04f47ca3d7f0523039417eb9c83323a4a68160fbf60fbc7f0e437fa0f1efa97b",
+      "sha032": "51bf54f26eeb1bb26e746ed31963de23fda38e54050e4b9867d45546b49d4758",
       "reason": "0.32 generate.py API: unqualified cache helpers (make_prompt_cache, can_trim_prompt_cache, trim_prompt_cache), the `stream` parameter name, and the greedy_sampler default"
     }
   }
