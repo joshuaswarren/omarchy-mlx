@@ -94,12 +94,15 @@ uint16_t bf16_store(float value) {
   float x2 = uintBitsToFloat(((hi) & 0xFFFFu) << 16u); \
   float x3 = uintBitsToFloat((hi) & 0xFFFF0000u);
 
-#define FIELD_UNIT(shift) uintBitsToFloat((150u - (shift)) << 23u)
+// The required exponents (150, 146, 142, 138) are subsets of 158.
+// Paste the common mask once per four values. Each nibble mask selects
+// the same exponent and mantissa bits as the old mask-plus-add decode.
+#define FIELD_EXP(shift) ((150u - (shift)) << 23u)
 #define Q4_NIB(p, shift) \
-  (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
-   FIELD_UNIT(shift))
+  (uintBitsToFloat((p) & (FIELD_EXP(shift) | (0xfu << (shift)))) - \
+   uintBitsToFloat(FIELD_EXP(shift)))
 #define Q4_QUAD_ACC(p, x0, x1, x2, x3, dst) { \
-  uint _pv = (p); \
+  uint _pv = (p) | (158u << 23u); \
   dst += fma((x3), Q4_NIB(_pv, 12u), \
       fma((x2), Q4_NIB(_pv, 8u), \
           fma((x1), Q4_NIB(_pv, 4u), \
