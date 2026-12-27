@@ -468,11 +468,11 @@ CommandEncoder::~CommandEncoder() {
   try {
     synchronize();
     if (resnorm_ticket_buf_.ptr()) {
-      omarchy::allocator().free(resnorm_ticket_buf_);
+      allocator().free(resnorm_ticket_buf_);
       resnorm_ticket_buf_ = mlx::core::allocator::Buffer{nullptr};
     }
     if (split_ticket_buf_.ptr()) {
-      omarchy::allocator().free(split_ticket_buf_);
+      allocator().free(split_ticket_buf_);
       split_ticket_buf_ = mlx::core::allocator::Buffer{nullptr};
     }
     // Every submission this encoder made has completed, so its timestamp
@@ -653,7 +653,7 @@ void CommandEncoder::upload_device_local_if_needed(
     auto& dt = vk::device_table();
     if (can_inline_update_device_local(vb->size) &&
         dt.CmdUpdateBuffer != nullptr) {
-      uint64_t comp = omarchy::allocator().buffer_completion(vb);
+      uint64_t comp = allocator().buffer_completion(vb);
       if (comp == kPendingCompletion) {
         // Same-stream pending work is already recorded in this encoder, so
         // program order plus the barrier tracker/wave scheduler orders the
@@ -662,7 +662,7 @@ void CommandEncoder::upload_device_local_if_needed(
         const bool on_this_encoder = batch_buffers_.count(vb) != 0;
         if (!on_this_encoder) {
           synchronize_pending_encoders();
-          comp = omarchy::allocator().buffer_completion(vb);
+          comp = allocator().buffer_completion(vb);
         }
       }
       if (needs_inline_update_semaphore_wait(
@@ -672,7 +672,7 @@ void CommandEncoder::upload_device_local_if_needed(
               device_.completions().drained_value())) {
         add_semaphore_wait(device_.completions().semaphore(), comp, nullptr);
       }
-      if (auto* noted = omarchy::allocator().note_buffer_handle(vb->buffer)) {
+      if (auto* noted = allocator().note_buffer_handle(vb->buffer)) {
         batch_buffers_.insert(noted);
       }
       pending_write_bufs_.insert(vb->buffer);
@@ -718,10 +718,10 @@ void CommandEncoder::upload_device_local_if_needed(
         }
       }
     } else {
-      uint64_t comp = omarchy::allocator().buffer_completion(vb);
+      uint64_t comp = allocator().buffer_completion(vb);
       if (comp == kPendingCompletion) {
         synchronize("vram host upload");
-        comp = omarchy::allocator().buffer_completion(vb);
+        comp = allocator().buffer_completion(vb);
       }
       if (comp != 0 && comp != kPendingCompletion) {
         device_.completions().wait(comp);
@@ -746,8 +746,8 @@ void CommandEncoder::copy_buffer(
     VkDeviceSize dst_offset) {
     std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
 
-  auto* src_vb = omarchy::allocator().lookup_buffer_handle(src);
-  auto* dst_vb = omarchy::allocator().lookup_buffer_handle(dst);
+  auto* src_vb = allocator().lookup_buffer_handle(src);
+  auto* dst_vb = allocator().lookup_buffer_handle(dst);
   if (src_vb && src_vb == dst_vb) {
     upload_device_local_if_needed(src_vb, true, true, dst_offset, size, true);
     commit_device_local_write(src_vb);
@@ -756,10 +756,10 @@ void CommandEncoder::copy_buffer(
     upload_device_local_if_needed(dst_vb, false, true, dst_offset, size, true);
     commit_device_local_write(dst_vb);
   }
-  if (auto* vb = omarchy::allocator().note_buffer_handle(src)) {
+  if (auto* vb = allocator().note_buffer_handle(src)) {
     batch_buffers_.insert(vb);
   }
-  if (auto* vb = omarchy::allocator().note_buffer_handle(dst)) {
+  if (auto* vb = allocator().note_buffer_handle(dst)) {
     batch_buffers_.insert(vb);
   }
   pending_write_bufs_.insert(dst);
@@ -825,10 +825,10 @@ void CommandEncoder::fill_buffer(
     VkDeviceSize offset) {
     std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
 
-  auto* dst_vb = omarchy::allocator().lookup_buffer_handle(dst);
+  auto* dst_vb = allocator().lookup_buffer_handle(dst);
   upload_device_local_if_needed(dst_vb, false, true, offset, size, true);
   commit_device_local_write(dst_vb);
-  if (auto* vb = omarchy::allocator().note_buffer_handle(dst)) {
+  if (auto* vb = allocator().note_buffer_handle(dst)) {
     batch_buffers_.insert(vb);
   }
   pending_write_bufs_.insert(dst);
@@ -889,7 +889,7 @@ ComputeBinding CommandEncoder::resnorm_ticket_binding() {
     auto& rb = capture_bufs();
     if (!rb.resnorm_ticket.ptr()) {
       rb.resnorm_ticket =
-          omarchy::allocator().malloc(kResNormTicketStride);
+          allocator().malloc(kResNormTicketStride);
       auto* vb = static_cast<VulkanBuffer*>(rb.resnorm_ticket.ptr());
       fill_buffer(vb->buffer, 0u, kResNormTicketStride, 0u);
     }
@@ -898,7 +898,7 @@ ComputeBinding CommandEncoder::resnorm_ticket_binding() {
   }
 
   if (!resnorm_ticket_buf_.ptr()) {
-    resnorm_ticket_buf_ = omarchy::allocator().malloc(
+    resnorm_ticket_buf_ = allocator().malloc(
         kInFlightCommandBuffers * kResNormTicketStride);
     auto* vb = static_cast<VulkanBuffer*>(resnorm_ticket_buf_.ptr());
     fill_buffer(
@@ -941,7 +941,7 @@ ComputeBinding CommandEncoder::split_ticket_binding() {
     auto& rb = capture_bufs();
     if (!rb.split_ticket.ptr()) {
       rb.split_ticket =
-          omarchy::allocator().malloc(kResNormTicketStride);
+          allocator().malloc(kResNormTicketStride);
       auto* vb = static_cast<VulkanBuffer*>(rb.split_ticket.ptr());
       fill_buffer(vb->buffer, 0u, kResNormTicketStride, 0u);
     }
@@ -950,7 +950,7 @@ ComputeBinding CommandEncoder::split_ticket_binding() {
   }
 
   if (!split_ticket_buf_.ptr()) {
-    split_ticket_buf_ = omarchy::allocator().malloc(
+    split_ticket_buf_ = allocator().malloc(
         kInFlightCommandBuffers * kResNormTicketStride);
     auto* vb = static_cast<VulkanBuffer*>(split_ticket_buf_.ptr());
     fill_buffer(
@@ -1266,7 +1266,7 @@ void CommandEncoder::dispatch_compute_pipeline(
     auto* vb = const_cast<VulkanBuffer*>(
         static_cast<const VulkanBuffer*>(item.owner));
     if (!vb) {
-      vb = omarchy::allocator().lookup_buffer_handle(item.buffer);
+      vb = allocator().lookup_buffer_handle(item.buffer);
     }
     if (vb && vb->device_local) {
       any_device_local = true;
@@ -1288,7 +1288,7 @@ void CommandEncoder::dispatch_compute_pipeline(
       auto* vb = const_cast<VulkanBuffer*>(
           static_cast<const VulkanBuffer*>(bindings[i].owner));
       if (!vb) {
-        vb = omarchy::allocator().lookup_buffer_handle(bindings[i].buffer);
+        vb = allocator().lookup_buffer_handle(bindings[i].buffer);
       }
       if (!vb || !vb->device_local) {
         continue;
@@ -1365,7 +1365,7 @@ void CommandEncoder::dispatch_compute_pipeline(
         batch_buffers_.insert(buf);
       }
     }
-    omarchy::allocator().note_batch_buffers({owners.data(), owner_count});
+    allocator().note_batch_buffers({owners.data(), owner_count});
   }
   add_batch_work(
       profile_kernel,
@@ -2096,7 +2096,7 @@ ComputeBinding CommandEncoder::sdpa_merge_counters(uint32_t heads) {
   if (capture_) {
     auto& rb = capture_bufs();
     if (rb.sdpa_counter_words == 0) {
-      rb.sdpa_counter = omarchy::allocator().malloc(
+      rb.sdpa_counter = allocator().malloc(
           static_cast<size_t>(words) * sizeof(uint32_t));
       auto* vb = static_cast<VulkanBuffer*>(rb.sdpa_counter.ptr());
       fill_buffer(
@@ -2120,7 +2120,7 @@ ComputeBinding CommandEncoder::sdpa_merge_counters(uint32_t heads) {
     capture_mark_dirty();
   }
   if (sdpa_counter_words_ < words) {
-    sdpa_counter_buf_ = omarchy::allocator().malloc(
+    sdpa_counter_buf_ = allocator().malloc(
         static_cast<size_t>(words) * sizeof(uint32_t));
     auto* vb = static_cast<VulkanBuffer*>(sdpa_counter_buf_.ptr());
     // In-stream fill (the resnorm ticket's pattern): the pool's one-time
@@ -2299,7 +2299,7 @@ void CommandEncoder::submit(const char* reason) {
           timeline::Kind::Readback,
           timeline::SubKind::FlushNoncoherent,
           encoder_id_);
-      omarchy::allocator().flush_noncoherent(device_.handle());
+      allocator().flush_noncoherent(device_.handle());
     }
     uint64_t completion_value = device_.completions().reserve();
     // Hand the batch's write set to the dispatcher so completion-time
@@ -2324,7 +2324,7 @@ void CommandEncoder::submit(const char* reason) {
           timeline::SubKind::StampBatch,
           encoder_id_,
           static_cast<uint64_t>(batch_buffers_.size()));
-      omarchy::allocator().stamp_batch(batch_buffers_, completion_value);
+      allocator().stamp_batch(batch_buffers_, completion_value);
     }
     batch_buffers_.clear();
     pending_write_bufs_.clear();
@@ -3367,7 +3367,7 @@ bool CommandEncoder::replay(
           static_cast<uint64_t>(node.group_count_x) * node.group_count_y *
               node.group_count_z);
       for (uint32_t b = 0; b < node.binding_count; ++b) {
-        if (auto* vb = omarchy::allocator().note_buffer_handle(
+        if (auto* vb = allocator().note_buffer_handle(
                 node.bindings[b].buffer)) {
           batch_buffers_.insert(vb);
         }
@@ -3397,10 +3397,10 @@ bool CommandEncoder::replay(
             device_.handle(), node.binding_count, writes.data(), 0, nullptr);
       }
     } else {
-      if (auto* vb = omarchy::allocator().note_buffer_handle(node.src)) {
+      if (auto* vb = allocator().note_buffer_handle(node.src)) {
         batch_buffers_.insert(vb);
       }
-      if (auto* vb = omarchy::allocator().note_buffer_handle(node.dst)) {
+      if (auto* vb = allocator().note_buffer_handle(node.dst)) {
         batch_buffers_.insert(vb);
       }
       pending_write_bufs_.insert(node.dst);

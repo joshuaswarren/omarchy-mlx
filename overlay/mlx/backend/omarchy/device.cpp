@@ -1670,6 +1670,48 @@ int device_count() {
   return static_cast<int>(runtime().supported.size());
 }
 
+namespace {
+std::optional<uint32_t>& device_override_slot() {
+  static thread_local std::optional<uint32_t> index;
+  return index;
+}
+} // namespace
+
+uint32_t current_device_index() {
+  if (auto& override = device_override_slot(); override.has_value()) {
+    return *override;
+  }
+  // No override on this thread: follow the thread's MLX default device,
+  // so a leaf array (or any allocator::malloc outside eval) lands on the
+  // device the caller selected with set_default_device. Device 0 is the
+  // only index without a remap or a table lookup cost, and it is also the
+  // safe answer during teardown.
+  if (!runtime_alive()) {
+    return 0;
+  }
+  static const bool gpu_available = is_available();
+  if (!gpu_available) {
+    return 0;
+  }
+  const mlx::core::Device& fallback = mlx::core::default_device();
+  if (fallback.type != mlx::core::Device::gpu) {
+    return 0;
+  }
+  return device(fallback.index).index();
+}
+
+void set_current_device_index(uint32_t index) {
+  device_override_slot() = index;
+}
+
+std::optional<uint32_t> current_device_override() {
+  return device_override_slot();
+}
+
+void set_current_device_override(std::optional<uint32_t> index) {
+  device_override_slot() = index;
+}
+
 Device& device(uint32_t index) {
   auto& rt = runtime();
   if (!rt.init()) {
@@ -1727,6 +1769,7 @@ const CapabilityReport& hardware_capability_report(uint32_t index) {
 Device::Device(uint32_t physical_device_index) {
   auto& rt = runtime();
   auto& info = rt.supported.at(physical_device_index);
+  physical_device_index_ = physical_device_index;
   // Dispatch and provenance see the (possibly simulated) report; the
   // VkDevice is created from hardware truth, so a simulated capability
   // can never enable an extension or feature the driver does not
@@ -2928,7 +2971,7 @@ void CompletionDispatcher::invalidate_batch_writes_through(
     it = nc_writes_.erase(it);
   }
   if (!written.empty()) {
-    omarchy::allocator().invalidate_noncoherent(device, written);
+    omarchy::allocator(owner_ ? owner_->index() : 0u).invalidate_noncoherent(device, written);
   }
 }
 
@@ -2978,7 +3021,7 @@ void CompletionDispatcher::drain_through(uint64_t max_value) {
   // for N-1 ran). The dispatcher's idle tick keeps running release
   // passes while blocks are parked so a buffer freed after the last
   // drain still recycles.
-  omarchy::allocator().release_quarantine(ready_value - 1);
+  omarchy::allocator(owner_ ? owner_->index() : 0u).release_quarantine(ready_value - 1);
   // Semaphore-keepalive payloads retire one completion generation late:
   // Mesa signals a submission's semaphores (including the completion
   // timeline read above) BEFORE its submit-final cleanup releases that
@@ -3052,8 +3095,8 @@ void CompletionDispatcher::run() {
             settled ? drained_value_
                     : (drained_value_ > 0 ? drained_value_ - 1 : 0);
         lk.unlock();
-        if (omarchy::allocator().has_quarantined()) {
-          omarchy::allocator().release_quarantine(through);
+        if (omarchy::allocator(owner_ ? owner_->index() : 0u).has_quarantined()) {
+          omarchy::allocator(owner_ ? owner_->index() : 0u).release_quarantine(through);
         }
         continue;
       }

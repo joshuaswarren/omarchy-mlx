@@ -155,7 +155,7 @@ struct EventImpl {
           std::make_unique<TimelineSemaphore>(omarchy::device(s.device.index));
     }
     if (host->signaled(target_value) && target_value > host_value_on_gpu) {
-      omarchy::allocator().flush_noncoherent(gpu->device.handle());
+      omarchy::allocator(gpu->device.index()).flush_noncoherent(gpu->device.handle());
       gpu->signal_from_host(target_value);
       host_value_on_gpu = target_value;
     }
@@ -165,7 +165,7 @@ struct EventImpl {
   void signal_host(uint64_t target_value) {
     std::lock_guard<std::mutex> lk(bridge_mtx);
     if (gpu && target_value > host_value_on_gpu) {
-      omarchy::allocator().flush_noncoherent(gpu->device.handle());
+      omarchy::allocator(gpu->device.index()).flush_noncoherent(gpu->device.handle());
       gpu->signal_from_host(target_value);
       host_value_on_gpu = target_value;
     }
@@ -241,7 +241,7 @@ void Event::wait() {
         event.gpu->device.completions().invalidate_batch_writes_through(
             event.gpu->device.handle(), waited_generation);
       } else {
-        omarchy::allocator().invalidate_noncoherent(
+        omarchy::allocator(event.gpu->device.index()).invalidate_noncoherent(
             event.gpu->device.handle());
       }
     }

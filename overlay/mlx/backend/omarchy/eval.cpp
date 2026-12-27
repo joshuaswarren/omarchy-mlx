@@ -219,6 +219,9 @@ void eval(array& arr, bool needs_fence) {
   }
   auto& stream = arr.primitive().stream();
   auto& encoder = omarchy::get_command_encoder(stream);
+  // Every allocation this node makes (outputs, weight placement, ticket
+  // buffers) belongs to the stream's device.
+  omarchy::CurrentDeviceGuard device_guard(encoder.device().index());
   omarchy::timeline::ScopedEvent tl_eval(
       omarchy::timeline::Kind::Enqueue,
       omarchy::timeline::SubKind::EvalNode,
@@ -387,7 +390,7 @@ void eval(array& arr, bool needs_fence) {
     // batch's summed dispatch work-groups reach the per-submission GPU-time
     // proxy, so one submission never holds the queue long enough to stutter
     // the desktop.
-    auto& alloc = omarchy::allocator();
+    auto& alloc = omarchy::allocator(encoder.device().index());
     // First-batch-early (MLX_OMARCHY_BATCH_FIRST): per host thread, reset at
     // every finalize (graph end).
     const int budget = (g_first_state == 1)

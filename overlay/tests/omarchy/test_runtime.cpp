@@ -5303,3 +5303,66 @@ TEST_CASE("chained replay token outputs survive the next call") {
     CHECK(probe.item<int32_t>() == first[k]);
   }
 }
+
+// Restores the process-wide default device after a test that switches it.
+struct DefaultDeviceRestore {
+  Device previous = default_device();
+  ~DefaultDeviceRestore() {
+    set_default_device(previous);
+  }
+};
+
+// Two Vulkan devices (a Mac GPU plus an eGPU, or two lavapipe ICDs on a
+// dev box) must each get their own allocator, tag the blocks they create
+// with their device index, and refuse a buffer another device owns.
+TEST_CASE("two devices get independent allocators and tagged buffers") {
+  if (omarchy::device_count() < 2) {
+    skip("fewer than two Vulkan devices.");
+    return;
+  }
+  auto& a0 = omarchy::allocator(omarchy::device(0).index());
+  auto& a1 = omarchy::allocator(omarchy::device(1).index());
+  REQUIRE(&a0 != &a1);
+  // Device 1 is idle here, so its accounting is exact without racing the
+  // device-0 completion dispatcher.
+  const size_t before1 = a1.get_active_memory();
+
+  auto* b1 = static_cast<omarchy::VulkanBuffer*>(a1.malloc(4096).ptr());
+  REQUIRE(b1->data != nullptr);
+  CHECK(b1->device_index == a1.device_index());
+  CHECK(b1->device_index != a0.device_index());
+  CHECK(a1.get_active_memory() == before1 + 4096);
+
+  // A cross-device binding is a trust-boundary error, not silent garbage.
+  CHECK_THROWS_AS(a0.note_batch_buffer(b1), std::runtime_error);
+
+  // free() through the wrong instance still lands on the owner's books.
+  a0.free(allocator::Buffer{b1});
+  CHECK(a1.get_active_memory() == before1);
+}
+
+// A bare allocator() call follows the thread's current device, which eval
+// sets from the stream: an MLX op on Device(gpu, 1) allocates on device 1.
+TEST_CASE("an evaluation on gpu device 1 allocates on device 1") {
+  if (omarchy::device_count() < 2) {
+    skip("fewer than two Vulkan devices.");
+    return;
+  }
+  DefaultDeviceRestore restore;
+  const Device dev1(Device::gpu, 1);
+  auto& a1 = omarchy::allocator(omarchy::device(1).index());
+  const size_t before1 = a1.get_active_memory();
+  set_default_device(dev1);
+  array input = array({1.0f, 2.0f, 3.0f, 4.0f}, {4}, float32);
+  array y = multiply(input, input);
+  y.eval();
+  const bool own_buffer =
+      static_cast<omarchy::VulkanBuffer*>(y.buffer().ptr())->device_index ==
+      a1.device_index();
+  CHECK(own_buffer);
+  CHECK(a1.get_active_memory() > before1);
+  const float* got = y.data<float>();
+  REQUIRE(got != nullptr);
+  CHECK(got[0] == 1.0f);
+  CHECK(got[3] == 16.0f);
+}

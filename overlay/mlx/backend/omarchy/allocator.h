@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <mutex>
 #include <span>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -34,6 +36,10 @@ struct VulkanBuffer {
   VkDeviceMemory memory{VK_NULL_HANDLE};
   void* data{nullptr};
   size_t size{0};
+  // Device whose allocator created this block (index in the process-wide
+  // device table). free() routes by it, and an encoder refuses a block
+  // another device owns.
+  uint32_t device_index{0};
   bool inference_weight{false};
   // True when backed by non-HOST_VISIBLE DEVICE_LOCAL VRAM under the
   // discrete-GPU activation path (MLX_OMARCHY_VRAM_ACTIVATIONS).
@@ -273,6 +279,7 @@ class VulkanAllocator : public allocator::Allocator {
   // recycle at all before its batch submits. submit() overwrites the
   // stamp with the real completion value.
   void note_batch_buffer(VulkanBuffer* buf) {
+    check_device(buf);
     std::unique_lock lk(mutex_);
     if (buf) {
       buf->completion = kPendingCompletion;
@@ -281,6 +288,9 @@ class VulkanAllocator : public allocator::Allocator {
 
   // note_batch_buffer for a whole binding set under one lock.
   void note_batch_buffers(std::span<VulkanBuffer* const> bufs) {
+    for (auto* buf : bufs) {
+      check_device(buf);
+    }
     std::unique_lock lk(mutex_);
     for (auto* buf : bufs) {
       if (buf) {
@@ -306,9 +316,24 @@ class VulkanAllocator : public allocator::Allocator {
     return pending_quarantine_bytes_;
   }
 
+  explicit VulkanAllocator(uint32_t device_index);
+
+  uint32_t device_index() const {
+    return device_index_;
+  }
+
  private:
-  VulkanAllocator();
-  friend VulkanAllocator& allocator();
+  // A command recorded on this device must never name a block another
+  // device's allocator owns: the VkBuffer handle is meaningless there.
+  void check_device(const VulkanBuffer* buf) const {
+    if (buf != nullptr && buf->device_index != device_index_) {
+      throw std::runtime_error(
+          "[omarchy] device-" + std::to_string(buf->device_index) +
+          " buffer cannot be used on device " +
+          std::to_string(device_index_) +
+          "; copy it to the target device first.");
+    }
+  }
 
   void destroy_buffer(VulkanBuffer* buf);
   // Resolve a memory type with the required flags, per-heap capacity-aware:
@@ -318,6 +343,7 @@ class VulkanAllocator : public allocator::Allocator {
   uint32_t find_memory_type(uint32_t type_bits, VkMemoryPropertyFlags required)
       const;
 
+  uint32_t device_index_{0};
   mutable std::mutex mutex_;
   size_t memory_limit_;
   size_t heap_bytes_{0};
@@ -363,7 +389,10 @@ class VulkanAllocator : public allocator::Allocator {
   size_t device_local_quarantine_bytes_{0};
 };
 
+// Allocator of the current thread's device (see current_device_index()).
 MLX_API VulkanAllocator& allocator();
+// Allocator of one supported device index. Instances are never destroyed.
+MLX_API VulkanAllocator& allocator(uint32_t device_index);
 
 // True when the device-local activation route applies: on discrete GPUs by
 // default (MLX_OMARCHY_VRAM_ACTIVATIONS=0 opts out), elsewhere only with an

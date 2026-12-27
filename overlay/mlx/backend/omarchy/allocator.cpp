@@ -673,18 +673,22 @@ void Device::download_device_to_host(
 }
 
 bool device_local_activations_enabled() {
-  // Memoized on the env epoch: this runs per malloc and its inputs (one
-  // env var, process-stable device caps and memory types) cannot change
-  // inside an eval. Epoch 0 keeps fresh reads pre-first-eval.
+  // Memoized on the env epoch and the current device: this runs per
+  // malloc and its inputs (one env var, process-stable device caps and
+  // memory types) cannot change inside an eval. Epoch 0 keeps fresh
+  // reads pre-first-eval.
   static thread_local uint64_t memo_epoch = 0;
+  static thread_local uint32_t memo_device = UINT32_MAX;
   static thread_local bool memo = false;
   const uint64_t epoch = omarchy::env_epoch();
-  if (epoch != 0 && epoch == memo_epoch) {
+  const uint32_t index = current_device_index();
+  if (epoch != 0 && epoch == memo_epoch && index == memo_device) {
     return memo;
   }
+  memo_device = index;
   bool result = false;
   if (is_available()) {
-    auto& dev = device();
+    auto& dev = device(index);
     const int env_setting =
         !omarchy::env_set("MLX_OMARCHY_VRAM_ACTIVATIONS")
         ? -1
@@ -704,7 +708,7 @@ uint32_t VulkanAllocator::find_memory_type(
     uint32_t type_bits,
     VkMemoryPropertyFlags required) const {
   return capacity_aware_memory_type(
-      device().memory_properties(), type_bits, required);
+      device(device_index_).memory_properties(), type_bits, required);
 }
 
 // MLX_OMARCHY_CACHE_LIMIT_MB (MiB, 0 disables reuse caching): startup
@@ -725,8 +729,9 @@ size_t env_cache_limit_bytes() {
   return static_cast<size_t>(mb) << 20;
 }
 
-VulkanAllocator::VulkanAllocator()
-    : buffer_cache_(
+VulkanAllocator::VulkanAllocator(uint32_t device_index)
+    : device_index_(device_index),
+      buffer_cache_(
           kPageSize,
           [](VulkanBuffer* buf) { return buf->size; },
           [this](VulkanBuffer* buf) { destroy_buffer(buf); }),
@@ -734,7 +739,9 @@ VulkanAllocator::VulkanAllocator()
           kPageSize,
           [](VulkanBuffer* buf) { return buf->size; },
           [this](VulkanBuffer* buf) { destroy_buffer(buf); }) {
-  size_t total = is_available() ? capability_report(0).total_memory : 0;
+  const bool have_device = is_available() &&
+      device_index < static_cast<uint32_t>(device_count());
+  size_t total = have_device ? capability_report(device_index).total_memory : 0;
   heap_bytes_ = total;
   memory_limit_ = default_memory_limit(total);
   // Metal's `gc_limit_` is `min(0.95 * max_rec, 0.95 * memsize)`.
@@ -745,7 +752,8 @@ VulkanAllocator::VulkanAllocator()
   // release cached buffers.
   gc_limit_ = default_gc_limit(total);
   cache_limit_ = default_cache_limit(total);
-  size_t vram_total = is_available() ? device().device_local_heap_bytes() : 0;
+  size_t vram_total =
+      have_device ? device(device_index).device_local_heap_bytes() : 0;
   device_local_gc_limit_ = default_gc_limit(vram_total > 0 ? vram_total : total);
   device_local_cache_limit_ =
       default_cache_limit(vram_total > 0 ? vram_total : total);
@@ -789,7 +797,8 @@ size_t VulkanAllocator::held_bytes(bool device_local, size_t request) const {
   // heap every route shares, on a discrete card it is VRAM, which only
   // the device-local route draws from.
   const bool weights_on_route = device_local ||
-      device().physical_type() != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+      device(device_index_).physical_type() !=
+          VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
   const auto& cache = device_local ? device_local_cache_ : buffer_cache_;
   return (weights_on_route ? weight_memory_ : 0) + active_memory_ +
       quarantine_bytes_ + cache.cache_size() + request;
@@ -799,10 +808,12 @@ Buffer VulkanAllocator::malloc(size_t size) {
   // The table is empty until the first device exists. A core flow can reach
   // malloc before anything else touches the device, so initialize here; the
   // table field would otherwise be read before the lazy init fills it.
-  auto& dev = device();
+  auto& dev = device(device_index_);
   auto& dt = vk::device_table();
   if (size == 0) {
-    return Buffer{new VulkanBuffer{}};
+    auto* empty = new VulkanBuffer{};
+    empty->device_index = device_index_;
+    return Buffer{empty};
   }
   const size_t requested_size = size;
   size = round_size(size);
@@ -928,6 +939,7 @@ Buffer VulkanAllocator::malloc(size_t size) {
 
   auto* buf = new VulkanBuffer{};
   buf->size = size;
+  buf->device_index = device_index_;
   // Any throw before the buffer is published (CreateBuffer, an OOM after
   // the retries, BindBufferMemory, MapMemory) must release the VkBuffer
   // and VkDeviceMemory it already holds; a caller that catches the error
@@ -1113,7 +1125,8 @@ Buffer VulkanAllocator::malloc_weight(size_t size) {
     live_weight_bytes = weight_memory_;
   }
   *buf = make_weight_buffer(
-      device(), (size + 3) & ~size_t{3}, false, live_weight_bytes);
+      device(device_index_), (size + 3) & ~size_t{3}, false, live_weight_bytes);
+  buf->device_index = device_index_;
   std::unique_lock lk(mutex_);
   try {
     live_by_handle_.emplace(buf->buffer, buf.get());
@@ -1138,13 +1151,13 @@ void VulkanAllocator::destroy_buffer(VulkanBuffer* buf) {
     buf->host_shadow = nullptr;
   }
   if (buf->data) {
-    dt.UnmapMemory(device().handle(), buf->memory);
+    dt.UnmapMemory(device(device_index_).handle(), buf->memory);
   }
   if (buf->buffer != VK_NULL_HANDLE) {
-    dt.DestroyBuffer(device().handle(), buf->buffer, nullptr);
+    dt.DestroyBuffer(device(device_index_).handle(), buf->buffer, nullptr);
   }
   if (buf->memory != VK_NULL_HANDLE) {
-    dt.FreeMemory(device().handle(), buf->memory, nullptr);
+    dt.FreeMemory(device(device_index_).handle(), buf->memory, nullptr);
   }
   delete buf;
 }
@@ -1152,6 +1165,12 @@ void VulkanAllocator::destroy_buffer(VulkanBuffer* buf) {
 void VulkanAllocator::free(Buffer buffer) {
   auto* buf = static_cast<VulkanBuffer*>(buffer.ptr());
   if (!buf) {
+    return;
+  }
+  if (buf->device_index != device_index_) {
+    // Buffers are freed through whichever allocator the caller holds
+    // (mlx's process-wide one); the owning device's instance does the work.
+    allocator(buf->device_index).free(buffer);
     return;
   }
   size_t sz = buf->size;
@@ -1171,7 +1190,8 @@ void VulkanAllocator::free(Buffer buffer) {
   if (buf->transfer_in_flight || buf->completion != 0) {
     if (buf->transfer_in_flight ||
         buf->completion == kPendingCompletion || !runtime_alive() ||
-        buf->completion >= device().completions().drained_value()) {
+        buf->completion >=
+            device(device_index_).completions().drained_value()) {
       if (buf->completion == kPendingCompletion) {
         pending_quarantine_bytes_ += sz;
       }
@@ -1436,7 +1456,7 @@ void VulkanAllocator::invalidate_noncoherent(
   }
 }
 
-VulkanAllocator& allocator() {
+VulkanAllocator& allocator(uint32_t device_index) {
   // Deliberately never destroyed. The completion dispatcher drains
   // whenever a submission retires - including during static destruction,
   // when a watchdog-thrown submit finishes after the teardown has begun
@@ -1447,8 +1467,20 @@ VulkanAllocator& allocator() {
   // VkDevice and die with vkDestroyDevice; only the small host structs
   // leak, matching the scheduler-leak and teardown-temporaries-leak
   // precedents.
-  static auto* allocator_ = new VulkanAllocator();
-  return *allocator_;
+  static std::mutex registry_mutex;
+  static std::vector<VulkanAllocator*> instances;
+  std::lock_guard lk(registry_mutex);
+  if (device_index >= instances.size()) {
+    instances.resize(device_index + 1, nullptr);
+  }
+  if (instances[device_index] == nullptr) {
+    instances[device_index] = new VulkanAllocator(device_index);
+  }
+  return *instances[device_index];
+}
+
+VulkanAllocator& allocator() {
+  return allocator(current_device_index());
 }
 
 } // namespace omarchy
@@ -1465,15 +1497,16 @@ void* Buffer::raw_ptr() {
   }
   auto* buffer = static_cast<omarchy::VulkanBuffer*>(ptr_);
   if (buffer->device_local) {
+    auto& own = omarchy::allocator(buffer->device_index);
     if (buffer->sync_state.device_dirty) {
-      uint64_t comp = omarchy::allocator().buffer_completion(buffer);
+      uint64_t comp = own.buffer_completion(buffer);
       if (comp == omarchy::kPendingCompletion) {
         omarchy::synchronize_pending_encoders();
-        comp = omarchy::allocator().buffer_completion(buffer);
+        comp = own.buffer_completion(buffer);
       }
       if (comp != 0 && comp != omarchy::kPendingCompletion &&
           omarchy::runtime_alive()) {
-        omarchy::device().completions().wait(comp);
+        omarchy::device(buffer->device_index).completions().wait(comp);
       }
       if (buffer->host_shadow == nullptr) {
         buffer->host_shadow = std::calloc(1, buffer->size);
@@ -1481,8 +1514,9 @@ void* Buffer::raw_ptr() {
           throw std::bad_alloc();
         }
       }
-      omarchy::device().download_device_to_host(
-          buffer->buffer, buffer->host_shadow, buffer->size);
+      omarchy::device(buffer->device_index)
+          .download_device_to_host(
+              buffer->buffer, buffer->host_shadow, buffer->size);
     } else if (buffer->host_shadow == nullptr) {
       buffer->host_shadow = std::calloc(1, buffer->size);
       if (buffer->host_shadow == nullptr) {

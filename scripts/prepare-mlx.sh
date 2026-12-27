@@ -469,6 +469,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # step runs it on PATH and without it reports exit 127.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-omarchy-ane-smoke-entry.patch"
+# Multi-device: default_stream(Device d) created the stream for d.type
+# (index 0) instead of d, so Device(gpu, 1) had no stream of its own.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-multi-device-default-stream.patch"
 
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.

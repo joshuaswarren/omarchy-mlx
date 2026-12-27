@@ -1,0 +1,15 @@
+Multi-device: default_stream(Device d) keyed the new stream by d.type,
+not by d, so Device(gpu, 1)'s default stream came back as device index 0
+(and its float-power probe ran on the wrong VkDevice). Pass d through.
+
+diff --git a/mlx/stream.cpp b/mlx/stream.cpp
+--- a/mlx/stream.cpp
++++ b/mlx/stream.cpp
+@@ -46,7 +46,7 @@
+   auto& s = default_stream_storage(d);
+   if (!s.has_value()) {
+-    s = new_stream(d.type);
++    s = new_stream(d);
+   }
+   return s.value();
+ }

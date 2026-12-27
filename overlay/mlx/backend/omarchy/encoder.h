@@ -815,6 +815,12 @@ class MLX_API CommandEncoder
     return device_;
   }
 
+  // This encoder's device allocator: every buffer a batch records or
+  // frees belongs to the device the encoder submits to.
+  VulkanAllocator& allocator() {
+    return omarchy::allocator(device_.index());
+  }
+
   uint16_t timeline_id() const noexcept {
     return encoder_id_;
   }
@@ -1040,7 +1046,8 @@ class MLX_API CommandEncoder
         }
         for (auto* b : {&resnorm_ticket, &split_ticket, &sdpa_counter}) {
           if (b->ptr()) {
-            allocator().free(*b);
+            // free() routes by the buffer's own device.
+            omarchy::allocator().free(*b);
           }
         }
       }

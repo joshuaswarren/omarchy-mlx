@@ -596,6 +596,12 @@ class Device {
     return physical_type_;
   }
 
+  // Index of this device in the process-wide table (the value allocator
+  // instances, buffers and encoders are keyed by).
+  uint32_t index() const {
+    return physical_device_index_;
+  }
+
   void upload_weights(
       CommandEncoder& encoder,
       VkBuffer destination,
@@ -696,6 +702,7 @@ class Device {
   CapabilityReport hardware_caps_{};
   VkPhysicalDeviceMemoryProperties mem_props_{};
   VkPhysicalDeviceType physical_type_{VK_PHYSICAL_DEVICE_TYPE_OTHER};
+  uint32_t physical_device_index_{0};
   std::mutex weight_upload_mutex_;
   // Two staging slots let the host fill one while the device copies out of
   // the other (upload_weights ping-pong). Allocated lazily per slot.
@@ -746,6 +753,33 @@ MLX_API Device& device(uint32_t index = 0);
 // that may run during static teardown (allocator::free) must not touch
 // the device after this.
 MLX_API bool runtime_alive();
+
+// Device a bare allocator() call resolves to on this thread. Primitive
+// evaluation overrides it with the stream's device so every allocation
+// lands there; with no override it follows the thread's MLX default
+// device (honouring MLX_OMARCHY_DEVICE_INDEX), or device 0 when that is
+// not a GPU.
+MLX_API uint32_t current_device_index();
+MLX_API void set_current_device_index(uint32_t index);
+// The thread's raw override: unset follows default_device().
+MLX_API std::optional<uint32_t> current_device_override();
+MLX_API void set_current_device_override(std::optional<uint32_t> index);
+// Restores the previous override (including "unset") on scope exit, so a
+// guard never pins a resolved default across a later set_default_device.
+struct CurrentDeviceGuard {
+  explicit CurrentDeviceGuard(uint32_t index)
+      : previous_(current_device_override()) {
+    set_current_device_override(index);
+  }
+  ~CurrentDeviceGuard() {
+    set_current_device_override(previous_);
+  }
+  CurrentDeviceGuard(const CurrentDeviceGuard&) = delete;
+  CurrentDeviceGuard& operator=(const CurrentDeviceGuard&) = delete;
+
+ private:
+  std::optional<uint32_t> previous_;
+};
 
 // Capability facts for a supported index without creating a VkDevice.
 // Throws std::runtime_error when the index is out of range or discovery
