@@ -1105,14 +1105,24 @@ class DraftExpertPlanner:
             self._hits[i] = self._hits.get(i, 0) + int(i < accepted)
 
     def prefix(self, tokens: Sequence[int]) -> int:
-        """DFlash2 and MTP verify a chain: multiply conditional hit rates along that path."""
-        path = tuple(tokens)
-        probabilities = {}
+        """DFlash2 and MTP verify a chain: stop pricing descendants at the first rejection."""
+        known = set(self.cache.resident_host_keys())
+        reads = []
+        remaining = self.max_bytes
         reach = 1.0
-        for i in range(len(path)):
+        picked = 0
+        for i, token in enumerate(tokens):
             reach *= (1 + self._hits.get(i, 0)) / (2 + self._tried.get(i, 0))
-            probabilities[path[:i + 1]] = reach
-        return len(self.plan_tree(probabilities, max_nodes=len(path)))
+            cold = self.routes.get(token, frozenset()) - known
+            cost = sum(self._sizes[key] for key in cold)
+            if reach - cost / self.bytes_per_token <= 0 or cost > remaining:
+                break
+            picked = i + 1
+            remaining -= cost
+            known.update(cold)
+            reads.extend(sorted(cold))
+        self.cache.prefetch(reads)
+        return picked
 
     @staticmethod
     def _children(probabilities: Mapping[tuple[int, ...], float]):
