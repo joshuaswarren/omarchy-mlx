@@ -79,6 +79,12 @@ jobs:
       # Pull requests run the whole suite too. Squeal 0.1.812 used to pick the
       # test files of a pull request. It ran a few of them, left out the rest,
       # and reported a file with a failing subTest as passed.
+      - name: Install shader test toolchain
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            glslc glslang-tools spirv-tools
       - run: pytest tests -q
         if: runner.os == 'Linux'
       - name: Check the Core ML overlay import contract

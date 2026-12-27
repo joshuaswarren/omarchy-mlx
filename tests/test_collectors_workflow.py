@@ -47,6 +47,7 @@ class CollectorsWorkflowTests(unittest.TestCase):
         cls.qkit_steps = [
             s["run"] for s in data["jobs"]["test"]["steps"]
             if s.get("run", "").startswith("python -m pytest -q qualification-kit/")]
+        cls.steps = data["jobs"]["test"]["steps"]
 
     def test_code_trees_trigger_the_workflow(self):
         for event in ("pull_request", "push"):
@@ -62,6 +63,17 @@ class CollectorsWorkflowTests(unittest.TestCase):
                      for t in (ROOT / "qualification-kit").glob("test_*.py")}
         self.assertTrue(cpu_tests)
         self.assertEqual(targets, cpu_tests)
+
+    def test_shader_toolchain_is_installed_before_the_whole_suite(self):
+        """test_scan_rows_spirv.py must not vacuously pass in collectors."""
+        names = [s.get("name", "") for s in self.steps]
+        runs = [s.get("run", "") for s in self.steps]
+        toolchain = names.index("Install shader test toolchain")
+        whole_suite = runs.index("pytest tests -q")
+        self.assertLess(toolchain, whole_suite)
+        self.assertEqual(self.steps[toolchain].get("if"), "runner.os == 'Linux'")
+        for package in ("glslc", "glslang-tools", "spirv-tools"):
+            self.assertIn(package, runs[toolchain])
 
     def test_every_test_beside_a_script_is_run(self):
         """`pytest tests` does not collect scripts/. The request_key tests of

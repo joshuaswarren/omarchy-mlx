@@ -726,6 +726,19 @@ static bool verify_against_ref(const std::vector<float>& in_round,
       } else {
         double eps = (dt == Dtype::F32) ? 1e-5 : (dt == Dtype::F16 ? 2e-3 : 2e-2);
         double tol = eps * std::max(1.0, abs_acc) + 1e-6;
+        if (dt == Dtype::F32) {
+          // The reference accumulates in float64 while the shader accumulates
+          // in float32 across reassociated tiles and tile-carries. The error
+          // of that valid float32 summation grows with the number of terms
+          // already in the scan, so a fixed 1e-5 relative bound is below the
+          // noise floor for vocab-length rows. Use a random-error-style
+          // sqrt(nterms) unit-roundoff bound, with the fixed 1e-5 floor kept
+          // for short rows.
+          double unit_roundoff = 0.5 * static_cast<double>(std::numeric_limits<float>::epsilon());
+          double length_bound = unit_roundoff * std::sqrt(static_cast<double>(step + 1u));
+          double scale = std::max(1e-5, length_bound);
+          tol = scale * std::max(1.0, abs_acc) + 1e-6;
+        }
         if (std::abs(static_cast<double>(g) - static_cast<double>(ref)) > tol) {
           std::cerr << "PARITY FAIL " << tag << " row=" << r << " col=" << col
                     << " ref=" << ref << " got=" << g << " tol=" << tol << "\n";
@@ -938,14 +951,22 @@ static void run_abba_cell(const VkCtx& ctx, const PipeSet& base, const PipeSet& 
   double log_sum = 0.0;
   for (double r : pair_ratios) log_sum += std::log(r);
   double pair_geo = std::exp(log_sum / static_cast<double>(pair_ratios.size()));
-  // Effective memory traffic: single = 2x (R+W), chunked = 3x (R + R + W)
-  double mult = c.chunked ? 3.0 : 2.0;
-  double bw_gbs = (mult * static_cast<double>(in_bytes.size()) / 1e9) / (med_b / 1e6);
+  // Normalized effective traffic for the scan/emit implementation being
+  // compared: the legacy kernels re-read the row while emitting (2R+W = 3x),
+  // while the rewritten kernels stage one coalesced read through shared
+  // memory before one coalesced store (R+W = 2x). The chunked Pass 1
+  // reduction is common to both pipelines and the block partials are small,
+  // so they are not part of this normalized comparison metric.
+  double base_mult = 3.0;
+  double head_mult = 2.0;
+  double base_bw_gbs = (base_mult * static_cast<double>(in_bytes.size()) / 1e9) / (med_a / 1e6);
+  double head_bw_gbs = (head_mult * static_cast<double>(in_bytes.size()) / 1e9) / (med_b / 1e6);
 
   std::cout << "| " << std::left << std::setw(34) << c.label
             << " | " << std::right << std::setw(8) << std::fixed << std::setprecision(2) << med_a
             << " | " << std::setw(8) << med_b
-            << " | " << std::setw(7) << std::setprecision(1) << bw_gbs
+            << " | " << std::setw(7) << std::setprecision(1) << base_bw_gbs
+            << " | " << std::setw(7) << head_bw_gbs
             << " | " << std::setw(6) << std::setprecision(3) << med_ratio << "x"
             << " | " << std::setw(6) << pair_geo << "x"
             << " | PASS |\n";
@@ -1072,8 +1093,8 @@ int main(int argc, char** argv) {
         {"single  f32  64x65536 fwd inc", Dtype::F32, false, 64u, 65536u, true, false},
         {"single  bf16 64x65536 fwd inc", Dtype::BF16, false, 64u, 65536u, true, false},
     };
-    std::cout << "\n| Cell                               | Base(us) | Head(us) | HeadGB/s | MedRat  | PairGeo | Parity |\n"
-              << "| ---------------------------------- | -------: | -------: | -------: | ------: | ------: | :----: |\n";
+    std::cout << "\n| Cell                               | Base(us) | Head(us) | BaseGB/s | HeadGB/s | MedRat  | PairGeo | Parity |\n"
+              << "| ---------------------------------- | -------: | -------: | -------: | -------: | ------: | ------: | :----: |\n";
     for (const auto& c : cells) {
       int dti = (c.dt == Dtype::F32 ? 0 : (c.dt == Dtype::F16 ? 1 : 2));
       if (!active[dti]) continue;

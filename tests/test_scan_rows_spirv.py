@@ -70,67 +70,76 @@ class ScanRowsSpirvTests(unittest.TestCase):
             self.assertIn(f"omarchy_shader({name} shaders/{fname}", cmake_src)
 
     def test_all_9_variants_compile_validate_and_fit_shared_budget(self) -> None:
-        glslc = shutil.which("glslc")
-        glslang = shutil.which("glslangValidator")
-        spirv_val = shutil.which("spirv-val")
-        spirv_opt = shutil.which("spirv-opt")
-        spirv_dis = shutil.which("spirv-dis")
-        if not glslc and not glslang:
-            self.skipTest("no glslc or glslangValidator on PATH")
+        tool_paths = {
+            tool: shutil.which(tool)
+            for tool in ("glslc", "glslangValidator", "spirv-val", "spirv-opt", "spirv-dis")
+        }
+        missing = [tool for tool, path in tool_paths.items() if path is None]
+        if missing:
+            self.fail(
+                "scan_rows shaders are shipped artifacts; their compile, validation, "
+                "and Workgroup-memory checks require the shader toolchain on PATH "
+                f"(missing: {', '.join(missing)})"
+            )
+        glslc = tool_paths["glslc"]
+        glslang = tool_paths["glslangValidator"]
+        spirv_val = tool_paths["spirv-val"]
+        spirv_opt = tool_paths["spirv-opt"]
+        spirv_dis = tool_paths["spirv-dis"]
 
         with tempfile.TemporaryDirectory(prefix="scan-rows-spv-") as tmp:
             tmp_path = Path(tmp)
             for name, fname, defs in VARIANTS:
                 src = SHADERS_DIR / fname
-                checked_spv: Path | None = None
-                if glslc:
-                    spv = tmp_path / f"{name}_glslc.spv"
+                checked_spv = tmp_path / f"{name}_glslc.spv"
+                res = subprocess.run(
+                    [glslc, "-O", "--target-env=vulkan1.3", *defs, str(src), "-o", str(checked_spv)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(res.returncode, 0, f"glslc {name}: {res.stderr}")
+                vr = subprocess.run(
+                    [spirv_val, "--target-env", "vulkan1.3", str(checked_spv)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(vr.returncode, 0, f"spirv-val(glslc) {name}: {vr.stderr}")
+
+                for env in ("vulkan1.1", "vulkan1.3"):
+                    spv = tmp_path / f"{name}_glslang_{env}.spv"
                     res = subprocess.run(
-                        [glslc, "-O", "--target-env=vulkan1.3", *defs, str(src), "-o", str(spv)],
+                        [glslang, "-V", "--target-env", env, *defs, str(src), "-o", str(spv)],
                         capture_output=True, text=True, check=False,
                     )
-                    self.assertEqual(res.returncode, 0, f"glslc {name}: {res.stderr}")
-                    if spirv_val:
-                        vr = subprocess.run(
-                            [spirv_val, "--target-env", "vulkan1.3", str(spv)],
-                            capture_output=True, text=True, check=False,
-                        )
-                        self.assertEqual(vr.returncode, 0, f"spirv-val(glslc) {name}: {vr.stderr}")
-                    checked_spv = spv
-
-                if glslang:
-                    for env in ("vulkan1.1", "vulkan1.3"):
-                        spv = tmp_path / f"{name}_glslang_{env}.spv"
-                        res = subprocess.run(
-                            [glslang, "-V", "--target-env", env, *defs, str(src), "-o", str(spv)],
-                            capture_output=True, text=True, check=False,
-                        )
-                        self.assertEqual(res.returncode, 0, f"glslang({env}) {name}: {res.stderr}")
-                        if spirv_val:
-                            vr = subprocess.run(
-                                [spirv_val, "--target-env", env, str(spv)],
-                                capture_output=True, text=True, check=False,
-                            )
-                            self.assertEqual(vr.returncode, 0, f"spirv-val(glslang {env}) {name}: {vr.stderr}")
-                        if env == "vulkan1.3" and checked_spv is None:
-                            checked_spv = spv
-
-                if checked_spv is not None and spirv_opt and spirv_dis:
-                    opt_spv = tmp_path / f"{name}_opt.spv"
-                    subprocess.run([spirv_opt, "-O", str(checked_spv), "-o", str(opt_spv)], check=True)
-                    if spirv_val:
-                        subprocess.run([spirv_val, "--target-env", "vulkan1.3", str(opt_spv)], check=True)
-                    dis = subprocess.run(
-                        [spirv_dis, str(opt_spv)],
-                        capture_output=True, text=True, check=True,
-                    ).stdout
-                    shared_bytes = _workgroup_shared_bytes(dis)
-                    self.assertLessEqual(
-                        shared_bytes, MAX_SHARED_BYTES,
-                        f"{name} uses {shared_bytes} B Workgroup memory > {MAX_SHARED_BYTES} B",
+                    self.assertEqual(res.returncode, 0, f"glslang({env}) {name}: {res.stderr}")
+                    vr = subprocess.run(
+                        [spirv_val, "--target-env", env, str(spv)],
+                        capture_output=True, text=True, check=False,
                     )
-                    self.assertNotIn("OpCapability GroupNonUniform", dis,
-                                     f"{name} must not require subgroup capabilities")
+                    self.assertEqual(vr.returncode, 0, f"spirv-val(glslang {env}) {name}: {vr.stderr}")
+
+                opt_spv = tmp_path / f"{name}_opt.spv"
+                opt = subprocess.run(
+                    [spirv_opt, "-O", str(checked_spv), "-o", str(opt_spv)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(opt.returncode, 0, f"spirv-opt {name}: {opt.stderr}")
+                vr = subprocess.run(
+                    [spirv_val, "--target-env", "vulkan1.3", str(opt_spv)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(vr.returncode, 0, f"spirv-val(opt) {name}: {vr.stderr}")
+                dis_proc = subprocess.run(
+                    [spirv_dis, str(opt_spv)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(dis_proc.returncode, 0, f"spirv-dis {name}: {dis_proc.stderr}")
+                dis = dis_proc.stdout
+                shared_bytes = _workgroup_shared_bytes(dis)
+                self.assertLessEqual(
+                    shared_bytes, MAX_SHARED_BYTES,
+                    f"{name} uses {shared_bytes} B Workgroup memory > {MAX_SHARED_BYTES} B",
+                )
+                self.assertNotIn("OpCapability GroupNonUniform", dis,
+                                 f"{name} must not require subgroup capabilities")
 
 
 if __name__ == "__main__":
