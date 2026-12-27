@@ -64,14 +64,18 @@ class CollectorsWorkflowTests(unittest.TestCase):
         self.assertTrue(cpu_tests)
         self.assertEqual(targets, cpu_tests)
 
-    def test_shader_toolchain_is_installed_before_the_whole_suite(self):
+    def test_scan_rows_spirv_has_a_toolchain_controlled_step(self):
         """test_scan_rows_spirv.py must not vacuously pass in collectors."""
         names = [s.get("name", "") for s in self.steps]
         runs = [s.get("run", "") for s in self.steps]
-        toolchain = names.index("Install shader test toolchain")
-        whole_suite = runs.index("pytest tests -q")
-        self.assertLess(toolchain, whole_suite)
-        self.assertEqual(self.steps[toolchain].get("if"), "runner.os == 'Linux'")
+        whole_suite = runs.index("pytest tests -q --ignore=tests/test_scan_rows_spirv.py")
+        toolchain = names.index("Install scan rows shader toolchain")
+        contract = names.index("Run scan rows SPIR-V contract")
+        self.assertLess(whole_suite, toolchain)
+        self.assertLess(toolchain, contract)
+        self.assertEqual(runs[contract], "python -m pytest -q tests/test_scan_rows_spirv.py")
+        for index in (toolchain, contract):
+            self.assertEqual(self.steps[index].get("if"), "runner.os == 'Linux'")
         for package in ("glslc", "glslang-tools", "spirv-tools"):
             self.assertIn(package, runs[toolchain])
 
