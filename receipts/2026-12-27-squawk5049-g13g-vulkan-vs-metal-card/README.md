@@ -32,6 +32,12 @@ prefill `3fdba35f04dc8c462986c992bcf875546257113072a909c162f7e470e581e278`).
 The decode digest is the one the 40 G13G legs of the 2026-11-28 resnorm
 receipt produced for this cell (`receipts/2026-11-28-g13g-resnorm.md`).
 
+For the same machine and cell, the 2026-11-27 Linux row measured 52.310
+decode and 517.584 prefill tok/s (25 runs, wheel `d56f6af03f`, lab Mesa
+package `53ad9af196f5`). Today's decode is 9% below that row and prefill 9%
+above. The driver differs (today the system Mesa `bd50f40123`) and the host
+was above its quiet target; the cause is not isolated.
+
 Card row as `wheel_card_row.py` prints it with the macOS columns filled:
 
 | Machine | Model | ctx | Vulkan | Vulkan prefill | macOS | macOS prefill | share | runs | digest | Mesa |
@@ -79,8 +85,16 @@ the refusal was not isolated. There is no Vulkan 4B number from this run.
 The macOS cells were measured with the stock upstream stack
 (`m3_macos_baseline.py`, decode 128, ctx 512). They are 30 days older than the
 Vulkan leg and were not re-measured, so the two columns are not a same-day
-pair. Raw Linux output is under `linux/leg1/` (2B cell and first 4B attempt)
-and `linux/leg2-4b-retry/`.
+pair.
+
+Raw Linux output. `linux/leg1/` holds the measured leg (`leg-env.txt`,
+`provenance.txt`, `card-2b-ctx512.log`) and the first 4B attempt
+(`card-4b-ctx512.log`); `linux/leg2-4b-retry/` holds the retry.
+`linux/leg1/attempt-1303Z-detached-killed.log` is the console of an earlier,
+detached attempt at 13:03Z that the host's orphan-lock sweep ended after the
+model fetch; it carries no numbers, and its high 1-minute load is this lane's
+own wheel install seconds earlier. `linux/host-state.txt` holds the memory,
+engine and render-node readings behind the conditions table.
 
 ## Reproduce
 
