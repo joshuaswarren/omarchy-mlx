@@ -10,12 +10,18 @@
 // Bit-exactness contract with the composed path: the threefry2x32 hash,
 // the (key, counter) -> word mapping, and the element lane selection
 // mirror random_bits.comp exactly (width 4, one key); the uniform map
-// min(float(bits) / float(0xFFFFFFFFu), nextafter(1, 0)) uses the same
-// correctly-rounded division the elementwise Divide kernel runs; gumbel
-// is -log(-log(u)) with the same natural-log builtin; the add promotes
-// 16-bit logits to float32 the same way the elementwise chain does; the
-// (value, index) challenges copy argreduce_chunk.comp verbatim so NaN,
-// tie, and signed-zero cases pick the same index.
+// min(float(bits) * 2^-32, nextafter(1, 0)) is bit-identical to
+// min(float(bits) / float(0xFFFFFFFFu), nextafter(1, 0)) because
+// float(0xFFFFFFFFu) == 2^32; gumbel is -log(-log(u)) with the same
+// natural-log builtin; the add promotes 16-bit logits to float32 the
+// same way the elementwise chain does; masked -inf logits skip PRNG
+// and log evaluation because -log(-log(u)) + (-inf) == -inf for every
+// u in [0, nextafter(1, 0)] and never beats the -inf incumbent; when
+// params.flags bit 0 is set (rows == 1, row_len >= 2), each thread
+// pairs i in [0, half_count) with j = i + half_count + (even ? 0 : 1)
+// to reuse both outputs of one threefry2x32(key, uvec2(i, j)) call;
+// the (value, index) challenges match argreduce_chunk.comp verbatim so
+// NaN, tie, and signed-zero cases pick the exact same index.
 
 #version 460
 
@@ -71,6 +77,7 @@ layout(push_constant) uniform Params {
 
 shared float block_values[256];
 shared uint block_indices[256];
+shared uint s_any;
 
 uvec2 threefry2x32(uvec2 key, uvec2 count) {
   const uint rotations[8] = uint[8](
@@ -112,6 +119,11 @@ bool challenges_at(
 
 void main() {
   uint thread = gl_LocalInvocationID.x;
+  if (thread == 0u) {
+    s_any = 0u;
+  }
+  barrier();
+
   // reduce_size is the per-row draw length V; lhs_size is the flat
   // element span rows * V the single-key threefry schedule walks.
   // Workgroup x = row * chunks + chunk, the partial layout
@@ -119,11 +131,7 @@ void main() {
   uint row_len = params.reduce_size;
   uint total = params.lhs_size;
   uint chunks = params.matrix_n;
-  uint chunk = gl_WorkGroupID.x % chunks;
-  uint row = gl_WorkGroupID.x / chunks;
   uint chunk_length = params.matrix_m;
-  uint begin = chunk * chunk_length;
-  uint end = min(begin + chunk_length, row_len);
 
   uvec2 key = uvec2(
       keys_data.values[params.rhs_offset],
@@ -137,43 +145,127 @@ void main() {
   uint half_count = total / 2u;
   bool even = (total & 1u) == 0u;
 
-  float local_value = uintBitsToFloat(0xff800000u);
+  float kNegInf = uintBitsToFloat(0xff800000u);
+  // float(0xFFFFFFFFu) rounds to exact 2^32 (0x4F800000), so multiplying by
+  // 2^-32 (0x2F800000) is bit-identical to float(bits) / float(0xFFFFFFFFu).
+  float kInvUintMax = uintBitsToFloat(0x2F800000u);
+  float kMaxUniform = uintBitsToFloat(0x3F7FFFFFu);
+
+  float local_value = kNegInf;
   uint local_index = 0u;
-  for (uint k = 0u; k < 16u; ++k) {
-    uint i = begin + thread + k * 256u;
-    if (i >= end) {
-      continue;
+  bool any_hit = false;
+
+  if ((params.flags & 1u) != 0u) {
+    // Paired single-row mode (rows == 1, row_len >= 2): each workgroup
+    // covers up to chunk_length lower indices i in [0, half_count) paired
+    // with j = i + hi_delta, computing threefry2x32 once per pair.
+    uint chunk = gl_WorkGroupID.x;
+    uint begin = chunk * chunk_length;
+    uint end = min(begin + chunk_length, half_count);
+    uint hi_delta = half_count + (even ? 0u : 1u);
+    uint base_off = params.lhs_offset;
+
+    for (uint k = 0u; k < 16u; ++k) {
+      uint i = begin + thread + k * 256u;
+      if (i >= end) {
+        break;
+      }
+      uint j = i + hi_delta;
+      float logit_lo = LOAD_VALUE(input_data.values[base_off + i]);
+      float logit_hi = LOAD_VALUE(input_data.values[base_off + j]);
+      bool valid_lo = (logit_lo != kNegInf);
+      bool valid_hi = (logit_hi != kNegInf);
+      if (valid_lo || valid_hi) {
+        uvec2 bits = threefry2x32(key, uvec2(i, j));
+        if (valid_lo) {
+          float u = min(float(bits.x) * kInvUintMax, kMaxUniform);
+          float v = -log(-log(u)) + logit_lo;
+          if (challenges_at(v, local_value, i, local_index)) {
+            local_value = v;
+            local_index = i;
+            any_hit = true;
+          }
+        }
+        if (valid_hi) {
+          float u = min(float(bits.y) * kInvUintMax, kMaxUniform);
+          float v = -log(-log(u)) + logit_hi;
+          if (challenges_at(v, local_value, j, local_index)) {
+            local_value = v;
+            local_index = j;
+            any_hit = true;
+          }
+        }
+      }
     }
-    uint g = row * row_len + i;
-    uvec2 counter;
-    bool use_first;
-    if (g < half_count) {
-      counter = uvec2(g, g + half_count + (even ? 0u : 1u));
-      use_first = true;
-    } else if (even) {
-      counter = uvec2(g - half_count, g);
-      use_first = false;
-    } else if (g == half_count) {
-      counter = uvec2(half_count, 0u);
-      use_first = true;
-    } else {
-      counter = uvec2(g - half_count - 1u, g);
-      use_first = false;
+    if (!even && chunk == 0u && thread == 0u) {
+      float logit_mid = LOAD_VALUE(input_data.values[base_off + half_count]);
+      if (logit_mid != kNegInf) {
+        uvec2 bits = threefry2x32(key, uvec2(half_count, 0u));
+        float u = min(float(bits.x) * kInvUintMax, kMaxUniform);
+        float v = -log(-log(u)) + logit_mid;
+        if (challenges_at(v, local_value, half_count, local_index)) {
+          local_value = v;
+          local_index = half_count;
+          any_hit = true;
+        }
+      }
     }
-    uvec2 bits = threefry2x32(key, counter);
-    uint bits_out = use_first ? bits.x : bits.y;
-    float u = min(float(bits_out) / float(0xFFFFFFFFu),
-                  uintBitsToFloat(0x3F7FFFFFu));
-    float v = -log(-log(u)) + LOAD_VALUE(input_data.values[
-        params.lhs_offset + g]);
-    if (challenges(v, local_value)) {
-      local_value = v;
-      local_index = i;
+  } else {
+    uint chunk = gl_WorkGroupID.x % chunks;
+    uint row = gl_WorkGroupID.x / chunks;
+    uint begin = chunk * chunk_length;
+    uint end = min(begin + chunk_length, row_len);
+    uint row_base = row * row_len;
+
+    for (uint k = 0u; k < 16u; ++k) {
+      uint i = begin + thread + k * 256u;
+      if (i >= end) {
+        break;
+      }
+      uint g = row_base + i;
+      float logit = LOAD_VALUE(input_data.values[params.lhs_offset + g]);
+      if (logit == kNegInf) {
+        continue;
+      }
+      uvec2 counter;
+      bool use_first;
+      if (g < half_count) {
+        counter = uvec2(g, g + half_count + (even ? 0u : 1u));
+        use_first = true;
+      } else if (even) {
+        counter = uvec2(g - half_count, g);
+        use_first = false;
+      } else if (g == half_count) {
+        counter = uvec2(half_count, 0u);
+        use_first = true;
+      } else {
+        counter = uvec2(g - half_count - 1u, g);
+        use_first = false;
+      }
+      uvec2 bits = threefry2x32(key, counter);
+      uint bits_out = use_first ? bits.x : bits.y;
+      float u = min(float(bits_out) * kInvUintMax, kMaxUniform);
+      float v = -log(-log(u)) + logit;
+      if (challenges(v, local_value)) {
+        local_value = v;
+        local_index = i;
+        any_hit = true;
+      }
     }
   }
+
   block_values[thread] = local_value;
   block_indices[thread] = local_index;
+  if (any_hit) {
+    atomicOr(s_any, 1u);
+  }
   barrier();
+  if (s_any == 0u) {
+    if (thread == 0u) {
+      partial_data.values[gl_WorkGroupID.x] = Partial(kNegInf, 0u);
+    }
+    return;
+  }
   for (uint stride = 128u; stride > 0u; stride >>= 1u) {
     if (thread < stride) {
       float mine = block_values[thread];

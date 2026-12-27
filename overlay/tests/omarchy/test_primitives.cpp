@@ -5544,6 +5544,95 @@ TEST_CASE("fused categorical covers the single-row inverse-cdf branch") {
   unsetenv("MLX_OMARCHY_CATEGORICAL_FUSED");
 }
 
+TEST_CASE("fused categorical masked -inf skip and paired threefry parity") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const float neg_inf = -std::numeric_limits<float>::infinity();
+  const float pos_inf = std::numeric_limits<float>::infinity();
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+
+  auto check_exact = [&](const std::vector<float>& lv, const Shape& shape,
+                         uint64_t seed) {
+    array key = random::key(seed);
+    for (Dtype dt : {float32, float16, bfloat16}) {
+      array logits = astype(array(lv.begin(), shape, float32), dt, stream);
+      setenv("MLX_OMARCHY_CATEGORICAL_FUSED", "0", 1);
+      unsetenv("MLX_OMARCHY_NO_CATEGORICAL_PAIRED");
+      array composed = random::categorical(logits, -1, key, stream);
+      composed.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+
+      setenv("MLX_OMARCHY_CATEGORICAL_FUSED", "1", 1);
+      setenv("MLX_OMARCHY_NO_CATEGORICAL_PAIRED", "1", 1);
+      array unpaired = random::categorical(logits, -1, key, stream);
+      unpaired.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+
+      unsetenv("MLX_OMARCHY_NO_CATEGORICAL_PAIRED");
+      array paired = random::categorical(logits, -1, key, stream);
+      paired.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+
+      REQUIRE_EQ(paired.size(), composed.size());
+      REQUIRE_EQ(unpaired.size(), composed.size());
+      for (size_t r = 0; r < composed.size(); ++r) {
+        if (shape.size() == 1 || shape[0] > 1) {
+          CHECK_EQ(paired.data<uint32_t>()[r], composed.data<uint32_t>()[r]);
+          CHECK_EQ(unpaired.data<uint32_t>()[r], composed.data<uint32_t>()[r]);
+        } else {
+          // {1, V} composed takes upstream inverse-CDF; paired and unpaired
+          // fused arms must still agree bit-for-bit.
+          CHECK_EQ(paired.data<uint32_t>()[r], unpaired.data<uint32_t>()[r]);
+        }
+      }
+    }
+  };
+
+  // Sparse top-k masked rows (odd & even vocab sizes, 1-D, {1, V}, and {4, V}).
+  for (int n : {2, 3, 255, 4097, 16384, 16385}) {
+    std::vector<float> sparse(n, neg_inf);
+    sparse[n - 1] = -2.0f;
+    if (n > 2) {
+      sparse[n / 2] = 0.5f;  // odd middle element / upper-half boundary
+    }
+    if (n > 100) {
+      for (int j = 0; j < 20; ++j) {
+        sparse[(j * 791 + 17) % n] = -3.0f + 0.15f * j;
+      }
+    }
+    check_exact(sparse, Shape{n}, 0x1234u + static_cast<uint64_t>(n));
+    check_exact(sparse, Shape{1, n}, 0x5678u + static_cast<uint64_t>(n));
+  }
+  // Batched {4, 8193} sparse masked logits.
+  {
+    const int B = 4, V = 8193;
+    std::vector<float> batch(B * V, neg_inf);
+    for (int b = 0; b < B; ++b) {
+      for (int j = 0; j < 16; ++j) {
+        batch[b * V + ((b * 997 + j * 313 + 7) % V)] = -2.5f + 0.2f * j;
+      }
+    }
+    check_exact(batch, Shape{B, V}, 0x9988u);
+  }
+  // All -inf row (every chunk hits empty-chunk fast exit -> index 0).
+  check_exact(std::vector<float>(8193, neg_inf), Shape{8193}, 0x42u);
+  // Ties across lower/upper half (+inf and NaN): lowest index must win.
+  {
+    std::vector<float> ties(8193, neg_inf);
+    ties[17] = pos_inf;
+    ties[4096] = pos_inf;
+    ties[7000] = pos_inf;
+    check_exact(ties, Shape{8193}, 0x77u);
+    ties[7001] = qnan;
+    ties[29] = qnan;
+    check_exact(ties, Shape{8193}, 0x88u);
+  }
+  unsetenv("MLX_OMARCHY_CATEGORICAL_FUSED");
+  unsetenv("MLX_OMARCHY_NO_CATEGORICAL_PAIRED");
+}
+
 
 // Reference transcribed from pinned mlx/backend/metal/kernels/quantized.h.
 // This is not an independent M1 execution oracle or the CPU quantizer contract.
