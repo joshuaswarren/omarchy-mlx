@@ -111,6 +111,37 @@ class ValidateTests(unittest.TestCase):
     def test_valid_fixture_passes(self):
         catalog.validate_catalog(VALID)
 
+    def test_over_cap_memory_floor_is_null_with_basis_under_extension(self):
+        # min_mem_gib is capped at 512. An entry whose 1.25x weights floor
+        # exceeds the cap (hy4.1-flash-bf16: 513 GiB) validates only as
+        # min_mem_gib=null, with the basis string under extension where
+        # every sibling entry that documents one carries it (#2796).
+        # smallest weights_bytes whose ceil(w * 1.25 / 2**30) is 513
+        weights_bytes = (512 * 4 * 2**30) // 5 + 1
+        self.assertEqual(-(-weights_bytes * 5 // (4 * 2**30)), 513)
+        self.assertEqual(-(-(weights_bytes - 1) * 5 // (4 * 2**30)), 512)
+        basis = "ceil(weights_bytes * 1.25 / 2**30)"
+        catalog.validate_catalog(catalog_of(entry(
+            id="over-cap-model",
+            memory={"weights_bytes": weights_bytes},
+            capability={"arch": None, "min_mem_gib": None},
+            extension={"min_mem_gib_basis": basis})))
+        # The other spellings of the same floor are rejected.
+        rejects = {
+            "floor spelled out": entry(
+                id="over-cap-model", memory={"weights_bytes": weights_bytes},
+                capability={"arch": None, "min_mem_gib": 513},
+                extension={"min_mem_gib_basis": basis}),
+            "basis under capability": entry(
+                id="over-cap-model", memory={"weights_bytes": weights_bytes},
+                capability={"arch": None, "min_mem_gib": None,
+                            "min_mem_gib_basis": basis}),
+        }
+        for name, rejected in rejects.items():
+            with self.subTest(name):
+                with self.assertRaises(catalog.CatalogError):
+                    catalog.validate_catalog(catalog_of(rejected))
+
     def test_bundled_rejects(self):
         cases = {
             "unknown top key": {**VALID, "extra": 1},
@@ -148,6 +179,13 @@ class ValidateTests(unittest.TestCase):
             "trained not an int": entry(context={"max_tokens": 8192, "trained_tokens": "32k"}),
             "context too large": entry(context={"max_tokens": catalog.MAX_CONTEXT_TOKENS + 1, "trained_tokens": None}),
             "unknown arch": entry(capability={"arch": ["m3"], "min_mem_gib": None}),
+            # The capability allowlist is {arch, min_mem_gib}. #2782 shipped
+            # min_mem_gib_basis under it; every PR's pytest leg failed until
+            # #2796 moved the key under extension.
+            "capability carries the basis key": entry(capability={
+                "arch": None, "min_mem_gib": None,
+                "min_mem_gib_basis": "ceil(weights_bytes * 1.25 / 2^30)"}),
+            "min_mem_gib over the 512 cap": entry(capability={"arch": None, "min_mem_gib": 513}),
             "gen qualified without receipt": entry(qualification={
                 "generation": {"status": "qualified", "receipt": None, "date": "2026-09-20"},
                 "http": {"status": "untested", "receipt": None, "date": None},

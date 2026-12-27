@@ -637,8 +637,11 @@ class BundledDataTests(unittest.TestCase):
             actual = entry["capability"]["min_mem_gib"]
             if expected > 512:
                 # The schema caps min_mem_gib at 512; an over-cap floor must
-                # land as null with the basis under qualification instead.
+                # land as null with its basis string under extension, where
+                # every entry that documents one carries it (#2796).
                 self.assertIsNone(actual, entry["id"])
+                basis = (entry.get("extension") or {}).get("min_mem_gib_basis")
+                self.assertTrue(isinstance(basis, str) and basis, entry["id"])
             else:
                 self.assertEqual(actual, expected, entry["id"])
 
