@@ -86,3 +86,17 @@ Not read at any time: the GPU's own memory accounting. The device reports
 7.55 GiB of device memory (mx.device_info memory_size); why a 1.5 MB request
 is refused at 3.6 to 3.8 GB active with 4.6 to 4.9 GB reported available is
 not isolated.
+
+15:03     before the third 4B attempt (both routes, worker and studio, agree):
+          boot id 11a39461; free -m: total 15460, available 6436 (6545 from the studio); swap used 3100;
+          uptime: load average 2.74, 2.69, 2.62.
+          ps, over 700 MB RSS: 1296227 llama-server (idle-serve) 944848 KB, 1.5 percent CPU;
+                               1540310 darkhorse-daemon 929440 KB, 18.4 percent CPU.
+          The darkhorse llama-server pid 4152076 is gone. GPU lock free; 0 measure holds; 0 GPU queue tickets.
+15:05:03  third 4B attempt start (synchronous): linux/leg3-4b/leg-env.txt has the load (3.19, 2.78, 2.66),
+          holders and temperatures. Same venv recipe as before, rebuilt: wheel sha256 OK against the
+          release SHA256SUMS, provenance verified=match, libmlx.so 8688cbbe73ac0935....
+15:06:19  attempt end: load 2.36, 2.64, 2.62; free -m available 7552. Cell exit 0.
+
+What the three 4B attempts isolate: same wheel, harness commit, model file, boot and cell;
+available memory 4.6 to 4.9 GB with two llama-servers resident -> refusal; 6.4 to 7.5 GB with one -> pass.
