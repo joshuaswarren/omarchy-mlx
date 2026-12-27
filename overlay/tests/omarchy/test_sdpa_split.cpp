@@ -711,7 +711,12 @@ TEST_CASE("split-K decode SDPA default: the part rule and its key thresholds") {
   CHECK_FALSE(omarchy::sdpa_split_default("Apple M2 Max (G14C B1)", 767, 256));
   CHECK(omarchy::sdpa_split_default("Apple M2 Max (G14C B1)", 768, 256));
   CHECK(omarchy::sdpa_split_wide_min_keys("Apple M5 Max (G17C B1)") == 768);
-  // Workgroups that share 8 query heads at width 256: measured on G14C only.
+  // Workgroups that share 8 query heads at width 256: measured on G14C and G13C only.
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M1 Max (G13C C0)", 320) == 4);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M1 Max (G13C C0)", 1024) == 4);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M1 Max (G13C C0)", 1025) == 2);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M1 Max (G13C C0)", 4096) == 2);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M1 Max (G13C C0)", 4097) == 1);
   CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M2 Max (G14C B1)", 768) == 4);
   CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M2 Max (G14C B1)", 2048) == 4);
   CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M2 Max (G14C B1)", 2049) == 2);
