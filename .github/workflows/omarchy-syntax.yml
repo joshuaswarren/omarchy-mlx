@@ -59,6 +59,8 @@ on:
       - 'tests/test_shaderstats_parity.py'
       - 'scripts/ci/spill_occupancy_gate.py'
       - 'tests/test_spill_occupancy_gate.py'
+      - 'receipts/2026-12-17-b60-prefill-xray/cs_shader_stats.txt'
+      - 'receipts/2026-12-21-m1-gdn-scan/shaderdb.log'
       - 'receipts/2026-12-25-g14-spill-occupancy-ci/**'
       - 'scripts/check_compute_kernel_wiring.py'
       - 'tests/test_prefill_decode_kernel_*.py'
@@ -117,11 +119,6 @@ jobs:
         # The parser controls run offline; the anchors run the static
         # fused and quantization gates in subprocesses.
         run: python3 -m unittest discover -s tests -p test_shaderstats_parity.py -v
-      - name: Test the metal-xray spill/occupancy spec suite rules
-        # The suite's own controls, offline against synthetic bundles: a
-        # violating, truncated or foreign-schema bundle fails, a clean one
-        # passes, and the committed receipt bundle itself must always pass.
-        run: python3 -m unittest discover -s tests -p test_spill_occupancy_gate.py -v
       - name: Run the spill/occupancy spec suite against a fresh Coreglass v1 bundle
         # Regenerates receipts/2026-12-25-g14-spill-occupancy-ci/
         # coreglass-v1-bundle.json from the pinned metal-xray/shaderdb

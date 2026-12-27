@@ -12,9 +12,11 @@ name: Kernel numerics spec
 #   numerics spec    Static, seconds, on every pull request and push to
 #                    main: the table satisfies every rule in
 #                    scripts/ci/fused_parity_gate.py, and the gate rejects a
-#                    deliberately broken table.
+#                    deliberately broken table. Also enforce per-shader
+#                    spill and occupancy limits on the pinned captures.
 #   FP16 bit-parity  Builds the differential binaries, runs every lavapipe
-#                    gate, then flips the low mantissa bit of the fused
+#                    gate (including FP16/BF16 rounding against fixed bits),
+#                    then flips the low mantissa bit of the fused
 #                    output in each bit-exact FP16 gate and requires the
 #                    gate to reject it. It runs when the change touches a
 #                    kernel input (scripts/ci/kernel_numerics_scope.py; a
@@ -57,6 +59,8 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -p test_fused_parity_gate.py -v
           python3 -m unittest discover -s tests -p test_kernel_numerics_scope.py -v
+      - name: Check spill-cliff and occupancy ceilings against the bundle and raw shader stats
+        run: python3 tests/test_spill_occupancy_gate.py -v
       - name: Check the fused-kernel parity table
         run: python3 scripts/ci/fused_parity_gate.py check
       - name: Negative control (a broken table must be rejected)
@@ -119,7 +123,8 @@ jobs:
         run: |
           targets="$(python3 scripts/ci/fused_parity_gate.py binaries)"
           echo "targets: $targets"
-          cmake --build .work/build --target $targets
+          read -ra binaries <<< "$targets"
+          cmake --build .work/build --target "${binaries[@]}"
       - name: Select the software Vulkan driver
         # Lavapipe, with the 1024-bit vectors the gate sets, reports 32-lane
         # subgroups so the Apple kernels engage.

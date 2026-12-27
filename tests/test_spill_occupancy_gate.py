@@ -1,9 +1,8 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
 """Offline coverage for the metal-xray spill/occupancy spec suite
-(scripts/ci/spill_occupancy_gate.py): rules only, against synthetic
-Coreglass v1 bundles — plus the committed bundle itself, which must
-always pass and must always carry a spill metric."""
+(scripts/ci/spill_occupancy_gate.py): Coreglass v1 bundle rules and
+per-shader limits on the two raw captures behind the committed bundle."""
 
 import json
 import os
@@ -15,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+import shaderstats  # noqa: E402
 import spill_occupancy_gate as gate  # noqa: E402
 
 GATE = ROOT / "scripts" / "ci" / "spill_occupancy_gate.py"
@@ -132,6 +132,38 @@ class CommittedBundleTests(unittest.TestCase):
         self.assertEqual(doc["schema"], gate.BUNDLE_SCHEMA)
         self.assertTrue(any("spill" in f"{m.get('id')} {m.get('label')}".lower()
                             for m in doc["metrics"]), doc["metrics"])
+
+
+class ShaderCeilingTests(unittest.TestCase):
+    """A ceiling on spill-free share cannot catch more spills or lower occupancy."""
+
+    def capture(self, path, driver, count):
+        records = shaderstats.parse_file(ROOT / "receipts" / path)
+        self.assertEqual([r["driver"] for r in records], [driver] * count, path)
+        shaderstats.summary(records)  # Reject missing or malformed counters.
+        return records
+
+    def test_m1_gdn_scan(self):
+        # Compiler order: GPR pressure limits the number of resident threads.
+        limits = [(201, 512), (183, 576), (55, 1024)]
+        records = self.capture("2026-12-21-m1-gdn-scan/shaderdb.log", "agx", len(limits))
+        for i, (record, (max_gprs, min_threads)) in enumerate(zip(records, limits), 1):
+            with self.subTest(shader=i):
+                self.assertEqual(record["spills_fills"], "0:0")
+                self.assertEqual(record["scratch"], 0)
+                self.assertLessEqual(record["gprs"], max_gprs)
+                self.assertGreaterEqual(record["threads"], min_threads)
+
+    def test_b60_prefill(self):
+        records = self.capture("2026-12-17-b60-prefill-xray/cs_shader_stats.txt", "intel", 23)
+        for i, record in enumerate(records, 1):
+            with self.subTest(shader=i):
+                # Only shaders 8 and 12 have uniform spills in the pinned capture.
+                max_ops = 9 if i in (8, 12) else 0
+                spills, fills = map(int, record["spills_fills"].split(":"))
+                self.assertLessEqual(max(spills, fills), max_ops)
+                self.assertLessEqual(record["scratch_memory_size"], 2048 if max_ops else 0)
+                self.assertLessEqual(record["grf_registers"], 128)
 
 
 class CompareTests(unittest.TestCase):
