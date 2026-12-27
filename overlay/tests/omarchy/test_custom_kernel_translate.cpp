@@ -35,6 +35,8 @@ std::string translation_cache_material_for_test(
 
 namespace {
 
+#include "mlxserve_router_softmax_msl.inc"
+
 std::string translate(const std::string& source, std::size_t output_count = 3) {
   return mlx::core::fast::mlx_omarchy_translate_msl_for_test(
       source, 1, 1, 1, 640, 1, 1, output_count);
@@ -1845,6 +1847,20 @@ int glslc_status(const std::string& glsl, const std::string& tag) {
   return std::system(cmd.c_str());
 }
 } // namespace
+
+TEST_CASE("mlx-serve softmax router translates at E=256 K=8 and 4077 rows") {
+  // Only the first SIMD group reaches the selection barrier.
+  const auto glsl = mlx::core::fast::mlx_omarchy_translate_msl_for_test(
+      mlxserve_router_softmax_msl, 256, 4077, 1, 256, 1, 1, 2);
+  CHECK(glsl.find("controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, "
+                  "gl_StorageSemanticsShared, gl_SemanticsAcquireRelease)") !=
+        std::string::npos);
+  if (glslc_present()) {
+    CHECK(glslc_status(glsl, "mlxserve-router-softmax") == 0);
+  } else {
+    MESSAGE("glslc not found: skipping the compile check");
+  }
+}
 
 TEST_CASE("literal bfloat16_t locals on float-only buffers compile with glslc") {
   // Review finding: the body calls _mlx_bf16_round_trip but nothing declared
