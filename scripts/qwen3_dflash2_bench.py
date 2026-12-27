@@ -14,7 +14,8 @@ prompt's context (every row must agree on the greedy argmax; the bitwise
 logit difference is recorded too, not a defect: batched BF16 GEMM rows are
 not bit-identical to single-row decode), and a 32-token warm-up of every
 arm. The target must be BF16 (the parity bar); --allow-non-bf16 overrides.
-Drafters load with load_dflash2(quant_bits=8, group_size=64).
+Drafters load with load_dflash2(quant_bits=8, group_size=64). Route pins for
+verify-row parity: MLX_OMARCHY_SDPA_SPLIT_ROWS=1 and MLX_OMARCHY_SDPA_ONLINE=0.
 
 Done rules: every drafted run token-identical to plain decode, and every
 verify row's greedy argmax equals single-token decode's. The summary reports
@@ -44,10 +45,10 @@ PROMPTS = {
     "math_chat": "Solve step by step: find all real solutions to x^3 - 6x^2 + 11x - 6 = 0, then compute the sum of squares and sum of cubes of the roots.",
     "chat": "Explain the difference between TCP and UDP in clear practical terms with real-world examples.",
     "repeat_code": (
-        "Continue the repetition pattern exactly, line by line, then explain it in one sentence:\n"
+        "Output the following line exactly 20 times, one per line, with no other text:\n"
         "for i in range(64): acc = (acc * 31 + i) & 0xFFFFFFFF\n"
         "for i in range(64): acc = (acc * 31 + i) & 0xFFFFFFFF\n"
-        "for i in range(64): acc = (acc * 31 + i) &"
+        "for i in range(64)"
     ),
 }
 
@@ -208,9 +209,12 @@ def main():
 
 
 def run(args, trepo, trev, specs, out):
-    # The verify pass runs on the split-rows SDPA route, like speculative_generate_step:
-    # a multi-row verify forward must be bit-equal to decoding the same tokens alone.
+    # Route pins so a multi-row verify forward matches single-row decode on this stack:
+    # split-rows SDPA (as speculative_generate_step sets) and the online single-query
+    # decode SDPA kernel off (its rounding differs from the multi-row route; pilot on
+    # jw16: M=1 x8 vs M=8 argmax diffs 0 with it off, 2-3 with it on).
     os.environ.setdefault("MLX_OMARCHY_SDPA_SPLIT_ROWS", "1")
+    os.environ.setdefault("MLX_OMARCHY_SDPA_ONLINE", "0")
     import mlx.core as mx
     from huggingface_hub import try_to_load_from_cache
     from mlx_lm import utils
@@ -245,7 +249,8 @@ def run(args, trepo, trev, specs, out):
     record(kind="env", mlx=mx.__version__, target=f"{trepo}@{trev}", target_dtype=str(dtype),
            drafters={n: f"{r}@{v}" for n, r, v in specs}, tokens=args.tokens, rounds=args.rounds,
            dflash2_custom_kernels=df2._kernels_enabled(),
-           sdpa_split_rows=os.environ.get("MLX_OMARCHY_SDPA_SPLIT_ROWS"))
+           sdpa_split_rows=os.environ.get("MLX_OMARCHY_SDPA_SPLIT_ROWS"),
+           sdpa_online=os.environ.get("MLX_OMARCHY_SDPA_ONLINE"))
     record(kind="dtype", bf16=is_bf16)
     if not is_bf16 and not args.allow_non_bf16:
         print(f"target dtype is {dtype}, not bfloat16; pass --allow-non-bf16 to measure anyway", file=sys.stderr)
