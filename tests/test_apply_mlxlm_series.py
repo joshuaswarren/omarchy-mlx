@@ -362,6 +362,7 @@ def test_one_run_is_a_fixed_point(tmp_path, version):
     root = _pristine_venv(tmp_path, version)
     pkg = root / "lib" / "python3.11" / "site-packages" / "mlx_lm"
     first = _apply(root)
+    assert first.returncode == 0, first.stdout[-800:] + first.stderr[-800:]
     assert "no qwen4_exp/" not in first.stdout, (
         f"a Qwen4 patcher ran before qwen4_exp was installed on mlx-lm {version}")
     # A no-op patcher is also a fixed point. The vendored Qwen4 model and
@@ -375,6 +376,7 @@ def test_one_run_is_a_fixed_point(tmp_path, version):
     compile(loader, str(pkg / "utils.py"), "exec")
     after_first = _tree_digest(pkg)
     second = _apply(root)
+    assert second.returncode == 0, second.stdout[-800:] + second.stderr[-800:]
     assert "qwen4-loop: loop.py already installed" in second.stdout
     reapplied = re.findall(r"^applied: .*$", second.stdout, re.M)
     assert not reapplied, f"second run re-applied on mlx-lm {version}: {reapplied}"
