@@ -229,13 +229,21 @@ jobs:
             omarchy_vocab_tail_tests omarchy_sdpa_decode_mask_layout_tests \
             omarchy_step_timeline_tests omarchy_step_timeline_eval_tests \
             omarchy_honeykrisp_identity_tests \
-            omarchy_vram_activations_tests omarchy_runtime_tests \
+            omarchy_vram_activations_tests omarchy_runtime_tests omarchy_memory_pool_tests \
             omarchy_sdpa_decode_fused_tests omarchy_sdpa_split_tests omarchy_matmul_family_tests \
             omarchy_reduce_row_tests omarchy_fast_ops_tests \
             omarchy_sg8_prefill_swiglu_tests omarchy_capability_sim_tests \
             omarchy_sdpa_causal_ragged_tests omarchy_sdpa_vjp_window_tests \
             omarchy_conv_gemm_decomp_tests omarchy_quant_dispatch_parity_tests \
             omarchy_linalg_ops_tests
+      - name: Run memory pool accounting tests (software Vulkan)
+        env:
+          MLX_OMARCHY_ALLOW_NON_APPLE: "1"
+        run: |
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          export VK_DRIVER_FILES="${icds[0]}"
+          ctest --test-dir .work/build -R '^omarchy_memory_pool_tests$' --no-tests=error --output-on-failure --timeout 60
       - name: Run the quantization dispatch parity gate (software Vulkan, 120 s budget)
         # One doctest case per table row (affine Q4, affine Q8, dense BF16;
         # both weight layouts; decode and prefill rows). Each case's
