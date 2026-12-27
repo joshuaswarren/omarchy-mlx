@@ -1993,6 +1993,75 @@ void expect_bit_exact(const array& a, const array& b, const Stream& stream) {
 
 } // namespace
 
+TEST_CASE("eager q4 SLC prefetch warms only decode weights inside RMSNorm") {
+  if (!compute_available()) {
+    return;
+  }
+  auto s = gpu_stream();
+  auto& enc = omarchy::get_command_encoder(s);
+  enable_fusion();
+  struct Restore {
+    ~Restore() {
+      unsetenv("MLX_OMARCHY_Q4_SLC_PREFETCH");
+      unsetenv("MLX_OMARCHY_NORM_BF16_VEC4");
+      unsetenv("MLX_OMARCHY_NORM_WG128");
+    }
+  } restore;
+  setenv("MLX_OMARCHY_NORM_BF16_VEC4", "0", 1);
+  setenv("MLX_OMARCHY_NORM_WG128", "0", 1);
+  for (int k : {1024, 2048}) {
+    // A partial final group, then a matrix larger than the 1 MiB budget.
+    auto linear = make_linear(k == 1024 ? 33 : 1025, k, bfloat16, s);
+    for (int rows : {1, 2}) {
+      CAPTURE(k);
+      CAPTURE(rows);
+      auto x = astype(
+          random::normal(Shape{rows, k}, float32, std::nullopt, s), bfloat16, s);
+      auto w = ones({k}, bfloat16, s);
+      eval({x, w});
+      auto run = [&](const char* mode) {
+        setenv("MLX_OMARCHY_Q4_SLC_PREFETCH", mode, 1);
+        auto norm = fast::rms_norm(x, w, 1e-6f, s);
+        auto y = project(norm, linear, s);
+        enc.begin_capture({});
+        y.eval();
+        auto cap = enc.end_capture();
+        enc.synchronize();
+        REQUIRE(cap != nullptr);
+        REQUIRE_EQ(cap->nodes.size(), 2u);
+        const auto& first = cap->nodes.front();
+        const bool warm = rows == 1 && mode[0] == '1';
+        const uint32_t extra = warm ? (k == 1024 ? 2 : 64) : 0;
+        REQUIRE_EQ(first.group_count_x, rows + extra);
+        if (warm) {
+          REQUIRE_EQ(first.binding_count, 5u);
+          CHECK(first.bindings[2].buffer == omarchy::binding(linear.w).buffer);
+          const auto* sink =
+              static_cast<const omarchy::VulkanBuffer*>(first.bindings[4].owner);
+          REQUIRE(sink != nullptr);
+          if (sink->coherent && sink->data) {
+            const uint32_t lanes = extra * 256;
+            REQUIRE(sink->size >= lanes * sizeof(uint32_t));
+            const auto* words = linear.w.data<uint32_t>();
+            std::vector<uint32_t> expected(lanes);
+            for (size_t i = 0; i < std::min<size_t>(linear.w.size(), 1u << 18); ++i) {
+              expected[(i / 4) % lanes] ^= words[i];
+            }
+            CHECK_EQ(
+                std::memcmp(sink->data, expected.data(), lanes * sizeof(uint32_t)),
+                0);
+          }
+        }
+        return std::pair{norm, y};
+      };
+      auto ref = run("0");
+      auto got = run("1");
+      expect_bit_exact(ref.first, got.first, s);
+      expect_bit_exact(ref.second, got.second, s);
+    }
+  }
+}
+
 TEST_CASE("eager q4 decode gemv group folds q/k/v and their biases") {
   if (!compute_available()) {
     return;

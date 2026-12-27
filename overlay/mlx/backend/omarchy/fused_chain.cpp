@@ -1796,6 +1796,7 @@ class RoleMap : public std::unordered_map<std::uintptr_t, V> {
 struct EagerFusionState {
   RoleMap<EagerRole> roles;
   std::unordered_map<std::uintptr_t, FusedChain> chains;
+  std::unordered_map<std::uintptr_t, array> q4_prefetch;
   // Generic elementwise-chain plans index this directly (elem_* roles
   // carry the slot), avoiding per-member map lookups and per-chain
   // node allocation on the eval hot path.
@@ -1937,7 +1938,13 @@ struct EagerFusionState {
   // find() here replaces ~45 per-table probes for roleless nodes.
   TapeIndex<std::uint8_t> role_members;
 
-  void prepare(std::size_t tape_size) {
+  void plan_q4_prefetch(const std::deque<array>& tape);
+
+  void prepare(const std::deque<array>& tape) {
+    const auto tape_size = tape.size();
+    if (env_flag("MLX_OMARCHY_Q4_SLC_PREFETCH")) {
+      plan_q4_prefetch(tape);
+    }
     {
       role_members.prepare(tape_size);
       roles.track_ = &role_members;
@@ -2060,6 +2067,7 @@ struct EagerFusionState {
   void reset() {
     roles.clear();
     chains.clear();
+    q4_prefetch.clear();
     for (auto& chain : elem_chains) {
       chain.reset_for_eval();
     }
@@ -2637,6 +2645,30 @@ std::vector<std::unique_ptr<EagerFusionState>>& fusion_state_pool() {
 
 bool is_op(const array* node, const std::type_info& op) {
   return node && node->has_primitive() && typeid(node->primitive()) == op;
+}
+
+// Bind a ready constant from this eval, never a weight from a cached tape.
+void EagerFusionState::plan_q4_prefetch(const std::deque<array>& tape) {
+  for (const auto& node : tape) {
+    if (!is_op(&node, typeid(QuantizedMatmul)) || node.inputs().size() != 4) {
+      continue;
+    }
+    const auto& norm = node.inputs()[0];
+    const auto& w = node.inputs()[1];
+    if (!is_op(&norm, typeid(fast::RMSNorm)) || norm.dtype() != bfloat16 ||
+        norm.size() != static_cast<size_t>(norm.shape(-1)) ||
+        norm.primitive().stream() != node.primitive().stream() ||
+        w.dtype() != uint32 || w.ndim() != 2 || !w.is_available() ||
+        !w.flags().row_contiguous || w.offset() != 0 || w.size() == 0 ||
+        w.size() % 4 != 0) {
+      continue;
+    }
+    auto [group_size, bits, mode, transpose] =
+        static_cast<const QuantizedMatmul&>(node.primitive()).state();
+    if (transpose && bits == 4 && mode == QuantizationMode::Affine) {
+      q4_prefetch.try_emplace(norm.id(), w);
+    }
+  }
 }
 
 // The normed output a NormApply fold defers: the partial input of a
@@ -6929,7 +6961,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
     pool.pop_back();
   }
   eager_state = state;
-  state->prepare(tape.size());
+  state->prepare(tape);
   std::vector<std::uintptr_t> test_claims;
   test_claims.swap(test_skip_claims);
   for (const std::uintptr_t id : test_claims) {
@@ -6954,7 +6986,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
       }
       ++fold_plan_cache_state().revalidation_fallbacks;
       state->reset();
-      state->prepare(tape.size());
+      state->prepare(tape);
     }
     ++fold_plan_cache_state().misses;
     cache_status = "miss";
@@ -18622,6 +18654,14 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
     eager_state->chains.erase(chain_it);
   }
   return true;
+}
+
+const array* q4_prefetch_weight(const array& norm) {
+  if (!eager_state || eager_state->q4_prefetch.empty()) {
+    return nullptr;
+  }
+  auto it = eager_state->q4_prefetch.find(norm.id());
+  return it == eager_state->q4_prefetch.end() ? nullptr : &it->second;
 }
 
 std::optional<array> peek_unit_weight(const array& weight) {

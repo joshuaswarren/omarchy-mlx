@@ -78,6 +78,9 @@ function(omarchy_shader name source)
   set(output_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
   set(spirv "${output_dir}/${name}.spv")
   set(header "${output_dir}/${name}.h")
+  if("-DQ4_SLC_PREFETCH=1" IN_LIST ARGN)
+    set(prefetch_header "${CMAKE_CURRENT_SOURCE_DIR}/shaders/q4_slc_prefetch.h")
+  endif()
   if(OMARCHY_GLSLC)
     add_custom_command(
       OUTPUT "${spirv}"
@@ -88,6 +91,7 @@ function(omarchy_shader name source)
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_trig.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_half.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/inkling_sum_sq.h"
+              ${prefetch_header}
       VERBATIM)
   else()
     add_custom_command(
@@ -99,6 +103,7 @@ function(omarchy_shader name source)
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_trig.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_half.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/inkling_sum_sq.h"
+              ${prefetch_header}
       VERBATIM)
   endif()
   add_custom_command(
@@ -2040,6 +2045,8 @@ omarchy_shader(fast_rms_norm_f16_sg shaders/fast_rms_norm_f16_sg.comp)
 omarchy_shader(fast_add_rms_norm_f16_sg shaders/fast_add_rms_norm_f16_sg.comp)
 omarchy_shader(fast_add_rms_norm_bf16_sg shaders/fast_add_rms_norm_bf16_sg.comp)
 omarchy_shader(fast_rms_norm_apple_bf16 shaders/fast_norm_apple.comp -DUSE_BF16=1)
+omarchy_shader(fast_rms_norm_bf16_q4_slc shaders/fast_norm.comp -DUSE_BF16=1 -DQ4_SLC_PREFETCH=1)
+omarchy_shader(fast_rms_norm_apple_bf16_q4_slc shaders/fast_norm_apple.comp -DUSE_BF16=1 -DQ4_SLC_PREFETCH=1)
 omarchy_shader(fast_rms_norm_pair128_bf16 shaders/fast_rms_norm_pair128.comp)
 omarchy_shader(fast_rms_norm_apple_bf16_wg128 shaders/fast_norm_apple.comp -DUSE_BF16=1 -DNORM_WG=128)
 omarchy_shader(fast_add_norm_apple_bf16 shaders/fast_add_norm_apple.comp -DUSE_BF16=1)

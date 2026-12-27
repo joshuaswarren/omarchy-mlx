@@ -14,6 +14,9 @@
 // broadcasts to every column. eps arrives in params.alpha.
 
 #version 460
+#ifdef Q4_SLC_PREFETCH
+#extension GL_GOOGLE_include_directive : require
+#endif
 
 #ifdef USE_FP16
 #extension GL_EXT_shader_16bit_storage : require
@@ -79,7 +82,17 @@ layout(push_constant) uniform Params {
 
 shared float block_values[256];
 
+#ifdef Q4_SLC_PREFETCH
+#include "q4_slc_prefetch.h"
+#endif
+
 void main() {
+#ifdef Q4_SLC_PREFETCH
+  if (gl_WorkGroupID.x >= params.output_size) {
+    prefetch_q4();
+    return;
+  }
+#endif
   uint thread = gl_LocalInvocationID.x;
   uint row_length = params.reduce_size;
   float eps = params.alpha;

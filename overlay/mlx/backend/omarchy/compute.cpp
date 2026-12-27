@@ -1502,6 +1502,8 @@
 #include "fast_rms_norm_f16.h"
 #include "fast_rms_norm_bf16.h"
 #include "fast_rms_norm_apple_bf16.h"
+#include "fast_rms_norm_bf16_q4_slc.h"
+#include "fast_rms_norm_apple_bf16_q4_slc.h"
 #include "fast_rms_norm_pair128_bf16.h"
 #include "fast_rms_norm_apple_bf16_wg128.h"
 #include "fast_add_norm_apple_bf16.h"
@@ -2356,6 +2358,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::FastRopeNormPairSg128BF16:
     case ComputeKernel::FastRopeNormSg128BF16:
     case ComputeKernel::FastRmsNormAppleBF16:
+    case ComputeKernel::FastRmsNormAppleBF16Q4Slc:
     case ComputeKernel::FastAddRmsNormAppleBF16:
     case ComputeKernel::FastAddRmsNormBF16Vec4:
     case ComputeKernel::FastRmsNormBF16Vec4:
@@ -3486,6 +3489,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {fast_rms_norm_bf16, fast_rms_norm_bf16_size};
     case ComputeKernel::FastRmsNormAppleBF16:
       return {fast_rms_norm_apple_bf16, fast_rms_norm_apple_bf16_size};
+    case ComputeKernel::FastRmsNormBF16Q4Slc:
+      return {fast_rms_norm_bf16_q4_slc, fast_rms_norm_bf16_q4_slc_size};
+    case ComputeKernel::FastRmsNormAppleBF16Q4Slc:
+      return {fast_rms_norm_apple_bf16_q4_slc, fast_rms_norm_apple_bf16_q4_slc_size};
     case ComputeKernel::FastRmsNormPair128BF16:
       return {fast_rms_norm_pair128_bf16, fast_rms_norm_pair128_bf16_size};
     case ComputeKernel::FastRmsNormAppleBF16WG128:

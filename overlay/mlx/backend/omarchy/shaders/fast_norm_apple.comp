@@ -24,6 +24,9 @@
 // prevents implicit FMA in sum-of-squares.
 
 #version 460
+#ifdef Q4_SLC_PREFETCH
+#extension GL_GOOGLE_include_directive : require
+#endif
 
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -155,7 +158,17 @@ float apply_norm_weight(float val, float norm, float weight) {
   return res;
 }
 
+#ifdef Q4_SLC_PREFETCH
+#include "q4_slc_prefetch.h"
+#endif
+
 void main() {
+#ifdef Q4_SLC_PREFETCH
+  if (gl_WorkGroupID.x >= params.output_size) {
+    prefetch_q4();
+    return;
+  }
+#endif
   uint thread = gl_LocalInvocationID.x;
   uint sub_id = thread / SIMD;     // 0..NSUB-1
   uint lane = thread % SIMD;       // 0..31

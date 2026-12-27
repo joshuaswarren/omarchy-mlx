@@ -33718,6 +33718,29 @@ void RMSNorm::eval_gpu(
           omarchy::kMaxComputeGroupCountX);
     }
   }
+  using K = omarchy::ComputeKernel;
+  if (kernel == K::FastRmsNormBF16 || kernel == K::FastRmsNormAppleBF16) {
+    const auto* next = omarchy::q4_prefetch_weight(out);
+    if (next && encoder.device().compute().binding_limit() >= 5 &&
+        binding(*next).range <= encoder.device().capabilities().max_storage_buffer_range) {
+      // LFM3's norm budget: up to 1 MiB, 16 KiB per extra workgroup.
+      params.aux_size = std::min<size_t>(next->nbytes(), 1u << 20) / 16;
+      const uint32_t groups = (params.aux_size + 1023u) / 1024u;
+      array sink(Shape{static_cast<int>(groups * 256u)}, uint32, nullptr, {});
+      sink.set_data(allocate_omarchy(sink.nbytes()));
+      encoder.add_temporary(sink);
+      encoder.add_temporary(*next);
+      std::array<omarchy::ComputeBinding, 5> pf_bindings{
+          bindings[0], bindings[1], binding(*next), bindings[3], binding(sink)};
+      encoder.dispatch_compute(
+          kernel == K::FastRmsNormBF16 ? K::FastRmsNormBF16Q4Slc
+                                       : K::FastRmsNormAppleBF16Q4Slc,
+          pf_bindings,
+          params,
+          dispatch_groups + groups);
+      return;
+    }
+  }
   encoder.dispatch_compute(
       kernel,
       bindings,

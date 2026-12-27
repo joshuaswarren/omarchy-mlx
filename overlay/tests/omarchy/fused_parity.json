@@ -90,6 +90,12 @@
         "FastRopeNormBF16W128"
       ]
     },
+    "rms-q4-slc": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 SLC prefetch warms only decode weights inside RMSNorm",
+      "kernels": ["FastRmsNormBF16Q4Slc"],
+      "kernels_admission": {"FastRmsNormAppleBF16Q4Slc": "FastRmsNormAppleBF16"}
+    },
     "gemv-rope-epi": {
       "binary": "omarchy_fused_chain_tests",
       "case": "rope-epi member tail is bit-exact across rows and heads",
