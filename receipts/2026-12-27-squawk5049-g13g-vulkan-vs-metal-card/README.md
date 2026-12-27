@@ -109,6 +109,23 @@ ssh <mac> 'touch ~/w7k-window-done'
 
 `metal-leg.sh` fetches `scripts/m3_macos_baseline.py` at the same commit by
 sha256, builds a venv with stock `mlx==0.32.4` and `mlx-lm==0.31.3`, runs the
-same two cells and prints a base64 archive of the cell files. Pair the two
-sides with `scripts/m3_compare_card.py --linux ... --macos ...`; it refuses
-unless model revision, prompt, decode budget and greedy ids agree.
+same two cells and prints a base64 archive of the cell files
+(`decode-<model>-512.json`, `prefill-<model>-512.json`).
+
+Pair the sides in three commands. The Vulkan leg writes one card-row file, so
+first split it into the twin's per-cell files with `cardrow_to_cells.py`
+(fields are copied, nothing is recomputed):
+
+```
+python3 cardrow_to_cells.py cells linux/leg1/cardrow-2b-ctx512.json
+python3 scripts/m3_compare_card.py --chip "13-inch M1 (G13G)" \
+    --linux cells/decode-2b-512.json cells/prefill-2b-512.json \
+    --macos <macos out>/decode-2b-512.json <macos out>/prefill-2b-512.json
+```
+
+`m3_compare_card.py` refuses the whole pair unless model revision, prompt,
+decode budget, warm-ups and greedy ids agree, then prints `bench-rows.tsv`
+lines. Checked on this receipt: the split cells load, a macOS cell with 64
+decode tokens is refused (`decode_tokens differs (128 vs 64)`) and one with
+other greedy ids is refused (`output SHA parity broken`). No Metal cell has
+gone through it yet.
