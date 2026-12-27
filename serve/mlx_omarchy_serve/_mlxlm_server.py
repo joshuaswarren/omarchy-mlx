@@ -31,6 +31,7 @@ of silently dropping the cap.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import inspect
 import json
@@ -40,6 +41,7 @@ import stat
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 
 # PAR-32: prevent OpenBLAS worker threads from spinning CPU (~9.5% on Apple
@@ -59,6 +61,7 @@ UNPINNED_ENV = "MLX_OMARCHY_ALLOW_UNPINNED_MLXLM"
 STAMP_ENV = "MLX_OMARCHY_ALLOW_SERVE_DRIFT"
 STAMP_FILE = ".build-commit"  # written by install.sh next to this module
 SUPPORTED_MLXLM_VERSIONS = ("0.31.3",)
+THERMAL_STEP_ENV = "MLX_OMARCHY_THERMAL_STEP"  # 0 keeps the admitted chunk when the SoC is hot
 
 
 def _wheel_commit(version: str | None) -> str | None:
@@ -571,6 +574,63 @@ def install_ready_weights(server_module) -> None:
     provider._load = load_all
 
 
+def _thermal():
+    try:
+        from . import thermal
+    except ImportError:
+        import thermal
+    return thermal
+
+
+def install_thermal_step(server_module) -> None:
+    """Halve the prefill chunk per request while SoC thermal pressure is
+    over the threshold (thermal.py); back to the admitted size below it.
+
+    mlx-lm reads the chunk from two places: the single stream takes
+    cli_args.prefill_step_size on every request, the batch generator keeps
+    the instance attribute it was built with (copied into each batch). Both
+    are set at tokenization, the last project-owned point before the prefill
+    loop runs. The admitted size is recorded once, so a hot run never
+    compounds. Kill switch MLX_OMARCHY_THERMAL_STEP=0.
+    """
+    generator = getattr(server_module, "ResponseGenerator", None)
+    if generator is None:
+        return  # stub servers (tests) have no generator surface
+    original = getattr(generator, "_tokenize", None)
+    if not callable(original) or getattr(original, "_omarchy_thermal_step", False):
+        return
+    enabled = os.environ.get(THERMAL_STEP_ENV, "").lower() not in ("0", "off", "false", "no")
+    state = {"admitted": None, "batch": None}
+    real_batch = getattr(server_module, "BatchGenerator", None)
+    if real_batch is not None and not getattr(real_batch, "_omarchy_thermal_step", False):
+        class _ThermalBatchGenerator(real_batch):
+            _omarchy_thermal_step = True
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                state["batch"] = weakref.ref(self)  # upstream keeps one live per model; never pin a swapped-out one
+
+        server_module.BatchGenerator = _ThermalBatchGenerator
+
+    @functools.wraps(original)
+    def _tokenize(self, tokenizer, request, args):
+        cli = getattr(self, "cli_args", None)  # stub generators carry none
+        if cli is not None and state["admitted"] is None:
+            state["admitted"] = getattr(cli, "prefill_step_size", None)
+        step = state["admitted"]
+        if enabled and isinstance(step, int) and step > 0:
+            thermal = _thermal()
+            step = thermal.step_cap(step, thermal.read_sample().pressure)
+            cli.prefill_step_size = step
+            batch = state["batch"]() if state["batch"] is not None else None
+            if batch is not None:
+                batch.prefill_step_size = step
+        return original(self, tokenizer, request, args)
+
+    _tokenize._omarchy_thermal_step = True  # noqa: B010 - guard flag
+    generator._tokenize = _tokenize
+
+
 def install_health_route(server_module) -> None:
     """GET /health with per-model queue depth and decode tok/s p50 (R71).
 
@@ -665,6 +725,7 @@ def install_health_route(server_module) -> None:
                         window = sorted(tracker["tps_window"])
                         in_flight = tracker["in_flight"]
                     p50 = window[len(window) // 2] if window else 0.0
+                    sample = _thermal().read_sample()
                     payload = {
                         "status": "ok",
                         "ready": getattr(
@@ -674,6 +735,10 @@ def install_health_route(server_module) -> None:
                         "queue_depth": in_flight,
                         "decode_tok_s_p50": round(p50, 2),
                         "samples": len(window),
+                        "thermal": dataclasses.asdict(sample),
+                        "prefill_step": getattr(
+                            getattr(self.response_generator, "cli_args", None),
+                            "prefill_step_size", None),
                     }
                     raw = json.dumps(payload).encode("utf-8")
                     self._set_completion_headers(200)
@@ -1382,6 +1447,9 @@ def main() -> None:
     except Exception as exc:
         print(f"warning: w8a8 prefill shadow hook unavailable: {exc}", file=sys.stderr)
     install(server_module, limit, trained=trained)
+    # Before the yield gate, so the gate's proxy delegates to the tracked
+    # batch generator whose chunk this hook sets per request.
+    install_thermal_step(server_module)
     gate = None
     if getattr(server_module, "BatchGenerator", None) is not None and getattr(server_module, "_run_http_server", None) is not None:
         gate = YieldGate()
