@@ -21,7 +21,7 @@ per run. Runner `scripts/wheel_card_row.py --installed` at
 |---|---|---|---|---|---|
 | Qwen3.8-2B-mlx-4Bit (`0867d98b`) | Vulkan, this run | **47.65** (47.03 to 48.19) | **565.35** (563.30 to 566.14) | 1 + 5 | `697272134f42` |
 | Qwen3.8-2B-mlx-4Bit (`0867d98b`) | Metal, 2026-11-27 | 49.062 | 347.333 | 25 | n/a in this tree |
-| Qwen3-4B-Instruct-2507-4bit (`50d42775`) | Vulkan, this run | failed (below) | failed | 2 attempts | n/a |
+| Qwen3-4B-Instruct-2507-4bit (`50d42775`) | Vulkan, this run | **22.06** (21.52 to 22.24) | **237.12** (236.27 to 237.59) | 1 + 5, third attempt | `efb521ae04af` |
 | Qwen3-4B-Instruct-2507-4bit (`50d42775`) | Metal, 2026-11-27 | 23.172 | 170.024 | 25 | n/a in this tree |
 
 Vulkan against the macOS cell for the 2B: decode 47.65 / 49.062 = **97.1%**,
@@ -32,36 +32,54 @@ prefill `3fdba35f04dc8c462986c992bcf875546257113072a909c162f7e470e581e278`).
 The decode digest is the one the 40 G13G legs of the 2026-11-28 resnorm
 receipt produced for this cell (`receipts/2026-11-28-g13g-resnorm.md`).
 
-For the same machine and cell, the 2026-11-27 Linux row measured 52.310
-decode and 517.584 prefill tok/s (25 runs, wheel `d56f6af03f`, lab Mesa
-package `53ad9af196f5`). Today's decode is 9% below that row and prefill 9%
-above. The driver differs (today the system Mesa `bd50f40123`) and the host
-was above its quiet target; the cause is not isolated.
+Vulkan against the macOS cell for the 4B: decode 22.06 / 23.172 = **95.2%**,
+prefill 237.12 / 170.024 = **139.5%**. Spread over the 5 timed runs: decode
+3.3%, prefill 0.6%. All 5 greedy outputs are identical within each mode. The
+decode digest is `efb521ae04afaad6f2309bc14d21462c72f0a5c836832c1a18d4ddb439e7c7f9`,
+the one the 2026-11-28 resnorm receipt records for the 4B cell. The prefill
+cell hashes a single argmax token, id 13 for both models, so both prefill
+digests read `3fdba35f...`.
+
+For the same machine and cell, the 2026-11-27 Linux rows measured 52.310
+decode and 517.584 prefill tok/s for the 2B and 24.374 and 231.646 for the 4B
+(25 runs, wheel `d56f6af03f`, lab Mesa package `53ad9af196f5`). Today's decode
+is 9% below those rows for the 2B and 9.5% for the 4B; prefill is 9% above
+for the 2B and 2.4% for the 4B. The driver differs (today the system Mesa
+`bd50f40123`) and the host was above its quiet target; the cause is not
+isolated.
 
 Card row as `wheel_card_row.py` prints it with the macOS columns filled:
 
 | Machine | Model | ctx | Vulkan | Vulkan prefill | macOS | macOS prefill | share | runs | digest | Mesa |
 |---|---|---|---|---|---|---|---|---|---|---|
 | 13-inch M1 MacBook Pro (8-core GPU) | `SiddhJagani/Qwen3.8-2B-mlx-4Bit` (`0867d98b`) | 512 | 47.65 tok/s | 565.35 tok/s | 49.06 tok/s | 347.33 tok/s | 97.1% | 5 timed / 5+1 runs | `697272134f42` | `bd50f40123` |
+| 13-inch M1 MacBook Pro (8-core GPU) | `mlx-community/Qwen3-4B-Instruct-2507-4bit` (`50d42775`) | 512 | 22.06 tok/s | 237.12 tok/s | 23.17 tok/s | 170.02 tok/s | 95.2% | 5 timed / 5+1 runs | `efb521ae04af` | `bd50f40123` |
 
-## The 4B cell
+## The 4B cell: two refusals, then a pass
 
-Both Vulkan attempts stopped in the first decode step, at the 512-token
-prompt prefill:
+The first two Vulkan attempts (13:11Z and 13:18Z) stopped in the first decode
+step, at the 512-token prompt prefill:
 
 ```
 RuntimeError: [omarchy] vkAllocateMemory failed: VK_ERROR_OUT_OF_DEVICE_MEMORY
 (request=1572864 bytes; active=3574169600 quarantined=0 bytes; cache released)
 ```
 
-The second attempt (7 minutes later) failed with the same error at
-`active=3767083008`. The allocator had already fallen back to the
-host-visible heap, waited for completions and released its buffer caches
-(`overlay/mlx/backend/omarchy/allocator.cpp`). The host reports 7.55 GiB of
-device memory. At both attempts 4.6 to 4.9 GB of system memory was available
-while two llama-server processes (RSS 1.0 GB and 2.7 to 3.6 GB, both on CPU,
-neither holding the render node) and the desktop were resident. The cause of
-the refusal was not isolated. There is no Vulkan 4B number from this run.
+The second failed with the same error at `active=3767083008`. The allocator
+had already fallen back to the host-visible heap, waited for completions and
+released its buffer caches (`overlay/mlx/backend/omarchy/allocator.cpp`). At
+both attempts 4.6 to 4.9 GB of system memory was available while two
+llama-server processes (RSS 1.0 GB and 2.7 to 3.6 GB, both on CPU, neither
+holding the render node) and the desktop were resident.
+
+The third attempt (15:05:03Z) completed: decode 22.06 tok/s, prefill 237.12
+tok/s, five identical greedy outputs per mode. Same wheel (the same
+`libmlx.so` bytes), venv recipe, harness commit, model file, boot and cell;
+the one change on the host is that the larger llama-server (darkhorse's CPU
+engine) had exited. Available memory was
+6.4 GB at the start and 7.5 GB after, against 4.6 to 4.9 GB during the
+refusals. The refusal is host memory pressure from the resident engines on a
+16 GB machine, not the cell: the 4B card cell needs about 6 GB free.
 
 ## Conditions of the Vulkan leg
 
@@ -70,13 +88,13 @@ the refusal was not isolated. There is no Vulkan 4B number from this run.
 | Host | 13-inch M1 (G13G B1), 8 GPU cores, 15 GB, Linux 7.3.0-6-1-ARCH, up 10 days |
 | Driver | Mesa 27.0.0-devel Borealis, git `bd50f40123` (system package `mesa-aurora 26.3.0_devel.20261201`), system aurora ICD, Vulkan 1.4.370; not the qualified pin `53ad9af196f5` the 2026-11-27 Linux rows used |
 | Firmware | not captured: the Vulkan device reports no firmware identity |
-| Model files | 2B `model.safetensors` sha256 `b0d5de688567bf4acd5e421027acd410dabcdc255a5bd46fdbf06c75dc2e6863`, 4B `model.safetensors` sha256 `2a73c6c248601ab904e035548abd8e6abb65ea27dcb5f342fb0a8910eb44173f` (the Hub's LFS blob ids of the pinned revisions) |
+| Model files | 2B `model.safetensors` sha256 `b0d5de688567bf4acd5e421027acd410dabcdc255a5bd46fdbf06c75dc2e6863` (1,059,404,429 bytes), 4B `model.safetensors` sha256 `2a73c6c248601ab904e035548abd8e6abb65ea27dcb5f342fb0a8910eb44173f` (2,263,022,417 bytes): the Hub's LFS oids at the pinned revisions, confirmed against the Hub API on 2026-12-27. A local Hub cache may store the same bytes under another name, so read the hash from the Hub, not from a cache file name |
 | Wheel | `mlx_omarchy-0.32.4.dev202612181529+850e994a-cp314-cp314-linux_aarch64.whl`, release v0.7.57, sha256 checked against the release `SHA256SUMS` |
 | Loaded binaries | `libmlx.so` `8688cbbe73ac0935...`, `core.cpython-314-aarch64-linux-gnu.so` `bb56eabc4725e0fe...`; `mlx_provenance.py` `verified=match` |
 | mlx-lm | 0.31.3 with the installer's vendored serve patches (`scripts/apply-mlx-lm-patches.sh`, series `patches`), transformers 5.16.1 |
 | Environment | `MLX_OMARCHY_DEFER_TOKENS=0`, no other `MLX_OMARCHY*` or `VK_*` variable |
 | Governor | schedutil, power profile balanced |
-| Load | 1-minute load average 2.65 at the start and 3.56 at the end (2.35 and 2.91 for the retry), above the 0.5 quiet target, so the numbers may be low |
+| Load | 1-minute load average 2.65 at the start and 3.56 at the end for the 2B leg (2.35 and 2.91 for the first 4B retry, 3.19 and 2.36 for the 4B run that completed), above the 0.5 quiet target, so the numbers may be low |
 | GPU sharing | render-node holders at start and end are the desktop session only (Hyprland, quickshell, Xwayland); no other GPU process appeared |
 | Temperatures | 32 to 49 C |
 | Lock | `/tmp/m1-gpu.lock` held for the whole leg, inside a live ssh session |
@@ -89,7 +107,9 @@ pair.
 
 Raw Linux output. `linux/leg1/` holds the measured leg (`leg-env.txt`,
 `provenance.txt`, `card-2b-ctx512.log`) and the first 4B attempt
-(`card-4b-ctx512.log`); `linux/leg2-4b-retry/` holds the retry.
+(`card-4b-ctx512.log`); `linux/leg2-4b-retry/` holds the second 4B attempt;
+`linux/leg3-4b/` holds the 4B run that completed (`cardrow-4b-ctx512.json`,
+`leg-env.txt`, `provenance.txt`, `card-4b-ctx512.log`).
 `linux/leg1/attempt-1303Z-detached-killed.log` is the console of an earlier,
 detached attempt at 13:03Z that the host's orphan-lock sweep ended after the
 model fetch; it carries no numbers, and its high 1-minute load is this lane's
