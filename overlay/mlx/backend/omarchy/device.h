@@ -4023,11 +4023,16 @@ inline uint32_t sdpa_split_pv_wide_max_workgroups(const std::string& device_name
 }
 
 // Workgroups per key-value head and block in the split-K pass 1 at head width 256 with 8 query heads per key-value head (Qwen4): 1, 2, 4 or 8, each
-// with 8, 4, 2 or 1 of the query heads. Same bits for every value. MLX_OMARCHY_SDPA_SPLIT_SHARE sets it; any other value means 1.
-inline uint32_t sdpa_split_head_share() {
-  const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_SHARE");
-  const uint32_t share = env == nullptr ? 1u : static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
-  return share == 2u || share == 4u || share == 8u ? share : 1u;
+// with 8, 4, 2 or 1 of the query heads. Same bits for every value. MLX_OMARCHY_SDPA_SPLIT_SHARE overrides it; any other value means 1.
+//   G14C (Apple M2 Max), both passes, 16 query and 2 key-value heads: 4 is 1.65x at 768 keys, 1.66x at 1024, 1.49x at 1536 and 1.37x at 2048; 2 is
+//   1.23x at 3072 and 1.17x at 4096; at 8192 keys the repeated K and V reads make every share slower (receipts/2026-12-26-g14c-sdpa-r8-head-share).
+inline uint32_t sdpa_split_head_share(const std::string& device_name, uint32_t k_len) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_SDPA_SPLIT_SHARE")) {
+    const uint32_t share = static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
+    return share == 2u || share == 4u || share == 8u ? share : 1u;
+  }
+  if (device_name.find("G14C") != std::string::npos) return k_len <= 2048u ? 4u : k_len <= 4096u ? 2u : 1u;
+  return 1u;
 }
 
 inline bool sdpa_split_pv_wide(int head_dim, uint32_t group, uint32_t kv_heads, int pv_env, uint32_t k_len, const std::string& device_name,

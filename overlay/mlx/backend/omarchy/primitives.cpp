@@ -38280,7 +38280,9 @@ void ScaledDotProductAttention::eval_gpu(
           split_p1 = omarchy::ComputeKernel::SdpaDecodeSplitP1R7BF16Hd128;
         }
         // Eight query heads in one workgroup leave most cores idle on a short cache; share them out.
-        const uint32_t split_share = split_bf16 && split_wide && split_group == 8u ? omarchy::sdpa_split_head_share() : 1u;
+        const uint32_t split_share = split_bf16 && split_wide && split_group == 8u
+            ? omarchy::sdpa_split_head_share(decode_caps.device_name, static_cast<uint32_t>(k_len))
+            : 1u;
         if (split_share > 1u) {
           split_p1 = split_share == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitP1R8By4BF16Hd256
               : split_share == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitP1R8By2BF16Hd256
