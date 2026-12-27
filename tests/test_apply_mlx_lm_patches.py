@@ -64,6 +64,11 @@ def make_fixture(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
         shutil.copy(REPO / "scripts" / module, installer_dir)
     shutil.copy(REPO / "scripts" / "install-vendored-mlx-lm-models.sh",
                 installer_dir / "install-vendored-mlx-lm-models.sh")
+    # Both series install the disk prompt cache alongside mlx_lm.
+    package = root / "omarchy_mlx"
+    package.mkdir()
+    for module in ("__init__.py", "kv_hot_cold.py", "prefix_kv.py"):
+        shutil.copy(REPO / "omarchy_mlx" / module, package)
     shutil.copy(REPO / "scripts" / "apply-mlx-lm-patches.sh", root / "apply.sh")
     return root / "venv", root / "apply.sh"
 
