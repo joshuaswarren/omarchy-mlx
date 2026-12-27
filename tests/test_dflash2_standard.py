@@ -98,6 +98,9 @@ class TestStandardTargetContract:
         assert "model.make_cache()" not in src
         assert "make_prompt_cache(model)" in src
         assert "MLX_OMARCHY_SDPA_SPLIT_ROWS" in src
+        # Verify rows need full logits: the qwen3 last-logits patch trims a
+        # cached forward to its final row unless MLX_OMARCHY_FULL_LOGITS=1.
+        assert 'os.environ["MLX_OMARCHY_FULL_LOGITS"] = "1"' in src
 
     def test_qwen3_speculators_config_maps_to_the_nested_schema(self) -> None:
         with _stubbed_dflash2(_extract_added_file(PATCH_031)) as mod:
@@ -159,6 +162,20 @@ import mlx_lm.omarchy_maya as maya
 from mlx_lm.models.cache import make_prompt_cache
 from mlx_lm.models.inkling2 import dflash2 as df2
 from mlx_lm.models.llama import Model, ModelArgs
+
+# Mirror the qwen3 last-logits patch on the toy: a cached forward returns only
+# its final row unless MLX_OMARCHY_FULL_LOGITS=1.
+_orig_call = Model.__call__
+
+
+def _call(self, inputs, cache=None, input_embeddings=None):
+    out = _orig_call(self, inputs, cache=cache, input_embeddings=input_embeddings)
+    if cache is not None and os.environ.get("MLX_OMARCHY_FULL_LOGITS", "") != "1":
+        out = out[:, -1:, :]
+    return out
+
+
+Model.__call__ = _call
 
 
 def build(seed=0):
@@ -285,12 +302,14 @@ print("suffix ok", counter["proposed"], drafted)
 
 # Capture: taps are the embedding output and the head input; close() restores.
 cap = df2._StandardCapture(model, {0, 1})
+os.environ["MLX_OMARCHY_FULL_LOGITS"] = "1"
 try:
     cap.begin()
     logits = model(prompt[None], cache=make_prompt_cache(model))
     raw = cap.end()
 finally:
     cap.close()
+    del os.environ["MLX_OMARCHY_FULL_LOGITS"]
 assert len(raw) == 3, len(raw)
 assert mx.array_equal(raw[0], model.model.embed_tokens(prompt)[None]), "tap 0 is not the embedding output"
 assert raw[1].shape == (1, prompt.shape[0], 32) and raw[2].shape == (1, prompt.shape[0], 32)

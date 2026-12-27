@@ -312,7 +312,18 @@ def run(args, trepo, trev, specs, out):
             mx.eval(row)
             one.append(row)
         one = mx.stack(one)
-        many = model(mx.array([nxt]), cache=c8)[0]
+        # Full verify logits: the qwen3 last-logits patch trims a cached forward
+        # to its final row unless MLX_OMARCHY_FULL_LOGITS=1 (as the generator's
+        # verify pass sets).
+        saved_full = os.environ.get("MLX_OMARCHY_FULL_LOGITS")
+        os.environ["MLX_OMARCHY_FULL_LOGITS"] = "1"
+        try:
+            many = model(mx.array([nxt]), cache=c8)[0]
+        finally:
+            if saved_full is None:
+                os.environ.pop("MLX_OMARCHY_FULL_LOGITS", None)
+            else:
+                os.environ["MLX_OMARCHY_FULL_LOGITS"] = saved_full
         view = mx.uint16 if one.dtype in (mx.bfloat16, mx.float16) else mx.uint32
         record(kind="row_exact", prompt=p,
                m1_vs_m8_bit_diffs=int((one.view(view) != many.view(view)).sum().item()),

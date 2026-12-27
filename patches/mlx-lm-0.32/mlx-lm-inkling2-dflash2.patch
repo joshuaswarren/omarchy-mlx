@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1464 @@
+@@ -0,0 +1,1484 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter.
@@ -1389,7 +1389,27 @@ index 0000000..1111111 100644
 +                    [mx.array([anchor], dtype=mx.uint32), da.astype(mx.uint32)]
 +                )
 +                _conv_capture(True)
-+                logits, taps = _run(ver)
++                # Full verify logits: the last-logits patches (qwen3 / qwen3_5
++                # families) trim a cached forward to its final row, and a
++                # verify pass scores every drafted position. MLX_OMARCHY_QMV_SMALL_T
++                # mirrors speculative_generate_step's verify preamble (4-bit
++                # targets take the batch-shared GEMV rows that route).
++                saved_full = os.environ.get("MLX_OMARCHY_FULL_LOGITS")
++                saved_qmv = os.environ.get("MLX_OMARCHY_QMV_SMALL_T")
++                os.environ["MLX_OMARCHY_FULL_LOGITS"] = "1"
++                if saved_qmv is None:
++                    os.environ["MLX_OMARCHY_QMV_SMALL_T"] = str(min(b, 8))
++                try:
++                    logits, taps = _run(ver)
++                finally:
++                    if saved_full is None:
++                        os.environ.pop("MLX_OMARCHY_FULL_LOGITS", None)
++                    else:
++                        os.environ["MLX_OMARCHY_FULL_LOGITS"] = saved_full
++                    if saved_qmv is None:
++                        os.environ.pop("MLX_OMARCHY_QMV_SMALL_T", None)
++                    else:
++                        os.environ["MLX_OMARCHY_QMV_SMALL_T"] = saved_qmv
 +                _conv_capture(False)
 +
 +                if is_greedy and not logits_processors:
