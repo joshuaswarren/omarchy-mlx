@@ -855,16 +855,15 @@
              keys,
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -21,6 +21,8 @@
+@@ -21,6 +21,7 @@
  
  from .generate_utils import BatchCounters, BatchCountersSnapshot, BatchStats
  from .models.cache import (
-+    BatchKVCache,
 +    BatchQuantizedKVCache,
      CacheList,
      RotatingKVCache,
      KVCache,
-@@ -300,6 +302,279 @@
+@@ -300,6 +301,276 @@
      return reserved
  
  
@@ -1122,8 +1121,8 @@
 +    return admitted
 +
 +
-+def _omarchy_reserve_batch_kv_capacity(prompt_cache, extra_tokens: int, decode_reserve: int, kv_bits):
-+    """Set reserve on batch KV caches to avoid repeated copy-growth allocations."""
++def _omarchy_reserve_quantized_batch_kv(prompt_cache, extra_tokens):
++    """Preserve the staged prompt budget when processing a smaller chunk."""
 +    if os.environ.get("MLX_OMARCHY_KV_PRESIZE") == "0":
 +        return
 +
@@ -1132,10 +1131,7 @@
 +            for sub in entry.caches:
 +                _visit(sub)
 +        elif isinstance(entry, BatchQuantizedKVCache):
-+            entry.reserve = entry.size() + extra_tokens + decode_reserve
-+        elif isinstance(entry, BatchKVCache):
-+            if kv_bits is None or getattr(entry, "_omarchy_indexer", False):
-+                entry.reserve = entry.size() + extra_tokens + decode_reserve
++            entry.reserve = max(entry.reserve, entry.size() + extra_tokens)
 +
 +    for c in prompt_cache:
 +        _visit(c)
@@ -1144,7 +1140,7 @@
  def _omarchy_rechoose_step(step, prompt_cache, remaining_tokens):
      headroom = _omarchy_prefill_headroom_bytes()
      if headroom is None:
-@@ -692,6 +967,13 @@
+@@ -692,6 +963,13 @@
      _SEAL_KV_VBITS = v_bits if enabled else None
  
  
@@ -1158,7 +1154,7 @@
  def _quantize_uniform_entry(entry, start, group_size, bits, *, nested=False):
      # CacheList.offset reflects its first child, not every KV leaf.
      if isinstance(entry, CacheList):
-@@ -705,11 +987,15 @@
+@@ -705,11 +983,15 @@
      elif nested and isinstance(entry, RotatingKVCache):
          # The sliding window is bounded; keep its physical ring and write cursor.
          return entry
@@ -1176,7 +1172,7 @@
              # Materialize one layer before replacing the next, not two whole caches.
              mx.eval(packed.state)
          return packed
-@@ -1751,7 +2037,10 @@
+@@ -1751,7 +2033,10 @@
          return cache_b
      if not cache_b:
          return cache_a
@@ -1188,7 +1184,7 @@
          ca.extend(cb)
      return cache_a
  
-@@ -2004,6 +2293,9 @@
+@@ -2004,6 +2289,9 @@
          logits_processors: Optional[List[List[LogitsProcessor]]] = None,
          stop_sequences: Optional[List[StopSequences]] = None,
          max_tokens: Optional[List[int]] = None,
@@ -1198,7 +1194,7 @@
      ):
          self.model = model
          self.uids = uids
-@@ -2026,6 +2318,9 @@
+@@ -2026,6 +2314,9 @@
              if max_tokens is not None
              else [DEFAULT_MAX_TOKENS] * len(self.uids)
          )
@@ -1208,7 +1204,7 @@
  
      def __len__(self):
          return len(self.uids)
-@@ -2054,6 +2349,9 @@
+@@ -2054,6 +2345,9 @@
          new_batch.logits_processors = list(self.logits_processors)
          new_batch.stop_sequences = list(self.stop_sequences)
          new_batch.max_tokens = list(self.max_tokens)
@@ -1218,17 +1214,15 @@
          return new_batch
  
      def split(self, indices: List[int]):
-@@ -2111,10 +2409,41 @@
+@@ -2111,10 +2405,39 @@
          else:
              tokens = mx.array(tokens)
  
-+        decode_reserve = min(
-+            max(self.max_tokens, default=_OMARCHY_KV_DECODE_RESERVE),
-+            _OMARCHY_KV_DECODE_RESERVE,
-+        )
-+        _omarchy_reserve_batch_kv_capacity(
-+            self.prompt_cache, max_length, decode_reserve, self.kv_bits
-+        )
++        if self.kv_bits is not None:
++            decode_reserve = min(max(self.max_tokens), _OMARCHY_KV_DECODE_RESERVE)
++            _omarchy_reserve_quantized_batch_kv(
++                self.prompt_cache, max_length + decode_reserve
++            )
 +        retained_layers = _omarchy_prefill_retained_layers(self.model)
 +        score_heads = _omarchy_model_score_heads(self.model)
 +
@@ -1255,13 +1249,13 @@
 +                )
 +                remaining_after = tokens.shape[1] - n_to_process
 +                if remaining_after > 0:
-+                    _omarchy_reserve_batch_kv_capacity(
-+                        self.prompt_cache, remaining_after, decode_reserve, self.kv_bits
++                    _omarchy_reserve_quantized_batch_kv(
++                        self.prompt_cache, remaining_after + decode_reserve
 +                    )
              mx.eval([c.state for c in self.prompt_cache])
              mx.clear_cache()
              tokens = tokens[:, n_to_process:]
-@@ -2151,6 +2480,9 @@
+@@ -2151,6 +2474,9 @@
              self.logits_processors,
              self.stop_sequences,
              self.max_tokens,
@@ -1271,7 +1265,7 @@
          )
  
          self.uids = []
-@@ -2168,6 +2500,9 @@
+@@ -2168,6 +2494,9 @@
          model: nn.Module,
          fallback_sampler: Sampler,
          prefill_step_size: int = 2048,
@@ -1281,7 +1275,7 @@
      ):
          return cls(
              model=model,
-@@ -2180,6 +2515,9 @@
+@@ -2180,6 +2509,9 @@
              logits_processors=[],
              max_tokens=[],
              stop_sequences=[],
@@ -1291,7 +1285,7 @@
          )
  
  
-@@ -2212,6 +2550,9 @@
+@@ -2212,6 +2544,9 @@
          logits_processors: Optional[List[List[LogitsProcessor]]],
          stop_sequences: List[StopSequences],
          max_tokens: List[int],
@@ -1301,7 +1295,7 @@
      ):
          self.model = model
          self.uids = uids
-@@ -2223,6 +2564,9 @@
+@@ -2223,6 +2558,9 @@
          self.logits_processors = logits_processors
          self.stop_sequences = stop_sequences
          self.max_tokens = max_tokens
@@ -1311,7 +1305,7 @@
  
          if self.samplers and len(self.samplers) != len(self.uids):
              raise ValueError("Insufficient number of samplers provided")
-@@ -2311,6 +2655,13 @@
+@@ -2311,6 +2649,13 @@
              # [B, 1, K]: the head projection must see the same m = 1, batch = B
              # shape the model call gives it, so evaluated logprobs keep their bits.
              hidden = greedy.body(inputs[:, None], cache=self.prompt_cache)[:, -1:, :]
@@ -1325,7 +1319,7 @@
              self._next_tokens = mx.concatenate(
                  [greedy.token(hidden[e : e + 1, 0, :]) for e in range(hidden.shape[0])]
              )
-@@ -2330,6 +2681,13 @@
+@@ -2330,6 +2675,13 @@
          # Forward pass
          logits = self.model(inputs[:, None], cache=self.prompt_cache)
          logits = logits[:, -1, :]
@@ -1339,7 +1333,7 @@
  
          # Logits processors
          token_context = []
-@@ -2458,6 +2816,9 @@
+@@ -2458,6 +2810,9 @@
          cls,
          model: nn.Module,
          fallback_sampler: Sampler,
@@ -1349,7 +1343,7 @@
      ):
          return cls(
              model=model,
-@@ -2470,6 +2831,9 @@
+@@ -2470,6 +2825,9 @@
              logits_processors=[],
              max_tokens=[],
              stop_sequences=[],
@@ -1359,7 +1353,7 @@
          )
  
  
-@@ -2496,8 +2860,16 @@
+@@ -2496,8 +2854,16 @@
          prefill_batch_size: int = 8,
          prefill_step_size: int = 2048,
          max_kv_size: Optional[int] = None,
@@ -1376,7 +1370,7 @@
          self.model = model
          self.max_tokens = max_tokens
          self.sampler = sampler or greedy_sampler
-@@ -2507,6 +2879,15 @@
+@@ -2507,6 +2873,15 @@
          self.prefill_batch_size = prefill_batch_size
          self.completion_batch_size = max(completion_batch_size, prefill_batch_size)
          self.max_kv_size = max_kv_size
@@ -1392,7 +1386,7 @@
  
          self._stream = stream or generation_stream
  
-@@ -2518,8 +2899,17 @@
+@@ -2518,8 +2893,17 @@
              self.model,
              self.sampler,
              prefill_step_size=prefill_step_size,
@@ -1411,7 +1405,7 @@
          self._unprocessed_sequences = deque()
          self._currently_processing = []
  
-@@ -2744,8 +3134,36 @@
+@@ -2746,8 +3130,36 @@
                  logits_processors=logits_processors,
                  stop_sequences=stop_sequences,
                  max_tokens=max_tokens,
@@ -1448,7 +1442,7 @@
      def _next(self):
          generation_responses = []
          prompt_responses = []
-@@ -2757,21 +3175,45 @@
+@@ -2759,21 +3171,45 @@
              self._counters.decode_time += time.perf_counter() - tic
              self._counters.generation_tokens += len(generation_responses)
              self._counters.generation_steps += 1
@@ -1500,7 +1494,7 @@
  
          # Split the prompt sequences to the ones moving to generation and the rest
          keep = []
-@@ -2806,22 +3248,35 @@
+@@ -2808,22 +3244,35 @@
                      self._prompt_batch.max_tokens,
                  )
  

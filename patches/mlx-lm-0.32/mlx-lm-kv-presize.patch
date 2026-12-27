@@ -189,25 +189,40 @@
  
          y, logprobs = _step(input_tokens=prompt, input_embeddings=input_embeddings)
          if greedy:
-@@ -2181,6 +2330,7 @@
+@@ -1669,9 +1818,6 @@
+                 raise ValueError(f"Sequence {uid} has an empty prompt.")
+             if m <= 0:
+                 raise ValueError(f"Sequence {uid}'s max_tokens must be > 0.")
+-            if len(seq[-1]) != 1:
+-                seq.append(seq[-1][-1:])
+-                seq[-2] = seq[-2][:-1]
+             if c is None:
+                 c = make_prompt_cache(self.model, self.max_kv_size)
+             pending.append((uid, seq, m, c, at, s, lp, sm))
+@@ -2181,6 +2327,8 @@
          logits_processors = []
          max_tokens = []
          stop_sequences = []
 +        prompt_lens = []
++        decode_lens = []
          for _ in range(n):
              sequence = self._unprocessed_sequences.popleft()
              uids.append(sequence[0])
-@@ -2190,22 +2340,23 @@
+@@ -2190,22 +2338,27 @@
              logits_processors.append(sequence[6])
              max_tokens.append(sequence[2])
              stop_sequences.append(sequence[7])
 -            self._currently_processing.append(
 -                [sequence[1], 0, sum(len(s) for s in sequence[1])]
-+            prompt_len = sum(len(s) for s in sequence[1])
-+            prompt_lens.append(prompt_len)
-+            self._currently_processing.append([sequence[1], 0, prompt_len])
++            seq = sequence[1]
++            prompt_lens.append(len(seq[0]))
++            decode_lens.append(sequence[2] if len(seq) == 1 else 0)
++            if len(seq[-1]) != 1:
++                seq.append(seq[-1][-1:])
++                seq[-2] = seq[-2][:-1]
++            self._currently_processing.append([seq, 0, sum(map(len, seq))])
 +
-+        with _omarchy_stage_batch_reserves(caches, prompt_lens, max_tokens):
++        with _omarchy_stage_batch_reserves(caches, prompt_lens, decode_lens):
 +            return PromptProcessingBatch(
 +                model=self.model,
 +                uids=uids,
@@ -236,7 +251,7 @@
  
      def _next(self):
          generation_responses = []
-@@ -2260,6 +2411,12 @@
+@@ -2260,6 +2413,12 @@
                      )
                  )
              self._generation_batch.extend(gen_batch)

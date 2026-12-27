@@ -96,12 +96,15 @@ def test_cold_four_chat_prefill_reserves_only_the_current_segment(tmp_path):
         """
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 sys.path.insert(0, str(Path(sys.argv[1]).parent))
 import mlx.core as mx
 from mlx_lm.generate import BatchGenerator
 from mlx_lm.models.cache import KVCache
 
 class EchoKV:
+    args = SimpleNamespace(num_attention_heads=1, num_key_value_heads=1, head_dim=4)
+
     def make_cache(self):
         return [KVCache()]
 
