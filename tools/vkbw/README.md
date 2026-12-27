@@ -51,6 +51,24 @@ A row marked `BAD` in the `check` column means the read or copy was wrong. The s
 and rows whose `gbs_median` is missing, non-numeric, non-finite, or non-positive. It still shows valid samples
 but exits nonzero if it excluded a failed check or an invalid measurement.
 
+## M5 Max: percentage of spec
+
+`sizes-mib 512` is the DRAM-sized case: smaller buffers can sit in the last-level
+cache. On the 16-inch MacBook Pro M5 Max, Apple's tech specs list 614 GB/s with
+the 40-core GPU (the lab's G17C part) and 460 GB/s with the 32-core GPU.
+
+```
+python3 tools/vkbw/m5_bandwidth.py --runs 3
+```
+
+The Python wrapper builds `vkbw` if needed, selects the Vulkan device whose
+name contains `Apple M5 Max` (and refuses any other machine), runs the
+512 MiB sweep, and prints the peak streaming read and copy bandwidth as a
+percentage of the 614 GB/s spec. `--spec-gbps 460` selects the 32-core figure,
+`--out-dir DIR` keeps the per-run CSVs, and `--full` runs the full stride sweep
+instead of `--quick`. The committed M5 Max run is in
+`receipts/2026-12-27-m5-max-memory-bandwidth/`.
+
 ## Limits
 
 - It measures streaming reads of a buffer in device-local memory. It does not model a matrix multiply or a cache-friendly
