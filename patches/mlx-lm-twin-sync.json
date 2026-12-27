@@ -43,8 +43,8 @@
       "reason": "0.32 API renames: `stream` (was generation_stream), `history.propose` for the lookup draft, unqualified cache helpers, greedy_sampler default"
     },
     "mlx-lm-nested-cachelist-uniform-quant.patch": {
-      "sha031": "13ff00410f9c2dab0f0bafed8809f7dfbef834237c1d8204e6350ff81dfd7465",
-      "sha032": "beb9e67ecd171ab0ee31638d31a34ca0170153115d6a58bf3a911f05cfa23f44",
+      "sha031": "e2963b24d91c46cac4f430fb70df8d672f8cfb80b24319439b26aba398ea63c4",
+      "sha032": "084e286b24f98ca28ed32d42c034dcb762a777b7a8ed961749bb07a0d0a2c1d7",
       "reason": "0.32 folds in the sealed-cache path (to_sealed, _SEAL_KV_VBITS, CacheList import); SealKV ships only in the 0.32 series"
     },
     "mlx-lm-prefill-keep-cache-b60.patch": {
