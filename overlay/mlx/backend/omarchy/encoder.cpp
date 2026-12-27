@@ -1208,6 +1208,7 @@ void CommandEncoder::dispatch_compute_pipeline(
           " bytes. One binding cannot address that much memory.");
     }
   }
+  const auto access = compute.binding_access(pipeline);
   // Every device must run 65535 workgroups per dimension. A kernel that reads
   // gl_NumWorkGroups strides over the grid it gets, so it runs right on the
   // clamped grid. A kernel that never reads it maps each workgroup to fixed
@@ -1215,7 +1216,7 @@ void CommandEncoder::dispatch_compute_pipeline(
   if (group_count_x > kMaxComputeGroupCountX ||
       group_count_y > kMaxComputeGroupCountX ||
       group_count_z > kMaxComputeGroupCountX) {
-    if (!compute.binding_access(pipeline).reads_grid_size) {
+    if (!access.reads_grid_size) {
       throw std::invalid_argument(
           "[omarchy] " + std::string(trace::current_prim()) +
           " compute dispatch asks for " + std::to_string(group_count_x) +
@@ -1228,18 +1229,6 @@ void CommandEncoder::dispatch_compute_pipeline(
     group_count_x = std::min(group_count_x, kMaxComputeGroupCountX);
     group_count_y = std::min(group_count_y, kMaxComputeGroupCountX);
     group_count_z = std::min(group_count_z, kMaxComputeGroupCountX);
-  }
-  // Write bindings join the open batch's write set so a host read of a
-  // read-only-bound buffer (DynamicSliceUpdate's start indices) can
-  // skip the drain safely. SPIR-V reflected like the wave/gated paths;
-  // unknown bindings stay read+write. Cleared at the batch boundary.
-  {
-    const auto access = compute.binding_access(pipeline);
-    for (size_t i = 0; i < bindings.size(); ++i) {
-      if (((access.write_mask >> i) & 1u) != 0u) {
-        pending_write_bufs_.insert(bindings[i].buffer);
-      }
-    }
   }
   // Flush the open batch before this dispatch if appending it would push
   // the summed work-groups over the calibrated budget
@@ -1274,7 +1263,6 @@ void CommandEncoder::dispatch_compute_pipeline(
     }
   }
   if (any_device_local) {
-    const auto access = compute.binding_access(pipeline);
     struct AccessAgg {
       VulkanBuffer* vb{nullptr};
       bool read{false};
@@ -1357,7 +1345,12 @@ void CommandEncoder::dispatch_compute_pipeline(
     // M1/M2 Max decode profile.
     std::array<VulkanBuffer*, kComputeBindingBudget> owners{};
     size_t owner_count = 0;
-    for (const auto& item : bindings) {
+    for (size_t i = 0; i < bindings.size(); ++i) {
+      const auto& item = bindings[i];
+      // Track writes only after any rollover or upload has flushed the old batch.
+      if (((access.write_mask >> i) & 1u) != 0u) {
+        pending_write_bufs_.insert(item.buffer);
+      }
       auto* buf =
           static_cast<VulkanBuffer*>(const_cast<void*>(item.owner));
       if (buf) {
@@ -1432,7 +1425,6 @@ void CommandEncoder::dispatch_compute_pipeline(
     node.group_count_y = group_count_y;
     node.group_count_z = group_count_z;
     node.descriptor_set = descriptor_set;
-    const auto access = compute.binding_access(pipeline);
     for (size_t i = 0; i < bindings.size(); ++i) {
       TrackedRange range = binding_tracked_range(bindings[i]);
       if (((access.read_mask >> i) & 1u) != 0u) {
@@ -1494,7 +1486,6 @@ void CommandEncoder::dispatch_compute_pipeline(
     // writes, so read-read pairs (two consumers of one activation) skip the
     // barrier. Unknown bindings stay read+write. MLX_OMARCHY_DEP_RW=0
     // restores the all-read+write tracking.
-    const auto access = compute.binding_access(pipeline);
     std::array<TrackedRange, kComputeBindingBudget> rd{};
     std::array<TrackedRange, kComputeBindingBudget> wr{};
     size_t nr = 0;
