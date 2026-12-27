@@ -288,8 +288,8 @@ print("YDIG=" + dig(y) + " SDIG=" + dig(s), flush=True)
 """
 
 
-# Leg 5: decode drift. bf16 T=1 non-raw decode + raw route with f32
-# A_log must each dispatch a GatedDeltaDecode* kernel.
+# Leg 5: MLX promotes precomputed gates to f32. Only the raw route
+# uses a GatedDeltaDecode* kernel; the precomputed route uses the scan.
 _CHILD_DECODE = _CHILD_PREAMBLE + r"""
 q1 = q[:, -1:, :, :]
 k1 = k[:, -1:, :, :]
@@ -506,10 +506,10 @@ def _runtime() -> int:
     r = _run_child(_CHILD_DECODE)
     _require_ok(r)
     seen = _seen_ids(r)
-    dec = seen & decode_ids
-    assert dec, (
-        f"T=1 decode fell off the fused route — no GatedDeltaDecode* "
-        f"kernel dispatched (saw {sorted(seen)})")
+    assert seen & scan_ids, (
+        f"T=1 precomputed gates missed the scan (saw {sorted(seen)})")
+    assert seen & decode_ids, (
+        f"T=1 raw gates missed the decode kernel (saw {sorted(seen)})")
     sys.stdout.write(r.stdout)
     print("LEG5 decode drift guard OK", flush=True)
 

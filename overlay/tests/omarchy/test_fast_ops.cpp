@@ -3708,6 +3708,67 @@ TEST_CASE("sdpa bf16 fast scale==1.0 stays bit-identical to the pre-fix alpha==1
   CHECK_EQ(digest, 0xf1f70dbd2f2be747ull);
 }
 
+TEST_CASE("GDN single-token Vulkan scan keeps scalar decay and beta in fp32") {
+  if (!compute_available()) {
+    REQUIRE(std::getenv("LING33_REQUIRE_GPU") == nullptr);
+    return;
+  }
+  const auto stream = gpu_stream();
+  auto& encoder = omarchy::get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16) {
+    REQUIRE(std::getenv("LING33_REQUIRE_GPU") == nullptr);
+    return;
+  }
+  constexpr int heads = 2, width = 128;
+  constexpr float near_one = 1.0f - 0x1p-10f; // rounds to 1 in bf16
+  const float decay[] = {near_one, 0.5f, 0.25f, 0.75f};
+  const float rates[] = {0.5f, near_one, 0.75f, 0.25f};
+  const float bf16_readout[] = {0.5f, 0x1p-11f, 0.0625f, 0.5625f};
+
+  for (int batch : {1, 2}) {
+    CAPTURE(batch);
+    const int rows = batch * heads;
+    const Shape shape{batch, 1, heads, width};
+    std::vector<float> basis(rows * width, 0.0f);
+    array v(basis.data(), shape, bfloat16);
+    for (int h = 0; h < rows; ++h) {
+      basis[h * width] = 1.0f;
+    }
+    array qk(basis.data(), shape, bfloat16);
+    array g(decay, {batch, 1, heads}, float32);
+    array beta(rates, {batch, 1, heads}, float32);
+    std::vector<float> ones_data(rows * width * width, 1.0f);
+    array state(ones_data.begin(), {batch, heads, width, width}, float32);
+    eval({qk, v, g, beta, state});
+    encoder.synchronize();
+    const auto before = omarchy::trace::counters().vk_compute_dispatches.load();
+    auto result = fast::gated_delta_update(
+        qk, qk, v, g, beta, state, std::nullopt, std::nullopt, false, stream);
+    eval(result);
+    encoder.synchronize();
+    if (!fast::GatedDeltaUpdate::use_fallback(heads, width, heads, width, false, stream) &&
+        (batch == 1 || std::getenv("MLX_OMARCHY_GDN_DECODE_BATCH") == nullptr)) {
+      CHECK_EQ(omarchy::trace::counters().vk_compute_dispatches.load() - before, 1u);
+    }
+
+    // With q=k=e0 and v=0 only column zero changes after decay: g * (1 - beta).
+    // The first head reads out 0.5 in bf16 but must retain 0.49951171875 in state.
+    REQUIRE_EQ(result[0].dtype(), bfloat16);
+    REQUIRE_EQ(result[1].dtype(), float32);
+    const auto y = flat(result[0], stream);
+    const auto next = flat(result[1], stream);
+    for (int h = 0; h < rows; ++h) {
+      for (int dv = 0; dv < width; ++dv) {
+        const int row = h * width + dv;
+        CHECK_EQ(y[row], bf16_readout[h]);
+        CHECK_EQ(next[row * width], decay[h] * (1.0f - rates[h]));
+        CHECK_EQ(next[row * width + width - 1], decay[h]);
+      }
+    }
+  }
+}
+
 TEST_CASE("Ling KDA single-token Vulkan scan preserves per-channel decay") {
   if (!compute_available()) {
     REQUIRE(std::getenv("LING33_REQUIRE_GPU") == nullptr);

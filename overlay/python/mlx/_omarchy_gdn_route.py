@@ -13,12 +13,9 @@ decode path across all three release lines:
 - Post-refactor ``mlx-lm`` (``ba37bdb7`` / ``0.33+``, which ships
   ``qwen4_exp``) moves ``gated_delta_update`` from
   ``mlx_lm.models.gated_delta`` to ``mlx_lm.layers.recurrent``.
-- Any stock module that calls ``mx.fast.gated_delta_update`` directly
-  without ``mx.fast.gated_delta_update_raw`` passes ``float32`` ``g`` from
-  ``compute_g`` on ``T == 1`` decode; ``GatedDeltaUpdate::eval_gpu`` only
-  admits ``raw_gates_mode`` or ``bf16`` gates on ``T == 1``, so every GDN
-  layer falls back and calls ``encoder.synchronize("gated_delta_fallback")``
-  and misses ``GdnEagerConvFold``.
+- Stock ``mx.fast.gated_delta_update`` calls use the scan for precomputed
+  float32 gates at ``T == 1``. The raw route also avoids the gate graphs
+  and enables ``GdnEagerConvFold``.
 
 ``mlx.core`` imports this module at init. When ``mlx_lm.models.gated_delta``
 or ``mlx_lm.layers.recurrent`` loads, a ``meta_path`` hook wraps
@@ -71,10 +68,6 @@ def _wrap(module):
     # Leave already-patched modules (calling gated_delta_update_raw) and
     # sourceless (.pyc-only / namespace) installs untouched so an import
     # never turns into an exception or double-wraps a patched venv.
-    # Stock modules that only call mx.fast.gated_delta_update (without
-    # gated_delta_update_raw) STILL need wrapping on T == 1 decode:
-    # compute_g returns float32, which misses GatedDeltaUpdate::eval_gpu's
-    # decode gate and forces an encoder.synchronize fallback per GDN layer.
     try:
         src = inspect.getsource(module)
     except (OSError, TypeError):
@@ -176,10 +169,6 @@ def _wrap(module):
                 (q.shape[0], v.shape[-2], v.shape[-1], q.shape[-1]),
                 dtype=mx.float32,
             )
-        # Short-circuit decode (T == 1) straight to gated_delta_update_raw
-        # BEFORE computing beta/g: avoids 30 dead sigmoid+compute_g graphs
-        # per decode token, avoids GatedDeltaUpdate::eval_gpu's f32-gate
-        # encoder.synchronize fallback, and unlocks GdnEagerConvFold.
         if q.shape[1] == 1 and hasattr(mx.fast, "gated_delta_update_raw"):
             out, st = mx.fast.gated_delta_update_raw(
                 q, k, v, a, b, A_log, dt_bias, state, mask
