@@ -37,8 +37,9 @@ for bits in (4, 8):
 ''', site)
 
 
-def test_uniform_quantization_does_not_rewrite_unchanged_slots(tmp_path):
-    site = _patched_mlx_lm(tmp_path, "0.32.0")
+@pytest.mark.parametrize('version', VERSIONS)
+def test_uniform_quantization_does_not_rewrite_unchanged_slots(tmp_path, version):
+    site = _patched_mlx_lm(tmp_path, version)
     _run_patched(r'''
 import sys, types
 pkg = types.ModuleType('mlx_lm'); pkg.__path__ = [sys.argv[1]]; sys.modules['mlx_lm'] = pkg
