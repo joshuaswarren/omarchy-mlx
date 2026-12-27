@@ -1,0 +1,46 @@
+== vulkan leg start 2026-12-27T13:18:10Z
+boot_id=11a39461-883b-4b73-9313-cdb02678b389
+kernel=7.3.0-6-1-ARCH os=Arch Linux ARM
+mesa=1:26.3.0_devel.20261201.234660.a47a8a6766b-1
+icd_pkg=0.7.57-1
+mlx_pkg=0.7.57-1
+governor=schedutil
+power_profile=balanced
+harness_commit=6728bee2ffbe626c511e2f370c094f65564c9212 dirty_files=0
+uptime: up 10 days, 21:47, 17 users,  load average: 2.35, 2.98, 3.62
+gpu_users: 1406 1605 1612 1613 1630 1928 2454 2798 2823 2825 2943 2944 9906 10029 10110 10111 10943 10949 3188532
+mlx_vk_env:MLX_OMARCHY_DEFER_TOKENS=0 
+temp: macsmc_hwmon/NAND Flash Temperature=41.7C
+temp: macsmc_hwmon/Battery Hotspot=31.3C
+temp: macsmc_hwmon/Charge Regulator Temp=42.1C
+temp: macsmc_hwmon/WiFi/BT Module Temp=40.1C
+temp: macsmc_battery/temp=31.4C
+temp: nvme/Composite=37.8C
+temp: tas2770/temp1=36.5C
+temp: tas2770/temp1=41.8C
+temp: tas2770/temp1=32.5C
+temp: tas2770/temp1=33.9C
+llama_metrics_before: 
+llama_metrics_after: 
+== vulkan leg end 2026-12-27T13:18:32Z
+boot_id=11a39461-883b-4b73-9313-cdb02678b389
+kernel=7.3.0-6-1-ARCH os=Arch Linux ARM
+mesa=1:26.3.0_devel.20261201.234660.a47a8a6766b-1
+icd_pkg=0.7.57-1
+mlx_pkg=0.7.57-1
+governor=schedutil
+power_profile=balanced
+harness_commit=6728bee2ffbe626c511e2f370c094f65564c9212 dirty_files=0
+uptime: up 10 days, 21:47, 16 users,  load average: 2.91, 3.07, 3.64
+gpu_users: 1406 1605 1612 1613 1630 1928 2454 2798 2823 2825 2943 2944 9906 10029 10110 10111 10943 10949 3188532
+mlx_vk_env:MLX_OMARCHY_DEFER_TOKENS=0 
+temp: macsmc_hwmon/NAND Flash Temperature=42.7C
+temp: macsmc_hwmon/Battery Hotspot=31.2C
+temp: macsmc_hwmon/Charge Regulator Temp=42.8C
+temp: macsmc_hwmon/WiFi/BT Module Temp=40.2C
+temp: macsmc_battery/temp=31.3C
+temp: nvme/Composite=38.8C
+temp: tas2770/temp1=36.6C
+temp: tas2770/temp1=42.0C
+temp: tas2770/temp1=32.6C
+temp: tas2770/temp1=33.9C

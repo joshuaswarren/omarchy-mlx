@@ -1,0 +1,7 @@
+Fetching 9 files:   0%|          | 0/9 [00:00<?, ?it/s]Fetching 9 files: 100%|██████████| 9/9 [00:00<00:00, 2885.33it/s]
+decode 2b ctx512: 47.65 tok/s (runs ['47.03', '47.91', '47.34', '47.65', '48.19'])
+prefill 2b ctx512: 565.35 tok/s (runs ['564.71', '563.30', '565.79', '565.35', '566.14'])
+
+Card row (paste under the Parity card table):
+
+| 13-inch M1 MacBook Pro (8-core GPU) | `SiddhJagani/Qwen3.8-2B-mlx-4Bit` (`0867d98b`) | 512 | 47.65 tok/s | 565.35 tok/s | pending | pending | pending | 5 timed / 5+1 runs | `697272134f42` | pending | `bd50f40123` |
