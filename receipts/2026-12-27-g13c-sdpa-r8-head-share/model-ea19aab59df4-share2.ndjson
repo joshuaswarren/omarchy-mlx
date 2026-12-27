@@ -1,0 +1,38 @@
+{"event": "start", "mlx": "0.34.0.dev202612262000+lab.471aef67", "gpu": {"gpu_cores": 32, "marketing_name": "Apple M1 Max", "timestamp_period_ns": 1, "max_storage_buffer_range": 4294967295, "max_compute_shared_memory_size": 32768, "queue_global_priority": 1, "cooperative_matrix_bf16_8": 1, "expected_sha_source": "", "cooperative_matrix_s8_m8n16k32": 0, "vendor_id": 65541, "icd_fallback_from": "", "cooperative_matrix_bf16": 1, "shader_float16": 1, "icd_path": "/usr/share/vulkan/icd.d/asahi_icd.aarch64.json", "driver_info": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp", "api_version": "1.4.363", "driver_version": 109060195, "total_memory": 33432797184, "max_compute_work_group_invocations": 1024, "device_local_memory": 33432797184, "host_visible_coherent": 1, "stock_driver_warning": "", "driver_sha": "", "device_name": "Apple M1 Max (G13C C0)", "cooperative_matrix_s8_16": 0, "device_id": 24577, "shader_int64": 1, "cooperative_matrix_f32_8": 1, "cooperative_matrix_f16_8": 1, "architecture": "borealis", "driver": "Borealis", "memory_size": 33432797184, "max_recommended_working_set_size": 33432797184, "unified_memory": 1, "chip_compatible": "apple,j316c apple,t6001 apple,arm-platform", "shader_subgroup_extended_types": 1, "icd_source": "override", "shader_int16": 1, "max_compute_work_group_size_x": 1024, "expected_sha": "", "storage_buffer_16bit_access": 1}, "model": "qwen4-cut8", "tokens": 96, "share": "2"}
+{"event": "block", "prompt": 1400, "block": 0, "arm": "1", "tok_s": [202.78, 203.09, 203.46, 202.97]}
+{"event": "block", "prompt": 1400, "block": 0, "arm": "2", "tok_s": [203.04, 204.52, 202.24, 202.32]}
+{"event": "block", "prompt": 1400, "block": 1, "arm": "1", "tok_s": [202.61, 202.94, 203.21, 203.29]}
+{"event": "block", "prompt": 1400, "block": 1, "arm": "2", "tok_s": [203.15, 204.27, 203.69, 203.1]}
+{"event": "block", "prompt": 1400, "block": 2, "arm": "1", "tok_s": [203.79, 203.14, 203.6, 202.59]}
+{"event": "block", "prompt": 1400, "block": 2, "arm": "2", "tok_s": [202.62, 201.95, 203.4, 192.21]}
+{"event": "block", "prompt": 1400, "block": 3, "arm": "1", "tok_s": [202.7, 203.02, 202.82, 202.93]}
+{"event": "block", "prompt": 1400, "block": 3, "arm": "2", "tok_s": [203.24, 203.96, 204.97, 203.06]}
+{"event": "block", "prompt": 1400, "block": 4, "arm": "1", "tok_s": [203.11, 202.66, 203.22, 202.99]}
+{"event": "block", "prompt": 1400, "block": 4, "arm": "2", "tok_s": [202.75, 204.32, 204.72, 203.51]}
+{"event": "block", "prompt": 1400, "block": 5, "arm": "1", "tok_s": [202.52, 203.16, 202.9, 203.43]}
+{"event": "block", "prompt": 1400, "block": 5, "arm": "2", "tok_s": [203.44, 202.88, 204.39, 203.73]}
+{"event": "block", "prompt": 1400, "block": 6, "arm": "1", "tok_s": [202.84, 202.63, 202.61, 202.2]}
+{"event": "block", "prompt": 1400, "block": 6, "arm": "2", "tok_s": [203.03, 204.34, 203.26, 203.0]}
+{"event": "block", "prompt": 1400, "block": 7, "arm": "1", "tok_s": [202.61, 202.76, 202.8, 202.79]}
+{"event": "block", "prompt": 1400, "block": 7, "arm": "2", "tok_s": [202.29, 205.91, 202.79, 202.96]}
+{"event": "summary", "prompt": 1400, "arm": "1", "tok_s": 202.98, "ratio": 1.0005, "worst": 0.9994, "best": 1.002, "distinct_ids": 10, "ids": "identical"}
+{"event": "summary", "prompt": 1400, "arm": "2", "tok_s": 204.11, "ratio": 1.0053, "worst": 1.0003, "best": 1.0266, "distinct_ids": 10, "ids": "identical"}
+{"event": "block", "prompt": 1900, "block": 0, "arm": "1", "tok_s": [202.87, 202.83, 202.68, 202.62]}
+{"event": "block", "prompt": 1900, "block": 0, "arm": "2", "tok_s": [202.92, 203.54, 203.75, 202.56]}
+{"event": "block", "prompt": 1900, "block": 1, "arm": "1", "tok_s": [202.37, 202.85, 202.93, 203.14]}
+{"event": "block", "prompt": 1900, "block": 1, "arm": "2", "tok_s": [202.59, 202.57, 203.41, 202.55]}
+{"event": "block", "prompt": 1900, "block": 2, "arm": "1", "tok_s": [202.63, 202.93, 202.09, 202.89]}
+{"event": "block", "prompt": 1900, "block": 2, "arm": "2", "tok_s": [202.55, 204.62, 204.25, 203.1]}
+{"event": "block", "prompt": 1900, "block": 3, "arm": "1", "tok_s": [203.45, 203.02, 203.11, 201.43]}
+{"event": "block", "prompt": 1900, "block": 3, "arm": "2", "tok_s": [203.38, 203.3, 204.25, 202.93]}
+{"event": "block", "prompt": 1900, "block": 4, "arm": "1", "tok_s": [202.81, 202.95, 203.28, 202.54]}
+{"event": "block", "prompt": 1900, "block": 4, "arm": "2", "tok_s": [203.02, 204.13, 203.94, 203.02]}
+{"event": "block", "prompt": 1900, "block": 5, "arm": "1", "tok_s": [202.64, 202.83, 203.09, 202.32]}
+{"event": "block", "prompt": 1900, "block": 5, "arm": "2", "tok_s": [202.43, 204.71, 205.02, 202.7]}
+{"event": "block", "prompt": 1900, "block": 6, "arm": "1", "tok_s": [203.1, 203.12, 202.56, 202.68]}
+{"event": "block", "prompt": 1900, "block": 6, "arm": "2", "tok_s": [202.65, 203.89, 204.84, 203.07]}
+{"event": "block", "prompt": 1900, "block": 7, "arm": "1", "tok_s": [202.71, 203.51, 202.95, 202.69]}
+{"event": "block", "prompt": 1900, "block": 7, "arm": "2", "tok_s": [202.66, 202.72, 202.57, 203.09]}
+{"event": "summary", "prompt": 1900, "arm": "1", "tok_s": 202.94, "ratio": 1.0014, "worst": 0.9988, "best": 1.0031, "distinct_ids": 37, "ids": "identical"}
+{"event": "summary", "prompt": 1900, "arm": "2", "tok_s": 203.91, "ratio": 1.0047, "worst": 0.9989, "best": 1.0114, "distinct_ids": 37, "ids": "identical"}
+{"event": "done"}
