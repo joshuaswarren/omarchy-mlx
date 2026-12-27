@@ -6814,6 +6814,104 @@ TEST_CASE("inkling qkvr norm stores the k/v rows into the cache windows") {
   unsetenv("MLX_OMARCHY_FOLD_PLAN_CACHE");
 }
 
+// A Q4 decode step's q/k/v projections store the new rows straight into the
+// caches. Binding the window gives each cache SliceUpdate its storage when
+// the projections fire, before the SliceUpdate's own turn, which still reads
+// its inputs to alias the cache: releasing the fired plan must not have
+// cleared them.
+TEST_CASE("q4 qkv projections store the k/v rows into owned caches in place") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  constexpr int K = 512, H = 4, D = 128, CAP = 32;
+  auto make = [&](Shape shape, float scale) {
+    return astype(
+        random::normal(shape, float32, std::nullopt, stream) * scale,
+        bfloat16,
+        stream);
+  };
+  std::vector<std::vector<array>> proj;
+  for (int i = 0; i < 3; ++i) {
+    proj.push_back(quantize(
+        make({H * D, K}, 0.05f), 64, 4, "affine", std::nullopt, stream));
+  }
+  array q_weight = make({D}, 1.0f), k_weight = make({D}, 1.0f);
+  array kc_init = make({1, H, CAP, D}, 1.0f), vc_init = make({1, H, CAP, D}, 1.0f);
+  std::vector<array> xs;
+  for (int i = 0; i < 3; ++i) {
+    xs.push_back(make({1, 1, K}, 1.0f));
+  }
+  std::vector<array> leaves{q_weight, k_weight, kc_init, vc_init};
+  for (const auto& p : proj) {
+    leaves.insert(leaves.end(), p.begin(), p.end());
+  }
+  leaves.insert(leaves.end(), xs.begin(), xs.end());
+  eval(leaves);
+  sync_stream(stream);
+  auto fresh = [&](const array& init) {
+    array cache = astype(astype(init, float32, stream), bfloat16, stream);
+    eval({cache});
+    sync_stream(stream);
+    return cache;
+  };
+  auto step = [&](const array& x, const array& kc, const array& vc, int pos) {
+    auto heads = [&](int i) {
+      return transpose(
+          reshape(
+              quantized_matmul(
+                  x, proj[i][0], proj[i][1], proj[i][2], true, 64, 4, "affine",
+                  std::nullopt, stream),
+              Shape{1, 1, H, D},
+              stream),
+          {0, 2, 1, 3},
+          stream);
+    };
+    auto rope = [&](const array& h, const array& w) {
+      return fast::rope(
+          fast::rms_norm(h, w, 1e-6f, stream), D, false, 10000.0f, 1.0f, pos,
+          std::nullopt, stream);
+    };
+    array q = rope(heads(0), q_weight);
+    array k = rope(heads(1), k_weight);
+    const Shape lo{0, 0, pos, 0}, hi{1, H, pos + 1, D};
+    return std::vector<array>{
+        slice_update(kc, k, lo, hi, stream),
+        slice_update(vc, heads(2), lo, hi, stream),
+        q};
+  };
+  std::vector<array> rows[2];
+  int in_place = 0;
+  for (int arm = 0; arm < 2; ++arm) {
+    setenv("MLX_OMARCHY_KV_DIRECT", arm == 0 ? "0" : "1", 1);
+    omarchy::clear_fold_plan_cache();
+    array kc = fresh(kc_init);
+    array vc = fresh(vc_init);
+    for (int i = 0; i < 3; ++i) {
+      auto outs = step(xs[i], kc, vc, 5 + i);
+      const void* k_buf = kc.buffer().ptr();
+      kc = array(0.0f);
+      vc = array(0.0f);
+      eval(outs);
+      sync_stream(stream);
+      in_place += arm == 1 && outs[0].buffer().ptr() == k_buf;
+      kc = outs[0];
+      vc = outs[1];
+      rows[arm].push_back(outs[2]);
+    }
+    rows[arm].push_back(kc);
+    rows[arm].push_back(vc);
+  }
+  unsetenv("MLX_OMARCHY_KV_DIRECT");
+  CHECK_EQ(in_place, 3);
+  for (size_t i = 0; i < rows[0].size(); ++i) {
+    INFO("output ", i);
+    expect_bit_exact(rows[0][i], rows[1][i], stream);
+  }
+}
+
 TEST_CASE("inkling qkvr norm stores multi-token k/v rows into cache windows") {
   if (!compute_available()) {
     return;
@@ -10777,6 +10875,323 @@ TEST_CASE("q4 gather_qmm moe epilogue fold is bit-exact") {
   unsetenv("MLX_OMARCHY_GATHER_Q4_WSUM");
   unsetenv("MLX_OMARCHY_GATHER_Q4_MOE_EPI");
   omarchy::env_note_eval();
+}
+
+namespace {
+
+// Raw bf16 bits, so a signed zero or a NaN payload counts as a difference.
+void expect_same_bf16_bits(
+    const array& a, const array& b, const Stream& stream) {
+  REQUIRE_EQ(a.dtype(), bfloat16);
+  REQUIRE_EQ(b.dtype(), bfloat16);
+  REQUIRE_EQ(a.size(), b.size());
+  array ab = contiguous(view(a, uint16, stream), false, stream);
+  array bb = contiguous(view(b, uint16, stream), false, stream);
+  eval({ab, bb});
+  sync_stream(stream);
+  for (size_t i = 0; i < ab.size(); ++i) {
+    INFO("mismatch at ", i);
+    CHECK_EQ(ab.data<uint16_t>()[i], bb.data<uint16_t>()[i]);
+  }
+}
+
+// A decode sublayer's tail: the Q4 g64 output projection of one row, then
+// fast::hc_inject of that row into the hyper-connection streams.
+struct ProjectionInject {
+  int hc;
+  array x;
+  std::vector<array> wq;
+  array hyper;
+  array inject;
+
+  // x starts `x_pad` elements into its buffer.
+  ProjectionInject(int k, int n, int hc, const Stream& stream, int x_pad = 0)
+      : hc(hc),
+        x(CombineConvRes::bf16_normal({1, 1, k + x_pad}, 1.0f, stream)),
+        wq(quantize(
+            CombineConvRes::bf16_normal({n, k}, 0.05f, stream),
+            64,
+            4,
+            "affine",
+            std::nullopt,
+            stream)),
+        hyper(CombineConvRes::bf16_normal({1, 1, hc * n}, 1.0f, stream)),
+        inject(CombineConvRes::bf16_normal({1, 1, hc}, 0.7f, stream)) {
+    eval({x, wq[0], wq[1], wq[2], hyper, inject});
+    sync_stream(stream);
+    if (x_pad != 0) {
+      x = slice(x, {0, 0, x_pad}, {1, 1, k + x_pad}, stream);
+      eval({x});
+      sync_stream(stream);
+    }
+  }
+
+  array project(const Stream& stream) const {
+    return quantized_matmul(
+        x, wq[0], wq[1], wq[2], true, 64, 4, "affine", std::nullopt, stream);
+  }
+
+  // Dispatches of one eval, the last kernel it dispatched, and its outputs:
+  // the injected streams, then the projected row when `keep_row`.
+  struct Run {
+    uint64_t dispatches;
+    int64_t last_kernel;
+    std::vector<array> outs;
+  };
+  Run run(const Stream& stream, const char* fold, bool keep_row = false) const {
+    enable_fusion();
+    setenv("MLX_OMARCHY_QMM_HC_INJECT", fold, 1);
+    omarchy::env_note_eval();
+    array row = project(stream);
+    std::vector<array> outs{fast::hc_inject(hyper, row, inject, hc, stream)};
+    if (keep_row) {
+      outs.push_back(row);
+    }
+    row = array(0.0f);
+    const uint64_t before = counters().vk_compute_dispatches.load();
+    eval(outs);
+    sync_stream(stream);
+    unsetenv("MLX_OMARCHY_QMM_HC_INJECT");
+    omarchy::env_note_eval();
+    return {
+        counters().vk_compute_dispatches.load() - before,
+        counters().last_dispatched_kernel.load(),
+        outs};
+  }
+};
+
+bool projection_inject_subgroups(const Stream& stream) {
+  const auto& caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  return (caps.subgroup_size == 32u || caps.subgroup_size_32_wide_admitted ||
+          caps.subgroup_size_32_admitted_max_wg >= 256u) &&
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+}
+
+// MLX_OMARCHY_WORD_R2S4=0 keeps the fold on the plain 2x4 column, the G17C
+// pick, on every part. The composed side then runs the part's own word
+// column, so these cases also pin that the tile does not move the bits.
+struct PlainColumn {
+  PlainColumn() {
+    setenv("MLX_OMARCHY_WORD_R2S4", "0", 1);
+  }
+  ~PlainColumn() {
+    unsetenv("MLX_OMARCHY_WORD_R2S4");
+  }
+};
+
+} // namespace
+
+TEST_CASE("q4 output projection folds hc_inject on the plain column") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const PlainColumn column;
+  const bool route = projection_inject_subgroups(stream);
+  // Qwen4-35B-A3B's stream count and width, one lane block, the N % 8 != 0
+  // loop with an odd last row pair, and other stream counts.
+  const int shapes[][3] = {
+      {1024, 2048, 4}, {64, 64, 4}, {192, 21, 4}, {512, 256, 1}, {128, 40, 7}};
+  for (const auto& s : shapes) {
+    INFO("k=", s[0], " n=", s[1], " hc=", s[2]);
+    omarchy::clear_fold_plan_cache();
+    const ProjectionInject g(s[0], s[1], s[2], stream);
+    const auto ref = g.run(stream, "0");
+    // The second run takes the plan from the fold plan cache.
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      const auto got = g.run(stream, "1");
+      if (route) {
+        CHECK_EQ(got.dispatches + 1, ref.dispatches);
+        CHECK_EQ(
+            got.last_kernel,
+            static_cast<int64_t>(
+                omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16B1HcInjectEpi));
+      }
+      expect_same_bf16_bits(ref.outs[0], got.outs[0], stream);
+    }
+  }
+}
+
+TEST_CASE("q4 output projection folds hc_inject on the r2s4w2 fast column") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const OprojColumn column;
+  const bool route = projection_inject_subgroups(stream);
+  for (const int k : {512, 4096}) {
+    INFO("k=", k);
+    omarchy::clear_fold_plan_cache();
+    const ProjectionInject g(k, 2048, 4, stream);
+    const auto ref = g.run(stream, "0");
+    for (int repeat = 0; repeat < 2; ++repeat) {
+      const auto got = g.run(stream, "1");
+      if (route) {
+        CHECK_EQ(got.dispatches + 1, ref.dispatches);
+        CHECK_EQ(
+            got.last_kernel,
+            static_cast<int64_t>(omarchy::ComputeKernel::
+                                     QmmVecQ4WordSubgroupBF16R2S4W2FastB1HcInjectEpi));
+      }
+      expect_same_bf16_bits(ref.outs[0], got.outs[0], stream);
+    }
+  }
+}
+
+TEST_CASE("q4 projection hc_inject fold keeps bf16 edge values") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const PlainColumn column;
+  ProjectionInject g(128, 64, 4, stream);
+  // Signed zeros, infinities, subnormals, the largest finite value and
+  // round-to-even neighbors of one, spread over all four streams.
+  const uint16_t edge[] = {
+      0x0000, 0x8000, 0x7f80, 0xff80, 0x0001, 0x8001, 0x7f7f, 0xff7f,
+      0x3f80, 0x3f81, 0xbf80, 0xbf81, 0x0080, 0x8080, 0x3b80};
+  std::vector<uint16_t> bits(4 * 64);
+  for (size_t i = 0; i < bits.size(); ++i) {
+    bits[i] = edge[i % std::size(edge)];
+  }
+  g.hyper = view(array(bits.data(), Shape{1, 1, 256}, uint16), bfloat16, stream);
+  // Stream scales: negative zero, one, the largest finite value (its
+  // products overflow) and the smallest normal (its products underflow).
+  const uint16_t scales[] = {0x8000, 0x3f80, 0x7f7f, 0x0080};
+  g.inject = view(array(scales, Shape{1, 1, 4}, uint16), bfloat16, stream);
+  eval({g.hyper, g.inject});
+  sync_stream(stream);
+  const auto ref = g.run(stream, "0");
+  const auto got = g.run(stream, "1");
+  if (projection_inject_subgroups(stream)) {
+    CHECK_EQ(got.dispatches + 1, ref.dispatches);
+  }
+  expect_same_bf16_bits(ref.outs[0], got.outs[0], stream);
+}
+
+TEST_CASE("q4 projection hc_inject fold replays or declines off its contract") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const PlainColumn column;
+  omarchy::clear_fold_plan_cache();
+  SUBCASE("a row the caller keeps is not folded") {
+    const ProjectionInject g(128, 64, 4, stream);
+    const auto ref = g.run(stream, "0", true);
+    const auto got = g.run(stream, "1", true);
+    CHECK_EQ(got.dispatches, ref.dispatches);
+    expect_same_bf16_bits(ref.outs[0], got.outs[0], stream);
+    expect_same_bf16_bits(ref.outs[1], got.outs[1], stream);
+  }
+  SUBCASE("an x row off the 16-byte grid replays the projection") {
+    const ProjectionInject g(128, 64, 4, stream, 4);
+    const auto ref = g.run(stream, "0");
+    const auto got = g.run(stream, "1");
+    CHECK_EQ(got.dispatches, ref.dispatches);
+    expect_same_bf16_bits(ref.outs[0], got.outs[0], stream);
+  }
+  SUBCASE("the word column switched off replays the projection") {
+    const ProjectionInject g(128, 64, 4, stream);
+    setenv("MLX_OMARCHY_QMM_VEC_Q4_WORD", "0", 1);
+    const auto ref = g.run(stream, "0");
+    const auto got = g.run(stream, "1");
+    unsetenv("MLX_OMARCHY_QMM_VEC_Q4_WORD");
+    CHECK_EQ(got.dispatches, ref.dispatches);
+    expect_same_bf16_bits(ref.outs[0], got.outs[0], stream);
+  }
+  SUBCASE("a projection that also reads as the stream scales is not folded") {
+    // Square on purpose: hc == n lets one row serve as x and inject.
+    const ProjectionInject g(64, 8, 8, stream);
+    auto eval_pair = [&](const char* fold) {
+      enable_fusion();
+      setenv("MLX_OMARCHY_QMM_HC_INJECT", fold, 1);
+      omarchy::env_note_eval();
+      array out = [&] {
+        array row = g.project(stream);
+        return fast::hc_inject(g.hyper, row, row, g.hc, stream);
+      }();
+      eval({out});
+      sync_stream(stream);
+      unsetenv("MLX_OMARCHY_QMM_HC_INJECT");
+      omarchy::env_note_eval();
+      return out;
+    };
+    const array ref = eval_pair("0");
+    const array got = eval_pair("1");
+    expect_same_bf16_bits(ref, got, stream);
+  }
+}
+
+// Two sublayers in one eval, as a decode layer runs them: the projection
+// fold writes the streams that the MoE gather epilogue fold then reads.
+TEST_CASE("q4 projection hc_inject fold feeds the moe epilogue fold") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  set_compile_mode(CompileMode::disabled);
+  const PlainColumn column;
+  constexpr int E = 8;
+  constexpr int K = 128;
+  constexpr int N = 256;
+  constexpr int top_k = 4;
+  constexpr int HC = 4;
+  omarchy::clear_fold_plan_cache();
+  const ProjectionInject g(K, N, HC, stream);
+  auto q = quantize(
+      CombineConvRes::bf16_normal({E, N, K}, 0.05f, stream), 64, 4, "affine",
+      std::nullopt, stream);
+  array xe = CombineConvRes::bf16_normal({1, 1, top_k, 1, K}, 1.0f, stream);
+  array shared = CombineConvRes::bf16_normal({1, 1, N}, 1.0f, stream);
+  array gate = CombineConvRes::bf16_normal({1, 1, 1}, 1.0f, stream);
+  array inject2 = CombineConvRes::bf16_normal({1, 1, HC}, 0.7f, stream);
+  const uint32_t ids[top_k] = {5, 0, 7, 2};
+  array rhs(ids, Shape{1, 1, top_k}, uint32);
+  array weights = softmax(
+      random::normal(Shape{1, 1, top_k}, float32, std::nullopt, stream), -1,
+      true, stream);
+  eval({q[0], q[1], q[2], xe, shared, gate, inject2, rhs, weights});
+  sync_stream(stream);
+  auto layer = [&](const char* fold) {
+    enable_fusion();
+    setenv("MLX_OMARCHY_QMM_HC_INJECT", fold, 1);
+    omarchy::env_note_eval();
+    array out = [&] {
+      array h = fast::hc_inject(
+          g.hyper, g.project(stream), g.inject, HC, stream);
+      array lhs =
+          reshape(arange(top_k, uint32, stream), Shape{1, 1, top_k}, stream);
+      array experts = squeeze(
+          gather_qmm(
+              xe, q[0], q[1], q[2], lhs, rhs, true, 64, 4, "affine",
+              std::nullopt, false, stream),
+          -2, stream);
+      array mlp = fast::moe_shared_residual(
+          fast::inkling_moe_combine(experts, weights, stream), shared, gate,
+          stream);
+      return fast::hc_inject(h, mlp, inject2, HC, stream);
+    }();
+    const uint64_t before = counters().vk_compute_dispatches.load();
+    eval({out});
+    sync_stream(stream);
+    unsetenv("MLX_OMARCHY_QMM_HC_INJECT");
+    omarchy::env_note_eval();
+    return std::pair{counters().vk_compute_dispatches.load() - before, out};
+  };
+  const auto [ref_n, ref] = layer("0");
+  for (int repeat = 0; repeat < 2; ++repeat) {
+    const auto [n, got] = layer("1");
+    if (projection_inject_subgroups(stream)) {
+      CHECK_EQ(n + 1, ref_n);
+    }
+    expect_same_bf16_bits(ref, got, stream);
+  }
 }
 
 TEST_CASE("qwen4 fused bf16 router topk fold is bit-exact") {

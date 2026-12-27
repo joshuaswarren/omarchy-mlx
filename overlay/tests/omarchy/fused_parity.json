@@ -171,6 +171,27 @@
         "GatherQmmQ4W2R2S4MoeEpiBF16"
       ]
     },
+    "q4-qkv-cache-in-place": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "q4 qkv projections store the k/v rows into owned caches in place",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R2S16"
+      ]
+    },
+    "q4-projection-hc-inject": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "q4 output projection folds hc_inject on the plain column",
+      "kernels": [
+        "QmmVecQ4WordSubgroupBF16B1HcInjectEpi"
+      ]
+    },
+    "q4-projection-hc-inject-fast": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "q4 output projection folds hc_inject on the r2s4w2 fast column",
+      "kernels": [
+        "QmmVecQ4WordSubgroupBF16R2S4W2FastB1HcInjectEpi"
+      ]
+    },
     "qwen4-router-fused-topk": {
       "binary": "omarchy_fused_chain_tests",
       "case": "qwen4 fused bf16 router topk fold is bit-exact",

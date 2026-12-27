@@ -3392,6 +3392,13 @@ enum class ComputeKernel : uint16_t {
   SdpaDecodeSplitP1R8By4BF16Hd256,
   SdpaDecodeSplitP1R8By2BF16Hd256,
   SdpaDecodeSplitP1R8By1BF16Hd256,
+  // qmm_vec.comp -DQMM_VEC_HC_INJECT: the one-row Q4 g64 bf16 projection
+  // with fast::HcInject as a per-column epilogue, on the plain 2x4 column
+  // (the G17C pick) and on the R2S4W2 fast batch-1 column. 0-ULP to the
+  // projection + HcInjectBF16. Appended before Count so kernel ids stay
+  // stable.
+  QmmVecQ4WordSubgroupBF16B1HcInjectEpi,
+  QmmVecQ4WordSubgroupBF16R2S4W2FastB1HcInjectEpi,
   Count,
 };
 

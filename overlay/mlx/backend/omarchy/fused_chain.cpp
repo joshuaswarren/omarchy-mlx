@@ -1553,6 +1553,24 @@ struct QmmConvResFold {
   // re-releasing every finished plan on every node.
   bool released{false};
 };
+// QuantizedMatmul (a sublayer's Q4 g64 output projection: GDN out_proj,
+// attention o_proj) + HcInject (decode, one row): skips the private
+// projection node; one GEMV dispatch adds x * inject into every
+// hyper-connection stream as a per-column epilogue (one dispatch, one
+// barrier and the projected row's store and load fewer per sublayer, the
+// same bits). MLX_OMARCHY_QMM_HC_INJECT=0/1 overrides the per-part default
+// (qmm_hc_inject_default_part).
+struct QmmHcInjectFold {
+  array qmm_node;
+  std::shared_ptr<Primitive> qmm_prim;
+  std::vector<array> qmm_inputs;
+  array inject_node;
+  enum class State : uint8_t { pending, done, failed } state{State::pending};
+  // Set by release_completed() once this plan's refs are
+  // dropped: the per-node sweep skips it instead of
+  // re-releasing every finished plan on every node.
+  bool released{false};
+};
 // InklingPostAttnConvNorm / InklingPostMlpConvRes + DepthAttention(Norm):
 // the producer's split pass skips its NormApply and the consumer's vec4
 // kernel applies the RMS scale as it loads the row (one dispatch fewer per
@@ -1869,6 +1887,9 @@ struct EagerFusionState {
   TapeIndex<size_t> qmm_convres_skip_roles;
   TapeIndex<size_t> qmm_convres_roles;
   std::vector<QmmConvResFold> qmm_convres_folds;
+  TapeIndex<size_t> qmm_hc_inject_skip_roles;
+  TapeIndex<size_t> qmm_hc_inject_roles;
+  std::vector<QmmHcInjectFold> qmm_hc_inject_folds;
   TapeIndex<size_t> norm_apply_producer_roles;
   TapeIndex<size_t> norm_apply_consumer_roles;
   std::vector<NormApplyFold> norm_apply_folds;
@@ -1966,6 +1987,8 @@ struct EagerFusionState {
       moe_combine_convres_roles.track_ = &role_members;
       qmm_convres_skip_roles.track_ = &role_members;
       qmm_convres_roles.track_ = &role_members;
+      qmm_hc_inject_skip_roles.track_ = &role_members;
+      qmm_hc_inject_roles.track_ = &role_members;
       norm_apply_producer_roles.track_ = &role_members;
       norm_apply_consumer_roles.track_ = &role_members;
       grouped_rms_roles.track_ = &role_members;
@@ -2016,6 +2039,8 @@ struct EagerFusionState {
     moe_combine_convres_roles.prepare(tape_size);
     qmm_convres_skip_roles.prepare(tape_size);
     qmm_convres_roles.prepare(tape_size);
+    qmm_hc_inject_skip_roles.prepare(tape_size);
+    qmm_hc_inject_roles.prepare(tape_size);
     norm_apply_producer_roles.prepare(tape_size);
     norm_apply_consumer_roles.prepare(tape_size);
     grouped_rms_roles.prepare(tape_size);
@@ -2059,6 +2084,7 @@ struct EagerFusionState {
     gather_fp_combine_folds.clear();
     moe_combine_convres_folds.clear();
     qmm_convres_folds.clear();
+    qmm_hc_inject_folds.clear();
     norm_apply_folds.clear();
     grouped_rms_folds.clear();
     norm_gated_folds.clear();
@@ -2138,15 +2164,22 @@ struct EagerFusionState {
         a = dead;
       }
     };
-    auto release_window = [&release_member](KvDirectWindow& w) {
-      release_member(w.node);
-      release_member(w.base);
-    };
-    auto release_window_opt = [&release_member](std::optional<KvDirectWindow>& w) {
-      if (w) {
-        release_member(w->node);
-        release_member(w->base);
+    // A window's node is the cache SliceUpdate. bind_kv_window_storage gives
+    // it storage when its producer fires, ahead of the node's own turn, and
+    // that turn still reads inputs()[0] to alias the output to the cache. So
+    // storage does not show that the node ran; only its status does.
+    auto release_window_opt = [this, &dead, &release_member](
+                                  std::optional<KvDirectWindow>& w) {
+      if (!w) {
+        return;
       }
+      if (w->node.status() != array::Status::unscheduled) {
+        w->node.inputs().clear();
+      } else {
+        detachable_members.insert(w->node.id());
+      }
+      w->node = dead;
+      release_member(w->base);
     };
     auto release_steps = [&dead, &release_member](auto& steps) {
       for (auto& step : steps) {
@@ -2481,6 +2514,17 @@ struct EagerFusionState {
         release_member(fold.conv_node);
       }
     }
+    for (auto& fold : qmm_hc_inject_folds) {
+      if ((fold.state == QmmHcInjectFold::State::done ||
+          fold.state == QmmHcInjectFold::State::failed) &&
+          !fold.released) {
+          fold.released = true;
+          ++test_release_count_;
+        release_member(fold.qmm_node);
+        fold.qmm_inputs.clear();
+        release_member(fold.inject_node);
+      }
+    }
     for (auto& fold : grouped_rms_folds) {
       if ((fold.state == GroupedRmsNormFold::State::done ||
           fold.state == GroupedRmsNormFold::State::failed) &&
@@ -2641,6 +2685,51 @@ static bool qmm_convres_fold_nodes(const array& qmm, const array& conv_node) {
   const array& x = conv_node.inputs()[1];
   return x.ndim() == 3 && x.shape(0) == 1 && x.shape(1) == 1 &&
       rope_norm_fold_node_private(qmm, conv_node.siblings().size() + 1);
+}
+
+// Parts whose decode folds the output projection into HcInject by default.
+// Pure.
+inline bool qmm_hc_inject_default_part(const std::string& device_name) {
+  (void)device_name;
+  return false;
+}
+
+// MLX_OMARCHY_QMM_HC_INJECT=0/1 forces the projection + HcInject fold off or
+// on; unset or empty follows qmm_hc_inject_default_part.
+static bool qmm_hc_inject_enabled(const Device& device) {
+  const char* env = omarchy::env_str("MLX_OMARCHY_QMM_HC_INJECT");
+  if (env != nullptr && env[0] != '\0') {
+    return std::strcmp(env, "0") != 0;
+  }
+  return qmm_hc_inject_default_part(device.capabilities().device_name);
+}
+
+// The projection + HcInject fold's tape shape: a private one-row affine Q4
+// g64 bf16 QuantizedMatmul that is the x input, and only that input, of an
+// HcInject on its stream.
+static bool qmm_hc_inject_fold_nodes(const array& qmm, const array& inj) {
+  if (!is_op(&qmm, typeid(QuantizedMatmul)) || qmm.inputs().size() != 4 ||
+      !is_op(&inj, typeid(fast::HcInject)) || inj.inputs().size() != 3 ||
+      inj.inputs()[1].id() != qmm.id() || inj.inputs()[0].id() == qmm.id() ||
+      inj.inputs()[2].id() == qmm.id() ||
+      qmm.primitive().stream() != inj.primitive().stream() ||
+      qmm.primitive().stream().device.type != mlx::core::Device::gpu ||
+      qmm.dtype() != bfloat16 || inj.dtype() != bfloat16 || qmm.ndim() < 1) {
+    return false;
+  }
+  const auto [group_size, bits, mode, transpose] =
+      static_cast<const QuantizedMatmul&>(qmm.primitive()).state();
+  if (group_size != 64 || bits != 4 || mode != QuantizationMode::Affine ||
+      !transpose) {
+    return false;
+  }
+  const int64_t hc =
+      static_cast<const fast::HcInject&>(inj.primitive()).hc();
+  return static_cast<int64_t>(qmm.size()) == qmm.shape(-1) && hc >= 1 &&
+      hc <= 32 &&
+      static_cast<int64_t>(inj.size()) == hc * qmm.shape(-1) &&
+      static_cast<int64_t>(inj.inputs()[2].size()) == hc &&
+      rope_norm_fold_node_private(qmm, 1);
 }
 
 // MLX_OMARCHY_INKLING_GATHER_CONVRES=0/1 forces the expert output GEMM out of
@@ -3439,6 +3528,7 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_INKLING_OPROJ_CONVRES"));
   mix_env(omarchy::env_str("MLX_OMARCHY_SOFTCAP_CHAIN"));
   mix_env(omarchy::env_str("MLX_OMARCHY_INKLING_GATHER_CONVRES"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_QMM_HC_INJECT"));
 }
 
 constexpr uint32_t kExternalSlotBit = 0x80000000u;
@@ -3991,6 +4081,10 @@ struct QmmConvResTmpl {
   uint32_t qmm_idx{0};
   uint32_t conv_idx{0};
 };
+struct QmmHcInjectTmpl {
+  uint32_t qmm_idx{0};
+  uint32_t inject_idx{0};
+};
 struct NormApplyTmpl {
   uint32_t consumer_idx{0};
   bool normed_in_tape{false};
@@ -4100,6 +4194,7 @@ struct FoldPlanTemplate {
   std::vector<GatherFpCombineTmpl> gather_fp_combine_folds;
   std::vector<MoeCombineConvResTmpl> moe_combine_convres_folds;
   std::vector<QmmConvResTmpl> qmm_convres_folds;
+  std::vector<QmmHcInjectTmpl> qmm_hc_inject_folds;
   std::vector<NormApplyTmpl> norm_apply_folds;
   std::vector<GroupedRmsNormTmpl> grouped_rms_folds;
   std::vector<NormGatedTmpl> norm_gated_folds;
@@ -5140,6 +5235,16 @@ std::optional<FoldPlanTemplate> extract_fold_plan_template(
       return std::nullopt;
     }
     tmpl.qmm_convres_folds.push_back(QmmConvResTmpl{*q_idx, *v_idx});
+  }
+  // 18c. QuantizedMatmul (output projection) + HcInject folds.
+  tmpl.qmm_hc_inject_folds.reserve(state.qmm_hc_inject_folds.size());
+  for (const auto& f : state.qmm_hc_inject_folds) {
+    auto q_idx = find_tape_pos(f.qmm_node.id(), id_map);
+    auto i_idx = find_tape_pos(f.inject_node.id(), id_map);
+    if (!q_idx || !i_idx) {
+      return std::nullopt;
+    }
+    tmpl.qmm_hc_inject_folds.push_back(QmmHcInjectTmpl{*q_idx, *i_idx});
   }
   // 15. Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight) folds.
   tmpl.grouped_rms_folds.reserve(state.grouped_rms_folds.size());
@@ -6395,6 +6500,24 @@ bool instantiate_fold_plan(
         qmm_node.inputs(),
         conv_node,
         QmmConvResFold::State::pending});
+  }
+  // 18c. QuantizedMatmul (output projection) + HcInject folds.
+  state.qmm_hc_inject_folds.reserve(tmpl.qmm_hc_inject_folds.size());
+  for (size_t fi = 0; fi < tmpl.qmm_hc_inject_folds.size(); ++fi) {
+    const auto& ft = tmpl.qmm_hc_inject_folds[fi];
+    const array& qmm_node = tape[ft.qmm_idx];
+    const array& inject_node = tape[ft.inject_idx];
+    if (!qmm_hc_inject_fold_nodes(qmm_node, inject_node)) {
+      return false;
+    }
+    state.qmm_hc_inject_skip_roles.put_if_absent(qmm_node.id(), fi);
+    state.qmm_hc_inject_roles.put_if_absent(inject_node.id(), fi);
+    state.qmm_hc_inject_folds.push_back(QmmHcInjectFold{
+        qmm_node,
+        qmm_node.primitive_ptr(),
+        qmm_node.inputs(),
+        inject_node,
+        QmmHcInjectFold::State::pending});
   }
   // 15. Fused grouped RMSNorm + Multiply(weight) folds.
   state.grouped_rms_folds.reserve(tmpl.grouped_rms_folds.size());
@@ -13858,6 +13981,37 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
           QmmConvResFold::State::pending});
     }
   }
+  // QuantizedMatmul (a sublayer's output projection) + HcInject (decode, one
+  // row): skips the private projection node; one GEMV dispatch writes the
+  // injected streams. Runs after the MoE epilogue fold above, which claims
+  // the HcInject behind a gather. Where the projection would not take a word
+  // column the dispatch refuses and the projection replays.
+  for (const auto& inj : tape) {
+    if (!is_op(&inj, typeid(fast::HcInject)) || claimed.count(inj.id()) ||
+        inj.inputs().size() != 3) {
+      continue;
+    }
+    const Device* dev = stream_device(inj);
+    if (dev == nullptr || !qmm_hc_inject_enabled(*dev)) {
+      continue;
+    }
+    const array* qmm = lookup(inj.inputs()[1]);
+    if (qmm == nullptr || claimed.count(qmm->id()) || uses[qmm->id()] != 1 ||
+        !qmm_hc_inject_fold_nodes(*qmm, inj)) {
+      continue;
+    }
+    const size_t fi = state->qmm_hc_inject_folds.size();
+    state->qmm_hc_inject_skip_roles.put_if_absent(qmm->id(), fi);
+    state->qmm_hc_inject_roles.put_if_absent(inj.id(), fi);
+    claimed.put_if_absent(qmm->id(), 1);
+    claimed.put_if_absent(inj.id(), 1);
+    state->qmm_hc_inject_folds.push_back(QmmHcInjectFold{
+        *qmm,
+        qmm->primitive_ptr(),
+        qmm->inputs(),
+        inj,
+        QmmHcInjectFold::State::pending});
+  }
   // Fused grouped RMSNorm (weight=None) + Reshape + Multiply(weight):
   //   r1  = [Reshape](x)                         (..., G, D)
   //   rn  = fast::RMSNorm(r1, scalar_one, eps)   (..., G, D)
@@ -16687,6 +16841,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.gather_fp_combine_skip_roles, id) ||
         in_idx(es.moe_combine_convres_skip_roles, id) ||
         in_idx(es.qmm_convres_skip_roles, id) ||
+        in_idx(es.qmm_hc_inject_skip_roles, id) ||
         in_map(es.sdpa_transpose_skip_roles, id) ||
         in_map(es.sdpa_outgate_skip_roles, id) ||
         in_map(es.sdpa_online_rope_skip_roles, id) ||
@@ -16715,6 +16870,7 @@ bool dispatch_inkling_mg_batch(
         in_idx(es.gather_fp_combine_roles, id) ||
         in_idx(es.moe_combine_convres_roles, id) ||
         in_idx(es.qmm_convres_roles, id) ||
+        in_idx(es.qmm_hc_inject_roles, id) ||
         in_idx(es.norm_apply_producer_roles, id) ||
         in_idx(es.norm_apply_consumer_roles, id) ||
         in_map(es.sdpa_transpose_plans, id) ||
@@ -17566,6 +17722,42 @@ bool try_eval_eager_fusion(array& node, const Stream& stream) {
       na->produced = true;
       return true;
     }
+    return false;
+  }
+  if (auto skip = eager_state->qmm_hc_inject_skip_roles.find(node.id());
+      skip != nullptr) {
+    return eager_state->qmm_hc_inject_folds[*skip].state !=
+        QmmHcInjectFold::State::failed;
+  }
+  if (auto iit = eager_state->qmm_hc_inject_roles.find(node.id());
+      iit != nullptr) {
+    auto& fold = eager_state->qmm_hc_inject_folds[*iit];
+    if (fold.state != QmmHcInjectFold::State::pending) {
+      return fold.state == QmmHcInjectFold::State::done;
+    }
+    auto& encoder = get_command_encoder(stream);
+    // The skipped projection's inputs are operands of whichever dispatch
+    // runs below, and no eval pins them as its inputs.
+    for (const auto& input : fold.qmm_inputs) {
+      encoder.add_temporary(input);
+    }
+    if (fold.qmm_prim &&
+        dispatch_qmm_hc_inject(
+            *fold.qmm_prim, fold.qmm_inputs, node.primitive(), node.inputs(),
+            node)) {
+      fold.state = QmmHcInjectFold::State::done;
+      fold.qmm_inputs.clear();
+      return true;
+    }
+    fold.state = QmmHcInjectFold::State::failed;
+    // The skip path passed the projection; eval it into a fresh output and
+    // share the buffer back so HcInject's own eval reads its x.
+    array tmp(fold.qmm_node.shape(), fold.qmm_node.dtype(), fold.qmm_prim, {});
+    std::vector<array> q_outs{tmp};
+    fold.qmm_prim->eval_gpu(fold.qmm_inputs, q_outs);
+    fold.qmm_node.copy_shared_buffer(tmp);
+    encoder.add_temporary(fold.qmm_node);
+    fold.qmm_inputs.clear();
     return false;
   }
   if (auto skip = eager_state->qmm_convres_skip_roles.find(node.id());

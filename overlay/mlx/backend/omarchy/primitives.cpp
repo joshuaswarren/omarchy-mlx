@@ -44298,6 +44298,123 @@ static bool post_attn_conv_norm_qmm(
   return true;
 }
 
+// The one-row Q4 g64 bf16 projection -> HcInject fold (fused_chain): one
+// QmmVec dispatch whose per-column epilogue writes hyper + x * inject for
+// every stream with HcInject's double rounding. Every word column keeps the
+// 2x4 column's strided per-lane chain (select_default_qmm_geometry_name), so
+// the tile is a speed choice: the composed projection's own pick when that
+// has an epilogue build, else R2S4W2 fast where its shape contract holds,
+// else the plain 2x4 column. Returns false having allocated nothing when the
+// projection would not take a word column or a shape is off.
+static bool hc_inject_qmm(
+    const QuantizedMatmul& qmm,
+    const std::vector<array>& qmm_inputs,
+    HcInject& prim,
+    const std::vector<array>& inputs,
+    array& out) {
+  const std::string tag = prim.name();
+  auto s = prim.stream();
+  if (s.device == Device::cpu || !omarchy::q4_word_enabled()) {
+    return false;
+  }
+  auto& encoder = omarchy::get_command_encoder(s);
+  const auto [group_size, bits, mode, transpose] = qmm.state();
+  const array& x = qmm_inputs.at(0);
+  const array& w = qmm_inputs.at(1);
+  const array& sc = qmm_inputs.at(2);
+  const array& bi = qmm_inputs.at(3);
+  const array& hyper = inputs.at(0);
+  const array& inject = inputs.at(2);
+  if (group_size != 64 || bits != 4 || mode != QuantizationMode::Affine ||
+      !transpose || w.dtype() != uint32 || w.ndim() != 2 || sc.ndim() != 2 ||
+      sc.shape() != bi.shape() || x.ndim() < 1) {
+    return false;
+  }
+  for (const array* a : {&x, &sc, &bi, &hyper, &inject}) {
+    if (a->dtype() != bfloat16) {
+      return false;
+    }
+  }
+  for (const array* a : {&x, &w, &sc, &bi, &hyper, &inject}) {
+    if (!a->flags().row_contiguous) {
+      return false;
+    }
+  }
+  const size_t n = static_cast<size_t>(w.shape(0));
+  const size_t k = static_cast<size_t>(x.shape(-1));
+  const size_t hc = static_cast<size_t>(prim.hc());
+  // The epilogue writes stream s from subgroup lane s.
+  if (n == 0 || k == 0 || k % 64u != 0 || x.size() != k || hc == 0 ||
+      hc > 32u || static_cast<size_t>(w.shape(1)) * 8u != k ||
+      static_cast<size_t>(sc.shape(0)) != n ||
+      static_cast<size_t>(sc.shape(1)) * 64u != k ||
+      hyper.size() != hc * n || out.size() != hc * n || inject.size() != hc) {
+    return false;
+  }
+  const auto& caps = encoder.device().capabilities();
+  const auto subgroup_ok = [](const auto& c) {
+    return (c.subgroup_size == 32u || c.subgroup_size_32_wide_admitted ||
+            c.subgroup_size_32_admitted_max_wg >= 256u) &&
+        (c.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0;
+  };
+  if (!subgroup_ok(caps) || encoder.device().compute().binding_limit() < 7u) {
+    return false;
+  }
+  const uint32_t x_off = checked_item_offset(x, x.size(), tag, out);
+  const uint32_t w_off = checked_item_offset(w, w.size(), tag, out);
+  // The word column reads x through a packed uvec4 view.
+  if ((x_off & 7u) != 0u) {
+    return false;
+  }
+  const uint32_t rows = checked_u32(n, tag, out);
+  const uint32_t width = checked_u32(k, tag, out);
+  // Both epilogue builds cover 8 columns per workgroup.
+  const uint32_t groups = (rows + 7u) / 8u;
+  if (groups > omarchy::kMaxComputeGroupCountX) {
+    return false;
+  }
+  using K = omarchy::ComputeKernel;
+  const K pick =
+      lm_head_gemv_pick(encoder, true, rows, width, w_off, x.size()).first;
+  const char* r2s4_env = omarchy::env_str("MLX_OMARCHY_WORD_R2S4");
+  const bool r2s4_off = r2s4_env != nullptr && std::strcmp(r2s4_env, "0") == 0;
+  const bool fast = pick == K::QmmVecQ4WordSubgroupBF16R2S4W2FastB1 ||
+      (pick != K::QmmVecQ4WordSubgroupBF16 && !r2s4_off &&
+       width % 512u == 0u && rows % 8u == 0u && (w_off & 1u) == 0u);
+  const K kernel = fast ? K::QmmVecQ4WordSubgroupBF16R2S4W2FastB1HcInjectEpi
+                        : K::QmmVecQ4WordSubgroupBF16B1HcInjectEpi;
+  omarchy::capsim::require_backed(
+      encoder.device(),
+      caps,
+      true,
+      "QmmVecQ4WordSubgroupBF16*HcInjectEpi",
+      "subgroup_size==32||32-wide||pin32_wg>=256+subgroup_ops_mask[ARITHMETIC]",
+      subgroup_ok(encoder.device().hardware_capabilities()));
+  out.set_data(allocate_omarchy(out.nbytes()));
+  omarchy::ComputeParams params;
+  params.count = rows;
+  params.operation = 4u;
+  params.reduce_size = 64u;
+  params.output_size = rows;
+  params.lhs_offset = x_off;
+  params.rhs_offset = w_off;
+  params.aux_offset = checked_item_offset(sc, sc.size(), tag, out);
+  params.aux_size = checked_item_offset(bi, bi.size(), tag, out);
+  params.output_offset = checked_item_offset(out, out.size(), tag, out);
+  params.matrix_m = 1u;
+  params.matrix_n = rows;
+  params.matrix_k = width;
+  params.shape[0] = 1u;
+  params.shape[3] = static_cast<uint32_t>(hc);
+  params.in_strides[0] = checked_item_offset(hyper, hyper.size(), tag, out);
+  params.in_strides[1] = checked_item_offset(inject, inject.size(), tag, out);
+  std::array<omarchy::ComputeBinding, 7> bindings{
+      binding(x), binding(w), binding(sc), binding(bi), binding(out),
+      binding(hyper), binding(inject)};
+  encoder.dispatch_compute(kernel, bindings, params, groups, 1u, 1u);
+  return true;
+}
+
 void InklingPostAttnConvNorm::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
@@ -46949,6 +47066,25 @@ bool dispatch_qmm_post_attn_conv_norm(
       conv_inputs,
       outputs,
       deferral);
+}
+
+bool dispatch_qmm_hc_inject(
+    const Primitive& qmm_prim,
+    const std::vector<array>& qmm_inputs,
+    Primitive& inject_prim,
+    const std::vector<array>& inject_inputs,
+    array& out) {
+  if (typeid(qmm_prim) != typeid(QuantizedMatmul) ||
+      typeid(inject_prim) != typeid(fast::HcInject) ||
+      qmm_inputs.size() != 4 || inject_inputs.size() != 3) {
+    return false;
+  }
+  return fast::hc_inject_qmm(
+      static_cast<const QuantizedMatmul&>(qmm_prim),
+      qmm_inputs,
+      static_cast<fast::HcInject&>(inject_prim),
+      inject_inputs,
+      out);
 }
 
 bool dispatch_gather_post_mlp_conv_res(
