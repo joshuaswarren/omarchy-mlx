@@ -14,8 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 HWMON_ROOT = Path("/sys/class/hwmon")
-# Device names or channel labels that mark a die sensor; the nvme and battery
-# sensors run under their own load and must not drive the chunk.
+# Device names or channel labels that mark a die sensor. Every channel of a
+# matching device counts (macsmc labels its die sensors by SMC key); other
+# devices (nvme) must pass by label. The battery is a thermal zone, not here.
 SOC_SENSOR_HINTS = ("macsmc", "k10temp", "coretemp", "soc", "gpu", "cpu", "die", "package")
 # Die-temperature model of the macOS pressure levels: full headroom below
 # NOMINAL, the throttle point at CRITICAL.

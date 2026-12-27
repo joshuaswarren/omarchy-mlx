@@ -41,6 +41,7 @@ import stat
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 
 # PAR-32: prevent OpenBLAS worker threads from spinning CPU (~9.5% on Apple
@@ -607,7 +608,7 @@ def install_thermal_step(server_module) -> None:
 
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, **kwargs)
-                state["batch"] = self  # upstream keeps one live generator per model
+                state["batch"] = weakref.ref(self)  # upstream keeps one live per model; never pin a swapped-out one
 
         server_module.BatchGenerator = _ThermalBatchGenerator
 
@@ -621,8 +622,9 @@ def install_thermal_step(server_module) -> None:
             thermal = _thermal()
             step = thermal.step_cap(step, thermal.read_sample().pressure)
             cli.prefill_step_size = step
-            if state["batch"] is not None:
-                state["batch"].prefill_step_size = step
+            batch = state["batch"]() if state["batch"] is not None else None
+            if batch is not None:
+                batch.prefill_step_size = step
         return original(self, tokenizer, request, args)
 
     _tokenize._omarchy_thermal_step = True  # noqa: B010 - guard flag

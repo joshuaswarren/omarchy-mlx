@@ -12,6 +12,7 @@ import os
 import sys
 import types
 import unittest
+import weakref
 from pathlib import Path
 from unittest import mock
 
@@ -150,6 +151,21 @@ class ThermalStepHookTests(unittest.TestCase):
             gen._tokenize(None, None, None)
         self.assertEqual(live.prefill_step_size, 256)
         self.assertEqual(old.prefill_step_size, 512)
+
+    def test_a_dropped_generator_is_not_pinned_and_its_slot_is_skipped(self):
+        import gc
+        mod = fake_server()
+        shim.install_thermal_step(mod)
+        gen = mod.ResponseGenerator()
+        gen._tokenize(None, None, None)
+        gone = mod.BatchGenerator(prefill_step_size=512)
+        ref = weakref.ref(gone)
+        del gone
+        gc.collect()
+        self.assertIsNone(ref())
+        with mock.patch.object(thermal, "read_sample", return_value=hot()):
+            gen._tokenize(None, None, None)
+        self.assertEqual(gen.cli_args.prefill_step_size, 256)
 
     def test_kill_switch_keeps_the_admitted_chunk(self):
         mod = fake_server(step=512)
