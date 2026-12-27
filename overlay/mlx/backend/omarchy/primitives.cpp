@@ -29615,9 +29615,8 @@ void GatedDeltaUpdate::eval_gpu(
   const int steps = T > 0 ? k.shape(1) / T : 1;
   const bool product = steps > 1 || Dk != 128 || Dv != 128;
 
-  // Batched decode (T == 1, no padding mask) runs the fused decode kernel
-  // over B * Hv heads; every per-sequence input is [B, 1, Hv, .]. Masked
-  // batches and B > 1 prefill keep the composed fallback.
+  // Only maskless T=1 batches have the same layout as one row of B * Hv heads.
+  // Masked batches and B > 1 prefill keep the composed fallback.
   // MLX_OMARCHY_GDN_DECODE_BATCH=0 restores the B == 1 gate.
   static const bool gdn_decode_batch =
       decode_path_override("MLX_OMARCHY_GDN_DECODE_BATCH") != 0;
@@ -29640,43 +29639,30 @@ void GatedDeltaUpdate::eval_gpu(
         (A_log.dtype() == bfloat16 || A_log.dtype() == float32) &&
         dt_bias.dtype() == bfloat16;
   } else {
-    // Upstream MLX v0.33.0 keeps beta in float32 alongside g (mlx/fast.cpp);
-    // prefill shaders load float32 beta via flag bit 16u while preserving
-    // bfloat16 compatibility for callers and exported graphs.
     fused_ready = fused_ready &&
+        (g.dtype() == bfloat16 || g.dtype() == float32) &&
         (beta.dtype() == bfloat16 || beta.dtype() == float32);
   }
   const bool channel_decay = !raw_gates_mode && g.ndim() == 4;
-  bool decode_shape = fused_ready && T == 1 && !product &&
+  const bool decode_shape = fused_ready && T == 1 && !product &&
       (raw_gates_mode ||
        (!channel_decay && g.dtype() == bfloat16 && beta.dtype() == bfloat16));
-  // compute_g produces float32 gates (exp of f32), so the fused path
-  // takes g in f32 or bf16; the shader selects by flag bit2. Raw-gates
-  // mode carries no precomputed g.
-  if (!raw_gates_mode) {
-    bool g_ok = g.dtype() == bfloat16 || g.dtype() == float32;
-    fused_ready = fused_ready && g_ok;
-  }
-  // Prefill scan: same contract as the decode kernel extended over the
-  // token axis (one workgroup per head, sequential scan; state rides hf).
-  // g is [B,T,H] (scalar decay) or [B,T,H,Dk] (per-channel decay; the
-  // kernel takes a push-constant flag).
-  // Ling/KDA uses a decay per key channel even at T=1. The scalar
-  // decode kernel cannot read that gate; the serial scan can process
-  // one token directly with its f32 gate and beta. Its grid is B=1.
-  bool prefill_shape = !raw_gates_mode && fused_ready &&
-      (T > 1 || product || (channel_decay && B == 1)) &&
+
+  // MLX promotes g and beta to f32 even at T=1. Use the scan's f32 loads:
+  // casting back to bf16 for the decode kernel would round near-one decay to 1.
+  constexpr uint32_t kGdnWorkgroupsPerHead = 4; // 128 value rows / 32 per group
+  const size_t scan_heads = static_cast<size_t>(B) * Hv;
+  const bool scalar_decode_scan = T == 1 && !raw_gates_mode && !product &&
+      g.ndim() == 3 && g.shape(0) == B && g.shape(1) == 1 && g.shape(2) == Hv &&
+      beta.shape() == g.shape() && k.shape() == q.shape() &&
+      h0.size() == outputs.at(1).size() && scan_heads > 0 &&
+      scan_heads <= omarchy::kMaxComputeGroupCountX / kGdnWorkgroupsPerHead;
+  const bool prefill_shape = !raw_gates_mode && fused_ready && !decode_shape &&
+      h0.dtype() == float32 &&
+      (T > 1 || product || (channel_decay && B == 1) || scalar_decode_scan) &&
       (g.ndim() == 3 || channel_decay) &&
       (product || outputs.at(0).shape() == v.shape());
-  if (decode_shape || prefill_shape) {
-    // Strided inputs (in-model callers pass v sliced from a fused qkv
-    // projection) are materialized below into dense temporaries recorded
-    // on the encoder - a plain device copy, no host sync. Requiring
-    // row_contiguous here instead silently routed every in-model call to
-    // the per-token composed fallback plus a full encoder synchronize.
-  } else {
-    fused_ready = false;
-  }
+  fused_ready = decode_shape || prefill_shape;
   if (!fused_ready) {
     if (omarchy::env_str("GDN_FALLBACK_DEBUG") != nullptr) {
       std::fprintf(
@@ -29936,10 +29922,6 @@ void GatedDeltaUpdate::eval_gpu(
     Hk = Hv;
   }
 
-  // Decode kernel and prefill scan: LANES=4 threads per Dv row, 128-thread
-  // workgroups over 32 rows, so a head takes Dv / 32 = 4 workgroups
-  // (shader constants).
-  constexpr uint32_t kGdnWorkgroupsPerHead = 4;
   // Decode (T=1): the single-token kernel over B * Hv heads.
   if (decode_shape) {
     out.set_data(allocate_omarchy(out.nbytes()));
@@ -30158,7 +30140,7 @@ void GatedDeltaUpdate::eval_gpu(
   // parity with macOS ranks above 3.2 % prefill, so mode 2 is opt-in. Its
   // outputs are NOT bit-identical to the scan (subgroup reduction trees), so
   // the env is the A/B lever and the fp64 tolerance test is the numerics
-  // gate. T=1 stays on the decode kernel (decode_shape returns above).
+  // gate. T=1 uses either the decode kernel or the serial scan.
   const char* recur32_env = omarchy::env_str("MLX_OMARCHY_GDN_RECUR32");
   const int gdn_recur32_default = omarchy::gdn_recur32_default_mode(
       gdn_caps.device_name,
@@ -30545,21 +30527,12 @@ void GatedDeltaUpdate::eval_gpu(
   const uint32_t kGdnChunk =
       gdn_chunked ? 64u : std::max<uint32_t>(static_cast<uint32_t>(T), 1u);
   uint32_t chunks = (static_cast<uint32_t>(T) + kGdnChunk - 1) / kGdnChunk;
-  size_t snap_elems = chunks > 1
-      ? static_cast<size_t>(Hv) * Dv * Dk * (chunks - 1)
-      : 1;
-  array snapshots(Shape{static_cast<int>(snap_elems)}, float32, nullptr, {});
-  array::Flags snap_flags;
-  snap_flags.contiguous = true;
-  snap_flags.row_contiguous = true;
-  snapshots.set_data(
-      allocate_omarchy(snapshots.nbytes()),
-      snapshots.size(),
-      Strides{1},
-      snap_flags,
-      0);
+  std::optional<array> snapshots;
   if (chunks > 1) {
-    encoder.add_temporary(snapshots);
+    const size_t snap_elems = scan_heads * Dv * Dk * (chunks - 1);
+    snapshots.emplace(Shape{static_cast<int>(snap_elems)}, float32, nullptr, std::vector<array>{});
+    snapshots->set_data(allocate_omarchy(snapshots->nbytes()));
+    encoder.add_temporary(*snapshots);
   }
 
   omarchy::ComputeParams params;
@@ -30569,7 +30542,7 @@ void GatedDeltaUpdate::eval_gpu(
   params.output_size = checked_u32(hf.data_size(), tag, out);
   params.matrix_m = checked_u32(Dk, tag, out);
   params.matrix_n = checked_u32(Dv, tag, out);
-  params.matrix_k = checked_u32(Hv, tag, out);
+  params.matrix_k = checked_u32(scan_heads, tag, out);
   // Item offsets into each bound buffer (views split from wider tensors
   // keep their base offset; the shader adds these to every index).
   params.lhs_offset = checked_item_offset(q, q.size(), tag, out);
@@ -30592,8 +30565,6 @@ void GatedDeltaUpdate::eval_gpu(
         checked_item_offset(*mask, mask->size(), tag, out);
     g_flags |= 2u;
   }
-  omarchy::ComputeBinding snapshot_binding =
-      chunks > 1 ? binding(snapshots) : binding(out);
   std::array<omarchy::ComputeBinding, 11> bindings{
       binding(q),
       binding(k),
@@ -30605,7 +30576,7 @@ void GatedDeltaUpdate::eval_gpu(
       binding(hf),
       has_mask ? binding(*mask) : binding(out),
       binding(g),
-      snapshot_binding};
+      binding(snapshots ? *snapshots : out)};
   // The hoisted-products build is bit-identical to the previous form (see the
   // shader header); MLX_OMARCHY_GDN_PREFILL_LEGACY=1 runs the previous build.
   static const omarchy::ComputeKernel one_step_kernel =
@@ -30615,7 +30586,7 @@ void GatedDeltaUpdate::eval_gpu(
   const omarchy::ComputeKernel scan_kernel = !product ? one_step_kernel
       : Dk == 64 ? omarchy::ComputeKernel::GatedDeltaProductK64BF16
                  : omarchy::ComputeKernel::GatedDeltaProductBF16;
-  const uint32_t scan_groups_x = static_cast<uint32_t>(Hv) *
+  const uint32_t scan_groups_x = params.matrix_k *
       (product ? static_cast<uint32_t>(Dv) / 32u : kGdnWorkgroupsPerHead);
   // Pass 0: prefix scan, snapshots at chunk boundaries. A single chunk
   // has no boundary to snapshot, so pass 1 restores from h0 directly and
