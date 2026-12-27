@@ -220,12 +220,12 @@ def check(table, kernels, cases, root, *, verify_g14c=True):
                                                                                        len(unverified)))
     for k, tol in table["tolerances"].items():
         for key in ("bound", "reason", "token_parity_receipt"):
-            if not str(tol.get(key, "")).strip():
+            value = tol.get(key)
+            if not isinstance(value, str) or not value.strip():
                 errors.append("tolerance %s: missing %s (a kernel is bitwise exact unless all three are given)" % (
                     k, key))
-        receipt = tol.get("token_parity_receipt")
-        if receipt and not (Path(root) / receipt).is_file():
-            errors.append("tolerance %s: token-parity receipt %s does not exist" % (k, receipt))
+            elif key == "token_parity_receipt" and not (Path(root) / value).is_file():
+                errors.append("tolerance %s: token-parity receipt %s does not exist" % (k, value))
         if k not in covered:
             errors.append("tolerance %s: no gate runs it" % k)
     return errors
@@ -447,8 +447,8 @@ def run(table, kernels, build, budget, runner=LAVAPIPE_RUNNER):
 def table_breaks(table, kernels):
     """Deliberately broken copies of `table`: (what broke, the error the gate must raise, the broken table,
     the ComputeKernel names to check it against)."""
-    gated = next(k for g in table["gates"].values() for k in g.get("kernels", []))
-    first = next(iter(table["gates"]))
+    first, gated = next((gid, k) for gid, g in table["gates"].items()
+                        for k in g.get("kernels", []) if re.search(table["fused_kernel_pattern"], k))
     ungated = gated + "ControlBreak"  # still matches fused_kernel_pattern, and no gate names it
     renamed = copy.deepcopy(table)
     renamed["gates"][first]["kernels"] = [gated + "Renamed"]
