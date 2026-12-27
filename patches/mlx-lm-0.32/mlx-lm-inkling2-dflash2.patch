@@ -3,16 +3,21 @@ new file mode 100644
 index 0000000..1111111 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1314 @@
+@@ -0,0 +1,1457 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
-+"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
++"""Vulkan-native DFlash2 block-diffusion speculative drafter.
 +
 +Supports checkpoints with ``architectures: ["DFlash2DraftModel"]`` alongside an
-+Inkling-2 target model, in the nested ``dflash_config`` schema (e.g.
-+``incoai/Inkling-2-Mini-DFlash2``) or the speculators schema (e.g.
-+``RedHatAI/Inkling-2-Mini-speculator.dflash2`` and its block-FP8 ``-FP8``
-+variant, dequantized to BF16 at load).
++Inkling-2 target model, or any llama-family mlx-lm target (``model.layers`` +
++``model.norm``, e.g. Qwen3-8B) through an in-place pass-through tap capture,
++in the nested ``dflash_config`` schema (e.g. ``incoai/Inkling-2-Mini-DFlash2``)
++or the speculators schema (e.g. ``RedHatAI/Inkling-2-Mini-speculator.dflash2``,
++``RedHatAI/Qwen3-8B-speculator.dflash2`` and the block-FP8 ``-FP8`` variant,
++dequantized to BF16 at load). ``prompt_copy=True`` integrates the PromptCopy
++suffix drafter: when the committed text repeats an earlier suffix of at least
++``minimum`` tokens, the copied continuation is verified instead of the neural
++block, and the drafter observes the skipped context before the next block.
 +
 +Design notes:
 +- Fuses every draft layer's context K/V projections into a single matmul,
@@ -225,6 +230,118 @@ index 0000000..1111111 100644
 +            cs.append(256 + n)
 +            n += 1
 +    return {chr(c): b for b, c in zip(bs, cs)}
++
++
++def _target_text_args(model):
++    """``model.args.text`` for Inkling, else the target's own args."""
++    args = getattr(model, "args", None)
++    return getattr(args, "text", None) or args
++
++
++def _target_valid_vocab(model) -> int:
++    args = _target_text_args(model)
++    v = getattr(args, "unpadded_vocab_size", None)
++    if v is None:
++        v = getattr(args, "vocab_size", None)
++    if v is None:
++        v = model.lm_head.weight.shape[0]
++    return int(v)
++
++
++def _supports_capture(model) -> bool:
++    """True when the target forward takes a ``capture=`` kwarg (Inkling-2)."""
++    import inspect
++
++    try:
++        return "capture" in inspect.signature(model.__call__).parameters
++    except (TypeError, ValueError):
++        return False
++
++
++def _conv_logical_entries(model_cache):
++    """The ``(kv, conv)`` pairs of an Inkling cache; [] for plain KVCache lists."""
++    return [e for e in model_cache if isinstance(e, (tuple, list)) and len(e) == 2]
++
++
++class _StandardCapture:
++    """Hidden-state capture for llama-family targets without a ``capture=`` hook.
++
++    Wraps the body's layers (visit indices in ``tap_visits``) and its final
++    norm (the head input) in place, restoring the original modules on exit.
++    The wrappers are pure passthroughs: they add no math, so verify rows stay
++    0-ULP identical to plain decode.
++    """
++
++    def __init__(self, model, tap_visits):
++        body = getattr(model, "model", None)
++        layers = getattr(body, "layers", None)
++        norm = getattr(body, "norm", None)
++        if not isinstance(layers, list) or norm is None:
++            raise ValueError(
++                "DFlash2 needs a target with capture= (Inkling-2) or model.layers + model.norm"
++            )
++        self._body = body
++        self._layers = layers
++        self._saved_layers = list(layers)
++        self._saved_norm = norm
++        self._visits = {int(v) for v in tap_visits}
++        self.taps: list = []
++        self.out = None
++        self.on = False
++        state = self
++
++        class _Wrap(nn.Module):
++            def __init__(self, inner):
++                super().__init__()
++                self.inner = inner
++
++            def __getattr__(self, name):
++                # nn.Module is a dict: delegate layer metadata (use_sliding, ...) to the wrapped module.
++                try:
++                    return super().__getattr__(name)
++                except AttributeError:
++                    inner = self.get("inner")
++                    if inner is None:
++                        raise
++                    return getattr(inner, name)
++
++        class _TapLayer(_Wrap):
++            def __init__(self, inner, visit):
++                super().__init__(inner)
++                self.visit = visit
++
++            def __call__(self, *args, **kwargs):
++                if state.on and self.visit in state._visits:
++                    state.taps.append(args[0] if args else kwargs["x"])
++                return self.inner(*args, **kwargs)
++
++        class _TapNorm(_Wrap):
++            def __call__(self, x):
++                out = self.inner(x)
++                if state.on:
++                    state.out = out
++                return out
++
++        for i, layer in enumerate(self._saved_layers):
++            layers[i] = _TapLayer(layer, i)
++        body.norm = _TapNorm(norm)
++
++    def begin(self) -> None:
++        self.taps = []
++        self.out = None
++        self.on = True
++
++    def end(self):
++        self.on = False
++        if self.out is None:
++            raise RuntimeError("DFlash2 target capture saw no forward pass")
++        return tuple(self.taps) + (self.out,)
++
++    def close(self) -> None:
++        self.on = False
++        for i, layer in enumerate(self._saved_layers):
++            self._layers[i] = layer
++        self._body.norm = self._saved_norm
 +
 +
 +class DraftVocabulary:
@@ -743,7 +860,7 @@ index 0000000..1111111 100644
 +        inp = mx.array(
 +            [[int(anchor_id)] + [self.mask_token_id] * prop_len], dtype=mx.int32
 +        )
-+        lm = target_model.model.language_model
++        lm = getattr(target_model.model, "language_model", target_model.model)
 +        h = lm.embed(inp) if self.input_embed_norm else lm.embed_tokens(inp)
 +        kvd = self.layers[0].self_attn.n_kv_heads * self.layers[0].self_attn.head_dim
 +        if ctx_hidden is not None and ctx_hidden.shape[1] > 0:
@@ -947,9 +1064,9 @@ index 0000000..1111111 100644
 +    with open(p / "config.json", "r", encoding="utf-8") as f:
 +        cfg = _normalize_dflash2_config(json.load(f))
 +
-+    text = model.args.text
++    text = _target_text_args(model)
 +    if cfg["hidden_size"] != text.hidden_size or cfg["vocab_size"] != text.vocab_size:
-+        raise ValueError("DFlash2 hidden size or vocabulary does not match the Inkling target")
++        raise ValueError("DFlash2 hidden size or vocabulary does not match the target")
 +
 +    raw: dict[str, mx.array] = {}
 +    weight_files = sorted(p.glob("*.safetensors"))
@@ -975,11 +1092,9 @@ index 0000000..1111111 100644
 +    dflash.prepare_fused(bits=quant_bits, group_size=group_size)
 +
 +    if tokenizer is not None and hasattr(model, "lm_head"):
-+        text_args = getattr(getattr(model, "args", None), "text", None)
-+        valid_vocab = int(
-+            getattr(text_args, "unpadded_vocab_size", model.lm_head.weight.shape[0])
++        dflash.draft_vocab = DraftVocabulary(
++            model.lm_head, tokenizer, _target_valid_vocab(model)
 +        )
-+        dflash.draft_vocab = DraftVocabulary(model.lm_head, tokenizer, valid_vocab)
 +
 +    return dflash
 +
@@ -1043,7 +1158,7 @@ index 0000000..1111111 100644
 +        from ...omarchy_shortlist import DraftShortlist
 +
 +        dv = DraftShortlist(
-+            model.lm_head, model.args.text.unpadded_vocab_size, draft_vocab, dynamic=draft_vocab_dynamic
++            model.lm_head, _target_valid_vocab(model), draft_vocab, dynamic=draft_vocab_dynamic
 +        )
 +    copier = None
 +    if prompt_copy:
@@ -1058,15 +1173,40 @@ index 0000000..1111111 100644
 +    ctx = mx.stream(stream) if stream is not None else mx.stream(mx.default_device())
 +    with ctx:
 +        capture: dict[str, Any] = {"tap_visits": tap_visits}
++        std_capture = None if _supports_capture(model) else _StandardCapture(model, tap_visits)
++        conv_pairs = _conv_logical_entries(model_cache)
++
++        def _conv_capture(on: bool) -> None:
++            if conv_pairs:
++                _set_conv_capture(conv_pairs, on)
++
++        def _rewind(rejected: int, keep: int) -> None:
++            if rejected > 0:
++                _rewind_kv_cache(
++                    model_cache if conv_pairs else [(e,) for e in model_cache], rejected
++                )
++            if conv_pairs:
++                _rewind_conv_states(conv_pairs, keep)
++
++        def _forward(tokens: mx.array):
++            """One target forward returning ``(logits, raw tap tuple)``."""
++            if std_capture is None:
++                capture["taps"] = []
++                logits = model(tokens[None], cache=model_cache, capture=capture)
++                raw = tuple(capture["taps"]) + (capture.get("out_raw", capture["out"]),)
++            else:
++                std_capture.begin()
++                try:
++                    logits = model(tokens[None], cache=model_cache)
++                except BaseException:
++                    std_capture.on = False
++                    raise
++                raw = std_capture.end()
++            return logits, raw
 +
 +        def _run(tokens: mx.array):
-+            capture["taps"] = []
-+            logits = model(tokens[None], cache=model_cache, capture=capture)
-+            taps = mx.concatenate(
-+                capture["taps"] + [capture.get("out_raw", capture["out"])],
-+                axis=-1,
-+            )
-+            return logits, taps
++            logits, raw = _forward(tokens)
++            return logits, mx.concatenate(list(raw), axis=-1)
 +
 +        generate = importlib.import_module("mlx_lm.generate")
 +
@@ -1085,22 +1225,24 @@ index 0000000..1111111 100644
 +
 +        head = (
 +            generate._greedy_head(model)
-+            if is_greedy and hasattr(generate, "_greedy_head")
++            if is_greedy and std_capture is None and hasattr(generate, "_greedy_head")
 +            else None
 +        )
 +
 +        def _plain(tokens: mx.array):
-+            capture["taps"] = []
 +            if head is not None:
++                capture["taps"] = []
 +                hidden = head.body(tokens[None], cache=model_cache, capture=capture)
 +                tok, lp = head(hidden[:, -1, :])
++                raw_taps = tuple(capture["taps"]) + (
++                    capture.get("out_raw", capture["out"]),
++                )
 +            else:
-+                logits = model(tokens[None], cache=model_cache, capture=capture)
++                logits, raw_taps = _forward(tokens)
 +                raw = logits[0, -1].astype(mx.float32)
 +                lp = raw - mx.logsumexp(raw, -1, keepdims=True)
 +                tok = sampler(lp[None])
 +            quantize()
-+            raw_taps = tuple(capture["taps"]) + (capture.get("out_raw", capture["out"]),)
 +            return tok.reshape(1).astype(mx.uint32), lp, raw_taps
 +
 +        non_common = False
@@ -1239,9 +1381,9 @@ index 0000000..1111111 100644
 +                ver = mx.concatenate(
 +                    [mx.array([anchor], dtype=mx.uint32), da.astype(mx.uint32)]
 +                )
-+                _set_conv_capture(model_cache, True)
++                _conv_capture(True)
 +                logits, taps = _run(ver)
-+                _set_conv_capture(model_cache, False)
++                _conv_capture(False)
 +
 +                if is_greedy and not logits_processors:
 +                    ta = mx.argmax(logits[0, :b], axis=-1)
@@ -1305,8 +1447,7 @@ index 0000000..1111111 100644
 +                keep = n_acc + 1
 +                if use_io:
 +                    expert_io.record(b - 1, n_acc)
-+                _rewind_kv_cache(model_cache, (b - 1) - n_acc)
-+                _rewind_conv_states(model_cache, keep)
++                _rewind((b - 1) - n_acc, keep)
 +                quantize()
 +                ctx_h = taps[:, :keep, :]
 +                gate_ctrl.record_round(keep, r_ms)
@@ -1317,4 +1458,6 @@ index 0000000..1111111 100644
 +        finally:
 +            if _bf_set:
 +                os.environ.pop("MLX_OMARCHY_BATCH_FIRST", None)
-+            _set_conv_capture(model_cache, False)
++            _conv_capture(False)
++            if std_capture is not None:
++                std_capture.close()
