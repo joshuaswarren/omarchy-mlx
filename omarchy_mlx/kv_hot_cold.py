@@ -17,8 +17,9 @@ import math
 import os
 import sys
 from collections import OrderedDict
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterable
 from dataclasses import dataclass, field
+from operator import itemgetter
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import BinaryIO, Generic, Protocol, TypeVar
@@ -128,7 +129,7 @@ class TieredKV(Generic[T]):
         )
         self._sessions: dict[Hashable, _Session] = {}
         self._entries: dict[Key, _Entry] = {}
-        self._hot: OrderedDict[Key, T] = OrderedDict()
+        self._hot: OrderedDict[Key, tuple[_Entry, T]] = OrderedDict()
         self._hot_bytes = 0
         self._tick = 0
         self._closed = False
@@ -236,7 +237,7 @@ class TieredKV(Generic[T]):
         if entry is None:
             return None
         hot = key in self._hot
-        value = self._hot[key] if hot else self._read_cold(entry)
+        value = self._hot[key][1] if hot else self._read_cold(entry)
         self._tick += 1
         if self._frequency:
             entry.score = self._decayed(entry) + 1.0
@@ -252,23 +253,32 @@ class TieredKV(Generic[T]):
         return value
 
     def _decayed(self, entry: _Entry) -> float:
-        return entry.score * 2 ** (-(self._tick - entry.tick) / self._half_life)
+        return entry.score * 2.0 ** (-(self._tick - entry.tick) / self._half_life)
+
+    def _frequency_victims(self, threshold: float, need: int) -> Iterable[Key]:
+        eligible = [
+            (score, victim)
+            for victim, (resident, _) in self._hot.items()
+            if (score := self._decayed(resident)) <= threshold
+        ]
+        if not eligible:
+            return ()
+        by_score = itemgetter(0)
+        _, first = min(eligible, key=by_score)
+        if self._entries[first].size >= need:
+            return (first,)
+        eligible.sort(key=by_score)
+        return (victim for _, victim in eligible)
 
     def _admit(self, key: Key, entry: _Entry, value: T) -> bool:
         if entry.size > self._limit:
             return False
         need = self._hot_bytes + entry.size - self._limit
         if need > 0:
-            if self._frequency:
-                eligible = []
-                for victim in self._hot:
-                    score = self._decayed(self._entries[victim])
-                    if score <= entry.score:
-                        eligible.append((score, victim))
-                eligible.sort(key=lambda item: item[0])
-                ranked = (victim for _, victim in eligible)
-            else:
-                ranked = iter(self._hot)
+            ranked = (
+                self._frequency_victims(entry.score, need)
+                if self._frequency else self._hot
+            )
             victims = []
             for victim in ranked:
                 victims.append(victim)
@@ -280,13 +290,13 @@ class TieredKV(Generic[T]):
             for victim in victims:
                 self._spill(victim)
         self._remove_cold(entry)
-        self._hot[key] = value
+        self._hot[key] = (entry, value)
         self._hot_bytes += entry.size
         return True
 
     def _spill(self, key: Key) -> None:
-        entry = self._entries[key]
-        entry.cold = self._write_cold(self._hot[key])
+        entry, value = self._hot[key]
+        entry.cold = self._write_cold(value)
         del self._hot[key]
         self._hot_bytes -= entry.size
 
