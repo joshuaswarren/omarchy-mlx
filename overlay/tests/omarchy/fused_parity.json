@@ -1,6 +1,16 @@
 {
   "fused_kernel_pattern": "Fused|Fold|Online|RopeNorm|ResNorm|AddRmsNorm|AddLayerNorm|AddNorm|NormSandwich|Epi|Outgate|TopK|Topk|Router|Swiglu|Combine|Chain|Pair|QmmVecQ4Multi(?!Token)|MatmulVecMulti",
   "gates": {
+    "round-f16": {
+      "binary": "omarchy_f16_rne_tests",
+      "case": "strided float32 -> float16 astype on the GPU rounds to nearest even",
+      "kernels": ["CastF32F16", "CastIntW4W2"]
+    },
+    "round-bf16": {
+      "binary": "omarchy_f16_rne_tests",
+      "case": "float32 -> bfloat16 GPU stores round to nearest even",
+      "kernels": ["CastF32BF16", "CastIntW4W2"]
+    },
     "swiglu-bf16": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager bf16 swiglu is bit-exact and one dispatch",

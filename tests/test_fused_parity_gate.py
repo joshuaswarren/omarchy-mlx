@@ -83,6 +83,13 @@ class FusedParityCheckTests(unittest.TestCase):
         self.assertTrue(any("missing reason" in e for e in errs), errs)
         self.assertTrue(any("receipts/missing.md does not exist" in e for e in errs), errs)
 
+    def test_non_text_is_not_a_tolerance_spec(self):
+        for key in ("bound", "reason", "token_parity_receipt"):
+            with self.subTest(key=key):
+                t = table()
+                t["tolerances"]["SdpaDecodeOnlineSg32BF16Hd128"][key] = None
+                self.assertTrue(any(f"missing {key}" in e for e in self.errors(t)))
+
     def test_a_gate_must_name_a_real_case_and_kernel(self):
         t = table()
         t["gates"]["swiglu"]["case"] = "renamed case"
@@ -258,6 +265,15 @@ class FusedParityNegativeControlTests(unittest.TestCase):
             "bound": "1e-6", "reason": "subgroup sum", "token_parity_receipt": "receipts/online.md"}
         self.assertEqual(list(gate.fp16_bit_parity_gates(t, gate.LAVAPIPE_RUNNER)), ["fp16"])
         self.assertEqual(list(gate.fp16_bit_parity_gates(t, "g14c-fp32-coopmat")), ["hardware"])
+
+    def test_lavapipe_checks_both_rounding_formats_without_tolerance(self):
+        t, _, _ = self.repository()
+        gates = gate.runner_gates(t, gate.LAVAPIPE_RUNNER)
+        for name, kernel in (("round-f16", "CastF32F16"), ("round-bf16", "CastF32BF16")):
+            with self.subTest(name=name):
+                self.assertIn(name, gates)
+                self.assertCountEqual(gates[name]["kernels"], [kernel, "CastIntW4W2"])
+                self.assertTrue(t["tolerances"].keys().isdisjoint(gates[name]["kernels"]))
 
     def test_the_repository_has_gates_for_the_control_to_break(self):
         table, _, _ = self.repository()
