@@ -29,8 +29,8 @@
     },
     "mlx-lm-kv-presize.patch": {
       "sha031": "af2cfcc9d783ec95e91f1afadb593c9a4e0e974b95988dc48ae4505a72d4dd79",
-      "sha032": "b379350441c17019dfa148635a5b5db46d42612a890c252771a0e015688b4acb",
-      "reason": "0.32's generate.py imports KVCache and BatchKVCache explicitly and uses stop_sequences (0.31.3 uses state_machines) in BatchGenerator._make_batch, and 0.32's BatchKVCache.merge uses _shift_offset (0.31.3 uses _advance_offset)"
+      "sha032": "df427f50abb2aed45fcc20cef63bdf26eb7bc2eaca7a1a93965399b79c4ba58a",
+      "reason": "0.32 imports KVCache and BatchKVCache explicitly, uses stop_sequences and _shift_offset, and sizes the first explicit prompt segment before splitting off the decode token. 0.31.3 uses state_machines, _advance_offset and whole-prompt reservations."
     },
     "mlx-lm-load-global-scale.patch": {
       "sha031": "01ee4114323250e9446dd5137bc9009c1f00770f037b856003166fe4545d08d6",
