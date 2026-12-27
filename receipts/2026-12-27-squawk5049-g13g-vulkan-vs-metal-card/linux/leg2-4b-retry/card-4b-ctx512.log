@@ -1,0 +1,17 @@
+Fetching 13 files:   0%|          | 0/13 [00:00<?, ?it/s]Fetching 13 files: 100%|██████████| 13/13 [00:00<00:00, 3075.52it/s]
+Traceback (most recent call last):
+  File "~/scratch/squawk-5049-g11/omarchy-mlx/scripts/wheel_card_row.py", line 584, in <module>
+    main()
+    ~~~~^^
+  File "~/scratch/squawk-5049-g11/omarchy-mlx/scripts/wheel_card_row.py", line 569, in main
+    result = run_cell(a.model, a.ctx, a.out, a.local_files_only)
+  File "~/scratch/squawk-5049-g11/omarchy-mlx/scripts/wheel_card_row.py", line 414, in run_cell
+    seq, t0 = _decode_window(with_stream)
+              ~~~~~~~~~~~~~~^^^^^^^^^^^^^
+  File "~/scratch/squawk-5049-g11/omarchy-mlx/scripts/wheel_card_row.py", line 356, in _decode_window
+    first, _ = next(with_stream)
+               ~~~~^^^^^^^^^^^^^
+  File "~/scratch/squawk-5049-g11/venvs/card-850e994a/lib/python3.14/site-packages/mlx_lm/generate.py", line 955, in generate_step
+    mx.eval([c.state for c in prompt_cache])
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: [omarchy] vkAllocateMemory failed: VK_ERROR_OUT_OF_DEVICE_MEMORY (request=1572864 bytes; active=3767083008 quarantined=0 bytes; cache released)
