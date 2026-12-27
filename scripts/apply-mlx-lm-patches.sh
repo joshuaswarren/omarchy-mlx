@@ -99,6 +99,7 @@ SERIES_PATCHES=(
   mlx-lm-readback-chunk.patch
   mlx-lm-deferred-token-yield.patch
   mlx-lm-server-alias-key.patch
+  mlx-lm-top-k-sparse-scatter.patch
   mlx-lm-interactive-priority.patch
   mlx-lm-inkling2-loop.patch
   mlx-lm-load-global-scale.patch
@@ -653,6 +654,8 @@ fi
 # wheel and the 94cdcae fork tree).
 
 apply mlx-lm-server-alias-key.patch
+# For small top-k on a single vocabulary row, write only the retained logits.
+apply mlx-lm-top-k-sparse-scatter.patch
 
 # This serving option is currently scoped to the packaged 0.31.3 API.
 if [[ "$SERIES" == "patches" ]]; then
