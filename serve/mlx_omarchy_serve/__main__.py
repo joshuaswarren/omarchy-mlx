@@ -37,6 +37,8 @@ import sys
 import time
 from pathlib import Path, PurePosixPath
 
+import mlx_omarchy_paths
+
 from . import budget, catalog, warm_cache
 from . import _mlxlm_server as cap_shim
 
@@ -1539,6 +1541,7 @@ def cmd_catalog(args, _cat, home) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    mlx_omarchy_paths.apply_acceleration_defaults()
     args = parse_args(sys.argv[1:] if argv is None else argv)
     home = budget.default_home()
     try:

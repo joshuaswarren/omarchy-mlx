@@ -75,6 +75,18 @@ SERVE_PACKAGES = (
 )
 
 
+def apply_acceleration_defaults() -> None:
+    """Set login and CLI defaults before spawning model and dictation workers."""
+    # NAX is a GPU path. Leave GPU identity and per-dtype QMM overrides
+    # unset: forcing those would bypass the measured row-count crossovers.
+    os.environ.setdefault("MLX_OMARCHY_NAX_V2", "1")
+    # Parakeet still probes the ANE device and discovers a compatible bundle.
+    # Relay bypass uses the resident worker's protocol, not direct device I/O.
+    os.environ.setdefault("MLX_OMARCHY_ANE_DEVICE", "1")
+    os.environ.setdefault("MLX_OMARCHY_WHOLE_ENCODER", "1")
+    os.environ.setdefault("MLX_OMARCHY_ANE_RELAY_BYPASS", "1")
+
+
 def home_prefix(home: Path | None = None) -> Path:
     """The legacy install root and user-data root ($MLX_OMARCHY_HOME)."""
     override = os.environ.get(DATA_HOME_ENV, "")
