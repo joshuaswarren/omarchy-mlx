@@ -1,0 +1,46 @@
+profile start 2026-12-27T02:59:34Z load 3.46 6.66 7.00
+0.34.0.dev202612270254+diag.b73f32c Apple M1 Max (G13C C0) diag/mlx/core.cpython-314-aarch64-linux-gnu.so
+leg 1A ids 858437d12cac768b lines 8519
+leg 2B ids 858437d12cac768b lines 8078
+leg 3B ids 858437d12cac768b lines 8078
+leg 4A ids 858437d12cac768b lines 8519
+leg 5A ids 858437d12cac768b lines 8519
+leg 6B ids 858437d12cac768b lines 8078
+leg 7B ids 858437d12cac768b lines 8078
+leg 8A ids 858437d12cac768b lines 8519
+leg   GPU us per token   dispatches per token
+1A             2948.2                 128.62
+2B             2828.5                 121.62
+3B             2785.6                 121.62
+4A             2967.8                 128.62
+5A             3038.3                 128.62
+6B             2804.8                 121.62
+7B             2827.4                 121.62
+8A             2916.8                 128.62
+pair 1A/2B: GPU time per token -4.06%
+pair 4A/3B: GPU time per token -6.14%
+pair 5A/6B: GPU time per token -7.68%
+pair 8A/7B: GPU time per token -3.07%
+
+kernel                                              calls A  calls B     us A     us B  change us
+QmmVecQ4WordSubgroupBF16R2S4W2FastB1HcInjectEpi        0.00     7.00      0.0    175.2     +175.2
+QmmVecQ4WordSubgroupBF16R2S4W2FastB1                  14.00     7.00    236.0     61.6     -174.4
+HcInjectBF16                                           7.10     0.10     44.7      0.8      -43.9
+HcMixDownGateQ4BF16                                   14.21    14.21    465.5    434.7      -30.8
+QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M          6.00     6.00    381.3    364.2      -17.1
+GatherQmmQ4W2R2S8SwigluBF16                            7.00     7.00    325.0    311.2      -13.8
+QmmVecQ4WordSubgroupBF16R2S32W2FastB1                  1.00     1.00     46.6     35.7      -10.9
+HcMixUpCombineQ4BF16                                  14.21    14.21    281.3    271.9       -9.4
+GatherQmmQ4W2R2S4MoeEpiBF16                            7.10     7.10    279.8    272.8       -7.0
+Qwen4RouterFusedTopkRenormBF16                         7.10     7.10    156.4    153.4       -3.1
+QmmVecQ4Batch7W2InlineS8BF16                           0.81     0.81     59.6     57.5       -2.1
+QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast            1.00     1.00     60.6     58.5       -2.0
+
+projection GEMVs + HcInject + fused: A 280.7 us, B 237.6 us, change -43.1 us per token
+  B QmmVecQ4WordSubgroupBF16R2S4W2FastB1HcInjectEpi: 25.03 us per call
+  A QmmVecQ4WordSubgroupBF16R2S4W2FastB1: 16.86 us per call
+  B QmmVecQ4WordSubgroupBF16R2S4W2FastB1: 8.80 us per call
+  A HcInjectBF16: 6.30 us per call
+  B HcInjectBF16: 8.63 us per call
+PROFILE-COMPLETE 2026-12-27T02:59:53Z
+GPU-TIMEOUTS after=0 delta=0
