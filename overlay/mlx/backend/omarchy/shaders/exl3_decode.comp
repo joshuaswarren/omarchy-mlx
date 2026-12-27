@@ -21,6 +21,7 @@
 //
 // Push-constant transport (ComputeParams field reuse, matmul-precedent):
 //   count         = number of 128x128 blocks (grid = count workgroups)
+//   flags         = 0: EXL3 MCG, 1: STQ PAIR1 K3/K4 or SPEC1 K6
 //   matrix_m      = packed halfwords per tile (rate n = bits * 16)
 //   matrix_n      = codeword window mask (window bits w: (1<<w)-1)
 //   matrix_k      = global out-tile stride (out_features / 16); the
@@ -176,6 +177,32 @@ uint decodeMcg(uint cw) {
   return f32ToF16(lo + hi);
 }
 
+// STQ masks can produce subnormals. Widen in integers, round the sum to
+// binary16 *before* rescaling, then round again as in the pack contract.
+uint stqHalfSum(uint halves) {
+  uint sum = f32ToF16(f16ToF32(halves & 0xffffu) + f16ToF32(halves >> 16));
+  return f32ToF16(f16ToF32(sum) * 4096.0);
+}
+
+// Format rows: beamivalice/sushi e1406f88, src/trellis_spec.zig.
+// The host validates the table, window and rate before launching.
+uvec2 decodeStq(uint n, uint mask, uint evenWord, uint oddWord) {
+  if (n == 96u) {
+    // SPEC1 K6: independent windows, one hash per weight.
+    bool w15 = mask == 0x7fffu;
+    uint multiplier = w15 ? 0xd0003751u : 0xc0001b27u;
+    uint keep = w15 ? 0x8ff98fffu : 0x8ff88ff4u;
+    return uvec2(stqHalfSum((evenWord * multiplier) & keep),
+                 stqHalfSum((oddWord * multiplier) & keep));
+  }
+  // PAIR1-w16-v1: both weights share the odd window.
+  bool k4 = n == 64u;
+  uint h = oddWord * (k4 ? 0xe2c7fc0du : 0xf75d60ffu);
+  uint rotated = (h << 19u) | (h >> 13u);
+  return uvec2(stqHalfSum(h & (k4 ? 0x8f408fa0u : 0x8e6e8f9au)),
+               stqHalfSum(rotated & (k4 ? 0x8f118fc9u : 0x8e258ffeu)));
+}
+
 // tensorCorePerm entry i (i in 0..255).
 uint permOf(uint i) {
   uint thread = i >> 3;
@@ -252,12 +279,15 @@ void main() {
       // block col = tn*16 + p%16.
       uint rowE = (tk * 16u + (pEven >> 4)) * 128u + tn * 16u + (pEven & 15u);
       uint rowO = (tk * 16u + (pOdd >> 4)) * 128u + tn * 16u + (pOdd & 15u);
-      g_dec16[params.lhs_size + blockBase + rowE] = decodeMcg(cwEven);
-      g_dec16[params.lhs_size + blockBase + rowO] = decodeMcg(cwOdd);
+      uvec2 weights = params.flags == 1u
+          ? decodeStq(n, mask, cwEven, cwOdd)
+          : uvec2(decodeMcg(cwEven), decodeMcg(cwOdd));
+      g_dec16[params.lhs_size + blockBase + rowE] = weights.x;
+      g_dec16[params.lhs_size + blockBase + rowO] = weights.y;
     }
   }
-  barrier();
   memoryBarrierBuffer();
+  barrier();
 
   // Stage B: row H128 then suh (reconstructPublic row stage), k ascending,
   // the exact reference summation order. Runs on the f32 scratch so the
@@ -273,8 +303,8 @@ void main() {
     acc = acc * f16ToF32(suhAt(params.rhs_offset, rb * 128u + r));
     g_tmp[params.aux_size + blockBase + e] = acc;
   }
-  barrier();
   memoryBarrierBuffer();
+  barrier();
 
 #if defined(EXL3_OUT_F16) || defined(EXL3_OUT_BF16)
   // Stage C, packed outputs: one lane owns one uint32 output word = the

@@ -32227,6 +32227,7 @@ void Exl3Decode::eval_gpu(
   }
   omarchy::ComputeParams params;
   params.count = blocks;
+  params.flags = stq_ ? 1u : 0u;
   params.matrix_m = packed_n;
   params.matrix_n = mask;
   // Global out-tile stride (out_features / 16): the shader walks the

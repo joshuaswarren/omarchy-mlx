@@ -641,6 +641,41 @@ TEST_CASE("exl3 gemv mr kslab is bit-exact against the single pass") {
   omarchy::env_note_eval();
 }
 
+TEST_CASE("STQ validates the pack and does not fall back to MCG") {
+  Stream cs = new_stream(Device::cpu);
+  std::vector<uint16_t> tv(64 * 64, 0);
+  std::vector<uint16_t> sv(128, 0x3C00);
+  array t(tv.data(), Shape{4096}, uint16);
+  array scale(sv.data(), Shape{128}, uint16);
+  CHECK_THROWS_AS(
+      fast::stq_decode(t, scale, scale, 128, 128, 4, "spec1-w16", float32, cs),
+      std::invalid_argument);
+  CHECK_THROWS_AS(
+      fast::stq_decode(t, scale, scale, 128, 128, 4, "pair1-w18-v3", float32, cs),
+      std::invalid_argument);
+  CHECK_THROWS_AS(
+      fast::stq_decode(t, scale, scale, 128, 128, 3, "pair1-w16-v1", float32, cs),
+      std::invalid_argument);
+  CHECK_THROWS_AS(
+      fast::stq_decode(t, scale, scale, 128, 128, 4, "pair1-w16-v1", float32, cs),
+      std::runtime_error);
+  if (!qualifying_gpu()) {
+    return;
+  }
+
+  // Codeword zero maps to zero for PAIR1, but a nonzero half pair for
+  // MCG. Identical tensors, bit rates and windows must not alias.
+  Stream gs = new_stream(Device::gpu);
+  auto stq = fast::stq_decode(
+      t, scale, scale, 128, 128, 4, "pair1-w16-v1", float32, gs);
+  auto mcg = fast::exl3_decode(t, scale, scale, 128, 128, 4, 16, float32, gs);
+  eval(stq, mcg);
+  CHECK_NE(mcg.data<float>()[0], 0.0f);
+  for (size_t i = 0; i < stq.size(); ++i) {
+    REQUIRE_EQ(stq.data<float>()[i], 0.0f);
+  }
+}
+
 TEST_CASE("exl3 decode rejects malformed inputs") {
   Stream cs = new_stream(Device::cpu);
   std::vector<uint16_t> tv(64 * 32);
