@@ -8,8 +8,9 @@ def test_consumer_detokenizes_tokens_and_preserves_finish_semantics(tmp_path):
     site = _patched_mlx_lm(tmp_path, "0.32.0").parent
     _run_patched(r'''
 import sys
-from queue import Queue
-from threading import Thread, get_ident
+from threading import get_ident
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, sys.argv[1])
 from mlx_lm.server import GenerationContext, Response, ResponseGenerator
@@ -35,12 +36,9 @@ class Detokenizer:
 
 
 def run(finish_reason, detokenizer):
-    generator = ResponseGenerator.__new__(ResponseGenerator)
-    generator.requests = Queue()
-    generator.generation_available = lambda: True
     progress = []
 
-    def produce():
+    def produce(generator):
         queue, _, _ = generator.requests.get(timeout=5)
         queue.put(GenerationContext(False, False, None, None, "normal", [],
                                     _detokenizer=detokenizer))
@@ -49,11 +47,14 @@ def run(finish_reason, detokenizer):
         queue.put(Response("end", 2, -0.5, finish_reason, ()))
         queue.put(None)
 
-    producer = Thread(target=produce)
-    producer.start()
-    _, tokens = generator.generate(None, None, lambda *p: progress.append(p))
-    responses = list(tokens)
-    producer.join(timeout=5)
+    provider = SimpleNamespace(cli_args=SimpleNamespace())
+    with patch.object(ResponseGenerator, "_generate", produce):
+        generator = ResponseGenerator(provider, None)
+    try:
+        _, tokens = generator.generate(None, None, lambda *p: progress.append(p))
+        responses = list(tokens)
+    finally:
+        generator.join()
     assert progress == [(8, 8)]
     assert [(r.token, r.logprob, r.finish_reason) for r in responses] == [
         (1, -0.25, None), (2, -0.5, finish_reason),
