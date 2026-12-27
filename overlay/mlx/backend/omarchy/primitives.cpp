@@ -3464,7 +3464,9 @@ void dispatch_sort_wide(
       kth >= 0 && kth < static_cast<int>(row_length) &&
       row_length <= std::numeric_limits<uint32_t>::max() - 1u &&
       selection_dtype &&
-      rows >= 1 && rows <= selection_max_rows && topk >= 1 && topk <= 256;
+      rows >= 1 && rows <= selection_max_rows && topk >= 1 && topk <= 256 &&
+      (encoder.device().hardware_capabilities().subgroup_operations &
+       VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u;
   const uint32_t selection_lhs_off =
       selection_shape_ok ? checked_item_offset(src, src.size(), name, out) : 0u;
   if (selection_shape_ok &&
