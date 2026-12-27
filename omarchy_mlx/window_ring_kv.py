@@ -23,7 +23,10 @@ figures carry over to the packed INT4/INT8 route.
    ``ceil(W/b)`` stationary spans allocated once. When the ring is full,
    the newest full block is written into the oldest block's span in place:
    no alloc, no free, no move of survivors. ``span_allocs`` never exceeds
-   the slot count and ``span_frees`` stays zero forever.
+   the slot count and ``span_frees`` stays zero forever. A single
+   ``extend`` larger than the window skips materializing the blocks it
+   overwrites within the same call, so even one huge prefill writes at
+   most ``ceil(W/b)`` spans.
 3. Full-attention layers keep append-all semantics (``NaiveWindowCache``
    with no window) - the kernel reads the whole stream there anyway.
    ``HybridWindowCache`` routes per layer.
@@ -107,7 +110,10 @@ def kv_block_nbytes(
 class WindowRingCache:
     """Sliding-window layer cache: ``n_slots`` stationary block spans plus a
     sub-block tail. Full blocks flush into the ring; once full, each new
-    block rewrites the oldest slot's span in place (zero-copy eviction)."""
+    block rewrites the oldest slot's span in place (zero-copy eviction).
+    A single ``extend`` supplying more full blocks than the ring holds
+    materializes only the surviving ``n_slots`` blocks and advances ring
+    bookkeeping for the rest, bounding per-call span writes."""
 
     def __init__(
         self,
@@ -151,10 +157,28 @@ class WindowRingCache:
         self._tail.extend(tokens)
         b = self.block_tokens
         n_full = (len(self._tail) // b) * b
-        for i in range(0, n_full, b):
+        if not n_full:
+            return
+        # Large prefill: when one call flushes more full blocks than the
+        # ring holds (n_full above n_slots * b), the earliest blocks are
+        # overwritten by later blocks of this same call. Fast-forward the
+        # ring state for them (fill then wrap) and materialize only the
+        # survivors, so per-call span writes stay bounded by the slot
+        # count. Head/size/span/overwrite accounting ends identical to
+        # pushing every block.
+        start = n_full - self.n_slots * b
+        if start > 0:
+            skip = start // b
+            fill = min(skip, self.n_slots - self._size)
+            self._size += fill
+            self.span_allocs += fill
+            self._head = (self._head + skip - fill) % self.n_slots
+            self.overwrites += skip - fill
+        else:
+            start = 0
+        for i in range(start, n_full, b):
             self._push_block(tuple(self._tail[i : i + b]))
-        if n_full:
-            del self._tail[:n_full]
+        del self._tail[:n_full]
 
     def dense_view(self) -> tuple[Any, ...]:
         """Last ``window_tokens`` payloads in stream order - byte-identical
