@@ -1,6 +1,3 @@
-# mlx-omarchy original, not an upstream backport: nothing to drop at an mlx-lm pin.
-# mlx-lm is MIT licensed; this patch changes no upstream license or notice.
-diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
 @@ -251,6 +251,7 @@
@@ -81,7 +78,7 @@ diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
          import os
  
          if os.environ.get("MLX_OMARCHY_KVARN", "0") == "1":
-@@ -1313,8 +1330,16 @@
+@@ -1327,8 +1344,16 @@
          """
          In-place extend this cache with the other cache.
          """
@@ -98,7 +95,7 @@ diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
  
      @classmethod
      def merge(cls, caches):
-@@ -1350,11 +1375,18 @@
+@@ -1364,11 +1389,18 @@
          changed = False
          out = []
          for sub in self.caches:
@@ -121,26 +118,7 @@ diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
              else:
                  out.append(sub)
          return CacheList(*out) if changed else self
-@@ -1514,6 +1546,7 @@
- 
- class BatchKVCache(_BaseCache):
-     step = 256
-+    reserve = 0
- 
-     # Assigning left_padding clears the host mirror; in-class sites rebuild
-     # it after they assign, so a write from anywhere else disables the
-@@ -1585,7 +1618,9 @@
-         if self.keys is None or (prev + keys.shape[2]) > self.keys.shape[2]:
-             B, n_kv_heads, _, k_head_dim = keys.shape
-             v_head_dim = values.shape[3]
--            n_steps = (self.step + keys.shape[2] - 1) // self.step
-+            n_steps = (
-+                max(self.reserve - prev, keys.shape[2]) + self.step - 1
-+            ) // self.step
-             k_shape = (B, n_kv_heads, n_steps * self.step, k_head_dim)
-             v_shape = (B, n_kv_heads, n_steps * self.step, v_head_dim)
-             new_k = mx.zeros(k_shape, keys.dtype)
-@@ -1699,6 +1734,8 @@
+@@ -1716,6 +1748,8 @@
          """
          In-place extend this cache with the other cache.
          """
@@ -149,7 +127,7 @@ diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
          if self.keys is None and other.keys is None:
              mirrors = (self.left_padding_list, other.left_padding_list)
              self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
-@@ -1757,6 +1794,10 @@
+@@ -1780,6 +1814,10 @@
  
      def extract(self, idx):
          cache = KVCache()
@@ -160,7 +138,7 @@ diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
          mx.eval(self.left_padding)
          padding = self.left_padding.tolist()[idx]
          cache.keys = mx.contiguous(self.keys[idx : idx + 1, :, padding : self._idx])
-@@ -1764,14 +1805,54 @@
+@@ -1787,8 +1825,45 @@
          cache.offset = cache.keys.shape[2]
          return cache
  
@@ -205,27 +183,26 @@ diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
 +            return BatchQuantizedKVCache.merge(caches)
          lengths = [c.size() for c in caches]
          max_length = max(lengths)
- 
-         # No cache has content so make an empty one
+         padding = [max_length - l for l in lengths]
+@@ -1803,6 +1878,8 @@
          if max_length == 0:
--            return BatchKVCache([0] * len(caches))
-+            cache = BatchKVCache([0] * len(caches))
+             cache = cls([0] * len(caches))
+             cache.reserve = reserve
 +            if is_indexer:
 +                cache._omarchy_indexer = True
-+            return cache
+             return cache
  
-         padding = [max_length - l for l in lengths]
          B = len(caches)
-@@ -1793,6 +1874,8 @@
-         cache.values = values
-         cache._shift_offset(cache.offset + keys.shape[2], keys.shape[2])
-         cache._idx = keys.shape[2]
+@@ -1840,6 +1917,8 @@
+         cache.reserve = reserve
+         cache._shift_offset(cache.offset + max_length, max_length)
+         cache._idx = max_length
 +        if is_indexer:
 +            cache._omarchy_indexer = True
  
          return cache
  
-@@ -1809,6 +1892,397 @@
+@@ -1856,6 +1935,397 @@
          return self.keys.nbytes + self.values.nbytes
  
  
@@ -623,7 +600,7 @@ diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
  # A BatchRotatingKVCache whose rows carry no left padding needs no decode
  # mask while the sliding window is not binding: at N == 1 the query is the
  # newest position, so every cached key is causal, and while
-@@ -2147,6 +2621,8 @@
+@@ -2194,6 +2664,8 @@
          """
          In-place extend this cache with the other cache.
          """
@@ -632,7 +609,6 @@ diff --git a/mlx_lm/models/cache.py b/mlx_lm/models/cache.py
          if self.keys is None and other.keys is None:
              mirrors = (self.left_padding_list, other.left_padding_list)
              self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
-diff --git a/mlx_lm/models/base.py b/mlx_lm/models/base.py
 --- a/mlx_lm/models/base.py
 +++ b/mlx_lm/models/base.py
 @@ -134,6 +134,136 @@
@@ -877,7 +853,6 @@ diff --git a/mlx_lm/models/base.py b/mlx_lm/models/base.py
          return mx.fast.scaled_dot_product_attention(
              queries,
              keys,
-diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
 @@ -21,6 +21,8 @@
@@ -889,7 +864,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
      CacheList,
      RotatingKVCache,
      KVCache,
-@@ -287,6 +289,279 @@
+@@ -300,6 +302,279 @@
      return reserved
  
  
@@ -1147,7 +1122,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
 +    return admitted
 +
 +
-+def _omarchy_reserve_batch_kv(prompt_cache, extra_tokens: int, decode_reserve: int, kv_bits):
++def _omarchy_reserve_batch_kv_capacity(prompt_cache, extra_tokens: int, decode_reserve: int, kv_bits):
 +    """Set reserve on batch KV caches to avoid repeated copy-growth allocations."""
 +    if os.environ.get("MLX_OMARCHY_KV_PRESIZE") == "0":
 +        return
@@ -1169,7 +1144,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
  def _omarchy_rechoose_step(step, prompt_cache, remaining_tokens):
      headroom = _omarchy_prefill_headroom_bytes()
      if headroom is None:
-@@ -592,6 +867,13 @@
+@@ -692,6 +967,13 @@
      _SEAL_KV_VBITS = v_bits if enabled else None
  
  
@@ -1183,7 +1158,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
  def _quantize_uniform_entry(entry, start, group_size, bits, *, nested=False):
      # CacheList.offset reflects its first child, not every KV leaf.
      if isinstance(entry, CacheList):
-@@ -605,11 +887,15 @@
+@@ -705,11 +987,15 @@
      elif nested and isinstance(entry, RotatingKVCache):
          # The sliding window is bounded; keep its physical ring and write cursor.
          return entry
@@ -1201,7 +1176,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
              # Materialize one layer before replacing the next, not two whole caches.
              mx.eval(packed.state)
          return packed
-@@ -1651,7 +1937,10 @@
+@@ -1751,7 +2037,10 @@
          return cache_b
      if not cache_b:
          return cache_a
@@ -1213,7 +1188,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
          ca.extend(cb)
      return cache_a
  
-@@ -1904,6 +2193,9 @@
+@@ -2004,6 +2293,9 @@
          logits_processors: Optional[List[List[LogitsProcessor]]] = None,
          stop_sequences: Optional[List[StopSequences]] = None,
          max_tokens: Optional[List[int]] = None,
@@ -1223,7 +1198,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
      ):
          self.model = model
          self.uids = uids
-@@ -1926,6 +2218,9 @@
+@@ -2026,6 +2318,9 @@
              if max_tokens is not None
              else [DEFAULT_MAX_TOKENS] * len(self.uids)
          )
@@ -1233,7 +1208,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
  
      def __len__(self):
          return len(self.uids)
-@@ -1954,6 +2249,9 @@
+@@ -2054,6 +2349,9 @@
          new_batch.logits_processors = list(self.logits_processors)
          new_batch.stop_sequences = list(self.stop_sequences)
          new_batch.max_tokens = list(self.max_tokens)
@@ -1243,7 +1218,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
          return new_batch
  
      def split(self, indices: List[int]):
-@@ -2011,10 +2309,41 @@
+@@ -2111,10 +2409,41 @@
          else:
              tokens = mx.array(tokens)
  
@@ -1251,7 +1226,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
 +            max(self.max_tokens, default=_OMARCHY_KV_DECODE_RESERVE),
 +            _OMARCHY_KV_DECODE_RESERVE,
 +        )
-+        _omarchy_reserve_batch_kv(
++        _omarchy_reserve_batch_kv_capacity(
 +            self.prompt_cache, max_length, decode_reserve, self.kv_bits
 +        )
 +        retained_layers = _omarchy_prefill_retained_layers(self.model)
@@ -1280,13 +1255,13 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
 +                )
 +                remaining_after = tokens.shape[1] - n_to_process
 +                if remaining_after > 0:
-+                    _omarchy_reserve_batch_kv(
++                    _omarchy_reserve_batch_kv_capacity(
 +                        self.prompt_cache, remaining_after, decode_reserve, self.kv_bits
 +                    )
              mx.eval([c.state for c in self.prompt_cache])
              mx.clear_cache()
              tokens = tokens[:, n_to_process:]
-@@ -2051,6 +2380,9 @@
+@@ -2151,6 +2480,9 @@
              self.logits_processors,
              self.stop_sequences,
              self.max_tokens,
@@ -1296,7 +1271,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
          )
  
          self.uids = []
-@@ -2068,6 +2400,9 @@
+@@ -2168,6 +2500,9 @@
          model: nn.Module,
          fallback_sampler: Sampler,
          prefill_step_size: int = 2048,
@@ -1306,7 +1281,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
      ):
          return cls(
              model=model,
-@@ -2080,6 +2415,9 @@
+@@ -2180,6 +2515,9 @@
              logits_processors=[],
              max_tokens=[],
              stop_sequences=[],
@@ -1316,7 +1291,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
          )
  
  
-@@ -2112,6 +2450,9 @@
+@@ -2212,6 +2550,9 @@
          logits_processors: Optional[List[List[LogitsProcessor]]],
          stop_sequences: List[StopSequences],
          max_tokens: List[int],
@@ -1326,7 +1301,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
      ):
          self.model = model
          self.uids = uids
-@@ -2123,6 +2464,9 @@
+@@ -2223,6 +2564,9 @@
          self.logits_processors = logits_processors
          self.stop_sequences = stop_sequences
          self.max_tokens = max_tokens
@@ -1336,7 +1311,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
  
          if self.samplers and len(self.samplers) != len(self.uids):
              raise ValueError("Insufficient number of samplers provided")
-@@ -2211,6 +2555,13 @@
+@@ -2311,6 +2655,13 @@
              # [B, 1, K]: the head projection must see the same m = 1, batch = B
              # shape the model call gives it, so evaluated logprobs keep their bits.
              hidden = greedy.body(inputs[:, None], cache=self.prompt_cache)[:, -1:, :]
@@ -1350,7 +1325,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
              self._next_tokens = mx.concatenate(
                  [greedy.token(hidden[e : e + 1, 0, :]) for e in range(hidden.shape[0])]
              )
-@@ -2230,6 +2581,13 @@
+@@ -2330,6 +2681,13 @@
          # Forward pass
          logits = self.model(inputs[:, None], cache=self.prompt_cache)
          logits = logits[:, -1, :]
@@ -1364,7 +1339,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
  
          # Logits processors
          token_context = []
-@@ -2358,6 +2716,9 @@
+@@ -2458,6 +2816,9 @@
          cls,
          model: nn.Module,
          fallback_sampler: Sampler,
@@ -1374,7 +1349,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
      ):
          return cls(
              model=model,
-@@ -2370,6 +2731,9 @@
+@@ -2470,6 +2831,9 @@
              logits_processors=[],
              max_tokens=[],
              stop_sequences=[],
@@ -1384,7 +1359,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
          )
  
  
-@@ -2396,8 +2760,16 @@
+@@ -2496,8 +2860,16 @@
          prefill_batch_size: int = 8,
          prefill_step_size: int = 2048,
          max_kv_size: Optional[int] = None,
@@ -1401,7 +1376,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
          self.model = model
          self.max_tokens = max_tokens
          self.sampler = sampler or greedy_sampler
-@@ -2407,6 +2779,15 @@
+@@ -2507,6 +2879,15 @@
          self.prefill_batch_size = prefill_batch_size
          self.completion_batch_size = max(completion_batch_size, prefill_batch_size)
          self.max_kv_size = max_kv_size
@@ -1417,7 +1392,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
  
          self._stream = stream or generation_stream
  
-@@ -2418,8 +2799,17 @@
+@@ -2518,8 +2899,17 @@
              self.model,
              self.sampler,
              prefill_step_size=prefill_step_size,
@@ -1436,14 +1411,14 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
          self._unprocessed_sequences = deque()
          self._currently_processing = []
  
-@@ -2642,8 +3032,36 @@
-             logits_processors=logits_processors,
-             stop_sequences=stop_sequences,
-             max_tokens=max_tokens,
-+            kv_bits=self.kv_bits,
-+            kv_group_size=self.kv_group_size,
-+            quantized_kv_start=self.quantized_kv_start,
-         )
+@@ -2744,8 +3134,36 @@
+                 logits_processors=logits_processors,
+                 stop_sequences=stop_sequences,
+                 max_tokens=max_tokens,
++                kv_bits=self.kv_bits,
++                kv_group_size=self.kv_group_size,
++                quantized_kv_start=self.quantized_kv_start,
+             )
  
 +    def _active_token_load(self) -> Tuple[int, int]:
 +        """Return (total_committed_tokens, unallocated_tokens) for active work."""
@@ -1473,7 +1448,7 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
      def _next(self):
          generation_responses = []
          prompt_responses = []
-@@ -2655,21 +3073,45 @@
+@@ -2757,21 +3175,45 @@
              self._counters.decode_time += time.perf_counter() - tic
              self._counters.generation_tokens += len(generation_responses)
              self._counters.generation_steps += 1
@@ -1525,9 +1500,9 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
  
          # Split the prompt sequences to the ones moving to generation and the rest
          keep = []
-@@ -2698,22 +3140,35 @@
+@@ -2806,22 +3248,35 @@
+                     self._prompt_batch.max_tokens,
                  )
-             self._generation_batch.extend(gen_batch)
  
 -        # Extract the next prompts input
 +        # Extract the next prompts input using batch-aware chunk sizing
@@ -1575,7 +1550,6 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
  
          # Process the prompts
          self._counters.prompt_tokens += sum(len(p) for p in prompts)
-diff --git a/mlx_lm/server.py b/mlx_lm/server.py
 --- a/mlx_lm/server.py
 +++ b/mlx_lm/server.py
 @@ -656,11 +656,24 @@

@@ -449,7 +449,6 @@ class PatchFetchTests(unittest.TestCase):
                 "mlx-lm-server-skip-logprob-read.patch",
                 "mlx-lm-server-consumer-detokenize.patch",
                 "mlx-lm-kvarn-kv.patch",
-                "mlx-lm-batch-kv-reserve.patch",
                 "mlx-lm-afmoe-eq4-topk.patch",
                 "mlx-lm-twoseg-affine-quant.patch",
                 "mlx-lm-twoseg-kv.patch",
