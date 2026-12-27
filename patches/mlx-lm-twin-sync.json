@@ -53,8 +53,8 @@
       "reason": "different roles per series: the 0.31.3 copy is the frozen #2578 legacy-reversal target; the 0.32 copy is the live prefill-keep-cache patch (B60-only gate)"
     },
     "mlx-lm-prefill-step-memory.patch": {
-      "sha031": "3c59cf2cad91b08248a0e2f52ddd22dadd581bc53eecabd65cc14deaad927990",
-      "sha032": "63add4faee9fb350bf73ae37a9f2816595345f52ec45d67b3321518c41cc7f12",
+      "sha031": "953e37e7ac96ce87e3ce0a1f06ef4dec6196698c6d6e321527fb639057afec95",
+      "sha032": "e3cd138d2966be3b14df518f0fdc3969008781fdfb733bda95cf7d3d4c0cf2f8",
       "reason": "0.32 additionally plumbs the --prefill-step-size CLI argument; 0.31.3's generate.py has no such argparse site"
     },
     "mlx-lm-qwen35-qk-scaled.patch": {
