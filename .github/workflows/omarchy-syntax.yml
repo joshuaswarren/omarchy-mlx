@@ -53,6 +53,7 @@ on:
       - 'receipts/*-g14c-*-parity.json'
       - 'scripts/ci/quant_dispatch_parity.py'
       - 'tests/test_quant_dispatch_parity.py'
+      - 'tests/test_omarchy_mixed.py'
       - 'tests/test_quant_numerics_gap_exact.py'
       - 'tests/test_parity_timeline_completeness.py'
       - 'scripts/ci/shaderstats.py'
@@ -107,6 +108,8 @@ jobs:
         run: |
           python3 -m unittest discover -s tests -p test_fused_parity_gate.py -v
           python3 scripts/ci/fused_parity_gate.py check
+      - name: Test mixed-precision layer routing
+        run: python3 -m unittest discover -s tests -p test_omarchy_mixed.py -v
       - name: Test the quantization dispatch parity gate rules
         # Every rule fails on the one drift it exists for, against a
         # synthetic Metal tree, so the controls need no prepared source.
