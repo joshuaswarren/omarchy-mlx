@@ -1,0 +1,31 @@
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -796,8 +796,22 @@
+         if self.keys is not None:
++            def quantize(kv, prefix):
++                if prefix is None:
++                    return mx.quantize(kv, group_size=group_size, bits=bits)
++
++                # Quantization groups run along the channel axis, not time.
++                # Join packed words and parameters instead of copying dense KV.
++                dtype = mx.result_type(prefix, kv)
++                head = mx.quantize(
++                    prefix.astype(dtype), group_size=group_size, bits=bits
++                )
++                tail = self.offset - self.prefix_offset
++                if not tail:
++                    return head
++                suffix = mx.quantize(
++                    kv[..., :tail, :].astype(dtype), group_size=group_size, bits=bits
++                )
++                return tuple(mx.concatenate((a, b), axis=-2) for a, b in zip(head, suffix))
++
+-            if self.prefix_keys is not None:
+-                k, v = self.keys_and_values()
+-            else:
+-                k, v = self.keys, self.values
+-            quant_cache.keys = mx.quantize(k, group_size=group_size, bits=bits)
+-            quant_cache.values = mx.quantize(v, group_size=group_size, bits=bits)
++            quant_cache.keys = quantize(self.keys, self.prefix_keys)
++            quant_cache.values = quantize(self.values, self.prefix_values)
+         return quant_cache
