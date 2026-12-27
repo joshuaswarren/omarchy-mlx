@@ -223,6 +223,9 @@ class QSAIndexer(nn.Module):
         cache._omarchy_indexer = True
         keys = cache.update_and_fetch(raw_k[:, None], raw_k[:, None])[0][:, 0]
         n = keys.shape[1]
+        # With no padding, readers only use summaries at multiples of r.
+        if S == 1 and pad is None and isinstance(cache.offset, int) and n % r:
+            return keys
         # Each new row gets the mean of the r rows that end at it. Rows before row 0
         # are zeros: they are in no block.
         start = n - S - (r - 1)
