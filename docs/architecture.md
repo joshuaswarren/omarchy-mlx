@@ -61,6 +61,10 @@ The Vulkan backend owns these responsibilities:
 
 - Honeykrisp device discovery and capability checks
 - Mapped tensor allocation and [opt-in VRAM placement for inference weights](ANY-GPU.md#discrete-gpu-checkpoint-placement)
+- Hybrid weight residency under `MLX_OMARCHY_HYBRID_OFFLOAD`: card-resident weights
+  stop short of the device-local heap by a KV reserve, the remainder stays
+  host-resident, and `device_info()["device_local_weight_memory"]` reports the
+  card share so the KV context is capped to the remaining space
 - MLX streams, events, command buffers, queues, and fences
 - Copies, views, aliasing, and lifetime rules
 - SPIR-V kernels for each `eval_gpu` primitive

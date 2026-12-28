@@ -329,6 +329,107 @@ int main() {
            "cpu-device-not-guarded");
   }
 
+  // Hybrid offload: the fill charges card weights plus a KV reserve, so a
+  // 6 GB-class card stops placing weights while the KV cache still has
+  // its room; without the reserve the same state fills the heap and
+  // strands the KV cache on the host.
+  {
+    using mlx::core::omarchy::hybrid_weight_budget_bytes;
+    expect(hybrid_weight_budget_bytes(3 * kGiB, 1 * kGiB) == 4 * kGiB,
+           "hybrid-budget-adds-the-kv-reserve");
+    expect(hybrid_weight_budget_bytes(SIZE_MAX - 4, 1 * kGiB) == SIZE_MAX,
+           "hybrid-budget-saturates");
+
+    Layout layout;
+    // A 6 GB-class discrete card: ~5.5 GiB pure VRAM, no bar aperture of
+    // consequence, one large host heap.
+    add_heap(layout, 5632 * kMiB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
+             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    add_heap(layout, 48 * kGiB, 0,
+             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                 VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    const auto props = properties_of(layout);
+    constexpr size_t kKvReserve = 1 * kGiB;
+    // Card weights so far: 3 GiB. A 2 GiB request would need 3 + 1 + 2 +
+    // 64 MiB > 5.5 GiB, so the hybrid fill sends it to host memory and
+    // the KV cache keeps its reserved GiB; a 1 GiB request still fits.
+    expect(weight_memory_type_for_size(
+               VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+               props,
+               UINT32_MAX,
+               2 * kGiB,
+               hybrid_weight_budget_bytes(3 * kGiB, kKvReserve)) ==
+               UINT32_MAX,
+           "hybrid-fill-leaves-the-kv-room-on-a-6gb-card");
+    expect(weight_memory_type_for_size(
+               VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+               props,
+               UINT32_MAX,
+               1 * kGiB,
+               hybrid_weight_budget_bytes(3 * kGiB, kKvReserve)) !=
+               UINT32_MAX,
+           "hybrid-fill-still-takes-a-fitting-weight");
+    // The non-hybrid budget charges only the weights: the same 2 GiB
+    // request is taken and the KV reserve never exists. This is the
+    // behavior hybrid offload replaces, asserted here so the two budgets
+    // cannot silently converge.
+    expect(weight_memory_type_for_size(
+               VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+               props,
+               UINT32_MAX,
+               2 * kGiB,
+               3 * kGiB) != UINT32_MAX,
+           "non-hybrid-budget-ignores-the-kv-reserve");
+    // The KV residency gate shape: once the fill has placed 4 GiB of
+    // weights, the device-local remainder for KV is the 1472 MiB left
+    // after weights and the 64 MiB headroom. KV up to that stays
+    // device-local; KV past it routes to host instead of overrunning.
+    expect(weight_memory_type_for_size(
+               VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+               props,
+               UINT32_MAX,
+               1408 * kMiB,
+               hybrid_weight_budget_bytes(4 * kGiB, 0)) != UINT32_MAX,
+           "kv-fits-the-hybrid-remainder");
+    expect(weight_memory_type_for_size(
+               VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU,
+               props,
+               UINT32_MAX,
+               1536 * kMiB,
+               hybrid_weight_budget_bytes(4 * kGiB, 0)) == UINT32_MAX,
+           "kv-past-the-hybrid-remainder-routes-host");
+  }
+
+  // Hybrid knobs: env parsing for the offload switch and the reserve.
+  {
+    using mlx::core::omarchy::hybrid_kv_reserve_bytes;
+    using mlx::core::omarchy::hybrid_offload_enabled;
+    unsetenv("MLX_OMARCHY_HYBRID_OFFLOAD");
+    unsetenv("MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES");
+    expect(!hybrid_offload_enabled(), "hybrid-offload-default-off");
+    expect(hybrid_kv_reserve_bytes() == 1 * kGiB,
+           "hybrid-kv-reserve-default-1gib");
+    setenv("MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES", "1073741824", 1);
+    expect(hybrid_kv_reserve_bytes() == 1 * kGiB,
+           "hybrid-kv-reserve-parses-decimal-bytes");
+    setenv("MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES", "nope", 1);
+    expect(hybrid_kv_reserve_bytes() == 1 * kGiB,
+           "hybrid-kv-reserve-garbage-falls-back-to-default");
+    setenv("MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES", "0", 1);
+    expect(hybrid_kv_reserve_bytes() == 1 * kGiB,
+           "hybrid-kv-reserve-zero-falls-back-to-default");
+    unsetenv("MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES");
+    for (const char* on : {"1", "on", "TRUE", "Yes"}) {
+      setenv("MLX_OMARCHY_HYBRID_OFFLOAD", on, 1);
+      expect(hybrid_offload_enabled(), "hybrid-offload-accepts-truthy");
+    }
+    for (const char* off : {"0", "off", "no", "banana"}) {
+      setenv("MLX_OMARCHY_HYBRID_OFFLOAD", off, 1);
+      expect(!hybrid_offload_enabled(), "hybrid-offload-rejects-falsy");
+    }
+    unsetenv("MLX_OMARCHY_HYBRID_OFFLOAD");
+  }
+
   if (failures) {
     std::printf("%d failure(s)\n", failures);
     return 1;

@@ -14268,12 +14268,20 @@ void Load::eval_gpu(const std::vector<array>& inputs, array& out) {
   if (inference_weight_ && out.nbytes() != 0) {
     auto& encoder = omarchy::get_command_encoder(stream());
     auto& dev = encoder.device();
+    // Hybrid offload budgets the card weights plus the KV reserve so the
+    // fill leaves the KV cache its room; malloc_weight charges the same
+    // budget internally, so the gate and the allocation cannot disagree.
+    const size_t live_budget = omarchy::hybrid_offload_enabled()
+        ? omarchy::hybrid_weight_budget_bytes(
+              omarchy::allocator().device_local_weight_memory_bytes(),
+              omarchy::hybrid_kv_reserve_bytes())
+        : omarchy::allocator().weight_memory_bytes();
     if (omarchy::weight_memory_type_for_size(
             dev.physical_type(),
             dev.memory_properties(),
             UINT32_MAX,
             out.nbytes(),
-            omarchy::allocator().weight_memory_bytes()) != UINT32_MAX) {
+            live_budget) != UINT32_MAX) {
       if (&dev != &omarchy::device()) {
         throw std::runtime_error(
             "[omarchy] inference weights require the selected Vulkan device");
