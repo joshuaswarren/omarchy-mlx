@@ -22,6 +22,9 @@ from typing import Optional, Protocol, Sequence
 
 DRAFT_MIN = 3
 DRAFT_MAX = 5
+# Drafters see a bounded tail. An order-n table only reads the last n tokens;
+# a decoder-only small model must not rescan the whole prompt every step.
+SUFFIX_CONTEXT = 512
 
 
 class SuffixDrafter(Protocol):
@@ -68,7 +71,10 @@ def propose_suffix(model: SuffixDrafter, context: Sequence[int], k: int) -> list
         raise ValueError(f"DFlash2 suffix drafts are {DRAFT_MIN}-{DRAFT_MAX} tokens, got {k}")
     if not context:
         raise ValueError("suffix drafting needs a non-empty context")
-    drafts = [int(tok) for tok in model.propose(context, k)]
+    ctx = list(context)
+    if len(ctx) > SUFFIX_CONTEXT:
+        ctx = ctx[-SUFFIX_CONTEXT:]
+    drafts = [int(tok) for tok in model.propose(ctx, k)]
     if len(drafts) != k:
         raise ValueError(f"suffix model returned {len(drafts)} tokens, expected {k}")
     if any(tok < 0 for tok in drafts):

@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1403 @@
+@@ -0,0 +1,1411 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
@@ -1067,14 +1067,17 @@ index 0000000..1111111 100644
 +    suffix_model = kwargs.get("suffix_model", None)
 +    if suffix_model is None:
 +        suffix_model = getattr(dflash, "suffix_model", None)
-+    suffix_ctx = prompt.tolist() if suffix_model is not None else None
++    suffix_ctx = None
 +    propose_suffix = None
 +    if suffix_model is not None:
 +        try:
-+            from omarchy_mlx.dflash2_suffix import propose_suffix
++            from omarchy_mlx.dflash2_suffix import SUFFIX_CONTEXT, propose_suffix
 +        except ImportError:
 +            propose_suffix = None
 +            suffix_model = None
++        else:
++            # Bounded tail: the small model must not retain the whole prompt.
++            suffix_ctx = prompt.tolist()[-SUFFIX_CONTEXT:]
 +
 +    y = prompt.astype(mx.uint32)
 +    model_cache = prompt_cache if prompt_cache is not None else model.make_cache()
@@ -1105,6 +1108,8 @@ index 0000000..1111111 100644
 +                copier.append(token)
 +            if suffix_ctx is not None:
 +                suffix_ctx.append(int(token))
++                if len(suffix_ctx) > SUFFIX_CONTEXT:
++                    del suffix_ctx[:-SUFFIX_CONTEXT]
 +            if draft_vocab:
 +                dv.observe((token,))
 +            elif dv is not None and token not in dv.id_set:
@@ -1253,8 +1258,11 @@ index 0000000..1111111 100644
 +                    and not copied
 +                    and suffix_ctx is not None
 +                    and rem >= 3
++                    and bs - 1 >= 3
 +                ):
-+                    want = min(5, max(3, min(bs - 1, rem)))
++                    # Never draft past the configured verify width. block_size
++                    # 2 or 3 cannot host a 3-token suffix; the neural path stays.
++                    want = min(5, bs - 1, rem)
 +                    suffix = propose_suffix(suffix_model, suffix_ctx, want)
 +                if copied:
 +                    # The next neural proposal must see the context skipped by this copy.

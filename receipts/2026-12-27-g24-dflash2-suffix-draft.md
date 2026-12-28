@@ -10,17 +10,21 @@ Date: 2026-12-27
 
 ## Synthetic gate
 
-Order-2 Markov drafter fitted on the same rule as the target (`(left * 3 + right + 1) % 64`). Prompt `[4, 9, 12]`, `k=4`, 81 tokens:
+Order-2 Markov drafter fitted on the same rule as the target (`(left * 3 + right + 1) % 64`). Prompt `[4, 9, 12]`, `k=4`, 81 tokens.
+
+Emitted tokens are not all drafts. One prefill token, then each round emits 4 accepted drafts plus 1 bonus from the same target forward: `1 + 16 * (4 + 1) = 81`. Drafted tokens are the 4 proposals per round, not the bonus:
 
 - 16 decode steps, each drafting 4 tokens (inside 3–5)
 - 16 `propose` calls, one per step
-- 64/64 draft tokens accepted (100%)
+- 64/64 draft tokens accepted (100%), pinned by `test_small_model_acceptance_is_at_least_95_percent_and_lossless`
 - token-identical to plain greedy decode
 
-A drafter that flips every 40th candidate (prompt `[4, 9, 12]`, 51 tokens, `k=4`):
+A drafter that flips every 40th candidate (prompt `[4, 9, 12]`, 51 tokens, `k=4`): `1 + 10 * (4 + 1) = 51` emitted, so 40 drafts, not 48. The 40th draft misses.
 
-- 39/40 draft tokens accepted (97.5%)
+- 39/40 draft tokens accepted (97.5%), pinned by the same test
 - still token-identical to plain greedy decode
+
+The drafter sees at most `SUFFIX_CONTEXT` (512) tokens. A `block_size` whose verify width is under 3 tokens stays on the neural path.
 
 ## Latency
 

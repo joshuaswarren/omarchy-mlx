@@ -17,6 +17,7 @@ import pytest
 from omarchy_mlx.dflash2_suffix import (
     DRAFT_MAX,
     DRAFT_MIN,
+    SUFFIX_CONTEXT,
     MarkovSuffixModel,
     accept_prefix,
     attach_suffix_model,
@@ -162,15 +163,21 @@ def test_small_model_acceptance_is_at_least_95_percent_and_lossless():
     assert spec.drafted == spec.rounds * 4
     # One propose per decode step, not one per candidate token.
     assert model.calls == spec.rounds
+    # 1 prefill + 16 rounds of (4 drafts + 1 bonus) = 81 emitted.
+    # Drafted tokens exclude the bonus, so this is 16*4, not 80.
+    assert spec.rounds == 16
+    assert spec.drafted == 64
     assert spec.acceptance_rate >= 0.95
     assert spec.accepted == spec.drafted
 
     flaky = FlakySuffix(_fitted(), every=40)
     noisy = decode(prompt, ChainTarget(), flaky, max_tokens=51, k=4)
     assert noisy.tokens == plain.tokens[:51]
-    assert noisy.drafted >= 40
-    assert noisy.accepted < noisy.drafted
-    assert noisy.acceptance_rate >= 0.95
+    # 1 prefill + 10*(4+1) = 51 emitted; 10*4 drafted; the 40th draft misses.
+    assert noisy.rounds == 10
+    assert noisy.drafted == 40
+    assert noisy.accepted == 39
+    assert noisy.acceptance_rate == pytest.approx(0.975)
     assert flaky.calls == noisy.rounds
 
 
@@ -258,17 +265,40 @@ def test_dflash2_generate_step_uses_propose_suffix():
     for patch in PATCHES:
         src = _extract_added_file(patch)
         ast.parse(src)
-        assert "from omarchy_mlx.dflash2_suffix import propose_suffix" in src
+        assert "from omarchy_mlx.dflash2_suffix import SUFFIX_CONTEXT, propose_suffix" in src
         assert 'kwargs.get("suffix_model"' in src
         assert "suffix_model" in src
         assert "propose_suffix(suffix_model, suffix_ctx, want)" in src
         # Resolved once, before the decode loop, not on every token.
-        assert src.index("from omarchy_mlx.dflash2_suffix import propose_suffix") < src.index(
+        assert src.index("from omarchy_mlx.dflash2_suffix import SUFFIX_CONTEXT, propose_suffix") < src.index(
             "while max_tokens < 0 or ntoks < max_tokens:"
         )
-        # One block proposal, not a per-token draft loop, and 3-5 only.
-        assert "want = min(5, max(3, min(bs - 1, rem)))" in src
+        # One block proposal, inside the configured verify width, never below 3.
+        assert "and bs - 1 >= 3" in src
+        assert "want = min(5, bs - 1, rem)" in src
+        assert "del suffix_ctx[:-SUFFIX_CONTEXT]" in src
     assert PATCHES[0].read_text(encoding="utf-8") == PATCHES[1].read_text(encoding="utf-8")
+
+
+def test_propose_suffix_passes_only_the_bounded_tail():
+    seen = {}
+
+    class Spy:
+        def propose(self, context, k):
+            seen["n"] = len(context)
+            seen["tail"] = list(context)
+            return [1, 2, 3][:k] if k == 3 else [1, 2, 3, 4][:k]
+
+    long = list(range(SUFFIX_CONTEXT + 80))
+    drafts = propose_suffix(Spy(), long, 4)
+    assert drafts == [1, 2, 3, 4]
+    assert seen["n"] == SUFFIX_CONTEXT
+    assert seen["tail"] == long[-SUFFIX_CONTEXT:]
+    # The tail still determines an order-2 draft, so a long prompt stays lossless.
+    prompt = long[:8]
+    assert decode(prompt, ChainTarget(), _fitted(), max_tokens=11, k=4).tokens == decode_plain(
+        prompt, ChainTarget(), max_tokens=11
+    ).tokens
 
 
 def test_attach_suffix_model_sets_the_attribute_the_loop_reads():
