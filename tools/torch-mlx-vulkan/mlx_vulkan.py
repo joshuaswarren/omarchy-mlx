@@ -1271,7 +1271,7 @@ def _embedding_bag_fwd(w, indices, offsets, scale_grad_by_freq, mode,
     out = mx.max(masked, axis=0)
     out = mx.where(cnt[:, None] > 0, out, mx.zeros_like(out))
     argp = mx.argmax(masked, axis=0)                    # (nb, D) positions
-    mi = idx.astype(mx.int32)[argp]
+    mi = idx.astype(mx.int32)[argp.astype(mx.int32)]
     mi = mx.where(cnt[:, None] > 0, mi, mx.zeros_like(mi))
     return out, bag, cnt.astype(mx.int32), mi
 
@@ -1381,7 +1381,7 @@ def _masked_select(a, mask):
     flat = mx.arange(x.size)
     key = (1 - m.reshape(-1)) * x.size + flat
     k = int(mx.sum(m.reshape(-1)).item())
-    sel = mx.argsort(key)[:k]
+    sel = mx.argsort(key)[:k].astype(mx.int32)
     return x.reshape(-1)[sel]
 
 def _nonzero(a, as_tuple=False):
@@ -1743,7 +1743,7 @@ def _masked_scatter_backward(g, mask, sizes):
     m = _bool_mask(mask, "aten.masked_scatter_backward").reshape(-1)
     g = _mx(g).reshape(-1)
     cnt = int(mx.sum(m.astype(mx.int32)).item())
-    pos = mx.argsort(1 - m.astype(mx.int32))[:cnt]
+    pos = mx.argsort(1 - m.astype(mx.int32))[:cnt].astype(mx.int32)
     n = 1
     for v in sizes:
         n *= int(v)
@@ -1932,7 +1932,7 @@ def _nanquantile(a, q, interpolation: str = "linear"):
         raise ValueError("nanquantile() input tensor must contain at least one non-NaN element")
     # stable compress: sort positions by (dropped-first, position) so the
     # kept entries come out in original order in the first n_keep slots
-    order = mx.argsort((1 - keep.astype(mx.int32)) * x.shape[0] + mx.arange(x.shape[0]))
+    order = mx.argsort((1 - keep.astype(mx.int32)) * x.shape[0] + mx.arange(x.shape[0])).astype(mx.int32)
     compressed = mx.take_along_axis(x, order[:n_keep], axis=0)
     return _quantile(compressed, q, interpolation=interpolation)
 
@@ -1995,9 +1995,9 @@ def _median(a, dim=None, keepdim=False):
     # kernel in the omarchy backend); see _mode
     if mx.issubdtype(a.dtype, mx.integer):
         with mx.stream(mx.cpu):
-            idx = mx.argsort(a, axis=dim)
+            idx = mx.argsort(a, axis=dim).astype(mx.int32)
     else:
-        idx = mx.argsort(a, axis=dim)
+        idx = mx.argsort(a, axis=dim).astype(mx.int32)
     m = (a.shape[dim] - 1) // 2
     sel = mx.take(idx, mx.array([m]), axis=dim)
     vals = mx.take_along_axis(a, sel, axis=dim)
@@ -2148,14 +2148,14 @@ def _nanmedian(a, dim=None, keepdim=False):
         flat_nan = isnan.reshape(-1)
         if mx.issubdtype(flat.dtype, mx.integer):
             with mx.stream(mx.cpu):
-                idx = mx.argsort(flat, axis=-1)
+                idx = mx.argsort(flat, axis=-1).astype(mx.int32)
         else:
             # (isnan, value) lexsort: a masked NaN and a real +inf tie on
             # the sort key, and a plain argsort can put the NaN first.
             # argsort is stable, so ordering by isnan first keeps real
             # +inf ahead of the masked tail inside the tie block.
-            i1 = mx.argsort(flat_nan.astype(mx.int32), axis=-1)
-            i2 = mx.argsort(mx.take_along_axis(flat, i1, axis=-1), axis=-1)
+            i1 = mx.argsort(flat_nan.astype(mx.int32), axis=-1).astype(mx.int32)
+            i2 = mx.argsort(mx.take_along_axis(flat, i1, axis=-1), axis=-1).astype(mx.int32)
             idx = mx.take_along_axis(i1, i2, axis=-1)
         v = mx.take_along_axis(a.reshape(-1), idx, axis=-1)
         m = mx.sum(mx.logical_not(flat_nan).astype(mx.int32))
@@ -2170,11 +2170,11 @@ def _nanmedian(a, dim=None, keepdim=False):
     # in the omarchy backend); see _mode
     if mx.issubdtype(at.dtype, mx.integer):
         with mx.stream(mx.cpu):
-            idx = mx.argsort(aft, axis=-1)
+            idx = mx.argsort(aft, axis=-1).astype(mx.int32)
     else:
         isnant0 = mx.transpose(isnan, axes=perm)
-        i1 = mx.argsort(isnant0.astype(mx.int32), axis=-1)
-        i2 = mx.argsort(mx.take_along_axis(aft, i1, axis=-1), axis=-1)
+        i1 = mx.argsort(isnant0.astype(mx.int32), axis=-1).astype(mx.int32)
+        i2 = mx.argsort(mx.take_along_axis(aft, i1, axis=-1), axis=-1).astype(mx.int32)
         idx = mx.take_along_axis(i1, i2, axis=-1)
     v = mx.take_along_axis(at, idx, axis=-1)
     isnant = mx.transpose(isnan, axes=perm)
@@ -3162,7 +3162,7 @@ def _pool_gather(x, idx_axes, mask_axes):
     y = x
     nd = len(idx_axes)
     for a, idx in enumerate(idx_axes):
-        y = mx.take(y, idx.reshape(-1), axis=2 + 2 * a)
+        y = mx.take(y, idx.reshape(-1).astype(mx.int32), axis=2 + 2 * a)
         y = y.reshape(y.shape[:2 + 2 * a] + idx.shape + y.shape[3 + 2 * a:])
     mask = None
     for a, m in enumerate(mask_axes):
@@ -3349,11 +3349,11 @@ def _max_unpool(a, indices, output_size, stride=None, padding=None):
     vals = v.reshape(-1)
     # torch's sequential scatter is last-write-wins on duplicate indices;
     # stable-sort by index and take each group's last write.
-    order = mx.argsort(lin)
+    order = mx.argsort(lin).astype(mx.int32)
     slin = mx.take(lin, order)
     ends = mx.concatenate([slin[1:] != slin[:-1], mx.array([True])])
     nend = int(np.array(mx.sum(ends.astype(mx.int32))))
-    epos = mx.take(mx.argsort(~ends), mx.arange(nend))
+    epos = mx.take(mx.argsort(~ends).astype(mx.int32), mx.arange(nend))
     lin_u = mx.take(slin, epos)
     val_u = mx.take(mx.take(vals, order), epos)
     out = mx.zeros((n * c * S,), dtype=v.dtype)
@@ -4097,7 +4097,7 @@ def _grid_sampler(input, grid, interpolation_mode, padding_mode, align_corners):
             lin = lin + mx.expand_dims(idx, 1) * stride_k
             if keep is not None:
                 ok = ok & mx.expand_dims(keep, 1)
-        vals = mx.take(flat, lin.reshape(n, c, -1)).reshape((n, c) + outs)
+        vals = mx.take(flat, lin.reshape(n, c, -1).astype(mx.int32)).reshape((n, c) + outs)
         out = out + vals * mx.expand_dims(w, 1) * (ok if ok is not None else 1)
     return out
 
@@ -4156,7 +4156,7 @@ def _segment_reduce(data, reduce, lengths=None, indices=None, offsets=None,
 def _lexsort_cols(flat):
     order = mx.arange(flat.shape[0])
     for k in range(flat.shape[1] - 1, -1, -1):
-        order = mx.take(order, mx.argsort(mx.take(flat[:, k], order)))
+        order = mx.take(order, mx.argsort(mx.take(flat[:, k], order)).astype(mx.int32))
     return order
 
 
@@ -4177,11 +4177,11 @@ def _unique_dim(self, dim, sorted=True, return_inverse=False, return_counts=Fals
     same = mx.all(srt[1:] == srt[:-1], axis=-1)
     change = mx.concatenate([mx.array([True]), ~same])
     nuniq = int(np.array(mx.sum(change.astype(mx.int32))))
-    bpos = mx.take(mx.argsort(~change), mx.arange(nuniq))
+    bpos = mx.take(mx.argsort(~change).astype(mx.int32), mx.arange(nuniq))
     uniq = mx.take(srt, bpos, axis=0)
     uniq = mx.moveaxis(uniq.reshape((nuniq,) + tm.shape[1:]), 0, ax)
     sinv = mx.cumsum(change.astype(mx.int32), axis=0) - 1
-    rev = mx.argsort(order)
+    rev = mx.argsort(order).astype(mx.int32)
     inv = mx.take(sinv, rev).astype(mx.int64)
     ext = mx.concatenate([bpos, mx.array([n])])
     cnt = (ext[1:] - ext[:-1]).astype(mx.int64)
@@ -4465,8 +4465,8 @@ def _sort_idx(a, dim, descending):
         key = a
     if mx.issubdtype(a.dtype, mx.integer):
         with mx.stream(mx.cpu):
-            return mx.argsort(key, axis=dim)
-    return mx.argsort(key, axis=dim)
+            return mx.argsort(key, axis=dim).astype(mx.int32)
+    return mx.argsort(key, axis=dim).astype(mx.int32)
 
 
 def _sort(a, dim=-1, descending=False, stable=None):
@@ -4489,7 +4489,7 @@ def _median_dim(a, dim, keepdim=False):
     # torch takes the LOWER middle element and reports its source index
     a = _mx(a)
     n = a.shape[dim]
-    idx = mx.argsort(a, axis=dim)
+    idx = mx.argsort(a, axis=dim).astype(mx.int32)
     k = (n - 1) // 2
     sl = [slice(None)] * a.ndim
     sl[dim] = slice(k, k + 1)
@@ -4523,7 +4523,7 @@ def _nanmedian(a, dim=None, keepdim=False):
         return s[(cnt - 1) // 2]
     n = a.shape[dim]
     fin = mx.where(mx.isnan(a), mx.array(float("inf"), a.dtype), a)
-    idx = mx.argsort(fin, axis=dim)
+    idx = mx.argsort(fin, axis=dim).astype(mx.int32)
     vals = mx.take_along_axis(fin, idx, axis=dim)
     cnt = mx.sum(~mx.isnan(a), axis=dim, keepdims=True)
     k = mx.maximum((cnt - 1) // 2, 0)
@@ -4611,7 +4611,7 @@ def _unique_consecutive(a, return_inverse=False, return_counts=False, dim=None):
     ])
     cnt_arr = mx.sum(keep.astype(mx.int32))
     # kept positions, in order: stable argsort of ~keep puts kept first
-    order = mx.argsort((~keep).astype(mx.int32))
+    order = mx.argsort((~keep).astype(mx.int32)).astype(mx.int32)
     kept = order[:int(np.array(cnt_arr))]
     out = mx.take(am, kept, axis=0)
     out = mx.moveaxis(out, 0, ax)
@@ -5716,7 +5716,7 @@ def _lu_perm_rows(b, piv, inverse=False):
                           np.broadcast_to(np.arange(n), perm.shape), axis=-1)
         perm = inv
     perm = perm.reshape(piv_np.shape[:-1] + (n,))
-    idx = mx.broadcast_to(mx.array(perm)[..., None], perm.shape + (b.shape[-1],))
+    idx = mx.broadcast_to(mx.array(perm).astype(mx.int32)[..., None], perm.shape + (b.shape[-1],))
     return mx.take_along_axis(b, idx, axis=-2)
 
 
