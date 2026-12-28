@@ -98,7 +98,11 @@ def kv_context_cap(
                  - int(workspace_reserve_bytes))
     if remaining <= 0:
         return 0
-    return int(remaining // kv_per_token) - int(growth_block_tokens)
+    # The growth block is a margin inside the cap, never a negative cap: a
+    # remainder holding fewer than one growth block's worth of tokens is a
+    # cap of 0 (no context fits), not a negative number a caller could
+    # hand downstream as a context length.
+    return max(0, int(remaining // kv_per_token) - int(growth_block_tokens))
 
 
 def budget_report(kv_per_token, cap_tokens, prompt_tokens, requested_tokens):

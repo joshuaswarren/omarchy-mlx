@@ -36,7 +36,7 @@ leg did not run (see "6 GB card leg").
   updated (accounting + load-gate budget only; no dispatch or barrier
   change).
 
-## Commands and results (this session, commit tree aa52c99bb + diff)
+## Commands and results (this session, rebased onto origin/main 5dac5a0de)
 
 ```
 $ sh overlay/mlx/backend/omarchy/tests/run-weight-placement-tests.sh
@@ -48,10 +48,10 @@ self-test: OK
 
 $ pytest tests/test_vram_kv_budget.py tests/test_bench_decode.py \
     tests/test_serve_budget.py tests/test_install_sh_contract.py -q
-128 passed, 1 xpassed, 42 subtests passed
+137 passed, 1 xpassed, 58 subtests passed
 
 $ python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs 4
-omarchy-syntax-check: 136/136 translation units pass
+omarchy-syntax-check: 138/138 translation units pass
 
 $ python3 proofs/verify_pin.py
 13 source pins match

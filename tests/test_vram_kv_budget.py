@@ -87,6 +87,16 @@ class KvContextCapTests(unittest.TestCase):
         self.assertEqual(
             vram_kv.kv_context_cap(4 * GIB, 5 * GIB, self.KV), 0)
 
+    def test_remainder_smaller_than_a_growth_block_is_zero(self):
+        # A positive remainder that holds fewer than the 256-token growth
+        # block must cap at 0, never go negative (the serve clamp would
+        # hand a negative context downstream).
+        weights = 6 * GIB - vram_kv.DEFAULT_WORKSPACE_RESERVE_BYTES - 1000
+        self.assertEqual(vram_kv.kv_context_cap(6 * GIB, weights, self.KV), 0)
+        weights = (6 * GIB - vram_kv.DEFAULT_WORKSPACE_RESERVE_BYTES
+                   - 200 * self.KV)
+        self.assertEqual(vram_kv.kv_context_cap(6 * GIB, weights, self.KV), 0)
+
     def test_unknown_inputs_are_none(self):
         # No heap identity.
         self.assertIsNone(vram_kv.kv_context_cap(0, 0, self.KV))

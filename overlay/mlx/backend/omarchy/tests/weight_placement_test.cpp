@@ -418,6 +418,10 @@ int main() {
     setenv("MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES", "0", 1);
     expect(hybrid_kv_reserve_bytes() == 1 * kGiB,
            "hybrid-kv-reserve-zero-falls-back-to-default");
+    setenv("MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES",
+           "99999999999999999999", 1);
+    expect(hybrid_kv_reserve_bytes() == 1 * kGiB,
+           "hybrid-kv-reserve-overflow-falls-back-to-default");
     unsetenv("MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES");
     for (const char* on : {"1", "on", "TRUE", "Yes"}) {
       setenv("MLX_OMARCHY_HYBRID_OFFLOAD", on, 1);

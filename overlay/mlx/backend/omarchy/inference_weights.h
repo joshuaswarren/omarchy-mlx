@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -139,8 +140,12 @@ inline size_t hybrid_kv_reserve_bytes() {
     return kHybridKvReserveDefaultBytes;
   }
   char* end = nullptr;
+  errno = 0;
   const long long parsed = std::strtoll(v, &end, 10);
-  if (end == v || *end != '\0' || parsed <= 0) {
+  // ERANGE catches a value that overflowed long long: strtoll returns
+  // LLONG_MAX with *end == '\0', which would otherwise become a reserve
+  // no heap can satisfy and silently disable the card fill.
+  if (errno == ERANGE || end == v || *end != '\0' || parsed <= 0) {
     return kHybridKvReserveDefaultBytes;
   }
   return static_cast<size_t>(parsed);
