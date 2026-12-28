@@ -22,6 +22,7 @@
 #include "kernel_names.h"
 #include "mlx/backend/omarchy/vulkan.h"
 #include "mlx/scheduler.h"
+#include "mlx/small_vector.h"
 #include "mlx/utils.h"
 
 namespace mlx::core::omarchy {
@@ -84,12 +85,9 @@ void wave_levels_into(
   levels.clear();
   levels.resize(nodes.size(), 0);
   auto highest = [](const std::vector<WaveRangeLevels>& v,
-                    const BufferSlots& slots,
+                    uint32_t s,
                     const TrackedRange& q) -> int64_t {
-    // One slot table serves both indexes: a slot another index assigned
-    // names a buffer this index has no entries for.
-    const uint32_t s = slots.find(q.buffer);
-    return s == UINT32_MAX || s >= v.size() ? -1 : v[s].max_overlap(q);
+    return s >= v.size() ? -1 : v[s].max_overlap(q);
   };
   auto entry = [](std::vector<WaveRangeLevels>& v,
                   uint32_t s) -> WaveRangeLevels& {
@@ -98,23 +96,31 @@ void wave_levels_into(
     }
     return v[s];
   };
+  // Slot numbers survive rehashing. Assign them once, but publish ranges
+  // only after all queries so a node never depends on itself.
+  SmallVector<uint32_t, 2 * kComputeBindingBudget> slots;
   for (size_t i = 0; i < nodes.size(); ++i) {
+    slots.resize(nodes[i].reads.size() + nodes[i].writes.size());
+    size_t j = 0;
     int64_t source = -1;
     for (const auto& r : nodes[i].reads) {
-      source = std::max(source, highest(index.writers, index.slots, r));
+      const auto s = index.slots.slot_of(r.buffer);
+      slots[j++] = s;
+      source = std::max(source, highest(index.writers, s, r));
     }
     for (const auto& w : nodes[i].writes) {
+      const auto s = index.slots.slot_of(w.buffer);
+      slots[j++] = s;
       source = std::max(
-          {source,
-           highest(index.writers, index.slots, w),
-           highest(index.readers, index.slots, w)});
+          {source, highest(index.writers, s, w), highest(index.readers, s, w)});
     }
     levels[i] = static_cast<uint32_t>(source + 1);
+    j = 0;
     for (const auto& r : nodes[i].reads) {
-      entry(index.readers, index.slots.slot_of(r.buffer)).add(r, levels[i]);
+      entry(index.readers, slots[j++]).add(r, levels[i]);
     }
     for (const auto& w : nodes[i].writes) {
-      entry(index.writers, index.slots.slot_of(w.buffer)).add(w, levels[i]);
+      entry(index.writers, slots[j++]).add(w, levels[i]);
     }
   }
 }

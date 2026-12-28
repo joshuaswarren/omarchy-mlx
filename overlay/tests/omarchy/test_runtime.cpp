@@ -2702,6 +2702,22 @@ TEST_CASE("wave levels schedule hazards into strictly ordered waves") {
     }
   };
 
+  // Grow the slot table mid-node. A range read and written by that node
+  // must see earlier nodes, not its own access, even across a rehash.
+  {
+    const auto a = rng(buf(1), 0, 64);
+    const auto b = rng(buf(2), 0, 64);
+    std::vector<Owned> owned = {{{a}, {}}, {{b}, {a, b}}, {{a}, {b}}};
+    for (uintptr_t i = 3; i <= 80; ++i) {
+      owned[1].reads.push_back(rng(buf(i), 0, 64));
+    }
+    owned.push_back({{}, {owned[1].reads.back()}});
+    auto nodes = to_nodes(owned);
+    auto level = omarchy::wave_levels(nodes);
+    CHECK(level == std::vector<uint32_t>({0, 1, 2, 2}));
+    check(nodes, level);
+  }
+
   // Replay a permutation of two equally shaped leaves. The second
   // substitution must not rewrite the result of the first one.
   {
