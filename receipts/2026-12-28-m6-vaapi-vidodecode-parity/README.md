@@ -3,8 +3,11 @@
 [Linux capture](linux.json) · 2026-12-28 19:09:05 UTC · `55cff10766ccadbaec14c2295db607f2a26e0fa8`
 
 **No parity score.** The first warmup stopped before any timed frames. No
-same-mini macOS 27.2.1 VideoToolbox capture was available. The four null
-percentages are not zeros, and the 278.8% target was not evaluated.
+same-mini macOS 27.2.1 VideoToolbox capture was available. The last macOS
+readiness check (December 19) recorded **27.0.1 build 26A434**, not 27.2.1.
+The December 28 boot preflight rejected that nine-day-old check (three-day
+limit). No OS switch was made. The four null percentages are not zeros, and
+the 278.8% target was not evaluated.
 
 | Clip | VA-API | % of VideoToolbox |
 |---|---|---:|
