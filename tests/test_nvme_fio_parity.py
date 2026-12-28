@@ -171,7 +171,8 @@ class NvmeParity(unittest.TestCase):
 
         def fail(args, cwd, timeout):
             self.assertEqual(Path(cwd).parent, self.root)
-            self.assertEqual((Path(cwd) / "payload").stat().st_size, 0)
+            self.assertEqual((Path(cwd) / "payload").stat().st_size, 2**31)
+            self.assertIn("--allow_file_create=0", args)
             self.assertIn("--filename=payload", args)
             self.assertIn("--direct=1", args)
             self.assertEqual(args.count("--stonewall"), 4)

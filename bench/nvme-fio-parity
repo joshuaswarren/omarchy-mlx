@@ -27,6 +27,7 @@ import platform
 import plistlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,7 @@ from pathlib import Path
 MACOS = "27.2.1"
 LOCKS = ("/tmp/m1-gpu.lock", "/tmp/m6-gpu.lock")
 TARGET = Decimal("112.3")
+FILE_BYTES = 2 * 2**30
 GLOBAL = {
     "filename": "payload",
     "size": "2g",
@@ -46,6 +48,7 @@ GLOBAL = {
     "direct": "1",
     "thread": "1",
     "fallocate": "none",
+    "allow_file_create": "0",
     "randseed": "42",
 }
 TIMED = {"stonewall": "", "time_based": "", "runtime": "10", "ramp_time": "2"}
@@ -187,16 +190,20 @@ def capture(work, commit, baseline):
         idle = server_activity()
         directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="g42-", dir=work))
         payload = Path(directory) / GLOBAL["filename"]
-        payload.touch(exist_ok=False)
-        if host["filesystem"] == "btrfs":
-            # Avoid compressed extents and buffered fallback for checksummed writes.
-            command("chattr", "+C", payload)
+        # fio unlinks short files during setup, losing the Btrfs NOCOW flag.
+        # Size this new file first; the untimed write populates every block.
+        with payload.open("xb") as f:
+            if host["filesystem"] == "btrfs":
+                command("chattr", "+C", payload)
+            f.truncate(FILE_BYTES)
         time.sleep(meta["idle_seconds"])
         require(server_activity() == idle, "server active during settle")
         meta["nvme_celsius_before"] = nvme_temperature()
         raw = subprocess.check_output(meta["command"], cwd=directory, timeout=180)
         meta["nvme_celsius_after"] = nvme_temperature()
         require(server_activity() == idle, "server active during fio")
+        if host["filesystem"] == "btrfs":
+            require("C" in command("lsattr", "-d", payload).split()[0], "lost Btrfs NOCOW")
     meta["raw_sha256"] = digest(raw)
     return Capture(meta, raw)
 
@@ -241,7 +248,7 @@ def rates(meta, raw):
         require(job["error"] == 0, f"{name}: fio error {job['error']}")
         stats = job["read" if expected["rw"].endswith("read") else "write"]
         if name == "prepare":
-            require(stats["io_bytes"] == 2 * 2**30, "incomplete file preparation")
+            require(stats["io_bytes"] == FILE_BYTES, "incomplete file preparation")
             continue
         require(
             type(stats["runtime"]) is int
@@ -355,4 +362,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Unwind subprocess and temporary-directory contexts on cancellation.
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda signum, frame: sys.exit(128 + signum))
     sys.exit(main())
