@@ -14,6 +14,8 @@ import json
 import os
 import queue
 import sys
+import threading
+import time
 import types
 import unittest
 import weakref
@@ -662,10 +664,212 @@ class HealthThermalTests(unittest.TestCase):
         self.assertEqual(out["thermal"]["pressure"], 0.9)
         self.assertEqual((out["prefill_step"], out["batch_size"], out["prefill_batch_size"],
                           out["queueing"], out["queued"]), (256, 4, 2, True, 1))
+        self.assertEqual(out["batch_size_multiplier"], 0.5)  # the polling fallback for the gate
         with SENSE_EVERY_TURN, mock.patch.object(thermal, "read_sample", return_value=cool()):
             out = health_payload(gen, governor)
         self.assertEqual((out["prefill_step"], out["batch_size"], out["prefill_batch_size"],
                           out["queueing"], out["queued"]), (512, 8, 4, False, 1))
+        self.assertEqual(out["batch_size_multiplier"], 1.0)
+
+
+def governor_with_events(readings, clock, **admitted):
+    """A governor on a hand-turned clock that records every event it emits."""
+    events = []
+    script = iter(readings)
+    gov = thermal.BatchGovernor(sample=lambda: next(script), clock=lambda: clock[0],
+                                emit=events.append, sustained_seconds=thermal.SUSTAINED_SECONDS)
+    gov.admit(**admitted)
+    return gov, events
+
+
+class SustainedPressureEventTests(unittest.TestCase):
+    """The sustained thermal-pressure event the NeuralSplice admission gate reads."""
+
+    def test_a_single_hot_reading_is_not_a_sustained_event(self):
+        clock = [0.0]
+        gov, events = governor_with_events([hot()], clock, batch_size=8, prefill_batch_size=4,
+                                           prefill_step=512)
+        decision = gov.observe()
+        self.assertTrue(decision.queueing)  # the loop governs at once
+        self.assertEqual(events, [])  # but one sample is not a throttle
+
+    def test_the_event_fires_once_the_die_holds_over_the_threshold(self):
+        clock = [0.0]
+        readings = [hot()] * 40
+        gov, events = governor_with_events(readings, clock, batch_size=8, prefill_batch_size=4,
+                                           prefill_step=512)
+        step = thermal.SAMPLE_INTERVAL_S
+        gov.observe()
+        self.assertEqual(events, [])
+        # Walk the clock forward one interval per turn until the hold elapses.
+        while not events:
+            clock[0] += step
+            gov.observe()
+            self.assertLess(clock[0], thermal.SUSTAINED_SECONDS + 3 * step)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["event"], "thermal_pressure")
+        self.assertEqual(events[0]["state"], "sustained")
+        self.assertEqual(events[0]["batch_size_multiplier"], 0.5)
+        self.assertGreaterEqual(events[0]["held_seconds"], thermal.SUSTAINED_SECONDS)
+
+    def test_the_event_payload_carries_the_batch_size_multiplier(self):
+        clock = [0.0]
+        readings = [hot()] * 40
+        gov, events = governor_with_events(readings, clock, batch_size=16, prefill_batch_size=8,
+                                           prefill_step=512)
+        gov.observe()
+        clock[0] += thermal.SUSTAINED_SECONDS + thermal.SAMPLE_INTERVAL_S
+        gov.observe()
+        self.assertEqual(len(events), 1)
+        payload = events[0]
+        self.assertEqual(payload["batch_size_multiplier"], 0.5)
+        self.assertEqual((payload["admitted_batch_size"], payload["batch_size"]), (16, 8))
+        self.assertEqual((payload["prefill_batch_size"], payload["prefill_step"]), (4, 256))
+        self.assertTrue(payload["queueing"])
+        self.assertEqual((payload["pressure"], payload["temp_c"], payload["fan_rpm"]),
+                         (0.9, 92.0, 3200))
+
+    def test_a_dip_before_the_hold_restarts_the_clock(self):
+        # Hot for less than the hold, one cool reading, then hot again from zero.
+        clock = [0.0]
+        step = thermal.SAMPLE_INTERVAL_S
+        hot_turns = int(thermal.SUSTAINED_SECONDS / step) - 1
+        readings = [hot()] * hot_turns + [cool()] + [hot()] * 40
+        gov, events = governor_with_events(readings, clock, batch_size=8, prefill_step=512)
+        for _ in range(hot_turns):
+            gov.observe()
+            clock[0] += step
+        self.assertEqual(events, [])
+        gov.observe()  # the dip: still under the hold, so nothing was published
+        clock[0] += step
+        self.assertEqual(events, [])
+        # The run restarts at this turn; the old elapsed time no longer counts.
+        gov.observe()
+        self.assertEqual(events, [])
+        clock[0] += step
+        gov.observe()
+        self.assertEqual(events, [])  # only one interval into the new run
+        clock[0] += thermal.SUSTAINED_SECONDS
+        gov.observe()
+        self.assertEqual([e["state"] for e in events], ["sustained"])
+
+    def test_standing_down_emits_the_nominal_event_once(self):
+        clock = [0.0]
+        step = thermal.SAMPLE_INTERVAL_S
+        readings = [hot()] * 2 + [cool()] * 4
+        gov, events = governor_with_events(readings, clock, batch_size=8, prefill_step=512)
+        gov.observe()
+        clock[0] += thermal.SUSTAINED_SECONDS + step
+        gov.observe()
+        self.assertEqual([e["state"] for e in events], ["sustained"])
+        # The pressure falls through the hysteresis band: one nominal event, and
+        # the multiplier returns to 1.0 because the loop is back at its size.
+        for _ in range(3):
+            clock[0] += step
+            gov.observe()
+        self.assertEqual([e["state"] for e in events], ["sustained", "nominal"])
+        self.assertEqual(events[-1]["batch_size_multiplier"], 1.0)
+        self.assertEqual(events[-1]["held_seconds"], 0.0)
+
+    def test_a_reading_inside_the_hysteresis_band_does_not_publish_nominal(self):
+        clock = [0.0]
+        step = thermal.SAMPLE_INTERVAL_S
+        band = thermal.ThermalSample(thermal.PRESSURE_THRESHOLD - thermal.HYSTERESIS / 2,
+                                     thermal.PRESSURE_NOMINAL_C, "hwmon:macsmc:Tg0j", 1800)
+        readings = [hot()] * 40 + [band] * 10
+        gov, events = governor_with_events(readings, clock, batch_size=8, prefill_step=512)
+        gov.observe()
+        clock[0] += thermal.SUSTAINED_SECONDS + step
+        gov.observe()
+        self.assertEqual([e["state"] for e in events], ["sustained"])
+        for _ in range(8):  # still inside the band: the governor stays hot
+            clock[0] += step
+            gov.observe()
+            self.assertTrue(gov.observe().queueing)
+        self.assertEqual([e["state"] for e in events], ["sustained"])
+
+    def test_the_same_state_is_published_once_across_many_readings(self):
+        clock = [0.0]
+        step = thermal.SAMPLE_INTERVAL_S
+        gov, events = governor_with_events([hot()] * 200, clock, batch_size=8, prefill_step=512)
+        for _ in range(60):
+            gov.observe()
+            clock[0] += step
+        self.assertEqual([e["state"] for e in events], ["sustained"])
+
+    def test_no_sink_means_the_loop_still_governs(self):
+        gov, _ = governor([hot()] * 40, batch_size=8, prefill_step=512)
+        gov.observe()
+        self.assertEqual(gov.observe().batch_size, 4)  # the cut is independent of the stream
+
+    def test_a_slow_sink_does_not_hold_the_governor_lock(self):
+        # The sink writes a stream. It must run outside the lock, or a reader
+        # that stalls would stall the decode loop that asks the governor.
+        entered = threading.Event()
+        release = threading.Event()
+
+        def sink(_event):
+            entered.set()
+            release.wait(5.0)
+
+        gov = thermal.BatchGovernor(sample=lambda: hot(), clock=lambda: 0.0,
+                                    sustained_seconds=0.0, emit=sink)
+        gov.admit(batch_size=8, prefill_step=512)
+        first = threading.Thread(target=gov.observe)
+        first.start()
+        self.assertTrue(entered.wait(2.0), "the sink never ran")
+        # The sink is now blocked mid-publish. A second observation must not
+        # wait on it: the lock was released before the sink was called.
+        started = time.monotonic()
+        gov.observe()
+        self.assertLess(time.monotonic() - started, 0.5,
+                        "the governor lock stayed held across the sink")
+        release.set()
+        first.join(2.0)
+        self.assertFalse(first.is_alive())
+
+    def test_a_one_request_batch_reports_no_cut_it_cannot_make(self):
+        clock = [0.0]
+        gov, events = governor_with_events([hot()] * 40, clock, batch_size=1,
+                                           prefill_batch_size=1, prefill_step=512)
+        gov.observe()
+        clock[0] += thermal.SUSTAINED_SECONDS + thermal.SAMPLE_INTERVAL_S
+        gov.observe()
+        self.assertEqual(events[0]["batch_size_multiplier"], 1.0)
+
+
+class ServeLoopEmitsThermalPressureEventTests(unittest.TestCase):
+    """The serve loop emits the event, not just the governor object."""
+
+    def test_install_wires_the_stderr_event_sink_and_the_sensor_drives_it(self):
+        mod = fake_server(step=512, decode_concurrency=8, prompt_concurrency=4)
+        lines = []
+        emit = lambda event: lines.append(json.loads(event.split("[thermal] ", 1)[1]))
+        clock = [0.0]
+        with mock.patch.object(shim, "thermal_event",
+                               side_effect=lambda e: emit("[thermal] " + json.dumps(e))), \
+             mock.patch.object(thermal, "SUSTAINED_SECONDS", 0.0), \
+             SENSE_EVERY_TURN, \
+             mock.patch.object(thermal, "read_sample", return_value=hot()):
+            governor = shim.install_thermal_governor(mod)
+            gen = mod.ResponseGenerator()
+            # The real 0.31.3 loop polls first, builds the batch, then tokenizes
+            # the request that fills it; mirror that order.
+            gen.requests.put(("rqueue", "request", "args"))
+            self.assertIs(gen._next_request(), ("rqueue", "request", "args"))
+            batch = mod.BatchGenerator(completion_batch_size=8, prefill_batch_size=4)
+            batch._generation_batch.extend(["a"] * 4)  # four decoding is the governed four
+            gen._tokenize(None, None, None)
+            gen.requests.put(("rqueue", "request", "args"))
+            self.assertIsNone(gen._next_request())  # full batch: the next request is held
+        self.assertTrue(lines, "the serve loop must emit a thermal-pressure event")
+        payload = lines[0]
+        self.assertEqual(payload["event"], "thermal_pressure")
+        self.assertEqual(payload["state"], "sustained")
+        self.assertEqual(payload["batch_size_multiplier"], 0.5)
+        self.assertEqual(payload["admitted_batch_size"], 8)
+        self.assertEqual(payload["batch_size"], 4)
+        self.assertTrue(payload["queueing"])
 
 
 if __name__ == "__main__":

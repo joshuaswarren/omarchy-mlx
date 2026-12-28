@@ -665,6 +665,43 @@ it needs a separately configured compatible proxy. Do not assume an
 OpenAI URL alone makes that protocol work. Stop a foreground server with
 Ctrl-C.
 
+### Thermal-pressure events for an admission gate
+
+The serve loop samples the SoC die sensors and fans once a second
+(`serve/mlx_omarchy_serve/thermal.py`). While the pressure is over its
+threshold it halves the decode batch, the prefill batch and the prefill
+chunk, and holds new requests in a queue instead of admitting them past the
+shrunken batch. `MLX_OMARCHY_THERMAL_STEP=0` installs no governor at all.
+
+The loop reports the *sustained* state on stderr, one line per transition:
+
+```
+[thermal] {"event": "thermal_pressure", "state": "sustained", ...}
+```
+
+- `state` is `sustained` once the die has held over the threshold for
+  `SUSTAINED_SECONDS` (5 s) without a dip through the hysteresis band, and
+  `nominal` when it stands down. One reading over the threshold is a warm
+  step, not a throttle, so it publishes nothing. Each transition publishes
+  once, never once per sample.
+- `batch_size_multiplier` is the fraction of the admitted decode batch the
+  loop is running at (`0.5` while governed). It is `1.0` when the loop is at
+  its launched size, including a one-request server that cannot shrink.
+- `batch_size`/`admitted_batch_size`, `prefill_batch_size` and
+  `prefill_step` report the governed and admitted sizes, so a reader sees
+  the cut rather than a ratio it has to trust.
+- `pressure`, `temp_c`, `sensor` and `fan_rpm` are the reading the transition
+  was made from.
+
+`GET /health` publishes the same `batch_size_multiplier` (plus the current
+sizes and `queueing`) for a reader that polls instead of tailing the stream.
+`MLX_OMARCHY_THERMAL_EVENTS=0` silences the stream and leaves the governor's
+own cut in place.
+
+NeuralSplice's admission gate reads the stream to decide whether to keep
+admitting work to this host; `omarchy_mlx/downshift_kv.py`'s
+`kv_tier_footprint` sizes the conductor's KV spill against the same pressure.
+
 ### Interactive priority for dedicated MLX-LM workers
 
 On the patched MLX-LM 0.31.3 server, `--interactive-priority` replaces native

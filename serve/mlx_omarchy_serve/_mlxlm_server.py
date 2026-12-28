@@ -63,6 +63,11 @@ STAMP_FILE = ".build-commit"  # written by install.sh next to this module
 SUPPORTED_MLXLM_VERSIONS = ("0.31.3",)
 # 0 keeps every admitted size and admits every request when the SoC is hot
 THERMAL_STEP_ENV = "MLX_OMARCHY_THERMAL_STEP"
+# 0 silences the thermal-pressure event on the serve loop's stderr stream. The
+# event is one JSON line per sustained-state transition, which is what the
+# NeuralSplice admission gate tails; it is on by default because a gate that
+# has to be told to listen would miss the first throttle.
+THERMAL_EVENT_ENV = "MLX_OMARCHY_THERMAL_EVENTS"
 
 
 def _wheel_commit(version: str | None) -> str | None:
@@ -530,6 +535,18 @@ def _ttft_trace(event: str, **fields) -> None:
     print("[ttft] " + json.dumps(fields), flush=True)
 
 
+def thermal_event(event: dict) -> None:
+    """One JSON line per sustained thermal-pressure transition on stderr.
+
+    The NeuralSplice admission gate reads this stream: the batch governor
+    calls it when the die starts or stops holding over the pressure
+    threshold, never once per reading. A sink that raises must not break the
+    decode loop, which the governor already guarantees; the env kill switch
+    (MLX_OMARCHY_THERMAL_EVENTS=0) silences only the stream, never the
+    governor's own cut."""
+    print("[thermal] " + json.dumps(event), file=sys.stderr, flush=True)
+
+
 def loaded_models_payload(model_ref: str) -> dict:
     """The OpenAI-compatible /v1/models payload: the LOADED model only.
 
@@ -644,7 +661,11 @@ def install_thermal_governor(server_module):
     from collections import deque as _deque
 
     thermal = _thermal()
-    governor = thermal.BatchGovernor()
+    # The serve loop owns the event stream: the governor reports sustained
+    # transitions to it, and it is off only when the operator says so.
+    events_on = os.environ.get(THERMAL_EVENT_ENV, "").lower() not in (
+        "0", "off", "false", "no")
+    governor = thermal.BatchGovernor(emit=thermal_event if events_on else None)
     # None until the loop's first turn says whether this server governs its
     # batch alone; nothing is governed before that.
     state = {"batch": None, "solo": None}
@@ -748,14 +769,16 @@ def _health_thermal(governor, response_generator) -> dict:
     cli = getattr(response_generator, "cli_args", None)
     step = getattr(cli, "prefill_step_size", None)
     if governor is None or getattr(response_generator, "_is_distributed", False):
+        # Nothing is governed here, so the multiplier is 1.0: no cut was made.
         return {"thermal": dataclasses.asdict(_thermal().read_sample()),
                 "prefill_step": step, "batch_size": None, "prefill_batch_size": None,
-                "queueing": False, "queued": 0}
+                "batch_size_multiplier": 1.0, "queueing": False, "queued": 0}
     decision = governor.observe()
     return {"thermal": dataclasses.asdict(decision.sample),
             "prefill_step": step if decision.prefill_step is None else decision.prefill_step,
             "batch_size": decision.batch_size,
             "prefill_batch_size": decision.prefill_batch_size,
+            "batch_size_multiplier": decision.batch_size_multiplier,
             "queueing": decision.queueing,
             "queued": len(getattr(response_generator, "_omarchy_held", ()))}
 
@@ -872,6 +895,7 @@ def install_health_route(server_module, governor=None) -> None:
                         "prefill_step": thermal_block["prefill_step"],
                         "batch_size": thermal_block["batch_size"],
                         "prefill_batch_size": thermal_block["prefill_batch_size"],
+                        "batch_size_multiplier": thermal_block["batch_size_multiplier"],
                         "queueing": thermal_block["queueing"],
                         "queued": thermal_block["queued"],
                     }
