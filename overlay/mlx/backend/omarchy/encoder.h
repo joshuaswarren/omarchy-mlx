@@ -76,6 +76,23 @@ inline ComputeBinding binding(const array& value) {
   return b;
 }
 
+// Vulkan consecutive binding updates apply because ComputeRuntime lays out
+// identical, single-descriptor storage bindings starting at binding zero.
+inline VkWriteDescriptorSet storage_buffer_write(
+    std::span<const ComputeBinding> bindings,
+    VkDescriptorSet set,
+    std::array<VkDescriptorBufferInfo, kComputeBindingBudget>& info) {
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    info[i] = {bindings[i].buffer, bindings[i].offset, bindings[i].range};
+  }
+  VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  write.dstSet = set;
+  write.descriptorCount = static_cast<uint32_t>(bindings.size());
+  write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  write.pBufferInfo = info.data();
+  return write;
+}
+
 // Per-stream command recorder over the device's single VkQueue. Recording
 // is BATCHED: primitive evals append to an open command buffer and the
 // buffer is submitted when a node/work budget is reached, a flush is
