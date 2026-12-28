@@ -72,6 +72,7 @@ SERIES_PATCHES=(
   mlx-lm-max-tokens-min-one.patch
   mlx-lm-server-skip-logprob-read.patch
   mlx-lm-batch-decode-history.patch
+  mlx-lm-server-cache-sampler.patch
   mlx-lm-generation-failure.patch
   mlx-lm-release-finished.patch
   mlx-lm-skip-disabled-segment-kv.patch
@@ -323,6 +324,12 @@ apply mlx-lm-max-tokens-min-one.patch
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-server-skip-logprob-read.patch
   apply mlx-lm-batch-decode-history.patch
+  # Reuse sampler callables across concurrent requests with identical sampling
+  # parameters (when XTC is inactive) so GenerationBatch._step's batched
+  # `all(s is samplers[0])` fast path fires instead of B separate [1, vocab]
+  # sampler graphs per token, and skip tokenizer.encode("\n") on non-XTC
+  # requests. Kill switch: MLX_OMARCHY_SERVER_CACHE_SAMPLER=0. 0.32 series only.
+  apply mlx-lm-server-cache-sampler.patch
 else
   echo "server-skip-logprob-read: 0.32 series only; skipped on $SERIES"
 fi

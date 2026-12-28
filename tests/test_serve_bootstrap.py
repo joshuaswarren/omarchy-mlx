@@ -448,6 +448,7 @@ class PatchFetchTests(unittest.TestCase):
             only_032 = {
                 "mlx-lm-server-skip-logprob-read.patch",
                 "mlx-lm-batch-decode-history.patch",
+                "mlx-lm-server-cache-sampler.patch",
                 "mlx-lm-server-consumer-detokenize.patch",
                 "mlx-lm-kvarn-kv.patch",
                 "mlx-lm-afmoe-eq4-topk.patch",
