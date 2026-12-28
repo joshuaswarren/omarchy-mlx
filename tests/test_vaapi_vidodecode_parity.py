@@ -28,10 +28,12 @@ def capture(hw, seconds, baseline=None):
 
     samples = iter([0.2, seconds, 10, seconds, 0.1, seconds] * 4)
     with (patch.object(suite, "device", return_value=hw.copy()),
+          patch.object(suite, "unit_tag", return_value="e" * 64),
           patch.object(suite, "check_clip", return_value="a" * 64),
           patch.object(suite, "output", return_value="ffmpeg test"),
           patch.object(suite, "state", return_value={"avd_bound": True}),
-          patch.object(suite.time, "sleep"), patch.object(suite.subprocess, "run", ffmpeg)):
+          patch.object(suite.time, "sleep"), patch.object(suite.subprocess, "run", ffmpeg),
+          patch.object(suite.sys, "stderr")):
         return suite.measure(Path("."), "c" * 40, baseline)
 
 
@@ -59,10 +61,19 @@ class VideoParityTests(unittest.TestCase):
             with patch.object(suite.subprocess, "run", return_value=result), self.assertRaises(ValueError):
                 suite.decode(Path("."), VA, "h264-1080p", warmup)
 
+    def test_missing_v4l2_driver_diagnosis(self):
+        err = "no V4L2 Request API decoder found\nFailed to initialise VAAPI connection"
+        result = subprocess.CompletedProcess([], 251, "", err)
+        with patch.object(suite.subprocess, "run", return_value=result), self.assertRaisesRegex(
+            ValueError, "no V4L2 Request API decoder found"
+        ):
+            suite.decode(Path("."), VA, "h264-1080p", True)
+
     def test_failed_initialization_never_becomes_a_score(self):
         with patch.object(suite, "decode", side_effect=ValueError("no device")) as decode:
             report = capture(VA, 1)
         decode.assert_called_once()
+        self.assertNotIn("unit_tag", report)
         self.assertEqual(report["status"], "unavailable")
         self.assertEqual(report["categories"]["h264-1080p"]["status"], "failed")
         self.assertEqual(report["categories"]["hevc-2160p"]["status"], "not_run")
@@ -81,10 +92,21 @@ class VideoParityTests(unittest.TestCase):
             self.assertEqual(row["percent_of_videotoolbox"], 278.8)
             self.assertEqual(row["vaapi_fps"], 240)
         mac["categories"]["hevc-2160p"] = capture(VT, 2.787)["categories"]["hevc-2160p"]
-        result = suite.compare(result["linux"], mac)
+        result = suite.compare(capture(VA, 1), mac)
         self.assertEqual(result["status"], "below_target")
         self.assertEqual(result["categories"]["hevc-2160p"]["percent_of_videotoolbox"], 278.7)
         self.assertTrue(result["categories"]["h264-1080p"]["meets_target"])
+
+    def test_same_unit_only_and_no_matching_tag_in_receipt(self):
+        linux, mac = capture(VA, 1), capture(VT, 3)
+        receipt = suite.compare(linux, mac)
+        self.assertTrue(receipt["same_machine"])
+        self.assertNotIn(mac["unit_tag"], json.dumps(receipt))
+        mac["unit_tag"] = "f" * 64
+        with self.assertRaisesRegex(ValueError, "different mini"):
+            suite.compare(linux, mac)
+        with self.assertRaisesRegex(ValueError, "different mini"):
+            capture(VA, 1, mac)
 
     def test_rejects_incomparable_reference(self):
         linux, mac = capture(VA, 1), capture(VT, 3)
