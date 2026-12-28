@@ -3453,6 +3453,11 @@ enum class ComputeKernel : uint16_t {
   QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64ShiftM,
   QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64FullMN1,
   QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64ShiftMN1,
+  // {F16, F16, F32} 8x8x8 coopmat sorted-expert affine gather_qmm prefill
+  // for bf16-in/bf16-out models on Apple M1-family parts (G13C/G13D).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatherQmmTileAffineCoopmat8BF16AsF16,
+  GatherQmmTileAffineCoopmat8ExpBF16AsF16,
   Count,
 };
 

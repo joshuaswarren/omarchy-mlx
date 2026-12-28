@@ -6007,7 +6007,7 @@ void dispatch_gather_qmm(
   const bool coopmat8_rows_ok = coopmat8_forced
       ? (index_count >= 16)
       : (index_count >= 64 &&
-         index_count >= omarchy::gather_qmm_tile_coopmat8_min_rows_per_expert(
+         index_count >= omarchy::gather_qmm_tile_coopmat8_part_min_rpe(
                             tile_caps.device_name) *
                  tile_experts);
   const bool use_tile_coopmat8 = !use_tile_coopmat16 && right_sorted &&
@@ -6015,13 +6015,10 @@ void dispatch_gather_qmm(
       (affine48_layout_ok || (affine5_layout_ok && coopmat8_forced)) &&
       coopmat8_rows_ok &&
       (coopmat8_forced || (!tile_env_disabled && !use_tile)) &&
-      omarchy::gather_qmm_tile_coopmat8_default_part(
-          tile_caps.device_name) &&
+      omarchy::gather_qmm_tile_coopmat8_native_bf16_admitted(tile_caps) &&
       (direct_env == nullptr || direct_env[0] != '0') &&
       k % 32 == 0 && n % 64 == 0 && out.dtype() == bfloat16 &&
       (params.lhs_offset % 8u) == 0u && (params.output_offset % 8u) == 0u &&
-      tile_caps.storage_buffer_16bit_access &&
-      tile_caps.cooperative_matrix_bf16_8 &&
       (tile_caps.subgroup_size == 32u ||
        tile_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
       kGatherQmmTileAffineCoopmat8SharedBytes <=
@@ -6290,7 +6287,7 @@ void dispatch_gather_qmm(
     const bool cm8_rows_ok = cm8_forced
         ? (index_count >= 16)
         : (index_count >= 64 &&
-           index_count >= omarchy::gather_qmm_tile_coopmat8_min_rows_per_expert(
+           index_count >= omarchy::gather_qmm_tile_coopmat8_part_min_rpe(
                               cm8_caps.device_name) *
                    tile_experts);
     const bool use_tile_coopmat8_f16 = right_sorted && !fp_mode && !no_bias &&
@@ -6298,8 +6295,7 @@ void dispatch_gather_qmm(
         (bits == 4 || bits == 8) &&
         (group_size == 32 || group_size == 64 || group_size == 128) &&
         cm8_rows_ok && (cm8_forced || (!cm8_tile_disabled && !use_tile)) &&
-        omarchy::gather_qmm_tile_coopmat8_f16_default_part(
-            cm8_caps.device_name) &&
+        omarchy::gather_qmm_tile_coopmat8_f16_admitted(cm8_caps) &&
         (direct_env == nullptr || direct_env[0] != '0') &&
         k % 32 == 0 && n % 64 == 0 && out.dtype() == float16 &&
         x_d.dtype() == float16 && scales_d.dtype() == float16 &&
@@ -6311,8 +6307,6 @@ void dispatch_gather_qmm(
             scales_d.offset() / 2, scales_d.size()) &&
         omarchy::compute_index_span_fits(
             biases_d->offset() / 2, biases_d->size()) &&
-        cm8_caps.storage_buffer_16bit_access && cm8_caps.shader_float16 &&
-        cm8_caps.cooperative_matrix_f16_8 &&
         (cm8_caps.subgroup_size == 32u ||
          cm8_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
         kCm8SharedBytes <= cm8_caps.max_compute_shared_memory_size &&
@@ -6344,9 +6338,71 @@ void dispatch_gather_qmm(
           binding(lhs_d),
           binding(rhs_d)};
       encoder.dispatch_compute(
-          omarchy::gather_qmm_tile_coopmat8_expert_part(cm8_caps.device_name)
+          omarchy::gather_qmm_tile_coopmat8_part_expert(cm8_caps.device_name)
               ? omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8ExpF16
               : omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8F16,
+          cm8_bindings,
+          params,
+          checked_u32((n + 127) / 128, tag, out),
+          tile_row_groups,
+          1u);
+      return;
+    }
+    // bf16-in/bf16-out sorted-expert prefill using full-rate {F16, F16, F32}
+    // 8x8x8 coopmat (-DUSE_BF16_AS_F16=1) for measured Apple M1 Max (G13C)
+    // where fp16 8x8x8 coopmat is full-rate. Converts bf16 x -> f16 on sX stage
+    // and packs dequantized weights as f16 into sW; drains fp32 accumulators to bf16.
+    const bool use_tile_coopmat8_bf16_as_f16 =
+        omarchy::gather_qmm_tile_coopmat8_bf16_as_f16_admitted(cm8_caps) &&
+        right_sorted && !fp_mode && !no_bias && biases_d != nullptr &&
+        m == 1 && transpose && (bits == 4 || bits == 8) &&
+        (group_size == 32 || group_size == 64 || group_size == 128) &&
+        cm8_rows_ok && (cm8_forced || (!cm8_tile_disabled && !use_tile)) &&
+        (direct_env == nullptr || direct_env[0] != '0') &&
+        k % 32 == 0 && n % 64 == 0 && out.dtype() == bfloat16 &&
+        x_d.dtype() == bfloat16 && scales_d.dtype() == bfloat16 &&
+        biases_d->dtype() == bfloat16 &&
+        (scales_d.offset() % 2u) == 0u && (biases_d->offset() % 2u) == 0u &&
+        (lhs_d.offset() % 4u) == 0u && (rhs_d.offset() % 4u) == 0u &&
+        (params.lhs_offset % 8u) == 0u && (params.output_offset % 8u) == 0u &&
+        omarchy::compute_index_span_fits(
+            scales_d.offset() / 2, scales_d.size()) &&
+        omarchy::compute_index_span_fits(
+            biases_d->offset() / 2, biases_d->size()) &&
+        (cm8_caps.subgroup_size == 32u ||
+         cm8_caps.subgroup_size_32_admitted_max_wg >= 128u) &&
+        kCm8SharedBytes <= cm8_caps.max_compute_shared_memory_size &&
+        tile_row_groups <= omarchy::kMaxComputeGroupCountX &&
+        encoder.device().compute().binding_limit() >= 7;
+    if (use_tile_coopmat8_bf16_as_f16) {
+      const auto& coop_hw = encoder.device().hardware_capabilities();
+      omarchy::capsim::require_backed(
+          encoder.device(),
+          cm8_caps,
+          true,
+          "GatherQmmTileAffineCoopmat8BF16AsF16",
+          "cooperative_matrix_f16_8x8x8+shader_int16+subgroup_size==32||pin32_wg>=128",
+          coop_hw.storage_buffer_16bit_access && coop_hw.shader_float16 &&
+              coop_hw.shader_int16 && coop_hw.cooperative_matrix_f16_8 &&
+              (coop_hw.subgroup_size == 32u ||
+               coop_hw.subgroup_size_32_admitted_max_wg >= 128u) &&
+              kCm8SharedBytes <= coop_hw.max_compute_shared_memory_size);
+      params.in_strides[0] = checked_u32(lhs_d.offset() / 4, tag, out);
+      params.out_strides[0] = checked_u32(rhs_d.offset() / 4, tag, out);
+      params.shape[2] = checked_u32(scales_d.offset() / 2, tag, out);
+      params.shape[3] = checked_u32(biases_d->offset() / 2, tag, out);
+      std::array<omarchy::ComputeBinding, 7> cm8_bindings{
+          binding(x_d),
+          binding(scales_d),
+          binding(w_d),
+          binding(out),
+          binding(*biases_d),
+          binding(lhs_d),
+          binding(rhs_d)};
+      encoder.dispatch_compute(
+          omarchy::gather_qmm_tile_coopmat8_part_expert(cm8_caps.device_name)
+              ? omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8ExpBF16AsF16
+              : omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8BF16AsF16,
           cm8_bindings,
           params,
           checked_u32((n + 127) / 128, tag, out),
@@ -6796,7 +6852,7 @@ void dispatch_gather_qmm(
         // MLX_OMARCHY_GATHER_Q4_ROWS=0 keeps the per-row kernel, =1 forces the
         // rows kernel on any part.
         if (right_sorted && index_count >= 64 && index_count >= 4 * tile_experts &&
-            omarchy::gather_qmm_q4_rows_enabled(word_caps.device_name)) {
+            omarchy::gather_qmm_q4_rows_part_enabled(word_caps.device_name)) {
           const uint64_t rows_wg_per_block = (static_cast<uint64_t>(n) + 31u) / 32u;
           const uint64_t rows_blocks = (static_cast<uint64_t>(index_count) + 2u) / 3u;
           const uint32_t rows_wgs =
@@ -7261,7 +7317,7 @@ void dispatch_gather_qmm(
         binding(lhs_d),
         binding(rhs_d)};
     encoder.dispatch_compute(
-        omarchy::gather_qmm_tile_coopmat8_expert_part(tile_caps.device_name)
+        omarchy::gather_qmm_tile_coopmat8_part_expert(tile_caps.device_name)
             ? omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8ExpBF16
             : omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8BF16,
         affine_tile_bindings,

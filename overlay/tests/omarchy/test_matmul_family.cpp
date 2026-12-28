@@ -10644,6 +10644,149 @@ TEST_CASE("gather_qmm sorted-expert tile route matches the f32 reference and the
   }
 }
 
+TEST_CASE("gather_qmm coopmat8 bf16-as-f16 tile matches f32 reference in both expert modes") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto& dev = omarchy::get_command_encoder(stream).device();
+  const auto& caps = dev.capabilities();
+  constexpr uint32_t kCm8SharedBytes =
+      (32u * 5u + 128u * 5u) * 16u + 4u * 64u * 4u + 32u * 8u;
+  if (!caps.storage_buffer_16bit_access || !caps.shader_float16 ||
+      !caps.shader_int16 || !caps.cooperative_matrix_f16_8 ||
+      (caps.subgroup_size != 32u &&
+       caps.subgroup_size_32_admitted_max_wg < 128u) ||
+      caps.max_compute_shared_memory_size < kCm8SharedBytes ||
+      dev.compute().binding_limit() < 7u) {
+    skip("gather_qmm coopmat8 bf16-as-f16 requires f16 8x8x8 coopmat + int16 + sg32");
+    return;
+  }
+
+  auto rel_l2 = [](const std::vector<float>& got, const std::vector<float>& want) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < want.size(); ++i) {
+      double d = double(got[i]) - double(want[i]);
+      num += d * d;
+      den += double(want[i]) * double(want[i]);
+    }
+    return std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
+  };
+
+  auto run_case = [&](const std::vector<int>& counts,
+                      int n,
+                      int k,
+                      bool expert_mode,
+                      double tolerance) {
+    const int experts = static_cast<int>(counts.size());
+    std::vector<uint32_t> rhs_v;
+    for (int e = 0; e < experts; ++e) {
+      rhs_v.insert(rhs_v.end(), counts[e], static_cast<uint32_t>(e));
+    }
+    const int rows = static_cast<int>(rhs_v.size());
+    array w = astype(
+        random::normal({experts, n, k}, float32, 0.0f, 1.0f, std::nullopt, stream),
+        bfloat16,
+        stream);
+    auto parts = quantize(w, 64, 4, "affine", std::nullopt, stream);
+    array x = astype(
+        random::normal({rows, 1, k}, float32, 0.0f, 1.0f, std::nullopt, stream),
+        bfloat16,
+        stream);
+    array rhs(rhs_v.begin(), Shape{rows}, uint32);
+
+    // Double-precision CPU reference directly over quantized words/scales/biases.
+    parts[0].eval();
+    parts[1].eval();
+    parts[2].eval();
+    array x_f32 = astype(x, float32, stream);
+    x_f32.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    const uint32_t* w_words_h = parts[0].data<uint32_t>();
+    std::vector<float> scales_h =
+        readback_f32(stream, astype(parts[1], float32, stream));
+    std::vector<float> biases_h =
+        readback_f32(stream, astype(parts[2], float32, stream));
+    const float* x_h = x_f32.data<float>();
+    const int words_per_row = k / 8;
+    const int groups = k / 64;
+    std::vector<float> expected_cpu(static_cast<size_t>(rows) * n);
+    for (int p = 0; p < rows; ++p) {
+      const uint32_t* expert_words =
+          w_words_h + static_cast<size_t>(rhs_v[p]) * n * words_per_row;
+      const float* expert_scales =
+          scales_h.data() + static_cast<size_t>(rhs_v[p]) * n * groups;
+      const float* expert_biases =
+          biases_h.data() + static_cast<size_t>(rhs_v[p]) * n * groups;
+      for (int c = 0; c < n; ++c) {
+        double acc = 0.0;
+        for (int inner = 0; inner < k; ++inner) {
+          uint32_t word = expert_words[c * words_per_row + inner / 8];
+          uint32_t code = (word >> (4 * (inner % 8))) & 0xfu;
+          int group = inner / 64;
+          double dequant = static_cast<double>(code) *
+                  expert_scales[c * groups + group] +
+              expert_biases[c * groups + group];
+          acc += static_cast<double>(x_h[p * k + inner]) * dequant;
+        }
+        expected_cpu[static_cast<size_t>(p) * n + c] = static_cast<float>(acc);
+      }
+    }
+
+    setenv("MLX_OMARCHY_GATHER_QMM_TILE", "0", 1);
+    setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16", "0", 1);
+    setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8", "1", 1);
+    setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16", "1", 1);
+    setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT", expert_mode ? "1" : "0", 1);
+    omarchy::env_note_eval();
+
+    array out = gather_qmm(
+        x,
+        parts[0],
+        parts[1],
+        parts[2],
+        std::nullopt,
+        rhs,
+        /*transpose=*/true,
+        64,
+        4,
+        "affine",
+        std::nullopt,
+        /*sorted_indices=*/true,
+        stream);
+    REQUIRE(evaluation_error(out).empty());
+    int64_t dispatched = omarchy::trace::counters().last_dispatched_kernel.load();
+    auto got = readback_f32(stream, out);
+
+    unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT");
+    omarchy::env_note_eval();
+
+    const int64_t expected_kernel = static_cast<int64_t>(
+        expert_mode
+            ? omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8ExpBF16AsF16
+            : omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8BF16AsF16);
+    REQUIRE_EQ(dispatched, expected_kernel);
+
+    double err = rel_l2(got, expected_cpu);
+    std::cout << "[gather_qmm_cm8_bf16_as_f16] expert=" << expert_mode
+              << " rows=" << rows << " E=" << experts << " N=" << n
+              << " K=" << k << " rel_l2=" << err << "\n";
+    CHECK_MESSAGE(err <= tolerance,
+                  "bf16-as-f16 coopmat8 vs CPU ref rel_l2=" << err);
+  };
+
+  // Exercises run crossing 32 rows (50, 33), partial run (<32: 17),
+  // empty expert (0), N=64, and wider non-128-multiple N=192 in both modes.
+  for (bool expert_mode : {false, true}) {
+    run_case({50, 0, 17, 33}, 64, 128, expert_mode, 0.01);
+    run_case({45, 19, 36}, 192, 128, expert_mode, 0.01);
+  }
+}
+
 TEST_CASE("gather_qmm_tile_fp_default_part gates to G17C only") {
   unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
   omarchy::env_note_eval();
