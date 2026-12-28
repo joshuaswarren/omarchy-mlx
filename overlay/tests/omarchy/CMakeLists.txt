@@ -1362,6 +1362,16 @@ foreach(_capsim_profile IN ITEMS
                        TIMEOUT 1800)
 endforeach()
 
+# m6-g18g supplies the device name, not the host driver's matrix features.
+# Exercise the scalar prefill route even on a coopmat-capable test host.
+add_test(NAME omarchy_capability_sim_tests/m6-g18g-qmm
+         COMMAND omarchy_capability_sim_tests m6-g18g
+                 "--test-case=G18G short Q4 prefill*")
+set_tests_properties(omarchy_capability_sim_tests/m6-g18g-qmm PROPERTIES
+  ENVIRONMENT "MLX_OMARCHY_ALLOW_NON_APPLE=1;MLX_OMARCHY_NO_COOPMAT=1"
+  SKIP_REGULAR_EXPRESSION "Skipping: no qualifying Vulkan device"
+  TIMEOUT 120)
+
 # HwProbe device_info parity (matrix lane #7, rows A15/A19/B9). Tests
 # the public keys oMLX (dflash, oq, memory_monitor) and TensorFold
 # (kernels/device.py, threads.py, prefill_mm.py) read on real Apple

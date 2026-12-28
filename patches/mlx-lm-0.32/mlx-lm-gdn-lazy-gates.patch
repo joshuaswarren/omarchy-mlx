@@ -1,0 +1,58 @@
+--- a/mlx_lm/models/gated_delta.py
++++ b/mlx_lm/models/gated_delta.py
+@@ -629,13 +629,6 @@
+ 
+     Set ``allow_neg_eigval`` to put beta in [0, 2] instead of [0, 1].
+     """
+-    beta = mx.sigmoid(b)
+-    if allow_neg_eigval:
+-        beta = beta * 2.0
+-    if lower_bound is None:
+-        g = compute_g(A_log, a, dt_bias)
+-    else:
+-        g = compute_lower_bound_g(A_log, a, dt_bias, lower_bound)
+     if state is None:
+         B, _, Hk, Dk = q.shape
+         Hv, Dv = v.shape[-2:]
+@@ -669,18 +662,30 @@
+     ):
+         q = mx.repeat(q, v.shape[-2] // q.shape[-2], -2)
+         k = mx.repeat(k, v.shape[-2] // k.shape[-2], -2)
+-    if not use_kernel or mx.default_device() != mx.gpu:
++    use_gpu_kernel = use_kernel and mx.default_device() == mx.gpu
++    use_fast = use_gpu_kernel and hasattr(mx.fast, "gated_delta_update")
++    # Raw decode computes the gates in the backend; don't build a second graph.
++    if (
++        use_fast
++        and q.shape[1] == 1
++        and lower_bound is None
++        and not allow_neg_eigval
++        and hasattr(mx.fast, "gated_delta_update_raw")
++    ):
++        return mx.fast.gated_delta_update_raw(
++            q, k, v, a, b, A_log, dt_bias, state, mask
++        )
++
++    beta = mx.sigmoid(b)
++    if allow_neg_eigval:
++        beta = beta * 2.0
++    if lower_bound is None:
++        g = compute_g(A_log, a, dt_bias)
++    else:
++        g = compute_lower_bound_g(A_log, a, dt_bias, lower_bound)
++    if not use_gpu_kernel:
+         return gated_delta_ops(q, k, v, g, beta, state, mask)
+-    if hasattr(mx.fast, "gated_delta_update"):
+-        if (
+-            q.shape[1] == 1
+-            and lower_bound is None
+-            and not allow_neg_eigval
+-            and hasattr(mx.fast, "gated_delta_update_raw")
+-        ):
+-            return mx.fast.gated_delta_update_raw(
+-                q, k, v, a, b, A_log, dt_bias, state, mask
+-            )
++    if use_fast:
+         out, st = mx.fast.gated_delta_update(q, k, v, g, beta, state, mask)
+         return out, st
+     if not mx.metal.is_available() or k.shape[-1] < 32 or k.shape[-1] % 32 != 0:

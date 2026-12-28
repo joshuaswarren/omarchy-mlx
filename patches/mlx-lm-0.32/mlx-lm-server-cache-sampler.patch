@@ -1,0 +1,65 @@
+# mlx-omarchy original, not an upstream backport: nothing to drop at an mlx-lm pin.
+# mlx-lm is MIT licensed; this patch changes no upstream license or notice.
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -401,14 +401,54 @@
+         return self.model, self.tokenizer
+ 
+ 
++# mlx-omarchy: reuse sampler callables across requests with identical sampling
++# parameters when XTC is inactive so GenerationBatch._step's
++# `all(s is samplers[0])` fast path fires in mlx_lm.server instead of slicing
++# and dispatching B separate [1, vocab] sampler graphs per decode token. Also
++# skips tokenizer.encode("\n") when xtc_probability <= 0. XTC requests keep
++# fresh closures because apply_xtc draws a single scalar coin flip per call.
++# Kill switch: MLX_OMARCHY_SERVER_CACHE_SAMPLER=0 (read once at import).
++_CACHE_SAMPLER = os.environ.get("MLX_OMARCHY_SERVER_CACHE_SAMPLER", "1") != "0"
++_SAMPLER_CACHE: Dict[Tuple[float, float, int, float], Any] = {}
++_SAMPLER_CACHE_MAX = 128
++
++
+ def _make_sampler(args, tokenizer):
++    s = args.sampling
++    xtc_prob = s.xtc_probability or 0.0
++    if _CACHE_SAMPLER and xtc_prob <= 0.0:
++        temp = float(s.temperature)
++        top_p = float(s.top_p)
++        top_k = int(s.top_k)
++        min_p = float(s.min_p)
++        if temp == 0.0:
++            return make_sampler(0.0)
++        if temp == temp and top_p == top_p and min_p == min_p:
++            key = (
++                temp,
++                top_p if 0.0 < top_p < 1.0 else 0.0,
++                top_k if top_k > 0 else 0,
++                min_p,
++            )
++            cached = _SAMPLER_CACHE.get(key)
++            if cached is None:
++                cached = make_sampler(
++                    key[0],
++                    top_p=key[1],
++                    top_k=key[2],
++                    min_p=key[3],
++                )
++                if len(_SAMPLER_CACHE) >= _SAMPLER_CACHE_MAX:
++                    _SAMPLER_CACHE.pop(next(iter(_SAMPLER_CACHE)), None)
++                _SAMPLER_CACHE[key] = cached
++            return cached
+     return make_sampler(
+-        args.sampling.temperature,
+-        top_p=args.sampling.top_p,
+-        top_k=args.sampling.top_k,
+-        min_p=args.sampling.min_p,
+-        xtc_probability=args.sampling.xtc_probability,
+-        xtc_threshold=args.sampling.xtc_threshold,
++        s.temperature,
++        top_p=s.top_p,
++        top_k=s.top_k,
++        min_p=s.min_p,
++        xtc_probability=s.xtc_probability,
++        xtc_threshold=s.xtc_threshold,
+         xtc_special_tokens=tokenizer.encode("\n") + list(tokenizer.eos_token_ids),
+     )
+ 

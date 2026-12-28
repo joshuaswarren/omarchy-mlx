@@ -72,6 +72,7 @@ SERIES_PATCHES=(
   mlx-lm-max-tokens-min-one.patch
   mlx-lm-server-skip-logprob-read.patch
   mlx-lm-batch-decode-history.patch
+  mlx-lm-server-cache-sampler.patch
   mlx-lm-generation-failure.patch
   mlx-lm-release-finished.patch
   mlx-lm-skip-disabled-segment-kv.patch
@@ -79,6 +80,7 @@ SERIES_PATCHES=(
   mlx-lm-gated-delta-fast-route-repeat.patch
   mlx-lm-gated-delta-raw.patch
   mlx-lm-gated-delta-ops-fallback.patch
+  mlx-lm-gdn-lazy-gates.patch
   mlx-lm-greedy-prune.patch
   mlx-lm-qwen35-qk-scaled.patch
   mlx-lm-qwen35-gdn-conv.patch
@@ -323,6 +325,12 @@ apply mlx-lm-max-tokens-min-one.patch
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-server-skip-logprob-read.patch
   apply mlx-lm-batch-decode-history.patch
+  # Reuse sampler callables across concurrent requests with identical sampling
+  # parameters (when XTC is inactive) so GenerationBatch._step's batched
+  # `all(s is samplers[0])` fast path fires instead of B separate [1, vocab]
+  # sampler graphs per token, and skip tokenizer.encode("\n") on non-XTC
+  # requests. Kill switch: MLX_OMARCHY_SERVER_CACHE_SAMPLER=0. 0.32 series only.
+  apply mlx-lm-server-cache-sampler.patch
 else
   echo "server-skip-logprob-read: 0.32 series only; skipped on $SERIES"
 fi
@@ -505,6 +513,9 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen3-rope-norm.py" "$VENV"
 # in Python. Set MLX_OMARCHY_GDN_RAW_REPEAT=1 to expand q/k here instead. The
 # 9B route passes the updated bf16-ULP numerics gate; see docs/numerics-gate.md.
 python3 "$ROOT/scripts/patch-mlx-lm-gdn-raw-repeat.py" "$VENV"
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-gdn-lazy-gates.patch
+fi
 # GDN decode conv + delta (+ gated norm) as one dispatch, mx.fast.gdn_conv_delta_update
 # (Qwen3.5 / Qwen3.8 qwen3_5.py). The backend decides per chip (13-inch M1: mode 2, the
 # default since #352; every other chip keeps the stock route) and a wheel without the op

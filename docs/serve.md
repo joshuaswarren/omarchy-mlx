@@ -553,6 +553,9 @@ A preflight pass is not a measured peak or a guarantee against unrelated applica
 The assistant reserves both models and optional speech workers together through batch admission.
 It must never make fit depend on swap, silent model substitution, or CPU tensor fallback.
 
+On a discrete GPU, the admitted context also passes the device-local KV budget (`serve/mlx_omarchy_serve/vram_kv.py`): the cap is the card heap minus the resident weights and the workspace reserve, in bytes per token, and an over-budget `--context` is clamped to it with a warning.
+The KV cache then stays in VRAM for every admitted request.
+
 On the MLX-LM route, [the project shim](../serve/mlx_omarchy_serve/_mlxlm_server.py) enforces prompt plus output within admitted context.
 It pins MLX-LM 0.31.3, rejects invalid token arguments, and limits generation concurrency to one.
 Prompt-cache entries add to the admitted memory bound.

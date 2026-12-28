@@ -2,10 +2,15 @@
 #pragma once
 
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <cstddef>
 #include <stdexcept>
+#include <string>
 #include <vulkan/vulkan.h>
 
 namespace mlx::core::omarchy {
@@ -98,6 +103,63 @@ inline size_t saturating_add(size_t a, size_t b) {
       : a + b;
 }
 
+// Hybrid offload (MLX_OMARCHY_HYBRID_OFFLOAD=1). A discrete card whose
+// weights do not all fit VRAM otherwise splits all-or-nothing per load
+// gate call: the budget check fills the heap until it refuses, the rest
+// of the model lands in host memory, and the KV residency gate then sees
+// a full card and routes the KV cache to host too. Hybrid offload turns
+// the fill into a planned split instead: each weight takes the card only
+// while the card weights so far, this request, the KV reserve, and the
+// standard headroom fit the device-local heap; the remainder stays
+// host-resident (the GPU still executes every weight, reading the host
+// buffers over the bus) so the KV cache and activations keep their room
+// and stay device-local.
+inline bool hybrid_offload_enabled() {
+  const char* v = std::getenv("MLX_OMARCHY_HYBRID_OFFLOAD");
+  if (v == nullptr) {
+    return false;
+  }
+  std::string lower;
+  for (const char* p = v; *p != '\0'; ++p) {
+    lower.push_back(
+        static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+  }
+  return lower == "1" || lower == "on" || lower == "true" || lower == "yes";
+}
+
+// Device-local bytes held back from the hybrid weight fill for the KV
+// cache and activations (MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES, default
+// 1 GiB). Parsed like the allocator's MB knobs: malformed or negative
+// values fall back to the default, never to 0 — a zero reserve would let
+// the fill strand the KV cache on the host it exists to protect.
+inline constexpr size_t kHybridKvReserveDefaultBytes = 1ull << 30;
+
+inline size_t hybrid_kv_reserve_bytes() {
+  const char* v = std::getenv("MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES");
+  if (v == nullptr || *v == '\0') {
+    return kHybridKvReserveDefaultBytes;
+  }
+  char* end = nullptr;
+  errno = 0;
+  const long long parsed = std::strtoll(v, &end, 10);
+  // ERANGE catches a value that overflowed long long: strtoll returns
+  // LLONG_MAX with *end == '\0', which would otherwise become a reserve
+  // no heap can satisfy and silently disable the card fill.
+  if (errno == ERANGE || end == v || *end != '\0' || parsed <= 0) {
+    return kHybridKvReserveDefaultBytes;
+  }
+  return static_cast<size_t>(parsed);
+}
+
+// The live-bytes budget the weight fill charges in hybrid mode: card
+// weights so far plus the KV reserve. Non-hybrid callers keep charging
+// every weight byte, which is the same number today because every
+// inference weight is device-local outside hybrid offload.
+inline size_t hybrid_weight_budget_bytes(
+    size_t device_local_weight_bytes, size_t kv_reserve_bytes) {
+  return saturating_add(device_local_weight_bytes, kv_reserve_bytes);
+}
+
 inline uint32_t weight_memory_type_for_size(
     VkPhysicalDeviceType device_type,
     const VkPhysicalDeviceMemoryProperties& memory,
@@ -166,10 +228,12 @@ inline uint32_t weight_memory_type(
   return local_device_memory_type(memory, types);
 }
 
-// Live device-local bytes for the discrete-eGPU guard below: weights (all
-// device-local on a discrete card), active and quarantined buffers on the
-// device-local route only (host-routed buffers never touch VRAM), plus the
-// request. Quarantine counts: its buffers still hold device memory and only
+// Live device-local bytes for the discrete-eGPU guard below: card weights
+// (all device-local on a discrete card outside hybrid offload; the split
+// counter excludes host-resident hybrid weights, which hold no VRAM),
+// active and quarantined buffers on the device-local route only
+// (host-routed buffers never touch VRAM), plus the request. Quarantine
+// counts: its buffers still hold device memory and only
 // the completion drain frees them, unlike the reuse cache. Saturating — an
 // overflowing sum must refuse, never wrap into acceptance.
 inline size_t discrete_live_bytes(

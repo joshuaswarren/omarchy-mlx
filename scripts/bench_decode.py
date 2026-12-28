@@ -63,7 +63,7 @@ def ids_digest(ids):
     return h.hexdigest()[:16]
 
 
-def run_generation(gen_iter, ids=None, stats=None):
+def run_generation(gen_iter, ids=None, stats=None, after_first=None):
     """Consume a token iterator, returning (token_times_ns, n_tokens).
 
     gen_iter yields one object per generated token. Timing wraps only
@@ -73,7 +73,9 @@ def run_generation(gen_iter, ids=None, stats=None):
     (self-test stubs). Identity work never re-derives ids from decoded
     text. When `stats` is a dict, the first response's prompt_tokens
     (the count mlx_lm actually processed) is stored in it - never
-    retokenized, never guessed.
+    retokenized, never guessed. `after_first` runs once after the first
+    response, letting memory measurements share the decode rate's
+    inter-token window instead of including prefill.
     """
     times = []
     for item in gen_iter:
@@ -83,7 +85,44 @@ def run_generation(gen_iter, ids=None, stats=None):
         if stats is not None and "prompt_tokens" not in stats:
             pt = getattr(item, "prompt_tokens", None)
             stats["prompt_tokens"] = int(pt) if pt is not None else None
+        if len(times) == 1 and after_first is not None:
+            after_first()
     return times, len(times)
+
+
+def memory_pool_delta(before, after):
+    """Counter delta between two mx.get_memory_pool_stats() snapshots."""
+    keys = (
+        "strict_hits", "wide_hits", "misses", "driver_allocations",
+        "releases", "released_bytes", "pool_bytes_at_miss")
+    return {key: int(after.get(key, 0)) - int(before.get(key, 0))
+            for key in keys}
+
+
+def memory_pool_summary(before, after,
+                        scope="decode_after_first_token"):
+    """Summarize pool reuse for one measured decode window.
+
+    The hit-rate denominator is allocation requests: strict hits + wide hits
+    + misses. Driver allocations are reported separately because a miss can
+    fail before reaching the driver, while a successful miss normally becomes
+    one driver allocation.
+    """
+    delta = memory_pool_delta(before, after)
+    hits = delta["strict_hits"] + delta["wide_hits"]
+    requests = hits + delta["misses"]
+    hit_rate = hits / requests if requests else None
+    return {
+        "scope": scope,
+        "strict_hits": delta["strict_hits"],
+        "wide_hits": delta["wide_hits"],
+        "misses": delta["misses"],
+        "driver_allocations": delta["driver_allocations"],
+        "releases": delta["releases"],
+        "released_bytes": delta["released_bytes"],
+        "allocation_requests": requests,
+        "hit_rate": hit_rate,
+    }
 
 
 def prefill_workspace_retained(n_layers, q_heads, step, length):
@@ -135,7 +174,8 @@ def generate_oom_refusal(exc, prompt_tokens, produced):
 
 def result_line(decode_tps, ids, prefill_ns, prompt_tokens=None,
                 device=None, defer_tokens=None, mtp_from_draft=None,
-                kv_bits=None, prefill_step=None):
+                kv_bits=None, prefill_step=None, memory_pool=None,
+                peak_allocation_bytes=None):
     """One machine-readable JSON line per run (parse with json.loads)."""
     payload = {
         "engine": "bench_decode",
@@ -156,12 +196,17 @@ def result_line(decode_tps, ids, prefill_ns, prompt_tokens=None,
         payload["kv_bits"] = kv_bits
     if prefill_step is not None:
         payload["prefill_step"] = prefill_step
+    if memory_pool is not None:
+        payload["memory_pool"] = memory_pool
+    if peak_allocation_bytes is not None:
+        payload["peak_allocation_bytes"] = int(peak_allocation_bytes)
     return json.dumps(payload, sort_keys=True)
 
 
 def report(prefill_ns, token_times, requested, ids=None,
            prompt_tokens=None, device=None, defer_tokens=None,
-           mtp_from_draft=None, kv_bits=None, prefill_step=None):
+           mtp_from_draft=None, kv_bits=None, prefill_step=None,
+           memory_pool=None, peak_allocation_bytes=None):
     """Print prefill and pinned-length decode rates, or fail loudly."""
     if defer_tokens is None:
         defer_tokens = defer_tokens_guard.require_defer_tokens("bench_decode")
@@ -194,6 +239,20 @@ def report(prefill_ns, token_times, requested, ids=None,
     print(f"decode mean per-token {per_tok:.1f} ms")
     if mtp_from_draft is not None:
         print(f"mtp from_draft {mtp_from_draft}")
+    if memory_pool is not None:
+        requests = memory_pool["allocation_requests"]
+        hit_rate = memory_pool["hit_rate"]
+        hit_text = f"{hit_rate * 100:.2f}%" if hit_rate is not None else "n/a"
+        print(f"memory pool hit-rate {hit_text} over {requests} "
+              "allocation requests "
+              f"(strict_hits={memory_pool['strict_hits']} "
+              f"wide_hits={memory_pool['wide_hits']} "
+              f"misses={memory_pool['misses']} "
+              f"driver_allocations={memory_pool['driver_allocations']})")
+    if peak_allocation_bytes is not None:
+        print(f"peak allocation {int(peak_allocation_bytes)} bytes "
+              f"({int(peak_allocation_bytes) / 1048576:.1f} MiB, "
+              "decode window)")
     if ids is not None:
         print(f"generated_ids sha256:{ids_digest(ids)} n={len(ids)} "
               f"first={','.join(str(int(i)) for i in ids[:3])} "
@@ -203,7 +262,9 @@ def report(prefill_ns, token_times, requested, ids=None,
                           defer_tokens=defer_tokens,
                           mtp_from_draft=mtp_from_draft,
                           kv_bits=kv_bits,
-                          prefill_step=prefill_step))
+                          prefill_step=prefill_step,
+                          memory_pool=memory_pool,
+                          peak_allocation_bytes=peak_allocation_bytes))
     return decode_tps
 
 
@@ -340,6 +401,75 @@ def self_test():
     assert with_step["prefill_step"] == 512
     assert "prefill_step" not in without_step
     print("self-test: prefill_step rides the result line when set")
+
+    # 9. KV budget math (pure; no mlx import). A 6 GiB heap holding 4 GiB
+    # of card weights with a 1 GiB workspace reserve leaves 1 GiB of KV:
+    # Qwen3-4B shapes give 147456 B/token (36 layers x K and V x 8 kv
+    # heads x 128 head dim x 2 bytes), so the cap is a few thousand
+    # tokens and the over-budget request refuses.
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parent.parent / "serve"))
+    from mlx_omarchy_serve.vram_kv import (
+        budget_report, kv_bytes_per_token, kv_context_cap)
+
+    class StubArgs:
+        num_hidden_layers = 36
+        num_key_value_heads = 8
+        head_dim = 128
+
+    kv_tok = kv_bytes_per_token(StubArgs())
+    assert kv_tok == 36 * 2 * 8 * 128 * 2, kv_tok
+    quant_tok = kv_bytes_per_token(StubArgs(), kv_bits=8, kv_group_size=64)
+    assert quant_tok == int(36 * 2 * (8 * 128 + (8 * 128) / 64 * 8)), quant_tok
+    assert kv_bytes_per_token(StubArgs(), kv_bits=8, kv_group_size=0) is None
+    assert kv_bytes_per_token(object()) is None
+    cap = kv_context_cap(6 * 2**30, 4 * 2**30, kv_tok)
+    assert cap == (1 * 2**30) // kv_tok - 256, cap
+    assert kv_context_cap(6 * 2**30, None, kv_tok) is None
+    assert kv_context_cap(0, 0, kv_tok) is None
+    ok, _line = budget_report(kv_tok, cap, 512, 64)
+    assert ok
+    ok, _line = budget_report(kv_tok, cap, 512, 64 + 100000)
+    assert not ok
+    print("self-test: KV budget math pins the formulas and the cap")
+
+    # 10. after_first marks the post-prefill decode window exactly once.
+    calls = []
+    times, n = run_generation(stub_iter(3),
+                              after_first=lambda: calls.append(1))
+    assert n == 3 and calls == [1], (n, calls)
+    print("self-test: decode memory window starts after the first token")
+
+    # 11. Memory-pool deltas use strict+wide hits over all allocation
+    # requests, ride the human output, and ride the machine-readable line.
+    before = {
+        "strict_hits": 10, "wide_hits": 4, "misses": 8,
+        "driver_allocations": 7, "releases": 2,
+        "released_bytes": 1024, "pool_bytes_at_miss": 4096,
+    }
+    after = {
+        "strict_hits": 16, "wide_hits": 10, "misses": 12,
+        "driver_allocations": 11, "releases": 3,
+        "released_bytes": 2048, "pool_bytes_at_miss": 8192,
+    }
+    pool = memory_pool_summary(before, after)
+    assert pool["strict_hits"] == 6 and pool["wide_hits"] == 6
+    assert pool["misses"] == 4 and pool["allocation_requests"] == 16
+    assert pool["hit_rate"] == 0.75
+    assert pool["driver_allocations"] == 4
+    parsed = json.loads(result_line(1.0, exact, 0, memory_pool=pool,
+                                    peak_allocation_bytes=123456))
+    assert parsed["memory_pool"]["hit_rate"] == 0.75
+    assert parsed["peak_allocation_bytes"] == 123456
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        report(prefill_ns=0, token_times=[1, 2, 3], requested=3,
+               ids=[1, 2, 3], memory_pool=pool,
+               peak_allocation_bytes=123456)
+    text = buf.getvalue()
+    assert "memory pool hit-rate 75.00% over 16 allocation requests" in text
+    assert "peak allocation 123456 bytes" in text
+    print("self-test: memory-pool hit-rate and peak allocation verified")
     print("self-test: OK")
 
 
@@ -372,9 +502,18 @@ def main():
                          "plain decode and --mtp")
     ap.add_argument("--kv-group-size", type=int, default=64,
                     help="group size for --kv-bits KV quantization (default 64)")
+    ap.add_argument("--kv-reserve-mib", type=int, default=None,
+                    help="device-local bytes held back from the KV budget "
+                         "for activations and allocator slack, in MiB "
+                         "(default: the backend's 1 GiB hybrid reserve)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--warmup-tokens", type=int, default=4,
                     help="untimed tokens generated first")
+    ap.add_argument("--memory-pool", action="store_true",
+                    help="enable Vulkan allocation-pool tracking and report "
+                         "pool hit-rate plus peak allocation for the decode "
+                         "window after the first token; use with --tokens 256 "
+                         "for the pinned memory-pool benchmark")
     ap.add_argument("--prefill-step", type=int, default=None,
                     help="prefill chunk size passed to generate_step; each "
                          "chunk is a separate eval, so its temporaries are "
@@ -406,6 +545,12 @@ def main():
     if args.wheel and not Path(args.wheel).is_file():
         print(f"ERROR: --wheel {args.wheel} does not exist", file=sys.stderr)
         sys.exit(2)
+    if args.memory_pool:
+        # Keep the process-level diagnostic armed for embedders that read the
+        # stderr summary too. The runtime API below is the authoritative
+        # decode-window measurement; this env var covers allocations made
+        # before that API can be enabled.
+        os.environ.setdefault("MLX_OMARCHY_ALLOC_STATS", "1")
     # Same placement as the serve entry: clamp this thread BEFORE mlx starts its
     # stream threads, so they inherit uclamp_min (MLX_OMARCHY_UCLAMP_MIN, 0 = off).
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "serve"))
@@ -436,6 +581,16 @@ def main():
     # Pin MLX_OMARCHY_DEFER_TOKENS=0 before importing mlx_lm so deferred
     # token yield cannot shift decode tokens into prefill and inflate tok/s.
     defer_tokens_guard.pin_defer_tokens()
+    import mlx.core as mx
+    if args.memory_pool:
+        required = ("get_memory_pool_stats", "set_memory_pool_tracking")
+        missing = [name for name in required if not hasattr(mx, name)]
+        if missing:
+            print("ERROR: --memory-pool requires an mlx-omarchy build with "
+                  "memory-pool stats bindings; missing " +
+                  ",".join(missing), file=sys.stderr)
+            sys.exit(2)
+        mx.set_memory_pool_tracking(True)
     from mlx_lm.utils import load
     from mlx_lm.generate import stream_generate
     defer_tokens = defer_tokens_guard.require_defer_tokens("bench_decode")
@@ -451,7 +606,6 @@ def main():
         if args.temp != 0.0:
             ap.error("--mtp requires --temp 0: the draft+verify contract "
                      "is identical tokens vs greedy")
-    import mlx.core as mx
     device = "unknown"
     try:
         di = mx.metal.device_info()
@@ -480,6 +634,50 @@ def main():
     tokenizer.eos_token_ids = set()
     detokenizer = tokenizer.detokenizer
     tokenizer._detokenizer_class = lambda _: detokenizer
+
+    # Zero-OOM KV sizing (discrete heaps): before any generation, size the
+    # KV budget from the device-local heap minus the card-resident weights
+    # and refuse a prompt+token request that would overrun it. A refusal
+    # here replaces the mid-decode allocation failure the run would hit.
+    try:
+        from mlx_omarchy_serve.vram_kv import (
+            DEFAULT_WORKSPACE_RESERVE_BYTES, budget_report, kv_bytes_per_token,
+            kv_context_cap)
+        di_kv = mx.device_info()
+        heap = int(di_kv.get("device_local_memory") or 0)
+        if not di_kv.get("unified_memory") and heap > 0:
+            weights = di_kv.get("device_local_weight_memory")
+            if weights is None:
+                print(
+                    "kv-budget: device_local_weight_memory not reported by "
+                    "this wheel; KV preflight skipped (weights UNKNOWN)",
+                    file=sys.stderr)
+            else:
+                kv_per_token = kv_bytes_per_token(
+                    getattr(model, "args", None),
+                    kv_bits=args.kv_bits,
+                    kv_group_size=args.kv_group_size)
+                reserve = (args.kv_reserve_mib * (1 << 20)
+                           if args.kv_reserve_mib is not None
+                           else DEFAULT_WORKSPACE_RESERVE_BYTES)
+                cap = kv_context_cap(
+                    heap, int(weights), kv_per_token,
+                    workspace_reserve_bytes=reserve)
+                if cap is None:
+                    print(
+                        "kv-budget: KV bytes/token UNKNOWN for this model "
+                        "config; KV preflight skipped",
+                        file=sys.stderr)
+                else:
+                    ok, line = budget_report(
+                        kv_per_token, cap, int(prompt_ids.size),
+                        args.tokens + args.warmup_tokens)
+                    print(line, file=sys.stderr)
+                    if not ok:
+                        sys.exit(4)
+    except ImportError:
+        print("kv-budget: vram_kv module not found; preflight skipped",
+              file=sys.stderr)
 
     # Prefill workspace guard (discrete heaps only). On devices without a
     # flash-SDPA route the composed prefill materializes an f32
@@ -596,6 +794,19 @@ def main():
     generated_ids = []
     run_stats = {"prompt_tokens": int(prompt_ids.size)}
     times = []
+    memory_pool_before = {}
+
+    def begin_decode_memory_window():
+        if not args.memory_pool:
+            return
+        memory_pool_before.clear()
+        memory_pool_before.update(mx.get_memory_pool_stats())
+        # The peak is scoped to the same post-first-token window as the pool
+        # counter delta: resetting excludes prefill-only temporaries, while
+        # resident weights and cache stay part of the reported peak resident
+        # allocation (MLX counts them in active memory).
+        mx.reset_peak_memory()
+
     try:
         if args.warmup_tokens:
             for _ in generate(args.warmup_tokens):
@@ -604,17 +815,34 @@ def main():
 
         t0 = time.monotonic_ns()
         times, n = run_generation(generate(args.tokens), generated_ids,
-                                  run_stats)
+                                  run_stats,
+                                  after_first=begin_decode_memory_window)
     except Exception as exc:
         generate_oom_refusal(exc, int(prompt_ids.size), len(generated_ids))
     prefill_ns = times[0] - t0 if times else 0
+    memory_pool = None
+    peak_allocation_bytes = None
+    if args.memory_pool:
+        if not memory_pool_before:
+            print("ERROR: memory-pool measurement did not start after the "
+                  "first token", file=sys.stderr)
+            sys.exit(2)
+        # The final token timestamp is already recorded; draining now keeps
+        # the measurement honest without moving the decode-timing boundary.
+        mx.synchronize()
+        memory_pool = memory_pool_summary(
+            memory_pool_before, mx.get_memory_pool_stats())
+        peak_allocation_bytes = max(
+            int(mx.get_peak_memory()), int(mx.get_active_memory()))
     report(prefill_ns, times, args.tokens, generated_ids,
            prompt_tokens=run_stats.get("prompt_tokens"), device=device,
            defer_tokens=defer_tokens,
            mtp_from_draft=(mtp_stats.get("from_draft") if args.mtp
                            else None),
            kv_bits=args.kv_bits,
-           prefill_step=args.prefill_step)
+           prefill_step=args.prefill_step,
+           memory_pool=memory_pool,
+           peak_allocation_bytes=peak_allocation_bytes)
 
 
 if __name__ == "__main__":

@@ -25,6 +25,26 @@
 
 namespace mlx::core::omarchy {
 
+// qmm_fma.comp: four warps x ROWS=4 cover 16 rows. On G18G keep one
+// M band: versus ROWS=8 this halves staged X and accumulator work with
+// the same weight stream and ascending-K chain. At 17 rows a second
+// band would reread W. RADV keeps its measured two-band limit (receipt
+// 2026-12-10-w7y-prefill-rows4-radv-gfx1201.md).
+inline uint32_t qmm_fma_rows4_max_m(const std::string& device_name) {
+  const char* v = omarchy::env_str("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
+  if (v != nullptr && *v != '\0') {
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(v, &end, 10);
+    if (end != v && *end == '\0') {
+      return static_cast<uint32_t>(std::min<unsigned long>(parsed, 32u));
+    }
+  }
+  if (device_name.find("RADV GFX1201") != std::string::npos) {
+    return 32u;
+  }
+  return device_name.find("G18G") != std::string::npos ? 16u : 0u;
+}
+
 // GPU core count for the parts this backend has measured. Vulkan
 // reports no core count, Device::capabilities() carries none and
 // mx.device_info() exposes none, so the width has to come from the

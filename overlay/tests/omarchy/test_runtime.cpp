@@ -59,6 +59,7 @@
 #include "mlx/backend/omarchy/vulkan.h"
 #include "mlx/device.h"
 #include "mlx/export.h"
+#include "mlx/memory.h"
 #include "mlx/ops.h"
 #include "mlx/scheduler.h"
 #include "mlx/stream.h"
@@ -1526,6 +1527,46 @@ TEST_CASE("memory and wired limits drive cache release, never fake failures") {
   alloc.set_cache_limit(saved_cache);
   CHECK(alloc.set_wired_limit(0) == (64ull << 30));
   CHECK(alloc.get_active_memory() == before);
+}
+
+TEST_CASE("memory-pool counters track reuse hits, misses, and reset") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  auto& alloc = omarchy::allocator();
+  const bool previous_tracking = set_memory_pool_tracking(true);
+  reset_memory_pool_stats();
+  alloc.clear_cache();
+
+  auto* first = static_cast<omarchy::VulkanBuffer*>(
+      alloc.malloc(4096).ptr());
+  REQUIRE(first != nullptr);
+  alloc.free(allocator::Buffer{first});
+  auto* second = static_cast<omarchy::VulkanBuffer*>(
+      alloc.malloc(4096).ptr());
+  REQUIRE(second != nullptr);
+  alloc.free(allocator::Buffer{second});
+
+  const MemoryPoolStats stats = get_memory_pool_stats();
+  CHECK(stats.enabled);
+  CHECK(stats.misses >= 1);
+  CHECK(stats.strict_hits + stats.wide_hits >= 1);
+  CHECK(stats.strict_hits + stats.wide_hits + stats.misses >= 2);
+  CHECK(stats.driver_allocations >= 1);
+
+  reset_memory_pool_stats();
+  const MemoryPoolStats cleared = get_memory_pool_stats();
+  CHECK(cleared.enabled);
+  CHECK(cleared.strict_hits == 0);
+  CHECK(cleared.wide_hits == 0);
+  CHECK(cleared.misses == 0);
+  CHECK(cleared.driver_allocations == 0);
+  CHECK(cleared.releases == 0);
+  CHECK(cleared.released_bytes == 0);
+
+  CHECK(set_memory_pool_tracking(previous_tracking) == true);
+  alloc.clear_cache();
 }
 
 TEST_CASE("get/set cache_limit round-trips and exposes the default") {

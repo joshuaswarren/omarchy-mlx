@@ -918,12 +918,14 @@ size_t cache_floor_bytes() {
 size_t VulkanAllocator::held_bytes(bool device_local, size_t request) const {
   // Weight buffers are device_local on every GPU: on UMA that is the one
   // heap every route shares, on a discrete card it is VRAM, which only
-  // the device-local route draws from.
+  // the device-local route draws from. Hybrid offload is the one split:
+  // host-resident hybrid weights hold no VRAM and must not count on the
+  // device-local route.
   const bool weights_on_route = device_local ||
       device().physical_type() != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
   const auto& cache = device_local ? device_local_cache_ : buffer_cache_;
-  return (weights_on_route ? weight_memory_ : 0) + active_memory_ +
-      quarantine_bytes_ + cache.cache_size() + request;
+  return (weights_on_route ? device_local_weight_memory_ : 0) +
+      active_memory_ + quarantine_bytes_ + cache.cache_size() + request;
 }
 
 Buffer VulkanAllocator::malloc(size_t size) {
@@ -947,7 +949,7 @@ Buffer VulkanAllocator::malloc(size_t size) {
   const bool want_device_local = should_use_device_local_activation(
       acts_enabled,
       requested_size,
-      residency_gated ? weight_memory_ : 0,
+      residency_gated ? device_local_weight_memory_ : 0,
       dev.device_local_heap_bytes());
   auto& cache = want_device_local ? device_local_cache_ : buffer_cache_;
   const size_t effective_gc_limit =
@@ -1037,7 +1039,7 @@ Buffer VulkanAllocator::malloc(size_t size) {
   // releasable — but quarantined buffers still hold device memory until the
   // completion drain frees them, so they count.
   const size_t live = discrete_live_bytes(
-      weight_memory_,
+      device_local_weight_memory_,
       device_local_active_memory_,
       device_local_quarantine_bytes_,
       size);
@@ -1241,7 +1243,14 @@ Buffer VulkanAllocator::malloc_weight(size_t size) {
   size_t live_weight_bytes = 0;
   {
     std::lock_guard<std::mutex> guard(mutex_);
-    live_weight_bytes = weight_memory_;
+    // Hybrid offload charges the card weights plus the KV reserve, so the
+    // fill stops short of the heap and the KV cache keeps its room. Every
+    // weight outside hybrid offload is device-local, where the total and
+    // the device-local share are the same number.
+    live_weight_bytes = omarchy::hybrid_offload_enabled()
+        ? omarchy::hybrid_weight_budget_bytes(
+              device_local_weight_memory_, omarchy::hybrid_kv_reserve_bytes())
+        : weight_memory_;
   }
   *buf = make_weight_buffer(
       device(), (size + 3) & ~size_t{3}, false, live_weight_bytes);
@@ -1253,6 +1262,9 @@ Buffer VulkanAllocator::malloc_weight(size_t size) {
     throw;
   }
   weight_memory_ += buf->size;
+  if (buf->device_local) {
+    device_local_weight_memory_ += buf->size;
+  }
   peak_memory_ = std::max(active_memory_ + weight_memory_, peak_memory_);
   return Buffer{buf.release()};
 }
@@ -1288,6 +1300,9 @@ void VulkanAllocator::free(Buffer buffer) {
   size_t sz = buf->size;
   std::unique_lock lk(mutex_);
   (buf->inference_weight ? weight_memory_ : active_memory_) -= sz;
+  if (buf->inference_weight && buf->device_local) {
+    device_local_weight_memory_ -= sz;
+  }
   if (!buf->inference_weight && buf->device_local) {
     device_local_active_memory_ -= sz;
   }
@@ -1466,6 +1481,40 @@ void VulkanAllocator::mark_transfer_in_flight(
 size_t VulkanAllocator::size(Buffer buffer) const {
   auto* buf = static_cast<VulkanBuffer*>(buffer.ptr());
   return buf ? buf->size : 0;
+}
+
+MemoryPoolStats VulkanAllocator::memory_pool_stats() const {
+  std::unique_lock lk(mutex_);
+  const auto& stats = alloc_stats();
+  return MemoryPoolStats{
+      stats.enabled,
+      stats.strict_hits,
+      stats.wide_hits,
+      stats.misses,
+      stats.driver_allocs,
+      stats.releases,
+      stats.released_bytes,
+      stats.pool_bytes_at_miss};
+}
+
+void VulkanAllocator::reset_memory_pool_stats() {
+  std::unique_lock lk(mutex_);
+  auto& stats = alloc_stats();
+  stats.strict_hits = 0;
+  stats.wide_hits = 0;
+  stats.misses = 0;
+  stats.driver_allocs = 0;
+  stats.releases = 0;
+  stats.released_bytes = 0;
+  stats.pool_bytes_at_miss = 0;
+}
+
+bool VulkanAllocator::set_memory_pool_tracking(bool enabled) {
+  std::unique_lock lk(mutex_);
+  auto& stats = alloc_stats();
+  const bool previous = stats.enabled;
+  stats.enabled = enabled;
+  return previous;
 }
 
 size_t VulkanAllocator::set_cache_limit(size_t limit) {
@@ -1657,6 +1706,15 @@ size_t get_peak_memory() {
 }
 void reset_peak_memory() {
   omarchy::allocator().reset_peak_memory();
+}
+MemoryPoolStats get_memory_pool_stats() {
+  return omarchy::allocator().memory_pool_stats();
+}
+void reset_memory_pool_stats() {
+  omarchy::allocator().reset_memory_pool_stats();
+}
+bool set_memory_pool_tracking(bool enabled) {
+  return omarchy::allocator().set_memory_pool_tracking(enabled);
 }
 size_t set_memory_limit(size_t limit) {
   return omarchy::allocator().set_memory_limit(limit);

@@ -1,0 +1,64 @@
+name: M5 Max parity
+
+on:
+  pull_request:
+    paths: &parity-paths
+      - 'benchmarks/par-m5/**'
+      - '.github/workflows/par-m5.yml'
+      - 'scripts/ab_dispatch_census.py'
+      - 'scripts/mlx_provenance.py'
+  push:
+    branches: [main]
+    paths: *parity-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  m5-parity-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare the synthetic M5 Max receipt with all eight M4 targets
+        run: python3 benchmarks/par-m5/parity_gate.py benchmarks/par-m5/fixtures/m5-max-parity.json
+
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test all eight groups against the pinned Mac Lab receipt writer
+        env:
+          PAR_M5_TEST_REFERENCE: '1'
+        run: python3 -m unittest discover -s benchmarks/par-m5 -v
+
+  # Never check out pull request code on a physical runner. Dispatch from
+  # reviewed main on an isolated M5 Max with an idle desktop and NVMe scratch.
+  hardware:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'joshuaswarren/omarchy-mlx'
+    needs: contract
+    runs-on: [self-hosted, Linux, ARM64, m5-max]
+    concurrency: par-m5-hardware
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Measure all eight groups
+        run: python3 benchmarks/par-m5/run.py --out "$RUNNER_TEMP/par-m5"
+      - name: Upload Mac Lab receipts, never the private tool log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: par-m5-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/par-m5/bench.json
+            ${{ runner.temp }}/par-m5/bench-conditions.json
+            ${{ runner.temp }}/par-m5/provenance.json

@@ -1,5 +1,5 @@
 name = "vulkanproofs"
-defaultTargets = ["Replay", "Dispatch", "Barrier"]
+defaultTargets = ["Replay", "Dispatch", "Barrier", "SchurEulerWy"]
 
 [[lean_lib]]
 name = "Replay"
@@ -9,3 +9,6 @@ name = "Dispatch"
 
 [[lean_lib]]
 name = "Barrier"
+
+[[lean_lib]]
+name = "SchurEulerWy"
