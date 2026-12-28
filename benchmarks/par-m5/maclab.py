@@ -61,11 +61,16 @@ def load(cache, offline):
         return data
 
     bset = json.loads(source("sets/bench-3.json", MANIFEST, 25973))
-    code = source("bench.py", RUNNER, 68571)
+    return runner(source("bench.py", RUNNER, 68571)), bset
+
+
+def runner(code):
+    if hashlib.sha256(code).hexdigest() != RUNNER:
+        raise ValueError("wrong Mac Lab bench.py")
     # Compile only the verified bytes, never a neighboring .pyc from disk.
     lab = types.ModuleType("maclab_bench")
     exec(compile(code, "maclab/bench.py", "exec"), lab.__dict__)  # noqa: S102 - SHA-256 pinned above
-    return lab, bset
+    return lab
 
 
 def prepare(cache, bset, metrics, offline):
