@@ -176,6 +176,28 @@ If VRAM allocation fails, the load reports the error without moving weights to h
 Host access to these arrays is unsupported.
 Set `MLX_OMARCHY_VRAM_WEIGHTS_LOG=1` to see allocation heaps, upload sizes, and copy counts on stderr.
 
+### Hybrid offload on small cards
+
+A 7B-13B model quantized to FITQ does not fit a 6 GB card all at once: weights that
+filled the heap would leave the KV cache and activations nowhere to live.
+`MLX_OMARCHY_HYBRID_OFFLOAD=1` turns the load into a planned split: each weight
+tensor takes the card only while the card weights so far, the tensor, a KV reserve,
+and the 64 MiB headroom fit the device-local heap; the rest stays host-resident and
+the GPU still executes it, reading the host buffers over the bus.
+The KV cache and activations stay device-local in the reserved room.
+`MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES` sets the reserve (default 1 GiB).
+
+The served and benchmarked context is sized to that remainder: `bench_decode.py`
+prints a `kv-budget:` line from the device-local heap minus the card weights
+(`device_info()["device_local_weight_memory"]`) and exits before generation when
+prompt plus tokens would overrun it, and `mlx-omarchy serve` clamps an over-budget
+`--context` to the same cap with a warning. A context inside the cap holds its KV
+cache in VRAM with no allocation failure at any decode step.
+
+The hybrid switch is for directly attached cards. Keep it off on a card behind an
+external link, where `MLX_OMARCHY_DISCRETE_HOST_SPILL=1` is the explicit host-spill
+opt-out.
+
 On a discrete GPU, general/activation buffers are also placed in unmapped `DEVICE_LOCAL` VRAM by default, with lazy CPU shadow buffers and chunked 4 MiB host-visible staging transfers on host readback/upload, and the wider `2x16` (`512`-thread) Qmm decode workgroup is selected when the device reports support (`subgroup_size == 32`, subgroup arithmetic, and `>= 512` compute workgroup invocations and X size). This route is required on cards behind a narrow BAR window, where the small device-local+host-visible heap (~256 MiB on the B60 over USB4) otherwise captures every mapped buffer until `vkAllocateMemory` fails far below real VRAM. `MLX_OMARCHY_VRAM_ACTIVATIONS=0` opts a discrete GPU out; `=1` enables the route on other devices. Apple GPUs, software Vulkan, and runs on non-discrete parts keep the default mapped path unchanged.
 
 Freed blocks serve any request they cover, not just sizes inside the upstream 2x/2-page reuse window: the strict window misses on tensors that grow a row per decode token, and every miss is a `vkAllocateMemory`/`vkFreeMemory` ioctl pair. The second chance picks the smallest covering block. `MLX_OMARCHY_NO_CACHE_WIDE=1` restores the strict window. `MLX_OMARCHY_ALLOC_STATS=1` prints reuse/miss/release counters to stderr at exit.

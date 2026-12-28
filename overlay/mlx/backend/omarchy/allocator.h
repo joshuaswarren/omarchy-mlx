@@ -141,6 +141,15 @@ class VulkanAllocator : public allocator::Allocator {
     std::unique_lock lk(mutex_);
     return weight_memory_;
   }
+  // The device-local share of weight_memory_bytes(): every inference
+  // weight outside hybrid offload, and only the card-resident slice under
+  // MLX_OMARCHY_HYBRID_OFFLOAD. The KV residency gate must count these
+  // bytes — host-resident hybrid weights hold no VRAM, and charging them
+  // would strand the KV cache on the host next to them.
+  size_t device_local_weight_memory_bytes() const {
+    std::unique_lock lk(mutex_);
+    return device_local_weight_memory_;
+  }
   void free(Buffer buffer) override;
   size_t size(Buffer buffer) const override;
 
@@ -331,6 +340,9 @@ class VulkanAllocator : public allocator::Allocator {
   size_t gc_limit_;
   size_t active_memory_{0};
   size_t weight_memory_{0};
+  // Device-local share of weight_memory_ (the card weights on a discrete
+  // part; the hybrid-offload split keeps host-resident weights out).
+  size_t device_local_weight_memory_{0};
   // Device-local-route shares of the two above-adjacent counters
   // (active_memory_ and quarantine_bytes_ mix both routes). The discrete-
   // eGPU working-set guard must compare VRAM-held bytes only: with

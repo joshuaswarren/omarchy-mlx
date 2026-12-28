@@ -958,6 +958,7 @@ def do_plan(args, cat, home) -> tuple[Resolved, list[str], budget.Admission | No
         args.context,
     )
     backend, module = backend_for(resolved, args.server)
+    context = apply_vram_kv_cap(resolved, context, backend)
     if backend == "module":
         if not module:
             raise budget.BudgetError("module backend selected but no serve.module is set")
@@ -985,6 +986,51 @@ def do_plan(args, cat, home) -> tuple[Resolved, list[str], budget.Admission | No
         patterns=patterns,
     )
     return resolved, lines, admission, disk_ok, backend, module, context, patterns
+
+
+def apply_vram_kv_cap(resolved, context, backend) -> int:
+    """Clamp the served context to the device-local KV budget (G27).
+
+    On a discrete GPU the KV cache draws from the same VRAM heap the
+    inference weights occupy. A context whose KV would overrun the
+    remainder dies mid-decode with an allocation error; the cap keeps
+    every admitted request inside the heap instead. Applies to the
+    mlx-lm backend only (its server enforces the admitted context at
+    tokenization), and only when the wheel reports both the heap and the
+    card-resident weight counter — planning must keep working without a
+    GPU or an mlx import, so every missing input skips the cap loudly.
+    """
+    if backend != "mlx-lm" or resolved.entry is None or not context:
+        return context
+    kv_per_tok = (resolved.entry.get("memory") or {}).get(
+        "kv_bytes_per_token")
+    if not kv_per_tok:
+        return context
+    try:
+        import mlx.core as mx
+        di = mx.device_info()
+    except Exception:
+        warn(
+            "kv-budget: mlx/device_info unavailable; VRAM KV cap skipped "
+            "(heap UNKNOWN)")
+        return context
+    heap = di.get("device_local_memory")
+    weights = di.get("device_local_weight_memory")
+    if not di.get("unified_memory") and heap and weights is not None:
+        from .vram_kv import kv_context_cap
+        cap = kv_context_cap(int(heap), int(weights), int(kv_per_tok))
+        if cap is not None and cap < context:
+            warn(
+                f"kv-budget: clamping context {context} -> {cap} tokens to "
+                f"fit the device-local KV budget "
+                f"({int(heap) // (1 << 20)} MiB heap, "
+                f"{int(weights) // (1 << 20)} MiB card weights)")
+            return cap
+    elif not di.get("unified_memory"):
+        warn(
+            "kv-budget: device_local_weight_memory not reported by this "
+            "wheel; VRAM KV cap skipped (card weights UNKNOWN)")
+    return context
 
 
 def cmd_plan(args, cat, home) -> int:

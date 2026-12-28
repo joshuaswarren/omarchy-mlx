@@ -340,6 +340,37 @@ def self_test():
     assert with_step["prefill_step"] == 512
     assert "prefill_step" not in without_step
     print("self-test: prefill_step rides the result line when set")
+
+    # 9. KV budget math (pure; no mlx import). A 6 GiB heap holding 4 GiB
+    # of card weights with a 1 GiB workspace reserve leaves 1 GiB of KV:
+    # Qwen3-4B shapes give 147456 B/token (36 layers x K and V x 8 kv
+    # heads x 128 head dim x 2 bytes), so the cap is a few thousand
+    # tokens and the over-budget request refuses.
+    sys.path.insert(
+        0, str(Path(__file__).resolve().parent.parent / "serve"))
+    from mlx_omarchy_serve.vram_kv import (
+        budget_report, kv_bytes_per_token, kv_context_cap)
+
+    class StubArgs:
+        num_hidden_layers = 36
+        num_key_value_heads = 8
+        head_dim = 128
+
+    kv_tok = kv_bytes_per_token(StubArgs())
+    assert kv_tok == 36 * 2 * 8 * 128 * 2, kv_tok
+    quant_tok = kv_bytes_per_token(StubArgs(), kv_bits=8, kv_group_size=64)
+    assert quant_tok == int(36 * 2 * (8 * 128 + (8 * 128) / 64 * 8)), quant_tok
+    assert kv_bytes_per_token(StubArgs(), kv_bits=8, kv_group_size=0) is None
+    assert kv_bytes_per_token(object()) is None
+    cap = kv_context_cap(6 * 2**30, 4 * 2**30, kv_tok)
+    assert cap == (1 * 2**30) // kv_tok - 256, cap
+    assert kv_context_cap(6 * 2**30, None, kv_tok) is None
+    assert kv_context_cap(0, 0, kv_tok) is None
+    ok, _line = budget_report(kv_tok, cap, 512, 64)
+    assert ok
+    ok, _line = budget_report(kv_tok, cap, 512, 64 + 100000)
+    assert not ok
+    print("self-test: KV budget math pins the formulas and the cap")
     print("self-test: OK")
 
 
@@ -372,6 +403,10 @@ def main():
                          "plain decode and --mtp")
     ap.add_argument("--kv-group-size", type=int, default=64,
                     help="group size for --kv-bits KV quantization (default 64)")
+    ap.add_argument("--kv-reserve-mib", type=int, default=None,
+                    help="device-local bytes held back from the KV budget "
+                         "for activations and allocator slack, in MiB "
+                         "(default: the backend's 1 GiB hybrid reserve)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--warmup-tokens", type=int, default=4,
                     help="untimed tokens generated first")
@@ -480,6 +515,50 @@ def main():
     tokenizer.eos_token_ids = set()
     detokenizer = tokenizer.detokenizer
     tokenizer._detokenizer_class = lambda _: detokenizer
+
+    # Zero-OOM KV sizing (discrete heaps): before any generation, size the
+    # KV budget from the device-local heap minus the card-resident weights
+    # and refuse a prompt+token request that would overrun it. A refusal
+    # here replaces the mid-decode allocation failure the run would hit.
+    try:
+        from mlx_omarchy_serve.vram_kv import (
+            DEFAULT_WORKSPACE_RESERVE_BYTES, budget_report, kv_bytes_per_token,
+            kv_context_cap)
+        di_kv = mx.device_info()
+        heap = int(di_kv.get("device_local_memory") or 0)
+        if not di_kv.get("unified_memory") and heap > 0:
+            weights = di_kv.get("device_local_weight_memory")
+            if weights is None:
+                print(
+                    "kv-budget: device_local_weight_memory not reported by "
+                    "this wheel; KV preflight skipped (weights UNKNOWN)",
+                    file=sys.stderr)
+            else:
+                kv_per_token = kv_bytes_per_token(
+                    getattr(model, "args", None),
+                    kv_bits=args.kv_bits,
+                    kv_group_size=args.kv_group_size)
+                reserve = (args.kv_reserve_mib * (1 << 20)
+                           if args.kv_reserve_mib is not None
+                           else DEFAULT_WORKSPACE_RESERVE_BYTES)
+                cap = kv_context_cap(
+                    heap, int(weights), kv_per_token,
+                    workspace_reserve_bytes=reserve)
+                if cap is None:
+                    print(
+                        "kv-budget: KV bytes/token UNKNOWN for this model "
+                        "config; KV preflight skipped",
+                        file=sys.stderr)
+                else:
+                    ok, line = budget_report(
+                        kv_per_token, cap, int(prompt_ids.size),
+                        args.tokens + args.warmup_tokens)
+                    print(line, file=sys.stderr)
+                    if not ok:
+                        sys.exit(4)
+    except ImportError:
+        print("kv-budget: vram_kv module not found; preflight skipped",
+              file=sys.stderr)
 
     # Prefill workspace guard (discrete heaps only). On devices without a
     # flash-SDPA route the composed prefill materializes an f32
