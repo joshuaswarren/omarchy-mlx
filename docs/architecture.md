@@ -63,6 +63,11 @@ The Vulkan backend owns these responsibilities:
 - Mapped tensor allocation and [opt-in VRAM placement for inference weights](ANY-GPU.md#discrete-gpu-checkpoint-placement)
 - MLX streams, events, command buffers, queues, and fences
 - Copies, views, aliasing, and lifetime rules
+- `CommandEncoder::dispatch_texture_upload` transfers one R8_UINT page (up to 4 MiB).
+  A sparse request uses fully backed opaque image memory when `sparseBinding`
+  and a sparse queue are available. Its transfer descriptor uses
+  `VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL`; dense uploads use `GENERAL`.
+  This is a transfer path, not a shader descriptor or an MSL texture argument.
 - SPIR-V kernels for each `eval_gpu` primitive
 - Matmul and quantized matmul kernels
 - Runtime fusion compilation and a content-addressed shader cache

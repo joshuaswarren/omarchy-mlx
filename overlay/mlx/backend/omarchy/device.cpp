@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "mlx/backend/omarchy/device.h"
+#include "mlx/backend/omarchy/sparse_bind.h"
 #include "mlx/backend/omarchy/device_exts.h"
 #include "mlx/backend/omarchy/cpu_pd_hold.h"
 #include "mlx/backend/omarchy/cpu_uclamp.h"
@@ -335,6 +336,8 @@ struct PhysicalDeviceInfo {
   // Hardware truth from discovery, never overridden by simulation.
   CapabilityReport hardware;
   VkPhysicalDeviceType type{VK_PHYSICAL_DEVICE_TYPE_OTHER};
+  uint32_t sparse_queue_family{VK_QUEUE_FAMILY_IGNORED};
+  uint32_t max_image_dimension_2d{0};
 };
 
 // Process-wide Vulkan state. The VkInstance lives as long as the process;
@@ -503,8 +506,7 @@ Runtime& runtime() {
 
 CapabilityReport collect_capabilities(
     vk::InstanceTable& it,
-    VkPhysicalDevice pd,
-    const DeviceSupport& support,
+    PhysicalDeviceInfo& info,
     const VkPhysicalDeviceDriverProperties& driver,
     const VkPhysicalDeviceProperties2& props2,
     const VkPhysicalDeviceMemoryProperties2& mem2,
@@ -520,6 +522,8 @@ CapabilityReport collect_capabilities(
     const VkPhysicalDeviceMaintenance3Properties& m3,
     const VkPhysicalDeviceMaintenance4Properties& m4,
     const VkPhysicalDeviceSubgroupProperties& subgroup) {
+  const auto pd = info.handle;
+  const auto& support = info.support;
   CapabilityReport caps;
   caps.subgroup_size = subgroup.subgroupSize;
   caps.subgroup_operations = subgroup.supportedOperations;
@@ -590,6 +594,7 @@ CapabilityReport collect_capabilities(
   caps.shader_int8 = f12.shaderInt8 == VK_TRUE;
   caps.shader_int16 = feats2.features.shaderInt16 == VK_TRUE;
   caps.shader_int64 = feats2.features.shaderInt64 == VK_TRUE;
+  info.max_image_dimension_2d = limits.maxImageDimension2D;
   caps.storage_buffer_16bit_access = f16.storageBuffer16BitAccess == VK_TRUE;
   caps.storage_buffer_8bit_access = f12.storageBuffer8BitAccess == VK_TRUE;
   caps.variable_pointers = vp.variablePointers == VK_TRUE;
@@ -626,6 +631,8 @@ CapabilityReport collect_capabilities(
       break;
     }
   }
+  info.sparse_queue_family = sparse_queue_family(
+      feats2.features, families, caps.queue_family_index);
   // Extension-gated features: the extension name must be listed AND the
   // feature bit must be on. llvmpipe advertises VK_EXT_shader_atomic_float
   // and clears the float32 buffer-add bit only when it truly lacks it;
@@ -1097,8 +1104,7 @@ bool Runtime::init_impl() {
     info.support = std::move(support);
     info.caps = collect_capabilities(
         it,
-        pd,
-        info.support,
+        info,
         driver,
         props2,
         mem2,
@@ -1787,6 +1793,8 @@ Device::Device(uint32_t physical_device_index) {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
   enabled2.features.shaderInt16 = hw.shader_int16 ? VK_TRUE : VK_FALSE;
   enabled2.features.shaderInt64 = hw.shader_int64 ? VK_TRUE : VK_FALSE;
+  const bool sparse = info.sparse_queue_family != VK_QUEUE_FAMILY_IGNORED;
+  enabled2.features.sparseBinding = sparse ? VK_TRUE : VK_FALSE;
   // VariablePointers/VariablePointersStorageBuffer are Vulkan 1.1 features,
   // not VkPhysicalDeviceFeatures members: chain the dedicated struct.
   VkPhysicalDeviceVariablePointersFeatures enabled_vp{
@@ -1843,10 +1851,17 @@ Device::Device(uint32_t physical_device_index) {
   // M1 receipt: Mesa Honeykrisp exposes one compute queue (family 0,
   // queueCount 1). Request exactly that; never invent additional queues.
   float priority = 1.0f;
-  VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+  VkDeviceQueueCreateInfo queues[2]{{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO}};
+  auto& qci = queues[0];
   qci.queueFamilyIndex = caps_.queue_family_index;
   qci.queueCount = 1;
   qci.pQueuePriorities = &priority;
+  const bool separate_sparse_queue =
+      sparse && info.sparse_queue_family != hw.queue_family_index;
+  if (separate_sparse_queue) {
+    queues[1] = qci;
+    queues[1].queueFamilyIndex = info.sparse_queue_family;
+  }
 
   // Lower queue priority (issue #19): a submission runs to completion
   // before the compositor gets the queue, so MLX also loses arbitration
@@ -1898,8 +1913,8 @@ Device::Device(uint32_t physical_device_index) {
   }
   VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
   dci.pNext = &enabled2;
-  dci.queueCreateInfoCount = 1;
-  dci.pQueueCreateInfos = &qci;
+  dci.queueCreateInfoCount = separate_sparse_queue ? 2 : 1;
+  dci.pQueueCreateInfos = queues;
   // Extensions enabled only from hardware truth: a simulated
   // cooperative-matrix or float-atomic claim can never enable an
   // extension the driver does not actually provide. Selection lives in
@@ -1990,6 +2005,13 @@ Device::Device(uint32_t physical_device_index) {
   VKX_LOAD_DEVICE_FN(DestroyBuffer, vkDestroyBuffer)
   VKX_LOAD_DEVICE_FN(GetBufferMemoryRequirements, vkGetBufferMemoryRequirements)
   VKX_LOAD_DEVICE_FN(BindBufferMemory, vkBindBufferMemory)
+  VKX_LOAD_DEVICE_FN(CreateImage, vkCreateImage)
+  VKX_LOAD_DEVICE_FN(DestroyImage, vkDestroyImage)
+  VKX_LOAD_DEVICE_FN(GetImageMemoryRequirements, vkGetImageMemoryRequirements)
+  VKX_LOAD_DEVICE_FN(BindImageMemory, vkBindImageMemory)
+  if (sparse) {
+    VKX_LOAD_DEVICE_FN(QueueBindSparse, vkQueueBindSparse)
+  }
   VKX_LOAD_DEVICE_FN(CreateCommandPool, vkCreateCommandPool)
   VKX_LOAD_DEVICE_FN(DestroyCommandPool, vkDestroyCommandPool)
   VKX_LOAD_DEVICE_FN(AllocateCommandBuffers, vkAllocateCommandBuffers)
@@ -1999,6 +2021,7 @@ Device::Device(uint32_t physical_device_index) {
   VKX_LOAD_DEVICE_FN(EndCommandBuffer, vkEndCommandBuffer)
   VKX_LOAD_DEVICE_FN(ResetCommandBuffer, vkResetCommandBuffer)
   VKX_LOAD_DEVICE_FN(CmdCopyBuffer, vkCmdCopyBuffer)
+  VKX_LOAD_DEVICE_FN(CmdCopyBufferToImage, vkCmdCopyBufferToImage)
   VKX_LOAD_DEVICE_FN(CmdFillBuffer, vkCmdFillBuffer)
   VKX_LOAD_DEVICE_FN(CmdUpdateBuffer, vkCmdUpdateBuffer)
   VKX_LOAD_DEVICE_FN(CreateShaderModule, vkCreateShaderModule)
@@ -2053,6 +2076,11 @@ Device::Device(uint32_t physical_device_index) {
   }
 
   dt.GetDeviceQueue(device_, caps_.queue_family_index, 0, &queue_);
+  transfer_state_.max_image_dimension_2d = info.max_image_dimension_2d;
+  if (sparse) {
+    dt.GetDeviceQueue(
+        device_, info.sparse_queue_family, 0, &transfer_state_.sparse_queue);
+  }
   // The live binding budget: what the backend wants, clamped by what this
   // physical device actually reports. The spec floor (4) always passes
   // through; larger kernels check compute().binding_limit() at eval time.
@@ -2184,6 +2212,13 @@ Device::TeardownOutcome Device::teardown_vulkan() {
         weight_staging_data_[s] = nullptr;
       }
     }
+  }
+  if (auto& page = transfer_state_.pending_texture) {
+    if (!plan.destroy_transfer_staging) {
+      // Preserve the image with the abandoned in-flight device.
+      page->device = VK_NULL_HANDLE;
+    }
+    page.reset();
   }
   if (plan.destroy_transfer_staging) {
     if (transfer_fence_ != VK_NULL_HANDLE) {
