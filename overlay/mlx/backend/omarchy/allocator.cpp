@@ -1352,6 +1352,40 @@ size_t VulkanAllocator::size(Buffer buffer) const {
   return buf ? buf->size : 0;
 }
 
+MemoryPoolStats VulkanAllocator::memory_pool_stats() const {
+  std::unique_lock lk(mutex_);
+  const auto& stats = alloc_stats();
+  return MemoryPoolStats{
+      stats.enabled,
+      stats.strict_hits,
+      stats.wide_hits,
+      stats.misses,
+      stats.driver_allocs,
+      stats.releases,
+      stats.released_bytes,
+      stats.pool_bytes_at_miss};
+}
+
+void VulkanAllocator::reset_memory_pool_stats() {
+  std::unique_lock lk(mutex_);
+  auto& stats = alloc_stats();
+  stats.strict_hits = 0;
+  stats.wide_hits = 0;
+  stats.misses = 0;
+  stats.driver_allocs = 0;
+  stats.releases = 0;
+  stats.released_bytes = 0;
+  stats.pool_bytes_at_miss = 0;
+}
+
+bool VulkanAllocator::set_memory_pool_tracking(bool enabled) {
+  std::unique_lock lk(mutex_);
+  auto& stats = alloc_stats();
+  const bool previous = stats.enabled;
+  stats.enabled = enabled;
+  return previous;
+}
+
 size_t VulkanAllocator::set_cache_limit(size_t limit) {
   std::unique_lock lk(mutex_);
   std::swap(cache_limit_, limit);
@@ -1541,6 +1575,15 @@ size_t get_peak_memory() {
 }
 void reset_peak_memory() {
   omarchy::allocator().reset_peak_memory();
+}
+MemoryPoolStats get_memory_pool_stats() {
+  return omarchy::allocator().memory_pool_stats();
+}
+void reset_memory_pool_stats() {
+  omarchy::allocator().reset_memory_pool_stats();
+}
+bool set_memory_pool_tracking(bool enabled) {
+  return omarchy::allocator().set_memory_pool_tracking(enabled);
 }
 size_t set_memory_limit(size_t limit) {
   return omarchy::allocator().set_memory_limit(limit);

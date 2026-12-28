@@ -474,6 +474,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # step runs it on PATH and without it reports exit 127.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-omarchy-ane-smoke-entry.patch"
+# Diagnostic memory-pool counters: a small backend-neutral memory API plus
+# Python binding. The Omarchy Vulkan allocator provides the real counters;
+# other backends return the zero/unsupported default.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-memory-pool-stats.patch"
 
 # STQ PAIR1 and SPEC1 share the EXL3 tile walk and reconstruction.
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
