@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Compare M6 mini VA-API and macOS 27.2.1 VideoToolbox decode to NV12.
+
+  bench/vaapi-vidodecode-parity prepare clips
+  # Copy the same clips and script to both OSes on the same mini. Run idle.
+  bench/vaapi-vidodecode-parity measure clips -o vt.json       # macOS
+  bench/vaapi-vidodecode-parity measure clips --baseline vt.json -o parity.json
+
+Omit --baseline to capture Linux separately, then run:
+  bench/vaapi-vidodecode-parity compare linux.json vt.json -o parity.json
+
+Requires ffmpeg and ffprobe; only prepare needs libx264 and libx265. One full
+hash pass warms each clip. Timed passes include hardware readback (so queued
+frames must complete), not encoding, hashing, audio, display or playback pacing.
+Exit 0: capture complete or all targets met; 1: below target; 2: unavailable.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from decimal import Decimal
+from pathlib import Path
+
+MACOS = "27.2.1"
+TARGET = 278.8
+FRAMES = 240
+REPS = 5
+CASES = {
+    f"{codec}-{height}p": (codec, width, height)
+    for codec in ("h264", "hevc")
+    for width, height in ((1920, 1080), (3840, 2160))
+}
+PROTOCOL = {"schema": "m6-decode-v1", "frames": FRAMES, "rate": 30,
+            "warmups": 1, "repetitions": REPS, "output": "nv12",
+            "timing": "FFmpeg -benchmark rtime, median frames/s",
+            "thermal": "idle start, 5 s settle before each warmup, consecutive passes"}
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def prepare(folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    for name, (codec, width, height) in CASES.items():
+        encoder = (["-c:v", "libx264"] if codec == "h264" else
+                   ["-c:v", "libx265", "-x265-params", "pools=2:frame-threads=1:log-level=error",
+                    "-tag:v", "hvc1"])
+        path = folder / f"{name}.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-n", "-v", "error", "-f", "lavfi", "-i",
+                        f"testsrc2=size={width}x{height}:rate=30", "-frames:v", str(FRAMES),
+                        *encoder, "-threads", "2", "-preset", "ultrafast", "-crf", "23",
+                        "-g", "60", "-pix_fmt", "yuv420p", str(path)], check=True, timeout=300)
+        print(sha256(path), path, flush=True)
+
+
+def check_clip(path, spec):
+    result = subprocess.check_output([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+        "stream=codec_name,width,height,pix_fmt,avg_frame_rate,nb_frames", "-of", "json", str(path)
+    ], timeout=10, text=True)
+    stream, = json.loads(result)["streams"]
+    actual = tuple(stream[k] for k in ("codec_name", "width", "height", "pix_fmt",
+                                       "avg_frame_rate", "nb_frames"))
+    if actual != (*spec, "yuv420p", "30/1", str(FRAMES)):
+        raise ValueError(f"{path.name}: wrong clip parameters: {actual}")
+    return sha256(path)
+
+
+def output(*args):
+    return subprocess.check_output(args, timeout=10, text=True).strip()
+
+
+def device():
+    if sys.platform == "darwin":
+        version = output("sw_vers", "-productVersion")
+        if (version != MACOS or output("sysctl", "-n", "hw.model") != "Mac18,5"
+                or output("sysctl", "-n", "machdep.cpu.brand_string") != "Apple M6"):
+            raise ValueError(f"reference requires M6 Mac mini on macOS {MACOS}")
+        return {"backend": "videotoolbox", "model": "Mac18,5", "macos": version,
+                "build": output("sw_vers", "-buildVersion")}
+    tree = Path("/proc/device-tree")
+    if sys.platform != "linux" or not (tree / "compatible").exists():
+        raise ValueError("requires M6 Mac mini on Linux or macOS")
+    ids = (tree / "compatible").read_bytes().split(b"\0")
+    if not {b"apple,j873g", b"apple,t8152"}.issubset(ids):
+        raise ValueError("requires j873g/t8152")
+    # Never pick the first enumerated GPU: a PCIe GPU may also expose VA-API.
+    for node in Path("/sys/class/drm").glob("renderD*"):
+        compat = node / "device/of_node/compatible"
+        if compat.exists() and b"apple,agx-t8152" in compat.read_bytes().split(b"\0"):
+            break
+    else:
+        raise ValueError("no integrated Apple M6 render node")
+    packages = output("pacman", "-Q", "ffmpeg", "libva", "libva-v4l2_request-avd",
+                      "avd-fw", "mesa-aurora").splitlines()
+    return {"backend": "vaapi", "model": "apple,j873g", "render": f"/dev/dri/{node.name}",
+            "driver": (node / "device/driver").resolve().name,
+            "firmware": (tree / "chosen/aurora,g18g-gpu-firmware-profile").read_bytes()
+                        .rstrip(b"\0").decode(),
+            "packages": packages, "environment": {"LIBVA_DRIVER_NAME": "v4l2_request"},
+            "va_driver_sha256": sha256(Path("/usr/lib/dri/v4l2_request_drv_video.so"))}
+
+
+def state():
+    if sys.platform == "darwin":
+        limit = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", output("pmset", "-g", "therm"))
+        return {"cpu_speed_limit_percent": int(limit[1]) if limit else None}
+    devices = Path("/sys/bus/platform/devices")
+    avd = [p for p in devices.glob("*.video-codec")
+           if b"apple,t8152-avd" in (p / "of_node/compatible").read_bytes().split(b"\0")]
+    temps = []
+    for sensor in Path("/sys/class/thermal").glob("thermal_zone*/temp"):
+        try:
+            temps.append(int(sensor.read_text()))
+        except (OSError, ValueError):
+            continue
+    return {"avd_present": bool(avd), "avd_bound": any((p / "driver").exists() for p in avd),
+            "video_nodes": len(list(Path("/dev").glob("video[0-9]*"))),
+            "media_nodes": len(list(Path("/dev").glob("media[0-9]*"))),
+            "max_thermal_zone_mC": max(temps, default=None)}
+
+
+def command(hw, clip, warmup):
+    accel = hw["backend"]
+    vaapi = accel == "vaapi"
+    # hwdownload requires a hardware frames context. A software decoder cannot
+    # silently supply yuv420p to this graph, even if FFmpeg tries to fall back.
+    return ["ffmpeg", "-nostdin", "-hide_banner", "-xerror", "-nostats", "-benchmark",
+            "-progress", "pipe:1", "-noauto_conversion_filters", "-hwaccel", accel,
+            *(["-hwaccel_device", hw["render"]] if vaapi else []),
+            "-hwaccel_output_format", "vaapi" if vaapi else "videotoolbox_vld",
+            "-i", clip, "-map", "0:v:0", "-an", "-sn", "-dn", "-fps_mode", "passthrough",
+            "-vf", "hwdownload,format=nv12",
+            *(["-c:v", "rawvideo", "-f", "hash", "-hash", "sha256", "pipe:1"] if warmup
+              else ["-c:v", "wrapped_avframe", "-f", "null", "-"])]
+
+
+def decode(folder, hw, name, warmup):
+    proc = subprocess.run(command(hw, f"{name}.mp4", warmup), check=False, cwd=folder, timeout=20,
+                          env={**os.environ, **hw.get("environment", {})},
+                          capture_output=True, text=True)
+    if proc.returncode:
+        print(proc.stderr, file=sys.stderr)
+        # Save only fixed diagnostic strings; logs can carry private paths.
+        reason = next((s for s in ("Failed to initialise VAAPI connection", "Device creation failed",
+                                   "No device available for decoder", "Hardware device setup failed")
+                       if s in proc.stderr), "decode failed")
+        raise ValueError(f"{hw['backend']}: {reason} (ffmpeg exit {proc.returncode})")
+    frames = re.findall(r"^frame=\s*(\d+)$", proc.stdout, re.MULTILINE)
+    if not frames or int(frames[-1]) != FRAMES or "progress=end" not in proc.stdout:
+        raise ValueError("incomplete frame count")
+    if warmup:
+        digest = re.search(r"^SHA256=([0-9a-f]{64})$", proc.stdout, re.MULTILINE)
+        if not digest:
+            raise ValueError("missing NV12 digest")
+        return digest[1]
+    elapsed = re.search(r"\brtime=([0-9.]+)s\b", proc.stderr)
+    if not elapsed or not 0 < float(elapsed[1]) <= 20:
+        raise ValueError("missing or invalid FFmpeg wall time")
+    return float(elapsed[1])
+
+
+def measure(folder, commit, baseline=None):
+    hw = device()
+    if baseline is not None:
+        validate(baseline, "videotoolbox")
+        if hw["backend"] != "vaapi" or baseline["script_sha256"] != sha256(Path(__file__)):
+            raise ValueError("expected VA-API and a baseline from the same script")
+    rows = {name: {"clip_sha256": check_clip(folder / f"{name}.mp4", spec),
+                   "status": "not_run"}
+            for name, spec in CASES.items()}
+    if baseline is not None:
+        for name, row in rows.items():
+            if row["clip_sha256"] != baseline["categories"][name]["clip_sha256"]:
+                raise ValueError(f"{name}: clip_sha256 mismatch")
+    run = {"protocol": PROTOCOL, "device": hw, "source_commit": commit,
+           "script_sha256": sha256(Path(__file__)), "kernel": platform.release(),
+           "ffmpeg": output("ffmpeg", "-version").splitlines()[0],
+           "started_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+           "warmup": command(hw, "{category}.mp4", True),
+           "timed": command(hw, "{category}.mp4", False),
+           "before": state(), "categories": rows, "status": "unavailable"}
+    for name, row in rows.items():
+        print(f"{commit} {hw['backend']} {name}: warmup", file=sys.stderr, flush=True)
+        time.sleep(5)
+        try:
+            row["nv12_sha256"] = decode(folder, hw, name, True)
+            if hw["backend"] == "vaapi" and not run["before"]["avd_bound"]:
+                raise ValueError("no bound Apple T8152 AVD")
+            if baseline and row["nv12_sha256"] != baseline["categories"][name]["nv12_sha256"]:
+                raise ValueError("NV12 output differs from VideoToolbox")
+            times = [decode(folder, hw, name, False) for _ in range(REPS)]
+            row.update(status="measured", seconds=times,
+                       median_fps=FRAMES / statistics.median(times))
+        except (ValueError, subprocess.TimeoutExpired) as exc:
+            row.update(status="failed", error=str(exc))
+            break
+    else:
+        run["status"] = "measured"
+    run["after"] = state()
+    if baseline and run["status"] == "measured":
+        return compare(run, baseline)
+    if hw["backend"] == "vaapi":
+        run["reference"] = {"macos": MACOS, "backend": "videotoolbox",
+                            "supplied": baseline is not None}
+        run["target_percent"] = TARGET
+        if run["status"] == "unavailable":
+            for row in rows.values():
+                row.update(percent_of_videotoolbox=None, meets_target=None)
+    return run
+
+
+def validate(run, backend):
+    hw = run["device"]
+    if run["protocol"] != PROTOCOL or hw["backend"] != backend or run["status"] != "measured":
+        raise ValueError(f"need a complete {backend} capture with the same protocol")
+    if backend == "videotoolbox":
+        if hw["model"] != "Mac18,5" or hw["macos"] != MACOS:
+            raise ValueError(f"need M6 mini VideoToolbox on macOS {MACOS}")
+    elif (hw["model"] != "apple,j873g" or run["before"]["avd_bound"] is not True
+          or hw["environment"] != {"LIBVA_DRIVER_NAME": "v4l2_request"}):
+        raise ValueError("need M6 mini Apple AVD")
+    if (run["warmup"] != command(hw, "{category}.mp4", True)
+            or run["timed"] != command(hw, "{category}.mp4", False)):
+        raise ValueError("decode command mismatch")
+    if set(run["categories"]) != set(CASES):
+        raise ValueError("category set mismatch")
+    for name, row in run["categories"].items():
+        times = row["seconds"]
+        if (row["status"] != "measured" or not isinstance(times, list) or len(times) != REPS
+                or any(type(t) not in (float, int) or not 0.001 <= t <= 20 for t in times)
+                or row["median_fps"] != FRAMES / statistics.median(times)):
+            raise ValueError(f"{name}: invalid timing samples")
+
+
+def compare(linux, mac):
+    validate(linux, "vaapi")
+    validate(mac, "videotoolbox")
+    if linux["script_sha256"] != mac["script_sha256"]:
+        raise ValueError("capture scripts differ")
+    results = {}
+    for name in CASES:
+        left, right = linux["categories"][name], mac["categories"][name]
+        for key in ("clip_sha256", "nv12_sha256"):
+            if not re.fullmatch("[0-9a-f]{64}", left[key]) or left[key] != right[key]:
+                raise ValueError(f"{name}: {key} mismatch")
+        # Equal frame counts: fps ratio is the inverse wall-time ratio. Use
+        # the decimal rtimes so an exact 2.788x isn't rounded below the gate.
+        va = Decimal(str(statistics.median(left["seconds"])))
+        vt = Decimal(str(statistics.median(right["seconds"])))
+        percent = float(100 * vt / va)
+        results[name] = {"vaapi_fps": left["median_fps"], "videotoolbox_fps": right["median_fps"],
+                         "percent_of_videotoolbox": percent, "meets_target": percent >= TARGET}
+    passed = all(row["meets_target"] for row in results.values())
+    return {"target_percent": TARGET, "status": "pass" if passed else "below_target",
+            "categories": results, "linux": linux, "macos": mac}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("prepare").add_argument("clips", type=Path)
+    capture = commands.add_parser("measure")
+    capture.add_argument("clips", type=Path)
+    capture.add_argument("--baseline", type=Path, help="macOS capture to compare on Linux")
+    capture.add_argument("--source-commit", help="git SHA for a standalone copy (default: git HEAD)")
+    pair = commands.add_parser("compare")
+    pair.add_argument("linux", type=Path)
+    pair.add_argument("macos", type=Path)
+    for sub in (capture, pair):
+        sub.add_argument("-o", "--output", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        if args.action == "prepare":
+            prepare(args.clips)
+            return 0
+        if args.action == "measure":
+            commit = args.source_commit or output("git", "rev-parse", "HEAD")
+            if not re.fullmatch("[0-9a-f]{40}", commit):
+                raise ValueError("expected a full source commit SHA")
+            lock = Path(tempfile.gettempdir()) / "m6-video-decode.lock"
+            with lock.open("a") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                baseline = json.loads(args.baseline.read_text()) if args.baseline else None
+                receipt = measure(args.clips, commit, baseline)
+        else:
+            receipt = compare(json.loads(args.linux.read_text()), json.loads(args.macos.read_text()))
+        data = json.dumps(receipt, allow_nan=False, indent=2)
+        with args.output.open("x") as handle:
+            print(data, file=handle)
+        print(f"{args.output}: {receipt['status']}")
+        return {"measured": 0, "pass": 0, "below_target": 1, "unavailable": 2}[receipt["status"]]
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
