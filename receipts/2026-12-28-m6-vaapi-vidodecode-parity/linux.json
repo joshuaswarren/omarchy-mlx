@@ -1,0 +1,151 @@
+{
+  "protocol": {
+    "schema": "m6-decode-v1",
+    "frames": 240,
+    "rate": 30,
+    "warmups": 1,
+    "repetitions": 5,
+    "output": "nv12",
+    "timing": "FFmpeg -benchmark rtime, median frames/s",
+    "thermal": "idle start, 5 s settle before each warmup, consecutive passes"
+  },
+  "device": {
+    "backend": "vaapi",
+    "model": "apple,j873g",
+    "render": "/dev/dri/renderD128",
+    "driver": "aurora-g18",
+    "firmware": "G18G-RTKit-3514.0.15.release",
+    "packages": [
+      "ffmpeg 2:9.1-2",
+      "libva 2.24.1-1",
+      "libva-v4l2_request-avd 1.3.r11.r169.gc653eaa-2",
+      "avd-fw 0.2.aurora4-1",
+      "mesa-aurora 1:27.0.0_devel.20261211.242281.b55088aa4ee-2"
+    ],
+    "environment": {
+      "LIBVA_DRIVER_NAME": "v4l2_request"
+    },
+    "va_driver_sha256": "5b510cc858ae61b91e3181dbf8cc481c75e23e38a7453d876f2ec8bbddf36999"
+  },
+  "source_commit": "55cff10766ccadbaec14c2295db607f2a26e0fa8",
+  "script_sha256": "5e50c783bf91b1fe9e2e782eb130e5b98301c252676022c4ed79162e9659766f",
+  "kernel": "7.3.0-m6-union+",
+  "ffmpeg": "ffmpeg version n9.1 Copyright (c) 2000-2026 the FFmpeg developers",
+  "started_utc": "2026-12-28T19:09:05Z",
+  "warmup": [
+    "ffmpeg",
+    "-nostdin",
+    "-hide_banner",
+    "-xerror",
+    "-nostats",
+    "-benchmark",
+    "-progress",
+    "pipe:1",
+    "-noauto_conversion_filters",
+    "-hwaccel",
+    "vaapi",
+    "-hwaccel_device",
+    "/dev/dri/renderD128",
+    "-hwaccel_output_format",
+    "vaapi",
+    "-i",
+    "{category}.mp4",
+    "-map",
+    "0:v:0",
+    "-an",
+    "-sn",
+    "-dn",
+    "-fps_mode",
+    "passthrough",
+    "-vf",
+    "hwdownload,format=nv12",
+    "-c:v",
+    "rawvideo",
+    "-f",
+    "hash",
+    "-hash",
+    "sha256",
+    "pipe:1"
+  ],
+  "timed": [
+    "ffmpeg",
+    "-nostdin",
+    "-hide_banner",
+    "-xerror",
+    "-nostats",
+    "-benchmark",
+    "-progress",
+    "pipe:1",
+    "-noauto_conversion_filters",
+    "-hwaccel",
+    "vaapi",
+    "-hwaccel_device",
+    "/dev/dri/renderD128",
+    "-hwaccel_output_format",
+    "vaapi",
+    "-i",
+    "{category}.mp4",
+    "-map",
+    "0:v:0",
+    "-an",
+    "-sn",
+    "-dn",
+    "-fps_mode",
+    "passthrough",
+    "-vf",
+    "hwdownload,format=nv12",
+    "-c:v",
+    "wrapped_avframe",
+    "-f",
+    "null",
+    "-"
+  ],
+  "before": {
+    "avd_present": true,
+    "avd_bound": false,
+    "video_nodes": 0,
+    "media_nodes": 0,
+    "max_thermal_zone_mC": 57437
+  },
+  "categories": {
+    "h264-1080p": {
+      "clip_sha256": "73681037ec2f83b3627d623323030388eb0bafd8cab950b062d1c78b87e481cb",
+      "status": "failed",
+      "error": "vaapi: no V4L2 Request API decoder found (ffmpeg exit 251)",
+      "percent_of_videotoolbox": null,
+      "meets_target": null
+    },
+    "h264-2160p": {
+      "clip_sha256": "90d00bc47ac834e973c7b591ff1ecf86c4fdd54070cb76ad8f526f408dda2a7b",
+      "status": "not_run",
+      "percent_of_videotoolbox": null,
+      "meets_target": null
+    },
+    "hevc-1080p": {
+      "clip_sha256": "f005df2a460eec26414ded54d4aa79446070b58e9188cc2e01a225510cb37c12",
+      "status": "not_run",
+      "percent_of_videotoolbox": null,
+      "meets_target": null
+    },
+    "hevc-2160p": {
+      "clip_sha256": "3b130a666d1b3ce653fbbb61339749d635537b37460b99be72c9dd2c64b5e002",
+      "status": "not_run",
+      "percent_of_videotoolbox": null,
+      "meets_target": null
+    }
+  },
+  "status": "unavailable",
+  "after": {
+    "avd_present": true,
+    "avd_bound": false,
+    "video_nodes": 0,
+    "media_nodes": 0,
+    "max_thermal_zone_mC": 51671
+  },
+  "reference": {
+    "macos": "27.2.1",
+    "backend": "videotoolbox",
+    "supplied": false
+  },
+  "target_percent": 278.8
+}
