@@ -16,6 +16,16 @@ permissions:
   contents: read
 
 jobs:
+  m5-parity-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare the synthetic M5 Max receipt with all eight M4 targets
+        run: python3 benchmarks/par-m5/parity_gate.py benchmarks/par-m5/fixtures/m5-max-parity.json
+
   contract:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
