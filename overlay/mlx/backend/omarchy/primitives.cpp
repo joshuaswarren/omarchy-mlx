@@ -15149,6 +15149,20 @@ inline omarchy::ComputeParams qmm_pack_batch_rows(
 // with shared weights is packed first, so it can split although each of its
 // matrices fits. Calls that keep a batch after packing have per-batch
 // w/scales and address output by batch strides, so they never split.
+inline uint64_t qmm_out_effective_range_limit(
+    const omarchy::CapabilityReport& caps) {
+  uint64_t limit = caps.max_storage_buffer_range;
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_OUT_RANGE_LIMIT")) {
+    if (env[0] != '\0') {
+      const uint64_t cap = std::strtoull(env, nullptr, 10);
+      if (cap > 0u && cap < limit) {
+        limit = cap;
+      }
+    }
+  }
+  return limit;
+}
+
 inline uint32_t qmm_out_rows_per_piece(
     omarchy::CommandEncoder& encoder,
     const array& out,
@@ -15163,7 +15177,7 @@ inline uint32_t qmm_out_rows_per_piece(
       packed.matrix_m,
       uint64_t(packed.matrix_n) * out.itemsize(),
       bindings.back().offset + uint64_t(packed.output_offset) * out.itemsize(),
-      caps.max_storage_buffer_range,
+      qmm_out_effective_range_limit(caps),
       std::max<uint64_t>(16ull, caps.min_storage_buffer_offset_alignment));
 }
 
@@ -15182,6 +15196,7 @@ void dispatch_qmm_out_rows(
     return;
   }
   const auto& caps = encoder.device().capabilities();
+  const uint64_t range_limit = qmm_out_effective_range_limit(caps);
   const uint64_t row_bytes = uint64_t(packed.matrix_n) * out.itemsize();
   const uint64_t out_byte_start = bindings.back().offset +
       uint64_t(packed.output_offset) * out.itemsize();
@@ -15196,7 +15211,7 @@ void dispatch_qmm_out_rows(
         out_byte_start,
         packed.matrix_n,
         packed.matrix_k,
-        caps.max_storage_buffer_range);
+        range_limit);
     omarchy::ComputeParams pc = packed;
     pc.matrix_m = c.rows;
     pc.count = c.count;
@@ -19416,17 +19431,36 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           !(qmm_pad_env_pre != nullptr && qmm_pad_env_pre[0] == '0') &&
           !(qmm_chunk_env_pre != nullptr && qmm_chunk_env_pre[0] == '1');
       constexpr uint32_t kSg8K64SharedBytes = (64u * 36u + 64u) * 4u;
+      constexpr uint32_t kCmat8F16SharedBytes =
+          64u * 40u * 2u + 8u * 64u * 4u + 64u * 2u;
+      const int xbf16_env = decode_path_override("MLX_OMARCHY_QMM_XBF16");
+      const bool xbf16_sg4 =
+          omarchy::qmm_coopmat_sg4_requested(coopmat_caps);
+      const bool xbf16_staged_rows128 =
+          xbf16_env == 1 && bits_ == 4 && full_n && group_size_ == 64 &&
+          (128u * 32u * 4u + 32u * 36u * 4u) <=
+              coopmat_caps.max_compute_shared_memory_size;
+      const bool cmat8_f16_capable = q4_g64_transpose && full_n &&
+          g4_pad_eligible &&
+          kCmat8F16SharedBytes <= coopmat_caps.max_compute_shared_memory_size &&
+          omarchy::qmm_cmat8_f16_enabled(coopmat_caps);
+      const bool cmat8_f16_rows128_active = cmat8_f16_capable &&
+          !xbf16_staged_rows128 && params.matrix_m >= 128u &&
+          omarchy::qmm_coopmat_stepk_requested(
+              coopmat_caps, 128u, xbf16_sg4) == 64u;
       const bool allow_rows128 = g4_pad_eligible &&
           coopmat_caps.max_compute_work_group_invocations >= 256u &&
           coopmat_caps.max_compute_work_group_size[0] >= 256u &&
-          kSg8K64SharedBytes <= coopmat_caps.max_compute_shared_memory_size;
+          ((cmat8_f16_rows128_active ? kCmat8F16SharedBytes : kSg8K64SharedBytes) <=
+           coopmat_caps.max_compute_shared_memory_size);
       uint32_t coopmat_rows = omarchy::coopmat_tile_rows(
           params.matrix_m,
           n_groups,
           coopmat_caps,
           omarchy::qmm_prefill_allow_rows64(q4_g64_transpose, full_n) &&
               g4_pad_eligible,
-          allow_rows128);
+          allow_rows128,
+          cmat8_f16_rows128_active);
       if (bits_ == 2 || bits_ == 3 || bits_ == 6) {
         coopmat_rows = 32u;
       }
@@ -19451,9 +19485,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       // where this table covers the (rows, format, full_n) pick; =0
       // restores the widen + direct-load route, =1 additionally
       // admits the 64/128-row staged probes.
-      const int xbf16_env = decode_path_override("MLX_OMARCHY_QMM_XBF16");
-      const bool xbf16_sg4 =
-          omarchy::qmm_coopmat_sg4_requested(coopmat_caps);
       const uint32_t xbf16_step_k =
           coopmat_rows == 128u
               ? 32u
@@ -19473,7 +19504,26 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
            (bits_ == 8 && (coopmat_rows == 16u || coopmat_rows == 32u) &&
             (group_size_ == 64 || group_size_ == 32 ||
              group_size_ == 128)));
-      array x_f32(x_d.shape(), float32, nullptr, {});
+      const uint32_t cmat8_f16_step_k = omarchy::qmm_coopmat_stepk_requested(
+          coopmat_caps, coopmat_rows, xbf16_sg4);
+      const bool use_cmat8_f16 = !xbf16_staged && cmat8_f16_capable &&
+          cmat8_f16_step_k == 64u &&
+          (coopmat_rows == 128u || (coopmat_rows == 64u && xbf16_sg4)) &&
+          (coopmat_rows == 128u ? params.matrix_m >= 128u
+                                : params.matrix_m > coopmat_rows);
+      if (use_cmat8_f16) {
+        const auto& cmat8_hw = encoder.device().hardware_capabilities();
+        omarchy::capsim::require_backed(
+            encoder.device(),
+            coopmat_caps,
+            true,
+            "QmmPrefillCoopmatBF16F16C8",
+            "cooperative_matrix_f16_8x8x8+shader_float16+16bit_storage+shader_int16+subgroup32+wg_limits+shared_mem",
+            omarchy::qmm_cmat8_f16_hw_backed(
+                cmat8_hw, coopmat_rows, kCmat8F16SharedBytes));
+      }
+      const Dtype x_cast_dtype = use_cmat8_f16 ? float16 : float32;
+      array x_f32(x_d.shape(), x_cast_dtype, nullptr, {});
       if (!xbf16_staged) {
         // Direct-global-load A: widen bf16 x to f32 once (the widening
         // is exact, so the kernel k chain is bit-identical to the
@@ -19494,7 +19544,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             checked_item_offset(x_d, x_d.size(), tag, out);
         const omarchy::ComputeBinding x_src = binding(x_d);
         const array* shared_x = dedup_widen ? encoder.find_widened_x_f32(
-            x_src.buffer, x_elem_off, x_d.size()) : nullptr;
+            x_src.buffer, x_elem_off, x_d.size(), x_cast_dtype) : nullptr;
         if (shared_x != nullptr) {
           x_f32 = *shared_x;
         } else {
@@ -19517,7 +19567,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           std::array<omarchy::ComputeBinding, 3> cbindings{
               binding(x_d), binding(x_d), binding(x_f32)};
           encoder.dispatch_compute(
-              omarchy::ComputeKernel::CastBF16F32,
+              use_cmat8_f16 ? omarchy::ComputeKernel::CastBF16F16
+                            : omarchy::ComputeKernel::CastBF16F32,
               cbindings,
               cparams,
               omarchy::compute_dispatch_group_count(cparams.count));
@@ -19561,8 +19612,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         omarchy::ComputeParams cp = chunk;
         // A later row chunk starts at a nonzero x row, counted in elements.
         // qmm_coopmat.comp counts lhs_offset in 2-byte units when x is f32;
-        // the 2/3/6-bit shader (qmm_coopmat_q236.comp) counts elements.
-        if (!xbf16_staged && (bits_ == 4 || bits_ == 8)) {
+        // qmm_coopmat_f16c8.comp and qmm_coopmat_q236.comp count elements directly.
+        if (!xbf16_staged && !use_cmat8_f16 && (bits_ == 4 || bits_ == 8)) {
           cp.lhs_offset *= 2u;
         }
         const uint32_t m_groups =
@@ -19731,10 +19782,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               omarchy::qmm_coopmat_sg4_requested(coopmat_caps);
           const uint32_t step_k = omarchy::qmm_coopmat_stepk_requested(
               coopmat_caps, coopmat_rows, use_sg4);
-          const uint32_t ratio_bytes =
-              (step_k * 36u + (step_k == 64u ? 64u : 0u)) * 4u;
+          const uint32_t ratio_bytes = use_cmat8_f16
+              ? kCmat8F16SharedBytes
+              : (step_k * 36u + (step_k == 64u ? 64u : 0u)) * 4u;
           const uint32_t need_ratio =
-              need > ratio_bytes ? need : ratio_bytes;
+              use_cmat8_f16 ? ratio_bytes : (need > ratio_bytes ? need : ratio_bytes);
           if (need_ratio <= coopmat_caps.max_compute_shared_memory_size) {
             if (chunk_on && coopmat_rows == 32u) {
               qmm_kernel = pad_on
@@ -19754,14 +19806,17 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                   (full_m || shift_m) &&
                   omarchy::qmm_k64_n1_requested(
                       coopmat_caps.device_name, cp.matrix_k);
-              qmm_kernel = omarchy::qmm_g4_pad_ratio_kernel(
-                  coopmat_rows,
-                  use_sg4,
-                  step_k,
-                  omarchy::qmm_cheap_deq_env(),
-                  full_m,
-                  shift_m,
-                  n1);
+              qmm_kernel = use_cmat8_f16
+                  ? omarchy::qmm_g4_pad_f16c8_kernel(
+                        coopmat_rows, full_m, shift_m, n1)
+                  : omarchy::qmm_g4_pad_ratio_kernel(
+                        coopmat_rows,
+                        use_sg4,
+                        step_k,
+                        omarchy::qmm_cheap_deq_env(),
+                        full_m,
+                        shift_m,
+                        n1);
               qmm_kernel = omarchy::qmm_load_ahead_kernel(
                   coopmat_caps.device_name, qmm_kernel);
               if (n1) {

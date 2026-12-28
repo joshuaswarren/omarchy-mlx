@@ -3442,6 +3442,17 @@ enum class ComputeKernel : uint16_t {
   // first kth + 1 indices of the stable argsort, in 4 dispatches where the wide
   // radix sort takes 12. Appended before Count so kernel ids stay stable.
   ArgPartitionHeadF32,
+  // Full-rate {F16, F16, F32} 8x8x8 coopmat dense Q4 prefill builds for
+  // bf16-hybrid models on Apple M1-family GPUs (G13C/G13D/G13G).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  QmmPrefillCoopmatSG4BF16F16C8FullNLdsPadK64,
+  QmmPrefillCoopmatSG4BF16F16C8FullNLdsPadK64FullM,
+  QmmPrefillCoopmatSG4BF16F16C8FullNLdsPadK64ShiftM,
+  QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64,
+  QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64FullM,
+  QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64ShiftM,
+  QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64FullMN1,
+  QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64ShiftMN1,
   Count,
 };
 

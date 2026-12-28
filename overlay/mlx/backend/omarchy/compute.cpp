@@ -1674,6 +1674,14 @@
 #include "gather_qmm_tile_affine_coopmat16_f16.h"
 #include "gather_qmm_tile_affine_coopmat8_f16.h"
 #include "gather_qmm_tile_affine_coopmat8_exp_f16.h"
+#include "qmm_coopmat_sg4_f16c8_fn_g4_pad_k64.h"
+#include "qmm_coopmat_sg4_f16c8_fn_g4_pad_k64_fm.h"
+#include "qmm_coopmat_sg4_f16c8_fn_g4_pad_k64_fms.h"
+#include "qmm_coopmat_sg8_f16c8_fn_g4_pad_k64.h"
+#include "qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fm.h"
+#include "qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fms.h"
+#include "qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fm_n1.h"
+#include "qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fms_n1.h"
 #include "gather_qmm_tile_affine_q4_coopmat16_v2_m64k32_f16.h"
 #include "gather_qmm_tile_affine_q8_coopmat16_v2_m64k32_f16.h"
 #include "gather_qmm_tile_affine_q4_coopmat16_v2_m128k32_f16.h"
@@ -6718,6 +6726,22 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftMAhead:
       return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms_ahead,
               qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms_ahead_size};
+    case ComputeKernel::QmmPrefillCoopmatSG4BF16F16C8FullNLdsPadK64:
+      return {qmm_coopmat_sg4_f16c8_fn_g4_pad_k64, qmm_coopmat_sg4_f16c8_fn_g4_pad_k64_size};
+    case ComputeKernel::QmmPrefillCoopmatSG4BF16F16C8FullNLdsPadK64FullM:
+      return {qmm_coopmat_sg4_f16c8_fn_g4_pad_k64_fm, qmm_coopmat_sg4_f16c8_fn_g4_pad_k64_fm_size};
+    case ComputeKernel::QmmPrefillCoopmatSG4BF16F16C8FullNLdsPadK64ShiftM:
+      return {qmm_coopmat_sg4_f16c8_fn_g4_pad_k64_fms, qmm_coopmat_sg4_f16c8_fn_g4_pad_k64_fms_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64:
+      return {qmm_coopmat_sg8_f16c8_fn_g4_pad_k64, qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64FullM:
+      return {qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fm, qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fm_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64ShiftM:
+      return {qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fms, qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fms_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64FullMN1:
+      return {qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fm_n1, qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fm_n1_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64ShiftMN1:
+      return {qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fms_n1, qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fms_n1_size};
     case ComputeKernel::QmmVecQ4ResNormBF16:
       return {qmm_vec_q4_resnorm_bf16, qmm_vec_q4_resnorm_bf16_size};
     case ComputeKernel::QmmVecQ4OutgateResNormBF16:
