@@ -4,6 +4,7 @@ import ast
 from collections import deque
 import gc
 import logging
+import os
 from queue import Queue
 import subprocess
 from types import SimpleNamespace as NS
@@ -132,14 +133,16 @@ def run_worker(source, budget, requests, *, inject_oom=False):
     provider = NS(load_default=lambda: None, model_key="model", request_key=lambda *a: "model",
                   load=lambda *a: (model, tokenizer), reset=lambda: None,
                   cli_args=NS(decode_concurrency=4, prompt_concurrency=4,
-                              prefill_step_size=2048, prompt_cache_bytes=None))
+                              prefill_step_size=2048, prompt_cache_bytes=None,
+                              kv_group_size=64, quantized_kv_start=0))
     ns = dict(mx=NS(default_stream=lambda device: None, default_device=lambda: None,
                     clear_cache=lambda: None), BatchGenerator=Batch,
               GenerationContext=lambda **kwargs: NS(**kwargs, _should_stop=False),
-              Response=lambda *a: a, logging=logging, gc=gc, _LOGPROB_READ_FORCED=False,
+              Response=lambda *a: a, logging=logging, gc=gc, os=os, _LOGPROB_READ_FORCED=False,
               _make_sampler=lambda *a: None, _make_logits_processors=lambda *a: None,
               _format_top_logprobs=lambda *a: [], _Qwen4BatchBudget=budget)
-    cls = extract(source, "ResponseGenerator", {"_generate", "cli_args", "_fail_batch"}, ns)
+    cls = extract(source, "ResponseGenerator",
+                  {"_generate", "cli_args", "_fail_batch", "_effective_kv_bits"}, ns)
     worker = cls()
     worker.model_provider, worker.prompt_cache = provider, lru
     worker._is_distributed = worker._stop = False
@@ -183,6 +186,14 @@ def test_matched_abba_under_simulated_allocation_pressure(sources, budget):
             assert max(widths) == 2 and max(chunks) <= 256
             assert [r[-2][1] for r in responses] == [1, 2, 3, 4]
             assert all(r[-1] is None for r in responses)
+
+
+def test_budget_keeps_detokenization_on_the_consumer(sources, budget):
+    responses, _, _ = run_worker(sources[1], budget, [4096, 32768])
+    for result in responses:
+        assert result[0]._detokenizer is not None
+        assert result[-2][0] == ""  # Worker queues token IDs, not decoded text.
+        assert result[-1] is None
 
 
 def test_queued_waves_survive_an_allocation_failure(sources, budget):

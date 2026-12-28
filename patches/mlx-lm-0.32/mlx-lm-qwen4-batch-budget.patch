@@ -156,8 +156,8 @@
                      stop_sequences, text_sm = self._make_state_machine(
                          self.model_provider.model_key,
 @@ -1448,6 +1546,7 @@
+                         "ctx": ctx,
                          "rqueue": rqueue,
-                         "detokenizer": current_tokenizer.detokenizer,
                          "segment_types": segment_types[::-1],
 +                        "context_tokens": context,
                          "top_logprobs": args.top_logprobs,
