@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""G42: compare direct file I/O on the same M6 Mac mini's internal SSD.
+
+Run from a checkout with the same fio 3.x release on both systems. Drain
+serving/benchmark workloads first. Use new output directories:
+
+  # macOS 27.2.1; copy the entire directory to the Linux boot
+  bench/nvme-fio-parity --out mac
+  # Linux: measure and compare, or capture separately with just --out linux
+  bench/nvme-fio-parity --baseline mac --out result
+  # Replay two captures without running fio (any host)
+  bench/nvme-fio-parity --baseline mac --linux linux --out result
+
+Only a disposable 2 GiB file is used, never a block device. Each write job
+can overwrite that file many times. Exit 0: capture succeeded or all four
+rates reached 112.3%; 1: measured miss; 2: invalid input or failed run.
+"""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import math
+import os
+import platform
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from decimal import Decimal
+from pathlib import Path
+
+MACOS = "27.2.1"
+LOCKS = ("/tmp/m1-gpu.lock", "/tmp/m6-gpu.lock")
+TARGET = Decimal("112.3")
+GLOBAL = {
+    "filename": "payload",
+    "size": "2g",
+    "ioengine": "psync",
+    "iodepth": "1",
+    "numjobs": "1",
+    "direct": "1",
+    "thread": "1",
+    "fallocate": "none",
+    "randseed": "42",
+}
+TIMED = {"stonewall": "", "time_based": "", "runtime": "10", "ramp_time": "2"}
+JOBS = [
+    {"name": "prepare", "rw": "write", "bs": "1m", "end_fsync": "1"},
+    {"name": "seq-read", "rw": "read", "bs": "1m", **TIMED},
+    {"name": "seq-write", "rw": "write", "bs": "1m", "end_fsync": "1", **TIMED},
+    {"name": "rand-read", "rw": "randread", "bs": "4k", **TIMED},
+    {"name": "rand-write", "rw": "randwrite", "bs": "4k", "end_fsync": "1", **TIMED},
+]
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def command(*args):
+    return subprocess.check_output(args, timeout=10).decode().strip()
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def mac_disk(work):
+    # A volume on a synthesized APFS container is not itself the physical disk.
+    def info(device):
+        return plistlib.loads(
+            subprocess.check_output(["diskutil", "info", "-plist", device], timeout=10)
+        )
+
+    volume = info(command("df", "-P", work).splitlines()[-1].split()[0])
+    stores = volume["APFSPhysicalStores"]
+    require(len(stores) == 1, "expected a single APFS physical store")
+    store = info(stores[0]["APFSPhysicalStore"])
+    disk = info(store["ParentWholeDisk"])
+    require(
+        disk["Internal"]
+        and disk["SolidState"]
+        and disk["BusProtocol"] in ("Apple Fabric", "PCI-Express"),
+        "work directory must be on internal Apple NVMe",
+    )
+    return disk["MediaName"].strip()
+
+
+def identify(work):
+    system = platform.system()
+    if system == "Darwin":
+        version = command("sw_vers", "-productVersion")
+        require(version == MACOS, f"need macOS {MACOS}, got {version}")
+        require(command("sysctl", "-n", "hw.model") == "Mac18,5", "need M6 Mac mini")
+        tree = subprocess.check_output(
+            ["ioreg", "-a", "-r", "-d", "1", "-c", "IOPlatformExpertDevice"], timeout=10
+        )
+        serial = plistlib.loads(tree)[0]["IOPlatformSerialNumber"]
+        disk = mac_disk(work)
+        fs = "apfs"
+    else:
+        require(system == "Linux" and platform.machine() == "aarch64", "need M6 Mac mini")
+        dt = Path("/proc/device-tree")
+        compatible = (dt / "compatible").read_bytes().split(b"\0")
+        require({b"apple,j873g", b"apple,t8152"}.issubset(compatible), "need M6 Mac mini")
+        serial = (dt / "serial-number").read_text().rstrip("\0")
+        source, fs = command("findmnt", "-n", "-o", "SOURCE,FSTYPE", "-T", work).split()
+        nvme = Path("/sys/class/nvme/nvme0")
+        require(
+            re.fullmatch(r"/dev/nvme0n1p\d+", source.split("[")[0])
+            and (nvme / "transport").read_text().strip() == "apple-nvme",
+            "work directory must be on internal Apple NVMe",
+        )
+        disk = (nvme / "model").read_text().strip()
+        version = platform.release()
+    require(serial.strip() and disk.startswith("APPLE SSD "), "missing Mac or SSD identity")
+    # Match physical machines across boots without including a serial in receipts.
+    return {
+        "os": system,
+        "version": version,
+        "kernel": platform.release(),
+        "model": "M6 Mac mini",
+        "machine_sha256": digest(b"G42:" + serial.strip().encode()),
+        "ssd": disk,
+        "filesystem": fs,
+    }
+
+
+def fio_command():
+    args = ["fio", "--output-format=json"]
+    for options in [GLOBAL, *JOBS]:
+        for key, value in options.items():
+            args.append(f"--{key}={value}" if value else f"--{key}")
+    return args
+
+
+def server_activity():
+    # A drained server can remain resident. Reject CPU activity or a restart
+    # across the settle/measurement window; never publish process listings.
+    activity = {}
+    for line in command("ps", "-axo", "pid=,time=,comm=").splitlines():
+        pid, cpu_time, exe = line.split(None, 2)
+        name = Path(exe).name
+        require(name not in ("fio", "llama-bench"), "another benchmark is running")
+        if name in ("llama-server", "ollama", "mlx_lm.server"):
+            activity[pid] = cpu_time
+    return activity
+
+
+def nvme_temperature():
+    sensors = Path("/sys/class/nvme/nvme0").glob("hwmon*/temp1_input")
+    return next((int(p.read_text()) / 1000 for p in sensors), None)
+
+
+def capture(work, commit, baseline):
+    host = identify(work)
+    if baseline:
+        match_hosts(baseline, host)
+    version = command("fio", "--version")
+    require(re.fullmatch(r"fio-3\.\d+", version), "need Flexible I/O Tester 3.x")
+    if baseline:
+        require(version == baseline["fio_version"], "fio versions differ")
+    if not commit:
+        commit = command("git", "-C", Path(__file__).resolve().parent, "rev-parse", "HEAD")
+    require(re.fullmatch(r"[0-9a-f]{40}", commit), "need a full source commit")
+    require(shutil.disk_usage(work).free >= 4 * 2**30, "need 4 GiB free in work directory")
+    meta = dict(
+        **host,
+        commit=commit,
+        script_sha256=digest(Path(__file__).read_bytes()),
+        fio_version=version,
+        fio_sha256=digest(Path(shutil.which("fio")).read_bytes()),
+        command=fio_command(),
+        idle_seconds=10,
+    )
+    with contextlib.ExitStack() as stack:
+        for lock in LOCKS:
+            fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            stack.callback(os.close, fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        idle = server_activity()
+        directory = stack.enter_context(tempfile.TemporaryDirectory(prefix="g42-", dir=work))
+        payload = Path(directory) / GLOBAL["filename"]
+        payload.touch(exist_ok=False)
+        if host["filesystem"] == "btrfs":
+            # Avoid compressed extents and buffered fallback for checksummed writes.
+            command("chattr", "+C", payload)
+        time.sleep(meta["idle_seconds"])
+        require(server_activity() == idle, "server active during settle")
+        meta["nvme_celsius_before"] = nvme_temperature()
+        raw = subprocess.check_output(meta["command"], cwd=directory, timeout=180)
+        meta["nvme_celsius_after"] = nvme_temperature()
+        require(server_activity() == idle, "server active during fio")
+    meta["raw_sha256"] = digest(raw)
+    return Capture(meta, raw)
+
+
+def match_hosts(mac, linux):
+    require(mac["os"] == "Darwin" and mac["version"] == MACOS, f"need macOS {MACOS} baseline")
+    require(linux["os"] == "Linux", "candidate must be Linux")
+    for field in ("machine_sha256", "ssd"):
+        require(mac[field] == linux[field], f"different M6 mini or SSD ({field})")
+
+
+def rates(meta, raw):
+    """Recompute from the attached fio output, never a saved summary."""
+    require(meta["raw_sha256"] == digest(raw), "fio attachment SHA-256 mismatch")
+    require(
+        meta["model"] == "M6 Mac mini"
+        and str(meta["ssd"]).startswith("APPLE SSD ")
+        and re.fullmatch(r"[0-9a-f]{64}", meta["machine_sha256"]),
+        "invalid device identity",
+    )
+    require(
+        re.fullmatch(r"[0-9a-f]{40}", meta["commit"])
+        and re.fullmatch(r"fio-3\.\d+", meta["fio_version"]),
+        "missing provenance",
+    )
+    require(
+        meta["command"] == fio_command() and meta["idle_seconds"] == 10,
+        "different measurement procedure",
+    )
+    data = json.loads(raw)
+    require(
+        data["fio version"] == meta["fio_version"] and data["global options"] == GLOBAL,
+        "fio version or global options mismatch",
+    )
+    require(len(data["jobs"]) == len(JOBS), "incomplete or extra fio jobs")
+    result = {}
+    for job, expected in zip(data["jobs"], JOBS):
+        name = expected["name"]
+        require(
+            job["jobname"] == name and job["job options"] == expected, f"{name}: wrong job or options"
+        )
+        require(job["error"] == 0, f"{name}: fio error {job['error']}")
+        stats = job["read" if expected["rw"].endswith("read") else "write"]
+        if name == "prepare":
+            require(stats["io_bytes"] == 2 * 2**30, "incomplete file preparation")
+            continue
+        require(
+            type(stats["runtime"]) is int
+            and stats["runtime"] >= int(TIMED["runtime"]) * 1000
+            and type(stats["io_bytes"]) is int
+            and stats["io_bytes"] > 0,
+            f"{name}: short run",
+        )
+        metric = "bw_bytes" if expected["bs"] == "1m" else "iops"
+        value = stats[metric]
+        require(
+            type(value) in (int, float) and math.isfinite(value) and value > 0,
+            f"{name}: invalid {metric}",
+        )
+        result[name] = (metric, value)
+    return result
+
+
+class Capture:
+    def __init__(self, meta, raw):
+        self.meta = meta
+        self.raw = raw
+        self.rates = rates(meta, raw)
+
+    @classmethod
+    def load(cls, directory, side):
+        meta = json.loads((directory / f"{side}.json").read_bytes())
+        return cls(meta, (directory / f"{side}.fio.json").read_bytes())
+
+    def save(self, directory, side):
+        (directory / f"{side}.fio.json").write_bytes(self.raw)
+        (directory / f"{side}.json").write_text(json.dumps(self.meta, indent=2) + "\n")
+
+
+def compare(mac, linux):
+    match_hosts(mac.meta, linux.meta)
+    require(mac.meta["fio_version"] == linux.meta["fio_version"], "fio versions differ")
+    rows = {}
+    for name, (metric, baseline) in mac.rates.items():
+        candidate = linux.rates[name][1]
+        # Do not round up a near miss for the gate.
+        numerator = Decimal(str(candidate)) * 100
+        denominator = Decimal(str(baseline))
+        rows[name] = {
+            "metric": metric,
+            "macos": baseline,
+            "linux": candidate,
+            "percent": float(numerator / denominator),
+            "passed": numerator >= TARGET * denominator,
+        }
+    return {
+        "goal": "G42",
+        "target_percent": float(TARGET),
+        "macos_version": MACOS,
+        "passed": all(row["passed"] for row in rows.values()),
+        "results": rows,
+        "attachments": {
+            side: {
+                "metadata": f"{side}.json",
+                "raw": f"{side}.fio.json",
+                "sha256": run.meta["raw_sha256"],
+            }
+            for side, run in (("macos", mac), ("linux", linux))
+        },
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--out", type=Path, required=True, help="new capture or receipt directory")
+    parser.add_argument("--baseline", type=Path, help="macOS 27.2.1 capture directory")
+    parser.add_argument("--linux", type=Path, help="replay a Linux capture instead of running fio")
+    parser.add_argument(
+        "--work-dir", type=Path, default=Path.home(), help="scratch parent on internal SSD"
+    )
+    parser.add_argument("--commit", help="source commit when running a copy outside git")
+    args = parser.parse_args()
+    if args.linux and not args.baseline:
+        parser.error("--linux requires --baseline")
+    try:
+        require(not args.out.exists(), "output directory already exists")
+        mac = Capture.load(args.baseline, "macos") if args.baseline else None
+        if args.linux:
+            run = Capture.load(args.linux, "linux")
+        else:
+            run = capture(args.work_dir.resolve(strict=True), args.commit, mac.meta if mac else None)
+        receipt = compare(mac, run) if mac else None
+        args.out.mkdir(parents=True)
+        side = "linux" if run.meta["os"] == "Linux" else "macos"
+        run.save(args.out, side)
+        if not receipt:
+            print(f"Captured {side} in {args.out}; no comparison performed.")
+            return 0
+        mac.save(args.out, "macos")
+        text = json.dumps(receipt, indent=2, allow_nan=False)
+        (args.out / "receipt.json").write_text(text + "\n")
+        print(text)
+        return 0 if receipt["passed"] else 1
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        subprocess.SubprocessError,
+        plistlib.InvalidFileException,
+    ) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
