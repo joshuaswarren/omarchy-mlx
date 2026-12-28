@@ -489,6 +489,7 @@ def adapt(package: Path, output: Path, identity: dict) -> dict:
     tensor_lists["output"] = physical_outputs
     expected_intermediates = set(intermediates)
     actual_intermediates = set()
+    embedded_weight = False
     for name, tensor in tensors.items():
         where = f"compiler manifest tensors.{name}"
         if not isinstance(name, str) or not name or not isinstance(tensor, dict):
@@ -500,10 +501,35 @@ def adapt(package: Path, output: Path, identity: dict) -> dict:
                        {"accumulation", "aliasOf", "dtype", "logicalBytes",
                         "role", "shape"}, where)
         role = tensor["role"]
-        if role not in ROLES:
-            fail(f"{where}.role '{role}' is unsupported")
         tensor_shape = shape(tensor["shape"], f"{where}.shape")
         byte_size = unsigned(tensor["logicalBytes"], f"{where}.logicalBytes", positive=True)
+        if role == "constant":
+            # The H13 matvec encoder folds the FP16 matrix into its task
+            # stream. It is not a worker surface or a constantInputs binding.
+            program = programs[0]
+            if (embedded_weight or len(programs) != 1 or program["operation"] != "matmul"
+                    or program["encoder"] != "apple-parity-matvec"
+                    or len(program["inputs"]) != 1 or len(program["outputs"]) != 1
+                    or name in inferred or "aliasOf" in tensor or "accumulation" in tensor):
+                fail(f"{where} is not a single embedded FP16 matmul weight")
+            x, y = program["inputs"][0], program["outputs"][0]
+            offset = unsigned(program["constantOffset"], f"{where}.constantOffset")
+            with (package / program["file"]).open("rb") as stream:
+                header = stream.read(32)
+            if (tensor.get("dtype", "float16") != "float16"
+                    or x["dtype"] != "float16" or y["dtype"] != "float16"
+                    or x["shape"][:-1] != y["shape"][:-1]
+                    or tensor_shape != [y["shape"][-1], x["shape"][-1]]
+                    or byte_size != 2 * product(tensor_shape)
+                    or byte_size != unsigned(program["constantBytes"], f"{where}.constantBytes")
+                    or byte_size != int.from_bytes(header[24:32], "little")
+                    or offset + byte_size != int.from_bytes(header[:8], "little")
+                    or _ANEC_PAYLOAD_OFFSET + offset + byte_size != program["bytes"]):
+                fail(f"{where} does not match the embedded FP16 matmul payload")
+            embedded_weight = True
+            continue
+        if role not in ROLES:
+            fail(f"{where}.role '{role}' is unsupported")
         if role == "output" and name not in physical_by_name:
             if not isinstance(tensor.get("aliasOf"), str) or not tensor["aliasOf"]:
                 fail(f"{where} is neither a physical output nor an explicit alias")

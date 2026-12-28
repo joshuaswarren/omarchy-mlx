@@ -180,6 +180,39 @@ class AdapterTest(unittest.TestCase):
         (package / "manifest.json").write_text(json.dumps(manifest, indent=2))
         return package
 
+    def test_embedded_matvec_weight_is_not_a_runtime_surface(self):
+        with tempfile.TemporaryDirectory() as directory:
+            package = self._build_reverse_fixture(
+                directory, manifest_input_index=4, manifest_output_index=5)
+            path = package / "manifest.json"
+            source = json.loads(path.read_text())
+            program = source["programs"][0]
+            program.update(operation="matmul", encoder="apple-parity-matvec",
+                           constantOffset=8192, constantBytes=8192)
+            for role in ("inputs", "outputs"):
+                program[role][0]["shape"] = [1, 64]
+            with (package / "model.anec").open("r+b") as stream:
+                stream.seek(24)
+                stream.write(struct.pack("<Q", 8192))
+            source["tensors"]["w"] = {
+                "role": "constant", "logicalBytes": 8192, "shape": [64, 64]}
+            path.write_text(json.dumps(source))
+            emitted = ADAPTER.adapt(package, Path(directory) / "bundle", IDENTITY)
+            self.assertEqual([v["name"] for v in emitted["inputs"]], ["a"])
+            self.assertEqual([v["name"] for v in emitted["outputs"]], ["y"])
+            for key, value in (("constantOffset", program["bytes"]),
+                               ("constantBytes", 8190), ("operation", "add")):
+                original = program[key]
+                program[key] = value
+                path.write_text(json.dumps(source))
+                with self.assertRaisesRegex(ADAPTER.AdapterError, "embedded FP16"):
+                    ADAPTER.adapt(package, Path(directory) / "bad", IDENTITY)
+                program[key] = original
+            source["tensors"]["a"] = source["tensors"].pop("w")
+            path.write_text(json.dumps(source))
+            with self.assertRaisesRegex(ADAPTER.AdapterError, "embedded FP16"):
+                ADAPTER.adapt(package, Path(directory) / "bad", IDENTITY)
+
     def test_derived_reverse_map_rejects_a_positional_declaration(self):
         with tempfile.TemporaryDirectory() as directory:
             package = self._build_reverse_fixture(
