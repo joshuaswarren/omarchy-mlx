@@ -63,6 +63,7 @@
 #include "mlx/ops.h"
 #include "mlx/scheduler.h"
 #include "mlx/stream.h"
+#include "mlx/transforms.h"
 
 using namespace mlx::core;
 
@@ -4086,6 +4087,47 @@ TEST_CASE("a watchdog throw unwinds cleanly through process teardown") {
   CHECK_MESSAGE(
       r.code == 0,
       "child watchdog_teardown scenario failed with code " << r.code);
+}
+
+TEST_CASE("one storage descriptor write spans exactly the supplied bindings") {
+  using namespace mlx::core::omarchy;
+  std::array<ComputeBinding, kComputeBindingBudget> bindings{};
+  std::array<VkDescriptorBufferInfo, kComputeBindingBudget> info;
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    bindings[i] = {VkBuffer(i + 1), 16 * i, 32 + i};
+  }
+  for (size_t n = 1; n <= bindings.size(); ++n) {
+    auto set = VkDescriptorSet(n);
+    auto write = storage_buffer_write({bindings.data(), n}, set, info);
+    CHECK(write.dstSet == set);
+    CHECK(write.dstBinding == 0);
+    CHECK(write.dstArrayElement == 0);
+    CHECK(write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    REQUIRE(write.descriptorCount == n);
+    REQUIRE(write.pBufferInfo == info.data());
+    for (size_t i = 0; i < n; ++i) {
+      CHECK(info[i].buffer == bindings[i].buffer);
+      CHECK(info[i].offset == bindings[i].offset);
+      CHECK(info[i].range == bindings[i].range);
+    }
+  }
+}
+
+TEST_CASE("successive storage descriptor writes preserve every selected bit") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  auto mask = array({true, false}, bool_);
+  auto x = array({0x80000000u, 0xffffffffu}, uint32);
+  auto y = array({0x12345678u, 0x7fc00001u}, uint32);
+  auto first = where(mask, x, y, Device::gpu);
+  auto second = where(mask, y, x, Device::gpu);
+  eval(first, second);
+  CHECK(first.data<uint32_t>()[0] == 0x80000000u);
+  CHECK(first.data<uint32_t>()[1] == 0x7fc00001u);
+  CHECK(second.data<uint32_t>()[0] == 0x12345678u);
+  CHECK(second.data<uint32_t>()[1] == 0xffffffffu);
 }
 
 TEST_CASE("tensor ops dispatch on Vulkan and never silently on CPU") {
