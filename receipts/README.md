@@ -922,6 +922,7 @@ see docs for the repo's receipt standard.
 - [2026-12-24-inkling2-oq4e-mtp-m5-abba](2026-12-24-inkling2-oq4e-mtp-m5-abba/) — Inkling-2-Mini oQ4e-mtp: M5 Max (G17C) greedy verify + ABBA decode
 - [2026-12-27-qmm-hc-inject-fold](2026-12-27-qmm-hc-inject-fold/) — Qwen4 decode: output projection + HcInject in one dispatch, and the in-place KV window crash
 - [2026-12-27-squawk5049-g13g-vulkan-vs-metal-card](2026-12-27-squawk5049-g13g-vulkan-vs-metal-card/) — 13-inch M1: Vulkan card cell against the macOS Metal cells (2026-12-27)
+- [2026-12-27-g25-moe-mixed-quant-pass](2026-12-27-g25-moe-mixed-quant-pass/) — G25: per-expert mixed-precision (4/8-bit) quantization pass for MoE blocks
 - [2026-12-27-m5-max-nax-decode-prefill](2026-12-27-m5-max-nax-decode-prefill/) — M5 Max MLX/NAX decode + prefill harness: 47.3 tok/s decode, 200/426 tok/s prefill on the installed release wheel, NAX prefill kernels verified
 - [2026-12-29-nax-ane-ci-receipt](2026-12-29-nax-ane-ci-receipt/) — MLX/NAX + ANE decode/prefill receipt in CI: assembler, gate (exit 2 receipt missing, 3 malformed, 4 ANE not default-enabled) and the synthetic self-test receipt
 - [r98-kv-footprint](r98-kv-footprint/) — R98: KV-cache memory footprint per ctx, Qwen3-4B-Instruct-2507-4bit
