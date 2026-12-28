@@ -15,6 +15,14 @@ the pressure has fallen ``HYSTERESIS`` under the threshold, so a reading that
 sits on the threshold cannot flip the batch back and forth. The loop senses
 at most once per ``SAMPLE_INTERVAL_S`` however often the server asks, so a
 decode loop that asks on every step pays one sensor read per second.
+
+``BatchGovernor`` also reports a *sustained* governor state, not a single
+hot reading: ``thermal_pressure_event`` fires once the die has held over the
+threshold for ``SUSTAINED_SECONDS`` and stays fired until the pressure stands
+down through the hysteresis band. That event is what NeuralSplice's admission
+gate reads: it decides whether to keep admitting work to this host, so it
+needs the sustained answer and the ``batch_size_multiplier`` the loop is
+actually running at, not a momentary sample that a single warm step produces.
 """
 
 from __future__ import annotations
@@ -51,6 +59,15 @@ MIN_BATCH_REDUCTION = 0.2
 HYSTERESIS = 0.1
 # The loop senses at most this often, whatever the caller's pace.
 SAMPLE_INTERVAL_S = 1.0
+# A single hot reading is a warm step, not a throttle: the die's thermal mass
+# means one over-threshold sample says nothing about sustained state. The
+# governor reports the sustained event only after it has held over the
+# threshold this long without a dip through the hysteresis band.
+SUSTAINED_SECONDS = 5.0
+# The event name the NeuralSplice admission gate reads on the serve loop's
+# event stream. One line per transition, never per reading: an admission gate
+# that counted readings would see a burst of identical events.
+THERMAL_PRESSURE_EVENT = "thermal_pressure"
 
 
 @dataclass(frozen=True)
@@ -141,13 +158,60 @@ class GovernorDecision:
     ``queueing`` is set while the SoC is over the threshold: a request that
     would take the batch past ``batch_size`` waits in the queue instead of
     being admitted. A size is None when the server was launched without one
-    and mlx-lm keeps its own choice."""
+    and mlx-lm keeps its own choice.
+
+    ``admitted_batch_size`` is the decode batch the server was launched with,
+    kept so the decision can state the ``batch_size_multiplier`` it runs at
+    without a caller re-deriving the admitted size. It is None only when no
+    batch was ever admitted."""
 
     batch_size: int | None
     prefill_batch_size: int | None
     prefill_step: int | None
     queueing: bool
     sample: ThermalSample
+    admitted_batch_size: int | None = None
+
+    @property
+    def batch_size_multiplier(self) -> float:
+        """The decode batch this decision runs, as a fraction of the admitted
+        one: 1.0 when the loop is at its launched size (cool, or a hot server
+        with nothing to cut). It is a ratio of sizes the loop really runs, so
+        a one-request server that cannot shrink reports 1.0, not a cut it
+        never made."""
+        if self.admitted_batch_size and self.batch_size is not None:
+            return self.batch_size / self.admitted_batch_size
+        return 1.0
+
+
+def thermal_pressure_event(decision: GovernorDecision, *, state: str,
+                           held_seconds: float) -> dict:
+    """The payload the NeuralSplice admission gate reads for one transition.
+
+    ``state`` is ``"sustained"`` when the die has held over the threshold for
+    ``SUSTAINED_SECONDS`` and ``"nominal"`` when it has stood down through the
+    hysteresis band. ``batch_size_multiplier`` is the fraction of the admitted
+    decode batch the loop is running at, which is what the gate sizes its own
+    admission against: a 0.5 says this host is taking half the work it
+    launched with. Every size is reported twice, governed and admitted, so the
+    gate can see the cut rather than a ratio it has to trust.
+    """
+    sample = decision.sample
+    return {
+        "event": THERMAL_PRESSURE_EVENT,
+        "state": state,
+        "pressure": sample.pressure,
+        "temp_c": sample.temp_c,
+        "sensor": sample.sensor,
+        "fan_rpm": sample.fan_rpm,
+        "batch_size_multiplier": decision.batch_size_multiplier,
+        "batch_size": decision.batch_size,
+        "admitted_batch_size": decision.admitted_batch_size,
+        "prefill_batch_size": decision.prefill_batch_size,
+        "prefill_step": decision.prefill_step,
+        "queueing": decision.queueing,
+        "held_seconds": held_seconds,
+    }
 
 
 class BatchGovernor:
@@ -158,22 +222,39 @@ class BatchGovernor:
     turn of the loop: a fresh reading at most once per interval, then the
     decision for the pressure it holds. Safe to call from the generation
     thread and from /health at once.
+
+    ``observe`` also reports the *sustained* state to ``emit`` (the serve
+    loop's event stream). It fires one ``thermal_pressure`` event when the
+    die has held over the threshold for ``sustained_seconds`` and one more
+    when it stands down, never one per reading. A reading that dips through
+    the hysteresis band before the hold elapses restarts the clock, so a job
+    that loads and then idles does not report a throttle it never sustained.
     """
 
     def __init__(self, *, threshold: float = PRESSURE_THRESHOLD,
                  hysteresis: float = HYSTERESIS, interval: float | None = None,
                  sample: Callable[[], ThermalSample] | None = None,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 emit: Callable[[dict], None] | None = None,
+                 sustained_seconds: float | None = None) -> None:
         self.threshold = threshold
         self.hysteresis = hysteresis
         # None follows the module's SAMPLE_INTERVAL_S at every turn.
         self.interval = interval
+        # None follows the module's SUSTAINED_SECONDS, read at construction.
+        self.sustained_seconds = (SUSTAINED_SECONDS if sustained_seconds is None
+                                  else sustained_seconds)
         self._sample = sample
+        self._emit = emit
         self._clock = clock
         self._admitted: dict[str, int | None] = {
             "batch_size": None, "prefill_batch_size": None, "prefill_step": None}
         self._sensed_at: float | None = None
         self._hot = False
+        # First moment of the current over-threshold run, None while not hot.
+        self._hot_since: float | None = None
+        # Whether the sustained event is currently published to ``emit``.
+        self._sustained = False
         self._decision = self._decide(UNSENSED, False)
         self._lock = threading.Lock()
 
@@ -192,10 +273,12 @@ class BatchGovernor:
             self._decision = self._decide(self._decision.sample, self._hot)
 
     def observe(self) -> GovernorDecision:
-        """One turn of the loop: sense if the reading is due, then decide."""
+        """One turn of the loop: sense if the reading is due, then decide and
+        report the sustained state to ``emit`` when it changes."""
         with self._lock:
             now = self._clock()
             interval = SAMPLE_INTERVAL_S if self.interval is None else self.interval
+            transition = None
             if self._sensed_at is None or now - self._sensed_at >= interval:
                 reading = (self._sample or read_sample)()
                 self._sensed_at = now
@@ -204,17 +287,66 @@ class BatchGovernor:
                 else:
                     self._hot = reading.pressure > self.threshold
                 self._decision = self._decide(reading, self._hot)
-            return self._decision
+                transition = self._track_sustained(now, self._decision)
+            decision = self._decision
+        # The sink writes a stream; it runs outside the lock so a slow reader
+        # cannot stall the decode loop the governor is asked from. The
+        # transition carries the decision it was made from, so a concurrent
+        # admit between the unlock and the write cannot change what it reports.
+        if transition is not None:
+            state, held, from_decision = transition
+            self._publish(from_decision, state, held)
+        return decision
+
+    def _track_sustained(self, now: float,
+                         decision: GovernorDecision) -> tuple[str, float, GovernorDecision] | None:
+        """Advance the sustained-state clock; return the transition, if any.
+
+        The sustained state is the die staying hot, not the instantaneous hot
+        flag: a dip through the hysteresis band ends the run and restarts the
+        clock, and only a run that reaches ``sustained_seconds`` publishes.
+
+        Nothing publishes before a batch is admitted: the event states the
+        multiplier the loop runs at, and the real 0.31.3 loop polls for a
+        request before it builds the batch, so the first turns of a hot run
+        have no size to report. The clock still starts at the first hot turn,
+        so the event fires on the first turn a batch exists.
+        """
+        if not self._hot:
+            self._hot_since = None
+            if self._sustained:
+                self._sustained = False
+                return ("nominal", 0.0, decision)
+            return None
+        if self._hot_since is None:
+            self._hot_since = now
+        held = now - self._hot_since
+        if (not self._sustained and held >= self.sustained_seconds
+                and decision.admitted_batch_size is not None):
+            self._sustained = True
+            return ("sustained", held, decision)
+        return None
+
+    def _publish(self, decision: GovernorDecision, state: str,
+                 held_seconds: float) -> None:
+        if self._emit is None:
+            return
+        try:
+            self._emit(thermal_pressure_event(decision, state=state,
+                                              held_seconds=held_seconds))
+        except Exception:  # pragma: no cover - an event sink must never break decode
+            pass
 
     def _decide(self, reading: ThermalSample, hot: bool) -> GovernorDecision:
         admitted = self._admitted
         if not hot:
             return GovernorDecision(admitted["batch_size"], admitted["prefill_batch_size"],
-                                     admitted["prefill_step"], False, reading)
+                                    admitted["prefill_step"], False, reading,
+                                    admitted["batch_size"])
         step = admitted["prefill_step"]
         return GovernorDecision(
             None if admitted["batch_size"] is None else batch_cap(admitted["batch_size"]),
             None if admitted["prefill_batch_size"] is None
             else batch_cap(admitted["prefill_batch_size"]),
             None if step is None else half_step(step),
-            True, reading)
+            True, reading, admitted["batch_size"])
