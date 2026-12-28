@@ -1,0 +1,14 @@
+{
+  "synthetic": true,
+  "chip": "M4",
+  "categories": {
+    "HW Video Decode": 50,
+    "HW Video Encode": 15,
+    "CPU Single Core": 10,
+    "CPU Multi Core": 30,
+    "GPU Compute": 80,
+    "Memory Bandwidth": 24,
+    "Disk Read": 100,
+    "Disk Write": 40
+  }
+}

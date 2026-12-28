@@ -1,0 +1,14 @@
+{
+  "synthetic": true,
+  "chip": "M5 Max",
+  "categories": {
+    "CPU Single Core": 10,
+    "CPU Multi Core": 60,
+    "GPU Compute": 120,
+    "Memory Bandwidth": 30,
+    "Disk Read": 110,
+    "Disk Write": 50,
+    "HW Video Encode": 45,
+    "HW Video Decode": 139.4
+  }
+}
