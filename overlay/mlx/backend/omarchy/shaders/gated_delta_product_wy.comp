@@ -113,14 +113,17 @@ float bf16_word_hi(uint word) {
   return uintBitsToFloat(word & 0xffff0000u);
 }
 
+uint bf16_pack_lane(float value) {
+  uint bits = floatBitsToUint(value);
+  uint upper = bits >> 16u;
+  // Keep signed infinities exact. Quiet NaNs even if truncation drops
+  // every payload bit, and never round a NaN through the sign bit.
+  if ((bits & 0x7fffffffu) > 0x7f800000u) return upper | 0x40u;
+  return (bits + 0x7fffu + (upper & 1u)) >> 16u;
+}
+
 uint bf16_pack(float lo, float hi) {
-  uint lb = floatBitsToUint(lo);
-  uint hb = floatBitsToUint(hi);
-  if ((lb & 0x7fff0000u) == 0x7f800000u) lb = (lb & 0xffff0000u) | 0x40u;
-  else lb = (lb + 0x7fffu + ((lb >> 16) & 1u)) >> 16;
-  if ((hb & 0x7fff0000u) == 0x7f800000u) hb = (hb & 0xffff0000u) | 0x40u;
-  else hb = (hb + 0x7fffu + ((hb >> 16) & 1u)) >> 16;
-  return (hb << 16) | (lb & 0xffffu);
+  return (bf16_pack_lane(hi) << 16u) | bf16_pack_lane(lo);
 }
 
 float load_beta(uint idx) {

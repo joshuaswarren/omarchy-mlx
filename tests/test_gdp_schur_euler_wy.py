@@ -292,6 +292,43 @@ def test_gdp_schur_euler_wy_parity_shapes_and_edges() -> None:
         assert max_h <= 1e-4, f"case {(T, Dk, Dv, mode)}: max_h={max_h}"
 
 
+def test_bf16_pack_special_values() -> None:
+    """Constant-fold the actual shader packer, not a Python reimplementation."""
+    glslc = shutil.which("glslc")
+    if not glslc:
+        import pytest
+        pytest.skip("needs glslc to evaluate the GLSL packer")
+
+    # Both signs in each lane. A signaling NaN with only the low bit set
+    # would truncate to infinity unless the BF16 quiet bit is set.
+    cases = [
+        (0x7F800000, 0xFF800000, 0xFF807F80),
+        (0xFF800000, 0x7F800000, 0x7F80FF80),
+        (0x7F800001, 0xFF800001, 0xFFC07FC0),
+        (0xFF800001, 0x7F800001, 0x7FC0FFC0),
+        (0x7FFFFFFF, 0xFFFFFFFF, 0xFFFF7FFF),
+        (0x3F808000, 0x3F818000, 0x3F823F80),  # ties to even
+    ]
+    src = SHADER.read_text()
+    packer = src[src.index("uint bf16_pack"):src.index("float load_beta")]
+    stores = "\n".join(
+        f"words[{i}] = bf16_pack(uintBitsToFloat({lo}u), uintBitsToFloat({hi}u));"
+        for i, (lo, hi, _) in enumerate(cases)
+    )
+    probe = f"""#version 450
+{packer}
+layout(binding=0) buffer Out {{ uint words[]; }};
+void main() {{ {stores} }}
+"""
+    asm = subprocess.run(
+        [glslc, "-O", "-S", "-fshader-stage=compute", "-o", "-", "-"],
+        input=probe, text=True, capture_output=True, check=True,
+    ).stdout
+    constants = dict(re.findall(r"(%\w+) = OpConstant %uint (\d+)", asm))
+    results = re.findall(r"OpStore %\w+ (%\w+)", asm)
+    assert [int(constants[r]) for r in results] == [word for _, _, word in cases]
+
+
 def test_lean_proof_and_shader_wiring_contracts() -> None:
     """Verify Lean 4 proof hygiene and backend shader registration contracts."""
     proof_src = LEAN_PROOF.read_text()
