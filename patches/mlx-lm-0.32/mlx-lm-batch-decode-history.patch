@@ -1,0 +1,23 @@
+# omarchy-mlx original, not an upstream backport. MLX-LM is MIT licensed.
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -1316,5 +1316,6 @@
+         self._next_tokens = inputs
+         self._next_logprobs = []
+-        self._token_context = [TokenBuffer(t) for t in tokens]
++        # Only logits processors read device token history.
++        self._token_context = [None] * len(tokens)
+         self._num_tokens = [0] * len(self.uids)
+         self._matchers = [ss.matcher() for ss in stop_sequences]
+@@ -1376,7 +1377,10 @@
+                 # Only sequences with processors need a context.
+                 processors = self.logits_processors[e] or ()
+                 if processors:
+-                    context = self._token_context[e].update_and_fetch(inputs[e : e + 1])
++                    history = self._token_context[e]
++                    if history is None:
++                        history = self._token_context[e] = TokenBuffer(self.tokens[e])
++                    context = history.update_and_fetch(inputs[e : e + 1])
+                     token_context.append(context)
+                     for processor in processors:
+                         sample_logits = processor(context, sample_logits)

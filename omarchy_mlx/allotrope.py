@@ -220,7 +220,8 @@ class AllotropeCache:
         self._pending: dict[tuple[int, str], mx.array] = {}
 
     def n_tokens(self, layer: int) -> int:
-        n = sum(p.n_tokens for p in self.vpt.pages(layer, "k"))
+        # update only stores full blocks; partial blocks stay in _pending.
+        n = len(self.vpt.pages(layer, "k")) * self.tokens_per_block
         pend = self._pending.get((layer, "k"))
         return n + (0 if pend is None else int(pend.shape[2]))
 
