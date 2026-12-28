@@ -1,0 +1,453 @@
+{
+  "date_utc": "2026-12-28",
+  "result": {
+    "benchmark": "vulkan_ane_crossover",
+    "decode_tps": [
+      110.74344901280244,
+      103.38052624742315,
+      100.16786083164482,
+      111.88655995110724,
+      111.12954511027276,
+      110.41108718326501,
+      104.69366430978981,
+      111.50148069872174,
+      107.09193695871154,
+      95.2146822027809,
+      109.22549935773529,
+      107.14646263328306
+    ],
+    "greedy_tps": [
+      103.61412058998935,
+      108.4980361211255,
+      102.45684190837413,
+      113.58715792963388,
+      111.89350409867217,
+      107.63532485273599,
+      96.08898450129873,
+      95.33446632487463,
+      110.5807777955761,
+      108.96139064807811,
+      101.07574249427093,
+      112.74296214037778
+    ],
+    "paired_speedup": 0.9362289281213059,
+    "vs_plain_greedy": 0.9777762903506524,
+    "exact_ids": true,
+    "ane_draft_fractions": [
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "gpu_waits_for_ane": 0,
+    "join_wait_ns": 0,
+    "passed": false,
+    "source_commit": "d3ec5e826549701b3a0cfba42cc76cefd6ed14c9"
+  },
+  "scope": "Experimental single-layer FP16 prompt-retrieval drafter, not a transformer drafter or general MLX partitioner. Vulkan performs suffix reduction and Q4 target verification. No default change.",
+  "host": "<M1 Max Linux host>",
+  "same_boot": true,
+  "identity": {
+    "kernel": "7.3.0-6-2-egpu-ARCH",
+    "device": "Apple M1 Max (G13C C0)",
+    "driver": "Mesa 26.3.0-devel (git-a47a8a6766), Borealis, derived from Honeykrisp",
+    "model": {
+      "model.safetensors": "0e86d9677e519323849eac1bc272caae88567a481ff188c431f70be543d9995f"
+    },
+    "config": "507a6701220524eb8b283425bf0856a9ae4f21f4052e563896ddd668994b1dc7",
+    "quantization": {
+      "group_size": 64,
+      "bits": 4
+    },
+    "target_code": "78498d60d2791e76f1e6cfd072e2a7cdcdbf1e983664378273c86699d4aee392",
+    "cache_code": "9d95da9b0ae7b09bf20cec572138f6b1e83e8c1dee942a4ffaed7c36675915c3",
+    "sdpa_tile": "4",
+    "prompt_ids": "a3700e84759ffb729fd1da399836fc6cac83a15c7b4491fb77e60924177bcd1d",
+    "projection": "3331561cab4500ef9bc7bd8d4825e61a8e0b6ab9227d76f693bad06c767ea9d5"
+  },
+  "firmware": {
+    "gpu_device_tree_version": "13.5.0",
+    "gpu_abi": "13.5.0",
+    "ane_driver": "0.5.15.be0e5dc",
+    "ane_driver_srcversion": "27CB175D095CDD6FCDC7D5E"
+  },
+  "model": "mlx-community/Qwen3-1.7B-4bit@3b1b1768f8f8cf8351c712464f906e86c2b8269e",
+  "projection": "16x2048 FP16 by 2048x2048 FP16 transposed, one resident H13 program; max calibration relative L2 0.01.",
+  "worker": {
+    "worker": "7290795a68958705c42b04c92dbd1cf1d20543512b77de3bbcebb02bc9729293",
+    "libane": "afaf5c88ef9dea9fb1519d4e684d82f6586c6146d21f2aa7c4b78fd18629c77e",
+    "compiler": "a8392e6961522455e18c4869e9831bbda0353c12",
+    "compiler_sha256": "8bb9228f1435435587c328e3ed3d14f31ec0b1de4624b13c73d68b5a571dadfc",
+    "bundle": {
+      "program-0.anec": "03d5d4872daba7ab6d9ad210ab65da68533050ea26808f308abc3ee25f089e1e",
+      "manifest.json": "8744fb23a1fe1a92b09722542a56095f05e3058c5fdfd3edf9dcc565270378a7"
+    }
+  },
+  "repro": {
+    "staged_source_tar_sha256": "fb3f20938070dfc7748ad24ab7f65ece54dcce88a707ad3aeed046047394bbe4",
+    "source": "git archive of the result.source_commit: ane-compiler.lock, scripts/{ab_dispatch_census,bench_decode,mlx_provenance,vulkan_ane_crossover}.py, overlay/tools/coreml/{ane_resident,bench_ane_overlap,draft_crossover}.py, overlay/tools/ane-export/{h13_package_to_bundle,bundle_payload_identity,draft_projection}.py. Staged without .git (harness=unknown); --source-commit supplies the revision.",
+    "setup": "Local paths replaced by shell variables. PYTHONPATH points to a directory containing only the shared mlx_lm package from interpreter B. Both wheels use the same packaged Borealis ICD. The H13 compiler runs with its GNUstep library directory on LD_LIBRARY_PATH.",
+    "command": "PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=$SHARED_LM LD_LIBRARY_PATH=$GNUSTEP_LIB MLX_DISABLE_COMPILE=1 MLX_OMARCHY_SDPA_G13C_BLK=4 VK_DRIVER_FILES=$ICD VK_ICD_FILENAMES=$ICD timeout 600 flock -n /tmp/m1-gpu.lock flock -n /var/tmp/ane-run.lock python3 scripts/vulkan_ane_crossover.py --model $SNAPSHOT --prompt scripts/bench_decode.py --gpu-python $PYTHON_A --gpu-commit 6d50a472c847884c7966fa119424c4772c767f1c --hybrid-python $PYTHON_B --hybrid-commit a04b33846edfc01966b4d8f6504986bac1bf1678 --compiler $MIL_HWXC --compiler-sha256 8bb9228f1435435587c328e3ed3d14f31ec0b1de4624b13c73d68b5a571dadfc --source-commit d3ec5e826549701b3a0cfba42cc76cefd6ed14c9 --tokens 64 --cycles 3",
+    "timing": "First 2048 prompt tokens; fresh process per leg, prefill separate. Each leg runs plain greedy and then retrieval decode, each with a fresh eight-step warmup and 64 timed tokens following the first prediction. Includes query staging, worker IPC, output copy, scoring, verification and KV rollback. No sleeps or fixed clocks; exclusive locks, idle preflight, monitor agx_stats temperature_raw before and after. Each ABBA cycle pairs adjacent AB and BA, reporting the median of six B/A ratios. Wheels differ so this is not an isolated kernel speedup.",
+    "quality": "Exact IDs, including first prediction, across every retrieval and plain greedy run. SHA-256 of the compact JSON integer list. Force full logits; pin long-context SDPA tile 4 on both wheels because their defaults gave different GPU-only IDs.",
+    "profile": "A = GPU-only retrieval and verification; B = measured crossover. Each completed FP16 projection counts once. ANE jobs, successful worker submits, and traces must agree. Worker time includes IPC. verify_ns is wall time from scheduling the worker to completed target evaluation, overlapping ANE work. A crossover stall is a worker future still unfinished when Vulkan verification returns; not a hardware-wide stall counter."
+  },
+  "builds": {
+    "A": {
+      "provenance": "provenance: mlx-omarchy 0.32.4.dev202612052121+6d50a472c mx=0.32.4.dev202612052121+6d50a472c verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:032e83b23cd32945 libmlx.so=sha256:0ac9b8e9fd56cc40",
+      "binary_sha256": {
+        "mlx.core extension": "032e83b23cd329450c56584622916f6de744f9c46236eccd4bf9cf4e4c088c87",
+        "mlx/lib/libmlx.so": "0ac9b8e9fd56cc40599fe4191be55ab72fe8bc8bebfaa2122e356c673b43bf16"
+      }
+    },
+    "B": {
+      "provenance": "provenance: mlx-omarchy 0.32.4.dev202612160536+a04b33846e mx=0.32.4.dev202612160536+a04b33846e verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:bb56eabc4725e0fe libmlx.so=sha256:f73b38312a8129cf",
+      "binary_sha256": {
+        "mlx.core extension": "bb56eabc4725e0fe7be9538460734491b1363d738a55215e5009672bf10502ce",
+        "mlx/lib/libmlx.so": "f73b38312a8129cf11ac7dfef0e10e62b53a94153aced9c5a67658ff12f0f37d"
+      }
+    }
+  },
+  "trace_control": "Separate untimed GDB runs of A and B resolved mlx::core::cpu::get_command_encoder(mlx::core::Stream) while libmlx was loaded: zero hits each; both exited normally.",
+  "recovery": "Subsequent process reopened Vulkan and the bounded ANE worker and completed decode. No worker failure, reset or reboot. No new device fault in the filtered kernel log.",
+  "legs": [
+    {
+      "arm": "A",
+      "stamp": "6d50a472c",
+      "decode_ns": 577912288,
+      "prefill_ns": 1310209204,
+      "greedy_ns": 617676429,
+      "vk_dispatches": 10620,
+      "agx_jobs": 164,
+      "agx_busy_ns": 71992498,
+      "ane_jobs": 0,
+      "ane_submits": 0,
+      "ane_busy_ns": 0,
+      "temperature_raw": [
+        41423,
+        8686
+      ],
+      "verified_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "greedy_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "projections": 54,
+      "ane_projections": 0
+    },
+    {
+      "arm": "B",
+      "stamp": "a04b33846e",
+      "decode_ns": 619072105,
+      "prefill_ns": 1334197902,
+      "greedy_ns": 589872428,
+      "vk_dispatches": 10688,
+      "agx_jobs": 228,
+      "agx_busy_ns": 72034122,
+      "ane_jobs": 54,
+      "ane_submits": 54,
+      "ane_busy_ns": 19007799,
+      "temperature_raw": [
+        44261,
+        18314
+      ],
+      "verified_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "greedy_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "projections": 54,
+      "ane_projections": 54,
+      "compiler_and_bundle_ns": 57346306,
+      "max_calibration_relative_l2": 0.001167824026197195,
+      "calibration_median_gpu_ns": 526044,
+      "calibration_median_exposed_ns": 40417,
+      "ane_profile_totals": {
+        "verify_ns": 576180992,
+        "worker_ns": 29988560,
+        "write_ns": 887171,
+        "read_ns": 29101389,
+        "exposed_ns": 3681718,
+        "join_wait_ns": 0,
+        "input_bytes": 3538944,
+        "output_bytes": 3538944
+      }
+    },
+    {
+      "arm": "B",
+      "stamp": "a04b33846e",
+      "decode_ns": 638927491,
+      "prefill_ns": 1330381140,
+      "greedy_ns": 624653257,
+      "vk_dispatches": 10688,
+      "agx_jobs": 228,
+      "agx_busy_ns": 88008453,
+      "ane_jobs": 54,
+      "ane_submits": 54,
+      "ane_busy_ns": 19403209,
+      "temperature_raw": [
+        46262,
+        24122
+      ],
+      "verified_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "greedy_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "projections": 54,
+      "ane_projections": 54,
+      "compiler_and_bundle_ns": 55896258,
+      "max_calibration_relative_l2": 0.001167824026197195,
+      "calibration_median_gpu_ns": 518003,
+      "calibration_median_exposed_ns": 48168,
+      "ane_profile_totals": {
+        "verify_ns": 594469657,
+        "worker_ns": 30677477,
+        "write_ns": 957925,
+        "read_ns": 29719552,
+        "exposed_ns": 4409396,
+        "join_wait_ns": 0,
+        "input_bytes": 3538944,
+        "output_bytes": 3538944
+      }
+    },
+    {
+      "arm": "A",
+      "stamp": "6d50a472c",
+      "decode_ns": 572007934,
+      "prefill_ns": 1311148014,
+      "greedy_ns": 563443977,
+      "vk_dispatches": 10620,
+      "agx_jobs": 164,
+      "agx_busy_ns": 160074909,
+      "ane_jobs": 0,
+      "ane_submits": 0,
+      "ane_busy_ns": 0,
+      "temperature_raw": [
+        47506,
+        36173
+      ],
+      "verified_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "greedy_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "projections": 54,
+      "ane_projections": 0
+    },
+    {
+      "arm": "A",
+      "stamp": "6d50a472c",
+      "decode_ns": 575904454,
+      "prefill_ns": 1313413571,
+      "greedy_ns": 571972435,
+      "vk_dispatches": 10620,
+      "agx_jobs": 164,
+      "agx_busy_ns": 95987120,
+      "ane_jobs": 0,
+      "ane_submits": 0,
+      "ane_busy_ns": 0,
+      "temperature_raw": [
+        48718,
+        26539
+      ],
+      "verified_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "greedy_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "projections": 54,
+      "ane_projections": 0
+    },
+    {
+      "arm": "B",
+      "stamp": "a04b33846e",
+      "decode_ns": 579651932,
+      "prefill_ns": 1336222389,
+      "greedy_ns": 594600333,
+      "vk_dispatches": 10688,
+      "agx_jobs": 228,
+      "agx_busy_ns": 63994082,
+      "ane_jobs": 54,
+      "ane_submits": 54,
+      "ane_busy_ns": 18845377,
+      "temperature_raw": [
+        49422,
+        5248
+      ],
+      "verified_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "greedy_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "projections": 54,
+      "ane_projections": 54,
+      "compiler_and_bundle_ns": 56065676,
+      "max_calibration_relative_l2": 0.001167824026197195,
+      "calibration_median_gpu_ns": 558461,
+      "calibration_median_exposed_ns": 76792,
+      "ane_profile_totals": {
+        "verify_ns": 543930023,
+        "worker_ns": 26002497,
+        "write_ns": 499625,
+        "read_ns": 25502872,
+        "exposed_ns": 2148377,
+        "join_wait_ns": 0,
+        "input_bytes": 3538944,
+        "output_bytes": 3538944
+      }
+    },
+    {
+      "arm": "B",
+      "stamp": "a04b33846e",
+      "decode_ns": 611307288,
+      "prefill_ns": 1331345747,
+      "greedy_ns": 666049291,
+      "vk_dispatches": 10688,
+      "agx_jobs": 228,
+      "agx_busy_ns": 72006872,
+      "ane_jobs": 54,
+      "ane_submits": 54,
+      "ane_busy_ns": 18963464,
+      "temperature_raw": [
+        48788,
+        30798
+      ],
+      "verified_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "greedy_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "projections": 54,
+      "ane_projections": 54,
+      "compiler_and_bundle_ns": 55661132,
+      "max_calibration_relative_l2": 0.001167824026197195,
+      "calibration_median_gpu_ns": 526002,
+      "calibration_median_exposed_ns": 45167,
+      "ane_profile_totals": {
+        "verify_ns": 569818098,
+        "worker_ns": 28549260,
+        "write_ns": 782005,
+        "read_ns": 27767255,
+        "exposed_ns": 3304391,
+        "join_wait_ns": 0,
+        "input_bytes": 3538944,
+        "output_bytes": 3538944
+      }
+    },
+    {
+      "arm": "A",
+      "stamp": "6d50a472c",
+      "decode_ns": 573983409,
+      "prefill_ns": 1313059083,
+      "greedy_ns": 671320693,
+      "vk_dispatches": 10620,
+      "agx_jobs": 164,
+      "agx_busy_ns": 71997621,
+      "ane_jobs": 0,
+      "ane_submits": 0,
+      "ane_busy_ns": 0,
+      "temperature_raw": [
+        48288,
+        26119
+      ],
+      "verified_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "greedy_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "projections": 54,
+      "ane_projections": 0
+    },
+    {
+      "arm": "A",
+      "stamp": "6d50a472c",
+      "decode_ns": 597617354,
+      "prefill_ns": 1313254837,
+      "greedy_ns": 578762433,
+      "vk_dispatches": 10620,
+      "agx_jobs": 164,
+      "agx_busy_ns": 176031700,
+      "ane_jobs": 0,
+      "ane_submits": 0,
+      "ane_busy_ns": 0,
+      "temperature_raw": [
+        47860,
+        25963
+      ],
+      "verified_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "greedy_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "projections": 54,
+      "ane_projections": 0
+    },
+    {
+      "arm": "B",
+      "stamp": "a04b33846e",
+      "decode_ns": 672165243,
+      "prefill_ns": 1334383898,
+      "greedy_ns": 587364016,
+      "vk_dispatches": 10688,
+      "agx_jobs": 228,
+      "agx_busy_ns": 88098665,
+      "ane_jobs": 54,
+      "ane_submits": 54,
+      "ane_busy_ns": 19562175,
+      "temperature_raw": [
+        47358,
+        9836
+      ],
+      "verified_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "greedy_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "projections": 54,
+      "ane_projections": 54,
+      "compiler_and_bundle_ns": 56595055,
+      "max_calibration_relative_l2": 0.001167824026197195,
+      "calibration_median_gpu_ns": 510669,
+      "calibration_median_exposed_ns": 52834,
+      "ane_profile_totals": {
+        "verify_ns": 623174226,
+        "worker_ns": 34449997,
+        "write_ns": 1244383,
+        "read_ns": 33205614,
+        "exposed_ns": 4790765,
+        "join_wait_ns": 0,
+        "input_bytes": 3538944,
+        "output_bytes": 3538944
+      }
+    },
+    {
+      "arm": "B",
+      "stamp": "a04b33846e",
+      "decode_ns": 585943762,
+      "prefill_ns": 1336380079,
+      "greedy_ns": 633188522,
+      "vk_dispatches": 10688,
+      "agx_jobs": 228,
+      "agx_busy_ns": 56065249,
+      "ane_jobs": 54,
+      "ane_submits": 54,
+      "ane_busy_ns": 18812128,
+      "temperature_raw": [
+        46846,
+        29773
+      ],
+      "verified_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "greedy_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "projections": 54,
+      "ane_projections": 54,
+      "compiler_and_bundle_ns": 56136427,
+      "max_calibration_relative_l2": 0.001167824026197195,
+      "calibration_median_gpu_ns": 530794,
+      "calibration_median_exposed_ns": 46793,
+      "ane_profile_totals": {
+        "verify_ns": 547906505,
+        "worker_ns": 28619386,
+        "write_ns": 779090,
+        "read_ns": 27840296,
+        "exposed_ns": 2468595,
+        "join_wait_ns": 0,
+        "input_bytes": 3538944,
+        "output_bytes": 3538944
+      }
+    },
+    {
+      "arm": "A",
+      "stamp": "6d50a472c",
+      "decode_ns": 597313233,
+      "prefill_ns": 1312167720,
+      "greedy_ns": 567662928,
+      "vk_dispatches": 10620,
+      "agx_jobs": 164,
+      "agx_busy_ns": 160002787,
+      "ane_jobs": 0,
+      "ane_submits": 0,
+      "ane_busy_ns": 0,
+      "temperature_raw": [
+        46302,
+        24870
+      ],
+      "verified_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "greedy_ids_sha256": "f04b78d21e158040e71622dd9826e2992e65aa1c6b5f3ede1539a8b7be2b6dc2",
+      "projections": 54,
+      "ane_projections": 0
+    }
+  ]
+}
