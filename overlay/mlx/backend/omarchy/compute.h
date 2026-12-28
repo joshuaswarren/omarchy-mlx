@@ -17,6 +17,8 @@ namespace mlx::core::omarchy {
 
 inline constexpr uint32_t kComputeThreadsPerGroup = 256;
 inline constexpr uint32_t kMaxComputeGroupCountX = 65535;
+// Spec-minimum maxComputeWorkGroupCount[1]: same value as X, a different axis.
+inline constexpr uint32_t kMaxComputeGroupCountY = 65535;
 // Spec-minimum maxComputeWorkGroupCount[2]: same value as X, a different axis.
 inline constexpr uint32_t kMaxComputeGroupCountZ = 65535;
 inline constexpr uint32_t kFloatPowerOperation = 37;
@@ -3399,6 +3401,16 @@ enum class ComputeKernel : uint16_t {
   // stable.
   QmmVecQ4WordSubgroupBF16B1HcInjectEpi,
   QmmVecQ4WordSubgroupBF16R2S4W2FastB1HcInjectEpi,
+  // Lean-4-certified 3-stage decoupled parallel Schur-Euler WY Gated
+  // DeltaProduct (R = 3) cooperative-matrix prefill (C = 8, M = 24 = 3x8,
+  // shaders/gated_delta_product_wy.comp, proofs/SchurEulerWy.lean).
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  GatedDeltaProductWyPrepBF16,
+  GatedDeltaProductWyScanBF16,
+  GatedDeltaProductWyOutBF16,
+  GatedDeltaProductWyPrepK64BF16,
+  GatedDeltaProductWyScanK64BF16,
+  GatedDeltaProductWyOutK64BF16,
   Count,
 };
 

@@ -1022,6 +1022,27 @@ omarchy_shader(gated_delta_prefill_bf16 shaders/gated_delta_prefill.comp)
 omarchy_shader(gated_delta_prefill_legacy_bf16 shaders/gated_delta_prefill.comp -DLEGACY_PRODUCTS=1)
 omarchy_shader(gated_delta_product_bf16 shaders/gated_delta_prefill.comp -DPRODUCT=1)
 omarchy_shader(gated_delta_product_k64_bf16 shaders/gated_delta_prefill.comp -DPRODUCT=1 -DDK=64u)
+# Lean-4-certified 3-stage decoupled parallel Schur-Euler WY Gated
+# DeltaProduct (R = 3) cooperative-matrix prefill (C = 8, M = 24 = 3x8,
+# proofs/SchurEulerWy.lean). MLX_OMARCHY_GDP_EULER_WY=1/0 selects/disables.
+omarchy_shader(
+    gated_delta_product_wy_prep_bf16
+    shaders/gated_delta_product_wy.comp -DDK=128u -DWY_STAGE=1)
+omarchy_shader(
+    gated_delta_product_wy_scan_bf16
+    shaders/gated_delta_product_wy.comp -DDK=128u -DWY_STAGE=2)
+omarchy_shader(
+    gated_delta_product_wy_out_bf16
+    shaders/gated_delta_product_wy.comp -DDK=128u -DWY_STAGE=3)
+omarchy_shader(
+    gated_delta_product_wy_prep_k64_bf16
+    shaders/gated_delta_product_wy.comp -DDK=64u -DWY_STAGE=1)
+omarchy_shader(
+    gated_delta_product_wy_scan_k64_bf16
+    shaders/gated_delta_product_wy.comp -DDK=64u -DWY_STAGE=2)
+omarchy_shader(
+    gated_delta_product_wy_out_k64_bf16
+    shaders/gated_delta_product_wy.comp -DDK=64u -DWY_STAGE=3)
 omarchy_shader(gated_delta_prefill_coopmat_bf16 shaders/gated_delta_prefill_coopmat.comp)
 omarchy_shader(
     gated_delta_prefill_coopmat_batch_bf16
