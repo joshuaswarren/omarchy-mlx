@@ -319,7 +319,7 @@ apply mlx-lm-max-tokens-min-one.patch
 # top_logprobs > 0. Skipped Responses carry logprob=None / top_tokens=None;
 # generated token ids are unchanged. Kill switch
 # MLX_OMARCHY_SERVER_LOGPROB_READ=1 forces the upstream always-read (read
-# once at import). 0.32 series only; 0.31.3 keeps upstream behavior.
+# once at import); both series, each with its own patch variant.
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-server-skip-logprob-read.patch
   apply mlx-lm-batch-decode-history.patch
