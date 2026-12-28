@@ -1463,6 +1463,34 @@ def _softsign(a):
     return (f / (1.0 + mx.abs(f))).astype(a.dtype)
 
 
+def _log1p(a, inplace=False):
+    # aten.log1p(input): log(1 + x) with the small-x accuracy the naive
+    # log(1+x) form loses — -1 -> -inf, below -1 -> NaN. The inplace
+    # flag is an aten alias detail, not an extra computation.
+    a = _mx(a)
+    f = a.astype(mx.float32) if a.dtype in (mx.bfloat16, mx.float16) else a
+    return mx.log1p(f).astype(a.dtype)
+
+
+def _expm1(a, inplace=False):
+    # aten.expm1(input): exp(x) - 1 with the small-x accuracy the
+    # exp(x)-1 form cancels away. Same alias detail as log1p_.
+    a = _mx(a)
+    f = a.astype(mx.float32) if a.dtype in (mx.bfloat16, mx.float16) else a
+    return mx.expm1(f).astype(a.dtype)
+
+
+def _logaddexp(a, b):
+    # aten.logaddexp(input, other): log(exp(a) + exp(b)), computed as
+    # max + log1p(exp(-|a-b|)). A pair of -inf gives -inf; one +inf
+    # side gives +inf. No params.
+    a, b = _mx(a), _mx(b)
+    if a.dtype in (mx.bfloat16, mx.float16) or b.dtype in (mx.bfloat16, mx.float16):
+        return mx.logaddexp(a.astype(mx.float32), b.astype(mx.float32)).astype(
+            mx.result_type(a.dtype, b.dtype))
+    return mx.logaddexp(a, b)
+
+
 def _softplus(a, beta=1, threshold=20):
     # aten.softplus(input, beta=1, threshold=20):
     #   log1p(exp(beta*x)) / beta, and the linear x when beta*x > threshold
@@ -7242,7 +7270,7 @@ _FUNC_SPECS = {
     "igamma_": _igamma,
     "igammac": _igammac,
     "igammac_": _igammac,
-    "special_expm1": lambda a: mx.expm1(_mx(a)),
+    "special_expm1": _expm1,
     "special_exp2": lambda a: mx.power(2.0, _mx(a)),
     "special_zeta": _zeta,
     "erfc": _erfc,
@@ -7255,7 +7283,7 @@ _FUNC_SPECS = {
     "special_expit": lambda a: mx.sigmoid(_mx(a)),
     "entr": _entr,
     "special_entr": _entr,
-    "special_log1p": lambda a: mx.log1p(_mx(a)),
+    "special_log1p": _log1p,
     "special_round": lambda a: mx.round(_mx(a)),
     "special_sinc": _sinc_pi,
     # PT-AL-am: special polynomial/Bessel family
@@ -7604,8 +7632,10 @@ _FUNC_SPECS = {
     "ne": lambda a, b: mx.not_equal(_mx(a), _mx(b)),
     "gt": lambda a, b: mx.greater(_mx(a), _mx(b)),
     "lt": lambda a, b: mx.less(_mx(a), _mx(b)),
-    "cos": mx.cos, "sin": mx.sin, "log": mx.log, "log1p": mx.log1p,
-    "log1p_": mx.log1p,
+    # PT-AL-f: log/exp stability family as named specs (log1p/expm1 keep
+    # small-x accuracy, logaddexp is max + log1p(exp(-|a-b|))).
+    "cos": mx.cos, "sin": mx.sin, "log": mx.log, "log1p": _log1p,
+    "log1p_": _log1p,
     "tan": mx.tan, "tan_": mx.tan,
     "acos": mx.acos, "asin": mx.asin, "atan": mx.atan,
     "acos_": mx.acos, "asin_": mx.asin, "atan_": mx.atan,
@@ -7688,8 +7718,8 @@ _FUNC_SPECS = {
     "empty_permuted": _empty_permuted,
     "new_empty_strided": _new_empty_strided,
     "broadcast_tensors": _broadcast_tensors,
-    "expm1": mx.expm1, "expm1_": mx.expm1,
-    "logaddexp": lambda a, b: mx.logaddexp(_mx(a), _mx(b)),
+    "expm1": _expm1, "expm1_": _expm1,
+    "logaddexp": _logaddexp,
     "outer": mx.outer, "einsum": lambda *a: mx.einsum(*a),
     "argmax": lambda a, dim=None, keepdim=False: mx.argmax(a, axis=dim, keepdims=keepdim),
     "argmin": lambda a, dim=None, keepdim=False: mx.argmin(a, axis=dim, keepdims=keepdim),
