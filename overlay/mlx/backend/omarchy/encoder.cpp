@@ -1372,37 +1372,16 @@ void CommandEncoder::dispatch_compute_pipeline(
       push_desc ? VK_NULL_HANDLE : acquire_descriptor_set(compute);
 
   std::array<VkDescriptorBufferInfo, kComputeBindingBudget> buffer_info;
-  std::array<VkWriteDescriptorSet, kComputeBindingBudget> writes;
-  if (!push_desc || !wave_sched()) {
-    for (uint32_t index = 0; index < bindings.size(); ++index) {
-      buffer_info[index] = {
-          bindings[index].buffer, bindings[index].offset, bindings[index].range};
-      writes[index] = VkWriteDescriptorSet{
-          VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-          nullptr,
-          descriptor_set,
-          index,
-          0,
-          1,
-          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-          nullptr,
-          &buffer_info[index],
-          nullptr};
-    }
-    if (!push_desc) {
-      timeline::ScopedEvent tl_write(
-          timeline::Kind::DescUpdate,
-          timeline::SubKind::DescWrite,
-          encoder_id_,
-          static_cast<uint64_t>(bindings.size()));
-      dt.UpdateDescriptorSets(
-          device_.handle(),
-          static_cast<uint32_t>(bindings.size()),
-          writes.data(),
-          0,
-          nullptr);
-      trace::counters().vk_descriptor_update_writes += bindings.size();
-    }
+  if (!push_desc) {
+    const auto write =
+        storage_buffer_write(bindings, descriptor_set, buffer_info);
+    timeline::ScopedEvent tl_write(
+        timeline::Kind::DescUpdate,
+        timeline::SubKind::DescWrite,
+        encoder_id_,
+        static_cast<uint64_t>(bindings.size()));
+    dt.UpdateDescriptorSets(device_.handle(), 1, &write, 0, nullptr);
+    trace::counters().vk_descriptor_update_writes += bindings.size();
   }
 
   if (wave_sched() || capture_) {
@@ -1569,6 +1548,8 @@ void CommandEncoder::dispatch_compute_pipeline(
     bound_pipeline_ = pipeline;
   }
   if (push_desc) {
+    const auto write =
+        storage_buffer_write(bindings, VK_NULL_HANDLE, buffer_info);
     timeline::ScopedEvent tl_push_write(
         timeline::Kind::DescUpdate,
         timeline::SubKind::DescWrite,
@@ -1579,8 +1560,8 @@ void CommandEncoder::dispatch_compute_pipeline(
         VK_PIPELINE_BIND_POINT_COMPUTE,
         pipeline_layout,
         0,
-        static_cast<uint32_t>(bindings.size()),
-        writes.data());
+        1,
+        &write);
   } else {
     dt.CmdBindDescriptorSets(
         cmd_,
@@ -1839,7 +1820,6 @@ void CommandEncoder::emit_pending() {
       wave_order_[wave_offsets_[lv]++] = static_cast<uint32_t>(i);
     }
     std::array<VkDescriptorBufferInfo, kComputeBindingBudget> buffer_info;
-    std::array<VkWriteDescriptorSet, kComputeBindingBudget> writes;
     size_t cursor = 0;
     for (uint32_t w = 0; w <= waves; ++w) {
     const uint32_t cnt = wave_counts_[w];
@@ -1892,22 +1872,10 @@ void CommandEncoder::emit_pending() {
           bound_pipeline_ = node.pipeline;
         }
         if (compute.push_descriptors()) {
-          for (uint32_t b = 0; b < node.binding_count; ++b) {
-            buffer_info[b] = {node.bindings[b].buffer,
-                              node.bindings[b].offset,
-                              node.bindings[b].range};
-            writes[b] = VkWriteDescriptorSet{
-                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                nullptr,
-                VK_NULL_HANDLE,
-                b,
-                0,
-                1,
-                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                nullptr,
-                &buffer_info[b],
-                nullptr};
-          }
+          const auto write = storage_buffer_write(
+              {node.bindings.data(), node.binding_count},
+              VK_NULL_HANDLE,
+              buffer_info);
           timeline::ScopedEvent tl_push_write(
               timeline::Kind::DescUpdate,
               timeline::SubKind::DescWrite,
@@ -1918,8 +1886,8 @@ void CommandEncoder::emit_pending() {
               VK_PIPELINE_BIND_POINT_COMPUTE,
               pipeline_layout,
               0,
-              node.binding_count,
-              writes.data());
+              1,
+              &write);
         } else {
           dt.CmdBindDescriptorSets(
               cmd_,
@@ -3350,7 +3318,6 @@ bool CommandEncoder::replay(
   auto& compute = device_.compute();
   const bool push_desc = compute.push_descriptors();
   std::array<VkDescriptorBufferInfo, kComputeBindingBudget> buffer_info;
-  std::array<VkWriteDescriptorSet, kComputeBindingBudget> writes;
   for (auto& node : nodes) {
     if (node.kind == PendingNode::Kind::Dispatch) {
       add_batch_work(
@@ -3368,24 +3335,11 @@ bool CommandEncoder::replay(
       }
       if (!push_desc) {
         node.descriptor_set = acquire_descriptor_set(compute);
-        for (uint32_t b = 0; b < node.binding_count; ++b) {
-          buffer_info[b] = {node.bindings[b].buffer,
-                            node.bindings[b].offset,
-                            node.bindings[b].range};
-          writes[b] = VkWriteDescriptorSet{
-              VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-              nullptr,
-              node.descriptor_set,
-              b,
-              0,
-              1,
-              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-              nullptr,
-              &buffer_info[b],
-              nullptr};
-        }
-        dt.UpdateDescriptorSets(
-            device_.handle(), node.binding_count, writes.data(), 0, nullptr);
+        const auto write = storage_buffer_write(
+            {node.bindings.data(), node.binding_count},
+            node.descriptor_set,
+            buffer_info);
+        dt.UpdateDescriptorSets(device_.handle(), 1, &write, 0, nullptr);
       }
     } else {
       if (auto* vb = omarchy::allocator().note_buffer_handle(node.src)) {
