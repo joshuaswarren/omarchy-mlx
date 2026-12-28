@@ -217,6 +217,10 @@ measure video decode-h264-1080p decode-hevc-4k
 
 Expect two `frames/s` readings: `bbb-1080p-10s` (600 H.264 frames) and `jellyfin-4k-8bit-40m` (1,797 HEVC frames). Require all frames, zero decode errors and hardware output surfaces. Reject software fallback. M4 reference: **278.8%**.
 
+For the [video-only gate](../benchmarks/par-m5/video_decode.py), use the same setup and staged tools, including `localbench` on macOS. **Instead of** `measure video ...`, run `./benchmarks/par-m5/video_decode.py capture "$BASE"` on each boot (`sudo -v` first on Omarchy). It saves FFmpeg’s user, system and wall times in `video/timings.json` alongside the native logs and receipts.
+
+After [pairing and verifying the private captures](#expected-receipt-and-comparison), run `./benchmarks/par-m5/video_decode.py compare "$BASE"` on Omarchy. It compares the geometric mean of the two VA-API/VideoToolbox frame-rate ratios with 278.8%. Exit codes: `0` at or above target, `1` below, `2` invalid or incomplete.
+
 ## 2. Energy
 
 Check AC and charging state again. Use whole-machine SMC `PSTR` protocol **1**, sampled once per second by `smc-power` **0.2.0-rc.24** on macOS or `macsmc-hwmon` on Linux. Keep the screen on at half brightness.
