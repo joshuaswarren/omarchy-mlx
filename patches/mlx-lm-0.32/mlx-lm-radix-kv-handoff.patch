@@ -1,6 +1,6 @@
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -1777,10 +1777,18 @@
+@@ -1824,10 +1824,18 @@
          """
          In-place filter to keep just the given indices in the cache.
          """
@@ -20,11 +20,10 @@
          self._set_offset(
              self.offset[batch_indices], None if rows is None or mirror is None else [mirror[i] for i in rows]
          )
-@@ -1860,8 +1868,10 @@
- 
-     def extract(self, idx):
-         cache = KVCache()
--        mx.eval(self.left_padding)
+@@ -1922,7 +1930,10 @@
+         if self.keys is None:
+             return cache
+         mx.eval(self.left_padding)
 -        padding = self.left_padding.tolist()[idx]
 +        padding = self.left_padding_list
 +        if padding is None:
@@ -33,7 +32,7 @@
          cache.keys = mx.contiguous(self.keys[idx : idx + 1, :, padding : self._idx])
          cache.values = mx.contiguous(self.values[idx : idx + 1, :, padding : self._idx])
          cache.offset = cache.keys.shape[2]
-@@ -2420,95 +2430,152 @@
+@@ -2939,95 +2950,152 @@
      common_prefix: int  # Length of common prefix with any path
  
  
@@ -196,7 +195,12 @@
 -
 -        # Got an exact match
 -        if last_index == len(tokens) - 1 >= 0:
-+        shorter = None
+-            return PromptTrieResult(model, tokens, None, None, 0)
+-
+-        # Check if we found a prefix at any point
+         shorter = None
+-        if last_index > 0:
+-            shorter = tokens[: last_index + 1]
 +        i = 0
 +        while i < len(tokens):
 +            child = node.children.get(tokens[i])
@@ -210,13 +214,8 @@
 +            if node.tokens is not None:
 +                shorter = node.tokens
 +        if node.tokens is not None and len(node.tokens) == i == len(tokens):
-             return PromptTrieResult(model, tokens, None, None, 0)
++            return PromptTrieResult(model, tokens, None, None, 0)
  
--        # Check if we found a prefix at any point
--        shorter = None
--        if last_index > 0:
--            shorter = tokens[: last_index + 1]
--
 -        # Check for sequences that are longer
 +        # Retain the traversal order for ties between equally short extensions.
          longer = None
@@ -254,7 +253,7 @@
  class LRUPromptCache:
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -1958,7 +1958,15 @@
+@@ -2394,7 +2394,15 @@
  
      def split(self, indices: List[int]):
          indices = sorted(indices)
