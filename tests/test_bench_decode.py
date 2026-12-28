@@ -74,6 +74,43 @@ class RunGenerationTests(unittest.TestCase):
         bench_decode.run_generation(iter((1, 2)), [], stats)
         self.assertIsNone(stats["prompt_tokens"])
 
+    def test_after_first_runs_once_after_first_token(self):
+        calls = []
+        times, n = bench_decode.run_generation(
+            iter((1, 2, 3)), after_first=lambda: calls.append("first"))
+        self.assertEqual((n, len(times)), (3, 3))
+        self.assertEqual(calls, ["first"])
+
+
+class MemoryPoolTests(unittest.TestCase):
+    def test_hit_rate_uses_strict_and_wide_hits_over_requests(self):
+        before = {
+            "strict_hits": 10, "wide_hits": 4, "misses": 8,
+            "driver_allocations": 7, "releases": 2,
+            "released_bytes": 1024, "pool_bytes_at_miss": 4096,
+        }
+        after = {
+            "strict_hits": 16, "wide_hits": 10, "misses": 12,
+            "driver_allocations": 11, "releases": 3,
+            "released_bytes": 2048, "pool_bytes_at_miss": 8192,
+        }
+        pool = bench_decode.memory_pool_summary(before, after)
+        self.assertEqual(pool["strict_hits"], 6)
+        self.assertEqual(pool["wide_hits"], 6)
+        self.assertEqual(pool["misses"], 4)
+        self.assertEqual(pool["allocation_requests"], 16)
+        self.assertEqual(pool["hit_rate"], 0.75)
+        self.assertEqual(pool["driver_allocations"], 4)
+        self.assertEqual(pool["scope"], "decode_after_first_token")
+
+    def test_hit_rate_is_null_when_window_has_no_requests(self):
+        empty = {key: 0 for key in (
+            "strict_hits", "wide_hits", "misses", "driver_allocations",
+            "releases", "released_bytes", "pool_bytes_at_miss")}
+        pool = bench_decode.memory_pool_summary(empty, empty)
+        self.assertEqual(pool["allocation_requests"], 0)
+        self.assertIsNone(pool["hit_rate"])
+
 
 class ReportTests(unittest.TestCase):
     def test_short_burst_exits_nonzero_without_rate(self):
@@ -126,6 +163,32 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(result["prompt_tokens"], 123)
         self.assertEqual(result["prefill_tps"], 61500.0)  # 123 / 0.002s
         self.assertEqual(result["device"], "probe-gpu")
+
+    def test_memory_pool_lines_and_json_payload(self):
+        import io
+
+        pool = {
+            "scope": "decode_after_first_token",
+            "strict_hits": 6,
+            "wide_hits": 6,
+            "misses": 4,
+            "driver_allocations": 4,
+            "releases": 1,
+            "released_bytes": 1024,
+            "allocation_requests": 16,
+            "hit_rate": 0.75,
+        }
+        with patch("sys.stdout", new=io.StringIO()) as out:
+            bench_decode.report(1000, [1, 2, 3], 3, [1, 2, 3],
+                                memory_pool=pool,
+                                peak_allocation_bytes=123456)
+        text = out.getvalue()
+        self.assertIn(
+            "memory pool hit-rate 75.00% over 16 allocation requests", text)
+        self.assertIn("peak allocation 123456 bytes", text)
+        result = json.loads(text.strip().splitlines()[-1])
+        self.assertEqual(result["memory_pool"], pool)
+        self.assertEqual(result["peak_allocation_bytes"], 123456)
 
     def test_missing_prompt_tokens_emits_no_line_ever_zero(self):
         import io

@@ -18,6 +18,10 @@
 #include "mlx/backend/omarchy/device_local_activations.h"
 #include "mlx/backend/omarchy/memory_type.h"
 
+namespace mlx::core {
+struct MemoryPoolStats;
+}
+
 namespace mlx::core::omarchy {
 
 using allocator::Buffer;
@@ -165,6 +169,13 @@ class VulkanAllocator : public allocator::Allocator {
     std::unique_lock lk(mutex_);
     peak_memory_ = 0;
   }
+  // Diagnostic allocation-pool counters. Tracking is opt-in because the
+  // decode allocation path is hot; MLX_OMARCHY_ALLOC_STATS enables it at
+  // process start and set_memory_pool_tracking enables it at runtime.
+  MemoryPoolStats memory_pool_stats() const;
+  void reset_memory_pool_stats();
+  // Returns the previous tracking state.
+  bool set_memory_pool_tracking(bool enabled);
   size_t get_memory_limit() const {
     std::unique_lock lk(mutex_);
     return memory_limit_;
