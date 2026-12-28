@@ -21,7 +21,10 @@ def fetch(cache, offline, name, url, digest, size):
         with target.open("rb") as stream:
             if target.stat().st_size == size and hashlib.file_digest(stream, "sha256").hexdigest() == digest:
                 return target
-        raise ValueError(f"corrupt cache entry for {name}: {digest}")
+        # Online, replace a corrupt entry only after the new bytes verify.
+        # Never unlink a concurrent repair or modify an offline cache.
+        if offline:
+            raise ValueError(f"corrupt cache entry for {name}: {digest}")
     if offline:
         raise ValueError(f"offline: missing {name} ({digest})")
 

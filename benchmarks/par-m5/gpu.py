@@ -11,7 +11,9 @@ SCRIPTS = HERE.parents[1] / "scripts"
 
 def provenance(commit, bset):
     firmware = Path("/proc/device-tree/chosen/apple,firmware-version")
-    model = next(f for f in bset["files"]["omarchy"] if f["id"] == "llama-model")
+    model = next((f for f in bset["files"]["omarchy"] if f["id"] == "llama-model"), None)
+    if model is None:
+        raise ValueError("bench-3 is missing the pinned llama-model")
     return {
         "chip": "Apple M5 Max", "kernel": platform.release(), "maclab": commit,
         "firmware_dt_hex": firmware.read_bytes().hex() if firmware.is_file() else None,
@@ -71,7 +73,10 @@ before = read()
         result = ctx.run("mlx", [*argv, timed, *sizes], timeout=900)
         if result.code:
             raise lab.Reason("error")
-        identity, score, trace = [json.loads(line) for line in result.out.splitlines() if line.startswith("{")]
+        records = [json.loads(line) for line in result.out.splitlines() if line.startswith("{")]
+        if len(records) != 3:
+            raise lab.Reason("error", "expected MLX identity, timing and dispatch records")
+        identity, score, trace = records
         evidence.update(identity, **trace)
         print(identity["provenance"], flush=True)
         if score["status"] != "ok" or trace["dispatches"] < lab.MLX_REPS:

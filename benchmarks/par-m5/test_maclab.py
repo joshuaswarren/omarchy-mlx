@@ -30,6 +30,10 @@ class CacheTest(unittest.TestCase):
         get.assert_called_once()
         self.assertEqual(get.call_args.args[0].full_url, self.file["url"])
         self.assertGreater(get.call_args.kwargs["timeout"], 0)
+        get.return_value = io.BytesIO(b"pinned")
+        maclab.prepare(self.cache, self.bset, self.metrics, False)
+        self.assertEqual((self.cache / self.digest).read_bytes(), b"pinned")
+        self.assertEqual(get.call_count, 2)
 
     @patch("urllib.request.urlopen")
     def test_bad_download_never_published(self, get):

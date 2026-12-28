@@ -58,6 +58,10 @@ class HarnessTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "not idle"):
             run.conditions(lab, host)
 
+    def test_missing_model_pin_is_not_a_receipt(self):
+        with self.assertRaisesRegex(ValueError, "llama-model"):
+            gpu.provenance("test", {"files": {"omarchy": []}})
+
     def test_device_selection(self):
         info = {"device_name": "Apple M5 Max (G17C B1)", "device_id": 0x6050,
                 "driver": "Borealis", "icd_source": "search"}
@@ -136,6 +140,9 @@ class ReferenceTest(unittest.TestCase):
         ctx.host.path.return_value = __file__
         identity = json.dumps({"provenance": "test", "vulkan": {}})
         score = json.dumps({"status": "ok", "tflops": 3.0})
+        ctx.run.return_value = lab.Ran(0, score, 1)
+        with self.assertRaisesRegex(lab.Reason, "identity, timing and dispatch"):
+            gpu.matmul(lab, {})(ctx, {})
         for count, code in ((0, 0), (lab.MLX_REPS, 1), (lab.MLX_REPS, 0)):
             output = "\n".join((identity, score, json.dumps({"dispatches": count})))
             ctx.run.side_effect = [lab.Ran(0, output, 1), lab.Ran(code, identity, 1)]
