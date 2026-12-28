@@ -45,7 +45,23 @@ class AuroraCoordinationLogTests(unittest.TestCase):
         self.assertEqual(set(row), set(SCHEMA["required"]))
         self.assertEqual(row["agent_id"], "123")
         self.assertIn("G41: rerun required.", row["summary"])
-        self.assertLessEqual(len(row["summary"]), SCHEMA["properties"]["summary"]["maxLength"])
+        self.assertEqual(len(row["summary"]), SCHEMA["properties"]["summary"]["maxLength"])
+        self.assertTrue(row["summary"].startswith("…"))
+        self.assertTrue(row["summary"].endswith("…"))
+
+    def test_roster_and_fractional_seconds(self):
+        relay = json.loads(FIXTURE.read_text(encoding="utf-8"))["messages"][-1]
+        later = {**relay, "timestamp": "2026-12-01T16:15:00.123Z", "content": "G41 update"}
+        rows = coordination_log([later, relay], agent_ids=[1004, "1004"])
+        self.assertEqual([row["summary"] for row in rows], [relay["content"], "G41 update"])
+
+    def test_no_matches_for_empty_or_non_text_messages(self):
+        self.assertEqual(coordination_log([]), [])
+        messages = [
+            {"author": None, "content": "G41"},
+            {"author": {"id": "1001", "name": "Aurora", "isBot": True}, "content": None},
+        ]
+        self.assertEqual(coordination_log(messages), [])
 
     def test_matching_messages_require_an_id_and_unambiguous_time(self):
         message = json.loads(FIXTURE.read_text(encoding="utf-8"))["messages"][0]

@@ -44,11 +44,15 @@ def summarize(content):
     return text
 
 
-def coordination_log(export, agent_ids=()):
+def coordination_log(export, agent_ids=None):
     # DiscordChatExporter wraps messages; Discord API dumps can be bare arrays.
     messages = export.get("messages") if isinstance(export, dict) else export
     if not isinstance(messages, list):
         raise TypeError("expected a Discord messages array")
+
+    roster = {str(value) for value in agent_ids or ()}
+    if any(not re.fullmatch(r"[0-9]+", value) for value in roster):
+        raise ValueError("--agent-id must be a numeric Discord author ID")
 
     rows = []
     for index, message in enumerate(messages):
@@ -59,8 +63,8 @@ def coordination_log(export, agent_ids=()):
         if not isinstance(author, dict) or not isinstance(content, str):
             continue
         agent_id = str(author.get("id", ""))
-        if agent_ids:
-            if agent_id not in agent_ids:
+        if roster:
+            if agent_id not in roster:
                 continue
         elif not is_aurora_bot(author):
             continue
@@ -76,8 +80,13 @@ def coordination_log(export, agent_ids=()):
             timestamp = timestamp.astimezone(UTC)
         except (KeyError, TypeError, ValueError, OverflowError):
             raise ValueError(f"messages[{index}]: expected a timestamp with an offset") from None
-        rows.append({"timestamp": timestamp.isoformat(), "agent_id": agent_id, "summary": summary})
-    return sorted(rows, key=lambda row: row["timestamp"])
+        rows.append((timestamp, agent_id, summary))
+
+    rows.sort(key=lambda row: row[0])
+    return [
+        {"timestamp": timestamp.isoformat(), "agent_id": agent_id, "summary": summary}
+        for timestamp, agent_id, summary in rows
+    ]
 
 
 def write_log(path, rows):
@@ -106,8 +115,6 @@ def main():
         help="output JSONL (default: paris/aurora-coordination-log.jsonl)",
     )
     args = parser.parse_args()
-    if any(not re.fullmatch(r"[0-9]+", value) for value in args.agent_id or []):
-        parser.error("--agent-id must be a numeric Discord author ID")
     try:
         if args.export.resolve() == args.output.resolve():
             parser.error("output must differ from the Discord export")
