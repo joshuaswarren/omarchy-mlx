@@ -23,6 +23,7 @@ def fixture(side, rate):
         "machine_sha256": "a" * 64,
         "commit": "b" * 40,
         "fio_version": "fio-3.43",
+        "fio_sha256": ("c" if side == "macos" else "d") * 64,
         "idle_seconds": 10,
         "command": bench["fio_command"](),
     }
@@ -31,7 +32,7 @@ def fixture(side, rate):
         job = {"jobname": options["name"], "job options": options.copy(), "error": 0}
         direction = "read" if options["rw"].endswith("read") else "write"
         key = "bw_bytes" if options["bs"] == "1m" else "iops"
-        job[direction] = {"runtime": 10000, "io_bytes": 2**31, key: rate}
+        job[direction] = {"runtime": 10000, "io_bytes": 2**31, "short_ios": 0, key: rate}
         data["jobs"].append(job)
     return meta, data
 
@@ -71,6 +72,8 @@ class NvmeParity(unittest.TestCase):
         self.assertEqual(receipt, json.loads(result.stdout))
         for side in ("macos", "linux"):
             attachment = receipt["attachments"][side]
+            meta = json.loads((self.out / attachment["metadata"]).read_bytes())
+            self.assertNotIn("machine_sha256", meta)
             raw = (self.out / attachment["raw"]).read_bytes()
             self.assertEqual(raw, (self.root / f"{side}.fio.json").read_bytes())
             self.assertEqual(attachment["sha256"], hashlib.sha256(raw).hexdigest())
@@ -105,6 +108,7 @@ class NvmeParity(unittest.TestCase):
             ("os", "Linux"),
             ("machine_sha256", "0" * 64),
             ("ssd", "APPLE SSD OTHER"),
+            ("fio_sha256", self.linux[0]["fio_sha256"]),
         ):
             with self.subTest(field=field):
                 self.mac = fixture("macos", 1000)
@@ -119,6 +123,7 @@ class NvmeParity(unittest.TestCase):
             lambda data: data["jobs"][3]["job options"].update(bs="8k"),
             lambda data: data["global options"].update(direct="0"),
             lambda data: data["jobs"][1]["read"].update(runtime=100),
+            lambda data: data["jobs"][2]["write"].update(short_ios=1),
             lambda data: data["jobs"][3]["read"].update(iops=float("nan")),
             lambda data: data["jobs"][3]["read"].update(iops=0),
         ):
@@ -132,7 +137,8 @@ class NvmeParity(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "SHA-256"):
             bench["Capture"](meta, raw + b" ")
 
-    def test_mac_discovery_checks_physical_store_and_redacts_serial(self):
+    @patch("platform.machine", return_value="arm64")
+    def test_mac_discovery_checks_physical_store_and_redacts_serial(self, _machine):
         disk = {
             "Internal": True,
             "SolidState": True,

@@ -11,6 +11,8 @@ serving/benchmark workloads first. Use new output directories:
   # Replay two captures without running fio (any host)
   bench/nvme-fio-parity --baseline mac --linux linux --out result
 
+Keep standalone captures private: they include a device matching tag.
+Comparison bundles omit the tag and attach both original fio JSON files.
 Only a disposable 2 GiB file is used, never a block device. Each write job
 can overwrite that file many times. Exit 0: capture succeeded or all four
 rates reached 112.3%; 1: measured miss; 2: invalid input or failed run.
@@ -100,7 +102,10 @@ def identify(work):
     if system == "Darwin":
         version = command("sw_vers", "-productVersion")
         require(version == MACOS, f"need macOS {MACOS}, got {version}")
-        require(command("sysctl", "-n", "hw.model") == "Mac18,5", "need M6 Mac mini")
+        require(
+            platform.machine() == "arm64" and command("sysctl", "-n", "hw.model") == "Mac18,5",
+            "need native M6 Mac mini",
+        )
         tree = subprocess.check_output(
             ["ioreg", "-a", "-r", "-d", "1", "-c", "IOPlatformExpertDevice"], timeout=10
         )
@@ -226,6 +231,7 @@ def rates(meta, raw):
     )
     require(
         re.fullmatch(r"[0-9a-f]{40}", meta["commit"])
+        and re.fullmatch(r"[0-9a-f]{64}", meta["fio_sha256"])
         and re.fullmatch(r"fio-3\.\d+", meta["fio_version"]),
         "missing provenance",
     )
@@ -247,6 +253,7 @@ def rates(meta, raw):
         )
         require(job["error"] == 0, f"{name}: fio error {job['error']}")
         stats = job["read" if expected["rw"].endswith("read") else "write"]
+        require(stats["short_ios"] == 0, f"{name}: short I/O")
         if name == "prepare":
             require(stats["io_bytes"] == FILE_BYTES, "incomplete file preparation")
             continue
@@ -278,14 +285,18 @@ class Capture:
         meta = json.loads((directory / f"{side}.json").read_bytes())
         return cls(meta, (directory / f"{side}.fio.json").read_bytes())
 
-    def save(self, directory, side):
+    def save(self, directory, side, *, public):
+        meta = self.meta.copy()
+        if public:
+            del meta["machine_sha256"]
         (directory / f"{side}.fio.json").write_bytes(self.raw)
-        (directory / f"{side}.json").write_text(json.dumps(self.meta, indent=2) + "\n")
+        (directory / f"{side}.json").write_text(json.dumps(meta, indent=2) + "\n")
 
 
 def compare(mac, linux):
     match_hosts(mac.meta, linux.meta)
     require(mac.meta["fio_version"] == linux.meta["fio_version"], "fio versions differ")
+    require(mac.meta["fio_sha256"] != linux.meta["fio_sha256"], "expected distinct native fio binaries")
     rows = {}
     for name, (metric, baseline) in mac.rates.items():
         candidate = linux.rates[name][1]
@@ -303,6 +314,7 @@ def compare(mac, linux):
         "goal": "G42",
         "target_percent": float(TARGET),
         "macos_version": MACOS,
+        "same_machine": True,
         "passed": all(row["passed"] for row in rows.values()),
         "results": rows,
         "attachments": {
@@ -338,13 +350,13 @@ def main():
         else:
             run = capture(args.work_dir.resolve(strict=True), args.commit, mac.meta if mac else None)
         receipt = compare(mac, run) if mac else None
-        args.out.mkdir(parents=True)
+        args.out.mkdir(parents=True, mode=0o700)
         side = "linux" if run.meta["os"] == "Linux" else "macos"
-        run.save(args.out, side)
+        run.save(args.out, side, public=receipt is not None)
         if not receipt:
             print(f"Captured {side} in {args.out}; no comparison performed.")
             return 0
-        mac.save(args.out, "macos")
+        mac.save(args.out, "macos", public=True)
         text = json.dumps(receipt, indent=2, allow_nan=False)
         (args.out / "receipt.json").write_text(text + "\n")
         print(text)

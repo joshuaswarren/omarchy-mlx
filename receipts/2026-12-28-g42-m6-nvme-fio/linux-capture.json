@@ -1,0 +1,110 @@
+{
+  "goal": "G42",
+  "status": "linux_capture_only",
+  "required_baseline": "macOS 27.2.1",
+  "target_percent": 112.3,
+  "passed": null,
+  "raw": "linux.fio.json",
+  "linux": {
+    "os": "Linux",
+    "version": "7.3.0-m6-union+",
+    "kernel": "7.3.0-m6-union+",
+    "model": "M6 Mac mini",
+    "ssd": "APPLE SSD AP0512Z",
+    "filesystem": "btrfs",
+    "commit": "3bd7ebc056188794f7ce76b4d7690a754a899542",
+    "script_sha256": "1de03d72c395cad5bdfc34a7e2f857bba6067e2e3d13a5266c1e349a4e69ea96",
+    "fio_version": "fio-3.43",
+    "fio_sha256": "3e70b6b72d8ef6cb54bcbcde25835016fc161cf1619a442d65254c7aa58f63a5",
+    "command": [
+      "fio",
+      "--output-format=json",
+      "--filename=payload",
+      "--size=2g",
+      "--ioengine=psync",
+      "--iodepth=1",
+      "--numjobs=1",
+      "--direct=1",
+      "--thread=1",
+      "--fallocate=none",
+      "--allow_file_create=0",
+      "--randseed=42",
+      "--name=prepare",
+      "--rw=write",
+      "--bs=1m",
+      "--end_fsync=1",
+      "--name=seq-read",
+      "--rw=read",
+      "--bs=1m",
+      "--stonewall",
+      "--time_based",
+      "--runtime=10",
+      "--ramp_time=2",
+      "--name=seq-write",
+      "--rw=write",
+      "--bs=1m",
+      "--end_fsync=1",
+      "--stonewall",
+      "--time_based",
+      "--runtime=10",
+      "--ramp_time=2",
+      "--name=rand-read",
+      "--rw=randread",
+      "--bs=4k",
+      "--stonewall",
+      "--time_based",
+      "--runtime=10",
+      "--ramp_time=2",
+      "--name=rand-write",
+      "--rw=randwrite",
+      "--bs=4k",
+      "--end_fsync=1",
+      "--stonewall",
+      "--time_based",
+      "--runtime=10",
+      "--ramp_time=2"
+    ],
+    "idle_seconds": 10,
+    "nvme_celsius_before": 45.85,
+    "nvme_celsius_after": 56.85,
+    "raw_sha256": "78c819c718ecba8da8a4ce462b26965e4d0a731a5b87a32b1b408da328d832e8"
+  },
+  "results": {
+    "seq-read": {
+      "metric": "bw_bytes",
+      "linux": 3879448112
+    },
+    "seq-write": {
+      "metric": "bw_bytes",
+      "linux": 4699737865
+    },
+    "rand-read": {
+      "metric": "iops",
+      "linux": 13334.166583
+    },
+    "rand-write": {
+      "metric": "iops",
+      "linux": 42058.559009
+    }
+  },
+  "procedure": {
+    "invocation": "bench/nvme-fio-parity --commit 3bd7ebc056188794f7ce76b4d7690a754a899542 --out linux",
+    "fio_source": "https://github.com/axboe/fio/commit/d2dcd7e053d1902d2420f151c83990e6acdd9f8c",
+    "fio_build": "./configure && make -j2 fio",
+    "scratch": "Temporary file on internal NVMe, Btrfs NOCOW verified after fio",
+    "thermal": "10 s idle before prefill, 2 s ramp per timed job, NVMe temperature sampled before and after fio",
+    "other_workloads": "Drained; no concurrent benchmark or serving activity observed.",
+    "cleanup": "Temporary file removed; controller live; no NVMe or Btrfs kernel warnings observed."
+  },
+  "platform": {
+    "board": "apple,j873g",
+    "chip": "apple,t8152",
+    "nvme_driver": "apple-nvme",
+    "ssd_firmware": "3975.0.3",
+    "os_firmware": "27.0",
+    "mesa": "mesa-aurora 1:27.0.0_devel.20261211.242281.b55088aa4ee-2",
+    "gpu": "Apple M6 G18G",
+    "gpu_firmware": "G18G-RTKit-3514.0.15.release",
+    "dispatch": "fio psync only; no MLX model, Vulkan or ANE dispatch or device reopen."
+  }
+}
