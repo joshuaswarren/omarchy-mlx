@@ -415,6 +415,20 @@ doctest_discover_tests(omarchy_coopmat_select_tests)
 add_test(NAME omarchy_coopmat_select_tests
          COMMAND omarchy_coopmat_select_tests)
 
+add_executable(omarchy_sparse_bind_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_sparse_bind.cpp)
+target_link_libraries(omarchy_sparse_bind_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_sparse_bind_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_sparse_bind_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+
+add_test(NAME omarchy_sparse_bind_tests
+         COMMAND omarchy_sparse_bind_tests)
+set_tests_properties(omarchy_sparse_bind_tests PROPERTIES
+                     ENVIRONMENT "MLX_OMARCHY_ALLOW_NON_APPLE=1"
+                     TIMEOUT 120)
+
 # Device extension-name selection: pure C++, no GPU, no Vulkan, no mlx
 # linkage. device_exts.cpp is deliberately free of all three.
 add_executable(omarchy_device_exts_tests

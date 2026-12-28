@@ -379,7 +379,7 @@ jobs:
           export VK_DRIVER_FILES="${icds[0]}"
           cmake --build .work/build --target omarchy_load_scalar_publish_tests
           ctest --test-dir .work/build -R '^omarchy_load_scalar_publish_tests$' --no-tests=error --output-on-failure
-      - name: Build and run the feature-chain contract test
+      - name: Test device features and texture transfer dispatch
         env:
           MLX_OMARCHY_ALLOW_NON_APPLE: "1"
         run: |
@@ -387,8 +387,8 @@ jobs:
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
           [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
           export VK_DRIVER_FILES="${icds[0]}"
-          cmake --build .work/build --target omarchy_feature_chain_tests
-          ctest --test-dir .work/build -R '^omarchy_feature_chain_tests$' --no-tests=error --output-on-failure
+          cmake --build .work/build --target omarchy_feature_chain_tests omarchy_sparse_bind_tests
+          ctest --test-dir .work/build -R '^omarchy_(feature_chain|sparse_bind)_tests$' --no-tests=error --output-on-failure
       - name: Build the CBQ translate-dump CLI
         run: cmake --build .work/build --target omarchy_custom_kernel_translate_dump
       - name: Install CBQ shader toolchain

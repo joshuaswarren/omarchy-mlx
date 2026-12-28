@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string_view>
 #include <vulkan/vulkan.h>
 
@@ -423,6 +424,8 @@ enum class StagingTransferWaitResult : uint8_t {
   DeviceError,
 };
 
+struct TexturePage;
+
 // Tracks whether the Device's private staging resources (transfer_staging_,
 // transfer_staging_memory_, transfer_pool_, transfer_cmd_, transfer_fence_)
 // are still referenced by an unretired GPU submission.
@@ -433,6 +436,9 @@ enum class StagingTransferWaitResult : uint8_t {
 // in_flight and allows safe reuse/recovery.
 struct StagingTransferState {
   bool in_flight{false};
+  VkQueue sparse_queue{VK_NULL_HANDLE};
+  uint32_t max_image_dimension_2d{0};
+  std::shared_ptr<TexturePage> pending_texture;
 
   template <typename GetStatusFn>
   VkResult check_prior_in_flight(GetStatusFn&& get_fence_status) {

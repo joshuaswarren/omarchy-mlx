@@ -222,7 +222,7 @@ TEST_CASE("VkDeviceCreateInfo requests only the audited feature set") {
   REQUIRE(it.CreateDevice != nullptr);
   real_create_device = it.CreateDevice;
   it.CreateDevice = capture_create_device;
-  (void)device(0);
+  const auto& dev = device(0);
   it.CreateDevice = real_create_device;
   REQUIRE(captured);
 
@@ -241,7 +241,8 @@ TEST_CASE("VkDeviceCreateInfo requests only the audited feature set") {
 
   // The lily-measured costly features must never be requested.
   CHECK(!cap_f2.features.robustBufferAccess);
-  CHECK(!cap_f2.features.sparseBinding);
+  CHECK((cap_f2.features.sparseBinding == VK_TRUE) ==
+        (dev.transfer_state_.sparse_queue != VK_NULL_HANDLE));
   CHECK(!cap_f2.features.sparseResidencyBuffer);
   CHECK(!cap_f2.features.sparseResidencyImage2D);
   CHECK(!cap_f2.features.sparseResidencyImage3D);
@@ -265,7 +266,8 @@ TEST_CASE("VkDeviceCreateInfo requests only the audited feature set") {
   CHECK(
       TRUE_FIELDS(cap_f2.features, robustBufferAccess, inheritedQueries) ==
       (cap_f2.features.shaderInt16 ? 1 : 0) +
-          (cap_f2.features.shaderInt64 ? 1 : 0));
+          (cap_f2.features.shaderInt64 ? 1 : 0) +
+          (cap_f2.features.sparseBinding ? 1 : 0));
   CHECK(
       TRUE_FIELDS(
           cap_f12, samplerMirrorClampToEdge, subgroupBroadcastDynamicId) ==

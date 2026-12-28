@@ -120,6 +120,11 @@ struct DeviceTable {
   PFN_vkDestroyBuffer DestroyBuffer{nullptr};
   PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements{nullptr};
   PFN_vkBindBufferMemory BindBufferMemory{nullptr};
+  PFN_vkCreateImage CreateImage{nullptr};
+  PFN_vkDestroyImage DestroyImage{nullptr};
+  PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements{nullptr};
+  PFN_vkBindImageMemory BindImageMemory{nullptr};
+  PFN_vkQueueBindSparse QueueBindSparse{nullptr};
   PFN_vkCreateCommandPool CreateCommandPool{nullptr};
   PFN_vkDestroyCommandPool DestroyCommandPool{nullptr};
   PFN_vkAllocateCommandBuffers AllocateCommandBuffers{nullptr};
@@ -129,6 +134,7 @@ struct DeviceTable {
   PFN_vkEndCommandBuffer EndCommandBuffer{nullptr};
   PFN_vkResetCommandBuffer ResetCommandBuffer{nullptr};
   PFN_vkCmdCopyBuffer CmdCopyBuffer{nullptr};
+  PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage{nullptr};
   PFN_vkCmdFillBuffer CmdFillBuffer{nullptr};
   PFN_vkCmdUpdateBuffer CmdUpdateBuffer{nullptr};
   PFN_vkCreateShaderModule CreateShaderModule{nullptr};

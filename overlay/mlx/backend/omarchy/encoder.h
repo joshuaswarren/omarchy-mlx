@@ -25,6 +25,7 @@
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/dep_tracker.h"
 #include "mlx/backend/omarchy/device.h"
+#include "mlx/backend/omarchy/sparse_bind.h"
 #include "mlx/backend/omarchy/stream_budget.h"
 #include "mlx/stream.h"
 
@@ -693,6 +694,12 @@ class MLX_API CommandEncoder
         signal_semaphores_.empty() && completed_handlers_.empty() &&
         batch_buffers_.empty();
   }
+
+  // Synchronously stage a fresh R8_UINT page, independent of the open batch.
+  std::shared_ptr<TexturePage> dispatch_texture_upload(
+      VkExtent2D extent,
+      std::span<const uint8_t> texels,
+      bool request_sparse);
 
   // Record a device-to-device buffer copy. Both buffers must have
   // VK_BUFFER_USAGE_TRANSFER_* usage bits (all backend buffers do).
