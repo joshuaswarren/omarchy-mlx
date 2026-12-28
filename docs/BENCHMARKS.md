@@ -1,6 +1,6 @@
 # How close to macOS
 
-Back to the [README](../README.md). Output differences, withdrawn rows and models that could not run are in [KNOWN-ISSUES.md](KNOWN-ISSUES.md).
+Back to the [README](../README.md). Output differences, withdrawn rows and models that could not run are in [KNOWN-ISSUES.md](KNOWN-ISSUES.md). For video rather than token generation, see [M5 Max video decode](#m5-max-video-decode).
 
 Same MacBook Pro (M1 Max, 64 GB), same models, same prompts, MLX on both sides with the same mlx-lm (0.32.0), measured 2026-10-09 to 2026-10-11. The Linux column runs the mlx-lm patches the installer applies. Where macOS is shown, the percentage is Linux as a share of macOS: 100% means equal, higher is faster on Linux.
 
@@ -14,6 +14,55 @@ How we measure. The target is a quiet machine. A run that started with a load av
 Noise. Prefill is steady. Its spread over repeat runs is 0.0 to 3.0% on the M1 chips and 0.2 to 0.5% on the M2 Max, except Qwen3.8-27B (4.6%) and gemma-4-31B (11.5%) on the M2 Max. Decode is not steady across hours on the M1 chips. On the 16-inch M1 Max, gemma-4-26B-A4B decode ranged from 10.17 to 12.96 tokens per second over 18 runs (23.9%). On the 13-inch M1, gemma-4-E4B ranged from 8.85 to 13.64 over 10 runs (53.9%) and Qwen3.5-9B from 6.93 to 12.51 over 5 runs on one boot (44.8%). On the 14-inch M2 Max, gemma-4-26B-A4B ranged by 7.4% over 14 runs and Qwen3.6-35B-A3B, Qwen3-Coder-30B-A3B, Ornith-1.5-35B-A3B and Qwen3.8-27B by 0.9 to 2.0%. gemma-4-31B ranged by 12.0% and is marked noisy. Inside an interleaved block, where two drivers alternate within minutes, the control spread was 0.0 to 3.4% in seven of eight blocks and 11.1% in one. Only the blocks in the last section were interleaved. Every other row in this document is a single run, or a median of repeats taken at one time, with no paired control.
 
 Prefill on the mixture-of-experts models rose after PR #81 landed on main. It is not in v0.7.32. gemma-4-26B-A4B went from 29.9 to 116.50 tokens per second (3.9 times) and Qwen3.6-35B-A3B from 39.4 to 116.37 (2.95 times). On the same Linux GPU, llama.cpp is now 2.3 times faster than MLX at gemma-4-26B-A4B prefill. It was 8.9 times. gemma-4-E4B stalled a GPU submit on the v0.7.32 wheel. On main it runs, after fix #75, at 30.5 tokens per second on decode and 366.5 on prefill. gpt-oss-20b runs since the attention-sinks kernel landed. It reaches only 2.2 tokens per second decode and 1.9 prefill. A 512-token prompt takes about 4.5 minutes, so that row used 3 decode samples of 16 tokens and 2 prefill runs instead of 10 of 64 and 5. The macOS runs shared the machine with background services (load 1.3-1.9). Downloads ran before the timed rows. Both can only lower the macOS numbers.
+
+## M5 Max video decode
+
+Use the [video runner](../benchmarks/video_decode.py) to compare VA-API on
+Aurora Linux with VideoToolbox on macOS. It uses the two video cases from
+[Mac Lab bench-4](https://github.com/omacom/omarchy-maclab/blob/a4dad465fb9ff4572f5d8586186ed2598dfa86dd/internal/agent/tests/bench/sets/bench-4.json):
+H.264 1080p (600 frames) and HEVC 4K 8-bit (1,797 frames). This measures
+the system decoder, not MLX inference.
+
+Use the same physical M5 Max and clean Git revision for both boots. Install
+native ARM64 Python 3.11+ and FFmpeg 9.1 on each. Linux needs the
+`v4l2-request` VA driver and access to the Apple render and media devices.
+Use AC power, half display brightness, the balanced Linux power profile
+and Low Power Mode off on macOS. Stop other workloads and let the Mac
+cool to the same idle temperature before each run.
+
+```bash
+# Once per comparison. Copy this random label to the other boot.
+PAIR=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
+echo "$PAIR"
+
+# On each boot, from the repository root, with the same PAIR.
+python3 benchmarks/video_decode.py prepare
+python3 benchmarks/video_decode.py run --pair "$PAIR" --out "$(uname -s).json"
+
+# Bring both files together. Linux goes first.
+python3 benchmarks/video_decode.py compare Linux.json Darwin.json
+```
+
+`prepare` downloads the clips into `~/.cache/par-m5`. `run` verifies both
+SHA-256 hashes offline. On Linux it compares the first 30 frames with
+software output before timing. Both timed runs keep frames on device.
+The runner rejects missing hardware surfaces, decode errors, partial clips
+and FFmpeg user CPU time above half the elapsed time.
+
+Each receipt records frames/s, timings, API, source revision and input
+and FFmpeg hashes. The random label links the boots without identifying
+the machine. The operator must keep both runs on the same Mac.
+`compare` divides Linux frames/s by macOS frames/s for each clip.
+`HW Video Decode` is 100 times the geometric mean of those two ratios.
+100% means equal speed on this Mac.
+
+[Video decode CI](../.github/workflows/video-decode.yml) runs offline tests
+on pull requests and pushes to `main` that touch these files. For hardware,
+prepare the cache as the runner user on each boot. Dispatch from `main`
+once per boot with the same `pair` and the current `platform` (`Linux` or
+`macOS`). This requires a dedicated self-hosted ARM64 runner labelled
+`m5-max` on each OS. The workflow does not switch boots. Download the
+single JSON artifact from each run and pass the two files to `compare`.
 
 ## Results on the M1 Max with 64 GB of memory
 
