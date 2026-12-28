@@ -44,31 +44,16 @@
 
 #ifdef USE_COMPLEX
 #define STORAGE_TYPE vec2
-#define LOAD_VALUE(x) (x)
-#define STORE_VALUE(x) (x)
 #elif defined(USE_FP16)
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define STORAGE_TYPE float16_t
-#define LOAD_VALUE(x) float(x)
-#define STORE_VALUE(f) STORAGE_TYPE(f)
-#elif defined(USE_BF16)
+#elif defined(USE_BF16) || defined(USE_U16)
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #define STORAGE_TYPE uint16_t
-#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
-uint16_t bf16_store(float value) {
-  uint bits = floatBitsToUint(value);
-  if (isnan(value)) {
-    return uint16_t((bits >> 16) | 0x40u);
-  }
-  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
-}
-#define STORE_VALUE(f) bf16_store(f)
 #elif defined(USE_U32)
 #define STORAGE_TYPE uint
-#define LOAD_VALUE(x) (x)
-#define STORE_VALUE(x) (x)
 #elif defined(USE_BOOL)
 // Packed-bool storage: one byte per element, four elements per word.
 // The lower byte of each output word is the bool, matching the
@@ -90,23 +75,10 @@ uint16_t bf16_store(float value) {
 // bytes and int8 two's-complement bytes both stay bit-exact. Reads use
 // a uint word, so no 8-bit storage feature is needed.
 #define STORAGE_TYPE uint
-#elif defined(USE_U16)
-// Raw 16-bit table storage: halfwords copy bitwise, so int16/uint16
-// tables keep packed bits exact. Reads need the 16-bit storage
-// feature; the host gates dispatch on it.
-#extension GL_EXT_shader_16bit_storage : require
-#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#define STORAGE_TYPE uint16_t
-#define LOAD_VALUE(x) (x)
-#define STORE_VALUE(x) (x)
 #elif defined(USE_I64)
 #define STORAGE_TYPE uvec2
-#define LOAD_VALUE(x) (x)
-#define STORE_VALUE(x) (x)
 #else
 #define STORAGE_TYPE float
-#define LOAD_VALUE(x) float(x)
-#define STORE_VALUE(f) STORAGE_TYPE(f)
 #endif
 
 layout(local_size_x = 256) in;
@@ -259,11 +231,6 @@ void main() {
       src = index * params.matrix_m;
     }
 #endif
-#if defined(USE_COMPLEX) || defined(USE_U32) || defined(USE_U16) || defined(USE_I64)
-    STORAGE_TYPE value = STORAGE_TYPE(0);
-#else
-    float value = 0.0;
-#endif
 #if defined(USE_BOOL) || defined(USE_U8)
     // Byte-lane merge shared by packed bools and raw uint8/int8 bytes:
     // each output index t owns a unique byte lane inside output word
@@ -293,11 +260,12 @@ void main() {
     uint out_word_index = out_elem >> 2u;
     atomicOr(output_data.values[out_word_index], bbit << (out_byte * 8u));
 #else
+    // Gather is a copy. Widening and narrowing can change NaN payloads.
+    STORAGE_TYPE value = STORAGE_TYPE(0);
     if (valid) {
-      value = LOAD_VALUE(
-          input_data.values[params.lhs_offset + src + win]);
+      value = input_data.values[params.lhs_offset + src + win];
     }
-    output_data.values[params.output_offset + t] = STORE_VALUE(value);
+    output_data.values[params.output_offset + t] = value;
 #endif
     if (params.count - t <= stride) {
       break;
