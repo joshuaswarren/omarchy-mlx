@@ -3,6 +3,9 @@ name: Hybrid DSpark
 on:
   pull_request:
     paths: &dspark-paths
+      - 'omarchy_mlx/ane_prefill.py'
+      - 'tests/test_ane_prefill.py'
+      - 'tools/ane_prefill_bench.py'
       - 'omarchy_mlx/hybrid_dspark.py'
       - 'omarchy_mlx/solospec.py'
       - 'tools/hybrid_dspark_bench.py'
@@ -47,7 +50,8 @@ jobs:
       # The tests skip themselves without mlx-lm, so a broken install must fail here.
       - run: >-
           "$VENV/bin/python" -c 'import mlx_lm.models.bailing_moe_linear, mlx_lm.models.kimi_linear, mlx_lm.models.qwen3_5'
-      - run: '"$VENV/bin/python" -m unittest -v tests/test_hybrid_dspark.py'
+      - run: '"$VENV/bin/python" -m unittest -v tests/test_ane_prefill.py tests/test_hybrid_dspark.py'
+      - run: '"$VENV/bin/python" tools/ane_prefill_bench.py --host'
 
   # Acceptance and parity do not depend on the GPU, so a CPU runner measures them on a real hybrid
   # model with a public DeepSpec drafter. Its speed says nothing about Apple Silicon.

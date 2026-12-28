@@ -209,9 +209,11 @@ class Drafter(nn.Module):
 
         return [KVCache() for _ in self.layers]
 
-    def observe(self, taps, cache):
+    def observe(self, taps, cache, *, ane_prefill=None, prompt_tokens=0):
         """Commit target rows: `taps` is (rows, len(target_layer_ids) * hidden_size)."""
-        context = self.hidden_norm(self.fc(taps[None]))
+        x = taps[None]
+        projected = self.fc(x) if ane_prefill is None else ane_prefill.project(self.fc, x, prompt_tokens)
+        context = self.hidden_norm(projected)
         for layer, c in zip(self.layers, cache):
             layer.self_attn.observe(context, c)
 
@@ -321,12 +323,17 @@ def decode(
     confidence=0.0,
     max_draft=MAX_DRAFT,
     prefill_step=512,
+    *,
+    ane_prefill=None,
 ):
     """Speculative decode of one sequence. `prompt` is a list of token ids.
 
     `sampler` maps a 1-D logits row to a token id (default: greedy). It draws the target's token at
     every position and a proposal survives only when it equals the draw, so the output is what
-    plain decode emits for the same draws."""
+    plain decode emits for the same draws.
+
+    `ane_prefill` optionally binds a qualified resident projection to `drafter.fc`.
+    Only prompt chunks can use it. The last prompt token starts the decode fence."""
     from mlx_lm.models.cache import make_prompt_cache
 
     caller, trunk = _split(model)
@@ -338,7 +345,7 @@ def decode(
     context = drafter.make_cache()
     taps = drafter.args.target_layer_ids
 
-    with _full_logits(), _recording(trunk, taps, mixers) as (outputs, inputs):
+    with _full_logits(), _recording(trunk, taps, mixers) as (outputs, inputs), contextlib.ExitStack() as phases:
 
         def forward(tokens):
             inputs.clear()
@@ -366,8 +373,14 @@ def decode(
 
         for start in range(0, len(prompt) - 1, prefill_step):
             _, rows = forward(prompt[start : min(start + prefill_step, len(prompt) - 1)])
-            drafter.observe(rows, context)
+            if ane_prefill is None:
+                drafter.observe(rows, context)
+            else:
+                drafter.observe(rows, context, ane_prefill=ane_prefill, prompt_tokens=len(prompt))
             mx.eval([c.state for c in cache], [c.state for c in context])
+        if ane_prefill is not None:
+            phases.enter_context(ane_prefill.gate.decode())
+            phases.callback(mx.synchronize)
         logits, rows = forward(prompt[-1:])
         drafter.observe(rows, context)
         _, pending = verify([None], logits)
