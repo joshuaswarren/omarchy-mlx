@@ -10,6 +10,8 @@ surfaces the pinned mlx-lm 0.31.3 loop gives the governor;
 test_serve_thermal_pinned_loop.py drives that real loop.
 """
 
+import contextlib
+import io
 import json
 import os
 import queue
@@ -870,6 +872,82 @@ class ServeLoopEmitsThermalPressureEventTests(unittest.TestCase):
         self.assertEqual(payload["admitted_batch_size"], 8)
         self.assertEqual(payload["batch_size"], 4)
         self.assertTrue(payload["queueing"])
+
+
+class ThermalEventSinkTests(unittest.TestCase):
+    """The real sink writes the gate's stream; it is not just wired up."""
+
+    def test_the_sink_writes_one_prefixed_json_line_to_stderr(self):
+        event = {"event": "thermal_pressure", "state": "sustained",
+                 "batch_size_multiplier": 0.5}
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()) as out:
+            shim.thermal_event(event)
+        # stderr, never stdout: stdout carries the server's own protocol output.
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(err.getvalue(), "[thermal] " + json.dumps(event) + "\n")
+        # The line is the machine-readable payload, not a repr of the event.
+        self.assertEqual(json.loads(err.getvalue().split("[thermal] ", 1)[1]), event)
+
+    def test_the_sink_flushes_so_a_tailing_gate_sees_the_line(self):
+        # Not buffered: the admission gate tails the pipe, and a line that sits
+        # in the process buffer until exit is a throttle it never hears about.
+        class Recorder(io.StringIO):
+            flushes = 0
+
+            def flush(self):
+                type(self).flushes += 1
+                return super().flush()
+
+        err = Recorder()
+        with contextlib.redirect_stderr(err):
+            shim.thermal_event({"event": "thermal_pressure", "state": "sustained"})
+        self.assertEqual(Recorder.flushes, 1)
+
+
+class ServeLoopThermalEventEndToEndTests(unittest.TestCase):
+    """install → real sink → the line the gate reads, with no sink patched."""
+
+    def test_the_loop_writes_the_gate_line_with_the_multiplier(self):
+        mod = fake_server(step=512, decode_concurrency=8, prompt_concurrency=4)
+        err = io.StringIO()
+        with mock.patch.object(thermal, "SUSTAINED_SECONDS", 0.0), \
+                SENSE_EVERY_TURN, \
+                mock.patch.object(thermal, "read_sample", return_value=hot()), \
+                contextlib.redirect_stderr(err):
+            shim.install_thermal_governor(mod)
+            gen = mod.ResponseGenerator()
+            gen.requests.put(("rqueue", "request", "args"))
+            self.assertIs(gen._next_request(), ("rqueue", "request", "args"))
+            batch = mod.BatchGenerator(completion_batch_size=8, prefill_batch_size=4)
+            batch._generation_batch.extend(["a"] * 4)
+            gen._tokenize(None, None, None)
+        lines = [ln for ln in err.getvalue().splitlines() if ln.startswith("[thermal] ")]
+        self.assertEqual(len(lines), 1, "the loop must emit exactly one gate line")
+        payload = json.loads(lines[0].split("[thermal] ", 1)[1])
+        self.assertEqual(payload["event"], "thermal_pressure")
+        self.assertEqual(payload["state"], "sustained")
+        self.assertEqual(payload["batch_size_multiplier"], 0.5)
+        self.assertEqual((payload["admitted_batch_size"], payload["batch_size"]), (8, 4))
+
+    def test_the_env_kill_switch_silences_the_stream_but_not_the_cut(self):
+        mod = fake_server(step=512, decode_concurrency=8, prompt_concurrency=4)
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, {"MLX_OMARCHY_THERMAL_EVENTS": "0"}), \
+                mock.patch.object(thermal, "SUSTAINED_SECONDS", 0.0), \
+                SENSE_EVERY_TURN, \
+                mock.patch.object(thermal, "read_sample", return_value=hot()), \
+                contextlib.redirect_stderr(err):
+            shim.install_thermal_governor(mod)
+            gen = mod.ResponseGenerator()
+            gen.requests.put(("rqueue", "request", "args"))
+            gen._next_request()
+            batch = mod.BatchGenerator(completion_batch_size=8, prefill_batch_size=4)
+            batch._generation_batch.extend(["a"] * 4)
+            gen._tokenize(None, None, None)
+            # The governor still cuts to half of the admitted batch while hot.
+            self.assertEqual(batch.completion_batch_size, 4)
+        self.assertEqual(err.getvalue(), "")
 
 
 if __name__ == "__main__":
