@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Aurora G41 coordination log entry",
+  "description": "One JSON object per line of aurora-coordination-log.jsonl, oldest first.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["timestamp", "agent_id", "summary"],
+  "properties": {
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Discord message creation time in UTC."
+    },
+    "agent_id": {
+      "type": "string",
+      "pattern": "^[0-9]+$",
+      "description": "Discord author ID, not a display name."
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 240,
+      "description": "Single-line excerpt containing the first G41 mention."
+    }
+  }
+}
