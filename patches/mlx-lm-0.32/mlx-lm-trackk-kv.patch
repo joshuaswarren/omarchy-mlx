@@ -60,10 +60,9 @@ diff --git a/mlx_lm/generate.py b/mlx_lm/generate.py
          tokenizer,
 diff --git a/mlx_lm/models/trackk_kv.py b/mlx_lm/models/trackk_kv.py
 new file mode 100644
-index 0000000..72e1de3
 --- /dev/null
 +++ b/mlx_lm/models/trackk_kv.py
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,567 @@
 +"""Track K compact KV cache (robbiemu/sufficient-work, MIT).
 +
 +Layer-selective asymmetric K10/V6 tile seals: every full 128-row tile of a
@@ -88,6 +87,8 @@ index 0000000..72e1de3
 +
 +def _bf16_round(x):
 +    return x.astype(mx.bfloat16).astype(mx.float32)
++
++
 +def _rint(x):
 +    # mx.round is half-away-from-zero where np.rint is half-to-even; the
 +    # codec's error bounds are measured from the actual residuals, so the
@@ -108,8 +109,8 @@ index 0000000..72e1de3
 +    return mx.sum(mx.sum(x * x, axis=-1), axis=-1)
 +
 +
-+def _codec(x, bits):
-+    """Per-channel affine codec over the row axis (-2). x is fp32."""
++def _codec_parts(x, bits):
++    """Compute affine codec quantities without synchronizing header bounds."""
 +    half = 1 << (bits - 1)
 +    low = mx.min(x, axis=-2, keepdims=True)
 +    high = mx.max(x, axis=-2, keepdims=True)
@@ -119,57 +120,107 @@ index 0000000..72e1de3
 +    )
 +    mu = _rint(mu * 2.0**34) * 2.0**-34
 +    slope = _rint(slope * 2.0**34) * 2.0**-34
-+    if float(mx.abs(mu).max()) > 2.0**16 or float(slope.max()) > min(
-+        2.0**16, 2.0**17 / half
-+    ):
-+        raise ValueError("affine header exceeds the proved magnitude limit")
++    mu_max = mx.abs(mu).max()
++    slope_max = slope.max()
 +    shifted = x - mu
 +    code = mx.clip(
 +        _rint(shifted / mx.where(slope == 0, 1.0, slope)), -half, half - 1
 +    )
 +    product = slope * code
 +    proxy = mu + product
-+    return mu, slope, code.astype(mx.int32), proxy, shifted, shifted - product
++    return (
++        mu,
++        slope,
++        code.astype(mx.int32),
++        proxy,
++        shifted,
++        shifted - product,
++        mu_max,
++        slope_max,
++        min(2.0**16, 2.0**17 / half),
++    )
 +
 +
-+def _page_stats(x):
++def _codec(x, bits):
++    """Per-channel affine codec over the row axis (-2). x is fp32."""
++    mu, slope, code, proxy, shifted, residual, mu_max, slope_max, slope_lim = (
++        _codec_parts(x, bits)
++    )
++    bounds = mx.stack((mu_max, slope_max)).tolist()
++    if bounds[0] > 2.0**16 or bounds[1] > slope_lim:
++        raise ValueError("affine header exceeds the proved magnitude limit")
++    return mu, slope, code, proxy, shifted, residual
++
++
++def _page_row_max(x):
++    """Per-32-row-page max row norm upper bound (skips Frobenius reduction)."""
++    p = x.reshape(*x.shape[:-2], PAGES, PAGE, x.shape[-1])
++    row_sq = mx.sum(p * p, axis=-1)
++    return _upper_norm(mx.max(row_sq, axis=-1))
++
++
++def _page_stats(x, *, return_row_sq_max=False):
 +    """Per-32-row-page (max row norm, Frobenius norm) upper bounds."""
 +    p = x.reshape(*x.shape[:-2], PAGES, PAGE, x.shape[-1])
 +    row_sq = mx.sum(p * p, axis=-1)
-+    row = _upper_norm(mx.max(row_sq, axis=-1))
++    row_sq_max = mx.max(row_sq, axis=-1)
++    row = _upper_norm(row_sq_max)
 +    frob = _upper_norm(mx.sum(row_sq, axis=-1))
++    if return_row_sq_max:
++        return row, frob, row_sq_max
 +    return row, frob
 +
 +
 +def _residual_geometry(shifted, residual):
 +    row, op = _page_stats(residual)
-+    shifted_row = _page_stats(shifted)[0]
++    shifted_row = _page_row_max(shifted)
 +    error = (shifted_row + row) * 2.0**-22
 +    return (row + error) * ADD_MARGIN, (op + 8.0 * error) * ADD_MARGIN
 +
 +
 +def seal_tile(k, v):
-+    """Seal one (B,H,128,128) fp32 K/V tile pair.
++    """Seal one ``(B,H,128,128)`` or batched ``(...,128,128)`` fp32 K/V tile pair.
 +
-+    Returns (packed int8 (B,H,128,128,2), headers bf16 (B,H,4,128),
-+    metadata fp32 (B,H,4,10), value bounds fp32 (B,H,3)).
++    Returns (packed int8 (...,128,128,2), headers bf16 (...,4,128),
++    metadata fp32 (...,4,10), value bounds fp32 (...,3)).
 +    """
-+    if float(mx.abs(k).max()) > 2.0**16 or float(mx.abs(v).max()) > 2.0**16:
-+        raise ValueError("KV operands exceed the finite magnitude limit")
-+    km, ks, kc, kp, k_shifted, k_residual = _codec(k, 10)
-+    vm, vs, vc, vp, v_shifted, v_residual = _codec(v, 6)
++    k_max = mx.abs(k).max()
++    v_max = mx.abs(v).max()
++    (
++        km,
++        ks,
++        kc,
++        kp,
++        k_shifted,
++        k_residual,
++        km_max,
++        ks_max,
++        ks_lim,
++    ) = _codec_parts(k, 10)
++    (
++        vm,
++        vs,
++        vc,
++        vp,
++        v_shifted,
++        v_residual,
++        vm_max,
++        vs_max,
++        vs_lim,
++    ) = _codec_parts(v, 6)
 +
-+    kc4 = mx.floor(kc.astype(mx.float32) / 4).astype(mx.int32)
-+    rem = kc - kc4 * 4
++    # Signed int32 right-shift by 2 equals floor(kc / 4) across [-512, 511].
++    kc4 = mx.right_shift(kc, 2)
++    rem = kc & 3
 +    key_high = kc4.astype(mx.int8)
-+    shared = (vc * 4 + rem).astype(mx.int8)
++    shared = (mx.left_shift(vc, 2) | rem).astype(mx.int8)
 +    packed = mx.stack((key_high, shared), axis=-1)
 +
-+    kp_row = _page_stats(kp)[0]
-+    vp_row = _page_stats(vp)[0]
++    kp_row = _page_row_max(kp)
++    vp_row = _page_row_max(vp)
 +    mu_row = _upper_norm(_sq_all(km))
-+    k_row = _page_stats(k)[0]
-+    v_row, v_op = _page_stats(v)
++    k_row = _page_row_max(k)
++    v_row, v_op, v_row_sq_max = _page_stats(v, return_row_sq_max=True)
 +    kr_row, kr_op = _residual_geometry(k_shifted, k_residual)
 +    vr_row, vr_op = _residual_geometry(v_shifted, v_residual)
 +    kc_row, kc_op = _page_stats(kc.astype(mx.float32))
@@ -194,7 +245,7 @@ index 0000000..72e1de3
 +        axis=-1,
 +    ).astype(mx.float32)
 +
-+    v_row_all = mx.max(mx.sum(v * v, axis=-1), axis=-1)
++    v_row_all = mx.max(v_row_sq_max, axis=-1)
 +    value_lower = _lower_norm(v_row_all)
 +    value_upper = mx.max(
 +        mx.maximum(v_row, vp_row * ADD_MARGIN), axis=-1
@@ -215,6 +266,21 @@ index 0000000..72e1de3
 +        ),
 +        axis=-2,
 +    ).astype(mx.bfloat16)
++
++    # Evaluate bounds together with the tile outputs in one graph pass so
++    # k and v are read once; raise before returning on any out-of-range value.
++    checks = mx.stack((k_max, v_max, km_max, ks_max, vm_max, vs_max))
++    mx.eval(checks, packed, hdr, meta, vbound)
++    bounds = checks.tolist()
++    if bounds[0] > 2.0**16 or bounds[1] > 2.0**16:
++        raise ValueError("KV operands exceed the finite magnitude limit")
++    if (
++        bounds[2] > 2.0**16
++        or bounds[3] > ks_lim
++        or bounds[4] > 2.0**16
++        or bounds[5] > vs_lim
++    ):
++        raise ValueError("affine header exceeds the proved magnitude limit")
 +    return packed, hdr, meta, vbound
 +
 +
@@ -222,9 +288,9 @@ index 0000000..72e1de3
 +    """Decode a sealed tile pair to bf16 (…,128,128) K and V."""
 +    kh = packed[..., 0].astype(mx.int32)
 +    s = packed[..., 1].astype(mx.int32)
-+    vc = mx.floor(s.astype(mx.float32) / 4).astype(mx.int32)
-+    rem = s - vc * 4
-+    kc = kh * 4 + rem
++    vc = mx.right_shift(s, 2)
++    rem = s & 3
++    kc = mx.left_shift(kh, 2) | rem
 +    km, ks, vm, vs = (hdr[..., i, :].astype(mx.float32) for i in range(4))
 +    k = km[..., None, :] + ks[..., None, :] * kc.astype(mx.float32)
 +    v = vm[..., None, :] + vs[..., None, :] * vc.astype(mx.float32)
@@ -254,11 +320,17 @@ index 0000000..72e1de3
 +
 +    # -- storage ---------------------------------------------------------
 +
-+    def _ensure_tiles(self, n):
++    def _ensure_tiles(self, n, B=None, H=None):
 +        if self._packed is not None and self._packed.shape[-4] >= n:
 +            return
-+        cap = max(4, (n + 3) // 4 * 4)
-+        B, H = self._k_tail.shape[0], self._k_tail.shape[1]
++        aligned = max(4, ((n + 3) // 4) * 4)
++        cap = (
++            aligned
++            if self._packed is None
++            else max(self._packed.shape[-4] * 2, aligned)
++        )
++        if B is None:
++            B, H = self._k_tail.shape[0], self._k_tail.shape[1]
 +        packed = mx.zeros((B, H, cap, TILE, TILE, 2), mx.int8)
 +        hdr = mx.zeros((B, H, cap, 4, TILE), mx.bfloat16)
 +        meta = mx.zeros((B, H, cap, PAGES, 10), mx.float32)
@@ -283,34 +355,35 @@ index 0000000..72e1de3
 +            vbound,
 +        )
 +
-+    def _seal_next(self):
-+        k = self._k_tail[..., :TILE, :].astype(mx.float32)
-+        v = self._v_tail[..., :TILE, :].astype(mx.float32)
-+        self._ensure_tiles(self._sealed + 1)
-+        packed, hdr, meta, vbound = seal_tile(k, v)
-+        i = self._sealed
-+        self._packed[..., i, :, :, :] = packed
-+        self._hdr[..., i, :, :] = hdr
-+        self._meta[..., i, :, :] = meta
-+        self._vbound[..., i, :] = vbound
-+        self._sealed += 1
-+        rem = self._tail - TILE
-+        cap = max(TILE, ((rem + TILE - 1) // TILE) * TILE)
-+        nk = mx.zeros(
-+            (*self._k_tail.shape[:-2], cap, self._k_tail.shape[-1]),
-+            self._k_tail.dtype,
-+        )
-+        nv = mx.zeros(
-+            (*self._v_tail.shape[:-2], cap, self._v_tail.shape[-1]),
-+            self._v_tail.dtype,
-+        )
-+        nk[..., :rem, :] = self._k_tail[..., TILE : self._tail, :]
-+        nv[..., :rem, :] = self._v_tail[..., TILE : self._tail, :]
-+        self._k_tail, self._v_tail = nk, nv
-+        self._tail = rem
++    def _seal_batch(self, k_rows, v_rows, n_tiles):
++        """Seal ``n_tiles`` contiguous 128-row tiles in one vectorized pass."""
++        B, H = k_rows.shape[0], k_rows.shape[1]
++        k_batch = k_rows.reshape(B, H, n_tiles, TILE, TILE).astype(mx.float32)
++        v_batch = v_rows.reshape(B, H, n_tiles, TILE, TILE).astype(mx.float32)
++        packed, hdr, meta, vbound = seal_tile(k_batch, v_batch)
++        start = self._sealed
++        end = start + n_tiles
++        if self._packed is None and n_tiles >= 4 and n_tiles % 4 == 0:
++            # First prefill chunk aligns with tile capacity: adopt buffers
++            # directly instead of zero-filling and slice-updating them.
++            self._packed, self._hdr, self._meta, self._vbound = (
++                packed,
++                hdr,
++                meta,
++                vbound,
++            )
++        else:
++            self._ensure_tiles(end, B=B, H=H)
++            self._packed[..., start:end, :, :, :] = packed
++            self._hdr[..., start:end, :, :] = hdr
++            self._meta[..., start:end, :, :] = meta
++            self._vbound[..., start:end, :] = vbound
++        self._sealed = end
 +
 +    def _dequant_tile(self, i):
 +        k, v = open_tile(self._packed[..., i, :, :, :], self._hdr[..., i, :, :])
++        if self._dtype == mx.bfloat16:
++            return k, v
 +        return k.astype(self._dtype), v.astype(self._dtype)
 +
 +    def _dequant_all(self):
@@ -322,6 +395,8 @@ index 0000000..72e1de3
 +        )
 +        k = k.reshape(*k.shape[:-3], self._sealed * TILE, TILE)
 +        v = v.reshape(*v.shape[:-3], self._sealed * TILE, TILE)
++        if self._dtype == mx.bfloat16:
++            return k, v
 +        return k.astype(self._dtype), v.astype(self._dtype)
 +
 +    # -- cache API ---------------------------------------------------------
@@ -332,25 +407,70 @@ index 0000000..72e1de3
 +        if self._k_tail is None:
 +            self._dtype = keys.dtype
 +            self._dense_only = Dk != TILE or Dv != TILE or Dk != Dv
-+            cap = max(TILE, ((S + TILE - 1) // TILE) * TILE)
++            cap = (
++                max(TILE, ((S + TILE - 1) // TILE) * TILE)
++                if self._dense_only
++                else TILE
++            )
 +            self._k_tail = mx.zeros((B, H, cap, Dk), keys.dtype)
 +            self._v_tail = mx.zeros((B, H, cap, Dv), values.dtype)
-+        need = self._tail + S
-+        if need > self._k_tail.shape[-2]:
-+            cap = max(self._k_tail.shape[-2] * 2, need)
-+            cap = ((cap + TILE - 1) // TILE) * TILE
-+            nk = mx.zeros((B, H, cap, Dk), self._k_tail.dtype)
-+            nv = mx.zeros((B, H, cap, Dv), self._v_tail.dtype)
-+            nk[..., : self._tail, :] = self._k_tail[..., : self._tail, :]
-+            nv[..., : self._tail, :] = self._v_tail[..., : self._tail, :]
-+            self._k_tail, self._v_tail = nk, nv
-+        self._k_tail[..., self._tail : self._tail + S, :] = keys
-+        self._v_tail[..., self._tail : self._tail + S, :] = values
-+        self._tail += S
++
++        if self._dense_only:
++            need = self._tail + S
++            if need > self._k_tail.shape[-2]:
++                cap = max(self._k_tail.shape[-2] * 2, need)
++                cap = ((cap + TILE - 1) // TILE) * TILE
++                nk = mx.zeros((B, H, cap, Dk), self._k_tail.dtype)
++                nv = mx.zeros((B, H, cap, Dv), self._v_tail.dtype)
++                nk[..., : self._tail, :] = self._k_tail[..., : self._tail, :]
++                nv[..., : self._tail, :] = self._v_tail[..., : self._tail, :]
++                self._k_tail, self._v_tail = nk, nv
++            self._k_tail[..., self._tail : self._tail + S, :] = keys
++            self._v_tail[..., self._tail : self._tail + S, :] = values
++            self._tail += S
++            self.offset += S
++            return
++
++        total = self._tail + S
++        if total < TILE:
++            if self._k_tail.shape[-2] < TILE:
++                nk = mx.zeros((B, H, TILE, Dk), self._k_tail.dtype)
++                nv = mx.zeros((B, H, TILE, Dv), self._v_tail.dtype)
++                if self._tail:
++                    nk[..., : self._tail, :] = self._k_tail[..., : self._tail, :]
++                    nv[..., : self._tail, :] = self._v_tail[..., : self._tail, :]
++                self._k_tail, self._v_tail = nk, nv
++            self._k_tail[..., self._tail : total, :] = keys
++            self._v_tail[..., self._tail : total, :] = values
++            self._tail = total
++            self.offset += S
++            return
++
++        if self._tail == 0:
++            k_stream, v_stream = keys, values
++        else:
++            k_stream = mx.concatenate(
++                (self._k_tail[..., : self._tail, :], keys), axis=-2
++            )
++            v_stream = mx.concatenate(
++                (self._v_tail[..., : self._tail, :], values), axis=-2
++            )
++
++        n_tiles = total // TILE
++        n_seal = n_tiles * TILE
++        rem = total - n_seal
++        self._seal_batch(
++            k_stream[..., :n_seal, :], v_stream[..., :n_seal, :], n_tiles
++        )
++
++        if self._k_tail.shape[-2] != TILE:
++            self._k_tail = mx.zeros((B, H, TILE, Dk), self._dtype)
++            self._v_tail = mx.zeros((B, H, TILE, Dv), self._dtype)
++        if rem > 0:
++            self._k_tail[..., :rem, :] = k_stream[..., n_seal:, :]
++            self._v_tail[..., :rem, :] = v_stream[..., n_seal:, :]
++        self._tail = rem
 +        self.offset += S
-+        if not self._dense_only:
-+            while self._tail >= TILE:
-+                self._seal_next()
 +
 +    def update_and_fetch(self, keys, values):
 +        self._ingest(keys, values)
@@ -358,6 +478,8 @@ index 0000000..72e1de3
 +
 +    def keys_and_values(self):
 +        dk, dv = self._dequant_all()
++        if self._tail == 0 and dk is not None:
++            return dk, dv
 +        kt = self._k_tail[..., : self._tail, :]
 +        vt = self._v_tail[..., : self._tail, :]
 +        k = kt if dk is None else mx.concatenate((dk, kt), axis=-2)
@@ -378,22 +500,26 @@ index 0000000..72e1de3
 +
 +    def trim(self, n):
 +        n = min(self.offset, n)
++        if n == 0:
++            return 0
 +        new_offset = self.offset - n
-+        while self._sealed * TILE > new_offset:
-+            self._sealed -= 1
-+            dk, dv = self._dequant_tile(self._sealed)
-+            cap = self._tail + TILE
++        if self._dense_only or new_offset >= self._sealed * TILE:
++            self.offset = new_offset
++            self._tail = new_offset - self._sealed * TILE
++            return n
++        new_sealed = new_offset // TILE
++        new_tail = new_offset - new_sealed * TILE
++        if new_tail > 0:
++            dk, dv = self._dequant_tile(new_sealed)
 +            B, H = self._k_tail.shape[0], self._k_tail.shape[1]
-+            nk = mx.zeros((B, H, cap, dk.shape[-1]), self._dtype)
-+            nv = mx.zeros((B, H, cap, dv.shape[-1]), self._dtype)
-+            nk[..., :TILE, :] = dk
-+            nk[..., TILE:, :] = self._k_tail[..., : self._tail, :]
-+            nv[..., :TILE, :] = dv
-+            nv[..., TILE:, :] = self._v_tail[..., : self._tail, :]
-+            self._k_tail, self._v_tail = nk, nv
-+            self._tail += TILE
++            if self._k_tail.shape[-2] < TILE:
++                self._k_tail = mx.zeros((B, H, TILE, dk.shape[-1]), self._dtype)
++                self._v_tail = mx.zeros((B, H, TILE, dv.shape[-1]), self._dtype)
++            self._k_tail[..., :new_tail, :] = dk[..., :new_tail, :]
++            self._v_tail[..., :new_tail, :] = dv[..., :new_tail, :]
++        self._sealed = new_sealed
 +        self.offset = new_offset
-+        self._tail = new_offset - self._sealed * TILE
++        self._tail = new_tail
 +        return n
 +
 +    def make_mask(self, *args, **kwargs):
@@ -488,8 +614,11 @@ index 0000000..72e1de3
 +        return entry
 +    if getattr(entry, "_omarchy_indexer", False):
 +        return entry
-+    keys = entry.keys
-+    values = entry.values
++    if getattr(entry, "prefix_keys", None) is not None:
++        keys, values = entry.keys_and_values()
++    else:
++        keys = entry.keys
++        values = entry.values
 +    if (
 +        keys.shape[-1] != TILE
 +        or values.shape[-1] != TILE
