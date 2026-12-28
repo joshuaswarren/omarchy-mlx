@@ -20,6 +20,7 @@ try:
     from mlx_lm.models.cache import make_prompt_cache
 
     from omarchy_mlx import hybrid_dspark
+    from omarchy_mlx.ane_prefill import AnePrefill
     from omarchy_mlx.hybrid_dspark import (
         Drafter,
         DrafterArgs,
@@ -275,6 +276,43 @@ class DecodeTest(unittest.TestCase):
     def setUp(self):
         mx.random.seed(11)
 
+    def test_prompt_projection_stops_before_the_last_prompt_token_and_verification(self):
+        model = _dense()
+        drafter = _drafter(model)
+        model.set_dtype(mx.float16)
+        drafter.set_dtype(mx.float16)
+        prompt = (PROMPT * 293)[:2048]
+        want = decode(model, prompt, drafter, 5).tokens
+        worker = ProjectionWorker(drafter.fc)
+        split = AnePrefill(drafter.fc, worker, "fc", 128)
+        observed = []
+
+        def sample(row):
+            with split.gate.prefill(2048) as admitted:
+                observed.append(admitted)
+            return mx.argmax(row).item()
+
+        got = decode(model, prompt, drafter, 5, sampler=sample, ane_prefill=split)
+        self.assertEqual(got.tokens, want)
+        self.assertEqual(worker.rows, [128] * 4)
+        self.assertTrue(observed)
+        self.assertFalse(any(observed))
+        with split.gate.prefill(2048) as admitted:
+            self.assertTrue(admitted)
+
+    def test_failed_sampler_does_not_block_the_next_request(self):
+        model = _dense()
+        drafter = _drafter(model)
+        split = AnePrefill(drafter.fc, ProjectionWorker(drafter.fc), "fc", 2)
+
+        def fail(row):
+            raise ValueError("stop sampling")
+
+        with self.assertRaisesRegex(ValueError, "stop sampling"):
+            decode(model, PROMPT, drafter, 3, sampler=fail, ane_prefill=split)
+        with split.gate.prefill(4096) as admitted:
+            self.assertTrue(admitted)
+
     def test_untrained_drafter_never_changes_the_output(self):
         for name, build in FAMILIES.items():
             with self.subTest(name):
@@ -351,6 +389,81 @@ class DecodeTest(unittest.TestCase):
         got = decode(model, PROMPT, drafter, 12, confidence=1.1)
         self.assertEqual(got.tokens, _plain(model, PROMPT, 12)[0])
         self.assertEqual([len(r.proposal) for r in got.rounds], [1] * 12)
+
+
+class ProjectionWorker:
+    """Exercise the worker byte boundary with an independent MLX projection."""
+
+    def __init__(self, linear):
+        self.linear = linear
+        self.rows = []
+
+    def submit(self, bundle, tag, inputs, outputs):
+        import numpy as np
+
+        (payload,) = inputs.values()
+        x = np.frombuffer(payload, dtype=np.float16).reshape(-1, self.linear.weight.shape[1])
+        self.rows.append(len(x))
+        return {outputs[0]: np.asarray(self.linear(mx.array(x))).tobytes()}
+
+
+@unittest.skipUnless(_HAS_MLX, "mlx + mlx_lm are not installed on this host")
+class ProjectionTest(unittest.TestCase):
+    def setUp(self):
+        import mlx.nn as nn
+
+        self.linear = nn.Linear(4, 3, bias=False)
+        self.linear.weight = mx.arange(12, dtype=mx.float16).reshape(3, 4)
+        self.worker = ProjectionWorker(self.linear)
+        self.split = AnePrefill(self.linear, self.worker, "fc", 4)
+        self.x = mx.arange(36, dtype=mx.float16).reshape(1, 9, 4)
+
+    def test_prefix_and_uneven_gpu_tail_preserve_every_row_in_order(self):
+        got = self.split.project(self.linear, self.x, 8192)
+        self.assertEqual(self.worker.rows, [4])
+        self.assertEqual(got.dtype, self.x.dtype)
+        self.assertEqual(got.tolist(), self.linear(self.x).tolist())
+
+    def test_ineligible_chunks_use_the_original_linear(self):
+        for x in (self.x[:, :1], self.x[:, :4], self.x.astype(mx.float32), mx.repeat(self.x, 2, axis=0)):
+            self.assertEqual(self.split.project(self.linear, x, 2048).tolist(), self.linear(x).tolist())
+        for tokens in (2047, 8193):
+            self.assertEqual(self.split.project(self.linear, self.x, tokens).tolist(), self.linear(self.x).tolist())
+        with self.split.gate.decode():
+            self.assertEqual(self.split.project(self.linear, self.x, 2048).tolist(), self.linear(self.x).tolist())
+        self.assertEqual(self.worker.rows, [])
+
+    def test_other_weights_never_use_the_bound_program(self):
+        import mlx.nn as nn
+
+        other = nn.Linear(4, 3, bias=False)
+        other.weight = -self.linear.weight
+        self.assertEqual(self.split.project(other, self.x, 2048).tolist(), other(self.x).tolist())
+        self.assertEqual(self.worker.rows, [])
+
+    def test_replaced_weights_or_a_bias_use_the_gpu(self):
+        self.linear.weight = -self.linear.weight
+        got = self.split.project(self.linear, self.x, 2048)
+        self.assertEqual(got.tolist(), self.linear(self.x).tolist())
+        self.linear.bias = mx.ones(3, dtype=mx.float16)
+        biased = AnePrefill(self.linear, self.worker, "fc", 4)
+        got = biased.project(self.linear, self.x, 2048)
+        self.assertEqual(got.tolist(), self.linear(self.x).tolist())
+        self.assertEqual(self.worker.rows, [])
+
+    def test_invalid_tile_size_is_rejected(self):
+        for size in (0, -1, 1.5, True):
+            with self.assertRaises(ValueError):
+                AnePrefill(self.linear, self.worker, "fc", size)
+
+    def test_bad_result_and_worker_timeout_propagate_without_retry(self):
+        for error, result in ((ValueError, {"y": b"bad"}), (TimeoutError, TimeoutError("deadline"))):
+            with mock.patch.object(self.worker, "submit", side_effect=[result]) as submit:
+                with self.assertRaises(error):
+                    self.split.project(self.linear, self.x, 2048)
+                self.assertEqual(submit.call_count, 1)
+        self.split.project(self.linear, self.x, 2048)
+        self.assertEqual(self.worker.rows, [4])
 
 
 if __name__ == "__main__":
