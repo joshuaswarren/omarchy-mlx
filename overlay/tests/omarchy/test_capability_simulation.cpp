@@ -2986,6 +2986,75 @@ struct EnvScope {
   }
 };
 
+TEST_CASE("G18G short Q4 prefill uses one 16-row band unless overridden") {
+  EnvScope r4("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
+  const std::string m6 = "Apple M6 (G18G B1)";
+  auto cap = [&](const std::string& device) {
+    omarchy::env_note_eval();
+    return omarchy::qmm_fma_rows4_max_m(device);
+  };
+  unsetenv(r4.name);
+  CHECK_EQ(cap(m6), 16u);
+  CHECK_EQ(cap("Apple M5 (G17G B1)"), 0u);
+  CHECK_EQ(cap("AMD Radeon RX 9070 (RADV GFX1201)"), 32u);
+  setenv(r4.name, "invalid", 1);
+  CHECK_EQ(cap(m6), 16u);
+  setenv(r4.name, "0", 1);
+  CHECK_EQ(cap(m6), 0u);
+  setenv(r4.name, "12", 1);
+  CHECK_EQ(cap(m6), 12u);
+}
+
+TEST_CASE("G18G short Q4 prefill matches the 32-row FMA kernel byte for byte") {
+  if (!profile_is("m6-g18g") || !compute_available()) {
+    return;
+  }
+  REQUIRE(caps().device_name.find("G18G") != std::string::npos);
+  using K = omarchy::ComputeKernel;
+  EnvScope r4("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
+  EnvScope r8("MLX_OMARCHY_QMM_FMA_R8_MAX_M");
+  unsetenv(r8.name);
+  const auto stream = gpu_stream();
+  // Three K groups and a partial final column tile exercise staging and drain.
+  constexpr int k = 192, n = 130;
+  std::mt19937 gen(42);
+  std::uniform_real_distribution<float> dist(-2.0f, 2.0f);
+  std::vector<float> matrix(n * k);
+  for (auto& v : matrix) {
+    v = dist(gen);
+  }
+  auto host = host_affine_quantize(matrix, n, k, 64, 4);
+  array w(host.words.begin(), Shape{n, k / 8}, uint32);
+  array scales(host.scales.begin(), Shape{n, k / 64}, bfloat16);
+  array biases(host.biases.begin(), Shape{n, k / 64}, bfloat16);
+  for (int m : {9, 13, 16, 17}) {
+    CAPTURE(m);
+    std::vector<float> values(m * k);
+    for (auto& v : values) {
+      v = dist(gen);
+    }
+    array x(values.begin(), Shape{m, k}, bfloat16);
+    auto run = [&](K expected) {
+      omarchy::env_note_eval();
+      auto out = quantized_matmul(
+          x, w, scales, biases, true, 64, 4, "affine", std::nullopt, stream);
+      out.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(),
+               static_cast<int64_t>(expected));
+      return out;
+    };
+    unsetenv(r4.name);
+    auto actual = run(m <= 16 ? K::QmmPrefillFmaRows4BF16
+                              : K::QmmPrefillFmaRows8BF16);
+    setenv(r4.name, "0", 1);
+    auto baseline = run(K::QmmPrefillFmaRows8BF16);
+    REQUIRE_EQ(actual.nbytes(), baseline.nbytes());
+    CHECK_EQ(std::memcmp(actual.data<bfloat16_t>(), baseline.data<bfloat16_t>(),
+                         actual.nbytes()), 0);
+  }
+}
+
 TEST_CASE("M3 parts keep designed fallbacks and every lever stays env-overridable") {
   using namespace omarchy;
   const std::string g15g = "Apple M3 (G15G B1)";
