@@ -36,6 +36,18 @@ READERS = 4  # the pread fallback's thread count (stream.py's READERS)
 _lib_cache = []
 
 
+def prefetch_prefix(path, length):
+    """Hint a bounded buffered read without waiting or owning the file."""
+    if length <= 0 or not hasattr(os, "POSIX_FADV_WILLNEED"):
+        return
+    try:
+        with open(path, "rb", buffering=0) as file:
+            os.posix_fadvise(file.fileno(), 0, length, os.POSIX_FADV_WILLNEED)
+    except OSError:
+        # Regular reads still determine success and report any I/O error.
+        pass
+
+
 def _lib():
     if not _lib_cache:
         lib = None
