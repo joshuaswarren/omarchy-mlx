@@ -47,6 +47,12 @@ def echo_device_target(device):
             os._exit(1)
         if request == "boom":
             raise ValueError("discrete-GPU allocation refused: working set")
+        if request == "boom-oserror":
+            raise FileNotFoundError("model path missing")  # OSError family, from the handler
+        if request == "boom-eof":
+            raise EOFError("handler EOF")               # same family as a worker exit
+        if request == "boom-pipe":
+            raise BrokenPipeError("handler pipe")       # same family as a worker exit
         return {"pinned": int(pinned), "request": request, "pid": os.getpid()}
 
     return handle
@@ -156,6 +162,22 @@ def test_ordinary_error_does_not_evict_the_device():
         with pytest.raises(ValueError, match="refused"):
             pool.submit("boom").result(timeout=T)
         assert pool.evicted == ()
+        assert pool.submit("after").result(timeout=T)["pinned"] == 0
+
+
+@pytest.mark.parametrize("fault, exc_type", [
+    ("boom-oserror", FileNotFoundError),
+    ("boom-eof", EOFError),
+    ("boom-pipe", BrokenPipeError),
+])
+def test_handler_oserror_is_an_error_not_a_worker_exit(fault, exc_type):
+    with device_pool.DevicePool(echo_device_target,
+                                devices=[EGPU_A, INTERNAL]) as pool:
+        with pytest.raises(exc_type):
+            pool.submit(fault).result(timeout=T)
+        # The OSError family is also a worker-exit signal; the handler's is not.
+        assert pool.evicted == ()
+        assert [d.index for d in pool.running_devices] == [0]
         assert pool.submit("after").result(timeout=T)["pinned"] == 0
 
 

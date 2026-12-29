@@ -112,6 +112,11 @@ def _serve(conn, device: PoolDevice, target, env: dict) -> None:
             _reply(conn, "lost" if is_device_lost(exc) else "error", exc)
 
 
+class _WorkerExit(Exception):
+    """Internal: the worker exited or could not start; the message is the
+    eviction reason."""
+
+
 class _Worker:
     def __init__(self, device: PoolDevice, role: str):
         self.device = device
@@ -208,20 +213,31 @@ class DevicePool:
         for attempt in range(2):
             worker = self._pick()
             try:
+                return self._attempt(worker, request)
+            except _WorkerExit as exc:
+                self._evict(worker, str(exc))
+                if attempt == 1:
+                    raise DeviceLost(worker.device) from exc
+
+    def _attempt(self, worker: _Worker, request):
+        """Run one request on one worker: returns the response, raises the
+        worker's own exception unchanged, or _WorkerExit with the eviction
+        reason when the worker exited or could not start."""
+        try:
+            try:
                 status, payload = self._call(worker, request)
-                if status == "ok":
-                    return payload
-                if status == "error":
-                    raise payload
-                reason = ("device lost" if status == "lost"
-                          else f"worker failed to start: {payload!r}")
             except (EOFError, BrokenPipeError, OSError) as exc:
-                reason = f"worker exited ({type(exc).__name__})"
-            finally:
-                self._release(worker)
-            self._evict(worker, reason)
-            if attempt == 1:
-                raise DeviceLost(worker.device)
+                raise _WorkerExit(f"worker exited ({type(exc).__name__})") from exc
+            if status == "ok":
+                return payload
+            if status == "error":
+                # Outside the transport except above: a handler's OSError (a
+                # missing model path) is not a worker exit and evicts nothing.
+                raise payload
+            raise _WorkerExit("device lost" if status == "lost"
+                              else f"worker failed to start: {payload!r}")
+        finally:
+            self._release(worker)
 
     def _call(self, worker: _Worker, request):
         """Send one request and wait for its reply, starting the worker first."""
