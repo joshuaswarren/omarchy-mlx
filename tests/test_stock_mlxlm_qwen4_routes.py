@@ -470,6 +470,11 @@ _MLX_LM_BASE_STUB = textwrap.dedent(
 
     def scaled_dot_product_attention(q, k, v, cache=None, scale=1.0, mask=None):
         return q
+
+    def quantized_scaled_dot_product_attention(
+        q, k, v, scale=None, mask=None, group_size=64, bits=4
+    ):
+        return q
     """
 )
 

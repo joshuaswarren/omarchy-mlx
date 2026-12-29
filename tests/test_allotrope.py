@@ -17,10 +17,13 @@ try:
         AllotropeCache,
         Format,
         LayeredCaches,
+        Page,
         Policy,
         Precision,
         Slab,
         SlabFull,
+        Span,
+        VirtualPageTable,
         TOKENS_PER_BLOCK,
         _packed_sizes,
     )
@@ -49,6 +52,28 @@ class TestPackedSizes(unittest.TestCase):
         with patch.object(mx, "array", side_effect=AssertionError("size lookup allocated an array")):
             self.assertEqual(_packed_sizes((1, 4, 64, 128), mx.bfloat16, Format(Precision.Q4)), (16384, 1024, 1024))
             self.assertEqual(_packed_sizes((1, 4, 64, 128), mx.float32, Format(Precision.Q8)), (32768, 2048, 2048))
+
+
+@unittest.skipUnless(_HAS_MLX, "mlx.core not installed")
+class TestVirtualPageTable(unittest.TestCase):
+    def test_layer_clear_preserves_page_order_and_other_layers(self):
+        table = VirtualPageTable()
+        a, b, c, other = (
+            Page(Span(i, 8), Format(16), 1, mx.float16, (1, 1, 1, 4))
+            for i in range(0, 32, 8)
+        )
+        table.append(2, "v", a)
+        table.append(2, "k", b)
+        table.append(1, "k", other)
+        table.append(2, "v", c)
+
+        self.assertEqual([key for key, _ in table.all_pages()], [(1, "k"), (2, "k"), (2, "v")])
+        self.assertEqual(table.clear_layer(2), [a, c, b])
+        self.assertEqual(table.clear_layer(2), [])
+        self.assertEqual(table.pages(2, "k"), [])
+        self.assertEqual(table.pages(1, "v"), [])
+        self.assertIs(table.pages(1, "k")[0], other)
+        self.assertEqual(list(table.all_pages()), [((1, "k"), [other])])
 
 
 @unittest.skipUnless(_HAS_MLX, "mlx.core not installed")
