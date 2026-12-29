@@ -1,11 +1,9 @@
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -1996,8 +1996,32 @@
-             cache.reserve = reserve
-             if is_indexer:
+@@ -1998,6 +1998,30 @@
                  cache._omarchy_indexer = True
              return cache
-
+ 
 +        if len(caches) == 1 and not is_indexer:
 +            source = caches[0]
 +            if (
