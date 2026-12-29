@@ -26,9 +26,25 @@ wheel's RECORD (verified=match). --allow-unverified downgrades a source build
 (verified=unverified or no-metadata) to a printed warning; a mismatch always
 refuses.
 
-The spec is a parameter, because the number differs per part:
---spec-gbs 614 is the 128 GB 40-core-GPU M5 Max; --spec-gbs 273 is the DGX
-Spark (GB10). The percentage is printed for every spec given.
+The percentage of theoretical spec needs the number for the part that is
+running, so the spec is resolved rather than assumed. Apple lists two M5 Max
+parts with different bandwidth: the 32-core GPU part is 460 GB/s (36 GB) and
+the 40-core GPU part is 614 GB/s (48, 64 or 128 GB) (apple.com/macbook-pro/
+specs/, read 2026-12-28). Resolution order: --spec-gbs (an explicit number
+wins; a comma list prints a percentage for each), --gpu-cores (table lookup),
+the runtime core count (vulkaninfo's activeComputeUnitCount, then the device
+tree's apple,core-count), then the memory configuration the spec page ties to
+each part, labelled inference. The receipt records the number, the rule that
+chose it and the source; a part that resolves to nothing gets no percentage.
+
+The structured receipt (--json, and one "result:" JSON line per op) carries
+the measured GB/s, the percentage of theoretical spec, the resolved spec with
+its source, the provenance dict and the exact command. Host identity (host
+and user names, home paths, dotted-quad addresses) is redacted with the
+Redactor from scripts/collect_common.py before the record is written; chip,
+model and device names are kept. A quiescence verdict (count of model-server
+processes and the 1-minute load, never raw process output) is recorded beside
+the numbers, because a desktop in use shares the GPU.
 
 Self-test (no GPU, no mlx needed): python3 bench_memory_bandwidth.py --self-test
 proves the byte accounting, the median and spread statistics, the percentage
@@ -57,7 +73,46 @@ from pathlib import Path
 GIB = 1 << 30
 GB = 1_000_000_000
 UNSTABLE_SPREAD = 1.25
-DEFAULT_SPEC = "614"  # 128 GB 40-core-GPU M5 Max, GB/s
+
+# Theoretical memory bandwidth per part, with its source. Every number here is
+# quoted from one publisher page so a receipt can name where its percentage's
+# denominator came from.
+SPEC_SOURCE = {
+    "publisher": "Apple",
+    "title": "MacBook Pro Tech Specifications",
+    "url": "https://www.apple.com/macbook-pro/specs/",
+    "retrieved": "2026-12-28",
+}
+# chip -> parts. gpu_cores None means every configuration of the chip shares
+# the figure; memory_gb lists the memory configurations the page sells the
+# part with (None when the page does not tie them to the part).
+SPEC_TABLE = {
+    "M5 Max": [
+        {"gpu_cores": 40, "memory_gb": (48, 64, 128), "gbps": 614.0,
+         "variant": "40-core GPU"},
+        {"gpu_cores": 32, "memory_gb": (36,), "gbps": 460.0,
+         "variant": "32-core GPU"},
+    ],
+    "M5 Pro": [
+        {"gpu_cores": None, "memory_gb": None, "gbps": 307.0,
+         "variant": "16- or 20-core GPU"},
+    ],
+}
+# Memory a machine reports is below the configuration's name (128 GB reports
+# about 122 GiB of MemTotal), so a configuration matches within this fraction.
+MEMORY_MATCH_FRACTION = 0.10
+# Process names that mark a host as serving; only a count is ever recorded.
+SERVING_PROCESS_NAMES = (
+    "mlx_lm", "mlx-lm", "mlx_omarchy", "mlx-serve", "mlsx", "omlx", "vllm",
+    "llama-server", "llama.cpp", "ollama", "litellm", "text-generation",
+    "lmstudio", "sglang", "tensorfold", "sushi", "mcdma",
+)
+# Record keys that hold chip, model or device names. A host named after a
+# model word ("m5") must not redact inside them.
+IDENTITY_KEYS = frozenset((
+    "model", "chip", "chip_name", "compatible", "deviceName", "device_name",
+    "product", "product_name", "machine_model", "variant",
+))
 
 # op -> (bytes moved per pass in units of N, what it does)
 OPS = {
@@ -123,7 +178,206 @@ def parse_specs(text):
 
 
 def pct_line(gbs_value, specs):
+    if not specs:
+        return "n/a (no theoretical spec resolved)"
     return "; ".join(f"{100.0 * gbs_value / s:.2f}% of {s:g} GB/s" for s in specs)
+
+
+# ---- theoretical spec resolution (no mlx) ---------------------------------
+
+# A chip token inside a string that names Apple: the Vulkan deviceName
+# ("Apple M5 Max (G17C B1)") or the device-tree model ("Apple MacBook Pro
+# (14-inch PROLED XDR, M5 Max, 2026)"), where the chip is not next to "Apple".
+CHIP_RE = re.compile(r"\b(M\d)(?: (Ultra|Max|Pro))?\b")
+CORES_RE = re.compile(r"activeComputeUnitCount\s*=\s*(\d+)")
+DT_CORE_COUNT_GLOBS = (
+    "/proc/device-tree/soc*/gpu*/apple,core-count",
+    "/proc/device-tree/soc*/sgx*/gpu*/apple,core-count",
+    "/proc/device-tree/gpu*/apple,core-count",
+)
+
+
+def chip_name(*texts):
+    """'M5 Max' from the first text that names an Apple chip, else None."""
+    for text in texts:
+        if not text or "apple" not in str(text).lower():
+            continue
+        m = CHIP_RE.search(str(text))
+        if m:
+            return m.group(1) + (f" {m.group(2)}" if m.group(2) else "")
+    return None
+
+
+def gpu_cores_from_vulkaninfo_text(text):
+    """activeComputeUnitCount from `vulkaninfo` output, else None.
+
+    That field (VK_AMD_shader_core_properties2) is the core count the
+    omarchy backend itself reads (overlay/mlx/backend/omarchy/device.cpp).
+    """
+    m = CORES_RE.search(text or "")
+    return int(m.group(1)) if m else None
+
+
+def device_tree_gpu_cores():
+    """apple,core-count of a device-tree GPU node, else None."""
+    import glob
+    for pattern in DT_CORE_COUNT_GLOBS:
+        for path in glob.glob(pattern):
+            try:
+                raw = Path(path).read_bytes()
+            except OSError:
+                continue
+            if raw:
+                return int.from_bytes(raw[: len(raw) - len(raw) % 2 or 1], "big")
+    return None
+
+
+def spec_for(chip, gpu_cores=None, memory_bytes=None):
+    """Theoretical spec for the running part, with the rule that chose it.
+
+    Returns a dict for the receipt: gbps (None when unresolved), chip,
+    variant, gpu_cores, selection, source and, when unresolved, the reason.
+    `selection` names the rule so a reader can judge the denominator:
+    "table: chip" (every configuration shares the figure),
+    "table: gpu cores" (the runtime reported the count) or
+    "table: memory configuration (inference)" (the count was not readable and
+    the memory the machine reports matches one configuration the page sells
+    the part with).
+    """
+    out = {"gbps": None, "chip": chip, "variant": None, "gpu_cores": gpu_cores,
+           "selection": None, "source": dict(SPEC_SOURCE), "reason": None}
+    if not chip:
+        out["reason"] = "no Apple chip named by the device tree model or the Vulkan device name"
+        return out
+    parts = SPEC_TABLE.get(chip)
+    if not parts:
+        out["reason"] = (f"no spec table entry for {chip}; pass --spec-gbs with the "
+                         f"part's published memory bandwidth")
+        return out
+    if gpu_cores is not None:
+        for part in parts:
+            if part["gpu_cores"] == gpu_cores:
+                out.update(gbps=part["gbps"], variant=part["variant"],
+                           selection="table: gpu cores")
+                return out
+    for part in parts:
+        if part["gpu_cores"] is None and len(parts) == 1:
+            out.update(gbps=part["gbps"], variant=part["variant"], selection="table: chip")
+            return out
+    if memory_bytes:
+        gib = memory_bytes / GIB
+        best, best_gap = None, None
+        for part in parts:
+            for config_gb in part["memory_gb"] or ():
+                gap = abs(gib - config_gb) / config_gb
+                if best_gap is None or gap < best_gap:
+                    best, best_gap = part, gap
+        if best is not None and best_gap <= MEMORY_MATCH_FRACTION:
+            out.update(gbps=best["gbps"], variant=best["variant"],
+                       selection="table: memory configuration (inference)",
+                       memory_gib=round(gib, 1))
+            return out
+    listed = "; ".join(
+        f"{p['variant']}: {p['gbps']:g} GB/s" + (
+            f" ({', '.join(str(g) for g in p['memory_gb'])} GB)" if p["memory_gb"] else "")
+        for p in parts)
+    out["reason"] = (f"{chip} has more than one part ({listed}); the GPU core count "
+                     f"was not readable and "
+                     + (f"{memory_bytes / GIB:.1f} GiB matches no configuration; "
+                        if memory_bytes else "the memory size is unknown; ")
+                     + "pass --gpu-cores or --spec-gbs")
+    return out
+
+
+def resolve_spec(args_spec_gbs, args_gpu_cores, model, device_name, vulkaninfo_text,
+                 memory_bytes):
+    """(specs list for the percentage lines, theoretical dict for the receipt)."""
+    chip = chip_name(model, device_name)
+    if args_spec_gbs is not None:
+        specs = parse_specs(args_spec_gbs)
+        theoretical = {"gbps": specs[0] if len(specs) == 1 else None, "chip": chip,
+                       "variant": None, "gpu_cores": args_gpu_cores,
+                       "selection": "cli: --spec-gbs", "source": {"kind": "cli"},
+                       "reason": None}
+        return specs, theoretical
+    cores = (args_gpu_cores if args_gpu_cores is not None
+             else gpu_cores_from_vulkaninfo_text(vulkaninfo_text))
+    if cores is None:
+        cores = device_tree_gpu_cores()
+    theoretical = spec_for(chip, cores, memory_bytes)
+    if args_gpu_cores is not None and theoretical["gbps"] is not None:
+        theoretical["selection"] = "table: gpu cores (--gpu-cores)"
+    return ([theoretical["gbps"]] if theoretical["gbps"] else [], theoretical)
+
+
+# ---- receipt hygiene (no mlx) ---------------------------------------------
+
+def serving_process_count():
+    """Number of running processes whose command line names a model server.
+
+    A count only: command lines can carry secrets, so none is kept or printed.
+    """
+    count = 0
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmdline = (entry / "cmdline").read_bytes().lower()
+        except OSError:
+            continue
+        mine = f"{os.getpid()}".encode()
+        if cmdline.startswith(mine) or str(Path(__file__).name).lower().encode() in cmdline:
+            continue  # this harness and its own interpreter
+        if any(name.lower().encode() in cmdline for name in SERVING_PROCESS_NAMES):
+            count += 1
+    return count
+
+
+def quiescence_verdict(loadavg, ncpu, serving_processes):
+    """'quiescent' when no model server runs and the 1-minute load is under
+    half the CPUs; 'busy' otherwise; 'unknown' when neither could be read."""
+    load1 = loadavg[0] if loadavg else None
+    if load1 is None and serving_processes is None:
+        verdict = "unknown"
+    else:
+        busy = bool(serving_processes) or (load1 is not None and load1 > 0.5 * max(ncpu, 1))
+        verdict = "busy" if busy else "quiescent"
+    return {"serving_processes": serving_processes, "loadavg1": load1,
+            "cpu_count": ncpu, "verdict": verdict}
+
+
+def _redact(redactor, value, key=None):
+    if isinstance(value, str):
+        return redactor.apply(value, field="chip" if key in IDENTITY_KEYS else key)
+    if isinstance(value, dict):
+        return {k: _redact(redactor, v, k) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact(redactor, v, key) for v in value]
+    return value
+
+
+def redact_record(record, redactor=None):
+    """(record, info): host identity replaced with placeholders.
+
+    Uses scripts/collect_common.py's Redactor (the repository's redaction
+    shape). When it cannot be imported the record is returned unchanged and
+    info says so, so an unredacted receipt is never mistaken for a redacted one.
+    """
+    if redactor is None:
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            from collect_common import Redactor
+        except ImportError as exc:  # the harness may be copied alone to /tmp
+            return record, {"applied": False,
+                            "reason": f"collect_common.Redactor not importable "
+                                      f"({type(exc).__name__})"}
+        redactor = Redactor()
+    out = _redact(redactor, record)
+    return out, {"applied": True, "counts": dict(redactor.counts)}
 
 
 def ensure_memory(needed, total, max_frac):
@@ -196,8 +450,10 @@ def vulkan_icds():
 
 
 def relevant_env():
+    """MLX_/VK_/Metal/MTL_ variables, minus any whose name marks a secret."""
+    secret = re.compile(r"(?i)token|secret|passwd|password|api_?key|private_?key")
     return {k: v for k, v in sorted(os.environ.items())
-            if k.startswith(("MLX_", "VK_", "Metal", "MTL_"))}
+            if k.startswith(("MLX_", "VK_", "Metal", "MTL_")) and not secret.search(k)}
 
 
 def parse_vulkaninfo_summary(text):
@@ -241,15 +497,30 @@ def vulkaninfo_summary():
     return {"error": (out.stderr or out.stdout).strip()[-400:] or "no devices listed"}
 
 
+def vulkaninfo_text(timeout=90):
+    """Full `vulkaninfo` output (for activeComputeUnitCount), or None. Never raises."""
+    import subprocess
+    try:
+        out = subprocess.run(["vulkaninfo"], capture_output=True, text=True,
+                             timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.stdout or None
+
+
 def environment():
     load = None
     try:
         load = [round(x, 2) for x in os.getloadavg()]
     except OSError:
         pass
+    u = platform.uname()
     return {
-        "uname": list(platform.uname()),
-        "device_tree_model": device_tree_model(),
+        # node (the host name) is a placeholder: a receipt records the chip,
+        # OS and driver, never the host
+        "uname": {"system": u.system, "node": "[host]", "release": u.release,
+                  "version": u.version, "machine": u.machine, "processor": u.processor},
+        "model": device_tree_model(),
         "physical_memory_gib": physical_memory_bytes() / GIB,
         "vulkan_icds": vulkan_icds(),
         "vulkaninfo": vulkaninfo_summary(),
@@ -347,6 +618,22 @@ def format_table(leg, specs):
     return "\n".join(lines)
 
 
+def peak_all(record):
+    """The headline: the highest median GB/s among every checked row, with its
+    device and op, or None when no row passed its check."""
+    best = None
+    for leg in record.get("legs", []):
+        for r in leg["rows"]:
+            if r["check"] != "ok":
+                continue
+            if best is None or r["median_gbs"] > best["median_gbs"]:
+                best = {"device": leg["device"], "op": r["op"],
+                        "median_gbs": r["median_gbs"],
+                        "bytes_per_pass": r.get("bytes_per_pass"),
+                        "stability": stability(r) if "spread" in r else None}
+    return best
+
+
 def summarize(record, specs):
     out = []
     for leg in record["legs"]:
@@ -355,6 +642,22 @@ def summarize(record, specs):
             out.append(f"peak ({leg['device']}): no op passed its check; no peak is reported")
         else:
             out.append(f"peak ({leg['device']}): {top:.2f} GB/s = {pct_line(top, specs)}")
+    theoretical = record.get("theoretical") or {}
+    headline = record.get("peak") or peak_all(record)
+    if headline is None:
+        out.append("measured bandwidth: no op passed its check; nothing is reported")
+    elif theoretical.get("gbps"):
+        out.append(
+            f"measured bandwidth: {headline['median_gbs']:.2f} GB/s "
+            f"({headline['device']} {headline['op']}) = "
+            f"{100.0 * headline['median_gbs'] / theoretical['gbps']:.2f}% of theoretical "
+            f"({theoretical['gbps']:g} GB/s, {theoretical['chip']}"
+            + (f" {theoretical['variant']}" if theoretical.get("variant") else "")
+            + f"; {theoretical['selection']})")
+    else:
+        out.append(f"measured bandwidth: {headline['median_gbs']:.2f} GB/s "
+                   f"({headline['device']} {headline['op']}); theoretical spec unresolved"
+                   + (f": {theoretical['reason']}" if theoretical.get("reason") else ""))
     return "\n".join(out)
 
 
@@ -515,6 +818,79 @@ def self_test():
     ]
     check("peak ignores a BAD row", peak(rows) == 4.0)
     check("peak of no good rows is None", peak([{"op": "x", "check": "BAD", "median_gbs": 1.0}]) is None)
+    rec = {"legs": [{"device": "gpu", "rows": rows}]}
+    check("peak_all names the best checked row", peak_all(rec)["median_gbs"] == 4.0)
+
+    # theoretical spec resolution
+    check("chip from the Vulkan device name", chip_name("Apple M5 Max (G17C B1)") == "M5 Max")
+    check("chip from the device-tree model",
+          chip_name("Apple MacBook Pro (14-inch PROLED XDR, M5 Max, 2026)") == "M5 Max")
+    check("chip without a tier", chip_name("Apple M4 (G16G B0)") == "M4")
+    check("no Apple chip named", chip_name("AMD Radeon Graphics", "", None) is None)
+    check("core count parsed from vulkaninfo", gpu_cores_from_vulkaninfo_text(
+        "VkPhysicalDeviceShaderCoreProperties2AMD:\n\tactiveComputeUnitCount = 40\n") == 40)
+    check("core count absent is None", gpu_cores_from_vulkaninfo_text("nothing here") is None)
+    r40 = spec_for("M5 Max", gpu_cores=40)
+    check("M5 Max 40 cores is 614 GB/s by core count",
+          r40["gbps"] == 614.0 and r40["selection"] == "table: gpu cores")
+    check("M5 Max 32 cores is 460 GB/s", spec_for("M5 Max", gpu_cores=32)["gbps"] == 460.0)
+    # 128 GB reports about 121.9 GiB of MemTotal
+    r128 = spec_for("M5 Max", gpu_cores=None, memory_bytes=127854240 * 1024)
+    check("M5 Max 128 GB resolves to 614 GB/s by memory configuration",
+          r128["gbps"] == 614.0 and r128["selection"] == "table: memory configuration (inference)")
+    check("M5 Max 36 GB resolves to 460 GB/s by memory configuration",
+          spec_for("M5 Max", gpu_cores=None, memory_bytes=36 * GIB)["gbps"] == 460.0)
+    r_unknown = spec_for("M5 Max", gpu_cores=None, memory_bytes=None)
+    check("M5 Max with nothing readable resolves to nothing, with a reason",
+          r_unknown["gbps"] is None and "pass --gpu-cores or --spec-gbs" in r_unknown["reason"])
+    check("M5 Pro is 307 GB/s", spec_for("M5 Pro")["gbps"] == 307.0)
+    check("a chip outside the table resolves to nothing", spec_for("M1")["gbps"] is None)
+    check("no chip resolves to nothing", spec_for(None)["gbps"] is None)
+    specs_cli, t_cli = resolve_spec("614,273", None, None, None, None, None)
+    check("--spec-gbs overrides the table and keeps a list",
+          specs_cli == [614.0, 273.0] and t_cli["selection"] == "cli: --spec-gbs"
+          and t_cli["gbps"] is None)
+    _specs_one, t_one = resolve_spec("614", None, None, None, None, None)
+    check("one --spec-gbs number is the theoretical spec", t_one["gbps"] == 614.0)
+    specs_rt, t_rt = resolve_spec(None, None, "Apple MacBook Pro (M5 Max, 2026)",
+                                  "Apple M5 Max (G17C B1)", None, 127854240 * 1024)
+    check("default resolution reads the runtime facts",
+          specs_rt == [614.0] and t_rt["chip"] == "M5 Max" and t_rt["source"]["url"])
+    check("percentage line for no spec says so", "no theoretical spec" in pct_line(1.0, []))
+
+    # receipt hygiene
+    check("quiescent verdict", quiescence_verdict([0.1, 0.2, 0.2], 18, 0)["verdict"] == "quiescent")
+    check("a model server makes the host busy", quiescence_verdict([0.1], 18, 1)["verdict"] == "busy")
+    check("load over half the CPUs makes the host busy",
+          quiescence_verdict([12.0], 18, 0)["verdict"] == "busy")
+    check("nothing readable is unknown", quiescence_verdict(None, 18, None)["verdict"] == "unknown")
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from collect_common import Redactor
+    except ImportError:
+        Redactor = None
+    if Redactor is not None:
+        # a host named after a model word must not touch the chip and device names;
+        # the path and address are built here so this file carries no real ones
+        home = "/" + "home" + "/alice"
+        addr = "203.0.113.7"  # RFC 5737 documentation address
+        red = Redactor(hostname="m5", username="alice", home=home)
+        dirty = {"uname": {"node": "m5"}, "model": "Apple MacBook Pro (M5 Max, 2026)",
+                 "vulkaninfo": {"devices": [{"deviceName": "Apple M5 Max (G17C B1)"}]},
+                 "provenance_line": f"harness=abc123 {home}/venv/libmlx.so {addr}",
+                 "legs": [{"device": "gpu", "rows": [{"op": "read", "median_gbs": 500.0}]}]}
+        clean, info = redact_record(dirty, red)
+        text = json.dumps(clean)
+        check("redaction applied and counted", info["applied"] and info["counts"])
+        check("host and user names and home paths replaced",
+              "alice" not in text and "[host]" in text and "[home]" in text)
+        check("dotted-quad address replaced", addr not in text)
+        check("chip, model and device names kept",
+              clean["model"] == "Apple MacBook Pro (M5 Max, 2026)"
+              and clean["vulkaninfo"]["devices"][0]["deviceName"] == "Apple M5 Max (G17C B1)")
+        check("measurements untouched by redaction", clean["legs"][0]["rows"][0]["median_gbs"] == 500.0)
+    else:
+        check("collect_common.Redactor importable beside the script", False)
 
     if failures:
         print(f"SELF-TEST FAILED: {len(failures)} check(s): {failures}")
@@ -587,9 +963,13 @@ def main(argv=None):
     ap.add_argument("--dtype", default="float32", choices=DTYPES)
     ap.add_argument("--warmup", type=int, default=3)
     ap.add_argument("--passes", type=int, default=10)
-    ap.add_argument("--spec-gbs", default=DEFAULT_SPEC,
-                    help="comma list of spec bandwidths in GB/s "
-                         f"(default {DEFAULT_SPEC}: the 128 GB 40-core-GPU M5 Max)")
+    ap.add_argument("--spec-gbs", default=None,
+                    help="comma list of theoretical spec bandwidths in GB/s; an "
+                         "explicit number overrides the table (default: resolved "
+                         "for the running part from the Apple spec table)")
+    ap.add_argument("--gpu-cores", type=int, default=None,
+                    help="GPU core count of the running part, for a chip sold "
+                         "with more than one bandwidth (M5 Max: 32 or 40)")
     ap.add_argument("--max-frac", type=float, default=0.25,
                     help="refuse when the working set exceeds this fraction of "
                          "physical memory (default 0.25)")
@@ -606,10 +986,13 @@ def main(argv=None):
                     help="0.25 GiB, 1 warmup, 3 passes")
     args = ap.parse_args(argv)
 
-    try:
-        specs = parse_specs(args.spec_gbs)
-    except ValueError as exc:
-        ap.error(str(exc))
+    if args.spec_gbs is not None:
+        try:
+            parse_specs(args.spec_gbs)
+        except ValueError as exc:
+            ap.error(str(exc))
+    if args.gpu_cores is not None and args.gpu_cores < 1:
+        ap.error("--gpu-cores must be >= 1")
     devices = [d.strip() for d in args.device.split(",") if d.strip()]
     for d in devices:
         if d not in ("gpu", "cpu"):
@@ -634,11 +1017,25 @@ def main(argv=None):
         import mlx.core as mx
     except ImportError:
         mx = None
-    _provenance(mx, args.wheel, args.allow_unverified)
+    provenance_line, prov = _provenance(mx, args.wheel, args.allow_unverified)
 
     env = environment()
-    print("spec: " + ", ".join(f"{s:g} GB/s" for s in specs))
-    print(f"model: {env['device_tree_model'] or platform.platform()}")
+    device_names = [d.get("deviceName", "") for d in env["vulkaninfo"].get("devices", [])]
+    specs, theoretical = resolve_spec(
+        args.spec_gbs, args.gpu_cores, env["model"], " ".join(device_names),
+        vulkaninfo_text() if args.gpu_cores is None and args.spec_gbs is None else None,
+        physical_memory_bytes())
+    print("spec: " + (", ".join(f"{s:g} GB/s" for s in specs) if specs else "unresolved"))
+    print(f"theoretical spec: {theoretical['gbps']:g} GB/s" if theoretical["gbps"]
+          else "theoretical spec: UNKNOWN")
+    print(f"  chip: {theoretical['chip'] or 'UNKNOWN'}"
+          + (f" ({theoretical['variant']})" if theoretical["variant"] else ""))
+    print(f"  selection: {theoretical['selection'] or 'none'}"
+          + (f"; source: {theoretical['source'].get('url', theoretical['source'].get('kind'))}"
+             if theoretical["selection"] else ""))
+    if theoretical["reason"]:
+        print(f"  reason: {theoretical['reason']}")
+    print(f"model: {env['model'] or platform.platform()}")
     print(f"physical memory: {env['physical_memory_gib']:.1f} GiB")
     print(f"vulkan ICDs: {', '.join(env['vulkan_icds']) or 'none listed'}")
     if "devices" in env["vulkaninfo"]:
@@ -649,6 +1046,12 @@ def main(argv=None):
     else:
         print(f"vulkan devices: UNKNOWN ({env['vulkaninfo']['error']})")
     print(f"loadavg before: {env['loadavg']}")
+    quiet = quiescence_verdict(env["loadavg"], os.cpu_count(), serving_process_count())
+    print(f"quiescence: {quiet['verdict']} (serving_processes={quiet['serving_processes']}, "
+          f"loadavg1={quiet['loadavg1']}, cpus={quiet['cpu_count']})")
+    if quiet["verdict"] != "quiescent":
+        print("WARNING: the host is not quiescent; a desktop or server in use "
+              "shares the GPU and the memory bus with this run.", file=sys.stderr)
     temp_before = hottest_hwmon_temp()
     print(f"hottest hwmon before: {temp_before[0]} {temp_before[1]:.1f} C" if temp_before
           else "hottest hwmon before: UNKNOWN (no hwmon)")
@@ -659,8 +1062,16 @@ def main(argv=None):
           f"resident {leg_resident_bytes(ops, nbytes) / GIB:.2f} GiB")
 
     record = {"script": Path(__file__).name, "spec_gbs": specs,
+              "theoretical": theoretical,
+              "exact_command": " ".join([Path(sys.argv[0]).name, *argv]),
+              "provenance_line": provenance_line, "provenance": prov,
               "gib": args.gib, "dtype": args.dtype, "warmup": args.warmup,
-              "passes": args.passes, "environment": env,
+              "passes": args.passes,
+              "timing": (f"perf_counter around op + mx.eval per pass; median of "
+                         f"{args.passes} passes after {args.warmup} untimed; "
+                         f"1 GB = 1e9 bytes"),
+              "quiescence_before": quiet,
+              "environment": env,
               "loadavg_before": env["loadavg"], "legs": []}
     rc = 0
     with hold_lock(args.lock):
@@ -676,11 +1087,15 @@ def main(argv=None):
                     "median_gbs": round(r["median_gbs"], 3), "min_gbs": round(r["min_gbs"], 3),
                     "max_gbs": round(r["max_gbs"], 3), "spread": round(r["spread"], 4),
                     "stability": stability(r), "check": r["check"],
+                    "theoretical_gbps": theoretical["gbps"],
+                    "pct_of_theoretical": (round(100.0 * r["median_gbs"] / theoretical["gbps"], 2)
+                                           if theoretical["gbps"] else None),
                     "pct_of_spec": {f"{s:g}": round(100.0 * r["median_gbs"] / s, 2) for s in specs},
                 }, sort_keys=True))
                 if r["check"] != "ok":
                     rc = 1
 
+    record["peak"] = peak_all(record)
     print()
     print(summarize(record, specs))
     try:
@@ -693,8 +1108,16 @@ def main(argv=None):
     print(f"hottest hwmon after: {temp_after[0]} {temp_after[1]:.1f} C" if temp_after
           else "hottest hwmon after: UNKNOWN (no hwmon)")
     if args.json:
+        record, redaction = redact_record(record)
+        record["redaction"] = redaction
         Path(args.json).write_text(json.dumps(record, indent=1, sort_keys=True) + "\n")
-        print(f"wrote {args.json}")
+        print(f"wrote {args.json} (redaction: "
+              + ("applied" if redaction["applied"] else f"NOT applied: {redaction['reason']}")
+              + ")")
+        if not redaction["applied"]:
+            print("WARNING: the receipt was written without redaction; copy "
+                  "scripts/collect_common.py beside this script and re-run before "
+                  "publishing it.", file=sys.stderr)
     if rc:
         print("At least one op failed its check; its row is BAD and must not be used.",
               file=sys.stderr)
