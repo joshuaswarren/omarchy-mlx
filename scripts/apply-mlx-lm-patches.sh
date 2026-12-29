@@ -697,9 +697,6 @@ apply mlx-lm-top-k-sparse-scatter.patch
 if [[ "$SERIES" == "patches" ]]; then
   # Interactive priority uses the packaged 0.31.3 API.
   apply mlx-lm-interactive-priority.patch
-else
-  # Opt-in single-device 0.32 server scheduling and consumer-side detokenization.
-  apply mlx-lm-server-rolling-decode.patch
 fi
 
 # Save only the token prefix represented by every serial KV layer.
@@ -1005,6 +1002,9 @@ mkdir -p "$SITE/omarchy_mlx"
 cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
    "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
 apply mlx-lm-cold-prefix-kv.patch
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-server-rolling-decode.patch
+fi
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
