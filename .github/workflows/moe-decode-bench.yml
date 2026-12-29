@@ -98,7 +98,10 @@ jobs:
           raw = subprocess.check_output(
               ["system_profiler", "SPHardwareDataType", "-json"], timeout=30)
           size = json.loads(raw)["SPHardwareDataType"][0]["physical_memory"]
-          print(int(re.fullmatch(r"(\d+) GB", size)[1]))
+          match = re.fullmatch(r"(\d+)(?:\.0+)?\s*GB", size.strip())
+          if not match:
+              raise SystemExit("system_profiler did not report a whole GB capacity")
+          print(int(match[1]))
           PY
           )
           python tools/moe-decode-bench/validate_receipt.py moe-decode-m-series.json \

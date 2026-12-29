@@ -80,6 +80,7 @@ def expert_residency(model: Any, cfg: Any) -> list[dict[str, Any]]:
             # its view alive for mincore; do not slice/copy/fault in the data.
             with memoryview(weight) as view:
                 if (view.readonly or not view.c_contiguous or view.ndim != 3
+                        or view.itemsize != 4 or view.format not in ("f", "<f", "=f")
                         or view.shape[0] != cfg.experts
                         or view.shape[1] * view.shape[2] != cfg.dim * cfg.ffn):
                     raise MeasurementError("unexpected SwitchGLU weight layout")
@@ -187,6 +188,7 @@ def _valid_pressure(peak: Any) -> bool:
             and _positive(page_size) and page_size in (4096, 16384)
             and _positive(physical) and physical % page_size == 0
             and _positive(peak.get("samples")) and peak["samples"] >= 2
+            and _positive(peak.get("sample_interval_ms"))
             and peak.get("source") == "vm_stat" and peak.get("level_source") == _PRESSURE_KEY
             and peak.get("peak_level") in _LEVELS.values()):
         return False

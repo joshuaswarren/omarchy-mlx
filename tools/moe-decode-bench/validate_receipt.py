@@ -100,7 +100,7 @@ def validate(receipt: Any, *, require_m_series: bool, min_tool_pass: float,
     # the own-host-name tripwire run on top.
     errors += mdb.validate_env_shape(env)
     if isinstance(env, dict):
-        if require_m_series:
+        if require_m_series or require_memory_gib is not None:
             reasons = mdb.is_m_series(env.get("system", ""), env.get("machine", ""),
                                       env.get("chip", ""))
             if reasons:
@@ -221,7 +221,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="validate_receipt", description=__doc__.split("\n\n")[0])
     ap.add_argument("receipt", help="path to a moe-decode-bench JSON receipt")
     ap.add_argument("--require-m-series", action="store_true")
-    ap.add_argument("--require-memory-gib", type=int, help="required unified memory capacity in GiB")
+    ap.add_argument("--require-memory-gib", type=int,
+                    help="require M-series with this unified memory capacity in GiB")
     ap.add_argument("--min-tool-pass", type=float, default=1.0)
     ap.add_argument("--min-decode-tok-s", type=float, default=0.0)
     args = ap.parse_args(argv)

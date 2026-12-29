@@ -475,6 +475,9 @@ def test_mac_receipt_gate_checks_coverage_tiers_and_pressure():
     kw = dict(require_m_series=True, min_tool_pass=1, min_decode_tok_s=0)
     assert not vr.validate(_good_receipt(), require_memory_gib=48, **kw)
     assert vr.validate(_good_receipt(), require_memory_gib=64, **kw)
+    linux = _good_receipt()
+    linux["env"]["system"] = "Linux"
+    assert vr.validate(linux, require_memory_gib=48, **{**kw, "require_m_series": False})
     for mutate in (
         lambda m: m.pop("expert_residency"),
         lambda m: m["expert_residency"].pop(),
@@ -485,6 +488,7 @@ def test_mac_receipt_gate_checks_coverage_tiers_and_pressure():
         lambda m: m["expert_residency"][0].update(paged_out_bytes=1),
         lambda m: m.pop("peak_unified_memory_pressure"),
         lambda m: m["peak_unified_memory_pressure"].update(samples=1),
+        lambda m: m["peak_unified_memory_pressure"].update(sample_interval_ms=0),
         lambda m: m["peak_unified_memory_pressure"].update(peak_level="low"),
         lambda m: m["peak_unified_memory_pressure"].update(peak_percent=50),
         lambda m: m["peak_unified_memory_pressure"]["peak_vm_stat"].update({"Pages active": 0}),
