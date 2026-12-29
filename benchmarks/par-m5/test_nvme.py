@@ -148,7 +148,7 @@ class NVMeTest(unittest.TestCase):
         (bench / "sets").mkdir(parents=True)
         for path, sha, size in [
             ("bench.py", maclab.RUNNER, 68571),
-            ("sets/bench-4.json", nvme.MANIFEST, 26796),
+            maclab.BENCH4,
         ]:
             src = maclab.fetch(
                 self.base, False, path, f"{maclab.BASE}/{path}", sha, size
