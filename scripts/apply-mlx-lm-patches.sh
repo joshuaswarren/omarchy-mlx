@@ -715,11 +715,6 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" && -f "$SITE/mlx_lm/models/afmoe.py" ]]
 else
   echo "afmoe-eq4-topk: skipped on $SERIES (no mlx_lm/models/afmoe.py in this tree)"
 fi
-# Stock 0.32 Vulkan serving: bounded quantized generation under KV pressure.
-# Its server CLI hunk builds on the AFMoE option immediately above.
-if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
-  apply mlx-lm-server-kv-pressure.patch
-fi
 # Vendored Inkling 2 Mini (mlx-lm PR 2086, upstream MIT): the inkling2
 # package plus the post-restructure support modules it imports
 # (mlx_lm/{kernels,layers}/), which neither pinned tree carries.
@@ -1008,6 +1003,9 @@ mkdir -p "$SITE/omarchy_mlx"
 cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
    "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
 apply mlx-lm-cold-prefix-kv.patch
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-server-kv-pressure.patch
+fi
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
