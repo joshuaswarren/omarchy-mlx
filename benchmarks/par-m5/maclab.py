@@ -5,14 +5,18 @@ import json
 import tempfile
 import types
 import urllib.request
+from decimal import Decimal
 from pathlib import Path
+
+from parity_gate import unique_keys
 
 # The bench-3 set is byte-identical to themartiano/omarchy-maclab@d868832.
 # Use the upstream runner with the MotionMark start and fast CoreMark fixes.
 COMMIT = "a4dad465fb9ff4572f5d8586186ed2598dfa86dd"
 BASE = f"https://raw.githubusercontent.com/omacom/omarchy-maclab/{COMMIT}/internal/agent/tests/bench"
 RUNNER = "95d81ee056bf244d9b1912454574bffd77224969f55e707db91720e4fd16bc6d"
-MANIFEST = "b9dd3a1e516bb4e1d60f21c24d5dcc4cce12a042332f81442005e277aa804f21"
+BENCH3 = ("sets/bench-3.json", "b9dd3a1e516bb4e1d60f21c24d5dcc4cce12a042332f81442005e277aa804f21", 25973)
+BENCH4 = ("sets/bench-4.json", "7beba43b91374fd04239ec2b9229ae7cfc1e7ffddaea0963482506f8226d53dd", 26796)
 
 
 def fetch(cache, offline, name, url, digest, size):
@@ -53,14 +57,14 @@ def fetch(cache, offline, name, url, digest, size):
     return target
 
 
-def load(cache, offline):
+def load(cache, offline, manifest=BENCH3):
     def source(path, digest, size):
         data = fetch(cache, offline, path, f"{BASE}/{path}", digest, size).read_bytes()
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError(f"{path} changed after verification")
         return data
 
-    bset = json.loads(source("sets/bench-3.json", MANIFEST, 25973))
+    bset = json.loads(source(*manifest))
     return runner(source("bench.py", RUNNER, 68571)), bset
 
 
@@ -78,3 +82,27 @@ def prepare(cache, bset, metrics, offline):
     for name in sorted({name for m in metrics for name in m["omarchy"]["files"]}):
         f = files[name]
         fetch(cache, offline, name, f["url"], f["sha256"], f["size"])
+
+
+def check_conditions(c, side):
+    busy = c["cpu_busy_percent"]
+    if (
+        c.get("refused")
+        or c["on_ac"] is not True
+        or type(busy) not in (Decimal, int, float)
+        or not 0 <= busy <= 5
+        or c["backlight_percent"] != 50
+        or (side == "macos" and c["low_power_mode"] is not False)
+        or (side == "omarchy" and c["power_profile"] != "balanced")
+    ):
+        raise ValueError(f"invalid {side} benchmark conditions")
+
+
+def read_json(path):
+    with path.open() as stream:
+        return json.load(
+            stream,
+            parse_float=Decimal,
+            parse_int=Decimal,
+            object_pairs_hook=unique_keys,
+        )

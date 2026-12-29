@@ -33,9 +33,9 @@ from pathlib import Path
 
 import maclab
 import run
-from parity_gate import M4_TARGETS, unique_keys
+from maclab import check_conditions, read_json
+from parity_gate import M4_TARGETS
 
-MANIFEST = "7beba43b91374fd04239ec2b9229ae7cfc1e7ffddaea0963482506f8226d53dd"
 METRICS = run.GROUPS["NVMe"]
 TARGET = M4_TARGETS["NVMe"]
 UNITS = {k: "MB/s" if k.startswith("fio-seq-") else "kIOPS" for k in METRICS}
@@ -44,8 +44,9 @@ UNITS = {k: "MB/s" if k.startswith("fio-seq-") else "kIOPS" for k in METRICS}
 def linux(base, out, log):
     run.check_host(base)
     bench = base / "omarchy-maclab/internal/agent/tests/bench"
-    raw = (bench / "sets/bench-4.json").read_bytes()
-    if hashlib.sha256(raw).hexdigest() != MANIFEST:
+    path, digest, _ = maclab.BENCH4
+    raw = (bench / path).read_bytes()
+    if hashlib.sha256(raw).hexdigest() != digest:
         raise ValueError("wrong bench-4 manifest")
     spec = json.loads(raw)
     lab = maclab.runner((bench / "bench.py").read_bytes())
@@ -105,30 +106,6 @@ def capture(base, side):
             datetime.datetime.now(datetime.UTC).isoformat() + "\n"
         )
         return rates
-
-
-def check_conditions(c, side):
-    busy = c["cpu_busy_percent"]
-    if (
-        c.get("refused")
-        or c["on_ac"] is not True
-        or type(busy) not in (Decimal, int, float)
-        or not 0 <= busy <= 5
-        or c["backlight_percent"] != 50
-        or (side == "macos" and c["low_power_mode"] is not False)
-        or (side == "omarchy" and c["power_profile"] != "balanced")
-    ):
-        raise ValueError(f"invalid {side} benchmark conditions")
-
-
-def read_json(path):
-    with path.open() as stream:
-        return json.load(
-            stream,
-            parse_float=Decimal,
-            parse_int=Decimal,
-            object_pairs_hook=unique_keys,
-        )
 
 
 def read_rates(out, side):
