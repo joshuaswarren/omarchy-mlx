@@ -518,7 +518,13 @@ def _detokenizer_class_for(pack_dir):
 
         return partial(SPMStreamingDetokenizer, trim_space=False)
     if _is_bpe_decoder(decoder):
-        return BPEStreamingDetokenizer
+        class ByteLevelDetokenizer(BPEStreamingDetokenizer):
+            """A continuation can start with whitespace, including code indentation."""
+
+            def _maybe_trim_space(self, current_text):
+                return current_text
+
+        return ByteLevelDetokenizer
     return NaiveStreamingDetokenizer
 
 

@@ -13,7 +13,6 @@ GPU; mlx_lm itself is the only dependency under test.
 """
 
 import json
-import os
 import sys
 import tempfile
 import unittest
@@ -36,53 +35,8 @@ from mlx_lm.tokenizer_utils import (
     SPMStreamingDetokenizer,
 )
 
-# The GPT-2 byte -> unicode table, as in mlx_lm's byte decoder.
-def _byte_table():
-    table = {}
-    n = 0
-    for start, stop in ((33, 127), (161, 173), (174, 256)):
-        for b in range(start, stop):
-            table[chr(b)] = b
-            n += 1
-    for b in tuple(range(33)) + tuple(range(127, 161)) + (173,):
-        table[chr(256 + n)] = b
-        n += 1
-    return table
-
-
-_TABLE = _byte_table()
-_TABLE_INV = {v: k for k, v in _TABLE.items()}
-
-
-def _gpt2_map(byte_seq):
-    """Map raw bytes to the GPT-2 unicode representation."""
-    return "".join(_TABLE_INV[c] for c in byte_seq)
-
-
-def _batch_decode(ids, tokenmap):
-    barr = bytearray()
-    for tid in ids:
-        for c in tokenmap[tid]:
-            barr.append(_TABLE[c])
-    return barr.decode("utf-8", "replace")
-
-
-class _FakeBPE:
-    """Surface BPEStreamingDetokenizer needs: vocab + clean_spaces flag."""
-
-    def __init__(self, vocab, clean_spaces=False):
-        self.vocab = vocab
-        self.clean_up_tokenization_spaces = clean_spaces
-
-
-class _FakeNaive:
-    """Surface NaiveStreamingDetokenizer needs: a batch decode."""
-
-    def __init__(self, tokenmap):
-        self._tokenmap = tokenmap
-
-    def decode(self, ids, skip_special_tokens=True):
-        return _batch_decode(ids, self._tokenmap)
+from tokenizers import Tokenizer, decoders, models
+from transformers import PreTrainedTokenizerFast
 
 
 def _write_tokenizer_json(tmpdir, decoder):
@@ -95,7 +49,7 @@ class TestSelection(unittest.TestCase):
     def test_byte_level_picks_bpe(self):
         with tempfile.TemporaryDirectory() as td:
             p = _write_tokenizer_json(td, {"type": "ByteLevel"})
-            self.assertIs(_detokenizer_class_for(p), BPEStreamingDetokenizer)
+            self.assertTrue(issubclass(_detokenizer_class_for(p), BPEStreamingDetokenizer))
 
     def test_spm_sequence_picks_spm(self):
         decoder = {
@@ -119,97 +73,44 @@ class TestSelection(unittest.TestCase):
             self.assertIs(_detokenizer_class_for(p), NaiveStreamingDetokenizer)
 
 
-def _build_vocab():
-    pieces = {
-        " The": b" The",
-        "quick": b"quick",
-        " wor": b" wor",
-        "ld": b"ld",
-        ".": b".",
-        "\n": b"\n",
-        " ": b" ",
-        " don": b" don",
-        "'t": b"'t",
-    }
-    pieces[_gpt2_map(b"\xe4\xbd")] = b"\xe4\xbd"
-    pieces[_gpt2_map(b"\xa5\xbd")] = b"\xa5\xbd"
-    tokenmap = [tok for _, tok in sorted(pieces.items(), key=lambda kv: kv[1])]
-    vocab = {tok: i for i, tok in enumerate(tokenmap)}
-    return vocab, tokenmap
-
-
-def _ids(tokenmap, *toks):
-    rev = {tok: i for i, tok in enumerate(tokenmap)}
-    return [rev[t] for t in toks]
-
-
 class TestStreamingParity(unittest.TestCase):
-    """Both streaming classes must finalize to the batch decode."""
-
     def setUp(self):
-        self.vocab, self.tokenmap = _build_vocab()
+        pieces = ["ĠThe", "quick", "Ġwor", "ld", ".", "Ġdon", "'t", "ä½", "łå¥½", "Ġ", "a", ",", "b"]
+        backend = Tokenizer(models.BPE({piece: i for i, piece in enumerate(pieces)}, []))
+        backend.decoder = decoders.ByteLevel()
+        self.tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, clean_up_tokenization_spaces=False)
+        with tempfile.TemporaryDirectory() as td:
+            self.fast = _detokenizer_class_for(_write_tokenizer_json(td, {"type": "ByteLevel"}))
 
     def _run(self, ids, cls):
-        detok = cls(_FakeBPE(self.vocab)) if cls is BPEStreamingDetokenizer else cls(
-            _FakeNaive(self.tokenmap)
-        )
-        detok.reset()
+        detok = cls(self.tokenizer)
+        segments = []
         for tid in ids:
             detok.add_token(tid)
-            _ = detok.last_segment
+            segments.append(detok.last_segment)
         detok.finalize()
-        return detok.text
+        segments.append(detok.last_segment)
+        return "".join(segments)
 
     def test_bpe_and_naive_finalize_identically(self):
-        ids = _ids(self.tokenmap, " The", "quick", " wor", "ld", ".", " don", "'t")
-        self.assertEqual(
-            self._run(ids, BPEStreamingDetokenizer),
-            self._run(ids, NaiveStreamingDetokenizer),
-        )
-        self.assertEqual(self._run(ids, BPEStreamingDetokenizer), _batch_decode(ids, self.tokenmap))
+        ids = [9, 0, 1, 2, 3, 4, 5, 6]
+        self.assertEqual(self._run(ids, self.fast), "  Thequick world. don't")
+        self.assertEqual(self._run(ids, self.fast), self._run(ids, NaiveStreamingDetokenizer))
 
     def test_split_multibyte_finalizes_identically(self):
-        ids = _ids(
-            self.tokenmap, " The", _gpt2_map(b"\xe4\xbd"), _gpt2_map(b"\xa5\xbd"), "ld"
-        )
-        self.assertEqual(
-            self._run(ids, BPEStreamingDetokenizer),
-            self._run(ids, NaiveStreamingDetokenizer),
-        )
-        self.assertEqual(self._run(ids, BPEStreamingDetokenizer), _batch_decode(ids, self.tokenmap))
-
-
-class TestABBA(unittest.TestCase):
-    """The serve loop adds a token and reads last_segment once per step.
-
-    On a single long line the naive class re-decodes the whole pending
-    line at every one of those reads; the byte-level class decodes each
-    token once. Alternating A/B/A/B medians on the same token stream.
-    """
-
-    def setUp(self):
-        self.vocab, self.tokenmap = _build_vocab()
-        self.ids = _ids(self.tokenmap, " The", "quick", " wor", "ld") * 250
-
-    def _run(self, cls):
-        detok = cls(_FakeBPE(self.vocab)) if cls is BPEStreamingDetokenizer else cls(
-            _FakeNaive(self.tokenmap)
-        )
-        detok.reset()
-        for tid in self.ids:
-            detok.add_token(tid)
-            _ = detok.last_segment
-        detok.finalize()
-        return detok.text
+        ids = [0, 7, 8, 3]
+        self.assertEqual(self._run(ids, self.fast), " The你好ld")
+        self.assertEqual(self._run(ids, self.fast), self.tokenizer.decode(ids))
 
     def test_bpe_streaming_beats_naive_per_line(self):
+        ids = [0, 1, 2, 3] * 250
         ref_times, bpe_times, texts = [], [], []
         for _ in range(4):  # A/B/A/B
             t0 = perf_counter()
-            ref = self._run(NaiveStreamingDetokenizer)
+            ref = self._run(ids, NaiveStreamingDetokenizer)
             ref_times.append(perf_counter() - t0)
             t0 = perf_counter()
-            m = self._run(BPEStreamingDetokenizer)
+            m = self._run(ids, self.fast)
             bpe_times.append(perf_counter() - t0)
             texts.append((ref, m))
         ref_med = sorted(ref_times)[len(ref_times) // 2]

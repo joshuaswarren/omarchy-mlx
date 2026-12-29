@@ -134,7 +134,7 @@ class LoadTokenizerTests(unittest.TestCase):
         for wrapper in (_EagerTokenizerWrapper, _LazyTokenizerWrapper):
             with self.subTest(wrapper=wrapper.__name__):
                 loaded, tokenizer = self._load({"decoder": {"type": "ByteLevel"}}, wrapper)
-                self.assertIs(type(loaded.detokenizer), _LinearDetokenizer)
+                self.assertIsInstance(loaded.detokenizer, _LinearDetokenizer)
                 if wrapper is _EagerTokenizerWrapper:
                     self.assertIs(loaded.detokenizer.tokenizer, tokenizer)
                 else:
