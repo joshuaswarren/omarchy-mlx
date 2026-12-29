@@ -68,16 +68,14 @@
          self._stop = False
          self._generation_failed = False
          self._generation_thread = Thread(target=self._run_generate)
-@@ -1329,7 +1364,8 @@
+@@ -1432,6 +1467,6 @@
  
      def _is_batchable(self, args):
-         return (
--            self.model_provider.is_batchable
-+            not self._kv_pressure
-+            and self.model_provider.is_batchable
-             and args.seed is None
-             and self.cli_args.kv_bits is None
-         )
+-        if not self.model_provider.is_batchable or args.seed is not None:
++        if self._kv_pressure or not self.model_provider.is_batchable or args.seed is not None:
+             return False
+         bits = self._effective_kv_bits()
+         return bits is None or (
 @@ -1386,6 +1422,21 @@
              if request is not None:
                  rqueue, request, args = request
@@ -145,7 +143,7 @@
                  prompt_progress_callback=progress,
 -                prefill_step_size=self.cli_args.prefill_step_size,
 +                prefill_step_size=prefill_step,
-                 kv_bits=self.cli_args.kv_bits,
+                 kv_bits=self._effective_kv_bits(),
                  kv_group_size=self.cli_args.kv_group_size,
                  quantized_kv_start=self.cli_args.quantized_kv_start,
 @@ -1756,7 +1819,8 @@
@@ -190,16 +188,16 @@
          except Exception as e:
              if isinstance(e, RuntimeError) and str(e) == "generation_failed":
                  self._send_generation_error()
-@@ -2756,7 +2830,8 @@
+@@ -2934,7 +3008,8 @@
          default=None,
-         help="Number of bits for KV cache quantization (e.g., 4 or 8). "
-         "Reduces memory usage for long contexts. Disables batching, so "
--        "requests are served one at a time. Default: None (full precision)",
-+        "requests are served one at a time. Default: 8 with the Omarchy "
-+        "KV pressure profile, full precision otherwise.",
+         help="Number of bits for KV cache quantization (4 or 8 keep continuous "
+         "batching enabled via BatchQuantizedKVCache; other widths fall back to "
+-        "sequential serving). Default: None (full precision)",
++        "sequential serving). The Omarchy KV pressure profile serves one request "
++        "at a time and defaults to 8 bits. Otherwise the default is full precision.",
      )
      parser.add_argument(
-         "--kv-group-size",
+         "--max-active-tokens",
 @@ -2767,11 +2842,18 @@
      parser.add_argument(
          "--quantized-kv-start",
