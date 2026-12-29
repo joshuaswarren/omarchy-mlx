@@ -711,6 +711,7 @@ install_system() {
     cp -a "$serve_src/$pkg/." "$site_dir/$pkg/"
   done
   cp "$ROOT/serve/mlx_omarchy_paths.py" "$site_dir/mlx_omarchy_paths.py"
+  install -Dm644 "$ROOT/omarchy_mlx/managed_batch.py" "$site_dir/omarchy_mlx/managed_batch.py"
   # Stamp the serve copies so _mlxlm_server can refuse a mismatched wheel both
   # at staging time and after a later wheel-only upgrade:
   # - From a git checkout: use git HEAD (so staging a checkout against a wheel
@@ -1179,6 +1180,12 @@ for serve_file in __init__.py catalog.py budget.py thermal.py warm_cache.py vram
     note_tag_skip "serve/mlx_omarchy_serve/$serve_file"
   fi
 done
+if in_tag_tree "omarchy_mlx/managed_batch.py"; then
+  mkdir -p "$PREFIX/omarchy_mlx"
+  curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/omarchy_mlx/managed_batch.py" \
+    -o "$PREFIX/omarchy_mlx/managed_batch.py"
+fi
+
 # Laya typed-decisions server (serve/mlx_omarchy_laya/), same release tag;
 # its catalog entries route to it via serve.backend == "module".
 LAYA_PKG="$PREFIX/mlx_omarchy_laya"

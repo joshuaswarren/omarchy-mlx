@@ -1079,6 +1079,7 @@ def install(server_module, limit: int, trained: int | None = None) -> None:
 
 
 PROBE_ENV = "MLX_OMARCHY_SERVE_IDS_PROBE"
+BOUNDED_BATCH_ENV = "MLX_OMARCHY_SERVE_BOUNDED_BATCH"
 
 
 # ----------------------------------------------------------- speech yield gate
@@ -1653,6 +1654,9 @@ def main() -> None:
     # Before the yield gate, so the gate's proxy delegates to the tracked
     # batch generator whose sizes the governor sets.
     governor = install_thermal_governor(server_module)
+    if os.environ.get(BOUNDED_BATCH_ENV) == "1":
+        from omarchy_mlx import managed_batch
+        managed_batch.install(server_module)
     gate = None
     if getattr(server_module, "BatchGenerator", None) is not None and getattr(server_module, "_run_http_server", None) is not None:
         gate = YieldGate()

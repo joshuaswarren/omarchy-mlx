@@ -133,14 +133,16 @@ PREFILL_CAP_HEADS = 64
 DEFAULT_PREFILL_STEP_TOKENS = 512
 
 
-def effective_prefill_step(step: int, context_tokens: int) -> int:
+def effective_prefill_step(step: int, context_tokens: int, rows: int = 1) -> int:
     """The chunk size the backend is told to use: never above the admitted
     context (a chunk cannot exceed the request) and never so large that one
     fp32 score tensor overflows a storage-buffer binding."""
     if context_tokens < 1:
         raise BudgetError("context must be a positive number of tokens")
-    cap = MAX_STORAGE_BINDING_BYTES // (context_tokens * PREFILL_CAP_HEADS * 4)
-    return max(1, min(step, context_tokens, cap))
+    cap = MAX_STORAGE_BINDING_BYTES // (rows * context_tokens * PREFILL_CAP_HEADS * 4)
+    if cap < 1:
+        raise BudgetError("prefill batch exceeds one score buffer; lower prompt concurrency or context")
+    return min(step, context_tokens, cap)
 
 
 def entry_prefill_step(entry: dict, context_tokens: int) -> int | None:
