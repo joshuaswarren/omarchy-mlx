@@ -51,10 +51,6 @@ def build(batch, k, vocab, seed):
     )[:, :, None].reshape(batch, k).astype(mx.int32)
     draft_ids = mx.random.randint(0, vocab, (batch, k, 8)).astype(mx.int32)
     draft_lps = mx.random.uniform(0, 1, (batch, k, 8)).astype(mx.float32)
-    qs = [
-        sv.SparseDraftQ(draft_ids[i], draft_lps[i] - 4.0, vocab)
-        for i in range(batch)
-    ]
     hook = lambda lp: lp * 1.01  # noqa: E731
     samplers = []
     for i in range(batch):
@@ -68,7 +64,7 @@ def build(batch, k, vocab, seed):
                                     sampling_logits=hook))
         else:
             samplers.append(Sampler(temp=0.7, min_p=0.02))
-    return samplers, logits, drafts, qs
+    return samplers, logits, drafts, draft_ids, draft_lps
 
 
 def check_same(name, a, b):
@@ -94,10 +90,20 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     base = load_baseline(args.baseline)
-    samplers, logits, drafts, qs = build(args.batch, args.k, args.vocab, 7)
+    samplers, logits, drafts, draft_ids, draft_lps = build(
+        args.batch, args.k, args.vocab, 7)
+    # Each arm gets qs built from its own module's SparseDraftQ — the
+    # isinstance check inside verify_stochastic_batch must hit, or the arm
+    # silently falls back to dense materialization instead of its real path.
+    qs = {
+        base: [base.SparseDraftQ(draft_ids[i], draft_lps[i] - 4.0, args.vocab)
+               for i in range(args.batch)],
+        sv: [sv.SparseDraftQ(draft_ids[i], draft_lps[i] - 4.0, args.vocab)
+             for i in range(args.batch)],
+    }
 
     def run(mod):
-        return mod.verify_stochastic_batch(samplers, logits, drafts, qs)
+        return mod.verify_stochastic_batch(samplers, logits, drafts, qs[mod])
 
     mx.random.seed(11)
     want = run(base)
@@ -112,7 +118,7 @@ def main(argv=None):
             for _ in range(args.iters):
                 mx.random.seed(11)
                 out = run(base if arm == 0 else sv)
-            mx.eval(out[0])
+                mx.eval(out[0])  # eval every iter — lazy graphs don't run otherwise
             elapsed[arm].append(time.perf_counter() - start)
             check_same(f"arm{arm}", want, out)
     before, after = (statistics := median)(elapsed[0]), median(elapsed[1])
