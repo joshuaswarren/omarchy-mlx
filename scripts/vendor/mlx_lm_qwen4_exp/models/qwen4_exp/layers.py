@@ -322,9 +322,17 @@ class QSAIndexer(nn.Module):
             else None
         )
 
+        fast_decode = (
+            B == S == 1
+            and pad is None
+            and isinstance(offset, int)
+            and not self.training
+            and hasattr(mx.fast, "indexer_expand")
+        )
+
         def _topk_rows(
             q_sub: mx.array, nc_sub: mx.array | None
-        ) -> tuple[mx.array, mx.array]:
+        ) -> tuple[mx.array, mx.array, bool]:
             best_sub = ids_sub = None
             for s0 in range(0, n_blocks, step):
                 if kb_single is not None:
@@ -347,12 +355,21 @@ class QSAIndexer(nn.Module):
                     cols = mx.concatenate([ids_sub, cols], axis=-1)
                 top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
                 top = mx.stop_gradient(top)
+                if fast_decode and best_sub is None and s0 + col_count >= n_blocks:
+                    tok, valid = mx.fast.indexer_expand(
+                        scores, top, offset, kv_len, r
+                    )
+                    return tok, valid, True
                 best_sub = mx.take_along_axis(scores, top, axis=-1)
                 ids_sub = mx.take_along_axis(cols, top, axis=-1)
-            return best_sub, ids_sub
+            return best_sub, ids_sub, False
 
         if q_step >= S:
-            best, ids = _topk_rows(q, None if all_visible else n_complete[..., None])
+            best, ids, fused = _topk_rows(
+                q, None if all_visible else n_complete[..., None]
+            )
+            if fused:
+                return best, ids
         else:
             best_tiles = []
             ids_tiles = []
@@ -362,7 +379,7 @@ class QSAIndexer(nn.Module):
                 if best_tiles:
                     q_tile = mx.depends(q_tile, best_tiles[-1])
                 nc_tile = None if all_visible else n_complete[:, q0:q1, None]
-                best_q, ids_q = _topk_rows(q_tile, nc_tile)
+                best_q, ids_q, _ = _topk_rows(q_tile, nc_tile)
                 if not self.training:
                     mx.eval(best_q, ids_q)
                 best_tiles.append(best_q)
