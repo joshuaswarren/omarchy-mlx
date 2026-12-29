@@ -338,17 +338,18 @@ class QSAIndexer(nn.Module):
                     kb_t = kb[:, None].astype(mx.float32).swapaxes(-1, -2)
                 scores = q_sub @ kb_t
                 scores = mx.maximum(scores, 0).sum(axis=1) / math.sqrt(self.head_dim)
-                cols = mx.arange(s0, s0 + col_count)
+                if not all_visible or best_sub is not None:
+                    cols = mx.arange(s0, s0 + col_count)
                 if not all_visible:
                     scores = mx.where(cols < nc_sub, scores, -mx.inf)
-                cols = mx.broadcast_to(cols, scores.shape)
                 if best_sub is not None:
+                    cols = mx.broadcast_to(cols, scores.shape)
                     scores = mx.concatenate([best_sub, scores], axis=-1)
                     cols = mx.concatenate([ids_sub, cols], axis=-1)
                 top = mx.argpartition(-scores, k - 1, axis=-1)[..., :k]
                 top = mx.stop_gradient(top)
+                ids_sub = top.astype(mx.int32) if best_sub is None else mx.take_along_axis(cols, top, axis=-1)
                 best_sub = mx.take_along_axis(scores, top, axis=-1)
-                ids_sub = mx.take_along_axis(cols, top, axis=-1)
             return best_sub, ids_sub
 
         if q_step >= S:

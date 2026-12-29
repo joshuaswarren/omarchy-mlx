@@ -62,3 +62,14 @@ def test_padded_decode_and_chunk_still_write_summaries(indexer):
     indexer(mx.random.normal((2, 5, 32)), cache)
     indexer(mx.random.normal((2, 1, 32)), cache)
     assert [call.args[0].shape[1] for call in norm.call_args_list] == [5, 1]
+
+
+
+def test_sparse_decode_uses_partition_positions(indexer, monkeypatch):
+    cache = KVCache()
+    indexer(mx.random.normal((1, 12, 32)), cache)
+    tokens, valid = indexer(mx.random.normal((1, 1, 32)), cache)
+    assert tokens.dtype == mx.int32
+    assert tokens.shape == valid.shape == (1, 1, 12)
+    assert tokens[0, 0, 8].item() == 12
+    assert valid[0, 0, 8:].tolist() == [True, False, False, False]
