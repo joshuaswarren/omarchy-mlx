@@ -7,13 +7,12 @@ name: Kernel numerics spec
 # unless the table carries a tolerance with its bound, reduction-order reason
 # and token-parity receipt.
 #
-# Two jobs, both required on main by the ruleset "main: kernel numerics spec":
+# coreglass-spec-gate checks the v1 spec pack, kernel wiring, parity table
+# and spill/occupancy receipts on every PR. The existing ruleset on main
+# requires two checks:
 #
-#   numerics spec    Static, seconds, on every pull request and push to
-#                    main: the table satisfies every rule in
-#                    scripts/ci/fused_parity_gate.py, and the gate rejects a
-#                    deliberately broken table. Also enforce per-shader
-#                    spill and occupancy limits on the pinned captures.
+#   numerics spec    Requires a green coreglass-spec-gate and determines
+#                    which changes need runtime parity.
 #   FP16 bit-parity  Builds the differential binaries, runs every lavapipe
 #                    gate (including FP16/BF16 rounding against fixed bits),
 #                    then flips the low mantissa bit of the fused
@@ -43,28 +42,81 @@ permissions:
   contents: read
 
 jobs:
+  coreglass-spec-gate:
+    name: coreglass-spec-gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out Coreglass with its v1 spec pack and CI evidence
+        uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/coreglass
+          ref: 945c2ea542bfe1e6d2eb7935bab711382cc64553
+          path: .work/coreglass
+          persist-credentials: false
+      - name: Check the spec pack, its controls and submitted evidence
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.work/coreglass
+        run: |
+          # The pack is in the checkout, not the wheel. Always check its CI
+          # controls, even when the PR has no additional kernel sidecars.
+          specs=.work/coreglass/specs
+          python3 -P -m coreglass check-specs --specs "$specs" "$specs/evidence/ci.json"
+          # Check v1 evidence anywhere in tracked JSON, including receipts.
+          # For kernels with sidecars, also verify source hashes and measured
+          # numerics. Kernels without sidecars use the MLX gates below.
+          python3 -P - <<'PY'
+          from tools.ci.check_spec_evidence import SIDECAR, check, git_paths
+
+          files = git_paths('ls-files', '-z')
+          submitted = {p for p in files if p.suffix.lower() == '.json'
+                       or p.with_name(p.name + SIDECAR) in files}
+          check(submitted, changed_examples=set())
+          PY
+      - name: Check kernel wiring and fused-kernel numerics
+        run: |
+          python3 scripts/check_compute_kernel_wiring.py
+          python3 -m unittest discover -s tests -p test_fused_parity_gate.py -v
+          python3 scripts/ci/fused_parity_gate.py check
+          python3 scripts/ci/fused_parity_gate.py check --negative-control
+      - name: Regenerate and check the Coreglass v1 spill and occupancy bundle
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.work/coreglass
+        run: |
+          python3 -P -m coreglass xray \
+            receipts/2026-12-17-b60-prefill-xray/cs_shader_stats.txt \
+            receipts/2026-12-21-m1-gdn-scan/shaderdb.log \
+            --bundle .work/coreglass-v1.json > /dev/null
+          python3 scripts/ci/spill_occupancy_gate.py compare \
+            receipts/2026-12-25-g14-spill-occupancy-ci/coreglass-v1-bundle.json \
+            .work/coreglass-v1.json
+          python3 scripts/ci/spill_occupancy_gate.py check .work/coreglass-v1.json
+      - name: Enforce per-shader limits on the raw captures
+        run: python3 tests/test_spill_occupancy_gate.py -v
+
   spec:
     name: numerics spec
+    needs: coreglass-spec-gate
+    # A skipped required job counts as green. Propagate failures explicitly.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       kernels: ${{ steps.scope.outputs.kernels }}
     steps:
+      - name: Require the Coreglass gate to pass
+        run: test "${{ needs.coreglass-spec-gate.result }}" = success
       - uses: actions/checkout@v4
         with:
           # Shallow: the scope step compares two trees, so the base commit
           # below is all the extra history this job fetches.
           fetch-depth: 1
-      - name: Test the gate and the kernel-input scope
-        run: |
-          python3 -m unittest discover -s tests -p test_fused_parity_gate.py -v
-          python3 -m unittest discover -s tests -p test_kernel_numerics_scope.py -v
-      - name: Check spill-cliff and occupancy ceilings against the bundle and raw shader stats
-        run: python3 tests/test_spill_occupancy_gate.py -v
-      - name: Check the fused-kernel parity table
-        run: python3 scripts/ci/fused_parity_gate.py check
-      - name: Negative control (a broken table must be rejected)
-        run: python3 scripts/ci/fused_parity_gate.py check --negative-control
+      - name: Test the kernel-input scope
+        run: python3 -m unittest discover -s tests -p test_kernel_numerics_scope.py -v
       - name: Decide whether the change touches a kernel input
         id: scope
         # A pull request starts from its base commit and a push from the

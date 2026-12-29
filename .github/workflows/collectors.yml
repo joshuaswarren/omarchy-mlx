@@ -21,6 +21,7 @@ on:
       - 'services/community-data/schema/**'
       - '.github/workflows/collectors.yml'
       - '.github/workflows/community-data.yml'
+      - '.github/workflows/kernel-numerics.yml'
       - '.github/workflows/serve-catalog-refresh.yml'
   push:
     paths: *collector-paths
