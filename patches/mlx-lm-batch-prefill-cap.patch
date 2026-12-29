@@ -37,7 +37,7 @@
 +    return min(floor, fence_cap) if fence_cap is not None else floor
 
 
- def _omarchy_prefill_headroom_bytes():
+ _OMARCHY_BACKEND_PACKAGED = None
 @@ -1492,6 +1499,8 @@
      else:
          kwargs.pop("max_kv_size", None)

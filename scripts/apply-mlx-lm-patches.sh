@@ -884,9 +884,6 @@ if [[ "$SERIES" == "patches" ]]; then
 else
   apply mlx-lm-prefill-keep-cache-b60.patch
 fi
-# Extend the single-row Vulkan prefill budget to the stock batched route.
-# Depends on the final chooser definition, including prefill-keep-cache.
-apply mlx-lm-batch-prefill-cap.patch
 apply mlx-lm-nested-cachelist-uniform-quant.patch
 apply mlx-lm-inkling2-prefill-tiling.patch
 # Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2
@@ -1005,6 +1002,7 @@ mkdir -p "$SITE/omarchy_mlx"
 cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
    "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
 apply mlx-lm-cold-prefix-kv.patch
+apply mlx-lm-batch-prefill-cap.patch
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"

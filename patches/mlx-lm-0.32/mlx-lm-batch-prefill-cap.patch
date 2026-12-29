@@ -37,7 +37,7 @@
 +    return min(floor, fence_cap) if fence_cap is not None else floor
 
 
- def _omarchy_prefill_headroom_bytes():
+ _OMARCHY_BACKEND_PACKAGED = None
 @@ -1526,6 +1533,8 @@
      else:
          kwargs.pop("max_kv_size", None)
@@ -101,31 +101,30 @@
          self.samplers = [self.samplers[idx] for idx in keep]
          self.logits_processors = [self.logits_processors[idx] for idx in keep]
          self.max_tokens = [self.max_tokens[idx] for idx in keep]
-@@ -2012,13 +2037,30 @@
-             tokens = mx.array(tokens)
-
+@@ -2490,10 +2515,16 @@
          # Actual prompt processing loop
-+        step = self.prefill_step_size
-+        if step is None:
-+            # Charge the widest prefix plus the padded chunk; never reduce a
-+            # device offset array or confuse a sliding window with position.
-+            step = _omarchy_prefill_step(
-+                None,
-+                max(self._omarchy_lengths, default=0) + max_length,
-+                _omarchy_prefill_headroom_bytes(),
-+                _omarchy_prefill_retained_layers(self.model),
++        context = max(self._omarchy_lengths, default=0) + max_length
++        limit = self.prefill_step_size
++        if limit is None:
++            limit = _omarchy_prefill_step(
++                None, context, _omarchy_prefill_headroom_bytes(), retained_layers,
 +                batch_size=len(lengths),
 +            )
          while tokens.shape[1] > 0:
--            n_to_process = min(self.prefill_step_size, tokens.shape[1])
-+            n_to_process = _omarchy_prefill_chunk(
-+                min(step, tokens.shape[1]), tokens.shape[1]
-+            )
-             self.model(tokens[:, :n_to_process], cache=self.prompt_cache)
-             mx.eval([c.state for c in self.prompt_cache])
+-            cached_ctx = max((c.size() for c in self.prompt_cache), default=0)
+             step = _omarchy_batch_prefill_step(
+-                self.prefill_step_size,
++                limit,
+                 len(self.uids),
+-                cached_ctx + tokens.shape[1],
++                context,
+                 _omarchy_prefill_headroom_bytes(),
+                 retained_layers=retained_layers,
+                 score_heads=score_heads,
+@@ -2518,6 +2549,10 @@
              mx.clear_cache()
              tokens = tokens[:, n_to_process:]
-
+ 
 +        self._omarchy_lengths = [
 +            previous + added for previous, added in zip(self._omarchy_lengths, lengths)
 +        ]
@@ -133,15 +132,17 @@
          # Finalize the cache if there was any padding
          if max_padding > 0:
              for c in self.prompt_cache:
-@@ -2705,7 +2747,7 @@
-                 self._prompt_batch.uids[i], 0, False, False
-             )
-             segments = seq[0]
--            n = min(len(segments[0]), self.prefill_step_size)
-+            n = min(len(segments[0]), self.prefill_step_size or 2048)
-             prompts.append(segments[0][:n])
-             segments[0] = segments[0][n:]
-             if len(segments[0]) == 0:
+@@ -3440,9 +3475,7 @@
+         # Extract the next prompts input using batch-aware chunk sizing
+         prompts = []
+         if self._currently_processing:
+-            cached_ctx = max(
+-                (c.size() for c in self._prompt_batch.prompt_cache), default=0
+-            )
++            cached_ctx = max(self._prompt_batch._omarchy_lengths, default=0)
+             max_seg_rem = max(len(seq[0][0]) for seq in self._currently_processing)
+             step = _omarchy_batch_prefill_step(
+                 self.prefill_step_size,
 --- a/mlx_lm/server.py
 +++ b/mlx_lm/server.py
 @@ -2736,8 +2736,9 @@
