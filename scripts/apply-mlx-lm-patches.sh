@@ -109,6 +109,7 @@ SERIES_PATCHES=(
   mlx-lm-interactive-priority.patch
   mlx-lm-cache-checkpoint.patch
   mlx-lm-cold-prefix-kv.patch
+  mlx-lm-server-rolling-decode.patch
   mlx-lm-inkling2-loop.patch
   mlx-lm-load-global-scale.patch
   mlx-lm-inkling2-mtp.patch
@@ -693,8 +694,8 @@ apply mlx-lm-server-alias-key.patch
 # For small top-k on a single vocabulary row, write only the retained logits.
 apply mlx-lm-top-k-sparse-scatter.patch
 
-# This serving option is currently scoped to the packaged 0.31.3 API.
 if [[ "$SERIES" == "patches" ]]; then
+  # Interactive priority uses the packaged 0.31.3 API.
   apply mlx-lm-interactive-priority.patch
 fi
 
@@ -1001,6 +1002,9 @@ mkdir -p "$SITE/omarchy_mlx"
 cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
    "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
 apply mlx-lm-cold-prefix-kv.patch
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-server-rolling-decode.patch
+fi
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
