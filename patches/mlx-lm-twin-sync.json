@@ -2,6 +2,11 @@
   "version": 1,
   "comment": "Declared mlx-lm twin-patch divergences (patches/ = 0.31.3 series, patches/mlx-lm-0.32/ = 0.32 series). sha031/sha032 pin each copy's normalized +/-/\\ payload; scripts/ci/mlx_lm_twin_sync.py check fails when either side drifts past them.",
   "diverged": {
+    "mlx-lm-batch-prefill-cap.patch": {
+      "sha031": "076a41ef6603905a7768af5dfcaf278a2991ff70d81bf723cd81461fc76df330",
+      "sha032": "6d8df012ec8f756a734eafa71563671fa1a3386c1ec7cb4f243c31931087bf28",
+      "reason": "0.32 uses the per-row history in both batch sizing decisions and preserves the quantized KV boundary; 0.31.3 uses a single prompt loop."
+    },
     "mlx-lm-cache-checkpoint.patch": {
       "sha031": "fece1824a1f92fc5898e512808515abd6599ec6c7b1a50662bc2aae93b193bec",
       "sha032": "e2177c9f979aa141185db4b2220d88094156d327272127bf6634ec3f1c67c99a",
