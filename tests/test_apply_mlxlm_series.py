@@ -216,6 +216,8 @@ def attention(h, cache, **kwargs):
         if isinstance(leaf.offset, mx.array):
             reads.append((leaf.offset.tolist(), leaf.left_padding.tolist(), keys, values))
         elif getattr(leaf, "prefix_offset", 0):
+            assert getattr(leaf, "prefix_keys", None) is not None
+            assert getattr(leaf, "prefix_values", None) is not None
             if type(leaf) is not KVCache:
                 assert not leaf.empty()
                 assert leaf.nbytes == sum(
