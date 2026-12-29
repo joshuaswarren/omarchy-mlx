@@ -28,10 +28,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          set -u
+          set -euo pipefail
           repo="repos/$GITHUB_REPOSITORY"
-          # Use the stable release's tag, not upstream MLX tags or kit prereleases.
-          tag=$(gh api "$repo/releases/latest" --jq .tag_name)
+          # Kits can be published as full releases, so GitHub's latest isn't always a version.
+          tag=$(gh api --paginate "$repo/releases?per_page=100" | jq -sr '
+            [.[][] | select(.draft == false and .prerelease == false and .published_at
+                            and (.tag_name | test("^v[0-9]")))]
+            | max_by(.published_at).tag_name // error("No published stable version release")')
           ref="refs/tags/$tag"
           tagged_at=$(git for-each-ref --format='%(creatordate:unix)' "$ref")
           : "${tagged_at:?Latest release tag was not fetched: $tag}"
@@ -41,11 +44,17 @@ jobs:
           tagged_date=$(date -u -d "@$tagged_at" '+%Y-%m-%d %H:%M UTC')
           status="Latest stable tag: $tag ($tagged_date, $(( age / 86400 )) full days ago). Main has $commits commits not in the tag."
           echo "$status" >> "$GITHUB_STEP_SUMMARY"
-          if (( age <= 5 * 86400 && commits <= 25 )); then
-            exit 0
-          fi
 
           title='Release cadence: main is ahead of the latest release'
+          issue=$(gh api --paginate "$repo/issues?state=open&per_page=100" | jq -sr --arg title "$title" '
+            first(.[][] | select(.pull_request == null and .user.login == "github-actions[bot]"
+                                 and .title == $title) | .number) // empty')
+          if (( age <= 5 * 86400 && commits <= 25 )); then
+            if [[ -n "$issue" ]]; then
+              gh api --method PATCH "$repo/issues/$issue" --raw-field state=closed --silent
+            fi
+            exit 0
+          fi
           url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           body=$(cat <<EOF
           $status
@@ -54,13 +63,11 @@ jobs:
 
           [Compare with main]($url/compare/$tag...main) · [Workflow run]($url/actions/runs/$GITHUB_RUN_ID)
 
-          Close this issue after publishing the next stable release.
+          The next check closes this issue if both the tag age and commit count are within limits.
           EOF
           )
-          issues=$(gh api --paginate "$repo/issues?state=open&per_page=100" | jq -r --arg title "$title" \
-            '.[] | select(.pull_request == null and .user.login == "github-actions[bot]" and .title == $title) | .number')
-          if [[ -n "$issues" ]]; then
-            gh api --method PATCH "$repo/issues/${issues%%$'\n'*}" --raw-field body="$body" --silent
+          if [[ -n "$issue" ]]; then
+            gh api --method PATCH "$repo/issues/$issue" --raw-field body="$body" --silent
           else
             gh api --method POST "$repo/issues" --raw-field title="$title" --raw-field body="$body" --silent
           fi
