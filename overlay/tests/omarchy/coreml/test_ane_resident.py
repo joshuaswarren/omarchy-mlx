@@ -829,6 +829,29 @@ class ResidentAneWorkerTest(unittest.TestCase):
         self.assertEqual(second["out"], b"ignored")
         self.assertEqual(self._keep_frames(), [])
 
+    def test_keep_env_off_sends_every_input_inline(self):
+        """MLX_OMARCHY_ANE_KEEP=off strips the negotiated capability:
+        same worker, same hints, every input rides the wire in full --
+        the single-build A/B arm."""
+        cond = b"c" * 6
+        session = self._bypass_session()  # banner advertises caps=keep
+        try:
+            os.environ["MLX_OMARCHY_ANE_KEEP"] = "0"
+            with session:
+                session.submit(
+                    bundle="A", tag="L00-B",
+                    inputs={"cond": cond}, outputs=("out",),
+                )
+                second = session.submit(
+                    bundle="A", tag="L01-B",
+                    inputs={"cond": b"fresh"}, outputs=("out",),
+                    keep={"cond"},
+                )
+        finally:
+            os.environ.pop("MLX_OMARCHY_ANE_KEEP", None)
+        self.assertEqual(second["out"], b"fresh")
+        self.assertEqual(self._keep_frames(), [])
+
     def test_keep_hints_apply_inside_submit_many(self):
         session = self._bypass_session()
         with session:

@@ -1005,13 +1005,24 @@ class ResidentAneWorker:
 
 def _banner_caps(line: str) -> frozenset:
     """Wire-protocol capabilities a session banner advertises, from
-    its `caps=a,b` token. No token means the base protocol only."""
+    its `caps=a,b` token. No token means the base protocol only.
+    `MLX_OMARCHY_ANE_KEEP=off` strips `keep` so one worker build runs
+    both arms of a wire-cost A/B (the hint degrades to inline sends)."""
+    caps: frozenset = frozenset()
     for token in line.split():
         if token.startswith("caps="):
-            return frozenset(
+            caps = frozenset(
                 cap for cap in token[5:].split(",") if cap
             )
-    return frozenset()
+            break
+    if os.environ.get("MLX_OMARCHY_ANE_KEEP", "").strip().lower() in (
+        "off",
+        "0",
+        "false",
+        "no",
+    ):
+        caps = caps - {"keep"}
+    return caps
 
 
 def _loaded_programs(line: str) -> int:
