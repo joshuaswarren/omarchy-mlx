@@ -322,11 +322,7 @@ def entry_estimate(entry: dict, ctx: int) -> budget.Estimate:
     entries (including entries with no serve block, which backend_for serves
     through mlx-lm) launch a prefill chunk, so they carry its scratch
     (issue #240); every other backend keeps the plain estimate."""
-    step = None
-    # An entry without a serve block is still served by mlx-lm when named
-    # explicitly (backend_for), so it carries the chunk too.
-    if (entry.get("serve") or {}).get("backend", "mlx-lm") == "mlx-lm":
-        step = budget.effective_prefill_step(budget.DEFAULT_PREFILL_STEP_TOKENS, ctx)
+    step = budget.entry_prefill_step(entry, ctx)
     return budget.estimate_required(entry["memory"], ctx, step, model_id=entry.get("id"))
 
 

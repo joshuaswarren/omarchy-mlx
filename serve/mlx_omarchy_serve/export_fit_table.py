@@ -15,8 +15,8 @@ common Apple Silicon unified-memory size it records:
                        fits; otherwise the total at its default context,
                        i.e. what running it out of the box would need
 
-Binary search is valid because estimate_required is monotonic non-decreasing
-in context_tokens.
+The MLX-LM estimate includes the default prefill scratch. Its step can
+shrink at longer contexts, so only search with a fixed step.
 
 Usage (from serve/):  python3 -m mlx_omarchy_serve.export_fit_table [-o out.json]
 """
@@ -48,33 +48,44 @@ _PATH_SEPS = tuple(s for s in (os.sep, os.altsep) if s)
 _TMP_ATTEMPTS = 16
 
 
-def _max_fitting_context(memory: dict, max_tokens: int, available_bytes: int) -> int:
-    if budget.estimate_required(memory, max_tokens).total <= available_bytes:
-        return max_tokens
-    if budget.estimate_required(memory, 0).total > available_bytes:
-        return 0
-    lo, hi = 0, max_tokens
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if budget.estimate_required(memory, mid).total <= available_bytes:
-            lo = mid
-        else:
-            hi = mid - 1
-    return lo
+def _max_fitting_context(entry: dict, max_tokens: int, available_bytes: int) -> int:
+    def fits(context: int, step: int | None) -> bool:
+        return budget.estimate_required(
+            entry["memory"], context, step, model_id=entry["id"]
+        ).total <= available_bytes
+
+    # At shorter contexts the binding cap can only rise. Holding this step
+    # fixed gives a monotone lower bound (scratch still clips to context).
+    # Recheck the resulting upper bound with its actual, possibly larger step.
+    hi = max_tokens
+    while hi:
+        step = budget.entry_prefill_step(entry, hi)
+        if fits(hi, step):
+            return hi
+        lo, hi = 0, hi - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits(mid, step):
+                lo = mid
+            else:
+                hi = mid - 1
+    return 0
 
 
 def _fit_cell(entry: dict, gib: int) -> dict:
     available = gib * budget.GiB - budget.SAFETY_RESERVE_BYTES
-    max_tokens = entry["context"]["max_tokens"] or budget.DEFAULT_CONTEXT_TOKENS
     default_context = budget.resolve_context(entry["context"], None)
-    max_context = _max_fitting_context(entry["memory"], max_tokens, available)
+    max_context = _max_fitting_context(entry, default_context, available)
     floor_gib = entry["capability"]["min_mem_gib"]
     fits = (
         max_context >= default_context
         and (floor_gib is None or floor_gib <= gib)
     )
     peak_context = max_context if fits else default_context
-    peak = budget.estimate_required(entry["memory"], peak_context).total
+    peak = budget.estimate_required(
+        entry["memory"], peak_context, budget.entry_prefill_step(entry, peak_context),
+        model_id=entry["id"],
+    ).total
     return {"fits": fits, "max_context": max_context, "peak_estimate_bytes": peak}
 
 

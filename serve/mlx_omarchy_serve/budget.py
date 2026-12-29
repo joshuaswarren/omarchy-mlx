@@ -143,6 +143,13 @@ def effective_prefill_step(step: int, context_tokens: int) -> int:
     return max(1, min(step, context_tokens, cap))
 
 
+def entry_prefill_step(entry: dict, context_tokens: int) -> int | None:
+    """Default chunk for a catalog entry, including named entries with no serve block."""
+    if (entry.get("serve") or {}).get("backend", "mlx-lm") == "mlx-lm":
+        return effective_prefill_step(DEFAULT_PREFILL_STEP_TOKENS, context_tokens)
+    return None
+
+
 def prefill_scratch_bytes(step: int, context_tokens: int,
                           retained_layers: int = 0,
                           model_id: str | None = None,
