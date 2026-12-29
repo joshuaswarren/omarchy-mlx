@@ -464,6 +464,7 @@ class PatchFetchTests(unittest.TestCase):
                 "mlx-lm-batch-rotating-kv.patch",
                 "mlx-lm-gdn-lazy-gates.patch",
                 "mlx-lm-qwen4-split-prefix.patch",
+                "mlx-lm-prompt-cache-reuse-budget.patch",
             }
             self.assertEqual(needed - fetched - only_032, set())
             # The 0.32 series directory ships beside the flat one (issue #217):

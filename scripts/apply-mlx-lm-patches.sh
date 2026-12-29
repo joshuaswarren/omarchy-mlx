@@ -151,6 +151,7 @@ SERIES_PATCHES=(
   mlx-lm-batch-rotating-kv.patch
   mlx-lm-request-admission.patch
   mlx-lm-moe-mixed-experts.patch
+  mlx-lm-prompt-cache-reuse-budget.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
 )
@@ -1001,6 +1002,16 @@ mkdir -p "$SITE/omarchy_mlx"
 cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
    "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
 apply mlx-lm-cold-prefix-kv.patch
+
+# 32K/4 prompt-cache reuse, active-aware byte budgeting, and single-pass batch
+# KV merge (0.32 series only): O(1) entry-id LRU with recency refresh on hits,
+# oversized-entry guard, fast shallow array-handle cache cloning, deduplicated
+# and budget-gated segment/completion extraction, wired --prompt-cache-bytes,
+# and single-concatenate merge for BatchKVCache / BatchRotatingKVCache /
+# ArraysCache.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-prompt-cache-reuse-budget.patch
+fi
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
