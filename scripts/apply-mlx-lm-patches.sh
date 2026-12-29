@@ -506,8 +506,12 @@ apply mlx-lm-kv-presize.patch
 # drm_sched fence on G17C (cap 256) and generation_failed took down every
 # queued chat. The batch loop now resolves the same auto step per prompt
 # batch, the CLI default becomes None (explicit --prefill-step-size still
-# wins), and segment slicing falls back to 2048 when unset. Off the omarchy
-# build headroom is None and the resolved step is 2048 = upstream.
+# wins), and segment slicing falls back to 2048 when unset. The auto step is
+# divided across the batch's B rows (one eval submits B*n tokens), cache
+# offsets resolve through a scalar helper (batch cache .offset is a
+# per-request mx.array), and an unset step is stripped before
+# speculative_generate_step, which needs an int. Off the omarchy build
+# headroom is None and the resolved step is 2048 = upstream.
 apply mlx-lm-batch-prefill-cap.patch
 # Both pins carry the non-Metal BitLinear gate from ml-explore/mlx-lm #2088.
 # Apply the precision correction separately so existing venvs get it too.
