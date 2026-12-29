@@ -938,6 +938,7 @@ def run(width, live):
     model = Model()
     prompts = [[(j + i) % 5 for j in range(32768)] for i in range(width)]
     os.environ["MLX_OMARCHY_LIVE_PREFILL"] = "1" if live else "0"
+    os.environ["MLX_OMARCHY_BATCH_PREFILL_STEP"] = "" if live else "512"
     batch = gen.PromptProcessingBatch(model, list(range(width)),
                                      [[KVCache()] for _ in range(width)],
                                      prefill_step_size=512)

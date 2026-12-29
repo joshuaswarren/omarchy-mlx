@@ -101,7 +101,7 @@
              n_to_process = _omarchy_prefill_chunk(n_to_process, remaining)
              n_to_process = _omarchy_kv_prefill_rows(
                  n_to_process, prompt_cache, kv_bits, quantized_kv_start
-@@ -2491,7 +2543,9 @@
+@@ -2491,18 +2543,23 @@
          retained_layers = _omarchy_prefill_retained_layers(self.model)
          score_heads = _omarchy_model_score_heads(self.model)
  
@@ -111,14 +111,20 @@
 +        )
          while tokens.shape[1] > 0:
              cached_ctx = max((c.size() for c in self.prompt_cache), default=0)
++            rows = tokens.shape[1] if live_prefill is None else live_prefill(tokens.shape[1], cached_ctx)
              step = _omarchy_batch_prefill_step(
-@@ -2503,6 +2557,9 @@
+                 self.prefill_step_size,
+                 len(self.uids),
+-                cached_ctx + tokens.shape[1],
++                cached_ctx + rows,
+                 _omarchy_prefill_headroom_bytes(),
+                 retained_layers=retained_layers,
                  score_heads=score_heads,
              )
-             n_to_process = min(step, tokens.shape[1])
+-            n_to_process = min(step, tokens.shape[1])
++            n_to_process = min(step, rows)
 +            if live_prefill is not None:
-+                rows = live_prefill(tokens.shape[1], cached_ctx)
-+                n_to_process = _omarchy_prefill_chunk(min(n_to_process, rows), tokens.shape[1])
++                n_to_process = _omarchy_prefill_chunk(n_to_process, tokens.shape[1])
              n_to_process = _omarchy_kv_prefill_rows(
                  n_to_process, self.prompt_cache, self.kv_bits, self.quantized_kv_start
              )
