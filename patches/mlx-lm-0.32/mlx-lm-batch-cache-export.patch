@@ -1,0 +1,87 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -2301,5 +2301,5 @@
+         self._matchers = [self._matchers[idx] for idx in keep]
+
+-    def next(self) -> List[Response]:
++    def next(self, *, retain_prompt_caches: bool = True) -> List[Response]:
+         """
+         Generate the next batch of tokens.
+@@ -2332,6 +2332,6 @@
+                         logprobs=logprobs[i],
+                         finish_reason=finish_reason,
+-                        prompt_cache=self.extract_cache(i),
+-                        all_tokens=self.tokens[i],
++                        prompt_cache=self.extract_cache(i) if retain_prompt_caches else None,
++                        all_tokens=self.tokens[i] if retain_prompt_caches else None,
+                     )
+                 )
+@@ -3034,4 +3034,5 @@
+         max_active_tokens: Optional[int] = None,
+         stream=None,
++        retain_prompt_caches: bool = True,
+     ):
+         if kv_bits is not None and kv_bits not in (4, 8):
+@@ -2410,4 +2411,5 @@
+
+         self._stream = stream or generation_stream
++        self._retain_prompt_caches = retain_prompt_caches
+
+         self._default_stop_sequences = StopSequences(
+@@ -2652,5 +2654,7 @@
+         if len(self._generation_batch) > 0:
+             tic = time.perf_counter()
+-            generation_responses = self._generation_batch.next()
++            generation_responses = self._generation_batch.next(
++                retain_prompt_caches=self._retain_prompt_caches
++            )
+             self._counters.decode_time += time.perf_counter() - tic
+             self._counters.generation_tokens += len(generation_responses)
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -1353,4 +1353,5 @@
+         # Load the default model if it is given
+         self.model_provider.load_default()
++        retain_prompt_caches = type(self.prompt_cache) is not LRUPromptCache or self.prompt_cache.max_size != 0
+
+         current_model = None
+@@ -1493,4 +1494,5 @@
+                         ),
+                         stream=generation_stream,
++                        retain_prompt_caches=retain_prompt_caches,
+                     )
+                     unprocessed_requests.append((rqueue, request, args))
+@@ -1541,5 +1543,5 @@
+                             uids_to_remove.append(r.uid)
+
+-                    # Save the caches at end of segments
++                    # Do not slice live KV into snapshots the cache would discard.
+                     eos_ids = [
+                         r.uid
+@@ -1548,7 +1550,7 @@
+                         and not r.end_of_prompt
+                         and batch_results[r.uid]["segment_types"]
+-                    ]
++                    ] if retain_prompt_caches else []
+                     try:
+-                        caches = batch_generator.extract_cache(eos_ids)
++                        caches = batch_generator.extract_cache(eos_ids) if eos_ids else {}
+                     except Exception as error:
+                         self._fail_batch(
+@@ -1612,10 +1614,11 @@
+                         if r.finish_reason is not None:
+                             result["rqueue"].put(None)
+-                            self.prompt_cache.insert_cache(
+-                                current_model_key,
+-                                r.all_tokens[:],
+-                                r.prompt_cache,
+-                                cache_type="assistant",
+-                            )
++                            if r.prompt_cache is not None:
++                                self.prompt_cache.insert_cache(
++                                    current_model_key,
++                                    r.all_tokens[:],
++                                    r.prompt_cache,
++                                    cache_type="assistant",
++                                )
+                             del batch_results[r.uid]

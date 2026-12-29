@@ -151,6 +151,7 @@ SERIES_PATCHES=(
   mlx-lm-batch-rotating-kv.patch
   mlx-lm-request-admission.patch
   mlx-lm-moe-mixed-experts.patch
+  mlx-lm-batch-cache-export.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
 )
@@ -1001,6 +1002,8 @@ mkdir -p "$SITE/omarchy_mlx"
 cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
    "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
 apply mlx-lm-cold-prefix-kv.patch
+# The batch constructor includes the active-token and KV compression options.
+apply mlx-lm-batch-cache-export.patch
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
