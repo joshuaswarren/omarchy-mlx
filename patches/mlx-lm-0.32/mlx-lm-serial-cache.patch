@@ -1,0 +1,44 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -1841,6 +1841,41 @@
+                     break
+
+             rqueue.put(None)
++
++            # A speculative step can return a token before the target or
++            # drafter has consumed it. Only publish their common prefix.
++            lookup = os.environ.get("MLX_OMARCHY_PROMPT_LOOKUP", "").strip()
++            speculative = draft_model is not None or (lookup.isdigit() and int(lookup) > 0)
++            if cache and speculative:
++                # CacheList.offset only reports the first child.
++                def leaves(group):
++                    for layer in group:
++                        if isinstance(layer, cache_utils.CacheList):
++                            yield from leaves(layer.caches)
++                        else:
++                            yield layer
++
++                layers = list(leaves(cache))
++                offsets = [getattr(layer, "offset", None) for layer in layers]
++                if not offsets or not all(
++                    isinstance(n, int) and n >= len(prompt) for n in offsets
++                ):
++                    return
++                if draft_model is None and len(set(offsets)) != 1:
++                    return
++
++                keep = min(len(cache_key), min(offsets))
++                for layer, offset in zip(layers, offsets):
++                    # Its trim changes the offset but keeps the suffix on append.
++                    if isinstance(layer, cache_utils.ConcatenateKVCache):
++                        return
++                    extra = offset - keep
++                    if extra and (
++                        cache_utils.trim_prompt_cache([layer], extra) != extra
++                        or layer.offset != keep
++                    ):
++                        return
++                del cache_key[keep:]
+
+             # Save the KV cache again
+             self.prompt_cache.insert_cache(
