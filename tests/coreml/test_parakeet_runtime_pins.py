@@ -155,8 +155,38 @@ def _load_cli_module():
 def _prepare_ane_capability_check(module, monkeypatch) -> None:
     monkeypatch.setattr(module.platform, "system", lambda: "Linux")
     monkeypatch.setattr(module.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(module, "_DEVICE_TREE_COMPATIBLE", Path("/dev/null"))
     monkeypatch.setenv("MLX_OMARCHY_ACCEL_DEV", "/dev/null")
     monkeypatch.delenv("MLX_OMARCHY_ANE_DEVICE", raising=False)
+
+
+def test_h14_split_encoder_uses_only_a_pinned_h13_manifest(tmp_path, monkeypatch, pin):
+    cli = _load_cli_module()
+    compatible = tmp_path / "compatible"
+    monkeypatch.setattr(cli, "_DEVICE_TREE_COMPATIBLE", compatible)
+    monkeypatch.setattr(cli, "_share_dir", lambda: SHARE)
+    monkeypatch.setenv("MLX_OMARCHY_WHOLE_ENCODER", "0")
+
+    # Missing identity and lookalikes must leave normal ANE validation intact.
+    cli._check_encoder_abi(pin)
+    compatible.write_bytes(b"apple,t6000\0apple,t60200\0")
+    cli._check_encoder_abi(pin)
+    compatible.write_bytes(b"apple,t6020-ane\0")
+    with pytest.raises(cli._EncoderAbiMismatch, match="H14.*H13"):
+        cli._check_encoder_abi(pin)
+
+    # A changed manifest is a seal error, not permission to switch backends.
+    monkeypatch.setattr(cli, "_share_dir", lambda: tmp_path)
+    bundle = tmp_path / "bundles/island-pv"
+    bundle.mkdir(parents=True)
+    manifest = bundle / "manifest.json"
+    manifest.write_text(json.dumps({"compiler": {"target": "h13"}, "driver_abi_major": 1}))
+    cli._check_encoder_abi(pin)
+    # A future compatible bundle can use ANE on this same device.
+    manifest.write_text(json.dumps({"compiler": {"target": "h14"}, "driver_abi_major": 2}))
+    monkeypatch.setitem(pin["assets"]["bundles"]["island-pv"], "manifest.json",
+                        sha256_file(manifest))
+    cli._check_encoder_abi(pin)
 
 
 def test_capability_check_accepts_t6021_module(

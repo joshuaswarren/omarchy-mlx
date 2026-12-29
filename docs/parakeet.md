@@ -268,7 +268,7 @@ Per-process cost knobs (all opt-in, default behavior unchanged):
 ```bash
 mlx-omarchy-parakeet download              # fetch + verify the pinned reference (~475 MB) and fixture
 mlx-omarchy-parakeet verify                # re-hash the cache and the fixture
-mlx-omarchy-parakeet transcribe -o out/    # full pinned-reference E2E: mel -> ANE islands -> TDT -> text
+mlx-omarchy-parakeet transcribe -o out/    # pinned fixture: mel -> encoder -> TDT -> text
 mlx-omarchy-parakeet transcribe --help
 ```
 
@@ -277,15 +277,21 @@ for FLAC decode) on the host; the wheel itself declares no hard
 dependencies, so it refuses naming the missing ones instead of failing
 mid-run.
 
-`transcribe` refuses — names the reason and exits 1 — unless everything it
-needs is pinned and present. There is no CPU or GPU-only encoder fallback:
+On an M2-family chip (H14, ABI 2), `transcribe` reports an ANE ABI
+mismatch if the pinned encoder targets H13 (ABI 1). It runs the verified
+MIL encoder on the MLX GPU (Vulkan) without starting an ANE worker.
+The fixture report uses `mode: gpu-reference` and `execution.ane_mode: false`.
+It checks the exact mel and decode outputs, GPU execution, and finite
+hidden values. It records the GPU hidden hash rather than comparing it
+with either ANE hash. `verify` still reserves the golden run for ANE.
 
-* the runtime assets (bundles, libane, pin manifest, worker) are missing or
-  installed on a non-aarch64 host;
-* any shipped asset hash does not match the pin (unverified ANE programs
-  never execute);
-* `MLX_OMARCHY_ANE_DEVICE=off` is set (explicit kill switch), or the host
-  lacks the ANE: no `/dev/accel/accel0` character device (`MLX_OMARCHY_ACCEL_DEV`
+`transcribe` refuses with a named reason and exits 1 if:
+
+* the runtime pin is missing or the host is not Linux aarch64;
+* the ANE path needs a missing worker, bundle or libane, or a sealed
+  asset hash does not match the pin;
+* `MLX_OMARCHY_ANE_DEVICE=off` is set (explicit kill switch), or the ANE
+  path lacks a `/dev/accel/accel0` character device (`MLX_OMARCHY_ACCEL_DEV`
   relocates it), or no `ane` or chip-specific `ane_*` module is loaded under
   `/sys/module`;
 * the reference cache does not verify against the lock (run `download`);
@@ -295,11 +301,11 @@ needs is pinned and present. There is no CPU or GPU-only encoder fallback:
 * the emitted encoder source does not match its recorded SHA-256 — the
   depalettized textual MIL is emitted once into the cache
   (`encoder-source/<revision>/`) and then hash-pinned;
-* any output pin diverges: mel, `encoder_hidden`, transcript, token ids,
-  frame indices, durations, emission count, decode control (`gpu-loop`,
-  no fallback), or a nonzero `cpu_tensor_events` count.
+* an applicable output check fails: mel, ANE `encoder_hidden`, transcript,
+  token ids, frame indices, durations, emission count, decode control
+  (`gpu-chain`, no fallback), or zero CPU tensor events.
 
-The pinned fixture runs the golden contract above. Any other audio takes
+Any audio other than the pinned fixture takes
 the general contract: 16 kHz mono decodes natively (libsndfile), anything
 else is downmixed/resampled through ffmpeg (`-ar 16000 -ac 1`); audio
 within the 30 s model window flows through the existing padding machinery;
@@ -309,7 +315,7 @@ state zeroed at every chunk start, matching the macOS CoreML reference
 checked for on-device execution (`cpu_tensor_events == 0`), gpu-chain
 decode with no fallback, finite outputs, token/frame/duration stream
 geometry, and — with `--repeat` — determinism across repeats; the report
-records `mode: golden|general` and the decode geometry. `verify` runs the
+records `mode: general` and the decode geometry. `verify` runs the
 byte checks and then the golden e2e (pinned fixture, full pin checks)
 wherever the ANE runtime can execute.
 

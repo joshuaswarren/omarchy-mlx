@@ -12,16 +12,13 @@ on disk.
 `transcribe` runs the end-to-end pipeline on the installed runtime:
 FLAC/audio decode (any mono-friendly input; 16 kHz mono is native,
 anything else is downmixed/resampled through ffmpeg), Vulkan mel
-frontend, ANE island encoder through the shipped worker and strict
-libane, greedy TDT decode (host control loop by default;
-``MLX_OMARCHY_TDT_HOST`` set to a false value opts into the one-dispatch
-GPU loop), detokenization. The pinned reference fixture runs the golden
-contract: every stage output is checked against the frozen acceptance
-pins. Any other audio runs the general contract (on-device execution,
-finite outputs, stream geometry, cross-repeat determinism); audio longer
-than the 30 s model window is transcribed in 30 s chunks with carried
-TDT recurrent state. Any mismatch, missing capability, or divergent
-output is an explicit refusal — there is no CPU or GPU-only encoder
+frontend, ANE encoder through the shipped worker and strict libane
+(or the MLX GPU encoder on H14 with H13 bundles), greedy TDT decode,
+and detokenization. The pinned fixture checks the frozen mel and decode
+outputs, plus the encoder hash on the ANE paths for which it was captured.
+Any other audio runs the general contract (on-device execution, finite
+outputs, stream geometry, cross-repeat determinism); audio longer than
+the 30 s model window is transcribed in chunks. There is no CPU tensor
 fallback.
 """
 
@@ -414,7 +411,62 @@ def _explain_seal_mismatch(message: str) -> str | None:
     return _seal_advice(name, actual, expected, disk_sha, _wheel_record_sha(name))
 
 
-def _check_ane_capability(module_dir: Path | None = None) -> None:
+class _EncoderAbiMismatch(TranscribeRefusal):
+    """Known incompatible encoder, detected before any ANE work."""
+
+
+_DEVICE_TREE_COMPATIBLE = Path("/proc/device-tree/compatible")
+_H14_CHIPS = {
+    "apple,t8112": "M2",
+    "apple,t6020": "M2 Pro",
+    "apple,t6021": "M2 Max",
+    "apple,t6022": "M2 Ultra",
+}
+
+
+def _check_encoder_abi(pin: dict | None) -> None:
+    # The same ane_t6021 module serves several SoCs. Match complete DT
+    # entries, not the module name or the machine's board identifier.
+    try:
+        compatible = _DEVICE_TREE_COMPATIBLE.read_bytes().split(b"\0")
+    except OSError:
+        return
+    soc = next((key for key in _H14_CHIPS
+                if key.encode() in compatible or f"{key}-ane".encode() in compatible), None)
+    if soc is None:
+        return
+
+    # libane can open a DRM major 2 device, but cannot execute an H13
+    # program on it. Check the selected whole bundle or a required island
+    # when the whole encoder is disabled. Only a known mismatch may route
+    # around ANE; leave other discovery and seal failures to the loader.
+    assets = (pin if pin is not None else _load_pin())["assets"]
+    bundles = _share_dir() / "bundles"
+    override = os.environ.get("MLX_OMARCHY_WHOLE_ENCODER_BUNDLE")
+    bundle = Path(override) if override else bundles / "parakeet-encoder-whole"
+    whole = os.environ.get("MLX_OMARCHY_WHOLE_ENCODER", "1").strip().lower()
+    if whole in ("", "0", "off", "false", "no"):
+        bundle = bundles / "island-pv"
+    digest = assets["bundles"].get(bundle.name, {}).get("manifest.json")
+    try:
+        data = (bundle / "manifest.json").read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            return
+        manifest = json.loads(data)
+    except (OSError, ValueError):
+        return
+    if (isinstance(manifest, dict) and manifest.get("driver_abi_major") == 1
+            and isinstance(manifest.get("compiler"), dict)
+            and manifest["compiler"].get("target") == "h13"):
+        raise _EncoderAbiMismatch(
+            f"Parakeet ANE ABI mismatch: {_H14_CHIPS[soc]} ({soc}, H14) requires "
+            f"ABI 2, but the pinned encoder targets H13 (ABI 1). "
+            f"libane {assets['libane']['libane-strict.so'][:8]} cannot run that bundle"
+        )
+
+
+def _check_ane_capability(module_dir: Path | None = None, *,
+                          pin: dict | None = None) -> None:
     """Refuse unless the host can run the ANE island encoder."""
     value = platform.system().lower()
     if value != "linux":
@@ -430,10 +482,9 @@ def _check_ane_capability(module_dir: Path | None = None) -> None:
     kill = _env_off("MLX_OMARCHY_ANE_DEVICE")
     if kill:
         raise TranscribeRefusal(
-            "ANE disabled by MLX_OMARCHY_ANE_DEVICE=off; the installed "
-            "product has no non-ANE encoder path, so transcribe refuses "
-            "instead of falling back"
+            "ANE disabled by MLX_OMARCHY_ANE_DEVICE=off; refusing to transcribe"
         )
+    _check_encoder_abi(pin)
     accel = Path(os.environ.get("MLX_OMARCHY_ACCEL_DEV", "/dev/accel/accel0"))
     if not accel.exists():
         raise TranscribeRefusal(
@@ -643,24 +694,24 @@ def _transcribe(args) -> int:
     import shutil
     import tempfile
 
-    # The shipped default island path is resident-batch: one private
-    # worker and one deadline-bounded batch per pass, the configuration
-    # every green E2E battery ran. An exported value wins.
-    os.environ.setdefault("ANE_ISLAND_MODE", "resident-batch")
-
     pin = _load_pin()
-    _check_ane_capability()
-    worker = _worker_path()
     share = _share_dir()
-    # Installed prefix layouts resolve the whole-encoder bundle from this
-    # CLI's own share (the discovery fallback cannot see a prefix's share
-    # through a symlinked coreml/ and would silently take the split-island
-    # path). An explicit MLX_OMARCHY_WHOLE_ENCODER_BUNDLE still wins.
-    _installed_whole = share / "bundles" / "parakeet-encoder-whole"
-    if (_installed_whole / "manifest.json").is_file():
-        os.environ.setdefault(
-            "MLX_OMARCHY_WHOLE_ENCODER_BUNDLE", str(_installed_whole)
-        )
+    try:
+        _check_ane_capability(pin=pin)
+    except _EncoderAbiMismatch as error:
+        print(f"error: {error}; falling back to the MLX GPU (Vulkan) encoder",
+              file=sys.stderr)
+        worker = None
+    else:
+        worker = _worker_path()
+        os.environ.setdefault("ANE_ISLAND_MODE", "resident-batch")
+        # Resolve the installed bundle even through a symlinked coreml/.
+        # An explicit MLX_OMARCHY_WHOLE_ENCODER_BUNDLE still wins.
+        installed_whole = share / "bundles" / "parakeet-encoder-whole"
+        if (installed_whole / "manifest.json").is_file():
+            os.environ.setdefault(
+                "MLX_OMARCHY_WHOLE_ENCODER_BUNDLE", str(installed_whole)
+            )
     _check_runtime_deps()
 
     lock = ReferenceLock.load()
@@ -749,11 +800,10 @@ def _stage_buckets(stages_records: list) -> dict:
             buckets["resample"] += rec["wall_ms"]
         elif "child_of" in rec:
             pass  # breakdown rows: the parent stage already counts them
-        elif name in ("audio_load", "island_open", "decoder_load",
-                      "startup_to_main"):
+        elif name in ("audio_load", "island_open", "encoder_open",
+                      "decoder_load", "startup_to_main"):
             buckets["load"] += rec["wall_ms"]
-        elif name.startswith("mel_frontend") or name.startswith(
-                "encoder_ane"):
+        elif name.startswith(("mel_frontend", "encoder_ane", "encoder_gpu")):
             buckets["encoder"] += rec["wall_ms"]
         elif name.startswith("tdt_decode"):
             buckets["decoder"] += rec["wall_ms"]
@@ -829,17 +879,18 @@ def _plan_chunks(sample_count: int) -> tuple[list[int], bool]:
 
 def _open_encoder(args, pin, lock, cache_dir, worker, share,
                   scratch_root) -> tuple:
-    """ANE island, verified encoder source, and the MIL runner over them."""
+    """An absent island runs the verified MIL graph entirely on mx.gpu."""
     from coreml import vulkan_encoder as encoder_module
 
-    deadline_ms = int(args.deadline_ms)
-    island = encoder_module.AneIsland(
-        worker, share / "libane" / "libane-strict.so",
-        share / "bundles", scratch_root, deadline_ms,
-        # Every consumed byte is sealed at session open and bound to
-        # pin["assets"] before device load; restarts re-authenticate.
-        seal_assets=pin["assets"],
-    )
+    island = None
+    if worker is not None:
+        island = encoder_module.AneIsland(
+            worker, share / "libane" / "libane-strict.so",
+            share / "bundles", scratch_root, int(args.deadline_ms),
+            # Every consumed byte is sealed at session open and bound to
+            # pin["assets"] before device load; restarts re-authenticate.
+            seal_assets=pin["assets"],
+        )
     source = _ensure_encoder_source(lock, pin, cache_dir)
     runner = encoder_module.EncoderRunner(
         source / "model.mil", source / "model-root", island,
@@ -1048,6 +1099,7 @@ def _decode_chunks(island, runner, control, stage, lock, waveform,
     frame_base = 0
     last_mask_valid = 0
     last_window = 0
+    encoder_stage = "encoder_ane" if island is not None else "encoder_gpu"
     try:
         for ci, start in enumerate(chunk_starts):
             suffix = "" if single else f"#{ci}"
@@ -1055,7 +1107,7 @@ def _decode_chunks(island, runner, control, stage, lock, waveform,
                           else waveform[start:start + CHUNK_SAMPLES])
             mel_result = stage(f"mel_frontend{suffix}", trace_snapshot,
                                stage_mel(chunk_wave))
-            encoded = stage(f"encoder_ane{suffix}", trace_snapshot,
+            encoded = stage(f"{encoder_stage}{suffix}", trace_snapshot,
                             stage_encoder(mel_result))
             encoder_hidden = encoded["encoder_hidden"].astype(mx.float32)
             encoder_mask = encoded["encoder_mask"].astype(mx.int32)
@@ -1125,7 +1177,8 @@ def _decode_chunks(island, runner, control, stage, lock, waveform,
                 hidden_parts.append(encoder_hidden)
                 mask_parts.append(encoder_mask)
     finally:
-        island.close()
+        if island is not None:
+            island.close()
     return _ChunkDecode(
         mel_parts=mel_parts,
         hidden_parts=hidden_parts,
@@ -1204,22 +1257,24 @@ def _pin_checks(pinned, expected, contract, tdt, transcript, mel_host,
     if pinned:
         native_tokens = list(expected["token_ids"])
 
-        # The whole-program ANE pipeline (all 13701 ops in the ANE, fp16) and
-        # the island hybrid (1230 ops on the GPU, fp32) differ in the f32
-        # tensor's low bits; transcript, tokens, durations and frame indices
-        # are identical. The pin carries one hidden sha per encoder path.
-        whole_path = island.whole_bundle is not None
-        whole_sha = expected.get("encoder_hidden_sha256_whole")
-        expected_hidden_sha = (whole_sha if (whole_path and whole_sha)
-                               else expected["encoder_hidden_sha256"])
-
         check("mel_sha256", _npy_sha(mel_host) == expected["mel_sha256"],
               {"expected": expected["mel_sha256"], "actual": _npy_sha(mel_host)})
-        check("encoder_hidden_sha256",
-              _npy_sha(hidden_host) == expected_hidden_sha,
-              {"expected": expected_hidden_sha,
-               "actual": _npy_sha(hidden_host),
-               "encoder_path": "whole-encoder" if whole_path else "islands"})
+        # Hidden bytes differ across encoder implementations. Neither ANE
+        # digest is a GPU oracle. Keep exact mel and decode checks on all
+        # paths and check the GPU run against the device/finite contract.
+        hidden_sha = _npy_sha(hidden_host)
+        if island is None:
+            check("gpu_encoder", runner.gpu_ops > 0 and runner.ane_ops == 0,
+                  {"gpu_ops": runner.gpu_ops, "ane_ops": runner.ane_ops,
+                   "encoder_hidden_sha256": hidden_sha})
+        else:
+            whole_path = island.whole_bundle is not None
+            whole_sha = expected.get("encoder_hidden_sha256_whole")
+            expected_hidden_sha = (whole_sha if (whole_path and whole_sha)
+                                   else expected["encoder_hidden_sha256"])
+            check("encoder_hidden_sha256", hidden_sha == expected_hidden_sha,
+                  {"expected": expected_hidden_sha, "actual": hidden_sha,
+                   "encoder_path": "whole-encoder" if whole_path else "islands"})
         check("emissions", len(actual_tokens) == expected["emissions"],
               {"expected": expected["emissions"], "actual": len(actual_tokens)})
         check("token_ids", actual_tokens == native_tokens,
@@ -1232,12 +1287,7 @@ def _pin_checks(pinned, expected, contract, tdt, transcript, mel_host,
               and transcript_sha == expected["transcript_sha256"],
               {"expected_sha256": expected["transcript_sha256"],
                "actual_sha256": transcript_sha})
-    else:
-        # General-audio contract: on-device execution, finite outputs, a
-        # token stream consistent with the window geometry, and — when the
-        # caller runs repeats — determinism against the first pass. Golden
-        # byte equality is the pinned fixture's contract (`verify`), not a
-        # general-audio one.
+    if not pinned or island is None:
         check("cpu_tensor_events", runner.cpu_tensor_events == 0,
               {"expected": 0, "actual": runner.cpu_tensor_events})
         check("decode_control",
@@ -1251,6 +1301,8 @@ def _pin_checks(pinned, expected, contract, tdt, transcript, mel_host,
               and int(np.isinf(hidden_host).sum()) == contract.inf_count_allowed,
               {"nan": int(np.isnan(hidden_host).sum()),
                "inf": int(np.isinf(hidden_host).sum())})
+    if not pinned:
+        # General audio also checks stream geometry and repeat determinism.
         monotone = all(a <= b for a, b in
                        zip(tdt.frame_indices, tdt.frame_indices[1:]))
         in_window = all(0 <= f < chunk.frame_base for f in tdt.frame_indices)
@@ -1320,9 +1372,10 @@ def _golden_report(pin, passed, pinned, lock, fixture, audio_sha, sample_count,
 
     libmlx = Path(distribution("mlx-omarchy").locate_file("mlx/lib/libmlx.so"))
     passed = all(item["pass"] for item in checks)
+    fixture_mode = "golden" if island is not None else "gpu-reference"
     report = {
         "schema": REPORT_SCHEMA,
-        "mode": "golden" if pinned else "general",
+        "mode": fixture_mode if pinned else "general",
         "status": "match" if passed else "diverged",
         "host": {
             "hostname": platform.node(),
@@ -1370,7 +1423,7 @@ def _golden_report(pin, passed, pinned, lock, fixture, audio_sha, sample_count,
             "stage_buckets": _stage_buckets(stages_records),
         },
         "execution": {
-            "ane_mode": True,
+            "ane_mode": island is not None,
             "encoder_ops_executed": runner.executed,
             "encoder_gpu_ops": runner.gpu_ops,
             "encoder_ane_ops": runner.ane_ops,
@@ -1394,7 +1447,7 @@ def _golden_report(pin, passed, pinned, lock, fixture, audio_sha, sample_count,
             "control": tdt.decode_path,
             "tdt_fallback_reason": tdt.fallback_reason,
         },
-        "ane": {
+        "ane": None if island is None else {
             "submissions": island.submissions,
             "worker_starts": island.worker_starts,
             "timeouts": island.timeouts,
@@ -1430,10 +1483,10 @@ def _golden_report(pin, passed, pinned, lock, fixture, audio_sha, sample_count,
 
 def _run_pipeline(args, pin, lock, cache_dir, fixture, audio_sha, worker,
                   share, scratch_root, out, pinned, prior) -> tuple:
-    """mel -> ANE islands -> TDT -> transcript, then the checks.
+    """mel -> encoder -> TDT -> transcript, then the checks.
 
-    `pinned` selects the golden contract (per-item sha equality against
-    pin["e2e"]); any other audio takes the general contract (finite,
+    `pinned` selects the fixture checks against pin["e2e"];
+    any other audio takes the general contract (finite,
     on-device, mask-consistent, deterministic across repeats). Returns
     (passed, token_ids, transcript).
     """
@@ -1490,7 +1543,7 @@ def _run_pipeline(args, pin, lock, cache_dir, fixture, audio_sha, worker,
     # ----------------------------------------------------------- 3. encoder
     if _pk_timing_extra_on():
         island, source, runner = stage(
-            "island_open", trace_snapshot,
+            "island_open" if worker is not None else "encoder_open", trace_snapshot,
             lambda: _open_encoder(args, pin, lock, cache_dir, worker, share,
                                    scratch_root))
     else:
@@ -1598,8 +1651,8 @@ def main(argv=None) -> int:
 
     transcribe = sub.add_parser(
         "transcribe",
-        help="mel, ANE encoder and TDT over 16 kHz mono audio; the pinned "
-             "fixture additionally runs the golden pin checks",
+        help="mel, ANE or GPU encoder and TDT over 16 kHz mono audio; the "
+             "pinned fixture additionally checks the reference outputs",
     )
     transcribe.add_argument(
         "audio", nargs="?", default=None,

@@ -1,6 +1,6 @@
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
-"""A decode that leaves the GPU chain must show in the transcribe report.
+"""Exercise Parakeet's encoder and decoder fallbacks without accelerator hardware.
 
 Audio longer than 30 seconds decodes in chunks, and one chunk can exhaust the
 chain's slot budget while the others do not. These tests run the real chunk
@@ -9,7 +9,9 @@ are stand-ins.
 """
 
 import contextlib
+import importlib.metadata
 import importlib.util
+import json
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -59,6 +61,95 @@ def cli(monkeypatch, tdt):
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)
     return module
+
+
+def test_m2_pro_transcribe_falls_back_before_worker_start(cli, tmp_path, monkeypatch, capsys):
+    """Run the demo including the real chunk loop, fixture checks and report."""
+    import coreml
+
+    compatible = tmp_path / "compatible"
+    compatible.write_bytes(b"apple,j416s\0apple,t6020\0")
+    monkeypatch.setattr(cli, "_DEVICE_TREE_COMPATIBLE", compatible)
+    monkeypatch.setattr(cli.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(cli.platform, "machine", lambda: "aarch64")
+    monkeypatch.delenv("MLX_OMARCHY_ANE_DEVICE", raising=False)
+    monkeypatch.delenv("MLX_OMARCHY_WHOLE_ENCODER_BUNDLE", raising=False)
+    monkeypatch.setenv("MLX_OMARCHY_WHOLE_ENCODER", "1")
+    monkeypatch.setenv("MLX_OMARCHY_PK_PREWARM", "off")
+    monkeypatch.setenv("MLX_OMARCHY_PK_CACHE_MB", "0")
+    monkeypatch.setattr(cli, "_worker_path", lambda: pytest.fail("ANE worker requested"))
+
+    # The large whole bundle is staged only when building a wheel. Bind a
+    # minimal H13 manifest to the pin, retaining the shipped libane digest.
+    share = tmp_path / "share"
+    bundle = share / "bundles" / "parakeet-encoder-whole"
+    bundle.mkdir(parents=True)
+    manifest = bundle / "manifest.json"
+    manifest.write_text(json.dumps({"compiler": {"target": "h13"}, "driver_abi_major": 1}))
+    shipped = CLI.parent / "share/mlx-omarchy/parakeet-1/parakeet-runtime-pin.json"
+    pin = json.loads(shipped.read_text())
+    pin["assets"]["bundles"][bundle.name]["manifest.json"] = cli._sha256_file(manifest)
+    monkeypatch.setattr(cli, "_share_dir", lambda: share)
+    monkeypatch.setattr(cli, "default_cache_root", lambda: tmp_path)
+    monkeypatch.setattr(cli, "_check_runtime_deps", lambda: None)
+    monkeypatch.setattr(cli, "verify_cache_with_stamp", lambda *_: (True, []))
+    lock = cli.ReferenceLock.load()
+    cache = cli._cache_dir(lock)
+    fixture = cli._fixture_path(cache)
+    fixture.parent.mkdir(parents=True)
+    fixture.write_bytes(b"fixture")
+    source = cache / "encoder-source" / lock.model_revision / "model.mil"
+    source.parent.mkdir(parents=True)
+    source.write_text("test MIL")
+    pin["encoder_source"]["mil_sha256"] = cli._sha256_file(source)
+    expected = pin["e2e"]
+    expected["audio_fixture_sha256"] = cli._sha256_file(fixture)
+    expected["mel_sha256"] = cli._npy_sha(np.zeros((1, 1)))
+    (share / "parakeet-runtime-pin.json").write_text(json.dumps(pin))
+
+    devices = []
+    mx = sys.modules["mlx.core"]
+    mx.gpu = object()
+    mx.set_default_device = devices.append
+    mx.__version__, mx.__file__, mx.device_info = "test", str(CLI), dict
+    monkeypatch.setattr(importlib.metadata, "distribution",
+                        lambda _: SimpleNamespace(locate_file=lambda _: CLI))
+    monkeypatch.setattr(cli, "_load_audio", lambda *_: (np.zeros(1), 1, "test", {}))
+    _module(monkeypatch, "coreml.vulkan_decoder", load_decoder=lambda _: None)
+    _module(monkeypatch, "coreml.vulkan_decoder_step", _WINDOW_SLOTS=6,
+            pack_step_weights=lambda *_: None)
+
+    def gpu_runner(mil, root, island):
+        assert mil == source and island is None
+        return SimpleNamespace(executed=1, gpu_ops=1, ane_ops=0, layers=1,
+                               cpu_tensor_events=0, run=lambda **_: {
+                                   "encoder_hidden": np.zeros((1, FRAMES, 640), np.float32),
+                                   "encoder_mask": np.ones((1, FRAMES), np.int32),
+                               })
+
+    encoder = _module(monkeypatch, "coreml.vulkan_encoder", EncoderRunner=gpu_runner)
+    monkeypatch.setattr(coreml, "vulkan_encoder", encoder, raising=False)
+    _module(monkeypatch, "coreml.vulkan_tdt_chain", run_tdt_chain=lambda **_: SimpleNamespace(
+        **expected, hidden=None, cell=None, final_frame=FRAMES, slots_used=1))
+    tokenizer = SimpleNamespace(sha256="test", vocab_size=8193)
+    monkeypatch.setattr(cli, "_detokenize", lambda *_: (tokenizer, expected["transcript"]))
+
+    out = tmp_path / "out"
+    assert cli.main(["transcribe", "-o", str(out), "--repeat", "2"]) == 0
+    error = capsys.readouterr().err
+    assert error.count("ANE ABI mismatch") == 1
+    assert "M2 Pro" in error and "H14" in error and "ABI 2" in error
+    assert "H13" in error and "ABI 1" in error and "libane" in error
+    assert "falling back" in error and "GPU" in error
+    assert devices == [mx.gpu, mx.gpu]
+    report = json.loads((tmp_path / "out-r2/transcribe-report.json").read_text())
+    assert report["mode"] == "gpu-reference" and report["ane"] is None
+    assert report["execution"]["ane_mode"] is False
+    assert "encoder_gpu" in {s["stage"] for s in report["stages"]}
+    checks = {item["check"] for item in report["verification"]["checks"]}
+    assert {"gpu_encoder", "finite_hidden", "decode_control", "cpu_tensor_events",
+            "mel_sha256", "token_ids", "transcript"} <= checks
+    assert report["transcript"] == expected["transcript"]
 
 
 def _config(tdt):
