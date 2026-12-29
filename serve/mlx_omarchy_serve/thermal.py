@@ -15,6 +15,13 @@ the pressure has fallen ``HYSTERESIS`` under the threshold, so a reading that
 sits on the threshold cannot flip the batch back and forth. The loop senses
 at most once per ``SAMPLE_INTERVAL_S`` however often the server asks, so a
 decode loop that asks on every step pays one sensor read per second.
+
+The same reading also picks a discrete governor state (``nominal``,
+``throttled``, ``critical``) and, from it, the concurrent agent-slot ceiling
+the server admits (``max_agent_slots``). ``GovernorDecision.admission`` is
+that pair, and it is the block ``/health`` and the ``/v1/models`` entry
+publish, so an admission consumer reads the live ceiling from what the
+server already answers; ``read_admission`` parses it back.
 """
 
 from __future__ import annotations
@@ -51,6 +58,28 @@ MIN_BATCH_REDUCTION = 0.2
 HYSTERESIS = 0.1
 # The loop senses at most this often, whatever the caller's pace.
 SAMPLE_INTERVAL_S = 1.0
+
+# Discrete governor states over the same headroom reading. ``nominal`` is
+# every reading at or under the threshold, ``throttled`` is the band the
+# batch governor already cuts in, and ``critical`` is the last stretch of
+# headroom before the die reaches PRESSURE_CRITICAL_C (0.95 is 93.25 °C on
+# this model: the last 1.75 °C before the throttle point). Escalation is
+# immediate; de-escalation needs the same HYSTERESIS band so a reading on a
+# boundary cannot flap the state.
+STATE_NOMINAL = "nominal"
+STATE_THROTTLED = "throttled"
+STATE_CRITICAL = "critical"
+GOVERNOR_STATES = (STATE_NOMINAL, STATE_THROTTLED, STATE_CRITICAL)
+PRESSURE_STRESS = 0.95
+# The fraction of the admitted decode batch each state admits as concurrent
+# agent slots. Nominal keeps the launched concurrency, throttled keeps the
+# batch governor's half, critical admits a single request: whatever else
+# runs on the die, one slot makes progress. The floor is one slot, so a
+# ceiling is never zero while the server is up. The decode batch the loop
+# applies is this same number, so what the server publishes is exactly what
+# it enforces.
+MIN_AGENT_SLOTS = 1
+AGENT_SLOT_KEEP = {STATE_NOMINAL: 1.0, STATE_THROTTLED: BATCH_KEEP, STATE_CRITICAL: 0.0}
 
 
 @dataclass(frozen=True)
@@ -134,6 +163,47 @@ def batch_cap(size: int) -> int:
     return max(MIN_BATCH_SIZE, int(size * BATCH_KEEP))
 
 
+def governor_state(sample_pressure: float, previous: str = STATE_NOMINAL,
+                   threshold: float = PRESSURE_THRESHOLD,
+                   hysteresis: float = HYSTERESIS) -> str:
+    """The discrete governor state for one reading.
+
+    A state escalates on the reading alone. It de-escalates only once the
+    pressure has fallen ``HYSTERESIS`` under the boundary it crossed, so a
+    reading that sits on a boundary cannot flip the state back and forth.
+    """
+    if previous not in AGENT_SLOT_KEEP:
+        raise ValueError(f"unknown governor state {previous!r}; expected one of {GOVERNOR_STATES}")
+    if previous == STATE_CRITICAL and sample_pressure > PRESSURE_STRESS - hysteresis:
+        return STATE_CRITICAL
+    if sample_pressure > PRESSURE_STRESS:
+        return STATE_CRITICAL
+    if sample_pressure > threshold:
+        return STATE_THROTTLED
+    if previous != STATE_NOMINAL and sample_pressure > threshold - hysteresis:
+        return STATE_THROTTLED
+    return STATE_NOMINAL
+
+
+def agent_slot_ceiling(state: str, admitted_slots: int | None,
+                       minimum: int = MIN_AGENT_SLOTS) -> int | None:
+    """The maximum number of concurrent agent slots ``state`` admits.
+
+    ``admitted_slots`` is the decode batch the server was launched with;
+    None (nothing admitted, or a stub) yields None rather than a guess. The
+    result never exceeds the admitted batch and never falls under one slot
+    while the server is up.
+    """
+    if state not in AGENT_SLOT_KEEP:
+        raise ValueError(f"unknown governor state {state!r}; expected one of {GOVERNOR_STATES}")
+    if admitted_slots is None:
+        return None
+    if admitted_slots < 1:
+        raise ValueError(f"admitted_slots must be positive, got {admitted_slots}")
+    keep = AGENT_SLOT_KEEP[state]
+    return max(minimum, min(admitted_slots, int(admitted_slots * keep)))
+
+
 @dataclass(frozen=True)
 class GovernorDecision:
     """What the batch runs with for the reading it was made from.
@@ -141,13 +211,31 @@ class GovernorDecision:
     ``queueing`` is set while the SoC is over the threshold: a request that
     would take the batch past ``batch_size`` waits in the queue instead of
     being admitted. A size is None when the server was launched without one
-    and mlx-lm keeps its own choice."""
+    and mlx-lm keeps its own choice.
+
+    ``state`` is the discrete governor state for the same reading;
+    ``max_agent_slots`` is the concurrent agent-slot ceiling that state
+    admits (``admitted_slots`` is the launched decode batch it was derived
+    from, None when the server never admitted one). ``admission`` is the
+    block the serve endpoints publish as the admission interface."""
 
     batch_size: int | None
     prefill_batch_size: int | None
     prefill_step: int | None
     queueing: bool
     sample: ThermalSample
+    state: str = STATE_NOMINAL
+    max_agent_slots: int | None = None
+    admitted_slots: int | None = None
+
+    @property
+    def admission(self) -> dict:
+        """The admission interface: what a consumer (a discovery probe, a
+        supervisor, ``/health``) reads."""
+        return {"state": self.state,
+                "max_agent_slots": self.max_agent_slots,
+                "admitted_slots": self.admitted_slots,
+                "queueing": self.queueing}
 
 
 class BatchGovernor:
@@ -173,9 +261,26 @@ class BatchGovernor:
         self._admitted: dict[str, int | None] = {
             "batch_size": None, "prefill_batch_size": None, "prefill_step": None}
         self._sensed_at: float | None = None
-        self._hot = False
-        self._decision = self._decide(UNSENSED, False)
+        self._state = STATE_NOMINAL
+        self._decision = self._decide(UNSENSED, STATE_NOMINAL)
         self._lock = threading.Lock()
+
+    @property
+    def state(self) -> str:
+        """The governor state of the last reading (``nominal`` before the
+        loop's first turn)."""
+        return self._state
+
+    @property
+    def max_agent_slots(self) -> int | None:
+        """The concurrent agent-slot ceiling of the current state; None
+        until the server has admitted a decode batch."""
+        return self._decision.max_agent_slots
+
+    def admission(self) -> dict:
+        """The admission interface block: state, slot ceiling, the batch it
+        came from, and whether new requests queue."""
+        return self._decision.admission
 
     def admit(self, *, batch_size: int | None = None, prefill_batch_size: int | None = None,
               prefill_step: int | None = None) -> None:
@@ -189,7 +294,7 @@ class BatchGovernor:
                                ("prefill_step", prefill_step)):
                 if isinstance(size, int) and size > 0 and self._admitted[name] is None:
                     self._admitted[name] = size
-            self._decision = self._decide(self._decision.sample, self._hot)
+            self._decision = self._decide(self._decision.sample, self._state)
 
     def observe(self) -> GovernorDecision:
         """One turn of the loop: sense if the reading is due, then decide."""
@@ -199,22 +304,57 @@ class BatchGovernor:
             if self._sensed_at is None or now - self._sensed_at >= interval:
                 reading = (self._sample or read_sample)()
                 self._sensed_at = now
-                if self._hot:
-                    self._hot = reading.pressure > self.threshold - self.hysteresis
-                else:
-                    self._hot = reading.pressure > self.threshold
-                self._decision = self._decide(reading, self._hot)
+                self._state = governor_state(reading.pressure, self._state,
+                                             self.threshold, self.hysteresis)
+                self._decision = self._decide(reading, self._state)
             return self._decision
 
-    def _decide(self, reading: ThermalSample, hot: bool) -> GovernorDecision:
+    def _decide(self, reading: ThermalSample, state: str) -> GovernorDecision:
         admitted = self._admitted
-        if not hot:
+        # The decode batch the loop admits is the agent-slot ceiling itself,
+        # so the published number is the enforced number, never a second
+        # opinion. The prefill batch and chunk keep the governor's half-cut.
+        slots = agent_slot_ceiling(state, admitted["batch_size"])
+        if state == STATE_NOMINAL:
             return GovernorDecision(admitted["batch_size"], admitted["prefill_batch_size"],
-                                     admitted["prefill_step"], False, reading)
+                                     admitted["prefill_step"], False, reading,
+                                     STATE_NOMINAL, slots, admitted["batch_size"])
         step = admitted["prefill_step"]
         return GovernorDecision(
-            None if admitted["batch_size"] is None else batch_cap(admitted["batch_size"]),
+            slots,
             None if admitted["prefill_batch_size"] is None
             else batch_cap(admitted["prefill_batch_size"]),
             None if step is None else half_step(step),
-            True, reading)
+            True, reading, state, slots, admitted["batch_size"])
+
+
+def read_admission(document: dict) -> dict | None:
+    """The admission block from a serve document a probe already fetched.
+
+    Takes a ``/health`` body or one ``/v1/models`` ``data`` entry, where the
+    block sits under ``admission``. Returns None when the document carries
+    no block at all, so a consumer can tell "this engine advertises no
+    thermal ceiling" from "it advertises the nominal one". A malformed
+    block returns None too: a probe never trusts a half-read advertisement
+    into an admission decision. ``state`` is passed through verbatim; a
+    consumer compares it to ``GOVERNOR_STATES``.
+    """
+    if not isinstance(document, dict):
+        return None
+    block = document.get("admission")
+    if not isinstance(block, dict):
+        return None
+    state = block.get("state")
+    slots = block.get("max_agent_slots")
+    admitted = block.get("admitted_slots")
+    queueing = block.get("queueing")
+    if not isinstance(state, str) or not isinstance(queueing, bool):
+        return None
+    # A ceiling is None exactly when nothing is governed; otherwise it is a
+    # positive int, never a bool (json has no int/true distinction for us).
+    if slots is not None and (type(slots) is not int or slots < MIN_AGENT_SLOTS):
+        return None
+    if admitted is not None and (type(admitted) is not int or admitted < 1):
+        return None
+    return {"state": state, "max_agent_slots": slots,
+            "admitted_slots": admitted, "queueing": queueing}
