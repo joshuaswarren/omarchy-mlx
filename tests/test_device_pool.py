@@ -225,6 +225,27 @@ def test_worker_lost_after_close_reports_closed_not_an_index_error():
             future.result(timeout=T)
 
 
+def test_close_during_a_slow_start_still_stops_the_worker(monkeypatch):
+    import multiprocessing.process
+    monkeypatch.setattr(device_pool, "_JOIN_TIMEOUT_S", 0.2)
+    real_start = multiprocessing.process.BaseProcess.start
+
+    def slow_start(process):
+        # Past _start's closed check, the spawn itself outlasts the wait close()
+        # gives the worker lock, so _stop sees nothing to stop.
+        time.sleep(0.5)
+        return real_start(process)
+
+    monkeypatch.setattr(multiprocessing.process.BaseProcess, "start", slow_start)
+    pool = device_pool.DevicePool(echo_device_target, devices=[EGPU_A])
+    future = pool.submit(1)
+    time.sleep(0.05)
+    pool.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        future.result(timeout=T)
+    assert pool.running_devices == ()  # the late-started worker is not left behind
+
+
 def test_close_stops_every_worker_and_refuses_new_requests():
     pool = device_pool.DevicePool(echo_device_target, devices=[EGPU_A])
     try:

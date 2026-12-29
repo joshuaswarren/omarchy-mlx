@@ -51,12 +51,14 @@ class PoolDevice:
 
 
 class DeviceLost(RuntimeError):
-    """No device is left that can serve the request."""
+    """The request lost its device and was not served: nothing was left to
+    fail over to, or the request's one failover hop was already spent."""
 
     def __init__(self, device: PoolDevice):
         super().__init__(
             f"[device-pool] device {device.index} ({device.name}) was lost and"
-            " no other device can serve the request")
+            " the request was not served: no device was left to fail over to,"
+            " or its one failover hop was spent")
         self.device = device
 
 
@@ -246,6 +248,9 @@ class DevicePool:
                 raise BrokenPipeError("evicted while queued")
             if worker.conn is None:
                 worker.conn = self._start(worker)
+                if not worker.alive:  # closed or evicted while starting: _stop saw nothing
+                    self._teardown(worker)
+                    raise BrokenPipeError("closed while starting")
             worker.conn.send(request)
             return worker.conn.recv()
 
@@ -296,13 +301,18 @@ class DevicePool:
         # Let an in-flight request finish first; a stuck one must not block shutdown.
         held = worker.lock.acquire(timeout=_JOIN_TIMEOUT_S)
         try:
-            if worker.conn is not None:
-                worker.conn.close()
-            if worker.process is not None:
-                worker.process.join(_JOIN_TIMEOUT_S)
-                if worker.process.is_alive():
-                    worker.process.terminate()
-                    worker.process.join(_JOIN_TIMEOUT_S)
+            self._teardown(worker)
         finally:
             if held:
                 worker.lock.release()
+
+    def _teardown(self, worker: _Worker) -> None:
+        """End the worker's process. The caller holds worker.lock or has given
+        up waiting for it; safe to run twice."""
+        if worker.conn is not None:
+            worker.conn.close()
+        if worker.process is not None:
+            worker.process.join(_JOIN_TIMEOUT_S)
+            if worker.process.is_alive():
+                worker.process.terminate()
+                worker.process.join(_JOIN_TIMEOUT_S)
