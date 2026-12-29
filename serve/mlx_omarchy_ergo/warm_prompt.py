@@ -112,3 +112,32 @@ class WarmPrompt:
         while len(self._entries) > self._cap:
             self._entries.popitem(last=False)
         return ids
+
+
+def probe_warm(tokenizer, template_kwargs=None):
+    """``(WarmPrompt, generation-marker ids)`` for the chat loop, or None.
+
+    The live template's turn-close boundary and generation prompt are split
+    out by rendering one sentinel message closed and open. HF's
+    ``apply_chat_template`` refuses an empty conversation, so the probe
+    needs a real message; ``tokenize=False`` is required or the render is
+    returned as ids and the text split fails. Any refusal or a template
+    that does not compose this way returns None — the caller stays on the
+    plain ``apply_chat_template`` path.
+    """
+    sentinel = " warm-probe"
+    probe = [{"role": "user", "content": sentinel}]
+    kw = dict(template_kwargs or {})
+    closed = tokenizer.apply_chat_template(
+        probe, add_generation_prompt=False, tokenize=False, **kw)
+    gen = tokenizer.apply_chat_template(
+        probe, add_generation_prompt=True, tokenize=False, **kw)
+    marker = gen[len(closed):] if gen.startswith(closed) else ""
+    boundary = closed.split(sentinel, 1)[1] if marker and sentinel in closed else ""
+    if not (marker and boundary):
+        return None
+    # --chat sends apply_chat_template's ids, and that route tokenizes the
+    # render with add_special_tokens=False — the table's encode must match,
+    # or a BOS-inserting post-processor adds a token the real ids never had.
+    enc = lambda text: tokenizer.encode(text, add_special_tokens=False)
+    return WarmPrompt(enc, boundary), enc(marker)

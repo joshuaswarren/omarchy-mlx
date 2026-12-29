@@ -139,25 +139,14 @@ def main(argv=None):
     # --chat: the closed render ends each turn on the template's turn-close marker, so the warm table reuses the
     # stored ids of the shared prefix and encodes only the appended span; the generation marker is appended by id.
     # Both the marker and the boundary are probed from the live template, and the first turn checks
-    # closed + marker against the real render — a template that composes differently keeps the plain path.
-    warm = None  # (WarmPrompt, generation marker text, generation marker ids)
+    # the spliced ids against apply_chat_template's own — a template that composes differently keeps
+    # the plain path.
+    warm = None  # (WarmPrompt, generation marker ids)
     if a.chat:
-        from .warm_prompt import WarmPrompt, encode_rendered
+        from .warm_prompt import probe_warm
 
         try:
-            sentinel = " warm-probe"
-            none = tokenizer.apply_chat_template([], add_generation_prompt=False, **CHAT_TEMPLATE_KWARGS)
-            gen = tokenizer.apply_chat_template([], add_generation_prompt=True, **CHAT_TEMPLATE_KWARGS)
-            marker = gen[len(none):] if gen.startswith(none) else ""
-            probe = tokenizer.apply_chat_template([{"role": "user", "content": sentinel}],
-                                                  add_generation_prompt=False, **CHAT_TEMPLATE_KWARGS)
-            boundary = probe.split(sentinel, 1)[1] if marker and sentinel in probe else ""
-            if marker and boundary:
-                enc = lambda text: encode_rendered(tokenizer, text)
-                # The marker is a mid-prompt segment: no post-processor
-                # specials, or a BOS-inserter would break the splice.
-                warm = (WarmPrompt(enc, boundary), marker,
-                        tokenizer.encode(marker, add_special_tokens=False))
+            warm = probe_warm(tokenizer, CHAT_TEMPLATE_KWARGS)
         except Exception:
             warm = None  # a template that will not probe stays on the plain path
 
@@ -168,16 +157,16 @@ def main(argv=None):
         if a.raw:
             prompt = text
         elif warm is not None:
-            table, marker, marker_ids = warm
+            table, marker_ids = warm
             closed = tokenizer.apply_chat_template(messages, add_generation_prompt=False,
-                                                   **CHAT_TEMPLATE_KWARGS)
+                                                   tokenize=False, **CHAT_TEMPLATE_KWARGS)
             ids = table.tokens(closed)
             if not verified:
-                # First turn: prove closed + marker composes to the real render at BOTH text and
-                # id level — a seam merge on either side would corrupt the spliced ids.
+                # First turn: prove the splice reproduces apply_chat_template's own ids —
+                # that route never adds special tokens, so equality is the decisive check.
                 full = tokenizer.apply_chat_template(messages, add_generation_prompt=True,
                                                      **CHAT_TEMPLATE_KWARGS)
-                if closed + marker == full and ids + marker_ids == encode_rendered(tokenizer, full):
+                if ids + marker_ids == list(full):
                     verified = True
                     prompt = mx.array(ids + marker_ids)
                 else:
@@ -186,7 +175,8 @@ def main(argv=None):
             elif table.ends_on_boundary(ids):
                 prompt = mx.array(ids + marker_ids)
             else:
-                prompt = mx.array(encode_rendered(tokenizer, closed + marker))
+                prompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True,
+                                                       **CHAT_TEMPLATE_KWARGS)
         else:
             prompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True,
                                                    **CHAT_TEMPLATE_KWARGS)

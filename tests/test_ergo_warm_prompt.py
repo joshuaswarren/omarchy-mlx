@@ -9,6 +9,7 @@ WordLevel tokenizer with the release's control tokens as special tokens)
 when the `tokenizers` wheel is installed.
 """
 
+import re
 import sys
 import unittest
 from pathlib import Path
@@ -19,7 +20,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "serve"))
 sys.path.insert(0, str(REPO / "tests" / "fixtures" / "ergo"))
 
-from mlx_omarchy_ergo.warm_prompt import WarmPrompt, encode_rendered  # noqa: E402
+from mlx_omarchy_ergo.warm_prompt import WarmPrompt, encode_rendered, probe_warm  # noqa: E402
 
 LABELS = {"system": "System", "user": "User", "assistant": "Assistant"}
 
@@ -219,6 +220,84 @@ class RenderedPolicy(unittest.TestCase):
     def test_missing_bos_token_attr_means_specials_always(self):
         tok = self.NoBos()
         self.assertEqual(encode_rendered(tok, "hi"), [9, ord("h"), ord("i")])
+
+
+class Probe(unittest.TestCase):
+    """probe_warm: the --chat probe must build a table whose spliced ids
+    equal apply_chat_template's own ids. The fake tokenizer refuses an
+    empty conversation and returns ids under tokenize=True — the two
+    shapes that left the probe dead and the table unmade."""
+
+    class FakeTok:
+        """apply_chat_template/encode stand-in over the fixture's render()."""
+
+        def __init__(self, bos=False):
+            self._vocab = {}
+            self._bos = bos
+
+        def _id(self, tok):
+            if tok not in self._vocab:
+                self._vocab[tok] = len(self._vocab) + 10
+            return self._vocab[tok]
+
+        def encode(self, text, add_special_tokens=True):
+            # Control tokens are atomic, everything else splits on
+            # whitespace — every piece boundary is already token-aligned.
+            ids = []
+            for piece in re.split(r"(<ctrl\d+>)", text):
+                if piece.startswith("<ctrl"):
+                    ids.append(self._id(piece))
+                else:
+                    ids.extend(self._id(w) for w in piece.split())
+            if add_special_tokens and self._bos:
+                ids.insert(0, 1)
+            return ids
+
+        def apply_chat_template(self, messages, add_generation_prompt=False,
+                                tokenize=True, **_kw):
+            if not messages:
+                raise ValueError("Cannot apply chat template to an empty conversation")
+            text = render(messages, gen=add_generation_prompt)
+            return self.encode(text, add_special_tokens=False) if tokenize else text
+
+    def test_the_table_engages_and_splices_the_template_ids(self):
+        tok = self.FakeTok()
+        got = probe_warm(tok, {})
+        self.assertIsNotNone(got)
+        table, marker_ids = got
+        messages = [{"role": "system", "content": "you are terse"}]
+        for i in range(4):
+            messages.append({"role": "user", "content": f"question {i}"})
+            closed = tok.apply_chat_template(messages, add_generation_prompt=False,
+                                             tokenize=False)
+            full = tok.apply_chat_template(messages, add_generation_prompt=True)
+            self.assertEqual(table.tokens(closed) + marker_ids, full)
+            messages.append({"role": "assistant", "content": f"answer {i}"})
+
+    def test_a_bos_post_processor_does_not_leak_an_extra_bos(self):
+        # apply_chat_template ids never carry post-processor specials; the
+        # table's encode must not add one either.
+        tok = self.FakeTok(bos=True)
+        table, marker_ids = probe_warm(tok, {})
+        messages = [{"role": "user", "content": "hi"}]
+        closed = tok.apply_chat_template(messages, add_generation_prompt=False,
+                                         tokenize=False)
+        ids = table.tokens(closed)
+        self.assertNotEqual(ids[0], 1)  # the post-processor's BOS id
+        full = tok.apply_chat_template(messages, add_generation_prompt=True)
+        self.assertEqual(ids + marker_ids, full)
+
+    def test_a_template_that_does_not_compose_probes_to_none(self):
+        class Reorder(self.FakeTok):
+            def apply_chat_template(self, messages, add_generation_prompt=False,
+                                    tokenize=True, **kw):
+                out = super().apply_chat_template(
+                    messages, add_generation_prompt=add_generation_prompt,
+                    tokenize=False, **kw)
+                if add_generation_prompt:
+                    out = "PRE" + out  # the open render does not extend the closed one
+                return out
+        self.assertIsNone(probe_warm(Reorder(), {}))
 
 
 class ErgoTokenizer(unittest.TestCase):

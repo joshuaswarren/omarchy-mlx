@@ -26,7 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "serve"))
 
-from mlx_omarchy_ergo.warm_prompt import WarmPrompt, encode_rendered
+from mlx_omarchy_ergo.warm_prompt import WarmPrompt
 
 LABELS = {"system": "System", "user": "User", "assistant": "Assistant"}
 MARKER = "\nAssistant<ctrl0><ctrl1>"
@@ -83,9 +83,9 @@ def load_encode(path):
 
 class BenchTokenizer:
     """Tokenizer-shaped view over a bench encoder so the arms observe the
-    same special-token policy calls run.py makes. Neither the synthetic
-    vocab nor the ergo fixture has a BOS-inserting post-processor, so
-    ``bos_token`` stays unset and ``encode_rendered`` passes ``True``."""
+    same special-token policy calls run.py makes. --chat sends
+    ``apply_chat_template``'s ids, which are the render encoded with
+    ``add_special_tokens=False`` — both arms encode that way."""
 
     bos_token = None
 
@@ -135,7 +135,7 @@ def main():
     a = p.parse_args()
 
     tokenizer = BenchTokenizer(load_encode(a.tokenizer))
-    encode = lambda text: encode_rendered(tokenizer, text)
+    encode = lambda text: tokenizer.encode(text, add_special_tokens=False)
     # The marker is a mid-prompt segment, as in run.py: no post-processor
     # specials or a BOS-inserter would break the splice.
     marker_ids = tokenizer.encode(MARKER, add_special_tokens=False)
