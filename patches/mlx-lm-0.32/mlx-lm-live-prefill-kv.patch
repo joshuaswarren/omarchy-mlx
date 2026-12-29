@@ -1,8 +1,8 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -212,7 +212,13 @@
-
-
+@@ -243,7 +243,13 @@
+ 
+ 
  def _omarchy_prefill_headroom_bytes():
 -    """Allocatable heap bytes not held by live arrays, or None where this does not apply.
 +    """Allocatable Vulkan heap bytes not held by live arrays, or None."""
@@ -12,10 +12,10 @@
 +
 +def _omarchy_prefill_heap_bytes():
 +    """Allocator heap size, or None where this does not apply.
-
+ 
      The heap is the one the backend reports: total_memory on unified hosts, device_local_memory on discrete parts
      (total_memory there sums every heap incl. the host-mapped BAR). Not re-derived here: the backend raises it for
-@@ -230,7 +236,7 @@
+@@ -262,7 +268,7 @@
                         info["total_memory"])
          if heap <= 0:
              return None
@@ -24,8 +24,8 @@
      except (
          importlib.metadata.PackageNotFoundError,
          KeyError,
-@@ -270,6 +276,47 @@
- # resident, and generate_step then chooses the chunk again from the headroom that is left. The new choice never exceeds the old.
+@@ -304,6 +310,47 @@
+ # generate_step chooses the chunk again from the headroom that is left. The new choice never exceeds the old.
  _OMARCHY_KV_DECODE_RESERVE = 1024
  _OMARCHY_PREFILL_WORKSPACE_BYTES = 1 << 30
 +
@@ -69,18 +69,18 @@
 +        )
 +
 +    return choose
-
-
+ 
+ 
  def _omarchy_reserve_kv(prompt_cache, prompt_tokens, max_tokens, kv_bits):
-@@ -887,12 +934,14 @@
-
+@@ -1341,12 +1388,14 @@
+ 
      prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
-
+ 
 -    _omarchy_auto_step = prefill_step_size is None
 +    live_prefill = _omarchy_live_prefill_policy(model, prefill_step_size, 1)
 +    _omarchy_auto_step = live_prefill is None and prefill_step_size is None
 +    cached_tokens = max((getattr(c, "offset", 0) for c in prompt_cache), default=0)
-
+ 
      prefill_step_size = _omarchy_prefill_step(
          prefill_step_size,
          (len(input_embeddings) if input_embeddings is not None else len(prompt))
@@ -89,7 +89,7 @@
          _omarchy_prefill_headroom_bytes(),
          _omarchy_prefill_retained_layers(model),
      )
-@@ -976,7 +1025,10 @@
+@@ -1430,7 +1479,10 @@
          prompt_progress_callback(prompt_processed_tokens, total_prompt_tokens)
          while total_prompt_tokens - prompt_processed_tokens > 1:
              remaining = (total_prompt_tokens - prompt_processed_tokens) - 1
@@ -99,34 +99,34 @@
 +                if live_prefill is not None else min(prefill_step_size, remaining)
 +            )
              n_to_process = _omarchy_prefill_chunk(n_to_process, remaining)
-             processed = prompt[:n_to_process]
-             _model_call(
-@@ -2011,9 +2063,18 @@
-         else:
-             tokens = mx.array(tokens)
-
+             n_to_process = _omarchy_kv_prefill_rows(
+                 n_to_process, prompt_cache, kv_bits, quantized_kv_start
+@@ -2491,7 +2543,9 @@
+         retained_layers = _omarchy_prefill_retained_layers(self.model)
+         score_heads = _omarchy_model_score_heads(self.model)
+ 
 -        # Actual prompt processing loop
-+        # Charge every padded row and choose again after KV grows. The
-+        # cache size is a host integer (unlike a batch's device RoPE offsets).
 +        live_prefill = _omarchy_live_prefill_policy(
 +            self.model, self.prefill_step_size, tokens.shape[0]
 +        )
          while tokens.shape[1] > 0:
--            n_to_process = min(self.prefill_step_size, tokens.shape[1])
-+            remaining = tokens.shape[1]
-+            if live_prefill is None:
-+                n_to_process = min(self.prefill_step_size, remaining)
-+            else:
-+                cached = max((c.size() for c in self.prompt_cache), default=0)
-+                n_to_process = _omarchy_prefill_chunk(live_prefill(remaining, cached), remaining)
-             self.model(tokens[:, :n_to_process], cache=self.prompt_cache)
-             mx.eval([c.state for c in self.prompt_cache])
-             mx.clear_cache()
+             cached_ctx = max((c.size() for c in self.prompt_cache), default=0)
+             step = _omarchy_batch_prefill_step(
+@@ -2503,6 +2557,9 @@
+                 score_heads=score_heads,
+             )
+             n_to_process = min(step, tokens.shape[1])
++            if live_prefill is not None:
++                rows = live_prefill(tokens.shape[1], cached_ctx)
++                n_to_process = _omarchy_prefill_chunk(min(n_to_process, rows), tokens.shape[1])
+             n_to_process = _omarchy_kv_prefill_rows(
+                 n_to_process, self.prompt_cache, self.kv_bits, self.quantized_kv_start
+             )
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -1774,29 +1774,32 @@
+@@ -1834,31 +1834,34 @@
          )
-
+ 
      def filter(self, batch_indices):
 -        """
 -        In-place filter to keep just the given indices in the cache.
@@ -155,9 +155,7 @@
 +                self.values = self.values[batch_indices]
          self._set_offset(
 -            self.offset[batch_indices], None if rows is None or mirror is None else [mirror[i] for i in rows]
-+            self.offset[batch_indices],
-+            None if rows is None or offsets is None else [offsets[i] for i in rows],
-         )
+-        )
 -        self.left_padding = self.left_padding[batch_indices]
 -
 -        # Shift left to reduce padding
@@ -171,9 +169,16 @@
 -            self._idx -= min_left_pad
 -            self.left_padding -= min_left_pad
 -            self.left_padding_list = [p - min_left_pad for p in mirror]
+-            if self.reserve > 0:
+-                self.reserve = max(0, self.reserve - min_left_pad)
++            self.offset[batch_indices],
++            None if rows is None or offsets is None else [offsets[i] for i in rows],
++        )
 +        self._idx -= drop
 +        self.left_padding = mx.array([p - drop for p in pads], dtype=self.left_padding.dtype)
 +        self.left_padding_list = [p - drop for p in pads]
-
++        if self.reserve > 0:
++            self.reserve = max(0, self.reserve - drop)
+ 
      def extend(self, other):
          """
