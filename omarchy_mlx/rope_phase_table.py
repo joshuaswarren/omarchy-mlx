@@ -14,11 +14,13 @@ and the parity contract is bit-identical: the table's row for position ``p``
 is the same ``math.sin``/``math.cos`` evaluations the naive path performs at
 that position, in the same order.
 
-1. Lazily-grown shared table. ``PhaseTable`` computes a position's row the
-   first time any session reaches it and keeps it; ``step()`` is an index and
-   a tuple return, O(1) Python. One table serves every session sharing the
-   rotary config — the multi-turn and batched-decode case — so the table cost
-   is bounded by the longest session, not by sessions x steps.
+1. On-demand shared table. ``PhaseTable`` computes the row of only the
+   position it is asked for — a session resuming at absolute position 32000
+   pays one row's worth of transcendentals, not 32000 rows of fill — and
+   keeps it; ``step()`` is a dict lookup and a tuple return, O(1) Python.
+   One table serves every session sharing the rotary config — the
+   multi-turn and batched-decode case — and growth is lock-guarded, so
+   concurrent sessions cannot double-mint a row and shift later rows.
 2. Monotonic session handle. ``session()`` returns a cursor whose ``step(n)``
    returns the phase row at its position and advances ``n`` — matching a
    decode loop that consumes one row per emitted token, with turn boundaries
@@ -32,6 +34,7 @@ that position, in the same order.
 """
 
 import math
+import threading
 
 
 def _dim(value):
@@ -83,21 +86,26 @@ class PhaseTable:
         self.base = _check("base", base, 1 << 30)
         self.max_pos = _check("max_pos", max_pos, 1 << 30)
         self.freqs = _inv_freq(self.dim, self.base)
-        self._sin = []   # row per position, grown on demand
-        self._cos = []
+        self._rows = {}          # pos -> (sin row, cos row), minted on demand
+        self._lock = threading.Lock()
         self.evals = 0
-
-    def _grow(self, upto):
-        for pos in range(len(self._sin), upto):
-            self._sin.append([math.sin(pos * f) for f in self.freqs])
-            self._cos.append([math.cos(pos * f) for f in self.freqs])
-            self.evals += 2 * len(self.freqs)
 
     def row(self, pos):
         if not isinstance(pos, int) or isinstance(pos, bool) or not (0 <= pos < self.max_pos):
             raise ValueError(f"pos: expected an int in 0..{self.max_pos - 1}")
-        self._grow(pos + 1)
-        return self._sin[pos], self._cos[pos]
+        got = self._rows.get(pos)
+        if got is None:
+            # Double-checked under the lock: two sessions arriving together
+            # mint one row, and a row is published whole before it is shared.
+            with self._lock:
+                got = self._rows.get(pos)
+                if got is None:
+                    sin = [math.sin(pos * f) for f in self.freqs]
+                    cos = [math.cos(pos * f) for f in self.freqs]
+                    got = (sin, cos)
+                    self._rows[pos] = got
+                    self.evals += 2 * len(self.freqs)
+        return got
 
     def session(self, pos=0):
         """A cursor over this table for one multi-turn decode session."""

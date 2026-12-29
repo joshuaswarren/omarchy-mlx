@@ -32,14 +32,16 @@ class PhaseTableTest(unittest.TestCase):
             self.assertEqual(ts, [math.sin(pos * f) for f in freqs])
             self.assertEqual(tc, [math.cos(pos * f) for f in freqs])
 
-    def test_growth_is_lazy_and_monotonic(self):
-        table = PhaseTable(8, 10000.0, 64)
+    def test_a_row_computes_only_the_asked_position(self):
+        # A session resuming at a late absolute position pays one row, not a
+        # fill of every position before it.
+        table = PhaseTable(8, 10000.0, 65536)
         self.assertEqual(table.evals, 0)
-        table.row(9)
-        self.assertEqual(table.evals, 10 * 8)  # 10 rows x dim sin+cos
-        s = table.session(9)
+        table.row(32000)
+        self.assertEqual(table.evals, 8)  # one row x dim sin+cos
+        s = table.session(32000)
         s.step()
-        self.assertEqual(table.evals, 10 * 8)  # no recompute on revisit
+        self.assertEqual(table.evals, 8)  # no recompute on revisit
 
     def test_one_table_serves_every_session(self):
         table = PhaseTable(32, 10000.0, 1024)
@@ -65,7 +67,7 @@ class PhaseTableTest(unittest.TestCase):
         r0 = s.step()
         s.step()
         self.assertIs(s.step()[0], table.row(2)[0])
-        self.assertIs(table._sin[0], r0[0])
+        self.assertIs(table._rows[0][0], r0[0])
 
     def test_step_advances_by_n_and_positions_stay_aligned(self):
         naive = NaiveRotary(32, 10000.0, 64)
@@ -100,16 +102,51 @@ class PhaseTableTest(unittest.TestCase):
         rots = [NaiveRotary(dim, base, max_pos) for _ in range(6)]
         table = PhaseTable(dim, base, max_pos)
         sessions = [table.session() for _ in range(6)]
-        visited = -1
+        seen = set()
         for step in range(400):
             i = rng.randrange(6)
             n = rng.choice((1, 1, 1, 2, 4))
             if rots[i].pos + n >= max_pos:
                 continue
-            visited = max(visited, sessions[i].pos)
+            seen.add(sessions[i].pos)
             self.assertEqual(sessions[i].step(n), rots[i].step(n),
                              f"step {step} session {i}")
-        self.assertEqual(table.evals, (visited + 1) * dim)
+        # only the positions actually stepped are minted — skips stay unminted
+        self.assertEqual(table.evals, len(seen) * dim)
+
+    def test_concurrent_sessions_never_double_mint_a_row(self):
+        # One table serves every session: threads stepping at once must not
+        # mint a position twice or hand out a torn row.
+        import threading
+
+        dim, positions = 64, 600
+        table = PhaseTable(dim, 10000.0, positions)
+        freqs = freq(dim, 10000.0)
+        errs = []
+
+        def worker(seed):
+            rng = random.Random(seed)
+            s = table.session(rng.randrange(positions // 2))
+            try:
+                for _ in range(200):
+                    if s.pos + 1 >= positions:
+                        break
+                    s.step()
+            except Exception as exc:  # pragma: no cover - failure path
+                errs.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errs, [])
+        # every minted row holds the exact evaluation of its own position
+        self.assertEqual(table.evals % dim, 0)
+        self.assertEqual(table.evals, dim * len(table._rows))
+        for pos, (sin, cos) in table._rows.items():
+            self.assertEqual(sin, [math.sin(pos * f) for f in freqs])
+            self.assertEqual(cos, [math.cos(pos * f) for f in freqs])
 
 
 if __name__ == "__main__":
