@@ -87,6 +87,20 @@ class StateTests(unittest.TestCase):
             self.assertEqual(thermal.governor_state(reading.pressure), state)
             self.assertEqual(thermal.governor_state(reading.pressure), state)
 
+    def test_the_hot_flag_holds_the_hysteresis_band_throttled(self):
+        # The band under the threshold is where a hot governor stands down
+        # through. A bare reading there is nominal (a cold loop does not heat
+        # up in the band); the same reading while hot is throttled, because
+        # the loop still queues and halves the prefill there. The hot flag
+        # never lifts critical, which is a property of the reading alone.
+        band = thermal.PRESSURE_THRESHOLD - thermal.HYSTERESIS / 2
+        self.assertEqual(thermal.governor_state(band), thermal.STATE_NOMINAL)
+        self.assertEqual(thermal.governor_state(band, hot=True), thermal.STATE_THROTTLED)
+        self.assertEqual(thermal.governor_state(thermal.PRESSURE_THRESHOLD, hot=True),
+                         thermal.STATE_THROTTLED)
+        self.assertEqual(thermal.governor_state(0.96, hot=True), thermal.STATE_CRITICAL)
+        self.assertEqual(thermal.governor_state(0.96), thermal.STATE_CRITICAL)
+
 
 class CeilingTests(unittest.TestCase):
     """Each state's ceiling over the admitted decode batch: the contract the
@@ -206,6 +220,89 @@ class DecisionTests(unittest.TestCase):
         for _ in range(5):
             self.assertEqual(decision.state, thermal.STATE_THROTTLED)
             self.assertEqual(decision.max_agent_slots, 4)
+
+
+class HysteresisBandTests(unittest.TestCase):
+    """The band a hot governor stands down through. The loop still queues and
+    halves the prefill there, so the state, the decode batch and the ceiling
+    must all stay throttled until the pressure falls below the band: a die
+    sitting on the threshold must not flip them back and forth."""
+
+    BAND = thermal.PRESSURE_THRESHOLD - thermal.HYSTERESIS / 2
+    BELOW = thermal.PRESSURE_THRESHOLD - thermal.HYSTERESIS - 0.01
+
+    def test_a_cooling_die_in_the_band_stays_throttled_with_the_half_cut(self):
+        # Hot, then a reading in the band with the clock advanced so the turn
+        # senses: the state does not release while the loop still queues.
+        gov, clock = governor([READINGS[thermal.STATE_THROTTLED], sample(self.BAND)],
+                              batch_size=32, prefill_batch_size=8, prefill_step=512)
+        clock[0] += 2
+        self.assertTrue(gov.observe().queueing)
+        clock[0] += 2
+        decision = gov.observe()
+        self.assertEqual(decision.sample.pressure, round(self.BAND, 3))
+        self.assertEqual(decision.state, thermal.STATE_THROTTLED)
+        self.assertTrue(decision.queueing)
+        self.assertEqual(decision.batch_size, 16)
+        self.assertEqual(decision.max_agent_slots, 16)
+        self.assertEqual(decision.batch_size_multiplier, 0.5)
+        # The prefill sizes were never in question; the decode batch now
+        # agrees with them for the whole band.
+        self.assertEqual((decision.prefill_batch_size, decision.prefill_step), (4, 256))
+
+    def test_a_die_on_the_threshold_does_not_flip_the_batch_or_the_ceiling(self):
+        # Readings straddling the threshold on successive turns, with the
+        # clock advanced between them. Every turn carries the same state,
+        # decode batch and ceiling: the hysteresis that already steadies the
+        # hot flag steadies the published numbers with it.
+        readings = [READINGS[thermal.STATE_THROTTLED], sample(0.49), sample(0.51),
+                    sample(self.BAND), sample(thermal.PRESSURE_THRESHOLD)]
+        gov, clock = governor(readings, batch_size=32)
+        for turn in range(len(readings)):
+            clock[0] += 2
+            decision = gov.observe()
+            self.assertEqual(decision.state, thermal.STATE_THROTTLED, turn)
+            self.assertEqual(decision.batch_size, 16, turn)
+            self.assertEqual(decision.max_agent_slots, 16, turn)
+            self.assertEqual(decision.max_agent_slots, decision.batch_size, turn)
+
+    def test_the_state_releases_only_below_the_band(self):
+        # The whole cooling ladder: critical keeps one slot, throttled the
+        # half, the band keeps the half, and only a reading under the band
+        # hands the whole batch back.
+        ladder = [(0.96, thermal.STATE_CRITICAL, 1), (0.7, thermal.STATE_THROTTLED, 16),
+                  (self.BAND, thermal.STATE_THROTTLED, 16),
+                  (self.BELOW, thermal.STATE_NOMINAL, 32)]
+        gov, clock = governor([sample(p) for p, _, _ in ladder], batch_size=32)
+        for pressure, state, size in ladder:
+            clock[0] += 2
+            decision = gov.observe()
+            self.assertEqual((decision.sample.pressure, decision.state), (pressure, state))
+            self.assertEqual((decision.batch_size, decision.max_agent_slots), (size, size))
+            self.assertEqual(decision.queueing, state != thermal.STATE_NOMINAL)
+
+    def test_a_cold_governor_in_the_band_is_nominal(self):
+        # The band holds a hot governor in; it does not hold a cold one out.
+        # A loop that was never hot cuts nothing, so it names nominal and
+        # keeps the whole batch, as the governor's queueing contract does.
+        gov, _ = governor([sample(self.BAND)], batch_size=32)
+        decision = gov.observe()
+        self.assertEqual((decision.state, decision.max_agent_slots),
+                         (thermal.STATE_NOMINAL, 32))
+        self.assertEqual(decision.batch_size, 32)
+        self.assertFalse(decision.queueing)
+
+    def test_a_release_below_the_band_stands_even_back_inside_it(self):
+        # Once released, a reading back in the band does not re-heat the loop
+        # (the same one-directional contract as queueing), so the ceiling
+        # stays whole there too.
+        gov, clock = governor([sample(self.BELOW), sample(self.BAND)], batch_size=32)
+        gov.observe()
+        clock[0] += 2
+        decision = gov.observe()
+        self.assertEqual((decision.state, decision.max_agent_slots),
+                         (thermal.STATE_NOMINAL, 32))
+        self.assertEqual(decision.max_agent_slots, decision.batch_size)
 
 
 if __name__ == "__main__":

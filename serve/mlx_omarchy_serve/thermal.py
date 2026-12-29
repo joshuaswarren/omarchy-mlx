@@ -74,9 +74,13 @@ THERMAL_PRESSURE_EVENT = "thermal_pressure"
 # keeps the launched concurrency, ``throttled`` keeps the governor's half-cut
 # (BATCH_KEEP), and ``critical`` admits one slot: the last stretch of headroom
 # before the die reaches PRESSURE_CRITICAL_C. These names line up with the
-# sustained event's ``nominal`` / ``sustained`` pair: nominal is nominal, and
-# throttled and critical are both the sustained (over-threshold) condition,
-# critical being its most restricted point.
+# sustained event's ``nominal`` / ``sustained`` pair: nominal is exactly not
+# hot, and throttled and critical are both the hot (over-threshold)
+# condition, critical being its most restricted point. Hot includes the
+# hysteresis band (HYSTERESIS under the threshold) the governor stands down
+# through, so the state does not release while the loop still queues and
+# halves the prefill: a die sitting on the threshold cannot flip the state,
+# the decode batch, or the ceiling back and forth.
 STATE_NOMINAL = "nominal"
 STATE_THROTTLED = "throttled"
 STATE_CRITICAL = "critical"
@@ -172,19 +176,23 @@ def batch_cap(size: int) -> int:
     return max(MIN_BATCH_SIZE, int(size * BATCH_KEEP))
 
 
-def governor_state(sample_pressure: float) -> str:
+def governor_state(sample_pressure: float, *, hot: bool = False) -> str:
     """The discrete governor state for one reading.
 
-    ``nominal`` at or under the reduction threshold, ``throttled`` above it,
-    ``critical`` above ``PRESSURE_STRESS``. Pure over the reading: it does
-    not carry a history, so a decision's state always matches its own sizes
-    and cannot disagree with them. The hysteresis that keeps the hot flag
-    steady lives in ``BatchGovernor``; this only names the band a reading
-    falls in.
+    ``critical`` above ``PRESSURE_STRESS``; ``throttled`` above the
+    reduction threshold, and anywhere in the hysteresis band under it while
+    the governor is still ``hot``; ``nominal`` otherwise. ``hot`` is the
+    governor's own hot flag (a decision's ``queueing``), which already
+    carries the hysteresis that keeps a die on the threshold from flipping
+    the batch back and forth. With it the state is a pure function of the
+    fields a decision holds, so a decision's state always matches its own
+    sizes and cannot disagree with them; nothing here keeps a second
+    history. Without it (a cold governor, or a bare reading) a reading in
+    the band is ``nominal``, because nothing is being cut.
     """
     if sample_pressure > PRESSURE_STRESS:
         return STATE_CRITICAL
-    if sample_pressure > PRESSURE_THRESHOLD:
+    if hot or sample_pressure > PRESSURE_THRESHOLD:
         return STATE_THROTTLED
     return STATE_NOMINAL
 
@@ -235,12 +243,14 @@ class GovernorDecision:
         """The discrete thermal governor state: ``nominal``,
         ``throttled`` or ``critical``.
 
-        Derived from this decision's own reading, so it always agrees with
-        the sizes the loop is asked to run. ``throttled`` names the half-cut
-        the governor makes; ``critical`` is the last of the headroom before
-        the die reaches ``PRESSURE_CRITICAL_C``. It is the state the
-        agent-slot ceiling is computed from."""
-        return governor_state(self.sample.pressure)
+        Derived from this decision's own reading and ``queueing`` (the
+        governor's hot flag), so it always agrees with the sizes the loop
+        is asked to run, including in the hysteresis band, where a cooling
+        die is still cut. ``throttled`` names the half-cut the governor
+        makes; ``critical`` is the last of the headroom before the die
+        reaches ``PRESSURE_CRITICAL_C``. It is the state the agent-slot
+        ceiling is computed from."""
+        return governor_state(self.sample.pressure, hot=self.queueing)
 
     @property
     def max_agent_slots(self) -> int | None:
@@ -428,9 +438,10 @@ class BatchGovernor:
         step = admitted["prefill_step"]
         # The decode batch the loop admits is the agent-slot ceiling itself, so
         # the number a consumer reads is the number the loop enforces. That is
-        # the governor's half-cut in the throttled band and one slot in
-        # critical; the prefill batch and chunk keep the half-cut throughout.
-        slots = agent_slot_ceiling(governor_state(reading.pressure),
+        # the governor's half-cut in the throttled band (and through the
+        # hysteresis band while hot) and one slot in critical; the prefill
+        # batch and chunk keep the half-cut throughout.
+        slots = agent_slot_ceiling(governor_state(reading.pressure, hot=hot),
                                    admitted["batch_size"])
         return GovernorDecision(
             slots,
