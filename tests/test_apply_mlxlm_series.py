@@ -332,6 +332,35 @@ def test_full_series_applies(venv):
             assert not (models / installed).exists()
 
 
+def test_top_p_restores_token_order_with_one_gather(tmp_path):
+    pkg = _patched_mlx_lm(tmp_path, "0.31.3")
+    _run_patched(
+        """
+import io
+import runpy
+import sys
+
+import mlx.core as mx
+
+sample = runpy.run_path(sys.argv[1] + "/sample_utils.py")
+# Repeated logits straddle the cutoff. Keep the exact tokens picked by
+# the old sort order, not all tokens tied at the boundary.
+logits = mx.tile(mx.array([0., -1., 0., -3., 0., -1., -float("inf")]), (2, 9371))
+logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+indices = mx.argsort(logprobs, axis=-1)
+cumulative = mx.cumsum(mx.take_along_axis(mx.exp(logprobs), indices, -1), axis=-1)
+inverse = mx.put_along_axis(mx.zeros_like(indices), indices, mx.arange(indices.shape[-1]), -1)
+expected = mx.where(mx.take_along_axis(cumulative, inverse, -1) > 0.6, logprobs, -mx.inf)
+result = sample["apply_top_p"](logprobs, 0.4)
+graph = io.StringIO()
+mx.export_to_dot(graph, result)
+assert graph.getvalue().count('label ="GatherAxis"') == 1, graph.getvalue()
+assert mx.array_equal(result, expected).item()
+""",
+        pkg,
+    )
+
+
 def test_second_run_is_idempotent(venv):
     venv_root, version = venv
     r = _apply(venv_root)

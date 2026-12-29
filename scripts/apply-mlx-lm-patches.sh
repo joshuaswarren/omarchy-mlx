@@ -85,6 +85,7 @@ SERIES_PATCHES=(
   mlx-lm-gdn-lazy-gates.patch
   mlx-lm-qwen4-split-prefix.patch
   mlx-lm-greedy-prune.patch
+  mlx-lm-top-p-single-remap.patch
   mlx-lm-qwen35-qk-scaled.patch
   mlx-lm-qwen35-gdn-conv.patch
   mlx-lm-conv-silu.patch
@@ -425,6 +426,9 @@ else
   echo "rotkv-host-offset/gemma4-rope-offset: 0.32 series only; skipped on $SERIES"
 fi
 apply mlx-lm-greedy-prune.patch
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-top-p-single-remap.patch
+fi
 # Greedy GenerationBatch steps (BatchGenerator / oMLX) can take the pruned
 # greedy head per row and leave logprobs lazy instead of projecting every row
 # onto the full vocabulary. Opt-in (MLX_OMARCHY_BATCH_GREEDY=1): on a 16-inch M1 Max it
