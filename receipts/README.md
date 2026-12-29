@@ -920,6 +920,7 @@ see docs for the repo's receipt standard.
 - [2026-12-23-w17-exl3-kslab-sandwich-rmsnorm](2026-12-23-w17-exl3-kslab-sandwich-rmsnorm.md) — w17: EXL3 GEMV K-slabs and fused sandwich RMSNorm (both opt-in, bit-exact, not timed on a GPU)
 - [2026-12-24-g13c-norm-add-norm](2026-12-24-g13c-norm-add-norm/) — M1 Max: norm, residual add and next norm of Gemma-4 in one dispatch
 - [2026-12-24-inkling2-oq4e-mtp-m5-abba](2026-12-24-inkling2-oq4e-mtp-m5-abba/) — Inkling-2-Mini oQ4e-mtp: M5 Max (G17C) greedy verify + ABBA decode
+- [2026-12-27-m5-max-memory-bandwidth](2026-12-27-m5-max-memory-bandwidth/) — M5 Max Vulkan streaming read: 563.65 GB/s (91.8% of 614 GB/s)
 - [2026-12-27-qmm-hc-inject-fold](2026-12-27-qmm-hc-inject-fold/) — Qwen4 decode: output projection + HcInject in one dispatch, and the in-place KV window crash
 - [2026-12-27-squawk5049-g13g-vulkan-vs-metal-card](2026-12-27-squawk5049-g13g-vulkan-vs-metal-card/) — 13-inch M1: Vulkan card cell against the macOS Metal cells (2026-12-27)
 - [2026-12-27-m5-max-nax-decode-prefill](2026-12-27-m5-max-nax-decode-prefill/) — M5 Max MLX/NAX decode + prefill harness: 47.3 tok/s decode, 200/426 tok/s prefill on the installed release wheel, NAX prefill kernels verified
