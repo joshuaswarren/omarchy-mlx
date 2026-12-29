@@ -40,11 +40,7 @@ MODEL_OLD = """        pos0 = attn_cache[0].offset if attn_cache is not None els
                 # projection consumes per tapped layer.
                 capture_sink.append(self.hyper_connection_mixer(h))
 """
-MODEL_NEW = """        pos0 = attn_cache[0].offset if attn_cache is not None else 0
-        capture = set(capture_layer_ids or ())
-        loop = getattr(self, "loop", None)
-        if loop is not None and self.pipeline_size == 1:
-            # Looped core: commit_p1 replays the middle layers against
+LOOP_BODY = """            # Looped core: commit_p1 replays the middle layers against
             # read-only shadow views of the Pass-1 state just written.
             from .loop import make_shadow_core_cache, snapshot_core_cache
 
@@ -105,7 +101,12 @@ MODEL_NEW = """        pos0 = attn_cache[0].offset if attn_cache is not None els
                 loop.record_decode_passes(passes_used)
             for i in range(loop.core.stop, len(held)):
                 h = _run_layer(i, h, cache[i], capture_tap=capture_sink is not None)
-        else:
+"""
+MODEL_NEW = """        pos0 = attn_cache[0].offset if attn_cache is not None else 0
+        capture = set(capture_layer_ids or ())
+        loop = getattr(self, "loop", None)
+        if loop is not None and self.pipeline_size == 1:
+""" + LOOP_BODY + """        else:
             for layer, c in zip(held, cache, strict=True):
                 h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
                 if capture_sink is not None and layer.layer_idx in capture:
@@ -114,22 +115,35 @@ MODEL_NEW = """        pos0 = attn_cache[0].offset if attn_cache is not None els
                     capture_sink.append(self.hyper_connection_mixer(h))
 """
 
-UTILS_OLD = """    model.eval()
-    model.load_weights(list(weights.items()), strict=strict)
+# The packaged model has neither pipeline partitions nor draft taps.
+VENDORED_OLD = """        h = mx.tile(h, (1, 1, self.hc))
+        for layer, c in zip(self.layers, cache, strict=True):
+            h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
+        return self.hyper_connection_mixer(h)
+"""
+VENDORED_NEW = """        h = mx.tile(h, (1, 1, self.hc))
+        loop = getattr(self, "loop", None)
+        if loop is not None:
+            held = self.layers
+            capture_sink, capture = None, ()
+""" + LOOP_BODY + """        else:
+            for layer, c in zip(self.layers, cache, strict=True):
+                h = layer(h, mask=mask, conv_mask=conv_mask, cache=c, ids=ids)
+        return self.hyper_connection_mixer(h)
+"""
 
-    if not lazy:
+# Insert before the lazy-evaluation tail. Qwen3.5 LoopRes can already have
+# inserted its own hook here on an earlier run of the patch series.
+UTILS_LOAD = """    model.eval()
+    model.load_weights(list(weights.items()), strict=strict)
+"""
+UTILS_TAIL = """    if not lazy:
         mx.eval(model.parameters())
 
     return model, config
 """
-UTILS_NEW = """    model.eval()
-    model.load_weights(list(weights.items()), strict=strict)
-
-    if not lazy:
-        mx.eval(model.parameters())
-
-    if os.environ.get("MLX_OMARCHY_NO_LOOP", "0") != "1":
-        try:
+UTILS_LOOPRES = '    if os.environ.get("MLX_OMARCHY_NO_LOOPRES", "0") != "1":'
+UTILS_HOOK_BODY = """        try:
             from .models.qwen4_exp.loop import (
                 has_bundled_loop_adapter,
                 load_loop_adapter,
@@ -152,9 +166,14 @@ UTILS_NEW = """    model.eval()
                     load_loop_adapter(model, passes, model_path)
         except ImportError:
             pass
-
-    return model, config
 """
+
+
+UTILS_HOOK = """    if (
+        os.environ.get("MLX_OMARCHY_NO_LOOP", "0") != "1"
+        and (model_path / "loop_adapter_mlx.json").is_file()
+    ):
+""" + UTILS_HOOK_BODY
 
 
 def _state(text, old, new):
@@ -190,23 +209,34 @@ def main() -> int:
     # applies while utils.py has drifted would leave an attached adapter
     # the stock forward never reads, and vice versa.
     model_text = model_py.read_text()
-    model_state = _state(model_text, MODEL_OLD, MODEL_NEW)
+    old, new = MODEL_OLD, MODEL_NEW
+    if VENDORED_OLD in model_text or VENDORED_NEW in model_text:
+        old, new = VENDORED_OLD, VENDORED_NEW
+    model_state = _state(model_text, old, new)
     utils_text = utils_py.read_text()
-    utils_state = _state(utils_text, UTILS_OLD, UTILS_NEW)
+    utils_state = _state(utils_text, UTILS_LOAD + "\n" + UTILS_TAIL, UTILS_HOOK_BODY)
+    if (
+        utils_state == "drifted"
+        and UTILS_LOAD + "\n\n" + UTILS_LOOPRES in utils_text
+        and UTILS_TAIL in utils_text
+    ):
+        utils_state = "clean"
     for label, state in (("model.py", model_state), ("utils.py", utils_state)):
         if state == "drifted":
             print(f"qwen4-loop: {label} anchor drifted; left stock")
             return 0
 
     if model_state == "clean":
-        model_py.write_text(model_text.replace(MODEL_OLD, MODEL_NEW, 1))
+        model_py.write_text(model_text.replace(old, new, 1))
         print("qwen4-loop: model.py patched")
     else:
         print("qwen4-loop: model.py already applied")
     if utils_state == "clean":
         if "\nimport os\n" not in utils_text:
             utils_text = utils_text.replace("import glob\n", "import glob\nimport os\n", 1)
-        utils_py.write_text(utils_text.replace(UTILS_OLD, UTILS_NEW, 1))
+        utils_py.write_text(
+            utils_text.replace(UTILS_LOAD, UTILS_LOAD + "\n" + UTILS_HOOK, 1)
+        )
         print("qwen4-loop: utils.py patched")
     else:
         print("qwen4-loop: utils.py already applied")

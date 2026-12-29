@@ -191,6 +191,102 @@ assert merged.keys[0, 0, :3, :].sum().item() == 12
 ''', site)
 
 
+@pytest.mark.parametrize("version", VERSIONS)
+def test_vendored_qwen4_loop_commits_only_the_first_pass(tmp_path, version):
+    pytest.importorskip("transformers")
+    site = _patched_mlx_lm(tmp_path, version)
+    _run_patched(
+        """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import mlx.core as mx
+mx.set_default_device(mx.cpu)
+from mlx_lm.generate import _merge_caches
+from mlx_lm.models import cache as caches
+from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+from mlx_lm.models.qwen4_exp.loop import snapshot_core_cache
+from mlx_lm.models.qwen4_exp.model import Qwen4ExpModel
+
+reads = []
+def attention(h, cache, **kwargs):
+    for leaf in cache.caches:
+        keys, values = leaf.update_and_fetch(h[:, None], -h[:, None])
+        if isinstance(leaf.offset, mx.array):
+            reads.append((leaf.offset.tolist(), leaf.left_padding.tolist(), keys, values))
+    return h + 1
+
+def recurrent(h, cache, **kwargs):
+    cache[0] = h
+    return h + 2
+
+# A two-layer core with deterministic replay. No checkpoint is needed.
+model = SimpleNamespace(first_attention=0, first_linear=1, hc=2,
+                        layers=[attention, recurrent], hyper_connection_mixer=lambda h: h)
+cache = [CacheList(KVCache()), ArraysCache(2)]
+def step(batch=1):
+    return Qwen4ExpModel.__call__(model, mx.zeros((batch, 1), mx.int32), cache,
+                                  mx.ones((batch, 1, 2)))
+
+assert step().tolist() == [[[4.] * 4]]
+assert cache[0][0].offset == 1
+
+passes = []
+model.loop = SimpleNamespace(core=range(2), extra_passes=1, syndrome_early_exit=False,
+                             syndrome_taus=(), workspace_entry=lambda a, prev, p: prev,
+                             mix=lambda h, *args: h, record_decode_passes=passes.extend)
+assert step().tolist() == [[[7.] * 4]]
+assert passes == [2]
+assert cache[0][0].offset == 2
+assert cache[1][0].tolist() == [[[2.] * 4]]
+
+# BatchGenerator merges both the attention and indexer leaves even for one row.
+def row(n):
+    layer = CacheList(KVCache(), KVCache())
+    for leaf in layer.caches:
+        leaf.reserve = 16
+        x = mx.full((1, 1, n, 4), n, mx.float32)
+        leaf.update_and_fetch(x, -x)
+    return [layer, ArraysCache(2)]
+
+for lengths in ([2], [1, 3, 2]):
+    cache = _merge_caches([row(n) for n in lengths])
+    assert type(cache[0][0]) is caches.BatchKVCache
+    reads.clear()
+    assert step(len(lengths)).tolist() == [[[7.] * 4]] * len(lengths)
+    padding = [max(lengths) - n for n in lengths]
+    assert len(reads) == 4
+    for i, (offset, pad, keys, values) in enumerate(reads):
+        assert offset == [n + 1 for n in lengths] and pad == padding
+        assert keys[:, 0, :, 0].tolist() == [
+            [0.] * p + [n] * n + [1. if i < 2 else 4.] for p, n in zip(padding, lengths)
+        ]
+        assert mx.array_equal(values, -keys).item()
+    for leaf in cache[0].caches:
+        assert leaf.size() == max(lengths) + 1
+        assert leaf.offset.tolist() == [n + 1 for n in lengths]
+        assert leaf.left_padding.tolist() == padding
+        assert leaf.keys[:, 0, max(lengths), 0].tolist() == [1.] * len(lengths)
+    assert cache[1][0].tolist() == [[[2.] * 4]] * len(lengths)
+
+unsupported = [caches.QuantizedKVCache(), caches.BatchRotatingKVCache(16, [0])]
+if hasattr(caches, "BatchQuantizedKVCache"):
+    unsupported.append(caches.BatchQuantizedKVCache([0]))
+if hasattr(KVCache, "split_prefix"):
+    split = row(2)[0][0]
+    split.split_prefix()
+    unsupported.append(split)
+for leaf in unsupported:
+    try:
+        snapshot_core_cache(CacheList(leaf))
+    except TypeError as exc:
+        assert "commit_p1" in str(exc)
+    else:
+        raise AssertionError(type(leaf))
+""", site)
+
+
 def test_full_series_applies(venv):
     venv_root, version = venv
     r = _apply(venv_root)
@@ -245,8 +341,18 @@ def test_one_run_is_a_fixed_point(tmp_path, version):
     first = _apply(root)
     assert "no qwen4_exp/" not in first.stdout, (
         f"a Qwen4 patcher ran before qwen4_exp was installed on mlx-lm {version}")
+    # A no-op patcher is also a fixed point. The vendored Qwen4 model and
+    # loader must both be hooked, alongside Qwen3.5's separate LoopRes hook.
+    qwen = pkg / "models" / "qwen4_exp"
+    assert (qwen / "loop.py").is_file()
+    assert "snapshot_core_cache" in (qwen / "model.py").read_text()
+    loader = (pkg / "utils.py").read_text()
+    assert loader.count("load_loop_adapter(model, passes, model_path)") == 1
+    assert loader.count("attach_loopres(model, model_path, passes)") == 1
+    compile(loader, str(pkg / "utils.py"), "exec")
     after_first = _tree_digest(pkg)
     second = _apply(root)
+    assert "qwen4-loop: loop.py already installed" in second.stdout
     reapplied = re.findall(r"^applied: .*$", second.stdout, re.M)
     assert not reapplied, f"second run re-applied on mlx-lm {version}: {reapplied}"
     assert _tree_digest(pkg) == after_first, (
