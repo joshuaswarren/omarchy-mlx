@@ -225,6 +225,14 @@ on macOS and Linux page-cache discard advice after reads and synchronized writes
 Closing the last owner releases its blocks. No attention kernel changes are
 needed to use either tier.
 
+## Sliding-window reference cache
+
+`omarchy_mlx.window_ring_kv.WindowRingCache` stages at most two rings of
+token payloads during a prefill. It slices common built-in sequences to the
+surviving suffix and consumes other iterables in bounded chunks. Skipped
+blocks advance the ring counters without writing spans. Full-attention
+layers keep the complete stream.
+
 ## Failure rules
 
 - An ANE-ineligible region stays on Vulkan.
