@@ -110,11 +110,13 @@ def rates(folder):
             "set": "bench-4",
             "category": "Memory",
             "version": "5.10",
-            "api": None,
             "unit": UNITS[row["metric"]],
         }
+        # The Linux runner writes "api": null; the macOS runner omits the empty
+        # field. STREAM declares no api on either side, so both mean none.
         if (
             any(row[k] != v for k, v in expected.items())
+            or row.get("api") is not None
             or row["higher_is_better"] is not True
             or row["reason"] is not None
             or not positive(row["value"])
