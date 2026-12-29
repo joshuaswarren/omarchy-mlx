@@ -47,7 +47,7 @@ def cache_module(source):
     source = source.with_name("models") / "cache.py"
     tree = ast.parse(source.read_text())
     names = {"PromptTrieResult", "PromptTrie", "LRUPromptCache", "can_trim_prompt_cache",
-             "trim_prompt_cache"}
+             "trim_prompt_cache", "_BaseCache", "CacheList", "ConcatenateKVCache"}
     module = ast.parse("import copy\nfrom collections import deque\nfrom dataclasses import dataclass\nfrom typing import Any, Dict, List, Optional\n")
     module.body.extend(node for node in tree.body if getattr(node, "name", None) in names)
     ast.fix_missing_locations(module)
