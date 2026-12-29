@@ -1,0 +1,137 @@
+# Verification transcript — 2026-12-29T13:30:33Z — Linux 7.0.14-36-pve x86_64 — python 3.11.2
+# provenance: mlx-omarchy None mx=None verified=no-mlx harness=03fff764-dirty files=unresolved
+
+## python3 scripts/ci/nax_ane_receipt.py --self-test
+[assemble] mlx_nax: decode=1.25 prefill=2.0 default_enabled=True
+[assemble] ane: decode=1.25 prefill=2.0 default_enabled=True
+[assemble] wrote <tmp>/receipt.json
+self-test: assemble exit 0
+self-test: mlx_nax decode is the median of its rows
+self-test: ANE flag true with all three facts
+self-test: gate passes a complete synthetic receipt
+self-test: gate refuses a synthetic receipt without --allow-synthetic
+self-test: missing receipt -> 2
+self-test: non-JSON receipt -> 3
+self-test: wrong-schema -> 3
+self-test: no-ane-path -> 3
+self-test: ane-not-run -> 3
+self-test: decode-null -> 3
+self-test: prefill-nan -> 3
+self-test: decode-bool -> 3
+self-test: decode-string -> 3
+self-test: decode-zero -> 3
+self-test: prefill-negative -> 3
+self-test: nax-unverified -> 3
+self-test: provenance-unverified -> 3
+self-test: no-source-commit -> 3
+self-test: ane-flag-false -> 4
+self-test: ane-flag-missing -> 4
+self-test: ane-flag-true-no-facts -> 4
+self-test: ane-flag-true-placed-env-set -> 4
+self-test: ane-flag-true-smoke-absent -> 4
+self-test: ane-flag-true-zero-busy-delta -> 4
+self-test: ane-flag-true-busy-delta-null -> 4
+[assemble] mlx_nax: decode=1.25 prefill=2.0 default_enabled=True
+[assemble] ane: did not run (harness exit 3: REQUIRED NAX kernels did not appear)
+[assemble] wrote <tmp>/receipt-rc3.json
+self-test: harness rc 3 with rows -> path refused
+[assemble] mlx_nax: decode=1.25 prefill=2.0 default_enabled=True
+[assemble] ane: decode=1.25 prefill=2.0 default_enabled=False
+[assemble] wrote <tmp>/receipt-variant.json
+self-test: assemble variant ['busy_ns_delta']
+self-test: zero busy delta -> flag false
+[assemble] mlx_nax: decode=1.25 prefill=2.0 default_enabled=True
+[assemble] ane: decode=1.25 prefill=2.0 default_enabled=False
+[assemble] wrote <tmp>/receipt-variant.json
+self-test: assemble variant ['placed_env']
+self-test: opt-in placed env -> flag false
+[assemble] mlx_nax: decode=1.25 prefill=2.0 default_enabled=True
+[assemble] ane: decode=1.25 prefill=2.0 default_enabled=False
+[assemble] wrote <tmp>/receipt-variant.json
+self-test: assemble variant ['smoke']
+self-test: ANE absent -> flag false
+[assemble] mlx_nax: decode=1.25 prefill=2.0 default_enabled=True
+[assemble] ane: decode=1.25 prefill=2.0 default_enabled=False
+[assemble] wrote <tmp>/receipt-variant.json
+self-test: assemble variant ['smoke']
+self-test: ANE mismatch -> flag false
+[assemble] mlx_nax: decode=1.25 prefill=2.0 default_enabled=True
+[assemble] ane: decode=1.25 prefill=2.0 default_enabled=False
+[assemble] wrote <tmp>/receipt-variant.json
+self-test: assemble variant ['busy_ns_delta']
+self-test: unmeasured busy -> flag false
+[assemble] mlx_nax: decode=1.25 prefill=2.0 default_enabled=True
+[assemble] ane: did not run (leg artifact missing: <tmp>/nope.json)
+[assemble] wrote <tmp>/receipt-missing-ane.json
+self-test: one leg present -> receipt written
+self-test: missing leg -> ran false
+self-test: receipt with a missing leg -> 3
+self-test: no leg at all -> 2, nothing written
+[assemble] mlx_nax: decode=1.25 prefill=2.0 default_enabled=True
+[assemble] ane: did not run (row 0 (ctx=128) has decode_tps=nan, not a positive finite rate)
+[assemble] wrote <tmp>/receipt-nan.json
+self-test: NaN in a row -> path refused by row name
+self-test: receipt with a refused row -> 3
+self-test: hub cache layout -> org/name + revision
+self-test: explicit label wins
+self-test: no absolute path in label for '/srv/someone/hub/models--org--name/snapshots/abc'
+self-test: no absolute path in label for '/srv/models/qwen4-4bit'
+self-test: no absolute path in label for 'org/name'
+self-test: no absolute path in label for 'plain'
+self-test: busy baseline sampled after the smoke
+self-test: flat counter -> delta 0
+self-test: 51 checks passed
+rc=0
+
+## python3 scripts/ci/nax_ane_receipt.py --negative-controls
+[assemble] mlx_nax: decode=1.25 prefill=2.0 default_enabled=True
+[assemble] ane: decode=1.25 prefill=2.0 default_enabled=True
+[assemble] wrote <tmp>/receipt.json
+negative-controls: ok   want 0 got 0: complete receipt passes: 
+negative-controls: ok   want 2 got 2: receipt missing -> 2: GATE FAIL (2): receipt missing: <tmp>/receipt.json
+negative-controls: ok   want 3 got 3: truncated JSON -> 3: GATE FAIL (3): receipt is not JSON: Unterminated string starting at: line 1 column 12 (char 11)
+negative-controls: ok   want 3 got 3: synthetic receipt refused without --allow-synthetic -> 3: GATE FAIL (3): synthetic_self_test receipt refused (not a measurement)
+negative-controls: ok   want 3 got 3: decode null -> 3: GATE FAIL (3): path ane decode_tok_s is not a positive finite number: None
+negative-controls: ok   want 3 got 3: prefill NaN -> 3: GATE FAIL (3): path mlx_nax prefill_tok_s is not a positive finite number: nan
+negative-controls: ok   want 3 got 3: decode is a bool -> 3: GATE FAIL (3): path ane decode_tok_s is not a positive finite number: True
+negative-controls: ok   want 3 got 3: ANE path not run -> 3: GATE FAIL (3): path ane produced no accepted measurement: leg artifact missing
+negative-controls: ok   want 4 got 4: ANE flag false -> 4: GATE FAIL (4): ANE path is not flagged default-enabled (default_enabled=False; ['placed_env=unset', "ane_smoke='match'", 'ane_busy_ns_delta=40'])
+negative-controls: ok   want 4 got 4: ANE flag true without facts -> 4: GATE FAIL (4): ANE default_enabled is true without its facts
+negative-controls: ok   want 4 got 4: ANE flag true, busy delta zero -> 4: GATE FAIL (4): ANE default_enabled is true but its facts do not substantiate it: ['placed_env=unset', "ane_smoke='match'", 'ane_busy_ns_delta=0']
+negative-controls: ok   want 4 got 4: ANE flag true, placed env set -> 4: GATE FAIL (4): ANE default_enabled is true but its facts do not substantiate it: ["placed_env='AC'", "ane_smoke='match'", 'ane_busy_ns_delta=40']
+negative-controls: ok   want 4 got 4: ANE flag true, smoke absent -> 4: GATE FAIL (4): ANE default_enabled is true but its facts do not substantiate it: ['placed_env=unset', "ane_smoke='absent'", 'ane_busy_ns_delta=40']
+negative-controls: 13/13 cases as documented
+rc=0
+
+## python3 -m unittest tests.test_nax_ane_receipt tests.test_bench_nax_decode_prefill -v
+test_tiler_never_empty_for_tiny_ctx (tests.test_bench_nax_decode_prefill.PromptTilerTests.test_tiler_never_empty_for_tiny_ctx) ... ok
+
+----------------------------------------------------------------------
+Ran 48 tests in 1.171s
+
+OK
+rc=0
+
+## python3 -m pytest -q tests/test_nax_ane_receipt.py tests/test_bench_nax_decode_prefill.py
+................. [ 35%]
+...............................                             [100%]
+48 passed, 68 subtests passed in 1.21s
+rc=0
+
+## python3 scripts/ci/nax_ane_receipt.py gate --receipt receipts/2026-12-29-nax-ane-ci-receipt/self_test_receipt.json   (production mode)
+GATE FAIL (3): synthetic_self_test receipt refused (not a measurement)
+rc=3
+
+## python3 scripts/ci/nax_ane_receipt.py gate --allow-synthetic --receipt receipts/2026-12-29-nax-ane-ci-receipt/self_test_receipt.json
+GATE mlx_nax: decode 1.25 tok/s, prefill 2.0 tok/s
+GATE ane: decode 1.25 tok/s, prefill 2.0 tok/s
+GATE ANE path: default-enabled, substantiated (placed_env=unset; ane_smoke='match'; ane_busy_ns_delta=40)
+GATE PASS (0): receipts/2026-12-29-nax-ane-ci-receipt/self_test_receipt.json
+rc=0
+
+## python3 scripts/ci/nax_ane_receipt.py gate --receipt <tmp>/absent.json
+GATE FAIL (2): receipt missing: <tmp>/absent.json
+rc=2
+
+## workflow YAML
+jobs: gate-tests, mlx-nax-leg, ane-leg, receipt

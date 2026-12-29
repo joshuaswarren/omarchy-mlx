@@ -1,0 +1,245 @@
+{
+ "ci": {
+  "repository": null,
+  "run_attempt": null,
+  "run_id": null,
+  "workflow": null
+ },
+ "data_kind": "synthetic_self_test",
+ "generated_at": "2026-12-29T13:28:37+00:00",
+ "host": {
+  "ane": {
+   "machine": "aarch64",
+   "placeholder": "ane-runner",
+   "release": "0.0.0-synthetic",
+   "system": "Linux"
+  },
+  "mlx_nax": {
+   "machine": "aarch64",
+   "placeholder": "mlx_nax-runner",
+   "release": "0.0.0-synthetic",
+   "system": "Linux"
+  }
+ },
+ "model": {
+  "ane": {
+   "label": "synthetic/model",
+   "snapshot": "0000000000000000000000000000000000000000"
+  },
+  "mlx_nax": {
+   "label": "synthetic/model",
+   "snapshot": "0000000000000000000000000000000000000000"
+  }
+ },
+ "paths": {
+  "ane": {
+   "ane": {
+    "busy_ns_after": 50,
+    "busy_ns_before": 10,
+    "busy_ns_delta": 40,
+    "placed_env": null,
+    "smoke": {
+     "ane": "match"
+    },
+    "stats_path": "/sys/class/accel/accel0/device/ane_stats"
+   },
+   "command": [
+    "python",
+    "scripts/bench_nax_decode_prefill.py",
+    "<model>"
+   ],
+   "decode_tok_s": 1.25,
+   "default_enabled": true,
+   "default_enabled_basis": [
+    "placed_env=unset",
+    "ane_smoke='match'",
+    "ane_busy_ns_delta=40"
+   ],
+   "env_knobs": {},
+   "facts": {
+    "ane_busy_ns_delta": 40,
+    "ane_smoke": "match",
+    "placed_env": null
+   },
+   "headline_rule": "median over rows (one per context)",
+   "host": {
+    "machine": "aarch64",
+    "placeholder": "ane-runner",
+    "release": "0.0.0-synthetic",
+    "system": "Linux"
+   },
+   "label": "ane",
+   "n_rows": 2,
+   "prefill_tok_s": 2.0,
+   "provenance": "provenance: synthetic verified=match harness=unknown",
+   "ran": true,
+   "rows": [
+    {
+     "ctx": 128,
+     "decode_tps": 1.0,
+     "device": "synthetic",
+     "driver": "synthetic",
+     "engine": "bench_nax_decode_prefill",
+     "generated": 128,
+     "icd": "synthetic",
+     "ids_sha256_16": "0000000000000000",
+     "loadavg_after": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "loadavg_before": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "nax_decode_dispatches": 0,
+     "nax_kernel_counts": {},
+     "nax_prefill_dispatches": 1,
+     "nax_verified": false,
+     "prefill_s": 53.5,
+     "prefill_tps": 2.0,
+     "prompt_tokens": 107,
+     "provenance": "provenance: synthetic verified=match",
+     "rep": 0
+    },
+    {
+     "ctx": 512,
+     "decode_tps": 1.5,
+     "device": "synthetic",
+     "driver": "synthetic",
+     "engine": "bench_nax_decode_prefill",
+     "generated": 128,
+     "icd": "synthetic",
+     "ids_sha256_16": "0000000000000000",
+     "loadavg_after": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "loadavg_before": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "nax_decode_dispatches": 0,
+     "nax_kernel_counts": {},
+     "nax_prefill_dispatches": 1,
+     "nax_verified": false,
+     "prefill_s": 53.5,
+     "prefill_tps": 2.0,
+     "prompt_tokens": 401,
+     "provenance": "provenance: synthetic verified=match",
+     "rep": 0
+    }
+   ]
+  },
+  "mlx_nax": {
+   "command": [
+    "python",
+    "scripts/bench_nax_decode_prefill.py",
+    "<model>"
+   ],
+   "decode_tok_s": 1.25,
+   "default_enabled": true,
+   "env_knobs": {},
+   "headline_rule": "median over rows (one per context)",
+   "host": {
+    "machine": "aarch64",
+    "placeholder": "mlx_nax-runner",
+    "release": "0.0.0-synthetic",
+    "system": "Linux"
+   },
+   "label": "mlx_nax",
+   "n_rows": 2,
+   "nax_verified": true,
+   "prefill_tok_s": 2.0,
+   "provenance": "provenance: synthetic verified=match harness=unknown",
+   "ran": true,
+   "rows": [
+    {
+     "ctx": 128,
+     "decode_tps": 1.0,
+     "device": "synthetic",
+     "driver": "synthetic",
+     "engine": "bench_nax_decode_prefill",
+     "generated": 128,
+     "icd": "synthetic",
+     "ids_sha256_16": "0000000000000000",
+     "loadavg_after": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "loadavg_before": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "nax_decode_dispatches": 0,
+     "nax_kernel_counts": {},
+     "nax_prefill_dispatches": 1,
+     "nax_verified": true,
+     "prefill_s": 53.5,
+     "prefill_tps": 2.0,
+     "prompt_tokens": 107,
+     "provenance": "provenance: synthetic verified=match",
+     "rep": 0
+    },
+    {
+     "ctx": 512,
+     "decode_tps": 1.5,
+     "device": "synthetic",
+     "driver": "synthetic",
+     "engine": "bench_nax_decode_prefill",
+     "generated": 128,
+     "icd": "synthetic",
+     "ids_sha256_16": "0000000000000000",
+     "loadavg_after": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "loadavg_before": [
+      0.0,
+      0.0,
+      0.0
+     ],
+     "nax_decode_dispatches": 0,
+     "nax_kernel_counts": {},
+     "nax_prefill_dispatches": 1,
+     "nax_verified": true,
+     "prefill_s": 53.5,
+     "prefill_tps": 2.0,
+     "prompt_tokens": 401,
+     "provenance": "provenance: synthetic verified=match",
+     "rep": 0
+    }
+   ]
+  }
+ },
+ "procedure": {
+  "ane": {
+   "ctx": [
+    128
+   ],
+   "reps": 1,
+   "seed": 0,
+   "temp": 0,
+   "tokens": 128,
+   "warmup_tokens": 4
+  },
+  "mlx_nax": {
+   "ctx": [
+    128
+   ],
+   "reps": 1,
+   "seed": 0,
+   "temp": 0,
+   "tokens": 128,
+   "warmup_tokens": 4
+  }
+ },
+ "schema": "omarchy-mlx/nax-ane-decode-prefill-receipt.v1",
+ "source_commit": "0000000000000000000000000000000000000000"
+}
