@@ -1,0 +1,100 @@
+name: MoE decode benchmark
+
+# Two jobs for tools/moe-decode-bench (live sparse-MoE decode benchmark):
+#
+#   unit          ubuntu-24.04. The offline tests and self-tests (no mlx),
+#                 then one drive of the live decode path on the upstream
+#                 CPU oracle (mlx[cpu] 0.32.4, the same wheel dflash2-tree
+#                 and collectors use). That drive checks the code path
+#                 (real generate_step, SwitchGLU, scripted tool calls),
+#                 not performance: its receipt is not gated on provenance
+#                 because the CPU wheel's libmlx.so carries no RECORD hash.
+#
+#   live-m-series macos-15 (macOS 15 Arm64, Apple Silicon). Installs
+#                 upstream mlx 0.32.4 + mlx-lm 0.31.3 from PyPI, runs one
+#                 32-expert fixture decode, gates the receipt with
+#                 validate_receipt.py --require-m-series (five fields,
+#                 tool_call_pass_rate 1.0, provenance match, Apple M
+#                 chip), and uploads the receipt as the run artifact.
+#
+# No model download in either job: the fixture is seeded random weights.
+
+on:
+  pull_request:
+    paths: &moe-paths
+      - 'tools/moe-decode-bench/**'
+      - 'tools/test_moe_decode_bench.py'
+      - 'scripts/mlx_provenance.py'
+      - 'scripts/caps_sim_guard.py'
+      - '.github/workflows/moe-decode-bench.yml'
+  push:
+    branches: [main]
+    paths: *moe-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Offline tests, self-tests (no mlx)
+        run: |
+          python -m pip install -q pytest
+          python -m pytest -q tools/test_moe_decode_bench.py
+          python tools/moe-decode-bench/moe_decode_bench.py --self-test
+          python tools/moe-decode-bench/validate_receipt.py --self-test
+      - name: Drive the live decode path on the upstream CPU oracle (code path only)
+        run: |
+          python -m pip install -q 'mlx[cpu]==0.32.4' 'mlx-lm==0.31.3'
+          python tools/moe-decode-bench/moe_decode_bench.py \
+            --out "$RUNNER_TEMP/moe-decode-cpu.json" --warmup 1 --rounds 2
+          python - "$RUNNER_TEMP/moe-decode-cpu.json" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          for k in ("ttft_ms", "decode_tok_s", "peak_vram_bytes", "peak_ram_bytes",
+                    "tool_call_pass_rate"):
+              assert isinstance(r[k], (int, float)) and r[k] > 0, (k, r[k])
+          assert r["decode_tokens"] == 64 and r["rounds"] == 2, r["decode_tokens"]
+          assert r["tool_call_pass_rate"] == 1.0 and r["tool_calls"]["passed"] == 4
+          assert all(c["violations"] == [] for c in r["tool_calls"]["cases"])
+          assert str(r["env"]["device"]).lower().startswith("device(cpu"), r["env"]["device"]
+          assert r["fixture"]["experts"] == 32 and r["fixture"]["top_k"] == 4
+          print("cpu code path ok: tool_call_pass_rate", r["tool_call_pass_rate"],
+                "decode_tokens", r["decode_tokens"])
+          PY
+
+  live-m-series:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Confirm the runner is Apple Silicon
+        run: |
+          [ "$(uname -m)" = "arm64" ] || { echo "runner is $(uname -m), not arm64"; exit 1; }
+          echo "chip: $(sysctl -n machdep.cpu.brand_string)"
+          sw_vers
+      - name: Install upstream MLX
+        run: python -m pip install -q 'mlx==0.32.4' 'mlx-lm==0.31.3'
+      - name: Live 32-expert decode run
+        run: |
+          python tools/moe-decode-bench/moe_decode_bench.py \
+            --out moe-decode-m-series.json --require-m-series
+      - name: Gate the receipt
+        run: |
+          python tools/moe-decode-bench/validate_receipt.py moe-decode-m-series.json \
+            --require-m-series --min-tool-pass 1.0
+      - uses: actions/upload-artifact@v4
+        with:
+          name: moe-decode-receipt
+          path: moe-decode-m-series.json
+          retention-days: 30
