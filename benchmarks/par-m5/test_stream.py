@@ -102,6 +102,19 @@ class StreamTest(unittest.TestCase):
         self.assertEqual(receipt["target_percent"], 98.8)
         self.assertEqual(receipt["macos_version"], "27.2.1")
 
+    def test_macos_rows_omit_the_empty_api_field(self):
+        # Mac Lab's macOS runner writes api with omitempty, so a STREAM row has
+        # no api key at all, while the Linux runner writes "api": null.
+        rows = json.loads((self.mac / "bench.json").read_text())
+        for row in rows:
+            del row["api"]
+        run.save(self.mac / "bench.json", rows)
+        receipt = json.loads(self.cli("score", 0))
+        self.assertEqual(receipt["ram_percent"], 98.8)
+        rows[0]["api"] = "stream"
+        run.save(self.mac / "bench.json", rows)
+        self.cli("score", 2)
+
     def test_exact_floor_and_rounded_miss(self):
         receipt = json.loads(self.cli("score", 0))
         self.assertEqual(receipt["ram_percent"], 98.8)
