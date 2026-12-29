@@ -26,6 +26,16 @@ jobs:
       - name: Compare the synthetic M5 Max receipt with all eight M4 targets
         run: python3 benchmarks/par-m5/parity_gate.py benchmarks/par-m5/fixtures/m5-max-parity.json
 
+  nvme-fio-receipt-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Grade the g41/m5-nvme-fio sequential and 4K random receipt
+        run: python3 benchmarks/par-m5/nvme.py score benchmarks/par-m5/fixtures/g41-m5-nvme-fio
+
   contract:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

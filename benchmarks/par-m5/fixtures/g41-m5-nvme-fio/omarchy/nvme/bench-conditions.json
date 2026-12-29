@@ -1,0 +1,8 @@
+{
+  "set": "bench-4",
+  "refused": null,
+  "on_ac": true,
+  "cpu_busy_percent": 2,
+  "backlight_percent": 50,
+  "power_profile": "balanced"
+}
