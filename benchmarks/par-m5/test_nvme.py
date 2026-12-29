@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,18 @@ import nvme
 import run
 
 CONDITIONS = {"on_ac": True, "cpu_busy_percent": 2, "backlight_percent": 50}
+ROOT = Path(__file__).resolve().parents[2]
+G41_FIXTURE = Path(__file__).resolve().parent / "fixtures/g41-m5-nvme-fio"
+
+
+def score_path(base):
+    return subprocess.run(
+        [sys.executable, nvme.__file__, "score", base],
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=10,
+    )
 
 
 def rows(rates):
@@ -55,16 +68,46 @@ class NVMeTest(unittest.TestCase):
             run.save(out / "bench.json", rows([1000, 1000, 100, 100]))
 
     def score(self, rc):
-        result = subprocess.run(
-            [sys.executable, nvme.__file__, "score", self.base],
-            text=True,
-            capture_output=True,
-            check=False,
-            timeout=10,
-        )
+        result = score_path(self.base)
         self.assertEqual(result.returncode, rc, result.stderr + result.stdout)
         self.assertNotIn("Traceback", result.stderr)
         return result.stdout
+
+    def test_checked_in_g41_fixture_passes_at_target(self):
+        result = score_path(G41_FIXTURE)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        for metric in nvme.METRICS:
+            self.assertIn(metric, result.stdout)
+        self.assertIn("PASS NVMe", result.stdout)
+        self.assertIn("target=112.3%", result.stdout)
+
+    def test_ci_job_scores_the_checked_in_g41_receipt(self):
+        workflow = (ROOT / ".github/workflows/par-m5.yml").read_text()
+        self.assertIn("nvme-fio-receipt-gate:", workflow)
+        self.assertIn(
+            "python3 benchmarks/par-m5/nvme.py score "
+            "benchmarks/par-m5/fixtures/g41-m5-nvme-fio",
+            workflow,
+        )
+
+    def test_g41_fixture_fails_below_target_for_sequential_and_4k_random(self):
+        cases = {
+            "fio-seq-read": 1122.999999,
+            "fio-rand-read-4k": 112.29999999,
+        }
+        for metric, below in cases.items():
+            with self.subTest(metric=metric):
+                copy = self.base / f"fixture-{metric}"
+                shutil.copytree(G41_FIXTURE, copy)
+                receipt = copy / "omarchy/nvme/bench.json"
+                rows = json.loads(receipt.read_text())
+                next(row for row in rows if row["metric"] == metric)["value"] = below
+                receipt.write_text(json.dumps(rows))
+                result = score_path(copy)
+                self.assertEqual(
+                    result.returncode, 1, result.stderr + result.stdout
+                )
+                self.assertIn("FAIL NVMe", result.stdout)
 
     def test_equality_and_unrounded_miss(self):
         for rate, expected in [(112.3, 0), (112.29999999, 1)]:

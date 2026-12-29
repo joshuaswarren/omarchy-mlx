@@ -1,0 +1,42 @@
+[
+  {
+    "metric": "fio-seq-read",
+    "value": 1123,
+    "unit": "MB/s",
+    "version": "3.43",
+    "set": "bench-4",
+    "category": "Storage",
+    "higher_is_better": true,
+    "reason": null
+  },
+  {
+    "metric": "fio-seq-write",
+    "value": 1123,
+    "unit": "MB/s",
+    "version": "3.43",
+    "set": "bench-4",
+    "category": "Storage",
+    "higher_is_better": true,
+    "reason": null
+  },
+  {
+    "metric": "fio-rand-read-4k",
+    "value": 112.3,
+    "unit": "kIOPS",
+    "version": "3.43",
+    "set": "bench-4",
+    "category": "Storage",
+    "higher_is_better": true,
+    "reason": null
+  },
+  {
+    "metric": "fio-rand-write-4k",
+    "value": 112.3,
+    "unit": "kIOPS",
+    "version": "3.43",
+    "set": "bench-4",
+    "category": "Storage",
+    "higher_is_better": true,
+    "reason": null
+  }
+]
