@@ -175,6 +175,15 @@ bool external_topology(const std::filesystem::path& device_path) {
         read_text(path / "removable") == "removable") {
       return true;
     }
+    // Apple Silicon USB4: the kernel exposes no external_facing/removable
+    // attributes, but a PCI device whose ancestry passes through the
+    // thunderbolt controller driver (thunderbolt-apple-acio) is behind the
+    // USB4 tunnel by construction.
+    const auto driver = std::filesystem::read_symlink(path / "driver", ec);
+    if (!ec && driver.filename().string().find("thunderbolt") !=
+                   std::string::npos) {
+      return true;
+    }
     const auto parent = path.parent_path();
     if (parent == path || parent.empty() || parent == path.root_path()) {
       break;
@@ -219,6 +228,21 @@ std::vector<SysfsGpu> scan_sysfs(
   if (!std::filesystem::exists(drm_root, ec)) {
     return rows;
   }
+  // Compute-capable GPUs expose a render node; display-only DRM devices
+  // (apple-drm, simpledrm framebuffers) do not. When any render node
+  // exists, cards without one are not GPUs for pooling purposes.
+  std::vector<std::string> render_devices;
+  for (const auto& entry : std::filesystem::directory_iterator(drm_root, ec)) {
+    const std::string name = entry.path().filename().string();
+    if (name.rfind("renderD", 0) != 0) {
+      continue;
+    }
+    const auto canonical =
+        std::filesystem::canonical(entry.path() / "device", ec);
+    if (!ec) {
+      render_devices.push_back(canonical.string());
+    }
+  }
   for (const auto& entry : std::filesystem::directory_iterator(drm_root, ec)) {
     if (ec || !card_directory(entry.path())) {
       continue;
@@ -226,6 +250,14 @@ std::vector<SysfsGpu> scan_sysfs(
     const auto device_path = entry.path() / "device";
     if (!std::filesystem::exists(device_path, ec)) {
       continue;
+    }
+    if (!render_devices.empty()) {
+      const auto canonical = std::filesystem::canonical(device_path, ec);
+      if (!ec &&
+          std::find(render_devices.begin(), render_devices.end(),
+                    canonical.string()) == render_devices.end()) {
+        continue;
+      }
     }
     SysfsGpu row;
     row.vendor_id = read_hex_file(device_path / "vendor");
@@ -500,7 +532,11 @@ std::vector<InventoryDevice> scan_vulkan(std::vector<std::string>& warnings) {
     device.vulkan_device_uuid = uuid_string(ids.deviceUUID);
     device.vulkan_api_version = vulkan_version_string(props.properties.apiVersion);
     device.vulkan_available = true;
-    device.unified_memory = usage.unified_memory;
+    // UMA is a hardware property of integrated GPUs. A discrete card with
+    // a host-visible BAR window still has its own VRAM, so the raw
+    // memory-layout overlap in usage.unified_memory is not reported here.
+    device.unified_memory =
+        props.properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;
     device.unified_memory_known = true;
     device.vram_capacity_bytes = usage.capacity_bytes;
     device.vram_used_bytes = usage.used_bytes;
