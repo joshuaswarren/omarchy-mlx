@@ -159,6 +159,7 @@ cases = [
     ("q4_g64_m257_n192", 0, 257, 256, 192, 4, 64, 101, False),
     ("q4_g32_m129_n256", 0, 129, 128, 256, 4, 32, 102, False),
     ("q4_g128_m65_n512", 0, 65, 256, 512, 4, 128, 103, False),
+    ("q4_g128_b2_m129_n131", 2, 129, 384, 131, 4, 128, 110, False),
     ("q8_g64_m257_n192", 0, 257, 256, 192, 8, 64, 104, False),
     ("q8_g32_m129_n256", 0, 129, 128, 256, 8, 32, 105, False),
     ("q8_g128_m65_n512", 0, 65, 256, 512, 8, 128, 106, False),
@@ -168,7 +169,7 @@ cases = [
 ]
 out = {}
 for name, *args in cases:
-    if mode == "trace" and name not in ("q4_g64_m257_n192", "q8_g64_m257_n192", "q4_misalign_w"):
+    if mode == "trace" and not name.startswith(("q4_", "q8_g64_m257_n192")):
         continue
     if mode == "trace":
         print(f"CASE {name}", file=sys.stderr, flush=True)
@@ -213,10 +214,13 @@ if mode == "parity":
         if v1_id not in off_map.get("q4_g64_m257_n192", []):
             self.skipTest("device does not reach QmmPrefillCoopmat16NaxF16")
 
-        self.assertTrue(
-            any(kid in v2_q4_ids for kid in on_map["q4_g64_m257_n192"]),
-            on_map["q4_g64_m257_n192"],
-        )
+        for name in (
+            "q4_g32_m129_n256",
+            "q4_g64_m257_n192",
+            "q4_g128_m65_n512",
+            "q4_g128_b2_m129_n131",
+        ):
+            self.assertTrue(any(kid in v2_q4_ids for kid in on_map[name]), (name, on_map[name]))
         self.assertIn(v2_q8_id, on_map["q8_g64_m257_n192"])
         # Misaligned w (rhs_offset=1) must fall back cleanly to V1 (never dispatch V2 with unaligned uvec2 reads)
         self.assertIn(v1_id, on_map["q4_misalign_w"])
