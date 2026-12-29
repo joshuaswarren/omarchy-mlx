@@ -1,0 +1,90 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "e86fa2391a694ade1c20a6e637dc16108c5d729b2bc894a9496c5612c27a4965",
+  "note": "Mesa 22.3.6 lavapipe, llvmpipe (LLVM 15.0.6, 1024 bits) subgroup=32 driver=0.0.1. glslc -O --target-env=vulkan1.2 -DHD=128 -DBK_KEYS=128. Two fresh Vulkan dispatches. All output bytes match the reference and repeat. Samples span nonzero entries. Eight blocks, dimension 128, partials i%17-8, equal log maxima 0 and unit denominators. FP64 mean over blocks rounded to BF16.",
+  "elements": 128,
+  "output_sha256": "1f2ed94e1feedef6795d07fbf021c8d59f15656e71e755015295c1e52d9279ba",
+  "observations": [
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "bf16",
+      "candidate": [
+        -2.0,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5
+      ],
+      "reference": [
+        -2.0,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5
+      ]
+    },
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "bf16",
+      "candidate": [
+        -2.0,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5
+      ],
+      "reference": [
+        -2.0,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5,
+        -0.875,
+        -2.5
+      ]
+    }
+  ]
+}
