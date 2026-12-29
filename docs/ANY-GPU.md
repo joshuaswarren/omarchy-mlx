@@ -158,6 +158,14 @@ VK_DRIVER_FILES=/usr/share/vulkan/icd.d/<driver>_icd.json \
   /usr/share/vulkan/icd.d/` lists yours. The loader default is fine
   when only one driver is installed.
 - More than one GPU: `MLX_OMARCHY_DEVICE_INDEX=<n>` picks the device.
+  `mlx-omarchy-info --list-devices` (or `--json`) lists every local GPU,
+  including eGPUs, with PCI and Vulkan device IDs, VRAM capacity, and
+  current load where the operating system exposes it: driver sysfs busy
+  and memory counters, plus `nvidia-smi` for NVIDIA cards. The
+  inventory sorts discrete GPUs first, mirroring the backend's device
+  ordering, but its index is an inventory position, not a promise about
+  which device MLX selects; the PCI bus address and Vulkan device UUID
+  are the stable identifiers for pooling.
 - With several drivers installed, name one with `VK_DRIVER_FILES` so
   the suite measures the device you mean.
 - The fused masked batch-2 decode route is on by default;
