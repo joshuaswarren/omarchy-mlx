@@ -701,9 +701,16 @@ class DictationTranscriber:
         self._carry_shape(cell)
 
         fused = {"frame": None, "state": None, "tok": None, "dur": None}
-        spec = self._SpeculativeJointWindow(
-            vocab_size=self._joint_vocab, joint_out=self._joint_out)
         frame_holder = [0]
+        spec_holder = [None]
+
+        def spec():
+            # Built on first callback use: transcriber stubs that inject
+            # _tdt_decode never run the callbacks and have no _start attrs.
+            if spec_holder[0] is None:
+                spec_holder[0] = self._SpeculativeJointWindow(
+                    vocab_size=self._joint_vocab, joint_out=self._joint_out)
+            return spec_holder[0]
 
         def decoder_callback(token_id, current_hidden, current_cell):
             if self._cancelled(cancel):
@@ -722,7 +729,7 @@ class DictationTranscriber:
             # The same submit already evaluated the joint head for the
             # next spec_frames positions against this state: publish so
             # frame-entry joints skip their own submit.
-            spec.publish(frame_holder[0] + 1, dec_state, window)
+            spec().publish(frame_holder[0] + 1, dec_state, window)
             return self._DecoderStep(
                 dec_state,
                 state_out[640:1920].reshape(2, 1, 640),
@@ -735,7 +742,7 @@ class DictationTranscriber:
             frame_holder[0] = frame_index
             if fused["frame"] == frame_index and fused["state"] is decoder_state:
                 return self._JointDecision(fused["tok"], fused["dur"])
-            decision = spec.decision(frame_index, decoder_state)
+            decision = spec().decision(frame_index, decoder_state)
             if decision is not None:
                 return decision
             state_out, tok, dur, _, _, window = self._run_step(
@@ -744,7 +751,7 @@ class DictationTranscriber:
                 spec_frames=self._spec_frames, spec_valid=decode_frames,
             )
             mx.eval(state_out)
-            spec.publish(frame_index + 1, decoder_state, window)
+            spec().publish(frame_index + 1, decoder_state, window)
             return self._JointDecision(tok, dur)
 
         tdt = self._tdt_decode(
