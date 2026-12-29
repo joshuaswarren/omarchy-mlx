@@ -253,6 +253,7 @@ def _load_vendored_qwen4_layers():
 
     base.BaseModelArgs = BaseModelArgs
     base.scaled_dot_product_attention = lambda *a, **k: None
+    base.quantized_scaled_dot_product_attention = base.scaled_dot_product_attention
     switch = types.ModuleType("mlx_lm.models.switch_layers")
     switch.SwitchGLU = type("SwitchGLU", (), {})
     gated = types.ModuleType("mlx_lm.models.gated_delta")
