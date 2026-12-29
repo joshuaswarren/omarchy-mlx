@@ -1,0 +1,57 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -715,4 +715,6 @@
+                             current_tokenizer, request, args
+                         )
++                        if not prompt:
++                            raise ValueError("empty_prompt")
+                     except Exception as e:
+                         rqueue.put(e)
+@@ -749,14 +751,21 @@
+                     )
++                    # Both pins prepare a single row before appending it.
++                    # Publish the context only after insertion succeeds.
++                    try:
++                        (uid,) = batch_generator.insert_segments(
++                            segments=[segments],
++                            max_tokens=[args.max_tokens],
++                            caches=[cache],
++                            all_tokens=[prompt[:prompt_cache_count]],
++                            samplers=[_make_sampler(args, current_tokenizer)],
++                            logits_processors=[_make_logits_processors(args)],
++                            stop_sequences=[stop_sequences],
++                        )
++                    except Exception as error:
++                        del cache
++                        logging.error("Batch insertion failed: %s", type(error).__name__)
++                        rqueue.put(RuntimeError("generation_failed"))
++                        continue
+                     rqueue.put(ctx)
+-
+-                    (uid,) = batch_generator.insert_segments(
+-                        segments=[segments],
+-                        max_tokens=[args.max_tokens],
+-                        caches=[cache],
+-                        all_tokens=[prompt[:prompt_cache_count]],
+-                        samplers=[_make_sampler(args, current_tokenizer)],
+-                        logits_processors=[_make_logits_processors(args)],
+-                        stop_sequences=[stop_sequences],
+-                    )
+                     batch_results[uid] = {
+                         "ctx": ctx,
+@@ -968,4 +977,7 @@
+             # Prepare the prompt and state machine
+             prompt, _, _, initial_state = self._tokenize(tokenizer, request, args)
++            if not prompt:
++                rqueue.put(ValueError("empty_prompt"))
++                return
+             stop_sequences, text_sm = self._make_state_machine(
+                 self.model_provider.model_key,
+@@ -1494,5 +1506,6 @@
+                 self._send_generation_error()
+                 return
+-            self._set_completion_headers(404)
++            empty = isinstance(e, ValueError) and str(e) == "empty_prompt"
++            self._set_completion_headers(400 if empty else 404)
+             self.end_headers()
+             self.wfile.write(json.dumps({"error": str(e)}).encode())
