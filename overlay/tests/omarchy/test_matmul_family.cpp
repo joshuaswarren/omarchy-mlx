@@ -35,6 +35,7 @@
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/gather_tile_policy.h"
 #include "mlx/backend/omarchy/matmul_direct_select.h"
+#include "mlx/backend/omarchy/sdpa_prefill_select.h"
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
 #include "mlx/device.h"
 #include "mlx/fast.h"
