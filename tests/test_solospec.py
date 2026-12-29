@@ -435,6 +435,44 @@ class FuseSpecTest(unittest.TestCase):
                 self.assertEqual(got.tokens, want_sampled, (build.__name__, policy))
             adapter.detach()
 
+    def test_only_carried_rows_reach_draft_softmax(self):
+        model = _echo_model()
+        adapter = SoloSpecAdapter.load(_adapter_dir(gain=0.0)).attach(model)
+        prefix = mx.array([4, 8, 15], dtype=mx.int32)
+        shapes, confidences = [], []
+        softmax = mx.softmax
+
+        def record(x, *args, **kwargs):
+            if x.ndim == 2 and x.shape[1] == VOCAB:
+                shapes.append(x.shape)
+            return softmax(x, *args, **kwargs)
+
+        def policy(confidence):
+            confidences.append(confidence)
+            return WIDTH
+
+        with mock.patch.object(mx, "softmax", record):
+            got = decode(model, _NoStop(), prefix, adapter, width=WIDTH,
+                         max_new_tokens=1 + WIDTH, fused=True, prefix_policy=policy)
+        self.assertEqual([len(r.proposal) for r in got.rounds], [1, WIDTH])
+        self.assertEqual(shapes, [(WIDTH - 1, VOCAB)])
+        self.assertEqual([len(c) for c in confidences], [0, WIDTH - 1])
+
+    def test_fixed_prefix_skips_confidence_reduction(self):
+        model = _echo_model()
+        adapter = SoloSpecAdapter.load(_adapter_dir(gain=0.0)).attach(model)
+        prefix = mx.array([4, 8, 15], dtype=mx.int32)
+        reduce_max = mx.max
+
+        def check(x, *args, **kwargs):
+            self.assertFalse(x.ndim == 2 and x.shape[1] == VOCAB)
+            return reduce_max(x, *args, **kwargs)
+
+        with mock.patch.object(mx, "max", check):
+            got = decode(model, _NoStop(), prefix, adapter, width=WIDTH,
+                         max_new_tokens=1 + WIDTH, fused=True, prefix_policy=WIDTH)
+        self.assertEqual([r.prefix for r in got.rounds], [1, WIDTH])
+
     def test_accepted_blocks_carry_into_the_next_round(self):
         """A drafter that agrees with the base: a hit on the predicted prefix makes the block the
         next proposal, and a short prefix still hands over the rows past the accepted position."""
