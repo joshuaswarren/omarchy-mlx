@@ -143,6 +143,7 @@ SERIES_PATCHES=(
   mlx-lm-maya.patch
   mlx-lm-gpu-suffix.patch
   mlx-lm-trackk-kv.patch
+  mlx-lm-rotating-quantized-state.patch
   mlx-lm-batch-kv-compress.patch
   mlx-lm-sealkv-prokv.patch
   mlx-lm-server-consumer-detokenize.patch
@@ -922,6 +923,8 @@ apply mlx-lm-trackk-kv.patch
 # BatchGenerator so excess 32K requests queue gracefully instead of failing
 # the batch with generation_failed. 0.32 series only.
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  # Include the window cursor and quantization settings in 0.32 checkpoints.
+  apply mlx-lm-rotating-quantized-state.patch
   apply mlx-lm-batch-kv-compress.patch
 else
   echo "batch-kv-compress: 0.32 series only; skipped on $SERIES"
