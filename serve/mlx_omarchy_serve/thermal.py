@@ -69,6 +69,31 @@ SUSTAINED_SECONDS = 5.0
 # that counted readings would see a burst of identical events.
 THERMAL_PRESSURE_EVENT = "thermal_pressure"
 
+# Discrete governor states over the same headroom reading, and the fraction of
+# the admitted decode batch each admits as concurrent agent slots. ``nominal``
+# keeps the launched concurrency, ``throttled`` keeps the governor's half-cut
+# (BATCH_KEEP), and ``critical`` admits one slot: the last stretch of headroom
+# before the die reaches PRESSURE_CRITICAL_C. These names line up with the
+# sustained event's ``nominal`` / ``sustained`` pair: nominal is exactly not
+# hot, and throttled and critical are both the hot (over-threshold)
+# condition, critical being its most restricted point. Hot includes the
+# hysteresis band (HYSTERESIS under the threshold) the governor stands down
+# through, so the state does not release while the loop still queues and
+# halves the prefill: a die sitting on the threshold cannot flip the state,
+# the decode batch, or the ceiling back and forth.
+STATE_NOMINAL = "nominal"
+STATE_THROTTLED = "throttled"
+STATE_CRITICAL = "critical"
+GOVERNOR_STATES = (STATE_NOMINAL, STATE_THROTTLED, STATE_CRITICAL)
+# Above this headroom fraction the die is in its last stretch before the
+# throttle point (0.95 is 93.25 C on the 60..95 C model, the last 1.75 C).
+# Deliberately not inside the ordinary hot band: the tests' "hot" reading is
+# 0.9, and ``critical`` must not fire on it.
+PRESSURE_STRESS = 0.95
+# The floor is one slot, so a ceiling is never zero while the server is up.
+MIN_AGENT_SLOTS = 1
+AGENT_SLOT_KEEP = {STATE_NOMINAL: 1.0, STATE_THROTTLED: BATCH_KEEP, STATE_CRITICAL: 0.0}
+
 
 @dataclass(frozen=True)
 class ThermalSample:
@@ -151,6 +176,47 @@ def batch_cap(size: int) -> int:
     return max(MIN_BATCH_SIZE, int(size * BATCH_KEEP))
 
 
+def governor_state(sample_pressure: float, *, hot: bool = False) -> str:
+    """The discrete governor state for one reading.
+
+    ``critical`` above ``PRESSURE_STRESS``; ``throttled`` above the
+    reduction threshold, and anywhere in the hysteresis band under it while
+    the governor is still ``hot``; ``nominal`` otherwise. ``hot`` is the
+    governor's own hot flag (a decision's ``queueing``), which already
+    carries the hysteresis that keeps a die on the threshold from flipping
+    the batch back and forth. With it the state is a pure function of the
+    fields a decision holds, so a decision's state always matches its own
+    sizes and cannot disagree with them; nothing here keeps a second
+    history. Without it (a cold governor, or a bare reading) a reading in
+    the band is ``nominal``, because nothing is being cut.
+    """
+    if sample_pressure > PRESSURE_STRESS:
+        return STATE_CRITICAL
+    if hot or sample_pressure > PRESSURE_THRESHOLD:
+        return STATE_THROTTLED
+    return STATE_NOMINAL
+
+
+def agent_slot_ceiling(state: str, admitted_slots: int | None,
+                       minimum: int = MIN_AGENT_SLOTS) -> int | None:
+    """The maximum number of concurrent agent slots ``state`` admits.
+
+    ``admitted_slots`` is the decode batch the server was launched with;
+    None (nothing admitted, or a stub) yields None rather than a guess. The
+    result never exceeds the admitted batch and never falls under one slot
+    while the server is up. Throttled is exactly the governor's half-cut, so
+    the ceiling and the batch the loop runs agree at every admitted size.
+    """
+    if state not in AGENT_SLOT_KEEP:
+        raise ValueError(f"unknown governor state {state!r}; expected one of {GOVERNOR_STATES}")
+    if admitted_slots is None:
+        return None
+    if admitted_slots < 1:
+        raise ValueError(f"admitted_slots must be positive, got {admitted_slots}")
+    keep = AGENT_SLOT_KEEP[state]
+    return max(minimum, min(admitted_slots, int(admitted_slots * keep)))
+
+
 @dataclass(frozen=True)
 class GovernorDecision:
     """What the batch runs with for the reading it was made from.
@@ -171,6 +237,32 @@ class GovernorDecision:
     queueing: bool
     sample: ThermalSample
     admitted_batch_size: int | None = None
+
+    @property
+    def state(self) -> str:
+        """The discrete thermal governor state: ``nominal``,
+        ``throttled`` or ``critical``.
+
+        Derived from this decision's own reading and ``queueing`` (the
+        governor's hot flag), so it always agrees with the sizes the loop
+        is asked to run, including in the hysteresis band, where a cooling
+        die is still cut. ``throttled`` names the half-cut the governor
+        makes; ``critical`` is the last of the headroom before the die
+        reaches ``PRESSURE_CRITICAL_C``. It is the state the agent-slot
+        ceiling is computed from."""
+        return governor_state(self.sample.pressure, hot=self.queueing)
+
+    @property
+    def max_agent_slots(self) -> int | None:
+        """The concurrent agent-slot ceiling this decision admits.
+
+        The number a consumer (a scheduler, NeuralSplice's admission gate,
+        a supervisor) uses to decide how much work this host takes right
+        now. It is the admitted decode batch scaled by the state's keep
+        fraction, floored at one slot and capped at the admitted batch;
+        None when no batch was ever admitted, because a ceiling with no
+        batch behind it would be a guess."""
+        return agent_slot_ceiling(self.state, self.admitted_batch_size)
 
     @property
     def batch_size_multiplier(self) -> float:
@@ -344,8 +436,15 @@ class BatchGovernor:
                                     admitted["prefill_step"], False, reading,
                                     admitted["batch_size"])
         step = admitted["prefill_step"]
+        # The decode batch the loop admits is the agent-slot ceiling itself, so
+        # the number a consumer reads is the number the loop enforces. That is
+        # the governor's half-cut in the throttled band (and through the
+        # hysteresis band while hot) and one slot in critical; the prefill
+        # batch and chunk keep the half-cut throughout.
+        slots = agent_slot_ceiling(governor_state(reading.pressure, hot=hot),
+                                   admitted["batch_size"])
         return GovernorDecision(
-            None if admitted["batch_size"] is None else batch_cap(admitted["batch_size"]),
+            slots,
             None if admitted["prefill_batch_size"] is None
             else batch_cap(admitted["prefill_batch_size"]),
             None if step is None else half_step(step),
