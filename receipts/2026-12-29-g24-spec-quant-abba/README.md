@@ -83,6 +83,37 @@ Parity of B against A's 128-token BF16 reference:
 
 Result JSON sha256 `d3f33db39d2915fbda9c3ba23be832f70b7ddf9df91ddef35436b440d90228af`.
 
+## Artifacts B and C — fresh wheel from this branch, drift-contaminated
+
+A wheel built from this branch's tree on jw16 (`mlx_omarchy-0.34.0.dev202612291453+2de145dafb-cp314-cp314-linux_aarch64.whl`,
+sha256 `fb3ea04692f47e36755b8d0a4a27ce2a5ed318c9156a1990ea93b8ae63be2ca0`, bundle gate passed, `verified=match`)
+runs arm B with the **DFlash2 custom kernels ON** (117 drafter calls per B leg, 8 of 128 tokens from drafts) and
+reproduces artifact A's parity (teacher-forced top-1 0.750, logit cosine 0.98102, prefix match 6 of 128).
+
+**Its absolute rates are not valid.** In both arms the legs decay monotonically by about 40 percent over the
+eight-minute run, and arm A's first leg is already half of artifact A's rate:
+
+| Cycle | A | B | B | A |
+|---|---:|---:|---:|---:|
+| kernels on | 8.80 | 7.80, 7.66 | | 7.74 |
+| | 7.70 | 6.49, 6.27 | | 7.04 |
+| | 6.82 | 5.41, 5.20 | | 6.21 |
+| | 6.06 | 4.63, 4.49 | | 5.51 |
+| | 5.44 | 4.03, 3.93 | | 5.13 |
+| kernels off (discriminator) | 8.94 | 7.75, 7.60 | | 8.03 |
+| | 7.73 | 6.56, 6.27 | | 7.14 |
+| | 7.12 | 5.63, 5.20 | | 6.28 |
+| | 6.28 | 4.56, 4.51 | | 5.45 |
+| | 5.49 | 3.98, 3.86 | | 5.13 |
+
+CPU zones (69-84 degC) and the competing processes were the same as artifact A. The kernels-off run on the same
+wheel reproduces the decay leg for leg, so the cause is the wheel, not the DFlash2 kernels; the Nov 22 wheel ran the
+identical script twice as fast with no decay. Paired ratios only, drift stated: kernels on B/A 0.842 [0.701, 1.007],
+kernels off B/A 0.827. The bootstrap CIs assume independent legs and do not cover this drift. Which of the four
+Vulkan commits between the two wheels (or the ICD each selects: system `asahi_icd` for the fresh wheel, the
+omarchy-mlx package's `honeykrisp_icd` for the Nov 22 wheel) produces the slowdown is the next discriminator, for
+the perf lane: arm A alone on the fresh wheel for eight minutes.
+
 ## Reading it
 
 On this random target the combined path costs about 40 percent per token while only 7 percent
@@ -98,4 +129,6 @@ arms. All of this is inference from one run on a loaded host.
 - `result-qualify-wheel.json` — artifact A, the full harness output.
 - `run-qualify-wheel.stdout` — artifact A transcript (pre-flight, thermal zones, legs, rc).
 - `run-kernels-refused.stdout` — the kernels-on refusal on the same wheel.
+- `result-fresh-wheel-kernels-on.json`, `run-fresh-wheel-kernels-on.stdout` — artifact B.
+- `result-fresh-wheel-kernels-off.json`, `run-fresh-wheel-kernels-off.stdout` — artifact C, the discriminator.
 - `SHA256SUMS`.
