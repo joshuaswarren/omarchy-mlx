@@ -7399,9 +7399,9 @@ TEST_CASE("fused add+rmsnorm pair matches composed path bit-exactly") {
   Stream stream = gpu_stream();
   enable_fusion();
   set_compile_mode(CompileMode::disabled);
-  // Widths: 2048 exercises the register path (the M2 decode rows),
-  // 512 the strided fallback; rows > 1 exercises the row loop.
-  for (Shape shape : {Shape{1, 2048}, Shape{1, 512}, Shape{2, 2048}}) {
+  // Strided Apple row, composed fallback, and all three register widths.
+  for (Shape shape : {Shape{4, 256}, Shape{1, 512}, Shape{1, 2048},
+                      Shape{2, 2048}, Shape{1, 2560}, Shape{1, 4096}}) {
     // Materialize x, r, w ONCE per shape so the baseline and candidate
     // graphs consume the identical tensors (w8E review of #944: fresh
     // random::normal inside forward() gave the two arms different
@@ -7417,10 +7417,20 @@ TEST_CASE("fused add+rmsnorm pair matches composed path bit-exactly") {
         bfloat16, stream);
     eval({x, r, w});
     sync_stream(stream);
+    std::vector<QuantizedLinear> qkv;
+    if (shape == Shape{1, 2048}) {
+      for (int n : {256, 128, 128}) {
+        qkv.push_back(make_linear(n, shape.back(), bfloat16, stream));
+      }
+    }
     auto forward = [&]() {
       array h = add(x, r, stream);
       array out = fast::rms_norm(h, w, 1e-5, stream);
-      return std::vector<array>{h, out};
+      std::vector<array> outputs{h, out};
+      for (const auto& projection : qkv) {
+        outputs.push_back(project(out, projection, stream));
+      }
+      return outputs;
     };
     auto run = [&]() {
       auto outs = forward();
@@ -7449,16 +7459,17 @@ TEST_CASE("fused add+rmsnorm pair matches composed path bit-exactly") {
     uint64_t fused = counters().vk_compute_dispatches.load() - before;
 
     INFO("shape ", shape, " per_node ", per_node, " fused ", fused);
-    if (fused < per_node) {
-      // The device passed the apple gate and the fold fired: exactly
-      // one dispatch saved per pair. On devices the gate refuses the
-      // counts match and this branch is skipped; bit-exactness below
-      // holds either way.
+    // On Apple the default 2048-wide QKV case must exercise the fused shader.
+    const auto& caps = omarchy::get_command_encoder(stream).device().capabilities();
+    const bool expect_pair = !qkv.empty() && omarchy::is_apple_driver_id(caps.driver_id) &&
+        std::getenv("MLX_OMARCHY_NORM_APPLE") == nullptr;
+    if (expect_pair || fused != per_node) {
       CHECK_EQ(fused, per_node - 1);
     }
     for (size_t i = 0; i < baseline.size(); ++i) {
       INFO("output ", i);
-      expect_bit_exact(baseline[i], candidate[i], stream);
+      expect_bit_exact(
+          view(baseline[i], uint16, stream), view(candidate[i], uint16, stream), stream);
     }
   }
   unsetenv("MLX_OMARCHY_ADD_NORM_FUSE");

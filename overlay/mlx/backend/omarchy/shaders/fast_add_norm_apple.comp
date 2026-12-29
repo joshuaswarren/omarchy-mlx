@@ -147,16 +147,9 @@ void main() {
       s_partial[sub_id] = sub_partial;
     }
     barrier();
-    float total;
-    if (sub_id == 0u) {
-      float v = (lane < 8u) ? s_partial[lane] : 0.0;
-      total = subgroupAdd(v);
-      if (lane == 0u) {
-        s_partial[0] = total;
-      }
-    }
-    barrier();
-    float mean_square = s_partial[0] / float(row_length);
+    // Each subgroup finishes the same tree; no shared total to publish.
+    float total = subgroupAdd(lane < 8u ? s_partial[lane] : 0.0);
+    float mean_square = total / float(row_length);
     float norm = inversesqrt(mean_square + eps);
     bool unit_off = (params.flags & 16u) != 0u;
 
@@ -225,6 +218,9 @@ void main() {
             STORE_VALUE(result);
       }
     }
-    barrier();
+    // Protect the partials only if this workgroup will overwrite them.
+    if (row + gl_NumWorkGroups.x < params.output_size) {
+      barrier();
+    }
   }
 }
