@@ -59,6 +59,10 @@ class PairError(RuntimeError):
     """A named pair refusal (qualification, memory, artifacts, state)."""
 
 
+class _NoContextFits(PairError):
+    """A fresh chat worker would exceed the available memory at any context."""
+
+
 # ------------------------------------------------------------------ sizing
 
 def _opt_int(value, field: str) -> int | None:
@@ -127,7 +131,7 @@ def admissible_context(chat_entry: dict, *, other_bytes: int, preference: str,
     memory_bound = largest_fitting(catalog.MAX_CONTEXT_TOKENS)
     if memory_bound is None:
         need = chat_estimate(chat_entry, catalog.MIN_CONTEXT_TOKENS).total
-        raise PairError(
+        raise _NoContextFits(
             "memory: even a minimum context does not fit "
             f"(need {need} bytes for chat + {other_bytes} for the rest of the "
             f"pair + {reserve} desktop reserve; {available} available)")
@@ -1780,9 +1784,15 @@ class PairManager:
             else:
                 decision_remaining = decision_bytes
             available = self._available_bytes()
-            sizing = self._admissible(chat, other_bytes=decision_remaining,
-                                      preference=prepared["preference"],
-                                      available_bytes=available)
+            try:
+                sizing = self._admissible(chat, other_bytes=decision_remaining,
+                                          preference=prepared["preference"],
+                                          available_bytes=available)
+            except _NoContextFits as exc:
+                # The running worker can still serve its already admitted cap.
+                return {"ok": False, "changed": False, "reason": "memory",
+                        "error": str(exc), "context_tokens": current,
+                        "requested": required_tokens}
             if required_tokens > sizing["context_tokens"]:
                 return {"ok": False, "changed": False,
                         "reason": sizing["binding"], "limits": sizing["limits"],

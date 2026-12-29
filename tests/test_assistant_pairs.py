@@ -1725,6 +1725,28 @@ class PairManagerTests(BasePairTest):
         result = self.manager.ensure_context(40)
         self.assertEqual(result, {"ok": True, "changed": False,
                                   "context_tokens": 4096, "requested": 40})
+
+    def test_ensure_context_refuses_growth_when_minimum_no_longer_fits(self):
+        self.manager._state = "ready"
+        self.manager._prepared = {
+            "preference": "balanced", "pair_id": "quality",
+            "chat_id": CHAT_BIG_ID, "decision_id": DECISION_ID,
+            "decision_path": self.make_converted_laya(), "max_questions": 8,
+        }
+        self.manager._context_tokens = 4096
+        # A fresh worker would no longer fit. The coordinator can still
+        # shorten an automatic reply to use the already admitted context.
+        self.manager._available_bytes_override = 16 * GiB
+        with mock.patch.object(budget, "resize_reservation") as resize:
+            result = self.manager.ensure_context(5120)
+        resize.assert_not_called()
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["changed"])
+        self.assertEqual(result["reason"], "memory")
+        self.assertEqual(result["requested"], 5120)
+        self.assertEqual(result["context_tokens"], 4096)
+        self.assertTrue(self.manager.ensure_context(4096)["ok"])
+
     def test_ensure_context_over_admissible_refused_and_cap_retained(self):
         self.make_chat_snapshot(CHAT_SMALL_ID)
         self.make_converted_laya()
