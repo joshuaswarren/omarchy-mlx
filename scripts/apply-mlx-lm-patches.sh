@@ -96,7 +96,6 @@ SERIES_PATCHES=(
   mlx-lm-prefill-step-memory.patch
   mlx-lm-fence-step-cap.patch
   mlx-lm-kv-presize.patch
-  mlx-lm-batch-prefill-cap.patch
   mlx-lm-speculative-verify.patch
   mlx-lm-dspark-serve-ids.patch
   mlx-lm-gdn-verify-seq.patch
@@ -147,6 +146,7 @@ SERIES_PATCHES=(
   mlx-lm-rotating-quantized-state.patch
   mlx-lm-batch-kv-compress.patch
   mlx-lm-kv-precision-boundary.patch
+  mlx-lm-batch-prefill-cap.patch
   mlx-lm-sealkv-prokv.patch
   mlx-lm-server-consumer-detokenize.patch
   mlx-lm-batch-rotating-kv.patch
@@ -512,7 +512,9 @@ apply mlx-lm-kv-presize.patch
 # per-request mx.array), and an unset step is stripped before
 # speculative_generate_step, which needs an int. Off the omarchy build
 # headroom is None and the resolved step is 2048 = upstream.
-apply mlx-lm-batch-prefill-cap.patch
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-batch-prefill-cap.patch
+fi
 # Both pins carry the non-Metal BitLinear gate from ml-explore/mlx-lm #2088.
 # Apply the precision correction separately so existing venvs get it too.
 apply mlx-lm-bitlinear-cpu-fallback.patch mlx-lm-bitlinear-fp32.patch
@@ -944,6 +946,9 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-rotating-quantized-state.patch
   apply mlx-lm-batch-kv-compress.patch
   apply mlx-lm-kv-precision-boundary.patch
+  # The 0.32 prompt loop already has score and precision limits. Apply
+  # the per-submission fence budget on top of those limits.
+  apply mlx-lm-batch-prefill-cap.patch
 else
   echo "batch-kv-compress: 0.32 series only; skipped on $SERIES"
 fi

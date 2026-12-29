@@ -123,9 +123,16 @@ def _prompt_env(source):
         steps.append((requested, context_tokens))
         return requested if requested is not None else 2048
 
+    def batch_step(requested, rows, context_tokens, headroom_bytes, **kwargs):
+        steps.append((requested, context_tokens))
+        return requested if requested is not None else 2048
+
     ns = dict(
         mx=MX,
         _omarchy_prefill_step=fake_step,
+        _omarchy_batch_prefill_step=batch_step,
+        _omarchy_model_score_heads=lambda _m: 8,
+        _omarchy_kv_prefill_rows=lambda n, *_: n,
         _omarchy_prefill_headroom_bytes=lambda: 1 << 60,
         _omarchy_prefill_retained_layers=lambda _m: 0,
         _omarchy_prefill_chunk=lambda n, _rem: n,
@@ -144,6 +151,8 @@ def _batch(chunks, cache, rows, prefill_step_size=None):
         uids=list(range(rows)),
         tokens=[[] for _ in range(rows)],
         prompt_cache=cache,
+        kv_bits=None,
+        quantized_kv_start=0,
         prefill_step_size=prefill_step_size,
         model=lambda tokens, cache=None: chunks.append(tokens.shape[1]),
     )
@@ -160,6 +169,13 @@ def test_scalar_offset_resolution(patched):
     assert fn(SimpleNamespace(offset=_FakeArray([7, 9]),
                               keys=_FakeArray.shaped(2, 8, 1234, 64))) == 1234
     assert fn(SimpleNamespace(offset=_FakeArray([]), keys=None)) == 0
+
+
+def test_packed_cache_uses_logical_size(patched):
+    if patched[0] != "0.32.0":
+        pytest.skip("batch KV compression is 0.32 only")
+    fn = _extract(patched[1], "_omarchy_batch_cache_offset", mx=MX)
+    assert fn(SimpleNamespace(size=lambda: 640, keys=())) == 640
 
 
 def test_array_offsets_do_not_raise_and_size_context(patched):

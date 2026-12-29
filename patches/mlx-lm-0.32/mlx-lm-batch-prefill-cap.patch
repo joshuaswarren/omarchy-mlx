@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -1526,6 +1526,11 @@
+@@ -1986,6 +1986,11 @@
      else:
          kwargs.pop("max_kv_size", None)
          kwargs.pop("prompt_progress_callback", None)
@@ -12,7 +12,7 @@
          token_generator = speculative_generate_step(
              prompt, model, draft_model, stream, **kwargs
          )
-@@ -1877,6 +1882,24 @@
+@@ -2340,6 +2345,30 @@
      return TextStateMachine(transitions or None)
  
  
@@ -24,6 +24,12 @@
 +    # resolves a scalar resident KV length for step sizing: the allocated
 +    # KV width when keys exist, else the largest absolute per-request
 +    # offset as a bound on pending padding.
++    # Prefer the 0.32 cache API: packed KV keys can be tuples, and a
++    # cache may expose a logical length without an offset attribute.
++    if callable(getattr(cache, "size", None)):
++        size = cache.size()
++        if isinstance(size, int):
++            return size
 +    offset = getattr(cache, "offset", 0)
 +    if not isinstance(offset, mx.array):
 +        return int(offset)
@@ -37,41 +43,48 @@
  class PromptProcessingBatch:
      """
      A batch processor for prompt tokens with support for incremental processing.
-@@ -2012,8 +2035,24 @@
-             tokens = mx.array(tokens)
+@@ -2493,16 +2522,28 @@
  
          # Actual prompt processing loop
-+        step = _omarchy_prefill_step(
-+            self.prefill_step_size,
-+            tokens.shape[1]
-+            + max(
-+                (_omarchy_batch_cache_offset(c) for c in self.prompt_cache),
-+                default=0,
-+            ),
-+            _omarchy_prefill_headroom_bytes(),
-+            _omarchy_prefill_retained_layers(self.model),
-+        )
-+        if self.prefill_step_size is None:
-+            # One batch eval submits all B rows at once, so the resolved
-+            # single-stream budget covers B * n tokens here.
-+            step = max(1, step // tokens.shape[0])
          while tokens.shape[1] > 0:
--            n_to_process = min(self.prefill_step_size, tokens.shape[1])
+-            cached_ctx = max((c.size() for c in self.prompt_cache), default=0)
++            cached_ctx = max(
++                (_omarchy_batch_cache_offset(c) for c in self.prompt_cache), default=0
++            )
++            headroom = _omarchy_prefill_headroom_bytes()
+             step = _omarchy_batch_prefill_step(
+                 self.prefill_step_size,
+                 len(self.uids),
+                 cached_ctx + tokens.shape[1],
+-                _omarchy_prefill_headroom_bytes(),
++                headroom,
+                 retained_layers=retained_layers,
+                 score_heads=score_heads,
+             )
+-            n_to_process = min(step, tokens.shape[1])
++            if self.prefill_step_size is None:
++                # Keep the batch score/storage limits and share the single-stream
++                # fence budget across all rows in this submission.
++                budget = _omarchy_prefill_step(
++                    None, cached_ctx + tokens.shape[1], headroom, retained_layers
++                )
++                step = min(step, max(1, budget // len(self.uids)))
 +            n_to_process = _omarchy_prefill_chunk(
 +                min(step, tokens.shape[1]), tokens.shape[1]
 +            )
-             self.model(tokens[:, :n_to_process], cache=self.prompt_cache)
-             mx.eval([c.state for c in self.prompt_cache])
-             mx.clear_cache()
-@@ -2705,7 +2744,7 @@
-                 self._prompt_batch.uids[i], 0, False, False
+             n_to_process = _omarchy_kv_prefill_rows(
+                 n_to_process, self.prompt_cache, self.kv_bits, self.quantized_kv_start
              )
-             segments = seq[0]
--            n = min(len(segments[0]), self.prefill_step_size)
-+            n = min(len(segments[0]), self.prefill_step_size or 2048)
-             prompts.append(segments[0][:n])
-             segments[0] = segments[0][n:]
-             if len(segments[0]) == 0:
+@@ -3441,7 +3482,8 @@
+         prompts = []
+         if self._currently_processing:
+             cached_ctx = max(
+-                (c.size() for c in self._prompt_batch.prompt_cache), default=0
++                (_omarchy_batch_cache_offset(c) for c in self._prompt_batch.prompt_cache),
++                default=0,
+             )
+             max_seg_rem = max(len(seq[0][0]) for seq in self._currently_processing)
+             step = _omarchy_batch_prefill_step(
 --- a/mlx_lm/server.py
 +++ b/mlx_lm/server.py
 @@ -2736,8 +2736,9 @@
