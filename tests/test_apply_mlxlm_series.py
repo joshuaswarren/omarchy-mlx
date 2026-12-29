@@ -621,6 +621,73 @@ assert c._idx == 3 and c.left_padding.tolist() == [0, 1]
     )
 
 
+def test_prompt_fetch_reuses_radix_match_without_rewalking(tmp_path):
+    site = _patched_mlx_lm(tmp_path, "0.32.0")
+    _run_patched("""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+from mlx_lm.models.cache import LRUPromptCache
+
+class Snapshot:
+    nbytes = 1
+
+    def __init__(self, size, trimmable, tag):
+        self.size = size
+        self.trimmable = trimmable
+        self.tag = tag
+
+    def is_trimmable(self):
+        return self.trimmable
+
+    def trim(self, count):
+        self.size -= count
+        return count
+
+for n in (4096, 32768):
+    c = LRUPromptCache()
+    prefix = list(range(n))
+    a, b = prefix + [-1], prefix + [-2]
+    c.insert_cache("model", a, [Snapshot(len(a), True, "a")])
+    c.insert_cache("model", b, [Snapshot(len(b), True, "b")])
+    # Insert the untrimmable shorter entry last so the trie retains it.
+    shorter = prefix[:-2]
+    c.insert_cache("model", shorter, [Snapshot(len(shorter), False, "short")])
+    c.insert_cache("other", a, [Snapshot(len(a), False, "other")])
+
+    def rewalk(*args):
+        raise AssertionError("fetch re-walked the trie")
+    c._trie.get = rewalk
+
+    result, tail = c.fetch_nearest_cache("model", a[:])
+    assert not tail and result[0].tag == "a"
+    result[0].size = 0
+    assert c.fetch_nearest_cache("model", a)[0][0].size == n + 1
+    assert c.fetch_nearest_cache("other", a)[0][0].tag == "other"
+
+    result, tail = c.fetch_nearest_cache("model", shorter + [-3])
+    assert result[0].tag == "short" and tail == [-3]
+    result, tail = c.fetch_nearest_cache("model", prefix + [-3])
+    assert result[0].tag == "b" and result[0].size == n and tail == [-3]
+    result, tail = c.fetch_nearest_cache("model", prefix)
+    assert result[0].size == n - 1 and tail == prefix[-1:]
+
+    # The public result must still expose independent paths.
+    paths = c._trie.search("model", prefix + [-3])
+    assert paths.shorter == shorter and paths.longer == b
+    paths.longer.clear()
+    assert c._trie.search("model", prefix + [-3]).longer == b
+
+    # Non-trimmable best extension: fall back to the shorter entry.
+    c.insert_cache("model", b, [Snapshot(len(b), False, "untrimmable")])
+    result, tail = c.fetch_nearest_cache("model", prefix + [-3])
+    assert result[0].tag == "short" and tail == prefix[-2:] + [-3]
+    missing = prefix + [-3]
+    result, tail = c.fetch_nearest_cache("missing", missing)
+    assert result is None and tail is missing
+""", site)
+
+
 @pytest.mark.parametrize("venv", ["0.31.3"], indirect=True)
 def test_legacy_cache_constructs_with_only_the_offset_patch(venv, tmp_path):
     """Do not let the preceding SSM patch supply imports to this patch."""

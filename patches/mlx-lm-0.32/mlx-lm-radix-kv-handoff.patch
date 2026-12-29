@@ -32,7 +32,7 @@
          cache.keys = mx.contiguous(self.keys[idx : idx + 1, :, padding : self._idx])
          cache.values = mx.contiguous(self.values[idx : idx + 1, :, padding : self._idx])
          cache.offset = cache.keys.shape[2]
-@@ -2939,95 +2950,152 @@
+@@ -2939,95 +2950,164 @@
      common_prefix: int  # Length of common prefix with any path
  
  
@@ -57,7 +57,9 @@
 +def _prompt_edge_match(label, tokens, start):
 +    # Compare runs in list code instead of visiting each token in Python.
 +    lo, hi = 0, min(len(label), len(tokens) - start)
-+    if label[:hi] == tokens[start : start + hi]:
++    edge = label if hi == len(label) else label[:hi]
++    prompt = tokens if start == 0 and hi == len(tokens) else tokens[start : start + hi]
++    if edge == prompt:
 +        return hi
 +    while lo + 1 < hi:
 +        mid = (lo + hi) // 2
@@ -173,17 +175,20 @@
 +            node.compact()
          return values
  
-     def search(self, model: Any, tokens: List[int]) -> PromptTrieResult:
+-    def search(self, model: Any, tokens: List[int]) -> PromptTrieResult:
 -        if model not in self._trie:
-+        node = self._trie.get(model)
-+        if node is None:
-             return PromptTrieResult(model, None, None, None, 0)
- 
+-            return PromptTrieResult(model, None, None, None, 0)
+-
 -        current = self._trie[model]
 -
 -        if not tokens and "__value__" in current:
 -            return PromptTrieResult(model, [], None, None, 0)
--
++    def _match(self, model, tokens, *, improving_only=False):
++        """Return matching nodes and the number of matched tokens."""
++        node = self._trie.get(model)
++        if node is None:
++            return None, None, None, 0
+ 
 -        # Walk the tokens as far as we can
 -        last_index = -1
 -        index = 0
@@ -212,9 +217,14 @@
 +            if n < len(child.label):
 +                break
 +            if node.tokens is not None and i > 1:
-+                shorter = node.tokens
++                shorter = node
 +        if node.tokens is not None and len(node.tokens) == i == len(tokens):
-+            return PromptTrieResult(model, tokens, None, None, 0)
++            return node, None, None, 0
++
++        # If we ended at a stored prefix, its descendants cannot improve the
++        # reuse length. Preserve them only for the path-oriented search API.
++        if improving_only and shorter is not None and len(shorter.tokens) == i:
++            return None, shorter, None, i
  
 -        # Check for sequences that are longer
 +        # Retain the traversal order for ties between equally short extensions.
@@ -237,20 +247,62 @@
 +        while stack:
 +            child = stack.pop()
 +            if child.tokens is not None:
-+                if longer is None or len(child.tokens) < len(longer):
-+                    longer = child.tokens
++                if longer is None or len(child.tokens) < len(longer.tokens):
++                    longer = child
 +            else:
 +                stack.extend(child.children.values())
++        return None, shorter, longer, i
++
++    def search(self, model: Any, tokens: List[int]) -> PromptTrieResult:
++        exact, shorter, longer, matched = self._match(model, tokens)
 +        return PromptTrieResult(
 +            model,
-+            None,
-+            None if shorter is None else shorter[:],
-+            None if longer is None else longer[:],
-+            i,
++            tokens if exact is not None else None,
++            None if shorter is None else shorter.tokens[:],
++            None if longer is None else longer.tokens[:],
++            matched,
 +        )
  
  
  class LRUPromptCache:
+@@ -3084,24 +3164,22 @@
+         return self._n_bytes
+ 
+     def fetch_nearest_cache(self, model: Any, tokens: List[int]):
+-        result = self._trie.search(model, tokens)
+-        if result.exact is not None:
+-            cache_entry = self._trie.get(result.model, result.exact)
+-            return copy.deepcopy(cache_entry.prompt_cache), []
+-
+-        short_length = len(result.shorter) if result.shorter is not None else 0
+-        if result.longer is not None and result.common_prefix > short_length:
+-            cache_entry = self._trie.get(result.model, result.longer)
+-            if can_trim_prompt_cache(cache_entry.prompt_cache):
+-                cache = copy.deepcopy(cache_entry.prompt_cache)
+-                prefix = min(len(tokens) - 1, result.common_prefix)
+-                num_to_trim = len(result.longer) - prefix
+-                trim_prompt_cache(cache, num_to_trim)
++        exact, shorter, longer, matched = self._trie._match(
++            model, tokens, improving_only=True
++        )
++        if exact is not None:
++            return copy.deepcopy(exact.value.prompt_cache), []
++
++        short_length = len(shorter.tokens) if shorter is not None else 0
++        if longer is not None and matched > short_length:
++            if can_trim_prompt_cache(longer.value.prompt_cache):
++                cache = copy.deepcopy(longer.value.prompt_cache)
++                prefix = min(len(tokens) - 1, matched)
++                trim_prompt_cache(cache, len(longer.tokens) - prefix)
+                 return cache, tokens[prefix:]
+ 
+         if short_length > 0:
+-            cache_entry = self._trie.get(result.model, result.shorter)
+-            return copy.deepcopy(cache_entry.prompt_cache), tokens[short_length:]
++            return copy.deepcopy(shorter.value.prompt_cache), tokens[short_length:]
+ 
+         return None, tokens
+ 
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
 @@ -2394,7 +2394,15 @@
