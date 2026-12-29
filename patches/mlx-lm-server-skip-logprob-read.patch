@@ -1,0 +1,49 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -12,6 +12,7 @@
+ from collections import deque
+ from dataclasses import dataclass, replace
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
++from os import environ
+ from pathlib import Path
+ from queue import Empty as QueueEmpty
+ from queue import Queue
+@@ -45,7 +46,10 @@
+ from .sample_utils import make_logits_processors, make_sampler
+ from .utils import _parse_size, load, sharded_load
+
++# Force the upstream scalar read for A/B comparisons.
++_LOGPROB_READ_FORCED = environ.get("MLX_OMARCHY_SERVER_LOGPROB_READ") == "1"
+
++
+ def get_system_fingerprint():
+     gpu_arch = mx.device_info()["architecture"]
+     return f"{__version__}-{mx.__version__}-{platform.platform()}-{gpu_arch}"
+@@ -228,7 +232,7 @@
+     token: int
+     state: str
+     match: Tuple[int]
+-    logprob: float
++    logprob: Optional[float]
+     finish_reason: Optional[str]
+     top_tokens: Tuple[Dict[str, Any]]
+
+@@ -788,6 +792,9 @@
+                         "detokenizer": tokenizer.detokenizer,
+                         "segment_types": segment_types[::-1],
+                         "top_logprobs": args.top_logprobs,
++                        "need_logprob": (
++                            _LOGPROB_READ_FORCED or args.logprobs or args.top_logprobs > 0
++                        ),
+                     }
+                     # just making sure we don't leave a reference around
+                     del cache
+@@ -888,7 +895,7 @@
+                                 r.token,
+                                 r.current_state,
+                                 r.match_sequence,
+-                                r.logprobs[r.token].item(),
++                                r.logprobs[r.token].item() if result["need_logprob"] else None,
+                                 r.finish_reason,
+                                 _format_top_logprobs(
+                                     r.logprobs,

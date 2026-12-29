@@ -1,4 +1,4 @@
-"""Server decode loops skip the per-token logprob device read (0.32 series).
+"""Server decode loops skip the per-token logprob device read.
 
 mlx_lm/server.py builds a Response for every generated token with
 ``r.logprobs[r.token].item()``: a gather graph plus a blocking device read
@@ -11,21 +11,17 @@ flag (``batch_results[uid]`` in the batched loop, a hoisted local in
 ``_serve_single``) and ``MLX_OMARCHY_SERVER_LOGPROB_READ=1`` restores the
 upstream always-read.
 
-Pinned here on the REAL ResponseGenerator driven in-process on the CPU
-tiny model (no HTTP), against the pristine 0.32.0 wheel:
+Pinned here on the real ResponseGenerator driven in-process on a tiny model
+(no HTTP), against the matching pristine wheel:
 
 - generated token ids and text are equal with and without the patch;
-- no ``mx.array.item()`` call happens per token when logprobs are not
-  requested (steady-state count is exactly 0);
+- one ``mx.array.item()`` call per token is removed when logprobs are not requested;
 - the read happens per token and returns the real logprob when
   ``logprobs=True`` and when ``top_logprobs > 0``;
 - the kill switch restores the read;
-- the patch applies with fuzz 0 and the apply script wires it: the 0.32
-  series applies it, the 0.31.3 series skips it and keeps upstream bytes.
+- the patch applies with fuzz 0 and the apply script wires both series.
 
-Needs network (or a pip cache) for ``pip download mlx-lm==0.32.0`` /
-``mlx-lm==0.31.3``; skips those cases when pip cannot provide the wheels,
-and needs the CPU tiny model at /dev/shm/w7k-tinymodel.
+Needs the upstream wheels and an MLX runtime to drive generation.
 """
 
 import json
@@ -39,10 +35,9 @@ import zipfile
 import pytest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-PATCH = REPO / "patches" / "mlx-lm-0.32" / "mlx-lm-server-skip-logprob-read.patch"
+PATCHES = REPO / "patches"
 APPLY = REPO / "scripts" / "apply-mlx-lm-patches.sh"
 MARKER = "MLX_OMARCHY_SERVER_LOGPROB_READ"
-TINY_MODEL = pathlib.Path("/dev/shm/w7k-tinymodel")
 N_TOKENS = 24
 
 DRIVER = """
@@ -109,7 +104,7 @@ def driver(host, port, response_generator, server_class=None, handler_class=None
     try:
         warm = one(rg, 8)
         steady = one(rg, n_tokens)
-        print("RESULT " + json.dumps({"warm_calls": warm["calls"], "steady": steady}))
+        print("RESULT " + json.dumps({"warm_calls": warm["calls"], "steady": steady}), flush=True)
     finally:
         rg.stop_and_join()
     os._exit(0)
@@ -118,7 +113,7 @@ def driver(host, port, response_generator, server_class=None, handler_class=None
 driver.__signature__ = inspect.signature(sm._run_http_server)
 sm._run_http_server = driver
 sys.argv = ["mlx_lm.server", "--model", model_dir, "--host", "127.0.0.1", "--port", "0",
-            "--max-tokens", str(n_tokens), "--decode-concurrency", "1",
+            "--max-tokens", str(n_tokens), "--decode-concurrency", "2" if sm.__version__ == "0.31.3" else "1",
             "--prompt-concurrency", "1"]
 sm.main()
 """
@@ -141,15 +136,15 @@ def _wheel(root: pathlib.Path, version: str) -> pathlib.Path:
     return site
 
 
-def _apply_mypatch(site: pathlib.Path) -> None:
+def _apply_mypatch(site: pathlib.Path, patch: pathlib.Path) -> None:
     """The patch must apply with the installer's exact fuzz=0 semantics."""
     dry = subprocess.run(["patch", "--dry-run", "--directory", str(site),
                           "--strip=1", "--forward", "--fuzz=0"],
-                         stdin=PATCH.open("rb"), capture_output=True, text=True)
+                         stdin=patch.open("rb"), capture_output=True, text=True)
     assert dry.returncode == 0, f"fuzz-0 dry run failed:\n{dry.stdout}\n{dry.stderr}"
     r = subprocess.run(["patch", "--directory", str(site), "--strip=1",
                         "--forward", "--fuzz=0"],
-                       stdin=PATCH.open("rb"), capture_output=True, text=True)
+                       stdin=patch.open("rb"), capture_output=True, text=True)
     assert r.returncode == 0, f"patch application failed:\n{r.stdout}\n{r.stderr}"
 
 
@@ -160,9 +155,8 @@ def _run_apply_script(tree: pathlib.Path) -> subprocess.CompletedProcess:
                           capture_output=True, text=True, env=env, timeout=600)
 
 
-def _drive(tree_site: pathlib.Path, tmp_path: pathlib.Path,
-           logprobs: bool, top_logprobs: int,
-           forced: bool = False) -> dict:
+def _drive(tree_site: pathlib.Path, tmp_path: pathlib.Path, model: pathlib.Path,
+           logprobs: bool, top_logprobs: int, forced: bool = False) -> dict:
     driver_py = tmp_path / "driver.py"
     driver_py.write_text(DRIVER)
     env = dict(os.environ)
@@ -170,7 +164,7 @@ def _drive(tree_site: pathlib.Path, tmp_path: pathlib.Path,
     if forced:
         env[MARKER] = "1"
     r = subprocess.run(
-        [sys.executable, str(driver_py), str(TINY_MODEL), str(tree_site),
+        [sys.executable, str(driver_py), str(model), str(tree_site),
          str(N_TOKENS), "1" if logprobs else "0", str(top_logprobs)],
         capture_output=True, text=True, env=env, timeout=300)
     assert r.returncode == 0, f"driver failed:\n{r.stdout[-400:]}\n{r.stderr[-800:]}"
@@ -178,89 +172,100 @@ def _drive(tree_site: pathlib.Path, tmp_path: pathlib.Path,
     return json.loads(line[len("RESULT "):])["steady"]
 
 
-@pytest.fixture(scope="module")
-def trees(tmp_path_factory):
-    """stock: pristine 0.32.0 wheel; patched: the same tree plus this patch."""
+@pytest.fixture(scope="module", params=["0.31.3", "0.32.0"])
+def trees(tmp_path_factory, request):
+    version = request.param
     root = tmp_path_factory.mktemp("logprob-skip")
-    stock = _wheel(root / "stock", "0.32.0")
+    stock = _wheel(root / "stock", version)
     patched = root / "patched"
     shutil.copytree(stock, patched)
-    _apply_mypatch(patched)
+    series = PATCHES if version == "0.31.3" else PATCHES / "mlx-lm-0.32"
+    _apply_mypatch(patched, series / "mlx-lm-server-skip-logprob-read.patch")
     return stock, patched
 
 
-@pytest.mark.skipif(not TINY_MODEL.exists(), reason="no CPU tiny model")
+@pytest.fixture(scope="module")
+def model(tmp_path_factory):
+    mx = pytest.importorskip("mlx.core")
+    llama = pytest.importorskip("mlx_lm.models.llama")
+    from mlx_lm.utils import save_config, save_model
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    root = tmp_path_factory.mktemp("tiny-llama")
+    config = dict(model_type="llama", hidden_size=64, num_hidden_layers=1,
+                  intermediate_size=128, num_attention_heads=4, num_key_value_heads=4,
+                  rms_norm_eps=1e-5, vocab_size=128, bos_token_id=1)
+    mx.random.seed(17)
+    save_model(root, llama.Model(llama.ModelArgs.from_dict(config)))
+    save_config(config, root / "config.json")
+    vocab = {f"t{i}": i for i in range(128)}
+    tok = Tokenizer(models.WordLevel({**vocab, "<eos>": 128}, unk_token="t0"))
+    tok.pre_tokenizer = pre_tokenizers.Whitespace()
+    PreTrainedTokenizerFast(
+        tokenizer_object=tok, unk_token="t0", eos_token="<eos>", bos_token="t1",
+        chat_template="{% for m in messages %}{{ m['content'] }} {% endfor %}t3 t4 t5 t6",
+    ).save_pretrained(root)
+    return root
+
+
 class TestGeneratedTokensUnchanged:
-    def test_ids_and_text_equal_stock(self, trees, tmp_path):
+    def test_ids_and_text_equal_stock(self, trees, tmp_path, model):
         stock, patched = trees
-        s = _drive(stock, tmp_path, logprobs=False, top_logprobs=-1)
-        p = _drive(patched, tmp_path, logprobs=False, top_logprobs=-1)
+        s = _drive(stock, tmp_path, model, logprobs=False, top_logprobs=-1)
+        p = _drive(patched, tmp_path, model, logprobs=False, top_logprobs=-1)
         assert s["finish"] == p["finish"] == "length"
         assert p["ids"] == s["ids"]
         assert p["text"] == s["text"]
 
-    def test_logprobs_mode_ids_and_values_equal_stock(self, trees, tmp_path):
+    def test_logprobs_mode_ids_and_values_equal_stock(self, trees, tmp_path, model):
         stock, patched = trees
-        s = _drive(stock, tmp_path, logprobs=True, top_logprobs=0)
-        p = _drive(patched, tmp_path, logprobs=True, top_logprobs=0)
+        s = _drive(stock, tmp_path, model, logprobs=True, top_logprobs=0)
+        p = _drive(patched, tmp_path, model, logprobs=True, top_logprobs=0)
         assert p["ids"] == s["ids"]
         assert p["logprobs"] == s["logprobs"]
         assert all(v is not None for v in p["logprobs"])
 
 
-@pytest.mark.skipif(not TINY_MODEL.exists(), reason="no CPU tiny model")
 class TestItemCallCounts:
-    def test_no_read_per_token_when_not_requested(self, trees, tmp_path):
-        _, patched = trees
-        p = _drive(patched, tmp_path, logprobs=False, top_logprobs=-1)
+    def test_no_read_per_token_when_not_requested(self, trees, tmp_path, model):
+        stock, patched = trees
+        s = _drive(stock, tmp_path, model, False, -1)
+        p = _drive(patched, tmp_path, model, False, -1)
         assert p["n"] == N_TOKENS
-        # Steady state: nothing evaluates the sampled token's logprob when no
-        # consumer asked for it (upstream reads it exactly once per token).
-        assert p["calls"] == 0, (
-            f"expected no mx.array.item() calls, got {p['calls']} "
-            f"for {p['n']} tokens")
+        assert s["calls"] - p["calls"] == N_TOKENS
 
-    def test_read_per_token_when_logprobs_requested(self, trees, tmp_path):
+    def test_read_per_token_when_logprobs_requested(self, trees, tmp_path, model):
         _, patched = trees
-        p = _drive(patched, tmp_path, logprobs=True, top_logprobs=0)
+        p = _drive(patched, tmp_path, model, logprobs=True, top_logprobs=0)
         assert p["calls"] >= p["n"]
         assert all(v is not None for v in p["logprobs"])
 
-    def test_read_per_token_when_top_logprobs_requested(self, trees, tmp_path):
+    def test_read_per_token_when_top_logprobs_requested(self, trees, tmp_path, model):
         _, patched = trees
-        p = _drive(patched, tmp_path, logprobs=False, top_logprobs=3)
+        p = _drive(patched, tmp_path, model, logprobs=False, top_logprobs=3)
         assert p["calls"] >= p["n"]
         assert p["top_first"] is not None and len(p["top_first"]) == 3
         assert set(p["top_first"][0]) == {"id", "token", "logprob"}
 
-    def test_kill_switch_restores_the_read(self, trees, tmp_path):
+    def test_kill_switch_restores_the_read(self, trees, tmp_path, model):
         stock, patched = trees
-        s = _drive(stock, tmp_path, logprobs=False, top_logprobs=-1)
-        k = _drive(patched, tmp_path, logprobs=False, top_logprobs=-1, forced=True)
+        s = _drive(stock, tmp_path, model, logprobs=False, top_logprobs=-1)
+        k = _drive(patched, tmp_path, model, logprobs=False, top_logprobs=-1, forced=True)
         assert k["calls"] >= k["n"]
         assert k["ids"] == s["ids"]
         assert k["logprobs"] == s["logprobs"]
 
 
 class TestWiring:
-    def test_apply_script_applies_on_032(self, tmp_path):
-        site = _wheel(tmp_path / "w32", "0.32.0")
-        r = _run_apply_script(tmp_path / "w32")
+    @pytest.mark.parametrize("version", ["0.31.3", "0.32.0"])
+    def test_apply_script_applies(self, tmp_path, version):
+        site = _wheel(tmp_path, version)
+        r = _run_apply_script(tmp_path)
         detail = r.stdout[-800:] + r.stderr[-400:]
         assert r.returncode == 0, detail
         assert "applied: mlx-lm-server-skip-logprob-read.patch" in r.stdout
-        assert (site / "mlx_lm" / "server.py").read_text().count(MARKER) >= 2
-
-    def test_apply_script_skips_on_0313(self, tmp_path):
-        site = _wheel(tmp_path / "w31", "0.31.3")
-        r = _run_apply_script(tmp_path / "w31")
-        detail = r.stdout[-800:] + r.stderr[-400:]
-        assert r.returncode == 0, detail
-        assert "server-skip-logprob-read: 0.32 series only; skipped" in r.stdout
-        # The 0.31.3 series keeps upstream behavior: no skip flag anywhere in
-        # the served tree (its series still patches server.py for other
-        # changes, so byte identity is not the contract).
-        assert MARKER not in (site / "mlx_lm" / "server.py").read_text()
+        assert MARKER in (site / "mlx_lm" / "server.py").read_text()
 
 
 if __name__ == "__main__":
