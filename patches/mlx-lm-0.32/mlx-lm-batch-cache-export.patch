@@ -16,12 +16,12 @@
 +                        all_tokens=self.tokens[i] if retain_prompt_caches else None,
                      )
                  )
-@@ -2398,4 +2398,5 @@
-         max_kv_size: Optional[int] = None,
+@@ -3034,4 +3034,5 @@
+         max_active_tokens: Optional[int] = None,
          stream=None,
 +        retain_prompt_caches: bool = True,
      ):
-         self.model = model
+         if kv_bits is not None and kv_bits not in (4, 8):
 @@ -2410,4 +2411,5 @@
 
          self._stream = stream or generation_stream
@@ -42,11 +42,11 @@
 @@ -1353,4 +1353,5 @@
          # Load the default model if it is given
          self.model_provider.load_default()
-+        retain_prompt_caches = self.prompt_cache.max_size != 0
++        retain_prompt_caches = type(self.prompt_cache) is not LRUPromptCache or self.prompt_cache.max_size != 0
 
          current_model = None
 @@ -1493,4 +1494,5 @@
-                         prefill_step_size=self.cli_args.prefill_step_size,
+                         ),
                          stream=generation_stream,
 +                        retain_prompt_caches=retain_prompt_caches,
                      )

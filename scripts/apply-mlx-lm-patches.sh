@@ -78,7 +78,6 @@ SERIES_PATCHES=(
   mlx-lm-release-finished.patch
   mlx-lm-skip-disabled-segment-kv.patch
   mlx-lm-batch-processor-slots.patch
-  mlx-lm-batch-cache-export.patch
   mlx-lm-gated-delta-fast-route.patch
   mlx-lm-gated-delta-fast-route-repeat.patch
   mlx-lm-gated-delta-raw.patch
@@ -152,6 +151,7 @@ SERIES_PATCHES=(
   mlx-lm-batch-rotating-kv.patch
   mlx-lm-request-admission.patch
   mlx-lm-moe-mixed-experts.patch
+  mlx-lm-batch-cache-export.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
 )
@@ -359,8 +359,6 @@ if [[ "$SERIES" == "patches" ]]; then
   # a batch. The 0.32 series already includes upstream MLX-LM #1772 and #1826.
   apply mlx-lm-batch-processor-slots.patch
 fi
-# Skip row and segment snapshots when the stock server disables prompt caching.
-apply mlx-lm-batch-cache-export.patch
 apply mlx-lm-gated-delta-fast-route.patch
 # GDN fast-route Hk!=Hv repeat: Qwen3.5-9B (Hk=16, Hv=32) hit the composed
 # per-token fallback without this; A/B 42 -> 317 tok/s prefill 512 on M2.
@@ -1004,6 +1002,8 @@ mkdir -p "$SITE/omarchy_mlx"
 cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
    "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
 apply mlx-lm-cold-prefix-kv.patch
+# The batch constructor includes the active-token and KV compression options.
+apply mlx-lm-batch-cache-export.patch
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"

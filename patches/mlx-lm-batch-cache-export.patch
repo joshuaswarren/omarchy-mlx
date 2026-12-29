@@ -42,7 +42,7 @@
 @@ -1417,4 +1417,5 @@
          # Load the default model if it is given
          self.model_provider.load_default()
-+        retain_prompt_caches = self.prompt_cache.max_size != 0
++        retain_prompt_caches = type(self.prompt_cache) is not LRUPromptCache or self.prompt_cache.max_size != 0
 
          current_model = None
 @@ -1551,4 +1552,5 @@
@@ -51,23 +51,6 @@
 +                        retain_prompt_caches=retain_prompt_caches,
                      )
                      unprocessed_requests.append((rqueue, request, args))
-@@ -1600,5 +1602,5 @@
-                             uids_to_remove.append(r.uid)
-
--                    # Save the caches at end of segments
-+                    # Do not slice live KV into snapshots the cache would discard.
-                     eos_ids = [
-                         r.uid
-@@ -1607,7 +1609,7 @@
-                         and not r.end_of_prompt
-                         and batch_results[r.uid]["segment_types"]
--                    ]
-+                    ] if retain_prompt_caches else []
-                     try:
--                        caches = batch_generator.extract_cache(eos_ids)
-+                        caches = batch_generator.extract_cache(eos_ids) if eos_ids else {}
-                     except Exception as error:
-                         self._fail_batch(
 @@ -1655,10 +1657,11 @@
                          if r.finish_reason is not None:
                              result["rqueue"].put(None)

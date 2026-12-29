@@ -2,6 +2,11 @@
   "version": 1,
   "comment": "Declared mlx-lm twin-patch divergences (patches/ = 0.31.3 series, patches/mlx-lm-0.32/ = 0.32 series). sha031/sha032 pin each copy's normalized +/-/\\ payload; scripts/ci/mlx_lm_twin_sync.py check fails when either side drifts past them.",
   "diverged": {
+    "mlx-lm-batch-cache-export.patch": {
+      "sha031": "94cee874634350a33748e1edd97630b88cadc37bcc34d2b74a4d913eb6e42711",
+      "sha032": "3a6f469d84e64087b52373147a99ce6703cb9f1b19c1aa2547d1d32665b4095f",
+      "reason": "0.31.3 already guards segment extraction in skip-disabled-segment-kv; 0.32 gates both segment and completion snapshots here."
+    },
     "mlx-lm-cache-checkpoint.patch": {
       "sha031": "fece1824a1f92fc5898e512808515abd6599ec6c7b1a50662bc2aae93b193bec",
       "sha032": "e2177c9f979aa141185db4b2220d88094156d327272127bf6634ec3f1c67c99a",
