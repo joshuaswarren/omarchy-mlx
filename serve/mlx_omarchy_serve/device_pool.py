@@ -160,6 +160,13 @@ class DevicePool:
         with self._mu:
             return tuple(self._evicted)
 
+    @property
+    def running_devices(self) -> tuple[PoolDevice, ...]:
+        """Devices with a live worker process right now (workers start lazily)."""
+        with self._mu:
+            return tuple(w.device for w in self._workers
+                         if w.process is not None and w.process.is_alive())
+
     def submit(self, request) -> Future:
         """Send one request to the least-loaded device; the future resolves
         with the worker's response or the worker's exception."""

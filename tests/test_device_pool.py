@@ -6,7 +6,6 @@ real environment seam. No GPU is needed: the worker target echoes the
 index it was pinned to instead of evaluating a tensor.
 """
 
-import multiprocessing
 import os
 import sys
 import time
@@ -48,7 +47,7 @@ def echo_device_target(device):
             os._exit(1)
         if request == "boom":
             raise ValueError("discrete-GPU allocation refused: working set")
-        return {"pinned": int(pinned), "request": request}
+        return {"pinned": int(pinned), "request": request, "pid": os.getpid()}
 
     return handle
 
@@ -124,7 +123,7 @@ def test_internal_gpu_is_not_started_while_an_egpu_serves():
                                 devices=[EGPU_A, INTERNAL]) as pool:
         assert pool.submit(1).result(timeout=T)["pinned"] == 0
         assert [d.index for d in pool.live_devices] == [0, 2]
-        assert len(multiprocessing.active_children()) == 1
+        assert [d.index for d in pool.running_devices] == [0]
 
 
 @pytest.mark.parametrize("fault", ["lost", "exit"])
@@ -134,7 +133,7 @@ def test_fails_over_to_internal_gpu_when_the_egpu_disconnects(fault):
         assert pool.submit("warm").result(timeout=T)["pinned"] == 0
         # The request in flight when the link drops is answered elsewhere.
         recovered = pool.submit(fault).result(timeout=T)
-        assert recovered == {"pinned": 2, "request": fault}
+        assert (recovered["pinned"], recovered["request"]) == (2, fault)
         assert [d.index for d in pool.evicted] == [0]
         # Nothing else is sent to the disconnected card.
         later = [pool.submit(i).result(timeout=T)["pinned"] for i in range(3)]
@@ -148,7 +147,7 @@ def test_surviving_egpu_takes_over_before_the_internal_gpu():
         assert [d.index for d in pool.evicted] == [0]
         later = [pool.submit(i).result(timeout=T)["pinned"] for i in range(4)]
         assert later == [1, 1, 1, 1]
-        assert len(multiprocessing.active_children()) == 1
+        assert [d.index for d in pool.running_devices] == [1]
 
 
 def test_ordinary_error_does_not_evict_the_device():
@@ -207,10 +206,12 @@ def test_worker_lost_after_close_reports_closed_not_an_index_error():
 def test_close_stops_every_worker_and_refuses_new_requests():
     pool = device_pool.DevicePool(echo_device_target, devices=[EGPU_A])
     try:
-        pool.submit(1).result(timeout=T)
+        worker_pid = pool.submit(1).result(timeout=T)["pid"]
     finally:
         pool.close()
-    assert multiprocessing.active_children() == []
+    with pytest.raises(ProcessLookupError):
+        os.kill(worker_pid, 0)  # the worker process is gone, not just forgotten
+    assert pool.running_devices == ()
     with pytest.raises(RuntimeError, match="closed"):
         pool.submit(2)
     pool.close()  # idempotent
