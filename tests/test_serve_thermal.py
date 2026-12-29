@@ -93,6 +93,42 @@ class SamplerTests(unittest.TestCase):
         self.assertEqual(sample.fan_rpm, 3200)
         self.assertAlmostEqual(sample.pressure, thermal.pressure(61.25), places=3)
 
+    def test_only_the_hottest_soc_channel_needs_a_label_even_with_ties(self):
+        hwmon(self.root, "coretemp", {"temp1_input": (60000, "Package")})
+        hwmon(self.root, "macsmc", {"temp1_input": (71000, "T1"),
+                                    "temp2_input": (81250, "T2"),
+                                    "temp10_input": (81250, "T10")})
+        hwmon(self.root, "gpu", {"temp1_input": (81250, "T3")}, {"fan1_input": 3100})
+        with mock.patch.object(thermal, "_read", wraps=thermal._read) as read:
+            sample = thermal.read_sample(self.root)
+        # Sorted paths put temp10 before temp2. A later tie must not replace it.
+        self.assertEqual(sample, thermal.ThermalSample(0.607, 81.25, "hwmon:macsmc:T10", 3100))
+        labels = [call.args[0] for call in read.call_args_list if call.args[0].name.endswith("_label")]
+        self.assertEqual(labels, [self.root / "hwmon1/temp10_label"])
+
+    def test_label_filter_skips_unrelated_inputs_but_keeps_their_fans(self):
+        hwmon(self.root, "macsmc", {"temp1_input": (65000, "T1")})
+        hwmon(self.root, "board", {"temp1_input": (97000, "Storage"),
+                                   "temp2_input": (92000, "CPU die"),
+                                   "temp3_input": (99000, None)}, {"fan1_input": 4000})
+        with mock.patch.object(thermal, "_read", wraps=thermal._read) as read:
+            sample = thermal.read_sample(self.root)
+        self.assertEqual(sample, thermal.ThermalSample(0.914, 92.0, "hwmon:board:CPU die", 4000))
+        paths = [call.args[0] for call in read.call_args_list]
+        self.assertNotIn(self.root / "hwmon1/temp1_input", paths)
+        self.assertNotIn(self.root / "hwmon1/temp3_input", paths)
+        self.assertEqual(paths.count(self.root / "hwmon1/temp2_label"), 1)
+
+    def test_governor_follows_a_new_winner_and_falls_back_to_its_channel_name(self):
+        hwmon(self.root, "macsmc", {"temp1_input": (95000, "T1"), "temp2_input": (60000, None)})
+        gov = thermal.BatchGovernor(sample=lambda: thermal.read_sample(self.root), interval=0)
+        gov.admit(batch_size=8, prefill_batch_size=4, prefill_step=512)
+        critical = thermal.ThermalSample(1.0, 95.0, "hwmon:macsmc:T1", None)
+        self.assertEqual(gov.observe(), thermal.GovernorDecision(1, 2, 256, True, critical, 8))
+        (self.root / "hwmon0/temp1_input").write_text("invalid\n")
+        nominal = thermal.ThermalSample(0.0, 60.0, "hwmon:macsmc:temp2_input", None)
+        self.assertEqual(gov.observe(), thermal.GovernorDecision(8, 4, 512, False, nominal, 8))
+
     def test_label_hint_names_the_soc_on_an_unlabelled_device(self):
         hwmon(self.root, "acpitz", {"temp1_input": (50000, "CPU die")})
         sample = thermal.read_sample(self.root)
