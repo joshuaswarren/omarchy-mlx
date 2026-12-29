@@ -461,6 +461,7 @@ class PatchFetchTests(unittest.TestCase):
                 "mlx-lm-sealkv.patch",
                 "mlx-lm-sealkv-prokv.patch",
                 "mlx-lm-batch-kv-compress.patch",
+                "mlx-lm-batch-kv-filter.patch",
                 "mlx-lm-batch-rotating-kv.patch",
                 "mlx-lm-gdn-lazy-gates.patch",
                 "mlx-lm-qwen4-split-prefix.patch",
