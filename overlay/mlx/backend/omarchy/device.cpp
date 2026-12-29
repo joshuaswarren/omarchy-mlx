@@ -2757,8 +2757,11 @@ void CompletionDispatcher::wait(uint64_t value) {
   // wall-clock cap that misclassifies long legitimate work as a hang;
   // observing the counter's motion avoids that failure mode without
   // giving up on real hang detection.
-  wait_for_timeline_progress(
-      device_, semaphore_, value, this, [value] { return value; }, owner_);
+  // A published drain proves the timeline already reached this value.
+  if (value > drained_value()) {
+    wait_for_timeline_progress(
+        device_, semaphore_, value, this, [value] { return value; }, owner_);
+  }
   // Inline fast path: drain and run every ready completion whose value
   // is <= |value| on this thread, serialized end-to-end through
   // drain_mutex_ with the background thread so handlers cannot interleave

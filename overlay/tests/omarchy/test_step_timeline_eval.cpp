@@ -4,6 +4,7 @@
 // Verifies one-op batch_open timestamp ordering through the real GPU eval
 // path (eval.cpp -> encoder.cpp -> compute.cpp -> step_timeline.h).
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,9 +15,12 @@
 #include <unistd.h>
 #include <vector>
 
+#include "mlx/backend/omarchy/device.h"
 #include "mlx/mlx.h"
 
 namespace mx = mlx::core;
+
+extern "C" void mlx_omarchy_step_timeline_mark(int is_end, std::uint64_t step_id);
 
 namespace {
 
@@ -60,6 +64,15 @@ int run_child_one_op() {
   auto c = mx::add(a, b, stream);
   mx::eval(c);
   mx::synchronize(stream);
+  auto& completions = mx::omarchy::device(stream.device.index).completions();
+  const auto drained = completions.drained_value();
+  if (drained == 0) {
+    std::fprintf(stderr, "one-op GPU batch did not drain a submission\n");
+    return 2;
+  }
+  mlx_omarchy_step_timeline_mark(0, 1);
+  completions.wait(drained);
+  mlx_omarchy_step_timeline_mark(1, 1);
   const float* data = c.data<float>();
   if (data[0] != 6.0f || data[3] != 12.0f) {
     std::fprintf(stderr, "one-op add mismatch: %f %f\n", data[0], data[3]);
@@ -117,6 +130,8 @@ int main() {
   uint64_t min_first_op_t0 = UINT64_MAX;
   bool have_step_end = false;
   uint64_t max_step_end_t0 = 0;
+  bool rechecking_drain = false;
+  bool checked_drain = false;
 
   std::istringstream iss(out);
   std::string line;
@@ -126,6 +141,13 @@ int main() {
     }
     const std::string kind = extract_str_field(line, "\"kind\":\"");
     const std::string sub = extract_str_field(line, "\"sub\":\"");
+    if (sub == "marker") {
+      checked_drain = rechecking_drain && kind == "step_end";
+      rechecking_drain = kind == "step_begin";
+    } else if (rechecking_drain && sub == "timeline_wait") {
+      std::fprintf(stderr, "dispatcher waited on an already drained timeline\n");
+      return 1;
+    }
     uint64_t t0 = 0;
     if (!extract_u64_field(line, "\"t0\":", t0)) {
       std::fprintf(stderr, "event missing t0: %s\n", line.c_str());
@@ -149,6 +171,11 @@ int main() {
         max_step_end_t0 = t0;
       }
     }
+  }
+
+  if (!checked_drain) {
+    std::fprintf(stderr, "missing drained-completion trace markers\n");
+    return 1;
   }
 
   if (!have_batch_open || !have_first_op || !have_step_end) {
