@@ -109,7 +109,8 @@ def _run(site, scripts, width):
         is_batchable = True
         model_key = ("test", None, None)
         cli_args = NS(prompt_cache_bytes=None, decode_concurrency=width,
-                      prompt_concurrency=width, prefill_step_size=512, kv_bits=None)
+                      prompt_concurrency=width, prefill_step_size=512, kv_bits=None,
+                      kv_group_size=64, quantized_kv_start=0)
 
         def request_key(self, *_):
             return self.model_key
