@@ -66,17 +66,14 @@ jobs:
           # controls, even when the PR has no additional kernel sidecars.
           specs=.work/coreglass/specs
           python3 -P -m coreglass check-specs --specs "$specs" "$specs/evidence/ci.json"
-          # Check v1 evidence anywhere in tracked JSON, including receipts.
-          # For kernels with sidecars, also verify source hashes and measured
-          # numerics. Kernels without sidecars use the MLX gates below.
-          python3 -P - <<'PY'
-          from tools.ci.check_spec_evidence import SIDECAR, check, git_paths
-
-          files = git_paths('ls-files', '-z')
-          submitted = {p for p in files if p.suffix.lower() == '.json'
-                       or p.with_name(p.name + SIDECAR) in files}
-          check(submitted, changed_examples=set())
-          PY
+          # Only unchanged pre-gate kernels may omit measured sidecars.
+          # Pin the tree, not the PR base: removing evidence must stay red.
+          baseline=c7286a361677040317bd11a7452150c47cfdceeb
+          if ! git cat-file -e "${baseline}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$baseline"
+          fi
+          python3 -P scripts/ci/coreglass_evidence.py "$baseline"
+          python3 -P tests/test_coreglass_evidence.py -v
       - name: Check kernel wiring and fused-kernel numerics
         run: |
           python3 scripts/check_compute_kernel_wiring.py
