@@ -14,8 +14,8 @@
 // - HD=256: each lane holds 8 elements (q[8], o[8]), issuing coalesced 512-byte
 //   (32 x uvec4) K and V loads overlapped per key, merged across two half-D
 //   passes (3 WG barriers outside the key loop) that reuse the same
-//   SUBGROUPS * 128 float s_o tile (16,640 B for SG=32, 8,320 B for SG=16)
-//   and compute softmax merge weights once.
+//   SUBGROUPS * 129 float s_o tile and compute softmax merge weights once.
+//   With s_max and s_sum both widths use 16,768 B for SG=32, 8,384 B for SG=16.
 //
 // Arithmetic is float32 throughout with RNE bf16 output stores; gated against
 // float64 reference in test_sdpa_split.cpp.

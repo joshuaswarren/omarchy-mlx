@@ -1046,7 +1046,7 @@ static bool masked_decode_routes_ready() {
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
   const bool ready = (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 1024u) &&
       caps.max_compute_work_group_invocations >= 1024u && caps.max_compute_work_group_size[0] >= 1024u &&
-      caps.max_compute_shared_memory_size >= 16640u && (caps.subgroup_operations & kMsFeatures) == kMsFeatures &&
+      caps.max_compute_shared_memory_size >= 16768u && (caps.subgroup_operations & kMsFeatures) == kMsFeatures &&
       omarchy::device(0).compute().binding_limit() >= 6u;
   if (!ready) {
     printf("Skipping: the decode SDPA mask and sinks routes are not available on this device\n");
@@ -1310,12 +1310,12 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   const bool online_sg32_ready = caps.subgroup_size == 32u &&
       caps.max_compute_work_group_invocations >= 1024u &&
       caps.max_compute_work_group_size[0] >= 1024u &&
-      caps.max_compute_shared_memory_size >= 16640u &&
+      caps.max_compute_shared_memory_size >= 16768u &&
       (caps.subgroup_operations & kOnlineFeatures) == kOnlineFeatures;
   const bool online_sg16_ready = caps.subgroup_size == 32u &&
       caps.max_compute_work_group_invocations >= 512u &&
       caps.max_compute_work_group_size[0] >= 512u &&
-      caps.max_compute_shared_memory_size >= 8320u &&
+      caps.max_compute_shared_memory_size >= 8384u &&
       (caps.subgroup_operations & kOnlineFeatures) == kOnlineFeatures;
   struct ShapeCase {
     int heads, kv_heads, width, keys;
@@ -1423,7 +1423,7 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
       (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 1024u) &&
       caps.max_compute_work_group_invocations >= 1024u &&
       caps.max_compute_work_group_size[0] >= 1024u &&
-      caps.max_compute_shared_memory_size >= 16640u &&
+      caps.max_compute_shared_memory_size >= 16768u &&
       (caps.subgroup_operations & kOnlineFeatures) == kOnlineFeatures &&
       omarchy::device(0).compute().binding_limit() >= 6u;
 
@@ -2868,7 +2868,7 @@ TEST_CASE("omarchy Track A Wave 3: L=1..8 MTP verify SDPA/conv/mask, coalesced S
       (caps.subgroup_size == 32u || caps.subgroup_size_32_admitted_max_wg >= 1024u) &&
       caps.max_compute_work_group_invocations >= 1024u &&
       caps.max_compute_work_group_size[0] >= 1024u &&
-      caps.max_compute_shared_memory_size >= 16640u &&
+      caps.max_compute_shared_memory_size >= 16768u &&
       (caps.subgroup_operations & kMsFeatures) == kMsFeatures;
   const char* sg32_env = std::getenv("MLX_OMARCHY_INKLING_SG32");
   const bool sg32_on =
@@ -3807,7 +3807,7 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
   constexpr uint32_t kQ8Threads = 1024u;
   // Mirror of the dispatch gate in primitives.cpp: shader shared usage is
   // s_max[32] + s_sum[32] + s_o[32 * (D + 1)] with S_O_STRIDE = 129 =
-  // 4192 floats = 16,768 B (not the bf16 sibling's unpadded 16,640).
+  // 4192 floats = 16,768 B.
   constexpr uint32_t kQ8Shared = 16768u;
   constexpr VkSubgroupFeatureFlags kQ8Features =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |

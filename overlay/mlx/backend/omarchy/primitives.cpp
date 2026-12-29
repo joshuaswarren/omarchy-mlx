@@ -37577,7 +37577,8 @@ void ScaledDotProductAttention::eval_gpu(
       const bool online_sg16 = head_dim == 256 && online_raw != nullptr &&
           std::strcmp(online_raw, "16") == 0;
       const uint32_t min_threads = online_sg16 ? 512u : 1024u;
-      const uint32_t min_shared = online_sg16 ? 8320u : 16640u;
+      // Each subgroup holds a max, a sum and a padded 129-float output row.
+      const uint32_t min_shared = online_sg16 ? 8384u : 16768u;
       constexpr VkSubgroupFeatureFlags kOnlineSubgroupFeatures =
           VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
           VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
@@ -37697,7 +37698,7 @@ void ScaledDotProductAttention::eval_gpu(
         k.strides()[1] % 4 == 0 && k.strides()[2] % 4 == 0 &&
         v.strides()[1] % 4 == 0 && v.strides()[2] % 4 == 0) {
       constexpr uint32_t kMsThreads = 1024u;
-      constexpr uint32_t kMsShared = 16640u;
+      constexpr uint32_t kMsShared = 16768u;
       constexpr VkSubgroupFeatureFlags kMsFeatures =
           VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
           VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
@@ -45657,8 +45658,7 @@ bool QuantizedSdpaDecode::use_fallback(Stream s) {
   const auto& caps = dev.capabilities();
   constexpr uint32_t kQ8Threads = 1024u;
   // Shader shared usage: s_max[32] + s_sum[32] + s_o[32 * (D + 1)] with
-  // S_O_STRIDE = 129 = 4192 floats = 16,768 B (the sibling bf16 kernel's
-  // 16,640 constant has an unpadded 32x128 s_o tile — do not copy it).
+  // S_O_STRIDE = 129, totaling 4192 floats = 16,768 B as in dense BF16.
   constexpr uint32_t kQ8Shared = 16768u;
   constexpr VkSubgroupFeatureFlags kQ8Features =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
