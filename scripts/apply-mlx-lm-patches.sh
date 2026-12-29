@@ -146,6 +146,7 @@ SERIES_PATCHES=(
   mlx-lm-batch-kv-compress.patch
   mlx-lm-sealkv-prokv.patch
   mlx-lm-server-consumer-detokenize.patch
+  mlx-lm-batch-rotating-kv.patch
   mlx-lm-request-admission.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
@@ -940,6 +941,8 @@ fi
 # Decode batched responses on the request thread (0.32 server API).
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-server-consumer-detokenize.patch
+  # Serve compressed sliding windows through the single-request decoder.
+  apply mlx-lm-batch-rotating-kv.patch
 fi
 # Reject tokenless input and publish the context only after batch insertion.
 # The 0.32 detokenizer patch above needs the original context publication.
