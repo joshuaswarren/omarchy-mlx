@@ -842,6 +842,29 @@ print("gated_delta fallback: composed ops on non-Metal without the fused op")
     _run_patched(code, module)
 
 
+@pytest.mark.parametrize("version", VERSIONS)
+def test_quantized_gqa_keeps_each_batch_mask(tmp_path, version):
+    pytest.importorskip("transformers")
+    site = _patched_mlx_lm(tmp_path, version)
+    _run_patched(
+        """
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import mlx.core as mx
+from mlx_lm.models.base import quantized_scaled_dot_product_attention
+
+# Batch and KV heads both equal two: a missing axis silently masks by head.
+q = mx.zeros((2, 4, 1, 64))
+kv = mx.broadcast_to(mx.arange(2, dtype=mx.float32)[None, None, :, None], (2, 2, 2, 64))
+mask = mx.eye(2, dtype=mx.bool_)[:, None, None, :]
+for bits in (4, 8):
+    packed = mx.quantize(kv, group_size=64, bits=bits)
+    out = quantized_scaled_dot_product_attention(q, packed, packed, scale=1, mask=mask, bits=bits)
+    assert out[:, :, 0, 0].tolist() == [[0.] * 4, [1.] * 4]
+""", site)
+
+
 def test_qwen4_split_prefix_matches_contiguous_attention(tmp_path):
     pytest.importorskip("transformers")
     site = _patched_mlx_lm(tmp_path, "0.32.0")

@@ -1,0 +1,11 @@
+--- a/mlx_lm/models/base.py
++++ b/mlx_lm/models/base.py
+@@ -90,6 +90,8 @@
+             q_indices = mx.arange(kL - qL, kL)
+             k_indices = mx.arange(kL)
+             mask = q_indices[:, None] >= k_indices[None]
++        if n_repeats > 1 and mask.ndim == 4 and mask.shape[1] == 1:
++            mask = mx.expand_dims(mask, -3)
+         if mask.dtype == mx.bool_:
+             scores = mx.where(mask, scores, mx.finfo(scores.dtype).min)
+         else:
