@@ -451,6 +451,7 @@ class PatchFetchTests(unittest.TestCase):
                 "mlx-lm-server-cache-sampler.patch",
                 "mlx-lm-kv-precision-boundary.patch",
                 "mlx-lm-server-consumer-detokenize.patch",
+                "mlx-lm-qwen4-batch-budget.patch",
                 "mlx-lm-kvarn-kv.patch",
                 "mlx-lm-afmoe-eq4-topk.patch",
                 "mlx-lm-twoseg-affine-quant.patch",
