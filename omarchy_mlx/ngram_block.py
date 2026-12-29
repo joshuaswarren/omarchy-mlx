@@ -23,7 +23,8 @@ Reference semantics, pure Python, no mlx import:
    and nothing else — a ban only disappears when its last occurrence rolls
    back, so n-grams seen k times keep their ban until all k sources unwind.
 3. Seed parity. ``seed(ids)`` indexes a prefilled prompt to the identical
-   state ``push`` per token would reach, without paying one call per token.
+   state pushes would reach — it is one ``push`` call per token, a
+   convenience over the same live state, not a faster path.
 4. Bounded state. ``fanout`` holds at most ``len(hist)`` keys and
    ``journal`` exactly ``len(hist)`` entries; no auxiliary growth per step.
 """
