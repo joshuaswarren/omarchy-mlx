@@ -81,6 +81,7 @@ SERIES_PATCHES=(
   mlx-lm-gated-delta-raw.patch
   mlx-lm-gated-delta-ops-fallback.patch
   mlx-lm-gdn-lazy-gates.patch
+  mlx-lm-qwen4-split-prefix.patch
   mlx-lm-greedy-prune.patch
   mlx-lm-qwen35-qk-scaled.patch
   mlx-lm-qwen35-gdn-conv.patch
@@ -527,9 +528,8 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen35-gdn-conv-delta.py" "$VENV"
 # `import mlx_lm.models.qwen4_moe` fails out of the box in a packaged venv
 # (Darkhorse launch blocker, 2026-12-13). Own script: the packaged flow
 # (install.sh --system / --patch-venv) can also call it directly. Installed
-# here, before the three Qwen4 patchers below that edit these files: run
-# after them, a fresh venv skipped all three and only a second run patched
-# qwen4_exp (#2562).
+# here, before the Qwen4 patchers below. Installing the models later
+# left qwen4_exp unpatched until a second run on a fresh venv (#2562).
 bash "$ROOT/scripts/install-vendored-mlx-lm-models.sh" "$VENV"
 # Qwen4-35B hyper-connection mixers + inject (qwen4_exp/layers.py): the
 # GatedResidual chain (group RMSNorm + two Q4/Q8-g64 affine mixer GEMVs +
@@ -545,6 +545,14 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen4-hc-mix.py" "$VENV"
 # one fused dispatch through mx.fast.moe_shared_residual, bit-identical to the
 # composed ops. Kill switch MLX_OMARCHY_MOE_COMBINE=0.
 python3 "$ROOT/scripts/patch-mlx-lm-qwen4-moe-combine.py" "$VENV"
+# Restored 0.32 KVCache stores the prefix separately from subsequent writes.
+# Patch the vendored indexer after HC/MoE so fresh installs and upgrades
+# have the same layer source. Leave unrelated upstream implementations alone.
+qwen4_layers="$SITE/mlx_lm/models/qwen4_exp/layers.py"
+if [[ "$SERIES" == "patches/mlx-lm-0.32" && -f "$qwen4_layers" ]] &&
+    grep -Fq 'cache._omarchy_indexer = True' "$qwen4_layers"; then
+  apply mlx-lm-qwen4-split-prefix.patch
+fi
 # Qwen4-35B looped-core sidecar (qwen4_exp/model.py + new loop.py): a model
 # directory bundling loop_adapter_mlx.json + loop_adapter_mlx.safetensors
 # (mlx_serve_looped_qwen4_exp_v1) replays its middle-layer core for extra

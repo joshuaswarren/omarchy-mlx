@@ -199,6 +199,8 @@ def test_full_series_applies(venv):
     expected_series = "patches/mlx-lm-0.32" if version == "0.32.0" else "patches"
     assert f"mlx-lm patch series: {expected_series}" in r.stdout
     models = venv_root / "lib" / "python3.11" / "site-packages" / "mlx_lm" / "models"
+    qwen4 = (models / "qwen4_exp" / "layers.py").read_text()
+    assert ("def _take_split(" in qwen4) == (version == "0.32.0")
     assets = {
         "bailing_moe_v3_vl.py": "ling33.py",
         "ling33_csa.py": "ling33_csa.py",
@@ -681,3 +683,57 @@ assert calls == ["ops"], f"fallback dispatched {calls}, want ['ops']"
 print("gated_delta fallback: composed ops on non-Metal without the fused op")
 """
     _run_patched(code, module)
+
+
+def test_qwen4_split_prefix_matches_contiguous_attention(tmp_path):
+    pytest.importorskip("transformers")
+    site = _patched_mlx_lm(tmp_path, "0.32.0")
+    _run_patched(
+        """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import mlx.core as mx
+mx.set_default_device(mx.cpu)
+from mlx_lm.models.base import create_attention_mask
+from mlx_lm.models.cache import CacheList, KVCache
+from mlx_lm.models.qwen4_exp.layers import Attention
+
+mx.random.seed(19)
+layer = Attention(SimpleNamespace(
+    hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+    partial_rotary_factor=0.5, rope_theta=10000, rms_norm_eps=1e-6,
+    indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=8, indexer_budget=8,
+    indexer_compress_ratio=4, sparse_attention=True, sparse_prefill_fused=False,
+    sparse_prefill_min_context=32768,
+))
+layer.eval()
+
+def run(x, cache):
+    return layer(x, mask=create_attention_mask(x, cache=cache[0]), cache=cache)
+
+for sparse_min in (1, 32768):
+    layer.sparse_prefill_min_context = sparse_min
+    for history in (12, 13, 15):
+        dense = CacheList(KVCache(), KVCache())
+        mx.eval(run(mx.random.normal((1, history, 32)), dense))
+        restored = CacheList.from_state(dense.state)
+
+        # Prefill before, on and across a block boundary. Continue decoding,
+        # then overwrite the tail and finally rewind into the frozen prefix.
+        for target, lengths in ((history, (2, 1, 1, 1)), (history + 1, (3,)), (history - 1, (2, 1))):
+            for cache in (dense, restored):
+                cache.trim(cache[0].offset - target)
+            assert all(c.prefix_offset == min(history, target) for c in restored.caches)
+            prefixes = [(c.prefix_keys, c.prefix_values) for c in restored.caches]
+            for length in lengths:
+                x = mx.random.normal((1, length, 32))
+                wanted, actual = run(x, dense), run(x, restored)
+                assert mx.allclose(actual, wanted, rtol=1e-5, atol=1e-6).item()
+                n = dense[1].offset
+                summaries = restored[1].keys_and_values()[1]
+                assert mx.array_equal(summaries[:, :, 3::4], dense[1].values[:, :, 3:n:4]).item()
+                for cache, (keys, values) in zip(restored.caches, prefixes):
+                    assert cache.prefix_keys is keys and cache.prefix_values is values
+""", site)
