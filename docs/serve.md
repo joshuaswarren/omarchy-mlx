@@ -605,10 +605,13 @@ one request across cards.
   `mx.device_count(mx.gpu)` and `mx.device_info(mx.Device(mx.gpu, i))`.
   A device on the Honeykrisp or Borealis driver (`architecture`) is the
   internal GPU; every other device is an eGPU.
-- `DevicePool(target)` starts a worker per eGPU. `target(device)` runs in
-  the worker and returns a handler that turns one picklable request into
-  one picklable response; `submit(request)` returns a
-  `concurrent.futures.Future`.
+- `DevicePool(target)` runs one worker per eGPU, started on its first
+  request. `target(device)` runs in the worker and returns a handler that
+  turns one picklable request into one picklable response;
+  `submit(request)` returns a `concurrent.futures.Future`.
+- `pool.live_devices`, `pool.running_devices` and `pool.evicted` report
+  the devices not evicted, the devices with a live worker, and the
+  devices lost.
 - Balance: each request goes to the worker with the fewest requests in
   flight, round-robin among equals.
 - Failover: a worker that reports `VK_ERROR_DEVICE_LOST`, exits, or cannot
