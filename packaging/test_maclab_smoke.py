@@ -98,12 +98,14 @@ class MaclabSmokeInterpreterTest(unittest.TestCase):
         # median must come out over the finite rows only.
         shim = CHILD_SHIM.replace(
             '"decode_tps": 2.0',
-            '"decode_tps": (_state["calls"] == 0 and float("nan")) or (2.0 if _state["calls"] == 1 else 4.0)'
+            '"decode_tps": [float("nan"), 2.0, 4.0][n]'
         ).replace(
-            "import sys\n",
-            "import sys\n_calls_path = __file__ + '.calls'\n"
-            "try:\n    _n = int(open(_calls_path).read())\nexcept OSError:\n    _n = 0\n"
-            "open(_calls_path, 'w').write(str(_n + 1))\n_state = {'calls': _n}\n"
+            "    print(json.dumps({",
+            "    from pathlib import Path\n"
+            "    calls = Path(__file__ + '.calls')\n"
+            "    n = int(calls.read_text()) if calls.exists() else 0\n"
+            "    calls.write_text(str(n + 1))\n"
+            "    print(json.dumps({"
         )
         with tempfile.TemporaryDirectory() as td:
             py = Path(td) / "python"
