@@ -455,6 +455,7 @@ class PatchFetchTests(unittest.TestCase):
                 "mlx-lm-afmoe-eq4-topk.patch",
                 "mlx-lm-twoseg-affine-quant.patch",
                 "mlx-lm-twoseg-kv.patch",
+                "mlx-lm-twoseg-prefix-view.patch",
                 "mlx-lm-twoseg-sealkv.patch",
                 "mlx-lm-gpu-suffix.patch",
                 "mlx-lm-rotating-quantized-state.patch",
