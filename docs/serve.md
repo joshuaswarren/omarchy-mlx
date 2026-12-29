@@ -713,7 +713,10 @@ fetches the model list reads the ceiling without a second request:
 
 `state` is `nominal` at or under the pressure threshold (0.5, 77.5 °C),
 `throttled` above it, and `critical` above 0.95 (93.25 °C, the last of the
-headroom before the throttle point). `max_agent_slots` is the admitted decode
+headroom before the throttle point). A hot governor stays `throttled` through
+its hysteresis band (down to 0.4) until the pressure falls below it, so a die
+sitting on the threshold does not flip the state or the ceiling.
+`max_agent_slots` is the admitted decode
 batch scaled by the state: the whole batch when nominal, the governor's half
 when throttled, and one slot when critical. It is never zero while the server
 answers, never over the admitted batch, and `null` when nothing is governed

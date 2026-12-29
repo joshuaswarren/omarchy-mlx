@@ -311,6 +311,7 @@ class HysteresisBandTests(unittest.TestCase):
                          (thermal.STATE_NOMINAL, 32))
         self.assertEqual(decision.max_agent_slots, decision.batch_size)
 
+
 def _stub_server():
     """A ResponseGenerator and BatchGenerator with the surfaces the pinned
     mlx-lm 0.31.3 loop gives the governor, enough for one batch to be
@@ -440,6 +441,24 @@ class PublishedTests(unittest.TestCase):
                              {"state": state,
                               "max_agent_slots": thermal.agent_slot_ceiling(state, 8)},
                              state)
+
+    def test_the_band_publishes_the_throttled_cut_on_both_surfaces(self):
+        # Hot, then a cooling reading in the hysteresis band. The loop still
+        # queues and halves the batch there, so both surfaces publish the
+        # throttled cut, never the whole batch the bare reading would name,
+        # and a gate polling either reads one steady ceiling.
+        band = sample(thermal.PRESSURE_THRESHOLD - thermal.HYSTERESIS / 2)
+        gen, gov, every_turn = _served(READINGS[thermal.STATE_THROTTLED])
+        with every_turn, mock.patch.object(thermal, "read_sample", return_value=band):
+            body = _health(gen, gov)
+            entry = _models(gen, gov)["data"][0]
+        self.assertEqual((body["state"], body["max_agent_slots"], body["batch_size"]),
+                         (thermal.STATE_THROTTLED, 4, 4))
+        self.assertEqual(body["batch_size_multiplier"], 0.5)
+        self.assertTrue(body["queueing"])
+        self.assertEqual(body["prefill_batch_size"], 2)
+        self.assertEqual(entry["admission"],
+                         {"state": thermal.STATE_THROTTLED, "max_agent_slots": 4})
 
     def test_without_a_governor_the_state_is_published_but_no_ceiling(self):
         # Nothing is governed, so nothing claims a ceiling; the state still
