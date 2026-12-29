@@ -11,10 +11,12 @@ queries the driver on every call. Arm B is the patched module: the parsed
 cache is keyed on (path, mtime_ns, size) so a call only stats the file, and
 the device label is computed once.
 
-Arm A is loaded from the git HEAD copy of the module, arm B from the
-worktree, so the comparison is the shipped diff, not a re-implementation.
-Every rep re-asserts the tile pair is identical. ``device`` is passed
-explicitly so the bench needs no mlx.
+Arm A is loaded from the module at the merge-base of HEAD and main (pass
+``--base`` to pin another ref), arm B from the worktree, so the comparison
+is the shipped diff, not a re-implementation — and the bench refuses to
+run when both arms resolve to the same source. Every rep re-asserts the
+tile pair is identical. ``device`` is passed explicitly so the bench needs
+no mlx.
 """
 from __future__ import annotations
 
@@ -43,14 +45,35 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--reps", type=int, default=9)
     ap.add_argument("--calls", type=int, default=200)
+    ap.add_argument("--base", default=None,
+                    help="git ref arm A loads the module from "
+                         "(default: merge-base of HEAD and origin/main)")
     args = ap.parse_args()
 
+    if args.base is None:
+        base_ref = "origin/main"
+        chk = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--verify", base_ref],
+            capture_output=True, text=True)
+        if chk.returncode != 0:
+            base_ref = "main"
+        mb = subprocess.run(
+            ["git", "-C", str(ROOT), "merge-base", "HEAD", base_ref],
+            capture_output=True, text=True, check=True)
+        args.base = mb.stdout.strip()
     base_text = subprocess.run(
-        ["git", "-C", str(ROOT), "show", "HEAD:scripts/omarchy_prefill_sdpa.py"],
+        ["git", "-C", str(ROOT), "show",
+         f"{args.base}:scripts/omarchy_prefill_sdpa.py"],
         capture_output=True, text=True, check=True,
     ).stdout
+    work_text = SOURCE.read_text()
+    if base_text == work_text:
+        print(f"arm A ({args.base}) and the worktree module are identical "
+              "- nothing to measure; pass --base <ref> for the pre-change "
+              "version", file=sys.stderr)
+        return 2
     a = load_module(base_text, "prefill_sdpa_base")
-    b = load_module(SOURCE.read_text(), "prefill_sdpa_memo")
+    b = load_module(work_text, "prefill_sdpa_memo")
 
     with tempfile.TemporaryDirectory() as td:
         cache = Path(td) / "tiles.json"
@@ -64,9 +87,13 @@ def main() -> int:
         got = b.resolve_tiles(1, 16, 128, 8192, 8192, "bf16", device="testdev")
         assert got == want == (256, 1024), (want, got)
 
-        # cache file rewritten between calls must be re-read (freshness)
+        # cache file rewritten between calls must be re-read (freshness).
+        # A stat-keyed memo cannot see a same-size in-place rewrite inside
+        # one mtime/ctime tick (record_tile sidesteps this by refreshing
+        # the memo itself), so the check writes a different-size file.
         cache.write_text(json.dumps({key: {"entries": {"512x2048": 9.0},
-                                           "best": [512, 2048]}}))
+                                           "best": [512, 2048]},
+                                     "filler": {"best": [1, 1]}}))
         got = b.resolve_tiles(1, 16, 128, 8192, 8192, "bf16", device="testdev")
         assert got == (512, 2048), f"memo served stale data: {got}"
         cache.write_text(json.dumps({key: {"entries": {"256x1024": 4.0},

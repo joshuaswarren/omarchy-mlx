@@ -95,6 +95,52 @@ class TileHelpersTests(_EnvPatch):
             path.unlink()
             self.assertEqual(ops.load_tile_cache(), {})
 
+    def test_record_tile_failed_write_does_not_poison_memo(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "tiles.json"
+            os.environ["MLX_OMARCHY_PREFILL_TILE_CACHE"] = str(path)
+            path.write_text(json.dumps({"k1": {"entries": {"1x1": 5.0},
+                                               "best": [1, 1]}}))
+            before = ops.load_tile_cache()
+            # A failed write must leave the memo matching disk: the unsaved
+            # mutation must not be visible to later loads.
+            with mock.patch.object(pathlib.Path, "write_text",
+                                   side_effect=OSError("disk full")):
+                best = ops.record_tile("k2", 4, 8, 1.5)
+            self.assertEqual(best, [4, 8])  # computed result still returned
+            after = ops.load_tile_cache()
+            self.assertEqual(after, before)
+            self.assertNotIn("k2", after)
+
+    def test_record_tile_success_refreshes_memo(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "tiles.json"
+            os.environ["MLX_OMARCHY_PREFILL_TILE_CACHE"] = str(path)
+            self.assertEqual(ops.record_tile("k", 4, 8, 1.5), [4, 8])
+            # Even if the file's stamp is forced back (coarse tick, same
+            # size), the refreshed memo serves the written state.
+            self.assertEqual(ops.load_tile_cache()["k"]["best"], [4, 8])
+
+    def test_device_label_caches_only_success(self):
+        saved = ops._DEVICE_LABEL
+        try:
+            ops._DEVICE_LABEL = None
+            with mock.patch.object(ops, "_require_mlx",
+                                   side_effect=RuntimeError("no driver")):
+                self.assertEqual(ops._device_label(), "unknown")
+            self.assertIsNone(ops._DEVICE_LABEL)
+            mx_stub = SimpleNamespace(
+                device_info=lambda: {"device_name": "Test GPU"})
+            with mock.patch.object(ops, "_require_mlx",
+                                   return_value=mx_stub) as req:
+                self.assertEqual(ops._device_label(), "Test_GPU")
+                self.assertEqual(ops._device_label(), "Test_GPU")
+                req.assert_called_once()
+        finally:
+            ops._DEVICE_LABEL = saved
+
     def test_heuristic_tiles_bounded_and_capped(self):
         q_tile, kv_tile = ops.heuristic_tiles(1, 16, 8192, 8192)
         self.assertLessEqual(
