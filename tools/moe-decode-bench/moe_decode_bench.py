@@ -28,6 +28,9 @@ see moe_fixture.py), warms it up, then measures:
                      rate of the decode/parse/validate pipeline; the full
                      MoE forward still runs for every token.
 
+On Apple Silicon, memory also records every expert's post-decode tier,
+the highest sampled kernel pressure level and peak vm_stat working set.
+
 Cold start (the first round before warm-up) is recorded separately from
 the warm steady state, and the tool leg's timings are kept apart from the
 greedy perf leg.
@@ -60,6 +63,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,6 +74,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent.parent / "scripts"))
 
 import moe_fixture as fx  # noqa: E402
+import moe_memory  # noqa: E402
 
 SCHEMA = "moe-decode-bench/1"
 ENGINE = "moe_decode_bench"
@@ -412,6 +417,9 @@ def validate_receipt_shape(receipt: dict[str, Any]) -> list[str]:
         errors.append(f"tool_call_pass_rate must be within [0, 1], got {r!r}")
     if receipt.get("schema") != SCHEMA:
         errors.append(f"schema must be {SCHEMA!r}, got {receipt.get('schema')!r}")
+    env = receipt.get("env")
+    if isinstance(env, dict) and env.get("system") == "Darwin" and env.get("machine") == "arm64":
+        errors += moe_memory.validate_memory(receipt.get("memory"), receipt.get("fixture"))
     return errors
 
 
@@ -765,7 +773,7 @@ def _live(args: argparse.Namespace) -> int:
         [{"role": "system", "content": args.system},
          {"role": "user", "content": args.prompt}])
     prompt_ids = perf_prompt_ids(tokenizer, prompt_text, args.prompt_tokens)
-    mx.eval(model.parameters())
+    apple_silicon = env["system"] == "Darwin" and env["machine"] == "arm64"
 
     def measure(prompt_ids_, n_tokens, *, sampler=None, logits_processors=None, eos_id=None):
         return measure_decode(generate_step, mx, model, prompt_ids_, n_tokens,
@@ -775,12 +783,20 @@ def _live(args: argparse.Namespace) -> int:
     print(f"perf leg: {args.prompt_tokens} prompt tokens, {args.tokens} pinned decode "
           f"tokens, warmup {args.warmup}, rounds {args.rounds}")
     try:
-        mx.clear_cache()
-        perf = run_perf_leg(measure, prompt_ids, args.tokens, args.warmup, args.rounds)
-        print(f"tool leg: {len(cases)} cases")
-        tools = run_tool_leg(measure, tokenizer, cases)
-        mx.eval(mx.zeros(1))
-        peak_vram = int(mx.get_peak_memory())
+        with (moe_memory.sample_pressure() if apple_silicon else nullcontext()) as pressure:
+            mx.eval(model.parameters())
+            mx.clear_cache()
+            perf = run_perf_leg(measure, prompt_ids, args.tokens, args.warmup, args.rounds)
+            if apple_silicon:
+                mx.synchronize()
+                residency = moe_memory.expert_residency(model, cfg)
+            print(f"tool leg: {len(cases)} cases")
+            tools = run_tool_leg(measure, tokenizer, cases)
+            mx.eval(mx.zeros(1))
+            peak_vram = int(mx.get_peak_memory())
+    except moe_memory.MeasurementError as exc:
+        print(f"REFUSING TO EMIT NUMBERS: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:  # noqa: BLE001
         if is_memory_error(exc):
             print(f"REFUSING TO EMIT NUMBERS: decode OOM ({exc})", file=sys.stderr)
@@ -793,6 +809,9 @@ def _live(args: argparse.Namespace) -> int:
               "ram_metric": "getrusage ru_maxrss (process peak resident set)",
               "note": ("on Apple Silicon both draw from one unified memory pool; "
                        "they overlap and are not additive")}
+    if apple_silicon:
+        memory.update(expert_residency=residency, residency_source=moe_memory.RESIDENCY_SOURCE,
+                      peak_unified_memory_pressure=pressure)
     receipt = build_receipt(
         perf=perf, tools=tools, memory=memory, fixture=fx.fixture_identity(cfg),
         prompt={"tokens": len(prompt_ids), "sha256": ids_digest(prompt_ids),

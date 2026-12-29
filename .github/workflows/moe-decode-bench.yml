@@ -15,7 +15,8 @@ name: MoE decode benchmark
 #                 32-expert fixture decode, gates the receipt with
 #                 validate_receipt.py --require-m-series (five fields,
 #                 tool_call_pass_rate 1.0, provenance match, Apple M
-#                 chip), and uploads the receipt as the run artifact.
+#                 chip, expert tiers and vm_stat peak), cross-checks
+#                 capacity, and uploads the receipt as the run artifact.
 #
 # No model download in either job: the fixture is seeded random weights.
 
@@ -89,10 +90,19 @@ jobs:
         run: |
           python tools/moe-decode-bench/moe_decode_bench.py \
             --out moe-decode-m-series.json --require-m-series
-      - name: Gate the receipt
+      - name: Gate the receipt against the runner's memory capacity
         run: |
+          # Retain only the capacity, never the raw hardware profile or identifiers.
+          gib=$(python - <<'PY'
+          import json, re, subprocess
+          raw = subprocess.check_output(
+              ["system_profiler", "SPHardwareDataType", "-json"], timeout=30)
+          size = json.loads(raw)["SPHardwareDataType"][0]["physical_memory"]
+          print(int(re.fullmatch(r"(\d+) GB", size)[1]))
+          PY
+          )
           python tools/moe-decode-bench/validate_receipt.py moe-decode-m-series.json \
-            --require-m-series --min-tool-pass 1.0
+            --require-m-series --require-memory-gib "$gib" --min-tool-pass 1.0
       - uses: actions/upload-artifact@v4
         with:
           name: moe-decode-receipt

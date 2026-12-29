@@ -14,6 +14,8 @@ change moves:
 
 On Apple Silicon both memory numbers draw from one unified memory pool;
 they overlap and are not additive.
+The `memory` block also records a post-decode snapshot of every expert's
+weights and peak system-wide pressure on Apple Silicon.
 
 ## Requirements
 
@@ -94,6 +96,44 @@ machine, chip, python, mlx, mlx_lm, device, load1), each with a declared
 value shape; the harness and the validator both reject an undeclared key
 or a wrong shape, and both refuse the host name of the machine they run
 on. The receipt never carries a host name.
+
+### Apple Silicon memory
+
+`memory.expert_residency` has one row per zero-based `(layer, expert)`
+(64 rows by default). After the last timed decode and before tool calls,
+the harness queries Darwin `mincore` on the live gate, up and down weight
+buffers. Each row counts only the bytes intersecting that expert's slices,
+including when two experts share a page. `resident_bytes` plus
+`paged_out_bytes` equals `weight_bytes`; router and KV bytes are excluded.
+
+- `VRAM`: resident in an MLX Metal shared buffer (DLPack device Metal).
+- `RAM`: resident in a CPU buffer.
+- `swap`: at least one byte is on a page Darwin marks `MINCORE_PAGED_OUT`.
+  This includes the compressor pager and does not imply a disk write.
+
+These are logical tiers on one pool, not separate physical VRAM and RAM.
+The fixture keeps all experts in its stacked projections, including experts
+not selected by the last token. Neither `vm_stat` nor `system_profiler`
+identifies experts. An indeterminate page fails the run instead of turning
+a system-wide swap counter into an expert assignment.
+
+`memory.peak_unified_memory_pressure` records two independent sampled
+maxima from weight materialization through the tool leg. The harness
+samples at both boundaries and waits 50 ms between background probes:
+
+- `peak_level` is the worst kernel pressure level (`normal`, `warning`,
+  `critical`) from `sysctl -n kern.memorystatus_vm_pressure_level`.
+- `peak_bytes` is the largest observed working set: the sum of `Pages
+  active`, `Pages wired down` and `Pages occupied by compressor` in **one**
+  `vm_stat` snapshot, times its page size. `peak_vm_stat` retains those
+  counters. `peak_percent` is this working set divided by `physical_bytes`
+  (`sysctl -n hw.memsize`), as a percentage, not the kernel pressure level.
+
+To enforce the 48 GB configuration, run the validator with
+`--require-m-series --require-memory-gib 48`. The gate checks the capacity
+(51,539,607,552 bytes), recomputes the peak from the captured counters and
+checks each expert's tier and byte totals. CI takes the expected capacity
+from `system_profiler SPHardwareDataType`.
 
 ## Tests
 

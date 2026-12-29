@@ -4,6 +4,7 @@
 """Fail-closed gate for a moe-decode-bench receipt.
 
     python3 validate_receipt.py receipt.json [--require-m-series]
+                                         [--require-memory-gib 48]
                                          [--min-tool-pass 1.0]
                                          [--min-decode-tok-s 0]
 
@@ -14,6 +15,8 @@ agree with its pass rate, the pass rate meets --min-tool-pass, the decode
 rate meets --min-decode-tok-s, every timed round is present, the loaded
 mlx binary matched its wheel RECORD (provenance.verified == "match"), and,
 with --require-m-series, the run was on macOS arm64 with an Apple M chip.
+Apple Silicon receipts must cover every expert and reconcile the peak
+working set with vm_stat. --require-memory-gib gates the physical capacity.
 Every miss is printed; the first one sets exit 1. --self-test proves the
 gate rejects a broken receipt and accepts a good one (no mlx needed).
 """
@@ -30,15 +33,21 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
 import moe_decode_bench as mdb  # noqa: E402
+import moe_memory  # noqa: E402
 
 
 def validate(receipt: Any, *, require_m_series: bool, min_tool_pass: float,
-             min_decode_tok_s: float) -> list[str]:
+             min_decode_tok_s: float, require_memory_gib: int | None = None) -> list[str]:
     """Every rule the CI gate enforces; empty list means pass."""
     errors: list[str] = []
     if not isinstance(receipt, dict):
         return ["receipt is not a JSON object"]
     errors += mdb.validate_receipt_shape(receipt)
+    if require_memory_gib is not None:
+        memory = receipt.get("memory")
+        peak = memory.get("peak_unified_memory_pressure") if isinstance(memory, dict) else None
+        if not isinstance(peak, dict) or peak.get("physical_bytes") != require_memory_gib << 30:
+            errors.append(f"--require-memory-gib: expected {require_memory_gib} GiB physical memory")
     # Field-dependent rules run only when the field they read is usable,
     # so a receipt with several defects reports all of them.
     rate = receipt.get("tool_call_pass_rate")
@@ -129,7 +138,21 @@ def _good_receipt() -> dict[str, Any]:
                 "machine": "arm64", "chip": "Apple M1 (Virtual)", "python": "3.11.9",
                 "mlx": "0.32.4", "mlx_lm": "0.31.3", "device": "Device(gpu, 0)",
                 "load1": 1.5},
-        "fixture": {"kind": "sparse-moe-fixture", "experts": 32, "top_k": 4},
+        "fixture": {"kind": "sparse-moe-fixture", "experts": 2, "top_k": 1,
+                    "layers": 1, "dim": 32, "ffn": 64},
+        "memory": {
+            "residency_source": moe_memory.RESIDENCY_SOURCE,
+            "expert_residency": [
+                {"layer": 0, "expert": i, "tier": "VRAM", "device": "metal",
+                 "weight_bytes": 24576, "resident_bytes": 24576, "paged_out_bytes": 0}
+                for i in range(2)],
+            "peak_unified_memory_pressure": {
+                "source": "vm_stat", "page_size_bytes": 16384, "physical_bytes": 48 << 30,
+                "level_source": "kern.memorystatus_vm_pressure_level", "peak_level": "normal",
+                "samples": 3, "sample_interval_ms": 50, "peak_bytes": 12 << 30,
+                "peak_percent": 25.0, "peak_vm_stat": {
+                    "Pages active": 524288, "Pages wired down": 196608,
+                    "Pages occupied by compressor": 65536}}},
     }
 
 
@@ -198,9 +221,12 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="validate_receipt", description=__doc__.split("\n\n")[0])
     ap.add_argument("receipt", help="path to a moe-decode-bench JSON receipt")
     ap.add_argument("--require-m-series", action="store_true")
+    ap.add_argument("--require-memory-gib", type=int, help="required unified memory capacity in GiB")
     ap.add_argument("--min-tool-pass", type=float, default=1.0)
     ap.add_argument("--min-decode-tok-s", type=float, default=0.0)
     args = ap.parse_args(argv)
+    if args.require_memory_gib is not None and args.require_memory_gib <= 0:
+        ap.error("--require-memory-gib must be positive")
     if not 0.0 <= args.min_tool_pass <= 1.0:
         ap.error("--min-tool-pass must be within [0, 1]")
     path = Path(args.receipt)
@@ -210,6 +236,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"REJECTED: cannot read receipt {path}: {exc}", file=sys.stderr)
         return 1
     errors = validate(receipt, require_m_series=args.require_m_series,
+                      require_memory_gib=args.require_memory_gib,
                       min_tool_pass=args.min_tool_pass,
                       min_decode_tok_s=args.min_decode_tok_s)
     if errors:

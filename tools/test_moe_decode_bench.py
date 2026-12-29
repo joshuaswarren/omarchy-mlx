@@ -12,12 +12,15 @@ contracts (pinned length, pass-rate counting, receipt shape), not timings.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import platform
 import socket
 import subprocess
 import sys
 from pathlib import Path
+from threading import Event, current_thread, main_thread
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,6 +29,7 @@ sys.path.insert(0, str(HERE))
 
 import moe_decode_bench as mdb  # noqa: E402
 import moe_fixture as fx  # noqa: E402
+import moe_memory as mem  # noqa: E402
 import validate_receipt as vr  # noqa: E402
 
 
@@ -364,6 +368,130 @@ def test_validate_receipt_shape_is_fail_closed():
     bad = dict(receipt)
     bad["schema"] = "other/1"
     assert any("schema" in e for e in mdb.validate_receipt_shape(bad))
+
+
+# -- Apple Silicon memory --------------------------------------------------
+
+
+def test_expert_snapshot_uses_the_three_banks_in_every_layer(monkeypatch):
+    cfg = fx.FixtureConfig(layers=2, experts=2, top_k=1, dim=32, ffn=64)
+
+    class Bank(((ctypes.c_float * cfg.dim) * cfg.ffn) * cfg.experts):
+        def __dlpack_device__(self):
+            return (self.device, 0)
+
+    def layer(device):
+        banks = [Bank() for _ in range(3)]
+        for bank in banks:
+            bank.device = device
+        mlp = SimpleNamespace(**{name: SimpleNamespace(weight=w) for name, w in
+                                 zip(("gate_proj", "up_proj", "down_proj"), banks)})
+        return SimpleNamespace(block_sparse_moe=SimpleNamespace(switch_mlp=mlp))
+
+    calls = []
+
+    def query(address, length, page_size):
+        assert address % page_size == 0
+        calls.append(length)
+        # One whole projection, not an entire expert, was paged out.
+        flag = 0xA0 if len(calls) == 5 else 0x81
+        return bytes([flag]) * ((length + page_size - 1) // page_size)
+
+    monkeypatch.setattr(mem, "_mincore", query)
+    model = SimpleNamespace(layers=[layer(8), layer(1)])
+    rows = mem.expert_residency(model, cfg)
+    assert len(calls) == 6
+    assert [(r["layer"], r["expert"], r["tier"]) for r in rows] == [
+        (0, 0, "VRAM"), (0, 1, "VRAM"), (1, 0, "swap"), (1, 1, "swap")]
+    assert rows[2]["paged_out_bytes"] == 8192 and rows[2]["resident_bytes"] == 16384
+    assert all(r["weight_bytes"] == 24576 for r in rows)
+    assert mem.expert_residency(model, cfg)[2]["tier"] == "RAM"
+    model.layers[0].block_sparse_moe.switch_mlp.down_proj.weight.device = 1
+    with pytest.raises(mem.MeasurementError, match="mixed"):
+        mem.expert_residency(model, cfg)
+
+
+def test_shared_boundary_pages_only_count_the_expert_overlap():
+    flags = bytes([1, 0x20, 1])
+    assert mem._paged_bytes(flags, 1024, 16384, 16384) == 1024
+    assert mem._paged_bytes(flags, 17408, 16384, 16384) == 15360
+    assert mem._paged_bytes(flags, 0, 16384, 16384) == 0
+    for unknown in (0, 0x80, 0x21):
+        with pytest.raises(mem.MeasurementError, match="indeterminate"):
+            mem._paged_bytes(bytes([unknown]), 0, 1, 4096)
+
+
+def _vm_text(active=524288, page_size=16384):
+    return f"""Mach Virtual Memory Statistics: (page size of {page_size} bytes)
+Pages active:                         {active}.
+Pages wired down:                     196608.
+Pages stored in compressor:           312456.
+Pages occupied by compressor:          65536.
+Swapouts:                             123456.
+"""
+
+
+def test_48_gib_peak_uses_an_in_run_vm_stat_sample_and_independent_kernel_level(monkeypatch):
+    observed = Event()
+
+    def read(*cmd):
+        if cmd == ("sysctl", "-n", "hw.memsize"):
+            return "51539607552\n"
+        if cmd == ("vm_stat",):
+            return _vm_text(1 if current_thread() is main_thread() else 524288)
+        assert cmd == ("sysctl", "-n", "kern.memorystatus_vm_pressure_level")
+        if current_thread() is main_thread():
+            return "4"
+        observed.set()
+        return "1"
+
+    monkeypatch.setattr(mem, "_read", read)
+    monkeypatch.setattr(mem.os, "sysconf", lambda key: 16384)
+    with mem.sample_pressure() as peak:
+        assert observed.wait(5)
+    assert peak["samples"] >= 3 and peak["peak_level"] == "critical"
+    assert peak["physical_bytes"] == 48 << 30
+    assert peak["peak_bytes"] == 12 << 30 and peak["peak_percent"] == 25
+    assert peak["peak_vm_stat"] == {"Pages active": 524288, "Pages wired down": 196608,
+                                    "Pages occupied by compressor": 65536}
+    assert mem._valid_pressure(peak)
+
+
+def test_bad_or_failed_native_probes_never_become_zero_pressure(monkeypatch):
+    for text in (_vm_text(-1), _vm_text(page_size=4096), _vm_text() + "Pages active: 1.",
+                 _vm_text().replace("Pages wired down:", "Unknown:"), ""):
+        with pytest.raises(mem.MeasurementError):
+            mem._vm_stat(text, 16384)
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired("vm_stat", 2)
+
+    monkeypatch.setattr(mem.subprocess, "run", timeout)
+    with pytest.raises(mem.MeasurementError, match="vm_stat"):
+        mem._read("vm_stat")
+
+
+def test_mac_receipt_gate_checks_coverage_tiers_and_pressure():
+    kw = dict(require_m_series=True, min_tool_pass=1, min_decode_tok_s=0)
+    assert not vr.validate(_good_receipt(), require_memory_gib=48, **kw)
+    assert vr.validate(_good_receipt(), require_memory_gib=64, **kw)
+    for mutate in (
+        lambda m: m.pop("expert_residency"),
+        lambda m: m["expert_residency"].pop(),
+        lambda m: m["expert_residency"][1].update(expert=0),
+        lambda m: m["expert_residency"][0].update(layer=False),
+        lambda m: m["expert_residency"][0].update(tier="SSD"),
+        lambda m: m["expert_residency"][0].update(tier="swap"),
+        lambda m: m["expert_residency"][0].update(paged_out_bytes=1),
+        lambda m: m.pop("peak_unified_memory_pressure"),
+        lambda m: m["peak_unified_memory_pressure"].update(samples=1),
+        lambda m: m["peak_unified_memory_pressure"].update(peak_level="low"),
+        lambda m: m["peak_unified_memory_pressure"].update(peak_percent=50),
+        lambda m: m["peak_unified_memory_pressure"]["peak_vm_stat"].update({"Pages active": 0}),
+    ):
+        receipt = _good_receipt()
+        mutate(receipt["memory"])
+        assert vr.validate(receipt, **kw)
 
 
 # -- environment -----------------------------------------------------------
