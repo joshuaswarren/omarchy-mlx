@@ -509,8 +509,11 @@ class FuseSpecTest(unittest.TestCase):
                 trunk(prefix, cache)
                 rows = mx.concatenate([embed(mx.array(tokens)), queries], axis=0)[None]
                 mask = solospec.fused_mask(prefix.shape[1], n, block, k_hat)
-                with solospec._fused_pass(trunk, adapter, mask, n, k_hat):
-                    return model(mx.zeros((1, 1), dtype=mx.int32), cache, input_embeddings=rows)[0]
+                # Cached calls in patched mlx-lm otherwise return only the last drafting row.
+                with solospec._full_logits(), solospec._fused_pass(trunk, adapter, mask, n, k_hat):
+                    logits = model(mx.zeros((1, 1), dtype=mx.int32), cache, input_embeddings=rows)[0]
+                self.assertEqual(logits.shape[0], n + block)
+                return logits
 
             for k_hat in range(1, n + 1):
                 got = fused(k_hat, tokens, queries)
