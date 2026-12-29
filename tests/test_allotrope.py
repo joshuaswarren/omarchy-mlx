@@ -70,6 +70,22 @@ class TestSlab(unittest.TestCase):
         self.assertEqual(slab.used_bytes, 0)
         self.assertEqual(slab.free_spans, 1)
 
+    def test_free_bridges_neighbors_without_changing_the_freed_span(self):
+        class SmallSlab(Slab):
+            CHUNK = 12
+
+        slab = SmallSlab(24)
+        spans = [slab.alloc(4) for _ in range(6)]
+        for i in (2, 3, 0, 1, 5, 4):
+            slab.free(spans[i])
+        self.assertEqual([(s.offset, s.nbytes) for s in spans],
+                         [(i * 4, 4) for i in range(6)])
+        self.assertEqual(slab.used_bytes, 0)
+        self.assertEqual(slab.free_spans, 2)
+        with self.assertRaises(SlabFull):
+            slab.alloc(13)
+        self.assertEqual([slab.alloc(12).offset for _ in range(2)], [0, 12])
+
     def test_no_overlap(self):
         slab = Slab(1 << 16)
         spans = [slab.alloc(1024) for _ in range(40)]
