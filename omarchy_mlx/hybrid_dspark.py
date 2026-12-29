@@ -234,8 +234,14 @@ class Drafter(nn.Module):
             return proposed.tolist()
         previous = self.markov_head.markov_w1(mx.concatenate(chain[:-1]))
         sure = self.confidence_head(hidden, previous) >= confidence
-        length = mx.cumprod(sure.astype(mx.int32)).sum()
-        return proposed.tolist()[: length.item()]
+        # Read the flags with the IDs. Scanning one flag per proposal avoids
+        # a separate GPU prefix product and reduction for the cut position.
+        mx.eval(proposed, sure)
+        tokens = proposed.tolist()
+        for i, keep in enumerate(sure.tolist()):
+            if not keep:
+                return tokens[:i]
+        return tokens
 
 
 def load_drafter(path, model):
