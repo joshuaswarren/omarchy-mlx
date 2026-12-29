@@ -23,6 +23,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -2172,6 +2173,60 @@ TEST_CASE("BF16 online masked attention zeros a hidden query row") {
     auto out = fast::scaled_dot_product_attention(
         q, k, v, 1.0f, -1, "", m, std::nullopt, false, stream);
     require_close(flat(out, stream), want, 0.0, "sdpa online mask");
+  }
+}
+
+TEST_CASE("masked BF16 batch decode zeros rows with no visible keys") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto& encoder = omarchy::get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+      encoder.device().compute().binding_limit() < 5) {
+    return;
+  }
+  constexpr int heads = 16, kv_heads = 8, keys = 256, width = 128;
+  auto q = contiguous(zeros({2, heads, 1, width}, bfloat16, stream), false, stream);
+  auto k = contiguous(zeros({2, kv_heads, keys, width}, bfloat16, stream), false, stream);
+  auto v = contiguous(ones({2, kv_heads, keys, width}, bfloat16, stream), false, stream);
+  auto mask = reshape(
+      concatenate({ones({keys}, bool_, stream), zeros({keys}, bool_, stream)}, 0, stream),
+      {2, 1, 1, keys}, stream);
+  auto additive = where(
+      mask, array(0.0f, bfloat16),
+      array(-std::numeric_limits<float>::infinity(), bfloat16), stream);
+  auto sdpa = [&](const std::optional<array>& m) {
+    return fast::scaled_dot_product_attention(
+        q, k, v, 1.0f / std::sqrt(float(width)), -1, "", m, std::nullopt, false, stream);
+  };
+  // Materialize inputs first so the count measures the attention call alone.
+  eval(q, k, v, additive);
+  encoder.synchronize();
+  auto dispatches = [&](const std::optional<array>& m) {
+    auto& count = omarchy::trace::counters().vk_compute_dispatches;
+    uint64_t before = count.load();
+    sdpa(m).eval();
+    encoder.synchronize();
+    return count.load() - before;
+  };
+  if (dispatches(std::nullopt) != 1) {
+    skip("native BF16 decode route unavailable");
+    return;
+  }
+  setenv("MLX_OMARCHY_SDPA_DECODE_BOOL_MASK", "1", 1);
+  auto launched = dispatches(additive);
+  auto hidden = flat(sdpa(mask), stream);
+  auto biased = flat(sdpa(additive), stream);
+  unsetenv("MLX_OMARCHY_SDPA_DECODE_BOOL_MASK");
+  CHECK_EQ(launched, 1u);
+  REQUIRE_EQ(hidden.size(), 2 * heads * width);
+  REQUIRE_EQ(biased.size(), hidden.size());
+  for (size_t i = 0; i < hidden.size(); ++i) {
+    float expected = i < hidden.size() / 2 ? 1.0f : 0.0f;
+    REQUIRE_EQ(hidden[i], expected);
+    REQUIRE_EQ(biased[i], expected);
   }
 }
 
