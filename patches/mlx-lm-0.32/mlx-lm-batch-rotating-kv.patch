@@ -1,0 +1,40 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -981,11 +981,16 @@
+                     "Speculative decoding may not work as expected."
+                 )
+
+-        # Compute batchability
+-        is_batchable = draft_model is None
+-        is_batchable = is_batchable and all(
+-            hasattr(c, "merge") for c in make_prompt_cache(model)
+-        )
++        # BatchRotatingKVCache has merge support but cannot be quantized.
++        # Inspect the existing probe once, including nested CacheList layers.
++        def rotating(c):
++            if isinstance(c, cache_utils.CacheList):
++                return any(rotating(child) for child in c.caches)
++            return isinstance(c, cache_utils.RotatingKVCache)
++
++        layers = make_prompt_cache(model) if draft_model is None else []
++        is_batchable = draft_model is None and all(hasattr(c, "merge") for c in layers)
++        self._has_rotating_cache = any(rotating(c) for c in layers)
+
+         # Update the member variables
+         self.model_key = (model_path, adapter_path, draft_model_path)
+@@ -1408,10 +1413,11 @@
+         return None
+
+     def _is_batchable(self, args):
+-        return (
+-            self.model_provider.is_batchable
+-            and args.seed is None
+-            and self._effective_kv_bits() in (None, 4, 8)
++        if not self.model_provider.is_batchable or args.seed is not None:
++            return False
++        bits = self._effective_kv_bits()
++        return bits is None or (
++            bits in (4, 8) and not getattr(self.model_provider, "_has_rotating_cache", False)
+         )
+
+     def _fail_batch(self, batch_generator, batch_results, error_name):
