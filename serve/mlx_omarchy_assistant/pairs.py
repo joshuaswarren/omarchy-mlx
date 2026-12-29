@@ -32,6 +32,7 @@ import sys
 import tempfile
 import threading
 import time
+from bisect import bisect_right
 from pathlib import Path
 
 from mlx_omarchy_serve import _mlxlm_server as cap_shim
@@ -81,14 +82,11 @@ def desktop_reserve(available_bytes: int) -> int:
 def admissible_context(chat_entry: dict, *, other_bytes: int, preference: str,
                        available_bytes: int | None = None,
                        reserved_bytes: int = 0,
-                       backend_override: bool = False) -> dict:
-    """Largest context satisfying every limit, by integer binary search over
-    the monotone memory bound. Limits: the model's positional maximum, the
-    backend's separately qualified limit (absent for every current entry —
-    reported, never inferred), the selected latency policy (catalog-measured
-    only), and atomic memory admission including context-dependent scratch,
-    other workers, external reservations, and the desktop reserve. The
-    positional limit is a MODEL fact here, never a hardware qualification."""
+                       backend_override: bool = False,
+                       ceiling: int | None = None) -> dict:
+    """Largest context within the model, backend, latency and memory limits.
+    Apply an optional ceiling during the search: a shorter context can need
+    more prefill scratch than a longer one."""
     if preference not in PREFERENCES:
         raise PairError(f"preference must be one of {PREFERENCES}, got {preference!r}")
     memory = chat_entry["memory"]
@@ -104,41 +102,48 @@ def admissible_context(chat_entry: dict, *, other_bytes: int, preference: str,
         effective_backend = budget.DEFAULT_CONTEXT_TOKENS
     named = [n for n in (model_max, effective_backend, latency_limit) if n is not None]
     hi_named = min(named)
-    hi = hi_named
+    hi = hi_named if ceiling is None else min(hi_named, ceiling)
     if memory.get("kv_bytes_per_token") is None:
         hi = min(hi, budget.DEFAULT_CONTEXT_TOKENS)
     available = (available_bytes if available_bytes is not None
                  else budget.mem_available())
     reserve = desktop_reserve(available)
 
-    def fits(tokens: int) -> bool:
-        total = chat_estimate(chat_entry, tokens,
-                              ignore_peak_override=backend_override).total
-        return total + other_bytes + reserved_bytes + reserve <= available
+    usable = available - other_bytes - reserved_bytes - reserve
 
     def largest_fitting(upper: int) -> int | None:
-        lo, hi_s = catalog.MIN_CONTEXT_TOKENS, upper
-        if not fits(lo):
-            return None
-        while lo < hi_s:
-            mid = (lo + hi_s + 1) // 2
-            if fits(mid):
-                lo = mid
-            else:
-                hi_s = mid - 1
-        return lo
+        while upper >= catalog.MIN_CONTEXT_TOKENS:
+            if chat_estimate(chat_entry, upper, ignore_peak_override=backend_override).total <= usable:
+                return upper
+            peak = None if backend_override else _peak_override_bytes(chat_entry, upper)
+            if peak is not None and peak > usable:
+                # The entire measured tier is too large, regardless of step.
+                tiers = extension.get("backend_context_peak_bytes_by_tokens") or {}
+                upper = max([budget.DEFAULT_CONTEXT_TOKENS]
+                            + [int(t) for t in tiers if int(t) < upper])
+                continue
+            # A shorter context can raise the binding cap. Hold this step
+            # fixed for a monotone lower bound, then check the actual step.
+            step = budget.effective_prefill_step(budget.DEFAULT_PREFILL_STEP_TOKENS, upper)
+
+            def cost(tokens: int) -> int:
+                return budget.estimate_required(memory, tokens, step).total
+
+            # Starting at one makes the count of possible fits the next cap.
+            upper = bisect_right(range(1, upper), usable, key=cost)
+        return None
 
     memory_bound = largest_fitting(catalog.MAX_CONTEXT_TOKENS)
-    if memory_bound is None:
+    context = largest_fitting(hi) if memory_bound and memory_bound > hi else memory_bound
+    if context is None:
         need = chat_estimate(chat_entry, catalog.MIN_CONTEXT_TOKENS).total
         raise _NoContextFits(
             "memory: even a minimum context does not fit "
             f"(need {need} bytes for chat + {other_bytes} for the rest of the "
             f"pair + {reserve} desktop reserve; {available} available)")
-    context = largest_fitting(hi)
     named_bounds = [("model", model_max), ("backend", effective_backend),
                     ("latency", latency_limit)]
-    binding = "memory" if memory_bound < hi_named else next(
+    binding = "memory" if context < hi or memory_bound < hi_named else next(
         name for name, value in named_bounds if value == hi_named)
     return {
         "context_tokens": context,
@@ -164,7 +169,7 @@ def resolve_requested_context(chat_entry: dict, *, requested: int, other_bytes: 
                                 preference=preference,
                                 available_bytes=available_bytes,
                                 reserved_bytes=reserved_bytes,
-                                backend_override=backend_override)
+                                backend_override=backend_override, ceiling=requested)
     if requested > sizing["context_tokens"]:
         suffix = ""
         if (sizing["binding"] == "backend"
@@ -839,12 +844,12 @@ class PairManager:
         return os.environ.get(PAIR_DEV_QUALIFICATION_ENV) == "1"
 
     def _admissible(self, chat, *, other_bytes, preference, available_bytes=None,
-                    reserved_bytes=0):
+                    reserved_bytes=0, ceiling=None):
         return admissible_context(chat, other_bytes=other_bytes,
                                  preference=preference,
                                  available_bytes=available_bytes,
                                  reserved_bytes=reserved_bytes,
-                                 backend_override=self._dev_smoke())
+                                 backend_override=self._dev_smoke(), ceiling=ceiling)
 
     def _resolve_requested(self, chat, *, requested, other_bytes, preference,
                            available_bytes=None, reserved_bytes=0):
@@ -1390,12 +1395,12 @@ class PairManager:
                                 "artifact")
             decision_bytes = decision_requirement_bytes(decision_path,
                                                         pair["max_questions"])
+            saved = lock.get("context_tokens")
             sizing = self._admissible(chat, other_bytes=decision_bytes,
                                       preference="balanced",
-                                        available_bytes=self._available_bytes())
-            context = min(int(lock.get("context_tokens")
-                              or sizing["context_tokens"]),
-                          sizing["context_tokens"])
+                                      available_bytes=self._available_bytes(),
+                                      ceiling=int(saved) if saved else None)
+            context = sizing["context_tokens"]
             self._prepared = {
                 "pair_id": wanted,
                 "chat_id": chat["id"],
@@ -1479,7 +1484,8 @@ class PairManager:
             try:
                 sizing = self._admissible(chat, other_bytes=decision_bytes,
                                             preference=prepared["preference"],
-                                            available_bytes=self._available_bytes())
+                                            available_bytes=self._available_bytes(),
+                                            ceiling=prepared["context_tokens"])
             except PairError as exc:
                 self._state = "error"
                 self._error = str(exc)
@@ -1787,7 +1793,8 @@ class PairManager:
             try:
                 sizing = self._admissible(chat, other_bytes=decision_remaining,
                                           preference=prepared["preference"],
-                                          available_bytes=available)
+                                          available_bytes=available,
+                                          ceiling=required_tokens)
             except _NoContextFits as exc:
                 # The running worker can still serve its already admitted cap.
                 return {"ok": False, "changed": False, "reason": "memory",
