@@ -1,0 +1,216 @@
+"""eGPU device pool: enumeration, balanced dispatch, failover.
+
+The pool runs one spawned worker process per device, each pinned with
+MLX_OMARCHY_DEVICE_INDEX, so these tests exercise real processes and the
+real environment seam. No GPU is needed: the worker target echoes the
+index it was pinned to instead of evaluating a tensor.
+"""
+
+import multiprocessing
+import os
+import sys
+import time
+import types
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "serve"))
+
+from mlx_omarchy_serve import device_pool  # noqa: E402
+
+# Bounded: a pool that deadlocks fails the test instead of hanging CI.
+T = 60
+
+EGPU_A = device_pool.PoolDevice(0, "AMD Radeon RX 9070", "egpu")
+EGPU_B = device_pool.PoolDevice(1, "Intel Arc Pro B60", "egpu")
+INTERNAL = device_pool.PoolDevice(2, "Apple M1 Max", "internal")
+
+
+def echo_device_target(device):
+    """Worker entry: answer with the index this process is pinned to."""
+    pinned = os.environ[device_pool.DEVICE_INDEX_ENV]
+    assert pinned == str(device.index), (pinned, device.index)
+
+    def handle(request):
+        # The card at index 0 is the one that disconnects in these tests.
+        if request == "exit" and device.index == 0:
+            os._exit(1)  # device loss that takes the worker down with it
+        if request == "lost" and device.index == 0:
+            raise RuntimeError(
+                "[omarchy] vkQueueSubmit(...) failed with VK_ERROR_DEVICE_LOST")
+        if request == "lost-everywhere":
+            raise RuntimeError(  # a bad submit, not a disconnect (issue #526)
+                "[omarchy] vkQueueSubmit(...) failed with VK_ERROR_DEVICE_LOST")
+        if request == "slow-exit":
+            time.sleep(0.3)
+            os._exit(1)
+        if request == "boom":
+            raise ValueError("discrete-GPU allocation refused: working set")
+        return {"pinned": int(pinned), "request": request}
+
+    return handle
+
+
+def vanished_egpu_target(device):
+    """Worker entry: the eGPU disappeared before its worker could start."""
+    if device.kind == "egpu":
+        raise ValueError(f"[omarchy] device index {device.index} is out of range;"
+                         " the backend enumerated fewer devices than the pool")
+    return echo_device_target(device)
+
+
+def fake_mx(infos):
+    """mlx.core surface the pool reads: Device, device_count, device_info."""
+    mx = types.SimpleNamespace(gpu="gpu")
+
+    def device_info(d):
+        return dict(infos[d.index])
+
+    mx.Device = lambda device_type, index: types.SimpleNamespace(
+        device_type=device_type, index=index)
+    mx.device_count = lambda device_type: len(infos) if device_type == "gpu" else 0
+    mx.device_info = device_info
+    return mx
+
+
+def test_enumerate_devices_classifies_egpus_and_internal():
+    mx = fake_mx([
+        {"device_name": "AMD Radeon RX 9070", "architecture": "vulkan"},
+        {"device_name": "Intel Arc Pro B60", "architecture": "vulkan"},
+        {"device_name": "Apple M1 Max (G0G)", "architecture": "borealis"},
+    ])
+    devices = device_pool.enumerate_devices(mx)
+    assert [(d.index, d.name, d.kind) for d in devices] == [
+        (0, "AMD Radeon RX 9070", "egpu"),
+        (1, "Intel Arc Pro B60", "egpu"),
+        (2, "Apple M1 Max (G0G)", "internal"),
+    ]
+
+
+def test_honeykrisp_driver_name_is_the_internal_gpu():
+    mx = fake_mx([{"device_name": "Apple M1", "architecture": "honeykrisp"}])
+    assert [d.kind for d in device_pool.enumerate_devices(mx)] == ["internal"]
+
+
+@pytest.mark.parametrize("exc, expected", [
+    (RuntimeError("[omarchy] vkQueueSubmit(...) failed with VK_ERROR_DEVICE_LOST"), True),
+    (RuntimeError("discrete-GPU allocation refused: working set exceeds VRAM"), False),
+    (ValueError("VK_ERROR_DEVICE_LOST"), False),  # only the backend's RuntimeError
+    (OSError("VK_ERROR_DEVICE_LOST"), False),
+])
+def test_is_device_lost_matches_only_the_backend_marker(exc, expected):
+    assert device_pool.is_device_lost(exc) is expected
+
+
+def test_requests_are_balanced_across_egpus():
+    with device_pool.DevicePool(echo_device_target,
+                                devices=[EGPU_A, EGPU_B, INTERNAL]) as pool:
+        results = [pool.submit(i).result(timeout=T) for i in range(8)]
+    assert sorted(r["pinned"] for r in results) == [0, 0, 0, 0, 1, 1, 1, 1]
+
+
+def test_concurrent_requests_are_balanced_by_in_flight_load():
+    with device_pool.DevicePool(echo_device_target,
+                                devices=[EGPU_A, EGPU_B, INTERNAL]) as pool:
+        futures = [pool.submit(i) for i in range(8)]
+        results = [f.result(timeout=T) for f in futures]
+    assert sorted(r["pinned"] for r in results) == [0, 0, 0, 0, 1, 1, 1, 1]
+
+
+def test_internal_gpu_is_not_started_while_an_egpu_serves():
+    with device_pool.DevicePool(echo_device_target,
+                                devices=[EGPU_A, INTERNAL]) as pool:
+        assert pool.submit(1).result(timeout=T)["pinned"] == 0
+        assert [d.index for d in pool.live_devices] == [0, 2]
+        assert len(multiprocessing.active_children()) == 1
+
+
+@pytest.mark.parametrize("fault", ["lost", "exit"])
+def test_fails_over_to_internal_gpu_when_the_egpu_disconnects(fault):
+    with device_pool.DevicePool(echo_device_target,
+                                devices=[EGPU_A, INTERNAL]) as pool:
+        assert pool.submit("warm").result(timeout=T)["pinned"] == 0
+        # The request in flight when the link drops is answered elsewhere.
+        recovered = pool.submit(fault).result(timeout=T)
+        assert recovered == {"pinned": 2, "request": fault}
+        assert [d.index for d in pool.evicted] == [0]
+        # Nothing else is sent to the disconnected card.
+        later = [pool.submit(i).result(timeout=T)["pinned"] for i in range(3)]
+        assert later == [2, 2, 2]
+
+
+def test_surviving_egpu_takes_over_before_the_internal_gpu():
+    with device_pool.DevicePool(echo_device_target,
+                                devices=[EGPU_A, EGPU_B, INTERNAL]) as pool:
+        assert pool.submit("lost").result(timeout=T)["pinned"] == 1
+        assert [d.index for d in pool.evicted] == [0]
+        later = [pool.submit(i).result(timeout=T)["pinned"] for i in range(4)]
+        assert later == [1, 1, 1, 1]
+        assert len(multiprocessing.active_children()) == 1
+
+
+def test_ordinary_error_does_not_evict_the_device():
+    with device_pool.DevicePool(echo_device_target,
+                                devices=[EGPU_A, INTERNAL]) as pool:
+        with pytest.raises(ValueError, match="refused"):
+            pool.submit("boom").result(timeout=T)
+        assert pool.evicted == ()
+        assert pool.submit("after").result(timeout=T)["pinned"] == 0
+
+
+def test_worker_that_cannot_start_fails_over():
+    with device_pool.DevicePool(vanished_egpu_target,
+                                devices=[EGPU_A, INTERNAL]) as pool:
+        assert pool.submit(1).result(timeout=T)["pinned"] == 2
+        assert [d.index for d in pool.evicted] == [0]
+
+
+def test_internal_gpu_serves_when_no_egpu_is_present():
+    with device_pool.DevicePool(echo_device_target, devices=[INTERNAL]) as pool:
+        assert pool.submit(1).result(timeout=T)["pinned"] == 2
+
+
+def test_one_request_cannot_evict_the_whole_pool():
+    with device_pool.DevicePool(echo_device_target,
+                                devices=[EGPU_A, EGPU_B, INTERNAL]) as pool:
+        with pytest.raises(device_pool.DeviceLost):
+            pool.submit("lost-everywhere").result(timeout=T)
+        # One failover hop per request; the internal GPU is never pulled in.
+        assert [d.index for d in pool.evicted] == [0, 1]
+        assert [d.index for d in pool.live_devices] == [2]
+
+
+def test_raises_when_no_device_is_left():
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A]) as pool:
+        with pytest.raises(device_pool.DeviceLost) as info:
+            pool.submit("lost").result(timeout=T)
+        assert info.value.device == EGPU_A
+        assert [d.index for d in pool.evicted] == [0]
+
+
+def test_pool_requires_a_gpu():
+    with pytest.raises(RuntimeError, match="no supported"):
+        device_pool.DevicePool(echo_device_target, devices=[])
+
+
+def test_worker_lost_after_close_reports_closed_not_an_index_error():
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A]) as pool:
+        future = pool.submit("slow-exit")
+        time.sleep(0.1)
+        pool.close()
+        with pytest.raises(RuntimeError, match="closed"):
+            future.result(timeout=T)
+
+
+def test_close_stops_every_worker_and_refuses_new_requests():
+    pool = device_pool.DevicePool(echo_device_target, devices=[EGPU_A])
+    try:
+        pool.submit(1).result(timeout=T)
+    finally:
+        pool.close()
+    assert multiprocessing.active_children() == []
+    with pytest.raises(RuntimeError, match="closed"):
+        pool.submit(2)
+    pool.close()  # idempotent
