@@ -60,6 +60,14 @@ class MLXBlockCodec:
         # File-object SafeTensors loads are evaluated before returning.
         return self.mx.load(file, format="safetensors", stream=self.stream)
 
+    def load_path(self, path: Path):
+        """Use the native reader and finish loading before the scratch file goes away."""
+        block = self.mx.load(path, format="safetensors", stream=self.stream)
+        # Unlike a Python stream, a pathname yields lazy arrays. Submit all
+        # planes together instead of synchronizing after each one.
+        self.mx.eval(*block.values())
+        return block
+
 
 def _nocache(file: BinaryIO) -> None:
     if sys.platform == "darwin":
@@ -327,6 +335,12 @@ class TieredKV(Generic[T]):
             with entry.cold.open("rb") as file:
                 _nocache(file)
                 try:
+                    # Only use this on Linux: macOS needs the same descriptor
+                    # for F_NOCACHE and the actual reads.
+                    if sys.platform == "linux":
+                        load_path = getattr(self._codec, "load_path", None)
+                        if load_path is not None:
+                            return load_path(entry.cold)
                     return self._codec.load(file)
                 finally:
                     _discard_pages(file)

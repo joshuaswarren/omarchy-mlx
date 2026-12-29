@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+
 import pytest
 
 from omarchy_mlx.kv_hot_cold import MLXBlockCodec, TieredKV
@@ -126,8 +129,51 @@ def test_failed_disk_spill_keeps_hot_block_and_cleans_partial_file(tmp_path):
         assert cache.get("a", "k") == b"kv"
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux pathname restore")
+def test_disk_mlx_materializes_once_before_discard_and_unlink(tmp_path, monkeypatch):
+    import omarchy_mlx.kv_hot_cold as tiering
+
+    mx = pytest.importorskip("mlx.core")
+    codec = MLXBlockCodec()
+    block = {"k": mx.arange(128), "v": mx.arange(128) + 1}
+    events = []
+    original_load, original_eval = mx.load, mx.eval
+    original_discard = tiering._discard_pages
+
+    def load(path, **kwargs):
+        assert isinstance(path, Path) and path.exists()
+        assert kwargs == {"format": "safetensors", "stream": codec.stream}
+        events.append("load")
+        return original_load(path, **kwargs)
+
+    def evaluate(*arrays):
+        assert len(arrays) == 2
+        original_eval(*arrays)
+        events.append("eval")
+
+    def discard(file):
+        assert Path(file.name).exists()
+        events.append("discard")
+        original_discard(file)
+
+    with TieredKV(codec.nbytes(block), codec, cold_dir=tmp_path) as cache:
+        cache.open_session("a", "model")
+        cache.put("a", 0, block)
+        cache.pause("a")
+        cache.resume("a")
+        monkeypatch.setattr(mx, "load", load)
+        monkeypatch.setattr(mx, "eval", evaluate)
+        monkeypatch.setattr(tiering, "_discard_pages", discard)
+        reloaded = cache.get("a", 0)
+        assert events == ["load", "eval", "discard"]
+        assert not list(tmp_path.glob("*/*"))
+        for key, expected in block.items():
+            assert reloaded[key].tolist() == expected.tolist()
+
+
 @pytest.mark.parametrize("disk", [False, True])
-def test_mlx_roundtrip_native_bf16_and_packed_q8(tmp_path, disk):
+@pytest.mark.parametrize("bits", [4, 8])
+def test_mlx_roundtrip_native_bf16_and_packed_planes(tmp_path, disk, bits):
     mx = pytest.importorskip("mlx.core")
     from omarchy_mlx.downshift_kv import DownshiftCache, DownshiftPolicy
 
@@ -136,8 +182,10 @@ def test_mlx_roundtrip_native_bf16_and_packed_q8(tmp_path, disk):
         3, 1 << 14, DownshiftPolicy(anchor_layers=1, sink_blocks=0), tokens_per_block=2
     )
     quantized.update(1, base.astype(mx.bfloat16), (base * -0.5).astype(mx.bfloat16))
+    if bits == 4:
+        quantized.downshift_cold_blocks(keep_warm_blocks=0)
     k, v = [quantized.vpt.pages(1, which)[0] for which in ("k", "v")]
-    assert k.fmt.bits == v.fmt.bits == 8
+    assert k.fmt.bits == v.fmt.bits == bits
     block = {
         "dense": (
             mx.array([0x8000, 0x7F80, 0x7FC1, 1], dtype=mx.uint16)
