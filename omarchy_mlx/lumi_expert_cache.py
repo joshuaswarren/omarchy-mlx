@@ -716,12 +716,28 @@ class InclusiveExpertCache:
 
     def _record_access_locked(self, key: tuple[int, int]) -> None:
         layer, expert = key
-        layer_freq = self._freq.setdefault(layer, {})
+        layer_freq = self._freq.get(layer)
+        first_access = not layer_freq
+        if layer_freq is None:
+            layer_freq = self._freq[layer] = {}
         layer_freq[expert] = layer_freq.get(expert, 0) + 1
         self._recency_seq += 1
         self._recency[key] = self._recency_seq
-        self._note_anchor_locked(self._host_anchors, self._host, key)
-        self._note_anchor_locked(self._gpu_anchors, self._gpu, key)
+        if first_access:
+            # Prefetched members of this layer were never anchor-eligible —
+            # _note_anchor_locked skips keys with no recorded access. One rescan
+            # at the layer's first access gives them the protection the
+            # per-eviction rescan this replaces would have computed.
+            for anchors, table in (
+                (self._host_anchors, self._host),
+                (self._gpu_anchors, self._gpu),
+            ):
+                best = self._scan_layer_anchor_locked(layer, table)
+                if best is not None:
+                    anchors[layer] = (self._anchor_score_locked(best), best)
+        else:
+            self._note_anchor_locked(self._host_anchors, self._host, key)
+            self._note_anchor_locked(self._gpu_anchors, self._gpu, key)
 
     def _anchor_score_locked(self, key: tuple[int, int]) -> tuple[int, int]:
         return (

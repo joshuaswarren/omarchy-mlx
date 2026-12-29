@@ -575,6 +575,36 @@ class TestInclusiveCacheAndAnchors(unittest.TestCase):
                     c.close()
             self.assertEqual(edge["live"], edge["rescan"])
 
+    def test_prefetch_before_first_access_still_gets_anchor_protection(self):
+        # A layer's first access is when its already-prefetched members first
+        # become anchor-eligible — the rescan this replaced protected the best
+        # of them at the next eviction, and the live maps must too.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            dst = Path(tmp) / "pack"
+            src.mkdir()
+            _make_ergo_mxfp4_checkpoint(src, n_layers=4, n_experts=16)
+            pack = lumi.AlignedExpertPack.build_from_safetensors(
+                src, dst, lumi.discover_ergo_bindings(src, [0, 1, 2, 3])
+            )
+            cache = lumi.InclusiveExpertCache(
+                pack, gpu_slots=4, host_slots=5, anchor_per_layer=1,
+                h2d_upload=_host_copy_uploader,
+            )
+            try:
+                job = cache.prefetch([(3, 7), (3, 2), (3, 3)])
+                job.result()
+                cache.fetch_experts(2, [4, 1])
+                cache.fetch_experts(3, [1])
+                host = cache.resident_host_keys()
+                # Tied scores resolve to the oldest member, as the rescan did:
+                # (3, 7) stays protected, (3, 2) is the LRU victim.
+                self.assertIn((3, 7), host)
+                self.assertNotIn((3, 2), host)
+                cache.assert_invariants()
+            finally:
+                cache.close()
+
     def test_no_speculative_prefetch_only_requested_experts_read(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "src"
