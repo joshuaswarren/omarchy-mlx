@@ -25,12 +25,15 @@ import pathlib
 import shutil
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
+from unittest.mock import Mock, patch
 
-REPO = pathlib.Path(__file__).resolve().parent.parent
+REPO = pathlib.Path(__file__).absolute().parent.parent
 INSTALLER = REPO / "scripts" / "install-vendored-mlx-lm-models.sh"
 PATCH_SCRIPT = REPO / "scripts" / "apply-mlx-lm-patches.sh"
+GDN_PATCH = REPO / "scripts" / "patch-mlx-lm-qwen4-gdn-conv.py"
 VENDOR_MODELS = REPO / "scripts" / "vendor" / "mlx_lm_qwen4_exp" / "models"
 
 # The outer config of mlx-community/Qwen4-35B-A3B-4bit (model_type
@@ -107,11 +110,9 @@ def site_models(venv: pathlib.Path) -> pathlib.Path:
 
 class InstallerContract(unittest.TestCase):
     def setUp(self):
-        self.root = pathlib.Path(__file__).resolve().parent / "_vendored_qwen4_fixture"
-        if self.root.exists():
-            shutil.rmtree(self.root)
-        self.root.mkdir()
-        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = pathlib.Path(tmp.name)
 
     def test_install_puts_both_packages_in_the_venv(self):
         proc, venv = run_installer(self.root / "case")
@@ -168,6 +169,27 @@ class InstallerContract(unittest.TestCase):
             "install-vendored-mlx-lm-models.sh",
             PATCH_SCRIPT.read_text(),
         )
+
+    def test_gdn_patch_reapply_and_drift(self):
+        _, venv = run_installer(self.root / "gdn")
+        target = site_models(venv) / "qwen4_exp" / "layers.py"
+        stock = target.read_text()
+        cmd = [sys.executable, str(GDN_PATCH), str(venv)]
+        subprocess.run(cmd, capture_output=True, check=True)
+        installed = target.read_text()
+        self.assertIn("mx.fast.gdn_conv_update(", installed)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        self.assertIn("already applied", result.stdout)
+        self.assertEqual(target.read_text(), installed)
+
+        for drifted in ("import math\n# other model layout\n", stock.replace("import math\n", "")):
+            target.write_text(drifted)
+            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            self.assertIn("drifted", result.stdout)
+            self.assertEqual(target.read_text(), drifted)
+        target.unlink()
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+        self.assertIn("no qwen4_exp/layers.py", result.stdout)
 
 
 def _stub_mlx_and_mlx_lm():
@@ -247,6 +269,94 @@ class ImportGraphAndConfig(unittest.TestCase):
 
     def _track(self, *names):
         self._added.extend(names)
+
+    def test_installed_qwen4_decode_conv_routes_only_eligible_steps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc, venv = run_installer(pathlib.Path(tmp), with_vendor=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            # Run the model-specific patch from the same command used in packaging.
+            for line in PATCH_SCRIPT.read_text().splitlines():
+                if line.startswith('python3 "$ROOT/scripts/patch-mlx-lm-qwen4-gdn-conv.py"'):
+                    subprocess.run(
+                        ["/usr/bin/bash", "-ec", line],
+                        env={**os.environ, "ROOT": str(REPO), "VENV": str(venv)},
+                        check=True,
+                    )
+            vendor = site_models(venv) / "qwen4_exp"
+            _stub_mlx_and_mlx_lm()
+            self._track(
+                "mlx", "mlx.core", "mlx.nn", "mlx.fast", "mlx_lm", "mlx_lm.models",
+                "mlx_lm.models.base", "mlx_lm.models.cache", "mlx_lm.models.switch_layers",
+                "mlx_lm.models.gated_delta", "mlx_lm.models.qwen4_exp",
+                "mlx_lm.models.qwen4_exp.layers",
+                "mlx_lm.models.qwen4_exp._sparse_attention",
+                "mlx_lm.models.qwen4_exp.config",
+            )
+            _load_as("mlx_lm.models.qwen4_exp", vendor, is_pkg=True)
+            layers = _load_as("mlx_lm.models.qwen4_exp.layers", vendor / "layers.py", False)
+
+            class SplitReached(Exception):
+                pass
+
+            class Cache(list):
+                lengths = None
+
+            class Array:
+                def __init__(self, shape, dtype="bf16"):
+                    self.shape, self.dtype = shape, dtype
+
+                def reshape(self, *shape):
+                    return self
+
+            net = layers.GatedDeltaNet.__new__(layers.GatedDeltaNet)
+            state = Array((1, 3, 8))
+            weight = Array((8, 4, 1))
+            conv_in, convolved, activated, carried = (object() for _ in range(4))
+            net.n_v = net.dv = 1
+            net.key_dim, net.conv_kernel_size, net.conv_dim = 2, 4, 8
+            net.training = False
+            net.in_proj_qkv = net.in_proj_z = net.in_proj_a = net.in_proj_b = lambda x: x
+            net.conv1d = Mock(weight=weight, return_value=convolved)
+            layers.nn.silu = Mock(return_value=activated)
+            layers._keep_last = Mock(return_value=carried)
+            mx = layers.mx
+            mx.fast = types.SimpleNamespace()
+            mx.bfloat16, mx.gpu = "bf16", "gpu"
+            mx.default_device = Mock(return_value=mx.gpu)
+            mx.where = lambda mask, x, fill: x
+            mx.concatenate = Mock(return_value=conv_in)
+            mx.split = Mock(side_effect=SplitReached)
+            fused = Mock(return_value=(activated, carried))
+
+            for case in ("eligible", "default", "prefill", "padding", "mask", "fp16",
+                         "cpu", "training", "missing_op"):
+                with self.subTest(case=case), patch.dict(
+                    os.environ, {"MLX_OMARCHY_QWEN4_GDN_CONV": "1"}
+                ):
+                    if case == "default":
+                        del os.environ["MLX_OMARCHY_QWEN4_GDN_CONV"]
+                    net.training = case == "training"
+                    cache = Cache([state, None])
+                    cache.lengths = object() if case == "padding" else None
+                    mx.default_device.return_value = "cpu" if case == "cpu" else mx.gpu
+                    mx.fast.gdn_conv_update = fused
+                    if case == "missing_op":
+                        del mx.fast.gdn_conv_update
+                    x = Array((1, 2 if case == "prefill" else 1, 8),
+                              "fp16" if case == "fp16" else "bf16")
+                    mask = {(..., None): None} if case == "mask" else None
+                    fused.reset_mock()
+                    mx.concatenate.reset_mock()
+                    with self.assertRaises(SplitReached):
+                        net(x, mask=mask, cache=cache)
+                    if case == "eligible":
+                        fused.assert_called_once_with(state, x, weight, activate=True)
+                        mx.concatenate.assert_not_called()
+                    else:
+                        fused.assert_not_called()
+                        mx.concatenate.assert_called_once_with([state, x], axis=1)
+                    self.assertIs(cache[0], carried)
+                    self.assertIs(mx.split.call_args.args[0], activated)
 
     def test_shim_resolves_and_parses_outer_config(self):
         _stub_mlx_and_mlx_lm()
