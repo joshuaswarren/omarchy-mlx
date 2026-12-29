@@ -163,7 +163,13 @@ class DownshiftCache(AllotropeCache):
             dense, group_size=fine_fmt.group_size, bits=fine_fmt.bits
         )
         packed = _pack_quantized(q, sc, bi)
-        mx.eval(packed)
+        # No mx.eval here: packed.size is a static shape, the span-size check
+        # below needs no data, and the write is a lazy scatter. The eval used
+        # to force one full GPU/CPU sync per cold page - a whole-pass downshift
+        # of N pages serialized into N round-trips. The graph now stays lazy
+        # and lands on the device in one batch at the next natural eval point
+        # (the next decode step), single stream, so ordering with the slab
+        # writes and later reads is unchanged.
         if int(packed.size) > page.span.nbytes:
             raise ValueError("fine pack exceeds coarse span")
         self.slab.write(page.span, _pad_to_span(packed, page.span.nbytes))
