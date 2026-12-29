@@ -12,7 +12,16 @@ Nested coarse->fine: dequant INT8, re-quant INT4, rewrite the same span.
 
 from __future__ import annotations
 
+import fcntl
+import logging
+import os
+import sys
+import weakref
+from array import array
 from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import mlx.core as mx
 
@@ -202,6 +211,104 @@ class DownshiftCache(AllotropeCache):
             "pages_q8": q8_pages,
             "pages_q4": q4_pages,
         }
+
+
+class PrefixKVStore:
+    """Bounded, lossless MLX-LM prefix checkpoints in a private single-worker directory."""
+
+    def __init__(self, directory, namespace, *, max_entries=8, max_bytes=8 << 30):
+        self.directory = Path(directory)
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.tag = sha256(namespace.encode()).hexdigest()
+        self.max_entries = max_entries
+        self.max_bytes = max_bytes
+        fd = os.open(self.directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+        self.close = weakref.finalize(self, os.close, fd)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError("prefix KV directory must be private to the worker user")
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for temporary in self.directory.glob(".kv1-*.tmp.safetensors"):
+                temporary.unlink()
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _path(self, count, digest):
+        return self.directory / f"kv1-{self.tag}-{count}-{digest}.safetensors"
+
+    @staticmethod
+    def _hash(tokens):
+        packed = array("I", tokens)
+        if sys.byteorder != "little":
+            packed.byteswap()
+        return sha256(packed)
+
+    def fetch(self, tokens, min_prefix=0):
+        from mlx_lm.models.cache import load_prompt_cache
+
+        from omarchy_mlx.mflashkv_io import drop_file_pages
+
+        lengths = {
+            int(path.name.split("-")[2])
+            for path in self.directory.glob(f"kv1-{self.tag}-[0-9]*-*.safetensors")
+        }
+        for count in sorted(lengths, reverse=True):
+            if not min_prefix < count < len(tokens):
+                continue
+            path = self._path(count, self._hash(tokens[:count]).hexdigest())
+            if not path.is_file():
+                continue
+            try:
+                cache = load_prompt_cache(str(path))
+                mx.eval([layer.state for layer in cache])
+                drop_file_pages(path)
+                path.touch()
+                return cache, tokens[count:]
+            except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                logging.warning("Prefix KV restore failed: %s", exc)
+        return None, tokens
+
+    def put(self, tokens, cache):
+        from mlx_lm.models.cache import save_prompt_cache
+
+        from omarchy_mlx.mflashkv_io import drop_file_pages
+
+        path = self._path(len(tokens), self._hash(tokens).hexdigest())
+        if path.is_file() or sum(layer.nbytes for layer in cache) > self.max_bytes:
+            return
+        temporary = None
+        try:
+            with NamedTemporaryFile(dir=self.directory, prefix=".kv1-",
+                                    suffix=".tmp.safetensors", delete=False) as file:
+                temporary = Path(file.name)
+            save_prompt_cache(str(temporary), cache)
+            size = temporary.stat().st_size
+            if size > self.max_bytes:
+                return
+            drop_file_pages(temporary, sync=True)
+            entries = [(p.stat(), p) for p in self.directory.glob("kv1-*.safetensors")]
+            total = sum(s.st_size for s, _ in entries) + size
+            for remaining, (info, old) in zip(
+                range(len(entries), 0, -1), sorted(entries, key=lambda item: item[0].st_mtime_ns)
+            ):
+                if remaining < self.max_entries and total <= self.max_bytes:
+                    break
+                old.unlink()
+                total -= info.st_size
+            temporary.replace(path)
+        except (OSError, ValueError, RuntimeError) as exc:
+            logging.warning("Prefix KV checkpoint failed: %s", exc)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
 
 
 def direct_q4_reference(

@@ -1625,7 +1625,7 @@ def main() -> None:
     except ImportError as exc:
         print(f"error: mlx_lm is not installed ({exc})", file=sys.stderr)
         raise SystemExit(3)
-    check_pinned(server_module)
+    mlxlm_version = check_pinned(server_module)
     raw_trained = os.environ.get(TRAINED_ENV, "").strip()
     trained = None
     if raw_trained:
@@ -1657,6 +1657,11 @@ def main() -> None:
     if os.environ.get(BOUNDED_BATCH_ENV) == "1":
         from omarchy_mlx import managed_batch
         managed_batch.install(server_module)
+    if prefix_dir := os.environ.get("MLX_OMARCHY_PREFIX_KV_DIR"):
+        if mlxlm_version not in SUPPORTED_MLXLM_VERSIONS:
+            raise RuntimeError("persistent prefix KV requires pinned mlx-lm")
+        from mlx_omarchy_serve.prefix_kv import install_prefix_kv
+        install_prefix_kv(server_module, prefix_dir, mlxlm_version)
     gate = None
     if getattr(server_module, "BatchGenerator", None) is not None and getattr(server_module, "_run_http_server", None) is not None:
         gate = YieldGate()
