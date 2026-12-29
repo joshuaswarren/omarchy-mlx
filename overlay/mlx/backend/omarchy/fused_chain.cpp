@@ -18738,6 +18738,18 @@ std::unordered_map<uint64_t, std::pair<int, std::weak_ptr<const void>>>
     g_seen;
 constexpr size_t kMaxKeys = 64;
 
+Event submit_replay_outputs(
+    CommandEncoder& encoder, Stream stream, const char* reason) {
+  Event done(stream);
+  done.set_value(1);
+  done.signal(stream);
+  // Eager signal already committed (and emitted the pending nodes).
+  if (encoder.deferred_signals_pending()) {
+    encoder.commit(reason);
+  }
+  return done;
+}
+
 bool enabled() {
   static const bool en = [] {
     const char* v = omarchy::env_str("MLX_OMARCHY_IMPORT_REPLAY");
@@ -18867,19 +18879,8 @@ std::vector<array> call(
       outs.push_back(std::move(fresh));
     }
   }
-  // Emit and submit the batch here: the returned outputs are plain
-  // leaves (no event), so a consumer's cross-stream wait would not
-  // flush this encoder and the replayed work could sit unsubmitted
-  // while a later eval reads the outputs.
-  encoder.emit_pending();
-  // The fresh outputs carry no primitive, so eval()/wait() on them is
-  // a no-op while their writes are still in flight. Attach a timeline
-  // event signaled with this submission: evaluated-status arrays block
-  // in wait() until the batch drains.
-  Event done(entry->stream);
-  done.set_value(1);
-  done.signal(entry->stream);
-  encoder.commit("import_replay");
+  // Fresh replay outputs have no primitive to order their writes.
+  Event done = submit_replay_outputs(encoder, entry->stream, "import_replay");
   for (size_t j = 0; j < outs.size(); ++j) {
     if (entry->out_src[j] < 0) {
       outs[j].attach_event(done);
@@ -19319,11 +19320,8 @@ std::vector<array> call_chain(
       tail.push_back(std::move(fresh));
     }
   }
-  encoder.emit_pending();
-  Event done(entry->stream);
-  done.set_value(1);
-  done.signal(entry->stream);
-  encoder.commit("import_replay_chain");
+  Event done =
+      submit_replay_outputs(encoder, entry->stream, "import_replay_chain");
   std::vector<array> outs;
   outs.reserve(toks.size() + tail.size());
   for (auto& t : toks) {
@@ -19596,11 +19594,7 @@ void maybe_capture(
       outs[j] = std::move(fresh);
     }
   }
-  encoder.emit_pending();
-  Event done(stream);
-  done.set_value(1);
-  done.signal(stream);
-  encoder.commit("import_replay_capture");
+  Event done = submit_replay_outputs(encoder, stream, "import_replay_capture");
   for (size_t j = 0; j < outs.size(); ++j) {
     if (entry.out_src[j] < 0) {
       outs[j].attach_event(done);

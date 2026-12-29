@@ -65,7 +65,9 @@ def test_replay_matches_eager_and_capture_outputs_are_private(tmp_path):
     y2 = mx.array(np.full((4, 4), -1.0, dtype=np.float32))
     outs3 = f([x2, y2])  # replayed recipe, different leaf buffers
     outs4 = f([x2, y2])
-    mx.eval(outs3, outs4)
+    consumer = mx.new_stream(mx.default_device())
+    cross_stream = mx.add(outs3[0], 1, stream=consumer)
+    mx.eval(cross_stream, outs4)
 
     # Bitwise replay parity against eager evaluation of the same math.
     exp1 = fn(x1, y1)
@@ -75,6 +77,7 @@ def test_replay_matches_eager_and_capture_outputs_are_private(tmp_path):
         np.testing.assert_array_equal(got, want)
     for got, want in zip(_to_np(outs4), _to_np(exp3)):
         np.testing.assert_array_equal(got, want)
+    np.testing.assert_array_equal(np.asarray(cross_stream), np.asarray(exp3[0]) + 1)
 
     # The capture call's returned arrays must not track later replays:
     # the held write targets are private to the cache.
