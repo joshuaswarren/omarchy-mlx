@@ -89,7 +89,7 @@ def run(step):
         uids = generator.insert([p.copy() for p in prompts])
         ids = {uid: [] for uid in uids}
         finished = {}
-        for _ in range(256):
+        for _ in range(len(prompts[0]) + 64):
             _, responses = generator.next()
             for response in responses:
                 ids[response.uid].append(response.token)
