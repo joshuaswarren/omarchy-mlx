@@ -57,6 +57,7 @@ class EnergyTest(unittest.TestCase):
                 "maclab": maclab.COMMIT,
                 "source": "a" * 40,
                 "samples_w": dict(zip(energy.METRICS, [[5] * 60, [9, 11] * 5, [50] * 10])),
+                "mean_watts": dict(zip(energy.METRICS, [5, 10, 50])),
                 "bench_sha256": hashlib.sha256(
                     (self.linux / "bench.json").read_bytes()
                 ).hexdigest(),
@@ -72,7 +73,7 @@ class EnergyTest(unittest.TestCase):
                 status = exc.code
         self.assertEqual(status, code, err.getvalue())
         self.assertNotIn("private data", out.getvalue())
-        return out.getvalue()
+        return err.getvalue() if code == 2 else out.getvalue()
 
     def test_lower_is_better_geometric_mean_and_watts(self):
         rows = json.loads((self.mac / "bench.json").read_text())
@@ -143,9 +144,10 @@ class EnergyTest(unittest.TestCase):
             run.save(path, power)
             self.cli("score", 2)
         power["samples_w"]["power-idle"] = [5] * 60
-        power["samples_w"]["power-playback-1080p"] = [1000]
-        run.save(path, power)
-        self.cli("score", 2)
+        for value in (0, 1000):
+            power["samples_w"]["power-playback-1080p"] = [value]
+            run.save(path, power)
+            self.assertIn("invalid PSTR", self.cli("score", 2))
 
     def test_minimum_valid_idle_samples_and_subwatt_readings(self):
         path = self.linux / "power.json"
@@ -156,6 +158,33 @@ class EnergyTest(unittest.TestCase):
         power["samples_w"]["power-idle"] = [5] * 29
         run.save(path, power)
         self.cli("score", 2)
+
+    def test_reject_inconsistent_task_windows(self):
+        path = self.linux / "power.json"
+        original = path.read_bytes()
+        for name in energy.METRICS[1:]:
+            for readings, mean in [([], 0), ([999], 999), ([1] * 5, 1), ([10] * 10, 12)]:
+                with self.subTest(name=name, readings=readings):
+                    power = json.loads(original)
+                    power["samples_w"][name] = readings
+                    power["mean_watts"][name] = mean
+                    run.save(path, power)
+                    self.cli("score", 2)
+
+    def test_task_window_upper_limit_after_rounding(self):
+        # Just under 10 s rounds to 100 J at 10 W; floor(seconds/2) is 4.
+        path = self.linux / "power.json"
+        power = json.loads(path.read_text())
+        power["samples_w"]["power-playback-1080p"] = [10] * 4
+        run.save(path, power)
+        self.cli("score", 1)
+        power["samples_w"]["power-playback-1080p"] = [10] * 3
+        run.save(path, power)
+        self.cli("score", 2)
+
+    def test_no_nonfinite_json_on_output(self):
+        with patch.object(energy, "score", return_value={"efficiency_percent": float("nan")}):
+            self.assertIn("JSON", self.cli("score", 2))
 
     def test_reject_unrelated_linux_rows(self):
         path = self.linux / "bench.json"

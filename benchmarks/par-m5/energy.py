@@ -170,16 +170,27 @@ def costs(folder):
     return {r["metric"]: r["value"] for r in rows}
 
 
-def mean_watts(samples):
+def check_window(name, count, watts, cost):
+    if name == "power-idle":
+        if not 30 <= count <= 60 or round(watts, 3) != cost:
+            raise ValueError("idle samples disagree with bench.json")
+        return
+    # At 1 Hz, n valid samples require >= n seconds. Mac Lab requires
+    # floor(seconds / 2) <= n and rounds joules to three decimal places.
+    if not round(watts * count, 3) <= cost <= round(watts * (2 * count + 2), 3):
+        raise ValueError(f"{name}: sample count and watts disagree with joules")
+
+
+def mean_watts(power, measured):
     means = {}
     for name in METRICS:
-        values = samples[name]
+        values = power["samples_w"][name]
         if not isinstance(values, list) or not all(positive(v) and v < 1000 for v in values):
             raise ValueError(f"invalid PSTR readings for {name}")
         means[name] = statistics.fmean(values)
-    # The pinned runner requires at least half of the 60 idle samples.
-    if not 30 <= len(samples["power-idle"]) <= 60:
-        raise ValueError("incomplete idle window")
+        if means[name] != float(power["mean_watts"][name]):
+            raise ValueError(f"{name}: mean watts disagree with PSTR readings")
+        check_window(name, len(values), means[name], float(measured[name]))
     return means
 
 
@@ -210,9 +221,7 @@ def score(base):
         != hashlib.sha256((linux / "energy/bench.json").read_bytes()).hexdigest()
     ):
         raise ValueError("expected matching M5 Max power and benchmark captures")
-    means = mean_watts(power["samples_w"])
-    if round(means[METRICS[0]], 3) != float(measured[METRICS[0]]):
-        raise ValueError("idle samples disagree with bench.json")
+    means = mean_watts(power, measured)
     product = math.prod(Fraction(reference[k]) / Fraction(measured[k]) for k in METRICS)
     passed = product >= (Fraction(TARGET) / 100) ** len(METRICS)
     return {
