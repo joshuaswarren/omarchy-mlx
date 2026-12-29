@@ -33599,6 +33599,11 @@ void RMSNorm::eval_gpu(
           !omarchy::env_flag("MLX_OMARCHY_NORM_VECIO")) {
         params.flags |= 1u;
       }
+      // params.flags bit 5: one uvec4 weight fetch per 8-element group in
+      // the packed output pass (same values, no weight_at select chain).
+      if (omarchy::env_flag("MLX_OMARCHY_NORM_W4")) {
+        params.flags |= 32u;
+      }
     } else if (out.dtype() == bfloat16) {
       // Vectorized uvec4 subgroup-reduced bf16 RMSNorm (fast_rms_norm_bf16_vec4.comp)
       // for prefill row counts where apple_norm_enabled is false (rows > 64).

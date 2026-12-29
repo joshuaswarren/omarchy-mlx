@@ -258,68 +258,100 @@ void main() {
         (params.matrix_k > 1u) ? ((row % params.matrix_k) * row_length) : 0u;
     if (io_mode == 2u) {
       uint base = thread * n_reads;
+      // params.flags bit 5 (MLX_OMARCHY_NORM_W4): fetch all eight weights of
+      // the group in one uvec4 instead of eight weight_at() select chains.
+      // w_mode == 2 puts (rhs_offset + group_w_off + base + e) on an 8-element
+      // boundary, so elements map statically onto wv's pair components —
+      // identical values and arithmetic, fewer instructions.
+      const bool flat_w = (params.flags & 32u) != 0u &&
+          params.lhs_size != 1u && w_mode == 2u;
       for (uint k = 0u; k < n_reads / 8u; ++k) {
         uint e = 8u * k;
         uvec4 pk;
-        {
-          uint index = base + e + 0u;
-          float weight =
-              (params.lhs_size == 1u)
-                  ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(group_w_off + index, w_mode);
-          float result = apply_norm_weight(reg_x[e + 0u], norm, weight);
-          index = base + e + 1u;
-          weight =
-              (params.lhs_size == 1u)
-                  ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(group_w_off + index, w_mode);
-          float result_b = apply_norm_weight(reg_x[e + 1u], norm, weight);
-          pk.x = pack_pair(result, result_b);
-        }
-        {
-          uint index = base + e + 2u;
-          float weight =
-              (params.lhs_size == 1u)
-                  ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(group_w_off + index, w_mode);
-          float result = apply_norm_weight(reg_x[e + 2u], norm, weight);
-          index = base + e + 3u;
-          weight =
-              (params.lhs_size == 1u)
-                  ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(group_w_off + index, w_mode);
-          float result_b = apply_norm_weight(reg_x[e + 3u], norm, weight);
-          pk.y = pack_pair(result, result_b);
-        }
-        {
-          uint index = base + e + 4u;
-          float weight =
-              (params.lhs_size == 1u)
-                  ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(group_w_off + index, w_mode);
-          float result = apply_norm_weight(reg_x[e + 4u], norm, weight);
-          index = base + e + 5u;
-          weight =
-              (params.lhs_size == 1u)
-                  ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(group_w_off + index, w_mode);
-          float result_b = apply_norm_weight(reg_x[e + 5u], norm, weight);
-          pk.z = pack_pair(result, result_b);
-        }
-        {
-          uint index = base + e + 6u;
-          float weight =
-              (params.lhs_size == 1u)
-                  ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(group_w_off + index, w_mode);
-          float result = apply_norm_weight(reg_x[e + 6u], norm, weight);
-          index = base + e + 7u;
-          weight =
-              (params.lhs_size == 1u)
-                  ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
-                  : weight_at(group_w_off + index, w_mode);
-          float result_b = apply_norm_weight(reg_x[e + 7u], norm, weight);
-          pk.w = pack_pair(result, result_b);
+        if (flat_w) {
+          uvec4 wv =
+              weight_vec.vec[(params.rhs_offset + group_w_off + base + e) >> 3u];
+          pk.x = pack_pair(
+              apply_norm_weight(
+                  reg_x[e + 0u], norm, apply_unit_w(load_pair_lo(wv.x))),
+              apply_norm_weight(
+                  reg_x[e + 1u], norm, apply_unit_w(load_pair_hi(wv.x))));
+          pk.y = pack_pair(
+              apply_norm_weight(
+                  reg_x[e + 2u], norm, apply_unit_w(load_pair_lo(wv.y))),
+              apply_norm_weight(
+                  reg_x[e + 3u], norm, apply_unit_w(load_pair_hi(wv.y))));
+          pk.z = pack_pair(
+              apply_norm_weight(
+                  reg_x[e + 4u], norm, apply_unit_w(load_pair_lo(wv.z))),
+              apply_norm_weight(
+                  reg_x[e + 5u], norm, apply_unit_w(load_pair_hi(wv.z))));
+          pk.w = pack_pair(
+              apply_norm_weight(
+                  reg_x[e + 6u], norm, apply_unit_w(load_pair_lo(wv.w))),
+              apply_norm_weight(
+                  reg_x[e + 7u], norm, apply_unit_w(load_pair_hi(wv.w))));
+        } else {
+          {
+            uint index = base + e + 0u;
+            float weight =
+                (params.lhs_size == 1u)
+                    ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
+                    : weight_at(group_w_off + index, w_mode);
+            float result = apply_norm_weight(reg_x[e + 0u], norm, weight);
+            index = base + e + 1u;
+            weight =
+                (params.lhs_size == 1u)
+                    ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
+                    : weight_at(group_w_off + index, w_mode);
+            float result_b = apply_norm_weight(reg_x[e + 1u], norm, weight);
+            pk.x = pack_pair(result, result_b);
+          }
+          {
+            uint index = base + e + 2u;
+            float weight =
+                (params.lhs_size == 1u)
+                    ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
+                    : weight_at(group_w_off + index, w_mode);
+            float result = apply_norm_weight(reg_x[e + 2u], norm, weight);
+            index = base + e + 3u;
+            weight =
+                (params.lhs_size == 1u)
+                    ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
+                    : weight_at(group_w_off + index, w_mode);
+            float result_b = apply_norm_weight(reg_x[e + 3u], norm, weight);
+            pk.y = pack_pair(result, result_b);
+          }
+          {
+            uint index = base + e + 4u;
+            float weight =
+                (params.lhs_size == 1u)
+                    ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
+                    : weight_at(group_w_off + index, w_mode);
+            float result = apply_norm_weight(reg_x[e + 4u], norm, weight);
+            index = base + e + 5u;
+            weight =
+                (params.lhs_size == 1u)
+                    ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
+                    : weight_at(group_w_off + index, w_mode);
+            float result_b = apply_norm_weight(reg_x[e + 5u], norm, weight);
+            pk.z = pack_pair(result, result_b);
+          }
+          {
+            uint index = base + e + 6u;
+            float weight =
+                (params.lhs_size == 1u)
+                    ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
+                    : weight_at(group_w_off + index, w_mode);
+            float result = apply_norm_weight(reg_x[e + 6u], norm, weight);
+            index = base + e + 7u;
+            weight =
+                (params.lhs_size == 1u)
+                    ? apply_unit_w(LOAD_VALUE(weight_data.values[params.rhs_offset]))
+                    : weight_at(group_w_off + index, w_mode);
+            float result_b = apply_norm_weight(reg_x[e + 7u], norm, weight);
+            pk.w = pack_pair(result, result_b);
+          }
         }
         output_vec.vec[(obase + base) / 8u + k] = pk;
       }
