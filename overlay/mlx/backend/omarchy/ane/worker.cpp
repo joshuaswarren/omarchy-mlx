@@ -1229,3 +1229,4 @@ AneWorkerReport AneWorker::close() {
 }
 
 } // namespace mlx::core::omarchy::ane
+// G14 gate probe, never merge
