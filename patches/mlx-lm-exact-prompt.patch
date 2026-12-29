@@ -1,0 +1,50 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -35,3 +35,4 @@
+ from ._version import __version__
++from .models import cache as cache_utils
+ from .generate import (
+     BatchGenerator,
+@@ -461,3 +462,27 @@
++    def _fetch_prompt_cache(self, model_key, prompt, *, needs_history=False):
++        cache, rest = self.prompt_cache.fetch_nearest_cache(model_key, prompt)
++        if rest or not prompt:
++            return cache, rest
++
++        # An exact hit has KV but no logits. Single-request processors also
++        # need the original token history, which this route gets from rest.
++        if needs_history or len(prompt) == 1 or not cache:
++            return None, prompt
++
++        # A speculative key can include a token absent from the draft or
++        # target cache. Only trim an aligned private copy.
++        def aligned(length):
++            for layer in cache:
++                offset = getattr(layer, "offset", None)
++                if not isinstance(offset, int) or offset != length:
++                    return False
++            return True
++
++        if aligned(len(prompt)) and cache_utils.trim_prompt_cache(cache, 1) == 1:
++            if aligned(len(prompt) - 1):
++                return cache, prompt[-1:]
++        return None, prompt
++
+     def _log_cache_stats(self):
+         n_sequences = len(self.prompt_cache)
+         n_bytes = self.prompt_cache.nbytes
+@@ -752,5 +777,5 @@
+                     self._log_cache_stats()
+-                    cache, rest = self.prompt_cache.fetch_nearest_cache(
++                    cache, rest = self._fetch_prompt_cache(
+                         current_model_key, prompt
+                     )
+                     prompt_cache_count = len(prompt) - len(rest)
+@@ -964,5 +989,5 @@
+             self._log_cache_stats()
+-            cache, rest = self.prompt_cache.fetch_nearest_cache(
++            cache, rest = self._fetch_prompt_cache(
+-                self.model_provider.model_key, prompt
++                self.model_provider.model_key, prompt, needs_history=bool(logits_processors)
+             )
+             ctx.prompt_cache_count = len(prompt) - len(rest)

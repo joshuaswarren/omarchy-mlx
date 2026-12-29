@@ -74,6 +74,7 @@ SERIES_PATCHES=(
   mlx-lm-batch-decode-history.patch
   mlx-lm-server-cache-sampler.patch
   mlx-lm-generation-failure.patch
+  mlx-lm-exact-prompt.patch
   mlx-lm-release-finished.patch
   mlx-lm-skip-disabled-segment-kv.patch
   mlx-lm-gated-delta-fast-route.patch
@@ -337,6 +338,8 @@ fi
 # Generation worker failures (#240): generic waiter error, class-only log,
 # released batch state, tolerant batch close; both series.
 apply mlx-lm-generation-failure.patch
+# Replay at least one input token on exact prompt-cache hits in both modes.
+apply mlx-lm-exact-prompt.patch
 # Finished-request KV (#245): drop the last responses before the worker idles,
 # so the extracted KV is not held until the next request; both series.
 apply mlx-lm-release-finished.patch
