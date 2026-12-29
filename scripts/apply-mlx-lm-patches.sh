@@ -147,13 +147,13 @@ SERIES_PATCHES=(
   mlx-lm-batch-kv-compress.patch
   mlx-lm-kv-precision-boundary.patch
   mlx-lm-sealkv-prokv.patch
+  mlx-lm-server-disconnect.patch
   mlx-lm-server-consumer-detokenize.patch
   mlx-lm-batch-rotating-kv.patch
   mlx-lm-request-admission.patch
   mlx-lm-moe-mixed-experts.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
-  mlx-lm-server-disconnect.patch
 )
 series_already_applied() {
   local name="$1"
