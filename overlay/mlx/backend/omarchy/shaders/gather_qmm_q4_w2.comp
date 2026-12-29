@@ -8,7 +8,7 @@
 // Zero shared memory, zero workgroup barriers, zero multiplies in K-loop.
 // Parameterized by ROWS_PER_SG (2, 4, or 8) and SUBGROUPS (4 or 8).
 // Uses 64-bit coalesced uvec2 weight loads, full-rate + magic-float Q4_NIB,
-// MIDSB latency hiding, and exact dense qmv left-associative summation order
+// late scale/bias loads, and exact dense qmv left-associative summation order
 // (0-ULP bit-identical to dense quantized_matmul for bf16).
 //
 // Optional fused weighted-expert reduction (BF16 only, params.flags & 1u):
@@ -118,8 +118,6 @@ layout(push_constant) uniform Params {
         wp[r] += 32u; \
       } \
       uvec4 xa = input_x.values[xp]; \
-      uvec4 xb = input_x.values[xp + 1u]; \
-      xp += 64u; \
       precise float input_sum = 0.0; \
       precise float dot[ROWS_PER_SG]; \
       [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
@@ -139,14 +137,8 @@ layout(push_constant) uniform Params {
           Q4_QUAD_ACC(wv[r].x >> 16u, x0, x1, x2, x3, dot[r]) \
         } \
       } \
-      float sc[ROWS_PER_SG]; \
-      float bi[ROWS_PER_SG]; \
-      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
-        uint spr = sp[r]; \
-        sp[r] = spr + g_step; \
-        sc[r] = LOAD_VALUE(scales.values[spr]); \
-        bi[r] = LOAD_VALUE(biases.values[spr + sb_delta]); \
-      } \
+      uvec4 xb = input_x.values[xp + 1u]; \
+      xp += 64u; \
       { \
         UNPACK_X4(xb.x, xb.y, x0, x1, x2, x3) \
         input_sum += ((x0 + x1) + x2) + x3; \
@@ -162,8 +154,12 @@ layout(push_constant) uniform Params {
         } \
       } \
       [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
-        precise float bt = input_sum * bi[r]; \
-        (ACC_OUT)[r] += fma(sc[r], dot[r], bt); \
+        uint spr = sp[r]; \
+        sp[r] = spr + g_step; \
+        float scale = LOAD_VALUE(scales.values[spr]); \
+        float bias = LOAD_VALUE(biases.values[spr + sb_delta]); \
+        precise float bt = input_sum * bias; \
+        (ACC_OUT)[r] += fma(scale, dot[r], bt); \
       } \
     } \
   } while (false)
