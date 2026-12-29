@@ -1,6 +1,6 @@
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -1288,14 +1288,20 @@
+@@ -1319,14 +1319,20 @@
              return cache
  
          for e in range(n_state):
@@ -29,22 +29,37 @@
          return cache
  
      def empty(self):
-@@ -1878,18 +1884,37 @@
+@@ -1999,33 +2005,43 @@
+             return cache
  
-         padding = [max_length - l for l in lengths]
          B = len(caches)
 -        H = max(c.keys.shape[1] for c in caches if c.keys is not None)
 -        Dk = max(c.keys.shape[3] for c in caches if c.keys is not None)
 -        Dv = max(c.values.shape[3] for c in caches if c.values is not None)
 -        dt = next(iter(c.keys.dtype for c in caches if c.keys is not None))
 -
--        keys = mx.zeros((B, H, max_length, Dk), dtype=dt)
--        values = mx.zeros((B, H, max_length, Dv), dtype=dt)
+-        alloc_length = (
+-            ((reserve + cls.step - 1) // cls.step) * cls.step
+-            if reserve > max_length
+-            else max_length
+-        )
+-        keys = mx.zeros((B, H, alloc_length, Dk), dtype=dt)
+-        values = mx.zeros((B, H, alloc_length, Dv), dtype=dt)
 -        for i, (p, c) in enumerate(zip(padding, caches)):
--            if c.keys is None:
+-            if c.keys is None or c.offset == 0:
 -                continue
--            keys[i : i + 1, :, p : p + c.offset] = c.keys[..., : c.offset, :]
--            values[i : i + 1, :, p : p + c.offset] = c.values[..., : c.offset, :]
+-            prefix_keys = getattr(c, "prefix_keys", None)
+-            if prefix_keys is not None:
+-                if c.prefix_offset > 0:
+-                    keys[i : i + 1, :, p : p + c.prefix_offset] = prefix_keys
+-                    values[i : i + 1, :, p : p + c.prefix_offset] = c.prefix_values
+-                tail = c.offset - c.prefix_offset
+-                if tail > 0:
+-                    keys[i : i + 1, :, p + c.prefix_offset : p + c.offset] = c.keys[..., :tail, :]
+-                    values[i : i + 1, :, p + c.prefix_offset : p + c.offset] = c.values[..., :tail, :]
+-            else:
+-                keys[i : i + 1, :, p : p + c.offset] = c.keys[..., : c.offset, :]
+-                values[i : i + 1, :, p : p + c.offset] = c.values[..., : c.offset, :]
 +
 +        def _kv_slice(c, length):
 +            if getattr(c, "prefix_keys", None) is not None:
@@ -76,10 +91,16 @@
 +
 +            keys = mx.concatenate(key_rows, axis=0)
 +            values = mx.concatenate(val_rows, axis=0)
++
++        if reserve > max_length:
++            tail = ((reserve + cls.step - 1) // cls.step) * cls.step - max_length
++            pad = [(0, 0), (0, 0), (0, tail), (0, 0)]
++            keys = mx.pad(keys, pad)
++            values = mx.pad(values, pad)
  
          cache = cls(padding)
          cache.keys = keys
-@@ -2339,23 +2364,40 @@
+@@ -2871,23 +2887,40 @@
  
          padding = [max_length - l for l in lengths]
          B = len(caches)
@@ -133,7 +154,7 @@
          cache._idx = keys.shape[2]
          cache._offset = keys.shape[2]
  
-@@ -2517,27 +2559,115 @@
+@@ -3049,27 +3082,115 @@
          prompt_cache: List[Any]
          nbytes: int
          cache_type: str
@@ -256,7 +277,7 @@
  
          def pop(self):
              i = 0
-@@ -2545,9 +2675,9 @@
+@@ -3077,9 +3198,9 @@
                  lru_a = self._lrus[self._ordering[i]]
                  lru_b = self._lrus[self._ordering[i + 1]]
                  if lru_a and len(lru_a) >= len(lru_b):
@@ -268,7 +289,7 @@
  
      def __init__(self, max_size: int = 10, max_bytes: int = 1 << 63):
          self.max_size = max_size
-@@ -2556,6 +2686,7 @@
+@@ -3088,6 +3209,7 @@
          self._lru = LRUPromptCache.CacheOrder()
          self._n_bytes = 0
          self._n_bytes_by_type = {k: 0 for k in self._lru._ordering}
@@ -276,10 +297,11 @@
  
      def __len__(self):
          return len(self._lru)
-@@ -2564,17 +2695,28 @@
+@@ -3095,18 +3217,29 @@
+     @property
      def nbytes(self):
          return self._n_bytes
- 
++
 +    def touch_exact(self, model: Any, tokens: List[int]) -> bool:
 +        """Refresh LRU recency if an exact entry is cached, without cloning KV."""
 +        try:
@@ -288,7 +310,7 @@
 +            return False
 +        self._lru.touch_entry(cache_entry.entry_id, cache_entry.cache_type)
 +        return True
-+
+ 
      def fetch_nearest_cache(self, model: Any, tokens: List[int]):
          result = self._trie.search(model, tokens)
          if result.exact is not None:
@@ -307,7 +329,7 @@
                  prefix = min(len(tokens) - 1, result.common_prefix)
                  num_to_trim = len(result.longer) - prefix
                  trim_prompt_cache(cache, num_to_trim)
-@@ -2582,7 +2724,11 @@
+@@ -3114,7 +3247,11 @@
  
          if short_length > 0:
              cache_entry = self._trie.get(result.model, result.shorter)
@@ -320,20 +342,17 @@
  
          return None, tokens
  
-@@ -2593,11 +2739,27 @@
+@@ -3125,11 +3262,27 @@
          prompt_cache: List[Any],
          *,
          cache_type: str = "assistant",
 +        max_bytes: Optional[int] = None,
      ):
--        # Make the cache entry
--        entry = LRUPromptCache.CacheEntry(
--            prompt_cache, sum(c.nbytes for c in prompt_cache), cache_type
 +        byte_limit = (
 +            self.max_bytes
 +            if max_bytes is None
 +            else min(self.max_bytes, max(0, max_bytes))
-         )
++        )
 +        nbytes = sum(c.nbytes for c in prompt_cache)
 +
 +        # Refuse disabled caches or single entries larger than the byte budget
@@ -344,14 +363,17 @@
 +                self.trim_to(n_bytes=byte_limit)
 +            return
 +
-+        # Make the cache entry
+         # Make the cache entry
+-        entry = LRUPromptCache.CacheEntry(
+-            prompt_cache, sum(c.nbytes for c in prompt_cache), cache_type
+-        )
 +        entry_id = self._next_id
 +        self._next_id += 1
 +        entry = LRUPromptCache.CacheEntry(prompt_cache, nbytes, cache_type, entry_id)
  
          # Insert into the trie and update the byte counter and lru position
          self._n_bytes += entry.nbytes
-@@ -2606,28 +2768,28 @@
+@@ -3138,28 +3291,28 @@
          if prev is not None:
              self._n_bytes -= prev.nbytes
              self._n_bytes_by_type[prev.cache_type] -= prev.nbytes
@@ -398,7 +420,7 @@
          self, *, n_sequences: Optional[int] = None, n_bytes: Optional[int] = None
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -2100,6 +2100,8 @@
+@@ -2613,6 +2613,8 @@
          prompt_cache: Optional[List[Any]]
          all_tokens: Optional[List[int]]
  
@@ -407,7 +429,7 @@
      def __init__(
          self,
          model: nn.Module,
-@@ -2331,7 +2333,11 @@
+@@ -2868,7 +2870,11 @@
                          token=tokens[i],
                          logprobs=logprobs[i],
                          finish_reason=finish_reason,
@@ -420,18 +442,19 @@
                          all_tokens=self.tokens[i],
                      )
                  )
-@@ -2420,6 +2426,7 @@
-             prefill_step_size=prefill_step_size,
+@@ -3083,6 +3089,7 @@
          )
-         self._generation_batch = GenerationBatch.empty(self.model, self.sampler)
+         if self._defer_kv:
+             self._generation_batch = _DeferredKVDecodes(quantized_kv_start)
 +        self._extract_finished_caches = True
          self._unprocessed_sequences = deque()
          self._currently_processing = []
  
-@@ -2431,6 +2438,15 @@
+@@ -3093,6 +3100,15 @@
+     @property
      def stream(self):
          return self._stream
- 
++
 +    @property
 +    def extract_finished_caches(self) -> bool:
 +        return self._extract_finished_caches
@@ -440,11 +463,10 @@
 +    def extract_finished_caches(self, value: bool):
 +        self._extract_finished_caches = bool(value)
 +        self._generation_batch.extract_finished_caches = self._extract_finished_caches
-+
+ 
      def close(self):
          if self._old_wired_limit is not None:
-             mx.synchronize(self._stream)
-@@ -2687,6 +2703,7 @@
+@@ -3420,6 +3436,7 @@
              progress = [(self._currently_processing[i][2],) * 2 for i in split]
              self._currently_processing = [self._currently_processing[i] for i in keep]
              gen_batch = self._prompt_batch.split(split).generate(last_inputs)
@@ -454,7 +476,7 @@
                      PromptProcessingBatch.Response(
 --- a/mlx_lm/server.py
 +++ b/mlx_lm/server.py
-@@ -1361,6 +1361,45 @@
+@@ -1465,6 +1465,45 @@
          batch_results = {}
  
          unprocessed_requests = []
@@ -500,8 +522,8 @@
  
          def get_next_request(timeout=None):
              if unprocessed_requests:
-@@ -1493,6 +1532,8 @@
-                         prefill_step_size=self.cli_args.prefill_step_size,
+@@ -1612,6 +1651,8 @@
+                         ),
                          stream=generation_stream,
                      )
 +                    if _cache_disabled():
@@ -509,7 +531,7 @@
                      unprocessed_requests.append((rqueue, request, args))
                      continue
  
-@@ -1548,8 +1589,100 @@
+@@ -1667,8 +1708,100 @@
                          and not r.end_of_prompt
                          and batch_results[r.uid]["segment_types"]
                      ]
@@ -611,7 +633,7 @@
                      except Exception as error:
                          self._fail_batch(
                              batch_generator, batch_results, type(error).__name__
-@@ -1562,12 +1695,27 @@
+@@ -1681,12 +1814,27 @@
                          drain_batch = False
                          break
                      for uid, (cache, cache_key) in caches.items():
@@ -645,7 +667,7 @@
                      del caches
                      # The loop variables keep the last extracted segment cache (the
                      # whole prompt's KV with --prompt-cache-size 0) bound through
-@@ -1611,12 +1759,28 @@
+@@ -1718,12 +1866,28 @@
  
                          if r.finish_reason is not None:
                              result["rqueue"].put(None)
@@ -680,7 +702,7 @@
                              del batch_results[r.uid]
  
                          if result["ctx"]._should_stop:
-@@ -1718,6 +1882,10 @@
+@@ -1828,6 +1992,10 @@
                  cache = make_prompt_cache(self.model_provider.model)
                  if self.model_provider.draft_model is not None:
                      cache += make_prompt_cache(self.model_provider.draft_model)
@@ -691,16 +713,14 @@
  
              # Process the prompt and generate tokens
              # Own matcher: the automaton is cached across requests.
-@@ -2596,7 +2764,11 @@
-     handler_class=APIHandler,
- ):
+@@ -2757,7 +2925,10 @@
      group = mx.distributed.init()
--    prompt_cache = LRUPromptCache(model_provider.cli_args.prompt_cache_size)
-+    prompt_cache_bytes = model_provider.cli_args.prompt_cache_bytes
-+    prompt_cache = LRUPromptCache(
-+        model_provider.cli_args.prompt_cache_size,
-+        max_bytes=(1 << 63) if prompt_cache_bytes is None else prompt_cache_bytes,
-+    )
-     response_generator = ResponseGenerator(model_provider, prompt_cache)
-     if group.rank() == 0:
-         _run_http_server(
+     args = model_provider.cli_args
+     if getattr(args, "prompt_cache_cold_dir", None) is None:
+-        prompt_cache = LRUPromptCache(args.prompt_cache_size)
++        prompt_cache = LRUPromptCache(
++            args.prompt_cache_size,
++            max_bytes=(1 << 63) if args.prompt_cache_bytes is None else args.prompt_cache_bytes,
++        )
+     else:
+         from omarchy_mlx.prefix_kv import TieredPromptCache
