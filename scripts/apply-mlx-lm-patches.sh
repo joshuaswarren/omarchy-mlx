@@ -360,8 +360,6 @@ if [[ "$SERIES" == "patches" ]]; then
   # a batch. The 0.32 series already includes upstream MLX-LM #1772 and #1826.
   apply mlx-lm-batch-processor-slots.patch
 fi
-cp "$ROOT/omarchy_mlx/stream_frames.py" "$SITE/mlx_lm/omarchy_stream_frames.py"
-apply mlx-lm-stream-text-frames.patch
 apply mlx-lm-gated-delta-fast-route.patch
 # GDN fast-route Hk!=Hv repeat: Qwen3.5-9B (Hk=16, Hv=32) hit the composed
 # per-token fallback without this; A/B 42 -> 317 tok/s prefill 512 on M2.
@@ -1007,6 +1005,8 @@ cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
 apply mlx-lm-cold-prefix-kv.patch
 # The batch constructor includes the active-token and KV compression options.
 apply mlx-lm-batch-cache-export.patch
+cp "$ROOT/omarchy_mlx/stream_frames.py" "$SITE/mlx_lm/omarchy_stream_frames.py"
+apply mlx-lm-stream-text-frames.patch
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
