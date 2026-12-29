@@ -121,6 +121,7 @@ jobs:
             tests/test_apply_mlxlm_series.py::test_bitlinear_fallback_on_upstream_cpu \
             tests/test_mlxlm_speculative_lookup.py \
             tests/test_maya_generation.py \
+            tests/test_spec_quant_abba.py \
             tests/test_omarchy_shortlist.py \
             tests/test_transformers_advisory.py \
             tests/test_chat_torch_free.py \
