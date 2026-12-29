@@ -5,11 +5,12 @@ from unittest.mock import Mock
 
 import pytest
 
-from omarchy_mlx import managed_batch
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "serve")]
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "serve"))
 from mlx_omarchy_serve import __main__ as cli
 from mlx_omarchy_serve import budget
+from omarchy_mlx import managed_batch
 
 
 @pytest.fixture
@@ -28,6 +29,9 @@ def server():
     class ResponseGenerator:
         _next_request = Mock(return_value="request")
 
+        def __init__(self):
+            self.prompt_cache = SimpleNamespace(max_size=0)
+
     return SimpleNamespace(BatchGenerator=Batch, ResponseGenerator=ResponseGenerator)
 
 
@@ -44,6 +48,24 @@ def test_admission_counts_pending_prefill_and_decode_slots(server):
     batch._generation_batch.append(4)
     assert batch.close() == "closed"
     assert response._next_request() == "request"
+
+
+def test_cache_lookup_waits_for_prompt_capacity_but_not_decode_completion(server):
+    managed_batch.install(server)
+    response = server.ResponseGenerator()
+    batch = server.BatchGenerator()
+    batch.prefill_batch_size = 2
+    response.prompt_cache.max_size = 8
+    batch._prompt_batch.append(1)
+    assert response._next_request() == "request"  # one prefill row is still free
+    batch._unprocessed_sequences.append(2)
+    assert response._next_request() is None
+    batch._prompt_batch.pop()
+    batch._generation_batch.append(1)
+    assert response._next_request() == "request"  # can see row 1's checkpoints
+    batch._prompt_batch.append(3)
+    response.prompt_cache.max_size = 0
+    assert response._next_request() == "request"  # no cache, no lookup deferral
 
 
 def test_32k_plan_and_launch_share_prefill_cap_and_full_reservation(monkeypatch):
