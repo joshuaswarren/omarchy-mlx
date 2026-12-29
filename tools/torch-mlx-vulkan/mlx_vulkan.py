@@ -3701,22 +3701,24 @@ def _log1p(a, inplace=False):
     # log(1+x) form loses — -1 -> -inf, below -1 -> NaN. The inplace
     # flag is an aten alias detail, not an extra computation.
     a, f = _opmath_f32(a)
-    return mx.log1p(f).astype(a.dtype)
+    out = mx.log1p(f)
+    return out.astype(a.dtype) if f.dtype != a.dtype else out
 
 def _expm1(a, inplace=False):
     # aten.expm1(input): exp(x) - 1 with the small-x accuracy the
     # exp(x)-1 form cancels away. Same alias detail as log1p_.
     a, f = _opmath_f32(a)
-    return mx.expm1(f).astype(a.dtype)
+    out = mx.expm1(f)
+    return out.astype(a.dtype) if f.dtype != a.dtype else out
 
 def _logaddexp(a, b):
     # aten.logaddexp(input, other): log(exp(a) + exp(b)), computed as
     # max + log1p(exp(-|a-b|)). A pair of -inf gives -inf; one +inf
     # side gives +inf. No params.
     a, b = _mx(a), _mx(b)
-    if a.dtype in (mx.bfloat16, mx.float16) or b.dtype in (mx.bfloat16, mx.float16):
-        return mx.logaddexp(a.astype(mx.float32), b.astype(mx.float32)).astype(
-            mx.result_type(a.dtype, b.dtype))
+    dtype = mx.result_type(a.dtype, b.dtype)
+    if dtype in (mx.bfloat16, mx.float16):
+        return mx.logaddexp(a.astype(mx.float32), b.astype(mx.float32)).astype(dtype)
     return mx.logaddexp(a, b)
 
 def _elu_backward(g, alpha, scale, input_scale, is_result, sor):
