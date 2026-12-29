@@ -30,7 +30,11 @@ On Linux the omarchy GPU backend is required (caps_sim_guard refuses
 simulated devices) and the device/driver identity is read from
 `mlx-omarchy-info --json`. On macOS the same script measures the same fields
 with upstream MLX (Metal); the NAX trace fields are null there because the
-Metal backend has no [rtmod] trace.
+Metal backend has no [rtmod] trace, and the device name comes from Metal.
+`--require-device` (default "Apple M5 Max") fails closed: when no device
+name can be read it refuses with exit 3 instead of emitting rows labelled
+"unknown" under a pin nobody checked. Pass `--require-device ''` to run on
+another chip.
 
 Run on the M5 Max with the installed omarchy-mlx venv (the env lines are the
 system-aurora ICD selection; the Dec-3 release wheel predates the Dec-15
@@ -285,6 +289,41 @@ def run_probe(model, prompt, probe_tokens, raw_prompt, timeout):
     return proc
 
 
+def device_requirement_refusal(require_device, device):
+    """Why a --require-device request cannot be honoured, or None when it
+    can. The check runs only against a device name that was actually read:
+    an unknown device never passes, because that would emit rows labelled
+    "unknown" under a pin nobody checked. An empty request disables it."""
+    if not require_device:
+        return None
+    if device is None:
+        return (f"--require-device {require_device!r} cannot be checked: "
+                f"the device name could not be read")
+    if require_device not in device:
+        return f"device {device!r} does not contain {require_device!r}"
+    return None
+
+
+def query_metal_device_name():
+    """Device name on macOS, read in a child process so this script stays
+    importable without mlx. None when it cannot be read."""
+    code = ("import json, mlx.core as mx\n"
+            "print(json.dumps((mx.metal.device_info() or {}).get('device_name')))\n")
+    try:
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                             text=True, timeout=120, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = out.stdout.strip().splitlines()
+    if out.returncode != 0 or not lines:
+        return None
+    try:
+        name = json.loads(lines[-1])
+    except json.JSONDecodeError:
+        return None
+    return name if isinstance(name, str) and name else None
+
+
 def query_mlx_omarchy_info():
     exe = shutil.which("mlx-omarchy-info")
     if not exe:
@@ -356,6 +395,15 @@ def self_test():
     assert r["device"] == "Apple M5 Max (G17C B1)"
     print("self-test: NAX trace split ok")
 
+    # 4. --require-device fails closed: an unread device never passes a pin.
+    assert device_requirement_refusal("", None) is None
+    assert device_requirement_refusal(None, None) is None
+    assert "could not be read" in device_requirement_refusal("Apple M5 Max", None)
+    assert device_requirement_refusal("Apple M5 Max", "Apple M5 Max (G17C B1)") is None
+    assert "does not contain" in device_requirement_refusal("Apple M5 Max", "Apple M1")
+    print("self-test: --require-device fails closed ok")
+
+    # 5. bench_decode result-line parser.
     # 4. bench_decode result-line parser.
     line = json.dumps({"engine": "bench_decode", "decode_tps": 67.97,
                        "prefill_tps": 611.36, "prefill_s": 0.209,
@@ -419,10 +467,13 @@ def main():
 
     info = query_mlx_omarchy_info()
     device = (info or {}).get("device_name")
-    if args.require_device and device is not None and \
-            args.require_device not in device:
-        print(f"REFUSING: device {device!r} does not contain "
-              f"{args.require_device!r}", file=sys.stderr)
+    if device is None and platform.system() != "Linux":
+        # No mlx-omarchy-info off Linux; the Metal device name is the pin's
+        # subject there.
+        device = query_metal_device_name()
+    refusal = device_requirement_refusal(args.require_device, device)
+    if refusal:
+        print(f"REFUSING: {refusal}", file=sys.stderr)
         sys.exit(3)
 
     print(f"device: {device or 'unknown'}"

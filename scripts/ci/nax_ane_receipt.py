@@ -959,7 +959,8 @@ def negative_controls() -> int:
             ok = proc.returncode == want
             failures += 0 if ok else 1
             print(f"negative-controls: {'ok  ' if ok else 'FAIL'} "
-                  f"want {want} got {proc.returncode}: {name}: {verdict}")
+                  f"want {want} got {proc.returncode}: {name}"
+                  + (f": {verdict}" if verdict else ""))
     print(f"negative-controls: {len(cases) - failures}/{len(cases)} cases as documented")
     return EXIT_OK if failures == 0 else 1
 

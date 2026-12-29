@@ -125,12 +125,48 @@ From `self_test.log`:
 ```
 python3 scripts/ci/nax_ane_receipt.py --self-test            51 checks passed, rc=0
 python3 scripts/ci/nax_ane_receipt.py --negative-controls    13/13 cases as documented, rc=0
-python3 -m unittest tests.test_nax_ane_receipt tests.test_bench_nax_decode_prefill   Ran 48 tests, OK
-python3 -m pytest -q tests/test_nax_ane_receipt.py tests/test_bench_nax_decode_prefill.py   48 passed, 68 subtests passed
+python3 scripts/bench_nax_decode_prefill.py --self-test      ok (incl. --require-device fails closed)
+python3 -m unittest tests.test_nax_ane_receipt tests.test_bench_nax_decode_prefill   Ran 58 tests, OK
+python3 -m pytest -q tests/test_nax_ane_receipt.py tests/test_bench_nax_decode_prefill.py   58 passed
+bash -n bench/macos/m5-macos-baseline.sh                     rc=0
 gate --receipt self_test_receipt.json                        rc=3 (synthetic refused)
 gate --allow-synthetic --receipt self_test_receipt.json      rc=0
 gate --receipt <absent>                                      rc=2 (receipt missing)
 ```
+
+On GitHub, from the pull request event (run 52536680569): `receipt gate tests
+(ubuntu-24.04)` and `receipt gate tests (macos-15)` both `success`; the three
+hardware jobs `skipped` as designed. The push also ran the Community
+collectors suite (run 52531422114, all four legs `success`; the Linux leg's
+full `pytest tests -q`: 5596 passed).
+
+## Review findings fixed (Kilo Code Review, PR #3119)
+
+Two warnings, both in the harness files this branch carries from
+`cez/8d284b16`:
+
+1. `scripts/bench_nax_decode_prefill.py` skipped `--require-device` whenever
+   no device name could be read, emitting rows with `"device": "unknown"`
+   under a pin nobody had checked — and making the macOS baseline's
+   `"Apple M5 Max"` pin a no-op. `--require-device` now fails closed: an
+   unread device refuses with exit 3 (`device_requirement_refusal`), and off
+   Linux the device name is read from Metal in a child process so the pin is
+   enforced there too. `--require-device ''` still disables the check (the
+   CI ANE leg uses that).
+2. `bench/macos/m5-macos-baseline.sh` masked the harness exit with
+   `|| true`, so a partial replicate run still produced a "successful"
+   `m5-macos-result.json`. Each replicate's pipeline status is now recorded
+   under `pipefail` (`|| rc=$?` into `out/m5-macos-rep.rc`), the summary
+   writes `harness_rc` and `reps_wanted` into the JSON, and exits 1 with
+   `harness_exit_nonzero_rep<i>` or `ctx<ctx>_reps_short` after writing it.
+   The harness pin is now a content pin (sha256 of the harness) served from
+   `main`; the Linux reference digests are greedy token ids and do not depend
+   on the harness bookkeeping.
+
+Tests: `DevicePinTests` and `M5BaselineSummaryTests` (the summary heredoc
+run as code against fixtures: complete run 0; nonzero exit, short reps and
+digest mismatch each flag and exit 1; the content pin equals the harness in
+the tree).
 
 The negative controls plant, one per case: a complete receipt (0), the
 missing receipt (2), truncated JSON (3), the synthetic receipt in production

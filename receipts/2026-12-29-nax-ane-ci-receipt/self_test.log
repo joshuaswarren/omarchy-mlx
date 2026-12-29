@@ -1,5 +1,5 @@
-# Verification transcript — 2026-12-29T13:30:33Z — Linux 7.0.14-36-pve x86_64 — python 3.11.2
-# provenance: mlx-omarchy None mx=None verified=no-mlx harness=03fff764-dirty files=unresolved
+# Verification transcript — 2026-12-29T14:32:18Z — Linux 7.0.14-36-pve x86_64 — python 3.11.2
+# provenance: mlx-omarchy None mx=None verified=no-mlx harness=22d0b8a4-dirty files=unresolved
 
 ## python3 scripts/ci/nax_ane_receipt.py --self-test
 [assemble] mlx_nax: decode=1.25 prefill=2.0 default_enabled=True
@@ -87,7 +87,7 @@ rc=0
 [assemble] mlx_nax: decode=1.25 prefill=2.0 default_enabled=True
 [assemble] ane: decode=1.25 prefill=2.0 default_enabled=True
 [assemble] wrote <tmp>/receipt.json
-negative-controls: ok   want 0 got 0: complete receipt passes:
+negative-controls: ok   want 0 got 0: complete receipt passes
 negative-controls: ok   want 2 got 2: receipt missing -> 2: GATE FAIL (2): receipt missing: <tmp>/receipt.json
 negative-controls: ok   want 3 got 3: truncated JSON -> 3: GATE FAIL (3): receipt is not JSON: Unterminated string starting at: line 1 column 12 (char 11)
 negative-controls: ok   want 3 got 3: synthetic receipt refused without --allow-synthetic -> 3: GATE FAIL (3): synthetic_self_test receipt refused (not a measurement)
@@ -103,19 +103,27 @@ negative-controls: ok   want 4 got 4: ANE flag true, smoke absent -> 4: GATE FAI
 negative-controls: 13/13 cases as documented
 rc=0
 
+## python3 scripts/bench_nax_decode_prefill.py --self-test
+self-test: prompt tiler ok
+self-test: compute.h parses 1742 kernels, 35 NAX
+self-test: NAX trace split ok
+self-test: --require-device fails closed ok
+self-test: bench_decode line parser ok
+rc=0
+
 ## python3 -m unittest tests.test_nax_ane_receipt tests.test_bench_nax_decode_prefill -v
 test_tiler_never_empty_for_tiny_ctx (tests.test_bench_nax_decode_prefill.PromptTilerTests.test_tiler_never_empty_for_tiny_ctx) ... ok
 
 ----------------------------------------------------------------------
-Ran 48 tests in 1.171s
+Ran 58 tests in 1.442s
 
 OK
 rc=0
 
 ## python3 -m pytest -q tests/test_nax_ane_receipt.py tests/test_bench_nax_decode_prefill.py
-................. [ 35%]
-...............................                             [100%]
-48 passed, 68 subtests passed in 1.21s
+................. [ 29%]
+.........................................                   [100%]
+58 passed, 68 subtests passed in 1.77s
 rc=0
 
 ## python3 scripts/ci/nax_ane_receipt.py gate --receipt receipts/2026-12-29-nax-ane-ci-receipt/self_test_receipt.json   (production mode)
@@ -130,8 +138,12 @@ GATE PASS (0): receipts/2026-12-29-nax-ane-ci-receipt/self_test_receipt.json
 rc=0
 
 ## python3 scripts/ci/nax_ane_receipt.py gate --receipt <tmp>/absent.json
-GATE FAIL (2): receipt missing: <tmp>/absent.json
+GATE FAIL (2): receipt missing: /nonexistent/absent.json
 rc=2
+
+## bash -n bench/macos/m5-macos-baseline.sh
+
+rc=0
 
 ## workflow YAML
 jobs: gate-tests, mlx-nax-leg, ane-leg, receipt
