@@ -106,16 +106,16 @@
  
 -            # Load the KV cache
 -            self._log_cache_stats()
--            cache, rest = self.prompt_cache.fetch_nearest_cache(
--                self.model_provider.model_key, prompt
+-            cache, rest = self._fetch_prompt_cache(
+-                self.model_provider.model_key, prompt, needs_history=bool(logits_processors)
 -            )
 +            # Do not hold a previous 32K cache alongside the active request.
 +            if self._kv_pressure:
 +                cache, rest = None, prompt
 +            else:
 +                self._log_cache_stats()
-+                cache, rest = self.prompt_cache.fetch_nearest_cache(
-+                    self.model_provider.model_key, prompt
++                cache, rest = self._fetch_prompt_cache(
++                    self.model_provider.model_key, prompt, needs_history=bool(logits_processors)
 +                )
              ctx.prompt_cache_count = len(prompt) - len(rest)
 -            cache_key = prompt[:]
@@ -158,21 +158,14 @@
  
                  if ctx._should_stop:
                      if self._is_distributed:
-@@ -1768,10 +1832,10 @@
- 
+@@ -1160,5 +1224,7 @@
              rqueue.put(None)
++            if cache_key is None:
++                return
  
--            # Save the KV cache again
--            self.prompt_cache.insert_cache(
--                self.model_provider.model_key, cache_key, cache
--            )
-+            if cache_key is not None:
-+                self.prompt_cache.insert_cache(
-+                    self.model_provider.model_key, cache_key, cache
-+                )
- 
-         except Exception as error:
-             logging.error("Single generation failed: %s", type(error).__name__)
+             try:
+                 # A speculative step can return a token before the target or
+                 # drafter has consumed it. Only publish their common prefix.
 @@ -1796,6 +1860,8 @@
          response_queue = Queue()
          if not self.generation_available():
