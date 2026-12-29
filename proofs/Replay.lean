@@ -230,8 +230,12 @@ theorem chain_order (base : Nat) (segs : List (List Cmd)) :
       omega
 
 -- call_chain with an early kick: each segment is its own submission and
--- starts from an empty tracker. submit() makes each submission wait on the
--- previous completion value, so submissions execute in index order.
+-- starts from an empty tracker. In the retained-table branch of clear(), slots
+-- are assigned densely from 0; only the live prefix can contain ranges.
+-- Clearing that prefix before resetting the slot index leaves every retained
+-- range set empty, just like the branch that drops the table entirely.
+-- submit() makes each submission wait on the previous completion value, so
+-- submissions execute in index order.
 def kicked (n : Nat) : List (List Cmd) → List (Nat × Cmd × Nat)
   | [] => []
   | s :: ss => (schedule [] s).map (fun x => (n, x.1, x.2)) ++ kicked (n + 1) ss

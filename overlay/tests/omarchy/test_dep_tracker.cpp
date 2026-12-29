@@ -207,7 +207,9 @@ TEST_CASE("clear forgets ranges when dense slots are reused after a short segmen
   for (uintptr_t b = 1; b <= 48; ++b) {
     t.add_write(range(b, 0, 64));
   }
+  REQUIRE(t.bucket_count() == 64);
   t.clear();
+  REQUIRE(t.bucket_count() == 64);
   t.add_write(range(1, 64, 128));
   t.clear();
   for (uintptr_t b = 48; b > 0; --b) {
