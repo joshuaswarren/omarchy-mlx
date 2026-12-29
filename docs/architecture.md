@@ -141,6 +141,18 @@ flowchart TB
   SUB -.->|"completion: timeline::Kind::QueueSubmit
     (timeline semaphore, no VkFence)"| EVAL
 ```
+
+### Stock MLX-LM 0.32 serving
+
+On Omarchy Vulkan, the stock server defaults to Q8 KV (`--kv-bits 4` selects
+Q4). The quantized cache is not batch-mergeable: a single generation worker
+holds KV for one request and admits up to three more requests in its queue.
+A request beyond the four-slot limit receives HTTP 503 with `Retry-After`.
+The server does not retain request KV between generations in this profile.
+The heap and device fence limits bound each prefill chunk; an explicit
+`--prefill-step-size` can lower that bound. Use `--omarchy-kv-pressure off`
+to restore the stock batching and prompt-cache policy.
+
 ## ANE integration
 
 ANE integration starts after the `v0.5.0` Vulkan compatibility release.
