@@ -222,13 +222,11 @@ class AllotropeCache:
         self.tokens_per_block = tokens_per_block
         self.slab = Slab(capacity_bytes)
         self.vpt = VirtualPageTable()
-        # Dense sub-block tails, (layer, kv) -> [B, H, <block] rows, staged
-        # outside the slab so a stored page is always a full block.
         self._pending: dict[tuple[int, str], mx.array] = {}
 
     def n_tokens(self, layer: int) -> int:
-        # update only stores full blocks; partial blocks stay in _pending.
-        n = len(self.vpt.pages(layer, "k")) * self.tokens_per_block
+        pages = self.vpt.pages(layer, "k")
+        n = (len(pages) - 1) * self.tokens_per_block + pages[-1].n_tokens if pages else 0
         pend = self._pending.get((layer, "k"))
         return n + (0 if pend is None else int(pend.shape[2]))
 

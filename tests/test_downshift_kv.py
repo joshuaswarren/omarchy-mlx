@@ -138,6 +138,18 @@ class TestDownshift(unittest.TestCase):
 
 @unittest.skipUnless(_HAS_MLX, "requires the MLX wheel")
 class TestBatchedDownshift(unittest.TestCase):
+    def test_serial_downshift_preserves_32_element_groups(self):
+        class GroupsOf32(DownshiftPolicy):
+            def format_for(self, layer, n_layers, block_idx):
+                return Format(self.coarse_bits, 32)
+
+        cache = DownshiftCache(1, 1 << 20, GroupsOf32())
+        cache.update(0, _block(1, TOKENS_PER_BLOCK), _block(2, TOKENS_PER_BLOCK))
+        page = cache.vpt.pages(0, "k")[0]
+        self.assertEqual(page.fmt, Format(Precision.Q8, 32))
+        self.assertGreater(cache.downshift_cold_blocks(0), 0)
+        self.assertEqual(cache.vpt.pages(0, "k")[0].fmt, Format(Precision.Q4, 32))
+
     def test_batch_opt_in_and_dense_byte_budget_preserve_serial_result(self):
         def run(**kwargs):
             cache = DownshiftCache(1, 1 << 20, DownshiftPolicy(anchor_layers=0, sink_blocks=0))
