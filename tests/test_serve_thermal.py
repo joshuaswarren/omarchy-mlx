@@ -308,7 +308,11 @@ class GovernorHookTests(unittest.TestCase):
         mod = fake_server()
         shim.install_thermal_governor(mod)
         gen = mod.ResponseGenerator()
-        gen._tokenize(None, None, None)
+        # Start from a cool reading, as the loop would: an unmocked first turn
+        # senses the real sensor, and on a hot host the governor is already
+        # cutting when ``old`` is built, so the hook halves it too.
+        with SENSE_EVERY_TURN, mock.patch.object(thermal, "read_sample", return_value=cool()):
+            gen._tokenize(None, None, None)
         old = mod.BatchGenerator(prefill_step_size=512)
         live = mod.BatchGenerator(prefill_step_size=512)
         with SENSE_EVERY_TURN, mock.patch.object(thermal, "read_sample", return_value=hot()):
