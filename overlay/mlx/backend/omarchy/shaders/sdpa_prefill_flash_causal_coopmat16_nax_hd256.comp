@@ -8,16 +8,17 @@
 //
 // A 32-lane workgroup is ONE subgroup (2 lanes per query row x 16 query rows).
 // Q (16x256, 8 KiB) stages once into s_q and stays resident across all key
-// tiles. K and V stream in two 16x128 halves (4 KiB s_kv) with bounds checks
-// so arbitrary ragged q_len (>= 16), ragged k_len (>= q_len), and arbitrary
-// non-negative strides work without alignment constraints.
+// tiles. K and V take turns in a full-width 16x256 tile (8 KiB s_kv). Each
+// block needs one publish/reuse barrier pair per operand, rather than one
+// pair per 128-column half. Bounds checks retain support for ragged lengths
+// and non-negative strides without alignment constraints.
 //
 // To stay comfortably inside a 128-register-per-thread file with zero register
 // spilling, output columns 0..127 accumulate in 8 register coopmat tiles
 // (acc_lo[0..7]) while output columns 128..255 accumulate in shared float
 // memory (s_o_hi, 8 KiB) updated one 16x16 coopmat block at a time.
 //
-// Total shared memory: 25,600 bytes (s_q 8192 + s_kv 4096 + s_o_hi 8192 +
+// Total shared memory: 29,696 bytes (s_q 8192 + s_kv 8192 + s_o_hi 8192 +
 // s_s 2048 + s_p 1024 + s_pl 1024 + s_c 1024).
 
 #version 460
@@ -82,7 +83,7 @@ layout(push_constant) uniform Params {
 } params;
 
 shared bfloat16_t s_q[MAT * HD];        // 16 x 256 bf16 Q resident, 8192 B
-shared bfloat16_t s_kv[MAT * HALF_HD];  // 16 x 128 bf16 K/V half staging, 4096 B
+shared bfloat16_t s_kv[MAT * HD];       // 16 x 256 bf16 K/V staging, 8192 B
 shared float s_o_hi[MAT * HALF_HD];     // 16 x 128 f32 output cols 128..255, 8192 B
 shared float s_s[MAT * KT];             // 16 x 32 f32 scores, 2048 B
 shared bfloat16_t s_p[MAT * KT];        // 16 x 32 bf16 p_hi, 1024 B
@@ -168,34 +169,30 @@ void main() {
   for (uint t = 0u; t < tiles; ++t) {
     const uint k0 = t * KT;
 
-    // 1. S = alpha * Q K^T for each 16-key block c = 0..1, streaming K in two
-    //    16x128 halves to keep shared memory and registers compact.
+    // 1. S = alpha * Q K^T for each 16-key block c = 0..1.
     for (uint c = 0u; c < KB; ++c) {
       ACCT sc = ACCT(0.0);
       const uint kb_base = k0 + c * MAT;
       if (kb_base <= last_key) {
-        for (uint h = 0u; h < 2u; ++h) {
-          const uint h_off = h * HALF_HD;
-          for (uint kr = 0u; kr < MAT; ++kr) {
-            const uint gk = kb_base + kr;
-            const bool ok = gk < lk;
-            const uint src = k_base + gk * ks + h_off;
-            const uint dst = kr * HALF_HD;
-            for (uint g = 0u; g < 4u; ++g) {
-              const uint col = lane + g * 32u;
-              s_kv[dst + col] = ok ? k[src + col] : bfloat16_t(0.0);
-            }
+        for (uint kr = 0u; kr < MAT; ++kr) {
+          const uint gk = kb_base + kr;
+          const bool ok = gk < lk;
+          const uint src = k_base + gk * ks;
+          const uint dst = kr * HD;
+          for (uint g = 0u; g < HD / 32u; ++g) {
+            const uint col = lane + g * 32u;
+            s_kv[dst + col] = ok ? k[src + col] : bfloat16_t(0.0);
           }
-          sync_subgroup();
-          for (uint s = 0u; s < HALF_DT; ++s) {
-            coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa;
-            coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kb;
-            coopMatLoad(qa, s_q, h_off + s * MAT, HD, gl_CooperativeMatrixLayoutRowMajor);
-            coopMatLoad(kb, s_kv, s * MAT, HALF_HD, gl_CooperativeMatrixLayoutColumnMajor);
-            sc = coopMatMulAdd(qa, kb, sc);
-          }
-          sync_subgroup();
         }
+        sync_subgroup();
+        for (uint d = 0u; d < HD / MAT; ++d) {
+          coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> qa;
+          coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> kb;
+          coopMatLoad(qa, s_q, d * MAT, HD, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(kb, s_kv, d * MAT, HD, gl_CooperativeMatrixLayoutColumnMajor);
+          sc = coopMatMulAdd(qa, kb, sc);
+        }
+        sync_subgroup();
       }
       ACCT scaled = sc * params.alpha;
       coopMatStore(scaled, s_s, c * MAT, KT, gl_CooperativeMatrixLayoutRowMajor);
@@ -261,41 +258,30 @@ void main() {
         coopMatLoad(pa, s_p, c * MAT, KT, gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(pb, s_pl, c * MAT, KT, gl_CooperativeMatrixLayoutRowMajor);
 
-        // Lower half (cols 0..127 -> acc_lo[0..7])
         for (uint kr = 0u; kr < MAT; ++kr) {
           const uint gk = kb_base + kr;
           const bool ok = gk < lk;
           const uint src = v_base + gk * vs;
-          const uint dst = kr * HALF_HD;
-          for (uint g = 0u; g < 4u; ++g) {
+          const uint dst = kr * HD;
+          for (uint g = 0u; g < HD / 32u; ++g) {
             const uint col = lane + g * 32u;
             s_kv[dst + col] = ok ? v[src + col] : bfloat16_t(0.0);
           }
-        }
-        sync_subgroup();
-        for (uint d = 0u; d < HALF_DT; ++d) {
-          coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
-          coopMatLoad(vb, s_kv, d * MAT, HALF_HD, gl_CooperativeMatrixLayoutRowMajor);
-          acc_lo[d] = coopMatMulAdd(pa, vb, acc_lo[d]);
-          acc_lo[d] = coopMatMulAdd(pb, vb, acc_lo[d]);
         }
         sync_subgroup();
 
-        // Upper half (cols 128..255 -> s_o_hi)
-        for (uint kr = 0u; kr < MAT; ++kr) {
-          const uint gk = kb_base + kr;
-          const bool ok = gk < lk;
-          const uint src = v_base + gk * vs + HALF_HD;
-          const uint dst = kr * HALF_HD;
-          for (uint g = 0u; g < 4u; ++g) {
-            const uint col = lane + g * 32u;
-            s_kv[dst + col] = ok ? v[src + col] : bfloat16_t(0.0);
-          }
-        }
-        sync_subgroup();
+        // Lower half (cols 0..127 -> acc_lo[0..7])
         for (uint d = 0u; d < HALF_DT; ++d) {
           coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
-          coopMatLoad(vb, s_kv, d * MAT, HALF_HD, gl_CooperativeMatrixLayoutRowMajor);
+          coopMatLoad(vb, s_kv, d * MAT, HD, gl_CooperativeMatrixLayoutRowMajor);
+          acc_lo[d] = coopMatMulAdd(pa, vb, acc_lo[d]);
+          acc_lo[d] = coopMatMulAdd(pb, vb, acc_lo[d]);
+        }
+
+        // Upper half shares the V tile but has separate output scratch.
+        for (uint d = 0u; d < HALF_DT; ++d) {
+          coopmat<bfloat16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> vb;
+          coopMatLoad(vb, s_kv, HALF_HD + d * MAT, HD, gl_CooperativeMatrixLayoutRowMajor);
           ACCT oh;
           coopMatLoad(oh, s_o_hi, d * MAT, HALF_HD, gl_CooperativeMatrixLayoutRowMajor);
           oh = coopMatMulAdd(pa, vb, oh);
