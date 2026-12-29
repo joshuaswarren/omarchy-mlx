@@ -1,0 +1,230 @@
+name: MLX/NAX + ANE decode/prefill receipt
+
+# The CI receipt for the two decode/prefill execution paths and the gate
+# that judges it (scripts/ci/nax_ane_receipt.py).
+#
+# Four jobs:
+#
+#   receipt gate tests   Hosted, on every pull request and push to main that
+#                        touches the receipt tooling: the unit tests, the
+#                        self-test, and a negative-control matrix that plants
+#                        each defect the gate must refuse (missing receipt,
+#                        malformed receipt, ANE path not default-enabled, ANE
+#                        flag set without its facts) and requires the
+#                        documented exit code for each, through the real CLI.
+#                        The failure semantics are proven here, on runners
+#                        with no Apple hardware, so the hardware jobs carry
+#                        no surprises.
+#
+#   MLX/NAX leg          Self-hosted Apple Silicon Linux runner labelled
+#                        `omarchy-nax`: an M5 Max, where the NAX
+#                        cooperative-matrix kernels live (G17C). Dispatch
+#                        only. Runs scripts/bench_nax_decode_prefill.py with
+#                        --require-nax and uploads the leg artifact.
+#
+#   ANE leg              Self-hosted Apple Silicon Linux runner labelled
+#                        `omarchy-ane`: an M1/M2-family host with the
+#                        omarchy-ane driver bound. Same harness, device pin
+#                        off, plus the three facts the ANE default-enabled
+#                        flag rests on (MLX_OMARCHY_PLACED unset, the smoke
+#                        answers match, the driver's ane_stats busy_ns rose).
+#
+#   receipt + gate       Hosted, needs both legs, every step `if: always()`.
+#                        Downloads both leg artifacts, assembles the JSON
+#                        receipt (decode and prefill tok/s for both paths),
+#                        uploads it, then runs the gate: exit 2 when the
+#                        receipt is missing, 3 when a path produced no
+#                        accepted measurement, 4 when the ANE path is not
+#                        flagged default-enabled or the flag lacks its facts.
+#
+# The receipt job is not a required check on main. The LLM evaluator places
+# no graph region on the ANE today, so an honest ANE leg reads
+# `default_enabled: false` and the gate fails by design. The job turns green
+# when the ANE path is default-enabled for decode/prefill with the facts to
+# show it; until then every run leaves the receipt artifact as the record.
+#
+# Runners: register one runner per label with the agent's user in the
+# omarchy-mlx venv's group, `/dev/accel/accel0` readable on the ANE runner,
+# the model snapshot already in the hub cache (HF_HUB_OFFLINE=1 is pinned so
+# a run never downloads), and the GPU quiet (the serving unit stopped, the
+# host GPU lock taken by the runner's own wrapper). Labels
+# `self-hosted`, `linux`, `arm64` plus `omarchy-nax` / `omarchy-ane`.
+
+on:
+  pull_request:
+    paths: &receipt-paths
+      - '.github/workflows/nax-ane-bench.yml'
+      - 'scripts/ci/nax_ane_receipt.py'
+      - 'scripts/bench_nax_decode_prefill.py'
+      - 'scripts/bench_decode.py'
+      - 'scripts/mlx_provenance.py'
+      - 'scripts/caps_sim_guard.py'
+      - 'tools/ane_smoke.py'
+      - 'tests/test_nax_ane_receipt.py'
+      - 'tests/test_bench_nax_decode_prefill.py'
+  push:
+    branches: [main]
+    paths: *receipt-paths
+  workflow_dispatch:
+    inputs:
+      model:
+        description: 'Model: an mlx_lm snapshot directory or hub id present on both runners'
+        required: true
+        default: 'mlx-community/Qwen4-35B-A3B-4bit'
+      model-label:
+        description: 'Public label for the receipt (org/name); empty derives it from the model'
+        required: false
+        default: ''
+      ctx:
+        description: 'Prompt context in tokens (one value: the headline is one measurement)'
+        required: true
+        default: '128'
+      tokens:
+        description: 'Pinned decode tokens per measurement'
+        required: true
+        default: '128'
+      python:
+        description: 'Interpreter with mlx and mlx_lm installed (the omarchy-mlx venv)'
+        required: true
+        default: '/usr/lib/omarchy-mlx/venv/bin/python'
+
+permissions:
+  contents: read
+
+# One hardware run at a time: a benchmark leg must never be cancelled
+# midway, and two legs must not share a runner.
+concurrency:
+  group: nax-ane-bench
+  cancel-in-progress: false
+
+jobs:
+  gate-tests:
+    name: receipt gate tests
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Unit tests and self-test
+        run: |
+          python3 scripts/ci/nax_ane_receipt.py --self-test
+          python3 -m unittest tests.test_nax_ane_receipt tests.test_bench_nax_decode_prefill -v
+      - name: Negative controls (every planted defect must fail with its code)
+        run: python3 scripts/ci/nax_ane_receipt.py --negative-controls
+
+  mlx-nax-leg:
+    name: MLX/NAX leg (M5 Max)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux, arm64, omarchy-nax]
+    timeout-minutes: 60
+    env:
+      LEG_PYTHON: ${{ inputs.python }}
+      LEG_MODEL: ${{ inputs.model }}
+      LEG_MODEL_LABEL: ${{ inputs.model-label }}
+      LEG_CTX: ${{ inputs.ctx }}
+      LEG_TOKENS: ${{ inputs.tokens }}
+      HF_HUB_OFFLINE: '1'
+      MLX_OMARCHY_DEFER_TOKENS: '0'
+      MLX_DISABLE_COMPILE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Run the MLX/NAX leg
+        run: |
+          set -euo pipefail
+          label=()
+          [[ -n "$LEG_MODEL_LABEL" ]] && label=(--model-label "$LEG_MODEL_LABEL")
+          "$LEG_PYTHON" scripts/ci/nax_ane_receipt.py leg --path mlx_nax \
+            --model "$LEG_MODEL" "${label[@]}" \
+            --ctx "$LEG_CTX" --tokens "$LEG_TOKENS" \
+            --out "$RUNNER_TEMP/nax-leg/nax-leg.json"
+      - name: Upload the leg artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nax-leg
+          path: ${{ runner.temp }}/nax-leg/
+          if-no-files-found: error
+          retention-days: 90
+
+  ane-leg:
+    name: ANE leg (M1/M2 family)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux, arm64, omarchy-ane]
+    timeout-minutes: 60
+    env:
+      LEG_PYTHON: ${{ inputs.python }}
+      LEG_MODEL: ${{ inputs.model }}
+      LEG_MODEL_LABEL: ${{ inputs.model-label }}
+      LEG_CTX: ${{ inputs.ctx }}
+      LEG_TOKENS: ${{ inputs.tokens }}
+      HF_HUB_OFFLINE: '1'
+      MLX_OMARCHY_DEFER_TOKENS: '0'
+      MLX_DISABLE_COMPILE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Run the ANE leg
+        run: |
+          set -euo pipefail
+          label=()
+          [[ -n "$LEG_MODEL_LABEL" ]] && label=(--model-label "$LEG_MODEL_LABEL")
+          "$LEG_PYTHON" scripts/ci/nax_ane_receipt.py leg --path ane \
+            --model "$LEG_MODEL" "${label[@]}" \
+            --ctx "$LEG_CTX" --tokens "$LEG_TOKENS" \
+            --out "$RUNNER_TEMP/ane-leg/ane-leg.json"
+      - name: Upload the leg artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ane-leg
+          path: ${{ runner.temp }}/ane-leg/
+          if-no-files-found: error
+          retention-days: 90
+
+  receipt:
+    name: receipt + gate
+    needs: [mlx-nax-leg, ane-leg]
+    if: always() && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download the leg artifacts
+        # A leg that never ran leaves no artifact. That is a receipt that
+        # says so, not a reason to skip the gate.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/legs
+          pattern: '*-leg'
+      - name: Assemble the receipt
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/nax_ane_receipt.py assemble \
+            --nax "$RUNNER_TEMP/legs/nax-leg/nax-leg.json" \
+            --ane "$RUNNER_TEMP/legs/ane-leg/ane-leg.json" \
+            --out "$RUNNER_TEMP/receipt/receipt.json"
+      - name: Upload the receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nax-ane-receipt
+          path: ${{ runner.temp }}/receipt/receipt.json
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Gate (the job's verdict)
+        if: always()
+        run: |
+          python3 scripts/ci/nax_ane_receipt.py gate \
+            --receipt "$RUNNER_TEMP/receipt/receipt.json"
