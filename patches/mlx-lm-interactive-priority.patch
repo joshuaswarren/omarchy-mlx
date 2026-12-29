@@ -77,10 +77,12 @@
 +            if 0 < tokens_processed < tokens_total:
 +                checkpoint()
  
-@@ -1014,2 +1068,3 @@ class ResponseGenerator:
+@@ -1013,4 +1067,5 @@ class ResponseGenerator:
+                 if finish_reason is not None:
                      break
 +                checkpoint()
  
+             rqueue.put(None)
 @@ -1405,2 +1460,6 @@ class APIHandler(BaseHTTPRequestHandler):
              chat_template_kwargs=self.chat_template_kwargs,
 +            background=(
