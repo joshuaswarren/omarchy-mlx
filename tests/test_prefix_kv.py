@@ -31,14 +31,25 @@ def test_cold_hybrid_restore_preserves_packed_state_and_isolation(tmp_path):
     packed = dense.to_quantized(group_size=32, bits=8)
     recurrent = ArraysCache(2)
     recurrent[1] = mx.array([[1.5, -2.5]], dtype=mx.bfloat16)
+    # Lengths count pending prefill positions, not the stored prefix length.
+    recurrent.prepare(lengths=[3])
+    recurrent.advance(3)
+    recurrent.finalize()
     store.insert_cache("model", [1, 2, 3], [CacheList(packed, recurrent)])
 
     (hybrid,), tail = store.fetch_nearest_cache("model", [1, 2, 3, 4])
     assert tail == [4] and hybrid[0].offset == 3 and hybrid[1][0] is None
     assert hybrid[1][1].dtype == mx.bfloat16
     # Serial decode reads the restored recurrent cache without a batch merge.
+    assert hybrid[1].lengths is None and hybrid[1].left_padding is None
     assert hybrid[1].make_mask(1) is None
     hybrid[1].advance(1)
+    assert hybrid[1].lengths is None
+    hybrid[1].prepare(lengths=[2])
+    hybrid[1].advance(1)
+    assert hybrid[1].lengths.tolist() == [1]
+    assert hybrid[1].make_mask(2).tolist() == [[True, False]]
+    hybrid[1].finalize()
     for (path, original), (restored_path, restored) in zip(
         tree_flatten(packed.state), tree_flatten(hybrid[0].state), strict=True
     ):
