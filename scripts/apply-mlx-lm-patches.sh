@@ -999,7 +999,7 @@ apply mlx-lm-inkling2-looptopk.patch
 python3 "$ROOT/scripts/patch-mlx-lm-adapter-switch.py" "$VENV"
 mkdir -p "$SITE/omarchy_mlx"
 cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
-   "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
+   "$ROOT/omarchy_mlx/prefix_kv.py" "$ROOT/omarchy_mlx/mflashkv_io.py" "$SITE/omarchy_mlx/"
 apply mlx-lm-cold-prefix-kv.patch
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
