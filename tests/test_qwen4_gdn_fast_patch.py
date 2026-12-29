@@ -187,7 +187,9 @@ class Qwen4GdnFastPatchContract(unittest.TestCase):
         for n in stub_names:
             saved_mods[n] = sys.modules.get(n)
             sys.modules[n] = types.ModuleType(n)
-        sys.modules["mlx_lm.models.base"].scaled_dot_product_attention = lambda *a, **k: None
+        base = sys.modules["mlx_lm.models.base"]
+        base.scaled_dot_product_attention = lambda *a, **k: None
+        base.quantized_scaled_dot_product_attention = base.scaled_dot_product_attention
         sys.modules["mlx_lm.models.switch_layers"].SwitchGLU = object
         sys.modules["mlx_lm.models.gated_delta"].gated_delta_update = fake_gated_delta_update
         sys.modules["mlx_lm.models.qwen4_exp.config"].TextArgs = object
