@@ -14,7 +14,7 @@ without eGPUs.
 ANE: the host's ANE runtime has one owner (ane/runtime_ownership.h). A
 target whose model runs ANE regions must keep them off eGPU workers; the
 second worker to submit fails with "another ANE runtime owns the host
-device".
+device". The pool does not enforce this.
 
 Workers are started with multiprocessing's "spawn" context, so the process
 that builds the pool must be an importable ``__main__`` guarded by
@@ -163,6 +163,8 @@ class DevicePool:
     def submit(self, request) -> Future:
         """Send one request to the least-loaded device; the future resolves
         with the worker's response or the worker's exception."""
+        # shortcut: one thread per request, no backpressure; move to a bounded
+        # executor if submit() is ever driven from a hot loop.
         with self._mu:
             if self._closed:
                 raise RuntimeError("[device-pool] the pool is closed.")
@@ -200,16 +202,16 @@ class DevicePool:
             worker = self._pick()
             try:
                 status, payload = self._call(worker, request)
-            except (EOFError, BrokenPipeError, OSError) as exc:
-                reason = f"worker exited ({type(exc).__name__})"
-            else:
-                self._release(worker)
                 if status == "ok":
                     return payload
                 if status == "error":
                     raise payload
                 reason = ("device lost" if status == "lost"
                           else f"worker failed to start: {payload!r}")
+            except (EOFError, BrokenPipeError, OSError) as exc:
+                reason = f"worker exited ({type(exc).__name__})"
+            finally:
+                self._release(worker)
             self._evict(worker, reason)
             if attempt == 1:
                 raise DeviceLost(worker.device)
