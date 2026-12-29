@@ -33,6 +33,7 @@
 #include "mlx/backend/omarchy/capability_sim.h"
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/compiled.h"
+#include "mlx/backend/omarchy/gather_qmm_prefill_select.h"
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/gather_tile_policy.h"
