@@ -21,7 +21,7 @@ from typing import Any
 import mlx.core as mx
 import mlx.nn as nn
 
-from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+from mlx_lm.models.cache import ArraysCache, BatchKVCache, CacheList, KVCache
 
 FORMAT = "mlx_serve_looped_qwen4_exp_v1"
 BUNDLED_ADAPTER_MANIFEST = "loop_adapter_mlx.json"
@@ -106,24 +106,23 @@ def snapshot_core_cache(layer_cache: Any) -> Any:
     if isinstance(layer_cache, CacheList):
         snaps = []
         for sub in layer_cache.caches:
-            if type(sub) is KVCache:
-                pre_idx = int(sub.offset)
-                snaps.append(
-                    (
-                        sub,
-                        pre_idx,
-                        (
-                            mx.array(sub.offset)
-                            if isinstance(sub.offset, mx.array)
-                            else sub.offset
-                        ),
-                        getattr(sub, "left_padding", None),
-                    )
-                )
-            else:
+            if type(sub) not in (KVCache, BatchKVCache):
                 raise TypeError(
                     f"Unsupported sub-cache type for commit_p1: {type(sub)}"
                 )
+            if getattr(sub, "prefix_keys", None) is not None:
+                raise TypeError("Split KV storage is unsupported for commit_p1")
+            # In a dense batch, size() includes left padding while offset
+            # is a vector of logical positions. Allocated capacity can exceed both.
+            offset = sub.offset
+            snaps.append(
+                (
+                    sub,
+                    sub.size(),
+                    mx.array(offset) if isinstance(offset, mx.array) else offset,
+                    getattr(sub, "left_padding", None),
+                )
+            )
         return ("cachelist", snaps)
     raise TypeError(f"Unsupported core cache type for commit_p1: {type(layer_cache)}")
 
