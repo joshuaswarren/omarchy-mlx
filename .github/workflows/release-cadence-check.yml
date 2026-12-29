@@ -1,0 +1,66 @@
+name: Release cadence check
+
+on:
+  schedule:
+    - cron: '17 14 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency: release-cadence-check
+
+jobs:
+  check:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check release age and commits
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          repo="repos/$GITHUB_REPOSITORY"
+          # Use the stable release's tag, not upstream MLX tags or kit prereleases.
+          tag=$(gh api "$repo/releases/latest" --jq .tag_name)
+          ref="refs/tags/$tag"
+          tagged_at=$(git for-each-ref --format='%(creatordate:unix)' "$ref")
+          : "${tagged_at:?Latest release tag was not fetched: $tag}"
+          age=$(( $(date +%s) - tagged_at ))
+          # A hotfix release can be tagged off main; count commits absent from its history.
+          commits=$(git rev-list --count "$ref..HEAD")
+          tagged_date=$(date -u -d "@$tagged_at" '+%Y-%m-%d %H:%M UTC')
+          status="Latest stable tag: $tag ($tagged_date, $(( age / 86400 )) full days ago). Main has $commits commits not in the tag."
+          echo "$status" >> "$GITHUB_STEP_SUMMARY"
+          if (( age <= 5 * 86400 && commits <= 25 )); then
+            exit 0
+          fi
+
+          title='Release cadence: main is ahead of the latest release'
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          body=$(cat <<EOF
+          $status
+
+          The release threshold is more than 5 days since the tag or more than 25 commits on main absent from the tag.
+
+          [Compare with main]($url/compare/$tag...main) · [Workflow run]($url/actions/runs/$GITHUB_RUN_ID)
+
+          Close this issue after publishing the next stable release.
+          EOF
+          )
+          issues=$(gh api --paginate "$repo/issues?state=open&per_page=100" | jq -r --arg title "$title" \
+            '.[] | select(.pull_request == null and .user.login == "github-actions[bot]" and .title == $title) | .number')
+          if [[ -n "$issues" ]]; then
+            gh api --method PATCH "$repo/issues/${issues%%$'\n'*}" --raw-field body="$body" --silent
+          else
+            gh api --method POST "$repo/issues" --raw-field title="$title" --raw-field body="$body" --silent
+          fi
