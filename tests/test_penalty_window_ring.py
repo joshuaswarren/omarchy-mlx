@@ -21,6 +21,29 @@ def _assert_same(case, ring, naive, vocab):
 
 class PenaltyWindowRingTest(unittest.TestCase):
 
+    def test_frequency_snapshot_does_not_alias_the_ring(self):
+        ring = PenaltyWindowRing(2)
+        ring.push(5)
+        snapshot = ring.frequencies()
+        ring.push(5)
+        self.assertEqual(snapshot, {5: 1})
+        snapshot.clear()
+        self.assertEqual(ring.count(5), 2)
+
+    def test_benchmark_evicts_on_first_timed_step(self):
+        from scripts.bench_penalty_window_ring import PROBES, batch
+
+        observed = []
+
+        class RecordingRing(PenaltyWindowRing):
+            def frequencies(self):
+                counts = super().frequencies()
+                observed.append(counts)
+                return counts
+
+        batch(RecordingRing, 2, 1, 1, [1, 2, 3] + [4] * PROBES)
+        self.assertEqual(observed, [{2: 1, 3: 1}])
+
     def test_exactly_window_fills(self):
         # no eviction yet at exactly `window` pushes
         r, n = PenaltyWindowRing(8), NaivePenaltyWindow(8)

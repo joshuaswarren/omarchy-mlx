@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Matched ABBA benchmark for omarchy_mlx.penalty_window_ring (Joshua #17938).
 
-Per-step repetition/frequency-penalty bookkeeping for a batch of decode
-sessions: the naive window rebuilds ``Counter(hist[-W:])`` plus a handful
+Standalone Python bookkeeping, not a serving or logits benchmark. Each
+timed push evicts a token. The naive window rebuilds ``Counter(hist[-W:])`` plus a handful
 of membership probes every step - O(W) per session per token; the ring
 keeps the count table incrementally - O(1) push, O(1) probes. Timed as
-the full per-step batch: token append plus the frequency map and probe
-set the penalty loop consumes.
+the full per-step batch: token append, frequency snapshot (a copy even
+for the ring), and a fixed set of probes.
 
     python3 scripts/bench_penalty_window_ring.py [--window 512] [--batch 32] [--steps 512] [--rounds 7]
 """
@@ -28,8 +28,11 @@ def batch(cls, window, batch_size, steps, tokens):
     """One timed batch: identical work issued to both engines - same push
     order, same frequency-map reads, same probe set."""
     wins = [cls(window) for _ in range(batch_size)]
+    for w in wins:
+        for tok in tokens[:window]:
+            w.push(tok)
     per = []
-    for i in range(steps):
+    for i in range(window, window + steps):
         t0 = time.perf_counter_ns()
         for w in wins:
             w.push(tokens[i])
@@ -46,11 +49,11 @@ def batch(cls, window, batch_size, steps, tokens):
 def parity(window, batch_size, steps, tokens):
     naive = [NaivePenaltyWindow(window) for _ in range(batch_size)]
     rings = [PenaltyWindowRing(window) for _ in range(batch_size)]
-    for i in range(steps):
+    for i in range(window + steps):
         for s in range(batch_size):
             naive[s].push(tokens[i])
             rings[s].push(tokens[i])
-            if i % 97 == 0 or i == steps - 1:
+            if i % 97 == 0 or i in (window, window + steps - 1):
                 assert rings[s].frequencies() == naive[s].frequencies(), \
                     f"frequencies diverged at step {i} session {s}"
             for tok in tokens[max(0, i - 3):i + 1]:
@@ -73,7 +76,7 @@ def main():
     # sampled next-token ids, a smallish effective vocab so duplicate
     # hits (the eviction-decay edge) show up constantly
     rng = random.Random(0)
-    tokens = [rng.randrange(a.vocab) for _ in range(a.steps + PROBES + 2)]
+    tokens = [rng.randrange(a.vocab) for _ in range(a.window + a.steps + PROBES)]
 
     gc.disable()
     try:
@@ -90,7 +93,8 @@ def main():
             new += [b1, b2]
             savings.append(100 * (1 - (b1 + b2) / (a1 + a2)))
         naive, ring = statistics.median(old), statistics.median(new)
-        print(f"window={a.window} batch={a.batch} steps={a.steps} "
+        print(f"standalone steady-state window={a.window} vocab={a.vocab} "
+              f"batch={a.batch} steps={a.steps} "
               f"({a.steps * a.batch} session-steps)")
         print(f"  naive  per-step batch: {naive:>10.0f} ns")
         print(f"  ring   per-step batch: {ring:>10.0f} ns")

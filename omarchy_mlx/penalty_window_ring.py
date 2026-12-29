@@ -15,8 +15,8 @@ maintained incrementally:
 - ``push`` is O(1): decrement the evicted slot's count (when the ring is
   full) and increment the new token's - two dict probes, no scan;
 - ``count`` / ``contains`` are O(1) dict probes against the table;
-- ``frequencies`` hands the penalty loop the live map - the step pays for
-  the one update, never for the window.
+- ``frequencies`` returns an independent snapshot in O(distinct tokens)
+  time and space, up to O(window).
 
 ``NaivePenaltyWindow`` ships the rescan-every-step path as the honest
 baseline: the ring and the baseline expose the same API and the tests pin
