@@ -144,6 +144,8 @@ After any install path, this works:
 
 ```bash
 mlx-omarchy-info                                                   # GPU and driver state
+mlx-omarchy-info --list-devices                                    # every GPU, including eGPUs
+mlx-omarchy-info --list-devices --json                             # same inventory as JSON
 mlx-omarchy -c "import mlx.core as mx; print(mx.default_device())" # Device(gpu, 0)
 mlx-omarchy-chat                                                   # chat in the browser
 ```

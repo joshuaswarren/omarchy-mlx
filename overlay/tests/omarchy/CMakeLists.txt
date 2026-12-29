@@ -448,6 +448,25 @@ doctest_discover_tests(omarchy_device_exts_tests)
 add_test(NAME omarchy_device_exts_tests
          COMMAND omarchy_device_exts_tests)
 
+# GPU inventory parsing and merge policy: pure C++, no GPU and no mlx
+# linkage. The Vulkan inventory implementation itself is exercised by the
+# mlx-omarchy-info CLI on hardware.
+add_executable(omarchy_gpu_inventory_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_gpu_inventory.cpp
+               ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/mlx-omarchy-info/gpu_inventory.cpp)
+target_link_libraries(omarchy_gpu_inventory_tests PRIVATE doctest ${CMAKE_DL_LIBS})
+target_include_directories(
+    omarchy_gpu_inventory_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../tools/mlx-omarchy-info)
+target_compile_options(omarchy_gpu_inventory_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_gpu_inventory_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+
+doctest_discover_tests(omarchy_gpu_inventory_tests)
+add_test(NAME omarchy_gpu_inventory_tests
+         COMMAND omarchy_gpu_inventory_tests)
+
 # Dependency tracker: header-only, pure C++, no GPU and no mlx linkage.
 add_executable(omarchy_dep_tracker_tests
                ${CMAKE_CURRENT_SOURCE_DIR}/test_dep_tracker.cpp)
