@@ -57,14 +57,17 @@ def _ingest(ring, table, data, start, way):
     return ring, table
 
 
-def _prefix_count(matches, axis=-1):
-    return mx.sum(mx.cumprod(matches.astype(mx.int32), axis=axis), axis=axis)
+def _prefix_count(matches, depth):
+    # depth is 1-based. The earliest mismatch gives the exact prefix length;
+    # a row with no mismatch returns the full depth. This needs one reduction
+    # instead of an integer prefix scan followed by a sum.
+    return mx.min(mx.where(matches, depth.size, depth - 1), axis=-1)
 
 
 def _local(history, length, tail, depth, rows):
     ends = mx.arange(history.size, dtype=mx.int32)
     left = ends[:, None] - depth[None, :]
-    count = _prefix_count((left >= 0) & (history[mx.maximum(left, 0)] == tail))
+    count = _prefix_count((left >= 0) & (history[mx.maximum(left, 0)] == tail), depth)
     score = mx.where((ends < length) & (count >= 2), count * history.size + ends, 0)
     best = mx.max(score)
     end = best % history.size
@@ -82,6 +85,7 @@ def _vote(positions, match, continuation, visible):
     chain = []
     for i in range(continuation.shape[1]):
         ids = continuation[:, i]
+        # active already excludes occurrences stopped at any earlier row.
         active = active & visible[None, :, i]
         same = ids[:, None] == ids[None, :]
         votes = mx.sum(active[:, None, :] & same[None, :, :], axis=-1)
@@ -117,7 +121,8 @@ def _corpus(tail, ring, table, first, stop, depth, rows):
     boundary = mx.array(_BOUNDARY, dtype=mx.uint32)
     match = _prefix_count(
         (left >= first) & (left < positions[:, None]) & (earlier != boundary)
-        & (tail != boundary) & (earlier == tail)
+        & (tail != boundary) & (earlier == tail),
+        depth,
     )
     # Check the hash key as well as the exact extension. An overwritten match
     # or a collision contributes no votes, even when a shorter suffix matches.
@@ -127,7 +132,7 @@ def _corpus(tail, ring, table, first, stop, depth, rows):
     match = mx.where(valid & ~duplicate, match, 0)
     rhs = positions[:, None] + rows.astype(mx.uint32)
     tokens = ring[(rhs & (ring.size - 1)).astype(mx.int32)]
-    visible = mx.cumprod(((rhs < stop) & (tokens != boundary)).astype(mx.int32), axis=-1) != 0
+    visible = (rhs < stop) & (tokens != boundary)
     return _vote(positions, match, tokens, visible)
 
 
