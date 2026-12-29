@@ -153,7 +153,8 @@ def gdp_step(state, k, v, beta, decay, *, dtype: str = STATE_DTYPE):
     so the dot product reads the decayed state, as the fused kernel does.
     ``k`` has ``dk`` entries and ``v`` has one entry per head row.
     """
-    if len(k) != len(state[0]) or len(v) != len(state):
+    # map and zip would silently truncate a ragged row.
+    if len(state) == 0 or len(v) != len(state) or any(len(row) != len(k) for row in state):
         raise ValueError("k must match dk and v must match the state's dv dimension")
     out = []
     for r, row in enumerate(state):

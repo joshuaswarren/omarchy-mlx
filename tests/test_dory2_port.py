@@ -87,6 +87,13 @@ def test_gdp_state_drift_bfloat16_vs_float32_at_128k():
         f"bfloat16 error {bf16_err:.4f} must sit orders of magnitude above float32 {fp32_err:.2e}")
 
 
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+@pytest.mark.parametrize("row", [[3.0], [3.0, 4.0, 5.0]])
+def test_gdp_step_rejects_ragged_later_rows(dtype, row):
+    with pytest.raises(ValueError, match="k must match dk"):
+        d2.gdp_step([[1.0, 2.0], row], [1.0, 2.0], [2.0, 3.0], 0.25, 0.5, dtype=dtype)
+
+
 def test_gdp_vector_step_matches_scalar_elementwise():
     # dk = 1 makes the row dot a single product, so the vector step must agree
     # with the scalar elementwise form rounding for rounding.
@@ -266,7 +273,6 @@ def test_gdp_step_bit_identical_to_scalar_loop_stream():
 def test_gdp_step_bfloat16_carry_boundaries():
     # Rows whose packed bfloat16 lanes sit at the round-half-even carry
     # boundary: hi=0x7FFF/0xFFFF patterns must not bleed between lanes.
-    rand = _lcg(41)
     head = d2.new_gdp_state(1, 4, 4)[0]
     k = [1e20, -1e20, 0.0, 1.0]
     v = [1.0, -2.0, 3.4028235e38, 6.0e-8]
