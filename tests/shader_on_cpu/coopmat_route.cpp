@@ -49,6 +49,10 @@ struct CapabilityReport {
   uint32_t max_compute_shared_memory_size{32768};
   uint64_t max_storage_buffer_range{(1ull << 31) - 1};
   uint64_t min_storage_buffer_offset_alignment{16};
+  bool cooperative_matrix_f16_8{false};
+  bool shader_float16{false};
+  bool storage_buffer_16bit_access{false};
+  bool shader_int16{false};
 };
 #include "compute_kernel.inc"
 #include "compute_params.inc"

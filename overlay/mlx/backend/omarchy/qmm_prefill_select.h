@@ -413,11 +413,7 @@ inline bool qmm_k64_n1_requested(
        device_name.find("G13G") != std::string::npos);
 }
 
-// Full-rate {F16, F16, F32} 8x8x8 cooperative-matrix dense Q4 prefill for
-// bf16-hybrid models on measured Apple M1 Max (G13C) where fp16 8x8x8 coopmat
-// runs at full hardware throughput (9.18 TFLOPS) vs slower fp32 8x8x8.
-// Unmeasured parts (including G13D, G13G, and G14C even without bf16 8x8x8)
-// stay opt-in via MLX_OMARCHY_QMM_CMAT8_F16=1; =0 disables everywhere.
+// BF16 values outside the FP16 range can become zero or infinity on this path.
 inline bool qmm_cmat8_f16_enabled(const CapabilityReport& caps) {
   if (!caps.cooperative_matrix_f16_8 || !caps.shader_float16 ||
       !caps.storage_buffer_16bit_access || !caps.shader_int16 ||
@@ -426,12 +422,8 @@ inline bool qmm_cmat8_f16_enabled(const CapabilityReport& caps) {
       caps.max_compute_work_group_size[0] < 128u) {
     return false;
   }
-  if (const char* env = omarchy::env_str("MLX_OMARCHY_QMM_CMAT8_F16")) {
-    if (env[0] != '\0') {
-      return std::strcmp(env, "0") != 0;
-    }
-  }
-  return caps.device_name.find("G13C") != std::string::npos;
+  const char* flag = omarchy::env_str("MLX_OMARCHY_QMM_CMAT8_F16");
+  return flag && std::strcmp(flag, "1") == 0;
 }
 
 // Physical-hardware backing predicate for capsim::require_backed before

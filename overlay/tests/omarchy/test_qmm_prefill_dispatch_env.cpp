@@ -260,19 +260,18 @@ TEST_CASE("qmm_cmat8_f16_enabled, hw backing, and f16c8 row/kernel selection on 
     c.max_compute_shared_memory_size = 32768u;
     return c;
   };
-  // Measured M1 Max (G13C) enables by default with or without bf16 8x8x8.
-  CHECK(in_child([&] {
-          unsetenv("MLX_OMARCHY_QMM_CMAT8_F16");
-          return omarchy::qmm_cmat8_f16_enabled(
-                     f16_caps("Apple M1 Max (G13C C0)", true, true))
-              ? 1 : 0;
-        }) == 1);
-  CHECK(in_child([&] {
-          unsetenv("MLX_OMARCHY_QMM_CMAT8_F16");
-          return omarchy::qmm_cmat8_f16_enabled(
-                     f16_caps("Apple M1 Max (G13C C0)", true, false))
-              ? 1 : 0;
-        }) == 1);
+  for (bool native_bf16 : {false, true}) {
+    CHECK(in_child([&] {
+            unsetenv("MLX_OMARCHY_QMM_CMAT8_F16");
+            return omarchy::qmm_cmat8_f16_enabled(
+                f16_caps("Apple M1 Max (G13C C0)", true, native_bf16));
+          }) == 0);
+    CHECK(in_child([&] {
+            setenv("MLX_OMARCHY_QMM_CMAT8_F16", "1", 1);
+            return omarchy::qmm_cmat8_f16_enabled(
+                f16_caps("Apple M1 Max (G13C C0)", true, native_bf16));
+          }) == 1);
+  }
   CHECK(in_child([&] {
           setenv("MLX_OMARCHY_QMM_CMAT8_F16", "0", 1);
           return omarchy::qmm_cmat8_f16_enabled(
