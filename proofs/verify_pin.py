@@ -9,7 +9,7 @@ PINS = {
     "overlay/mlx/backend/omarchy/encoder.cpp": "c7e19410d75ffb30a1584a5557637aeadc0e9d1429ba9906be449ea56734dd86",
     "overlay/mlx/backend/omarchy/encoder.h": "34293c20ed7f76b0910aefcb5ff2ebae83ec93f9f7539c8c3370795d9b0f94b0",
     "overlay/mlx/backend/omarchy/dep_tracker.h": "a74d735e1125c836652ce92d36357e4463c32ed81f82a1a17e0264e428ec353d",
-    "overlay/mlx/backend/omarchy/fused_chain.cpp": "8f550d57aad7ebd66f988da1dc9ba03fbcfbf9775ff00d6706ec9aed991ebf76",
+    "overlay/mlx/backend/omarchy/fused_chain.cpp": "9786012ddf99e88368c89d3d1d92cce3be20e54e383dcc8a8fbfa80b782df5e7",
     "overlay/mlx/backend/omarchy/fused_chain.h": "479c3fa180fb3a7724742181482b7911dfc81d5fd260ac59cd308b446c70c33b",
     "overlay/mlx/backend/omarchy/allocator.cpp": "ddddd7eb5c7b9c4d5944c84a4246f0537bf36b2e7aeb78cd2b027c9840772927",
     "overlay/mlx/backend/omarchy/primitives.cpp": "1025d33285e3865903130e432ff4766612522479d566408ffc66935e10d8c2c5",
