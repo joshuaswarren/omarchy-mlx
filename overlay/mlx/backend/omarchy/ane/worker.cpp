@@ -261,6 +261,17 @@ bool parse_payload_header(
   }
 }
 
+// "in <name> keep" -- reuse the bytes the resident already carries
+// for this input name instead of sending them again.
+bool parse_keep_header(const std::string& line, std::string& name) {
+  const std::string prefix = "in ";
+  if (line.compare(0, prefix.size(), prefix) != 0) return false;
+  auto space = line.find(' ', prefix.size());
+  if (space == std::string::npos) return false;
+  name = line.substr(prefix.size(), space - prefix.size());
+  return !name.empty() && line.substr(space + 1) == "keep";
+}
+
 std::string one_line(const std::string& text) {
   std::string flat = text;
   for (char& c : flat) {
@@ -284,6 +295,11 @@ int resident_child_loop(
   for (size_t i = 0; i < bundles.size(); ++i) {
     name_to_index[session_names[i]] = i;
   }
+  // Named input bytes the resident retains across submits: (bundle
+  // session name, wire input name) -> last bytes received. Pass-
+  // constant island inputs (the attention cond/fill) ride once per
+  // pass instead of once per layer.
+  std::map<std::pair<std::string, std::string>, AneWorker::Buffer> carried;
   std::string carry;
   for (;;) {
     std::string line;
@@ -319,18 +335,37 @@ int resident_child_loop(
       }
       std::string name;
       size_t length = 0;
-      if (!parse_payload_header(line, "in", name, length)) {
-        send_frame(
-            fd,
-            std::string(kTokenFailed) + "malformed input frame '" +
-                one_line(line) + "'\n");
-        return 1;
+      if (parse_payload_header(line, "in", name, length)) {
+        AneWorker::Buffer payload;
+        if (!child_read_bytes(fd, carry, length, payload)) {
+          return 0;
+        }
+        // The carry survives the submit: a later `in <name> keep`
+        // frame for this bundle serves these bytes again without the
+        // wire copy. Keyed by bundle session name + input name so the
+        // same wire name under another bundle stays distinct.
+        carried[std::make_pair(session_names[index], name)] = payload;
+        inputs[name] = std::move(payload);
+        continue;
       }
-      AneWorker::Buffer payload;
-      if (!child_read_bytes(fd, carry, length, payload)) {
-        return 0;
+      if (parse_keep_header(line, name)) {
+        auto found = carried.find(std::make_pair(session_names[index], name));
+        if (found == carried.end()) {
+          send_frame(
+              fd,
+              std::string(kTokenFailed) + "keep for '" + one_line(name) +
+                  "' in '" + session_names[index] +
+                  "' has no carried bytes\n");
+          return 1;
+        }
+        inputs[name] = found->second;
+        continue;
       }
-      inputs[name] = std::move(payload);
+      send_frame(
+          fd,
+          std::string(kTokenFailed) + "malformed input frame '" +
+              one_line(line) + "'\n");
+      return 1;
     }
     if (!request_complete) {
       return 0;
