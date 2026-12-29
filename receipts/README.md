@@ -922,6 +922,7 @@ see docs for the repo's receipt standard.
 - [2026-12-24-inkling2-oq4e-mtp-m5-abba](2026-12-24-inkling2-oq4e-mtp-m5-abba/) — Inkling-2-Mini oQ4e-mtp: M5 Max (G17C) greedy verify + ABBA decode
 - [2026-12-27-qmm-hc-inject-fold](2026-12-27-qmm-hc-inject-fold/) — Qwen4 decode: output projection + HcInject in one dispatch, and the in-place KV window crash
 - [2026-12-27-squawk5049-g13g-vulkan-vs-metal-card](2026-12-27-squawk5049-g13g-vulkan-vs-metal-card/) — 13-inch M1: Vulkan card cell against the macOS Metal cells (2026-12-27)
+- [2026-12-27-m5-max-nax-decode-prefill](2026-12-27-m5-max-nax-decode-prefill/) — M5 Max MLX/NAX decode + prefill harness: 47.3 tok/s decode, 200/426 tok/s prefill on the installed release wheel, NAX prefill kernels verified
 - [r98-kv-footprint](r98-kv-footprint/) — R98: KV-cache memory footprint per ctx, Qwen3-4B-Instruct-2507-4bit
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05
 - [2026-12-28-g27-hybrid-offload-kv-budget](2026-12-28-g27-hybrid-offload-kv-budget.md) — G27: hybrid weight offload + VRAM KV context cap (software legs; 6 GB card leg blocked by no DRM driver)

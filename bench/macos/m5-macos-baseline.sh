@@ -20,15 +20,16 @@
 set -euo pipefail
 
 WORK="${M5BL_WORK:-$HOME/scratch/m5-macos-baseline}"
-PIN_REF="${M5BL_PIN_REF:-8d284b16}"
+PIN_REF="${M5BL_PIN_REF:-b7b85655274820d9c5f9a2a6cbf452a9c4c2b35b}"
 RAW="${M5BL_RAW:-https://raw.githubusercontent.com/joshuaswarren/omarchy-mlx/$PIN_REF}"
 MODEL_REPO="mlx-community/Qwen4-35B-A3B-4bit"
 MODEL_REV="8f55c0174eea7d6ee46ccaefdc1b59b219800209"
-# Harness sha pinned by the Linux run that produced the receipt.
-HARNESS_SHA="${M5BL_HARNESS_SHA:-}"   # empty = skip the pin check (pre-commit)
-# Linux reference digests (the M5 Max Linux run in the receipt).
-EXPECT_DIGEST_128="${M5BL_EXPECT_128:-}"
-EXPECT_DIGEST_512="${M5BL_EXPECT_512:-}"
+# Harness sha pinned by the Linux run that produced the receipt
+# (receipts/2026-12-27-m5-max-nax-decode-prefill/).
+HARNESS_SHA="${M5BL_HARNESS_SHA:-63b1eae3925352b5bafbee9f250b6c1660b18162f65dc01982cd3166f7eca5c9}"
+# Linux reference digests (the M5 Max Linux run in that receipt).
+EXPECT_DIGEST_128="${M5BL_EXPECT_128:-3476b0832039ea64}"
+EXPECT_DIGEST_512="${M5BL_EXPECT_512:-664437215b9a8987}"
 CTX="128 512"
 TOKENS=128
 REPS=1
