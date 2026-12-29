@@ -21,10 +21,12 @@ struct MemoryUsage {
 
 // Pick the memory pool a pooling scheduler should budget. Discrete GPUs use
 // their largest DEVICE_LOCAL heap; unified-memory GPUs use the host-visible
-// device-local heap. heapUsage comes from VK_EXT_memory_budget when supplied.
+// heap. Current usage is deliberately NOT taken from Vulkan:
+// VK_EXT_memory_budget heapUsage is defined per-process, so a one-shot
+// inventory process would report a misleading ~0. Only system-wide counters
+// (driver sysfs, nvidia-smi) fill vram_used_bytes.
 MemoryUsage select_memory_usage(
     const VkPhysicalDeviceMemoryProperties& memory,
-    const VkPhysicalDeviceMemoryBudgetPropertiesEXT* budget,
     VkPhysicalDeviceType device_type);
 
 struct NvidiaSmiRow {
@@ -32,6 +34,8 @@ struct NvidiaSmiRow {
   std::string name;
   uint64_t vram_capacity_bytes{0};
   uint64_t vram_used_bytes{0};
+  bool vram_capacity_known{false};
+  bool vram_used_known{false};
   double gpu_busy_percent{0.0};
   bool gpu_busy_known{false};
 };

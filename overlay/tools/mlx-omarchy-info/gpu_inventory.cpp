@@ -4,8 +4,12 @@
 #include "gpu_inventory.h"
 
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -139,13 +143,38 @@ bool matches_sysfs(const InventoryDevice& device, const SysfsGpu& row) {
 
 int find_sysfs_match(
     const std::vector<InventoryDevice>& devices,
-    const SysfsGpu& row) {
+    const SysfsGpu& row,
+    const std::unordered_map<uint64_t, int>& row_id_counts) {
   for (size_t i = 0; i < devices.size(); ++i) {
     if (matches_sysfs(devices[i], row)) {
       return static_cast<int>(i);
     }
   }
-  return -1;
+  // A Vulkan device without VK_EXT_pci_bus_info carries no bus address, so
+  // the PCI match above cannot fire. PCI vendor/device IDs are the same
+  // integers on both sides for real hardware; merge only when the pairing is
+  // unambiguous: exactly one bus-less candidate device and exactly one sysfs
+  // row carry the pair. Twin identical cards then stay separate rows rather
+  // than collapsing into one phantom device with guessed topology.
+  const uint64_t key =
+      (static_cast<uint64_t>(row.vendor_id) << 32) | row.device_id;
+  const auto rows_with_id = row_id_counts.find(key);
+  if (row.vendor_id == 0 || row.device_id == 0 ||
+      rows_with_id == row_id_counts.end() || rows_with_id->second != 1) {
+    return -1;
+  }
+  int candidate = -1;
+  int count = 0;
+  for (size_t i = 0; i < devices.size(); ++i) {
+    const auto& device = devices[i];
+    if (device.pci_bus.empty() &&
+        device.vendor_id == row.vendor_id &&
+        device.device_id == row.device_id) {
+      candidate = static_cast<int>(i);
+      ++count;
+    }
+  }
+  return count == 1 ? candidate : -1;
 }
 
 int find_pci_match(
@@ -264,9 +293,14 @@ std::vector<SysfsGpu> scan_sysfs(
     row.device_id = read_hex_file(device_path / "device");
     row.name = read_text(device_path / "product_name");
     row.vram_capacity_bytes = read_u64_file(device_path / "mem_info_vram_total");
-    if (std::filesystem::exists(device_path / "mem_info_vram_used", ec)) {
-      row.vram_used_bytes = read_u64_file(device_path / "mem_info_vram_used");
-      row.vram_used_known = true;
+    {
+      const std::string used_text =
+          read_text(device_path / "mem_info_vram_used");
+      uint64_t used_value = 0;
+      if (!used_text.empty() && parse_u64(used_text, used_value)) {
+        row.vram_used_bytes = used_value;
+        row.vram_used_known = true;
+      }
     }
 
     std::error_code link_error;
@@ -437,10 +471,18 @@ std::vector<InventoryDevice> scan_vulkan(std::vector<std::string>& warnings) {
     return {};
   }
 
+  // Never request more than the loader provides: an older loader rejects the
+  // instance outright, which would cost the whole Vulkan half of the
+  // inventory.
+  uint32_t loader_version = VK_API_VERSION_1_1;
+  uint32_t queried = 0;
+  if (api.EnumerateInstanceVersion(&queried) == VK_SUCCESS && queried != 0) {
+    loader_version = queried;
+  }
   VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
   app.pApplicationName = "mlx-omarchy-info";
   app.pEngineName = "mlx-omarchy";
-  app.apiVersion = VK_API_VERSION_1_3;
+  app.apiVersion = std::min(loader_version, VK_API_VERSION_1_3);
   VkInstanceCreateInfo create{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
   create.pApplicationInfo = &app;
   VkInstance instance = VK_NULL_HANDLE;
@@ -487,8 +529,6 @@ std::vector<InventoryDevice> scan_vulkan(std::vector<std::string>& warnings) {
     }
     const bool pci_bus_info =
         has_extension(extensions, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME);
-    const bool memory_budget =
-        has_extension(extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
 
     VkPhysicalDevicePCIBusInfoPropertiesEXT pci{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
@@ -509,18 +549,11 @@ std::vector<InventoryDevice> scan_vulkan(std::vector<std::string>& warnings) {
       continue;
     }
 
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{
-        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
     VkPhysicalDeviceMemoryProperties2 memory{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
-    if (memory_budget) {
-      memory.pNext = &budget;
-    }
     api.GetPhysicalDeviceMemoryProperties2(physical[index], &memory);
     const MemoryUsage usage = select_memory_usage(
-        memory.memoryProperties,
-        memory_budget ? &budget : nullptr,
-        props.properties.deviceType);
+        memory.memoryProperties, props.properties.deviceType);
 
     InventoryDevice device;
     device.vulkan_index = static_cast<int>(index);
@@ -557,27 +590,90 @@ std::vector<InventoryDevice> scan_vulkan(std::vector<std::string>& warnings) {
   return devices;
 }
 
+// fork + poll + SIGKILL with a hard deadline: the inventory never blocks on
+// nvidia-smi. `timeout -k` is not enough here because a driver-wedged
+// nvidia-smi in D-state ignores every signal and popen/pclose would hang the
+// CLI; this implementation never waits on the child past the deadline. A
+// child that still cannot die is left for init to reap when this short-lived
+// process exits.
 std::optional<std::string> run_nvidia_smi(std::vector<std::string>& warnings) {
-  // `timeout` bounds a torn NVIDIA driver. stderr is dropped: absence is an
-  // ordinary host shape, not an inventory failure.
-  const char* command =
-      "timeout 2s nvidia-smi "
-      "--query-gpu=pci.bus_id,name,utilization.gpu,memory.used,memory.total "
-      "--format=csv,noheader,nounits 2>/dev/null";
-  FILE* pipe = popen(command, "r");
-  if (pipe == nullptr) {
+  int pipefd[2];
+  if (pipe(pipefd) != 0) {
     return std::nullopt;
   }
-  std::string output;
-  std::array<char, 4096> buffer{};
-  while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe) != nullptr) {
-    output += buffer.data();
+  const pid_t pid = fork();
+  if (pid < 0) {
+    close(pipefd[0]);
+    close(pipefd[1]);
+    return std::nullopt;
   }
-  const int status = pclose(pipe);
-  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || output.empty()) {
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 124) {
-      warnings.push_back("nvidia-smi timed out; its rows are missing");
+  if (pid == 0) {
+    close(pipefd[0]);
+    if (dup2(pipefd[1], STDOUT_FILENO) < 0) {
+      _exit(127);
     }
+    const int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      dup2(devnull, STDERR_FILENO);
+    }
+    execlp("nvidia-smi", "nvidia-smi",
+           "--query-gpu=pci.bus_id,name,utilization.gpu,memory.used,memory.total",
+           "--format=csv,noheader,nounits",
+           static_cast<const char*>(nullptr));
+    _exit(127);
+  }
+  close(pipefd[1]);
+
+  std::string output;
+  bool eof = false;
+  bool timed_out = false;
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(2500);
+  std::array<char, 4096> buffer{};
+  while (!eof) {
+    const auto remaining = deadline - std::chrono::steady_clock::now();
+    if (remaining <= std::chrono::steady_clock::duration::zero()) {
+      timed_out = true;
+      break;
+    }
+    const auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count();
+    pollfd pfd{pipefd[0], POLLIN, 0};
+    const int ready = poll(&pfd, 1, static_cast<int>(ms));
+    if (ready < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      break;
+    }
+    if (ready == 0) {
+      continue;
+    }
+    if ((pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0) {
+      const ssize_t n = read(pipefd[0], buffer.data(), buffer.size());
+      if (n > 0) {
+        output.append(buffer.data(), static_cast<size_t>(n));
+      } else if (n == 0 ||
+                 (n < 0 && errno != EINTR && errno != EAGAIN)) {
+        eof = true;
+      }
+    }
+  }
+  close(pipefd[0]);
+  if (timed_out) {
+    kill(pid, SIGKILL);
+    warnings.push_back(
+        "nvidia-smi did not answer within 2.5s; its rows are missing");
+  }
+  // Reap without ever blocking past ~100 ms; see the comment above.
+  int status = 0;
+  for (int attempt = 0; attempt < 20; ++attempt) {
+    if (waitpid(pid, &status, WNOHANG) != 0) {
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  if (timed_out || output.empty()) {
     return std::nullopt;
   }
   return output;
@@ -605,7 +701,6 @@ void assign_indices(std::vector<InventoryDevice>& devices) {
 
 MemoryUsage select_memory_usage(
     const VkPhysicalDeviceMemoryProperties& memory,
-    const VkPhysicalDeviceMemoryBudgetPropertiesEXT* budget,
     VkPhysicalDeviceType device_type) {
   uint64_t device_local = 0;
   uint32_t device_local_heap = VK_MAX_MEMORY_HEAPS;
@@ -655,10 +750,7 @@ MemoryUsage select_memory_usage(
     out.capacity_bytes = device_local;
     usage_heap = device_local_heap;
   }
-  if (budget != nullptr && usage_heap < VK_MAX_MEMORY_HEAPS) {
-    out.used_bytes = budget->heapUsage[usage_heap];
-    out.used_known = true;
-  }
+  (void)usage_heap;
   return out;
 }
 
@@ -706,13 +798,18 @@ std::vector<NvidiaSmiRow> parse_nvidia_smi_csv(const std::string& text) {
       parsed.gpu_busy_percent = busy;
       parsed.gpu_busy_known = true;
     }
+    // Memory fields are optional (N/A on some driver states): keep the row
+    // with identity and utilization rather than dropping everything.
     uint64_t used_mib = 0;
     uint64_t total_mib = 0;
-    if (!parse_u64(fields[3], used_mib) || !parse_u64(fields[4], total_mib)) {
-      continue;
+    if (parse_u64(fields[3], used_mib)) {
+      parsed.vram_used_bytes = used_mib << 20;
+      parsed.vram_used_known = true;
     }
-    parsed.vram_used_bytes = used_mib << 20;
-    parsed.vram_capacity_bytes = total_mib << 20;
+    if (parse_u64(fields[4], total_mib)) {
+      parsed.vram_capacity_bytes = total_mib << 20;
+      parsed.vram_capacity_known = true;
+    }
     rows.push_back(std::move(parsed));
   }
   return rows;
@@ -754,8 +851,14 @@ std::string vulkan_version_string(uint32_t version) {
 void merge_sysfs_rows(
     std::vector<InventoryDevice>& devices,
     const std::vector<SysfsGpu>& rows) {
+  std::unordered_map<uint64_t, int> row_id_counts;
   for (const auto& row : rows) {
-    int index = find_sysfs_match(devices, row);
+    const uint64_t key =
+        (static_cast<uint64_t>(row.vendor_id) << 32) | row.device_id;
+    ++row_id_counts[key];
+  }
+  for (const auto& row : rows) {
+    int index = find_sysfs_match(devices, row, row_id_counts);
     if (index < 0) {
       InventoryDevice device;
       device.name = row.name;
@@ -823,10 +926,10 @@ void merge_nvidia_rows(
     if (device.device_type == "sysfs") {
       device.device_type = "discrete";
     }
-    if (device.vram_capacity_bytes == 0) {
+    if (device.vram_capacity_bytes == 0 && row.vram_capacity_known) {
       device.vram_capacity_bytes = row.vram_capacity_bytes;
     }
-    if (!device.vram_used_known) {
+    if (!device.vram_used_known && row.vram_used_known) {
       device.vram_used_bytes = row.vram_used_bytes;
       device.vram_used_known = true;
     }
