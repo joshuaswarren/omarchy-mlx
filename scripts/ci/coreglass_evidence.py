@@ -2,7 +2,7 @@
 
 ANE code is C++ and compiled programs, which Coreglass does not select as
 kernels, so one bundle covers all of it. After a change, `git add`, run the
-code on a Mac, and record the run in ANE_BUNDLE with the source_sha256 that
+code on a Mac under Omarchy, and record the run in ANE_BUNDLE with the source_sha256 that
 `coreglass_evidence.py --ane-digest` prints.
 """
 import hashlib
@@ -15,12 +15,14 @@ from tools.ci.check_spec_evidence import SIDECAR, check, git_paths
 
 
 ANE_BUNDLE = Path("overlay/tests/omarchy/ane/ane-safety.spec-evidence.json")
+# What the ANE runs and what submits it. Callers of the worker are not listed.
 ANE_SOURCES = (
     "ane-compiler.lock",
     "overlay/mlx/backend/omarchy/ane",
+    "overlay/tools/ane-export/ane_export.py",
+    "overlay/tools/ane-export/h13_package_to_bundle.py",
     "overlay/tools/mlx-omarchy-ane-worker",
-    "overlay/tools/mlx-omarchy-parakeet/share/mlx-omarchy/parakeet-1/bundles",
-    "overlay/tools/mlx-omarchy-parakeet/share/mlx-omarchy/parakeet-1/libane",
+    "overlay/tools/mlx-omarchy-parakeet/share/mlx-omarchy/parakeet-1",
 )
 # What one run of the MLX runtime can show. The pack's timeout-recovery,
 # watchdog and power-gate invariants test the driver, in omarchy-ane.

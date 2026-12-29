@@ -99,6 +99,23 @@ class CoreglassEvidenceTests(unittest.TestCase):
         self.bundle.unlink()
         self.gate("ANE safety spec bundle is missing")
 
+    def test_every_ane_source_path_matches_tracked_files(self):
+        listed = subprocess.check_output(
+            [sys.executable, "-P", "-c",
+             "import runpy, sys; print(*runpy.run_path(sys.argv[1])['ANE_SOURCES'], sep='\\n')", str(GATE)],
+            env={**os.environ, "PYTHONPATH": str(COREGLASS)}, text=True).split()
+        self.assertTrue(listed)
+        for path in listed:
+            with self.subTest(path=path):
+                self.assertTrue(subprocess.check_output(["git", "ls-files", "--", path], cwd=ROOT))
+
+    def test_runtime_pin_change_needs_a_bundle(self):
+        pin = self.root / ("overlay/tools/mlx-omarchy-parakeet/share/mlx-omarchy/"
+                           "parakeet-1/parakeet-runtime-pin.json")
+        pin.parent.mkdir(parents=True)
+        pin.write_text("{}\n")
+        self.gate("ANE safety spec bundle is missing")
+
     def test_added_and_deleted_ane_sources_need_a_bundle(self):
         added = self.ane.with_name("new.h")
         added.write_text("// new\n")

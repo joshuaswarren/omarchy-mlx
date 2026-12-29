@@ -27,7 +27,7 @@ The runtime identity records the graph hash, raw manifest hash, payload-collecti
 
 A pull request that changes ANE code (`ANE_SOURCES` in `scripts/ci/coreglass_evidence.py`) must also update `overlay/tests/omarchy/ane/ane-safety.spec-evidence.json`. The `coreglass-spec-gate` CI job fails when that file is missing, when its digest does not match the ANE sources, or when an observation breaks the pinned Coreglass `ane-safety` pack.
 
-1. `git add` the change, build it, and run it on an M1-family Mac with the `ane` driver. Record the run; never copy numbers from an earlier bundle.
+1. `git add` the change, build it, and run it on an M1-family Mac that runs Omarchy with the `ane` driver loaded. Record the run; never copy numbers from an earlier bundle.
 2. Read `tm_timeout_ms` from `/sys/module/ane/parameters/tm_timeout_ms`, take `elapsed_us` from the slowest call, and list the device paths the worker opened (`strace -f -e trace=openat`). `accesses` lists direct engine-window accesses; the runtime makes none.
 3. Set `source_sha256` to the output of `python3 -P scripts/ci/coreglass_evidence.py --ane-digest`, run with a Coreglass checkout at the commit pinned in `.github/workflows/kernel-numerics.yml` on `PYTHONPATH`.
 
