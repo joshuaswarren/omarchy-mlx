@@ -32,18 +32,32 @@
          cache.keys = mx.contiguous(self.keys[idx : idx + 1, :, padding : self._idx])
          cache.values = mx.contiguous(self.values[idx : idx + 1, :, padding : self._idx])
          cache.offset = cache.keys.shape[2]
-@@ -2939,95 +2950,164 @@
+@@ -2939,95 +2950,179 @@
      common_prefix: int  # Length of common prefix with any path
  
  
 +class _PromptRadixNode:
-+    __slots__ = ("label", "children", "tokens", "value")
++    __slots__ = ("label", "children", "tokens", "value", "extension")
 +
 +    def __init__(self, label):
 +        self.label = label
 +        self.children = {}
 +        self.tokens = None
 +        self.value = None
++        self.extension = None
++
++    def refresh_extension(self):
++        # The old depth-first walk stopped at the first stored prompt on
++        # each branch and visited siblings in reverse insertion order.
++        best = None
++        if self.tokens is None:
++            for child in reversed(self.children.values()):
++                candidate = child if child.tokens is not None else child.extension
++                if candidate is not None and (
++                    best is None or len(candidate.tokens) < len(best.tokens)
++                ):
++                    best = candidate
++        self.extension = best
 +
 +    def compact(self):
 +        if self.tokens is None and len(self.children) == 1:
@@ -88,8 +102,11 @@
 +        node = self._trie.get(model)
 +        if node is None:
 +            self._trie[model] = node = _PromptRadixNode([])
++        path = []
 +        i = 0
 +        while i < len(tokens):
++            if i:
++                path.append(node)
 +            tok = tokens[i]
 +            child = node.children.get(tok)
 +            if child is None:
@@ -106,6 +123,10 @@
 +        prev = node.value
 +        node.tokens = list(tokens)
 +        node.value = value
++        node.extension = None
++        # The root has no common tokens and cannot supply an extension.
++        for ancestor in reversed(path):
++            ancestor.refresh_extension()
          return prev
  
 +    def _path(self, model, tokens):
@@ -153,6 +174,8 @@
 +                del path[j - 1][1].children[node.label[0]]
 +            else:
 +                node.compact()
++                for _, changed in reversed(path[1 : j + 1]):
++                    changed.refresh_extension()
                  break
 -            del parent[tok]
 +        if path[0][1].tokens is None and not path[0][1].children:
@@ -173,6 +196,7 @@
 +                node.tokens = node.value = None
 +        for _, node in reversed(path[1:]):
 +            node.compact()
++            node.refresh_extension()
          return values
  
 -    def search(self, model: Any, tokens: List[int]) -> PromptTrieResult:
@@ -227,8 +251,7 @@
 +            return None, shorter, None, i
  
 -        # Check for sequences that are longer
-+        # Retain the traversal order for ties between equally short extensions.
-         longer = None
+-        longer = None
 -        common_prefix = index
 -        if index > 0:
 -            best = None
@@ -243,14 +266,7 @@
 -                        stack.append((current[tok], extra + [tok]))
 -            longer = tokens[:index] + best
 -        return PromptTrieResult(model, None, shorter, longer, common_prefix)
-+        stack = [node] if i else []
-+        while stack:
-+            child = stack.pop()
-+            if child.tokens is not None:
-+                if longer is None or len(child.tokens) < len(longer.tokens):
-+                    longer = child
-+            else:
-+                stack.extend(child.children.values())
++        longer = (node if node.tokens is not None else node.extension) if i else None
 +        return None, shorter, longer, i
 +
 +    def search(self, model: Any, tokens: List[int]) -> PromptTrieResult:
@@ -265,7 +281,7 @@
  
  
  class LRUPromptCache:
-@@ -3084,24 +3164,22 @@
+@@ -3084,24 +3179,22 @@
          return self._n_bytes
  
      def fetch_nearest_cache(self, model: Any, tokens: List[int]):
