@@ -162,7 +162,7 @@ def _prepare_ane_capability_check(module, monkeypatch) -> None:
 def test_whole_encoder_target_on_m2_pro(tmp_path, monkeypatch, pin):
     pytest.importorskip("mlx.core")
     cli = _load_cli_module()
-    from coreml import vulkan_encoder
+    from coreml.vulkan_encoder import _discover_whole_bundle
     from types import SimpleNamespace
     from unittest.mock import patch
 
@@ -176,13 +176,13 @@ def test_whole_encoder_target_on_m2_pro(tmp_path, monkeypatch, pin):
             cli._open_encoder(SimpleNamespace(deadline_ms=20000), pin, None,
                               tmp_path, tmp_path / "worker", tmp_path, tmp_path)
     with patch.object(Path, "read_bytes", return_value=b"apple,t6000\0"):
-        assert vulkan_encoder._discover_whole_bundle() == tmp_path
+        assert _discover_whole_bundle() == tmp_path
     with patch.object(Path, "read_bytes", side_effect=OSError):
-        assert vulkan_encoder._discover_whole_bundle() == tmp_path
+        assert _discover_whole_bundle() == tmp_path
     bundle["compiler"]["target"] = "h14"
     manifest.write_text(json.dumps(bundle))
     with patch.object(Path, "read_bytes", return_value=b"apple,t6020\0"):
-        assert vulkan_encoder._discover_whole_bundle() == tmp_path
+        assert _discover_whole_bundle() == tmp_path
 
 
 def test_capability_check_accepts_t6021_module(
