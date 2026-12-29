@@ -20,14 +20,10 @@ layout(constant_id = 2) const uint K = 1;
 #define chunk_t uvec2
 #define pair2_t uvec2
 // FP16 pair2 words are 8 bytes, so two 32-deep tile banks stay under the
-// 32KB workgroup-shared ceiling on Apple GPUs.
+// 32KB workgroup-shared ceiling on Apple GPUs. chunk_t is already the
+// packed pair2 word, so staging stores it directly (an unpack/repack
+// round trip would only canonicalize NaN payloads).
 #define KSTEP 32u
-vec4 unpack_chunk(chunk_t q) {
-  return vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y));
-}
-pair2_t to_pair2(vec4 v) {
-  return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
-}
 vec2 from_pair2(pair2_t p, uint h) {
   return unpackHalf2x16(p[h]);
 }
@@ -37,12 +33,6 @@ vec2 from_pair2(pair2_t p, uint h) {
 // FP32 pair2 words are 16 bytes; two 16-deep banks stay under the same
 // workgroup-shared ceiling.
 #define KSTEP 16u
-vec4 unpack_chunk(chunk_t q) {
-  return q;
-}
-pair2_t to_pair2(vec4 v) {
-  return v;
-}
 vec2 from_pair2(pair2_t p, uint h) {
   return h == 0u ? p.xy : p.zw;
 }
@@ -102,9 +92,9 @@ void main() {
   }
   for (uint hi = 0u; hi < NHI; ++hi) {
     uint r = sr + RSTEP * hi;
-    sa[0][r][sq] = to_pair2(unpack_chunk(pa[hi]));
+    sa[0][r][sq] = pa[hi];
     uint n = sr + RSTEP * hi;
-    tb[0][sq][n] = to_pair2(unpack_chunk(pw[hi]));
+    tb[0][sq][n] = pw[hi];
   }
   barrier();
 
@@ -170,9 +160,9 @@ void main() {
       uint nxt = 1u - cur;
       for (uint hi = 0u; hi < NHI; ++hi) {
         uint r = sr + RSTEP * hi;
-        sa[nxt][r][sq] = to_pair2(unpack_chunk(pa[hi]));
+        sa[nxt][r][sq] = pa[hi];
         uint n = sr + RSTEP * hi;
-        tb[nxt][sq][n] = to_pair2(unpack_chunk(pw[hi]));
+        tb[nxt][sq][n] = pw[hi];
       }
     }
     barrier();

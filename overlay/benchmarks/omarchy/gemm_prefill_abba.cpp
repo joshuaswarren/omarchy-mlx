@@ -182,11 +182,16 @@ int main(int argc, char** argv) {
       chosen_props = pr;
     }
   }
-  if (chosen_props.limits.maxComputeSharedMemorySize < 13u * 1024u)
+  // The double-buffered shader needs 17,536 B (fp16: two uvec2 banks
+  // 2*64*9 + 2*8*65 words) or 18,560 B (fp32: two vec4 banks 2*64*5 +
+  // 2*4*65 words) of workgroup shared memory.
+  const uint32_t shared_need = fp16 ? 17536u : 18560u;
+  if (chosen_props.limits.maxComputeSharedMemorySize < shared_need)
     std::fprintf(stderr,
-                 "note: device shared limit %uKB is under the 13KB the "
-                 "double-buffered build needs\n",
-                 chosen_props.limits.maxComputeSharedMemorySize / 1024u);
+                 "note: device shared limit %uKB is under the %uB the "
+                 "double-buffered %s build needs\n",
+                 chosen_props.limits.maxComputeSharedMemorySize / 1024u,
+                 shared_need, fp16 ? "fp16" : "fp32");
 
   bool fp16_ok = false;
   if (fp16) {
@@ -245,7 +250,9 @@ int main(int argc, char** argv) {
   const char* dev_exts[] = {VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME};
   VkDeviceCreateInfo dci{};
   dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
-  dci.pNext = &df2;
+  // Chaining Float16Int8 features is only valid when the extension is
+  // enabled; an fp32 run leaves pNext null.
+  dci.pNext = fp16 ? &df2 : nullptr;
   dci.queueCreateInfoCount = 1;
   dci.pQueueCreateInfos = &qi;
   if (fp16) {
