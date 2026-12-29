@@ -1,0 +1,256 @@
+[rtmod] DISPATCH kernel=0 count=4 gx=1 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=16 alloc=4096
+[rtmod]   bind[1] off=0 range=16 alloc=4096
+[rtmod]   bind[2] off=0 range=16 alloc=4096
+[rtmod]   bind[3] off=0 range=16 alloc=4096
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod] SUBMIT t=466137897777155 tid=2215127 cv=1 waits=0 sigs=1 cmds=1 reason=float power startup probe
+[rtmod] JOIN tid=2215127 reason=float power startup probe last=1
+[rtmod] DISPATCH kernel=10 count=2048 gx=8 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=8192 alloc=8192
+[rtmod]   bind[1] off=0 range=8192 alloc=8192
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod] DISPATCH kernel=29 count=512 gx=128 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=2097152 alloc=2097152
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod]   bind[3] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab46603910 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod] SUBMIT t=466137900116835 tid=2215127 cv=2 waits=0 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab46603910 val=1 cnt=0 resv=2
+[rtmod] DISPATCH kernel=10 count=2048 gx=8 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=8192 alloc=8192
+[rtmod]   bind[1] off=0 range=8192 alloc=8192
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod] DISPATCH kernel=966 count=512 gx=64 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=393216 alloc=393216
+[rtmod]   bind[2] off=0 range=32768 alloc=32768
+[rtmod]   bind[3] off=0 range=32768 alloc=32768
+[rtmod]   bind[4] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465facd0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=2 cnt=2
+[rtmod] SUBMIT t=466137901707969 tid=2215127 cv=3 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465facd0 val=1 cnt=0 resv=3
+[rtmod] DISPATCH kernel=586 count=64 gx=64 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=524288 alloc=524288
+[rtmod]   bind[1] off=0 range=4096 alloc=4096
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod]   bind[3] off=0 range=4194304 alloc=4194304
+[rtmod]   bind[4] off=0 range=4194304 alloc=4194304
+[rtmod]   bind[5] off=0 range=2097152 alloc=2097152
+[rtmod] DISPATCH kernel=10 count=2048 gx=8 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=8192 alloc=8192
+[rtmod]   bind[1] off=0 range=8192 alloc=8192
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod] DISPATCH kernel=26 count=512 gx=32 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=2097152 alloc=2097152
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod]   bind[3] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465f6ad0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=3 cnt=3
+[rtmod] SUBMIT t=466137907265875 tid=2215127 cv=4 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465f6ad0 val=1 cnt=0 resv=4
+[rtmod] DISPATCH kernel=29 count=512 gx=128 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=2097152 alloc=2097152
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod]   bind[3] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465facd0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=4 cnt=4
+[rtmod] SUBMIT t=466137915624171 tid=2215127 cv=5 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465facd0 val=1 cnt=0 resv=5
+[rtmod] DISPATCH kernel=9 count=512 gx=2 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=4096 alloc=4096
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465f6ad0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=5 cnt=5
+[rtmod] SUBMIT t=466137916539260 tid=2215127 cv=6 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465f6ad0 val=1 cnt=0 resv=6
+[rtmod] DISPATCH kernel=966 count=512 gx=64 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=393216 alloc=393216
+[rtmod]   bind[2] off=0 range=32768 alloc=32768
+[rtmod]   bind[3] off=0 range=32768 alloc=32768
+[rtmod]   bind[4] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465facd0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=6 cnt=6
+[rtmod] SUBMIT t=466137916875803 tid=2215127 cv=7 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465facd0 val=1 cnt=0 resv=7
+[rtmod] DISPATCH kernel=9 count=512 gx=2 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=4096 alloc=4096
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465f6ad0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=7 cnt=7
+[rtmod] SUBMIT t=466137917072721 tid=2215127 cv=8 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465f6ad0 val=1 cnt=0 resv=8
+[rtmod] DISPATCH kernel=586 count=64 gx=64 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=524288 alloc=524288
+[rtmod]   bind[1] off=0 range=4096 alloc=4096
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod]   bind[3] off=0 range=4194304 alloc=4194304
+[rtmod]   bind[4] off=0 range=4194304 alloc=4194304
+[rtmod]   bind[5] off=0 range=2097152 alloc=2097152
+[rtmod] DISPATCH kernel=26 count=512 gx=32 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=2097152 alloc=2097152
+[rtmod]   bind[2] off=0 range=8192 alloc=8192
+[rtmod]   bind[3] off=0 range=8192 alloc=8192
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465facd0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=8 cnt=8
+[rtmod] SUBMIT t=466137917245889 tid=2215127 cv=9 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465facd0 val=1 cnt=0 resv=9
+provenance: mlx-omarchy 0.34.0.dev202612290624+6f4d295 mx=0.34.0.dev202612290624+6f4d295 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:616d540c913de744 libmlx.so=sha256:24f9813aed69d576
+gate_proj bf16/oq3e leg 0: A=bf16 3120.923 tok/s
+gate_proj bf16/oq3e leg 1: B=oq3e 3593.323 tok/s
+gate_proj bf16/oq3e leg 2: B=oq3e 4423.937 tok/s
+gate_proj bf16/oq3e leg 3: A=bf16 5300.317 tok/s
+[rtmod] DISPATCH kernel=9 count=512 gx=2 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=8192 alloc=8192
+[rtmod]   bind[1] off=0 range=8192 alloc=8192
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465f6ad0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=9 cnt=9
+[rtmod] SUBMIT t=466137922590544 tid=2215127 cv=10 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465f6ad0 val=1 cnt=0 resv=10
+[rtmod] DISPATCH kernel=29 count=512 gx=128 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=2097152 alloc=2097152
+[rtmod]   bind[2] off=0 range=8192 alloc=8192
+[rtmod]   bind[3] off=0 range=8192 alloc=8192
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465facd0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=10 cnt=10
+[rtmod] SUBMIT t=466137923273006 tid=2215127 cv=11 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465facd0 val=1 cnt=0 resv=11
+[rtmod] DISPATCH kernel=966 count=512 gx=64 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=393216 alloc=393216
+[rtmod]   bind[2] off=0 range=32768 alloc=32768
+[rtmod]   bind[3] off=0 range=32768 alloc=32768
+[rtmod]   bind[4] off=0 range=8192 alloc=8192
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465f6ad0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=11 cnt=11
+[rtmod] SUBMIT t=466137923609258 tid=2215127 cv=12 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465f6ad0 val=1 cnt=0 resv=12
+[rtmod] DISPATCH kernel=966 count=512 gx=64 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=393216 alloc=393216
+[rtmod]   bind[2] off=0 range=32768 alloc=32768
+[rtmod]   bind[3] off=0 range=32768 alloc=32768
+[rtmod]   bind[4] off=0 range=8192 alloc=8192
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465facd0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=12 cnt=12
+[rtmod] SUBMIT t=466137923874259 tid=2215127 cv=13 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465facd0 val=1 cnt=0 resv=13
+[rtmod] DISPATCH kernel=29 count=512 gx=128 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=2097152 alloc=2097152
+[rtmod]   bind[2] off=0 range=8192 alloc=8192
+[rtmod]   bind[3] off=0 range=8192 alloc=8192
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465f6ad0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=13 cnt=13
+[rtmod] SUBMIT t=466137924119302 tid=2215127 cv=14 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465f6ad0 val=1 cnt=0 resv=14
+[rtmod] DISPATCH kernel=29 count=512 gx=128 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=2097152 alloc=2097152
+[rtmod]   bind[2] off=0 range=8192 alloc=8192
+[rtmod]   bind[3] off=0 range=8192 alloc=8192
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465facd0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=14 cnt=14
+[rtmod] SUBMIT t=466137929922543 tid=2215127 cv=15 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465facd0 val=1 cnt=0 resv=15
+gate_proj bf16 mean 4210.620 tok/s 95% CI [3120.923, 5300.317] (2 legs)
+gate_proj oq3e mean 4008.630 tok/s 95% CI [3593.323, 4423.937] (2 legs)
+gate_proj speedup oq3e/bf16 0.952x 95% CI [0.756, 1.418]
+gate_proj oq3e vs bf16 cosine 0.983390 rel_rmse 0.1815 max_abs 0.5991
+gate_proj stq4 vs bf16 cosine 0.996515 rel_rmse 0.0855 max_abs 0.2500
+gate_proj bf16/stq4 leg 0: A=bf16 897.594 tok/s
+[rtmod] DISPATCH kernel=586 count=64 gx=64 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=524288 alloc=524288
+[rtmod]   bind[1] off=0 range=4096 alloc=4096
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod]   bind[3] off=0 range=4194304 alloc=4194304
+[rtmod]   bind[4] off=0 range=4194304 alloc=4194304
+[rtmod]   bind[5] off=0 range=2097152 alloc=2097152
+[rtmod] DISPATCH kernel=26 count=512 gx=32 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=2097152 alloc=2097152
+[rtmod]   bind[2] off=0 range=8192 alloc=8192
+[rtmod]   bind[3] off=0 range=8192 alloc=8192
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465f6ad0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=15 cnt=15
+[rtmod] SUBMIT t=466137930769756 tid=2215127 cv=16 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465f6ad0 val=1 cnt=0 resv=16
+gate_proj bf16/stq4 leg 1: B=stq4 184.895 tok/s
+[rtmod] DISPATCH kernel=586 count=64 gx=64 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=524288 alloc=524288
+[rtmod]   bind[1] off=0 range=4096 alloc=4096
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod]   bind[3] off=0 range=4194304 alloc=4194304
+[rtmod]   bind[4] off=0 range=4194304 alloc=4194304
+[rtmod]   bind[5] off=0 range=2097152 alloc=2097152
+[rtmod] DISPATCH kernel=26 count=512 gx=32 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=2097152 alloc=2097152
+[rtmod]   bind[2] off=0 range=4096 alloc=4096
+[rtmod]   bind[3] off=0 range=4096 alloc=4096
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465facd0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=16 cnt=16
+[rtmod] SUBMIT t=466137937349876 tid=2215127 cv=17 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465facd0 val=1 cnt=0 resv=17
+gate_proj bf16/stq4 leg 2: B=stq4 135.343 tok/s
+[rtmod] DISPATCH kernel=29 count=512 gx=128 gy=1 gz=1
+[rtmod]   bind[0] off=0 range=4096 alloc=4096
+[rtmod]   bind[1] off=0 range=2097152 alloc=2097152
+[rtmod]   bind[2] off=0 range=8192 alloc=8192
+[rtmod]   bind[3] off=0 range=8192 alloc=8192
+[rtmod] EV-SIGNAL tid=2215127 ev=0xaaab465f6ad0 val=1 st=0 host=0
+[rtmod] SUBMIT-ENTER tid=2215127
+[rtmod]   wait[0] sem=0xaaab46343a10 val=17 cnt=17
+[rtmod] SUBMIT t=466137944304165 tid=2215127 cv=18 waits=1 sigs=2 cmds=1 reason=event_signal
+[rtmod] COMMIT-NOOP
+[rtmod] EV-WAIT tid=2215127 ev=0xaaab465f6ad0 val=1 cnt=0 resv=18
+gate_proj bf16/stq4 leg 3: A=bf16 2527.895 tok/s
+gate_proj bf16 mean 1712.745 tok/s 95% CI [897.594, 2527.895] (2 legs)
+gate_proj stq4 mean 160.119 tok/s 95% CI [135.343, 184.895] (2 legs)
+gate_proj speedup stq4/bf16 0.093x 95% CI [0.054, 0.206]
+gate_proj oq3e vs bf16 cosine 0.983390 rel_rmse 0.1815 max_abs 0.5991
+gate_proj stq4 vs bf16 cosine 0.996515 rel_rmse 0.0855 max_abs 0.2500
+wrote /tmp/g24-trace.json
+result: {"bootstrap_iterations": 100, "cycles": 1, "device": {"api_version": "1.4.363", "architecture": "borealis", "chip_compatible": "apple,j316c apple,t6001 apple,arm-platform", "cooperative_matrix_bf16": 1, "cooperative_matrix_bf16_8": 1, "cooperative_matrix_f16_8": 1, "cooperative_matrix_f32_8": 1, "cooperative_matrix_s8_16": 0, "cooperative_matrix_s8_m8n16k32": 0, "device_id": 24577, "device_local_memory": 33432797184, "device_local_weight_memory": 0, "device_name": "Apple M1 Max (G13C C0)", "driver": "Borealis", "driver_info": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp", "driver_sha": "", "driver_version": 109060195, "expected_sha": "", "expected_sha_source": "", "gpu_cores": 32, "host_visible_coherent": 1, "icd_fallback_from": "", "icd_path": "/usr/share/vulkan/icd.d/asahi_icd.aarch64.json", "icd_source": "search", "marketing_name": "Apple M1 Max", "max_compute_shared_memory_size": 32768, "max_compute_work_group_invocations": 1024, "max_compute_work_group_size_x": 1024, "max_recommended_working_set_size": 33432797184, "max_storage_buffer_range": 4294967295, "memory_size": 33432797184, "queue_global_priority": 1, "shader_float16": 1, "shader_int16": 1, "shader_int64": 1, "shader_subgroup_extended_types": 1, "stock_driver_warning": "", "storage_buffer_16bit_access": 1, "timestamp_period_ns": 1, "total_memory": 33432797184, "unified_memory": 1, "vendor_id": 65541}, "fixture": {"bf16": {"repo": "Qwen/Qwen4-35B-A3B", "revision": "c93e56b88723044caa5fb44d752795e41f7a0cc8"}, "expert": 0, "fixture_version": 1, "layer": 0, "oq3e": {"repo": "mlx-community/Qwen4-35B-A3B-oQ3e-mtp", "revision": "95e250a45e26d247056b33964ccea908bc3ac1cf"}, "projections": ["gate_proj"], "seed": 0, "stq4": {"repo": "beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw", "revision": "745622434e431d40274477276306ffb9f7295651"}}, "measurement": "single-projection decode; one token row per call; not end-to-end model serving tok/s", "projections": {"gate_proj": {"pairs": {"bf16:oq3e": {"arms": {"A": "bf16", "B": "oq3e"}, "legs": [{"arm": "bf16", "decode_tps": 3120.922911, "index": 0, "label": "A", "tokens": 1}, {"arm": "oq3e", "decode_tps": 3593.322557, "index": 1, "label": "B", "tokens": 1}, {"arm": "oq3e", "decode_tps": 4423.937232, "index": 2, "label": "B", "tokens": 1}, {"arm": "bf16", "decode_tps": 5300.316813, "index": 3, "label": "A", "tokens": 1}], "mean_tps_bootstrap": {"A": {"high": 5300.316813, "low": 3120.922911, "mean": 4210.6198620000005}, "B": {"high": 4423.937232, "low": 3593.322557, "mean": 4008.6298945}}, "median_tps": {"A": 4210.619862, "B": 4008.629894}, "sequence": "ABBA", "speedup_b_over_a_bootstrap": {"high": 1.4175092939359053, "low": 0.7563000544926105, "mean": 0.9520284485135029}}, "bf16:stq4": {"arms": {"A": "bf16", "B": "stq4"}, "legs": [{"arm": "bf16", "decode_tps": 897.594324, "index": 0, "label": "A", "tokens": 1}, {"arm": "stq4", "decode_tps": 184.894557, "index": 1, "label": "B", "tokens": 1}, {"arm": "stq4", "decode_tps": 135.343199, "index": 2, "label": "B", "tokens": 1}, {"arm": "bf16", "decode_tps": 2527.895225, "index": 3, "label": "A", "tokens": 1}], "mean_tps_bootstrap": {"A": {"high": 2527.895225, "low": 897.594324, "mean": 1712.7447745000002}, "B": {"high": 184.894557, "low": 135.343199, "mean": 160.118878}}, "median_tps": {"A": 1712.744775, "B": 160.118878}, "sequence": "ABBA", "speedup_b_over_a_bootstrap": {"high": 0.2059889997700119, "low": 0.053539876835678575, "mean": 0.09348671231342295}}}, "quality_vs_bf16": {"oq3e": {"argmax_equal": true, "cosine": 0.9833895451739801, "max_abs_error": 0.59912109375, "relative_rmse": 0.18154154933672417, "rmse": 0.1684191909491215}, "stq4": {"argmax_equal": true, "cosine": 0.9965146049254832, "max_abs_error": 0.25, "relative_rmse": 0.08547963569664116, "rmse": 0.07930091562649062}}}}, "provenance": {"dist": "mlx-omarchy", "dist_version": "0.34.0.dev202612290624+6f4d295", "files": [{"label": "mlx.core extension", "match": true, "path": "mlx/core.cpython-314-aarch64-linux-gnu.so", "record_sha256": "616d540c913de744e48a70e2dabb5fc191aaec21a68a9da2ae72c1dc797e6224", "sha256": "616d540c913de744e48a70e2dabb5fc191aaec21a68a9da2ae72c1dc797e6224"}, {"label": "mlx/lib/libmlx.so", "match": true, "path": "mlx/lib/libmlx.so", "record_sha256": "24f9813aed69d57680e707ff959608d017e7a5f6c9a6aacc6d693f16b5b1dae0", "sha256": "24f9813aed69d57680e707ff959608d017e7a5f6c9a6aacc6d693f16b5b1dae0"}], "mismatch": null, "mx_version": "0.34.0.dev202612290624+6f4d295", "verified": "match", "version_match": true}, "schema": "mixed-precision-abba/1", "tokens_per_leg": 1}
