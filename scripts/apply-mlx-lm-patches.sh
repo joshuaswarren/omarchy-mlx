@@ -148,6 +148,7 @@ SERIES_PATCHES=(
   mlx-lm-server-consumer-detokenize.patch
   mlx-lm-batch-rotating-kv.patch
   mlx-lm-request-admission.patch
+  mlx-lm-moe-mixed-experts.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
 )
@@ -947,6 +948,17 @@ fi
 # Reject tokenless input and publish the context only after batch insertion.
 # The 0.32 detokenizer patch above needs the original context publication.
 apply mlx-lm-request-admission.patch
+
+# Per-expert mixed-precision MoE banks (G25): a switch_mlp bank whose config
+# entry or saved weight_bits vector carries per-expert bit widths loads as a
+# padded QuantizedSwitchLinear bank and decodes through one quantized gather
+# per distinct width. Applies after load-global-scale (its utils.py hunk
+# anchors on the inferred-params predicate); no patch between load-global-scale
+# and here touches switch_layers.py or utils.py. Applies immediately before
+# parameter-views, which stays last: its hunks anchor on the final inkling2
+# layers.py and, with looptopk after it, neither touches this patch's files.
+apply mlx-lm-moe-mixed-experts.patch
+
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
 # graph nodes per loop visit on a value that never changes. The view is now kept

@@ -1,0 +1,257 @@
+--- a/mlx_lm/models/switch_layers.py
++++ b/mlx_lm/models/switch_layers.py
+@@ -24,6 +24,45 @@
+     return x
+ 
+ 
++def _normalize_per_expert_bits(per_expert_bits, num_experts, default_bits):
++    """Expand a per-expert bits map into one bit width per expert.
++
++    Accepts a mapping from expert index to bits (config.json keys arrive as
++    strings) or a per-expert sequence; experts left unspecified take
++    ``default_bits``.
++    """
++    if isinstance(per_expert_bits, dict):
++        bits = [int(default_bits)] * num_experts
++        for key, value in per_expert_bits.items():
++            index = int(key)
++            if not 0 <= index < num_experts:
++                raise ValueError(
++                    f"per-expert bits key {key} out of range for "
++                    f"{num_experts} experts"
++                )
++            bits[index] = int(value)
++    else:
++        bits = [int(b) for b in per_expert_bits]
++        if len(bits) != num_experts:
++            raise ValueError(
++                f"per-expert bits list has {len(bits)} entries for "
++                f"{num_experts} experts"
++            )
++    for b in bits:
++        if not 2 <= b <= 8:
++            raise ValueError(f"per-expert bit width {b} outside 2..8")
++    return bits
++
++
++def _words_for_bits(input_dims, bits):
++    if (input_dims * bits) % 32:
++        raise ValueError(
++            f"{input_dims} input dims at {bits} bits do not pack into "
++            "whole 32-bit words"
++        )
++    return (input_dims * bits) // 32
++
++
+ class QuantizedSwitchLinear(nn.Module):
+     def __init__(
+         self,
+@@ -34,32 +73,72 @@
+         group_size: int = 64,
+         bits: int = 4,
+         mode: str = "affine",
++        per_expert_bits=None,
+     ):
+         super().__init__()
+ 
++        if per_expert_bits is not None and mode != "affine":
++            raise ValueError(
++                f"per-expert bit widths need 'affine' mode, got '{mode}'"
++            )
++
++        self.group_size = group_size
++        self.bits = bits
++        self.mode = mode
++
+         scale = math.sqrt(1 / input_dims)
+-        self.weight, self.scales, *biases = mx.quantize(
+-            mx.random.uniform(
+-                low=-scale,
+-                high=scale,
+-                shape=(num_experts, output_dims, input_dims),
+-            ),
+-            group_size=group_size,
+-            bits=bits,
+-            mode=mode,
++        weight = mx.random.uniform(
++            low=-scale,
++            high=scale,
++            shape=(num_experts, output_dims, input_dims),
+         )
+-        self.biases = biases[0] if biases else None
++        if per_expert_bits is not None:
++            self._per_expert_bits = _normalize_per_expert_bits(
++                per_expert_bits, num_experts, bits
++            )
++            self._quantize_mixed(weight)
++        else:
++            self.weight, self.scales, *biases = mx.quantize(
++                weight,
++                group_size=group_size,
++                bits=bits,
++                mode=mode,
++            )
++            self.biases = biases[0] if biases else None
+ 
+         if bias:
+             self.bias = mx.zeros((num_experts, output_dims))
+ 
+-        self.group_size = group_size
+-        self.bits = bits
+-        self.mode = mode
+-
+         # Freeze this model's parameters
+         self.freeze()
+ 
++    def _quantize_mixed(self, weight):
++        """Pack each expert at its own bit width into one padded bank.
++
++        The packed rows are zero-padded to the widest expert so the bank
++        stays one rectangular tensor; ``weight_bits`` records the per-expert
++        width and is part of the state dict.
++        """
++        bits = self._per_expert_bits
++        num_experts = weight.shape[0]
++        packed, scales, biases = [], [], []
++        for e in range(num_experts):
++            wq, s, *b = mx.quantize(
++                weight[e], self.group_size, bits[e], mode=self.mode
++            )
++            packed.append(wq)
++            scales.append(s)
++            if b:
++                biases.append(b[0])
++        max_words = max(p.shape[-1] for p in packed)
++        self.weight = mx.stack(
++            [mx.pad(p, [(0, 0), (0, max_words - p.shape[-1])]) for p in packed]
++        )
++        self.scales = mx.stack(scales)
++        self.biases = mx.stack(biases) if biases else None
++        self.weight_bits = mx.array(bits, dtype=mx.int32)
++        self.bits = max(bits)
++
+     @property
+     def input_dims(self):
+         return self.scales.shape[2] * self.group_size
+@@ -73,6 +152,8 @@
+         return self.weight.shape[0]
+ 
+     def __call__(self, x, indices, sorted_indices=False):
++        if self.get("weight_bits") is not None:
++            return self._mixed_call(x, indices)
+         x = mx.gather_qmm(
+             x,
+             self["weight"],
+@@ -89,7 +170,39 @@
+             x = x + mx.expand_dims(self["bias"][indices], -2)
+         return x
+ 
++    def _mixed_call(self, x, indices):
++        """One quantized gather per distinct bit width.
+ 
++        Rows routed outside a width's group take expert 0 at that width and
++        are zeroed after the gather, so the group sum reproduces exactly the
++        per-expert decode. ``sorted_indices`` is not forwarded: masking
++        breaks the sorted contract, and the sizes that trigger sorting in
++        SwitchGLU are prefill-sized, where two gathers stay cheap.
++        """
++        input_dims = self.scales.shape[2] * self.group_size
++        out = None
++        for b in sorted(set(self._per_expert_bits)):
++            sel = self["weight_bits"] == b
++            keep = sel[indices]
++            idx_m = mx.where(keep, indices, 0)
++            y = mx.gather_qmm(
++                x,
++                self["weight"][:, :, : _words_for_bits(input_dims, b)],
++                self["scales"],
++                self.get("biases"),
++                lhs_indices=None,
++                rhs_indices=idx_m,
++                transpose=True,
++                group_size=self.group_size,
++                bits=b,
++            )
++            if "bias" in self:
++                y = y + mx.expand_dims(self["bias"][indices], -2)
++            y = mx.where(mx.expand_dims(keep, (-1, -2)), y, 0.0)
++            out = y if out is None else out + y
++        return out
++
++
+ class SwitchLinear(nn.Module):
+     def __init__(
+         self, input_dims: int, output_dims: int, num_experts: int, bias: bool = True
+@@ -128,7 +241,13 @@
+             x = x + mx.expand_dims(self["bias"][indices], -2)
+         return x
+ 
+-    def to_quantized(self, group_size: int = 64, bits: int = 4, mode: str = "affine"):
++    def to_quantized(
++        self,
++        group_size: int = 64,
++        bits: int = 4,
++        mode: str = "affine",
++        per_expert_bits=None,
++    ):
+         num_experts, output_dims, input_dims = self.weight.shape
+         ql = QuantizedSwitchLinear(
+             input_dims,
+@@ -138,11 +257,15 @@
+             group_size,
+             bits,
+             mode=mode,
++            per_expert_bits=per_expert_bits,
+         )
+-        ql.weight, ql.scales, *biases = mx.quantize(
+-            self.weight, group_size, bits, mode=mode
+-        )
+-        ql.biases = biases[0] if biases else None
++        if per_expert_bits is not None:
++            ql._quantize_mixed(self.weight)
++        else:
++            ql.weight, ql.scales, *biases = mx.quantize(
++                self.weight, group_size, bits, mode=mode
++            )
++            ql.biases = biases[0] if biases else None
+ 
+         if "bias" in self:
+             ql.bias = self.bias
+--- a/mlx_lm/utils.py
++++ b/mlx_lm/utils.py
+@@ -383,7 +383,21 @@
+         def class_predicate(p, m):
+             # Handle custom per layer quantizations
+             if p in config["quantization"]:
+-                return config["quantization"][p]
++                params = config["quantization"][p]
++                if (
++                    isinstance(params, dict)
++                    and "per_expert_bits" not in params
++                    and f"{p}.weight_bits" in weights
++                ):
++                    # The checkpoint stores a per-expert mixed-precision bank:
++                    # its packed rows are padded to the widest expert and this
++                    # vector is the decode contract, so it wins over the
++                    # config's uniform width.
++                    params = dict(params)
++                    params["per_expert_bits"] = weights[
++                        f"{p}.weight_bits"
++                    ].tolist()
++                return params
+             if not hasattr(m, "to_quantized"):
+                 return False
+             if f"{p}.scales" not in weights:
+@@ -391,6 +405,12 @@
+             params = infer_quant_config(p, m, weights)
+             if f"{p}.global_scale" in weights and _takes_global_scale(m):
+                 params["global_scale"] = True
++            if f"{p}.weight_bits" in weights:
++                # Per-expert mixed-precision bank with no explicit config
++                # entry: the saved bits vector names each expert's width.
++                params["per_expert_bits"] = weights[
++                    f"{p}.weight_bits"
++                ].tolist()
+             return params
+ 
+         nn.quantize(
