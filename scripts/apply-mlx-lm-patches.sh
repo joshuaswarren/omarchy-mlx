@@ -105,7 +105,7 @@ SERIES_PATCHES=(
   mlx-lm-server-alias-key.patch
   mlx-lm-top-k-sparse-scatter.patch
   mlx-lm-interactive-priority.patch
-  mlx-lm-serial-cache.patch
+  mlx-lm-cache-checkpoint.patch
   mlx-lm-cold-prefix-kv.patch
   mlx-lm-inkling2-loop.patch
   mlx-lm-load-global-scale.patch
@@ -681,7 +681,7 @@ if [[ "$SERIES" == "patches" ]]; then
 fi
 
 # Save only the token prefix represented by every serial KV layer.
-apply mlx-lm-serial-cache.patch
+apply mlx-lm-cache-checkpoint.patch
 
 # Watch Your Norms (EMNLP 2026) Eq. 4 MoE top-r rescaling for afmoe (Qwen4-35B-A3B):
 # MLX_OMARCHY_MOE_TOP_K (or --moe-top-k on the patched generate/server CLI) serves

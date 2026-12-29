@@ -2,6 +2,11 @@
   "version": 1,
   "comment": "Declared mlx-lm twin-patch divergences (patches/ = 0.31.3 series, patches/mlx-lm-0.32/ = 0.32 series). sha031/sha032 pin each copy's normalized +/-/\\ payload; scripts/ci/mlx_lm_twin_sync.py check fails when either side drifts past them.",
   "diverged": {
+    "mlx-lm-cache-checkpoint.patch": {
+      "sha031": "975f5ec9ad469038a52ae1f0bea8bea6a84bad765b117785f2fcd6f15f76326d",
+      "sha032": "0a8ed52761c139d89e1fa855d0b428b76ab2e4298488e420e4b4037eeb47d774",
+      "reason": "Both series align speculative checkpoints. Only 0.31.3 uses deferred readback for ordinary serial generation."
+    },
     "mlx-lm-gated-delta-fast-route.patch": {
       "sha031": "1e8b47e324367ed976e3feac5f5f6fca2505bb27ba85f19668bca39697f91eac",
       "sha032": "30b39f4472aa1c85756e7d0300a8bb9027d2de0fcb94afbdceed98dda1b3fbd7",
@@ -61,11 +66,6 @@
       "sha031": "e460d84f19f22d844db6dafd724db67bfe27614cb3f5723d653682d9fb68ad87",
       "sha032": "2d306fd96f7a733b87d08572fbed5dc8028b57050c81c3ac301792c2d1d0124c",
       "reason": "upstream moved the q/k scaled norm: 0.31.3 patches the qwen3_5.py and qwen3_next.py call sites at eps=1e-6; 0.32 patches the shared gated_delta.py helper at rms_eps"
-    },
-    "mlx-lm-serial-cache.patch": {
-      "sha031": "975f5ec9ad469038a52ae1f0bea8bea6a84bad765b117785f2fcd6f15f76326d",
-      "sha032": "0a8ed52761c139d89e1fa855d0b428b76ab2e4298488e420e4b4037eeb47d774",
-      "reason": "Both series align speculative checkpoints. Only 0.31.3 uses deferred readback for ordinary serial generation."
     },
     "mlx-lm-server-alias-key.patch": {
       "sha031": "d0fd5e576ef77ed5df5d00c547a7d6c40c9e163006f7ffdeb2b59c5997c18b7b",
