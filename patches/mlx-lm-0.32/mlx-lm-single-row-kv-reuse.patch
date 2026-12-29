@@ -1,10 +1,12 @@
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -1805,6 +1805,30 @@
+@@ -1996,8 +1996,32 @@
              cache.reserve = reserve
+             if is_indexer:
+                 cache._omarchy_indexer = True
              return cache
 
-+        if len(caches) == 1:
++        if len(caches) == 1 and not is_indexer:
 +            source = caches[0]
 +            if (
 +                type(source) is KVCache
