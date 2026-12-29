@@ -45,6 +45,9 @@ class _ShadowKVCache:
         left_padding: Any = None,
     ):
         self._live_kv = live_kv
+        self.prefix_keys = getattr(live_kv, "prefix_keys", None)
+        self.prefix_values = getattr(live_kv, "prefix_values", None)
+        self.prefix_offset = getattr(live_kv, "prefix_offset", 0)
         self._idx = pre_idx
         self.offset = (
             mx.array(pre_offset) if isinstance(pre_offset, mx.array) else pre_offset
@@ -58,16 +61,15 @@ class _ShadowKVCache:
             self.values = live_kv.values[..., :pre_idx, :]
 
     def size(self) -> int:
-        return self._idx
+        return self.prefix_offset + self._idx
 
     def empty(self) -> bool:
-        return self.keys is None
+        return self.size() == 0
 
     @property
     def nbytes(self) -> int:
-        if self.keys is None or self.values is None:
-            return 0
-        return int(self.keys.nbytes + self.values.nbytes)
+        buffers = (self.prefix_keys, self.prefix_values, self.keys, self.values)
+        return sum(int(buffer.nbytes) for buffer in buffers if buffer is not None)
 
     def update_and_fetch(self, keys: mx.array, values: mx.array):
         prev = self._idx
@@ -110,15 +112,14 @@ def snapshot_core_cache(layer_cache: Any) -> Any:
                 raise TypeError(
                     f"Unsupported sub-cache type for commit_p1: {type(sub)}"
                 )
-            if getattr(sub, "prefix_keys", None) is not None:
-                raise TypeError("Split KV storage is unsupported for commit_p1")
             # In a dense batch, size() includes left padding while offset
             # is a vector of logical positions. Allocated capacity can exceed both.
+            # Serial disk restores keep the frozen prefix outside the tail buffers.
             offset = sub.offset
             snaps.append(
                 (
                     sub,
-                    sub.size(),
+                    sub.size() - getattr(sub, "prefix_offset", 0),
                     mx.array(offset) if isinstance(offset, mx.array) else offset,
                     getattr(sub, "left_padding", None),
                 )

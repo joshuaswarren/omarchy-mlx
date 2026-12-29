@@ -215,6 +215,13 @@ def attention(h, cache, **kwargs):
         keys, values = leaf.update_and_fetch(h[:, None], -h[:, None])
         if isinstance(leaf.offset, mx.array):
             reads.append((leaf.offset.tolist(), leaf.left_padding.tolist(), keys, values))
+        elif getattr(leaf, "prefix_offset", 0):
+            if type(leaf) is not KVCache:
+                assert not leaf.empty()
+                assert leaf.nbytes == sum(
+                    x.nbytes for x in (leaf.prefix_keys, leaf.prefix_values, keys, values)
+                )
+            reads.append((leaf.prefix_keys, leaf.prefix_values, leaf.size(), keys, values))
     return h + 1
 
 def recurrent(h, cache, **kwargs):
@@ -273,10 +280,6 @@ for lengths in ([2], [1, 3, 2]):
 unsupported = [caches.QuantizedKVCache(), caches.BatchRotatingKVCache(16, [0])]
 if hasattr(caches, "BatchQuantizedKVCache"):
     unsupported.append(caches.BatchQuantizedKVCache([0]))
-if hasattr(KVCache, "split_prefix"):
-    split = row(2)[0][0]
-    split.split_prefix()
-    unsupported.append(split)
 for leaf in unsupported:
     try:
         snapshot_core_cache(CacheList(leaf))
@@ -284,6 +287,24 @@ for leaf in unsupported:
         assert "commit_p1" in str(exc)
     else:
         raise AssertionError(type(leaf))
+
+# A serial disk restore keeps the frozen prefix separate from the live tail.
+if hasattr(KVCache, "split_prefix"):
+    cache = row(2)
+    cache[0] = CacheList.from_state(cache[0].state)
+    prefix = [(leaf.prefix_keys, leaf.prefix_values) for leaf in cache[0].caches]
+    for prev in (0, 1):
+        reads.clear()
+        assert step().tolist() == [[[7.] * 4]]
+        assert len(reads) == 4
+        for i, (pk, pv, size, keys, values) in enumerate(reads):
+            assert pk is prefix[i % 2][0] and pv is prefix[i % 2][1]
+            assert size == 2 + prev + 1
+            assert keys[0, 0, :, 0].tolist() == [1.] * prev + [1. if i < 2 else 4.]
+            assert mx.array_equal(values, -keys).item()
+        for leaf in cache[0].caches:
+            assert leaf.offset == 2 + prev + 1
+            assert leaf.keys_and_values()[0][0, 0, :, 0].tolist() == [2., 2.] + [1.] * (prev + 1)
 """, site)
 
 
