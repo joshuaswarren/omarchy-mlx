@@ -18,32 +18,52 @@ def site(tmp_path_factory):
 
 @pytest.fixture(scope="module")
 def api(site):
+    # Stand in for mlx.utils on the nested tuples of packed planes.
+    def tree_map(fn, tree):
+        if isinstance(tree, tuple):
+            return tuple(tree_map(fn, child) for child in tree)
+        return fn(tree)
+
     path = site / "models/cache.py"
     names = {"_BaseCache", "RotatingKVCache", "RotatingQuantizedKVCache", "CacheList"}
     module = ast.parse("from __future__ import annotations\n")
     module.body.extend(n for n in ast.parse(path.read_text()).body
                        if getattr(n, "name", None) in names)
-    ns = {}
+    ns = {"tree_map": tree_map}
     exec(compile(module, str(path), "exec"), ns)
     return NS(**ns)
 
 
+class Plane:
+    def __init__(self, rows):
+        self.rows = rows
+        self.shape = (1, 2, len(rows), 1)
+
+    def __getitem__(self, index):
+        return Plane(self.rows[index[-2]])
+
+
 @pytest.mark.parametrize("bits", [4, 8])
 @pytest.mark.parametrize("nested", [False, True])
-@pytest.mark.parametrize("offset, cursor", [(0, 0), (8, 8), (23, 5)])
+@pytest.mark.parametrize("offset, cursor", [(0, 0), (5, 5), (8, 8), (23, 5)])
 def test_restore_window(api, bits, nested, offset, cursor):
     layer = api.RotatingQuantizedKVCache(8, keep=2, group_size=32, bits=bits)
     layer.offset, layer._idx = offset, cursor
     if offset:
-        layer.keys = tuple(NS(shape=(1, 2, 8, 1), plane=i) for i in range(3))
-        layer.values = tuple(NS(shape=(1, 2, 8, 1), plane=-i) for i in range(3))
+        layer.keys = tuple(Plane(range(i, i + 8)) for i in (0, 10, 20))
+        layer.values = tuple(Plane(range(i, i + 8)) for i in (30, 40, 50))
     outer = api.CacheList(api.CacheList(layer)) if nested else layer
     restored = type(outer).from_state(outer.state)
     if nested:
         restored = restored[0][0]
     assert restored.meta_state == layer.meta_state
     assert restored.size() == min(offset, 8)
-    assert (restored.keys, restored.values) == (layer.keys, layer.values)
+    if offset:
+        for original, saved in ((layer.keys, restored.keys), (layer.values, restored.values)):
+            assert [p.rows for p in saved] == [p.rows[:offset] for p in original]
+            assert all(len(p.rows) == 8 for p in original)
+    else:
+        assert restored.keys is restored.values is None
 
 
 def test_old_window_without_cursor_requires_rebuilding(api):
