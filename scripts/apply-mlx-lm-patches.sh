@@ -84,6 +84,7 @@ SERIES_PATCHES=(
   mlx-lm-gated-delta-ops-fallback.patch
   mlx-lm-gdn-lazy-gates.patch
   mlx-lm-qwen4-split-prefix.patch
+  mlx-lm-batch-sampler-plan.patch
   mlx-lm-greedy-prune.patch
   mlx-lm-qwen35-qk-scaled.patch
   mlx-lm-qwen35-gdn-conv.patch
@@ -423,6 +424,20 @@ else
   apply mlx-lm-kv-host-offset-default.patch ""
   echo "kv-maskless/rotkv-maskless: 0.32 series only; skipped on $SERIES"
   echo "rotkv-host-offset/gemma4-rope-offset: 0.32 series only; skipped on $SERIES"
+fi
+# GenerationBatch (BatchGenerator / oMLX serve) rebuilds its sampler dispatch
+# on every decode step: the fallback substitution list comprehension, the
+# all-identities shared-sampler scan and the any-processors scan. The plan is
+# derived once at construction and after every membership change (extend,
+# filter) instead; _step uses it. Identity semantics (`is`), fallback
+# substitution and the mixed per-row concatenate route are unchanged, so
+# sampled tokens are identical. 0.32 series only (no GenerationBatch on
+# 0.31.3). The greedy-head patcher and the batch-logprob-rows patch keep
+# applying on top: their hunks anchor on regions this patch leaves alone.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-batch-sampler-plan.patch
+else
+  echo "batch-sampler-plan: 0.32 series only (no GenerationBatch); skipped on $SERIES"
 fi
 apply mlx-lm-greedy-prune.patch
 # Greedy GenerationBatch steps (BatchGenerator / oMLX) can take the pruned

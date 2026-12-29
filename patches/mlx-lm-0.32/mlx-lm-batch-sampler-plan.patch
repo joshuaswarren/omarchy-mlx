@@ -1,0 +1,108 @@
+# mlx-omarchy original, not an upstream backport: nothing to drop at an mlx-lm pin.
+# mlx-lm is MIT licensed; this patch changes no upstream license or notice.
+#
+# GenerationBatch._step (mlx-lm BatchGenerator, the oMLX serve path) rebuilds
+# its sampler dispatch on every decode step: the fallback-substitution list
+# comprehension, the all-identities shared-sampler scan and the
+# any-processors scan run per token even though batch membership only changes
+# at construction, extend and filter. The new _replan derives the plan at
+# exactly those points and the step reads it. Identity semantics (`is`), the
+# fallback substitution and the mixed per-row concatenate route are
+# unchanged, so sampled tokens are identical. Composes with
+# patch-mlx-lm-batch-greedy-head.py and the batch-logprob-rows rewrite: their
+# hunks anchor on regions this patch leaves alone (the _step head, the extend
+# tail, the async/eval endings). 0.32 series only (no GenerationBatch on
+# 0.31.3).
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -1311,6 +1311,10 @@
+         if self.logits_processors and len(self.logits_processors) != len(self.uids):
+             raise ValueError("Insufficient number of logits_processors provided")
+
++        # mlx-omarchy: derive the decode-step dispatch plan once here (and
++        # after every membership change below) instead of on every token.
++        self._replan()
++
+         self._current_tokens = None
+         self._current_logprobs = []
+         self._next_tokens = inputs
+@@ -1325,6 +1329,24 @@
+     def __len__(self):
+         return len(self.uids)
+
++    def _replan(self):
++        """mlx-omarchy: the decode-step dispatch plan, derived once.
++
++        Resolves the per-row samplers (fallback substitution included), picks
++        the shared-vs-per-row route the way the step used to re-derive it on
++        every token (an `is` identity scan), and records whether any row has
++        logits processors. Refreshed at construction and on membership
++        changes (extend, filter).
++        """
++        samplers = [
++            self.fallback_sampler if s is None else s
++            for s in (self.samplers or [None] * len(self.uids))
++        ]
++        self._plan_samplers = samplers
++        self._plan_shared = not samplers or all(s is samplers[0] for s in samplers)
++        self._plan_sampler = samplers[0] if samplers else self.fallback_sampler
++        self._plan_processors = any(self.logits_processors)
++
+     def extend(self, batch):
+         """Extend this batch with another generation batch."""
+         self.uids.extend(batch.uids)
+@@ -1348,6 +1370,9 @@
+         elif batch._next_tokens is not None:
+             self._next_tokens = mx.concatenate([self._next_tokens, batch._next_tokens])
+             self._next_logprobs.extend(batch._next_logprobs)
++        # mlx-omarchy: samplers and logits_processors are merged above, so the
++        # plan is refreshed here; the membership lines below do not feed it.
++        self._replan()
+         self._token_context.extend(batch._token_context)
+         self._num_tokens.extend(batch._num_tokens)
+         self._matchers.extend(batch._matchers)
+@@ -1369,7 +1394,7 @@
+
+         # Logits processors
+         token_context = []
+-        if any(self.logits_processors):
++        if self._plan_processors:
+             processed_logits = []
+             for e in range(len(self.uids)):
+                 sample_logits = logits[e : e + 1]
+@@ -1386,16 +1411,17 @@
+         # Normalize the logits
+         logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+
+-        # One batched call when the batch shares a sampler.
+-        samplers = [
+-            self.fallback_sampler if s is None else s
+-            for s in (self.samplers or [None] * len(self.uids))
+-        ]
+-        if not samplers or all(s is samplers[0] for s in samplers):
+-            sampled = (samplers[0] if samplers else self.fallback_sampler)(logprobs)
++        # One batched call when the batch shares a sampler. mlx-omarchy: the
++        # resolved samplers and the shared-vs-per-row decision are the plan
++        # built at construction and membership change (_replan); the `is`
++        # identity semantics, the fallback substitution and the mixed per-row
++        # route are unchanged.
++        if self._plan_shared:
++            sampled = self._plan_sampler(logprobs)
+         else:
+             sampled = mx.concatenate(
+-                [s(logprobs[e : e + 1]) for e, s in enumerate(samplers)], axis=0
++                [s(logprobs[e : e + 1]) for e, s in enumerate(self._plan_samplers)],
++                axis=0,
+             )
+
+         # Assign the next step to member variables and start computing it
+@@ -1429,6 +1455,9 @@
+         self.logits_processors = [self.logits_processors[idx] for idx in keep]
+         self.max_tokens = [self.max_tokens[idx] for idx in keep]
+         self.stop_sequences = [self.stop_sequences[idx] for idx in keep]
++        # mlx-omarchy: the kept samplers and logits_processors are final here;
++        # refresh the plan for the shrunken batch.
++        self._replan()
+
+         self._next_tokens = self._next_tokens[keep] if keep else None
+         self._next_logprobs = [self._next_logprobs[idx] for idx in keep]
