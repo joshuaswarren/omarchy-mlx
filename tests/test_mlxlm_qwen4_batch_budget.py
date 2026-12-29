@@ -142,7 +142,7 @@ def run_worker(source, budget, requests, *, inject_oom=False):
               _make_sampler=lambda *a: None, _make_logits_processors=lambda *a: None,
               _format_top_logprobs=lambda *a: [], _Qwen4BatchBudget=budget)
     cls = extract(source, "ResponseGenerator",
-                  {"_generate", "cli_args", "_fail_batch", "_effective_kv_bits"}, ns)
+                  {"_generate", "cli_args", "_fail_batch", "_effective_kv_bits", "_fetch_prompt_cache"}, ns)
     worker = cls()
     worker.model_provider, worker.prompt_cache = provider, lru
     worker._is_distributed = worker._stop = False
