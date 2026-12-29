@@ -20,6 +20,7 @@ import ast
 import gc
 import importlib
 import logging
+import os
 import shutil
 import sys
 from collections import deque
@@ -434,6 +435,8 @@ def _run_four_way_worker(server_source, cache_mod, *, max_size=10, prompt_cache_
             decode_concurrency=4,
             prompt_concurrency=4,
             prefill_step_size=512,
+            kv_group_size=64,
+            quantized_kv_start=0,
             prompt_cache_bytes=prompt_cache_bytes,
         ),
     )
@@ -452,8 +455,10 @@ def _run_four_way_worker(server_source, cache_mod, *, max_size=10, prompt_cache_
         "_format_top_logprobs": lambda *a: (),
         "_LOGPROB_READ_FORCED": False,
         "gc": gc,
+        "os": os,
     }
-    cls = extract(server_source, "ResponseGenerator", {"_generate", "cli_args", "_fail_batch"}, namespace)
+    methods = {"_generate", "cli_args", "_fail_batch", "_effective_kv_bits", "_fetch_prompt_cache"}
+    cls = extract(server_source, "ResponseGenerator", methods, namespace)
     worker = cls()
     worker.model_provider = provider
     worker.prompt_cache = lru
