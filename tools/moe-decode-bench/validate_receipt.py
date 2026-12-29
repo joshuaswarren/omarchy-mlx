@@ -86,9 +86,11 @@ def validate(receipt: Any, *, require_m_series: bool, min_tool_pass: float,
         errors.append("provenance.harness_commit is missing")
 
     env = receipt.get("env")
-    if not isinstance(env, dict):
-        errors.append("env block is missing")
-    else:
+    # The env block is checked against its declared shape on any host
+    # (undeclared keys, wrong value shapes), then the M-series rule and
+    # the own-host-name tripwire run on top.
+    errors += mdb.validate_env_shape(env)
+    if isinstance(env, dict):
         if require_m_series:
             reasons = mdb.is_m_series(env.get("system", ""), env.get("machine", ""),
                                       env.get("chip", ""))
@@ -96,8 +98,6 @@ def validate(receipt: Any, *, require_m_series: bool, min_tool_pass: float,
                 errors.append("--require-m-series: " + "; ".join(reasons))
         if not env.get("mlx"):
             errors.append("env.mlx version is missing")
-        if not env.get("device"):
-            errors.append("env.device is missing")
 
     fixture = receipt.get("fixture")
     if not isinstance(fixture, dict) or fixture.get("kind") != "sparse-moe-fixture" \
@@ -125,8 +125,10 @@ def _good_receipt() -> dict[str, Any]:
                        "cases": [{"tool": "t", "pass": True, "violations": [],
                                   "decode_tok_s": 90.0}]},
         "provenance": {"verified": "match", "harness_commit": "abc1234"},
-        "env": {"system": "Darwin", "machine": "arm64", "chip": "Apple M1",
-                "mlx": "0.31.2", "device": "Device(gpu, 0)"},
+        "env": {"platform": "macOS-15.8.3-arm64-arm-64bit", "system": "Darwin",
+                "machine": "arm64", "chip": "Apple M1 (Virtual)", "python": "3.11.9",
+                "mlx": "0.32.4", "mlx_lm": "0.31.3", "device": "Device(gpu, 0)",
+                "load1": 1.5},
         "fixture": {"kind": "sparse-moe-fixture", "experts": 32, "top_k": 4},
     }
 
@@ -169,6 +171,15 @@ def self_test() -> int:
           "dropped rounds rejected")
     check(any("host name" in e for e in broken(lambda r: r["env"].__setitem__("chip", "leak-" + __import__("socket").gethostname()))),
           "host name leak rejected")
+    # an undeclared key is rejected on any host, whatever its value
+    check(any("undeclared keys ['host']" in e for e in broken(lambda r: r["env"].__setitem__("host", "some-other-machine"))),
+          "undeclared env key rejected")
+    check(any("undeclared keys" in e for e in broken(lambda r: r["env"].__setitem__("hostname", "x"))),
+          "hostname key rejected")
+    check(any("must be one of" in e for e in broken(lambda r: r["env"].__setitem__("system", "darwin"))),
+          "wrong env.system rejected")
+    check(any("version string" in e for e in broken(lambda r: r["env"].__setitem__("mlx", "lab-box"))),
+          "non-version env.mlx rejected")
     check(validate("not a dict", **kw) == ["receipt is not a JSON object"], "non-object rejected")
 
     if failures:

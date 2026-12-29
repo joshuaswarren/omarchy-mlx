@@ -53,6 +53,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import resource
 import statistics
 import subprocess
@@ -75,6 +76,14 @@ ENGINE = "moe_decode_bench"
 REQUIRED_FIELDS = ("ttft_ms", "decode_tok_s", "peak_vram_bytes",
                    "peak_ram_bytes", "tool_call_pass_rate")
 TOOL_PARSER = "mlx_lm.tool_parsers.json_tools"
+# The receipt's env block is an allowlist: the validator rejects any other
+# key on any host, so a host name cannot ride in under a new field.
+ENV_KEYS = frozenset({"platform", "system", "machine", "chip", "python", "mlx",
+                      "mlx_lm", "device", "load1"})
+ENV_SYSTEMS = frozenset({"Darwin", "Linux", "Windows"})
+ENV_MACHINES = frozenset({"arm64", "aarch64", "x86_64", "amd64"})
+_VERSION = re.compile(r"\d+(\.\d+)+[A-Za-z0-9.+]*")
+_DEVICE = re.compile(r"Device\([a-z]+, ?\d+\)|gpu|cpu")
 
 
 # ---------------------------------------------------------------------------
@@ -414,6 +423,47 @@ def redaction_errors(receipt: dict[str, Any], hostname: str) -> list[str]:
     return []
 
 
+def validate_env_shape(env: Any) -> list[str]:
+    """The env block must be exactly the allowlisted shape.
+
+    Checked structurally, so it holds on any host (not only the one that
+    produced the receipt): an undeclared key is rejected, and every
+    declared key must carry a value of its declared shape.
+    """
+    errors: list[str] = []
+    if not isinstance(env, dict):
+        return ["env block is missing"]
+    extra = sorted(set(env) - ENV_KEYS)
+    if extra:
+        errors.append(f"env carries undeclared keys {extra}")
+    missing = sorted(ENV_KEYS - set(env))
+    if missing:
+        errors.append(f"env is missing keys {missing}")
+    for key in ("platform", "chip"):
+        v = env.get(key)
+        if not isinstance(v, str) or not v.strip() or len(v) > 120:
+            errors.append(f"env.{key} must be a non-empty string under 120 chars")
+    if env.get("system") not in ENV_SYSTEMS:
+        errors.append(f"env.system must be one of {sorted(ENV_SYSTEMS)}")
+    if env.get("machine") not in ENV_MACHINES:
+        errors.append(f"env.machine must be one of {sorted(ENV_MACHINES)}")
+    py = env.get("python")
+    if not isinstance(py, str) or not re.fullmatch(r"\d+\.\d+(\.\d+)?", py):
+        errors.append("env.python must be a version string")
+    for key in ("mlx", "mlx_lm"):
+        v = env.get(key)
+        if v is not None and (not isinstance(v, str) or not _VERSION.fullmatch(v)):
+            errors.append(f"env.{key} must be a version string or null")
+    dev = env.get("device")
+    if not isinstance(dev, str) or not _DEVICE.fullmatch(dev):
+        errors.append("env.device must look like Device(gpu, 0), gpu or cpu")
+    load = env.get("load1")
+    if load is not None and (isinstance(load, bool) or not isinstance(load, (int, float))
+                             or load < 0):
+        errors.append("env.load1 must be a non-negative number or null")
+    return errors
+
+
 # ---------------------------------------------------------------------------
 # Self-test with stubs
 # ---------------------------------------------------------------------------
@@ -626,6 +676,15 @@ def self_test() -> int:
     check(receipt["memory"] is memory, "memory block travels unchanged")
     check(len(receipt["decode"]["all"]) == 2, "every timed decode rate is kept")
 
+    # the env block is an allowlist, checked on any host
+    env = {"platform": "macOS-15.8.3-arm64-arm-64bit", "system": "Darwin", "machine": "arm64",
+           "chip": "Apple M1 (Virtual)", "python": "3.11.9", "mlx": "0.32.4",
+           "mlx_lm": "0.31.3", "device": "Device(gpu, 0)", "load1": 1.5}
+    check(validate_env_shape(env) == [], "a full env block passes its shape")
+    check(validate_env_shape({**env, "host": "other-machine"}) == [
+        "env carries undeclared keys ['host']"], "an undeclared env key is rejected")
+    check(validate_env_shape({**env, "system": "darwin"}) != [], "a wrong env shape is rejected")
+
     # M-series check is by name
     check(is_m_series("Darwin", "arm64", "Apple M1") == [], "M1 is M-series")
     check(is_m_series("Darwin", "arm64", "Apple M4 Pro") == [], "M4 Pro is M-series")
@@ -739,7 +798,7 @@ def _live(args: argparse.Namespace) -> int:
         prompt={"tokens": len(prompt_ids), "sha256": ids_digest(prompt_ids),
                 "text_sha256": hashlib.sha256(prompt_text.encode()).hexdigest()},
         provenance=prov, env=env)
-    errors = validate_receipt_shape(receipt)
+    errors = validate_receipt_shape(receipt) + validate_env_shape(env)
     import socket  # noqa: PLC0415
     errors += redaction_errors(receipt, socket.gethostname())
     if errors:

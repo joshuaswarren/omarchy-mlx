@@ -13,6 +13,7 @@ contracts (pinned length, pass-rate counting, receipt shape), not timings.
 from __future__ import annotations
 
 import json
+import platform
 import socket
 import subprocess
 import sys
@@ -383,12 +384,67 @@ def test_chip_identity_and_env_block_carry_no_host_name():
     host = socket.gethostname()
     chip = mdb.chip_identity(sys.platform, "arm64")
     assert chip and host not in chip
-    # env_block tolerates an mx module without the optional attributes
+    # env_block tolerates an mx module without the optional attributes,
+    # but a block with no device identity fails its own shape (fail closed)
     class _NoDev:
         __version__ = None
     env = mdb.env_block(_NoDev(), system="Linux")
     assert env["system"] == "Linux" and host not in json.dumps(env)
-    assert set(env) >= {"platform", "machine", "chip", "python", "mlx", "device"}
+    assert set(env) == mdb.ENV_KEYS and env["device"] is None
+    assert mdb.validate_env_shape(env) == ["env.device must look like Device(gpu, 0), gpu or cpu"]
+    assert mdb.redaction_errors({"env": env}, host) == []
+    assert mdb.redaction_errors({"env": {**env, "chip": host}}, host)
+
+    class _CpuDev(_NoDev):
+        @staticmethod
+        def default_device():
+            return "Device(cpu, 0)"
+    env = mdb.env_block(_CpuDev(), system="Linux")
+    assert mdb.validate_env_shape(env) == []  # the producer's block is exactly the shape
+    assert env["device"] == "Device(cpu, 0)" and env["mlx"] is None
+    assert env["machine"] == platform.machine() and env["chip"] == mdb.chip_identity("Linux", platform.machine())
+
+
+def test_validate_env_shape_is_an_allowlist_on_any_host():
+    good = {"platform": "macOS-15.8.3-arm64-arm-64bit", "system": "Darwin", "machine": "arm64",
+            "chip": "Apple M1 (Virtual)", "python": "3.11.9", "mlx": "0.32.4",
+            "mlx_lm": "0.31.3", "device": "Device(gpu, 0)", "load1": 1.5}
+    assert mdb.validate_env_shape(good) == []
+    linux = {**good, "platform": "Linux-7.0.14-x86_64-with-glibc2.36", "system": "Linux",
+             "machine": "x86_64", "chip": "x86_64", "device": "Device(cpu, 0)", "mlx_lm": None,
+             "load1": None}
+    assert mdb.validate_env_shape(linux) == []
+    dev = {**good, "device": "gpu", "mlx": "0.32.4.dev202610101808+158fee60"}
+    assert mdb.validate_env_shape(dev) == []
+    assert mdb.validate_env_shape(None) == ["env block is missing"]
+    assert mdb.validate_env_shape("Darwin") == ["env block is missing"]
+    # an undeclared key is rejected whatever its value, on whatever host validates
+    errors = mdb.validate_env_shape({**good, "host": "some-other-machine"})
+    assert errors == ["env carries undeclared keys ['host']"]
+    assert mdb.validate_env_shape({**good, "hostname": "x"}) == [
+        "env carries undeclared keys ['hostname']"]
+    two = mdb.validate_env_shape({**good, "zeta": 1, "alpha": 2})
+    assert two == ["env carries undeclared keys ['alpha', 'zeta']"]
+    missing = mdb.validate_env_shape({k: v for k, v in good.items() if k != "chip"})
+    assert missing == ["env is missing keys ['chip']", "env.chip must be a non-empty string under 120 chars"]
+    for key, value, msg in [
+            ("platform", "", "env.platform must be a non-empty string"),
+            ("chip", "x" * 121, "under 120 chars"),
+            ("system", "darwin", "env.system must be one of"),
+            ("machine", "ARM64", "env.machine must be one of"),
+            ("python", "3", "env.python must be a version string"),
+            ("python", 3.11, "env.python must be a version string"),
+            ("mlx", "lab-box", "env.mlx must be a version string or null"),
+            ("mlx_lm", 0.31, "env.mlx_lm must be a version string or null"),
+            ("device", "Device(gpu, zero)", "env.device must look like"),
+            ("device", "metal", "env.device must look like"),
+            ("load1", -0.1, "env.load1 must be a non-negative number or null"),
+            ("load1", True, "env.load1 must be a non-negative number or null")]:
+        errors = mdb.validate_env_shape({**good, key: value})
+        assert errors and msg in errors[0], (key, value, errors)
+        assert len(errors) == 1, (key, value, errors)
+    # a null mlx_lm and a null load are declared shapes
+    assert mdb.validate_env_shape({**good, "mlx_lm": None, "load1": None}) == []
 
 
 def test_modules_import_without_mlx_even_when_mlx_is_installed():
@@ -462,3 +518,13 @@ def test_validator_gate_rules():
     r = _good_receipt()
     r["decode_tok_s"] = 1.0
     assert any("median" in e for e in vr.validate(r, **kw))
+    # the env allowlist holds in the gate too, on the validating host
+    r = _good_receipt()
+    r["env"]["host"] = "some-other-machine"
+    assert any("undeclared keys ['host']" in e for e in vr.validate(r, **kw))
+    r = _good_receipt()
+    del r["env"]
+    assert any("env block is missing" in e for e in vr.validate(r, **kw))
+    r = _good_receipt()
+    r["env"]["mlx"] = None
+    assert any("env.mlx version is missing" in e for e in vr.validate(r, **kw))

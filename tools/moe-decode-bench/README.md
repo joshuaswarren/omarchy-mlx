@@ -89,8 +89,11 @@ timed round), `ids_sha256` (one digest per timed round) and `first_ids`
 (first eight ids of each round), so greedy identity between two builds is
 decided on the ids; `tool_calls` (per-case pass, violations, tokens,
 timings, ids digest), `memory`, `fixture`, `prompt`, `provenance` and
-`env` (platform, machine, chip, python, mlx, mlx_lm, device, load1). The
-receipt never carries a host name.
+`env`. The env block is an allowlist of nine keys (platform, system,
+machine, chip, python, mlx, mlx_lm, device, load1), each with a declared
+value shape; the harness and the validator both reject an undeclared key
+or a wrong shape, and both refuse the host name of the machine they run
+on. The receipt never carries a host name.
 
 ## Tests
 
