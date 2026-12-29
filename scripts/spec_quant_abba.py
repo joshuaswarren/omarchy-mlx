@@ -128,6 +128,7 @@ def environment():
         "mlx": mx.__version__, "mlx_lm": importlib.metadata.version("mlx-lm"),
         "generate_py_sha256": sha256_file(Path(mlx_lm.__file__).with_name("generate.py")),
         "dflash2_py_sha256": sha256_file(dflash2.__file__),
+        "dflash2_kernels_enabled": getattr(dflash2, "_kernels_enabled", lambda: None)(),
     }
     device = mx.default_device()
     env["device"] = {"type": device.type.name}
