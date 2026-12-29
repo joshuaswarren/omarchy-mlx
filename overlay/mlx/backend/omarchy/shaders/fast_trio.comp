@@ -344,9 +344,7 @@ void main() {
         float(weight_up.values[u + 3u]));
     vec4 sig = round4(1.0 / (1.0 + exp(-gate)));
     vec4 silu = round4(gate * sig);
-    // INTENTIONAL PARITY BREAK: skip the eager path's f16 rounding of silu
-    // before the final multiply. This must fail the FP16 bit-parity gate.
-    vec4 value = round4(gate * sig * up);
+    vec4 value = round4(silu * up);
     if (params.rhs_size != 0u) {
       sigmoid_out.values[o] = float16_t(sig.x);
       sigmoid_out.values[o + 1u] = float16_t(sig.y);
