@@ -665,6 +665,41 @@ it needs a separately configured compatible proxy. Do not assume an
 OpenAI URL alone makes that protocol work. Stop a foreground server with
 Ctrl-C.
 
+### Thermal state and the agent-slot ceiling
+
+The serve samples the SoC once a second and publishes what it decided. `/health`
+carries an `admission` object; with a governor installed the `/v1/models` entry
+carries the same object beside `id`, so a discovery probe reads the live ceiling
+from the model list it already fetches:
+
+```json
+{"state": "throttled", "max_agent_slots": 4, "admitted_slots": 8, "queueing": true}
+```
+
+`state` is `nominal`, `throttled`, or `critical`, from the die headroom the
+sampler computes (`pressure`: 0 at 60 °C, 1 at 95 °C). Nominal is every reading
+at or under the reduction threshold (0.5, 77.5 °C); throttled is above it;
+critical is above 0.95 (93.25 °C, the last stretch before the throttle point). A
+state escalates on the reading alone and de-escalates only after the pressure has
+fallen 0.1 under the boundary it crossed, so a reading on a boundary cannot flap
+it.
+
+`max_agent_slots` is the concurrent agent-slot ceiling that state admits, over
+the decode batch the server was launched with (`admitted_slots`): nominal keeps
+the whole batch, throttled keeps half (the same cut the batch governor applies),
+critical admits one slot. It is never zero while the server answers, never over
+the admitted batch, and `null` when nothing is governed (no governor, no admitted
+batch, or a distributed server, which the loop leaves as launched). The decode
+batch the loop applies is this same number, so the published ceiling is exactly
+the enforced one; the prefill batch and chunk keep the governor's half-cut. A
+consumer that only wants the number reads `admission` from either document; it
+does not have to know which endpoints exist.
+
+This is an advertisement of the thermal cut the server applies, not a promise
+about a real die: the states are pinned by unit tests with scripted readings
+(`tests/test_serve_thermal_slots.py`), and no Apple Silicon run has driven them
+under real pressure yet.
+
 ### Interactive priority for dedicated MLX-LM workers
 
 On the patched MLX-LM 0.31.3 server, `--interactive-priority` replaces native

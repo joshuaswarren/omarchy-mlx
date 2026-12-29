@@ -530,7 +530,7 @@ def _ttft_trace(event: str, **fields) -> None:
     print("[ttft] " + json.dumps(fields), flush=True)
 
 
-def loaded_models_payload(model_ref: str) -> dict:
+def loaded_models_payload(model_ref: str, admission: dict | None = None) -> dict:
     """The OpenAI-compatible /v1/models payload: the LOADED model only.
 
     Upstream handle_models_request scans the whole HF cache and appends the
@@ -539,14 +539,20 @@ def loaded_models_payload(model_ref: str) -> dict:
     was newer. Clients read data[0].id, so the served model must be the
     only entry. Upstream's /v1/models/<repo_id> filter path still falls
     through to the cache scan; only the bare route is overridden.
-    """
+
+    ``admission`` (from ``_admission_block``) rides on the single entry when
+    the route passes it, so an admission consumer that already fetches
+    ``/v1/models`` reads the live agent-slot ceiling without a second
+    request. The key is omitted when no block is passed, so the base
+    payload is unchanged."""
     ref = model_ref or "unknown"
     p = Path(ref)
     if p.exists():
         ref = str(p.resolve())
-    return {"object": "list",
-            "data": [{"id": ref, "object": "model",
-                      "created": int(time.time())}]}
+    entry = {"id": ref, "object": "model", "created": int(time.time())}
+    if admission is not None:
+        entry["admission"] = admission
+    return {"object": "list", "data": [entry]}
 
 
 
@@ -738,26 +744,57 @@ def install_thermal_governor(server_module):
     return governor
 
 
+def _admission_block(governor, response_generator, decision=None, sample=None) -> dict:
+    """The admission interface: the governor's state and the concurrent
+    agent-slot ceiling it admits, for an admission probe to read.
+
+    ``decision`` is the governor's current decision when the caller already
+    took a turn (``/health`` does); otherwise the block is read without
+    sensing, so a probe that polls faster than ``SAMPLE_INTERVAL_S`` never
+    costs a sensor read. Nothing is governed when the governor is off, the
+    server is a stub, or the loop left a distributed server as launched:
+    then the state is the one the reading implies and the ceiling is None —
+    no thermal cut is being enforced, and no consumer may read a number
+    that is not applied."""
+    if governor is not None and not getattr(response_generator, "_is_distributed", False):
+        if decision is None:
+            return dict(governor.admission())
+        return {"state": decision.state,
+                "max_agent_slots": decision.max_agent_slots,
+                "admitted_slots": decision.admitted_slots,
+                "queueing": decision.queueing}
+    thermal = _thermal()
+    # The caller may already hold the reading (bare /health samples once).
+    if sample is None:
+        sample = thermal.read_sample()
+    return {"state": thermal.governor_state(sample.pressure),
+            "max_agent_slots": None, "admitted_slots": None, "queueing": False}
+
+
 def _health_thermal(governor, response_generator) -> dict:
     """The thermal block of /health: the reading, the chunk the loop runs,
     and under the governor the batch sizes and the requests it holds.
     Without the governor (off, a stub server, or a distributed server,
     which it leaves as launched) the reading is bare and nothing is
     governed. Under it every size is the governor's current decision, which
-    the generation thread applies on its next turn."""
+    the generation thread applies on its next turn. The governor state and
+    the agent-slot ceiling ride along as the admission block."""
     cli = getattr(response_generator, "cli_args", None)
     step = getattr(cli, "prefill_step_size", None)
     if governor is None or getattr(response_generator, "_is_distributed", False):
-        return {"thermal": dataclasses.asdict(_thermal().read_sample()),
+        sample = _thermal().read_sample()
+        return {"thermal": dataclasses.asdict(sample),
                 "prefill_step": step, "batch_size": None, "prefill_batch_size": None,
-                "queueing": False, "queued": 0}
+                "queueing": False, "queued": 0,
+                "admission": _admission_block(governor, response_generator, sample=sample)}
     decision = governor.observe()
     return {"thermal": dataclasses.asdict(decision.sample),
             "prefill_step": step if decision.prefill_step is None else decision.prefill_step,
             "batch_size": decision.batch_size,
             "prefill_batch_size": decision.prefill_batch_size,
             "queueing": decision.queueing,
-            "queued": len(getattr(response_generator, "_omarchy_held", ()))}
+            "queued": len(getattr(response_generator, "_omarchy_held", ())),
+            "admission": _admission_block(governor, response_generator, decision)}
 
 
 def install_health_route(server_module, governor=None) -> None:
@@ -776,7 +813,9 @@ def install_health_route(server_module, governor=None) -> None:
 
     With the thermal governor the thermal block is its current decision:
     the reading (never older than SAMPLE_INTERVAL_S), the batch sizes and
-    the requests it holds."""
+    the requests it holds. The `admission` object names the governor state
+    (nominal / throttled / critical) and the concurrent agent-slot ceiling
+    it admits."""
     import threading as _threading
     from collections import deque as _deque
 
@@ -874,6 +913,9 @@ def install_health_route(server_module, governor=None) -> None:
                         "prefill_batch_size": thermal_block["prefill_batch_size"],
                         "queueing": thermal_block["queueing"],
                         "queued": thermal_block["queued"],
+                        # The admission interface: state + agent-slot
+                        # ceiling, the shape a discovery probe reads.
+                        "admission": thermal_block["admission"],
                     }
                     raw = json.dumps(payload).encode("utf-8")
                     self._set_completion_headers(200)
@@ -903,11 +945,15 @@ def install_health_route(server_module, governor=None) -> None:
     server_module._run_http_server = run_with_health
 
 
-def install_models_route(server_module) -> None:
+def install_models_route(server_module, governor=None) -> None:
     """Answer GET /v1/models with the loaded model; wrap, not replace, the
     incoming handler class so this composes with the yield gate in any
     install order. A stub server without the HTTP surface skips the route
-    (same tolerance as the yield gate)."""
+    (same tolerance as the yield gate).
+
+    With a ``governor`` the entry carries the admission block (state and
+    agent-slot ceiling) beside ``id``, so a discovery probe reads the live
+    ceiling from the model list. Without one the payload is unchanged."""
     original_run = getattr(server_module, "_run_http_server", None)
     if not callable(original_run):
         print("warning: no _run_http_server surface; loaded-model /v1/models "
@@ -931,7 +977,9 @@ def install_models_route(server_module) -> None:
                     model_name = (getattr(self, "alias", "")
                                   or self.response_generator.cli_args.model)
                     raw = json.dumps(loaded_models_payload(
-                        model_name)).encode("utf-8")
+                        model_name,
+                        _admission_block(governor, self.response_generator)
+                        if governor is not None else None)).encode("utf-8")
                     # Upstream answers through _set_completion_headers, which
                     # adds the CORS headers; bypassing it dropped them and
                     # broke cross-origin browser clients (w86 review).
@@ -1598,7 +1646,7 @@ def main() -> None:
               file=sys.stderr)
     # The route installs LAST so the gate's _run_http_server signature
     # guard above still inspects the original upstream function.
-    install_models_route(server_module)
+    install_models_route(server_module, governor)
     install_ready_weights(server_module)
     install_health_route(server_module, governor)
     probe_wanted = os.environ.get(PROBE_ENV) == "1"
