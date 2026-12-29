@@ -17,7 +17,7 @@ Two fast paths, then fallbacks (same shape as upstream):
 - anything else, or mixed sampler kinds: the existing per-row functions.
 
 Draft densities q may be sparse (SparseDraftQ, possibly of different widths
-in one batch), dense, or a mix. Greedy requests are not touched.
+in one batch), dense, or a mix. Greedy verification uses a separate batched argmax.
 
 Sampler duck-typing: the fast paths key off omlx sampler attributes
 (_mtp_sampling_logits for the nucleus path, _mtp_sampling_density for the
@@ -34,6 +34,27 @@ import math
 from typing import List
 
 import mlx.core as mx
+
+
+def verify_greedy(proposal, logits, *, reject_nan=False):
+    """Return (accepted draft count, next token) from one target forward.
+
+    The first proposal token is authoritative, and row i predicts token
+    i + 1. Read back all target IDs together instead of synchronizing once
+    per accepted position. Fused callers can check for contaminated target
+    rows in the same evaluation; None tells them to discard the forward.
+    """
+    ids = mx.argmax(logits, axis=-1)
+    if reject_nan:
+        invalid = mx.isnan(logits).any()
+        mx.eval(ids, invalid)
+        if invalid.item():
+            return None
+    target = ids.tolist()
+    for j, token in enumerate(proposal[1:]):
+        if token != target[j]:
+            return j, target[j]
+    return len(proposal) - 1, target[-1]
 
 
 # --- plain-MLX sampling helpers (no Metal kernels) ---
