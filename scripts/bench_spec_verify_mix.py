@@ -121,7 +121,7 @@ def main(argv=None):
                 mx.eval(out[0])  # eval every iter — lazy graphs don't run otherwise
             elapsed[arm].append(time.perf_counter() - start)
             check_same(f"arm{arm}", want, out)
-    before, after = (statistics := median)(elapsed[0]), median(elapsed[1])
+    before, after = median(elapsed[0]), median(elapsed[1])
     print(f"{args.batch} mixed rows (top-k + nucleus + dense) x {args.iters} iters; "
           f"{args.rounds} ABBA blocks; packet shape/row order/flags identical.\n")
     print("| Path | Median s | vs baseline |")
