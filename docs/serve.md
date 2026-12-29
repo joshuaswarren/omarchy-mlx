@@ -569,7 +569,7 @@ The warm cache is the downloaded-weights cache under the Hugging Face hub direct
 
 Policy (implemented once, in `serve/mlx_omarchy_serve/warm_cache.py`):
 
-- Eviction runs only at a would-be DISK refusal for a new download, inside `cmd_serve` before the refusal is printed — never proactively, and never for memory admission. The memory gate stays conservative and refuses instead of evicting (a memory-driven eviction could kill a model another lane is about to use).
+- When the disk lacks space for a new download, the approval prompt warns that unpinned models may be evicted. After approval, the CLI checks the snapshot and free space again. If the disk filled up after a plan that showed enough room, run the command again to review the new plan. A memory refusal leaves the cache intact.
 - All-or-nothing: the plan must free at least the download's disk need, or NOTHING is deleted — a doomed download never destroys the cache for zero benefit. The refusal still names the pins file so the operator can see what was protected and either pin less or free space by hand.
 - Order: least-recently-used first, where recency is the newest file mtime inside the model's cache directory.
 - Protected: (1) repo ids in the pins file — `warm-cache-pins` under the data root (`$MLX_OMARCHY_HOME`, default `~/.local/share/mlx-omarchy/`), one repo id per line, `#` comments; empty or absent means everything cached is evictable; (2) the repo being downloaded; (3) every repo any active serve reservation mentions (resident services' files are never removed underneath them). An unreadable reservation store fails closed: nothing is evicted.
@@ -579,7 +579,7 @@ Policy (implemented once, in `serve/mlx_omarchy_serve/warm_cache.py`):
 ## Offline operation
 
 After the runtime and model artifacts are prepared, `--offline` or `MLX_OMARCHY_OFFLINE=1` disables catalog refresh and model downloads.
-The CLI uses cached or bundled catalog data and checks local snapshot completeness before serving.
+The CLI uses cached or bundled catalog data and checks local snapshot completeness before serving. A complete cached snapshot needs no download space. Offline runs leave the warm cache intact.
 A missing model produces a refusal, not an attempted download.
 This does not make the installer offline: Python dependencies, converted Laya files, and every other required artifact must already exist.
 

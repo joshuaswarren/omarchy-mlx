@@ -222,6 +222,7 @@ class Resolved:
         self.local_path = local_path
         self.repo = repo
         self.revision = revision
+        self.snapshot: Path | None = None
         # named_explicitly is "the user named this target", not "a target
         # exists": the auto-pick path fills target with the chosen entry id
         # (the budget needs the id) but the user named nothing, so it must
@@ -509,15 +510,19 @@ def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
                      f"(scratch {budget.prefill_scratch_bytes(prefill_step, context_tokens) / (1024**2):.0f} MiB in margin)")
     disk_ok = True
     need = disk_need_bytes(resolved) if resolved.local_path is None else None
-    if need is not None:
+    if need is not None and resolved.snapshot is not None:
+        lines.append("disk:         complete snapshot cached; no download space needed")
+    elif need is not None:
         ok, free, where = budget.disk_check(need, hf_cache_dir())
         disk_ok = ok
         lines.append(f"disk:         need {need / GiB:.2f} GiB, {free / GiB:.2f} GiB free at {where}"
                      + ("" if ok else "  -> INSUFFICIENT"))
     admission = budget.admit(est.total, home)
     lines.extend("mem:          " + stripped for stripped in (ln.strip() for ln in admission.lines))
-    lines.append("verdict:      " + ("FITS" if admission.fits and disk_ok else
-                                  "DOES NOT FIT — refusing (no swap/OOM gambles)"))
+    verdict = "FITS" if disk_ok else "insufficient free space for a new download"
+    if not admission.fits:
+        verdict = "DOES NOT FIT — refusing (no swap/OOM gambles)"
+    lines.append("verdict:      " + verdict)
     return lines, admission, disk_ok
 
 
@@ -716,10 +721,17 @@ def _import_huggingface_hub():
     return huggingface_hub
 
 
-def download_snapshot(resolved: Resolved, patterns: list[str] | None = None) -> Path:
+def download_client():
     hub = _import_huggingface_hub()
     if hub is None:
         raise budget.BudgetError("huggingface_hub is not installed in this environment")
+    if getattr(getattr(hub, "constants", None), "HF_HUB_OFFLINE", False) is True:
+        raise budget.BudgetError("Hugging Face Hub is offline and a complete model is not on disk")
+    return hub
+
+
+def download_snapshot(resolved: Resolved, patterns: list[str] | None = None) -> Path:
+    hub = download_client()
     return Path(
         hub.snapshot_download(repo_id=resolved.repo, revision=resolved.revision,
                               cache_dir=hf_cache_dir(),
@@ -978,6 +990,10 @@ def do_plan(args, cat, home) -> tuple[Resolved, list[str], budget.Admission | No
             "--prompt-cache-size applies only to the mlx-lm backend"
         )
     patterns = download_patterns_for(resolved.entry)
+    # Only a cache miss needs room for a download. Reuse this local-only
+    # completeness check when serving so both decisions use the same snapshot.
+    if resolved.entry is not None:
+        resolved.snapshot = probe_snapshot(resolved, patterns)
     lines, admission, disk_ok = plan_lines(
         resolved, context, backend, module, args.host, args.port,
         args.weights_gib if args.weights_gib else None, home,
@@ -1371,23 +1387,12 @@ def warm_cache_gate(resolved, admission, disk_ok: bool,
 def cmd_serve(args, cat, home) -> int:
     (resolved, lines, admission, disk_ok, backend, module, context,
      patterns) = do_plan(args, cat, home)
-    if (admission is not None and not admission.fits) or not disk_ok:
-        disk_ok, _evicted = warm_cache_gate(resolved, admission, disk_ok, home)
-        if (admission is not None and not admission.fits) or not disk_ok:
-            print("\n".join(lines), file=sys.stderr)
-            if not disk_ok:
-                pins = warm_cache.pins_path(home)
-                print(f"(keep a model warm by adding its repo id to {pins})",
-                      file=sys.stderr)
-            print("\nrefusing: does not fit (memory or disk); nothing was downloaded or started",
-                  file=sys.stderr)
-            return 1
+    if admission is not None and not admission.fits:
+        print("\n".join(lines), file=sys.stderr)
+        return fail("refusing: does not fit (memory or disk); nothing was downloaded or started", 1)
 
     interactive = sys.stdin.isatty()
-    if resolved.entry is not None and patterns is None and download_need_bytes(resolved):
-        warn(f"{resolved.entry['id']} declares no extension.download_patterns; "
-             "the WHOLE repo will download — ensure the disk budget covers it")
-    model_dir = probe_snapshot(resolved, patterns)
+    model_dir = resolved.snapshot if resolved.entry is not None else probe_snapshot(resolved, patterns)
     if model_dir is not None and resolved.local_path is not None \
             and backend == "mlx-lm" and not snapshot_complete(model_dir, patterns):
         return fail(
@@ -1417,14 +1422,37 @@ def cmd_serve(args, cat, home) -> int:
                             f"{resolved.repo}; refusing an un-pinned download", 1)
             resolved.revision = str(sha)
             lines.append(f"revision:     {sha} (resolved pre-approval)")
+        if resolved.entry is not None and patterns is None and download_need_bytes(resolved):
+            warn(f"{resolved.entry['id']} declares no extension.download_patterns; "
+                 "the WHOLE repo will download — ensure the disk budget covers it")
+        if not disk_ok:
+            lines.append("Approving this download may evict unpinned models from the warm cache.")
         if not approve_download(lines, interactive=interactive, assume_yes=args.yes,
                                 explicit_target=resolved.named_explicitly):
             return 1
-        model_dir = download_snapshot(resolved, patterns)
-        if not snapshot_complete(model_dir, patterns):
-            return fail("downloaded snapshot is incomplete (weights, configs, or "
-                        "declared files missing); refusing to launch", 3)
-        print(f"downloaded to {model_dir}")
+        # Another process may have finished the download or used the remaining
+        # space during approval. Evict only if the user saw the warning.
+        need = disk_need_bytes(resolved)
+        if need is not None:
+            model_dir = probe_snapshot(resolved, patterns)
+        if model_dir is None and need is not None and not budget.disk_check(need, hf_cache_dir())[0]:
+            if disk_ok:
+                return fail("free disk space fell during approval. Retry to review the new plan", 1)
+            try:
+                download_client()
+            except budget.BudgetError as exc:
+                return fail(str(exc), 1)
+            fits, _ = warm_cache_gate(resolved, admission, disk_ok, home)
+            if not fits:
+                pins = warm_cache.pins_path(home)
+                print(f"(keep a model warm by adding its repo id to {pins})", file=sys.stderr)
+                return fail("refusing: does not fit (memory or disk); nothing was downloaded or started", 1)
+        if model_dir is None:
+            model_dir = download_snapshot(resolved, patterns)
+            if not snapshot_complete(model_dir, patterns):
+                return fail("downloaded snapshot is incomplete (weights, configs, or "
+                            "declared files missing); refusing to launch", 3)
+            print(f"downloaded to {model_dir}")
     else:
         print("\n".join(lines))
     check_custom_code(model_dir)

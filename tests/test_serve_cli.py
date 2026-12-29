@@ -919,6 +919,9 @@ class ServeLaunchTests(CliTestBase):
     def test_disk_insufficient_blocks_serve(self):
         with unittest.mock.patch.object(serve_cli.subprocess, "Popen",
                                         make_child()), \
+             unittest.mock.patch.object(serve_cli, "_import_huggingface_hub"), \
+             unittest.mock.patch.object(serve_cli, "probe_snapshot", return_value=None), \
+             unittest.mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(self.home / "hub")}), \
              unittest.mock.patch.object(budget, "disk_free", lambda _p: 0):
             code, out, err = self.run_cli(["serve", "test-chat-4b", "--yes"])
         self.assertEqual(code, 1)
@@ -2111,6 +2114,12 @@ if __name__ == "__main__":
 class PullTests(CliTestBase):
     """pull: plan, approve, download; never launch. Safe to run twice."""
 
+    def setUp(self):
+        super().setUp()
+        hub = unittest.mock.patch.dict(os.environ, {"HF_HUB_CACHE": str(self.home / "hub")})
+        hub.start()
+        self.addCleanup(hub.stop)
+
     def complete_dir(self):
         model_dir = Path(self.tmp.name) / "model"
         model_dir.mkdir(exist_ok=True)
@@ -2121,6 +2130,112 @@ class PullTests(CliTestBase):
 
     def no_launch(self, *a, **k):
         raise AssertionError("pull must never start a server")
+
+    def test_cached_model_needs_no_download_space(self):
+        model_dir = self.complete_dir()
+        hub = unittest.mock.Mock()
+        hub.snapshot_download.return_value = model_dir
+        with unittest.mock.patch.object(serve_cli, "_import_huggingface_hub", return_value=hub), \
+             unittest.mock.patch.object(budget, "disk_free", return_value=0), \
+             unittest.mock.patch.object(serve_cli, "warm_cache_gate", return_value=(False, [])) as gate, \
+             unittest.mock.patch.object(serve_cli, "download_snapshot") as download, \
+             unittest.mock.patch.object(serve_cli.subprocess, "Popen", make_child()):
+            for command in ("plan", "pull", "serve"):
+                with self.subTest(command=command):
+                    self.stdout, self.stderr = io.StringIO(), io.StringIO()
+                    code, out, err = self.run_cli([command, "test-chat-4b", "--offline"])
+                    self.assertEqual(code, 0, err)
+                    self.assertIn("FITS", out)
+                    self.assertNotIn("INSUFFICIENT", out)
+                    self.assertTrue(hub.snapshot_download.call_args.kwargs["local_files_only"])
+        gate.assert_not_called()
+        download.assert_not_called()
+
+    def test_unapproved_download_never_evicts(self):
+        with unittest.mock.patch.object(serve_cli, "probe_snapshot", return_value=None), \
+             unittest.mock.patch.object(budget, "disk_free", return_value=0), \
+             unittest.mock.patch.object(serve_cli, "warm_cache_gate", return_value=(False, [])) as gate, \
+             unittest.mock.patch.object(serve_cli.sys.stdin, "isatty", return_value=False), \
+             unittest.mock.patch.object(serve_cli, "download_snapshot") as download:
+            for flags in (["--yes", "--offline"], []):
+                code, _, _ = self.run_cli(["pull", "test-chat-4b", *flags])
+                self.assertEqual(code, 1)
+            with unittest.mock.patch.object(serve_cli.sys.stdin, "isatty", return_value=True), \
+                 unittest.mock.patch("builtins.input", return_value="no"):
+                code, out, _ = self.run_cli(["pull", "test-chat-4b"])
+                self.assertEqual(code, 1)
+                self.assertIn("may evict", out)
+            gate.assert_not_called()
+            download.assert_not_called()
+
+    def test_missing_download_client_never_evicts(self):
+        with unittest.mock.patch.object(serve_cli, "_import_huggingface_hub", return_value=None), \
+             unittest.mock.patch.object(serve_cli.sys.stdin, "isatty", return_value=False), \
+             unittest.mock.patch.object(budget, "disk_free", return_value=0), \
+             unittest.mock.patch.object(serve_cli, "warm_cache_gate", return_value=(False, [])) as gate:
+            code, _, err = self.run_cli(["pull", "test-chat-4b", "--yes"])
+            self.assertEqual(code, 1)
+            gate.assert_not_called()
+            self.assertIn("huggingface_hub", err)
+
+    def test_hub_offline_never_evicts(self):
+        hub = unittest.mock.Mock()
+        hub.constants.HF_HUB_OFFLINE = True
+        with unittest.mock.patch.object(serve_cli, "_import_huggingface_hub", return_value=hub), \
+             unittest.mock.patch.object(serve_cli, "probe_snapshot", return_value=None), \
+             unittest.mock.patch.object(serve_cli.sys.stdin, "isatty", return_value=False), \
+             unittest.mock.patch.object(budget, "disk_free", return_value=0), \
+             unittest.mock.patch.object(serve_cli, "warm_cache_gate", return_value=(False, [])) as gate, \
+             unittest.mock.patch.object(serve_cli, "download_snapshot") as download:
+            code, _, err = self.run_cli(["pull", "test-chat-4b", "--yes"])
+            self.assertEqual(code, 1)
+            gate.assert_not_called()
+            download.assert_not_called()
+            self.assertIn("offline", err)
+
+    def test_approval_without_warning_does_not_authorize_eviction(self):
+        with unittest.mock.patch.object(serve_cli, "probe_snapshot", return_value=None), \
+             unittest.mock.patch.object(serve_cli, "_import_huggingface_hub"), \
+             unittest.mock.patch.object(serve_cli, "approve_download", return_value=True), \
+             unittest.mock.patch.object(budget, "disk_free", side_effect=[9 * GiB, 0]), \
+             unittest.mock.patch.object(serve_cli, "warm_cache_gate", return_value=(False, [])) as gate, \
+             unittest.mock.patch.object(serve_cli, "download_snapshot", return_value=self.complete_dir()) as download:
+            code, _, err = self.run_cli(["pull", "test-chat-4b", "--yes"])
+            self.assertEqual(code, 1)
+            self.assertIn("disk space", err)
+            gate.assert_not_called()
+            download.assert_not_called()
+
+    def test_cache_filled_during_approval_never_evicts(self):
+        with unittest.mock.patch.object(serve_cli, "probe_snapshot", side_effect=[None, self.complete_dir()]), \
+             unittest.mock.patch.object(serve_cli, "_import_huggingface_hub"), \
+             unittest.mock.patch.object(serve_cli, "approve_download", return_value=True), \
+             unittest.mock.patch.object(budget, "disk_free", return_value=9 * GiB), \
+             unittest.mock.patch.object(serve_cli, "warm_cache_gate", return_value=(False, [])) as gate, \
+             unittest.mock.patch.object(serve_cli, "download_snapshot") as download:
+            code, _, err = self.run_cli(["pull", "test-chat-4b", "--yes"])
+            self.assertEqual(code, 0, err)
+            gate.assert_not_called()
+            download.assert_not_called()
+
+    def test_approved_download_evicts_only_if_space_is_still_short(self):
+        model_dir = self.complete_dir()
+        for remaining in (0, 9 * GiB):
+            events = []
+            with self.subTest(remaining=remaining), \
+                 unittest.mock.patch.object(serve_cli, "probe_snapshot", return_value=None), \
+                 unittest.mock.patch.object(serve_cli, "_import_huggingface_hub"), \
+                 unittest.mock.patch.object(budget, "disk_free", side_effect=[0, remaining]), \
+                 unittest.mock.patch.object(serve_cli, "approve_download",
+                                             side_effect=lambda *a, **k: events.append("approve") or True), \
+                 unittest.mock.patch.object(serve_cli, "warm_cache_gate",
+                                             side_effect=lambda *a: events.append("evict") or (True, [])), \
+                 unittest.mock.patch.object(serve_cli, "download_snapshot",
+                                             side_effect=lambda *a: events.append("download") or model_dir):
+                code, _, err = self.run_cli(["pull", "test-chat-4b", "--yes"])
+                self.assertEqual(code, 0, err)
+                expected = ["approve", "download"] if remaining else ["approve", "evict", "download"]
+                self.assertEqual(events, expected)
 
     def test_pull_downloads_and_does_not_launch(self):
         model_dir = self.complete_dir()
