@@ -96,8 +96,8 @@
 -            out = self._sparse_attention(q, keys, values, *selection)
 +            segments = (kv_cache.prefix_keys, kv_cache.prefix_values) if prefix else None
 +            out = self._sparse_attention(q, keys, values, *selection, prefix=segments)
-         else:
-             if selection is not None:
+         elif (
+             selection is not None and S > 1 and kv_cache is not None and not self.training
 @@ -480,8 +509,9 @@
          tok: mx.array,
          valid: mx.array,
