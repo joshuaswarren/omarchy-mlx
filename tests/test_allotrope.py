@@ -14,7 +14,6 @@ try:
     import mlx.core as mx
 
     from omarchy_mlx.allotrope import (
-        TOKENS_PER_BLOCK,
         AllotropeCache,
         Format,
         LayeredCaches,
@@ -54,6 +53,8 @@ class TestPackedSizes(unittest.TestCase):
             self.assertEqual(_packed_sizes((1, 4, 64, 128), mx.bfloat16, Format(Precision.Q4)), (16384, 1024, 1024))
             self.assertEqual(_packed_sizes((1, 4, 64, 128), mx.float32, Format(Precision.Q8)), (32768, 2048, 2048))
 
+
+@unittest.skipUnless(_HAS_MLX, "mlx.core not installed")
 class TestVirtualPageTable(unittest.TestCase):
     def test_layer_clear_preserves_page_order_and_other_layers(self):
         table = VirtualPageTable()
