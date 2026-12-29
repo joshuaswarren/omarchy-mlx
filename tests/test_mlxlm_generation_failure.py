@@ -3,6 +3,7 @@ import ast
 from collections import deque
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import inspect
 import json
 import logging
 from pathlib import Path
@@ -23,9 +24,10 @@ REPO = Path(__file__).resolve().parents[1]
 def server_source(request, tmp_path_factory):
     root = _pristine_venv(tmp_path_factory.mktemp("generation-failure"), request.param)
     series = "patches" if request.param == "0.31.3" else "patches/mlx-lm-0.32"
-    patch = REPO / series / "mlx-lm-generation-failure.patch"
-    subprocess.run(["patch", "--directory", str(root / "lib/python3.11/site-packages"),
-                    "--strip=1", "--fuzz=0", "--quiet"], input=patch.read_bytes(), check=True)
+    for name in ("mlx-lm-generation-failure.patch", "mlx-lm-request-admission.patch"):
+        patch = REPO / series / name
+        subprocess.run(["patch", "--directory", str(root / "lib/python3.11/site-packages"),
+                        "--strip=1", "--fuzz=0", "--quiet"], input=patch.read_bytes(), check=True)
     return root / "lib/python3.11/site-packages/mlx_lm/server.py"
 
 
@@ -305,9 +307,68 @@ def test_batch_failure_beyond_next_keeps_worker_alive(server_source, fail_at):
     assert list(queues[1].queue)[-1] is None
 
 
-def test_stray_runtime_error_is_not_flattened(server_source):
-    """A RuntimeError that is not the generation_failed sentinel must keep its
-    own handling (upstream's generic path), not report generation_failed."""
+@pytest.mark.parametrize("empty", [True, False])
+def test_rejected_request_does_not_break_its_batch(server_source, empty, caplog):
+    first, rejected, last = Queue(), Queue(), Queue()
+    requests = deque([(first, [1], _request_args()),
+                      (rejected, [] if empty else [2], _request_args()),
+                      (last, [3], _request_args()), None])
+    admitted = []
+
+    class Batch:
+        def __init__(self, *args, **kwargs):
+            self.pending = []
+
+        def insert_segments(self, segments, **kwargs):
+            prompt = segments[0][0]
+            assert prompt, "empty tokenization reached insert_segments"
+            if prompt == [2]:
+                raise RuntimeError("private cache allocation detail")
+            admitted.append(prompt)
+            self.pending.append(_done_response(len(admitted), prompt))
+            return [len(admitted)]
+
+        def next(self):
+            responses, self.pending = self.pending, []
+            return [], responses
+
+        def extract_cache(self, ids):
+            return {}
+
+    worker = _worker(server_source, requests, extra_ns={"BatchGenerator": Batch})
+    worker._generate()
+    assert admitted == [[1], [3]]
+    assert first.queue[-1] is None and last.queue[-1] is None
+    # No success context may have reached the HTTP handler before the error.
+    error, = rejected.queue
+    if empty:
+        assert isinstance(error, ValueError) and str(error) == "empty_prompt"
+    else:
+        assert isinstance(error, RuntimeError) and str(error) == "generation_failed"
+        assert "private" not in caplog.text
+
+
+def test_empty_prompt_before_single_generation(server_source):
+    cls = extract(server_source, "ResponseGenerator", {"_serve_single"}, {"logging": logging})
+    worker = cls()
+    worker.model_provider = SimpleNamespace(model=None, tokenizer=None, draft_model=None)
+    worker._tokenize = lambda *args: ([], [[]], ["assistant"], "normal")
+    queue = Queue()
+    args = [(queue, "", _request_args())]
+    if "stream" in inspect.signature(worker._serve_single).parameters:
+        args.append(None)
+    worker._serve_single(*args)
+    error, = queue.queue
+    assert isinstance(error, ValueError) and str(error) == "empty_prompt"
+
+
+@pytest.mark.parametrize("error, status", [
+    (ValueError("empty_prompt"), 400),
+    (ValueError("model not found"), 404),
+    (RuntimeError("kv cache shape mismatch"), 404),
+])
+def test_http_error_before_generation(server_source, error, status):
+    """Only tokenless prompts change status. Keep upstream's other errors intact."""
     namespace = {"logging": logging, "json": json,
                  "GenerationArguments": SimpleNamespace, "ModelDescription": SimpleNamespace,
                  "SamplingArguments": SimpleNamespace, "LogitsProcessorArguments": SimpleNamespace,
@@ -317,7 +378,7 @@ def test_stray_runtime_error_is_not_flattened(server_source):
                           text_sm=SimpleNamespace(make_state=lambda state: None), stop=lambda: None)
 
     def generate(*args, **kwargs):
-        raise RuntimeError("kv cache shape mismatch")
+        raise error
 
     class Handler(cls, BaseHTTPRequestHandler):
         def do_POST(self):
@@ -347,8 +408,8 @@ def test_stray_runtime_error_is_not_flattened(server_source):
             connection.request("POST", "/v1/chat/completions", body=b"{}")
             response = connection.getresponse()
             body = response.read().decode()
-            assert response.status != 500 or "generation_failed" not in body
-            assert "kv cache shape mismatch" in body or response.status == 404
+            assert response.status == status
+            assert json.loads(body)["error"] == str(error)
         finally:
             connection.close()
             server.shutdown()

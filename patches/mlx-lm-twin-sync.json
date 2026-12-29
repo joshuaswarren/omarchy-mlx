@@ -62,6 +62,11 @@
       "sha032": "2d306fd96f7a733b87d08572fbed5dc8028b57050c81c3ac301792c2d1d0124c",
       "reason": "upstream moved the q/k scaled norm: 0.31.3 patches the qwen3_5.py and qwen3_next.py call sites at eps=1e-6; 0.32 patches the shared gated_delta.py helper at rms_eps"
     },
+    "mlx-lm-request-admission.patch": {
+      "sha031": "f5a0edf6e4160225ca029bc9d93c632b4355fc2c0e7176399574feee8cb0565b",
+      "sha032": "9d57698b0ef536a7b630fc43f03580ed75960099f20941883a8021ef8b1e906c",
+      "reason": "The guarded call passes state_machines on 0.31.3 and stop_sequences on 0.32. Both pins admit one row at a time."
+    },
     "mlx-lm-server-alias-key.patch": {
       "sha031": "d0fd5e576ef77ed5df5d00c547a7d6c40c9e163006f7ffdeb2b59c5997c18b7b",
       "sha032": "7271bf0d4bc0ef01f2e3362cad6a7b06b1a1a1ca550320d7ce685e8b1da38838",
