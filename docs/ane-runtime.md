@@ -22,3 +22,24 @@ The worker accepts only a per-ABI lane selected by `MLX_OMARCHY_ANE_ABI` (defaul
 Every lane additionally requires: Linux AArch64, device-tree ANE node status `okay`, bound `ane` platform driver, runtime PM `active` (the gate opens the device first, so a runtime-PM-managed node with `power/control=auto` resumes; `on` control is accepted too; a non-active status is refused), and a readable+writable `/dev/accel/accel0`. The lane is exclusive — a per-ABI pin (libane commit, module name) never satisfies a request for the other lane, and an `MLX_OMARCHY_ANE_ABI=N` worker refuses a bundle whose `driver_abi_major` is not `N`. The bundle manifest parser also refuses a target/abi mismatch: `compiler.target=h13` requires `driver_abi_major: 1`, `compiler.target=h14` requires `driver_abi_major: 2`.
 
 The runtime identity records the graph hash, raw manifest hash, payload-collection model hash, kernel, module source version, libane commit, the active ABI lane, and the matched DT-compatible string. The worker queries `DRM_IOCTL_VERSION` and requires the driver's ABI major to match the runtime ABI. Missing or mismatched values produce a compatibility error.
+
+## Safety spec bundle
+
+A pull request that changes ANE code (`ANE_SOURCES` in `scripts/ci/coreglass_evidence.py`) must also update `overlay/tests/omarchy/ane/ane-safety.spec-evidence.json`. The `coreglass-spec-gate` CI job fails when that file is missing, when its digest does not match the ANE sources, or when an observation breaks the pinned Coreglass `ane-safety` pack.
+
+1. `git add` the change, build it, and run it on an M1-family Mac with the `ane` driver. Record the run; never copy numbers from an earlier bundle.
+2. Read `tm_timeout_ms` from `/sys/module/ane/parameters/tm_timeout_ms`, take `elapsed_us` from the slowest call, and list the device paths the worker opened (`strace -f -e trace=openat`). `accesses` lists direct engine-window accesses; the runtime makes none.
+3. Set `source_sha256` to the output of `python3 -P scripts/ci/coreglass_evidence.py --ane-digest`, run with a Coreglass checkout at the commit pinned in `.github/workflows/kernel-numerics.yml` on `PYTHONPATH`.
+
+```json
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "<digest>",
+  "observations": [
+    {"invariant": "ANE-TM-TIMEOUT-RANGE", "values": {"tm_timeout_ms": <ms>}},
+    {"invariant": "ANE-TM-HEADROOM", "values": {"elapsed_us": <us>, "tm_timeout_ms": <ms>}},
+    {"invariant": "ANE-FORBIDDEN-ACCESS", "accesses": [], "paths": ["<path>"]}
+  ]
+}
+```
