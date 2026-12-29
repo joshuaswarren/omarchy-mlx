@@ -67,7 +67,7 @@ def make_fixture(root: pathlib.Path) -> tuple[pathlib.Path, pathlib.Path]:
     # Both series install the disk prompt cache alongside mlx_lm.
     package = root / "omarchy_mlx"
     package.mkdir()
-    for module in ("__init__.py", "kv_hot_cold.py", "prefix_kv.py"):
+    for module in ("__init__.py", "kv_hot_cold.py", "prefix_kv.py", "spec_band.py"):
         shutil.copy(REPO / "omarchy_mlx" / module, package)
     shutil.copy(REPO / "scripts" / "apply-mlx-lm-patches.sh", root / "apply.sh")
     return root / "venv", root / "apply.sh"
