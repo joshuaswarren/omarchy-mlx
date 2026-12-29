@@ -18,7 +18,7 @@
 @@ -1231,6 +1235,13 @@
              return mx.array([], mx.uint32)
          if lookup:
-             return mx.array(draft_list, mx.uint32)
+             return mx.array(draft_list[:num_draft], mx.uint32)
 +        if logits_processors is None:
 +            serve_ids = getattr(draft_model, "serve_token_ids", None)
 +            if serve_ids is not None:

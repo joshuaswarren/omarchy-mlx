@@ -188,7 +188,7 @@
          if num_draft == 0:
              return mx.array([], mx.uint32)
 +        if lookup:
-+            return mx.array(draft_list, mx.uint32)
++            return mx.array(draft_list[:num_draft], mx.uint32)
          ys = []
          for _ in range(num_draft):
              y, _ = _step(draft_model, draft_cache, y)
@@ -240,13 +240,13 @@
 +                    num_draft = len(draft_list)
 +                if spec_adapt and num_draft > 0:
 +                    num_draft = max(1, min(num_draft, int(math.ceil(num_draft_tokens * accept_ema))))
-+                if _spec_band_snap is not None and not lookup:
-+                    num_draft = _spec_band_snap(
-+                        num_draft,
-+                        num_draft_tokens
-+                        if max_tokens < 0
-+                        else min(num_draft_tokens, max_tokens - ntoks),
-+                    )
++                if _spec_band_snap is not None:
++                    cap = num_draft if lookup else num_draft_tokens
++                    if max_tokens >= 0:
++                        cap = min(cap, max_tokens - ntoks)
++                    # Lookup can shorten its existing proposal but cannot grow it.
++                    num_draft = _spec_band_snap(num_draft, cap)
++
 +                model_snap = None if model_trim or num_draft == 0 else _omarchy_snapshot(model_cache)
 +                draft_snap = None if draft_trim or num_draft == 0 else _omarchy_snapshot(draft_cache)
 +                draft_in = draft_y

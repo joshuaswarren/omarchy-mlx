@@ -26,9 +26,9 @@
          if num_draft == 0:
              return mx.array([], mx.uint32)
 +        if suffix_session is not None:
-+            return suffix_draft
++            return suffix_draft[:num_draft]
          if lookup:
-             return mx.array(draft_list, mx.uint32)
+             return mx.array(draft_list[:num_draft], mx.uint32)
          if logits_processors is None:
 @@ -1230,7 +1237,10 @@ def speculative_generate_step(
          try:

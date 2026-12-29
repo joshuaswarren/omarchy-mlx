@@ -157,10 +157,36 @@ def test_stream():
     assert untouched.cursor == 1
 
 
+def test_bands():
+    os.environ.pop("MLX_OMARCHY_PROMPT_LOOKUP", None)
+    os.environ["MLX_OMARCHY_SPEC_BAND_ROWS"] = "3,8"
+
+    class Logged(Toy):
+        def __init__(self):
+            self.calls = []
+
+        def __call__(self, x, cache=None):
+            self.calls.append(x.size)
+            return super().__call__(x, cache)
+
+    def run(mode):
+        os.environ["MLX_OMARCHY_SPEC_BAND"] = mode
+        model, c = Logged(), corpus()
+        c.ingest(arr([4, 7, 8, 9, 10, 0, 1]))
+        got = [g.token for g in stream_generate(
+            model, Tokenizer(), arr([4, 7, 8]), max_tokens=7, suffix_corpus=c
+        )]
+        return got, model.calls[1]
+
+    assert run("") == ([9, 10, 0, 1, 2, 3, 4], 5)
+    assert run("down") == ([9, 10, 0, 1, 2, 3, 4], 3)
+    assert run("up") == ([9, 10, 0, 1, 2, 3, 4], 5)
+
+
 globals()["test_" + CASE]()
 """
 
 
-@pytest.mark.parametrize("case", ["local", "corpus", "wrap_collision", "controller", "stream"])
+@pytest.mark.parametrize("case", ["local", "corpus", "wrap_collision", "controller", "stream", "bands"])
 def test_gpu_suffix_port(site, case):
     _run_patched(f"CASE = {case!r}\n{CHILD}", site)

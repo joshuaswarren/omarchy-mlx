@@ -175,7 +175,7 @@ def test_patch_and_mtp_wire_the_snap():
     patch = (repo / "patches" / "mlx-lm-speculative-verify.patch").read_text()
     assert "from omarchy_mlx.spec_band import snap_num_draft" in patch
     assert "_spec_band_snap(" in patch
-    assert "if _spec_band_snap is not None and not lookup:" in patch
+    assert "cap = num_draft if lookup else num_draft_tokens" in patch
     mtp = (repo / "serve" / "mlx_omarchy_ergo" / "mtp.py").read_text()
     assert "from omarchy_mlx.spec_band import snap_num_draft" in mtp
     assert "_spec_band_snap(" in mtp
