@@ -114,7 +114,8 @@ class GridTests(unittest.TestCase):
         reduction = replay.cut(primitives, "auto gqa_reduce = [&](const array& tile, array& out, int dim) {")
         self.assertRegex(reduction, rf"\(checked_u32\(kL, tag, out\) \+ omarchy::{group} - 1\)\s*/\s*omarchy::{group}")
         fallback = replay.cut(primitives, "bool ScaledDotProductAttention::use_fallback(")
-        self.assertRegex(fallback, rf"max_key_rows = omarchy::{group} \*\s*static_cast<int>\(omarchy::kMaxComputeGroupCountX\)")
+        self.assertIn("max_groups = omarchy::kMaxComputeGroupCountX;", fallback)
+        self.assertRegex(fallback, rf"max_key_rows =\s*static_cast<int64_t>\(omarchy::{group}\) \* max_groups;")
         self.assertRegex(fallback, r"k\.shape\(2\) > max_key_rows\) \{\s*return true;")
 
 
@@ -126,6 +127,8 @@ class WriteSourcesTests(unittest.TestCase):
             (backend / "primitives.cpp").write_text(
                 "void ScaledDotProductAttentionVJP::eval_gpu(int x) {\n    work(x);\n}\n"
                 "if (window_active) {\n    // Training only.\n    dispatch();\n}\n"
+                "if (outputs.size() > 1) {\n    // Training route\n    lse();\n}\n"
+                "bool ScaledDotProductAttention::use_fallback(int x) { return x > 0; }\n"
             )
             (backend / "compute.h").write_text("struct ComputeParams {\n    int n;\n};\n")
             (backend / "allocator.cpp").write_text(
@@ -139,7 +142,9 @@ class WriteSourcesTests(unittest.TestCase):
             replay.write_sources(out, backend=backend)
             written = {p.stem for p in out.glob("*.inc")}
             self.assertEqual(
-                written, {"eval_gpu", "window_mask_dispatch", "compute_params", "round_size", *replay.SHADERS}
+                written,
+                {"eval_gpu", "window_mask_dispatch", "lse_dispatch", "use_fallback",
+                 "compute_params", "round_size", *replay.SHADERS},
             )
             self.assertIn("work(x);", (out / "eval_gpu.inc").read_text())
             self.assertIn("constexpr size_t kTile = 128;", (out / "round_size.inc").read_text())

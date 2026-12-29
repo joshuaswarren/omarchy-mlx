@@ -1087,6 +1087,11 @@ void training_gate() {
       if (fused && omarchy::round_size(plane) > max_storage_buffer_range) {
         fail("a fused shape whose scores cannot bind");
       }
+    });
+  }
+  max_storage_buffer_range = uint64_t{1} << 32;
+}
+
 // Exercise the actual P/dS shader without the finite-only matmul reference.
 // Nonfinite values in masked positions must not leak into dQ or dK through dS.
 void masked_nonfinite() {
