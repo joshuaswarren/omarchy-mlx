@@ -252,6 +252,27 @@ class DrafterTest(unittest.TestCase):
                 keep = next((i for i, p in enumerate(sure) if p < cut), len(sure))
                 self.assertEqual(drafter.draft(12, cache, confidence=cut), proposed[:keep])
 
+    def test_confidence_reads_the_block_together_and_stops_at_the_first_miss(self):
+        drafter = _drafter(self.model)
+        cache = drafter.make_cache()
+        drafter.observe(mx.random.normal((5, 3 * HIDDEN)), cache)
+        proposed = drafter.draft(12, cache)
+        for keep in range(len(proposed) + 1):
+            with self.subTest(keep=keep):
+                # Ties pass. A later hit cannot rescue an earlier miss.
+                scores = mx.array([0.25 if i == keep else 0.5 for i in range(len(proposed))])
+                with (
+                    mock.patch.object(hybrid_dspark.ConfidenceHead, "__call__", return_value=scores),
+                    mock.patch.object(mx, "eval", wraps=mx.eval) as evaluate,
+                ):
+                    got = drafter.draft(12, cache, confidence=0.5)
+                self.assertEqual(got, proposed[:keep])
+                evaluate.assert_called_once()
+                ids, flags = evaluate.call_args.args
+                self.assertEqual(ids.tolist(), proposed)
+                self.assertEqual(flags.tolist(), [i != keep for i in range(len(proposed))])
+                self.assertEqual(cache[0].offset, 5)
+
     def test_load_shares_the_targets_embedding_and_head(self):
         drafter = _drafter(self.model)
         weights = dict(tree_flatten(drafter.parameters()))
