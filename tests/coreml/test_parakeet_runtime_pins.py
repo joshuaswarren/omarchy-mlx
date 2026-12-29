@@ -159,6 +159,32 @@ def _prepare_ane_capability_check(module, monkeypatch) -> None:
     monkeypatch.delenv("MLX_OMARCHY_ANE_DEVICE", raising=False)
 
 
+def test_whole_encoder_target_on_m2_pro(tmp_path, monkeypatch, pin):
+    pytest.importorskip("mlx.core")
+    cli = _load_cli_module()
+    from coreml import vulkan_encoder
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    manifest = tmp_path / "manifest.json"
+    bundle = {"compiler": {"target": "h13"}, "programs": [{"operation": "whole-encoder"}]}
+    manifest.write_text(json.dumps(bundle))
+    monkeypatch.setenv("MLX_OMARCHY_WHOLE_ENCODER_BUNDLE", str(tmp_path))
+    monkeypatch.setenv("MLX_OMARCHY_WHOLE_ENCODER", "1")
+    with patch.object(Path, "read_bytes", return_value=b"apple,j416s\0apple,t6020\0"):
+        with pytest.raises(cli.TranscribeRefusal, match="H13.*H14"):
+            cli._open_encoder(SimpleNamespace(deadline_ms=20000), pin, None,
+                              tmp_path, tmp_path / "worker", tmp_path, tmp_path)
+    with patch.object(Path, "read_bytes", return_value=b"apple,t6000\0"):
+        assert vulkan_encoder._discover_whole_bundle() == tmp_path
+    with patch.object(Path, "read_bytes", side_effect=OSError):
+        assert vulkan_encoder._discover_whole_bundle() == tmp_path
+    bundle["compiler"]["target"] = "h14"
+    manifest.write_text(json.dumps(bundle))
+    with patch.object(Path, "read_bytes", return_value=b"apple,t6020\0"):
+        assert vulkan_encoder._discover_whole_bundle() == tmp_path
+
+
 def test_capability_check_accepts_t6021_module(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

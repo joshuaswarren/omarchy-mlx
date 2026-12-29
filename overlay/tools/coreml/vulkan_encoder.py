@@ -252,6 +252,21 @@ RESIDENT_BUNDLES = (
 WHOLE_ENCODER_OP = "whole-encoder"
 
 
+def _check_whole_encoder_target(compiler) -> None:
+    if not isinstance(compiler, dict) or compiler.get("target") != "h13":
+        return
+    try:
+        compatible = Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
+    except OSError:
+        return  # The worker still validates the bundle on hosts without a readable DT.
+    m2 = {b"apple,t8112", b"apple,t6020", b"apple,t6021", b"apple,t6022"}
+    if m2.intersection(compatible):
+        raise EncoderRunError(
+            "The selected Parakeet encoder targets H13 (M1). This M2 requires "
+            "an H14 encoder bundle; updating libane alone cannot run H13 programs."
+        )
+
+
 def _manifest_operation(manifest_path: Path) -> str | None:
     try:
         manifest = json.loads(manifest_path.read_text())
@@ -261,6 +276,8 @@ def _manifest_operation(manifest_path: Path) -> str | None:
     if not isinstance(programs, list) or not programs:
         return None
     op = programs[0].get("operation") if isinstance(programs[0], dict) else None
+    if op == WHOLE_ENCODER_OP:
+        _check_whole_encoder_target(manifest.get("compiler"))
     return op if isinstance(op, str) else None
 
 
