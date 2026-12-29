@@ -58,6 +58,51 @@ class JointDecision:
     duration_index: int
 
 
+class SpeculativeJointWindow:
+    """Joint logits a decoder step already evaluated for later frames.
+
+    The fused step submit returns a ``(frames, joint_out)`` matrix of
+    joint logits computed against the decoder state it produced, for the
+    ``frames`` encoder positions after that step's frame. A frame-entry
+    joint whose frame lands in the window resolves to argmax on the host
+    without a second submit. The window binds to one decoder state by
+    identity: a joint asked against any other state misses.
+    """
+
+    def __init__(self, vocab_size: int, joint_out: int):
+        self._vocab_size = vocab_size
+        self._joint_out = joint_out
+        self.reset()
+
+    def reset(self) -> None:
+        self._base: int | None = None
+        self._state: Any = None
+        self._rows: Any = None
+
+    def publish(self, base_frame: int, decoder_state: Any, rows: Any) -> None:
+        """``rows`` holds the joint logits for frames
+        ``base_frame`` .. ``base_frame + len(rows) - 1``, evaluated
+        against ``decoder_state``. ``None`` publishes an empty window."""
+        self._base = base_frame
+        self._state = decoder_state
+        self._rows = None if rows is None else np.asarray(rows)
+
+    def decision(self, frame_index: int, decoder_state: Any) -> JointDecision | None:
+        """The published decision for ``frame_index`` under exactly
+        ``decoder_state``, or ``None`` when the frame is outside the
+        window or the state is not the published one."""
+        if self._rows is None or self._state is not decoder_state:
+            return None
+        offset = frame_index - self._base
+        if not 0 <= offset < len(self._rows):
+            return None
+        row = self._rows[offset]
+        return JointDecision(
+            int(np.argmax(row[: self._vocab_size])),
+            int(np.argmax(row[self._vocab_size : self._joint_out])),
+        )
+
+
 @dataclass(frozen=True)
 class TdtOutput:
     """Emissions and recurrent state produced by the host control loop."""

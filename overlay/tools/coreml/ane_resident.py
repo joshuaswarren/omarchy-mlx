@@ -37,7 +37,7 @@ import socket
 import subprocess
 import time
 from pathlib import Path
-from typing import Mapping, Sequence
+from typing import Iterable, Mapping, Sequence
 
 
 # The load-boundary pin flags for one resident session: every consumed
@@ -277,6 +277,15 @@ class ResidentAneWorker:
         self._batch_until: float | None = None
         self._batch_deadline_ms = 0
         self._bypass_batch_base = 0
+        # Wire-protocol capabilities the session's banner advertised
+        # (`caps=keep,...`). A missing token means the peer speaks only
+        # the base protocol, and every input rides the wire in full.
+        self.caps: frozenset = frozenset()
+        # (bundle, input name) pairs the resident holds from bytes this
+        # client already sent; an `in <name> keep` frame reuses them.
+        # Client-side mirror only -- the resident's copy is authoritative
+        # and a desync is answered with `failed:`.
+        self._carried: set[tuple[str, str]] = set()
 
     # ------------------------------------------------------------ lifecycle
     @property
@@ -297,6 +306,9 @@ class ResidentAneWorker:
     def start(self) -> None:
         if self._process is not None or self._socket is not None:
             raise ResidentWorkerError("resident session is already started")
+        # A fresh session knows nothing the peer still holds.
+        self.caps = frozenset()
+        self._carried.clear()
         # Try the daemon first whenever a socket is configured: an
         # existing --daemon --socket PATH instance already holds the
         # device fd and the resident BOs, so connecting to it skips the per-CLI
@@ -335,6 +347,7 @@ class ResidentAneWorker:
                         f"expected the daemon session banner, got {line!r}"
                     )
                 self._banner.append(line)
+                self.caps = _banner_caps(line)
                 # Mirror the per-bundle-load counter the private path
                 # reports so session_reused and the cross-process stats
                 # stay comparable.
@@ -395,6 +408,7 @@ class ResidentAneWorker:
             if not line.startswith("relay-bypass ready"):
                 self._die(f"expected the relay-bypass ready banner, got {line!r}")
             self._banner.append(line)
+            self.caps = _banner_caps(line)
         else:
             line = self._readline("load report")
             if not line.startswith("resident loaded "):
@@ -487,6 +501,7 @@ class ResidentAneWorker:
         tag: str,
         inputs: Mapping[str, bytes],
         outputs: Sequence[str],
+        keep: Iterable[str] | None = None,
     ) -> dict[str, bytes]:
         """One bounded submit against an already-resident bundle.
 
@@ -495,6 +510,13 @@ class ResidentAneWorker:
         m1-test-host, the worker's own read of a 3 MB island input cost 14-19 ms
         per submit -- more than the process launch residency saves -- so
         the file round trip is gone and only the bytes cross.
+
+        ``keep`` names inputs whose bytes the resident may serve from
+        its carry instead of the wire: when the session advertised
+        ``caps=keep`` and this client already sent that name for this
+        bundle, the frame crosses as ``in <name> keep`` with no bytes.
+        A name the worker never received simply sends inline -- the
+        hint is never a lean frame the peer cannot honor.
         """
         if self._process is None and self._socket is None:
             raise ResidentWorkerError("no resident session is open")
@@ -524,12 +546,10 @@ class ResidentAneWorker:
                 self.end_batch()
                 self.begin_batch(self._batch_deadline_ms)
 
-        in_bytes = 0
         ordered = list(inputs.items())
-        for _, payload in ordered:
-            in_bytes += memoryview(payload).nbytes
-
-        request = self._submit_request(bundle, ordered, outputs)
+        request, in_bytes = self._submit_request(
+            bundle, ordered, outputs, keep=keep
+        )
         started = time.monotonic_ns()
         self._write_bytes(bytes(request))
         write_ns = time.monotonic_ns() - started
@@ -542,8 +562,10 @@ class ResidentAneWorker:
         bundle: str,
         ordered: list,
         outputs: Sequence[str],
-    ) -> bytearray:
-        """The wire bytes for one submit in the mode this channel speaks."""
+        keep: Iterable[str] | None = None,
+    ) -> tuple[bytearray, int]:
+        """The wire bytes for one submit plus the payload bytes they
+        carry (a keep frame crosses with zero)."""
         if self.relay_bypass:
             # Resident's wire protocol directly. The pump splices
             # these bytes between the runner and the resident with no
@@ -557,22 +579,37 @@ class ResidentAneWorker:
             # "done\n".
             request = bytearray()
             request += f"submit {bundle}\n".encode()
+            in_bytes = 0
+            keepable = frozenset(keep or ())
             for name, payload in ordered:
+                if (
+                    name in keepable
+                    and "keep" in self.caps
+                    and (bundle, name) in self._carried
+                ):
+                    request += f"in {name} keep\n".encode()
+                    continue
                 request += (
                     f"in {name} {memoryview(payload).nbytes}\n".encode()
                 )
                 request += memoryview(payload).cast("B")
+                in_bytes += memoryview(payload).nbytes
+                if "keep" in self.caps:
+                    self._carried.add((bundle, name))
             request += b"run\n"
-            return request
+            return request, in_bytes
         job = ["submit", bundle]
+        in_bytes = 0
         for name, payload in ordered:
-            job += ["--inline", f"{name}={memoryview(payload).nbytes}"]
+            nbytes = memoryview(payload).nbytes
+            job += ["--inline", f"{name}={nbytes}"]
+            in_bytes += nbytes
         for name in outputs:
             job += ["--emit", name]
         request = bytearray(" ".join(job).encode() + b"\n")
         for _, payload in ordered:
             request += memoryview(payload).cast("B")
-        return request
+        return request, in_bytes
 
     def _collect_submit(
         self,
@@ -683,29 +720,37 @@ class ResidentAneWorker:
         not len(). The failure contract is submit()'s: a refused,
         dead or stalled round is named by its tag and ends the
         session -- queued requests die with it, nothing is retried.
+
+        Each job is ``(bundle, tag, inputs, outputs)`` plus an
+        optional fifth element: the ``keep`` input-name set submit()
+        takes, applied to that job.
         """
-        jobs = [
-            (bundle, tag, list(inputs.items()), list(outputs))
-            for bundle, tag, inputs, outputs in jobs
-        ]
+        normalized = []
+        for job in jobs:
+            bundle, tag, inputs, outputs = job[:4]
+            keep = job[4] if len(job) > 4 else None
+            normalized.append(
+                (bundle, tag, list(inputs.items()), list(outputs), keep)
+            )
+        jobs = normalized
         if not jobs:
             return []
         if len(jobs) == 1:
-            bundle, tag, inputs, outputs = jobs[0]
-            return [self.submit(bundle, tag, dict(inputs), outputs)]
+            bundle, tag, inputs, outputs, keep = jobs[0]
+            return [self.submit(bundle, tag, dict(inputs), outputs, keep=keep)]
         if self._process is None and self._socket is None:
             raise ResidentWorkerError("no resident session is open")
-        for bundle, tag, _, _ in jobs:
+        for bundle, tag, _, _, _ in jobs:
             if bundle not in self.bundles:
                 raise ResidentWorkerError(f"unknown resident bundle {bundle!r}")
 
         request = bytearray()
         job_bytes = []
-        for bundle, tag, ordered, outputs in jobs:
-            in_bytes = sum(
-                memoryview(payload).nbytes for _, payload in ordered
+        for bundle, tag, ordered, outputs, keep in jobs:
+            job_request, in_bytes = self._submit_request(
+                bundle, ordered, outputs, keep=keep
             )
-            request += self._submit_request(bundle, ordered, outputs)
+            request += job_request
             job_bytes.append(in_bytes)
 
         write_started = time.monotonic_ns()
@@ -713,7 +758,7 @@ class ResidentAneWorker:
         write_ns = time.monotonic_ns() - write_started
 
         results = []
-        for (bundle, tag, _, outputs), in_bytes in zip(jobs, job_bytes):
+        for (bundle, tag, _, outputs, _), in_bytes in zip(jobs, job_bytes):
             collect_started = time.monotonic_ns()
             results.append(
                 self._collect_submit(
@@ -956,6 +1001,17 @@ class ResidentAneWorker:
         raise ResidentWorkerError(
             message if not tail else f"{message} [worker stderr: {tail}]"
         )
+
+
+def _banner_caps(line: str) -> frozenset:
+    """Wire-protocol capabilities a session banner advertises, from
+    its `caps=a,b` token. No token means the base protocol only."""
+    for token in line.split():
+        if token.startswith("caps="):
+            return frozenset(
+                cap for cap in token[5:].split(",") if cap
+            )
+    return frozenset()
 
 
 def _loaded_programs(line: str) -> int:

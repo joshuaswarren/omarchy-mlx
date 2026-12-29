@@ -745,7 +745,8 @@ class AneIsland:
         self.output_bytes += out_bytes
         self.log.append(record)
 
-    def _submit_resident(self, bundle: str, tag: str, inputs: dict, outputs: dict) -> dict:
+    def _submit_resident(self, bundle: str, tag: str, inputs: dict, outputs: dict,
+                         keep: set | None = None) -> dict:
         """One round inside the open batch: same bytes, no files, one session."""
         session = self._ensure_session()
         payload, in_bytes, marshal_ns = self._marshal_inputs(inputs)
@@ -753,7 +754,7 @@ class AneIsland:
         out_names = list(outputs)
         started = time.monotonic_ns()
         try:
-            results = session.submit(bundle, tag, payload, out_names)
+            results = session.submit(bundle, tag, payload, out_names, keep=keep)
         except Exception as error:
             # A failed round ends the session; drop the reference so
             # the next submit rebuilds instead of reusing the corpse.
@@ -784,19 +785,21 @@ class AneIsland:
         """
         session = self._ensure_session()
         marshalled = []
-        for bundle, tag, inputs, outputs in jobs:
+        for job in jobs:
+            bundle, tag, inputs, outputs = job[:4]
+            keep = job[4] if len(job) > 4 else None
             payload, in_bytes, marshal_ns = self._marshal_inputs(inputs)
             self.marshal_ns += marshal_ns
             marshalled.append(
-                (bundle, tag, payload, outputs, marshal_ns, in_bytes)
+                (bundle, tag, payload, outputs, marshal_ns, in_bytes, keep)
             )
         started = time.monotonic_ns()
         log_base = len(getattr(session, "log", []) or [])
         try:
             results_many = session.submit_many(
                 [
-                    (bundle, tag, payload, list(out_names))
-                    for bundle, tag, payload, out_names, _, _ in marshalled
+                    (bundle, tag, payload, list(out_names), keep)
+                    for bundle, tag, payload, out_names, _, _, keep in marshalled
                 ]
             )
         except Exception as error:
@@ -815,7 +818,7 @@ class AneIsland:
         # sibling job.
         elapsed = time.monotonic_ns() - started
         packed_many = []
-        for position, ((bundle, tag, _, outputs, marshal_ns, in_bytes), results) in enumerate(
+        for position, ((bundle, tag, _, outputs, marshal_ns, in_bytes, _), results) in enumerate(
             zip(marshalled, results_many)
         ):
             session_log = getattr(session, "log", []) or []
@@ -834,10 +837,16 @@ class AneIsland:
         self.exec_ns += elapsed
         return packed_many
 
-    def submit(self, bundle: str, tag: str, inputs: dict, outputs: dict) -> dict:
-        """inputs: name -> mx array or host buffer. outputs: name -> (shape, dtype name)."""
+    def submit(self, bundle: str, tag: str, inputs: dict, outputs: dict,
+               keep: set | None = None) -> dict:
+        """inputs: name -> mx array or host buffer. outputs: name -> (shape, dtype name).
+
+        ``keep`` names inputs whose bytes the resident may serve from
+        its carry on repeat submits (pass-constant wire inputs); a
+        session without the keep capability sends them inline anyway.
+        """
         if self._mode == "resident-batch":
-            return self._submit_resident(bundle, tag, inputs, outputs)
+            return self._submit_resident(bundle, tag, inputs, outputs, keep=keep)
         return self._submit_launch(self.bundles / bundle, tag, inputs, outputs)
 
     def submit_many(self, jobs: list) -> list:
@@ -845,13 +854,14 @@ class AneIsland:
 
         Resident mode writes every request before reading any response;
         launch mode has no session to pipeline under and runs the jobs
-        serially on the same code path as submit().
+        serially on the same code path as submit(). A job tuple may
+        carry a fifth element: the keep input-name set submit() takes.
         """
         if self._mode == "resident-batch":
             return self._submit_resident_many(jobs)
         return [
             self._submit_launch(self.bundles / bundle, tag, inputs, outputs)
-            for bundle, tag, inputs, outputs in jobs
+            for bundle, tag, inputs, outputs in (job[:4] for job in jobs)
         ]
 
     def submit_whole(self, tag: str, inputs: dict, outputs: dict) -> dict:
@@ -959,7 +969,16 @@ class AneIsland:
 class EncoderRunner:
     def __init__(self, mil_path: Path, model_root: Path, island: AneIsland | None,
                  placed: frozenset[str] = frozenset(
-                     os.environ.get("MLX_OMARCHY_PLACED", "AC"))):
+                     os.environ.get("MLX_OMARCHY_PLACED", "AC")),
+                 const_cache: bool | None = None):
+        # const_cache: keep evaluated const tensors device-resident
+        # across passes so a multi-chunk caller skips re-materializing
+        # them. None -> the MLX_OMARCHY_ENCODER_CONST_CACHE env decides
+        # (the one-shot CLI's arm); True/False is an explicit caller
+        # pin (dictation transcribes N chunks through one runner).
+        self._const_cache = (
+            CONST_CACHE_ENABLED if const_cache is None else bool(const_cache)
+        )
         # Whole-program selection happens before any MIL machinery: when a
         # whole-encoder bundle is discoverable the MIL text is never parsed
         # and the entire graph is one ANE submit. Missing bundle -> island
@@ -1005,6 +1024,10 @@ class EncoderRunner:
         # Wire buffers built once on the host and shared by every
         # layer (the mask cond is one tensor for all 24 selects).
         self._host_wires: dict[str, np.ndarray] = {}
+        # The wire objects the resident's keep carry holds for
+        # island-B's constant inputs: a keep frame reuses them only
+        # while the marshalled object is the one last sent.
+        self._island_b_carry: dict[str, np.ndarray] = {}
         # MLX_OMARCHY_PIPE: issue-only async_eval per GPU statement so the
         # Vulkan queue stays saturated between island-boundary drains.
         # Scheduling only - same graph, same values, no host sync.
@@ -1275,7 +1298,7 @@ class EncoderRunner:
 
     def eval_const(self, stmt: Statement) -> None:
         self._eval_const(stmt)
-        if not CONST_CACHE_ENABLED:
+        if not self._const_cache:
             return
         name = stmt.names[0]
         if name in self.values:
@@ -1579,10 +1602,25 @@ class EncoderRunner:
         device and the marshal has drained it.
         """
         layer, sel_stmt = self.island_b[stmt.index]
+        inputs = self._island_b_inputs(sel_stmt, layer)
+        # `ninf_rt` and `cond` are the same host-built tensors on every
+        # one of the 24 layers (~4.5 MB each); the resident serves them
+        # from its carry after the first layer instead of re-reading
+        # ~103 MB of identical bytes per pass. matrix_bd_5 changes per
+        # layer and always crosses. A name only keeps while the wire
+        # object is the one the carry holds -- a different tensor under
+        # the same wire name crosses inline and refreshes the carry.
+        keep = set()
+        for name in ("ninf_rt", "cond"):
+            if self._island_b_carry.get(name) is inputs[name]:
+                keep.add(name)
+            else:
+                self._island_b_carry[name] = inputs[name]
         results = self.island.submit(
             "island-select-8head", f"L{layer:02d}-B",
-            self._island_b_inputs(sel_stmt, layer),
+            inputs,
             {"attention_mask_9": (sel_stmt.shape, "fp16")},
+            keep=keep,
         )
         self.values[sel_stmt.names[0]] = results["attention_mask_9"]
         self.executed += 1
@@ -2168,7 +2206,7 @@ class EncoderRunner:
     def run(self, inputs: dict, wanted: set[str], stop_after: str) -> dict:
         if self.whole_manifest is not None:
             return self._run_whole(inputs, wanted)
-        if CONST_CACHE_ENABLED and self.const_values:
+        if self._const_cache and self.const_values:
             # Warm pass: every const is device-resident in the cache; the
             # restore is a dict insert (buffer re-reference), never an
             # upload. Const statements stay done, so eval_const does not
@@ -2179,7 +2217,7 @@ class EncoderRunner:
                 if stmt.op != "const":
                     stmt.done = False
         else:
-            if not CONST_CACHE_ENABLED:
+            if not self._const_cache:
                 # Knob off: re-run everything each pass, materialization
                 # cost included -- the pre-cache behavior per pass.
                 for stmt in self.statements:

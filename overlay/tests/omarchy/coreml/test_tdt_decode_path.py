@@ -266,5 +266,63 @@ class TdtDecodeRoutingTest(unittest.TestCase):
         self.assertIsNone(output.fallback_reason)
 
 
+class SpeculativeJointWindowTest(unittest.TestCase):
+    """The speculative joint window resolves a frame-entry joint from
+    logits the decoder step already evaluated -- no second submit."""
+
+    def _window(self):
+        from coreml.parakeet_tdt import SpeculativeJointWindow
+
+        return SpeculativeJointWindow(vocab_size=3, joint_out=5)
+
+    def test_a_published_row_decodes_to_a_joint_decision(self):
+        import numpy as np
+
+        state = object()
+        rows = np.zeros((2, 5), dtype=np.float32)
+        rows[0, 2] = 9.0    # frame base+0 -> token 2
+        rows[0, 4] = 8.0    #               -> duration index 1
+        rows[1, 1] = 7.0    # frame base+1 -> token 1
+        rows[1, 3] = 6.0    #               -> duration index 0
+        window = self._window()
+        window.publish(base_frame=11, decoder_state=state, rows=rows)
+        decision = window.decision(11, state)
+        self.assertEqual((decision.token_id, decision.duration_index), (2, 1))
+        decision = window.decision(12, state)
+        self.assertEqual((decision.token_id, decision.duration_index), (1, 0))
+
+    def test_out_of_range_frames_and_foreign_state_miss(self):
+        import numpy as np
+
+        state = object()
+        window = self._window()
+        window.publish(
+            base_frame=5, decoder_state=state,
+            rows=np.zeros((2, 5), dtype=np.float32),
+        )
+        self.assertIsNone(window.decision(4, state))      # before the base
+        self.assertIsNone(window.decision(7, state))      # past the rows
+        self.assertIsNone(window.decision(5, object()))   # another state
+
+    def test_unpublished_and_reset_windows_miss(self):
+        window = self._window()
+        self.assertIsNone(window.decision(0, object()))
+        import numpy as np
+
+        state = object()
+        window.publish(
+            base_frame=0, decoder_state=state,
+            rows=np.zeros((1, 5), dtype=np.float32),
+        )
+        window.reset()
+        self.assertIsNone(window.decision(0, state))
+
+    def test_a_none_window_publishes_empty(self):
+        window = self._window()
+        state = object()
+        window.publish(base_frame=3, decoder_state=state, rows=None)
+        self.assertIsNone(window.decision(3, state))
+
+
 if __name__ == "__main__":
     unittest.main()

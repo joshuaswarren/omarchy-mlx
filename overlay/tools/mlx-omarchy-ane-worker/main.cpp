@@ -718,7 +718,7 @@ int serve_resident_bypass(
     return 1;
   }
   std::printf(
-      "relay-bypass ready pid=%lld deadline_ms=%ld detail=%s\n",
+      "relay-bypass ready pid=%lld deadline_ms=%ld caps=keep detail=%s\n",
       static_cast<long long>(worker.resident_pid()), deadline_ms,
       opened.detail.c_str());
   std::fflush(stdout);
@@ -1262,7 +1262,7 @@ int serve_resident_daemon(
     int banner_len = std::snprintf(
         banner,
         sizeof(banner),
-        "daemon session pid=%u deadline_ms=%d bundles=%zu\n",
+        "daemon session pid=%u deadline_ms=%d bundles=%zu caps=keep\n",
         static_cast<unsigned>(worker.resident_pid()),
         static_cast<int>(deadline_ms),
         session.bundles.size());

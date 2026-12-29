@@ -86,9 +86,13 @@ _FAKE_WORKER = textwrap.dedent(
         sys.stderr.write("fake device refused to load\\n")
         sys.exit(1)
     if bypass:
+        caps = os.environ.get("MLX_FAKE_CAPS", "")
         print(
-            "relay-bypass ready pid=%d deadline_ms=%d bundles=%d"
-            % (os.getpid(), deadline_ms, len(bundles)),
+            "relay-bypass ready pid=%d deadline_ms=%d bundles=%d%s"
+            % (
+                os.getpid(), deadline_ms, len(bundles),
+                " caps=" + caps if caps else "",
+            ),
             flush=True,
         )
     else:
@@ -101,6 +105,7 @@ _FAKE_WORKER = textwrap.dedent(
 
     submits = 0
     batch_open = False
+    carried = {}
     stdin = sys.stdin.buffer
     stdout = sys.stdout.buffer
 
@@ -172,7 +177,24 @@ _FAKE_WORKER = textwrap.dedent(
                 if header == "run":
                     break
                 _, name, length = header.split(" ", 2)
-                payload += read_exact(int(length))
+                if length == "keep":
+                    key = (bundle, name)
+                    if key not in carried:
+                        sys.stderr.write(
+                            "fake refused keep for %s/%s\\n" % key)
+                        print(
+                            "failed:keep for '%s' in '%s' has no carried "
+                            "bytes" % (name, bundle),
+                            flush=True,
+                        )
+                        sys.exit(1)
+                    with ledger.open("a") as log:
+                        log.write("keep %s %s\\n" % (bundle, name))
+                    payload += carried[key]
+                else:
+                    chunk = read_exact(int(length))
+                    carried[(bundle, name)] = chunk
+                    payload += chunk
             submits += 1
             with ledger.open("a") as log:
                 log.write("submit %s\\n" % bundle)
@@ -720,6 +742,130 @@ class ResidentAneWorkerTest(unittest.TestCase):
         self.assertEqual(results[1]["out"], b"b" * 4)
         self.assertEqual(self._ledger().count("submit"), 2)
 
+    def _bypass_session(self, caps="keep", mode: str = "ok"):
+        os.environ["MLX_FAKE_MODE"] = mode
+        os.environ["MLX_FAKE_LEDGER"] = str(self.ledger)
+        if caps is None:
+            os.environ.pop("MLX_FAKE_CAPS", None)
+        else:
+            os.environ["MLX_FAKE_CAPS"] = caps
+        return ResidentAneWorker(
+            worker=self.worker,
+            libane=self.root / "libane.so",
+            bundles=self.bundles,
+            scratch=self.root / "scratch",
+            deadline_ms=2000,
+            relay_bypass=True,
+        )
+
+    def _keep_frames(self) -> list[tuple[str, str]]:
+        """(bundle, input name) pairs the worker served from its carry."""
+        tokens = self._ledger()
+        return [
+            (tokens[i + 1], tokens[i + 2])
+            for i, token in enumerate(tokens)
+            if token == "keep"
+        ]
+
+    def test_keep_frames_reuse_carried_input_bytes(self):
+        """A named input already sent for a bundle crosses as `in <name>
+        keep` instead of its bytes on later submits to the same bundle."""
+        cond = b"c" * 12
+        session = self._bypass_session()
+        with session:
+            first = session.submit(
+                bundle="A", tag="L00-B",
+                inputs={"cond": cond, "matrix": b"m" * 8},
+                outputs=("out",),
+            )
+            second = session.submit(
+                bundle="A", tag="L01-B",
+                inputs={"cond": b"x" * 12, "matrix": b"n" * 8},
+                outputs=("out",),
+                keep={"cond"},
+            )
+        # The keep frame serves the FIRST send's bytes: the worker's
+        # carried copy is what the client last wrote under that name.
+        self.assertEqual(first["out"], cond + b"m" * 8)
+        self.assertEqual(second["out"], cond + b"n" * 8)
+        self.assertEqual(self._keep_frames(), [("A", "cond")])
+        self.assertEqual(self._ledger().count("submit"), 2)
+
+    def test_keep_hint_sends_bytes_until_the_name_was_sent(self):
+        """A keep hint on a name the worker never received degrades to
+        an inline send, then carries on the NEXT submit."""
+        session = self._bypass_session()
+        with session:
+            first = session.submit(
+                bundle="A", tag="L00-B",
+                inputs={"cond": b"c" * 4}, outputs=("out",),
+                keep={"cond"},
+            )
+            second = session.submit(
+                bundle="A", tag="L01-B",
+                inputs={"cond": b"d" * 4}, outputs=("out",),
+                keep={"cond"},
+            )
+        self.assertEqual(first["out"], b"c" * 4)
+        self.assertEqual(second["out"], b"c" * 4)
+        self.assertEqual(self._keep_frames(), [("A", "cond")])
+
+    def test_keep_hint_is_inline_when_the_worker_has_no_caps(self):
+        """A banner without `caps=keep` means every input rides the
+        wire in full -- the hint is a no-op, never a lean frame."""
+        cond = b"c" * 6
+        session = self._bypass_session(caps=None)
+        with session:
+            session.submit(
+                bundle="A", tag="L00-B",
+                inputs={"cond": cond}, outputs=("out",),
+            )
+            second = session.submit(
+                bundle="A", tag="L01-B",
+                inputs={"cond": b"ignored"}, outputs=("out",),
+                keep={"cond"},
+            )
+        # No keep support -> the second submit's own bytes went over.
+        self.assertEqual(second["out"], b"ignored")
+        self.assertEqual(self._keep_frames(), [])
+
+    def test_keep_hints_apply_inside_submit_many(self):
+        session = self._bypass_session()
+        with session:
+            results = session.submit_many(
+                [
+                    ("A", "L00-B", {"cond": b"c" * 4, "m": b"m" * 2}, ("out",)),
+                    ("A", "L01-B", {"cond": b"z" * 4, "m": b"n" * 2}, ("out",),
+                     {"cond"}),
+                ]
+            )
+        self.assertEqual(results[0]["out"], b"c" * 4 + b"m" * 2)
+        self.assertEqual(results[1]["out"], b"c" * 4 + b"n" * 2)
+        self.assertEqual(self._keep_frames(), [("A", "cond")])
+
+    def test_a_desynced_keep_is_named_and_ends_the_session(self):
+        """A keep frame for bytes the worker never got is a protocol
+        desync: the session dies fail-closed rather than executing
+        against a missing input."""
+        session = self._bypass_session()
+        with session:
+            session.submit(
+                bundle="A", tag="L00-B",
+                inputs={"cond": b"c" * 4}, outputs=("out",),
+            )
+            session._carried.add(("A", "ghost"))
+            with self.assertRaises(ResidentWorkerError):
+                session.submit(
+                    bundle="A", tag="L01-B",
+                    inputs={"ghost": b"g" * 4}, outputs=("out",),
+                    keep={"ghost"},
+                )
+            with self.assertRaises(ResidentWorkerError):
+                session.submit(
+                    bundle="A", tag="L02-B",
+                    inputs={"cond": b"c" * 4}, outputs=("out",),
+                )
+
     def test_batch_scope_refusals_are_named(self):
         session = self._session()
         with self.assertRaises(ResidentWorkerError):
@@ -783,13 +929,16 @@ class _FakeDaemon:
     a detach, and the next client is served on the same session.
     """
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, caps: str = ""):
         import socket
         import threading
 
         self.path = path
+        self.caps = caps
         self.clients = 0
         self.submits = 0
+        self.keeps = 0
+        self._carried = {}
         self._server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._server.bind(str(path))
         self._server.listen(1)
@@ -804,13 +953,34 @@ class _FakeDaemon:
                 return
             self.clients += 1
             with conn, conn.makefile("rwb") as stream:
-                stream.write(b"daemon session pid=1 deadline_ms=2000 bundles=2\n")
+                banner = b"daemon session pid=1 deadline_ms=2000 bundles=2"
+                if self.caps:
+                    banner += b" caps=" + self.caps.encode()
+                stream.write(banner + b"\n")
                 stream.flush()
                 payload = b""
+                bundle = b""
                 for raw in stream:
                     line = raw.rstrip(b"\n")
-                    if line.startswith(b"in "):
-                        payload += stream.read(int(line.rsplit(b" ", 1)[1]))
+                    if line.startswith(b"submit "):
+                        bundle = line.split(b" ", 1)[1]
+                    elif line.startswith(b"in "):
+                        _, name, field = line.split(b" ", 2)
+                        if field == b"keep":
+                            chunk = self._carried.get((bundle, name))
+                            if chunk is None:
+                                stream.write(
+                                    b"failed:keep for '" + name +
+                                    b"' in '" + bundle +
+                                    b"' has no carried bytes\n")
+                                stream.flush()
+                                break
+                            self.keeps += 1
+                            payload += chunk
+                        else:
+                            chunk = stream.read(int(field))
+                            self._carried[(bundle, name)] = chunk
+                            payload += chunk
                     elif line == b"run":
                         self.submits += 1
                         stream.write(b"iter\nout y %d\n" % len(payload))
@@ -915,6 +1085,51 @@ class DaemonAttachTest(unittest.TestCase):
             daemon.stop()
         self.assertEqual(daemon.clients, 1)
         self.assertEqual(self._worker_starts(), 0)
+
+    def test_keep_frames_ride_a_daemon_session(self):
+        """The daemon banner's caps carry the same keep negotiation:
+        the resident's carry lives across clients, but this client only
+        sends keep for names IT sent."""
+        daemon = _FakeDaemon(self.sock, caps="keep")
+        try:
+            session = self._session(daemon_socket=self.sock)
+            with session:
+                self.assertEqual(session.transport, "daemon")
+                first = session.submit(
+                    bundle="A", tag="L00-B",
+                    inputs={"cond": b"c" * 4, "m": b"m" * 2},
+                    outputs=("y",),
+                )
+                second = session.submit(
+                    bundle="A", tag="L01-B",
+                    inputs={"cond": b"x" * 4, "m": b"n" * 2},
+                    outputs=("y",),
+                    keep={"cond"},
+                )
+        finally:
+            daemon.stop()
+        self.assertEqual(first["y"], b"c" * 4 + b"m" * 2)
+        self.assertEqual(second["y"], b"c" * 4 + b"n" * 2)
+        self.assertEqual(daemon.keeps, 1)
+
+    def test_keep_hint_sends_bytes_on_a_capless_daemon(self):
+        daemon = _FakeDaemon(self.sock)  # no caps token
+        try:
+            session = self._session(daemon_socket=self.sock)
+            with session:
+                session.submit(
+                    bundle="A", tag="L00-B",
+                    inputs={"cond": b"c" * 4}, outputs=("y",),
+                )
+                second = session.submit(
+                    bundle="A", tag="L01-B",
+                    inputs={"cond": b"d" * 4}, outputs=("y",),
+                    keep={"cond"},
+                )
+        finally:
+            daemon.stop()
+        self.assertEqual(second["y"], b"d" * 4)
+        self.assertEqual(daemon.keeps, 0)
 
 
 if __name__ == "__main__":
