@@ -145,6 +145,7 @@ SERIES_PATCHES=(
   mlx-lm-trackk-kv.patch
   mlx-lm-rotating-quantized-state.patch
   mlx-lm-batch-kv-compress.patch
+  mlx-lm-kv-precision-boundary.patch
   mlx-lm-sealkv-prokv.patch
   mlx-lm-server-consumer-detokenize.patch
   mlx-lm-batch-rotating-kv.patch
@@ -926,6 +927,7 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   # Include the window cursor and quantization settings in 0.32 checkpoints.
   apply mlx-lm-rotating-quantized-state.patch
   apply mlx-lm-batch-kv-compress.patch
+  apply mlx-lm-kv-precision-boundary.patch
 else
   echo "batch-kv-compress: 0.32 series only; skipped on $SERIES"
 fi
