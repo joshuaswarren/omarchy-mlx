@@ -202,6 +202,23 @@ TEST_CASE("clear forgets every range") {
   CHECK_FALSE(needs(t, {range(1, 0, 64)}, {range(2, 0, 64)}));
 }
 
+TEST_CASE("clear forgets ranges when dense slots are reused after a short segment") {
+  DependencyTracker t;
+  for (uintptr_t b = 1; b <= 48; ++b) {
+    t.add_write(range(b, 0, 64));
+  }
+  REQUIRE(t.bucket_count() == 64);
+  t.clear();
+  REQUIRE(t.bucket_count() == 64);
+  t.add_write(range(1, 64, 128));
+  t.clear();
+  for (uintptr_t b = 48; b > 0; --b) {
+    t.add_read(range(b, 128, 192));
+    CHECK_FALSE(needs(t, {range(b, 0, 128)}, {}));
+    CHECK(needs(t, {}, {range(b, 128, 192)}));
+  }
+}
+
 TEST_CASE("clear after more than 64 buffers releases the bucket table and the tracker still answers") {
   DependencyTracker t;
   for (uintptr_t b = 1; b <= 5000; ++b) {
