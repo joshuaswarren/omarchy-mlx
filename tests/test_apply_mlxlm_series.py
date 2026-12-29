@@ -484,6 +484,63 @@ def test_series_markers_per_line(venv):
     assert "MLX_OMARCHY_Q4_SDPA_DECODE" in base
 
 
+def test_single_dense_row_merge_reuses_live_kv_window(tmp_path):
+    site = _patched_mlx_lm(tmp_path, "0.32.0")
+    _run_patched("""
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import mlx.core as mx
+from mlx_lm.models.cache import BatchKVCache, KVCache
+
+mx.set_default_device(mx.cpu)
+
+def dense(length, spare=0):
+    cache = KVCache()
+    cache.keys = mx.full((1, 2, length + spare, 16), 2, dtype=mx.float16)
+    cache.values = mx.full((1, 2, length + spare, 24), 3, dtype=mx.float16)
+    cache.offset = length
+    mx.eval(cache.keys, cache.values)
+    return cache
+
+def unexpected_pack(*args, **kwargs):
+    raise AssertionError("single dense history must not allocate a packing tensor")
+
+for n in (4096, 32768):
+    for spare in (0, 19):
+        source = dense(n, spare)
+        zeros, mx.zeros = mx.zeros, unexpected_pack
+        try:
+            merged = BatchKVCache.merge([source])
+            mx.eval(merged.keys, merged.values, merged.offset)
+        finally:
+            mx.zeros = zeros
+        k, v = merged.state[:2]
+        assert merged.offset_list == [n] and merged.left_padding_list == [0]
+        assert merged.offset.tolist() == [n] and merged.left_padding.tolist() == [0]
+        assert k.shape == (1, 2, n, 16) and v.shape == (1, 2, n, 24)
+        assert k.dtype == v.dtype == mx.float16
+        assert (k == 2).all().item() and (v == 3).all().item()
+        assert merged.keys is not source.keys and merged.values is not source.values
+
+        source.keys[0, 0, 0, 0] = 7
+        merged.values[0, 0, 0, 0] = 8
+        assert merged.keys[0, 0, 0, 0].item() == 2
+        assert source.values[0, 0, 0, 0].item() == 3
+        uk = mx.full((1, 2, 1, 16), 5, dtype=mx.float16)
+        uv = mx.full((1, 2, 1, 24), 6, dtype=mx.float16)
+        k, v = merged.update_and_fetch(uk, uv)
+        assert k[0, 0, -1, 0].item() == 5 and v[0, 0, -1, 0].item() == 6
+        assert merged.offset_list == [n + 1] and source.offset == n
+
+assert BatchKVCache.merge([KVCache()]).empty()
+multi = BatchKVCache.merge([dense(11), dense(8)])
+assert multi.offset_list == [11, 8] and multi.left_padding_list == [0, 3]
+assert (multi.keys[1, :, :3] == 0).all().item()
+assert (multi.keys[1, :, 3:] == 2).all().item()
+""", site)
+
+
 def test_batched_decode_mask_behavior(venv, tmp_path):
     """CPU check: the patched trees' BatchKVCache masking, without transformers.
 

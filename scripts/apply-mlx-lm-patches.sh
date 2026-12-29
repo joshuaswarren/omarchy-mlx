@@ -133,6 +133,7 @@ SERIES_PATCHES=(
   mlx-lm-twoseg-kv.patch
   mlx-lm-twoseg-sealkv.patch
   mlx-lm-twoseg-affine-quant.patch
+  mlx-lm-single-row-kv-reuse.patch
   mlx-lm-prefill-sdpa-tiles.patch
   mlx-lm-prefill-keep-cache.patch
   mlx-lm-prefill-keep-cache-b60.patch
@@ -1001,6 +1002,9 @@ mkdir -p "$SITE/omarchy_mlx"
 cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
    "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
 apply mlx-lm-cold-prefix-kv.patch
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-single-row-kv-reuse.patch
+fi
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
