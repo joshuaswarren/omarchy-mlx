@@ -1,6 +1,6 @@
 --- a/mlx_lm/models/qwen4_exp/layers.py
 +++ b/mlx_lm/models/qwen4_exp/layers.py
-@@ -218,6 +218,6 @@
+@@ -222,6 +222,6 @@
      def _update_cache(
          self, raw_k: mx.array, cache: Any, pad: mx.array | None
 -    ) -> mx.array:
@@ -9,7 +9,7 @@
 +        """Add the raw keys and return the total visible length. The values buffer
          holds the key of each complete block at the block's last row; no other row is
          read. In token rows, the block keys follow trim, save/load and batching of the
-@@ -229,12 +229,20 @@
+@@ -233,12 +233,20 @@
          cache._omarchy_indexer = True
          keys = cache.update_and_fetch(raw_k[:, None], raw_k[:, None])[0][:, 0]
 -        n = keys.shape[1]
@@ -33,7 +33,7 @@
 +            rows = mx.concatenate([boundary, rows], axis=1)
          if start < 0:
              rows = mx.pad(rows, [(0, 0), (-start, 0), (0, 0)])
-@@ -246,6 +254,6 @@
+@@ -250,6 +258,6 @@
          offset = start if pad is None else start - pad
          block_keys = self.rope(self.k_layernorm(pooled), offset=offset)
 -        cache.values[..., n - S : n, :] = block_keys[:, None]
@@ -42,7 +42,7 @@
 +        return n
 
      def __call__(
-@@ -266,7 +274,5 @@
+@@ -270,7 +278,5 @@
          # With left padding, each row's blocks start at its first real token.
          pad = getattr(cache, "left_padding", None)
 -        if cache is not None:
@@ -51,7 +51,7 @@
 +        kv_len = self._update_cache(raw_k, cache, pad) if cache is not None else S
 
          # Every visible token fits in the budget: the causal mask is enough.
-@@ -279,4 +285,14 @@
+@@ -283,4 +289,14 @@
              block_keys = blocks.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
              block_keys = self.block_rope(self.k_layernorm(block_keys))
 +        elif prefix := getattr(cache, "prefix_offset", 0):
@@ -66,7 +66,7 @@
 +            )
          elif pad is None:
              block_keys = cache.values[:, 0, r - 1 : n_blocks * r : r]
-@@ -390,4 +406,15 @@
+@@ -423,4 +439,15 @@
 
 
 +def _take_split(prefix: mx.array, tail: mx.array, rows: mx.array) -> mx.array:
@@ -82,7 +82,7 @@
 +
  class Attention(nn.Module):
      def __init__(self, args: TextArgs):
-@@ -443,5 +470,6 @@
+@@ -476,5 +503,6 @@
          # the masked path (quantized SDPA).
          quantized = hasattr(kv_cache, "bits")
 -        kv_len = (k[0] if quantized else k).shape[2]
@@ -90,15 +90,15 @@
 +        kv_len = prefix + (k[0] if quantized else k).shape[2]
          # Decode always reads only the picked keys. Sparse prefill supports one sequence;
          # below its minimum context the masked path is faster.
-@@ -459,5 +487,6 @@
+@@ -492,5 +520,6 @@
                  (kv_cache.keys, kv_cache.values) if kv_cache is not None else (k, v)
              )
 -            out = self._sparse_attention(q, keys, values, *selection)
 +            segments = (kv_cache.prefix_keys, kv_cache.prefix_values) if prefix else None
 +            out = self._sparse_attention(q, keys, values, *selection, prefix=segments)
-         else:
-             if selection is not None:
-@@ -480,8 +509,9 @@
+         elif (
+             selection is not None and S > 1 and kv_cache is not None and not self.training
+@@ -519,8 +548,9 @@
          tok: mx.array,
          valid: mx.array,
 +        prefix: tuple[mx.array, mx.array] | None = None,
@@ -109,7 +109,7 @@
 +        if prefix is None and q.shape[2] > 1 and self.sparse_prefill_fused and not self.training:
              idx = mx.where(valid, tok, -1).squeeze(0)  # the kernel skips -1
              out = sparse_attention.indexed_attention(
-@@ -491,4 +521,10 @@
+@@ -530,4 +560,10 @@
                  return out[None]
          B, H, S, _ = q.shape
 +        if S == 1 and prefix is not None:
@@ -120,7 +120,7 @@
 +            )
          if S == 1:
              # Copy whole rows of the flat [B * kv_heads * T, D] buffers: (b, g, t) is
-@@ -515,6 +551,10 @@
+@@ -554,6 +590,10 @@
              out = []
              for g in range(self.n_kv_heads):
 -                k = mx.take(keys[0, g], idx, axis=0)[:, None]
