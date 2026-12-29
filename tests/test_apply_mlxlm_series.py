@@ -562,7 +562,7 @@ m = t.search("a", prefix + [94])
 assert (m.shorter, m.longer, m.common_prefix) == (None, b, len(prefix))
 assert t.pop("a", b) == "right"
 m = t.search("a", prefix[:-1])
-assert (m.shorter, m.longer, m.common_prefix) == (None, b, len(prefix) - 1)
+assert (m.shorter, m.longer, m.common_prefix) == (None, a, len(prefix) - 1)
 assert t.pop_prefixes("a", a) == [(1, "one")]
 assert t.get("a", a) == "left"
 assert t.pop("a", a) == "left"

@@ -8,7 +8,7 @@
 +        padding = self.left_padding_list
 +        if (
 +            rows == list(range(self.offset.shape[0]))
-+            and padding is not None
++            and padding
 +            and min(padding) == 0
 +        ):
 +            return
@@ -211,7 +211,7 @@
 +            node = child
 +            if n < len(child.label):
 +                break
-+            if node.tokens is not None:
++            if node.tokens is not None and i > 1:
 +                shorter = node.tokens
 +        if node.tokens is not None and len(node.tokens) == i == len(tokens):
 +            return PromptTrieResult(model, tokens, None, None, 0)
