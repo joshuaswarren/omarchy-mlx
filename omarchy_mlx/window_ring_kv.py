@@ -39,6 +39,7 @@ figures carry over to the packed INT4/INT8 route.
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from itertools import islice
 from typing import Any
 
 DEFAULT_BLOCK_TOKENS = 64
@@ -153,30 +154,54 @@ class WindowRingCache:
             self.overwrites += 1
         self._slots[idx] = block
 
+    def _stage(self, tokens: Iterable[Any]) -> int:
+        """Append the surviving suffix and return the number of skipped blocks."""
+        b = self.block_tokens
+        # Exact built-ins allow direct slicing. An arbitrary iterable
+        # (including a subclass with custom iteration) must be consumed.
+        if type(tokens) in (list, tuple, range, bytes, bytearray, str):
+            skip = (len(self._tail) + len(tokens)) // b - self.n_slots
+            if skip <= 0:
+                self._tail.extend(tokens)
+                return 0
+            # The first skipped block absorbs any prior partial tail.
+            suffix = tokens[skip * b - len(self._tail) :]
+            self._tail = suffix if type(suffix) is list else list(suffix)
+            return skip
+
+        # Once two rings are staged, the second completely overwrites
+        # the first. Discard only whole blocks to preserve alignment.
+        capacity = self.n_slots * b
+        pending = self._tail.copy()
+        stream = iter(tokens)
+        skipped = 0
+        while True:
+            pending.extend(islice(stream, 2 * capacity - len(pending)))
+            if len(pending) < 2 * capacity:
+                break
+            del pending[:capacity]
+            skipped += self.n_slots
+        extra = len(pending) // b - self.n_slots
+        if extra > 0:
+            del pending[:extra * b]
+            skipped += extra
+        self._tail = pending
+        return skipped
+
     def extend(self, tokens: Iterable[Any]) -> None:
-        self._tail.extend(tokens)
+        skip = self._stage(tokens)
         b = self.block_tokens
         n_full = (len(self._tail) // b) * b
         if not n_full:
             return
-        # Large prefill: when one call flushes more full blocks than the
-        # ring holds (n_full above n_slots * b), the earliest blocks are
-        # overwritten by later blocks of this same call. Fast-forward the
-        # ring state for them (fill then wrap) and materialize only the
-        # survivors, so per-call span writes stay bounded by the slot
-        # count. Head/size/span/overwrite accounting ends identical to
-        # pushing every block.
-        start = n_full - self.n_slots * b
-        if start > 0:
-            skip = start // b
+        # Advance head and counters as though each dropped block was pushed.
+        if skip:
             fill = min(skip, self.n_slots - self._size)
             self._size += fill
             self.span_allocs += fill
             self._head = (self._head + skip - fill) % self.n_slots
             self.overwrites += skip - fill
-        else:
-            start = 0
-        for i in range(start, n_full, b):
+        for i in range(0, n_full, b):
             self._push_block(tuple(self._tail[i : i + b]))
         del self._tail[:n_full]
 

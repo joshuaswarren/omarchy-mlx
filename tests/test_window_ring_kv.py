@@ -12,6 +12,7 @@ Pure Python: no mlx import, no GPU, no weights.
 """
 import random
 import sys
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -155,7 +156,45 @@ class TestWindowRing:
         assert c2.span_allocs == 4 and c2.span_frees == 0
         assert c2.overwrites == 36          # 40 blocks - 4 slots
         assert c2.retained_tokens == 64 + 7
-    def test_large_prefill_push_count_bounded(self):
+
+    @pytest.mark.parametrize("source", [list, tuple, range, iter])
+    def test_prefill_staging_is_bounded(self, source):
+        # Exclude storage already owned by the caller. Even a list of
+        # references to the whole input would need over a MiB here.
+        values = range(200_000)
+        tokens = values if source is range else source(values)
+        ring = WindowRingCache(256, 16)
+        if tracemalloc.is_tracing():
+            pytest.skip("requires an isolated tracemalloc peak")
+        tracemalloc.start()
+        try:
+            ring.extend(tokens)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        assert peak < 128 * 1024
+        assert ring.dense_view() == tuple(values[-256:])
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_prefill_alignment_and_counters(self, stream):
+        # A partial first block, several wraps, and an update completing
+        # the final partial block of a non-block-aligned window.
+        ring = WindowRingCache(11, 4)
+        ref = WindowRingCache(11, 4)
+        start = 0
+        for count in (7, 23, 50, 3, 129, 1, 11, 48):
+            values = range(start, start + count)
+            ring.extend(iter(values) if stream else list(values))
+            for token in values:
+                ref.extend([token])
+            start += count
+            assert ring.dense_view() == ref.dense_view() == tuple(range(max(start - 11, 0), start))
+            assert ring.retained_tokens == ref.retained_tokens
+            assert ring.span_allocs == ref.span_allocs
+            assert ring.overwrites == ref.overwrites
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_large_prefill_push_count_bounded(self, stream):
         # Regression: _push_block must run only for surviving blocks, so
         # unoptimized materialize-everything code fails this count.
         calls = []
@@ -166,7 +205,8 @@ class TestWindowRing:
                 super()._push_block(block)
 
         c = Counting(64, 16)             # 4 slots
-        c.extend(range(16 * 40 + 7))     # one call: 40 full blocks + 7 tail
+        values = range(16 * 40 + 7)      # 40 full blocks + 7 tail
+        c.extend(iter(values) if stream else values)
         assert calls == [
             tuple(range(576, 592)),
             tuple(range(592, 608)),
