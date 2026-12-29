@@ -2,8 +2,8 @@
 
 ``NamespacedKV`` in ``dory2`` gives point lookups on the
 ``(model, loop_depth, tenant_salt)`` triple; a prompt cache needs
-*longest-prefix* matching over token sequences, where a flat dict degenerates
-to an O(entries * prompt_len) scan per request under multi-tenant load.
+*longest-prefix* matching over token sequences. This standalone reference
+index is not connected to the serving cache.
 
 ``PrefixRadixIndex`` keeps one compressed trie per salted namespace
 (``dory2.kv_key``), so a lookup walks only the query's own tokens - O(prefix
@@ -12,14 +12,14 @@ Matched KV blocks come back as the stored tuple itself: block reuse is
 zero-copy, never a slice or rebuild. A tenant can only ever walk its own
 tree, so salts isolate prefixes the same way the point-key hash does.
 
-``NaivePrefixIndex`` implements the identical API over a flat dict for the
-before/after benchmark; ``scripts/bench_prefix_radix.py`` measures both.
+``NaivePrefixIndex`` is a full-scan test oracle, not the server baseline.
+``scripts/bench_prefix_radix.py`` compares against MLX-LM's PromptTrie.
 
 Pure Python: no mlx import, no GPU, no weights.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
 
 from .dory2 import kv_key
@@ -184,9 +184,8 @@ class PrefixRadixIndex:
 class NaivePrefixIndex:
     """The flat-dict baseline: same API, longest prefix by full scan.
 
-    What a (tenant -> {token-tuple: blocks}) map costs per lookup today:
-    every stored key is compared against the prompt, so the lookup is
-    O(entries * shared_len) and slows down as the cache fills.
+    This deliberately simple oracle scans stored keys. A dictionary
+    indexed by the available prefix lengths need not do that.
     """
 
     def __init__(self) -> None:

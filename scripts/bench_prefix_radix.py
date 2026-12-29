@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Before/after latency microbenchmark for the salted prefix-radix index.
+"""Standalone prefix lookup benchmark against MLX-LM's PromptTrie.
 
 Workload mirrors multi-tenant serve: each tenant shares a long system
 prompt header; every stored prompt is header + unique user tail. Lookups
 are mostly hits extended by fresh suffix tokens (the multi-turn case) plus
 cross-tenant-shaped misses.
 
-  before: NaivePrefixIndex  - flat dict, O(entries * shared_len) per lookup
-  after:  PrefixRadixIndex  - compressed trie, O(prefix_len) per lookup
+Each arm returns the deepest stored prefix length and its blocks. PromptTrie
+also computes a longer candidate, which the radix index does not provide.
+This measures neither full server reuse nor inference throughput.
 
 Usage: python3 scripts/bench_prefix_radix.py [--tenants N] [--prompts N]
        [--lookups N] [--reps N]
@@ -21,12 +22,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from omarchy_mlx.prefix_radix import NaivePrefixIndex, PrefixRadixIndex
+from omarchy_mlx.dory2 import kv_key
+from omarchy_mlx.prefix_radix import PrefixRadixIndex
 
 
 def build_workload(seed: int, n_tenants: int, n_prompts: int):
     rng = random.Random(seed)
-    tenants = [(f"model-x", 0, f"salt-{i}") for i in range(n_tenants)]
+    tenants = [("model-x", 0, f"salt-{i}") for i in range(n_tenants)]
     headers = {t: [rng.randrange(50257) for _ in range(256)] for t in tenants}
     prompts = []   # (tenant, tokens)
     for i in range(n_prompts):
@@ -50,17 +52,23 @@ def make_queries(seed: int, headers, prompts, n_lookups: int):
     return queries
 
 
-def time_index(index, workload, queries, reps):
-    for t, toks in workload:
-        index.store(t[0], t[1], t[2], toks, blocks=(f"blk:{hash(tuple(toks)) & 0xffff}",))
-    # warm
+def trie_lookup(trie, tenant, tokens):
+    namespace = kv_key(*tenant)
+    result = trie.search(namespace, tokens)
+    prefix = result.exact if result.exact is not None else result.shorter
+    if prefix is None:
+        return 0, None
+    return len(prefix), trie.get(namespace, prefix)
+
+
+def time_index(lookup, queries, reps):
     for t, q in queries[:64]:
-        index.longest_match(t[0], t[1], t[2], q)
+        lookup(t, q)
     best = float("inf")
     for _ in range(reps):
         t0 = time.perf_counter_ns()
         for t, q in queries:
-            index.longest_match(t[0], t[1], t[2], q)
+            lookup(t, q)
         best = min(best, (time.perf_counter_ns() - t0) / len(queries))
     return best
 
@@ -76,24 +84,33 @@ def main() -> int:
     headers, workload = build_workload(0, args.tenants, args.prompts)
     queries = make_queries(0, headers, workload, args.lookups)
 
-    naive, radix = NaivePrefixIndex(), PrefixRadixIndex()
-    ns_naive = time_index(naive, workload, queries, args.reps)
-    ns_radix = time_index(radix, workload, queries, args.reps)
+    from importlib.metadata import version
+    from mlx_lm.models.cache import PromptTrie
 
-    # parity: both indexes must agree on every query
-    disagree = 0
-    for t, q in queries[:256]:
-        a = naive.longest_match(*t, q)
-        b = radix.longest_match(*t, q)
-        if a.reusable_tokens != b.reusable_tokens:
-            disagree += 1
+    trie, radix = PromptTrie(), PrefixRadixIndex()
+    for i, (tenant, tokens) in enumerate(workload):
+        blocks = (f"blk:{i}",)
+        trie.add(kv_key(*tenant), tokens, blocks)
+        radix.store(*tenant, tokens, blocks=blocks)
+
+    def baseline(t, q):
+        return trie_lookup(trie, t, q)
+
+    def candidate(t, q):
+        result = radix.longest_match(*t, q)
+        return result.reusable_tokens, result.blocks
+
+    disagree = sum(baseline(t, q) != candidate(t, q) for t, q in queries)
+    ns_trie = time_index(baseline, queries, args.reps)
+    ns_radix = time_index(candidate, queries, args.reps)
 
     out = {
         "entries": len(radix), "tenants": args.tenants,
         "lookups": args.lookups, "reps": args.reps,
-        "before_ns_per_lookup": round(ns_naive, 1),
-        "after_ns_per_lookup": round(ns_radix, 1),
-        "speedup_x": round(ns_naive / ns_radix, 1),
+        "mlx_lm": version("mlx-lm"),
+        "prompt_trie_ns_per_lookup": round(ns_trie, 1),
+        "radix_ns_per_lookup": round(ns_radix, 1),
+        "prompt_trie_over_radix": round(ns_trie / ns_radix, 2),
         "parity_disagreements": disagree,
     }
     print(json.dumps(out, indent=1))

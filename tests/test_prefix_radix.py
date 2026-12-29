@@ -27,6 +27,30 @@ T_D = ("model-x", 1, "salt-a")
 T_M = ("model-y", 0, "salt-a")
 
 
+def test_benchmark_uses_one_search_and_only_reusable_blocks():
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from omarchy_mlx.dory2 import kv_key
+    from scripts.bench_prefix_radix import trie_lookup
+
+    trie = Mock()
+    trie.get.return_value = ("block",)
+    for exact, shorter in (([1, 2, 3], [1, 2]), (None, [1, 2]), (None, None)):
+        trie.reset_mock()
+        trie.search.return_value = SimpleNamespace(
+            exact=exact, shorter=shorter, longer=[1, 2, 3, 4])
+        result = trie_lookup(trie, T_A, [1, 2, 3])
+        trie.search.assert_called_once_with(kv_key(*T_A), [1, 2, 3])
+        prefix = exact or shorter
+        if prefix:
+            assert result == (len(prefix), ("block",))
+            trie.get.assert_called_once_with(kv_key(*T_A), prefix)
+        else:
+            assert result == (0, None)
+            trie.get.assert_not_called()
+
+
 def test_longest_match_picks_the_deepest_stored_prefix():
     idx = PrefixRadixIndex()
     idx.store(*T_A, [10, 20, 30, 40], ("blk1",))
