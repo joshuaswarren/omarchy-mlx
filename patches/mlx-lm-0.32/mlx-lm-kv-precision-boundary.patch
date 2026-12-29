@@ -1,0 +1,220 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -999,4 +999,34 @@
+     off = getattr(entry, "offset", 0)
+     return off if isinstance(off, int) else int(mx.max(off).item())
++
++
++def _omarchy_dense_rows(entries, start, nested=False):
++    """Number of real input rows until the next affine KV conversion."""
++    remaining = 0
++    for entry in entries:
++        if isinstance(entry, CacheList):
++            entry = entry.caches
++        if isinstance(entry, (tuple, list)):
++            gap = _omarchy_dense_rows(entry, start, True)
++        elif isinstance(entry, (KVCache, BatchKVCache, RotatingKVCache)):
++            if nested and isinstance(entry, RotatingKVCache):
++                continue
++            if getattr(entry, "_omarchy_indexer", False):
++                continue
++            gap = start - _entry_offset(entry)
++        else:
++            continue
++        if gap > 0 and (not remaining or gap < remaining):
++            remaining = gap
++    return remaining
++
++
++def _omarchy_kv_prefill_rows(rows, cache, bits, start):
++    # A long prefill and the same prefix split across requests must pack
++    # after the same token, independent of prefill chunk size.
++    if bits not in (4, 8) or start <= 0 or _SEAL_KV or _TRACKK_KV:
++        return rows
++    gap = _omarchy_dense_rows(cache, start)
++    return min(rows, gap) if gap else rows
+
+
+@@ -1403,4 +1433,7 @@
+             n_to_process = min(prefill_step_size, remaining)
+             n_to_process = _omarchy_prefill_chunk(n_to_process, remaining)
++            n_to_process = _omarchy_kv_prefill_rows(
++                n_to_process, prompt_cache, kv_bits, quantized_kv_start
++            )
+             processed = prompt[:n_to_process]
+             _model_call(
+@@ -1657,4 +1690,7 @@
+         while y.size > 1:
+             n_to_process = min(prefill_step_size, y.size - 1)
++            n_to_process = _omarchy_kv_prefill_rows(
++                n_to_process, cache, kv_bits, quantized_kv_start
++            )
+             if serve_step is None:
+                 model(y[:n_to_process][None], cache=cache)
+@@ -2468,4 +2504,7 @@
+             )
+             n_to_process = min(step, tokens.shape[1])
++            n_to_process = _omarchy_kv_prefill_rows(
++                n_to_process, self.prompt_cache, self.kv_bits, self.quantized_kv_start
++            )
+             self.model(tokens[:, :n_to_process], cache=self.prompt_cache)
+             if self.kv_bits is not None:
+@@ -2876,4 +2915,93 @@
+             quantized_kv_start=quantized_kv_start,
+         )
++
++
++class _DeferredKVDecodes:
++    """Step each decode group once per turn until its rows can join.
++
++    A batch cache has one physical write cursor. Joining a dense row to a
++    longer row either packs it immediately or brings conversion forward
++    by the amount of left padding. Keep the existing global admission,
++    lookup and cancellation order across the separate caches.
++    """
++
++    def __init__(self, start):
++        self.start = start
++        self.groups = []
++
++    def __len__(self):
++        return sum(map(len, self.groups))
++
++    @property
++    def uids(self):
++        return [uid for batch in self.groups for uid in batch.uids]
++
++    @property
++    def prompt_cache(self):
++        return [c for batch in self.groups for c in batch.prompt_cache]
++
++    @property
++    def tokens(self):
++        return [row for batch in self.groups for row in batch.tokens]
++
++    @property
++    def max_tokens(self):
++        return [n for batch in self.groups for n in batch.max_tokens]
++
++    @property
++    def _num_tokens(self):
++        return [n for batch in self.groups for n in batch._num_tokens]
++
++    def extract_cache(self, idx):
++        for batch in self.groups:
++            if idx < len(batch):
++                return batch.extract_cache(idx)
++            idx -= len(batch)
++        raise IndexError(idx)
++
++    def filter(self, keep):
++        base = 0
++        for batch in self.groups:
++            end = base + len(batch)
++            rows = [i - base for i in keep if base <= i < end]
++            if len(rows) < len(batch):
++                batch.filter(rows)
++            base = end
++        self.groups = [batch for batch in self.groups if batch]
++
++    def extend(self, batch):
++        gap = _omarchy_dense_rows(batch.prompt_cache, self.start)
++        for other in self.groups:
++            other_gap = _omarchy_dense_rows(other.prompt_cache, self.start)
++            # Ordinary short replies can still share a padded decode
++            # when even the longest remaining reply ends before packing.
++            limit = min(gap, other_gap)
++            if gap == other_gap or (
++                limit and all(
++                    total - used < limit
++                    for group in (batch, other)
++                    for total, used in zip(group.max_tokens, group._num_tokens)
++                )
++            ):
++                other.extend(batch)
++                return
++        self.groups.append(batch)
++
++    def next(self):
++        responses = []
++        packed = None
++        keep = []
++        for batch in self.groups:
++            responses.extend(batch.next())
++            if not batch:
++                continue
++            if len(self.groups) > 1 and not _omarchy_dense_rows(batch.prompt_cache, self.start):
++                if packed is not None:
++                    packed.extend(batch)
++                    continue
++                packed = batch
++            keep.append(batch)
++        self.groups = keep
++        return responses
+
+
+@@ -2951,4 +3079,9 @@
+             quantized_kv_start=quantized_kv_start,
+         )
++        self._defer_kv = (
++            kv_bits in (4, 8) and quantized_kv_start > 0 and not _SEAL_KV and not _TRACKK_KV
++        )
++        if self._defer_kv:
++            self._generation_batch = _DeferredKVDecodes(quantized_kv_start)
+         self._unprocessed_sequences = deque()
+         self._currently_processing = []
+@@ -3255,4 +3388,18 @@
+                 max_active_tokens=self.max_active_tokens,
+             )
++            if n and self._defer_kv:
++                # Merge only equally advanced dense prefixes or packed
++                # prefixes. Leave incompatible arrivals queued in FIFO order.
++                first = (
++                    self._prompt_batch.prompt_cache
++                    if self._prompt_batch
++                    else self._unprocessed_sequences[0][3]
++                )
++                gap = _omarchy_dense_rows(first, self.quantized_kv_start)
++                for i in range(n):
++                    cache = self._unprocessed_sequences[i][3]
++                    if _omarchy_dense_rows(cache, self.quantized_kv_start) != gap:
++                        n = i
++                        break
+             if n > 0:
+                 self._prompt_batch.extend(self._make_batch(n))
+@@ -3306,4 +3453,10 @@
+                 score_heads=self._score_heads,
+             )
++            # Stop before any dense row would receive right padding.
++            # The next turn splits off completed prompts before packing.
++            if self._defer_kv and _omarchy_dense_rows(
++                self._prompt_batch.prompt_cache, self.quantized_kv_start
++            ):
++                step = min(step, min(len(s[0][0]) for s in self._currently_processing))
+             for i, seq in enumerate(self._currently_processing):
+                 response = PromptProcessingBatch.Response(
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -1192,4 +1192,22 @@
+     def _fetch_prompt_cache(self, model_key, prompt, *, needs_history=False):
+         cache, rest = self.prompt_cache.fetch_nearest_cache(model_key, prompt)
++        # Exact hits replay their last token. Divergent hits may already
++        # have been shortened by the LRU. Trimming a quantized cache does
++        # not recover the original dense keys and values before conversion.
++        keep = len(prompt) - max(1, len(rest))
++        if cache and keep < getattr(self.cli_args, "quantized_kv_start", 0):
++            def compressed(entry):
++                if isinstance(entry, cache_utils.CacheList):
++                    entry = entry.caches
++                if isinstance(entry, (list, tuple)):
++                    return any(compressed(child) for child in entry)
++                return isinstance(entry, (
++                    cache_utils.QuantizedKVCache,
++                    cache_utils.RotatingQuantizedKVCache,
++                    cache_utils.BatchQuantizedKVCache,
++                ))
++
++            if compressed(cache):
++                return None, prompt
+         if rest or not prompt:
+             return cache, rest

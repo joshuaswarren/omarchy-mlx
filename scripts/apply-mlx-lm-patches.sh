@@ -146,6 +146,7 @@ SERIES_PATCHES=(
   mlx-lm-sealkv-prokv.patch
   mlx-lm-server-consumer-detokenize.patch
   mlx-lm-request-admission.patch
+  mlx-lm-kv-precision-boundary.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
 )
@@ -940,6 +941,10 @@ fi
 # Reject tokenless input and publish the context only after batch insertion.
 # The 0.32 detokenizer patch above needs the original context publication.
 apply mlx-lm-request-admission.patch
+# The 0.32 server supports compressed prompt caches.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-kv-precision-boundary.patch
+fi
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
 # graph nodes per loop visit on a value that never changes. The view is now kept
