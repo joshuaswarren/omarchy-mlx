@@ -132,7 +132,7 @@ def environment():
     }
     device = mx.default_device()
     env["device"] = {"type": device.type.name}
-    if device.type.name == "GPU":  # the CPU wheel carries no device table
+    if device.type.name.lower() == "gpu":  # the CPU wheel carries no device table
         info = mx.device_info(device)
         env["device"].update(
             {k: info.get(k) for k in ("device_name", "driver_info", "api_version", "total_memory", "gpu_cores")})
