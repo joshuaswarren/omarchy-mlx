@@ -3,8 +3,8 @@
 
 Per-step stop-sequence checking across a batch of streaming decode sessions:
 NaiveStopScan rescans the whole accumulated text for every stop string on
-every feed — O(len x stops) per session per token; StopScan extends a
-per-stop KMP border state over only the new bytes — O(new_bytes x stops).
+every feed — O(len x stops) per session per token; StopScan str.find-scans
+only the new bytes plus a longest-stop tail window — O((piece + max_stop) x stops).
 Both timings cover the whole per-step sequence: one feed() plus one match
 query per session, exactly what a streaming response's stop check costs.
 
