@@ -1402,6 +1402,15 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
 }
 
+static void set_finite_floor_mask(std::vector<float>& mask, int keys) {
+  // Keys 0 and 32 share a subgroup. Scaling either bias before subtracting
+  // the max used to turn both into -inf and poison even the visible key.
+  // Other heads keep equal finite biases and must average their values.
+  std::fill(mask.begin(), mask.end(), -0x1.fep127f);
+  mask[1] = -std::numeric_limits<float>::infinity();
+  mask[keys - 1] = 0.0f;
+}
+
 TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 reference and composed route") {
   if (!compute_available()) {
     return;
@@ -1484,6 +1493,7 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
     bool use_sinks;
     bool causal_no_mask;
     bool all_masked;
+    bool finite_floor = false;
   };
   const std::vector<Case> cases{
       {24, 8, 1,    true,  false, true,  false, false},
@@ -1499,6 +1509,8 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
       {24, 8, 65,   true,  false, false, false, false},
       {24, 8, 65,   true,  true,  false, false, false},
       {24, 8, 64,   true,  false, true,  false, true},
+      // 257 keys exceed SingleMs and GQA ratio 5 excludes SplitMs.
+      {5, 1, 257, true, false, false, false, false, true},
   };
   const int width = 128;
   const float scale = 1.0f / std::sqrt(static_cast<float>(width));
@@ -1527,6 +1539,9 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
                 -std::numeric_limits<float>::infinity();
           }
         }
+      }
+      if (c.finite_floor) {
+        set_finite_floor_mask(m_host, c.keys);
       }
       mask_st = make_bf16(m_host, Shape{1, mask_heads, 1, c.keys}, stream);
     }
@@ -1594,7 +1609,11 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
       // kernel; k_len>=512 -> Wave 5D/6C split-Ms (P1+P2), which replaced
       // the serial online kernel. The composed online MaskSinks kernel is
       // the fallback when both Ms routes decline.
-      if (c.keys <= 256) {
+      if (c.finite_floor) {
+        CHECK_EQ(fast_disp, 1u);
+        CHECK_EQ(fast_kid, static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeOnlineMaskSinksSg32BF16Hd128));
+      } else if (c.keys <= 256) {
         CHECK_EQ(fast_disp, 1u);
         CHECK_EQ(fast_kid, static_cast<int64_t>(
             omarchy::ComputeKernel::SdpaDecodeSingleMsBF16Hd128));
@@ -3813,6 +3832,7 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
     bool broadcast_mask;
     bool use_sinks;
     bool all_masked;
+    bool finite_floor = false;
   };
   const std::vector<Case> cases = {
       {24, 8, 1, 0, 64, true, false, true, false},
@@ -3830,7 +3850,9 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
       {24, 8, 65, 0, 64, false, false, true, false},    // sinks only
       {24, 8, 65, 0, 64, true, false, false, false},    // mask only
       {24, 8, 65, 0, 64, false, false, false, false},   // neither mask nor sinks
+      {8, 8, 65, 0, 64, true, false, false, false, true}, // finite BF16 floor
       {8, 8, 64, 0, 64, true, false, true, true},       // all -inf masked + sinks
+      {8, 8, 64, 0, 64, true, false, false, true},      // all -inf masked without sinks
   };
 
   constexpr int width = 128;
@@ -3872,6 +3894,9 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
       if (sinks != nullptr) {
         sink_val = static_cast<double>((*sinks)[h]);
         mx = std::max(mx, sink_val);
+      }
+      if (mx == -std::numeric_limits<double>::infinity()) {
+        continue;
       }
       double sum = (sinks != nullptr) ? std::exp(sink_val - mx) : 0.0;
       std::vector<double> acc(w, 0.0);
@@ -3949,6 +3974,9 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
             }
           }
         }
+      }
+      if (c.finite_floor) {
+        set_finite_floor_mask(mv, c.keys);
       }
       mask_st = make_bf16(mv, Shape{1, mask_heads, 1, c.keys}, stream);
     }
@@ -4083,6 +4111,7 @@ TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
     bool broadcast_mask;
     bool use_sinks;
     bool all_masked;
+    bool finite_floor = false;
   };
   const std::vector<Case> cases = {
       {24, 8, 1, 0, 64, true, false, true, false},
@@ -4100,7 +4129,9 @@ TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
       {24, 8, 65, 0, 64, false, false, true, false},    // sinks only
       {24, 8, 65, 0, 64, true, false, false, false},    // mask only
       {24, 8, 65, 0, 64, false, false, false, false},   // neither mask nor sinks
+      {8, 8, 65, 0, 64, true, false, false, false, true}, // finite BF16 floor
       {8, 8, 64, 0, 64, true, false, true, true},       // all -inf masked + sinks
+      {8, 8, 64, 0, 64, true, false, false, true},      // all -inf masked without sinks
   };
 
   constexpr int width = 128;
@@ -4142,6 +4173,9 @@ TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
       if (sinks != nullptr) {
         sink_val = static_cast<double>((*sinks)[h]);
         mx = std::max(mx, sink_val);
+      }
+      if (mx == -std::numeric_limits<double>::infinity()) {
+        continue;
       }
       double sum = (sinks != nullptr) ? std::exp(sink_val - mx) : 0.0;
       std::vector<double> acc(w, 0.0);
@@ -4219,6 +4253,9 @@ TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
             }
           }
         }
+      }
+      if (c.finite_floor) {
+        set_finite_floor_mask(mv, c.keys);
       }
       mask_st = make_bf16(mv, Shape{1, mask_heads, 1, c.keys}, stream);
     }

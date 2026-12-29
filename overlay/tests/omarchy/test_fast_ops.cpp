@@ -1510,6 +1510,9 @@ std::vector<double> host_sdpa(
       for (int r = 0; r < rep; ++r) {
         int head = kv * rep + r;
         for (int qi = 0; qi < qL; ++qi) {
+          if (causal && offset + qi < 0) {
+            continue; // No visible key: leave this output row zero.
+          }
           double max_score = -1e30;
           std::vector<double> scores(kL);
           for (int ki = 0; ki < kL; ++ki) {
@@ -2093,47 +2096,83 @@ TEST_CASE("scaled_dot_product_attention respects strided sink storage") {
   require_close(flat(out, stream), want, 1e-5, "sdpa strided sinks");
 }
 
-TEST_CASE("scaled_dot_product_attention floors a fully masked bool mask") {
+TEST_CASE("scaled_dot_product_attention zeros only fully masked rows") {
   if (!compute_available()) {
     return;
   }
   Stream stream = gpu_stream();
-  const int B = 2, H = 4, KV = 2, qL = 8, kL = 8, D = 128;
-  const float scale = 1.0f / std::sqrt(float(D));
-  auto q_data = pattern(B * H * qL * D, 193);
-  auto k_data = pattern(B * KV * kL * D, 197);
-  auto v_data = pattern(B * KV * kL * D, 199);
-  array q = array(q_data.begin(), Shape{B, H, qL, D}, float32);
-  array k = array(k_data.begin(), Shape{B, KV, kL, D}, float32);
-  array v = array(v_data.begin(), Shape{B, KV, kL, D}, float32);
-  array mask = swapaxes(zeros({1, B, qL, kL}, bool_, stream), 0, 1, stream);
-  auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, -1, "", mask, std::nullopt, false, stream);
-  auto got = flat(out, stream);
-  for (size_t index = 0; index < got.size(); ++index) {
-    CHECK_MESSAGE(
-        std::isfinite(got[index]),
-        "fully masked output ",
-        index,
-        " must stay finite");
-  }
-  std::vector<double> want;
-  want.reserve(got.size());
-  for (int b = 0; b < B; ++b) {
-    for (int h = 0; h < H; ++h) {
-      for (int qi = 0; qi < qL; ++qi) {
-        for (int d = 0; d < D; ++d) {
-          double acc = 0.0;
-          for (int ki = 0; ki < kL; ++ki) {
-            int kv = h / (H / KV);
-            acc += v_data[((b * KV + kv) * kL + ki) * D + d];
-          }
-          want.push_back(acc / kL);
-        }
+  const auto& caps = omarchy::get_command_encoder(stream).device().capabilities();
+  // Batched decode, 512 prefill rows (subgroup softmax), and the
+  // long-row chunked softmax shape. The mask broadcasts over GQA heads.
+  const int B = 2, H = 4, KV = 2;
+  for (auto [qL, kL, D] : {std::tuple{1, 8, 128}, {64, 8, 8}, {1, 8192, 8}}) {
+    for (Dtype dtype : {float32, float16, bfloat16}) {
+      if ((dtype != float32 && !caps.storage_buffer_16bit_access) ||
+          (dtype == float16 && !caps.shader_float16) ||
+          (dtype == bfloat16 && !caps.shader_int16)) {
+        continue;
       }
+      CAPTURE(qL);
+      CAPTURE(kL);
+      CAPTURE(dtype);
+      auto q = zeros({B, H, qL, D}, dtype, stream);
+      auto k = zeros({B, KV, kL, D}, dtype, stream);
+      auto v = ones({B, KV, kL, D}, dtype, stream);
+      auto mask = swapaxes(
+          concatenate(
+              {zeros({1, 1, qL, kL}, bool_, stream),
+               ones({1, 1, qL, kL}, bool_, stream)},
+              1,
+              stream),
+          0, 1, stream);
+      auto run = [&](const array& m) {
+        auto out = fast::scaled_dot_product_attention(
+            q, k, v, 1.0f, -1, "", m, std::nullopt, false, stream);
+        return flat(out, stream);
+      };
+      auto additive = [&](float hidden) {
+        return where(mask, array(0.0f, dtype), array(hidden, dtype), stream);
+      };
+      std::vector<double> want(B * H * qL * D, 1.0);
+      // Even a large finite bias is not a visibility mask.
+      require_close(run(additive(-10000.0f)), want, 0.0, "sdpa finite bias");
+      std::fill_n(want.begin(), H * qL * D, 0.0);
+      require_close(run(mask), want, 0.0, "sdpa bool mask");
+      require_close(
+          run(additive(-std::numeric_limits<float>::infinity())),
+          want, 0.0, "sdpa -inf mask");
     }
   }
-  require_close(got, want, 1e-5, "sdpa fully masked broadcast gqa mean");
+}
+
+TEST_CASE("BF16 online masked attention zeros a hidden query row") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::get_command_encoder(stream).device().capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16) {
+    return;
+  }
+  // Nine queries exclude single-MS and 16 keys fall below split-MS.
+  const int qL = 9, kL = 16, D = 128;
+  auto q = contiguous(zeros({1, 1, qL, D}, bfloat16, stream), false, stream);
+  auto k = contiguous(zeros({1, 1, kL, D}, bfloat16, stream), false, stream);
+  auto v = contiguous(ones({1, 1, kL, D}, bfloat16, stream), false, stream);
+  auto mask = concatenate(
+      {zeros({1, 1, 1, kL}, bool_, stream),
+       ones({1, 1, qL - 1, kL}, bool_, stream)},
+      2, stream);
+  auto additive = where(
+      mask, array(0.0f, bfloat16),
+      array(-std::numeric_limits<float>::infinity(), bfloat16), stream);
+  std::vector<double> want(qL * D, 1.0);
+  std::fill_n(want.begin(), D, 0.0);
+  for (const auto& m : {mask, additive}) {
+    auto out = fast::scaled_dot_product_attention(
+        q, k, v, 1.0f, -1, "", m, std::nullopt, false, stream);
+    require_close(flat(out, stream), want, 0.0, "sdpa online mask");
+  }
 }
 
 TEST_CASE("fp8 conversion matches the upstream bit algorithm") {

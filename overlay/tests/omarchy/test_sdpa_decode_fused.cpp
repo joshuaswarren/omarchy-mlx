@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <functional>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -663,6 +664,45 @@ TEST_CASE("batched bf16 decode is one dispatch and per-row bit-identical") {
       unsetenv("MLX_OMARCHY_SDPA_DECODE_BATCH");
       require_hd_bit_identical(out, composed, stream);
     }
+  }
+}
+
+TEST_CASE("masked BF16 batch decode zeros rows with no visible keys") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  if (!hd_route_ready(stream) ||
+      omarchy::get_command_encoder(stream).device().compute().binding_limit() < 5) {
+    printf("Skipping: masked BF16 decode route refuses on this device\n");
+    return;
+  }
+  constexpr int keys = 256;
+  auto q = contiguous(zeros({2, kHdHeads, 1, kHd}, bfloat16, stream), false, stream);
+  auto k = contiguous(zeros({2, kHdKvHeads, keys, kHd}, bfloat16, stream), false, stream);
+  auto v = contiguous(ones({2, kHdKvHeads, keys, kHd}, bfloat16, stream), false, stream);
+  auto mask = reshape(
+      concatenate({ones({keys}, bool_, stream), zeros({keys}, bool_, stream)}, 0, stream),
+      {2, 1, 1, keys}, stream);
+  auto additive = where(
+      mask, array(0.0f, bfloat16),
+      array(-std::numeric_limits<float>::infinity(), bfloat16), stream);
+  auto sdpa = [&](const array& m) {
+    return fast::scaled_dot_product_attention(
+        q, k, v, kHdScale, -1, "", m, std::nullopt, false, stream);
+  };
+  setenv("MLX_OMARCHY_SDPA_DECODE_BOOL_MASK", "1", 1);
+  auto dispatches = dispatches_for([&] { return sdpa(additive); }, stream);
+  auto hidden = flat(sdpa(mask), stream);
+  auto biased = flat(sdpa(additive), stream);
+  unsetenv("MLX_OMARCHY_SDPA_DECODE_BOOL_MASK");
+  CHECK_EQ(dispatches, 1u);
+  REQUIRE_EQ(hidden.size(), 2 * kHdHeads * kHd);
+  REQUIRE_EQ(biased.size(), hidden.size());
+  for (size_t i = 0; i < hidden.size(); ++i) {
+    float expected = i < hidden.size() / 2 ? 1.0f : 0.0f;
+    REQUIRE_EQ(hidden[i], expected);
+    REQUIRE_EQ(biased[i], expected);
   }
 }
 
