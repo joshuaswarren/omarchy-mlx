@@ -456,6 +456,7 @@ class PatchFetchTests(unittest.TestCase):
                 "mlx-lm-twoseg-kv.patch",
                 "mlx-lm-twoseg-sealkv.patch",
                 "mlx-lm-gpu-suffix.patch",
+                "mlx-lm-rotating-quantized-state.patch",
                 "mlx-lm-sealkv.patch",
                 "mlx-lm-sealkv-prokv.patch",
                 "mlx-lm-batch-kv-compress.patch",

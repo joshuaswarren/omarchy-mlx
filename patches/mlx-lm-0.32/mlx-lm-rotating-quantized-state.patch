@@ -1,0 +1,37 @@
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -1612,16 +1612,29 @@
+
+     @property
+     def state(self):
+-        if self.keys is None or self.offset >= self.keys[0].shape[2]:
+-            return self.keys, self.values
++        # MLX-LM 0.32 saves state alone, including inside CacheList.
++        keys, values = self.keys, self.values
++        if keys is not None and self.offset < keys[0].shape[2]:
++            keys, values = tree_map(
++                lambda x: x[..., : self.offset, :], (keys, values)
++            )
+         return (
+-            tree_map(lambda x: x[..., : self.offset, :], self.keys),
+-            tree_map(lambda x: x[..., : self.offset, :], self.values),
++            keys, values, self.offset, self.keep, self.max_size, self._idx,
++            self.group_size, self.bits,
+         )
+
+     @state.setter
+     def state(self, v):
+-        self.keys, self.values = v
++        if len(v) == 2:
++            # A wrapped window's cursor cannot be inferred from its arrays.
++            if not hasattr(self, "max_size"):
++                raise ValueError("Missing quantized window metadata, rebuild the prompt cache")
++            self.keys, self.values = v
++            return
++        (
++            self.keys, self.values, self.offset, self.keep, self.max_size, self._idx,
++            self.group_size, self.bits,
++        ) = v
+
+     @property
+     def meta_state(self):
