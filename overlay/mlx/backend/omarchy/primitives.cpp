@@ -20700,9 +20700,11 @@ bool dispatch_quantized_gemv_group(
   // geometry and fma order, bit-identical): env-opt-in probe for the
   // upfront load grouping on wave64 parts. Covers every arm that landed
   // on the P2 pick. MLX_OMARCHY_SWIGLU_R2S32_P2_UP=1 opts in, =0 vetoes.
-  if (swiglu_kernel == ComputeKernel::QmmVecQ4SwigluBF16R2S32W2FastP2 &&
-      omarchy::qmm_swiglu_r2s32_p2_up_want(qmm_dev_name)) {
-    swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S32W2FastP2Up;
+  if (swiglu_kernel == ComputeKernel::QmmVecQ4SwigluBF16R2S32W2FastP2) {
+    const char* env = std::getenv("MLX_OMARCHY_SWIGLU_R2S32_P2_UP");
+    if (env != nullptr && env[0] != '\0' && std::strcmp(env, "0") != 0) {
+      swiglu_kernel = ComputeKernel::QmmVecQ4SwigluBF16R2S32W2FastP2Up;
+    }
   }
   ComputeKernel resnorm_kernel =
       dtype == float16 ? ComputeKernel::QmmVecQ4ResNormF16R2S8 : geom.resnorm;
