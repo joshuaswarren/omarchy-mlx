@@ -1,0 +1,24 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -1267,5 +1267,10 @@
+
+-        self.samplers = samplers
++        self.samplers = samplers or [None] * len(uids)
+         self.fallback_sampler = fallback_sampler
+-        self.logits_processors = logits_processors
++        # PromptProcessingBatch.extend can supply None for a plain row.
++        self.logits_processors = (
++            [processors or [] for processors in logits_processors]
++            if logits_processors
++            else [[] for _ in uids]
++        )
+         self.state_machines = state_machines
+@@ -1391,6 +1396,4 @@
+         self.tokens = [self.tokens[idx] for idx in keep]
+-        if any(self.samplers):
+-            self.samplers = [self.samplers[idx] for idx in keep]
+-        if any(self.logits_processors):
+-            self.logits_processors = [self.logits_processors[idx] for idx in keep]
++        self.samplers = [self.samplers[idx] for idx in keep]
++        self.logits_processors = [self.logits_processors[idx] for idx in keep]
+         self.max_tokens = [self.max_tokens[idx] for idx in keep]

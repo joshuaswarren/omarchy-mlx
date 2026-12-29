@@ -77,6 +77,7 @@ SERIES_PATCHES=(
   mlx-lm-exact-prompt.patch
   mlx-lm-release-finished.patch
   mlx-lm-skip-disabled-segment-kv.patch
+  mlx-lm-batch-processor-slots.patch
   mlx-lm-gated-delta-fast-route.patch
   mlx-lm-gated-delta-fast-route-repeat.patch
   mlx-lm-gated-delta-raw.patch
@@ -345,6 +346,9 @@ apply mlx-lm-exact-prompt.patch
 apply mlx-lm-release-finished.patch
 if [[ "$SERIES" == "patches" ]]; then
   apply mlx-lm-skip-disabled-segment-kv.patch
+  # Keep sampler and logits processor slots aligned when plain requests leave
+  # a batch. The 0.32 series already includes upstream MLX-LM #1772 and #1826.
+  apply mlx-lm-batch-processor-slots.patch
 fi
 apply mlx-lm-gated-delta-fast-route.patch
 # GDN fast-route Hk!=Hv repeat: Qwen3.5-9B (Hk=16, Hv=32) hit the composed
