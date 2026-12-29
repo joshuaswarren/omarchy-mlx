@@ -78,6 +78,7 @@ SERIES_PATCHES=(
   mlx-lm-release-finished.patch
   mlx-lm-skip-disabled-segment-kv.patch
   mlx-lm-batch-processor-slots.patch
+  mlx-lm-stream-text-frames.patch
   mlx-lm-gated-delta-fast-route.patch
   mlx-lm-gated-delta-fast-route-repeat.patch
   mlx-lm-gated-delta-raw.patch
@@ -1004,6 +1005,8 @@ cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
 apply mlx-lm-cold-prefix-kv.patch
 # The batch constructor includes the active-token and KV compression options.
 apply mlx-lm-batch-cache-export.patch
+cp "$ROOT/omarchy_mlx/stream_frames.py" "$SITE/mlx_lm/omarchy_stream_frames.py"
+apply mlx-lm-stream-text-frames.patch
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
