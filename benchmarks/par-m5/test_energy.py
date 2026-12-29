@@ -163,7 +163,9 @@ class EnergyTest(unittest.TestCase):
         path = self.linux / "power.json"
         original = path.read_bytes()
         for name in energy.METRICS[1:]:
-            for readings, mean in [([], 0), ([999], 999), ([1] * 5, 1), ([10] * 10, 12)]:
+            for readings, mean in [
+                ([], 0), ([999], 999), ([1] * 5, 1), ([100] * 10, 100), ([10] * 10, 12)
+            ]:
                 with self.subTest(name=name, readings=readings):
                     power = json.loads(original)
                     power["samples_w"][name] = readings
