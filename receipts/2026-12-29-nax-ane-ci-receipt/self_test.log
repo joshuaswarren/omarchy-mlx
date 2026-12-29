@@ -87,7 +87,7 @@ rc=0
 [assemble] mlx_nax: decode=1.25 prefill=2.0 default_enabled=True
 [assemble] ane: decode=1.25 prefill=2.0 default_enabled=True
 [assemble] wrote <tmp>/receipt.json
-negative-controls: ok   want 0 got 0: complete receipt passes: 
+negative-controls: ok   want 0 got 0: complete receipt passes:
 negative-controls: ok   want 2 got 2: receipt missing -> 2: GATE FAIL (2): receipt missing: <tmp>/receipt.json
 negative-controls: ok   want 3 got 3: truncated JSON -> 3: GATE FAIL (3): receipt is not JSON: Unterminated string starting at: line 1 column 12 (char 11)
 negative-controls: ok   want 3 got 3: synthetic receipt refused without --allow-synthetic -> 3: GATE FAIL (3): synthetic_self_test receipt refused (not a measurement)
