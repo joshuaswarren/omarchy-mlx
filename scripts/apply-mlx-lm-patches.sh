@@ -96,6 +96,7 @@ SERIES_PATCHES=(
   mlx-lm-prefill-step-memory.patch
   mlx-lm-fence-step-cap.patch
   mlx-lm-kv-presize.patch
+  mlx-lm-batch-kv-filter.patch
   mlx-lm-speculative-verify.patch
   mlx-lm-dspark-serve-ids.patch
   mlx-lm-gdn-verify-seq.patch
@@ -498,6 +499,9 @@ apply mlx-lm-fence-step-cap.patch
 # completed with the cache allocated once. Quantized KV and other cache classes are unchanged.
 # Kill switch MLX_OMARCHY_KV_PRESIZE=0.
 apply mlx-lm-kv-presize.patch
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-batch-kv-filter.patch
+fi
 # Both pins carry the non-Metal BitLinear gate from ml-explore/mlx-lm #2088.
 # Apply the precision correction separately so existing venvs get it too.
 apply mlx-lm-bitlinear-cpu-fallback.patch mlx-lm-bitlinear-fp32.patch
