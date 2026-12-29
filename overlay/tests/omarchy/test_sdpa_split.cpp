@@ -329,6 +329,18 @@ TEST_CASE("split-K decode SDPA: error against float64 and two dispatches, group 
   }
 }
 
+TEST_CASE("split-K decode SDPA: merge scale cache boundary") {
+  if (!compute_available() || !split_device_ready()) {
+    return;
+  }
+  // Pass 2 caches one weight per thread through 128 blocks. A single
+  // additional key requires a 129th block and takes the uncached path.
+  // check_shape also exercises the 64-key route for group 4.
+  for (int keys : {8192, 8193, 16384, 16385}) {
+    check_shape(4, 1, keys, keys, 0, 1.0f);
+  }
+}
+
 TEST_CASE("split-K decode SDPA: group sizes 1, 2 and 8, long and large-magnitude inputs") {
   if (!compute_available()) {
     return;
