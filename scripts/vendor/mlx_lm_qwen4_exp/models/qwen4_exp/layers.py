@@ -486,7 +486,26 @@ class Attention(nn.Module):
             and (S == 1 or (B == 1 and kv_len >= self._min_context(q, k, v)))
         )
 
-        if sparse:
+        # The unpadded decode selection always contains the current token.
+        # Keep the fused single-sequence KV8 route and use packed gathers only
+        # when they cut the key axis by at least 8x.
+        if (
+            selection is not None
+            and self.sparse_attention
+            and not self.training
+            and S == 1
+            and quantized
+            and (kv_cache.bits == 4 or (kv_cache.bits == 8 and B > 1))
+            and getattr(idx_cache, "left_padding", None) is None
+            and 8 * selection[0].shape[-1] <= kv_len
+        ):
+            from ._packed_attention import selected_quantized_decode
+
+            out = selected_quantized_decode(
+                q, k, v, *selection, scale=self.scale,
+                group_size=kv_cache.group_size, bits=kv_cache.bits,
+            )
+        elif sparse:
             # A slice of the cache buffers is not contiguous: gather from them.
             keys, values = (
                 (kv_cache.keys, kv_cache.values) if kv_cache is not None else (k, v)
