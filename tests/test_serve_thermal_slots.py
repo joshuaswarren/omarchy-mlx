@@ -13,14 +13,21 @@ No mlx and no real sensor: readings are scripted `ThermalSample` values, so
 nothing here is evidence about a real die (see the G29 receipts).
 """
 
+import io
+import json
 import sys
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "serve"))
 
-from mlx_omarchy_serve import thermal  # noqa: E402
+from mlx_omarchy_serve import _mlxlm_server as shim
+from mlx_omarchy_serve import thermal
+
+SENSE_EVERY_TURN = mock.patch.object(thermal, "SAMPLE_INTERVAL_S", 0)
 
 
 def sample(pressure: float) -> thermal.ThermalSample:
@@ -303,6 +310,179 @@ class HysteresisBandTests(unittest.TestCase):
         self.assertEqual((decision.state, decision.max_agent_slots),
                          (thermal.STATE_NOMINAL, 32))
         self.assertEqual(decision.max_agent_slots, decision.batch_size)
+
+
+def _stub_server():
+    """A ResponseGenerator and BatchGenerator with the surfaces the pinned
+    mlx-lm 0.31.3 loop gives the governor, enough for one batch to be
+    admitted (so a ceiling exists to publish)."""
+    mod = types.SimpleNamespace()
+
+    class ResponseGenerator:
+        def __init__(self):
+            self.cli_args = types.SimpleNamespace(prefill_step_size=512, model="some/model",
+                                                  decode_concurrency=8)
+            self._is_distributed = False
+
+        def _tokenize(self, tokenizer, request, args):
+            return "tokenized"
+
+    class BatchGenerator:
+        def __init__(self, *args, completion_batch_size=8, prefill_batch_size=4,
+                     prefill_step_size=None, **kwargs):
+            self.completion_batch_size = completion_batch_size
+            self.prefill_batch_size = prefill_batch_size
+            self.prefill_step_size = prefill_step_size
+            self._generation_batch = []
+            self._prompt_batch = []
+            self._unprocessed_sequences = []
+
+        def next(self):
+            return [], []
+
+    mod.ResponseGenerator = ResponseGenerator
+    mod.BatchGenerator = BatchGenerator
+    return mod
+
+
+def _served(reading):
+    """A server on a scripted reading with one admitted decode batch."""
+    every_turn = SENSE_EVERY_TURN
+    mod = _stub_server()
+    gov = shim.install_thermal_governor(mod)
+    gen = mod.ResponseGenerator()
+    with every_turn, mock.patch.object(thermal, "read_sample", return_value=reading):
+        gen._tokenize(None, None, None)
+        mod.BatchGenerator(completion_batch_size=8, prefill_batch_size=4)
+        gen._tokenize(None, None, None)
+    return gen, gov, every_turn
+
+
+def _health(gen, governor):
+    class Handler:
+        def __init__(self, response_generator):
+            self.response_generator = response_generator
+            self.path = "/health"
+            self.wfile = io.BytesIO()
+            self.headers = []
+
+        send_response = lambda self, status: setattr(self, "status", status)
+        send_header = lambda self, key, value: self.headers.append((key, value))
+        end_headers = lambda self: None
+        _set_completion_headers = lambda self, status_code=200: self.send_response(status_code)
+        do_POST = lambda self: None
+
+    mod = types.SimpleNamespace(ThreadingHTTPServer=object, APIHandler=Handler)
+    captured = {}
+    mod._run_http_server = lambda *a, handler_class=None, **k: captured.update(h=handler_class)
+    shim.install_health_route(mod, governor)
+    mod._run_http_server("127.0.0.1", 0, gen)
+    h = captured["h"](gen)
+    h.do_GET()
+    return json.loads(h.wfile.getvalue())
+
+
+def _models(gen, governor):
+    import io
+    import json
+    import types
+
+    from mlx_omarchy_serve import _mlxlm_server as shim
+
+    class Handler:
+        def __init__(self, response_generator):
+            self.response_generator = response_generator
+            self.alias = ""
+            self.path = "/v1/models"
+            self.wfile = io.BytesIO()
+            self.headers = []
+
+        send_response = lambda self, status: setattr(self, "status", status)
+        send_header = lambda self, key, value: self.headers.append((key, value))
+        end_headers = lambda self: None
+        _set_completion_headers = lambda self, status_code=200: self.send_response(status_code)
+
+        def do_GET(self):
+            raise AssertionError("upstream do_GET must not run for /v1/models")
+
+    mod = types.SimpleNamespace(ThreadingHTTPServer=object, APIHandler=Handler)
+    captured = {}
+    mod._run_http_server = lambda *a, handler_class=None, **k: captured.update(h=handler_class)
+    shim.install_models_route(mod, governor)
+    mod._run_http_server("127.0.0.1", 0, gen)
+    h = captured["h"](gen)
+    h.path = "/v1/models"
+    h.do_GET()
+    return json.loads(h.wfile.getvalue())
+
+
+class PublishedTests(unittest.TestCase):
+    """The serve endpoints carry the state and ceiling for each state."""
+
+    def test_health_publishes_each_state_and_its_ceiling(self):
+        for state, reading in READINGS.items():
+            gen, gov, every_turn = _served(reading)
+            with every_turn, mock.patch.object(thermal, "read_sample", return_value=reading):
+                body = _health(gen, gov)
+            self.assertEqual(body["state"], state, state)
+            self.assertEqual(body["max_agent_slots"],
+                             thermal.agent_slot_ceiling(state, 8), state)
+            # The existing fields keep their meaning beside the new ones.
+            self.assertEqual(body["batch_size"], body["max_agent_slots"], state)
+
+    def test_models_entry_carries_the_block_a_probe_reads(self):
+        for state, reading in READINGS.items():
+            gen, gov, _ = _served(reading)
+            body = _models(gen, gov)
+            self.assertEqual(len(body["data"]), 1)
+            entry = body["data"][0]
+            self.assertEqual(entry["id"], "some/model")
+            self.assertEqual(entry["admission"],
+                             {"state": state,
+                              "max_agent_slots": thermal.agent_slot_ceiling(state, 8)},
+                             state)
+
+    def test_the_band_publishes_the_throttled_cut_on_both_surfaces(self):
+        # Hot, then a cooling reading in the hysteresis band. The loop still
+        # queues and halves the batch there, so both surfaces publish the
+        # throttled cut, never the whole batch the bare reading would name,
+        # and a gate polling either reads one steady ceiling.
+        band = sample(thermal.PRESSURE_THRESHOLD - thermal.HYSTERESIS / 2)
+        gen, gov, every_turn = _served(READINGS[thermal.STATE_THROTTLED])
+        with every_turn, mock.patch.object(thermal, "read_sample", return_value=band):
+            body = _health(gen, gov)
+            entry = _models(gen, gov)["data"][0]
+        self.assertEqual((body["state"], body["max_agent_slots"], body["batch_size"]),
+                         (thermal.STATE_THROTTLED, 4, 4))
+        self.assertEqual(body["batch_size_multiplier"], 0.5)
+        self.assertTrue(body["queueing"])
+        self.assertEqual(body["prefill_batch_size"], 2)
+        self.assertEqual(entry["admission"],
+                         {"state": thermal.STATE_THROTTLED, "max_agent_slots": 4})
+
+    def test_without_a_governor_the_state_is_published_but_no_ceiling(self):
+        # Nothing is governed, so nothing claims a ceiling; the state still
+        # names the band the reading falls in.
+        gen, _, every_turn = _served(READINGS[thermal.STATE_CRITICAL])
+        with every_turn, mock.patch.object(thermal, "read_sample",
+                                            return_value=READINGS[thermal.STATE_CRITICAL]):
+            body = _health(gen, None)
+        self.assertEqual((body["state"], body["max_agent_slots"]),
+                         (thermal.STATE_CRITICAL, None))
+
+    def test_a_distributed_server_publishes_no_ceiling(self):
+        gen, gov, every_turn = _served(READINGS[thermal.STATE_NOMINAL])
+        gen._is_distributed = True
+        with every_turn, mock.patch.object(thermal, "read_sample",
+                                            return_value=READINGS[thermal.STATE_NOMINAL]):
+            body = _health(gen, gov)
+        self.assertIsNone(body["max_agent_slots"])
+        # And the /v1/models entry carries no block at all.
+        self.assertNotIn("admission", _models(gen, gov)["data"][0])
+
+    def test_the_models_payload_without_a_block_is_unchanged(self):
+        out = shim.loaded_models_payload("mlx-community/gemma-4-e4b-it-4bit")
+        self.assertEqual(set(out["data"][0]), {"id", "object", "created"})
 
 
 if __name__ == "__main__":

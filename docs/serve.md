@@ -702,6 +702,33 @@ NeuralSplice's admission gate reads the stream to decide whether to keep
 admitting work to this host; `omarchy_mlx/downshift_kv.py`'s
 `kv_tier_footprint` sizes the conductor's KV spill against the same pressure.
 
+Alongside the ratio, the governor names a discrete `state` and the single
+`max_agent_slots` ceiling that state admits. `/health` carries both, and so
+does the `/v1/models` entry (under `admission`), so a probe that already
+fetches the model list reads the ceiling without a second request:
+
+```json
+{"state": "throttled", "max_agent_slots": 4}
+```
+
+`state` is `nominal` at or under the pressure threshold (0.5, 77.5 °C),
+`throttled` above it, and `critical` above 0.95 (93.25 °C, the last of the
+headroom before the throttle point). A hot governor stays `throttled` through
+its hysteresis band (down to 0.4) until the pressure falls below it, so a die
+sitting on the threshold does not flip the state or the ceiling.
+`max_agent_slots` is the admitted decode
+batch scaled by the state: the whole batch when nominal, the governor's half
+when throttled, and one slot when critical. It is never zero while the server
+answers, never over the admitted batch, and `null` when nothing is governed
+(no governor, no admitted batch, or a distributed server, which the loop
+leaves as launched). It is the same number the decode batch is set to, so the
+published ceiling is the enforced one.
+
+This is an advertisement of the cut the server applies, not a promise about a
+real die: the states and ceilings are pinned by unit tests with scripted
+readings (`tests/test_serve_thermal_slots.py`), and no Apple Silicon run has
+driven them under real pressure yet.
+
 ### Interactive priority for dedicated MLX-LM workers
 
 On the patched MLX-LM 0.31.3 server, `--interactive-priority` replaces native
