@@ -8,7 +8,9 @@ name: Kernel numerics spec
 # and token-parity receipt.
 #
 # coreglass-spec-gate checks the v1 spec pack, kernel wiring, parity table
-# and spill/occupancy receipts on every PR. The existing ruleset on main
+# and spill/occupancy receipts on every PR. It fails a change to ANE code
+# whose ANE safety spec bundle is missing or stale
+# (scripts/ci/coreglass_evidence.py). The existing ruleset on main
 # requires two checks:
 #
 #   numerics spec    Requires a green coreglass-spec-gate and determines
@@ -69,10 +71,14 @@ jobs:
           # Only unchanged pre-gate kernels may omit measured sidecars.
           # Pin the tree, not the PR base: removing evidence must stay red.
           baseline=c7286a361677040317bd11a7452150c47cfdceeb
-          if ! git cat-file -e "${baseline}^{commit}" 2>/dev/null; then
-            git fetch --no-tags --depth=1 origin "$baseline"
-          fi
-          python3 -P scripts/ci/coreglass_evidence.py "$baseline"
+          # ANE code joined the gate later, so it has its own pinned tree.
+          ane_baseline=19b16162f221acd10554ca5da8900b3254b809ca
+          for commit in "$baseline" "$ane_baseline"; do
+            if ! git cat-file -e "${commit}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$commit"
+            fi
+          done
+          python3 -P scripts/ci/coreglass_evidence.py "$baseline" "$ane_baseline"
           python3 -P tests/test_coreglass_evidence.py -v
       - name: Check kernel wiring and fused-kernel numerics
         run: |
