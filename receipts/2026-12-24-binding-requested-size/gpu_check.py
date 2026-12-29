@@ -101,7 +101,7 @@ def over_the_limit():
     if dry:
         return True, "skipped in a dry run"
     try:
-        mx.eval(mx.sum(mx.zeros((items + 1,), dtype=mx.int32)))
+        mx.eval(mx.sum(mx.zeros((limit // 4 + 1,), dtype=mx.int32)))
     except Exception as e:
         works = mx.sum(mx.array([1, 2, 3])).item() == 6
         return "maxStorageBufferRange" in str(e) and works, "refused, and the stream still works" if works else str(e)
