@@ -273,7 +273,11 @@ class DraftShortlist:
             self._markov_fallback = markov_head
 
         self._banks = banks
-        ring = os.environ.get("MLX_OMARCHY_DRAFT_TAIL_RING", "1").strip().lower() not in (
+        # Opt-in until the ring is measured on real MLX: __setitem__ writes
+        # through slice_update, which reuses the buffer only when it can be
+        # donated — a still-alive logits() view would make record() copy the
+        # whole reserved buffer, worse than the concat it replaces.
+        ring = os.environ.get("MLX_OMARCHY_DRAFT_TAIL_RING", "0").strip().lower() not in (
             "0",
             "false",
             "off",

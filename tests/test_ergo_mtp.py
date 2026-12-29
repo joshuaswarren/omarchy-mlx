@@ -1066,6 +1066,16 @@ class DraftShortlistUnitTests(unittest.TestCase):
         self.assertEqual(sl.size, base_size)
         self._parity(head, x, sl)
 
+    def test_tail_ring_is_opt_in_until_measured(self):
+        # The ring writes through slice_update, whose buffer reuse is
+        # unproven on real MLX — default off, env opts in.
+        head = nn.Linear(8, 64, bias=False)
+        head.weight = mx.random.normal((64, 8))
+        sl = self._sl(head)
+        self.assertFalse(sl._banks[0].use_ring)
+        sl = self._sl(head, MLX_OMARCHY_DRAFT_TAIL_RING="1")
+        self.assertTrue(sl._banks[0].use_ring)
+
     def test_tail_ring_grows_in_place(self):
         """Ring tail: record() scatters into reserved rows, no reallocation."""
         mx.random.seed(11)
@@ -1073,7 +1083,7 @@ class DraftShortlistUnitTests(unittest.TestCase):
         head = nn.Linear(h, v, bias=False)
         head.weight = mx.random.normal((v, h))
         x = mx.random.normal((3, h))
-        sl = self._sl(head)
+        sl = self._sl(head, MLX_OMARCHY_DRAFT_TAIL_RING="1")
         self.assertTrue(sl.enabled)
         for b in sl._banks:
             self.assertTrue(b.use_ring)
@@ -1092,7 +1102,7 @@ class DraftShortlistUnitTests(unittest.TestCase):
         head = nn.Linear(h, v, bias=False)
         head.weight = mx.random.normal((v, h))
         x = mx.random.normal((2, h))
-        sl = self._sl(head)
+        sl = self._sl(head, MLX_OMARCHY_DRAFT_TAIL_RING="1")
         w0 = sl._banks[0].w
         base_size = sl.size
         sl.record([20, 21, 22])
@@ -1181,7 +1191,7 @@ class DraftShortlistUnitTests(unittest.TestCase):
         head = nn.Linear(h, v, bias=False)
         head.weight = mx.random.normal((v, h))
         x = mx.random.normal((2, h))
-        sl = self._sl(head)
+        sl = self._sl(head, MLX_OMARCHY_DRAFT_TAIL_RING="1")
         w0 = sl._banks[0].w
         tail_max = int(self.ENV["MLX_OMARCHY_DRAFT_TAIL_MAX"])
         sl.record(list(range(16, 16 + tail_max + 4)))  # overlaps lead range
