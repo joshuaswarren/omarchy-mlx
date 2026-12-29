@@ -466,9 +466,7 @@ def decode(
 
     if prefix_policy is None:
         prefix_policy = confident_prefix
-    elif isinstance(prefix_policy, int):
-        fixed = prefix_policy
-        prefix_policy = lambda confidence: fixed
+    fixed_prefix = isinstance(prefix_policy, int)
 
     def forward(token_ids=None, embeddings=None):
         return caller(
@@ -558,13 +556,14 @@ def decode(
     def fused_rounds(pending):
         mask_row = embed(mx.array([mask_id], dtype=mx.int32))
         proposal, tail_q = [pending], None  # tail_q[i]: the draft distribution of proposal[1 + i]
+        confidence = []
         while len(emitted_all) < max_new_tokens:
             if proposal[0] in stops:
                 state["terminal"] = proposal[0]
                 break
             n = len(proposal)
-            confidence = [] if tail_q is None else mx.max(tail_q, axis=-1).tolist()
-            k_hat = min(max(int(prefix_policy(confidence)), 1), n)
+            predicted = prefix_policy if fixed_prefix else prefix_policy(confidence)
+            k_hat = min(max(int(predicted), 1), n)
 
             queries = block_queries(embed, mask_row, width, tail_q, n, k_hat)
             rows = mx.concatenate([embed(mx.array(proposal, dtype=mx.int32)), queries], axis=0)
@@ -595,19 +594,25 @@ def decode(
             for c in cache:  # keep the accepted verification rows, drop the rest and the block
                 c.trim(n + width - count)
 
-            draft = out[n:].astype(mx.float32)
-            draft[:, mask_id] = -mx.inf
-            draft_q = mx.softmax(draft, axis=-1)
-            if commit(proposal, accepted, nxt, k_hat):
+            if commit(proposal, accepted, nxt, k_hat) or len(emitted_all) >= max_new_tokens:
                 break
             # Block row r drafts logical position k_hat + 1 + r. The base's own token fills
             # position count + 1; the rows after it are the next proposal's draft tokens.
             first = count - k_hat + 1
             if k_hat <= count and first < width:
-                tail_q = draft_q[first:]
-                proposal = [nxt] + mx.argmax(tail_q, axis=-1).tolist()
+                # Only the carried rows need a distribution. Read their IDs and
+                # confidences together before handing the next block to the policy.
+                draft = out[n + first :].astype(mx.float32)
+                draft[:, mask_id] = -mx.inf
+                tail_q = mx.softmax(draft, axis=-1)
+                ids = mx.argmax(tail_q, axis=-1)
+                if not fixed_prefix:
+                    scores = mx.max(tail_q, axis=-1)
+                    mx.eval(ids, scores)
+                    confidence = scores.tolist()
+                proposal = [nxt] + ids.tolist()
             else:
-                proposal, tail_q = [nxt], None
+                proposal, tail_q, confidence = [nxt], None, []
 
     adapter.enabled = False
     adapter.draft_from = None
