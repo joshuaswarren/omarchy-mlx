@@ -118,7 +118,7 @@
 
              # We got a request
              if request is not None:
-@@ -1395,13 +1476,30 @@
+@@ -1499,15 +1580,32 @@
                      )
                      and self._is_batchable(args)
                  ):
@@ -128,6 +128,8 @@
 +                    if prepared_prompt is None:
 +                        try:
 +                            prepared_prompt = self._tokenize(current_tokenizer, request, args)
++                            if not prepared_prompt[0]:
++                                raise ValueError("empty_prompt")
 +                        except Exception as e:
 +                            rqueue.put(e)
 +                            continue
@@ -139,6 +141,8 @@
 +                            context,
 +                            self.cli_args.prefill_step_size,
                          )
+-                        if not prompt:
+-                            raise ValueError("empty_prompt")
 -                    except Exception as e:
 -                        rqueue.put(e)
 -                        continue
