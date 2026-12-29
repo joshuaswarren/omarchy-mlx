@@ -53,13 +53,18 @@ def test_copy_extends_longest_match_and_indexes_only_committed_tokens():
     assert PromptCopy([7] * 8).propose(7) == [7]
 
 
+def test_g24_single_invocation_cli():
+    """G24: one command line carries drafting and quantization together."""
+    assert options('--kv', 'q8', '--prompt-copy') == (8, 0)
+
+
 @pytest.mark.parametrize('version', ['0.31.3', '0.32.0'])
 def test_maya_generation(tmp_path, version):
     package = _patched_mlx_lm(tmp_path, version)
     result = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), str(package.parent), str(tmp_path)],
         env=dict(os.environ, HF_HUB_OFFLINE='1', MLX_OMARCHY_DFLASH2_KERNELS='0'),
-        capture_output=True, text=True, timeout=90,
+        capture_output=True, text=True, timeout=150,
     )
     assert result.returncode == 0, result.stdout + result.stderr
 
@@ -237,7 +242,127 @@ def exercise_dflash(root):
             assert widths[:4] == [8] * 4
 
 
+def exercise_g24(root):
+    """G24: a single decode invocation produces tokens with the DFlash2
+    drafter (and its PromptCopy suffix proposals) over mixed-precision
+    layerwise weights — both features active in one request, no separate
+    API calls."""
+    import json
+    import struct
+    from unittest.mock import patch
+
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from mlx_lm.generate import generate_step, stream_generate
+    from mlx_lm.models.inkling2 import Model
+    from mlx_lm.models.inkling2.dflash2 import (
+        Inkling2DFlash2, _normalize_dflash2_config, load_dflash2,
+    )
+    from mlx_lm.omarchy_maya import PromptCopy as LoopPromptCopy
+    from mlx_lm.tokenizer_utils import TokenizerWrapper
+    from tests.test_mlx_lm_inkling2_load import micro_model_args
+
+    target = Model(micro_model_args())
+    target.eval()
+
+    # Mixed-precision layerwise weights: dominant 4/64, 8/128 overrides on
+    # lm_head and the k/v projections, message gates native — the per-layer
+    # layout the oQ8 checkpoints ship.
+    chosen = {}
+
+    def mixed_predicate(path, module):
+        if not isinstance(module, nn.Linear) or '_message_gate' in path:
+            return False
+        in_features = int(module.weight.shape[1])
+        bits = 8 if (path == 'lm_head' or path.endswith(('k_proj', 'v_proj'))) else 4
+        for group in ((128, 64) if bits == 8 else (64, 32, 16)):
+            if in_features % group == 0:
+                chosen[path] = (bits, group)
+                return {'bits': bits, 'group_size': group}
+        return False
+
+    nn.quantize(target, class_predicate=mixed_predicate)
+    packed_bits = {}
+    for path, module in tree_flatten(target.leaf_modules(), is_leaf=nn.Module.is_module):
+        if isinstance(module, nn.QuantizedLinear):
+            packed_bits[path] = (int(module.bits), int(module.group_size))
+    assert packed_bits['lm_head'][0] == 8, sorted(packed_bits)
+    assert {b for b, _ in packed_bits.values()} == {4, 8}, sorted(packed_bits)
+
+    prompt = mx.array([1, 2, 3, 4, 5, 6, 7])
+    reference = [int(t) for t, _ in generate_step(prompt, target, max_tokens=12)]
+
+    out = root / 'g24'
+    out.mkdir(exist_ok=True)
+    cfg = {
+        'architectures': ['DFlash2DraftModel'], 'speculators_model_type': 'dflash2',
+        'aux_hidden_state_layer_ids': [0, 41, 42, 47, 48], 'sample_from_anchor': True,
+        'mask_token_id': 127, 'block_size': 8, 'selector_rank': 8, 'selector_top_k': 4,
+        'conv_kernel_size': 2, 'conv_group_size': 16,
+        'transformer_layer_config': {
+            'hidden_size': 64, 'num_hidden_layers': 1, 'num_attention_heads': 4,
+            'num_key_value_heads': 2, 'head_dim': 16, 'sliding_window': 32,
+            'rope_parameters': {'rope_theta': 1000000.0}, 'rms_norm_eps': 1e-6,
+            'vocab_size': 128, 'intermediate_size': 128,
+        },
+    }
+    dmodel = Inkling2DFlash2(_normalize_dflash2_config(cfg))
+    dweights = {k.removesuffix('.weight') if 'codebook' in k else k: v
+                for k, v in tree_flatten(dmodel.parameters())}
+    mx.save_safetensors(str(out / 'model.safetensors'), dweights)
+    (out / 'config.json').write_text(json.dumps(cfg))
+    draft = load_dflash2(target, out)
+    vocab = out / 'draft.bin'
+    vocab.write_bytes(struct.pack('<32i', *range(32)))
+
+    class Detokenizer:
+        last_segment = ''
+
+        def add_token(self, token):
+            self.last_segment = str(token)
+
+        def finalize(self):
+            self.last_segment = ''
+
+    class Tokens(TokenizerWrapper):
+        eos_token_ids = set()
+        detokenizer = Detokenizer()
+
+        def __init__(self):
+            pass
+
+    drafted = []
+    real_draft = draft.draft_block
+
+    def counting_draft(*args, **kwargs):
+        drafted.append(1)
+        return real_draft(*args, **kwargs)
+
+    draft.draft_block = counting_draft
+
+    consulted = []
+    real_propose = LoopPromptCopy.propose
+
+    def counting_propose(self, count):
+        found = real_propose(self, count)
+        consulted.append(len(found))
+        return found
+
+    # ONE decode invocation: drafter + suffix proposals over layerwise
+    # mixed-precision weights, all carried by this single call.
+    with patch.object(LoopPromptCopy, 'propose', counting_propose):
+        rows = list(stream_generate(
+            target, Tokens(), prompt, draft_model=draft, max_tokens=12,
+            draft_vocab=vocab, prompt_copy=True, gate=False,
+        ))
+    assert [int(row.token) for row in rows] == reference
+    assert drafted, 'the DFlash2 drafter never proposed inside the decode'
+    assert consulted, 'the suffix proposer never ran inside the decode'
+
+
 if __name__ == '__main__':
     sys.path.insert(0, sys.argv[1])
     exercise()
     exercise_dflash(Path(sys.argv[2]))
+    exercise_g24(Path(sys.argv[2]))
