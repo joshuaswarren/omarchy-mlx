@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -2137,6 +2137,7 @@
+@@ -2657,6 +2657,7 @@
          self._num_tokens = [0] * len(self.uids)
          self._matchers = [ss.matcher() for ss in stop_sequences]
          self._greedy = _UNSET
@@ -8,7 +8,7 @@
          # An empty logprob list is trivially lazy, so an empty batch never
          # forces an eval on the batches extended into it.
          self._current_lazy = True
-@@ -2331,8 +2332,10 @@
+@@ -2868,8 +2869,10 @@
                          token=tokens[i],
                          logprobs=logprobs[i],
                          finish_reason=finish_reason,
@@ -21,68 +21,51 @@
                      )
                  )
              else:
-@@ -2397,6 +2400,7 @@
-         prefill_step_size: int = 2048,
-         max_kv_size: Optional[int] = None,
+@@ -3033,6 +3036,7 @@
+         quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
+         max_active_tokens: Optional[int] = None,
          stream=None,
 +        retain_prompt_cache: bool = True,
      ):
-         self.model = model
-         self.max_tokens = max_tokens
-@@ -2420,6 +2424,7 @@
-             prefill_step_size=prefill_step_size,
+         if kv_bits is not None and kv_bits not in (4, 8):
+             raise ValueError(
+@@ -3083,6 +3087,7 @@
          )
-         self._generation_batch = GenerationBatch.empty(self.model, self.sampler)
+         if self._defer_kv:
+             self._generation_batch = _DeferredKVDecodes(quantized_kv_start)
 +        self._generation_batch.retain_prompt_cache = retain_prompt_cache
          self._unprocessed_sequences = deque()
          self._currently_processing = []
-
-@@ -2662,12 +2667,12 @@
-         if len(self._generation_batch) >= self.completion_batch_size:
-             return prompt_responses, generation_responses
-
--        # Check if we have sequences and add them to the prompt batch
-+        # Prefilling rows already own KV and will move to decode without readmission.
-         n = min(
--            self.prefill_batch_size - len(self._prompt_batch),
-+            self.prefill_batch_size,
-             self.completion_batch_size - len(self._generation_batch),
--            len(self._unprocessed_sequences),
--        )
-+        ) - len(self._prompt_batch)
-+        n = min(n, len(self._unprocessed_sequences))
-         if n > 0:
-             self._prompt_batch.extend(self._make_batch(n))
-
+ 
 --- a/mlx_lm/server.py
 +++ b/mlx_lm/server.py
-@@ -40,6 +40,7 @@
-     make_text_state_machine,
+@@ -42,6 +42,7 @@
      stream_generate,
  )
-+from .models import _omarchy_qwen4_batch_kv as qwen4_kv
  from .models.cache import LRUPromptCache, make_prompt_cache
++from .models import _omarchy_qwen4_batch_kv as qwen4_kv
+ from .tokenizer_utils import StreamingDetokenizer
  from .sample_utils import make_logits_processors, make_sampler
  from .utils import (
-@@ -1331,7 +1332,7 @@
-         return (
-             self.model_provider.is_batchable
-             and args.seed is None
--            and self.cli_args.kv_bits is None
-+            and (self._qwen4_batch or self.cli_args.kv_bits is None)
+@@ -1434,7 +1435,7 @@
+         if not self.model_provider.is_batchable or args.seed is not None:
+             return False
+         bits = self._effective_kv_bits()
+-        return bits is None or (
++        return self._qwen4_batch or bits is None or (
+             bits in (4, 8) and not getattr(self.model_provider, "_has_rotating_cache", False)
          )
-
-     def _fail_batch(self, batch_generator, batch_results, error_name):
-@@ -1359,6 +1360,7 @@
+ 
+@@ -1463,6 +1464,7 @@
          batch_generator = None
          drain_batch = False
          batch_results = {}
 +        self._qwen4_batch = False
-
+ 
          unprocessed_requests = []
-
-@@ -1374,7 +1376,11 @@
-
+ 
+@@ -1478,7 +1480,11 @@
+ 
          while not self._stop:
              request = None
 -            if not drain_batch:
@@ -94,7 +77,7 @@
                  timeout = (
                      None
                      if (batch_generator is not None and len(batch_results) > 0)
-@@ -1395,10 +1401,16 @@
+@@ -1499,12 +1505,18 @@
                      )
                      and self._is_batchable(args)
                  ):
@@ -103,6 +86,8 @@
                          prompt, segments, segment_types, initial_state = self._tokenize(
                              current_tokenizer, request, args
                          )
+                         if not prompt:
+                             raise ValueError("empty_prompt")
 +                        if self._qwen4_batch:
 +                            qwen4_kv.validate_context(len(prompt), args.max_tokens)
 +                            cache = qwen4_kv.make_q8_cache(
@@ -111,28 +96,28 @@
                      except Exception as e:
                          rqueue.put(e)
                          continue
-@@ -1409,10 +1421,13 @@
+@@ -1515,10 +1527,13 @@
                          args.stop_words,
                      )
-
+ 
 -                    self._log_cache_stats()
--                    cache, rest = self.prompt_cache.fetch_nearest_cache(
+-                    cache, rest = self._fetch_prompt_cache(
 -                        current_model_key, prompt
 -                    )
 +                    if self._qwen4_batch:
 +                        rest = prompt
 +                    else:
 +                        self._log_cache_stats()
-+                        cache, rest = self.prompt_cache.fetch_nearest_cache(
++                        cache, rest = self._fetch_prompt_cache(
 +                            current_model_key, prompt
 +                        )
                      prompt_cache_count = len(prompt) - len(rest)
                      N = prompt_cache_count
                      while N > 0:
-@@ -1460,8 +1475,8 @@
+@@ -1573,8 +1588,8 @@
                      # just making sure we don't leave a reference around
                      del cache
-
+ 
 -                    if self.model_provider.cli_args.prompt_cache_bytes is not None:
 -                        total = self.model_provider.cli_args.prompt_cache_bytes
 +                    if not self._qwen4_batch and self.cli_args.prompt_cache_bytes is not None:
@@ -140,10 +125,10 @@
                          active = batch_generator.prompt_cache_nbytes
                          self.prompt_cache.trim_to(n_bytes=total - active)
                      continue
-@@ -1478,20 +1493,33 @@
+@@ -1591,26 +1606,39 @@
                          rqueue.put(e)
                          continue
-
+ 
 +                    self._qwen4_batch = not self._is_distributed and qwen4_kv.enabled(
 +                        model, self.cli_args, DEFAULT_QUANTIZED_KV_START
 +                    )
@@ -151,7 +136,7 @@
 +                        self._qwen4_batch = False
                          self._serve_single((rqueue, request, args), generation_stream)
                          continue
-
+ 
 +                    decode = self.cli_args.decode_concurrency
 +                    prefill = self.cli_args.prompt_concurrency
 +                    step = self.cli_args.prefill_step_size
@@ -169,25 +154,32 @@
 -                        completion_batch_size=self.cli_args.decode_concurrency,
 -                        prefill_batch_size=self.cli_args.prompt_concurrency,
 -                        prefill_step_size=self.cli_args.prefill_step_size,
+-                        kv_bits=self._effective_kv_bits(),
 +                        completion_batch_size=decode,
 +                        prefill_batch_size=prefill,
 +                        prefill_step_size=step,
++                        kv_bits=None if self._qwen4_batch else self._effective_kv_bits(),
+                         kv_group_size=self.cli_args.kv_group_size,
+                         quantized_kv_start=self.cli_args.quantized_kv_start,
+                         max_active_tokens=getattr(
+                             self.cli_args, "max_active_tokens", None
+                         ),
                          stream=generation_stream,
 +                        retain_prompt_cache=not self._qwen4_batch,
                      )
                      unprocessed_requests.append((rqueue, request, args))
                      continue
-@@ -1541,7 +1569,7 @@
+@@ -1660,7 +1688,7 @@
                              uids_to_remove.append(r.uid)
-
+ 
                      # Save the caches at end of segments
 -                    eos_ids = [
 +                    eos_ids = [] if self._qwen4_batch else [
                          r.uid
                          for r in prompt_responses
                          if r.end_of_segment
-@@ -1611,12 +1639,13 @@
-
+@@ -1718,12 +1746,13 @@
+ 
                          if r.finish_reason is not None:
                              result["rqueue"].put(None)
 -                            self.prompt_cache.insert_cache(
@@ -204,23 +196,21 @@
 +                                    cache_type="assistant",
 +                                )
                              del batch_results[r.uid]
-
+ 
                          if result["ctx"]._should_stop:
-@@ -2755,8 +2784,9 @@
-         type=int,
+@@ -2934,7 +2963,8 @@
          default=None,
-         help="Number of bits for KV cache quantization (e.g., 4 or 8). "
--        "Reduces memory usage for long contexts. Disables batching, so "
--        "requests are served one at a time. Default: None (full precision)",
-+        "Reduces memory usage for long contexts. Disables batching except "
-+        "for Qwen4 Q8 on Linux G17C. Qwen4 batching there defaults to Q8; "
-+        "other models default to full precision.",
+         help="Number of bits for KV cache quantization (4 or 8 keep continuous "
+         "batching enabled via BatchQuantizedKVCache; other widths fall back to "
+-        "sequential serving). Default: None (full precision)",
++        "sequential serving). Qwen4 on Linux G17C defaults to Q8; other models "
++        "default to full precision.",
      )
      parser.add_argument(
-         "--kv-group-size",
+         "--max-active-tokens",
 --- a/mlx_lm/models/qwen4_exp/layers.py
 +++ b/mlx_lm/models/qwen4_exp/layers.py
-@@ -257,6 +257,12 @@
+@@ -278,6 +278,12 @@
          offset = cache.offset if cache is not None else 0
          # With left padding, each row's blocks start at its first real token.
          pad = getattr(cache, "left_padding", None)
@@ -230,9 +220,9 @@
 +            offsets = getattr(cache, "offset_list", None)
 +            if padding and not any(padding) and offsets and all(o == offsets[0] for o in offsets):
 +                pad, offset = None, offsets[0]
-         if cache is not None:
-             raw_k = self._update_cache(raw_k, cache, pad)
-         kv_len = raw_k.shape[1]
+         kv_len = self._update_cache(raw_k, cache, pad) if cache is not None else S
+ 
+         # Every visible token fits in the budget: the causal mask is enough.
 --- /dev/null
 +++ b/mlx_lm/models/_omarchy_qwen4_batch_kv.py
 @@ -0,0 +1,78 @@
