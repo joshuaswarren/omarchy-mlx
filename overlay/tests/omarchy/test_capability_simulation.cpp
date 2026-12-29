@@ -1212,10 +1212,10 @@ TEST_CASE("bf16 q4 g64 prefill routes per the profile") {
     const bool cmat16_subgroup_ok =
         c.subgroup_size == 32u || c.subgroup_size == 64u ||
         c.subgroup_size_32_admitted_max_wg >= 128u;
+    // This route stages BF16 inputs as FP16; it needs the FP16 shape, not native BF16.
     const bool coopmat16_arm = !rb && !coopmat_reachable && !nax_bf16_arm &&
         !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
         omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr &&
-        c.cooperative_matrix_bf16 &&
         omarchy::cooperative_matrix_advertises(
             c.cooperative_matrix_shapes,
             omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
@@ -1405,7 +1405,6 @@ TEST_CASE("bf16 q4 g64 small-m prefill takes the 32-row FMA arm") {
   const bool coopmat16_arm = !coopmat_reachable &&
       !omarchy::env_flag("MLX_OMARCHY_NO_COOPMAT") &&
       omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr &&
-      c.cooperative_matrix_bf16 &&
       omarchy::cooperative_matrix_advertises(
           c.cooperative_matrix_shapes,
           omarchy::qmm_prefill_coopmat_shape_f16x16()) &&
