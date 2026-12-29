@@ -1,14 +1,18 @@
 --- a/mlx_lm/server.py
 +++ b/mlx_lm/server.py
-@@ -1841,6 +1841,41 @@
+@@ -1841,6 +1841,45 @@
                      break
 
              rqueue.put(None)
 +
-+            # A speculative step can return a token before the target or
-+            # drafter has consumed it. Only publish their common prefix.
-+            lookup = os.environ.get("MLX_OMARCHY_PROMPT_LOOKUP", "").strip()
-+            speculative = draft_model is not None or (lookup.isdigit() and int(lookup) > 0)
++            try:
++                # A speculative step can return a token before the target or
++                # drafter has consumed it. Only publish their common prefix.
++                lookup = os.environ.get("MLX_OMARCHY_PROMPT_LOOKUP", "").strip()
++                speculative = draft_model is not None or (lookup.isdigit() and int(lookup) > 0)
++            except ValueError:
++                # The reply is complete. Skip caching if a setting cannot be parsed.
++                return
 +            if cache and speculative:
 +                # CacheList.offset only reports the first child.
 +                def leaves(group):

@@ -3,8 +3,8 @@
   "comment": "Declared mlx-lm twin-patch divergences (patches/ = 0.31.3 series, patches/mlx-lm-0.32/ = 0.32 series). sha031/sha032 pin each copy's normalized +/-/\\ payload; scripts/ci/mlx_lm_twin_sync.py check fails when either side drifts past them.",
   "diverged": {
     "mlx-lm-cache-checkpoint.patch": {
-      "sha031": "975f5ec9ad469038a52ae1f0bea8bea6a84bad765b117785f2fcd6f15f76326d",
-      "sha032": "0a8ed52761c139d89e1fa855d0b428b76ab2e4298488e420e4b4037eeb47d774",
+      "sha031": "fece1824a1f92fc5898e512808515abd6599ec6c7b1a50662bc2aae93b193bec",
+      "sha032": "e2177c9f979aa141185db4b2220d88094156d327272127bf6634ec3f1c67c99a",
       "reason": "Both series align speculative checkpoints. Only 0.31.3 uses deferred readback for ordinary serial generation."
     },
     "mlx-lm-gated-delta-fast-route.patch": {

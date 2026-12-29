@@ -149,3 +149,16 @@ def test_verify_every_cache_layer_before_publication(server, monkeypatch):
 
     assert continuation(server, prompt, [Stuck(4)], draft=[Layer(3)]) == miss
     assert continuation(server, prompt, [Layer(2)]) == miss
+
+
+def test_invalid_settings_do_not_send_a_second_completion(server, monkeypatch):
+    # The generator has already delivered EOS. A bad setting at checkpoint
+    # time must not enqueue an error after the response queue's sentinel.
+    prompt = [1, 2, 3]
+    miss = ([], prompt + [7, 8])
+    monkeypatch.setenv("MLX_OMARCHY_PROMPT_LOOKUP", "²")
+    assert continuation(server, prompt, [Layer(4)], stop="eos") == miss
+    if server[1] == "0.31.3":
+        monkeypatch.delenv("MLX_OMARCHY_PROMPT_LOOKUP")
+        monkeypatch.setenv("MLX_OMARCHY_DEFER_TOKENS", "8x")
+        assert continuation(server, prompt, [Layer(12)], stop="eos") == miss
