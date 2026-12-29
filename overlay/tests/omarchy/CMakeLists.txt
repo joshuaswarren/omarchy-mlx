@@ -1524,3 +1524,13 @@ target_compile_options(omarchy_engram_mmap_tests PRIVATE ${SANITIZER_COMPILE_FLA
 target_link_options(omarchy_engram_mmap_tests PRIVATE ${SANITIZER_LINK_FLAGS})
 add_test(NAME omarchy_engram_mmap_tests COMMAND omarchy_engram_mmap_tests)
 set_tests_properties(omarchy_engram_mmap_tests PROPERTIES TIMEOUT 300)
+
+# WB #388: native Vulkan 36 MiB GPU-resident suffix speculator parity and
+# buffer-donation tests (SuffixIngestU32 + SuffixProposeU32).
+add_executable(omarchy_suffix_tests ${CMAKE_CURRENT_SOURCE_DIR}/test_suffix_spec.cpp)
+target_link_libraries(omarchy_suffix_tests PRIVATE mlx doctest)
+target_include_directories(omarchy_suffix_tests PRIVATE
+                           ${CMAKE_CURRENT_SOURCE_DIR}/../../mlx/backend/omarchy)
+target_compile_options(omarchy_suffix_tests PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_suffix_tests PRIVATE ${SANITIZER_LINK_FLAGS})
+doctest_discover_tests(omarchy_suffix_tests)

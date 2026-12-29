@@ -46879,6 +46879,161 @@ void RMSNormSandwich::eval_gpu(
       std::min(params.output_size, omarchy::kMaxComputeGroupCountX));
 }
 
+bool SuffixIngest::use_fallback(Stream s) {
+  if (s.device == Device::cpu) {
+    return true;
+  }
+  const char* env = omarchy::env_str("MLX_OMARCHY_SUFFIX_VULKAN");
+  if (env != nullptr && std::strcmp(env, "0") == 0) {
+    return true;
+  }
+  auto& dev = omarchy::device(s.device.index);
+  const auto& caps = dev.capabilities();
+  return !(
+      dev.compute().binding_limit() >= 3u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u);
+}
+
+void SuffixIngest::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+
+  const array& ring_in = inputs.at(0);
+  const array& table_in = inputs.at(1);
+  const array& data_in = inputs.at(2);
+  array& ring_out = outputs.at(0);
+  array& table_out = outputs.at(1);
+
+  std::optional<array> data_tmp;
+  const array& data =
+      ensure_dense(data_in, data_in.flags().row_contiguous, data_tmp, encoder, s);
+
+  auto donate_or_copy = [&](const array& src, const array& other, array& dst) {
+    // A 2-output primitive stores one reference to each input inside each
+    // sibling's inputs vector, so unique ownership has desc_use_count() ==
+    // outputs.size() (2) and data_shared_ptr().use_count() == 1.
+    const auto& dp = src.data_shared_ptr();
+    const bool can_donate =
+        src.desc_use_count() == static_cast<long>(outputs.size()) &&
+        dp != nullptr && dp.use_count() == 1 && dp->is_owned() &&
+        dp->donatable && src.flags().row_contiguous &&
+        src.size() == src.data_size() && src.offset() == 0 &&
+        dp != data.data_shared_ptr() && dp != other.data_shared_ptr();
+    if (can_donate) {
+      dst.copy_shared_buffer(src);
+    } else {
+      copy_gpu(
+          src,
+          dst,
+          src.flags().row_contiguous ? CopyType::Vector : CopyType::General,
+          s);
+    }
+  };
+  donate_or_copy(ring_in, table_in, ring_out);
+  donate_or_copy(table_in, ring_in, table_out);
+
+  if (data.size() == 0) {
+    return;
+  }
+
+  const uint32_t data_len = checked_u32(data.size(), tag, ring_out);
+  const uint32_t ring_size = checked_u32(ring_out.size(), tag, ring_out);
+  const uint32_t table_size = checked_u32(table_out.size(), tag, table_out);
+  omarchy::ComputeParams p;
+  p.count = data_len;
+  p.operation = static_cast<uint32_t>(way_);
+  p.lhs_size = ring_size - 1u;
+  p.rhs_size = table_size / 16u;
+  p.reduce_size = start_;
+  p.lhs_offset = checked_item_offset(data, data.size(), tag, ring_out);
+  p.rhs_offset = checked_item_offset(ring_out, ring_out.size(), tag, ring_out);
+  p.output_offset =
+      checked_item_offset(table_out, table_out.size(), tag, table_out);
+
+  std::array<omarchy::ComputeBinding, 3> bindings{
+      binding(data), binding(ring_out), binding(table_out)};
+  const uint32_t groups = std::min(
+      (data_len + 255u) / 256u, omarchy::kMaxComputeGroupCountX);
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::SuffixIngestU32, bindings, p, groups);
+}
+
+bool SuffixPropose::use_fallback(Stream s) {
+  if (s.device == Device::cpu) {
+    return true;
+  }
+  const char* env = omarchy::env_str("MLX_OMARCHY_SUFFIX_VULKAN");
+  if (env != nullptr && std::strcmp(env, "0") == 0) {
+    return true;
+  }
+  auto& dev = omarchy::device(s.device.index);
+  const auto& caps = dev.capabilities();
+  return !(
+      dev.compute().binding_limit() >= 5u &&
+      caps.max_compute_work_group_invocations >= 256u &&
+      caps.max_compute_work_group_size[0] >= 256u &&
+      caps.max_compute_shared_memory_size >= 4096u);
+}
+
+void SuffixPropose::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  const std::string tag = name();
+  auto s = stream();
+  auto& encoder = omarchy::get_command_encoder(s);
+
+  const array& hist_in = inputs.at(0);
+  const array& ring_in = inputs.at(1);
+  const array& table_in = inputs.at(2);
+  array& draft_out = outputs.at(0);
+  array& meta_out = outputs.at(1);
+
+  std::optional<array> hist_tmp;
+  std::optional<array> ring_tmp;
+  std::optional<array> table_tmp;
+  const array& hist = ensure_dense(
+      hist_in, hist_in.flags().row_contiguous, hist_tmp, encoder, s);
+  const array& ring = include_corpus_
+      ? ensure_dense(ring_in, ring_in.flags().row_contiguous, ring_tmp, encoder, s)
+      : hist;
+  const array& table = include_corpus_
+      ? ensure_dense(table_in, table_in.flags().row_contiguous, table_tmp, encoder, s)
+      : hist;
+
+  draft_out.set_data(allocate_omarchy(draft_out.nbytes()));
+  meta_out.set_data(allocate_omarchy(meta_out.nbytes()));
+
+  omarchy::ComputeParams p;
+  p.count = static_cast<uint32_t>(length_);
+  p.operation = include_corpus_ ? 1u : 0u;
+  p.lhs_size = checked_u32(hist.size(), tag, draft_out);
+  p.lhs_offset = checked_item_offset(hist, hist.size(), tag, draft_out);
+  p.output_offset =
+      checked_item_offset(draft_out, draft_out.size(), tag, draft_out);
+  p.matrix_m = checked_item_offset(meta_out, meta_out.size(), tag, draft_out);
+  if (include_corpus_) {
+    p.rhs_size = checked_u32(ring.size(), tag, draft_out) - 1u;
+    p.reduce_size = checked_u32(table.size(), tag, draft_out) / 16u;
+    p.output_size = first_;
+    p.aux_size = stop_;
+    p.rhs_offset = checked_item_offset(ring, ring.size(), tag, draft_out);
+    p.aux_offset = checked_item_offset(table, table.size(), tag, draft_out);
+  }
+
+  std::array<omarchy::ComputeBinding, 5> bindings{
+      binding(hist),
+      binding(ring),
+      binding(table),
+      binding(draft_out),
+      binding(meta_out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::SuffixProposeU32, bindings, p, 1u);
+}
+
 bool QmmQ4Top1::use_fallback(Stream s) {
   if (s.device == Device::cpu) {
     return true;

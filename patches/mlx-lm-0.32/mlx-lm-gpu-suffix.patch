@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -1108,6 +1108,7 @@ def speculative_generate_step(
+@@ -1105,6 +1105,7 @@
      lookup_ngram_max: int = 3,
      lookup_ngram_min: int = 2,
      lookup_min_hit_rate: float = 0.3,
@@ -8,12 +8,13 @@
  ) -> Generator[Tuple[mx.array, mx.array, bool], None, None]:
      """
      A generator producing token ids based on the given prompt from the model.
-@@ -1135,7 +1136,11 @@ def speculative_generate_step(
+@@ -1169,7 +1170,12 @@
      # (q_len > 16) and plain decode (q_len 1) do not take this route.
      if os.environ.get("MLX_OMARCHY_SDPA_SPLIT_ROWS") is None:
          os.environ["MLX_OMARCHY_SDPA_SPLIT_ROWS"] = "1"
 -    history = maya.PromptCopy(prompt.tolist(), lookup_ngram_min, lookup_ngram_max) if lookup else None
 +    if suffix_session is not None:
++        suffix_session.set_trimmable(model_trim)
 +        history = suffix_session
 +    else:
 +        history = maya.PromptCopy(prompt.tolist(), lookup_ngram_min, lookup_ngram_max) if lookup else None
@@ -21,7 +22,7 @@
      hit_rate = 1.0
      # mlx-omarchy adaptive num_draft (draft-model path): shrink the draft run by a
      # running EMA of the acceptance fraction so low-acceptance text drafts fewer
-@@ -1200,6 +1205,8 @@ def speculative_generate_step(
+@@ -1253,6 +1259,8 @@
      def _draft_generate(y, num_draft):
          if num_draft == 0:
              return mx.array([], mx.uint32)
@@ -30,7 +31,7 @@
          if lookup:
              return mx.array(draft_list, mx.uint32)
          if logits_processors is None:
-@@ -1230,7 +1237,10 @@ def speculative_generate_step(
+@@ -1282,7 +1290,10 @@
          try:
              while True:
                  num_draft = num_draft_tokens if max_tokens < 0 else min(max_tokens - ntoks, num_draft_tokens)
@@ -42,39 +43,94 @@
                      draft_list = history.propose(num_draft)
                      if not draft_list or hit_rate < lookup_min_hit_rate:
                          # Plain decode for a stretch, pipelined like generate_step;
-@@ -1275,7 +1285,13 @@ def speculative_generate_step(
-                 verify_in = mx.concatenate([y, draft_tokens])
-+                suffix_t0 = (
-+                    time.perf_counter() if suffix_session is not None
-+                    and suffix_session.corpus.adaptive else None
-+                )
-                 with _omarchy_verify_pass(num_draft + 1):
-                     tokens, logprobs = _step(model, model_cache, verify_in, num_draft + 1)
-                     mx.eval(tokens, draft_tokens)
-+                suffix_elapsed = time.perf_counter() - suffix_t0 if suffix_t0 is not None else None
-+
-                 draft_tokens = draft_tokens.tolist()
-                 tokens = tokens.tolist()
+@@ -1326,12 +1337,32 @@
+                     prev_tokens = prev_tokens[
+                         : prev_tokens.size - y.size - num_draft + 1
+                     ]
+-                verify_in = mx.concatenate([y, draft_tokens])
+-                with _omarchy_verify_pass(num_draft + 1):
+-                    tokens, logprobs = _step(model, model_cache, verify_in, num_draft + 1)
+-                    mx.eval(tokens, draft_tokens)
+-                draft_tokens = draft_tokens.tolist()
+-                tokens = tokens.tolist()
++                if suffix_session is not None and num_draft == 0:
++                    verify_in = y
++                    suffix_t0 = (
++                        time.perf_counter() if suffix_session.corpus.adaptive else None
++                    )
++                    tokens, logprobs = _step(model, model_cache, verify_in, 1)
++                    mx.eval(tokens)
++                    suffix_elapsed = (
++                        time.perf_counter() - suffix_t0 if suffix_t0 is not None else None
++                    )
++                    draft_tokens = []
++                    tokens = tokens.tolist()
++                else:
++                    verify_in = mx.concatenate([y, draft_tokens])
++                    suffix_t0 = (
++                        time.perf_counter() if suffix_session is not None
++                        and suffix_session.corpus.adaptive else None
++                    )
++                    with _omarchy_verify_pass(num_draft + 1):
++                        tokens, logprobs = _step(model, model_cache, verify_in, num_draft + 1)
++                        mx.eval(tokens, draft_tokens)
++                    suffix_elapsed = (
++                        time.perf_counter() - suffix_t0 if suffix_t0 is not None else None
++                    )
++                    draft_tokens = draft_tokens.tolist()
++                    tokens = tokens.tolist()
                  n = 0
-@@ -1288,7 +1304,9 @@ def speculative_generate_step(
+                 while n < num_draft:
+                     tn, dtn, lpn = tokens[n], draft_tokens[n], logprobs[n]
+@@ -1344,9 +1375,9 @@
                      yield tn, lpn, True
                      if ntoks == max_tokens:
                          break
 -                if lookup:
-+                if suffix_session is not None:
-+                    suffix_session.observe(num_draft, n, suffix_elapsed)
-+                elif lookup:
++                if suffix_session is None and lookup:
                      hit_rate = 0.8 * hit_rate + 0.2 * (n > 0)
-                 elif spec_adapt and num_draft > 0:
+-                elif spec_adapt and num_draft > 0:
++                elif suffix_session is None and spec_adapt and num_draft > 0:
                      accept_ema = 0.8 * accept_ema + 0.2 * (n / num_draft)
-@@ -1391,4 +1409,6 @@ def stream_generate(
+                 if max_tokens < 0 or ntoks < max_tokens:
+                     ntoks += 1
+@@ -1355,13 +1386,26 @@
+                     yield tokens[n], logprobs[n], False
+
+                 if ntoks == max_tokens:
++                    if suffix_session is not None:
++                        suffix_session.observe(num_draft, n, suffix_elapsed)
+                     break
+
+                 # Roll recurrent layers back to the last accepted token. The
+                 # trimmable layers are trimmed to the same point by _rewind_cache.
++                suffix_replay_elapsed = None
+                 if model_snap is not None and n < num_draft:
++                    replay_t0 = (
++                        time.perf_counter() if suffix_session is not None
++                        and suffix_session.corpus.adaptive else None
++                    )
+                     _omarchy_restore(model_cache, model_snap, verify_in.size)
+                     _replay(model, model_cache, verify_in[: verify_in.size - num_draft + n])
++                    if replay_t0 is not None:
++                        suffix_replay_elapsed = time.perf_counter() - replay_t0
++                if suffix_session is not None:
++                    suffix_session.observe(
++                        num_draft, n, suffix_elapsed, replay_elapsed=suffix_replay_elapsed
++                    )
+                 if draft_snap is not None and n < num_draft:
+                     fed = draft_in.size + num_draft - 1
+                     _omarchy_restore(draft_cache, draft_snap, fed)
+@@ -1446,6 +1490,8 @@
+
+     kwargs["max_tokens"] = max_tokens
+
 +    suffix_corpus = kwargs.pop("suffix_corpus", None)
 +    suffix_session = None
      # mlx-omarchy prompt lookup: MLX_OMARCHY_PROMPT_LOOKUP=K (1..7) drafts up to K
      # tokens per step from earlier text and verifies them in one short pass.
      # Unset, empty or 0 keeps plain decode, as does max_kv_size. A draft model takes precedence.
-     lookup_k = os.environ.get("MLX_OMARCHY_PROMPT_LOOKUP", "")
-@@ -1411,6 +1431,29 @@ def stream_generate(
+@@ -1466,6 +1512,29 @@
              prompt, model, draft_model, stream, prompt_copy=copy,
              draft_vocab=vocab, draft_vocab_dynamic=dynamic, **kwargs
          )
@@ -104,7 +160,9 @@
      elif draft_model is None and lookup_k > 0 and kwargs.get("input_embeddings") is None and kwargs.get("max_kv_size") is None:
          kwargs["num_draft_tokens"] = min(lookup_k, 7)
          for k in ("prompt_progress_callback", "input_embeddings", "max_kv_size"):
-@@ -1481,4 +1524,11 @@ def stream_generate(
+@@ -1514,6 +1583,13 @@
+             )
+
          detokenizer.finalize()
 +        if suffix_session is not None:
 +            # The outer stream reached EOS/length: close the verifier before

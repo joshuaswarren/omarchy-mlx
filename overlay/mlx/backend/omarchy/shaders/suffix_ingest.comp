@@ -1,0 +1,99 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused GPU-resident 36 MiB suffix corpus ingestion (vLLM MRV2 / WB #388).
+//
+// Writes a bounded document slice into the power-of-two token ring and updates
+// both 2-token and 4-token 8-way hash index tables in one compute dispatch
+// using unsigned 32-bit atomicMax (newest ring position wins within a way).
+//
+// Exact parity with scripts/omarchy_suffix.py::_ingest:
+//   - FNV-1a-style newest-first hash: h = (h ^ tok) * 16777619u
+//   - Positions in [width, data_len - 2] are indexed (last element is delimiter)
+//   - Tier 0 (width=2) occupies [0, buckets * 8); tier 1 (width=4) occupies
+//     [buckets * 8, 2 * buckets * 8)
+//
+// Uses core Vulkan 1.0/1.3 compute only (no 16-bit/64-bit/subgroup extensions).
+
+#version 460
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer DataBuf {
+  uint values[];
+} data_buf;
+
+layout(set = 0, binding = 1, std430) buffer RingBuf {
+  uint values[];
+} ring_buf;
+
+layout(set = 0, binding = 2, std430) buffer TableBuf {
+  uint values[];
+} table_buf;
+
+layout(push_constant) uniform Params {
+  uint count;         // data_len
+  uint operation;     // way (0..7)
+  uint lhs_size;      // ring_mask (ring_size - 1)
+  uint rhs_size;      // buckets (table_size / 16)
+  uint reduce_size;   // start (uint32 cursor)
+  uint output_size;
+  uint lhs_offset;    // data_offset
+  uint rhs_offset;    // ring_offset
+  uint output_offset; // table_offset
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+const uint WAYS = 8u;
+const uint FNV_PRIME = 16777619u;
+
+void main() {
+  uint data_len = params.count;
+  uint way = params.operation;
+  uint ring_mask = params.lhs_size;
+  uint buckets = params.rhs_size;
+  uint bucket_mask = buckets - 1u;
+  uint start = params.reduce_size;
+  uint data_off = params.lhs_offset;
+  uint ring_off = params.rhs_offset;
+  uint table_off = params.output_offset;
+  uint tier1_base = buckets * WAYS;
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+
+  for (uint idx = gl_GlobalInvocationID.x; idx < data_len; idx += stride) {
+    uint pos = start + idx;
+    uint tok = data_buf.values[data_off + idx];
+    ring_buf.values[ring_off + (pos & ring_mask)] = tok;
+
+    // Last token is the boundary delimiter, so only idx < data_len - 1 can
+    // carry a continuation and enter the suffix table.
+    if (idx >= 2u && idx + 1u < data_len) {
+      uint t1 = data_buf.values[data_off + idx - 1u];
+      uint t2 = data_buf.values[data_off + idx - 2u];
+      uint h = t1 * FNV_PRIME;
+      h = (h ^ t2) * FNV_PRIME;
+      uint slot0 = (h & bucket_mask) * WAYS + way;
+      atomicMax(table_buf.values[table_off + slot0], pos);
+
+      if (idx >= 4u) {
+        uint t3 = data_buf.values[data_off + idx - 3u];
+        uint t4 = data_buf.values[data_off + idx - 4u];
+        h = (h ^ t3) * FNV_PRIME;
+        h = (h ^ t4) * FNV_PRIME;
+        uint slot1 = tier1_base + (h & bucket_mask) * WAYS + way;
+        atomicMax(table_buf.values[table_off + slot1], pos);
+      }
+    }
+  }
+}

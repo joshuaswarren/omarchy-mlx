@@ -467,6 +467,11 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 # dispatch (fast::rms_norm_sandwich).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-rms-norm-sandwich.patch"
+# GPU-resident 36 MiB suffix speculator ingest & propose (WB #388:
+# fast::suffix_ingest, fast::suffix_propose; shaders/suffix_ingest.comp and
+# shaders/suffix_propose.comp).
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-fast-suffix-spec.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-metal-rope-batch16.patch"
 # Ship the kit-side ANE smoke as the `omarchy-ane-smoke` console script

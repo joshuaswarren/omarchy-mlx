@@ -174,8 +174,8 @@ jobs:
           import sys
           import xml.etree.ElementTree as ET
           cases = ET.parse(sys.argv[1]).findall(".//testcase")
-          if len(cases) != 5 or any(case.find("skipped") is not None for case in cases):
-              sys.exit("Expected five non-skipped installer-backed suffix regressions")
+          if len(cases) != 6 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Expected six non-skipped installer-backed suffix regressions")
           PY
       - name: Check lossless KV tiering and disk spill
         if: matrix.python == '3.11'
