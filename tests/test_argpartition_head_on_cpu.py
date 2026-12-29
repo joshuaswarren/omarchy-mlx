@@ -15,7 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from tests.test_kslab_sandwich_edge_cases import CPU, OMARCHY, as_cxx, between, block, pytestmark, shader  # noqa: F401
+from tests.shader_on_cpu.build import CPU, OMARCHY, as_cxx, shader  # noqa: F401
+from tests.test_kslab_sandwich_edge_cases import between, block, pytestmark  # noqa: F401
 
 PRIMITIVES = (OMARCHY / "primitives.cpp").read_text(encoding="utf-8")
 COMPUTE_H = (OMARCHY / "compute.h").read_text(encoding="utf-8")

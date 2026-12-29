@@ -17,15 +17,6 @@
 
 #include "glsl_on_cpu.h"
 
-inline void memoryBarrierBuffer() {}
-enum { gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease };
-template <typename Place, typename... Semantics>
-uint atomicAdd(Place&& place, uint value, Semantics...) {
-  const uint before = place;
-  place = before + value;
-  return before;
-}
-
 namespace head {
 #include "shader.inc"
 } // namespace head
