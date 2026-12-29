@@ -142,17 +142,18 @@ if restore:
 
 
 @pytest.mark.parametrize(
-    "case",
+    "restore,initial_lengths,trim,tail",
     [
-        (False, 33, 0, 0),
-        (True, 0, 0, 0),
-        (True, 273, 0, 0),
-        (True, 31, 0, 7),
-        (True, 125, 0, 7),
-        (True, 273, 11, 5),
+        (False, (33,), 0, 0),
+        (True, (0,), 0, 0),
+        (True, (273,), 0, 0),
+        # The same seven-token tail stays within a tile or crosses both tile sizes.
+        (True, (31, 125), 0, 7),
+        (True, (273,), 11, 5),
     ],
-    ids=["unsplit", "empty-restore", "prefix-only", "prefix-and-tail",
-         "cross-tile", "trim-into-prefix"],
+    ids=["unsplit", "empty-restore", "prefix-only", "prefix-and-tail", "trim-into-prefix"],
 )
-def test_quantization_preserves_restored_kv(site, case):
-    _run_patched(f"CASE = {case!r}\n{CHILD}", site)
+def test_quantization_preserves_restored_kv(site, restore, initial_lengths, trim, tail):
+    for initial in initial_lengths:
+        case = restore, initial, trim, tail
+        _run_patched(f"CASE = {case!r}\n{CHILD}", site)
