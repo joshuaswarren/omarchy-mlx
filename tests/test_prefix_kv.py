@@ -36,6 +36,9 @@ def test_cold_hybrid_restore_preserves_packed_state_and_isolation(tmp_path):
     (hybrid,), tail = store.fetch_nearest_cache("model", [1, 2, 3, 4])
     assert tail == [4] and hybrid[0].offset == 3 and hybrid[1][0] is None
     assert hybrid[1][1].dtype == mx.bfloat16
+    # Serial decode reads the restored recurrent cache without a batch merge.
+    assert hybrid[1].make_mask(1) is None
+    hybrid[1].advance(1)
     for (path, original), (restored_path, restored) in zip(
         tree_flatten(packed.state), tree_flatten(hybrid[0].state), strict=True
     ):

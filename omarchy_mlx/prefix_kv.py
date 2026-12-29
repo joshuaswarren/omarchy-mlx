@@ -31,7 +31,9 @@ class _Layer:
             return copy(arrays[leaf.name]) if isinstance(leaf, _Plane) else deepcopy(leaf)
 
         # 0.31.3 separates metadata; 0.32 folds it into state for stock caches.
-        cache = object.__new__(self.cls)
+        # Like mlx-lm's from_state, let ArraysCache initialize its padding
+        # and length fields before restoring the 0.31.3 tensor-only state.
+        cache = self.cls.__new__(self.cls)
         cache.state = tree_map(restore_leaf, self.state)
         if self.meta is not None:
             cache.meta_state = deepcopy(self.meta)
