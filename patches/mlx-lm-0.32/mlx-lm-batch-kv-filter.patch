@@ -1,6 +1,6 @@
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -1777,26 +1777,37 @@
+@@ -1106,28 +1106,39 @@
          """
          In-place filter to keep just the given indices in the cache.
          """
@@ -40,6 +40,8 @@
              self.left_padding -= min_left_pad
 -            self.left_padding_list = [p - min_left_pad for p in mirror]
 +            self.left_padding_list = [p - min_left_pad for p in padding]
+             if self.reserve > 0:
+                 self.reserve = max(0, self.reserve - min_left_pad)
 
      def extend(self, other):
          """
