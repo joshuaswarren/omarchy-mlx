@@ -7,7 +7,10 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.models.qwen4_exp import _sparse_attention as sparse_attention
-from mlx_lm.models.base import scaled_dot_product_attention
+from mlx_lm.models.base import (
+    quantized_scaled_dot_product_attention,
+    scaled_dot_product_attention,
+)
 from mlx_lm.models.switch_layers import SwitchGLU
 from mlx_lm.models.gated_delta import gated_delta_update
 from mlx_lm.models.qwen4_exp.config import TextArgs
@@ -55,6 +58,8 @@ _PRIME_1 = 10007
 _TOPK_KEY_BLOCK = 4096
 # The gather prefill reads the keys of this many queries at a time.
 _QUERY_BLOCK = 128
+# Bound each f32 score-shaped intermediate on the dense QSA fallback.
+_QSA_SCORE_BYTES = 64 * 1024 * 1024
 
 
 class RMSNorm(nn.Module):
@@ -388,6 +393,35 @@ def _key_mask(tok: mx.array, valid: mx.array, kv_len: int) -> mx.array:
     return mx.put_along_axis(keep, tok, mx.array(True), axis=-1)[:, None, :, :kv_len]
 
 
+def _selected_prefill(q, k, v, tok, valid, *, kv_len, cache, scale):
+    b, heads, rows, _ = q.shape
+    rows_per_tile = max(1, _QSA_SCORE_BYTES // (4 * b * heads * kv_len))
+    if rows <= rows_per_tile:
+        return scaled_dot_product_attention(
+            q, k, v, cache=cache, scale=scale, mask=_key_mask(tok, valid, kv_len)
+        )
+
+    # Selection already uses absolute cache positions. Slice only query rows,
+    # keeping packed K/V in place and building the dense mask one tile at a time.
+    out = []
+    for lo in range(0, rows, rows_per_tile):
+        hi = min(lo + rows_per_tile, rows)
+        query = q[:, :, lo:hi]
+        mask = _key_mask(tok[:, lo:hi], valid[:, lo:hi], kv_len)
+        if hasattr(cache, "bits"):
+            tile = quantized_scaled_dot_product_attention(
+                query, k, v, scale=scale, mask=mask,
+                group_size=cache.group_size, bits=cache.bits,
+            )
+        else:
+            tile = scaled_dot_product_attention(
+                query, k, v, cache=cache, scale=scale, mask=mask,
+            )
+        mx.eval(tile)
+        out.append(tile)
+    return mx.concatenate(out, axis=2)
+
+
 class Attention(nn.Module):
     def __init__(self, args: TextArgs):
         super().__init__()
@@ -458,6 +492,12 @@ class Attention(nn.Module):
                 (kv_cache.keys, kv_cache.values) if kv_cache is not None else (k, v)
             )
             out = self._sparse_attention(q, keys, values, *selection)
+        elif (
+            selection is not None and S > 1 and kv_cache is not None and not self.training
+        ):
+            out = _selected_prefill(
+                q, k, v, *selection, kv_len=kv_len, cache=kv_cache, scale=self.scale
+            )
         else:
             if selection is not None:
                 # The selection is causal and has no padding: it replaces `mask`.

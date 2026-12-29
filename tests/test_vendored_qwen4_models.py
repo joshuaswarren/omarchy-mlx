@@ -201,6 +201,7 @@ def _stub_mlx_and_mlx_lm():
     base.create_attention_mask = lambda *a, **k: None
     base.create_ssm_mask = lambda *a, **k: None
     base.scaled_dot_product_attention = lambda *a, **k: None
+    base.quantized_scaled_dot_product_attention = lambda *a, **k: None
     cache = types.ModuleType("mlx_lm.models.cache")
     cache.KVCache = type("KVCache", (), {})
     cache.ArraysCache = type("ArraysCache", (), {})
