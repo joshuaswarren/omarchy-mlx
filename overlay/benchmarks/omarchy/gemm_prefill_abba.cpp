@@ -186,12 +186,15 @@ int main(int argc, char** argv) {
   // 2*64*9 + 2*8*65 words) or 18,560 B (fp32: two vec4 banks 2*64*5 +
   // 2*4*65 words) of workgroup shared memory.
   const uint32_t shared_need = fp16 ? 17536u : 18560u;
-  if (chosen_props.limits.maxComputeSharedMemorySize < shared_need)
+  if (chosen_props.limits.maxComputeSharedMemorySize < shared_need) {
     std::fprintf(stderr,
-                 "note: device shared limit %uKB is under the %uB the "
+                 "ERROR: device shared limit %uB is under the %uB the "
                  "double-buffered %s build needs\n",
-                 chosen_props.limits.maxComputeSharedMemorySize / 1024u,
+                 chosen_props.limits.maxComputeSharedMemorySize,
                  shared_need, fp16 ? "fp16" : "fp32");
+    vkDestroyInstance(inst, nullptr);
+    return 1;
+  }
 
   bool fp16_ok = false;
   if (fp16) {
@@ -487,6 +490,11 @@ int main(int argc, char** argv) {
     double max_abs = 0, max_rel = 0;
     for (size_t i = 0; i < cref.size(); ++i) {
       double d = std::fabs(double(cgot[ai][i]) - double(cref[i]));
+      // std::max would silently ignore NaN, even for a whole invalid arm.
+      if (!std::isfinite(d)) {
+        std::fprintf(stderr, "PARITY-FAIL arm %zu: non-finite error at %zu\n", ai, i);
+        return 3;
+      }
       max_abs = std::max(max_abs, d);
       max_rel = std::max(max_rel, d / std::max(1e-3, double(std::fabs(cref[i]))));
     }
