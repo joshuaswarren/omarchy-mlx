@@ -81,16 +81,8 @@ inline bool gather_qmm_tile_coopmat8_bf16_as_f16_bridge_enabled(
       !caps.shader_int16 || !caps.cooperative_matrix_f16_8) {
     return false;
   }
-  if (const char* env =
-          omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16")) {
-    if (env[0] != '\0') {
-      return std::strcmp(env, "0") != 0;
-    }
-  }
-  // Measured default on Apple M1 Max (G13C): fp16 8x8x8 coopmat runs at full
-  // hardware rate whereas bf16 8x8x8 is slower/emulated (or absent). Unmeasured
-  // parts (G13D, G13G, and non-BF16 G14C) stay opt-in via env.
-  return gather_qmm_is_g13c(caps.device_name);
+  const char* flag = omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16");
+  return flag && std::strcmp(flag, "1") == 0;
 }
 
 inline bool gather_qmm_tile_coopmat8_f16_admitted(

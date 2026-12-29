@@ -1,7 +1,11 @@
 # Lean 4 kernel proof receipt for the head-select GPU-evidence merge (superseded)
 
-The [q4-sg32 receipt](../2027-01-01-lean-proof-receipts-q4-sg32/README.md) is
-the live replacement. This directory's JSON and build log were removed
+The rebase of PR #3066 (`feat/g13c-gather-qmm-prefill`) onto main moved the
+pinned `fused_chain.cpp`, `primitives.cpp`, `allocator.cpp`, `device.h`,
+`encoder.h`, `qmm_prefill_select.h` and `qmm_coopmat.comp` bytes, so this
+receipt went stale. The
+[g13c-rebase receipt](../2027-01-01-lean-proof-receipts-g13c-rebase/README.md)
+is the live replacement. This directory's JSON and build log were removed
 because exactly one live receipt may exist.
 
 The superseded receipt covered 13 source pins and four Lean modules at

@@ -1,5 +1,11 @@
 # Lean 4 kernel proof receipt for the #3067 + #3132 post-merge tree
 
+Superseded by the
+[g13c-rebase receipt](../2027-01-01-lean-proof-receipts-g13c-rebase/README.md):
+the rebase of PR #3066 (`feat/g13c-gather-qmm-prefill`) onto main moved the
+pinned source bytes again, so this directory's JSON and build log were
+removed because exactly one live receipt may exist.
+
 The [receipt](lean-proof-receipt.json) covers 13 source pins and four Lean
 modules at `e51e9379e`, the squash merge of PR #3132 (Vulkan: reduce register
 pressure in the subgroup-32 affine Q4 gather) onto the tree that already

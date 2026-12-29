@@ -420,24 +420,22 @@ TEST_CASE("gather_qmm G13C prefill selectors admit measured M1 Max only and hono
           unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT");
           return omarchy::gather_qmm_tile_coopmat8_part_expert("Apple M1 Max (G13C C0)") ? 1 : 0;
         }) == 1);
-  // Combined BF16-as-F16 bridge admission + fold-yield on measured G13C
-  // (works both when native BF16 8x8x8 is absent and when Borealis advertises
-  // slower emulated BF16 8x8x8, and without MLX_OMARCHY_BF16_DIRECT).
   CHECK(in_child([&] {
           unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
           unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16");
           auto c = make_cm8_caps("Apple M1 Max (G13C C0)", /*has_bf16_8=*/false);
-          return (omarchy::gather_qmm_tile_coopmat8_bf16_as_f16_admitted(c) &&
-                  omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, false) &&
+          return (omarchy::gather_qmm_tile_coopmat8_bf16_as_f16_admitted(c) ||
+                  omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, false) ||
                   omarchy::gather_qmm_tile_coopmat8_fold_yields(
                       c, false, true, false, 128u, 4u, 128, true, false))
               ? 1 : 0;
-        }) == 1);
+        }) == 0);
   CHECK(in_child([&] {
           unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
           unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16");
           auto c = make_cm8_caps("Apple M1 Max (G13C C0)", /*has_bf16_8=*/true);
-          return omarchy::gather_qmm_tile_coopmat8_bf16_as_f16_admitted(c) ? 1 : 0;
+          return !omarchy::gather_qmm_tile_coopmat8_bf16_as_f16_admitted(c) &&
+              omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, true);
         }) == 1);
   // Eligible sorted BF16 pair with native BF16 off: F16 bridge disabled -> fold DOES NOT yield.
   CHECK(in_child([&] {
