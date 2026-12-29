@@ -511,7 +511,9 @@ class SystemStageTest(unittest.TestCase):
         for sub in ("packaging", "serve", "scripts", "demo"):
             shutil.copytree(REPO / sub, tarball / sub)
         (tarball / "omarchy_mlx").mkdir()
-        shutil.copy2(REPO / "omarchy_mlx/managed_batch.py", tarball / "omarchy_mlx")
+        modules = ("managed_batch", "__init__", "prompt_cache")
+        for module in modules:
+            shutil.copy2(REPO / f"omarchy_mlx/{module}.py", tarball / "omarchy_mlx")
         for wheel_ver, expected_stamp in (
             ("0.32.4.dev202611222118+cf66ff1d0", "cf66ff1d0"),
             ("0.32.4.dev202611260056", "0.32.4.dev202611260056"),
@@ -539,7 +541,8 @@ class SystemStageTest(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 site = next((stage / "usr/lib/omarchy-mlx/venv").glob("lib/python3.*/site-packages"))
-                self.assertTrue((site / "omarchy_mlx/managed_batch.py").is_file())
+                for module in modules:
+                    self.assertTrue((site / f"omarchy_mlx/{module}.py").is_file())
                 stamp = (site / "mlx_omarchy_serve" / ".build-commit").read_text().strip()
                 self.assertEqual(stamp, expected_stamp)
                 check = subprocess.run(
