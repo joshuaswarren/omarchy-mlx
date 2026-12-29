@@ -100,6 +100,7 @@ int main(int argc, char **argv) {
   const uint32_t T = atoi(argv[1]), HV = atoi(argv[2]), FL = atoi(argv[3]);
   const uint32_t DK = 128, DV = 128, C = getenv("GDN_C") ? (uint32_t)atoi(getenv("GDN_C")) : 64u, CH = (T + C - 1) / C;
   const int ncand = argc - 5;
+  const int parity_only = getenv("GDN_PARITY_ONLY") != NULL;
   VkApplicationInfo app = {VK_STRUCTURE_TYPE_APPLICATION_INFO, 0, "gdnbench", 1, "x", 1, VK_API_VERSION_1_3};
   VkInstanceCreateInfo ii = {VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, 0, 0, &app};
   VkInstance inst; CK(vkCreateInstance(&ii, 0, &inst));
@@ -107,13 +108,14 @@ int main(int argc, char **argv) {
   for (uint32_t i = 0; i < np; i++) {
     VkPhysicalDeviceProperties pr;
     vkGetPhysicalDeviceProperties(pds[i], &pr);
-    if (strstr(pr.deviceName, "Intel") || strstr(pr.deviceName, "Apple M")) {
+    if (strstr(pr.deviceName, "Intel") || strstr(pr.deviceName, "Apple M") ||
+        (parity_only && pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)) {
       pd = pds[i];
       printf("device: %s\n", pr.deviceName);
       break;
     }
   }
-  if (!pd) { fprintf(stderr, "No Intel or Apple M Vulkan device found\n"); return 1; }
+  if (!pd) { fprintf(stderr, "No eligible Vulkan device found\n"); return 1; }
   uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, 0); VkQueueFamilyProperties qp[8]; vkGetPhysicalDeviceQueueFamilyProperties(pd, &nq, qp);
   uint32_t qf = 99; for (uint32_t i = 0; i < nq; i++) if (qp[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qf = i; break; }
   float prio = 1.f; VkDeviceQueueCreateInfo qi = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, 0, 0, qf, 1, &prio};
@@ -213,11 +215,13 @@ int main(int argc, char **argv) {
       for (size_t i = 0; i < n_v; i++) by += ry[i] != ref_y[i];
       for (size_t i = 0; i < n_h; i++) bh += memcmp(&rh[i], &ref_h[i], 4) != 0;
       // pass 0 writes (chunks - 1) snapshots; compare only those (the rest of the buffer is never written)
+      if (parity_only && cn[c] > 1 && getenv("GDN_FLIP_SNAPSHOT")) ((uint8_t *)rs_)[0] ^= 1u;
       if (cn[c] == cn[0] && cn[c] > 1) for (size_t i = 0; i < (size_t)(cn[c] - 1) * n_h; i++) bs += memcmp(&rs_[i], &ref_s[i], 4) != 0;
     }
     printf("%-30s %s  mismatches: y=%ld hf=%ld snap=%ld\n", argv[4 + c], c == 0 ? "(baseline)" : (by || bh || bs) ? "MISMATCH" : "bit-identical", by, bh, bs);
     if (by || bh || bs) bad_any = 1;
   }
+  if (parity_only || bad_any) return bad_any;
   for (int round = 0; round < 3; round++) for (int c = 0; c <= ncand; c++) {
     if (cn[c] > 1) { double u = run_pass(pipes[c], sets[c], &pc0[c], HV * wph[c], 1, 3); if (u < b0[c]) b0[c] = u; }
     double u1 = run_pass(pipes[c], sets[c], &pc1[c], HV * wph[c], cn[c], 3); if (u1 < b1[c]) b1[c] = u1;

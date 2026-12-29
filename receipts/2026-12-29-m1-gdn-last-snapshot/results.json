@@ -1,0 +1,159 @@
+{
+  "scope": "Standalone Vulkan exact GDN prefill scan. Two-pass is opt-in. No model, decode or conv1d timing.",
+  "utc": [
+    "2026-12-29T22:05:02Z",
+    "2026-12-29T22:05:08Z"
+  ],
+  "device": "Apple M1 (G13G B1)",
+  "mesa": "1:27.0.0_devel.20261216.243640.bd50f401232-1",
+  "kernel": "7.3.0-6-1-ARCH",
+  "battery_hotspot_C": [
+    "32.3",
+    "32.3"
+  ],
+  "foreign_gpu_used": 0,
+  "gpu_timeout_delta": 0,
+  "base": "1e9b26f1b78a10a7a442f0d607a0be8d27eba2da",
+  "sha256": {
+    "gdn_prefill_bench.c": "4bead05a96cc40cb829edb612c924ecddedc076f5ea5ebe517ea47b0591c0b83",
+    "base.comp": "e7936802c9fdcb3177e8c8693ef15311ad029bca4f7171c69a77c3cb8f7634f0",
+    "base.spv": "7fa3a7a9d2ddd3f9c585dccb3f30fce67b159b4980c0f37c393025e8191cc387",
+    "next.comp": "ef005a6b134bc9d9a6323ece4ca1f93a5f97fa22eeb9c389d99826a19373e433",
+    "next.spv": "e6ebce00c31b33fa0b7f4f7caf2ea23c84940115ee632a198f4492caac154660"
+  },
+  "inputs": "Harness seed 0x9E3779B97F4A7C15. Dk=Dv=128. Timing: Hv=32, scalar FP32 decay, BF16 q/k/v/beta and y, FP32 state, no mask.",
+  "method": "Five ABBA blocks per shape. A is base, B is next. Each arm checks bits first. Timings are best of three rounds of three dispatches per pass, CLOCK_MONOTONIC submit through fence, normalized per dispatch. ABBA_us entries are [prefix, output, total]. Median of the five within-block means per arm. Reductions compare those medians.",
+  "parity": "Zero mismatches for BF16 y, FP32 hf and each written snapshot against base. Also checked y and hf against one-pass next. Hv=4, C=64: T=2,63,64,65,127,128,129,192,256 with flags 4; T=129 with flags 0 through 7. Reopened at T=2 after timing.",
+  "commands": [
+    "export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/aurora_icd.aarch64.json",
+    "git show 1e9b26f1b78a10a7a442f0d607a0be8d27eba2da:overlay/tests/omarchy/gdn_prefill_bench/gdn_prefill_bench.c > bench.c; cc -O2 bench.c -lvulkan -o bench",
+    "git show 1e9b26f1b78a10a7a442f0d607a0be8d27eba2da:overlay/mlx/backend/omarchy/shaders/gated_delta_prefill.comp > base.comp; cp overlay/mlx/backend/omarchy/shaders/gated_delta_prefill.comp next.comp",
+    "for s in base next; do glslc -O --target-env=vulkan1.3 $s.comp -o $s.spv; MESA_SHADER_CACHE_DISABLE=true AGX_MESA_DEBUG=shaderdb ./bench 2 2 4 $s.spv; done",
+    "export GDN_C=64; for t in 2 63 64 65 127 128 129 192 256; do ./bench $t 4 4 base.spv next.spv next.spv:4:$t; done",
+    "for f in {0..7}; do ./bench 129 4 $f base.spv next.spv next.spv:4:129; done",
+    "for i in {1..5}; do for t in 128 256; do ./bench $t 32 4 base.spv next.spv next.spv base.spv; done; GDN_C=128 ./bench 128 32 4 base.spv next.spv next.spv base.spv; done",
+    "./bench 2 2 4 next.spv base.spv"
+  ],
+  "shapes": {
+    "T128_C64": {
+      "median_us": [
+        4104.85,
+        3302.6
+      ],
+      "latency_reduction_pct": 19.54,
+      "faster_blocks": 5,
+      "ABBA_us": [
+        [
+          [1724.0, 2335.5, 4059.4],
+          [1027.9, 2274.5, 3302.4],
+          [1005.3, 2297.6, 3302.8],
+          [1779.2, 2291.8, 4071.0]
+        ],
+        [
+          [1808.5, 2303.8, 4112.3],
+          [930.8, 2294.6, 3225.4],
+          [1029.5, 2314.2, 3343.7],
+          [1781.2, 2286.6, 4067.8]
+        ],
+        [
+          [1856.4, 2302.2, 4158.6],
+          [1004.1, 2285.8, 3289.9],
+          [984.0, 2283.2, 3267.2],
+          [1774.7, 2276.4, 4051.1]
+        ],
+        [
+          [1825.1, 2339.5, 4164.6],
+          [1108.4, 2331.2, 3439.6],
+          [1011.1, 2319.1, 3330.2],
+          [1807.0, 2336.1, 4143.1]
+        ],
+        [
+          [1805.0, 2292.4, 4097.5],
+          [982.2, 2328.4, 3310.6],
+          [1096.6, 2338.7, 3435.3],
+          [1880.3, 2339.8, 4220.1]
+        ]
+      ]
+    },
+    "T256_C64": {
+      "median_us": [
+        8128.9,
+        7271.3
+      ],
+      "latency_reduction_pct": 10.55,
+      "faster_blocks": 5,
+      "ABBA_us": [
+        [
+          [3692.0, 4479.3, 8171.3],
+          [2669.8, 4523.4, 7193.2],
+          [2841.3, 4550.6, 7391.9],
+          [3519.0, 4514.4, 8033.4]
+        ],
+        [
+          [3699.9, 4545.2, 8245.1],
+          [2640.2, 4544.4, 7184.5],
+          [2774.3, 4502.0, 7276.3],
+          [3663.8, 4550.8, 8214.6]
+        ],
+        [
+          [3530.8, 4519.6, 8050.4],
+          [2664.4, 4507.3, 7171.7],
+          [2681.1, 4524.8, 7205.9],
+          [3701.4, 4506.0, 8207.4]
+        ],
+        [
+          [3526.8, 4489.2, 8016.0],
+          [2689.5, 4503.1, 7192.6],
+          [2823.2, 4526.8, 7350.0],
+          [3503.2, 4522.4, 8025.5]
+        ],
+        [
+          [3589.5, 4504.3, 8093.9],
+          [2738.8, 4543.3, 7282.1],
+          [2818.7, 4532.3, 7351.0],
+          [3704.1, 4550.9, 8255.0]
+        ]
+      ]
+    },
+    "T128_C128": {
+      "median_us": [
+        2370.1,
+        2327.95
+      ],
+      "latency_reduction_pct": 1.78,
+      "faster_blocks": 5,
+      "ABBA_us": [
+        [
+          [0.0, 2395.8, 2395.8],
+          [0.0, 2254.5, 2254.5],
+          [0.0, 2426.2, 2426.2],
+          [0.0, 2301.6, 2301.6]
+        ],
+        [
+          [0.0, 2374.0, 2374.0],
+          [0.0, 2329.8, 2329.8],
+          [0.0, 2276.8, 2276.8],
+          [0.0, 2393.8, 2393.8]
+        ],
+        [
+          [0.0, 2427.9, 2427.9],
+          [0.0, 2354.5, 2354.5],
+          [0.0, 2335.2, 2335.2],
+          [0.0, 2308.2, 2308.2]
+        ],
+        [
+          [0.0, 2344.4, 2344.4],
+          [0.0, 2319.2, 2319.2],
+          [0.0, 2336.7, 2336.7],
+          [0.0, 2395.8, 2395.8]
+        ],
+        [
+          [0.0, 2400.4, 2400.4],
+          [0.0, 2309.0, 2309.0],
+          [0.0, 2254.4, 2254.4],
+          [0.0, 2420.2, 2420.2]
+        ]
+      ]
+    }
+  }
+}
