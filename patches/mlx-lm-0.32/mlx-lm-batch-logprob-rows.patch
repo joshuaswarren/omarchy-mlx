@@ -1,0 +1,185 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -2569,7 +2569,7 @@
+     class Response:
+         uid: int
+         token: int
+-        logprobs: mx.array
++        logprobs: Optional[mx.array]
+         finish_reason: Optional[str]
+         prompt_cache: Optional[List[Any]]
+         all_tokens: Optional[List[int]]
+@@ -2618,10 +2618,6 @@
+         self._num_tokens = [0] * len(self.uids)
+         self._matchers = [ss.matcher() for ss in stop_sequences]
+         self._greedy = _UNSET
+-        # An empty logprob list is trivially lazy, so an empty batch never
+-        # forces an eval on the batches extended into it.
+-        self._current_lazy = True
+-        self._next_lazy = True
+ 
+         if self.uids:
+             self._step()
+@@ -2655,10 +2651,6 @@
+         self._token_context.extend(batch._token_context)
+         self._num_tokens.extend(batch._num_tokens)
+         self._matchers.extend(batch._matchers)
+-        self._current_lazy = (getattr(self, "_current_lazy", False)
+-                              and getattr(batch, "_current_lazy", False))
+-        self._next_lazy = (getattr(self, "_next_lazy", False)
+-                           and getattr(batch, "_next_lazy", False))
+ 
+     def _batch_greedy_head(self):
+         """The greedy head when every row samples greedily without logits
+@@ -2675,16 +2667,15 @@
+             self._greedy = _greedy_head(self.model)
+         return self._greedy
+ 
+-    def _step(self) -> Tuple[List[int], List[mx.array]]:
++    def _step(self) -> Tuple[List[int], List[Tuple[mx.array, int]]]:
+         """
+         Perform a single generation step.
+ 
+         Returns:
+-            Tuple of token list and logprobs list.
++            Token IDs and (logprob matrix, row) pairs.
+         """
+         self._current_tokens = self._next_tokens
+         self._current_logprobs = self._next_logprobs
+-        self._current_lazy = getattr(self, "_next_lazy", False)
+         inputs = self._current_tokens
+ 
+         greedy = self._batch_greedy_head()
+@@ -2703,17 +2694,13 @@
+                 [greedy.token(hidden[e : e + 1, 0, :]) for e in range(hidden.shape[0])]
+             )
+             logits = greedy.logits(hidden)[:, -1, :]
+-            self._next_logprobs = list(
+-                logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+-            )
+-            self._next_lazy = True
++            logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
++            self._next_logprobs = [(logprobs, i) for i in range(len(self.uids))]
+             mx.async_eval(self._next_tokens)
+-            mx.eval(inputs, [] if self._current_lazy else self._current_logprobs)
+             inputs = inputs.tolist()
+             for sti, ti in zip(self.tokens, inputs):
+                 sti.append(ti)
+             return inputs, self._current_logprobs
+-        self._next_lazy = False
+ 
+         # Forward pass
+         logits = self.model(inputs[:, None], cache=self.prompt_cache)
+@@ -2763,13 +2750,11 @@
+         # Assign the next step to member variables and start computing it
+         # asynchronously
+         self._next_tokens = sampled
+-        self._next_logprobs = list(logprobs)
+-        mx.async_eval(self._next_tokens, self._next_logprobs, token_context)
++        self._next_logprobs = [(logprobs, i) for i in range(len(self.uids))]
++        mx.async_eval(self._next_tokens, logprobs, token_context)
+ 
+-        # Eval the current tokens and current logprobs. After that also add
+-        # them to self.tokens so that it always represents the tokens contained
+-        # in the KV Cache.
+-        mx.eval(inputs, [] if self._current_lazy else self._current_logprobs)
++        # tolist() already waits for the current tokens. Only those IDs
++        # are needed on the host to update the cache's token history.
+         inputs = inputs.tolist()
+         for sti, ti in zip(self.tokens, inputs):
+             sti.append(ti)
+@@ -2798,7 +2783,7 @@
+         self._num_tokens = [self._num_tokens[idx] for idx in keep]
+         self._matchers = [self._matchers[idx] for idx in keep]
+ 
+-    def next(self) -> List[Response]:
++    def next(self, need_logprobs=None) -> List[Response]:
+         """
+         Generate the next batch of tokens.
+ 
+@@ -2822,12 +2807,17 @@
+             if self._matchers[i].advance(tokens[i]):
+                 finish_reason = "stop"
+ 
++            row_logprobs = None
++            if need_logprobs is None or need_logprobs(self.uids[i]):
++                matrix, row = logprobs[i]
++                row_logprobs = matrix[row]
++
+             if finish_reason is not None:
+                 responses.append(
+                     self.Response(
+                         uid=self.uids[i],
+                         token=tokens[i],
+-                        logprobs=logprobs[i],
++                        logprobs=row_logprobs,
+                         finish_reason=finish_reason,
+                         prompt_cache=self.extract_cache(i),
+                         all_tokens=self.tokens[i],
+@@ -2839,7 +2829,7 @@
+                     self.Response(
+                         uid=self.uids[i],
+                         token=tokens[i],
+-                        logprobs=logprobs[i],
++                        logprobs=row_logprobs,
+                         finish_reason=None,
+                         prompt_cache=None,
+                         all_tokens=None,
+@@ -3206,14 +3196,14 @@
+             unallocated += rem_prompt + rem_dec
+         return committed, unallocated
+ 
+-    def _next(self):
++    def _next(self, need_logprobs=None):
+         generation_responses = []
+         prompt_responses = []
+ 
+         # Generate tokens first
+         if len(self._generation_batch) > 0:
+             tic = time.perf_counter()
+-            generation_responses = self._generation_batch.next()
++            generation_responses = self._generation_batch.next(need_logprobs)
+             self._counters.decode_time += time.perf_counter() - tic
+             self._counters.generation_tokens += len(generation_responses)
+             self._counters.generation_steps += 1
+@@ -3328,7 +3318,7 @@
+ 
+         return prompt_responses, generation_responses
+ 
+-    def next(self):
++    def next(self, *, need_logprobs=None):
+         """
+         Get the next batch of responses.
+ 
+@@ -3336,7 +3326,7 @@
+             Tuple of prompt processing responses and generation responses.
+         """
+         with mx.stream(self._stream):
+-            return self._next()
++            return self._next(need_logprobs)
+ 
+     def next_generated(self):
+         """
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -704,6 +704,9 @@
+         drain_batch = False
+         batch_results = {}
+ 
++        def need_logprobs(uid):
++            return batch_results[uid]["need_logprobs"]
++
+         unprocessed_requests = []
+ 
+         def get_next_request(timeout=None):
+@@ -865,7 +868,9 @@
+                 uids_to_remove = []
+                 for _ in self._time_budget:
+                     try:
+-                        prompt_responses, gen_responses = batch_generator.next()
++                        prompt_responses, gen_responses = batch_generator.next(
++                        need_logprobs=need_logprobs
++                    )
+                     except Exception as error:
+                         self._fail_batch(
+                             batch_generator, batch_results, type(error).__name__
