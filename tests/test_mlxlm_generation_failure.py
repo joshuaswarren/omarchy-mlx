@@ -41,15 +41,21 @@ def extract(source, class_name, methods, namespace):
     return namespace[class_name]
 
 
-def prompt_cache(source):
-    tree = ast.parse(source.with_name("models").joinpath("cache.py").read_text())
-    names = {"PromptTrieResult", "PromptTrie", "LRUPromptCache", "can_trim_prompt_cache"}
+def cache_module(source):
+    source = source.with_name("models") / "cache.py"
+    tree = ast.parse(source.read_text())
+    names = {"PromptTrieResult", "PromptTrie", "LRUPromptCache", "can_trim_prompt_cache",
+             "trim_prompt_cache"}
     module = ast.parse("import copy\nfrom collections import deque\nfrom dataclasses import dataclass\nfrom typing import Any, Dict, List, Optional\n")
     module.body.extend(node for node in tree.body if getattr(node, "name", None) in names)
     ast.fix_missing_locations(module)
     namespace = {"__name__": __name__}
     exec(compile(module, str(source), "exec"), namespace)
-    return namespace["LRUPromptCache"]()
+    return SimpleNamespace(**namespace)
+
+
+def prompt_cache(source):
+    return cache_module(source).LRUPromptCache()
 
 
 @pytest.mark.parametrize("close_fails", [False, True])
@@ -203,7 +209,8 @@ def _worker(server_source, requests, batch_cls=None, extra_ns=None):
                  "_format_top_logprobs": lambda *args: [], "gc": __import__("gc")}
     if extra_ns:
         namespace.update(extra_ns)
-    cls = extract(server_source, "ResponseGenerator", {"_generate", "cli_args", "_fail_batch"}, namespace)
+    methods = {"_generate", "cli_args", "_fail_batch", "_fetch_prompt_cache", "_serve_single"}
+    cls = extract(server_source, "ResponseGenerator", methods, namespace)
     worker = cls()
     worker.model_provider = SimpleNamespace(
         load_default=lambda: None, model_key="model",
