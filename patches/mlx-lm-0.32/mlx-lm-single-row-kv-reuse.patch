@@ -1,6 +1,6 @@
 --- a/mlx_lm/models/cache.py
 +++ b/mlx_lm/models/cache.py
-@@ -1805,5 +1805,29 @@
+@@ -1805,6 +1805,30 @@
              cache.reserve = reserve
              return cache
 
@@ -30,3 +30,4 @@
 +
          B = len(caches)
          H = max(c.keys.shape[1] for c in caches if c.keys is not None)
+         Dk = max(c.keys.shape[3] for c in caches if c.keys is not None)
