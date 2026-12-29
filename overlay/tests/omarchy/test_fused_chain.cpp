@@ -225,17 +225,26 @@ TEST_CASE("fused swiglu-shaped chain matches eager (f16, bit-exact)") {
   // like the per-node path materializes them, so the differential check
   // is exact, not a tolerance band.
   assert_chain_collapses(float16, stream);
+  auto swiglu = [](const std::vector<array>& in) {
+    return std::vector<array>{in[0] * sigmoid(in[0]) * in[1]};
+  };
   check_compiled_matches_eager(
-      [](const std::vector<array>& in) {
-        array gate = in[0];
-        array up = in[1];
-        return std::vector<array>{gate * sigmoid(gate) * up};
-      },
-      std::vector<array>{random::normal(Shape{4, 64}, float16),
-                         random::normal(Shape{4, 64}, float16)},
+      swiglu,
+      {random::normal(Shape{4, 64}, float16),
+       random::normal(Shape{4, 64}, float16)},
       float16,
       stream,
-      0.0);
+      -1.0);
+
+  // Each lane changes by one FP16 ULP if the final multiply uses the
+  // unrounded SiLU product. Lane 0 yields 0x3f5c, not 0x3f5b.
+  check_compiled_matches_eager(
+      swiglu,
+      {array({1.5f, -1.5f, 0.75f, 0.625f}, {4}, float16),
+       array({1.5f, 1.25f, 0.75f, 1.75f}, {4}, float16)},
+      float16,
+      stream,
+      -1.0);
 }
 
 TEST_CASE("chain with tiled row leaf (mod-last) matches eager") {
