@@ -592,6 +592,36 @@ No such end-to-end assistant qualification is claimed here.
 Keep all development servers on loopback. Do not expose these unauthenticated endpoints to a LAN or the internet.
 No model load enables `trust_remote_code`. Unsupported operations must fail by name rather than run CPU tensors.
 
+## eGPU device pool
+
+`mlx_omarchy_serve.device_pool.DevicePool` runs one worker process per
+device and spreads requests over the eGPUs. Each worker is pinned to its
+device with `MLX_OMARCHY_DEVICE_INDEX`: a pinned process routes every
+primitive to that card. In-process `mx.Device(mx.gpu, n)` is not used,
+because most backend call sites resolve the default device and would split
+one request across cards.
+
+- `enumerate_devices()` lists the supported devices from
+  `mx.device_count(mx.gpu)` and `mx.device_info(mx.Device(mx.gpu, i))`.
+  A device on the Honeykrisp or Borealis driver (`architecture`) is the
+  internal GPU; every other device is an eGPU.
+- `DevicePool(target)` starts a worker per eGPU. `target(device)` runs in
+  the worker and returns a handler that turns one picklable request into
+  one picklable response; `submit(request)` returns a
+  `concurrent.futures.Future`.
+- Balance: each request goes to the worker with the fewest requests in
+  flight, round-robin among equals.
+- Failover: a worker that reports `VK_ERROR_DEVICE_LOST`, exits, or cannot
+  start is evicted and its request is retried once on a surviving eGPU.
+  When no eGPU is left the internal GPU takes over, and only then is its
+  worker started. An ordinary error from the handler reaches the request's
+  future and does not evict the device.
+- Without an eGPU the internal GPU serves alone; with no device the pool
+  raises.
+
+`tests/test_device_pool.py` covers classification, balance, and failover
+with real worker processes.
+
 ## Install and check the backend
 
 ```bash
