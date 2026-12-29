@@ -151,6 +151,18 @@ class CeilingTests(unittest.TestCase):
             self.assertLessEqual(throttled, admitted * (1 - thermal.MIN_BATCH_REDUCTION),
                                  admitted)
 
+    def test_the_state_order_is_monotone_so_a_ceiling_can_never_rise_while_heating(self):
+        # GOVERNOR_STATES is ordered from least to most restricted; a
+        # consumer may index into it, and the ceiling must agree with that
+        # order at every admitted batch.
+        self.assertEqual(thermal.GOVERNOR_STATES,
+                         (thermal.STATE_NOMINAL, thermal.STATE_THROTTLED,
+                          thermal.STATE_CRITICAL))
+        for admitted in range(1, 65):
+            ceilings = [thermal.agent_slot_ceiling(state, admitted)
+                        for state in thermal.GOVERNOR_STATES]
+            self.assertEqual(ceilings, sorted(ceilings, reverse=True), admitted)
+
     def test_nothing_admitted_means_no_ceiling(self):
         # None is "this server never admitted a batch", never a guess.
         for state in thermal.GOVERNOR_STATES:
