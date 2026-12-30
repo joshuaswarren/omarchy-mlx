@@ -151,6 +151,7 @@ SERIES_PATCHES=(
   mlx-lm-batch-rotating-kv.patch
   mlx-lm-request-admission.patch
   mlx-lm-moe-mixed-experts.patch
+  mlx-lm-mixed-decode.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
   mlx-lm-moe-expert-banks.patch
@@ -965,6 +966,8 @@ apply mlx-lm-request-admission.patch
 # parameter-views, which stays last: its hunks anchor on the final inkling2
 # layers.py and, with looptopk after it, neither touches this patch's files.
 apply mlx-lm-moe-mixed-experts.patch
+# STQ-4 layers share the affine loader's predicate on both API lines.
+apply mlx-lm-mixed-decode.patch
 
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
