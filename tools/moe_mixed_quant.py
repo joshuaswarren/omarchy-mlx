@@ -18,9 +18,10 @@ Loader contract (verified against mlx-lm load_model, mlx_lm/utils.py):
     the packed tensor shapes (``infer_quant_config``).
   - A batched ``switch_mlp`` key is ONE quantized module with ONE uniform
     bit width, so per-expert granularity is only representable where experts
-    live in separate keys (``mlp.experts.<i>.<proj>``). For batched keys this
-    pass quantizes the whole block at the bits of its most sensitive expert
-    (conservative), and says so in the report.
+    live in separate keys (``mlp.experts.<i>.<proj>``). Batched keys take the
+    width ``--batched-bits`` selects: ``low`` (the default) quantizes the
+    whole block at 4-bit; ``max`` quantizes at the width the tail policy
+    assigned to the block's most sensitive expert.
 
 Quantization math is a NumPy mirror of the pinned MLX v0.34.0 affine path
 (ml-explore/mlx ops.cpp 5318-5437 at 73ceb3b00d35aea6b4ce85bef5d9c0da127bed66):
@@ -91,10 +92,35 @@ SAFETENSORS_DTYPES = {
 # NumPy mirror of the pinned MLX affine quantize/dequantize
 # ---------------------------------------------------------------------------
 
+def _bf16_raw_to_f32(a):
+    """Raw BF16 bits stored as <u2 -> float32 values."""
+    return (np.ascontiguousarray(a).astype(np.uint32) << 16).view(np.float32)
+
+
+def _f32_to_bf16_raw(a):
+    """float32 -> raw BF16 bits as <u2, round-to-nearest-even."""
+    bits = np.ascontiguousarray(a, dtype=np.float32).view(np.uint32)
+    return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype("<u2")
+
+
+def _as_f32(a):
+    """Values as float32; <u2 arrays are raw BF16 by this tool's convention."""
+    if a.dtype == np.dtype("<u2"):
+        return _bf16_raw_to_f32(a)
+    return a.astype(np.float32)
+
+
+def _cast_meta(a, dt):
+    """Cast meta (scales/biases) back to the source dtype; <u2 means BF16."""
+    if dt == np.dtype("<u2"):
+        return _f32_to_bf16_raw(a)
+    return a.astype(dt)
+
+
 def mlx_affine_quantize(w, group_size, bits):
     """Mirror mlx affine_quantize (ops.cpp 5366-5437 @ 73ceb3b0).
 
-    w: (..., K) float16/float32 with K % group_size == 0.
+    w: (..., K) float16/float32/raw-BF16(<u2) with K % group_size == 0.
     Returns (packed uint32 (..., K*bits/32), scales, biases) with scales and
     biases cast back to w.dtype, exactly as the pinned source does.
     """
@@ -108,7 +134,7 @@ def mlx_affine_quantize(w, group_size, bits):
     orig_dtype = w.dtype
     n_bins = np.float32((1 << bits) - 1)
     g = np.ascontiguousarray(w).reshape(-1, w.shape[-1] // group_size, group_size)
-    g = g.astype(np.float32)
+    g = _as_f32(g)
 
     w_max = g.max(-1, keepdims=True)
     w_min = g.min(-1, keepdims=True)
@@ -125,8 +151,8 @@ def mlx_affine_quantize(w, group_size, bits):
     rows_shape = w.shape[:-1] + (w.shape[-1] // group_size,)
     return (
         packed.reshape(w.shape[:-1] + (w.shape[-1] * bits // 32,)),
-        scales.astype(orig_dtype).reshape(rows_shape),
-        biases.astype(orig_dtype).reshape(rows_shape),
+        _cast_meta(scales, orig_dtype).reshape(rows_shape),
+        _cast_meta(biases, orig_dtype).reshape(rows_shape),
     )
 
 
@@ -160,17 +186,17 @@ def mlx_affine_dequantize(wq, scales, biases, group_size, bits):
     ng = scales.shape[-1]
     q = _unpack_bits(wq, bits, out_len).astype(np.float32)
     q = q.reshape(scales.shape[:-1] + (ng, group_size))
-    w = q * scales[..., None].astype(np.float32) + biases[..., None].astype(
-        np.float32
-    )
+    w = q * _as_f32(scales[..., None]) + _as_f32(biases[..., None])
     return w.reshape(scales.shape[:-1] + (out_len,))
 
 
-def quantized_bytes(shape, group, bits):
-    """Exact stored size of one quantized tensor (packed + fp16 meta).
+def quantized_bytes(shape, group, bits, meta_nbytes=2):
+    """Exact stored size of one quantized tensor (packed + scales + biases).
 
     in_dim is group-aligned (32/64/128), so in_dim*bits is always divisible
     by 32 and each row packs into exactly in_dim*bits//32 uint32 words.
+    meta_nbytes is the stored size of scales/biases elements: 2 for the
+    f16/bf16 checkpoint dtypes, 4 when the source is fp32.
     """
     rows = 1
     for d in shape[:-1]:
@@ -178,7 +204,7 @@ def quantized_bytes(shape, group, bits):
     in_dim = shape[-1]
     assert (in_dim * bits) % 32 == 0, (in_dim, bits)
     packed = rows * (in_dim * bits // 32) * 4
-    meta = rows * (in_dim // group) * 2 * 2  # scales + biases, fp16
+    meta = rows * (in_dim // group) * meta_nbytes * 2  # scales + biases
     return packed + meta
 
 
@@ -265,7 +291,7 @@ def classify(key):
 
 def sensitivity(w):
     """Heavy-tail metric amax(|W|)/rms(W): higher needs more bits."""
-    wf = w.astype(np.float32)
+    wf = _as_f32(w)
     rms = math.sqrt(float(np.mean(wf * wf)))
     if rms == 0:
         return 0.0
@@ -358,10 +384,10 @@ def transform(weights, policy="tail", frac8=0.25, forced=frozenset(),
             out[base + ".weight"] = wq
             out[base + ".scales"] = s
             out[base + ".biases"] = b
-            stored = quantized_bytes(w.shape, group, bits)
+            stored = quantized_bytes(w.shape, group, bits, s.dtype.itemsize)
             deq = mlx_affine_dequantize(wq, s, b, group, bits)
-            err = np.abs(deq - w.astype(np.float32))
-            wf = w.astype(np.float32)
+            wf = _as_f32(w)
+            err = np.abs(deq - wf)
             rms = float(np.sqrt(np.mean(wf * wf))) or 1.0
             rt["n"] += 1
             rt["max_abs_err"] = max(rt["max_abs_err"], float(err.max()))
@@ -417,7 +443,9 @@ def transform_dir(in_dir, out_dir, policy="tail", frac8=0.25,
         raise FileNotFoundError(f"no *.safetensors under {in_dir}")
     weights = {}
     for shard in shards:
-        weights.update(load_safetensors(shard))
+        # keep BF16 tensors raw so quantized meta and verbatim copies keep
+        # the checkpoint's stored dtype (mx.quantize emits BF16 meta too)
+        weights.update(load_safetensors(shard, want_raw_bf16=True))
     out, plan = transform(weights, policy, frac8, forced, group, batched_mode)
     out_dir.mkdir(parents=True, exist_ok=True)
     stored = save_safetensors(out_dir / "model.safetensors", out)
@@ -427,7 +455,8 @@ def transform_dir(in_dir, out_dir, policy="tail", frac8=0.25,
     cfg["quantization"] = plan["quantization_config"]
     (out_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     for f in in_dir.iterdir():
-        if f.suffix in (".safetensors", ".json") or f.name.startswith("."):
+        if (not f.is_file() or f.suffix in (".safetensors", ".json")
+                or f.name.startswith(".")):
             continue
         (out_dir / f.name).write_bytes(f.read_bytes())
     return out, plan
@@ -593,7 +622,7 @@ def merge_quantized(out, plan, group=DEFAULT_GROUP):
         base = key[: -len(".weight")] if key.endswith(".weight") else key
         skey = base + ".scales"
         if skey not in out:
-            merged[key] = w
+            merged[key] = _as_f32(w)
             continue
         bits = plan["quantization_config"][base]["bits"]
         merged[key] = mlx_affine_dequantize(

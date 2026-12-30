@@ -237,6 +237,51 @@ def test_end_to_end_dir_transform(fixture, tmp_path):
     assert 1.0 - dst_bytes / src_bytes > 0.5, (src_bytes, dst_bytes)
 
 
+def test_end_to_end_dir_transform_bf16(tmp_path):
+    # BF16 sources keep BF16 meta (mx.quantize parity) and the byte
+    # accounting is exact against the written file, not a fp16 assumption.
+    def bf16(a):
+        f = np.ascontiguousarray(a, dtype=np.float32).view(np.uint32)
+        return ((f + 0x7FFF + ((f >> 16) & 1)) >> 16).astype("<u2")
+
+    src = tmp_path / "bf16src"
+    src.mkdir()
+    rng = np.random.default_rng(3)
+    w = {
+        "model.layers.0.mlp.experts.0.gate_proj.weight":
+            bf16(rng.normal(0, 0.03, (128, 64))),
+        "model.layers.0.mlp.experts.1.gate_proj.weight":
+            bf16(rng.normal(0, 0.03, (128, 64))),
+        "model.layers.0.mlp.experts.0.down_proj.weight":
+            bf16(rng.normal(0, 0.03, (64, 128))),
+        "model.layers.0.mlp.experts.1.down_proj.weight":
+            bf16(rng.normal(0, 0.03, (64, 128))),
+        "model.layers.0.mlp.gate.weight": bf16(rng.normal(0, 0.5, (2, 64))),
+        "model.embed_tokens.weight": bf16(rng.normal(0, 0.02, (32, 64))),
+    }
+    mq.save_safetensors(src / "model.safetensors", w)
+    (src / "config.json").write_text(json.dumps({"model_type": "toy"}) + "\n")
+    (src / "original").mkdir()  # HF-style subdir must not crash the copy pass
+    dst = tmp_path / "bf16out"
+    out, plan = mq.transform_dir(src, dst, policy="uniform4")
+    saved = mq.load_safetensors(dst / "model.safetensors", want_raw_bf16=True)
+    for k in saved:
+        if k.endswith((".scales", ".biases")):
+            assert saved[k].dtype == np.dtype("<u2"), k
+    assert plan["out_bytes"] == mq.file_bytes(dst / "model.safetensors")
+    # verbatim tensors keep bf16 (2 bytes/elem), not a widened f32 copy
+    assert saved["model.embed_tokens.weight"].dtype == np.dtype("<u2")
+    for k in saved:
+        if not k.endswith(".scales"):
+            continue
+        base = k[: -len(".scales")]
+        bits = plan["quantization_config"][base]["bits"]
+        deq = mq.mlx_affine_dequantize(
+            saved[base + ".weight"], saved[k], saved[base + ".biases"],
+            64, bits)
+        assert np.isfinite(deq).all(), base
+
+
 # ---------------------------------------------------------------------------
 # proxy quality measurement
 # ---------------------------------------------------------------------------
