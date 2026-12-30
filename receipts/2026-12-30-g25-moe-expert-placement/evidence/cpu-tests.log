@@ -1,0 +1,138 @@
+harness=cba9034779362743ab025652da2f33217bff4cbb host=worker-j4 boot=d241c027-1bc7-47d3-9c00-67f6dff6d899 kernel=7.0.14-36-pve utc=2026-12-30T02:39:18Z
+mlx 0.32.5 wheel=mlx-cpu 0.32.5 (stock upstream CPU wheel)
+...................................................F.................... [ 56%]
+.........................x..............................                                                           [100%]
+=================================== FAILURES ===================================
+__________ test_stream_generate_rates_survive_deferred_yield[default] __________
+
+tmp_path = PosixPath('/home/joshuawarren/src/omarchy-mlx/.ai/squawk/t/07b4c768/patch/pt15/test_stream_generate_rates_sur0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x74c6ee48abd0>
+defer = 'default'
+
+    @pytest.mark.parametrize("defer", ["default", "0"])
+    def test_stream_generate_rates_survive_deferred_yield(tmp_path, monkeypatch, defer):
+        """stream_generate reports the real decode rate whether or not token yield is deferred.
+    
+        The fake model spends 20 ms of host time per decode step, so the true rate is about
+        50 tok/s. With the default MLX_OMARCHY_DEFER_TOKENS=8 and no read-back stamps, a
+        16-token run reported about 110 tok/s on the upstream CPU wheel."""
+        mlx_lm_dir = _patched_mlx_lm(tmp_path, "0.31.3")
+        code = """
+    import os
+    import sys
+    import time
+    from pathlib import Path
+    
+    sys.path.insert(0, str(Path(sys.argv[1]).parent))
+    if os.environ["DEFER_UNDER_TEST"] == "default":
+        os.environ.pop("MLX_OMARCHY_DEFER_TOKENS", None)
+    else:
+        os.environ["MLX_OMARCHY_DEFER_TOKENS"] = os.environ["DEFER_UNDER_TEST"]
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx_lm.generate import stream_generate
+    from mlx_provenance import native_provenance, provenance_line
+    
+    prov = native_provenance(upstream_cpu=True)
+    print(provenance_line(prov), flush=True)
+    assert prov["verified"] == "match", prov
+    mx.set_default_device(mx.cpu)
+    STEP_S = 0.02
+    
+    
+    class Fake(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = []
+    
+        def __call__(self, inputs, cache=None, input_embeddings=None, **kwargs):
+            if inputs.shape[1] == 1:
+                time.sleep(STEP_S)
+            return mx.zeros((inputs.shape[0], inputs.shape[1], 16)) + mx.arange(16)
+    
+    
+    class Tok:
+        eos_token_id = 0
+        bos_token = None
+        chat_template = None
+        clean_up_tokenization_spaces = False
+    
+        def decode(self, ids, **kwargs):
+            return "a" * len(ids)
+    
+        def encode(self, text, add_special_tokens=True):
+            return [1] * len(text)
+    
+        def get_vocab(self):
+            return {"a": 1}
+    
+    
+    last = None
+    for last in stream_generate(Fake(), Tok(), [1] * 8, max_tokens=16):
+        pass
+    rate = last.generation_tps
+    assert last.generation_tokens == 16, last.generation_tokens
+    assert 0.7 / STEP_S <= rate <= 1.3 / STEP_S, f"{rate} tok/s; {provenance_line(prov)}"
+    """
+        monkeypatch.setenv("DEFER_UNDER_TEST", defer)
+>       _run_patched(code, mlx_lm_dir)
+
+tests/test_apply_mlxlm_series.py:762: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+code = '\nimport os\nimport sys\nimport time\nfrom pathlib import Path\n\nsys.path.insert(0, str(Path(sys.argv[1]).parent))\n...== 16, last.generation_tokens\nassert 0.7 / STEP_S <= rate <= 1.3 / STEP_S, f"{rate} tok/s; {provenance_line(prov)}"\n'
+site = PosixPath('/home/joshuawarren/src/omarchy-mlx/.ai/squawk/t/07b4c768/patch/pt15/test_stream_generate_rates_sur0/lib/python3.11/site-packages/mlx_lm')
+
+    def _run_patched(code: str, site: pathlib.Path):
+        """Run ``code`` in a fresh interpreter whose argv[1] is the patched mlx_lm."""
+        r = subprocess.run([sys.executable, "-c", code, str(site)], capture_output=True,
+                           text=True, timeout=300,
+                           env=dict(os.environ, PYTHONPATH=str(REPO / "scripts")))
+>       assert r.returncode == 0, r.stderr[-1200:]
+E       AssertionError: df7c-472c-bb0d-242d16f2a2ac/scripts/mlx_provenance.py", line 473, in provenance_line
+E             f"harness={harness_commit()} {files}"
+E                        ^^^^^^^^^^^^^^^^
+E           File "/home/joshuawarren/src/omarchy-mlx/.ai/squawk/worktrees/07b4c768-df7c-472c-bb0d-242d16f2a2ac/scripts/mlx_provenance.py", line 456, in harness_commit
+E             dirty = subprocess.run(
+E                     ^^^^^^^^^^^^^^^
+E           File "/usr/lib/python3.11/subprocess.py", line 550, in run
+E             stdout, stderr = process.communicate(input, timeout=timeout)
+E                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           File "/usr/lib/python3.11/subprocess.py", line 1207, in communicate
+E             stdout, stderr = self._communicate(input, endtime, timeout)
+E                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E           File "/usr/lib/python3.11/subprocess.py", line 2060, in _communicate
+E             self._check_timeout(endtime, orig_timeout, stdout, stderr)
+E           File "/usr/lib/python3.11/subprocess.py", line 1251, in _check_timeout
+E             raise TimeoutExpired(
+E         subprocess.TimeoutExpired: Command '['git', '-C', '/home/joshuawarren/src/omarchy-mlx/.ai/squawk/worktrees/07b4c768-df7c-472c-bb0d-242d16f2a2ac/scripts', 'status', '--porcelain']' timed out after 5 seconds
+E         
+E       assert 1 == 0
+E        +  where 1 = CompletedProcess(args=['/home/joshuawarren/src/omarchy-mlx/.ai/squawk/t/07b4c768/venv/bin/python', '-c', '\nimport os\.../worktrees/07b4c768-df7c-472c-bb0d-242d16f2a2ac/scripts\', \'status\', \'--porcelain\']\' timed out after 5 seconds\n').returncode
+
+tests/test_apply_mlxlm_series.py:89: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_apply_mlxlm_series.py::test_stream_generate_rates_survive_deferred_yield[default] - AssertionError: df7c-472c-bb0d-242d16f2a2ac/scripts/mlx_provenance.py", line 473, in provenance_line
+      f"harness={harness_commit()} {files}"
+                 ^^^^^^^^^^^^^^^^
+    File "/home/joshuawarren/src/omarchy-mlx/.ai/squawk/worktrees/07b4c768-df7c-472c-bb0d-242d16f2a2ac/scripts/mlx_provenance.py", line 456, in harness_commit
+      dirty = subprocess.run(
+              ^^^^^^^^^^^^^^^
+    File "/usr/lib/python3.11/subprocess.py", line 550, in run
+      stdout, stderr = process.communicate(input, timeout=timeout)
+                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    File "/usr/lib/python3.11/subprocess.py", line 1207, in communicate
+      stdout, stderr = self._communicate(input, endtime, timeout)
+                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+    File "/usr/lib/python3.11/subprocess.py", line 2060, in _communicate
+      self._check_timeout(endtime, orig_timeout, stdout, stderr)
+    File "/usr/lib/python3.11/subprocess.py", line 1251, in _check_timeout
+      raise TimeoutExpired(
+  subprocess.TimeoutExpired: Command '['git', '-C', '/home/joshuawarren/src/omarchy-mlx/.ai/squawk/worktrees/07b4c768-df7c-472c-bb0d-242d16f2a2ac/scripts', 'status', '--porcelain']' timed out after 5 seconds
+  
+assert 1 == 0
+ +  where 1 = CompletedProcess(args=['/home/joshuawarren/src/omarchy-mlx/.ai/squawk/t/07b4c768/venv/bin/python', '-c', '\nimport os\.../worktrees/07b4c768-df7c-472c-bb0d-242d16f2a2ac/scripts\', \'status\', \'--porcelain\']\' timed out after 5 seconds\n').returncode
+1 failed, 126 passed, 1 xfailed, 30 subtests passed in 396.18s (0:06:36)
+
+== re-run of the single failure from the combined run (2026-12-30T02:47:28Z) ==
+FAILED tests/test_apply_mlxlm_series.py::test_stream_generate_rates_survive_deferred_yield[default]: mlx_provenance.py's 'git status --porcelain' hit its 5 s subprocess timeout; on this worktree (blob:none partial clone, 33 worktrees) 'git status --porcelain' takes 18.2 s even when idle. Re-run alone: 2 passed in 24.74s. Environmental; not touched by this change (the same test passed in the earlier combined run).

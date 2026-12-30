@@ -1,0 +1,149 @@
+{
+ "checkpoint": "/home/joshuawarren/scratch/g25/fx",
+ "control": false,
+ "env": {
+  "MLX_OMARCHY_VRAM_WEIGHTS": "/home/joshuawarren/scratch/g25/fx",
+  "MLX_OMARCHY_HYBRID_OFFLOAD": "1",
+  "MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES": "20161822720",
+  "MLX_OMARCHY_VRAM_WEIGHTS_LOG": "1"
+ },
+ "plan": {
+  "vram_bytes": 3630956544,
+  "ram_bytes": 9279111168,
+  "dense_bytes": 1540816896,
+  "kv_reserve_bytes": 20161822720,
+  "device_local_heap_bytes": 25400705024,
+  "activation_reserve_bytes": 2147483648,
+  "layers": 12
+ },
+ "meminfo_start": {
+  "MemTotal": 66866642944,
+  "MemFree": 3915497472,
+  "MemAvailable": 31818792960,
+  "Cached": 39651983360,
+  "SwapTotal": 8589918208,
+  "SwapFree": 5926567936
+ },
+ "vulkan_heaps_start": [],
+ "mlx": "0.34.0.dev202612281009+8b19bc7",
+ "device_info": {
+  "driver_info": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp",
+  "total_memory": 33432797184,
+  "device_local_memory": 33432797184,
+  "device_name": "Apple M1 Max (G13C C0)",
+  "driver": "Borealis",
+  "max_recommended_working_set_size": 33432797184,
+  "unified_memory": 1
+ },
+ "mlx_lm": "0.31.3",
+ "load_seconds": 4.163,
+ "after_load": {
+  "device_local_weight_memory": 0,
+  "mx_peak_memory": 14888488960,
+  "mx_active_memory": 14888488960,
+  "ru_maxrss": 15007973376,
+  "meminfo": {
+   "MemTotal": 66866642944,
+   "MemFree": 2135244800,
+   "MemAvailable": 17300471808,
+   "Cached": 41938731008,
+   "SwapTotal": 8589918208,
+   "SwapFree": 5926551552
+  }
+ },
+ "banked_modules": 36,
+ "decode": {
+  "tokens": 32,
+  "seconds": 36.511,
+  "tok_s": 0.876,
+  "first_ids": [
+   127477,
+   127477,
+   127477,
+   127477,
+   127477,
+   127477,
+   127477,
+   127477
+  ]
+ },
+ "after_decode": {
+  "mx_peak_memory": 20401090560,
+  "ru_maxrss": 20982677504,
+  "meminfo": {
+   "MemTotal": 66866642944,
+   "MemFree": 1659633664,
+   "MemAvailable": 11184734208,
+   "Cached": 42129244160,
+   "SwapTotal": 8589918208,
+   "SwapFree": 5880528896
+  }
+ },
+ "prefill": {
+  "tokens": 512,
+  "seconds": 141.877,
+  "tok_s": 3.609,
+  "finite": true
+ },
+ "after_prefill": {
+  "mx_peak_memory": 20677685248,
+  "ru_maxrss": 24514740224,
+  "meminfo": {
+   "MemTotal": 66866642944,
+   "MemFree": 4074422272,
+   "MemAvailable": 10132029440,
+   "Cached": 39626113024,
+   "SwapTotal": 8589918208,
+   "SwapFree": 5729632256
+  },
+  "device_local_weight_memory": 0
+ },
+ "vulkan_heaps_end": [],
+ "meminfo_end": {
+  "MemTotal": 66866642944,
+  "MemFree": 4057366528,
+  "MemAvailable": 10142973952,
+  "Cached": 39659388928,
+  "SwapTotal": 8589918208,
+  "SwapFree": 5729632256
+ },
+ "placement": {
+  "device_local_lines": 0,
+  "device_local_lines_matched": 0,
+  "saw_mapped_line": true,
+  "counts": {
+   "vram_tensors": 108,
+   "vram_in_heap0": 0,
+   "ram_tensors": 108,
+   "ram_out_of_heap0": 108,
+   "dense_tensors": 278,
+   "dense_in_heap0": 0,
+   "ram_mapped": 108,
+   "ram_by_kind": {
+    "mapped": 108
+   }
+  },
+  "vram_not_in_heap0": [
+   "model.layers.0.mlp.switch_mlp.down_proj.banks.vram.biases",
+   "model.layers.0.mlp.switch_mlp.down_proj.banks.vram.scales",
+   "model.layers.0.mlp.switch_mlp.down_proj.banks.vram.weight",
+   "model.layers.0.mlp.switch_mlp.gate_proj.banks.vram.biases",
+   "model.layers.0.mlp.switch_mlp.gate_proj.banks.vram.scales",
+   "model.layers.0.mlp.switch_mlp.gate_proj.banks.vram.weight",
+   "model.layers.0.mlp.switch_mlp.up_proj.banks.vram.biases",
+   "model.layers.0.mlp.switch_mlp.up_proj.banks.vram.scales"
+  ],
+  "ram_in_heap0": [],
+  "vram_bytes_in_heap0": 0,
+  "ram_bytes_by_kind": {
+   "mapped": 9279111168
+  }
+ },
+ "peak": {
+  "mx_peak_memory": 20677685248,
+  "ru_maxrss": 24514740224,
+  "meminfo_min_available": 10132029440
+ },
+ "verdict": "FAIL",
+ "fail_reason": "placement counts differ from the plan"
+}

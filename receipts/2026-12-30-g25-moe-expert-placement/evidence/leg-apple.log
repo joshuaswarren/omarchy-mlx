@@ -1,0 +1,24 @@
+IDLE-GUARD-JOB-START 20261230T030742Z lane=lane=lab-cez-g25 class=validation engine=gpu dev=apple cez G25 MoE expert placement single-heap evidence
+KERNEL-CMDLINE asahi-words:  kernel=7.3.0-6-2-egpu-ARCH
+SETTLE runnable=2.3213 SETTLE-SKIPPED
+GPU-TIMEOUTS before=0 boot=c554f3b6-1c8e-4eff-898e-957d4f617029
+IDLE-GUARD-ICD-PIN VK_ICD_FILENAMES=/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json
+FOREIGN-GPU-START 2026-12-30T03:07:53Z count=2
+FOREIGN-GPU pid=578645 ns=0 cyc=0 dev=other comm=darkhorse-daemo
+FOREIGN-GPU pid=662617 ns=0 cyc=0 dev=other comm=llama-server
+FOREIGN-GPU-SIBLING pid=52221 ns=0 cyc=0 dev=other comm=python
+LEG-START kind=apple 2026-12-30T03:07:53Z boot=c554f3b6-1c8e-4eff-898e-957d4f617029 kernel=7.3.0-6-2-egpu-ARCH
+mlx wheel: 0.34.0.dev202612281009+8b19bc7
+Mem:              62          32           3           8          37          29
+{'device_name': 'Apple M1 Max (G13C C0)', 'driver': 'Borealis', 'driver_info': 'Mesa 26.3.0-devel, Borealis, derived from Honeykrisp', 'total_memory': 33432797184, 'device_local_memory': 33432797184, 'unified_memory': 1}
+ARM-A env: VRAM_WEIGHTS=/home/joshuawarren/scratch/g25/fx HYBRID_OFFLOAD=1 KV_RESERVE=20161822720
+{"verdict": "FAIL", "placement": {"vram_tensors": 108, "vram_in_heap0": 0, "ram_tensors": 108, "ram_out_of_heap0": 108, "dense_tensors": 278, "dense_in_heap0": 0, "ram_mapped": 108, "ram_by_kind": {"mapped": 108}}, "load_seconds": 4.163, "decode": 0.876, "prefill_tok_s": 3.609, "peak": {"mx_peak_memory": 20677685248, "ru_maxrss": 24514740224, "meminfo_min_available": 10132029440}}
+ARM-A rc=1
+Mem:              62          32          24           8          17          29
+SUMMARY apple {"armA": "FAIL"}
+LEG-DONE kind=apple 2026-12-30T03:10:57Z
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-END 2026-12-30T03:10:58Z count=2
+FOREIGN-GPU pid=578645 ns=0 cyc=0 dev=other comm=darkhorse-daemo
+FOREIGN-GPU pid=662617 ns=0 cyc=0 dev=other comm=llama-server
+FOREIGN-GPU-USED count=0
