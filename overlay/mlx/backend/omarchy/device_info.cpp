@@ -196,6 +196,11 @@ device_info(int device_index) {
   try {
     const auto& caps = omarchy::capability_report(device_index);
     info["device_name"] = caps.device_name;
+    // The serving pool joins inventory by PCI address, not by enumeration
+    // order: the backend filters unsupported devices before assigning indices.
+    if (!caps.pci_bus.empty()) {
+      info["pci_bus"] = caps.pci_bus;
+    }
     info["driver"] = caps.driver_name;
     info["driver_info"] = caps.driver_info;
     info["driver_sha"] = caps.driver_sha;

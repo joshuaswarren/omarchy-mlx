@@ -40,10 +40,17 @@ def test_parameter_views_patch_is_the_same_in_both_series():
 def test_parameter_views_patch_is_applied_last_in_the_script():
     script = (ROOT / "scripts" / "apply-mlx-lm-patches.sh").read_text(encoding="utf-8")
     series = script.split("SERIES_PATCHES=(", 1)[1].split("\n)", 1)[0].split()
-    # parameter-views stays last among the structural patches; the single
-    # successor it permits is looptopk, whose hunks anchor on its output.
-    assert series[-2:] == [NAME, "mlx-lm-inkling2-looptopk.patch"]
+    # parameter-views stays last among the structural patches. Two successors
+    # are permitted: looptopk, whose hunks anchor on its output, and the
+    # expert-banks patch, which touches only switch_layers.py and utils.py.
+    assert series[-3:] == [NAME, "mlx-lm-inkling2-looptopk.patch", "mlx-lm-moe-expert-banks.patch"]
     assert script.count(f"apply {NAME}") == 1
+    touched = {
+        line.split()[1] for series_dir in ("patches", "patches/mlx-lm-0.32")
+        for line in (ROOT / series_dir / "mlx-lm-moe-expert-banks.patch").read_text(encoding="utf-8").splitlines()
+        if line.startswith("+++ b/")
+    }
+    assert touched == {"b/mlx_lm/models/switch_layers.py", "b/mlx_lm/utils.py"}
 
 
 def _load(name, path):

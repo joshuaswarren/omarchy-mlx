@@ -469,6 +469,58 @@ TEST_CASE("independent same-shape siblings close and reopen chains") {
       0.0);
 }
 
+TEST_CASE("Q4 top1 merge returns bit-exact tokens across partial groups") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto& encoder = omarchy::get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  if (caps.max_compute_work_group_invocations < 256 ||
+      caps.max_compute_work_group_size[0] < 256) {
+    skip("Q4 top1 merge requires a 256-lane workgroup");
+    return;
+  }
+
+  // Group 256 wraps back to lane zero. Invalid partials must lose even
+  // when their score is NaN and the only valid candidate is -infinity.
+  constexpr int groups = 257;
+  constexpr int rows = 5;
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  std::vector<float> scores(rows * groups, nan);
+  std::vector<uint32_t> ids(rows * groups, UINT32_MAX);
+  auto put = [&](int row, int group, float score, uint32_t id) {
+    scores[row * groups + group] = score;
+    ids[row * groups + group] = id;
+  };
+  put(0, 0, 4.f, 37);
+  put(0, 255, 4.f, 12);
+  put(1, 0, inf, 1);
+  put(1, 63, nan, 42);
+  put(1, 256, nan, 17);
+  put(2, 127, -inf, 99);
+  put(3, 15, -0.f, 5);
+  put(3, 192, 0.f, 9);
+  // Row four has no valid token.
+  array values(scores.begin(), Shape{rows, groups}, float32);
+  array indices(ids.begin(), Shape{rows, groups}, uint32);
+  array out({77, 77, 77, 77, 77, 77, 77}, uint32);
+  omarchy::ComputeParams params{};
+  params.count = rows;
+  params.reduce_size = groups;
+  params.output_offset = 1;
+  std::array bindings{
+      omarchy::binding(values), omarchy::binding(indices), omarchy::binding(out)};
+  encoder.dispatch_compute(
+      omarchy::ComputeKernel::QmmVecQ4Top1Merge, bindings, params, rows);
+  encoder.synchronize();
+  const uint32_t expected[] = {77, 12, 17, 99, 5, 0, 77};
+  for (size_t i = 0; i < out.size(); ++i) {
+    CHECK_EQ(out.data<uint32_t>()[i], expected[i]);
+  }
+}
+
 TEST_CASE("fused chain kernel strides one forced workgroup") {
   if (!compute_available()) {
     return;
