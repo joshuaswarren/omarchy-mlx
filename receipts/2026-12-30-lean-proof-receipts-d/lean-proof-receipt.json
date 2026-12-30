@@ -1,8 +1,8 @@
 {
  "schema": "omarchy/lean-proof-receipt/v1",
  "date": "2026-12-30",
- "host": "worker-j2",
- "proof_commit": "b6943af373b14d7fc7c0661d10397512ae144c9c",
+ "host": "linux-aarch64",
+ "proof_commit": "1dd9d60ba53aba39fc918f0832d5af51af5817ed",
  "coreglass_ref": "945c2ea542bfe1e6d2eb7935bab711382cc64553",
  "toolchain": "leanprover/lean4:v4.35.0",
  "lake_build": {
@@ -46,7 +46,7 @@
   },
   {
    "path": "overlay/mlx/backend/omarchy/primitives.cpp",
-   "sha256": "79234d03fa7f15fb519c6a148fb3d5a935d736b80b1a45d6a578237f17e40fa6"
+   "sha256": "b26043b74c0abef3cda310c1d35bc299d35bef5264502ea8684317771d76bd19"
   },
   {
    "path": "overlay/mlx/backend/omarchy/qmm_prefill_select.h",
