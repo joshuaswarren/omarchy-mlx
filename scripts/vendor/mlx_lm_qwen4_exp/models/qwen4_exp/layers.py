@@ -7,10 +7,12 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_lm.models.qwen4_exp import _sparse_attention as sparse_attention
-from mlx_lm.models.base import (
-    quantized_scaled_dot_product_attention,
-    scaled_dot_product_attention,
-)
+from mlx_lm.models.base import scaled_dot_product_attention
+
+try:
+    from mlx_lm.models.base import quantized_scaled_dot_product_attention
+except ImportError:  # stock mlx-lm: the quantized SDPA arrives with the serve patch series
+    quantized_scaled_dot_product_attention = None
 from mlx_lm.models.switch_layers import SwitchGLU
 from mlx_lm.models.gated_delta import gated_delta_update
 from mlx_lm.models.qwen4_exp.config import TextArgs

@@ -1,0 +1,57 @@
+## pre 20261229T144009Z host=<host> kernel=7.3.0-6-2-egpu-ARCH boot=<boot-1> load=2.82 3.19 2.96
+## competing: 5 sampled processes (command lines redacted)
+## thermal_before
+macsmc-battery 34000
+cpu-e0-thermal 69729
+cpu-p13-thermal 70201
+cpu-p14-thermal 70398
+cpu-p00-thermal 70685
+cpu-p01-thermal 73463
+cpu-p02-thermal 65548
+cpu-p03-thermal 71373
+cpu-p04-thermal 74535
+cpu-p10-thermal 73700
+cpu-p11-thermal 76566
+cpu-p12-thermal 66597
+## run_begin 20261229T144009Z
+provenance: mlx-omarchy 0.32.4.dev202611221646+60ed498 mx=0.32.4.dev202611221646+60ed498 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:615f0eb19f8f7d17 libmlx.so=sha256:a5eb3d78b29089d9
+Traceback (most recent call last):
+  File "<work>/repo/scripts/spec_quant_abba.py", line 407, in <module>
+    sys.exit(main())
+             ~~~~^^
+  File "<work>/repo/scripts/spec_quant_abba.py", line 403, in main
+    return benchmark(args)
+  File "<work>/repo/scripts/spec_quant_abba.py", line 317, in benchmark
+    _, generated = leg("B")
+                   ~~~^^^^^
+  File "<work>/repo/scripts/spec_quant_abba.py", line 310, in leg
+    tokens, tok_s, from_draft = decode(stream_generate, model, tokenizer, args.tokens, **extra)
+                                ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<work>/repo/scripts/spec_quant_abba.py", line 251, in decode
+    rows = list(stream_generate(model, tokenizer, mx.array(PROMPT), max_tokens=max_tokens, **spec))
+  File "<work>/venv-q/lib/python3.14/site-packages/mlx_lm/generate.py", line 1651, in stream_generate
+    for n, (token, logprobs, from_draft) in enumerate(token_generator):
+                                            ~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "<work>/venv-q/lib/python3.14/site-packages/mlx_lm/models/inkling2/dflash2.py", line 1334, in dflash2_generate_step
+    mx.async_eval(da)
+    ~~~~~~~~~~~~~^^^^
+RuntimeError: [omarchy] fast::CustomKernel MSL subset: runtime shader compilation failed: /tmp/mlx-omarchy-custom-Dc5WOz.comp:6: warning: '#define' : names containing consecutive underscores are reserved: __FAST_MATH__
+/tmp/mlx-omarchy-custom-Dc5WOz.comp:32: error: 'static_cast' : undeclared identifier
+/tmp/mlx-omarchy-custom-Dc5WOz.comp:32: error: '' :  syntax error, unexpected RIGHT_ANGLE, expecting LEFT_PAREN
+1 warning and 2 errors generated. is not implemented for the Omarchy Vulkan backend (dtype=float32, shape=[1,8,64]). No GPU kernel exists for it; no silent CPU fallback occurs. Run it on an explicit CPU stream to use the CPU implementation.
+## run_end rc=1 20261229T144020Z
+## thermal_after
+macsmc-battery 34000
+cpu-e0-thermal 72838
+cpu-p13-thermal 76919
+cpu-p14-thermal 73632
+cpu-p00-thermal 74748
+cpu-p01-thermal 77057
+cpu-p02-thermal 66626
+cpu-p03-thermal 70169
+cpu-p04-thermal 70192
+cpu-p10-thermal 81309
+cpu-p11-thermal 81206
+cpu-p12-thermal 71081
+## result sha256
+no result file

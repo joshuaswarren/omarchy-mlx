@@ -252,6 +252,21 @@ RESIDENT_BUNDLES = (
 WHOLE_ENCODER_OP = "whole-encoder"
 
 
+def _check_whole_encoder_target(compiler) -> None:
+    if not isinstance(compiler, dict) or compiler.get("target") != "h13":
+        return
+    try:
+        compatible = Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
+    except OSError:
+        return  # The worker still validates the bundle on hosts without a readable DT.
+    m2 = {b"apple,t8112", b"apple,t6020", b"apple,t6021", b"apple,t6022"}
+    if m2.intersection(compatible):
+        raise EncoderRunError(
+            "The selected Parakeet encoder targets H13 (M1). This M2 requires "
+            "an H14 encoder bundle; updating libane alone cannot run H13 programs."
+        )
+
+
 def _manifest_operation(manifest_path: Path) -> str | None:
     try:
         manifest = json.loads(manifest_path.read_text())
@@ -261,6 +276,8 @@ def _manifest_operation(manifest_path: Path) -> str | None:
     if not isinstance(programs, list) or not programs:
         return None
     op = programs[0].get("operation") if isinstance(programs[0], dict) else None
+    if op == WHOLE_ENCODER_OP:
+        _check_whole_encoder_target(manifest.get("compiler"))
     return op if isinstance(op, str) else None
 
 
@@ -288,6 +305,25 @@ def _pin_declares_whole_bundle() -> bool:
         if isinstance(bundles, dict) and "parakeet-encoder-whole" in bundles:
             return True
     return False
+
+
+def _scan_whole_bundles(roots: list[Path]) -> Path | None:
+    incompatible_error = None
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for manifest_path in sorted(root.rglob("manifest.json")):
+            try:
+                operation = _manifest_operation(manifest_path)
+            except EncoderRunError as error:
+                if incompatible_error is None:
+                    incompatible_error = error
+                continue
+            if operation == WHOLE_ENCODER_OP:
+                return manifest_path.parent
+    if incompatible_error is not None:
+        raise incompatible_error
+    return None
 
 
 def _discover_whole_bundle() -> Path | None:
@@ -320,12 +356,9 @@ def _discover_whole_bundle() -> Path | None:
         roots.append(default_cache_root())
     except Exception:
         pass
-    for root in roots:
-        if not root.is_dir():
-            continue
-        for manifest_path in sorted(root.rglob("manifest.json")):
-            if _manifest_operation(manifest_path) == WHOLE_ENCODER_OP:
-                return manifest_path.parent
+    discovered = _scan_whole_bundles(roots)
+    if discovered is not None:
+        return discovered
     # Fail loud: when the runtime pin declares the whole-encoder bundle
     # as a required asset, a missing discovery is no longer a quiet
     # fallback to the split-island path -- the installed wheel was
