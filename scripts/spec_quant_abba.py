@@ -4,8 +4,10 @@
 
 A is plain greedy decode. B loads the same checkpoint with oQ3e and STQ-4
 expert banks. One stream_generate call verifies DFlash2 suffix proposals
-from a prompt-fitted Markov model, with prompt copy and the neural DFlash2
-block for short tails. Both arms use the same MLX build and token budget.
+from a Markov model, with prompt copy and the neural DFlash2 block for
+short tails. Calibrate once on independent contexts scored by B only,
+before warmup; report that cost separately. Neither arm's continuations
+are training data. Both arms use the same MLX build and token budget.
 
 tok/s counts only tokens AFTER the first, through generation stream drain.
 Each ABBA cycle uses one distinct prompt. Bootstrap entire matched cycles,
@@ -43,7 +45,7 @@ from mixed_precision_abba import leg_plan
 
 from omarchy_mlx.dflash2_suffix import DRAFT_MIN, MarkovSuffixModel, attach_suffix_model
 
-SCHEMA = "spec-quant-abba/3"
+SCHEMA = "spec-quant-abba/4"
 PROMPT = [1, 2, 3, 4, 5, 6, 7]
 DRAFT_VOCAB = 32
 
@@ -250,6 +252,30 @@ def build_drafter(target, work):
     return draft, vocab
 
 
+def calibrate_suffix(mixed):
+    """Distill next-token modes, not transitions in the random input rows."""
+    import mlx.core as mx
+
+    mx.synchronize()
+    start = time.perf_counter()
+    seed = 24001
+    rng = np.random.default_rng(seed)
+    vocab = mixed.args.text.vocab_size
+    rows = np.stack([rng.permutation(vocab) for _ in range(8)]).reshape(-1, 32).astype("<u4")
+    suffix = MarkovSuffixModel(order=2)
+    for row in rows.tolist():
+        predictions = mx.argmax(mixed(mx.array([row])), axis=-1)[0].tolist()
+        for i, token in enumerate(predictions):
+            suffix.learn(row[:i + 1], token)
+    mx.synchronize()
+    return suffix, {
+        "source": "packed B next-token argmax on independent vocabulary permutations",
+        "seed": seed, "sequences": len(rows), "length": rows.shape[1],
+        "input_sha256": hashlib.sha256(rows.tobytes()).hexdigest(),
+        "seconds": time.perf_counter() - start,
+    }
+
+
 def make_tokenizer(TokenizerWrapper):
     """Ids in, ids out: no EOS, no detokenized text (the exercise_g24 shim)."""
     class Detokenizer:
@@ -340,21 +366,30 @@ def benchmark(args):
         calls = count_draft_calls(draft)
         spec = {"draft_model": draft, "draft_vocab": draft_vocab, "prompt_copy": True, "gate": False}
 
+        calibrated = calibration = None
+        if args.suffix_mode == "calibrated":
+            calibrated, calibration = calibrate_suffix(target_b)
+            attach_suffix_model(draft, calibrated)
+
         def leg(arm, ids):
             prompt = mx.array(ids)
             stats = {}
-            suffix = MarkovSuffixModel().fit(ids)
-            attach_suffix_model(draft, suffix)
+            suffix = calibrated
+            if suffix is None and arm == "B":
+                suffix = MarkovSuffixModel().fit(ids)
+                attach_suffix_model(draft, suffix)
+            before = suffix.calls if suffix is not None else 0
             calls[0] = 0
             model, extra = (target_a, {}) if arm == "A" else (target_b, dict(spec, verify_stats=stats))
             rows = stream_generate(model, tokenizer, prompt, max_tokens=args.tokens, **extra)
             row, tokens = time_decode(rows, args.tokens, lambda: mx.synchronize(generation_stream))
-            row.update(arm=arm, prompt=ids, suffix_calls=suffix.calls, neural_calls=calls[0],
+            suffix_calls = suffix.calls - before if suffix is not None else 0
+            row.update(arm=arm, prompt=ids, suffix_calls=suffix_calls, neural_calls=calls[0],
                        verify=stats, first_token=tokens[0],
                        decode_sha256=hashlib.sha256(np.asarray(tokens[1:], dtype="<u4").tobytes()).hexdigest())
             if arm == "B" and (not stats.get("stq_decodes") or stats["rows"] <= stats["passes"]):
                 raise RuntimeError("B did not run multi-row mixed DFlash2 verification")
-            if arm == "A" and (suffix.calls or calls[0] or row["tokens_from_draft"]):
+            if arm == "A" and (suffix_calls or calls[0] or row["tokens_from_draft"]):
                 raise RuntimeError("A unexpectedly drafted tokens")
             return row
 
@@ -383,7 +418,8 @@ def benchmark(args):
                        "weight_dtype": str(target_a.lm_head.weight.dtype)},
             "layerwise": layerwise,
             "draft": {"config": dflash2_config(text.hidden_size, text.vocab_size), "vocab": DRAFT_VOCAB,
-                      "suffix_model": "MarkovSuffixModel(order=2).fit(prompt)",
+                      "suffix_model": "MarkovSuffixModel(order=2)", "suffix_mode": args.suffix_mode,
+                      "calibration": calibration,
                       "load": "load_dflash2 defaults (quant_bits=8, group_size=64)"},
             "arm_A": "stream_generate(plain_target, prompt, max_tokens)",
             "arm_B": "stream_generate(layerwise_target, prompt, draft_model=dflash2, draft_vocab, "
@@ -433,6 +469,8 @@ def main():
     parser.add_argument("--warmup", type=int, default=1, help="untimed full runs per arm before the legs")
     parser.add_argument("--bootstrap", type=int, default=10000, help="bootstrap resamples for the CIs")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--suffix-mode", choices=("calibrated", "prompt"), default="calibrated",
+                        help="frozen mixed-only calibration (default) or prompt-only control")
     parser.add_argument("--out", type=Path, help="write the full JSON result here")
     parser.add_argument("--self-test", action="store_true", help="offline checks, no mlx or model")
     args = parser.parse_args()

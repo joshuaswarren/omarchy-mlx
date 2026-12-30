@@ -109,7 +109,12 @@ from tests.test_spec_quant_abba import _exercise_installed
 _exercise_installed({str(out)!r})
 ''', site)
     r = json.loads(out.read_text())
-    assert r['schema'] == 'spec-quant-abba/3'
+    assert r['schema'] == 'spec-quant-abba/4'
+    draft = r['config']['draft']
+    assert draft['suffix_mode'] == 'calibrated'
+    calibration = draft['calibration']
+    assert calibration['seconds'] > 0
+    assert (calibration['sequences'], calibration['length']) == (32, 32)
     assert r['environment']['provenance']['verified'] == 'match'
     assert [leg['arm'] for leg in r['legs']] == ['A', 'B', 'B', 'A']
     for leg in r['legs']:
@@ -117,9 +122,11 @@ _exercise_installed({str(out)!r})
         assert leg['tok_s'] == 5 / leg['decode_s']
         if leg['arm'] == 'A':
             assert not leg['verify'] and not leg['tokens_from_draft']
+            assert not leg['suffix_calls'] and not leg['neural_calls']
         else:
             verify = leg['verify']
             assert leg['suffix_calls'] and leg['neural_calls']
+            assert leg['suffix_calls'] + leg['neural_calls'] == verify['passes']
             assert verify['rows'] > verify['passes'] > 0
             assert verify['stq_projections'] == 3 * verify['passes']
             assert verify['stq_decodes'] > 0
@@ -175,9 +182,38 @@ def _exercise_installed(out):
         mixed._omarchy_mixed_verify = check_verify
         return plain, mixed, layout
 
+    calibrate = bench.calibrate_suffix
+    inputs = []
+
+    def check_calibration(target):
+        assert target is mixed
+
+        class Teacher:
+            args = target.args
+
+            def __call__(self, ids):
+                inputs.extend(ids.tolist())
+                return target(ids)
+
+        suffix, info = calibrate(Teacher())
+        rows = np.asarray(inputs, dtype='<u4')
+        assert hashlib.sha256(rows.tobytes()).hexdigest() == info["input_sha256"]
+        assert np.all(np.sort(rows.reshape(8, 128)) == np.arange(128))
+        # No calibration context contains a measured prompt, even as a substring.
+        windows = np.lib.stride_tricks.sliding_window_view(rows, len(bench.PROMPT), axis=1)
+        assert not np.any(np.all((np.diff(windows, axis=-1) % 128) == 1, axis=-1))
+
+        def frozen(*_):
+            raise AssertionError("learned from a warmup or measured leg")
+
+        suffix.learn = frozen
+        return suffix, info
+
     sys.argv = ['spec_quant_abba', '--cycles', '1', '--tokens', '6', '--bootstrap', '200', '--out', out]
-    with patch.object(bench, "build_targets", capture):
+    with patch.object(bench, "build_targets", capture), \
+            patch.object(bench, "calibrate_suffix", side_effect=check_calibration) as fit:
         assert bench.main() == 0
+        fit.assert_called_once()
     # Speculation must preserve the mixed model's own greedy result, irrespective
     # of how much lossy quantization changed it relative to the dense model.
     tokens = [int(t) for t, _ in generate_step(mx.array(bench.PROMPT), mixed, max_tokens=6)]
