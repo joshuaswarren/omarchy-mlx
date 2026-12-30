@@ -160,6 +160,11 @@ struct CapabilityReport {
   bool shader_int8{false};
   bool shader_int16{false};
   bool shader_int64{false};
+  // VkPhysicalDeviceVulkan12Features int64-atomic pair (Vulkan 1.2 core,
+  // no extension): Metal's atomic_ulong lowers to SPIR-V Int64Atomics,
+  // whose storage-buffer and workgroup uses each need their own bit.
+  bool shader_buffer_int64_atomics{false};
+  bool shader_shared_int64_atomics{false};
   bool storage_buffer_16bit_access{false};
   // VkPhysicalDeviceVulkan12Features::storageBuffer8BitAccess and the
   // Vulkan 1.1 variable-pointer pair: shipped m2v AOT modules declare
@@ -176,6 +181,9 @@ struct CapabilityReport {
   // scatter Sum hardware-atomicAdd kernels and the FCAS
   // compare-exchange twins.
   bool shader_atomic_float_add{false};
+  // Same extension, shaderSharedFloat32AtomicAdd: Metal's threadgroup
+  // atomic<float> lowers to a workgroup-storage atomic needing this bit.
+  bool shader_shared_float32_atomic_add{false};
   // True when VK_KHR_cooperative_matrix is present, the cooperativeMatrix
   // feature is on, and the device lists an 8x8x8 all-fp32 subgroup shape.
   // Honeykrisp advertises this behind AGX_SIMDMAT; llvmpipe does not.
