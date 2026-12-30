@@ -59,7 +59,10 @@ flowchart TB
 
 The Vulkan backend owns these responsibilities:
 
-- Honeykrisp device discovery and capability checks
+- Honeykrisp device discovery and capability checks. On drivers with
+  `VK_EXT_pci_bus_info`, `mx.device_info()` reports `pci_bus` so the
+  [eGPU pool](serve.md#egpu-device-pool) can match inventory to supported
+  devices independently of enumeration order.
 - Mapped tensor allocation and [opt-in VRAM placement for inference weights](ANY-GPU.md#discrete-gpu-checkpoint-placement)
 - Hybrid weight residency under `MLX_OMARCHY_HYBRID_OFFLOAD`: card-resident weights
   stop short of the device-local heap by a KV reserve, the remainder stays
