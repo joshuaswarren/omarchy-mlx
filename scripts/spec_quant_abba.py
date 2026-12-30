@@ -2,14 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """G24: BF16 plain decode (A) against the combined path (B) in matched ABBA legs.
 
-A is plain greedy decode. B uses the same weights with layerwise 4/8-bit
-quantization. One stream_generate call verifies DFlash2 suffix proposals
+A is plain greedy decode. B loads the same checkpoint with oQ3e and STQ-4
+expert banks. One stream_generate call verifies DFlash2 suffix proposals
 from a prompt-fitted Markov model, with prompt copy and the neural DFlash2
 block for short tails. Both arms use the same MLX build and token budget.
 
 tok/s counts only tokens AFTER the first, through generation stream drain.
-Each leg records time to first token separately. The random-init micro
-Inkling-2 fixture exercises the decode path, not a trained serving model.
+Each ABBA cycle uses one distinct prompt. Bootstrap entire matched cycles,
+not individual tokens or duplicate runs. Exact match compares the timed
+continuations with their BF16 counterparts, requiring equal anchors too.
+The random-init micro Inkling-2 fixture is not a trained serving model.
+A qualifying GPU run requires at least five cycles and 128 tokens. Exit 1
+after writing the receipt if the aggregate B/A rate is below 2x or the
+95% lower exact-match bound is below 1. CPU tests never qualify.
 
 Run from a checkout with patched mlx-lm and the test dependencies:
     python3 scripts/spec_quant_abba.py --cycles 5 --tokens 128 --out result.json
@@ -27,21 +32,18 @@ import struct
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
 
 _ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(_ROOT), str(_ROOT / "scripts")]
-from mixed_precision_abba import (
-    bootstrap_mean_ci,
-    bootstrap_ratio_ci,
-    leg_plan,
-)
+import numpy as np
+from mixed_precision_abba import leg_plan
 
 from omarchy_mlx.dflash2_suffix import DRAFT_MIN, MarkovSuffixModel, attach_suffix_model
 
-SCHEMA = "spec-quant-abba/2"
+SCHEMA = "spec-quant-abba/3"
 PROMPT = [1, 2, 3, 4, 5, 6, 7]
 DRAFT_VOCAB = 32
 
@@ -62,38 +64,55 @@ def dflash2_config(hidden, vocab):
     }
 
 
-def make_mixed_predicate(nn):
-    """4-bit dominant, 8-bit on lm_head and the k/v projections, gates native."""
-    def mixed_predicate(path, module):
-        if not isinstance(module, nn.Linear) or "_message_gate" in path:
-            return False
-        in_features = int(module.weight.shape[1])
-        bits = 8 if (path == "lm_head" or path.endswith(("k_proj", "v_proj"))) else 4
-        for group in ((128, 64) if bits == 8 else (64, 32, 16)):
-            if in_features % group == 0:
-                return {"bits": bits, "group_size": group}
-        return False
-    return mixed_predicate
-
-
-def prefix_match(reference, generated):
-    """Tokens before the first divergence between two greedy streams."""
-    return next(
-        (i for i, (a, b) in enumerate(zip(reference, generated)) if a != b),
-        min(len(reference), len(generated)),
-    )
-
-
 def summarize(legs, iterations, seed):
-    """Per-arm mean tok/s and the B/A ratio, each with a percentile bootstrap CI."""
-    rates = {arm: [leg["tok_s"] for leg in legs if leg["arm"] == arm] for arm in "AB"}
-    if not rates["A"] or len(rates["A"]) != len(rates["B"]):
-        raise ValueError(f"unbalanced ABBA plan: {len(rates['A'])} A legs, {len(rates['B'])} B legs")
+    """Paired percentile bootstrap, using emitted tokens / total decode time."""
+    if not legs or [r["arm"] for r in legs] != leg_plan(len(legs) // 4):
+        raise ValueError("expected complete ABBA cycles")
+    cycles = []
+    prompts = set()
+    for i in range(0, len(legs), 4):
+        group = legs[i:i + 4]
+        prompt = tuple(group[0]["prompt"])
+        if prompt in prompts or any(tuple(r["prompt"]) != prompt for r in group):
+            raise ValueError("each ABBA cycle needs one distinct matched prompt")
+        prompts.add(prompt)
+        count = group[0]["decode_tokens"]
+        if count < 1 or any(r["decode_tokens"] != count for r in group):
+            raise ValueError("mismatched decode budgets")
+        if any(not math.isfinite(r["decode_s"]) or r["decode_s"] <= 0 for r in group):
+            raise ValueError("invalid decode duration")
+        a, b, b2, a2 = group
+        # Do not let a lucky match against an unstable baseline count as parity.
+        exact = len({(r["first_token"], r["decode_sha256"]) for r in group}) == 1
+        cycles.append((2 * count, a["decode_s"] + a2["decode_s"],
+                       b["decode_s"] + b2["decode_s"], exact))
+
+    data = np.asarray(cycles, dtype=np.float64)
+    rng = np.random.default_rng(seed)
+    draws = rng.integers(0, len(data), size=(iterations, len(data)))
+    # The first row is the point estimate; all metrics use the same resamples.
+    tokens, a_time, b_time, matches = np.vstack((data.sum(0), data[draws].sum(1))).T
+
+    def ci(samples):
+        low, high = np.percentile(samples[1:], [2.5, 97.5])
+        return {"mean": float(samples[0]), "low": float(low), "high": float(high)}
+
     return {
-        "legs_per_arm": len(rates["A"]),
-        "A": {"mean_tps_bootstrap": bootstrap_mean_ci(rates["A"], iterations, seed)},
-        "B": {"mean_tps_bootstrap": bootstrap_mean_ci(rates["B"], iterations, seed + 1)},
-        "ratio_b_over_a_bootstrap": bootstrap_ratio_ci(rates["A"], rates["B"], iterations, seed + 1000),
+        "cycles": len(cycles),
+        "bootstrap_unit": "matched ABBA prompt",
+        "confidence": 0.95,
+        "A": {"effective_tps_bootstrap": ci(tokens / a_time)},
+        "B": {"effective_tps_bootstrap": ci(tokens / b_time)},
+        "ratio_b_over_a_bootstrap": ci(a_time / b_time),
+        "exact_match_bootstrap": ci(matches / len(cycles)),
+    }
+
+
+def gate(summary, valid):
+    return {
+        "valid_for_comparison": valid,
+        "speedup_at_least_2x": summary["ratio_b_over_a_bootstrap"]["mean"] >= 2,
+        "exact_match_parity": summary["exact_match_bootstrap"]["low"] == 1,
     }
 
 
@@ -114,15 +133,17 @@ def environment():
     """Host, device and install provenance for the receipt."""
     import mlx.core as mx
     import mlx_lm
+    from mlx import omarchy_mixed
     from mlx_lm.models.inkling2 import dflash2
 
     env = {
-        "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "kernel": platform.release(),
         "python": platform.python_version(), "loadavg": list(os.getloadavg()),
         "mlx": mx.__version__, "mlx_lm": importlib.metadata.version("mlx-lm"),
         "generate_py_sha256": sha256_file(Path(mlx_lm.__file__).with_name("generate.py")),
         "dflash2_py_sha256": sha256_file(dflash2.__file__),
+        "mixed_py_sha256": sha256_file(omarchy_mixed.__file__),
         "dflash2_kernels_enabled": getattr(dflash2, "_kernels_enabled", lambda: None)(),
     }
     device = mx.default_device()
@@ -146,43 +167,63 @@ def environment():
     return env, prov
 
 
-def build_target(seed, dtype):
-    """A fresh micro Inkling-2 target; identical weights for an identical seed."""
+def build_targets(seed, dtype, work):
+    """Derive both checkpoints from one set of tensors, then use the real loader."""
     import mlx.core as mx
-    from mlx_lm.models.inkling2 import Model
+    from mlx.utils import tree_flatten
+    from mlx_lm.models.inkling2 import Model, ModelArgs
+    from mlx_lm.utils import load_model
 
-    from tests.test_mlx_lm_inkling2_load import micro_model_args
+    from tests.stq4_fixture import pack
+    from tests.test_mlx_lm_inkling2_load import micro_text_config
 
+    # PAIR1 requires H128 on both axes. Do not pad or crop a timed matmul.
+    config = {"model_type": "inkling2_loop", "text_config": dict(micro_text_config(), hidden_size=128)}
     mx.random.seed(seed)
-    target = Model(micro_model_args())
-    target.set_dtype(dtype)
-    target.eval()
-    return target
+    source = Model(ModelArgs.from_dict(config))
+    source.set_dtype(dtype)
+    weights = dict(tree_flatten(source.parameters()))
 
+    def load(arm, cfg):
+        path = work / arm
+        path.mkdir()
+        (path / "config.json").write_text(json.dumps(cfg))
+        checkpoint = path / "model.safetensors"
+        mx.save_safetensors(str(checkpoint), weights)
+        model, _ = load_model(path)
+        return model, sha256_file(checkpoint)
 
-def same_weights(a, b):
-    import mlx.core as mx
-    from mlx.utils import tree_flatten
-
-    pa, pb = dict(tree_flatten(a.parameters())), dict(tree_flatten(b.parameters()))
-    return pa.keys() == pb.keys() and all(mx.array_equal(pa[k], pb[k]) for k in pa)
-
-
-def layerwise_summary(model):
-    from mlx import nn
-    from mlx.utils import tree_flatten
-
-    packed = {
-        path: (int(m.bits), int(m.group_size))
-        for path, m in tree_flatten(model.leaf_modules(), is_leaf=nn.Module.is_module)
-        if isinstance(m, nn.QuantizedLinear)
-    }
-    return {
-        "quantized_linears": len(packed),
-        "bits": sorted({b for b, _ in packed.values()}),
-        "group_sizes": sorted({g for _, g in packed.values()}),
-        "lm_head_bits": packed["lm_head"][0],
-    }
+    plain, sha_a = load("A", config)
+    affine = {"bits": 3, "group_size": 64, "mode": "affine"}
+    stq = {"bits": 4, "group_size": 128, "mode": "pair1-w16-v1"}
+    quant = dict(affine)
+    for layer, layout in ((0, affine), (11, stq), (23, affine)):
+        path = f"model.language_model.layers.{layer}.mlp.experts.down_proj"
+        quant[path] = layout
+        weight = weights.pop(f"{path}.weight")
+        if layout == affine:
+            keys = ("weight", "scales", "biases")
+            planes = mx.quantize(weight, **layout)
+        else:
+            keys = ("trellis", "suh", "svh")
+            planes = map(mx.array, pack(np.asarray(weight.astype(mx.float32))))
+        for key, plane in zip(keys, planes, strict=True):
+            weights[f"{path}.{key}"] = plane
+    mixed, sha_b = load("B", dict(config, quantization=quant))
+    modules = dict(mixed.named_modules())
+    for path, layout in quant.items():
+        if not isinstance(layout, dict):
+            continue
+        module = modules[path]
+        if layout == affine:
+            ok = (module.bits, module.group_size, module.mode) == (3, 64, "affine")
+        else:
+            ok = (module.bits, module.mode) == (4, "pair1-w16-v1") and "weight" not in module
+        if not ok:
+            raise RuntimeError(f"wrong mixed layout for {path}")
+    if sha_a == sha_b or plain.lm_head.weight.dtype != dtype:
+        raise RuntimeError("expected distinct packed and dense checkpoints")
+    return plain, mixed, {"quantization": quant, "A_sha256": sha_a, "B_sha256": sha_b}
 
 
 def build_drafter(target, work):
@@ -198,7 +239,7 @@ def build_drafter(target, work):
     text = target.args.text
     cfg = dflash2_config(text.hidden_size, text.vocab_size)
     dmodel = Inkling2DFlash2(_normalize_dflash2_config(cfg))
-    dmodel.set_dtype(target.lm_head.scales.dtype)
+    dmodel.set_dtype(target.lm_head.weight.dtype)
     dweights = {k.removesuffix(".weight") if "codebook" in k else k: v
                 for k, v in tree_flatten(dmodel.parameters())}
     mx.save_safetensors(str(work / "model.safetensors"), dweights)
@@ -264,28 +305,6 @@ def time_decode(rows, max_tokens, synchronize):
     }, [int(first.token)] + [int(row.token) for row in tail]
 
 
-def parity(target_a, target_b, reference, generated):
-    """B against A's reference tokens."""
-    import mlx.core as mx
-    from mlx_lm.models.cache import make_prompt_cache
-
-    seq = mx.array(PROMPT + reference)[None]
-    la = target_a(seq, cache=make_prompt_cache(target_a))[0].astype(mx.float32)
-    lb = target_b(seq, cache=make_prompt_cache(target_b))[0].astype(mx.float32)
-    rows = mx.arange(len(PROMPT) - 1, len(PROMPT) + len(reference) - 1)  # rows predicting reference[i]
-    la, lb = la[rows], lb[rows]
-    nexts = mx.array(reference)
-    cosine = mx.sum(la * lb, axis=-1) / (mx.linalg.norm(la, axis=-1) * mx.linalg.norm(lb, axis=-1))
-    prefix = prefix_match(reference, generated)
-    return {
-        "prefix_match_tokens": prefix,
-        "prefix_match_ratio": prefix / len(reference),
-        "teacher_forced_top1_agreement": float((lb.argmax(axis=-1) == nexts).mean()),
-        "teacher_forced_top1_agreement_ceiling": float((la.argmax(axis=-1) == nexts).mean()),
-        "logit_cosine_mean": float(cosine.mean()),
-    }
-
-
 def benchmark(args):
     env, prov = environment()
     print(env["provenance"]["line"])
@@ -298,7 +317,6 @@ def benchmark(args):
         return 3
 
     import mlx.core as mx
-    from mlx import nn
     from mlx_lm.generate import generation_stream, stream_generate
     from mlx_lm.tokenizer_utils import TokenizerWrapper
 
@@ -309,58 +327,55 @@ def benchmark(args):
         print("GPU required (MLX_TEST_UPSTREAM_CPU=1 is for CI only)", file=sys.stderr)
         return 3
     dtype = mx.float32 if smoke else mx.bfloat16
-    target_a = build_target(args.seed, dtype)
-    target_b = build_target(args.seed, dtype)
-    if not same_weights(target_a, target_b):
-        print("REFUSING TO EMIT NUMBERS: the two arms did not build identical weights", file=sys.stderr)
-        return 3
-    nn.quantize(target_b, class_predicate=make_mixed_predicate(nn))
-    layerwise = layerwise_summary(target_b)
-    if layerwise["bits"] != [4, 8] or layerwise["lm_head_bits"] != 8:
-        print(f"Unexpected layerwise quantization: {layerwise}", file=sys.stderr)
+    if not hasattr(mx.fast, "stq_decode"):
+        print("Missing Vulkan stq_decode (CPU tests must install the fixture inverse)", file=sys.stderr)
         return 3
     tokenizer = make_tokenizer(TokenizerWrapper)
-    prompt = mx.array(PROMPT)
-    text = target_a.args.text
-
     with tempfile.TemporaryDirectory() as tmp:
-        draft, draft_vocab = build_drafter(target_b, Path(tmp))
-        suffix = MarkovSuffixModel().fit(PROMPT)
-        attach_suffix_model(draft, suffix)
+        work = Path(tmp)
+        target_a, target_b, layerwise = build_targets(args.seed, dtype, work)
+        text = target_a.args.text
+        draft, draft_vocab = build_drafter(target_b, work)
         calls = count_draft_calls(draft)
         spec = {"draft_model": draft, "draft_vocab": draft_vocab, "prompt_copy": True, "gate": False}
 
-        def leg(arm):
-            suffix.calls = calls[0] = 0
-            model, extra = (target_a, {}) if arm == "A" else (target_b, spec)
+        def leg(arm, ids):
+            prompt = mx.array(ids)
+            stats = {}
+            suffix = MarkovSuffixModel().fit(ids)
+            attach_suffix_model(draft, suffix)
+            calls[0] = 0
+            model, extra = (target_a, {}) if arm == "A" else (target_b, dict(spec, verify_stats=stats))
             rows = stream_generate(model, tokenizer, prompt, max_tokens=args.tokens, **extra)
             row, tokens = time_decode(rows, args.tokens, lambda: mx.synchronize(generation_stream))
-            row.update(arm=arm, suffix_calls=suffix.calls, neural_calls=calls[0])
-            if arm == "B" and not suffix.calls:
-                raise RuntimeError("B did not run DFlash2 suffix drafting")
+            row.update(arm=arm, prompt=ids, suffix_calls=suffix.calls, neural_calls=calls[0],
+                       verify=stats, first_token=tokens[0],
+                       decode_sha256=hashlib.sha256(np.asarray(tokens[1:], dtype="<u4").tobytes()).hexdigest())
+            if arm == "B" and (not stats.get("stq_decodes") or stats["rows"] <= stats["passes"]):
+                raise RuntimeError("B did not run multi-row mixed DFlash2 verification")
             if arm == "A" and (suffix.calls or calls[0] or row["tokens_from_draft"]):
                 raise RuntimeError("A unexpectedly drafted tokens")
-            return row, tokens
+            return row
 
-        reference = None
-        for _ in range(args.warmup):  # untimed; A's run is the BF16 reference
-            _, reference = leg("A")
-            _, generated = leg("B")
-        scores = parity(target_a, target_b, reference, generated)
+        for _ in range(args.warmup):
+            leg("A", PROMPT)
+            leg("B", PROMPT)
         mx.synchronize()
         legs = []
         for index, arm in enumerate(leg_plan(args.cycles)):
-            row, _ = leg(arm)
+            # Fixed length, different token IDs per cycle, identical within it.
+            ids = [(t + index // 4) % text.vocab_size for t in PROMPT]
+            row = leg(arm, ids)
             row["index"] = index
             legs.append(row)
-            print(f"leg {index:2d} {arm} {row['tok_s']:.2f} decode tok/s suffix_calls={row['suffix_calls']}")
+            print(f"leg {index:2d} {arm} {row['tok_s']:.2f} decode tok/s verify={row['verify']}")
 
     result = {
         "schema": SCHEMA,
         "measurement": "micro Inkling-2 decode tok/s: (tokens - 1) / seconds after first token",
         "environment": env,
         "config": {
-            "prompt": PROMPT, "max_tokens": args.tokens, "cycles": args.cycles,
+            "max_tokens": args.tokens, "cycles": args.cycles,
             "warmup_runs_per_arm": args.warmup, "bootstrap_iterations": args.bootstrap, "seed": args.seed,
             "target": {"hidden_size": text.hidden_size, "num_hidden_layers": text.num_hidden_layers,
                        "vocab_size": text.vocab_size, "init": f"random, mx.random.seed({args.seed})",
@@ -375,33 +390,35 @@ def benchmark(args):
         },
         "legs": legs,
         "summary": summarize(legs, args.bootstrap, args.seed),
-        "parity": scores,
     }
     bad = list(nonfinite_paths(result))
     if bad:
         print(f"REFUSING TO EMIT NUMBERS: non-finite values at {bad}", file=sys.stderr)
         return 2
-    result["valid_for_comparison"] = not smoke
+    result["valid_for_comparison"] = not smoke and args.cycles >= 5 and args.tokens >= 128
+    result["gate"] = gate(result["summary"], result["valid_for_comparison"])
+    result["passed"] = all(result["gate"].values())
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
-    print("parity: " + json.dumps(scores, sort_keys=True))
     print("summary: " + json.dumps(result["summary"], sort_keys=True))
-    return 0
+    print("gate: " + json.dumps(result["gate"], sort_keys=True))
+    return 0 if smoke or result["passed"] else 1
 
 
 def self_test():
     assert leg_plan(2) == ["A", "B", "B", "A", "A", "B", "B", "A"]
-    legs = [{"arm": arm, "tok_s": rate} for arm, rate in zip(leg_plan(1), (10.0, 8.0, 8.0, 10.0))]
+    legs = [{"arm": arm, "decode_s": seconds, "prompt": PROMPT, "first_token": 1,
+             "decode_tokens": 10, "decode_sha256": "same"}
+            for arm, seconds in zip(leg_plan(1), (1.0, 1.25, 1.25, 1.0))]
     summary = summarize(legs, 200, 0)
-    assert summary["A"]["mean_tps_bootstrap"]["mean"] == 10.0
+    assert summary["A"]["effective_tps_bootstrap"]["mean"] == 10.0
     assert summary["ratio_b_over_a_bootstrap"]["mean"] == 0.8
-    assert summary["ratio_b_over_a_bootstrap"]["low"] <= 0.8 <= summary["ratio_b_over_a_bootstrap"]["high"]
+    assert summary["exact_match_bootstrap"]["low"] == 1
     try:
         summarize(legs[:1], 200, 0)
         raise AssertionError("an unbalanced plan must be refused")
     except ValueError:
         pass
-    assert prefix_match([1, 2, 3, 4], [1, 2, 5, 4]) == 2 and prefix_match([1], [1]) == 1
     cfg = dflash2_config(64, 128)
     assert cfg["mask_token_id"] == 127 and cfg["transformer_layer_config"]["vocab_size"] == 128
     assert list(nonfinite_paths({"a": [1.0, float("nan")]})) == ["result.a[1]"]
@@ -424,8 +441,8 @@ def main():
         return 0
     if args.out is None:
         parser.error("--out is required")
-    if args.cycles < 1 or args.tokens < 1 + DRAFT_MIN or args.warmup < 1:
-        parser.error(f"--cycles >= 1, --tokens >= {1 + DRAFT_MIN} and --warmup >= 1 are required")
+    if not 1 <= args.cycles <= 128 or args.tokens < 1 + DRAFT_MIN or args.warmup < 1:
+        parser.error(f"1 <= --cycles <= 128, --tokens >= {1 + DRAFT_MIN} and --warmup >= 1 are required")
     if args.bootstrap < 100:
         parser.error("--bootstrap must be at least 100")
     return benchmark(args)

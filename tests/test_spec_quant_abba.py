@@ -1,6 +1,8 @@
 """G24: BF16 plain decode against the combined speculative + layerwise-quantized
 path, in matched ABBA legs (scripts/spec_quant_abba.py)."""
 
+import hashlib
+import json
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -51,45 +53,125 @@ def test_short_decode_cannot_produce_a_rate():
         time_decode(iter([object()]), 4, lambda: None)
 
 
+def _cycle(prompt, durations):
+    return [
+        {"arm": arm, "prompt": [prompt], "decode_s": seconds, "decode_tokens": 10,
+         "first_token": 3, "decode_sha256": "same"}
+        for arm, seconds in zip("ABBA", durations)
+    ]
+
+
+def test_paired_bootstrap_uses_effective_elapsed_rates_and_timed_exact_matches():
+    from scripts.spec_quant_abba import gate, summarize
+
+    # Pairing preserves the 2x ratio even when the second cycle is much slower.
+    legs = _cycle(1, [2, 1, 1, 2]) + _cycle(2, [6, 3, 3, 6])
+    result = summarize(legs, 1000, 24)
+    assert result["ratio_b_over_a_bootstrap"] == {"low": 2, "mean": 2, "high": 2}
+    assert result["A"]["effective_tps_bootstrap"]["mean"] == 40 / 16
+    assert all(gate(result, True).values())
+    assert not all(gate(result, False).values())
+    legs[5]["decode_sha256"] = "different"
+    result = summarize(legs, 1000, 24)
+    assert result["exact_match_bootstrap"] == {"low": 0, "mean": 0.5, "high": 1}
+    assert not gate(result, True)["exact_match_parity"]
+    legs[5]["decode_sha256"] = "same"
+    legs[1]["first_token"] += 1
+    assert not gate(summarize(legs, 1000, 24), True)["exact_match_parity"]
+    assert not gate(summarize(_cycle(1, [2, 1, 1.01, 2]), 100, 0), True)["speedup_at_least_2x"]
+
+
+def test_reject_mismatched_cycles():
+    from scripts.spec_quant_abba import summarize
+
+    legs = _cycle(1, [1] * 4)
+    for change in ({"prompt": [2]}, {"decode_tokens": 9}, {"arm": "A"},
+                   {"decode_s": float("nan")}, {"decode_s": 0}):
+        with pytest.raises(ValueError):
+            summarize([legs[0], {**legs[1], **change}, *legs[2:]], 100, 0)
+    with pytest.raises(ValueError, match="distinct"):
+        summarize(legs * 2, 100, 0)
+
+
 @pytest.mark.parametrize('version', ['0.31.3', '0.32.0'])
 def test_combined_abba_writes_matched_legs_cis_and_parity(tmp_path, monkeypatch, version):
     monkeypatch.setenv('MLX_OMARCHY_DFLASH2_KERNELS', '0')
     monkeypatch.setenv('MLX_TEST_UPSTREAM_CPU', '1')
     monkeypatch.setenv('HF_HUB_OFFLINE', '1')
+    monkeypatch.setenv('OPENBLAS_NUM_THREADS', '1')
     site = _patched_mlx_lm(tmp_path, version)
     out = tmp_path / 'g24' / 'result.json'
     _run_patched(f'''
-import json, sys
+import sys
 from pathlib import Path
-sys.path[:0] = [str(Path(sys.argv[1]).parent), {str(REPO)!r}]
-from scripts import spec_quant_abba
-sys.argv = ['spec_quant_abba', '--cycles', '1', '--tokens', '6',
-            '--bootstrap', '200', '--out', {str(out)!r}]
-assert spec_quant_abba.main() == 0
-r = json.load(open({str(out)!r}))
-assert r['schema'] == 'spec-quant-abba/2', r['schema']
-assert r['environment']['provenance']['verified'] == 'match'
-assert [leg['arm'] for leg in r['legs']] == ['A', 'B', 'B', 'A'], r['legs']
-assert all(leg['tok_s'] > 0 and leg['tokens'] == 6 for leg in r['legs']), r['legs']
-for leg in r['legs']:
-    assert leg['ttft_s'] > 0 and leg['decode_tokens'] == 5, leg
-    assert leg['tok_s'] == 5 / leg['decode_s'], leg
-    if leg['arm'] == 'A':
-        assert leg['suffix_calls'] == leg['neural_calls'] == 0, leg
-    else:
-        assert leg['suffix_calls'] > 0, leg
-for arm in 'AB':
-    ci = r['summary'][arm]['mean_tps_bootstrap']
-    assert ci['low'] <= ci['mean'] <= ci['high'], (arm, ci)
-ratio = r['summary']['ratio_b_over_a_bootstrap']
-assert ratio['low'] <= ratio['mean'] <= ratio['high'], ratio
-parity = r['parity']
-assert 0 <= parity['teacher_forced_top1_agreement'] <= 1, parity
-assert 0 <= parity['teacher_forced_top1_agreement_ceiling'] <= 1, parity
-assert 0 <= parity['logit_cosine_mean'] <= 1, parity
-assert 0 <= parity['prefix_match_tokens'] <= 6, parity
-assert sorted(r['config']['layerwise']['bits']) == [4, 8], r['config']
-assert r['config']['layerwise']['lm_head_bits'] == 8
-assert r['config']['target']['weight_dtype'].endswith('float32')
-assert r['valid_for_comparison'] is False  # upstream CPU smoke, not GPU timing
+sys.path[:0] = [str(Path(sys.argv[1]).parent), {str(REPO / 'overlay/python')!r}, {str(REPO)!r}]
+from tests.test_spec_quant_abba import _exercise_installed
+_exercise_installed({str(out)!r})
 ''', site)
+    r = json.loads(out.read_text())
+    assert r['schema'] == 'spec-quant-abba/3'
+    assert r['environment']['provenance']['verified'] == 'match'
+    assert [leg['arm'] for leg in r['legs']] == ['A', 'B', 'B', 'A']
+    for leg in r['legs']:
+        assert leg['ttft_s'] > 0 and leg['decode_tokens'] == 5
+        assert leg['tok_s'] == 5 / leg['decode_s']
+        if leg['arm'] == 'A':
+            assert not leg['verify'] and not leg['tokens_from_draft']
+        else:
+            verify = leg['verify']
+            assert leg['suffix_calls'] and leg['neural_calls']
+            assert verify['rows'] > verify['passes'] > 0
+            assert verify['stq_projections'] == 3 * verify['passes']
+            assert verify['stq_decodes'] > 0
+            assert verify['stq_reuses'] > 0
+    quant = r['config']['layerwise']['quantization']
+    assert quant['model.language_model.layers.0.mlp.experts.down_proj']['bits'] == 3
+    assert quant['model.language_model.layers.11.mlp.experts.down_proj']['mode'] == 'pair1-w16-v1'
+    assert r['config']['target']['weight_dtype'].endswith('float32')
+    assert not r['valid_for_comparison'] and not r['passed']
+
+
+def _exercise_installed(out):
+    """Runs inside the patched wheel. Spy on actual verify calls, not prefill."""
+    from contextlib import contextmanager
+    from unittest.mock import patch
+
+    import mlx.core as mx
+    import numpy as np
+    from mlx_lm.generate import generate_step
+
+    from scripts import spec_quant_abba as bench
+    from tests.stq4_fixture import reference_decode
+
+    assert mx.default_device() == mx.cpu
+    mx.fast.stq_decode = reference_decode
+    build = bench.build_targets
+    mixed = None
+
+    def capture(*args):
+        nonlocal mixed
+        plain, mixed, layout = build(*args)
+        scope = mixed._omarchy_mixed_verify
+
+        @contextmanager
+        def check_verify(stats):
+            with scope(stats), patch.object(mx, "gather_qmm", wraps=mx.gather_qmm) as qmm:
+                yield
+                assert len(qmm.call_args_list) == 2
+                assert all(c.kwargs["bits"] == 3 and c.kwargs["group_size"] == 64
+                           for c in qmm.call_args_list)
+
+        mixed._omarchy_mixed_verify = check_verify
+        return plain, mixed, layout
+
+    sys.argv = ['spec_quant_abba', '--cycles', '1', '--tokens', '6', '--bootstrap', '200', '--out', out]
+    with patch.object(bench, "build_targets", capture):
+        assert bench.main() == 0
+    # Speculation must preserve the mixed model's own greedy result, irrespective
+    # of how much lossy quantization changed it relative to the dense model.
+    tokens = [int(t) for t, _ in generate_step(mx.array(bench.PROMPT), mixed, max_tokens=6)]
+    digest = hashlib.sha256(np.asarray(tokens[1:], dtype="<u4").tobytes()).hexdigest()
+    with open(out) as file:
+        for leg in json.load(file)["legs"]:
+            if leg["arm"] == "B":
+                assert (leg["first_token"], leg["decode_sha256"]) == (tokens[0], digest)

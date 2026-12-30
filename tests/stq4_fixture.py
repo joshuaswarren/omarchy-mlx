@@ -74,3 +74,13 @@ def unpack_reference(words, suh, svh):
     tiles[:, _PERM] = pairs.reshape(-1, 256)
     bank = tiles.reshape(e, k // 16, n // 16, 16, 16).swapaxes(2, 3).reshape(e, k, n)
     return _hadamard(bank) * suh[:, :, None] * svh[:, None, :]
+
+
+def reference_decode(t, u, v, k, n, bits, table, *, out_dtype, stream):
+    """Test-only replacement for the missing upstream CPU primitive."""
+    import mlx.core as mx
+
+    assert mx.default_device() == mx.cpu
+    assert (k, n, bits, table, stream) == (128, 128, 4, 'pair1-w16-v1', mx.gpu)
+    bank = unpack_reference(*(np.asarray(x)[None, :] for x in (t, u, v)))
+    return mx.array(bank[0], dtype=out_dtype)

@@ -3,7 +3,7 @@ new file mode 100644
 index 0000000..1111111 100644
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/dflash2.py
-@@ -0,0 +1,1411 @@
+@@ -0,0 +1,1422 @@
 +# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 +# SPDX-License-Identifier: MIT
 +"""Vulkan-native DFlash2 block-diffusion speculative drafter for Inkling-2.
@@ -1006,6 +1006,7 @@ index 0000000..1111111 100644
 +    quantized_kv_start: int = 0,
 +    internal_repair: Optional[bool] = None,
 +    repair_stats: Optional[dict[str, int]] = None,
++    verify_stats: Optional[dict[str, int]] = None,
 +    **kwargs,
 +) -> Generator[Tuple[int, mx.array, bool], None, None]:
 +    """DFlash2 speculative generator for Inkling-2.
@@ -1296,7 +1297,17 @@ index 0000000..1111111 100644
 +                        [mx.array([anchor], dtype=mx.uint32), da.astype(mx.uint32)]
 +                    )
 +                    _set_conv_capture(model_cache, True)
-+                    logits, taps = _run(ver)
++                    # A looped target can revisit a packed projection several
++                    # times. Share its reconstruction only within this pass.
++                    mixed = getattr(model, "_omarchy_mixed_verify", None)
++                    if mixed is None:
++                        logits, taps = _run(ver)
++                    else:
++                        with mixed(verify_stats):
++                            logits, taps = _run(ver)
++                    if verify_stats is not None:
++                        verify_stats["passes"] = verify_stats.get("passes", 0) + 1
++                        verify_stats["rows"] = verify_stats.get("rows", 0) + ver.size
 +                    _set_conv_capture(model_cache, False)
 +
 +                    sampled_lps = None

@@ -48,12 +48,9 @@ def run(cpu_reference):
         print(provenance_line(prov), flush=True)
         assert prov['verified'] == 'match', prov
 
-        def decode(t, u, v, k, n, bits, table, *, out_dtype, stream):
-            assert (k, n, bits, table, stream) == (128, 128, 4, 'pair1-w16-v1', mx.gpu)
-            bank = unpack_reference(*(np.asarray(x)[None, :] for x in (t, u, v)))
-            return mx.array(bank[0], dtype=out_dtype)
+        from tests.stq4_fixture import reference_decode
 
-        mx.fast.stq_decode = decode
+        mx.fast.stq_decode = reference_decode
     else:
         print(require_match(), flush=True)
         assert mx.default_device() == mx.gpu and hasattr(mx.fast, 'stq_decode')

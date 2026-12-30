@@ -24,6 +24,8 @@ mode='pair1-w16-v1'. Store ``.trellis``, ``.suh`` and ``.svh`` instead
 of ``.weight`` there. The same modules run prefill and cached decode.
 """
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 
@@ -140,6 +142,30 @@ class Plan:
         return mx.quantized_matmul(x, weight, scales, biases, transpose=True, **args)
 
 
+class _VerifyCache:
+    """Share reconstructed weights across loop visits, never across forwards."""
+
+    def __init__(self, stats):
+        self.weights = {}
+        self.remaining = 64 << 20  # cap additional live dense weights per verify
+        self.stats = stats
+
+    def record(self, event):
+        if self.stats is not None:
+            self.stats[event] = self.stats.get(event, 0) + 1
+
+    def get(self, key, build):
+        if key in self.weights:
+            self.record('stq_reuses')
+            return self.weights[key]
+        value = build()
+        # MLX reports shape * itemsize even on lazy arrays. Do not force eval.
+        if value.nbytes <= self.remaining:
+            self.remaining -= value.nbytes
+            self.weights[key] = value
+        return value
+
+
 def prepare_mixed(model, weights, quantization):
     """Bind STQ projections before mlx-lm's normal affine and strict weight load.
 
@@ -160,6 +186,15 @@ def prepare_mixed(model, weights, quantization):
     modules = dict(model.named_modules())
     overrides = dict(quantization)
     replacements = {}
+    verification = ContextVar('mixed_verification', default=None)
+
+    @contextmanager
+    def verify(stats=None):
+        token = verification.set(_VerifyCache(stats))
+        try:
+            yield
+        finally:
+            verification.reset(token)
 
     class STQLinear(nn.Module):
         def __init__(self, layer, layout, planes):
@@ -179,7 +214,7 @@ def prepare_mixed(model, weights, quantization):
             if hasattr(self, 'num_experts') != (indices is not None):
                 raise ValueError('STQ expert banks require indices; linears do not')
             y = _stq_matmul(mx, self._layout, x, self.trellis, self.suh,
-                            self.svh, indices, sorted_indices)
+                            self.svh, indices, sorted_indices, verification.get())
             if 'bias' in self:
                 bias = self.bias if indices is None else mx.expand_dims(self.bias[indices], -2)
                 y = y + bias
@@ -206,6 +241,7 @@ def prepare_mixed(model, weights, quantization):
         if not hasattr(mx.fast, 'stq_decode'):
             raise RuntimeError('STQ checkpoints require Omarchy Vulkan mx.fast.stq_decode')
         model.update_modules(tree_unflatten(replacements))
+        model._omarchy_mixed_verify = verify
     return overrides
 
 
@@ -228,11 +264,16 @@ def _stq_planes(mx, path, layout, shape, weights):
     return t, u, v
 
 
-def _stq_matmul(mx, layout, x, trellis, suh, svh, indices, sorted_indices=False):
+def _stq_matmul(mx, layout, x, trellis, suh, svh, indices, sorted_indices=False, cache=None):
     if not svh.shape or not x.shape:
         raise ValueError('expected STQ input and scale vectors')
     k, n = x.shape[-1], svh.shape[-1]
     batch = () if indices is None else trellis.shape[:1]
+    if cache is not None:
+        cache.record('stq_projections')
+        # The model owns these planes throughout the forward. Do not key on
+        # the transient flat reshape below, whose id can be recycled.
+        key = (id(trellis), id(suh), id(svh), layout, x.dtype)
     if trellis.shape == (*batch, k // 16, n // 16, layout.bits * 16):
         trellis = trellis.reshape(*batch, -1)
     if (not k or not n or k % 128 or n % 128 or
@@ -241,19 +282,28 @@ def _stq_matmul(mx, layout, x, trellis, suh, svh, indices, sorted_indices=False)
         raise ValueError('invalid STQ tile grid or scale vectors')
 
     def decode(t, u, v):
+        if cache is not None:
+            cache.record('stq_decodes')
         return mx.fast.stq_decode(t, u, v, k, n, layout.bits, layout.mode,
                                   out_dtype=x.dtype, stream=mx.gpu)
 
     if indices is None:
-        return mx.matmul(x, decode(trellis, suh, svh))
+        def matrix():
+            return decode(trellis, suh, svh)
+
+        return mx.matmul(x, matrix() if cache is None else cache.get(key, matrix))
     # Keep indices on device. For a long prefill bound reconstruction by the
     # bank size rather than materializing a matrix for every token and slot.
     if not indices.size:
         raise ValueError('empty STQ expert selection')
     if indices.size >= trellis.shape[0]:
-        bank = mx.stack([decode(trellis[i], suh[i], svh[i])
-                         for i in range(trellis.shape[0])])
+        def full_bank():
+            return mx.stack([decode(trellis[i], suh[i], svh[i])
+                             for i in range(trellis.shape[0])])
+
+        bank = full_bank() if cache is None else cache.get(key, full_bank)
         return mx.gather_mm(x, bank, rhs_indices=indices, sorted_indices=sorted_indices)
+    # Each visit routes independently. Never reuse a slot-indexed subset.
     flat = indices.reshape(-1)
     t, u, v = (mx.take(a, flat, axis=0) for a in (trellis, suh, svh))
     selected = mx.stack([decode(t[i], u[i], v[i]) for i in range(indices.size)])

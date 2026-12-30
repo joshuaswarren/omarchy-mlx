@@ -141,6 +141,40 @@ class TestDispatch(unittest.TestCase):
         self.mx.gather_mm.assert_called_once_with(
             self.x, self.mx.stack.return_value, rhs_indices=ids, sorted_indices=True)
 
+    def test_verify_reuses_complete_bank_but_reroutes_every_visit(self):
+        stats = {}
+        cache = mixed._VerifyCache(stats)
+        layout = Layout(4, 128, 'pair1-w16-v1')
+        t = MagicMock(shape=(3, 8192))
+        u, v = MagicMock(shape=(3, 256)), MagicMock(shape=(3, 128))
+        self.mx.stack.return_value.nbytes = 3 * 256 * 128 * 2
+
+        def visit(count):
+            ids = SimpleNamespace(size=count, shape=(1, count), reshape=MagicMock())
+            mixed._stq_matmul(self.mx, layout, self.x, t, u, v, ids, cache=cache)
+            return ids
+
+        first, second = visit(6), visit(6)
+        self.assertEqual(self.mx.fast.stq_decode.call_count, 3)
+        self.assertEqual([c.kwargs['rhs_indices'] for c in self.mx.gather_mm.call_args_list],
+                         [first, second])
+        visit(2)
+        visit(2)
+        self.assertEqual(self.mx.fast.stq_decode.call_count, 7)
+        self.assertEqual(stats, {'stq_projections': 4, 'stq_decodes': 7, 'stq_reuses': 1})
+
+    def test_verify_cache_respects_byte_budget_and_dtype(self):
+        cache = mixed._VerifyCache(None)
+        layout = Layout(4, 128, 'pair1-w16-v1')
+        t = SimpleNamespace(shape=(8192,))
+        u, v = SimpleNamespace(shape=(256,)), SimpleNamespace(shape=(128,))
+        self.mx.fast.stq_decode.return_value.nbytes = cache.remaining
+        for dtype in (self.mx.bfloat16, self.mx.bfloat16, self.mx.float32, self.mx.float32):
+            x = SimpleNamespace(shape=(1, 256), dtype=dtype)
+            mixed._stq_matmul(self.mx, layout, x, t, u, v, None, cache=cache)
+        self.assertEqual(self.mx.fast.stq_decode.call_count, 3)
+        self.assertEqual(cache.remaining, 0)
+
     def test_pair1_only_decodes_selected_experts(self):
         for bits in (3, 4):
             self.mx.reset_mock()
