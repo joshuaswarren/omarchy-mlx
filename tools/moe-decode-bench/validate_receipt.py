@@ -34,12 +34,13 @@ import moe_decode_bench as mdb  # noqa: E402
 import moe_fixture as fx  # noqa: E402
 
 
-def checkpoint_errors(fixture, tools):
+def checkpoint_errors(fixture, tools, env):
     """Replay the four unforced calls without MLX or the model weights."""
+    cpu = isinstance(env, dict) and "cpu" in str(env.get("device"))
     expected = {"kind": "sparse-moe-checkpoint", "model": cp.MODEL, "revision": cp.REVISION,
                 "manifest_sha256": cp.MANIFEST_SHA256, "n_params": 122_111_522_304,
                 "experts": 256, "top_k": 8, "layers": 48, "expert_bank_bits": {"2": 113, "4": 31},
-                "tool_max_tokens": cp.MAX_TOKENS}
+                "tool_max_tokens": cp.MAX_TOKENS, "floating_dtype": "float32" if cpu else "bfloat16"}
     if fixture != expected:
         return ["expected the pinned 122B sparse checkpoint with mixed 2/4-bit routed expert banks"]
     if not isinstance(tools, dict) or tools.get("decoding") != "greedy" or tools.get("parser") != cp.PARSER:
@@ -150,7 +151,7 @@ def validate(receipt: Any, *, require_m_series: bool, min_tool_pass: float,
 
     fixture = receipt.get("fixture")
     if require_checkpoint or (isinstance(fixture, dict) and fixture.get("kind") == "sparse-moe-checkpoint"):
-        errors += checkpoint_errors(fixture, tc)
+        errors += checkpoint_errors(fixture, tc, env)
     elif not isinstance(fixture, dict) or fixture.get("kind") != "sparse-moe-fixture" \
             or not (fixture.get("experts", 0) >= 2 and fixture.get("top_k", 0) >= 1):
         errors.append("fixture must be a sparse MoE block with >= 2 experts")

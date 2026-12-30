@@ -750,7 +750,7 @@ def _live(args: argparse.Namespace) -> int:
 
     try:
         if args.checkpoint:
-            model, tokenizer, identity = cp.load_checkpoint(args.checkpoint)
+            model, tokenizer, identity = cp.load_checkpoint(args.checkpoint, mx)
         else:
             cfg = fx.FixtureConfig(experts=args.experts, top_k=args.top_k,
                                    layers=args.layers, dim=args.dim, heads=args.heads,
@@ -758,6 +758,7 @@ def _live(args: argparse.Namespace) -> int:
             cfg.validate()
             model = fx.build_model(cfg)
             tokenizer, identity = fx.ByteTokenizer(), fx.fixture_identity(cfg)
+        mx.eval(model.parameters())
     except (OSError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -771,7 +772,6 @@ def _live(args: argparse.Namespace) -> int:
         [{"role": "system", "content": args.system},
          {"role": "user", "content": args.prompt}], tokenize=False, add_generation_prompt=True)
     prompt_ids = perf_prompt_ids(tokenizer, prompt_text, args.prompt_tokens)
-    mx.eval(model.parameters())
 
     def measure(prompt_ids_, n_tokens, *, sampler=None, logits_processors=None, eos_id=None):
         run = measure_decode(generate_step, mx, model, prompt_ids_, n_tokens,

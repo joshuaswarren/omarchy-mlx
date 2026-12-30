@@ -348,19 +348,27 @@ def test_checkpoint_load_binds_weights_config_and_parser(tmp_path, monkeypatch):
     bank = SimpleNamespace(gate_proj=SimpleNamespace(bits=2), up_proj=SimpleNamespace(bits=2),
                            down_proj=SimpleNamespace(bits=4))
     block = SimpleNamespace(num_experts=256, top_k=8, switch_mlp=bank)
-    model = SimpleNamespace(layers=[SimpleNamespace(mlp=block)])
+    cast = []
+    model = SimpleNamespace(layers=[SimpleNamespace(mlp=block)], set_dtype=cast.append)
+    mx = SimpleNamespace(cpu="cpu", default_device=lambda: "cpu", float32="float32",
+                         set_cache_limit=lambda _: None)
     parser = SimpleNamespace(__module__=cp.PARSER)
     tokenizer = SimpleNamespace(has_tool_calling=True, tool_parser=parser)
-    monkeypatch.setitem(sys.modules, "mlx_lm", SimpleNamespace(load=lambda _: (model, tokenizer)))
+    monkeypatch.setitem(sys.modules, "mlx_lm", SimpleNamespace(load=lambda _, lazy: (model, tokenizer)))
     monkeypatch.setitem(sys.modules, "mlx_lm.utils",
                         SimpleNamespace(get_total_parameters=lambda _: 122_111_522_304))
-    assert cp.load_checkpoint(snapshot)[2]["manifest_sha256"] == manifest
+    info = cp.load_checkpoint(snapshot, mx)[2]
+    assert info["manifest_sha256"] == manifest
+    assert info["floating_dtype"] == "float32" and cast == ["float32"]
+    mx.default_device = lambda: "gpu"
+    assert cp.load_checkpoint(snapshot, mx)[2]["floating_dtype"] == "bfloat16"
+    assert cast == ["float32"]
     parser.__module__ = mdb.TOOL_PARSER
     with pytest.raises(ValueError, match="parser"):
-        cp.load_checkpoint(snapshot)
+        cp.load_checkpoint(snapshot, mx)
     (tmp_path / "model.safetensors").write_bytes(b"changed")
     with pytest.raises(ValueError, match="checkpoint must match"):
-        cp.load_checkpoint(snapshot)
+        cp.load_checkpoint(snapshot, mx)
 
 
 def test_checkpoint_measures_only_routed_expert_precision(tmp_path):
@@ -382,7 +390,7 @@ def test_checkpoint_measures_only_routed_expert_precision(tmp_path):
         with pytest.raises(ValueError, match="sparse"):
             cp.identity(model, 122_000_000_000)
     with pytest.raises(ValueError, match="checkpoint"):
-        cp.load_checkpoint(tmp_path)
+        cp.load_checkpoint(tmp_path, None)
 
 
 @pytest.mark.parametrize("text", [
@@ -630,6 +638,7 @@ def test_checkpoint_gate_rejects_scripted_and_rescores_normalized_calls():
     r["fixture"] = {"kind": "sparse-moe-checkpoint", "model": cp.MODEL, "revision": cp.REVISION,
                     "manifest_sha256": cp.MANIFEST_SHA256, "n_params": 122_111_522_304,
                     "layers": 48, "experts": 256, "top_k": 8, "tool_max_tokens": 128,
+                    "floating_dtype": "bfloat16",
                     "expert_bank_bits": {"2": 113, "4": 31}}
     cases = [{"tool": c.name, "call": {"name": c.name, "arguments": c.arguments},
               "pass": True, "violations": [], "decode_tok_s": 10, "tokens": 20}

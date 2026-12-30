@@ -40,7 +40,7 @@ def identity(model, n_params):
             "expert_bank_bits": dict(widths), "tool_max_tokens": MAX_TOKENS}
 
 
-def load_checkpoint(path: Path):
+def load_checkpoint(path: Path, mx):
     from mlx_provenance import sha256_file
 
     names = {"config.json", "generation_config.json", "model.safetensors.index.json",
@@ -53,10 +53,17 @@ def load_checkpoint(path: Path):
     from mlx_lm import load
     from mlx_lm.utils import get_total_parameters
 
-    model, tokenizer = load(str(path))
+    model, tokenizer = load(str(path), lazy=True)
     if not tokenizer.has_tool_calling or tokenizer.tool_parser.__module__ != PARSER:
         raise ValueError(f"expected the checkpoint's {PARSER} parser")
-    return model, tokenizer, identity(model, get_total_parameters(model))
+    cpu = mx.default_device() == mx.cpu
+    if cpu:
+        # Avoid software BF16 on the upstream CPU oracle. set_dtype skips packed integers.
+        mx.set_cache_limit(1 << 30)
+        model.set_dtype(mx.float32)
+    info = identity(model, get_total_parameters(model))
+    info["floating_dtype"] = "float32" if cpu else "bfloat16"
+    return model, tokenizer, info
 
 
 def parse_call(text, parser, tools):
