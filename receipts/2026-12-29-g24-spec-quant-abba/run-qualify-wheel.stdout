@@ -1,0 +1,61 @@
+## pre 20261229T144103Z host=jw16-linux kernel=7.3.0-6-2-egpu-ARCH boot=c554f3b6-1c8e-4eff-898e-957d4f617029 load=3.20 3.26 3.00 MLX_OMARCHY_DFLASH2_KERNELS=0 venv=venv-q out=g24-spec-quant-q-nokernels cycles=5 tokens=128
+## competing (top cpu)
+%CPU %MEM COMMAND         COMMAND
+95.8  2.6 python          /home/joshuawarren/scratch/wH4-rsi/venv/bin/python -u /home/joshuawarren/scratch/wH4-rsi/run_jw16_rsi.py --endpoint http://127.0.0.1:1
+45.4 15.1 llama-server    /home/joshuawarren/src/llama.cpp/build-vk-r13/bin/llama-server -m /mnt/offload/models/selfforge-30b-dense-gen7/SelfForge-30B-Dense-Gen
+ 9.9  0.0 bash            bash -s /tmp/m1-gpu-b60.lock /tmp/m1-gpu-b60-queue enu jw16-ane.queue
+ 9.8  0.0 bash            bash -s /tmp/m1-gpu-9070.lock /tmp/m1-gpu-9070-queue enu jw16-ane.queue
+ 8.9  0.0 bash            bash -s /tmp/m1-gpu-5060.lock /tmp/m1-gpu-5060-queue enu jw16-ane.queue
+## thermal_before
+macsmc-battery 34000
+cpu-e0-thermal 72901
+cpu-p13-thermal 75716
+cpu-p14-thermal 76929
+cpu-p00-thermal 76654
+cpu-p01-thermal 76760
+cpu-p02-thermal 69126
+cpu-p03-thermal 79326
+cpu-p04-thermal 77145
+cpu-p10-thermal 74559
+cpu-p11-thermal 74222
+cpu-p12-thermal 69316
+## run_begin 20261229T144103Z
+provenance: mlx-omarchy 0.32.4.dev202611221646+60ed498 mx=0.32.4.dev202611221646+60ed498 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:615f0eb19f8f7d17 libmlx.so=sha256:a5eb3d78b29089d9
+leg  0 A 17.45 tok/s draft_calls=0
+leg  1 B 10.68 tok/s draft_calls=112
+leg  2 B 11.72 tok/s draft_calls=112
+leg  3 A 18.54 tok/s draft_calls=0
+leg  4 A 20.59 tok/s draft_calls=0
+leg  5 B 10.86 tok/s draft_calls=112
+leg  6 B 11.70 tok/s draft_calls=112
+leg  7 A 17.82 tok/s draft_calls=0
+leg  8 A 19.85 tok/s draft_calls=0
+leg  9 B 10.72 tok/s draft_calls=112
+leg 10 B 11.84 tok/s draft_calls=112
+leg 11 A 17.90 tok/s draft_calls=0
+leg 12 A 20.69 tok/s draft_calls=0
+leg 13 B 10.74 tok/s draft_calls=112
+leg 14 B 11.77 tok/s draft_calls=112
+leg 15 A 17.65 tok/s draft_calls=0
+leg 16 A 19.87 tok/s draft_calls=0
+leg 17 B 10.78 tok/s draft_calls=112
+leg 18 B 11.93 tok/s draft_calls=112
+leg 19 A 17.96 tok/s draft_calls=0
+parity: {"logit_cosine_mean": 0.9779240489006042, "prefix_match_ratio": 0.0, "prefix_match_tokens": 0, "teacher_forced_top1_agreement": 0.78125, "teacher_forced_top1_agreement_ceiling": 1.0}
+summary: {"A": {"mean_tps_bootstrap": {"high": 19.598130794858413, "low": 18.098402998395816, "mean": 18.831354482336064}}, "B": {"mean_tps_bootstrap": {"high": 11.599196775171707, "low": 10.958102891747766, "mean": 11.275958641725511}}, "legs_per_arm": 10, "ratio_b_over_a_bootstrap": {"high": 0.6285033842261764, "low": 0.5706479004375312, "mean": 0.5987863832260412}}
+## run_end rc=0 20261229T144427Z
+## thermal_after
+macsmc-battery 34300
+cpu-e0-thermal 77823
+cpu-p13-thermal 84810
+cpu-p14-thermal 84523
+cpu-p00-thermal 80623
+cpu-p01-thermal 76432
+cpu-p02-thermal 76376
+cpu-p03-thermal 88529
+cpu-p04-thermal 88426
+cpu-p10-thermal 82325
+cpu-p11-thermal 78956
+cpu-p12-thermal 75675
+## result sha256
+d3f33db39d2915fbda9c3ba23be832f70b7ddf9df91ddef35436b440d90228af  /home/joshuawarren/g24-047e20b0/g24-spec-quant-q-nokernels.json
