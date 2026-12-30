@@ -66,12 +66,31 @@ flowchart TB
 
 The Vulkan backend owns these responsibilities:
 
-- Honeykrisp device discovery and capability checks
+- Honeykrisp device discovery and capability checks. On drivers with
+  `VK_EXT_pci_bus_info`, `mx.device_info()` reports `pci_bus` so the
+  [eGPU pool](serve.md#egpu-device-pool) can match inventory to supported
+  devices independently of enumeration order.
 - Mapped tensor allocation and [opt-in VRAM placement for inference weights](ANY-GPU.md#discrete-gpu-checkpoint-placement)
 - Hybrid weight residency under `MLX_OMARCHY_HYBRID_OFFLOAD`: card-resident weights
   stop short of the device-local heap by a KV reserve, the remainder stays
   host-resident, and `device_info()["device_local_weight_memory"]` reports the
   card share so the KV context is capped to the remaining space
+- [Expert-granular weight placement](ANY-GPU.md#expert-placement-on-unified-memory)
+  for MoE checkpoints on a two-heap device (a discrete card with pure
+  device-local VRAM beside host-visible system memory): the backend's loads
+  are lazy and the fill runs at evaluation, so evaluation order is the
+  placement priority; a banked checkpoint (`scripts/moe_expert_banks.py`,
+  planned by `omarchy_mlx.moe_expert_placement`) stores every layer's hot
+  experts as `banks.vram` tensors and the cold experts as `banks.ram`
+  tensors; the backend's loads are lazy and the fill runs at evaluation, so
+  the patched loader evaluates the dense weights and every `banks.vram`
+  tensor before any `banks.ram` tensor (evaluation order is the placement
+  priority), and the hybrid KV reserve, set to the VRAM heap minus the dense
+  weights and the hot banks, refuses VRAM to every later tensor. No backend
+  change: the fill, the budget and the counters are G27's.
+  The Apple GPU under Borealis reports one unified
+  `DEVICE_LOCAL | HOST_VISIBLE` heap and no host-only heap, so the card-memory
+  route is unavailable there and every weight is mapped.
 - MLX streams, events, command buffers, queues, and fences
 - Copies, views, aliasing, and lifetime rules
 - `CommandEncoder::dispatch_texture_upload` transfers one R8_UINT page (up to 4 MiB).
