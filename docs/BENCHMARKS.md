@@ -285,6 +285,59 @@ _preemption kernel option on_
 _A cell shows Linux tokens per second, or Linux / macOS = share where both sides produce identical tokens. Governor: the CPU governor, with the ANE filler off or on._
 <!-- END GENERATED: bench-chip:g14c -->
 
+## Concurrent agent slots across eGPUs
+
+[`bench_egpu_pool.py`](../scripts/bench_egpu_pool.py) measures **one agent
+slot per card** on one Linux host. The [device pool](serve.md#egpu-device-pool)
+runs one model replica per pinned process. It uses the first external card,
+then the first two, then all three, in backend order. This measures concurrent
+requests, not model sharding or batching multiple streams on a single GPU.
+
+Use a reserved, idle host outside the serving rotation. It needs Python 3.11+,
+a release `mlx-omarchy` wheel with device pinning and `pci_bus` in
+`mx.device_info()`, MLX-LM, and a local quantized snapshot that fits on
+each card. Set `VK_DRIVER_FILES` to the colon-separated Vulkan ICD manifests.
+Check that three distinct PCI devices report `external: true`,
+`device_type: discrete` and `vulkan_available: true` in the JSON inventory.
+For a driver without a readable VBIOS version, export `EGPU_FIRMWARE_N`
+with the firmware version for backend index `N`.
+
+```bash
+export MLX_OMARCHY_ALLOW_NON_APPLE=1
+export EGPU_POOL_MODEL=/path/to/local/Qwen3-4B-Instruct-2507-4bit
+export EGPU_POOL_RECEIPT="$PWD/egpu-pool.json"  # new file
+mlx-omarchy-info --list-devices --json
+flock -n /tmp/m1-gpu.lock timeout -k 15s 30m \
+  python3 scripts/bench_egpu_pool.py --model "$EGPU_POOL_MODEL" --output "$EGPU_POOL_RECEIPT"
+python3 scripts/ci/egpu_pool_receipt.py "$EGPU_POOL_RECEIPT"
+```
+
+Each width gets one untimed warmup and three timed rounds. Each generation
+records the worker's Vulkan compute dispatch count.
+Every slot generates 64 greedy tokens from the same prompt with EOS disabled.
+The workers must match the solo token-ID digest and their decode windows must
+overlap. A lost worker, short output, missing temperature or failed Vulkan
+reopen stops the run.
+
+- **Wall tok/s** is the median round rate. A round divides actual completion
+  tokens across all slots by one wall interval, from the first submission
+  through the last reply, including prefill and IPC. **Scaling factor** is
+  that median divided by the one-card median. On mixed cards the first
+  card sets the baseline; the slowest reply sets the end of each round.
+- **Per-card decode tok/s** uses the 63 gaps between the first and last
+  tokens. These rates exclude prefill and are not added to get wall tok/s.
+- **Temperature (°C)** is sampled outside the timer before and after each
+  round, using the hottest `hwmon` channel on the card's PCI device or
+  `nvidia-smi` GPU temperature by PCI bus. The table reports first, last
+  and highest sampled readings, not a continuous peak.
+
+For CI, dispatch [eGPU pool scaling](../.github/workflows/egpu-pool.yml)
+on `main` with a dedicated `self-hosted, linux, omarchy-egpu-pool` runner.
+Configure its `python3`, `VK_DRIVER_FILES`, `EGPU_POOL_MODEL` and any
+firmware overrides as above. The job recomputes the table from the raw
+rounds, writes it to the run summary and uploads `egpu-pool.json` as
+`egpu-pool-<run_id>-<attempt>`. Pull requests run the contract tests only.
+
 ## Batch decode on the NVIDIA eGPU (RTX 5060 Ti 16 GB, jw16)
 
 Continuous-batching concurrency on the fleet's NVIDIA node (llama.cpp CUDA,
