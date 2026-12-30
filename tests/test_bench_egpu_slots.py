@@ -428,7 +428,10 @@ def pinned_module(**overrides):
     def run(host, port, model_provider, server_class=None, handler_class=None):
         return None
 
-    module = types.SimpleNamespace(APIHandler=StubBase, run=run, main=lambda: None)
+    def _run_http_server(host, port, response_generator, server_class=None, handler_class=None, **kwargs):
+        return None
+
+    module = types.SimpleNamespace(APIHandler=StubBase, run=run, _run_http_server=_run_http_server, main=lambda: None)
     module.__dict__.update(overrides)
     return module
 
@@ -449,9 +452,11 @@ def test_check_upstream_accepts_the_pinned_seams(monkeypatch):
     "version, overrides, message",
     [
         ("0.32.0", {}, "is pinned; found 0.32.0"),
-        (gate.MLX_LM_PIN, {"run": lambda host, port, model_provider: None}, "lack \\['server_class', 'handler_class'\\]"),
-        (gate.MLX_LM_PIN, {"APIHandler": None}, "lack a callable"),
-        (gate.MLX_LM_PIN, {"main": None}, "lack a callable"),
+        # run() may drop its classes (0.31.3 does); the classes are installed at _run_http_server.
+        (gate.MLX_LM_PIN, {"_run_http_server": lambda host, port, response_generator: None}, "_run_http_server lacks \\['server_class', 'handler_class'\\]"),
+        (gate.MLX_LM_PIN, {"_run_http_server": None}, "lacks a callable"),
+        (gate.MLX_LM_PIN, {"APIHandler": None}, "lacks a callable"),
+        (gate.MLX_LM_PIN, {"main": None}, "lacks a callable"),
     ],
 )
 def test_check_upstream_refuses_a_moved_pin(monkeypatch, version, overrides, message):
@@ -531,13 +536,20 @@ def test_serve_routes_the_upstream_main_through_the_probe_handler():
         module.run("127.0.0.1", 8001, "provider")
 
     def run(host, port, model_provider, server_class=None, handler_class=None):
-        seen.update(host=host, port=port, model_provider=model_provider, handler_class=handler_class, server_class=server_class)
+        # Faithful to 0.31.3: run() takes the classes, drops them, and calls _run_http_server bare.
+        seen["run_classes"] = (server_class, handler_class)
+        module._run_http_server(host, port, "provider")
 
-    module = types.SimpleNamespace(APIHandler=StubBase, run=run, main=main)
+    def _run_http_server(host, port, response_generator, server_class=None, handler_class=None, **kwargs):
+        seen.update(host=host, port=port, handler_class=handler_class, server_class=server_class)
+
+    module = types.SimpleNamespace(APIHandler=StubBase, run=run, _run_http_server=_run_http_server, main=main)
     with patch.object(sys, "argv", ["ignored"]):
         launcher.serve(launcher.parse_args(["--model", "/m", "--port", "8001"]), module)
+    assert (seen["host"], seen["port"]) == ("127.0.0.1", 8001)
     assert issubclass(seen["handler_class"], StubBase)
     assert seen["server_class"] is launcher.SlotServer and seen["server_class"].request_queue_size >= 16
+    assert seen["run_classes"] == (seen["server_class"], seen["handler_class"])
     argv = seen["argv"]
     assert argv[argv.index("--model") + 1] == "/m" and argv[argv.index("--port") + 1] == "8001"
 
