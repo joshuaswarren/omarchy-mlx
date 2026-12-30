@@ -1,6 +1,13 @@
 # Lean 4 kernel proof receipt (2026-12-30)
 
-Tooling receipt, no runtime change and no speed claim. This directory holds
+History of the first receipt. Its `lean-proof-receipt.json` and
+`lake-build.log` were removed the same day, after `overlay/mlx/backend/omarchy/device.h`
+moved in #3131 and made every recorded kernel digest stale; exactly one live
+receipt may exist, and the live one is in
+[`../2026-12-30-lean-proof-receipts-b/`](../2026-12-30-lean-proof-receipts-b/README.md).
+The text below describes the receipt as written.
+
+Tooling receipt, no runtime change and no speed claim. This directory held
 the live **Lean 4 proof receipt** (`lean-proof-receipt.json`, schema
 `omarchy/lean-proof-receipt/v1`) that the `coreglass-kernel-proof-receipts`
 CI job requires on every pull request, plus the full `lake build`
