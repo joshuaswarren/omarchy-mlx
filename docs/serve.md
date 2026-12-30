@@ -612,8 +612,15 @@ one request across cards.
 - `pool.live_devices`, `pool.running_devices` and `pool.evicted` report
   the devices not evicted, the devices with a live worker, and the
   devices lost.
-- Balance: each request goes to the worker with the fewest requests in
-  flight, round-robin among equals.
+- Balance: `submit(request)` goes to the worker with the fewest requests
+  in flight, round-robin among equals.
+- `submit(request, priority=1)` prefers the eGPU with the most free VRAM
+  (total minus used bytes), then the lowest GPU busy percentage. Positive
+  priority affects placement, not queue order. With multiple live eGPUs
+  the pool reads `mlx-omarchy-info --list-devices --json` and matches
+  workers by PCI address or, without one, by unique device name. Only
+  complete readings compete. Ties and unavailable inventory use normal
+  balancing.
 - Failover: a worker that reports `VK_ERROR_DEVICE_LOST`, exits, or cannot
   start is evicted and its request is retried once on a surviving eGPU.
   When no eGPU is left the internal GPU takes over, and only then is its

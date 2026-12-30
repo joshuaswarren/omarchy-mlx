@@ -9,12 +9,14 @@ reading.
 ## Memory bandwidth
 
 Apple rates the 128 GB M5 Max part at **614 GB/s**
-([specification](https://www.apple.com/macbook-pro/proled-xdr-display/specs/)).
-That figure is the target, not a current reading.
+([specification](https://support.apple.com/en-us/126318)). On Linux the GPU
+reached **563.65 GB/s (91.8% of spec)** in a 512 MiB streaming read, taking
+the median of the peak read rates from five runs under concurrent CPU load.
 
 | State | DRAM bandwidth | Source |
 | --- | --- | --- |
 | Apple specification, 128 GB, 40-core GPU | 614 GB/s | Apple specification page |
+| Vulkan streaming read, `vkbw` | 563.65 GB/s (91.8%) | [Five runs and checksums](../receipts/2026-12-27-m5-max-memory-bandwidth/) |
 | llama.cpp Q4_K_M dense decode, before the PMP AGX bandwidth vote | 102.0-108 GB/s | the private lab journal of 2026-12-10 |
 | MLX decode kernels, after the PMP vote on the board tree | `GatherQmmNvfp4` at 400.7 GB/s; `QmmVecQ4` at 344-550 GB/s | [receipts/2026-12-19-g17c-qwen4-moe-router-epi-fusion.md](../receipts/2026-12-19-g17c-qwen4-moe-router-epi-fusion.md) |
 
