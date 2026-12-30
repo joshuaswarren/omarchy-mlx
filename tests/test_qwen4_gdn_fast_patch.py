@@ -83,7 +83,7 @@ class Qwen4GdnFastPatchContract(unittest.TestCase):
         self.assertGreater(idx_gdn, idx_install)
 
     def test_routing_and_parity_against_composed_ops(self):
-        if importlib.util.find_spec("mlx.core") is None:
+        if importlib.util.find_spec("mlx") is None:
             self.skipTest("requires mlx.core")
         import mlx.core as mx
         import mlx.nn as nn
