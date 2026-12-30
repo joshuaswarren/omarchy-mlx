@@ -100,6 +100,13 @@ It needs 25,344 bytes of shared memory including the scores, mask and value fold
 Set `MLX_OMARCHY_SDPA_KV8_STAGE64=0` to read keys directly with the same
 Split-K reduction. Set `MLX_OMARCHY_Q8_SDPA=0` to use the mlx-lm matrix products.
 
+On Linux G17C, MLX-LM 0.32 uses Q8 attention KV (group size 64) for batchable
+Qwen4 requests. The QSA indexer and recurrent state retain their native formats.
+One prompt lane runs alongside decode in a pool of at most four live rows.
+Prompts are capped at 32,768 tokens, with 34,816 total tokens per request.
+The batch does not reuse or retain prompt snapshots.
+Set `MLX_OMARCHY_QWEN4_BATCH_KV=0` to use the upstream server policy.
+
 The [Vulkan decode execution guide](decode-execution.md) maps graph evaluation,
 descriptor updates, submission, synchronization, and host costs to their source paths.
 
