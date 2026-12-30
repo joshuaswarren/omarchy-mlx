@@ -535,3 +535,11 @@ def test_select_cards_count_one_returns_the_first_external_card():
     two = SimpleNamespace(gpu="gpu", device_count=lambda _: 2, device_info=infos[:2].__getitem__, Device=mx.Device)
     with pytest.raises(RuntimeError, match="2 distinct external Vulkan GPU"):
         bench_egpu_pool.select_cards(two, {"devices": data["devices"][:2]}, count=2)
+
+
+def test_server_log_tail_reads_the_end_and_survives_a_missing_file(tmp_path):
+    log = tmp_path / "egpu-slots.server.log"
+    log.write_text("".join(f"line {i}\n" for i in range(100)))
+    tail = bench.server_log_tail(log, lines=5)
+    assert tail == "line 95\nline 96\nline 97\nline 98\nline 99\n"
+    assert bench.server_log_tail(tmp_path / "missing.log") == "(no server log)\n"

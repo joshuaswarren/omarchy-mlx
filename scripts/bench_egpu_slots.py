@@ -44,6 +44,7 @@ RECORDED_ENV = REQUIRED_ENV + ("MLX_OMARCHY_DEVICE_INDEX", "MLX_DISABLE_COMPILE"
 FORBIDDEN_ENV = (DEVICE_INDEX_ENV, "MLX_OMARCHY_TRACE_DISPATCH", "MLX_OMARCHY_LIBMLX")
 REQUEST_TIMEOUT_S = 600
 HEALTH_TIMEOUT_S = 180
+FAILURES = (OSError, ValueError, RuntimeError, TimeoutError, subprocess.SubprocessError)
 
 
 # --- Server -----------------------------------------------------------------------
@@ -82,6 +83,14 @@ def stop_server(process, *, grace_s=20):
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
+
+
+def server_log_tail(path, lines=40):
+    """The last lines of the server's output, for the error message when a run fails."""
+    try:
+        return "".join(path.read_text(errors="replace").splitlines(keepends=True)[-lines:])
+    except OSError:
+        return "(no server log)\n"
 
 
 # --- Slots ------------------------------------------------------------------------
@@ -290,7 +299,7 @@ def benchmark(model, output):
         },
         "device": device,
     }
-    sampler_error = None
+    sampler_error = failure = None
     with server_log.open("wb") as log:
         process = subprocess.Popen(argv, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -304,8 +313,12 @@ def benchmark(model, output):
                 sampler.stop.set()
                 sampler.join()
                 sampler_error = sampler.error
+        except FAILURES as exc:  # re-raised below with the server's own account
+            failure = exc
         finally:
             stop_server(process)
+    if failure is not None:
+        raise RuntimeError(f"{failure}\n--- server log tail ---\n{server_log_tail(server_log)}") from failure
     if sampler_error:
         raise RuntimeError(f"temperature sampler stopped: {sampler_error}")
     receipt["server_log_sha256"] = mlx_provenance.sha256_file(server_log)
