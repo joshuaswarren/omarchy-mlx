@@ -77,6 +77,9 @@ also read individual rows. The receipt distinguishes assigned weights from
 resident expert bytes and peak paged payload. Its decode interval includes
 I/O, communication and synchronization, excluding prefill, the first token
 and warmup. Both GPUs must execute routed experts during the timed interval.
+A supervisor on each rank holds the host lock through process teardown and
+a fresh GPU compute check. It records memory and temperature counters where
+available and writes the result only after both devices reopen successfully.
 
 ## Vulkan backend
 

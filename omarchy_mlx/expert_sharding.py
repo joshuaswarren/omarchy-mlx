@@ -19,7 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .lumi_expert_cache import _load_weight_map, _read_safetensors_header
+from ._checkpoint_headers import _load_weight_map, _read_safetensors_header
 
 _BANK = re.compile(
     r"language_model\.model\.layers\.(\d+)\.mlp\.switch_mlp\."
@@ -110,8 +110,9 @@ class _EmbeddingHead:
     checkpoint shard, then dequantize just that row on the selected GPU.
     """
 
-    def __init__(self, shards, offset, size, quant):
+    def __init__(self, shards, offset, size, quant, digest):
         self.shards, self.offset, self.size, self.quant = shards, offset, size, quant
+        self.digest = digest
 
     def __call__(self, ids):
         import mlx.core as mx
@@ -120,10 +121,11 @@ class _EmbeddingHead:
         if not 0 <= row < self.size:
             raise ValueError("invalid n-gram index")
         shard, row = divmod(self.offset + row, self.shards[0]["weight"].shape[0])
-        data = {
-            part: _array(span.read_rows([row]), span.dtype, (*ids.shape, span.shape[1]))
-            for part, span in self.shards[shard].items()
-        }
+        data = {}
+        for part, span in self.shards[shard].items():
+            raw = span.read_rows([row])
+            self.digest.update(raw)
+            data[part] = _array(raw, span.dtype, (*ids.shape, span.shape[1]))
         if "scales" not in data:
             return data["weight"]
         return mx.dequantize(data["weight"], data["scales"], data["biases"], **self.quant[shard])
@@ -232,6 +234,7 @@ class Checkpoint:
         ).hexdigest()
 
     def _bind_embeddings(self, model):
+        self.ngram_digest = hashlib.sha256()
         q = self.config.get("quantization", {})
         for index, shards in self.ngrams.items():
             table = model.layers[index].ple.ple_embedding
@@ -266,7 +269,7 @@ class Checkpoint:
             offset = 0
             heads = []
             for size in table.head_vocab_sizes:
-                heads.append(_EmbeddingHead(shards, offset, size, quant))
+                heads.append(_EmbeddingHead(shards, offset, size, quant, self.ngram_digest))
                 offset += size
             table.ngram_embedding = heads
 
