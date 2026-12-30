@@ -1,0 +1,141 @@
+{
+  "chip": "Apple M5 Max",
+  "source": "5297812a610e9f980fa62e208e94459892379428",
+  "maclab": "a4dad465fb9ff4572f5d8586186ed2598dfa86dd",
+  "bench_sha256": "1771737504b4a448d0cdef590092b7f416cc6278446ebb5d06a70f4f1a168cb7",
+  "api": "Vulkan",
+  "workload": {
+    "tool": "llama-bench",
+    "llama_cpp": "b12651",
+    "model": {
+      "version": "SmolLM3-3B",
+      "quantization": "Q4_K_M",
+      "sha256": "8334b850b7bd46238c16b0c550df2138f0889bf433809008cc17a8b05761863e",
+      "size": 1915305312
+    },
+    "tarball_sha256": {
+      "macos": "264fd872de61679c45ad57e1e21c2a2a54e29b35734ecf3d50f24166447ab8d2",
+      "omarchy": "138f97d9d448b7a55c4b839366bba6e2ac7fba634f9160c9a4775a2051a1c7cb"
+    },
+    "argv": {
+      "omarchy": {
+        "llama-prompt-gpu": [
+          "llama-bench",
+          "-m",
+          "<model>",
+          "-p",
+          "512",
+          "-n",
+          "0",
+          "-ngl",
+          "999",
+          "-t",
+          "4",
+          "--poll",
+          "0",
+          "-fa",
+          "1",
+          "-o",
+          "jsonl",
+          "-v"
+        ],
+        "llama-gen-gpu": [
+          "llama-bench",
+          "-m",
+          "<model>",
+          "-p",
+          "0",
+          "-n",
+          "128",
+          "-ngl",
+          "999",
+          "-t",
+          "4",
+          "--poll",
+          "0",
+          "-fa",
+          "1",
+          "-o",
+          "jsonl",
+          "-v"
+        ]
+      },
+      "macos": {
+        "llama-prompt-gpu": [
+          "llama-bench",
+          "-m",
+          "<model>",
+          "-p",
+          "512",
+          "-n",
+          "0",
+          "-ngl",
+          "999",
+          "-t",
+          "4",
+          "--poll",
+          "0",
+          "-fa",
+          "1",
+          "-o",
+          "json",
+          "-v"
+        ],
+        "llama-gen-gpu": [
+          "llama-bench",
+          "-m",
+          "<model>",
+          "-p",
+          "0",
+          "-n",
+          "128",
+          "-ngl",
+          "999",
+          "-t",
+          "4",
+          "--poll",
+          "0",
+          "-fa",
+          "1",
+          "-o",
+          "json",
+          "-v"
+        ]
+      }
+    }
+  },
+  "kernel": "7.3.0-k114c-ARCH-m5-3in1r2",
+  "mesa-aurora": "1:27.0.0_devel.20261220.243657.d3ab9bb2a08-3",
+  "vulkan-aurora": "1:27.0.0_devel.20261220.243657.d3ab9bb2a08-3",
+  "vulkan": {
+    "device_name": "Apple M5 Max (G17C B1)",
+    "driver_name": "Borealis",
+    "driver_info": "Mesa 27.0.0-devel (git d3ab9bb2a08)",
+    "api_version": "1.4.370",
+    "icd": [
+      "aurora_icd.aarch64.json"
+    ]
+  },
+  "trace": {
+    "device": "ggml_vulkan: 0 = Apple M5 Max (G17C B1) (Apple M1-NPU driver) | uma: 1 | fp16: 1 | bf16: 1 | warp size: 32 | shared memory: 32768 | int dot: 1 | matrix cores: none",
+    "offloaded": [
+      [
+        37,
+        37
+      ],
+      [
+        37,
+        37
+      ]
+    ]
+  },
+  "reopened": true,
+  "temp_c_before": 41.0,
+  "temp_c_after": 55.5,
+  "displays": {
+    "edp": [
+      "connected"
+    ],
+    "external": 0
+  }
+}

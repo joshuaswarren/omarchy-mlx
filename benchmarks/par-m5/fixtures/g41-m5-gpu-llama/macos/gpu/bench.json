@@ -1,0 +1,24 @@
+[
+  {
+    "metric": "llama-prompt-gpu",
+    "value": 1000,
+    "unit": "tokens/s",
+    "version": "b12651",
+    "set": "bench-4",
+    "category": "AI",
+    "higher_is_better": true,
+    "api": "Metal",
+    "reason": null
+  },
+  {
+    "metric": "llama-gen-gpu",
+    "value": 100,
+    "unit": "tokens/s",
+    "version": "b12651",
+    "set": "bench-4",
+    "category": "AI",
+    "higher_is_better": true,
+    "api": "Metal",
+    "reason": null
+  }
+]

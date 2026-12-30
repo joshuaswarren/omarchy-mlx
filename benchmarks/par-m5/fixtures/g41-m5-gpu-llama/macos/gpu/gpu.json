@@ -1,0 +1,110 @@
+{
+  "chip": "Apple M5 Max",
+  "source": "5297812a610e9f980fa62e208e94459892379428",
+  "maclab": "a4dad465fb9ff4572f5d8586186ed2598dfa86dd",
+  "bench_sha256": "360e265e5f2c20eb24364e2cf8eab77bfaad730a88e13632cbd029348c667311",
+  "api": "Metal",
+  "workload": {
+    "tool": "llama-bench",
+    "llama_cpp": "b12651",
+    "model": {
+      "version": "SmolLM3-3B",
+      "quantization": "Q4_K_M",
+      "sha256": "8334b850b7bd46238c16b0c550df2138f0889bf433809008cc17a8b05761863e",
+      "size": 1915305312
+    },
+    "tarball_sha256": {
+      "macos": "264fd872de61679c45ad57e1e21c2a2a54e29b35734ecf3d50f24166447ab8d2",
+      "omarchy": "138f97d9d448b7a55c4b839366bba6e2ac7fba634f9160c9a4775a2051a1c7cb"
+    },
+    "argv": {
+      "omarchy": {
+        "llama-prompt-gpu": [
+          "llama-bench",
+          "-m",
+          "<model>",
+          "-p",
+          "512",
+          "-n",
+          "0",
+          "-ngl",
+          "999",
+          "-t",
+          "4",
+          "--poll",
+          "0",
+          "-fa",
+          "1",
+          "-o",
+          "jsonl",
+          "-v"
+        ],
+        "llama-gen-gpu": [
+          "llama-bench",
+          "-m",
+          "<model>",
+          "-p",
+          "0",
+          "-n",
+          "128",
+          "-ngl",
+          "999",
+          "-t",
+          "4",
+          "--poll",
+          "0",
+          "-fa",
+          "1",
+          "-o",
+          "jsonl",
+          "-v"
+        ]
+      },
+      "macos": {
+        "llama-prompt-gpu": [
+          "llama-bench",
+          "-m",
+          "<model>",
+          "-p",
+          "512",
+          "-n",
+          "0",
+          "-ngl",
+          "999",
+          "-t",
+          "4",
+          "--poll",
+          "0",
+          "-fa",
+          "1",
+          "-o",
+          "json",
+          "-v"
+        ],
+        "llama-gen-gpu": [
+          "llama-bench",
+          "-m",
+          "<model>",
+          "-p",
+          "0",
+          "-n",
+          "128",
+          "-ngl",
+          "999",
+          "-t",
+          "4",
+          "--poll",
+          "0",
+          "-fa",
+          "1",
+          "-o",
+          "json",
+          "-v"
+        ]
+      }
+    }
+  },
+  "os": "27.2.1",
+  "hw_model": "Mac17,11",
+  "trace": null
+}
