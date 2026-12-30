@@ -647,6 +647,7 @@ CapabilityReport collect_capabilities(
   caps.cooperative_matrix_s8_m8n16k32 = false;
   bool has_coopmat_ext = false;
   bool has_shader_core_props2 = false;
+  bool has_pci_bus_info = false;
 #ifdef OMARCHY_BF16_CMAT
   bool has_bf16_ext = false;
 #endif
@@ -695,6 +696,10 @@ CapabilityReport collect_capabilities(
                 e.extensionName,
                 VK_AMD_SHADER_CORE_PROPERTIES_2_EXTENSION_NAME) == 0) {
           has_shader_core_props2 = true;
+        } else if (
+            std::strcmp(e.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) ==
+            0) {
+          has_pci_bus_info = true;
 #ifdef OMARCHY_BF16_CMAT
         } else if (
             std::strcmp(e.extensionName, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME) ==
@@ -704,6 +709,19 @@ CapabilityReport collect_capabilities(
         }
       }
     }
+  }
+  if (has_pci_bus_info) {
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 query{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    query.pNext = &pci;
+    it.GetPhysicalDeviceProperties2(pd, &query);
+    char bus[36];
+    std::snprintf(
+        bus, sizeof(bus), "%04x:%02x:%02x.%x",
+        pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction);
+    caps.pci_bus = bus;
   }
   if (has_shader_core_props2) {
     VkPhysicalDeviceShaderCoreProperties2AMD core_props2{

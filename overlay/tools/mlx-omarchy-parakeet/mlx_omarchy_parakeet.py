@@ -833,13 +833,16 @@ def _open_encoder(args, pin, lock, cache_dir, worker, share,
     from coreml import vulkan_encoder as encoder_module
 
     deadline_ms = int(args.deadline_ms)
-    island = encoder_module.AneIsland(
-        worker, share / "libane" / "libane-strict.so",
-        share / "bundles", scratch_root, deadline_ms,
-        # Every consumed byte is sealed at session open and bound to
-        # pin["assets"] before device load; restarts re-authenticate.
-        seal_assets=pin["assets"],
-    )
+    try:
+        island = encoder_module.AneIsland(
+            worker, share / "libane" / "libane-strict.so",
+            share / "bundles", scratch_root, deadline_ms,
+            # Every consumed byte is sealed at session open and bound to
+            # pin["assets"] before device load; restarts re-authenticate.
+            seal_assets=pin["assets"],
+        )
+    except encoder_module.EncoderRunError as error:
+        raise TranscribeRefusal(str(error)) from error
     source = _ensure_encoder_source(lock, pin, cache_dir)
     runner = encoder_module.EncoderRunner(
         source / "model.mil", source / "model-root", island,
