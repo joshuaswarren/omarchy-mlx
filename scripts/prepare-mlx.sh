@@ -484,6 +484,10 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-stq-decode.patch"
 
+# Apply the Q4_K reader correction only when Omarchy builds with GGUF.
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-gguf-q4-k.patch"
+
 # Source stamp for test provenance lines: the staged tree is not a git
 # checkout, so a direct CMake test build cannot name the commit it tests.
 source_commit="$(git -C "$ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"

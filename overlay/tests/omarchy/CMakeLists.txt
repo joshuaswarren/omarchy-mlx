@@ -1,3 +1,11 @@
+if(MLX_BUILD_GGUF AND TARGET gguflib)
+  FetchContent_GetProperties(gguflib SOURCE_DIR gguf_source_dir)
+  add_executable(omarchy_gguf_q4_k_tests test_gguf_q4_k.c)
+  target_include_directories(omarchy_gguf_q4_k_tests PRIVATE "${gguf_source_dir}")
+  target_link_libraries(omarchy_gguf_q4_k_tests PRIVATE gguflib m)
+  add_test(NAME omarchy_gguf_q4_k_tests COMMAND omarchy_gguf_q4_k_tests)
+endif()
+
 add_executable(omarchy_exl3_slc_route_order_tests test_exl3_slc_route_order.cpp)
 target_link_libraries(omarchy_exl3_slc_route_order_tests PRIVATE mlx doctest)
 target_include_directories(omarchy_exl3_slc_route_order_tests PRIVATE
