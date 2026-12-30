@@ -115,9 +115,43 @@ class Checkpoint:
                 if key not in self.spans[1]:
                     raise ValueError(f"missing expert bank: {key}")
         self.sizes = [sum(s.size for s in spans.values()) for spans in self.spans]
+        self.peer_layers = [{} for _ in range(self.layers)]
+        for key, span in self.spans[1].items():
+            _, layer, part = key.split(".", 2)
+            self.peer_layers[int(layer)][part] = span
+        self.peer_row_bytes = [
+            sum(span.size // span.shape[0] for span in layer.values()) for layer in self.peer_layers
+        ]
         self.identity = hashlib.sha256(
             json.dumps([self.config, manifest, self.split], sort_keys=True).encode()
         ).hexdigest()
+
+    def working_set(self, page_peer=False):
+        if not page_peer:
+            return self.sizes
+        rows = min(self.top_k, self.experts - self.split)
+        return [self.sizes[0], rows * max(self.peer_row_bytes)]
+
+    def load_peer(self, budget, page_peer=False):
+        if not page_peer:
+            model, digest = self.load(1, budget)
+            return model.banks, digest
+        if self.working_set(True)[1] > budget:
+            raise MemoryError("peer budget cannot hold one layer's top-k rows")
+        # Hash the same owned bytes in the same order as the resident loader.
+        # Never materialize a whole bank, even for the pre-decode hash.
+        digest = hashlib.sha256()
+        for span in self.spans[1].values():
+            with span.file.open("rb", buffering=0) as f:
+                f.seek(span.offset)
+                remaining = span.size
+                while remaining:
+                    chunk = f.read(min(remaining, budget, 8 << 20))
+                    if not chunk:
+                        raise EOFError("truncated peer bank")
+                    digest.update(chunk)
+                    remaining -= len(chunk)
+        return PagedBanks(self), digest.hexdigest()
 
     def load(self, rank: int, budget: int):
         """Read only owned bytes, preserving packed weights, scales and biases."""
@@ -144,7 +178,7 @@ class Checkpoint:
         mx.eval(model.parameters())
         return model, digest.hexdigest()
 
-    def _bind(self, rank, weights):
+    def _bind(self, rank, weights, *, peer_layer=None):
         from mlx import nn
         from mlx_lm.models.qwen3_5_moe import Model, ModelArgs
         from mlx_lm.models.switch_layers import SwitchGLU
@@ -160,9 +194,14 @@ class Checkpoint:
                 layer.mlp.gate = nn.Linear(self.width, self.experts, bias=False)
         else:
             model = nn.Module()
+            count = (
+                self.experts - self.split
+                if peer_layer is None
+                else weights["banks.0.up_proj.weight"].shape[0]
+            )
             model.banks = [
-                SwitchGLU(self.width, text["moe_intermediate_size"], self.experts - self.split)
-                for _ in range(self.layers)
+                SwitchGLU(self.width, text["moe_intermediate_size"], count)
+                for _ in range(self.layers if peer_layer is None else 1)
             ]
 
         # The Omarchy mlx-lm series splits fused Q/gate rows here. Quantize
@@ -176,6 +215,8 @@ class Checkpoint:
                     return False
                 if rank:
                     _, layer, proj = key.split(".")
+                    if peer_layer is not None:
+                        layer = peer_layer
                     key = f"language_model.model.layers.{layer}.mlp.switch_mlp.{proj}"
                 return q.get(key, True)
 
@@ -190,6 +231,34 @@ class Checkpoint:
         model.load_weights(list(weights.items()), strict=True)
         model.eval()
         return model
+
+
+class PagedBanks:
+    """File-backed peer. Only the selected rows of the current layer enter MLX."""
+
+    def __init__(self, plan):
+        self.plan = plan
+        self.read_bytes = 0
+
+    def run(self, layer, x, ids):
+        import mlx.core as mx
+
+        weights = {}
+        for part, span in self.plan.peer_layers[layer].items():
+            row = span.size // span.shape[0]
+            raw = bytearray(len(ids) * row)
+            with span.file.open("rb", buffering=0) as f:
+                for pos, expert in enumerate(ids):
+                    f.seek(span.offset + expert * row)
+                    if f.readinto(memoryview(raw)[pos * row : (pos + 1) * row]) != row:
+                        raise EOFError("truncated routed expert row")
+            self.read_bytes += len(raw)
+            weights["banks.0." + part] = _array(raw, span.dtype, (len(ids), *span.shape[1:]))
+        # All projections were compacted in pick order. Preserve the original
+        # layer number for per-projection quantization overrides.
+        bank = self.plan._bind(1, weights, peer_layer=layer).banks[0]
+        indices = mx.arange(len(ids), dtype=mx.uint32).reshape(1, 1, -1)
+        return bank(x, indices)
 
 
 def read_message(stream):
@@ -222,7 +291,14 @@ def serve_banks(plan, banks, reader, writer):
     while True:
         request = read_message(reader)
         if request == "stop":
-            send_message(writer, {"routes": count, "peak_bytes": mx.get_peak_memory()})
+            send_message(
+                writer,
+                {
+                    "routes": count,
+                    "peak_bytes": mx.get_peak_memory(),
+                    "routed_read_bytes": getattr(banks, "read_bytes", 0),
+                },
+            )
             return
         layer, ids, dtype = request
         if (
@@ -230,10 +306,14 @@ def serve_banks(plan, banks, reader, writer):
             or not 0 <= layer < plan.layers
             or not 0 < len(ids) <= plan.top_k
             or any(type(i) is not int or not 0 <= i < plan.experts - plan.split for i in ids)
+            or len(set(ids)) != len(ids)
         ):
             raise ValueError("invalid peer expert request")
         x = _receive(reader, dtype, (1, 1, plan.width))
-        y = banks[layer](x, mx.array([[ids]], dtype=mx.uint32))
+        if isinstance(banks, PagedBanks):
+            y = banks.run(layer, x, ids)
+        else:
+            y = banks[layer](x, mx.array([[ids]], dtype=mx.uint32))
         mx.eval(y)
         if y.dtype != x.dtype or y.shape != (1, 1, len(ids), plan.width):
             raise ValueError("unexpected expert result shape or dtype")

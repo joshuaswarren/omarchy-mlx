@@ -90,6 +90,9 @@ def test_unequal_split_reads_exact_disjoint_rows_and_dense_once(tmp_path):
     plan = Checkpoint(tmp_path, 2)
     assert sum(plan.sizes) == size
     assert plan.parameters == 2 * 3 * 7 * 8 + 1
+    assert plan.working_set(True) == [plan.sizes[0], 3 * 3 * (4 + 2 + 2)]
+    with pytest.raises(MemoryError, match="top-k"):
+        plan.load_peer(plan.working_set(True)[1] - 1, page_peer=True)
     for rank in (0, 1):
         with pytest.raises(MemoryError, match="weights alone"):
             plan.load(rank, plan.sizes[rank] - 1)
@@ -139,6 +142,9 @@ def test_cli_plan_and_simulation_guard(tmp_path):
     cmd = [sys.executable, "scripts/bench_expert_sharding.py", "--model", str(tmp_path)]
     out = subprocess.check_output([*cmd, "--plan"], cwd=ROOT)
     assert json.loads(out)["weight_bytes"] == Checkpoint(tmp_path).sizes
+    paged = json.loads(subprocess.check_output([*cmd, "--plan", "--page-peer"], cwd=ROOT))
+    assert paged["resident_weight_bytes"] == Checkpoint(tmp_path).working_set(True)
+    assert paged["page_peer"] is True
     env = dict(os.environ, MLX_OMARCHY_CAPS_SIM="test")
     proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, timeout=30, check=False)
     assert proc.returncode == 3 and b"REFUSING" in proc.stderr
@@ -233,13 +239,32 @@ from pathlib import Path
 from omarchy_mlx.expert_sharding import Checkpoint, serve_banks
 signal.alarm(60)
 plan = Checkpoint(Path(sys.argv[1]))
-model, _ = plan.load(1, plan.sizes[1])
-serve_banks(plan, model.banks, sys.stdin.buffer, sys.stdout.buffer)
+paged = sys.argv[2] == "True"
+banks, _ = plan.load_peer(plan.working_set(paged)[1], paged)
+serve_banks(plan, banks, sys.stdin.buffer, sys.stdout.buffer)
 """
 
 
+def test_paging_hash_and_selected_bytes(tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    pytest.importorskip("mlx_lm")
+    _fixture(mx, tmp_path, 2)
+    plan = Checkpoint(tmp_path)
+    resident, digest = plan.load_peer(plan.sizes[1])
+    paged, paged_digest = plan.load_peer(plan.working_set(True)[1], page_peer=True)
+    assert digest == paged_digest
+    x = mx.random.normal((1, 1, 64)).astype(mx.bfloat16)
+    for layer, picks in enumerate(([3], [2, 0])):
+        a = resident[layer](x, mx.array([[picks]], dtype=mx.uint32))
+        b = paged.run(layer, x, picks)
+        np.testing.assert_allclose(a.tolist(), b.tolist(), rtol=1e-5, atol=1e-6)
+    assert paged.read_bytes == plan.peer_row_bytes[0] + 2 * plan.peer_row_bytes[1]
+    assert paged.read_bytes < plan.sizes[1]
+
+
+@pytest.mark.parametrize("paged", [False, True])
 @pytest.mark.parametrize("bits", [None, 2, 4])
-def test_two_process_routing_and_cached_decode_match_unsharded(tmp_path, bits):
+def test_two_process_routing_and_cached_decode_match_unsharded(tmp_path, bits, paged):
     mx = pytest.importorskip("mlx.core")
     pytest.importorskip("mlx_lm")
     from scripts import mlx_provenance
@@ -254,7 +279,7 @@ def test_two_process_routing_and_cached_decode_match_unsharded(tmp_path, bits):
     assert model.layers[0].mlp.gate.weight.shape[0] == 7
     assert model.layers[0].mlp.switch_mlp.up_proj.weight.shape[0] == 3
     with subprocess.Popen(
-        [sys.executable, "-c", _WORKER, str(tmp_path)],
+        [sys.executable, "-c", _WORKER, str(tmp_path), str(paged)],
         cwd=ROOT,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -281,7 +306,9 @@ def test_two_process_routing_and_cached_decode_match_unsharded(tmp_path, bits):
             result = bench.decode(model, peer, [1, 42], warmup=1, tokens=4)
             assert sum(result["decode_routes"]) == 4 * 2 * 3
             assert len(result["decode_ids"]) == 4
-            assert peer.finish()["routes"] > 0
+            summary = peer.finish()
+            assert summary["routes"] > 0
+            assert (summary["routed_read_bytes"] > 0) == paged
             assert worker.wait(timeout=10) == 0
         finally:
             if worker.poll() is None:
