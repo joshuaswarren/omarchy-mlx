@@ -631,6 +631,10 @@ one request across cards.
 
 `tests/test_device_pool.py` covers classification, balance, and failover
 with real worker processes.
+See [concurrent agent slots across eGPUs](BENCHMARKS.md#concurrent-agent-slots-across-egpus)
+for the one-, two- and three-card benchmark and CI receipt, and
+[agent slots on one eGPU with a shared prefix](BENCHMARKS.md#agent-slots-on-one-egpu-with-a-shared-prefix)
+for the 4-, 8- and 16-slot batched benchmark on one card.
 
 ## Install and check the backend
 
