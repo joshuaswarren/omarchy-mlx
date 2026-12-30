@@ -146,7 +146,11 @@ def test_local_handshake_requires_distinct_physical_gpus(monkeypatch):
     local = {"device": "card", "pci_bus": "bus-a", "placement": "device-local"}
     assert bench._physical_id({"device": "card", "placement": "device-local"}) is None
     assert bench._physical_id({"placement": "unified"}) == "integrated"
-    for node, gpu in (("wrong-host", "bus-b"), ("driver", "bus-a"), ("driver", "bus-b")):
+    for node, gpu in (
+        ("wrong-host", "bus-b"),
+        ("driver", "bus-a"),
+        ("driver", "bus-b"),
+    ):
         wire, reply = io.BytesIO(), io.BytesIO()
         send_message(wire, ["model", node, gpu])
         wire.seek(0)
@@ -175,6 +179,86 @@ def test_cli_plan_and_simulation_guard(tmp_path):
     env = dict(os.environ, MLX_OMARCHY_CAPS_SIM="test")
     proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, timeout=30, check=False)
     assert proc.returncode == 3 and b"REFUSING" in proc.stderr
+
+
+def test_header_planning_does_not_initialize_mlx(tmp_path):
+    _tiny_headers(tmp_path)
+    code = """
+import runpy, sys
+sys.argv = ['bench_expert_sharding', '--model', sys.argv[1], '--plan']
+runpy.run_module('scripts.bench_expert_sharding', run_name='__main__')
+assert 'mlx.core' not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", code, str(tmp_path)], cwd=ROOT, check=True, timeout=30)
+
+
+def test_reopen_must_match_execution_and_reproducer_is_redacted(tmp_path, monkeypatch):
+    node = {
+        "index": 1,
+        "device": "card",
+        "placement": "device-local",
+        "pci_bus": "bus-a",
+        "driver": "version",
+        "provenance": "test-wheel",
+    }
+    probe = dict(node, sum_0_to_7=28, state={"time_ns": 1})
+    args = SimpleNamespace(
+        devices=None,
+        peer="private-host",
+        peer_model=Path("/private/model"),
+        peer_root=Path("/private/repo"),
+        peer_python="private-python",
+        page_peer=True,
+        budget_gib=10,
+        peer_budget_gib=2,
+        prompt_ids=[5, 7],
+        warmup=1,
+        tokens=4,
+        timeout=30,
+        lock_fd=None,
+        device=1,
+        worker=False,
+        out=tmp_path / "decode.json",
+    )
+    command = bench._reproducer(args, 3)
+    assert "private" not in command
+    assert "--split 3" in command and "--prompt-ids 5,7" in command
+    args.devices, args.peer_icd = [1, 0], Path("/private/peer-icd")
+    command = bench._reproducer(args, 3)
+    assert "private" not in command and "--devices 1,0 --peer-icd PEER_ICD" in command
+    payload = json.dumps({"devices": [node], "split": 3}).encode()
+    monkeypatch.setattr(bench.mlx_provenance, "harness_commit", lambda: "test-commit")
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_k: SimpleNamespace(stdout=payload))
+    with (tmp_path / "lock").open("a") as lock:
+        for change in (
+            {"pci_bus": "bus-b"},
+            {"sum_0_to_7": 0},
+            {"provenance": "other"},
+        ):
+            monkeypatch.setattr(
+                bench, "_reopen", lambda _index, change=change: dict(probe, **change)
+            )
+            with pytest.raises(RuntimeError, match="device reopen"):
+                bench._supervise(args, lock)
+            assert not args.out.exists()
+
+
+def test_device_counters_report_missing_and_observed_values(monkeypatch, tmp_path):
+    real_path = Path
+    monkeypatch.setattr(bench, "Path", lambda path: tmp_path / path.lstrip("/"))
+    device = {"pci_bus": "bus-a"}
+    missing = bench._sample(device)
+    assert "vram_used_bytes" not in missing and missing["max_sensor_millicelsius"] is None
+    root = real_path(tmp_path) / "sys/bus/pci/devices/bus-a"
+    sensors = root / "hwmon/hwmon0"
+    sensors.mkdir(parents=True)
+    (sensors / "temp1_input").write_text("53000")
+    (sensors / "temp2_input").write_text("57500")
+    (root / "mem_info_vram_used").write_text("1234567")
+    (root / "vbios_version").write_text("test-firmware")
+    state = bench._sample(device)
+    assert state["vram_used_bytes"] == 1234567 and state["max_sensor_millicelsius"] == 57500
+    assert len(bench._firmware_digest(device)) == 64
 
 
 def test_cpu_cannot_issue_a_benchmark_receipt():
@@ -454,10 +538,12 @@ def test_qwen4_file_backed_ple_and_experts_match_unsharded(tmp_path, monkeypatch
     plan = Checkpoint(tmp_path)
     assert plan.ngram_bytes > 0 and all(".shards." not in k for k in plan.spans[0])
     model, _ = plan.load(0, plan.sizes[0])
+    before = plan.ngram_digest.hexdigest()
     for i, h in enumerate(model.layers[0].ple.ple_embedding.ngram_embedding):
         for row in (0, heads[i].weight.shape[0] - 1):
             ids = mx.array([[row]])
             np.testing.assert_array_equal(h(ids).tolist(), heads[i](ids).tolist())
+    assert before != plan.ngram_digest.hexdigest()
     banks, digest = plan.load_peer(plan.working_set(True)[1], True, hash_all=False)
     assert digest is None and banks.read_bytes == 0
     peer = ExpertPeer(plan, None, None)

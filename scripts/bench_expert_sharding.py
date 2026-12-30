@@ -27,6 +27,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 if __name__ == "__main__":
@@ -48,6 +49,45 @@ def _node_id(challenge):
     boot = Path("/proc/sys/kernel/random/boot_id")
     identity = boot.read_bytes() if boot.exists() else os.uname().nodename.encode()
     return hashlib.sha256(challenge.encode() + identity).hexdigest()
+
+
+def _sample(device):
+    """Sample optional Linux counters outside the timed loop. Never invent a zero."""
+    root = Path("/sys/class/thermal")
+    sensors = root.glob("thermal_zone*/temp")
+    state = {"time_ns": time.time_ns()}
+    if bus := device.get("pci_bus"):
+        root = Path("/sys/bus/pci/devices") / bus
+        sensors = root.glob("hwmon/hwmon*/temp*_input")
+        try:
+            state["vram_used_bytes"] = int((root / "mem_info_vram_used").read_text())
+        except (OSError, ValueError):
+            pass
+    temps = []
+    for path in sensors:
+        try:
+            temps.append(int(path.read_text()))
+        except (OSError, ValueError):
+            continue
+    state["max_sensor_millicelsius"] = max(temps, default=None)
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                state["host_available_bytes"] = int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return state
+
+
+def _firmware_digest(info):
+    if bus := info.get("pci_bus"):
+        path = Path("/sys/bus/pci/devices") / bus / "vbios_version"
+    else:
+        path = Path("/sys/firmware/devicetree/base/chosen/apple,firmware-version")
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def _device(index=0):
@@ -83,8 +123,31 @@ def _device(index=0):
         "pci_bus": info.get("pci_bus"),
         "kernel": os.uname().release,
         "driver": info.get("driver_info"),
+        "driver_sha": info.get("driver_sha"),
+        "firmware_version_sha256": _firmware_digest(info),
         "provenance": mlx_provenance.provenance_line(prov),
     }
+
+
+def _reopen(index):
+    """Called only by the clean supervisor after its GPU process has exited."""
+    device = _device(index)
+    import mlx.core as mx
+
+    counter = _dispatch_reader()
+    start = counter() if counter else None
+    check = mx.sum(mx.arange(8)).item()
+    mx.synchronize()
+    if check != 28 or (counter and counter() <= start):
+        raise RuntimeError("device reopen compute failed")
+    return dict(device, sum_0_to_7=check, state=_sample(device))
+
+
+def _confirm_reopen(device, probe):
+    keys = ("index", "device", "placement", "pci_bus", "driver", "provenance")
+    if any(device[k] != probe[k] for k in keys) or probe["sum_0_to_7"] != 28:
+        raise RuntimeError("device reopen identity or result changed")
+    device["reopen"] = {"sum_0_to_7": probe["sum_0_to_7"], "state": probe["state"]}
 
 
 def _weight_budget(args, device):
@@ -107,7 +170,8 @@ def _weight_budget(args, device):
             if used.is_file():
                 device["vram_used_before"] = int(used.read_text())
                 budget = min(
-                    budget, device["memory_bytes"] - device["vram_used_before"] - (4 << 30)
+                    budget,
+                    device["memory_bytes"] - device["vram_used_before"] - (4 << 30),
                 )
     return budget
 
@@ -154,6 +218,7 @@ def _worker(args, plan, device, budget):
         raise ValueError("expected load command")
     banks, digest = plan.load_peer(budget, args.page_peer, hash_all=False)
     device.update(_residency(plan, 1, banks, args.page_peer))
+    device["after_load"] = _sample(device)
     if digest is not None:
         device["resident_weights_sha256"] = digest
     send_message(writer, device)
@@ -277,20 +342,32 @@ def _driver(args, plan, device, budget, lock):
         ]
     start = time.perf_counter_ns()
     with subprocess.Popen(
-        command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, pass_fds=inherited, env=env
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        pass_fds=inherited,
+        env=env,
     ) as proc:
         try:
             _handshake(plan, proc.stdout, proc.stdin, device if args.devices else None)
             model, digest = plan.load(0, budget)
             device.update(_residency(plan, 0, [layer.mlp.switch_mlp for layer in model.layers]))
+            device["after_load"] = _sample(device)
             remote = read_message(proc.stdout)
             peer = ExpertPeer(plan, proc.stdout, proc.stdin)
             peer.install(model)
             load_ns = time.perf_counter_ns() - start
             result = decode(
-                model, peer, args.prompt_ids, args.warmup, args.tokens, _dispatch_reader()
+                model,
+                peer,
+                args.prompt_ids,
+                args.warmup,
+                args.tokens,
+                _dispatch_reader(),
             )
+            device["after_decode"] = _sample(device)
             remote.update(peer.finish())
+            _confirm_reopen(remote, read_message(proc.stdout))
             if proc.wait(timeout=15) != 0:
                 raise RuntimeError("peer failed after decode")
         finally:
@@ -303,6 +380,8 @@ def _driver(args, plan, device, budget, lock):
         routes=peer.routes[0],
     )
     local["decode_vk_dispatches"] = result.pop("driver_dispatches")
+    if plan.ngrams:
+        local["selected_ngram_sha256"] = plan.ngram_digest.hexdigest()
     nodes = [local, remote]
     for node in nodes:
         if node["expert_storage"] == "paged" and not (
@@ -323,6 +402,84 @@ def _driver(args, plan, device, budget, lock):
         expert_pool_exceeds_largest_device=sum(plan.expert_bytes)
         > max(node["memory_bytes"] for node in nodes),
     )
+
+
+def _reproducer(args, split):
+    # Always reconstruct from parsed numeric options and placeholders. Do not
+    # copy paths, peer aliases or shell arguments into a shareable receipt.
+    command = ["python", "scripts/bench_expert_sharding.py", "--model", "CHECKPOINT"]
+    if args.devices:
+        command += ["--devices", ",".join(map(str, args.devices))]
+        if args.peer_icd:
+            command += ["--peer-icd", "PEER_ICD"]
+    else:
+        command += [
+            "--peer",
+            "PEER",
+            "--peer-root",
+            "PEER_ROOT",
+            "--peer-python",
+            "PYTHON",
+        ]
+        if args.peer_model:
+            command += ["--peer-model", "PEER_CHECKPOINT"]
+    if args.page_peer:
+        command.append("--page-peer")
+    command += [
+        "--split",
+        str(split),
+        "--budget-gib",
+        str(args.budget_gib),
+        "--peer-budget-gib",
+        str(args.peer_budget_gib),
+        "--prompt-ids",
+        ",".join(map(str, args.prompt_ids)),
+        "--warmup",
+        str(args.warmup),
+        "--tokens",
+        str(args.tokens),
+        "--timeout",
+        str(args.timeout),
+        "--out",
+        "RECEIPT.json",
+    ]
+    return shlex.join(command)
+
+
+def _supervise(args, lock):
+    # The supervisor never imports MLX before its child exits. The worker's
+    # pipes pass through untouched until it finishes its last response.
+    command = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        *sys.argv[1:],
+        "--execute-rank",
+    ]
+    if args.lock_fd is None:
+        command += ["--lock-fd", str(lock.fileno())]
+    run = subprocess.run(
+        command,
+        check=True,
+        timeout=args.timeout,
+        pass_fds=(lock.fileno(),),
+        stdout=None if args.worker else subprocess.PIPE,
+    )
+    probe = _reopen(args.device)
+    if args.worker:
+        send_message(sys.stdout.buffer, probe)
+        return
+    summary = json.loads(run.stdout)
+    _confirm_reopen(summary["devices"][0], probe)
+    summary["command"] = _reproducer(args, summary["split"])
+    summary["source_commit"] = mlx_provenance.harness_commit()
+    summary["thermal_procedure"] = (
+        "Max reported SoC thermal zone or GPU hwmon temperature before/after load and "
+        "after device reopen; null if unavailable. Warmup excluded from timed decode."
+    )
+    with args.out.open("x") as f:
+        json.dump(summary, f, indent=2)
+        f.write("\n")
+    print(json.dumps(summary))
 
 
 def main():
@@ -352,7 +509,9 @@ def main():
     parser.add_argument("--peer-python", default="python3")
     parser.add_argument("--peer-model", type=Path, help="checkpoint path if different on the peer")
     parser.add_argument(
-        "--budget-gib", type=int, help="local weight budget, excluding cache and scratch"
+        "--budget-gib",
+        type=int,
+        help="local weight budget, excluding cache and scratch",
     )
     parser.add_argument("--peer-budget-gib", type=int, help="peer weight budget")
     parser.add_argument(
@@ -368,6 +527,7 @@ def main():
     )
     parser.add_argument("--out", type=Path)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--execute-rank", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.timeout <= 0 or args.tokens <= 0 or args.warmup < 0:
         parser.error("timeout and tokens must be positive, warmup nonnegative")
@@ -381,10 +541,14 @@ def main():
         parser.error("--peer-icd requires --devices")
     if not args.plan:
         caps_sim_guard.refuse_if_simulated("bench_expert_sharding")
-        if args.device < 0 or (args.lock_fd is not None and not args.worker):
-            parser.error("invalid device or worker lock")
+        if args.device < 0 or (args.execute_rank and args.lock_fd is None):
+            parser.error("invalid device or missing rank lock")
         os.environ["MLX_OMARCHY_DEVICE_INDEX"] = str(args.device)
     signal.alarm(args.timeout)
+    if not args.plan and not args.execute_rank:
+        with _gpu_lock(args.lock_fd) as lock:
+            _supervise(args, lock)
+        return
     plan = Checkpoint(args.model, args.split)
     working_set = plan.working_set(args.page_peer)
     summary = {
@@ -425,9 +589,9 @@ def main():
             parser.error("prompt ID outside vocabulary")
         if working_set[1] > args.peer_budget_gib << 30 or working_set[0] > args.budget_gib << 30:
             parser.error("shard exceeds weight budget; inspect --plan or adjust --split")
-    with open(args.lock_fd if args.lock_fd is not None else "/tmp/m1-gpu.lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with _gpu_lock(args.lock_fd) as lock:
         device = _device(args.device)
+        device["before_load"] = _sample(device)
         if device["placement"] == "device-local":
             plan.materialize = vram_array
         # Both sides must pass admission before the handshake permits any reads.
@@ -440,10 +604,17 @@ def main():
             _worker(args, plan, device, budget)
             return
         summary.update(_driver(args, plan, device, budget, lock))
-    with args.out.open("x") as f:
-        json.dump(summary, f, indent=2)
-        f.write("\n")
     print(json.dumps(summary))
+
+
+@contextmanager
+def _gpu_lock(fd):
+    path = "/tmp/m1-gpu.lock"
+    if fd is not None and not os.path.samefile(fd, path):
+        raise ValueError("inherited descriptor is not the GPU lock")
+    with open(fd if fd is not None else path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield lock
 
 
 if __name__ == "__main__":
