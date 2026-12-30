@@ -149,27 +149,35 @@ def first_glob(pattern: str, root: Path = Path("/")) -> str | None:
 
 def read_kv(path: str | None) -> dict[str, int]:
     """`key value` lines of a sysfs stats file; integer values only."""
+    return _read_stats(path)[0]
+
+
+def _read_stats(path: str | None) -> tuple[dict[str, int], tuple[int, int] | None]:
+    """Read and identify the same open file even if the class symlink moves."""
     out: dict[str, int] = {}
     if not path:
-        return out
+        return out, None
     try:
-        text = Path(path).read_text()
+        with Path(path).open() as stream:
+            stat = os.fstat(stream.fileno())
+            text = stream.read()
     except OSError:
-        return out
+        return out, None
     for line in text.splitlines():
         key, _, value = line.partition(" ")
         value = value.strip()
         if value.lstrip("-").isdigit():
             out[key] = int(value)
-    return out
+    return out, (stat.st_dev, stat.st_ino)
 
 
 def ane_busy_ns(pattern: str = ANE_STATS_GLOB,
                 root: Path = Path("/")) -> dict[str, Any]:
     """The ANE driver's cumulative busy_ns, with the path it came from."""
     path = first_glob(pattern, root)
-    value = read_kv(path).get("busy_ns") if path else None
-    return {"stats_path": path, "busy_ns": value}
+    values, counter_id = _read_stats(path)
+    return {"stats_path": path, "busy_ns": values.get("busy_ns"),
+            "_counter_id": counter_id}
 
 
 def run_ane_smoke(timeout: int = 150) -> dict[str, Any]:
@@ -206,7 +214,7 @@ def ane_facts_open(smoke=None, busy=None) -> dict[str, Any]:
     answer = smoke()
     before = busy()
     return {"smoke": answer, "busy_ns_before": before["busy_ns"],
-            "stats_path": before["stats_path"]}
+            "stats_path": before["stats_path"], "_counter_id": before.get("_counter_id")}
 
 
 def ane_facts_close(facts: dict[str, Any], busy=None) -> dict[str, Any]:
@@ -215,7 +223,12 @@ def ane_facts_close(facts: dict[str, Any], busy=None) -> dict[str, Any]:
     after = busy()
     facts["busy_ns_after"] = after["busy_ns"]
     before = facts.get("busy_ns_before")
-    if isinstance(before, int) and isinstance(after["busy_ns"], int):
+    # A new accelerator can reuse an accelN slot. File identity is local to
+    # the measurement and must not become part of the published leg.
+    counter_id = facts.pop("_counter_id", None)
+    same_counter = (facts.get("stats_path") and facts["stats_path"] == after["stats_path"]
+                    and counter_id == after.get("_counter_id"))
+    if same_counter and type(before) is int and type(after["busy_ns"]) is int:
         facts["busy_ns_delta"] = after["busy_ns"] - before
     else:
         facts["busy_ns_delta"] = None
