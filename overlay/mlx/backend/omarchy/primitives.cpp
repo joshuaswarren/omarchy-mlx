@@ -36942,6 +36942,76 @@ void ScaledDotProductAttention::eval_gpu(
     return mask;
   };
 
+  // Center QK + bias and the optional sink at the winning score before
+  // narrowing. A large finite bias can erase QK differences in FP32 or
+  // make a visible FP16 row look fully hidden.
+  // Keep the boolean path (including its shared conversion) and the training
+  // LSE contract unchanged. This replaces one Add dispatch and reuses its
+  // private score allocation, retaining only one additional scalar per sink row.
+  std::optional<array> centered_sinks;
+  auto center_bias = [&](array& scores, const array& raw, const array*& sinks) {
+    if (inputs.at(3).dtype() == bool_ || output_logsumexp_ ||
+        raw.ndim() > 4 || scores.size() == 0 ||
+        !scores.flags().row_contiguous ||
+        encoder.device().compute().binding_limit() < 4) {
+      return false;
+    }
+    std::optional<array> mask_copy;
+    const auto& mask = ensure_dense(
+        raw, !array_has_negative_stride(raw), mask_copy, encoder, s);
+    omarchy::ComputeParams args;
+    args.lhs_offset = checked_item_offset(scores, scores.size(), tag, out);
+    args.matrix_m = checked_u32(q_len, tag, out);
+    args.matrix_n = checked_u32(heads, tag, out);
+    args.reduce_size = checked_u32(k_len, tag, out);
+    args.output_size = checked_u32(scores.size() / k_len, tag, out);
+    // A primitive can receive a compact mask directly. Public callers
+    // can also pass an already broadcast view with zero strides.
+    Shape target{batch, heads, q_len, k_len};
+    int leading = 4 - mask.ndim();
+    uint64_t span = 1;
+    for (int axis = 0; axis < mask.ndim(); ++axis) {
+      if (mask.shape(axis) == 1) {
+        continue;
+      }
+      if (mask.shape(axis) != target[axis + leading]) {
+        omarchy::unsupported("attention mask shape " + tag, out);
+      }
+      auto stride = checked_u32(mask.strides()[axis], tag, out);
+      args.in_strides[axis + leading] = stride;
+      span += static_cast<uint64_t>(mask.shape(axis) - 1) * stride;
+    }
+    args.rhs_offset = checked_item_offset(mask, span, tag, out);
+    std::optional<array> sink_copy;
+    if (sinks != nullptr) {
+      sinks = &ensure_dense(
+          *sinks, sinks->flags().row_contiguous, sink_copy, encoder, s);
+      args.aux_offset = checked_item_offset(*sinks, sinks->size(), tag, out);
+      args.operation = sinks->ndim() == 1
+          ? 1u
+          : (q_len == 1 && sinks->shape(0) > 1 ? 3u : 2u);
+      centered_sinks = array(Shape{batch, heads, q_len}, scores.dtype(), nullptr, {});
+      centered_sinks->set_data(allocate_omarchy(centered_sinks->nbytes()));
+      encoder.add_temporary(*centered_sinks);
+    }
+    std::array<omarchy::ComputeBinding, 4> bindings{
+        binding(scores), binding(mask),
+        binding(sinks ? *sinks : mask),
+        binding(centered_sinks ? *centered_sinks : scores)};
+    auto kernel = select_float_kernel(
+        scores.dtype(),
+        omarchy::ComputeKernel::SdpaAddBiasF32,
+        omarchy::ComputeKernel::SdpaAddBiasF16,
+        omarchy::ComputeKernel::SdpaAddBiasBF16);
+    encoder.dispatch_compute(
+        kernel, bindings, args,
+        std::min(args.output_size, omarchy::kMaxComputeGroupCountX));
+    if (centered_sinks) {
+      sinks = &*centered_sinks;
+    }
+    return true;
+  };
+
   // f16 runs at f16 storage end to end: the scores and probs matmuls
   // keep f16 operands and accumulate in float inside the shader
   // (matmul.comp), the scale rides the scores matmul's alpha, and the
@@ -40607,11 +40677,13 @@ void ScaledDotProductAttention::eval_gpu(
       if (mask.dtype() != storage_dtype) {
         omarchy::unsupported("attention mask dtype " + tag, out);
       }
-      masked = prepare_mask(mask, scores.shape());
-      array added(scores.shape(), storage_dtype, nullptr, {});
-      dispatch_elementwise(tag, AddOperation, {scores, *masked}, added, s);
-      masked = added;
-      encoder.add_temporary(*masked);
+      if (!center_bias(scores, mask, sinks)) {
+        masked = prepare_mask(mask, scores.shape());
+        array added(scores.shape(), storage_dtype, nullptr, {});
+        dispatch_elementwise(tag, AddOperation, {scores, *masked}, added, s);
+        masked = added;
+        encoder.add_temporary(*masked);
+      }
     }
     const array& logits = masked ? *masked : scores;
     encoder.add_temporary(logits);
@@ -40623,7 +40695,7 @@ void ScaledDotProductAttention::eval_gpu(
         probs,
         s,
         sinks,
-        q_len,
+        centered_sinks ? 1 : q_len,
         do_causal_,
         do_causal_ ? static_cast<int>(causal_offset) : 0,
         has_arr_mask);
@@ -41111,9 +41183,11 @@ void ScaledDotProductAttention::eval_gpu(
     array mask = raw_mask.dtype() == float32
         ? raw_mask
         : to_f32(raw_mask);
-    mask = prepare_mask(mask, scores.shape());
-    masked = array(scores.shape(), float32, nullptr, {});
-    dispatch_elementwise(tag, AddOperation, {scores, mask}, *masked, s);
+    if (!center_bias(scores, mask, sinks)) {
+      mask = prepare_mask(mask, scores.shape());
+      masked = array(scores.shape(), float32, nullptr, {});
+      dispatch_elementwise(tag, AddOperation, {scores, mask}, *masked, s);
+    }
   }
   const array& logits = masked ? *masked : scores;
   encoder.add_temporary(logits);
@@ -41151,7 +41225,7 @@ void ScaledDotProductAttention::eval_gpu(
       probs,
       s,
       sinks,
-      q_len,
+      centered_sinks ? 1 : q_len,
       // Unlike the matmul skip, softmax accepts a negative causal
       // offset and zeroes leading rows that have no visible key.
       do_causal_,

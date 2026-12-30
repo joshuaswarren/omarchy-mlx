@@ -280,6 +280,9 @@
 #include "softmax_f16.h"
 #include "softmax_f32.h"
 #include "softmax_mscombine_f32.h"
+#include "sdpa_add_bias_bf16.h"
+#include "sdpa_add_bias_f16.h"
+#include "sdpa_add_bias_f32.h"
 #include "softmax_normalize_bf16.h"
 #include "softmax_normalize_f16.h"
 #include "softmax_normalize_f32.h"
@@ -7113,6 +7116,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_up_fast_3m,
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_up_fast_3m_size};
+    case ComputeKernel::SdpaAddBiasF32:
+      return {sdpa_add_bias_f32, sdpa_add_bias_f32_size};
+    case ComputeKernel::SdpaAddBiasF16:
+      return {sdpa_add_bias_f16, sdpa_add_bias_f16_size};
+    case ComputeKernel::SdpaAddBiasBF16:
+      return {sdpa_add_bias_bf16, sdpa_add_bias_bf16_size};
     case ComputeKernel::Custom:
     case ComputeKernel::Count:
       break;
