@@ -23,11 +23,15 @@ that builds the pool must be an importable ``__main__`` guarded by
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import multiprocessing.connection
 import multiprocessing.process
 import os
+import subprocess
 import threading
+from collections import Counter
 from concurrent.futures import Future
 from dataclasses import dataclass
 
@@ -48,6 +52,7 @@ class PoolDevice:
     index: int
     name: str
     kind: str  # "egpu" or "internal"
+    pci_bus: str | None = None
 
 
 class DeviceLost(RuntimeError):
@@ -75,8 +80,55 @@ def enumerate_devices(mx=None) -> list[PoolDevice]:
     for index in range(mx.device_count(mx.gpu)):
         info = mx.device_info(mx.Device(mx.gpu, index))
         devices.append(PoolDevice(
-            index, str(info.get("device_name", f"device {index}")), _device_kind(info)))
+            index, str(info.get("device_name", f"device {index}")), _device_kind(info),
+            info.get("pci_bus")))
     return devices
+
+
+def _inventory_ranks(egpus: list[PoolDevice]) -> dict[PoolDevice, tuple[int, float]]:
+    """Rank supported cards by free VRAM (descending), then GPU busy percent.
+
+    Inventory positions and raw Vulkan indices are not MLX device indices.
+    Join by PCI address, or by an unambiguous name on drivers without it.
+    """
+    try:
+        result = subprocess.run(
+            ["mlx-omarchy-info", "--list-devices", "--json"],
+            check=True, capture_output=True, timeout=3)
+        inventory = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        log.debug("[device-pool] inventory unavailable: %s", exc)
+        return {}
+
+    if not isinstance(inventory, dict) or not isinstance(inventory.get("devices"), list):
+        return {}
+    rows = [r for r in inventory["devices"] if isinstance(r, dict)]
+    names = Counter(d.name for d in egpus)
+    ranks = {}
+    for device in egpus:
+        if device.pci_bus:
+            matches = [r for r in rows if r.get("pci_bus") == device.pci_bus]
+        elif names[device.name] == 1:
+            matches = [r for r in rows if r.get("name") == device.name]
+        else:
+            continue
+        if len(matches) != 1:
+            continue
+        row = matches[0]
+        if (row.get("external") is False or row.get("vulkan_available") is False
+                or row.get("device_type") == "integrated"):
+            continue
+        total = row.get("vram_capacity_bytes")
+        used = row.get("vram_used_bytes")
+        busy = row.get("gpu_busy_percent")
+        # Unreported system-wide counters are null, not evidence of an idle GPU.
+        if type(total) is not int or type(used) is not int or not 0 <= used <= total:
+            continue
+        if not total or type(busy) not in (int, float) or not 0 <= busy <= 100:
+            continue
+        free = total - used
+        ranks[device] = (-free, busy)
+    return ranks
 
 
 def is_device_lost(exc: BaseException) -> bool:
@@ -174,16 +226,16 @@ class DevicePool:
             return tuple(w.device for w in self._workers
                          if w.process is not None and w.process.is_alive())
 
-    def submit(self, request) -> Future:
-        """Send one request to the least-loaded device; the future resolves
-        with the worker's response or the worker's exception."""
+    def submit(self, request, *, priority: int = 0) -> Future:
+        """Positive priority prefers the eGPU with most free VRAM, then lowest
+        GPU load. Priority affects placement only, not worker queue order."""
         # shortcut: one thread per request, no backpressure; move to a bounded
         # executor if submit() is ever driven from a hot loop.
         with self._mu:
             if self._closed:
                 raise RuntimeError("[device-pool] the pool is closed.")
         future = Future()
-        threading.Thread(target=self._run, args=(request, future), daemon=True).start()
+        threading.Thread(target=self._run, args=(request, priority, future), daemon=True).start()
         return future
 
     def close(self) -> None:
@@ -202,18 +254,25 @@ class DevicePool:
     def __exit__(self, *_):
         self.close()
 
-    def _run(self, request, future: Future) -> None:
+    def _run(self, request, priority: int, future: Future) -> None:
         try:
-            future.set_result(self._dispatch(request))
+            future.set_result(self._dispatch(request, priority))
         except Exception as exc:  # noqa: BLE001 - the future carries whatever happened
             future.set_exception(exc)
 
-    def _dispatch(self, request):
+    def _dispatch(self, request, priority: int):
+        # Run the bounded inventory scan outside the pool lock. _pick rechecks
+        # liveness under the lock, including on the one failover attempt.
+        ranks = {}
+        if priority > 0:
+            egpus = [d for d in self.live_devices if d.kind == "egpu"]
+            if len(egpus) > 1:
+                ranks = _inventory_ranks(egpus)
         # Two attempts: the chosen device, then one failover. A request that
         # loses devices wherever it runs (a bad submit also reports
         # VK_ERROR_DEVICE_LOST, issue #526) must not take the whole pool down.
         for attempt in range(2):
-            worker = self._pick()
+            worker = self._pick(ranks)
             try:
                 return self._attempt(worker, request)
             except _WorkerExit as exc:
@@ -254,9 +313,9 @@ class DevicePool:
             worker.conn.send(request)
             return worker.conn.recv()
 
-    def _pick(self) -> _Worker:
-        """Least in-flight first; round-robin among equals. Falls back to the
-        internal GPU only when no serving worker is alive."""
+    def _pick(self, ranks: dict[PoolDevice, tuple[int, float]]) -> _Worker:
+        """Break inventory ties (or no readings) by in-flight count, then
+        round-robin. The internal GPU remains a last resort."""
         with self._mu:
             if self._closed:
                 raise RuntimeError("[device-pool] the pool is closed.")
@@ -265,7 +324,9 @@ class DevicePool:
             if not candidates:  # only evictions clear alive, and each one is recorded
                 raise DeviceLost(self._evicted[-1])
             start = self._rr % len(candidates)
-            worker = min(candidates[start:] + candidates[:start], key=lambda w: w.inflight)
+            worker = min(
+                candidates[start:] + candidates[:start],
+                key=lambda w: (ranks.get(w.device, (math.inf, math.inf)), w.inflight))
             worker.inflight += 1
             self._rr += 1
             return worker

@@ -61,11 +61,14 @@ inline bool device_local_activations_default(
     return env_setting > 0;
   }
   // UMA exception: on integrated parts the DEVICE_LOCAL heap can be a small
-  // slice of unified RAM (M1 Max G13C stock Vulkan: 23.66 GiB of 64 GiB,
-  // vulkaninfo memoryHeaps[0] budget 21.07 GiB), so 35B-class models OOM in
-  // vkAllocateMemory during weight load regardless of assembly strategy
-  // (request=10737418240 active=16119173120, reproduced 2026-12-05). With
-  // integrated silicon the staged-upload route is the default too;
+  // slice of unified RAM, so 35B-class models OOM in vkAllocateMemory during
+  // weight load regardless of assembly strategy (request=10737418240
+  // active=16119173120, reproduced 2026-12-05 on the M1 Max G13C). That OOM
+  // was the Apple GPU's single unified heap (31.14 GiB by default) capped at
+  // HK_SYSMEM=28000000000 = 26.08 GiB with 26.1 GiB live; the 23.66 GiB /
+  // 46.71 GiB heap pair on that host belongs to its Intel Arc Pro B60 eGPU
+  // (receipt 2026-12-30-g25-moe-expert-placement). With integrated silicon
+  // the staged-upload route is the default too;
   // MLX_OMARCHY_VRAM_ACTIVATIONS=0 stays the kill switch.
   return device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
          device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;

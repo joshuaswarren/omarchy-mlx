@@ -318,7 +318,9 @@ def test_full_series_applies(venv):
     expected_series = "patches/mlx-lm-0.32" if version == "0.32.0" else "patches"
     assert f"mlx-lm patch series: {expected_series}" in r.stdout
     models = venv_root / "lib" / "python3.11" / "site-packages" / "mlx_lm" / "models"
-    qwen4 = (models / "qwen4_exp" / "layers.py").read_text()
+    layers = models / "qwen4_exp" / "layers.py"
+    qwen4 = layers.read_text()
+    compile(qwen4, str(layers), "exec")
     assert ("def _take_split(" in qwen4) == (version == "0.32.0")
     assets = {
         "bailing_moe_v3_vl.py": "ling33.py",
