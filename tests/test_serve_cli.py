@@ -120,6 +120,7 @@ class CliTestBase(unittest.TestCase):
                                        lambda *a, **k: {"status": "skipped", "path": "", "detail": ""}),
             unittest.mock.patch.object(catalog, "load_catalog", lambda *a, **k: FIXTURE),
             unittest.mock.patch.object(budget, "mem_available", lambda: int(16 * GiB)),
+            unittest.mock.patch.object(budget, "gpu_client_cap", return_value=None),
             unittest.mock.patch.object(budget, "default_home", lambda: self.home),
         ]
         for patcher in self._patchers:
@@ -136,6 +137,35 @@ class CliTestBase(unittest.TestCase):
 
 
 class RecommendTests(CliTestBase):
+    def test_recommend_and_auto_plan_price_the_same_slots(self):
+        first = fixture_entry()
+        small = fixture_entry(id="small", priority=2,
+                              memory=dict(first["memory"], weights_bytes=2 * GiB))
+        FIXTURE["models"] = [first, small]
+        cap = serve_cli.entry_estimate(first, 8192).total
+        with unittest.mock.patch.object(budget, "gpu_client_cap", return_value=cap):
+            code, out, err = self.run_cli(["recommend", "--prompt-cache-size", "1"])
+            self.assertEqual(code, 0, err)
+            self.assertIn("pick: small", out)
+            for entry in FIXTURE["models"]:
+                est = serve_cli.entry_estimate(entry, 8192)
+                row = next(line for line in out.splitlines() if entry["id"] in line)
+                self.assertIn(f"{(est.total + est.kv) / GiB:.2f} GiB", row)
+            self.stdout, self.stderr = io.StringIO(), io.StringIO()
+            _, out, _ = self.run_cli(["plan", "--prompt-cache-size", "1"])
+            self.assertIn("serving variant: small", out)
+
+    def test_recommend_skips_first_choice_above_per_client_cap(self):
+        small = fixture_entry(id="small", priority=2,
+                              memory=dict(fixture_entry()["memory"], weights_bytes=2 * GiB))
+        FIXTURE["models"] = [fixture_entry(), small]
+        cap = serve_cli.entry_estimate(small, 8192).total
+        with unittest.mock.patch.object(budget, "gpu_client_cap", return_value=cap) as read:
+            code, out, _ = self.run_cli(["recommend"])
+        self.assertEqual(code, 0)
+        self.assertIn("pick: small", out)
+        read.assert_called_once_with()
+
     def test_recommends_fitting_curated_entry(self):
         code, out, _ = self.run_cli(["recommend"])
         self.assertEqual(code, 0)
@@ -312,6 +342,34 @@ class RecommendTests(CliTestBase):
 
 
 class PlanTests(CliTestBase):
+    def test_auto_plan_includes_retained_and_concurrent_slots(self):
+        first = fixture_entry()
+        second = fixture_entry(id="small", priority=2, repo="mlx-community/Small",
+                               memory=dict(first["memory"], weights_bytes=GiB))
+        FIXTURE["models"] = [first, second]
+        cap = serve_cli.entry_estimate(first, 8192).total
+        for flags in (["--prompt-cache-size", "1"], ["--decode-concurrency", "2"],
+                      ["--prefill-step-size", "768"],
+                      ["--decode-concurrency", "2", "--prompt-concurrency", "2"]):
+            with self.subTest(flags=flags), unittest.mock.patch.object(
+                    budget, "gpu_client_cap", return_value=cap):
+                self.stdout, self.stderr = io.StringIO(), io.StringIO()
+                code, out, err = self.run_cli(["plan", *flags])
+                self.assertEqual(code, 0, err)
+                self.assertIn("serving variant: small", out)
+                self.assertIn("FITS", out)
+
+    def test_measured_peak_prevents_optimistic_context_hint(self):
+        FIXTURE["models"] = [fixture_entry(
+            context={"max_tokens": 32768, "trained_tokens": None},
+            extension={"backend_context_qualified_tokens": 16384,
+                       "backend_context_peak_bytes": 16 * GiB})]
+        with unittest.mock.patch.object(budget, "gpu_client_cap", return_value=8 * GiB):
+            code, out, err = self.run_cli(["plan", "test-chat-4b"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("DOES NOT FIT", out)
+        self.assertIn("try --context 4096 ", out)
+
     def test_measured_worker_peak_applies_to_recommend_and_plan(self):
         entry = fixture_entry(extension={"backend_context_peak_bytes": 16 * GiB})
         FIXTURE["models"] = [entry]
@@ -342,6 +400,57 @@ class PlanTests(CliTestBase):
                     "backend_context_peak_bytes_by_tokens": {tier: peak}})
                 with self.assertRaisesRegex(budget.BudgetError, "backend_context_peak"):
                     serve_cli.entry_estimate(entry, 8192)
+
+    def test_memory_hint_stays_within_the_catalog_backend_limit(self):
+        for limit, expected in ((2048, 2048), (None, 4096), ("invalid", 4096), (True, 4096)):
+            FIXTURE["models"] = [fixture_entry(extension={"backend_context_qualified_tokens": limit})]
+            cap = serve_cli.entry_estimate(fixture_entry(), 4096).total
+            self.stdout, self.stderr = io.StringIO(), io.StringIO()
+            with self.subTest(limit=limit), unittest.mock.patch.object(
+                    budget, "gpu_client_cap", return_value=cap):
+                code, out, _ = self.run_cli(["plan", "test-chat-4b"])
+                self.assertEqual(code, 0)
+                self.assertIn(f"try --context {expected} ", out)
+
+    def test_plan_suggests_only_a_repriced_smaller_context(self):
+        smaller = serve_cli.entry_estimate(fixture_entry(), 4096)
+        cap = smaller.total + 2 * smaller.kv
+        flags = ["--decode-concurrency", "2", "--prompt-cache-size", "1"]
+        with unittest.mock.patch.object(budget, "gpu_client_cap", return_value=cap):
+            code, out, _ = self.run_cli(["plan", "test-chat-4b", *flags])
+            self.assertEqual(code, 0)
+            self.assertIn("context:      8192 tokens", out)
+            self.assertIn("DOES NOT FIT", out)
+            self.assertIn("try --context 4096", out)
+            self.stdout, self.stderr = io.StringIO(), io.StringIO()
+            _, revised, _ = self.run_cli(["plan", "test-chat-4b", "--context", "4096", *flags])
+            self.assertIn("FITS", revised)
+        with unittest.mock.patch.object(budget, "gpu_client_cap", return_value=GiB):
+            self.stdout, self.stderr = io.StringIO(), io.StringIO()
+            _, out, _ = self.run_cli(["plan", "test-chat-4b", *flags])
+            self.assertNotIn("try --context", out)
+            self.assertIn("smaller model", out)
+
+    def test_plan_compares_full_requirement_with_per_client_cap(self):
+        base = serve_cli.entry_estimate(fixture_entry(), 8192)
+        for extra, fits in (([], True), (["--prompt-cache-size", "1"], False),
+                            (["--decode-concurrency", "2"], False),
+                            (["--decode-concurrency", "2", "--prompt-concurrency", "2"], False)):
+            with self.subTest(extra=extra), unittest.mock.patch.object(
+                    budget, "gpu_client_cap", return_value=base.total):
+                self.stdout, self.stderr = io.StringIO(), io.StringIO()
+                code, out, err = self.run_cli(["plan", "test-chat-4b", *extra])
+                self.assertEqual(code, 0, err)
+                self.assertIn("gpu per-client cap", out)
+                self.assertIn("FITS" if fits else "DOES NOT FIT", out)
+
+    def test_plan_without_a_gpu_cap_keeps_the_host_check(self):
+        with unittest.mock.patch.object(budget, "gpu_client_cap", return_value=None), \
+             unittest.mock.patch.object(budget, "mem_available", return_value=4 * GiB):
+            code, out, _ = self.run_cli(["plan", "test-chat-4b"])
+        self.assertEqual(code, 0)
+        self.assertNotIn("gpu per-client cap", out)
+        self.assertIn("DOES NOT FIT", out)
 
     def test_plan_by_catalog_id_downloads_nothing(self):
         code, out, _ = self.run_cli(["plan", "test-chat-4b"])
@@ -729,6 +838,47 @@ class ModuleQuestionFlagTests(unittest.TestCase):
 
 
 class ServeApprovalTests(CliTestBase):
+    def test_auto_selection_keeps_the_approval_boundary(self):
+        first = fixture_entry()
+        FIXTURE["models"] = [first, fixture_entry(
+            id="small", priority=2, repo="mlx-community/Small",
+            memory=dict(first["memory"], weights_bytes=GiB))]
+        cap = serve_cli.entry_estimate(first, 8192).total
+        with unittest.mock.patch.object(budget, "gpu_client_cap", return_value=cap), \
+             unittest.mock.patch.object(serve_cli, "probe_snapshot", return_value=None), \
+             unittest.mock.patch.object(serve_cli, "download_snapshot") as fetch:
+            code, out, err = self.run_cli(["serve", "--prompt-cache-size", "1", "--yes"])
+        self.assertIn("serving variant: small", out)
+        self.assertEqual(code, 1)
+        self.assertIn("explicitly named target", err)
+        fetch.assert_not_called()
+
+    def test_final_admission_rereads_the_gpu_cap(self):
+        cap = serve_cli.entry_estimate(fixture_entry(), 8192).total
+        with unittest.mock.patch.object(budget, "gpu_client_cap", side_effect=[cap, cap - 1]), \
+             unittest.mock.patch.object(serve_cli, "probe_snapshot", return_value=self.home), \
+             unittest.mock.patch.object(serve_cli.subprocess, "Popen") as start:
+            code, _, err = self.run_cli(["serve", "test-chat-4b"])
+        start.assert_not_called()
+        self.assertNotEqual(code, 0)
+        self.assertIn("gpu per-client cap", err)
+        self.assertEqual(budget.load_reservations(self.home), {})
+
+    def test_gpu_cap_refuses_before_approved_download(self):
+        cap = serve_cli.entry_estimate(fixture_entry(), 8192).total - 1
+        with unittest.mock.patch.object(budget, "gpu_client_cap", return_value=cap), \
+             unittest.mock.patch.object(serve_cli, "probe_snapshot", return_value=None), \
+             unittest.mock.patch.object(serve_cli, "download_snapshot",
+                                        side_effect=AssertionError("attempted a download")) as fetch, \
+             unittest.mock.patch.object(serve_cli.subprocess, "Popen") as start:
+            code, _, err = self.run_cli(["serve", "test-chat-4b", "--yes"])
+        fetch.assert_not_called()
+        start.assert_not_called()
+        self.assertEqual(code, 1)
+        self.assertIn("gpu per-client cap", err)
+        self.assertIn("nothing was downloaded or started", err)
+        self.assertEqual(budget.load_reservations(self.home), {})
+
     def test_noninteractive_without_yes_refuses(self):
         with unittest.mock.patch.object(serve_cli, "probe_snapshot",
                                         lambda _r, _p=None: None):

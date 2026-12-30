@@ -79,6 +79,21 @@ def desktop_reserve(available_bytes: int) -> int:
                int(DESKTOP_RESERVE_FRACTION * available_bytes))
 
 
+def _reserved_bytes(home: Path | None, restarting: str | None = None) -> int:
+    """Predict cleanup for the selected pair without modifying its records."""
+    try:
+        records = budget.load_reservations(home)
+    except budget.BudgetError as exc:
+        raise PairError(str(exc)) from exc
+    if restarting is not None:
+        # Start reaps this pair after adoption. Keep live and uncertain
+        # claims, even if their original parent has already exited.
+        records = {name: rec for name, rec in records.items()
+                   if rec.get("pair_id") != restarting or not budget.identity_dead(
+                       rec.get("claimed") or rec.get("parent"))}
+    return budget._held_bytes(records)
+
+
 def admissible_context(chat_entry: dict, *, other_bytes: int, preference: str,
                        available_bytes: int | None = None,
                        reserved_bytes: int = 0,
@@ -109,7 +124,15 @@ def admissible_context(chat_entry: dict, *, other_bytes: int, preference: str,
                  else budget.mem_available())
     reserve = desktop_reserve(available)
 
+    # Chat and decision run in separate clients. They share host RAM,
+    # but the atomic reservation tests each worker against its own cap.
     usable = available - other_bytes - reserved_bytes - reserve
+    client_cap = budget.gpu_client_cap()
+    if client_cap is not None:
+        if other_bytes > client_cap:
+            raise _NoContextFits(
+                f"memory: decision needs {other_bytes} bytes, above gpu per-client cap {client_cap}")
+        usable = min(usable, client_cap)
 
     def largest_fitting(upper: int) -> int | None:
         while upper >= catalog.MIN_CONTEXT_TOKENS:
@@ -127,7 +150,7 @@ def admissible_context(chat_entry: dict, *, other_bytes: int, preference: str,
             step = budget.effective_prefill_step(budget.DEFAULT_PREFILL_STEP_TOKENS, upper)
 
             def cost(tokens: int) -> int:
-                return budget.estimate_required(memory, tokens, step).total
+                return budget.estimate_required(memory, tokens, step, model_id=chat_entry.get("id")).total
 
             # Starting at one makes the count of possible fits the next cap.
             upper = bisect_right(range(1, upper), usable, key=cost)
@@ -136,11 +159,14 @@ def admissible_context(chat_entry: dict, *, other_bytes: int, preference: str,
     memory_bound = largest_fitting(catalog.MAX_CONTEXT_TOKENS)
     context = largest_fitting(hi) if memory_bound and memory_bound > hi else memory_bound
     if context is None:
-        need = chat_estimate(chat_entry, catalog.MIN_CONTEXT_TOKENS).total
+        need = chat_estimate(chat_entry, catalog.MIN_CONTEXT_TOKENS,
+                             ignore_peak_override=backend_override).total
+        cap_detail = "" if client_cap is None else f", gpu per-client cap {client_cap}"
         raise _NoContextFits(
             "memory: even a minimum context does not fit "
             f"(need {need} bytes for chat + {other_bytes} for the rest of the "
-            f"pair + {reserve} desktop reserve; {available} available)")
+            f"pair + {reserved_bytes} reserved + {reserve} desktop reserve; "
+            f"{available} available{cap_detail})")
     named_bounds = [("model", model_max), ("backend", effective_backend),
                     ("latency", latency_limit)]
     binding = "memory" if context < hi or memory_bound < hi_named else next(
@@ -201,7 +227,8 @@ def _catalog_decision_bytes(decision_entry: dict) -> int:
 
 
 def select_default_pair(pair_records, model_entries, *, preference: str,
-                        available_bytes: int, reserved_bytes: int = 0) -> dict:
+                        available_bytes: int, reserved_bytes: int = 0,
+                        home: Path | None = None) -> dict:
     """Pick the first curated setup default whose pair fits current memory.
 
     This is a setup default, not an automatic recommendation: qualification
@@ -214,10 +241,11 @@ def select_default_pair(pair_records, model_entries, *, preference: str,
         if chat is None or decision is None:
             continue
         try:
+            held = _reserved_bytes(home, pair["id"]) if home is not None else 0
             admissible_context(chat, other_bytes=_catalog_decision_bytes(decision),
                                preference=preference,
                                available_bytes=available_bytes,
-                               reserved_bytes=reserved_bytes)
+                               reserved_bytes=reserved_bytes + held)
         except PairError:
             continue
         return pair
@@ -388,6 +416,7 @@ def select_pair(pair_records, model_entries, *, preference: str,
         try:
             sizing = admissible_context(chat, other_bytes=decision_bytes,
                                         preference=preference,
+                                        reserved_bytes=_reserved_bytes(home, pair["id"]),
                                         available_bytes=available_bytes)
         except PairError as exc:
             refusals.append(f"{pair['id']}: memory: {exc}")
@@ -635,7 +664,8 @@ def chat_estimate(chat_entry: dict, tokens: int,
         raise PairError(f"prompt_cache_size must be a non-negative int, got {prompt_cache_size!r}")
     estimate = budget.estimate_required(
         chat_entry["memory"], tokens,
-        budget.effective_prefill_step(budget.DEFAULT_PREFILL_STEP_TOKENS, tokens))
+        budget.effective_prefill_step(budget.DEFAULT_PREFILL_STEP_TOKENS, tokens),
+        model_id=chat_entry.get("id"))
     peak = None if ignore_peak_override else _peak_override_bytes(chat_entry, tokens)
     estimate = budget.with_worker_peak(estimate, peak)
     if prompt_cache_size > 0:
@@ -664,7 +694,9 @@ def chat_prompt_cache_size(chat_entry: dict, tokens: int, *,
     cached_total = chat_estimate(chat_entry, tokens,
                                  prompt_cache_size=CHAT_PROMPT_CACHE_SIZE,
                                  ignore_peak_override=ignore_peak_override).total
-    if cached_total + other_bytes + reserved_bytes + reserve <= available_bytes:
+    client_cap = budget.gpu_client_cap()
+    if (cached_total + other_bytes + reserved_bytes + reserve <= available_bytes
+            and (client_cap is None or cached_total <= client_cap)):
         return CHAT_PROMPT_CACHE_SIZE
     return 0
 
@@ -904,11 +936,10 @@ class PairManager:
                 f"({exc}); log: {log_path}") from exc
         return path
 
-    def _voice_requirement_bytes(self) -> int:
-        """Conservative admission estimate for voice mode: the synthesis pack's
-        published runtime_estimate_bytes plus the recognition assets' when
-        voice is enabled for both directions. Estimates, never qualification:
-        readiness is established later by the parent's prepare calls."""
+    def _voice_requirement_bytes(self) -> tuple[int, int]:
+        """Synthesis and recognition estimates for their separate workers.
+        Their sum reserves host memory; each is a separate GPU client.
+        Readiness is established later by the parent's prepare calls."""
         try:
             from .synthesis import Synthesis
         except ImportError:
@@ -924,7 +955,6 @@ class PairManager:
                 "voice synthesis status exposes no positive "
                 "memory.runtime_estimate_bytes; refusing to admit voice with "
                 "unaccounted (or zero) memory")
-        total = synthesis_bytes
         try:
             from .recognition import Recognition
         except ImportError:
@@ -940,7 +970,7 @@ class PairManager:
                 "voice recognition status exposes no positive "
                 "memory.runtime_estimate_bytes; refusing to admit voice with "
                 "unaccounted (or zero) memory")
-        return total + recognition_bytes
+        return synthesis_bytes, recognition_bytes
 
     def _ready_offline(self, pair: dict) -> bool:
         """True only when the pair is qualified, names a receipt, and a
@@ -1027,6 +1057,7 @@ class PairManager:
             pick = select_default_pair(self.catalog.get("pairs") or [],
                                        self.catalog["models"],
                                        preference="balanced",
+                                       home=self.home,
                                        available_bytes=self._available_bytes())
         except PairError as exc:
             return {"error": str(exc)}
@@ -1078,7 +1109,16 @@ class PairManager:
                         progress("qualification", role=role, warning=message)
                         break
                     raise PairError(message)
-            voice_bytes = self._voice_requirement_bytes() if voice else 0
+            voice_components = self._voice_requirement_bytes() if voice else ()
+            voice_bytes = sum(voice_components)
+            if voice_components:
+                client_cap = budget.gpu_client_cap()
+                if client_cap is not None:
+                    for role, required in zip(("synthesis", "recognition"), voice_components):
+                        if required > client_cap:
+                            raise _NoContextFits(
+                                f"memory: voice {role} needs {required} bytes, "
+                                f"above gpu per-client cap {client_cap}")
             decision_module = (decision.get("serve") or {}).get("module")
             if decision_module != "mlx_omarchy_laya.server":
                 raise PairError(
@@ -1089,18 +1129,15 @@ class PairManager:
             decision_bytes = (decision_requirement_bytes(decision_conv, pair["max_questions"])
                               if self._converted_usable(decision_conv, decision)
                               else _catalog_decision_bytes(decision))
+            sizing_args = dict(preference=preference, available_bytes=available_bytes,
+                               reserved_bytes=voice_bytes + _reserved_bytes(self.home, pair_id))
             if context_tokens is not None:
                 chosen = self._resolve_requested(
-                    chat, requested=context_tokens, other_bytes=decision_bytes,
-                    preference=preference, available_bytes=available_bytes)
-                sizing = self._admissible(chat, other_bytes=decision_bytes,
-                                          preference=preference,
-                                          available_bytes=available_bytes)
+                    chat, requested=context_tokens, other_bytes=decision_bytes, **sizing_args)
+                sizing = self._admissible(chat, other_bytes=decision_bytes, **sizing_args)
                 sizing = dict(sizing, context_tokens=chosen)
             else:
-                sizing = self._admissible(chat, other_bytes=decision_bytes,
-                                          preference=preference,
-                                          available_bytes=available_bytes)
+                sizing = self._admissible(chat, other_bytes=decision_bytes, **sizing_args)
             progress("plan", pair_id=pair_id, context_tokens=sizing["context_tokens"],
                      binding=sizing["binding"])
             result = {
@@ -1112,6 +1149,7 @@ class PairManager:
                 "max_questions": pair["max_questions"],
                 "voice": bool(voice),
                 "voice_bytes": voice_bytes,
+                "voice_components": voice_components,
                 "downloads": [],
                 "model_paths": {},
             }
@@ -1153,15 +1191,14 @@ class PairManager:
                                                    allow_fetch=approve_download)
             decision_bytes = decision_requirement_bytes(decision_path,
                                                         pair["max_questions"])
+            # A large conversion or download can outlive the first snapshot.
+            sizing_args["reserved_bytes"] = voice_bytes + _reserved_bytes(self.home, pair_id)
             if context_tokens is not None:
                 chosen = self._resolve_requested(
-                    chat, requested=context_tokens, other_bytes=decision_bytes,
-                    preference=preference, available_bytes=available_bytes)
+                    chat, requested=context_tokens, other_bytes=decision_bytes, **sizing_args)
                 sizing = dict(sizing, context_tokens=chosen)
             else:
-                sizing = self._admissible(chat, other_bytes=decision_bytes,
-                                          preference=preference,
-                                          available_bytes=available_bytes)
+                sizing = self._admissible(chat, other_bytes=decision_bytes, **sizing_args)
             self._prepared = {
                 "pair_id": pair_id,
                 "chat_id": chat["id"],
@@ -1173,6 +1210,7 @@ class PairManager:
                 "preference": preference,
                 "max_questions": pair["max_questions"],
                 "voice_bytes": voice_bytes,
+                "voice_components": voice_components,
                 "chat_qualification": chat["qualification"],
                 "decision_qualification": decision["qualification"],
             }
@@ -1359,6 +1397,7 @@ class PairManager:
             saved = lock.get("context_tokens")
             sizing = self._admissible(chat, other_bytes=decision_bytes,
                                       preference="balanced",
+                                      reserved_bytes=_reserved_bytes(self.home, wanted),
                                       available_bytes=self._available_bytes(),
                                       ceiling=int(saved) if saved else None)
             context = sizing["context_tokens"]
@@ -1373,6 +1412,7 @@ class PairManager:
                 "preference": "balanced",
                 "max_questions": pair["max_questions"],
                 "voice_bytes": 0,
+                "voice_components": (),
                 "chat_qualification": chat["qualification"],
                 "decision_qualification": decision["qualification"],
             }
@@ -1443,9 +1483,11 @@ class PairManager:
             decision_bytes = decision_requirement_bytes(prepared["decision_path"],
                                                         prepared["max_questions"])
             try:
+                reserved = _reserved_bytes(self.home)
                 sizing = self._admissible(chat, other_bytes=decision_bytes,
                                             preference=prepared["preference"],
                                             available_bytes=self._available_bytes(),
+                                            reserved_bytes=reserved + prepared["voice_bytes"],
                                             ceiling=prepared["context_tokens"])
             except PairError as exc:
                 self._state = "error"
@@ -1461,6 +1503,7 @@ class PairManager:
             other_bytes = decision_bytes + prepared["voice_bytes"]
             cache_size = chat_prompt_cache_size(
                 chat, context, other_bytes=other_bytes,
+                reserved_bytes=reserved,
                 available_bytes=available)
 
             def build_items(size: int) -> list[tuple[str, int, str]]:
@@ -1476,14 +1519,18 @@ class PairManager:
             try:
                 records = budget.admit_and_reserve_batch(
                     build_items(cache_size), pair_id=pair["id"], home=self.home,
-                    available_bytes=available)
+                    available_bytes=available,
+                    client_parts={f"voice-{pair['id']}": prepared["voice_components"]}
+                    if prepared["voice_components"] else None)
             except budget.BudgetError as exc:
                 if cache_size > 0:
                     cache_size = 0
                     try:
                         records = budget.admit_and_reserve_batch(
                             build_items(0), pair_id=pair["id"], home=self.home,
-                            available_bytes=available)
+                            available_bytes=available,
+                            client_parts={f"voice-{pair['id']}": prepared["voice_components"]}
+                            if prepared["voice_components"] else None)
                     except budget.BudgetError as fallback_exc:
                         self._state = "error"
                         self._error = str(fallback_exc)
@@ -1744,17 +1791,19 @@ class PairManager:
             decision_bytes = decision_requirement_bytes(prepared["decision_path"],
                                                         prepared["max_questions"])
             reservations = budget.load_reservations(self.home)
-            decision_rec = reservations.get(decision["id"])
-            if (decision_rec is not None
-                    and decision_rec.get("pair_id") == prepared["pair_id"]):
-                decision_remaining = budget._contribution(decision_rec)
-            else:
-                decision_remaining = decision_bytes
+            # Resize replaces only chat. Count each other reservation once,
+            # including the remaining commitment of already resident workers.
+            reserved = budget._held_bytes(reservations, exclude=chat["id"])
+            for name, size in ((decision["id"], decision_bytes),
+                               (f"voice-{prepared['pair_id']}", prepared.get("voice_bytes", 0))):
+                if reservations.get(name, {}).get("pair_id") != prepared["pair_id"]:
+                    reserved += size
             available = self._available_bytes()
             try:
-                sizing = self._admissible(chat, other_bytes=decision_remaining,
+                sizing = self._admissible(chat, other_bytes=0,
                                           preference=prepared["preference"],
                                           available_bytes=available,
+                                          reserved_bytes=reserved,
                                           ceiling=required_tokens)
             except _NoContextFits as exc:
                 # The running worker can still serve its already admitted cap.
@@ -1769,7 +1818,7 @@ class PairManager:
             current_cache = self._chat_prompt_cache_size
             new_cache = chat_prompt_cache_size(
                 chat, required_tokens,
-                other_bytes=decision_remaining + prepared["voice_bytes"],
+                other_bytes=0, reserved_bytes=reserved,
                 available_bytes=available,
                 ignore_peak_override=dev_smoke)
             new_bytes = chat_estimate(chat, required_tokens,

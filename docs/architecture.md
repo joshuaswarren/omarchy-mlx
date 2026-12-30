@@ -23,6 +23,13 @@ tighter nonzero limit from `client_limit` and `client_unreclaimable_limit`.
 With idle VM reclaim, only the general client limit applies to the estimate.
 Host memory and all concurrent reservations still constrain admission.
 
+The CLI checks the GPU limit during model selection and before downloading.
+Context hints recompute prefill scratch and KV allocations for the same slots,
+within the catalog backend limit or the conservative default. Pair sizing
+checks each client separately and charges the combined host requirement,
+including voice and any retained cache. The final transaction rereads the
+limits under the reservation lock.
+
 The shared GPU admission lock serializes generation, dictation, synthesis, setup, and transfer activation.
 The coordinator parks chat generation at a real decode boundary and hands the GPU lock to one queued speech request between chunks (mlx_omarchy_assistant.speech_yield + the pinned-server yield gate).
 A persistent synthesis worker returns PCM chunks over a pipe; the HTTP layer streams them to the browser.

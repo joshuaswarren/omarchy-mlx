@@ -606,8 +606,9 @@ class Admission:
     owner: str | None = None
 
 
-def admit(required: int, home: Path | None = None) -> Admission:
-    """Fit check against MemAvailable with aggregate reservations."""
+def admit(required: int, home: Path | None = None, *,
+          gpu_client_cap_bytes: int | None = None) -> Admission:
+    """Check host headroom and, for a single worker, its own GPU limit."""
     available = mem_available()
     reserved = _held_bytes(load_reservations(home))
     headroom = available - SAFETY_RESERVE_BYTES - reserved - required
@@ -618,7 +619,13 @@ def admit(required: int, home: Path | None = None) -> Admission:
         f"model requirement: {required / GiB:.2f} GiB",
         f"headroom:          {headroom / GiB:.2f} GiB",
     ]
-    return Admission(headroom >= 0, required, reserved, available, SAFETY_RESERVE_BYTES, headroom, lines)
+    fits = headroom >= 0
+    if gpu_client_cap_bytes is not None:
+        over = required > gpu_client_cap_bytes
+        lines.append(f"gpu per-client cap: {gpu_client_cap_bytes / GiB:.2f} GiB"
+                     + (" (exceeded)" if over else ""))
+        fits = fits and not over
+    return Admission(fits, required, reserved, available, SAFETY_RESERVE_BYTES, headroom, lines)
 
 
 def disk_check(need: int, path: Path) -> tuple[bool, int, str]:
@@ -818,12 +825,15 @@ def pair_records(pair_id: str, home: Path | None = None) -> dict[str, dict]:
 
 def admit_and_reserve_batch(items, *, pair_id: str, home: Path | None = None,
                             available_bytes: int | None = None,
-                            gpu_client_cap_bytes: int | None = None) -> list[dict]:
+                            gpu_client_cap_bytes: int | None = None,
+                            client_parts: dict[str, tuple[int, ...]] | None = None) -> list[dict]:
     """One locked transaction for a whole model pair: the COMBINED
     requirement is fit-checked against host memory, each child is fit-checked
     against the per-client GPU cap (each child runs in its own worker process
     / DRM client), then one pending record per child is written with a
     distinct owner token (which doubles as that child's claim token).
+    A synthetic reservation may supply validated client_parts: their sum is
+    charged to host memory, while each part is checked against the GPU cap.
     Records share pair_id — the cleanup group; the parent never adds its own
     byte-counted reservation. Refusal writes nothing, not even the part
     that would have fit on its own."""
@@ -843,6 +853,18 @@ def admit_and_reserve_batch(items, *, pair_id: str, home: Path | None = None,
         if isinstance(byte_count, bool) or not isinstance(byte_count, int) or byte_count <= 0:
             raise BudgetError("batch reservation needs positive integer bytes")
         total += byte_count
+    if client_parts is None:
+        client_parts = {}
+    if not isinstance(client_parts, dict) or set(client_parts) - set(names):
+        raise BudgetError("client parts must name batch reservations")
+    for name, byte_count, _note in items:
+        parts = client_parts.get(name)
+        if parts is not None and (
+            not isinstance(parts, (tuple, list)) or not parts
+            or any(type(part) is not int or part <= 0 for part in parts)
+            or sum(parts) != byte_count
+        ):
+            raise BudgetError(f"client parts for {name!r} must sum to its reservation")
 
     def mutate(data, available):
         clash = next((name for name in names if name in data), None)
@@ -866,8 +888,9 @@ def admit_and_reserve_batch(items, *, pair_id: str, home: Path | None = None,
         cap = gpu_client_cap_bytes if gpu_client_cap_bytes is not None \
             else gpu_client_cap()
         if cap is not None:
-            over = [(name, byte_count) for name, byte_count, _note in items
-                    if byte_count > cap]
+            over = [(name, max(client_parts.get(name, (byte_count,))))
+                    for name, byte_count, _note in items
+                    if max(client_parts.get(name, (byte_count,))) > cap]
             if over:
                 name, byte_count = max(over, key=lambda item: item[1])
                 raise BudgetError(
