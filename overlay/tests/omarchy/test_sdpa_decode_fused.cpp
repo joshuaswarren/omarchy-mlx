@@ -851,6 +851,63 @@ TEST_CASE("fused hd128 f16 decode is one dispatch and matches the composition") 
       "fused hd128 f16 two-pass vs f32-score composition");
 }
 
+TEST_CASE("native f16 two-pass transpose keeps every output component") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  if (caps.device_name.find("llvmpipe") != std::string::npos ||
+      (!caps.cooperative_matrix_f32_8 &&
+       !omarchy::sdpa_decode_f16_without_coopmat_part(caps.device_name, 1024)) ||
+      !decode_route_ready(stream)) {
+    printf("Skipping: native f16 two-pass decode is not admitted\n");
+    return;
+  }
+
+  constexpr int heads = 4, kv_heads = 2;
+  for (int width : {64, 128}) {
+    for (int keys : {1024, 1025}) {
+      CAPTURE(width);
+      CAPTURE(keys);
+      auto q = zeros({1, heads, 1, width}, float16, stream);
+      auto k = zeros({1, kv_heads, keys, width}, float16, stream);
+      // Uniform scores and a different dyadic value for each KV head and
+      // component: swapping any row, lane or pair changes the output.
+      auto component = [](int kv_head, int column) {
+        return (kv_head * 128 + column - 63) / 128.0f;
+      };
+      std::vector<float> values(kv_heads * keys * width);
+      for (int h = 0; h < kv_heads; ++h) {
+        for (int t = 0; t < keys; ++t) {
+          for (int c = 0; c < width; ++c) {
+            values[(h * keys + t) * width + c] = component(h, c);
+          }
+        }
+      }
+      auto v = astype(
+          array(values.data(), {1, kv_heads, keys, width}), float16, stream);
+      q.eval();
+      k.eval();
+      v.eval();
+      omarchy::get_command_encoder(stream).synchronize();
+      auto run = [&] {
+        return fast::scaled_dot_product_attention(
+            q, k, v, 1.0f, -1, "", {}, std::nullopt, false, stream);
+      };
+      REQUIRE_EQ(dispatches_for(run, stream), 2u);
+      auto output = flat(run(), stream);
+      REQUIRE_EQ(output.size(), static_cast<size_t>(heads * width));
+      for (int h = 0; h < heads; ++h) {
+        for (int c = 0; c < width; ++c) {
+          CHECK_EQ(output[h * width + c], component(h / (heads / kv_heads), c));
+        }
+      }
+    }
+  }
+}
+
 TEST_CASE("G15S f16 decode stays on one-pass below 1024 keys and avoids two-pass overflow") {
   if (!compute_available()) {
     return;
