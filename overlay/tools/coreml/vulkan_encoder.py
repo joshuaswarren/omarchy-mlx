@@ -82,6 +82,15 @@ CONST_CACHE_ENABLED = (
     os.environ.get("MLX_OMARCHY_ENCODER_CONST_CACHE", "0") not in ("0", "false", "no")
 )
 
+# Host-side rel-pos bias chain (see coreml.host_bias_chain). On by
+# default: the planner is fail-closed, so a subgraph it cannot prove
+# host-safe behaves exactly as it does with the knob off. Set
+# MLX_OMARCHY_HOST_BIAS=0 to keep the whole chain on the device path
+# -- that is the A/B arm flag for the jw16 ticket.
+HOST_BIAS_ENABLED = (
+    os.environ.get("MLX_OMARCHY_HOST_BIAS", "1") not in ("0", "false", "no")
+)
+
 STMT = re.compile(
     r"^\s*(?P<type>tensor<[^>]*>|string|int32|bool|fp16|fp32)\s+"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_@]*)\s*=\s*"
@@ -1233,6 +1242,8 @@ class EncoderRunner:
         semantics. plan_bias_chain is fail-closed: an op or operand it
         cannot prove host-safe leaves the pass on the device path.
         """
+        if not HOST_BIAS_ENABLED:
+            return
         if self.island is None or "B" not in self.placed:
             return
         (
