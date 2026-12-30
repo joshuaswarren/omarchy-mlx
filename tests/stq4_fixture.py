@@ -76,6 +76,18 @@ def unpack_reference(words, suh, svh):
     return _hadamard(bank) * suh[:, :, None] * svh[:, None, :]
 
 
+def reference_gather_mm(x, bank, *, rhs_indices, sorted_indices=False):
+    """BF16 expert oracle for Inkling's two RHS-only gather shapes.
+
+    Upstream CPU GatherMM supports FP32 only. Select the expert matrices
+    explicitly, then let batched matmul broadcast over the top-k axis.
+    """
+    import mlx.core as mx
+
+    assert mx.default_device() == mx.cpu and bank.ndim == 3
+    return mx.matmul(x, mx.take(bank, rhs_indices, axis=0))
+
+
 def reference_decode(t, u, v, k, n, bits, table, *, out_dtype, stream):
     """Test-only replacement for the missing upstream CPU primitive."""
     import mlx.core as mx

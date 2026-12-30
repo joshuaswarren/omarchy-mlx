@@ -127,7 +127,7 @@ _exercise_installed({str(out)!r})
     quant = r['config']['layerwise']['quantization']
     assert quant['model.language_model.layers.0.mlp.experts.down_proj']['bits'] == 3
     assert quant['model.language_model.layers.11.mlp.experts.down_proj']['mode'] == 'pair1-w16-v1'
-    assert r['config']['target']['weight_dtype'].endswith('float32')
+    assert r['config']['target']['weight_dtype'].endswith('bfloat16')
     assert not r['valid_for_comparison'] and not r['passed']
 
 
@@ -141,10 +141,21 @@ def _exercise_installed(out):
     from mlx_lm.generate import generate_step
 
     from scripts import spec_quant_abba as bench
-    from tests.stq4_fixture import reference_decode
+    from tests.stq4_fixture import reference_decode, reference_gather_mm
 
     assert mx.default_device() == mx.cpu
+    # Validate both input layouts against the stock FP32 gather on small
+    # integer-valued data. All sums are exactly representable in BF16.
+    bank = mx.arange(24, dtype=mx.float32).reshape(3, 4, 2)
+    indices = mx.array([[[2, 0], [0, 1]]], dtype=mx.uint32)
+    for slots in (1, 2):
+        x = mx.arange(8 * slots, dtype=mx.float32).reshape(1, 2, slots, 1, 4) % 3
+        expected = mx.gather_mm(x, bank, rhs_indices=indices)
+        actual = reference_gather_mm(x.astype(mx.bfloat16), bank.astype(mx.bfloat16),
+                                     rhs_indices=indices)
+        assert actual.dtype == mx.bfloat16 and mx.array_equal(actual, expected)
     mx.fast.stq_decode = reference_decode
+    mx.gather_mm = reference_gather_mm
     build = bench.build_targets
     mixed = None
 

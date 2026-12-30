@@ -320,20 +320,21 @@ def benchmark(args):
     from mlx_lm.generate import generation_stream, stream_generate
     from mlx_lm.tokenizer_utils import TokenizerWrapper
 
-    # Upstream CPU GatherMM only implements float32. This explicit CI mode
-    # exercises the full loop but cannot produce a GPU benchmark result.
+    # The upstream CPU fixture supplies test-only STQ and GatherMM oracles.
+    # Neither can produce a qualifying GPU benchmark result.
     smoke = mx.default_device().type == mx.cpu
     if smoke and os.environ.get("MLX_TEST_UPSTREAM_CPU") != "1":
         print("GPU required (MLX_TEST_UPSTREAM_CPU=1 is for CI only)", file=sys.stderr)
         return 3
-    dtype = mx.float32 if smoke else mx.bfloat16
+    if smoke:
+        env["test_oracles"] = ["CPU PAIR1 inverse", "BF16 expert selection + batched matmul"]
     if not hasattr(mx.fast, "stq_decode"):
         print("Missing Vulkan stq_decode (CPU tests must install the fixture inverse)", file=sys.stderr)
         return 3
     tokenizer = make_tokenizer(TokenizerWrapper)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        target_a, target_b, layerwise = build_targets(args.seed, dtype, work)
+        target_a, target_b, layerwise = build_targets(args.seed, mx.bfloat16, work)
         text = target_a.args.text
         draft, draft_vocab = build_drafter(target_b, work)
         calls = count_draft_calls(draft)
