@@ -627,6 +627,28 @@ def test_select_cards_count_one_returns_the_first_external_card():
         bench_egpu_pool.select_cards(two, {"devices": data["devices"][:2]}, count=2)
 
 
+def test_pin_device_exports_the_selected_cards_backend_index():
+    # A real Card from select_cards: the index lives on card.device, not on the Card itself.
+    mx, data, _ = inventory()
+    (card,) = bench_egpu_pool.select_cards(mx, data, count=1)
+    with patch.dict(os.environ, {}, clear=True):
+        assert bench.pin_device(card) == 1 and os.environ[bench.DEVICE_INDEX_ENV] == "1"
+
+
+def test_reopen_smoke_addresses_the_card_by_backend_index(tmp_path):
+    mx, data, _ = inventory()
+    (card,) = bench_egpu_pool.select_cards(mx, data, count=1)
+    info = tmp_path / "mlx-omarchy-info"
+    with patch.object(bench, "command", return_value=f"{card.device.name}\nbuffer round trip: OK") as command:
+        assert bench.reopen_smoke(info, card)
+    assert command.call_args.args == (info, "--device", "1", "--trace-smoke")
+    with (
+        patch.object(bench, "command", return_value="buffer round trip: failed"),
+        pytest.raises(RuntimeError, match="GPU reopen failed"),
+    ):
+        bench.reopen_smoke(info, card)
+
+
 def test_server_log_tail_reads_the_end_and_survives_a_missing_file(tmp_path):
     log = tmp_path / "egpu-slots.server.log"
     log.write_text("".join(f"line {i}\n" for i in range(100)))

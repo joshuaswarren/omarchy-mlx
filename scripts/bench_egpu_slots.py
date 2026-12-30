@@ -271,6 +271,24 @@ def discover(info):
     return select_cards(mx, inventory, count=1)[0]
 
 
+def reopen_smoke(info, card):
+    """Fresh process, same pin: reopen the card by backend index and check the buffer round trip."""
+    smoke = command(info, "--device", str(card.device.index), "--trace-smoke")
+    if "buffer round trip: OK" not in smoke or card.device.name not in smoke:
+        raise RuntimeError("GPU reopen failed")
+    return smoke
+
+
+def pin_device(card):
+    """Export the selected card's backend index for the server process.
+
+    `Card` carries the index on its PoolDevice (`card.device.index`); the first hardware run
+    of this harness read `card.index` here and stopped before the server started.
+    """
+    os.environ[DEVICE_INDEX_ENV] = str(card.device.index)
+    return card.device.index
+
+
 def measure(port, sampler):
     """Cold wave, then warm-up plus timed rounds per level; bracket every level with a sample."""
     sampler.take()
@@ -298,7 +316,7 @@ def benchmark(model, output):
         raise RuntimeError("wheel lacks the device-index pin")
 
     card = discover(info)
-    os.environ[DEVICE_INDEX_ENV] = str(card.index)
+    pin_device(card)
     server_log = output.with_suffix(".server.log")
     argv = [
         sys.executable,
@@ -368,10 +386,7 @@ def benchmark(model, output):
     if discover(info) != card:
         raise RuntimeError("GPU inventory changed during the run")
     device["after_c"] = card.temperature()
-    # Fresh process, same pin: reopen the card and check the buffer round trip.
-    smoke = command(info, "--device", str(card.index), "--trace-smoke")
-    if "buffer round trip: OK" not in smoke or card.device.name not in smoke:
-        raise RuntimeError("GPU reopen failed")
+    reopen_smoke(info, card)
     device["reopen"] = True
     receipt["summary"] = gate.summarize(receipt)
     return receipt
