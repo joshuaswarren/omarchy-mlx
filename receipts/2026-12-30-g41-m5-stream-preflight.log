@@ -1,0 +1,22 @@
+G41 STREAM 5.10 (bench-4) — preflight only; no performance result
+omarchy-mlx 5297812a610e9f980fa62e208e94459892379428
+Mac Lab a4dad465fb9ff4572f5d8586186ed2598dfa86dd
+
+Apple M5 Max, Linux 7.3.0-k114c-ARCH-m5-3in1r2 aarch64
+uname -srm; cat /proc/device-tree/compatible | tr '\0' '\n'; cat /sys/devices/system/cpu/online
+Board apple,k114c, SoC apple,t6050, CPUs 0-17 online. Same boot across both checks.
+
+Read-only checks (UTC):
+cat /sys/class/backlight/apple-panel-bl/brightness /sys/class/backlight/apple-panel-bl/max_brightness
+cat /sys/class/drm/card*-eDP-*/enabled; cat /sys/class/drm/card*-DP-*/enabled | sort | uniq -c
+cat /sys/class/power_supply/macsmc-ac/online /sys/class/power_supply/macsmc-battery/status
+
+UTC       Internal panel   External enabled   AC   Battery
+14:06:05  725/1000         1                  1    Not charging
+14:15:30  229/1000         1                  1    Charging
+
+Capture not started: docs/parity-benchmark-runbooks.md requires an exclusive
+session, 500/1000 internal backlight, no external display and settled battery.
+No settings changed. No matched macOS 27.2.1 RAM capture was available to grade.
+STREAM Triad: not measured; no verdict against 98.8% of macOS Triad.
+STREAM Copy: not measured; no verdict against 98.8% of macOS Copy.
