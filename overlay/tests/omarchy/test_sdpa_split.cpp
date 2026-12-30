@@ -43,6 +43,14 @@ using namespace mlx::core;
 
 namespace {
 
+// Policy helpers cache getenv for one eval. A direct host assertion has
+// no graph eval between overrides, so advance this thread's epoch here.
+void set_policy_override(const char* name, const char* value = nullptr) {
+  int result = value ? setenv(name, value, 1) : unsetenv(name);
+  REQUIRE(result == 0);
+  omarchy::env_note_eval();
+}
+
 bool compute_available() {
   if (!gpu::is_available()) {
     printf("Skipping: no qualifying Vulkan device\n");
@@ -737,6 +745,7 @@ TEST_CASE("split-K decode SDPA default: the part rule and its key thresholds") {
 }
 
 TEST_CASE("fused bf16 decode SDPA: the part rule re-admits G17C after re-qualification") {
+  omarchy::env_note_eval();
   // The arm's bitwise-identity contract with the f32-score composition
   // was qualified on G13/G14/G15/G16 silicon. The first G17C run
   // (capsim m5-g17c, 2026-12-02) stored ~1.3e3 words different from
@@ -753,11 +762,11 @@ TEST_CASE("fused bf16 decode SDPA: the part rule re-admits G17C after re-qualifi
   CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M4 (G16G B0)"));
   CHECK(omarchy::sdpa_decode_bf16_fused_part(""));
   // Env override for re-qualification on the part.
-  setenv("MLX_OMARCHY_SDPA_BF16_FUSED_PART", "1", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_BF16_FUSED_PART", "1");
   CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M5 Max (G17C B1)"));
-  setenv("MLX_OMARCHY_SDPA_BF16_FUSED_PART", "0", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_BF16_FUSED_PART", "0");
   CHECK_FALSE(omarchy::sdpa_decode_bf16_fused_part("Apple M1 (G13G B1)"));
-  unsetenv("MLX_OMARCHY_SDPA_BF16_FUSED_PART");
+  set_policy_override("MLX_OMARCHY_SDPA_BF16_FUSED_PART");
 }
 
 TEST_CASE("split-K decode SDPA: the value-phase variant default is on up to a key limit on G14C, G13C and G16S and off on G13G") {
@@ -859,6 +868,7 @@ TEST_CASE("split-K decode SDPA: the width-256 value-phase variant needs group 4,
 }
 
 TEST_CASE("split-K decode SDPA: the M3 Pro (G15S) defaults and their variable overrides; the unlisted M3 (G15G) takes the newest-class defaults") {
+  omarchy::env_note_eval();
   const std::string m3pro = "Apple M3 Pro (G15S B1)";
   const std::string m3 = "Apple M3 (G15G B1)";
   CHECK(omarchy::sdpa_split_min_keys(m3pro) == 192);
@@ -889,25 +899,25 @@ TEST_CASE("split-K decode SDPA: the M3 Pro (G15S) defaults and their variable ov
                            "MLX_OMARCHY_SDPA_SPLIT_BK64_MAX_KEYS", "MLX_OMARCHY_SDPA_HD256_PV_LIMIT"}) {
     REQUIRE(std::getenv(name) == nullptr);
   }
-  setenv("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS", "4096", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS", "4096");
   CHECK(omarchy::sdpa_split_min_keys(m3pro) == 4096);
   CHECK(omarchy::sdpa_split_min_keys(m3) == 4096);
   CHECK(omarchy::sdpa_split_wide_min_keys(m3) == 4096);
   CHECK(omarchy::sdpa_split_wide_min_keys(m3pro) == 1408);
-  unsetenv("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS");
-  setenv("MLX_OMARCHY_SDPA_SPLIT_WIDE_MIN_KEYS", "0", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS");
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_WIDE_MIN_KEYS", "0");
   CHECK_FALSE(omarchy::sdpa_split_default(m3pro, 4096, 256));
   CHECK(omarchy::sdpa_split_default(m3pro, 4096, 128));
-  unsetenv("MLX_OMARCHY_SDPA_SPLIT_WIDE_MIN_KEYS");
-  setenv("MLX_OMARCHY_SDPA_SPLIT_PV_MAX_KEYS", "0", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_WIDE_MIN_KEYS");
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_PV_MAX_KEYS", "0");
   CHECK_FALSE(omarchy::sdpa_split_pv_default(m3pro, 320));
-  unsetenv("MLX_OMARCHY_SDPA_SPLIT_PV_MAX_KEYS");
-  setenv("MLX_OMARCHY_SDPA_SPLIT_BK64_MAX_KEYS", "0", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_PV_MAX_KEYS");
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_BK64_MAX_KEYS", "0");
   CHECK_FALSE(omarchy::sdpa_split_bk64_default(m3pro, 320));
-  unsetenv("MLX_OMARCHY_SDPA_SPLIT_BK64_MAX_KEYS");
-  setenv("MLX_OMARCHY_SDPA_HD256_PV_LIMIT", "0", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_BK64_MAX_KEYS");
+  set_policy_override("MLX_OMARCHY_SDPA_HD256_PV_LIMIT", "0");
   CHECK_FALSE(omarchy::sdpa_split_pv_wide(256, 4, 2, -1, 500, m3pro, 0, 8192, 256));
-  unsetenv("MLX_OMARCHY_SDPA_HD256_PV_LIMIT");
+  set_policy_override("MLX_OMARCHY_SDPA_HD256_PV_LIMIT");
   CHECK(omarchy::sdpa_split_pv_wide(256, 4, 2, -1, 500, m3pro, 0, 8192, 256));
 }
 
@@ -1253,7 +1263,7 @@ TEST_CASE("split-K P1KV: float64 accuracy gate and two-dispatch count across HD=
 }
 
 TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and single-dispatch count") {
-  unsetenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS");
+  set_policy_override("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS");
   CHECK(omarchy::sdpa_online_default("Apple M1 Max (G13C C0)", 512u, 128));
   CHECK(omarchy::sdpa_online_default("Apple M1 Max (G13C C0)", 2304u, 128));
   CHECK(!omarchy::sdpa_online_default("Apple M1 Max (G13C C0)", 2305u, 128));
@@ -1295,10 +1305,10 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   CHECK(omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 7959u, 256));
   CHECK(!omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 7960u, 256));
   // The environment cap overrides the part entry.
-  setenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS", "2048", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS", "2048");
   CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 2048u, 128));
   CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 2049u, 128));
-  unsetenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS");
+  set_policy_override("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS");
 
   if (!compute_available()) {
     return;
