@@ -42,7 +42,7 @@ def command(*args, timeout=30):
     return subprocess.check_output(args, text=True, timeout=timeout, stderr=subprocess.PIPE).strip()
 
 
-def snapshot(path):
+def snapshot(path, prompt=PROMPT):
     """Bind the local weights, tokenizer, and quantization settings, not a mutable hub ID."""
     config = json.loads((path / "config.json").read_text())
     quant = config.get("quantization") or config.get("quantization_config")
@@ -59,7 +59,7 @@ def snapshot(path):
         "model_type": config["model_type"],
         "model_sha256": digest(hashes),
         "quantization_sha256": digest(quant),
-        "prompt_sha256": digest(PROMPT),
+        "prompt_sha256": digest(prompt),
     }
 
 
@@ -117,8 +117,9 @@ class Card:
         }
 
 
-def select_cards(mx, inventory):
+def select_cards(mx, inventory, count=None):
     """Join on the PCI address, not the inventory position or a possibly shared name."""
+    count = max(WIDTHS) if count is None else count
     cards = []
     for device in enumerate_devices(mx):
         bus = device.pci_bus
@@ -146,9 +147,9 @@ def select_cards(mx, inventory):
             raise RuntimeError(f"backend and inventory disagree at index {device.index}")
         fields = ("device_name", "vendor_id", "device_id", "driver", "driver_info", "driver_version")
         cards.append(Card(device, bus, {k: info[k] for k in fields}))
-    cards = cards[: max(WIDTHS)]
-    if len({c.bus for c in cards}) != max(WIDTHS):
-        raise RuntimeError("three distinct external Vulkan GPUs are required")
+    cards = cards[:count]
+    if len({c.bus for c in cards}) != count:
+        raise RuntimeError(f"{count} distinct external Vulkan GPU(s) are required")
     return cards
 
 
