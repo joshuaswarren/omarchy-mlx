@@ -204,12 +204,26 @@ void main() {
     uint row = unit / params.matrix_n;
     uint unit_column = unit % params.matrix_n;
     uint group = unit_column / units_per_group;
-    float scale = LOAD_VALUE(
-        scales_data.values[params.rhs_offset + row * params.matrix_k +
-            group]);
-    float bias = LOAD_VALUE(
-        biases_data.values[params.aux_offset + row * params.matrix_k +
-            group]);
+    uint packed_address = params.lhs_offset + unit;
+    uint scale_address = params.rhs_offset + row * params.matrix_k + group;
+    uint bias_address = params.aux_offset + row * params.matrix_k + group;
+#ifdef KV_PAGES
+    // Logical rows are [B*H, pages, T]; each physical page is
+    // [B*H, T, D]. Code, scale and bias views have distinct pitches
+    // in elements but share the logical page number.
+    uint page_row = row / params.shape[0];
+    uint page = page_row % params.shape[1];
+    uint row_in_page = (page_row / params.shape[1]) * params.shape[0] +
+        row % params.shape[0];
+    packed_address = params.lhs_offset + page * params.in_strides[0] +
+        row_in_page * params.matrix_n + unit_column;
+    scale_address = params.rhs_offset + page * params.in_strides[1] +
+        row_in_page * params.matrix_k + group;
+    bias_address = params.aux_offset + page * params.in_strides[2] +
+        row_in_page * params.matrix_k + group;
+#endif
+    float scale = LOAD_VALUE(scales_data.values[scale_address]);
+    float bias = LOAD_VALUE(biases_data.values[bias_address]);
     uint value_base = params.output_offset + unit * pack_factor;
     if (is_byte_bits == 1u) {
       // Byte pack: pull the pack's bytes with the constant-shift select
@@ -274,7 +288,7 @@ void main() {
             scale * float((c2 >> 2) & 0x3fu) + bias);
       }
     } else {
-      uint word = input_w.values[params.lhs_offset + unit];
+      uint word = input_w.values[packed_address];
       for (uint lane = 0u; lane < pack_factor; ++lane) {
         uint q = (word >> (lane * bits)) & value_mask;
         output_data.values[value_base + lane] =

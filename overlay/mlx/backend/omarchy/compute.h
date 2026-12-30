@@ -3411,6 +3411,7 @@ enum class ComputeKernel : uint16_t {
   GatedDeltaProductWyPrepK64BF16,
   GatedDeltaProductWyScanK64BF16,
   GatedDeltaProductWyOutK64BF16,
+  DequantKvPagesBF16,
   Count,
 };
 
