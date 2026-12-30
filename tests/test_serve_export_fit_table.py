@@ -62,6 +62,22 @@ def test_export_finds_a_fit_after_the_prefill_step_shrinks():
     assert _fit_cell(entry, 8)["max_context"] == 32769
 
 
+def test_export_treats_measured_context_tiers_independently():
+    from mlx_omarchy_serve.export_fit_table import _fit_cell
+
+    entry = {"id": "chat", "serve": None, "context": {"max_tokens": 32768},
+             "capability": {"min_mem_gib": None},
+             "memory": {"weights_bytes": budget.GiB, "kv_bytes_per_token": 32768},
+             "extension": {"backend_context_peak_bytes": 18 * budget.GiB,
+                           "backend_context_peak_bytes_by_tokens": {
+                               "8192": 12 * budget.GiB, "16384": 8 * budget.GiB}}}
+    assert _fit_cell(entry, 8)["max_context"] == 4096
+    cell = _fit_cell(entry, 10)
+    assert cell["max_context"] == 16384
+    assert cell["peak_estimate_bytes"] == 18 * budget.GiB
+    assert _fit_cell(entry, 20)["fits"]
+
+
 def test_export_is_json_serializable_and_sanitized():
     table = build_fit_table()
     text = json.dumps(table)
