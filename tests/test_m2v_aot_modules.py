@@ -59,12 +59,14 @@ def group_op_capability(opcode):
 
 
 CAPABILITIES = {
-    1: "Shader", 9: "Float16", 10: "Float64", 11: "Int64", 22: "Int16",
+    1: "Shader", 9: "Float16", 10: "Float64", 11: "Int64", 12: "Int64Atomics",
+    22: "Int16",
     39: "Int8", 61: "GroupNonUniform", 62: "GroupNonUniformVote",
     63: "GroupNonUniformArithmetic", 64: "GroupNonUniformBallot",
     65: "GroupNonUniformShuffle", 66: "GroupNonUniformShuffleRelative",
     4441: "VariablePointersStorageBuffer", 4442: "VariablePointers",
     5345: "VulkanMemoryModel", 6022: "CooperativeMatrixKHR",
+    6033: "AtomicFloat32AddEXT",
 }
 # The device features a module needs enabled for each capability it declares
 # (Vulkan specification, SPIR-V capabilities table). Subgroup operations are
@@ -81,6 +83,10 @@ CAPABILITY_FEATURES = {
     "VariablePointers": ("variablePointers",),
     "VulkanMemoryModel": ("vulkanMemoryModel",),
     "CooperativeMatrixKHR": ("cooperativeMatrix",),
+    # The record does not say which storage class an atomic touches, matching
+    # m2v_route.cpp: both bits are needed so either class is legal.
+    "Int64Atomics": ("shaderBufferInt64Atomics", "shaderSharedInt64Atomics"),
+    "AtomicFloat32AddEXT": ("shaderBufferFloat32AtomicAdd", "shaderSharedFloat32AtomicAdd"),
 }
 # A storage buffer whose elements are this wide needs this feature as well
 # (VUID-RuntimeSpirv-storageBuffer8BitAccess-06328 and its 16-bit twin).

@@ -88,6 +88,18 @@ TEST_CASE("cooperative-matrix name on any-shape only") {
   CHECK(!has(names, "VK_KHR_shader_bfloat16"));
 }
 
+TEST_CASE("atomic float extension on the shared-memory bit alone") {
+  // A device with only shaderSharedFloat32AtomicAdd still needs
+  // VK_EXT_shader_atomic_float enabled or the feature chain is invalid.
+  omarchy::DeviceExtInput in;
+  in.shader_shared_float32_atomic_add = true;
+  auto names = omarchy::device_extension_names(in, false, false);
+  CHECK(count(names, "VK_EXT_shader_atomic_float") == 1);
+  in.shader_atomic_float_add = true;
+  auto both = omarchy::device_extension_names(in, false, false);
+  CHECK(count(both, "VK_EXT_shader_atomic_float") == 1);
+}
+
 TEST_CASE("memory priority and pageable enable as a pair only") {
   auto in = full_caps();
   in.shader_atomic_float_add = false;
