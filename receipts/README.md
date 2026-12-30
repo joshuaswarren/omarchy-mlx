@@ -926,5 +926,6 @@ see docs for the repo's receipt standard.
 - [2026-12-29-nax-ane-ci-receipt](2026-12-29-nax-ane-ci-receipt/) — MLX/NAX + ANE decode/prefill receipt in CI: assembler, gate (exit 2 receipt missing, 3 malformed, 4 ANE not default-enabled) and the synthetic self-test receipt
 - [r98-kv-footprint](r98-kv-footprint/) — R98: KV-cache memory footprint per ctx, Qwen3-4B-Instruct-2507-4bit
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05
+- [2026-12-23-g13c-resnorm-5120](2026-12-23-g13c-resnorm-5120/) — M1 Max (G13C): Q4 GEMV + RMSNorm in one dispatch at width 5120 (Qwen3.8-27B); draft, order of additions checked on CPU, not run on the GPU yet
 - [2026-12-28-g27-hybrid-offload-kv-budget](2026-12-28-g27-hybrid-offload-kv-budget.md) — G27: hybrid weight offload + VRAM KV context cap (software legs; 6 GB card leg blocked by no DRM driver)
 - [2026-12-30-g25-moe-expert-placement](2026-12-30-g25-moe-expert-placement/) — G25: VRAM/RAM expert placement for MoE — planner, banked loader and materializer verified on the CPU wheel (bit-exact, both series); on the 64 GB M1 Max host the Apple GPU reports one unified 31.14 GiB heap (the 23.66/46.71 GiB pair is the B60 eGPU's), 185 tensors placed in the B60's device-local heap with the first cold bank refused by the reserve; 95B leg not run

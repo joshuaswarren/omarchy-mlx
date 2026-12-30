@@ -63,7 +63,7 @@
     }
   ],
   "source_sha256": {
-    "overlay/mlx/backend/omarchy/device.h": "b0f07d98cd43645b6a06135cd7969ab8aa7b5419f8434a0cc7b5791d1f450ceb",
+    "overlay/mlx/backend/omarchy/device.h": "5fe037888efa2e2976c8918da04e9312fa6906b942970316546f66ad8f6337a8",
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_kvarn_k4v2.comp": "e50b687c944adff138804511dee2261542710f75d7ba95b5d3fe0035121b4bd4",
     "overlay/tests/omarchy/test_sdpa_decode_fused.cpp": "470e9bad3ec2007d10556b78faa59049399446b1237e7ca41049fd0f6003d01a"
   },

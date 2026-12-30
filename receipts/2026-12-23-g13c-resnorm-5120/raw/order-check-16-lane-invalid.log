@@ -1,0 +1,39 @@
+start 2026-12-23T21:46:42Z load 3.00 2.93 2.19 vulkan-swrast 1:26.2.4-1
+device: llvmpipe (LLVM 23.1.1, 1024 bits) driver 0x6802004 | N=5120 K=512
+DIFF t32u seed 0 norm[0] 4054 vs 4052
+DIFF t32m seed 0 norm[0] 4054 vs 4052
+DIFF t16u seed 0 norm[0] 4054 vs 4052
+DIFF t16m seed 0 norm[0] 4054 vs 4052
+BITS g32      N=5120 K=512: gemv 0 sum 0 norm 0 of 51200 each differ, in 0 of 10 seeds; dead-output run 0
+BITS g16      N=5120 K=512: gemv 0 sum 0 norm 0 of 51200 each differ, in 0 of 10 seeds; dead-output run 0
+BITS g8       N=5120 K=512: gemv 0 sum 0 norm 0 of 51200 each differ, in 0 of 10 seeds; dead-output run 0
+BITS t32u     N=5120 K=512: gemv 0 sum 0 norm 35838 of 51200 each differ, in 8 of 10 seeds; dead-output run 35838
+BITS t32m     N=5120 K=512: gemv 0 sum 0 norm 35838 of 51200 each differ, in 8 of 10 seeds; dead-output run 35838
+BITS t16u     N=5120 K=512: gemv 0 sum 0 norm 35838 of 51200 each differ, in 8 of 10 seeds; dead-output run 35838
+BITS t16m     N=5120 K=512: gemv 0 sum 0 norm 35838 of 51200 each differ, in 8 of 10 seeds; dead-output run 35838
+CLASS g32      differing seeds by class 0-9: 0 0 0 0 0 0 0 0 0 0
+CLASS g16      differing seeds by class 0-9: 0 0 0 0 0 0 0 0 0 0
+CLASS g8       differing seeds by class 0-9: 0 0 0 0 0 0 0 0 0 0
+CLASS t32u     differing seeds by class 0-9: 1 1 1 1 1 1 0 0 1 1
+CLASS t32m     differing seeds by class 0-9: 1 1 1 1 1 1 0 0 1 1
+CLASS t16u     differing seeds by class 0-9: 1 1 1 1 1 1 0 0 1 1
+CLASS t16m     differing seeds by class 0-9: 1 1 1 1 1 1 0 0 1 1
+REF inf/nan norm elements 5121
+DONE
+rc=0
+device: llvmpipe (LLVM 23.1.1, 1024 bits) driver 0x6802004 | N=5120 K=512
+DIFF bad_lane seed 0 norm[0] 4054 vs 4052
+DIFF bad_tree seed 0 norm[0] 4054 vs 4052
+DIFF bad_mean seed 0 norm[0] 4054 vs 4052
+BITS g32      N=5120 K=512: gemv 0 sum 0 norm 0 of 51200 each differ, in 0 of 10 seeds; dead-output run 0
+BITS bad_lane N=5120 K=512: gemv 0 sum 0 norm 35838 of 51200 each differ, in 8 of 10 seeds; dead-output run 35838
+BITS bad_tree N=5120 K=512: gemv 0 sum 0 norm 35838 of 51200 each differ, in 8 of 10 seeds; dead-output run 35838
+BITS bad_mean N=5120 K=512: gemv 0 sum 0 norm 35838 of 51200 each differ, in 8 of 10 seeds; dead-output run 35838
+CLASS g32      differing seeds by class 0-9: 0 0 0 0 0 0 0 0 0 0
+CLASS bad_lane differing seeds by class 0-9: 1 1 1 1 1 1 0 0 1 1
+CLASS bad_tree differing seeds by class 0-9: 1 1 1 1 1 1 0 0 1 1
+CLASS bad_mean differing seeds by class 0-9: 1 1 1 1 1 1 0 0 1 1
+REF inf/nan norm elements 5121
+DONE
+rc=0
+end 2026-12-23T21:46:48Z load 3.33 3.00 2.21

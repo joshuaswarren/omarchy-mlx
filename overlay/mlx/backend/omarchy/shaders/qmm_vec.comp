@@ -141,6 +141,9 @@ float safe_tanh(float x) {
 // load-bearing part of this codepath.
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#if defined(QMM_RESNORM_D5120)
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
 #endif
 #include "omarchy_half.h"
 #if defined(QMM_VEC_ROPE_EPI)
@@ -617,6 +620,9 @@ shared float s_resnorm_partial[8u];
 // 256-entry halving tree for the fast_norm.comp bit-exact epilogue
 // (flag bit 26): widths the Apple kernel would not serve standalone.
 shared float s_resnorm_fn[256u];
+#if defined(QMM_RESNORM_D5120)
+shared uvec4 s_resnorm_row[640u];
+#endif
 #elif defined(QMM_VEC_SWIGLU)
 // Dedicated 1-pass interleaved SwiGLU decode kernel (gate + up sharing one X
 // stream per K step, 8 bindings total). Bit-identical to QMM_VEC_MULTI's
@@ -3081,7 +3087,7 @@ void main() {
   }
   if (lane_in_slot == 0u) {
 #if defined(QMM_RESNORM_PACK32) && (ROWS_PER_SLOT == 2)
-    // Host guarantees n in {2048, 4096} (even); checking column + 1u < n
+    // Host guarantees n in {2048, 4096, 5120} (even); checking column + 1u < n
     // keeps the packed 2-bf16 store strictly in-bounds even if odd n arrived.
     if (column + 1u < n) {
       uint c2 = column >> 1u;
@@ -3156,6 +3162,62 @@ void main() {
   // Bit-identical to fast_norm_apple.comp on the 256-thread path; when
   // QMM_RESNORM_D4096_512T is enabled, uses its own 16-subgroup (512t x 8-elem)
   // reduction tree (cf. fast_norm_apple.comp:15-16). Barriers are workgroup-uniform.
+#if defined(QMM_RESNORM_D5120)
+  // row_length == 5120 (host gate). The standalone norm at this width is
+  // fast_norm.comp: lane l of 256 sums the squares of elements l, l + 256, ...
+  // and a halving tree adds the lanes. Same additions here, in the same order,
+  // with one uvec4 load per eight elements and two barriers instead of nine:
+  // the tree's strides 128, 64 and 32 join subgroups, so every lane reads its
+  // eight partials from shared memory; strides 16 to 1 stay inside a subgroup.
+  {
+    const uint wg_lanes = COLUMNS_PER_GROUP / uint(ROWS_PER_SLOT) * LANES;
+    uint nw_base = params.rhs_offset >> 3u;
+    for (uint q = lane; q < 640u; q += wg_lanes) {
+      s_resnorm_row[q] = sum0_v4.values[q];
+    }
+    barrier();
+    if (lane < 256u) {
+      for (uint j = 0u; j < 20u; ++j) {
+        uint w = s_resnorm_row[(lane >> 3u) + 32u * j][(lane >> 1u) & 3u];
+        float xv = uintBitsToFloat(
+            (lane & 1u) != 0u ? w & 0xFFFF0000u : w << 16u);
+        reg_sq += xv * xv;
+      }
+      s_resnorm_fn[lane] = reg_sq;
+    }
+    barrier();
+    #define RN5120_PART(k) s_resnorm_fn[sub_lane + 32u * k]
+    precise float total_sq =
+        ((RN5120_PART(0u) + RN5120_PART(4u)) +
+         (RN5120_PART(2u) + RN5120_PART(6u))) +
+        ((RN5120_PART(1u) + RN5120_PART(5u)) +
+         (RN5120_PART(3u) + RN5120_PART(7u)));
+    #undef RN5120_PART
+    total_sq += subgroupShuffleXor(total_sq, 16u);
+    total_sq += subgroupShuffleXor(total_sq, 8u);
+    total_sq += subgroupShuffleXor(total_sq, 4u);
+    total_sq += subgroupShuffleXor(total_sq, 2u);
+    total_sq += subgroupShuffleXor(total_sq, 1u);
+    float mean_square = total_sq / float(row_length);
+    float norm = inversesqrt(mean_square + eps);
+    #define RN5120_PAIR(s, w) \
+      (uint(STORE_VALUE(uintBitsToFloat((s) << 16u) * norm * \
+                        uintBitsToFloat((w) << 16u))) | \
+       (uint(STORE_VALUE(uintBitsToFloat((s) & 0xFFFF0000u) * norm * \
+                         uintBitsToFloat((w) & 0xFFFF0000u))) << 16u))
+    for (uint q = lane; q < 640u; q += wg_lanes) {
+      uvec4 sv = s_resnorm_row[q];
+      uvec4 wv = norm_weight_v4.values[nw_base + q];
+      norm_output_v4.values[q] = uvec4(
+          RN5120_PAIR(sv.x, wv.x),
+          RN5120_PAIR(sv.y, wv.y),
+          RN5120_PAIR(sv.z, wv.z),
+          RN5120_PAIR(sv.w, wv.w));
+    }
+    #undef RN5120_PAIR
+    return;
+  }
+#else
 #if defined(QMM_RESNORM_D2048)
   if (row_length == 2048u &&
       params.lhs_size != 1u && (params.rhs_offset & 7u) == 0u) {
@@ -3360,6 +3422,7 @@ void main() {
       return;
     }
   }
+#endif
 #endif
 #if defined(QMM_RESNORM_VEC)
   if (reg_path) {
