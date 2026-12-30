@@ -4,8 +4,10 @@
 """Live MoE decode benchmark: TTFT, decode tok/s, peak unified memory,
 and tool-call pass rate, in one JSON receipt.
 
-One run builds a sparse MoE fixture (by default 32 routed experts, top-4,
-see moe_fixture.py), warms it up, then measures:
+By default the run builds a sparse fixture (32 experts, top-4). With
+--checkpoint DIR it verifies and loads the Qwen3.5-122B OptiQ text
+checkpoint and scores greedy tool calls without a logits processor.
+Both runs measure:
 
   ttft_ms            time to the first materialized token, prompt
                      processing included (median over --rounds).
@@ -69,6 +71,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent.parent / "scripts"))
 
+import moe_checkpoint as cp  # noqa: E402
 import moe_fixture as fx  # noqa: E402
 
 SCHEMA = "moe-decode-bench/1"
@@ -157,7 +160,7 @@ def measure_decode(generate_step: Callable, mx_mod: Any, model: Any,
                    prompt_ids: Sequence[int], n_tokens: int, *,
                    sampler: Callable | None = None,
                    logits_processors: list | None = None,
-                   eos_id: int | None = None) -> DecodeRun:
+                   eos_id: int | set[int] | None = None) -> DecodeRun:
     """Run one decode through mlx_lm's generate_step and time it.
 
     TTFT spans creating the iterator to the first token in hand (prompt
@@ -166,7 +169,9 @@ def measure_decode(generate_step: Callable, mx_mod: Any, model: Any,
     """
     if n_tokens < 2:
         raise ValueError("n_tokens must be >= 2: a decode rate needs one inter-token gap")
-    cache = model.make_prompt_cache()
+    # Native mlx-lm models let generate_step construct their own cache.
+    cache = model.make_prompt_cache() if hasattr(model, "make_prompt_cache") else None
+    stops = {eos_id} if isinstance(eos_id, int) else eos_id or set()
     t0 = time.perf_counter()
     it = generate_step(mx_mod.array(list(prompt_ids)), model, max_tokens=n_tokens,
                        sampler=sampler, logits_processors=logits_processors,
@@ -177,6 +182,8 @@ def measure_decode(generate_step: Callable, mx_mod: Any, model: Any,
         tok = int(tok)
     ttft_s = time.perf_counter() - t0
     ids = [tok]
+    if tok in stops:
+        return DecodeRun(ttft_s, 0.0, 1, ids)
     t1 = time.perf_counter()
     for item in it:
         tok = item[0]
@@ -184,7 +191,7 @@ def measure_decode(generate_step: Callable, mx_mod: Any, model: Any,
             mx_mod.eval(tok)
             tok = int(tok)
         ids.append(tok)
-        if eos_id is not None and tok == eos_id:
+        if tok in stops:
             break
         if len(ids) >= n_tokens:
             break
@@ -233,50 +240,52 @@ def _require_pinned(run: DecodeRun, n_tokens: int, phase: str) -> None:
         raise SystemExit(1)
 
 
+def _scripted_call(measure, tokenizer, messages, case, processor_factory):
+    prompt = tokenizer.apply_chat_template(messages, tools=case.tools, add_generation_prompt=True)
+    prompt_ids = tokenizer.encode(prompt)
+    script = tokenizer.encode(fx.tool_call_text(case.name, case.arguments)) + [tokenizer.eos_token_id]
+    processor = processor_factory(script, len(prompt_ids), vocab=tokenizer.vocab_size)
+    run = measure(prompt_ids, len(script), logits_processors=[processor], eos_id=tokenizer.eos_token_id)
+    text = tokenizer.decode(run.ids)
+    violations = [] if run.ids == script else ["scripted ids diverged"]
+    parsed = fx.parse_tool_call(text)
+    if parsed is None:
+        violations.append("no well-formed tool_call body")
+    else:
+        violations.extend(fx.validate_tool_call(parsed, case.tools))
+    return prompt_ids, run, text, violations, {}
+
+
 def run_tool_leg(measure: Callable[..., DecodeRun], tokenizer: Any,
                  cases: Sequence[fx.ToolCase],
-                 processor_factory: Callable = fx.scripted_logits_processor
+                 processor_factory: Callable | None = fx.scripted_logits_processor
                  ) -> dict[str, Any]:
-    """Each case: live constrained decode -> parse -> schema validation.
-
-    ``processor_factory(script, prompt_len, vocab=)`` returns the logits
-    processor that pins the selection; the live path uses
-    moe_fixture.scripted_logits_processor, the self-test a stub.
-    """
+    """Only the random fixture uses a processor to force a known answer."""
     results = []
     for case in cases:
         messages = [{"role": "system", "content": "You call tools exactly as specified."},
                     {"role": "user", "content": case.user_text}]
-        prompt = tokenizer.apply_chat_template(messages, tools=case.tools,
-                                               add_generation_prompt=True)
-        prompt_ids = tokenizer.encode(prompt)
-        script_text = fx.tool_call_text(case.name, case.arguments)
-        script = tokenizer.encode(script_text) + [tokenizer.eos_token_id]
-        processor = processor_factory(script, len(prompt_ids), vocab=tokenizer.vocab_size)
-        run = measure(prompt_ids, len(script), logits_processors=[processor],
-                      eos_id=tokenizer.eos_token_id)
-        text = tokenizer.decode(run.ids)
-        violations: list[str] = []
-        if run.ids != script:
-            violations.append("scripted ids diverged")
-        parsed = fx.parse_tool_call(text)
-        if parsed is None:
-            violations.append("no well-formed tool_call body")
+        if processor_factory is None:
+            prompt_ids, run, text, violations, extra = cp.decode_call(measure, tokenizer, messages, case)
         else:
-            violations.extend(fx.validate_tool_call(parsed, case.tools))
+            prompt_ids, run, text, violations, extra = _scripted_call(
+                measure, tokenizer, messages, case, processor_factory)
         results.append({
+            **extra,
             "tool": case.name, "pass": not violations, "violations": violations,
             "tokens": run.n_tokens, "prompt_tokens": len(prompt_ids),
             "ttft_ms": round(run.ttft_s * 1000, 4),
             "decode_tok_s": (round(run.decode_tok_s, 4)
                              if run.decode_tok_s is not None else None),
             "ids_sha256": ids_digest(run.ids),
+            "prompt_sha256": ids_digest(prompt_ids),
             "text": text,
         })
     passed = sum(1 for r in results if r["pass"])
     return {"passed": passed, "total": len(results),
             "pass_rate": pass_rate(passed, len(results)), "cases": results,
-            "parser": TOOL_PARSER}
+            "parser": cp.PARSER if processor_factory is None else TOOL_PARSER,
+            "decoding": "greedy" if processor_factory is None else "scripted"}
 
 
 def perf_prompt_ids(tokenizer: Any, text: str, n_tokens: int) -> list[int]:
@@ -348,15 +357,11 @@ def env_block(mx_mod: Any, system: str | None = None) -> dict[str, Any]:
 
 def provenance_block() -> dict[str, Any]:
     """Loaded-binary identity and harness commit (mlx_provenance)."""
-    import importlib.metadata as im  # noqa: PLC0415
-    from mlx_provenance import harness_commit, installed_provenance  # noqa: PLC0415
+    from mlx_provenance import harness_commit, installed_provenance, native_provenance
 
-    dist = "mlx-omarchy"
-    try:
-        im.distribution(dist)
-    except im.PackageNotFoundError:
-        dist = "mlx"
-    prov = installed_provenance(dist_name=dist)
+    prov = installed_provenance()
+    if prov["verified"] == "no-metadata":
+        prov = native_provenance(upstream_cpu=sys.platform == "linux")
     return {**{k: prov.get(k) for k in ("dist", "dist_version", "mx_version",
                                         "verified", "mismatch", "files")},
             "harness_commit": harness_commit()}
@@ -385,10 +390,10 @@ def build_receipt(*, perf: dict[str, Any], tools: dict[str, Any], memory: dict[s
         "decode_digest": perf["decode_digest"],
         "ids_sha256": perf["ids_sha256"], "first_ids": perf["first_ids"],
         "tool_calls": {"passed": tools["passed"], "total": tools["total"],
-                       "parser": tools["parser"],
+                       "parser": tools["parser"], "decoding": tools["decoding"],
                        "cases": [{k: c[k] for k in ("tool", "pass", "violations", "tokens",
-                                                    "prompt_tokens", "ttft_ms",
-                                                    "decode_tok_s", "ids_sha256")}
+                                                    "prompt_tokens", "ttft_ms", "decode_tok_s",
+                                                    "ids_sha256", "prompt_sha256", "call") if k in c}
                                  for c in tools["cases"]]},
         "memory": memory, "fixture": fixture, "prompt": prompt,
         "provenance": provenance, "env": env,
@@ -717,7 +722,7 @@ def _live(args: argparse.Namespace) -> int:
         print(f"REFUSING TO EMIT NUMBERS: {exc}", file=sys.stderr)
         return 3
     print(provenance_line(prov))
-    if prov["verified"] == "mismatch":
+    if prov["verified"] == "mismatch" or (args.checkpoint and prov["verified"] == "unverified"):
         print(f"REFUSING TO EMIT NUMBERS: {prov['mismatch']}", file=sys.stderr)
         return 3
     if prov["verified"] == "no-mlx":
@@ -735,14 +740,6 @@ def _live(args: argparse.Namespace) -> int:
               "Silicon (" + "; ".join(reasons) + ")", file=sys.stderr)
         return 5
 
-    cfg = fx.FixtureConfig(experts=args.experts, top_k=args.top_k,
-                           layers=args.layers, dim=args.dim, heads=args.heads,
-                           kv_heads=args.kv_heads, ffn=args.ffn, seed=args.seed)
-    try:
-        cfg.validate()
-    except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 2
     if args.tokens < 2:
         print("ERROR: --tokens must be >= 2", file=sys.stderr)
         return 2
@@ -751,19 +748,28 @@ def _live(args: argparse.Namespace) -> int:
         print("ERROR: --tool-cases must be >= 1", file=sys.stderr)
         return 2
 
-    print(f"fixture: {cfg.experts} experts top-{cfg.top_k}, {cfg.layers} layers, "
-          f"dim {cfg.dim}, {cfg.n_params} params, seed {cfg.seed}")
     try:
-        model = fx.build_model(cfg)
+        if args.checkpoint:
+            model, tokenizer, identity = cp.load_checkpoint(args.checkpoint)
+        else:
+            cfg = fx.FixtureConfig(experts=args.experts, top_k=args.top_k,
+                                   layers=args.layers, dim=args.dim, heads=args.heads,
+                                   kv_heads=args.kv_heads, ffn=args.ffn, seed=args.seed)
+            cfg.validate()
+            model = fx.build_model(cfg)
+            tokenizer, identity = fx.ByteTokenizer(), fx.fixture_identity(cfg)
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     except Exception as exc:  # noqa: BLE001
         if is_memory_error(exc):
-            print(f"REFUSING TO EMIT NUMBERS: fixture build OOM ({exc})", file=sys.stderr)
+            print(f"REFUSING TO EMIT NUMBERS: model load OOM ({exc})", file=sys.stderr)
             return 4
         raise
-    tokenizer = fx.ByteTokenizer()
+    print("model:", identity)
     prompt_text = tokenizer.apply_chat_template(
         [{"role": "system", "content": args.system},
-         {"role": "user", "content": args.prompt}])
+         {"role": "user", "content": args.prompt}], tokenize=False, add_generation_prompt=True)
     prompt_ids = perf_prompt_ids(tokenizer, prompt_text, args.prompt_tokens)
     mx.eval(model.parameters())
 
@@ -778,7 +784,8 @@ def _live(args: argparse.Namespace) -> int:
         mx.clear_cache()
         perf = run_perf_leg(measure, prompt_ids, args.tokens, args.warmup, args.rounds)
         print(f"tool leg: {len(cases)} cases")
-        tools = run_tool_leg(measure, tokenizer, cases)
+        tools = run_tool_leg(measure, tokenizer, cases,
+                             processor_factory=None if args.checkpoint else fx.scripted_logits_processor)
         mx.eval(mx.zeros(1))
         peak_vram = int(mx.get_peak_memory())
     except Exception as exc:  # noqa: BLE001
@@ -791,10 +798,12 @@ def _live(args: argparse.Namespace) -> int:
     memory = {"peak_vram_bytes": peak_vram, "peak_ram_bytes": peak_ram,
               "vram_metric": "mx.get_peak_memory (peak over the whole run)",
               "ram_metric": "getrusage ru_maxrss (process peak resident set)",
-              "note": ("on Apple Silicon both draw from one unified memory pool; "
+              "note": ("CPU oracle: peak_vram_bytes is MLX allocator memory, not GPU memory"
+                       if mx.default_device() == mx.cpu else
+                       "on Apple Silicon both draw from one unified memory pool; "
                        "they overlap and are not additive")}
     receipt = build_receipt(
-        perf=perf, tools=tools, memory=memory, fixture=fx.fixture_identity(cfg),
+        perf=perf, tools=tools, memory=memory, fixture=identity,
         prompt={"tokens": len(prompt_ids), "sha256": ids_digest(prompt_ids),
                 "text_sha256": hashlib.sha256(prompt_text.encode()).hexdigest()},
         provenance=prov, env=env)
@@ -827,6 +836,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if "--self-test" in argv:
         return self_test()
     ap = argparse.ArgumentParser(prog=ENGINE, description=__doc__.split("\n\n")[0])
+    ap.add_argument("--checkpoint", type=Path, help=f"local {cp.MODEL} snapshot at {cp.REVISION}")
     ap.add_argument("--experts", type=int, default=32, help="routed experts per block")
     ap.add_argument("--top-k", type=int, default=4, help="experts per token")
     ap.add_argument("--layers", type=int, default=2)

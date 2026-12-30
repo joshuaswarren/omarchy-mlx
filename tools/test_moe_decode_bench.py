@@ -18,6 +18,7 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -231,6 +232,12 @@ def test_measure_decode_stops_at_eos():
     assert run.ids == [10, 11, 12, fx.EOS_ID]
 
 
+def test_native_model_stops_even_on_first_eos():
+    run = mdb.measure_decode(_stub_generate_step, _StubMX(), object(), [42], 6,
+                             eos_id={41, 42})
+    assert run.ids == [42] and run.decode_tok_s is None
+
+
 def test_run_perf_leg_refuses_a_short_generation():
     def short(prompt_ids, n_tokens, **_):
         return mdb.DecodeRun(ttft_s=0.0, decode_s=0.0, n_tokens=n_tokens - 1, ids=[1])
@@ -288,6 +295,77 @@ def test_run_tool_leg_counts_passes_and_names_violations():
 
     empty = mdb.run_tool_leg(_stub_measure(), tok, [], processor_factory=_stub_processor_factory)
     assert empty["pass_rate"] is None and empty["total"] == 0
+
+
+def test_checkpoint_scores_unforced_calls_including_failed_generations():
+    cases = fx.default_tool_cases()
+    # Correct, wrong offered tool, malformed, duplicate.
+    bodies = ["weather", "weather", "bad", "weather"]
+    calls = [f"<tool_call><function={body}></function></tool_call>" for body in bodies]
+    calls[-1] *= 2
+
+    class Tokenizer:
+        eos_token_ids = {42}
+
+        def apply_chat_template(self, messages, *, tools, add_generation_prompt, enable_thinking):
+            assert tools[0]["function"]["name"] == "get_weather"
+            assert add_generation_prompt and not enable_thinking
+            return [len(messages[-1]["content"])]
+
+        def tool_parser(self, body, tools):
+            if body == "<function=bad></function>":
+                raise ValueError("malformed")
+            return {"name": "get_weather", "arguments": cases[0].arguments}
+
+        def decode(self, ids):
+            return calls[ids[0]]
+
+    def measure(prompt, limit, *, eos_id):
+        # No sampler, scripted ids or logits_processors accepted.
+        assert eos_id == {42} and limit == 128
+        i = next(indices)
+        return mdb.DecodeRun(0.1, 0.2, 2, [i, 42])
+
+    indices = iter(range(4))
+    tools = mdb.run_tool_leg(measure, Tokenizer(), cases, processor_factory=None)
+    assert tools["pass_rate"] == 0.25
+    assert [c["pass"] for c in tools["cases"]] == [True, False, False, False]
+    assert tools["cases"][0]["call"]["arguments"] == cases[0].arguments
+    assert all(c["violations"] for c in tools["cases"][1:])
+
+
+def test_checkpoint_measures_only_routed_expert_precision(tmp_path):
+    import moe_checkpoint as cp
+
+    q2, q4 = SimpleNamespace(bits=2), SimpleNamespace(bits=4)
+    bank = SimpleNamespace(gate_proj=q2, up_proj=q2, down_proj=q4)
+    mlp = SimpleNamespace(num_experts=256, top_k=8, switch_mlp=bank, shared_expert=q4)
+    model = SimpleNamespace(layers=[SimpleNamespace(mlp=mlp)])
+    identity = cp.identity(model, 122_000_000_000)
+    assert identity["expert_bank_bits"] == {"2": 2, "4": 1}
+    assert identity["experts"] == 256 and identity["top_k"] == 8
+    with pytest.raises(ValueError, match="95B"):
+        cp.identity(model, 35_000_000_000)
+    bank.down_proj = q2
+    with pytest.raises(ValueError, match="mixed"):
+        cp.identity(model, 122_000_000_000)
+    bank.down_proj = q4
+    mlp.top_k = mlp.num_experts
+    with pytest.raises(ValueError, match="sparse"):
+        cp.identity(model, 122_000_000_000)
+    with pytest.raises(ValueError, match="checkpoint"):
+        cp.load_checkpoint(tmp_path)
+
+
+def test_checkpoint_grades_schema_and_requested_values():
+    import moe_checkpoint as cp
+
+    weather, timer, search, _ = fx.default_tool_cases()
+    assert cp.violations({"name": timer.name, "arguments": {"seconds": True}}, timer)
+    assert cp.violations({"name": weather.name, "arguments": {
+        "city": "London", "units": "celsius"}}, weather)
+    assert cp.violations({"name": search.name, "arguments": {
+        "query": "moe routing", "max_results": 5}}, search) == []
 
 
 def test_perf_prompt_ids_is_deterministic_and_pinned():
