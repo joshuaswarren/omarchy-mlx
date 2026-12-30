@@ -122,6 +122,8 @@ std::vector<size_t> device_order(const std::vector<VkPhysicalDeviceType>& types)
 // mlx-omarchy-info and stored in hardware receipts.
 struct CapabilityReport {
   std::string device_name;
+  // Same PCI address as mlx-omarchy-info --list-devices, when exposed.
+  std::string pci_bus;
   std::string driver_name;
   std::string driver_info;
   std::string driver_sha;
