@@ -410,6 +410,7 @@ void Device::check_prior_transfer_locked(const char* direction) {
     return dt.GetFenceStatus(device_, transfer_fence_);
   });
   if (st == VK_SUCCESS) {
+    transfer_state_.pending_texture.reset();
     if (transfer_in_flight_buffer_ != VK_NULL_HANDLE) {
       omarchy::allocator().mark_transfer_in_flight(
           transfer_in_flight_buffer_, false);
@@ -467,6 +468,125 @@ void Device::wait_transfer_fence_locked(
       "). In-flight staging resources preserved.");
 }
 
+TexturePage::~TexturePage() {
+  if (device != VK_NULL_HANDLE) {
+    auto& dt = vk::device_table();
+    dt.DestroyImage(device, image, nullptr);
+    dt.FreeMemory(device, memory, nullptr);
+  }
+}
+
+static void bind_sparse_page_locked(
+    Device& dev, const TexturePage& page, VkDeviceSize size) {
+  // sparseBinding without sparse residency requires full opaque backing.
+  VkSparseMemoryBind range{0, size, page.memory, 0, 0};
+  VkSparseImageOpaqueMemoryBindInfo image{page.image, 1, &range};
+  VkBindSparseInfo bind{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
+  bind.imageOpaqueBindCount = 1;
+  bind.pImageOpaqueBinds = &image;
+  auto& dt = vk::device_table();
+  VKX_CHECK(dt.ResetFences(dev.handle(), 1, &dev.transfer_fence_));
+  {
+    std::lock_guard qlk(dev.queue_mutex());
+    VKX_CHECK(dt.QueueBindSparse(
+        dev.transfer_state_.sparse_queue, 1, &bind, dev.transfer_fence_));
+  }
+  // Wait before submitting the first image access, even on the same queue.
+  dev.transfer_state_.mark_submitted();
+  dev.wait_transfer_fence_locked(VK_NULL_HANDLE, "sparse image bind");
+}
+
+static void upload_locked(
+    Device& dev,
+    VkBuffer destination,
+    const void* src,
+    size_t bytes,
+    const TexturePage* page);
+
+std::shared_ptr<TexturePage> CommandEncoder::dispatch_texture_upload(
+    VkExtent2D extent,
+    std::span<const uint8_t> texels,
+    bool request_sparse) {
+  auto& transfer = device_.transfer_state_;
+  const auto limit = transfer.max_image_dimension_2d;
+  if (texels.empty() || texels.size() > kWeightStagingBytes ||
+      extent.width > limit || extent.height > limit ||
+      uint64_t(extent.width) * extent.height != texels.size()) {
+    throw std::invalid_argument("[omarchy] invalid R8_UINT texture page size");
+  }
+  const bool sparse = request_sparse && transfer.sparse_queue != VK_NULL_HANDLE;
+  const auto handle = device_.handle();
+  auto page = std::make_shared<TexturePage>(handle, extent, sparse);
+  VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+  ci.flags = sparse ? VK_IMAGE_CREATE_SPARSE_BINDING_BIT : 0;
+  ci.imageType = VK_IMAGE_TYPE_2D;
+  ci.format = VK_FORMAT_R8_UINT;
+  ci.extent = page->extent;
+  ci.mipLevels = ci.arrayLayers = 1;
+  ci.samples = VK_SAMPLE_COUNT_1_BIT;
+  ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+  ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  auto& dt = vk::device_table();
+  VkImage image;
+  VKX_CHECK(dt.CreateImage(handle, &ci, nullptr, &image));
+  page->image = image;
+  VkMemoryRequirements reqs{};
+  dt.GetImageMemoryRequirements(handle, image, &reqs);
+  VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  alloc.allocationSize = reqs.size;
+  alloc.memoryTypeIndex = capacity_aware_memory_type(
+      device_.memory_properties(),
+      reqs.memoryTypeBits,
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if (alloc.memoryTypeIndex == UINT32_MAX) {
+    throw std::runtime_error("[omarchy] no device-local texture memory");
+  }
+  VkDeviceMemory memory;
+  VKX_CHECK(dt.AllocateMemory(handle, &alloc, nullptr, &memory));
+  page->memory = memory;
+
+  std::lock_guard lk(device_.transfer_mutex_);
+  device_.ensure_transfer_resources_locked();
+  device_.check_prior_transfer_locked("texture upload");
+  try {
+    if (sparse) {
+      bind_sparse_page_locked(device_, *page, reqs.size);
+    } else {
+      VKX_CHECK(dt.BindImageMemory(handle, image, memory, 0));
+    }
+    upload_locked(
+        device_, VK_NULL_HANDLE, texels.data(), texels.size(), page.get());
+  } catch (...) {
+    if (transfer.in_flight) {
+      transfer.pending_texture = std::move(page);
+    }
+    throw;
+  }
+  return page;
+}
+
+static void record_texture_upload(
+    VkCommandBuffer cmd,
+    VkBuffer src,
+    const TexturePage& page) {
+  auto& dt = vk::device_table();
+  VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+  barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+  barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+  barrier.newLayout = page.imageLayout;
+  barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex =
+      VK_QUEUE_FAMILY_IGNORED;
+  barrier.image = page.image;
+  barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+  dt.CmdPipelineBarrier(
+      cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+      0, 0, nullptr, 0, nullptr, 1, &barrier);
+  VkBufferImageCopy region{};
+  region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+  region.imageExtent = page.extent;
+  dt.CmdCopyBufferToImage(cmd, src, page.image, page.imageLayout, 1, &region);
+}
+
 void Device::upload_host_to_device(
     VkBuffer destination,
     const void* src,
@@ -477,9 +597,18 @@ void Device::upload_host_to_device(
   std::lock_guard lk(transfer_mutex_);
   ensure_transfer_resources_locked();
   check_prior_transfer_locked("upload");
+  upload_locked(*this, destination, src, bytes, nullptr);
+}
+
+static void upload_locked(
+    Device& dev,
+    VkBuffer destination,
+    const void* src,
+    size_t bytes,
+    const TexturePage* page) {
   auto& dt = vk::device_table();
   const auto* src_bytes = static_cast<const uint8_t*>(src);
-  auto* stage = static_cast<uint8_t*>(transfer_staging_data_);
+  auto* stage = static_cast<uint8_t*>(dev.transfer_staging_data_);
 
   for (size_t offset = 0; offset < bytes;) {
     const auto chunk = vram_staging_chunk(bytes, offset);
@@ -488,21 +617,23 @@ void Device::upload_host_to_device(
       std::memset(
           stage + chunk.byte_count, 0, chunk.copy_bytes - chunk.byte_count);
     }
-    if (!transfer_staging_coherent_) {
+    if (!dev.transfer_staging_coherent_) {
       VkMappedMemoryRange range{VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE};
-      range.memory = transfer_staging_memory_;
+      range.memory = dev.transfer_staging_memory_;
       range.size = VK_WHOLE_SIZE;
-      VKX_CHECK(dt.FlushMappedMemoryRanges(device_, 1, &range));
+      VKX_CHECK(dt.FlushMappedMemoryRanges(dev.device_, 1, &range));
     }
-    VKX_CHECK(dt.ResetCommandBuffer(transfer_cmd_, 0));
+    VKX_CHECK(dt.ResetCommandBuffer(dev.transfer_cmd_, 0));
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    VKX_CHECK(dt.BeginCommandBuffer(transfer_cmd_, &bi));
-    VkBufferCopy region{};
-    region.srcOffset = 0;
-    region.dstOffset = chunk.byte_offset;
-    region.size = chunk.copy_bytes;
-    dt.CmdCopyBuffer(transfer_cmd_, transfer_staging_, destination, 1, &region);
+    VKX_CHECK(dt.BeginCommandBuffer(dev.transfer_cmd_, &bi));
+    if (page) {
+      record_texture_upload(dev.transfer_cmd_, dev.transfer_staging_, *page);
+    } else {
+      VkBufferCopy region{0, chunk.byte_offset, chunk.copy_bytes};
+      dt.CmdCopyBuffer(
+          dev.transfer_cmd_, dev.transfer_staging_, destination, 1, &region);
+    }
     // Make transfer writes visible to subsequent compute and transfer
     // consumers on the device before signaling transfer_fence_.
     VkMemoryBarrier post_mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -511,7 +642,7 @@ void Device::upload_host_to_device(
         VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT |
         VK_ACCESS_TRANSFER_WRITE_BIT;
     dt.CmdPipelineBarrier(
-        transfer_cmd_,
+        dev.transfer_cmd_,
         VK_PIPELINE_STAGE_TRANSFER_BIT,
         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
         0,
@@ -521,14 +652,14 @@ void Device::upload_host_to_device(
         nullptr,
         0,
         nullptr);
-    VKX_CHECK(dt.EndCommandBuffer(transfer_cmd_));
+    VKX_CHECK(dt.EndCommandBuffer(dev.transfer_cmd_));
 
-    VKX_CHECK(dt.ResetFences(device_, 1, &transfer_fence_));
+    VKX_CHECK(dt.ResetFences(dev.device_, 1, &dev.transfer_fence_));
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 1;
-    si.pCommandBuffers = &transfer_cmd_;
+    si.pCommandBuffers = &dev.transfer_cmd_;
     omarchy::allocator().mark_transfer_in_flight(destination, true);
-    transfer_in_flight_buffer_ = destination;
+    dev.transfer_in_flight_buffer_ = destination;
     try {
       if (env_flag("MLX_OMARCHY_TRACE_DISPATCH")) {
         fprintf(stderr,
@@ -536,15 +667,15 @@ void Device::upload_host_to_device(
                 (unsigned long)syscall(SYS_gettid),
                 (unsigned long long)chunk.copy_bytes);
       }
-      std::lock_guard qlk(queue_mutex_);
-      VKX_CHECK(dt.QueueSubmit(queue_, 1, &si, transfer_fence_));
+      std::lock_guard qlk(dev.queue_mutex_);
+      VKX_CHECK(dt.QueueSubmit(dev.queue_, 1, &si, dev.transfer_fence_));
     } catch (...) {
       omarchy::allocator().mark_transfer_in_flight(destination, false);
-      transfer_in_flight_buffer_ = VK_NULL_HANDLE;
+      dev.transfer_in_flight_buffer_ = VK_NULL_HANDLE;
       throw;
     }
-    transfer_state_.mark_submitted();
-    wait_transfer_fence_locked(destination, "upload");
+    dev.transfer_state_.mark_submitted();
+    dev.wait_transfer_fence_locked(destination, "upload");
     offset += chunk.byte_count;
   }
 }
