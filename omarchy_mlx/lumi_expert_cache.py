@@ -11,7 +11,7 @@ for out-of-RAM native FP8 and MXFP4/MXFP8 Mixture-of-Experts checkpoints:
    enforces `gpu_slots <= host_slots`, keeps every GPU-resident expert backed by Host RAM so GPU
    eviction is a metadata update and non-inclusive deadlocks cannot occur, and refcounts host slots
    feeding in-flight H2D transfers so SSD reads never overwrite active DMA source bytes. On
-   unified-memory hosts (`unified_memory=True`), host and GPU collapse into one tier.
+   unified-memory hosts (`unified_memory=True`), the two copies share a physical budget.
 3. 1-anchor-slot-per-layer + LRU eviction:
    reserves one anchor slot per layer for that layer's hottest resident expert so a multi-layer
    token sweep cannot thrash hot experts across layers, while evicting remaining slots by LRU.
@@ -33,6 +33,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -40,6 +41,7 @@ from typing import Any
 import numpy as np
 
 from . import mflashkv_io
+from .expert_pressure import ExpertPressure
 
 try:
     import mlx.core as mx
@@ -623,6 +625,10 @@ class _GpuSlot:
     step_pins: int = 0
 
 
+class ExpertWaveTooLarge(MemoryError):
+    """A pre-allocation refusal. The switch may retry with fewer routes."""
+
+
 @dataclass
 class CacheStats:
     gpu_hits: int = 0  # h1
@@ -630,6 +636,11 @@ class CacheStats:
     ssd_misses: int = 0  # m
     gpu_evictions: int = 0
     host_evictions: int = 0
+    pressure_checks: int = 0
+    pressure_events: int = 0
+    pressure_gpu_evictions: int = 0
+    pressure_host_evictions: int = 0
+    wave_reductions: int = 0
     anchor_protections: int = 0
     overlapped_steps: int = 0
     ssd_read_bytes: int = 0
@@ -676,13 +687,17 @@ class InclusiveExpertCache:
         force_pread: bool = False,
         h2d_workers: int = 2,
         verify_checksum: bool = False,
+        pressure: ExpertPressure | None = None,
     ):
         if gpu_slots <= 0 or host_slots <= 0:
             raise ValueError(f"gpu_slots ({gpu_slots}) and host_slots ({host_slots}) must be positive")
         if anchor_per_layer < 0 or anchor_per_layer > 1:
             raise ValueError(f"anchor_per_layer must be 0 or 1, got {anchor_per_layer}")
         # Appendix A.3: load-time planning caps the GPU pool at the size of the host pool.
-        self.unified_memory = bool(unified_memory)
+        self.pressure = pressure
+        self.unified_memory = pressure.unified_memory if pressure else bool(unified_memory)
+        # Keep another fetch from spending the same headroom during DMA.
+        self._demand_lock = threading.Lock() if pressure else nullcontext()
         self.host_slots = int(host_slots)
         self.gpu_slots = min(int(gpu_slots), self.host_slots)
         self.anchor_per_layer = int(anchor_per_layer)
@@ -690,7 +705,11 @@ class InclusiveExpertCache:
         self.verify_checksum = bool(verify_checksum)
         self._h2d_upload = h2d_upload or _default_h2d_upload
         self._owns_reader = reader is None
-        self._reader = reader or mflashkv_io.ExpertReader(direct=direct_io, force_pread=force_pread)
+        # Ring reads also keep a pool of registered staging buffers; use
+        # direct-to-payload preads when each incoming row is budgeted once.
+        self._reader = reader or mflashkv_io.ExpertReader(
+            direct=direct_io, force_pread=force_pread or pressure is not None
+        )
         self._h2d_pool = ThreadPoolExecutor(max_workers=max(1, int(h2d_workers)), thread_name_prefix="lumi-h2d")
         self._io_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lumi-ssd")
         self._prefetch: Future[None] | None = None
@@ -821,7 +840,7 @@ class InclusiveExpertCache:
         anchors = self._gpu_anchors if table is self._gpu else self._host_anchors
         return {pair[1] for pair in anchors.values()}
 
-    def _evict_one_gpu_locked(self) -> int:
+    def _evict_one_gpu_locked(self, *, required: bool = True) -> int:
         anchors = self._protected_anchors_locked(self._gpu)
         victim: tuple[int, int] | None = None
         skipped_anchor = False
@@ -840,6 +859,8 @@ class InclusiveExpertCache:
                     victim = key
                     break
         if victim is None:
+            if not required:
+                return 0
             raise RuntimeError("GPU expert pool exhausted: all GPU slots are pinned by active step")
         if skipped_anchor:
             self.stats.anchor_protections += 1
@@ -850,9 +871,9 @@ class InclusiveExpertCache:
         if hslot is not None:
             hslot.gpu_resident = False
         self.stats.gpu_evictions += 1
-        return gslot.slot_id
+        return gslot.nbytes
 
-    def _evict_one_host_locked(self) -> None:
+    def _evict_one_host_locked(self, *, required: bool = True) -> int:
         anchors = self._protected_anchors_locked(self._host)
         victim: tuple[int, int] | None = None
         skipped_anchor = False
@@ -870,6 +891,8 @@ class InclusiveExpertCache:
                     victim = key
                     break
         if victim is None:
+            if not required:
+                return 0
             # Make room by evicting one unpinned GPU entry (metadata-only), then reclaiming its host slot if unpinned.
             if self._gpu:
                 self._evict_one_gpu_locked()
@@ -881,9 +904,63 @@ class InclusiveExpertCache:
             raise RuntimeError("Host expert pool exhausted: all host slots are pinned or in-flight H2D")
         if skipped_anchor:
             self.stats.anchor_protections += 1
+        freed = self._host[victim].nbytes
         self._host.pop(victim)
         self._drop_anchor_locked(self._host_anchors, self._host, victim)
         self.stats.host_evictions += 1
+        return freed
+
+    def _reserve_locked(self, hits, uploads, misses) -> None:
+        """Trim *before* SSD reads or H2D allocations, with this step's hits already pinned."""
+        policy = self.pressure
+        if policy is None:
+            return
+        # Make space for incoming rows first. Normal LRU replacements don't
+        # count towards the pressure-eviction benchmark.
+        while len(self._gpu) + len(uploads) + len(misses) > self.gpu_slots:
+            self._evict_one_gpu_locked()
+        while len(self._host) + len(misses) > self.host_slots:
+            self._evict_one_host_locked()
+
+        host = sum(self.source.read_size(key) for key in misses)
+        upload = host + sum(slot.nbytes for slot in uploads)
+        # The switch binds a fresh stack even for an all-hit decode step.
+        stack = upload + sum(self._gpu[key].nbytes for key in hits)
+        gpu = upload + stack
+        self.stats.pressure_checks += 1
+        gpu_need, ram_need = policy.targets(gpu, host)
+        if not (gpu_need or ram_need):
+            return
+        self.stats.pressure_events += 1
+        before = self.stats.gpu_evictions
+        while gpu_need > 0 or ram_need > 0:
+            if gpu_need <= 0:
+                # Prefer a host-only victim to dropping a live device copy.
+                freed = self._evict_one_host_locked(required=False)
+                if freed:
+                    self.stats.pressure_host_evictions += 1
+                    ram_need -= freed
+                    continue
+            freed = self._evict_one_gpu_locked(required=False)
+            if not freed:
+                if gpu_need > 0:
+                    gpu_need = 0  # still try the host-only tier
+                    continue
+                break
+            gpu_need -= freed
+            if self.unified_memory:
+                # The numpy source and MLX upload are distinct allocations
+                # even on a shared heap.
+                ram_need -= freed
+        dropped = self.stats.gpu_evictions - before
+        self.stats.pressure_gpu_evictions += dropped
+        if dropped and policy.clear_cache:
+            policy.clear_cache()  # return released MLX buffers to the OS
+        # A reserve is best effort. Never evict an active route to reach it,
+        # but refuse a batch that would not fit even without the reserve.
+        free = policy.probe()
+        if free.gpu < gpu or free.ram < host + (gpu if self.unified_memory else 0):
+            raise ExpertWaveTooLarge("insufficient headroom for the active expert wave")
 
     def _prefetch_slots_locked(self) -> int:
         # On unified memory an unpinned GPU eviction releases the same host row.
@@ -896,7 +973,8 @@ class InclusiveExpertCache:
     def prefetch(self, keys: Sequence[tuple[int, int]]) -> Future[None] | None:
         """Warm at most one host batch. Drop stale hints rather than queue them ahead of demand."""
         with self._lock:
-            if self._prefetch is not None and not self._prefetch.done():
+            # Speculative reads have no demand reservation.
+            if self.pressure or (self._prefetch is not None and not self._prefetch.done()):
                 return None
             cold = [k for k in dict.fromkeys(keys) if k not in self._host]
             if not cold:
@@ -995,6 +1073,10 @@ class InclusiveExpertCache:
         `release_experts(layer, experts)` after GPU compute completes (used by WavePrefillScheduler
         to guarantee active wave slots cannot be evicted while computing).
         """
+        with self._demand_lock:
+            return self._fetch_experts(layer, experts, keep_pinned)
+
+    def _fetch_experts(self, layer, experts, keep_pinned):
         picked = sorted({int(e) for e in experts})
         if not picked:
             return {}
@@ -1036,6 +1118,7 @@ class InclusiveExpertCache:
                     else:
                         m_keys.append(key)
 
+                self._reserve_locked(h1_keys, h2_slots, m_keys)
                 self.stats.gpu_hits += len(h1_keys)
                 self.stats.host_hits += len(h2_slots)
                 self.stats.ssd_misses += len(m_keys)
@@ -1346,7 +1429,8 @@ class WavePrefillScheduler:
             return []
 
         can_overlap = len(waves) > 1 and (2 * self.wave_size <= self.cache.gpu_slots)
-        if not can_overlap:
+        # With live budgets the next wave must see the previous stack retired.
+        if not can_overlap or self.cache.pressure:
             results: list[tuple[list[int], np.ndarray, Any]] = []
             for w, wave_experts in enumerate(waves):
                 banks = self.cache.fetch_experts(layer, wave_experts, keep_pinned=True)
@@ -1355,6 +1439,7 @@ class WavePrefillScheduler:
                     self._sync_fn(out)
                 finally:
                     self.cache.release_experts(layer, wave_experts)
+                    del banks
                 self.cache.stats.wave_count += 1
                 results.append((wave_experts, wave_positions[w], out))
             return results

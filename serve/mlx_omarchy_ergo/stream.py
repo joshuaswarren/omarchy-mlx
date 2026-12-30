@@ -19,11 +19,12 @@ from pathlib import Path
 # omarchy_mlx/ lives one level above serve/; `python -m mlx_omarchy_ergo.run` puts serve/ on sys.path.
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from omarchy_mlx import lumi_expert_cache, mflashkv_io  # noqa: E402
-
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+
+from omarchy_mlx import lumi_expert_cache, mflashkv_io
+from omarchy_mlx.expert_pressure import ExpertPressure
 
 _PROJ = {"fc1": "up_proj", "fc2": "down_proj"}
 _ONE_BYTE = {"U8", "F8_E4M3", "F8_E5M2"}
@@ -288,6 +289,7 @@ class LumiExpertStore:
         anchor_per_layer=1,
         unified_memory=False,
         wave_size=None,
+        pressure: ExpertPressure | None = None,
     ):
         self.path = Path(path)
         if aligned_pack_dir is not None:
@@ -301,11 +303,22 @@ class LumiExpertStore:
                 raise ValueError(f"No MoE expert bindings discovered under {self.path} for layers {sorted_layers}")
             source = lumi_expert_cache.SafetensorsExpertSource(self.path, bindings)
         row_bytes = int(source.row_bytes)
+        if pressure and isinstance(source, lumi_expert_cache.SafetensorsExpertSource):
+            # The default row size describes just the first expert.
+            row_bytes = max(source.read_size(key) for key in source.bindings)
         if row_bytes <= 0:
             raise ValueError(f"LUMI expert source under {aligned_pack_dir or self.path} has zero row_bytes")
         gpu_slots = max(1, int(gpu_cache_bytes) // row_bytes)
         effective_host_bytes = int(host_cache_bytes) if host_cache_bytes is not None else int(gpu_cache_bytes)
-        host_slots = max(gpu_slots, effective_host_bytes // row_bytes)
+        if pressure:
+            if min(gpu_cache_bytes, effective_host_bytes) < row_bytes:
+                raise ValueError(f"each expert cache must hold at least one row ({row_bytes} bytes)")
+            host_slots = effective_host_bytes // row_bytes
+            # Bound the transient stack separately from the retained rows.
+            if wave_size is None:
+                wave_size = 8
+        else:
+            host_slots = max(gpu_slots, effective_host_bytes // row_bytes)
         self.row_bytes = row_bytes
         self.bank_names = tuple(source.bank_names)
         self.cache = lumi_expert_cache.InclusiveExpertCache(
@@ -314,6 +327,7 @@ class LumiExpertStore:
             host_slots=host_slots,
             anchor_per_layer=anchor_per_layer,
             unified_memory=unified_memory,
+            pressure=pressure,
             force_pread=os.environ.get("OMARCHY_EXPERT_IO", "1") == "0",
         )
         self.wave_scheduler = lumi_expert_cache.WavePrefillScheduler(self.cache, wave_size=wave_size)
@@ -378,6 +392,19 @@ class LumiStreamedSwitchMLP(nn.Module):
             linear.scales = mx.stack([banks_by_expert[e][f"{fc}.scales"] for e in expert_ids])
 
     def __call__(self, x, indices):
+        # Only retry an admission refusal, never an allocator or dispatch
+        # failure. No output from this switch has been committed yet.
+        scheduler = self._store.wave_scheduler
+        while True:
+            try:
+                return self._run(x, indices)
+            except lumi_expert_cache.ExpertWaveTooLarge:
+                if scheduler.wave_size == 1:
+                    raise
+                scheduler.wave_size //= 2
+                self._store.stats.wave_reductions += 1
+
+    def _run(self, x, indices):
         idx_np = np.array(indices, dtype=np.int64)
         picked = np.unique(idx_np)
         if len(picked) == 0:
@@ -386,7 +413,7 @@ class LumiStreamedSwitchMLP(nn.Module):
         # Single-wave decode / small chunk: overlapped H2D + SSD fetch (Eq. 2), single GPU dispatch.
         is_single_token = idx_np.size <= (idx_np.shape[-1] if idx_np.ndim >= 1 else 1)
         if len(picked) <= self._store.wave_scheduler.wave_size or (
-            is_single_token and len(picked) <= self._store.cache.gpu_slots
+            is_single_token and not self._store.cache.pressure and len(picked) <= self._store.cache.gpu_slots
         ):
             expert_ids = [int(e) for e in picked]
             banks = self._store.cache.fetch_experts(self._layer, expert_ids, keep_pinned=True)
@@ -436,6 +463,7 @@ def stream_experts_lumi(
     anchor_per_layer=1,
     unified_memory=False,
     wave_size=None,
+    pressure=None,
 ):
     """Stream routed experts using LUMI inclusive GPU/Host/SSD cache + overlapped wave prefill."""
     from mlx_lm.models.switch_layers import QuantizedSwitchLinear
@@ -449,6 +477,7 @@ def stream_experts_lumi(
         anchor_per_layer=anchor_per_layer,
         unified_memory=unified_memory,
         wave_size=wave_size,
+        pressure=pressure,
     )
     for i, layer in enumerate(model.model.layers):
         if layer is None or i not in layers:
@@ -473,11 +502,12 @@ def stream_experts(
     anchor_per_layer=1,
     unified_memory=False,
     wave_size=None,
+    pressure=None,
 ):
     """Stream the routed experts of `layers` (layer numbers this rank holds) from the shards under `path`.
     Call after the pipeline split and before evaluating the parameters, so the dropped experts are never read.
-    Returns the shared store (`LumiExpertStore` when host_cache_bytes or aligned_pack_dir is set, else `ExpertStore`)."""
-    if host_cache_bytes is not None or aligned_pack_dir is not None:
+    Live pressure control, a host cache or an aligned pack selects `LumiExpertStore`."""
+    if pressure is not None or host_cache_bytes is not None or aligned_pack_dir is not None:
         return stream_experts_lumi(
             model,
             path,
@@ -488,6 +518,7 @@ def stream_experts(
             anchor_per_layer=anchor_per_layer,
             unified_memory=unified_memory,
             wave_size=wave_size,
+            pressure=pressure,
         )
     from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 

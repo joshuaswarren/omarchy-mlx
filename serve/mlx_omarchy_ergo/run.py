@@ -26,7 +26,7 @@ except ValueError:
     STREAM_GB_CAP = 20.0
 
 
-def load(path, stream="all", cache_gb=8.0, host_cache_gb=None, aligned_pack=None):
+def load(path, stream="all", cache_gb=8.0, host_cache_gb=None, aligned_pack=None, *, pressure=None, wave_size=None):
     """(model, tokenizer, store): the model with every MoE layer streaming (stream="all") or resident ("none")."""
     import mlx.core as mx
     from mlx_lm.utils import load_model, load_tokenizer
@@ -51,6 +51,8 @@ def load(path, stream="all", cache_gb=8.0, host_cache_gb=None, aligned_pack=None
             int(cache_gb * 2**30),
             host_cache_bytes=host_bytes,
             aligned_pack_dir=aligned_pack,
+            pressure=pressure,
+            wave_size=wave_size,
         )
     # One mx.eval of ~47 GiB trips the Metal command-buffer watchdog on macOS; staged per-layer eval stays under it.
     for layer in model.model.layers:
@@ -112,6 +114,9 @@ def main(argv=None):
     p.add_argument("--stream-gb", type=float, default=8.0, help="device expert cache, GiB")
     p.add_argument("--host-cache-gb", type=float, default=None,
                    help="inclusive host RAM expert cache, GiB (enables LUMI GPU<=Host<=SSD + wave prefill)")
+    p.add_argument("--pressure", action="store_true",
+                   help="enable live Linux GPU/RAM expert eviction (LUMI, reserves 1/2 GiB respectively)")
+    p.add_argument("--wave-size", type=int, help="maximum experts per pressure-controlled wave (default 8)")
     p.add_argument("--aligned-pack", default=None,
                    help="path to a 4 KiB-aligned LUMI expert-row pack directory (lumi_index.json)")
     p.add_argument("--prefill-step", type=int, default=None,
@@ -121,12 +126,22 @@ def main(argv=None):
     if a.raw and a.chat:
         p.error("--raw sends one prompt as is; --chat needs the chat template")
 
+    if a.pressure and a.stream == "none":
+        p.error("--pressure requires --stream all")
+    if a.wave_size is not None and (not a.pressure or a.wave_size < 1):
+        p.error("--wave-size requires --pressure and a positive integer")
+
     import mlx.core as mx
     from mlx_lm.sample_utils import make_sampler
 
     print(_provenance(), flush=True)
     t0 = time.perf_counter()
-    model, tokenizer, store = load(a.model, a.stream, a.stream_gb, a.host_cache_gb, a.aligned_pack)
+    options = {}
+    if a.pressure:
+        from .stream import ExpertPressure
+
+        options = {"pressure": ExpertPressure.from_mlx(mx), "wave_size": a.wave_size}
+    model, tokenizer, store = load(a.model, a.stream, a.stream_gb, a.host_cache_gb, a.aligned_pack, **options)
     print(f"loaded in {time.perf_counter() - t0:.1f} s, active {mx.get_active_memory() / 2**30:.2f} GiB", flush=True)
     if a.seed is not None:
         mx.random.seed(a.seed)
@@ -191,6 +206,10 @@ def main(argv=None):
     if store is not None:
         print(f"expert cache: {store.hits} hits, {store.misses} misses, {store.read_bytes / 2**30:.2f} GiB read, "
               f"{store.held / 2**30:.2f} GiB held")
+        if a.pressure:
+            print(f"pressure evictions: GPU {store.stats.pressure_gpu_evictions}, "
+                  f"host {store.stats.pressure_host_evictions}")
+        store.close()
 
 
 if __name__ == "__main__":

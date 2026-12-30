@@ -123,6 +123,33 @@ The [Vulkan decode execution guide](decode-execution.md) maps graph evaluation,
 descriptor updates, submission, synchronization, and host costs to their source paths.
 
 
+### Streamed MoE expert memory
+
+`PYTHONPATH=serve python3 -m mlx_omarchy_ergo.run MODEL_DIR --pressure`
+uses the LUMI cache on Linux. `--stream-gb` and `--host-cache-gb` bound
+retained device and host rows separately. Each device row has a host
+copy; on unified memory both allocations draw from the same RAM.
+
+Before each fetch the cache pins the current routes and budgets for shard
+reads, uploads and the temporary switch stack. It compares MLX active and
+cached bytes with the smaller of the allocator limit and the device heap,
+and checks Linux `MemAvailable` and cgroup v2 limits. This device estimate
+covers the current MLX process, not other users of a discrete GPU.
+Pressure first releases reusable MLX buffers, then evicts unpinned rows
+with a 256 MiB margin. The default reserves are 1 GiB for GPU and 2 GiB
+for RAM. Demand waves run sequentially without speculative reads and
+use `pread` to avoid a second pool of registered I/O buffers. If a wave
+cannot fit, the switch halves `--wave-size` before allocation, down
+to one expert, then refuses the step if that still cannot fit.
+
+[`bench_expert_eviction.py`](../scripts/bench_expert_eviction.py) runs
+single-token greedy decode with a fresh KV cache every 1,024 positions
+and one expert cache throughout. The 24-hour gate counts timed decode
+only and excludes warmup. Each reporting interval must show at least one
+Vulkan compute dispatch per token. The gate rejects gaps over five minutes
+between tokens or over one hour between pressure evictions. Ordinary slot
+replacements do not count. Short runs report progress without qualifying.
+
 ### Kernel dispatch path (host to AGX)
 
 One request's route from the MLX graph to the Apple GPU compute cores, with

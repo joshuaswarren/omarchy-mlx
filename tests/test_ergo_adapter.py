@@ -247,6 +247,37 @@ class ExpertStreamingTests(unittest.TestCase):
         mxfp8 = weights.to_mxfp8(weights.make_weights()[1])
         self._check(mxfp8, "mxfp8", {k for k in mxfp8 if f"{k}_scale" in mxfp8})
 
+    def test_pressure_eviction_preserves_mxfp4_logits_with_one_expert_waves(self):
+        from mlx_lm.utils import load_model
+        from mlx_omarchy_ergo.stream import stream_experts
+
+        from omarchy_mlx.expert_pressure import ExpertPressure, Headroom
+        from scripts.bench_expert_eviction import model_identity
+
+        _module()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = weights.write_checkpoint(tmp, weights.make_weights()[1], "mxfp4")
+            resident, _ = load_model(path)
+            model, _ = load_model(path, lazy=True)
+            # A cold row, its upload and stack fit in 8 KiB, but two don't.
+            pressure = ExpertPressure(lambda: Headroom(65536, 8192), unified_memory=True)
+            store = stream_experts(model, path, set(range(8)), cache_bytes=65536,
+                                   host_cache_bytes=32768, pressure=pressure, wave_size=2)
+            try:
+                mx.eval(model.parameters())
+                np.testing.assert_array_equal(_incremental(model, 5), _incremental(resident, 5))
+                self.assertEqual(store.stats.wave_reductions, 1)
+                self.assertGreater(store.stats.pressure_gpu_evictions, 0)
+                self.assertGreater(store.stats.pressure_host_evictions, 0)
+                self.assertLessEqual(store.gpu_held, store.host_held)
+                self.assertLessEqual(store.host_held, 32768)
+                store.cache.assert_invariants()
+                identity = model_identity(model, store, path, hash_weights=True)
+                self.assertEqual(identity["routed_parameters"], 7 * 8 * 2 * 64 * 32)
+                self.assertEqual(identity["quantization"], ["mxfp4"])
+            finally:
+                store.close()
+
     def test_a_cache_that_holds_everything_reads_each_expert_once(self):
         from mlx_lm.utils import load_model
 
