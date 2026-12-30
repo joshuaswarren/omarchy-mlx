@@ -52,20 +52,24 @@ The target always scores the full vocabulary.
 
 ## MoE expert placement (VRAM/RAM)
 
-On a 64 GB M1 Max the Apple GPU exposes a 23.66 GiB pure device-local
-heap next to the 46.71 GiB of system memory it can read. A mixture-of-experts
-checkpoint larger than the system-memory heap does not load, and a plain
-load never touches the device-local heap for weights. Expert placement
-keeps the hot experts of every layer in device-local memory and the rest in
-system memory, so the model fits and every layer's most-routed experts stay
-on the fast heap. Three commands, from a repository checkout:
+A discrete Vulkan card exposes two heaps that matter for weights: pure
+device-local VRAM (23.66 GiB on an Intel Arc Pro B60) and host-visible
+system memory (46.71 GiB on the same card). A plain load never puts weights
+in VRAM, and a mixture-of-experts checkpoint larger than the system-memory
+heap does not load. Expert placement keeps the hot experts of every layer in
+VRAM and the rest in system memory, so the model fits and every layer's
+most-routed experts stay on the card. On an Apple GPU under Borealis there is
+one unified heap (31.14 GiB on a 64 GB M1 Max, `HK_SYSMEM`) and no pure
+device-local heap, so this placement does not apply there; see
+[ANY-GPU.md](ANY-GPU.md#expert-placement-on-unified-memory). Three commands,
+from a repository checkout:
 
 ```bash
 # 1. Which experts are hot: run a prompt set and count router picks.
 mlx-omarchy scripts/moe_expert_stats.py "$MODEL" --prompts prompts.txt --out stats.json
 
-# 2. Plan: the hot experts per layer that fit the device-local heap
-#    (vulkaninfo memoryHeaps[0] size), and the loader environment.
+# 2. Plan: the hot experts per layer that fit the card's VRAM heap
+#    (vulkaninfo memoryHeaps[0] size for the card), and the loader environment.
 python3 scripts/moe_expert_banks.py plan "$MODEL" --hotness stats.json \
   --device-local-heap-bytes 25400705024 --out plan.json
 #    Without a table, --uniform plans a cold start (lowest expert ids first):

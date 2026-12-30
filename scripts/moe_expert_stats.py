@@ -105,7 +105,7 @@ def main(argv=None) -> int:
     import mlx_lm
     from mlx_lm.utils import load_model
 
-    model, _ = load_model(args.model)
+    model, _ = load_model(Path(args.model))
     if args.prompts:
         from mlx_lm.tokenizer_utils import load_tokenizer
 

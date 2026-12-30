@@ -208,9 +208,10 @@ opt-out.
 
 ### Expert placement on unified memory
 
-On a 64 GB M1 Max the Apple GPU reports two heaps that matter for weights:
-a pure `DEVICE_LOCAL` heap of 23.66 GiB and a host-visible system-memory heap
-of 46.71 GiB. Only a direct Safetensors load can take the device-local heap
+A two-heap device — a discrete Vulkan card such as the Intel Arc Pro B60,
+which reports a pure `DEVICE_LOCAL` VRAM heap of 23.66 GiB beside a
+host-visible system-memory heap of 46.71 GiB — is where expert placement
+applies. Only a direct Safetensors load can take the device-local heap
 (`MLX_OMARCHY_VRAM_WEIGHTS` naming the checkpoint), the fill places each
 tensor by the bytes already placed, and every derived array (a slice, a stack,
 a copy) is mapped into system memory. A mixture-of-experts checkpoint stacks
@@ -218,6 +219,14 @@ all experts of a layer into one tensor per projection, so load order alone
 places whole projections and never a subset of a layer's experts; and a
 95B-class model at 4-bit (about 47 GiB of experts) exceeds the system-memory
 heap when everything is mapped.
+
+The Apple GPU under Borealis is not a two-heap device: it reports one
+`DEVICE_LOCAL | HOST_VISIBLE` heap (31.14 GiB on a 64 GB M1 Max, sized by
+`HK_SYSMEM`) with no host-only heap, so the backend finds no staging type for
+the card-memory route and every weight is mapped into that one heap
+([receipt](../receipts/2026-12-30-g25-moe-expert-placement/README.md)). The
+23.66 GiB / 46.71 GiB heap pair on that machine belongs to the eGPU;
+`vulkaninfo` lists the discrete card first.
 
 Expert placement keeps the hot experts of every layer on the device-local
 heap and the rest in system memory, with no backend change:

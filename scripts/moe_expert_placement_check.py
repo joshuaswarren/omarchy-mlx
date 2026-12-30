@@ -139,6 +139,14 @@ def main(argv=None) -> int:
     from mlx_lm.utils import load_model
 
     result["mlx"] = mx.__version__
+    heaps = result["vulkan_heaps_start"]
+    if not args.control:
+        if os.environ.get("MLX_OMARCHY_VRAM_WEIGHTS") != str(checkpoint):
+            result["verdict"] = "FAIL"
+            result["fail_reason"] = ("MLX_OMARCHY_VRAM_WEIGHTS does not name the resolved checkpoint directory: "
+                                     f"{os.environ.get('MLX_OMARCHY_VRAM_WEIGHTS')!r} vs {str(checkpoint)!r}")
+            Path(args.out).write_text(json.dumps(result, indent=1) + "\n")
+            return 1
     result["device_info"] = {k: v for k, v in mx.device_info().items()
                              if k in ("device_name", "driver", "driver_info", "total_memory", "device_local_memory",
                                       "unified_memory", "max_recommended_working_set_size")}
@@ -185,7 +193,9 @@ def main(argv=None) -> int:
         t0 = time.perf_counter()
         tokens = []
         for step in generate_step(mx.array(prompt), model, max_tokens=args.decode):
-            tokens.append(int(step.item()))
+            # 0.31.3 yields (token, logprobs); 0.32 yields the token.
+            token = step[0] if isinstance(step, tuple) else step
+            tokens.append(int(token.item()))
         decode_seconds = time.perf_counter() - t0
         result["decode"] = {"tokens": len(tokens), "seconds": round(decode_seconds, 3),
                             "tok_s": round(len(tokens) / decode_seconds, 3) if decode_seconds else None,
