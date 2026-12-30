@@ -15,7 +15,7 @@
 // - Softmax: 128 threads compute exact block max, 1 exp() per key, and sums.
 // - Phase 2 (Value): Q is dead; each subgroup walks 32 keys with coalesced
 //   128-byte V reads, dequantizing V once across all SPLIT_R accumulators
-//   with pure FMA and zero exp/branches.
+//   in the original key order.
 // - STAGE_K64: two pairs of subgroups share 64 packed keys per step. Each
 //   pair scores four heads. Keep all 128 score slots for the original fold.
 
@@ -153,13 +153,14 @@ void main() {
   uint k_local_start = sg * 32u;
   uint k_local_end = min(nk, k_local_start + 32u);
 
+  bool has_mask = (params.flags & 1u) != 0u;
+  uint mask_h_stride = params.in_strides[0];
+  bool bcast_mask = has_mask && (mask_h_stride == 0u);
+
   // Phase 1: Score. No V or output accumulators live yet.
   {
-    bool has_mask = (params.flags & 1u) != 0u;
-    uint mask_h_stride = params.in_strides[0];
     uint mask_k_stride = params.in_strides[3];
     uint mask_base = params.shape[3] + head0 * mask_h_stride + q_row * params.dims;
-    bool bcast_mask = has_mask && (mask_h_stride == 0u);
 #ifdef STAGE_K64
     uint first_r = (sg >> 1u) * SCORE_R;
     // QSA uses a shared mask. Empty blocks contribute neither mass nor values.
@@ -415,7 +416,14 @@ void main() {
     uint vs_idx = params.output_size + vs_off;
     uint vb_idx = params.out_strides[3] + vs_off;
 
-    for (uint kk = k_local_start; kk < k_local_end; ++kk) {
+    for (uint kk = k_local_start; kk < k_local_end;
+         ++kk, vq_idx += vq_step, vs_idx += vs_step, vb_idx += vs_step) {
+#ifdef STAGE_K64
+      // A broadcast -inf excludes this value from every head sharing the tile.
+      if (bcast_mask && s_bias[kk] == NEGINF) {
+        continue;
+      }
+#endif
       uint vw = val_q.values[vq_idx];
       float vs = bf16_load(val_scales.values[vs_idx]);
       float vb = bf16_load(val_biases.values[vb_idx]);
@@ -461,9 +469,6 @@ void main() {
         o1[r] = fma(wp, vv1, o1[r]);
 #endif
       }
-      vq_idx += vq_step;
-      vs_idx += vs_step;
-      vb_idx += vs_step;
     }
   }
 
