@@ -145,6 +145,7 @@ SERIES_PATCHES=(
   mlx-lm-sliding-verify.patch
   mlx-lm-spec-cache-replacements.patch
   mlx-lm-spec-kv-boundary.patch
+  mlx-lm-processor-history.patch
   mlx-lm-trackk-kv.patch
   mlx-lm-rotating-quantized-state.patch
   mlx-lm-batch-kv-compress.patch
@@ -921,6 +922,8 @@ apply mlx-lm-sliding-verify.patch
 # Expose converted layers to the prompt owner and switch formats on committed rows.
 apply mlx-lm-spec-cache-replacements.patch
 apply mlx-lm-spec-kv-boundary.patch
+# Keep penalties aligned with the prompt after a cache hit or draft rejection.
+apply mlx-lm-processor-history.patch
 # Track K compact KV (robbiemu/sufficient-work, MIT): asymmetric K10/V6
 # per-channel affine tile seals, 128-row tiles at ~52% of dense BF16 with
 # per-32-row Euclidean error bounds. --trackk-kv converts KVCache leaves on

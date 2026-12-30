@@ -94,7 +94,8 @@ def decode(site):
     names = {"_BaseCache", "CacheList", "RotatingKVCache", "trim_prompt_cache",
              "can_trim_prompt_cache", "_entry_offset", "_quantize_uniform_entry",
              "_omarchy_dense_rows", "_omarchy_kv_prefill_rows",
-             "maybe_quantize_kv_cache", "_SpeculativeCache", "speculative_generate_step"}
+             "maybe_quantize_kv_cache", "_SpeculativeCache", "_processor_history",
+             "_extend_history", "speculative_generate_step"}
     mod = ast.parse("from __future__ import annotations\n")
     for path in (site / "models/cache.py", site / "generate.py"):
         for node in ast.parse(path.read_text()).body:
