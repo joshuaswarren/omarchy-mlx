@@ -3411,6 +3411,12 @@ enum class ComputeKernel : uint16_t {
   GatedDeltaProductWyPrepK64BF16,
   GatedDeltaProductWyScanK64BF16,
   GatedDeltaProductWyOutK64BF16,
+  // QMM_W2_UPFRONT twin of QmmVecQ4SwigluBF16R2S32W2FastP2: same geometry,
+  // same per-lane strided accumulation and subgroup reduction, so the
+  // product and the swiglu epilogue are bit-identical; only the load-issue
+  // grouping moves (all 8 loads of iteration 0 issued upfront). Appended
+  // before Count so earlier ComputeKernel ids stay stable.
+  QmmVecQ4SwigluBF16R2S32W2FastP2Up,
   Count,
 };
 
