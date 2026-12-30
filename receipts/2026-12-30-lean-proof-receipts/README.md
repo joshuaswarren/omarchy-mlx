@@ -61,19 +61,25 @@ proven commit.
 
 ## Provenance
 
-Built 2026-12-30 on `worker-p1-2` (Linux x86_64) with the pinned toolchain
+Refresh 2, same day: #3131 (`8c4dbdf25`, G29 live eGPU inventory) changed
+`device.h` after the first receipt was emitted, so the gate went stale on
+main. Regenerated on `omp-lab-local` (Linux x86_64) with the same pinned
+toolchain at omarchy-mlx commit `eeba59138619d8110fded35aa78aa3a7ef5866b8`;
+the only kernel digest that moved is `device.h`. `lake build` summary:
+
+```
+✔ [2/9] Built Dispatch (69s)
+✔ [4/9] Built Replay (69s)
+✔ [6/9] Built SchurEulerWy (69s)
+✔ [8/9] Built Barrier (182s)
+Build completed successfully (9 jobs).
+```
+
+Refresh 1: built on `worker-p1-2` (Linux x86_64) with the pinned toolchain
 `leanprover/lean4:v4.35.0` at omarchy-mlx commit
 `de2cd0167c59911a00baae296492e47da3b23e74`; coreglass pinned to
 `945c2ea542bfe1e6d2eb7935bab711382cc64553`, the same ref the
-`coreglass-spec-gate` job uses. `lake build` summary:
-
-```
-✔ [2/9] Built Replay (15s)
-✔ [4/9] Built Dispatch (15s)
-✔ [6/9] Built SchurEulerWy (16s)
-✔ [8/9] Built Barrier (173s)
-Build completed successfully (9 jobs).
-```
+`coreglass-spec-gate` job uses.
 
 Coverage: 13 registered kernels (`mlx.lock` and the twelve pinned omarchy
 overlay sources) and 4 proof modules, every digest matching the bytes this
