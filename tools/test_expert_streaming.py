@@ -44,7 +44,7 @@ def test_prefill_and_decode_match_resident_with_nonzero_bias(tmp_path):
 
 @pytest.fixture
 def model():
-    mx.random.seed(25)
+    mx.random.seed(28)  # Distinct greedy predictions at the first and last prompt positions.
     return gpt.Model(gpt.ModelArgs(
         hidden_size=64, intermediate_size=64, num_local_experts=8, num_hidden_layers=2,
         head_dim=32, num_attention_heads=2, num_key_value_heads=1, vocab_size=128,
@@ -92,6 +92,7 @@ def test_whole_checkpoint_through_both_policies(tmp_path, model, monkeypatch):
 
     import expert_streaming as ab
     from mlx.utils import tree_flatten
+    from mlx_lm import utils
 
     quant = {"bits": 4, "group_size": 32, "mode": "mxfp4"}
     for layer in model.layers:
@@ -104,6 +105,15 @@ def test_whole_checkpoint_through_both_policies(tmp_path, model, monkeypatch):
     clock = iter([1, 3, 4, 4.5, 6, 7, 7.25, 9] * 2)
     monkeypatch.setattr(ab, "perf_counter", lambda: next(clock))
     resident = ab.infer(tmp_path, prompt, "resident")
+    load = utils.load_model
+
+    def check_initial_footprint(*args, **kwargs):
+        before = mx.get_active_memory()
+        loaded = load(*args, **kwargs)
+        assert mx.get_active_memory() - before < row * 8 * 2
+        return loaded
+
+    monkeypatch.setattr(utils, "load_model", check_initial_footprint)
     streamed = ab.infer(tmp_path, prompt, "streamed", budget=row * 4, wave_size=2)
     for result in (resident, streamed):
         assert result["load_s"] == 2
@@ -142,8 +152,12 @@ def test_refuse_insufficient_gpu_working_set(monkeypatch, tmp_path):
 
     monkeypatch.setattr(ab, "prepare_probe", lambda _: {"verified": "match"})
     monkeypatch.setattr(mx, "default_device", lambda: mx.gpu)
-    monkeypatch.setattr(mx, "device_info", lambda: {"max_recommended_working_set_size": 48 << 30})
+    info = {"max_recommended_working_set_size": 48 << 30, "memory_size": 96 << 30}
+    monkeypatch.setattr(mx, "device_info", lambda: info)
     with pytest.raises(RuntimeError, match="working set"):
+        ab.run_arm(tmp_path, "resident", {})
+    info["max_recommended_working_set_size"] = 64 << 30
+    with pytest.raises(FileNotFoundError, match="config.json"):
         ab.run_arm(tmp_path, "resident", {})
 
 
