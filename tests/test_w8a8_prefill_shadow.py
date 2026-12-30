@@ -1,9 +1,11 @@
 """Unit tests for universal prefill-only W8A8 shadow quantization planner & hook."""
 from __future__ import annotations
 
+import gc
 import os
 import sys
 import types
+import weakref
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "serve"))
@@ -301,3 +303,135 @@ def test_install_hook_gdn_default_and_disable_env(monkeypatch):
     w8a8.install_w8a8_prefill_shadow(types.SimpleNamespace(ModelProvider=FakeProviderOptOut))
     FakeProviderOptOut().load()
     assert seen_allow_gdn == [True, False]
+
+
+class _OneLayerModel:
+    def __init__(self, layer):
+        self.layer = layer
+
+    def named_modules(self):
+        return [("model.layers.0.mlp.gate_proj", self.layer)]
+
+    def parameters(self):
+        return []
+
+
+def _hooked_provider(monkeypatch, quantize):
+    """The load hook, running the real attach, on a stand-in for mlx-lm 0.31.3's ModelProvider.
+
+    mlx_lm.server calls load() at startup and again for every request it does not batch: a request
+    with a seed, any request with a draft model, and the first request. load() then returns the
+    model it already holds. scripts/patch-mlx-lm-adapter-switch.py also keeps the model when only
+    the adapter changes. `quantize(layer)` stands in for building one layer's int8 copy."""
+    w8a8, FakeQL, _ = _make_fake_env(monkeypatch)
+    for name in [k for k in os.environ if k.startswith("MLX_OMARCHY_W8A8_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setattr(w8a8.mx, "float32", "float32", raising=False)
+    monkeypatch.setattr(w8a8.mx, "eval", lambda *a: None, raising=False)
+    monkeypatch.setattr(w8a8.mx, "zeros", lambda shape, dtype=None: _FakeArray(shape, 4), raising=False)
+    monkeypatch.setattr(w8a8, "_dequantize_and_quantize_channelwise_i8", lambda mod, **_k: quantize(mod))
+
+    class Layer(FakeQL):
+        def __contains__(self, key):
+            return key in self._d
+
+    class ModelProvider:
+        def __init__(self):
+            self.model_path = self.model = None
+
+        def load(self, model_path, adapter_path=None, draft_model_path=None):
+            if self.model_path != model_path:
+                self.model = None
+                self.model = _OneLayerModel(Layer(2560, 2560))
+                self.model_path = model_path
+            return self.model, "tok"
+
+    w8a8.install_w8a8_prefill_shadow(types.SimpleNamespace(ModelProvider=ModelProvider))
+    return ModelProvider()
+
+
+def test_shadow_is_built_once_while_the_same_model_serves_requests(monkeypatch):
+    built = []
+
+    def quantize(layer):
+        built.append(id(layer))
+        return "w_i8", "w_scale"
+
+    provider = _hooked_provider(monkeypatch, quantize)
+    model, _ = provider.load("base")
+    for request in (("base",), ("base",), ("base", "adapter-a"), ("base",)):
+        assert provider.load(*request) == (model, "tok")
+    assert built == [id(model.layer)]
+    # The one copy is still attached, so prefill keeps using it.
+    assert id(model.layer) in model.layer._w8a8_shadow_state.dense
+
+
+def test_a_model_loaded_later_gets_its_own_shadow(monkeypatch):
+    built = []
+
+    def quantize(layer):
+        built.append(layer)
+        return "w_i8", "w_scale"
+
+    provider = _hooked_provider(monkeypatch, quantize)
+    layers = [provider.load(path)[0].layer for path in ("a", "b", "a")]
+    assert len({id(layer) for layer in layers}) == 3
+    assert [id(layer) for layer in built] == [id(layer) for layer in layers]
+
+
+def test_a_failed_shadow_build_is_not_repeated_on_every_request(monkeypatch):
+    attempts = []
+
+    def quantize(layer):
+        attempts.append(id(layer))
+        raise RuntimeError("out of memory")
+
+    provider = _hooked_provider(monkeypatch, quantize)
+    model, _ = provider.load("base")
+    for _ in range(3):
+        assert provider.load("base") == (model, "tok")  # serving goes on with the 4-bit weights
+    assert len(attempts) == 1
+
+
+def _fake_shadow_buffers(layer):
+    rows, packed_cols = layer["weight"].shape
+    return _FakeArray((rows, packed_cols * (32 // layer.bits))), _FakeArray((rows,), 4)
+
+
+def _shadow_refs(layer):
+    state = layer._w8a8_shadow_state
+    weight, scale, bias, *_ = state.dense[id(layer)]
+    return tuple(weakref.ref(obj) for obj in (state, weight, scale, bias))
+
+
+def test_replacing_a_model_releases_its_shadow_buffers(monkeypatch):
+    provider = _hooked_provider(monkeypatch, _fake_shadow_buffers)
+    old, _ = provider.load("a")
+    replaced = weakref.ref(old)
+    refs = _shadow_refs(old.layer)
+    new, _ = provider.load("b")
+    # An in-flight owner may still be using the old model. Holding it through
+    # the switch also rules out Python reusing its id for the new model.
+    assert new is not old
+    assert all(ref() is not None for ref in refs)
+    del old
+    gc.collect()
+    assert replaced() is None
+    assert all(ref() is None for ref in refs)
+    assert id(new.layer) in new.layer._w8a8_shadow_state.dense
+
+
+def test_explicit_detach_releases_shadow_without_unloading_base(monkeypatch):
+    provider = _hooked_provider(monkeypatch, _fake_shadow_buffers)
+    from mlx_omarchy_serve.w8a8_prefill import detach_w8a8_prefill_shadow
+
+    model, _ = provider.load("a")
+    refs = _shadow_refs(model.layer)
+    base_weight = model.layer["weight"]
+
+    detach_w8a8_prefill_shadow(model)
+    gc.collect()
+    assert not hasattr(model.layer, "_w8a8_shadow_state")
+    assert all(ref() is None for ref in refs)
+    assert provider.model is model
+    assert model.layer["weight"] is base_weight

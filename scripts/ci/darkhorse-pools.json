@@ -1,0 +1,14 @@
+{
+  "pools": [
+    {
+      "id": "mlx-build-t3",
+      "tiers": ["T3"],
+      "route": "worker",
+      "runner": "omp",
+      "provider": "local",
+      "family": "build",
+      "model": "cmake",
+      "max_concurrency": 1
+    }
+  ]
+}

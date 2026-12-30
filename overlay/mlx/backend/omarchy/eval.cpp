@@ -184,7 +184,7 @@ void eval(array& arr, bool needs_fence) {
   // work here.
   (void)needs_fence;
   static const bool fold_timing =
-      std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_FOLD_TIMING") != nullptr;
   EvalPhaseTimer total_timer(0, fold_timing);
   if (fold_timing) {
     omarchy::eval_phase_slots()[5] += 1.0;
@@ -233,7 +233,7 @@ void eval(array& arr, bool needs_fence) {
       : 0;
   if (g_first_state == 0 && !batch_open) {
     g_first_state = omarchy::batch_first_budget() > 0 ? 1 : 2;
-    static const bool trace_first = std::getenv("MLX_OMARCHY_BATCH_TRACE") != nullptr;
+    static const bool trace_first = omarchy::env_str("MLX_OMARCHY_BATCH_TRACE") != nullptr;
     if (trace_first) {
       std::fprintf(stderr, "[batchfirst] graph start state=%d last_completion=%llu drained=%llu\n",
                    g_first_state,
@@ -282,7 +282,7 @@ void eval(array& arr, bool needs_fence) {
           ? std::string_view(arr.primitive().name())
           : std::string_view("<detached>");
       static const bool pure_memo_enabled = [] {
-        const char* e = std::getenv("MLX_OMARCHY_PURE_MEMO");
+        const char* e = omarchy::env_str("MLX_OMARCHY_PURE_MEMO");
         return e == nullptr || e[0] == '\0' || std::strcmp(e, "0") != 0;
       }();
       bool memo_satisfied = false;
@@ -430,7 +430,7 @@ void eval(array& arr, bool needs_fence) {
 
 void finalize(Stream s) {
   static const bool fold_timing =
-      std::getenv("MLX_OMARCHY_FOLD_TIMING") != nullptr;
+      omarchy::env_str("MLX_OMARCHY_FOLD_TIMING") != nullptr;
   EvalPhaseTimer finalize_timer(4, fold_timing);
   omarchy::trace::counters().omarchy_finalize_calls++;
   // MLX_OMARCHY_DEFER_COMMIT: keep the open batch across graph-eval
@@ -451,7 +451,7 @@ void finalize(Stream s) {
   // Batching still happens: every dispatch recorded between finalizes
   // (one whole graph evaluation) shares one open command buffer.
   {
-    static const bool trace_first = std::getenv("MLX_OMARCHY_BATCH_TRACE") != nullptr;
+    static const bool trace_first = omarchy::env_str("MLX_OMARCHY_BATCH_TRACE") != nullptr;
     if (trace_first) {
       std::fprintf(stderr, "[batchfirst] finalize\n");
     }

@@ -344,18 +344,22 @@ class MirrorSummaryEscapeTests(unittest.TestCase):
                          mirror.q.record_benchmarks):
             with self.assertRaises(RecursionError):
                 run_with_small_stack(lambda: accessor(nested))
-        with self.assertRaises(OverflowError):
-            mirror.q.record_benchmarks(huge)
+        # a huge JSON whole number is not a measurement: the row is skipped,
+        # so record_benchmarks returns [] instead of raising, and the summary
+        # counts 0 usable benchmarks for that record rather than rendering "-"
+        self.assertEqual(mirror.q.record_benchmarks(huge), [])
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "SUMMARY.md"
             run_with_small_stack(lambda: mirror.write_summary(
                 out, BASE_URL, [nested, huge], None))
             rows = _table_rows(out)
         self.assertEqual(rows, [
-            f"| [{sha[:12]}]({BASE_URL}/v1/results/{sha}) "
+            f"| [{_sha('b')[:12]}]({BASE_URL}/v1/results/{_sha('b')}) "
             f"| deep | - | - | - | - "
-            f"| [-]({BASE_URL}/v1/results/{sha}/archive) |"
-            for sha in (_sha("b"), _sha("c"))
+            f"| [-]({BASE_URL}/v1/results/{_sha('b')}/archive) |",
+            f"| [{_sha('c')[:12]}]({BASE_URL}/v1/results/{_sha('c')}) "
+            f"| deep | - | - | - | - "
+            f"| [0]({BASE_URL}/v1/results/{_sha('c')}/archive) |",
         ])
 
     def test_lone_surrogates_still_write_summary(self):

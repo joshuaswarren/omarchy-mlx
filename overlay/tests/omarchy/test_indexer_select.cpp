@@ -9,6 +9,7 @@
 // still pins engagement for the hardware tickets.
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest/doctest.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -18,7 +19,9 @@
 #include <limits>
 #include <vector>
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/device.h"
+#include "mlx/backend/omarchy/env.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/fast.h"
 #include "mlx/ops.h"
@@ -193,6 +196,69 @@ TEST_CASE("indexer scores match the composed relu-sum masked matmul") {
   }
 }
 
+TEST_CASE("row-layout indexer scores are bit-identical to the per-thread kernel") {
+  if (!have_gpu()) return;
+  using omarchy::ComputeKernel;
+  auto s = gpu_stream();
+  auto run = [&](const char* row, const array& q, const array& bk, int offset) {
+    setenv("MLX_OMARCHY_INDEXER_SCORE_ROW", row, 1);
+    omarchy::env_note_eval();
+    auto out = fast::indexer_scores(q, bk, offset, 4, 0.0883883461f, s);
+    eval(out);
+    synchronize(s);
+    const auto kernel = static_cast<ComputeKernel>(
+        omarchy::trace::counters().last_dispatched_kernel.load());
+    unsetenv("MLX_OMARCHY_INDEXER_SCORE_ROW");
+    omarchy::env_note_eval();
+    return std::pair{out, kernel};
+  };
+  struct Case {
+    int B, H, S, D, nb, first; // first: leading keys elements to skip
+    bool row_layout;
+  };
+  for (const Case c : {
+           Case{1, 4, 1, 128, 160, 0, true},
+           Case{1, 4, 7, 128, 300, 0, true}, // blocks span two workgroups
+           Case{2, 8, 3, 64, 257, 0, true},
+           Case{1, 4, 2, 128, 160, 2, true},
+           Case{1, 6, 2, 128, 160, 0, false}, // heads not in fours
+           Case{1, 4, 2, 60, 160, 0, false}, // width not in eights
+       }) {
+    for (bool bf16 : {false, true}) {
+      for (int offset : {0, 2, 4 * c.nb / 2, 4 * c.nb}) {
+        auto q = pattern({c.B, c.H, c.S, c.D}, 11, 0.5f, 0.0f);
+        // Every fourth row of a wider cache, like the model's block keys.
+        auto cache = pattern({c.B, c.nb * 4, c.D + c.first}, 12, 0.4f, 0.0f);
+        if (bf16) {
+          cache = astype(cache, bfloat16, s);
+        }
+        eval(q, cache);
+        auto bk = slice(
+            cache,
+            {0, 3, c.first},
+            {c.B, c.nb * 4, c.D + c.first},
+            {1, 4, 1},
+            s);
+        auto [base, base_kernel] = run("0", q, bk, offset);
+        auto [row, row_kernel] = run("1", q, bk, offset);
+        CAPTURE(c.H);
+        CAPTURE(c.D);
+        CAPTURE(c.nb);
+        CAPTURE(c.first);
+        CAPTURE(bf16);
+        CAPTURE(offset);
+        const auto plain = bf16 ? ComputeKernel::IndexerScoreBF16
+                                : ComputeKernel::IndexerScoreF32;
+        const auto by_row = bf16 ? ComputeKernel::IndexerScoreRowBF16
+                                 : ComputeKernel::IndexerScoreRowF32;
+        CHECK_EQ(base_kernel, plain);
+        CHECK_EQ(row_kernel, c.row_layout ? by_row : plain);
+        CHECK(arrays_equal(view(row, uint32, s), view(base, uint32, s)));
+      }
+    }
+  }
+}
+
 TEST_CASE("indexer expand matches the composed token/mask tail") {
   if (!have_gpu()) return;
   auto s = gpu_stream();
@@ -310,6 +376,77 @@ TEST_CASE("unsupported inputs still return the composed result") {
   eval({got[0], got[1], want_tok, want_valid});
   CHECK(arrays_equal(got[0], want_tok));
   CHECK(arrays_equal(got[1], want_valid));
+}
+
+// INDEXER_SCORE_BENCH=1 runs it. On a discrete card set
+// MLX_OMARCHY_VRAM_ACTIVATIONS=1 too, or the keys stay in host memory and the
+// numbers measure the link.
+TEST_CASE("row-layout indexer score ABBA timing") {
+  if (std::getenv("INDEXER_SCORE_BENCH") == nullptr || !have_gpu()) return;
+  auto s = gpu_stream();
+  const int H = 4, D = 128, r = 4, calls = 32, rounds = 12;
+  std::cout << "[provenance] indexer_score_row mlx=" << mlx::core::version()
+            << " device=\"" << omarchy::device(0).capabilities().device_name
+            << "\"\n";
+  struct Shape2 {
+    int S, kv_len;
+  };
+  for (const Shape2 c : {Shape2{1, 8192}, Shape2{1, 32768}, Shape2{1, 262144},
+                         Shape2{64, 8192}, Shape2{64, 32768}}) {
+    const int nb = c.kv_len / r;
+    // Computed on the GPU, so they live where the model's arrays do.
+    auto q = multiply(pattern({1, H, c.S, D}, 5, 0.5f, 0.0f), array(1.0f), s);
+    auto cache = astype(pattern({1, c.kv_len, D}, 6, 0.4f, 0.0f), bfloat16, s);
+    eval(q, cache);
+    auto bk = slice(cache, {0, r - 1, 0}, {1, c.kv_len, D}, {1, r, 1}, s);
+    std::vector<array> last;
+    auto run_us = [&](const char* row) {
+      setenv("MLX_OMARCHY_INDEXER_SCORE_ROW", row, 1);
+      omarchy::env_note_eval();
+      // Every block is visible at these offsets, so each call does full work.
+      std::vector<array> outs;
+      for (int i = 0; i < calls; ++i) {
+        outs.push_back(
+            fast::indexer_scores(q, bk, c.kv_len + i, r, 0.0883883461f, s));
+      }
+      synchronize(s);
+      const auto t0 = std::chrono::steady_clock::now();
+      eval(outs);
+      synchronize(s);
+      const auto t1 = std::chrono::steady_clock::now();
+      const auto want = row[0] == '1'
+          ? omarchy::ComputeKernel::IndexerScoreRowBF16
+          : omarchy::ComputeKernel::IndexerScoreBF16;
+      REQUIRE_EQ(
+          omarchy::trace::counters().last_dispatched_kernel.load(),
+          static_cast<int64_t>(want));
+      last = outs;
+      return std::chrono::duration<double, std::micro>(t1 - t0).count() / calls;
+    };
+    run_us("0");
+    const auto base_out = last;
+    run_us("1");
+    CHECK(arrays_equal(
+        view(last.back(), uint32, s), view(base_out.back(), uint32, s)));
+    std::vector<double> base, row;
+    for (int i = 0; i < rounds; ++i) {
+      base.push_back(run_us("0"));
+      row.push_back(run_us("1"));
+      row.push_back(run_us("1"));
+      base.push_back(run_us("0"));
+    }
+    unsetenv("MLX_OMARCHY_INDEXER_SCORE_ROW");
+    omarchy::env_note_eval();
+    std::sort(base.begin(), base.end());
+    std::sort(row.begin(), row.end());
+    const size_t n = base.size();
+    std::cout << "[indexer_score_row] S=" << c.S << " kv_len=" << c.kv_len
+              << " base_us median=" << base[n / 2] << " p10=" << base[n / 10]
+              << " p90=" << base[n * 9 / 10] << " | row_us median="
+              << row[n / 2] << " p10=" << row[n / 10]
+              << " p90=" << row[n * 9 / 10]
+              << " | speedup=" << base[n / 2] / row[n / 2] << "x\n";
+  }
 }
 
 TEST_CASE("indexer select A/B timing") {

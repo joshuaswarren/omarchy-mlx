@@ -1,0 +1,31 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -1204,9 +1204,13 @@
+                 return _process_and_sample(None, logits.squeeze(0))
+ 
+     def _prefill(model, cache, y):
++        serve_step = getattr(model, "serve_token_id", None)
+         while y.size > 1:
+             n_to_process = min(prefill_step_size, y.size - 1)
+-            model(y[:n_to_process][None], cache=cache)
++            if serve_step is None:
++                model(y[:n_to_process][None], cache=cache)
++            else:
++                serve_step(y[:n_to_process])
+             quantize_cache_fn(cache)
+             mx.eval([c.state for c in cache])
+             y = y[n_to_process:]
+@@ -1231,6 +1235,13 @@
+             return mx.array([], mx.uint32)
+         if lookup:
+             return mx.array(draft_list, mx.uint32)
++        if logits_processors is None:
++            serve_ids = getattr(draft_model, "serve_token_ids", None)
++            if serve_ids is not None:
++                # Peaked-logit shim: the loop below would build a vocab-wide
++                # -1e9 fill per token and logsumexp it only to recover the id
++                # the shim already has. Serve the ids directly.
++                return serve_ids(y, num_draft)
+         ys = []
+         for _ in range(num_draft):
+             y, _ = _step(draft_model, draft_cache, y)

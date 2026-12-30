@@ -12,6 +12,13 @@
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer GateUpBuf { uint16_t values[]; } gu_data;
@@ -59,8 +66,8 @@ void element(uint idx) {
   uint in_idx = params.lhs_offset + idx * 2u;
   float g = bf16_load(gu_data.values[in_idx]);
   float u = bf16_load(gu_data.values[in_idx + 1u]);
-  float g_cap = tanh(g / params.alpha) * params.alpha;
-  float u_cap = tanh(u / params.beta) * params.beta;
+  float g_cap = safe_tanh(g / params.alpha) * params.alpha;
+  float u_cap = safe_tanh(u / params.beta) * params.beta;
   float sig = 1.0 / (1.0 + exp(-g));
   out_data.values[params.output_offset + idx] = bf16_store(g_cap * sig * u_cap);
 }

@@ -40,8 +40,10 @@
 #include "mlx/backend/omarchy/allocator.h"
 #include "mlx/backend/omarchy/ane/bundle.h"
 #include "mlx/backend/omarchy/compute.h"
+#include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/m2v_route.h"
+#include "mlx/backend/omarchy/msl_barrier.h"
 #include "mlx/backend/omarchy/unsupported.h"
 
 #include "translation_version.h"
@@ -105,7 +107,7 @@ struct TemporaryFile {
     // instead of unlinking it — shader-debugging sessions diff the emitted
     // text; default stays delete-on-exit.
     static const bool keep_shader =
-        std::getenv("MLX_OMARCHY_KEEP_SHADER") != nullptr;
+        omarchy::env_str("MLX_OMARCHY_KEEP_SHADER") != nullptr;
     if (!path.empty() && !keep_shader) {
       unlink(path.c_str());
     }
@@ -2034,6 +2036,9 @@ void strip_msl_comments(std::string& text) {
         out.append(text, i, n - i);
         break;
       }
+      // A block comment separates preprocessing tokens: `if/**/constexpr`
+      // must not become the single identifier `ifconstexpr`.
+      out += ' ';
       i = end + 2;
     } else {
       out += c;
@@ -2584,9 +2589,7 @@ void translate_header(std::string& header) {
   // such qualifier and glslang rejects it, so drop it (2026-10-08
   // KernelRecheck). Header-only: `inline` stays a legal body identifier.
   replace_word(header, "inline", "");
-  replace_all(
-      header, "threadgroup_barrier(mem_flags::mem_threadgroup)", "barrier()");
-  replace_all(header, "threadgroup_barrier(mem_flags::mem_device)", "barrier()");
+  header = omarchy::lower_msl_barriers(header);
   replace_all(header, "simd_sum", "subgroupAdd");
   replace_all(header, "simd_max", "subgroupMax");
   replace_all(header, "simd_min", "subgroupMin");
@@ -3583,19 +3586,26 @@ size_t constexpr_stmt_end(const std::string& body, size_t pos) {
 void translate_if_constexpr(std::string& body) {
   size_t scan = 0;
   for (;;) {
-    const size_t pos = find_no_comment(body, "if constexpr", scan);
+    const size_t pos = find_no_comment(body, "if", scan);
     if (pos == std::string::npos) {
       return;
     }
-    if (pos > 0 &&
-        (std::isalnum(static_cast<unsigned char>(body[pos - 1])) ||
-         body[pos - 1] == '_')) {
-      scan = pos + 12;
+    scan = pos + 2;
+    if (!word_at(body, pos, "if") ||
+        (pos > 0 &&
+         (std::isalnum(static_cast<unsigned char>(body[pos - 1])) ||
+          body[pos - 1] == '_'))) {
       continue;
     }
-    const size_t open = skip_ws(body, pos + 12);
+    // MSL separates the two tokens with any whitespace (including
+    // stripped comments). Missing the fold would emit invalid `if const`.
+    const size_t keyword = skip_ws(body, scan);
+    if (!word_at(body, keyword, "constexpr")) {
+      continue;
+    }
+    const size_t keyword_end = keyword + 9;
+    const size_t open = skip_ws(body, keyword_end);
     if (open >= body.size() || body[open] != '(') {
-      scan = pos + 12;
       continue;
     }
     // A preceding `else` binds this if into an outer else-if chain — the
@@ -3648,8 +3658,7 @@ void translate_if_constexpr(std::string& body) {
         scan = pos;
       }
     } else {
-      body.replace(pos, 12, "if");
-      scan = pos + 2;
+      body.replace(pos, keyword_end - pos, "if");
     }
   }
 }
@@ -3945,8 +3954,7 @@ Translation translate_msl(
   replace_all(body, "metal::fast::", "");
   replace_all(body, "metal::", "");
   map_numeric_limits(body);
-  replace_all(body, "threadgroup_barrier(mem_flags::mem_threadgroup)", "barrier()" );
-  replace_all(body, "threadgroup_barrier(mem_flags::mem_device)", "barrier()");
+  body = omarchy::lower_msl_barriers(body);
   replace_all(body, "simd_sum", "subgroupAdd");
   replace_all(body, "simd_prefix_inclusive_sum", "subgroupInclusiveAdd");
   replace_all(body, "simd_prefix_exclusive_sum", "subgroupExclusiveAdd");
@@ -4607,7 +4615,7 @@ Translation translate_msl(
       body.find("memory_order") != std::string::npos ||
       body.find("atomic_fetch") != std::string::npos ||
       body.find("[[") != std::string::npos) {
-    if (std::getenv("MLX_OMARCHY_TRANSLATE_DEBUG")) {
+    if (omarchy::env_str("MLX_OMARCHY_TRANSLATE_DEBUG")) {
       for (const char* tok : {"threadgroup", "memory_order", "atomic_fetch", "[["}) {
         auto pos = body.find(tok);
         if (pos != std::string::npos) {
@@ -4642,6 +4650,10 @@ Translation translate_msl(
     glsl << "#extension GL_KHR_shader_subgroup_basic : require\n"
          << "#extension GL_KHR_shader_subgroup_arithmetic : require\n"
          << "#extension GL_KHR_shader_subgroup_shuffle : require\n";
+  }
+  if (omarchy::uses_scoped_barrier(body) ||
+      omarchy::uses_scoped_barrier(header)) {
+    glsl << "#extension GL_KHR_memory_scope_semantics : require\n";
   }
   glsl << "#define __FAST_MATH__ " << (compile_mode == 2 ? 1 : 0) << "\n";
   // MSL kernels use the C math-huge-value identifiers freely
@@ -4824,7 +4836,7 @@ constexpr char kSpirvCacheMagic[] = "MLXOSPV1";
 constexpr size_t kSpirvCacheMagicSize = 8;
 
 std::string spirv_cache_root() {
-  if (const char* configured = std::getenv("MLX_OMARCHY_SPIRV_CACHE")) {
+  if (const char* configured = omarchy::env_str("MLX_OMARCHY_SPIRV_CACHE")) {
     // Empty or "0" turns the disk layer off; any other value relocates it.
     const std::string value = configured;
     return (value.empty() || value == "0") ? std::string{} : value;
@@ -5411,15 +5423,31 @@ void CustomKernel::eval_gpu(
     try {
       m2v_attempted = true;
       const auto& module = m2v::cached_module(source_, entry_name);
+      const auto& m2v_caps = encoder.device().hardware_capabilities();
+      m2v::M2vDeviceFeatures m2v_features;
+      m2v_features.shader_int8 = m2v_caps.shader_int8;
+      m2v_features.shader_int16 = m2v_caps.shader_int16;
+      m2v_features.shader_int64 = m2v_caps.shader_int64;
+      m2v_features.shader_float16 = m2v_caps.shader_float16;
+      m2v_features.storage_buffer_16bit_access =
+          m2v_caps.storage_buffer_16bit_access;
+      m2v_features.variable_pointers = m2v_caps.variable_pointers;
+      m2v_features.variable_pointers_storage_buffer =
+          m2v_caps.variable_pointers_storage_buffer;
+      m2v_features.vulkan_memory_model = m2v_caps.vulkan_memory_model;
+      m2v_features.cooperative_matrix =
+          m2v_caps.cooperative_matrix_f32_8 || m2v_caps.cooperative_matrix_bf16 ||
+          m2v_caps.cooperative_matrix_s8_16 ||
+          m2v_caps.cooperative_matrix_s8_m8n16k32 ||
+          !m2v_caps.cooperative_matrix_shapes.empty();
       const std::string problem = m2v::validate_dispatch(
           module.reflection,
           bindings.size(),
           {static_cast<uint32_t>(local_x),
            static_cast<uint32_t>(local_y),
            static_cast<uint32_t>(local_z)},
-          encoder.device()
-              .hardware_capabilities()
-              .cooperative_matrix_f32_8);
+          m2v_caps.cooperative_matrix_f32_8,
+          m2v_features);
       if (!problem.empty()) {
         throw std::runtime_error(problem);
       }

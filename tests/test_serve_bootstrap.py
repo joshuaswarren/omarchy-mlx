@@ -447,17 +447,43 @@ class PatchFetchTests(unittest.TestCase):
             # apply script) live in patches/mlx-lm-0.32/ and not in the flat directory.
             only_032 = {
                 "mlx-lm-server-skip-logprob-read.patch",
+                "mlx-lm-batch-decode-history.patch",
+                "mlx-lm-server-cache-sampler.patch",
+                "mlx-lm-kv-precision-boundary.patch",
+                "mlx-lm-server-consumer-detokenize.patch",
                 "mlx-lm-kvarn-kv.patch",
                 "mlx-lm-afmoe-eq4-topk.patch",
+                "mlx-lm-twoseg-affine-quant.patch",
                 "mlx-lm-twoseg-kv.patch",
+                "mlx-lm-twoseg-sealkv.patch",
+                "mlx-lm-gpu-suffix.patch",
+                "mlx-lm-rotating-quantized-state.patch",
                 "mlx-lm-sealkv.patch",
+                "mlx-lm-sealkv-prokv.patch",
+                "mlx-lm-batch-kv-compress.patch",
+                "mlx-lm-batch-rotating-kv.patch",
+                "mlx-lm-gdn-lazy-gates.patch",
+                "mlx-lm-qwen4-split-prefix.patch",
             }
             self.assertEqual(needed - fetched - only_032, set())
             # The 0.32 series directory ships beside the flat one (issue #217):
             # a venv moved to mlx-lm 0.32 must be patchable from the prefix.
             fetched32 = {p.name for p in (prefix / "patches" / "mlx-lm-0.32").iterdir()}
             self.assertIn("mlx-lm-greedy-prune.patch", fetched32)
+            self.assertIn("mlx-lm-cold-prefix-kv.patch", fetched & fetched32)
+            for module in ("__init__.py", "prefix_kv.py", "kv_hot_cold.py"):
+                self.assertTrue((prefix / "omarchy_mlx" / module).is_file())
             self.assertEqual(only_032 - fetched32, set())
+            # Chunked prefill ships the base.py hook in both series and its
+            # shared helper alongside the installer.
+            prefill_patch = "mlx-lm-prefill-sdpa-tiles.patch"
+            self.assertIn(prefill_patch, needed)
+            self.assertIn(prefill_patch, fetched & fetched32)
+            self.assertTrue((prefix / "scripts" / "omarchy_prefill_sdpa.py").is_file())
+            # The Ling registry entry imports the sibling CSA module on
+            # mlx-lm 0.32; a piped install must fetch both source assets.
+            for module in ("ling33.py", "ling33_csa.py", "ling33-csa-license.txt"):
+                self.assertTrue((prefix / "omarchy_mlx" / module).is_file(), module)
 
 
 if __name__ == "__main__":

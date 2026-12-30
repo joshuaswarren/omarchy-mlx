@@ -553,6 +553,9 @@ A preflight pass is not a measured peak or a guarantee against unrelated applica
 The assistant reserves both models and optional speech workers together through batch admission.
 It must never make fit depend on swap, silent model substitution, or CPU tensor fallback.
 
+On a discrete GPU, the admitted context also passes the device-local KV budget (`serve/mlx_omarchy_serve/vram_kv.py`): the cap is the card heap minus the resident weights and the workspace reserve, in bytes per token, and an over-budget `--context` is clamped to it with a warning.
+The KV cache then stays in VRAM for every admitted request.
+
 On the MLX-LM route, [the project shim](../serve/mlx_omarchy_serve/_mlxlm_server.py) enforces prompt plus output within admitted context.
 It pins MLX-LM 0.31.3, rejects invalid token arguments, and limits generation concurrency to one.
 Prompt-cache entries add to the admitted memory bound.
@@ -560,10 +563,23 @@ Started by the assistant manager, the shim claims its reservation before any wei
 The oMLX route has no verified server-side context cap and prints a warning.
 Module routes use an in-repository allowlist for Laya and Bonsai; arbitrary catalog-named Python modules never execute.
 
+## Model warm-cache eviction policy
+
+The warm cache is the downloaded-weights cache under the Hugging Face hub directory (`models--*` folders). Copies there are re-downloadable, so serve may free them; a RESIDENT service is never touched — eviction only ever removes cache directories, it never stops a running worker.
+
+Policy (implemented once, in `serve/mlx_omarchy_serve/warm_cache.py`):
+
+- When the disk lacks space for a new download, the approval prompt warns that unpinned models may be evicted. After approval, the CLI checks the snapshot and free space again. If the disk filled up after a plan that showed enough room, run the command again to review the new plan. A memory refusal leaves the cache intact.
+- All-or-nothing: the plan must free at least the download's disk need, or NOTHING is deleted — a doomed download never destroys the cache for zero benefit. The refusal still names the pins file so the operator can see what was protected and either pin less or free space by hand.
+- Order: least-recently-used first, where recency is the newest file mtime inside the model's cache directory.
+- Protected: (1) repo ids in the pins file — `warm-cache-pins` under the data root (`$MLX_OMARCHY_HOME`, default `~/.local/share/mlx-omarchy/`), one repo id per line, `#` comments; empty or absent means everything cached is evictable; (2) the repo being downloaded; (3) every repo any active serve reservation mentions (resident services' files are never removed underneath them). An unreadable reservation store fails closed: nothing is evicted.
+- Only `models--*` directories are candidates. Local-path models and anything outside the hub cache are never touched.
+- Pin encoding caveat: HF cache directory names encode `/` as `--`; a repo id that itself contains `--` decodes ambiguously — pin such a repo by its exact cache directory name (`models--…`).
+
 ## Offline operation
 
 After the runtime and model artifacts are prepared, `--offline` or `MLX_OMARCHY_OFFLINE=1` disables catalog refresh and model downloads.
-The CLI uses cached or bundled catalog data and checks local snapshot completeness before serving.
+The CLI uses cached or bundled catalog data and checks local snapshot completeness before serving. A complete cached snapshot needs no download space. Offline runs leave the warm cache intact.
 A missing model produces a refusal, not an attempted download.
 This does not make the installer offline: Python dependencies, converted Laya files, and every other required artifact must already exist.
 
@@ -575,6 +591,46 @@ No such end-to-end assistant qualification is claimed here.
 
 Keep all development servers on loopback. Do not expose these unauthenticated endpoints to a LAN or the internet.
 No model load enables `trust_remote_code`. Unsupported operations must fail by name rather than run CPU tensors.
+
+## eGPU device pool
+
+`mlx_omarchy_serve.device_pool.DevicePool` runs one worker process per
+device and spreads requests over the eGPUs. Each worker is pinned to its
+device with `MLX_OMARCHY_DEVICE_INDEX`: a pinned process routes every
+primitive to that card. In-process `mx.Device(mx.gpu, n)` is not used,
+because most backend call sites resolve the default device and would split
+one request across cards.
+
+- `enumerate_devices()` lists the supported devices from
+  `mx.device_count(mx.gpu)` and `mx.device_info(mx.Device(mx.gpu, i))`.
+  A device on the Honeykrisp or Borealis driver (`architecture`) is the
+  internal GPU; every other device is an eGPU.
+- `DevicePool(target)` runs one worker per eGPU, started on its first
+  request. `target(device)` runs in the worker and returns a handler that
+  turns one picklable request into one picklable response;
+  `submit(request)` returns a `concurrent.futures.Future`.
+- `pool.live_devices`, `pool.running_devices` and `pool.evicted` report
+  the devices not evicted, the devices with a live worker, and the
+  devices lost.
+- Balance: `submit(request)` goes to the worker with the fewest requests
+  in flight, round-robin among equals.
+- `submit(request, priority=1)` prefers the eGPU with the most free VRAM
+  (total minus used bytes), then the lowest GPU busy percentage. Positive
+  priority affects placement, not queue order. With multiple live eGPUs
+  the pool reads `mlx-omarchy-info --list-devices --json` and matches
+  workers by PCI address or, without one, by unique device name. Only
+  complete readings compete. Ties and unavailable inventory use normal
+  balancing.
+- Failover: a worker that reports `VK_ERROR_DEVICE_LOST`, exits, or cannot
+  start is evicted and its request is retried once on a surviving eGPU.
+  When no eGPU is left the internal GPU takes over, and only then is its
+  worker started. An ordinary error from the handler reaches the request's
+  future and does not evict the device.
+- Without an eGPU the internal GPU serves alone; with no device the pool
+  raises.
+
+`tests/test_device_pool.py` covers classification, balance, and failover
+with real worker processes.
 
 ## Install and check the backend
 
@@ -648,6 +704,87 @@ variables. Claude Code uses Anthropic Messages rather than OpenAI chat;
 it needs a separately configured compatible proxy. Do not assume an
 OpenAI URL alone makes that protocol work. Stop a foreground server with
 Ctrl-C.
+
+### Thermal-pressure events for an admission gate
+
+The serve loop samples the SoC die sensors and fans once a second
+(`serve/mlx_omarchy_serve/thermal.py`). While the pressure is over its
+threshold it halves the decode batch, the prefill batch and the prefill
+chunk, and holds new requests in a queue instead of admitting them past the
+shrunken batch. `MLX_OMARCHY_THERMAL_STEP=0` installs no governor at all.
+
+The loop reports the *sustained* state on stderr, one line per transition:
+
+```
+[thermal] {"event": "thermal_pressure", "state": "sustained", ...}
+```
+
+- `state` is `sustained` once the die has held over the threshold for
+  `SUSTAINED_SECONDS` (5 s) without a dip through the hysteresis band, and
+  `nominal` when it stands down. One reading over the threshold is a warm
+  step, not a throttle, so it publishes nothing. Each transition publishes
+  once, never once per sample.
+- `batch_size_multiplier` is the fraction of the admitted decode batch the
+  loop is running at (`0.5` while governed). It is `1.0` when the loop is at
+  its launched size, including a one-request server that cannot shrink.
+- `batch_size`/`admitted_batch_size`, `prefill_batch_size` and
+  `prefill_step` report the governed and admitted sizes, so a reader sees
+  the cut rather than a ratio it has to trust.
+- `pressure`, `temp_c`, `sensor` and `fan_rpm` are the reading the transition
+  was made from.
+
+`GET /health` publishes the same `batch_size_multiplier` (plus the current
+sizes and `queueing`) for a reader that polls instead of tailing the stream.
+`MLX_OMARCHY_THERMAL_EVENTS=0` silences the stream and leaves the governor's
+own cut in place.
+
+NeuralSplice's admission gate reads the stream to decide whether to keep
+admitting work to this host; `omarchy_mlx/downshift_kv.py`'s
+`kv_tier_footprint` sizes the conductor's KV spill against the same pressure.
+
+Alongside the ratio, the governor names a discrete `state` and the single
+`max_agent_slots` ceiling that state admits. `/health` carries both, and so
+does the `/v1/models` entry (under `admission`), so a probe that already
+fetches the model list reads the ceiling without a second request:
+
+```json
+{"state": "throttled", "max_agent_slots": 4}
+```
+
+`state` is `nominal` at or under the pressure threshold (0.5, 77.5 °C),
+`throttled` above it, and `critical` above 0.95 (93.25 °C, the last of the
+headroom before the throttle point). A hot governor stays `throttled` through
+its hysteresis band (down to 0.4) until the pressure falls below it, so a die
+sitting on the threshold does not flip the state or the ceiling.
+`max_agent_slots` is the admitted decode
+batch scaled by the state: the whole batch when nominal, the governor's half
+when throttled, and one slot when critical. It is never zero while the server
+answers, never over the admitted batch, and `null` when nothing is governed
+(no governor, no admitted batch, or a distributed server, which the loop
+leaves as launched). It is the same number the decode batch is set to, so the
+published ceiling is the enforced one.
+
+This is an advertisement of the cut the server applies, not a promise about a
+real die: the states and ceilings are pinned by unit tests with scripted
+readings (`tests/test_serve_thermal_slots.py`), and no Apple Silicon run has
+driven them under real pressure yet.
+
+### Interactive priority for dedicated MLX-LM workers
+
+On the patched MLX-LM 0.31.3 server, `--interactive-priority` replaces native
+batching with cooperative scheduling for a dedicated resident model.
+`X-Darkhorse-Priority: background` (also `p1` and `p2`) marks work that can
+yield; unmarked requests and `p0` stay interactive. A waiting interactive
+request for the same model/adapter can run at a background prefill chunk or
+decode token boundary, then the background request resumes without replaying
+its prompt or dropping its stream. The worker retains both requests' state
+during the handoff.
+
+The option is off by default. Use it only with enough memory for one paused
+background cache plus the active interactive cache. Distributed and
+speculative-draft requests do not hand off in flight. Model/adapter changes
+and pairs that would share mutable sampling state also wait for the active
+request to finish.
 
 ## Historical server measurements — not current model recommendations
 

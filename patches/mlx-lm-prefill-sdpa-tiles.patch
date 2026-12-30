@@ -1,0 +1,36 @@
+--- a/mlx_lm/models/base.py
++++ b/mlx_lm/models/base.py
+@@ -178,6 +178,23 @@
+     return out
+ 
+ 
++# Chunked prefill attention (mlx-omarchy). The dense fallback materializes
++# B*H*L*S f32 scores in one call -- ~64 GiB at 32Kx32K/16 heads.
++# MLX_OMARCHY_PREFILL_CHUNK=1 enables an opt-in tiled serving route.
++# The normal fused/composed route remains the default. The trainer
++# does not pass a KV cache, and the tiled call's mx.eval cannot run
++# inside the compiled training step.
++#
++def _prefill_sdpa_route(queries, keys, values, mask, sinks, scale, cache):
++    if cache is None or os.environ.get("MLX_OMARCHY_PREFILL_CHUNK") != "1":
++        return None
++    try:
++        from mlx_lm.omarchy_prefill_sdpa import sdpa_prefill
++    except ImportError:
++        return None
++    return sdpa_prefill(queries, keys, values, scale, mask=mask, sinks=sinks)
++
++
+ def scaled_dot_product_attention(
+     queries,
+     keys,
+@@ -261,6 +278,9 @@
+             bits=cache.bits,
+         )
+     else:
++        out = _prefill_sdpa_route(queries, keys, values, mask, sinks, scale, cache)
++        if out is not None:
++            return out
+         return mx.fast.scaled_dot_product_attention(
+             queries,
+             keys,

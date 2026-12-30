@@ -3,6 +3,8 @@
 
 #include "mlx/backend/omarchy/compiled.h"
 
+#include "mlx/backend/omarchy/device.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -195,7 +197,7 @@ void eval_compiled_tape(
   // tape-wide use count (references by other nodes plus the output
   // flag), and whether the node is a tape output. Measurement
   // instrument for the elementwise-chain census; off by default.
-  if (const char* census_path = std::getenv("MLX_OMARCHY_TAPE_CENSUS")) {
+  if (const char* census_path = omarchy::env_str("MLX_OMARCHY_TAPE_CENSUS")) {
     static FILE* census_out = std::fopen(census_path, "a");
     if (census_out) {
       std::unordered_map<std::uintptr_t, int> uses;

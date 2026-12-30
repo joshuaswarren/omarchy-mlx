@@ -43,12 +43,14 @@ OLD = """    def __call__(self, x) -> mx.array:
 
 NEW = """    def __call__(self, x) -> mx.array:
         rows = x.shape[-2]
-        n, k = self.gate_proj.weight.shape[0], x.shape[-1]
+        k = x.shape[-1]
         prefill_fold = (
-            rows >= 128 and n % 32 == 0 and k % 64 == 0
+            rows >= 128 and k % 64 == 0
             and (x.ndim == 2 or (x.ndim == 3 and x.shape[0] == 1))
             and getattr(self.gate_proj, "bits", None) == 4
             and getattr(self.gate_proj, "group_size", None) == 64
+            and getattr(self.up_proj, "bits", None) == 4
+            and (n := self.gate_proj.weight.shape[0]) % 32 == 0
             and self.gate_proj.weight.shape == (n, k // 8)
             and self.up_proj.weight.shape == (n, k // 8)
             and (mode := _os_eager_swiglu.getenv("MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU")) != "0"
@@ -61,6 +63,27 @@ NEW = """    def __call__(self, x) -> mx.array:
             return self.down_proj(gate * mx.sigmoid(gate) * self.up_proj(x))
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 """
+
+# The block this script installed while it read gate_proj.weight on every call, which fails
+# on a LoRA-wrapped gate_proj or up_proj: the wrapper has no weight of its own.
+PREV_UNGUARDED_NEW = NEW.replace(
+    """        k = x.shape[-1]
+        prefill_fold = (
+            rows >= 128 and k % 64 == 0
+            and (x.ndim == 2 or (x.ndim == 3 and x.shape[0] == 1))
+            and getattr(self.gate_proj, "bits", None) == 4
+            and getattr(self.gate_proj, "group_size", None) == 64
+            and getattr(self.up_proj, "bits", None) == 4
+            and (n := self.gate_proj.weight.shape[0]) % 32 == 0
+""",
+    """        n, k = self.gate_proj.weight.shape[0], x.shape[-1]
+        prefill_fold = (
+            rows >= 128 and n % 32 == 0 and k % 64 == 0
+            and (x.ndim == 2 or (x.ndim == 3 and x.shape[0] == 1))
+            and getattr(self.gate_proj, "bits", None) == 4
+            and getattr(self.gate_proj, "group_size", None) == 64
+""",
+)
 
 # The block this script installed while the fold took only the Qwen3-4B FFN shape.
 PREV_M1_NEW = """    def __call__(self, x) -> mx.array:
@@ -619,6 +642,7 @@ def patch_qwen3_source(text: str, path: str) -> tuple[str, str | None]:
             _has_unique_line_match(text, NEW)
             and _has_unique_line_match(text, ROWS_LINE)
             and _has_unique_line_match(text, FLAG_LINE)
+            and PREV_UNGUARDED_NEW not in text
             and PREV_M1_NEW not in text
             and PREV_M2MAX_NEW not in text
             and PREV_PREFILL512_NEW not in text
@@ -636,8 +660,8 @@ def patch_qwen3_source(text: str, path: str) -> tuple[str, str | None]:
         if NEW not in text and OLD not in text:
             present_prevs = [
                 prev
-                for prev in (PREV_M1_NEW, PREV_M2MAX_NEW, PREV_PREFILL512_NEW, PREV_BOUNDED_NEW, PREV8_NEW,
-                             PREV_NEW)
+                for prev in (PREV_UNGUARDED_NEW, PREV_M1_NEW, PREV_M2MAX_NEW, PREV_PREFILL512_NEW,
+                             PREV_BOUNDED_NEW, PREV8_NEW, PREV_NEW)
                 if prev in text
             ]
             if len(present_prevs) == 1 and _has_unique_line_match(

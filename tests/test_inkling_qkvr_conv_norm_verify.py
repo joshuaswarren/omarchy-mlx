@@ -54,7 +54,8 @@ class InklingQkvrConvNormVerifyContractTests(unittest.TestCase):
         src = SHADER.read_text(encoding="utf-8")
         for token in (
             "read_kv_tap(",
-            "if (t + 1u == params.count)",
+            "t + 1u == params.count",
+            "params.flags & 8u",
             "params.k_rowstride >> 2u",
             "params.v_rowstride >> 2u",
         ):
@@ -117,7 +118,8 @@ class InklingQkvrConvNormVerifyContractTests(unittest.TestCase):
         self.assertIn("transpose_qkv_, &conv", block)
 
         fp = FAST_PATCH.read_text(encoding="utf-8")
-        self.assertIn("q.shape(1) >= 1 && q.shape(1) <= 16", fp)
+        self.assertIn("q.shape(0) * q.shape(1) <= 16", fp)
+        self.assertIn("row_batch", fp)
         self.assertIn("bool transpose_qkv = false", fp)
         self.assertIn("transpose_qkv_", fp)
 

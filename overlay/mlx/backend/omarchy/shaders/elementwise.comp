@@ -597,6 +597,33 @@ float float_power(float base, float exponent) {
 // OMARCHY_TRIG_BUILTIN_MAX) is documented there and in
 // measured 2026-10-06.
 
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
+#ifdef HYPOT_ONLY
+// Upstream Hypot, scaled by the larger magnitude so the squares neither
+// overflow nor underflow. An infinite operand wins over NaN, as in C. A
+// separate build: the shared operation switch stays byte-identical.
+float hypot_impl(float x, float y) {
+  if (isinf(x) || isinf(y)) {
+    return uintBitsToFloat(0x7f800000u);
+  }
+  if (isnan(x) || isnan(y)) {
+    return uintBitsToFloat(0x7fc00000u);
+  }
+  float larger = max(abs(x), abs(y));
+  if (larger == 0.0) {
+    return 0.0;
+  }
+  float ratio = min(abs(x), abs(y)) / larger;
+  return larger * sqrt(1.0 + ratio * ratio);
+}
+#endif
+
 void main() {
   uint index = gl_GlobalInvocationID.x;
   uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
@@ -625,6 +652,8 @@ void main() {
     float rhs = MATERIALIZE(LOAD_VALUE(input_b.values[rhs_index]));
 #ifdef LOWERED_POWER
     float value = float_power(lhs, rhs);
+#elif defined(HYPOT_ONLY)
+    float value = hypot_impl(lhs, rhs);
 #else
     float value;
 #ifndef LITE
@@ -737,7 +766,7 @@ void main() {
         value = omarchy_trig_tan(lhs);
         break;
       case 27:
-        value = tanh(lhs);
+        value = safe_tanh(lhs);
         break;
       case 28:
         value = erf_impl(lhs);

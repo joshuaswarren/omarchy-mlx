@@ -14,12 +14,14 @@
 #include "doctest/doctest.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -28,6 +30,8 @@
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
+#include "mlx/backend/omarchy/env.h"
+#include "mlx/backend/omarchy/sdpa_split_share_select.h"
 #include "mlx/backend/omarchy/trace.h"
 #include "mlx/fast.h"
 #include "mlx/fast_primitives.h"
@@ -434,6 +438,92 @@ TEST_CASE("one-dispatch subgroup decode SDPA (issue omarchy-mlx#985): key window
   }
 }
 
+TEST_CASE("one-dispatch gate refusal names the vetoed clause (omarchy-mlx#985 debug line)") {
+  // The eval_gpu gate delegates its clause order to
+  // omarchy::sdpa_onedisp_refusal so MLX_OMARCHY_SDPA_ONEDISP_DEBUG can name
+  // the veto; this matrix pins every reason string in order.
+  omarchy::SdpaOnedispGate ok;
+  ok.env_on = true;
+  ok.device_ready = true;
+  ok.decode_env_allows = true;
+  ok.dtypes_bf16 = true;
+  ok.inputs = 3;
+  ok.has_sinks = false;
+  ok.output_logsumexp = false;
+  ok.batch = 1;
+  ok.q_len = 1;
+  ok.heads = 32;
+  ok.kv_heads = 8;
+  ok.head_dim = 128;
+  ok.v_dim = 128;
+  ok.k_len = 512;
+  ok.qkv_nonneg_strides = true;
+  ok.last_strides_unit = true;
+  ok.kv_strides_aligned = true;
+  CHECK(omarchy::sdpa_onedisp_refusal(ok) == nullptr);
+
+  omarchy::SdpaOnedispGate g = ok;
+  g.env_on = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "env") == 0);
+  g = ok;
+  g.device_ready = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "device") == 0);
+  g = ok;
+  g.decode_env_allows = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "decode_env") == 0);
+  g = ok;
+  g.dtypes_bf16 = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "dtype") == 0);
+  g = ok;
+  g.inputs = 4;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "inputs") == 0);
+  g = ok;
+  g.has_sinks = true;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "sinks") == 0);
+  g = ok;
+  g.output_logsumexp = true;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "logsumexp") == 0);
+  g = ok;
+  g.batch = 2;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "batch") == 0);
+  g = ok;
+  g.q_len = 4;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "q_len") == 0);
+  g = ok;
+  g.kv_heads = 4;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "heads") == 0);
+  g = ok;
+  g.head_dim = 256;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "head_dim") == 0);
+  g = ok;
+  g.v_dim = 64;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "head_dim") == 0);
+  g = ok;
+  g.k_len = 511;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "k_len") == 0);
+  g = ok;
+  g.k_len = 641;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "k_len") == 0);
+  g = ok;
+  g.qkv_nonneg_strides = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "strides") == 0);
+  g = ok;
+  g.last_strides_unit = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "stride3") == 0);
+  g = ok;
+  g.kv_strides_aligned = false;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "kv_strides4") == 0);
+  // Order: an early clause masks a later failure so the named reason is the
+  // actual veto.
+  g = ok;
+  g.inputs = 5;
+  g.k_len = 9999;
+  CHECK(std::strcmp(omarchy::sdpa_onedisp_refusal(g), "inputs") == 0);
+  // The remaining debug reason, "kv_offsets4", is emitted eval-side: it
+  // fires only after the gate accepts, when the K/V buffer offsets are not
+  // 4-aligned, so the pure helper never returns it (primitives.cpp).
+}
+
 TEST_CASE("split-K decode SDPA: head width 256 (the Qwen3.5 and Qwen3.8 full-attention layers), groups 1, 2, 4 and 8") {
   if (!compute_available()) {
     return;
@@ -449,6 +539,49 @@ TEST_CASE("split-K decode SDPA: head width 256 (the Qwen3.5 and Qwen3.8 full-att
   check_shape(16, 4, 500, 500, 0, 8.0f, false, 256);
   check_shape(16, 4, 500, 640, 0, 1.0f, false, 256);
   check_shape(16, 4, 333, 640, 24, 1.0f, false, 256);
+}
+
+TEST_CASE("split-K decode SDPA: sharing out 8 query heads of width 256 keeps every bit") {
+  if (!compute_available() || !split_device_ready()) {
+    return;
+  }
+  Stream stream = new_stream(Device::gpu);
+  const char* was = std::getenv("MLX_OMARCHY_SDPA_SPLIT_SHARE");
+  const std::optional<std::string> before = was ? std::optional<std::string>(was) : std::nullopt;
+  const int width = 256;
+  const float scale = 1.0f / 16.0f;
+  for (int kv_heads : {1, 2, 3}) {
+    const int heads = 8 * kv_heads;
+    // Both sides of a block edge and of the eight-key value step.
+    for (int keys : {1, 7, 127, 128, 129, 555, 1024, 4097}) {
+      CAPTURE(kv_heads);
+      CAPTURE(keys);
+      // A cache longer than its keys, as the model has it.
+      const int capacity = keys + 40;
+      Stored q = make_bf16(pattern(size_t(heads) * width, 3, 2.0f), {1, heads, 1, width}, stream);
+      Stored kfull = make_bf16(pattern(size_t(kv_heads) * capacity * width, 5, 2.0f), {1, kv_heads, capacity, width}, stream);
+      Stored vfull = make_bf16(pattern(size_t(kv_heads) * capacity * width, 7, 2.0f), {1, kv_heads, capacity, width}, stream);
+      array k = slice(kfull.x, {0, 0, 0, 0}, {1, kv_heads, keys, width}, stream);
+      array v = slice(vfull.x, {0, 0, 0, 0}, {1, kv_heads, keys, width}, stream);
+      setenv("MLX_OMARCHY_SDPA_SPLIT_SHARE", "1", 1);
+      Run whole = run_attention(q.x, k, v, scale, "1", stream);
+      CHECK(whole.launched == 2);
+      for (const char* share : {"2", "4", "8"}) {
+        CAPTURE(share);
+        setenv("MLX_OMARCHY_SDPA_SPLIT_SHARE", share, 1);
+        Run shared = run_attention(q.x, k, v, scale, "1", stream);
+        CHECK(shared.launched == 2);
+        REQUIRE(shared.out.size() == whole.out.size());
+        CHECK(std::memcmp(shared.out.data(), whole.out.data(), whole.out.size() * sizeof(float)) == 0);
+      }
+    }
+  }
+  unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
+  if (before) {
+    setenv("MLX_OMARCHY_SDPA_SPLIT_SHARE", before->c_str(), 1);
+  } else {
+    unsetenv("MLX_OMARCHY_SDPA_SPLIT_SHARE");
+  }
 }
 
 TEST_CASE("split-K decode SDPA: head width 256 one-hot values and uniform scores expose a dropped or doubled key") {
@@ -578,6 +711,20 @@ TEST_CASE("split-K decode SDPA default: the part rule and its key thresholds") {
   CHECK_FALSE(omarchy::sdpa_split_default("Apple M2 Max (G14C B1)", 767, 256));
   CHECK(omarchy::sdpa_split_default("Apple M2 Max (G14C B1)", 768, 256));
   CHECK(omarchy::sdpa_split_wide_min_keys("Apple M5 Max (G17C B1)") == 768);
+  // Workgroups that share 8 query heads at width 256: measured on G14C and G13C only.
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M1 Max (G13C C0)", 320) == 4);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M1 Max (G13C C0)", 1024) == 4);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M1 Max (G13C C0)", 1025) == 2);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M1 Max (G13C C0)", 4096) == 2);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M1 Max (G13C C0)", 4097) == 1);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M2 Max (G14C B1)", 768) == 4);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M2 Max (G14C B1)", 2048) == 4);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M2 Max (G14C B1)", 2049) == 2);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M2 Max (G14C B1)", 4096) == 2);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M2 Max (G14C B1)", 4097) == 1);
+  CHECK(omarchy::sdpa_split_head_share(nullptr, "Apple M5 Max (G17C B1)", 1024) == 1);
+  CHECK(omarchy::sdpa_split_head_share("8", "Apple M5 Max (G17C B1)", 1024) == 8);
+  CHECK(omarchy::sdpa_split_head_share("1", "Apple M2 Max (G14C B1)", 768) == 1);
   CHECK_FALSE(omarchy::sdpa_split_default("Apple M5 Max (G17C B1)", 767, 256));
   CHECK(omarchy::sdpa_split_default("Apple M5 Max (G17C B1)", 768, 256));
   CHECK(omarchy::sdpa_split_default("Apple M4 Pro (G16S B1)", 320, 128));
@@ -1121,6 +1268,11 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 512u, 256));
   CHECK(omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1024u, 256));
   CHECK(!omarchy::sdpa_online_default("Apple M2 Max (G14C B1)", 1025u, 256));
+  CHECK(omarchy::sdpa_online_default("Apple M6 (G18G B1)", 2305u, 128));
+  CHECK(omarchy::sdpa_online_default("Apple M6 (G18G B1)", 8448u, 128));
+  CHECK(!omarchy::sdpa_online_default("Apple M6 (G18G B1)", 8449u, 128));
+  CHECK(omarchy::sdpa_online_default("Apple M6 (G18G B1)", 1024u, 256));
+  CHECK(!omarchy::sdpa_online_default("Apple M6 (G18G B1)", 1025u, 256));
   // BMG G21 (Intel Arc Pro B60 eGPU): online replaces the native decode
   // route below 512 keys and wins the Split-K band through the measured
   // 3071-key cap (receipt 2026-12-08-b60-sdpa-online). HD=256 measured
@@ -1179,6 +1331,9 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
            ShapeCase{32, 8, 128, 513, false},
            ShapeCase{32, 8, 128, 544, false},
            ShapeCase{32, 8, 128, 2048, false},
+           ShapeCase{32, 8, 128, 2305, false},
+           ShapeCase{32, 8, 128, 4097, false},
+           ShapeCase{32, 8, 128, 8448, false},
            ShapeCase{8, 2, 256, 1, false},
            ShapeCase{8, 2, 256, 15, false},
            ShapeCase{8, 2, 256, 16, false},
@@ -4650,6 +4805,253 @@ TEST_CASE("two-segment decode SDPA: bit-equal to concat, three dispatches") {
   unsetenv("MLX_OMARCHY_SDPA_SPLIT_PV");
   unsetenv("MLX_OMARCHY_SDPA_SPLIT_BK64");
   unsetenv("MLX_OMARCHY_SDPA_SPLIT_MERGE");
+}
+
+TEST_CASE("multi-agent shared prefix: float64 parity and three-dispatch route") {
+  if (!compute_available()) {
+    REQUIRE(std::getenv("WB386_REQUIRE_GPU") == nullptr);
+    REQUIRE(std::getenv("WB386_REQUIRE_COOPMAT") == nullptr);
+    return;
+  }
+  auto stream = gpu_stream();
+  auto& encoder = omarchy::get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  const auto& hw = encoder.device().hardware_capabilities();
+  const bool mma_ready = caps.cooperative_matrix_f32_8 &&
+      hw.cooperative_matrix_f32_8 && caps.subgroup_size == 32u &&
+      hw.subgroup_size == 32u && split_device_ready() &&
+      caps.max_compute_shared_memory_size >= 29u * 1024u &&
+      split_binding_limit(stream) >= 4u;
+  // A hardware invocation can require actual execution instead of passing
+  // the portable fallback checks on a device without this matrix shape.
+  if (std::getenv("WB386_REQUIRE_COOPMAT")) {
+    REQUIRE(mma_ready);
+    REQUIRE(caps.storage_buffer_16bit_access);
+    REQUIRE(caps.shader_int16);
+  }
+  const char* flag = "MLX_OMARCHY_SDPA_SHARED_PREFIX";
+  const char* old = std::getenv(flag);
+  struct Restore {
+    const char* name;
+    bool was_set;
+    std::string value;
+    ~Restore() {
+      if (was_set) {
+        setenv(name, value.c_str(), 1);
+      } else {
+        unsetenv(name);
+      }
+      omarchy::env_note_eval();
+    }
+  } restore{flag, old != nullptr, old ? old : ""};
+  auto pin = [&](bool enabled) {
+    setenv(flag, enabled ? "1" : "0", 1);
+    omarchy::env_note_eval();
+  };
+
+  const struct {
+    int agents, repeats, width, prefix, tail;
+    bool marker;
+  } cases[] = {
+      {8, 4, 64, 7, 0, false},
+      {8, 4, 64, 65, 1, true},
+      {16, 3, 128, 137, 129, false},
+      {16, 4, 128, 64, 19, false},
+  };
+  for (auto [agents, repeats, width, prefix, tail, marker] : cases) {
+    constexpr int kv_heads = 2;
+    const int heads = kv_heads * repeats;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(width));
+    for (Dtype dtype : {float32, bfloat16, float16}) {
+      if (dtype != float32 && !caps.storage_buffer_16bit_access) {
+        continue;
+      }
+      if ((dtype == bfloat16 && !caps.shader_int16) ||
+          (dtype == float16 && !caps.shader_float16)) {
+        continue;
+      }
+      // Include f32 as a forced fallback on every device and dtype-specific
+      // fast paths on the capable device. Views have a nonzero token offset
+      // and padded head/batch strides, as in real preallocated caches.
+      auto cache_view = [&](int batch, int h, int len, uint32_t seed) {
+        const int capacity = len + 3;
+        auto values = pattern(static_cast<size_t>(batch) * h * capacity * width, seed, 1.25f);
+        if (marker) {
+          std::fill(values.begin(), values.end(), 0.0f);
+          if (seed == 997u) {
+            for (int g = 0; g < h; ++g) {
+              values[(static_cast<size_t>(g) * capacity + len) * width] = 1.0f;
+            }
+          }
+        }
+        array base(values.data(), Shape{batch, h, capacity, width}, float32);
+        return slice(
+            astype(base, dtype, stream),
+            Shape{0, 0, 1, 0},
+            Shape{batch, h, 1 + len, width},
+            stream);
+      };
+      auto q = cache_view(agents, heads, 1, 113u);
+      auto pk = cache_view(1, kv_heads, prefix, 127u);
+      auto pv = cache_view(1, kv_heads, prefix, 997u);
+      auto tk = cache_view(agents, kv_heads, tail, 757u);
+      auto tv = cache_view(agents, kv_heads, tail, 443u);
+      eval({q, pk, pv, tk, tv});
+      encoder.synchronize();
+      auto qhost = flat(contiguous(q, false, stream), stream);
+      auto pkhost = flat(contiguous(pk, false, stream), stream);
+      auto pvhost = flat(contiguous(pv, false, stream), stream);
+      auto tkhost = tail ? flat(contiguous(tk, false, stream), stream) : std::vector<float>{};
+      auto tvhost = tail ? flat(contiguous(tv, false, stream), stream) : std::vector<float>{};
+
+      std::vector<double> want;
+      for (int a = 0; a < agents; ++a) {
+        const size_t q0 = static_cast<size_t>(a) * heads * width;
+        std::vector<float> qa(qhost.begin() + q0, qhost.begin() + q0 + heads * width);
+        std::vector<float> ka, va;
+        for (int g = 0; g < kv_heads; ++g) {
+          const size_t p0 = static_cast<size_t>(g) * prefix * width;
+          const size_t t0 = (static_cast<size_t>(a) * kv_heads + g) * tail * width;
+          ka.insert(ka.end(), pkhost.begin() + p0, pkhost.begin() + p0 + prefix * width);
+          va.insert(va.end(), pvhost.begin() + p0, pvhost.begin() + p0 + prefix * width);
+          if (tail != 0) {
+            ka.insert(ka.end(), tkhost.begin() + t0, tkhost.begin() + t0 + tail * width);
+            va.insert(va.end(), tvhost.begin() + t0, tvhost.begin() + t0 + tail * width);
+          }
+        }
+        auto one = reference(qa, ka, va, heads, kv_heads, prefix + tail,
+                             prefix + tail, 0, width, scale);
+        want.insert(want.end(), one.begin(), one.end());
+      }
+      for (bool enabled : {false, true}) {
+        CAPTURE(agents);
+        CAPTURE(width);
+        CAPTURE(repeats);
+        CAPTURE(prefix);
+        CAPTURE(tail);
+        CAPTURE(dtype);
+        CAPTURE(enabled);
+        pin(enabled);
+        const auto before = dispatches();
+        auto out = fast::scaled_dot_product_attention_two_segment(
+            q, pk, pv, tk, tv, scale, stream);
+        eval(out);
+        encoder.synchronize();
+        if (enabled && mma_ready && caps.shader_int16 && dtype != float32) {
+          CHECK_EQ(dispatches() - before, tail ? 3u : 2u);
+          using K = omarchy::ComputeKernel;
+          auto merge = width == 64 ? K::SdpaDecodeSharedMergeHd64
+              : dtype == float16 ? K::SdpaDecodeSplitP2F16Hd128
+                                 : K::SdpaDecodeSplitP2BF16Hd128;
+          CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(),
+                   static_cast<int>(merge));
+        }
+        auto got = flat(out, stream);
+        REQUIRE_EQ(got.size(), want.size());
+        const double limit = marker ? 4e-4 : dtype == bfloat16 ? 9e-3 : 2e-3;
+        for (size_t i = 0; i < got.size(); ++i) {
+          REQUIRE(std::fabs(got[i] - want[i]) <= limit);
+        }
+      }
+    }
+  }
+}
+
+TEST_CASE("WB386 shared-prefix throughput against independent agents") {
+  if (std::getenv("WB386_BENCH") == nullptr) {
+    return;
+  }
+  REQUIRE(compute_available());
+  auto stream = gpu_stream();
+  auto& encoder = omarchy::get_command_encoder(stream);
+  constexpr int heads = 32, kv_heads = 8, width = 128, tail = 64;
+  constexpr int warmup = 4, samples = 20;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(width));
+  using Clock = std::chrono::steady_clock;
+  for (int agents : {8, 16}) {
+    for (int prefix : {256, 3072, 8192}) {
+      CAPTURE(agents);
+      CAPTURE(prefix);
+      auto make = [&](int batch, int h, int len, uint32_t seed) {
+        const Shape shape{batch, h, len, width};
+        const auto values = pattern(static_cast<size_t>(batch) * h * len * width, seed, 1.0f);
+        return astype(array(values.data(), shape, float32), bfloat16, stream);
+      };
+      auto q = make(agents, heads, 1, 11u);
+      auto pk = make(1, kv_heads, prefix, 13u);
+      auto pv = make(1, kv_heads, prefix, 17u);
+      auto tk = make(agents, kv_heads, tail, 19u);
+      auto tv = make(agents, kv_heads, tail, 23u);
+      eval({q, pk, pv, tk, tv});
+      auto row = [&](const array& x, int a) {
+        auto end = x.shape();
+        end[0] = a + 1;
+        return slice(x, Shape{a, 0, 0, 0}, end, stream);
+      };
+      std::vector<array> qs, ks, vs;
+      for (int a = 0; a < agents; ++a) {
+        qs.push_back(row(q, a));
+        ks.push_back(row(tk, a));
+        vs.push_back(row(tv, a));
+      }
+      eval(qs);
+      eval(ks);
+      eval(vs);
+      encoder.synchronize();
+
+      auto launch = [&](bool shared) {
+        const auto before = dispatches();
+        std::vector<array> out;
+        if (shared) {
+          out.push_back(fast::scaled_dot_product_attention_two_segment(
+              q, pk, pv, tk, tv, scale, stream));
+        } else {
+          for (int a = 0; a < agents; ++a) {
+            out.push_back(fast::scaled_dot_product_attention_two_segment(
+                qs[a], pk, pv, ks[a], vs[a], scale, stream));
+          }
+        }
+        eval(out);
+        encoder.synchronize();
+        const auto expected = shared ? 3u : 3u * agents;
+        REQUIRE_EQ(dispatches() - before, expected);
+        // Check the shared arm didn't take the batched concat fallback
+        // (which could also dispatch three pipelines).
+        REQUIRE_EQ(omarchy::trace::counters().last_dispatched_kernel.load(),
+                   static_cast<int>(omarchy::ComputeKernel::SdpaDecodeSplitP2BF16Hd128));
+        return out;
+      };
+      auto base = flat(concatenate(launch(false), 0, stream), stream);
+      auto tiled = flat(launch(true).at(0), stream);
+      REQUIRE_EQ(base.size(), tiled.size());
+      for (size_t i = 0; i < tiled.size(); ++i) {
+        REQUIRE(std::fabs(base[i] - tiled[i]) <= 2e-3f);
+      }
+      for (int i = 0; i < warmup; ++i) {
+        launch(false);
+        launch(true);
+      }
+      std::vector<double> base_times, tile_times;
+      for (int i = 0; i < samples; ++i) {
+        for (bool shared : {i % 2 != 0, i % 2 == 0}) {
+          auto start = Clock::now();
+          auto result = launch(shared);
+          double seconds = std::chrono::duration<double>(Clock::now() - start).count();
+          (shared ? tile_times : base_times).push_back(seconds);
+        }
+      }
+      auto median = [](std::vector<double>& times) {
+        std::sort(times.begin(), times.end());
+        return (times[samples / 2 - 1] + times[samples / 2]) * 0.5;
+      };
+      const double baseline = median(base_times);
+      const double tiled_time = median(tile_times);
+      printf("WB386 agents=%d prefix=%d tail=%d samples=%d baseline_us=%.2f "
+             "shared_us=%.2f baseline_rows_s=%.1f shared_rows_s=%.1f speedup=%.3f\n",
+             agents, prefix, tail, samples, baseline * 1e6, tiled_time * 1e6,
+             agents / baseline, agents / tiled_time, baseline / tiled_time);
+    }
+  }
 }
 
 TEST_CASE("split-K f16 decode SDPA: parity against float64 across R={1,2,4,8} and hd={128,256}") {

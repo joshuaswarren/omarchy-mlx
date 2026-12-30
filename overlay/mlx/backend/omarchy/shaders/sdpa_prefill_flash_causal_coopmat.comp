@@ -53,6 +53,17 @@
 #if REGSM && !Q_CHUNK
 #error "REGSM needs Q_CHUNK (one 8-row Q panel per subgroup)"
 #endif
+// PLAIN_KV: read K and V with plain indexing instead of coopMatLoad, which
+// redoes 64-bit address math on every load. Without REGSM, K is the left
+// operand, so a lane reads two neighbouring dims of one key, and the scores
+// accumulate transposed. REGSM needs the scores by query row and keeps K^T on
+// the right. Same products in the same order: bit-identical.
+#ifndef PLAIN_KV
+#define PLAIN_KV 0
+#endif
+#if PLAIN_KV && (!Q_CHUNK || KV_HEADS > 1 || ROWP != 1)
+#error "PLAIN_KV is for the Q_CHUNK builds with one KV head and ROWP 1"
+#endif
 
 #define REGSM_MAX(SC, ACC, MRUN, LRUN, MNEW) \
     { \
@@ -241,6 +252,9 @@ void main() {
   const uint vs = params.v_rowstride;
   const uint os = params.o_rowstride;
 
+#if PLAIN_KV && !REGSM
+  coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> qt[QA_N];  // Q^T
+#endif
   coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> qa[ROWP][QA_N];
 #if !Q_CHUNK
   for (uint p = 0u; p < uint(ROWP); ++p) {
@@ -249,10 +263,36 @@ void main() {
     }
   }
 #endif
+#if PLAIN_KV
+  // Which cells of an 8x8 matrix a lane holds is the driver's choice. Read it
+  // off a matrix of cell numbers and expect two neighbours of one row; on any
+  // other layout the output is NaN, not a wrong number. The numbers go through
+  // this subgroup's own score tile, because a neighbour may already be writing.
+  const uint probe = sub * uint(ROWP) * (MAT * KT);
+  s_s[probe + lane] = float(lane);
+  s_s[probe + 32u + lane] = float(lane + 32u);
+  sync_subgroup();
+  coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> cells;
+  coopMatLoad(cells, s_s, probe, MAT, gl_CooperativeMatrixLayoutRowMajor);
+  sync_subgroup();
+  const uint cell = uint(cells[0]);
+  const bool pairs = cells.length() == 2 && cell % 2u == 0u && uint(cells[1]) == cell + 1u;
+  const uint v_ptr = v_base + (cell / MAT) * vs + cell % MAT;
+#if REGSM
+  const uint k_ptr = k_base + (cell % MAT) * ks + cell / MAT;
+  const uint k_next = ks;
+#else
+  const uint k_ptr = k_base + (cell / MAT) * ks + cell % MAT;
+  const uint k_next = 1u;
+#endif
+  const float acc_init = pairs ? 0.0 : uintBitsToFloat(0x7fc00000u);
+#else
+  const float acc_init = 0.0;
+#endif
   ACCT acc[ROWP][DT];
   for (uint p = 0u; p < uint(ROWP); ++p) {
     for (uint d = 0u; d < DT; ++d) {
-      acc[p][d] = ACCT(0.0);
+      acc[p][d] = ACCT(acc_init);
     }
   }
 
@@ -335,7 +375,11 @@ void main() {
     for (uint qoff = 0u; qoff < DT; qoff += QA_N) {
       for (uint p = 0u; p < uint(ROWP); ++p) {
         for (uint s = 0u; s < QA_N; ++s) {
+#if PLAIN_KV && !REGSM
+          coopMatLoad(qt[s], q, q_base + row0 * qs + (qoff + s) * MAT, qs, gl_CooperativeMatrixLayoutColumnMajor);
+#else
           coopMatLoad(qa[p][s], q, q_base + (row0 + p * MAT) * qs + (qoff + s) * MAT, qs, gl_CooperativeMatrixLayoutRowMajor);
+#endif
 #if KV_HEADS > 1
           coopMatLoad(qa1[p][s], q, q_base1 + (row0 + p * MAT) * qs + (qoff + s) * MAT, qs, gl_CooperativeMatrixLayoutRowMajor);
 #endif
@@ -344,6 +388,21 @@ void main() {
       for (uint c = 0u; c < KB; ++c) {
         if (k0 + c * MAT <= LOOP_LAST_KEY) {
           for (uint s = 0u; s < QA_N; ++s) {
+#if PLAIN_KV
+            const uint ki = k_ptr + (k0 + c * MAT) * ks + (qoff + s) * MAT;
+#if REGSM
+            coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> km;
+#else
+            coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseA> km;
+#endif
+            km[0] = k[ki];
+            km[1] = k[ki + k_next];
+#if REGSM
+            sc[0][c] = coopMatMulAdd(qa[0][s], km, sc[0][c]);
+#else
+            sc[0][c] = coopMatMulAdd(km, qt[s], sc[0][c]);  // S^T
+#endif
+#else
             coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> kb;
             coopMatLoad(kb, k, k_base + (k0 + c * MAT) * ks + (qoff + s) * MAT, ks, gl_CooperativeMatrixLayoutColumnMajor);
             for (uint p = 0u; p < uint(ROWP); ++p) {
@@ -352,6 +411,7 @@ void main() {
               sc1[p][c] = coopMatMulAdd(qa1[p][s], kb, sc1[p][c]);
 #endif
             }
+#endif
           }
         }
       }
@@ -360,7 +420,11 @@ void main() {
     for (uint p = 0u; p < uint(ROWP); ++p) {
       for (uint c = 0u; c < KB; ++c) {
         ACCT scaled = sc[p][c] * params.alpha;
+#if PLAIN_KV
+        coopMatStore(scaled, s_s, (sbase + p) * (MAT * KT) + c * MAT, KT, gl_CooperativeMatrixLayoutColumnMajor);
+#else
         coopMatStore(scaled, s_s, (sbase + p) * (MAT * KT) + c * MAT, KT, gl_CooperativeMatrixLayoutRowMajor);
+#endif
 #if KV_HEADS > 1
         ACCT scaled1 = sc1[p][c] * params.alpha;
         coopMatStore(scaled1, s_s1, (sbase + p) * (MAT * KT) + c * MAT, KT, gl_CooperativeMatrixLayoutRowMajor);
@@ -436,7 +500,13 @@ void main() {
         if (k0 + c * MAT <= LOOP_LAST_KEY) {
           for (uint d = 0u; d < DT; ++d) {
             coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> vb;
+#if PLAIN_KV
+            const uint vi = v_ptr + (k0 + c * MAT) * vs + d * MAT;
+            vb[0] = v[vi];
+            vb[1] = v[vi + 1u];
+#else
             coopMatLoad(vb, v, v_base + (k0 + c * MAT) * vs + d * MAT, vs, gl_CooperativeMatrixLayoutRowMajor);
+#endif
             coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> vf = coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB>(vb);
             acc[0][d] = coopMatMulAdd(pf, vf, acc[0][d]);
 #if KV_HEADS > 1
@@ -563,7 +633,13 @@ void main() {
 #endif
         for (uint d = 0u; d < DT; ++d) {
           coopmat<bfloat16_t, gl_ScopeSubgroup, 8, 8, gl_MatrixUseB> vb;
+#if PLAIN_KV
+          const uint vi = v_ptr + (k0 + c * MAT) * vs + d * MAT;
+          vb[0] = v[vi];
+          vb[1] = v[vi + 1u];
+#else
           coopMatLoad(vb, v, v_base + (k0 + c * MAT) * vs + d * MAT, vs, gl_CooperativeMatrixLayoutRowMajor);
+#endif
           for (uint p = 0u; p < uint(ROWP); ++p) {
             acc[p][d] = coopMatMulAdd(pa[p], vb, acc[p][d]);
             acc[p][d] = coopMatMulAdd(pb[p], vb, acc[p][d]);

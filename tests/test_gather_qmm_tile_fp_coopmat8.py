@@ -26,6 +26,37 @@ class TestGatherQmmTileFpCoopmat8(unittest.TestCase):
         out = subprocess.check_output([sys.executable, "-c", script], env=env, text=True)
         return out.strip()
 
+    def test_expert_runs_crossing_tile_boundaries(self):
+        script = r"""
+import numpy as np, mlx.core as mx
+
+counts = [1, 31, 0, 7, 33, 95, 8, 64, 65, 3]
+mx.random.seed(42)
+x = mx.random.normal((sum(counts), 1, 512)).astype(mx.bfloat16)
+w = mx.random.normal((len(counts), 192, 512)).astype(mx.bfloat16)
+q, s = mx.quantize(w, group_size=16, bits=4, mode="nvfp4")
+
+def gather(a, ids):
+    y = mx.gather_qmm(a, q, s, None, rhs_indices=mx.array(ids, dtype=mx.uint32),
+                      transpose=True, group_size=16, bits=4, mode="nvfp4", sorted_indices=True)
+    return np.asarray(y.astype(mx.float32))
+
+rows = np.repeat(np.arange(len(counts)), counts)
+actual = gather(x, rows)
+offset = 0
+parts = []
+for expert, count in enumerate(counts):
+    if count:
+        segment = x[offset:offset + count]
+        padded = mx.pad(segment, [(0, (-count) % 32), (0, 0), (0, 0)])
+        parts.append(gather(padded, [expert] * len(padded))[:count])
+        offset += count
+expected = np.concatenate(parts)
+assert np.isfinite(actual).all() and np.any(actual)
+np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+"""
+        self._run_with_env("1", script)
+
     def test_nvfp4_mxfp4_mxfp8_parity(self):
         script = r"""
 import json, numpy as np, mlx.core as mx

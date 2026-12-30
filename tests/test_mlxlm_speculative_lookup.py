@@ -220,6 +220,42 @@ def test_snapshot_detaches_tuple_state_from_the_live_cache(site):
         assert inner.cache == ["a"], inner.cache
 
 
+def test_snapshot_keeps_the_live_arrays_no_extra_slot(site):
+    # Zero-extra-slot rollback: the snapshot keeps the same array objects a
+    # recurrent layer later replaces in its slot — it is container copies only,
+    # never a second buffer of state.
+    def trim(caches, n):
+        pass
+
+    snap, _ = helpers(
+        site,
+        "_omarchy_snapshot",
+        "_omarchy_restore",
+        extra_ns={"trim_prompt_cache": trim},
+    )
+
+    class Arrays:
+        def __init__(self):
+            self.cache = [object()]
+
+        def is_trimmable(self):
+            return False
+
+        @property
+        def state(self):
+            return (self.cache, None, None)
+
+        @state.setter
+        def state(self, v):
+            self.cache, _, _ = v
+
+    cache = Arrays()
+    snapshot = snap([cache])
+    saved_list = snapshot[0][0]
+    assert saved_list is not cache.cache  # the container is its own list
+    assert saved_list[0] is cache.cache[0]  # the array is shared, not copied
+
+
 TOY = r"""
 import os, sys
 import mlx.core as mx
@@ -273,13 +309,25 @@ for recurrent, rate in ((False, 0.0), (True, 0.0), (True, 0.3), (True, 0.99)):
     prompt = [3, 2, 7, 1, 3, 2, 7, 1, 3, 2]
     want = plain(m, prompt, 40)
     got, drafted = [], 0
+    caches = m.make_cache()
     for tok, _, from_draft in speculative_generate_step(mx.array(prompt), m, None, num_draft_tokens=3,
-                                                        max_tokens=40, lookup_ngram_min=1, lookup_min_hit_rate=rate):
+                                                        max_tokens=40, lookup_ngram_min=1, lookup_min_hit_rate=rate,
+                                                        prompt_cache=caches):
         got.append(int(tok)); drafted += bool(from_draft)
     assert got == want, (recurrent, rate, got, want)
     if rate < 0.5:
         assert drafted > 0, (recurrent, rate)
     assert "MLX_OMARCHY_FULL_LOGITS" not in os.environ
+    if recurrent:
+        st = caches[1]
+        # Rollback commits exactly the accepted rows: the fed-token count lands
+        # between prompt+emitted-1 (the last emitted token is never fed back) and
+        # prompt+emitted (a verify can commit an accepted draft that max_tokens
+        # truncates from the yielded stream). A leaked rejected row would push it
+        # higher; a missing replay would leave it lower. And no extra slot.
+        fed = st.state[0][0].item()
+        assert len(prompt) + len(got) - 1 <= fed <= len(prompt) + len(got), fed
+        assert len(st.state[0]) == 1, st.state
 print("ok")
 """
 

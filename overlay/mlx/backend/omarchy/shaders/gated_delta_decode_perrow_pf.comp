@@ -600,6 +600,59 @@ void gdn_conv_state_out(uint channel) {
       conv_x.v[params.rhs_offset + channel];
 }
 
+#ifdef GDN_CONV_BURST4
+// Four-tap build (the host selects it for K = 4 only). The tap loop above waits for each load
+// before it issues the next one, because every value read sits behind the `tap < km1` branch: 24
+// round trips a thread for q, k and v, and nine more for the carry-out. Here the reads of all
+// three channels are issued together and the carry-out stores the words already held. Every value
+// and rounding site is the loop's: the same fma chain, from +0.0, in tap order.
+struct GdnTaps {
+  uint16_t s0, s1, s2, x;
+  uint16_t w0, w1, w2, w3;
+};
+
+GdnTaps gdn_conv_taps(uint channel) {
+  const uint channels = params.reduce_size;
+  const uint s = params.lhs_offset + channel;
+  const uint w = params.aux_size + channel * 4u;
+  GdnTaps t;
+  t.s0 = conv_state.v[s];
+  t.s1 = conv_state.v[s + channels];
+  t.s2 = conv_state.v[s + 2u * channels];
+  t.x = conv_x.v[params.rhs_offset + channel];
+  t.w0 = conv_w.v[w];
+  t.w1 = conv_w.v[w + 1u];
+  t.w2 = conv_w.v[w + 2u];
+  t.w3 = conv_w.v[w + 3u];
+  return t;
+}
+
+uint16_t gdn_conv_taps_silu(GdnTaps t) {
+  // The loop starts from +0.0, so four -0.0 products sum to +0.0. A literal zero does not keep
+  // that: Mesa drops the + 0.0 even under precise, and the sum comes out as -0.0. K = 4 makes
+  // lhs_size 3, so this is +0.0 at run time and unknown to the compiler.
+  const float zero = uintBitsToFloat(params.lhs_size - 3u);
+  float accumulator = fma(bf16_load(t.s0), bf16_load(t.w0), zero);
+  accumulator = fma(bf16_load(t.s1), bf16_load(t.w1), accumulator);
+  accumulator = fma(bf16_load(t.s2), bf16_load(t.w2), accumulator);
+  accumulator = fma(bf16_load(t.x), bf16_load(t.w3), accumulator);
+  uint16_t conv_out = gdn_conv_bf16_store(accumulator);
+  float value = bf16_load(conv_out);
+  float sigmoid_value = 1.0 / (1.0 + exp(-value));
+  uint16_t sig_b = gdn_conv_bf16_store(sigmoid_value);
+  float silu = value * bf16_load(sig_b);
+  return gdn_conv_bf16_store(silu);
+}
+
+void gdn_conv_taps_state_out(uint channel, GdnTaps t) {
+  const uint channels = params.reduce_size;
+  const uint o = params.out_strides[0] + channel;
+  conv_state_out.v[o] = t.s1;
+  conv_state_out.v[o + channels] = t.s2;
+  conv_state_out.v[o + 2u * channels] = t.x;
+}
+#endif /* GDN_CONV_BURST4 */
+
 // Replaces the q, k and v reads: this thread owns the q, k and v channel of its value row (head
 // dim 128). With GDN_NATIVE_GQA_INDEX the q and k channels index by the key head khead (equal
 // heads: khead = head). Fills sq[row] and sk[row]; returns the value element.
@@ -608,8 +661,16 @@ float gdn_conv_prologue(uint head, uint khead, uint row) {
   const uint q_channel = khead * 128u + row;
   const uint k_channel = key_dim + khead * 128u + row;
   const uint v_channel = 2u * key_dim + head * params.matrix_n + row;
+#ifdef GDN_CONV_BURST4
+  const GdnTaps q_taps = gdn_conv_taps(q_channel);
+  const GdnTaps k_taps = gdn_conv_taps(k_channel);
+  const GdnTaps v_taps = gdn_conv_taps(v_channel);
+  uint16_t q_act = gdn_conv_taps_silu(q_taps);
+  uint16_t k_act = gdn_conv_taps_silu(k_taps);
+#else
   uint16_t q_act = gdn_conv_channel(q_channel);
   uint16_t k_act = gdn_conv_channel(k_channel);
+#endif
   float q_value = bf16_load(q_act);
   float k_value = bf16_load(k_act);
   gdn_norm_block[row] = q_value * q_value;
@@ -624,18 +685,30 @@ float gdn_conv_prologue(uint head, uint khead, uint row) {
   }
   sq[row] = bf16_load(gdn_conv_qk_norm(q_act, gdn_norm_block[0], params.out_strides[2]));
   sk[row] = bf16_load(gdn_conv_qk_norm(k_act, gdn_norm_block[128], params.out_strides[3]));
+#ifdef GDN_CONV_BURST4
+  uint16_t v_act = gdn_conv_taps_silu(v_taps);
+#else
   uint16_t v_act = gdn_conv_channel(v_channel);
+#endif
   // The value heads sharing this key head would write identical q/k carry-out
   // state: only the group's lead writes it. v channels are per value head.
   bool lead = true;
   if (params.in_strides[3] != 0u) {
     lead = (head % params.in_strides[2]) % (params.in_strides[2] / params.in_strides[3]) == 0u;
   }
+#ifdef GDN_CONV_BURST4
+  if (lead) {
+    gdn_conv_taps_state_out(q_channel, q_taps);
+    gdn_conv_taps_state_out(k_channel, k_taps);
+  }
+  gdn_conv_taps_state_out(v_channel, v_taps);
+#else
   if (lead) {
     gdn_conv_state_out(q_channel);
     gdn_conv_state_out(k_channel);
   }
   gdn_conv_state_out(v_channel);
+#endif
   return bf16_load(v_act);
 }
 #ifdef GDN_NORM_FUSED
@@ -809,6 +882,7 @@ void main() {
   barrier();
 
 #if defined(GDN_PF_WIDE) && !defined(GDN_COMPOSED_ORDER)
+#ifndef GDN_NO_STATE_TILE  // the tile takes 255 registers and spills on G13; the walks below do not
   if (dk == 128u) {
     // Register-tile route (DEC-30): the row's state words load ONCE into registers and
     // serve both walks; the old update walk re-loaded from global what the kv walk had
@@ -1310,6 +1384,7 @@ void main() {
 #endif /* GDN_NORM_FUSED */
     return;
   }
+#endif /* GDN_NO_STATE_TILE */
   float kv_acc = gdn_kv_walk_wide(params.shape[1] + row_base, dk);
 #elif !defined(GDN_COMPOSED_ORDER)
   float kv_acc = gdn_kv_walk(params.shape[1] + row_base, dk);

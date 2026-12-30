@@ -476,10 +476,14 @@ class DictationTranscriber:
         scratch = Path(tempfile.mkdtemp(
             prefix="parakeet-dictation-", dir=cli.default_cache_root()
         ))
-        from coreml.parakeet_tdt import DecoderStep, JointDecision, tdt_decode
+        from coreml.parakeet_tdt import (
+            DecoderStep, JointDecision, SpeculativeJointWindow, tdt_decode,
+        )
         from coreml.tokenizer import ParakeetTokenizer
         from coreml.vulkan_decoder import load_decoder
-        from coreml.vulkan_decoder_step import pack_step_weights, run_step
+        from coreml.vulkan_decoder_step import (
+            _JOINT_OUT, _VOCAB, _WINDOW_SLOTS, pack_step_weights, run_step,
+        )
         from coreml.vulkan_encoder import AneIsland, EncoderRunner
         from coreml.vulkan_mel import extract_chunk_features
 
@@ -491,6 +495,11 @@ class DictationTranscriber:
         self._island = island
         self._runner = EncoderRunner(
             source / "model.mil", source / "model-root", island,
+            # Dictation transcribes N chunks through this one runner;
+            # caching the evaluated consts skips re-materializing them
+            # per chunk on the split-island path. The one-shot CLI keeps
+            # its env-pinned arm.
+            const_cache=True,
         )
         decoder = load_decoder(cache_dir / "decoder.mlpackage")
         self._packed = pack_step_weights(decoder, cache_dir / "joint.mlpackage")
@@ -512,6 +521,17 @@ class DictationTranscriber:
         self._extract_chunk_features = extract_chunk_features
         self._DecoderStep = DecoderStep
         self._JointDecision = JointDecision
+        self._SpeculativeJointWindow = SpeculativeJointWindow
+        # Speculative joint window, same arm as the CLI's _TdtControl:
+        # the fused decoder step evaluates the joint head for the next
+        # _WINDOW_SLOTS frames in the same submit, so frame-entry
+        # joints resolve on the host. MLX_OMARCHY_TDT_SPEC=off restores
+        # the per-joint submit for numeric bisection.
+        self._spec_frames = (
+            0 if cli._env_off("MLX_OMARCHY_TDT_SPEC") else _WINDOW_SLOTS
+        )
+        self._joint_vocab = _VOCAB
+        self._joint_out = _JOINT_OUT
         self._run_step = run_step
         self._tdt_decode = tdt_decode
         self._scratch = scratch
@@ -682,13 +702,23 @@ class DictationTranscriber:
 
         fused = {"frame": None, "state": None, "tok": None, "dur": None}
         frame_holder = [0]
+        spec_holder = [None]
+
+        def spec():
+            # Built on first callback use: transcriber stubs that inject
+            # _tdt_decode never run the callbacks and have no _start attrs.
+            if spec_holder[0] is None:
+                spec_holder[0] = self._SpeculativeJointWindow(
+                    vocab_size=self._joint_vocab, joint_out=self._joint_out)
+            return spec_holder[0]
 
         def decoder_callback(token_id, current_hidden, current_cell):
             if self._cancelled(cancel):
                 raise DictationCancelled("cancelled during decode")
-            state_out, tok, dur, _, _, _ = self._run_step(
+            state_out, tok, dur, _, _, window = self._run_step(
                 self._packed, current_hidden, current_cell, token_id,
                 decode_hidden, frame_holder[0],
+                spec_frames=self._spec_frames, spec_valid=decode_frames,
             )
             mx.eval(state_out)
             dec_state = state_out[0:640].reshape(1, 640)
@@ -696,6 +726,10 @@ class DictationTranscriber:
             fused["state"] = dec_state
             fused["tok"] = tok
             fused["dur"] = dur
+            # The same submit already evaluated the joint head for the
+            # next spec_frames positions against this state: publish so
+            # frame-entry joints skip their own submit.
+            spec().publish(frame_holder[0] + 1, dec_state, window)
             return self._DecoderStep(
                 dec_state,
                 state_out[640:1920].reshape(2, 1, 640),
@@ -708,11 +742,16 @@ class DictationTranscriber:
             frame_holder[0] = frame_index
             if fused["frame"] == frame_index and fused["state"] is decoder_state:
                 return self._JointDecision(fused["tok"], fused["dur"])
-            state_out, tok, dur, _, _, _ = self._run_step(
+            decision = spec().decision(frame_index, decoder_state)
+            if decision is not None:
+                return decision
+            state_out, tok, dur, _, _, window = self._run_step(
                 self._packed, None, None, 0, decode_hidden, frame_index,
                 skip_lstm=True, dec_in=decoder_state,
+                spec_frames=self._spec_frames, spec_valid=decode_frames,
             )
             mx.eval(state_out)
+            spec().publish(frame_index + 1, decoder_state, window)
             return self._JointDecision(tok, dur)
 
         tdt = self._tdt_decode(

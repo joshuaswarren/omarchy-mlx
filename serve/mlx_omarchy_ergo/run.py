@@ -136,11 +136,50 @@ def main(argv=None):
         sys.stdout.write(text)
         sys.stdout.flush()
 
+    # --chat: the closed render ends each turn on the template's turn-close marker, so the warm table reuses the
+    # stored ids of the shared prefix and encodes only the appended span; the generation marker is appended by id.
+    # Both the marker and the boundary are probed from the live template, and the first turn checks
+    # the spliced ids against apply_chat_template's own — a template that composes differently keeps
+    # the plain path.
+    warm = None  # (WarmPrompt, generation marker ids)
+    if a.chat:
+        from .warm_prompt import probe_warm
+
+        try:
+            warm = probe_warm(tokenizer, CHAT_TEMPLATE_KWARGS)
+        except Exception:
+            warm = None  # a template that will not probe stays on the plain path
+
+    verified = warm is None
     messages = []
     for text in _prompts() if a.chat else [a.prompt]:
         messages.append({"role": "user", "content": text})
-        prompt = text if a.raw else tokenizer.apply_chat_template(messages, add_generation_prompt=True,
-                                                                  **CHAT_TEMPLATE_KWARGS)
+        if a.raw:
+            prompt = text
+        elif warm is not None:
+            table, marker_ids = warm
+            closed = tokenizer.apply_chat_template(messages, add_generation_prompt=False,
+                                                   tokenize=False, **CHAT_TEMPLATE_KWARGS)
+            ids = table.tokens(closed)
+            if not verified:
+                # First turn: prove the splice reproduces apply_chat_template's own ids —
+                # that route never adds special tokens, so equality is the decisive check.
+                full = tokenizer.apply_chat_template(messages, add_generation_prompt=True,
+                                                     **CHAT_TEMPLATE_KWARGS)
+                if ids + marker_ids == list(full):
+                    verified = True
+                    prompt = mx.array(ids + marker_ids)
+                else:
+                    warm = None  # the template does not compose; stay on the plain path
+                    prompt = full
+            elif table.ends_on_boundary(ids):
+                prompt = mx.array(ids + marker_ids)
+            else:
+                prompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True,
+                                                       **CHAT_TEMPLATE_KWARGS)
+        else:
+            prompt = tokenizer.apply_chat_template(messages, add_generation_prompt=True,
+                                                   **CHAT_TEMPLATE_KWARGS)
         # Small prefill chunks bound each MoE layer's router union (~8 picks not ~250) and its fetch/stack transient.
         prefill_step = a.prefill_step if a.prefill_step is not None else (8 if a.stream == "all" else 0)
         answer, last = reply(model, tokenizer, prompt, a.max_tokens, sampler, write, prefill_step)

@@ -1,0 +1,53 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Sliding-window mask of the training forward: writes the -1e30 mask floor
+// over every float32 score [B*H, qL, kL] outside the window, in place. The
+// logsumexp and the softmax that follow then give those keys a weight of
+// exactly zero. Under a causal mask the future side belongs to the consumers'
+// causal mode, so only the past side is written here.
+
+#version 460
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) buffer SBuf { float v[]; } s_buf;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;  // scores
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;     // qL (rows)
+  uint matrix_n;     // kL (cols)
+  uint matrix_k;
+  uint flags;        // bit0: causal
+  float alpha;
+  float beta_f;
+  uint dims;         // diag_off = kL - qL
+  uint shape[4];
+  uint in_strides[4];  // [0] = window
+  uint out_strides[4];
+} params;
+
+void main() {
+  uint col = gl_GlobalInvocationID.x;
+  uint row = gl_GlobalInvocationID.y;
+  if (col >= params.matrix_n || row >= params.matrix_m) {
+    return;
+  }
+  int dist = int(row + params.dims) - int(col);
+  int window = int(params.in_strides[0]);
+  if (dist >= window || ((params.flags & 1u) == 0u && -dist >= window)) {
+    s_buf.v[params.output_offset +
+        (gl_GlobalInvocationID.z * params.matrix_m + row) * params.matrix_n +
+        col] = -1e30f;
+  }
+}

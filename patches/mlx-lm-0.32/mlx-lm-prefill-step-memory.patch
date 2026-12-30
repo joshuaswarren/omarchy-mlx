@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -48,6 +48,95 @@
+@@ -48,6 +48,125 @@
  DEFAULT_PREFILL_STEP_SIZE = 2048
  
  
@@ -43,6 +43,35 @@
 +    return _OMARCHY_PREFILL_STEPS[-1]
 +
 +
++_OMARCHY_BACKEND_PACKAGED = None
++
++
++def _omarchy_backend_packaged():
++    """Whether the omarchy-built backend wheel is installed, probed once.
++
++    importlib.metadata.version() walks every installed distribution's
++    metadata, tens of ms on a populated environment, and the answer cannot
++    change inside a process, so cache it. The exception list mirrors the
++    caller's so any failure still reads as 'not applicable' -> None.
++    """
++    global _OMARCHY_BACKEND_PACKAGED
++    if _OMARCHY_BACKEND_PACKAGED is None:
++        import importlib.metadata
++
++        try:
++            importlib.metadata.version("mlx-omarchy")
++            _OMARCHY_BACKEND_PACKAGED = True
++        except (
++            importlib.metadata.PackageNotFoundError,
++            KeyError,
++            TypeError,
++            ValueError,
++            AttributeError,
++        ):
++            _OMARCHY_BACKEND_PACKAGED = False
++    return _OMARCHY_BACKEND_PACKAGED
++
++
 +def _omarchy_prefill_headroom_bytes():
 +    """Allocatable heap bytes not held by live arrays, or None where this does not apply.
 +
@@ -52,8 +81,9 @@
 +    """
 +    import importlib.metadata
 +
++    if not _omarchy_backend_packaged():
++        return None
 +    try:
-+        importlib.metadata.version("mlx-omarchy")
 +        info = mx.device_info()
 +        if info.get("unified_memory"):
 +            heap = int(info["total_memory"])
@@ -96,7 +126,7 @@
  def str2bool(string):
      return string.lower() not in ["false", "f"]
  
-@@ -171,9 +259,10 @@
+@@ -171,9 +290,10 @@
      parser.add_argument(
          "--prefill-step-size",
          type=int,
@@ -109,7 +139,7 @@
      )
      parser.add_argument(
          "--prompt-cache-file",
-@@ -311,7 +400,7 @@
+@@ -311,7 +431,7 @@
      logits_processors: Optional[List[LogitsProcessor]] = None,
      max_kv_size: Optional[int] = None,
      prompt_cache: Optional[Any] = None,
@@ -118,7 +148,7 @@
      kv_bits: Optional[int] = None,
      kv_group_size: int = 64,
      quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
-@@ -374,6 +463,14 @@
+@@ -374,6 +494,14 @@
  
      prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
  

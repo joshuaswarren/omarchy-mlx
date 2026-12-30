@@ -1,0 +1,21 @@
+--- a/mlx_lm/sample_utils.py
++++ b/mlx_lm/sample_utils.py
+@@ -144,7 +144,17 @@
+             f"`top_k` has to be an integer in the (0, {vocab_size}] interval,"
+             f" but is {top_k}."
+         )
+-    mask_idx = mx.argpartition(-logprobs, kth=top_k - 1, axis=-1)[..., top_k:]
++    indices = mx.argpartition(-logprobs, kth=top_k - 1, axis=-1)
++    if logprobs.size == vocab_size and top_k * 2 < vocab_size:
++        # Keep exactly the same partition members, including ties. Scatter
++        # only the small retained set instead of the rest of the vocabulary.
++        keep = indices[..., :top_k]
++        kept_logits = mx.take_along_axis(logprobs, keep, axis=-1)
++        return mx.put_along_axis(
++            mx.full(logprobs.shape, -float("inf"), dtype=logprobs.dtype),
++            keep, kept_logits, axis=-1,
++        )
++    mask_idx = indices[..., top_k:]
+     masked_logprobs = mx.put_along_axis(
+         logprobs, mask_idx, mx.array(-float("inf"), logprobs.dtype), axis=-1
+     )

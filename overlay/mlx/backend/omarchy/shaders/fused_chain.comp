@@ -176,6 +176,13 @@ float eval_operand(uint operand, uint index, float regs[8]) {
   return load_leaf(operand - 0x10u, index);
 }
 
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
 void main() {
   if (gl_LocalInvocationIndex == 0u) {
     for (uint i = 0u; i < params.instr_count && i < 8u; ++i) {
@@ -244,8 +251,9 @@ void main() {
               ? uintBitsToFloat(0x7fc00000u)
               : min(lhs, rhs);
           break;
-        case 12u: // Tanh
-          value = tanh(lhs);
+        case 12u: // Tanh — same safe_tanh guard as elementwise.comp so the
+          // fold stays bit-identical (+/-inf in -> +/-1.0, NaN propagates).
+          value = safe_tanh(lhs);
           break;
         case 13u: // Cast: the leaf-load already applied the source
           // dtype decode; rounding to the storage dtype is the cast.

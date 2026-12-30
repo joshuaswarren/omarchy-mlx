@@ -30,6 +30,7 @@
 #include <variant>
 
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/backend/omarchy/allocator.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/honeykrisp_identity.h"
 
@@ -195,6 +196,11 @@ device_info(int device_index) {
   try {
     const auto& caps = omarchy::capability_report(device_index);
     info["device_name"] = caps.device_name;
+    // The serving pool joins inventory by PCI address, not by enumeration
+    // order: the backend filters unsupported devices before assigning indices.
+    if (!caps.pci_bus.empty()) {
+      info["pci_bus"] = caps.pci_bus;
+    }
     info["driver"] = caps.driver_name;
     info["driver_info"] = caps.driver_info;
     info["driver_sha"] = caps.driver_sha;
@@ -229,6 +235,12 @@ device_info(int device_index) {
     // Real VRAM on discrete GPUs; on Apple-UMA it equals the whole
     // pool — consumers must key on unified_memory, not this alone.
     info["device_local_memory"] = caps.device_local_memory;
+    // Inference weights resident in that VRAM right now (every weight
+    // outside hybrid offload; the card-resident slice of the split under
+    // MLX_OMARCHY_HYBRID_OFFLOAD). The KV budget consumers subtract it
+    // from device_local_memory to size a context that cannot OOM.
+    info["device_local_weight_memory"] =
+        omarchy::allocator().device_local_weight_memory_bytes();
     // Alias for oMLX/TensorFold readers that key on memory_size. Same
     // bytes as total_memory, the actual Vulkan-reported unified heap.
     info["memory_size"] = caps.total_memory;

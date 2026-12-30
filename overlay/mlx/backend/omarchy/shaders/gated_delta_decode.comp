@@ -130,6 +130,15 @@ shared float tile[ROWS * TILE_STRIDE];
 // ascending sum from 0.0. Selected by bit 9 (C++-fallback-equivalent
 // arithmetic, the A_log-f32 models); the default walk keeps the
 // Metal-kernel-equivalent association (k*g precomputed).
+#ifndef GDN_COMPOSED_ORDER
+float gdn_kv_walk(uint trow, uint dk) {
+  float kv_acc = 0.0f;
+  for (uint i = 0u; i < dk; ++i) {
+    kv_acc += tile[trow + i] * skg[i];
+  }
+  return kv_acc;
+}
+#else /* GDN_COMPOSED_ORDER */
 float gdn_kv_walk(uint trow, uint dk, float g, bool mlx_order) {
   float kv_acc = 0.0f;
   for (uint i = 0u; i < dk; ++i) {
@@ -143,6 +152,7 @@ float gdn_kv_walk(uint trow, uint dk, float g, bool mlx_order) {
   }
   return kv_acc;
 }
+#endif /* GDN_COMPOSED_ORDER */
 
 // ns = s * g + dk_term, contracted (dk_term arrives rounded).
 float gdn_decay_add(float s, float g, float dk_term) {
@@ -323,8 +333,12 @@ void main() {
   if (lane < ROWS) {
     uint row = row0 + lane;
     uint trow = lane * TILE_STRIDE;
+#ifdef GDN_COMPOSED_ORDER
     bool mlx_order = (params.flags & 512u) != 0u;
     float kv_acc = gdn_kv_walk(trow, dk, g, mlx_order);
+#else
+    float kv_acc = gdn_kv_walk(trow, dk);
+#endif
     precise float delta =
         (bf16_load(v_buf.v[params.aux_size + head * dv + row]) - kv_acc) * beta;
 
@@ -332,6 +346,7 @@ void main() {
     for (uint i = 0u; i < dk; ++i) {
       precise float dk_term = delta * sk[i];
       precise float ns;
+#ifdef GDN_COMPOSED_ORDER
       if (mlx_order) {
         // Composed chain: ns = (state*g) + (delta*k), each product rounded
         // separately, the add rounded - no fma contraction.
@@ -340,6 +355,9 @@ void main() {
       } else {
         ns = gdn_decay_add(tile[trow + i], g, dk_term);
       }
+#else
+      ns = gdn_decay_add(tile[trow + i], g, dk_term);
+#endif
       tile[trow + i] = ns;
       precise float o_term = ns * sq[i];
       o_acc += o_term;

@@ -1,8 +1,8 @@
 diff --git a/mlx/linalg.cpp b/mlx/linalg.cpp
-index 9ae6c88..a4b9c14 100644
+index 19be0e8..b7bd40f 100644
 --- a/mlx/linalg.cpp
 +++ b/mlx/linalg.cpp
-@@ -12,24 +12,23 @@
+@@ -12,12 +12,11 @@
  namespace mlx::core::linalg {
  
  void check_cpu_stream(const StreamOrDevice& s, const std::string& prefix) {
@@ -19,22 +19,4 @@ index 9ae6c88..a4b9c14 100644
 +  (void)prefix;
  }
  
- // For ops that have a CUDA implementation but no Metal one yet.
- void check_cpu_or_cuda_stream(
-     const StreamOrDevice& s,
-     const std::string& prefix) {
--  if (to_stream(s).device == Device::gpu && !cu::is_available()) {
--    throw std::invalid_argument(
--        prefix +
--        " This op is not yet supported on the GPU. "
--        "Explicitly pass a CPU stream to run it.");
--  }
-+  // Same policy: the Omarchy Vulkan backend implements these linalg
-+  // primitives on the GPU (this build has no CUDA), so the API-level
-+  // GPU refusal must not pre-empt the backend dispatch or its named
-+  // dtype gates.
-+  (void)s;
-+  (void)prefix;
- }
  void check_float(Dtype dtype, const std::string& prefix) {
-   if (dtype != float32 && dtype != float64) {

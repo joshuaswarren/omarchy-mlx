@@ -1,0 +1,322 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Fused Qwen4 bf16-weight MoE router linear + top-K + softmax:
+//   Phase 1: logits[row, e] = dot_f32(bf16(x[row, :]), bf16(w[e, :]))
+//            (identical ascending uvec4 dot_bf16_uvec4 + subgroupAdd order to
+//             Qwen4RouterScoresF32 Mode 1).
+//   Handoff: release/acquire device-scope atomicAdd on split_ticket_buf[row];
+//            the last finishing workgroup for each row resets ticket[row] = 0
+//            and executes Phase 2 inline (eliminating a serial barrier + 1-WG
+//            dispatch).
+//   Phase 2: top-K selection (descending logit, ascending index tie-break) +
+//            softmax over selected K (identical f32_to_ord, subgroupMax/Min,
+//            exp, and 16..1 halving-tree sum order to MoeRegTopkRenormBF16
+//            Mode 1 -> 0-ULP bit-exact).
+//
+// Preconditions (enforced by host dispatch):
+//   1 <= M <= 64, 2 <= E <= 256, 1 <= K <= 16, K < E,
+//   K_dim >= 32, K_dim % 8 == 0, x and w row-contiguous 16-byte aligned.
+//   Grid: ((E + 3) / 4, M, 1), local_size_x = 128 (4 subgroups x 32 lanes).
+
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_KHR_memory_scope_semantics : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer XBufV { uvec4 values[]; } x_vec;
+layout(set = 0, binding = 1, std430) readonly buffer WBufV { uvec4 values[]; } w_vec;
+layout(set = 0, binding = 2, std430) coherent buffer ScoresScratch { float values[]; } scores_scratch;
+layout(set = 0, binding = 3, std430) writeonly buffer IndsBuf { uint values[]; } inds_data;
+layout(set = 0, binding = 4, std430) writeonly buffer ScoreBuf { float values[]; } score_data;
+layout(set = 0, binding = 5, std430) coherent buffer TicketBuf { uint values[]; } ticket;
+
+shared uint s_is_last;
+// Fallback scratch touched only when gl_SubgroupSize != 32 (e.g. 16-lane
+// llvmpipe under lavapipe CI); real 32-lane hardware takes the pure
+// register + subgroup path without touching s_f32 / s_u32.
+shared float s_f32[32];
+shared uint s_u32[32];
+
+layout(push_constant) uniform Params {
+  uint count;          // M (rows, 1..64)
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;     // x uvec4 offset
+  uint rhs_offset;     // w uvec4 offset
+  uint output_offset;  // scores_out f32 offset
+  uint aux_size;       // inds_out u32 offset
+  uint aux_offset;
+  uint matrix_m;       // E (2..256)
+  uint matrix_n;       // K_dim / 8 (uvec4 elems)
+  uint matrix_k;       // top_k (1..16)
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+float dot_bf16_uvec4(uvec4 a, uvec4 b, float acc) {
+  acc = fma(uintBitsToFloat((a.x & 0xffffu) << 16u), uintBitsToFloat((b.x & 0xffffu) << 16u), acc);
+  acc = fma(uintBitsToFloat(a.x & 0xffff0000u), uintBitsToFloat(b.x & 0xffff0000u), acc);
+  acc = fma(uintBitsToFloat((a.y & 0xffffu) << 16u), uintBitsToFloat((b.y & 0xffffu) << 16u), acc);
+  acc = fma(uintBitsToFloat(a.y & 0xffff0000u), uintBitsToFloat(b.y & 0xffff0000u), acc);
+  acc = fma(uintBitsToFloat((a.z & 0xffffu) << 16u), uintBitsToFloat((b.z & 0xffffu) << 16u), acc);
+  acc = fma(uintBitsToFloat(a.z & 0xffff0000u), uintBitsToFloat(b.z & 0xffff0000u), acc);
+  acc = fma(uintBitsToFloat((a.w & 0xffffu) << 16u), uintBitsToFloat((b.w & 0xffffu) << 16u), acc);
+  acc = fma(uintBitsToFloat(a.w & 0xffff0000u), uintBitsToFloat(b.w & 0xffff0000u), acc);
+  return acc;
+}
+
+uint f32_to_ord(float v) {
+  if (v == 0.0) {
+    v = 0.0;
+  }
+  uint b = floatBitsToUint(v);
+  if ((b & 0x7fffffffu) > 0x7f800000u) {
+    return 0u;
+  }
+  return ((b & 0x80000000u) != 0u) ? ~b : (b | 0x80000000u);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint sg = tid >> 5u;
+  uint lane = tid & 31u;
+  uint row = gl_WorkGroupID.y;
+  uint M = params.count;
+  uint E = params.matrix_m;
+  uint d8 = params.matrix_n;
+  uint K = params.matrix_k;
+  if (row >= M) {
+    return;
+  }
+
+  // Phase 1: 4 experts per WG (32 lanes per expert). Keep all 128 threads
+  // alive through the workgroup barrier so E not divisible by 4 never stalls.
+  uint e = gl_WorkGroupID.x * 4u + sg;
+  float acc = 0.0;
+  if (e < E) {
+    uint x_base = params.lhs_offset + row * d8;
+    uint w_base = params.rhs_offset + e * d8;
+    uint k = lane;
+    for (; k + 32u < d8; k += 64u) {
+      uvec4 x0 = x_vec.values[x_base + k];
+      uvec4 w0 = w_vec.values[w_base + k];
+      uvec4 x1 = x_vec.values[x_base + k + 32u];
+      uvec4 w1 = w_vec.values[w_base + k + 32u];
+      acc = dot_bf16_uvec4(x0, w0, acc);
+      acc = dot_bf16_uvec4(x1, w1, acc);
+    }
+    if (k < d8) {
+      acc = dot_bf16_uvec4(x_vec.values[x_base + k], w_vec.values[w_base + k], acc);
+    }
+  }
+  float sum = subgroupAdd(acc);
+  if (e < E && lane == 0u) {
+    scores_scratch.values[row * E + e] = sum;
+  }
+
+  // Release this WG's score writes before incrementing the row arrival counter;
+  // acquire all other WGs' score writes in the last-arriving WG.
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u) {
+    s_is_last =
+        (atomicAdd(ticket.values[row], 1u, gl_ScopeDevice,
+                   gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease) ==
+         gl_NumWorkGroups.x - 1u)
+        ? 1u
+        : 0u;
+  }
+  barrier();
+  if (s_is_last == 0u) {
+    return;
+  }
+  memoryBarrierBuffer();
+  barrier();
+  if (tid == 0u) {
+    atomicStore(ticket.values[row], 0u, gl_ScopeDevice,
+                gl_StorageSemanticsBuffer, gl_SemanticsRelease);
+  }
+
+  // Phase 2: exact MoeRegTopkRenormBF16 Mode 1 (f32 top-K + softmax over K).
+  // Check gl_NumSubgroups == 4u (4x 32-lane subgroups = 128 threads), matching
+  // MoeRegTopkRenormBF16's gl_NumSubgroups == 1u guard: under lavapipe CI
+  // (LP_NATIVE_VECTOR_WIDTH=1024), gl_SubgroupSize reports 32 while llvmpipe
+  // executes 16 lanes wide (gl_NumSubgroups == 8), so the shared-memory path
+  // replays the exact 32-lane halving tree.
+  if (gl_NumSubgroups == 4u) {
+    if (sg != 0u) {
+      return;
+    }
+    float x[8];
+    uint key[8];
+    uint avail = 0u;
+    uint sb = row * E;
+    [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+      uint i = lane + (s << 5u);
+      if (i < E) {
+        x[s] = scores_scratch.values[sb + i];
+        key[s] = f32_to_ord(x[s]);
+        avail |= (1u << s);
+      } else {
+        x[s] = uintBitsToFloat(0xff800000u);
+        key[s] = 0u;
+      }
+    }
+    uint my_idx = 0u;
+    float my_val = 0.0;
+    for (uint r = 0u; r < K; ++r) {
+      uint lo = 0u;
+      uint li = 0xffffffffu;
+      [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+        if ((avail & (1u << s)) != 0u) {
+          uint i = lane + (s << 5u);
+          if (key[s] > lo || (key[s] == lo && i < li)) {
+            lo = key[s];
+            li = i;
+          }
+        }
+      }
+      uint best_ord = subgroupMax(lo);
+      uint best_i = subgroupMin((lo == best_ord) ? li : 0xffffffffu);
+      float win_x = 0.0;
+      [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+        uint i = lane + (s << 5u);
+        if ((avail & (1u << s)) != 0u && i == best_i) {
+          win_x = x[s];
+          avail &= ~(1u << s);
+        }
+      }
+      float wv = subgroupShuffle(win_x, best_i & 31u);
+      if (lane == r) {
+        my_idx = best_i;
+        my_val = wv;
+      }
+    }
+    float vmax = subgroupShuffle(my_val, 0u);
+    float ex = (lane < K) ? exp(my_val - vmax) : 0.0;
+    float v = ex;
+    v = v + subgroupShuffleDown(v, 16u);
+    v = v + subgroupShuffleDown(v, 8u);
+    v = v + subgroupShuffleDown(v, 4u);
+    v = v + subgroupShuffleDown(v, 2u);
+    v = v + subgroupShuffleDown(v, 1u);
+    precise float normalizer = 1.0 / subgroupShuffle(v, 0u);
+    if (lane < K) {
+      inds_data.values[params.aux_size + row * K + lane] = my_idx;
+      score_data.values[params.output_offset + row * K + lane] = ex * normalizer;
+    }
+    return;
+  }
+
+  // Fallback for non-32-lane software devices (e.g. 16-lane llvmpipe): all 128
+  // threads stay uniform at barriers while lanes 0..31 run the exact same
+  // 32-lane selection and halving-tree sum via shared memory.
+  float x[8];
+  uint key[8];
+  uint avail = 0u;
+  uint sb = row * E;
+  if (tid < 32u) {
+    [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+      uint i = tid + (s << 5u);
+      if (i < E) {
+        x[s] = scores_scratch.values[sb + i];
+        key[s] = f32_to_ord(x[s]);
+        avail |= (1u << s);
+      } else {
+        x[s] = uintBitsToFloat(0xff800000u);
+        key[s] = 0u;
+      }
+    }
+  }
+  uint my_idx = 0u;
+  float my_val = 0.0;
+  for (uint r = 0u; r < K; ++r) {
+    uint lo = 0u;
+    uint li = 0xffffffffu;
+    if (tid < 32u) {
+      [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+        if ((avail & (1u << s)) != 0u) {
+          uint i = tid + (s << 5u);
+          if (key[s] > lo || (key[s] == lo && i < li)) {
+            lo = key[s];
+            li = i;
+          }
+        }
+      }
+      s_u32[tid] = lo;
+    }
+    barrier();
+    uint best_ord = s_u32[0];
+    [[unroll]] for (uint i = 1u; i < 32u; ++i) {
+      best_ord = max(best_ord, s_u32[i]);
+    }
+    barrier();
+    if (tid < 32u) {
+      s_u32[tid] = (lo == best_ord) ? li : 0xffffffffu;
+    }
+    barrier();
+    uint best_i = s_u32[0];
+    [[unroll]] for (uint i = 1u; i < 32u; ++i) {
+      best_i = min(best_i, s_u32[i]);
+    }
+    barrier();
+    if (tid < 32u) {
+      float win_x = 0.0;
+      [[unroll]] for (uint s = 0u; s < 8u; ++s) {
+        uint i = tid + (s << 5u);
+        if ((avail & (1u << s)) != 0u && i == best_i) {
+          win_x = x[s];
+          avail &= ~(1u << s);
+        }
+      }
+      s_f32[tid] = win_x;
+    }
+    barrier();
+    if (tid == r) {
+      my_idx = best_i;
+      my_val = s_f32[best_i & 31u];
+    }
+    barrier();
+  }
+  if (tid < 32u) {
+    s_f32[tid] = my_val;
+  }
+  barrier();
+  float vmax = s_f32[0];
+  barrier();
+  float ex = (tid < K) ? exp(my_val - vmax) : 0.0;
+  if (tid < 32u) {
+    s_f32[tid] = ex;
+  }
+  barrier();
+  [[unroll]] for (uint d = 16u; d != 0u; d >>= 1u) {
+    precise float nv = 0.0;
+    if (tid < 32u) {
+      nv = (tid + d < 32u) ? (s_f32[tid] + s_f32[tid + d]) : s_f32[tid];
+    }
+    barrier();
+    if (tid < 32u) {
+      s_f32[tid] = nv;
+    }
+    barrier();
+  }
+  precise float normalizer = 1.0 / s_f32[0];
+  if (tid < K) {
+    inds_data.values[params.aux_size + row * K + tid] = my_idx;
+    score_data.values[params.output_offset + row * K + tid] = ex * normalizer;
+  }
+}

@@ -20,6 +20,13 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer StatesBuf { uint16_t values[]; } states_data;
@@ -49,8 +56,8 @@ float bf16_load(uint16_t raw) {
   float _dm = subgroupAdd(DM); \
   if (lane == 0u) { \
     out_data.values[params.output_offset + (T) * D + d] = \
-        (1.0 - tanh(_df)) * h_data.values[params.shape[0] + (T) * h_stride + d] + \
-        tanh(_dm) * msg_data.values[params.shape[1] + (T) * m_stride + d]; \
+        (1.0 - safe_tanh(_df)) * h_data.values[params.shape[0] + (T) * h_stride + d] + \
+        safe_tanh(_dm) * msg_data.values[params.shape[1] + (T) * m_stride + d]; \
   } \
 }
 

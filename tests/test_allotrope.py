@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import unittest
+from unittest.mock import patch
 
 try:
     import mlx.core as mx
@@ -21,6 +22,7 @@ try:
         Slab,
         SlabFull,
         TOKENS_PER_BLOCK,
+        _packed_sizes,
     )
 
     _HAS_MLX = True
@@ -42,6 +44,14 @@ def _block(seed: int, t: int, dtype=None) -> mx.array:
 
 
 @unittest.skipUnless(_HAS_MLX, "mlx.core not installed")
+class TestPackedSizes(unittest.TestCase):
+    def test_uses_dtype_metadata_without_allocating_an_array(self):
+        with patch.object(mx, "array", side_effect=AssertionError("size lookup allocated an array")):
+            self.assertEqual(_packed_sizes((1, 4, 64, 128), mx.bfloat16, Format(Precision.Q4)), (16384, 1024, 1024))
+            self.assertEqual(_packed_sizes((1, 4, 64, 128), mx.float32, Format(Precision.Q8)), (32768, 2048, 2048))
+
+
+@unittest.skipUnless(_HAS_MLX, "mlx.core not installed")
 class TestSlab(unittest.TestCase):
     def test_alloc_free_coalesce(self):
         slab = Slab(1 << 20)
@@ -59,6 +69,22 @@ class TestSlab(unittest.TestCase):
         slab.free(c)
         self.assertEqual(slab.used_bytes, 0)
         self.assertEqual(slab.free_spans, 1)
+
+    def test_free_bridges_neighbors_without_changing_the_freed_span(self):
+        class SmallSlab(Slab):
+            CHUNK = 12
+
+        slab = SmallSlab(24)
+        spans = [slab.alloc(4) for _ in range(6)]
+        for i in (2, 3, 0, 1, 5, 4):
+            slab.free(spans[i])
+        self.assertEqual([(s.offset, s.nbytes) for s in spans],
+                         [(i * 4, 4) for i in range(6)])
+        self.assertEqual(slab.used_bytes, 0)
+        self.assertEqual(slab.free_spans, 2)
+        with self.assertRaises(SlabFull):
+            slab.alloc(13)
+        self.assertEqual([slab.alloc(12).offset for _ in range(2)], [0, 12])
 
     def test_no_overlap(self):
         slab = Slab(1 << 16)
@@ -88,6 +114,16 @@ class TestPolicy(unittest.TestCase):
     def test_format_refuses_bad_bits(self):
         with self.assertRaises(ValueError):
             Format(3)
+
+    def test_cache_refuses_bad_tokens_per_block(self):
+        # update() divides buf.shape[2] by tokens_per_block; a non-positive or
+        # non-int value must refuse at construction, not mid-write.
+        for bad in (0, -4, 2.5, "16", None, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    AllotropeCache(NLAYERS, 1 << 20, tokens_per_block=bad)
+        self.assertEqual(AllotropeCache(NLAYERS, 1 << 20).tokens_per_block,
+                         TOKENS_PER_BLOCK)
 
 
 @unittest.skipUnless(_HAS_MLX, "mlx.core not installed")
@@ -135,6 +171,24 @@ class TestCache(unittest.TestCase):
             mx.eval(ak, av, rk, rv)
             self.assertTrue(bool(mx.all(ak == rk).item()))
             self.assertTrue(bool(mx.all(av == rv).item()))
+
+    def test_count_uses_full_pages_and_pending_tail_without_walking_pages(self):
+        class NoIteration(list):
+            def __iter__(self):
+                raise AssertionError("counting tokens must not walk sealed pages")
+
+        a = AllotropeCache(2, 1 << 20, tokens_per_block=16)
+        x = _block(3, 35)
+        a.update(0, x, x)
+        pages = a.vpt.pages
+        with patch.object(a.vpt, "pages", side_effect=lambda *key: NoIteration(pages(*key))):
+            self.assertEqual(a.n_tokens(0), 35)
+            self.assertEqual(a.n_tokens(1), 0)
+
+        a.evict_layer(0)
+        self.assertEqual(a.n_tokens(0), 0)
+        a.update(0, x[:, :, :7], x[:, :, :7])
+        self.assertEqual(a.n_tokens(0), 7)
 
     def test_decode_steps_mint_no_pages(self):
         """One-token updates (the decode contract): a sub-block tail buffers

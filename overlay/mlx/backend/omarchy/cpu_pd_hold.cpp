@@ -146,7 +146,7 @@ void cpu_pd_hold_note_submit(Device& device, uint64_t completion_value) {
   if (mode < 0) {
     std::lock_guard<std::mutex> lk(s.mu);
     if (s.mode.load(std::memory_order_relaxed) < 0) {
-      const char* env = std::getenv("MLX_OMARCHY_CPU_PD_HOLD");
+      const char* env = omarchy::env_str("MLX_OMARCHY_CPU_PD_HOLD");
       s.forced = env != nullptr && env[0] != '\0' && !(env[0] == '0' && env[1] == '\0');
       bool on = cpu_pd_hold_enabled_for(env, device.hardware_capabilities().device_name);
       s.mode.store(on ? 1 : 0, std::memory_order_relaxed);

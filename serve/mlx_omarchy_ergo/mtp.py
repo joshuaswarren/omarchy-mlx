@@ -9,14 +9,20 @@ learned bigram bias conditioned on the previous (in-block teacher-forced)
 token. Proposals are served to the stock mlx_lm speculative path as peaked
 logits, so every emitted token stays target-verified.
 
-Bookkeeping: the shim reconstructs the accept count from the target's own
-normed hidden states (``argmax(lm_head(out))`` equals greedy acceptance).
-That is exact under greedy sampling — and this mlx_lm's speculative loop
-accepts only on exact token match anyway — and degrades gracefully (lower
-acceptance, never wrong output) for samplers that stray from argmax.
+Bookkeeping: ``Model.__call__`` stores each row's argmax from the target
+logits used for sampling. Reapplying ``lm_head`` to float32 tap captures
+can give a different argmax near a tie. Only target verification accepts
+proposals; the shim uses these predictions to advance draft context.
+
+Proposal drafting uses the full vocabulary by default. Set
+``MLX_OMARCHY_DRAFT_SHORTLIST=1`` to restrict proposals to lead rows,
+special rows and a capped session tail of emitted ids (Workbook #187,
+ported from danveloper/frankenstein-engine, MIT). Target verification
+always uses the full vocabulary.
 """
 
 import functools
+import importlib.util
 import json
 import math
 import os
@@ -28,6 +34,23 @@ from typing import List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+
+_DraftShortlist = None
+
+
+def _draft_shortlist_cls():
+    """Load draft_shortlist.py by path — sibling package imports do not
+    resolve for this module (see ergo.py load_mtp)."""
+    global _DraftShortlist
+    if _DraftShortlist is None:
+        path = Path(__file__).with_name("draft_shortlist.py")
+        spec = importlib.util.spec_from_file_location(
+            "mlx_omarchy_ergo.draft_shortlist", path
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _DraftShortlist = mod.DraftShortlist
+    return _DraftShortlist
 
 
 @dataclass
@@ -50,6 +73,12 @@ class DSparkArgs:
     attention_bias: bool = False
     enable_confidence_head: bool = True
     confidence_head_with_markov: bool = True
+
+    def __post_init__(self):
+        # Apple Silicon DFlash-2 verify budget is 8 rows per round; released
+        # checkpoints ship block_size=16. Clamp drafts to what the verify
+        # path scores in one round (Workbook #186).
+        self.block_size = min(int(self.block_size), 8)
 
     @classmethod
     def from_dict(cls, cfg):
@@ -89,15 +118,22 @@ class DSparkAttention(nn.Module):
     """Qwen3-style GQA attention whose K/V is ``cat(context_kv, block_kv)``.
 
     Context K/V rows (projected fused target-hidden taps) are appended by
-    ``observe`` at their absolute rope positions and kept per layer; block
-    rows are re-projected every draft call and never cached.
+    ``observe`` at their absolute rope positions into a pre-allocated
+    step-grown buffer (``kv_step`` tokens per allocation) so neither
+    ``observe`` nor ``block`` reallocates or copies the whole context cache
+    on every draft round. Block rows write into the scratch tail past
+    ``_offset`` and are overwritten by the next ``observe``.
     """
+
+    KV_STEP = 256
 
     def __init__(self, args: DSparkArgs):
         super().__init__()
         self.n_heads = args.num_attention_heads
         self.n_kv = args.num_key_value_heads
         self.head_dim = args.head_dim
+        self.block_size = args.block_size
+        self.kv_step = self.KV_STEP
         self.scale = self.head_dim**-0.5
         self.q_proj = nn.Linear(args.hidden_size, self.n_heads * self.head_dim, bias=args.attention_bias)
         self.k_proj = nn.Linear(args.hidden_size, self.n_kv * self.head_dim, bias=args.attention_bias)
@@ -108,18 +144,43 @@ class DSparkAttention(nn.Module):
         self.rope = nn.RoPE(self.head_dim, traditional=True, base=args.rope_theta)
         self._ck = None
         self._cv = None
+        self._offset = 0
+
+    def reset(self):
+        self._ck = None
+        self._cv = None
+        self._offset = 0
+
+    def _ensure_capacity(self, needed: int, dtype):
+        if self._ck is not None and self._ck.shape[2] >= needed:
+            return
+        step = self.kv_step
+        new_cap = ((needed + step - 1) // step) * step
+        if self._ck is None:
+            shape = (1, self.n_kv, new_cap, self.head_dim)
+            self._ck = mx.zeros(shape, dtype=dtype)
+            self._cv = mx.zeros(shape, dtype=dtype)
+        else:
+            pad = new_cap - self._ck.shape[2]
+            pad_shape = (1, self.n_kv, pad, self.head_dim)
+            self._ck = mx.concatenate([self._ck, mx.zeros(pad_shape, dtype=self._ck.dtype)], axis=2)
+            self._cv = mx.concatenate([self._cv, mx.zeros(pad_shape, dtype=self._cv.dtype)], axis=2)
 
     def observe(self, ctx: mx.array, pos0: int):
         """Append ``ctx`` [rows, hidden] fused features as context K/V at positions pos0..pos0+rows-1."""
         rows = ctx.shape[0]
+        if rows == 0:
+            return
         k = self.k_norm(self.k_proj(ctx).reshape(rows, self.n_kv, self.head_dim)).transpose(1, 0, 2)[None]
         v = self.v_proj(ctx).reshape(rows, self.n_kv, self.head_dim).transpose(1, 0, 2)[None]
         k = self.rope(k.astype(mx.float32), offset=pos0).astype(v.dtype)
-        if self._ck is None:
-            self._ck, self._cv = k, v
-        else:
-            self._ck = mx.concatenate([self._ck, k], axis=2)
-            self._cv = mx.concatenate([self._cv, v], axis=2)
+        start = self._offset
+        end = start + rows
+        # Reserve block_size scratch headroom past end so the next block() avoids growing/copying.
+        self._ensure_capacity(end + self.block_size, v.dtype)
+        self._ck[:, :, start:end, :] = k
+        self._cv[:, :, start:end, :] = v
+        self._offset = end
 
     def block(self, x: mx.array, pos0: int) -> mx.array:
         """Bidirectional attention for the [anchor | MASK*] noise block: every block row attends all context + all block rows."""
@@ -129,9 +190,19 @@ class DSparkAttention(nn.Module):
         v = self.v_proj(x).reshape(1, B, self.n_kv, self.head_dim).transpose(0, 2, 1, 3)
         q = self.rope(q.astype(mx.float32), offset=pos0).astype(x.dtype)
         k = self.rope(k.astype(mx.float32), offset=pos0).astype(x.dtype)
-        if self._ck is not None:
-            k = mx.concatenate([self._ck, k], axis=2)
-            v = mx.concatenate([self._cv, v], axis=2)
+        if self._offset > 0 and self._ck is not None:
+            n = self._offset
+            if (k.dtype == self._ck.dtype or self._ck.dtype == mx.float32) and (
+                v.dtype == self._cv.dtype or self._cv.dtype == mx.float32
+            ):
+                self._ensure_capacity(n + B, self._ck.dtype)
+                self._ck[:, :, n : n + B, :] = k.astype(self._ck.dtype) if k.dtype != self._ck.dtype else k
+                self._cv[:, :, n : n + B, :] = v.astype(self._cv.dtype) if v.dtype != self._cv.dtype else v
+                k = self._ck[:, :, : n + B, :]
+                v = self._cv[:, :, : n + B, :]
+            else:
+                k = mx.concatenate([self._ck[:, :, :n, :], k], axis=2)
+                v = mx.concatenate([self._cv[:, :, :n, :], v], axis=2)
         o = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
         return self.o_proj(o.transpose(0, 2, 1, 3).reshape(1, B, -1))
 
@@ -200,10 +271,15 @@ class DSparkDraft(nn.Module):
             self.confidence_head = None
         self._target = None
         self._mask_row = None
+        self._shortlist = None
 
     def attach(self, target):
         """Bind the target's embedding + lm_head; precompute the MASK row."""
         self._target = weakref.ref(target)
+        try:
+            self._shortlist = _draft_shortlist_cls()(target.lm_head, self.markov_head)
+        except Exception:
+            self._shortlist = None
         emb = target.model.embed_tokens
         if hasattr(emb, "slices"):  # _ChunkedEmbedding
             idx = self.mask_token_id
@@ -221,8 +297,7 @@ class DSparkDraft(nn.Module):
 
     def reset(self):
         for layer in self.layers:
-            layer.self_attn._ck = None
-            layer.self_attn._cv = None
+            layer.self_attn.reset()
 
     def observe(self, taps: mx.array, pos0: int):
         """Commit target-hidden taps [rows, len(target_layer_ids), hidden] into the context K/V ring."""
@@ -246,17 +321,29 @@ class DSparkDraft(nn.Module):
         for layer in self.layers:
             h = layer(h, pos0)
         hidden = self.norm(h)[0]
-        lm_head = self._target().lm_head
-        base = lm_head(hidden)
+        target = self._target()
+        sl = self._shortlist
+        use_sl = sl is not None and sl.enabled
+        base = sl.logits(hidden) if use_sl else target.lm_head(hidden)
+        if base.shape[-1] > self.args.vocab_size:
+            # Capped draft vocab: score and argmax on the first
+            # ``vocab_size`` rows; those ids are already global target ids.
+            base = base[..., : self.args.vocab_size]
+        if self.markov_head is None:
+            top = mx.argmax(base[: self.block_size], axis=-1).tolist()
+            return [sl.decode(int(j)) if use_sl else int(j) for j in top]
         prev = anchor_id
         proposals = []
         for i in range(self.block_size):
             logits = base[i]
-            if self.markov_head is not None:
+            bias = sl.markov_bias(prev) if use_sl else None
+            if bias is not None:
+                logits = logits + bias
+            elif prev < self.args.vocab_size:
                 logits = logits + self.markov_head.bias(prev)
-            t = int(mx.argmax(logits))
-            proposals.append(t)
-            prev = t
+            j = int(mx.argmax(logits))
+            proposals.append(sl.decode(j) if use_sl else j)
+            prev = proposals[-1]
         return proposals
 
     def confidence(self, hidden: mx.array, prev_ids: mx.array) -> Optional[mx.array]:
@@ -323,8 +410,11 @@ class ErgoMTPDraft(nn.Module):
         sink = getattr(self._inner(), "_mtp_capture", None)
         if sink is not None:
             del sink[:]
+        pred_sink = getattr(self._inner(), "_mtp_preds", None)
+        if pred_sink is not None:
+            del pred_sink[:]
 
-    def __call__(self, tokens, cache=None):
+    def _serve(self, tokens):
         sink = getattr(self._inner(), "_mtp_capture", None) or []
         if self._pending and (
             sink
@@ -343,13 +433,55 @@ class ErgoMTPDraft(nn.Module):
             self._sync(tokens)
         if self._pending:
             tok = self._pending.popleft()
+            tok = self._peaked_id(tok)
             self._served.append(tok)
         elif self._anchor is not None:
-            tok = self._anchor
+            tok = self._peaked_id(self._anchor)
         else:
             tok = 0
+        return tok
+
+    def _peaked_id(self, tok):
+        """The id the peaked logits argmax to for a served ``tok``: the
+        token itself when it fits the (possibly capped) draft vocab, else
+        0 — an out-of-range mark sets no 30.0 entry, so the row argmaxes
+        to its first index. ``serve_token_ids`` must hand the loop that
+        same id or the two paths propose different tokens."""
+        return tok if tok < self.args.vocab_size else 0
+
+    def __call__(self, tokens, cache=None):
+        tok = self._serve(tokens)
         vocab = self.args.vocab_size
         return mx.where(mx.arange(vocab, dtype=mx.int32) == tok, 30.0, -1e9).astype(mx.float32)[None, None, :]
+
+    def serve_token_id(self, tokens):
+        """Prefill-shaped serve without the vocab-wide peaked array."""
+        self._serve(tokens)
+
+    def serve_token_ids(self, y, num_draft):
+        """Serve ``num_draft`` proposal ids directly, matching the patched
+        ``_draft_generate`` contract: the speculative loop only consumes the
+        drafted ids, so the peaked full-vocab logits (an ``-1e9`` fill plus
+        logsumexp per token) carry no information. Under greedy sampling
+        ``argmax`` of the peaked row is exactly the served id — including
+        the degenerate case where a served id at or above the (possibly
+        capped) draft vocab marks no 30.0 entry and argmaxes to 0, which
+        ``_peaked_id`` reproduces."""
+        ids = []
+        while len(ids) < num_draft:
+            # Check for a new target capture or anchor once at block entry.
+            # If this call exhausts the block, the normal sync path needs
+            # the previous token to start the next one.
+            tok = self._serve(y if not ids else mx.array([ids[-1]], mx.uint32))
+            ids.append(tok)
+            # The remaining proposals are already Python ids. There is no
+            # target forward within this burst, and its continuation token
+            # is exactly the id just recorded in _served.
+            for _ in range(min(len(self._pending), num_draft - len(ids))):
+                tok = self._peaked_id(self._pending.popleft())
+                self._served.append(tok)
+                ids.append(tok)
+        return mx.array(ids, mx.uint32)
 
     def _sync(self, tokens):
         served = self._served
@@ -358,22 +490,34 @@ class ErgoMTPDraft(nn.Module):
         sink = self._inner()._mtp_capture
         entries = list(sink)
         del sink[:]
+        pred_sink = getattr(self._inner(), "_mtp_preds", None)
+        preds = list(pred_sink) if pred_sink is not None else []
+        if pred_sink is not None:
+            del pred_sink[:]
         ids = tokens.reshape(-1)
         self._anchor = int(ids[-1])
         if self.head is not None:
             lm_head = self._mtp_target().lm_head
-            for packed in entries:
+            sl = self.head._shortlist
+            if sl is not None and sl.enabled:
+                sl.record(ids.tolist())
+            for ei, packed in enumerate(entries):
                 rows = packed.shape[0]
                 # The pack may ride the wire in bf16 (negotiated _omarchy_wire_bf16
                 # or MLX_OMARCHY_MTP_TAP_BF16): restore f32 at the consume site so
                 # the draft head and lm_head see the same dtype as before.
                 taps = packed[:, :-1, :].astype(mx.float32)
-                out = packed[:, -1, :].astype(mx.float32)
                 if not self._prefilled:
                     self.head.observe(taps, self._pos)
                     self._pos += rows
                     continue
-                toks = mx.argmax(lm_head(out).astype(mx.float32), axis=-1).tolist()
+                p = preds[ei] if ei < len(preds) else None
+                if p is not None and p.shape[0] == rows:
+                    # Use the actual forward's predictions, not a float32 recomputation.
+                    toks = p.tolist()
+                else:
+                    out = packed[:, -1, :].astype(mx.float32)
+                    toks = mx.argmax(lm_head(out).astype(mx.float32), axis=-1).tolist()
                 n = 0
                 while n < len(served) and n < rows and served[n] == toks[n]:
                     n += 1
@@ -400,7 +544,13 @@ class ErgoMTPDraft(nn.Module):
         # received proposals).
         if self.head is not None:
             pad = self._anchor if self._anchor is not None else 0
-            block = mx.array(props + [pad] * (self.args.block_size - len(props)), mx.int32)
+            block = mx.array(
+                [
+                    self._peaked_id(int(t))
+                    for t in props + [pad] * (self.args.block_size - len(props))
+                ],
+                mx.int32,
+            )
         else:
             block = mx.zeros((self.args.block_size,), mx.int32)
         if self._world > 1:
@@ -424,6 +574,7 @@ class ErgoMTPDraft(nn.Module):
         kv_bits=None,
         kv_group_size: int = 64,
         quantized_kv_start=None,
+        expert_io=None,
     ):
         """Ring-aware ``speculative_generate_step`` for pipeline worlds > 1.
 
@@ -439,11 +590,12 @@ class ErgoMTPDraft(nn.Module):
         token gather ever issues.
         """
         from mlx_lm.models.cache import (
+            RotatingKVCache,
             can_trim_prompt_cache,
             make_prompt_cache,
             trim_prompt_cache,
         )
-        from mlx_lm.sample_utils import greedy_sampler
+        from mlx_lm.sample_utils import make_sampler
 
         try:
             from mlx_lm.generate import (
@@ -484,8 +636,19 @@ class ErgoMTPDraft(nn.Module):
         # MLX_OMARCHY_SPEC_ADAPT=0 restores the fixed num_draft_tokens behaviour.
         accept_ema = 1.0
         spec_adapt = os.environ.get("MLX_OMARCHY_SPEC_ADAPT", "1") != "0"
+        # Same verify band snap as the patched stock step (Workbook #179):
+        # opt-in via MLX_OMARCHY_SPEC_BAND; absent omarchy_mlx the count is
+        # unchanged. num_draft is broadcast-identical on every rank.
+        try:
+            from omarchy_mlx.spec_band import snap_num_draft as _spec_band_snap
+        except ImportError:
+            _spec_band_snap = None
 
+        greedy_sampler = make_sampler(temp=0.0)
         sampler = sampler or greedy_sampler
+        # Rank-local cache contents must never change collective shapes.
+        if self._world != 1 or sampler is not greedy_sampler or logits_processors:
+            expert_io = None
         quantize_cache_fn = functools.partial(
             maybe_quantize_kv_cache,
             quantized_kv_start=quantized_kv_start,
@@ -524,9 +687,13 @@ class ErgoMTPDraft(nn.Module):
             return _process_and_sample(None, logits.squeeze(0))
 
         def _prefill(m, cache, y):
+            serve = getattr(m, "serve_token_id", None)
             while y.size > 1:
                 n_to_process = min(prefill_step_size, y.size - 1)
-                m(y[:n_to_process][None], cache=cache)
+                if serve is None:
+                    m(y[:n_to_process][None], cache=cache)
+                else:
+                    serve(y[:n_to_process])
                 quantize_cache_fn(cache)
                 mx.eval([c.state for c in cache])
                 y = y[n_to_process:]
@@ -534,12 +701,26 @@ class ErgoMTPDraft(nn.Module):
             return y
 
         def _rewind_cache(num_draft, num_accept):
-            trim_prompt_cache(model_cache, num_draft - num_accept)
-            trim_prompt_cache(draft_cache, max(num_draft - num_accept - 1, 0))
+            rejected = num_draft - num_accept
+            if not rejected:
+                return
+            # Group trim skips every layer once a sliding window fills. A
+            # multi-row verify leaves its uncommitted tail in temporal order.
+            for kv in model_cache:
+                if isinstance(kv, RotatingKVCache) and kv.offset > kv.max_size:
+                    kv.keys = kv.keys[..., :-rejected, :]
+                    kv.values = kv.values[..., :-rejected, :]
+                    kv._idx = kv.keys.shape[2]
+                    kv.offset -= rejected
+                else:
+                    kv.trim(rejected)
+            trim_prompt_cache(draft_cache, rejected - 1)
 
         def _draft_generate(y, num_draft):
             if num_draft == 0:
                 return mx.array([], mx.uint32)
+            if logits_processors is None:
+                return draft.serve_token_ids(y, num_draft)
             ys = []
             for _ in range(num_draft):
                 y, _ = _step(draft, draft_cache, y)
@@ -567,7 +748,18 @@ class ErgoMTPDraft(nn.Module):
                         num_draft = max(
                             1, min(num_draft, math.ceil(num_draft_tokens * accept_ema))
                         )
+                    if _spec_band_snap is not None:
+                        num_draft = _spec_band_snap(
+                            num_draft,
+                            num_draft_tokens
+                            if max_tokens < 0
+                            else min(num_draft_tokens, max_tokens - ntoks),
+                        )
                     draft_tokens = _draft_generate(draft_y, num_draft)
+                    if expert_io is not None:
+                        draft_tokens = draft_tokens[:expert_io.prefix(draft_tokens.tolist())]
+                        num_draft = draft_tokens.size
+                        del draft._served[num_draft:]
                     if prev_tokens is not None:
                         prev_tokens = prev_tokens[
                             : prev_tokens.size - y.size - num_draft + 1
@@ -606,6 +798,8 @@ class ErgoMTPDraft(nn.Module):
                         buf = mx.distributed.all_sum(buf)
                     vals = buf.tolist()
                     n, e = vals[0], vals[1]
+                    if expert_io is not None:
+                        expert_io.record(num_draft, n)
                     if spec_adapt and num_draft > 0:
                         accept_ema = 0.8 * accept_ema + 0.2 * (n / num_draft)
                     for i in range(e):
@@ -683,6 +877,7 @@ def load_mtp(model, model_path):
     inner._mtp_tap_ids = tap_ids
     inner._mtp_tap_slots = {lid: i for i, lid in enumerate(tap_ids)}
     inner._mtp_capture = []
+    inner._mtp_preds = []
     if getattr(inner, "pipeline_rank", 0) != 0:
         draft = ErgoMTPDraft(None, model, args)
         model.mtp_draft = draft

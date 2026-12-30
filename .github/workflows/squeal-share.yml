@@ -1,10 +1,11 @@
 name: Squeal CI share
 
-# Publish Squeal test results to refs/squeal/<commit> so pull-request jobs
-# import a baseline (squeal.config.json sets shared.ref: refs/squeal).
+# Publish Squeal test results to refs/squeal/<commit> for local Squeal
+# daemons (squeal.config.json sets shared.ref: refs/squeal). Pull requests do
+# not read them: they run the whole suite with pytest.
 # `squeal run pytest` records each test file's result through the daemon;
 # `squeal export` writes the passing set for `ci select`/`ci proof` and the
-# daemons that import refs/squeal on pull requests.
+# daemons that import refs/squeal.
 on:
   push:
     branches: [main]
@@ -22,7 +23,7 @@ env:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -39,12 +40,12 @@ jobs:
           .venv/bin/pip install -q -r requirements-dev.txt
       - name: keep build dirs out of squeal's change list
         run: |
-          { echo ".venv/"; echo "squeal-parts/"; echo "squeal-results-*.json.gz"; echo "squeal-run.json"; } >> .git/info/exclude
+          { echo ".venv/"; echo "squeal-parts/"; echo "squeal-results-*.json.gz"; echo "squeal-run.json"; } >> "$(git rev-parse --git-path info/exclude)"
       - name: record the tests/ suite
         id: record
         # `squeal run pytest` runs the whole "pytest" check group of
-        # squeal.config.json through the daemon — the same path the PR job
-        # narrows with `--base` — and stores each test file's result at the
+        # squeal.config.json through the daemon
+        # and stores each test file's result at the
         # key worktree daemons read after importing refs/squeal. `ci record`
         # writes parts for Vitest and node:test only: under pytest
         # squeal-parts/ stayed empty, the export wrote no file and
@@ -52,7 +53,8 @@ jobs:
         # is carried in an output, not raised: a red suite still exports what
         # passed, and the last step fails the job on it.
         env:
-          SQUEAL_RUN_WAIT_MS: "1500000"   # 25 min inside the job's 30
+          # The whole suite took 23 min in the best of five runs, over 25 in the others.
+          SQUEAL_RUN_WAIT_MS: "3240000"   # 54 min inside the job's 60
         run: |
           export PATH="$PWD/.venv/bin:$PATH"
           rc=0

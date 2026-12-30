@@ -172,6 +172,47 @@ TEST_CASE("take_along_axis gathers along axis 1 with int32 indices") {
   check_floats(out, {13, 10, 21, 21, 32, 30}, stream);
 }
 
+TEST_CASE("16-bit gathers copy every payload without quieting NaNs") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  constexpr int side = 256;
+  constexpr int count = side * side;
+  std::vector<uint16_t> bits(count);
+  std::vector<int32_t> rows(count), cols(count), order(count);
+  for (int i = 0; i < count; ++i) {
+    bits[i] = static_cast<uint16_t>(i);
+    rows[i] = i / side;
+    cols[i] = side - 1 - i % side;
+    order[i] = rows[i] * side + cols[i];
+  }
+  array raw(bits.begin(), Shape{side, side}, uint16);
+  array row(rows.begin(), Shape{count}, int32);
+  array col(cols.begin(), Shape{count}, int32);
+  array flat(order.begin(), Shape{count}, int32);
+  for (auto dtype : {float16, bfloat16}) {
+    array src = view(raw, dtype, stream);
+    auto check = [&](const char* route, array result) {
+      INFO(route, " ", dtype);
+      result.eval();
+      sync_gpu(stream);
+      REQUIRE_EQ(result.size(), bits.size());
+      const auto* actual = result.data<uint16_t>();
+      for (int i = 0; i < count; ++i) {
+        if (actual[i] != bits[order[i]]) {
+          INFO("element ", i);
+          REQUIRE_EQ(actual[i], bits[order[i]]);
+        }
+      }
+    };
+    // A flat table keeps take off the aligned whole-row vector copy path.
+    check("take", take(src, flat, stream));
+    check("gather", gather(src, {row, col}, {0, 1}, {1, 1}, stream));
+    check("axis", take_along_axis(src, reshape(col, {side, side}, stream), 1, stream));
+  }
+}
+
 TEST_CASE("take_along_axis preserves int64 table payloads") {
   if (!compute_available()) {
     return;

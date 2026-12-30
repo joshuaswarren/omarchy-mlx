@@ -1,0 +1,102 @@
+Host state readings taken during the session (2026-12-27, UTC)
+Receipt: 13-inch M1 Vulkan card cell against the macOS Metal cells
+
+These are the memory, process and GPU-holder readings behind the conditions
+table in README.md. Each reading is copied from the output of a probe run at
+the time shown (free, uptime, ps, fuser, /proc, the journal), written into
+this file afterwards from the session's command output; the probes are not
+part of the leg scripts. Times with "about" are placed from the order of the
+commands; the rest are stamps the tools printed. free -m and the kernel
+memlog lines are MB, ps RSS is KB. The host's own memory logger writes one
+memlog line about every 30 seconds.
+
+12:44:39  uptime: load average 2.53, 2.69, 2.64. 15 users.
+12:44     free -g: total 15, used 8, free 3, buff/cache 5, available 6;
+          swap total 7, used 3, free 4.
+12:44     /tmp/m1-gpu.lock: free (flock -n succeeds).
+12:44     render nodes: one, /dev/dri/renderD128, DRIVER=aurora.
+12:44     holders of /dev/dri/renderD128 (fuser), pid comm:
+            1406 Hyprland          1605 omarchy-launch-   1612 omarchy-hyprlan
+            1613 omarchy-drive-a   1630 quickshell        1928 Xwayland
+            2454 xdg-desktop-por   2798 socat             2823 omarchy-hyprlan
+            2825 gdbus              2943 omarchy-drive-a   2944 gdbus
+            9906 python3 (the shell's screensaver plugin)  10029 inotifywait
+           10110 wl-paste         10111 wl-paste          10943 dbus-monitor
+           10949 inotifywait      3188532 darkhorse-displ
+          This is the set both leg-env.txt files list at their starts and ends.
+12:44     one llama-server resident, pid 1296227: the idle-serve instance
+          (Qwen3-4B-I2507-Q4_K_M.gguf --port 8095 --parallel 1 -c 8192 -ngl 99),
+          1.3 percent CPU, RSS 2033152. darkhorse-daemon pid 1540310, 18.3 percent CPU.
+
+about 13:00  a second llama-server appears, pid 4152076, parent darkhorse-daemon
+          (Qwen3-4B-Instruct-2507 Q4_K_M --host 127.0.0.1 --port 39927 --ctx-size 17920).
+          Start time not recorded; placed here from the process's own elapsed
+          times in the readings below.
+
+13:03:22  kernel memlog: free=512 avail=4636 shmem=2391 unevict=748 mlock=17 anon=5722 cache=7040
+          swapfree=4959 tmp=1080 shm=2088 psi=0.15/0.00
+          top=llama-server:4044M llama-server:2865M darkhorse-daemo:1106M
+13:03:24  attempt 2 start (detached, console in linux/leg1/attempt-1303Z-detached-killed.log):
+          load average 2.72, 2.66, 2.60; available about 6000 MB. The 1-minute load
+          of 10.52 the leg script printed at this start is this lane's own wheel
+          install and patch run seconds earlier.
+13:03:52  kernel memlog: free=1440 avail=4586 shmem=2368 unevict=751 mlock=17 anon=5652 cache=6038
+          swapfree=4946 tmp=1067 shm=2088 psi=0.06/0.06
+          top=llama-server:3543M llama-server:2054M darkhorse-daemo:1106M
+13:04:07  attempt 2 ends without an exit line (the host's orphan-lock sweep).
+13:04:23  kernel memlog: free=1432 avail=4567 shmem=2366 unevict=749 mlock=17 anon=5703 cache=6026
+          swapfree=4946 tmp=1067 shm=2088 psi=0.00/0.00
+          top=llama-server:3536M llama-server:2041M darkhorse-daemo:1107M
+
+about 13:05  journal 13:03:00 to 13:05:30: no oomd, OOM-killer or kill line for the leg.
+about 13:05  free -m: total 15460 used 10618 free 1725 shared 2366 buff/cache 6206 available 4841;
+              swap 7729 used 2783 free 4946.
+about 13:06  GPU lock free; no process of this lane alive; render-node holders the set above.
+about 13:06  free -m: total 15460 used 10760 free 1527 shared 2366 buff/cache 6262 available 4700;
+              swap used 2783.
+about 13:07  uptime: load average 3.47, 5.42, 4.53.
+about 13:07  ps, largest RSS: 4152076 llama-server, elapsed 412 s, 85.1 percent CPU, RSS 3577168
+                                 1540310 darkhorse-daemon, 18.3 percent CPU, RSS 1133552
+                                 1296227 llama-server (idle-serve), 1.3 percent CPU, RSS 2033152
+                                   1630 quickshell, RSS 547408
+about 13:07  /dev/dri descriptors: 0 in each llama-server (ls -l /proc/<pid>/fd | grep -c renderD);
+              threads 20 in each. Neither engine holds the render node.
+
+13:10:57  leg start (synchronous). linux/leg1/leg-env.txt: load 2.65, 3.99, 4.12 at the
+          start and 3.56, 4.07, 4.15 at 13:12:03, with holders and temperatures.
+about 13:12  free -m: available 4633. uptime: load average 2.99, 3.89, 4.08.
+about 13:12  ps: 4152076 llama-server, elapsed 720 s, 48.7 percent CPU, RSS 2714064;
+              1540310 darkhorse-daemon RSS 1133248; 1296227 idle-serve RSS 999456.
+about 13:13  free -m: available 4762. uptime: load average 2.65, 3.55, 3.95.
+about 13:13  ps: 4152076 llama-server, elapsed 812 s, 43.2 percent CPU, RSS 2713984.
+about 13:17  free -m: available 4872; swap used 2916. uptime: load average 2.42, 3.01, 3.63.
+about 13:17  ps: 4152076 llama-server, elapsed 1053 s, 33.3 percent CPU, RSS 2710592;
+              1296227 idle-serve RSS 974672.
+about 13:17  vm.overcommit_memory = 0. cgroup user@1000.service: memory.max = max,
+              memory.current 7467630592.
+
+13:18:10  4B retry start (synchronous). linux/leg2-4b-retry/leg-env.txt: load 2.35, 2.98,
+          3.62 at the start and 2.91, 3.07, 3.64 at 13:18:32.
+13:18:32  free -m: available 4886.
+
+13:34     this lane's scratch removed from the host (by the owner side); /home free
+          15 GB again. Boot id unchanged, GPU lock free.
+
+Not read at any time: the GPU's own memory accounting. The device reports
+7.55 GiB of device memory (mx.device_info memory_size); why a 1.5 MB request
+is refused at 3.6 to 3.8 GB active with 4.6 to 4.9 GB reported available is
+not isolated.
+
+15:03     before the third 4B attempt (both routes, worker and studio, agree):
+          boot id 11a39461; free -m: total 15460, available 6436 (6545 from the studio); swap used 3100;
+          uptime: load average 2.74, 2.69, 2.62.
+          ps, over 700 MB RSS: 1296227 llama-server (idle-serve) 944848 KB, 1.5 percent CPU;
+                               1540310 darkhorse-daemon 929440 KB, 18.4 percent CPU.
+          The darkhorse llama-server pid 4152076 is gone. GPU lock free; 0 measure holds; 0 GPU queue tickets.
+15:05:03  third 4B attempt start (synchronous): linux/leg3-4b/leg-env.txt has the load (3.19, 2.78, 2.66),
+          holders and temperatures. Same venv recipe as before, rebuilt: wheel sha256 OK against the
+          release SHA256SUMS, provenance verified=match, libmlx.so 8688cbbe73ac0935....
+15:06:19  attempt end: load 2.36, 2.64, 2.62; free -m available 7552. Cell exit 0.
+
+What the three 4B attempts isolate: same wheel, harness commit, model file, boot and cell;
+available memory 4.6 to 4.9 GB with two llama-servers resident -> refusal; 6.4 to 7.5 GB with one -> pass.

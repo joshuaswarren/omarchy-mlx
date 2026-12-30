@@ -1,0 +1,15 @@
+# Restore upstream's non-Metal fallback behind the fused fast route: a wheel
+# without mx.fast.gated_delta_update on a non-Metal part used to fall through
+# to gated_delta_kernel (the Metal kernel, None off Metal) instead of the
+# composed gated_delta_ops path. The 0.32 twin keeps this guard inside
+# mlx-lm-gated-delta-fast-route.patch; the 0.31.3 series ships it separately
+# so already-patched venvs pick it up.
+--- a/mlx_lm/models/gated_delta.py
++++ b/mlx_lm/models/gated_delta.py
+@@ -296,4 +296,6 @@
+             )
+         out, st = mx.fast.gated_delta_update(q, k, v, g, beta, state, mask)
+         return out, st
++    if not mx.metal.is_available():
++        return gated_delta_ops(q, k, v, g, beta, state, mask)
+     return gated_delta_kernel(q, k, v, g, beta, state, mask)

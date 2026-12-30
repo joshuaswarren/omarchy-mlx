@@ -44,6 +44,7 @@ import subprocess
 import sys
 import datetime
 from pathlib import Path
+from typing import NoReturn
 
 TILE_ALIGNMENT = 0x4000
 FP16_SIZES = {"fp16": 2}
@@ -61,7 +62,7 @@ CONVERTER = "hwxv2-to-anec.py"
 CONVERTER_MARKERS = ("--weights", "derive_strides")
 
 
-def die(message: str) -> "NoReturn":  # type: ignore[valid-type]
+def die(message: str) -> NoReturn:
     print(f"ane_export: error: {message}", file=sys.stderr)
     sys.exit(1)
 
@@ -236,7 +237,15 @@ def main() -> int:
     dtype = descriptor.get("dtype", "fp16")
     if dtype != "fp16":
         die(f"unsupported dtype '{dtype}' (only fp16 today)")
-    const_value = float(descriptor.get("const_value", 0.25))
+    raw_const = descriptor.get("const_value", 0.25)
+    try:
+        const_value = float(raw_const)
+    except (TypeError, ValueError, OverflowError):
+        # a JSON whole number past the float range overflows float(), and a
+        # non-numeric literal is not a constant either
+        die(f"descriptor 'const_value' must be a number, got {raw_const!r}")
+    if not math.isfinite(const_value):
+        die(f"descriptor 'const_value' must be finite, got {raw_const!r}")
 
     if op == "matmul":
         out_shape = [in_shape[0], weight_shape[1]]

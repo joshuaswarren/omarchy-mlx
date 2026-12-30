@@ -3,6 +3,8 @@
 
 #include "mlx/backend/omarchy/ane/bundle.h"
 
+#include "mlx/backend/omarchy/device.h"
+
 #include <json.hpp>
 
 #include <dirent.h>
@@ -494,7 +496,7 @@ AneSealedFile sealed_file_at(int directory_fd, const std::string& name) {
   // read span contains read+hash; the copy span is the writer thread's
   // wall (they overlap; the seal total is the lower bound).
   static const bool kSealTrace = [] {
-    const char* value = std::getenv("MLX_OMARCHY_ANE_SEAL_TRACE");
+    const char* value = omarchy::env_str("MLX_OMARCHY_ANE_SEAL_TRACE");
     return value != nullptr && *value != '\0' && std::strcmp(value, "0") != 0;
   }();
   const auto trace_start = kSealTrace ? std::chrono::steady_clock::now()
@@ -961,7 +963,7 @@ struct ChannelCacheEntry {
 };
 
 bool channel_cache_enabled() {
-  const char* value = std::getenv("MLX_OMARCHY_ANE_CHANNEL_CACHE");
+  const char* value = omarchy::env_str("MLX_OMARCHY_ANE_CHANNEL_CACHE");
   if (value == nullptr) {
     return true;
   }
@@ -975,7 +977,7 @@ bool channel_cache_enabled() {
 
 std::filesystem::path channel_cache_path() {
   if (const char* override_path =
-          std::getenv("MLX_OMARCHY_ANE_CHANNEL_CACHE_PATH")) {
+          omarchy::env_str("MLX_OMARCHY_ANE_CHANNEL_CACHE_PATH")) {
     return std::filesystem::path(override_path);
   }
   std::filesystem::path base;
@@ -1469,7 +1471,7 @@ AneAnecHeader parse_anec_header(
 // (case-insensitive); unset or any other value keeps the cache enabled.
 // MLX_OMARCHY_ANE_DIGEST_CACHE_PATH overrides the sidecar location.
 bool digest_cache_enabled() {
-  const char* value = std::getenv("MLX_OMARCHY_ANE_DIGEST_CACHE");
+  const char* value = omarchy::env_str("MLX_OMARCHY_ANE_DIGEST_CACHE");
   if (value == nullptr) {
     return true;
   }
@@ -1482,7 +1484,7 @@ bool digest_cache_enabled() {
 }
 
 std::filesystem::path digest_cache_path() {
-  if (const char* override_path = std::getenv("MLX_OMARCHY_ANE_DIGEST_CACHE_PATH")) {
+  if (const char* override_path = omarchy::env_str("MLX_OMARCHY_ANE_DIGEST_CACHE_PATH")) {
     return std::filesystem::path(override_path);
   }
   std::filesystem::path base;

@@ -376,6 +376,48 @@ TEST_CASE("dispatch validation") {
     CHECK(validate_dispatch(parse_reflection(coop), 2, {256, 1, 1}, true)
               .empty());
   }
+  SUBCASE("a declared capability needs its device feature") {
+    using mlx::core::omarchy::m2v::M2vDeviceFeatures;
+    auto with_caps = [&storage_only](const std::string& caps) {
+      auto doc = std::string(storage_only);
+      doc.replace(
+          doc.find("\"name\": \"k\","), 12,
+          "\"name\": \"k\", \"capabilities\": " + caps + ",");
+      return parse_reflection(doc);
+    };
+    const auto variable_pointers =
+        with_caps(R"json(["Shader", "VariablePointers"])json");
+    CHECK(validate_dispatch(variable_pointers, 2, {256, 1, 1}, false)
+              .find("VariablePointers") != std::string::npos);
+    M2vDeviceFeatures features;
+    features.variable_pointers = true;
+    features.variable_pointers_storage_buffer = true;
+    CHECK(validate_dispatch(
+              variable_pointers, 2, {256, 1, 1}, false, features)
+              .empty());
+  }
+  SUBCASE("a capability needing an unenabled feature refuses") {
+    auto doc = std::string(storage_only);
+    doc.replace(
+        doc.find("\"name\": \"k\","), 12,
+        "\"name\": \"k\", \"capabilities\": [\"Int8\"],");
+    const std::string reason =
+        validate_dispatch(parse_reflection(doc), 2, {256, 1, 1}, false);
+    CHECK(reason.find("Int8") != std::string::npos);
+  }
+  SUBCASE("an unmapped capability refuses") {
+    auto doc = std::string(storage_only);
+    doc.replace(
+        doc.find("\"name\": \"k\","), 12,
+        "\"name\": \"k\", \"capabilities\": [\"Float64\"],");
+    const std::string reason =
+        validate_dispatch(parse_reflection(doc), 2, {256, 1, 1}, false);
+    CHECK(reason.find("Float64") != std::string::npos);
+    auto unknown = std::string(doc);
+    unknown.replace(unknown.find("Float64"), 7, "NotARealCap");
+    CHECK(validate_dispatch(parse_reflection(unknown), 2, {256, 1, 1}, false)
+              .find("NotARealCap") != std::string::npos);
+  }
 }
 
 TEST_CASE("push constants a module reads") {

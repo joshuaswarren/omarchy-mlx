@@ -62,7 +62,9 @@ gate_log "$LOG" "LAUNCHER_HELP_EXIT $?"
 # perf_placement.py and every user install died at serve startup with
 # ModuleNotFoundError). Replicates the launcher environment and executes
 # the exact import pair the serve shim runs at startup — no server start,
-# no model download. SERVE_ENTRY_OK is REQUIRED for a green gate.
+# no model download. thermal is imported by the shim only at the first
+# request and by /health, so it is named here. SERVE_ENTRY_OK is REQUIRED
+# for a green gate.
 P="$GATE_HOME/.local/share/mlx-omarchy"
 env -i PATH="$GATE_INSTALL_PATH" HOME="$GATE_HOME" PYTHONPATH="$P" \
   "$P/venv/bin/python" -c '
@@ -70,6 +72,7 @@ import importlib
 importlib.import_module("mlx_omarchy_serve._mlxlm_server")
 importlib.import_module("mlx_omarchy_serve.catalog")
 importlib.import_module("mlx_omarchy_serve.budget")
+importlib.import_module("mlx_omarchy_serve.thermal")
 try:
     from mlx_omarchy_serve.perf_placement import apply_from_env
 except ImportError:

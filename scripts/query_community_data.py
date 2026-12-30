@@ -33,6 +33,7 @@ lines are skipped and counted.
 import argparse
 import http.client
 import json
+import math
 import os
 import re
 import stat
@@ -304,8 +305,19 @@ def record_benchmarks(record):
         size = entry.get("n")
         for metric in ("tflops", "median_ms", "min_ms", "max_ms"):
             value = entry.get(metric)
-            if isinstance(value, (int, float)):
-                out.append((f"matmul@{size}", metric, size, float(value)))
+            # Community uploads are third-party: a bool is not a measurement,
+            # a JSON whole number past the float range would crash float()
+            # with a raw OverflowError, and NaN/inf would poison the
+            # min/median/max the comparison table ranks devices by.
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            try:
+                number = float(value)
+            except OverflowError:
+                continue
+            if not math.isfinite(number):
+                continue
+            out.append((f"matmul@{size}", metric, size, number))
     return out
 
 

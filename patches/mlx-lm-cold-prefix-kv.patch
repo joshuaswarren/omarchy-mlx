@@ -1,0 +1,46 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -1741,5 +1741,14 @@
+ ):
+     group = mx.distributed.init()
+-    prompt_cache = LRUPromptCache(model_provider.cli_args.prompt_cache_size)
++    args = model_provider.cli_args
++    if getattr(args, "prompt_cache_cold_dir", None) is None:
++        prompt_cache = LRUPromptCache(args.prompt_cache_size)
++    else:
++        from omarchy_mlx.prefix_kv import TieredPromptCache
++
++        prompt_cache = TieredPromptCache(
++            args.prompt_cache_size, args.prompt_cache_hot_mib << 20,
++            args.prompt_cache_cold_dir, max_bytes=args.prompt_cache_bytes,
++        )
+     response_generator = ResponseGenerator(model_provider, prompt_cache)
+     if group.rank() == 0:
+@@ -1876,4 +1885,14 @@
+     )
+     parser.add_argument(
++        "--prompt-cache-cold-dir",
++        help="Spill idle prompt KV to private scratch files in this directory (use NVMe)",
++    )
++    parser.add_argument(
++        "--prompt-cache-hot-mib",
++        type=int,
++        default=256,
++        help="Resident prompt KV budget with disk offload (default: 256 MiB)",
++    )
++    parser.add_argument(
+         "--prompt-cache-bytes",
+         type=_parse_size,
+@@ -1896,6 +1915,12 @@
+         format="%(asctime)s - %(levelname)s - %(message)s",
+     )
++    if args.prompt_cache_cold_dir is not None and (
++        args.prompt_cache_size <= 0 or not args.prompt_cache_bytes
++        or args.prompt_cache_bytes < 0 or args.prompt_cache_hot_mib < 0
++    ):
++        parser.error("cold prompt KV requires positive --prompt-cache-size and "
++                     "--prompt-cache-bytes and nonnegative --prompt-cache-hot-mib")
+     run(args.host, args.port, ModelProvider(args))
+
+
+ if __name__ == "__main__":

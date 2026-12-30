@@ -262,9 +262,44 @@ Physical-device qualification requires physical-device execution records for eve
 
 - A fused kernel is exact: bitwise equal to its reference. A kernel may carry a tolerance only when it changes the floating-point reduction order on purpose. Its `tolerances` entry states the bound, the reduction-order reason and an existing token-parity receipt.
 - A new fused kernel lands with a gate. The `unverified` list holds the kernels that had no differential case when the gate started. It only shrinks: `unverified_cap` equals its length, so adding a name means raising the cap in the diff.
-- `check` runs on every backend PR in seconds and needs no GPU.
-- `run` runs every lavapipe gate on each backend PR within 60 s. The lab Macs also run the full shape sweeps.
+- `.github/workflows/kernel-numerics.yml` runs the gate, and the ruleset "main: kernel numerics spec" requires both of its jobs on `main`. A change that makes a gated fused kernel miss its reference cannot merge.
+- The `numerics spec` job runs on every pull request and push to `main`, in seconds and with no GPU: `check`, and `check --negative-control`, which breaks copies of the table five ways (a fused kernel without a gate, a gate naming a kernel that is not a `ComputeKernel`, a gate naming a case that does not exist, a tolerance without its reason and receipt, a grown `unverified` list) and requires each break to be rejected.
+- The `FP16 bit-parity` job runs every lavapipe gate within 150 s. It runs when the change touches a kernel input: `overlay/`, `patches/`, `tools/kernel_recheck/sources/`, `mlx.lock`, `scripts/prepare-mlx.sh`, the gate, its tests or the workflow (`scripts/ci/kernel_numerics_scope.py` decides, a test holds that list to every path `scripts/prepare-mlx.sh` reads, and a diff it cannot compute fails the job). A change that touches none of them cannot move a kernel's bits, so the job is skipped and reports success. The workflow has no `paths:` filter, because a required check from a path-filtered workflow is never reported for a pull request the filter skips.
+- The `FP16 bit-parity` job then runs `run --negative-control`. Each bit-exact FP16 gate (an FP16 kernel, required or admitted with its base tile; a bit-exact case; no tolerance) runs with the low mantissa bit of the fused output flipped after the kernel dispatched (`overlay/tests/omarchy/parity_negative_control.h`), a step below one bit of the FP16 value, and the case must fail at an assertion. A pass, a skip, a crash, a timeout or a run without the dispatch is not a catch: any `gate_caught: false` fails the job. A gate that has never been broken is unverified.
+- The lab Macs also run the full shape sweeps.
 - A kernel that needs FP32 operands with `VK_KHR_cooperative_matrix` uses the `g14c-fp32-coopmat` runner. Stock lavapipe does not advertise that operand type. Run the case on a physical G14C B1 with `python3 scripts/ci/fused_parity_gate.py run --build .work/build --runner g14c-fp32-coopmat`. Commit a matching JSON record with the physical device, one passing case, assertion count, dispatched kernel names, and the SHA-256 of each registered source file. CI refuses a missing or stale record. The hardware run refuses skips, missing assertions, the wrong device, and missing dispatches.
 - Lavapipe runs with `LP_NATIVE_VECTOR_WIDTH=1024`, so it reports 32-lane subgroups. At its default width of 8 lanes, the Apple kernels decline. A fused-versus-unfused case then compares the unfused path with itself and passes without testing the fused kernel.
 - llvmpipe still executes compute at most 16 lanes wide (`cs_type.length = MIN2(lp_native_vector_width / 32, 16)` in `lp_state_cs.c`, Mesa 22.3.6 and the CI runner's Mesa 25.2.8). A 128-wide workgroup runs as eight 16-lane subgroups, so a 32-lane sum of 1..32 returns 392 (the sum of 17..32), not 528. A kernel that splits work by subgroup ID or lane, folds a fixed count of subgroup partials, or shuffles across 32 lanes computes wrong values there and stays on the `unverified` list. Examples are the online-softmax SDPA family and the subgroup Add+RMSNorm kernels. They leave the list when a device with full 32-lane subgroups runs their cases, or when they split work by invocation index and fold `gl_NumSubgroups` partials, as the single-ms and split-ms P1 decode SDPA kernels do. A gated case whose fused kernel and reference both reduce across subgroups still proves that the two agree, not that either is right.
 - A case passes only when it ran exactly one test case with assertions and skipped nothing. Its `MLX_OMARCHY_STEP_TIMELINE` must also show a dispatch of every kernel the gate credits it with.
+
+
+## 9a. Qwen4 and Llama-adjacent shaderstats regression anchors
+
+The focused regression gate pins the two model-level shader paths this
+program audits:
+
+- Qwen4: `qwen4-router-fused-topk` runs
+  `omarchy_fused_chain_tests` and must dispatch
+  `Qwen4RouterFusedTopkRenormBF16` against its composed reference.
+- Llama-adjacent attention projection path: `rope-norm-llama-projection`
+  runs `omarchy_fast_ops_tests` at the D=128/T=9 projection cell, requires
+  `FastRopeNormBF16W128`, and keeps fused `rope_rms_norm` bit-exact against
+  the composed `rms_norm -> rope` chain. The gate does not claim a
+  model-specific fixture.
+
+`scripts/ci/shaderstats.py` parses AGX/Honeykrisp `shaderdb.log`, RADV
+`RADV_DEBUG=shaderstats`, and Intel `INTEL_DEBUG=cs` captures. A required
+field absent from a truncated record, or unparseable, makes `summary()`
+refuse the record; there is no implicit zero. The unittest controls pin a
+truncated record and a malformed field, so a shortened dump cannot be
+summarized as a clean run.
+
+## 10. Quantization dispatch parity gate
+
+`overlay/tests/omarchy/quant_dispatch_parity.json` has one row per served weight format (affine Q4, affine Q8, dense BF16), weight layout and row class (decode: one row; prefill: many rows). Each row pairs the dispatch class the pinned Metal backend picks for that operand class with the `ComputeKernel` family the Omarchy backend must dispatch for the same operands. `scripts/ci/quant_dispatch_parity.py` enforces it.
+
+- The rows are exactly the table's matrix. A format, layout or row class leaves the gate only through a visible diff.
+- The classes agree. Metal's `dispatch_qmv` class (and `gemv` for dense weights) maps to `QmmVec*` on Vulkan, its `qmm` and `steel_matmul` classes to `QmmPrefill*` / `QmmTile*` and `Matmul*`. Every `require` regex must match a declared kernel of the row's class. An affine row forbids `^Matmul` and a dense row forbids `^Qmm`: a quantized matmul never becomes a dequantize-then-matmul pair, and a dense matmul never becomes a quantized kernel.
+- `check` is static and needs no GPU. It validates the rows, the regexes, the class agreement and the affine admission sets (the `bits_` / `group_size_` gate in `QuantizedMatmul::eval_gpu` equals the table's sets). With the prepared tree it also re-derives the Metal side from the pinned sources: the route order in `dispatch_qmm_t`, the `M >= 4` / `K < 1024` ladder in `QuantizedMatmul::eval_gpu`, the `gemv` / `steel_matmul` split in `Matmul::eval_gpu`, and the affine admission sets in `ops.cpp`. An upstream bump that moves any of them fails the check until the table is reviewed. Without the tree the Metal side is reported as unverified; the syntax gate's `gate` job runs the check after `scripts/prepare-mlx.sh`, so CI never passes it unverified.
+- `run` executes every row as its own doctest case in `omarchy_quant_dispatch_parity_tests` and reads the dispatch from its `MLX_OMARCHY_STEP_TIMELINE` file. A row passes only when exactly one case ran with assertions and nothing skipped, a dispatched `ComputeKernel` satisfies the row's `require`, none matches its `forbid`, and every kernel in an optional `pin` dispatched. It refuses under `MLX_OMARCHY_CAPS_SIM`: the gate records the real dispatch. CI runs it on lavapipe; the lab machines run `python3 scripts/ci/quant_dispatch_parity.py run --build .work/build` on hardware to add `pin` entries with the measured pick per part.
+- `known_gaps` holds the Metal/Vulkan divergences measured when the gate was added, each with the dispatch it recorded, a date and a note. The run accepts a gap row only as that exact failure (a dispatch gap: the case passes and the recorded composition ran; a numerics gap: the case fails the bf16 bound and the recorded kernel ran) and reports it as a known gap. A gap row that passes outright fails the run, so the list only shrinks; `known_gaps_cap` bounds it and adding a gap means raising the cap in the same diff. The first five, measured on lavapipe (Mesa 22.3.6) on 2026-12-21: non-transposed affine weights at M = 64 dequantize and run the dense `MatmulBF16` where Metal runs a native `qmm` kernel (Q4 and Q8); `QmmVecSubgroupBF16` and `MatmulVecBF16` return values outside the bf16 envelope for one row against a non-transposed affine weight and a transposed dense weight.

@@ -1,0 +1,55 @@
+## pre 20261229T145612Z host=<host> kernel=7.3.0-6-2-egpu-ARCH boot=<boot-1> load=5.49 6.99 5.73 MLX_OMARCHY_DFLASH2_KERNELS=unset venv=venv-f out=g24-spec-quant-fresh cycles=5 tokens=128
+## competing: 5 sampled processes (command lines redacted)
+## thermal_before
+macsmc-battery 35000
+cpu-e0-thermal 74151
+cpu-p13-thermal 72451
+cpu-p14-thermal 73038
+cpu-p00-thermal 75154
+cpu-p01-thermal 81260
+cpu-p02-thermal 68860
+cpu-p03-thermal 73513
+cpu-p04-thermal 77629
+cpu-p10-thermal 83903
+cpu-p11-thermal 82425
+cpu-p12-thermal 69800
+## run_begin 20261229T145612Z
+provenance: mlx-omarchy 0.34.0.dev202612291453+2de145dafb mx=0.34.0.dev202612291453+2de145dafb verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:35309b964d781bcc libmlx.so=sha256:ee7da62f9f8dce6c
+leg  0 A 8.80 tok/s draft_calls=0
+leg  1 B 7.80 tok/s draft_calls=117
+leg  2 B 7.66 tok/s draft_calls=117
+leg  3 A 7.74 tok/s draft_calls=0
+leg  4 A 7.70 tok/s draft_calls=0
+leg  5 B 6.49 tok/s draft_calls=117
+leg  6 B 6.27 tok/s draft_calls=117
+leg  7 A 7.04 tok/s draft_calls=0
+leg  8 A 6.82 tok/s draft_calls=0
+leg  9 B 5.41 tok/s draft_calls=117
+leg 10 B 5.20 tok/s draft_calls=117
+leg 11 A 6.21 tok/s draft_calls=0
+leg 12 A 6.06 tok/s draft_calls=0
+leg 13 B 4.63 tok/s draft_calls=117
+leg 14 B 4.49 tok/s draft_calls=117
+leg 15 A 5.51 tok/s draft_calls=0
+leg 16 A 5.44 tok/s draft_calls=0
+leg 17 B 4.03 tok/s draft_calls=117
+leg 18 B 3.93 tok/s draft_calls=117
+leg 19 A 5.13 tok/s draft_calls=0
+parity: {"logit_cosine_mean": 0.9810154438018799, "prefix_match_ratio": 0.046875, "prefix_match_tokens": 6, "teacher_forced_top1_agreement": 0.75, "teacher_forced_top1_agreement_ceiling": 1.0}
+summary: {"A": {"mean_tps_bootstrap": {"high": 7.362674591628767, "low": 5.9695777203338, "mean": 6.643701944003313}}, "B": {"mean_tps_bootstrap": {"high": 6.4591044661521755, "low": 4.780960226951366, "mean": 5.591346968597077}}, "legs_per_arm": 10, "ratio_b_over_a_bootstrap": {"high": 1.0071761254521447, "low": 0.701436251378182, "mean": 0.84160111572192}}
+## run_end rc=0 20261229T150403Z
+## thermal_after
+macsmc-battery 35400
+cpu-e0-thermal 76526
+cpu-p13-thermal 74122
+cpu-p14-thermal 75085
+cpu-p00-thermal 77138
+cpu-p01-thermal 82729
+cpu-p02-thermal 74673
+cpu-p03-thermal 83810
+cpu-p04-thermal 80488
+cpu-p10-thermal 78200
+cpu-p11-thermal 79581
+cpu-p12-thermal 72347
+## redacted result sha256
+8392cfbb2ad3cb1ea1283c594e9f66b44546fe7fcff84759e49c7711b6baa3f2  result-fresh-wheel-kernels-on.json

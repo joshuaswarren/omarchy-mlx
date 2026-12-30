@@ -217,6 +217,32 @@ AneWorker::Buffer marked_input(uint8_t marker) {
   return payload;
 }
 
+// One raw request/response round on the resident channel: writes the
+// frames verbatim and reads until "done\n" or a "failed:" line.
+std::string channel_exchange(int fd, const std::string& request) {
+  REQUIRE(
+      ::write(fd, request.data(), request.size()) ==
+      static_cast<ssize_t>(request.size()));
+  std::string response;
+  char chunk[4096];
+  while (response.find("done\n") == std::string::npos &&
+         response.find("failed:") == std::string::npos) {
+    ssize_t n = ::read(fd, chunk, sizeof(chunk));
+    REQUIRE(n > 0);
+    response.append(chunk, static_cast<size_t>(n));
+  }
+  return response;
+}
+
+// The bytes of the "out y 128" payload inside a channel response.
+uint8_t response_payload_byte(const std::string& response, size_t index) {
+  const std::string header = "out y 128\n";
+  auto position = response.find(header);
+  REQUIRE(position != std::string::npos);
+  return static_cast<uint8_t>(
+      response[position + header.size() + index]);
+}
+
 } // namespace
 
 TEST_CASE("a completed run reports iterations, outputs, and release") {
@@ -400,6 +426,79 @@ TEST_CASE("a resident session loads once and serves every submit") {
   CHECK(closed.released_programs == 2);
   CHECK(!worker.resident());
   CHECK(!worker.quarantined());
+}
+
+TEST_CASE("resident keep frames serve the carried input bytes") {
+  FakeDevice::behavior = FakeDevice::Behavior::ReportState;
+  AneWorkerOptions options;
+  options.deadline = std::chrono::milliseconds(4000);
+  options.iterations = 1;
+  AneWorker worker([] { return std::unique_ptr<AneDevice>(new FakeDevice); },
+                   options);
+
+  std::vector<AneBundle> bundles = {toy_bundle()};
+  auto opened = worker.open(bundles, {"first"});
+  REQUIRE(opened.status == AneWorkerStatus::Completed);
+  const int fd = worker.channel_fd();
+  REQUIRE(fd >= 0);
+
+  // First submit, both inputs inline: a=0x51 then b=0x52. The
+  // ReportState device reports the last input byte it was sent, so
+  // payload byte 1 is b's marker.
+  std::string response = channel_exchange(
+      fd,
+      "submit first\nin a 128\n" + std::string(128, '\x51') +
+          "in b 128\n" + std::string(128, '\x52') + "run\n\n");
+  CHECK(response_payload_byte(response, 0) == 1);    // one program loaded
+  CHECK(response_payload_byte(response, 1) == 0x52);
+
+  // Second submit, keep frames only: no input bytes cross the channel
+  // but the device still receives a=0x51 then b=0x52 from the carry.
+  response = channel_exchange(
+      fd, "submit first\nin a keep\nin b keep\nrun\n\n");
+  CHECK(response_payload_byte(response, 1) == 0x52);
+
+  // An inline send under the same name replaces the carry: the next
+  // keep serves the NEW bytes.
+  response = channel_exchange(
+      fd,
+      "submit first\nin a keep\nin b 128\n" +
+          std::string(128, '\x62') + "run\n\n");
+  CHECK(response_payload_byte(response, 1) == 0x62);
+  response = channel_exchange(
+      fd, "submit first\nin a keep\nin b keep\nrun\n\n");
+  CHECK(response_payload_byte(response, 1) == 0x62);
+
+  auto closed = worker.close();
+  REQUIRE(closed.status == AneWorkerStatus::Completed);
+  CHECK(!worker.quarantined());
+}
+
+TEST_CASE("a keep frame for a never-sent name ends the session") {
+  FakeDevice::behavior = FakeDevice::Behavior::ReportState;
+  AneWorkerOptions options;
+  options.deadline = std::chrono::milliseconds(4000);
+  options.iterations = 1;
+  AneWorker worker([] { return std::unique_ptr<AneDevice>(new FakeDevice); },
+                   options);
+
+  std::vector<AneBundle> bundles = {toy_bundle()};
+  REQUIRE(worker.open(bundles, {"first"}).status ==
+          AneWorkerStatus::Completed);
+  const int fd = worker.channel_fd();
+  REQUIRE(fd >= 0);
+
+  // The resident answers a keep frame it cannot honor with a named
+  // failure and exits -- never executing against a missing input.
+  std::string response = channel_exchange(
+      fd, "submit first\nin ghost keep\nrun\n\n");
+  CHECK(response.find("failed:") != std::string::npos);
+  CHECK(response.find("keep") != std::string::npos);
+
+  std::map<std::string, AneWorker::Buffer> inputs;
+  inputs["a"] = marked_input(0x11);
+  auto report = worker.submit(0, inputs);
+  CHECK(report.status != AneWorkerStatus::Completed);
 }
 
 TEST_CASE("a resident submit past its deadline quarantines the worker") {

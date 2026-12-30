@@ -1493,6 +1493,9 @@ static bool causal_flash_route_available() {
 TEST_CASE("causal flash Q_CHUNK=8 twin matches the 16-panel kernel exactly") {
   if (!compute_available() || !causal_flash_route_available()) return;
   Stream stream = gpu_stream();
+  // The ids below name the coopMatLoad kernels; the plain-indexing twins have
+  // their own case.
+  setenv("MLX_OMARCHY_SDPA_FLASH_PLAIN_KV", "0", 1);
   unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
   setenv("MLX_OMARCHY_SDPA_FLASH_KV", "0", 1);
   // The 16-panel kernel has no register-softmax twin: compare the
@@ -1565,6 +1568,7 @@ TEST_CASE("causal flash Q_CHUNK=8 twin matches the 16-panel kernel exactly") {
     CHECK_EQ(mismatches, 0u);
   }
   unsetenv("MLX_OMARCHY_SDPA_FLASH_REGSM");
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_PLAIN_KV");
 }
 
 // #1527 made the KV_HEADS=2 twin (one workgroup serves two query heads that
@@ -1577,6 +1581,9 @@ TEST_CASE("causal flash Q_CHUNK=8 twin matches the 16-panel kernel exactly") {
 TEST_CASE("causal flash KV_HEADS=2 twin matches the KV_HEADS=1 kernel exactly") {
   if (!compute_available() || !causal_flash_route_available()) return;
   Stream stream = gpu_stream();
+  // The ids below name the coopMatLoad kernels; the plain-indexing twins have
+  // their own case.
+  setenv("MLX_OMARCHY_SDPA_FLASH_PLAIN_KV", "0", 1);
   unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
   unsetenv("MLX_OMARCHY_SDPA_FLASH_QCHUNK");
   setenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL", "1", 1);
@@ -1646,6 +1653,7 @@ TEST_CASE("causal flash KV_HEADS=2 twin matches the KV_HEADS=1 kernel exactly") 
   unsetenv("MLX_OMARCHY_SDPA_FLASH_KV");
   unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL");
   unsetenv("MLX_OMARCHY_SDPA_FLASH_REGSM");
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_PLAIN_KV");
 }
 
 // Register-resident softmax twins (-DREGSM=1): scores, max, sum and P stay
@@ -1659,6 +1667,9 @@ TEST_CASE("causal flash KV_HEADS=2 twin matches the KV_HEADS=1 kernel exactly") 
 TEST_CASE("causal flash register-softmax twins match the shared-memory twins") {
   if (!compute_available() || !causal_flash_route_available()) return;
   Stream stream = gpu_stream();
+  // The ids below name the coopMatLoad kernels; the plain-indexing twins have
+  // their own case.
+  setenv("MLX_OMARCHY_SDPA_FLASH_PLAIN_KV", "0", 1);
   const auto& caps =
       omarchy::get_command_encoder(stream).device().capabilities();
   if (!omarchy::sdpa_causal_flash_regsm_requested(
@@ -1745,6 +1756,92 @@ TEST_CASE("causal flash register-softmax twins match the shared-memory twins") {
                     "regsm rel-L2 ", rs_l2, " shared ", sm_l2);
     }
   }
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_REGSM");
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_KV");
+  unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL");
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_PLAIN_KV");
+}
+
+// PLAIN_KV twins (K and V read with plain indexing instead of coopMatLoad) do
+// the same multiply-adds in the same order, so each must equal the kernel it
+// replaces bit for bit, in both softmax forms and with whole and ragged k_len.
+// A driver whose 8x8 lane layout is not the expected one yields NaN, which the
+// finite check catches.
+TEST_CASE("causal flash plain-indexing twins match the coopMatLoad kernels exactly") {
+  if (!compute_available() || !causal_flash_route_available()) return;
+  Stream stream = gpu_stream();
+  const auto& caps =
+      omarchy::get_command_encoder(stream).device().capabilities();
+  const bool regsm_available = omarchy::sdpa_causal_flash_regsm_requested(
+      "1", caps.device_name.c_str(), caps.cooperative_matrix_f32_8);
+  unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH");
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_QCHUNK");
+  setenv("MLX_OMARCHY_SDPA_FLASH_KV", "0", 1);
+  setenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL", "1", 1);
+  struct Case {
+    int q_heads;
+    int kv_heads;
+    int q_len;
+    int k_len;
+    const char* what;
+  };
+  const Case cases[] = {
+      {32, 8, 2048, 2048, "repeats 4, square"},
+      {8, 2, 1024, 3072, "key offset 2048"},
+      {8, 4, 2065, 2072, "repeats 2, q_len % 32 = 17, key offset 7"},
+      {8, 2, 511, 511, "ragged square (tail twin)"},
+      {4, 4, 65, 97, "repeats 1, ragged k_len, key offset 32"},
+  };
+  using K = omarchy::ComputeKernel;
+  uint32_t seed = 1223u;
+  for (const char* regsm : {"0", "1"}) {
+    const bool rs = regsm[0] == '1';
+    if (rs && !regsm_available) continue;
+    setenv("MLX_OMARCHY_SDPA_FLASH_REGSM", regsm, 1);
+    for (const auto& c : cases) {
+      CAPTURE(rs);
+      CAPTURE(c.q_len);
+      CAPTURE(c.k_len);
+      const bool ragged = c.k_len % 8 != 0;
+      array q = make_bf16({1, c.q_heads, c.q_len, kHd}, seed++, stream);
+      array k = make_bf16({1, c.kv_heads, c.k_len, kHd}, seed++, stream);
+      array v = make_bf16({1, c.kv_heads, c.k_len, kHd}, seed++, stream);
+      auto run = [&](const char* plain, int64_t* kernel) {
+        setenv("MLX_OMARCHY_SDPA_FLASH_PLAIN_KV", plain, 1);
+        array out = sdpa_causal(q, k, v, stream);
+        out.eval();
+        omarchy::get_command_encoder(stream).synchronize();
+        *kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+        return flat(out, stream);
+      };
+      int64_t loads_kernel = -1, plain_kernel = -1;
+      const auto loads = run("0", &loads_kernel);
+      const auto plain = run("1", &plain_kernel);
+      CHECK_EQ(loads_kernel, static_cast<int64_t>(
+          rs ? (ragged ? K::SdpaCausalFlashCoopmatBF16Qchunk8RsTail
+                       : K::SdpaCausalFlashCoopmatBF16Qchunk8Rs)
+             : (ragged ? K::SdpaCausalFlashCoopmatBF16Qchunk8Tail
+                       : K::SdpaCausalFlashCoopmatBF16Qchunk8)));
+      CHECK_EQ(plain_kernel, static_cast<int64_t>(
+          rs ? (ragged ? K::SdpaCausalFlashCoopmatBF16Qchunk8RsTailPlainKv
+                       : K::SdpaCausalFlashCoopmatBF16Qchunk8RsPlainKv)
+             : (ragged ? K::SdpaCausalFlashCoopmatBF16Qchunk8TailPlainKv
+                       : K::SdpaCausalFlashCoopmatBF16Qchunk8PlainKv)));
+      REQUIRE_EQ(plain.size(), loads.size());
+      size_t mismatches = 0;
+      bool finite = true;
+      for (size_t i = 0; i < plain.size(); ++i) {
+        mismatches += std::memcmp(&plain[i], &loads[i], sizeof(float)) != 0;
+        finite = finite && std::isfinite(plain[i]);
+      }
+      MESSAGE("[plain kv] ", std::string(c.what), " regsm ", rs, ": kernels ",
+              loads_kernel, "/", plain_kernel, " mismatches ", mismatches,
+              " of ", plain.size());
+      CHECK(finite);
+      CHECK_EQ(mismatches, 0u);
+    }
+  }
+  unsetenv("MLX_OMARCHY_SDPA_FLASH_PLAIN_KV");
   unsetenv("MLX_OMARCHY_SDPA_FLASH_REGSM");
   unsetenv("MLX_OMARCHY_SDPA_FLASH_KV");
   unsetenv("MLX_OMARCHY_SDPA_CAUSAL_FLASH_TAIL");

@@ -1,0 +1,37 @@
+{
+  "guild": {"id": "1000", "name": "Mock lab"},
+  "channel": {"id": "2000", "name": "coordination"},
+  "messages": [
+    {
+      "id": "3001",
+      "timestamp": "2026-12-01T10:00:00-06:00",
+      "author": {"id": "1001", "name": "aurora-builder", "isBot": true},
+      "content": "  [G41] Build complete.\n  Handing off to QA.  ",
+      "attachments": [{"fileName": "not-in-the-log.txt"}]
+    },
+    {
+      "id": "3002",
+      "timestamp": "2026-12-01T15:30:00Z",
+      "author": {"id": "1002", "name": "bench", "nickname": "Aurora QA", "isBot": true},
+      "content": "M5 Max vs M4: #g41 metrics ready — 8 groups."
+    },
+    {
+      "id": "3003",
+      "timestamp": "2026-12-01T16:05:00Z",
+      "author": {"id": "1001", "name": "aurora-builder", "isBot": true},
+      "content": "G410, AG41 and G41b are different goals."
+    },
+    {
+      "id": "3004",
+      "timestamp": "2026-12-01T16:10:00Z",
+      "author": {"id": "1003", "name": "Aurora", "isBot": false},
+      "content": "Who is watching G41?"
+    },
+    {
+      "id": "3005",
+      "timestamp": "2026-12-01T16:15:00Z",
+      "author": {"id": "1004", "name": "relay", "isBot": true},
+      "content": "G41: report delivered to Aurora."
+    }
+  ]
+}

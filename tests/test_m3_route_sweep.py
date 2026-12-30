@@ -121,6 +121,15 @@ class ParseAndGreedyTests(unittest.TestCase):
         self.assertEqual(got["generated_ids_n"], 64)
         self.assertEqual(got["prompt_tokens"], 12)
 
+    def test_parse_ignores_malformed_decimals(self):
+        # Same contract as bench_matrix's parser (#2809): a doubled-dot
+        # artifact never reaches float(). The trailing s / tok/s literal
+        # keeps a partial prefix from matching, so fields stay None.
+        for line in ("decode 1.2.3 tok/s", "prefill ..5s", "prefill 1.2.3s"):
+            got = self.mod.parse_bench_output(line)
+            self.assertIsNone(got["decode_tps"], line)
+            self.assertIsNone(got["prefill_s"], line)
+
     def test_greedy_check(self):
         legs = [{"arm": "baseline", "status": "measured",
                  "ids_sha256_16": "aa"},

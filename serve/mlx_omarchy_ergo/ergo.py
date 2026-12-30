@@ -490,6 +490,7 @@ class ErgoModel(PipelineMixin, nn.Module):
         self._skip_all_gather = False
         # DSpark MTP tap capture (armed by mtp.load_mtp on every rank for lockstep).
         self._mtp_capture = None
+        self._mtp_preds = None
         self._mtp_tap_ids = ()
         self._mtp_tap_slots = {}
 
@@ -665,7 +666,23 @@ class Model(nn.Module):
         if isinstance(head, nn.Linear) and "bias" not in head and head.weight.nbytes > _max_binding_bytes():
             head = _ChunkedLinear(head, _max_binding_bytes())
             self.lm_head = head
-        return head(out.astype(_branch_dtype(head)) if hasattr(head, "weight") else out)
+        logits = head(out.astype(_branch_dtype(head)) if hasattr(head, "weight") else out)
+        # MTP shim accept-accounting (Workbook #187): stash each row's greedy
+        # argmax so the draft shim reads the target's own predictions instead
+        # of re-running lm_head on the captured hidden states. Rank 0 only —
+        # the packed tap's last slot is rank-0 hidden too — and one entry per
+        # armed forward keeps _mtp_preds aligned with _mtp_capture.
+        pred_sink = getattr(self.model, "_mtp_preds", None)
+        if (
+            pred_sink is not None
+            and out.shape[0] == 1
+            and getattr(self.model, "pipeline_rank", 0) == 0
+        ):
+            if logits.shape[1] == out.shape[1]:
+                pred_sink.append(mx.argmax(logits[0], axis=-1))
+            else:
+                pred_sink.append(mx.array([], dtype=mx.int32))
+        return logits
 
     def sanitize(self, weights: Dict[str, Any]) -> Dict[str, Any]:
         """Map the native checkpoint names to this class. Already-converted (mlx_lm.convert) weights pass through."""

@@ -59,8 +59,31 @@ flowchart TB
 
 The Vulkan backend owns these responsibilities:
 
-- Honeykrisp device discovery and capability checks
+- Honeykrisp device discovery and capability checks. On drivers with
+  `VK_EXT_pci_bus_info`, `mx.device_info()` reports `pci_bus` so the
+  [eGPU pool](serve.md#egpu-device-pool) can match inventory to supported
+  devices independently of enumeration order.
 - Mapped tensor allocation and [opt-in VRAM placement for inference weights](ANY-GPU.md#discrete-gpu-checkpoint-placement)
+- Hybrid weight residency under `MLX_OMARCHY_HYBRID_OFFLOAD`: card-resident weights
+  stop short of the device-local heap by a KV reserve, the remainder stays
+  host-resident, and `device_info()["device_local_weight_memory"]` reports the
+  card share so the KV context is capped to the remaining space
+- [Expert-granular weight placement](ANY-GPU.md#expert-placement-on-unified-memory)
+  for MoE checkpoints on a two-heap device (a discrete card with pure
+  device-local VRAM beside host-visible system memory): the backend's loads
+  are lazy and the fill runs at evaluation, so evaluation order is the
+  placement priority; a banked checkpoint (`scripts/moe_expert_banks.py`,
+  planned by `omarchy_mlx.moe_expert_placement`) stores every layer's hot
+  experts as `banks.vram` tensors and the cold experts as `banks.ram`
+  tensors; the backend's loads are lazy and the fill runs at evaluation, so
+  the patched loader evaluates the dense weights and every `banks.vram`
+  tensor before any `banks.ram` tensor (evaluation order is the placement
+  priority), and the hybrid KV reserve, set to the VRAM heap minus the dense
+  weights and the hot banks, refuses VRAM to every later tensor. No backend
+  change: the fill, the budget and the counters are G27's.
+  The Apple GPU under Borealis reports one unified
+  `DEVICE_LOCAL | HOST_VISIBLE` heap and no host-only heap, so the card-memory
+  route is unavailable there and every weight is mapped.
 - MLX streams, events, command buffers, queues, and fences
 - Copies, views, aliasing, and lifetime rules
 - `CommandEncoder::dispatch_texture_upload` transfers one R8_UINT page (up to 4 MiB).
@@ -72,6 +95,12 @@ The Vulkan backend owns these responsibilities:
 - Matmul and quantized matmul kernels
 - Runtime fusion compilation and a content-addressed shader cache
 - Backend traces that name each primitive and execution device
+- Opt-in allocation-pool diagnostics (`MLX_OMARCHY_ALLOC_STATS=1`,
+  `mx.set_memory_pool_tracking(True)`, `mx.get_memory_pool_stats()`); the
+  reported hit rate is `(strict_hits + wide_hits) / (hits + misses)` and
+  `scripts/bench_decode.py --memory-pool --tokens 256` measures the decode
+  window after the first token with peak resident allocation (resident
+  weights included; prefill-only temporaries excluded)
 
 BF16 RMSNorm, scaled and gated normalization, GDN decode normalization, and RoPE normalization use the Apple-style row reduction by default when the device has 32-lane subgroup arithmetic and the row shape measured faster with it (256-wide rows at any row count; 2048-wide rows up to 64 rows). The same shape guard applies to the fused rope+norm and GDN epilogue selections, so fused and composed paths always share one reduction order. The fused rope+norm dispatch has one extra clause: at 128-wide rows up to 64 rows it selects the subgroup build on the parts of `norm_apple_128_default_part` (the gated/scaled family measured slower at that width and stays on the shared tree), so the fused and composed chains there share output bits rather than an internal order. Set `MLX_OMARCHY_NORM_APPLE=0` (or `off`, `false`, `no`) to restore the previous reduction paths; `MLX_OMARCHY_NORM_APPLE_128` overrides only the 128-wide rope clause.
 M1 Vulkan reports FP16 support but lacks native BF16, FP4, integer dot-product, and matrix-core operations.
@@ -80,6 +109,15 @@ A missing native format does not permit CPU fallback.
 Each storage-buffer binding covers its array's bytes, not the binned allocation behind it (up to 12.5% larger), and a binding past the device's `maxStorageBufferRange` (2 GiB - 1 on Honeykrisp) is refused by name before the driver sees it.
 
 `MLX_OMARCHY_MATMUL_BM32=1` selects the Vulkan 32×64×16 tile for eligible dense BF16 projections (`x @ weight.T`). It reads packed BF16 words, accumulates in FP32, and rounds to BF16 at the store. Other shapes and layouts keep the normal Vulkan matmul selection.
+
+With an affine 8-bit KV cache (group size 64), Qwen4 decode and verification use
+Split-K attention for one to eight BF16 queries. The QSA selection becomes an
+additive mask. On Apple Vulkan and RADV, each workgroup stages 64 packed
+256-element keys in 16 KiB. Two groups of four query heads share each tile.
+The shader keeps the 128-key softmax reduction and skips empty mask blocks.
+It needs 25,344 bytes of shared memory including the scores, mask and value fold.
+Set `MLX_OMARCHY_SDPA_KV8_STAGE64=0` to read keys directly with the same
+Split-K reduction. Set `MLX_OMARCHY_Q8_SDPA=0` to use the mlx-lm matrix products.
 
 The [Vulkan decode execution guide](decode-execution.md) maps graph evaluation,
 descriptor updates, submission, synchronization, and host costs to their source paths.
@@ -100,16 +138,16 @@ flowchart TB
     (primitives.cpp, the Vulkan backend)"]
     PRIM --> ENC["CommandEncoder buffers ops
     (encoder.cpp: dep_tracker ranges, wave scheduling)"]
-    ENC --> SHADER["kernel selection: 358 SPIR-V .comp shaders among the directory's 362 entries,
+    ENC --> SHADER["kernel selection: 368 SPIR-V .comp shaders among the directory's 372 entries,
     runtime fusion + content-addressed cache (compute.cpp shader_bytes)"]
-    SHADER --> REC["dispatch_compute_pipeline (encoder.cpp:1125):
+    SHADER --> REC["dispatch_compute_pipeline (encoder.cpp:1149):
     gates, CmdBindPipeline, CmdBindDescriptorSets, CmdDispatch"]
-    REC --> WAVES["emit_pending (encoder.cpp:1688): dependency barriers in wave order,
+    REC --> WAVES["emit_pending (encoder.cpp:1717): dependency barriers in wave order,
     one per wave boundary: full, narrowed to compute-scoped when safe"]
-    WAVES --> SUB["submit (encoder.cpp:2121): semaphore waits/signals,
+    WAVES --> SUB["submit (encoder.cpp:2138): semaphore waits/signals,
     timeline completions, QueueSubmit"]
   end
-  SUB -->|"VkQueueSubmit (dt.QueueSubmit, encoder.cpp:2389)"| ICD["Vulkan ICD: Honeykrisp
+  SUB -->|"VkQueueSubmit (dt.QueueSubmit, encoder.cpp:2406)"| ICD["Vulkan ICD: Honeykrisp
   (sha-pinned per chip, DRIVER-AND-KERNEL.md)"]
   ICD --> MESA["Honeykrisp userspace driver (Mesa-derived):
     command stream + AGX kernel-mode submission"]
@@ -189,6 +227,30 @@ Eligible recurrent state buffers keep stable worker-owned ANE identities across 
 The runtime rebinds per-step inputs and tears down residency after a graph, shape, or stream change.
 The partitioner runs before `mx.compile` fusion.
 It replaces selected regions with opaque `AneRegion` primitives and fuses the remaining graph for Vulkan.
+
+## Agentic KV residency
+
+`omarchy_mlx.kv_hot_cold.TieredKV` holds immutable named KV blocks in a byte-budgeted
+hot cache. A trusted namespace isolates tenants and model configurations. Pausing
+a session spills blocks with no remaining active owner; shared blocks remain
+eligible for hot residency. Lookup reloads cold blocks on demand. Recent reuse
+decays by access count, and a cold candidate only displaces a hot block if its
+score is at least as high.
+
+`MLXBlockCodec` stores dense tensors or existing affine quantization planes
+without changing their bits. The cold tier is serialized host RAM by default
+or scratch files in a caller-provided directory. The file tier uses `F_NOCACHE`
+on macOS and Linux page-cache discard advice after reads and synchronized writes.
+Closing the last owner releases its blocks. No attention kernel changes are
+needed to use either tier.
+
+## Sliding-window reference cache
+
+`omarchy_mlx.window_ring_kv.WindowRingCache` stages at most two rings of
+token payloads during a prefill. It slices common built-in sequences to the
+surviving suffix and consumes other iterables in bounded chunks. Skipped
+blocks advance the ring counters without writing spans. Full-attention
+layers keep the complete stream.
 
 ## Failure rules
 

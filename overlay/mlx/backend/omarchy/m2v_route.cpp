@@ -728,6 +728,17 @@ M2vReflection parse_reflection(const std::string& json) {
     }
     reflection.uses_cooperative_matrix = coop->boolean;
   }
+  if (const Json* caps = document.find("capabilities");
+      caps != nullptr && caps->kind != Json::Kind::Null) {
+    if (caps->kind != Json::Kind::Array) {
+      throw std::runtime_error(
+          "the metal2vk reflection field capabilities is not an array of "
+          "strings");
+    }
+    for (const Json& capability : caps->array) {
+      reflection.capabilities.push_back(capability.as_string("capabilities"));
+    }
+  }
   auto read_size3 =
       [&](const char* field) -> std::optional<std::array<int, 3>> {
     const Json* value = document.find(field);
@@ -802,11 +813,54 @@ std::string validate_dispatch(
     const M2vReflection& reflection,
     size_t binding_count,
     const std::array<uint32_t, 3>& threadgroup,
-    bool cooperative_matrix_f32_8) {
+    bool cooperative_matrix_f32_8,
+    M2vDeviceFeatures features) {
   if (reflection.uses_cooperative_matrix && !cooperative_matrix_f32_8) {
     return "the module uses cooperative matrix and the device advertises "
            "no f32 8x8x8 subgroup cooperative-matrix shape "
            "(VK_KHR_cooperative_matrix)";
+  }
+  // Every OpCapability a module declares must either need no device
+  // feature or map onto one the logical device enables (#2763): a
+  // module using a capability without its feature is outside what
+  // Vulkan defines even on drivers that do not check it. Capabilities
+  // the route cannot map are refused rather than trusted.
+  static const std::pair<const char*, bool M2vDeviceFeatures::*>
+      capability_features[] = {
+          {"Int8", &M2vDeviceFeatures::shader_int8},
+          {"Int16", &M2vDeviceFeatures::shader_int16},
+          {"Int64", &M2vDeviceFeatures::shader_int64},
+          {"Float16", &M2vDeviceFeatures::shader_float16},
+          {"Float64", &M2vDeviceFeatures::shader_float64},
+          {"StorageBuffer16BitAccess",
+           &M2vDeviceFeatures::storage_buffer_16bit_access},
+          {"VariablePointers", &M2vDeviceFeatures::variable_pointers},
+          {"VariablePointersStorageBuffer",
+           &M2vDeviceFeatures::variable_pointers_storage_buffer},
+          {"VulkanMemoryModel", &M2vDeviceFeatures::vulkan_memory_model},
+          {"CooperativeMatrixKHR", &M2vDeviceFeatures::cooperative_matrix},
+      };
+  for (const auto& capability : reflection.capabilities) {
+    if (capability == "Shader" ||
+        capability.rfind("GroupNonUniform", 0) == 0) {
+      continue;  // core compute capabilities; no device feature needed
+    }
+    const bool M2vDeviceFeatures::*required = nullptr;
+    for (const auto& [name, member] : capability_features) {
+      if (capability == name) {
+        required = member;
+        break;
+      }
+    }
+    if (required == nullptr) {
+      return "the module declares OpCapability " + capability +
+          ", which the metal2vk route cannot map to a device feature; "
+          "refusing rather than assume it needs none";
+    }
+    if (!(features.*required)) {
+      return "the module declares OpCapability " + capability +
+          " but the device does not enable the matching feature";
+    }
   }
   if (reflection.args.empty()) {
     return "the reflection lists no arguments";

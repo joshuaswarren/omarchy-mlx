@@ -133,14 +133,23 @@ PREFILL_CAP_HEADS = 64
 DEFAULT_PREFILL_STEP_TOKENS = 512
 
 
-def effective_prefill_step(step: int, context_tokens: int) -> int:
+def effective_prefill_step(step: int, context_tokens: int, rows: int = 1) -> int:
     """The chunk size the backend is told to use: never above the admitted
     context (a chunk cannot exceed the request) and never so large that one
     fp32 score tensor overflows a storage-buffer binding."""
     if context_tokens < 1:
         raise BudgetError("context must be a positive number of tokens")
-    cap = MAX_STORAGE_BINDING_BYTES // (context_tokens * PREFILL_CAP_HEADS * 4)
-    return max(1, min(step, context_tokens, cap))
+    cap = MAX_STORAGE_BINDING_BYTES // (rows * context_tokens * PREFILL_CAP_HEADS * 4)
+    if cap < 1:
+        raise BudgetError("prefill batch exceeds one score buffer; lower prompt concurrency or context")
+    return min(step, context_tokens, cap)
+
+
+def entry_prefill_step(entry: dict, context_tokens: int) -> int | None:
+    """Default chunk for a catalog entry, including named entries with no serve block."""
+    if (entry.get("serve") or {}).get("backend", "mlx-lm") == "mlx-lm":
+        return effective_prefill_step(DEFAULT_PREFILL_STEP_TOKENS, context_tokens)
+    return None
 
 
 def prefill_scratch_bytes(step: int, context_tokens: int,
@@ -362,10 +371,11 @@ def _validate_reservations(obj) -> dict[str, dict]:
                 continue
             if (not isinstance(ident, dict)
                     or isinstance(ident.get("pid"), bool) or not isinstance(ident.get("pid"), int)
+                    or ident["pid"] <= 0
                     or isinstance(ident.get("starttime"), bool)
                     or not isinstance(ident.get("starttime"), int)):
                 raise BudgetError(
-                    f"reservation {name!r}: {label} must be {{pid: int, starttime: int}}")
+                    f"reservation {name!r}: {label} must be {{pid: int > 0, starttime: int}}")
         out[str(name)] = {"bytes": val["bytes"], "note": str(val.get("note", "")),
                           "state": state, "resident_floor_bytes": floor, "owner": owner,
                           "pair_id": pair_id, "parent": parent, "claimed": claimed,
@@ -385,6 +395,15 @@ def _contribution(r: dict) -> int:
         return r["bytes"]
     floor = r.get("resident_floor_bytes")
     return r["bytes"] if floor is None else max(r["bytes"] - floor, 0)
+
+
+def _held_bytes(data: dict[str, dict], *, exclude: str | None = None) -> int:
+    """Bytes all reservations except `exclude` hold against a new admission.
+    Every fit check uses this sum, so they agree on who counts: an entry
+    whose process is provably gone holds nothing; a live, uncertain or
+    unidentified holder still counts."""
+    return sum(_contribution(r) for name, r in data.items()
+               if name != exclude and not identity_dead(r.get("identity")))
 
 
 def _transaction(mutate, home: Path | None, available_bytes: int | None = None):
@@ -542,8 +561,7 @@ class Admission:
 def admit(required: int, home: Path | None = None) -> Admission:
     """Fit check against MemAvailable with aggregate reservations."""
     available = mem_available()
-    reserved = sum(_contribution(r) for r in load_reservations(home).values()
-                   if not identity_dead(r.get("identity")))
+    reserved = _held_bytes(load_reservations(home))
     headroom = available - SAFETY_RESERVE_BYTES - reserved - required
     lines = [
         f"MemAvailable:      {available / GiB:.2f} GiB",
@@ -612,6 +630,8 @@ def admit_and_reserve(
         raise BudgetError("admit_and_reserve needs a name and positive integer bytes")
     if not owner:
         raise BudgetError("admit_and_reserve needs an owner token (generate_owner())")
+    if state not in RESERVATION_STATES:
+        raise BudgetError(f"reservation state must be one of {RESERVATION_STATES}")
     _validate_floor(byte_count, resident_floor_bytes)
 
     def mutate(data, available):
@@ -622,8 +642,7 @@ def admit_and_reserve(
                 f"reservation {name!r} already held ({holder}); two processes "
                 "may not serve the same catalog id"
             )
-        others = sum(_contribution(r) for key, r in data.items()
-                     if key != name and not identity_dead(r.get("identity")))
+        others = _held_bytes(data, exclude=name)
         headroom = available - SAFETY_RESERVE_BYTES - others - byte_count
         lines = [
             f"MemAvailable:      {available / GiB:.2f} GiB",
@@ -662,8 +681,10 @@ def proc_identity(pid: int) -> dict | None:
     """Identity of a live process: pid plus its kernel start time, read from
     /proc/<pid>/stat (field 22). Returns None once the process is gone, so a
     recycled PID never passes for the recorded worker."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
     try:
-        stat = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8")
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except (OSError, ValueError):
         return None
     # comm may contain spaces and parentheses: parse after the last ')'.
@@ -672,7 +693,7 @@ def proc_identity(pid: int) -> dict | None:
         starttime = int(after[19])  # field 22 overall; state is field 3
     except (IndexError, ValueError):
         return None
-    return {"pid": int(pid), "starttime": starttime}
+    return {"pid": pid, "starttime": starttime}
 
 
 def identity_alive(ident: dict | None) -> bool:
@@ -680,7 +701,7 @@ def identity_alive(ident: dict | None) -> bool:
     An unreadable /proc entry is uncertain, not dead: retain."""
     if not isinstance(ident, dict):
         return False
-    live = proc_identity(ident.get("pid", -1))
+    live = proc_identity(ident.get("pid"))
     if live is None:
         return False
     return live == ident
@@ -692,9 +713,8 @@ def identity_dead(ident: dict | None) -> bool:
     malformed records) return False: an uncertain reservation still counts."""
     if not isinstance(ident, dict):
         return False
-    try:
-        pid = int(ident.get("pid", -1))
-    except (TypeError, ValueError):
+    pid = ident.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     try:
         Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
@@ -750,7 +770,7 @@ def admit_and_reserve_batch(items, *, pair_id: str, home: Path | None = None,
             raise BudgetError(
                 f"reservation {clash!r} already held ({holder}); two processes "
                 "may not serve the same model")
-        others = sum(_contribution(r) for r in data.values())
+        others = _held_bytes(data)
         headroom = available - SAFETY_RESERVE_BYTES - others - total
         lines = [
             f"MemAvailable:      {available / GiB:.2f} GiB",
@@ -861,7 +881,7 @@ def resize_reservation(name: str, byte_count: int, *, owner: str,
             holder = entry.get("owner") or "an unowned manual reservation"
             raise BudgetError(
                 f"reservation {name!r} is owned by another holder ({holder})")
-        others = sum(_contribution(r) for key, r in data.items() if key != name)
+        others = _held_bytes(data, exclude=name)
         headroom = available - SAFETY_RESERVE_BYTES - others - byte_count
         if headroom < 0:
             raise BudgetError(

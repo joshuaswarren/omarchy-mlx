@@ -8,7 +8,7 @@
 // (2-word 16-elem pair loop when N % 8 == 0, single-word 8-elem fallback loop
 // when N % 8 != 0, matching qmm_vec.comp Q4_ROW/Q4_ROWS bit-for-bit for every
 // K % 64 == 0 and any N), rounds to bfloat16 (matching QuantizedMatmul output
-// bit-for-bit), optionally applies final_logit_softcapping (tanh(v / alpha) *
+// bit-for-bit), optionally applies final_logit_softcapping (safe_tanh(v / alpha) *
 // alpha when alpha > 0), and reduces the workgroup's SLOTS_PER_GROUP * 2 rows
 // in shared memory to a single (val, idx) pair per workgroup. Tie-breaks by
 // lowest row index with ArgMax first-NaN semantics.
@@ -30,6 +30,13 @@
 #define LANES 32u
 #define ROWS_PER_SLOT 2u
 #define COLUMNS_PER_GROUP (SLOTS_PER_GROUP * ROWS_PER_SLOT)
+
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
 
 layout(local_size_x = SLOTS_PER_GROUP * LANES, local_size_y = 1, local_size_z = 1) in;
 
@@ -68,7 +75,7 @@ layout(push_constant) uniform Params {
   uint matrix_n;       // active vocab rows active_n (<= N)
   uint matrix_k;       // hidden dim K (multiple of 64)
   uint flags;
-  float alpha;         // softcap (> 0.0 enables tanh(v / alpha) * alpha)
+  float alpha;         // softcap (> 0.0 enables safe_tanh(v / alpha) * alpha)
   float beta;
   uint dims;
   uint shape[4];
@@ -223,14 +230,14 @@ void main() {
     if (col < active_n) {
       float v0 = bf16_load(bf16_store(t0));
       if (params.alpha > 0.0) {
-        v0 = tanh(v0 / params.alpha) * params.alpha;
+        v0 = safe_tanh(v0 / params.alpha) * params.alpha;
       }
       best_v = v0;
       best_i = col;
       if (col + 1u < active_n) {
         float v1 = bf16_load(bf16_store(t1));
         if (params.alpha > 0.0) {
-          v1 = tanh(v1 / params.alpha) * params.alpha;
+          v1 = safe_tanh(v1 / params.alpha) * params.alpha;
         }
         if (challenger_wins(best_v, best_i, v1, col + 1u)) {
           best_v = v1;

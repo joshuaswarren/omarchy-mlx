@@ -318,22 +318,19 @@ def main() -> int:
                               "f0": row["f0"], "mcd_db": row["mcd_db"]}),
                   flush=True)
         result["floor"] = floor_rows
+        # An empty floor dir must not crash the whole run (np.max([]) raises)
+        # or bake a JSON NaN median into the receipt: a missing measurement is
+        # null, the same contract _median_or_none already serves next door.
         result["floor_summary"] = {
-            "mcd_db_median": float(np.median([r["mcd_db"] for r in floor_rows])),
-            "mcd_db_max": float(np.max([r["mcd_db"] for r in floor_rows])),
-            "duration_delta_median": float(np.median(
-                [r["duration_delta"] for r in floor_rows])),
+            "mcd_db_median": _median_or_none([r["mcd_db"] for r in floor_rows]),
+            "mcd_db_max": _max_or_none([r["mcd_db"] for r in floor_rows]),
+            "duration_delta_median": _median_or_none(
+                [r["duration_delta"] for r in floor_rows]),
             "f0_corr_median": _median_or_none(
                 [r["f0"]["corr"] for r in floor_rows])}
-        mcd_floor = result["floor_summary"]["mcd_db_median"]
-        for row in rows:
-            row["mcd_bar_db"] = max(MCD_BAR_DB, mcd_floor + MCD_FLOOR_MARGIN_DB)
-            row["mcd_pass"] = bool(row["mcd_db"] <= MCD_BAR_DB
-                                   or row["mcd_db"] <= mcd_floor + MCD_FLOOR_MARGIN_DB)
+        _apply_mcd_bar(rows, result["floor_summary"]["mcd_db_median"])
     else:
-        for row in rows:
-            row["mcd_bar_db"] = MCD_BAR_DB
-            row["mcd_pass"] = bool(row["mcd_db"] <= MCD_BAR_DB)
+        _apply_mcd_bar(rows, None)
 
     sentences = [r for r in rows if r["item"] != "para"]
     result["summary"] = {
@@ -367,6 +364,24 @@ def main() -> int:
 def _median_or_none(values: list) -> float | None:
     vals = [v for v in values if v is not None]
     return float(np.median(vals)) if vals else None
+
+
+def _max_or_none(values: list) -> float | None:
+    vals = [v for v in values if v is not None]
+    return float(max(vals)) if vals else None
+
+
+def _apply_mcd_bar(rows: list, mcd_floor: float | None) -> None:
+    """The MCD bar is the pre-registered constant, raised by the measured
+    floor when a floor run exists; mcd_floor None (no floor measured) keeps
+    the constant bar, which is what the floor-less branch always did."""
+    for row in rows:
+        bar = MCD_BAR_DB if mcd_floor is None \
+            else max(MCD_BAR_DB, mcd_floor + MCD_FLOOR_MARGIN_DB)
+        row["mcd_bar_db"] = bar
+        row["mcd_pass"] = bool(row["mcd_db"] <= bar
+                               or mcd_floor is not None
+                               and row["mcd_db"] <= mcd_floor + MCD_FLOOR_MARGIN_DB)
 
 
 if __name__ == "__main__":

@@ -873,7 +873,7 @@ new file mode 100644
 index 00000000..c73b8e2
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/checkpoint.py
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,318 @@
 +# Copyright © 2026 Apple Inc.
 +
 +import re
@@ -994,6 +994,19 @@ index 00000000..c73b8e2
 +    return down.transpose(2, 0, 1).reshape(rank, 2 * hidden).astype(mx.bfloat16)
 +
 +
++def _message_gate_up(gain_forget: mx.array, hidden: int):
++    """One gate's ``loop_gain_forget`` slice ([rank, 2 * hidden]) as the message and
++    forget up-projection weights ([hidden, rank]), row-contiguous.
++
++    The transposed slices are views, and ``inkling_message_gate_post`` copies a view
++    into a dense temporary on every call.
++    """
++    return (
++        mx.contiguous(gain_forget[:, :hidden].T),
++        mx.contiguous(gain_forget[:, hidden:].T),
++    )
++
++
 +def _runtime_layer(model, layer: int, d: dict, out: dict, queries: dict) -> None:
 +    """Map one ``model.layers.N`` group of the sglang-native layout."""
 +    pre = f"model.language_model.layers.{layer}."
@@ -1073,8 +1086,9 @@ index 00000000..c73b8e2
 +        for i, gate in enumerate(("q", "k", "v", "mlp")):
 +            base = f"{pre}{gate}_message_gate."
 +            out[base + "down_proj.weight"] = _message_gate_down(down[i], rank, hidden)
-+            out[base + "message_gate_proj.weight"] = gain_forget[i][:, :hidden].T
-+            out[base + "forget_gate_proj.weight"] = gain_forget[i][:, hidden:].T
++            message, forget = _message_gate_up(gain_forget[i], hidden)
++            out[base + "message_gate_proj.weight"] = message
++            out[base + "forget_gate_proj.weight"] = forget
 +    if "loop_message.query" in d:
 +        queries[layer] = d.pop("loop_message.query")
 +

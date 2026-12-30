@@ -1,0 +1,173 @@
+{
+  "source_commit": "c1ebd8157a2a6fedb2e7266e64c9d4b0701b1653",
+  "platform": "Linux x86_64",
+  "python": "3.11.2",
+  "cold_tier": "RAM",
+  "payload": {
+    "codec": "safetensors",
+    "mlx": "0.32.4",
+    "device": "Device(cpu, 0)"
+  },
+  "seed": 18222,
+  "turns": 48,
+  "block_bytes": 65536,
+  "hot_bytes": 524288,
+  "abba": [
+    {
+      "policy": "lru",
+      "lookups": {
+        "hot": 192,
+        "cold": 272,
+        "miss": 0
+      },
+      "hot_hit_rate": 0.41379310344827586,
+      "lookup": {
+        "count": 464,
+        "p50_us": 136.519,
+        "p95_us": 297.077
+      },
+      "hot": {
+        "count": 192,
+        "p50_us": 1.07,
+        "p95_us": 2.42
+      },
+      "cold": {
+        "count": 272,
+        "p50_us": 184.6635,
+        "p95_us": 410.607
+      },
+      "pause": {
+        "count": 48,
+        "p50_us": 455.3715,
+        "p95_us": 3444.542
+      },
+      "put": {
+        "count": 352,
+        "p50_us": 91.2345,
+        "p95_us": 199.588
+      },
+      "eviction": {
+        "count": 624,
+        "p50_us": 93.349,
+        "p95_us": 160.109
+      }
+    },
+    {
+      "policy": "frequency",
+      "lookups": {
+        "hot": 384,
+        "cold": 80,
+        "miss": 0
+      },
+      "hot_hit_rate": 0.8275862068965517,
+      "lookup": {
+        "count": 464,
+        "p50_us": 1.095,
+        "p95_us": 140.219
+      },
+      "hot": {
+        "count": 384,
+        "p50_us": 0.985,
+        "p95_us": 2.49
+      },
+      "cold": {
+        "count": 80,
+        "p50_us": 135.134,
+        "p95_us": 183.238
+      },
+      "pause": {
+        "count": 48,
+        "p50_us": 409.251,
+        "p95_us": 602.405
+      },
+      "put": {
+        "count": 352,
+        "p50_us": 72.2145,
+        "p95_us": 131.159
+      },
+      "eviction": {
+        "count": 432,
+        "p50_us": 92.749,
+        "p95_us": 133.638
+      }
+    },
+    {
+      "policy": "frequency",
+      "lookups": {
+        "hot": 384,
+        "cold": 80,
+        "miss": 0
+      },
+      "hot_hit_rate": 0.8275862068965517,
+      "lookup": {
+        "count": 464,
+        "p50_us": 1.26,
+        "p95_us": 184.309
+      },
+      "hot": {
+        "count": 384,
+        "p50_us": 1.11,
+        "p95_us": 2.57
+      },
+      "cold": {
+        "count": 80,
+        "p50_us": 138.389,
+        "p95_us": 212.929
+      },
+      "pause": {
+        "count": 48,
+        "p50_us": 399.892,
+        "p95_us": 587.145
+      },
+      "put": {
+        "count": 352,
+        "p50_us": 67.3445,
+        "p95_us": 154.218
+      },
+      "eviction": {
+        "count": 432,
+        "p50_us": 90.6845,
+        "p95_us": 147.219
+      }
+    },
+    {
+      "policy": "lru",
+      "lookups": {
+        "hot": 192,
+        "cold": 272,
+        "miss": 0
+      },
+      "hot_hit_rate": 0.41379310344827586,
+      "lookup": {
+        "count": 464,
+        "p50_us": 133.3885,
+        "p95_us": 279.388
+      },
+      "hot": {
+        "count": 192,
+        "p50_us": 0.88,
+        "p95_us": 2.05
+      },
+      "cold": {
+        "count": 272,
+        "p50_us": 192.6685,
+        "p95_us": 307.797
+      },
+      "pause": {
+        "count": 48,
+        "p50_us": 385.097,
+        "p95_us": 524.496
+      },
+      "put": {
+        "count": 352,
+        "p50_us": 82.679,
+        "p95_us": 144.319
+      },
+      "eviction": {
+        "count": 624,
+        "p50_us": 89.099,
+        "p95_us": 138.029
+      }
+    }
+  ]
+}

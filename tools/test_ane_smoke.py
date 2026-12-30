@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -70,6 +71,8 @@ def test_present_node_runs_the_driver_smoke_and_reports_match(accel_node):
     assert answer["sha256"] == "a" * 64
     assert answer["golden_sha256"] == "b" * 64
     assert seen["timeout"] == ane_smoke.RUN_TIMEOUT_S
+    assert seen["env"]["ANE_DEVICE"] == "3"
+    assert seen["env"][ane_smoke.WRAP_MARK] == "1"
 
 
 def test_mismatch_is_a_failure_with_the_driver_reason(accel_node):
@@ -129,7 +132,7 @@ def test_non_list_sha256_is_unavailable(accel_node):
 
 
 def test_missing_smoke_binary_is_unavailable(accel_node, monkeypatch):
-    monkeypatch.setattr(ane_smoke.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(ane_smoke, "driver_path", lambda: None)
     answer = ane_smoke.check(node=accel_node)
     assert answer["ane"] == "unavailable"
     assert "omarchy-ane-smoke" in answer["error"]
@@ -237,3 +240,56 @@ def test_empty_stdout_and_stderr_names_the_exit_status(monkeypatch):
     payload = ane_smoke.run_smoke(60, {})
     assert payload["available"] is False
     assert "2" in payload["reason"]
+
+
+def test_a_nested_wrapper_call_is_unavailable(accel_node, monkeypatch):
+    """The wheel copy found as the driver must not run the smoke again."""
+    monkeypatch.setenv(ane_smoke.WRAP_MARK, "1")
+    answer = ane_smoke.check(node=accel_node)
+    assert answer["ane"] == "unavailable"
+    assert "driver smoke" in answer["error"]
+
+
+def test_driver_path_skips_the_running_script(tmp_path, monkeypatch):
+    """The wheel installs this file AS omarchy-ane-smoke: the driver lookup
+    must skip the running script or the smoke would run itself forever."""
+    own = tmp_path / "bin" / "omarchy-ane-smoke"
+    own.parent.mkdir()
+    own.write_text("#!/bin/sh\n")
+    own.chmod(0o755)
+    monkeypatch.setenv("PATH", str(own.parent))
+    monkeypatch.setattr(sys, "argv", [str(own)])
+    assert ane_smoke.driver_path() is None
+
+
+def test_driver_path_finds_the_driver_binary_past_the_wrapper(tmp_path, monkeypatch):
+    """Wrapper first on PATH, driver binary second: the driver is returned."""
+    wrap_dir = tmp_path / "wrap"
+    drv_dir = tmp_path / "drv"
+    wrap_dir.mkdir()
+    drv_dir.mkdir()
+    own = wrap_dir / "omarchy-ane-smoke"
+    own.write_text("#!/bin/sh\n")
+    own.chmod(0o755)
+    drv = drv_dir / "omarchy-ane-smoke"
+    drv.write_text("#!/bin/sh\n")
+    drv.chmod(0o755)
+    monkeypatch.setenv("PATH", os.pathsep.join((str(wrap_dir), str(drv_dir))))
+    monkeypatch.setattr(sys, "argv", [str(own)])
+    assert ane_smoke.driver_path() == str(drv)
+
+
+def test_driver_path_misses_nonexecutable_names(tmp_path, monkeypatch):
+    not_exec = tmp_path / "bin" / "omarchy-ane-smoke"
+    not_exec.parent.mkdir()
+    not_exec.write_text("#!/bin/sh\n")
+    not_exec.chmod(0o644)
+    monkeypatch.setenv("PATH", str(not_exec.parent))
+    assert ane_smoke.driver_path() is None
+
+
+def test_wheel_copy_is_byte_identical():
+    """overlay/python/mlx/_omarchy_ane_smoke.py is the wheel-side copy of
+    this file: the two must not drift."""
+    wheel_copy = HERE.parent / "overlay" / "python" / "mlx" / "_omarchy_ane_smoke.py"
+    assert wheel_copy.read_bytes() == (HERE / "ane_smoke.py").read_bytes()

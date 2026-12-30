@@ -23,7 +23,8 @@ starts and probes real servers and ships no serving code.
   (mlx_lm 10.36 / oMLX 33.5 / mlx-serve 5.65).
 - `ttft_s` — first streamed chunk of a `stream=true` request.
 - `decode_tok_s` — `(completion_tokens - 1) / (stream_wall - ttft)`
-  (decode-slope approximation).
+  (decode-slope approximation). Missing for a single generated token
+  or a window at/under zero — those are "not measured", never a rate.
 - `concurrency_tok_s` — optional `--concurrency N` phase, aggregate
   tokens / wall.
 - Server RSS after load and after rounds + total safetensors bytes

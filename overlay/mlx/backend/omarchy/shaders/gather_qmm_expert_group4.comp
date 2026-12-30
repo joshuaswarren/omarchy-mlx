@@ -88,8 +88,8 @@ void main() {
     is_head = ((occ & 3u) == 0u) ? 1u : 0u;
   }
 
-  uint sg = tid >> 5u;
-  uint lane = tid & 31u;
+  uint sg = gl_SubgroupID;
+  uint lane = gl_SubgroupInvocationID;
   uint sg_excl = subgroupExclusiveAdd(is_head);
   if (lane == 31u) {
     s_sg_sum[sg] = sg_excl + is_head;

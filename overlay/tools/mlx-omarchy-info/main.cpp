@@ -7,6 +7,11 @@
 //
 //   mlx-omarchy-info                 human-readable capability report
 //   mlx-omarchy-info --json          the same report as JSON
+//   mlx-omarchy-info --list-devices  every local GPU (including eGPUs) with
+//                                  device IDs, VRAM capacity, and current
+//                                  load, for multi-device pooling
+//   mlx-omarchy-info --list-devices --json
+//                                  the same inventory as JSON
 //   mlx-omarchy-info --trace-smoke   execute a real Vulkan buffer round trip
 //                                  and print the backend trace counters
 //   mlx-omarchy-info --device N      report device N instead of the default
@@ -31,6 +36,7 @@
 #include <vector>
 
 #include "ane_module.h"
+#include "gpu_inventory.h"
 #include "mlx/backend/omarchy/allocator.h"
 #include "mlx/backend/omarchy/ane/bundle.h"
 #include "mlx/backend/omarchy/device.h"
@@ -674,9 +680,150 @@ int check_bundle(const std::string& dir_arg) {
   }
 }
 
+std::string fmt_mib(uint64_t bytes) {
+  std::ostringstream out;
+  out << (bytes >> 20) << " MiB";
+  return out.str();
+}
+
+std::string join_sources(const std::vector<std::string>& sources) {
+  std::string joined;
+  for (const auto& source : sources) {
+    if (!joined.empty()) {
+      joined += ",";
+    }
+    joined += source;
+  }
+  return joined;
+}
+
+// Every local GPU with its device IDs, VRAM capacity, and current load.
+// Read-only: the Vulkan scan never creates a VkDevice, sysfs is read, and
+// nvidia-smi runs under a bounded timeout.
+void print_inventory_text(const omarchy_info::GpuInventory& inventory) {
+  std::cout << "mlx-omarchy-info device inventory: " << inventory.devices.size()
+            << " GPU(s)\n";
+  std::cout << "idx  type       name                                   pci"
+               "           driver    vram            used           mem%"
+               "  busy%  ext  sources\n";
+  for (const auto& device : inventory.devices) {
+    std::cout << std::setw(3) << device.inventory_index << "  "
+              << std::setw(10) << device.device_type << "  "
+              << std::setw(38) << device.name.substr(0, 38) << "  "
+              << std::setw(14) << (device.pci_bus.empty() ? "-" : device.pci_bus)
+              << "  " << std::setw(8)
+              << (device.kernel_driver.empty() ? "-" : device.kernel_driver)
+              << "  " << std::setw(14)
+              << (device.vram_capacity_bytes != 0
+                      ? fmt_mib(device.vram_capacity_bytes)
+                      : "-")
+              << "  " << std::setw(13)
+              << (device.vram_used_known ? fmt_mib(device.vram_used_bytes) : "-")
+              << "  " << std::setw(5)
+              << (device.memory_load_known
+                      ? (std::ostringstream{} << std::fixed << std::setprecision(1)
+                                              << device.memory_load_percent)
+                            .str()
+                      : "-")
+              << "  " << std::setw(5)
+              << (device.gpu_busy_known
+                      ? (std::ostringstream{} << std::fixed << std::setprecision(1)
+                                              << device.gpu_busy_percent)
+                            .str()
+                      : "-")
+              << "  " << std::setw(3)
+              << (device.external_known ? (device.external ? "yes" : "no") : "-")
+              << "  " << join_sources(device.sources) << "\n";
+  }
+  if (!inventory.vulkan_enumerated && !inventory.devices.empty()) {
+    std::cout << "  note: no Vulkan GPU enumerated; rows come from sysfs"
+                 " and nvidia-smi only\n";
+  }
+  for (const auto& warning : inventory.warnings) {
+    std::cout << "  warning: " << warning << "\n";
+  }
+  std::cout << "MLX picks a device with MLX_OMARCHY_DEVICE_INDEX=<n>"
+               " (discrete GPUs first); use --json for stable PCI"
+               " identity.\n";
+}
+
+void print_inventory_json(const omarchy_info::GpuInventory& inventory) {
+  auto str_field = [](const char* key, const std::string& value, bool known,
+                      bool comma) {
+    std::cout << "    \"" << key << "\": "
+              << (known ? "\"" + json_escape(value) + "\"" : "null")
+              << (comma ? ",\n" : "\n");
+  };
+  auto num_field = [](const char* key, unsigned long long value, bool known,
+                      bool comma) {
+    std::cout << "    \"" << key << "\": "
+              << (known ? std::to_string(value) : "null")
+              << (comma ? ",\n" : "\n");
+  };
+  auto bool_field = [](const char* key, bool value, bool known, bool comma) {
+    std::cout << "    \"" << key << "\": "
+              << (known ? (value ? "true" : "false") : "null")
+              << (comma ? ",\n" : "\n");
+  };
+  std::cout << "{\n";
+  std::cout << "  \"tool\": \"mlx-omarchy-info\",\n";
+  std::cout << "  \"command\": \"list-devices\",\n";
+  std::cout << "  \"device_count\": " << inventory.devices.size() << ",\n";
+  std::cout << "  \"warnings\": [";
+  for (size_t i = 0; i < inventory.warnings.size(); ++i) {
+    std::cout << (i == 0 ? "\n" : ",\n") << "    \""
+              << json_escape(inventory.warnings[i]) << "\"";
+  }
+  std::cout << (inventory.warnings.empty() ? "],\n" : "\n  ],\n");
+  std::cout << "  \"devices\": [\n";
+  for (size_t i = 0; i < inventory.devices.size(); ++i) {
+    const auto& device = inventory.devices[i];
+    const bool comma = i + 1 < inventory.devices.size();
+    std::cout << "    {\n";
+    num_field("inventory_index", static_cast<unsigned long long>(device.inventory_index), true, true);
+    num_field("vulkan_index", static_cast<unsigned long long>(device.vulkan_index), device.vulkan_index >= 0, true);
+    str_field("name", device.name, true, true);
+    str_field("device_type", device.device_type, true, true);
+    str_field("pci_bus", device.pci_bus, !device.pci_bus.empty(), true);
+    num_field("vendor_id", device.vendor_id, device.vendor_id != 0, true);
+    num_field("device_id", device.device_id, device.device_id != 0, true);
+    str_field("kernel_driver", device.kernel_driver, !device.kernel_driver.empty(), true);
+    str_field("vulkan_driver_name", device.vulkan_driver_name, !device.vulkan_driver_name.empty(), true);
+    str_field("vulkan_api_version", device.vulkan_api_version, !device.vulkan_api_version.empty(), true);
+    str_field("vulkan_device_uuid", device.vulkan_device_uuid, !device.vulkan_device_uuid.empty(), true);
+    bool_field("vulkan_available", device.vulkan_available, true, true);
+    num_field("vram_capacity_bytes", device.vram_capacity_bytes, device.vram_capacity_bytes != 0, true);
+    num_field("vram_used_bytes", device.vram_used_bytes, device.vram_used_known, true);
+    std::cout << "    \"memory_load_percent\": "
+              << (device.memory_load_known
+                      ? (std::ostringstream{} << std::fixed << std::setprecision(1)
+                                              << device.memory_load_percent)
+                            .str()
+                      : "null")
+              << ",\n";
+    std::cout << "    \"gpu_busy_percent\": "
+              << (device.gpu_busy_known
+                      ? (std::ostringstream{} << std::fixed << std::setprecision(1)
+                                              << device.gpu_busy_percent)
+                            .str()
+                      : "null")
+              << ",\n";
+    bool_field("unified_memory", device.unified_memory, device.unified_memory_known, true);
+    bool_field("external", device.external, device.external_known, true);
+    std::cout << "    \"sources\": [";
+    for (size_t s = 0; s < device.sources.size(); ++s) {
+      std::cout << (s == 0 ? "\"" : ", \"") << device.sources[s] << "\"";
+    }
+    std::cout << "]\n";
+    std::cout << "    }" << (comma ? "," : "") << "\n";
+  }
+  std::cout << "  ]\n}\n";
+}
+
 void usage() {
   std::cerr
       << "usage: mlx-omarchy-info [--json] [--trace-smoke] [--device N]\n"
+         "       mlx-omarchy-info --list-devices [--json]\n"
          "       mlx-omarchy-info --check-bundle <dir>\n";
 }
 
@@ -686,11 +833,14 @@ int main(int argc, char** argv) {
   uint32_t index = 0;
   bool json = false;
   bool smoke = false;
+  bool list_devices = false;
   std::string check_bundle_dir;
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--json") {
       json = true;
+    } else if (arg == "--list-devices") {
+      list_devices = true;
     } else if (arg == "--trace-smoke") {
       smoke = true;
     } else if (arg == "--check-bundle" && i + 1 < argc) {
@@ -711,6 +861,18 @@ int main(int argc, char** argv) {
 
   if (!check_bundle_dir.empty()) {
     return check_bundle(check_bundle_dir);
+  }
+
+  if (list_devices) {
+    try {
+      const omarchy_info::GpuInventory inventory =
+          omarchy_info::collect_gpu_inventory();
+      json ? print_inventory_json(inventory) : print_inventory_text(inventory);
+      return 0;
+    } catch (const std::exception& ex) {
+      std::cerr << "[mlx-omarchy-info] inventory error: " << ex.what() << "\n";
+      return 1;
+    }
   }
 
   try {

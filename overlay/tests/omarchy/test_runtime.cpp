@@ -59,9 +59,11 @@
 #include "mlx/backend/omarchy/vulkan.h"
 #include "mlx/device.h"
 #include "mlx/export.h"
+#include "mlx/memory.h"
 #include "mlx/ops.h"
 #include "mlx/scheduler.h"
 #include "mlx/stream.h"
+#include "mlx/transforms.h"
 
 using namespace mlx::core;
 
@@ -1208,15 +1210,19 @@ TEST_CASE("work budget resolves per device name, not per process") {
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, false) == 15000);
   CHECK(omarchy::batch_work_budget("Apple M4 Pro (G16S B1)", true, true) == 60000);
 
-  // G17C narrows MoE-gather decode batches to 60000 while dense decode
-  // keeps 100000 (receipts/2026-12-11-g17c-moe-decode-budget-60000);
-  // prefill-only batches cap at 15000, while a batch holding a gather
-  // decode kernel routes to the MoE budget even when a prefill-named
+  // G17C narrows nvfp4 MoE-gather decode batches to 60000 and affine-Q4
+  // GatherQmmQ4* batches to 30000 while dense decode keeps 100000;
+  // prefill-only batches cap at 60000, while a batch holding a gather
+  // decode kernel routes to its MoE budget even when a prefill-named
   // kernel shares the batch (receipts/2026-12-11-w7x-g15s-batch-work-row.md).
+  CHECK(omarchy::calibrated_moe_q4_decode_batch_work("Apple M5 Max (G17C B1)") == 30000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, false) == 100000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true, true) == 30000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", false, true, false) == 60000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, false) == 60000);
   CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, true) == 60000);
+  CHECK(omarchy::batch_work_budget("Apple M5 Max (G17C B1)", true, true, true) == 30000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true) == 35000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", true, true) == 35000);
   CHECK(omarchy::batch_work_budget("Apple M1 (G13G B1)", false, true, true) == 60000);
@@ -1522,6 +1528,46 @@ TEST_CASE("memory and wired limits drive cache release, never fake failures") {
   alloc.set_cache_limit(saved_cache);
   CHECK(alloc.set_wired_limit(0) == (64ull << 30));
   CHECK(alloc.get_active_memory() == before);
+}
+
+TEST_CASE("memory-pool counters track reuse hits, misses, and reset") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  auto& alloc = omarchy::allocator();
+  const bool previous_tracking = set_memory_pool_tracking(true);
+  reset_memory_pool_stats();
+  alloc.clear_cache();
+
+  auto* first = static_cast<omarchy::VulkanBuffer*>(
+      alloc.malloc(4096).ptr());
+  REQUIRE(first != nullptr);
+  alloc.free(allocator::Buffer{first});
+  auto* second = static_cast<omarchy::VulkanBuffer*>(
+      alloc.malloc(4096).ptr());
+  REQUIRE(second != nullptr);
+  alloc.free(allocator::Buffer{second});
+
+  const MemoryPoolStats stats = get_memory_pool_stats();
+  CHECK(stats.enabled);
+  CHECK(stats.misses >= 1);
+  CHECK(stats.strict_hits + stats.wide_hits >= 1);
+  CHECK(stats.strict_hits + stats.wide_hits + stats.misses >= 2);
+  CHECK(stats.driver_allocations >= 1);
+
+  reset_memory_pool_stats();
+  const MemoryPoolStats cleared = get_memory_pool_stats();
+  CHECK(cleared.enabled);
+  CHECK(cleared.strict_hits == 0);
+  CHECK(cleared.wide_hits == 0);
+  CHECK(cleared.misses == 0);
+  CHECK(cleared.driver_allocations == 0);
+  CHECK(cleared.releases == 0);
+  CHECK(cleared.released_bytes == 0);
+
+  CHECK(set_memory_pool_tracking(previous_tracking) == true);
+  alloc.clear_cache();
 }
 
 TEST_CASE("get/set cache_limit round-trips and exposes the default") {
@@ -2181,6 +2227,50 @@ TEST_CASE("re-recorded buffers stay quarantined until completion") {
   alloc.free(dst);
 }
 
+TEST_CASE("dispatch budget rollover tracks writes in the new batch") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  auto& encoder = omarchy::get_command_encoder(new_stream(Device::gpu));
+  array first(0.0f);
+  array second(0.0f);
+  auto fill = [&](array& dst, float value) {
+    auto* owner = static_cast<omarchy::VulkanBuffer*>(dst.buffer().ptr());
+    const std::array bindings{
+        omarchy::ComputeBinding{owner->buffer, 0, sizeof(float), owner}};
+    omarchy::ComputeParams params;
+    params.count = 1;
+    params.output_size = 1;
+    params.alpha = value;
+    encoder.dispatch_compute(omarchy::ComputeKernel::FillF32, bindings, params, 1);
+    return owner->buffer;
+  };
+
+  auto& budget = omarchy::batch_work_budget_test_override();
+  struct RestoreBudget {
+    long long previous;
+    ~RestoreBudget() {
+      omarchy::batch_work_budget_test_override().store(previous);
+    }
+  } restore{budget.exchange(1)};
+  auto& submits = omarchy::trace::counters().vk_submissions;
+  const auto before = submits.load();
+  const auto first_buffer = fill(first, 3.0f);
+  CHECK(encoder.pending_write_touches(first_buffer));
+  const auto second_buffer = fill(second, 7.0f);
+  CHECK_EQ(submits.load() - before, 1);
+  CHECK_FALSE(encoder.pending_write_touches(first_buffer));
+  CHECK(encoder.pending_write_touches(second_buffer));
+
+  encoder.commit();
+  encoder.synchronize();
+  CHECK_EQ(submits.load() - before, 2);
+  CHECK_FALSE(encoder.pending_write_touches(second_buffer));
+  CHECK_EQ(first.item<float>(), 3.0f);
+  CHECK_EQ(second.item<float>(), 7.0f);
+}
+
 TEST_CASE("dispatch bindings stamp their owners against the open batch") {
   if (!gpu::is_available()) {
     skip("no qualifying Vulkan device.");
@@ -2611,6 +2701,22 @@ TEST_CASE("wave levels schedule hazards into strictly ordered waves") {
       }
     }
   };
+
+  // Grow the slot table mid-node. A range read and written by that node
+  // must see earlier nodes, not its own access, even across a rehash.
+  {
+    const auto a = rng(buf(1), 0, 64);
+    const auto b = rng(buf(2), 0, 64);
+    std::vector<Owned> owned = {{{a}, {}}, {{b}, {a, b}}, {{a}, {b}}};
+    for (uintptr_t i = 3; i <= 80; ++i) {
+      owned[1].reads.push_back(rng(buf(i), 0, 64));
+    }
+    owned.push_back({{}, {owned[1].reads.back()}});
+    auto nodes = to_nodes(owned);
+    auto level = omarchy::wave_levels(nodes);
+    CHECK(level == std::vector<uint32_t>({0, 1, 2, 2}));
+    check(nodes, level);
+  }
 
   // Replay a permutation of two equally shaped leaves. The second
   // substitution must not rewrite the result of the first one.
@@ -3997,6 +4103,47 @@ TEST_CASE("a watchdog throw unwinds cleanly through process teardown") {
   CHECK_MESSAGE(
       r.code == 0,
       "child watchdog_teardown scenario failed with code " << r.code);
+}
+
+TEST_CASE("one storage descriptor write spans exactly the supplied bindings") {
+  using namespace mlx::core::omarchy;
+  std::array<ComputeBinding, kComputeBindingBudget> bindings{};
+  std::array<VkDescriptorBufferInfo, kComputeBindingBudget> info;
+  for (size_t i = 0; i < bindings.size(); ++i) {
+    bindings[i] = {VkBuffer(i + 1), 16 * i, 32 + i};
+  }
+  for (size_t n = 1; n <= bindings.size(); ++n) {
+    auto set = VkDescriptorSet(n);
+    auto write = storage_buffer_write({bindings.data(), n}, set, info);
+    CHECK(write.dstSet == set);
+    CHECK(write.dstBinding == 0);
+    CHECK(write.dstArrayElement == 0);
+    CHECK(write.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    REQUIRE(write.descriptorCount == n);
+    REQUIRE(write.pBufferInfo == info.data());
+    for (size_t i = 0; i < n; ++i) {
+      CHECK(info[i].buffer == bindings[i].buffer);
+      CHECK(info[i].offset == bindings[i].offset);
+      CHECK(info[i].range == bindings[i].range);
+    }
+  }
+}
+
+TEST_CASE("successive storage descriptor writes preserve every selected bit") {
+  if (!gpu::is_available()) {
+    skip("no qualifying Vulkan device.");
+    return;
+  }
+  auto mask = array({true, false}, bool_);
+  auto x = array({0x80000000u, 0xffffffffu}, uint32);
+  auto y = array({0x12345678u, 0x7fc00001u}, uint32);
+  auto first = where(mask, x, y, Device::gpu);
+  auto second = where(mask, y, x, Device::gpu);
+  eval(first, second);
+  CHECK(first.data<uint32_t>()[0] == 0x80000000u);
+  CHECK(first.data<uint32_t>()[1] == 0x7fc00001u);
+  CHECK(second.data<uint32_t>()[0] == 0x12345678u);
+  CHECK(second.data<uint32_t>()[1] == 0xffffffffu);
 }
 
 TEST_CASE("tensor ops dispatch on Vulkan and never silently on CPU") {

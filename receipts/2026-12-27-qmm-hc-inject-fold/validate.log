@@ -1,0 +1,16 @@
+start 2026-12-27T02:58:12Z
+tests default rc=0 [doctest] test cases: 6 | 6 passed | 0 failed | 161 skipped [doctest] assertions: 88514 | 88514 passed | 0 failed | 
+tests 2x4am rc=0 [doctest] test cases: 6 | 6 passed | 0 failed | 161 skipped [doctest] assertions: 88514 | 88514 passed | 0 failed | 
+fixed-A rc=0 mlx 0.34.0.dev202612270247+b73f32c8 ids 3362b5c022afaf44 
+fixed-B rc=0 mlx 0.34.0.dev202612270247+b73f32c8 ids 3362b5c022afaf44 
+fixed-A-kvdirect0 rc=0 mlx 0.34.0.dev202612270247+b73f32c8 ids 3362b5c022afaf44 
+total dispatches A 4704 B 4466 fewer per token 7.4375
+  HcInjectBF16: A 250 B 12 per token -7.438
+  QmmVecQ4WordSubgroupBF16R2S4W2FastB1: A 476 B 238 per token -7.438
+  QmmVecQ4WordSubgroupBF16R2S4W2FastB1HcInjectEpi: A 0 B 238 per token +7.438
+parity rc=0
+device Apple M1 Max (G13C C0) layers lllflll active GB 3.96
+LOGITS 0 of 11919360 raw words differ over 48 steps; 45 different ids in 96; sha b9f36c26f13d9b02
+IDS identical
+end 2026-12-27T02:58:25Z
+GPU-TIMEOUTS after=0 delta=0

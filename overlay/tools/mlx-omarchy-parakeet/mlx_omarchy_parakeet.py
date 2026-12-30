@@ -833,13 +833,16 @@ def _open_encoder(args, pin, lock, cache_dir, worker, share,
     from coreml import vulkan_encoder as encoder_module
 
     deadline_ms = int(args.deadline_ms)
-    island = encoder_module.AneIsland(
-        worker, share / "libane" / "libane-strict.so",
-        share / "bundles", scratch_root, deadline_ms,
-        # Every consumed byte is sealed at session open and bound to
-        # pin["assets"] before device load; restarts re-authenticate.
-        seal_assets=pin["assets"],
-    )
+    try:
+        island = encoder_module.AneIsland(
+            worker, share / "libane" / "libane-strict.so",
+            share / "bundles", scratch_root, deadline_ms,
+            # Every consumed byte is sealed at session open and bound to
+            # pin["assets"] before device load; restarts re-authenticate.
+            seal_assets=pin["assets"],
+        )
+    except encoder_module.EncoderRunError as error:
+        raise TranscribeRefusal(str(error)) from error
     source = _ensure_encoder_source(lock, pin, cache_dir)
     runner = encoder_module.EncoderRunner(
         source / "model.mil", source / "model-root", island,
@@ -988,7 +991,7 @@ class _ChunkDecode:
     all_durations: list
     prev_state: tuple
     decode_path: str
-    fallback_reason: str
+    fallback_reason: str | None
     chain_final: int | None
     chain_slots: int | None
     frame_base: int
@@ -1042,7 +1045,7 @@ def _decode_chunks(island, runner, control, stage, lock, waveform,
     all_durations: list[int] = []
     prev_state: tuple = (None, None)
     decode_path = "host"
-    fallback_reason = "no chunk ran"
+    fallback_reason: str | None = "no chunk ran"
     chain_final: int | None = None
     chain_slots: int | None = None
     frame_base = 0
@@ -1105,8 +1108,14 @@ def _decode_chunks(island, runner, control, stage, lock, waveform,
             frame_indices += [int(f) + offset for f in chunk_tdt.frame_indices]
             all_durations += list(chunk_tdt.durations)
             prev_state = (chunk_tdt.hidden, chunk_tdt.cell)
-            decode_path = chunk_tdt.decode_path
-            fallback_reason = chunk_tdt.fallback_reason
+            # The first chunk that fell back decides the report. A later chunk
+            # that stayed on the GPU chain must not hide it.
+            if ci == 0 or fallback_reason is None:
+                decode_path = chunk_tdt.decode_path
+                fallback_reason = chunk_tdt.fallback_reason
+                if fallback_reason is not None and not single:
+                    fallback_reason = (f"chunk {ci + 1} of {len(chunk_starts)}: "
+                                       f"{fallback_reason}")
             chain_final = chunk_tdt.final_frame
             chain_slots = chunk_tdt.slots_used
             frame_base += decode_frames

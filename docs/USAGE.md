@@ -50,6 +50,49 @@ shortlist of little-endian int32 IDs. Set `--draft-vocab-dynamic N` to change
 the extra capacity. The drafter returns to the full vocabulary on overflow.
 The target always scores the full vocabulary.
 
+## MoE expert placement (VRAM/RAM)
+
+A discrete Vulkan card exposes two heaps that matter for weights: pure
+device-local VRAM (23.66 GiB on an Intel Arc Pro B60) and host-visible
+system memory (46.71 GiB on the same card). A plain load never puts weights
+in VRAM, and a mixture-of-experts checkpoint larger than the system-memory
+heap does not load. Expert placement keeps the hot experts of every layer in
+VRAM and the rest in system memory, so the model fits and every layer's
+most-routed experts stay on the card. On an Apple GPU under Borealis there is
+one unified heap (31.14 GiB on a 64 GB M1 Max, `HK_SYSMEM`) and no pure
+device-local heap, so this placement does not apply there; see
+[ANY-GPU.md](ANY-GPU.md#expert-placement-on-unified-memory). Three commands,
+from a repository checkout:
+
+```bash
+# 1. Which experts are hot: run a prompt set and count router picks.
+mlx-omarchy scripts/moe_expert_stats.py "$MODEL" --prompts prompts.txt --out stats.json
+
+# 2. Plan: the hot experts per layer that fit the card's VRAM heap
+#    (vulkaninfo memoryHeaps[0] size for the card), and the loader environment.
+python3 scripts/moe_expert_banks.py plan "$MODEL" --hotness stats.json \
+  --device-local-heap-bytes 25400705024 --out plan.json
+#    Without a table, --uniform plans a cold start (lowest expert ids first):
+#    plan, materialize, profile the placed model, then plan again.
+
+# 3. Materialize a banked copy, one tensor at a time.
+mlx-omarchy scripts/moe_expert_banks.py materialize "$MODEL" --plan plan.json --out "$BANKED"
+
+# 4. Load it with the plan's environment.
+env $(python3 -c "import json,sys;d=json.load(open('plan.json'));print(' '.join(f'{k}={v}' for k,v in d['env'].items()))") \
+  mlx-omarchy -m mlx_lm.generate --model "$BANKED" --prompt "$PROMPT"
+```
+
+The banked copy holds the dense weights and the hot experts as `banks.vram`
+tensors and the cold experts as `banks.ram` tensors; the backend's loads are
+lazy and its fill runs at evaluation, so the patched `mlx_lm.load` evaluates
+the dense weights and every `banks.vram` tensor before any `banks.ram`
+tensor, and `MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES` from the plan stops the VRAM
+fill after the hot banks. Bit-exact against the unbanked checkpoint on both decode and
+prefill paths. `scripts/moe_expert_banks.py fixture OUT` writes a banked
+random-weight 95B-class `qwen3_moe` with a planted router for machines
+without a real checkpoint; see [ANY-GPU.md](ANY-GPU.md#expert-placement-on-unified-memory).
+
 ## Parakeet
 
 Parakeet runs the pinned model end to end. The encoder runs on the

@@ -13,12 +13,45 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import math
+
 import numpy as np
 
 from .jsonfile import read_json_object
 
 QTYPES = {"choice": 0, "score": 1, "noul": 2}
 QTYPE_NAMES = {v: k for k, v in QTYPES.items()}
+
+
+def positive_finite(value, where):
+    """A softmax temperature must divide logits: refuse 0, negative, non-finite, non-number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or \
+            not math.isfinite(value) or value <= 0:
+        raise ValueError("rl_agent_config.json: %s must be a positive finite number" % where)
+    return float(value)
+
+
+def temperatures_from_config(cfg):
+    """The temperature settings of rl_agent_config.json, validated and typed.
+
+    temperature[qt] and temperature_by_options values divide logits in
+    system_one's softmax; a 0 or missing qtype slot would put NaN into
+    every answer's probabilities, so the config fails closed at load.
+    Returns (temperature, temperature_by_options)."""
+    temps = cfg.get("temperature", [1.0, 1.0, 1.0])
+    if not isinstance(temps, (list, tuple)) or len(temps) < len(QTYPES):
+        raise ValueError("rl_agent_config.json: 'temperature' must list %d positive numbers"
+                         % len(QTYPES))
+    temperature = [positive_finite(t, "'temperature'[%d]" % i)
+                   for i, t in enumerate(temps[: len(QTYPES)])]
+    temp_opts = cfg.get("temperature_by_options", {})
+    if not isinstance(temp_opts, dict):
+        raise ValueError("rl_agent_config.json: 'temperature_by_options' must be an object")
+    by_options = {
+        str(k): positive_finite(v, "'temperature_by_options'[%r]" % k)
+        for k, v in temp_opts.items()
+    }
+    return temperature, by_options
 
 
 class LayaTokenizer:
@@ -123,6 +156,8 @@ def encode_questions(tok, state, questions: dict, max_len: int, head_max_len: in
             raise ValueError(
                 "question %r: options do not fit in head_max_len=%d tokens" % (qid, head_max_len)
             )
+        if not markers:
+            raise ValueError("question %r: no options to answer" % qid)
         items.append(
             {
                 "ids": seq,

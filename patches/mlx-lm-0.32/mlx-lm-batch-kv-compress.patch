@@ -1,0 +1,1617 @@
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -251,6 +251,7 @@
+ 
+ class QuantizedKVCache(_BaseCache):
+     step = 256
++    reserve = 0
+ 
+     def __init__(self, group_size: int = 64, bits: int = 8):
+         self.keys = None
+@@ -266,14 +267,18 @@
+ 
+         if self.keys is None or (prev + num_steps) > self.keys[0].shape[-2]:
+             el_per_int = 8 * mx.uint32.size // self.bits
+-            new_steps = (self.step + num_steps - 1) // self.step * self.step
++            new_steps = (
++                (max(self.reserve - prev, num_steps) + self.step - 1)
++                // self.step
++                * self.step
++            )
+             shape = (B, n_kv_heads, new_steps)
+ 
+-            def init_quant(dim):
++            def init_quant(dim, dtype):
+                 return (
+                     mx.zeros((*shape, dim // el_per_int), dtype=mx.uint32),
+-                    mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
+-                    mx.zeros((*shape, dim // self.group_size), dtype=keys.dtype),
++                    mx.zeros((*shape, dim // self.group_size), dtype=dtype),
++                    mx.zeros((*shape, dim // self.group_size), dtype=dtype),
+                 )
+ 
+             def expand_quant(x):
+@@ -290,7 +295,8 @@
+                     expand_quant, (self.keys, self.values)
+                 )
+             else:
+-                self.keys, self.values = init_quant(k_head_dim), init_quant(v_head_dim)
++                self.keys = init_quant(k_head_dim, keys.dtype)
++                self.values = init_quant(v_head_dim, values.dtype)
+ 
+         self.offset += num_steps
+ 
+@@ -310,6 +316,9 @@
+                 lambda x: x[..., : self.offset, :], (self.keys, self.values)
+             )
+ 
++    def size(self):
++        return self.offset
++
+     @property
+     def state(self):
+         return self.keys, self.values, self.offset, self.group_size, self.bits
+@@ -329,11 +338,17 @@
+     def make_mask(self, *args, **kwargs):
+         return create_attention_mask(*args, offset=self.offset, **kwargs)
+ 
++    @classmethod
++    def merge(_, caches):
++        return BatchQuantizedKVCache.merge(caches)
++
+     def empty(self):
+         return self.keys is None
+ 
+     @property
+     def nbytes(self):
++        if self.keys is None:
++            return 0
+         return tree_reduce(lambda a, x: a + x.nbytes, (self.keys, self.values), 0)
+ 
+ class SealedQuantizedKVCache(_BaseCache):
+@@ -788,6 +803,8 @@
+         return c
+ 
+     def to_quantized(self, group_size: int = 64, bits: int = 4) -> QuantizedKVCache:
++        if getattr(self, "_omarchy_indexer", False):
++            return self
+         import os
+ 
+         if os.environ.get("MLX_OMARCHY_KVARN", "0") == "1":
+@@ -1327,8 +1344,16 @@
+         """
+         In-place extend this cache with the other cache.
+         """
++        updated = []
++        changed = False
+         for c, o in zip(self.caches, other.caches):
++            if isinstance(c, BatchKVCache) and isinstance(o, BatchQuantizedKVCache):
++                c = c.to_quantized(group_size=o.group_size, bits=o.bits)
++                changed = True
+             c.extend(o)
++            updated.append(c)
++        if changed:
++            self.caches = tuple(updated)
+ 
+     @classmethod
+     def merge(cls, caches):
+@@ -1364,11 +1389,18 @@
+         changed = False
+         out = []
+         for sub in self.caches:
+-            if hasattr(sub, "to_quantized") and not isinstance(
+-                sub, (QuantizedKVCache, RotatingQuantizedKVCache)
++            if (
++                hasattr(sub, "to_quantized")
++                and not getattr(sub, "_omarchy_indexer", False)
++                and not isinstance(
++                    sub,
++                    (QuantizedKVCache, RotatingQuantizedKVCache, BatchQuantizedKVCache),
++                )
+             ):
+-                out.append(sub.to_quantized(group_size=group_size, bits=bits))
+-                changed = True
++                packed = sub.to_quantized(group_size=group_size, bits=bits)
++                out.append(packed)
++                if packed is not sub:
++                    changed = True
+             else:
+                 out.append(sub)
+         return CacheList(*out) if changed else self
+@@ -1716,6 +1748,8 @@
+         """
+         In-place extend this cache with the other cache.
+         """
++        if getattr(other, "_omarchy_indexer", False):
++            self._omarchy_indexer = True
+         if self.keys is None and other.keys is None:
+             mirrors = (self.left_padding_list, other.left_padding_list)
+             self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
+@@ -1780,6 +1814,10 @@
+ 
+     def extract(self, idx):
+         cache = KVCache()
++        if getattr(self, "_omarchy_indexer", False):
++            cache._omarchy_indexer = True
++        if self.keys is None:
++            return cache
+         mx.eval(self.left_padding)
+         padding = self.left_padding.tolist()[idx]
+         cache.keys = mx.contiguous(self.keys[idx : idx + 1, :, padding : self._idx])
+@@ -1787,8 +1825,45 @@
+         cache.offset = cache.keys.shape[2]
+         return cache
+ 
++    def to_quantized(
++        self, group_size: int = 64, bits: int = 4
++    ) -> "BatchQuantizedKVCache":
++        if getattr(self, "_omarchy_indexer", False):
++            return self
++        lp = (
++            list(self.left_padding_list)
++            if self.left_padding_list is not None
++            else self.left_padding.tolist()
++        )
++        quant_cache = BatchQuantizedKVCache(lp, group_size=group_size, bits=bits)
++        quant_cache.left_padding = self.left_padding
++        quant_cache.left_padding_list = (
++            list(self.left_padding_list) if self.left_padding_list is not None else None
++        )
++        quant_cache._set_offset(
++            self.offset,
++            list(self.offset_list) if self.offset_list is not None else None,
++        )
++        quant_cache._idx = self._idx
++        quant_cache._right_padding = self._right_padding
++        quant_cache._right_padding_list = (
++            list(self._right_padding_list)
++            if self._right_padding_list is not None
++            else None
++        )
++        quant_cache.reserve = self.reserve
++        if self.keys is not None and self._idx > 0:
++            k = self.keys[..., : self._idx, :]
++            v = self.values[..., : self._idx, :]
++            quant_cache.keys = mx.quantize(k, group_size=group_size, bits=bits)
++            quant_cache.values = mx.quantize(v, group_size=group_size, bits=bits)
++        return quant_cache
++
+     @classmethod
+     def merge(cls, caches):
++        is_indexer = any(getattr(c, "_omarchy_indexer", False) for c in caches)
++        if not is_indexer and any(isinstance(c, QuantizedKVCache) for c in caches):
++            return BatchQuantizedKVCache.merge(caches)
+         lengths = [c.size() for c in caches]
+         max_length = max(lengths)
+         padding = [max_length - l for l in lengths]
+@@ -1803,6 +1878,8 @@
+         if max_length == 0:
+             cache = cls([0] * len(caches))
+             cache.reserve = reserve
++            if is_indexer:
++                cache._omarchy_indexer = True
+             return cache
+ 
+         B = len(caches)
+@@ -1840,6 +1917,8 @@
+         cache.reserve = reserve
+         cache._shift_offset(cache.offset + max_length, max_length)
+         cache._idx = max_length
++        if is_indexer:
++            cache._omarchy_indexer = True
+ 
+         return cache
+ 
+@@ -1856,6 +1935,397 @@
+         return self.keys.nbytes + self.values.nbytes
+ 
+ 
++class BatchQuantizedKVCache(_BaseCache):
++    """Batched affine Q4/Q8 KV cache for continuous batching (mlx-omarchy)."""
++
++    step = 256
++    reserve = 0
++
++    @property
++    def left_padding(self):
++        return self._left_padding
++
++    @left_padding.setter
++    def left_padding(self, value):
++        self._left_padding = value
++        self.left_padding_list = None
++
++    @property
++    def offset(self):
++        return self._offset
++
++    @offset.setter
++    def offset(self, value):
++        self._offset = value
++        self.offset_list = None
++
++    def _set_offset(self, device, host):
++        self._offset = mx.array(host) if host is not None else device
++        self.offset_list = host
++
++    def _shift_offset(self, device, delta):
++        m = self.offset_list
++        if m is not None and delta is not None:
++            m = [
++                o + d
++                for o, d in zip(
++                    m, [delta] * len(m) if isinstance(delta, int) else delta
++                )
++            ]
++        self._set_offset(device, None if delta is None else m)
++
++    def __init__(
++        self, left_padding: List[int], group_size: int = 64, bits: int = 8
++    ):
++        self.keys = None
++        self.values = None
++        self.group_size = group_size
++        self.bits = bits
++        self.left_padding = mx.array(left_padding)
++        self.left_padding_list = _host_list(left_padding)
++        lp = self.left_padding_list
++        self._set_offset(
++            mx.array([-l for l in left_padding]),
++            None if lp is None else [-l for l in lp],
++        )
++        self._idx = 0
++        self._right_padding = None
++        self._right_padding_list = None
++
++    def update_and_fetch(self, keys, values):
++        B, n_kv_heads, num_steps, k_head_dim = keys.shape
++        v_head_dim = values.shape[-1]
++        prev = self._idx
++
++        if self.keys is None or (prev + num_steps) > self.keys[0].shape[-2]:
++            el_per_int = 8 * mx.uint32.size // self.bits
++            new_steps = (
++                (max(self.reserve - prev, num_steps) + self.step - 1)
++                // self.step
++                * self.step
++            )
++            shape = (B, n_kv_heads, new_steps)
++
++            def init_quant(dim, dtype):
++                return (
++                    mx.zeros((*shape, dim // el_per_int), dtype=mx.uint32),
++                    mx.zeros((*shape, dim // self.group_size), dtype=dtype),
++                    mx.zeros((*shape, dim // self.group_size), dtype=dtype),
++                )
++
++            def expand_quant(x):
++                new_x = mx.zeros((*shape, x.shape[-1]), dtype=x.dtype)
++                return mx.concatenate([x, new_x], axis=-2)
++
++            if self.keys is not None:
++                if prev % self.step != 0:
++                    self.keys, self.values = tree_map(
++                        lambda x: x[..., :prev, :], (self.keys, self.values)
++                    )
++                self.keys, self.values = tree_map(
++                    expand_quant, (self.keys, self.values)
++                )
++            else:
++                self.keys = init_quant(k_head_dim, keys.dtype)
++                self.values = init_quant(v_head_dim, values.dtype)
++
++        self._shift_offset(self.offset + num_steps, num_steps)
++        self._idx += num_steps
++
++        q_keys = mx.quantize(keys, group_size=self.group_size, bits=self.bits)
++        q_values = mx.quantize(values, group_size=self.group_size, bits=self.bits)
++        for i in range(len(self.keys)):
++            self.keys[i][..., prev : self._idx, :] = q_keys[i]
++            self.values[i][..., prev : self._idx, :] = q_values[i]
++
++        return self.keys_and_values()
++
++    def keys_and_values(self):
++        if self._idx == self.keys[0].shape[2]:
++            return self.keys, self.values
++        return tree_map(lambda x: x[..., : self._idx, :], (self.keys, self.values))
++
++    def prepare(self, *, left_padding=None, lengths=None, right_padding=None):
++        if left_padding is not None:
++            if self.keys is not None:
++                raise ValueError(
++                    "Left padding can only be added to an empty BatchQuantizedKVCache"
++                )
++            mirror, added = self.left_padding_list, _host_list(left_padding)
++            left_padding = mx.array(left_padding)
++            self.left_padding += left_padding
++            if mirror is not None and added is not None:
++                self.left_padding_list = [a + b for a, b in zip(mirror, added)]
++            self._shift_offset(
++                self.offset - left_padding,
++                None if added is None else [-a for a in added],
++            )
++
++        if right_padding is not None and max(right_padding) > 0:
++            self._right_padding = mx.array(right_padding)
++            self._right_padding_list = _host_list(right_padding)
++
++    def finalize(self):
++        if self._right_padding is not None:
++            padding = self._right_padding
++            if self.keys is not None:
++                self.keys = tree_map(
++                    lambda x: dynamic_roll(x, padding[:, None], axis=2), self.keys
++                )
++                self.values = tree_map(
++                    lambda x: dynamic_roll(x, padding[:, None], axis=2), self.values
++                )
++            right = self._right_padding_list
++            self._shift_offset(
++                self.offset - padding,
++                None if right is None else [-r for r in right],
++            )
++            mirror, added = self.left_padding_list, self._right_padding_list
++            self.left_padding += padding
++            if mirror is not None and added is not None:
++                self.left_padding_list = [a + b for a, b in zip(mirror, added)]
++            self._right_padding = None
++            self._right_padding_list = None
++
++    @property
++    def state(self):
++        return (
++            self.keys,
++            self.values,
++            self.offset,
++            self.left_padding,
++            self._idx,
++            self.group_size,
++            self.bits,
++        )
++
++    @state.setter
++    def state(self, v):
++        (
++            self.keys,
++            self.values,
++            self.offset,
++            self.left_padding,
++            self._idx,
++            self.group_size,
++            self.bits,
++        ) = v
++
++    def is_trimmable(self):
++        return True
++
++    def trim(self, n):
++        n = min(self._idx, n)
++        self._idx -= n
++        self._shift_offset(self.offset - n, -n)
++        return n
++
++    def make_mask(self, N: int, return_array: bool = False, **kwargs):
++        if (
++            _KV_MASKLESS_UNPADDED
++            and N == 1
++            and not return_array
++            and kwargs.get("window_size") is None
++            and self.left_padding_list is not None
++            and not any(self.left_padding_list)
++        ):
++            return None
++        return create_causal_mask(
++            N, offset=self._idx, left_padding=self.left_padding, **kwargs
++        )
++
++    def filter(self, batch_indices):
++        if self.keys is not None:
++            self.keys = tree_map(lambda x: x[batch_indices], self.keys)
++            self.values = tree_map(lambda x: x[batch_indices], self.values)
++        rows, mirror = _host_list(batch_indices), self.offset_list
++        self._set_offset(
++            self.offset[batch_indices],
++            None if rows is None or mirror is None else [mirror[i] for i in rows],
++        )
++        self.left_padding = self.left_padding[batch_indices]
++
++        mirror = self.left_padding.tolist()
++        self.left_padding_list = mirror
++        if mirror:
++            min_left_pad = min(mirror)
++            if min_left_pad > 0:
++                if self.keys is not None:
++                    self.keys = tree_map(
++                        lambda x: x[..., min_left_pad:, :], self.keys
++                    )
++                    self.values = tree_map(
++                        lambda x: x[..., min_left_pad:, :], self.values
++                    )
++                self._idx -= min_left_pad
++                self.left_padding -= min_left_pad
++                self.left_padding_list = [p - min_left_pad for p in mirror]
++
++    def extend(self, other):
++        if isinstance(other, BatchKVCache):
++            other = other.to_quantized(group_size=self.group_size, bits=self.bits)
++        if other.group_size != self.group_size or other.bits != self.bits:
++            raise ValueError(
++                f"Cannot extend BatchQuantizedKVCache(bits={self.bits}, "
++                f"group_size={self.group_size}) with (bits={other.bits}, "
++                f"group_size={other.group_size})"
++            )
++        if self.keys is None and other.keys is None:
++            mirrors = (self.left_padding_list, other.left_padding_list)
++            self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
++            if None not in mirrors:
++                self.left_padding_list = mirrors[0] + mirrors[1]
++            offs = (self.offset_list, other.offset_list)
++            self._set_offset(
++                mx.concatenate([self.offset, other.offset]),
++                None if None in offs else offs[0] + offs[1],
++            )
++            return
++
++        max_idx = max(self._idx, other._idx)
++        L1 = self.keys[0].shape[2] if self.keys is not None else 0
++        L2 = other.keys[0].shape[2] if other.keys is not None else 0
++        max_size = max(L1, L2)
++        ref_k = self.keys if self.keys is not None else other.keys
++        ref_v = self.values if self.values is not None else other.values
++        H = ref_k[0].shape[1]
++
++        def pad_side(c):
++            k, v = c.keys, c.values
++            if k is None:
++                Bc = c.offset.shape[0]
++                k = tuple(
++                    mx.zeros((Bc, H, 0, rk.shape[3]), dtype=rk.dtype) for rk in ref_k
++                )
++                v = tuple(
++                    mx.zeros((Bc, H, 0, rv.shape[3]), dtype=rv.dtype) for rv in ref_v
++                )
++            left = max_idx - c._idx
++            right = max_size - k[0].shape[2] - left
++            if right < 0:
++                k = tree_map(lambda x: x[..., :right, :], k)
++                v = tree_map(lambda x: x[..., :right, :], v)
++                right = 0
++            if left != 0 or right != 0:
++                pad_spec = [(0, 0), (0, 0), (left, right), (0, 0)]
++                k = tree_map(lambda x: mx.pad(x, pad_spec), k)
++                v = tree_map(lambda x: mx.pad(x, pad_spec), v)
++            lp = c.left_padding + left
++            return k, v, c.offset, lp
++
++        offs = (self.offset_list, other.offset_list)
++        mirror = None
++        if self.left_padding_list is not None and other.left_padding_list is not None:
++            mirror = [p + max_idx - self._idx for p in self.left_padding_list] + [
++                p + max_idx - other._idx for p in other.left_padding_list
++            ]
++        (k1, v1, off1, lp1), (k2, v2, off2, lp2) = pad_side(self), pad_side(other)
++        self.keys = tuple(mx.concatenate([a, b], axis=0) for a, b in zip(k1, k2))
++        self.values = tuple(mx.concatenate([a, b], axis=0) for a, b in zip(v1, v2))
++        self.left_padding = mx.concatenate([lp1, lp2])
++        self.left_padding_list = mirror
++        self._set_offset(
++            mx.concatenate([off1, off2]),
++            None if None in offs else offs[0] + offs[1],
++        )
++        self._idx = max_idx
++
++    def extract(self, idx):
++        cache = QuantizedKVCache(group_size=self.group_size, bits=self.bits)
++        if self.keys is None:
++            return cache
++        if self.left_padding_list is not None:
++            padding = self.left_padding_list[idx]
++        else:
++            mx.eval(self.left_padding)
++            padding = self.left_padding.tolist()[idx]
++        cache.keys = tree_map(
++            lambda x: mx.contiguous(x[idx : idx + 1, :, padding : self._idx]),
++            self.keys,
++        )
++        cache.values = tree_map(
++            lambda x: mx.contiguous(x[idx : idx + 1, :, padding : self._idx]),
++            self.values,
++        )
++        cache.offset = cache.keys[0].shape[2]
++        return cache
++
++    @classmethod
++    def merge(cls, caches, group_size: Optional[int] = None, bits: Optional[int] = None):
++        for c in caches:
++            if isinstance(c, QuantizedKVCache):
++                if group_size is None:
++                    group_size = c.group_size
++                if bits is None:
++                    bits = c.bits
++                break
++        if group_size is None:
++            group_size = 64
++        if bits is None:
++            bits = 8
++
++        qcaches = []
++        for c in caches:
++            if isinstance(c, QuantizedKVCache):
++                if c.group_size != group_size or c.bits != bits:
++                    raise ValueError(
++                        f"Cannot merge QuantizedKVCache(bits={c.bits}, "
++                        f"group_size={c.group_size}) with (bits={bits}, "
++                        f"group_size={group_size})"
++                    )
++                qcaches.append(c)
++            elif hasattr(c, "to_quantized"):
++                qcaches.append(c.to_quantized(group_size=group_size, bits=bits))
++            else:
++                raise ValueError(
++                    f"Cannot merge {type(c).__name__} into BatchQuantizedKVCache"
++                )
++
++        lengths = [c.offset for c in qcaches]
++        max_length = max(lengths)
++        if max_length == 0:
++            return cls([0] * len(qcaches), group_size=group_size, bits=bits)
++
++        padding = [max_length - l for l in lengths]
++        B = len(qcaches)
++        c0 = next(c for c in qcaches if c.keys is not None)
++        H = c0.keys[0].shape[1]
++
++        keys = tuple(
++            mx.zeros((B, H, max_length, x.shape[3]), dtype=x.dtype) for x in c0.keys
++        )
++        values = tuple(
++            mx.zeros((B, H, max_length, x.shape[3]), dtype=x.dtype) for x in c0.values
++        )
++        for i, (p, c) in enumerate(zip(padding, qcaches)):
++            if c.keys is None or c.offset == 0:
++                continue
++            for j in range(len(keys)):
++                keys[j][i : i + 1, :, p : p + c.offset] = c.keys[j][..., : c.offset, :]
++                values[j][i : i + 1, :, p : p + c.offset] = c.values[j][
++                    ..., : c.offset, :
++                ]
++
++        cache = cls(padding, group_size=group_size, bits=bits)
++        cache.keys = keys
++        cache.values = values
++        cache._shift_offset(cache.offset + max_length, max_length)
++        cache._idx = max_length
++        return cache
++
++    def size(self):
++        return self._idx
++
++    def empty(self):
++        return self.keys is None
++
++    @property
++    def nbytes(self):
++        if self.keys is None:
++            return 0
++        return tree_reduce(lambda a, x: a + x.nbytes, (self.keys, self.values), 0)
++
++
+ # A BatchRotatingKVCache whose rows carry no left padding needs no decode
+ # mask while the sliding window is not binding: at N == 1 the query is the
+ # newest position, so every cached key is causal, and while
+@@ -2194,6 +2664,8 @@
+         """
+         In-place extend this cache with the other cache.
+         """
++        if getattr(other, "_omarchy_indexer", False):
++            self._omarchy_indexer = True
+         if self.keys is None and other.keys is None:
+             mirrors = (self.left_padding_list, other.left_padding_list)
+             self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
+--- a/mlx_lm/models/base.py
++++ b/mlx_lm/models/base.py
+@@ -134,6 +134,136 @@
+     )
+ 
+ 
++def _omarchy_sdpa_score_limit_bytes() -> int:
++    """Maximum monolithic f32 score-matrix bytes before auto-chunking SDPA.
++
++    Bounds scores below Vulkan's 2 GiB maxStorageBufferRange so long batched
++    prefills (e.g. 32K/4) tile automatically instead of tripping
++    refuse_unbindable_scores. Override via MLX_OMARCHY_SDPA_AUTO_CHUNK_BYTES.
++    """
++    raw = os.environ.get("MLX_OMARCHY_SDPA_AUTO_CHUNK_BYTES")
++    if raw:
++        try:
++            val = int(raw)
++            if val > 0:
++                return val
++        except ValueError:
++            pass
++    limit = 1 << 30
++    try:
++        max_range = int(mx.device_info().get("max_storage_buffer_range", 0) or 0)
++        if max_range > 0:
++            limit = min(limit, max_range // 2)
++    except Exception:
++        pass
++    return limit
++
++
++def _resolve_sdpa_tiles(b: int, hq: int, d: int, l: int, s: int, dtype) -> tuple[int, int]:
++    try:
++        from mlx_lm.omarchy_prefill_sdpa import resolve_tiles
++
++        return resolve_tiles(b, hq, d, l, s, str(dtype).rsplit(".", 1)[-1])
++    except ImportError:
++        target = 32 * 1024 * 1024
++        kv_tile = min(4096, max(512, s))
++        q_tile = max(64, min(l, target // max(1, b * hq * kv_tile * 4)))
++        while q_tile < 128 and kv_tile > 512:
++            kv_tile //= 2
++            q_tile = max(64, min(l, target // max(1, b * hq * kv_tile * 4)))
++        return min(q_tile, l), min(kv_tile, s)
++
++
++def _quantized_sdpa_chunked(
++    queries: mx.array,
++    q_keys: tuple[mx.array, mx.array, mx.array],
++    q_values: tuple[mx.array, mx.array, mx.array],
++    scale: float,
++    mask: Optional[mx.array],
++    group_size: int = 64,
++    bits: int = 8,
++) -> mx.array:
++    B, n_q_heads, L, D = queries.shape
++    n_kv_heads = q_keys[0].shape[-3]
++    S = q_keys[0].shape[-2]
++    n_repeats = n_q_heads // n_kv_heads
++    out_dtype = queries.dtype
++    v_dtype = q_values[1].dtype
++    causal = isinstance(mask, str)
++    kv_off = S - L
++
++    q_tile, kv_tile = _resolve_sdpa_tiles(B, n_q_heads, D, L, S, out_dtype)
++
++    queries = queries * scale
++    if n_repeats > 1:
++        queries = mx.reshape(queries, (B, n_kv_heads, n_repeats, L, D))
++        q_keys = tree_map(lambda x: mx.expand_dims(x, axis=-3), q_keys)
++        q_values = tree_map(lambda x: mx.expand_dims(x, axis=-3), q_values)
++
++    def _mask_tile(r0, r1, c0, c1):
++        if causal:
++            if c1 - 1 <= kv_off + r0:
++                return None
++            i = mx.arange(r0, r1)[:, None]
++            j = mx.arange(c0, c1)[None, :]
++            return mx.where(j <= kv_off + i, 0.0, -mx.inf)
++        if mask is None:
++            return None
++        tile = mask[..., r0:r1, c0:c1]
++        if tile.dtype == mx.bool_:
++            tile = mx.where(tile, 0.0, -mx.inf)
++        if tile.ndim == 3:
++            tile = tile[:, None] if n_repeats == 1 else tile[:, None, None]
++        if n_repeats > 1 and tile.ndim == 4:
++            m_head = tile.shape[1]
++            if m_head == 1 or m_head == n_kv_heads:
++                tile = tile[:, :, None]
++            else:
++                tile = tile.reshape(tile.shape[0], n_kv_heads, n_repeats, r1 - r0, c1 - c0)
++        return tile.astype(mx.float32)
++
++    outs = []
++    for r0 in range(0, L, q_tile):
++        r1 = min(L, r0 + q_tile)
++        qt = queries[..., r0:r1, :]
++        acc = m = l = None
++        for c0 in range(0, S, kv_tile):
++            c1 = min(S, c0 + kv_tile)
++            if causal and c0 > kv_off + r1 - 1:
++                break
++            kt = tree_map(lambda x: x[..., c0:c1, :], q_keys)
++            scores = mx.quantized_matmul(
++                qt, *kt, transpose=True, group_size=group_size, bits=bits
++            ).astype(mx.float32)
++            add = _mask_tile(r0, r1, c0, c1)
++            if add is not None:
++                scores = scores + add
++            tmax = mx.max(scores, axis=-1, keepdims=True)
++            m_new = tmax if m is None else mx.maximum(m, tmax)
++            safe = mx.where(m_new > -mx.inf, m_new, mx.zeros_like(m_new))
++            p = mx.exp(scores - safe)
++            denom = p.sum(axis=-1, keepdims=True)
++            vt = tree_map(lambda x: x[..., c0:c1, :], q_values)
++            pv = mx.quantized_matmul(
++                p.astype(v_dtype), *vt, transpose=False, group_size=group_size, bits=bits
++            ).astype(mx.float32)
++            if acc is None:
++                acc, m, l = pv, m_new, denom
++            else:
++                carry = mx.exp(m - safe)
++                acc = acc * carry + pv
++                m = m_new
++                l = l * carry + denom
++        out_tile = mx.where(l == 0, 0.0, acc / l)
++        mx.eval(out_tile)
++        outs.append(out_tile)
++
++    out = mx.concatenate(outs, axis=-2).astype(out_dtype)
++    if n_repeats > 1:
++        out = mx.reshape(out, (B, n_q_heads, L, -1))
++    return out
++
++
+ def quantized_scaled_dot_product_attention(
+     queries: mx.array,
+     q_keys: tuple[mx.array, mx.array, mx.array],
+@@ -145,9 +275,34 @@
+ ) -> mx.array:
+     B, n_q_heads, L, D = queries.shape
+     n_kv_heads = q_keys[0].shape[-3]
++    S = q_keys[0].shape[-2]
+     n_repeats = n_q_heads // n_kv_heads
+ 
+-    queries *= scale
++    chunk_env = os.environ.get("MLX_OMARCHY_PREFILL_CHUNK")
++    if L > 1 and S > 0 and n_q_heads % n_kv_heads == 0 and chunk_env != "0":
++        score_bytes = B * n_q_heads * L * S * 4
++        threshold = 256 * 1024**2 if chunk_env == "1" else _omarchy_sdpa_score_limit_bytes()
++        causal_ok = isinstance(mask, str) and mask == "causal" and S >= L
++        mask_ok = (
++            mask is None
++            or causal_ok
++            or (
++                isinstance(mask, mx.array)
++                and 2 <= mask.ndim <= 4
++                and mask.shape[-2:] == (L, S)
++                and (mask.ndim != 3 or mask.shape[0] in (1, B))
++                and (
++                    mask.ndim != 4
++                    or (mask.shape[0] in (1, B) and mask.shape[1] in (1, n_kv_heads, n_q_heads))
++                )
++            )
++        )
++        if score_bytes > threshold and mask_ok:
++            return _quantized_sdpa_chunked(
++                queries, q_keys, q_values, scale, mask, group_size=group_size, bits=bits
++            )
++
++    queries = queries * scale
+ 
+     if n_repeats > 1:
+         queries = mx.reshape(queries, (B, n_kv_heads, n_repeats, L, D))
+@@ -175,11 +330,57 @@
+     )
+ 
+     if n_repeats > 1:
+-        out = mx.reshape(out, (B, n_q_heads, L, D))
++        out = mx.reshape(out, (B, n_q_heads, L, -1))
+ 
+     return out
+ 
+ 
++def _omarchy_auto_chunk_sdpa(queries, keys, values, mask, sinks, scale, cache):
++    """Auto-tile dense prefill SDPA when monolithic scores would exceed
++    Vulkan's storage-buffer range (e.g. masked 32K/4 prefill)."""
++    if cache is None or os.environ.get("MLX_OMARCHY_PREFILL_CHUNK") == "0":
++        return None
++    B, Hq, L, D = queries.shape
++    Hkv, S = keys.shape[1], keys.shape[2]
++    causal = isinstance(mask, str) and mask == "causal"
++    if L <= 1 or S == 0 or Hq % Hkv != 0 or (causal and S < L):
++        return None
++    if keys.dtype != queries.dtype or values.dtype != keys.dtype:
++        return None
++    if B * Hq * L * S * 4 <= _omarchy_sdpa_score_limit_bytes():
++        return None
++    if mask is not None and not causal:
++        if not isinstance(mask, mx.array) or mask.ndim < 2 or mask.ndim > 4:
++            return None
++        if mask.shape[-2:] != (L, S):
++            return None
++        if mask.ndim == 3 and mask.shape[0] not in (1, B):
++            return None
++        if mask.ndim == 4 and (
++            mask.shape[0] not in (1, B) or mask.shape[1] not in (1, Hkv, Hq)
++        ):
++            return None
++    if sinks is not None and sinks.shape != (B, Hq, L):
++        return None
++    try:
++        from mlx_lm.omarchy_prefill_sdpa import chunked_attention, resolve_tiles
++    except ImportError:
++        return None
++    q_tile, kv_tile = resolve_tiles(
++        B, Hq, D, L, S, str(queries.dtype).rsplit(".", 1)[-1]
++    )
++    return chunked_attention(
++        queries,
++        keys,
++        values,
++        scale,
++        mask=mask,
++        sinks=sinks,
++        q_tile=q_tile,
++        kv_tile=kv_tile,
++    )
++
++
+ # Chunked prefill attention (mlx-omarchy). The dense fallback materializes
+ # B*H*L*S f32 scores in one call -- ~64 GiB at 32Kx32K/16 heads.
+ # MLX_OMARCHY_PREFILL_CHUNK=1 enables an opt-in tiled serving route.
+@@ -306,6 +507,9 @@
+         out = _prefill_sdpa_route(queries, keys, values, mask, sinks, scale, cache)
+         if out is not None:
+             return out
++        out = _omarchy_auto_chunk_sdpa(queries, keys, values, mask, sinks, scale, cache)
++        if out is not None:
++            return out
+         return mx.fast.scaled_dot_product_attention(
+             queries,
+             keys,
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -21,6 +21,7 @@
+ 
+ from .generate_utils import BatchCounters, BatchCountersSnapshot, BatchStats
+ from .models.cache import (
++    BatchQuantizedKVCache,
+     CacheList,
+     RotatingKVCache,
+     KVCache,
+@@ -300,6 +301,276 @@
+     return reserved
+ 
+ 
++_OMARCHY_BATCH_PREFILL_STEPS = (2048, 1024, 512, 256, 128, 64, 32, 16)
++_OMARCHY_BATCH_ADMIT_DECODE_RESERVE = 512
++
++
++def _omarchy_model_text_args(model):
++    args = getattr(model, "args", None)
++    if args is None:
++        return None
++    return getattr(args, "text", getattr(args, "text_config", args))
++
++
++def _omarchy_model_score_heads(model) -> int:
++    text_args = _omarchy_model_text_args(model)
++    heads = getattr(text_args, "num_attention_heads", None) if text_args is not None else None
++    try:
++        heads = int(heads)
++        if heads > 0:
++            return heads
++    except (TypeError, ValueError):
++        pass
++    return _OMARCHY_PREFILL_SCORE_HEADS
++
++
++def _omarchy_model_kv_bytes_per_token(
++    model, kv_bits: Optional[int] = None, kv_group_size: int = 64
++) -> int:
++    """Estimated KV cache bytes per token across all full-attention layers."""
++    text_args = _omarchy_model_text_args(model)
++    if text_args is None:
++        return 0
++    layer_types = getattr(text_args, "layer_types", None)
++    if isinstance(layer_types, (list, tuple)) and layer_types:
++        n_kv_layers = sum(
++            1
++            for t in layer_types
++            if isinstance(t, str)
++            and "linear" not in t
++            and "mamba" not in t
++            and "ssm" not in t
++        )
++    else:
++        n_layers = int(
++            getattr(text_args, "num_hidden_layers", 0)
++            or len(getattr(model, "layers", ()))
++            or 0
++        )
++        interval = getattr(text_args, "full_attention_interval", None)
++        if isinstance(interval, int) and interval > 1 and n_layers > 0:
++            n_kv_layers = max(1, n_layers // interval)
++        else:
++            n_kv_layers = n_layers
++    if n_kv_layers <= 0:
++        return 0
++
++    n_heads = int(getattr(text_args, "num_attention_heads", 0) or 0)
++    n_kv_heads = int(getattr(text_args, "num_key_value_heads", 0) or n_heads)
++    head_dim = int(getattr(text_args, "head_dim", 0) or 0)
++    if head_dim <= 0 and n_heads > 0:
++        hidden = int(getattr(text_args, "hidden_size", 0) or 0)
++        head_dim = hidden // n_heads if hidden > 0 else 0
++    if n_kv_heads <= 0 or head_dim <= 0:
++        return 0
++
++    if kv_bits is None:
++        per_layer = 2 * n_kv_heads * head_dim * 2
++    else:
++        group = max(1, int(kv_group_size or 64))
++        packed = max(1, (head_dim * int(kv_bits) + 7) // 8)
++        n_groups = max(1, (head_dim + group - 1) // group)
++        per_layer = 2 * n_kv_heads * (packed + n_groups * 4)
++
++    # Account for unquantized Qwen4 QSA indexer K/V when present.
++    idx_dim = int(getattr(text_args, "indexer_head_dim", 0) or 0)
++    if idx_dim > 0:
++        idx_heads = int(getattr(text_args, "indexer_kv_heads", 1) or 1)
++        per_layer += 2 * idx_heads * idx_dim * 2
++
++    return n_kv_layers * per_layer
++
++
++def _omarchy_batch_prefill_step(
++    requested: Optional[int],
++    batch_size: int,
++    context_tokens: int,
++    headroom_bytes: Optional[int],
++    retained_layers: int = 0,
++    score_heads: Optional[int] = None,
++    max_score_bytes: Optional[int] = None,
++) -> int:
++    """Batch-aware chunked prefill step size (mlx-omarchy).
++
++    Bounds per-step tokens across all B active sequences by:
++    1. Explicit MLX_OMARCHY_BATCH_PREFILL_STEP override (if set) or requested cap,
++    2. Per-device drm_sched fence cap divided across B sequences on Vulkan,
++    3. Vulkan storage-buffer score-matrix ceiling (B * Hq * L * S * 4 <= limit),
++    4. Available GPU headroom bytes when reported.
++    """
++    B = max(1, int(batch_size))
++    ctx = max(1, int(context_tokens))
++    heads = int(score_heads or _OMARCHY_PREFILL_SCORE_HEADS)
++
++    env_step = os.environ.get("MLX_OMARCHY_BATCH_PREFILL_STEP", "").strip()
++    if env_step:
++        try:
++            val = int(env_step)
++            if val > 0:
++                return val
++        except ValueError:
++            pass
++
++    cap = DEFAULT_PREFILL_STEP_SIZE if requested is None else max(1, int(requested))
++
++    if max_score_bytes is None:
++        raw_limit = os.environ.get("MLX_OMARCHY_SDPA_AUTO_CHUNK_BYTES", "").strip()
++        if raw_limit:
++            try:
++                val = int(raw_limit)
++                if val > 0:
++                    max_score_bytes = val
++            except ValueError:
++                pass
++    if max_score_bytes is None:
++        max_score_bytes = 1 << 30
++        try:
++            max_range = int(mx.device_info().get("max_storage_buffer_range", 0) or 0)
++            if max_range > 0:
++                max_score_bytes = min(max_score_bytes, max_range // 2)
++        except Exception:
++            pass
++
++    fence_cap = None
++    fence_enabled = os.environ.get("MLX_OMARCHY_FENCE_CAP", "1") != "0"
++    if fence_enabled and headroom_bytes is not None:
++        dev_cap = _OMARCHY_FENCE_STEP_CAP
++        try:
++            dev_name = str(mx.device_info().get("device_name", ""))
++        except Exception:
++            dev_name = ""
++        for tag, dcap in _OMARCHY_FENCE_STEP_CAP_BY_DEVICE:
++            if tag in dev_name:
++                dev_cap = dcap
++                break
++        fence_cap = max(_OMARCHY_BATCH_PREFILL_STEPS[-1], dev_cap // B)
++        cap = min(cap, fence_cap)
++
++    for step in _OMARCHY_BATCH_PREFILL_STEPS:
++        if step > cap:
++            continue
++        tokens = min(step, ctx)
++        score_f32 = B * heads * tokens * ctx * 4
++        if score_f32 > max_score_bytes:
++            continue
++        if headroom_bytes is not None:
++            scratch = (
++                B * tokens * _OMARCHY_PREFILL_TOKEN_BYTES
++                + B
++                * tokens
++                * ctx
++                * heads
++                * _OMARCHY_PREFILL_SCORE_TENSOR_BYTES
++                + retained_layers
++                * B
++                * tokens
++                * ctx
++                * heads
++                * _OMARCHY_PREFILL_RETAINED_PLANE_BYTES
++            ) * _OMARCHY_PREFILL_MARGIN
++            if scratch > headroom_bytes:
++                continue
++        return step
++
++    return min(cap, _OMARCHY_BATCH_PREFILL_STEPS[-1])
++
++
++def _omarchy_admit_count(
++    max_new: int,
++    active_count: int,
++    active_committed_tokens: int,
++    active_unallocated_tokens: int,
++    pending_tokens: Sequence[int],
++    *,
++    kv_bytes_per_token: int = 0,
++    headroom_bytes: Optional[int] = None,
++    max_active_tokens: Optional[int] = None,
++    kv_budget_bytes: Optional[int] = None,
++) -> int:
++    """Graceful memory- and token-bounded batch admission (mlx-omarchy).
++
++    Queues excess long-context requests in _unprocessed_sequences until active
++    sequences retire, preventing concurrent KV OOM / generation_failed. Always
++    admits at least 1 sequence when idle so a single long prompt never deadlocks.
++    """
++    if max_new <= 0 or not pending_tokens:
++        return 0
++    limit = min(max_new, len(pending_tokens))
++
++    if max_active_tokens is None:
++        raw_tok = os.environ.get("MLX_OMARCHY_MAX_ACTIVE_TOKENS", "").strip()
++        if raw_tok:
++            try:
++                val = int(raw_tok)
++                if val > 0:
++                    max_active_tokens = val
++            except ValueError:
++                pass
++
++    explicit_budget = kv_budget_bytes
++    if explicit_budget is None:
++        raw_bytes = os.environ.get("MLX_OMARCHY_KV_MEMORY_BUDGET_BYTES", "").strip()
++        if raw_bytes:
++            try:
++                val = int(raw_bytes)
++                if val > 0:
++                    explicit_budget = val
++            except ValueError:
++                pass
++
++    dynamic_budget = None
++    if explicit_budget is None and headroom_bytes is not None and kv_bytes_per_token > 0:
++        dynamic_budget = max(
++            0, int((headroom_bytes - _OMARCHY_PREFILL_WORKSPACE_BYTES) * 0.70)
++        )
++
++    admitted = 0
++    committed = max(0, int(active_committed_tokens))
++    unallocated = max(0, int(active_unallocated_tokens))
++
++    for i in range(limit):
++        req_tokens = max(1, int(pending_tokens[i]))
++        next_committed = committed + req_tokens
++        next_unallocated = unallocated + req_tokens
++
++        fits_tokens = (
++            max_active_tokens is None or next_committed <= max_active_tokens
++        )
++        if explicit_budget is not None and kv_bytes_per_token > 0:
++            fits_mem = next_committed * kv_bytes_per_token <= explicit_budget
++        elif dynamic_budget is not None and kv_bytes_per_token > 0:
++            fits_mem = next_unallocated * kv_bytes_per_token <= dynamic_budget
++        else:
++            fits_mem = True
++
++        if fits_tokens and fits_mem:
++            admitted += 1
++            committed = next_committed
++            unallocated = next_unallocated
++        else:
++            break
++
++    if admitted == 0 and active_count == 0:
++        return 1
++    return admitted
++
++
++def _omarchy_reserve_quantized_batch_kv(prompt_cache, extra_tokens):
++    """Preserve the staged prompt budget when processing a smaller chunk."""
++    if os.environ.get("MLX_OMARCHY_KV_PRESIZE") == "0":
++        return
++
++    def _visit(entry):
++        if isinstance(entry, CacheList):
++            for sub in entry.caches:
++                _visit(sub)
++        elif isinstance(entry, BatchQuantizedKVCache):
++            entry.reserve = max(entry.reserve, entry.size() + extra_tokens)
++
++    for c in prompt_cache:
++        _visit(c)
++
++
+ def _omarchy_rechoose_step(step, prompt_cache, remaining_tokens):
+     headroom = _omarchy_prefill_headroom_bytes()
+     if headroom is None:
+@@ -692,6 +963,13 @@
+     _SEAL_KV_VBITS = v_bits if enabled else None
+ 
+ 
++def _entry_offset(entry):
++    if isinstance(entry, (BatchKVCache, BatchQuantizedKVCache)):
++        return entry.size()
++    off = getattr(entry, "offset", 0)
++    return off if isinstance(off, int) else int(mx.max(off).item())
++
++
+ def _quantize_uniform_entry(entry, start, group_size, bits, *, nested=False):
+     # CacheList.offset reflects its first child, not every KV leaf.
+     if isinstance(entry, CacheList):
+@@ -705,11 +983,15 @@
+     elif nested and isinstance(entry, RotatingKVCache):
+         # The sliding window is bounded; keep its physical ring and write cursor.
+         return entry
+-    elif hasattr(entry, "to_quantized") and entry.offset >= start:
++    elif isinstance(entry, (QuantizedKVCache, BatchQuantizedKVCache)):
++        return entry
++    elif hasattr(entry, "to_quantized") and _entry_offset(entry) >= start:
+         if getattr(entry, "_omarchy_indexer", False):
+             return entry
+         packed = entry.to_quantized(group_size=group_size, bits=bits)
+-        if bits == 8 and entry.offset and isinstance(packed, QuantizedKVCache):
++        if bits == 8 and _entry_offset(entry) and isinstance(
++            packed, (QuantizedKVCache, BatchQuantizedKVCache)
++        ):
+             # Materialize one layer before replacing the next, not two whole caches.
+             mx.eval(packed.state)
+         return packed
+@@ -1751,7 +2033,10 @@
+         return cache_b
+     if not cache_b:
+         return cache_a
+-    for ca, cb in zip(cache_a, cache_b):
++    for i, (ca, cb) in enumerate(zip(cache_a, cache_b)):
++        if isinstance(ca, BatchKVCache) and isinstance(cb, BatchQuantizedKVCache):
++            ca = ca.to_quantized(group_size=cb.group_size, bits=cb.bits)
++            cache_a[i] = ca
+         ca.extend(cb)
+     return cache_a
+ 
+@@ -2004,6 +2289,9 @@
+         logits_processors: Optional[List[List[LogitsProcessor]]] = None,
+         stop_sequences: Optional[List[StopSequences]] = None,
+         max_tokens: Optional[List[int]] = None,
++        kv_bits: Optional[int] = None,
++        kv_group_size: int = 64,
++        quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
+     ):
+         self.model = model
+         self.uids = uids
+@@ -2026,6 +2314,9 @@
+             if max_tokens is not None
+             else [DEFAULT_MAX_TOKENS] * len(self.uids)
+         )
++        self.kv_bits = kv_bits
++        self.kv_group_size = kv_group_size
++        self.quantized_kv_start = quantized_kv_start
+ 
+     def __len__(self):
+         return len(self.uids)
+@@ -2054,6 +2345,9 @@
+         new_batch.logits_processors = list(self.logits_processors)
+         new_batch.stop_sequences = list(self.stop_sequences)
+         new_batch.max_tokens = list(self.max_tokens)
++        new_batch.kv_bits = self.kv_bits
++        new_batch.kv_group_size = self.kv_group_size
++        new_batch.quantized_kv_start = self.quantized_kv_start
+         return new_batch
+ 
+     def split(self, indices: List[int]):
+@@ -2111,10 +2405,39 @@
+         else:
+             tokens = mx.array(tokens)
+ 
++        if self.kv_bits is not None:
++            decode_reserve = min(max(self.max_tokens), _OMARCHY_KV_DECODE_RESERVE)
++            _omarchy_reserve_quantized_batch_kv(
++                self.prompt_cache, max_length + decode_reserve
++            )
++        retained_layers = _omarchy_prefill_retained_layers(self.model)
++        score_heads = _omarchy_model_score_heads(self.model)
++
+         # Actual prompt processing loop
+         while tokens.shape[1] > 0:
+-            n_to_process = min(self.prefill_step_size, tokens.shape[1])
++            cached_ctx = max((c.size() for c in self.prompt_cache), default=0)
++            step = _omarchy_batch_prefill_step(
++                self.prefill_step_size,
++                len(self.uids),
++                cached_ctx + tokens.shape[1],
++                _omarchy_prefill_headroom_bytes(),
++                retained_layers=retained_layers,
++                score_heads=score_heads,
++            )
++            n_to_process = min(step, tokens.shape[1])
+             self.model(tokens[:, :n_to_process], cache=self.prompt_cache)
++            if self.kv_bits is not None:
++                maybe_quantize_kv_cache(
++                    self.prompt_cache,
++                    self.quantized_kv_start,
++                    self.kv_group_size,
++                    self.kv_bits,
++                )
++                remaining_after = tokens.shape[1] - n_to_process
++                if remaining_after > 0:
++                    _omarchy_reserve_quantized_batch_kv(
++                        self.prompt_cache, remaining_after + decode_reserve
++                    )
+             mx.eval([c.state for c in self.prompt_cache])
+             mx.clear_cache()
+             tokens = tokens[:, n_to_process:]
+@@ -2151,6 +2474,9 @@
+             self.logits_processors,
+             self.stop_sequences,
+             self.max_tokens,
++            kv_bits=self.kv_bits,
++            kv_group_size=self.kv_group_size,
++            quantized_kv_start=self.quantized_kv_start,
+         )
+ 
+         self.uids = []
+@@ -2168,6 +2494,9 @@
+         model: nn.Module,
+         fallback_sampler: Sampler,
+         prefill_step_size: int = 2048,
++        kv_bits: Optional[int] = None,
++        kv_group_size: int = 64,
++        quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
+     ):
+         return cls(
+             model=model,
+@@ -2180,6 +2509,9 @@
+             logits_processors=[],
+             max_tokens=[],
+             stop_sequences=[],
++            kv_bits=kv_bits,
++            kv_group_size=kv_group_size,
++            quantized_kv_start=quantized_kv_start,
+         )
+ 
+ 
+@@ -2212,6 +2544,9 @@
+         logits_processors: Optional[List[List[LogitsProcessor]]],
+         stop_sequences: List[StopSequences],
+         max_tokens: List[int],
++        kv_bits: Optional[int] = None,
++        kv_group_size: int = 64,
++        quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
+     ):
+         self.model = model
+         self.uids = uids
+@@ -2223,6 +2558,9 @@
+         self.logits_processors = logits_processors
+         self.stop_sequences = stop_sequences
+         self.max_tokens = max_tokens
++        self.kv_bits = kv_bits
++        self.kv_group_size = kv_group_size
++        self.quantized_kv_start = quantized_kv_start
+ 
+         if self.samplers and len(self.samplers) != len(self.uids):
+             raise ValueError("Insufficient number of samplers provided")
+@@ -2311,6 +2649,13 @@
+             # [B, 1, K]: the head projection must see the same m = 1, batch = B
+             # shape the model call gives it, so evaluated logprobs keep their bits.
+             hidden = greedy.body(inputs[:, None], cache=self.prompt_cache)[:, -1:, :]
++            if self.kv_bits is not None:
++                maybe_quantize_kv_cache(
++                    self.prompt_cache,
++                    self.quantized_kv_start,
++                    self.kv_group_size,
++                    self.kv_bits,
++                )
+             self._next_tokens = mx.concatenate(
+                 [greedy.token(hidden[e : e + 1, 0, :]) for e in range(hidden.shape[0])]
+             )
+@@ -2330,6 +2675,13 @@
+         # Forward pass
+         logits = self.model(inputs[:, None], cache=self.prompt_cache)
+         logits = logits[:, -1, :]
++        if self.kv_bits is not None:
++            maybe_quantize_kv_cache(
++                self.prompt_cache,
++                self.quantized_kv_start,
++                self.kv_group_size,
++                self.kv_bits,
++            )
+ 
+         # Logits processors
+         token_context = []
+@@ -2458,6 +2810,9 @@
+         cls,
+         model: nn.Module,
+         fallback_sampler: Sampler,
++        kv_bits: Optional[int] = None,
++        kv_group_size: int = 64,
++        quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
+     ):
+         return cls(
+             model=model,
+@@ -2470,6 +2825,9 @@
+             logits_processors=[],
+             max_tokens=[],
+             stop_sequences=[],
++            kv_bits=kv_bits,
++            kv_group_size=kv_group_size,
++            quantized_kv_start=quantized_kv_start,
+         )
+ 
+ 
+@@ -2496,8 +2854,16 @@
+         prefill_batch_size: int = 8,
+         prefill_step_size: int = 2048,
+         max_kv_size: Optional[int] = None,
++        kv_bits: Optional[int] = None,
++        kv_group_size: int = 64,
++        quantized_kv_start: int = DEFAULT_QUANTIZED_KV_START,
++        max_active_tokens: Optional[int] = None,
+         stream=None,
+     ):
++        if kv_bits is not None and kv_bits not in (4, 8):
++            raise ValueError(
++                f"BatchGenerator supports kv_bits in (None, 4, 8), got {kv_bits!r}"
++            )
+         self.model = model
+         self.max_tokens = max_tokens
+         self.sampler = sampler or greedy_sampler
+@@ -2507,6 +2873,15 @@
+         self.prefill_batch_size = prefill_batch_size
+         self.completion_batch_size = max(completion_batch_size, prefill_batch_size)
+         self.max_kv_size = max_kv_size
++        self.kv_bits = kv_bits
++        self.kv_group_size = kv_group_size
++        self.quantized_kv_start = quantized_kv_start
++        self.max_active_tokens = max_active_tokens
++        self._kv_bytes_per_token = _omarchy_model_kv_bytes_per_token(
++            model, kv_bits=kv_bits, kv_group_size=kv_group_size
++        )
++        self._retained_layers = _omarchy_prefill_retained_layers(model)
++        self._score_heads = _omarchy_model_score_heads(model)
+ 
+         self._stream = stream or generation_stream
+ 
+@@ -2518,8 +2893,17 @@
+             self.model,
+             self.sampler,
+             prefill_step_size=prefill_step_size,
++            kv_bits=kv_bits,
++            kv_group_size=kv_group_size,
++            quantized_kv_start=quantized_kv_start,
++        )
++        self._generation_batch = GenerationBatch.empty(
++            self.model,
++            self.sampler,
++            kv_bits=kv_bits,
++            kv_group_size=kv_group_size,
++            quantized_kv_start=quantized_kv_start,
+         )
+-        self._generation_batch = GenerationBatch.empty(self.model, self.sampler)
+         self._unprocessed_sequences = deque()
+         self._currently_processing = []
+ 
+@@ -2746,8 +3130,36 @@
+                 logits_processors=logits_processors,
+                 stop_sequences=stop_sequences,
+                 max_tokens=max_tokens,
++                kv_bits=self.kv_bits,
++                kv_group_size=self.kv_group_size,
++                quantized_kv_start=self.quantized_kv_start,
+             )
+ 
++    def _active_token_load(self) -> Tuple[int, int]:
++        """Return (total_committed_tokens, unallocated_tokens) for active work."""
++        committed = 0
++        unallocated = 0
++        for toks, max_t, gen_n in zip(
++            self._generation_batch.tokens,
++            self._generation_batch.max_tokens,
++            self._generation_batch._num_tokens,
++        ):
++            rem_dec = min(
++                max(0, max_t - gen_n), _OMARCHY_BATCH_ADMIT_DECODE_RESERVE
++            )
++            committed += len(toks) + rem_dec
++            unallocated += rem_dec
++        for toks, seq, max_t in zip(
++            self._prompt_batch.tokens,
++            self._currently_processing,
++            self._prompt_batch.max_tokens,
++        ):
++            rem_prompt = max(0, seq[2] - seq[1])
++            rem_dec = min(max(0, max_t), _OMARCHY_BATCH_ADMIT_DECODE_RESERVE)
++            committed += len(toks) + rem_prompt + rem_dec
++            unallocated += rem_prompt + rem_dec
++        return committed, unallocated
++
+     def _next(self):
+         generation_responses = []
+         prompt_responses = []
+@@ -2759,21 +3171,45 @@
+             self._counters.decode_time += time.perf_counter() - tic
+             self._counters.generation_tokens += len(generation_responses)
+             self._counters.generation_steps += 1
+-            if self._counters.generation_steps % 512 == 0:
++            if self._counters.generation_steps % 512 == 0 or (
++                self._unprocessed_sequences
++                and any(r.finish_reason is not None for r in generation_responses)
++            ):
+                 mx.clear_cache()
+ 
+         # Exit early because we already have our hands full with decoding
+         if len(self._generation_batch) >= self.completion_batch_size:
+             return prompt_responses, generation_responses
+ 
+-        # Check if we have sequences and add them to the prompt batch
+-        n = min(
++        # Check if we have sequences and add them to the prompt batch within
++        # concurrency, active-token, and GPU KV headroom caps.
++        max_new = min(
+             self.prefill_batch_size - len(self._prompt_batch),
+-            self.completion_batch_size - len(self._generation_batch),
++            self.completion_batch_size
++            - len(self._generation_batch)
++            - len(self._prompt_batch),
+             len(self._unprocessed_sequences),
+         )
+-        if n > 0:
+-            self._prompt_batch.extend(self._make_batch(n))
++        if max_new > 0:
++            active_committed, active_unallocated = self._active_token_load()
++            pending_tokens = [
++                len(seq[4])
++                + sum(len(s) for s in seq[1])
++                + min(max(0, seq[2]), _OMARCHY_BATCH_ADMIT_DECODE_RESERVE)
++                for seq in list(self._unprocessed_sequences)[:max_new]
++            ]
++            n = _omarchy_admit_count(
++                max_new,
++                len(self._generation_batch) + len(self._prompt_batch),
++                active_committed,
++                active_unallocated,
++                pending_tokens,
++                kv_bytes_per_token=self._kv_bytes_per_token,
++                headroom_bytes=_omarchy_prefill_headroom_bytes(),
++                max_active_tokens=self.max_active_tokens,
++            )
++            if n > 0:
++                self._prompt_batch.extend(self._make_batch(n))
+ 
+         # Split the prompt sequences to the ones moving to generation and the rest
+         keep = []
+@@ -2808,22 +3244,35 @@
+                     self._prompt_batch.max_tokens,
+                 )
+ 
+-        # Extract the next prompts input
++        # Extract the next prompts input using batch-aware chunk sizing
+         prompts = []
+-        for i, seq in enumerate(self._currently_processing):
+-            response = PromptProcessingBatch.Response(
+-                self._prompt_batch.uids[i], 0, False, False
++        if self._currently_processing:
++            cached_ctx = max(
++                (c.size() for c in self._prompt_batch.prompt_cache), default=0
+             )
+-            segments = seq[0]
+-            n = min(len(segments[0]), self.prefill_step_size)
+-            prompts.append(segments[0][:n])
+-            segments[0] = segments[0][n:]
+-            if len(segments[0]) == 0:
+-                segments.pop(0)
+-                response.end_of_segment = True
+-            seq[1] += len(prompts[-1])
+-            response.progress = (seq[1], seq[2])
+-            prompt_responses.append(response)
++            max_seg_rem = max(len(seq[0][0]) for seq in self._currently_processing)
++            step = _omarchy_batch_prefill_step(
++                self.prefill_step_size,
++                len(self._currently_processing),
++                cached_ctx + max_seg_rem,
++                _omarchy_prefill_headroom_bytes(),
++                retained_layers=self._retained_layers,
++                score_heads=self._score_heads,
++            )
++            for i, seq in enumerate(self._currently_processing):
++                response = PromptProcessingBatch.Response(
++                    self._prompt_batch.uids[i], 0, False, False
++                )
++                segments = seq[0]
++                n = min(len(segments[0]), step)
++                prompts.append(segments[0][:n])
++                segments[0] = segments[0][n:]
++                if len(segments[0]) == 0:
++                    segments.pop(0)
++                    response.end_of_segment = True
++                seq[1] += len(prompts[-1])
++                response.progress = (seq[1], seq[2])
++                prompt_responses.append(response)
+ 
+         # Process the prompts
+         self._counters.prompt_tokens += sum(len(p) for p in prompts)
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -721,11 +721,24 @@
+ 
+         return stop_sequences, text_sm
+ 
++    def _effective_kv_bits(self):
++        kv_bits = getattr(self.cli_args, "kv_bits", None)
++        if kv_bits is not None:
++            return kv_bits
++        raw = os.environ.get("MLX_OMARCHY_KV_BITS", "").strip()
++        if raw:
++            try:
++                val = int(raw)
++                return val if val in (4, 8) else None
++            except ValueError:
++                return None
++        return None
++
+     def _is_batchable(self, args):
+         return (
+             self.model_provider.is_batchable
+             and args.seed is None
+-            and self.cli_args.kv_bits is None
++            and self._effective_kv_bits() in (None, 4, 8)
+         )
+ 
+     def _fail_batch(self, batch_generator, batch_results, error_name):
+@@ -882,6 +895,12 @@
+                         completion_batch_size=self.cli_args.decode_concurrency,
+                         prefill_batch_size=self.cli_args.prompt_concurrency,
+                         prefill_step_size=self.cli_args.prefill_step_size,
++                        kv_bits=self._effective_kv_bits(),
++                        kv_group_size=self.cli_args.kv_group_size,
++                        quantized_kv_start=self.cli_args.quantized_kv_start,
++                        max_active_tokens=getattr(
++                            self.cli_args, "max_active_tokens", None
++                        ),
+                         stream=generation_stream,
+                     )
+                     unprocessed_requests.append((rqueue, request, args))
+@@ -1126,7 +1145,7 @@
+                 num_draft_tokens=args.num_draft_tokens,
+                 prompt_progress_callback=progress,
+                 prefill_step_size=self.cli_args.prefill_step_size,
+-                kv_bits=self.cli_args.kv_bits,
++                kv_bits=self._effective_kv_bits(),
+                 kv_group_size=self.cli_args.kv_group_size,
+                 quantized_kv_start=self.cli_args.quantized_kv_start,
+             ):
+@@ -2184,9 +2203,17 @@
+         "--kv-bits",
+         type=int,
+         default=None,
+-        help="Number of bits for KV cache quantization (e.g., 4 or 8). "
+-        "Reduces memory usage for long contexts. Disables batching, so "
+-        "requests are served one at a time. Default: None (full precision)",
++        help="Number of bits for KV cache quantization (4 or 8 keep continuous "
++        "batching enabled via BatchQuantizedKVCache; other widths fall back to "
++        "sequential serving). Default: None (full precision)",
++    )
++    parser.add_argument(
++        "--max-active-tokens",
++        type=int,
++        default=None,
++        help="Maximum combined active prompt+decode tokens across concurrent "
++        "batched requests before excess requests queue gracefully "
++        "(env: MLX_OMARCHY_MAX_ACTIVE_TOKENS). Default: auto from GPU headroom",
+     )
+     parser.add_argument(
+         "--kv-group-size",

@@ -1,0 +1,121 @@
+diff --git a/mlx/backend/metal/gated_delta_update.cpp b/mlx/backend/metal/gated_delta_update.cpp
+index f667692..12c1f09 100644
+--- a/mlx/backend/metal/gated_delta_update.cpp
++++ b/mlx/backend/metal/gated_delta_update.cpp
+@@ -145,11 +145,15 @@ void GatedDeltaUpdate::eval_gpu(
+   // kernel declares buffers 9, 10 and 11 unconditionally, so bind a placeholder
+   // and turn the stores off with the function constant.
+   bool save_state = false;
++  // One extra threadgroup per (b, hv) prefetches the head's inputs into the
++  // system cache ahead of the compute threadgroups (sequential kernel only).
++  bool slc_pf = config::get("MLX_OMARCHY_GDN_SEQ_PF", 0) != 0;
+   metal::MTLFCList func_consts = {
+       {&save_state, MTL::DataType::DataTypeBool, 200},
+       {&vectorized_g, MTL::DataType::DataTypeBool, 201},
+       {&store_steps, MTL::DataType::DataTypeBool, 202},
+       {&has_mask, MTL::DataType::DataTypeBool, 203},
++      {&slc_pf, MTL::DataType::DataTypeBool, 204},
+   };
+ 
+   array dummy = scratch_alloc({1}, float32, compute_encoder);
+@@ -220,6 +224,9 @@ void GatedDeltaUpdate::eval_gpu(
+       if (has_mask) {
+         hash_name += "_mask";
+       }
++      if (slc_pf) {
++        hash_name += "_pf";
++      }
+ 
+       auto delta_kernel =
+           get_gated_delta_kernel(d, base_name, hash_name, func_consts);
+@@ -245,8 +252,12 @@ void GatedDeltaUpdate::eval_gpu(
+       if (has_mask) {
+         compute_encoder.set_input_array(*mask, 12);
+       }
++      if (slc_pf) {
++        array slc_sink = scratch_alloc({B * Hv * 128}, uint32, compute_encoder);
++        compute_encoder.set_output_array(slc_sink, 13);
++      }
+ 
+-      auto grid = MTL::Size(32, Dv, B * Hv);
++      auto grid = MTL::Size(32, Dv + (slc_pf ? 4 : 0), B * Hv);
+       auto threads = MTL::Size(32, 4, 1);
+       compute_encoder.dispatch_threads(grid, threads);
+       break;
+@@ -386,11 +397,13 @@ void GatedDeltaUpdateVJP::eval_gpu(
+   bool save_state = true;
+   bool store_steps = false;
+   bool has_mask = false;
++  bool slc_pf = false;
+   metal::MTLFCList save_consts = {
+       {&save_state, MTL::DataType::DataTypeBool, 200},
+       {&vectorized_g, MTL::DataType::DataTypeBool, 201},
+       {&store_steps, MTL::DataType::DataTypeBool, 202},
+       {&has_mask, MTL::DataType::DataTypeBool, 203},
++      {&slc_pf, MTL::DataType::DataTypeBool, 204},
+   };
+   metal::MTLFCList vjp_consts = {
+       {&vectorized_g, MTL::DataType::DataTypeBool, 201},
+diff --git a/mlx/backend/metal/kernels/gated_delta_update.h b/mlx/backend/metal/kernels/gated_delta_update.h
+index f60e9d4..511a31f 100644
+--- a/mlx/backend/metal/kernels/gated_delta_update.h
++++ b/mlx/backend/metal/kernels/gated_delta_update.h
+@@ -7,6 +7,7 @@ constant bool save_state [[function_constant(200)]];
+ constant bool vectorized_g [[function_constant(201)]];
+ constant bool store_steps [[function_constant(202)]];
+ constant bool has_mask [[function_constant(203)]];
++constant bool slc_prefetch [[function_constant(204)]];
+ 
+ #define AT(TILE, IDX) TILE.thread_elements()[IDX]
+ #define SUB(TILE0, TILE1, TILE2)                \
+@@ -290,6 +291,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
+     constant size_t& state_stride
+     [[buffer(11), function_constant(store_steps)]],
+     const device bool* mask [[buffer(12), function_constant(has_mask)]],
++    device uint* slc_sink [[buffer(13), function_constant(slc_prefetch)]],
+     uint3 thread_position_in_grid [[thread_position_in_grid]],
+     uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
+     uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
+@@ -310,6 +312,42 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
+   auto dk_idx = thread_position_in_threadgroup.x;
+   auto dv_idx = thread_position_in_grid.y;
+ 
++  if (slc_prefetch && dv_idx >= Dv) {
++    // The extra threadgroup slice (grid rows Dv..Dv+4): one 128-thread group
++    // per (b, hv) streams the head's inputs so the compute threadgroups find
++    // them in the system cache. The sink store keeps the loads observable.
++    const int pf = (dv_idx - Dv) * 32 + dk_idx;
++    float pf_acc = 0.f;
++    const device float* pf_s = state_in + n * Dv * Dk;
++    for (int i = pf; i < Dv * Dk; i += 128) {
++      pf_acc += pf_s[i];
++    }
++    auto pf_g = g + (vectorized_g ? (b_idx * T * Hv * Dk + hv_idx * Dk)
++                                  : (b_idx * T * Hv + hv_idx));
++    auto pf_b = beta + b_idx * T * Hv + hv_idx;
++    for (int t = 0; t < T; ++t) {
++      if (pf < Dk) {
++        pf_acc += static_cast<float>(q_[pf]) + static_cast<float>(k_[pf]);
++      }
++      if (pf < Dv) {
++        pf_acc += static_cast<float>(v_[pf]);
++      }
++      if (vectorized_g ? pf < Dk : pf == 0) {
++        pf_acc += pf_g[pf];
++      }
++      if (pf == 0) {
++        pf_acc += pf_b[0];
++      }
++      q_ += Hk * Dk;
++      k_ += Hk * Dk;
++      v_ += Hv * Dv;
++      pf_g += vectorized_g ? (Hv * Dk) : Hv;
++      pf_b += Hv;
++    }
++    slc_sink[n * 128 + pf] = as_type<uint>(pf_acc);
++    return;
++  }
++
+   // state_in, state_out: [B, Hv, Dv, Dk]
+   auto i_state = state_in + (n * Dv + dv_idx) * Dk;
+   auto o_state = state_out + (n * Dv + dv_idx) * Dk;

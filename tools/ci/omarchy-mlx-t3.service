@@ -1,0 +1,19 @@
+[Unit]
+Description=Compile new omarchy-mlx main revisions on the Darkhorse T3 build pool
+
+[Service]
+Type=oneshot
+# The CI host provisions this directory with scripts/ci/darkhorse* and a
+# Python environment containing Darkhorse Crew. No GitHub token is needed.
+ExecStart=%h/.local/lib/omarchy-mlx-ci/bin/python %h/.local/lib/omarchy-mlx-ci/darkhorse_build.py --main
+Environment=PATH=%h/.local/lib/omarchy-mlx-ci/bin:/usr/bin:/bin
+Environment=GIT_TERMINAL_PROMPT=0 PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+StateDirectory=omarchy-mlx-ci
+Environment=HOME=%S/omarchy-mlx-ci XDG_DATA_HOME=%S/omarchy-mlx-ci
+ProtectHome=tmpfs
+BindReadOnlyPaths=%h/.local/lib/omarchy-mlx-ci
+BindPaths=%S/omarchy-mlx-ci
+PrivateTmp=yes
+NoNewPrivileges=yes
+TimeoutStartSec=30min
+Nice=10

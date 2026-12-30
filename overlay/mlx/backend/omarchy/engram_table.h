@@ -20,6 +20,7 @@
 
 #include "engram_hash.h"
 #include "trace.h"
+#include "env.h"
 
 // Host-side zero-VRAM Engram N-gram table path (lane wG5, HINT8-PC). This is
 // a copy/load path, not a tensor primitive: CPU code may copy and serve, and
@@ -111,7 +112,7 @@ class EngramTable {
       throw std::runtime_error("[omarchy] engram mmap failed: " + path);
     }
     // Random row access: keep the kernel from faulting neighbor pages.
-    if (::madvise(raw, len, MADV_RANDOM) != 0 && std::getenv("MLX_OMARCHY_DEBUG")) {
+    if (::madvise(raw, len, MADV_RANDOM) != 0 && omarchy::env_str("MLX_OMARCHY_DEBUG")) {
       std::fprintf(stderr, "[omarchy] engram madvise(MADV_RANDOM) failed on %s: %s\n",
                    path.c_str(), std::strerror(errno));
     }

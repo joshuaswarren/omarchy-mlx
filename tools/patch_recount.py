@@ -12,7 +12,7 @@ for path in sys.argv[1:]:
     out, i, added = [], 0, 0
     while i < len(lines):
         l = lines[i]
-        if l.startswith('--- '):
+        if l.startswith('--- ') and i + 1 < len(lines) and lines[i + 1].startswith('+++ '):
             added = 0
             out.append(l); i += 1; continue
         if l.startswith('+++ '):
@@ -22,9 +22,14 @@ for path in sys.argv[1:]:
             old_start = int(m.group(1))
             oc = nc = 0
             j = i + 1
-            while j < len(lines) and not lines[j].startswith(('@@ ', '--- ', '+++ ')):
+            while j < len(lines) and not (lines[j].startswith('@@ ')
+                    or (lines[j].startswith('--- ')
+                        and j + 1 < len(lines)
+                        and lines[j + 1].startswith('+++ '))):
                 c = lines[j][0]
-                if c == '+': nc += 1
+                if lines[j].startswith('\\'):
+                    pass  # no-newline marker: metadata, neither side
+                elif c == '+': nc += 1
                 elif c == '-': oc += 1
                 else: oc += 1; nc += 1
                 j += 1

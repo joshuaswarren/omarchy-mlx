@@ -37,7 +37,7 @@ import sys
 import time
 from pathlib import Path, PurePosixPath
 
-from . import budget, catalog
+from . import budget, catalog, warm_cache
 from . import _mlxlm_server as cap_shim
 
 GiB = 1024**3
@@ -222,6 +222,7 @@ class Resolved:
         self.local_path = local_path
         self.repo = repo
         self.revision = revision
+        self.snapshot: Path | None = None
         # named_explicitly is "the user named this target", not "a target
         # exists": the auto-pick path fills target with the chosen entry id
         # (the budget needs the id) but the user named nothing, so it must
@@ -321,11 +322,7 @@ def entry_estimate(entry: dict, ctx: int) -> budget.Estimate:
     entries (including entries with no serve block, which backend_for serves
     through mlx-lm) launch a prefill chunk, so they carry its scratch
     (issue #240); every other backend keeps the plain estimate."""
-    step = None
-    # An entry without a serve block is still served by mlx-lm when named
-    # explicitly (backend_for), so it carries the chunk too.
-    if (entry.get("serve") or {}).get("backend", "mlx-lm") == "mlx-lm":
-        step = budget.effective_prefill_step(budget.DEFAULT_PREFILL_STEP_TOKENS, ctx)
+    step = budget.entry_prefill_step(entry, ctx)
     return budget.estimate_required(entry["memory"], ctx, step, model_id=entry.get("id"))
 
 
@@ -428,7 +425,9 @@ def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
                weights_override: int | None, home: Path | None,
                prompt_cache_size: int = 0,
                prefill_step_tokens: int | None = None,
-               patterns: list[str] | None = None) -> tuple[list[str], budget.Admission | None, bool]:
+               patterns: list[str] | None = None, *,
+               decode_concurrency: int = 1,
+               prompt_concurrency: int = 1) -> tuple[list[str], budget.Admission | None, bool]:
     lines: list[str] = []
     est = None
     admission = None
@@ -454,10 +453,13 @@ def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
     if prefill_step < 1:
         raise budget.BudgetError("--prefill-step-size must be a positive number of tokens")
     if backend == "mlx-lm":
-        # A chunk can never exceed the request, and a request can never
-        # exceed the admitted context: sizing scratch at min(step,
-        # context) covers the largest chunk the backend can actually run.
-        prefill_step = budget.effective_prefill_step(prefill_step, context_tokens)
+        if not 1 <= prompt_concurrency <= decode_concurrency:
+            raise budget.BudgetError(
+                "require 1 <= --prompt-concurrency <= --decode-concurrency")
+        prefill_step = budget.effective_prefill_step(
+            prefill_step, context_tokens, prompt_concurrency)
+    elif (decode_concurrency, prompt_concurrency) != (1, 1):
+        raise budget.BudgetError("concurrency options apply only to the mlx-lm backend")
     est = budget.estimate_required(
         memory, context_tokens, prefill_step if backend == "mlx-lm" else None,
         model_id=resolved.target)
@@ -467,6 +469,8 @@ def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
             f"cover {context_tokens} tokens; use --context <= "
             f"{budget.DEFAULT_CONTEXT_TOKENS} or a catalog entry with KV facts"
         )
+    if decode_concurrency > 1 and not est.kv_known:
+        raise budget.BudgetError("--decode-concurrency above 1 needs KV-per-token facts")
     cache_extra = 0
     if backend == "mlx-lm" and prompt_cache_size > 0:
         # Retained prompt-cache entries hold their own KV (each <= the
@@ -486,38 +490,43 @@ def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
     lines.append(f"bind:         {host}:{port}")
     lines.append(f"context:      {context_tokens} tokens")
     lines.append(f"weights:      {est.peak_override and '(peak override) ' or ''}{est.weights / GiB:.2f} GiB")
+    active_extra = est.kv * (decode_concurrency - 1)
     if est.kv_known:
-        lines.append(f"kv cache:     {est.kv / GiB:.2f} GiB at {context_tokens} tokens")
+        lines.append(f"kv cache:     {(est.kv + active_extra) / GiB:.2f} GiB at "
+                     f"{context_tokens} tokens x {decode_concurrency} active slots")
     else:
         lines.append(f"kv cache:     UNKNOWN -> flat {budget.UNKNOWN_KV_MARGIN / GiB:.2f} GiB margin included")
     if cache_extra:
-        # hold the retained caches inside the estimate: raise the total and
-        # the visible margin by exactly the cache KV
-        est = budget.Estimate(est.weights, est.kv, est.kv_known,
-                              est.workspace + cache_extra, est.peak_override,
-                              est.total + cache_extra)
         lines.append(f"prompt cache: +{cache_extra / GiB:.2f} GiB "
                      f"({prompt_cache_size} retained entries x KV at "
                      f"{context_tokens} tokens)")
     if patterns:
         lines.append(f"download filter: {len(patterns)} pattern(s) from the "
                      "catalog entry (whole-repo download prevented)")
+    scratch = (budget.prefill_scratch_bytes(
+        prefill_step, context_tokens, model_id=resolved.target, memory=memory)
+        if backend == "mlx-lm" else 0)
+    scratch_extra = scratch * (prompt_concurrency - 1)
     label = "measured peak" if est.peak_override else "workspace margin, unmeasured estimate"
-    lines.append(f"margin:       {est.workspace / GiB:.2f} GiB ({label})")
+    lines.append(f"margin:       {(est.workspace + scratch_extra) / GiB:.2f} GiB ({label})")
     if backend == "mlx-lm":
-        lines.append(f"prefill:      {prefill_step} tokens/step "
-                     f"(scratch {budget.prefill_scratch_bytes(prefill_step, context_tokens) / (1024**2):.0f} MiB in margin)")
+        lines.append(f"prefill:      {prefill_step} tokens/step x {prompt_concurrency} "
+                     f"prompt slots (scratch {scratch * prompt_concurrency / (1024**2):.0f} MiB in margin)")
     disk_ok = True
     need = disk_need_bytes(resolved) if resolved.local_path is None else None
-    if need is not None:
+    if need is not None and resolved.snapshot is not None:
+        lines.append("disk:         complete snapshot cached; no download space needed")
+    elif need is not None:
         ok, free, where = budget.disk_check(need, hf_cache_dir())
         disk_ok = ok
         lines.append(f"disk:         need {need / GiB:.2f} GiB, {free / GiB:.2f} GiB free at {where}"
                      + ("" if ok else "  -> INSUFFICIENT"))
-    admission = budget.admit(est.total, home)
+    admission = budget.admit(est.total + active_extra + cache_extra + scratch_extra, home)
     lines.extend("mem:          " + stripped for stripped in (ln.strip() for ln in admission.lines))
-    lines.append("verdict:      " + ("FITS" if admission.fits and disk_ok else
-                                  "DOES NOT FIT — refusing (no swap/OOM gambles)"))
+    verdict = "FITS" if disk_ok else "insufficient free space for a new download"
+    if not admission.fits:
+        verdict = "DOES NOT FIT — refusing (no swap/OOM gambles)"
+    lines.append("verdict:      " + verdict)
     return lines, admission, disk_ok
 
 
@@ -716,10 +725,17 @@ def _import_huggingface_hub():
     return huggingface_hub
 
 
-def download_snapshot(resolved: Resolved, patterns: list[str] | None = None) -> Path:
+def download_client():
     hub = _import_huggingface_hub()
     if hub is None:
         raise budget.BudgetError("huggingface_hub is not installed in this environment")
+    if getattr(getattr(hub, "constants", None), "HF_HUB_OFFLINE", False) is True:
+        raise budget.BudgetError("Hugging Face Hub is offline and a complete model is not on disk")
+    return hub
+
+
+def download_snapshot(resolved: Resolved, patterns: list[str] | None = None) -> Path:
+    hub = download_client()
     return Path(
         hub.snapshot_download(repo_id=resolved.repo, revision=resolved.revision,
                               cache_dir=hf_cache_dir(),
@@ -744,7 +760,9 @@ def server_argv(backend: str, module: str | None, model_dir: Path, host: str,
                 port: int, context_tokens: int,
                 prompt_cache_size: int = 0,
                 prefill_step_tokens: int | None = None,
-                max_questions: int | None = None) -> list[str]:
+                max_questions: int | None = None, *,
+                decode_concurrency: int = 1,
+                prompt_concurrency: int = 1) -> list[str]:
     if backend == "mlx-lm":
         # Upstream --max-tokens is only a per-request default (client
         # overridable, verified in the 0.31.3 wheel), so the REAL total
@@ -752,22 +770,12 @@ def server_argv(backend: str, module: str | None, model_dir: Path, host: str,
         # enforced at tokenization). The flag remains as the default for
         # clients that omit max_tokens. --trust-remote-code exists on
         # this server; it is never passed.
-        # Aggregate bound: concurrency 1 means exactly one request's
-        # tokens are resident; prompt cache 0 means no retained KV caches
-        # -- so the aggregate equals the admitted context. A larger
-        # --prompt-cache-size re-enables caching at a documented
-        # (cache + 1) x context worst case.
-        # The --max-tokens DEFAULT is bounded to min(512, context): a
-        # client that omits max_tokens inherits it, and inheriting the
-        # full context would make the shim reject every nonempty prompt
-        # (prompt + default > context). The strict prompt+output cap in
-        # the shim still applies to every request.
         argv = [sys.executable, "-m", "mlx_omarchy_serve._mlxlm_server",
                 "--model", str(model_dir),
                 "--host", host, "--port", str(port),
                 "--max-tokens", str(min(512, context_tokens)),
-                "--decode-concurrency", "1",
-                "--prompt-concurrency", "1",
+                "--decode-concurrency", str(decode_concurrency),
+                "--prompt-concurrency", str(prompt_concurrency),
                 "--prompt-cache-size", str(prompt_cache_size),
                 # Pin the chunk size the admission budget sized its
                 # scratch for; without this mlx-lm defaults to 2048
@@ -776,7 +784,7 @@ def server_argv(backend: str, module: str | None, model_dir: Path, host: str,
                 "--prefill-step-size",
                 str(budget.effective_prefill_step(
                     prefill_step_tokens or budget.DEFAULT_PREFILL_STEP_TOKENS,
-                    context_tokens))]
+                    context_tokens, prompt_concurrency))]
         return argv
     if backend == "omlx":
         return [sys.executable, "-m", "omlx.server", "--model-dir", str(model_dir),
@@ -833,10 +841,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         p.add_argument("--weights-gib", type=parse_weights_gib, default=None, dest="weights_gib",
                        help="explicit checkpoint size in GiB for off-catalog/local models "
                             "(positive, finite; the FULL artifact)")
+        p.add_argument("--decode-concurrency", type=int, default=1,
+                       help="maximum active mlx-lm requests; one KV budget per slot")
+        p.add_argument("--prompt-concurrency", type=int, default=1,
+                       help="maximum mlx-lm prefill rows, no more than decode concurrency")
         p.add_argument("--prompt-cache-size", type=int, default=0,
-                       help="mlx-lm prompt cache entries; 0 (default) keeps the "
-                            "aggregate KV bound at the admitted context, N raises "
-                            "the worst case to (N+1) x context and is budgeted")
+                       help="retained mlx-lm prompt caches; budgeted in addition to active slots")
         p.add_argument("--prefill-step-size", type=int, default=None, dest="prefill_step_size",
                        help="tokens per mlx-lm prefill chunk; default 512. The admission "
                             "workspace sizes prefill scratch for the step the backend "
@@ -958,6 +968,7 @@ def do_plan(args, cat, home) -> tuple[Resolved, list[str], budget.Admission | No
         args.context,
     )
     backend, module = backend_for(resolved, args.server)
+    context = apply_vram_kv_cap(resolved, context, backend)
     if backend == "module":
         if not module:
             raise budget.BudgetError("module backend selected but no serve.module is set")
@@ -977,14 +988,65 @@ def do_plan(args, cat, home) -> tuple[Resolved, list[str], budget.Admission | No
             "--prompt-cache-size applies only to the mlx-lm backend"
         )
     patterns = download_patterns_for(resolved.entry)
+    # Only a cache miss needs room for a download. Reuse this local-only
+    # completeness check when serving so both decisions use the same snapshot.
+    if resolved.entry is not None:
+        resolved.snapshot = probe_snapshot(resolved, patterns)
     lines, admission, disk_ok = plan_lines(
         resolved, context, backend, module, args.host, args.port,
         args.weights_gib if args.weights_gib else None, home,
         prompt_cache_size=cache_size,
         prefill_step_tokens=getattr(args, "prefill_step_size", None),
         patterns=patterns,
+        decode_concurrency=args.decode_concurrency,
+        prompt_concurrency=args.prompt_concurrency,
     )
     return resolved, lines, admission, disk_ok, backend, module, context, patterns
+
+
+def apply_vram_kv_cap(resolved, context, backend) -> int:
+    """Clamp the served context to the device-local KV budget (G27).
+
+    On a discrete GPU the KV cache draws from the same VRAM heap the
+    inference weights occupy. A context whose KV would overrun the
+    remainder dies mid-decode with an allocation error; the cap keeps
+    every admitted request inside the heap instead. Applies to the
+    mlx-lm backend only (its server enforces the admitted context at
+    tokenization), and only when the wheel reports both the heap and the
+    card-resident weight counter — planning must keep working without a
+    GPU or an mlx import, so every missing input skips the cap loudly.
+    """
+    if backend != "mlx-lm" or resolved.entry is None or not context:
+        return context
+    kv_per_tok = (resolved.entry.get("memory") or {}).get(
+        "kv_bytes_per_token")
+    if not kv_per_tok:
+        return context
+    try:
+        import mlx.core as mx
+        di = mx.device_info()
+    except Exception:
+        warn(
+            "kv-budget: mlx/device_info unavailable; VRAM KV cap skipped "
+            "(heap UNKNOWN)")
+        return context
+    heap = di.get("device_local_memory")
+    weights = di.get("device_local_weight_memory")
+    if not di.get("unified_memory") and heap and weights is not None:
+        from .vram_kv import kv_context_cap
+        cap = kv_context_cap(int(heap), int(weights), int(kv_per_tok))
+        if cap is not None and cap < context:
+            warn(
+                f"kv-budget: clamping context {context} -> {cap} tokens to "
+                f"fit the device-local KV budget "
+                f"({int(heap) // (1 << 20)} MiB heap, "
+                f"{int(weights) // (1 << 20)} MiB card weights)")
+            return cap
+    elif not di.get("unified_memory"):
+        warn(
+            "kv-budget: device_local_weight_memory not reported by this "
+            "wheel; VRAM KV cap skipped (card weights UNKNOWN)")
+    return context
 
 
 def cmd_plan(args, cat, home) -> int:
@@ -1286,20 +1348,51 @@ def approve_download(lines: list[str], *, interactive: bool, assume_yes: bool,
     return answer.strip().lower() == "yes"
 
 
+def warm_cache_gate(resolved, admission, disk_ok: bool,
+                    home: Path) -> tuple[bool, list[str]]:
+    """Warm-cache eviction at a disk-side refusal (policy: docs/serve.md).
+
+    All-or-nothing (a doomed download deletes nothing), LRU first, the
+    target repo, every pin, and every repo a live reservation mentions
+    are protected; an unreadable reservation store fails closed (evict
+    nothing). Memory refusals and local-path serves never evict.
+    Returns (disk_ok_after, evicted repo ids).
+    """
+    if disk_ok or (admission is not None and not admission.fits):
+        return disk_ok, []
+    if resolved is None or resolved.local_path is not None:
+        return disk_ok, []
+    need = disk_need_bytes(resolved)
+    if need is None:
+        return disk_ok, []
+    protected = {resolved.repo} if resolved.repo else set()
+    try:
+        for res in budget.load_reservations(home).values():
+            note = res.get("note") or ""
+            protected.update(tok for tok in note.replace("CLI launch:", " ").split()
+                             if "/" in tok)
+    except budget.BudgetError:
+        return disk_ok, []  # cannot see who is resident: evict nothing
+    evicted = warm_cache.evict_lru(hf_cache_dir(create=False), need,
+                                   warm_cache.pins_path(home), protected=protected)
+    if not evicted:
+        return disk_ok, []
+    ok, free, where = budget.disk_check(need, hf_cache_dir(create=False))
+    print(f"warm-cache eviction: removed {len(evicted)} cached model(s) "
+          f"({', '.join(sorted(evicted))}); {free / GiB:.2f} GiB free now",
+          file=sys.stderr)
+    return ok, evicted
+
+
 def cmd_serve(args, cat, home) -> int:
     (resolved, lines, admission, disk_ok, backend, module, context,
      patterns) = do_plan(args, cat, home)
-    if (admission is not None and not admission.fits) or not disk_ok:
+    if admission is not None and not admission.fits:
         print("\n".join(lines), file=sys.stderr)
-        print("\nrefusing: does not fit (memory or disk); nothing was downloaded or started",
-              file=sys.stderr)
-        return 1
+        return fail("refusing: does not fit (memory or disk); nothing was downloaded or started", 1)
 
     interactive = sys.stdin.isatty()
-    if resolved.entry is not None and patterns is None and download_need_bytes(resolved):
-        warn(f"{resolved.entry['id']} declares no extension.download_patterns; "
-             "the WHOLE repo will download — ensure the disk budget covers it")
-    model_dir = probe_snapshot(resolved, patterns)
+    model_dir = resolved.snapshot if resolved.entry is not None else probe_snapshot(resolved, patterns)
     if model_dir is not None and resolved.local_path is not None \
             and backend == "mlx-lm" and not snapshot_complete(model_dir, patterns):
         return fail(
@@ -1329,14 +1422,37 @@ def cmd_serve(args, cat, home) -> int:
                             f"{resolved.repo}; refusing an un-pinned download", 1)
             resolved.revision = str(sha)
             lines.append(f"revision:     {sha} (resolved pre-approval)")
+        if resolved.entry is not None and patterns is None and download_need_bytes(resolved):
+            warn(f"{resolved.entry['id']} declares no extension.download_patterns; "
+                 "the WHOLE repo will download — ensure the disk budget covers it")
+        if not disk_ok:
+            lines.append("Approving this download may evict unpinned models from the warm cache.")
         if not approve_download(lines, interactive=interactive, assume_yes=args.yes,
                                 explicit_target=resolved.named_explicitly):
             return 1
-        model_dir = download_snapshot(resolved, patterns)
-        if not snapshot_complete(model_dir, patterns):
-            return fail("downloaded snapshot is incomplete (weights, configs, or "
-                        "declared files missing); refusing to launch", 3)
-        print(f"downloaded to {model_dir}")
+        # Another process may have finished the download or used the remaining
+        # space during approval. Evict only if the user saw the warning.
+        need = disk_need_bytes(resolved)
+        if need is not None:
+            model_dir = probe_snapshot(resolved, patterns)
+        if model_dir is None and need is not None and not budget.disk_check(need, hf_cache_dir())[0]:
+            if disk_ok:
+                return fail("free disk space fell during approval. Retry to review the new plan", 1)
+            try:
+                download_client()
+            except budget.BudgetError as exc:
+                return fail(str(exc), 1)
+            fits, _ = warm_cache_gate(resolved, admission, disk_ok, home)
+            if not fits:
+                pins = warm_cache.pins_path(home)
+                print(f"(keep a model warm by adding its repo id to {pins})", file=sys.stderr)
+                return fail("refusing: does not fit (memory or disk); nothing was downloaded or started", 1)
+        if model_dir is None:
+            model_dir = download_snapshot(resolved, patterns)
+            if not snapshot_complete(model_dir, patterns):
+                return fail("downloaded snapshot is incomplete (weights, configs, or "
+                            "declared files missing); refusing to launch", 3)
+            print(f"downloaded to {model_dir}")
     else:
         print("\n".join(lines))
     check_custom_code(model_dir)
@@ -1383,12 +1499,16 @@ def cmd_serve(args, cat, home) -> int:
     # kill), and the reservation is released ONLY once the child is
     # confirmed dead — otherwise it is retained (fail closed) so a future
     # admission cannot double-count the child's RAM.
+    cache_size = max(args.prompt_cache_size, 0)
     argv = server_argv(backend, module, model_dir, args.host, args.port, context,
-                       prompt_cache_size=max(int(getattr(args, "prompt_cache_size", 0) or 0), 0),
-                       prefill_step_tokens=getattr(args, "prefill_step_size", None))
+                       prompt_cache_size=cache_size,
+                       prefill_step_tokens=args.prefill_step_size,
+                       decode_concurrency=args.decode_concurrency,
+                       prompt_concurrency=args.prompt_concurrency)
     child_env = dict(os.environ)
     if backend == "mlx-lm":
         child_env[cap_shim.LIMIT_ENV] = str(context)
+        child_env[cap_shim.BOUNDED_BATCH_ENV] = str(int(args.decode_concurrency > 1 or cache_size > 0))
         trained = ((resolved.entry or {}).get("context") or {}).get("trained_tokens")
         if isinstance(trained, int):
             child_env[cap_shim.TRAINED_ENV] = str(trained)  # the trained horizon: warn-only, never a refusal

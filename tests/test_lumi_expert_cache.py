@@ -7,14 +7,17 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 
@@ -176,6 +179,230 @@ class TestAlignedExpertPack(unittest.TestCase):
             bad.validate()
 
 
+class TestSafetensorsExpertSource(unittest.TestCase):
+    def test_discovered_expert_must_fit_each_stacked_bank(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stem = "layers.0.feed_forward."
+            up = np.arange(24, dtype=np.uint8).reshape(3, 2, 4)
+            scales = np.arange(8, dtype=np.uint8).reshape(2, 2, 2)
+            down = np.full((3, 2, 4), 42, dtype=np.uint8)
+            down_scales = np.full((3, 2, 2), 127, dtype=np.uint8)
+            _write_safetensors(
+                root / "model.safetensors",
+                {
+                    stem + "up_proj": ("U8", up),
+                    # Reading expert 2 from this bank used to return the
+                    # first four bytes of down_proj without a short read.
+                    stem + "up_proj_scale": ("U8", scales),
+                    stem + "down_proj": ("U8", down),
+                    stem + "down_proj_scale": ("U8", down_scales),
+                },
+            )
+            bindings = lumi.discover_ergo_bindings(root, [0])
+            self.assertIn((0, 2), bindings)
+            source = lumi.SafetensorsExpertSource(root, bindings)
+
+            mock_reader = Mock(spec=lumi.mflashkv_io.ExpertReader)
+            error = r"expert 2 out of bounds for .*up_proj_scale shape \(2, 2, 2\)"
+            with self.assertRaisesRegex(ValueError, error):
+                source.read_size((0, 2))
+            with self.assertRaisesRegex(ValueError, error):
+                source.read_experts([(0, 1), (0, 2)], mock_reader)
+            mock_reader.read_slices.assert_not_called()
+
+            reader = lumi.mflashkv_io.ExpertReader(force_pread=True)
+            try:
+                (payload,) = source.read_experts([(0, 1)], reader)
+            finally:
+                reader.close()
+            self.assertEqual((payload.layer, payload.expert), (0, 1))
+            self.assertEqual(payload.nbytes, source.read_size((0, 1)))
+            np.testing.assert_array_equal(payload.banks["fc1.weight"], up[1].view(np.uint32))
+            np.testing.assert_array_equal(payload.banks["fc1.scales"], scales[1])
+            np.testing.assert_array_equal(payload.banks["fc2.weight"], down[1].view(np.uint32))
+            np.testing.assert_array_equal(payload.banks["fc2.scales"], down_scales[1])
+
+    def test_invalid_stacked_axis_is_rejected_before_io(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_safetensors(
+                root / "model.safetensors",
+                {
+                    "stack": ("U8", np.zeros((2, 4), dtype=np.uint8)),
+                    "scalar": ("U8", np.array(3, dtype=np.uint8)),
+                    "empty": ("U8", np.empty((0, 4), dtype=np.uint8)),
+                },
+            )
+            valid = lumi.ExpertTensorBinding("weight", "stack", stacked_axis0=True)
+            for name, expert in (("stack", -1), ("scalar", 1), ("empty", 1)):
+                with self.subTest(name=name, expert=expert):
+                    invalid = lumi.ExpertTensorBinding("weight", name, stacked_axis0=True)
+                    source = lumi.SafetensorsExpertSource(
+                        root, {(0, 0): (valid,), (0, expert): (invalid,)}
+                    )
+                    reader = Mock(spec=lumi.mflashkv_io.ExpertReader)
+                    with self.assertRaisesRegex(
+                        ValueError, rf"expert {expert} out of bounds for {name} shape"
+                    ):
+                        source.read_experts([(0, expert)], reader)
+                    reader.read_slices.assert_not_called()
+
+
+class TestDraftExpertIO(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.expected = _make_ergo_mxfp4_checkpoint(root, n_layers=2, n_experts=4)
+        pack = lumi.AlignedExpertPack.build_from_safetensors(
+            root, root / "pack", lumi.discover_ergo_bindings(root, [0, 1])
+        )
+        self.cache = lumi.InclusiveExpertCache(
+            pack, gpu_slots=2, host_slots=4, h2d_upload=_host_copy_uploader, force_pread=True
+        )
+        self.addCleanup(self.cache.close)
+        self.row = pack.row_bytes
+        self.routes = {1: [(0, 1)], 2: [(0, 2)], 3: [(0, 1), (0, 1)], 4: [(1, 1)]}
+
+    def policy(self, budget=1):
+        return lumi.DraftExpertPlanner(
+            self.cache, self.routes, bytes_per_token=4 * self.row, max_bytes=budget * self.row
+        )
+
+    def test_tree_prices_only_marginal_cold_keys_and_keeps_ancestors(self):
+        self.cache.fetch_experts(0, [2])
+        policy = self.policy()
+        tree = {(1,): .55, (2,): .45, (1, 3): .2, (1, 4): .3}
+        # The cheaper sibling goes first. A shared expert is free, but
+        # the same expert ID in another layer would exceed the byte budget.
+        self.assertEqual(policy.plan_tree(tree, max_nodes=3), [(2,), (1,), (1, 3)])
+        self.assertEqual(policy.plan_tree({(1,): .9, (1, 3): .8}, max_nodes=1), [(1,)])
+        with self.assertRaises(ValueError):
+            policy.plan_tree({(1, 2): .4}, max_nodes=1)
+
+    def test_cold_threshold_learns_only_from_attempted_tokens(self):
+        policy = self.policy()
+        for _ in range(3):
+            policy.record(3, 0)
+        self.assertEqual(policy.prefix([1, 2]), 0)
+        self.cache.fetch_experts(0, [1])
+        self.assertEqual(policy.prefix([1, 2]), 1)
+        self.assertEqual(self.policy(0).prefix([1, 4]), 1)
+        self.assertEqual(self.policy().prefix([]), 0)
+
+    def test_prefix_does_not_visit_tokens_after_a_rejected_proposal(self):
+        visited = []
+
+        class TrackedTokens(list):
+            def __iter__(self):
+                for token in super().__iter__():
+                    visited.append(token)
+                    yield token
+
+        self.cache.prefetch = Mock()
+        self.assertEqual(self.policy().prefix(TrackedTokens([1, 3, 4, 2])), 2)
+        self.assertEqual(visited, [1, 3, 4])
+        self.cache.prefetch.assert_called_once_with([(0, 1)])
+
+    def test_equal_gain_stops_and_successful_probes_raise_the_cutoff(self):
+        policy = self.policy()
+        self.assertEqual(policy.plan_tree({(1,): .25}, max_nodes=1), [])
+        self.assertEqual(policy.plan_tree({(1,): 0.0}, max_nodes=1), [])
+        self.assertEqual(policy.plan_tree({(1,): 1.0}, max_nodes=0), [])
+        # A two-token prefix has probability .5 * .5 until we observe a hit.
+        self.assertEqual(policy.prefix([9, 1]), 1)
+        policy.record(1, 1)
+        self.assertEqual(policy.prefix([9, 1]), 2)
+        with self.assertRaises(ValueError):
+            policy.record(1, 2)
+
+    def test_wrong_hint_cannot_evict_a_pinned_unified_row(self):
+        cache = lumi.InclusiveExpertCache(
+            self.cache.source, gpu_slots=1, host_slots=1, unified_memory=True,
+            h2d_upload=_host_copy_uploader, force_pread=True,
+        )
+        self.addCleanup(cache.close)
+        cache.fetch_experts(0, [1], keep_pinned=True)
+        self.assertIsNone(cache.prefetch([(1, 1)]))
+        self.assertEqual(cache.resident_gpu_keys(), [(0, 1)])
+        cache.release_experts(0, [1])
+        job = cache.prefetch([(1, 1)])
+        assert job is not None
+        job.result(timeout=2)
+        self.assertEqual(cache.resident_host_keys(), [(1, 1)])
+        cache.assert_invariants()
+        reread = cache.fetch_experts(0, [1])[1]
+        for name, arr in self.expected[0, 1].items():
+            np.testing.assert_array_equal(reread[name], arr)
+
+    def test_bad_policy_or_probability_fails_before_io(self):
+        for p in (-1, float("nan"), 1.1):
+            with self.assertRaises(ValueError):
+                self.policy().plan_tree({(1,): p}, max_nodes=1)
+        with self.assertRaises(ValueError):
+            self.policy(-1)
+        with self.assertRaises(ValueError):
+            lumi.DraftExpertPlanner(self.cache, {}, bytes_per_token=0, max_bytes=0)
+        lumi.DraftExpertPlanner(self.cache, {}, bytes_per_token=1, max_bytes=0)
+        with self.assertRaises(ValueError):
+            self.policy().plan_tree({(1,): .1, (1, 3): .2}, max_nodes=2)
+        with self.assertRaises(ValueError):
+            self.policy().plan_tree({(): 1.0}, max_nodes=1)
+        with self.assertRaises(ValueError):
+            self.policy().plan_tree({(1,): 1.0}, max_nodes=-1)
+        self.assertFalse(self.cache.resident_host_keys())
+
+    def test_nonblocking_prefetch_joined_by_demand_exactly_once(self):
+        started, release = threading.Event(), threading.Event()
+        read = self.cache._reader.read_slices
+        calls = []
+
+        def gated(wants):
+            calls.append(wants)
+            started.set()
+            if not release.wait(3):
+                raise TimeoutError("prefetch blocked the draft thread")
+            return read(wants)
+
+        self.cache._reader.read_slices = gated
+        try:
+            self.assertEqual(self.policy().prefix([1, 3, 4]), 2)
+            self.assertTrue(started.wait(2))
+            self.assertIsNone(self.cache.prefetch([(0, 1)]))
+            self.assertEqual(self.cache.resident_gpu_keys(), [])
+        finally:
+            release.set()
+        banks = self.cache.fetch_experts(0, [1])[1]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls[0]), 1)
+        for name, arr in self.expected[0, 1].items():
+            np.testing.assert_array_equal(banks[name], arr)
+        self.assertEqual(self.cache.stats.ssd_read_bytes, self.row)
+        self.cache.assert_invariants()
+
+    def test_hint_failure_retries_on_demand_without_poisoning_pins(self):
+        self.cache.fetch_experts(0, [0, 1], keep_pinned=True)
+        read = self.cache._reader.read_slices
+
+        def fail_read(wants):
+            raise OSError(f"read failed for {len(wants)} rows")
+
+        self.cache._reader.read_slices = fail_read
+        try:
+            job = self.cache.prefetch([(1, 2)])
+            assert job is not None
+            job.result(timeout=2)
+            with self.assertRaises(OSError):
+                self.cache.fetch_experts(1, [2])
+        finally:
+            self.cache._reader.read_slices = read
+            self.cache.release_experts(0, [0, 1])
+        self.assertEqual(self.cache.stats.prefetch_failures, 1)
+        self.assertIn(2, self.cache.fetch_experts(1, [2]))
+        self.cache.assert_invariants()
+
+
 class TestInclusiveCacheAndAnchors(unittest.TestCase):
     def test_inclusion_invariant_and_metadata_only_gpu_eviction(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -268,6 +495,129 @@ class TestInclusiveCacheAndAnchors(unittest.TestCase):
             finally:
                 anchored.close()
                 flat.close()
+
+    def test_live_anchor_maps_match_per_eviction_rescan(self):
+        # The maintained anchor maps must pick exactly the same victims as the
+        # O(layers x cache) rescan they replace: twin caches run identical
+        # traffic and must stay byte-for-byte identical, counters included.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            dst = Path(tmp) / "pack"
+            src.mkdir()
+            _make_ergo_mxfp4_checkpoint(src, n_layers=4, n_experts=16)
+            pack = lumi.AlignedExpertPack.build_from_safetensors(
+                src, dst, lumi.discover_ergo_bindings(src, [0, 1, 2, 3])
+            )
+
+            def make_cache(*, rescan: bool, apl: int = 1):
+                c = lumi.InclusiveExpertCache(
+                    pack, gpu_slots=6, host_slots=18, anchor_per_layer=apl,
+                    h2d_upload=_host_copy_uploader,
+                )
+                if rescan:
+                    def protected(self, table):
+                        return {
+                            a for layer in {k[0] for k in table}
+                            for a in (self._scan_layer_anchor_locked(layer, table),)
+                            if a is not None
+                        }
+                    c._protected_anchors_locked = types.MethodType(protected, c)
+                return c
+
+            rng = random.Random(7)
+            hot = {layer: list(range(4)) for layer in range(4)}
+            script = []
+            for _ in range(160):
+                layer = rng.randrange(4)
+                if rng.random() < 0.2:
+                    hot[layer].pop(0)
+                    hot[layer].append(rng.randrange(16))
+                picked = [rng.choice(hot[layer]) for _ in range(rng.randrange(1, 5))]
+                script.append((layer, picked))
+
+            def drive(c):
+                drng = random.Random(11)  # same hint sequence on both arms
+                outs = []
+                for layer, experts in script:
+                    outs.append(c.fetch_experts(layer, experts))
+                    if drng.random() < 0.3:
+                        fut = c.prefetch([(layer, drng.randrange(16))])
+                        if fut is not None:
+                            fut.result()  # join so the hint order is deterministic
+                return outs
+
+            results = {}
+            for tag in ("live", "rescan"):
+                c = make_cache(rescan=(tag == "rescan"))
+                try:
+                    outs = drive(c)
+                    c.assert_invariants()
+                    results[tag] = (
+                        outs,
+                        c.resident_gpu_keys(),
+                        c.resident_host_keys(),
+                        c.stats,
+                    )
+                finally:
+                    c.close()
+            for (a_out, a_gpu, a_host, a_stats), (b_out, b_gpu, b_host, b_stats) in (
+                (results["live"], results["rescan"]),
+            ):
+                self.assertEqual(a_gpu, b_gpu)
+                self.assertEqual(a_host, b_host)
+                for field in (
+                    "gpu_hits", "host_hits", "ssd_misses", "gpu_evictions",
+                    "host_evictions", "anchor_protections",
+                ):
+                    self.assertEqual(getattr(a_stats, field), getattr(b_stats, field), field)
+                for oa, ob in zip(a_out, b_out):
+                    self.assertEqual(sorted(oa), sorted(ob))
+                    for e in oa:
+                        for bank in oa[e]:
+                            np.testing.assert_array_equal(oa[e][bank], ob[e][bank])
+
+            # Edge twin: anchor_per_layer=0 must stay a pure LRU — inserts may
+            # not fabricate anchors the rescan arm never had.
+            edge = {}
+            for tag in ("live", "rescan"):
+                c = make_cache(rescan=(tag == "rescan"), apl=0)
+                try:
+                    drive(c)
+                    c.assert_invariants()
+                    edge[tag] = (c.resident_gpu_keys(), c.resident_host_keys())
+                finally:
+                    c.close()
+            self.assertEqual(edge["live"], edge["rescan"])
+
+    def test_prefetch_before_first_access_still_gets_anchor_protection(self):
+        # A layer's first access is when its already-prefetched members first
+        # become anchor-eligible — the rescan this replaced protected the best
+        # of them at the next eviction, and the live maps must too.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            dst = Path(tmp) / "pack"
+            src.mkdir()
+            _make_ergo_mxfp4_checkpoint(src, n_layers=4, n_experts=16)
+            pack = lumi.AlignedExpertPack.build_from_safetensors(
+                src, dst, lumi.discover_ergo_bindings(src, [0, 1, 2, 3])
+            )
+            cache = lumi.InclusiveExpertCache(
+                pack, gpu_slots=4, host_slots=5, anchor_per_layer=1,
+                h2d_upload=_host_copy_uploader,
+            )
+            try:
+                job = cache.prefetch([(3, 7), (3, 2), (3, 3)])
+                job.result()
+                cache.fetch_experts(2, [4, 1])
+                cache.fetch_experts(3, [1])
+                host = cache.resident_host_keys()
+                # Tied scores resolve to the oldest member, as the rescan did:
+                # (3, 7) stays protected, (3, 2) is the LRU victim.
+                self.assertIn((3, 7), host)
+                self.assertNotIn((3, 2), host)
+                cache.assert_invariants()
+            finally:
+                cache.close()
 
     def test_no_speculative_prefetch_only_requested_experts_read(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -720,3 +1070,51 @@ print("ok")
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestWaveGroupingArgsort(unittest.TestCase):
+    """The one-pass argsort wave grouping matches the unique()+isin() pair
+    exactly — same waves, same ascending flat positions — on shapes the
+    scheduler sees in practice."""
+
+    def _old_plan(self, idx, wave_size):
+        unique = [int(e) for e in np.unique(idx)]
+        waves = [unique[i : i + wave_size] for i in range(0, len(unique), wave_size)]
+        positions = []
+        for wave in waves:
+            mask = np.isin(idx, wave)
+            positions.append(np.nonzero(mask)[0])
+        return waves, positions
+
+    def test_parity_random_route_tables(self):
+        rng = np.random.default_rng(0)
+        for _ in range(120):
+            span = int(rng.integers(1, 200))
+            n = int(rng.integers(1, 4000))
+            idx = rng.integers(0, span, size=n)
+            wave_size = int(rng.integers(1, 20))
+            store = object.__new__(lumi.WavePrefillScheduler)
+            store.wave_size = wave_size
+            got_waves, got_pos = store._plan_waves_with_positions(idx)
+            exp_waves, exp_pos = self._old_plan(idx, wave_size)
+            self.assertEqual(got_waves, exp_waves)
+            self.assertEqual(len(got_pos), len(exp_pos))
+            for got, exp in zip(got_pos, exp_pos):
+                self.assertTrue(np.array_equal(got, exp))
+
+    def test_routed_subset_and_empty(self):
+        store = object.__new__(lumi.WavePrefillScheduler)
+        store.wave_size = 2
+        # Experts 6..9 unrouted (the overlap-test shape).
+        idx = np.array([5, 0, 1, 4, 2, 3, 0, 2, 4, 5, 3, 1], dtype=np.int64)
+        waves, positions = store._plan_waves_with_positions(idx)
+        exp_waves, exp_pos = self._old_plan(idx, 2)
+        self.assertEqual(waves, exp_waves)
+        for got, exp in zip(positions, exp_pos):
+            self.assertTrue(np.array_equal(got, exp))
+        self.assertEqual(store.plan_waves(idx), exp_waves)
+        # Empty input yields no waves, like np.unique on an empty array.
+        empty = np.array([], dtype=np.int64)
+        self.assertEqual(store.plan_waves(empty), [])
+        waves, positions = store._plan_waves_with_positions(empty)
+        self.assertEqual((waves, positions), ([], []))

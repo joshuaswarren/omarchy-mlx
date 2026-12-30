@@ -1,0 +1,3 @@
+$ env MLX_OMARCHY_MULTI_R2S16=0 MLX_OMARCHY_Q4_UPFRONT=0 MLX_OMARCHY_QMM_FAST_ONLY=1 flock -w 600 /tmp/m2-gpu.lock ~/venvs/r29-cand/bin/python check-qmm-multi-3w-r2s19-exact.py
+off gx=384 x24; on gx=162 x24; elements=147456 bit_diffs=0
+PASS

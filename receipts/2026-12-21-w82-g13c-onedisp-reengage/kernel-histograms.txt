@@ -1,0 +1,14 @@
+== arm A
+   3024 DISPATCH kernel=832
+   1512 DISPATCH kernel=835
+   1512 DISPATCH kernel=814
+   1440 DISPATCH kernel=804
+    494 DISPATCH kernel=842
+    358 DISPATCH kernel=1128
+== arm B
+   3024 DISPATCH kernel=832
+   3024 DISPATCH kernel=776
+   1512 DISPATCH kernel=835
+   1512 DISPATCH kernel=814
+   1512 DISPATCH kernel=664
+    494 DISPATCH kernel=842

@@ -36,6 +36,15 @@
 //   aux_offset    = svh element offset (uint16, any parity)
 //   aux_size      = x element offset (float elements)
 //   output_offset = out element offset (float elements)
+//
+// -DEXL3_KSLAB=1 builds the K-slab variant (exl3_kslab.h). One dispatch
+// covers input blocks [shape[2], shape[3]) and the per-lane accumulators
+// travel between dispatches in binding 5, before any cross-lane reduction,
+// so the additions happen in the single-pass order and the output bits are
+// the same:
+//   flags bit 0   = resume from the stored accumulators (not the first slab)
+//   flags bit 1   = store the accumulators and stop (not the last slab)
+//   g_acc layout  = [out block][invocation][row][col 0/1], float
 
 layout(local_size_x = 256) in;
 
@@ -54,6 +63,11 @@ layout(std430, set = 0, binding = 3) readonly buffer Svh {
 layout(std430, set = 0, binding = 4) writeonly buffer Out {
   float g_out[];
 };
+#ifdef EXL3_KSLAB
+layout(std430, set = 0, binding = 5) buffer Acc {
+  float g_acc[];
+};
+#endif
 
 layout(push_constant) uniform Params {
   uint count;
@@ -232,7 +246,18 @@ void main() {
     acc1[m] = 0.0f;
   }
 
+#ifdef EXL3_KSLAB
+  uint acc_base = (cb * 256u + warp * 32u + lane) * m_rows * 2u;
+  if ((params.flags & 1u) != 0u) {
+    for (uint m = 0u; m < m_rows; ++m) {
+      acc0[m] = g_acc[acc_base + m * 2u];
+      acc1[m] = g_acc[acc_base + m * 2u + 1u];
+    }
+  }
+  for (uint rb = params.shape[2]; rb < params.shape[3]; ++rb) {
+#else
   for (uint rb = 0u; rb < in_blocks; ++rb) {
+#endif
     // t[m][k] = fwht128(x[m] * suh) over this input block; warp r owns
     // row r (< m_rows). Divergence is fine: lanes of warps >= m_rows
     // skip, the barrier keeps them with the group.
@@ -300,6 +325,16 @@ void main() {
     }
     barrier();
   }
+
+#ifdef EXL3_KSLAB
+  if ((params.flags & 2u) != 0u) {
+    for (uint m = 0u; m < m_rows; ++m) {
+      g_acc[acc_base + m * 2u] = acc0[m];
+      g_acc[acc_base + m * 2u + 1u] = acc1[m];
+    }
+    return;
+  }
+#endif
 
   // Row-quad reduce: lanes (lane&3) hold different row parts of the same
   // two columns; xor-shuffle 1,2 completes the column dots.

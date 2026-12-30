@@ -31,6 +31,8 @@
 #include <utility>
 #include <vector>
 
+#include "env.h"
+
 namespace mlx::core::omarchy {
 
 // One tracked buffer byte-range (start saturates at the address space; see
@@ -482,7 +484,7 @@ void wave_levels_into(
 // any part. Lives here, not device.h: the kvarn-k4v2 G14C parity gate
 // pins device.h's digest, and this predicate must not churn it. Pure.
 inline bool boundary_head_barrier_part(const std::string& device_name) {
-  if (const char* env = std::getenv("MLX_OMARCHY_HEAD_BARRIER")) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_HEAD_BARRIER")) {
     return env[0] != '\0' && std::strcmp(env, "0") != 0;
   }
   return device_name.find("G18G") != std::string::npos;

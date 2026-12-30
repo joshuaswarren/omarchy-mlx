@@ -1,0 +1,7 @@
+start 2026-12-27T02:41:59Z
+cand-default rc=139 
+cand-kvdirect0 rc=0 mlx 0.34.0.dev202612270142+2ba053cd venv/lib/python3.14/site-packages/mlx/core.cpython-314-aarch64-linux-gnu.so ids 3362b5c022afaf44 
+base-default rc=139 
+base-kvdirect0 rc=0 mlx 0.34.0.dev202612270233+fa3648a base/mlx/core.cpython-314-aarch64-linux-gnu.so ids 3362b5c022afaf44 
+end 2026-12-27T02:42:11Z
+GPU-TIMEOUTS after=0 delta=0

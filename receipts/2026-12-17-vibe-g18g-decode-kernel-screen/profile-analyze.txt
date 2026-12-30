@@ -1,0 +1,14 @@
+== profile <remote-profile>.jsonl
+   device=Apple M6 (G18G B1) period=1.0ns valid_bits=0 timing=dt1
+   wheel=0.32.4.dev202612170816+diag.d826c74 tag=diag.d826c74
+   calibrated floor=125ns (32 lone-submit samples)
+   dispatches=0 submissions=73 joins=1
+   phases=['load_start', 'load_done', 'prefill_start', 'prefill_done', 'decode_start', 'tok', 'decode_done']
+
+== host-side costs (instrumented)
+   join wait    n=1 total=6.0us p50=6.0us p90=6.0us max=6.0us
+   join inval   n=1 total=42ns p50=42ns max=42ns
+   submit()     n=73 total=7006.536ms p50=37.885ms max=584.396ms
+
+== dispatches per submission (in submit order)
+   [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]

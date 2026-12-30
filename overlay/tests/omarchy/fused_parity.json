@@ -1,6 +1,16 @@
 {
-  "fused_kernel_pattern": "Fused|Fold|Online|RopeNorm|ResNorm|AddRmsNorm|AddLayerNorm|AddNorm|Epi|Outgate|TopK|Topk|Router|Swiglu|Combine|Chain|Pair|QmmVecQ4Multi(?!Token)|MatmulVecMulti",
+  "fused_kernel_pattern": "Fused|Fold|Online|RopeNorm|ResNorm|AddRmsNorm|AddLayerNorm|AddNorm|NormSandwich|Epi|Outgate|TopK|Topk|Router|Swiglu|Combine|Chain|Pair|QmmVecQ4Multi(?!Token)|MatmulVecMulti",
   "gates": {
+    "round-f16": {
+      "binary": "omarchy_f16_rne_tests",
+      "case": "strided float32 -> float16 astype on the GPU rounds to nearest even",
+      "kernels": ["CastF32F16", "CastIntW4W2"]
+    },
+    "round-bf16": {
+      "binary": "omarchy_f16_rne_tests",
+      "case": "float32 -> bfloat16 GPU stores round to nearest even",
+      "kernels": ["CastF32BF16", "CastIntW4W2"]
+    },
     "swiglu-bf16": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager bf16 swiglu is bit-exact and one dispatch",
@@ -58,6 +68,28 @@
         "FastRopeNormBF16W128"
       ]
     },
+    "norm-add-norm": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "norm+add(+norm) fold matches the separate kernels bit-exactly",
+      "kernels": [
+        "NormAddBF16",
+        "NormAddNormBF16"
+      ]
+    },
+    "rms-norm-sandwich": {
+      "binary": "omarchy_fast_ops_tests",
+      "case": "rms_norm_sandwich is bit-exact against the composed norms",
+      "kernels": [
+        "RmsNormSandwichBF16"
+      ]
+    },
+    "rope-norm-llama-projection": {
+      "binary": "omarchy_fast_ops_tests",
+      "case": "fused rope_rms_norm matches composed at the Llama projection shape",
+      "kernels": [
+        "FastRopeNormBF16W128"
+      ]
+    },
     "gemv-rope-epi": {
       "binary": "omarchy_fused_chain_tests",
       "case": "rope-epi member tail is bit-exact across rows and heads",
@@ -100,6 +132,20 @@
         "QmmVecQ4MultiSubgroupBF16R2S19W2Fast3w"
       ]
     },
+    "gemv-3w-r1s8-sibling": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv group r1s8 fast3w sibling is bit-exact",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R1S8W2Fast3w"
+      ]
+    },
+    "gemv-3w-r2s4-sibling": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 decode gemv group r2s4 fast3w sibling is bit-exact",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R2S4W2Fast3w"
+      ]
+    },
     "resnorm-r2s19-vec-sibling": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exact at width 2048",
@@ -126,6 +172,48 @@
       "case": "InklingMoeRouterFusedBatch4 matches split Scores+TopK bitwise for N=2..4",
       "kernels": [
         "InklingMoeRouterFusedBatch4Vec4Sg32F32"
+      ]
+    },
+    "q4-top1-merge": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "Q4 top1 merge returns bit-exact tokens across partial groups",
+      "kernels": [
+        "QmmVecQ4Top1Merge"
+      ]
+    },
+    "q4-gather-moe-epi": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "q4 gather_qmm moe epilogue fold is bit-exact",
+      "kernels": [
+        "GatherQmmQ4W2R2S4MoeEpiBF16"
+      ]
+    },
+    "q4-qkv-cache-in-place": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "q4 qkv projections store the k/v rows into owned caches in place",
+      "kernels": [
+        "QmmVecQ4MultiSubgroupBF16R2S16"
+      ]
+    },
+    "q4-projection-hc-inject": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "q4 output projection folds hc_inject on the plain column",
+      "kernels": [
+        "QmmVecQ4WordSubgroupBF16B1HcInjectEpi"
+      ]
+    },
+    "q4-projection-hc-inject-fast": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "q4 output projection folds hc_inject on the r2s4w2 fast column",
+      "kernels": [
+        "QmmVecQ4WordSubgroupBF16R2S4W2FastB1HcInjectEpi"
+      ]
+    },
+    "qwen4-router-fused-topk": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "qwen4 fused bf16 router topk fold is bit-exact",
+      "kernels": [
+        "Qwen4RouterFusedTopkRenormBF16"
       ]
     },
     "moe-combine-conv-res": {
@@ -283,6 +371,13 @@
       },
       "kernels": []
     },
+    "q4-geglu-clipped-gate-up": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "eager q4 clipped GeGLU gate-up is bit-exact in one dispatch",
+      "kernels": [
+        "QmmVecQ4SwigluBF16R2S8W2"
+      ]
+    },
     "swiglu-r2s19-w2pipe-p2": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager q4 decode gemv swiglu r2s19 pipelined p2 variant is bit-exact",
@@ -353,7 +448,7 @@
       "token_parity_receipt": "receipts/2026-12-13-kvarn-k4v2-sdpa-parity.md"
     }
   },
-  "unverified_cap": 152,
+  "unverified_cap": 151,
   "unverified": [
     "ArgReduceCombine",
     "ErgoMoeCombineBF16",
@@ -457,7 +552,6 @@
     "QmmVecQ4SwigluBF16R2S16W2Fast",
     "QmmVecQ4SwigluBF16R2S19W2Fast",
     "QmmVecQ4SwigluBF16R2S32W2Fast",
-    "QmmVecQ4SwigluBF16R2S8W2",
     "QmmVecQ4SwigluBF16R2S8W2Fast",
     "Qwen4RouterScoresF32",
     "ReduceRowCombineBF16",

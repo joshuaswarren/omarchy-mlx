@@ -1,0 +1,27 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -708,6 +708,12 @@
+         current_sampling = None
+         current_tokenizer = None
+         current_model_key = None
++        # The stock zero-entry cache discards every insert. Custom caches
++        # can still use segment checkpoints even with no in-memory slots.
++        capture_segments = (
++            type(self.prompt_cache) is not LRUPromptCache
++            or self.prompt_cache.max_size != 0
++        )
+         batch_generator = None
+         drain_batch = False
+         batch_results = {}
+@@ -890,9 +896,9 @@
+                         if r.end_of_segment
+                         and not r.end_of_prompt
+                         and batch_results[r.uid]["segment_types"]
+-                    ]
++                    ] if capture_segments else []
+                     try:
+-                        caches = batch_generator.extract_cache(eos_ids)
++                        caches = batch_generator.extract_cache(eos_ids) if eos_ids else {}
+                     except Exception as error:
+                         self._fail_batch(
+                             batch_generator, batch_results, type(error).__name__

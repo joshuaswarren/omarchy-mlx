@@ -1,0 +1,11 @@
+mx.metal.device_info is deprecated and will be removed in a future version. Use mx.device_info instead.
+uclamp: uclamp_min=1024
+provenance: mlx-omarchy 0.33.0.dev202612210520+1e405cff4 mx=0.33.0.dev202612210520+1e405cff4 verified=match harness=2a2fe1b45 core.cpython-312-aarch64-linux-gnu.so=sha256:0395335116d423bf libmlx.so=sha256:ddcd03c187935718
+decode 68.23 tok/s over 127 tokens (128 requested, EOS suppressed)
+defer_tokens 0
+prefill 0.177s (reported separately, excluded from decode)
+prompt_tokens 23
+decode mean per-token 14.7 ms
+mtp from_draft 8
+generated_ids sha256:e6a752177f4651cd n=128 first=200001,200008,371 last=8,196977,18
+{"decode_tps": 68.229, "defer_tokens": "0", "device": "Apple M5 Max (G17C B1)", "engine": "bench_decode", "generated": 128, "ids_first": [200001, 200008, 371], "ids_last": [8, 196977, 18], "ids_sha256_16": "e6a752177f4651cd", "mtp_from_draft": 8, "prefill_s": 0.176965, "prefill_tps": 129.969, "prompt_tokens": 23}

@@ -1,0 +1,684 @@
+{
+  "schema": 1,
+  "description": "Metal/Vulkan quantization kernel dispatch parity. One row per served weight format (affine Q4, affine Q8, dense BF16), weight layout and row class. `metal` is the dispatch class the pinned Metal backend picks for that operand class (decode: one row; prefill: many rows); `vulkan` is the ComputeKernel family the Omarchy backend must dispatch for the same operands. The classes must agree: a row that Metal runs as a vector kernel never becomes a dense matmul or a dequantize-then-matmul pair on Vulkan. scripts/ci/quant_dispatch_parity.py enforces the table; docs/parity-contract.md section 9.",
+  "binary": "omarchy_quant_dispatch_parity_tests",
+  "runner": "lavapipe",
+  "shapes": {
+    "k": 128,
+    "n": 128,
+    "decode_m": 1,
+    "prefill_m": 64
+  },
+  "classes": {
+    "_comment": "A ComputeKernel belongs to a class when its enum name starts with one of the class's prefixes. Every row's `require` must match at least one declared kernel of its class, so a vector row can never be satisfied by a matrix-family kernel or the reverse.",
+    "vector": {
+      "prefixes": [
+        "QmmVec",
+        "MatmulVec"
+      ]
+    },
+    "matrix": {
+      "prefixes": [
+        "QmmPrefill",
+        "QmmTile",
+        "Matmul"
+      ]
+    }
+  },
+  "matrix": {
+    "dtypes": [
+      "bf16"
+    ],
+    "affine_bits": [
+      4,
+      8
+    ],
+    "transposed_group_sizes": [
+      32,
+      64,
+      128
+    ],
+    "non_transposed_group_sizes": [
+      64
+    ],
+    "m_classes": [
+      "decode",
+      "prefill"
+    ],
+    "dense": true
+  },
+  "admission": {
+    "affine_bits": [
+      2,
+      3,
+      4,
+      5,
+      6,
+      8
+    ],
+    "affine_group_sizes": [
+      32,
+      64,
+      128
+    ]
+  },
+  "rules": {
+    "_comment": "Static invariants every row satisfies: affine rows forbid ^Matmul (a quantized matmul never becomes a dense matmul after dequantization), dense rows forbid ^Qmm, and each require/forbid regex names at least one declared ComputeKernel.",
+    "known_gaps": "A row in known_gaps is a Metal/Vulkan divergence measured when the gate was added: the run accepts exactly the recorded failure (the recorded dispatch for a dispatch gap, a failed numerics bound plus the recorded dispatch for a numerics gap) and reports it as a known gap. A gap row that passes outright fails the run (remove the gap: the list only shrinks), and so does one that fails any other way. known_gaps_cap bounds the list; adding a gap means raising the cap in the same diff."
+  },
+  "known_gaps": [
+    {
+      "id": "q4-g64-n-prefill",
+      "since": "2026-12-21",
+      "kind": "dispatch",
+      "dispatched": [
+        "^DequantQ4",
+        "^MatmulBF16$"
+      ],
+      "note": "Metal runs a native qmm kernel for M >= 4; the Omarchy backend dequantizes the weight (DequantQ4BF16V) and runs the dense MatmulBF16."
+    },
+    {
+      "id": "q8-g64-n-prefill",
+      "since": "2026-12-21",
+      "kind": "dispatch",
+      "dispatched": [
+        "^DequantBF16$",
+        "^MatmulBF16$"
+      ],
+      "note": "Metal runs a native qmm kernel for M >= 4; the Omarchy backend dequantizes the weight (DequantBF16) and runs the dense MatmulBF16."
+    },
+    {
+      "id": "q4-g64-n-decode",
+      "since": "2026-12-21",
+      "kind": "numerics",
+      "dispatched": [
+        "^QmmVecSubgroupBF16$"
+      ],
+      "note": "QmmVecSubgroupBF16 returns values outside the bf16 envelope for one row against a non-transposed affine Q4 weight (max_diff 27.6 against a 0.24 bound on lavapipe, Mesa 22.3.6); the M = 64 composition of the same operands is inside the envelope."
+    },
+    {
+      "id": "q8-g64-n-decode",
+      "since": "2026-12-21",
+      "kind": "numerics",
+      "dispatched": [
+        "^QmmVecSubgroupBF16$"
+      ],
+      "note": "QmmVecSubgroupBF16 returns values outside the bf16 envelope for one row against a non-transposed affine Q8 weight (max_diff 28.9 against a 0.24 bound on lavapipe, Mesa 22.3.6); the M = 64 composition of the same operands is inside the envelope."
+    },
+    {
+      "id": "bf16-t-decode",
+      "since": "2026-12-21",
+      "kind": "numerics",
+      "dispatched": [
+        "^MatmulVecBF16$"
+      ],
+      "note": "MatmulVecBF16 returns values outside the bf16 envelope for one row against a transposed dense bf16 weight (max_diff 24.5 against a 0.24 bound on lavapipe, Mesa 22.3.6); MatmulBF16 and MatmulBf16Fma on the same operands are inside the envelope."
+    }
+  ],
+  "known_gaps_cap": 5,
+  "metal": {
+    "lock": "mlx.lock",
+    "sources": {
+      "quantized": "mlx/backend/metal/quantized.cpp",
+      "dense": "mlx/backend/metal/matmul.cpp",
+      "ops": "mlx/ops.cpp"
+    },
+    "quantized_eval_gpu": {
+      "source": "quantized",
+      "function": "QuantizedMatmul::eval_gpu",
+      "ordered": [
+        {
+          "what": "transposed weights go to dispatch_qmm_t",
+          "pattern": "if \\(transpose_\\) \\{\\s*dispatch_qmm_t\\("
+        },
+        {
+          "what": "M >= 4 is a matrix-matrix product (qmm)",
+          "pattern": "if \\(M >= 4\\) \\{\\s*qmm\\("
+        },
+        {
+          "what": "small K runs qvm",
+          "pattern": "if \\(K < 1024\\) \\{\\s*qvm\\("
+        },
+        {
+          "what": "large K runs qvm_splitk",
+          "pattern": "qvm_splitk\\("
+        }
+      ]
+    },
+    "dispatch_qmm_t": {
+      "source": "quantized",
+      "function": "dispatch_qmm_t",
+      "ordered": [
+        {
+          "what": "few rows, large N/K: qmv_mma",
+          "pattern": "(?<![A-Za-z0-9_])qmv_mma\\("
+        },
+        {
+          "what": "affine int8 MMA: qmm_int_nax",
+          "pattern": "(?<![A-Za-z0-9_])qmm_int_nax\\("
+        },
+        {
+          "what": "mid rows: qmm_splitk_nax",
+          "pattern": "(?<![A-Za-z0-9_])qmm_splitk_nax\\("
+        },
+        {
+          "what": "matrix rows, non-batched: qmm_splitk",
+          "pattern": "(?<![A-Za-z0-9_])qmm_splitk\\("
+        },
+        {
+          "what": "matrix rows, batched: qmm",
+          "pattern": "(?<![A-Za-z0-9_])qmm\\("
+        },
+        {
+          "what": "single-row decode: dispatch_qmv",
+          "pattern": "(?<![A-Za-z0-9_])dispatch_qmv\\("
+        }
+      ]
+    },
+    "vector_kernel_names": {
+      "source": "quantized",
+      "anchors": [
+        {
+          "what": "the qmv family is named by mode, fast alignment, dtype, group size and bits",
+          "pattern": "mode \\+ \\(fast \\? \"_qmv_fast_\" : \"_qmv_\"\\),\\s*type_string,\\s*\"_gs_\",\\s*group_size,\\s*\"_b_\",\\s*bits,"
+        }
+      ]
+    },
+    "dense_eval_gpu": {
+      "source": "dense",
+      "function": "Matmul::eval_gpu",
+      "ordered": [
+        {
+          "what": "M == N == 1: dot_product",
+          "pattern": "(?<![A-Za-z0-9_])dot_product\\("
+        },
+        {
+          "what": "few rows against a transposed matrix: gemv_wide",
+          "pattern": "(?<![A-Za-z0-9_])gemv_wide\\("
+        },
+        {
+          "what": "min(M, N) == 1 routes to gemv",
+          "pattern": "std::min\\(M, N\\) == 1\\) \\{\\s*return gemv\\("
+        },
+        {
+          "what": "everything else is a GEMM",
+          "pattern": "(?<![A-Za-z0-9_])steel_matmul\\("
+        }
+      ]
+    }
+  },
+  "omarchy": {
+    "enum_source": "overlay/mlx/backend/omarchy/compute.h",
+    "prepared_enum_source": "mlx/backend/omarchy/compute.h",
+    "backend_dir": "overlay/mlx/backend/omarchy",
+    "quantized_eval_function": "QuantizedMatmul::eval_gpu"
+  },
+  "rows": [
+    {
+      "id": "q4-g32-t-decode",
+      "case": "quant dispatch parity: affine q4 g32 transposed decode bf16",
+      "kind": "affine",
+      "bits": 4,
+      "group_size": 32,
+      "transpose": true,
+      "m_class": "decode",
+      "dtype": "bf16",
+      "metal": {
+        "class": "vector",
+        "route": "dispatch_qmv"
+      },
+      "vulkan": {
+        "class": "vector",
+        "require": [
+          "^QmmVec"
+        ],
+        "forbid": [
+          "^Matmul",
+          "^Qmm(F16|BF16|F32)$"
+        ]
+      }
+    },
+    {
+      "id": "q4-g32-t-prefill",
+      "case": "quant dispatch parity: affine q4 g32 transposed prefill bf16",
+      "kind": "affine",
+      "bits": 4,
+      "group_size": 32,
+      "transpose": true,
+      "m_class": "prefill",
+      "dtype": "bf16",
+      "metal": {
+        "class": "matrix",
+        "route": "dispatch_qmm_t"
+      },
+      "vulkan": {
+        "class": "matrix",
+        "require": [
+          "^Qmm(Prefill|Tile)"
+        ],
+        "forbid": [
+          "^Matmul"
+        ]
+      }
+    },
+    {
+      "id": "q4-g64-t-decode",
+      "case": "quant dispatch parity: affine q4 g64 transposed decode bf16",
+      "kind": "affine",
+      "bits": 4,
+      "group_size": 64,
+      "transpose": true,
+      "m_class": "decode",
+      "dtype": "bf16",
+      "metal": {
+        "class": "vector",
+        "route": "dispatch_qmv"
+      },
+      "vulkan": {
+        "class": "vector",
+        "require": [
+          "^QmmVec"
+        ],
+        "forbid": [
+          "^Matmul",
+          "^Qmm(F16|BF16|F32)$"
+        ]
+      }
+    },
+    {
+      "id": "q4-g64-t-prefill",
+      "case": "quant dispatch parity: affine q4 g64 transposed prefill bf16",
+      "kind": "affine",
+      "bits": 4,
+      "group_size": 64,
+      "transpose": true,
+      "m_class": "prefill",
+      "dtype": "bf16",
+      "metal": {
+        "class": "matrix",
+        "route": "dispatch_qmm_t"
+      },
+      "vulkan": {
+        "class": "matrix",
+        "require": [
+          "^Qmm(Prefill|Tile)"
+        ],
+        "forbid": [
+          "^Matmul"
+        ]
+      }
+    },
+    {
+      "id": "q4-g128-t-decode",
+      "case": "quant dispatch parity: affine q4 g128 transposed decode bf16",
+      "kind": "affine",
+      "bits": 4,
+      "group_size": 128,
+      "transpose": true,
+      "m_class": "decode",
+      "dtype": "bf16",
+      "metal": {
+        "class": "vector",
+        "route": "dispatch_qmv"
+      },
+      "vulkan": {
+        "class": "vector",
+        "require": [
+          "^QmmVec"
+        ],
+        "forbid": [
+          "^Matmul",
+          "^Qmm(F16|BF16|F32)$"
+        ]
+      }
+    },
+    {
+      "id": "q4-g128-t-prefill",
+      "case": "quant dispatch parity: affine q4 g128 transposed prefill bf16",
+      "kind": "affine",
+      "bits": 4,
+      "group_size": 128,
+      "transpose": true,
+      "m_class": "prefill",
+      "dtype": "bf16",
+      "metal": {
+        "class": "matrix",
+        "route": "dispatch_qmm_t"
+      },
+      "vulkan": {
+        "class": "matrix",
+        "require": [
+          "^Qmm(Prefill|Tile)"
+        ],
+        "forbid": [
+          "^Matmul"
+        ]
+      }
+    },
+    {
+      "id": "q8-g32-t-decode",
+      "case": "quant dispatch parity: affine q8 g32 transposed decode bf16",
+      "kind": "affine",
+      "bits": 8,
+      "group_size": 32,
+      "transpose": true,
+      "m_class": "decode",
+      "dtype": "bf16",
+      "metal": {
+        "class": "vector",
+        "route": "dispatch_qmv"
+      },
+      "vulkan": {
+        "class": "vector",
+        "require": [
+          "^QmmVec"
+        ],
+        "forbid": [
+          "^Matmul",
+          "^Qmm(F16|BF16|F32)$"
+        ]
+      }
+    },
+    {
+      "id": "q8-g32-t-prefill",
+      "case": "quant dispatch parity: affine q8 g32 transposed prefill bf16",
+      "kind": "affine",
+      "bits": 8,
+      "group_size": 32,
+      "transpose": true,
+      "m_class": "prefill",
+      "dtype": "bf16",
+      "metal": {
+        "class": "matrix",
+        "route": "dispatch_qmm_t"
+      },
+      "vulkan": {
+        "class": "matrix",
+        "require": [
+          "^Qmm(Prefill|Tile)"
+        ],
+        "forbid": [
+          "^Matmul"
+        ]
+      }
+    },
+    {
+      "id": "q8-g64-t-decode",
+      "case": "quant dispatch parity: affine q8 g64 transposed decode bf16",
+      "kind": "affine",
+      "bits": 8,
+      "group_size": 64,
+      "transpose": true,
+      "m_class": "decode",
+      "dtype": "bf16",
+      "metal": {
+        "class": "vector",
+        "route": "dispatch_qmv"
+      },
+      "vulkan": {
+        "class": "vector",
+        "require": [
+          "^QmmVec"
+        ],
+        "forbid": [
+          "^Matmul",
+          "^Qmm(F16|BF16|F32)$"
+        ]
+      }
+    },
+    {
+      "id": "q8-g64-t-prefill",
+      "case": "quant dispatch parity: affine q8 g64 transposed prefill bf16",
+      "kind": "affine",
+      "bits": 8,
+      "group_size": 64,
+      "transpose": true,
+      "m_class": "prefill",
+      "dtype": "bf16",
+      "metal": {
+        "class": "matrix",
+        "route": "dispatch_qmm_t"
+      },
+      "vulkan": {
+        "class": "matrix",
+        "require": [
+          "^Qmm(Prefill|Tile)"
+        ],
+        "forbid": [
+          "^Matmul"
+        ]
+      }
+    },
+    {
+      "id": "q8-g128-t-decode",
+      "case": "quant dispatch parity: affine q8 g128 transposed decode bf16",
+      "kind": "affine",
+      "bits": 8,
+      "group_size": 128,
+      "transpose": true,
+      "m_class": "decode",
+      "dtype": "bf16",
+      "metal": {
+        "class": "vector",
+        "route": "dispatch_qmv"
+      },
+      "vulkan": {
+        "class": "vector",
+        "require": [
+          "^QmmVec"
+        ],
+        "forbid": [
+          "^Matmul",
+          "^Qmm(F16|BF16|F32)$"
+        ]
+      }
+    },
+    {
+      "id": "q8-g128-t-prefill",
+      "case": "quant dispatch parity: affine q8 g128 transposed prefill bf16",
+      "kind": "affine",
+      "bits": 8,
+      "group_size": 128,
+      "transpose": true,
+      "m_class": "prefill",
+      "dtype": "bf16",
+      "metal": {
+        "class": "matrix",
+        "route": "dispatch_qmm_t"
+      },
+      "vulkan": {
+        "class": "matrix",
+        "require": [
+          "^Qmm(Prefill|Tile)"
+        ],
+        "forbid": [
+          "^Matmul"
+        ]
+      }
+    },
+    {
+      "id": "q4-g64-n-decode",
+      "case": "quant dispatch parity: affine q4 g64 non-transposed decode bf16",
+      "kind": "affine",
+      "bits": 4,
+      "group_size": 64,
+      "transpose": false,
+      "m_class": "decode",
+      "dtype": "bf16",
+      "metal": {
+        "class": "vector",
+        "route": "qvm"
+      },
+      "vulkan": {
+        "class": "vector",
+        "require": [
+          "^Qmm"
+        ],
+        "forbid": [
+          "^Matmul"
+        ]
+      }
+    },
+    {
+      "id": "q4-g64-n-prefill",
+      "case": "quant dispatch parity: affine q4 g64 non-transposed prefill bf16",
+      "kind": "affine",
+      "bits": 4,
+      "group_size": 64,
+      "transpose": false,
+      "m_class": "prefill",
+      "dtype": "bf16",
+      "metal": {
+        "class": "matrix",
+        "route": "qmm"
+      },
+      "vulkan": {
+        "class": "matrix",
+        "require": [
+          "^Qmm"
+        ],
+        "forbid": [
+          "^Matmul"
+        ]
+      }
+    },
+    {
+      "id": "q8-g64-n-decode",
+      "case": "quant dispatch parity: affine q8 g64 non-transposed decode bf16",
+      "kind": "affine",
+      "bits": 8,
+      "group_size": 64,
+      "transpose": false,
+      "m_class": "decode",
+      "dtype": "bf16",
+      "metal": {
+        "class": "vector",
+        "route": "qvm"
+      },
+      "vulkan": {
+        "class": "vector",
+        "require": [
+          "^Qmm"
+        ],
+        "forbid": [
+          "^Matmul"
+        ]
+      }
+    },
+    {
+      "id": "q8-g64-n-prefill",
+      "case": "quant dispatch parity: affine q8 g64 non-transposed prefill bf16",
+      "kind": "affine",
+      "bits": 8,
+      "group_size": 64,
+      "transpose": false,
+      "m_class": "prefill",
+      "dtype": "bf16",
+      "metal": {
+        "class": "matrix",
+        "route": "qmm"
+      },
+      "vulkan": {
+        "class": "matrix",
+        "require": [
+          "^Qmm"
+        ],
+        "forbid": [
+          "^Matmul"
+        ]
+      }
+    },
+    {
+      "id": "bf16-t-decode",
+      "case": "quant dispatch parity: dense bf16 transposed decode bf16",
+      "kind": "dense",
+      "bits": null,
+      "group_size": null,
+      "transpose": true,
+      "m_class": "decode",
+      "dtype": "bf16",
+      "metal": {
+        "class": "vector",
+        "route": "gemv"
+      },
+      "vulkan": {
+        "class": "vector",
+        "require": [
+          "^Matmul"
+        ],
+        "forbid": [
+          "^Qmm"
+        ]
+      }
+    },
+    {
+      "id": "bf16-t-prefill",
+      "case": "quant dispatch parity: dense bf16 transposed prefill bf16",
+      "kind": "dense",
+      "bits": null,
+      "group_size": null,
+      "transpose": true,
+      "m_class": "prefill",
+      "dtype": "bf16",
+      "metal": {
+        "class": "matrix",
+        "route": "steel_matmul"
+      },
+      "vulkan": {
+        "class": "matrix",
+        "require": [
+          "^Matmul"
+        ],
+        "forbid": [
+          "^Qmm"
+        ]
+      }
+    },
+    {
+      "id": "bf16-n-decode",
+      "case": "quant dispatch parity: dense bf16 non-transposed decode bf16",
+      "kind": "dense",
+      "bits": null,
+      "group_size": null,
+      "transpose": false,
+      "m_class": "decode",
+      "dtype": "bf16",
+      "metal": {
+        "class": "vector",
+        "route": "gemv"
+      },
+      "vulkan": {
+        "class": "vector",
+        "require": [
+          "^Matmul"
+        ],
+        "forbid": [
+          "^Qmm"
+        ]
+      }
+    },
+    {
+      "id": "bf16-n-prefill",
+      "case": "quant dispatch parity: dense bf16 non-transposed prefill bf16",
+      "kind": "dense",
+      "bits": null,
+      "group_size": null,
+      "transpose": false,
+      "m_class": "prefill",
+      "dtype": "bf16",
+      "metal": {
+        "class": "matrix",
+        "route": "steel_matmul"
+      },
+      "vulkan": {
+        "class": "matrix",
+        "require": [
+          "^Matmul"
+        ],
+        "forbid": [
+          "^Qmm"
+        ]
+      }
+    }
+  ]
+}

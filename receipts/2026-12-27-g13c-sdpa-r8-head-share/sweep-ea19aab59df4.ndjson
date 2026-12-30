@@ -1,0 +1,198 @@
+{"event": "start", "mlx": "0.34.0.dev202612262000+lab.471aef67", "gpu": {"gpu_cores": 32, "marketing_name": "Apple M1 Max", "timestamp_period_ns": 1, "max_storage_buffer_range": 4294967295, "max_compute_shared_memory_size": 32768, "queue_global_priority": 1, "cooperative_matrix_bf16_8": 1, "expected_sha_source": "", "cooperative_matrix_s8_m8n16k32": 0, "vendor_id": 65541, "icd_fallback_from": "", "cooperative_matrix_bf16": 1, "shader_float16": 1, "icd_path": "/usr/share/vulkan/icd.d/asahi_icd.aarch64.json", "driver_info": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp", "api_version": "1.4.363", "driver_version": 109060195, "total_memory": 33432797184, "max_compute_work_group_invocations": 1024, "device_local_memory": 33432797184, "host_visible_coherent": 1, "stock_driver_warning": "", "driver_sha": "", "device_name": "Apple M1 Max (G13C C0)", "cooperative_matrix_s8_16": 0, "device_id": 24577, "shader_int64": 1, "cooperative_matrix_f32_8": 1, "cooperative_matrix_f16_8": 1, "architecture": "borealis", "driver": "Borealis", "memory_size": 33432797184, "max_recommended_working_set_size": 33432797184, "unified_memory": 1, "chip_compatible": "apple,j316c apple,t6001 apple,arm-platform", "shader_subgroup_extended_types": 1, "icd_source": "override", "shader_int16": 1, "max_compute_work_group_size_x": 1024, "expected_sha": "", "storage_buffer_16bit_access": 1}, "calls": 40, "blocks": 6}
+{"event": "block", "keys": 320, "block": 0, "share": 1, "legs_us": [192.23, 162.04, 103.17, 79.08]}
+{"event": "block", "keys": 320, "block": 0, "share": 2, "legs_us": [77.66, 58.65, 56.16, 77.63]}
+{"event": "block", "keys": 320, "block": 0, "share": 4, "legs_us": [79.98, 46.99, 45.48, 77.35]}
+{"event": "block", "keys": 320, "block": 0, "share": 8, "legs_us": [77.51, 42.26, 42.36, 78.71]}
+{"event": "block", "keys": 320, "block": 1, "share": 1, "legs_us": [78.65, 77.4, 77.38, 78.57]}
+{"event": "block", "keys": 320, "block": 1, "share": 2, "legs_us": [77.41, 56.59, 56.43, 77.01]}
+{"event": "block", "keys": 320, "block": 1, "share": 4, "legs_us": [77.33, 46.55, 46.41, 77.93]}
+{"event": "block", "keys": 320, "block": 1, "share": 8, "legs_us": [77.41, 42.24, 42.37, 77.08]}
+{"event": "block", "keys": 320, "block": 2, "share": 1, "legs_us": [77.17, 77.67, 77.43, 76.97]}
+{"event": "block", "keys": 320, "block": 2, "share": 2, "legs_us": [77.66, 56.06, 55.45, 77.23]}
+{"event": "block", "keys": 320, "block": 2, "share": 4, "legs_us": [77.22, 46.67, 46.25, 77.67]}
+{"event": "block", "keys": 320, "block": 2, "share": 8, "legs_us": [76.96, 43.08, 41.87, 77.26]}
+{"event": "block", "keys": 320, "block": 3, "share": 1, "legs_us": [77.32, 78.97, 78.45, 78.31]}
+{"event": "block", "keys": 320, "block": 3, "share": 2, "legs_us": [77.69, 56.18, 55.63, 78.51]}
+{"event": "block", "keys": 320, "block": 3, "share": 4, "legs_us": [77.93, 46.39, 46.31, 77.31]}
+{"event": "block", "keys": 320, "block": 3, "share": 8, "legs_us": [78.08, 44.86, 42.13, 77.46]}
+{"event": "block", "keys": 320, "block": 4, "share": 1, "legs_us": [77.32, 77.93, 77.32, 77.29]}
+{"event": "block", "keys": 320, "block": 4, "share": 2, "legs_us": [77.54, 56.45, 56.53, 77.56]}
+{"event": "block", "keys": 320, "block": 4, "share": 4, "legs_us": [79.08, 46.22, 45.97, 77.34]}
+{"event": "block", "keys": 320, "block": 4, "share": 8, "legs_us": [77.16, 42.61, 42.47, 78.11]}
+{"event": "block", "keys": 320, "block": 5, "share": 1, "legs_us": [77.07, 77.49, 77.31, 78.72]}
+{"event": "block", "keys": 320, "block": 5, "share": 2, "legs_us": [77.35, 55.88, 56.63, 77.74]}
+{"event": "block", "keys": 320, "block": 5, "share": 4, "legs_us": [77.4, 46.14, 46.43, 77.99]}
+{"event": "block", "keys": 320, "block": 5, "share": 8, "legs_us": [77.19, 42.39, 42.2, 77.91]}
+{"event": "summary", "keys": 320, "share": 1, "median_us": 77.59, "speedup": 1.0011, "worst": 0.9886, "best": 1.023, "bits": "identical"}
+{"event": "summary", "keys": 320, "share": 2, "median_us": 56.37, "speedup": 1.3756, "worst": 1.3525, "best": 1.397, "bits": "identical"}
+{"event": "summary", "keys": 320, "share": 4, "median_us": 46.32, "speedup": 1.6766, "worst": 1.667, "best": 1.7014, "bits": "identical"}
+{"event": "summary", "keys": 320, "share": 8, "median_us": 42.39, "speedup": 1.8254, "worst": 1.788, "best": 1.8461, "bits": "identical"}
+{"event": "block", "keys": 512, "block": 0, "share": 1, "legs_us": [81.26, 80.7, 80.42, 79.78]}
+{"event": "block", "keys": 512, "block": 0, "share": 2, "legs_us": [79.16, 56.79, 56.36, 79.72]}
+{"event": "block", "keys": 512, "block": 0, "share": 4, "legs_us": [81.64, 46.94, 46.76, 79.94]}
+{"event": "block", "keys": 512, "block": 0, "share": 8, "legs_us": [79.63, 49.91, 47.43, 90.79]}
+{"event": "block", "keys": 512, "block": 1, "share": 1, "legs_us": [80.07, 79.83, 80.18, 79.32]}
+{"event": "block", "keys": 512, "block": 1, "share": 2, "legs_us": [79.59, 56.57, 56.54, 79.85]}
+{"event": "block", "keys": 512, "block": 1, "share": 4, "legs_us": [79.61, 47.32, 46.85, 80.37]}
+{"event": "block", "keys": 512, "block": 1, "share": 8, "legs_us": [81.4, 48.53, 48.48, 80.17]}
+{"event": "block", "keys": 512, "block": 2, "share": 1, "legs_us": [80.85, 80.13, 80.42, 80.53]}
+{"event": "block", "keys": 512, "block": 2, "share": 2, "legs_us": [80.65, 57.44, 56.15, 80.37]}
+{"event": "block", "keys": 512, "block": 2, "share": 4, "legs_us": [83.07, 47.79, 47.37, 80.8]}
+{"event": "block", "keys": 512, "block": 2, "share": 8, "legs_us": [80.31, 48.83, 48.27, 80.41]}
+{"event": "block", "keys": 512, "block": 3, "share": 1, "legs_us": [80.38, 80.48, 80.8, 80.97]}
+{"event": "block", "keys": 512, "block": 3, "share": 2, "legs_us": [80.64, 57.4, 57.24, 80.45]}
+{"event": "block", "keys": 512, "block": 3, "share": 4, "legs_us": [80.25, 47.69, 49.53, 80.27]}
+{"event": "block", "keys": 512, "block": 3, "share": 8, "legs_us": [80.24, 48.76, 48.58, 80.84]}
+{"event": "block", "keys": 512, "block": 4, "share": 1, "legs_us": [80.79, 80.43, 80.38, 80.28]}
+{"event": "block", "keys": 512, "block": 4, "share": 2, "legs_us": [82.7, 56.58, 57.1, 80.56]}
+{"event": "block", "keys": 512, "block": 4, "share": 4, "legs_us": [79.19, 47.3, 46.74, 79.76]}
+{"event": "block", "keys": 512, "block": 4, "share": 8, "legs_us": [80.72, 49.59, 48.16, 80.31]}
+{"event": "block", "keys": 512, "block": 5, "share": 1, "legs_us": [80.94, 80.63, 81.02, 80.2]}
+{"event": "block", "keys": 512, "block": 5, "share": 2, "legs_us": [80.81, 58.22, 58.07, 80.6]}
+{"event": "block", "keys": 512, "block": 5, "share": 4, "legs_us": [80.97, 48.2, 48.02, 80.22]}
+{"event": "block", "keys": 512, "block": 5, "share": 8, "legs_us": [80.17, 48.54, 48.72, 80.59]}
+{"event": "summary", "keys": 512, "share": 1, "median_us": 80.48, "speedup": 1.0, "worst": 0.9961, "best": 1.0052, "bits": "identical"}
+{"event": "summary", "keys": 512, "share": 2, "median_us": 56.82, "speedup": 1.4074, "worst": 1.388, "best": 1.4362, "bits": "identical"}
+{"event": "summary", "keys": 512, "share": 4, "median_us": 47.33, "speedup": 1.6945, "worst": 1.6511, "best": 1.7244, "bits": "identical"}
+{"event": "summary", "keys": 512, "share": 8, "median_us": 48.65, "speedup": 1.6549, "worst": 1.6474, "best": 1.7507, "bits": "identical"}
+{"event": "block", "keys": 768, "block": 0, "share": 1, "legs_us": [81.35, 84.5, 81.21, 81.86]}
+{"event": "block", "keys": 768, "block": 0, "share": 2, "legs_us": [81.22, 61.36, 60.59, 82.5]}
+{"event": "block", "keys": 768, "block": 0, "share": 4, "legs_us": [81.63, 53.22, 53.81, 82.73]}
+{"event": "block", "keys": 768, "block": 0, "share": 8, "legs_us": [84.72, 59.3, 56.71, 81.16]}
+{"event": "block", "keys": 768, "block": 1, "share": 1, "legs_us": [80.81, 81.66, 80.62, 84.06]}
+{"event": "block", "keys": 768, "block": 1, "share": 2, "legs_us": [83.4, 61.22, 57.55, 81.05]}
+{"event": "block", "keys": 768, "block": 1, "share": 4, "legs_us": [81.56, 51.87, 51.64, 81.54]}
+{"event": "block", "keys": 768, "block": 1, "share": 8, "legs_us": [81.11, 56.35, 57.02, 81.85]}
+{"event": "block", "keys": 768, "block": 2, "share": 1, "legs_us": [82.75, 81.91, 81.45, 81.52]}
+{"event": "block", "keys": 768, "block": 2, "share": 2, "legs_us": [80.97, 57.96, 57.22, 80.43]}
+{"event": "block", "keys": 768, "block": 2, "share": 4, "legs_us": [81.61, 51.76, 52.11, 82.05]}
+{"event": "block", "keys": 768, "block": 2, "share": 8, "legs_us": [81.79, 59.71, 57.71, 82.6]}
+{"event": "block", "keys": 768, "block": 3, "share": 1, "legs_us": [82.3, 82.08, 81.91, 81.2]}
+{"event": "block", "keys": 768, "block": 3, "share": 2, "legs_us": [81.08, 57.95, 57.98, 82.53]}
+{"event": "block", "keys": 768, "block": 3, "share": 4, "legs_us": [82.35, 52.4, 52.59, 82.41]}
+{"event": "block", "keys": 768, "block": 3, "share": 8, "legs_us": [82.15, 56.57, 56.35, 81.69]}
+{"event": "block", "keys": 768, "block": 4, "share": 1, "legs_us": [81.15, 81.46, 81.48, 82.86]}
+{"event": "block", "keys": 768, "block": 4, "share": 2, "legs_us": [82.26, 57.72, 59.52, 82.29]}
+{"event": "block", "keys": 768, "block": 4, "share": 4, "legs_us": [82.4, 53.92, 53.02, 81.89]}
+{"event": "block", "keys": 768, "block": 4, "share": 8, "legs_us": [81.95, 56.74, 58.27, 81.53]}
+{"event": "block", "keys": 768, "block": 5, "share": 1, "legs_us": [81.26, 81.25, 82.53, 82.46]}
+{"event": "block", "keys": 768, "block": 5, "share": 2, "legs_us": [83.84, 58.93, 58.5, 81.99]}
+{"event": "block", "keys": 768, "block": 5, "share": 4, "legs_us": [82.58, 52.81, 53.12, 82.04]}
+{"event": "block", "keys": 768, "block": 5, "share": 8, "legs_us": [82.42, 57.83, 58.61, 81.86]}
+{"event": "summary", "keys": 768, "share": 1, "median_us": 81.79, "speedup": 1.0026, "worst": 0.985, "best": 1.016, "bits": "identical"}
+{"event": "summary", "keys": 768, "share": 2, "median_us": 58.67, "speedup": 1.4025, "worst": 1.3426, "best": 1.4122, "bits": "identical"}
+{"event": "summary", "keys": 768, "share": 4, "median_us": 52.73, "speedup": 1.5617, "worst": 1.5356, "best": 1.5756, "bits": "identical"}
+{"event": "summary", "keys": 768, "share": 8, "median_us": 57.76, "speedup": 1.4257, "worst": 1.4, "best": 1.451, "bits": "identical"}
+{"event": "block", "keys": 1024, "block": 0, "share": 1, "legs_us": [80.67, 80.44, 81.32, 79.83]}
+{"event": "block", "keys": 1024, "block": 0, "share": 2, "legs_us": [80.9, 57.51, 57.17, 80.86]}
+{"event": "block", "keys": 1024, "block": 0, "share": 4, "legs_us": [80.84, 51.96, 53.83, 81.31]}
+{"event": "block", "keys": 1024, "block": 0, "share": 8, "legs_us": [80.78, 65.36, 64.72, 83.75]}
+{"event": "block", "keys": 1024, "block": 1, "share": 1, "legs_us": [80.55, 80.59, 80.92, 80.45]}
+{"event": "block", "keys": 1024, "block": 1, "share": 2, "legs_us": [81.02, 57.57, 58.01, 82.45]}
+{"event": "block", "keys": 1024, "block": 1, "share": 4, "legs_us": [84.74, 55.52, 53.38, 80.85]}
+{"event": "block", "keys": 1024, "block": 1, "share": 8, "legs_us": [81.47, 65.33, 64.87, 81.4]}
+{"event": "block", "keys": 1024, "block": 2, "share": 1, "legs_us": [81.81, 80.8, 81.48, 81.72]}
+{"event": "block", "keys": 1024, "block": 2, "share": 2, "legs_us": [80.38, 57.87, 58.48, 83.22]}
+{"event": "block", "keys": 1024, "block": 2, "share": 4, "legs_us": [82.48, 55.55, 53.46, 82.99]}
+{"event": "block", "keys": 1024, "block": 2, "share": 8, "legs_us": [81.34, 65.18, 65.98, 80.79]}
+{"event": "block", "keys": 1024, "block": 3, "share": 1, "legs_us": [82.17, 80.75, 81.61, 80.91]}
+{"event": "block", "keys": 1024, "block": 3, "share": 2, "legs_us": [80.37, 58.01, 57.6, 80.91]}
+{"event": "block", "keys": 1024, "block": 3, "share": 4, "legs_us": [81.13, 51.58, 52.46, 81.62]}
+{"event": "block", "keys": 1024, "block": 3, "share": 8, "legs_us": [81.72, 68.08, 66.97, 82.13]}
+{"event": "block", "keys": 1024, "block": 4, "share": 1, "legs_us": [82.18, 81.88, 82.29, 80.94]}
+{"event": "block", "keys": 1024, "block": 4, "share": 2, "legs_us": [80.96, 57.53, 57.53, 80.82]}
+{"event": "block", "keys": 1024, "block": 4, "share": 4, "legs_us": [80.44, 52.02, 52.4, 81.0]}
+{"event": "block", "keys": 1024, "block": 4, "share": 8, "legs_us": [80.67, 64.59, 65.5, 81.01]}
+{"event": "block", "keys": 1024, "block": 5, "share": 1, "legs_us": [81.23, 81.37, 80.51, 80.78]}
+{"event": "block", "keys": 1024, "block": 5, "share": 2, "legs_us": [80.38, 58.16, 57.58, 80.99]}
+{"event": "block", "keys": 1024, "block": 5, "share": 4, "legs_us": [80.58, 52.53, 52.08, 80.98]}
+{"event": "block", "keys": 1024, "block": 5, "share": 8, "legs_us": [80.45, 64.57, 65.48, 80.61]}
+{"event": "summary", "keys": 1024, "share": 1, "median_us": 81.04, "speedup": 0.9988, "worst": 0.9922, "best": 1.0077, "bits": "identical"}
+{"event": "summary", "keys": 1024, "share": 2, "median_us": 57.8, "speedup": 1.4061, "worst": 1.3942, "best": 1.4143, "bits": "identical"}
+{"event": "summary", "keys": 1024, "share": 4, "median_us": 52.6, "speedup": 1.5385, "worst": 1.5178, "best": 1.5643, "bits": "identical"}
+{"event": "summary", "keys": 1024, "share": 8, "median_us": 65.07, "speedup": 1.2407, "worst": 1.2133, "best": 1.2647, "bits": "identical"}
+{"event": "block", "keys": 2048, "block": 0, "share": 1, "legs_us": [81.35, 82.55, 83.85, 81.89]}
+{"event": "block", "keys": 2048, "block": 0, "share": 2, "legs_us": [85.24, 64.86, 62.8, 85.19]}
+{"event": "block", "keys": 2048, "block": 0, "share": 4, "legs_us": [88.07, 73.67, 69.74, 81.35]}
+{"event": "block", "keys": 2048, "block": 0, "share": 8, "legs_us": [81.65, 111.72, 110.11, 81.89]}
+{"event": "block", "keys": 2048, "block": 1, "share": 1, "legs_us": [81.88, 82.36, 81.31, 83.43]}
+{"event": "block", "keys": 2048, "block": 1, "share": 2, "legs_us": [84.0, 65.78, 63.11, 83.53]}
+{"event": "block", "keys": 2048, "block": 1, "share": 4, "legs_us": [83.04, 69.39, 68.99, 81.28]}
+{"event": "block", "keys": 2048, "block": 1, "share": 8, "legs_us": [80.87, 108.57, 107.65, 81.64]}
+{"event": "block", "keys": 2048, "block": 2, "share": 1, "legs_us": [80.65, 80.91, 81.08, 80.57]}
+{"event": "block", "keys": 2048, "block": 2, "share": 2, "legs_us": [80.75, 62.03, 64.29, 80.75]}
+{"event": "block", "keys": 2048, "block": 2, "share": 4, "legs_us": [81.06, 69.51, 69.24, 81.03]}
+{"event": "block", "keys": 2048, "block": 2, "share": 8, "legs_us": [80.43, 108.66, 107.76, 81.21]}
+{"event": "block", "keys": 2048, "block": 3, "share": 1, "legs_us": [80.53, 80.06, 80.64, 80.65]}
+{"event": "block", "keys": 2048, "block": 3, "share": 2, "legs_us": [81.08, 61.89, 61.89, 80.7]}
+{"event": "block", "keys": 2048, "block": 3, "share": 4, "legs_us": [80.54, 68.94, 68.4, 80.7]}
+{"event": "block", "keys": 2048, "block": 3, "share": 8, "legs_us": [80.9, 109.65, 109.81, 81.46]}
+{"event": "block", "keys": 2048, "block": 4, "share": 1, "legs_us": [81.38, 80.61, 81.31, 80.68]}
+{"event": "block", "keys": 2048, "block": 4, "share": 2, "legs_us": [81.08, 62.06, 62.22, 80.7]}
+{"event": "block", "keys": 2048, "block": 4, "share": 4, "legs_us": [80.7, 72.01, 69.04, 81.12]}
+{"event": "block", "keys": 2048, "block": 4, "share": 8, "legs_us": [80.9, 108.79, 108.28, 80.85]}
+{"event": "block", "keys": 2048, "block": 5, "share": 1, "legs_us": [81.29, 81.19, 81.37, 80.35]}
+{"event": "block", "keys": 2048, "block": 5, "share": 2, "legs_us": [80.13, 63.04, 61.76, 81.38]}
+{"event": "block", "keys": 2048, "block": 5, "share": 4, "legs_us": [80.53, 68.8, 69.64, 81.5]}
+{"event": "block", "keys": 2048, "block": 5, "share": 8, "legs_us": [80.81, 107.69, 108.26, 80.55]}
+{"event": "summary", "keys": 2048, "share": 1, "median_us": 81.14, "speedup": 0.9981, "worst": 0.981, "best": 1.01, "bits": "identical"}
+{"event": "summary", "keys": 2048, "share": 2, "median_us": 62.78, "speedup": 1.3007, "worst": 1.2786, "best": 1.3351, "bits": "identical"}
+{"event": "summary", "keys": 2048, "share": 4, "median_us": 69.3, "speedup": 1.1722, "worst": 1.1473, "best": 1.1875, "bits": "identical"}
+{"event": "summary", "keys": 2048, "share": 8, "median_us": 108.37, "speedup": 0.746, "worst": 0.7372, "best": 0.7516, "bits": "identical"}
+{"event": "block", "keys": 4096, "block": 0, "share": 1, "legs_us": [86.84, 86.2, 85.94, 86.51]}
+{"event": "block", "keys": 4096, "block": 0, "share": 2, "legs_us": [86.98, 73.77, 75.5, 84.2]}
+{"event": "block", "keys": 4096, "block": 0, "share": 4, "legs_us": [85.2, 103.3, 104.48, 84.11]}
+{"event": "block", "keys": 4096, "block": 0, "share": 8, "legs_us": [84.98, 181.94, 182.54, 84.13]}
+{"event": "block", "keys": 4096, "block": 1, "share": 1, "legs_us": [86.57, 84.44, 83.82, 84.18]}
+{"event": "block", "keys": 4096, "block": 1, "share": 2, "legs_us": [83.93, 73.28, 71.9, 84.62]}
+{"event": "block", "keys": 4096, "block": 1, "share": 4, "legs_us": [84.15, 103.8, 103.9, 84.8]}
+{"event": "block", "keys": 4096, "block": 1, "share": 8, "legs_us": [87.36, 191.72, 188.08, 90.71]}
+{"event": "block", "keys": 4096, "block": 2, "share": 1, "legs_us": [92.62, 92.13, 92.52, 92.83]}
+{"event": "block", "keys": 4096, "block": 2, "share": 2, "legs_us": [91.78, 78.91, 78.66, 91.74]}
+{"event": "block", "keys": 4096, "block": 2, "share": 4, "legs_us": [93.21, 108.97, 109.3, 92.61]}
+{"event": "block", "keys": 4096, "block": 2, "share": 8, "legs_us": [91.64, 185.92, 183.64, 84.81]}
+{"event": "block", "keys": 4096, "block": 3, "share": 1, "legs_us": [85.95, 84.12, 87.79, 85.2]}
+{"event": "block", "keys": 4096, "block": 3, "share": 2, "legs_us": [88.91, 72.58, 72.91, 85.33]}
+{"event": "block", "keys": 4096, "block": 3, "share": 4, "legs_us": [84.53, 103.07, 104.97, 85.71]}
+{"event": "block", "keys": 4096, "block": 3, "share": 8, "legs_us": [86.51, 181.98, 183.37, 88.17]}
+{"event": "block", "keys": 4096, "block": 4, "share": 1, "legs_us": [84.27, 84.44, 84.27, 84.23]}
+{"event": "block", "keys": 4096, "block": 4, "share": 2, "legs_us": [84.83, 75.37, 71.82, 84.88]}
+{"event": "block", "keys": 4096, "block": 4, "share": 4, "legs_us": [84.88, 104.03, 104.19, 84.79]}
+{"event": "block", "keys": 4096, "block": 4, "share": 8, "legs_us": [84.87, 182.51, 182.42, 84.35]}
+{"event": "block", "keys": 4096, "block": 5, "share": 1, "legs_us": [84.38, 83.94, 84.39, 84.34]}
+{"event": "block", "keys": 4096, "block": 5, "share": 2, "legs_us": [83.73, 72.95, 71.82, 84.58]}
+{"event": "block", "keys": 4096, "block": 5, "share": 4, "legs_us": [83.75, 104.08, 102.85, 85.13]}
+{"event": "block", "keys": 4096, "block": 5, "share": 8, "legs_us": [83.76, 181.86, 182.1, 84.37]}
+{"event": "summary", "keys": 4096, "share": 1, "median_us": 85.15, "speedup": 1.0033, "worst": 0.9956, "best": 1.0148, "bits": "identical"}
+{"event": "summary", "keys": 4096, "share": 2, "median_us": 73.17, "speedup": 1.1618, "worst": 1.1467, "best": 1.1976, "bits": "identical"}
+{"event": "summary", "keys": 4096, "share": 4, "median_us": 103.95, "speedup": 0.8155, "worst": 0.8134, "best": 0.8513, "bits": "identical"}
+{"event": "summary", "keys": 4096, "share": 8, "median_us": 182.57, "speedup": 0.4664, "worst": 0.4619, "best": 0.4781, "bits": "identical"}
+{"event": "block", "keys": 8192, "block": 0, "share": 1, "legs_us": [117.78, 114.33, 113.38, 114.1]}
+{"event": "block", "keys": 8192, "block": 0, "share": 2, "legs_us": [113.55, 131.52, 131.36, 112.98]}
+{"event": "block", "keys": 8192, "block": 0, "share": 4, "legs_us": [112.89, 202.37, 203.29, 114.85]}
+{"event": "block", "keys": 8192, "block": 0, "share": 8, "legs_us": [113.56, 323.57, 323.61, 110.69]}
+{"event": "block", "keys": 8192, "block": 1, "share": 1, "legs_us": [112.62, 111.22, 111.77, 111.27]}
+{"event": "block", "keys": 8192, "block": 1, "share": 2, "legs_us": [111.69, 132.25, 131.84, 111.62]}
+{"event": "block", "keys": 8192, "block": 1, "share": 4, "legs_us": [110.91, 200.84, 201.61, 110.36]}
+{"event": "block", "keys": 8192, "block": 1, "share": 8, "legs_us": [110.73, 318.07, 318.45, 110.95]}
+{"event": "block", "keys": 8192, "block": 2, "share": 1, "legs_us": [110.34, 110.58, 110.35, 110.8]}
+{"event": "block", "keys": 8192, "block": 2, "share": 2, "legs_us": [110.5, 129.97, 130.2, 110.62]}
+{"event": "block", "keys": 8192, "block": 2, "share": 4, "legs_us": [110.4, 201.81, 201.3, 111.26]}
+{"event": "block", "keys": 8192, "block": 2, "share": 8, "legs_us": [109.82, 318.18, 317.37, 110.69]}
+{"event": "block", "keys": 8192, "block": 3, "share": 1, "legs_us": [111.03, 110.99, 110.83, 111.11]}
+{"event": "block", "keys": 8192, "block": 3, "share": 2, "legs_us": [111.03, 130.69, 129.81, 111.06]}
+{"event": "block", "keys": 8192, "block": 3, "share": 4, "legs_us": [111.1, 202.51, 203.66, 112.72]}
+{"event": "block", "keys": 8192, "block": 3, "share": 8, "legs_us": [110.68, 318.73, 318.83, 111.62]}
+{"event": "block", "keys": 8192, "block": 4, "share": 1, "legs_us": [111.91, 111.4, 111.42, 111.92]}
+{"event": "block", "keys": 8192, "block": 4, "share": 2, "legs_us": [110.89, 130.48, 130.74, 123.23]}
+{"event": "block", "keys": 8192, "block": 4, "share": 4, "legs_us": [111.17, 202.95, 200.47, 111.84]}
+{"event": "block", "keys": 8192, "block": 4, "share": 8, "legs_us": [111.16, 318.36, 319.37, 111.23]}
+{"event": "block", "keys": 8192, "block": 5, "share": 1, "legs_us": [113.08, 111.27, 110.76, 111.05]}
+{"event": "block", "keys": 8192, "block": 5, "share": 2, "legs_us": [111.33, 130.2, 130.96, 111.64]}
+{"event": "block", "keys": 8192, "block": 5, "share": 4, "legs_us": [112.43, 202.38, 201.89, 112.83]}
+{"event": "block", "keys": 8192, "block": 5, "share": 8, "legs_us": [111.63, 322.74, 322.89, 113.0]}
+{"event": "summary", "keys": 8192, "share": 1, "median_us": 111.22, "speedup": 1.0043, "worst": 1.0009, "best": 1.0184, "bits": "identical"}
+{"event": "summary", "keys": 8192, "share": 2, "median_us": 130.59, "speedup": 0.8532, "worst": 0.8456, "best": 0.8963, "bits": "identical"}
+{"event": "summary", "keys": 8192, "share": 4, "median_us": 201.92, "speedup": 0.5519, "worst": 0.5498, "best": 0.5614, "bits": "identical"}
+{"event": "summary", "keys": 8192, "share": 8, "median_us": 318.82, "speedup": 0.3481, "worst": 0.3465, "best": 0.3487, "bits": "identical"}
+{"event": "done"}

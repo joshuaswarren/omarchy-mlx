@@ -22,6 +22,7 @@
 #include "mlx/fast.h"
 #include "mlx/ops.h"
 #include "mlx/stream.h"
+#include "mlx/transforms.h"
 
 using namespace mlx::core;
 
@@ -738,4 +739,185 @@ TEST_CASE("GDN recur8 staged is bit-identical to recur8") {
       CHECK(std::get<1>(direct) == std::get<1>(staged));
     }
   }
+}
+
+namespace {
+
+struct ProductShape {
+  int B, T, R, Hk, Hv, Dk, Dv;
+};
+
+struct ProductInputs {
+  std::vector<float> q, k, v, g, beta, h0;
+};
+
+ProductInputs product_inputs(const ProductShape& s) {
+  const size_t tokens = static_cast<size_t>(s.B) * s.T;
+  const size_t steps = tokens * s.R;
+  ProductInputs in{
+      values(tokens * s.Hk * s.Dk, 411, 0.1f),
+      values(steps * s.Hk * s.Dk, 419, 0.1f),
+      values(steps * s.Hv * s.Dv, 421, 1.0f),
+      values(tokens * s.Hv, 431, 0.05f),
+      values(steps * s.Hv, 433, 0.5f),
+      values(static_cast<size_t>(s.B) * s.Hv * s.Dv * s.Dk, 439, 0.3f)};
+  for (float& x : in.g) x += 0.95f;
+  for (float& x : in.beta) x += 0.5f;
+  round_bf16(in.q);
+  round_bf16(in.k);
+  round_bf16(in.v);
+  return in;
+}
+
+// Gated DeltaProduct on the host in f32: R (k, v, beta) steps per query token, one decay before a token's first
+// step, one readout after its last. Dot products are ascending-Dk chains of separately rounded products. The shader's
+// state update is fma(), which Vulkan lets a device round once (Apple, `fused`) or twice (lavapipe). volatile keeps
+// the host compiler from fusing the rest.
+void product_reference(
+    const ProductShape& s, const ProductInputs& in, bool fused, std::vector<float>& y, std::vector<float>& state) {
+  y.assign(static_cast<size_t>(s.B) * s.T * s.Hv * s.Dv, 0.0f);
+  state = in.h0;
+  auto dot = [&](const float* a, const float* b) {
+    float acc = 0.0f;
+    for (int i = 0; i < s.Dk; ++i) {
+      volatile float product = a[i] * b[i];
+      acc += product;
+    }
+    return acc;
+  };
+  for (int b = 0; b < s.B; ++b) {
+    for (int h = 0; h < s.Hv; ++h) {
+      const int key_head = h / (s.Hv / s.Hk);
+      for (int dv = 0; dv < s.Dv; ++dv) {
+        float* st = &state[((static_cast<size_t>(b) * s.Hv + h) * s.Dv + dv) * s.Dk];
+        for (int t = 0; t < s.T; ++t) {
+          const size_t token = static_cast<size_t>(b) * s.T + t;
+          for (int i = 0; i < s.Dk; ++i) st[i] *= in.g[token * s.Hv + h];
+          for (int r = 0; r < s.R; ++r) {
+            const size_t step = token * s.R + r;
+            const float* key = &in.k[(step * s.Hk + key_head) * s.Dk];
+            const float delta = (in.v[(step * s.Hv + h) * s.Dv + dv] - dot(st, key)) * in.beta[step * s.Hv + h];
+            for (int i = 0; i < s.Dk; ++i) {
+              volatile float product = delta * key[i];
+              st[i] = fused ? std::fma(delta, key[i], st[i]) : st[i] + product;
+            }
+          }
+          y[(token * s.Hv + h) * s.Dv + dv] = dot(st, &in.q[(token * s.Hk + key_head) * s.Dk]);
+        }
+      }
+    }
+  }
+  round_bf16(y);
+}
+
+std::vector<array> product_arrays(const ProductShape& s, const ProductInputs& in, Stream stream) {
+  auto bf16 = [&](const std::vector<float>& data, Shape shape) {
+    return astype(array(data.data(), std::move(shape), float32), bfloat16, stream);
+  };
+  return {
+      bf16(in.q, {s.B, s.T, s.Hk, s.Dk}),
+      bf16(in.k, {s.B, s.T * s.R, s.Hk, s.Dk}),
+      bf16(in.v, {s.B, s.T * s.R, s.Hv, s.Dv}),
+      array(in.g.data(), {s.B, s.T, s.Hv}, float32),
+      array(in.beta.data(), {s.B, s.T * s.R, s.Hv}, float32),
+      array(in.h0.data(), {s.B, s.Hv, s.Dv, s.Dk}, float32)};
+}
+
+size_t bits_differing(const std::vector<float>& got, const std::vector<float>& want) {
+  REQUIRE_EQ(got.size(), want.size());
+  size_t n = 0;
+  for (size_t i = 0; i < got.size(); ++i) {
+    n += std::bit_cast<uint32_t>(got[i]) != std::bit_cast<uint32_t>(want[i]);
+  }
+  return n;
+}
+
+} // namespace
+
+TEST_CASE("gated delta product is bit-identical to the host reference") {
+  if (!compute_available()) return;
+  Stream stream = gpu_stream();
+  // {B, T, R, Hk, Hv, Dk, Dv}. R=3 at 128 x 64 (NemoChonk) and 64 x 32 (Dory 2.0): one token, a short prompt, and one
+  // past the T >= 64 coopmat and recur32 gates. Then 128 x 128 (which those gates take at R=1), R=2, shared key heads,
+  // rectangular one-step GDN, and batches of a prompt and of one token.
+  for (const ProductShape& s : {ProductShape{1, 1, 3, 4, 4, 128, 64}, ProductShape{1, 5, 3, 4, 4, 128, 64},
+                                ProductShape{1, 70, 3, 4, 4, 128, 64}, ProductShape{1, 1, 3, 6, 6, 64, 32},
+                                ProductShape{1, 70, 3, 6, 6, 64, 32}, ProductShape{1, 70, 3, 2, 2, 128, 128},
+                                ProductShape{1, 4, 2, 2, 2, 64, 64}, ProductShape{1, 5, 3, 2, 4, 128, 64},
+                                ProductShape{1, 1, 1, 4, 4, 64, 32}, ProductShape{1, 70, 1, 4, 4, 64, 32},
+                                ProductShape{2, 5, 3, 2, 2, 128, 64}, ProductShape{2, 1, 1, 2, 4, 64, 32}}) {
+    CAPTURE(s.B);
+    CAPTURE(s.T);
+    CAPTURE(s.R);
+    CAPTURE(s.Hk);
+    CAPTURE(s.Hv);
+    CAPTURE(s.Dk);
+    CAPTURE(s.Dv);
+    const ProductInputs in = product_inputs(s);
+    std::vector<float> want_y, want_state, split_y, split_state;
+    product_reference(s, in, true, want_y, want_state);
+    product_reference(s, in, false, split_y, split_state);
+    auto a = product_arrays(s, in, stream);
+    eval(a);
+    auto out = fast::gated_delta_update(
+        a[0], a[1], a[2], a[3], a[4], a[5], std::nullopt, std::nullopt, false, stream);
+    CHECK_EQ(out[0].shape(), Shape{s.B, s.T, s.Hv, s.Dv});
+    eval(out);
+    if (s.B == 1) {
+      CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(),
+               static_cast<int64_t>(s.Dk == 64 ? omarchy::ComputeKernel::GatedDeltaProductK64BF16
+                                               : omarchy::ComputeKernel::GatedDeltaProductBF16));
+    }
+    const auto got_y = materialize_f32(out[0], stream);
+    const auto got_state = materialize_f32(out[1], stream);
+    const size_t fused_diff = bits_differing(got_y, want_y) + bits_differing(got_state, want_state);
+    const size_t split_diff = bits_differing(got_y, split_y) + bits_differing(got_state, split_state);
+    CHECK_EQ(std::min(fused_diff, split_diff), 0);
+
+    // A mask keeps the composed ops; an all-true one must give the same recurrence.
+    auto composed = fast::gated_delta_update(
+        a[0], a[1], a[2], a[3], a[4], a[5], ones({s.B, s.T}, bool_, stream), std::nullopt, false, stream);
+    const auto y = materialize_f32(composed[0], stream);
+    const auto state = materialize_f32(composed[1], stream);
+    check_close(y, std::vector<double>(want_y.begin(), want_y.end()), 0.02, "composed product y");
+    check_close(state, std::vector<double>(want_state.begin(), want_state.end()), 2e-4, "composed product state");
+  }
+}
+
+TEST_CASE("gated delta product: gradient, raw gates and step-count check") {
+  if (!compute_available()) return;
+  Stream stream = gpu_stream();
+  const ProductShape s{1, 1, 3, 2, 2, 128, 128};
+  const ProductInputs in = product_inputs(s);
+  auto a = product_arrays(s, in, stream);
+  auto run = [&](const array& q) {
+    return fast::gated_delta_update(q, a[1], a[2], a[3], a[4], a[5], std::nullopt, std::nullopt, false, stream);
+  };
+  // One token: y = S q, so the gradient of sum(y) in q is the final state summed over Dv. Dv = 128 is the shape the
+  // one-step fused backward would otherwise claim.
+  auto grad = vjp([&](const std::vector<array>& x) { return std::vector<array>{run(x[0])[0]}; }, {a[0]},
+                  {ones({1, 1, s.Hv, s.Dv}, bfloat16, stream)}).second[0];
+  const auto want = materialize_f32(sum(run(a[0])[1], 2, false, stream), stream);
+  check_close(materialize_f32(grad, stream), std::vector<double>(want.begin(), want.end()), 0.05, "product dq");
+
+  // Raw gates: the decay and beta the op derives must match the caller's own.
+  array decay = array(in.beta.data(), {1, 1, s.Hv}, float32);
+  array rate = array(in.g.data(), {1, 1, s.Hv}, float32);
+  array b = concatenate({rate, negative(rate, stream), rate}, 1, stream);
+  array a_log = zeros({s.Hv}, float32, stream);
+  array dt_bias = zeros({s.Hv}, float32, stream);
+  auto raw = fast::gated_delta_update_raw(
+      a[0], a[1], a[2], decay, b, a_log, dt_bias, a[5], std::nullopt, stream);
+  auto gates = exp(negative(logaddexp(array(0.0f), decay, stream), stream), stream);
+  auto derived = fast::gated_delta_update(
+      a[0], a[1], a[2], gates, sigmoid(b, stream), a[5], std::nullopt, std::nullopt, false, stream);
+  CHECK_EQ(bits_differing(materialize_f32(raw[0], stream), materialize_f32(derived[0], stream)), 0);
+
+  // Four key steps for three tokens is not a whole number of steps per token.
+  CHECK_THROWS_AS(
+      fast::gated_delta_update(
+          zeros({1, 3, 2, kD}, bfloat16, stream), zeros({1, 4, 2, kD}, bfloat16, stream),
+          zeros({1, 4, 2, 64}, bfloat16, stream), zeros({1, 3, 2}, float32, stream),
+          zeros({1, 4, 2}, float32, stream), std::nullopt, std::nullopt, std::nullopt, false, stream),
+      std::invalid_argument);
 }

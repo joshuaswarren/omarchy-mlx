@@ -1,0 +1,116 @@
+--- a/mlx/memory.h
++++ b/mlx/memory.h
+@@ -2,6 +2,7 @@
+ 
+ #pragma once
+ 
++#include <cstdint>
+ #include <cstdlib>
+ #include <vector>
+ 
+@@ -36,6 +37,36 @@
+  * */
+ MLX_API void reset_peak_memory();
+ 
++/* Diagnostic allocation-pool counters.
++ *
++ * These counters describe the backend's reusable allocation pool. They are
++ * diagnostic rather than part of array semantics: backends without a tracked
++ * reuse pool return zeroed counters with enabled=false. In the Omarchy
++ * Vulkan backend, strict_hits are exact size-class reuse hits, wide_hits are
++ * second-chance reuse hits from a larger cached block, misses are allocation
++ * requests neither cache path could serve, and driver_allocations are successful
++ * vkAllocateMemory-backed allocations after those misses.
++ */
++struct MemoryPoolStats {
++  bool enabled{false};
++  uint64_t strict_hits{0};
++  uint64_t wide_hits{0};
++  uint64_t misses{0};
++  uint64_t driver_allocations{0};
++  uint64_t releases{0};
++  uint64_t released_bytes{0};
++  uint64_t pool_bytes_at_miss{0};
++};
++
++/* Get the cumulative allocation-pool counters. */
++MLX_API MemoryPoolStats get_memory_pool_stats();
++
++/* Reset the allocation-pool counters. The tracking enabled state is kept. */
++MLX_API void reset_memory_pool_stats();
++
++/* Enable or disable allocation-pool tracking; returns the previous state. */
++MLX_API bool set_memory_pool_tracking(bool enabled);
++
+ /* Get the cache size in bytes.
+  *
+  * The cache includes memory not currently used that has not been returned
+--- a/mlx/memory.cpp
++++ b/mlx/memory.cpp
+@@ -25,4 +25,16 @@
+   return total;
+ }
+ 
++#ifndef MLX_OMARCHY_BACKEND
++MemoryPoolStats get_memory_pool_stats() {
++  return {};
++}
++
++void reset_memory_pool_stats() {}
++
++bool set_memory_pool_tracking(bool) {
++  return false;
++}
++#endif
++
+ } // namespace mlx::core
+--- a/python/src/memory.cpp
++++ b/python/src/memory.cpp
+@@ -59,6 +59,47 @@
+       Reset the peak memory to zero.
+       )pbdoc");
+   m.def(
++      "get_memory_pool_stats",
++      [] {
++        const auto stats = mx::get_memory_pool_stats();
++        nb::dict out;
++        out["enabled"] = stats.enabled;
++        out["strict_hits"] = stats.strict_hits;
++        out["wide_hits"] = stats.wide_hits;
++        out["misses"] = stats.misses;
++        out["driver_allocations"] = stats.driver_allocations;
++        out["releases"] = stats.releases;
++        out["released_bytes"] = stats.released_bytes;
++        out["pool_bytes_at_miss"] = stats.pool_bytes_at_miss;
++        return out;
++      },
++      R"pbdoc(
++      Get diagnostic allocation-pool counters.
++
++      The Omarchy Vulkan backend reports exact-pool hits, wide-pool hits,
++      misses, driver allocations, and cache-release totals. Backends without
++      a tracked reuse pool return zeroed counters with ``enabled`` false.
++      Tracking is opt-in; call :func:`set_memory_pool_tracking` or set
++      ``MLX_OMARCHY_ALLOC_STATS=1`` before the first allocation.
++      )pbdoc");
++  m.def(
++      "reset_memory_pool_stats",
++      &mx::reset_memory_pool_stats,
++      R"pbdoc(
++      Reset diagnostic allocation-pool counters while preserving the
++      tracking enabled state.
++      )pbdoc");
++  m.def(
++      "set_memory_pool_tracking",
++      &mx::set_memory_pool_tracking,
++      "enabled"_a,
++      R"pbdoc(
++      Enable or disable diagnostic allocation-pool tracking.
++
++      Returns:
++        bool: The previous tracking state.
++      )pbdoc");
++  m.def(
+       "get_cache_memory",
+       &mx::get_cache_memory,
+       R"pbdoc(

@@ -115,6 +115,262 @@ class SessionErrorIsOneRequestTest(unittest.TestCase):
         self.assertFalse(transcriber._closed)
 
 
+class _FakeMx:
+    """The two mx handles _decode_chunk touches; arrays stay numpy."""
+
+    float32 = np.float32
+    gpu = object()
+
+    @staticmethod
+    def eval(*_args):
+        pass
+
+    @staticmethod
+    def stream(_device):
+        import contextlib
+
+        return contextlib.nullcontext()
+
+    @staticmethod
+    def zeros(shape, dtype=None):
+        return np.zeros(shape, dtype=np.float32)
+
+
+class DecodeChunkSpecTest(unittest.TestCase):
+    """The host joint loop resolves covered frames from the window the
+    decoder step already synced, not from a fresh worker submit."""
+
+    def _transcriber(self, spec_frames=5):
+        from types import SimpleNamespace
+
+        from coreml.parakeet_tdt import (
+            DecoderStep, JointDecision, SpeculativeJointWindow,
+        )
+        from coreml.reference import TdtConfig
+
+        transcriber = pd.DictationTranscriber()
+        transcriber._started = True
+        transcriber._mx = _FakeMx
+        transcriber._np = np
+        transcriber._packed = object()
+        transcriber._DecoderStep = DecoderStep
+        transcriber._JointDecision = JointDecision
+        transcriber._SpeculativeJointWindow = SpeculativeJointWindow
+        transcriber._spec_frames = spec_frames
+        transcriber._joint_vocab = 8193
+        transcriber._joint_out = 8198
+        transcriber._reference = SimpleNamespace(
+            tdt=TdtConfig(
+                blank_token_id=8192,
+                durations=[0, 1, 2],
+                max_symbols_per_step=6,
+                vocab_size=8193,
+            )
+        )
+        return transcriber
+
+    def test_covered_joints_resolve_without_a_submit(self):
+        from types import SimpleNamespace
+
+        transcriber = self._transcriber()
+        calls = []
+
+        def run_step(packed, hidden, cell, token, encoder, frame,
+                     skip_lstm=False, dec_in=None, spec_frames=0,
+                     spec_valid=None):
+            calls.append({
+                "frame": frame,
+                "skip_lstm": skip_lstm,
+                "spec_frames": spec_frames,
+                "spec_valid": spec_valid,
+            })
+            rows = None
+            if spec_frames:
+                rows = np.zeros((spec_frames, 8198), dtype=np.float32)
+                rows[0, 7] = 9.0            # base+0 -> token 7
+                rows[0, 8193 + 2] = 8.0     #          -> duration index 2
+                rows[2, 9] = 5.0            # base+2 -> token 9
+                rows[2, 8193 + 1] = 6.0     #          -> duration index 1
+            return np.zeros(3200, dtype=np.float32), 5, 2, None, None, rows
+
+        transcriber._run_step = run_step
+        decisions = {}
+
+        def scripted(**kwargs):
+            hidden = np.zeros((2, 1, 640), dtype=np.float32)
+            cell = np.zeros((2, 1, 640), dtype=np.float32)
+            step = kwargs["run_decoder"](0, hidden, cell)
+            # The decoder step ran on frame 0 and published rows for
+            # frames 1..: the fused fast-path answers frame 0 itself,
+            # the window answers frame 3, and frame 200 misses.
+            decisions["same_frame"] = kwargs["run_joint"](0, step.decoder_state)
+            decisions["covered"] = kwargs["run_joint"](3, step.decoder_state)
+            decisions["miss"] = kwargs["run_joint"](200, step.decoder_state)
+            decisions["re_covered"] = kwargs["run_joint"](201, step.decoder_state)
+            return SimpleNamespace(
+                token_ids=[5], hidden=step.hidden, cell=step.cell)
+
+        transcriber._tdt_decode = scripted
+        token_ids, _hidden, _cell = transcriber._decode_chunk(
+            np.zeros((1, 4, 1024), dtype=np.float32), 4,
+            np.zeros((2, 1, 640), dtype=np.float32),
+            np.zeros((2, 1, 640), dtype=np.float32),
+            threading.Event(),
+        )
+        self.assertEqual(token_ids, [5])
+        # Exactly two submits: the decoder step and the out-of-window
+        # joint. The covered joints (frames 3 and 201) never called it.
+        self.assertEqual(
+            calls,
+            [
+                {"frame": 0, "skip_lstm": False,
+                 "spec_frames": 5, "spec_valid": 4},
+                {"frame": 200, "skip_lstm": True,
+                 "spec_frames": 5, "spec_valid": 4},
+            ],
+        )
+        self.assertEqual(
+            (decisions["same_frame"].token_id,
+             decisions["same_frame"].duration_index), (5, 2))
+        self.assertEqual(
+            (decisions["covered"].token_id,
+             decisions["covered"].duration_index), (9, 1))
+        self.assertEqual(
+            (decisions["miss"].token_id,
+             decisions["miss"].duration_index), (5, 2))
+        self.assertEqual(
+            (decisions["re_covered"].token_id,
+             decisions["re_covered"].duration_index), (7, 2))
+
+    def test_no_window_means_every_joint_submits(self):
+        from types import SimpleNamespace
+
+        transcriber = self._transcriber(spec_frames=0)
+        calls = []
+
+        def run_step(packed, hidden, cell, token, encoder, frame,
+                     skip_lstm=False, dec_in=None, spec_frames=0,
+                     spec_valid=None):
+            calls.append(frame)
+            return np.zeros(3200, dtype=np.float32), 1, 1, None, None, None
+
+        transcriber._run_step = run_step
+
+        def scripted(**kwargs):
+            hidden = np.zeros((2, 1, 640), dtype=np.float32)
+            cell = np.zeros((2, 1, 640), dtype=np.float32)
+            step = kwargs["run_decoder"](0, hidden, cell)
+            kwargs["run_joint"](9, step.decoder_state)
+            kwargs["run_joint"](10, step.decoder_state)
+            return SimpleNamespace(
+                token_ids=[1], hidden=step.hidden, cell=step.cell)
+
+        transcriber._tdt_decode = scripted
+        transcriber._decode_chunk(
+            np.zeros((1, 4, 1024), dtype=np.float32), 4,
+            np.zeros((2, 1, 640), dtype=np.float32),
+            np.zeros((2, 1, 640), dtype=np.float32),
+            threading.Event(),
+        )
+        # decoder @0 + both joints -- the off arm keeps the old
+        # semantics where a joint is always its own submit.
+        self.assertEqual(calls, [0, 9, 10])
+
+
+class StartWiringTest(unittest.TestCase):
+    """_start hands the encoder runner const_cache=True and primes the
+    speculative-joint knobs from the step weights' own constants."""
+
+    def test_start_wires_const_cache_and_the_spec_window(self):
+        import tempfile
+        import types
+
+        root = Path(tempfile.mkdtemp(prefix="dictation-start-"))
+        for child in ("cache", "share", "source"):
+            (root / child).mkdir()
+        captured = {}
+
+        class FakeIsland:
+            def __init__(self, *args, **kwargs):
+                captured["island"] = (args, kwargs)
+
+        class FakeRunner:
+            def __init__(self, mil_path, model_root, island, **kwargs):
+                captured["runner"] = {
+                    "mil_path": mil_path, "model_root": model_root,
+                    "island": island, "kwargs": kwargs,
+                }
+
+        cache_dir = root / "cache"
+        share = root / "share"
+        source = root / "source"
+        fixture = root / "no-fixture.wav"
+
+        class Refusal(Exception):
+            pass
+
+        lock = types.SimpleNamespace(
+            files=[types.SimpleNamespace(
+                path="tokenizer.json", sha256="0" * 64)],
+            tdt=None,
+        )
+        cli = types.SimpleNamespace(
+            TranscribeRefusal=Refusal,
+            ReferenceError=Refusal,
+            _load_pin=lambda: {"assets": {}},
+            _check_runtime_deps=lambda: None,
+            _check_ane_capability=lambda: None,
+            _worker_path=lambda: root / "worker",
+            _share_dir=lambda: share,
+            ReferenceLock=types.SimpleNamespace(load=lambda: lock),
+            _cache_dir=lambda _lock: cache_dir,
+            fetch=types.SimpleNamespace(
+                verify_cache=lambda _dir, _lock: (True, [])),
+            _ensure_encoder_source=lambda *_a: source,
+            default_cache_root=lambda: root,
+            _fixture_path=lambda _dir: fixture,
+            _env_off=lambda _name: False,
+        )
+        step_module = types.SimpleNamespace(
+            _WINDOW_SLOTS=6, _VOCAB=8193, _JOINT_OUT=8198,
+            pack_step_weights=lambda *_a: object(),
+            run_step=lambda *_a, **_k: None,
+        )
+        mx_core = types.SimpleNamespace(
+            gpu=object(), set_default_device=lambda _d: None)
+        modules = {
+            "mlx": types.SimpleNamespace(core=mx_core),
+            "mlx.core": mx_core,
+            "coreml.vulkan_decoder": types.SimpleNamespace(
+                load_decoder=lambda _p: object()),
+            "coreml.vulkan_decoder_step": step_module,
+            "coreml.vulkan_encoder": types.SimpleNamespace(
+                AneIsland=FakeIsland, EncoderRunner=FakeRunner),
+            "coreml.tokenizer": types.SimpleNamespace(
+                ParakeetTokenizer=types.SimpleNamespace(
+                    load=lambda *_a, **_k: object())),
+            "coreml.vulkan_mel": types.SimpleNamespace(
+                extract_chunk_features=lambda *_a: None),
+        }
+        from unittest import mock
+
+        transcriber = pd.DictationTranscriber()
+        with mock.patch.object(pd, "load_cli_module", lambda: cli), \
+                mock.patch.dict("sys.modules", modules):
+            transcriber._start()
+        self.assertIs(captured["runner"]["kwargs"].get("const_cache"), True)
+        self.assertEqual(transcriber._spec_frames, 6)
+        self.assertEqual(transcriber._joint_vocab, 8193)
+        self.assertEqual(transcriber._joint_out, 8198)
+        self.assertIs(
+            transcriber._SpeculativeJointWindow,
+            __import__(
+                "coreml.parakeet_tdt",
+                fromlist=["SpeculativeJointWindow"],
+            ).SpeculativeJointWindow,
+        )
+
+
 class ProbeTest(unittest.TestCase):
     def test_probe_reports_named_facts(self):
         probe = pd.probe_runtime()

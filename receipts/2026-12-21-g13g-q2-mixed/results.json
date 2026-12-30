@@ -1,0 +1,259 @@
+{
+  "scope": "2026-12-21. Vulkan dispatch sequence for eager affine Q2 decode (M=1, K=4096, group=64, transpose=true). Not MLX wall time, Metal speed or model throughput.",
+  "base": "5422ae973911d97421aaba70ea5862014b999cb3",
+  "candidate": "8509a3935f93682896584f1eb36027475a601f6e",
+  "device": "Apple M1 (G13G B1), firmware 13.5.0 (device tree), Linux 7.3.0-6-1-ARCH, vulkan-aurora 1:27.0.0_devel.20261216.243640.bd50f401232-1, glslc 2026.4, GCC 16.1.1",
+  "profile": {
+    "metal": "Coreglass metal-xray AIR only, pinned MLX e3bfb83227c593f289824ee011d1e13e1f44ceb7, metal4.0, m5_pro_20c model. Explicit template specializations of affine_qmv_fast (FP32, Q2/g64, 1x4096x4096, grid 1x512x1, threads 32x2x1): memory ranked first, 1 SIMD collective. attention_nax (FP16, noncausal, no sinks, Q16/K4096, D128, BQ64 BK32 WM4 WN1, grid 1x32x1, threads 32x4x1): compute first, 20 MMA, 4 SIMD collectives, 1 in-loop barrier. No Apple10 hardware measurement.",
+    "vulkan": "coreglass xray shaderdb.log --summary. G13G base before edits: 279 instructions, 95 GPR, no spills. Replay order: cast FP16, A, B FP16, cast BF16, A, B BF16. B: 279/295 instructions respectively, both 95 GPR and no spills. Benefit comes from eliminating two cast dispatches and their intermediate FP32 buffers.",
+    "commands": [
+      "MESA_SHADER_CACHE_DISABLE=true AGX_MESA_DEBUG=shaderdb ./bench 1 4096 4096 base.spv 1 8 mixedF16.spv 1 8",
+      "BF=1 MESA_SHADER_CACHE_DISABLE=true AGX_MESA_DEBUG=shaderdb ./bench 1 4096 4096 base.spv 1 8 mixedBF16.spv 1 8"
+    ]
+  },
+  "dispatch": "A (casts): two CastF16F32 or CastBF16F32, each ceil((N*K/64)/256) groups, compute barrier, QmmVecQ2WordSubgroupF32. A (prewidened control): only that FP32 kernel, constants widened once before timing. B: QmmVecQ2WordSubgroupF32ConstF16 or ConstBF16. Word grid ceil(N/8),1,1 with 256 threads, native subgroup 32. Zero offsets. Each sequence ends with a compute barrier.",
+  "fixture": "Synthetic, no model. Seed 0x9E3779B97F4A7C15. FP32 x, packed uint32 Q2 weights, same rounded 16-bit scales/biases for both arms, shared device-local inputs and separate FP32 outputs. Fixture generator and shader hashes below. CPU only prepares inputs and compares readbacks.",
+  "sha256": {
+    "bench.c": "77ce7a5b0f01a18df59cf31be17ab0c868e62054f3fee92d4ec37cf6af90bf82",
+    "qmm_vec.comp": "79140e616c5852626e602de7604f55f11c4ea43ac3976c0244ee2b18d17d6e1e",
+    "candidate.comp": "95f5293b2c77998c72751677923c60d082877262a245330e44c9c93803b52a52",
+    "cast.comp": "1e32bc030f479c5593d7af17bedcd1fd651505ad2be0c2725da2fc6399d61684",
+    "base.spv": "028c825543fb7d61d63f6a8cc1f964f24318d696ead7d4af07c38924b8d48b54",
+    "mixedBF16.spv": "11a150c1ce37889791c0d7168ea9aac6af7214beb297781f70d86d26e04edf4a",
+    "mixedF16.spv": "cf0eb45e0a20676a203318a29e79487c7ec7822473f8d19d3219e4c93c9053bb",
+    "castBF16.spv": "f1eb5f87e71cf39d537fd4bb97f4a6d4b01e498db6b61bbc8997140004aa4b08",
+    "castF16.spv": "8b5ffe87140d8f40f1503fcc7395e040c439db37ad7ce4c4ea8d642abcf8b322"
+  },
+  "method": "Each row lists all nine ABBA rounds (microseconds, three fresh processes x three rounds). Each slot warms up twice, then times submit through fence divided by eight iterations. Drop round zero of each process; average the two A slots and the two B slots per retained round. Report median per arm over six rounds. Latency reduction = 100*(1-B/A). No best-of timing.",
+  "thermal": "Exclusive GPU lock, no serving workload, normal power management. macsmc-battery 34.2 C before and after (no die sensor). Fresh process reopened renderD128 and passed FP16 4096x4096 parity.",
+  "parity": "Each process compares final device readbacks against its first A slot by uint32 bits. Zero mismatches in 36 ABBA processes, 8 extra (N,K) cases (9,64), (4099,512), (513,1088), (8192,8192) for both dtypes and one reopen. Negative control with FP16 input interpreted by the BF16 variant failed 4096/4096 as expected (exit 3).",
+  "replay_from_repo_root": [
+    "set -euo pipefail; root=$PWD; r=$root/receipts/2026-12-21-g13g-q2-mixed; cd \"$(mktemp -d)\"",
+    "base=5422ae973911d97421aaba70ea5862014b999cb3; head=8509a3935f93682896584f1eb36027475a601f6e; s=overlay/mlx/backend/omarchy/shaders",
+    "git -C \"$root\" show \"$base:overlay/tests/omarchy/qmm_tile_bench/qmm_tile_bench.c\" > original.c; patch -s -o bench.c original.c < \"$r/bench.patch\"",
+    "for f in qmm_vec.comp cast.comp omarchy_half.h omarchy_trig.h; do git -C \"$root\" show \"$base:$s/$f\" > \"$f\"; done; git -C \"$root\" show \"$head:$s/qmm_vec.comp\" > candidate.comp",
+    "flock -w 20 /tmp/m1-gpu.lock timeout 120 bash \"$r/abba.sh\"",
+    "coreglass xray \"$r/shaderdb.log\" --summary"
+  ],
+  "samples": {
+    "F16 casts 4096": {
+      "median_A_us": 353.364,
+      "median_B_us": 312.709,
+      "latency_reduction_pct": 11.5,
+      "B_faster_of_6": 6,
+      "ABBA_us": [
+        [346.201, 307.571, 317.738, 355.31],
+        [361.196, 336.498, 308.029, 370.232],
+        [354.493, 310.519, 307.654, 346.67],
+        [370.576, 308.623, 304.05, 347.394],
+        [342.18, 314.79, 317.811, 346.628],
+        [349.17, 310.55, 329.009, 342.878],
+        [343.8, 303.795, 323.686, 362.238],
+        [347.644, 306.655, 311.582, 364.649],
+        [356.113, 307.55, 308.186, 356.316]
+      ]
+    },
+    "F16 casts 12288": {
+      "median_A_us": 1090.775,
+      "median_B_us": 933.169,
+      "latency_reduction_pct": 14.45,
+      "B_faster_of_6": 6,
+      "ABBA_us": [
+        [1106.494, 928.693, 920.391, 1086.895],
+        [1100.864, 919.766, 939.74, 1090.119],
+        [1092.781, 928.99, 926.953, 1090.968],
+        [1098.728, 949.625, 933.76, 1104.577],
+        [1082.171, 920.912, 925.401, 1091.114],
+        [1085.65, 954.479, 940.391, 1110.739],
+        [1078.265, 945.031, 933.271, 1075.942],
+        [1097.431, 927.313, 945.859, 1081.921],
+        [1081.984, 954.943, 924.922, 1074.697]
+      ]
+    },
+    "F16 casts 32768": {
+      "median_A_us": 2886.7,
+      "median_B_us": 2450.578,
+      "latency_reduction_pct": 15.11,
+      "B_faster_of_6": 6,
+      "ABBA_us": [
+        [2879.609, 2432.028, 2436.992, 2901.843],
+        [2885.25, 2439.914, 2458.695, 2877.13],
+        [2889.073, 2442.07, 2441.075, 2894.343],
+        [3030.124, 2454.398, 2462.664, 2899.687],
+        [2901.895, 2447.882, 2462.596, 2902.177],
+        [2932.901, 2467.726, 2461.726, 2878.125],
+        [2882.015, 2434.356, 2449.643, 2902.421],
+        [2883.041, 2454.341, 2449.361, 2878.01],
+        [2886.432, 2456.127, 2438.961, 2876.953]
+      ]
+    },
+    "F16 prewidened 4096": {
+      "median_A_us": 322.653,
+      "median_B_us": 313.868,
+      "latency_reduction_pct": 2.72,
+      "B_faster_of_6": 4,
+      "ABBA_us": [
+        [337.592, 312.957, 316.243, 312.8],
+        [315.832, 329.727, 322.967, 313.878],
+        [313.358, 313.863, 335.082, 324.233],
+        [313.779, 318.618, 324.889, 310.863],
+        [317.274, 311.503, 309.399, 330.675],
+        [321.722, 309.988, 311.524, 337.337],
+        [345.045, 309.269, 347.055, 343.993],
+        [338.878, 309.003, 310.3, 316.514],
+        [320.43, 322.941, 311.019, 322.233]
+      ]
+    },
+    "F16 prewidened 12288": {
+      "median_A_us": 939.492,
+      "median_B_us": 933.86,
+      "latency_reduction_pct": 0.6,
+      "B_faster_of_6": 5,
+      "ABBA_us": [
+        [969.093, 922.537, 926.219, 952.927],
+        [937.453, 948.182, 938.0, 948.641],
+        [932.245, 922.589, 947.854, 943.328],
+        [928.99, 941.099, 934.839, 930.432],
+        [946.177, 922.823, 941.599, 929.485],
+        [935.963, 933.172, 939.146, 946.344],
+        [927.099, 941.115, 921.412, 947.745],
+        [933.927, 925.417, 939.578, 932.662],
+        [954.255, 920.458, 920.406, 928.406]
+      ]
+    },
+    "F16 prewidened 32768": {
+      "median_A_us": 2471.968,
+      "median_B_us": 2455.481,
+      "latency_reduction_pct": 0.67,
+      "B_faster_of_6": 6,
+      "ABBA_us": [
+        [2512.049, 2420.07, 2436.356, 2441.794],
+        [2452.934, 2430.721, 2449.44, 2441.513],
+        [2456.606, 2435.518, 2459.627, 2456.361],
+        [2925.739, 2483.747, 2447.127, 2483.205],
+        [2458.934, 2457.064, 2456.695, 2494.731],
+        [2473.408, 2464.492, 2464.07, 2478.627],
+        [2674.845, 2469.465, 2442.981, 2469.32],
+        [2463.283, 2467.33, 2440.836, 2472.554],
+        [2472.283, 2465.268, 2454.939, 2481.913]
+      ]
+    },
+    "BF16 casts 4096": {
+      "median_A_us": 359.339,
+      "median_B_us": 317.679,
+      "latency_reduction_pct": 11.59,
+      "B_faster_of_6": 6,
+      "ABBA_us": [
+        [350.076, 345.904, 315.915, 355.055],
+        [352.363, 332.082, 308.524, 364.284],
+        [359.607, 312.108, 339.42, 368.248],
+        [348.222, 327.055, 323.191, 348.045],
+        [345.175, 310.248, 329.113, 362.607],
+        [347.04, 311.962, 310.998, 371.003],
+        [376.347, 351.576, 374.066, 382.639],
+        [348.295, 310.957, 320.399, 371.019],
+        [349.545, 315.311, 315.701, 372.326]
+      ]
+    },
+    "BF16 casts 12288": {
+      "median_A_us": 1084.822,
+      "median_B_us": 939.466,
+      "latency_reduction_pct": 13.4,
+      "B_faster_of_6": 6,
+      "ABBA_us": [
+        [1090.588, 933.651, 947.469, 1075.718],
+        [1075.739, 946.724, 940.943, 1096.26],
+        [1088.051, 925.141, 949.073, 1091.879],
+        [1090.353, 924.599, 946.833, 1078.583],
+        [1072.307, 945.187, 922.875, 1099.874],
+        [1080.452, 934.328, 945.234, 1086.838],
+        [1085.822, 938.354, 927.193, 1213.66],
+        [1077.702, 929.037, 962.969, 1073.557],
+        [1071.921, 950.557, 927.745, 1074.13]
+      ]
+    },
+    "BF16 casts 32768": {
+      "median_A_us": 2897.043,
+      "median_B_us": 2470.142,
+      "latency_reduction_pct": 14.74,
+      "B_faster_of_6": 6,
+      "ABBA_us": [
+        [3116.28, 2451.143, 2447.82, 2898.359],
+        [2885.276, 2450.304, 2485.747, 2882.14],
+        [2884.557, 2454.762, 2455.684, 2904.463],
+        [2889.739, 2482.101, 2454.231, 2891.01],
+        [2895.896, 2471.856, 2458.851, 2903.255],
+        [2917.479, 2474.018, 2482.804, 2896.843],
+        [2951.479, 2478.846, 2463.424, 2900.854],
+        [2892.062, 2479.08, 2465.439, 2885.468],
+        [2967.926, 2487.7, 2458.914, 2906.765]
+      ]
+    },
+    "BF16 prewidened 4096": {
+      "median_A_us": 317.269,
+      "median_B_us": 319.049,
+      "latency_reduction_pct": -0.56,
+      "B_faster_of_6": 4,
+      "ABBA_us": [
+        [313.269, 306.425, 307.076, 309.045],
+        [317.665, 320.769, 307.769, 315.399],
+        [313.733, 315.378, 326.363, 312.941],
+        [313.201, 310.363, 310.217, 322.097],
+        [324.446, 307.644, 309.941, 311.566],
+        [328.227, 329.983, 312.868, 318.113],
+        [317.087, 310.17, 311.196, 314.457],
+        [323.779, 324.665, 309.79, 315.259],
+        [311.753, 321.847, 324.712, 313.373]
+      ]
+    },
+    "BF16 prewidened 12288": {
+      "median_A_us": 942.34,
+      "median_B_us": 940.439,
+      "latency_reduction_pct": 0.2,
+      "B_faster_of_6": 3,
+      "ABBA_us": [
+        [941.432, 939.562, 960.208, 944.708],
+        [933.438, 942.37, 927.589, 952.656],
+        [927.198, 953.073, 934.198, 929.599],
+        [928.01, 933.63, 927.771, 924.333],
+        [945.901, 927.406, 947.078, 937.365],
+        [929.485, 938.422, 930.25, 960.969],
+        [958.417, 947.833, 938.12, 946.963],
+        [945.526, 955.463, 932.552, 929.255],
+        [937.13, 955.094, 947.198, 961.036]
+      ]
+    },
+    "BF16 prewidened 32768": {
+      "median_A_us": 2468.385,
+      "median_B_us": 2470.557,
+      "latency_reduction_pct": -0.09,
+      "B_faster_of_6": 1,
+      "ABBA_us": [
+        [2485.471, 2473.044, 2473.742, 2470.455],
+        [2476.512, 2463.518, 2478.549, 2462.851],
+        [2468.632, 2462.679, 2477.481, 2465.544],
+        [2468.101, 2471.596, 2451.684, 2462.346],
+        [2454.981, 2475.778, 2458.117, 2473.09],
+        [2455.32, 2482.721, 2449.492, 2453.096],
+        [2455.117, 2473.872, 2468.721, 2477.554],
+        [2469.174, 2477.835, 2469.424, 2475.127],
+        [2469.309, 2479.231, 2472.356, 2484.476]
+      ]
+    }
+  },
+  "MLX": {
+    "source_stamp": "8509a3935f93",
+    "test_binary_sha256": "ec28f97b31dab7a1ad26c11c168e147eda815fac67af61fdb9b97cb052fa5c40",
+    "provenance": "M1 native GCC Release, MLX_BUILD_CPU=OFF, no wheel. All five CMake-generated SPIR-V binaries match the raw timing binaries byte for byte. Timings above exclude MLX host dispatch.",
+    "commands": [
+      "git checkout --detach 8509a3935f93682896584f1eb36027475a601f6e # in a fresh clone",
+      "scripts/prepare-mlx.sh",
+      "CMAKE_INCLUDE_PATH=/usr/include/openblas cmake -S .work/mlx -B build -G Ninja -DMLX_BUILD_OMARCHY=ON -DMLX_BUILD_CPU=OFF -DMLX_BUILD_METAL=OFF -DMLX_BUILD_CUDA=OFF -DMLX_BUILD_TESTS=ON -DMLX_BUILD_EXAMPLES=OFF -DMLX_BUILD_BENCHMARKS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF -DCMAKE_BUILD_TYPE=Release",
+      "cmake --build build --parallel 4 --target omarchy_matmul_family_tests",
+      "export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/aurora_icd.aarch64.json; t=build/tests/omarchy/omarchy_matmul_family_tests",
+      "MLX_OMARCHY_TRACE_QMM_VEC=1 flock -w 20 /tmp/m1-gpu.lock timeout 120 \"$t\" --test-case=\"Q2 decode reads narrow affine constants*\" --success",
+      "flock -w 20 /tmp/m1-gpu.lock timeout 120 \"$t\" --test-case=\"Q2 decode reads*,batched quantized_matmul*,quantized_matmul flattens*,qmm_vec packed-word*,qmm_vec group-128*\" --duration"
+    ],
+    "result": "16/16 assertions, four QmmVecQ2WordSubgroup trace events. N=4099 K=512 FP16 and BF16 constants stay narrow in the single-row graph, widen in the two-row graph and match explicit FP32 casts bitwise. Turning the word path off between construction and eval also matches. Related run: six cases, 857/857 assertions."
+  }
+}

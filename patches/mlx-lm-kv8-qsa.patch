@@ -1,0 +1,48 @@
+--- a/mlx_lm/models/base.py
++++ b/mlx_lm/models/base.py
+@@ -192,6 +192,45 @@
+     if hasattr(cache, "bits"):
+         if sinks is not None:
+             raise ValueError("Quantized SDPA does not support attention sinks.")
++        B, Hq, L, D = queries.shape
++        Hkv = keys[0].shape[1]
++        S = keys[0].shape[2]
++        # QSA boolean mask: route KV8 stage64 before plain L==1 q8 decode.
++        if (
++            cache.bits == 8 and cache.group_size == 64 and D == 256 and B == 1
++            and 1 <= L <= 8 and 0 < S <= 1048576
++            and Hq == Hkv * 8 and Hq <= 65535
++            and queries.dtype == mx.bfloat16
++            and sinks is None
++            and (mask is None or (
++                isinstance(mask, mx.array) and mask.dtype == mx.bool_
++                and mask.shape == (1, 1, L, S)
++            ))
++            and hasattr(mx.fast, "quantized_sdpa_decode")
++            and mx.default_device() == mx.gpu
++            and ("Apple" in (name := mx.device_info().get("device_name", "")) or "RADV" in name)
++            and os.environ.get("MLX_OMARCHY_Q8_SDPA") != "0"
++            and os.environ.get("MLX_OMARCHY_SDPA_SPLIT_Q8") != "0"
++        ):
++            kq, ks, kb = keys
++            vq, vs, vb = values
++            ok_shapes = all(
++                codes.dtype == mx.uint32 and codes.shape == (1, Hkv, S, 64)
++                and scales.dtype == biases.dtype == mx.bfloat16
++                and scales.shape == biases.shape == (1, Hkv, S, 4)
++                for codes, scales, biases in ((kq, ks, kb), (vq, vs, vb))
++            )
++            if ok_shapes:
++                route_mask = mask
++                if route_mask is not None:
++                    route_mask = mx.where(
++                        route_mask, mx.array(0, mx.bfloat16), mx.array(-mx.inf, mx.bfloat16)
++                    )
++                return mx.fast.quantized_sdpa_decode(
++                    queries, kq, ks, kb, vq, vs, vb,
++                    scale=scale, mask=route_mask,
++                    group_size=cache.group_size, bits=cache.bits,
++                )
+         if _q8_sdpa_decode_ok(
+             queries, keys, values, mask, cache.group_size, cache.bits
+         ):

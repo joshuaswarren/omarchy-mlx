@@ -139,6 +139,11 @@ layout(push_constant) uniform Params {
   uint lhs_offset;
   uint rhs_offset;
   uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
   uint flags;
 } params;
 
@@ -202,8 +207,7 @@ void main() {
     uint local_index = 0u;
     // Flag bit 31: legacy walk, one load per element per round trip,
     // identical element order and compares (bit-identical to the
-    // prefetch arm; chosen per chip and by
-    // MLX_OMARCHY_LSE_ARGREDUCE_PREFETCH).
+    // prefetch arm; MLX_OMARCHY_LSE_ARGREDUCE_PREFETCH=0 selects it).
     if ((params.flags & 0x80000000u) != 0u) {
       for (uint index = thread; index < row_length; index += 256u) {
         VAL_TYPE next = LOAD_AT(start + index);

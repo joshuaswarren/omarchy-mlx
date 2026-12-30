@@ -92,9 +92,40 @@ def counts(xml):
         return None
 
 
+def _finite_nonneg(value):
+    """A receipt number usable as a timing: None for bools, non-numbers,
+    non-finite floats, and whole numbers past the float range."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        fval = float(value)
+    except OverflowError:
+        return None
+    return fval if math.isfinite(fval) and fval >= 0 else None
+
+
 def ane_result(rc, result, mac):
     summary = {'status': 'unavailable' if rc in (2, 127) else 'fail', 'exit': rc}
-    if rc == 0 and result.get('available') is True:
+    # The wheel's omarchy-ane-smoke is the kit-side wrapper: its `ane`
+    # answer is absent/match/mismatch/unavailable (tools/ane_smoke.py).
+    answer = result.get('ane')
+    if answer == 'absent':
+        summary.update(status='absent', reason='ane_absent')
+        return summary
+    if answer == 'unavailable':
+        summary.update(status='unavailable', reason='ane_unavailable')
+        return summary
+    if answer == 'mismatch':
+        summary.update(status='fail', reason='ane_mismatch')
+        return summary
+    if answer == 'match':
+        calls = result.get('calls')
+        golden = result.get('golden_sha256')
+        if (result.get('errors') == 0 and calls == 20
+                and golden and result.get('sha256') == golden):
+            summary.update(status='pass', passed=20, failed=0,
+                           golden_sha256=golden)
+    elif rc == 0 and result.get('available') is True:
         if mac:
             summary.update(status='coreml_pass_placement_unverified', passed=20, failed=0)
         else:
@@ -105,7 +136,7 @@ def ane_result(rc, result, mac):
                 summary.update(status='pass', passed=20, failed=0, golden_sha256=golden)
     for key in ('min_ms', 'median_ms'):
         value = result.get(key)
-        if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
+        if _finite_nonneg(value) is not None:
             summary[key] = value
     return summary
 
@@ -121,8 +152,8 @@ def benchmark_result(result):
             or type(result.get('prompt_tokens')) is not int or result['prompt_tokens'] <= 0):
         return None
     metrics = ('decode_tps', 'prefill_tps', 'prefill_s')
-    if any(type(result.get(k)) not in (int, float) or not math.isfinite(result[k])
-           or result[k] <= 0 for k in metrics):
+    if any(_finite_nonneg(result.get(k)) is None or result[k] <= 0
+           for k in metrics):
         return None
     row = {k: result[k] for k in (*metrics, 'generated', 'prompt_tokens', 'ids_sha256_16', 'device')}
     if 'generated_ids' in result:
@@ -458,6 +489,20 @@ def run_benchmark(args, work, env, py, wheel):
     return result
 
 
+def ane_smoke_argv(py, mac):
+    """The `ane` step command. On a Mac it is the bundled coreml_smoke.py;
+    on Linux it is `omarchy-ane-smoke` from the venv's bin when the wheel
+    ships it, else the bare name on PATH (the omarchy-ane-dkms driver's own
+    script) so a machine without the new wheel entry point still reports
+    the driver's real answer instead of 127."""
+    if mac:
+        return [py, str(BENCH.parent / 'coreml_smoke.py')]
+    venv_smoke = Path(py).parent / 'omarchy-ane-smoke'
+    if venv_smoke.is_file():
+        return [str(venv_smoke), '--timeout', '60']
+    return ['omarchy-ane-smoke', '--timeout', '60']
+
+
 def run(args, work, mac, env, r):
     if args.icd:
         env.update(VK_DRIVER_FILES=str(args.icd), VK_ICD_FILENAMES=str(args.icd))
@@ -475,7 +520,7 @@ def run(args, work, mac, env, r):
     code = 'import mlx.core as mx; mx.set_default_device(mx.gpu); exec(open("correctness.py").read())'
     rc, out = command([py, '-c', code], env, 100, BENCH.parent)
     failed = correctness_checks(rc, out, r)
-    ane = [py, BENCH.parent / 'coreml_smoke.py'] if mac else ['omarchy-ane-smoke']
+    ane = ane_smoke_argv(py, mac)
     rc, out = command(ane, env, 105, work)
     r['ane'] = ane_result(rc, read_json(out), mac)
     if rc not in (0, 1, 2, 127):

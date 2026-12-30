@@ -18,7 +18,13 @@ import numpy as np
 
 from . import model as laya_model
 from .jsonfile import read_json_object
-from .sequence import LayaTokenizer, collate, encode_questions, temp_bucket
+from .sequence import (
+    LayaTokenizer,
+    collate,
+    encode_questions,
+    temp_bucket,
+    temperatures_from_config,
+)
 
 
 class LayaEngine:
@@ -36,8 +42,7 @@ class LayaEngine:
         self.max_len = int(self.cfg["max_len"])
         self.head_max_len = int(self.cfg["head_max_len"])
         self.head_layers = int(self.cfg["head_layers"])
-        self.temperature = self.cfg.get("temperature", [1.0, 1.0, 1.0])
-        self.temperature_by_options = self.cfg.get("temperature_by_options", {})
+        self.temperature, self.temperature_by_options = temperatures_from_config(self.cfg)
         self.tok = LayaTokenizer(model_dir / "tokenizer")
         self.enc_cfg = laya_model.load_encoder_config(model_dir / "encoder")
         if dtype is None:

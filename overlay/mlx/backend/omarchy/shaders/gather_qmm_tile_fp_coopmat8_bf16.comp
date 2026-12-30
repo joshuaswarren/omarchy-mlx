@@ -13,7 +13,7 @@
 // bits vs bf16's 8).
 //
 // Workgroup geometry (v8): 128 lanes = four 32-lane subgroups (1x4 M/N grid),
-// covering 32 rows (gl_WorkGroupID.y) x 128 columns (gl_WorkGroupID.x), K
+// owning chunk starts in 32 rows (gl_WorkGroupID.y) x 128 columns (gl_WorkGroupID.x), K
 // tiled in steps of 32. All 128 threads stage 32x32 of X (1 uvec4/thread) and
 // dequantize 128x32 of W (1 column x 32 K-elements per thread = 1 uvec4 load
 // for 4-bit, 2 uvec4 loads for 8-bit, and 1 uint32 scale word covering both
@@ -22,8 +22,8 @@
 // accumulators, 2.0 FMAs/coopMatLoad), keeping all 4 subgroups active for
 // every run_len >= 1 with zero duplicate sW loads and half the sX traffic vs
 // TN=64.
-// Shared memory: 14,080 B (sX 2560 + sW 10240 + sDrain 1024 + sLhs 128 +
-// sRhs 128), fitting 2 WGs/core on 32 KiB LDS parts.
+// Shared memory: 14,080 B (sX 2560 + sW 10240 + sDrain 1024 + sRhs 256),
+// fitting 2 WGs/core on 32 KiB LDS parts.
 
 #version 460
 #extension GL_KHR_cooperative_matrix : require
@@ -123,8 +123,7 @@ vec2 fp8_pair_scaled(uint w16) {
 shared uvec4 sX[TM * LDV];        // 32 x 40 bf16 row-major activations (2560 B)
 shared uvec4 sW[TN * LDV];        // 128 x 40 bf16 N-major weights (10240 B)
 shared float sDrain[4u * 64u];    // 4 x (8 x 8) f32 tail-drain blocks (1024 B)
-shared uint sLhs[TM];             // 32 row indices (128 B)
-shared uint sRhs[TM];             // 32 expert indices (128 B)
+shared uint sRhs[2u * TM];        // window plus the last chunk's lookahead
 
 #define DRAIN_TAIL_BLOCK(A, MOFF, COL_OFF)                                                \
   do {                                                                                    \
@@ -178,6 +177,30 @@ shared uint sRhs[TM];             // 32 expert indices (128 B)
     }                                                                                     \
   } while (false)
 
+// A window owns the chunks that start in it. Only its first expert can
+// continue from an earlier window. Find that expert's first row to recover
+// its chunk alignment, then skip the rows the previous window owns.
+uint first_chunk(uint base, uint r0, uint nrows) {
+  if (r0 == 0u || rhs_index.values[base + r0 - 1u] != sRhs[0]) {
+    return 0u;
+  }
+  uint lo = 0u, hi = r0;
+  while (lo < hi) {
+    uint mid = (lo + hi) >> 1u;
+    if (rhs_index.values[base + mid] < sRhs[0]) {
+      lo = mid + 1u;
+    } else {
+      hi = mid;
+    }
+  }
+  uint next = (lo - r0) & (TM - 1u);
+  uint row = 0u;
+  while (row < min(next, nrows) && sRhs[row] == sRhs[0]) {
+    ++row;
+  }
+  return row;
+}
+
 void main() {
   uint t = gl_LocalInvocationID.x;
   uint sg = gl_SubgroupID;
@@ -185,7 +208,7 @@ void main() {
   uint n0 = gl_WorkGroupID.x * TN;
   uint r0 = gl_WorkGroupID.y * TM;
   uint rows_total = params.shape[0];
-  uint nrows = min(TM, rows_total - r0);
+  uint nrows = min(2u * TM, rows_total - r0);
   uint K = params.matrix_k;
   uint N = params.matrix_n;
   uint k_vecs = K >> 3u;
@@ -201,10 +224,8 @@ void main() {
   uint rhs_word_base = params.out_strides[0];
   bool has_gs = (params.flags & 4u) != 0u;
 
-  if (t < TM) {
-    bool valid = (t < nrows);
-    sLhs[t] = valid ? lhs_index.values[lhs_word_base + r0 + t] : 0u;
-    sRhs[t] = valid ? rhs_index.values[rhs_word_base + r0 + t] : 0u;
+  if (t < nrows) {
+    sRhs[t] = rhs_index.values[rhs_word_base + r0 + t];
   }
   barrier();
 
@@ -217,16 +238,17 @@ void main() {
   bool col_valid = (n0 + col) < N;
   uint clamped_col = min(n0 + col, N - 1u);
 
-  uint run_begin = 0u;
-  while (run_begin < nrows) {
+  uint run_begin = first_chunk(rhs_word_base, r0, nrows);
+  while (run_begin < min(TM, nrows)) {
     uint expert = sRhs[run_begin];
     uint run_end = run_begin + 1u;
-    while (run_end < nrows && sRhs[run_end] == expert) {
+    while (run_end < min(run_begin + TM, nrows) && sRhs[run_end] == expert) {
       ++run_end;
     }
     uint run_len = run_end - run_begin;
     uint my_nm = (run_len + 7u) >> 3u;  // 1..4
-    uint x_lhs_off = (x_row < run_len) ? (sLhs[run_begin + x_row] * k_vecs) : 0u;
+    uint x_lhs_off = (x_row < run_len)
+        ? lhs_index.values[lhs_word_base + r0 + run_begin + x_row] * k_vecs : 0u;
 
     coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator> acc00 =
         coopmat<float, gl_ScopeSubgroup, 8, 8, gl_MatrixUseAccumulator>(0.0);

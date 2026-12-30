@@ -1,9 +1,11 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// SDPA VJP P/dS pass (upstream #4563 sdpa_vjp_ds twin), full-length form:
-// for every score element,
-//   P  = exp(scale * S - lse)     (0 on fully masked rows / past causal)
+// SDPA VJP P/dS pass (upstream #4563 and #5214 sdpa_vjp_ds twin) over one
+// score tile, rows [i0, i0 + bq) x columns [j0, j0 + bk) of the qL x kL
+// plane (the whole plane when the backward is not tiled). For every element,
+//   P  = exp(scale * S - lse)     (0 on fully masked rows / past causal /
+//                                  outside the sliding window)
 //   dS = P * (dP - delta) * scale
 // S and dP are the float32 score tiles the caller's matmuls produced; dS
 // lands in S's buffer (each element read then rewritten by exactly one
@@ -11,8 +13,8 @@
 // rowsum(o * cot_o)) are float32 [B*H*qL]. The causal limit sits at
 // j == i + (kL - qL); a negative offset (prefix queries) rides the same
 // uint in two's complement. Fully masked rows carry lse == -inf; the dead
-// guard keeps exp(-inf - -inf) from producing NaN, so dead rows contribute
-// zero gradients.
+// guard keeps exp(-inf - -inf) from producing NaN. Masked scores also skip
+// the dP/delta arithmetic: zero times an overflowing cotangent is not zero.
 
 #version 460
 
@@ -36,15 +38,15 @@ layout(push_constant) uniform Params {
   uint output_offset;  // P
   uint aux_size;
   uint aux_offset;
-  uint matrix_m;     // qL (rows)
-  uint matrix_n;     // kL (cols)
+  uint matrix_m;     // bq (tile rows)
+  uint matrix_n;     // bk (tile cols)
   uint matrix_k;     // B*H
   uint flags;        // bit0: causal
   float alpha;       // scale
   float beta_f;
   uint dims;         // diag_off, two's complement for negatives
-  uint shape[4];     // [0]=lse offset [1]=odo offset
-  uint in_strides[4];
+  uint shape[4];     // [0]=lse offset [1]=odo offset [2]=i0 [3]=j0
+  uint in_strides[4];  // [0]=qL [1]=window (0 = none)
   uint out_strides[4];
 } params;
 
@@ -57,22 +59,27 @@ void main() {
   }
   uint sbase = (uint(bh) * uint(params.matrix_m) + uint(row)) *
       uint(params.matrix_n);
-  uint qi = uint(bh) * uint(params.matrix_m) + uint(row);
+  uint qi = uint(bh) * params.in_strides[0] + params.shape[2] + uint(row);
 
   float l = lse_buf.v[params.shape[0] + qi];
-  float dlt = odo_buf.v[params.shape[1] + qi];
   bool dead = (l < 0.0f) && isinf(l);
-  int lim = row + int(params.dims);
+  bool causal = (params.flags & 1u) != 0u;
+  int window = int(params.in_strides[1]);
+  // Distance from the key back to the query, which sits at key position
+  // i + diag_off.
+  int dist = int(params.shape[2]) + row + int(params.dims) -
+      (int(params.shape[3]) + col);
 
-  float pv;
-  if (dead ||
-      ((params.flags & 1u) != 0u && col > lim)) {
-    pv = 0.0f;
-  } else {
+  bool masked = dead || (causal && dist < 0) ||
+      (window > 0 && (dist >= window || (!causal && -dist >= window)));
+  float pv = 0.0f;
+  float dsv = 0.0f;
+  if (!masked) {
     pv = exp(s_buf.v[params.lhs_offset + sbase + uint(col)] * params.alpha - l);
+    float dlt = odo_buf.v[params.shape[1] + qi];
+    dsv = pv * (dp_buf.v[params.rhs_offset + sbase + uint(col)] - dlt) *
+        params.alpha;
   }
-  float dsv = pv * (dp_buf.v[params.rhs_offset + sbase + uint(col)] - dlt) *
-      params.alpha;
 
   s_buf.v[params.lhs_offset + sbase + uint(col)] = dsv;
   p_buf.v[params.output_offset + sbase + uint(col)] = pv;

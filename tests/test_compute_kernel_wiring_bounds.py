@@ -79,6 +79,12 @@ def _make_tree(root, values=None, rows=None, targets=None, extra_src="", newline
     (omarchy / "compute.h").write_bytes(header_text.encode("utf-8"))
     (omarchy / "compute.cpp").write_bytes(cpp_text.encode("utf-8"))
     (omarchy / "CMakeLists.txt").write_bytes(cmake_text.encode("utf-8"))
+    for target in targets:
+        source = target.split(maxsplit=2)[1].rstrip(")")
+        if source.startswith("shaders/"):
+            shader = omarchy / source
+            shader.parent.mkdir(parents=True, exist_ok=True)
+            shader.touch()
     if extra_src:
         (omarchy / "user.cpp").write_bytes(extra_src.encode("utf-8"))
     return pathlib.Path(root), omarchy

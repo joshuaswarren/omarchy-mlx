@@ -13,6 +13,11 @@ import tempfile
 import types
 import unittest
 
+try:
+    import mlx.core as mx
+except (ImportError, OSError):
+    mx = None
+
 REPO = Path(__file__).resolve().parents[1]
 PATCH_031 = REPO / "patches" / "mlx-lm-inkling2-dflash2.patch"
 PATCH_032 = REPO / "patches" / "mlx-lm-0.32" / "mlx-lm-inkling2-dflash2.patch"
@@ -92,6 +97,7 @@ def _stubbed_dflash2(src: str):
         "mlx.core": stub_core,
         "mlx.nn": stub_nn,
         "mlx_lm": pkg_root,
+        "mlx_lm.generate": types.ModuleType("mlx_lm.generate"),
         "mlx_lm.models": pkg_models,
         "mlx_lm.models.cache": pkg_cache,
         "mlx_lm.models.inkling2": pkg_ink,
@@ -162,6 +168,215 @@ class TestInkling2DFlash2Patch(unittest.TestCase):
         self.assertIn("mx.default_device()", src)
         # Must obey MAX_VERIFY_ROWS cap for 0-ULP greedy exactness.
         self.assertIn("MAX_VERIFY_ROWS", src)
+
+    @unittest.skipIf(mx is None, "requires MLX")
+    def test_verify_reports_the_distribution_used_for_sampling(self) -> None:
+        raw = mx.array([3.0, 2.0, 1.0, 0.0])
+
+        class Target:
+            def make_cache(self):
+                return []
+
+            def __call__(self, tokens, *, cache, capture):
+                capture["out"] = mx.zeros((*tokens.shape, 1))
+                return mx.broadcast_to(raw, (*tokens.shape, raw.size))
+
+        cases = (
+            ((0,), [(1, False), (2, False)]),  # first draft rejected
+            ((2, 0), [(1, False), (2, True), (3, False)]),  # partial acceptance
+            ((2, 3), [(1, False), (2, True), (3, True), (0, False)]),  # full acceptance
+        )
+        for drafts, expected in cases:
+            with self.subTest(drafts=drafts), _stubbed_dflash2(_extract_added_file(PATCH_031)) as mod:
+                mod.mx = mx
+                histories, sampled = [], []
+                ids = mx.arange(raw.size)
+
+                def processor(history, logits):
+                    histories.append(history.tolist())
+                    chosen = (history.size - 1) % raw.size
+                    return mx.where(
+                        ids == (chosen + 1) % raw.size, -float("inf"),
+                        logits + 8.0 * (ids == chosen),
+                    )
+
+                def sampler(logprobs):
+                    sampled.append(logprobs[0])
+                    return mx.argmax(logprobs, axis=-1)
+
+                drafter = types.SimpleNamespace(
+                    block_size=3, target_layer_ids=(), draft_vocab=None,
+                    make_cache=list, observe=lambda *_: None,
+                    draft_block=lambda *_, proposal_count: mx.array(drafts[:proposal_count]),
+                )
+                prompt = [0, 3]
+                results = list(mod.dflash2_generate_step(
+                    mx.array(prompt), Target(), drafter, block_size=3, gate=False,
+                    max_tokens=len(expected), sampler=sampler, logits_processors=[processor],
+                ))
+                self.assertEqual([(token, accepted) for token, _, accepted in results], expected)
+                tokens = [token for token, _ in expected]
+                self.assertEqual(histories, [prompt + tokens[:i] for i in range(len(tokens))])
+                self.assertEqual(len(sampled), len(results))
+                for (token, reported, _), used in zip(results, sampled):
+                    self.assertTrue(mx.array_equal(reported, used).item(), f"token {token}")
+                    self.assertEqual(reported[(token + 1) % raw.size].item(), -float("inf"))
+
+    @unittest.skipIf(mx is None, "requires MLX")
+    def test_repair_preserves_target_conditionals_and_cache(self) -> None:
+        mtp_patch = REPO / "patches/mlx-lm-0.32/mlx-lm-inkling2-mtp.patch"
+        mtp_file = mtp_patch.read_text(encoding="utf-8").split("+++ b/mlx_lm/models/inkling2/mtp.py\n", 1)[1]
+        mtp_file = mtp_file.split("\ndiff --git ", 1)[0]
+        mtp_tree = ast.parse("\n".join(line[1:] for line in mtp_file.splitlines() if line.startswith("+")))
+        rollback_names = {"_rewind_kv_cache", "_rewind_conv_states", "_set_conv_capture"}
+        rollback = ast.Module(
+            [n for n in mtp_tree.body if isinstance(n, ast.FunctionDef) and n.name in rollback_names],
+            type_ignores=[],
+        )
+        helpers = {"mx": mx}
+        exec(compile(rollback, "mtp.py", "exec"), helpers)
+        vocab, length, prompt = 23, 12, [2]
+
+        def next_logits(history):
+            peak = (sum(history[-3:]) * 3 + len(history) * 5) % vocab
+            ids = mx.arange(vocab)
+            return mx.where(ids == peak, 4.0, mx.where(ids == (peak + 2) % vocab, 3.8, -5.0))
+
+        def penalize(history, logits):
+            return logits.at[:, history[-1:]].add(-0.5)
+
+        def greedy(lp):
+            return mx.argmax(lp, axis=-1)
+
+        def top_p(lp):
+            order = mx.argsort(-lp, axis=-1)
+            ranked = mx.take_along_axis(lp, order, axis=-1)
+            before = mx.cumsum(mx.exp(ranked), axis=-1, inclusive=False)
+            pick = mx.random.categorical(mx.where(before < 0.8, ranked, -float("inf")))
+            return mx.take_along_axis(order, pick[:, None], axis=-1)[:, 0]
+
+        class KV:
+            def __init__(self):
+                self.tokens = []
+
+            def trim(self, rejected):
+                del self.tokens[-rejected:]
+
+        class Conv(list):
+            mtp_capture = False
+            mtp_windows = None
+
+        class Target:
+            def __init__(self):
+                self.kv, self.conv = KV(), Conv([mx.zeros((1, 2, 1), dtype=mx.uint32)])
+                self.calls = []
+
+            def make_cache(self):
+                return [(self.kv, self.conv)]
+
+            def __call__(self, tokens, *, cache, capture):
+                # Both cache roles must agree before any target forward.
+                expected = ([0, 0] + self.kv.tokens)[-2:]
+                if self.conv[0].reshape(-1).tolist() != expected:
+                    raise AssertionError("conv state includes a rejected suffix")
+                rows = tokens[0].tolist()
+                self.calls.append((tuple(self.kv.tokens), tuple(rows)))
+                result = []
+                for token in rows:
+                    self.kv.tokens.append(token)
+                    result.append(next_logits(self.kv.tokens))
+                x = tokens[:, :, None]
+                if self.conv.mtp_capture:
+                    self.conv.mtp_windows = [(self.conv[0], x)]
+                self.conv[0] = mx.concatenate([self.conv[0], x], axis=1)[:, -2:, :]
+                capture["out"] = x
+                return mx.stack(result)[None]
+
+        def run_oracle(sampler, processor):
+            history, lps, want = list(prompt), [], []
+            mx.random.seed(97)
+            for _ in range(length):
+                raw = next_logits(history)
+                if processor:
+                    raw = processor(mx.array(history), raw[None])[0]
+                lp = raw - mx.logsumexp(raw)
+                token = sampler(lp[None])[0].item()
+                lps.append(lp)
+                want.append(token)
+                history.append(token)
+            return want, mx.stack(lps)
+
+        def run_dflash(sampler, processor, want, faults, repair, stop_after=None):
+            with _stubbed_dflash2(_extract_added_file(PATCH_031)) as mod:
+                mod.mx, mod._greedy_sampler = mx, greedy
+                for name in rollback_names:
+                    setattr(mod, name, helpers[name])
+                target, stats, proposals = Target(), {}, []
+
+                def draft_block(anchor, ctx_h, cache, *unused, proposal_count):
+                    cache.extend(ctx_h.reshape(-1).tolist())
+                    self.assertEqual(cache, target.kv.tokens)
+                    start = len(cache)
+                    self.assertEqual(anchor, want[start - 1])
+                    ids = want[start:start + proposal_count]
+                    if not proposals:
+                        ids = [((x + 1) % vocab if i in faults else x)
+                               for i, x in enumerate(ids)]
+                    proposals.append(ids)
+                    return mx.array(ids)
+
+                drafter = types.SimpleNamespace(
+                    block_size=5, target_layer_ids=(), draft_vocab=None,
+                    make_cache=list, observe=lambda *_: None, draft_block=draft_block,
+                )
+                mx.random.seed(97)
+                stream = mod.dflash2_generate_step(
+                    mx.array(prompt), target, drafter, block_size=5, gate=False,
+                    max_tokens=length, sampler=sampler,
+                    logits_processors=[processor] if processor else None,
+                    internal_repair=repair, repair_stats=stats,
+                )
+                if stop_after is not None:
+                    outputs = [next(stream) for _ in range(stop_after)]
+                    stream.close()
+                else:
+                    outputs = list(stream)
+                return outputs, stats, target.calls, target.kv.tokens
+
+        for sampler, processor in ((greedy, None), (top_p, penalize)):
+            want, oracle_lps = run_oracle(sampler, processor)
+            for faults, attempts, hits, recovered in (
+                ((), 0, 0, 0), ((0,), 0, 0, 0), ((3,), 0, 0, 0),
+                ((1,), 1, 1, 2), ((1, 2), 1, 0, 0),
+            ):
+                with self.subTest(sampler=sampler.__name__, faults=faults):
+                    for repair in (False, True):
+                        out, stats, calls, committed = run_dflash(
+                            sampler, processor, want, faults, repair,
+                        )
+                        self.assertEqual([token for token, _, _ in out], want)
+                        self.assertTrue(mx.array_equal(
+                            mx.stack([lp for _, lp, _ in out]).view(mx.uint32),
+                            oracle_lps.view(mx.uint32),
+                        ).item())
+                        self.assertEqual(committed, prompt + (want if out[-1][2] else want[:-1]))
+                        self.assertEqual(stats["accepted_drafts"], sum(accept for _, _, accept in out))
+                        self.assertEqual(stats["repair_attempts"], attempts if repair else 0)
+                        self.assertEqual(stats["repair_hits"], hits if repair else 0)
+                        self.assertEqual(stats["recovered_drafts"], recovered if repair else 0)
+                        self.assertEqual(stats["verify_passes"],
+                                         stats["proposals"] + stats["repair_attempts"])
+                        if repair and attempts:
+                            self.assertEqual(calls[2][0], tuple(prompt + want[:2]))
+                            self.assertEqual(calls[2][1][0], want[2])
+                            self.assertFalse(out[2][2])  # target replacement is never accepted draft
+
+        # A consumer that stops at the replacement must not pay for a repair.
+        want, _ = run_oracle(greedy, None)
+        out, _, calls, committed = run_dflash(greedy, None, want, (1,), True, stop_after=3)
+        self.assertEqual([token for token, _, _ in out], want[:3])
+        self.assertEqual(len(calls), 2)  # anchor plus the initial verification pass
+        self.assertEqual(committed, prompt + want[:2])  # replacement is the unprocessed anchor
 
     def test_gate_stays_on_for_fast_runs_and_triggers_plain_for_slow(self) -> None:
         src = _extract_added_file(PATCH_031)
@@ -234,6 +449,16 @@ class TestInkling2DFlash2Patch(unittest.TestCase):
                 {"format": "float-quantized"},
             )
 
+    def test_invalid_speculator_taps_and_missing_fields(self) -> None:
+        with _stubbed_dflash2(_extract_added_file(PATCH_031)) as mod:
+            for taps in ([], [-1, 48], [41, 41, 48], [42, 41, 48]):
+                with self.assertRaisesRegex(ValueError, "tap positions"):
+                    mod._normalize_dflash2_config(dict(REDHAT_DFLASH2_CONFIG, aux_hidden_state_layer_ids=taps))
+            cfg = REDHAT_DFLASH2_CONFIG.copy()
+            del cfg["mask_token_id"]
+            with self.assertRaisesRegex(ValueError, "mask_token_id"):
+                mod._normalize_dflash2_config(cfg)
+
     def test_unsupported_speculators_variants_are_refused(self) -> None:
         cases = {
             "sliding_window_non_causal": (False, NotImplementedError),
@@ -288,6 +513,16 @@ class TestInkling2DFlash2Patch(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 2)
         self.assertIn("NAME=REPO@REVISION", proc.stderr)
+
+    def test_last_tap_prefers_out_raw_and_falls_back_to_out(self) -> None:
+        spec = importlib.util.spec_from_file_location("dflash2_bench", BENCH)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        raw, out = object(), object()
+        self.assertIs(mod._last_tap({"out_raw": raw, "out": out}), raw)
+        self.assertIs(mod._last_tap({"out": out}), out)
+        with self.assertRaises(KeyError):
+            mod._last_tap({"taps": []})
 
 
 if __name__ == "__main__":

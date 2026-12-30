@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for new omarchy-mlx build revisions
+
+[Timer]
+OnStartupSec=2min
+OnUnitInactiveSec=15min
+
+[Install]
+WantedBy=timers.target

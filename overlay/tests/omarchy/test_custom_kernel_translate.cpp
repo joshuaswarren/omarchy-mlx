@@ -35,6 +35,8 @@ std::string translation_cache_material_for_test(
 
 namespace {
 
+#include "mlxserve_router_softmax_msl.inc"
+
 std::string translate(const std::string& source, std::size_t output_count = 3) {
   return mlx::core::fast::mlx_omarchy_translate_msl_for_test(
       source, 1, 1, 1, 640, 1, 1, output_count);
@@ -351,6 +353,63 @@ TEST_CASE("body threadgroup declarations become shared without helpers") {
   CHECK(glsl.find("barrier()") != std::string::npos);
   // MSL identifier `in` is a GLSL reserved word; renamed in the body.
   CHECK(glsl.find("_mlx_in") != std::string::npos);
+}
+
+// tests/test_msl_barrier_lowering.py reads the instruction each spelling
+// compiles to; this is the same pass inside whole kernels, body and helper.
+TEST_CASE("a barrier orders the memory its flags name") {
+  const auto kernel = [](const std::string& helper, const std::string& call) {
+    return helper +
+        "[[kernel]] void mlxserve_exchange(\n"
+        "    const device float* b0 [[buffer(0)]],\n"
+        "    device float* res [[buffer(1)]],\n"
+        "    uint thread_position_in_threadgroup "
+        "[[thread_position_in_threadgroup]]) {\n"
+        "  res[thread_position_in_threadgroup] = b0[thread_position_in_threadgroup];\n"
+        "  " + call + ";\n"
+        "}\n";
+  };
+  const auto has = [](const std::string& glsl, const char* text) {
+    return glsl.find(text) != std::string::npos;
+  };
+  const char* scoped = "#extension GL_KHR_memory_scope_semantics : require";
+
+  auto glsl = translate(
+      kernel("", "threadgroup_barrier(mem_flags::mem_threadgroup)").c_str(), 1);
+  CHECK(has(glsl, "barrier();"));
+  CHECK_FALSE(has(glsl, "controlBarrier"));
+  CHECK_FALSE(has(glsl, scoped));
+
+  const char* device =
+      "controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, "
+      "gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease)";
+  glsl = translate(
+      kernel("", "threadgroup_barrier(metal::mem_flags::mem_device)").c_str(),
+      1);
+  CHECK(has(glsl, device));
+  CHECK(has(glsl, scoped));
+  glsl = translate(
+      kernel(
+          "METAL_FUNC void sync_all() {\n"
+          "  threadgroup_barrier(mem_flags::mem_device);\n}\n",
+          "sync_all()")
+          .c_str(),
+      1);
+  CHECK(has(glsl, device));
+  CHECK(has(glsl, scoped));
+
+  glsl = translate(
+      kernel(
+          "",
+          "threadgroup_barrier(mem_flags::mem_device | "
+          "mem_flags::mem_threadgroup)")
+          .c_str(),
+      1);
+  CHECK(has(glsl, "gl_StorageSemanticsBuffer | gl_StorageSemanticsShared"));
+  glsl = translate(
+      kernel("", "simdgroup_barrier(mem_flags::mem_none)").c_str(), 1);
+  CHECK(has(glsl, "controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, "
+                  "gl_StorageSemanticsShared, gl_SemanticsAcquireRelease)"));
 }
 // ---------------------------------------------------------------------------
 // KernelRecheck 2026-10-08: the section-(b) inventory kernels on current main.
@@ -1721,14 +1780,14 @@ TEST_CASE("a brace inside a block comment does not truncate the kernel body") {
 }
 
 TEST_CASE("a comma inside a comment in a bf16 initializer is not a declarator separator") {
-  // Review finding: `bfloat16_t v = in[c] /* comma, here */;` lost its ')'.
+  // A comment counts as whitespace, and its comma must not remove the ')'.
   const char* source =
       "[[kernel]] void glue_comment_comma(\n"
       "    const device float* in [[buffer(0)]],\n"
       "    device float* y [[buffer(1)]],\n"
       "    uint3 thread_position_in_grid [[thread_position_in_grid]]) {\n"
       "  uint c = thread_position_in_grid.x;\n"
-      "  bfloat16_t v = in[c] /* comma, here */;\n"
+      "  bfloat16_t v = in[c]/* comma, here */;\n"
       "  y[c] = v;\n"
       "}\n";
   auto glsl = translate(source, 1);
@@ -1788,6 +1847,20 @@ int glslc_status(const std::string& glsl, const std::string& tag) {
   return std::system(cmd.c_str());
 }
 } // namespace
+
+TEST_CASE("mlx-serve softmax router translates at E=256 K=8 and 4077 rows") {
+  // Only the first SIMD group reaches the selection barrier.
+  const auto glsl = mlx::core::fast::mlx_omarchy_translate_msl_for_test(
+      mlxserve_router_softmax_msl, 256, 4077, 1, 256, 1, 1, 2);
+  CHECK(glsl.find("controlBarrier(gl_ScopeSubgroup, gl_ScopeSubgroup, "
+                  "gl_StorageSemanticsShared, gl_SemanticsAcquireRelease)") !=
+        std::string::npos);
+  if (glslc_present()) {
+    CHECK(glslc_status(glsl, "mlxserve-router-softmax") == 0);
+  } else {
+    MESSAGE("glslc not found: skipping the compile check");
+  }
+}
 
 TEST_CASE("literal bfloat16_t locals on float-only buffers compile with glslc") {
   // Review finding: the body calls _mlx_bf16_round_trip but nothing declared
@@ -2535,6 +2608,58 @@ TEST_CASE("if constexpr folds to the live branch and drops the dead one") {
   CHECK(glsl.find("float(12.0f)") == std::string::npos);
   CHECK(glsl.find("float(13.0f)") != std::string::npos);
   CHECK(glsl.find("else") == std::string::npos);
+}
+
+TEST_CASE("BF16 GDN prework tab and arithmetic branches compile as GLSL") {
+  // Reduce mlxserve_gdn_prework2 to its unbraced sigmoid-table branch.
+  // Keep the template instantiation, BF16 buffers and reported prefill grid.
+  const std::string prefix = R"(
+template <typename T, int TAB>
+[[kernel]] void custom_kernel_gdn_prework(
+    const device bfloat16_t* qkv [[buffer(0)]],
+    const device bfloat16_t* sigtab [[buffer(1)]],
+    device bfloat16_t* q_out [[buffer(2)]],
+    uint3 thread_position_in_grid [[thread_position_in_grid]]) {
+  uint t = thread_position_in_grid.y;
+  const T conv = T(qkv[t]);
+  T sig;
+  if)";
+  const std::string suffix = R"(constexpr (TAB) sig = sigtab[as_type<ushort>(conv)];
+  else {
+    T sy = T(1) / (T(1) + metal::exp(metal::abs(conv)));
+    sig = conv < T(0) ? sy : T(1) - sy;
+  }
+  q_out[t] = T(conv * sig);
+}
+template [[host_name("custom_kernel_gdn_prework")]] [[kernel]]
+)";
+  const bool have_glslc = glslc_present();
+  if (!have_glslc) {
+    MESSAGE("glslc not found: checking GLSL lowering only");
+  }
+  for (int tab : {0, 1}) {
+    CAPTURE(tab);
+    const auto specialization =
+        "custom_kernel_gdn_prework<bfloat16_t, " + std::to_string(tab) + ">";
+    const auto instantiate = "decltype(" + specialization + ") " +
+        specialization + ";\n";
+    std::string canonical;
+    for (const std::string gap : {" ", "\n    ", "\t", "/* table? */"}) {
+      CAPTURE(gap);
+      const auto glsl = mlx::core::fast::mlx_omarchy_translate_msl_for_test(
+          prefix + gap + suffix + instantiate, 32, 4077, 64, 32, 1, 1, 1);
+      if (canonical.empty()) {
+        canonical = glsl;
+        CHECK((glsl.find("_b1.data[") != std::string::npos) == (tab == 1));
+        CHECK((glsl.find("exp(") != std::string::npos) == (tab == 0));
+        if (have_glslc) {
+          CHECK(glslc_status(glsl, "gdn-prework-" + std::to_string(tab)) == 0);
+        }
+      } else {
+        CHECK((glsl == canonical));
+      }
+    }
+  }
 }
 
 TEST_CASE("literal ternary conditions fold; runtime conditions survive") {

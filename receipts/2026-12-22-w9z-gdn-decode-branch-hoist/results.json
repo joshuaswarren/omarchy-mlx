@@ -1,0 +1,235 @@
+{
+  "scope": "Standalone Vulkan GDN tiled decode dispatch. Not MLX runtime, model throughput, or a change to GDN prefill, recur32, the coalesced/bf16a-untiled decode arms, or Metal.",
+  "date": "2026-12-22",
+  "status": "informative: the only completed queue run (Apple M6 G18G) was VOID-FOREIGN because a resident foreign inference-server touched the host GPU during the window. Parity legs and the shaderdb counts are deterministic and stand; the per-dispatch times are directional only. the G13C and G13G queue rows were still pending at receipt time.",
+  "hardware": {
+    "gpu": "Apple M6 (G18G B1)",
+    "kernel": "7.3.0-m6-union+",
+    "mesa": "vulkan-aurora 1:26.3.0_devel.20261207.235908.3f330c97708-1",
+    "thermal": "no battery sensor on this host; foreign GPU load present during timing (voided)"
+  },
+  "build": {
+    "before": "b5d8523a03",
+    "after_and_harness": "e991ab2536987a267df6326e83385efd3999bf07",
+    "sha256": {
+      "before.comp": "d01d37fe8b11778cd30d07cc52ab9dee734ed50ecedec0f8026397df816e9a0d",
+      "after.comp": "c52eca6d0a5b3e28a1cdbf7a5bf6e1ddc8d34bb7eba52f21a79b71d08028c15a",
+      "bench.c": "3650ce9b1008b36712804192943c82e3f7b66e579f66960d383ea0ea5e9f572b",
+      "stock-bf16.spv": "7d17a8c0ee9ec77cf9c33bec02677bb4f1be6312a12b4476addac539b8818530",
+      "new-bf16.spv": "90fe1b0f17405cce42c453800c6a3a19b95ee1ac60b542e2d111a8ca1ed8c61b",
+      "stock-composed.spv": "c46cb29927594d9d495c398757b549312a9b2195ca2a85370e8585ff153461e8",
+      "new-composed.spv": "c46cb29927594d9d495c398757b549312a9b2195ca2a85370e8585ff153461e8",
+      "stock-gqa.spv": "e43ef098862442548f4f896220328ca52f5775b35ac978e12ee412edc4b915c7",
+      "new-gqa.spv": "1eca01bc94be56dc65a5ff180f90d0f432739bf2c27f90284385f33ba5b01c15",
+      "stock-statebf16.spv": "80622b2ba476b7b330b9fbc6afea1eb0088412d02481c53de348241f934f0b8b",
+      "new-statebf16.spv": "b87bf7c9a8edeee305737eb95a436f318b55fa969ee5ee30a43b9cff660a2741"
+    },
+    "composed_byte_identical": true,
+    "note": "stock-bf16.spv sha256 7d17a8c0 matches the decode.spv recorded in receipts/2026-12-21-m1-gdn-scan (#2685), confirming the stock baseline build."
+  },
+  "inputs": "No model or quantization. Harness xorshift fills; identical device buffers within each pair. B=1, T=1, Dk=Dv=128 tiled dispatch (gx=B*Hv, gy=8, 1024 threads). flags=8 exercises the raw_gates/attn gate path; flags=0 the plain path.",
+  "dispatch": "vkCmdDispatch(B*Hv,8,1); no subgroup override. No CPU tensor operations.",
+  "method": "6 AB/BA blocks per config; argument order alternates stock,new / new,stock. Each bench invocation bit-compares y and hf against the first-listed (baseline) SPV and reports min-of-3 CLOCK_MONOTONIC submit-through-fence us/dispatch. MESA_SHADER_CACHE_DISABLE=1 for the shaderdb section. spirv-val clean on all eight SPVs.",
+  "parity": "Every leg across every config reported mismatches: y=0 hf=0 (bit-identical). statebf16 included an element-width fix in the harness compare (state buffer is u16 under GDN_STATE16).",
+  "wall_us_informative_voided": {
+    "bf16 heads=16 flags=8": {
+      "stock": [
+        149.5,
+        149.0,
+        148.3,
+        149.1,
+        146.1,
+        118.7,
+        130.0,
+        140.7,
+        137.1,
+        113.7,
+        114.8,
+        115.1
+      ],
+      "new": [
+        123.6,
+        123.3,
+        122.5,
+        122.3,
+        121.8,
+        119.4,
+        105.5,
+        97.2,
+        97.1,
+        114.4,
+        122.6,
+        121.5
+      ],
+      "median_stock_us": 138.9,
+      "median_new_us": 121.7,
+      "latency_reduction_pct": 12.4,
+      "wins": 8
+    },
+    "bf16 heads=64 flags=8": {
+      "stock": [
+        230.4,
+        228.7,
+        222.6,
+        228.4,
+        230.4,
+        225.6,
+        225.6,
+        228.3,
+        225.8,
+        225.8,
+        230.0,
+        225.7
+      ],
+      "new": [
+        200.8,
+        195.8,
+        197.0,
+        197.2,
+        195.6,
+        196.9,
+        197.1,
+        196.6,
+        196.9,
+        196.8,
+        196.7,
+        196.6
+      ],
+      "median_stock_us": 227.1,
+      "median_new_us": 196.9,
+      "latency_reduction_pct": 13.3,
+      "wins": 12
+    },
+    "bf16 heads=16 flags=0": {
+      "stock": [
+        57.1,
+        60.1,
+        58.1,
+        58.1,
+        57.1,
+        58.9,
+        57.6,
+        57.7,
+        57.5,
+        59.8,
+        58.3,
+        58.4
+      ],
+      "new": [
+        52.3,
+        51.5,
+        52.2,
+        50.6,
+        51.6,
+        51.8,
+        52.3,
+        52.4,
+        52.6,
+        51.7,
+        52.4,
+        54.2
+      ],
+      "median_stock_us": 58.1,
+      "median_new_us": 52.2,
+      "latency_reduction_pct": 10.1,
+      "wins": 12
+    },
+    "bf16 heads=64 flags=0": {
+      "stock": [
+        233.5,
+        221.6,
+        229.6,
+        222.4,
+        221.3,
+        226.0,
+        226.1,
+        226.3,
+        226.9,
+        225.8,
+        230.4,
+        223.4
+      ],
+      "new": [
+        200.6,
+        188.1,
+        195.7,
+        196.9,
+        189.1,
+        201.8,
+        189.1,
+        196.9,
+        196.8,
+        199.7,
+        196.9,
+        196.6
+      ],
+      "median_stock_us": 226.1,
+      "median_new_us": 196.9,
+      "latency_reduction_pct": 12.9,
+      "wins": 12
+    },
+    "statebf16 heads=16 flags=8": {
+      "stock": [
+        58.1
+      ],
+      "new": [
+        50.1
+      ],
+      "median_stock_us": 58.1,
+      "median_new_us": 50.1,
+      "latency_reduction_pct": 13.8,
+      "wins": 1,
+      "note": "single smoke leg"
+    },
+    "gqa heads=64 flags=8": {
+      "stock": [
+        229.7
+      ],
+      "new": [
+        196.3
+      ],
+      "median_stock_us": 229.7,
+      "median_new_us": 196.3,
+      "latency_reduction_pct": 14.5,
+      "wins": 1,
+      "note": "single smoke leg"
+    }
+  },
+  "shaderdb_bf16": {
+    "stock": "415 instrs, 266 alu, 144 ic, 3334 code size, 95 gprs, 50 uniforms, 2 loops",
+    "new": "395 instrs, 255 alu, 144 ic, 3204 code size, 87 gprs, 50 uniforms, 2 loops",
+    "delta": "-20 instrs, -11 alu, -130 code size bytes, -8 gprs, -22 native"
+  },
+  "model_level": {
+    "note": "bench_decode.py --wheel provenance-verified (verified=match on both arms), mlx-lm 0.32.2, MLX_DISABLE_COMPILE=1, greedy temp=0, 64 pinned tokens",
+    "model": "mlx-community/Qwen3.5-4B-4bit (hybrid: 3 GDN : 1 attention layer cadence, GDN decode on the tiled kernel)",
+    "base": {
+      "wheel": "mlx_omarchy-0.33.0.dev202612220233+b5d8523a03",
+      "ids_sha256_16": "6f127f2c7f5706d4",
+      "decode_tps": 7.1575,
+      "prefill_s": 1.98
+    },
+    "cand": {
+      "wheel": "mlx_omarchy-0.33.0.dev202612220236+e991ab2536987a267df6326e83385efd3999bf07",
+      "ids_sha256_16": "6f127f2c7f5706d4",
+      "decode_tps": 7.3067,
+      "prefill_s": 1.967
+    },
+    "greedy_identity": true,
+    "timing_note": "tok/s measured under resident foreign GPU load on the host; indicative only (voided class=perf by rule). The GDN-tiled-dispatch share of e2e decode is small: kernel-level -13% is bounded to a low-single-digit e2e move."
+  },
+  "fused_route_digests": {
+    "note": "mx.fast.gated_delta_update T=1 and gated_delta_update_raw digests on the live omarchy fused decode route (GDN_FALLBACK_DEBUG silent; fused path engaged). sha256[:16] over uint16 views of y and state.",
+    "gated_delta_update_T1": {
+      "base": "y=f0aeabe1f088d4f6 s=dda8dcd1b53816f5",
+      "cand": "y=f0aeabe1f088d4f6 s=dda8dcd1b53816f5"
+    },
+    "gated_delta_update_raw_T1": {
+      "base": "y=4a63239512995856 s=71ebede093262931",
+      "cand": "y=4a63239512995856 s=71ebede093262931"
+    }
+  },
+  "pytest_legs": {
+    "test_gdn_bitwise_parity.py": "4/4 offline contract legs pass on both wheels. Runtime legs do not apply to G18G: gdn_g18g_composed_default composes the fused GDN forward on this part by design (documented miscompute workaround; the raw-gates decode route stays fused) \u2014 legs 1-4 see eager dispatches on stock and cand alike. The decode legs are covered by fused_route_digests + the standalone bench."
+  }
+}

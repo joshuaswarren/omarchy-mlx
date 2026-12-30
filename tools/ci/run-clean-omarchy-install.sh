@@ -41,6 +41,22 @@ trap cleanup EXIT
 python3 -m venv "$tmp/venv"
 "$tmp/venv/bin/pip" --quiet install "$wheel"
 
+# The wheel ships omarchy-ane-smoke: the qualification kit's `ane` step
+# runs it on PATH and without it reports exit 127 (command not found).
+smoke_bin="$tmp/venv/bin/omarchy-ane-smoke"
+if [[ ! -x "$smoke_bin" ]]; then
+  echo "[receipt] FAIL: $smoke_bin missing or not executable" >&2
+  exit 1
+fi
+smoke_rc=0
+smoke_out="$("$smoke_bin" --ane-node "$tmp/no-such-node" 2>/dev/null)" || smoke_rc=$?
+smoke_ane="$("$tmp/venv/bin/python" -c 'import json,sys; print(json.loads(sys.argv[1]).get("ane"))' "$smoke_out")"
+if [[ "$smoke_ane" != "absent" || "$smoke_rc" -ne 0 ]]; then
+  echo "[receipt] FAIL: omarchy-ane-smoke answered '$smoke_ane' rc=$smoke_rc, want absent rc=0" >&2
+  exit 1
+fi
+echo "[receipt] omarchy-ane-smoke: on PATH, answers 'absent' for a missing node"
+
 "$tmp/venv/bin/python" - <<'EOF'
 import json
 import math

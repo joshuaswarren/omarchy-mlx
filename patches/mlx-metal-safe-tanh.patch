@@ -1,0 +1,15 @@
+diff --git a/mlx/backend/metal/kernels/unary_ops.h b/mlx/backend/metal/kernels/unary_ops.h
+--- a/mlx/backend/metal/kernels/unary_ops.h
++++ b/mlx/backend/metal/kernels/unary_ops.h
+@@ -417,7 +417,10 @@
+ struct Tanh {
+   template <typename T>
+   T operator()(T x) thread {
+-    return metal::precise::tanh(x);
++    // safe_tanh: |x| past ~10 is already +/-1.0 to the bit, so the guard is
++    // bit-identical for every finite input; precise::tanh(+/-inf) is NaN in
++    // the polynomial expansion. NaN compares false and still propagates.
++    return x > T(20.0) ? T(1.0) : (x < T(-20.0) ? T(-1.0) : metal::precise::tanh(x));
+   };
+ 
+   complex64_t operator()(complex64_t x) thread {

@@ -24,6 +24,9 @@ GATES.md
 taste.md
 decisions.md
 
+# Generated from local Discord exports; only the schema is public.
+/paris/aurora-coordination-log.jsonl
+
 # whole-program encoder bundle: 458 MB shipped at wheel-build time from
 # staging, never in git; integrity lives in parakeet-runtime-pin.json
 overlay/tools/mlx-omarchy-parakeet/share/mlx-omarchy/parakeet-1/bundles/parakeet-encoder-whole/

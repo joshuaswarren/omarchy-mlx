@@ -194,6 +194,13 @@ void clear_fold_plan_cache();
 // their deferred-fallback round. Drained by the next EagerFusionScope.
 void register_skip_claim_for_test(const array& node);
 
+// Test seam: release_completed() executions of per-plan release blocks on
+// this thread. The released flag bounds each plan's release to one
+// execution no matter how many later tape nodes re-run the sweep, so an
+// eval of a tape with N terminal plans leaves the counter at exactly N.
+size_t test_release_count();
+void reset_test_release_count();
+
 // Producer-direct KV cache write window. When a SliceUpdate pair's new
 // rows can be stored by the row's PRODUCER (the RoPE kernel for keys,
 // the fused GEMV Add epilogue for values, the Inkling QKVR head norm for
@@ -686,6 +693,19 @@ bool dispatch_cast_norm_pair(
     std::array<array, 2>& nodes,
     const Stream& stream);
 
+// RMSNorm -> residual Add (-> RMSNorm) fold: whether this device folds a bf16
+// row of this length, and the dispatch. `norm` is null when no RMSNorm reads
+// the sum. Defined in primitives.cpp beside dispatch_add_norm_pair.
+bool norm_add_fold_enabled(
+    const Stream& stream,
+    size_t row_length,
+    size_t rows);
+bool dispatch_norm_add_fold(
+    array& pre,
+    array& add,
+    array* norm,
+    const Stream& stream);
+
 // Unit-offset RMSNorm weight fusion (Gemma-2/Gemma-3 `rms_norm(x, 1.0 + w)`):
 // eager fusion skips private `Add(base_w, 1.0)` nodes feeding eligible bf16
 // RMSNorm / AddNormPair / RopeNormFold / RopePair sites; consumers peek and
@@ -773,6 +793,16 @@ bool dispatch_qmm_post_attn_conv_norm(
     const std::vector<array>& conv_inputs,
     std::vector<array>& outputs,
     NormApplyDeferral& deferral);
+// QuantizedMatmul (a sublayer's Q4 g64 output projection) + HcInject fold
+// (decode, one row): one GEMV dispatch writes hyper + x * inject per stream
+// into `out`, with the bits of the two dispatches. Returns false having
+// allocated nothing where the projection would not take a word column.
+bool dispatch_qmm_hc_inject(
+    const Primitive& qmm_prim,
+    const std::vector<array>& qmm_inputs,
+    Primitive& inject_prim,
+    const std::vector<array>& inject_inputs,
+    array& out);
 // The expert output GEMM (a private nvfp4 GatherQMM) + InklingMoeCombine +
 // InklingPostMlpConvRes fold (decode, B == L == 1, 8 index rows): one
 // lanes-8 gather dispatch with the combine and the split pass as an

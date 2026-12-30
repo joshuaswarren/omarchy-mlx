@@ -56,6 +56,22 @@
 // block, loads scale and bias once, and applies all eight nibbles with
 // constant shifts.
 
+#if defined(QMM_CONST_F16) || defined(QMM_CONST_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#ifdef QMM_CONST_F16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define PARAM_TYPE float16_t
+#define LOAD_PARAM(x) float(x)
+#else
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define PARAM_TYPE uint16_t
+#define LOAD_PARAM(x) uintBitsToFloat(uint(x) << 16u)
+#endif
+#else
+#define PARAM_TYPE STORAGE_TYPE
+#define LOAD_PARAM(x) LOAD_VALUE(x)
+#endif
+
 #ifdef USE_FP16
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -87,6 +103,13 @@ uint16_t bf16_store(float value) {
 // SwiGLU (flags bit 25 == 0) or approximate GeGLU (flags bit 25 == 1,
 // c_cubic = params.alpha, c_sqrt2pi = params.beta), rounding every
 // intermediate through ROUND_STORAGE for 0-ULP parity with unfused ops.
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
 #define QMM_GLU_STORE(G_VAL, U_VAL, DST_EXPR) \
   do { \
     float _g = (G_VAL); \
@@ -98,7 +121,7 @@ uint16_t bf16_store(float value) {
       float _ax3 = ROUND_STORAGE(_x3 * params.alpha); \
       float _inner = ROUND_STORAGE(_g + _ax3); \
       float _scaled = ROUND_STORAGE(_inner * params.beta); \
-      float _th = ROUND_STORAGE(tanh(_scaled)); \
+      float _th = ROUND_STORAGE(safe_tanh(_scaled)); \
       float _onep = ROUND_STORAGE(_th + 1.0); \
       float _ga = ROUND_STORAGE(_hx * _onep); \
       _out = ROUND_STORAGE(_ga * _u); \
@@ -638,10 +661,10 @@ layout(set = 0, binding = 3, std430) writeonly buffer Output {
 } output_data;
 #else
 layout(set = 0, binding = 2, std430) readonly buffer Scales {
-  STORAGE_TYPE values[];
+  PARAM_TYPE values[];
 } scales;
 layout(set = 0, binding = 3, std430) readonly buffer Biases {
-  STORAGE_TYPE values[];
+  PARAM_TYPE values[];
 } biases;
 #ifdef QMM_VEC_GREEDY
 // Greedy-argmax head (see the QMM_VEC_GREEDY main): top-bit plane, the
@@ -1050,8 +1073,8 @@ uint q6_at(uint e, uint c0, uint c1, uint c2) {
 // oct sits inside one group because group_size is a multiple of 32).
 #define W23_OCT_FINISH(blk8) { \
   uint group = (blk8) * 8u / group_size; \
-  float scale = LOAD_VALUE(scales.values[scale_base + group]); \
-  float bias = LOAD_VALUE(biases.values[bias_base + group]); \
+  float scale = LOAD_PARAM(scales.values[scale_base + group]); \
+  float bias = LOAD_PARAM(biases.values[bias_base + group]); \
   precise float bias_term = input_sum * bias; \
   accumulator += fma(scale, dot, bias_term); \
 }
@@ -5680,6 +5703,37 @@ void inkling_convres_store(uint c, float total) {
   cr_nst.values[ns + 2u * C] = x_bits;
 }
 #endif
+#if defined(QMM_VEC_HC_INJECT) && \
+    (!defined(QMM_WORD_BATCH1) || !defined(USE_BF16) || \
+     defined(QMM_VEC_INKLING_CONVRES))
+#error "QMM_VEC_HC_INJECT builds on the plain bf16 batch-1 word column"
+#endif
+#ifdef QMM_VEC_HC_INJECT
+// Sublayer output projection -> fast::HcInject at decode (one row), folded
+// onto the projection's columns: stream s of channel c = column + r gets
+//   hyper[s * N + c] + bf16(bf16(total) * inject[s])
+// rounded to bf16, hc_inject.comp's double rounding on the bf16 value the
+// projection would have stored. subgroupAdd leaves the total in every lane,
+// so lane s writes stream s: no shared memory, no barrier. The host keeps
+// the stream count (shape[3]) at or below the subgroup width. Offsets:
+// in_strides[0] hyper, in_strides[1] inject, output_offset the hyper-sized
+// output. Bindings 5 and 6 ride the free slots above the single-weight set.
+layout(set = 0, binding = 5, std430) readonly buffer HcHyper {
+  uint16_t values[];
+} hc_hyper;
+layout(set = 0, binding = 6, std430) readonly buffer HcGate {
+  uint16_t values[];
+} hc_gate;
+void hc_inject_store(uint stream, uint c, float total) {
+  float prod = LOAD_VALUE(STORE_VALUE(total)) *
+      LOAD_VALUE(hc_gate.values[params.in_strides[1] + stream]);
+  float prod_rounded = LOAD_VALUE(STORE_VALUE(prod));
+  uint index = stream * params.matrix_n + c;
+  output_data.values[params.output_offset + index] = STORE_VALUE(
+      LOAD_VALUE(hc_hyper.values[params.in_strides[0] + index]) +
+      prod_rounded);
+}
+#endif
 void main() {
   uint lane = gl_LocalInvocationID.x;
   uint column_slot = lane / LANES;
@@ -5716,6 +5770,10 @@ void main() {
 #ifdef QMM_VEC_INKLING_CONVRES
       if (lane_in_slot == r && column + r < n) {
         inkling_convres_store(column + r, total);
+      }
+#elif defined(QMM_VEC_HC_INJECT)
+      if (lane_in_slot < params.shape[3] && column + r < n) {
+        hc_inject_store(lane_in_slot, column + r, total);
       }
 #else
       if (lane_in_slot == 0u && column + r < n) {

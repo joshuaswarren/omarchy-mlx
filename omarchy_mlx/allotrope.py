@@ -27,12 +27,15 @@ reference used by the parity gate.
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
+from operator import attrgetter
 
 import mlx.core as mx
 
 GROUP_SIZE = 64
 TOKENS_PER_BLOCK = 64
+_SPAN_OFFSET = attrgetter("offset")
 
 
 class Precision:
@@ -139,17 +142,21 @@ class Slab:
         raise SlabFull(f"{nbytes} bytes requested, {self.capacity - self.used_bytes} free")
 
     def free(self, span: Span) -> None:
-        self._free.append(span)
-        self._free.sort(key=lambda s: s.offset)
-        merged = [self._free[0]]
-        for s in self._free[1:]:
-            last = merged[-1]
-            same_chunk = last.offset // self.CHUNK == s.offset // self.CHUNK
-            if same_chunk and last.offset + last.nbytes == s.offset:
-                last.nbytes += s.nbytes
-            else:
-                merged.append(s)
-        self._free = merged
+        free = self._free
+        start, end = span.offset, span.offset + span.nbytes
+        chunk = start // self.CHUNK
+        i = bisect_right(free, start, key=_SPAN_OFFSET)
+        if i < len(free) and (right := free[i]).offset == end and end // self.CHUNK == chunk:
+            right.offset = start
+            right.nbytes += span.nbytes
+        else:
+            right = Span(start, span.nbytes)
+            free.insert(i, right)
+        if i:
+            left = free[i - 1]
+            if left.offset + left.nbytes == start and left.offset // self.CHUNK == chunk:
+                left.nbytes += right.nbytes
+                free.pop(i)
 
 
 @dataclass
@@ -195,7 +202,7 @@ def _pack_quantized(q: mx.array, scales: mx.array, biases: mx.array) -> mx.array
 def _packed_sizes(shape: tuple, dtype: mx.Dtype, fmt: Format) -> tuple[int, int, int]:
     b, h, t, d = shape
     assert d % fmt.group_size == 0, f"head_dim {d} not divisible by group {fmt.group_size}"
-    elem = mx.array(0, dtype=dtype).itemsize  # scales/biases carry the input dtype
+    elem = dtype.size  # scales/biases carry the input dtype
     sc_b = b * h * t * (d // fmt.group_size) * elem
     q_b = b * h * t * (d * fmt.bits) // 8
     return q_b, sc_b, sc_b
@@ -207,6 +214,9 @@ class AllotropeCache:
 
     def __init__(self, n_layers: int, capacity_bytes: int, policy: Policy | None = None,
                  tokens_per_block: int = TOKENS_PER_BLOCK):
+        if not isinstance(tokens_per_block, int) or isinstance(tokens_per_block, bool) \
+                or tokens_per_block < 1:
+            raise ValueError(f"tokens_per_block must be a positive int, got {tokens_per_block!r}")
         self.n_layers = n_layers
         self.policy = policy or Policy()
         self.tokens_per_block = tokens_per_block
@@ -217,7 +227,8 @@ class AllotropeCache:
         self._pending: dict[tuple[int, str], mx.array] = {}
 
     def n_tokens(self, layer: int) -> int:
-        n = sum(p.n_tokens for p in self.vpt.pages(layer, "k"))
+        # update only stores full blocks; partial blocks stay in _pending.
+        n = len(self.vpt.pages(layer, "k")) * self.tokens_per_block
         pend = self._pending.get((layer, "k"))
         return n + (0 if pend is None else int(pend.shape[2]))
 
@@ -255,7 +266,8 @@ class AllotropeCache:
         q_b, sc_b, bi_b = _packed_sizes(page.shape, page.dtype, page.fmt)
         q = mx.reshape(mx.view(raw[:q_b], mx.uint32), (b, h, t, (d * page.fmt.bits) // 32))
         sc = mx.reshape(mx.view(raw[q_b : q_b + sc_b], page.dtype), (b, h, t, d // page.fmt.group_size))
-        bi = mx.reshape(mx.view(raw[q_b + sc_b :], page.dtype), (b, h, t, d // page.fmt.group_size))
+        end = q_b + sc_b + bi_b
+        bi = mx.reshape(mx.view(raw[q_b + sc_b : end], page.dtype), (b, h, t, d // page.fmt.group_size))
         return mx.dequantize(q, sc, bi, group_size=page.fmt.group_size, bits=page.fmt.bits)
 
     def dense_view(self, layer: int) -> tuple[mx.array, mx.array]:
@@ -335,7 +347,8 @@ class LayeredCaches:
         out = []
         for which in ("k", "v"):
             blocks = []
-            for kind, fmt, nt, dtype, shape, payload in self._store.get((layer, which), []):
+            for block in self._store.get((layer, which), []):
+                kind, fmt, payload = block[0], block[1], block[5]
                 if kind == "q":
                     q, sc, bi = payload
                     blocks.append(mx.dequantize(q, sc, bi, group_size=fmt.group_size, bits=fmt.bits))

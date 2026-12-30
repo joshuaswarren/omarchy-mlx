@@ -1,0 +1,32 @@
+start 2026-12-23T22:19:01Z kernel 7.3.0-6-1-ARCH
+select rc 0
+== default
+TEST CASE:  fp32 prefill refuses an unbindable score matrix before allocating
+test_sdpa_prefill_flash.cpp:356: ERROR: CHECK( refusal.find("materializes a 137438953472-byte score matrix") != std::string::npos ) is NOT correct!
+  logged: refusal came from the allocator or the encoder, not the pre-allocation score guard: [omarchy] vkAllocateMemory failed: VK_ERROR_OUT_OF_DEVICE_MEMORY (request=2147483648 bytes; active=1543503872 quarantined=4299161600 bytes; cache released)
+TEST CASE:  causal coopmat flash prefill is as accurate as the composed causal route
+TEST CASE:  flash submission splits stay out of a recording tape
+TEST CASE:  causal flash Q_CHUNK=8 twin matches the 16-panel kernel exactly
+TEST CASE:  causal flash KV_HEADS=2 twin matches the KV_HEADS=1 kernel exactly
+TEST CASE:  causal flash register-softmax twins match the shared-memory twins
+TEST CASE:  causal flash plain-indexing twins match the coopMatLoad kernels exactly
+TEST CASE:  causal flash shared-KV steel kernel matches fp64 reference
+[doctest] test cases:    24 |    23 passed | 1 failed | 0 skipped
+[doctest] assertions: 74241 | 74240 passed | 1 failed |
+rc 1
+== MLX_OMARCHY_SDPA_FLASH_PLAIN_KV=0
+TEST CASE:  fp32 prefill refuses an unbindable score matrix before allocating
+test_sdpa_prefill_flash.cpp:356: ERROR: CHECK( refusal.find("materializes a 137438953472-byte score matrix") != std::string::npos ) is NOT correct!
+  logged: refusal came from the allocator or the encoder, not the pre-allocation score guard: [omarchy] vkAllocateMemory failed: VK_ERROR_OUT_OF_DEVICE_MEMORY (request=2147483648 bytes; active=1543503872 quarantined=4299161600 bytes; cache released)
+TEST CASE:  causal coopmat flash prefill is as accurate as the composed causal route
+TEST CASE:  flash submission splits stay out of a recording tape
+TEST CASE:  causal flash Q_CHUNK=8 twin matches the 16-panel kernel exactly
+TEST CASE:  causal flash KV_HEADS=2 twin matches the KV_HEADS=1 kernel exactly
+TEST CASE:  causal flash register-softmax twins match the shared-memory twins
+TEST CASE:  causal flash plain-indexing twins match the coopMatLoad kernels exactly
+TEST CASE:  causal flash shared-KV steel kernel matches fp64 reference
+[doctest] test cases:    24 |    23 passed | 1 failed | 0 skipped
+[doctest] assertions: 74241 | 74240 passed | 1 failed |
+rc 1
+end 2026-12-23T22:21:29Z
+GPU timeouts during the run: 0

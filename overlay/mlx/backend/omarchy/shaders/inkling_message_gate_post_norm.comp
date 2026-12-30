@@ -10,6 +10,13 @@ layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 #endif
 
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
 layout(set = 0, binding = 0, std430) readonly buffer StatesBuf { uint16_t values[]; } states_data;
 layout(set = 0, binding = 1, std430) readonly buffer WForgetBuf { float values[]; } wf_data;
 layout(set = 0, binding = 2, std430) readonly buffer WMsgBuf { float values[]; } wm_data;
@@ -74,8 +81,8 @@ void main() {
     df = subgroupAdd(df);
     dm = subgroupAdd(dm);
     if (lane == 0u) {
-      float y = (1.0 - tanh(df)) * h_data.values[h_base + d] +
-                tanh(dm) * msg_data.values[m_base + d];
+      float y = (1.0 - safe_tanh(df)) * h_data.values[h_base + d] +
+                safe_tanh(dm) * msg_data.values[m_base + d];
       s_out[d] = y;
       sum_sq = fma(y, y, sum_sq);
     }
@@ -101,8 +108,8 @@ void main() {
       df = fma(sv, wf_data.values[wf_base + r], df);
       dm = fma(sv, wm_data.values[wm_base + r], dm);
     }
-    float y = (1.0 - tanh(df)) * h_data.values[h_base + d] +
-              tanh(dm) * msg_data.values[m_base + d];
+    float y = (1.0 - safe_tanh(df)) * h_data.values[h_base + d] +
+              safe_tanh(dm) * msg_data.values[m_base + d];
     vals[n_vals++] = y;
     sum_sq = fma(y, y, sum_sq);
   }

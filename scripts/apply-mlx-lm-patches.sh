@@ -71,11 +71,19 @@ SERIES_PATCHES=(
   mlx-lm-qwen3-coder-untyped-args.patch
   mlx-lm-max-tokens-min-one.patch
   mlx-lm-server-skip-logprob-read.patch
+  mlx-lm-batch-decode-history.patch
+  mlx-lm-server-cache-sampler.patch
   mlx-lm-generation-failure.patch
+  mlx-lm-exact-prompt.patch
   mlx-lm-release-finished.patch
+  mlx-lm-skip-disabled-segment-kv.patch
+  mlx-lm-batch-processor-slots.patch
   mlx-lm-gated-delta-fast-route.patch
   mlx-lm-gated-delta-fast-route-repeat.patch
   mlx-lm-gated-delta-raw.patch
+  mlx-lm-gated-delta-ops-fallback.patch
+  mlx-lm-gdn-lazy-gates.patch
+  mlx-lm-qwen4-split-prefix.patch
   mlx-lm-greedy-prune.patch
   mlx-lm-qwen35-qk-scaled.patch
   mlx-lm-qwen35-gdn-conv.patch
@@ -89,6 +97,7 @@ SERIES_PATCHES=(
   mlx-lm-fence-step-cap.patch
   mlx-lm-kv-presize.patch
   mlx-lm-speculative-verify.patch
+  mlx-lm-dspark-serve-ids.patch
   mlx-lm-gdn-verify-seq.patch
   mlx-lm-spec-split-rows.patch
   mlx-lm-kv-host-offset.patch
@@ -96,6 +105,10 @@ SERIES_PATCHES=(
   mlx-lm-readback-chunk.patch
   mlx-lm-deferred-token-yield.patch
   mlx-lm-server-alias-key.patch
+  mlx-lm-top-k-sparse-scatter.patch
+  mlx-lm-interactive-priority.patch
+  mlx-lm-cache-checkpoint.patch
+  mlx-lm-cold-prefix-kv.patch
   mlx-lm-inkling2-loop.patch
   mlx-lm-load-global-scale.patch
   mlx-lm-inkling2-mtp.patch
@@ -113,17 +126,34 @@ SERIES_PATCHES=(
   mlx-lm-deferred-yield-timing.patch
   mlx-lm-q8-sdpa-decode.patch
   mlx-lm-q4-sdpa-decode.patch
+  mlx-lm-kv8-qsa.patch
   mlx-lm-inkling2-q4kv-decode.patch
   mlx-lm-kvarn-kv.patch
   mlx-lm-sealkv.patch
   mlx-lm-twoseg-kv.patch
+  mlx-lm-twoseg-sealkv.patch
+  mlx-lm-twoseg-affine-quant.patch
+  mlx-lm-prefill-sdpa-tiles.patch
   mlx-lm-prefill-keep-cache.patch
   mlx-lm-prefill-keep-cache-b60.patch
   mlx-lm-nested-cachelist-uniform-quant.patch
   mlx-lm-inkling2-prefill-tiling.patch
   mlx-lm-inkling2-dflash2.patch
+  mlx-lm-dflash2-tree.patch
   mlx-lm-maya.patch
+  mlx-lm-gpu-suffix.patch
+  mlx-lm-trackk-kv.patch
+  mlx-lm-rotating-quantized-state.patch
+  mlx-lm-batch-kv-compress.patch
+  mlx-lm-kv-precision-boundary.patch
+  mlx-lm-sealkv-prokv.patch
+  mlx-lm-server-consumer-detokenize.patch
+  mlx-lm-batch-rotating-kv.patch
+  mlx-lm-request-admission.patch
+  mlx-lm-moe-mixed-experts.patch
   mlx-lm-inkling2-parameter-views.patch
+  mlx-lm-inkling2-looptopk.patch
+  mlx-lm-moe-expert-banks.patch
 )
 series_already_applied() {
   local name="$1"
@@ -301,23 +331,47 @@ apply mlx-lm-max-tokens-min-one.patch
 # top_logprobs > 0. Skipped Responses carry logprob=None / top_tokens=None;
 # generated token ids are unchanged. Kill switch
 # MLX_OMARCHY_SERVER_LOGPROB_READ=1 forces the upstream always-read (read
-# once at import). 0.32 series only; 0.31.3 keeps upstream behavior.
+# once at import); both series, each with its own patch variant.
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-server-skip-logprob-read.patch
+  apply mlx-lm-batch-decode-history.patch
+  # Reuse sampler callables across concurrent requests with identical sampling
+  # parameters (when XTC is inactive) so GenerationBatch._step's batched
+  # `all(s is samplers[0])` fast path fires instead of B separate [1, vocab]
+  # sampler graphs per token, and skip tokenizer.encode("\n") on non-XTC
+  # requests. Kill switch: MLX_OMARCHY_SERVER_CACHE_SAMPLER=0. 0.32 series only.
+  apply mlx-lm-server-cache-sampler.patch
 else
-  echo "server-skip-logprob-read: 0.32 series only; skipped on $SERIES"
+  # The 0.31.3 port: the same request-level gate on the pinned batched path.
+  apply mlx-lm-server-skip-logprob-read.patch
 fi
 # Generation worker failures (#240): generic waiter error, class-only log,
 # released batch state, tolerant batch close; both series.
 apply mlx-lm-generation-failure.patch
+# Replay at least one input token on exact prompt-cache hits in both modes.
+apply mlx-lm-exact-prompt.patch
 # Finished-request KV (#245): drop the last responses before the worker idles,
 # so the extracted KV is not held until the next request; both series.
 apply mlx-lm-release-finished.patch
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-skip-disabled-segment-kv.patch
+  # Keep sampler and logits processor slots aligned when plain requests leave
+  # a batch. The 0.32 series already includes upstream MLX-LM #1772 and #1826.
+  apply mlx-lm-batch-processor-slots.patch
+fi
 apply mlx-lm-gated-delta-fast-route.patch
 # GDN fast-route Hk!=Hv repeat: Qwen3.5-9B (Hk=16, Hv=32) hit the composed
 # per-token fallback without this; A/B 42 -> 317 tok/s prefill 512 on M2.
 apply mlx-lm-gated-delta-fast-route-repeat.patch
 apply mlx-lm-gated-delta-raw.patch
+# Non-Metal composed fallback behind the fast route: the 0.31.3 fast-route
+# patch dropped upstream's `not mx.metal.is_available()` guard, so a wheel
+# without the fused op on a non-Metal part called the (None) Metal kernel
+# instead of gated_delta_ops. The 0.32 twin carries the guard inside its own
+# fast-route patch; a separate patch here so already-patched venvs get it.
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-gated-delta-ops-fallback.patch
+fi
 # Serve-path GDN prefill fallback fix: the batched route's ArraysCache sets
 # left_padding=[0]*B even unpadded, so make_mask hands an all-True mask into
 # gated_delta_update and the fused coopmat prefill loses its maskless gate
@@ -475,6 +529,9 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen3-rope-norm.py" "$VENV"
 # in Python. Set MLX_OMARCHY_GDN_RAW_REPEAT=1 to expand q/k here instead. The
 # 9B route passes the updated bf16-ULP numerics gate; see docs/numerics-gate.md.
 python3 "$ROOT/scripts/patch-mlx-lm-gdn-raw-repeat.py" "$VENV"
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-gdn-lazy-gates.patch
+fi
 # GDN decode conv + delta (+ gated norm) as one dispatch, mx.fast.gdn_conv_delta_update
 # (Qwen3.5 / Qwen3.8 qwen3_5.py). The backend decides per chip (13-inch M1: mode 2, the
 # default since #352; every other chip keeps the stock route) and a wheel without the op
@@ -486,9 +543,8 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen35-gdn-conv-delta.py" "$VENV"
 # `import mlx_lm.models.qwen4_moe` fails out of the box in a packaged venv
 # (Darkhorse launch blocker, 2026-12-13). Own script: the packaged flow
 # (install.sh --system / --patch-venv) can also call it directly. Installed
-# here, before the three Qwen4 patchers below that edit these files: run
-# after them, a fresh venv skipped all three and only a second run patched
-# qwen4_exp (#2562).
+# here, before the Qwen4 patchers below. Installing the models later
+# left qwen4_exp unpatched until a second run on a fresh venv (#2562).
 bash "$ROOT/scripts/install-vendored-mlx-lm-models.sh" "$VENV"
 # Qwen4-35B hyper-connection mixers + inject (qwen4_exp/layers.py): the
 # GatedResidual chain (group RMSNorm + two Q4/Q8-g64 affine mixer GEMVs +
@@ -504,6 +560,14 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen4-hc-mix.py" "$VENV"
 # one fused dispatch through mx.fast.moe_shared_residual, bit-identical to the
 # composed ops. Kill switch MLX_OMARCHY_MOE_COMBINE=0.
 python3 "$ROOT/scripts/patch-mlx-lm-qwen4-moe-combine.py" "$VENV"
+# Restored 0.32 KVCache stores the prefix separately from subsequent writes.
+# Patch the vendored indexer after HC/MoE so fresh installs and upgrades
+# have the same layer source. Leave unrelated upstream implementations alone.
+qwen4_layers="$SITE/mlx_lm/models/qwen4_exp/layers.py"
+if [[ "$SERIES" == "patches/mlx-lm-0.32" && -f "$qwen4_layers" ]] &&
+    grep -Fq 'cache._omarchy_indexer = True' "$qwen4_layers"; then
+  apply mlx-lm-qwen4-split-prefix.patch
+fi
 # Qwen4-35B looped-core sidecar (qwen4_exp/model.py + new loop.py): a model
 # directory bundling loop_adapter_mlx.json + loop_adapter_mlx.safetensors
 # (mlx_serve_looped_qwen4_exp_v1) replays its middle-layer core for extra
@@ -543,6 +607,13 @@ python3 "$ROOT/scripts/patch-mlx-lm-qwen3-eager-swiglu.py" "$VENV"
 # stream_generate). Both series; the 0.32 file carries the same change on the
 # newer generate.py API (direct cache imports, the stream parameter).
 apply mlx-lm-speculative-verify.patch
+# DSpark draft shim (serve/mlx_omarchy_ergo/mtp.py): its peaked vocab-wide
+# logits are a -1e9 fill whose argmax is the id the shim already served, and
+# the speculative loop discards draft logprobs. _prefill and _draft_generate
+# take serve_token_id/serve_token_ids from the shim when present and no
+# logits_processors are installed, skipping the fill and the full-vocab
+# logsumexp per drafted token. Both series.
+apply mlx-lm-dspark-serve-ids.patch
 # Qwen3.5 GDN layers in a verify pass: the S > 1 route (conv1d over the window and the
 # multi-token gated delta) does not give the S == 1 route's bits, so prompt lookup
 # changed the greedy ids of a hybrid model (Qwen3.8-2B code prompt). Verify and replay
@@ -620,6 +691,16 @@ fi
 # wheel and the 94cdcae fork tree).
 
 apply mlx-lm-server-alias-key.patch
+# For small top-k on a single vocabulary row, write only the retained logits.
+apply mlx-lm-top-k-sparse-scatter.patch
+
+# This serving option is currently scoped to the packaged 0.31.3 API.
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-interactive-priority.patch
+fi
+
+# Save only the token prefix represented by every serial KV layer.
+apply mlx-lm-cache-checkpoint.patch
 
 # Watch Your Norms (EMNLP 2026) Eq. 4 MoE top-r rescaling for afmoe (Qwen4-35B-A3B):
 # MLX_OMARCHY_MOE_TOP_K (or --moe-top-k on the patched generate/server CLI) serves
@@ -732,6 +813,8 @@ apply mlx-lm-q8-sdpa-decode.patch
 # mirrored-gate contract as the q8 patch. Opt out:
 # MLX_OMARCHY_Q4_SDPA_DECODE=0.
 apply mlx-lm-q4-sdpa-decode.patch
+# Route HD256, eight queries per KV head, before the generic QMM path scales Q.
+apply mlx-lm-kv8-qsa.patch
 # Admit affine-q4 KV caches (bits == 4) into the fused
 # mx.fast.quantized_sdpa_decode decode block: the C++ kernel family gained
 # the bits==4 sibling this cycle (SdpaDecodeOnlineQ4MaskSinksSg32BF16Hd128),
@@ -769,9 +852,23 @@ fi
 # class layout (SealedQuantizedKVCache sits before KVCache).
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-twoseg-kv.patch
+  # Repair the SealKV conversion on fresh and already patched installs.
+  apply mlx-lm-twoseg-sealkv.patch
+  apply mlx-lm-twoseg-affine-quant.patch
 else
   echo "twoseg-kv: 0.32 series only; skipped on $SERIES"
 fi
+# Chunked prefill attention: base.py's dense scaled_dot_product_attention
+# route materializes B*H*L*S f32 scores in one call (~64 GiB at 32Kx32K/16
+# heads), so long prefill can exhaust memory. Opted-in dense serving calls
+# can use mlx_lm.omarchy_prefill_sdpa: query x key tiles merged with
+# an online softmax in f32, tile sizes from a per-device measured cache
+# (MLX_OMARCHY_PREFILL_QTILE/KVTILE overrides,
+# scripts/bench_prefill_sdpa_tiles.py --autotune populates it). Both
+# series; the 0.32 hunks anchor on the post-sealkv hook, the 0.31.3 hunks
+# on the bare else branch -- so this applies after twoseg-kv.
+# MLX_OMARCHY_PREFILL_CHUNK=1 opts in; cacheless training stays upstream.
+apply mlx-lm-prefill-sdpa-tiles.patch
 # Prefill keeps the allocator cache between chunks: mx.clear_cache() after every
 # chunk returned the chunk's scratch to the system (37 to 148 ms per call on
 # Inkling-2-Mini, G17C), and the next chunk allocated it again. The last chunk
@@ -794,10 +891,81 @@ apply mlx-lm-inkling2-prefill-tiling.patch
 # 3 Vulkan-compatible mx.fast.metal_kernel dispatches with pure-MLX fallback,
 # common-script DraftVocabulary, and fixed-block binary plain-decode gate.
 apply mlx-lm-inkling2-dflash2.patch
+apply mlx-lm-dflash2-tree.patch
+# Ling-3.3-flash uses the Bailing KDA model delivered on the 0.32 line.
+# Register the in-tree text decoder under the release's model_type.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" && -f "$SITE/mlx_lm/models/bailing_moe_v3.py" &&
+      ! -e "$SITE/mlx_lm/models/bailing_moe_v3_vl/__init__.py" ]]; then
+  LING_MODEL="$SITE/mlx_lm/models/bailing_moe_v3_vl.py"
+  if [[ ! -e "$LING_MODEL" ]] || grep -q 'inclusionAI/Ling-3.3-flash (Bailing MoE V3.3)' "$LING_MODEL"; then
+    cp "$ROOT/omarchy_mlx/ling33_csa.py" "$SITE/mlx_lm/models/ling33_csa.py"
+    cp "$ROOT/omarchy_mlx/ling33-csa-license.txt" "$SITE/mlx_lm/models/ling33_csa.LICENSE"
+    cp "$ROOT/omarchy_mlx/ling33.py" "$LING_MODEL"
+  fi
+fi
 # Keep request policies shared between the two generator APIs.
 cp "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
-   "$ROOT/scripts/omarchy_drafter.py" "$SITE/mlx_lm/"
+   "$ROOT/scripts/omarchy_drafter.py" "$ROOT/scripts/omarchy_prefill_sdpa.py" \
+   "$SITE/mlx_lm/"
 apply mlx-lm-maya.patch
+# Opt-in GPU-resident suffix corpus, using the existing single-sequence verifier.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  cp "$ROOT/scripts/omarchy_suffix.py" "$SITE/mlx_lm/omarchy_suffix.py"
+  apply mlx-lm-gpu-suffix.patch
+fi
+# Track K compact KV (robbiemu/sufficient-work, MIT): asymmetric K10/V6
+# per-channel affine tile seals, 128-row tiles at ~52% of dense BF16 with
+# per-32-row Euclidean error bounds. --trackk-kv converts KVCache leaves on
+# layers --trackk-start-layer and beyond; earlier layers stay dense BF16.
+# Both 0.31.3 and 0.32 series.
+apply mlx-lm-trackk-kv.patch
+# Long-context batched serving (32K/4 fix): adds BatchQuantizedKVCache (Q4/Q8
+# continuous batching with Qwen4 _omarchy_indexer preservation), auto-tiled
+# dense & quantized prefill SDPA below Vulkan's 2 GiB maxStorageBufferRange,
+# batch-aware chunked prefill sizing, and memory/token-bounded admission in
+# BatchGenerator so excess 32K requests queue gracefully instead of failing
+# the batch with generation_failed. 0.32 series only.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  # Include the window cursor and quantization settings in 0.32 checkpoints.
+  apply mlx-lm-rotating-quantized-state.patch
+  apply mlx-lm-batch-kv-compress.patch
+  apply mlx-lm-kv-precision-boundary.patch
+else
+  echo "batch-kv-compress: 0.32 series only; skipped on $SERIES"
+fi
+# PRO-KV (arXiv:2603.11090) pre-RoPE mean removal on the SealKV cache,
+# opt-in via MLX_OMARCHY_SEALKV_PROKV=1: the cache removes one per-channel
+# mean c as the rotated offset o_j = R_j c before quantizing keys (values
+# keep block-mean subtraction) and adds it back at decode -- the fused
+# Split-K kernel takes the score correction q . o through its existing
+# mask bias slot, so no new kernel or shader is needed. Its hunks anchor
+# on the post-SealKV cache.py and rope_utils.py -- neither file is touched
+# by parameter-views, which must stay the last apply.
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-sealkv-prokv.patch
+else
+  echo "sealkv-prokv: 0.32 series only; skipped on $SERIES"
+fi
+# Decode batched responses on the request thread (0.32 server API).
+if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
+  apply mlx-lm-server-consumer-detokenize.patch
+  # Serve compressed sliding windows through the single-request decoder.
+  apply mlx-lm-batch-rotating-kv.patch
+fi
+# Reject tokenless input and publish the context only after batch insertion.
+# The 0.32 detokenizer patch above needs the original context publication.
+apply mlx-lm-request-admission.patch
+
+# Per-expert mixed-precision MoE banks (G25): a switch_mlp bank whose config
+# entry or saved weight_bits vector carries per-expert bit widths loads as a
+# padded QuantizedSwitchLinear bank and decodes through one quantized gather
+# per distinct width. Applies after load-global-scale (its utils.py hunk
+# anchors on the inferred-params predicate); no patch between load-global-scale
+# and here touches switch_layers.py or utils.py. Applies immediately before
+# parameter-views, which stays last: its hunks anchor on the final inkling2
+# layers.py and, with looptopk after it, neither touches this patch's files.
+apply mlx-lm-moe-mixed-experts.patch
+
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
 # graph nodes per loop visit on a value that never changes. The view is now kept
@@ -807,13 +975,42 @@ apply mlx-lm-maya.patch
 # bit-identical. Applies last: its hunks anchor on the final layers.py.
 apply mlx-lm-inkling2-parameter-views.patch
 
+# LoopSpec draft/verify expert scheduling for the looped inkling2 (layers.py,
+# config.py, model.py): a loop pass named in loop_config["loopspec"]
+# ["draft_passes"] (default: pass 0, the LoopSpec Pass-1 draft) routes
+# draft_top_k experts instead of num_experts_per_tok while the verification
+# passes keep the full k. The L1 renormalization still scales to route_scale
+# (8.0 on Inkling-2), so the draft keeps the verify path's expert mass. The
+# pass index comes from the visit a _run_layers call serves (_LOOP_PASS),
+# never from a cached routing result: every router call recomputes under the
+# serving pass's own top_k, the anti-freeze guard against a loop-1 draft
+# selection carried into loops 2-3. Off without a loopspec section; the
+# draft is a proposal only - committed tokens always come from full-k
+# passes, so greedy decode stays lossless. Applies after parameter-views:
+# its anchors sit on the final layers.py.
+apply mlx-lm-inkling2-looptopk.patch
+
+# VRAM/RAM expert placement for MoE checkpoints (omarchy_mlx.moe_expert_placement):
+# a switched projection can load as two QuantizedSwitchLinear banks placed by
+# load order, so the hot experts of every layer take the device-local heap and
+# the rest stay in system memory. A banked checkpoint keeps the ram banks in its
+# last shards; load_model loads such a checkpoint in shard-name order. Plain
+# checkpoints are untouched. Applies after moe-mixed-experts (shared hunks in
+# switch_layers.py and the quantization predicate).
+apply mlx-lm-moe-expert-banks.patch
+
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
 # requested adapter per request without reloading base weights, and restore the
 # original unwrapped base layers for no-adapter requests (bit-identical to
-# unadapted base). Applies to both 0.31.3 and 0.32 series; kill switch
+# unadapted base). Loads mlx-lm and Hugging Face PEFT adapter directories.
+# Applies to both 0.31.3 and 0.32 series; kill switch
 # MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0.
 python3 "$ROOT/scripts/patch-mlx-lm-adapter-switch.py" "$VENV"
+mkdir -p "$SITE/omarchy_mlx"
+cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
+   "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
+apply mlx-lm-cold-prefix-kv.patch
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"

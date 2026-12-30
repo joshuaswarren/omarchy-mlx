@@ -1,0 +1,115 @@
+w192 safe_tanh SPIR-V census
+compile: glslangValidator -V --target-env vulkan1.3 -DUSE_BF16=1 + per-variant -D flags (CMakeLists omarchy_shader rows)
+old = HEAD tree, new = working tree; sha256-16 over the emitted .spv
+
+elementwise.comp                                     variants=  9 identical=  6 changed=  3 safe_tanh_sites=3
+fused_chain.comp                                     variants=  8 identical=  0 changed=  8 safe_tanh_sites=8
+gather_qmm_fp4_w2.comp                               variants=  5 identical=  0 changed=  5 safe_tanh_sites=10
+gather_qmm_fp4_w2_group4.comp                        variants=  2 identical=  0 changed=  2 safe_tanh_sites=16
+gather_qmm_mxfp4_group4_lanes.comp                   variants=  3 identical=  0 changed=  3 safe_tanh_sites=24
+gather_qmm_mxfp4_lanes.comp                          variants=  2 identical=  0 changed=  2 safe_tanh_sites=4
+gather_qmm_mxfp8_w4.comp                             variants=  1 identical=  0 changed=  1 safe_tanh_sites=2
+gather_qmm_mxfp8_w4_group4.comp                      variants=  1 identical=  0 changed=  1 safe_tanh_sites=8
+gather_qmm_nvfp4_group4_lanes.comp                   variants=  3 identical=  0 changed=  3 safe_tanh_sites=24
+gather_qmm_nvfp4_lanes.comp                          variants=  4 identical=  1 changed=  3 safe_tanh_sites=6
+geglu_bf16.comp                                      variants=  1 identical=  0 changed=  1 safe_tanh_sites=1
+inkling_message_gate_post.comp                       variants=  2 identical=  0 changed=  2 safe_tanh_sites=4
+inkling_message_gate_post_batch.comp                 variants=  1 identical=  0 changed=  1 safe_tanh_sites=16
+inkling_message_gate_post_norm.comp                  variants=  2 identical=  0 changed=  2 safe_tanh_sites=4
+inkling_message_gate_post_norm_r64_vec2_sg32.comp    variants=  2 identical=  0 changed=  2 safe_tanh_sites=10
+inkling_message_gate_post_r64_vec2_sg32.comp         variants=  2 identical=  0 changed=  2 safe_tanh_sites=10
+inkling_message_gate_post_tile.comp                  variants=  1 identical=  0 changed=  1 safe_tanh_sites=2
+inkling_message_gate_post_x3_sg32.comp               variants=  1 identical=  0 changed=  1 safe_tanh_sites=2
+inkling_swiglu_interleaved.comp                      variants=  1 identical=  0 changed=  1 safe_tanh_sites=2
+qmm_vec.comp                                         variants=167 identical=133 changed= 34 safe_tanh_sites=34
+qmm_vec_q4_top1.comp                                 variants=  2 identical=  0 changed=  2 safe_tanh_sites=4
+qmm_vec_q4_top1_logits.comp                          variants=  1 identical=  0 changed=  1 safe_tanh_sites=1
+
+TOTAL: variants=221 identical=140 changed=81 safe_tanh_call_sites=195
+opcode audit: in every changed variant the ONLY removed ops are Tanh OpExtInsts,
+each replaced by OpFunctionCall into the shared safe_tanh(f1) body
+(OpFOrdGreaterThan on |x|>20 -> sign(x) select -> Tanh fallback). No other arithmetic moved.
+every changed variant emits >=1 real call site (no dead helper bodies).
+
+changed-variant SPIR-V size deltas:
+  elementwise_bf16                                              34440 ->  34848  (+408 B)  sites=1
+  elementwise_f16                                               34296 ->  34704  (+408 B)  sites=1
+  elementwise_f32                                               34440 ->  34848  (+408 B)  sites=1
+  fused_chain_bf16                                              14280 ->  14704  (+424 B)  sites=1
+  fused_chain_bf16_l128                                         14280 ->  14704  (+424 B)  sites=1
+  fused_chain_f16                                               16324 ->  16732  (+408 B)  sites=1
+  fused_chain_f16_l128                                          16324 ->  16732  (+408 B)  sites=1
+  fused_chain_f32                                               14280 ->  14704  (+424 B)  sites=1
+  fused_chain_f32_l128                                          14280 ->  14704  (+424 B)  sites=1
+  fused_chain_f32_to_bf16                                       14164 ->  14588  (+424 B)  sites=1
+  fused_chain_f32_to_bf16_l128                                  14164 ->  14588  (+424 B)  sites=1
+  gather_qmm_fp4_w2_r4s8_bf16                                   22004 ->  22468  (+464 B)  sites=2
+  gather_qmm_mxfp4_group4_l16s8_bf16                            58060 ->  58764  (+704 B)  sites=8
+  gather_qmm_mxfp4_group4_l8s8_bf16                             57428 ->  58132  (+704 B)  sites=8
+  gather_qmm_mxfp4_group4_l8s8_r2_bf16                          79632 ->  80336  (+704 B)  sites=8
+  gather_qmm_mxfp4_l16s8_bf16                                   18524 ->  18988  (+464 B)  sites=2
+  gather_qmm_mxfp4_l8s8_bf16                                    18436 ->  18900  (+464 B)  sites=2
+  gather_qmm_mxfp4_w2_group4_bf16                               69292 ->  69996  (+704 B)  sites=8
+  gather_qmm_mxfp4_w2_r4s8_bf16                                 20772 ->  21236  (+464 B)  sites=2
+  gather_qmm_mxfp8_w4_group4_bf16                               68124 ->  68828  (+704 B)  sites=8
+  gather_qmm_mxfp8_w4_r4s8_bf16                                 20768 ->  21232  (+464 B)  sites=2
+  gather_qmm_nvfp4_group4_l16s8_bf16                            57984 ->  58688  (+704 B)  sites=8
+  gather_qmm_nvfp4_group4_l8s8_bf16                             57352 ->  58056  (+704 B)  sites=8
+  gather_qmm_nvfp4_group4_l8s8_r2_bf16                          80320 ->  81024  (+704 B)  sites=8
+  gather_qmm_nvfp4_l16s8_bf16                                   19560 ->  20024  (+464 B)  sites=2
+  gather_qmm_nvfp4_l8s8_bf16                                    19456 ->  19920  (+464 B)  sites=2
+  gather_qmm_nvfp4_l8s8r2_bf16                                  22452 ->  22916  (+464 B)  sites=2
+  gather_qmm_nvfp4_w2_group4_bf16                               69184 ->  69888  (+704 B)  sites=8
+  gather_qmm_nvfp4_w2_r2s8_bf16                                 20684 ->  21148  (+464 B)  sites=2
+  gather_qmm_nvfp4_w2_r4s8_bf16                                 20668 ->  21132  (+464 B)  sites=2
+  gather_qmm_nvfp4_w2_r8s8_bf16                                 20684 ->  21148  (+464 B)  sites=2
+  geglu_bf16                                                     9924 ->  10332  (+408 B)  sites=1
+  inkling_message_gate_post_batch4_r64_vec2_sg32_f32            12084 ->  12788  (+704 B)  sites=8
+  inkling_message_gate_post_batch_sg32_f32                      24556 ->  25580  (+1024 B)  sites=16
+  inkling_message_gate_post_f32                                  7148 ->   7612  (+464 B)  sites=2
+  inkling_message_gate_post_norm_batch4_r64_vec2_sg32_bf16      21888 ->  22592  (+704 B)  sites=8
+  inkling_message_gate_post_norm_bf16                           10188 ->  10652  (+464 B)  sites=2
+  inkling_message_gate_post_norm_r64_vec2_sg32_bf16             16300 ->  16764  (+464 B)  sites=2
+  inkling_message_gate_post_norm_sg32_bf16                      10508 ->  10972  (+464 B)  sites=2
+  inkling_message_gate_post_r64_vec2_sg32_f32                    6304 ->   6768  (+464 B)  sites=2
+  inkling_message_gate_post_sg32_f32                             7672 ->   8136  (+464 B)  sites=2
+  inkling_message_gate_post_tile_f32                            12888 ->  13352  (+464 B)  sites=2
+  inkling_message_gate_post_x3_sg32_f32                         11888 ->  12352  (+464 B)  sites=2
+  inkling_swiglu_interleaved_bf16                                5116 ->   5580  (+464 B)  sites=2
+  qmm_vec_q4_multi_bf16                                        104792 -> 105216  (+424 B)  sites=1
+  qmm_vec_q4_multi_f16                                         115808 -> 116216  (+408 B)  sites=1
+  qmm_vec_q4_multi_f32                                         104792 -> 105216  (+424 B)  sites=1
+  qmm_vec_q4_multi_outgate_bf16                                140304 -> 140728  (+424 B)  sites=1
+  qmm_vec_q4_multi_subgroup_bf16                               135348 -> 135772  (+424 B)  sites=1
+  qmm_vec_q4_multi_subgroup_bf16_r2s16                         135332 -> 135756  (+424 B)  sites=1
+  qmm_vec_q4_multi_subgroup_bf16_r2s16kcont                    135872 -> 136296  (+424 B)  sites=1
+  qmm_vec_q4_multi_subgroup_bf16_r2s16kconts16                 135872 -> 136296  (+424 B)  sites=1
+  qmm_vec_q4_multi_subgroup_bf16_r2s16w2                       137344 -> 137768  (+424 B)  sites=1
+  qmm_vec_q4_multi_subgroup_bf16_r2s4w2                        137360 -> 137784  (+424 B)  sites=1
+  qmm_vec_q4_multi_subgroup_f16                                146364 -> 146772  (+408 B)  sites=1
+  qmm_vec_q4_multi_subgroup_f16_r2s4w2                         148376 -> 148784  (+408 B)  sites=1
+  qmm_vec_q4_multi_subgroup_f16_r2s8w2                         148360 -> 148768  (+408 B)  sites=1
+  qmm_vec_q4_multi_subgroup_f32                                102688 -> 103112  (+424 B)  sites=1
+  qmm_vec_q4_multi_token16_bf16                                184824 -> 185248  (+424 B)  sites=1
+  qmm_vec_q4_multi_token16_subgroup_bf16                       182700 -> 183124  (+424 B)  sites=1
+  qmm_vec_q4_multi_token4_bf16                                 184824 -> 185248  (+424 B)  sites=1
+  qmm_vec_q4_multi_token4_resnorm_subgroup_bf16                202300 -> 202724  (+424 B)  sites=1
+  qmm_vec_q4_multi_token4_rope_epi_subgroup_bf16               204388 -> 204796  (+408 B)  sites=1
+  qmm_vec_q4_multi_token4_subgroup_bf16                        182700 -> 183124  (+424 B)  sites=1
+  qmm_vec_q4_multi_token8_bf16                                 184776 -> 185200  (+424 B)  sites=1
+  qmm_vec_q4_multi_token8_subgroup_bf16                        182652 -> 183076  (+424 B)  sites=1
+  qmm_vec_q4_swiglu_bf16_r1s4w2                                 36148 ->  36572  (+424 B)  sites=1
+  qmm_vec_q4_swiglu_bf16_r1s4w2_fast                            27432 ->  27856  (+424 B)  sites=1
+  qmm_vec_q4_swiglu_bf16_r1s8w2                                 36148 ->  36572  (+424 B)  sites=1
+  qmm_vec_q4_swiglu_bf16_r1s8w2_fast                            27432 ->  27856  (+424 B)  sites=1
+  qmm_vec_q4_swiglu_bf16_r2s16w2_fast                           27416 ->  27840  (+424 B)  sites=1
+  qmm_vec_q4_swiglu_bf16_r2s19w2_fast                           27448 ->  27872  (+424 B)  sites=1
+  qmm_vec_q4_swiglu_bf16_r2s19w2_fast_p2                        30596 ->  31020  (+424 B)  sites=1
+  qmm_vec_q4_swiglu_bf16_r2s32w2_fast                           27432 ->  27856  (+424 B)  sites=1
+  qmm_vec_q4_swiglu_bf16_r2s32w2_fast_p2                        30580 ->  31004  (+424 B)  sites=1
+  qmm_vec_q4_swiglu_bf16_r2s8w2                                 36148 ->  36572  (+424 B)  sites=1
+  qmm_vec_q4_swiglu_bf16_r2s8w2_fast                            27432 ->  27856  (+424 B)  sites=1
+  qmm_vec_q4_swiglu_f16_r2s16w2_fast                            30036 ->  30444  (+408 B)  sites=1
+  qmm_vec_q4_top1_logits_bf16                                    7420 ->   7844  (+424 B)  sites=1
+  qmm_vec_q4_top1_s16_bf16                                      34912 ->  35376  (+464 B)  sites=2
+  qmm_vec_q4_top1_s8_bf16                                       34928 ->  35392  (+464 B)  sites=2

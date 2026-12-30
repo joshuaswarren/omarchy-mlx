@@ -16,6 +16,8 @@
 #include <sstream>
 #include <vector>
 
+#include "env.h"
+
 namespace mlx::core::omarchy {
 
 // Packaged Vulkan identity files (v0.7.7 recipe contract, names fixed).
@@ -405,6 +407,29 @@ struct IcdFallbackResult {
   std::string fallback_path;
 };
 
+// Appended when the packaged ICD found no device and no system manifest is
+// recognisable as Honeykrisp: a driver package that renames its manifest
+// (asahi_icd -> aurora_icd) otherwise leaves only "no Vulkan physical devices
+// found", repeated by every restart. Lists the hardware manifests seen
+// (software ICDs omitted) and the pin that works. A foreign manifest is still
+// never adopted automatically.
+inline std::string unrecognised_system_icd_hint(
+    const std::vector<std::string>& candidates, const std::string& packaged) {
+  std::string seen;
+  for (const auto& candidate : candidates) {
+    std::error_code ec;
+    if (std::filesystem::exists(candidate, ec) && !ec &&
+        !is_software_icd_json(candidate)) {
+      seen += (seen.empty() ? "" : ", ") + candidate;
+    }
+  }
+  return " The packaged ICD " + packaged +
+      " is stale for this chip and no system Honeykrisp ICD was recognised"
+      " (system manifests seen: " + (seen.empty() ? "none" : seen) +
+      "). If one of them is the system Apple GPU driver under a new name,"
+      " pin it with VK_DRIVER_FILES=<manifest> and update omarchy-mlx.";
+}
+
 // Device-discovery policy around one attempt (Runtime::init): run |attempt|;
 // when it fails because the selected packaged ICD enumerated no supported
 // device (|no_supported_device|, set by the attempt), point the loader at the
@@ -429,6 +454,9 @@ IcdFallbackResult init_with_icd_fallback(
   const std::string fallback =
       no_supported_device ? system_icd_fallback(candidates, selection) : std::string();
   if (fallback.empty()) {
+    if (no_supported_device && selection.packaged && !selection.user_override) {
+      error += unrecognised_system_icd_hint(candidates, selection.path);
+    }
     return result;
   }
   const std::string packaged_error = error;
@@ -740,7 +768,7 @@ inline MlxLmPatchCheck mlx_lm_patch_warning(const std::string& lib_dir) {
 inline void note_mlx_lm_patches(const std::string& lib_dir) {
   static std::once_flag once;
   std::call_once(once, [&] {
-    const char* off = std::getenv("MLX_OMARCHY_NO_MLXLM_WARNING");
+    const char* off = omarchy::env_str("MLX_OMARCHY_NO_MLXLM_WARNING");
     if (off != nullptr && off[0] != '\0' && off[0] != '0') {
       return;
     }

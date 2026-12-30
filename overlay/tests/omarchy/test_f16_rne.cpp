@@ -19,9 +19,8 @@
 // implementation-defined (0x7D00 on aarch64 MLX, 0x7E00 with F16C), so
 // the quiet-NaN bits are pinned by the fixed table only.
 //
-// The GPU cases run the same inputs through a strided float32 -> float16
-// astype, which dispatches cast_int.comp (the dtype-converting general
-// copy), and the f16 rsqrt route. They skip without a Vulkan device. On
+// The GPU cases exercise both float16 and bfloat16 stores (cast.comp and
+// cast_int.comp) and f16 rsqrt. They skip without a Vulkan device. On
 // the GPU a NaN input must give a quiet half NaN; the GPU does not carry
 // float32 NaN sign or payload bits through to the conversion.
 
@@ -34,6 +33,7 @@
 #include <iostream>
 #include <vector>
 
+#include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/gpu/device_info.h"
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
@@ -83,7 +83,7 @@ namespace {
 
 struct Case {
   uint32_t f32_bits;
-  uint16_t f16_bits;
+  uint16_t expected;
   const char* name;
 };
 
@@ -138,7 +138,7 @@ std::vector<uint16_t> half_bits(array value, const Stream& stream) {
   value = contiguous(value, false, stream);
   value.eval();
   std::vector<uint16_t> out(value.size());
-  std::memcpy(out.data(), value.data<float16_t>(), out.size() * 2);
+  std::memcpy(out.data(), value.data<uint16_t>(), out.size() * 2);
   return out;
 }
 
@@ -166,7 +166,7 @@ TEST_CASE("omarchy_f16_bits_rne matches the fixed IEEE half bits") {
   for (const auto& c : cases()) {
     INFO(c.name);
     CHECK_EQ(omarchy_glsl::omarchy_f16_bits_rne(bits_to_float(c.f32_bits)),
-             uint32_t(c.f16_bits));
+             uint32_t(c.expected));
   }
 }
 
@@ -179,11 +179,11 @@ TEST_CASE("omarchy_f16_bits_rne matches CPU astype(float16)") {
     INFO(cases()[i].name);
     if (std::isnan(values[i])) {
       CHECK(is_half_nan(ref[i]));
-      CHECK_EQ(ref[i] & 0x8000u, cases()[i].f16_bits & 0x8000u);
+      CHECK_EQ(ref[i] & 0x8000u, cases()[i].expected & 0x8000u);
       continue;
     }
     CHECK_EQ(omarchy_glsl::omarchy_f16_bits_rne(values[i]), uint32_t(ref[i]));
-    CHECK_EQ(ref[i], cases()[i].f16_bits);
+    CHECK_EQ(ref[i], cases()[i].expected);
   }
 
   // Strided sweep over the float32 bit space (odd stride, so every
@@ -217,38 +217,60 @@ TEST_CASE("omarchy_f16_bits_rne matches CPU astype(float16)") {
   CHECK_GT(nans, 0u);
 }
 
-// A strided float32 -> float16 astype takes the dtype-converting general
-// copy, which is cast_int.comp; its f16 store is omarchy_f16_bits_rne.
-TEST_CASE("strided float32 -> float16 astype on the GPU rounds to nearest even") {
+static void check_gpu_cast(const std::vector<Case>& table, Dtype dtype) {
   if (!compute_available()) {
     return;
   }
   Stream gpu = new_stream(Device::gpu);
-  auto values = case_values();
-  const int n = int(values.size());
+  const int n = int(table.size());
   std::vector<float> interleaved;
-  for (float v : values) {
-    interleaved.push_back(v);
+  for (const auto& c : table) {
+    interleaved.push_back(bits_to_float(c.f32_bits));
     interleaved.push_back(0.0f);
   }
   array pairs(interleaved.data(), {n, 2}, float32);
-  // Column 0 of an {n, 2} array has a row stride of 2, so the astype
-  // reads it through the general (strided) copy.
+  // astype materializes strided inputs before cast.comp. Exercise the
+  // direct dtype-converting copy (cast_int.comp) on the same column too.
   array column = slice(pairs, {0, 0}, {n, 1}, gpu);
-  array out = astype(column, float16, gpu);
+  array out = astype(column, dtype, gpu);
   out.eval();
+  array direct = zeros(column.shape(), dtype, gpu);
+  direct.eval();
+  copy_gpu_inplace(
+      column, direct, column.shape(), column.strides(), direct.strides(),
+      0, 0, CopyType::GeneralGeneral, gpu);
   omarchy::get_command_encoder(gpu).synchronize();
-  auto got = half_bits(out, gpu);
-  REQUIRE_EQ(got.size(), cases().size());
-  for (size_t i = 0; i < got.size(); ++i) {
-    INFO(cases()[i].name, " got ", got[i], " want ", cases()[i].f16_bits);
-    if (std::isnan(values[i])) {
-      CHECK(is_half_nan(got[i]));
-      CHECK_NE(got[i] & 0x0200u, 0u);
-      continue;
+  for (const auto* result : {&out, &direct}) {
+    INFO((result == &out ? "astype" : "strided copy"));
+    auto got = half_bits(*result, gpu);
+    REQUIRE_EQ(got.size(), table.size());
+    for (size_t i = 0; i < got.size(); ++i) {
+      INFO(table[i].name);
+      if (dtype == float16 && is_half_nan(table[i].expected)) {
+        CHECK(is_half_nan(got[i]));
+        CHECK_NE(got[i] & 0x0200u, 0u);
+      } else {
+        CHECK_EQ(got[i], table[i].expected);
+      }
     }
-    CHECK_EQ(got[i], cases()[i].f16_bits);
   }
+}
+
+TEST_CASE("strided float32 -> float16 astype on the GPU rounds to nearest even") {
+  check_gpu_cast(cases(), float16);
+}
+
+TEST_CASE("float32 -> bfloat16 GPU stores round to nearest even") {
+  check_gpu_cast({
+      {0x3F807FFFu, 0x3F80u, "below midpoint"},
+      {0x3F808000u, 0x3F80u, "tie down"},
+      {0x3F808001u, 0x3F81u, "above midpoint"},
+      {0x3F818000u, 0x3F82u, "tie up"},
+      {0xBF818000u, 0xBF82u, "negative tie"},
+      {0x80000000u, 0x8000u, "negative zero"},
+      {0x7F7FFFFFu, 0x7F80u, "overflow"},
+      {0x7FC00000u, 0x7FC0u, "quiet NaN"},
+  }, bfloat16);
 }
 
 // The f16 rsqrt route widens the half operand through a runtime-zero OR

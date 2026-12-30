@@ -1,0 +1,13 @@
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -781,6 +781,6 @@
+         if self.keys is not None and self.offset:
+-            c.update_and_fetch(
+-                self.keys[..., : self.offset, :],
+-                self.values[..., : self.offset, :],
+-            )
++            # Restored caches keep earlier tokens in a separate prefix.
++            # Join it with only the live tail rows before sealing.
++            keys, values = self.keys_and_values()
++            c.update_and_fetch(keys, values)
+         return c

@@ -1,0 +1,8 @@
+Fetching 13 files:   0%|          | 0/13 [00:00<?, ?it/s]Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Fetching 13 files:  62%|██████▏   | 8/13 [00:00<00:00, 64.45it/s]Fetching 13 files: 100%|██████████| 13/13 [00:12<00:00,  1.08it/s]
+decode 4b ctx512: 22.06 tok/s (runs ['22.06', '22.24', '22.02', '22.14', '21.52'])
+prefill 4b ctx512: 237.12 tok/s (runs ['236.57', '237.12', '236.27', '237.59', '237.46'])
+
+Card row (paste under the Parity card table):
+
+| 13-inch M1 MacBook Pro (8-core GPU) | `mlx-community/Qwen3-4B-Instruct-2507-4bit` (`50d42775`) | 512 | 22.06 tok/s | 237.12 tok/s | pending | pending | pending | 5 timed / 5+1 runs | `efb521ae04af` | pending | `bd50f40123` |

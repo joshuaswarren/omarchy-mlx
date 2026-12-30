@@ -31,6 +31,7 @@ of silently dropping the cap.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import inspect
 import json
@@ -40,6 +41,7 @@ import stat
 import sys
 import threading
 import time
+import weakref
 from pathlib import Path
 
 # PAR-32: prevent OpenBLAS worker threads from spinning CPU (~9.5% on Apple
@@ -59,6 +61,13 @@ UNPINNED_ENV = "MLX_OMARCHY_ALLOW_UNPINNED_MLXLM"
 STAMP_ENV = "MLX_OMARCHY_ALLOW_SERVE_DRIFT"
 STAMP_FILE = ".build-commit"  # written by install.sh next to this module
 SUPPORTED_MLXLM_VERSIONS = ("0.31.3",)
+# 0 keeps every admitted size and admits every request when the SoC is hot
+THERMAL_STEP_ENV = "MLX_OMARCHY_THERMAL_STEP"
+# 0 silences the thermal-pressure event on the serve loop's stderr stream. The
+# event is one JSON line per sustained-state transition, which is what the
+# NeuralSplice admission gate tails; it is on by default because a gate that
+# has to be told to listen would miss the first throttle.
+THERMAL_EVENT_ENV = "MLX_OMARCHY_THERMAL_EVENTS"
 
 
 def _wheel_commit(version: str | None) -> str | None:
@@ -526,7 +535,19 @@ def _ttft_trace(event: str, **fields) -> None:
     print("[ttft] " + json.dumps(fields), flush=True)
 
 
-def loaded_models_payload(model_ref: str) -> dict:
+def thermal_event(event: dict) -> None:
+    """One JSON line per sustained thermal-pressure transition on stderr.
+
+    The NeuralSplice admission gate reads this stream: the batch governor
+    calls it when the die starts or stops holding over the pressure
+    threshold, never once per reading. A sink that raises must not break the
+    decode loop, which the governor already guarantees; the env kill switch
+    (MLX_OMARCHY_THERMAL_EVENTS=0) silences only the stream, never the
+    governor's own cut."""
+    print("[thermal] " + json.dumps(event), file=sys.stderr, flush=True)
+
+
+def loaded_models_payload(model_ref: str, admission: dict | None = None) -> dict:
     """The OpenAI-compatible /v1/models payload: the LOADED model only.
 
     Upstream handle_models_request scans the whole HF cache and appends the
@@ -535,19 +556,272 @@ def loaded_models_payload(model_ref: str) -> dict:
     was newer. Clients read data[0].id, so the served model must be the
     only entry. Upstream's /v1/models/<repo_id> filter path still falls
     through to the cache scan; only the bare route is overridden.
+
+    ``admission`` (the ``state`` / ``max_agent_slots`` pair) rides on the
+    single entry when the route passes it, so a discovery probe that already
+    fetches the model list reads the ceiling without a second request. The
+    key is omitted when no block is passed, so the base payload is unchanged.
     """
     ref = model_ref or "unknown"
     p = Path(ref)
     if p.exists():
         ref = str(p.resolve())
-    return {"object": "list",
-            "data": [{"id": ref, "object": "model",
-                      "created": int(time.time())}]}
+    entry = {"id": ref, "object": "model", "created": int(time.time())}
+    if admission is not None:
+        entry["admission"] = admission
+    return {"object": "list", "data": [entry]}
 
 
 
-def install_health_route(server_module) -> None:
+def install_ready_weights(server_module) -> None:
+    """Put every weight in memory before /health says ready.
+
+    Upstream loads on the generation thread while HTTP already answers, and
+    evaluates only model.parameters(). That leaves out underscore-named arrays,
+    so the first request paid for them. mx.eval on the module covers both."""
+    provider = getattr(server_module, "ModelProvider", None)
+    original = getattr(provider, "_load", None)
+    if not callable(original):
+        print("warning: no ModelProvider._load surface; /health cannot report "
+              "ready weights", file=sys.stderr)
+        return
+
+    @functools.wraps(original)
+    def load_all(self, *args, **kwargs):
+        self._omarchy_weights_ready = False
+        original(self, *args, **kwargs)
+        import mlx.core as mx
+        mx.eval(*(m for m in (self.model, getattr(self, "draft_model", None))
+                  if m is not None))
+        self._omarchy_weights_ready = True
+
+    provider._load = load_all
+
+
+def _thermal():
+    try:
+        from . import thermal
+    except ImportError:
+        import thermal
+    return thermal
+
+
+def _occupied(batch) -> int:
+    """Sequences the live batch generator holds: decoding, prefilling, or
+    waiting in its own queue (pinned 0.31.3 BatchGenerator). A closed
+    generator holds nothing; an unknown layout never reads as full."""
+    if batch is None or getattr(batch, "_omarchy_closed", False):
+        return 0
+    total = 0
+    for name in ("_generation_batch", "_prompt_batch", "_unprocessed_sequences"):
+        part = getattr(batch, name, None)
+        if part is None:
+            return 0
+        total += len(part)
+    return total
+
+
+def _holds(decision, batch) -> bool:
+    """True while a new request would take the live batch past the size the
+    governor lets run."""
+    return (decision.queueing and decision.batch_size is not None
+            and _occupied(batch) >= decision.batch_size)
+
+
+def install_thermal_governor(server_module):
+    """Close the loop from SoC pressure to the batch (thermal.py's
+    BatchGovernor); returns the governor, or None when it is off.
+
+    Over the threshold every size mlx-lm's batch generator reads on each
+    step halves: the prefill chunk (``prefill_step_size``, copied into each
+    batch it builds), the decode batch (``completion_batch_size``) and the
+    prefill batch (``prefill_batch_size``). The single stream takes
+    ``cli_args.prefill_step_size`` on every request, so that follows too.
+    The admitted sizes are recorded once, so a hot run never compounds.
+
+    While hot, a request that would take the live batch past the shrunken
+    size is not tokenized and inserted: the poll holds it on the server
+    (``_omarchy_held``) and it goes in first, ahead of newer arrivals, once
+    the batch drains below that size or the pressure stands down. Sequences
+    decoding, prefilling, or waiting in the generator's own queue all count
+    towards the size. A request the loop itself parked while it loaded a
+    model or drained a batch (upstream's ``unprocessed_requests``) re-enters
+    without passing the poll; the batch it joins is still governed.
+
+    A distributed server is left as launched: ranks must admit the same
+    requests in the same turn on the same sizes, so one rank's hot die
+    cannot shrink its batch alone, and nothing is held.
+
+    The loop takes a turn at tokenization and on every poll of the request
+    queue, sensing at most once per SAMPLE_INTERVAL_S. Kill switch
+    MLX_OMARCHY_THERMAL_STEP=0 installs nothing.
+    """
+    generator = getattr(server_module, "ResponseGenerator", None)
+    if generator is None:
+        return None  # stub servers (tests) have no generator surface
+    original = getattr(generator, "_tokenize", None)
+    if not callable(original) or getattr(original, "_omarchy_thermal_step", False):
+        return None
+    if os.environ.get(THERMAL_STEP_ENV, "").lower() in ("0", "off", "false", "no"):
+        return None
+    from collections import deque as _deque
+
+    thermal = _thermal()
+    # The serve loop owns the event stream: the governor reports sustained
+    # transitions to it, and it is off only when the operator says so.
+    events_on = os.environ.get(THERMAL_EVENT_ENV, "").lower() not in (
+        "0", "off", "false", "no")
+    governor = thermal.BatchGovernor(emit=thermal_event if events_on else None)
+    # None until the loop's first turn says whether this server governs its
+    # batch alone; nothing is governed before that.
+    state = {"batch": None, "solo": None}
+
+    def solo(self) -> bool:
+        """True on a server whose batch this process governs alone. Learned
+        on the first poll or tokenization, before the loop builds its first
+        generator; once known, it stands."""
+        if state["solo"] is None:
+            state["solo"] = not bool(getattr(self, "_is_distributed", False))
+        return state["solo"]
+
+    def apply(decision, cli, batch):
+        step = decision.prefill_step
+        if cli is not None and isinstance(step, int) and step > 0:
+            cli.prefill_step_size = step
+        if batch is None:
+            return
+        for name, size in (("completion_batch_size", decision.batch_size),
+                           ("prefill_batch_size", decision.prefill_batch_size),
+                           ("prefill_step_size", step)):
+            if isinstance(size, int) and size > 0 and getattr(batch, name, None) != size:
+                setattr(batch, name, size)
+
+    real_batch = getattr(server_module, "BatchGenerator", None)
+    if real_batch is not None and not getattr(real_batch, "_omarchy_thermal_step", False):
+        has_close = callable(getattr(real_batch, "close", None))
+
+        class _GovernedBatchGenerator(real_batch):
+            _omarchy_thermal_step = True
+
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                governor.admit(batch_size=getattr(self, "completion_batch_size", None),
+                               prefill_batch_size=getattr(self, "prefill_batch_size", None),
+                               prefill_step=getattr(self, "prefill_step_size", None))
+                # Upstream keeps one live per model; never pin a swapped-out one.
+                state["batch"] = weakref.ref(self)
+                if state["solo"]:
+                    apply(governor.observe(), None, self)  # built while hot: starts governed
+
+            if has_close:
+                def close(self, *args, **kwargs):
+                    # A closed generator holds nothing: the queue must not wait on it.
+                    self._omarchy_closed = True
+                    return super().close(*args, **kwargs)
+
+        server_module.BatchGenerator = _GovernedBatchGenerator
+
+    def live_batch():
+        return state["batch"]() if state["batch"] is not None else None
+
+    @functools.wraps(original)
+    def _tokenize(self, tokenizer, request, args):
+        cli = getattr(self, "cli_args", None)  # stub generators carry none
+        if solo(self):
+            step = getattr(cli, "prefill_step_size", None)
+            if isinstance(step, int) and step > 0:
+                governor.admit(prefill_step=step)
+            apply(governor.observe(), cli, live_batch())
+        return original(self, tokenizer, request, args)
+
+    _tokenize._omarchy_thermal_step = True  # noqa: B010 - guard flag
+    generator._tokenize = _tokenize
+
+    original_next = getattr(generator, "_next_request", None)
+    if callable(original_next) and not getattr(original_next, "_omarchy_thermal_queue", False):
+        @functools.wraps(original_next)
+        def _next_request(self, timeout=None):
+            if not solo(self):
+                return original_next(self, timeout)
+            batch = live_batch()
+            decision = governor.observe()
+            apply(decision, getattr(self, "cli_args", None), batch)
+            held = getattr(self, "_omarchy_held", None)
+            if held:
+                if _holds(decision, batch):
+                    return None  # still hot and full: the batch runs on, the request waits
+                return held.popleft()  # the oldest waiting request goes before any newer arrival
+            request = original_next(self, timeout)
+            if request is not None and _holds(decision, batch):
+                if held is None:
+                    held = self._omarchy_held = _deque()
+                held.append(request)
+                return None
+            return request
+
+        _next_request._omarchy_thermal_queue = True  # noqa: B010 - guard flag
+        generator._next_request = _next_request
+
+    return governor
+
+
+def _admission_block(governor, response_generator) -> dict | None:
+    """The admission interface a discovery probe reads off an engine: the
+    discrete thermal ``state`` and the ``max_agent_slots`` ceiling it admits.
+
+    Returns None when there is no governor (nothing is governed, so the
+    ``/v1/models`` entry stays unchanged) or when the loop left a distributed
+    server as launched (one rank's hot die cannot shrink its batch alone, so
+    it may not advertise a ceiling either). Under the governor it is the
+    live decision's ``state`` / ``max_agent_slots``."""
+    if governor is None or getattr(response_generator, "_is_distributed", False):
+        return None
+    decision = governor.observe()
+    return {"state": decision.state, "max_agent_slots": decision.max_agent_slots}
+
+
+def _health_thermal(governor, response_generator) -> dict:
+    """The thermal block of /health: the reading, the chunk the loop runs,
+    and under the governor the batch sizes and the requests it holds.
+    Without the governor (off, a stub server, or a distributed server,
+    which it leaves as launched) the reading is bare and nothing is
+    governed. Under it every size is the governor's current decision, which
+    the generation thread applies on its next turn.
+
+    Under the governor the block also carries the discrete ``state`` and the
+    ``max_agent_slots`` ceiling that state admits: the number a consumer sizes
+    its own work against. Without the governor nothing is governed, so
+    ``max_agent_slots`` is None; the state still names the band the reading
+    falls in."""
+    thermal = _thermal()
+    cli = getattr(response_generator, "cli_args", None)
+    step = getattr(cli, "prefill_step_size", None)
+    if governor is None or getattr(response_generator, "_is_distributed", False):
+        # Nothing is governed here, so the multiplier is 1.0 and there is no
+        # ceiling to publish: no cut was made and none will be enforced.
+        reading = thermal.read_sample()
+        return {"thermal": dataclasses.asdict(reading),
+                "prefill_step": step, "batch_size": None, "prefill_batch_size": None,
+                "batch_size_multiplier": 1.0, "queueing": False, "queued": 0,
+                "state": thermal.governor_state(reading.pressure),
+                "max_agent_slots": None}
+    decision = governor.observe()
+    return {"thermal": dataclasses.asdict(decision.sample),
+            "prefill_step": step if decision.prefill_step is None else decision.prefill_step,
+            "batch_size": decision.batch_size,
+            "prefill_batch_size": decision.prefill_batch_size,
+            "batch_size_multiplier": decision.batch_size_multiplier,
+            "queueing": decision.queueing,
+            "queued": len(getattr(response_generator, "_omarchy_held", ())),
+            "state": decision.state,
+            "max_agent_slots": decision.max_agent_slots}
+
+
+def install_health_route(server_module, governor=None) -> None:
     """GET /health with per-model queue depth and decode tok/s p50 (R71).
+
+    `ready` turns true when the model's weights are in memory
+    (install_ready_weights); `status` only says that HTTP answers.
 
     Wraps the handler like install_models_route. The decode tok/s window
     takes one sample per finished request: the sequential path's last
@@ -555,7 +829,11 @@ def install_health_route(server_module) -> None:
     sends its tokens to a queue), and the batched path's per-uid token rate
     across BatchGenerator.next steps. The queue depth is the in-flight
     request count (a threading server has no shared request queue to poll).
-    Zero-model / zero-request states return honest zeros."""
+    Zero-model / zero-request states return honest zeros.
+
+    With the thermal governor the thermal block is its current decision:
+    the reading (never older than SAMPLE_INTERVAL_S), the batch sizes and
+    the requests it holds."""
     import threading as _threading
     from collections import deque as _deque
 
@@ -637,12 +915,27 @@ def install_health_route(server_module) -> None:
                         window = sorted(tracker["tps_window"])
                         in_flight = tracker["in_flight"]
                     p50 = window[len(window) // 2] if window else 0.0
+                    thermal_block = _health_thermal(governor, self.response_generator)
                     payload = {
                         "status": "ok",
+                        "ready": getattr(
+                            getattr(self.response_generator, "model_provider", None),
+                            "_omarchy_weights_ready", False),
                         "model": model_name,
                         "queue_depth": in_flight,
                         "decode_tok_s_p50": round(p50, 2),
                         "samples": len(window),
+                        "thermal": thermal_block["thermal"],
+                        "prefill_step": thermal_block["prefill_step"],
+                        "batch_size": thermal_block["batch_size"],
+                        "prefill_batch_size": thermal_block["prefill_batch_size"],
+                        "batch_size_multiplier": thermal_block["batch_size_multiplier"],
+                        "queueing": thermal_block["queueing"],
+                        "queued": thermal_block["queued"],
+                        # The admission interface: the discrete governor state
+                        # and the agent-slot ceiling it admits.
+                        "state": thermal_block["state"],
+                        "max_agent_slots": thermal_block["max_agent_slots"],
                     }
                     raw = json.dumps(payload).encode("utf-8")
                     self._set_completion_headers(200)
@@ -672,11 +965,15 @@ def install_health_route(server_module) -> None:
     server_module._run_http_server = run_with_health
 
 
-def install_models_route(server_module) -> None:
+def install_models_route(server_module, governor=None) -> None:
     """Answer GET /v1/models with the loaded model; wrap, not replace, the
     incoming handler class so this composes with the yield gate in any
     install order. A stub server without the HTTP surface skips the route
-    (same tolerance as the yield gate)."""
+    (same tolerance as the yield gate).
+
+    With a ``governor`` the entry also carries the admission block (state and
+    agent-slot ceiling) beside ``id``, so a discovery probe reads the live
+    ceiling from the model list. Without one the payload is unchanged."""
     original_run = getattr(server_module, "_run_http_server", None)
     if not callable(original_run):
         print("warning: no _run_http_server surface; loaded-model /v1/models "
@@ -699,8 +996,10 @@ def install_models_route(server_module) -> None:
                         return base.do_GET(self)
                     model_name = (getattr(self, "alias", "")
                                   or self.response_generator.cli_args.model)
+                    block = (_admission_block(governor, self.response_generator)
+                             if governor is not None else None)
                     raw = json.dumps(loaded_models_payload(
-                        model_name)).encode("utf-8")
+                        model_name, block)).encode("utf-8")
                     # Upstream answers through _set_completion_headers, which
                     # adds the CORS headers; bypassing it dropped them and
                     # broke cross-origin browser clients (w86 review).
@@ -780,6 +1079,7 @@ def install(server_module, limit: int, trained: int | None = None) -> None:
 
 
 PROBE_ENV = "MLX_OMARCHY_SERVE_IDS_PROBE"
+BOUNDED_BATCH_ENV = "MLX_OMARCHY_SERVE_BOUNDED_BATCH"
 
 
 # ----------------------------------------------------------- speech yield gate
@@ -1351,6 +1651,12 @@ def main() -> None:
     except Exception as exc:
         print(f"warning: w8a8 prefill shadow hook unavailable: {exc}", file=sys.stderr)
     install(server_module, limit, trained=trained)
+    # Before the yield gate, so the gate's proxy delegates to the tracked
+    # batch generator whose sizes the governor sets.
+    governor = install_thermal_governor(server_module)
+    if os.environ.get(BOUNDED_BATCH_ENV) == "1":
+        from omarchy_mlx import managed_batch
+        managed_batch.install(server_module)
     gate = None
     if getattr(server_module, "BatchGenerator", None) is not None and getattr(server_module, "_run_http_server", None) is not None:
         gate = YieldGate()
@@ -1364,8 +1670,9 @@ def main() -> None:
               file=sys.stderr)
     # The route installs LAST so the gate's _run_http_server signature
     # guard above still inspects the original upstream function.
-    install_models_route(server_module)
-    install_health_route(server_module)
+    install_models_route(server_module, governor)
+    install_ready_weights(server_module)
+    install_health_route(server_module, governor)
     probe_wanted = os.environ.get(PROBE_ENV) == "1"
     print(f"shim: PROBE_ENV={os.environ.get(PROBE_ENV)!r} "
           f"installing={probe_wanted}", file=sys.stderr, flush=True)

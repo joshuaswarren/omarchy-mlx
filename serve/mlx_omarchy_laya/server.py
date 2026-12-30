@@ -518,12 +518,12 @@ class LayaState:
 def _criteria_error(qtype, crit):
     """Why sequence.render_options cannot render these criteria, or None."""
     if qtype == "choice":
-        if not (isinstance(crit, dict)
-                or isinstance(crit, list) and all(isinstance(c, str) for c in crit)):
-            return "'criteria' must be an object or a list of strings"
+        if not crit or not (isinstance(crit, dict)
+                            or isinstance(crit, list) and all(isinstance(c, str) for c in crit)):
+            return "'criteria' must be a non-empty object or a list of strings"
     elif qtype == "score":
-        if not isinstance(crit, list):
-            return "'criteria' must be a list"
+        if not crit or not isinstance(crit, list):
+            return "'criteria' must be a non-empty list"
     elif crit and not (isinstance(crit, dict)
                        and all(isinstance(crit.get(k) or "", str) for k in ("false", "true"))):
         return "'criteria' must be an object whose 'false' and 'true' are strings"

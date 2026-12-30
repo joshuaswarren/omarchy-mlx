@@ -1,0 +1,14 @@
+{
+  "fixture": "Synthetic boundary scores, not hardware measurements",
+  "chip": "M5 Max",
+  "categories": {
+    "HW Video Decode": 278.8,
+    "Energy": 143.6,
+    "NVMe": 112.3,
+    "GPU Compute": 101.3,
+    "RAM": 98.8,
+    "CPU": 97.5,
+    "Web": 95.4,
+    "GPU Web/2D": 90.9
+  }
+}

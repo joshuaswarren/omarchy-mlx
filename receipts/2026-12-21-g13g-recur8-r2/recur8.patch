@@ -1,0 +1,28 @@
+--- original.c
++++ bench.c
+@@ -101,0 +102 @@
++  if (C != T || !T || !HV || (FL & ~20u) || getenv("GDN_CAP_DIR") || argc > 12) return 2;
+@@ -107 +108 @@
+-  for (uint32_t i = 0; i < np; i++) { VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(pds[i], &pr); if (strstr(pr.deviceName, "Intel")) { pd = pds[i]; printf("device: %s\n", pr.deviceName); } }
++  for (uint32_t i = 0; i < np; i++) { VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(pds[i], &pr); if (strstr(pr.deviceName, "G13G")) { pd = pds[i]; printf("device: %s\n", pr.deviceName); } }
+@@ -126 +127 @@
+-      s_b = mkbuf((size_t)T * HV * 2, 1), s_h0 = mkbuf(n_h * 4, 1), s_m = mkbuf(((size_t)T + 3) & ~3ull, 1);
++      s_b = mkbuf((size_t)T * HV * ((FL & 16u) ? 4 : 2), 1), s_h0 = mkbuf(n_h * 4, 1), s_m = mkbuf(((size_t)T + 3) & ~3ull, 1);
+@@ -134 +135,4 @@
+-  for (size_t i = 0; i < (size_t)T * HV; i++) pb[i] = f2bf(0.05f + 0.9f * rndf());
++  for (size_t i = 0; i < (size_t)T * HV; i++) {
++    float b = 0.05f + 0.9f * rndf();
++    if (FL & 16u) ((float *)s_b.p)[i] = b; else pb[i] = f2bf(b);
++  }
+@@ -152 +156 @@
+-      d_b = mkbuf((size_t)T * HV * 2, 0), d_h0 = mkbuf(n_h * 4, 0), d_m = mkbuf(((size_t)T + 3) & ~3ull, 0);
++      d_b = mkbuf((size_t)T * HV * ((FL & 16u) ? 4 : 2), 0), d_h0 = mkbuf(n_h * 4, 0), d_m = mkbuf(((size_t)T + 3) & ~3ull, 0);
+@@ -188 +192 @@
+-    pc1[c] = pc0[c]; pc1[c].flags = FL | 8u;
++    pc1[c] = pc0[c]; pc1[c].flags = FL;
+@@ -195 +199 @@
+-    run_pass(pipes[c], sets[c], &pc1[c], HV * wph[c], cn[c], 1);
++    run_pass(pipes[c], sets[c], &pc1[c], HV, DV / 16, 1);
+@@ -215 +219 @@
+-    double u1 = run_pass(pipes[c], sets[c], &pc1[c], HV * wph[c], cn[c], 3); if (u1 < b1[c]) b1[c] = u1;
++    double u1 = run_pass(pipes[c], sets[c], &pc1[c], HV, DV / 16, 3); if (u1 < b1[c]) b1[c] = u1;

@@ -1154,6 +1154,39 @@ class ContextSizingTests(unittest.TestCase):
             self.chat, other_bytes=self.other_bytes, preference="balanced",
             available_bytes=available)
 
+    def test_shorter_context_can_exceed_the_prefill_budget(self):
+        self.chat["extension"] = {"backend_context_qualified_tokens": 32768}
+        self.chat["memory"]["kv_bytes_per_token"] = 32768
+        need = chat_total(self.chat["memory"], 16384)
+        self.assertGreater(chat_total(self.chat["memory"], 16383), need)
+        available = need + self.other_bytes + budget.SAFETY_RESERVE_BYTES
+        args = dict(other_bytes=self.other_bytes, preference="balanced",
+                    available_bytes=available)
+        ctx = pairs.admissible_context(self.chat, **args)
+        self.assertEqual(ctx["context_tokens"], 16384)
+        self.assertEqual(ctx["limits"]["memory"], 16384)
+        self.assertEqual(pairs.resolve_requested_context(
+            self.chat, requested=16384, **args), 16384)
+        with self.assertRaisesRegex(pairs.PairError, "memory"):
+            pairs.resolve_requested_context(self.chat, requested=16383, **args)
+        self.chat["extension"]["backend_context_qualified_tokens"] = 16383
+        capped = self.sizing(available)
+        self.assertLess(capped["context_tokens"], 16383)
+        self.assertEqual(capped["binding"], "memory")
+
+    def test_peak_tier_blocks_only_its_own_contexts(self):
+        self.chat["extension"] = {
+            "backend_context_qualified_tokens": 32768,
+            "backend_context_peak_bytes_by_tokens": {"8192": 8 * GiB, "16384": 5 * GiB},
+            "backend_context_peak_bytes": 8 * GiB,
+        }
+        args = dict(other_bytes=self.other_bytes, preference="balanced", available_bytes=9 * GiB)
+        self.assertEqual(pairs.admissible_context(self.chat, **args)["context_tokens"], 16384)
+        with self.assertRaisesRegex(pairs.PairError, "memory"):
+            pairs.resolve_requested_context(self.chat, requested=8192, **args)
+        self.assertEqual(pairs.resolve_requested_context(
+            self.chat, requested=8192, backend_override=True, **args), 8192)
+
     def test_memory_binding_byte_exact_within_qualified_cap(self):
         # backend evidence absent → chosen context is capped at the policy
         # default regardless of memory; the memory bound itself stays
@@ -1725,6 +1758,51 @@ class PairManagerTests(BasePairTest):
         result = self.manager.ensure_context(40)
         self.assertEqual(result, {"ok": True, "changed": False,
                                   "context_tokens": 4096, "requested": 40})
+
+    def test_ensure_context_refuses_growth_when_minimum_no_longer_fits(self):
+        self.manager._state = "ready"
+        self.manager._prepared = {
+            "preference": "balanced", "pair_id": "quality",
+            "chat_id": CHAT_BIG_ID, "decision_id": DECISION_ID,
+            "decision_path": self.make_converted_laya(), "max_questions": 8,
+        }
+        self.manager._context_tokens = 4096
+        # A fresh worker would no longer fit. The coordinator can still
+        # shorten an automatic reply to use the already admitted context.
+        self.manager._available_bytes_override = 16 * GiB
+        with mock.patch.object(budget, "resize_reservation") as resize:
+            result = self.manager.ensure_context(5120)
+        resize.assert_not_called()
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["changed"])
+        self.assertEqual(result["reason"], "memory")
+        self.assertEqual(result["requested"], 5120)
+        self.assertEqual(result["context_tokens"], 4096)
+        self.assertTrue(self.manager.ensure_context(4096)["ok"])
+
+    def test_growth_checks_the_requested_context_before_resizing(self):
+        chat = self.manager.catalog_models[CHAT_SMALL_ID]
+        chat["extension"] = {"backend_context_qualified_tokens": 32768}
+        chat["memory"]["kv_bytes_per_token"] = 32768
+        path = self.make_converted_laya()
+        other = pairs.decision_requirement_bytes(path, 8)
+        need = pairs.chat_estimate(chat, 16384).total
+        self.assertGreater(pairs.chat_estimate(chat, 16383).total, need)
+        self.manager._available_bytes_override = need + other + budget.SAFETY_RESERVE_BYTES
+        self.manager._state = "ready"
+        self.manager._context_tokens = 4096
+        self.manager._prepared = {
+            "preference": "balanced", "pair_id": "everyday", "voice_bytes": 0,
+            "chat_id": CHAT_SMALL_ID, "decision_id": DECISION_ID,
+            "decision_path": path, "max_questions": 8,
+        }
+        self.manager._records = {CHAT_SMALL_ID: {"owner": "fixture"}}
+        with mock.patch.object(budget, "resize_reservation") as resize:
+            result = self.manager.ensure_context(16383)
+        self.assertEqual(result["reason"], "memory")
+        self.assertEqual(result["context_tokens"], 4096)
+        resize.assert_not_called()
+
     def test_ensure_context_over_admissible_refused_and_cap_retained(self):
         self.make_chat_snapshot(CHAT_SMALL_ID)
         self.make_converted_laya()

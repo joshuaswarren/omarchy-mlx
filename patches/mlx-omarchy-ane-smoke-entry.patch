@@ -1,0 +1,13 @@
+--- a/setup.py
++++ b/setup.py
+@@ -303,6 +303,10 @@
+         "console_scripts": [
+             "mlx.launch = mlx._distributed_utils.launch:main",
+             "mlx.distributed_config = mlx._distributed_utils.config:main",
++            # The kit's `ane` step runs `omarchy-ane-smoke` on PATH; the wheel
++            # ships the kit-side wrapper so the step reports absent/match/
++            # unavailable honestly instead of exit 127 (command not found).
++            "omarchy-ane-smoke = mlx._omarchy_ane_smoke:main",
+         ]
+     }
+     install_requires = []

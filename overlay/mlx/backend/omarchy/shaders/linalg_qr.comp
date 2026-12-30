@@ -1,17 +1,46 @@
 // Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 // SPDX-License-Identifier: MIT
 //
-// Wave 7: QR factorization via Householder reflectors, LAPACK geqrf +
-// orgqr semantics with the reduced (economical) shapes upstream returns:
-// Q is M x K and R is K x N for K = min(M, N). One workgroup per batch
-// matrix. Phase 1 applies the reflectors to the work copy in place,
-// leaving each reflector's vector in the column it annihilated; phase 2
-// replays them in reverse onto an identity to form Q; phase 3 copies the
-// upper trapezoid out as R. Householder construction is deterministic and
-// non-iterative, so there is no convergence gate.
+// Wave 7 QR, upgraded to blocked WY (compact WY + T) form (WB #299).
+//
+// The legacy kernel replayed every Householder reflector across the whole
+// trailing matrix and again across Q from a single workgroup per batch
+// matrix, so an m=16384 factorization walked its full height once per
+// column. The blocked form groups k into 32-column panels and represents
+// each panel's reflector product as H = I - V T V^T with T built from the
+// verified recursion T[:j, j] = -beta_j T[:j, :j] (V[:, :j]^T v_j):
+//
+//   per panel b0 (32 columns of k):
+//     phase 0  panel:   one workgroup per matrix runs the legacy
+//                       sequential Householder INSIDE the panel only
+//                       (deterministic frexp power-of-two scaling kept),
+//                       leaving v in the work columns and alpha on the
+//                       R diagonal.
+//     phase 1  apply:   one workgroup per (matrix, trailing column block)
+//                       updates W[:, b1:] with Q^T = I - V T^T V^T
+//                       (T^T because the trailing-matrix operator composes
+//                       newest-reflector-leftmost; verified against dense
+//                       rotation replays and numpy to 6e-16).
+//   after all panels (reverse order, orgqr semantics):
+//     phase 2  Q:       one workgroup per (matrix, Q column block)
+//                       accumulates Q <- (I - V T V^T) Q per block;
+//                       blocks apply in reverse because the orgqr product
+//                       is first-reflector-leftmost.
+//     phase 3  R:       the upper trapezoid of the factored work copy
+//                       (diagonals already hold alpha).
+//
+// T is rebuilt in shared memory per dispatch from the stored v columns
+// (p <= 32, so T fits in 4 KiB); no scratch allocation is added. The
+// dlarfg zero-tail convention (identity reflector when the column below
+// the pivot is zero) matches LAPACK and the CPU path exactly, where the
+// legacy kernel applied a sign-flipping reflector there instead.
 //
 // Push-constant routing: matrix_m is M, matrix_n is N, matrix_k is
-// min(M, N), and output_size the batch matrix count.
+// min(M, N), output_size the batch matrix count, operation the phase
+// (0..3), dims the panel's first column b0, and aux_offset this
+// dispatch's first matrix index (the host chunks the batch at the
+// 65535-workgroup clamp, the same convention as every other linalg
+// shader).
 #version 460
 
 // Workgroup lanes; G18G builds with -DLINALG_WG=128 (M6X-08).
@@ -54,32 +83,34 @@ layout(push_constant) uniform Params {
   uint out_strides[4];
 } params;
 
+#define TP 32u
 shared float red[LINALG_WG];
 shared int sh_scale_exp;
 shared float sh_vtv;
 shared uint sh_nonfinite;
+// WY panel state: T (upper triangular, TP x TP), per-column beta and the
+// T-recursion dot products, all rebuilt from the work columns per dispatch.
+shared float sh_t[TP][TP];
+shared float sh_beta[TP];
+shared float sh_z[TP];
+shared float sh_y[TP];
 
-void main() {
-  uint tid = gl_LocalInvocationID.x;
-  uint matrix = gl_WorkGroupID.x;
-  uint m = params.matrix_m;
-  uint n = params.matrix_n;
-  uint k = params.matrix_k;
+// One workgroup, one matrix, one panel: sequential Householder inside the
+// panel (legacy phase 1 with the apply loop clipped to the panel).
+void panel_phase(uint tid, uint matrix, uint m, uint n, uint k, uint b0) {
   uint base = matrix * m * n;
-
-  // Phase 1: Householder QR in place. After step j, column j holds the
-  // reflector vector v (v0 on the diagonal, original entries below), scaled
-  // by an exact power of two when needed so v^T v stays inside normal float32
-  // range across [1e-37, 1e+37], and the trailing columns have been updated.
-  for (uint j = 0u; j < k; ++j) {
+  uint p = min(TP, k - b0);
+  uint b1 = b0 + p;
+  for (uint j = 0u; j < p; ++j) {
+    uint col = b0 + j;
     if (tid == 0u) {
       sh_nonfinite = 0u;
     }
     barrier();
     float local_max = 0.0;
     bool local_nf = false;
-    for (uint i = j + tid; i < m; i += uint(LINALG_WG)) {
-      float x = work.values[base + i * n + j];
+    for (uint i = col + tid; i < m; i += uint(LINALG_WG)) {
+      float x = work.values[base + i * n + col];
       if (isnan(x) || isinf(x)) {
         local_nf = true;
       } else {
@@ -112,18 +143,28 @@ void main() {
     barrier();
     int scale_exp = sh_scale_exp;
     if (scale_exp != 0) {
-      for (uint i = j + tid; i < m; i += uint(LINALG_WG)) {
-        work.values[base + i * n + j] =
-            ldexp(work.values[base + i * n + j], -scale_exp);
+      for (uint i = col + tid; i < m; i += uint(LINALG_WG)) {
+        work.values[base + i * n + col] =
+            ldexp(work.values[base + i * n + col], -scale_exp);
       }
       memoryBarrierBuffer();
       barrier();
     }
 
+    // Kahan-compensated norm of the TAIL (rows below the pivot): the
+    // m-length dot is the panel's longest reduction and f32 cancellation
+    // there poisons v^T v and beta. The pivot stays out of the sum: taking
+    // the tail as ||x||^2 - x0^2 rounds a small nonzero tail to zero, which
+    // chose the identity reflector here while build_t still built a real
+    // one from the tail left in the column (Q and R then disagreed).
     float part = 0.0;
-    for (uint i = j + tid; i < m; i += uint(LINALG_WG)) {
-      float x = work.values[base + i * n + j];
-      part += x * x;
+    float part_c = 0.0;
+    for (uint i = col + tid; i < m; i += uint(LINALG_WG)) {
+      float x = (i == col) ? 0.0 : work.values[base + i * n + col];
+      float y = x * x - part_c;
+      float t = part + y;
+      part_c = (t - part) - y;
+      part = t;
     }
     red[tid] = part;
     barrier();
@@ -134,88 +175,259 @@ void main() {
       barrier();
     }
     if (tid == 0u) {
-      float x0 = work.values[base + j * n + j];
-      float nx = sqrt(red[0]);
-      // a = -sign(x0) * ||x|| keeps v0 away from cancellation. a is the
-      // final R diagonal (restored to unscaled magnitude via ldexp), so it
-      // lands directly in the R output; the work diagonal keeps the scaled
-      // v0 for the phase-2 replay.
-      float a = (x0 >= 0.0) ? -nx : nx;
-      float v0 = x0 - a;
-      work.values[base + j * n + j] = v0;
-      r_out.values[matrix * k * n + j * n + j] =
+      float x0 = work.values[base + col * n + col];
+      // dlarfg: a zero TAIL (norm below the pivot) means an identity
+      // reflector and R diagonal x0, matching LAPACK geqrf and the CPU
+      // path. The legacy kernel flipped the sign there instead.
+      float tail2 = red[0];
+      float nx = sqrt(x0 * x0 + tail2);
+      float a;
+      float v0;
+      if (tail2 == 0.0) {
+        a = x0;
+        v0 = 0.0;
+        sh_vtv = 0.0;
+      } else {
+        a = (x0 >= 0.0) ? -nx : nx;
+        v0 = x0 - a;
+        // v^T v = v0^2 + tail^2 (scaled space; beta compensates).
+        sh_vtv = v0 * v0 + tail2;
+      }
+      work.values[base + col * n + col] = v0;
+      r_out.values[matrix * k * n + col * n + col] =
           (scale_exp != 0) ? ldexp(a, scale_exp) : a;
-      // v^T v = v0^2 + (||x||^2 - x0^2); zero means a zero column and an
-      // identity reflector, so the apply step below skips it.
-      sh_vtv = v0 * v0 + max(red[0] - x0 * x0, 0.0);
     }
     memoryBarrierBuffer();
     barrier();
     float vtv = sh_vtv;
     if (vtv > 0.0) {
-      for (uint c = j + 1u + tid; c < n; c += uint(LINALG_WG)) {
+      for (uint c = col + 1u + tid; c < b1; c += uint(LINALG_WG)) {
         float w = 0.0;
-        for (uint i = j; i < m; ++i) {
-          w += work.values[base + i * n + c] *
-              work.values[base + i * n + j];
+        float w_c = 0.0;
+        for (uint i = col; i < m; ++i) {
+          float x = work.values[base + i * n + c]
+              * work.values[base + i * n + col];
+          float y = x - w_c;
+          float t = w + y;
+          w_c = (t - w) - y;
+          w = t;
         }
         float scale = 2.0 * w / vtv;
-        for (uint i = j; i < m; ++i) {
+        for (uint i = col; i < m; ++i) {
           work.values[base + i * n + c] -=
-              scale * work.values[base + i * n + j];
+              scale * work.values[base + i * n + col];
         }
       }
     }
-      memoryBarrierBuffer();
+    memoryBarrierBuffer();
     barrier();
   }
+}
 
-  // Phase 2: Q = H_0 H_1 ... H_{k-1} built by replaying the reflectors in
-  // reverse onto an identity.
-  for (uint idx = tid; idx < m * k; idx += uint(LINALG_WG)) {
-    uint r = idx / k;
-    uint c = idx % k;
-    q_out.values[matrix * m * k + idx] = (r == c) ? 1.0 : 0.0;
-  }
-  memoryBarrierBuffer();
-  barrier();
-  for (uint j = k; j-- > 0u;) {
+// Rebuild T and beta for this panel in shared memory from the stored v
+// columns. Verified recursion: T[:j, j] = -beta_j T[:j, :j] (V^T v_j),
+// dots restricted to the new reflector's support rows col.. (the work
+// columns hold original values above their supports).
+void build_t(uint tid, uint matrix, uint m, uint n, uint b0, uint p) {
+  uint base = matrix * m * n;
+  for (uint j = 0u; j < p; ++j) {
+    uint col = b0 + j;
     float part = 0.0;
-    for (uint i = j + tid; i < m; i += uint(LINALG_WG)) {
-      float v = work.values[base + i * n + j];
-      part += v * v;
+    float part_c = 0.0;
+    for (uint i = col + tid; i < m; i += uint(LINALG_WG)) {
+      float v = work.values[base + i * n + col];
+      float y = v * v - part_c;
+      float t = part + y;
+      part_c = (t - part) - y;
+      part = t;
     }
     red[tid] = part;
-      memoryBarrierBuffer();
     barrier();
     for (uint stride = uint(LINALG_WG / 2); stride > 0u; stride >>= 1u) {
       if (tid < stride) {
         red[tid] += red[tid + stride];
       }
+      barrier();
+    }
+    if (tid == 0u) {
+      sh_beta[j] = (red[0] > 0.0) ? 2.0 / red[0] : 0.0;
+      sh_t[j][j] = sh_beta[j];
+    }
+    barrier();
+    if (j > 0u) {
+      // dot_k = v_k^T v_j over the new reflector's support rows.
+      for (uint kk = tid; kk < j; kk += uint(LINALG_WG)) {
+        float d = 0.0;
+        float d_c = 0.0;
+        for (uint i = col; i < m; ++i) {
+          float x = work.values[base + i * n + (b0 + kk)]
+              * work.values[base + i * n + col];
+          float y = x - d_c;
+          float t = d + y;
+          d_c = (t - d) - y;
+          d = t;
+        }
+        sh_z[kk] = d;
+      }
+      barrier();
+      if (tid == 0u) {
+        for (uint kk = 0u; kk < j; ++kk) {
+          float acc = 0.0;
+          for (uint l = kk; l < j; ++l) {
+            acc += sh_t[kk][l] * sh_z[l];
+          }
+          sh_y[kk] = acc;
+        }
+        for (uint kk = 0u; kk < j; ++kk) {
+          sh_t[kk][j] = -sh_beta[j] * sh_y[kk];
+        }
+      }
+      barrier();
+    }
+  }
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint matrix = params.aux_offset + gl_WorkGroupID.x;
+  uint m = params.matrix_m;
+  uint n = params.matrix_n;
+  uint k = params.matrix_k;
+  uint phase = params.operation;
+  uint b0 = params.dims;
+  uint p = min(TP, k - b0);
+  uint b1 = b0 + p;
+
+  if (phase == 0u) {
+    panel_phase(tid, matrix, m, n, k, b0);
+    return;
+  }
+
+  if (phase == 1u) {
+    // Trailing apply: W[b0:, b1:] -= V (T^T (V^T W)). WG.y picks a block
+    // of 32 trailing columns; V stays in global (the work columns), T is
+    // rebuilt in shared first.
+    build_t(tid, matrix, m, n, b0, p);
+    uint base = matrix * m * n;
+    uint cb = gl_WorkGroupID.y;
+    uint c0 = b1 + cb * TP;
+    uint c1 = min(c0 + TP, n);
+    if (c0 >= n) {
+      return;
+    }
+    for (uint c = c0; c < c1; ++c) {
+      // z_k = v_k . W[:, c] over each reflector's support rows.
+      for (uint kk = tid; kk < p; kk += uint(LINALG_WG)) {
+        float d = 0.0;
+        float d_c = 0.0;
+        for (uint i = b0 + kk; i < m; ++i) {
+          float x = work.values[base + i * n + (b0 + kk)]
+              * work.values[base + i * n + c];
+          float y = x - d_c;
+          float t = d + y;
+          d_c = (t - d) - y;
+          d = t;
+        }
+        sh_z[kk] = d;
+      }
+      memoryBarrierBuffer();
+      barrier();
+      // y = T^T z: the factorization trailing update composes in build
+      // order, H_{b1-1}..H_{b0} = (I - V T V^T)^T = I - V T^T V^T, so
+      // y_l = sum_{kk<=l} T[kk][l] * z_kk -- column l of the UPPER triangle.
+      // (Phase 2 / orgqr composes the opposite way and correctly uses T z.)
+      for (uint l = tid; l < p; l += uint(LINALG_WG)) {
+        float acc = 0.0;
+        for (uint kk = 0u; kk <= l; ++kk) {
+          acc += sh_t[kk][l] * sh_z[kk];
+        }
+        sh_y[l] = acc;
+      }
+      memoryBarrierBuffer();
+      barrier();
+      for (uint i = b0 + tid; i < m; i += uint(LINALG_WG)) {
+        // Row i only sees reflectors whose support reaches it: the work
+        // column above b0+kk holds original A values, not v.
+        uint kmax = min(p, i - b0 + 1u);
+        float acc = 0.0;
+        for (uint kk = 0u; kk < kmax; ++kk) {
+          acc += work.values[base + i * n + (b0 + kk)] * sh_y[kk];
+        }
+        work.values[base + i * n + c] -= acc;
+      }
       memoryBarrierBuffer();
       barrier();
     }
-    float vtv = red[0];
-    if (vtv > 0.0) {
-      for (uint c = tid; c < k; c += uint(LINALG_WG)) {
-        float w = 0.0;
-        for (uint i = j; i < m; ++i) {
-          w += work.values[base + i * n + j] *
-              q_out.values[matrix * m * k + i * k + c];
-        }
-        float scale = 2.0 * w / vtv;
-        for (uint i = j; i < m; ++i) {
-          q_out.values[matrix * m * k + i * k + c] -=
-              scale * work.values[base + i * n + j];
-        }
-      }
+    return;
+  }
+
+  if (phase == 2u) {
+    // Q accumulation (orgqr): Q[b0:, :] -= V (T (V^T Q)), blocks applied
+    // in reverse order by the host. WG.y picks a block of 32 Q columns.
+    build_t(tid, matrix, m, n, b0, p);
+    uint base = matrix * m * n;
+    uint cb = gl_WorkGroupID.y;
+    uint c0 = cb * TP;
+    uint c1 = min(c0 + TP, k);
+    if (c0 >= k) {
+      return;
     }
+    for (uint c = c0; c < c1; ++c) {
+      for (uint kk = tid; kk < p; kk += uint(LINALG_WG)) {
+        float d = 0.0;
+        float d_c = 0.0;
+        for (uint i = b0 + kk; i < m; ++i) {
+          float x = work.values[base + i * n + (b0 + kk)]
+              * q_out.values[matrix * m * k + i * k + c];
+          float y = x - d_c;
+          float t = d + y;
+          d_c = (t - d) - y;
+          d = t;
+        }
+        sh_z[kk] = d;
+      }
       memoryBarrierBuffer();
-    barrier();
+      barrier();
+      // y = T z (orgqr side composes first-reflector-leftmost); T is
+      // upper triangular, so row l couples z_l..z_{p-1} (verified against
+      // the dense reflector product in the WB #299 prototype).
+      for (uint l = tid; l < p; l += uint(LINALG_WG)) {
+        float acc = 0.0;
+        for (uint kk = l; kk < p; ++kk) {
+          acc += sh_t[l][kk] * sh_z[kk];
+        }
+        sh_y[l] = acc;
+      }
+      memoryBarrierBuffer();
+      barrier();
+      for (uint i = b0 + tid; i < m; i += uint(LINALG_WG)) {
+        uint kmax = min(p, i - b0 + 1u);
+        float acc = 0.0;
+        for (uint kk = 0u; kk < kmax; ++kk) {
+          acc += work.values[base + i * n + (b0 + kk)] * sh_y[kk];
+        }
+        q_out.values[matrix * m * k + i * k + c] -= acc;
+      }
+      memoryBarrierBuffer();
+      barrier();
+    }
+    return;
+  }
+
+  if (phase == 4u) {
+    // Q starts as identity; the block accumulations (phase 2) then apply
+    // the panels in reverse order, first-reflector-leftmost.
+    for (uint idx = tid; idx < m * k; idx += uint(LINALG_WG)) {
+      uint r = idx / k;
+      uint c = idx % k;
+      q_out.values[matrix * m * k + idx] = (r == c) ? 1.0 : 0.0;
+    }
+    return;
   }
 
   // Phase 3: R is the upper trapezoid of the factored work copy. The
-  // diagonal cells already hold the values stored during phase 1.
+  // diagonal cells already hold the values stored during the panels.
+  uint base = matrix * m * n;
   for (uint idx = tid; idx < k * n; idx += uint(LINALG_WG)) {
     uint r = idx / n;
     uint c = idx % n;

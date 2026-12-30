@@ -1,0 +1,190 @@
+--- a/mlx/fast.h
++++ b/mlx/fast.h
+@@ -4,6 +4,7 @@
+
+ #include <cstdint>
+ #include <optional>
++#include <string>
+
+ #include "mlx/api.h"
+ #include "mlx/backend/common/custom_kernel.h"
+@@ -16,6 +17,18 @@
+     const array& x,
+     const std::optional<array>& weight,
+     float eps,
++    StreamOrDevice s = {});
++
++// STQ-4 pack: PAIR1-w16-v1 K3/K4 experts or SPEC1-w15/w16 K6 trunk.
++MLX_API array stq_decode(
++    const array& trellis,
++    const array& suh,
++    const array& svh,
++    int in_features,
++    int out_features,
++    int bits,
++    const std::string& table,
++    Dtype out_dtype,
+     StreamOrDevice s = {});
+
+ // EXL3 trellis tile decode: reconstruct one expert weight matrix
+--- a/mlx/fast_primitives.h
++++ b/mlx/fast_primitives.h
+@@ -144,12 +144,14 @@
+       int in_features,
+       int out_features,
+       int bits,
+-      int window)
++      int window,
++      bool stq = false)
+       : Custom(stream, std::move(fallback)),
+         in_features_(in_features),
+         out_features_(out_features),
+         bits_(bits),
+-        window_(window) {}
++        window_(window),
++        stq_(stq) {}
+
+   static bool use_fallback(Stream stream);
+
+@@ -167,7 +169,7 @@
+   auto state() const {
+     return std::make_tuple(
+         nullptr,
+-        std::make_tuple(in_features_, out_features_, bits_, window_));
++        std::make_tuple(in_features_, out_features_, bits_, window_, stq_));
+   }
+
+  private:
+@@ -175,6 +177,7 @@
+   int out_features_;
+   int bits_;
+   int window_;
++  bool stq_;
+ };
+
+ // Fused multi-row EXL3 GEMV (shaders/exl3_gemv_mr.comp on the omarchy
+--- a/mlx/fast.cpp
++++ b/mlx/fast.cpp
+@@ -556,7 +556,8 @@
+       mid_out);
+ }
+
+-array exl3_decode(
++static array trellis_decode(
++    bool stq,
+     const array& trellis,
+     const array& suh,
+     const array& svh,
+@@ -601,9 +602,11 @@
+   }
+   int in_tiles = in_features / 128;
+   int out_tiles = out_features / 128;
+-  Shape want_trellis{
+-      static_cast<int>(in_tiles) * out_tiles * 64 *
+-      static_cast<int>(packed)};
++  const int64_t size = int64_t(in_tiles) * out_tiles * 64 * packed;
++  if (size > INT32_MAX) {
++    throw std::invalid_argument("Trellis is too large for a flat MLX array.");
++  }
++  Shape want_trellis{static_cast<int>(size)};
+   if (trellis.ndim() != 1 || trellis.shape() != want_trellis) {
+     std::ostringstream msg;
+     msg << "[exl3_decode] trellis must be a flat [" << want_trellis[0]
+@@ -634,8 +637,11 @@
+   // reference's exact f32 accumulation order, so the CPU fallback
+   // materializes its inputs and runs the bit-exact reference decoder here
+   // (CPU-stream arrays only: use_fallback gates the primitive route).
+-  auto fallback = [in_features, out_features, bits, window, out_type, s](
++  auto fallback = [in_features, out_features, bits, window, out_type, s, stq](
+                       std::vector<array> inputs) {
++    if (stq) {
++      throw std::runtime_error("[stq_decode] requires the Omarchy Vulkan backend.");
++    }
+     for (auto& a : inputs) {
+       a.eval();
+     }
+@@ -661,10 +667,46 @@
+         Shape{in_features, out_features},
+         out_type,
+         std::make_shared<Exl3Decode>(
+-            s, fallback, in_features, out_features, bits, window),
++            s, fallback, in_features, out_features, bits, window, stq),
+         {trellis, suh, svh});
+   }
+   return fallback({trellis, suh, svh})[0];
++}
++
++array exl3_decode(
++    const array& trellis,
++    const array& suh,
++    const array& svh,
++    int in_features,
++    int out_features,
++    int bits,
++    int window,
++    Dtype out_type_,
++    StreamOrDevice s_ /* = {} */) {
++  return trellis_decode(
++      false, trellis, suh, svh, in_features, out_features, bits, window,
++      out_type_, s_);
++}
++
++array stq_decode(
++    const array& trellis,
++    const array& suh,
++    const array& svh,
++    int in_features,
++    int out_features,
++    int bits,
++    const std::string& table,
++    Dtype out_type_,
++    StreamOrDevice s_ /* = {} */) {
++  const bool pair = table == "pair1-w16-v1" && (bits == 3 || bits == 4);
++  const bool spec = (table == "spec1-w15" || table == "spec1-w16") && bits == 6;
++  if (!pair && !spec) {
++    throw std::invalid_argument(
++        "[stq_decode] expected pair1-w16-v1 K3/K4 or spec1-w15/w16 K6.");
++  }
++  return trellis_decode(
++      true, trellis, suh, svh, in_features, out_features, bits,
++      table == "spec1-w15" ? 15 : 16, out_type_, s_);
+ }
+
+ array exl3_moe(
+@@ -1090,7 +1132,7 @@
+   const Exl3Decode& a_other = static_cast<const Exl3Decode&>(other);
+   return in_features_ == a_other.in_features_ &&
+       out_features_ == a_other.out_features_ && bits_ == a_other.bits_ &&
+-      window_ == a_other.window_;
++      window_ == a_other.window_ && stq_ == a_other.stq_;
+ }
+
+ bool Exl3GemvMr::is_equivalent(const Primitive& other) const {
+--- a/python/src/fast.cpp
++++ b/python/src/fast.cpp
+@@ -199,6 +199,25 @@
+
+         Returns:
+             array: The normalized, scaled array.
++      )pbdoc");
++
++  m.def(
++      "stq_decode",
++      &mx::fast::stq_decode,
++      "trellis"_a,
++      "suh"_a,
++      "svh"_a,
++      "in_features"_a,
++      "out_features"_a,
++      "bits"_a,
++      "table"_a,
++      "out_dtype"_a = mx::float32,
++      nb::kw_only(),
++      "stream"_a = nb::none(),
++      R"pbdoc(
++        Decode a row-major STQ tile grid to [in_features, out_features] on Vulkan.
++        Pass flat uint16 trellis, half suh/svh vectors and the pack's table name:
++        pair1-w16-v1 (3/4 bits), spec1-w15 or spec1-w16 (6 bits).
+       )pbdoc");
+
+   m.def(

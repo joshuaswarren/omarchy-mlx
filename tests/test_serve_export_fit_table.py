@@ -16,7 +16,7 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "serve"))
 
-from mlx_omarchy_serve import budget, catalog  # noqa: E402
+from mlx_omarchy_serve import __main__ as cli, budget, catalog  # noqa: E402
 from mlx_omarchy_serve.catalog import CatalogError, bundled_path  # noqa: E402
 from mlx_omarchy_serve.export_fit_table import MEMORY_SIZES_GIB, build_fit_table, main  # noqa: E402
 
@@ -32,16 +32,34 @@ def test_export_cells_match_budget_calls():
         for gib in MEMORY_SIZES_GIB:
             cell = row["fits"][str(gib)]
             available = gib * budget.GiB - budget.SAFETY_RESERVE_BYTES
-            fits_at = budget.estimate_required(entry["memory"], cell["max_context"]).total
-            assert fits_at <= available or cell["max_context"] == 0
-            one_over = budget.estimate_required(entry["memory"], cell["max_context"] + 1).total
-            assert one_over > available or cell["max_context"] == entry["context"]["max_tokens"]
+            limit = cell["max_context"]
+            assert 0 <= limit <= default_ctx
+            if limit:
+                assert cli.entry_estimate(entry, limit).total <= available, (row["id"], gib)
+            if limit < default_ctx:
+                assert cli.entry_estimate(entry, limit + 1).total > available, (row["id"], gib)
+            assert cell["peak_estimate_bytes"] == cli.entry_estimate(entry, default_ctx).total
             expected_fits = (
                 cell["max_context"] >= default_ctx
                 and (entry["capability"]["min_mem_gib"] is None
                      or entry["capability"]["min_mem_gib"] <= gib)
             )
             assert cell["fits"] is expected_fits, (row["id"], gib)
+
+
+def test_export_finds_a_fit_after_the_prefill_step_shrinks():
+    from mlx_omarchy_serve.export_fit_table import _fit_cell
+
+    entry = {"id": "chat", "serve": None, "context": {"max_tokens": 32770},
+             "capability": {"min_mem_gib": None},
+             "memory": {"weights_bytes": budget.GiB, "kv_bytes_per_token": 32768}}
+    # A shorter context needs more scratch just before the binding cap shrinks the step.
+    available = 8 * budget.GiB - budget.SAFETY_RESERVE_BYTES
+    entry["memory"]["weights_bytes"] += available - cli.entry_estimate(entry, 32769).total
+    assert cli.entry_estimate(entry, 32769).total == available
+    assert cli.entry_estimate(entry, 32767).total > available
+    assert cli.entry_estimate(entry, 32770).total > available
+    assert _fit_cell(entry, 8)["max_context"] == 32769
 
 
 def test_export_is_json_serializable_and_sanitized():

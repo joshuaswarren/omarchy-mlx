@@ -1,0 +1,235 @@
+// Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+// SPDX-License-Identifier: MIT
+//
+// Log-sum-exp over the last axis of a long float row, bit-identical to
+// logsumexp_suffix.comp, spread over many workgroups.
+//
+// The single-workgroup kernel walks a row with 256 lanes. Lane `l` owns the
+// elements l, l + 256, l + 512, ... and adds them in ascending order; two
+// 256-leaf trees then merge the lane maxima and the lane sums. One workgroup
+// means one GPU core, whatever the part has. Cutting the row into contiguous
+// chunks (logsumexp_chunk.comp) uses every core but changes the order of the
+// float32 additions, so the result can differ in the last bits.
+//
+// Here the lanes are the unit of work. A 32-invocation subgroup owns
+// LANES_PER_SUBGROUP whole lanes and splits each one into SEGMENTS
+// consecutive runs, so all loads and exponentials of a run are issued at
+// once. The additions of a lane still happen one at a time and in ascending
+// order: the partial sum is handed from segment to segment with a subgroup
+// shuffle. No shared memory and no workgroup barrier in the two wide passes.
+//
+//   LSE_LANES_MAX   grid = rows * groups  lane maxima  -> lanes[row][0][lane]
+//   LSE_LANES_SUM   grid = rows * groups  lane sums    -> lanes[row][1][lane]
+//   LSE_LANES_MERGE grid = rows           the two trees of the suffix kernel
+//
+// with groups = 256 / (LANES_PER_SUBGROUP * subgroups per workgroup).
+//
+// Input variants (MAX and SUM): float32 (default), -DUSE_FP16, -DUSE_BF16.
+// The same defines select the output storage of MERGE.
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE_TYPE float16_t
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE_TYPE uint16_t
+#define LOAD_VALUE(x) uintBitsToFloat(uint(x) << 16u)
+uint16_t bf16_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+#define STORE_VALUE(f) bf16_store(f)
+#else
+#define STORAGE_TYPE float
+#define LOAD_VALUE(x) float(x)
+#define STORE_VALUE(f) STORAGE_TYPE(f)
+#endif
+
+#define NEG_INF uintBitsToFloat(0xff800000u)
+#define LANES 256u
+
+#ifndef LANES_PER_SUBGROUP
+#define LANES_PER_SUBGROUP 8u
+#endif
+#define SEGMENTS (32u / LANES_PER_SUBGROUP)
+#define STEPS 16u
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+} params;
+
+#if defined(LSE_LANES_MERGE)
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Lanes {
+  float values[];
+} lane_data;
+layout(set = 0, binding = 1, std430) writeonly buffer Output {
+  STORAGE_TYPE values[];
+} output_data;
+
+shared float block_values[256];
+
+float nan_max(float a, float b) {
+  return isnan(a) ? a : (isnan(b) ? b : (b > a ? b : a));
+}
+
+// The tail of logsumexp_suffix.comp, word for word: same leaves, same trees.
+void main() {
+  uint thread = gl_LocalInvocationID.x;
+  uint row = gl_WorkGroupID.x;
+  uint base = row * 2u * LANES;
+  float lane_sum = lane_data.values[base + LANES + thread];
+  block_values[thread] = lane_data.values[base + thread];
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (thread < stride) {
+      block_values[thread] =
+          nan_max(block_values[thread], block_values[thread + stride]);
+    }
+    barrier();
+  }
+  float row_max = block_values[0];
+  barrier();
+  block_values[thread] = lane_sum;
+  barrier();
+  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    if (thread < stride) {
+      block_values[thread] += block_values[thread + stride];
+    }
+    barrier();
+  }
+  if (thread == 0u) {
+    float row_sum = block_values[0];
+    bool finite_max = !isinf(row_max) && !isnan(row_max);
+    float value = finite_max ? row_max + log(row_sum) : row_max;
+    output_data.values[params.output_offset + row] = STORE_VALUE(value);
+  }
+}
+
+#else
+
+#ifndef LSE_LANES_LOCAL
+#define LSE_LANES_LOCAL 128
+#endif
+layout(local_size_x = LSE_LANES_LOCAL) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  STORAGE_TYPE values[];
+} input_data;
+#ifdef LSE_LANES_SUM
+layout(set = 0, binding = 1, std430) buffer Lanes {
+  float values[];
+} lane_data;
+#else
+layout(set = 0, binding = 1, std430) writeonly buffer Lanes {
+  float values[];
+} lane_data;
+#endif
+
+// Loads never sit behind a branch: a load per branch waits for memory once
+// per element, sixteen plain loads wait once together. Past the end of the
+// row this reads the last element, and the caller drops the value.
+#define LOAD_CLAMPED(index) \
+  LOAD_VALUE(input_data.values[start + min(index, n - 1u)])
+
+void main() {
+  uint n = params.reduce_size;
+  uint groups = LANES / (LANES_PER_SUBGROUP * gl_NumSubgroups);
+  uint row = gl_WorkGroupID.x / groups;
+  uint group = gl_WorkGroupID.x - row * groups;
+  uint start = params.lhs_offset + row * n;
+  uint base = row * 2u * LANES;
+
+  uint self = gl_SubgroupInvocationID;
+  uint segment = self / LANES_PER_SUBGROUP;
+  uint lane = (group * gl_NumSubgroups + gl_SubgroupID) * LANES_PER_SUBGROUP +
+      (self - segment * LANES_PER_SUBGROUP);
+  uint walk = SEGMENTS * STEPS * LANES;
+  uint offset = lane + segment * STEPS * LANES;
+
+#ifdef LSE_LANES_SUM
+  // The row maximum only has to have the right value here: a NaN or
+  // infinite one makes MERGE return the maximum and ignore the sums.
+  float lane_max = NEG_INF;
+  for (uint i = 0u; i < LANES / 32u; ++i) {
+    lane_max = max(lane_max, lane_data.values[base + i * 32u + self]);
+  }
+  float row_max = subgroupMax(lane_max);
+
+  float sum = 0.0;
+  for (uint block = offset; block - offset < n; block += walk) {
+    float term[STEPS];
+    for (uint k = 0u; k < STEPS; ++k) {
+      term[k] = LOAD_CLAMPED(block + k * LANES);
+    }
+    for (uint k = 0u; k < STEPS; ++k) {
+      // A lane sum is never -0, so adding +0 past the end of the row
+      // keeps its bits.
+      term[k] = block + k * LANES < n ? exp(term[k] - row_max) : 0.0;
+    }
+    // Segment 0 continues the sum of the previous block, segment 1 the sum
+    // of segment 0, and so on. After SEGMENTS turns the finished sum is
+    // back at segment 0. Invocations whose turn it is not compute values
+    // that nobody reads.
+    for (uint turn = 0u; turn < SEGMENTS; ++turn) {
+      for (uint k = 0u; k < STEPS; ++k) {
+        sum += term[k];
+      }
+      sum = subgroupShuffle(sum, (self - LANES_PER_SUBGROUP) & 31u);
+    }
+  }
+  if (segment == 0u) {
+    lane_data.values[base + LANES + lane] = sum;
+  }
+#else
+  // `later` wins only when it is NaN or larger, the rule of the serial walk,
+  // so the merge keeps the last NaN and the first of equal maxima.
+#define LATER(first, later) \
+  ((isnan(later) || (later) > (first)) ? (later) : (first))
+  float best = NEG_INF;
+  for (uint block = offset; block - offset < n; block += walk) {
+    float value[STEPS];
+    for (uint k = 0u; k < STEPS; ++k) {
+      value[k] = LOAD_CLAMPED(block + k * LANES);
+    }
+    for (uint k = 0u; k < STEPS; ++k) {
+      value[k] = block + k * LANES < n ? value[k] : NEG_INF;
+    }
+    float run = NEG_INF;
+    for (uint k = 0u; k < STEPS; ++k) {
+      run = LATER(run, value[k]);
+    }
+    for (uint stride = LANES_PER_SUBGROUP; stride < 32u; stride <<= 1u) {
+      float next = subgroupShuffle(run, (self + stride) & 31u);
+      run = LATER(run, next);
+    }
+    best = LATER(best, run);
+  }
+  if (segment == 0u) {
+    lane_data.values[base + lane] = best;
+  }
+#endif
+}
+
+#endif

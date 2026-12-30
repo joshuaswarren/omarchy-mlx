@@ -16,6 +16,7 @@
 - [@malik-na](https://github.com/malik-na)
 - [@mijuny](https://github.com/mijuny)
 - [@only21mil](https://github.com/only21mil)
+- [@pierre-pizzetta](https://github.com/pierre-pizzetta)
 - [@ram2600](https://github.com/ram2600)
 - [@RyanTheTide](https://github.com/RyanTheTide)
 - [@satchlj](https://github.com/satchlj)

@@ -88,7 +88,7 @@ def sanitize(model, weights: dict[str, mx.array]) -> dict[str, mx.array]:
         # Not in this text-only port: the MTP head and the vision tower.
         if k.startswith(("mtp.", "model.mtp.")):
             continue
-        if k.startswith(("model.visual.", "visual.", "vision_tower.")):
+        if k.startswith(("model.visual.", "visual.", "vision_tower.", "model.vision_tower.")):
             continue
 
         # Prefixes: HF `model.language_model.`, mlx-vlm `language_model.`.

@@ -76,7 +76,7 @@ layout(push_constant) uniform Params {
 } params;
 
 shared float s_buf[4096];
-shared float s_max[256];
+shared uint s_max[256];
 
 uint rademacher_bit(uint k) {
   uint h = k * 0x9E3779B1u;
@@ -151,9 +151,10 @@ void main() {
       const uint ltid = tid - sg * threads_per_sg;
       const uint sg_base = sg * group;
 
-      float local_max = 0.0f;
+      // Magnitude reduce in the IEEE-754 uint domain (NaN-preserving; see quantize_int8_act.comp).
+      uint local_max = 0u;
       for (uint i = ltid; i < group; i += threads_per_sg) {
-        local_max = max(local_max, abs(s_buf[sg_base + i]));
+        local_max = max(local_max, floatBitsToUint(s_buf[sg_base + i]) & 0x7fffffffu);
       }
       s_max[tid] = local_max;
       barrier();
@@ -165,7 +166,10 @@ void main() {
         barrier();
       }
 
-      const float amax = max(s_max[sg * threads_per_sg], 1e-12f);
+      float amax = uintBitsToFloat(s_max[sg * threads_per_sg]);
+      if (amax < 1e-12f) {
+        amax = 1e-12f;
+      }
       const float scale = amax / 127.0f;
       const float inv_scale = 127.0f / amax;
       if (ltid == 0u) {
@@ -190,9 +194,10 @@ void main() {
       // Fallback for sub_groups > 256 (e.g., B=4096 with group=4 or 8).
       for (uint sg = 0u; sg < sub_groups; ++sg) {
         const uint sg_base = sg * group;
-        float local_max = 0.0f;
+        // Magnitude reduce in the IEEE-754 uint domain (NaN-preserving; see quantize_int8_act.comp).
+        uint local_max = 0u;
         for (uint i = tid; i < group; i += 256u) {
-          local_max = max(local_max, abs(s_buf[sg_base + i]));
+          local_max = max(local_max, floatBitsToUint(s_buf[sg_base + i]) & 0x7fffffffu);
         }
         s_max[tid] = local_max;
         barrier();
@@ -204,7 +209,10 @@ void main() {
           barrier();
         }
 
-        const float amax = max(s_max[0], 1e-12f);
+        float amax = uintBitsToFloat(s_max[0]);
+        if (amax < 1e-12f) {
+          amax = 1e-12f;
+        }
         const float scale = amax / 127.0f;
         const float inv_scale = 127.0f / amax;
         if (tid == 0u) {

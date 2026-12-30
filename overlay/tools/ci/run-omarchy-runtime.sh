@@ -45,3 +45,6 @@ echo "== mlx-omarchy-info --trace-smoke =="
 
 echo "== mlx-omarchy-info --json (receipt) =="
 "$BUILD_DIR/tools/mlx-omarchy-info/mlx-omarchy-info" --json
+
+echo "== mlx-omarchy-info --list-devices (GPU inventory) =="
+"$BUILD_DIR/tools/mlx-omarchy-info/mlx-omarchy-info" --list-devices --json

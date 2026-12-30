@@ -1,0 +1,27 @@
+--- a/mlx/ops.cpp
++++ b/mlx/ops.cpp
+@@ -5087,11 +5087,22 @@
+   }
+   std::vector<array> inputs;
+   if (qmode == QuantizationMode::Affine) {
++    Dtype constants = dtype;
++#ifdef MLX_OMARCHY_BACKEND
++    // Keep traced graphs portable. Only eager Q2 decode can omit both casts.
++    if (bits == 2 && dtype == float32 && scales.dtype() != dtype &&
++        !detail::in_tracing() && !detail::in_export_tracing() &&
++        to_stream(s).device == Device(Device::gpu, 0) &&
++        omarchy::use_q2_mixed_constants(
++            x, w, scales, *biases, bits, group_size, transpose)) {
++      constants = scales.dtype();
++    }
++#endif
+     inputs = {
+         astype(x, dtype, s),
+         w,
+-        astype(scales, dtype, s),
+-        astype(*biases, dtype, s)};
++        astype(scales, constants, s),
++        astype(*biases, constants, s)};
+   } else {
+     inputs = {x, w, scales};
+   }

@@ -1,0 +1,136 @@
+--- a/mlx_lm/models/qwen4_exp/layers.py
++++ b/mlx_lm/models/qwen4_exp/layers.py
+@@ -223,6 +223,6 @@
+     def _update_cache(
+         self, raw_k: mx.array, cache: Any, pad: mx.array | None
+-    ) -> mx.array:
+-        """Add the raw keys to the cache and return all of them. The values buffer
++    ) -> int:
++        """Add the raw keys and return the total visible length. The values buffer
+         holds the key of each complete block at the block's last row; no other row is
+         read. In token rows, the block keys follow trim, save/load and batching of the
+@@ -234,12 +234,20 @@
+         cache._omarchy_indexer = True
+         keys = cache.update_and_fetch(raw_k[:, None], raw_k[:, None])[0][:, 0]
+-        n = keys.shape[1]
++        # A restored serial KVCache appends into a private tail. Window
++        # positions are absolute, but writes below address only that tail.
++        prefix = getattr(cache, "prefix_offset", 0)
++        end = keys.shape[1]
++        n = prefix + end
+         # With no padding, readers only use summaries at multiples of r.
+         if S == 1 and pad is None and isinstance(cache.offset, int) and n % r:
+-            return keys
++            return n
+         # Each new row gets the mean of the r rows that end at it. Rows before row 0
+         # are zeros: they are in no block.
+         start = n - S - (r - 1)
+-        rows = keys[:, max(start, 0) :]
++        rows = keys[:, max(start - prefix, 0) :]
++        if prefix and start < prefix:
++            # Only the final r - 1 prefix rows can complete a new block.
++            boundary = cache.prefix_keys[:, 0, max(start, 0) :]
++            rows = mx.concatenate([boundary, rows], axis=1)
+         if start < 0:
+             rows = mx.pad(rows, [(0, 0), (-start, 0), (0, 0)])
+@@ -251,6 +259,6 @@
+         offset = start if pad is None else start - pad
+         block_keys = self.rope(self.k_layernorm(pooled), offset=offset)
+-        cache.values[..., n - S : n, :] = block_keys[:, None]
+-        return keys
++        cache.values[..., end - S : end, :] = block_keys[:, None]
++        return n
+
+     def __call__(
+@@ -271,7 +279,5 @@
+         # With left padding, each row's blocks start at its first real token.
+         pad = getattr(cache, "left_padding", None)
+-        if cache is not None:
+-            raw_k = self._update_cache(raw_k, cache, pad)
+-        kv_len = raw_k.shape[1]
++        kv_len = self._update_cache(raw_k, cache, pad) if cache is not None else S
+
+         # Every visible token fits in the budget: the causal mask is enough.
+@@ -284,4 +290,14 @@
+             block_keys = blocks.astype(mx.float32).mean(axis=2).astype(raw_k.dtype)
+             block_keys = self.block_rope(self.k_layernorm(block_keys))
++        elif prefix := getattr(cache, "prefix_offset", 0):
++            # Completed blocks stay indexed by absolute row across the split.
++            first = (r - 1 - prefix) % r
++            block_keys = mx.concatenate(
++                [
++                    cache.prefix_values[:, 0, r - 1 :: r],
++                    cache.values[:, 0, first : kv_len - prefix : r],
++                ],
++                axis=1,
++            )
+         elif pad is None:
+             block_keys = cache.values[:, 0, r - 1 : n_blocks * r : r]
+@@ -424,4 +440,15 @@
+
+
++def _take_split(prefix: mx.array, tail: mx.array, rows: mx.array) -> mx.array:
++    """Gather selected token rows without materializing the full KV history."""
++    cut = prefix.shape[-2]
++    idx = rows[..., None]
++    return mx.where(
++        idx < cut,
++        mx.take_along_axis(prefix, mx.minimum(idx, cut - 1), axis=-2),
++        mx.take_along_axis(tail, mx.maximum(idx - cut, 0), axis=-2),
++    )
++
++
+ class Attention(nn.Module):
+     def __init__(self, args: TextArgs):
+@@ -477,5 +504,6 @@
+         # the masked path (quantized SDPA).
+         quantized = hasattr(kv_cache, "bits")
+-        kv_len = (k[0] if quantized else k).shape[2]
++        prefix = getattr(kv_cache, "prefix_offset", 0)
++        kv_len = prefix + (k[0] if quantized else k).shape[2]
+         # Decode always reads only the picked keys. Sparse prefill supports one sequence;
+         # below its minimum context the masked path is faster.
+@@ -493,6 +521,7 @@
+                 (kv_cache.keys, kv_cache.values) if kv_cache is not None else (k, v)
+             )
+-            out = self._sparse_attention(q, keys, values, *selection)
++            segments = (kv_cache.prefix_keys, kv_cache.prefix_values) if prefix else None
++            out = self._sparse_attention(q, keys, values, *selection, prefix=segments)
+         elif (
+             selection is not None and S > 1 and kv_cache is not None and not self.training
+         ):
+@@ -520,8 +549,9 @@
+         tok: mx.array,
+         valid: mx.array,
++        prefix: tuple[mx.array, mx.array] | None = None,
+     ) -> mx.array:
+         """Attention of each query over its selected key positions only: one Metal
+         kernel at prefill if it supports the inputs, else gather + SDPA."""
+-        if q.shape[2] > 1 and self.sparse_prefill_fused and not self.training:
++        if prefix is None and q.shape[2] > 1 and self.sparse_prefill_fused and not self.training:
+             idx = mx.where(valid, tok, -1).squeeze(0)  # the kernel skips -1
+             out = sparse_attention.indexed_attention(
+@@ -531,4 +561,10 @@
+                 return out[None]
+         B, H, S, _ = q.shape
++        if S == 1 and prefix is not None:
++            k = _take_split(prefix[0], keys, tok)
++            v = _take_split(prefix[1], values, tok)
++            return mx.fast.scaled_dot_product_attention(
++                q, k, v, scale=self.scale, mask=valid[:, None]
++            )
+         if S == 1:
+             # Copy whole rows of the flat [B * kv_heads * T, D] buffers: (b, g, t) is
+@@ -555,6 +591,10 @@
+             out = []
+             for g in range(self.n_kv_heads):
+-                k = mx.take(keys[0, g], idx, axis=0)[:, None]
+-                v = mx.take(values[0, g], idx, axis=0)[:, None]
++                if prefix is None:
++                    k = mx.take(keys[0, g], idx, axis=0)[:, None]
++                    v = mx.take(values[0, g], idx, axis=0)[:, None]
++                else:
++                    k = _take_split(prefix[0][:, g], keys[:, g], idx)[:, None]
++                    v = _take_split(prefix[1][:, g], values[:, g], idx)[:, None]
+                 qg = q[0, g * G : (g + 1) * G, s0:s1].transpose(1, 0, 2)[:, None]
+                 out.append(

@@ -290,6 +290,116 @@ class MalformedInputTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
 
 
+    def test_dispatch_records_with_bad_fields_exit_2_not_traceback(self):
+        # d["s"], d["e"], d["t0"], d["h"] and d["b"] were all bare subscripts:
+        # missing or wrong-typed fields died on KeyError/TypeError/IndexError.
+        for rec in (
+            {"k": "d", "e": 5},                        # no s
+            {"k": "d", "s": 1},                        # no e
+            {"k": "d", "s": [1], "e": 5},              # unhashable s
+            {"k": "d", "s": 1, "e": 5, "t0": 300},     # t0 without t1
+            {"k": "d", "s": 1, "e": 5, "t0": "300", "t1": 400},
+            {"k": "d", "s": 1, "e": 5, "h": "late"},
+            {"k": "d", "s": 1, "e": 5, "bar": "1"},
+            {"k": "d", "s": 1, "e": 5, "b": [1]},      # binding not a list
+            {"k": "d", "s": 1, "e": 5, "b": [[1], []]},  # empty binding entry
+        ):
+            with self.subTest(rec=rec):
+                with tempfile.TemporaryDirectory() as td:
+                    profile, _ = write_fixture(td, [PROFILE[0], rec])
+                    r = run_analyzer(profile)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("malformed profile line 2", r.stderr)
+
+    def test_submit_join_and_queue_fields_are_checked(self):
+        for rec in (
+            {"k": "s", "s": 1},                  # no t
+            {"k": "s", "t": 3500},               # no s
+            {"k": "s", "s": 1, "t": "3500"},
+            {"k": "s", "s": 1, "t": 3500, "dur": "800"},
+            {"k": "j", "wait": 500},             # no t
+            {"k": "j", "t": 8000, "wait": "500"},
+            {"k": "q", "s": [1], "close": 0},    # unhashable s
+        ):
+            with self.subTest(rec=rec):
+                with tempfile.TemporaryDirectory() as td:
+                    profile, _ = write_fixture(td, [PROFILE[0], rec])
+                    r = run_analyzer(profile)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("malformed profile line 2", r.stderr)
+
+    def test_meta_field_types_are_checked(self):
+        # A float valid_bits reached 1 << valid_bits (TypeError), a negative
+        # one a negative-shift ValueError, and NaN period_ns silently
+        # poisoned every duration - all were accepted before.
+        for meta in (
+            {"k": "meta", "device": "x", "period_ns": 33.3,
+             "valid_bits": 32.0},
+            {"k": "meta", "device": "x", "period_ns": 33.3,
+             "valid_bits": -4},
+            {"k": "meta", "device": "x", "period_ns": float("nan"),
+             "valid_bits": 64},
+            {"k": "meta", "device": 9, "period_ns": 33.3,
+             "valid_bits": 64},
+        ):
+            with self.subTest(meta=meta):
+                with tempfile.TemporaryDirectory() as td:
+                    profile, _ = write_fixture(td, [meta])
+                    r = run_analyzer(profile)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("malformed meta", r.stderr)
+
+    def test_meta_without_device_still_runs_as_unknown(self):
+        meta = {k: v for k, v in PROFILE[0].items() if k != "device"}
+        with tempfile.TemporaryDirectory() as td:
+            profile, _ = write_fixture(td, [meta] + PROFILE[1:])
+            r = run_analyzer(profile)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("device=unknown", r.stdout)
+
+    def test_non_object_lines_exit_2(self):
+        for payload in ("[1, 2]", '"text"', "42"):
+            with self.subTest(payload=payload):
+                with tempfile.TemporaryDirectory() as td:
+                    profile, _ = write_fixture(td, PROFILE[:1])
+                    with open(profile, "a", encoding="utf-8") as fh:
+                        fh.write(payload + "\n")
+                    r = run_analyzer(profile)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn("not a JSON object", r.stderr)
+
+    def test_malformed_markers_lines_exit_2(self):
+        # The markers file had no validation at all: bad JSON was a
+        # traceback, and missing/wrong-typed t or p died in phase_of_host.
+        for marker_line in (
+            "{not json}", "[1, 2]",
+            '{"p": "tok"}', '{"t": 1000}', '{"t": "1000", "p": "tok"}',
+            '{"t": 1000, "p": 5}',
+        ):
+            with self.subTest(marker_line=marker_line):
+                with tempfile.TemporaryDirectory() as td:
+                    profile, markers_path = write_fixture(td, PROFILE,
+                                                          MARKERS)
+                    with open(markers_path, "w", encoding="utf-8") as fh:
+                        fh.write(marker_line + "\n")
+                    r = run_analyzer(profile, markers_path)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("malformed markers line 1", r.stderr)
+
+    def test_end_barriers_must_be_a_pair(self):
+        # end_rec["barriers_skipped"] died on KeyError when only the
+        # emitted count was written.
+        for end in ({"k": "end", "t": 30000, "barriers": 3},
+                    {"k": "end", "t": 30000, "barriers": "3",
+                     "barriers_skipped": 1}):
+            with self.subTest(end=end):
+                with tempfile.TemporaryDirectory() as td:
+                    profile, _ = write_fixture(td, PROFILE + [end])
+                    r = run_analyzer(profile)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("malformed profile line", r.stderr)
+
+
 class CalibrationRecordTests(unittest.TestCase):
     def test_cal_floor_reported(self):
         rec = PROFILE + [
@@ -330,6 +440,63 @@ class CalibrationRecordTests(unittest.TestCase):
             r = run_analyzer(profile)
         self.assertEqual(r.returncode, 2)
         self.assertIn("malformed cal record", r.stderr)
+
+    def test_cal_non_finite_values_exit_2_not_traceback(self):
+        # isinstance(nan, float) is True, so the old check let NaN/Inf
+        # through to int(floor), which raises ValueError.
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            for field in ("floor_ns", "samples"):
+                cal = {"k": "cal", "floor_ns": 90000, "samples": 32}
+                cal[field] = bad
+                with self.subTest(field=field, bad=bad):
+                    with tempfile.TemporaryDirectory() as td:
+                        profile, _ = write_fixture(td, PROFILE + [cal])
+                        r = run_analyzer(profile)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertIn("malformed cal record", r.stderr)
+                    self.assertNotIn("Traceback", r.stderr)
+
+    def test_non_utf8_files_exit_2_not_traceback(self):
+        # A file truncated mid-write can be invalid UTF-8; iterating the
+        # text stream used to die on UnicodeDecodeError.
+        for use_markers in (False, True):
+            with self.subTest(markers=use_markers):
+                with tempfile.TemporaryDirectory() as td:
+                    bad = Path(td) / "bad.jsonl"
+                    bad.write_bytes(b'{"k":"meta"}\n\xff\xfe\n')
+                    if use_markers:
+                        profile, _ = write_fixture(td, PROFILE)
+                        r = run_analyzer(profile, markers_path=bad)
+                    else:
+                        r = run_analyzer(bad)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn("UTF-8", r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
+
+    def test_u64_overflow_fields_exit_2_not_traceback(self):
+        # Producer integer fields are %u/PRIu64. A >u64 value survived the
+        # is_int check and crashed the float math later (OverflowError:
+        # int too large to convert to float).
+        big = 10 ** 400
+        cases = (
+            {"k": "d", "s": 1, "e": 5, "h": big},
+            {"k": "d", "s": 1, "e": 5, "bar": big},
+            {"k": "d", "s": 1, "e": 5, "t0": big, "t1": big},
+            {"k": "j", "s": 1, "t": 8000, "wait": big},
+            {"k": "j", "s": 1, "t": 8000, "inval": big},
+            {"k": "s", "s": 1, "t": 3500, "dur": big},
+            {"k": "meta", "device": "x", "period_ns": big,
+             "valid_bits": 64},
+        )
+        for rec in cases:
+            with self.subTest(rec=rec):
+                with tempfile.TemporaryDirectory() as td:
+                    records = [rec] if rec["k"] == "meta" else [
+                        PROFILE[0], rec]
+                    profile, _ = write_fixture(td, records)
+                    r = run_analyzer(profile)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertNotIn("Traceback", r.stderr)
 
 
 class HoneykrispDt1Tests(unittest.TestCase):
@@ -457,6 +624,23 @@ class HoneykrispDt1Tests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertIn("gaps inter-submission: n=2 total=180ns", r.stdout)
             self.assertIn("dependency proxy [all]: 2/2 consecutive pairs fully disjoint", r.stdout)
+
+
+class OptionalHostCostTests(unittest.TestCase):
+    def test_uninstrumented_joins_report_not_measured_not_zero(self):
+        # joins without wait/inval fields must read "not measured", never a
+        # fabricated 0ns total (w71 CHANGES on 5a781b8)
+        rec = [dict(r) for r in PROFILE if r["k"] != "j"]
+        rec.insert(-1, {"k": "j", "s": 1, "t": 8000})
+        rec.insert(-1, {"k": "j", "s": 3, "t": 21000})
+        with tempfile.TemporaryDirectory() as td:
+            profile, markers_path = write_fixture(td, rec, MARKERS)
+            r = run_analyzer(profile, markers_path)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("join_wait_total=not measured", r.stdout)
+        self.assertIn("join wait per decode-interval: not measured", r.stdout)
+        self.assertNotIn("join_wait_total=0ns", r.stdout)
+        self.assertNotIn("join wait per decode-interval: 0ns", r.stdout)
 
 
 if __name__ == "__main__":

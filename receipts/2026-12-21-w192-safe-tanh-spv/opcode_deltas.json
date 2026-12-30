@@ -1,0 +1,1622 @@
+[
+ {
+  "name": "elementwise_f32",
+  "added": {
+   "OpName": 3,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpFunctionCall": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpExtInst": 2,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "elementwise_f16",
+  "added": {
+   "OpName": 3,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpFunctionCall": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpExtInst": 2,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "elementwise_bf16",
+  "added": {
+   "OpName": 3,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpFunctionCall": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpExtInst": 2,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "fused_chain_f32",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpFunctionCall": 1,
+   "OpExtInst": 2,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "fused_chain_f16",
+  "added": {
+   "OpName": 3,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpFunctionCall": 1,
+   "OpExtInst": 2,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "fused_chain_bf16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpFunctionCall": 1,
+   "OpExtInst": 2,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "fused_chain_f32_l128",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpFunctionCall": 1,
+   "OpExtInst": 2,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "fused_chain_f16_l128",
+  "added": {
+   "OpName": 3,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpFunctionCall": 1,
+   "OpExtInst": 2,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "fused_chain_bf16_l128",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpFunctionCall": 1,
+   "OpExtInst": 2,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "fused_chain_f32_to_bf16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpFunctionCall": 1,
+   "OpExtInst": 2,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "fused_chain_f32_to_bf16_l128",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpFunctionCall": 1,
+   "OpExtInst": 2,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_f32",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_f16",
+  "added": {
+   "OpName": 3,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_bf16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_subgroup_f32",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_subgroup_f16",
+  "added": {
+   "OpName": 3,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_subgroup_f16_r2s4w2",
+  "added": {
+   "OpName": 3,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_subgroup_f16_r2s8w2",
+  "added": {
+   "OpName": 3,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_subgroup_bf16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_subgroup_bf16_r2s16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_subgroup_bf16_r2s16w2",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_subgroup_bf16_r2s16kcont",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_subgroup_bf16_r2s16kconts16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_subgroup_bf16_r2s4w2",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_swiglu_bf16_r2s8w2",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_swiglu_bf16_r2s8w2_fast",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_swiglu_bf16_r2s16w2_fast",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_swiglu_f16_r2s16w2_fast",
+  "added": {
+   "OpName": 3,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_swiglu_bf16_r2s19w2_fast",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_swiglu_bf16_r2s19w2_fast_p2",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_swiglu_bf16_r2s32w2_fast",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_swiglu_bf16_r2s32w2_fast_p2",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_swiglu_bf16_r1s8w2",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_swiglu_bf16_r1s8w2_fast",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_swiglu_bf16_r1s4w2",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_swiglu_bf16_r1s4w2_fast",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_outgate_bf16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_token4_subgroup_bf16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_token16_subgroup_bf16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_token4_bf16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_token16_bf16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_token8_subgroup_bf16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_token8_bf16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_token4_resnorm_subgroup_bf16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_multi_token4_rope_epi_subgroup_bf16",
+  "added": {
+   "OpName": 3,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 2,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1,
+   "OpFOrdGreaterThan": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "gather_qmm_fp4_w2_r4s8_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 1,
+   "OpFunctionCall": 2,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "gather_qmm_nvfp4_w2_r4s8_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 1,
+   "OpFunctionCall": 2,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "gather_qmm_mxfp4_w2_r4s8_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 1,
+   "OpFunctionCall": 2,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "gather_qmm_mxfp8_w4_r4s8_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 1,
+   "OpFunctionCall": 2,
+   "OpFunctionEnd": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "gather_qmm_mxfp8_w4_group4_bf16",
+  "added": {
+   "OpName": 10,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 10,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 8,
+   "OpFunctionEnd": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {
+   "OpExtInst": 5
+  }
+ },
+ {
+  "name": "gather_qmm_nvfp4_w2_group4_bf16",
+  "added": {
+   "OpName": 10,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 10,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 8,
+   "OpFunctionEnd": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {
+   "OpExtInst": 5
+  }
+ },
+ {
+  "name": "gather_qmm_mxfp4_w2_group4_bf16",
+  "added": {
+   "OpName": 10,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 10,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 8,
+   "OpFunctionEnd": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {
+   "OpExtInst": 5
+  }
+ },
+ {
+  "name": "inkling_message_gate_post_f32",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 2,
+   "OpExtInst": 1,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "inkling_swiglu_interleaved_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpFunctionCall": 2,
+   "OpFunctionEnd": 1,
+   "OpVariable": 1,
+   "OpExtInst": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpSelectionMerge": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "geglu_bf16",
+  "added": {
+   "OpName": 3,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpExtInst": 2,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "inkling_message_gate_post_norm_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpFunctionCall": 2,
+   "OpBranch": 2,
+   "OpExtInst": 1,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "inkling_message_gate_post_sg32_f32",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 2,
+   "OpExtInst": 1,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "inkling_message_gate_post_batch_sg32_f32",
+  "added": {
+   "OpName": 18,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 18,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 16,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {
+   "OpExtInst": 13
+  }
+ },
+ {
+  "name": "qmm_vec_q4_top1_s8_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpExtInst": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 2,
+   "OpFOrdGreaterThan": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_top1_s16_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpExtInst": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 2,
+   "OpFOrdGreaterThan": 1,
+   "OpFunctionEnd": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "qmm_vec_q4_top1_logits_bf16",
+  "added": {
+   "OpName": 3,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 3,
+   "OpExtInst": 2,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpSelectionMerge": 1,
+   "OpFunctionCall": 1,
+   "OpFunctionEnd": 1,
+   "OpVariable": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "inkling_message_gate_post_tile_f32",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpBranch": 2,
+   "OpBranchConditional": 1,
+   "OpSelectionMerge": 1,
+   "OpFunctionCall": 2,
+   "OpExtInst": 1,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "inkling_message_gate_post_norm_sg32_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpFunctionCall": 2,
+   "OpBranch": 2,
+   "OpExtInst": 1,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "gather_qmm_nvfp4_w2_r2s8_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 1,
+   "OpFunctionCall": 2,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "gather_qmm_nvfp4_w2_r8s8_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 1,
+   "OpFunctionCall": 2,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "gather_qmm_nvfp4_l8s8_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpExtInst": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 2,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "gather_qmm_nvfp4_l16s8_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpExtInst": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 2,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "gather_qmm_nvfp4_l8s8r2_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpExtInst": 1,
+   "OpFunctionCall": 2,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "gather_qmm_mxfp4_l8s8_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpExtInst": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 2,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "gather_qmm_mxfp4_l16s8_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpExtInst": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 2,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "gather_qmm_nvfp4_group4_l8s8_bf16",
+  "added": {
+   "OpName": 10,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 10,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 8,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {
+   "OpExtInst": 5
+  }
+ },
+ {
+  "name": "gather_qmm_nvfp4_group4_l8s8_r2_bf16",
+  "added": {
+   "OpName": 10,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 10,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 8,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {
+   "OpExtInst": 5
+  }
+ },
+ {
+  "name": "gather_qmm_nvfp4_group4_l16s8_bf16",
+  "added": {
+   "OpName": 10,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 10,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 8,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {
+   "OpExtInst": 5
+  }
+ },
+ {
+  "name": "gather_qmm_mxfp4_group4_l8s8_bf16",
+  "added": {
+   "OpName": 10,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 10,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 8,
+   "OpFunctionEnd": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {
+   "OpExtInst": 5
+  }
+ },
+ {
+  "name": "gather_qmm_mxfp4_group4_l8s8_r2_bf16",
+  "added": {
+   "OpName": 10,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 10,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 8,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {
+   "OpExtInst": 5
+  }
+ },
+ {
+  "name": "gather_qmm_mxfp4_group4_l16s8_bf16",
+  "added": {
+   "OpName": 10,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 10,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 8,
+   "OpFunctionEnd": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {
+   "OpExtInst": 5
+  }
+ },
+ {
+  "name": "inkling_message_gate_post_r64_vec2_sg32_f32",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpFunctionCall": 2,
+   "OpExtInst": 1,
+   "OpBranch": 2,
+   "OpFunctionEnd": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "inkling_message_gate_post_x3_sg32_f32",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpFunctionCall": 2,
+   "OpExtInst": 1,
+   "OpBranch": 2,
+   "OpFunctionEnd": 1,
+   "OpVariable": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "inkling_message_gate_post_batch4_r64_vec2_sg32_f32",
+  "added": {
+   "OpName": 10,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 10,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 8,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {
+   "OpExtInst": 5
+  }
+ },
+ {
+  "name": "inkling_message_gate_post_norm_r64_vec2_sg32_bf16",
+  "added": {
+   "OpName": 4,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 4,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpFunctionCall": 2,
+   "OpExtInst": 1,
+   "OpBranch": 2,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {}
+ },
+ {
+  "name": "inkling_message_gate_post_norm_batch4_r64_vec2_sg32_bf16",
+  "added": {
+   "OpName": 10,
+   "OpTypeFunction": 1,
+   "OpLabel": 4,
+   "OpVariable": 1,
+   "OpLoad": 4,
+   "OpStore": 10,
+   "OpSelectionMerge": 1,
+   "OpBranchConditional": 1,
+   "OpBranch": 2,
+   "OpFunctionCall": 8,
+   "OpFunctionEnd": 1,
+   "OpFOrdGreaterThan": 1,
+   "OpReturnValue": 1
+  },
+  "removed": {
+   "OpExtInst": 5
+  }
+ }
+]

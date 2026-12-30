@@ -1,0 +1,40 @@
+{
+  "bench": "downshift_kv_nested_int8_int4",
+  "issue": "14407",
+  "shape": {
+    "layers": 4,
+    "tokens": 512,
+    "kv_heads": 8,
+    "head_dim": 128
+  },
+  "arms": {
+    "q8_allotrope_slab": {
+      "kv_bytes": 6422528,
+      "dense_view_s": 0.3531
+    },
+    "q4_layered_reference": {
+      "kv_bytes": 5373952,
+      "dense_view_s": 4.0798
+    },
+    "q8_downshift_q4": {
+      "kv_bytes_slab": 6422528,
+      "tier_stats": {
+        "slab_used_bytes": 6422528,
+        "pages_fp16": 32,
+        "pages_q8": 8,
+        "pages_q4": 24
+      },
+      "dense_view_s": 0.2856,
+      "page_payload_saved_reported": 0
+    }
+  },
+  "conductor_footprint_model": {
+    "kv_bytes_coarse_warm": 1114112,
+    "kv_bytes_fine_downshifted": 1769472,
+    "kv_bytes_dense_tail": 0,
+    "kv_bytes_total": 2883584,
+    "n_blocks": 8,
+    "n_fine_blocks_per_layer": 6
+  },
+  "wall_s": 16.584
+}

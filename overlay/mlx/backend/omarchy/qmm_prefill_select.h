@@ -25,6 +25,26 @@
 
 namespace mlx::core::omarchy {
 
+// qmm_fma.comp: four warps x ROWS=4 cover 16 rows. On G18G keep one
+// M band: versus ROWS=8 this halves staged X and accumulator work with
+// the same weight stream and ascending-K chain. At 17 rows a second
+// band would reread W. RADV keeps its measured two-band limit (receipt
+// 2026-12-10-w7y-prefill-rows4-radv-gfx1201.md).
+inline uint32_t qmm_fma_rows4_max_m(const std::string& device_name) {
+  const char* v = omarchy::env_str("MLX_OMARCHY_QMM_FMA_R4_MAX_M");
+  if (v != nullptr && *v != '\0') {
+    char* end = nullptr;
+    const unsigned long parsed = std::strtoul(v, &end, 10);
+    if (end != v && *end == '\0') {
+      return static_cast<uint32_t>(std::min<unsigned long>(parsed, 32u));
+    }
+  }
+  if (device_name.find("RADV GFX1201") != std::string::npos) {
+    return 32u;
+  }
+  return device_name.find("G18G") != std::string::npos ? 16u : 0u;
+}
+
 // GPU core count for the parts this backend has measured. Vulkan
 // reports no core count, Device::capabilities() carries none and
 // mx.device_info() exposes none, so the width has to come from the
@@ -553,6 +573,8 @@ inline uint32_t coopmat_tile_rows(
   // threads/core) suffices.
   if (allow_rows64 && qmm_coopmat_rows64_requested(caps) &&
       matrix_m >= 128u) {
+    const uint32_t rows64_threads =
+        qmm_coopmat_sg4_requested(caps) ? 128u : 64u;
     uint32_t m_groups_64 = (matrix_m + 63u) / 64u;
     const bool max_class_sg4 =
         (device_name.find("G13C") != std::string::npos || device_name.find("G13D") != std::string::npos) ||
@@ -560,9 +582,11 @@ inline uint32_t coopmat_tile_rows(
     uint32_t r64_per_core = (per_core != 0u && max_class_sg4)
         ? std::min(per_core, 4u)
         : per_core;
-    if (cores == 0u || r64_per_core == 0u ||
-        static_cast<uint64_t>(m_groups_64) * n_groups >=
-            static_cast<uint64_t>(cores) * r64_per_core) {
+    if (caps.max_compute_work_group_invocations >= rows64_threads &&
+        caps.max_compute_work_group_size[0] >= rows64_threads &&
+        (cores == 0u || r64_per_core == 0u ||
+         static_cast<uint64_t>(m_groups_64) * n_groups >=
+             static_cast<uint64_t>(cores) * r64_per_core)) {
       return 64u;
     }
   }

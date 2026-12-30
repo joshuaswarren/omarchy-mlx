@@ -91,3 +91,16 @@ def test_inkling2_32_token_cpu_generation():
     out = [int(y) for y, _ in generate_step(mx.array([1, 2, 3, 4, 5]), model, max_tokens=32)]
     assert len(out) == 32
     assert all(isinstance(v, int) for v in out)
+
+
+def test_inkling2_message_gate_up_weights_are_row_contiguous():
+    """A strided view here costs two weight copies per message gate per token on the GPU."""
+    checkpoint = pytest.importorskip("mlx_lm.models.inkling2.checkpoint")
+    rank, hidden = 2, 3
+    fused = mx.arange(rank * 2 * hidden, dtype=mx.float32).reshape(rank, 2 * hidden)
+    message, forget = checkpoint._message_gate_up(fused, hidden)
+    mx.eval(message, forget)
+    assert message.tolist() == [[0, 6], [1, 7], [2, 8]]
+    assert forget.tolist() == [[3, 9], [4, 10], [5, 11]]
+    assert memoryview(message).c_contiguous
+    assert memoryview(forget).c_contiguous

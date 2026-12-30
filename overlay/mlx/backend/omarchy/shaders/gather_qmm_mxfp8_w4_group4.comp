@@ -27,6 +27,13 @@
 #define SUBGROUPS 8u
 #endif
 const uint COLS_PER_WG = ROWS_PER_SG * SUBGROUPS;
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
 layout(local_size_x = SUBGROUPS * 32u) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer InputX {
@@ -184,8 +191,8 @@ vec2 fp8_pair_scaled(uint w16) {
         } \
         float g = uintBitsToFloat(uint(bf16_store(tg)) << 16u); \
         float u = uintBitsToFloat(uint(bf16_store(tu)) << 16u); \
-        float g_cap = tanh(g / params.alpha) * params.alpha; \
-        float u_cap = tanh(u / params.beta) * params.beta; \
+        float g_cap = safe_tanh(g / params.alpha) * params.alpha; \
+        float u_cap = safe_tanh(u / params.beta) * params.beta; \
         float sig = 1.0 / (1.0 + exp(-g)); \
         output_data.values[params.output_offset + out_batch0 * half_n + ((col0 + r) >> 1u)] = \
             bf16_store(g_cap * sig * u_cap); \
@@ -321,8 +328,8 @@ vec2 fp8_pair_scaled(uint w16) {
           } \
           float g = uintBitsToFloat(uint(bf16_store(tg)) << 16u); \
           float u = uintBitsToFloat(uint(bf16_store(tu)) << 16u); \
-          float g_cap = tanh(g / params.alpha) * params.alpha; \
-          float u_cap = tanh(u / params.beta) * params.beta; \
+          float g_cap = safe_tanh(g / params.alpha) * params.alpha; \
+          float u_cap = safe_tanh(u / params.beta) * params.beta; \
           float sig = 1.0 / (1.0 + exp(-g)); \
           output_data.values[params.output_offset + out_batch * half_n + ((col0 + r) >> 1u)] = \
               bf16_store(g_cap * sig * u_cap); \

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Contract, 0-ULP bit-exact parity (vs q_len=1 and independent float64 NumPy ref),
 and pipelined microbench for Wave 6D multi-row affine-q8 Split-K SDPA
-(1 <= q_len <= 8, 2D sinks, per-row additive bf16 mask, zero K/V dequantize).
+(1 <= q_len <= 64 in 8-row dispatch chunks, 2D sinks, per-row additive bf16
+mask, zero K/V dequantize).
 """
 
 from __future__ import annotations
@@ -28,11 +29,18 @@ def run_contract_checks() -> None:
     assert "q_row * params.aux_size" in p1, "P1 must advance query by q_row * aux_size"
     assert "q_row * params.dims" in p1, "P1 must advance mask by q_row * dims"
     assert "q_row * params.matrix_m + head" in p1, "P1 must stride scratch by q_row * heads"
-    assert "q_len >= 1 && q_len <= 8" in prims, "primitives.cpp must admit q_len in [1, 8]"
-    assert "multi-row requires Split-K q8 capabilities" in prims, (
-        "primitives.cpp must fail closed when q_len != 1 misses Split-K"
+    assert "q_len >= 1 && q_len <= 64" in prims, (
+        "primitives.cpp must admit chunked q_len in [1, 64]"
     )
-    assert "q_len >= 2 && q_len <= 8" in patch, "fast.cpp patch must admit q_len in [2, 8]"
+    assert "for (int64_t row0 = 0; row0 < q_len; row0 += 8)" in prims, (
+        "primitives.cpp must row-chunk Split-K dispatch in 8-row tiles"
+    )
+    assert "multi-row/hd256 requires Split-K q4/q8 capabilities" in prims, (
+        "primitives.cpp must fail closed on non-admitted multi-row calls"
+    )
+    assert "q_len >= 2 && q_len <= 64" in patch, (
+        "fast.cpp patch must admit q_len in [2, 64]"
+    )
     print("WAVE6D_Q8_SDPA_MULTITOKEN_CONTRACT_OK", flush=True)
 
 
@@ -56,6 +64,9 @@ def run_runtime_parity(bench: bool, require_verified: bool) -> int:
         ("q2_r8_k257_bcastmask", 2, 257, 24, 3, False, True),
         ("q8_r4_k384_ergo_nosinks", 8, 384, 32, 8, True, False),
         ("q3_r1_k64_allmasked_tail", 3, 64, 8, 8, True, True),
+        ("q9_r4_k513_chunked_2dsinks", 9, 513, 32, 8, True, True),
+        ("q12_r3_k257_chunked_perhead", 12, 257, 24, 8, True, True),
+        ("q17_r8_k1025_chunked_nosinks", 17, 1025, 24, 3, True, False),
     ]
     for name, q_len, k_len, hq, hkv, per_head_mask, use_sinks in cases:
         q = mx.array(rng.normal(0.0, 0.5, (1, hq, q_len, 128)).astype(np.float32)).astype(mx.bfloat16)

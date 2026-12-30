@@ -118,7 +118,7 @@ to send us the numbers and ANE state that only real silicon gives. On an M4 that
 
 Driver and wheel commits are named per row; the wheel for each run is recorded in the row's linked receipt. Rows on the release wheel ran the wheel published with that release (latest [`v0.7.56`](https://github.com/joshuaswarren/omarchy-mlx/releases/tag/v0.7.56)).
 
-**M5 users: use the edge channel for now.** The M5 is not in the table above. The Omarchy rc and stable channels still carry omarchy-mlx 0.7.28, which cannot use an M5 GPU (it accepts only the stock Honeykrisp driver id; the Aurora driver id the M5 reports was added in v0.7.39). Edge carries 0.7.40-3, which ran on an M5 Max GPU in a lab run with the system driver. Switch back when rc and stable move. The in-repo M5 records are a [CPU SME2 q4 matmul run](receipts/2026-12-04-m5max-sme2-tbl-qmm/README.md), a [managed-context qualification](receipts/2026-12-14-qwen38-27b-4bit-32768-m5max/README.md) of `mlx-community/Qwen3.8-27B-4bit` at 32,768 tokens on 0.7.56-1, and M5 Max (G17C) GPU decode runs: `mlx-community/Inkling-2-Mini-4bit` greedy median 71.23 tok/s on wheel `0.32.4.dev202612031906+9a89fad90` on Borealis `78d870ebcc` ([MTP ABBA receipt](receipts/2026-12-12-inkling2-mtp-m5-abba/README.md)) and `mlx-community/Qwen3.5-9B-MLX-4bit` at 95.13 tok/s with Inkling at 83.3–84.7 tok/s in the Dec-16 diag-wheel profile sweep on Borealis 26.3.0-devel (git sha not recorded; [receipt](receipts/2026-12-16-vibe-m5max-p0-13099/README.md)).
+**M5 users: use the edge channel for now.** The M5 is not in the table above. The Omarchy rc and stable channels still carry omarchy-mlx 0.7.28, which cannot use an M5 GPU (it accepts only the stock Honeykrisp driver id; the Aurora driver id the M5 reports was added in v0.7.39). Edge carries 0.7.40-3, which ran on an M5 Max GPU in a lab run with the system driver. Switch back when rc and stable move. The in-repo M5 records are a [CPU SME2 q4 matmul run](receipts/2026-12-04-m5max-sme2-tbl-qmm/README.md), a [managed-context qualification](receipts/2026-12-14-qwen38-27b-4bit-32768-m5max/README.md) of `mlx-community/Qwen3.8-27B-4bit` at 32,768 tokens on 0.7.56-1, and M5 Max (G17C) GPU decode runs: `mlx-community/Inkling-2-Mini-4bit` greedy median 71.23 tok/s on wheel `0.32.4.dev202612031906+9a89fad90` on Borealis `78d870ebcc` ([MTP ABBA receipt](receipts/2026-12-12-inkling2-mtp-m5-abba/README.md)) and `mlx-community/Qwen3.5-9B-MLX-4bit` at 95.13 tok/s with Inkling at 83.3–84.7 tok/s in the Dec-16 diag-wheel profile sweep on Borealis 26.3.0-devel (git sha not recorded; [receipt](receipts/2026-12-16-vibe-m5max-p0-13099/README.md)). The bandwidth, throughput and device-status baseline for the 14-inch M5 Max is in [docs/m5-max-baseline.md](docs/m5-max-baseline.md).
 
 The ANE is separate hardware from the GPU. It has its own driver and its
 own tested state. Chip-by-chip ANE status, including what each untested
@@ -144,6 +144,8 @@ After any install path, this works:
 
 ```bash
 mlx-omarchy-info                                                   # GPU and driver state
+mlx-omarchy-info --list-devices                                    # every GPU, including eGPUs
+mlx-omarchy-info --list-devices --json                             # same inventory as JSON
 mlx-omarchy -c "import mlx.core as mx; print(mx.default_device())" # Device(gpu, 0)
 mlx-omarchy-chat                                                   # chat in the browser
 ```
@@ -187,7 +189,7 @@ run record in [receipts/2026-10-11-non-apple-gpu-run/README.md](receipts/2026-10
 | GPU | Driver | Result |
 |---|---|---|
 | Intel UHD 770 | Mesa ANV 26.2.4 | 55/55 `omarchy_runtime_tests`; op check clean |
-| RTX 5060 Ti | NVIDIA 615.71.09 (suite run); 615.78.08 (decode row); 620.73.04 (December kernel receipts) | 54/55; the independent-streams timing check (0.78-0.88 vs a 0.95 floor), see [Non-Apple GPUs](docs/compatibility.md#non-apple-gpus-development-drivers); Qwen3-4B 4-bit decode 98.78 tok/s on 615.78.08 ([receipt](receipts/2026-11-21-rtx-5060ti-batch-work/README.md)) |
+| RTX 5060 Ti | NVIDIA 615.71.09 (suite run); 615.78.08 (decode row); 620.73.04 (December kernel receipts) | 54/55; the independent-streams timing check (0.78-0.88 vs a 0.95 floor), see [Non-Apple GPUs](docs/compatibility.md#non-apple-gpus-development-drivers); Qwen3-4B 4-bit decode 98.78 tok/s on 615.78.08 ([receipt](receipts/2026-11-21-rtx-5060ti-batch-work/README.md)); on 620.73.04 with wheel `0.32.4.dev202612160710+diag.4914025` the December baseline legs read 130.50 (ctx512) and 119.25 (ctx2048) tok/s ([receipt](receipts/2026-12-18-rtx5060ti-batch-work-30000/README.md)) |
 
 Wheel commits `0.32.4.dev202611220031+40ee0fd15` and `0.32.4.dev202611220038+3a02ec62a` are recorded per run in the RTX 5060 Ti receipt.
 

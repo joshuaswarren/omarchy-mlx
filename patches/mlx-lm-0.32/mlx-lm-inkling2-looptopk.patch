@@ -1,0 +1,191 @@
+LoopSpec top_k self-speculative drafting for the looped Inkling-2 core:
+loop_config["loopspec"].draft_passes (default pass 0) routes
+draft_top_k (default 4) experts through Inkling2LoopTopKRouter while
+verify passes keep the full num_experts_per_tok (8). The L1
+renormalization still scales to routed_scaling_factor (8.0), so a draft
+pass keeps the verify path's expert mass. The pass index comes from the
+_run_layers visit counter (_LOOP_PASS context), never from a cached
+routing result: every router call recomputes under the serving pass's own
+top_k - the anti-freeze guard against a loop-1 draft selection carried
+into loops 2-3. Off without a loopspec section; the draft is a proposal
+only, committed tokens always come from full-k passes, so greedy decode
+stays lossless. Applies last: its hunks anchor on parameter-views' output.
+
+--- a/mlx_lm/models/inkling2/config.py
++++ b/mlx_lm/models/inkling2/config.py
+@@ -46,6 +46,16 @@
+     def __post_init__(self):
+         loop = self.loop_config or {}
+         self.loop_core = range(loop.get("core_start", 0), loop.get("core_end", 0))
++        spec = loop.get("loopspec") or {}
++        self.draft_top_k = int(spec.get("draft_top_k", 0) or 0)
++        num_passes = int(loop.get("num_passes", 1) or 1)
++        # The last pass is always the verification pass; a draft entry for it
++        # is dropped rather than let a reduced-k pass commit tokens.
++        self.draft_passes = tuple(
++            p for p in spec.get("draft_passes", (0,)) if 0 <= p < num_passes - 1
++        )
++        if not 0 < self.draft_top_k < self.num_experts_per_tok:
++            self.draft_top_k = 0
+ 
+ 
+ @dataclass
+--- a/mlx_lm/models/inkling2/layers.py
++++ b/mlx_lm/models/inkling2/layers.py
+@@ -50,6 +50,15 @@
+ 
+ _LAST_NORMED: list[mx.array | None] = [None, None]
+ 
++_LOOP_PASS: list[int | None] = [None]
++"""Loop pass a core-layer call serves, or None outside the looped core.
++
++Set by ``TextModel._run_layers`` from the visit index before each pass and
++restored afterwards. ``Inkling2LoopTopKRouter`` reads it per call: routing
++is always recomputed under the serving pass's own ``top_k`` — the
++anti-freeze guard against a loop-1 draft selection leaking into loops
++2-3."""
++
+ 
+ def unweighted_rms_norm(x: mx.array, eps: float = 1e-6) -> mx.array:
+     return mx.fast.rms_norm(x, None, eps)
+@@ -1287,7 +1296,9 @@
+         self.weight = mx.zeros((num_experts, dims), dtype=mx.float32)
+         self.e_score_correction_bias = mx.zeros((num_experts,), dtype=mx.float32)
+ 
+-    def __call__(self, hidden_states: mx.array) -> tuple[mx.array, mx.array]:
++    def _route(
++        self, hidden_states: mx.array, top_k: int, route_scale: float
++    ) -> tuple[mx.array, mx.array]:
+         if (
+             not self.training
+             and not _use_kernels()
+@@ -1300,8 +1311,8 @@
+                 hidden_states,
+                 self.weight,
+                 self.e_score_correction_bias,
+-                self.top_k,
+-                self.routed_scaling_factor,
++                top_k,
++                route_scale,
+                 _ROUTER_SCORE_EPS,
+             )
+             return indices, weights
+@@ -1310,25 +1321,58 @@
+             return expert_routing(
+                 logits,
+                 self.e_score_correction_bias,
+-                top_k=self.top_k,
++                top_k=top_k,
+                 multiplier=1.0,
+                 score_eps=_ROUTER_SCORE_EPS,
+-                route_scale=self.routed_scaling_factor,
++                route_scale=route_scale,
+             )
+         scores = mx.sigmoid(logits)
+         biased = scores + self.e_score_correction_bias
+-        k = self.top_k
++        k = top_k
+         indices = mx.argpartition(-biased, kth=k - 1, axis=-1)[..., :k]
+         indices = mx.stop_gradient(indices)
+         weights = mx.take_along_axis(scores, indices, axis=-1)
+         weights = weights / (weights.sum(axis=-1, keepdims=True) + _ROUTER_SCORE_EPS)
+-        return indices, weights * self.routed_scaling_factor
++        return indices, weights * route_scale
++
++    def __call__(self, hidden_states: mx.array) -> tuple[mx.array, mx.array]:
++        return self._route(
++            hidden_states, self.top_k, self.routed_scaling_factor
++        )
++
++
++class Inkling2LoopTopKRouter(TopKRouter):
++    """LoopSpec draft/verify router for the looped core.
++
++    On a draft loop pass (``args.draft_passes``) it selects
++    ``args.draft_top_k`` experts; verification passes route the full
++    ``num_experts_per_tok``. Either way the L1 renormalization scales to
++    ``routed_scaling_factor`` (8.0 on Inkling-2), so the draft keeps the
++    verify path's expert mass instead of sagging to half.
++    """
++
++    def __init__(self, args: TextArgs):
++        super().__init__(args)
++        self.draft_top_k = getattr(args, "draft_top_k", 0)
++        self.draft_passes = frozenset(getattr(args, "draft_passes", ()))
++
++    def __call__(self, hidden_states: mx.array) -> tuple[mx.array, mx.array]:
++        loop_pass = _LOOP_PASS[0]
++        if (
++            self.draft_top_k
++            and loop_pass is not None
++            and loop_pass in self.draft_passes
++        ):
++            return self._route(
++                hidden_states, self.draft_top_k, self.routed_scaling_factor
++            )
++        return super().__call__(hidden_states)
+ 
+ 
+ class SparseMoeBlock(nn.Module):
+     def __init__(self, args: TextArgs):
+         super().__init__()
+-        self.gate = TopKRouter(args)
++        self.gate = Inkling2LoopTopKRouter(args)
+         self.experts = Experts(args)
+         self.sharding_group = None
+ 
+--- a/mlx_lm/models/inkling2/model.py
++++ b/mlx_lm/models/inkling2/model.py
+@@ -12,6 +12,7 @@
+ from mlx_lm.models.inkling2 import checkpoint
+ from mlx_lm.models.inkling2.config import ModelArgs, TextArgs
+ from mlx_lm.models.inkling2.layers import (
++    _LOOP_PASS,
+     BlockAttentionResidual,
+     DecoderLayer,
+     FullDecoderLayer,
+@@ -115,17 +116,33 @@
+         """Run ``layers`` as visits ``first_visit`` onward, one cache each. With
+         a bank, layer i reads its messages from the previous loop pass."""
+         tap_visits = None if capture is None else capture.get("tap_visits", ())
+-        for i, (layer, cache) in enumerate(zip(layers, caches)):
+-            if tap_visits is not None and first_visit + i in tap_visits:
+-                capture["taps"].append(hidden_states)
+-            messages = None if bank is None else self.message_input(bank, i)
+-            hidden_states, block_states = layer(
+-                hidden_states,
+-                block_states,
+-                cache=cache,
+-                conv_mask=conv_mask,
+-                messages=messages,
+-            )
++        # LoopSpec draft scheduling: the visit index encodes the loop pass
++        # (visit = core.start + pass * width + layer), so the router learns
++        # which pass a call serves without an argument thread through every
++        # layer signature.
++        loop_pass = None
++        loop_cfg = self.args.loop_config
++        if loop_cfg is not None:
++            core = self.args.loop_core
++            width = len(core)
++            passes = loop_cfg["num_passes"]
++            if core.start <= first_visit < core.start + passes * width:
++                loop_pass = (first_visit - core.start) // width
++        prev_pass, _LOOP_PASS[0] = _LOOP_PASS[0], loop_pass
++        try:
++            for i, (layer, cache) in enumerate(zip(layers, caches)):
++                if tap_visits is not None and first_visit + i in tap_visits:
++                    capture["taps"].append(hidden_states)
++                messages = None if bank is None else self.message_input(bank, i)
++                hidden_states, block_states = layer(
++                    hidden_states,
++                    block_states,
++                    cache=cache,
++                    conv_mask=conv_mask,
++                    messages=messages,
++                )
++        finally:
++            _LOOP_PASS[0] = prev_pass
+         return hidden_states, block_states
+ 
+     def _loop_bank(self, prelude, hidden_states, block_states):

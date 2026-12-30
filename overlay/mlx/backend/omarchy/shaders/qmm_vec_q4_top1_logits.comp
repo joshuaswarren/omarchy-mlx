@@ -16,6 +16,13 @@
 #define LANES 256u
 #define NONE 0xFFFFFFFFu
 
+// safe_tanh: GLSL tanh returns NaN for +/-inf instead of saturating; the
+// |x| > 20 bound is already +/-1.0 to the f32 bit, so this is bit-identical
+// for every finite input. NaN compares false and still propagates.
+float safe_tanh(float x) {
+  return abs(x) > 20.0 ? sign(x) : tanh(x);
+}
+
 layout(local_size_x = LANES, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Logits {
@@ -73,7 +80,7 @@ void main() {
   for (uint i = begin + lane; i < end; i += LANES) {
     float v = uintBitsToFloat(uint(logits.values[i]) << 16u);
     if (params.alpha > 0.0) {
-      v = tanh(v / params.alpha) * params.alpha;
+      v = safe_tanh(v / params.alpha) * params.alpha;
     }
     if (best_i == NONE || challenger_wins(best_v, best_i, v, i)) {
       best_v = v;

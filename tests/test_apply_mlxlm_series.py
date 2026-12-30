@@ -89,6 +89,227 @@ def _run_patched(code: str, site: pathlib.Path):
     assert r.returncode == 0, r.stderr[-1200:]
 
 
+def test_cold_four_chat_prefill_reserves_only_the_current_segment(tmp_path):
+    pytest.importorskip("transformers")
+    site = _patched_mlx_lm(tmp_path, "0.32.0")
+    _run_patched(
+        """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import mlx.core as mx
+from mlx_lm.generate import BatchGenerator
+from mlx_lm.models.cache import KVCache
+
+class EchoKV:
+    args = SimpleNamespace(num_attention_heads=1, num_key_value_heads=1, head_dim=4)
+
+    def make_cache(self):
+        return [KVCache()]
+
+    def __call__(self, tokens, cache):
+        b, n = tokens.shape
+        k = mx.broadcast_to(tokens[:, None, :, None].astype(mx.float32), (b, 1, n, 4))
+        cache[0].update_and_fetch(k, k + 20)
+        return mx.broadcast_to(mx.arange(16, dtype=mx.float32), (b, n, 16))
+
+mx.set_default_device(mx.cpu)
+runner = BatchGenerator(EchoKV(), prefill_batch_size=4, completion_batch_size=4,
+                        prefill_step_size=2048, max_tokens=3)
+prefix = 32767
+uids = runner.insert_segments([[[i] * prefix, [i + 4]] for i in range(1, 5)])
+runner.next()
+cache = runner._prompt_batch.prompt_cache[0]
+assert cache.size() == 2048 and cache.offset.tolist() == [2048] * 4
+assert cache.keys.shape == (4, 1, 32768, 4)
+for _ in range(15):
+    runner.next()
+    assert cache.keys.shape[2] == 32768
+assert cache.size() == prefix
+assert cache.keys[:, 0, prefix - 1, 0].tolist() == [1, 2, 3, 4]
+assert cache.values[:, 0, prefix - 1, 0].tolist() == [21, 22, 23, 24]
+runner.next()  # Move the four rows from prefill to decode.
+seen = {u: [] for u in uids}
+for _ in range(3):
+    _, out = runner.next()
+    for row in out:
+        seen[row.uid].append(row.token)
+assert list(seen.values()) == [[15] * 3] * 4
+runner.close()
+
+# The first cache allocation is based on the current segment, not the
+# request's total length across multiple segments or the decode budget.
+runner = BatchGenerator(EchoKV(), prefill_step_size=256)
+runner.insert_segments([[[2] * 513, [3] * 4097]])
+runner.next()
+cache = runner._prompt_batch.prompt_cache[0]
+assert cache.size() == 256 and cache.keys.shape[2] == 768
+runner.close()
+""",
+        site,
+    )
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_server_selects_disk_prompt_cache(tmp_path, version):
+    site = _patched_mlx_lm(tmp_path, version)
+    _run_patched(r'''
+import inspect
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+site = Path(sys.argv[1]).parent
+sys.path.insert(0, str(site))
+from mlx_lm import server
+from omarchy_mlx.prefix_kv import TieredPromptCache
+assert Path(inspect.getfile(TieredPromptCache)).parent == site / "omarchy_mlx"
+
+server.mx.distributed.init = lambda: SimpleNamespace(rank=lambda: 0)
+server.ModelProvider = lambda args: SimpleNamespace(cli_args=args)
+server.ResponseGenerator = lambda provider, cache: cache
+selected = []
+server._run_http_server = lambda host, port, cache, **kwargs: selected.append(cache)
+
+sys.argv = ["mlx_lm.server"]
+server.main()
+assert type(selected.pop()) is server.LRUPromptCache
+
+sys.argv += ["--prompt-cache-cold-dir", str(Path(server.__file__).parent),
+             "--prompt-cache-hot-mib", "0", "--prompt-cache-bytes", "1M"]
+server.main()
+cache = selected.pop()
+assert type(cache) is TieredPromptCache
+layer = server.make_prompt_cache(SimpleNamespace(layers=[None]))[0]
+keys = server.mx.ones((1, 1, 3, 4))
+layer.update_and_fetch(keys, keys)
+cache.insert_cache("model", [1, 2, 3], [layer])
+state, rest = cache.fetch_nearest_cache("model", [1, 2, 3, 4])
+assert cache.hot_bytes == 0 and rest == [4] and state[0].offset == 3
+merged = layer.merge(state)
+assert merged.keys[0, 0, :3, :].sum().item() == 12
+''', site)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_vendored_qwen4_loop_commits_only_the_first_pass(tmp_path, version):
+    pytest.importorskip("transformers")
+    site = _patched_mlx_lm(tmp_path, version)
+    _run_patched(
+        """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import mlx.core as mx
+mx.set_default_device(mx.cpu)
+from mlx_lm.generate import _merge_caches
+from mlx_lm.models import cache as caches
+from mlx_lm.models.cache import ArraysCache, CacheList, KVCache
+from mlx_lm.models.qwen4_exp.loop import snapshot_core_cache
+from mlx_lm.models.qwen4_exp.model import Qwen4ExpModel
+
+reads = []
+def attention(h, cache, **kwargs):
+    for leaf in cache.caches:
+        keys, values = leaf.update_and_fetch(h[:, None], -h[:, None])
+        if isinstance(leaf.offset, mx.array):
+            reads.append((leaf.offset.tolist(), leaf.left_padding.tolist(), keys, values))
+        elif getattr(leaf, "prefix_offset", 0):
+            assert getattr(leaf, "prefix_keys", None) is not None
+            assert getattr(leaf, "prefix_values", None) is not None
+            if type(leaf) is not KVCache:
+                assert not leaf.empty()
+                assert leaf.nbytes == sum(
+                    x.nbytes for x in (leaf.prefix_keys, leaf.prefix_values, keys, values)
+                )
+            reads.append((leaf.prefix_keys, leaf.prefix_values, leaf.size(), keys, values))
+    return h + 1
+
+def recurrent(h, cache, **kwargs):
+    cache[0] = h
+    return h + 2
+
+# A two-layer core with deterministic replay. No checkpoint is needed.
+model = SimpleNamespace(first_attention=0, first_linear=1, hc=2,
+                        layers=[attention, recurrent], hyper_connection_mixer=lambda h: h)
+cache = [CacheList(KVCache()), ArraysCache(2)]
+def step(batch=1):
+    return Qwen4ExpModel.__call__(model, mx.zeros((batch, 1), mx.int32), cache,
+                                  mx.ones((batch, 1, 2)))
+
+assert step().tolist() == [[[4.] * 4]]
+assert cache[0][0].offset == 1
+
+passes = []
+model.loop = SimpleNamespace(core=range(2), extra_passes=1, syndrome_early_exit=False,
+                             syndrome_taus=(), workspace_entry=lambda a, prev, p: prev,
+                             mix=lambda h, *args: h, record_decode_passes=passes.extend)
+assert step().tolist() == [[[7.] * 4]]
+assert passes == [2]
+assert cache[0][0].offset == 2
+assert cache[1][0].tolist() == [[[2.] * 4]]
+
+# BatchGenerator merges both the attention and indexer leaves even for one row.
+def row(n):
+    layer = CacheList(KVCache(), KVCache())
+    for leaf in layer.caches:
+        leaf.reserve = 16
+        x = mx.full((1, 1, n, 4), n, mx.float32)
+        leaf.update_and_fetch(x, -x)
+    return [layer, ArraysCache(2)]
+
+for lengths in ([2], [1, 3, 2]):
+    cache = _merge_caches([row(n) for n in lengths])
+    assert type(cache[0][0]) is caches.BatchKVCache
+    reads.clear()
+    assert step(len(lengths)).tolist() == [[[7.] * 4]] * len(lengths)
+    padding = [max(lengths) - n for n in lengths]
+    assert len(reads) == 4
+    for i, (offset, pad, keys, values) in enumerate(reads):
+        assert offset == [n + 1 for n in lengths] and pad == padding
+        assert keys[:, 0, :, 0].tolist() == [
+            [0.] * p + [n] * n + [1. if i < 2 else 4.] for p, n in zip(padding, lengths)
+        ]
+        assert mx.array_equal(values, -keys).item()
+    for leaf in cache[0].caches:
+        assert leaf.size() == max(lengths) + 1
+        assert leaf.offset.tolist() == [n + 1 for n in lengths]
+        assert leaf.left_padding.tolist() == padding
+        assert leaf.keys[:, 0, max(lengths), 0].tolist() == [1.] * len(lengths)
+    assert cache[1][0].tolist() == [[[2.] * 4]] * len(lengths)
+
+unsupported = [caches.QuantizedKVCache(), caches.BatchRotatingKVCache(16, [0])]
+if hasattr(caches, "BatchQuantizedKVCache"):
+    unsupported.append(caches.BatchQuantizedKVCache([0]))
+for leaf in unsupported:
+    try:
+        snapshot_core_cache(CacheList(leaf))
+    except TypeError as exc:
+        assert "commit_p1" in str(exc)
+    else:
+        raise AssertionError(type(leaf))
+
+# A serial disk restore keeps the frozen prefix separate from the live tail.
+if hasattr(KVCache, "split_prefix"):
+    cache = row(2)
+    cache[0] = CacheList.from_state(cache[0].state)
+    prefix = [(leaf.prefix_keys, leaf.prefix_values) for leaf in cache[0].caches]
+    for prev in (0, 1):
+        reads.clear()
+        assert step().tolist() == [[[7.] * 4]]
+        assert len(reads) == 4
+        for i, (pk, pv, size, keys, values) in enumerate(reads):
+            assert pk is prefix[i % 2][0] and pv is prefix[i % 2][1]
+            assert size == 2 + prev + 1
+            assert keys[0, 0, :, 0].tolist() == [1.] * prev + [1. if i < 2 else 4.]
+            assert mx.array_equal(values, -keys).item()
+        for leaf in cache[0].caches:
+            assert leaf.offset == 2 + prev + 1
+            assert leaf.keys_and_values()[0][0, 0, :, 0].tolist() == [2., 2.] + [1.] * (prev + 1)
+""", site)
+
+
 def test_full_series_applies(venv):
     venv_root, version = venv
     r = _apply(venv_root)
@@ -96,6 +317,21 @@ def test_full_series_applies(venv):
     assert r.returncode == 0, f"series failed on mlx-lm {version}:\n{detail}"
     expected_series = "patches/mlx-lm-0.32" if version == "0.32.0" else "patches"
     assert f"mlx-lm patch series: {expected_series}" in r.stdout
+    models = venv_root / "lib" / "python3.11" / "site-packages" / "mlx_lm" / "models"
+    layers = models / "qwen4_exp" / "layers.py"
+    qwen4 = layers.read_text()
+    compile(qwen4, str(layers), "exec")
+    assert ("def _take_split(" in qwen4) == (version == "0.32.0")
+    assets = {
+        "bailing_moe_v3_vl.py": "ling33.py",
+        "ling33_csa.py": "ling33_csa.py",
+        "ling33_csa.LICENSE": "ling33-csa-license.txt",
+    }
+    for installed, source in assets.items():
+        if version == "0.32.0":
+            assert (models / installed).read_bytes() == (REPO / "omarchy_mlx" / source).read_bytes()
+        else:
+            assert not (models / installed).exists()
 
 
 def test_second_run_is_idempotent(venv):
@@ -130,8 +366,18 @@ def test_one_run_is_a_fixed_point(tmp_path, version):
     first = _apply(root)
     assert "no qwen4_exp/" not in first.stdout, (
         f"a Qwen4 patcher ran before qwen4_exp was installed on mlx-lm {version}")
+    # A no-op patcher is also a fixed point. The vendored Qwen4 model and
+    # loader must both be hooked, alongside Qwen3.5's separate LoopRes hook.
+    qwen = pkg / "models" / "qwen4_exp"
+    assert (qwen / "loop.py").is_file()
+    assert "snapshot_core_cache" in (qwen / "model.py").read_text()
+    loader = (pkg / "utils.py").read_text()
+    assert loader.count("load_loop_adapter(model, passes, model_path)") == 1
+    assert loader.count("attach_loopres(model, model_path, passes)") == 1
+    compile(loader, str(pkg / "utils.py"), "exec")
     after_first = _tree_digest(pkg)
     second = _apply(root)
+    assert "qwen4-loop: loop.py already installed" in second.stdout
     reapplied = re.findall(r"^applied: .*$", second.stdout, re.M)
     assert not reapplied, f"second run re-applied on mlx-lm {version}: {reapplied}"
     assert _tree_digest(pkg) == after_first, (
@@ -516,3 +762,109 @@ assert 0.7 / STEP_S <= rate <= 1.3 / STEP_S, f"{rate} tok/s; {provenance_line(pr
 """
     monkeypatch.setenv("DEFER_UNDER_TEST", defer)
     _run_patched(code, mlx_lm_dir)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+def test_gated_delta_nonmetal_fallback_is_ops(tmp_path, version):
+    """#2613 audit: a wheel without mx.fast.gated_delta_update on a non-Metal
+    part must reach the composed gated_delta_ops, never the Metal kernel
+    (which is None off Metal). The 0.31.3 fast-route patch had dropped that
+    upstream guard; the twin-sync audit restored it as
+    mlx-lm-gated-delta-ops-fallback.patch. Both series now share the
+    fallback contract.
+    """
+    mlx_lm_dir = _patched_mlx_lm(tmp_path, version)
+    module = mlx_lm_dir / "models" / "gated_delta.py"
+    code = """
+import importlib.util
+import sys
+import types
+
+import mlx.core as mx
+
+spec = importlib.util.spec_from_file_location("gated_delta", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+calls = []
+def ops(*args):
+    calls.append("ops")
+    return None, None
+def kernel(*args, **kwargs):
+    calls.append("kernel")
+    return None, None
+mod.gated_delta_ops = ops
+mod.gated_delta_kernel = kernel
+
+# A GPU-default, non-Metal host without the fused op: the dispatch must
+# fall to the composed ops path, not the (None) Metal kernel.
+mx.default_device = lambda: mx.gpu
+mx.metal.is_available = lambda: False
+mx.fast = types.SimpleNamespace()
+
+q = mx.zeros((1, 2, 1, 64))
+k = mx.zeros((1, 2, 1, 64))
+v = mx.zeros((1, 2, 1, 64))
+a = mx.zeros((1, 2, 1))
+b = mx.zeros((1, 2, 1))
+A_log = mx.zeros((1,))
+dt_bias = mx.zeros((1,))
+mod.gated_delta_update(q, k, v, a, b, A_log, dt_bias)
+assert calls == ["ops"], f"fallback dispatched {calls}, want ['ops']"
+print("gated_delta fallback: composed ops on non-Metal without the fused op")
+"""
+    _run_patched(code, module)
+
+
+def test_qwen4_split_prefix_matches_contiguous_attention(tmp_path):
+    pytest.importorskip("transformers")
+    site = _patched_mlx_lm(tmp_path, "0.32.0")
+    _run_patched(
+        """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import mlx.core as mx
+mx.set_default_device(mx.cpu)
+from mlx_lm.models.base import create_attention_mask
+from mlx_lm.models.cache import CacheList, KVCache
+from mlx_lm.models.qwen4_exp.layers import Attention
+
+mx.random.seed(19)
+layer = Attention(SimpleNamespace(
+    hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+    partial_rotary_factor=0.5, rope_theta=10000, rms_norm_eps=1e-6,
+    indexer_n_heads=4, indexer_kv_heads=1, indexer_head_dim=8, indexer_budget=8,
+    indexer_compress_ratio=4, sparse_attention=True, sparse_prefill_fused=False,
+    sparse_prefill_min_context=32768,
+))
+layer.eval()
+
+def run(x, cache):
+    return layer(x, mask=create_attention_mask(x, cache=cache[0]), cache=cache)
+
+for sparse_min in (1, 32768):
+    layer.sparse_prefill_min_context = sparse_min
+    for history in (12, 13, 15):
+        dense = CacheList(KVCache(), KVCache())
+        mx.eval(run(mx.random.normal((1, history, 32)), dense))
+        restored = CacheList.from_state(dense.state)
+
+        # Prefill before, on and across a block boundary. Continue decoding,
+        # then overwrite the tail and finally rewind into the frozen prefix.
+        for target, lengths in ((history, (2, 1, 1, 1)), (history + 1, (3,)), (history - 1, (2, 1))):
+            for cache in (dense, restored):
+                cache.trim(cache[0].offset - target)
+            assert all(c.prefix_offset == min(history, target) for c in restored.caches)
+            prefixes = [(c.prefix_keys, c.prefix_values) for c in restored.caches]
+            for length in lengths:
+                x = mx.random.normal((1, length, 32))
+                wanted, actual = run(x, dense), run(x, restored)
+                assert mx.allclose(actual, wanted, rtol=1e-5, atol=1e-6).item()
+                n = dense[1].offset
+                summaries = restored[1].keys_and_values()[1]
+                assert mx.array_equal(summaries[:, :, 3::4], dense[1].values[:, :, 3:n:4]).item()
+                for cache, (keys, values) in zip(restored.caches, prefixes):
+                    assert cache.prefix_keys is keys and cache.prefix_values is values
+""", site)

@@ -1,0 +1,22 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "f43a980b940c3fe44029f418e970a0010f896eb9e72848c225f7d604ae98dfd8",
+  "note": "Vulkan 1.3 dispatch on Apple M1 Max (G13C C0), Mesa Asahi 26.3.0-devel (aurora 1:26.3.0_devel.20261201.234660.a47a8a6766b-1), required-subgroup-size 32. glslc -O --target-env=vulkan1.3. Pass-2 top-1 merge contract: B batch rows x num_groups (val, idx) winners, one 256-lane workgroup per row, ArgMax first-NaN and lowest-index tie rules. Fixture mixes holes (UINT_MAX), NaN challengers, forced 2-way and 8-way value ties, and random winners. Candidate bit-identical to the pre-change kernel on out_tokens at num_groups 96, 256, and 1024 (sub-256, exact-lane, and multi-round lane loops), B=8 and B=32, deterministic re-run identical. Sampled values are the merged token ids (uint32, listed as f32-exact integers).",
+  "elements": 32,
+  "output_sha256": "0c6763dfbb6bfd5a00e2bb139af56f9d48c85204f3bdada3aec7b57d79916a82",
+  "observations": [
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "f32",
+      "candidate": [100, 228, 6, 148, 94, 211, 342, 2037, 2924, 243, 785, 206, 55, 2294, 307, 529],
+      "reference": [100, 228, 6, 148, 94, 211, 342, 2037, 2924, 243, 785, 206, 55, 2294, 307, 529]
+    },
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "f32",
+      "candidate": [100, 228, 6, 148, 94, 211, 342, 2037, 2924, 243, 785, 206, 55, 2294, 307, 529],
+      "reference": [100, 228, 6, 148, 94, 211, 342, 2037, 2924, 243, 785, 206, 55, 2294, 307, 529]
+    }
+  ]
+}

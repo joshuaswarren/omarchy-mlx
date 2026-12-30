@@ -1,0 +1,15 @@
+{"arm_name":"base","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 219.024, "decode_tok_s": 57.673, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"rn_p2","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 219.662, "decode_tok_s": 57.61, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"sw_s32","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 217.256, "decode_tok_s": 56.568, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"sw_s32_p2","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 212.534, "decode_tok_s": 26.522, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"rn_nomid","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 219.32, "decode_tok_s": 58.1, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"rn_p2","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 217.054, "decode_tok_s": 57.377, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"sw_s32","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 219.661, "decode_tok_s": 56.85, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"sw_s32_p2","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 212.518, "decode_tok_s": 26.181, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"rn_nomid","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 218.177, "decode_tok_s": 57.888, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"base","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 219.173, "decode_tok_s": 57.652, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"sw_s32","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 218.943, "decode_tok_s": 56.621, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"sw_s32_p2","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 212.588, "decode_tok_s": 26.292, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"rn_nomid","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 219.554, "decode_tok_s": 58.154, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"base","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 219.133, "decode_tok_s": 57.672, "ids_sha256_16": "e753eb238f7cd8bc"}}
+{"arm_name":"rn_p2","leg":{"arm": "unset", "n_prompt": 128, "prefill_tok_s": 218.664, "decode_tok_s": 57.48, "ids_sha256_16": "e753eb238f7cd8bc"}}

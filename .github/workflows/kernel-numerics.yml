@@ -1,0 +1,220 @@
+name: Kernel numerics spec
+
+# The merge gate for kernel numerics. docs/parity-contract.md section 8 is
+# the contract: overlay/tests/omarchy/fused_parity.json names every fused
+# ComputeKernel and the differential case that compares it with its unfused
+# or composed reference, and a kernel is bitwise equal to that reference
+# unless the table carries a tolerance with its bound, reduction-order reason
+# and token-parity receipt.
+#
+# coreglass-spec-gate checks the v1 spec pack, kernel wiring, parity table
+# and spill/occupancy receipts on every PR. It fails a change to ANE code
+# whose ANE safety spec bundle is missing or stale
+# (scripts/ci/coreglass_evidence.py).
+#
+# coreglass-kernel-proof-receipts requires a fresh Lean 4 proof receipt for
+# every registered kernel (the pin table of proofs/verify_pin.py, the
+# sources the proofs/ models assert properties of). Freshness is digest
+# equality: a kernel or proof module whose bytes moved after the receipt
+# makes it stale, and a kernel the receipt does not cover fails as missing.
+# The job runs offline, in seconds, on every PR; its negative control plants
+# missing and stale copies and requires the gate to reject them
+# (scripts/ci/coreglass_kernel_proof_receipts.py). The existing ruleset on main
+# requires two checks:
+#
+#   numerics spec    Requires a green coreglass-spec-gate and determines
+#                    which changes need runtime parity.
+#   FP16 bit-parity  Builds the differential binaries, runs every lavapipe
+#                    gate (including FP16/BF16 rounding against fixed bits),
+#                    then flips the low mantissa bit of the fused
+#                    output in each bit-exact FP16 gate and requires the
+#                    gate to reject it. It runs when the change touches a
+#                    kernel input (scripts/ci/kernel_numerics_scope.py; a
+#                    test holds that list to every path prepare-mlx.sh reads)
+#                    and is skipped otherwise. A skipped job satisfies a
+#                    required check, and a change that touches no kernel
+#                    input cannot move a kernel's bits.
+#
+# There is no `paths:` filter on purpose. A required status check from a
+# path-filtered workflow stays "Expected" on a pull request the filter
+# skips, and that pull request can never merge.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: kernel-numerics-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  coreglass-spec-gate:
+    name: coreglass-spec-gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out Coreglass with its v1 spec pack and CI evidence
+        uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/coreglass
+          ref: 945c2ea542bfe1e6d2eb7935bab711382cc64553
+          path: .work/coreglass
+          persist-credentials: false
+      - name: Check the spec pack, its controls and submitted evidence
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.work/coreglass
+        run: |
+          # The pack is in the checkout, not the wheel. Always check its CI
+          # controls, even when the PR has no additional kernel sidecars.
+          specs=.work/coreglass/specs
+          python3 -P -m coreglass check-specs --specs "$specs" "$specs/evidence/ci.json"
+          # Only unchanged pre-gate kernels may omit measured sidecars.
+          # Pin the tree, not the PR base: removing evidence must stay red.
+          baseline=c7286a361677040317bd11a7452150c47cfdceeb
+          # ANE code joined the gate later, so it has its own pinned tree.
+          ane_baseline=19b16162f221acd10554ca5da8900b3254b809ca
+          for commit in "$baseline" "$ane_baseline"; do
+            if ! git cat-file -e "${commit}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "$commit"
+            fi
+          done
+          python3 -P scripts/ci/coreglass_evidence.py "$baseline" "$ane_baseline"
+          python3 -P tests/test_coreglass_evidence.py -v
+      - name: Check kernel wiring and fused-kernel numerics
+        run: |
+          python3 scripts/check_compute_kernel_wiring.py
+          python3 -m unittest discover -s tests -p test_fused_parity_gate.py -v
+          python3 scripts/ci/fused_parity_gate.py check
+          python3 scripts/ci/fused_parity_gate.py check --negative-control
+      - name: Regenerate and check the Coreglass v1 spill and occupancy bundle
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.work/coreglass
+        run: |
+          python3 -P -m coreglass xray \
+            receipts/2026-12-17-b60-prefill-xray/cs_shader_stats.txt \
+            receipts/2026-12-21-m1-gdn-scan/shaderdb.log \
+            --bundle .work/coreglass-v1.json > /dev/null
+          python3 scripts/ci/spill_occupancy_gate.py compare \
+            receipts/2026-12-25-g14-spill-occupancy-ci/coreglass-v1-bundle.json \
+            .work/coreglass-v1.json
+          python3 scripts/ci/spill_occupancy_gate.py check .work/coreglass-v1.json
+      - name: Enforce per-shader limits on the raw captures
+        run: python3 tests/test_spill_occupancy_gate.py -v
+
+  coreglass-kernel-proof-receipts:
+    name: coreglass-kernel-proof-receipts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require a fresh Lean 4 proof receipt for every registered kernel
+        run: python3 scripts/ci/coreglass_kernel_proof_receipts.py check
+      - name: Offline rules tests
+        run: python3 -m unittest discover -s tests -p test_coreglass_kernel_proof_receipts.py -v
+      - name: Negative control (planted missing and stale receipts must fail)
+        run: python3 scripts/ci/coreglass_kernel_proof_receipts.py negative-control
+
+  spec:
+    name: numerics spec
+    needs: coreglass-spec-gate
+    # A skipped required job counts as green. Propagate failures explicitly.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      kernels: ${{ steps.scope.outputs.kernels }}
+    steps:
+      - name: Require the Coreglass gate to pass
+        run: test "${{ needs.coreglass-spec-gate.result }}" = success
+      - uses: actions/checkout@v4
+        with:
+          # Shallow: the scope step compares two trees, so the base commit
+          # below is all the extra history this job fetches.
+          fetch-depth: 1
+      - name: Test the kernel-input scope
+        run: python3 -m unittest discover -s tests -p test_kernel_numerics_scope.py -v
+      - name: Decide whether the change touches a kernel input
+        id: scope
+        # A pull request starts from its base commit and a push from the
+        # commit it replaced. Anything else (a new branch, a manual run) has
+        # no known base and runs the parity job. The scope script compares
+        # the base and head trees, so one commit of history is fetched.
+        run: |
+          base="${{ github.event.pull_request.base.sha || github.event.before }}"
+          if [ -n "$base" ] && ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            git fetch --no-tags --depth=1 origin "$base"
+          fi
+          python3 scripts/ci/kernel_numerics_scope.py \
+            --base-ref "$base" \
+            --head "${{ github.sha }}" \
+            --github-output "$GITHUB_OUTPUT"
+
+  parity:
+    name: FP16 bit-parity
+    needs: spec
+    if: needs.spec.outputs.kernels == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CMAKE_BUILD_PARALLEL_LEVEL: 2
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache pinned MLX source archive
+        uses: actions/cache@v4
+        with:
+          path: .work/mlx-*.tar.gz
+          key: mlx-archive-${{ hashFiles('mlx.lock') }}
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build glslang-tools libvulkan-dev \
+            libopenblas-dev libblas-dev liblapack-dev liblapacke-dev mesa-vulkan-drivers
+      - name: Prepare patched MLX tree
+        run: bash scripts/prepare-mlx.sh
+      - name: Configure (CPU-only, omarchy backend, tests on)
+        env:
+          CMAKE_INCLUDE_PATH: /usr/include/openblas
+        run: |
+          cmake -S .work/mlx -B .work/build -G Ninja \
+            -DMLX_BUILD_OMARCHY=ON -DMLX_BUILD_CPU=ON \
+            -DMLX_BUILD_METAL=OFF -DMLX_BUILD_CUDA=OFF \
+            -DMLX_BUILD_TESTS=ON -DMLX_BUILD_EXAMPLES=OFF \
+            -DMLX_BUILD_BENCHMARKS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF \
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DCMAKE_BUILD_TYPE=Release
+      - name: Build embedded shader headers
+        run: cmake --build .work/build --target omarchy_shaders
+      - name: Build every binary the lavapipe gates execute
+        # Read from the table through the gate, so a gate added for a new
+        # binary is built without an edit here.
+        run: |
+          targets="$(python3 scripts/ci/fused_parity_gate.py binaries)"
+          echo "targets: $targets"
+          read -ra binaries <<< "$targets"
+          cmake --build .work/build --target "${binaries[@]}"
+      - name: Select the software Vulkan driver
+        # Lavapipe, with the 1024-bit vectors the gate sets, reports 32-lane
+        # subgroups so the Apple kernels engage.
+        run: |
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
+      - name: Run the fused-kernel parity gate (software Vulkan, 150 s budget)
+        # A case passes only when it ran alone with assertions, skipped
+        # nothing, and its timeline shows every kernel the gate credits it
+        # with.
+        run: python3 scripts/ci/fused_parity_gate.py run --build .work/build --budget 150
+      - name: Negative control (a planted FP16 break must fail every bit-exact FP16 gate)
+        run: python3 scripts/ci/fused_parity_gate.py run --build .work/build --budget 150 --negative-control

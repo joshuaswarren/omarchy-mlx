@@ -1,0 +1,44 @@
+{
+ "schema": "coreglass/v1",
+ "title": "x-ray receipts",
+ "host": {},
+ "metrics": [
+  {
+   "id": "xray.0.spill.free.shader.share",
+   "component": "gpu",
+   "label": "spill-free shader share",
+   "value": 90.9090909090909,
+   "ceiling": 100.0,
+   "unit": "%",
+   "prov": "modeled",
+   "src": "receipts/2026-12-17-b60-prefill-xray/cs_shader_stats.txt"
+  },
+  {
+   "id": "xray.1.spill.free.shader.share",
+   "component": "gpu",
+   "label": "spill-free shader share",
+   "value": 100.0,
+   "ceiling": 100.0,
+   "unit": "%",
+   "prov": "modeled",
+   "src": "receipts/2026-12-21-m1-gdn-scan/shaderdb.log"
+  },
+  {
+   "id": "xray.2.alu.instruction.share",
+   "component": "gpu",
+   "label": "ALU instruction share",
+   "value": 78.59751643535428,
+   "ceiling": 100.0,
+   "unit": "%",
+   "prov": "measured",
+   "src": "receipts/2026-12-21-m1-gdn-scan/shaderdb.log"
+  }
+ ],
+ "sources": [
+  "receipts/2026-12-17-b60-prefill-xray/cs_shader_stats.txt",
+  "receipts/2026-12-21-m1-gdn-scan/shaderdb.log"
+ ],
+ "not_captured": [
+  "per-kernel attribution detail (see `coreglass xray` markdown)"
+ ]
+}

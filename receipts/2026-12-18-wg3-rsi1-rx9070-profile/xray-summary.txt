@@ -1,0 +1,230 @@
+{
+ "schema": "coreglass/xray-summary/v1",
+ "tools": [
+  "omarchy-mlx:gpu-profile"
+ ],
+ "sources": [
+  "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson"
+ ],
+ "counts": {
+  "receipts": 1,
+  "attribution": 16,
+  "headroom": 1,
+  "timeline": 1,
+  "compile": 0,
+  "skipped": 1
+ },
+ "bottlenecks": [
+  {
+   "rank": 1,
+   "component": "host",
+   "label": "join wait",
+   "share": 0.7901,
+   "value": 14249.853,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "note": "share of the process's profiled host time; includes waiting for the GPU"
+  },
+  {
+   "rank": 2,
+   "component": "gpu",
+   "label": "QmmVecQ4ResNormVec4BF16R2S32W2FastD4096P2",
+   "share": 0.2476,
+   "value": 458.23476,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "note": "7296 spans, avg 62.8 us"
+  },
+  {
+   "rank": 3,
+   "component": "gpu",
+   "label": "QmmVecQ4SwigluBF16R2S32W2FastP2",
+   "share": 0.2409,
+   "value": 445.71176,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "note": "3648 spans, avg 122.2 us"
+  },
+  {
+   "rank": 4,
+   "component": "gpu",
+   "label": "QmmVecQ4MultiSubgroupBF16R2S15W2UpfrontFast4M",
+   "share": 0.1205,
+   "value": 222.9618,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "note": "2736 spans, avg 81.5 us"
+  },
+  {
+   "rank": 5,
+   "component": "gpu",
+   "label": "QmmPrefillFmaRows4BF16",
+   "share": 0.093,
+   "value": 172.0132,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "note": "486 spans, avg 353.9 us"
+  },
+  {
+   "rank": 6,
+   "component": "gpu",
+   "label": "SdpaDecodeNativeRopeOutgateBF16Hd256",
+   "share": 0.0731,
+   "value": 135.18252,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "note": "912 spans, avg 148.2 us"
+  },
+  {
+   "rank": 7,
+   "component": "gpu",
+   "label": "QmmVecQ4WordSubgroupBF16R2S32W2",
+   "share": 0.0575,
+   "value": 106.40656,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "note": "114 spans, avg 933.4 us"
+  },
+  {
+   "rank": 8,
+   "component": "gpu",
+   "label": "GatedDeltaDecodeConvNormBF16Sg32Fast",
+   "share": 0.0549,
+   "value": 101.5168,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "note": "2736 spans, avg 37.1 us"
+  },
+  {
+   "rank": 9,
+   "component": "gpu",
+   "label": "QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M",
+   "share": 0.0421,
+   "value": 77.98752,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "note": "912 spans, avg 85.5 us"
+  },
+  {
+   "rank": 10,
+   "component": "gpu",
+   "label": "GatherDequantBF16",
+   "share": 0.0159,
+   "value": 29.47604,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "note": "116 spans, avg 254.1 us"
+  },
+  {
+   "rank": 11,
+   "component": "gpu",
+   "label": "FastRmsNormAppleBF16",
+   "share": 0.0092,
+   "value": 16.94228,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "note": "130 spans, avg 130.3 us"
+  },
+  {
+   "rank": 12,
+   "component": "host",
+   "label": "command-buffer begin",
+   "share": 0.0066,
+   "value": 118.397,
+   "unit": "ms",
+   "prov": "measured",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "note": "share of the process's profiled host time"
+  }
+ ],
+ "headroom": [
+  {
+   "rank": 1,
+   "label": "gpu busy in the trace window",
+   "factor": 10.101,
+   "headroom_pct": 90.1,
+   "value": 9.9,
+   "ceiling": 100.0,
+   "unit": "%",
+   "prov": "modeled",
+   "tool": "omarchy-mlx:gpu-profile",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson",
+   "note": "time covered by spans / first start to last end"
+  }
+ ],
+ "tracks": [
+  {
+   "rank": 1,
+   "track": "gpu",
+   "label": null,
+   "spans": 21175,
+   "busy_pct": 9.9,
+   "busy_ms": 1769.59388,
+   "wall_ms": 17921.60986,
+   "median_us": 76.8,
+   "p99_us": 435.64,
+   "tool": "omarchy-mlx",
+   "tool_name": "omarchy-mlx",
+   "tool_kind": "omarchy-mlx:gpu-profile",
+   "src": "$HOME/scratch/wG3-rsi1/prof/gpu-dispatch.ndjson"
+  }
+ ],
+ "caveats": [
+  "[gpu-profile] per-dispatch profile: two timestamps and a barrier per dispatch perturb scheduling; these timings are not release performance"
+ ],
+ "skipped": [
+  {
+   "src": "$HOME/scratch/wG3-rsi1/prof/radv-dispatch.log",
+   "error": "unrecognized receipt format"
+  }
+ ]
+}

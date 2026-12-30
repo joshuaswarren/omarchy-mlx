@@ -1,0 +1,99 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -194,2 +194,3 @@ class GenerationArguments:
+     chat_template_kwargs: Optional[Dict[str, Any]]
++    background: bool = False
+ 
+@@ -439,2 +440,33 @@ def _format_top_logprobs(logprobs, top_n, tokenizer) -> Tuple[Dict[str, Any]]:
+ 
++class _InteractiveQueue(Queue):
++    """FIFO within each class. One resident background request may yield."""
++
++    def _put(self, job):
++        if not job[2].background:
++            for i, queued in enumerate(self.queue):
++                if queued[2].background:
++                    self.queue.insert(i, job)
++                    return
++        super()._put(job)
++
++    def take_interactive(self, active):
++        # Do not reload weights or rebind adapters with a suspended KV cache.
++        # The sampler RNG is thread-local: don't nest two RNG-using requests.
++        with self.not_full:
++            for i, job in enumerate(self.queue):
++                args = job[2]
++                if args.background:
++                    break
++                if args.model != active.model:
++                    continue
++                if active.sampling.temperature != 0 and (
++                    args.seed is not None or args.sampling.temperature != 0
++                ):
++                    continue
++                del self.queue[i]
++                self.not_full.notify()
++                return job
++        return None
++
++
+ class ResponseGenerator:
+@@ -443,3 +475,7 @@ class ResponseGenerator:
+         self.prompt_cache = prompt_cache
+-        self.requests = Queue()
++        self.requests = (
++            _InteractiveQueue()
++            if getattr(self.cli_args, "interactive_priority", False)
++            else Queue()
++        )
+         self._state_machine_cache = {}
+@@ -685,3 +721,7 @@ class ResponseGenerator:
+     def _is_batchable(self, args):
+-        return self.model_provider.is_batchable and args.seed is None
++        return (
++            not isinstance(self.requests, _InteractiveQueue)
++            and self.model_provider.is_batchable
++            and args.seed is None
++        )
+ 
+@@ -924,5 +964,19 @@ class ResponseGenerator:
+ 
+-        # Define the progress callback
++        def checkpoint():
++            if (
++                not args.background
++                or self._is_distributed
++                or self.model_provider.draft_model is not None
++                or not isinstance(self.requests, _InteractiveQueue)
++                or ctx._should_stop
++            ):
++                return
++            job = self.requests.take_interactive(args)
++            if job is not None:
++                self._serve_single(job)
++
+         def progress(tokens_processed, tokens_total):
+             rqueue.put((tokens_processed, tokens_total))
++            if 0 < tokens_processed < tokens_total:
++                checkpoint()
+ 
+@@ -1014,2 +1068,3 @@ class ResponseGenerator:
+                     break
++                checkpoint()
+ 
+@@ -1405,2 +1460,6 @@ class APIHandler(BaseHTTPRequestHandler):
+             chat_template_kwargs=self.chat_template_kwargs,
++            background=(
++                self.headers.get("X-Darkhorse-Priority", "").strip().lower()
++                in ("background", "p1", "p2")
++            ),
+         )
+@@ -1852,2 +1911,8 @@ def main():
+     )
++    parser.add_argument(
++        "--interactive-priority",
++        action="store_true",
++        help="Cooperatively pause marked background work for the same resident model "
++             "(single-device, no speculative draft; replaces native batching).",
++    )
+     parser.add_argument(

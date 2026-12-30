@@ -1,0 +1,38 @@
+{"event": "start", "mlx": "0.34.0.dev202612262000+lab.471aef67", "gpu": {"gpu_cores": 38, "marketing_name": "Apple M2 Max", "timestamp_period_ns": 1, "max_storage_buffer_range": 4294967295, "max_compute_shared_memory_size": 32768, "queue_global_priority": 1, "cooperative_matrix_bf16_8": 1, "expected_sha_source": "", "cooperative_matrix_s8_m8n16k32": 0, "vendor_id": 65541, "icd_fallback_from": "", "cooperative_matrix_bf16": 1, "shader_float16": 1, "icd_path": "/usr/share/vulkan/icd.d/asahi_icd.aarch64.json", "driver_info": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp", "api_version": "1.4.363", "driver_version": 109060195, "total_memory": 66571993088, "max_compute_work_group_invocations": 1024, "device_local_memory": 66571993088, "host_visible_coherent": 1, "stock_driver_warning": "", "driver_sha": "", "device_name": "Apple M2 Max (G14C B1)", "cooperative_matrix_s8_16": 0, "device_id": 24609, "shader_int64": 1, "cooperative_matrix_f32_8": 1, "cooperative_matrix_f16_8": 1, "architecture": "borealis", "driver": "Borealis", "memory_size": 66571993088, "max_recommended_working_set_size": 66571993088, "unified_memory": 1, "chip_compatible": "apple,j414c apple,t6021 apple,arm-platform", "shader_subgroup_extended_types": 1, "icd_source": "override", "shader_int16": 1, "max_compute_work_group_size_x": 1024, "expected_sha": "", "storage_buffer_16bit_access": 1}, "model": "qwen4-cut8", "tokens": 96, "share": "4"}
+{"event": "block", "prompt": 800, "block": 0, "arm": "1", "tok_s": [178.71, 177.94, 177.11, 178.0]}
+{"event": "block", "prompt": 800, "block": 0, "arm": "4", "tok_s": [176.93, 178.09, 177.46, 177.82]}
+{"event": "block", "prompt": 800, "block": 1, "arm": "1", "tok_s": [178.11, 177.69, 177.54, 179.43]}
+{"event": "block", "prompt": 800, "block": 1, "arm": "4", "tok_s": [178.02, 176.74, 176.2, 177.97]}
+{"event": "block", "prompt": 800, "block": 2, "arm": "1", "tok_s": [177.36, 178.55, 177.56, 177.87]}
+{"event": "block", "prompt": 800, "block": 2, "arm": "4", "tok_s": [177.41, 178.49, 178.35, 177.67]}
+{"event": "block", "prompt": 800, "block": 3, "arm": "1", "tok_s": [178.0, 177.4, 176.23, 178.14]}
+{"event": "block", "prompt": 800, "block": 3, "arm": "4", "tok_s": [178.38, 177.64, 177.13, 177.59]}
+{"event": "block", "prompt": 800, "block": 4, "arm": "1", "tok_s": [177.55, 179.33, 178.27, 176.95]}
+{"event": "block", "prompt": 800, "block": 4, "arm": "4", "tok_s": [175.85, 178.72, 177.76, 179.54]}
+{"event": "summary", "prompt": 800, "arm": "1", "tok_s": 177.63, "ratio": 0.9953, "worst": 0.9929, "best": 1.0088, "distinct_ids": 35, "ids": "identical"}
+{"event": "summary", "prompt": 800, "arm": "4", "tok_s": 177.7, "ratio": 1.0023, "worst": 0.9914, "best": 1.005, "distinct_ids": 35, "ids": "identical"}
+{"event": "block", "prompt": 1400, "block": 0, "arm": "1", "tok_s": [175.77, 175.69, 176.41, 175.55]}
+{"event": "block", "prompt": 1400, "block": 0, "arm": "4", "tok_s": [175.7, 175.66, 177.57, 174.29]}
+{"event": "block", "prompt": 1400, "block": 1, "arm": "1", "tok_s": [176.17, 175.89, 175.94, 176.22]}
+{"event": "block", "prompt": 1400, "block": 1, "arm": "4", "tok_s": [173.18, 176.34, 177.28, 176.26]}
+{"event": "block", "prompt": 1400, "block": 2, "arm": "1", "tok_s": [176.3, 176.32, 176.66, 175.7]}
+{"event": "block", "prompt": 1400, "block": 2, "arm": "4", "tok_s": [175.31, 177.23, 175.18, 174.53]}
+{"event": "block", "prompt": 1400, "block": 3, "arm": "1", "tok_s": [175.57, 176.72, 176.06, 176.83]}
+{"event": "block", "prompt": 1400, "block": 3, "arm": "4", "tok_s": [176.54, 176.23, 175.41, 174.99]}
+{"event": "block", "prompt": 1400, "block": 4, "arm": "1", "tok_s": [176.16, 175.52, 175.98, 175.81]}
+{"event": "block", "prompt": 1400, "block": 4, "arm": "4", "tok_s": [176.01, 176.73, 177.74, 175.23]}
+{"event": "summary", "prompt": 1400, "arm": "1", "tok_s": 176.02, "ratio": 1.0011, "worst": 0.9984, "best": 1.0028, "distinct_ids": 10, "ids": "identical"}
+{"event": "summary", "prompt": 1400, "arm": "4", "tok_s": 176.53, "ratio": 1.0092, "worst": 1.0003, "best": 1.0119, "distinct_ids": 10, "ids": "identical"}
+{"event": "block", "prompt": 1900, "block": 0, "arm": "1", "tok_s": [176.31, 176.3, 175.11, 177.12]}
+{"event": "block", "prompt": 1900, "block": 0, "arm": "4", "tok_s": [177.18, 177.49, 176.93, 173.75]}
+{"event": "block", "prompt": 1900, "block": 1, "arm": "1", "tok_s": [175.27, 176.37, 175.2, 174.66]}
+{"event": "block", "prompt": 1900, "block": 1, "arm": "4", "tok_s": [176.08, 177.29, 175.85, 174.33]}
+{"event": "block", "prompt": 1900, "block": 2, "arm": "1", "tok_s": [174.08, 176.0, 174.98, 176.21]}
+{"event": "block", "prompt": 1900, "block": 2, "arm": "4", "tok_s": [176.0, 177.57, 177.09, 175.44]}
+{"event": "block", "prompt": 1900, "block": 3, "arm": "1", "tok_s": [173.54, 173.54, 175.58, 175.37]}
+{"event": "block", "prompt": 1900, "block": 3, "arm": "4", "tok_s": [175.03, 177.08, 176.94, 175.25]}
+{"event": "block", "prompt": 1900, "block": 4, "arm": "1", "tok_s": [172.91, 173.29, 175.12, 175.7]}
+{"event": "block", "prompt": 1900, "block": 4, "arm": "4", "tok_s": [175.88, 176.61, 174.75, 173.96]}
+{"event": "summary", "prompt": 1900, "arm": "1", "tok_s": 175.16, "ratio": 1.0006, "worst": 0.9942, "best": 1.0047, "distinct_ids": 57, "ids": "identical"}
+{"event": "summary", "prompt": 1900, "arm": "4", "tok_s": 177.01, "ratio": 1.0091, "worst": 1.0043, "best": 1.0107, "distinct_ids": 57, "ids": "identical"}
+{"event": "done"}

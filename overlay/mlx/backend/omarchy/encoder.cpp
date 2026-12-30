@@ -22,6 +22,7 @@
 #include "kernel_names.h"
 #include "mlx/backend/omarchy/vulkan.h"
 #include "mlx/scheduler.h"
+#include "mlx/small_vector.h"
 #include "mlx/utils.h"
 
 namespace mlx::core::omarchy {
@@ -84,12 +85,9 @@ void wave_levels_into(
   levels.clear();
   levels.resize(nodes.size(), 0);
   auto highest = [](const std::vector<WaveRangeLevels>& v,
-                    const BufferSlots& slots,
+                    uint32_t s,
                     const TrackedRange& q) -> int64_t {
-    // One slot table serves both indexes: a slot another index assigned
-    // names a buffer this index has no entries for.
-    const uint32_t s = slots.find(q.buffer);
-    return s == UINT32_MAX || s >= v.size() ? -1 : v[s].max_overlap(q);
+    return s >= v.size() ? -1 : v[s].max_overlap(q);
   };
   auto entry = [](std::vector<WaveRangeLevels>& v,
                   uint32_t s) -> WaveRangeLevels& {
@@ -98,23 +96,31 @@ void wave_levels_into(
     }
     return v[s];
   };
+  // Slot numbers survive rehashing. Assign them once, but publish ranges
+  // only after all queries so a node never depends on itself.
+  SmallVector<uint32_t, 2 * kComputeBindingBudget> slots;
   for (size_t i = 0; i < nodes.size(); ++i) {
+    slots.resize(nodes[i].reads.size() + nodes[i].writes.size());
+    size_t j = 0;
     int64_t source = -1;
     for (const auto& r : nodes[i].reads) {
-      source = std::max(source, highest(index.writers, index.slots, r));
+      const auto s = index.slots.slot_of(r.buffer);
+      slots[j++] = s;
+      source = std::max(source, highest(index.writers, s, r));
     }
     for (const auto& w : nodes[i].writes) {
+      const auto s = index.slots.slot_of(w.buffer);
+      slots[j++] = s;
       source = std::max(
-          {source,
-           highest(index.writers, index.slots, w),
-           highest(index.readers, index.slots, w)});
+          {source, highest(index.writers, s, w), highest(index.readers, s, w)});
     }
     levels[i] = static_cast<uint32_t>(source + 1);
+    j = 0;
     for (const auto& r : nodes[i].reads) {
-      entry(index.readers, index.slots.slot_of(r.buffer)).add(r, levels[i]);
+      entry(index.readers, slots[j++]).add(r, levels[i]);
     }
     for (const auto& w : nodes[i].writes) {
-      entry(index.writers, index.slots.slot_of(w.buffer)).add(w, levels[i]);
+      entry(index.writers, slots[j++]).add(w, levels[i]);
     }
   }
 }
@@ -136,7 +142,7 @@ bool CommandEncoder::wave_sched() {
   // a node's inputs are final once its hazard sources complete, and every
   // hazard source of a node sits in a strictly earlier wave.
   static const bool on = []() {
-    const char* e = std::getenv("MLX_OMARCHY_WAVE_SCHED");
+    const char* e = omarchy::env_str("MLX_OMARCHY_WAVE_SCHED");
     const bool want = e != nullptr
         ? env_flag("MLX_OMARCHY_WAVE_SCHED")
         : wave_sched_default_part(
@@ -152,7 +158,7 @@ bool CommandEncoder::wave_diag() {
   // max-level hazard source) and print a compact histogram. Counts only;
   // inert for recording.
   static const bool on = []() {
-    const char* e = std::getenv("MLX_OMARCHY_WAVE_DIAG");
+    const char* e = omarchy::env_str("MLX_OMARCHY_WAVE_DIAG");
     return e != nullptr && env_flag("MLX_OMARCHY_WAVE_DIAG");
   }();
   return on;
@@ -167,14 +173,14 @@ bool CommandEncoder::export_dep_masks() {
 }
 bool CommandEncoder::dep_dump() {
   static const int n = []() {
-    const char *v = getenv("MLX_OMARCHY_DEP_DUMP");
+    const char *v = omarchy::env_str("MLX_OMARCHY_DEP_DUMP");
     return v ? atoi(v) : 0;
   }();
   return n > 0;
 }
 int CommandEncoder::dep_dump_n() {
   static const int n = []() {
-    const char *v = getenv("MLX_OMARCHY_DEP_DUMP");
+    const char *v = omarchy::env_str("MLX_OMARCHY_DEP_DUMP");
     return v ? atoi(v) : 0;
   }();
   return n;
@@ -187,7 +193,7 @@ bool CommandEncoder::gated_barriers() {
   // shapes recorded commands, so flipping it mid-batch would desync the
   // tracker from the command buffer.
   static const bool on = []() {
-    return std::getenv("MLX_OMARCHY_GATED_BARRIERS") == nullptr ||
+    return omarchy::env_str("MLX_OMARCHY_GATED_BARRIERS") == nullptr ||
         env_flag("MLX_OMARCHY_GATED_BARRIERS");
   }();
   return on;
@@ -225,7 +231,7 @@ bool CommandEncoder::compute_barrier() {
   // batch head or a copy, fill or inline update since the last full barrier
   // keeps the full barrier.
   static const bool on = []() {
-    const int setting = std::getenv("MLX_OMARCHY_COMPUTE_BARRIER") == nullptr
+    const int setting = omarchy::env_str("MLX_OMARCHY_COMPUTE_BARRIER") == nullptr
         ? -1
         : (env_flag("MLX_OMARCHY_COMPUTE_BARRIER") ? 1 : 0);
     return select_compute_barrier(
@@ -604,7 +610,7 @@ void CommandEncoder::ensure_recording() {
       // account wall-clock usage in the completion handler without stalling the
       // GPU pipeline on every submission (~1.2 ms saved per M=8 Inkling step
       // and +3.3 tok/s on M=1 decode on Apple M5 Max G17C).
-      const char* ts_env = std::getenv("MLX_OMARCHY_SUBMIT_TIMESTAMPS");
+      const char* ts_env = omarchy::env_str("MLX_OMARCHY_SUBMIT_TIMESTAMPS");
       const bool want_submit_ts = (ts_env != nullptr && ts_env[0] != '\0')
           ? (std::strcmp(ts_env, "0") != 0)
           : (budget_ && budget_->is_limited());
@@ -1208,6 +1214,7 @@ void CommandEncoder::dispatch_compute_pipeline(
           " bytes. One binding cannot address that much memory.");
     }
   }
+  const auto access = compute.binding_access(pipeline);
   // Every device must run 65535 workgroups per dimension. A kernel that reads
   // gl_NumWorkGroups strides over the grid it gets, so it runs right on the
   // clamped grid. A kernel that never reads it maps each workgroup to fixed
@@ -1215,7 +1222,7 @@ void CommandEncoder::dispatch_compute_pipeline(
   if (group_count_x > kMaxComputeGroupCountX ||
       group_count_y > kMaxComputeGroupCountX ||
       group_count_z > kMaxComputeGroupCountX) {
-    if (!compute.binding_access(pipeline).reads_grid_size) {
+    if (!access.reads_grid_size) {
       throw std::invalid_argument(
           "[omarchy] " + std::string(trace::current_prim()) +
           " compute dispatch asks for " + std::to_string(group_count_x) +
@@ -1228,18 +1235,6 @@ void CommandEncoder::dispatch_compute_pipeline(
     group_count_x = std::min(group_count_x, kMaxComputeGroupCountX);
     group_count_y = std::min(group_count_y, kMaxComputeGroupCountX);
     group_count_z = std::min(group_count_z, kMaxComputeGroupCountX);
-  }
-  // Write bindings join the open batch's write set so a host read of a
-  // read-only-bound buffer (DynamicSliceUpdate's start indices) can
-  // skip the drain safely. SPIR-V reflected like the wave/gated paths;
-  // unknown bindings stay read+write. Cleared at the batch boundary.
-  {
-    const auto access = compute.binding_access(pipeline);
-    for (size_t i = 0; i < bindings.size(); ++i) {
-      if (((access.write_mask >> i) & 1u) != 0u) {
-        pending_write_bufs_.insert(bindings[i].buffer);
-      }
-    }
   }
   // Flush the open batch before this dispatch if appending it would push
   // the summed work-groups over the calibrated budget
@@ -1274,7 +1269,6 @@ void CommandEncoder::dispatch_compute_pipeline(
     }
   }
   if (any_device_local) {
-    const auto access = compute.binding_access(pipeline);
     struct AccessAgg {
       VulkanBuffer* vb{nullptr};
       bool read{false};
@@ -1357,7 +1351,12 @@ void CommandEncoder::dispatch_compute_pipeline(
     // M1/M2 Max decode profile.
     std::array<VulkanBuffer*, kComputeBindingBudget> owners{};
     size_t owner_count = 0;
-    for (const auto& item : bindings) {
+    for (size_t i = 0; i < bindings.size(); ++i) {
+      const auto& item = bindings[i];
+      // Track writes only after any rollover or upload has flushed the old batch.
+      if (((access.write_mask >> i) & 1u) != 0u) {
+        pending_write_bufs_.insert(item.buffer);
+      }
       auto* buf =
           static_cast<VulkanBuffer*>(const_cast<void*>(item.owner));
       if (buf) {
@@ -1379,37 +1378,16 @@ void CommandEncoder::dispatch_compute_pipeline(
       push_desc ? VK_NULL_HANDLE : acquire_descriptor_set(compute);
 
   std::array<VkDescriptorBufferInfo, kComputeBindingBudget> buffer_info;
-  std::array<VkWriteDescriptorSet, kComputeBindingBudget> writes;
-  if (!push_desc || !wave_sched()) {
-    for (uint32_t index = 0; index < bindings.size(); ++index) {
-      buffer_info[index] = {
-          bindings[index].buffer, bindings[index].offset, bindings[index].range};
-      writes[index] = VkWriteDescriptorSet{
-          VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-          nullptr,
-          descriptor_set,
-          index,
-          0,
-          1,
-          VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-          nullptr,
-          &buffer_info[index],
-          nullptr};
-    }
-    if (!push_desc) {
-      timeline::ScopedEvent tl_write(
-          timeline::Kind::DescUpdate,
-          timeline::SubKind::DescWrite,
-          encoder_id_,
-          static_cast<uint64_t>(bindings.size()));
-      dt.UpdateDescriptorSets(
-          device_.handle(),
-          static_cast<uint32_t>(bindings.size()),
-          writes.data(),
-          0,
-          nullptr);
-      trace::counters().vk_descriptor_update_writes += bindings.size();
-    }
+  if (!push_desc) {
+    const auto write =
+        storage_buffer_write(bindings, descriptor_set, buffer_info);
+    timeline::ScopedEvent tl_write(
+        timeline::Kind::DescUpdate,
+        timeline::SubKind::DescWrite,
+        encoder_id_,
+        static_cast<uint64_t>(bindings.size()));
+    dt.UpdateDescriptorSets(device_.handle(), 1, &write, 0, nullptr);
+    trace::counters().vk_descriptor_update_writes += bindings.size();
   }
 
   if (wave_sched() || capture_) {
@@ -1432,7 +1410,6 @@ void CommandEncoder::dispatch_compute_pipeline(
     node.group_count_y = group_count_y;
     node.group_count_z = group_count_z;
     node.descriptor_set = descriptor_set;
-    const auto access = compute.binding_access(pipeline);
     for (size_t i = 0; i < bindings.size(); ++i) {
       TrackedRange range = binding_tracked_range(bindings[i]);
       if (((access.read_mask >> i) & 1u) != 0u) {
@@ -1494,7 +1471,6 @@ void CommandEncoder::dispatch_compute_pipeline(
     // writes, so read-read pairs (two consumers of one activation) skip the
     // barrier. Unknown bindings stay read+write. MLX_OMARCHY_DEP_RW=0
     // restores the all-read+write tracking.
-    const auto access = compute.binding_access(pipeline);
     std::array<TrackedRange, kComputeBindingBudget> rd{};
     std::array<TrackedRange, kComputeBindingBudget> wr{};
     size_t nr = 0;
@@ -1578,6 +1554,8 @@ void CommandEncoder::dispatch_compute_pipeline(
     bound_pipeline_ = pipeline;
   }
   if (push_desc) {
+    const auto write =
+        storage_buffer_write(bindings, VK_NULL_HANDLE, buffer_info);
     timeline::ScopedEvent tl_push_write(
         timeline::Kind::DescUpdate,
         timeline::SubKind::DescWrite,
@@ -1588,8 +1566,8 @@ void CommandEncoder::dispatch_compute_pipeline(
         VK_PIPELINE_BIND_POINT_COMPUTE,
         pipeline_layout,
         0,
-        static_cast<uint32_t>(bindings.size()),
-        writes.data());
+        1,
+        &write);
   } else {
     dt.CmdBindDescriptorSets(
         cmd_,
@@ -1848,7 +1826,6 @@ void CommandEncoder::emit_pending() {
       wave_order_[wave_offsets_[lv]++] = static_cast<uint32_t>(i);
     }
     std::array<VkDescriptorBufferInfo, kComputeBindingBudget> buffer_info;
-    std::array<VkWriteDescriptorSet, kComputeBindingBudget> writes;
     size_t cursor = 0;
     for (uint32_t w = 0; w <= waves; ++w) {
     const uint32_t cnt = wave_counts_[w];
@@ -1901,22 +1878,10 @@ void CommandEncoder::emit_pending() {
           bound_pipeline_ = node.pipeline;
         }
         if (compute.push_descriptors()) {
-          for (uint32_t b = 0; b < node.binding_count; ++b) {
-            buffer_info[b] = {node.bindings[b].buffer,
-                              node.bindings[b].offset,
-                              node.bindings[b].range};
-            writes[b] = VkWriteDescriptorSet{
-                VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                nullptr,
-                VK_NULL_HANDLE,
-                b,
-                0,
-                1,
-                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                nullptr,
-                &buffer_info[b],
-                nullptr};
-          }
+          const auto write = storage_buffer_write(
+              {node.bindings.data(), node.binding_count},
+              VK_NULL_HANDLE,
+              buffer_info);
           timeline::ScopedEvent tl_push_write(
               timeline::Kind::DescUpdate,
               timeline::SubKind::DescWrite,
@@ -1927,8 +1892,8 @@ void CommandEncoder::emit_pending() {
               VK_PIPELINE_BIND_POINT_COMPUTE,
               pipeline_layout,
               0,
-              node.binding_count,
-              writes.data());
+              1,
+              &write);
         } else {
           dt.CmdBindDescriptorSets(
               cmd_,
@@ -3025,7 +2990,7 @@ bool CommandEncoder::replay(
     const Capture& cap,
     const std::vector<array>& inputs) {
   std::lock_guard<std::recursive_mutex> op_lk(op_mutex_);
-  static const bool replay_dbg = std::getenv("MLX_OMARCHY_REPLAY_DEBUG");
+  static const bool replay_dbg = omarchy::env_str("MLX_OMARCHY_REPLAY_DEBUG");
   if (replay_dbg) {
     std::fprintf(
         stderr,
@@ -3359,7 +3324,6 @@ bool CommandEncoder::replay(
   auto& compute = device_.compute();
   const bool push_desc = compute.push_descriptors();
   std::array<VkDescriptorBufferInfo, kComputeBindingBudget> buffer_info;
-  std::array<VkWriteDescriptorSet, kComputeBindingBudget> writes;
   for (auto& node : nodes) {
     if (node.kind == PendingNode::Kind::Dispatch) {
       add_batch_work(
@@ -3377,24 +3341,11 @@ bool CommandEncoder::replay(
       }
       if (!push_desc) {
         node.descriptor_set = acquire_descriptor_set(compute);
-        for (uint32_t b = 0; b < node.binding_count; ++b) {
-          buffer_info[b] = {node.bindings[b].buffer,
-                            node.bindings[b].offset,
-                            node.bindings[b].range};
-          writes[b] = VkWriteDescriptorSet{
-              VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-              nullptr,
-              node.descriptor_set,
-              b,
-              0,
-              1,
-              VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-              nullptr,
-              &buffer_info[b],
-              nullptr};
-        }
-        dt.UpdateDescriptorSets(
-            device_.handle(), node.binding_count, writes.data(), 0, nullptr);
+        const auto write = storage_buffer_write(
+            {node.bindings.data(), node.binding_count},
+            node.descriptor_set,
+            buffer_info);
+        dt.UpdateDescriptorSets(device_.handle(), 1, &write, 0, nullptr);
       }
     } else {
       if (auto* vb = omarchy::allocator().note_buffer_handle(node.src)) {

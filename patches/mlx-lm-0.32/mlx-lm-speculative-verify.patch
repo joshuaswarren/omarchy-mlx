@@ -126,7 +126,7 @@
  
      Yields:
          Tuple[mx.array, mx.array, bool]: One token, a vector of log probabilities,
-@@ -744,20 +820,26 @@
+@@ -744,20 +820,32 @@
  
      y = prompt.astype(mx.uint32)
      prev_tokens = None
@@ -156,10 +156,16 @@
 +    # MLX_OMARCHY_SPEC_ADAPT=0 restores the fixed num_draft_tokens behaviour.
 +    accept_ema = 1.0
 +    spec_adapt = (not lookup) and os.environ.get("MLX_OMARCHY_SPEC_ADAPT", "1") != "0"
++    # mlx-omarchy verify band snap (Workbook #179): optional, opt-in via
++    # MLX_OMARCHY_SPEC_BAND. Absent omarchy_mlx the count is unchanged.
++    try:
++        from omarchy_mlx.spec_band import snap_num_draft as _spec_band_snap
++    except ImportError:
++        _spec_band_snap = None
  
      sampler = sampler or greedy_sampler
  
-@@ -808,13 +890,24 @@
+@@ -808,13 +896,24 @@
              mx.clear_cache()
          return y
  
@@ -186,7 +192,7 @@
          ys = []
          for _ in range(num_draft):
              y, _ = _step(draft_model, draft_cache, y)
-@@ -823,24 +916,61 @@
+@@ -823,24 +922,68 @@
          return mx.concatenate(ys)
  
      with mx.stream(stream):
@@ -234,6 +240,13 @@
 +                    num_draft = len(draft_list)
 +                if spec_adapt and num_draft > 0:
 +                    num_draft = max(1, min(num_draft, int(math.ceil(num_draft_tokens * accept_ema))))
++                if _spec_band_snap is not None and not lookup:
++                    num_draft = _spec_band_snap(
++                        num_draft,
++                        num_draft_tokens
++                        if max_tokens < 0
++                        else min(num_draft_tokens, max_tokens - ntoks),
++                    )
 +                model_snap = None if model_trim or num_draft == 0 else _omarchy_snapshot(model_cache)
 +                draft_snap = None if draft_trim or num_draft == 0 else _omarchy_snapshot(draft_cache)
 +                draft_in = draft_y
@@ -252,7 +265,7 @@
                  draft_tokens = draft_tokens.tolist()
                  tokens = tokens.tolist()
                  n = 0
-@@ -850,32 +980,61 @@
+@@ -850,32 +993,61 @@
                          break
                      n += 1
                      ntoks += 1
@@ -317,7 +330,7 @@
  
  
  def stream_generate(
-@@ -928,7 +1087,19 @@
+@@ -928,7 +1100,19 @@
  
      kwargs["max_tokens"] = max_tokens
  

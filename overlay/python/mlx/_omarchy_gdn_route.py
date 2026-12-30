@@ -1,23 +1,36 @@
+# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+# SPDX-License-Identifier: MIT
 """Route pip mlx-lm's gated_delta_update to the fused backend primitive.
 
-pip-installed mlx-lm <= 0.31.3 gates its fused path on
-``mx.metal.is_available()``. That is False on this backend, so the model
-falls into ``gated_delta_ops``: a per-token Python loop over T with an
-f32 state (~135k GPU dispatches per 512-token prefill on Qwen3.5-2B -
-small f32 elementwise ops bracketed by CastBF16F32/CastF32BF16 pairs).
-mlx-lm 94cdcae / PyPI 0.32.0 calls ``mx.fast.gated_delta_update``
-natively and needs no shim.
+Stock pip-installed ``mlx-lm`` fails to reach the fused Vulkan gated-delta
+decode path across all three release lines:
 
-``mlx.core`` imports this module at init. When
-``mlx_lm.models.gated_delta`` later loads, a meta_path hook wraps its
-``gated_delta_update`` so the inference call reaches the same
-``mx.fast.gated_delta_update`` / ``mx.fast.gated_delta_update_raw``
-bindings the vendored serve patches (``mlx-lm-gated-delta-fast-route*``,
-``mlx-lm-gated-delta-raw``) select. No mlx-lm file is modified.
+- ``<= 0.31.3`` and ``0.32.x`` gate ``gated_delta_kernel`` on
+  ``mx.metal.is_available()``, which is ``False`` on this backend, so all
+  GDN layers fall into pure-Python ``gated_delta_ops``.
+- ``0.32.x`` adds keyword-only ``lower_bound`` and ``allow_neg_eigval``
+  parameters to ``gated_delta_update``.
+- Post-refactor ``mlx-lm`` (``ba37bdb7`` / ``0.33+``, which ships
+  ``qwen4_exp``) moves ``gated_delta_update`` from
+  ``mlx_lm.models.gated_delta`` to ``mlx_lm.layers.recurrent``.
+- Stock ``mx.fast.gated_delta_update`` calls use the scan for precomputed
+  float32 gates at ``T == 1``. The raw route also avoids the gate graphs
+  and enables ``GdnEagerConvFold``.
 
-Kill switch: ``MLX_OMARCHY_NO_GDN_ROUTE=1`` leaves the module unwrapped.
+``mlx.core`` imports this module at init. When ``mlx_lm.models.gated_delta``
+or ``mlx_lm.layers.recurrent`` loads, a ``meta_path`` hook wraps
+``gated_delta_update`` so standard inference calls reach
+``mx.fast.gated_delta_update_raw`` (decode, without tracing dead ``beta``
+or ``g`` graphs) and ``mx.fast.gated_delta_update`` (prefill, repeating
+``q``/``k`` when ``Hk != Hv``). Modules already patched to call
+``gated_delta_update_raw`` are left untouched. No ``mlx-lm`` file on disk
+is modified.
+
+Kill switch: ``MLX_OMARCHY_NO_GDN_ROUTE=1`` leaves gated-delta modules
+unwrapped.
 """
 
+import contextlib
 import importlib
 import importlib.abc
 import importlib.machinery
@@ -25,69 +38,160 @@ import inspect
 import os
 import sys
 
-_TARGET = "mlx_lm.models.gated_delta"
+_TARGETS = (
+    "mlx_lm.models.gated_delta",
+    "mlx_lm.layers.recurrent",
+)
 
 
 def _disabled():
     return os.environ.get("MLX_OMARCHY_NO_GDN_ROUTE") == "1"
 
 
+def _resolve_compute_g(module, orig):
+    fn = getattr(module, "compute_g", None)
+    if fn is not None:
+        return fn
+    orig_mod = sys.modules.get(getattr(orig, "__module__", ""))
+    if orig_mod is not None:
+        return getattr(orig_mod, "compute_g", None)
+    return None
+
+
 def _wrap(module):
     orig = getattr(module, "gated_delta_update", None)
     if orig is None or getattr(orig, "_omarchy_route", None) is not None:
         return
-    if not hasattr(module, "compute_g"):
+    compute_g = _resolve_compute_g(module, orig)
+    if compute_g is None:
         return
-    # The 0.32 API line calls mx.fast.gated_delta_update natively.
-    # getsource raises OSError/TypeError when the loader cannot provide
-    # source (namespace package, .pyc-only install); the module is then
-    # left untouched rather than turning a successful import into an
-    # exception.
+    # Leave already-patched modules (calling gated_delta_update_raw) and
+    # sourceless (.pyc-only / namespace) installs untouched so an import
+    # never turns into an exception or double-wraps a patched venv.
     try:
-        if "mx.fast.gated_delta_update" in inspect.getsource(module):
-            return
+        src = inspect.getsource(module)
     except (OSError, TypeError):
         return
+    if "gated_delta_update_raw" in src:
+        return
+
+    try:
+        orig_params = inspect.signature(orig).parameters
+    except (TypeError, ValueError):
+        orig_params = {}
+    has_varkw = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in orig_params.values()
+    )
+    accepts_lower_bound = has_varkw or "lower_bound" in orig_params
+    accepts_allow_neg = has_varkw or "allow_neg_eigval" in orig_params
+
     import mlx.core as mx
 
-    def routed(q, k, v, a, b, A_log, dt_bias, state=None, mask=None,
-               use_kernel=True, *rest, **kw):
+    def _call_orig(
+        q,
+        k,
+        v,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        state,
+        mask,
+        use_kernel,
+        lower_bound,
+        allow_neg_eigval,
+        kw,
+    ):
+        call_kw = dict(kw)
+        if lower_bound is not None or accepts_lower_bound:
+            call_kw["lower_bound"] = lower_bound
+        if allow_neg_eigval or accepts_allow_neg:
+            call_kw["allow_neg_eigval"] = allow_neg_eigval
+        return orig(
+            q,
+            k,
+            v,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state=state,
+            mask=mask,
+            use_kernel=use_kernel,
+            **call_kw,
+        )
+
+    def routed(
+        q,
+        k,
+        v,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        state=None,
+        mask=None,
+        use_kernel=True,
+        *,
+        lower_bound=None,
+        allow_neg_eigval=False,
+        **kw,
+    ):
         routable = (
             use_kernel
-            and not rest
+            and lower_bound is None
+            and not allow_neg_eigval
             and not kw
             and not _disabled()
             and hasattr(mx.fast, "gated_delta_update")
-            and mx.default_device() == mx.gpu)
+            and mx.default_device() == mx.gpu
+        )
         if not routable:
-            return orig(
-                q, k, v, a, b, A_log, dt_bias,
-                state=state, mask=mask, use_kernel=use_kernel,
-                *rest, **kw)
-        # Same routing as the vendored patch trio, in the same order:
-        # beta/g and the float32 state come first so a state=None call
-        # (one-token prompt) still enters the raw route with an f32
-        # state like the patched file does; prefill at Hk != Hv repeats
-        # q/k in Python (the fused kernel needs Hk == Hv); decode uses
-        # the raw route, which expands inside the backend.
-        beta = mx.sigmoid(b)
-        g = module.compute_g(A_log, a, dt_bias)
+            return _call_orig(
+                q,
+                k,
+                v,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                state,
+                mask,
+                use_kernel,
+                lower_bound,
+                allow_neg_eigval,
+                kw,
+            )
+        # Allocate float32 recurrent state when state is None so one-token
+        # prompts still enter gated_delta_update_raw with an f32 state.
         if state is None:
             state = mx.zeros(
                 (q.shape[0], v.shape[-2], v.shape[-1], q.shape[-1]),
-                dtype=mx.float32)
+                dtype=mx.float32,
+            )
+        if q.shape[1] == 1 and hasattr(mx.fast, "gated_delta_update_raw"):
+            out, st = mx.fast.gated_delta_update_raw(
+                q, k, v, a, b, A_log, dt_bias, state, mask
+            )
+            return out, st
+        beta = mx.sigmoid(b)
+        g = compute_g(A_log, a, dt_bias)
         Hk, Hv = q.shape[-2], v.shape[-2]
         if Hv != Hk and q.shape[1] > 1:
             q = mx.repeat(q, Hv // Hk, -2)
             k = mx.repeat(k, Hv // Hk, -2)
-        if q.shape[1] == 1 and hasattr(mx.fast, "gated_delta_update_raw"):
-            return mx.fast.gated_delta_update_raw(
-                q, k, v, a, b, A_log, dt_bias, state, mask)
         out, st = mx.fast.gated_delta_update(q, k, v, g, beta, state, mask)
         return out, st
 
     routed._omarchy_route = orig
     module.gated_delta_update = routed
+    for mod_name, mod in list(sys.modules.items()):
+        if (
+            mod is not None
+            and mod_name.startswith("mlx_lm.")
+            and getattr(mod, "gated_delta_update", None) is orig
+        ):
+            mod.gated_delta_update = routed
 
 
 class _Loader(importlib.abc.Loader):
@@ -108,10 +212,12 @@ class _Loader(importlib.abc.Loader):
 
 
 class _Finder(importlib.abc.MetaPathFinder):
+    _omarchy_finder_key = __name__
+
     # Installed ahead of PathFinder: it resolves the real spec, then
     # wraps the loader so the patch lands right after exec_module.
     def find_spec(self, fullname, path=None, target=None):
-        if fullname != _TARGET:
+        if fullname not in _TARGETS:
             return None
         spec = importlib.machinery.PathFinder.find_spec(fullname, path)
         if spec is None or spec.loader is None:
@@ -125,14 +231,21 @@ class _Finder(importlib.abc.MetaPathFinder):
 def _install():
     if _disabled():
         return
-    loaded = sys.modules.get(_TARGET)
-    if loaded is not None:
-        _wrap(loaded)
-        return
-    for finder in sys.meta_path:
-        if type(finder) is _Finder:
-            return
+    for target in _TARGETS:
+        loaded = sys.modules.get(target)
+        if loaded is not None:
+            _wrap(loaded)
+    sys.meta_path[:] = [
+        f
+        for f in sys.meta_path
+        if getattr(f, "_omarchy_finder_key", None) != __name__
+    ]
     sys.meta_path.insert(0, _Finder())
 
 
 _install()
+
+# Install companion stock mlx-lm Qwen4 routes (fail-open so minimal stub
+# test trees that stage only _omarchy_gdn_route.py stay self-contained).
+with contextlib.suppress(ImportError):
+    from . import _omarchy_qwen4_route  # noqa: F401

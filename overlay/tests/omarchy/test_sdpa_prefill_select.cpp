@@ -169,6 +169,20 @@ int main() {
     return 13;
   }
 
+  // --- sdpa_causal_flash_plain_kv_requested ---
+  // Unset selects the plain-indexing twins on the measured part only; "1"
+  // forces them, any other set value kills them.
+  if (!sdpa_causal_flash_plain_kv_requested(nullptr, "Apple M1 (G13G B1)") ||
+      sdpa_causal_flash_plain_kv_requested(nullptr, "Apple M1 Max (G13C C0)") ||
+      sdpa_causal_flash_plain_kv_requested(nullptr, "Apple M2 Max (G14C B1)") ||
+      sdpa_causal_flash_plain_kv_requested(nullptr, "Apple M4 Pro (G16S B1)") ||
+      sdpa_causal_flash_plain_kv_requested(nullptr, nullptr) ||
+      !sdpa_causal_flash_plain_kv_requested("1", "Apple M1 Max (G13C C0)") ||
+      sdpa_causal_flash_plain_kv_requested("0", "Apple M1 (G13G B1)") ||
+      sdpa_causal_flash_plain_kv_requested("", "Apple M1 (G13G B1)")) {
+    return 31;
+  }
+
   // --- sdpa_mask_flash_requested ---
   // "1" forces the boolean-mask flash route on and "0" off, whatever the
   // part, the causal-flash kill switch or the Steel selection.

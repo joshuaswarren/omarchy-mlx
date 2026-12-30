@@ -2,7 +2,7 @@ diff --git a/mlx/fast.cpp b/mlx/fast.cpp
 index df290df..bb92ba3 100644
 --- a/mlx/fast.cpp
 +++ b/mlx/fast.cpp
-@@ -2104,6 +2104,82 @@ array scaled_dot_product_attention(
+@@ -2104,6 +2104,95 @@ array scaled_dot_product_attention(
    return fallback(std::move(inputs))[0];
  }
  
@@ -23,10 +23,12 @@ index df290df..bb92ba3 100644
 +    }
 +  }
 +  const int kv_heads = tail_keys.shape(1);
++  const int batch = queries.shape(0);
++  const int prefix_batch = prefix_keys.shape(0);
 +  if (kv_heads == 0 || queries.shape(1) % kv_heads != 0 ||
-+      queries.shape(0) != tail_keys.shape(0) ||
-+      prefix_keys.shape(0) != tail_keys.shape(0) ||
-+      prefix_values.shape(0) != tail_keys.shape(0) ||
++      batch != tail_keys.shape(0) ||
++      (prefix_batch != 1 && prefix_batch != batch) ||
++      prefix_values.shape(0) != prefix_batch ||
 +      prefix_keys.shape(1) != kv_heads ||
 +      prefix_values.shape(1) != kv_heads ||
 +      tail_values.shape(1) != kv_heads ||
@@ -52,8 +54,19 @@ index df290df..bb92ba3 100644
 +    return std::vector<array>{scaled_dot_product_attention(
 +        in[0], k, v, scale, "", std::nullopt, std::nullopt, false, stream)};
 +  };
-+  std::vector<array> inputs{
-+      queries, tail_keys, tail_values, prefix_keys, prefix_values};
++  auto broadcast_prefix = [batch, stream](const array& x) {
++    if (x.shape(0) == batch) {
++      return x;
++    }
++    auto shape = x.shape();
++    shape[0] = batch;
++    return broadcast_to(x, shape, stream);
++  };
++  std::vector<array> inputs{queries,
++                            tail_keys,
++                            tail_values,
++                            broadcast_prefix(prefix_keys),
++                            broadcast_prefix(prefix_values)};
 +  if (stream.device == Device::cpu ||
 +      ScaledDotProductAttention::use_fallback(
 +          queries,
@@ -85,7 +98,7 @@ index df290df..bb92ba3 100644
  std::vector<array> ScaledDotProductAttention::vjp(
      const std::vector<array>& primals,
      const std::vector<array>& cotangents,
-@@ -2159,7 +2235,8 @@ bool ScaledDotProductAttention::is_equivalent(const Primitive& other) const {
+@@ -2159,7 +2248,8 @@ bool ScaledDotProductAttention::is_equivalent(const Primitive& other) const {
        has_sinks_ == a_other.has_sinks_ &&
        window_size_ == a_other.window_size_ &&
        output_logsumexp_ == a_other.output_logsumexp_ &&
@@ -105,10 +118,10 @@ index 40ebd30..dbee1ee 100644
  
 +// Decode attention over a K/V cache kept as two segments: the logical
 +// key/value rows are [prefix ; tail] along axis 2, with the prefix arrays
-+// shared read-only between turns and only the tail written. Equivalent to
-+// scaled_dot_product_attention(q, concat(pk, tk), concat(pv, tv), scale);
-+// the omarchy backend merges the two segments in the split-K scratch and
-+// never materializes the concat, other streams compose exactly that.
++// shared read-only between turns and only the tail written. The prefix batch
++// may be 1 (shared by all query rows) or equal the query/tail batch. Equivalent
++// to single-segment attention after broadcasting and concatenating the K/V.
++// Eligible Omarchy decode routes merge split-K partials without a concat.
 +MLX_API array scaled_dot_product_attention_two_segment(
 +    const array& queries,
 +    const array& prefix_keys,

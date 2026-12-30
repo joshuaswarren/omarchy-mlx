@@ -61,7 +61,7 @@ resolve_release() {
 fetch_patch_assets() {
   curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/scripts/apply-mlx-lm-patches.sh" \
     -o "$PREFIX/apply-mlx-lm-patches.sh"
-  mkdir -p "$PREFIX/patches" "$PREFIX/patches/mlx-lm-0.32" "$PREFIX/scripts"
+  mkdir -p "$PREFIX/patches" "$PREFIX/patches/mlx-lm-0.32" "$PREFIX/scripts" "$PREFIX/omarchy_mlx"
   local p s
   # Each patch lives at exactly one of the two paths; probing both 404s by
   # design. -s without -S keeps the probe quiet (a missing file is the
@@ -88,6 +88,11 @@ fetch_patch_assets() {
   # call, and fetching one of those fails the install on a tag that does not
   # ship it.
   for s in $(grep -oE '\$ROOT/scripts/[a-z0-9_.-]+' "$PREFIX/apply-mlx-lm-patches.sh" \
+               | sed 's|^\$ROOT/||' | sort -u); do
+    curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/$s" -o "$PREFIX/$s"
+  done
+  # Model modules copied by the installer, not imported or run during fetch.
+  for s in $(grep -oE '\$ROOT/omarchy_mlx/[a-z0-9_.-]+' "$PREFIX/apply-mlx-lm-patches.sh" \
                | sed 's|^\$ROOT/||' | sort -u); do
     curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/$s" -o "$PREFIX/$s"
   done
@@ -706,6 +711,7 @@ install_system() {
     cp -a "$serve_src/$pkg/." "$site_dir/$pkg/"
   done
   cp "$ROOT/serve/mlx_omarchy_paths.py" "$site_dir/mlx_omarchy_paths.py"
+  install -Dm644 "$ROOT/omarchy_mlx/managed_batch.py" "$site_dir/omarchy_mlx/managed_batch.py"
   # Stamp the serve copies so _mlxlm_server can refuse a mismatched wheel both
   # at staging time and after a later wheel-only upgrade:
   # - From a git checkout: use git HEAD (so staging a checkout against a wheel
@@ -1165,7 +1171,7 @@ curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/serve/mlx_omarchy_p
   -o "$PREFIX/mlx_omarchy_paths.py"
 SERVE_PKG="$PREFIX/mlx_omarchy_serve"
 mkdir -p "$SERVE_PKG"
-for serve_file in __init__.py catalog.py budget.py perf_placement.py w8a8_prefill.py export_fit_table.py __main__.py _mlxlm_server.py catalog.json; do
+for serve_file in __init__.py catalog.py budget.py thermal.py warm_cache.py vram_kv.py perf_placement.py w8a8_prefill.py export_fit_table.py __main__.py _mlxlm_server.py catalog.json; do
   if in_tag_tree "serve/mlx_omarchy_serve/$serve_file"; then
     curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/serve/mlx_omarchy_serve/$serve_file" \
       -o "$SERVE_PKG/$serve_file"
@@ -1174,6 +1180,12 @@ for serve_file in __init__.py catalog.py budget.py perf_placement.py w8a8_prefil
     note_tag_skip "serve/mlx_omarchy_serve/$serve_file"
   fi
 done
+if in_tag_tree "omarchy_mlx/managed_batch.py"; then
+  mkdir -p "$PREFIX/omarchy_mlx"
+  curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/omarchy_mlx/managed_batch.py" \
+    -o "$PREFIX/omarchy_mlx/managed_batch.py"
+fi
+
 # Laya typed-decisions server (serve/mlx_omarchy_laya/), same release tag;
 # its catalog entries route to it via serve.backend == "module".
 LAYA_PKG="$PREFIX/mlx_omarchy_laya"

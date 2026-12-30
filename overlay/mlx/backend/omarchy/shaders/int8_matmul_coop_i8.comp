@@ -25,8 +25,8 @@
 // same op sequence as every other route.
 //
 // The SwiGLU variant is NOT routed here yet (flags bit0 falls back to
-// the tiled kernel); this route is opt-in via MLX_OMARCHY_INT8_COOP_I8=1
-// while the parity and perf rows run on hardware.
+// the tiled kernel); this route is default-on on BMG (the measured part)
+// and MLX_OMARCHY_INT8_COOP_I8=1/=2 picks an arm elsewhere ("0" kills it).
 //
 // Push-constant routing matches the tiled kernel: shape[0..2] carry the
 // XS / WS / B element offsets; shape[3] is unused (0) and the shader

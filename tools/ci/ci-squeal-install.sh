@@ -18,5 +18,13 @@ tar -xzf "$work/squeal.tar.gz" -C "$work"
 
 squeal_dir="$work/squeal-squeal-v0.1.812"
 node "$squeal_dir/plugins/claude-code/dist/cli/squeal.mjs" --version | grep -Fx "0.1.812"
+
+# Squeal gives each pytest run a temp dir with a random name in <git dir>/squeal.
+# While .git is inside the checkout, a Python script that a test starts from
+# tmp_path counts as a project file with a new name on every run: Squeal runs
+# that test file three times, records no result, and the group has no verdict.
+# With the git dir outside the checkout those reads are not project inputs.
+git init -q --separate-git-dir "$work/git"
+
 echo "SQUEAL_DIR=$squeal_dir" >> "$GITHUB_ENV"
 echo "SQUEAL_CLI=$squeal_dir/plugins/claude-code/dist/cli/squeal.mjs" >> "$GITHUB_ENV"

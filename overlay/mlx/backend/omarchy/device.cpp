@@ -62,7 +62,7 @@ constexpr uint32_t kVulkan13 = VK_API_VERSION_1_3;
 // "off"/"default"/"0" keeps the unchained queue. Anything else keeps the
 // default. Returns nullopt when no priority should be requested.
 std::optional<VkQueueGlobalPriorityEXT> requested_global_priority() {
-  const char* e = std::getenv("MLX_OMARCHY_QUEUE_PRIORITY");
+  const char* e = omarchy::env_str("MLX_OMARCHY_QUEUE_PRIORITY");
   if (e == nullptr) {
     return VK_QUEUE_GLOBAL_PRIORITY_LOW_EXT;
   }
@@ -276,7 +276,7 @@ HoneykrispIcdSelection configure_honeykrisp_icd() {
   const std::vector<std::string> candidates = system_icd_candidates();
   const char* driver_files = std::getenv("VK_DRIVER_FILES");
   const char* icd_filenames = std::getenv("VK_ICD_FILENAMES");
-  const char* foreign_allowed = std::getenv("MLX_OMARCHY_FOREIGN_ICD");
+  const char* foreign_allowed = omarchy::env_str("MLX_OMARCHY_FOREIGN_ICD");
   HoneykrispIcdSelection selection;
   if (driver_files != nullptr && driver_files[0] != '\0') {
     selection =
@@ -310,7 +310,7 @@ void resolve_expected_sha_policy(
     const HoneykrispIcdSelection& selection,
     std::string& expected_sha,
     std::string& expected_sha_source) {
-  const char* env_sha = std::getenv("MLX_OMARCHY_EXPECTED_HK_SHA");
+  const char* env_sha = omarchy::env_str("MLX_OMARCHY_EXPECTED_HK_SHA");
   if (env_sha != nullptr && env_sha[0] != '\0') {
     expected_sha = env_sha;
     expected_sha_source = "env";
@@ -463,7 +463,7 @@ struct Runtime {
       }
       instance = VK_NULL_HANDLE;
     }
-    if (const char* out_path = std::getenv("MLX_OMARCHY_TEST_TEARDOWN_OUT");
+    if (const char* out_path = omarchy::env_str("MLX_OMARCHY_TEST_TEARDOWN_OUT");
         out_path != nullptr && out_path[0] != '\0') {
       if (FILE* f = std::fopen(out_path, "w")) {
         std::fprintf(
@@ -518,6 +518,7 @@ CapabilityReport collect_capabilities(
     const VkPhysicalDevice16BitStorageFeatures& f16,
     const VkPhysicalDeviceMemoryPriorityFeaturesEXT& mp,
     const VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT& pl,
+    const VkPhysicalDeviceVariablePointersFeatures& vp,
     const VkPhysicalDeviceMaintenance3Properties& m3,
     const VkPhysicalDeviceMaintenance4Properties& m4,
     const VkPhysicalDeviceSubgroupProperties& subgroup) {
@@ -595,6 +596,10 @@ CapabilityReport collect_capabilities(
   caps.shader_int64 = feats2.features.shaderInt64 == VK_TRUE;
   info.max_image_dimension_2d = limits.maxImageDimension2D;
   caps.storage_buffer_16bit_access = f16.storageBuffer16BitAccess == VK_TRUE;
+  caps.storage_buffer_8bit_access = f12.storageBuffer8BitAccess == VK_TRUE;
+  caps.variable_pointers = vp.variablePointers == VK_TRUE;
+  caps.variable_pointers_storage_buffer =
+      vp.variablePointersStorageBuffer == VK_TRUE;
 
   caps.max_allocation_size = m3.maxMemoryAllocationSize;
   caps.max_buffer_size = m4.maxBufferSize;
@@ -642,6 +647,7 @@ CapabilityReport collect_capabilities(
   caps.cooperative_matrix_s8_m8n16k32 = false;
   bool has_coopmat_ext = false;
   bool has_shader_core_props2 = false;
+  bool has_pci_bus_info = false;
 #ifdef OMARCHY_BF16_CMAT
   bool has_bf16_ext = false;
 #endif
@@ -690,6 +696,10 @@ CapabilityReport collect_capabilities(
                 e.extensionName,
                 VK_AMD_SHADER_CORE_PROPERTIES_2_EXTENSION_NAME) == 0) {
           has_shader_core_props2 = true;
+        } else if (
+            std::strcmp(e.extensionName, VK_EXT_PCI_BUS_INFO_EXTENSION_NAME) ==
+            0) {
+          has_pci_bus_info = true;
 #ifdef OMARCHY_BF16_CMAT
         } else if (
             std::strcmp(e.extensionName, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME) ==
@@ -699,6 +709,19 @@ CapabilityReport collect_capabilities(
         }
       }
     }
+  }
+  if (has_pci_bus_info) {
+    VkPhysicalDevicePCIBusInfoPropertiesEXT pci{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PCI_BUS_INFO_PROPERTIES_EXT};
+    VkPhysicalDeviceProperties2 query{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+    query.pNext = &pci;
+    it.GetPhysicalDeviceProperties2(pd, &query);
+    char bus[36];
+    std::snprintf(
+        bus, sizeof(bus), "%04x:%02x:%02x.%x",
+        pci.pciDomain, pci.pciBus, pci.pciDevice, pci.pciFunction);
+    caps.pci_bus = bus;
   }
   if (has_shader_core_props2) {
     VkPhysicalDeviceShaderCoreProperties2AMD core_props2{
@@ -1053,6 +1076,8 @@ bool Runtime::init_impl() {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PRIORITY_FEATURES_EXT};
     VkPhysicalDevicePageableDeviceLocalMemoryFeaturesEXT pl{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PAGEABLE_DEVICE_LOCAL_MEMORY_FEATURES_EXT};
+    VkPhysicalDeviceVariablePointersFeatures vp{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES};
     VkPhysicalDeviceFeatures2 feats2{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f16.pNext = &f12;
@@ -1061,6 +1086,7 @@ bool Runtime::init_impl() {
     fa.pNext = &cm;
     cm.pNext = &mp;
     mp.pNext = &pl;
+    pl.pNext = &vp;
     feats2.pNext = &f16;
     it.GetPhysicalDeviceFeatures2(pd, &feats2);
 
@@ -1108,6 +1134,7 @@ bool Runtime::init_impl() {
         f16,
         mp,
         pl,
+        vp,
         m3,
         m4,
         subgroup);
@@ -1178,6 +1205,8 @@ bool Runtime::init_impl() {
                   32ull * p13.maxComputeWorkgroupSubgroups,
                   info.caps.max_compute_work_group_invocations))
             : 0u;
+    info.caps.subgroup_size_fixed_32 = info.caps.subgroup_size == 32u &&
+        p13.minSubgroupSize == 32u && p13.maxSubgroupSize == 32u;
     // 64-lane admission: the one-subgroup 16x16x16 coopmat builds run a
     // 64-wide wave, so a device whose native subgroup is narrower needs a
     // legal requiredSubgroupSize = 64 pin for the whole workgroup.
@@ -1765,12 +1794,15 @@ Device::Device(uint32_t physical_device_index) {
   enabled12.shaderSubgroupExtendedTypes =
       hw.shader_subgroup_extended_types ? VK_TRUE : VK_FALSE;
   // Int8 shader capability is consumed by the 16x16x16 and 8x16x32
-  // s8->s32 cooperative-matrix shaders; request it only when one of
-  // those shapes is present.
-  enabled12.shaderInt8 = (hw.cooperative_matrix_s8_16 ||
-                          hw.cooperative_matrix_s8_m8n16k32)
-                             ? VK_TRUE
-                             : VK_FALSE;
+  // s8->s32 cooperative-matrix shaders and by m2v AOT modules that
+  // declare OpCapability Int8; enable it wherever the hardware offers it.
+  enabled12.shaderInt8 = hw.shader_int8 ? VK_TRUE : VK_FALSE;
+  // Shipped m2v AOT modules bind 8-bit storage buffers and declare
+  // OpCapability VariablePointers/VariablePointersStorageBuffer; a
+  // module using a capability without its device feature is outside
+  // what Vulkan defines even on drivers that tolerate it (#2763).
+  enabled12.storageBuffer8BitAccess =
+      hw.storage_buffer_8bit_access ? VK_TRUE : VK_FALSE;
   VkPhysicalDeviceVulkan13Features enabled13{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   enabled13.subgroupSizeControl =
@@ -1781,9 +1813,17 @@ Device::Device(uint32_t physical_device_index) {
   enabled2.features.shaderInt64 = hw.shader_int64 ? VK_TRUE : VK_FALSE;
   const bool sparse = info.sparse_queue_family != VK_QUEUE_FAMILY_IGNORED;
   enabled2.features.sparseBinding = sparse ? VK_TRUE : VK_FALSE;
+  // VariablePointers/VariablePointersStorageBuffer are Vulkan 1.1 features,
+  // not VkPhysicalDeviceFeatures members: chain the dedicated struct.
+  VkPhysicalDeviceVariablePointersFeatures enabled_vp{
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VARIABLE_POINTERS_FEATURES};
+  enabled_vp.variablePointers = hw.variable_pointers ? VK_TRUE : VK_FALSE;
+  enabled_vp.variablePointersStorageBuffer =
+      hw.variable_pointers_storage_buffer ? VK_TRUE : VK_FALSE;
   enabled16.pNext = &enabled12;
   enabled12.pNext = &enabled13;
-  enabled13.pNext = &enabled_fa;
+  enabled13.pNext = &enabled_vp;
+  enabled_vp.pNext = &enabled_fa;
   if (hw.cooperative_matrix_f32_8 || hw.cooperative_matrix_bf16 ||
       hw.cooperative_matrix_s8_16 || !hw.cooperative_matrix_shapes.empty()) {
     enabled_fa.pNext = &enabled_cm;
@@ -1917,7 +1957,7 @@ Device::Device(uint32_t physical_device_index) {
   std::vector<const char*> device_exts = device_extension_names(
       ext_in,
       qci.pNext != nullptr,
-      std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr);
+      omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr);
   if (!device_exts.empty()) {
     dci.enabledExtensionCount = static_cast<uint32_t>(device_exts.size());
     dci.ppEnabledExtensionNames = device_exts.data();
@@ -1935,7 +1975,7 @@ Device::Device(uint32_t physical_device_index) {
     device_exts = device_extension_names(
         ext_in,
         false,
-        std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr);
+        omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr);
     if (!device_exts.empty()) {
       dci.enabledExtensionCount = static_cast<uint32_t>(device_exts.size());
       dci.ppEnabledExtensionNames = device_exts.data();
@@ -2076,7 +2116,8 @@ Device::Device(uint32_t physical_device_index) {
       hardware_caps_.subgroup_size_32_admitted,
       hardware_caps_.subgroup_size_64_admitted,
       hardware_caps_.subgroup_size_32_wide_admitted,
-      hardware_caps_.subgroup_size_32_admitted_max_wg);
+      hardware_caps_.subgroup_size_32_admitted_max_wg,
+      hardware_caps_.subgroup_size_fixed_32);
   completions_ = std::make_unique<CompletionDispatcher>(device_, this);
 }
 
@@ -2178,13 +2219,17 @@ Device::TeardownOutcome Device::teardown_vulkan() {
     completions_->shutdown(plan.destroy_completion_semaphore);
     outcome.completion_handles_destroyed = plan.destroy_completion_semaphore;
   }
-  if (plan.destroy_weight_staging && weight_staging_ != VK_NULL_HANDLE) {
-    dt.UnmapMemory(device_, weight_staging_memory_);
-    dt.DestroyBuffer(device_, weight_staging_, nullptr);
-    dt.FreeMemory(device_, weight_staging_memory_, nullptr);
-    weight_staging_ = VK_NULL_HANDLE;
-    weight_staging_memory_ = VK_NULL_HANDLE;
-    weight_staging_data_ = nullptr;
+  if (plan.destroy_weight_staging) {
+    for (uint32_t s = 0; s < 2; ++s) {
+      if (weight_staging_[s] != VK_NULL_HANDLE) {
+        dt.UnmapMemory(device_, weight_staging_memory_[s]);
+        dt.DestroyBuffer(device_, weight_staging_[s], nullptr);
+        dt.FreeMemory(device_, weight_staging_memory_[s], nullptr);
+        weight_staging_[s] = VK_NULL_HANDLE;
+        weight_staging_memory_[s] = VK_NULL_HANDLE;
+        weight_staging_data_[s] = nullptr;
+      }
+    }
   }
   if (auto& page = transfer_state_.pending_texture) {
     if (!plan.destroy_transfer_staging) {
@@ -2282,7 +2327,7 @@ Device::RecoveryResult Device::recover_stalled_submissions(
   // values above the original target, and they must not be stranded.
   const uint64_t reserved_through = completions.last_reserved();
   bool executing = completions.has_active_submission(reserved_through);
-  if (std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+  if (omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
     fprintf(stderr,
             "[rtmod] RECOVER-ENTER tid=%lu target=%llu through=%llu active=%d\n",
             (unsigned long)syscall(SYS_gettid),
@@ -2359,7 +2404,7 @@ Device::RecoveryResult Device::recover_stalled_submissions(
   std::vector<CompletionDispatcher::ResubmitBatch> batches =
       completions.take_resubmit_batches(reserved_through);
   if (batches.empty()) {
-    if (std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+    if (omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
       fprintf(stderr, "[rtmod] RECOVER-FALSE tid=%lu empty-batches\n", (unsigned long)syscall(SYS_gettid));
     }
     // Another waiter's recovery already took the batches (or the
@@ -2496,7 +2541,7 @@ uint64_t submit_max_wall_ns() {
 // 0 disables the warning; default 300 s.
 uint64_t submit_stuck_s() {
   static const uint64_t v = []() {
-    const char* e = std::getenv("MLX_OMARCHY_SUBMIT_STUCK_S");
+    const char* e = omarchy::env_str("MLX_OMARCHY_SUBMIT_STUCK_S");
     if (e == nullptr || *e == '\0') {
       return static_cast<uint64_t>(300);
     }
@@ -2644,7 +2689,7 @@ void wait_for_timeline_progress(
       // submits.
       if (progress && target_value > progress->last_reserved()) {
         if (!foreign_traced &&
-            std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+            omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
           foreign_traced = true;
           fprintf(stderr,
                   "[rtmod] STALL-FOREIGN tid=%lu target=%llu through=%llu (owner"
@@ -2663,7 +2708,7 @@ void wait_for_timeline_progress(
       // buffers whose started event never fires). A successful resubmit
       // restarts the no-progress clock; a refused or exhausted recovery
       // throws exactly as before.
-      if (std::getenv("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
+      if (omarchy::env_str("MLX_OMARCHY_TRACE_DISPATCH") != nullptr) {
         fprintf(stderr,
                 "[rtmod] STALL tid=%lu target=%llu observed=%llu round=%u "
                 "recovery=%d\n",

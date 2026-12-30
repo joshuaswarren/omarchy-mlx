@@ -10,6 +10,8 @@
 #include <cerrno>
 #include "mlx/backend/omarchy/ane/driver_abi.h"
 
+#include "mlx/backend/omarchy/device.h"
+
 #include <libdrm/drm.h>
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -73,7 +75,7 @@ constexpr AbiProfile kAbiProfiles[] = {
 constexpr int kAneDefaultAbi = 1;
 
 const AbiProfile& requested_abi_profile() {
-  const char* value = std::getenv("MLX_OMARCHY_ANE_ABI");
+  const char* value = omarchy::env_str("MLX_OMARCHY_ANE_ABI");
   if (value == nullptr || value[0] == '\0') {
     return kAbiProfiles[kAneDefaultAbi - 1];
   }
