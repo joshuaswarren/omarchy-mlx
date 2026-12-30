@@ -32,10 +32,13 @@ import os
 import subprocess
 import threading
 from collections import Counter
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass
 
 DEVICE_INDEX_ENV = "MLX_OMARCHY_DEVICE_INDEX"
+# SandRunes reports discrete per-card levels, not the host's 0..1 SoC pressure.
+SAFE_THROTTLE_LEVEL = 1
 # VKX_CHECK (overlay/mlx/backend/omarchy/vulkan.h) reports a lost device as
 # "[omarchy] <call> failed with VK_ERROR_DEVICE_LOST", a std::runtime_error.
 _DEVICE_LOST_MARKER = "VK_ERROR_DEVICE_LOST"
@@ -190,9 +193,14 @@ class DevicePool:
     turns one picklable request into one picklable response. A worker that
     reports a lost device, exits, or cannot start is evicted and its request
     is retried on a surviving device.
+
+    For submissions with throttle reports, ``emit(event)`` receives the
+    selected MLX index and the slot's readings before each dispatch attempt,
+    including failover. This reports placement, not completion. Without a
+    sink these events go to the pool's INFO log.
     """
 
-    def __init__(self, target, devices=None):
+    def __init__(self, target, devices=None, *, emit: Callable[[dict], None] | None = None):
         devices = list(enumerate_devices() if devices is None else devices)
         if not devices:
             raise RuntimeError("[device-pool] no supported GPU device found.")
@@ -200,6 +208,7 @@ class DevicePool:
         members = [(d, "serve") for d in egpus or devices]
         members += [(d, "failover") for d in devices if d.kind == "internal"] if egpus else []
         self._target = target
+        self._emit = emit
         self._mp = multiprocessing.get_context("spawn")
         # shortcut: an evicted device stays out for this pool's lifetime;
         # recreate the pool to re-enumerate (mx caches the device list per process).
@@ -226,16 +235,30 @@ class DevicePool:
             return tuple(w.device for w in self._workers
                          if w.process is not None and w.process.is_alive())
 
-    def submit(self, request, *, priority: int = 0) -> Future:
-        """Positive priority prefers the eGPU with most free VRAM, then lowest
-        GPU load. Priority affects placement only, not worker queue order."""
+    def submit(self, request, *, priority: int = 0,
+               throttle_levels: Mapping[int, int | None] | None = None) -> Future:
+        """Admit a SandRunes slot with the current eGPU throttle levels, keyed
+        by PoolDevice.index. If any level exceeds SAFE_THROTTLE_LEVEL, only
+        the coolest reporting eGPUs compete. Missing readings are not zero.
+
+        Positive priority prefers free VRAM, then lowest GPU load, among the
+        eligible devices. Priority affects placement only, not queue order.
+        """
         # shortcut: one thread per request, no backpressure; move to a bounded
         # executor if submit() is ever driven from a hot loop.
         with self._mu:
             if self._closed:
                 raise RuntimeError("[device-pool] the pool is closed.")
+        # Snapshot the caller's reports before dispatch escapes to another thread.
+        levels = None
+        if throttle_levels is not None:
+            levels = {d.index: throttle_levels.get(d.index)
+                      for d in self.live_devices if d.kind == "egpu"}
+            if any(v is not None and (type(v) is not int or v < 0) for v in levels.values()):
+                raise ValueError("eGPU throttle levels must be nonnegative integers or None")
         future = Future()
-        threading.Thread(target=self._run, args=(request, priority, future), daemon=True).start()
+        threading.Thread(target=self._run, args=(request, priority, levels, future),
+                         daemon=True).start()
         return future
 
     def close(self) -> None:
@@ -254,13 +277,14 @@ class DevicePool:
     def __exit__(self, *_):
         self.close()
 
-    def _run(self, request, priority: int, future: Future) -> None:
+    def _run(self, request, priority: int, levels: dict[int, int | None] | None,
+             future: Future) -> None:
         try:
-            future.set_result(self._dispatch(request, priority))
+            future.set_result(self._dispatch(request, priority, levels))
         except Exception as exc:  # noqa: BLE001 - the future carries whatever happened
             future.set_exception(exc)
 
-    def _dispatch(self, request, priority: int):
+    def _dispatch(self, request, priority: int, levels: dict[int, int | None] | None):
         # Run the bounded inventory scan outside the pool lock. _pick rechecks
         # liveness under the lock, including on the one failover attempt.
         ranks = {}
@@ -272,13 +296,27 @@ class DevicePool:
         # loses devices wherever it runs (a bad submit also reports
         # VK_ERROR_DEVICE_LOST, issue #526) must not take the whole pool down.
         for attempt in range(2):
-            worker = self._pick(ranks)
+            worker = self._pick(ranks, levels)
+            if levels is not None:
+                self._emit_admission(worker.device, levels)
             try:
                 return self._attempt(worker, request)
             except _WorkerExit as exc:
                 self._evict(worker, str(exc))
                 if attempt == 1:
                     raise DeviceLost(worker.device) from exc
+
+    def _emit_admission(self, device: PoolDevice, levels: dict[int, int | None]) -> None:
+        # Publish outside the pool lock. A sink cannot change the failover snapshot.
+        event = {"event": "sandrunes_slot_admission", "selected_device_id": device.index,
+                 "throttle_levels": levels.copy()}
+        try:
+            if self._emit is not None:
+                self._emit(event)
+            else:
+                log.info("[device-pool] %s", json.dumps(event))
+        except Exception:  # telemetry must not strand an admitted slot
+            log.warning("[device-pool] admission telemetry failed", exc_info=True)
 
     def _attempt(self, worker: _Worker, request):
         """Run one request on one worker: returns the response, raises the
@@ -313,9 +351,10 @@ class DevicePool:
             worker.conn.send(request)
             return worker.conn.recv()
 
-    def _pick(self, ranks: dict[PoolDevice, tuple[int, float]]) -> _Worker:
-        """Break inventory ties (or no readings) by in-flight count, then
-        round-robin. The internal GPU remains a last resort."""
+    def _pick(self, ranks: dict[PoolDevice, tuple[int, float]],
+              levels: dict[int, int | None] | None) -> _Worker:
+        """Apply the thermal override before inventory rank, in-flight count
+        and round-robin. The internal GPU remains a last resort."""
         with self._mu:
             if self._closed:
                 raise RuntimeError("[device-pool] the pool is closed.")
@@ -323,6 +362,14 @@ class DevicePool:
             candidates = [w for w in alive if w.role == "serve"] or alive
             if not candidates:  # only evictions clear alive, and each one is recorded
                 raise DeviceLost(self._evicted[-1])
+            if levels:
+                # Recheck only surviving candidates on failover. An evicted
+                # card must neither win nor keep the thermal override active.
+                known = {w: level for w in candidates
+                         if (level := levels.get(w.device.index)) is not None}
+                if known and max(known.values()) > SAFE_THROTTLE_LEVEL:
+                    coolest = min(known.values())
+                    candidates = [w for w, level in known.items() if level == coolest]
             start = self._rr % len(candidates)
             worker = min(
                 candidates[start:] + candidates[:start],

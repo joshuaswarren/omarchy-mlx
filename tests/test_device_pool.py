@@ -140,6 +140,86 @@ def mock_inventory(monkeypatch, rows):
     monkeypatch.setattr(subprocess, "run", run)
 
 
+def test_sandrunes_slot_routes_to_coolest_egpu_and_reports_both_levels():
+    events = []
+    levels = {EGPU_A.index: 2, EGPU_B.index: 0}
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A, EGPU_B, INTERNAL],
+                                emit=events.append) as pool:
+        slot = pool.submit("new slot", throttle_levels=levels)
+        levels[EGPU_A.index] = 0  # later reports cannot change this admission
+        assert slot.result(timeout=T)["pinned"] == EGPU_B.index
+        assert pool.running_devices == (EGPU_B,)
+    assert events == [{
+        "event": "sandrunes_slot_admission",
+        "selected_device_id": EGPU_B.index,
+        "throttle_levels": {EGPU_A.index: 2, EGPU_B.index: 0},
+    }]
+
+
+def test_thermal_override_only_above_safe_level_and_before_vram_priority(monkeypatch):
+    mock_inventory(monkeypatch, [gpu_row(EGPU_A, 24, 0, 0), gpu_row(EGPU_B, 16, 8, 80)])
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A, EGPU_B]) as pool:
+        def admit(level):
+            return pool.submit("slot", priority=1, throttle_levels={
+                EGPU_A.index: level, EGPU_B.index: 0,
+            }).result(timeout=T)["pinned"]
+
+        assert admit(1) == EGPU_A.index
+        assert admit(2) == EGPU_B.index
+        assert admit(0) == EGPU_A.index
+
+
+@pytest.mark.parametrize("a,b,c", [
+    (2, 1, 0),  # coolest, not just the first safe card
+    (3, 4, 2),  # all hot: still use the coolest eGPU, not the internal GPU
+    (2, 0, 0),  # free VRAM breaks the thermal tie
+])
+def test_thermal_override_ranks_the_whole_pool(monkeypatch, a, b, c):
+    third = device_pool.PoolDevice(3, "eGPU-C", "egpu")
+    mock_inventory(monkeypatch, [gpu_row(EGPU_A, 24, 0, 0), gpu_row(EGPU_B, 16, 8, 0),
+                                 gpu_row(third, 16, 0, 0)])
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A, EGPU_B, third, INTERNAL]) as pool:
+        levels = {EGPU_A.index: a, EGPU_B.index: b, third.index: c}
+        slot = pool.submit("slot", priority=1, throttle_levels=levels)
+        assert slot.result(timeout=T)["pinned"] == third.index
+
+
+@pytest.mark.parametrize("bad", [False, 0.5, -1, "0"])
+def test_invalid_throttle_is_not_a_cool_reading(bad):
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A, EGPU_B]) as pool:
+        with pytest.raises(ValueError, match="throttle levels"):
+            pool.submit("slot", throttle_levels={EGPU_A.index: 2, EGPU_B.index: bad})
+        assert not pool.running_devices
+
+
+def test_telemetry_sink_failure_does_not_block_dispatch():
+    events = []
+
+    def broken_sink(event):
+        events.append(event)
+        raise RuntimeError("sink unavailable")
+
+    with device_pool.DevicePool(echo_device_target, devices=[INTERNAL], emit=broken_sink) as pool:
+        assert pool.submit("ordinary").result(timeout=T)["pinned"] == INTERNAL.index
+        assert not events
+        slot = pool.submit("slot", throttle_levels={})
+        assert slot.result(timeout=T)["pinned"] == INTERNAL.index
+        assert events[0]["throttle_levels"] == {}
+
+
+def test_thermal_failover_reranks_live_egpus_and_ignores_unknown_levels():
+    third = device_pool.PoolDevice(3, "eGPU-C", "egpu")
+    events = []
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A, EGPU_B, third, INTERNAL],
+                                emit=events.append) as pool:
+        # A is coolest but disconnects. C has no reading, not an assumed 0.
+        reply = pool.submit("lost", throttle_levels={EGPU_A.index: 0, EGPU_B.index: 2})
+        assert reply.result(timeout=T)["pinned"] == EGPU_B.index
+        assert pool.evicted == (EGPU_A,)
+    assert [e["selected_device_id"] for e in events] == [EGPU_A.index, EGPU_B.index]
+    assert events[-1]["throttle_levels"][third.index] is None
+
+
 def test_high_priority_routes_to_egpu_with_most_free_vram_and_lowest_load(monkeypatch):
     # Same name, opposite inventory and backend order. The larger heap
     # has only 2 GiB free; backend index 1 has 12 GiB free and is less busy.
