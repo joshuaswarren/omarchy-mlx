@@ -67,14 +67,17 @@ The Vulkan backend owns these responsibilities:
   card share so the KV context is capped to the remaining space
 - [Expert-granular weight placement](ANY-GPU.md#expert-placement-on-unified-memory)
   for MoE checkpoints on a two-heap device (a discrete card with pure
-  device-local VRAM beside host-visible system memory): load order is
-  placement priority, so a banked checkpoint (`scripts/moe_expert_banks.py`,
-  planned by `omarchy_mlx.moe_expert_placement`) keeps every layer's hot
-  experts as `banks.vram` tensors in its first shards and the cold experts as
-  `banks.ram` tensors in its last ones; the patched loader reads such a
-  checkpoint in shard-name order and the hybrid KV reserve, set to the VRAM
-  heap minus the dense weights and the hot banks, refuses VRAM to every later
-  tensor. No backend change: the fill, the budget and the counters are G27's.
+  device-local VRAM beside host-visible system memory): the backend's loads
+  are lazy and the fill runs at evaluation, so evaluation order is the
+  placement priority; a banked checkpoint (`scripts/moe_expert_banks.py`,
+  planned by `omarchy_mlx.moe_expert_placement`) stores every layer's hot
+  experts as `banks.vram` tensors and the cold experts as `banks.ram`
+  tensors; the backend's loads are lazy and the fill runs at evaluation, so
+  the patched loader evaluates the dense weights and every `banks.vram`
+  tensor before any `banks.ram` tensor (evaluation order is the placement
+  priority), and the hybrid KV reserve, set to the VRAM heap minus the dense
+  weights and the hot banks, refuses VRAM to every later tensor. No backend
+  change: the fill, the budget and the counters are G27's.
   The Apple GPU under Borealis reports one unified
   `DEVICE_LOCAL | HOST_VISIBLE` heap and no host-only heap, so the card-memory
   route is unavailable there and every weight is mapped.

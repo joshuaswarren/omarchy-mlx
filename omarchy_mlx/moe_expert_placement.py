@@ -7,9 +7,10 @@ the 64 GB M1 Max; "VRAM" below) and a host-visible system-memory heap
 (46.71 GiB on the same machine; "RAM"). Only a direct Safetensors load can
 land in VRAM: ``Load::eval_gpu`` allocates through ``malloc_weight`` when
 ``MLX_OMARCHY_VRAM_WEIGHTS`` names the checkpoint directory, and the
-decision is made per tensor from the bytes placed so far, so **load order
-is placement priority**. Every derived array (a slice, a stack, a copy) is
-mapped by the general allocator into RAM.
+decision is made per tensor from the bytes placed so far. The loads are
+lazy and the fill runs at evaluation, so **evaluation order is placement
+priority**; left alone it is the parameter tree's order. Every derived
+array (a slice, a stack, a copy) is mapped by the general allocator into RAM.
 
 A MoE checkpoint stacks all experts of a layer into one tensor per
 projection (``SwitchLinear`` weight ``[experts, out, in]``), so an

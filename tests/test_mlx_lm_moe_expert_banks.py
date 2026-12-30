@@ -100,23 +100,46 @@ ram_shards = {index[n] for n in index if ".banks.ram." in n}
 assert ram_shards and all(".banks.ram." in n for n in index if index[n] in ram_shards), "a shard mixes banks"
 assert (work / "banked" / "config.json").read_text() == (plain / "config.json").read_text()
 
-# 3. The loader reads a banked checkpoint in shard-name order and a plain
-#    one in glob order.
-import mlx_lm.utils as U
-loads = []
+# 3. The loader evaluates every non-ram tensor of a banked checkpoint before
+#    anything else: evaluation order is placement priority in the Omarchy
+#    weight fill. (On the CPU wheel mx.load is eager, so the hook's eval is a
+#    no-op for values but still names exactly the phase-1 tensors.)
+evals = []
+real_eval = mx.eval
+def recording_eval(*arrays, **kw):
+    flat = []
+    def walk(a):
+        if isinstance(a, dict):
+            for x in a.values():
+                walk(x)
+        elif isinstance(a, (list, tuple)):
+            for x in a:
+                walk(x)
+        else:
+            flat.append(a)
+    for a in arrays:
+        walk(a)
+    evals.append(sorted(a.nbytes for a in flat))
+    return real_eval(*arrays, **kw)
+mx.eval = recording_eval
 real_load = mx.load
+loads = []
 def recording_load(f, *a, **k):
     loads.append(pathlib.Path(f).name); return real_load(f, *a, **k)
 mx.load = recording_load
-real_glob = U.glob.glob
-U.glob.glob = lambda pattern: list(reversed(sorted(real_glob(pattern))))
 ref, _ = load_model(plain, lazy=False)
-plain_order = list(loads); loads.clear()
+assert loads == ["model.safetensors"]
+loads.clear(); evals.clear()
 banked, _ = load_model(work / "banked", lazy=False)
-banked_order = list(loads)
-mx.load = real_load; U.glob.glob = real_glob
-assert plain_order == ["model.safetensors"]
-assert banked_order == sorted(banked_order) and len(banked_order) == len(set(index.values())), banked_order
+mx.eval = real_eval; mx.load = real_load
+from omarchy_mlx.moe_expert_placement import checkpoint_tensors
+tensors = checkpoint_tensors(work / "banked")
+expected = sorted(t.nbytes for n, t in tensors.items() if ".banks.ram." not in n)
+# The first eval after the loads is the hook's: exactly the non-ram tensors,
+# as a multiset of sizes (so no banks.ram tensor is in it).
+assert evals[0] == expected, (len(evals[0]), len(expected))
+assert sum(evals[0]) == sum(expected)
+assert any(".banks.ram." in n for n in tensors)
 
 # 4. Module structure: plain stays plain; banked builds two banks.
 def leaves(model):

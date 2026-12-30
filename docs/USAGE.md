@@ -83,11 +83,12 @@ env $(python3 -c "import json,sys;d=json.load(open('plan.json'));print(' '.join(
   mlx-omarchy -m mlx_lm.generate --model "$BANKED" --prompt "$PROMPT"
 ```
 
-The banked copy holds the dense weights and the hot experts (`banks.vram`)
-in its first shards and the cold experts (`banks.ram`) in its last ones; the
-patched `mlx_lm.load` reads such a checkpoint in shard-name order, and
-`MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES` from the plan stops the VRAM fill after
-the hot banks. Bit-exact against the unbanked checkpoint on both decode and
+The banked copy holds the dense weights and the hot experts as `banks.vram`
+tensors and the cold experts as `banks.ram` tensors; the backend's loads are
+lazy and its fill runs at evaluation, so the patched `mlx_lm.load` evaluates
+the dense weights and every `banks.vram` tensor before any `banks.ram`
+tensor, and `MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES` from the plan stops the VRAM
+fill after the hot banks. Bit-exact against the unbanked checkpoint on both decode and
 prefill paths. `scripts/moe_expert_banks.py fixture OUT` writes a banked
 random-weight 95B-class `qwen3_moe` with a planted router for machines
 without a real checkpoint; see [ANY-GPU.md](ANY-GPU.md#expert-placement-on-unified-memory).

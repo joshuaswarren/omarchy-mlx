@@ -13,9 +13,8 @@ Standard library plus numpy; ``materialize`` also needs ``mlx`` and
 ``materialize CHECKPOINT --plan PLAN.json --out OUT_DIR``
     A banked copy of the checkpoint, one tensor at a time: every switched
     projection becomes ``banks.vram.*`` and ``banks.ram.*`` tensors plus a
-    ``weight_placement`` and a ``bank_index`` vector. The dense weights and
-    the vram banks fill the first shards and the ram banks the last ones,
-    which is the placement priority (see below). An empty bank is written
+    ``weight_placement`` and a ``bank_index`` vector. Dense weights and
+    vram banks are written first, ram banks last. An empty bank is written
     as a zero-expert tensor.
 
 ``fixture OUT_DIR [--layers 48 --experts 128 ...]``
@@ -26,12 +25,13 @@ Standard library plus numpy; ``materialize`` also needs ``mlx`` and
     fixture reproduces its banks exactly. Without ``--hot-experts`` the
     subset is whatever the planner picks for ``--device-local-heap-bytes``.
 
-Why shard order matters: on the Omarchy Vulkan backend only a direct
-Safetensors load can land in the pure device-local heap (VRAM), and the
-fill places each tensor by the bytes already placed, so load order is
-placement priority. ``mlx_lm.utils.load_model`` loads a banked checkpoint
-in shard-name order; the first shards therefore hold everything that should
-take VRAM and the last shards everything that should stay in RAM.
+Why evaluation order matters: on the Omarchy Vulkan backend only a direct
+Safetensors load can land in the pure device-local heap (VRAM), the loads are
+lazy, and the fill places each tensor by the bytes already placed when the
+load is evaluated - normally in parameter-tree order, which interleaves cold
+banks with hot ones. ``mlx_lm.utils.load_model`` therefore evaluates the dense
+weights and every ``banks.vram`` tensor of a banked checkpoint before any
+``banks.ram`` tensor is touched.
 
 Example (64 GB M1 Max, 23.66 GiB device-local heap):
 

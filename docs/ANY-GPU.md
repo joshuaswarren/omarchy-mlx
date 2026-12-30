@@ -229,7 +229,9 @@ the card-memory route and every weight is mapped into that one heap
 `vulkaninfo` lists the discrete card first.
 
 Expert placement keeps the hot experts of every layer on the device-local
-heap and the rest in system memory, with no backend change:
+heap and the rest in system memory, with no backend change. The backend's
+loads are lazy and the fill runs at evaluation, so evaluation order is the
+placement priority (see the loader bullet below).
 
 - `scripts/moe_expert_stats.py` counts router picks per expert per layer
   (`--prompts`, or `--random-tokens` for a checkpoint without a tokenizer).
@@ -246,12 +248,15 @@ heap and the rest in system memory, with no backend change:
 - `scripts/moe_expert_banks.py materialize` writes a banked copy one tensor
   at a time (through the model's own `sanitize`), every switched projection
   becoming `banks.vram.*` and `banks.ram.*` tensors plus a `weight_placement`
-  and a `bank_index` vector. Dense weights and vram banks fill the first
-  shards, ram banks the last ones. The patched `mlx_lm.load` reads such a
-  checkpoint in shard-name order; a `BankedQuantizedSwitchLinear` holds the
-  two banks. Decode-sized calls gather both banks with the other bank's rows
+  and a `bank_index` vector. A `BankedQuantizedSwitchLinear` holds the two
+  banks. Decode-sized calls gather both banks with the other bank's rows
   masked to slot 0; sorted (prefill) calls re-sort rows bank-major and gather
   each bank once. Output is bit-exact against the unbanked checkpoint.
+- The backend's loads are lazy and the fill runs at evaluation, so
+  **evaluation order is placement priority** — left alone it is the parameter
+  tree's (sorted-key) order, which interleaves cold banks with hot ones. The
+  patched `mlx_lm.load`, on a banked checkpoint, evaluates the dense weights
+  and every `banks.vram` tensor before any `banks.ram` tensor is touched.
 - `scripts/moe_expert_placement_check.py` loads a banked checkpoint under its
   plan and classifies every tensor's heap from the backend's own
   `[omarchy-weights]` log (`MLX_OMARCHY_VRAM_WEIGHTS_LOG=1`), then runs decode

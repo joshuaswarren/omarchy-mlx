@@ -3,11 +3,11 @@ a switched projection can load as BankedQuantizedSwitchLinear, two
 QuantizedSwitchLinear banks (banks.vram, banks.ram) plus weight_placement
 (0 = vram, 1 = ram) and bank_index (slot inside the bank, ranked by expert
 id). The banks are separate checkpoint tensors because the Omarchy weight
-fill places every loaded tensor by load order: a banked checkpoint keeps
-the dense weights and the vram banks in its first shards and the ram banks
-in its last ones, and load_model, detecting a banked shard from its header,
-loads the shards in name order instead of glob order so the dense weights
-and the vram banks reach the device-local heap first. Unsorted (decode-sized) calls
+fill places every loaded tensor by the bytes already placed, and its loads
+are lazy: the order that decides placement is the order of evaluation,
+normally the parameter tree. load_model, detecting a banked shard from its
+header, evaluates the dense weights and every vram bank before any banks.ram
+tensor is touched. Unsorted (decode-sized) calls
 gather both banks with the other bank's rows masked to slot 0; sorted
 calls re-sort the rows bank-major and gather each bank once. Non-banked
 checkpoints load exactly as before.
@@ -195,21 +195,27 @@ checkpoints load exactly as before.
  def load_config(model_path: Path) -> dict:
      with open(model_path / "config.json", "r") as f:
          config = json.load(f)
-@@ -353,6 +370,13 @@
+@@ -353,8 +370,19 @@
          raise FileNotFoundError(f"No safetensors found in {model_path}")
  
      weights = {}
-+    # A banked expert checkpoint (omarchy_mlx.moe_expert_placement) keeps
-+    # the dense weights and the vram banks in its first shards and the ram
-+    # banks in its last ones, and the Omarchy weight fill places each
-+    # loaded tensor by load order; load such a checkpoint in shard-name
-+    # order instead of glob order.
-+    if any(_has_vram_bank(wf) for wf in weight_files):
-+        weight_files.sort()
++    # A banked expert checkpoint (omarchy_mlx.moe_expert_placement): the
++    # Omarchy weight fill places each loaded tensor by the bytes already
++    # placed, and its loads are lazy, so the order that decides placement
++    # is the order of evaluation - normally the parameter tree. Evaluate
++    # the dense weights and every vram bank before any banks.ram tensor is
++    # touched, so the hot experts of every layer take the device-local heap.
++    banked = any(_has_vram_bank(wf) for wf in weight_files)
++    if banked:
++        weight_files.sort()  # a deterministic order for that first evaluation
      for wf in weight_files:
          weights.update(mx.load(wf))
++    if banked:
++        mx.eval([v for k, v in weights.items() if ".banks.ram." not in k])
  
-@@ -398,6 +422,28 @@
+     if (model_file := config.get("model_file")) is not None:
+         spec = importlib.util.spec_from_file_location(
+@@ -398,6 +426,28 @@
                          f"{p}.weight_bits"
                      ].tolist()
                  return params

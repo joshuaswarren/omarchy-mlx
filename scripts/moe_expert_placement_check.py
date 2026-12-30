@@ -12,10 +12,14 @@ Run it with the stderr of this very process redirected to ``--weights-log``:
 the backend prints one ``[omarchy-weights] placement=device-local heap=N
 bytes=B`` line per tensor it places in a device-local heap (staging lines
 carry ``mapped=1`` and are ignored) and a single ``placement=mapped`` line.
-Those lines are matched, in order, against the checkpoint's load order
-(shards by name, header order within a shard): a tensor whose aligned size
-equals the next device-local line's bytes took that heap, anything else was
-mapped. The verdict is PASS when every ``banks.vram`` tensor sits in heap 0,
+The backend's loads are lazy and the fill runs at evaluation, so the patched
+loader evaluates the dense weights and every ``banks.vram`` tensor first, in
+sorted-shard header order; those tensors produce the first device-local
+lines, in that order. The lines are matched, in order, against that
+sequence: a tensor whose aligned size equals the next device-local line's
+bytes took that heap, anything else was mapped, and a ``banks.ram`` tensor
+that produced a device-local line is a placement failure. The verdict is
+PASS when every ``banks.vram`` tensor sits in heap 0,
 every ``banks.ram`` tensor stayed out of it, the dense weights are in heap
 0, and decode and prefill ran without an allocation error. ``--control``
 expects the opposite: no device-local weight at all (the env unset), which
@@ -139,14 +143,12 @@ def main(argv=None) -> int:
     from mlx_lm.utils import load_model
 
     result["mlx"] = mx.__version__
-    heaps = result["vulkan_heaps_start"]
-    if not args.control:
-        if os.environ.get("MLX_OMARCHY_VRAM_WEIGHTS") != str(checkpoint):
-            result["verdict"] = "FAIL"
-            result["fail_reason"] = ("MLX_OMARCHY_VRAM_WEIGHTS does not name the resolved checkpoint directory: "
-                                     f"{os.environ.get('MLX_OMARCHY_VRAM_WEIGHTS')!r} vs {str(checkpoint)!r}")
-            Path(args.out).write_text(json.dumps(result, indent=1) + "\n")
-            return 1
+    if not args.control and os.environ.get("MLX_OMARCHY_VRAM_WEIGHTS") != str(checkpoint):
+        result["verdict"] = "FAIL"
+        result["fail_reason"] = ("MLX_OMARCHY_VRAM_WEIGHTS does not name the resolved checkpoint directory: "
+                                 f"{os.environ.get('MLX_OMARCHY_VRAM_WEIGHTS')!r} vs {str(checkpoint)!r}")
+        Path(args.out).write_text(json.dumps(result, indent=1) + "\n")
+        return 1
     result["device_info"] = {k: v for k, v in mx.device_info().items()
                              if k in ("device_name", "driver", "driver_info", "total_memory", "device_local_memory",
                                       "unified_memory", "max_recommended_working_set_size")}
@@ -226,7 +228,7 @@ def main(argv=None) -> int:
         if not finite:
             result["verdict"] = "FAIL"
             result["fail_reason"] = "prefill logits are not finite"
-    except Exception as exc:  # record the placement evidence even when a run step fails
+    except Exception as exc:  # noqa: BLE001 - the placement evidence outlives a failed step
         result["run_error"] = f"{type(exc).__name__}: {str(exc)[:1500]}"
         result["verdict"] = "FAIL"
         result["fail_reason"] = "decode or prefill raised"
