@@ -10,6 +10,21 @@ name: MoE decode benchmark
 #                 not performance: its receipt is not gated on provenance
 #                 because the CPU wheel's libmlx.so carries no RECORD hash.
 #
+#   checkpoint-cpu-oracle ubuntu-24.04. Applies the full mlx-lm patch
+#                 series to a pristine 0.32.0 tree (the banked loader,
+#                 mlx-lm-moe-expert-banks.patch), builds a scaled banked
+#                 checkpoint with mixed-precision expert quantization
+#                 (scripts/moe_expert_banks.py fixture --expert-bits 4,3),
+#                 and drives tools/moe-decode-bench --checkpoint on the
+#                 CPU: the checkpoint code path (banked mixed-bit decode,
+#                 scripted tool calls, model-block receipt) with
+#                 --allow-unverified-provenance, never a performance or
+#                 frontier-size claim.
+#
+#   (The frontier receipt pin job lands together with the recorded
+#   receipt: it holds receipts/2026-12-30-g25-frontier-tool-calls/ to its
+#   sha256 and re-checks the frontier contract on every touched PR.)
+#
 #   live-m-series macos-15 (macOS 15 Arm64, Apple Silicon). Installs
 #                 upstream mlx 0.32.4 + mlx-lm 0.31.3 from PyPI, runs one
 #                 32-expert fixture decode, gates the receipt with
@@ -17,15 +32,18 @@ name: MoE decode benchmark
 #                 tool_call_pass_rate 1.0, provenance match, Apple M
 #                 chip), and uploads the receipt as the run artifact.
 #
-# No model download in either job: the fixture is seeded random weights.
+# No model download in any job: the fixtures are seeded random weights.
 
 on:
   pull_request:
     paths: &moe-paths
       - 'tools/moe-decode-bench/**'
       - 'tools/test_moe_decode_bench.py'
+      - 'scripts/moe_expert_banks.py'
+      - 'omarchy_mlx/moe_expert_placement.py'
       - 'scripts/mlx_provenance.py'
       - 'scripts/caps_sim_guard.py'
+      - 'receipts/2026-12-30-g25-frontier-tool-calls/**'
       - '.github/workflows/moe-decode-bench.yml'
   push:
     branches: [main]
@@ -69,6 +87,61 @@ jobs:
           print("cpu code path ok: tool_call_pass_rate", r["tool_call_pass_rate"],
                 "decode_tokens", r["decode_tokens"])
           PY
+
+  checkpoint-cpu-oracle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Offline tests, self-tests (no mlx)
+        run: |
+          python -m pip install -q pytest
+          python -m pytest -q tools/test_moe_decode_bench.py
+          python tools/moe-decode-bench/moe_decode_bench.py --self-test
+          python tools/moe-decode-bench/validate_receipt.py --self-test
+      - name: Patch a pristine mlx-lm 0.32.0 tree (the banked loader)
+        run: |
+          python -m pip install -q 'mlx[cpu]==0.32.4' numpy
+          python -m pip download --no-deps --quiet -d "$RUNNER_TEMP/dl" 'mlx-lm==0.32.0'
+          mkdir -p "$RUNNER_TEMP/moe-root/lib/python3.11/site-packages"
+          unzip -oq "$RUNNER_TEMP/dl/mlx_lm-"*.whl -d "$RUNNER_TEMP/moe-root/lib/python3.11/site-packages"
+          bash scripts/apply-mlx-lm-patches.sh "$RUNNER_TEMP/moe-root" | tail -2
+      - name: Build a scaled banked checkpoint with mixed expert bits
+        run: |
+          python scripts/moe_expert_banks.py fixture "$RUNNER_TEMP/g25-ckpt" \
+            --layers 4 --experts 16 --hidden 256 --moe-inter 128 \
+            --heads 4 --kv-heads 2 --head-dim 32 --vocab 1024 \
+            --top-k 4 --hot-experts 8 --expert-bits "4,3" --seed 25
+      - name: Drive the checkpoint tool-call leg on the CPU oracle
+        run: |
+          PYTHONPATH="$RUNNER_TEMP/moe-root/lib/python3.11/site-packages" \
+            python tools/moe-decode-bench/moe_decode_bench.py \
+            --checkpoint "$RUNNER_TEMP/g25-ckpt" \
+            --out "$RUNNER_TEMP/moe-decode-checkpoint-cpu.json" \
+            --warmup 0 --rounds 2 --tokens 16 --prompt-tokens 32
+          python - "$RUNNER_TEMP/moe-decode-checkpoint-cpu.json" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          m = r["model"]
+          assert r["tool_call_pass_rate"] == 1.0 and r["tool_calls"]["passed"] == 4
+          assert m["kind"] == "banked-moe-checkpoint" and m["banked"] is True
+          assert m["banked_modules"] == 12, m["banked_modules"]
+          assert m["expert_bits"] == [4, 3, 4, 3], m["expert_bits"]
+          assert m["distinct_expert_bits"] == [3, 4]
+          assert m["quantization"]["mode"] == "affine" and m["router"] == "planted"
+          for k in ("ttft_ms", "decode_tok_s", "peak_vram_bytes", "peak_ram_bytes"):
+              assert isinstance(r[k], (int, float)) and r[k] > 0, (k, r[k])
+          assert r["decode_tokens"] == 16 and r["rounds"] == 2
+          assert str(r["env"]["device"]).lower().startswith("device(cpu")
+          print("checkpoint code path ok: tool_call_pass_rate", r["tool_call_pass_rate"],
+                "expert_bits", m["expert_bits"], "banked_modules", m["banked_modules"])
+          PY
+          python tools/moe-decode-bench/validate_receipt.py \
+            "$RUNNER_TEMP/moe-decode-checkpoint-cpu.json" \
+            --expect-checkpoint --allow-unverified-provenance --min-tool-pass 1.0
 
   live-m-series:
     runs-on: macos-15

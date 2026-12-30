@@ -30,6 +30,35 @@ python3 tools/moe-decode-bench/validate_receipt.py receipts/<date>/moe-decode.js
     --require-m-series --min-tool-pass 1.0
 ```
 
+## Checkpoint mode (frontier-class, G25)
+
+`--checkpoint DIR` runs the same perf and tool-call legs against a banked
+sparse-MoE checkpoint as `scripts/moe_expert_banks.py` writes it
+(`fixture`, or `materialize` of a real checkpoint), instead of the small
+in-memory fixture:
+
+```bash
+python3 tools/moe-decode-bench/moe_decode_bench.py \
+    --checkpoint /path/to/banked-model --out receipts/<date>/moe-decode-checkpoint.json \
+    --min-model-params 95000000000
+python3 tools/moe-decode-bench/validate_receipt.py receipts/<date>/moe-decode-checkpoint.json \
+    --expect-checkpoint --min-model-params 95000000000 --min-tool-pass 1.0
+```
+
+The checkpoint's receipt carries the run as a `model` block instead of a
+`fixture` block: the declared parameter count, the per-layer expert bit
+widths from `expert_bits.json`, the banked-module count and bank sizes,
+and a digest over the config, the weight map and every header. The banked
+loader keeps ram banks lazy (never blanket-eval the tree), the scripted
+tool-call selection is pinned within the checkpoint's own vocabulary, and
+the loaded banks' bit widths are cross-checked against the headers before
+any number is emitted. `--expect-checkpoint` gates exactly that contract:
+banked sparse MoE, affine expert quantization at two or more bit widths
+(mixed precision), and, with `--min-model-params`, a declared parameter
+bar — 95000000000 pins the 95B+ frontier line. On the upstream CPU oracle
+(the wheel has no RECORD to verify) add `--allow-unverified-provenance`;
+it is never valid for a pinned hardware receipt.
+
 The harness prints the provenance line (`scripts/mlx_provenance.py`: the
 loaded mlx binary against its wheel RECORD, plus the harness commit), then
 one JSON result line, and writes the receipt. `validate_receipt.py` is the
@@ -109,6 +138,10 @@ processor, and the tool modules import `mlx` only inside their live
 functions.
 
 CI: `.github/workflows/moe-decode-bench.yml` runs the unit tests on
-ubuntu and the live 32-expert run on `macos-15` (Apple Silicon), gates
-the receipt with `validate_receipt.py --require-m-series`, and uploads it
-as the run artifact.
+ubuntu, drives the checkpoint leg on the CPU oracle through the patched
+mlx-lm series (a scaled banked mixed-bits checkpoint: the code path, not
+the performance), and gates the live 32-expert run on `macos-15` (Apple
+Silicon) with `validate_receipt.py --require-m-series`. Once the frontier
+receipt is recorded it is pinned (`receipts/2026-12-30-g25-frontier-tool-calls/`):
+a CI job holds it to its sha256 and re-checks the frontier contract on
+every PR that touches the harness.
