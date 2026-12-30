@@ -1,0 +1,32 @@
+== /usr/share/vulkan/icd.d/asahi_icd.aarch64.json
+	deviceType        = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+	deviceName        = Apple M1 Max (G13C C0)
+	driverInfo                                           = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+memoryHeaps: count = 1
+		size   = 33432797184 (0x7c8c00000) (31.14 GiB)
+== /usr/share/vulkan/icd.d/intel_hasvk_icd.json
+== /usr/share/vulkan/icd.d/intel_icd.json
+	deviceType        = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+	deviceName        = Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)
+	driverInfo                                           = Mesa 26.3.1-arch1.3
+memoryHeaps: count = 3
+		size   = 25400705024 (0x5ea000000) (23.66 GiB)
+		budget = 7600078848 (0x1c5000000) (7.08 GiB)
+		size   = 50149982208 (0xbad2c0000) (46.71 GiB)
+		budget = 28606201856 (0x6a9100000) (26.64 GiB)
+		size   = 268435456 (0x10000000) (256.00 MiB)
+== /usr/share/vulkan/icd.d/lvp_icd.json
+	deviceType        = PHYSICAL_DEVICE_TYPE_CPU
+	deviceName        = llvmpipe (LLVM 23.1.1, 128 bits)
+	driverInfo                                           = Mesa 26.2.4-arch1.1 (LLVM 23.1.1)
+memoryHeaps: count = 1
+		size   = 66866642944 (0xf91900000) (62.27 GiB)
+		budget = 66866642944 (0xf91900000) (62.27 GiB)
+== /usr/share/vulkan/icd.d/nvidia_icd.json
+== /usr/share/vulkan/icd.d/virtio_icd.json
+== /usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json
+	deviceType        = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+	deviceName        = Apple M1 Max (G13C C0)
+	driverInfo                                           = Mesa 26.3.0-devel (git-a47a8a6766), Borealis, derived from Honeykrisp
+memoryHeaps: count = 1
+		size   = 33432797184 (0x7c8c00000) (31.14 GiB)

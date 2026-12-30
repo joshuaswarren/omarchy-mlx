@@ -6,7 +6,7 @@ Run the [M4 chart’s eight categories](https://x.com/martiano/status/2137602535
 
 Use the [14-inch 2026 MacBook Pro, 128 GB unified memory](../receipts/2026-12-14-qwen38-27b-4bit-32768-m5max/README.md), Apple M5 Max, 18 CPU cores and [40 GPU cores, G17C B1](../receipts/2026-12-02-m5-gather-qmm-coopmat16-bf16.md). The [board definition](https://github.com/aurora-silicon/linux/blob/caf43af301d0d7b63c4f836ea5624a58ecd5d0e0/arch/arm64/boot/dts/apple/t6050-k114c.dts) maps **Mac17,11** to **K114c**, SoC **T6050**. Match both `apple,k114c` and `apple,t6050`; the SoC alone does not identify the Max. Use native arm64 macOS **27.2.1** and aarch64 Omarchy Linux with the Aurora GPU and video drivers. A different OS build or hardware configuration starts a separate series.
 
-1. Reserve both boots and the OS switch. Stop serving requests and other GPU work. Use the local desktop, AC power with the battery full and not charging, built-in display only, fixed 60 Hz, automatic brightness and Low Power Mode off. Record the initial display, idle and power settings. The runners temporarily set half brightness and Linux `balanced`, and pause Linux idle handling. Check restoration after every run, including errors.
+1. Reserve both boots and the OS switch. Stop serving requests and other GPU work. Use the local desktop, AC power with the battery settled -- at its charge limit with the pack neither charging nor discharging, not "full": a charge-limited Mac never reports `Full`, so raise the limit or wait for it to stop moving -- built-in display only, fixed 60 Hz, automatic brightness and Low Power Mode off. Record the initial display, idle and power settings. The runners temporarily set half brightness and Linux `balanced`, and pause Linux idle handling. Check restoration after every run, including errors.
 2. Use the internal NVMe for `/var/tmp`. Allow for the tool cache and an 8 GiB scratch **file** with at least 20% of the filesystem still free. Never pass a disk device to fio. Inspect `df` and the backing volume before proceeding.
 3. From the same clean `omarchy-mlx` commit on each OS, open Bash as the logged-in desktop user. Run the blocks in order in that shell. Use a new anonymous pair label for each complete comparison, identical across boots. No serial, hostname or account name.
 
@@ -219,11 +219,14 @@ Expect two `frames/s` readings: `bbb-1080p-10s` (600 H.264 frames) and `jellyfin
 
 ## 2. Energy
 
-Check AC and charging state again. Use whole-machine SMC `PSTR` protocol **1**, sampled once per second by `smc-power` **0.2.0-rc.24** on macOS or `macsmc-hwmon` on Linux. Keep the screen on at half brightness.
+Check AC and charging state again. The Energy gate refuses a pack that is still moving either way, so it reads the battery's power channel (`power_now`, else `current_now` times `voltage_now`) and requires it at or under 0.5 W. Settle it first rather than watching the `status` word.
+
+Read whole-machine SMC `PSTR` protocol **1**, sampled once per second by `smc-power` **0.2.0-rc.24** on macOS or `macsmc-hwmon` on Linux. Keep the screen on at half brightness.
 
 ```bash
 if [[ $SIDE == macos ]]; then pmset -g batt; else
-  grep . /sys/class/power_supply/*/status
+  # A supply that lacks an attribute is normal; this must not stop the block.
+  grep -s . /sys/class/power_supply/*/{status,power_now,current_now,voltage_now,charge_control_end_threshold} || true
   grep -Ei 'PSTR|total system power' /sys/class/hwmon/hwmon*/power*_label
 fi
 measure energy power-idle power-playback-1080p power-all-core

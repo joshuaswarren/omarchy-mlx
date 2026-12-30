@@ -159,6 +159,78 @@ def _prepare_ane_capability_check(module, monkeypatch) -> None:
     monkeypatch.delenv("MLX_OMARCHY_ANE_DEVICE", raising=False)
 
 
+def _patch_device_tree_compatible(result):
+    from unittest.mock import patch
+
+    real_read_bytes = Path.read_bytes
+    device_tree = Path("/proc/device-tree/compatible")
+
+    def read_bytes(path):
+        if path == device_tree:
+            if isinstance(result, BaseException):
+                raise result
+            return result
+        return real_read_bytes(path)
+
+    return patch.object(Path, "read_bytes", read_bytes)
+
+
+def test_whole_encoder_target_on_m2_pro(tmp_path, monkeypatch, pin):
+    pytest.importorskip("mlx.core")
+    cli = _load_cli_module()
+    from types import SimpleNamespace
+
+    from coreml.vulkan_encoder import _discover_whole_bundle
+
+    manifest = tmp_path / "manifest.json"
+    bundle = {"compiler": {"target": "h13"}, "programs": [{"operation": "whole-encoder"}]}
+    manifest.write_text(json.dumps(bundle))
+    monkeypatch.setenv("MLX_OMARCHY_WHOLE_ENCODER_BUNDLE", str(tmp_path))
+    monkeypatch.setenv("MLX_OMARCHY_WHOLE_ENCODER", "1")
+    with (
+        _patch_device_tree_compatible(b"apple,j416s\0apple,t6020\0"),
+        pytest.raises(cli.TranscribeRefusal, match="H13.*H14"),
+    ):
+        cli._open_encoder(SimpleNamespace(deadline_ms=20000), pin, None,
+                          tmp_path, tmp_path / "worker", tmp_path, tmp_path)
+    with _patch_device_tree_compatible(b"apple,t6000\0"):
+        assert _discover_whole_bundle() == tmp_path
+    with _patch_device_tree_compatible(OSError()):
+        assert _discover_whole_bundle() == tmp_path
+    bundle["compiler"]["target"] = "h14"
+    manifest.write_text(json.dumps(bundle))
+    with _patch_device_tree_compatible(b"apple,t6020\0"):
+        assert _discover_whole_bundle() == tmp_path
+
+
+def test_whole_encoder_scan_passes_incompatible_h13_on_m2(tmp_path):
+    pytest.importorskip("mlx.core")
+    from coreml.vulkan_encoder import EncoderRunError, _scan_whole_bundles
+
+    def write_bundle(root: Path, name: str, target: str) -> Path:
+        bundle = root / name
+        bundle.mkdir(parents=True)
+        (bundle / "manifest.json").write_text(json.dumps({
+            "compiler": {"target": target},
+            "programs": [{"operation": "whole-encoder"}],
+        }))
+        return bundle
+
+    scan = tmp_path / "scan"
+    write_bundle(scan, "aa-h13", "h13")
+    h14 = write_bundle(scan, "zz-h14", "h14")
+    with _patch_device_tree_compatible(b"apple,t6020\0"):
+        assert _scan_whole_bundles([scan]) == h14
+
+    only_h13 = tmp_path / "only-h13"
+    write_bundle(only_h13, "bundle", "h13")
+    with (
+        _patch_device_tree_compatible(b"apple,t6020\0"),
+        pytest.raises(EncoderRunError, match="H13.*H14"),
+    ):
+        _scan_whole_bundles([only_h13])
+
+
 def test_capability_check_accepts_t6021_module(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -215,9 +215,15 @@ inline uint32_t weight_memory_type(
     const VkPhysicalDeviceMemoryProperties& memory,
     uint32_t types) {
   // UMA (integrated) parts: allow the staged-upload route when a host
-  // visible staging type exists. The M1 Max G13C 35B load OOM (2026-12-05)
-  // was the DEVICE_LOCAL heap[0] (23.66 GiB) monolith; heap[1] sysmem
-  // (46.77 GiB) is the working resident target via this route. CPU and
+  // visible staging type exists. The 23.66 GiB / 46.71 GiB heap pair seen on
+  // the 64 GB M1 Max host is its Intel Arc Pro B60 eGPU under ANV, not the
+  // Apple GPU (vulkaninfo lists the discrete card first): under Borealis the
+  // M1 Max reports one unified DEVICE_LOCAL|HOST_VISIBLE heap (31.14 GiB by
+  // default, HK_SYSMEM) and no host-only heap, so staging_memory_type finds
+  // nothing and this route returns UINT32_MAX there — every Apple-UMA weight
+  // is mapped, and the 2026-12-05 G13C 35B OOM was that single heap capped at
+  // HK_SYSMEM=28000000000 (26.1 GiB live against a 26.08 GiB heap), not a
+  // 23.66 GiB monolith (receipt 2026-12-30-g25-moe-expert-placement). CPU and
   // software devices keep the old refusal — the staged path was only ever
   // proven on real GPU hardware.
   const bool gpu_family = device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
