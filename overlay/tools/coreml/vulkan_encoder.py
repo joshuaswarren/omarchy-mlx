@@ -307,6 +307,25 @@ def _pin_declares_whole_bundle() -> bool:
     return False
 
 
+def _scan_whole_bundles(roots: list[Path]) -> Path | None:
+    incompatible_error = None
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for manifest_path in sorted(root.rglob("manifest.json")):
+            try:
+                operation = _manifest_operation(manifest_path)
+            except EncoderRunError as error:
+                if incompatible_error is None:
+                    incompatible_error = error
+                continue
+            if operation == WHOLE_ENCODER_OP:
+                return manifest_path.parent
+    if incompatible_error is not None:
+        raise incompatible_error
+    return None
+
+
 def _discover_whole_bundle() -> Path | None:
     """Locate the whole-program encoder bundle, cheapest source first.
 
@@ -337,12 +356,9 @@ def _discover_whole_bundle() -> Path | None:
         roots.append(default_cache_root())
     except Exception:
         pass
-    for root in roots:
-        if not root.is_dir():
-            continue
-        for manifest_path in sorted(root.rglob("manifest.json")):
-            if _manifest_operation(manifest_path) == WHOLE_ENCODER_OP:
-                return manifest_path.parent
+    discovered = _scan_whole_bundles(roots)
+    if discovered is not None:
+        return discovered
     # Fail loud: when the runtime pin declares the whole-encoder bundle
     # as a required asset, a missing discovery is no longer a quiet
     # fallback to the split-island path -- the installed wheel was
