@@ -86,7 +86,7 @@ def battery_watts(host, path):
     if raw is not None:
         try:
             return abs(int(raw)) / 1e6
-        except ValueError:
+        except (TypeError, ValueError):
             return None
     amps, volts = host.read(f"{path}/current_now"), host.read(f"{path}/voltage_now")
     try:

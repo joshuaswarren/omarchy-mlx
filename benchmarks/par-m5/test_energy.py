@@ -242,6 +242,10 @@ class EnergyTest(unittest.TestCase):
         sysfs.update({"battery/current_now": "0", "battery/voltage_now": "12680000"})
         with self.assertRaises(ValueError):
             energy.check_power(lab, host)
+        # A non-string power_now is refused too, not left to raise TypeError.
+        sysfs["battery/power_now"] = object()
+        with self.assertRaises(ValueError):
+            energy.check_power(lab, host)
         sysfs["battery/power_now"] = "0"
         # No battery at all, and more than one, are both refused before any read.
         for packs in ([], ["battery", "second"]):
