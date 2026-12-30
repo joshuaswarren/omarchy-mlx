@@ -1,0 +1,288 @@
+"""Header, transport, and two-process MLX-LM reference tests for expert sharding."""
+
+import io
+import json
+import os
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from omarchy_mlx.expert_sharding import (
+    Checkpoint,
+    ExpertPeer,
+    read_message,
+    send_message,
+)
+from scripts import bench_expert_sharding as bench
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _config():
+    return {
+        "model_type": "qwen3_5_moe",
+        "text_config": {
+            "model_type": "qwen3_5_moe_text",
+            "num_hidden_layers": 2,
+            "num_experts": 7,
+            "num_experts_per_tok": 3,
+            "hidden_size": 64,
+            "intermediate_size": 128,
+            "vocab_size": 128,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "head_dim": 32,
+            "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            "full_attention_interval": 2,
+            "linear_num_value_heads": 2,
+            "linear_num_key_heads": 2,
+            "linear_key_head_dim": 32,
+            "linear_value_head_dim": 32,
+        },
+    }
+
+
+def _name(layer, proj):
+    return f"language_model.model.layers.{layer}.mlp.switch_mlp.{proj}_proj"
+
+
+def _tiny_headers(root):
+    config = _config()
+    config["quantization"] = {"group_size": 32, "bits": 4}
+    (root / "config.json").write_text(json.dumps(config))
+    header = {}
+    data = bytearray()
+    for layer in range(2):
+        for proj in ("gate", "up", "down"):
+            for field, dtype, size in (
+                ("weight", "U32", 4),
+                ("scales", "BF16", 2),
+                ("biases", "BF16", 2),
+            ):
+                start = len(data)
+                for row in range(7):
+                    data.extend(bytes([row]) * size)
+                header[f"{_name(layer, proj)}.{field}"] = {
+                    "data_offsets": [start, len(data)],
+                    "dtype": dtype,
+                    "shape": [7, 1, 1],
+                }
+    header["language_model.model.norm.weight"] = {
+        "data_offsets": [len(data), len(data) + 4],
+        "dtype": "F32",
+        "shape": [1],
+    }
+    data.extend(bytes(4))
+    encoded = json.dumps(header).encode()
+    path = root / "model.safetensors"
+    path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + data)
+    return path, len(data)
+
+
+def test_unequal_split_reads_exact_disjoint_rows_and_dense_once(tmp_path):
+    path, size = _tiny_headers(tmp_path)
+    plan = Checkpoint(tmp_path, 2)
+    assert sum(plan.sizes) == size
+    assert plan.parameters == 2 * 3 * 7 * 8 + 1
+    for rank in (0, 1):
+        with pytest.raises(MemoryError, match="weights alone"):
+            plan.load(rank, plan.sizes[rank] - 1)
+    assert (len(plan.spans[0]), len(plan.spans[1])) == (19, 18)
+    for field in ("weight", "scales", "biases"):
+        left = plan.spans[0][_name(1, "down") + "." + field]
+        right = plan.spans[1][f"banks.1.down_proj.{field}"]
+        assert left.offset + left.size == right.offset
+        assert (left.shape[0], right.shape[0]) == (2, 5)
+        assert set(path.read_bytes()[left.offset : right.offset]) == {0, 1}
+        assert set(path.read_bytes()[right.offset : right.offset + right.size]) == set(range(2, 7))
+    assert Checkpoint(tmp_path).identity != plan.identity
+    for split in (-1, 0, 7):
+        with pytest.raises(ValueError, match="non-empty"):
+            Checkpoint(tmp_path, split)
+    path.write_bytes(path.read_bytes()[:-1])
+    with pytest.raises(ValueError, match="extent"):
+        Checkpoint(tmp_path)
+
+
+def test_bad_expert_axis(tmp_path):
+    _tiny_headers(tmp_path)
+    cfg = json.loads((tmp_path / "config.json").read_text())
+    cfg["text_config"]["num_experts"] = 8
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match="expert axis"):
+        Checkpoint(tmp_path)
+
+
+def test_protocol_rejects_aliases_mismatched_checkpoint_and_truncation(monkeypatch):
+    plan = SimpleNamespace(identity="model")
+    monkeypatch.setattr(bench, "_node_id", lambda _: "driver")
+    for hello, error in ((["other", "peer"], "differs"), (["model", "driver"], "different node")):
+        wire = io.BytesIO()
+        send_message(wire, hello)
+        wire.seek(0)
+        with pytest.raises(ValueError, match=error):
+            bench._handshake(plan, wire, io.BytesIO())
+    with pytest.raises(EOFError):
+        read_message(io.BytesIO(b"[1"))
+    with pytest.raises(ValueError, match="count mismatch"):
+        ExpertPeer(plan, io.BytesIO(b'{"routes":1}\n'), io.BytesIO()).finish()
+
+
+def test_cli_plan_and_simulation_guard(tmp_path):
+    _tiny_headers(tmp_path)
+    cmd = [sys.executable, "scripts/bench_expert_sharding.py", "--model", str(tmp_path)]
+    out = subprocess.check_output([*cmd, "--plan"], cwd=ROOT)
+    assert json.loads(out)["weight_bytes"] == Checkpoint(tmp_path).sizes
+    env = dict(os.environ, MLX_OMARCHY_CAPS_SIM="test")
+    proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, timeout=30, check=False)
+    assert proc.returncode == 3 and b"REFUSING" in proc.stderr
+
+
+def test_cpu_cannot_issue_a_benchmark_receipt():
+    mx = pytest.importorskip("mlx.core")
+    if mx.default_device() == mx.cpu:
+        with pytest.raises(RuntimeError, match="requires a GPU"):
+            bench._device()
+
+
+def test_bad_peer_requests_and_truncated_activation():
+    pytest.importorskip("mlx.core")
+    from omarchy_mlx.expert_sharding import serve_banks
+
+    plan = SimpleNamespace(layers=1, experts=5, split=3, top_k=2, width=8)
+    for header in ([1, [0], "BF16"], [0, [2], "BF16"], [0, [0], "U32"], [0, [], "F32"]):
+        reader = io.BytesIO()
+        send_message(reader, header)
+        reader.seek(0)
+        with pytest.raises(ValueError):
+            serve_banks(plan, [], reader, io.BytesIO())
+    with pytest.raises(EOFError, match="truncated"):
+        serve_banks(plan, [], io.BytesIO(b'[0,[1],"BF16"]\nabc'), io.BytesIO())
+
+
+def test_timing_excludes_warmup_and_rejects_idle_peer(monkeypatch):
+    mx = pytest.importorskip("mlx.core")
+    peer = SimpleNamespace(routes=[0, 0], plan=SimpleNamespace(layers=1, top_k=2))
+
+    class Toy:
+        def make_cache(self):
+            return []
+
+        def __call__(self, ids, cache):
+            cache.append(ids.item())
+            # Only the first timed decode exercises the peer, not the second.
+            remote = int(len(cache) <= 5)
+            peer.routes[0] += 2 - remote
+            peer.routes[1] += remote
+            return mx.array([[[0.0, 1.0]]])
+
+    ticks = iter([0, 500, 800, 1200] * 2)
+    monkeypatch.setattr(bench, "time", SimpleNamespace(perf_counter_ns=lambda: next(ticks)))
+    result = bench.decode(Toy(), peer, [0, 1], warmup=2, tokens=2)
+    assert result["prefill_first_token_ns"] == 500
+    assert result["decode_ns"] == 400
+    assert result["decode_tok_s"] == 2 * 1e9 / 400
+    assert result["decode_routes"] == [3, 1]
+    with pytest.raises(RuntimeError, match="both expert shards"):
+        bench.decode(Toy(), peer, [0, 1], warmup=3, tokens=2)
+
+
+def _fixture(mx, root, bits):
+    from mlx import nn
+    from mlx.utils import tree_flatten
+    from mlx_lm.models.qwen3_5_moe import Model, ModelArgs
+
+    mx.random.seed(25)
+    config = _config()
+    reference = Model(ModelArgs.from_dict(config))
+    if bits:
+        reference.set_dtype(mx.bfloat16)
+        q = {"group_size": 32, "bits": bits, "mode": "affine"}
+        override = _name(1, "gate")
+        special = {"group_size": 32, "bits": 8, "mode": "affine"}
+        nn.quantize(
+            reference,
+            **q,
+            class_predicate=lambda k, m: special if k == override else hasattr(m, "to_quantized"),
+        )
+        config["quantization"] = {**q, override: special}
+    reference.eval()
+    (root / "config.json").write_text(json.dumps(config))
+    weights = tree_flatten(reference.parameters())
+    index = {}
+    for i in range(2):
+        shard = f"part-{i}.safetensors"
+        part = dict(weights[i::2])
+        mx.save_safetensors(str(root / shard), part)
+        index.update(dict.fromkeys(part, shard))
+    (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+    return reference
+
+
+# The subprocess uses the same loader and wire loop as the SSH worker. No GPU
+# provenance bypass in the benchmark command, and no CPU rates reported here.
+_WORKER = """
+import signal, sys
+from pathlib import Path
+from omarchy_mlx.expert_sharding import Checkpoint, serve_banks
+signal.alarm(60)
+plan = Checkpoint(Path(sys.argv[1]))
+model, _ = plan.load(1, plan.sizes[1])
+serve_banks(plan, model.banks, sys.stdin.buffer, sys.stdout.buffer)
+"""
+
+
+@pytest.mark.parametrize("bits", [None, 2, 4])
+def test_two_process_routing_and_cached_decode_match_unsharded(tmp_path, bits):
+    mx = pytest.importorskip("mlx.core")
+    pytest.importorskip("mlx_lm")
+    from scripts import mlx_provenance
+
+    if mx.default_device() == mx.cpu:
+        print(mlx_provenance.provenance_line(mlx_provenance.native_provenance(upstream_cpu=True)))
+    else:
+        mlx_provenance.prepare_probe(mx)
+    reference = _fixture(mx, tmp_path, bits)
+    plan = Checkpoint(tmp_path)
+    model, _ = plan.load(0, plan.sizes[0])
+    assert model.layers[0].mlp.gate.weight.shape[0] == 7
+    assert model.layers[0].mlp.switch_mlp.up_proj.weight.shape[0] == 3
+    with subprocess.Popen(
+        [sys.executable, "-c", _WORKER, str(tmp_path)],
+        cwd=ROOT,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as worker:
+        try:
+            peer = ExpertPeer(plan, worker.stdout, worker.stdin)
+            peer.install(model)
+            x = mx.random.normal((1, 1, 64)).astype(mx.bfloat16 if bits else mx.float32)
+            for picks in ([0, 2, 1], [3, 6, 4], [6, 0, 3], [1, 4, 2]):
+                indices = mx.array([[picks]], dtype=mx.uint32)
+                expected = reference.layers[1].mlp.switch_mlp(x, indices)
+                actual = model.layers[1].mlp.switch_mlp(x, indices)
+                np.testing.assert_allclose(actual.tolist(), expected.tolist(), rtol=1e-5, atol=1e-6)
+            assert peer.routes == [6, 6]
+            ref_cache, cache = reference.make_cache(), model.make_cache()
+            token = 42
+            for _ in range(6):
+                ids = mx.array([[token]])
+                expected = reference(ids, cache=ref_cache)
+                actual = model(ids, cache=cache)
+                np.testing.assert_allclose(actual.tolist(), expected.tolist(), rtol=1e-5, atol=1e-6)
+                token = mx.argmax(expected[0, -1]).item()
+                assert mx.argmax(actual[0, -1]).item() == token
+            result = bench.decode(model, peer, [1, 42], warmup=1, tokens=4)
+            assert sum(result["decode_routes"]) == 4 * 2 * 3
+            assert len(result["decode_ids"]) == 4
+            assert peer.finish()["routes"] > 0
+            assert worker.wait(timeout=10) == 0
+        finally:
+            if worker.poll() is None:
+                worker.kill()
