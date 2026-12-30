@@ -1,5 +1,6 @@
 // Exercise the GGUF reader used by mx.load, without a model or GPU.
 #include <stdint.h>
+#include <stdalign.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -9,7 +10,7 @@
 int main(void) {
   // Two half-precision multipliers (1 and 0.5) followed by the packed
   // six-bit scales and minima of eight distinct 32-value groups.
-  _Alignas(uint16_t) uint8_t block[144] = {
+  alignas(uint16_t) uint8_t block[144] = {
       0, 60, 0, 56, 65, 197, 146, 42, 144, 206, 8, 174, 193, 220, 241, 11};
   const int scales[] = {1, 5, 18, 42, 17, 60, 33, 11};
   const int minima[] = {16, 14, 8, 46, 44, 61, 15, 32};
