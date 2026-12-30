@@ -355,9 +355,11 @@ class LumiExpertStore:
 class LumiStreamedSwitchMLP(nn.Module):
     """SwitchMLP backed by InclusiveExpertCache (overlapped H2D/SSD decode + double-buffered wave prefill)."""
 
+    projections = tuple(_PROJ)
+
     def __init__(self, switch, store: LumiExpertStore, layer: int):
         super().__init__()
-        required = {f"{fc}.{kind}" for fc in _PROJ for kind in ("weight", "scales")}
+        required = {f"{fc}.{kind}" for fc in self.projections for kind in ("weight", "scales")}
         missing = sorted(required - set(store.bank_names))
         if missing:
             raise ValueError(f"LumiStreamedSwitchMLP missing required expert banks {missing} (got {list(store.bank_names)})")
@@ -366,13 +368,13 @@ class LumiStreamedSwitchMLP(nn.Module):
         self._empty()
 
     def _empty(self):
-        for fc in _PROJ:
+        for fc in self.projections:
             linear = getattr(self.switch, fc)
             linear.weight = mx.zeros((0, *linear.weight.shape[1:]), linear.weight.dtype)
             linear.scales = mx.zeros((0, *linear.scales.shape[1:]), linear.scales.dtype)
 
     def _bind_banks(self, expert_ids, banks_by_expert):
-        for fc in _PROJ:
+        for fc in self.projections:
             linear = getattr(self.switch, fc)
             linear.weight = mx.stack([banks_by_expert[e][f"{fc}.weight"] for e in expert_ids])
             linear.scales = mx.stack([banks_by_expert[e][f"{fc}.scales"] for e in expert_ids])
