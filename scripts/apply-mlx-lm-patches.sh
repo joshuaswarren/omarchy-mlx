@@ -156,6 +156,7 @@ SERIES_PATCHES=(
   mlx-lm-moe-mixed-experts.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
+  mlx-lm-moe-expert-banks.patch
 )
 series_already_applied() {
   local name="$1"
@@ -996,6 +997,15 @@ apply mlx-lm-inkling2-parameter-views.patch
 # passes, so greedy decode stays lossless. Applies after parameter-views:
 # its anchors sit on the final layers.py.
 apply mlx-lm-inkling2-looptopk.patch
+
+# VRAM/RAM expert placement for MoE checkpoints (omarchy_mlx.moe_expert_placement):
+# a switched projection can load as two QuantizedSwitchLinear banks placed by
+# load order, so the hot experts of every layer take the device-local heap and
+# the rest stay in system memory. A banked checkpoint keeps the ram banks in its
+# last shards; load_model loads such a checkpoint in shard-name order. Plain
+# checkpoints are untouched. Applies after moe-mixed-experts (shared hunks in
+# switch_layers.py and the quantization predicate).
+apply mlx-lm-moe-expert-banks.patch
 
 # In-place per-request LoRA/DoRA adapter switching for mlx_lm.server: keep base
 # weights resident, hold each adapter's low-rank pairs beside them, bind the
