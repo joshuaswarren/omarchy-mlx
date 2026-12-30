@@ -150,6 +150,7 @@ SERIES_PATCHES=(
   mlx-lm-server-consumer-detokenize.patch
   mlx-lm-batch-rotating-kv.patch
   mlx-lm-request-admission.patch
+  mlx-lm-thermal-admission.patch
   mlx-lm-moe-mixed-experts.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
@@ -955,6 +956,8 @@ fi
 # Reject tokenless input and publish the context only after batch insertion.
 # The 0.32 detokenizer patch above needs the original context publication.
 apply mlx-lm-request-admission.patch
+# Map the governor's pre-enqueue rejection to a retryable HTTP response.
+apply mlx-lm-thermal-admission.patch
 
 # Per-expert mixed-precision MoE banks (G25): a switch_mlp bank whose config
 # entry or saved weight_bits vector carries per-expert bit widths loads as a

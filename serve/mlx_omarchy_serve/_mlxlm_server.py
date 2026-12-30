@@ -628,19 +628,30 @@ def _holds(decision, batch) -> bool:
             and _occupied(batch) >= decision.batch_size)
 
 
+def install_batch_controls(server_module):
+    # The thermal poll must run even when the resident-slot check would
+    # return early. Otherwise a full batch cannot shrink or recover.
+    if os.environ.get(BOUNDED_BATCH_ENV) == "1":
+        from omarchy_mlx import managed_batch
+        managed_batch.install(server_module)
+    return install_thermal_governor(server_module)
+
+
 def install_thermal_governor(server_module):
     """Close the loop from SoC pressure to the batch (thermal.py's
     BatchGovernor); returns the governor, or None when it is off.
 
     Over the threshold every size mlx-lm's batch generator reads on each
     step halves: the prefill chunk (``prefill_step_size``, copied into each
-    batch it builds), the decode batch (``completion_batch_size``) and the
-    prefill batch (``prefill_batch_size``). The single stream takes
+    batch it builds), the maximum decode batch (``completion_batch_size``
+    in mlx-lm 0.31.3) and the prefill batch (``prefill_batch_size``).
+    Critical pressure further limits decode to one slot. The single stream takes
     ``cli_args.prefill_step_size`` on every request, so that follows too.
     The admitted sizes are recorded once, so a hot run never compounds.
 
-    While hot, a request that would take the live batch past the shrunken
-    size is not tokenized and inserted: the poll holds it on the server
+    While throttled or critical, ``generate`` rejects new prefills before
+    enqueueing them. Work accepted before the transition can still drain.
+    If it would take the live batch past the shrunken size, the poll holds it
     (``_omarchy_held``) and it goes in first, ahead of newer arrivals, once
     the batch drains below that size or the pressure stands down. Sequences
     decoding, prefilling, or waiting in the generator's own queue all count
@@ -736,6 +747,19 @@ def install_thermal_governor(server_module):
 
     _tokenize._omarchy_thermal_step = True  # noqa: B010 - guard flag
     generator._tokenize = _tokenize
+
+    original_generate = getattr(generator, "generate", None)
+    if callable(original_generate):
+        @functools.wraps(original_generate)
+        def generate(self, *args, **kwargs):
+            # The request thread checks admission only. The generation
+            # thread owns all writes to the live batch and CLI sizes.
+            if (not getattr(self, "_is_distributed", False)
+                    and governor.observe().state != thermal.STATE_NOMINAL):
+                raise RuntimeError("thermal_throttled")
+            return original_generate(self, *args, **kwargs)
+
+        generator.generate = generate
 
     original_next = getattr(generator, "_next_request", None)
     if callable(original_next) and not getattr(original_next, "_omarchy_thermal_queue", False):
@@ -1653,10 +1677,7 @@ def main() -> None:
     install(server_module, limit, trained=trained)
     # Before the yield gate, so the gate's proxy delegates to the tracked
     # batch generator whose sizes the governor sets.
-    governor = install_thermal_governor(server_module)
-    if os.environ.get(BOUNDED_BATCH_ENV) == "1":
-        from omarchy_mlx import managed_batch
-        managed_batch.install(server_module)
+    governor = install_batch_controls(server_module)
     gate = None
     if getattr(server_module, "BatchGenerator", None) is not None and getattr(server_module, "_run_http_server", None) is not None:
         gate = YieldGate()

@@ -24,7 +24,8 @@ REPO = Path(__file__).resolve().parents[1]
 def server_source(request, tmp_path_factory):
     root = _pristine_venv(tmp_path_factory.mktemp("generation-failure"), request.param)
     series = "patches" if request.param == "0.31.3" else "patches/mlx-lm-0.32"
-    for name in ("mlx-lm-generation-failure.patch", "mlx-lm-request-admission.patch"):
+    for name in ("mlx-lm-generation-failure.patch", "mlx-lm-request-admission.patch",
+                 "mlx-lm-thermal-admission.patch"):
         patch = REPO / series / name
         subprocess.run(["patch", "--directory", str(root / "lib/python3.11/site-packages"),
                         "--strip=1", "--fuzz=0", "--quiet"], input=patch.read_bytes(), check=True)
@@ -364,11 +365,12 @@ def test_empty_prompt_before_single_generation(server_source):
 
 @pytest.mark.parametrize("error, status", [
     (ValueError("empty_prompt"), 400),
+    (RuntimeError("thermal_throttled"), 503),
     (ValueError("model not found"), 404),
     (RuntimeError("kv cache shape mismatch"), 404),
 ])
 def test_http_error_before_generation(server_source, error, status):
-    """Only tokenless prompts change status. Keep upstream's other errors intact."""
+    """Distinguish thermal rejection and empty prompts from upstream lookup errors."""
     namespace = {"logging": logging, "json": json,
                  "GenerationArguments": SimpleNamespace, "ModelDescription": SimpleNamespace,
                  "SamplingArguments": SimpleNamespace, "LogitsProcessorArguments": SimpleNamespace,
@@ -409,6 +411,7 @@ def test_http_error_before_generation(server_source, error, status):
             response = connection.getresponse()
             body = response.read().decode()
             assert response.status == status
+            assert response.getheader("Retry-After") == ("1" if status == 503 else None)
             assert json.loads(body)["error"] == str(error)
         finally:
             connection.close()

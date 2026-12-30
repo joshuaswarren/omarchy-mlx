@@ -98,6 +98,7 @@ def sizes(batch):
 
 @pytest.fixture
 def server(tmp_path, monkeypatch):
+    monkeypatch.delenv(shim.BOUNDED_BATCH_ENV, raising=False)
     source = os.getenv("MLX_LM_SERVER_SOURCE")
     if not source:
         installed = importlib.util.find_spec("mlx_lm")
@@ -183,21 +184,24 @@ class Loop:
             ]
             for patch in self.patches:
                 patch.start()
-            self.governor = shim.install_thermal_governor(server)
+            self.governor = shim.install_batch_controls(server)
         self.worker = server.ResponseGenerator(provider, cache)
         self.worker._log_cache_stats = lambda: None
 
-    def submit(self, name):
-        rqueue = queue.Queue()
+    def arguments(self):
         sampling = self.server.SamplingArguments(temperature=0.0, top_p=1.0, top_k=0, min_p=0.0,
                                                   xtc_probability=0.0, xtc_threshold=0.0)
         logits = self.server.LogitsProcessorArguments(
             logit_bias=None, repetition_penalty=1.0, repetition_context_size=20,
             presence_penalty=0.0, presence_context_size=20, frequency_penalty=0.0,
             frequency_context_size=20)
-        args = NS(model=self.model, seed=None, stop_words=[], max_tokens=8, top_logprobs=0,
+        return NS(model=self.model, seed=None, stop_words=[], max_tokens=8, top_logprobs=0,
                   num_draft_tokens=0, logprobs=False, sampling=sampling, logits=logits)
-        self.worker.requests.put((rqueue, NS(prompt=name), args))
+
+    def submit(self, name):
+        """Put already accepted work behind generate()'s admission check."""
+        rqueue = queue.Queue()
+        self.worker.requests.put((rqueue, NS(prompt=name), self.arguments()))
         return NS(name=name, rqueue=rqueue, ctx=None)
 
     def admitted(self, job, timeout=5.0):
@@ -260,9 +264,45 @@ def test_pinned_generator_reads_the_governed_sizes_on_every_step(server):
     assert "return self._next_request(timeout)" in server_source
 
 
+@pytest.mark.parametrize("resident", [1, 4])
+def test_throttled_scheduler_halves_limit_rejects_prefills_and_recovers(server, resident, monkeypatch):
+    """Exercise the public submission path, not a direct write to the worker queue."""
+    monkeypatch.setenv(shim.BOUNDED_BATCH_ENV, "1")
+    loop = Loop(server, decode_concurrency=4, prompt_concurrency=2)
+    try:
+        def generate(name):
+            return loop.worker.generate(NS(prompt=name), loop.arguments())
+
+        for i in range(resident):
+            generate(str(i))
+        assert loop.wait_for(lambda: loop.batch.uid_count == resident)
+        assert sizes(loop.batch) == (4, 2, 512)
+        assert loop.governor.observe().state == "nominal"
+
+        loop.reading["hot"] = True
+        assert loop.wait_for(lambda: sizes(loop.batch) == (2, 1, 256))
+        assert loop.governor.observe().state == "throttled"
+        with mock.patch.object(loop.worker.requests, "put",
+                               side_effect=AssertionError("throttled prefill enqueued")), \
+                pytest.raises(RuntimeError, match="thermal_throttled"):
+            generate("rejected")
+        assert sizes(loop.batch) == (2, 1, 256)
+        assert loop.batch.log == [("insert", uid) for uid in range(1, resident + 1)]
+
+        loop.reading["hot"] = False
+        assert loop.wait_for(lambda: sizes(loop.batch) == (4, 2, 512))
+        assert loop.governor.observe().state == "nominal"
+        loop.batch.release[1].set()
+        assert loop.wait_for(lambda: ("finish", 1) in loop.batch.log)
+        generate("retry")
+        assert loop.wait_for(lambda: loop.batch.uid_count == resident + 1)
+    finally:
+        loop.stop()
+
+
 @pytest.mark.parametrize("sense_every_turn", [True, False],
                          ids=["sense-every-turn", "sense-once-a-second"])
-def test_hot_loop_cuts_the_batch_by_at_least_a_fifth_and_queues_the_next_request(
+def test_hot_loop_cuts_the_batch_and_queues_previously_accepted_work(
         server, sense_every_turn):
     loop = Loop(server, decode_concurrency=4, prompt_concurrency=4,
                 sense_every_turn=sense_every_turn)
@@ -281,7 +321,7 @@ def test_hot_loop_cuts_the_batch_by_at_least_a_fifth_and_queues_the_next_request
         for now, was in zip(hot_sizes, admitted):
             assert now <= was * (1 - thermal.MIN_BATCH_REDUCTION)
 
-        # The two admitted requests decode on; a third arrival waits in the queue.
+        # Two requests decode on; simulate a third already in the queue when heat rose.
         third = loop.submit("third")
         assert not loop.admitted(third, timeout=0.8)
         assert loop.batch.log == [("insert", 1), ("insert", 2)]
@@ -312,7 +352,7 @@ def test_cool_loop_admits_every_arrival_while_the_batch_is_full(server):
         loop.stop()
 
 
-def test_managed_concurrency_cannot_shrink_its_batch_and_queues_the_rest(server):
+def test_one_slot_batch_cannot_shrink_and_queues_previously_accepted_work(server):
     loop = Loop(server, decode_concurrency=1, prompt_concurrency=1)
     try:
         loop.reading["hot"] = True

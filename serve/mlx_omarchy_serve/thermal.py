@@ -8,13 +8,13 @@ and the request hook can size the prefill chunk. Fanless machines report
 ``fan_rpm`` None; a host with no SoC sensor claims no pressure.
 
 ``BatchGovernor`` closes the loop from a reading to what the batch does
-about it. Over the threshold it keeps half of every admitted size (the
-decode batch, the prefill batch, the prefill chunk) and queues new requests
-instead of admitting them past the shrunken batch. It stands down only after
-the pressure has fallen ``HYSTERESIS`` under the threshold, so a reading that
-sits on the threshold cannot flip the batch back and forth. The loop senses
-at most once per ``SAMPLE_INTERVAL_S`` however often the server asks, so a
-decode loop that asks on every step pays one sensor read per second.
+about it. Throttling halves the decode batch, prefill batch and prefill
+chunk. Critical pressure further limits decode to one slot. In either
+state the server rejects new prefills and drains already accepted work.
+It reopens admission after pressure falls ``HYSTERESIS`` below the
+threshold, so a reading on the threshold cannot flip the batch back and
+forth. The loop senses at most once per ``SAMPLE_INTERVAL_S`` however
+often the server asks.
 
 ``BatchGovernor`` also reports a *sustained* governor state, not a single
 hot reading: ``thermal_pressure_event`` fires once the die has held over the
@@ -50,7 +50,7 @@ MIN_PREFILL_STEP_TOKENS = 64
 # Half clears the contract the release gate pins (a cut of at least a
 # fifth) for every admitted batch of two or more. The floor is one request:
 # a server launched with concurrency 1 cannot shrink its request batch and
-# queues the rest instead.
+# still rejects new prefills.
 BATCH_KEEP = 0.5
 MIN_BATCH_SIZE = 1
 MIN_BATCH_REDUCTION = 0.2
@@ -221,9 +221,9 @@ def agent_slot_ceiling(state: str, admitted_slots: int | None,
 class GovernorDecision:
     """What the batch runs with for the reading it was made from.
 
-    ``queueing`` is set while the SoC is over the threshold: a request that
-    would take the batch past ``batch_size`` waits in the queue instead of
-    being admitted. A size is None when the server was launched without one
+    ``queueing`` is set while the SoC is hot: previously accepted work
+    waits rather than exceeding ``batch_size``. New submissions are rejected
+    until nominal. A size is None when the server was launched without one
     and mlx-lm keeps its own choice.
 
     ``admitted_batch_size`` is the decode batch the server was launched with,

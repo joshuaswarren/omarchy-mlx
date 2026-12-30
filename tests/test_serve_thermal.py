@@ -5,7 +5,7 @@ macsmc-battery (community record 47bd68fd, 13-inch M1). The die sensors and
 the fans are hwmon channels of the macsmc device, labelled by SMC key. The
 sampler reads them; the governor closes the loop from a reading to the
 sizes the batch runs with and to whether new requests are admitted or
-queued; /health publishes the decision. The fake server below carries the
+rejected; /health publishes the decision. The fake server below carries the
 surfaces the pinned mlx-lm 0.31.3 loop gives the governor;
 test_serve_thermal_pinned_loop.py drives that real loop.
 """
@@ -245,6 +245,9 @@ def fake_server(step=512, decode_concurrency=None, prompt_concurrency=None):
             calls.append(self.cli_args.prefill_step_size)
             return "tokenized"
 
+        def generate(self, request, generation_args):
+            self.requests.put((queue.Queue(), request, generation_args))
+
         def _next_request(self, timeout=None):  # upstream: a timeout waits, None polls
             try:
                 if timeout is not None:
@@ -362,12 +365,41 @@ class GovernorHookTests(unittest.TestCase):
             gen = mod.ResponseGenerator()
             batch = mod.BatchGenerator(completion_batch_size=8, prefill_batch_size=4, prefill_step_size=512)
             gen._tokenize(None, None, None)
-            job = ("rqueue", "request", "args")
-            gen.requests.put(job)
-            self.assertIs(gen._next_request(), job)
+            gen.generate("request", "args")
+            self.assertEqual(gen._next_request()[1:], ("request", "args"))
         self.assertEqual(read.call_count, 0)
         self.assertEqual(gen.cli_args.prefill_step_size, 512)
         self.assertEqual(sizes(batch), (8, 4, 512))
+
+    def test_prefills_rejected_even_before_first_batch_until_pressure_clears(self):
+        mod = fake_server()
+        shim.install_thermal_governor(mod)
+        gen = mod.ResponseGenerator()
+        with SENSE_EVERY_TURN, mock.patch.object(thermal, "read_sample") as sense:
+            sense.return_value = hot()
+            with self.assertRaisesRegex(RuntimeError, "thermal_throttled"):
+                gen.generate("first", None)
+            self.assertTrue(gen.requests.empty())
+
+            sense.return_value = cool()
+            gen.generate("retry", None)
+            self.assertEqual(gen._next_request()[1], "retry")
+            batch = mod.BatchGenerator(completion_batch_size=8, prefill_batch_size=4)
+            self.assertEqual(batch.completion_batch_size, 8)
+
+            band = thermal.PRESSURE_THRESHOLD - thermal.HYSTERESIS / 2
+            for pressure, limit in ((0.9, 4), (1.0, 1), (band, 4)):
+                sense.return_value = reading(pressure)
+                self.assertIsNone(gen._next_request())
+                self.assertEqual(batch.completion_batch_size, limit)
+                with self.assertRaisesRegex(RuntimeError, "thermal_throttled"):
+                    gen.generate("blocked", None)
+                self.assertTrue(gen.requests.empty())
+
+            sense.return_value = cool()
+            gen.generate("recovered", None)
+            self.assertEqual(gen._next_request()[1], "recovered")
+            self.assertEqual(batch.completion_batch_size, 8)
 
     def test_hot_poll_shrinks_the_live_batch_by_at_least_a_fifth_and_coolest_restores_it(self):
         mod = fake_server(step=2048, decode_concurrency=32, prompt_concurrency=8)
@@ -419,9 +451,8 @@ class GovernorHookTests(unittest.TestCase):
         with SENSE_EVERY_TURN, mock.patch.object(thermal, "read_sample", return_value=hot()) as read:
             batch = mod.BatchGenerator(completion_batch_size=2, prefill_batch_size=2,
                                        prefill_step_size=512)
-            job = ("rqueue", "request", "args")
-            gen.requests.put(job)
-            self.assertIs(gen._next_request(), job)
+            gen.generate("request", "args")
+            self.assertEqual(gen._next_request()[1:], ("request", "args"))
             gen._tokenize(None, None, None)
         self.assertEqual(read.call_count, 0)
         self.assertEqual((gen.cli_args.prefill_step_size, sizes(batch)), (512, (2, 2, 512)))
