@@ -576,9 +576,15 @@ layout(set = 0, binding = 10, std430) readonly coherent buffer Sum0V4 {
 layout(set = 0, binding = 11, std430) readonly buffer NormWeightV4 {
   uvec4 values[];
 } norm_weight_v4;
+#if defined(QMM_RESNORM_D2560)
+layout(set = 0, binding = 12, std430) writeonly buffer NormOutputU32 {
+  uint values[];
+} norm_output_u32;
+#else
 layout(set = 0, binding = 12, std430) writeonly buffer NormOutputV4 {
   uvec4 values[];
 } norm_output_v4;
+#endif
 #endif
 #if defined(QMM_RESNORM_VEC)
 layout(set = 0, binding = 10, std430) readonly coherent buffer Sum0Vec4 {
@@ -3081,7 +3087,7 @@ void main() {
   }
   if (lane_in_slot == 0u) {
 #if defined(QMM_RESNORM_PACK32) && (ROWS_PER_SLOT == 2)
-    // Host guarantees n in {2048, 4096} (even); checking column + 1u < n
+    // Host guarantees n in {2048, 2560, 4096} (even); checking column + 1u < n
     // keeps the packed 2-bf16 store strictly in-bounds even if odd n arrived.
     if (column + 1u < n) {
       uint c2 = column >> 1u;
@@ -3156,6 +3162,78 @@ void main() {
   // Bit-identical to fast_norm_apple.comp on the 256-thread path; when
   // QMM_RESNORM_D4096_512T is enabled, uses its own 16-subgroup (512t x 8-elem)
   // reduction tree (cf. fast_norm_apple.comp:15-16). Barriers are workgroup-uniform.
+#if defined(QMM_RESNORM_D2560)
+  // row_length == 2560 (host gate). fast_norm_apple.comp gives lane l the ten
+  // elements from 10 l: five 32-bit words from word 5 l, which always lie in two
+  // adjacent uvec4. Loading those once replaces ten scalar loads per pass; the
+  // addition order and the 8-subgroup tree stay the same, so the bits do too.
+  // (One uvec4 per lane over ten subgroups would be another tree.)
+  {
+    uint nw_base = params.rhs_offset >> 3u;
+    uint first = lane * 5u;
+    uint sw[5];
+    uint ww[5];
+    #define RN5_ALIGN(q0, q1, dst) { \
+      uvec4 _a = q0; \
+      uvec4 _b = q1; \
+      if ((first & 1u) != 0u) { \
+        _a = uvec4(_a.yzw, _b.x); \
+        _b = uvec4(_b.yzw, 0u); \
+      } \
+      if ((first & 2u) != 0u) { \
+        _a = uvec4(_a.zw, _b.xy); \
+        _b = uvec4(_b.zw, 0u, 0u); \
+      } \
+      dst[0] = _a.x; \
+      dst[1] = _a.y; \
+      dst[2] = _a.z; \
+      dst[3] = _a.w; \
+      dst[4] = _b.x; \
+    }
+    if (lane < 256u) {
+      uint quad = first >> 2u;
+      uvec4 s0 = sum0_v4.values[quad];
+      uvec4 s1 = sum0_v4.values[quad + 1u];
+      uvec4 w0 = norm_weight_v4.values[nw_base + quad];
+      uvec4 w1 = norm_weight_v4.values[nw_base + quad + 1u];
+      RN5_ALIGN(s0, s1, sw)
+      RN5_ALIGN(w0, w1, ww)
+      for (uint i = 0u; i < 5u; ++i) {
+        float a0 = uintBitsToFloat((sw[i] & 0xFFFFu) << 16u);
+        float a1 = uintBitsToFloat(sw[i] & 0xFFFF0000u);
+        reg_sq += a0 * a0;
+        reg_sq += a1 * a1;
+      }
+      float sub_partial = subgroupAdd(reg_sq);
+      if (sub_lane == 0u) {
+        s_resnorm_partial[sub_id] = sub_partial;
+      }
+    }
+    #undef RN5_ALIGN
+    barrier();
+    if (lane < 256u) {
+      float v = (sub_lane < 8u) ? s_resnorm_partial[sub_lane] : 0.0;
+      float total_sq = subgroupAdd(v);
+      // Divide by the runtime width: a constant divisor may fold to another
+      // reciprocal than the kernel this mirrors computes.
+      float mean_square = total_sq / float(row_length);
+      float norm = inversesqrt(mean_square + eps);
+      if ((params.flags & 0x8000000u) != 0u) {
+        norm = inversesqrt(fma(total_sq, 1.0f / float(row_length), eps));
+      }
+      for (uint i = 0u; i < 5u; ++i) {
+        precise float nw0 =
+            norm * uintBitsToFloat((ww[i] & 0xFFFFu) << 16u);
+        precise float nw1 = norm * uintBitsToFloat(ww[i] & 0xFFFF0000u);
+        precise float r0 = uintBitsToFloat((sw[i] & 0xFFFFu) << 16u) * nw0;
+        precise float r1 = uintBitsToFloat(sw[i] & 0xFFFF0000u) * nw1;
+        norm_output_u32.values[first + i] =
+            uint(STORE_VALUE(r0)) | (uint(STORE_VALUE(r1)) << 16u);
+      }
+    }
+    return;
+  }
+#else
 #if defined(QMM_RESNORM_D2048)
   if (row_length == 2048u &&
       params.lhs_size != 1u && (params.rhs_offset & 7u) == 0u) {
@@ -3360,6 +3438,7 @@ void main() {
       return;
     }
   }
+#endif
 #endif
 #if defined(QMM_RESNORM_VEC)
   if (reg_path) {

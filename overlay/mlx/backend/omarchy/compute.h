@@ -3411,6 +3411,11 @@ enum class ComputeKernel : uint16_t {
   GatedDeltaProductWyPrepK64BF16,
   GatedDeltaProductWyScanK64BF16,
   GatedDeltaProductWyOutK64BF16,
+  // QmmVecQ4ResNormVec4BF16R2S32W2 for D == 2560 only: fast-only loop, packed
+  // stores and a coalesced RMSNorm tail (qmm_vec.comp -DQMM_RESNORM_D2560),
+  // bit-identical. Appended before Count so earlier ComputeKernel ids stay
+  // stable.
+  QmmVecQ4ResNormVec4BF16R2S32W2FastD2560,
   Count,
 };
 
