@@ -69,6 +69,10 @@ class FakeServer:
                     return
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 tokens = server.tokens
+                # Faithful to the pinned server: a `model` other than its registry key is a path to load.
+                if body.get("model", "default_model") != "default_model":
+                    self.json({"error": "Cannot find an appropriate cached snapshot folder"}, 404)
+                    return
                 assert body["stream"] is True and body["stream_options"]["include_usage"] is True
                 assert body["messages"][0] == {"role": "system", "content": gate.PREFIX}
                 tail = body["messages"][1]["content"]

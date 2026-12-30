@@ -144,7 +144,9 @@ def read_stream(response):
 
 def slot_request(port, slot, *, timeout=REQUEST_TIMEOUT_S):
     body = {
-        "model": "g29",
+        # The pinned server resolves `model` through its registry ("default_model" is the
+        # model it loaded); any other name is a path or repo to load, which fails offline.
+        "model": "default_model",
         "messages": [
             {"role": "system", "content": PREFIX},
             {"role": "user", "content": suffix(slot)},
