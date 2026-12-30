@@ -1,0 +1,240 @@
+VRAM/RAM expert placement for MoE checkpoints (omarchy_mlx.moe_expert_placement):
+a switched projection can load as BankedQuantizedSwitchLinear, two
+QuantizedSwitchLinear banks (banks.vram, banks.ram) plus weight_placement
+(0 = vram, 1 = ram) and bank_index (slot inside the bank, ranked by expert
+id). The banks are separate checkpoint tensors because the Omarchy weight
+fill places every loaded tensor by load order: a banked checkpoint keeps
+the dense weights and the vram banks in its first shards and the ram banks
+in its last ones, and load_model, detecting a banked shard from its header,
+loads the shards in name order instead of glob order so the dense weights
+and the vram banks reach the device-local heap first. Unsorted (decode-sized) calls
+gather both banks with the other bank's rows masked to slot 0; sorted
+calls re-sort the rows bank-major and gather each bank once. Non-banked
+checkpoints load exactly as before.
+
+--- a/mlx_lm/models/switch_layers.py
++++ b/mlx_lm/models/switch_layers.py
+@@ -203,6 +203,131 @@
+         return out
+ 
+ 
++class BankedQuantizedSwitchLinear(nn.Module):
++    """A quantized switched projection whose experts live in two banks.
++
++    ``banks.vram`` holds the experts a placement plan keeps in the
++    device-local heap and ``banks.ram`` the rest
++    (omarchy_mlx.moe_expert_placement). ``weight_placement`` (0 = vram,
++    1 = ram) and ``bank_index`` (the expert's slot inside its bank, ranked
++    by ascending id) map a routed expert id to its bank. The banks are
++    separate checkpoint tensors because the Omarchy weight fill places each
++    loaded tensor by load order: ``mlx_lm.utils.load_model`` evaluates every
++    vram bank before any ram bank.
++
++    Unsorted calls (decode-sized: fewer than 64 routed rows) gather both
++    banks over every row and mask the rows of the other bank; the masked
++    rows all read slot 0, so the extra weight traffic is one expert per
++    bank. Sorted calls re-sort the rows bank-major, which keeps each bank's
++    local indices non-decreasing, and gather each bank once over exactly
++    its own rows.
++    """
++
++    _BANKS = ("vram", "ram")
++
++    def __init__(
++        self,
++        input_dims: int,
++        output_dims: int,
++        vram_experts: int,
++        ram_experts: int,
++        bias: bool = True,
++        group_size: int = 64,
++        bits: int = 4,
++        mode: str = "affine",
++    ):
++        super().__init__()
++        # Both banks start as placeholders of the checkpoint's bank shapes
++        # (load_weights checks shapes); load_weights replaces them with the
++        # bank tensors and the two vectors below with the plan's. A plain
++        # container with named children: integer-like keys (a ModuleList)
++        # cannot round-trip through load_weights.
++        self.banks = nn.Module()
++        for name, count in zip(self._BANKS, (vram_experts, ram_experts)):
++            setattr(
++                self.banks,
++                name,
++                QuantizedSwitchLinear(
++                    input_dims, output_dims, count, bias, group_size, bits, mode
++                ),
++            )
++        num_experts = vram_experts + ram_experts
++        self.weight_placement = mx.zeros((num_experts,), mx.int32)
++        self.bank_index = mx.arange(num_experts, dtype=mx.int32)
++        self.group_size = group_size
++        self.bits = bits
++        self.mode = mode
++        self.freeze()
++
++    @property
++    def input_dims(self):
++        return self.banks["vram"].input_dims
++
++    @property
++    def output_dims(self):
++        return self.banks["vram"].output_dims
++
++    @property
++    def num_experts(self):
++        return self["weight_placement"].shape[0]
++
++    def _gather(self, bank, x, local, sorted_indices):
++        y = mx.gather_qmm(
++            x,
++            bank["weight"],
++            bank["scales"],
++            bank.get("biases"),
++            rhs_indices=local,
++            transpose=True,
++            group_size=bank.group_size,
++            bits=bank.bits,
++            mode=bank.mode,
++            sorted_indices=sorted_indices,
++        )
++        if "bias" in bank:
++            y = y + mx.expand_dims(bank["bias"][local], -2)
++        return y
++
++    def __call__(self, x, indices, sorted_indices=False):
++        shape = indices.shape + x.shape[indices.ndim :]
++        rows = indices.reshape(-1)
++        placement = self["weight_placement"][rows]
++        slot = self["bank_index"][rows]
++        x_rows = mx.broadcast_to(x, shape).reshape((-1,) + shape[indices.ndim :])
++        if sorted_indices:
++            return self._sorted_call(x_rows, placement, slot, shape)
++        out = None
++        for bank_id, name in enumerate(self._BANKS):
++            if self.banks[name].num_experts == 0:
++                continue
++            keep = placement == bank_id
++            y = self._gather(
++                self.banks[name], x_rows, mx.where(keep, slot, 0), False
++            )
++            y = mx.where(mx.expand_dims(keep, (-1, -2)), y, 0.0)
++            out = y if out is None else out + y
++        return out.reshape(shape[:-1] + (out.shape[-1],))
++
++    def _sorted_call(self, x_rows, placement, slot, shape):
++        # Bank-major order: every vram row (by slot) precedes every ram row
++        # (by slot), so each bank sees non-decreasing local indices.
++        order = mx.argsort(
++            mx.where(placement == 0, slot, self.num_experts + slot)
++        )
++        xs = x_rows[order]
++        slots = slot[order]
++        split = int(mx.sum(placement[order] == 0).item())
++        pieces = []
++        for bank_id, name in enumerate(self._BANKS):
++            lo, hi = (0, split) if bank_id == 0 else (split, xs.shape[0])
++            if hi > lo:
++                pieces.append(
++                    self._gather(self.banks[name], xs[lo:hi], slots[lo:hi], True)
++                )
++        y = pieces[0] if len(pieces) == 1 else mx.concatenate(pieces, axis=0)
++        return y[mx.argsort(order)].reshape(shape[:-1] + (y.shape[-1],))
++
++
+ class SwitchLinear(nn.Module):
+     def __init__(
+         self, input_dims: int, output_dims: int, num_experts: int, bias: bool = True
+@@ -247,8 +372,22 @@
+         bits: int = 4,
+         mode: str = "affine",
+         per_expert_bits=None,
++        banked: bool = False,
++        bank_sizes=None,
+     ):
+         num_experts, output_dims, input_dims = self.weight.shape
++        if banked:
++            # omarchy_mlx.moe_expert_placement: two banks placed by load
++            # order instead of one stacked tensor.
++            if per_expert_bits is not None:
++                raise ValueError(
++                    "banked expert placement cannot be combined with per-expert bit widths"
++                )
++            vram_experts, ram_experts = bank_sizes or (num_experts, 0)
++            return BankedQuantizedSwitchLinear(
++                input_dims, output_dims, vram_experts, ram_experts, False,
++                group_size, bits, mode,
++            )
+         ql = QuantizedSwitchLinear(
+             input_dims,
+             output_dims,
+--- a/mlx_lm/utils.py
++++ b/mlx_lm/utils.py
+@@ -261,6 +261,23 @@
+     return Path(snapshot_download(hf_repo, local_files_only=True))
+ 
+ 
++
++def _has_vram_bank(path) -> bool:
++    """Whether a Safetensors shard stores vram expert banks, from its header."""
++    try:
++        import json
++        import struct
++
++        with open(path, "rb") as handle:
++            (header_bytes,) = struct.unpack("<Q", handle.read(8))
++            header = handle.read(header_bytes)
++        return any(
++            key.endswith(".banks.vram.weight") for key in json.loads(header)
++        )
++    except Exception:
++        return False
++
++
+ def load_config(model_path: Path) -> dict:
+     with open(model_path / "config.json", "r") as f:
+         config = json.load(f)
+@@ -353,6 +370,13 @@
+         raise FileNotFoundError(f"No safetensors found in {model_path}")
+ 
+     weights = {}
++    # A banked expert checkpoint (omarchy_mlx.moe_expert_placement) keeps
++    # the dense weights and the vram banks in its first shards and the ram
++    # banks in its last ones, and the Omarchy weight fill places each
++    # loaded tensor by load order; load such a checkpoint in shard-name
++    # order instead of glob order.
++    if any(_has_vram_bank(wf) for wf in weight_files):
++        weight_files.sort()
+     for wf in weight_files:
+         weights.update(mx.load(wf))
+ 
+@@ -398,6 +422,28 @@
+                         f"{p}.weight_bits"
+                     ].tolist()
+                 return params
++            stacked = getattr(m, "weight", None)
++            if (
++                f"{p}.banks.vram.weight" in weights
++                and stacked is not None
++                and stacked.ndim == 3
++            ):
++                # Banked expert checkpoint: the vram bank names the
++                # quantization and the module becomes two banks.
++                params = infer_quant_config(
++                    p,
++                    m,
++                    {f"{p}.weight": weights[f"{p}.banks.vram.weight"],
++                     f"{p}.scales": weights[f"{p}.banks.vram.scales"]},
++                )
++                params["banked"] = True
++                params["bank_sizes"] = (
++                    weights[f"{p}.banks.vram.weight"].shape[0],
++                    weights[f"{p}.banks.ram.weight"].shape[0]
++                    if f"{p}.banks.ram.weight" in weights
++                    else 0,
++                )
++                return params
+             if not hasattr(m, "to_quantized"):
+                 return False
+             if f"{p}.scales" not in weights:
