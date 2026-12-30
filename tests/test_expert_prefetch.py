@@ -114,6 +114,70 @@ def test_failed_prefetch_falls_back_to_a_demand_read(checkpoint, resident, monke
     stream.close()
 
 
+def test_in_flight_prefetch_error_is_retried_on_demand(checkpoint, monkeypatch):
+    _, stream = load(checkpoint, TOP_K)
+    started, release = threading.Event(), threading.Event()
+    read = ep.ExpertStream._read
+
+    def flaky(self, pool, expert, slot):
+        if threading.current_thread().name.startswith("expert-prefetch"):
+            started.set()
+            assert release.wait(5)
+            raise OSError("late prefetch failure")
+        return read(self, pool, expert, slot)
+
+    monkeypatch.setattr(ep.ExpertStream, "_read", flaky)
+    try:
+        stream.prefetch(1, [0])
+        assert started.wait(5)
+        late = stream.begin(1, [0])
+        assert stream.stats.prefetch_late == 1
+        release.set()
+        rows = stream.finish(1, [0], late)
+        assert rows == {0: 0}
+        assert stream.stats.misses == 1
+        assert stream.stats.read_bytes == expert_bytes(checkpoint)
+    finally:
+        release.set()
+        stream.close()
+
+
+def test_reclaiming_a_wrong_prediction_preserves_queued_demand(checkpoint, monkeypatch):
+    _, stream = load(checkpoint, TOP_K, readers=1)
+    started, reclaim, demand = threading.Event(), threading.Event(), threading.Event()
+    read, take = ep.ExpertStream._read, stream._take_slot
+
+    def gated(self, pool, expert, slot):
+        if expert == 0:
+            started.set()
+            assert reclaim.wait(5)
+        else:
+            assert demand.wait(5)
+        return read(self, pool, expert, slot)
+
+    def take_slot(pool, keep):
+        slot = take(pool, keep)
+        if slot is None:
+            reclaim.set()  # the third miss must reuse the row held by expert 0
+        return slot
+
+    monkeypatch.setattr(ep.ExpertStream, "_read", gated)
+    monkeypatch.setattr(stream, "_take_slot", take_slot)
+    try:
+        stream.prefetch(1, [0])
+        assert started.wait(5)
+        needed = [1, 2, 3]
+        late = stream.begin(1, needed)
+        demand.set()
+        rows = stream.finish(1, needed, late)
+        assert set(rows.values()) == {0, 1, 2}
+        assert stream.stats.read_bytes == 4 * expert_bytes(checkpoint)
+    finally:
+        reclaim.set()
+        demand.set()
+        stream.close()
+
+
 def _settled(prefetch):
     """prefetch() that returns once its reads have ended, so a test does not race them."""
     def run(self, layer, experts):
@@ -145,22 +209,36 @@ def test_prefetched_experts_are_used_by_the_next_layer(checkpoint, monkeypatch):
     stream.close()
 
 
-def test_the_next_layer_loads_while_the_current_one_does(checkpoint, monkeypatch):
-    """Layer 0's demand reads are held until a read of layer 1 has started, so a serial order would time out."""
+def test_next_layer_io_overlaps_current_layer_reads_and_decode(checkpoint, monkeypatch):
+    """Hold the next read open until the first SwitchGLU output has actually been evaluated."""
     model, stream = load(checkpoint, 6)
     read, started, overlapped = ep.ExpertStream._read, threading.Event(), []
+    release = threading.Event()
+    track = stream.track
 
     def gated(self, pool, expert, slot):
         if pool is self.pools[1]:
             started.set()
+            assert release.wait(10)
         elif pool is self.pools[0]:
-            overlapped.append(started.wait(10))
+            overlapped.append(started.wait(5))
         return read(self, pool, expert, slot)
 
+    def observe(out):
+        track(out)
+        if not release.is_set():
+            mx.eval(out)
+            assert any(f.running() for f in stream.pools[1].reading.values())
+            release.set()
+
     monkeypatch.setattr(ep.ExpertStream, "_read", gated)
-    mx.eval(model(mx.array([[5]])))
-    assert overlapped and all(overlapped)
-    stream.close()
+    monkeypatch.setattr(stream, "track", observe)
+    try:
+        mx.eval(model(mx.array([[5]])))
+        assert overlapped and all(overlapped) and release.is_set()
+    finally:
+        release.set()
+        stream.close()
 
 
 def test_an_unevaluated_output_survives_the_next_step(checkpoint):
@@ -204,6 +282,45 @@ def test_other_per_expert_arrays_are_refused(checkpoint, name):
     setattr(model.layers[2].mlp.switch_mlp.up_proj, name, mx.zeros((EXPERTS, 1)))
     with pytest.raises(ValueError, match=f"layer 2 up_proj.*{name}"):
         ep.stream_moe(model, checkpoint, 8 * LAYERS * expert_bytes(checkpoint))
+
+
+def test_drain_counts_completed_reads_without_evicting_warm_rows(checkpoint):
+    _, stream = load(checkpoint, TOP_K)
+    try:
+        stream.prefetch(1, [0])
+        stream.drain()
+        assert stream.stats.read_bytes == expert_bytes(checkpoint)
+        stream.reset_stats()
+        late = stream.begin(1, [0])
+        stream.finish(1, [0], late)
+        assert stream.stats.prefetch_hits == 1
+        assert stream.stats.read_bytes == 0
+    finally:
+        stream.close()
+
+
+def test_benchmark_requires_large_model_matching_tokens_and_consistent_storage_backed_gains():
+    from scripts.expert_prefetch_bench import g25_passes
+
+    rows = [
+        {"prefetch": on, "prefetch_reads": int(on), "read_bytes": 128, "storage_bytes": 128}
+        for on in (False, True, True, False)
+    ]
+    result = {"parameters": 95_000_000_000, "tokens_identical": True, "gain": 0.1,
+              "pair_gains": [0.15, 0.05], "direct": False, "rows": rows}
+    assert g25_passes(result)
+    for change in ({"parameters": 94_999_999_999}, {"tokens_identical": False},
+                   {"gain": 0}, {"pair_gains": [0.2, -0.01]}):
+        assert not g25_passes(result | change)
+    rows[1]["storage_bytes"] = 0
+    assert not g25_passes(result)
+    result["direct"] = True
+    assert g25_passes(result)
+    rows[1]["prefetch_reads"] = 0
+    assert not g25_passes(result)
+    rows[1]["prefetch_reads"] = 1
+    rows[0]["read_bytes"] = 0
+    assert not g25_passes(result)
 
 
 def test_the_full_expert_tensors_are_not_parameters(checkpoint):

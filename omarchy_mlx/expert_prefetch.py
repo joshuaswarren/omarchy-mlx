@@ -20,7 +20,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterable, Sequence
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -214,21 +214,20 @@ class ExpertStream:
                 pool.prefetched.discard(expert)
                 pool.slot_of.move_to_end(expert, last=False)  # the first to be evicted
 
-    def begin(self, layer: int, experts: Iterable[int]) -> list[Future]:
-        """Start the demand reads of a step. The rows of `experts` stay put until the layer's next step."""
+    def begin(self, layer: int, experts: Iterable[int]) -> list[int]:
+        """Start demand reads and return the experts whose speculative reads are still in flight."""
         pool = self.pools[layer]
         needed = set(experts)
         if len(needed) > pool.slots:
             raise ValueError(f"layer {layer}: {len(needed)} experts in one step exceed {pool.slots} pool rows")
-        waits = []
+        late = []
         self._settle(pool, needed)
         for expert in needed:
             if expert not in pool.slot_of:
                 continue
             pool.slot_of.move_to_end(expert)
-            late = pool.reading.get(expert)
-            if late is not None:
-                waits.append(late)
+            if expert in pool.reading:
+                late.append(expert)
                 self.stats.prefetch_late += 1
             elif expert in pool.prefetched:
                 self.stats.prefetch_hits += 1
@@ -237,19 +236,28 @@ class ExpertStream:
             pool.prefetched.discard(expert)
         for expert in sorted(needed - pool.slot_of.keys()):
             slot = self._take_slot(pool, needed)
-            while slot is None:  # every other row is still being filled by a wrong guess
-                next(f for e, f in pool.reading.items() if e not in needed).exception()
-                self._settle(pool, needed)
-                slot = self._take_slot(pool, needed)
+            if slot is None:
+                # Only wrong predictions can yield a row. Settling the whole pool again
+                # would cancel queued demand reads that we just submitted.
+                stale = {f: e for e, f in pool.reading.items() if e not in needed}
+                start = time.perf_counter()
+                done, _ = wait(stale, return_when=FIRST_COMPLETED)
+                self.stats.wait_seconds += time.perf_counter() - start
+                self._drop(pool, stale[next(iter(done))])
+                slot = pool.free.pop()
             self._start(self._demand, pool, expert, slot)
-            waits.append(pool.reading[expert])
             self.stats.misses += 1
-        return waits
+        return late
 
-    def finish(self, layer: int, experts: Iterable[int], waits: Sequence[Future]) -> dict[int, int]:
-        """Wait for a step's reads. Returns expert -> pool row."""
+    def finish(self, layer: int, experts: Sequence[int], late: Sequence[int]) -> dict[int, int]:
+        """Wait for the requested rows, retrying a failed speculation once as a demand read."""
         pool = self.pools[layer]
         start = time.perf_counter()
+        for expert in late:
+            if pool.reading[expert].exception() is not None:
+                self._start(self._demand, pool, expert, pool.slot_of[expert])
+                self.stats.misses += 1
+        waits = (pool.reading[e] for e in experts if e in pool.reading)
         errors = [e for e in (f.exception() for f in waits) if e is not None]
         self.stats.wait_seconds += time.perf_counter() - start
         for expert in list(pool.reading):
@@ -287,6 +295,13 @@ class ExpertStream:
             pool.prefetched.clear()
             pool.slot_of.clear()
             pool.free = list(range(pool.slots - 1, -1, -1))
+
+    def drain(self):
+        """Finish outstanding work without evicting rows at a benchmark window boundary."""
+        self.sync()
+        for pool in self.pools.values():
+            for future in pool.reading.values():
+                future.exception()  # a wrong prediction may fail; begin() handles it on reuse
 
     def reset_stats(self):
         with self._lock:
@@ -345,10 +360,10 @@ class StreamedSwitchGLU(nn.Module):
     def _step(self, x, routes, shape, prediction):
         stream, layer = self._stream, self._layer
         needed = [int(e) for e in np.unique(routes)]
-        waits = stream.begin(layer, needed)
+        late = stream.begin(layer, needed)
         if prediction:
             self._start_prefetch(prediction)
-        slot_of = stream.finish(layer, needed, waits)
+        slot_of = stream.finish(layer, needed, late)
         table = np.zeros(stream.pools[layer].experts, np.uint32)
         table[needed] = [slot_of[e] for e in needed]
         out = self.switch(x, mx.array(table[routes].reshape(shape)))
