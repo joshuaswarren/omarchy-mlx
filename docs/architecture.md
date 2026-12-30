@@ -54,6 +54,33 @@ flowchart TB
   VK --> OUT[MLX arrays]
 ```
 
+## Two-device expert sharding
+
+`scripts/bench_expert_sharding.py` splits a single batch-one decode, not
+separate requests. Each GPU gets a process pinned before MLX initializes.
+Use `--devices 0,1` for local Vulkan devices, or `--peer` and `--peer-root`
+for an SSH worker. With a separate `--peer-icd PATH`, the second index is
+relative to that ICD. Both workers need the same converted Qwen3.5 MoE or
+Qwen4-Exp safetensors and the patched MLX-LM package.
+
+`--plan` reads headers only. `--split N` puts experts `[0,N)` on the driver
+and `[N,E)` on the peer at every layer. Packed weights, scales and biases
+are sliced before allocation. Discrete GPUs use the Vulkan checkpoint
+upload path and require a device-local allocation record for each tensor.
+Each budget excludes scratch and KV cache. The driver owns attention, the
+cache, global router and shared experts. It sends one activation and local
+IDs to the peer and restores pick order before MLX-LM weights the outputs.
+
+By default both expert partitions stay resident. `--page-peer` reads only
+the peer's selected rows per layer. Qwen4-Exp's sharded n-gram embeddings
+also read individual rows. The receipt distinguishes assigned weights from
+resident expert bytes and peak paged payload. Its decode interval includes
+I/O, communication and synchronization, excluding prefill, the first token
+and warmup. Both GPUs must execute routed experts during the timed interval.
+A supervisor on each rank holds the host lock through process teardown and
+a fresh GPU compute check. It records memory and temperature counters where
+available and writes the result only after both devices reopen successfully.
+
 ## Vulkan backend
 
 
