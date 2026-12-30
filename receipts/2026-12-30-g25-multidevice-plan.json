@@ -1,0 +1,64 @@
+{
+  "kind": "checkpoint-plan-and-software-validation",
+  "goal": "G25",
+  "hardware_acceptance": "not_run",
+  "source_commit": "c81bf995f8e8dd1c6702323c4e91b6c70bd78862",
+  "checkpoint": {
+    "model": "mlx-community/Qwen3.8-Flash-Next-Uncensored-oQ5e-mtp",
+    "revision": "c7d915c693e37fa11810d600b617adb4c36ff596",
+    "safetensors_files": 25,
+    "model_type": "qwen4_exp",
+    "text_parameters": 176943899521,
+    "excludes": ["vision_tower", "mtp", "I64 hash constants"],
+    "quantization": "affine, default 5 bits, group 64, with per-module overrides",
+    "manifest_sha256": "26c0bd273c5ab2c98a0287f5158f87f58fca85aea9f559b65476b4ccee96501c",
+    "manifest_scope": "config, selected text tensor headers, shard names and split; not weight contents"
+  },
+  "plan": {
+    "command": "python scripts/bench_expert_sharding.py --model CHECKPOINT --split 16 --page-peer --plan",
+    "layers": 48,
+    "experts_per_layer": 512,
+    "top_k": 10,
+    "file_backed_ngram_bytes": 38400184320,
+    "expert_pool_bytes": 83047219200,
+    "ranks": [
+      {
+        "role": "driver",
+        "expert_range_half_open": [0, 16],
+        "assigned_expert_bytes": 2595225600,
+        "planned_weight_payload_bytes": 6987183642,
+        "strict_binding_inputs": 2955
+      },
+      {
+        "role": "paged peer",
+        "expert_range_half_open": [16, 512],
+        "assigned_expert_bytes": 80451993600,
+        "planned_maximum_selected_row_bytes": 33792000,
+        "strict_binding_inputs": 432
+      }
+    ],
+    "method": "Read the actual checkpoint index and headers. Check binding separately using shape-only MLX arrays and the checkpoint's n-gram constants. Payloads exclude allocator overhead, staging, activations and KV cache. No measured residency."
+  },
+  "software_checks": [
+    {
+      "command": "OPENBLAS_NUM_THREADS=1 python -m pytest -q -s -x tests/test_expert_sharding.py",
+      "environment": "Linux x86_64, Python 3.11.2, upstream MLX CPU 0.32.4, MLX-LM 0.31.3",
+      "provenance": "mlx 0.32.4 mx=0.32.4 verified=match harness=c81bf995f core.cpython-311-x86_64-linux-gnu.so=sha256:1e99e5ce3969f6d4 libmlx.so=sha256:20f8ff465a7bbc99",
+      "passed": 18,
+      "comparison": "Seed 25 small fixtures, unsharded reference, rtol=1e-5, atol=1e-6 and exact greedy token IDs. Two processes for Qwen3.5 MoE; in-process paged peer for Qwen4-Exp."
+    },
+    {
+      "command": "OPENBLAS_NUM_THREADS=1 python -m pytest -q -s tests/test_expert_sharding.py tests/test_moe_expert_placement.py tests/test_collectors_workflow.py tests/test_capability_sim_guard.py tests/test_device_pool.py tests/test_lumi_expert_cache.py",
+      "environment": "Linux x86_64, Python 3.11.2, upstream MLX CPU 0.32.5, patched MLX-LM 0.31.3",
+      "provenance": "mlx 0.32.5 mx=0.32.5 verified=match harness=c81bf995f core.cpython-311-x86_64-linux-gnu.so=sha256:488b7b2df84f738d libmlx.so=sha256:2ce0d7cd60baff1e",
+      "passed": 106,
+      "subtests_passed": 5
+    }
+  ],
+  "live_decode": {
+    "status": "No dual-GPU allocation. Validation admission refused before GPU execution.",
+    "per_device_residency_bytes": null,
+    "completed_without_oom": null,
+    "decode_tok_s": null
+  }
+}
