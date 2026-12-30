@@ -51,7 +51,7 @@ def test_32k_plan_and_launch_share_prefill_cap_and_full_reservation(monkeypatch)
               "peak_estimate_bytes": 20 << 30}
     resolved = cli.Resolved("test", {"memory": memory, "availability": {"size_bytes": None}},
                             None, None, None, named=True)
-    monkeypatch.setattr(budget, "admit", lambda n, _: SimpleNamespace(required=n, fits=True, lines=[]))
+    monkeypatch.setattr(budget, "admit", lambda n, _, **kwargs: SimpleNamespace(required=n, fits=True, lines=[]))
     monkeypatch.setattr(budget, "disk_check", lambda *_: (True, 100 << 30, "/"))
     ctx = 32768
     opts = {"prompt_cache_size": 2, "prefill_step_tokens": 512,
