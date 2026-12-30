@@ -150,6 +150,16 @@ struct M2vDeviceFeatures {
   bool variable_pointers_storage_buffer{false};
   bool vulkan_memory_model{false};
   bool cooperative_matrix{false};
+  // Metal atomic parity (#2763): atomic<float> lowers to
+  // AtomicFloat32AddEXT and atomic_ulong to Int64Atomics. The reflection
+  // records the declared capability but not each atomic's storage class,
+  // so validate_dispatch requires the storage-buffer and workgroup bits
+  // together: a module using either class is legal only when its bit is
+  // enabled, and one bit the device lacks refuses the dispatch.
+  bool shader_buffer_float32_atomic_add{false};
+  bool shader_shared_float32_atomic_add{false};
+  bool shader_buffer_int64_atomics{false};
+  bool shader_shared_int64_atomics{false};
 };
 
 // Dispatch-time check of a resolved module against what the encoder will
