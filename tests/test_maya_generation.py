@@ -217,12 +217,7 @@ def exercise_g24(root):
     from mlx_lm.models.inkling2 import Model
     from mlx_lm.omarchy_maya import PromptCopy as LoopPromptCopy
 
-    from scripts.inkling2_micro import (
-        make_draft,
-        micro_model_args,
-        quantize_mixed,
-        tokenizer,
-    )
+    from scripts.inkling2_micro import make_draft, micro_model_args, quantize_mixed
     from scripts.profile_dflash2 import bf16_target, speculative, weights_sha256
 
     target = Model(micro_model_args())
@@ -239,7 +234,7 @@ def exercise_g24(root):
     real_draft = draft.draft_block
 
     def counting_draft(*args, **kwargs):
-        drafted.append(1)
+        drafted.append(kwargs['proposal_count'])
         return real_draft(*args, **kwargs)
 
     draft.draft_block = counting_draft
@@ -252,23 +247,27 @@ def exercise_g24(root):
         consulted.append(len(found))
         return found
 
-    # ONE decode invocation: drafter + suffix proposals over layerwise
-    # mixed-precision weights, all carried by this single call.
-    with patch.object(LoopPromptCopy, 'propose', counting_propose):
-        rows = list(stream_generate(
-            target, tokenizer(), prompt, draft_model=draft, max_tokens=12,
-            draft_vocab=vocab, prompt_copy=True, gate=False,
-        ))
-    assert [int(row.token) for row in rows] == reference
+    # Compare the trace to its own stream. Adaptive widths can change between
+    # two calls even when the greedy token IDs are identical.
+    rows = []
+
+    def recording_stream(*args, **kwargs):
+        for row in stream_generate(*args, **kwargs):
+            rows.append(row)
+            yield row
+
+    with (
+        patch.object(LoopPromptCopy, 'propose', counting_propose),
+        patch('mlx_lm.generate.stream_generate', side_effect=recording_stream) as stream,
+    ):
+        tokens, trace = speculative(target, prompt, len(reference), draft, vocab)
+    stream.assert_called_once()
+    assert tokens == [int(row.token) for row in rows] == reference
     assert drafted, 'the DFlash2 drafter never proposed inside the decode'
     assert consulted, 'the suffix proposer never ran inside the decode'
-
-    # Exercise the profiler on both patched series. This CPU fixture checks
-    # the trace, not the BF16 gate (upstream CPU GatherMM requires float32).
-    tokens, trace = speculative(target, prompt, len(reference), draft, vocab)
-    assert tokens == reference
     assert trace['overall']['accepted'] == sum(row.from_draft for row in rows)
-    assert trace['dflash2']['proposed'] > 0
+    assert trace['dflash2']['proposed'] == sum(drafted) > 0
+    assert trace['prompt_copy']['proposed'] == sum(consulted)
 
     # Verify the actual baseline and packing, without evaluating BF16 GatherMM.
     baseline = bf16_target()
