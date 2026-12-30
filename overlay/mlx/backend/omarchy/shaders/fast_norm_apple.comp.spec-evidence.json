@@ -1,0 +1,90 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "6ce22bd137ce46d0f15da6b191bac99132b33253c72039049afdc1782d442039",
+  "note": "Vulkan 1.3 dispatch on Apple M1 Max (G13C C0), Mesa Asahi 26.3.0-devel (aurora 1:26.3.0_devel.20261201.234660.a47a8a6766b-1), subgroup 32, required-subgroup-size pinned. glslc -O --target-env=vulkan1.3, Q4_SLC_PREFETCH=1, NORM_WG=256, io_mode=2 vector path. Fixture: 4 rows x 2048 BF16 (x in [-2,2], weight in [0.5,1.5]), epsilon 1e-5, matrix_k=1. Two extra workgroups run the prefetch path over 4096 uvec4 words (17*i+j); all 512 per-lane XOR sinks match the CPU-folded reference. Candidate output bit-identical to the pre-change kernel on the same fixture; two fresh runs, identical hash both times.",
+  "elements": 8192,
+  "output_sha256": "928f94c840409dccc3a5e00744e560c546d0edb1369d725a81cfc19de73d8c47",
+  "observations": [
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "bf16",
+      "candidate": [
+        0.38671875,
+        -1.109375,
+        -0.671875,
+        -0.326171875,
+        0.173828125,
+        0.1982421875,
+        -1.453125,
+        1.203125,
+        -0.0225830078125,
+        -0.76953125,
+        0.458984375,
+        0.640625,
+        0.87890625,
+        0.51953125,
+        0.10302734375,
+        -1.9765625
+      ],
+      "reference": [
+        0.38671875,
+        -1.109375,
+        -0.671875,
+        -0.326171875,
+        0.173828125,
+        0.1982421875,
+        -1.453125,
+        1.203125,
+        -0.0225830078125,
+        -0.76953125,
+        0.458984375,
+        0.640625,
+        0.87890625,
+        0.51953125,
+        0.10302734375,
+        -1.9765625
+      ]
+    },
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "bf16",
+      "candidate": [
+        0.38671875,
+        -1.109375,
+        -0.671875,
+        -0.326171875,
+        0.173828125,
+        0.1982421875,
+        -1.453125,
+        1.203125,
+        -0.0225830078125,
+        -0.76953125,
+        0.458984375,
+        0.640625,
+        0.87890625,
+        0.51953125,
+        0.10302734375,
+        -1.9765625
+      ],
+      "reference": [
+        0.38671875,
+        -1.109375,
+        -0.671875,
+        -0.326171875,
+        0.173828125,
+        0.1982421875,
+        -1.453125,
+        1.203125,
+        -0.0225830078125,
+        -0.76953125,
+        0.458984375,
+        0.640625,
+        0.87890625,
+        0.51953125,
+        0.10302734375,
+        -1.9765625
+      ]
+    }
+  ]
+}
