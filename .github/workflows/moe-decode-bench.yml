@@ -21,9 +21,13 @@ name: MoE decode benchmark
 #                 --allow-unverified-provenance, never a performance or
 #                 frontier-size claim.
 #
-#   (The frontier receipt pin job lands together with the recorded
-#   receipt: it holds receipts/2026-12-30-g25-frontier-tool-calls/ to its
-#   sha256 and re-checks the frontier contract on every touched PR.)
+#   frontier-receipt-pin ubuntu-24.04, no mlx. Holds the pinned frontier
+#                 receipt (a real 99.3B banked sparse-MoE decode with
+#                 mixed 2/3-bit expert quantization, recorded on an M1
+#                 Ultra, PR #3168) to its recorded sha256 and re-checks
+#                 the frontier contract (banked, mixed bit widths, 95B+
+#                 declared params, tool_call_pass_rate 1.0, provenance
+#                 match) on every touched PR.
 #
 #   live-m-series macos-15 (macOS 15 Arm64, Apple Silicon). Installs
 #                 upstream mlx 0.32.4 + mlx-lm 0.31.3 from PyPI, runs one
@@ -144,6 +148,37 @@ jobs:
           python tools/moe-decode-bench/validate_receipt.py \
             "$RUNNER_TEMP/moe-decode-checkpoint-cpu.json" \
             --expect-checkpoint --allow-unverified-provenance --min-tool-pass 1.0
+
+  frontier-receipt-pin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      PINNED_RECEIPT: receipts/2026-12-30-g25-frontier-tool-calls/receipt.json
+      PINNED_SHA256: dc13f284cedf12bc20a5c2eda1751be9db362b7c66bd69c56cc15bc0e2b3a17b
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: The pinned receipt bytes have not moved
+        run: |
+          echo "sha256($PINNED_RECEIPT) = $(sha256sum "$PINNED_RECEIPT" | cut -d' ' -f1)"
+          test "$(sha256sum "$PINNED_RECEIPT" | cut -d' ' -f1)" = "$PINNED_SHA256"
+      - name: The evidence sums still cover the run
+        run: |
+          cd receipts/2026-12-30-g25-frontier-tool-calls/evidence
+          sha256sum -c SHA256SUMS
+      - name: Offline tests, self-tests (no mlx)
+        run: |
+          python -m pip install -q pytest
+          python -m pytest -q tools/test_moe_decode_bench.py
+          python tools/moe-decode-bench/moe_decode_bench.py --self-test
+          python tools/moe-decode-bench/validate_receipt.py --self-test
+      - name: Gate the pinned frontier receipt (95B+, mixed expert bits, pass 1.0)
+        run: |
+          python tools/moe-decode-bench/validate_receipt.py "$PINNED_RECEIPT" \
+            --expect-checkpoint --min-model-params 95000000000 \
+            --min-tool-pass 1.0 --require-m-series
 
   live-m-series:
     runs-on: macos-15
