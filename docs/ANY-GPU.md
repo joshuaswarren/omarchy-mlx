@@ -206,6 +206,57 @@ The hybrid switch is for directly attached cards. Keep it off on a card behind a
 external link, where `MLX_OMARCHY_DISCRETE_HOST_SPILL=1` is the explicit host-spill
 opt-out.
 
+### Expert placement on unified memory
+
+On a 64 GB M1 Max the Apple GPU reports two heaps that matter for weights:
+a pure `DEVICE_LOCAL` heap of 23.66 GiB and a host-visible system-memory heap
+of 46.71 GiB. Only a direct Safetensors load can take the device-local heap
+(`MLX_OMARCHY_VRAM_WEIGHTS` naming the checkpoint), the fill places each
+tensor by the bytes already placed, and every derived array (a slice, a stack,
+a copy) is mapped into system memory. A mixture-of-experts checkpoint stacks
+all experts of a layer into one tensor per projection, so load order alone
+places whole projections and never a subset of a layer's experts; and a
+95B-class model at 4-bit (about 47 GiB of experts) exceeds the system-memory
+heap when everything is mapped.
+
+Expert placement keeps the hot experts of every layer on the device-local
+heap and the rest in system memory, with no backend change:
+
+- `scripts/moe_expert_stats.py` counts router picks per expert per layer
+  (`--prompts`, or `--random-tokens` for a checkpoint without a tokenizer).
+- `scripts/moe_expert_banks.py plan` (`omarchy_mlx.moe_expert_placement`)
+  gives every layer a device-local share proportional to its expert bytes,
+  takes each layer's hottest experts up to that share, spends the remainder
+  on the globally hottest experts left, and never exceeds the budget: the
+  device-local heap minus the dense weights, the backend's 64 MiB headroom
+  and an activation reserve. The plan also carries
+  `MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES` = heap − dense − hot banks − 64 MiB,
+  so the hybrid budget refuses VRAM to everything that loads after the hot
+  banks. `--uniform` plans a cold start (lowest ids first): plan, materialize,
+  profile the placed model, plan again.
+- `scripts/moe_expert_banks.py materialize` writes a banked copy one tensor
+  at a time (through the model's own `sanitize`), every switched projection
+  becoming `banks.vram.*` and `banks.ram.*` tensors plus a `weight_placement`
+  and a `bank_index` vector. Dense weights and vram banks fill the first
+  shards, ram banks the last ones. The patched `mlx_lm.load` reads such a
+  checkpoint in shard-name order; a `BankedQuantizedSwitchLinear` holds the
+  two banks. Decode-sized calls gather both banks with the other bank's rows
+  masked to slot 0; sorted (prefill) calls re-sort rows bank-major and gather
+  each bank once. Output is bit-exact against the unbanked checkpoint.
+- `scripts/moe_expert_placement_check.py` loads a banked checkpoint under its
+  plan and classifies every tensor's heap from the backend's own
+  `[omarchy-weights]` log (`MLX_OMARCHY_VRAM_WEIGHTS_LOG=1`), then runs decode
+  and prefill; `--control` expects no device-local weight with the env unset.
+- `scripts/moe_expert_banks.py fixture OUT` writes a banked random-weight
+  95B-class `qwen3_moe` (48 layers, 128 experts, 4-bit) with a planted router
+  whose hot set is what the planner picks for `--device-local-heap-bytes`,
+  for machines without a real checkpoint.
+
+Requirements: `vulkaninfo` `memoryHeaps[0]` names the pure device-local heap
+(`--device-local-heap-bytes`); the host needs the model's dense weights and
+hot banks inside that heap's live `budget`, and the cold banks plus the
+process inside free system memory.
+
 On a discrete GPU, general/activation buffers are also placed in unmapped `DEVICE_LOCAL` VRAM by default, with lazy CPU shadow buffers and chunked 4 MiB host-visible staging transfers on host readback/upload, and the wider `2x16` (`512`-thread) Qmm decode workgroup is selected when the device reports support (`subgroup_size == 32`, subgroup arithmetic, and `>= 512` compute workgroup invocations and X size). This route is required on cards behind a narrow BAR window, where the small device-local+host-visible heap (~256 MiB on the B60 over USB4) otherwise captures every mapped buffer until `vkAllocateMemory` fails far below real VRAM. `MLX_OMARCHY_VRAM_ACTIVATIONS=0` opts a discrete GPU out; `=1` enables the route on other devices. Apple GPUs, software Vulkan, and runs on non-discrete parts keep the default mapped path unchanged.
 
 Freed blocks serve any request they cover, not just sizes inside the upstream 2x/2-page reuse window: the strict window misses on tensors that grow a row per decode token, and every miss is a `vkAllocateMemory`/`vkFreeMemory` ioctl pair. The second chance picks the smallest covering block. `MLX_OMARCHY_NO_CACHE_WIDE=1` restores the strict window. `MLX_OMARCHY_ALLOC_STATS=1` prints reuse/miss/release counters to stderr at exit.

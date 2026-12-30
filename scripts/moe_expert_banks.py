@@ -59,10 +59,13 @@ from omarchy_mlx.moe_expert_placement import (  # noqa: E402
     RAM_BANK,
     VRAM_BANK,
     WEIGHT_HEAP_HEADROOM_BYTES,
+    CheckpointPlan,
     ExpertPlacementError,
+    LayerPlan,
     PlacementPlan,
     checkpoint_tensors,
     dump_hotness,
+    expert_bytes_per_layer,
     load_hotness,
     plan_from_checkpoint,
     switch_modules,
@@ -544,21 +547,46 @@ def cmd_fixture(args: argparse.Namespace) -> int:
         total_size += writer.total
     write_index(out, weight_map, total_size)
 
-    # The planted banks must be what the planner chooses for the heap.
+    # The plan beside the checkpoint names the real device-local heap, so its
+    # KV reserve stops the fill right after the planted hot banks. Without an
+    # explicit --hot-experts the planted banks must be what the planner
+    # chooses for that heap; with one, the planted subset is deliberate and
+    # the planner's own choice is recorded beside it.
     checkpoint_tensors(out)
     result = None
+    planner_choice = None
     if args.device_local_heap_bytes is not None:
-        result = plan_from_checkpoint(
+        tensors = checkpoint_tensors(out)
+        num_experts, modules = switch_modules(tensors)
+        per_layer = expert_bytes_per_layer(tensors, modules, num_experts)
+        chosen = plan_from_checkpoint(
             out,
             load_hotness(out / "expert_stats.json"),
             device_local_heap_bytes=args.device_local_heap_bytes,
             activation_reserve_bytes=args.activation_reserve_bytes,
         )
-        mismatched = [k for k in planted if result.plan.layer(k).vram_experts != planted[k]]
-        if mismatched:
-            raise ExpertPlacementError(
-                f"planner chose different banks for {len(mismatched)} layers (first {mismatched[:2]}): "
-                f"planned {result.plan.layer(mismatched[0]).vram_experts[:5]}..., planted {planted[mismatched[0]][:5]}..."
+        planner_choice = len(chosen.plan.layers[0].vram_experts) if chosen.plan.layers else 0
+        if args.hot_experts is None:
+            result = chosen
+            mismatched = [k for k in planted if result.plan.layer(k).vram_experts != planted[k]]
+            if mismatched:
+                raise ExpertPlacementError(
+                    f"planner chose different banks for {len(mismatched)} layers (first {mismatched[:2]}): "
+                    f"planned {result.plan.layer(mismatched[0]).vram_experts[:5]}..., planted {planted[mismatched[0]][:5]}..."
+                )
+        else:
+            layers = tuple(
+                LayerPlan(key, planted[key], tuple(e for e in range(E) if e not in set(planted[key])))
+                for key in sorted(planted)
+            )
+            vram_bytes = sum(len(planted[key]) * per_layer[key] for key in planted)
+            result = CheckpointPlan(
+                plan=PlacementPlan(E, layers, vram_bytes, chosen.expert_bytes - vram_bytes, chosen.plan.budget_bytes),
+                modules=chosen.modules,
+                dense_bytes=chosen.dense_bytes,
+                expert_bytes=chosen.expert_bytes,
+                device_local_heap_bytes=args.device_local_heap_bytes,
+                activation_reserve_bytes=args.activation_reserve_bytes,
             )
         (out / "plan.json").write_text(json.dumps(result.to_json(out), indent=1, sort_keys=True) + "\n")
     params = L * E * 3 * I * H + L * (2 * q_dim * H + 2 * kv_dim * H) + L * E * H + vocab * H
@@ -567,6 +595,7 @@ def cmd_fixture(args: argparse.Namespace) -> int:
         "params": int(params), "expert_bytes": int(L * E * per_expert), "dense_bytes": int(dense),
         "shards": total, "total_size": total_size,
         "kv_reserve_bytes": result.kv_reserve_bytes if result else None,
+        "planner_choice": planner_choice,
         "env": result.env(out) if result else None,
     }))
     return 0

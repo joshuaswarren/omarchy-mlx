@@ -406,3 +406,36 @@ def _load_sequence(out, weight_map):
             header = json.loads(handle.read(header_bytes))
         sequence += [name for name in header if name != "__metadata__"]
     return sequence
+
+
+class TestFixtureExplicitHotSet:
+    def test_explicit_hot_set_with_a_large_heap_keeps_the_reserve_after_the_banks(self, tmp_path):
+        """--hot-experts plants a deliberate subset; the plan then names the
+        real (large) heap so the KV reserve refuses VRAM to every cold bank."""
+        module = _script()
+        out = tmp_path / "fx"
+        big_heap = 25400705024  # the 23.66 GiB device-local heap of a 64 GB M1 Max
+        assert module.main([
+            "fixture", str(out), "--layers", "2", "--experts", "8", "--hidden", "64", "--moe-inter", "128",
+            "--heads", "4", "--kv-heads", "2", "--head-dim", "16", "--vocab", "128", "--top-k", "2",
+            "--hot-experts", "3", "--seed", "1", "--shard-bytes", "20000",
+            "--device-local-heap-bytes", str(big_heap), "--activation-reserve-bytes", "1000",
+        ]) == 0
+        plan = json.loads((out / "plan.json").read_text())
+        planted = json.loads((out / "planted_hot_experts.json").read_text())
+        assert {layer["layer"]: tuple(layer["vram_experts"]) for layer in plan["layers"]} == {
+            k: tuple(v) for k, v in planted.items()
+        }
+        assert all(len(v) == 3 for v in planted.values())
+        tensors = checkpoint_tensors(out)
+        experts, modules = switch_modules(tensors)
+        per_layer = expert_bytes_per_layer(tensors, modules, experts)
+        dense = dense_bytes(tensors, modules)
+        hot = sum(3 * per_layer[k] for k in per_layer)
+        assert plan["vram_bytes"] == hot
+        assert plan["kv_reserve_bytes"] == big_heap - dense - hot - WEIGHT_HEAP_HEADROOM_BYTES
+        assert plan["device_local_heap_bytes"] == big_heap
+        # The planner alone would have taken every expert for a heap that large.
+        again = plan_from_checkpoint(out, load_hotness(out / "expert_stats.json"),
+                                     device_local_heap_bytes=big_heap, activation_reserve_bytes=1000)
+        assert all(len(layer.vram_experts) == 8 for layer in again.plan.layers)
