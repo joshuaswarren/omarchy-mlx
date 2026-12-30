@@ -1,7 +1,7 @@
 #!/usr/bin/env -S uv run --script
 # /// script
 # requires-python = ">=3.12"
-# dependencies = ["playwright==1.66.1"]
+# dependencies = ["playwright==1.66.1", "psutil==7.2.2"]
 # ///
 """Run Speedometer 3.0 and JetStream 2.0 on an idle M5 Max (macOS or Linux).
 
@@ -12,7 +12,9 @@ browser and suites. To reuse the caches without network access, run:
 
     uv run --offline benchmarks/par-m5/web.py --offline --out .work/web-02
 
-Use AC and a cool, idle machine. Each suite runs once in a fresh headless
+Use AC and a cool, idle machine. Power and load are recorded, not adjusted.
+Use --smoke to test the same full workloads on other hardware; both receipts
+are then marked as smoke tests. Each suite runs once in a fresh headless
 browser. Writes speedometer.json and jetstream.json in a new directory and
 prints both receipts as one JSON array. These versions are distinct from the
 Mac Lab 3.1/2.2 Web parity row; do not mix their scores.
@@ -42,6 +44,7 @@ import maclab
 
 VIEWPORT = {"width": 1920, "height": 1080}
 DPR = 2
+GPU_LOCK = Path("/tmp/m1-gpu.lock")
 
 
 class Suite(NamedTuple):
@@ -117,14 +120,34 @@ def measure(page, name, url):
             return [geomean(scores), scores];
         }""")
         expected = 64  # all JS and WebAssembly tests, including workers
-    if not isinstance(samples, list) or len(samples) != expected or not all(
-        type(v) in (float, int) and math.isfinite(v) and v > 0 for v in [score, *samples]
-    ):
-        raise ValueError(f"{name}: incomplete run or invalid score")
+    count = len(samples) if isinstance(samples, list) else 0
+    if count != expected:
+        raise ValueError(f"{name}: expected {expected} scores, got {count}")
+    if not all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in [score, *samples]):
+        raise ValueError(f"{name}: invalid score")
     return score, samples
 
 
-def provenance(offline):
+def conditions():
+    import psutil
+
+    battery = psutil.sensors_battery()
+    backlight = None
+    for panel in Path("/sys/class/backlight").glob("*"):
+        try:
+            maximum = int((panel / "max_brightness").read_text())
+            backlight = round(100 * int((panel / "brightness").read_text()) / maximum)
+            break
+        except (OSError, ValueError, ZeroDivisionError):
+            continue
+    return {
+        "on_ac": battery.power_plugged if battery else None,
+        "cpu_busy_percent": psutil.cpu_percent(interval=3),
+        "backlight_percent": backlight,
+    }
+
+
+def provenance(offline, smoke):
     script = Path(__file__).resolve()
     git = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=script.parent, capture_output=True, text=True, timeout=10, check=False
@@ -134,11 +157,14 @@ def provenance(offline):
         chip = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=10).strip()
     else:
         chip = model.read_text().rstrip("\0") if model.is_file() else platform.machine()
+    if not smoke and (platform.machine() not in {"arm64", "aarch64"} or "M5 Max" not in chip):
+        raise ValueError("requires Apple M5 Max; use --smoke to test the harness on another machine")
+    command = "uv run --offline benchmarks/par-m5/web.py --offline" if offline else "uv run benchmarks/par-m5/web.py"
     return {
         "source": git.stdout.strip() or None,
         "script_sha256": hashlib.sha256(script.read_bytes()).hexdigest(),
-        "command": ("uv run --offline benchmarks/par-m5/web.py --offline" if offline
-                    else "uv run benchmarks/par-m5/web.py") + " --out <output>",
+        "command": command + (" --smoke" if smoke else "") + " --out <output>",
+        "smoke_test": smoke,
         "playwright": version("playwright"),
         "platform": platform.system(), "kernel": platform.release(), "arch": platform.machine(), "chip": chip,
         "headless": True, "viewport": VIEWPORT, "device_scale_factor": DPR,
@@ -149,6 +175,7 @@ def provenance(offline):
 def capture(chromium, root, name, info):
     suite = SUITES[name]
     print(f"Running {name} {suite.version} ...", file=sys.stderr)
+    before = conditions()
     with serve(root) as url, chromium.launch(channel="chromium", headless=True, args=["--enable-gpu"]) as browser:
         page = browser.new_page(viewport=VIEWPORT, device_scale_factor=DPR)
         renderer = page.evaluate("""() => {
@@ -160,7 +187,7 @@ def capture(chromium, root, name, info):
         start = time.monotonic()
         score, samples = measure(page, name, url)
         return {
-            **info, "benchmark": name, "version": suite.version,
+            **info, "conditions_before": before, "benchmark": name, "version": suite.version,
             "suite_commit": suite.commit, "archive_sha256": suite.sha256,
             "browser": "Chromium", "browser_version": browser.version, "renderer": renderer,
             "started_utc": started, "elapsed_seconds": round(time.monotonic() - start, 3),
@@ -169,7 +196,8 @@ def capture(chromium, root, name, info):
         }
 
 
-def run(offline):
+def run(offline, smoke):
+    info = provenance(offline, smoke)
     from playwright.sync_api import Error, sync_playwright
 
     if not offline:
@@ -177,10 +205,9 @@ def run(offline):
             [sys.executable, "-m", "playwright", "install", "--no-shell", "--no-remove", "--no-progress", "chromium"],
             check=True, stdout=sys.stderr, timeout=300,
         )
-    info = provenance(offline)
     with tempfile.TemporaryDirectory() as work:
         roots = prepare(work, offline)
-        with open("/tmp/m1-gpu.lock", "a") as lock:
+        with GPU_LOCK.open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -196,16 +223,21 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", type=Path, help="new receipt directory (default: .work/par-m5-web/<UTC timestamp>)")
     parser.add_argument("--offline", action="store_true", help="use previously downloaded browser and suites")
+    parser.add_argument("--smoke", action="store_true", help="allow other hardware, mark both receipts as smoke tests")
     args = parser.parse_args(argv)
     out = args.out or Path(".work/par-m5-web") / dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
     if out.exists():
         raise ValueError("--out must be a new directory")
 
-    receipts = run(args.offline)
-    out.mkdir(mode=0o700, parents=True)
-    for row in receipts:
-        path = out / (row["benchmark"].lower() + ".json")
-        path.write_text(json.dumps(row, indent=2, allow_nan=False) + "\n")
+    # Check the destination before starting Chromium. Publish both files in
+    # one same-filesystem rename, never a partial pair on write failure.
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=out.parent, prefix=".web-") as staging:
+        receipts = run(args.offline, args.smoke)
+        for row in receipts:
+            path = Path(staging) / (row["benchmark"].lower() + ".json")
+            path.write_text(json.dumps(row, indent=2, allow_nan=False) + "\n")
+        Path(staging).rename(out)
     print(f"Receipts: {out}", file=sys.stderr)
     print(json.dumps(receipts, allow_nan=False))
 
