@@ -141,6 +141,7 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-dflash2.patch
   mlx-lm-dflash2-tree.patch
   mlx-lm-maya.patch
+  mlx-lm-legacy-kv-prefill.patch
   mlx-lm-gpu-suffix.patch
   mlx-lm-trackk-kv.patch
   mlx-lm-rotating-quantized-state.patch
@@ -907,6 +908,10 @@ cp "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
    "$ROOT/scripts/omarchy_drafter.py" "$ROOT/scripts/omarchy_prefill_sdpa.py" \
    "$SITE/mlx_lm/"
 apply mlx-lm-maya.patch
+# Direct and speculative prefill on the pinned 0.31.3 generator.
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-legacy-kv-prefill.patch
+fi
 # Opt-in GPU-resident suffix corpus, using the existing single-sequence verifier.
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   cp "$ROOT/scripts/omarchy_suffix.py" "$SITE/mlx_lm/omarchy_suffix.py"
