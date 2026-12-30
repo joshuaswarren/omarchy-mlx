@@ -14,32 +14,22 @@ ones, so the wire contract a slot sees is the pinned server's own.
 
 The snapshot counter lives in this process, so the benchmark driver reads it
 over HTTP before and after every wave instead of loading libmlx itself.
+Bind with `--port 0` and the bound port is reported on stderr as
+`g29-bound-port=<n>`, so the driver never races another process for a port.
 """
 
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import sys
 from http.server import ThreadingHTTPServer
 
-# Order of MlxOmarchyTraceSnapshot. New fields are appended upstream; the
-# buffer is sized from the library, so a longer snapshot is truncated here
-# rather than misread.
-TRACE_FIELDS = (
-    "gpu_primitive_dispatches",
-    "vk_submissions",
-    "vk_buffer_copies",
-    "vk_buffer_fills",
-    "vk_compute_dispatches",
-    "omarchy_finalize_calls",
-    "commit_calls_with_work",
-    "commit_calls_noop",
-    "barriers_emitted",
-    "barriers_skipped",
-    "barriers_compute_scoped",
-)
+from ci.egpu_slots_receipt import MLX_LM_PIN, TRACE_FIELDS
+
 COMPUTE_DISPATCHES_INDEX = 4
+BOUND_PORT_PREFIX = "g29-bound-port="
 
 
 class SlotServer(ThreadingHTTPServer):
@@ -54,10 +44,17 @@ class SlotServer(ThreadingHTTPServer):
     allow_reuse_address = True
     request_queue_size = 128
 
+    def server_activate(self):
+        super().server_activate()
+        sys.stderr.write(f"{BOUND_PORT_PREFIX}{self.server_address[1]}\n")
+        sys.stderr.flush()
+
 
 def read_trace(snapshot, fields):
-    """Map a ctypes uint64 buffer of `fields` slots onto TRACE_FIELDS."""
-    return {name: int(snapshot[i]) for i, name in enumerate(TRACE_FIELDS) if i < fields}
+    """Map a ctypes uint64 buffer onto TRACE_FIELDS; a short snapshot is a mismatch."""
+    if fields != len(TRACE_FIELDS):
+        raise SystemExit(f"trace snapshot has {fields} fields, expected {len(TRACE_FIELDS)}")
+    return {name: int(snapshot[i]) for i, name in enumerate(TRACE_FIELDS)}
 
 
 def trace_snapshot(libmlx=None):
@@ -82,9 +79,9 @@ def trace_snapshot(libmlx=None):
     return read_trace(snapshot, fields)
 
 
-def send_json(handler, payload):
+def send_json(handler, payload, status=200):
     body = json.dumps(payload).encode("utf-8")
-    handler._set_completion_headers(200)
+    handler._set_completion_headers(status)
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
     handler.wfile.write(body)
@@ -92,16 +89,25 @@ def send_json(handler, payload):
 
 
 def probe_handler_class(api_handler):
-    """Subclass the pinned APIHandler with the two read-only probe routes."""
+    """Subclass the pinned APIHandler with the two read-only probe routes.
+
+    A failing probe answers 500 with the error text; an exception inside the
+    handler would only drop the connection and leave the driver guessing.
+    """
 
     class ProbeHandler(api_handler):
         def do_GET(self):
-            if self.path == "/g29/trace":
-                send_json(self, trace_snapshot())
-                return
-            if self.path == "/g29/cache":
-                cache = self.response_generator.prompt_cache
-                send_json(self, {"sequences": len(cache), "bytes": cache.nbytes})
+            if self.path in ("/g29/trace", "/g29/cache"):
+                try:
+                    if self.path == "/g29/trace":
+                        payload = trace_snapshot()
+                    else:
+                        cache = self.response_generator.prompt_cache
+                        payload = {"sequences": len(cache), "bytes": cache.nbytes}
+                except Exception as exc:  # noqa: BLE001 - reported to the driver verbatim
+                    send_json(self, {"error": f"{type(exc).__name__}: {exc}"}, status=500)
+                    return
+                send_json(self, payload)
                 return
             super().do_GET()
 
@@ -126,6 +132,18 @@ def server_argv(args):
     ]
 
 
+def check_upstream(module):
+    """Refuse before the model loads if the pinned server's seams have moved."""
+    import mlx_lm
+
+    if mlx_lm.__version__ != MLX_LM_PIN:
+        raise SystemExit(f"mlx-lm {MLX_LM_PIN} is pinned; found {mlx_lm.__version__}")
+    parameters = inspect.signature(module.run).parameters
+    missing = [name for name in ("server_class", "handler_class") if name not in parameters]
+    if missing or not callable(getattr(module, "APIHandler", None)) or not callable(getattr(module, "main", None)):
+        raise SystemExit(f"mlx_lm.server.run/APIHandler/main lack {missing or 'a callable'}; the pin moved")
+
+
 def serve(args, module):
     """Run the upstream `main()` with `run` routed through the probe handler."""
     handler = probe_handler_class(module.APIHandler)
@@ -143,13 +161,17 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", required=True, help="local MLX-LM snapshot served by the pinned process")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--port", type=int, default=0, help="0 lets the kernel pick; the bound port is reported on stderr")
     parser.add_argument("--prompt-cache-size", type=int, default=1, help="retained sequences; 1 keeps the shared prefix")
     parser.add_argument("--decode-concurrency", type=int, default=16, help="completion batch size (the slot ceiling)")
     parser.add_argument("--prompt-concurrency", type=int, default=16, help="prefill batch size")
     args = parser.parse_args(argv)
-    if min(args.port, args.prompt_cache_size, args.decode_concurrency, args.prompt_concurrency) < 1 or args.port > 65535:
-        parser.error("port, prompt-cache-size, decode-concurrency and prompt-concurrency must be positive")
+    if (
+        min(args.port, args.prompt_cache_size, args.decode_concurrency, args.prompt_concurrency) < 0
+        or args.port > 65535
+        or min(args.prompt_cache_size, args.decode_concurrency, args.prompt_concurrency) < 1
+    ):
+        parser.error("port must be 0..65535; prompt-cache-size, decode-concurrency and prompt-concurrency must be positive")
     return args
 
 
@@ -157,6 +179,7 @@ def main(argv=None):
     args = parse_args(argv)
     import mlx_lm.server as module
 
+    check_upstream(module)
     serve(args, module)
 
 

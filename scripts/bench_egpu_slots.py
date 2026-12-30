@@ -15,14 +15,13 @@ import hashlib
 import json
 import os
 import platform
-import socket
+import re
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import UTC, datetime
 from importlib.metadata import distribution, version
 from pathlib import Path
@@ -32,6 +31,7 @@ sys.path[:0] = [str(ROOT / "serve"), str(ROOT / "scripts")]
 
 # No mlx import here: the server must see its pin before the first import.
 import caps_sim_guard
+import egpu_slots_server as launcher
 import mlx_provenance
 from bench_egpu_pool import command, select_cards, snapshot, verified_runtime
 from ci import egpu_slots_receipt as gate
@@ -50,27 +50,36 @@ FAILURES = (OSError, ValueError, RuntimeError, TimeoutError, subprocess.Subproce
 # --- Server -----------------------------------------------------------------------
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def http_json(port, path, *, timeout=5):
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as response:
-        return json.loads(response.read())
+    """One GET; an error status is raised with the server's own message in the body."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=timeout) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        raise RuntimeError(f"GET {path}: HTTP {exc.code}: {exc.read(4000).decode('utf-8', 'replace')}") from exc
 
 
-def wait_healthy(port, process):
+def bound_port(log_text):
+    """The port the server reported on stderr, or None until it has."""
+    found = re.findall(rf"^{re.escape(launcher.BOUND_PORT_PREFIX)}(\d+)$", log_text, flags=re.MULTILINE)
+    return int(found[-1]) if found else None
+
+
+def wait_healthy(log_path, process):
+    """Learn the bound port from the server log, then wait for /health."""
     deadline = time.monotonic() + HEALTH_TIMEOUT_S
+    port = None
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError("server exited before /health answered")
-        try:
-            if http_json(port, "/health", timeout=2).get("status") == "ok":
-                return
-        except (urllib.error.URLError, OSError, ValueError):
-            pass
+        if port is None:
+            port = bound_port(server_log_tail(log_path, lines=100_000))
+        if port is not None:
+            try:
+                if http_json(port, "/health", timeout=2).get("status") == "ok":
+                    return port
+            except (urllib.error.URLError, OSError, ValueError, RuntimeError):
+                pass
         time.sleep(0.25)
     raise TimeoutError("server did not become healthy")
 
@@ -161,16 +170,33 @@ def slot_request(port, slot, *, timeout=REQUEST_TIMEOUT_S):
 
 
 def wave(port, slots, *, timeout=REQUEST_TIMEOUT_S):
-    """Submit every slot before waiting on any; one deadline for the whole wave."""
+    """Submit every slot before waiting on any; one deadline for the whole wave.
+
+    The slots run on daemon threads so a hung slot cannot hold the driver
+    past the deadline: the wave fails, and the run ends, at the deadline.
+    """
     trace_before = http_json(port, "/g29/trace")
     start = time.monotonic_ns()
-    with ThreadPoolExecutor(max_workers=slots) as pool:
-        futures = [pool.submit(slot_request, port, slot, timeout=timeout) for slot in range(slots)]
-        _, pending = wait(futures, timeout=timeout)
+    results, errors = [None] * slots, []
+
+    def run(slot):
+        try:
+            results[slot] = slot_request(port, slot, timeout=timeout)
+        except FAILURES as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(slot,), daemon=True) for slot in range(slots)]
+    for thread in threads:
+        thread.start()
+    deadline = time.monotonic() + timeout
+    for thread in threads:
+        thread.join(max(0.0, deadline - time.monotonic()))
     wall = time.monotonic_ns() - start
-    if pending:
+    if any(thread.is_alive() for thread in threads):
         raise TimeoutError("wave timed out")
-    rows = sorted((f.result() for f in futures), key=lambda r: r["slot"])
+    if errors:
+        raise errors[0]
+    rows = sorted(results, key=lambda r: r["slot"])
     for row in rows:
         row["first_ns"] -= start
         row["last_ns"] -= start
@@ -193,12 +219,14 @@ class Sampler(threading.Thread):
         super().__init__(daemon=True)
         self.card = card
         self.samples = []
+        self.lock = threading.Lock()
         self.stop = threading.Event()
         self.error = None
 
     def take(self):
         sample = {"t_ns": time.monotonic_ns(), "c": self.card.temperature()}
-        self.samples.append(sample)
+        with self.lock:
+            self.samples.append(sample)
         return sample
 
     def run(self):
@@ -271,7 +299,7 @@ def benchmark(model, output):
         "--host",
         "127.0.0.1",
         "--port",
-        str(free_port()),
+        "0",
         "--prompt-cache-size",
         "1",
         "--decode-concurrency",
@@ -303,8 +331,7 @@ def benchmark(model, output):
     with server_log.open("wb") as log:
         process = subprocess.Popen(argv, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
         try:
-            port = int(argv[argv.index("--port") + 1])
-            wait_healthy(port, process)
+            port = wait_healthy(server_log, process)
             sampler = Sampler(card)
             sampler.start()
             try:

@@ -267,13 +267,32 @@ def test_read_stream_surfaces_server_errors_and_missing_usage():
 
 def test_http_json_reaches_health_and_reports_unknown_routes(server):
     assert bench.http_json(server.port, "/health") == {"status": "ok"}
-    with pytest.raises(OSError):
+    with pytest.raises(RuntimeError, match="HTTP 404"):
         bench.http_json(server.port, "/missing")
 
 
-def test_free_port_is_distinct_each_call():
-    ports = {bench.free_port() for _ in range(8)}
-    assert len(ports) == 8 and all(1024 < p < 65536 for p in ports)
+def test_bound_port_comes_from_the_servers_own_report(tmp_path):
+    log = tmp_path / "server.log"
+    assert bench.bound_port(bench.server_log_tail(log)) is None  # no log yet
+    log.write_text("INFO: loading\nmlx_lm.server: something about g29-bound-port=not-a-port\n")
+    assert bench.bound_port(log.read_text()) is None  # only the exact line counts
+    log.write_text(log.read_text() + "g29-bound-port=41234\n")
+    assert bench.bound_port(bench.server_log_tail(log)) == 41234
+
+
+def test_http_json_carries_the_servers_error_body(server):
+    with pytest.raises(RuntimeError, match="HTTP 404") as excinfo:
+        bench.http_json(server.port, "/missing")
+    assert "not found" in str(excinfo.value)
+
+
+def test_slot_server_reports_its_bound_port(capsys):
+    fake = FakeServer().start()
+    try:
+        err = capsys.readouterr().err
+        assert f"{launcher.BOUND_PORT_PREFIX}{fake.port}" in err.splitlines()
+    finally:
+        fake.stop()
 
 
 def test_environment_guard_requires_the_pin_and_refuses_pollution():
@@ -380,38 +399,123 @@ def test_server_argv_pins_the_cache_and_the_slot_ceiling():
     assert argv[argv.index("--prompt-concurrency") + 1] == "16"
 
 
-@pytest.mark.parametrize("flag", ["--port", "--prompt-cache-size", "--decode-concurrency", "--prompt-concurrency"])
+@pytest.mark.parametrize("flag", ["--prompt-cache-size", "--decode-concurrency", "--prompt-concurrency"])
 def test_server_rejects_non_positive_settings(flag):
     with pytest.raises(SystemExit):
         launcher.parse_args(["--model", "/m", "--port", "8000", flag, "0"])
+    with pytest.raises(SystemExit):
+        launcher.parse_args(["--model", "/m", "--port", "8000", flag, "-1"])
+
+
+@pytest.mark.parametrize("port", ["-1", "65536"])
+def test_server_rejects_ports_out_of_range(port):
+    with pytest.raises(SystemExit):
+        launcher.parse_args(["--model", "/m", "--port", port])
+
+
+def test_server_defaults_to_a_kernel_assigned_port():
+    args = launcher.parse_args(["--model", "/m"])
+    assert args.port == 0 and args.host == "127.0.0.1"
+    assert launcher.server_argv(args)[launcher.server_argv(args).index("--port") + 1] == "0"
+
+
+def pinned_module(**overrides):
+    def run(host, port, model_provider, server_class=None, handler_class=None):
+        return None
+
+    module = types.SimpleNamespace(APIHandler=StubBase, run=run, main=lambda: None)
+    module.__dict__.update(overrides)
+    return module
+
+
+def fake_mlx_lm(monkeypatch, version):
+    module = types.ModuleType("mlx_lm")
+    module.__version__ = version
+    monkeypatch.setitem(sys.modules, "mlx_lm", module)
+    return module
+
+
+def test_check_upstream_accepts_the_pinned_seams(monkeypatch):
+    fake_mlx_lm(monkeypatch, gate.MLX_LM_PIN)
+    launcher.check_upstream(pinned_module())
+
+
+@pytest.mark.parametrize(
+    "version, overrides, message",
+    [
+        ("0.32.0", {}, "is pinned; found 0.32.0"),
+        (gate.MLX_LM_PIN, {"run": lambda host, port, model_provider: None}, "lack \\['server_class', 'handler_class'\\]"),
+        (gate.MLX_LM_PIN, {"APIHandler": None}, "lack a callable"),
+        (gate.MLX_LM_PIN, {"main": None}, "lack a callable"),
+    ],
+)
+def test_check_upstream_refuses_a_moved_pin(monkeypatch, version, overrides, message):
+    fake_mlx_lm(monkeypatch, version)
+    with pytest.raises(SystemExit, match=message):
+        launcher.check_upstream(pinned_module(**overrides))
+
+
+def probe_httpd(cache):
+    handler = launcher.probe_handler_class(StubBase)
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: handler(SimpleNamespace(prompt_cache=cache), *a, **k))
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    return httpd, thread
+
+
+def stop(httpd, thread):
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join()
+
+
+class Cache:
+    nbytes = 4096
+
+    def __len__(self):
+        return 3
 
 
 def test_probe_routes_beside_the_upstream_ones():
     snapshot = dict.fromkeys(launcher.TRACE_FIELDS, 0)
     snapshot["vk_compute_dispatches"] = 42
-
-    class Cache:
-        nbytes = 4096
-
-        def __len__(self):
-            return 3
-
-    handler = launcher.probe_handler_class(StubBase)
-    httpd = http.server.ThreadingHTTPServer(
-        ("127.0.0.1", 0), lambda *a, **k: handler(SimpleNamespace(prompt_cache=Cache()), *a, **k)
-    )
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
+    httpd, thread = probe_httpd(Cache())
     try:
         with patch.object(launcher, "trace_snapshot", return_value=snapshot):
             assert bench.http_json(httpd.server_address[1], "/g29/trace") == snapshot
         assert bench.http_json(httpd.server_address[1], "/g29/cache") == {"sequences": 3, "bytes": 4096}
-        with pytest.raises(OSError):
+        with pytest.raises(RuntimeError, match="HTTP 404"):
             bench.http_json(httpd.server_address[1], "/g29/unknown")
     finally:
-        httpd.shutdown()
-        httpd.server_close()
-        thread.join()
+        stop(httpd, thread)
+
+
+def test_probe_answers_500_with_the_error_instead_of_dropping_the_connection():
+    httpd, thread = probe_httpd(SimpleNamespace())  # a cache without len()
+    try:
+        with pytest.raises(RuntimeError, match="HTTP 500") as excinfo:
+            bench.http_json(httpd.server_address[1], "/g29/cache")
+        assert "TypeError" in str(excinfo.value)
+        with patch.object(launcher, "trace_snapshot", side_effect=OSError("libmlx vanished")), pytest.raises(RuntimeError, match="libmlx vanished"):
+            bench.http_json(httpd.server_address[1], "/g29/trace")
+    finally:
+        stop(httpd, thread)
+
+
+def test_read_trace_requires_the_whole_snapshot():
+    class Buffer:
+        def __init__(self, values):
+            self.values = values
+
+        def __getitem__(self, i):
+            return self.values[i]
+
+    mapped = launcher.read_trace(Buffer(range(20, 31)), 11)
+    assert mapped["vk_compute_dispatches"] == 24 and set(mapped) == set(launcher.TRACE_FIELDS)
+    with pytest.raises(SystemExit, match="expected 11"):
+        launcher.read_trace(Buffer(range(12)), 12)
+    with pytest.raises(SystemExit, match="expected 11"):
+        launcher.read_trace(Buffer(range(4)), 4)
 
 
 def test_serve_routes_the_upstream_main_through_the_probe_handler():
@@ -431,25 +535,6 @@ def test_serve_routes_the_upstream_main_through_the_probe_handler():
     assert seen["server_class"] is launcher.SlotServer and seen["server_class"].request_queue_size >= 16
     argv = seen["argv"]
     assert argv[argv.index("--model") + 1] == "/m" and argv[argv.index("--port") + 1] == "8001"
-
-
-def test_read_trace_maps_the_snapshot_in_struct_order():
-    class Buffer:
-        def __init__(self, values):
-            self.values = values
-
-        def __getitem__(self, i):
-            return self.values[i]
-
-    mapped = launcher.read_trace(Buffer(range(20)), 20)
-    assert mapped["vk_compute_dispatches"] == 4 and mapped["gpu_primitive_dispatches"] == 0
-    assert set(mapped) == set(launcher.TRACE_FIELDS)
-    assert launcher.read_trace(Buffer(range(4)), 4) == {
-        "gpu_primitive_dispatches": 0,
-        "vk_submissions": 1,
-        "vk_buffer_copies": 2,
-        "vk_buffer_fills": 3,
-    }
 
 
 # --- Validator ---------------------------------------------------------------------

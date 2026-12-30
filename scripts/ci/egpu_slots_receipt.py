@@ -31,6 +31,25 @@ SUFFIX_TEMPLATE_TOKENS = 16
 # The shared prefix must dominate every prompt: at least this many times the
 # private part a slot is allowed to evaluate.
 PREFIX_DOMINANCE = 4
+# The MLX-LM release whose server contract this harness was written against:
+# the `run()` signature, the streaming usage chunk and the prompt-cache
+# fields. Another release fails the gate instead of passing with different
+# semantics.
+MLX_LM_PIN = "0.31.3"
+# Order of MlxOmarchyTraceSnapshot (overlay/mlx/backend/omarchy/trace.h).
+TRACE_FIELDS = (
+    "gpu_primitive_dispatches",
+    "vk_submissions",
+    "vk_buffer_copies",
+    "vk_buffer_fills",
+    "vk_compute_dispatches",
+    "omarchy_finalize_calls",
+    "commit_calls_with_work",
+    "commit_calls_noop",
+    "barriers_emitted",
+    "barriers_skipped",
+    "barriers_compute_scoped",
+)
 
 # The system prompt every slot shares: agent rules and a tool schema, the
 # shape a coding agent sends on every turn.
@@ -122,9 +141,9 @@ def check_temperature(value):
 
 
 def check_trace(trace):
-    require(isinstance(trace, dict) and trace, "missing Vulkan dispatch trace")
-    for field in ("gpu_primitive_dispatches", "vk_compute_dispatches"):
-        value = trace.get(field)
+    require(isinstance(trace, dict) and set(trace) == set(TRACE_FIELDS), "Vulkan dispatch trace fields changed")
+    for field in TRACE_FIELDS:
+        value = trace[field]
         require(type(value) is int and value >= 0, f"invalid trace field {field}")
 
 
@@ -142,8 +161,9 @@ def check_wave(wave, slots, *, cold, references=None):
     require(all(v >= 0 for v in dispatched.values()), "trace counters went backwards")
     require(dispatched["vk_compute_dispatches"] > 0, "wave produced no Vulkan compute dispatches")
     require(dispatched["gpu_primitive_dispatches"] > 0, "wave produced no GPU primitive dispatches")
-    sequences = wave["cache_after"]["sequences"]
+    sequences, bytes_ = wave["cache_after"]["sequences"], wave["cache_after"]["bytes"]
     require(type(sequences) is int and sequences >= 1, "prompt cache did not retain the shared prefix")
+    require(type(bytes_) is int and bytes_ >= 0, "invalid prompt cache size")
     rates = []
     for slot in slot_rows:
         require(slot["completion_tokens"] == TOKENS, "short completion")
@@ -210,7 +230,7 @@ def check_header(receipt):
     require(receipt["schema"] == SCHEMA, "wrong receipt schema")
     require(re.fullmatch(r"[a-f0-9]{40}", receipt["source_commit"]) is not None, "invalid source commit")
     require(datetime.fromisoformat(receipt["started_utc"]).tzinfo is not None, "missing time zone")
-    require(re.match(r"^\d+\.\d+", receipt["mlx_lm"]) is not None, "invalid mlx-lm version")
+    require(receipt["mlx_lm"] == MLX_LM_PIN, f"mlx-lm {MLX_LM_PIN} is the pinned server contract")
     for key in ("kernel", "command", "provenance"):
         require(receipt[key], f"missing {key}")
     argv = receipt["server_argv"]
@@ -466,6 +486,9 @@ def negative_controls():
         cases.append((name, mutate, message))
 
     case("schema", lambda r: r.update(schema="egpu-pool-v1"), "wrong receipt schema")
+    case("mlx-lm-version", lambda r: r.update(mlx_lm="0.32.0"), "pinned server contract")
+    case("trace-fields", lambda r: r["levels"][0]["rounds"][0]["trace_after"].pop("barriers_skipped"), "trace fields changed")
+    case("cache-bytes", lambda r: r["levels"][0]["rounds"][0]["cache_after"].update(bytes=-1), "invalid prompt cache size")
     case("commit", lambda r: r.update(source_commit="abc"), "invalid source commit")
     case("timezone", lambda r: r.update(started_utc="2026-12-30T00:00:00"), "missing time zone")
     case("wheel", lambda r: r["runtime"]["files"][0].update(match=False), "unverified wheel")
