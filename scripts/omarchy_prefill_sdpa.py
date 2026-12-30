@@ -59,6 +59,72 @@ KV_TILES = (512, 1024, 2048, 4096, 8192)
 CACHE_PATH = Path.home() / ".cache" / "omarchy-mlx" / "prefill_tiles.json"
 
 
+def reference_window(q, k, v, cache, scale, mask, affine):
+    """Match single-token ring order across prompt chunks and verification.
+
+    Opt-in diagnostic for a single, unpadded, zero-prefix rotating cache.
+    Validate the complete visible span before dropping a mask. Keep at
+    most one reordered row of attention operands live at a time.
+    """
+    from mlx_lm.models.cache import RotatingKVCache, RotatingQuantizedKVCache
+
+    if type(cache) not in (RotatingKVCache, RotatingQuantizedKVCache):
+        return None
+    if cache.keep or q.shape[0] != 1 or not isinstance(cache.offset, int):
+        return None
+    packed = type(cache) is RotatingQuantizedKVCache
+    if packed and cache.bits not in (4, 8):
+        return None
+    width = cache.max_size
+    rows = q.shape[-2]
+    cols = (k[0] if packed else k).shape[-2]
+    start = cache.offset - rows
+    if width < 1 or start < 0 or rows < 1 or cols != min(width - 1, start) + rows:
+        return None
+    if rows == 1:
+        if mask is not None:
+            return None
+    elif isinstance(mask, str):
+        if mask != "causal" or cols > width:
+            return None
+    elif isinstance(mask, mx.array) and mask.dtype == mx.bool_ and mask.shape == (rows, cols):
+        keys = mx.arange(cols)
+        for i in range(rows):
+            end = cols - rows + i + 1
+            visible = (keys < end) & (keys >= end - width)
+            if not mx.array_equal(mask[i], visible).item():
+                return None
+    else:
+        return None
+
+    def view(data, lo, hi, shift):
+        def order(x):
+            block = x[..., lo:hi, :]
+            return mx.roll(block, shift, axis=-2) if shift else block
+
+        return tuple(order(x) for x in data) if packed else order(data)
+
+    results = []
+    for i in range(rows):
+        hi = cols - rows + i + 1
+        lo = max(0, hi - width)
+        # A concatenated window is chronological. A one-token write
+        # returns physical storage, whose next slot is the live cursor.
+        shift = 0
+        if hi >= width:
+            shift = (start + i + 1 - (cache._idx if rows == 1 else 0)) % width
+        qi = q[..., i : i + 1, :]
+        ki, vi = view(k, lo, hi, shift), view(v, lo, hi, shift)
+        if packed:
+            out = affine(qi, ki, vi, scale=scale, mask=None,
+                         group_size=cache.group_size, bits=cache.bits)
+        else:
+            out = mx.fast.scaled_dot_product_attention(qi, ki, vi, scale=scale)
+        mx.eval(out)
+        results.append(out)
+    return results[0] if rows == 1 else mx.concatenate(results, axis=-2)
+
+
 def _env_int(name):
     raw = os.environ.get(name)
     if raw is None:
