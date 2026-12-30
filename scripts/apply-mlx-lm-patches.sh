@@ -146,6 +146,7 @@ SERIES_PATCHES=(
   mlx-lm-rotating-quantized-state.patch
   mlx-lm-batch-kv-compress.patch
   mlx-lm-kv-precision-boundary.patch
+  mlx-lm-immediate-kv.patch
   mlx-lm-sealkv-prokv.patch
   mlx-lm-server-consumer-detokenize.patch
   mlx-lm-batch-rotating-kv.patch
@@ -929,6 +930,7 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-rotating-quantized-state.patch
   apply mlx-lm-batch-kv-compress.patch
   apply mlx-lm-kv-precision-boundary.patch
+  apply mlx-lm-immediate-kv.patch
 else
   echo "batch-kv-compress: 0.32 series only; skipped on $SERIES"
 fi
