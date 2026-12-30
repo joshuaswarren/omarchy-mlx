@@ -1,1 +1,1 @@
-20	lane=cez-g25 class=validation engine=gpu dev=b60 cez G25 MoE expert placement mechanism leg 12Lx128E	/home/joshuawarren/scratch/g25/leg-card.log	bash /home/joshuawarren/scratch/g25/run_leg.sh card
+20	lane=cez-g25 class=validation engine=gpu dev=b60 cez G25 MoE expert placement mechanism leg 12Lx128E	/home/<user>/scratch/g25/leg-card.log	bash /home/<user>/scratch/g25/run_leg.sh card

@@ -1,28 +1,28 @@
 {
- "checkpoint": "/home/joshuawarren/scratch/g25/fx",
+ "checkpoint": "$G/fx3",
  "control": false,
  "env": {
-  "MLX_OMARCHY_VRAM_WEIGHTS": "/home/joshuawarren/scratch/g25/fx",
+  "MLX_OMARCHY_VRAM_WEIGHTS": "$G/fx3",
   "MLX_OMARCHY_HYBRID_OFFLOAD": "1",
-  "MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES": "20161822720",
+  "MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES": "28193914880",
   "MLX_OMARCHY_VRAM_WEIGHTS_LOG": "1"
  },
  "plan": {
   "vram_bytes": 3630956544,
   "ram_bytes": 9279111168,
   "dense_bytes": 1540816896,
-  "kv_reserve_bytes": 20161822720,
-  "device_local_heap_bytes": 25400705024,
+  "kv_reserve_bytes": 28193914880,
+  "device_local_heap_bytes": 33432797184,
   "activation_reserve_bytes": 2147483648,
   "layers": 12
  },
  "meminfo_start": {
   "MemTotal": 66866642944,
-  "MemFree": 3915497472,
-  "MemAvailable": 31818792960,
-  "Cached": 39651983360,
+  "MemFree": 1028472832,
+  "MemAvailable": 32723156992,
+  "Cached": 43388485632,
   "SwapTotal": 8589918208,
-  "SwapFree": 5926567936
+  "SwapFree": 5731598336
  },
  "vulkan_heaps_start": [],
  "mlx": "0.34.0.dev202612281009+8b19bc7",
@@ -36,26 +36,26 @@
   "unified_memory": 1
  },
  "mlx_lm": "0.31.3",
- "load_seconds": 4.163,
+ "load_seconds": 4.778,
  "after_load": {
   "device_local_weight_memory": 0,
   "mx_peak_memory": 14888488960,
   "mx_active_memory": 14888488960,
-  "ru_maxrss": 15007973376,
+  "ru_maxrss": 15009939456,
   "meminfo": {
    "MemTotal": 66866642944,
-   "MemFree": 2135244800,
-   "MemAvailable": 17300471808,
-   "Cached": 41938731008,
+   "MemFree": 33898496,
+   "MemAvailable": 17771806720,
+   "Cached": 44336824320,
    "SwapTotal": 8589918208,
-   "SwapFree": 5926551552
+   "SwapFree": 5726502912
   }
  },
  "banked_modules": 36,
  "decode": {
   "tokens": 32,
-  "seconds": 36.511,
-  "tok_s": 0.876,
+  "seconds": 36.294,
+  "tok_s": 0.882,
   "first_ids": [
    127477,
    127477,
@@ -69,43 +69,43 @@
  },
  "after_decode": {
   "mx_peak_memory": 20401090560,
-  "ru_maxrss": 20982677504,
+  "ru_maxrss": 20978548736,
   "meminfo": {
    "MemTotal": 66866642944,
-   "MemFree": 1659633664,
-   "MemAvailable": 11184734208,
-   "Cached": 42129244160,
+   "MemFree": 1882456064,
+   "MemAvailable": 11645845504,
+   "Cached": 42304864256,
    "SwapTotal": 8589918208,
-   "SwapFree": 5880528896
+   "SwapFree": 5679087616
   }
  },
  "prefill": {
   "tokens": 512,
-  "seconds": 141.877,
-  "tok_s": 3.609,
+  "seconds": 141.817,
+  "tok_s": 3.61,
   "finite": true
  },
  "after_prefill": {
   "mx_peak_memory": 20677685248,
-  "ru_maxrss": 24514740224,
+  "ru_maxrss": 24509284352,
   "meminfo": {
    "MemTotal": 66866642944,
-   "MemFree": 4074422272,
-   "MemAvailable": 10132029440,
-   "Cached": 39626113024,
+   "MemFree": 5455872000,
+   "MemAvailable": 10225319936,
+   "Cached": 38324436992,
    "SwapTotal": 8589918208,
-   "SwapFree": 5729632256
+   "SwapFree": 5663981568
   },
   "device_local_weight_memory": 0
  },
  "vulkan_heaps_end": [],
  "meminfo_end": {
   "MemTotal": 66866642944,
-  "MemFree": 4057366528,
-  "MemAvailable": 10142973952,
-  "Cached": 39659388928,
+  "MemFree": 5455872000,
+  "MemAvailable": 10225664000,
+  "Cached": 38326239232,
   "SwapTotal": 8589918208,
-  "SwapFree": 5729632256
+  "SwapFree": 5663981568
  },
  "placement": {
   "device_local_lines": 0,
@@ -141,8 +141,8 @@
  },
  "peak": {
   "mx_peak_memory": 20677685248,
-  "ru_maxrss": 24514740224,
-  "meminfo_min_available": 10132029440
+  "ru_maxrss": 24509284352,
+  "meminfo_min_available": 10225319936
  },
  "verdict": "FAIL",
  "fail_reason": "placement counts differ from the plan"

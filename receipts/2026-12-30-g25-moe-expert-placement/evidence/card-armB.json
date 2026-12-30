@@ -1,5 +1,5 @@
 {
- "checkpoint": "/home/joshuawarren/scratch/g25/fx2",
+ "checkpoint": "$G/fx2",
  "control": true,
  "env": {
   "MLX_OMARCHY_VRAM_WEIGHTS": "0",

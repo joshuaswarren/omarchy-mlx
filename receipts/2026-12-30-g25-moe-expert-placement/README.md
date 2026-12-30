@@ -4,12 +4,16 @@ Goal G25: load a 95B MoE on a 64 GB unified-memory machine with hot experts in
 VRAM and cold experts in RAM, peak unified-memory usage below 60 GB, no OOM.
 
 **Status: software complete and verified; the hardware acceptance is not met.**
-The mechanism is demonstrated on the two-heap device present on the host (an
-Intel Arc Pro B60 eGPU: 185 tensors placed in its pure device-local heap, the
-first cold bank refused that heap by the planned reserve), but the run did not
-complete on that card, and the Apple GPU is not a two-heap device at all: under
-Borealis it reports one unified 31.14 GiB heap, so "hot experts in VRAM, cold
-experts in RAM" cannot occur there. The 95B leg was not run. No speed claim.
+The Apple GPU is not a two-heap device: under Borealis it reports one unified
+31.14 GiB heap, so "hot experts in VRAM, cold experts in RAM" cannot occur
+there. On the two-heap device present on the host (an Intel Arc Pro B60 eGPU)
+the first card leg showed that **evaluation order, not shard order, decides
+placement**: without a loader hook the fill ran in parameter-tree order and
+placed cold banks into VRAM ahead of hot ones. The loader now evaluates the
+dense weights and every hot bank first (verified on the CPU wheel on both
+patch series); its card proof is queued behind a preflight that waits for the
+card's memory to be free of another lane's resident server. The 95B leg was
+not run. No speed claim.
 
 ## What changed (branch `cez/g25-moe-expert-placement`)
 
@@ -18,14 +22,15 @@ experts in RAM" cannot occur there. The 95B leg was not run. No speed claim.
   the globally hottest remaining experts, budget = device-local heap − dense −
   64 MiB headroom − activation reserve; emits `MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES`
   = heap − dense − hot banks − 64 MiB so G27's hybrid budget refuses VRAM to
-  everything loaded after the hot banks). Bank-aware checkpoint discovery from
-  safetensors headers only. Standard library.
+  everything evaluated after the hot banks). Bank-aware checkpoint discovery
+  from safetensors headers only. Standard library.
 - `patches/mlx-lm-moe-expert-banks.patch` (0.31.3 and 0.32 variants):
   `BankedQuantizedSwitchLinear` (two `QuantizedSwitchLinear` banks,
-  `weight_placement`, `bank_index`); `load_model` reads a banked checkpoint in
-  shard-name order. Unsorted calls gather both banks with the other bank's rows
-  masked to slot 0; sorted calls re-sort rows bank-major and gather each bank
-  once. No backend change.
+  `weight_placement`, `bank_index`); `load_model` detects a banked checkpoint
+  from its shard headers, sorts the shard list, and **evaluates every tensor
+  that is not a `banks.ram` tensor before anything else**. Unsorted calls
+  gather both banks with the other bank's rows masked to slot 0; sorted calls
+  re-sort rows bank-major and gather each bank once. No backend change.
 - `scripts/moe_expert_stats.py` (router counts from live decode),
   `scripts/moe_expert_banks.py` (`plan` / streaming `materialize` / banked
   `fixture` with a planted router), `scripts/moe_expert_placement_check.py`
@@ -47,7 +52,8 @@ Stock `mlx` 0.32.5 CPU wheel on an x86 dev box; provenance line
 tests/test_moe_expert_placement.py           26 passed
 tests/test_mlx_lm_moe_expert_banks.py         2 passed  (0.31.3 and 0.32.0 series on pristine wheels)
   materialized banks bit-exact vs unbanked at 1, 7, 31, 32 and 200 tokens (both call paths),
-  identical greedy decode, shard-name load order, live profile, empty-bank fixtures
+  identical greedy decode, the first mx.eval after the loads carries exactly the non-ram
+  tensors (as a multiset of sizes), live profile, empty-bank fixtures
 tests/test_apply_mlx_lm_patches.py test_apply_mlxlm_series.py test_mlx_lm_moe_mixed_experts.py
 tests/test_patch_recount.py test_vram_kv_budget.py test_install_sh_contract.py
                                             126 passed, 1 xfailed, 30 subtests passed
@@ -72,7 +78,8 @@ in the earlier combined run. Not touched by this change.
   page uploads — zero diff lines touch the weight fill). `evidence/wheel-SHA256SUMS`.
 - `mlx-lm==0.31.3` with this branch's full patch series in a private venv.
 - Guard tickets (class=validation) through the idle-guard queue; commands in
-  `evidence/ticket-*.tsv`, harness in `evidence/run_leg.sh`.
+  `evidence/ticket-*.tsv` (home paths replaced by `/home/<user>`), harness in
+  `evidence/run_leg.sh`.
 
 ### Heap topology per ICD (`evidence/vulkaninfo-per-icd.txt`)
 
@@ -94,58 +101,71 @@ so `staging_memory_type` finds nothing and the card-memory weight route returns
 
 ### Apple leg (`evidence/apple-armA.json`, `leg-apple.log`)
 
-Fixture `fx`: 12 layers × 128 experts × (4096 → 1216) at 4-bit, 24.08B params,
-14.45 GB in 5 shards, 36 hot experts per layer planted, plan reserve 20.16 GB.
-Environment: `MLX_OMARCHY_VRAM_WEIGHTS=<fx> MLX_OMARCHY_HYBRID_OFFLOAD=1
-MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES=20161822720 MLX_OMARCHY_VRAM_WEIGHTS_LOG=1`.
+Fixture `fx3`: 12 layers × 128 experts × (4096 → 1216) at 4-bit, 24.08B params,
+14.45 GB in 5 shards, 36 hot experts per layer planted, planned against the Apple
+GPU's own 31.14 GiB heap (plan reserve 28.19 GB). Series with the first-evaluation
+hook. Environment: `MLX_OMARCHY_VRAM_WEIGHTS=<fx3> MLX_OMARCHY_HYBRID_OFFLOAD=1
+MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES=28193914880 MLX_OMARCHY_VRAM_WEIGHTS_LOG=1`.
 
 | measure | value |
 |---|---|
-| load | 4.163 s |
+| load | 4.778 s |
 | device-local weight lines | **0**; `device_local_weight_memory` = 0 |
 | banks.vram tensors / in heap 0 | 108 / **0** |
 | banks.ram tensors / out of heap 0 | 108 / 108 (all mapped) |
 | dense tensors / in heap 0 | 278 / 0 |
-| decode (32 tokens) | 0.876 tok/s, random-weight model, all routed ids finite |
-| prefill 512 | 3.609 tok/s, logits finite |
-| `mx.get_peak_memory()` | 20.68 GB; `ru_maxrss` 24.51 GB; min MemAvailable 10.13 GB |
+| decode (32 tokens) | 0.882 tok/s, random-weight model, routed ids finite |
+| prefill 512 | 3.61 tok/s, logits finite |
+| `mx.get_peak_memory()` | 20.68 GB; `ru_maxrss` 24.51 GB; min MemAvailable 10.23 GB |
+
+An earlier Apple run on a fixture planned against the B60's heap size gave the
+same counts (0 device-local lines); it is superseded by this one.
 
 Verdict from the script: FAIL — "placement counts differ from the plan". This
 is the expected result for a one-heap device and is the evidence for the
 paragraph above: the model loads and runs, and nothing can take VRAM because
 there is no VRAM heap to take.
 
-### Card leg (`evidence/card-armA.json`, `card-armA.weights.log`, `leg-card.log`)
+### Card leg, first attempt (`evidence/card-armA.json`, `card-armA.weights.log`, `leg-card.log`)
 
-Fixture `fx2`: same shape with vocab 32768, 23.60B params, 13.47 GB in 4
-shards, 24 hot experts per layer (dense 0.56 GB + hot 2.42 GB = ~3.0 GB of
-phase-1 bytes), plan reserve 22.35 GB; `MLX_OMARCHY_VRAM_ACTIVATIONS=0` so
-general buffers take host-visible sysmem; `VK_DRIVER_FILES=intel_icd.json`.
+Fixture `fx2`: 12 layers × 128 experts × (4096 → 1216) at 4-bit, vocab 32768,
+23.60B params, 13.47 GB in 4 shards, 24 hot experts per layer planned against
+the B60's 23.66 GiB heap (plan reserve 22.35 GB); `MLX_OMARCHY_VRAM_ACTIVATIONS=0`
+so general buffers take host-visible sysmem; `VK_DRIVER_FILES=intel_icd.json`.
+This attempt ran the series **before** the first-evaluation hook existed, and
+the harness read the Apple fixture's plan, so the reserve in force was
+20.16 GB (`leg-card.log`) rather than fx2's 22.35 GB.
 
-- 185 tensors placed device-local in **heap 0** through the DMA upload path
-  (`placement=device-local heap=0 ... uploaded_bytes=... copies=1`), ~3.0 GB,
-  which is all of phase 1 (dense weights + 24-expert banks + placement vectors).
-- The first `banks.ram` tensor (256 MiB) was refused heap 0 by the hybrid
-  reserve (`placement=mapped copies=0`), exactly the designed stop.
-- The mapped fallback then failed: `vkAllocateMemory failed:
-  VK_ERROR_OUT_OF_DEVICE_MEMORY (request=268435456 bytes; active=4096 ...)`.
-  The card's live heap-0 budget was 7.08 GiB and another lane's resident
-  `llama-server` holds most of its VRAM; the control arm (env unset) failed the
-  same way (`active=33583104`). A first attempt with 36 hot experts placed 236
-  tensors before the same refusal and failure.
+What the weight log shows (`card-armA.weights.log`, staging lines removed):
+185 `placement=device-local heap=0` lines totalling 5,151,689,728 bytes, in
+the order 16384, 512, 512, 16187392, 16187392, 258998272, 3735552, 3735552,
+59768832, … — the parameter tree's sorted-key order (placement vectors, then
+`banks.ram` scales/biases/weight, then `banks.vram`), not the shard order.
+Sizes that exist only on `banks.ram` tensors account for 44 of the 185 lines
+(30 × 16,187,392 and 14 × 258,998,272 bytes): the fill placed **cold** banks in
+VRAM ahead of hot ones. On this wheel `mx.load` returns lazy arrays and the
+fill runs at the final `mx.eval(model.parameters())`, so the checkpoint's
+shard layout never controlled placement. The load then failed:
+`vkAllocateMemory failed: VK_ERROR_OUT_OF_DEVICE_MEMORY (request=268435456
+bytes; active=4096 ...)` — the 256 MiB mapped fallback on a card whose VRAM
+and GTT another lane's resident `llama-server` holds; the control arm (env
+unset) failed the same way (`active=33583104`).
+
+The loader fix (first evaluation of the dense weights and every `banks.vram`
+tensor) follows from this log and is verified on the CPU wheel on both series
+(`evidence/cpu-tests.log`). Its card proof is queued: ticket `ff17089781dd`
+(lane-b60 queue, class=validation, cap 20) is held by `preflight_card.sh`
+until that server has exited and the card's heap budgets are at least
+5e9 / 12e9 bytes; the harness now asserts the card fixture's own plan and
+writes `out-card/armA.json`, `armB.json`, `summary.json` and `leg-card.log`
+beside itself when it runs.
 
 ### Not run
 
 - The 95B leg. A 95B-class 4-bit fixture needs ~49 GiB resident; the host had
   ~27–30 GiB available (resident serving processes of other lanes), and on the
   Apple GPU the single 31.14 GiB heap cannot hold it at any placement.
-- A completed card run with cold banks resident in sysmem and decode/prefill
-  through both banks. It needs the B60's VRAM and GTT free of the resident
-  r13 `llama-server`. The row is queued in the card lane (ticket
-  `ff17089781dd`, class=validation, cap 20) behind `preflight_card.sh`, which
-  holds it until that server has exited and the card's heap budgets are at
-  least 5e9 / 12e9 bytes; when it runs it writes `out-card/armA.json`,
-  `armB.json`, `summary.json` and `leg-card.log` beside the harness.
+- A completed card run on the corrected loader (see the trigger above).
 
 ## Not claimed
 
@@ -159,6 +179,8 @@ general buffers take host-visible sysmem; `VK_DRIVER_FILES=intel_icd.json`.
 
 ## Artifacts
 
-`evidence/` (SHA256SUMS inside): per-ICD vulkaninfo, both legs' vulkaninfo,
-arm JSONs, weight logs (staging lines removed from the card log), leg logs,
-tickets, harness, fixture shard digests, wheel digest, CPU test log.
+`evidence/` (SHA256SUMS inside, over every file but itself): per-ICD vulkaninfo,
+both legs' vulkaninfo, arm JSONs, weight logs (staging lines removed from the
+card log), leg logs, tickets, harness, fixture shard digests, wheel digest, CPU
+test log. Local home paths are replaced by `/home/<user>`, `$G`, `<worktree>`,
+`<venv>`, `<scratch>` and `<repo>`.
