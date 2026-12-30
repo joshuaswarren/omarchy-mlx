@@ -2,7 +2,7 @@
   "kind": "checkpoint-plan-and-software-validation",
   "goal": "G25",
   "hardware_acceptance": "not_run",
-  "source_commit": "c81bf995f8e8dd1c6702323c4e91b6c70bd78862",
+  "source_commit": "512f596786ebffa1019cc75a2734860bebdf19ed",
   "checkpoint": {
     "model": "mlx-community/Qwen3.8-Flash-Next-Uncensored-oQ5e-mtp",
     "revision": "c7d915c693e37fa11810d600b617adb4c36ff596",
@@ -43,15 +43,15 @@
     {
       "command": "OPENBLAS_NUM_THREADS=1 python -m pytest -q -s -x tests/test_expert_sharding.py",
       "environment": "Linux x86_64, Python 3.11.2, upstream MLX CPU 0.32.4, MLX-LM 0.31.3",
-      "provenance": "mlx 0.32.4 mx=0.32.4 verified=match harness=c81bf995f core.cpython-311-x86_64-linux-gnu.so=sha256:1e99e5ce3969f6d4 libmlx.so=sha256:20f8ff465a7bbc99",
-      "passed": 18,
+      "provenance": "mlx 0.32.4 mx=0.32.4 verified=match harness=512f59678 core.cpython-311-x86_64-linux-gnu.so=sha256:1e99e5ce3969f6d4 libmlx.so=sha256:20f8ff465a7bbc99",
+      "passed": 21,
       "comparison": "Seed 25 small fixtures, unsharded reference, rtol=1e-5, atol=1e-6 and exact greedy token IDs. Two processes for Qwen3.5 MoE; in-process paged peer for Qwen4-Exp."
     },
     {
       "command": "OPENBLAS_NUM_THREADS=1 python -m pytest -q -s tests/test_expert_sharding.py tests/test_moe_expert_placement.py tests/test_collectors_workflow.py tests/test_capability_sim_guard.py tests/test_device_pool.py tests/test_lumi_expert_cache.py",
       "environment": "Linux x86_64, Python 3.11.2, upstream MLX CPU 0.32.5, patched MLX-LM 0.31.3",
-      "provenance": "mlx 0.32.5 mx=0.32.5 verified=match harness=c81bf995f core.cpython-311-x86_64-linux-gnu.so=sha256:488b7b2df84f738d libmlx.so=sha256:2ce0d7cd60baff1e",
-      "passed": 106,
+      "provenance": "mlx 0.32.5 mx=0.32.5 verified=match harness=512f59678 core.cpython-311-x86_64-linux-gnu.so=sha256:488b7b2df84f738d libmlx.so=sha256:2ce0d7cd60baff1e",
+      "passed": 109,
       "subtests_passed": 5
     }
   ],
