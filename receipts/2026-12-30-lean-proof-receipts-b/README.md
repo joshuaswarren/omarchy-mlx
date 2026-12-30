@@ -1,5 +1,12 @@
 # Lean 4 kernel proof receipt (2026-12-30, second refresh)
 
+History of the second receipt. Its `lean-proof-receipt.json` and
+`lake-build.log` were removed the same day, after
+`overlay/mlx/backend/omarchy/allocator.cpp` changed and made every recorded
+kernel digest stale; exactly one live receipt may exist, and the live one is in
+[`../2026-12-30-lean-proof-receipts-c/`](../2026-12-30-lean-proof-receipts-c/README.md).
+The text below describes the receipt as written.
+
 Tooling receipt, no runtime change and no speed claim. The first receipt went
 stale within a minute of landing: #3131 moved `overlay/mlx/backend/omarchy/device.h`
 just before #3141 merged, so every `coreglass-kernel-proof-receipts` check on
@@ -8,7 +15,7 @@ kernel bytes, so this directory is the delete-and-regenerate refresh the
 README prescribes; the first one's README stays as history in
 [`../2026-12-30-lean-proof-receipts/`](../2026-12-30-lean-proof-receipts/README.md).
 
-This directory holds
+This directory held
 the live **Lean 4 proof receipt** (`lean-proof-receipt.json`, schema
 `omarchy/lean-proof-receipt/v1`) that the `coreglass-kernel-proof-receipts`
 CI job requires on every pull request, plus the full `lake build`
