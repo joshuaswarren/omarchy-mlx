@@ -873,7 +873,7 @@ new file mode 100644
 index 00000000..c73b8e2
 --- /dev/null
 +++ b/mlx_lm/models/inkling2/checkpoint.py
-@@ -0,0 +1,318 @@
+@@ -0,0 +1,321 @@
 +# Copyright © 2026 Apple Inc.
 +
 +import re
@@ -1172,6 +1172,9 @@ index 00000000..c73b8e2
 +                denominator[name] = v
 +            elif suffix == "_scale":
 +                sanitized[f"{name}.scales"] = v
++            elif not suffix and v.dtype == mx.bfloat16:
++                # Dense exports keep the same w13_weight/w2_weight names.
++                sanitized[f"{name}.weight"] = v
 +            else:
 +                sanitized[f"{name}.weight"] = v.view(mx.uint32)
 +            continue

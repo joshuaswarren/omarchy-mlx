@@ -2,12 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """G24: BF16 plain decode (A) against the combined path (B) in matched ABBA legs.
 
-A is plain greedy decode. B loads the same checkpoint with oQ3e and STQ-4
-expert banks. One stream_generate call verifies DFlash2 suffix proposals
-from a Markov model, with prompt copy and the neural DFlash2 block for
-short tails. Calibrate once on independent contexts scored by B only,
-before warmup; report that cost separately. Neither arm's continuations
-are training data. Both arms use the same MLX build and token budget.
+A is plain greedy decode. B uses the same checkpoint with oQ3e and STQ-4
+expert banks. With local checkpoints B verifies neural DFlash2 proposals
+over the full vocabulary. With the default micro fixture B uses a Markov
+suffix model with prompt copy and neural DFlash2 for short tails. Calibrate
+the suffix model once on independent contexts scored by B only, before
+warmup; report that cost separately. Neither arm's continuations are
+training data. Both arms use the same MLX build and token budget.
 
 tok/s counts only tokens AFTER the first, through generation stream drain.
 Each ABBA cycle uses one distinct prompt. Bootstrap entire matched cycles,
@@ -16,10 +17,13 @@ continuations with their BF16 counterparts, requiring equal anchors too.
 The random-init micro Inkling-2 fixture is not a trained serving model.
 A qualifying GPU run requires at least five cycles and 128 tokens. Exit 1
 after writing the receipt if the aggregate B/A rate is below 2x or the
-95% lower exact-match bound is below 1. CPU tests never qualify.
+95% lower exact-match bound is below 1. CPU tests never qualify. A BF16
+reconstruction from low-bit weights is diagnostic, not a native baseline.
 
 Run from a checkout with patched mlx-lm and the test dependencies:
     python3 scripts/spec_quant_abba.py --cycles 5 --tokens 128 --out result.json
+    python3 scripts/spec_quant_abba.py --target DIR --bf16-origin native \\
+        --drafter DIR --prompt-ids prompts.json --out result.json
     python3 scripts/spec_quant_abba.py --self-test
 """
 
@@ -128,7 +132,16 @@ def nonfinite_paths(obj, path="result"):
 
 
 def sha256_file(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    with Path(path).open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def checkpoint_digest(path, pattern):
+    """Digest a local config and its ordered weight shards without retaining paths."""
+    files = [path / "config.json", *sorted(path.glob(pattern))]
+    if len(files) == 1:
+        raise ValueError("no local checkpoint shards")
+    return hashlib.sha256("".join(map(sha256_file, files)).encode()).hexdigest()
 
 
 def environment():
@@ -176,7 +189,6 @@ def build_targets(seed, dtype, work):
     from mlx_lm.models.inkling2 import Model, ModelArgs
     from mlx_lm.utils import load_model
 
-    from tests.stq4_fixture import pack
     from tests.test_mlx_lm_inkling2_load import micro_text_config
 
     # PAIR1 requires H128 on both axes. Do not pad or crop a timed matmul.
@@ -196,6 +208,20 @@ def build_targets(seed, dtype, work):
         return model, sha256_file(checkpoint)
 
     plain, sha_a = load("A", config)
+    quant = pack_banks(weights)
+    mixed, sha_b = load("B", dict(config, quantization=quant))
+    check_banks(mixed, quant)
+    if sha_a == sha_b or plain.lm_head.weight.dtype != dtype:
+        raise RuntimeError("expected distinct packed and dense checkpoints")
+    return plain, mixed, {"quantization": quant, "A_sha256": sha_a, "B_sha256": sha_b}
+
+
+def pack_banks(weights):
+    """Replace three dense banks in a private parameter map, not in A."""
+    import mlx.core as mx
+
+    from tests.stq4_fixture import pack
+
     affine = {"bits": 3, "group_size": 64, "mode": "affine"}
     stq = {"bits": 4, "group_size": 128, "mode": "pair1-w16-v1"}
     quant = dict(affine)
@@ -208,24 +234,80 @@ def build_targets(seed, dtype, work):
             planes = mx.quantize(weight, **layout)
         else:
             keys = ("trellis", "suh", "svh")
-            planes = map(mx.array, pack(np.asarray(weight.astype(mx.float32))))
+            if any(d % 128 for d in weight.shape[-2:]):
+                raise ValueError("PAIR1 requires H128-aligned banks")
+            # Bound the offline encoder's candidate table on full-size banks.
+            chunk = max(1, (1 << 18) // math.prod(weight.shape[-2:]))
+            parts = [pack(np.asarray(weight[i:i + chunk].astype(mx.float32)))
+                     for i in range(0, len(weight), chunk)]
+            planes = (mx.array(np.concatenate(part)) for part in zip(*parts, strict=True))
         for key, plane in zip(keys, planes, strict=True):
             weights[f"{path}.{key}"] = plane
-    mixed, sha_b = load("B", dict(config, quantization=quant))
+    return quant
+
+
+def check_banks(mixed, quant):
     modules = dict(mixed.named_modules())
     for path, layout in quant.items():
         if not isinstance(layout, dict):
             continue
         module = modules[path]
-        if layout == affine:
+        if layout["mode"] == "affine":
             ok = (module.bits, module.group_size, module.mode) == (3, 64, "affine")
         else:
             ok = (module.bits, module.mode) == (4, "pair1-w16-v1") and "weight" not in module
         if not ok:
             raise RuntimeError(f"wrong mixed layout for {path}")
-    if sha_a == sha_b or plain.lm_head.weight.dtype != dtype:
-        raise RuntimeError("expected distinct packed and dense checkpoints")
-    return plain, mixed, {"quantization": quant, "A_sha256": sha_a, "B_sha256": sha_b}
+
+
+def load_dense_pair(path, work):
+    """Load A strictly and share its unmodified tensors with B, not two 53 GB copies."""
+    import mlx.core as mx
+    from mlx import nn
+    from mlx.omarchy_mixed import prepare_mixed
+    from mlx.utils import tree_flatten
+    from mlx_lm.models.inkling2 import Model
+    from mlx_lm.utils import load_model
+
+    config = json.loads((path / "config.json").read_text())
+    if (config.get("model_type") != "inkling2_loop" or "model_file" in config
+            or any(c.get(k) for c in (config, config.get("text_config", {}))
+                   for k in ("quantization", "quantization_config"))):
+        raise ValueError("expected a dense Inkling-2 checkpoint without custom code")
+    plain, _ = load_model(path, strict=True, lazy=True)
+    weights = dict(tree_flatten(plain.parameters()))
+    # Inkling protects small FP32 controller and router tensors. Never allow
+    # an integer expert bank (even if the config advertises a BF16 model).
+    if (plain.lm_head.weight.dtype != mx.bfloat16
+            or any(w.dtype not in (mx.bfloat16, mx.float32)
+                   or (".mlp.experts." in name and w.dtype != mx.bfloat16)
+                   for name, w in weights.items())):
+        raise ValueError("expected a BF16 head and dense BF16 expert banks")
+    mx.eval(plain.parameters())
+    digest = checkpoint_digest(path, "model*.safetensors")
+    quant = pack_banks(weights)
+    mixed = Model(plain.args)
+    overrides = prepare_mixed(mixed, weights, quant)
+    nn.quantize(mixed, class_predicate=lambda name, _: overrides.get(name, False))
+    mixed.load_weights(list(weights.items()), strict=True)
+    mixed.eval()
+    mx.eval(mixed.parameters())
+    check_banks(mixed, quant)
+    delta = work / "packed.safetensors"
+    mx.save_safetensors(str(delta), {name: w for name, w in weights.items()
+                                     if name.rpartition(".")[0] in quant})
+    return plain, mixed, {"quantization": quant, "A_sha256": digest,
+                          "B_packed_delta_sha256": sha256_file(delta)}
+
+
+def read_prompts(path, cycles, vocab):
+    prompts = json.loads(path.read_text())
+    if (not isinstance(prompts, list) or len(prompts) != cycles
+            or any(not isinstance(row, list) or not row
+                   or any(type(t) is not int or not 0 <= t < vocab for t in row) for row in prompts)
+            or len(set(map(tuple, prompts))) != cycles):
+        raise ValueError("expected one distinct, nonempty list of valid token IDs per cycle")
+    return prompts
 
 
 def build_drafter(target, work):
@@ -360,11 +442,30 @@ def benchmark(args):
     tokenizer = make_tokenizer(TokenizerWrapper)
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        target_a, target_b, layerwise = build_targets(args.seed, mx.bfloat16, work)
-        text = target_a.args.text
-        draft, draft_vocab = build_drafter(target_b, work)
+        if args.target:
+            from mlx_lm.models.inkling2.dflash2 import load_dflash2
+
+            target_a, target_b, layerwise = load_dense_pair(args.target, work)
+            text = target_a.args.text
+            prompts = read_prompts(args.prompt_ids, args.cycles, text.unpadded_vocab_size)
+            init = f"local dense BF16 ({args.bf16_origin})"
+            # No micro shortlist, prompt copier or Markov override. The
+            # checkpoint's own DFlash2 block proposes on every verify pass.
+            draft_info = {"sha256": checkpoint_digest(args.drafter, "*.safetensors"),
+                          "vocab": text.unpadded_vocab_size, "suffix_mode": "neural"}
+            draft = load_dflash2(target_b, args.drafter)
+            draft_info.update(block_size=draft.block_size, target_layer_ids=draft.target_layer_ids)
+            spec = {"draft_model": draft, "prompt_copy": False, "gate": False}
+        else:
+            target_a, target_b, layerwise = build_targets(args.seed, mx.bfloat16, work)
+            text = target_a.args.text
+            prompts = [[(t + i) % text.vocab_size for t in PROMPT] for i in range(args.cycles)]
+            init = f"random, mx.random.seed({args.seed})"
+            draft, draft_vocab = build_drafter(target_b, work)
+            draft_info = {"config": dflash2_config(text.hidden_size, text.vocab_size), "vocab": DRAFT_VOCAB,
+                          "suffix_model": "MarkovSuffixModel(order=2)", "suffix_mode": args.suffix_mode}
+            spec = {"draft_model": draft, "draft_vocab": draft_vocab, "prompt_copy": True, "gate": False}
         calls = count_draft_calls(draft)
-        spec = {"draft_model": draft, "draft_vocab": draft_vocab, "prompt_copy": True, "gate": False}
 
         calibrated = calibration = None
         if args.suffix_mode == "calibrated":
@@ -375,7 +476,7 @@ def benchmark(args):
             prompt = mx.array(ids)
             stats = {}
             suffix = calibrated
-            if suffix is None and arm == "B":
+            if args.suffix_mode == "prompt" and arm == "B":
                 suffix = MarkovSuffixModel().fit(ids)
                 attach_suffix_model(draft, suffix)
             before = suffix.calls if suffix is not None else 0
@@ -384,46 +485,46 @@ def benchmark(args):
             rows = stream_generate(model, tokenizer, prompt, max_tokens=args.tokens, **extra)
             row, tokens = time_decode(rows, args.tokens, lambda: mx.synchronize(generation_stream))
             suffix_calls = suffix.calls - before if suffix is not None else 0
-            row.update(arm=arm, prompt=ids, suffix_calls=suffix_calls, neural_calls=calls[0],
+            # Do not export user-supplied prompt text or token IDs.
+            prompt_key = hashlib.sha256(np.asarray(ids, dtype="<u4").tobytes()).hexdigest() if args.target else ids
+            row.update(arm=arm, prompt=prompt_key, suffix_calls=suffix_calls, neural_calls=calls[0],
                        verify=stats, first_token=tokens[0],
                        decode_sha256=hashlib.sha256(np.asarray(tokens[1:], dtype="<u4").tobytes()).hexdigest())
             if arm == "B" and (not stats.get("stq_decodes") or stats["rows"] <= stats["passes"]):
                 raise RuntimeError("B did not run multi-row mixed DFlash2 verification")
+            if arm == "B" and args.target and not calls[0]:
+                raise RuntimeError("the local DFlash2 drafter did not propose")
             if arm == "A" and (suffix_calls or calls[0] or row["tokens_from_draft"]):
                 raise RuntimeError("A unexpectedly drafted tokens")
             return row
 
         for _ in range(args.warmup):
-            leg("A", PROMPT)
-            leg("B", PROMPT)
+            leg("A", prompts[0])
+            leg("B", prompts[0])
         mx.synchronize()
         legs = []
         for index, arm in enumerate(leg_plan(args.cycles)):
-            # Fixed length, different token IDs per cycle, identical within it.
-            ids = [(t + index // 4) % text.vocab_size for t in PROMPT]
-            row = leg(arm, ids)
+            row = leg(arm, prompts[index // 4])
             row["index"] = index
             legs.append(row)
             print(f"leg {index:2d} {arm} {row['tok_s']:.2f} decode tok/s verify={row['verify']}")
 
     result = {
         "schema": SCHEMA,
-        "measurement": "micro Inkling-2 decode tok/s: (tokens - 1) / seconds after first token",
+        "measurement": "Inkling-2 decode tok/s: (tokens - 1) / seconds after first token",
         "environment": env,
         "config": {
             "max_tokens": args.tokens, "cycles": args.cycles,
             "warmup_runs_per_arm": args.warmup, "bootstrap_iterations": args.bootstrap, "seed": args.seed,
             "target": {"hidden_size": text.hidden_size, "num_hidden_layers": text.num_hidden_layers,
-                       "vocab_size": text.vocab_size, "init": f"random, mx.random.seed({args.seed})",
+                       "vocab_size": text.vocab_size, "init": init, "bf16_origin": args.bf16_origin or "fixture",
                        "weight_dtype": str(target_a.lm_head.weight.dtype)},
             "layerwise": layerwise,
-            "draft": {"config": dflash2_config(text.hidden_size, text.vocab_size), "vocab": DRAFT_VOCAB,
-                      "suffix_model": "MarkovSuffixModel(order=2)", "suffix_mode": args.suffix_mode,
-                      "calibration": calibration,
+            "draft": {**draft_info, "calibration": calibration,
                       "load": "load_dflash2 defaults (quant_bits=8, group_size=64)"},
             "arm_A": "stream_generate(plain_target, prompt, max_tokens)",
-            "arm_B": "stream_generate(layerwise_target, prompt, draft_model=dflash2, draft_vocab, "
-                     "prompt_copy=True, gate=False, max_tokens)",
+            "arm_B": "stream_generate(layerwise_target, prompt, draft_model=dflash2, "
+                     f"prompt_copy={spec['prompt_copy']}, gate=False, max_tokens)",
         },
         "legs": legs,
         "summary": summarize(legs, args.bootstrap, args.seed),
@@ -432,7 +533,8 @@ def benchmark(args):
     if bad:
         print(f"REFUSING TO EMIT NUMBERS: non-finite values at {bad}", file=sys.stderr)
         return 2
-    result["valid_for_comparison"] = not smoke and args.cycles >= 5 and args.tokens >= 128
+    result["valid_for_comparison"] = (not smoke and args.bf16_origin != "reconstructed"
+                                      and args.cycles >= 5 and args.tokens >= 128)
     result["gate"] = gate(result["summary"], result["valid_for_comparison"])
     result["passed"] = all(result["gate"].values())
     args.out.parent.mkdir(parents=True, exist_ok=True)
@@ -469,8 +571,13 @@ def main():
     parser.add_argument("--warmup", type=int, default=1, help="untimed full runs per arm before the legs")
     parser.add_argument("--bootstrap", type=int, default=10000, help="bootstrap resamples for the CIs")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--suffix-mode", choices=("calibrated", "prompt"), default="calibrated",
-                        help="frozen mixed-only calibration (default) or prompt-only control")
+    parser.add_argument("--suffix-mode", choices=("calibrated", "prompt"),
+                        help="micro fixture: frozen mixed-only calibration (default) or prompt-only control")
+    parser.add_argument("--target", type=Path, help="local dense Inkling-2 directory")
+    parser.add_argument("--bf16-origin", choices=("native", "reconstructed"),
+                        help="disclose whether the dense weights came from a quantized release")
+    parser.add_argument("--drafter", type=Path, help="matching local DFlash2 directory")
+    parser.add_argument("--prompt-ids", type=Path, help="JSON array of prompt token lists, one per cycle")
     parser.add_argument("--out", type=Path, help="write the full JSON result here")
     parser.add_argument("--self-test", action="store_true", help="offline checks, no mlx or model")
     args = parser.parse_args()
@@ -480,6 +587,14 @@ def main():
         return 0
     if args.out is None:
         parser.error("--out is required")
+    local = (args.target, args.bf16_origin, args.drafter, args.prompt_ids)
+    if any(local):
+        if not all(local) or args.suffix_mode:
+            parser.error("supply --target, --bf16-origin, --drafter and --prompt-ids together, without --suffix-mode")
+        if not args.target.is_dir() or not args.drafter.is_dir() or not args.prompt_ids.is_file():
+            parser.error("local checkpoints and prompt IDs must already exist")
+    elif not args.suffix_mode:
+        args.suffix_mode = "calibrated"
     if not 1 <= args.cycles <= 128 or args.tokens < 1 + DRAFT_MIN or args.warmup < 1:
         parser.error(f"1 <= --cycles <= 128, --tokens >= {1 + DRAFT_MIN} and --warmup >= 1 are required")
     if args.bootstrap < 100:

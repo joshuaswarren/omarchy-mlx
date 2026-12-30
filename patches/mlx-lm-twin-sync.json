@@ -28,8 +28,8 @@
       "reason": "the staged K=2048 sentinel and the word_route chip list exist only on the 0.31.3 generate_step; the 0.32 heads return (token, logprobs) pairs and carry no word route at all (pinned by tests/test_greedy_prune_default.py)"
     },
     "mlx-lm-inkling2-loop.patch": {
-      "sha031": "f0344453151360f19174772fd1a4ad0f68acd6619fe66a2fc8aa21ae8edf3586",
-      "sha032": "de01e43f0850dc28eef91793655adfd68163537c854ef9715daedfbfd56382f4",
+      "sha031": "acce9bd694371ef96c3584736235cbcb2a0a05a9a5ed08e8cd8165d3c5edada7",
+      "sha032": "0a4d21731470118a82610a01daaa4649fad1cea2f9caa407f5d65ee1097add40",
       "reason": "0.32 additionally widens upstream's fp8 ue8m0 weight_block_size gate to accept [1,32] blocks; 0.31.3's utils.py has no such branch to widen"
     },
     "mlx-lm-kv-presize.patch": {
