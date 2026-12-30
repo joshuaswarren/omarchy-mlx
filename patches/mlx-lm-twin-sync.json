@@ -2,6 +2,11 @@
   "version": 1,
   "comment": "Declared mlx-lm twin-patch divergences (patches/ = 0.31.3 series, patches/mlx-lm-0.32/ = 0.32 series). sha031/sha032 pin each copy's normalized +/-/\\ payload; scripts/ci/mlx_lm_twin_sync.py check fails when either side drifts past them.",
   "diverged": {
+    "mlx-lm-affine-attention-mask.patch": {
+      "sha031": "c95523be1b3c8a6d876e14a794169e5fdbcb768ede717f1b46072f0431d47ff9",
+      "sha032": "d1bfd0b5e9889b33e241eaa87732264c9fd1d0259fdeaa44e9bd1cf19618a681",
+      "reason": "Only 0.31.3 scales queries in place. Only 0.32 starts with a separate group-axis expansion. Both fallbacks preserve input and use the same mask layout and empty-row rule after patching."
+    },
     "mlx-lm-cache-checkpoint.patch": {
       "sha031": "fece1824a1f92fc5898e512808515abd6599ec6c7b1a50662bc2aae93b193bec",
       "sha032": "e2177c9f979aa141185db4b2220d88094156d327272127bf6634ec3f1c67c99a",
