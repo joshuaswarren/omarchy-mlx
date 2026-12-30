@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1403,12 +1404,23 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
 }
 
 static void set_finite_floor_mask(std::vector<float>& mask, int keys) {
+  if (keys < 2 || mask.size() < static_cast<size_t>(keys)) {
+    throw std::invalid_argument("finite-floor mask needs at least two keys");
+  }
   // Keys 0 and 32 share a subgroup. Scaling either bias before subtracting
   // the max used to turn both into -inf and poison even the visible key.
   // Other heads keep equal finite biases and must average their values.
   std::fill(mask.begin(), mask.end(), -0x1.fep127f);
   mask[1] = -std::numeric_limits<float>::infinity();
   mask[keys - 1] = 0.0f;
+}
+
+TEST_CASE("finite-floor test mask rejects missing keys") {
+  std::vector<float> mask;
+  CHECK_THROWS_AS(set_finite_floor_mask(mask, 0), std::invalid_argument);
+  mask.resize(1);
+  CHECK_THROWS_AS(set_finite_floor_mask(mask, 1), std::invalid_argument);
+  CHECK_THROWS_AS(set_finite_floor_mask(mask, 2), std::invalid_argument);
 }
 
 TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 reference and composed route") {
