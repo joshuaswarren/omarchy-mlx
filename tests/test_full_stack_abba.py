@@ -32,6 +32,8 @@ def test_combined_decode_reuses_sparse_prefix_without_mutating_it(model):
     assert set(quant['bits']) == {4, 8}
     assert model.layers[0].mlp.up_proj.weight.dtype == mx.bfloat16
     assert b.model.layers[0].mlp.up_proj.bits == 4
+    assert b.model.layers[0].mlp.up_proj.scales.dtype == mx.float16
+    assert b.model.model.embed_tokens.bits == 8
     assert b.model.layers[0].self_attn.k_proj.bits == 8
     assert b.model.layers[0].self_attn.q_proj.bits == 8
     assert b.model.layers[0].mlp.down_proj.bits == 8
@@ -48,6 +50,26 @@ def test_combined_decode_reuses_sparse_prefix_without_mutating_it(model):
     assert math.isfinite(bench.nll(b, prompt, [8, 17]))
     with pytest.raises(ValueError, match='prefix'):
         bench.leg(b, [4] + prompt[1:], 12)
+
+
+def test_large_tied_readout_and_sliding_layers():
+    mx = pytest.importorskip('mlx.core')
+    gemma3_text = pytest.importorskip('mlx_lm.models.gemma3_text')
+    mx.random.seed(42)
+
+    target = gemma3_text.Model(gemma3_text.ModelArgs(
+        model_type='gemma3_text', hidden_size=64, num_hidden_layers=2, intermediate_size=128,
+        num_attention_heads=1, head_dim=64, vocab_size=2048, sliding_window_pattern=2,
+    ))
+    target.sanitize({})
+    target.set_dtype(mx.bfloat16)
+    target.eval()
+    prefix = list(range(32))
+    drafter = bench.dflash2_suffix.MarkovSuffixModel().fit(prefix)
+    _, b, _ = bench.build_arms(target, prefix, drafter)
+    assert b.model.model.embed_tokens.bits == 4
+    assert b.rows == [32, 28]
+    assert bench.leg(b, prefix + [7, 8], 8)['reused_kv'] == 28
 
 
 def test_measured_block_excludes_warmup_and_holds_out_continuation(model, monkeypatch):

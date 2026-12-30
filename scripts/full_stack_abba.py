@@ -79,6 +79,7 @@ class Arm:
         self.drafter = drafter
         self.prefix = prefix
         self.states = states
+        self.rows = [k.shape[2] for k, _ in states]
 
     def start(self, tokens):
         import mlx.core as mx
@@ -94,21 +95,24 @@ class Arm:
         return logits, cache
 
 
-def build_arms(model, prefix, drafter):
+def pack_candidate(model):
     import mlx.core as mx
     from mlx import nn
     from mlx.utils import tree_flatten
-    from mlx_lm.models.cache import KVCache
 
-    if not all(isinstance(p, mx.array) and p.dtype == mx.bfloat16
-               for _, p in tree_flatten(model.parameters())):
+    params = dict(tree_flatten(model.parameters())).values()
+    if not all(p.dtype == mx.bfloat16 for p in params):
         raise ValueError('baseline must be BF16 throughout')
+    total = sum(p.size for p in params)
     candidate = deepcopy(model)
+    candidate.set_dtype(mx.float16)
 
     def quantize(path, module):
         if not isinstance(module, (nn.Linear, nn.Embedding)):
             return False
-        if path.endswith(('gate_proj', 'up_proj')):
+        # A tied vocabulary can cost more per verify than the entire transformer.
+        large_head = isinstance(module, nn.Embedding) and module.weight.size * 2 > total
+        if large_head or path.endswith(('gate_proj', 'up_proj')):
             return {'bits': 4, 'group_size': 32}
         return {'bits': 8, 'group_size': 64}
 
@@ -118,15 +122,28 @@ def build_arms(model, prefix, drafter):
               tree_flatten(candidate.leaf_modules(), is_leaf=nn.Module.is_module)
               if isinstance(m, (nn.QuantizedLinear, nn.QuantizedEmbedding))}
     bits = sorted({width for width, _ in packed.values()})
-    if bits != [4, 8] or len(prefix) < 10:
-        raise ValueError('expected mixed 4/8-bit layers and a sparsifiable prefix')
-    cache = [KVCache() for _ in candidate.layers]
-    candidate(mx.array([prefix]), cache=cache)
-    states = [sparse_state(layer.state) for layer in cache]
-    mx.eval(states)
-    return Arm(model, [], [], None), Arm(candidate, prefix, states, drafter), {
+    if bits != [4, 8]:
+        raise ValueError('expected mixed 4/8-bit layers')
+    return candidate, {
         'bits': bits, 'modules': len(packed), 'plan_sha256': digest(packed),
+        'tied_head_bits': candidate.model.embed_tokens.bits, 'activation_dtype': 'float16',
     }
+
+
+def build_arms(model, prefix, drafter):
+    import mlx.core as mx
+    from mlx_lm.models.cache import RotatingKVCache, make_prompt_cache
+
+    candidate, plan = pack_candidate(model)
+    cache = make_prompt_cache(candidate)
+    candidate(mx.array([prefix]), cache=cache)
+    states = [layer.state if isinstance(layer, RotatingKVCache) else sparse_state(layer.state)
+              for layer in cache]
+    mx.eval(states)
+    combined = Arm(candidate, prefix, states, drafter)
+    if not 0 < min(combined.rows) < len(prefix):
+        raise ValueError('sparse KV reuse inactive')
+    return Arm(model, [], [], None), combined, plan
 
 
 class Target:
@@ -167,7 +184,8 @@ def leg(arm, prompt, tokens):
     if len(stats.tokens) != tokens or bool(stats.drafted) != bool(arm.states):
         raise RuntimeError('incomplete decode or inactive DFlash2')
     return {
-        'arm': 'B' if arm.states else 'A', 'reused_kv': arm.states[0][0].shape[2] if arm.states else 0,
+        'arm': 'B' if arm.states else 'A',
+        'reused_kv': min(arm.rows, default=0),
         'ttft_s': target.first_at - start, 'decode_s': elapsed, 'decode_tokens': tokens - 1,
         'tok_s': (tokens - 1) / elapsed, 'tokens_sha256': digest(stats.tokens),
         'drafted': stats.drafted, 'accepted': stats.accepted, 'target_calls': stats.target_calls,
@@ -273,7 +291,8 @@ def measure(family, questions, train):
     repo, revision, sha = MODELS[family]
     return {
         'repo': repo, 'revision': revision, 'weights_sha256': sha, 'layerwise': plan,
-        'prefix_tokens': len(prefix), 'blocks': blocks,
+        'prefix_tokens': len(prefix), 'prefix_rows_by_layer': b.rows,
+        'blocks': blocks,
     }
 
 
@@ -294,7 +313,7 @@ def environment():
 
 def run(out):
     report = {
-        'schema': 'g24-full-stack-abba/2', 'environment': environment(),
+        'schema': 'g24-full-stack-abba/3', 'environment': environment(),
         'command': f'python -m scripts.full_stack_abba --out {out.name}',
         'A': 'BF16 greedy', 'B': 'sparse sink/recent KV + DFlash2 Markov suffix + layerwise 4/8-bit',
         'workload': 'GSM8K question completion from 8 tokens, fixed-length greedy, no EOS stop',
