@@ -1,0 +1,16 @@
+{
+  "goal_id": "G04",
+  "measured": "M5 Max (40-core GPU): 563.65 GB/s streaming read = 91.8% of 614 GB/s (median peak, 5 x 512 MiB vkbw runs, 2026-12-27; concurrent CPU load)",
+  "date_utc": "2026-12-27",
+  "device": "Apple M5 Max (G17C B1)",
+  "gpu_cores": 40,
+  "unified_memory_gb": 128,
+  "benchmark": "vkbw",
+  "metric": "median of per-run peak read gbs_median",
+  "buffer_mib": 512,
+  "runs": 5,
+  "measured_gbps": 563.65,
+  "theoretical_gbps": 614,
+  "percent_of_spec": 91.8,
+  "spec_url": "https://support.apple.com/en-us/126318"
+}
