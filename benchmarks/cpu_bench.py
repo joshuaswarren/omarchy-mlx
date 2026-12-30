@@ -396,8 +396,18 @@ class PathScrubber:
         return [self.token(part) for part in cmd]
 
     def text(self, blob: str) -> str:
+        # Boundary-aware root replacement, then collapse any remaining
+        # home-directory spelling. Compiler diagnostics also embed system
+        # paths (/usr/include, Xcode SDKs); those are not host-identifying,
+        # but every /home|Users|root/<user> form is.
         for root, label in self.subs:
-            blob = blob.replace(root, label)
+            pattern = re.escape(root) + r"(?=[/\\'\"\s:,;)\]}]|$)"
+            blob = re.sub(pattern, label, blob)
+        blob = re.sub(
+            r"(?<![\w.])/(?:home|Users|root)/[A-Za-z0-9_.@-]+(?=[/\\'\"\s:,;)\]}]|$)",
+            "<home>",
+            blob,
+        )
         return blob
 
 
@@ -424,6 +434,24 @@ def load_stamp(marker: Path):
         return None
 
 
+def build_env_fingerprint() -> dict:
+    """Environment inputs that change what a build produces; part of the
+    cache stamp so a changed toolchain or SDK forces a rebuild."""
+    fingerprint = {
+        "platform": sys.platform,
+        "machine": platform.machine(),
+        "python": sys.version.split()[0],
+    }
+    for name in (
+        "CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS", "SDKROOT",
+        "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
+    ):
+        value = os.environ.get(name)
+        if value:
+            fingerprint[name] = value
+    return fingerprint
+
+
 def ensure_coremark(work: Path, threads_total: int, toolchain: dict, scrubber) -> dict:
     system = platform.system()
     port_dir = {"Darwin": "macos", "Linux": "linux", "FreeBSD": "freebsd"}.get(system)
@@ -441,13 +469,15 @@ def ensure_coremark(work: Path, threads_total: int, toolchain: dict, scrubber) -
         "source_sha256": COREMARK_SHA256,
         "multithread": threads_total,
         "compiler": toolchain.get("cc"),
+        "platform": build_env_fingerprint(),
         "build": [str(p) for p in build_cmd],
     }
     build_log = work / "logs" / "coremark-build.log"
     build_log.parent.mkdir(parents=True, exist_ok=True)
     if binary.exists() and load_stamp(marker) == stamp:
         log(f"reusing cached CoreMark {COREMARK_VERSION} build")
-        build_log.write_text("cached build reused; stamp matches\n")
+        if not build_log.exists():
+            build_log.write_text("cached build reused; stamp matches\n")
     else:
         if src.exists():
             shutil.rmtree(src)
@@ -504,13 +534,15 @@ def ensure_7zip(work: Path, toolchain: dict, scrubber) -> dict:
         "source_sha256": SEVENZIP_SHA256,
         "mak": mak,
         "compiler": toolchain.get("cxx"),
+        "platform": build_env_fingerprint(),
         "build": [str(p) for p in build_cmd],
     }
     build_log = work / "logs" / "7zip-build.log"
     build_log.parent.mkdir(parents=True, exist_ok=True)
     if binary.exists() and load_stamp(marker) == stamp:
         log(f"reusing cached 7-Zip {SEVENZIP_VERSION} build")
-        build_log.write_text("cached build reused; stamp matches\n")
+        if not build_log.exists():
+            build_log.write_text("cached build reused; stamp matches\n")
     else:
         if src.exists():
             shutil.rmtree(src)
@@ -573,10 +605,16 @@ def run_coremark_once(binary: Path, contexts: int, iterations: int, cwd: Path, l
 
 def run_coremark(binary: Path, contexts: int, iterations: int, cwd: Path, label: str):
     """Run CoreMark, scaling iterations up and retrying when the wall time
-    slips under the 10 s validity floor on a noisy host."""
+    slips under the 10 s validity floor on a noisy host. Anything else —
+    unparseable output or a failed validation — fails immediately instead
+    of burning retries."""
     for attempt in range(3):
         out, parsed = run_coremark_once(binary, contexts, iterations, cwd, label)
-        seconds = parsed["seconds"] or 0.0
+        seconds = parsed["seconds"]
+        if seconds is None:
+            raise BenchError(
+                f"could not parse CoreMark {label} output (no timing line):\n{out[-2000:]}"
+            )
         if seconds >= 10.0:
             break
         if attempt == 2:
@@ -585,7 +623,10 @@ def run_coremark(binary: Path, contexts: int, iterations: int, cwd: Path, label:
                 f"({seconds:.2f} s) after scaled retries"
             )
         iterations = int(iterations * 12.0 / max(seconds, 0.1)) + 1
-        log(f"CoreMark {label}: {seconds:.2f} s is under the floor; retrying with {iterations} iterations")
+        log(
+            f"CoreMark {label}: {seconds:.2f} s is under the floor; "
+            f"retrying with {iterations} iterations"
+        )
     if parsed["errors_detected"] or not parsed["validated"]:
         raise BenchError(f"CoreMark {label} failed validation:\n{out[-2000:]}")
     score = parsed["score_coremark_line"] or parsed["score_iterations_per_sec"]
@@ -606,6 +647,7 @@ def calibrate_coremark(binary: Path, cwd: Path, forced):
             "probe_score": None,
         }
     probe_iterations = COREMARK_PROBE_ITERATIONS
+    bumped_zero = False
     for _ in range(4):
         rc, out = run_cmd(
             [binary, "M1", *COREMARK_SEEDS, str(probe_iterations)],
@@ -615,7 +657,11 @@ def calibrate_coremark(binary: Path, cwd: Path, forced):
         if rc != 0:
             raise BenchError(f"CoreMark calibration run exited rc={rc}:\n{out[-2000:]}")
         probe = parse_coremark(out)
-        secs = probe["seconds"] or 0.0
+        secs = probe["seconds"]
+        if secs is None:
+            raise BenchError(
+                f"could not parse the CoreMark calibration output:\n{out[-2000:]}"
+            )
         log(f"CoreMark calibration: {probe_iterations} iterations -> {secs:.2f} s")
         if secs > 0.0:
             iterations = int(COREMARK_TARGET_SECONDS / secs * probe_iterations) + 1
@@ -625,6 +671,9 @@ def calibrate_coremark(binary: Path, cwd: Path, forced):
                 "probe_seconds": secs,
                 "probe_score": probe["score_iterations_per_sec"],
             }
+        if bumped_zero:
+            break
+        bumped_zero = True
         probe_iterations *= 10
     raise BenchError("could not measure a CoreMark calibration probe")
 
@@ -715,6 +764,15 @@ def run_sevenzip(binary: Path, threads: int, cwd: Path, label: str):
     parsed["threads"] = threads
     parsed["command"] = [str(part) for part in cmd]
     parsed["returncode"] = rc
+    if parsed.get("benchmark_threads") is None:
+        raise BenchError(
+            f"7-Zip {label} output has no '# Benchmark threads' line:\n{out[-2000:]}"
+        )
+    if parsed["benchmark_threads"] != threads:
+        raise BenchError(
+            f"7-Zip {label} asked for -mmt{threads} but used "
+            f"{parsed['benchmark_threads']} benchmark threads"
+        )
     return out, parsed
 
 
@@ -834,11 +892,15 @@ def main(argv=None) -> int:
     repo_root = Path(__file__).resolve().parents[1]
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")  # noqa: UP017 - datetime.UTC needs 3.11; macOS ships older python3
     if args.output:
-        output = Path(args.output)
+        output = Path(args.output).resolve(strict=False)
     else:
         output = repo_root / "benchmarks" / "results" / f"cpu-{stamp}.json"
     output.parent.mkdir(parents=True, exist_ok=True)
-    work = Path(args.work_dir) if args.work_dir else output.parent / "work"
+    work = (
+        Path(args.work_dir).resolve(strict=False)
+        if args.work_dir
+        else output.parent / "work"
+    )
     logs_dir = output.parent / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     if args.clean and work.exists():
@@ -904,6 +966,15 @@ def main(argv=None) -> int:
                 + ", ".join(missing)
                 + " (on macOS these come with the Xcode Command Line Tools)"
             )
+        make_banner = receipt["toolchain"].get("make") or ""
+        if "GNU Make" not in make_banner:
+            # The pinned makefiles are GNU-make makefiles; macOS ships GNU
+            # make 3.81 as /usr/bin/make, so the banner check is a cheap
+            # guard against a non-GNU make earlier on PATH.
+            raise BenchError(
+                f"make is not GNU Make (banner: {make_banner!r}); "
+                "the pinned CoreMark and 7-Zip makefiles need GNU make"
+            )
         receipt["cpu_threads"] = threads_total
 
         coremark = ensure_coremark(work, threads_total, receipt["toolchain"], scrubber)
@@ -948,7 +1019,7 @@ def main(argv=None) -> int:
                     sevenzip_info = {k: v for k, v in sevenzip.items() if k != "binary"}
                     sevenzip_info["build_log"] = scrubber.token(sevenzip["build_log"])
                     receipt["tools"]["sevenzip"] = sevenzip_info
-                raw, parsed = run_sevenzip(sevenzip["binary"], contexts, logs_dir, key)
+                raw, parsed = run_sevenzip(sevenzip["binary"], contexts, work, key)
                 entry = dict(parsed)
                 entry["command"] = scrubber.cmd(entry["command"])
                 receipt["results"]["sevenzip"][key] = entry
