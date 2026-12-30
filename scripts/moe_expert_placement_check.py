@@ -193,9 +193,10 @@ def main(argv=None) -> int:
         t0 = time.perf_counter()
         tokens = []
         for step in generate_step(mx.array(prompt), model, max_tokens=args.decode):
-            # 0.31.3 yields (token, logprobs); 0.32 yields the token.
+            # The patched 0.31.3 yields an int or (token, logprobs); 0.32
+            # yields the token array.
             token = step[0] if isinstance(step, tuple) else step
-            tokens.append(int(token.item()))
+            tokens.append(int(token.item()) if hasattr(token, "item") else int(token))
         decode_seconds = time.perf_counter() - t0
         result["decode"] = {"tokens": len(tokens), "seconds": round(decode_seconds, 3),
                             "tok_s": round(len(tokens) / decode_seconds, 3) if decode_seconds else None,
@@ -225,10 +226,10 @@ def main(argv=None) -> int:
         if not finite:
             result["verdict"] = "FAIL"
             result["fail_reason"] = "prefill logits are not finite"
-    except RuntimeError as exc:
-        result["run_error"] = str(exc)[:2000]
+    except Exception as exc:  # record the placement evidence even when a run step fails
+        result["run_error"] = f"{type(exc).__name__}: {str(exc)[:1500]}"
         result["verdict"] = "FAIL"
-        result["fail_reason"] = "decode or prefill raised (allocation failure)"
+        result["fail_reason"] = "decode or prefill raised"
     result["vulkan_heaps_end"] = _vulkan_heaps()
     result["meminfo_end"] = _meminfo()
 
