@@ -1,7 +1,8 @@
 # Lean 4 kernel proof receipt (2026-12-30, third refresh)
 
 Tooling receipt, no runtime change and no speed claim. The second receipt went
-stale when this branch changed `overlay/mlx/backend/omarchy/allocator.cpp`.
+stale when this branch changed `overlay/mlx/backend/omarchy/allocator.cpp`, and
+the merged branch also carries the Vulkan attention source update from #3106.
 This directory is the delete-and-regenerate refresh the receipt README
 prescribes; the prior refresh READMEs stay as history in
 [`../2026-12-30-lean-proof-receipts/`](../2026-12-30-lean-proof-receipts/README.md)
@@ -25,14 +26,10 @@ registered kernel and proof module.
 ## Provenance
 
 Built 2026-12-30 with the pinned toolchain `leanprover/lean4:v4.35.0` at
-omarchy-mlx commit `97b90fe89a589e15c6ece3714a0223a033161f44`; coreglass
+omarchy-mlx commit `82f0f0fb4c9b2880da2bf6cffca658ea54b66c35`; coreglass
 pinned to `945c2ea542bfe1e6d2eb7935bab711382cc64553`. `lake build` summary:
 
 ```
-✔ [2/9] Built Dispatch (8.7s)
-✔ [4/9] Built Replay (8.8s)
-✔ [6/9] Built SchurEulerWy (9.8s)
-✔ [8/9] Built Barrier (58s)
 Build completed successfully (9 jobs).
 ```
 
