@@ -12,6 +12,7 @@ import math
 import platform
 import subprocess
 import time
+import urllib.request
 from copy import deepcopy
 from pathlib import Path
 
@@ -20,13 +21,15 @@ import numpy as np
 from omarchy_mlx import dflash2_suffix
 from scripts.mixed_precision_abba import leg_plan
 from scripts.mlx_provenance import prepare_probe, provenance_line, sha256_file
-from scripts.spec_quant_abba import make_mixed_predicate
 
 BOOTSTRAPS = 10_000
 PPL_MARGIN = 1.05
 CASES = 20
 ORDER = leg_plan(1)
 TOKENS = 32
+TRAIN_URL = ('https://raw.githubusercontent.com/openai/grade-school-math/'
+             '3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data/train.jsonl')
+TRAIN_SHA = '17f347dc51477c50d4efb83959dbb7c56297aba886e5544ee2aaed3024813465'
 QUESTIONS = Path(__file__).with_name('bench') / 'prompts/gsm8k_20.jsonl'
 PREFIX = ('Math word problems\n\nA shop has 12 bags with 5 apples in each. '
           'A customer buys 8 apples. How many apples are left in the shop?\n\n')
@@ -45,11 +48,11 @@ def digest(value):
 
 
 def sparse_state(state):
-    """Keep four attention sinks and the most recent half of a shared prefix."""
+    """Keep the first quarter (sinks and problem setup) and most recent five eighths."""
     import mlx.core as mx
 
-    return tuple(mx.concatenate([x[:, :, :4], x[:, :, x.shape[2] // 2:]], axis=2)
-                 for x in state)
+    n = state[0].shape[2]
+    return tuple(mx.concatenate([x[:, :, :n // 4], x[:, :, 3 * n // 8:]], axis=2) for x in state)
 
 
 class PrefixKV:
@@ -71,8 +74,9 @@ class PrefixKV:
 
 
 class Arm:
-    def __init__(self, model, prefix, states):
+    def __init__(self, model, prefix, states, drafter):
         self.model = model
+        self.drafter = drafter
         self.prefix = prefix
         self.states = states
 
@@ -90,22 +94,23 @@ class Arm:
         return logits, cache
 
 
-def build_arms(model, prefix):
+def build_arms(model, prefix, drafter):
     import mlx.core as mx
     from mlx import nn
     from mlx.utils import tree_flatten
     from mlx_lm.models.cache import KVCache
 
-    if not all(p.dtype == mx.bfloat16 for _, p in tree_flatten(model.parameters())):
+    if not all(isinstance(p, mx.array) and p.dtype == mx.bfloat16
+               for _, p in tree_flatten(model.parameters())):
         raise ValueError('baseline must be BF16 throughout')
     candidate = deepcopy(model)
-    linear = make_mixed_predicate(nn)
 
     def quantize(path, module):
-        # The three checkpoints use the embedding as their output head.
-        if isinstance(module, nn.Embedding):
-            return {'bits': 8, 'group_size': 64}
-        return linear(path, module)
+        if not isinstance(module, (nn.Linear, nn.Embedding)):
+            return False
+        if path.endswith(('gate_proj', 'up_proj')):
+            return {'bits': 4, 'group_size': 32}
+        return {'bits': 8, 'group_size': 64}
 
     nn.quantize(candidate, class_predicate=quantize)
     mx.eval(candidate.parameters())
@@ -119,7 +124,7 @@ def build_arms(model, prefix):
     candidate(mx.array([prefix]), cache=cache)
     states = [sparse_state(layer.state) for layer in cache]
     mx.eval(states)
-    return Arm(model, [], []), Arm(candidate, prefix, states), {
+    return Arm(model, [], [], None), Arm(candidate, prefix, states, drafter), {
         'bits': bits, 'modules': len(packed), 'plan_sha256': digest(packed),
     }
 
@@ -154,8 +159,7 @@ def leg(arm, prompt, tokens):
     mx.synchronize()
     start = time.perf_counter()
     if arm.states:
-        drafter = dflash2_suffix.MarkovSuffixModel().fit(prompt)
-        stats = dflash2_suffix.decode(prompt, target, drafter, max_tokens=tokens)
+        stats = dflash2_suffix.decode(prompt, target, arm.drafter, max_tokens=tokens, k=3)
     else:
         stats = dflash2_suffix.decode_plain(prompt, target, max_tokens=tokens)
     mx.synchronize()
@@ -172,11 +176,11 @@ def leg(arm, prompt, tokens):
 
 def nll(arm, prompt, held_out):
     import mlx.core as mx
-    from mlx import nn
+    from mlx.nn.losses import cross_entropy
 
     logits, _ = arm.start(prompt + held_out[:-1])
     scores = logits[0, -len(held_out):].astype(mx.float32)
-    return nn.losses.cross_entropy(scores, mx.array(held_out), reduction='mean').item()
+    return float(cross_entropy(scores, mx.array(held_out), reduction='mean'))
 
 
 def sign_tail(successes):
@@ -219,24 +223,36 @@ def summarize(blocks):
 
 
 def load_checkpoint(family):
-    import mlx_lm
     from huggingface_hub import snapshot_download
+    from mlx_lm.utils import load_model
+    from transformers import AutoTokenizer
 
     repo, revision, expected = MODELS[family]
     path = Path(snapshot_download(repo, revision=revision,
                                   allow_patterns=['*.json', 'model.safetensors', '*.model', 'merges.txt']))
     if sha256_file(path / 'model.safetensors') != expected:
         raise ValueError(f'{repo}: checkpoint hash mismatch')
-    model, tokenizer = mlx_lm.load(path)
+    model, _ = load_model(path)
     if model.model_type != family:
         raise ValueError(f'{repo}: wrong family {model.model_type}')
-    return model, tokenizer
+    return model, AutoTokenizer.from_pretrained(path)
 
 
-def measure(family, questions):
+def training_questions():
+    with urllib.request.urlopen(TRAIN_URL, timeout=60) as response:
+        raw = response.read(5_000_000)
+    if hashlib.sha256(raw).hexdigest() != TRAIN_SHA:
+        raise ValueError('GSM8K training data hash mismatch')
+    return [json.loads(line)['question'] for line in raw.splitlines()]
+
+
+def measure(family, questions, train):
     model, tokenizer = load_checkpoint(family)
     prefix = tokenizer.encode(PREFIX)
-    a, b, plan = build_arms(model, prefix)
+    drafter = dflash2_suffix.MarkovSuffixModel(order=3)
+    for question in train:
+        drafter.fit(tokenizer.encode(question, add_special_tokens=False))
+    a, b, plan = build_arms(model, prefix, drafter)
     arms = {'A': a, 'B': b}
     blocks = []
     for q in questions:
@@ -278,19 +294,23 @@ def environment():
 
 def run(out):
     report = {
-        'schema': 'g24-full-stack-abba/1', 'environment': environment(),
+        'schema': 'g24-full-stack-abba/2', 'environment': environment(),
         'command': f'python -m scripts.full_stack_abba --out {out.name}',
         'A': 'BF16 greedy', 'B': 'sparse sink/recent KV + DFlash2 Markov suffix + layerwise 4/8-bit',
         'workload': 'GSM8K question completion from 8 tokens, fixed-length greedy, no EOS stop',
         'questions_sha256': sha256_file(QUESTIONS), 'tokens': TOKENS,
+        'suffix': {'train_sha256': TRAIN_SHA, 'order': 3, 'k': 3},
         'timing': 'one warmup per arm, ABBA per question, post-first-token through GPU drain',
         'bootstrap': {'unit': 'question', 'resamples': BOOTSTRAPS, 'seed': 0, 'confidence': 0.95},
         'quality': 'paired sign TOST on median held-out log perplexity difference (B - A)',
         'ppl_margin_factor': PPL_MARGIN, 'families': {}, 'passed': False,
     }
     questions = [json.loads(line) for line in QUESTIONS.read_text().splitlines()]
+    train = training_questions()
+    if {q['q'] for q in questions}.intersection(train):
+        raise ValueError('training and test questions overlap')
     for family in MODELS:
-        result = measure(family, questions)
+        result = measure(family, questions, train)
         result['summary'] = summarize(result['blocks'])
         report['families'][family] = result
         print(family, result['summary'], flush=True)

@@ -6,7 +6,6 @@ on:
     paths:
       - '.github/workflows/full-stack-abba.yml'
       - 'scripts/full_stack_abba.py'
-      - 'scripts/spec_quant_abba.py'
       - 'scripts/mixed_precision_abba.py'
       - 'scripts/mlx_provenance.py'
       - 'scripts/bench/prompts/gsm8k_20.jsonl'

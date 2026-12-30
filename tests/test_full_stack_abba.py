@@ -1,12 +1,15 @@
 """G24: sparse shared KV, layerwise quantization and DFlash2 in one decode."""
+import json
 import math
+from types import SimpleNamespace
 
 import pytest
 
 from scripts import full_stack_abba as bench
 
 
-def test_combined_decode_reuses_sparse_prefix_without_mutating_it():
+@pytest.fixture
+def model():
     mx = pytest.importorskip('mlx.core')
     qwen3 = pytest.importorskip('mlx_lm.models.qwen3')
     mx.random.seed(42)
@@ -17,17 +20,27 @@ def test_combined_decode_reuses_sparse_prefix_without_mutating_it():
     ))
     model.set_dtype(mx.bfloat16)
     model.eval()
+    return model
+
+
+def test_combined_decode_reuses_sparse_prefix_without_mutating_it(model):
+    import mlx.core as mx
+
     prefix = list(range(32))
-    a, b, quant = bench.build_arms(model, prefix)
+    drafter = bench.dflash2_suffix.MarkovSuffixModel().fit(prefix)
+    a, b, quant = bench.build_arms(model, prefix, drafter)
     assert set(quant['bits']) == {4, 8}
     assert model.layers[0].mlp.up_proj.weight.dtype == mx.bfloat16
     assert b.model.layers[0].mlp.up_proj.bits == 4
     assert b.model.layers[0].self_attn.k_proj.bits == 8
+    assert b.model.layers[0].self_attn.q_proj.bits == 8
+    assert b.model.layers[0].mlp.down_proj.bits == 8
     prompt = prefix + [56, 12, 20, 9]
     plain = bench.leg(a, prompt, 12)
     combined = bench.leg(b, prompt, 12)
     assert plain['drafted'] == plain['reused_kv'] == 0
     assert combined['drafted'] > 0 and 0 < combined['reused_kv'] < len(prefix)
+    assert combined['drafted'] == drafter.calls * 3
     assert combined['tokens_sha256'] == bench.leg(b, prompt, 12)['tokens_sha256']
     for row in plain, combined:
         assert row['decode_tokens'] == 11
@@ -37,13 +50,26 @@ def test_combined_decode_reuses_sparse_prefix_without_mutating_it():
         bench.leg(b, [4] + prompt[1:], 12)
 
 
+def test_measured_block_excludes_warmup_and_holds_out_continuation(model, monkeypatch):
+    tokenizer = SimpleNamespace(encode=lambda s, **kw: list(range(16)) if kw else list(range(32)))
+    monkeypatch.setattr(bench, 'load_checkpoint', lambda family: (model, tokenizer))
+    result = bench.measure('qwen3', [{'index': 0, 'q': 'test'}], ['train'])
+    block, = result['blocks']
+    assert block['held_out_tokens'] == 8
+    assert block['prompt_sha256'] == bench.digest(list(range(32)) + list(range(8)))
+    assert [leg['arm'] for leg in block['legs']] == list('ABBA')
+    assert all(leg['decode_tokens'] == 31 for leg in block['legs'])
+    assert all(math.isfinite(block['nll'][key]) for key in 'AB')
+
+
 def test_sparse_kv_preserves_positions_rollback_and_shared_state():
     mx = pytest.importorskip('mlx.core')
     pytest.importorskip('mlx_lm')
     data = mx.arange(32).reshape(1, 1, 32, 1)
     state = bench.sparse_state((data, data))
     retained = state[0].reshape(-1).tolist()
-    assert retained[:4] == [0, 1, 2, 3] and retained[-1] == 31 and len(retained) < 32
+    assert isinstance(retained, list)
+    assert retained == list(range(8)) + list(range(12, 32))
     for _ in range(2):
         cache = bench.PrefixKV(state, 32)
         assert cache.offset == 32
@@ -68,7 +94,7 @@ def blocks(speed=2.0, delta=0.0):
 def test_bootstrap_resamples_whole_prompt_blocks_and_gates_each_family():
     result = bench.summarize(blocks())
     assert result['speedup'] == {'estimate': 2, 'low': 2, 'high': 2}
-    assert result['A_tok_s']['estimate'] == 10.5
+    assert result['A_tok_s'] == pytest.approx({'estimate': 10.5, 'low': 7.95, 'high': 12.95})
     assert result['quality_p'] == 2 ** -20
     assert result['ppl_ratio']['estimate'] == 1
     assert bench.summarize(blocks()) == result
@@ -94,6 +120,25 @@ def test_quality_requires_equivalence_in_both_directions(delta):
     assert bench.summarize(samples)['passed']
 
 
+def test_quality_interval_and_exact_margin_ties():
+    samples = blocks()
+    for i, block in enumerate(samples):
+        block['nll']['B'] += i / 1000
+    assert bench.summarize(samples)['ppl_ratio'] == pytest.approx({
+        'estimate': math.exp(0.0095), 'low': math.exp(0.0055), 'high': math.exp(0.0135),
+    })
+    for side in 'AB':
+        for block in samples:
+            block['nll'] = {'A': 0.0, 'B': 0.0}
+            block['nll'][side] = math.log(1.05)
+        assert bench.summarize(samples)['quality_p'] == 1
+
+
+def test_significance_threshold_is_strict(monkeypatch):
+    monkeypatch.setattr(bench, 'sign_tail', lambda successes: 0.05)
+    assert not bench.summarize(blocks())['passed']
+
+
 def test_invalid_blocks_cannot_pass():
     with pytest.raises(ValueError):
         bench.summarize(blocks()[:-1])
@@ -113,11 +158,10 @@ def test_invalid_blocks_cannot_pass():
 
 
 def test_receipt_requires_all_three_and_keeps_negative_results(tmp_path, monkeypatch):
-    import json
-
     assert set(bench.MODELS) == {'qwen3', 'llama', 'gemma3_text'}
     monkeypatch.setattr(bench, 'environment', lambda: {'device': 'test'})
-    monkeypatch.setattr(bench, 'measure', lambda family, questions: {
+    monkeypatch.setattr(bench, 'training_questions', lambda: ['train'])
+    monkeypatch.setattr(bench, 'measure', lambda family, questions, train: {
         'blocks': blocks(1 if family == 'llama' else 3),
     })
     out = tmp_path / 'receipt.json'
@@ -128,6 +172,14 @@ def test_receipt_requires_all_three_and_keeps_negative_results(tmp_path, monkeyp
     assert not result['families']['llama']['summary']['passed']
     assert result['families']['qwen3']['summary']['passed']
     assert len(result['families']['gemma3_text']['blocks']) == 20
+
+
+def test_training_cannot_include_test_questions(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, 'environment', dict)
+    first = json.loads(bench.QUESTIONS.read_text().splitlines()[0])
+    monkeypatch.setattr(bench, 'training_questions', lambda: [first['q']])
+    with pytest.raises(ValueError, match='overlap'):
+        bench.run(tmp_path / 'invalid.json')
 
 
 def test_cpu_cannot_qualify(monkeypatch):
