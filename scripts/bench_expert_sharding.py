@@ -89,9 +89,9 @@ def _worker(args, plan, device, budget):
     send_message(writer, [plan.identity, _node_id(challenge)])
     if read_message(reader) != "load":
         raise ValueError("expected load command")
-    model, digest = plan.load(1, budget)
+    banks, digest = plan.load_peer(budget, args.page_peer)
     send_message(writer, dict(device, weights_sha256=digest))
-    serve_banks(plan, model.banks, reader, writer)
+    serve_banks(plan, banks, reader, writer)
 
 
 def _handshake(plan, reader, writer):
@@ -161,6 +161,8 @@ def _driver(args, plan, device, budget):
         "--timeout",
         str(args.timeout),
     ]
+    if args.page_peer:
+        command.append("--page-peer")
     ssh = ["ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=8", "--", args.peer, shlex.join(command)]
     start = time.perf_counter_ns()
     with subprocess.Popen(ssh, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
@@ -195,6 +197,11 @@ def main():
     parser.add_argument("--peer-model", type=Path, help="checkpoint path if different on the peer")
     parser.add_argument("--budget-gib", type=int, help="local weight budget, excluding cache and scratch")
     parser.add_argument("--peer-budget-gib", type=int, help="peer weight budget")
+    parser.add_argument(
+        "--page-peer",
+        action="store_true",
+        help="load peer rows on demand, including file reads in decode time",
+    )
     parser.add_argument("--prompt-ids", type=lambda s: [int(t) for t in s.split(",")])
     parser.add_argument("--tokens", type=int, default=32, help="timed decode steps after warmup")
     parser.add_argument("--warmup", type=int, default=2)
@@ -208,10 +215,13 @@ def main():
         caps_sim_guard.refuse_if_simulated("bench_expert_sharding")
     signal.alarm(args.timeout)
     plan = Checkpoint(args.model, args.split)
+    working_set = plan.working_set(args.page_peer)
     summary = {
         "model_type": plan.config["model_type"],
         "manifest_sha256": plan.identity,
         "weight_bytes": plan.sizes,
+        "resident_weight_bytes": working_set,
+        "page_peer": args.page_peer,
         "text_parameters": plan.parameters,
         "split": plan.split,
         "experts": plan.experts,
@@ -239,14 +249,14 @@ def main():
             parser.error("--out must be a new file in an existing directory")
         if any(not 0 <= t < plan.config["text_config"]["vocab_size"] for t in args.prompt_ids):
             parser.error("prompt ID outside vocabulary")
-        if plan.sizes[1] > args.peer_budget_gib << 30 or plan.sizes[0] > args.budget_gib << 30:
+        if working_set[1] > args.peer_budget_gib << 30 or working_set[0] > args.budget_gib << 30:
             parser.error("shard exceeds weight budget; inspect --plan or adjust --split")
     with open("/tmp/m1-gpu.lock", "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         device = _device()
         # Both sides must pass admission before the handshake permits any reads.
         budget = _weight_budget(args, device)
-        required = plan.sizes[int(args.worker)]
+        required = working_set[int(args.worker)]
         if required > budget:
             parser.error(f"need {required} weight bytes; local budget after reserve is {budget}")
         if args.worker:

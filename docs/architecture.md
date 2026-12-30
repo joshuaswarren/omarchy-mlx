@@ -63,6 +63,10 @@ reports weight bytes per node. Allow additional memory for staging, execution
 and the KV cache. `--split N` assigns expert IDs below N to the driver and
 the remaining IDs to the peer, slicing packed weights, scales and biases along
 the same axis before loading them into MLX.
+With `--page-peer`, the peer hashes its partition at startup and reads only
+the selected rows of each layer into MLX during inference. `--plan` separates
+the full weight bytes from the maximum live weight payload in this mode.
+File reads are included in decode time.
 
 Unified memory is local to each GPU. The driver owns attention, the KV cache,
 the global router and shared experts. Over an SSH pipe it sends one hidden
