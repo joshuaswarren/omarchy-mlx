@@ -225,7 +225,8 @@ Read whole-machine SMC `PSTR` protocol **1**, sampled once per second by `smc-po
 
 ```bash
 if [[ $SIDE == macos ]]; then pmset -g batt; else
-  grep . /sys/class/power_supply/*/{status,power_now,current_now,voltage_now,charge_control_end_threshold}
+  # A supply that lacks an attribute is normal; this must not stop the block.
+  grep -s . /sys/class/power_supply/*/{status,power_now,current_now,voltage_now,charge_control_end_threshold} || true
   grep -Ei 'PSTR|total system power' /sys/class/hwmon/hwmon*/power*_label
 fi
 measure energy power-idle power-playback-1080p power-all-core
