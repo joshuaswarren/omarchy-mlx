@@ -46,7 +46,6 @@ measurement; the mlx-lm load path is exercised only for its config contract.
 import argparse
 import json
 import math
-import os
 import re
 import struct
 import sys
@@ -455,7 +454,15 @@ def transform_dir(in_dir, out_dir, policy="tail", frac8=0.25,
     cfg["quantization"] = plan["quantization_config"]
     (out_dir / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     for f in in_dir.iterdir():
-        if (not f.is_file() or f.suffix in (".safetensors", ".json")
+        # copy tokenizer/config-adjacent files verbatim (tokenizer.json,
+        # tokenizer_config.json, generation_config.json, *.jinja,
+        # tokenizer.model, merges.txt, vocab.json, ...). Excluded: the
+        # safetensors shards themselves (rewritten above as one file),
+        # config.json (rewritten above) and any sharded index, whose file
+        # map would not match the single output shard.
+        if (not f.is_file() or f.suffix == ".safetensors"
+                or f.name == "config.json"
+                or f.name.endswith(".safetensors.index.json")
                 or f.name.startswith(".")):
             continue
         (out_dir / f.name).write_bytes(f.read_bytes())

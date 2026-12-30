@@ -306,6 +306,36 @@ def test_eight_bit_drifts_less_than_four_bit(fixture):
     assert d8 < d4, (d8, d4)
 
 
+def test_transform_dir_copies_tokenizer_files(fixture, tmp_path):
+    """A transformed output dir must stay a loadable mlx-lm checkpoint:
+    tokenizer and generation files ride along verbatim, config.json is the
+    rewritten one, and a stale shard index never ships."""
+    src, cfg, w = fixture
+    extras = {
+        "tokenizer.json": b'{"model": {"type": "BPE"}}',
+        "tokenizer_config.json": b'{"tokenizer_class": "G25Toy"}',
+        "generation_config.json": b'{"max_new_tokens": 4}',
+        "chat_template.jinja": b"{{ messages }}",
+        "tokenizer.model": b"\x00toy",
+        "model.safetensors.index.json": b'{"weight_map": {}}',
+    }
+    for name, blob in extras.items():
+        (src / name).write_bytes(blob)
+    try:
+        dst = tmp_path / "out"
+        mq.transform_dir(src, dst, policy="tail", frac8=0.25)
+        for name, blob in extras.items():
+            if name == "model.safetensors.index.json":
+                assert not (dst / name).exists(), "stale shard index shipped"
+                continue
+            assert (dst / name).read_bytes() == blob, name
+        conf = json.loads((dst / "config.json").read_text())
+        assert "quantization" in conf
+    finally:
+        for name in extras:
+            (src / name).unlink()
+
+
 # ---------------------------------------------------------------------------
 # safetensors I/O
 # ---------------------------------------------------------------------------
