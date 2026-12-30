@@ -1,10 +1,11 @@
 # Lean 4 kernel proof receipt (2026-12-30, third refresh)
 
 Tooling receipt, no runtime change and no speed claim. The second receipt went
-stale when this branch changed `overlay/mlx/backend/omarchy/allocator.cpp`, and
-the merged branch also carries the Vulkan attention source update from #3106.
-This directory is the delete-and-regenerate refresh the receipt README
-prescribes; the prior refresh READMEs stay as history in
+stale when #3160 changed `overlay/mlx/backend/omarchy/device.h` and this branch
+changed `overlay/mlx/backend/omarchy/allocator.cpp`. The merged tree also
+carries the Vulkan attention source update from #3106. This directory is the
+delete-and-regenerate refresh the receipt README prescribes; the prior refresh
+READMEs stay as history in
 [`../2026-12-30-lean-proof-receipts/`](../2026-12-30-lean-proof-receipts/README.md)
 and
 [`../2026-12-30-lean-proof-receipts-b/`](../2026-12-30-lean-proof-receipts-b/README.md).
@@ -26,7 +27,7 @@ registered kernel and proof module.
 ## Provenance
 
 Built 2026-12-30 with the pinned toolchain `leanprover/lean4:v4.35.0` at
-omarchy-mlx commit `82f0f0fb4c9b2880da2bf6cffca658ea54b66c35`; coreglass
+omarchy-mlx commit `8fb1d788c15411c915b3d50d79abc078dba725db`; coreglass
 pinned to `945c2ea542bfe1e6d2eb7935bab711382cc64553`. `lake build` summary:
 
 ```
