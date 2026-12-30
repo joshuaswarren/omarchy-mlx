@@ -195,22 +195,61 @@ class EnergyTest(unittest.TestCase):
         run.save(path, rows)
         self.cli("score", 2)
 
-    def test_require_internal_display_and_full_battery(self):
+    def test_require_internal_display_and_settled_battery(self):
         host, lab = Mock(), Mock()
         lab.supplies.return_value = (["battery"], [True])
         host.glob.return_value = ["card2-eDP-1/status"]
-        sysfs = {"battery/status": "Full", "card2-eDP-1/status": "connected"}
+        # At its charge limit the pack reads about zero; while charging the real
+        # M5 Max read 21.771 W on power_now, which must be refused.
+        sysfs = {"battery/power_now": "0", "card2-eDP-1/status": "connected"}
         host.read.side_effect = sysfs.get
         energy.check_power(lab, host)
         lab.supplies.return_value = (["battery"], [False])
         with self.assertRaises(ValueError):
             energy.check_power(lab, host)
         lab.supplies.return_value = (["battery"], [True])
-        for state in ["Charging", "Not charging", "Discharging"]:
-            sysfs["battery/status"] = state
+        # Sign does not matter: discharging is as contaminating as charging.
+        for power in ["21771000", "-21771000", "500001", "1717000"]:
+            sysfs["battery/power_now"] = power
             with self.assertRaises(ValueError):
                 energy.check_power(lab, host)
-        sysfs.update({"battery/status": "Full", "card2-DP-7/status": "connected"})
+        # At or under the threshold is settled, including the observed 21.771 W
+        # charging case once the pack has actually stopped.
+        for power in ["0", "499999", "500000"]:
+            sysfs["battery/power_now"] = power
+            energy.check_power(lab, host)
+        # No power channel: fall back to current_now x voltage_now.
+        del sysfs["battery/power_now"]
+        sysfs.update({"battery/current_now": "0", "battery/voltage_now": "12680000"})
+        energy.check_power(lab, host)
+        sysfs["battery/current_now"] = "1717000"
+        with self.assertRaises(ValueError):
+            energy.check_power(lab, host)
+        # Unreadable or malformed channels are refused, never assumed settled.
+        for broken in [{"battery/current_now": None}, {"battery/current_now": "abc"},
+                       {"battery/current_now": "0", "battery/voltage_now": None}]:
+            sysfs.update({"battery/current_now": None, "battery/voltage_now": None})
+            sysfs.update(broken)
+            with self.assertRaises(ValueError):
+                energy.check_power(lab, host)
+        # A pack exposing neither channel is refused.
+        sysfs.pop("battery/current_now", None)
+        sysfs.pop("battery/voltage_now", None)
+        with self.assertRaises(ValueError):
+            energy.check_power(lab, host)
+        # A malformed power_now refuses rather than falling back or assuming zero.
+        sysfs["battery/power_now"] = "abc"
+        sysfs.update({"battery/current_now": "0", "battery/voltage_now": "12680000"})
+        with self.assertRaises(ValueError):
+            energy.check_power(lab, host)
+        sysfs["battery/power_now"] = "0"
+        # No battery at all, and more than one, are both refused before any read.
+        for packs in ([], ["battery", "second"]):
+            lab.supplies.return_value = (packs, [True])
+            with self.assertRaises(ValueError):
+                energy.check_power(lab, host)
+        lab.supplies.return_value = (["battery"], [True])
+        sysfs["card2-DP-7/status"] = "connected"
         host.glob.return_value.append("card2-DP-7/status")
         with self.assertRaises(ValueError):
             energy.check_power(lab, host)

@@ -2,7 +2,8 @@
 """Measure whole-system M5 Max Linux power and compare with M4 macOS (Python 3.11+).
 
 Reserve an idle M5 Max as in docs/parity-benchmark-runbooks.md, Energy.
-Use AC, a full battery, only the internal display at 50% and balanced power.
+Use AC and a settled battery (at its charge limit, so the pack draws and
+delivers no current), only the internal display at 50% and balanced power.
 Leave the screen on. From a clean checkout, as the desktop user:
 
     BASE=$(mktemp -d /var/tmp/energy.XXXXXXXX)
@@ -67,10 +68,43 @@ def measure(lab, ctx, metrics):
     return rows, samples
 
 
+# Current into or out of the battery is what contaminates a whole-machine PSTR
+# reading, so the gate reads the battery's power channel rather than trusting the
+# coarse `status` word. The 14-inch M5 Max sets charge_control_end_threshold=80
+# and therefore never reports "Full"; while it charges, power_now reads about
+# 21.8 W, which is exactly the error this rejects. At the limit the pack settles
+# and power_now falls to zero.
+SETTLED_BATTERY_W = 0.5
+
+
+def battery_watts(host, path):
+    """Magnitude of battery power in watts, or None when no channel is readable."""
+    # power_now is microwatts. Fall back to current_now (microamps) times
+    # voltage_now (microvolts) when the pack exposes no power channel. Direction
+    # does not matter: charging and discharging contaminate a PSTR reading alike.
+    raw = host.read(f"{path}/power_now")
+    if raw is not None:
+        try:
+            return abs(int(raw)) / 1e6
+        except ValueError:
+            return None
+    amps, volts = host.read(f"{path}/current_now"), host.read(f"{path}/voltage_now")
+    try:
+        return abs(int(amps)) * abs(int(volts)) / 1e12
+    except (TypeError, ValueError):
+        return None
+
+
 def check_power(lab, host):
     batteries, mains = lab.supplies(host)
-    if not any(mains) or len(batteries) != 1 or host.read(batteries[0] + "/status") != "Full":
-        raise ValueError("requires AC with a full, non-charging battery")
+    if not any(mains) or len(batteries) != 1:
+        raise ValueError("requires AC with one non-charging, non-discharging battery")
+    watts = battery_watts(host, batteries[0])
+    if watts is None or watts > SETTLED_BATTERY_W:
+        raise ValueError(
+            f"battery must be settled (at or under {SETTLED_BATTERY_W} W); "
+            f"charge it to its limit or wait for the pack to stop moving"
+        )
     active = [p for p in host.glob("sys/class/drm/card*-*/status") if host.read(p) == "connected"]
     if len(active) != 1 or "-eDP-" not in active[0]:
         raise ValueError("use only the internal display")
