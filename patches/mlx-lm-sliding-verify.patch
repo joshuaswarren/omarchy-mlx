@@ -1,0 +1,261 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -1239,6 +1239,113 @@
+             c.state = s
+
+
++def _omarchy_spec_layers(entries):
++    for layer in entries:
++        if isinstance(layer, CacheList):
++            yield from _omarchy_spec_layers(layer.caches)
++        else:
++            yield layer
++
++
++def _omarchy_spec_trim_only(entries):
++    # A rotating layer can lose its ability to trim during prefill or verify.
++    return all(c.is_trimmable() and not isinstance(c, RotatingKVCache)
++               for c in _omarchy_spec_layers(entries))
++
++
++def _omarchy_spec_backup(layer, width):
++    # Single-token writes can wrap once or more. Save each live row at
++    # most once, skipping the fixed prefix and any unused capacity.
++    from copy import deepcopy
++
++    if layer.keys is None:
++        return ()
++    planes = ((layer.keys, layer.values) if hasattr(layer.keys, "shape")
++              else (*layer.keys, *layer.values))
++    size, keep = layer.max_size, layer.keep
++    if planes[0].shape[2] != size:
++        # Growth or trimming replaces the arrays before the first wrap.
++        return ()
++    end = layer._idx + min(width, size - keep)
++    spans = ((layer._idx, min(end, size)), (keep, keep + end - size))
++    saved = []
++    for start, stop in spans:
++        stop = min(stop, layer.offset)
++        if start < stop:
++            for plane in planes:
++                saved.append((plane, start, stop, deepcopy(plane[..., start:stop, :])))
++    return saved
++
++
++def _omarchy_spec_snapshot(entries, width, *, draft=False):
++    rings, remaining = {}, []
++    for i, layer in enumerate(_omarchy_spec_layers(entries)):
++        if isinstance(layer, RotatingKVCache) and layer.offset + width >= layer.max_size:
++            # A model may process a multi-row call one row at a time.
++            # Save live rows for both target and draft before any write.
++            state = layer.keys, layer.values
++            saved = _omarchy_spec_backup(layer, width)
++            rings[i] = (layer.offset, layer._idx, state, saved)
++        else:
++            remaining.append(layer)
++    if not rings and all(c.is_trimmable() for c in remaining):
++        return None
++    # Quantization may replace a top-level rotating cache during the pass.
++    roots = [(i, c) for i, c in enumerate(entries) if isinstance(c, RotatingKVCache)]
++    return roots, rings, _omarchy_snapshot(remaining)
++
++
++def _omarchy_spec_trim_verified(entries, snapshot, width, rejected):
++    # Multi-token verify concatenates in time order. It kept max_size - 1
++    # old rows, and at least the first input is always committed. Drop the
++    # rejected suffix without replaying the target. Check every layer first.
++    roots, rings, other = snapshot
++    if not rings or any(s is not None for s in other):
++        return False
++    if any(entries[i] is not c for i, c in roots):
++        return False
++    layers = list(_omarchy_spec_layers(entries))
++    for i, layer in enumerate(layers):
++        if i not in rings:
++            if not layer.is_trimmable():
++                return False
++            continue
++        start = rings[i][0]
++        if layer.offset != start + width or layer._idx != min(start, layer.max_size - 1) + width:
++            return False
++        planes = ((layer.keys, layer.values) if hasattr(layer.keys, "shape")
++                  else (*layer.keys, *layer.values))
++        if any(v.shape[2] != layer._idx for v in planes):
++            return False
++
++    def drop(v):
++        if hasattr(v, "shape"):
++            return v[..., :-rejected, :]
++        return tuple(p[..., :-rejected, :] for p in v)
++
++    for i, layer in enumerate(layers):
++        if i in rings:
++            layer.keys, layer.values = drop(layer.keys), drop(layer.values)
++        layer.trim(rejected)
++    return True
++
++
++def _omarchy_spec_restore(entries, snapshot, width):
++    roots, rings, other = snapshot
++    for i, c in roots:
++        if entries[i] is not c:
++            entries[i] = c
++    remaining = []
++    for i, layer in enumerate(_omarchy_spec_layers(entries)):
++        if i in rings:
++            layer.offset, layer._idx, (layer.keys, layer.values), saved = rings[i]
++            for plane, start, stop, rows in saved:
++                plane[..., start:stop, :] = rows
++        else:
++            remaining.append(layer)
++    _omarchy_restore(remaining, other, width)
++
++
+ def speculative_generate_step(
+     prompt: mx.array,
+     model: nn.Module,
+@@ -1311,8 +1418,8 @@
+         model_cache = prompt_cache[: len(model.layers)]
+         draft_cache = prompt_cache[len(model.layers) :]
+
+-    model_trim = cache.can_trim_prompt_cache(model_cache)
+-    draft_trim = lookup or cache.can_trim_prompt_cache(draft_cache)
++    model_trim = _omarchy_spec_trim_only(model_cache)
++    draft_trim = lookup or _omarchy_spec_trim_only(draft_cache)
+     # Verify rows on the split-K SDPA route (q_len 2..16) are bit-equal to the same
+     # tokens decoded alone; the default multi-row route drifts from plain greedy ids
+     # as the context grows (rows differed from 368 keys on, row 0 at 5,680, on the
+@@ -1356,6 +1463,13 @@
+     def _step(model, cache, y, n_predict=1):
++        nonlocal pending, draft_steps
+         with mx.stream(generation_stream):
+             logits = model(y[None], cache=cache)
++            # Only a successful forward wrote the verification rows.
++            # A sampler or evaluation error must roll these writes back.
++            if cache is draft_cache:
++                draft_steps += 1
++            elif n_predict > 1:
++                pending = True
+             logits = logits[:, -n_predict:, :]
+
+             quantize_cache_fn(cache)
+@@ -1401,10 +1515,42 @@
+                 mx.eval([c.state for c in cache])
+
++    draft_by_row = (
++        not lookup
++        and getattr(draft_model, "serve_token_ids", None) is None
++        and (kv_bits is not None or any(
++            getattr(c, "bits", None) for c in _omarchy_spec_layers(draft_cache)
++        ))
++    )
++
+     def _rewind_cache(num_draft, num_accept):
+-        if model_trim:
+-            cache.trim_prompt_cache(model_cache, num_draft - num_accept)
+-        if not lookup and draft_trim:
+-            cache.trim_prompt_cache(draft_cache, max(num_draft - num_accept - 1, 0))
++        rejected = num_draft - num_accept
++        if rejected <= 0:
++            return
++        if model_snap is None:
++            cache.trim_prompt_cache(model_cache, rejected)
++        elif not _omarchy_spec_trim_verified(model_cache, model_snap, verify_in.size, rejected):
++            _omarchy_spec_restore(model_cache, model_snap, verify_in.size)
++            _replay(model, model_cache, verify_in[:-rejected])
++        _rewind_draft(num_draft, num_accept)
++
++    def _rewind_draft(num_draft, num_accept):
++        rejected = num_draft - num_accept
++        if lookup or rejected <= 1:
++            return
++        # The drafter has consumed all but its last proposal.
++        if draft_snap is None:
++            cache.trim_prompt_cache(draft_cache, rejected - 1)
++        else:
++            _omarchy_spec_restore(draft_cache, draft_snap, draft_in.size + num_draft - 1)
++            keep = draft_in
++            if num_accept:
++                keep = mx.concatenate([keep, mx.array(draft_tokens[:num_accept], mx.uint32)])
++            if draft_by_row:
++                # Repeat the original draft call shapes at a wrapped window.
++                for i in range(keep.size):
++                    _replay(draft_model, draft_cache, keep[i:i + 1])
++            else:
++                _replay(draft_model, draft_cache, keep)
+
+     def _draft_generate(y, num_draft):
+         if num_draft == 0:
+@@ -1435,6 +1581,8 @@
+     n = 0
+     draft_list = []
+     model_snap = None
++    pending = False
++    draft_steps = 0
+     try:
+         while True:
+             num_draft = num_draft_tokens if max_tokens < 0 else min(max_tokens - ntoks, num_draft_tokens)
+@@ -1474,9 +1622,14 @@
+                     if max_tokens < 0
+                     else min(num_draft_tokens, max_tokens - ntoks),
+                 )
+-            model_snap = None if model_trim or num_draft == 0 else _omarchy_snapshot(model_cache)
+-            draft_snap = None if draft_trim or num_draft == 0 else _omarchy_snapshot(draft_cache)
+             draft_in = draft_y
++            model_snap = None if model_trim or not num_draft else _omarchy_spec_snapshot(
++                model_cache, num_draft + 1
++            )
++            draft_snap = None if draft_trim or num_draft < 2 else _omarchy_spec_snapshot(
++                draft_cache, draft_in.size + num_draft - 1, draft=draft_in.size == 1
++            )
++            n = 0
+             draft_tokens = _draft_generate(draft_y, num_draft)
+             if prev_tokens is not None:
+                 prev_tokens = prev_tokens[: prev_tokens.size - y.size - num_draft + 1]
+@@ -1511,18 +1664,9 @@
+             if ntoks == max_tokens:
+                 break
+
+-            # Roll recurrent layers back to the last accepted token. The
+-            # trimmable layers are trimmed to the same point by _rewind_cache.
+-            if model_snap is not None and n < num_draft:
+-                _omarchy_restore(model_cache, model_snap, verify_in.size)
+-                _replay(model, model_cache, verify_in[: verify_in.size - num_draft + n])
+-            if draft_snap is not None and n < num_draft:
+-                fed = draft_in.size + num_draft - 1
+-                _omarchy_restore(draft_cache, draft_snap, fed)
+-                keep = mx.concatenate(
+-                    [draft_in, mx.array(draft_tokens[: min(n, num_draft - 1)], mx.uint32)]
+-                )
+-                _replay(draft_model, draft_cache, keep)
++            pending = False
++            draft_steps = 0
++            _rewind_cache(num_draft, n)
+
+             y = mx.array([tokens[n]], mx.uint32)
+             draft_y = y
+@@ -1537,17 +1681,14 @@
+
+-            if prev_tokens is not None:
++            # A one-row catch-up does not feed the accepted ID to
++            # the next processor. Keep it in the history here.
++            if prev_tokens is not None and not (draft_by_row and n == num_draft):
+                 prev_tokens = prev_tokens[: -max(num_draft - n, 1)]
+-            if model_snap is None:
+-                _rewind_cache(num_draft, n)
+-            elif not lookup and draft_trim:
+-                cache.trim_prompt_cache(draft_cache, max(num_draft - n - 1, 0))
+     finally:
+-        if model_snap is None:
++        if pending:
+             _rewind_cache(num_draft, n)
++        elif draft_steps > 1:
++            # Drafting or the target forward failed before verification.
++            _rewind_draft(draft_steps, 0)
+-        elif n < num_draft:
+-            # stopped on a rejected pass: leave the cache at the last accepted token
+-            _omarchy_restore(model_cache, model_snap, verify_in.size)
+-            _replay(model, model_cache, verify_in[: verify_in.size - num_draft + n])
+
+
+ def stream_generate(
