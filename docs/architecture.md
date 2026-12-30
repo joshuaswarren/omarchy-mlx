@@ -54,6 +54,24 @@ flowchart TB
   VK --> OUT[MLX arrays]
 ```
 
+## Two-node expert sharding
+
+`scripts/bench_expert_sharding.py` runs a batch-one expert-parallel prototype
+for converted Qwen3.5 MoE safetensors. Each node needs the same read-only
+checkpoint and a GPU with unified memory. `--plan` reads the headers and
+reports weight bytes per node. Allow additional memory for staging, execution
+and the KV cache. `--split N` assigns expert IDs below N to the driver and
+the remaining IDs to the peer, slicing packed weights, scales and biases along
+the same axis before loading them into MLX.
+
+Unified memory is local to each GPU. The driver owns attention, the KV cache,
+the global router and shared experts. Over an SSH pipe it sends one hidden
+vector and the peer's selected expert IDs per routed layer. The peer returns
+only those expert outputs. The driver restores pick order before MLX-LM's
+weighted sum. The timed interval counts synchronized greedy steps after
+prefill, first token and warmup, including communication. Both nodes must
+execute routed experts during that interval.
+
 ## Vulkan backend
 
 
