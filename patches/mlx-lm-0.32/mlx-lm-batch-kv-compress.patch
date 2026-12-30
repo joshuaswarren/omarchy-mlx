@@ -1546,7 +1546,7 @@
          self._counters.prompt_tokens += sum(len(p) for p in prompts)
 --- a/mlx_lm/server.py
 +++ b/mlx_lm/server.py
-@@ -656,11 +656,24 @@
+@@ -721,11 +721,24 @@
  
          return stop_sequences, text_sm
  
@@ -1572,7 +1572,7 @@
          )
  
      def _fail_batch(self, batch_generator, batch_results, error_name):
-@@ -817,6 +830,12 @@
+@@ -882,6 +895,12 @@
                          completion_batch_size=self.cli_args.decode_concurrency,
                          prefill_batch_size=self.cli_args.prompt_concurrency,
                          prefill_step_size=self.cli_args.prefill_step_size,
@@ -1585,7 +1585,7 @@
                          stream=generation_stream,
                      )
                      unprocessed_requests.append((rqueue, request, args))
-@@ -1061,7 +1080,7 @@
+@@ -1126,7 +1145,7 @@
                  num_draft_tokens=args.num_draft_tokens,
                  prompt_progress_callback=progress,
                  prefill_step_size=self.cli_args.prefill_step_size,
@@ -1594,7 +1594,7 @@
                  kv_group_size=self.cli_args.kv_group_size,
                  quantized_kv_start=self.cli_args.quantized_kv_start,
              ):
-@@ -2080,9 +2099,17 @@
+@@ -2184,9 +2203,17 @@
          "--kv-bits",
          type=int,
          default=None,
