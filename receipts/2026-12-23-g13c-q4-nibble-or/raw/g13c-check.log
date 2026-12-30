@@ -1,0 +1,81 @@
+SETTLE runnable=2.0000 SETTLE-SKIPPED
+GPU-TIMEOUTS before=0 boot=2a3d20c7-844a-4283-a0ca-66e4ca9d92f4
+FOREIGN-GPU-START 2026-12-23T17:22:07Z count=2
+utc: 2026-12-23T17:22:07Z kernel: 7.3.0-6-2-egpu-ARCH boot: 2a3d20c7-844a-4283-a0ca-66e4ca9d92f4 load: 2.02 2.10 2.09
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+d85408e6e7fbcb6a01d2ad1ed265412304dd0f3e26ed997f3378d109824767b0  /usr/lib/libvulkan_asahi.so
+{
+  "dist": "mlx-omarchy",
+  "verified": "match",
+  "mismatch": null,
+  "files": [
+    {
+      "path": "mlx/core.cpython-314-aarch64-linux-gnu.so",
+      "label": "mlx.core extension",
+      "sha256": "c42fc6f300a40cacfa4ad94fd65ef54d8b70930ed1d426e47f0b2af2626cd0d8",
+      "record_sha256": "c42fc6f300a40cacfa4ad94fd65ef54d8b70930ed1d426e47f0b2af2626cd0d8",
+      "match": true
+    },
+    {
+      "path": "mlx/lib/libmlx.so",
+      "label": "mlx/lib/libmlx.so",
+      "sha256": "bb63f854fe6a04f138b2f9a8a0047c76761ce1b7c384a33c55a03d2b3cce9105",
+      "record_sha256": "bb63f854fe6a04f138b2f9a8a0047c76761ce1b7c384a33c55a03d2b3cce9105",
+      "match": true
+    }
+  ],
+  "dist_version": "0.33.0.dev202612231555+lab.cfacb1b9",
+  "mx_version": "0.33.0.dev202612231555+lab.cfacb1b9",
+  "version_match": true
+}
+[doctest] test cases:     1 |     1 passed | 0 failed | 157 skipped
+[doctest] assertions: 85512 | 85512 passed | 0 failed |
+mlx 0.33.0.dev202612231555+lab.cfacb1b9 ~/scratch/j5-swiglu/model2/venv/lib/python3.14/site-packages/mlx/core.cpython-314-aarch64-linux-gnu.so
+mlx_lm 0.1.dev1+gf8160ea4b device Apple M1 Max (G13C C0)
+ROUTE A {835: 324, 1709: 0, 821: 9, 1710: 0} ok ids [362, 326, 57909, 374, 264, 5944, 389, 279]
+ROUTE B {835: 0, 1709: 324, 821: 0, 1710: 9} ok ids [362, 326, 57909, 374, 264, 5944, 389, 279]
+ROUTE A {835: 324, 1709: 0, 821: 9, 1710: 0} ok ids [362, 326, 57909, 374, 264, 5944, 389, 279]
+ROUTE B {835: 0, 1709: 324, 821: 0, 1710: 9} ok ids [362, 326, 57909, 374, 264, 5944, 389, 279]
+IDS identical in every leg 59ad2ba787d10cc0
+NOR-CHECK-PASS 2026-12-23T17:22:14Z
+utc: 2026-12-23T17:22:14Z kernel: 7.3.0-6-2-egpu-ARCH boot: 2a3d20c7-844a-4283-a0ca-66e4ca9d92f4 load: 2.26 2.14 2.10
+vulkan-aurora 1:26.3.0_devel.20261207.236187.ea19aab59df4-3
+d85408e6e7fbcb6a01d2ad1ed265412304dd0f3e26ed997f3378d109824767b0  /usr/lib/libvulkan_asahi.so
+{
+  "dist": "mlx-omarchy",
+  "verified": "match",
+  "mismatch": null,
+  "files": [
+    {
+      "path": "mlx/core.cpython-314-aarch64-linux-gnu.so",
+      "label": "mlx.core extension",
+      "sha256": "c42fc6f300a40cacfa4ad94fd65ef54d8b70930ed1d426e47f0b2af2626cd0d8",
+      "record_sha256": "c42fc6f300a40cacfa4ad94fd65ef54d8b70930ed1d426e47f0b2af2626cd0d8",
+      "match": true
+    },
+    {
+      "path": "mlx/lib/libmlx.so",
+      "label": "mlx/lib/libmlx.so",
+      "sha256": "bb63f854fe6a04f138b2f9a8a0047c76761ce1b7c384a33c55a03d2b3cce9105",
+      "record_sha256": "bb63f854fe6a04f138b2f9a8a0047c76761ce1b7c384a33c55a03d2b3cce9105",
+      "match": true
+    }
+  ],
+  "dist_version": "0.33.0.dev202612231555+lab.cfacb1b9",
+  "mx_version": "0.33.0.dev202612231555+lab.cfacb1b9",
+  "version_match": true
+}
+[doctest] test cases:     1 |     1 passed | 0 failed | 157 skipped
+[doctest] assertions: 85512 | 85512 passed | 0 failed |
+mlx 0.33.0.dev202612231555+lab.cfacb1b9 ~/scratch/j5-swiglu/model2/venv/lib/python3.14/site-packages/mlx/core.cpython-314-aarch64-linux-gnu.so
+mlx_lm 0.1.dev1+gf8160ea4b device Apple M1 Max (G13C C0)
+ROUTE A {821: 9, 1710: 0, 1707: 0, 1708: 0, 1709: 0} ok ids [362, 326, 57909, 374, 264, 5944, 389, 279]
+ROUTE B {821: 0, 1710: 9, 1707: 0, 1708: 0, 1709: 0} ok ids [362, 326, 57909, 374, 264, 5944, 389, 279]
+ROUTE A {821: 9, 1710: 0, 1707: 0, 1708: 0, 1709: 0} ok ids [362, 326, 57909, 374, 264, 5944, 389, 279]
+ROUTE B {821: 0, 1710: 9, 1707: 0, 1708: 0, 1709: 0} ok ids [362, 326, 57909, 374, 264, 5944, 389, 279]
+IDS identical in every leg 59ad2ba787d10cc0
+NOR-CHECK-PASS 2026-12-23T17:22:20Z
+NOR-CHECK-BOTH-PASS
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-END 2026-12-23T17:22:20Z count=2
+FOREIGN-GPU-USED count=0

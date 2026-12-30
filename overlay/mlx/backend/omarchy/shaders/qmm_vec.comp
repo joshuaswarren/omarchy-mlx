@@ -1209,13 +1209,27 @@ shared vec2 s_fp4_lut[256];
 #define Q4_NIB(p, shift) \
   (uintBitsToFloat(((p) & (0xfu << (shift))) + ((150u - (shift)) << 23u)) - \
    FIELD_UNIT(shift))
+// The four exponents 150, 146, 142 and 138 are bit subsets of 158. With
+// QMM_NIB_OR, Q4_HALF ors 158 << 23 into a half-word once and one and per
+// nibble then keeps the field together with its own exponent bits: the
+// same 32-bit word Q4_NIB builds, with 4 integer adds fewer and 1 or more
+// per half-word. Q4_FNIB takes a Q4_HALF value only; Q4_NIB a raw one.
+#ifdef QMM_NIB_OR
+#define Q4_HALF(p) ((p) | (158u << 23u))
+#define Q4_FNIB(q, shift) \
+  (uintBitsToFloat((q) & (((150u - (shift)) << 23u) | (0xfu << (shift)))) - \
+   FIELD_UNIT(shift))
+#else
+#define Q4_HALF(p) (p)
+#define Q4_FNIB(q, shift) Q4_NIB(q, shift)
+#endif
 #define Q4_QUAD(packed, a, b) { \
   Q4_QUAD_LOAD(a, b) \
-  uint p = (packed); \
-  dot += fma(x3, Q4_NIB(p, 12u), \
-      fma(x2, Q4_NIB(p, 8u), \
-          fma(x1, Q4_NIB(p, 4u), \
-              x0 * Q4_NIB(p, 0u)))); \
+  uint p = Q4_HALF(packed); \
+  dot += fma(x3, Q4_FNIB(p, 12u), \
+      fma(x2, Q4_FNIB(p, 8u), \
+          fma(x1, Q4_FNIB(p, 4u), \
+              x0 * Q4_FNIB(p, 0u)))); \
 }
 // One packed weight word and its eight x values.
 #if defined(USE_FP16) || defined(USE_BF16)
@@ -1291,11 +1305,11 @@ shared vec2 s_fp4_lut[256];
 #define Q4_QUAD_ROWS(P_EXPR, a, b) { \
   Q4_QUAD_LOAD(a, b) \
   for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
-    uint p = (P_EXPR); \
-    dot[r] += fma(x3, Q4_NIB(p, 12u), \
-        fma(x2, Q4_NIB(p, 8u), \
-            fma(x1, Q4_NIB(p, 4u), \
-                x0 * Q4_NIB(p, 0u)))); \
+    uint p = Q4_HALF(P_EXPR); \
+    dot[r] += fma(x3, Q4_FNIB(p, 12u), \
+        fma(x2, Q4_FNIB(p, 8u), \
+            fma(x1, Q4_FNIB(p, 4u), \
+                x0 * Q4_FNIB(p, 0u)))); \
   } \
 }
 #if QGROUP == 32
@@ -3677,16 +3691,16 @@ void main() {
 #define Q4_QUAD_SWIGLU(PG_EXPR, PU_EXPR, lo, hi) { \
   Q4_QUAD_LOAD(lo, hi) \
   for (uint r = 0u; r < uint(ROWS_PER_SLOT); ++r) { \
-    uint pg = (PG_EXPR); \
-    dot_g[r] += fma(x3, Q4_NIB(pg, 12u), \
-        fma(x2, Q4_NIB(pg, 8u), \
-            fma(x1, Q4_NIB(pg, 4u), \
-                x0 * Q4_NIB(pg, 0u)))); \
-    uint pu = (PU_EXPR); \
-    dot_u[r] += fma(x3, Q4_NIB(pu, 12u), \
-        fma(x2, Q4_NIB(pu, 8u), \
-            fma(x1, Q4_NIB(pu, 4u), \
-                x0 * Q4_NIB(pu, 0u)))); \
+    uint pg = Q4_HALF(PG_EXPR); \
+    dot_g[r] += fma(x3, Q4_FNIB(pg, 12u), \
+        fma(x2, Q4_FNIB(pg, 8u), \
+            fma(x1, Q4_FNIB(pg, 4u), \
+                x0 * Q4_FNIB(pg, 0u)))); \
+    uint pu = Q4_HALF(PU_EXPR); \
+    dot_u[r] += fma(x3, Q4_FNIB(pu, 12u), \
+        fma(x2, Q4_FNIB(pu, 8u), \
+            fma(x1, Q4_FNIB(pu, 4u), \
+                x0 * Q4_FNIB(pu, 0u)))); \
   } \
 }
 void main() {
