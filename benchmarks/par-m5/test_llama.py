@@ -71,15 +71,16 @@ WORKLOAD = {
         "macos": "264fd872de61679c45ad57e1e21c2a2a54e29b35734ecf3d50f24166447ab8d2",
         "omarchy": "138f97d9d448b7a55c4b839366bba6e2ac7fba634f9160c9a4775a2051a1c7cb",
     },
+    # Literally what each pinned runner runs: the Linux runner once per
+    # metric, the macOS runner once for both (tools.go llamaGPU).
     "argv": {
-        "omarchy": {
-            k: ["<model>" if x == "model.gguf" else x for x in v]
-            for k, v in EXPECTED_ARGV.items()
-        },
-        "macos": {
-            k: ["<model>" if x == "model.gguf" else "json" if x == "jsonl" else x for x in v]
-            for k, v in EXPECTED_ARGV.items()
-        },
+        "omarchy": [
+            ["llama-bench", "-m", "<model>", "-p", "512", "-n", "0", *FLAGS, "-o", "jsonl", "-v"],
+            ["llama-bench", "-m", "<model>", "-p", "0", "-n", "128", *FLAGS, "-o", "jsonl", "-v"],
+        ],
+        "macos": [
+            ["llama-bench", "-m", "<model>", "-p", "512", "-n", "128", *FLAGS, "-o", "json", "-v"],
+        ],
     },
 }
 
@@ -161,6 +162,7 @@ def provenance(side, digest="0" * 64):
             "driver_name": "Borealis",
             "driver_info": "Mesa 27.0.0-devel (git d3ab9bb2a08)",
             "api_version": "1.4.370",
+            "device_type": "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU",
             "icd": ["aurora_icd.aarch64.json"],
         },
         trace={"device": DEVICE_LINE, "offloaded": [[37, 37], [37, 37]]},
@@ -207,11 +209,7 @@ class LlamaTest(unittest.TestCase):
         self.assertEqual(receipt["gpu_compute_ai_percent"], 101.3)
         self.assertEqual(receipt["chip"], "Apple M5 Max")
         self.assertEqual(receipt["workload"], WORKLOAD)
-        self.assertEqual(
-            receipt["workload"]["argv"]["omarchy"]["llama-gen-gpu"],
-            ["llama-bench", "-m", "<model>", "-p", "0", "-n", "128", *FLAGS, "-o", "jsonl", "-v"],
-        )
-        self.assertEqual(receipt["workload"]["argv"]["macos"]["llama-gen-gpu"][-3:], ["-o", "json", "-v"])
+        self.assertEqual(receipt["omarchy"]["vulkan"]["device_type"], "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU")
         self.assertEqual(receipt["omarchy"]["api"], "Vulkan")
         self.assertEqual(receipt["macos"]["api"], "Metal")
         self.assertEqual(receipt["macos"]["tokens_per_s"]["llama-gen-gpu"], 100)
@@ -308,6 +306,8 @@ class LlamaTest(unittest.TestCase):
             {"vulkan": {"device_name": "llvmpipe (LLVM 23.1.5, 256 bits)", "driver_name": "llvmpipe"}},
             {"vulkan": {"device_name": "Apple M4 Max (G16C B1)", "driver_name": "Borealis"}},
             {"vulkan": {"device_name": "Apple M5 Max (G17C B1)", "driver_name": "radv"}},
+            {"vulkan": dict(provenance("omarchy")["vulkan"], device_type=None)},
+            {"vulkan": dict(provenance("omarchy")["vulkan"], device_type="PHYSICAL_DEVICE_TYPE_CPU")},
             {"trace": {"device": DEVICE_LINE, "offloaded": [[36, 37], [37, 37]]}},
             {"trace": None},
             {"bench_sha256": "0" * 64},
@@ -341,6 +341,7 @@ class LlamaTest(unittest.TestCase):
                 "driver_name": "Borealis",
                 "driver_info": "Mesa 27.0.0-devel (git d3ab9bb2a08)",
                 "api_version": "1.4.370",
+                "device_type": "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU",
             },
         )
         for text in [
@@ -356,6 +357,7 @@ class LlamaTest(unittest.TestCase):
             VULKANINFO.replace(
                 "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU", "PHYSICAL_DEVICE_TYPE_CPU"
             ),
+            VULKANINFO.replace("        deviceType        = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU\n", ""),
         ]:
             with self.subTest(text=text[:80]):
                 self.assertIsNone(llama.apple_gpu(llama.vulkan_devices(text)))
@@ -384,6 +386,7 @@ class LlamaTest(unittest.TestCase):
                 "driver_name": "Borealis",
                 "driver_info": "Mesa 27.0.0-devel (git d3ab9bb2a08)",
                 "api_version": "1.4.370",
+                "device_type": "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU",
                 "icd": ["aurora_icd.aarch64.json"],
             },
         )
@@ -549,7 +552,10 @@ class LlamaTest(unittest.TestCase):
             ):
                 llama.linux(self.base, out, log)
             fallback = maclab.read_json(out / "bench.json")
-            self.assertFalse(maclab.read_json(out / "gpu.json")["reopened"] is False)
+            # The device itself still reopens; the trace is what refuses the run.
+            after = maclab.read_json(out / "gpu.json")
+            self.assertTrue(after["reopened"])
+            self.assertIsNone(after["trace"])
         self.assertEqual([r["reason"] for r in fallback], ["fell_back", "fell_back"])
         self.assertEqual(list(rates.values()), [1500, 90])
         # vulkaninfo --summary before the run and again after it: the reopen check.

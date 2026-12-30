@@ -18,8 +18,8 @@
       "omarchy": "138f97d9d448b7a55c4b839366bba6e2ac7fba634f9160c9a4775a2051a1c7cb"
     },
     "argv": {
-      "omarchy": {
-        "llama-prompt-gpu": [
+      "omarchy": [
+        [
           "llama-bench",
           "-m",
           "<model>",
@@ -39,7 +39,7 @@
           "jsonl",
           "-v"
         ],
-        "llama-gen-gpu": [
+        [
           "llama-bench",
           "-m",
           "<model>",
@@ -59,34 +59,14 @@
           "jsonl",
           "-v"
         ]
-      },
-      "macos": {
-        "llama-prompt-gpu": [
+      ],
+      "macos": [
+        [
           "llama-bench",
           "-m",
           "<model>",
           "-p",
           "512",
-          "-n",
-          "0",
-          "-ngl",
-          "999",
-          "-t",
-          "4",
-          "--poll",
-          "0",
-          "-fa",
-          "1",
-          "-o",
-          "json",
-          "-v"
-        ],
-        "llama-gen-gpu": [
-          "llama-bench",
-          "-m",
-          "<model>",
-          "-p",
-          "0",
           "-n",
           "128",
           "-ngl",
@@ -101,7 +81,7 @@
           "json",
           "-v"
         ]
-      }
+      ]
     }
   },
   "os": "27.2.1",

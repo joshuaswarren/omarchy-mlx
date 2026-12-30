@@ -124,14 +124,18 @@ def check_spec(spec, metrics):
             "size": files["omarchy"]["llama-model"]["size"],
         },
         "tarball_sha256": {side: files[side]["llama.cpp"]["sha256"] for side in API},
-        # What each pinned runner runs, with its own output format.
+        # What each pinned runner runs, literally, with its own output format:
+        # the Linux runner once per metric, the macOS runner once for both.
         "argv": {
-            side: {
-                m["id"]: ["llama-bench", "-m", "<model>", "-p", str(TOKENS[m["id"]][0]),
-                          "-n", str(TOKENS[m["id"]][1]), *GPU_FLAGS, "-o", OUTPUT[side], "-v"]
-                for m in metrics
-            }
-            for side in API
+            "omarchy": [
+                ["llama-bench", "-m", "<model>", "-p", str(p), "-n", str(n), *GPU_FLAGS,
+                 "-o", OUTPUT["omarchy"], "-v"]
+                for p, n in TOKENS.values()
+            ],
+            "macos": [
+                ["llama-bench", "-m", "<model>", "-p", "512", "-n", "128", *GPU_FLAGS,
+                 "-o", OUTPUT["macos"], "-v"]
+            ],
         },
     }
 
@@ -157,15 +161,15 @@ def vulkan_devices(text):
 
 
 def is_max(device):
-    """An M5 Max G17C behind its own driver, in the loader's vocabulary or ours."""
+    """An M5 Max G17C behind its own driver: the loader's record or our own."""
     name = device.get("device_name", device.get("deviceName", ""))
     driver = device.get("driver_name", device.get("driverName"))
+    kind = device.get("device_type", device.get("deviceType"))
     return (
         DEVICE.fullmatch(name) is not None
         and not SOFTWARE.search(name)
         and driver in DRIVERS
-        and device.get("deviceType", "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU")
-        == "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU"
+        and kind == "PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU"
     )
 
 
@@ -173,7 +177,8 @@ def apple_gpu(devices):
     for d in devices:
         if is_max(d):
             return {"device_name": d["deviceName"], "driver_name": d["driverName"],
-                    "driver_info": d.get("driverInfo"), "api_version": d.get("apiVersion")}
+                    "driver_info": d.get("driverInfo"), "api_version": d.get("apiVersion"),
+                    "device_type": d["deviceType"]}
     return None
 
 
