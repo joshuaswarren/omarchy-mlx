@@ -47,7 +47,7 @@ def snapshot(path):
     config = json.loads((path / "config.json").read_text())
     quant = config.get("quantization") or config.get("quantization_config")
     weights = sorted(path.glob("*.safetensors"))
-    if not weights or not quant:
+    if not weights or not quant or not config.get("model_type"):
         raise ValueError("expected a local quantized MLX-LM safetensors snapshot")
     files = weights + sorted(path.glob("*.json"))
     hashes = {f.name: mlx_provenance.sha256_file(f) for f in files}
@@ -70,13 +70,18 @@ class Card:
     info: dict
 
     def nvidia(self, field):
-        return command(
-            "nvidia-smi",
-            "--id=" + self.bus,
-            "--query-gpu=" + field,
-            "--format=csv,noheader,nounits",
-            timeout=5,
+        output = command(
+            "nvidia-smi", "--query-gpu=pci.bus_id," + field, "--format=csv,noheader,nounits", timeout=5
         )
+        # NVML commonly prints an eight-digit domain, Vulkan a four-digit one.
+        readings = []
+        for line in output.splitlines():
+            bus, value = line.split(",", 1)
+            if bus.strip().lower() in (self.bus, "0000" + self.bus):
+                readings.append(value.strip())
+        if len(readings) != 1:
+            raise RuntimeError(f"ambiguous or missing NVIDIA reading for device {self.device.index}")
+        return readings[0]
 
     @property
     def sysfs(self):
@@ -113,35 +118,34 @@ class Card:
 
 
 def select_cards(mx, inventory):
-    """Join by the discrete-first inventory index, never by a card name alone."""
-    rows = {r["inventory_index"]: r for r in inventory["devices"]}
-    # A host-visible BAR sets mx's unified_memory even on discrete cards.
-    # Use the inventory's physical Vulkan type and USB4/PCI topology instead.
+    """Reconstruct device.cpp's stable discrete-first order over Vulkan devices only."""
+    # inventory_index includes sysfs-only cards. If the backend filtered a Vulkan
+    # device, guessing indices could attribute one identical card's heat to another.
+    rows = [r for r in inventory["devices"] if r["vulkan_available"] is True]
+    devices = enumerate_devices(mx)
+    if len(rows) != len(devices) or len({r["vulkan_index"] for r in rows}) != len(rows):
+        raise RuntimeError("backend and Vulkan inventories do not agree; check VK_DRIVER_FILES")
+    rows.sort(key=lambda r: (r["device_type"] != "discrete", r["vulkan_index"]))
     cards = []
-    for device in enumerate_devices(mx):
-        row = rows.get(device.index)
-        if (
-            device.kind != "egpu"
-            or not row
-            or row["external"] is not True
-            or row["device_type"] != "discrete"
-            or row["vulkan_available"] is not True
-        ):
-            continue
+    for device, row in zip(devices, rows):
         info = mx.device_info(mx.Device(mx.gpu, device.index))
+        if row["name"] != device.name or any(info.get(k) != row[k] for k in ("vendor_id", "device_id")):
+            raise RuntimeError(f"backend and inventory disagree at index {device.index}")
+        # A host-visible BAR sets mx's unified_memory even on discrete cards.
+        if device.kind != "egpu" or row["external"] is not True or row["device_type"] != "discrete":
+            continue
         bus = row["pci_bus"] or ""
         if (
             not re.fullmatch(r"[\da-f]{4}:[\da-f]{2}:[\da-f]{2}\.[0-7]", bus)
             or info.get("simulated")
             or info.get("architecture") != "vulkan"
-            or row["name"] != device.name
-            or any(not info.get(k) or info[k] != row[k] for k in ("vendor_id", "device_id"))
+            or not info.get("vendor_id")
+            or not info.get("device_id")
         ):
             raise RuntimeError(f"cannot match external Vulkan device {device.index} to PCI inventory")
         fields = ("device_name", "vendor_id", "device_id", "driver", "driver_info", "driver_version")
         cards.append(Card(device, bus, {k: info[k] for k in fields}))
-        if len(cards) == max(WIDTHS):
-            break
+    cards = cards[: max(WIDTHS)]
     if len({c.bus for c in cards}) != max(WIDTHS):
         raise RuntimeError("three distinct external Vulkan GPUs are required")
     return cards

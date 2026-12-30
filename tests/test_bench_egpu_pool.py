@@ -20,6 +20,7 @@ def inventory():
     rows = [
         {
             "inventory_index": i,
+            "vulkan_index": i,
             "name": "Test GPU",
             "device_type": "discrete",
             "external": True,
@@ -70,6 +71,17 @@ def test_requires_three_distinct_external_vulkan_cards(change):
         bench.select_cards(mx, data)
 
 
+def test_sysfs_only_row_does_not_shift_pins_or_thermal_sensors():
+    mx, data = inventory()
+    rows = data["devices"]
+    rows.insert(0, {**rows[1], "vulkan_available": False, "vulkan_index": None, "pci_bus": "0000:04:00.0"})
+    for i, row in enumerate(rows):
+        row["inventory_index"] = i
+    rows.reverse()
+    cards = bench.select_cards(mx, data)
+    assert [(c.device.index, c.bus) for c in cards] == [(i, f"0000:0{i}:00.0") for i in (1, 2, 3)]
+
+
 def test_card_specific_temperature(tmp_path, monkeypatch):
     a, b, c = bench.select_cards(*inventory())
     monkeypatch.setattr(bench.Card, "sysfs", property(lambda card: tmp_path / card.bus))
@@ -83,10 +95,13 @@ def test_card_specific_temperature(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match="no GPU temperature"):
         c.temperature()
     c.info["vendor_id"] = 0x10DE
-    with patch.object(bench, "command", return_value="65") as cmd:
+    with patch.object(bench, "command", return_value="00000000:01:00.0, 40\n00000000:03:00.0, 65") as cmd:
         assert c.temperature() == 65
-        assert "--id=" + c.bus in cmd.call_args.args
-        cmd.return_value = "NaN"
+        assert "--query-gpu=pci.bus_id,temperature.gpu" in cmd.call_args.args
+        cmd.return_value = "00000000:01:00.0, 40"
+        with pytest.raises(RuntimeError, match="missing NVIDIA"):
+            c.temperature()
+        cmd.return_value = "00000000:03:00.0, NaN"
         with pytest.raises(ValueError, match="temperature"):
             c.temperature()
 
@@ -160,7 +175,7 @@ def test_real_pool_concurrent_slots_and_dispatch_counts(monkeypatch, tmp_path, r
     (tmp_path / "lib").mkdir()
     (tmp_path / "lib/libmlx.so").write_bytes(bench.DEVICE_INDEX_ENV.encode())
     monkeypatch.setattr(bench, "distribution", lambda _: SimpleNamespace(locate_file=lambda _: tmp_path))
-    monkeypatch.setattr(bench, "version", lambda _: "test")
+    monkeypatch.setattr(bench, "version", lambda _: "0.32.0")
     monkeypatch.setattr(bench, "verified_runtime", lambda: receipt["runtime"])
     monkeypatch.setattr(bench.mlx_provenance, "provenance_line", lambda _: "fixture")
     monkeypatch.setattr(bench, "snapshot", lambda _: receipt["workload"])
@@ -239,8 +254,8 @@ def receipt():
         "schema": "egpu-pool-v1",
         "kernel": "test",
         "command": "test",
-        "started_utc": "test",
-        "mlx_lm": "test",
+        "started_utc": "2026-01-01T00:00:00+00:00",
+        "mlx_lm": "0.32.0",
         "provenance": "fixture",
         "source_commit": "1" * 40,
         "devices": devices,

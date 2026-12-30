@@ -4,6 +4,7 @@
 import argparse
 import json
 import re
+from datetime import datetime
 from pathlib import Path
 from statistics import median
 
@@ -53,7 +54,9 @@ def check_wave(wave, indices, reference, *, warmup):
 def summarize(receipt):
     require(receipt["schema"] == "egpu-pool-v1", "wrong receipt schema")
     require(re.fullmatch(r"[a-f0-9]{40}", receipt["source_commit"]), "invalid source commit")
-    for key in ("kernel", "command", "provenance", "started_utc", "mlx_lm"):
+    require(datetime.fromisoformat(receipt["started_utc"]).tzinfo is not None, "missing time zone")
+    require(re.match(r"^\d+\.\d+", receipt["mlx_lm"]), "invalid mlx-lm version")
+    for key in ("kernel", "command", "provenance"):
         require(receipt[key], f"missing {key}")
     runtime = receipt["runtime"]
     require(
