@@ -304,6 +304,11 @@ def test_environment_guard_requires_the_pin_and_refuses_pollution():
         RuntimeError, match="unset MLX_OMARCHY_DEVICE_INDEX"
     ):
         bench.check_environment()
+    # jw16's /etc/environment pins the Mesa EGL vendor; under it the NVIDIA ICD refuses vkCreateInstance.
+    with patch.dict(
+        os.environ, {**clean, "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json"}, clear=True
+    ), pytest.raises(RuntimeError, match="unset __EGL_VENDOR_LIBRARY_FILENAMES"):
+        bench.check_environment()
     with patch.dict(os.environ, {**clean, "MLX_OMARCHY_CAPS_SIM": "m1"}, clear=True), pytest.raises(SystemExit):
         bench.check_environment()
     with patch.dict(os.environ, {"MLX_OMARCHY_ALLOW_NON_APPLE": "1"}, clear=True), pytest.raises(

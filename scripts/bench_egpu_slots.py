@@ -41,7 +41,16 @@ from mlx_omarchy_serve.device_pool import DEVICE_INDEX_ENV
 SERVER = ROOT / "scripts" / "egpu_slots_server.py"
 REQUIRED_ENV = ("MLX_OMARCHY_ALLOW_NON_APPLE", "MLX_OMARCHY_FOREIGN_ICD", "VK_DRIVER_FILES")
 RECORDED_ENV = REQUIRED_ENV + ("MLX_OMARCHY_DEVICE_INDEX", "MLX_DISABLE_COMPILE", "MLX_OMARCHY_SDPA_SHARED_PREFIX")
-FORBIDDEN_ENV = (DEVICE_INDEX_ENV, "MLX_OMARCHY_TRACE_DISPATCH", "MLX_OMARCHY_LIBMLX")
+# A forced glvnd EGL vendor breaks the card's Vulkan ICD before the harness runs: jw16's
+# /etc/environment pins __EGL_VENDOR_LIBRARY_FILENAMES to the Mesa vendor, and under it
+# libGLX_nvidia loads but answers NULL for vkCreateInstance, which the loader reports as
+# VK_ERROR_INCOMPATIBLE_DRIVER (bisected 2026-12-30: the one session variable that does it).
+FORBIDDEN_ENV = (
+    DEVICE_INDEX_ENV,
+    "MLX_OMARCHY_TRACE_DISPATCH",
+    "MLX_OMARCHY_LIBMLX",
+    "__EGL_VENDOR_LIBRARY_FILENAMES",
+)
 REQUEST_TIMEOUT_S = 600
 HEALTH_TIMEOUT_S = 180
 FAILURES = (OSError, ValueError, RuntimeError, TimeoutError, subprocess.SubprocessError)
