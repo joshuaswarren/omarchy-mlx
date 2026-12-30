@@ -1,0 +1,38 @@
+{
+  "status": "blocked_before_inference",
+  "checked_utc": "2026-12-30T18:35:24Z",
+  "reason": "The Mac was serving requests. Routing exclusion and a quiescent GPU could not be confirmed. Neither arm ran.",
+  "measurements": [],
+  "harness_commit": "b39d196bccf9ccbff3c7ac1916bc9e96b2900fc5",
+  "harness_sha256": "60c16fb3afea690b02f7857579fb0650392bd520f6eb7ddedb3519da3d895e5b",
+  "host": {
+    "chip": "Apple M1 Ultra",
+    "unified_memory_bytes": 137438953472,
+    "os": "macOS 26.6.2 (25G83)",
+    "kernel": "Darwin 25.6.0 arm64",
+    "target_backend": "Metal",
+    "installed_mlx": "0.32.5",
+    "installed_mlx_lm": "0.32.2"
+  },
+  "checkpoint": {
+    "id": "mlx-community/gpt-oss-120b-MXFP4-Q4",
+    "revision": "bce781bef0f2fc85ed4e575af74054f5aad73ddd",
+    "index_parameters": 116829154368,
+    "routed_layers": 36,
+    "experts_per_layer": 128,
+    "experts_per_token": 4,
+    "shards_verified": 13,
+    "config_sha256": "d15a4db435befc6d28eff75c34f25386fb77ae56b88630857f372fd1fc25289d",
+    "index_sha256": "6b2aab23124d1b9761c64a4f0076c8ecaf8955ed1d09f217aa9fb82c568991a6",
+    "manifest_sha256": "54fd2ad3a0ed56ba48b595e553ac2d44ae628ae0014b1d86a28556afdb6dd913",
+    "manifest_format": "Sorted by basename: SHA256, one space, basename, LF. Covers config.json, model.safetensors.index.json, tokenizer.json and all 13 weight shards."
+  },
+  "planned_comparison": {
+    "requires": "Exclusive GPU reservation, serving traffic drained, Metal recommended working set at least 64 GiB",
+    "command": "python3 -B tools/moe-decode-bench/expert_streaming.py \"$MODEL_DIR\"",
+    "arms": ["resident", "streamed"],
+    "streamed": "LUMI unified memory, 4 GiB per tier, 8 experts per prefill wave, anchored LRU eviction",
+    "timing": "Fresh process per arm. Verify files and evaluate weights before timing. One initial and one warm request with fresh KV. TTFT ends on first synchronized greedy ID; decode covers the following 32 IDs.",
+    "memory": "Per-process MLX peak active bytes and peak RSS (ru_maxrss). They overlap on unified memory and must not be summed."
+  }
+}
