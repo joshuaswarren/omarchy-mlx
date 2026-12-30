@@ -20,6 +20,9 @@ PINS = {
     "overlay/mlx/backend/omarchy/shaders/qmm_vec.comp": "23c268db5b7d5a6c95606bb0fe017710205f26618f987f521abd6adb4f97ed98"
 }
 
+# The masked Vulkan primitives in this PR have a different reviewed source pin.
+PINS["overlay/mlx/backend/omarchy/primitives.cpp"] = "79234d03fa7f15fb519c6a148fb3d5a935d736b80b1a45d6a578237f17e40fa6"
+
 if __name__ == "__main__":
     stale = [name for name, digest in PINS.items()
              if sha256((ROOT / name).read_bytes()).hexdigest() != digest]
