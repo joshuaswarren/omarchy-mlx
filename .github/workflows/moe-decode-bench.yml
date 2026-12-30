@@ -166,8 +166,8 @@ jobs:
           test "$(sha256sum "$PINNED_RECEIPT" | cut -d' ' -f1)" = "$PINNED_SHA256"
       - name: The evidence sums still cover the run
         run: |
-          cd receipts/2026-12-30-g25-frontier-tool-calls/evidence
-          sha256sum -c SHA256SUMS
+          cd receipts/2026-12-30-g25-frontier-tool-calls
+          sha256sum -c evidence/SHA256SUMS
       - name: Offline tests, self-tests (no mlx)
         run: |
           python -m pip install -q pytest
