@@ -52,7 +52,7 @@
              return False
          bits = self._effective_kv_bits()
 -        return bits is None or (
-+        return self._qwen4_batch or bits is None or (
++        return getattr(self, "_qwen4_batch", False) or bits is None or (
              bits in (4, 8) and not getattr(self.model_provider, "_has_rotating_cache", False)
          )
  
