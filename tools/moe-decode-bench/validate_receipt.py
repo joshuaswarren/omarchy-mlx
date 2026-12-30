@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: MIT
 """Fail-closed gate for a moe-decode-bench receipt.
 
-    python3 validate_receipt.py receipt.json [--require-m-series]
+    python3 validate_receipt.py receipt.json [--require-m-series] [--require-checkpoint]
                                          [--min-tool-pass 1.0]
                                          [--min-decode-tok-s 0]
 
@@ -29,11 +29,74 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import moe_checkpoint as cp  # noqa: E402
 import moe_decode_bench as mdb  # noqa: E402
+import moe_fixture as fx  # noqa: E402
+
+
+def checkpoint_errors(fixture, tools):
+    """Replay the four unforced calls without MLX or the model weights."""
+    expected = {"kind": "sparse-moe-checkpoint", "model": cp.MODEL, "revision": cp.REVISION,
+                "manifest_sha256": cp.MANIFEST_SHA256, "n_params": 122_111_522_304,
+                "experts": 256, "top_k": 8, "layers": 48, "expert_bank_bits": {"2": 113, "4": 31},
+                "tool_max_tokens": cp.MAX_TOKENS}
+    if fixture != expected:
+        return ["expected the pinned 122B sparse checkpoint with mixed 2/4-bit routed expert banks"]
+    if not isinstance(tools, dict) or tools.get("decoding") != "greedy" or tools.get("parser") != cp.PARSER:
+        return ["checkpoint requires greedy calls and the native tool parser"]
+    return replay_calls(tools.get("cases"))
+
+
+def replay_calls(cases):
+    prompts = fx.default_tool_cases()
+    if not isinstance(cases, list) or len(cases) != len(prompts):
+        return ["checkpoint requires every tool case"]
+    errors = []
+    for case, prompt in zip(cases, prompts):
+        if not isinstance(case, dict) or case.get("tool") != prompt.name or "call" not in case:
+            errors.append(f"missing checkpoint call for {prompt.name}")
+            continue
+        violations = cp.violations(case["call"], prompt)
+        passed = not violations
+        if case.get("violations") != violations or case.get("pass") is not passed:
+            errors.append(f"checkpoint call for {prompt.name} disagrees with its score")
+    return errors
+
+
+def tool_errors(tc, rate):
+    if not isinstance(tc, dict) or type(tc.get("total")) is not int or tc["total"] < 1:
+        return ["tool_calls.total must be >= 1 (a pass rate needs cases)"]
+    cases = tc.get("cases")
+    if not isinstance(cases, list) or len(cases) != tc["total"]:
+        return ["tool_calls.cases must list one entry per case"]
+    if not all(isinstance(c, dict) and type(c.get("pass")) is bool for c in cases):
+        return ["tool_calls.cases must contain boolean outcomes"]
+    passed = sum(c["pass"] for c in cases)
+    errors = []
+    if type(tc.get("passed")) is not int or tc["passed"] != passed or rate != round(passed / len(cases), 4):
+        errors.append("tool_calls passed/total disagrees with cases or tool_call_pass_rate")
+    for c in cases:
+        errors.extend(case_errors(c))
+    return errors
+
+
+def case_errors(case):
+    errors = []
+    tool = case.get("tool")
+    if case["pass"] and case.get("violations"):
+        errors.append(f"case {tool!r} passes with violations")
+    if not case["pass"] and not case.get("violations"):
+        errors.append(f"case {tool!r} fails without a named violation")
+    rate = case.get("decode_tok_s")
+    if not case["pass"] and case.get("tokens") == 1 and rate is None:
+        return errors  # immediate EOS has no inter-token gap
+    if not (isinstance(rate, (int, float)) and rate > 0):
+        errors.append(f"case {tool!r} has no decode rate")
+    return errors
 
 
 def validate(receipt: Any, *, require_m_series: bool, min_tool_pass: float,
-             min_decode_tok_s: float) -> list[str]:
+             min_decode_tok_s: float, require_checkpoint: bool = False) -> list[str]:
     """Every rule the CI gate enforces; empty list means pass."""
     errors: list[str] = []
     if not isinstance(receipt, dict):
@@ -48,21 +111,7 @@ def validate(receipt: Any, *, require_m_series: bool, min_tool_pass: float,
     if isinstance(tps, (int, float)) and not isinstance(tps, bool) and tps < min_decode_tok_s:
         errors.append(f"decode_tok_s {tps} < required {min_decode_tok_s}")
     tc = receipt.get("tool_calls")
-    if not isinstance(tc, dict) or not (isinstance(tc.get("total"), int) and tc["total"] >= 1):
-        errors.append("tool_calls.total must be >= 1 (a pass rate needs cases)")
-    elif isinstance(rate, (int, float)) and abs(tc.get("passed", -1) / tc["total"] - rate) > 1e-3:
-        errors.append("tool_calls passed/total disagrees with tool_call_pass_rate")
-    cases = tc.get("cases") if isinstance(tc, dict) else None
-    if not isinstance(cases, list) or len(cases) != (tc.get("total") if isinstance(tc, dict) else -1):
-        errors.append("tool_calls.cases must list one entry per case")
-    else:
-        for c in cases:
-            if c.get("pass") and c.get("violations"):
-                errors.append(f"case {c.get('tool')!r} passes with violations")
-            if not c.get("pass") and not c.get("violations"):
-                errors.append(f"case {c.get('tool')!r} fails without a named violation")
-            if not (isinstance(c.get("decode_tok_s"), (int, float)) and c["decode_tok_s"] > 0):
-                errors.append(f"case {c.get('tool')!r} has no decode rate")
+    errors += tool_errors(tc, rate)
 
     dec = receipt.get("decode")
     if not isinstance(dec, dict) or not (isinstance(dec.get("n"), int) and dec["n"] >= 1) \
@@ -100,7 +149,9 @@ def validate(receipt: Any, *, require_m_series: bool, min_tool_pass: float,
             errors.append("env.mlx version is missing")
 
     fixture = receipt.get("fixture")
-    if not isinstance(fixture, dict) or fixture.get("kind") != "sparse-moe-fixture" \
+    if require_checkpoint or (isinstance(fixture, dict) and fixture.get("kind") == "sparse-moe-checkpoint"):
+        errors += checkpoint_errors(fixture, tc)
+    elif not isinstance(fixture, dict) or fixture.get("kind") != "sparse-moe-fixture" \
             or not (fixture.get("experts", 0) >= 2 and fixture.get("top_k", 0) >= 1):
         errors.append("fixture must be a sparse MoE block with >= 2 experts")
     blob = json.dumps(receipt, sort_keys=True)
@@ -198,6 +249,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="validate_receipt", description=__doc__.split("\n\n")[0])
     ap.add_argument("receipt", help="path to a moe-decode-bench JSON receipt")
     ap.add_argument("--require-m-series", action="store_true")
+    ap.add_argument("--require-checkpoint", action="store_true")
     ap.add_argument("--min-tool-pass", type=float, default=1.0)
     ap.add_argument("--min-decode-tok-s", type=float, default=0.0)
     args = ap.parse_args(argv)
@@ -210,6 +262,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"REJECTED: cannot read receipt {path}: {exc}", file=sys.stderr)
         return 1
     errors = validate(receipt, require_m_series=args.require_m_series,
+                      require_checkpoint=args.require_checkpoint,
                       min_tool_pass=args.min_tool_pass,
                       min_decode_tok_s=args.min_decode_tok_s)
     if errors:

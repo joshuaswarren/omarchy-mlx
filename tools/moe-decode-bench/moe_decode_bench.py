@@ -774,9 +774,13 @@ def _live(args: argparse.Namespace) -> int:
     mx.eval(model.parameters())
 
     def measure(prompt_ids_, n_tokens, *, sampler=None, logits_processors=None, eos_id=None):
-        return measure_decode(generate_step, mx, model, prompt_ids_, n_tokens,
-                              sampler=sampler, logits_processors=logits_processors,
-                              eos_id=eos_id)
+        run = measure_decode(generate_step, mx, model, prompt_ids_, n_tokens,
+                             sampler=sampler, logits_processors=logits_processors,
+                             eos_id=eos_id)
+        if args.checkpoint:
+            print(f"completed {len(prompt_ids_)} prompt + {run.n_tokens} generated tokens "
+                  f"in {run.ttft_s + run.decode_s:.1f}s", flush=True)
+        return run
 
     print(f"perf leg: {args.prompt_tokens} prompt tokens, {args.tokens} pinned decode "
           f"tokens, warmup {args.warmup}, rounds {args.rounds}")

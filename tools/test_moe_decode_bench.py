@@ -12,6 +12,7 @@ contracts (pinned length, pass-rate counting, receipt shape), not timings.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import platform
 import socket
@@ -25,6 +26,7 @@ import pytest
 HERE = Path(__file__).parent / "moe-decode-bench"
 sys.path.insert(0, str(HERE))
 
+import moe_checkpoint as cp  # noqa: E402
 import moe_decode_bench as mdb  # noqa: E402
 import moe_fixture as fx  # noqa: E402
 import validate_receipt as vr  # noqa: E402
@@ -334,32 +336,68 @@ def test_checkpoint_scores_unforced_calls_including_failed_generations():
     assert all(c["violations"] for c in tools["cases"][1:])
 
 
-def test_checkpoint_measures_only_routed_expert_precision(tmp_path):
-    import moe_checkpoint as cp
+def test_checkpoint_load_binds_weights_config_and_parser(tmp_path, monkeypatch):
+    files = {"model.safetensors": b"weights", "config.json": b"{}"}
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    # A snapshot's identity must not depend on filesystem iteration order.
+    snapshot = SimpleNamespace(iterdir=lambda: (tmp_path / name for name in files))
+    hashes = {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
+    manifest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+    monkeypatch.setattr(cp, "MANIFEST_SHA256", manifest)
+    bank = SimpleNamespace(gate_proj=SimpleNamespace(bits=2), up_proj=SimpleNamespace(bits=2),
+                           down_proj=SimpleNamespace(bits=4))
+    block = SimpleNamespace(num_experts=256, top_k=8, switch_mlp=bank)
+    model = SimpleNamespace(layers=[SimpleNamespace(mlp=block)])
+    parser = SimpleNamespace(__module__=cp.PARSER)
+    tokenizer = SimpleNamespace(has_tool_calling=True, tool_parser=parser)
+    monkeypatch.setitem(sys.modules, "mlx_lm", SimpleNamespace(load=lambda _: (model, tokenizer)))
+    monkeypatch.setitem(sys.modules, "mlx_lm.utils",
+                        SimpleNamespace(get_total_parameters=lambda _: 122_111_522_304))
+    assert cp.load_checkpoint(snapshot)[2]["manifest_sha256"] == manifest
+    parser.__module__ = mdb.TOOL_PARSER
+    with pytest.raises(ValueError, match="parser"):
+        cp.load_checkpoint(snapshot)
+    (tmp_path / "model.safetensors").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="checkpoint must match"):
+        cp.load_checkpoint(snapshot)
 
+
+def test_checkpoint_measures_only_routed_expert_precision(tmp_path):
     q2, q4 = SimpleNamespace(bits=2), SimpleNamespace(bits=4)
     bank = SimpleNamespace(gate_proj=q2, up_proj=q2, down_proj=q4)
-    mlp = SimpleNamespace(num_experts=256, top_k=8, switch_mlp=bank, shared_expert=q4)
+    mlp = SimpleNamespace(num_experts=256, top_k=1, switch_mlp=bank, shared_expert=q4)
     model = SimpleNamespace(layers=[SimpleNamespace(mlp=mlp)])
-    identity = cp.identity(model, 122_000_000_000)
+    identity = cp.identity(model, 95_000_000_000)
     assert identity["expert_bank_bits"] == {"2": 2, "4": 1}
-    assert identity["experts"] == 256 and identity["top_k"] == 8
+    assert identity["experts"] == 256 and identity["top_k"] == 1
     with pytest.raises(ValueError, match="95B"):
         cp.identity(model, 35_000_000_000)
     bank.down_proj = q2
     with pytest.raises(ValueError, match="mixed"):
         cp.identity(model, 122_000_000_000)
     bank.down_proj = q4
-    mlp.top_k = mlp.num_experts
-    with pytest.raises(ValueError, match="sparse"):
-        cp.identity(model, 122_000_000_000)
+    for k in (0, mlp.num_experts):
+        mlp.top_k = k
+        with pytest.raises(ValueError, match="sparse"):
+            cp.identity(model, 122_000_000_000)
     with pytest.raises(ValueError, match="checkpoint"):
         cp.load_checkpoint(tmp_path)
 
 
-def test_checkpoint_grades_schema_and_requested_values():
-    import moe_checkpoint as cp
+@pytest.mark.parametrize("text", [
+    "<tool_call><function=x></function>",
+    "<tool_call><tool_call><function=x></function></tool_call>",
+    "<function=x></function></tool_call>",
+    "</tool_call><tool_call><function=x></function>",
+    "<tool_call><function=x><function=y></function></tool_call>",
+    "<tool_call><function=x></function></function></tool_call>",
+])
+def test_checkpoint_rejects_incomplete_or_multiple_calls(text):
+    assert cp.parse_call(text, lambda *_: pytest.fail("ambiguous call"), []) is None
 
+
+def test_checkpoint_grades_schema_and_requested_values():
     weather, timer, search, _ = fx.default_tool_cases()
     assert cp.violations({"name": timer.name, "arguments": {"seconds": True}}, timer)
     assert cp.violations({"name": weather.name, "arguments": {
@@ -582,6 +620,37 @@ def test_validator_cli_rejects_missing_and_broken_receipts(tmp_path):
 
 def _good_receipt():
     return vr._good_receipt()
+
+
+def test_checkpoint_gate_rejects_scripted_and_rescores_normalized_calls():
+    kw = dict(require_checkpoint=True, require_m_series=False,
+              min_tool_pass=0.0, min_decode_tok_s=0.0)
+    r = _good_receipt()
+    assert vr.validate(r, **kw)
+    r["fixture"] = {"kind": "sparse-moe-checkpoint", "model": cp.MODEL, "revision": cp.REVISION,
+                    "manifest_sha256": cp.MANIFEST_SHA256, "n_params": 122_111_522_304,
+                    "layers": 48, "experts": 256, "top_k": 8, "tool_max_tokens": 128,
+                    "expert_bank_bits": {"2": 113, "4": 31}}
+    cases = [{"tool": c.name, "call": {"name": c.name, "arguments": c.arguments},
+              "pass": True, "violations": [], "decode_tok_s": 10, "tokens": 20}
+             for c in fx.default_tool_cases()]
+    r["tool_calls"] = {"passed": 4, "total": 4, "parser": cp.PARSER, "cases": cases,
+                       "decoding": "greedy"}
+    assert vr.validate(r, **kw) == []
+    for key, value in [("n_params", 94_999_999_999), ("top_k", 256),
+                       ("expert_bank_bits", {"2": 144}), ("revision", "main")]:
+        assert vr.validate({**r, "fixture": {**r["fixture"], key: value}}, **kw)
+    for key, value in [("decoding", "scripted"), ("parser", mdb.TOOL_PARSER),
+                       ("cases", cases[:1])]:
+        assert vr.validate({**r, "tool_calls": {**r["tool_calls"], key: value}}, **kw)
+    cases[0]["call"] = None
+    assert vr.validate(r, **kw)
+    cases[0].update({"pass": False, "violations": cp.violations(None, fx.default_tool_cases()[0]),
+                     "tokens": 1, "decode_tok_s": None})
+    assert vr.validate(r, **kw)  # stale 4/4
+    r["tool_calls"]["passed"] = 3
+    r["tool_call_pass_rate"] = 0.75
+    assert vr.validate(r, **kw) == []
 
 
 def test_validator_gate_rules():
