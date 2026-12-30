@@ -1,0 +1,33 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "ab44c949eb5b008211feae51102b6b714b1044bab6ac677105cf4ee6af9875c0",
+  "spirv_sha256": "aea9ea83d5a83dc574fa898349f800a4ffa9d15222a844516188ad26d6360ef6",
+  "backend": "Vulkan on mesa-aurora 1:26.3.0_devel.20261201.234660.a47a8a6766b-1 (asahi), Apple M1 Max (G13C C0), subgroup 32",
+  "compile": "glslc -O --target-env=vulkan1.3 -DSDPA_DIM=64",
+  "capture": {
+    "shape": [4, 64],
+    "columns": [0, 1, 2, 3, 4, 5, 6, 7],
+    "order": "row major over 4 heads x 64",
+    "runs": 2,
+    "output_bytes": 512,
+    "first_sha256": "9c74f46b34f4bfddfcf3786bb09afd4183ed816478c4e18f132d8eb1fe11ef8b",
+    "second_sha256": "9c74f46b34f4bfddfcf3786bb09afd4183ed816478c4e18f132d8eb1fe11ef8b",
+    "reference_sha256": "9c74f46b34f4bfddfcf3786bb09afd4183ed816478c4e18f132d8eb1fe11ef8b"
+  },
+  "fixture": "sdpa_p2_abba probe (overlay/tests/omarchy/sdpa_p2_abba/sdpa_p2_abba.c) at 4 heads, 3 partial blocks, SDPA_DIM=64: per head, 3 f32 block maxima in [-1, 1], 3 f32 block sums in [0.5, 1.375), and 3 x 32 packed f16 partial pairs in [-4, 4) from deterministic xorshift64, identical across runs and shaders. Candidate is the head SPIR-V; reference is the merge-base SPIR-V dispatched on the same device with 0 mismatched outputs of 256. The same comparison is bit-identical at SDPA_DIM=128 and at block counts 1, 5, 33 and 37 (256 nonzero outputs).",
+  "observations": [
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "f16",
+      "reference": [1.5283203125, -1.3525390625, 0.1611328125, -2.455078125, -0.253662109375, -1.3857421875, 2.078125, 0.94775390625],
+      "candidate": [1.5283203125, -1.3525390625, 0.1611328125, -2.455078125, -0.253662109375, -1.3857421875, 2.078125, 0.94775390625]
+    },
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "f16",
+      "reference": [1.5283203125, -1.3525390625, 0.1611328125, -2.455078125, -0.253662109375, -1.3857421875, 2.078125, 0.94775390625],
+      "candidate": [1.5283203125, -1.3525390625, 0.1611328125, -2.455078125, -0.253662109375, -1.3857421875, 2.078125, 0.94775390625]
+    }
+  ]
+}
