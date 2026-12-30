@@ -61,8 +61,7 @@ VRAM and the rest in system memory, so the model fits and every layer's
 most-routed experts stay on the card. On an Apple GPU under Borealis there is
 one unified heap (31.14 GiB on a 64 GB M1 Max, `HK_SYSMEM`) and no pure
 device-local heap, so this placement does not apply there; see
-[ANY-GPU.md](ANY-GPU.md#expert-placement-on-unified-memory). Three commands,
-from a repository checkout:
+[ANY-GPU.md](ANY-GPU.md#expert-placement-on-unified-memory). From a repository checkout:
 
 ```bash
 # 1. Which experts are hot: run a prompt set and count router picks.
@@ -79,8 +78,9 @@ python3 scripts/moe_expert_banks.py plan "$MODEL" --hotness stats.json \
 mlx-omarchy scripts/moe_expert_banks.py materialize "$MODEL" --plan plan.json --out "$BANKED"
 
 # 4. Load it with the plan's environment.
-env $(python3 -c "import json,sys;d=json.load(open('plan.json'));print(' '.join(f'{k}={v}' for k,v in d['env'].items()))") \
-  mlx-omarchy -m mlx_lm.generate --model "$BANKED" --prompt "$PROMPT"
+MLX_OMARCHY_VRAM_WEIGHTS="$(realpath "$BANKED")" MLX_OMARCHY_HYBRID_OFFLOAD=1 \
+  MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES="$(python3 -c 'import json; print(json.load(open("plan.json"))["kv_reserve_bytes"])')" \
+  MLX_OMARCHY_VRAM_ACTIVATIONS=0 mlx-omarchy -m mlx_lm.generate --model "$BANKED" --prompt "$PROMPT"
 ```
 
 The banked copy holds the dense weights and the hot experts as `banks.vram`
@@ -92,6 +92,21 @@ fill after the hot banks. Bit-exact against the unbanked checkpoint on both deco
 prefill paths. `scripts/moe_expert_banks.py fixture OUT` writes a banked
 random-weight 95B-class `qwen3_moe` with a planted router for machines
 without a real checkpoint; see [ANY-GPU.md](ANY-GPU.md#expert-placement-on-unified-memory).
+
+For a materialized sparse checkpoint of at least 95 billion parameters larger
+than the card's VRAM, run the smoke test on the selected two-heap device:
+
+```bash
+mlx-omarchy scripts/moe_expert_placement_check.py "$BANKED" --smoke-95b \
+  --weights-log weights.log --out smoke.json 2>weights.log
+```
+
+The test uses `placement_plan.json`, maps activations into host RAM, and
+requires 128 generated tokens with Vulkan compute dispatches. It checks
+that the hot banks occupy VRAM and the cold banks occupy mapped RAM.
+`peak.rss_plus_vram_bytes` adds Linux peak RSS to all device-local weight
+allocations logged during the run and must be below `MemTotal`. The MLX
+peak already includes mapped weights and is reported separately.
 
 ## Parakeet
 

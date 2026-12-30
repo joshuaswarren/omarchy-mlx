@@ -33,14 +33,14 @@ banks with hot ones. ``mlx_lm.utils.load_model`` therefore evaluates the dense
 weights and every ``banks.vram`` tensor of a banked checkpoint before any
 ``banks.ram`` tensor is touched.
 
-Example (64 GB M1 Max, 23.66 GiB device-local heap):
+Example (Intel Arc Pro B60, 23.66 GiB device-local heap):
 
     python3 scripts/moe_expert_banks.py plan ~/.cache/model \\
         --hotness stats.json --device-local-heap-bytes 25400705024 --out plan.json
     python3 scripts/moe_expert_banks.py materialize ~/.cache/model \\
         --plan plan.json --out ~/.cache/model-vram-banks
-    env $(python3 -c "import json;print(' '.join(f'{k}={v}' for k,v in json.load(open('plan.json'))['env'].items()))") \\
-        mlx_lm.generate --model ~/.cache/model-vram-banks --prompt "..."
+    python3 scripts/moe_expert_placement_check.py ~/.cache/model-vram-banks \\
+        --smoke-95b --out smoke.json --weights-log weights.log 2>weights.log
 """
 
 from __future__ import annotations
@@ -67,6 +67,7 @@ from omarchy_mlx.moe_expert_placement import (  # noqa: E402
     dump_hotness,
     expert_bytes_per_layer,
     load_hotness,
+    placement_env,
     plan_from_checkpoint,
     switch_modules,
     uniform_hotness,
@@ -301,7 +302,9 @@ def cmd_materialize(args: argparse.Namespace) -> int:
     out.mkdir(parents=True, exist_ok=True)
     for extra in sorted(p for p in source.iterdir() if p.is_file() and not p.name.startswith("model")):
         shutil.copy2(extra, out / extra.name)
-    shutil.copy2(args.plan, out / "placement_plan.json")
+    doc["checkpoint"] = str(out.resolve())
+    doc["env"] = placement_env(out, doc["kv_reserve_bytes"])
+    (out / "placement_plan.json").write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
 
     config = mlx_lm_utils.load_config(source)
     # mlx-lm 0.32 exposes get_model_classes; 0.31.3 keeps it as _get_classes.

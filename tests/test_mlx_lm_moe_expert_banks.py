@@ -95,6 +95,10 @@ plan = plan_from_checkpoint(plain, hotness, device_local_heap_bytes=heap, activa
 assert all(plan.plan.layer(f"model.layers.{l}").vram_experts == (0, 1, 2, 3, 4, 5) for l in range(L)), plan.plan
 (plan_path := work / "plan.json").write_text(json.dumps(plan.to_json(plain)))
 assert banks.main(["materialize", str(plain), "--plan", str(plan_path), "--out", str(work / "banked")]) == 0
+saved = json.loads((work / "banked" / "placement_plan.json").read_text())
+assert saved["env"]["MLX_OMARCHY_VRAM_WEIGHTS"] == str((work / "banked").resolve())
+assert saved["env"]["MLX_OMARCHY_VRAM_ACTIVATIONS"] == "0"
+assert saved["kv_reserve_bytes"] == 1000
 index = json.loads((work / "banked" / "model.safetensors.index.json").read_text())["weight_map"]
 ram_shards = {index[n] for n in index if ".banks.ram." in n}
 assert ram_shards and all(".banks.ram." in n for n in index if index[n] in ram_shards), "a shard mixes banks"
@@ -161,13 +165,12 @@ for T in (1, 7, 31, 32, 200):
     toks = mx.random.randint(0, 128, (1, T))
     a = banked(toks); b = ref(toks)
     assert a.shape == b.shape and mx.array_equal(a, b), (T, float(mx.abs(a - b).max()))
-def greedy(m, n=8):
-    out = []
-    toks = [3]
-    for _ in range(n):
-        t = int(mx.argmax(m(mx.array([toks]))[0, -1]).item()); toks.append(t); out.append(t)
-    return out
-assert greedy(banked) == greedy(ref)
+from moe_expert_placement_check import _decode_ids
+from mlx_lm.utils import get_total_parameters
+
+assert get_total_parameters(banked) == get_total_parameters(ref)
+ids = _decode_ids(banked, [3], 128)
+assert len(ids) == 128 and ids == _decode_ids(ref, [3], 128)
 
 # 6. Profiling the banked model recovers the hot set of each layer.
 sys.path.insert(0, os.environ["BANKS_SCRIPTS"])

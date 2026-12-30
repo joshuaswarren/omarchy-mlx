@@ -566,6 +566,16 @@ def dump_hotness(
     Path(path).write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
 
 
+def placement_env(checkpoint: str | Path, kv_reserve_bytes: int) -> dict[str, str]:
+    """Keep mapped cold banks on the host even on cards with VRAM activations."""
+    return {
+        "MLX_OMARCHY_VRAM_WEIGHTS": str(Path(checkpoint).resolve()),
+        "MLX_OMARCHY_HYBRID_OFFLOAD": "1",
+        "MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES": str(kv_reserve_bytes),
+        "MLX_OMARCHY_VRAM_ACTIVATIONS": "0",
+    }
+
+
 @dataclass(frozen=True)
 class CheckpointPlan:
     plan: PlacementPlan
@@ -598,12 +608,7 @@ class CheckpointPlan:
         return reserve
 
     def env(self, checkpoint: str | Path) -> dict[str, str]:
-        """The environment the loader needs for this plan."""
-        return {
-            "MLX_OMARCHY_VRAM_WEIGHTS": str(Path(checkpoint).resolve()),
-            "MLX_OMARCHY_HYBRID_OFFLOAD": "1",
-            "MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES": str(self.kv_reserve_bytes),
-        }
+        return placement_env(checkpoint, self.kv_reserve_bytes)
 
     def to_json(self, checkpoint: str | Path | None = None) -> dict[str, Any]:
         doc = self.plan.to_json()
@@ -632,9 +637,8 @@ def plan_from_checkpoint(
 ) -> CheckpointPlan:
     """Plan a checkpoint against a hotness table and a device-local heap.
 
-    The VRAM budget is the heap minus the dense (non-expert) weights, the
-    backend's 64 MiB headroom and the activation reserve, so the dense
-    weights and the hot banks both fit VRAM with room to spare.
+    The dense allocation includes the two int32 routing vectors materialized
+    per switched projection. Already banked inputs store those vectors.
     """
     _check_int(device_local_heap_bytes, "device_local_heap_bytes")
     _check_int(activation_reserve_bytes, "activation_reserve_bytes")
@@ -654,6 +658,9 @@ def plan_from_checkpoint(
             f"unknown {sorted(set(hotness) - set(per_layer))[:3]}"
         )
     dense = dense_bytes(tensors, modules)
+    dense += 2 * num_experts * _DTYPES["I32"] * sum(
+        f"{module}.weight" in tensors for paths in modules.values() for module in paths
+    )
     expert_total = sum(num_experts * size for size in per_layer.values())
     budget = (
         device_local_heap_bytes - dense - WEIGHT_HEAP_HEADROOM_BYTES - activation_reserve_bytes

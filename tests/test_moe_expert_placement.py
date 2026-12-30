@@ -15,7 +15,6 @@ from pathlib import Path
 import pytest
 
 from omarchy_mlx.moe_expert_placement import (
-    DEFAULT_ACTIVATION_RESERVE_BYTES,
     RAM_BANK,
     STATS_SCHEMA,
     VRAM_BANK,
@@ -33,6 +32,8 @@ from omarchy_mlx.moe_expert_placement import (
     switch_modules,
     uniform_hotness,
 )
+
+from scripts import moe_expert_placement_check as check
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -250,7 +251,8 @@ class TestCheckpointDiscovery:
     def test_plan_from_checkpoint_budget_reserve_and_env(self, tmp_path):
         d = _checkpoint(tmp_path)
         per_layer_bytes = 3 * (16 * 2 * 4 + 2 * 16 * 2) * 8
-        dense = 2 * (8 * 16 * 2 + 16 * 4)
+        banked = _checkpoint(tmp_path, banked=True)
+        dense = sum(t.nbytes for n, t in checkpoint_tensors(banked).items() if ".banks." not in n)
         heap = dense + WEIGHT_HEAP_HEADROOM_BYTES + 1000 + per_layer_bytes
         result = plan_from_checkpoint(
             d, uniform_hotness(["model.layers.0", "model.layers.1"], 8),
@@ -260,7 +262,12 @@ class TestCheckpointDiscovery:
         # every layer half, so four experts of each layer take VRAM.
         assert result.plan.layers[0].vram_experts == (0, 1, 2, 3)
         assert result.plan.vram_bytes == per_layer_bytes
-        assert result.kv_reserve_bytes == 1000 + (per_layer_bytes - result.plan.vram_bytes)
+        assert result.dense_bytes == dense
+        assert result.kv_reserve_bytes == 1000
+        assert result == plan_from_checkpoint(
+            banked, uniform_hotness(["model.layers.0", "model.layers.1"], 8),
+            device_local_heap_bytes=heap, activation_reserve_bytes=1000,
+        )
         env = result.env(d)
         assert env["MLX_OMARCHY_HYBRID_OFFLOAD"] == "1"
         assert env["MLX_OMARCHY_VRAM_WEIGHTS"] == str(d.resolve())
@@ -291,6 +298,67 @@ class TestCheckpointDiscovery:
         (bad / "model.safetensors").write_bytes(b"\x01" * 3)
         with pytest.raises(ExpertPlacementError, match="short header"):
             checkpoint_tensors(bad)
+
+
+class TestSmoke95B:
+    sequence = [("embed.weight", 8), ("gate.banks.vram.weight", 32), ("gate.banks.ram.weight", 64)]
+    hot = ("[omarchy-weights] placement=device-local heap=0 bytes=8 mapped=0\n"
+           "[omarchy-weights] placement=staging heap=1 bytes=8 mapped=1\n"
+           "[omarchy-weights] placement=device-local heap=0 bytes=32 mapped=0\n")
+    mapped = "[omarchy-weights] placement=mapped copies=0\n"
+
+    def finish(self, *, rss=87, log=None, sequence=None, **fields):
+        result = {
+            "smoke_95b": True, "control": False, "parameters": 95_000_000_000,
+            "experts": 128, "experts_per_token": 8, "checkpoint_bytes": 104,
+            "device_info": {"device_local_memory": 48, "total_memory": 96},
+            "meminfo_start": {"MemTotal": 128, "MemAvailable": 112},
+            "after_load": {"mx_peak_memory": 104, "meminfo": {"MemAvailable": 40}},
+            "after_decode": {"mx_peak_memory": 110, "meminfo": {"MemAvailable": 39}},
+            "after_prefill": {"mx_peak_memory": 114, "meminfo": {"MemAvailable": 38}},
+            "decode": {"tokens": 128, "vk_compute_dispatches": 512},
+            **fields,
+        }
+        if failure := check._model_failure(result):
+            result.update(verdict="FAIL", fail_reason=failure)
+        else:
+            check._finish(result, sequence or self.sequence, self.hot + self.mapped if log is None else log, rss, 0)
+        return result
+
+    def test_peak_counts_card_allocations_once_and_excludes_staging_and_mapped_weights(self):
+        result = self.finish()
+        assert result["verdict"] == "PASS"
+        assert result["peak"]["vram_bytes"] == 40
+        assert result["peak"]["rss_plus_vram_bytes"] == 127
+
+    @pytest.mark.parametrize("case,reason", [
+        ({"rss": 88}, "strictly below"),
+        ({"rss": 89}, "strictly below"),
+        ({"rss": 0}, "invalid peak"),
+        ({"parameters": 94_999_999_999}, "95B"),
+        ({"experts_per_token": 128}, "sparse"),
+        ({"checkpoint_bytes": 48}, "exceed device-local"),
+        ({"device_info": {"total_memory": 48, "device_local_memory": 48}}, "host-visible heap"),
+        ({"device_info": {"simulated": 1}}, "simulated"),
+        ({"decode": {"tokens": 127, "vk_compute_dispatches": 512}}, "128 tokens"),
+        ({"decode": {"tokens": 128, "vk_compute_dispatches": 0}}, "Vulkan"),
+        ({"log": hot}, "mapped allocations"),
+        ({"log": mapped + hot}, "mapped allocations"),
+        ({"log": mapped}, "placement counts"),
+        ({"sequence": sequence[:2]}, "cold experts"),
+        ({"verdict": "FAIL", "fail_reason": "OOM"}, "OOM"),
+    ])
+    def test_negative_controls(self, case, reason):
+        result = self.finish(**case)
+        assert result["verdict"] == "FAIL"
+        assert reason in result["fail_reason"]
+
+    @pytest.mark.parametrize("args", [["--control"], ["--decode", "127"]])
+    def test_rejects_weaker_arms_before_loading(self, tmp_path, args, capsys):
+        with pytest.raises(SystemExit) as exc:
+            check.main([str(tmp_path), "--smoke-95b", "--weights-log", "weights.log", "--out", "result.json", *args])
+        assert exc.value.code == 2
+        assert "exactly 128 tokens" in capsys.readouterr().err
 
 
 class TestShardLayout:
@@ -338,7 +406,7 @@ class TestShardLayout:
 
 
 class TestFixture:
-    def test_fixture_layout_plan_and_planted_banks(self, tmp_path):
+    def test_fixture_layout_plan_and_planted_banks(self, tmp_path, capsys):
         module = _script()
         out = tmp_path / "fx"
         heap = _toy_heap(module, hot=6)
@@ -358,6 +426,10 @@ class TestFixture:
         shard_of = index["weight_map"]
         ram_shards = {shard_of[name] for name in sequence[first_ram:]}
         assert all(shard_of[name] not in ram_shards for name in sequence[:first_ram])
+        with pytest.raises(SystemExit) as exc:
+            check.main([str(out), "--smoke-95b", "--weights-log", "weights.log", "--out", "result.json"])
+        assert exc.value.code == 2
+        assert "not a generated fixture" in capsys.readouterr().err
         planted = json.loads((out / "planted_hot_experts.json").read_text())
         assert all(len(v) == 6 for v in planted.values())
         plan = json.loads((out / "plan.json").read_text())

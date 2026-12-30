@@ -70,12 +70,12 @@ The Vulkan backend owns these responsibilities:
   card share so the KV context is capped to the remaining space
 - [Expert-granular weight placement](ANY-GPU.md#expert-placement-on-unified-memory)
   for MoE checkpoints on a two-heap device (a discrete card with pure
-  device-local VRAM beside host-visible system memory): the backend's loads
-  are lazy and the fill runs at evaluation, so evaluation order is the
-  placement priority; a banked checkpoint (`scripts/moe_expert_banks.py`,
+  device-local VRAM beside host-visible system memory): a banked checkpoint
+  (`scripts/moe_expert_banks.py`,
   planned by `omarchy_mlx.moe_expert_placement`) stores every layer's hot
   experts as `banks.vram` tensors and the cold experts as `banks.ram`
-  tensors; the backend's loads are lazy and the fill runs at evaluation, so
+  tensors. The dense budget includes the two int32 routing vectors per
+  projection. The backend's loads are lazy and the fill runs at evaluation, so
   the patched loader evaluates the dense weights and every `banks.vram`
   tensor before any `banks.ram` tensor (evaluation order is the placement
   priority), and the hybrid KV reserve, set to the VRAM heap minus the dense
