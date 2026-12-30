@@ -1299,6 +1299,14 @@
 #include "sdpa_decode_split_q4_ms_p1_r2_bf16_hd256.h"
 #include "sdpa_decode_split_q4_ms_p1_r4_bf16_hd256.h"
 #include "sdpa_decode_split_q4_ms_p1_r8_bf16_hd256.h"
+#include "sdpa_decode_split_q4_ms_p1_r4_stage64_bf16_hd128.h"
+#include "sdpa_decode_split_q4_ms_p1_r4_stage128_bf16_hd128.h"
+#include "sdpa_decode_split_q4_ms_p1_r8_stage64_bf16_hd128.h"
+#include "sdpa_decode_split_q4_ms_p1_r8_stage128_bf16_hd128.h"
+#include "sdpa_decode_split_q4_ms_p1_r4_stage64_bf16_hd256.h"
+#include "sdpa_decode_split_q4_ms_p1_r4_stage128_bf16_hd256.h"
+#include "sdpa_decode_split_q4_ms_p1_r8_stage64_bf16_hd256.h"
+#include "sdpa_decode_split_q4_ms_p1_r8_stage128_bf16_hd256.h"
 #include "sdpa_decode_sealkv_q4_p1_r1_bf16_hd128.h"
 #include "sdpa_decode_sealkv_q4_p1_r2_bf16_hd128.h"
 #include "sdpa_decode_sealkv_q4_p1_r4_bf16_hd128.h"
@@ -2066,6 +2074,14 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::SdpaDecodeSplitQ4MsP1R2BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitQ4MsP1R4BF16Hd256:
     case ComputeKernel::SdpaDecodeSplitQ4MsP1R8BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R4Stage64BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R4Stage128BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R8Stage64BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R8Stage128BF16Hd128:
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R4Stage64BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R4Stage128BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R8Stage64BF16Hd256:
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R8Stage128BF16Hd256:
     case ComputeKernel::SdpaDecodeSealKvQ4P1R1BF16Hd128:
     case ComputeKernel::SdpaDecodeSealKvQ4P1R2BF16Hd128:
     case ComputeKernel::SdpaDecodeSealKvQ4P1R4BF16Hd128:
@@ -6062,6 +6078,30 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_split_q4_ms_p1_r4_bf16_hd256, sdpa_decode_split_q4_ms_p1_r4_bf16_hd256_size};
     case ComputeKernel::SdpaDecodeSplitQ4MsP1R8BF16Hd256:
       return {sdpa_decode_split_q4_ms_p1_r8_bf16_hd256, sdpa_decode_split_q4_ms_p1_r8_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R4Stage64BF16Hd128:
+      return {sdpa_decode_split_q4_ms_p1_r4_stage64_bf16_hd128,
+              sdpa_decode_split_q4_ms_p1_r4_stage64_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R4Stage128BF16Hd128:
+      return {sdpa_decode_split_q4_ms_p1_r4_stage128_bf16_hd128,
+              sdpa_decode_split_q4_ms_p1_r4_stage128_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R8Stage64BF16Hd128:
+      return {sdpa_decode_split_q4_ms_p1_r8_stage64_bf16_hd128,
+              sdpa_decode_split_q4_ms_p1_r8_stage64_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R8Stage128BF16Hd128:
+      return {sdpa_decode_split_q4_ms_p1_r8_stage128_bf16_hd128,
+              sdpa_decode_split_q4_ms_p1_r8_stage128_bf16_hd128_size};
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R4Stage64BF16Hd256:
+      return {sdpa_decode_split_q4_ms_p1_r4_stage64_bf16_hd256,
+              sdpa_decode_split_q4_ms_p1_r4_stage64_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R4Stage128BF16Hd256:
+      return {sdpa_decode_split_q4_ms_p1_r4_stage128_bf16_hd256,
+              sdpa_decode_split_q4_ms_p1_r4_stage128_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R8Stage64BF16Hd256:
+      return {sdpa_decode_split_q4_ms_p1_r8_stage64_bf16_hd256,
+              sdpa_decode_split_q4_ms_p1_r8_stage64_bf16_hd256_size};
+    case ComputeKernel::SdpaDecodeSplitQ4MsP1R8Stage128BF16Hd256:
+      return {sdpa_decode_split_q4_ms_p1_r8_stage128_bf16_hd256,
+              sdpa_decode_split_q4_ms_p1_r8_stage128_bf16_hd256_size};
     case ComputeKernel::SdpaDecodeSealKvQ4P1R1BF16Hd128:
       return {sdpa_decode_sealkv_q4_p1_r1_bf16_hd128, sdpa_decode_sealkv_q4_p1_r1_bf16_hd128_size};
     case ComputeKernel::SdpaDecodeSealKvQ4P1R2BF16Hd128:

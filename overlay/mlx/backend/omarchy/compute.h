@@ -3411,6 +3411,14 @@ enum class ComputeKernel : uint16_t {
   GatedDeltaProductWyPrepK64BF16,
   GatedDeltaProductWyScanK64BF16,
   GatedDeltaProductWyOutK64BF16,
+  SdpaDecodeSplitQ4MsP1R4Stage64BF16Hd128,
+  SdpaDecodeSplitQ4MsP1R4Stage128BF16Hd128,
+  SdpaDecodeSplitQ4MsP1R8Stage64BF16Hd128,
+  SdpaDecodeSplitQ4MsP1R8Stage128BF16Hd128,
+  SdpaDecodeSplitQ4MsP1R4Stage64BF16Hd256,
+  SdpaDecodeSplitQ4MsP1R4Stage128BF16Hd256,
+  SdpaDecodeSplitQ4MsP1R8Stage64BF16Hd256,
+  SdpaDecodeSplitQ4MsP1R8Stage128BF16Hd256,
   Count,
 };
 

@@ -45863,7 +45863,7 @@ void QuantizedSdpaDecode::eval_gpu(
         (omarchy::is_apple_driver_id(q8_caps.driver_id) ||
          q8_caps.driver_id == VK_DRIVER_ID_MESA_RADV) &&
         decode_path_override("MLX_OMARCHY_SDPA_KV8_STAGE64") != 0;
-    const omarchy::ComputeKernel p1_kernel = hd256
+    omarchy::ComputeKernel p1_kernel = hd256
         ? (bits_ == 4
                ? (q8_group == 1u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R1BF16Hd256
                   : q8_group == 2u ? omarchy::ComputeKernel::SdpaDecodeSplitQ4MsP1R2BF16Hd256
@@ -45885,6 +45885,29 @@ void QuantizedSdpaDecode::eval_gpu(
                   : q8_group == 3u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R3BF16Hd128
                   : q8_group == 4u ? omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R4BF16Hd128
                                    : omarchy::ComputeKernel::SdpaDecodeSplitQ8MsP1R8BF16Hd128));
+    if (bits_ == 4 && q_len == 1 && k_len >= 8192 && k_len <= 32768 &&
+        (q8_group == 4u || q8_group == 8u)) {
+      const char* env = std::getenv("MLX_OMARCHY_SDPA_KV4_STAGE");
+      const std::string_view stage = env ? env : "";
+      const uint32_t tile = stage == "64" ? 64u : stage == "128" ? 128u : 0u;
+      const uint32_t dim = hd256 ? 256u : 128u;
+      const uint32_t shared_bytes =
+          tile * dim / 2u + (q8_group * (128u + 2u * 4u) + 4u * dim) * sizeof(float);
+      if (tile != 0u && q8_caps.max_compute_shared_memory_size >= shared_bytes) {
+        using K = omarchy::ComputeKernel;
+        static constexpr K staged[2][2][2] = {
+            {{K::SdpaDecodeSplitQ4MsP1R4Stage64BF16Hd128,
+              K::SdpaDecodeSplitQ4MsP1R4Stage128BF16Hd128},
+             {K::SdpaDecodeSplitQ4MsP1R8Stage64BF16Hd128,
+              K::SdpaDecodeSplitQ4MsP1R8Stage128BF16Hd128}},
+            {{K::SdpaDecodeSplitQ4MsP1R4Stage64BF16Hd256,
+              K::SdpaDecodeSplitQ4MsP1R4Stage128BF16Hd256},
+             {K::SdpaDecodeSplitQ4MsP1R8Stage64BF16Hd256,
+              K::SdpaDecodeSplitQ4MsP1R8Stage128BF16Hd256}},
+        };
+        p1_kernel = staged[hd256][q8_group == 8u][tile == 128u];
+      }
+    }
     std::array<omarchy::ComputeBinding, 9> b1{
         binding(q),
         binding(kq),
