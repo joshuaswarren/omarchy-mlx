@@ -1,5 +1,10 @@
 # Lean 4 kernel proof receipt (2026-12-30, second refresh)
 
+On Vulkan attention PR #3106, this same live receipt directory holds a
+locally rebuilt Lean 4.35.0 transcript and digest record for the PR's
+updated `primitives.cpp`. The older receipt's README remains historical;
+only this directory contains a live receipt and build log.
+
 Tooling receipt, no runtime change and no speed claim. The first receipt went
 stale within a minute of landing: #3131 moved `overlay/mlx/backend/omarchy/device.h`
 just before #3141 merged, so every `coreglass-kernel-proof-receipts` check on
@@ -69,17 +74,17 @@ proven commit.
 
 ## Provenance
 
-Built 2026-12-30 on `worker-p1-2` (Linux x86_64) with the pinned toolchain
-`leanprover/lean4:v4.35.0` at omarchy-mlx commit
-`de2cd0167c59911a00baae296492e47da3b23e74`; coreglass pinned to
+Rebuilt 2026-12-30 on `zane-apple-macbookpro` (Linux aarch64) with the pinned
+toolchain `leanprover/lean4:v4.35.0` at omarchy-mlx commit
+`b4e69ea9a65bbe0f5dfb4e006c50cb4d88b5b86b`; coreglass pinned to
 `945c2ea542bfe1e6d2eb7935bab711382cc64553`, the same ref the
 `coreglass-spec-gate` job uses. `lake build` summary:
 
 ```
-✔ [2/9] Built Replay (15s)
-✔ [4/9] Built Dispatch (15s)
-✔ [6/9] Built SchurEulerWy (16s)
-✔ [8/9] Built Barrier (173s)
+✔ [2/9] Built Replay (533ms)
+✔ [4/9] Built Dispatch (619ms)
+✔ [6/9] Built SchurEulerWy (622ms)
+✔ [8/9] Built Barrier (3.5s)
 Build completed successfully (9 jobs).
 ```
 

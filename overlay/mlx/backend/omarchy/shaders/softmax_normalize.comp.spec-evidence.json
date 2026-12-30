@@ -1,0 +1,33 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "03f013fa36ab13ff4ebe12e4118ad87a5c22fb5a01b25e4607018a142df97fef",
+  "spirv_sha256": "8fbbbf1f988a70960f5c6058cf8a45a32591e07531317fbe389c724cbd91822c",
+  "backend": "Vulkan on Mesa 26.3.1 llvmpipe, LLVM 23.1.5, CPU, subgroup 4",
+  "compile": "glslc --target-env=vulkan1.3 -O",
+  "capture": {
+    "shape": [4, 8193],
+    "columns": [0, 1, 2, 4095, 4096, 8190, 8191, 8192],
+    "order": "row major",
+    "runs": 2,
+    "output_bytes": 131088,
+    "first_sha256": "4cfe9c23d2018043ec54543607fc7ea5f012a8f94eb9fc9b09e20a4816acaf42",
+    "second_sha256": "4cfe9c23d2018043ec54543607fc7ea5f012a8f94eb9fc9b09e20a4816acaf42",
+    "reference_sha256": "4cfe9c23d2018043ec54543607fc7ea5f012a8f94eb9fc9b09e20a4816acaf42"
+  },
+  "fixture": "Masked attention, flags=2. Scores are -inf except 0 at both ends of row 1, -10000 at the middle column of row 2, and -0x1.fep127 at columns 0,2,n-2,n-1 of row 3. Row 0 returns zero. Other visible entries have weight 1/2, 1 and 1/4 respectively. The row (max,sum) pairs are (-inf,0),(0,2),(-10000,1),(-0x1.fep127,4).",
+  "observations": [
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "f32",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1, 0, 0, 0, 0.25, 0, 0.25, 0, 0, 0, 0.25, 0.25],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1, 0, 0, 0, 0.25, 0, 0.25, 0, 0, 0, 0.25, 0.25]
+    },
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "f32",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1, 0, 0, 0, 0.25, 0, 0.25, 0, 0, 0, 0.25, 0.25],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1, 0, 0, 0, 0.25, 0, 0.25, 0, 0, 0, 0.25, 0.25]
+    }
+  ]
+}

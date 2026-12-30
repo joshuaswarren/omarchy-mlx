@@ -1,0 +1,90 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "8dbdd3df6f2cc361bb089c00a1b8efff1c524bea4e47077d3d2fae33d2707f38",
+  "backend": "Vulkan on Mesa 26.3.1 llvmpipe, LLVM 23.1.5, CPU, private build with 32-lane compute subgroups",
+  "driver_sha256": "0d7631ec7d6a577879a547901dd6a8c21ef5e881741e3bbd29df594b92ed1871",
+  "fixture": "Attention (flags=2), 512 rows of width 64. Repeat these four rows 128 times. All scores -inf. All scores -0x1.fep127 (-65504 for f16). Only columns 0 and 63 zero. Only column 1 zero. Unspecified scores are -inf. Compare to scalar FP64 softmax rounded to output dtype, with zeros on empty rows.",
+  "captures": [
+    {
+      "dtype": "bf16",
+      "spirv_sha256": "f8f20fb2ca9f0c46cee84a98332962e1b14873bf3eb905eed145947ecc32fafc",
+      "compile": "glslc -O --target-env=vulkan1.3 -DUSE_BF16=1",
+      "shape": [512, 64],
+      "rows": [0, 1, 2, 3],
+      "columns": [0, 1, 2, 30, 31, 32, 62, 63],
+      "order": "row major",
+      "runs": 2,
+      "output_bytes": 65536,
+      "first_sha256": "7f80c3cba5146bd826c82d909145874505bfc31da420fe7b234cdba2cf5fa05f",
+      "second_sha256": "7f80c3cba5146bd826c82d909145874505bfc31da420fe7b234cdba2cf5fa05f",
+      "reference_sha256": "7f80c3cba5146bd826c82d909145874505bfc31da420fe7b234cdba2cf5fa05f"
+    },
+    {
+      "dtype": "f16",
+      "spirv_sha256": "1a502f32e552e42d7425fde45376c6879db48442ae2ad2cc6ab25e60942c0eb4",
+      "compile": "glslc -O --target-env=vulkan1.3 -DUSE_FP16=1",
+      "shape": [512, 64],
+      "rows": [0, 1, 2, 3],
+      "columns": [0, 1, 2, 30, 31, 32, 62, 63],
+      "order": "row major",
+      "runs": 2,
+      "output_bytes": 65536,
+      "first_sha256": "bd45f0205b3ebe1b3d90fb960e36f37d41ff9bcaf171d9be0e82f2ca69ec2ac3",
+      "second_sha256": "bd45f0205b3ebe1b3d90fb960e36f37d41ff9bcaf171d9be0e82f2ca69ec2ac3",
+      "reference_sha256": "bd45f0205b3ebe1b3d90fb960e36f37d41ff9bcaf171d9be0e82f2ca69ec2ac3"
+    },
+    {
+      "dtype": "f32",
+      "spirv_sha256": "c18b1cf41bca41bbcae16ac9b61c8fca08827dabf741610319345519812bce2c",
+      "compile": "glslc -O --target-env=vulkan1.3",
+      "shape": [512, 64],
+      "rows": [0, 1, 2, 3],
+      "columns": [0, 1, 2, 30, 31, 32, 62, 63],
+      "order": "row major",
+      "runs": 2,
+      "output_bytes": 131072,
+      "first_sha256": "c32e9706d82db6e91b182fbb551db19fbaf4622fc050cace7368371340c2d156",
+      "second_sha256": "c32e9706d82db6e91b182fbb551db19fbaf4622fc050cace7368371340c2d156",
+      "reference_sha256": "c32e9706d82db6e91b182fbb551db19fbaf4622fc050cace7368371340c2d156"
+    }
+  ],
+  "observations": [
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "bf16",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0]
+    },
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "bf16",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0]
+    },
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "f16",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0]
+    },
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "f16",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0]
+    },
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "f32",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0]
+    },
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "f32",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.015625, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 1, 0, 0, 0, 0, 0, 0]
+    }
+  ]
+}

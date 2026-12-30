@@ -1,8 +1,8 @@
 {
  "schema": "omarchy/lean-proof-receipt/v1",
  "date": "2026-12-30",
- "host": "worker-j5",
- "proof_commit": "b8705eb1cf3b43c832eac37e054a1025a481b7b6",
+ "host": "zane-apple-macbookpro",
+ "proof_commit": "b4e69ea9a65bbe0f5dfb4e006c50cb4d88b5b86b",
  "coreglass_ref": "945c2ea542bfe1e6d2eb7935bab711382cc64553",
  "toolchain": "leanprover/lean4:v4.35.0",
  "lake_build": {
@@ -46,7 +46,7 @@
   },
   {
    "path": "overlay/mlx/backend/omarchy/primitives.cpp",
-   "sha256": "1025d33285e3865903130e432ff4766612522479d566408ffc66935e10d8c2c5"
+   "sha256": "79234d03fa7f15fb519c6a148fb3d5a935d736b80b1a45d6a578237f17e40fa6"
   },
   {
    "path": "overlay/mlx/backend/omarchy/qmm_prefill_select.h",
