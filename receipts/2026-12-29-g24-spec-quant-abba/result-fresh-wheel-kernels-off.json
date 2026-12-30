@@ -73,7 +73,7 @@
   "warmup_runs_per_arm": 1
  },
  "environment": {
-  "boot_id": "c554f3b6-1c8e-4eff-898e-957d4f617029",
+  "boot_id": "<boot-1>",
   "device": {
    "api_version": "1.4.363",
    "device_name": "Apple M1 Max (G13C C0)",
@@ -85,7 +85,7 @@
   "dflash2_kernels_enabled": false,
   "dflash2_py_sha256": "f79a853a26bcf3e94c93802437f8465e0820ee6e32e8afd5d49063ee7e8b5472",
   "generate_py_sha256": "19e22db58a5b6cb8ef8fd5ef998484941db760354b69cc738efce3612f38e112",
-  "host": "jw16-linux",
+  "host": "<host>",
   "kernel": "7.3.0-6-2-egpu-ARCH",
   "loadavg": [
    2.8359375,

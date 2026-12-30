@@ -1,11 +1,5 @@
-## pre 20261229T145612Z host=jw16-linux kernel=7.3.0-6-2-egpu-ARCH boot=c554f3b6-1c8e-4eff-898e-957d4f617029 load=5.49 6.99 5.73 MLX_OMARCHY_DFLASH2_KERNELS=unset venv=venv-f out=g24-spec-quant-fresh cycles=5 tokens=128
-## competing (top cpu)
-%CPU %MEM COMMAND         COMMAND
-95.2  2.6 python          /home/joshuawarren/scratch/wH4-rsi/venv/bin/python -u /home/joshuawarren/scratch/wH4-rsi/run_jw16_rsi.py --endpoint http://127.0.0.1:1
-45.3 14.7 llama-server    /home/joshuawarren/src/llama.cpp/build-vk-r13/bin/llama-server -m /mnt/offload/models/selfforge-30b-dense-gen7/SelfForge-30B-Dense-Gen
-11.1  0.0 bash            bash -s /tmp/m1-gpu-b60.lock /tmp/m1-gpu-b60-queue enu jw16-ane.queue
- 2.5  0.1 wireplumber     /usr/bin/wireplumber
- 1.0  0.2 darkhorse-daemo /usr/bin/python /usr/bin/darkhorse-daemon --answer-unit wayland-wm@hyprland.desktop.service
+## pre 20261229T145612Z host=<host> kernel=7.3.0-6-2-egpu-ARCH boot=<boot-1> load=5.49 6.99 5.73 MLX_OMARCHY_DFLASH2_KERNELS=unset venv=venv-f out=g24-spec-quant-fresh cycles=5 tokens=128
+## competing: 5 sampled processes (command lines redacted)
 ## thermal_before
 macsmc-battery 35000
 cpu-e0-thermal 74151
@@ -57,5 +51,5 @@ cpu-p04-thermal 80488
 cpu-p10-thermal 78200
 cpu-p11-thermal 79581
 cpu-p12-thermal 72347
-## result sha256
-4f3418258fdb3433964396c8e73e67902d0138c01e8b255dcbb2c6700657a3c6  /home/joshuawarren/g24-047e20b0/g24-spec-quant-fresh.json
+## redacted result sha256
+8392cfbb2ad3cb1ea1283c594e9f66b44546fe7fcff84759e49c7711b6baa3f2  result-fresh-wheel-kernels-on.json

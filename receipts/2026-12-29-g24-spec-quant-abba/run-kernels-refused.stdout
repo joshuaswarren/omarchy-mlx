@@ -1,11 +1,5 @@
-## pre 20261229T144009Z host=jw16-linux kernel=7.3.0-6-2-egpu-ARCH boot=c554f3b6-1c8e-4eff-898e-957d4f617029 load=2.82 3.19 2.96
-## competing (top cpu)
-%CPU %MEM COMMAND         COMMAND
-95.8  2.6 python          /home/joshuawarren/scratch/wH4-rsi/venv/bin/python -u /home/joshuawarren/scratch/wH4-rsi/run_jw16_rsi.py --endpoint http://127.0.0.1:1
-45.4 14.9 llama-server    /home/joshuawarren/src/llama.cpp/build-vk-r13/bin/llama-server -m /mnt/offload/models/selfforge-30b-dense-gen7/SelfForge-30B-Dense-Gen
-13.0  0.0 bash            bash -s /tmp/m1-gpu-5060.lock /tmp/m1-gpu-5060-queue enu jw16-ane.queue
-11.2  0.0 bash            bash -s /tmp/m1-gpu.lock /tmp/m1-gpu-queue enu jw16-ane.queue
- 2.5  0.1 wireplumber     /usr/bin/wireplumber
+## pre 20261229T144009Z host=<host> kernel=7.3.0-6-2-egpu-ARCH boot=<boot-1> load=2.82 3.19 2.96
+## competing: 5 sampled processes (command lines redacted)
 ## thermal_before
 macsmc-battery 34000
 cpu-e0-thermal 69729
@@ -22,23 +16,23 @@ cpu-p12-thermal 66597
 ## run_begin 20261229T144009Z
 provenance: mlx-omarchy 0.32.4.dev202611221646+60ed498 mx=0.32.4.dev202611221646+60ed498 verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:615f0eb19f8f7d17 libmlx.so=sha256:a5eb3d78b29089d9
 Traceback (most recent call last):
-  File "/home/joshuawarren/g24-047e20b0/repo/scripts/spec_quant_abba.py", line 407, in <module>
+  File "<work>/repo/scripts/spec_quant_abba.py", line 407, in <module>
     sys.exit(main())
              ~~~~^^
-  File "/home/joshuawarren/g24-047e20b0/repo/scripts/spec_quant_abba.py", line 403, in main
+  File "<work>/repo/scripts/spec_quant_abba.py", line 403, in main
     return benchmark(args)
-  File "/home/joshuawarren/g24-047e20b0/repo/scripts/spec_quant_abba.py", line 317, in benchmark
+  File "<work>/repo/scripts/spec_quant_abba.py", line 317, in benchmark
     _, generated = leg("B")
                    ~~~^^^^^
-  File "/home/joshuawarren/g24-047e20b0/repo/scripts/spec_quant_abba.py", line 310, in leg
+  File "<work>/repo/scripts/spec_quant_abba.py", line 310, in leg
     tokens, tok_s, from_draft = decode(stream_generate, model, tokenizer, args.tokens, **extra)
                                 ~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-  File "/home/joshuawarren/g24-047e20b0/repo/scripts/spec_quant_abba.py", line 251, in decode
+  File "<work>/repo/scripts/spec_quant_abba.py", line 251, in decode
     rows = list(stream_generate(model, tokenizer, mx.array(PROMPT), max_tokens=max_tokens, **spec))
-  File "/home/joshuawarren/g24-047e20b0/venv-q/lib/python3.14/site-packages/mlx_lm/generate.py", line 1651, in stream_generate
+  File "<work>/venv-q/lib/python3.14/site-packages/mlx_lm/generate.py", line 1651, in stream_generate
     for n, (token, logprobs, from_draft) in enumerate(token_generator):
                                             ~~~~~~~~~^^^^^^^^^^^^^^^^^
-  File "/home/joshuawarren/g24-047e20b0/venv-q/lib/python3.14/site-packages/mlx_lm/models/inkling2/dflash2.py", line 1334, in dflash2_generate_step
+  File "<work>/venv-q/lib/python3.14/site-packages/mlx_lm/models/inkling2/dflash2.py", line 1334, in dflash2_generate_step
     mx.async_eval(da)
     ~~~~~~~~~~~~~^^^^
 RuntimeError: [omarchy] fast::CustomKernel MSL subset: runtime shader compilation failed: /tmp/mlx-omarchy-custom-Dc5WOz.comp:6: warning: '#define' : names containing consecutive underscores are reserved: __FAST_MATH__

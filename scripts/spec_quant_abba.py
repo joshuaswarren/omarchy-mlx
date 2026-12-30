@@ -2,25 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """G24: BF16 plain decode (A) against the combined path (B) in matched ABBA legs.
 
-B is the same target with mixed-precision layerwise weights, decoded by ONE
-``stream_generate`` call that carries the DFlash2 drafter, its draft shortlist
-and prompt-copy proposals -- the construction ``exercise_g24`` pins in
-tests/test_maya_generation.py. Speculative decode is greedy-exact, so any
-parity loss against A's reference is quantization loss.
+A is plain greedy decode. B uses the same weights with layerwise 4/8-bit
+quantization. One stream_generate call verifies DFlash2 suffix proposals
+from a prompt-fitted Markov model, with prompt copy and the neural DFlash2
+block for short tails. Both arms use the same MLX build and token budget.
 
-Arms share weights (one seed), prompt, ``--tokens`` and the decode API, so
-drift lands on both arms. tok/s is ``--tokens`` over wall time between
-``mx.synchronize()`` calls, prompt included. Parity: the free-running prefix
-before B first diverges from A's reference, teacher-forced greedy top-1
-agreement and mean logit cosine over the reference (A's own teacher-forced
-agreement is the ceiling).
+tok/s counts only tokens AFTER the first, through generation stream drain.
+Each leg records time to first token separately. The random-init micro
+Inkling-2 fixture exercises the decode path, not a trained serving model.
 
-shortcut: the target is the micro random-init Inkling-2 from
-tests/test_mlx_lm_inkling2_load.py (hidden 64, vocab 128), because no public
-BF16 Inkling-2-Mini checkpoint exists; its rates are harness evidence, not a
-serving rate. Upgrade to a real BF16 checkpoint when one is published.
-
-Leg order and bootstrap CIs come from mixed_precision_abba.py.
+Run from a checkout with patched mlx-lm and the test dependencies:
+    python3 scripts/spec_quant_abba.py --cycles 5 --tokens 128 --out result.json
+    python3 scripts/spec_quant_abba.py --self-test
 """
 
 import argparse
@@ -46,7 +39,9 @@ from mixed_precision_abba import (
     leg_plan,
 )
 
-SCHEMA = "spec-quant-abba/1"
+from omarchy_mlx.dflash2_suffix import DRAFT_MIN, MarkovSuffixModel, attach_suffix_model
+
+SCHEMA = "spec-quant-abba/2"
 PROMPT = [1, 2, 3, 4, 5, 6, 7]
 DRAFT_VOCAB = 32
 
@@ -123,7 +118,7 @@ def environment():
 
     env = {
         "utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "host": platform.node(), "kernel": platform.release(),
+        "kernel": platform.release(),
         "python": platform.python_version(), "loadavg": list(os.getloadavg()),
         "mlx": mx.__version__, "mlx_lm": importlib.metadata.version("mlx-lm"),
         "generate_py_sha256": sha256_file(Path(mlx_lm.__file__).with_name("generate.py")),
@@ -136,13 +131,14 @@ def environment():
         info = mx.device_info(device)
         env["device"].update(
             {k: info.get(k) for k in ("device_name", "driver_info", "api_version", "total_memory", "gpu_cores")})
-    try:
-        env["boot_id"] = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-    except OSError:
-        env["boot_id"] = "not captured"
 
-    from mlx_provenance import installed_provenance, provenance_line
-    prov = installed_provenance()
+    from mlx_provenance import installed_provenance, native_provenance, provenance_line
+    if platform.system() == "Darwin":
+        prov = native_provenance()
+    elif device.type.name.lower() == "cpu" and os.environ.get("MLX_TEST_UPSTREAM_CPU") == "1":
+        prov = native_provenance(upstream_cpu=True)
+    else:
+        prov = installed_provenance()
     env["provenance"] = {
         "verified": prov["verified"], "dist_version": prov["dist_version"],
         "line": provenance_line(prov),
@@ -150,8 +146,8 @@ def environment():
     return env, prov
 
 
-def build_target(seed):
-    """A fresh BF16 micro Inkling-2 target; identical weights for an identical seed."""
+def build_target(seed, dtype):
+    """A fresh micro Inkling-2 target; identical weights for an identical seed."""
     import mlx.core as mx
     from mlx_lm.models.inkling2 import Model
 
@@ -159,6 +155,7 @@ def build_target(seed):
 
     mx.random.seed(seed)
     target = Model(micro_model_args())
+    target.set_dtype(dtype)
     target.eval()
     return target
 
@@ -201,6 +198,7 @@ def build_drafter(target, work):
     text = target.args.text
     cfg = dflash2_config(text.hidden_size, text.vocab_size)
     dmodel = Inkling2DFlash2(_normalize_dflash2_config(cfg))
+    dmodel.set_dtype(target.lm_head.scales.dtype)
     dweights = {k.removesuffix(".weight") if "codebook" in k else k: v
                 for k, v in tree_flatten(dmodel.parameters())}
     mx.save_safetensors(str(work / "model.safetensors"), dweights)
@@ -243,18 +241,27 @@ def count_draft_calls(draft):
     return calls
 
 
-def decode(stream_generate, model, tokenizer, max_tokens, **spec):
-    """One decode invocation: its tokens, synchronized tok/s and drafted-token count."""
-    import mlx.core as mx
-
-    mx.synchronize()
+def time_decode(rows, max_tokens, synchronize):
+    """Time a single lazy stream, excluding prompt processing and token one."""
+    synchronize()
     start = time.perf_counter()
-    rows = list(stream_generate(model, tokenizer, mx.array(PROMPT), max_tokens=max_tokens, **spec))
-    mx.synchronize()
-    elapsed = time.perf_counter() - start
-    return ([int(row.token) for row in rows],
-            len(rows) / elapsed,
-            sum(bool(getattr(row, "from_draft", False)) for row in rows))
+    first = next(rows, None)
+    first_at = time.perf_counter()
+    tail = list(rows)
+    synchronize()
+    elapsed = time.perf_counter() - first_at
+    if first is None or len(tail) != max_tokens - 1:
+        raise ValueError(f"incomplete decode: expected {max_tokens} tokens")
+    if elapsed <= 0:
+        raise ValueError("nonpositive decode duration")
+    return {
+        "tokens": max_tokens,
+        "ttft_s": first_at - start,
+        "decode_tokens": len(tail),
+        "decode_s": elapsed,
+        "tok_s": len(tail) / elapsed,
+        "tokens_from_draft": sum(bool(row.from_draft) for row in tail),
+    }, [int(first.token)] + [int(row.token) for row in tail]
 
 
 def parity(target_a, target_b, reference, generated):
@@ -281,63 +288,88 @@ def parity(target_a, target_b, reference, generated):
 
 def benchmark(args):
     env, prov = environment()
-    if prov["verified"] not in ("match", "no-metadata"):
+    print(env["provenance"]["line"])
+    if prov["verified"] != "match":
         print(f"REFUSING TO EMIT NUMBERS: provenance is {prov['verified']}: {prov.get('mismatch')}",
               file=sys.stderr)
         return 3
-    print(env["provenance"]["line"])
+    if os.environ.get("MLX_OMARCHY_PROMPT_LOOKUP", "") not in ("", "0"):
+        print("Unset MLX_OMARCHY_PROMPT_LOOKUP for the plain baseline", file=sys.stderr)
+        return 3
 
+    import mlx.core as mx
     from mlx import nn
-    from mlx_lm.generate import stream_generate
+    from mlx_lm.generate import generation_stream, stream_generate
     from mlx_lm.tokenizer_utils import TokenizerWrapper
 
-    target_a = build_target(args.seed)
-    target_b = build_target(args.seed)
+    # Upstream CPU GatherMM only implements float32. This explicit CI mode
+    # exercises the full loop but cannot produce a GPU benchmark result.
+    smoke = mx.default_device().type == mx.cpu
+    if smoke and os.environ.get("MLX_TEST_UPSTREAM_CPU") != "1":
+        print("GPU required (MLX_TEST_UPSTREAM_CPU=1 is for CI only)", file=sys.stderr)
+        return 3
+    dtype = mx.float32 if smoke else mx.bfloat16
+    target_a = build_target(args.seed, dtype)
+    target_b = build_target(args.seed, dtype)
     if not same_weights(target_a, target_b):
         print("REFUSING TO EMIT NUMBERS: the two arms did not build identical weights", file=sys.stderr)
         return 3
     nn.quantize(target_b, class_predicate=make_mixed_predicate(nn))
+    layerwise = layerwise_summary(target_b)
+    if layerwise["bits"] != [4, 8] or layerwise["lm_head_bits"] != 8:
+        print(f"Unexpected layerwise quantization: {layerwise}", file=sys.stderr)
+        return 3
     tokenizer = make_tokenizer(TokenizerWrapper)
+    prompt = mx.array(PROMPT)
     text = target_a.args.text
 
     with tempfile.TemporaryDirectory() as tmp:
         draft, draft_vocab = build_drafter(target_b, Path(tmp))
+        suffix = MarkovSuffixModel().fit(PROMPT)
+        attach_suffix_model(draft, suffix)
         calls = count_draft_calls(draft)
         spec = {"draft_model": draft, "draft_vocab": draft_vocab, "prompt_copy": True, "gate": False}
 
         def leg(arm):
-            calls[0] = 0
+            suffix.calls = calls[0] = 0
             model, extra = (target_a, {}) if arm == "A" else (target_b, spec)
-            tokens, tok_s, from_draft = decode(stream_generate, model, tokenizer, args.tokens, **extra)
-            return {"arm": arm, "tok_s": tok_s, "tokens": len(tokens),
-                    "draft_calls": calls[0], "tokens_from_draft": from_draft}, tokens
+            rows = stream_generate(model, tokenizer, prompt, max_tokens=args.tokens, **extra)
+            row, tokens = time_decode(rows, args.tokens, lambda: mx.synchronize(generation_stream))
+            row.update(arm=arm, suffix_calls=suffix.calls, neural_calls=calls[0])
+            if arm == "B" and not suffix.calls:
+                raise RuntimeError("B did not run DFlash2 suffix drafting")
+            if arm == "A" and (suffix.calls or calls[0] or row["tokens_from_draft"]):
+                raise RuntimeError("A unexpectedly drafted tokens")
+            return row, tokens
 
         reference = None
         for _ in range(args.warmup):  # untimed; A's run is the BF16 reference
             _, reference = leg("A")
             _, generated = leg("B")
         scores = parity(target_a, target_b, reference, generated)
+        mx.synchronize()
         legs = []
         for index, arm in enumerate(leg_plan(args.cycles)):
             row, _ = leg(arm)
             row["index"] = index
             legs.append(row)
-            print(f"leg {index:2d} {arm} {row['tok_s']:.2f} tok/s draft_calls={row['draft_calls']}")
+            print(f"leg {index:2d} {arm} {row['tok_s']:.2f} decode tok/s suffix_calls={row['suffix_calls']}")
 
     result = {
         "schema": SCHEMA,
-        "measurement": "end-to-end greedy decode of a micro random-init Inkling-2 target, prompt included; "
-                       "harness evidence, not a serving rate",
+        "measurement": "micro Inkling-2 decode tok/s: (tokens - 1) / seconds after first token",
         "environment": env,
         "config": {
             "prompt": PROMPT, "max_tokens": args.tokens, "cycles": args.cycles,
             "warmup_runs_per_arm": args.warmup, "bootstrap_iterations": args.bootstrap, "seed": args.seed,
             "target": {"hidden_size": text.hidden_size, "num_hidden_layers": text.num_hidden_layers,
-                       "vocab_size": text.vocab_size, "init": f"random, mx.random.seed({args.seed})"},
-            "layerwise": layerwise_summary(target_b),
+                       "vocab_size": text.vocab_size, "init": f"random, mx.random.seed({args.seed})",
+                       "weight_dtype": str(target_a.lm_head.weight.dtype)},
+            "layerwise": layerwise,
             "draft": {"config": dflash2_config(text.hidden_size, text.vocab_size), "vocab": DRAFT_VOCAB,
+                      "suffix_model": "MarkovSuffixModel(order=2).fit(prompt)",
                       "load": "load_dflash2 defaults (quant_bits=8, group_size=64)"},
-            "arm_A": "stream_generate(bf16_target, prompt, max_tokens)",
+            "arm_A": "stream_generate(plain_target, prompt, max_tokens)",
             "arm_B": "stream_generate(layerwise_target, prompt, draft_model=dflash2, draft_vocab, "
                      "prompt_copy=True, gate=False, max_tokens)",
         },
@@ -346,15 +378,10 @@ def benchmark(args):
         "parity": scores,
     }
     bad = list(nonfinite_paths(result))
-    drafted = all(leg_["draft_calls"] > 0 for leg_ in legs if leg_["arm"] == "B")
-    plain = all(leg_["draft_calls"] == 0 for leg_ in legs if leg_["arm"] == "A")
-    result["valid_for_comparison"] = not bad and drafted and plain
     if bad:
         print(f"REFUSING TO EMIT NUMBERS: non-finite values at {bad}", file=sys.stderr)
         return 2
-    if not drafted:
-        print("REFUSING TO EMIT NUMBERS: the drafter never proposed inside B's decode", file=sys.stderr)
-        return 2
+    result["valid_for_comparison"] = not smoke
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
     print("parity: " + json.dumps(scores, sort_keys=True))
@@ -397,8 +424,8 @@ def main():
         return 0
     if args.out is None:
         parser.error("--out is required")
-    if args.cycles < 1 or args.tokens < 2 or args.warmup < 1:
-        parser.error("--cycles >= 1, --tokens >= 2 and --warmup >= 1 are required")
+    if args.cycles < 1 or args.tokens < 1 + DRAFT_MIN or args.warmup < 1:
+        parser.error(f"--cycles >= 1, --tokens >= {1 + DRAFT_MIN} and --warmup >= 1 are required")
     if args.bootstrap < 100:
         parser.error("--bootstrap must be at least 100")
     return benchmark(args)
