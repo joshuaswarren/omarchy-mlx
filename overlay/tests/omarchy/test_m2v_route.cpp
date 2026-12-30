@@ -418,6 +418,47 @@ TEST_CASE("dispatch validation") {
     CHECK(validate_dispatch(parse_reflection(unknown), 2, {256, 1, 1}, false)
               .find("NotARealCap") != std::string::npos);
   }
+  SUBCASE("atomic float add needs both storage-class feature bits") {
+    using mlx::core::omarchy::m2v::M2vDeviceFeatures;
+    auto doc = std::string(storage_only);
+    doc.replace(
+        doc.find("\"name\": \"k\","), 12,
+        "\"name\": \"k\", \"capabilities\": [\"AtomicFloat32AddEXT\"],");
+    const auto reflection = parse_reflection(doc);
+    // No bits: refused, naming the capability.
+    CHECK(validate_dispatch(reflection, 2, {256, 1, 1}, false)
+              .find("AtomicFloat32AddEXT") != std::string::npos);
+    M2vDeviceFeatures features;
+    // The reflection does not say which storage class the atomic touches,
+    // so the buffer bit alone (and the shared bit alone) still refuses.
+    features.shader_buffer_float32_atomic_add = true;
+    CHECK_FALSE(
+        validate_dispatch(reflection, 2, {256, 1, 1}, false, features).empty());
+    features.shader_buffer_float32_atomic_add = false;
+    features.shader_shared_float32_atomic_add = true;
+    CHECK_FALSE(
+        validate_dispatch(reflection, 2, {256, 1, 1}, false, features).empty());
+    features.shader_buffer_float32_atomic_add = true;
+    CHECK(
+        validate_dispatch(reflection, 2, {256, 1, 1}, false, features).empty());
+  }
+  SUBCASE("int64 atomics need both storage-class feature bits") {
+    using mlx::core::omarchy::m2v::M2vDeviceFeatures;
+    auto doc = std::string(storage_only);
+    doc.replace(
+        doc.find("\"name\": \"k\","), 12,
+        "\"name\": \"k\", \"capabilities\": [\"Int64Atomics\"],");
+    const auto reflection = parse_reflection(doc);
+    CHECK(validate_dispatch(reflection, 2, {256, 1, 1}, false)
+              .find("Int64Atomics") != std::string::npos);
+    M2vDeviceFeatures features;
+    features.shader_buffer_int64_atomics = true;
+    CHECK_FALSE(
+        validate_dispatch(reflection, 2, {256, 1, 1}, false, features).empty());
+    features.shader_shared_int64_atomics = true;
+    CHECK(
+        validate_dispatch(reflection, 2, {256, 1, 1}, false, features).empty());
+  }
 }
 
 TEST_CASE("push constants a module reads") {

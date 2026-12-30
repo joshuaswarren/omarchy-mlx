@@ -825,39 +825,55 @@ std::string validate_dispatch(
   // module using a capability without its feature is outside what
   // Vulkan defines even on drivers that do not check it. Capabilities
   // the route cannot map are refused rather than trusted.
-  static const std::pair<const char*, bool M2vDeviceFeatures::*>
-      capability_features[] = {
-          {"Int8", &M2vDeviceFeatures::shader_int8},
-          {"Int16", &M2vDeviceFeatures::shader_int16},
-          {"Int64", &M2vDeviceFeatures::shader_int64},
-          {"Float16", &M2vDeviceFeatures::shader_float16},
-          {"Float64", &M2vDeviceFeatures::shader_float64},
-          {"StorageBuffer16BitAccess",
-           &M2vDeviceFeatures::storage_buffer_16bit_access},
-          {"VariablePointers", &M2vDeviceFeatures::variable_pointers},
-          {"VariablePointersStorageBuffer",
-           &M2vDeviceFeatures::variable_pointers_storage_buffer},
-          {"VulkanMemoryModel", &M2vDeviceFeatures::vulkan_memory_model},
-          {"CooperativeMatrixKHR", &M2vDeviceFeatures::cooperative_matrix},
-      };
+  // Each row names the feature bits a capability needs. Atomic
+  // capabilities carry two bits because the reflection does not record
+  // which storage class each atomic instruction touches: requiring the
+  // storage-buffer and workgroup bits together is the conservative
+  // reading of VUID-RuntimeSpirv-None-06278/06279/06284/06285.
+  struct CapabilityFeatureRow {
+    const char* name;
+    bool M2vDeviceFeatures::*primary;
+    bool M2vDeviceFeatures::*also;  // nullable second required bit
+  };
+  static const CapabilityFeatureRow capability_features[] = {
+      {"Int8", &M2vDeviceFeatures::shader_int8, nullptr},
+      {"Int16", &M2vDeviceFeatures::shader_int16, nullptr},
+      {"Int64", &M2vDeviceFeatures::shader_int64, nullptr},
+      {"Float16", &M2vDeviceFeatures::shader_float16, nullptr},
+      {"Float64", &M2vDeviceFeatures::shader_float64, nullptr},
+      {"StorageBuffer16BitAccess",
+       &M2vDeviceFeatures::storage_buffer_16bit_access, nullptr},
+      {"VariablePointers", &M2vDeviceFeatures::variable_pointers, nullptr},
+      {"VariablePointersStorageBuffer",
+       &M2vDeviceFeatures::variable_pointers_storage_buffer, nullptr},
+      {"VulkanMemoryModel", &M2vDeviceFeatures::vulkan_memory_model, nullptr},
+      {"CooperativeMatrixKHR", &M2vDeviceFeatures::cooperative_matrix, nullptr},
+      {"AtomicFloat32AddEXT",
+       &M2vDeviceFeatures::shader_buffer_float32_atomic_add,
+       &M2vDeviceFeatures::shader_shared_float32_atomic_add},
+      {"Int64Atomics",
+       &M2vDeviceFeatures::shader_buffer_int64_atomics,
+       &M2vDeviceFeatures::shader_shared_int64_atomics},
+  };
   for (const auto& capability : reflection.capabilities) {
     if (capability == "Shader" ||
         capability.rfind("GroupNonUniform", 0) == 0) {
       continue;  // core compute capabilities; no device feature needed
     }
-    const bool M2vDeviceFeatures::*required = nullptr;
-    for (const auto& [name, member] : capability_features) {
-      if (capability == name) {
-        required = member;
+    const CapabilityFeatureRow* row = nullptr;
+    for (const auto& candidate : capability_features) {
+      if (capability == candidate.name) {
+        row = &candidate;
         break;
       }
     }
-    if (required == nullptr) {
+    if (row == nullptr) {
       return "the module declares OpCapability " + capability +
           ", which the metal2vk route cannot map to a device feature; "
           "refusing rather than assume it needs none";
     }
-    if (!(features.*required)) {
+    if (!(features.*(row->primary)) ||
+        (row->also != nullptr && !(features.*(row->also)))) {
       return "the module declares OpCapability " + capability +
           " but the device does not enable the matching feature";
     }
