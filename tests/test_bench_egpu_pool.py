@@ -35,6 +35,7 @@ def inventory():
     infos = [
         {
             "device_name": r["name"],
+            "pci_bus": r["pci_bus"],
             "vendor_id": r["vendor_id"],
             "device_id": r["device_id"],
             "driver": "test",
@@ -77,9 +78,17 @@ def test_sysfs_only_row_does_not_shift_pins_or_thermal_sensors():
     rows.insert(0, {**rows[1], "vulkan_available": False, "vulkan_index": None, "pci_bus": "0000:04:00.0"})
     for i, row in enumerate(rows):
         row["inventory_index"] = i
+        row["vulkan_index"] = len(rows) - i if row["vulkan_available"] else None
     rows.reverse()
     cards = bench.select_cards(mx, data)
     assert [(c.device.index, c.bus) for c in cards] == [(i, f"0000:0{i}:00.0") for i in (1, 2, 3)]
+
+
+def test_identical_cards_require_a_pci_identity_from_the_backend():
+    mx, data = inventory()
+    mx.device_info(2).pop("pci_bus")
+    with pytest.raises(RuntimeError, match="distinct external"):
+        bench.select_cards(mx, data)
 
 
 def test_card_specific_temperature(tmp_path, monkeypatch):

@@ -294,9 +294,9 @@ then the first two, then all three, in backend order. This measures concurrent
 requests, not model sharding or batching multiple streams on a single GPU.
 
 Use a reserved, idle host outside the serving rotation. It needs Python 3.11+,
-a release `mlx-omarchy` wheel with device pinning and `mlx-omarchy-info
---list-devices`, MLX-LM, and a local quantized snapshot that fits on each
-card. Set `VK_DRIVER_FILES` to the colon-separated Vulkan ICD manifests.
+a release `mlx-omarchy` wheel with device pinning and `pci_bus` in
+`mx.device_info()`, MLX-LM, and a local quantized snapshot that fits on
+each card. Set `VK_DRIVER_FILES` to the colon-separated Vulkan ICD manifests.
 Check that three distinct PCI devices report `external: true`,
 `device_type: discrete` and `vulkan_available: true` in the JSON inventory.
 For a driver without a readable VBIOS version, export `EGPU_FIRMWARE_N`

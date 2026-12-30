@@ -118,31 +118,32 @@ class Card:
 
 
 def select_cards(mx, inventory):
-    """Reconstruct device.cpp's stable discrete-first order over Vulkan devices only."""
-    # inventory_index includes sysfs-only cards. If the backend filtered a Vulkan
-    # device, guessing indices could attribute one identical card's heat to another.
-    rows = [r for r in inventory["devices"] if r["vulkan_available"] is True]
-    devices = enumerate_devices(mx)
-    if len(rows) != len(devices) or len({r["vulkan_index"] for r in rows}) != len(rows):
-        raise RuntimeError("backend and Vulkan inventories do not agree; check VK_DRIVER_FILES")
-    rows.sort(key=lambda r: (r["device_type"] != "discrete", r["vulkan_index"]))
+    """Join on the PCI address, not the inventory position or a possibly shared name."""
     cards = []
-    for device, row in zip(devices, rows):
-        info = mx.device_info(mx.Device(mx.gpu, device.index))
-        if row["name"] != device.name or any(info.get(k) != row[k] for k in ("vendor_id", "device_id")):
-            raise RuntimeError(f"backend and inventory disagree at index {device.index}")
-        # A host-visible BAR sets mx's unified_memory even on discrete cards.
-        if device.kind != "egpu" or row["external"] is not True or row["device_type"] != "discrete":
+    for device in enumerate_devices(mx):
+        bus = device.pci_bus
+        if device.kind != "egpu" or not bus:
             continue
-        bus = row["pci_bus"] or ""
+        matches = [r for r in inventory["devices"] if r["pci_bus"] == bus]
+        if len(matches) != 1:
+            raise RuntimeError(f"missing or ambiguous inventory for device {device.index}")
+        row = matches[0]
+        # A host-visible BAR sets mx's unified_memory even on discrete cards.
+        if (
+            row["external"] is not True
+            or row["device_type"] != "discrete"
+            or row["vulkan_available"] is not True
+        ):
+            continue
+        info = mx.device_info(mx.Device(mx.gpu, device.index))
         if (
             not re.fullmatch(r"[\da-f]{4}:[\da-f]{2}:[\da-f]{2}\.[0-7]", bus)
             or info.get("simulated")
             or info.get("architecture") != "vulkan"
-            or not info.get("vendor_id")
-            or not info.get("device_id")
+            or row["name"] != device.name
+            or any(not info.get(k) or info[k] != row[k] for k in ("vendor_id", "device_id"))
         ):
-            raise RuntimeError(f"cannot match external Vulkan device {device.index} to PCI inventory")
+            raise RuntimeError(f"backend and inventory disagree at index {device.index}")
         fields = ("device_name", "vendor_id", "device_id", "driver", "driver_info", "driver_version")
         cards.append(Card(device, bus, {k: info[k] for k in fields}))
     cards = cards[: max(WIDTHS)]
@@ -165,7 +166,11 @@ def model_target(device, *, model_path, provenance):
     from mlx_lm import load, stream_generate
 
     info = mx.device_info(mx.Device(mx.gpu, device.index))
-    if mx.default_device() != mx.gpu or info.get("device_name") != device.name:
+    if (
+        mx.default_device() != mx.gpu
+        or info.get("device_name") != device.name
+        or info.get("pci_bus") != device.pci_bus
+    ):
         raise RuntimeError("worker GPU mismatch")
     mx.random.seed(0)
     model, tokenizer = load(str(model_path))
