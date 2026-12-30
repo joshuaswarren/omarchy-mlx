@@ -706,6 +706,9 @@ bool dispatch_norm_add_fold(
     array* norm,
     const Stream& stream);
 
+// First ready affine Q4 projection consuming this decode RMSNorm, if enabled.
+const array* q4_prefetch_weight(const array& norm);
+
 // Unit-offset RMSNorm weight fusion (Gemma-2/Gemma-3 `rms_norm(x, 1.0 + w)`):
 // eager fusion skips private `Add(base_w, 1.0)` nodes feeding eligible bf16
 // RMSNorm / AddNormPair / RopeNormFold / RopePair sites; consumers peek and

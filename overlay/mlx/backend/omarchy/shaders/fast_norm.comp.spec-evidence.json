@@ -1,0 +1,90 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "8d093456ca68b38bcf649a06507383a421506cf95ef61ad315223af4bbedd650",
+  "note": "Vulkan 1.3 software dispatch on Mesa 25.0.7 lavapipe (LLVM 15.0.6, LP_NATIVE_VECTOR_WIDTH=1024, subgroup 32), glslc 2023.2. Two fresh runs. 16 evenly spaced samples; full BF16 arrays compared bitwise. USE_BF16=Q4_SLC_PREFETCH=1, one 2048-vector, epsilon 1e-5. x[i]=((i%17)-8)/8, weight[i]=1+(i%7)/16. Reference: BF16 round-to-nearest-even of x*weight/sqrt(mean(x*x)+epsilon), FP64 mean. Second workgroup reads 4096 uint32 words (17*i); all 256 XOR sinks checked.",
+  "elements": 2048,
+  "output_sha256": "4429c0176a22198fb515c543d65cc961ea6b98c8d0cb57718b496717a5a7d6ef",
+  "observations": [
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "bf16",
+      "candidate": [
+        -1.6328125,
+        -1.9375,
+        -2.25,
+        -1.6953125,
+        -1.9609375,
+        -1.453125,
+        -1.6875,
+        -1.2109375,
+        -1.40625,
+        -0.96875,
+        -1.125,
+        -0.7265625,
+        -0.84375,
+        -0.484375,
+        -0.5625,
+        -0.2421875
+      ],
+      "reference": [
+        -1.6328125,
+        -1.9375,
+        -2.25,
+        -1.6953125,
+        -1.9609375,
+        -1.453125,
+        -1.6875,
+        -1.2109375,
+        -1.40625,
+        -0.96875,
+        -1.125,
+        -0.7265625,
+        -0.84375,
+        -0.484375,
+        -0.5625,
+        -0.2421875
+      ]
+    },
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "bf16",
+      "candidate": [
+        -1.6328125,
+        -1.9375,
+        -2.25,
+        -1.6953125,
+        -1.9609375,
+        -1.453125,
+        -1.6875,
+        -1.2109375,
+        -1.40625,
+        -0.96875,
+        -1.125,
+        -0.7265625,
+        -0.84375,
+        -0.484375,
+        -0.5625,
+        -0.2421875
+      ],
+      "reference": [
+        -1.6328125,
+        -1.9375,
+        -2.25,
+        -1.6953125,
+        -1.9609375,
+        -1.453125,
+        -1.6875,
+        -1.2109375,
+        -1.40625,
+        -0.96875,
+        -1.125,
+        -0.7265625,
+        -0.84375,
+        -0.484375,
+        -0.5625,
+        -0.2421875
+      ]
+    }
+  ]
+}
