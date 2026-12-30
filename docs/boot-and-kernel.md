@@ -7,6 +7,56 @@ Linux kernel for Mac.
 Facts were verified on one Apple M1 (`t8103`) running Omarchy with kernel
 `7.1.6-1-1-ARCH`. Items marked **Hypothesis** are not proven.
 
+## Cold default-boot stability check (G04)
+
+Run [`scripts/ci/default_boot.py`](../scripts/ci/default_boot.py) on **one
+machine** with the release wheel, NAX-capable Apple GPU, supported ANE
+worker and [pinned Parakeet fixture](parakeet.md) already installed.
+Cache the fixture with `mlx-omarchy-parakeet download` before the test.
+Use a quiescent machine outside serving rotation, a saved WiFi connection,
+wired DHCPv4, and a connected 5K Studio Display. The check uses `iw`,
+`ip`, systemd-networkd or NetworkManager, and the Hyprland session.
+
+1. From a known stock boot, confirm the normal boot entry and kernel
+   arguments. In the checkout, save a fresh **private** marker:
+
+   ```sh
+   umask 077
+   mlx-omarchy scripts/ci/default_boot.py prepare "$HOME/.cache/g04-before.json"
+   ```
+
+2. Shut down fully, wait for power off, then power on. Let the default
+   entry boot unattended. Do not select a test entry, reconnect interfaces,
+   change display modes, reload drivers or export acceleration flags.
+   `after-cold-boot` attests to this procedure: a changed Linux boot ID
+   alone cannot distinguish a power cycle from a warm reboot.
+3. From the same checkout in the Hyprland session, within 15 minutes of
+   boot, run:
+
+   ```sh
+   mlx-omarchy scripts/ci/default_boot.py after-cold-boot "$HOME/.cache/g04-before.json" > default-boot.json
+   ```
+
+Keep `default-boot.json` as the CI artifact, including on failure. Keep the
+marker local and remove it before preparing another run. Only exit 0 with
+`passed: true` passes. The machine and command line must match the marker,
+the boot ID must differ, and accelerator overrides must be absent.
+The script skips accelerator work if any peripheral check fails.
+
+- WiFi must associate. A physical Ethernet port must have carrier and a
+  live dynamic address matching its own DHCP lease.
+- The same active output must identify as an Apple Studio Display and
+  run at 5120×2880 physical pixels, regardless of desktop scaling.
+- MLX must default to the Apple GPU and compute an exact Q4 prefill with
+  zero opt-in flags. A separate replay enables dispatch logging only and
+  must show a NAX kernel using the installed wheel's kernel names.
+- The default Parakeet transcription must match the golden fixture with
+  real ANE submissions, no timeout, no decode fallback and zero CPU
+  tensor events. Vulkan must reopen on the same device.
+
+This checks fast-path activation, not a speed ratio. A device node,
+capability list or measurement from a second host cannot satisfy the gate.
+
 ## How the device tree reaches the kernel
 
 The boot chain is iBoot, m1n1, U-Boot, GRUB, kernel.
