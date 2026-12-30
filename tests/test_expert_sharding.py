@@ -125,7 +125,10 @@ def test_bad_expert_axis(tmp_path):
 def test_protocol_rejects_aliases_mismatched_checkpoint_and_truncation(monkeypatch):
     plan = SimpleNamespace(identity="model")
     monkeypatch.setattr(bench, "_node_id", lambda _: "driver")
-    for hello, error in ((["other", "peer"], "differs"), (["model", "driver"], "different node")):
+    for hello, error in (
+        (["other", "peer", "gpu"], "differs"),
+        (["model", "driver", "gpu"], "different node"),
+    ):
         wire = io.BytesIO()
         send_message(wire, hello)
         wire.seek(0)
@@ -137,13 +140,37 @@ def test_protocol_rejects_aliases_mismatched_checkpoint_and_truncation(monkeypat
         ExpertPeer(plan, io.BytesIO(b'{"routes":1}\n'), io.BytesIO()).finish()
 
 
+def test_local_handshake_requires_distinct_physical_gpus(monkeypatch):
+    plan = SimpleNamespace(identity="model")
+    monkeypatch.setattr(bench, "_node_id", lambda _: "driver")
+    local = {"device": "card", "pci_bus": "bus-a", "placement": "device-local"}
+    assert bench._physical_id({"device": "card", "placement": "device-local"}) is None
+    assert bench._physical_id({"placement": "unified"}) == "integrated"
+    for node, gpu in (("wrong-host", "bus-b"), ("driver", "bus-a"), ("driver", "bus-b")):
+        wire, reply = io.BytesIO(), io.BytesIO()
+        send_message(wire, ["model", node, gpu])
+        wire.seek(0)
+        if (node, gpu) == ("driver", "bus-b"):
+            bench._handshake(plan, wire, reply, local)
+            assert reply.getvalue().endswith(b'"load"\n')
+        else:
+            with pytest.raises(ValueError, match="physical GPUs"):
+                bench._handshake(plan, wire, reply, local)
+            assert b"load" not in reply.getvalue()
+
+
 def test_cli_plan_and_simulation_guard(tmp_path):
     _tiny_headers(tmp_path)
     cmd = [sys.executable, "scripts/bench_expert_sharding.py", "--model", str(tmp_path)]
     out = subprocess.check_output([*cmd, "--plan"], cwd=ROOT)
     assert json.loads(out)["weight_bytes"] == Checkpoint(tmp_path).sizes
     paged = json.loads(subprocess.check_output([*cmd, "--plan", "--page-peer"], cwd=ROOT))
-    assert paged["resident_weight_bytes"] == Checkpoint(tmp_path).working_set(True)
+    assert paged["working_set_weight_bytes"] == Checkpoint(tmp_path).working_set(True)
+    assert paged["expert_bytes"] == [3 * 48, 4 * 48]
+    duplicate = subprocess.run(
+        [*cmd, "--devices", "0,0", "--plan"], cwd=ROOT, capture_output=True, check=False
+    )
+    assert duplicate.returncode != 0 and b"different GPUs" in duplicate.stderr
     assert paged["page_peer"] is True
     env = dict(os.environ, MLX_OMARCHY_CAPS_SIM="test")
     proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, timeout=30, check=False)
@@ -155,6 +182,27 @@ def test_cpu_cannot_issue_a_benchmark_receipt():
     if mx.default_device() == mx.cpu:
         with pytest.raises(RuntimeError, match="requires a GPU"):
             bench._device()
+
+
+@pytest.mark.skipif(not hasattr(os, "memfd_create"), reason="Linux card upload")
+def test_discrete_upload_rejects_unverified_placement():
+    mx = pytest.importorskip("mlx.core")
+    if mx.default_device() != mx.cpu:
+        pytest.skip("negative control needs upstream CPU")
+    from omarchy_mlx.expert_sharding import vram_array
+
+    with pytest.raises(RuntimeError, match="device-local expert allocation"):
+        vram_array(bytes(16), "U32", (1, 2, 2))
+
+
+def test_budget_checks_capacity_and_user_limit(monkeypatch):
+    monkeypatch.setattr(Path, "is_file", lambda _: False)
+    monkeypatch.setattr(Path, "exists", lambda _: False)
+    args = SimpleNamespace(budget_gib=8)
+    device = {"placement": "device-local", "memory_bytes": 10 << 30}
+    assert bench._weight_budget(args, device) == 6 << 30
+    device["memory_bytes"] = 20 << 30
+    assert bench._weight_budget(args, device) == 8 << 30
 
 
 def test_bad_peer_requests_and_truncated_activation():
@@ -174,7 +222,12 @@ def test_bad_peer_requests_and_truncated_activation():
 
 def test_timing_excludes_warmup_and_rejects_idle_peer(monkeypatch):
     mx = pytest.importorskip("mlx.core")
-    peer = SimpleNamespace(routes=[0, 0], plan=SimpleNamespace(layers=1, top_k=2))
+    boundaries = []
+    peer = SimpleNamespace(
+        routes=[0, 0],
+        plan=SimpleNamespace(layers=1, top_k=2),
+        begin_decode=lambda: boundaries.append(sum(peer.routes)),
+    )
 
     class Toy:
         def make_cache(self):
@@ -190,7 +243,11 @@ def test_timing_excludes_warmup_and_rejects_idle_peer(monkeypatch):
 
     ticks = iter([0, 500, 800, 1200] * 2)
     monkeypatch.setattr(bench, "time", SimpleNamespace(perf_counter_ns=lambda: next(ticks)))
-    result = bench.decode(Toy(), peer, [0, 1], warmup=2, tokens=2)
+    result = bench.decode(
+        Toy(), peer, [0, 1], warmup=2, tokens=2, dispatch_count=lambda: sum(peer.routes)
+    )
+    assert boundaries == [8]
+    assert result["driver_dispatches"] == 4
     assert result["prefill_first_token_ns"] == 500
     assert result["decode_ns"] == 400
     assert result["decode_tok_s"] == 2 * 1e9 / 400
@@ -276,6 +333,9 @@ def test_two_process_routing_and_cached_decode_match_unsharded(tmp_path, bits, p
     reference = _fixture(mx, tmp_path, bits)
     plan = Checkpoint(tmp_path)
     model, _ = plan.load(0, plan.sizes[0])
+    residency = bench._residency(plan, 0, [layer.mlp.switch_mlp for layer in model.layers])
+    assert residency["resident_expert_bytes"] == plan.expert_bytes[0]
+    assert residency["expert_range"] == [0, 3]
     assert model.layers[0].mlp.gate.weight.shape[0] == 7
     assert model.layers[0].mlp.switch_mlp.up_proj.weight.shape[0] == 3
     with subprocess.Popen(
@@ -309,7 +369,105 @@ def test_two_process_routing_and_cached_decode_match_unsharded(tmp_path, bits, p
             summary = peer.finish()
             assert summary["routes"] > 0
             assert (summary["routed_read_bytes"] > 0) == paged
+            if paged:
+                assert summary["peak_paged_rows"] == 3
+                assert summary["peak_paged_expert_bytes"] == plan.working_set(True)[1]
+                assert len(summary["routed_sha256"]) == 64
             assert worker.wait(timeout=10) == 0
         finally:
             if worker.poll() is None:
                 worker.kill()
+
+
+def test_qwen4_file_backed_ple_and_experts_match_unsharded(tmp_path, monkeypatch):
+    mx = pytest.importorskip("mlx.core")
+    models = pytest.importorskip("mlx_lm.models")
+    from mlx.utils import tree_flatten
+
+    from scripts import mlx_provenance
+
+    vendor = ROOT / "scripts/vendor/mlx_lm_qwen4_exp/models"
+    monkeypatch.setattr(models, "__path__", [*models.__path__, str(vendor)])
+    from mlx_lm.models.qwen4_exp import Model, ModelArgs
+    from mlx_lm.models.qwen4_exp.checkpoint import _FOLD_ONE
+
+    if mx.default_device() == mx.cpu:
+        print(mlx_provenance.provenance_line(mlx_provenance.native_provenance(upstream_cpu=True)))
+    else:
+        mlx_provenance.prepare_probe(mx)
+    mx.random.seed(25)
+    config = _config()
+    config["model_type"] = "qwen4_exp"
+    text = config["text_config"]
+    text.update(
+        model_type="qwen4_exp_text",
+        rms_norm_eps=1e-5,
+        eos_token_id=1,
+        rope_parameters={"rope_theta": 10000.0},
+        linear_conv_kernel_dim=4,
+        hc_count=2,
+        hc_lowrank=4,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=32,
+        indexer_budget=64,
+        indexer_compress_ratio=2,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=64,
+        ple_embed_dim=128,
+        ple_layer_ids=[1],
+    )
+    reference = Model(ModelArgs.from_dict(config))
+    reference.eval()
+    weights = {"language_model." + k: v for k, v in tree_flatten(reference.parameters())}
+    prefix = "language_model.model.layers.0.ple.ple_embedding.ngram_embedding."
+    heads = reference.layers[0].ple.ple_embedding.ngram_embedding
+    # File shards cut through the middle of vocabulary heads. Use the same
+    # packed row shape and different default/override groups as the oQ5 export.
+    rows = mx.concatenate([weights.pop(f"{prefix}{i}.weight") for i in range(len(heads))])
+    rows = mx.pad(rows, [(0, -rows.shape[0] % 3), (0, 0)])
+    q = {"group_size": 64, "bits": 4, "mode": "affine"}
+    cfg = {"group_size": 32, "bits": 5, "mode": "affine"}
+    tables = []
+    for i, chunk in enumerate(mx.split(rows, 3)):
+        key = prefix + f"shards.{i}"
+        q[key] = cfg
+        packed = mx.quantize(chunk, **cfg)
+        tables.append(mx.dequantize(*packed, **cfg))
+        for name, value in zip(("weight", "scales", "biases"), packed):
+            weights[key + "." + name] = value
+    joined = mx.concatenate(tables)
+    start = 0
+    for h in heads:
+        end = start + h.weight.shape[0]
+        h.weight = joined[start:end]
+        start = end
+    for key, value in weights.items():
+        if key.endswith(_FOLD_ONE):
+            weights[key] = value - 1.0
+    weights[prefix + "weight_scale"] = mx.ones((1,))
+    weights["mtp.layers.0.mlp.switch_mlp.gate_proj.weight"] = mx.ones((1,))
+    config["quantization"] = q
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    plan = Checkpoint(tmp_path)
+    assert plan.ngram_bytes > 0 and all(".shards." not in k for k in plan.spans[0])
+    model, _ = plan.load(0, plan.sizes[0])
+    for i, h in enumerate(model.layers[0].ple.ple_embedding.ngram_embedding):
+        for row in (0, heads[i].weight.shape[0] - 1):
+            ids = mx.array([[row]])
+            np.testing.assert_array_equal(h(ids).tolist(), heads[i](ids).tolist())
+    banks, digest = plan.load_peer(plan.working_set(True)[1], True, hash_all=False)
+    assert digest is None and banks.read_bytes == 0
+    peer = ExpertPeer(plan, None, None)
+    peer.dispatch = banks.run
+    peer.install(model)
+    ref_cache, cache = reference.make_cache(), model.make_cache()
+    for token in (1, 42, 13):
+        ids = mx.array([[token]])
+        expected = reference(ids, cache=ref_cache)
+        actual = model(ids, cache=cache)
+        np.testing.assert_allclose(actual.tolist(), expected.tolist(), rtol=1e-5, atol=1e-6)
+        assert mx.argmax(actual).item() == mx.argmax(expected).item()
+    assert min(peer.routes) > 0
