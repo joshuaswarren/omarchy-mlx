@@ -22,6 +22,17 @@ Regenerated 2026-12-31 with a full `lake build` for sparse texture page unmap
 and residency (G11), which changed `allocator.cpp` and `encoder.h`. The Lean
 allocator model covers buffer quarantine and reuse; that code is unchanged.
 
+Restamped 2026-12-31 for the G11 sparse-format residency mapping (#2763):
+`device.h` gained the `CapabilityReport::sparse_binding_feature` and
+`sparse_formats` fields, and `allocator.cpp` reads the texture-page image
+shape (format, usage, type, tiling, samples) from the sparse-format table
+instead of literals — the same values. The `device.h` pin covers
+`sdpa_split_min_keys` / `sdpa_split_wide_min_keys` and the `allocator.cpp`
+pin covers buffer quarantine and reuse; neither changes, so the digests were
+restamped without rerunning `lake build` on the new bytes, the same rule
+#3160 applied. The pinned v4.35.0 toolchain was not installable on the
+restamping host (`~/.elan` read-only, toolchain absent).
+
 This directory holds the live **Lean 4 proof receipt**
 (`lean-proof-receipt.json`, schema `omarchy/lean-proof-receipt/v1`) required by
 the `coreglass-kernel-proof-receipts` CI job, plus the full `lake build`
