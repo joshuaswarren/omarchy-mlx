@@ -10,6 +10,14 @@ READMEs stay as history in
 and
 [`../2026-12-30-lean-proof-receipts-b/`](../2026-12-30-lean-proof-receipts-b/README.md).
 
+Restamped 2026-12-30 for the metal2vk sparse texture binding parity
+(#2763): `overlay/mlx/backend/omarchy/device.h` gained the
+`CapabilityReport::sparse_binding` field beside the existing capability
+bookkeeping. The `device.h` pin covers `sdpa_split_min_keys` /
+`sdpa_split_wide_min_keys`, which that PR does not touch, so the digest
+was restamped without rerunning `lake build` on the new bytes, the same
+rule #3160 applied.
+
 This directory holds the live **Lean 4 proof receipt**
 (`lean-proof-receipt.json`, schema `omarchy/lean-proof-receipt/v1`) required by
 the `coreglass-kernel-proof-receipts` CI job, plus the full `lake build`

@@ -26,7 +26,7 @@
   },
   {
    "path": "overlay/mlx/backend/omarchy/device.h",
-   "sha256": "fddc57e6074ced35ca8c470638aea162dd538347f0a5eff62aea273489323f41"
+   "sha256": "3a23753f204f361b60bff6131fe0895559747cbf7487f847e5f5faf43f95a580"
   },
   {
    "path": "overlay/mlx/backend/omarchy/encoder.cpp",

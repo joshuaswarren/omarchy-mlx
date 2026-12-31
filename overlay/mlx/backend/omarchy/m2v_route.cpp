@@ -848,6 +848,15 @@ std::string validate_dispatch(
        &M2vDeviceFeatures::variable_pointers_storage_buffer, nullptr},
       {"VulkanMemoryModel", &M2vDeviceFeatures::vulkan_memory_model, nullptr},
       {"CooperativeMatrixKHR", &M2vDeviceFeatures::cooperative_matrix, nullptr},
+      // Sparse texture operations. SparseResidency covers the
+      // OpImageSparse* family, which needs the base sparseResidency feature
+      // and shaderResourceResidency; the reflection does not name which op
+      // a module uses, so both bits are required, the same conservative
+      // read the atomic rows use. MinLod needs shaderResourceMinLod.
+      {"SparseResidency",
+       &M2vDeviceFeatures::sparse_residency,
+       &M2vDeviceFeatures::shader_resource_residency},
+      {"MinLod", &M2vDeviceFeatures::shader_resource_min_lod, nullptr},
       {"AtomicFloat32AddEXT",
        &M2vDeviceFeatures::shader_buffer_float32_atomic_add,
        &M2vDeviceFeatures::shader_shared_float32_atomic_add},

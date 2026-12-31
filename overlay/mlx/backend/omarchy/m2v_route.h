@@ -150,6 +150,16 @@ struct M2vDeviceFeatures {
   bool variable_pointers_storage_buffer{false};
   bool vulkan_memory_model{false};
   bool cooperative_matrix{false};
+  // Sparse textures (#2763). VkPhysicalDeviceFeatures::sparseBinding (page
+  // binding) has no SPIR-V capability; CapabilityReport::sparse_binding
+  // reports that enable pair. The shader-visible capabilities are
+  // SparseResidency and MinLod, and the logical device enables none of
+  // their features (sparse residency is audited off in device.cpp), so
+  // these stay false and a module declaring either capability is refused
+  // rather than handed to the driver.
+  bool sparse_residency{false};
+  bool shader_resource_residency{false};
+  bool shader_resource_min_lod{false};
   // Metal atomic parity (#2763): atomic<float> lowers to
   // AtomicFloat32AddEXT and atomic_ulong to Int64Atomics. The reflection
   // records the declared capability but not each atomic's storage class,
