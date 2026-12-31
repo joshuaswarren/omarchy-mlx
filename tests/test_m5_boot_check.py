@@ -349,14 +349,20 @@ class CliTests(unittest.TestCase):
             self.assertEqual(self.gate(str(bad)), mbc.EXIT_MALFORMED)
 
     def test_boot_subcommand_writes_a_label_the_gate_can_compare(self):
+        # Over the fixture tree: macOS has no procfs, and the label must be
+        # a pure function of the boot_id the kernel would publish.
         with tempfile.TemporaryDirectory() as tmp:
+            root = mbc._fixture_root(Path(tmp))
             out = Path(tmp) / "pre.json"
-            proc = subprocess.run([sys.executable, str(SCRIPT), "boot", "--out", str(out)],
+            proc = subprocess.run([sys.executable, str(SCRIPT), "boot",
+                                   "--root", str(root), "--out", str(out)],
                                   capture_output=True, text=True, check=False)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             facts = json.loads(out.read_text())
-            self.assertRegex(facts["boot_hash"], r"^[0-9a-f]{16}$")
-            self.assertGreater(facts["uptime_s"], 0)
+            self.assertEqual(facts["boot_hash"], mbc.boot_hash(
+                "0f0e0d0c-0b0a-0908-0706-050403020100"))
+            self.assertEqual(facts["uptime_s"], 240.5)
+            self.assertEqual(facts["kernel"], "7.3.0-k114c-ARCH-m5-3in1r2")
             r = good_receipt()
             r["boot"]["boot_hash"] = facts["boot_hash"]
             self.assertEqual(mbc.exit_code(mbc.check_receipt(r, pre_reboot=facts)),
