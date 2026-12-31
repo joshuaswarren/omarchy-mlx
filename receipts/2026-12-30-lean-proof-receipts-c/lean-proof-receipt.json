@@ -1,8 +1,8 @@
 {
  "schema": "omarchy/lean-proof-receipt/v1",
  "date": "2026-12-30",
- "host": "worker-j2",
- "proof_commit": "b6943af373b14d7fc7c0661d10397512ae144c9c",
+ "host": "offload-build",
+ "proof_commit": "8fb1d788c15411c915b3d50d79abc078dba725db",
  "coreglass_ref": "945c2ea542bfe1e6d2eb7935bab711382cc64553",
  "toolchain": "leanprover/lean4:v4.35.0",
  "lake_build": {
@@ -18,7 +18,7 @@
   },
   {
    "path": "overlay/mlx/backend/omarchy/allocator.cpp",
-   "sha256": "ddddd7eb5c7b9c4d5944c84a4246f0537bf36b2e7aeb78cd2b027c9840772927"
+   "sha256": "6889a9304e9acb36d8b5197a5da65ed81412df9670a9c0937297cd75777cb7e3"
   },
   {
    "path": "overlay/mlx/backend/omarchy/dep_tracker.h",
