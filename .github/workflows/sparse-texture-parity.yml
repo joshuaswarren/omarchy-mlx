@@ -9,8 +9,13 @@ name: Sparse texture parity
 #             grades both against the baseline. Runs from main only. Its check
 #             is named vulkan_sparse_texture_parity.
 #
+#   sparse-format-report
+#             Hosted. Fails when a VkFormat with sparse residency has no entry
+#             in the format report. Grades the M1 Max report on main and the
+#             software Vulkan report everywhere else.
+#
 # Each run also writes formats.json: every VkFormat the device enables, with
-# its sparse residency support. Both jobs fail when that report is missing or
+# its sparse residency support. All jobs fail when that report is missing or
 # empty. The hardware job publishes it as the sparse-format-report artifact.
 #
 # The baseline is overlay/tests/omarchy/metal/sparse_texture_baseline.json. It
@@ -115,6 +120,11 @@ jobs:
             --vulkan "$RUNNER_TEMP/software" --output "$RUNNER_TEMP/software-formats.json"
       - uses: actions/upload-artifact@v4
         with:
+          name: software-format-report
+          path: ${{ runner.temp }}/software-formats.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
           name: sparse-texture-suite
           path: ${{ runner.temp }}/suite/
           if-no-files-found: error
@@ -153,7 +163,15 @@ jobs:
           test "$(cat sparse-texture-suite/SOURCE_COMMIT)" = "$GITHUB_SHA"
           chmod +x sparse-texture-suite/omarchy_*
           suite=sparse-texture-suite/omarchy_sparse_texture_parity
-          flock -w 300 -E 75 /tmp/m1-gpu.lock timeout -k 5s 60s bash -euo pipefail -c '
+          # The outer `timeout` puts `timeout` on the flock's parent chain.
+          # The lab's idle-guard probe reclaims GPU-lock users whose chain
+          # reaches init with no sshd/gpu-turn/systemd-run/timeout/guard-job/
+          # tmux ancestor and SIGTERMs them (reaper d-0126 p1). A bare flock
+          # was killed there mid-run with exit 143 (run 52982784700). The
+          # inner timeout still caps the suites at 60 s; the outer cap adds
+          # the 300 s lock wait and its own kill grace.
+          timeout -k 5s 420s flock -w 300 -E 75 /tmp/m1-gpu.lock \
+            timeout -k 5s 60s bash -euo pipefail -c '
             "$1" vulkan-1
             "$1" vulkan-2
             sparse-texture-suite/omarchy_sparse_bind_tests
@@ -188,3 +206,28 @@ jobs:
             ${{ runner.temp }}/sparse-texture/vulkan-*/result.json
             ${{ runner.temp }}/sparse-texture/sparse-texture-suite/SHA256SUMS
           if-no-files-found: error
+
+  sparse-format-report:
+    needs: [build, hardware]
+    # Run after a failed or skipped job too: a missing report must fail here.
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && 'sparse-format-report' || 'software-format-report' }}
+          path: ${{ runner.temp }}/report
+      - name: Require a report entry for every VkFormat with sparse residency
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/report"
+          mv ./*.json formats.json
+          status=0
+          python3 "$GITHUB_WORKSPACE/scripts/ci/sparse_texture_parity.py" formats \
+            --vulkan . --output graded.json > formats.md || status=$?
+          cat formats.md | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"

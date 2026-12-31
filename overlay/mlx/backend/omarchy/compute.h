@@ -3411,6 +3411,8 @@ enum class ComputeKernel : uint16_t {
   GatedDeltaProductWyPrepK64BF16,
   GatedDeltaProductWyScanK64BF16,
   GatedDeltaProductWyOutK64BF16,
+  // Two query rows per lane; same 32-row grid as SdpaPrefillFlashBF16Hd128.
+  SdpaPrefillFlashBF16Hd128Reuse,
   // Composed attention only. Existing kernel IDs stay stable.
   SdpaAddBiasF32,
   SdpaAddBiasF16,

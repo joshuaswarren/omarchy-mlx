@@ -211,5 +211,22 @@ int main() {
       sdpa_mask_flash_requested(nullptr, nullptr, true, false)) {
     return 16;
   }
+  // Tile reuse refines the packed noncausal kernel only on B60 / Mesa
+  // ANV. Neither the opt-in nor the PCI id alone admits a different GPU.
+  constexpr uint32_t intel = 0x8086u;
+  constexpr uint32_t b60 = 0xe211u;
+  if (!sdpa_prefill_tile_reuse_requested("1", intel, b60, true, 64, 32) ||
+      !sdpa_prefill_tile_reuse_requested("1", intel, b60, true, 81, 65) ||
+      sdpa_prefill_tile_reuse_requested(nullptr, intel, b60, true, 64, 32) ||
+      sdpa_prefill_tile_reuse_requested("0", intel, b60, true, 64, 32) ||
+      sdpa_prefill_tile_reuse_requested("10", intel, b60, true, 64, 32) ||
+      sdpa_prefill_tile_reuse_requested("1", 0x106bu, b60, true, 64, 32) ||
+      sdpa_prefill_tile_reuse_requested("1", intel, 0u, true, 64, 32) ||
+      sdpa_prefill_tile_reuse_requested("1", intel, b60, false, 64, 32) ||
+      sdpa_prefill_tile_reuse_requested("1", intel, b60, true, 1, 32) ||
+      sdpa_prefill_tile_reuse_requested("1", intel, b60, true, 63, 32) ||
+      sdpa_prefill_tile_reuse_requested("1", intel, b60, true, 64, 31)) {
+    return 17;
+  }
   return 0;
 }

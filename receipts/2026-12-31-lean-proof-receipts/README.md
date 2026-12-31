@@ -1,24 +1,38 @@
-# Lean 4 kernel proof receipt for the attention update
+# Lean 4 kernel proof receipt (2026-12-31, PR 3054 refresh)
 
-The [receipt](lean-proof-receipt.json) covers all 13 pins and four Lean
-modules at `937c644737deb9d5f8c3988a49ca0f0d799af097`. The
-[previous refresh](../2026-12-30-lean-proof-receipts-c/README.md) includes
-the sparse texture changes to `device.h`, `allocator.cpp` and `encoder.h`.
-Those pins stay intact. Only the `primitives.cpp` pin changes for #3161.
+Tooling receipt, no runtime change and no speed claim. PR #3054 rebased the
+opt-in B60 Vulkan flash tile-reuse change onto main and changed the pinned
+`overlay/mlx/backend/omarchy/primitives.cpp`, so the prior proof receipt in
+[`../2026-12-30-lean-proof-receipts-c/`](../2026-12-30-lean-proof-receipts-c/README.md)
+went stale. This directory is the delete-and-regenerate refresh the receipt
+README prescribes. The prior README stays as history; its JSON and build log
+were removed because exactly one live receipt may exist.
 
-The receipt generator ran `lake build` with Lean 4.35.0 on Linux arm64.
-Lake reused the read-only build cache for the unchanged Lean sources and
-configuration. All nine jobs were up to date. Two emissions produced the
-same JSON and [build log](lake-build.log).
+This directory holds the live **Lean 4 proof receipt**
+(`lean-proof-receipt.json`, schema `omarchy/lean-proof-receipt/v1`) required by
+the `coreglass-kernel-proof-receipts` CI job, plus the full `lake build`
+transcript behind it (`lake-build.log`).
 
-`Dispatch.lean` covers dispatch decisions. The floating-point change is
-tested separately. The [G13C comparison](../2026-12-31-g13c-finite-attention/README.md)
-records the earlier binaries used for the numerical test.
+## What it proves
 
-To check the committed files from the repository root, run
+`proofs/` carries four Lean 4 models of omarchy overlay behavior:
+`Replay.lean` (encoder/dep-tracker replay ordering), `Dispatch.lean` (the
+QMM/SDPA dispatch predicates), `Barrier.lean` (race, deadlock and convergence
+of barrier-separated kernels) and `SchurEulerWy.lean`. The kernel registry is
+the pin table of `proofs/verify_pin.py`; freshness is digest equality for every
+registered kernel and proof module.
 
-```sh
-python3 proofs/verify_pin.py
-python3 scripts/ci/coreglass_kernel_proof_receipts.py check
-python3 scripts/ci/coreglass_kernel_proof_receipts.py negative-control
+## Provenance
+
+Built 2026-12-31 with the pinned toolchain `leanprover/lean4:v4.35.0` at
+omarchy-mlx commit `baab24df1e09581c9382d8284cf3de17e2726372`; coreglass
+pinned to `945c2ea542bfe1e6d2eb7935bab711382cc64553`. `lake build` summary:
+
 ```
+Build completed successfully (9 jobs).
+```
+
+Coverage: 13 registered kernels (`mlx.lock` and the twelve pinned omarchy
+overlay sources) and 4 proof modules, every digest matching the bytes that
+commit carries. The Lean build is CPU-only; no GPU and no model weights are
+involved.
