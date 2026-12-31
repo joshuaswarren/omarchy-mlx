@@ -1,0 +1,90 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "78a4f822cb3cd99f6605871c3aecf6d18015fef63d7aed472c00c703af2964ca",
+  "note": "Vulkan 1.3 dispatch on Apple M1 Max (G13C C0), Mesa Asahi 26.3.0-devel (aurora 1:26.3.0_devel.20261201.234660.a47a8a6766b-1), required-subgroup-size 32. glslc -O --target-env=vulkan1.3. GDN_CONV_FUSED dispatch contract (fast::gdn_conv_delta_update): B=1, K=4, 4 equal value/key heads, dk=dv=128, 1536 conv channels, raw gates (flag bit 8), bf16 A_log/dt_bias, f32 recurrent state, one workgroup per head. All eight production fused variants ran bit-identical on y + recurrent state out + conv carry-out against the pre-change kernel: conv, pfw_conv, conv_norm, pfw_conv_norm, conv_gqa, conv_norm_gqa, conv_norm_gqa_burst, pfw_conv_norm_gqa_burst (QKV_BF16=1 throughout). Two fresh runs of the norm+gqa variant, identical hashes. Sampled values are the norm+gqa build's bf16 y output.",
+  "elements": 512,
+  "output_sha256": "38bb57987f5d06271d25d4742dec4a4e717c6187abb19ea48ec699ffebd13ef6",
+  "observations": [
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "bf16",
+      "candidate": [
+        -0.4453125,
+        -0.07861328125,
+        -0.14453125,
+        0.134765625,
+        0.1064453125,
+        -0.01202392578125,
+        -0.07275390625,
+        -0.0634765625,
+        -0.1904296875,
+        -0.388671875,
+        -0.3125,
+        -0.028076171875,
+        -1.1875,
+        -0.1171875,
+        -0.0115966796875,
+        0.021484375
+      ],
+      "reference": [
+        -0.4453125,
+        -0.07861328125,
+        -0.14453125,
+        0.134765625,
+        0.1064453125,
+        -0.01202392578125,
+        -0.07275390625,
+        -0.0634765625,
+        -0.1904296875,
+        -0.388671875,
+        -0.3125,
+        -0.028076171875,
+        -1.1875,
+        -0.1171875,
+        -0.0115966796875,
+        0.021484375
+      ]
+    },
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "bf16",
+      "candidate": [
+        -0.4453125,
+        -0.07861328125,
+        -0.14453125,
+        0.134765625,
+        0.1064453125,
+        -0.01202392578125,
+        -0.07275390625,
+        -0.0634765625,
+        -0.1904296875,
+        -0.388671875,
+        -0.3125,
+        -0.028076171875,
+        -1.1875,
+        -0.1171875,
+        -0.0115966796875,
+        0.021484375
+      ],
+      "reference": [
+        -0.4453125,
+        -0.07861328125,
+        -0.14453125,
+        0.134765625,
+        0.1064453125,
+        -0.01202392578125,
+        -0.07275390625,
+        -0.0634765625,
+        -0.1904296875,
+        -0.388671875,
+        -0.3125,
+        -0.028076171875,
+        -1.1875,
+        -0.1171875,
+        -0.0115966796875,
+        0.021484375
+      ]
+    }
+  ]
+}
