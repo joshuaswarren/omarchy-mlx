@@ -295,10 +295,21 @@ int main() {
       sdpa_causal_flash_out_extent_admitted(1, 1, 16777216, 128)) {
     return 47;
   }
+  // Negative dimensions are refused before the uint64 product. The large
+  // power-of-two cases each multiply to zero modulo 2^64, so removing any one
+  // sign check is visible here instead of being hidden by the wrap.
   if (sdpa_causal_flash_out_extent_admitted(-1, 32, 64, 128) ||
       sdpa_causal_flash_out_extent_admitted(1, -32, 64, 128) ||
       sdpa_causal_flash_out_extent_admitted(1, 32, -64, 128) ||
-      sdpa_causal_flash_out_extent_admitted(1, 32, 64, -128)) {
+      sdpa_causal_flash_out_extent_admitted(1, 32, 64, -128) ||
+      sdpa_causal_flash_out_extent_admitted(
+          -(1 << 26), 1 << 20, 1 << 11, 1 << 7) ||
+      sdpa_causal_flash_out_extent_admitted(
+          1 << 20, -(1 << 26), 1 << 11, 1 << 7) ||
+      sdpa_causal_flash_out_extent_admitted(
+          1 << 20, 1 << 20, -(1 << 17), 1 << 7) ||
+      sdpa_causal_flash_out_extent_admitted(
+          1 << 20, 1 << 20, 1 << 11, -(1 << 13))) {
     return 48;
   }
 
