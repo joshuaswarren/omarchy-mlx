@@ -38,7 +38,7 @@ K and V head/key strides multiples of 4; K/V element offsets multiples of 4.
 
 **Device** — subgroup size 32; `max_compute_work_group_invocations >= 1024`;
 `max_compute_work_group_size[0] >= 1024`; `max_compute_shared_memory_size >=
-16640`; subgroup BASIC|ARITHMETIC|SHUFFLE. And `MLX_OMARCHY_SDPA_DECODE_NATIVE`
+16768`; subgroup BASIC|ARITHMETIC|SHUFFLE. And `MLX_OMARCHY_SDPA_DECODE_NATIVE`
 unset or non-`0` (the `0` kill-switch covers every native decode variant,
 online included).
 
