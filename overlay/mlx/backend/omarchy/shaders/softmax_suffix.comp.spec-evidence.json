@@ -1,0 +1,33 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "979325cb253e2d839a68e9a3957e85996511eb4ef646e93ca28eeb0a29c521e1",
+  "spirv_sha256": "b235b3f0eaa968c06b068b6ddfb425e64f1fc000042cf1187d884d8eacc25416",
+  "backend": "Vulkan on Mesa 26.3.1 llvmpipe, LLVM 23.1.5, CPU, subgroup 4",
+  "compile": "glslc --target-env=vulkan1.3 -O",
+  "capture": {
+    "shape": [4, 8],
+    "columns": [0, 1, 2, 3, 4, 5, 6, 7],
+    "order": "row major",
+    "runs": 2,
+    "output_bytes": 128,
+    "first_sha256": "32c653902f424cf95e01c921323e93dfa40fc7446f116af821daae5c7faa79b2",
+    "second_sha256": "32c653902f424cf95e01c921323e93dfa40fc7446f116af821daae5c7faa79b2",
+    "reference_sha256": "32c653902f424cf95e01c921323e93dfa40fc7446f116af821daae5c7faa79b2"
+  },
+  "fixture": "Masked attention, flags=2. Scores are -inf except 0 at both ends of row 1, -10000 at the middle column of row 2, and -0x1.fep127 at columns 0,2,n-2,n-1 of row 3. Row 0 returns zero. Other visible entries have weight 1/2, 1 and 1/4 respectively.",
+  "observations": [
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "f32",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1, 0, 0, 0, 0.25, 0, 0.25, 0, 0, 0, 0.25, 0.25],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1, 0, 0, 0, 0.25, 0, 0.25, 0, 0, 0, 0.25, 0.25]
+    },
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "f32",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1, 0, 0, 0, 0.25, 0, 0.25, 0, 0, 0, 0.25, 0.25],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1, 0, 0, 0, 0.25, 0, 0.25, 0, 0, 0, 0.25, 0.25]
+    }
+  ]
+}

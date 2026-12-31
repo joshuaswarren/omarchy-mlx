@@ -22,6 +22,7 @@ on:
       - '.github/workflows/collectors.yml'
       - '.github/workflows/community-data.yml'
       - '.github/workflows/kernel-numerics.yml'
+      - '.github/workflows/release-cadence-check.yml'
       - '.github/workflows/serve-catalog-refresh.yml'
   push:
     paths: *collector-paths
@@ -37,7 +38,7 @@ jobs:
         os: [ubuntu-latest, macos-15]
         python: ['3.11', '3.14']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40  # ubuntu with 3.11 takes 21 to 25 minutes
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -127,6 +128,7 @@ jobs:
             tests/test_apply_mlxlm_series.py::test_bitlinear_fallback_on_upstream_cpu \
             tests/test_mlxlm_speculative_lookup.py \
             tests/test_maya_generation.py \
+            tests/test_spec_quant_abba.py \
             tests/test_omarchy_shortlist.py \
             tests/test_transformers_advisory.py \
             tests/test_chat_torch_free.py \
@@ -138,6 +140,7 @@ jobs:
             tests/test_mlx_lm_inkling2_loopahead.py \
             tests/test_mlx_lm_load_global_scale.py \
             tests/test_mlx_lm_moe_mixed_experts.py \
+            tests/test_mlx_lm_mixed_decode.py \
             tests/test_mlx_lm_trackk_kv.py \
             tests/test_peft_adapter_parity.py \
             tools/test_qwen38_distill_quant.py::test_sample_quality_zero_reference_records_zero_not_nan \
@@ -157,8 +160,8 @@ jobs:
           import xml.etree.ElementTree as ET
 
           cases = ET.parse(sys.argv[1]).findall(".//testcase")
-          if len(cases) != 98 or any(case.find("skipped") is not None for case in cases):
-              sys.exit("Expected one host-offset, two BitLinear, eighteen speculative-lookup, seven maya-generation, eight omarchy-shortlist, two transformers-advisory, one chat-torch-free, twenty kv-presize, five two-segment SealKV, four nested KV, two tiled prefill, four inkling2 q8 KV, six inkling2 LoopAhead, two global-scale load, two per-expert mixed-bank load, six trackk-kv, six PEFT adapter parity and two qwen38-distill-quant sample-quality CPU regressions")
+          if len(cases) != 107 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Expected one host-offset, two BitLinear, eighteen speculative-lookup, seven maya-generation, seven spec-quant ABBA, eight omarchy-shortlist, two transformers-advisory, one chat-torch-free, twenty kv-presize, five two-segment SealKV, four nested KV, two tiled prefill, four inkling2 q8 KV, six inkling2 LoopAhead, two global-scale load, two per-expert mixed-bank load, two mixed decode, six trackk-kv, six PEFT adapter parity and two qwen38-distill-quant sample-quality CPU regressions")
           PY
       - name: Check interactive preemption and the thermal batch governor on the pinned MLX-LM HTTP server
         if: runner.os == 'Linux' && matrix.python == '3.11'
@@ -171,6 +174,18 @@ jobs:
         run: |
           python -c 'import mlx.core'
           python -m unittest discover -s tests -p test_prefill_sdpa_tiles.py -v
+      - name: Check rotating attention order on both MLX-LM pins
+        if: runner.os == 'Linux' && matrix.python == '3.11'
+        run: |
+          python -m pytest -q tests/test_mlxlm_window_reference.py \
+            --junitxml="$RUNNER_TEMP/window-reference.xml"
+          python - "$RUNNER_TEMP/window-reference.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if len(cases) != 8 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Expected 8 rotating attention order cases across both MLX-LM pins without skips")
+          PY
       - name: Check GPU suffix semantics on upstream MLX CPU
         if: runner.os == 'Linux' && matrix.python == '3.11'
         run: |
@@ -213,3 +228,25 @@ jobs:
         run: |
           python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
           python -m pytest -q tools/torch-mlx-vulkan/test_im2col.py::test_rank3_input_port
+      - name: Check grouped mixed-kind speculative verify and matched ABBA
+        if: matrix.python == '3.11' && github.event_name == 'pull_request'
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            python -m pip install 'mlx==0.32.4'
+          fi
+          python -c 'import mlx.core'
+          python -m pytest -q tests/test_spec_verify_batch.py
+          # The checkout is shallow; pull_request.base.sha is not fetched by
+          # default, so git show $PR_BASE_SHA:... fails with exit 128.
+          git fetch --depth=1 origin "$PR_BASE_SHA"
+          git show "$PR_BASE_SHA:omarchy_mlx/spec_verify_batch.py" > "$RUNNER_TEMP/sv_before.py"
+          python scripts/bench_spec_verify_mix.py --baseline "$RUNNER_TEMP/sv_before.py" | tee spec-verify-mix-abba.txt
+          {
+            printf '### Mixed-kind speculative verify, matched ABBA\n\n'
+            printf 'Base: `%s` · Tested tree: `%s`\n\n' "$PR_BASE_SHA" "$(git rev-parse HEAD)"
+            printf '```\n'
+            cat spec-verify-mix-abba.txt
+            printf '```\n'
+          } >> "$GITHUB_STEP_SUMMARY"

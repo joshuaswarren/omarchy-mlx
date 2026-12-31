@@ -1,0 +1,23 @@
+--- a/mlx_lm/utils.py
++++ b/mlx_lm/utils.py
+@@ -382,8 +382,18 @@
+     def _quantize(quantization):
++        # Bind packed STQ linears once, before the regular affine loader.
++        if any(
++            isinstance(entry, dict)
++            and entry.get("mode") in ("pair1-w16-v1", "spec1-w15", "spec1-w16")
++            for entry in quantization.values()
++        ):
++            from mlx.omarchy_mixed import prepare_mixed
++
++            quantization = prepare_mixed(model, weights, quantization)
++
+         def class_predicate(p, m):
+             # Handle custom per layer quantizations
+-            if p in config["quantization"]:
+-                params = config["quantization"][p]
++            if p in quantization:
++                params = quantization[p]
+                 if (
+                     isinstance(params, dict)
+                     and "per_expert_bits" not in params

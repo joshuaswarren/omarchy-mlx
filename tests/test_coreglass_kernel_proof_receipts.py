@@ -1,0 +1,175 @@
+# Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
+# SPDX-License-Identifier: MIT
+"""Offline coverage for the coreglass-kernel-proof-receipts gate
+(scripts/ci/coreglass_kernel_proof_receipts.py): receipt shape and
+freshness rules, the planted failures of the negative control, and the
+committed receipt itself, so it cannot rot past the suite."""
+
+import copy
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts" / "ci"))
+import coreglass_kernel_proof_receipts as gate
+
+GATE = ROOT / "scripts" / "ci" / "coreglass_kernel_proof_receipts.py"
+
+
+def live_state():
+    kernels = gate.registry()
+    proofs = gate.proof_modules()
+    digests = {p: gate.sha256(p) for p in kernels}
+    live_proofs = {p: gate.sha256(p) for p in proofs}
+    return kernels, proofs, digests, live_proofs
+
+
+def receipt_path():
+    found = sorted(ROOT.glob(f"receipts/**/{gate.RECEIPT_NAME}"))
+    if len(found) == 1:
+        return found[0]
+    return None
+
+
+class RegistryTest(unittest.TestCase):
+    def test_registry_is_the_verify_pin_table(self):
+        sys.path.insert(0, str(ROOT))
+        try:
+            from proofs.verify_pin import PINS
+        finally:
+            sys.path.remove(str(ROOT))
+        self.assertEqual(gate.registry(), dict(sorted(PINS.items())))
+        self.assertGreaterEqual(len(PINS), 3)
+
+    def test_proof_modules_are_the_lakefile_lean_libs(self):
+        modules = gate.proof_modules()
+        self.assertTrue(modules)
+        for path in modules:
+            self.assertTrue((ROOT / path).is_file(), path)
+        self.assertIn("proofs/Replay.lean", modules)
+
+    def test_registered_kernel_files_exist(self):
+        for path in gate.registry():
+            self.assertTrue((ROOT / path).is_file(), path)
+
+
+class VerdictTest(unittest.TestCase):
+    """The pure verdict on mutated copies: no filesystem tricks."""
+
+    def setUp(self):
+        self.kernels, self.proofs, self.digests, self.live_proofs = live_state()
+        path = receipt_path()
+        self.assertIsNotNone(path, "the committed receipt must exist for these cases")
+        self.doc = json.loads(path.read_text(encoding="utf-8"))
+
+    def verdict(self, doc):
+        return gate.verdict(doc, self.digests, self.live_proofs,
+                            self.kernels, self.proofs, "test")
+
+    def test_committed_receipt_is_fresh(self):
+        self.assertEqual(self.verdict(copy.deepcopy(self.doc)), [])
+
+    def test_stale_kernel_digest_fails(self):
+        kernel = min(self.kernels)
+        doc = copy.deepcopy(self.doc)
+        doc["kernels"] = [dict(e, sha256=gate.flip(e["sha256"]))
+                          if e["path"] == kernel else e for e in doc["kernels"]]
+        problems = self.verdict(doc)
+        self.assertTrue(any("stale" in p and kernel in p for p in problems), problems)
+
+    def test_stale_proof_module_digest_fails(self):
+        proof = min(self.proofs)
+        doc = copy.deepcopy(self.doc)
+        doc["proofs"] = [dict(e, sha256=gate.flip(e["sha256"]))
+                         if e["path"] == proof else e for e in doc["proofs"]]
+        problems = self.verdict(doc)
+        self.assertTrue(any("stale" in p and proof in p for p in problems), problems)
+
+    def test_missing_kernel_coverage_fails(self):
+        kernel = min(self.kernels)
+        doc = copy.deepcopy(self.doc)
+        doc["kernels"] = [e for e in doc["kernels"] if e["path"] != kernel]
+        problems = self.verdict(doc)
+        self.assertTrue(any("missing" in p and kernel in p for p in problems), problems)
+
+    def test_unregistered_kernel_in_receipt_fails(self):
+        doc = copy.deepcopy(self.doc)
+        doc["kernels"] = list(doc["kernels"]) + [
+            {"path": "overlay/mlx/backend/omarchy/not_registered.cpp", "sha256": "0" * 64}]
+        problems = self.verdict(doc)
+        self.assertTrue(any("not a registered kernel" in p for p in problems), problems)
+
+    def test_bad_schema_fails_at_load(self):
+        problems = []
+        doc = copy.deepcopy(self.doc)
+        doc["schema"] = "omarchy/lean-proof-receipt/v0"
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / gate.RECEIPT_NAME
+            target.write_text(json.dumps(doc), encoding="utf-8")
+            self.assertIsNone(gate.load_receipt(target, problems))
+        self.assertTrue(any("schema" in p for p in problems), problems)
+
+    def test_malformed_hex_digest_fails(self):
+        doc = copy.deepcopy(self.doc)
+        doc["kernels"][0]["sha256"] = "not-a-digest"
+        problems = self.verdict(doc)
+        self.assertTrue(any("64-hex" in p for p in problems), problems)
+
+    def test_toolchain_drift_fails(self):
+        doc = copy.deepcopy(self.doc)
+        doc["toolchain"] = "leanprover/lean4:v4.0.0"
+        problems = self.verdict(doc)
+        self.assertTrue(any("stale" in p and "toolchain" in p for p in problems), problems)
+
+    def test_another_coreglass_pin_fails(self):
+        doc = copy.deepcopy(self.doc)
+        doc["coreglass_ref"] = gate.flip(gate.COREGLASS_REF)
+        problems = self.verdict(doc)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("stale: the receipt names coreglass", problems[0])
+
+
+class GateIntegrationTest(unittest.TestCase):
+    """The same invocations CI runs."""
+
+    def run_gate(self, *args):
+        return subprocess.run([sys.executable, str(GATE), *args], check=False,
+                              capture_output=True, text=True, cwd=ROOT)
+
+    def test_check_passes_on_the_committed_receipt(self):
+        result = self.run_gate("check")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("fresh Lean 4 proof receipt", result.stdout)
+
+    def test_check_runs_without_the_script_directory_on_the_path(self):
+        result = subprocess.run([sys.executable, "-P", str(GATE), "check"], check=False,
+                                capture_output=True, text=True, cwd=ROOT)
+        self.assertNotIn("ModuleNotFoundError", result.stderr)
+        self.assertIn("coreglass-kernel-proof-receipts:", result.stdout)
+
+    def test_exactly_one_live_receipt(self):
+        self.assertIsNotNone(receipt_path(),
+                             "zero receipts fail as missing, several as ambiguous")
+
+    def test_negative_control_catches_every_planted_case(self):
+        result = self.run_gate("negative-control")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("planted cases all rejected", result.stdout)
+
+    def test_no_receipt_fails_as_missing(self):
+        self.assertTrue(any("missing" in p for p in
+                            gate.check(live=[]) or []),
+                        "an empty receipt index must fail as missing")
+
+    def test_two_receipts_fail_as_ambiguous(self):
+        problems = gate.check(live=[Path("receipts/a/lean-proof-receipt.json"),
+                                    Path("receipts/b/lean-proof-receipt.json")])
+        self.assertTrue(any("ambiguous" in p for p in problems), problems)
+
+
+if __name__ == "__main__":
+    unittest.main()

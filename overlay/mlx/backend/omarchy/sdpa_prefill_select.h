@@ -34,6 +34,21 @@ inline bool sdpa_bf16_fast_enabled(
   return prefill_shaped && !coopmat_composed_capable;
 }
 
+// Only refines an already admitted noncausal bf16 hd128 flash dispatch.
+// Restrict the two-row register footprint to B60/ANV and prefill with
+// at least two full query tiles and one full key tile. No subgroup ABI.
+inline bool sdpa_prefill_tile_reuse_requested(
+    const char* env,
+    uint32_t vendor_id,
+    uint32_t device_id,
+    bool mesa_anv,
+    uint32_t q_len,
+    uint32_t k_len) {
+  return env != nullptr && std::strcmp(env, "1") == 0 &&
+      vendor_id == 0x8086u && device_id == 0xe211u && mesa_anv &&
+      q_len >= 64u && k_len >= 32u;
+}
+
 // Default for the ragged-K tail twins of the causal cooperative-matrix
 // flash prefill route (the -DTAIL_K=1 builds of
 // sdpa_prefill_flash_causal_coopmat*.comp). The tail epilogue computes

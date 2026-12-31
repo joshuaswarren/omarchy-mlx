@@ -23,6 +23,7 @@
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -1510,6 +1511,9 @@ std::vector<double> host_sdpa(
       for (int r = 0; r < rep; ++r) {
         int head = kv * rep + r;
         for (int qi = 0; qi < qL; ++qi) {
+          if (causal && offset + qi < 0) {
+            continue; // No visible key: leave this output row zero.
+          }
           double max_score = -1e30;
           std::vector<double> scores(kL);
           for (int ki = 0; ki < kL; ++ki) {
@@ -2093,47 +2097,287 @@ TEST_CASE("scaled_dot_product_attention respects strided sink storage") {
   require_close(flat(out, stream), want, 1e-5, "sdpa strided sinks");
 }
 
-TEST_CASE("scaled_dot_product_attention floors a fully masked bool mask") {
+TEST_CASE("scaled_dot_product_attention zeros only fully masked rows") {
   if (!compute_available()) {
     return;
   }
   Stream stream = gpu_stream();
-  const int B = 2, H = 4, KV = 2, qL = 8, kL = 8, D = 128;
-  const float scale = 1.0f / std::sqrt(float(D));
-  auto q_data = pattern(B * H * qL * D, 193);
-  auto k_data = pattern(B * KV * kL * D, 197);
-  auto v_data = pattern(B * KV * kL * D, 199);
-  array q = array(q_data.begin(), Shape{B, H, qL, D}, float32);
-  array k = array(k_data.begin(), Shape{B, KV, kL, D}, float32);
-  array v = array(v_data.begin(), Shape{B, KV, kL, D}, float32);
-  array mask = swapaxes(zeros({1, B, qL, kL}, bool_, stream), 0, 1, stream);
-  auto out = fast::scaled_dot_product_attention(
-      q, k, v, scale, -1, "", mask, std::nullopt, false, stream);
-  auto got = flat(out, stream);
-  for (size_t index = 0; index < got.size(); ++index) {
-    CHECK_MESSAGE(
-        std::isfinite(got[index]),
-        "fully masked output ",
-        index,
-        " must stay finite");
+  const auto& caps = omarchy::get_command_encoder(stream).device().capabilities();
+  // Batched decode, 512 prefill rows (subgroup softmax), and the
+  // long-row chunked softmax shape. The mask broadcasts over GQA heads.
+  const int B = 2, H = 4, KV = 2;
+  for (auto [qL, kL, D] : {std::tuple{1, 8, 128}, {64, 8, 8}, {1, 8192, 8}}) {
+    for (Dtype dtype : {float32, float16, bfloat16}) {
+      if ((dtype != float32 && !caps.storage_buffer_16bit_access) ||
+          (dtype == float16 && !caps.shader_float16) ||
+          (dtype == bfloat16 && !caps.shader_int16)) {
+        continue;
+      }
+      CAPTURE(qL);
+      CAPTURE(kL);
+      CAPTURE(dtype);
+      auto q = zeros({B, H, qL, D}, dtype, stream);
+      auto k = zeros({B, KV, kL, D}, dtype, stream);
+      auto v = ones({B, KV, kL, D}, dtype, stream);
+      auto mask = swapaxes(
+          concatenate(
+              {zeros({1, 1, qL, kL}, bool_, stream),
+               ones({1, 1, qL, kL}, bool_, stream)},
+              1,
+              stream),
+          0, 1, stream);
+      auto run = [&](const array& m) {
+        auto out = fast::scaled_dot_product_attention(
+            q, k, v, 1.0f, -1, "", m, std::nullopt, false, stream);
+        return flat(out, stream);
+      };
+      auto additive = [&](float hidden) {
+        return where(mask, array(0.0f, dtype), array(hidden, dtype), stream);
+      };
+      std::vector<double> want(B * H * qL * D, 1.0);
+      // Even a large finite bias is not a visibility mask.
+      require_close(run(additive(-10000.0f)), want, 0.0, "sdpa finite bias");
+      std::fill_n(want.begin(), H * qL * D, 0.0);
+      require_close(run(mask), want, 0.0, "sdpa bool mask");
+      require_close(
+          run(additive(-std::numeric_limits<float>::infinity())),
+          want, 0.0, "sdpa -inf mask");
+    }
   }
-  std::vector<double> want;
-  want.reserve(got.size());
-  for (int b = 0; b < B; ++b) {
-    for (int h = 0; h < H; ++h) {
-      for (int qi = 0; qi < qL; ++qi) {
-        for (int d = 0; d < D; ++d) {
-          double acc = 0.0;
-          for (int ki = 0; ki < kL; ++ki) {
-            int kv = h / (H / KV);
-            acc += v_data[((b * KV + kv) * kL + ki) * D + d];
+}
+
+TEST_CASE("scaled_dot_product_attention preserves unequal logits under a common finite bias") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream s = gpu_stream();
+  const auto& caps = omarchy::get_command_encoder(s).device().capabilities();
+  const int B = 2, H = 2, D = 8;
+  for (Dtype dtype : {float32, float16, bfloat16}) {
+    if ((dtype != float32 && !caps.storage_buffer_16bit_access) ||
+        (dtype == float16 && !caps.shader_float16) ||
+        (dtype == bfloat16 && !caps.shader_int16)) {
+      continue;
+    }
+    CAPTURE(dtype);
+    auto fill = [&](Shape shape, float x) {
+      return full(std::move(shape), array(x, dtype), dtype, s);
+    };
+    float floor = dtype == float16 ? -65504.0f
+        : dtype == bfloat16 ? -0x1.fep127f : -std::numeric_limits<float>::max();
+    // QK = -32. In FP16, adding -65504 first turns a valid row into -inf.
+    auto negative = fast::scaled_dot_product_attention(
+        fill({B, H, 1, D}, -2), fill({B, 1, 3, D}, 2),
+        fill({B, 1, 3, D}, 2), 1.0f, -1, "", fill({3}, floor),
+        std::nullopt, false, s);
+    require_close(flat(negative, s), std::vector<double>(B * H * D, 2.0),
+                  0.0, "negative dot and finite floor");
+
+    // Two keys yield logits 0 and 2. Subtract the common bias algebraically:
+    // even FP64 cannot represent the difference on top of the BF16 floor.
+    const double w = std::exp(2.0);
+    const double tol = dtype == float32 ? 1e-5 : dtype == float16 ? 0.003 : 0.02;
+    auto keys = concatenate({fill({B, 1, 1, D}, 0), fill({B, 1, 1, D}, 0.25f)}, 2, s);
+    auto values = concatenate({fill({B, 1, 1, D}, 1), fill({B, 1, 1, D}, 3)}, 2, s);
+    if (dtype == float32) {
+      // The two high words straddle a rounding boundary. Subtracting
+      // the low words first rounds the true difference of two to zero.
+      auto query = concatenate(
+          {fill({B, H, 1, 1}, 1), fill({B, H, 1, D - 1}, 0)}, 3, s);
+      auto check = [&](float left, float right, float bias) {
+        auto boundary = concatenate(
+            {fill({B, 1, 1, D}, left), fill({B, 1, 1, D}, right)}, 2, s);
+        auto out = fast::scaled_dot_product_attention(
+            query, boundary, values, 1.0f, -1, "", fill({2}, bias),
+            std::nullopt, false, s);
+        double ratio = std::exp(static_cast<double>(right) - left);
+        double expected = (1.0 + 3.0 * ratio) / (1.0 + ratio);
+        require_close(flat(out, s), std::vector<double>(B * H * D, expected),
+                      tol, "neighboring high words");
+      };
+      check(0x1.fffffep24f, 0x1p25f, 0x1.000002p49f);
+      check(-0x1.000004p22f, -0x1.fffffep21f, -0x1p46f);
+    }
+    // The largest bias can belong to a losing key. Subtracting it from
+    // every key before narrowing would turn the winning logits 0 and 2
+    // into a tie. A sink at zero must still contribute one unit of mass.
+    float pos = dtype == float16 ? 10000.0f : 0x1p28f;
+    auto mixed_keys = concatenate({fill({B, 1, 1, D}, -pos / 4), keys}, 2, s);
+    auto mixed_values = concatenate({fill({B, 1, 1, D}, 0), values}, 2, s);
+    auto mixed_bias = concatenate({fill({1}, pos), fill({2}, 0)}, 0, s);
+    for (bool with_sink : {false, true}) {
+      CAPTURE(with_sink);
+      std::optional<array> sink;
+      if (with_sink) {
+        sink = fill({H}, 0);
+      }
+      auto out = fast::scaled_dot_product_attention(
+          fill({B, H, 1, D}, 1), mixed_keys, mixed_values, 1.0f, -1,
+          "", mixed_bias, sink, false, s);
+      double expected = (1.0 + 3.0 * w) / (1.0 + w + (with_sink ? 1.0 : 0.0));
+      require_close(flat(out, s), std::vector<double>(B * H * D, expected),
+                    tol, "a large bias on a losing key");
+    }
+    // Distinct values and nonzero offsets distinguish [B,H] at Q=1
+    // from [Q,H] at Q>1. Every head reads a separate strided key bias.
+    auto masked = slice(
+        astype(reshape(array({9, 1, 8, 0, 9, -1, 8, 1}), {1, H, 1, 4}, s), dtype, s),
+        {0, 0, 0, 1}, {1, H, 1, 4}, {1, 1, 1, 2}, s);
+    for (int length : {1, 3}) {
+      int rows = length == 1 ? B : length;
+      auto sinks = slice(
+          astype(reshape(array({9, -1, 9, 0, 9, 1, 9, 2, 9, 3, 9, 4}), {3, 4}, s), dtype, s),
+          {0, 1}, {rows, 4}, {1, 2}, s);
+      auto result = fast::scaled_dot_product_attention(
+          fill({B, H, length, D}, 1), keys, values, 1.0f, -1,
+          "", masked, sinks, false, s);
+      std::vector<double> target;
+      for (int batch = 0; batch < B; ++batch) {
+        for (int h = 0; h < H; ++h) {
+          for (int q = 0; q < length; ++q) {
+            double left = std::exp(h ? -1.0 : 1.0);
+            double right = std::exp(h ? 3.0 : 2.0);
+            double extra = std::exp(2.0 * (length == 1 ? batch : q) + h - 1);
+            target.insert(target.end(), D, (left + 3 * right) / (left + right + extra));
           }
-          want.push_back(acc / kL);
+        }
+      }
+      require_close(flat(result, s), target, tol, "offset mask and sink");
+    }
+    for (float b : {floor, -floor, -10000.0f}) {
+      CAPTURE(b);
+      for (int length : {1, 3}) {
+        auto q = fill({B, H, length, D}, 1);
+        auto mask = fill({B, 1, length, 2}, b);
+        for (int layout : {0, 1, 2}) {
+          CAPTURE(length);
+          CAPTURE(layout);
+          std::optional<array> sink;
+          if (layout == 1) {
+            sink = fill({H}, b);
+          } else if (layout == 2) {
+            sink = fill({length == 1 ? B : length, H}, b);
+          }
+          auto out = fast::scaled_dot_product_attention(
+              q, keys, values, 1.0f, -1, "", mask, sink, false, s);
+          double expected = (1.0 + 3.0 * w) / (1.0 + w + (sink ? 1.0 : 0.0));
+          require_close(flat(out, s), std::vector<double>(B * H * length * D, expected),
+                        tol, "finite key and sink translation");
         }
       }
     }
   }
-  require_close(got, want, 1e-5, "sdpa fully masked broadcast gqa mean");
+}
+
+TEST_CASE("BF16 online masked attention zeros a hidden query row") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  const auto& caps = omarchy::get_command_encoder(stream).device().capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16) {
+    return;
+  }
+  // Nine queries exclude single-MS and 16 keys fall below split-MS.
+  const int qL = 9, kL = 16, D = 128;
+  auto q = contiguous(zeros({1, 1, qL, D}, bfloat16, stream), false, stream);
+  auto k = contiguous(zeros({1, 1, kL, D}, bfloat16, stream), false, stream);
+  auto v = contiguous(ones({1, 1, kL, D}, bfloat16, stream), false, stream);
+  auto mask = concatenate(
+      {zeros({1, 1, 1, kL}, bool_, stream),
+       ones({1, 1, qL - 1, kL}, bool_, stream)},
+      2, stream);
+  auto additive = where(
+      mask, array(0.0f, bfloat16),
+      array(-std::numeric_limits<float>::infinity(), bfloat16), stream);
+  std::vector<double> want(qL * D, 1.0);
+  std::fill_n(want.begin(), D, 0.0);
+  for (const auto& m : {mask, additive}) {
+    auto out = fast::scaled_dot_product_attention(
+        q, k, v, 1.0f, -1, "", m, std::nullopt, false, stream);
+    out.eval();
+    omarchy::get_command_encoder(stream).synchronize();
+    auto kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+    if (kernel != static_cast<int64_t>(
+            omarchy::ComputeKernel::SdpaDecodeOnlineMaskSinksSg32BF16Hd128)) {
+      skip("online masked kernel unavailable, checking the selected route");
+    }
+    require_close(flat(out, stream), want, 0.0, "sdpa online mask");
+  }
+}
+
+TEST_CASE("masked BF16 batch decode zeros rows with no visible keys") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto& encoder = omarchy::get_command_encoder(stream);
+  const auto& caps = encoder.device().capabilities();
+  if (!caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+      encoder.device().compute().binding_limit() < 5) {
+    return;
+  }
+  constexpr int heads = 16, kv_heads = 8, keys = 256, width = 128;
+  auto q = contiguous(zeros({2, heads, 1, width}, bfloat16, stream), false, stream);
+  auto k = contiguous(zeros({2, kv_heads, keys, width}, bfloat16, stream), false, stream);
+  auto v = contiguous(ones({2, kv_heads, keys, width}, bfloat16, stream), false, stream);
+  auto mask = reshape(
+      concatenate({ones({keys}, bool_, stream), zeros({keys}, bool_, stream)}, 0, stream),
+      {2, 1, 1, keys}, stream);
+  auto additive = where(
+      mask, array(0.0f, bfloat16),
+      array(-std::numeric_limits<float>::infinity(), bfloat16), stream);
+  auto sdpa = [&](const std::optional<array>& m) {
+    return fast::scaled_dot_product_attention(
+        q, k, v, 1.0f / std::sqrt(float(width)), -1, "", m, std::nullopt, false, stream);
+  };
+  // Materialize inputs first so the count measures the attention call alone.
+  eval(q, k, v, additive);
+  encoder.synchronize();
+  auto dispatches = [&](const std::optional<array>& m) {
+    auto& count = omarchy::trace::counters().vk_compute_dispatches;
+    uint64_t before = count.load();
+    sdpa(m).eval();
+    encoder.synchronize();
+    return count.load() - before;
+  };
+  if (dispatches(std::nullopt) != 1) {
+    skip("native BF16 decode route unavailable");
+    return;
+  }
+  struct MaskOverride {
+    const char* name = "MLX_OMARCHY_SDPA_DECODE_BOOL_MASK";
+    std::optional<std::string> saved = std::getenv(name)
+        ? std::optional<std::string>{std::getenv(name)}
+        : std::nullopt;
+    ~MaskOverride() {
+      if (saved) {
+        setenv(name, saved->c_str(), 1);
+      } else {
+        unsetenv(name);
+      }
+      omarchy::env_note_eval();
+    }
+  } guard;
+  REQUIRE(setenv(guard.name, "1", 1) == 0);
+  omarchy::env_note_eval();
+  auto launched = dispatches(additive);
+  auto kernel = omarchy::trace::counters().last_dispatched_kernel.load();
+  if (kernel != static_cast<int64_t>(
+          omarchy::ComputeKernel::SdpaDecodeMaskedBF16Hd128)) {
+    skip("native masked kernel unavailable, checking the selected route");
+  } else {
+    CHECK_EQ(launched, 1u);
+  }
+  auto hidden = flat(sdpa(mask), stream);
+  auto biased = flat(sdpa(additive), stream);
+  REQUIRE_EQ(hidden.size(), 2 * heads * width);
+  REQUIRE_EQ(biased.size(), hidden.size());
+  for (size_t i = 0; i < hidden.size(); ++i) {
+    float expected = i < hidden.size() / 2 ? 1.0f : 0.0f;
+    REQUIRE_EQ(hidden[i], expected);
+    REQUIRE_EQ(biased[i], expected);
+  }
 }
 
 TEST_CASE("fp8 conversion matches the upstream bit algorithm") {

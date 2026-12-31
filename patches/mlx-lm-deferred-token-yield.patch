@@ -1,6 +1,12 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -658,41 +658,73 @@
+@@ -568,4 +568,5 @@
+     # Create the KV cache for generation
++    reuse_cache = prompt_cache is not None
+     if prompt_cache is None:
+         prompt_cache = cache.make_prompt_cache(
+             model,
+@@ -658,41 +659,84 @@
          mx.async_eval(y)
      else:
          mx.async_eval(y, logprobs)
@@ -24,6 +30,12 @@
 +    # the reader materializes them. MLX_OMARCHY_DEFER_TOKENS=0 restores
 +    # the eager loop.
 +    defer_tokens = int(os.environ.get("MLX_OMARCHY_DEFER_TOKENS", "8"))
++    # Only run ahead on reusable caches that can rewind every decode step.
++    # A rotating cache can lose that ability mid-run; recurrent state never has it.
++    if reuse_cache and not all(
++        type(c) in (cache.KVCache, cache.QuantizedKVCache) for c in prompt_cache
++    ):
++        defer_tokens = 0
 +    if defer_tokens > 0:
 +        import queue as _queue
 +        import threading as _threading
@@ -92,19 +104,30 @@
 +                _inq.put((y, logprobs))
 +                backlog += 1
 +                if backlog > defer_tokens:
-+                    yield _take()
++                    result = _take()
 +                    backlog -= 1
++                    yield result
 +            if n % 256 == 0:
 +                mx.clear_cache()
 +            y, logprobs = next_y, next_logprobs
 +            n += 1
 +        if _inq is not None:
 +            while backlog:
-+                yield _take()
++                result = _take()
 +                backlog -= 1
++                yield result
 +    finally:
 +        if _inq is not None:
 +            _inq.put(None)
++            # Both yield sites exclude the delivered token from the backlog.
++            if reuse_cache and backlog:
++                cache.trim_prompt_cache(prompt_cache, backlog)
  
  
  # mlx-omarchy speculative verify. A verify pass scores every drafted position, so
+@@ -1135,3 +1179,5 @@
++        # Release deferred lookahead before exposing the final response.
++        token_generator.close()
+         detokenizer.finalize()
+         yield GenerationResponse(
+             text=detokenizer.last_segment,
