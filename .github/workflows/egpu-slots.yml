@@ -64,6 +64,7 @@ jobs:
           cat > "$RUNNER_TEMP/g29-leg.sh" <<'SH'
           #!/bin/bash
           set -uo pipefail
+          unset __EGL_VENDOR_LIBRARY_FILENAMES
           if flock -n /tmp/m1-gpu.lock timeout -k 15s 40m \
               python3 scripts/bench_egpu_slots.py --model "$EGPU_POOL_MODEL" --output "$EGPU_SLOTS_RECEIPT"; then
             rc=0
@@ -85,7 +86,6 @@ jobs:
             --setenv=G29_LEG_RC="$rc_file" \
             --setenv=HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
             --setenv=EGPU_FIRMWARE_0="${EGPU_FIRMWARE_0:-}" \
-            --unsetenv=__EGL_VENDOR_LIBRARY_FILENAMES \
             /usr/bin/bash "$RUNNER_TEMP/g29-leg.sh"
           while [ ! -f "$rc_file" ]; do
             if ! systemctl --user is-active --quiet "$unit"; then
