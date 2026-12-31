@@ -19,8 +19,10 @@ the page generator or the Metal program changes.
 
 `formats` grades DIR/formats.json, the sparse residency support of every
 VkFormat the device enables. It exits 1 when a report is missing, empty or
-malformed, or when two processes disagree. Otherwise it writes the report with
-its totals to FILE and prints the gaps as Markdown.
+malformed, when two processes disagree, or when a format with sparse residency
+has no entry. The suite lists those formats in residency_formats, from a second
+driver query. Otherwise it writes the report with its totals to FILE and prints
+the gaps as Markdown.
 """
 
 import argparse
@@ -191,6 +193,16 @@ def load_format_report(path):
     names = [entry.get("format") for entry in formats]
     if len(set(names)) != len(names):
         defects.append(f"{path} lists a format twice")
+    residency = report.get("residency_formats")
+    if not isinstance(residency, list) or not residency:
+        defects.append(f"{path} names no format with sparse residency")
+        residency = []
+    reported = {entry.get("format"): entry.get("sparse_residency") for entry in formats}
+    for name in residency:
+        if name not in reported:
+            defects.append(f"{path}: {name} has sparse residency but no report entry")
+        elif reported[name] != "supported":
+            defects.append(f"{path}: {name} has sparse residency but is reported {reported[name]}")
     if len(names) > report.get("formats_queried", 0):
         defects.append(f"{path} lists more formats than the suite queried")
     tested = [entry["format"] for entry in formats if entry.get("parity_tested")]
@@ -235,6 +247,7 @@ def check_formats(vulkan_dirs):
         f"- Image: {report['image']}",
         f"- Enabled formats: {len(formats)} of {report['formats_queried']} queried",
         f"- Sparse residency supported: {len(supported)}",
+        f"- Formats with residency and no entry: 0 of {len(report['residency_formats'])}",
         f"- Sparse residency unsupported: {len(unsupported)}",
         f"- Supported, but no texel parity case: {len(untested)}",
         "",

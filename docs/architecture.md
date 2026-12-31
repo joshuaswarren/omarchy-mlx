@@ -94,7 +94,8 @@ The Vulkan backend owns these responsibilities:
   `.github/workflows/sparse-texture-parity.yml` uploads pages on an M1 Max and
   requires every texel to equal the page a Metal sparse heap stored. The same
   job publishes `sparse-format-report.json`: every `VkFormat` the driver
-  enables, with its 2D sparse residency support.
+  enables, with its 2D sparse residency support. The `sparse-format-report` job
+  fails when a format with sparse residency has no entry in that report.
   `CommandEncoder::unmap_texture_page` unbinds a sparse page and frees its memory
   while keeping the image; `map_texture_page` backs it again and uploads new texels.
   `TexturePage::residency` is `Unbound`, `Pending`, `Bound` or `Resident`. A page
