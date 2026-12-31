@@ -1,0 +1,140 @@
+name: Review SLA
+
+# Enforces the PR review SLA (default 24h; override via repository variable
+# REVIEW_SLA_HOURS).
+#
+# - On pull_request (no paths filter): runs offline negative controls + unit
+#   tests, then evaluates this PR and fails the `review-sla` job if it has been
+#   left unreviewed past the SLA window.
+# - On pull_request_review / issue_comment: refreshes the `review-sla` commit
+#   status on the PR head SHA immediately when a review or verdict comment lands.
+# - On hourly schedule / workflow_dispatch: sweeps open PRs and updates the
+#   `review-sla` commit status so PRs that age past the SLA without new pushes
+#   fail CI until reviewed.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  issue_comment:
+    types: [created, edited]
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Optional PR number to check (omit to sweep all open PRs)'
+        required: false
+        type: string
+      sla_hours:
+        description: 'Override review SLA window in hours (default: 24)'
+        required: false
+        type: string
+
+concurrency:
+  group: review-sla-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  review-sla:
+    name: review-sla
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Negative control and unit tests
+        run: |
+          python3 -P scripts/ci/review_sla_gate.py negative-control
+          python3 -m unittest discover -s tests -p test_review_sla_gate.py -v
+      - name: Check pull request review SLA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REVIEW_SLA_HOURS: ${{ vars.REVIEW_SLA_HOURS || '24' }}
+        run: |
+          python3 -P scripts/ci/review_sla_gate.py check-pr \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr "$PR_NUMBER" \
+            --sla-hours "$REVIEW_SLA_HOURS" \
+            --summary-file "$GITHUB_STEP_SUMMARY"
+
+  review-sla-event:
+    name: review-sla-event
+    if: >-
+      github.event_name == 'pull_request_review' ||
+      (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Refresh PR review SLA commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+          REVIEW_SLA_HOURS: ${{ vars.REVIEW_SLA_HOURS || '24' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 -P scripts/ci/review_sla_gate.py check-pr \
+            --repo "$GITHUB_REPOSITORY" \
+            --pr "$PR_NUMBER" \
+            --sla-hours "$REVIEW_SLA_HOURS" \
+            --publish-status \
+            --target-url "$RUN_URL" \
+            --summary-file "$GITHUB_STEP_SUMMARY" \
+            --no-fail-exit
+
+  review-sla-sweep:
+    name: review-sla-sweep
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Sweep open PRs or check dispatched PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          REVIEW_SLA_HOURS: ${{ inputs.sla_hours || vars.REVIEW_SLA_HOURS || '24' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -n "$PR_NUMBER" ]; then
+            python3 -P scripts/ci/review_sla_gate.py check-pr \
+              --repo "$GITHUB_REPOSITORY" \
+              --pr "$PR_NUMBER" \
+              --sla-hours "$REVIEW_SLA_HOURS" \
+              --publish-status \
+              --target-url "$RUN_URL" \
+              --summary-file "$GITHUB_STEP_SUMMARY"
+          else
+            python3 -P scripts/ci/review_sla_gate.py sweep \
+              --repo "$GITHUB_REPOSITORY" \
+              --sla-hours "$REVIEW_SLA_HOURS" \
+              --publish-status \
+              --target-url "$RUN_URL" \
+              --summary-file "$GITHUB_STEP_SUMMARY"
+          fi
