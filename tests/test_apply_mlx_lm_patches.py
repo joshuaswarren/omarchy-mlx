@@ -124,16 +124,17 @@ class PatchBinaryContract(unittest.TestCase):
     def test_patch_that_also_reverses_exactly_is_not_applied_again(self):
         # Applies forward AND reverses at fuzz 0: its hunks are already in place
         # with recurring context (mlx-lm-q4-sdpa-decode.patch, #2562). It is
-        # reported as applied and patch(1) never runs without --dry-run.
+        # reported as applied without a write. Only the backup option probe
+        # may run outside --dry-run. The probe alone cannot satisfy this test.
         log = self.root / "case4" / "patch-calls.log"
         fake = f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{log}"\nexit 0\n'
         fakebin = make_fakebin(self.root / "case4", fake_patch=fake)
         out = run_script(self.root / "case4", fakebin)
         self.assertRegex(out.stdout,
                          r"(?m)^already applied: mlx-lm-tool-call-arguments\.patch$")
-        calls = log.read_text().splitlines()
+        calls = [c for c in log.read_text().splitlines() if c != "--version"]
         self.assertTrue(calls)
-        self.assertEqual([c for c in calls if "--dry-run" not in c], [])
+        self.assertEqual([c for c in calls if "--dry-run" not in c.split()], [])
 
 
 if __name__ == "__main__":
