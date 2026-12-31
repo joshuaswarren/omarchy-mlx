@@ -8,7 +8,8 @@ target where the drafter has been fitted to the target's measured
 transitions; it is NOT a trained-model 2x claim. The gate says so in its
 own verdict line.
 
-  0  receipt complete, Apple Silicon GPU, provenance verified=match, ABBA
+  0  receipt complete, receipted GPU (Apple Silicon or the documented
+     omarchy-egpu-pool card), provenance verified=match, ABBA
      legs intact and consistent with the summary (means, ratio, acceptance
      recomputed from the legs, not trusted), the mixed oQ3e/STQ-4 arm wired
      (real stq_decode, no CPU inverse), DFlash2 suffix drafting ran only in
@@ -16,7 +17,7 @@ own verdict line.
      bootstrap CI for the B/A effective-tok/s ratio sits at or above
      --min-ratio (default 2.0).
   2  receipt missing or unreadable.
-  3  malformed: wrong schema, CPU or non-Apple device, valid_for_comparison
+  3  malformed: wrong schema, CPU or non-receipted device, valid_for_comparison
      false, a leg that did not decode, tok_s inconsistent with
      decode_tokens/decode_s, summary or acceptance not matching the legs,
      drafting in arm A or none in arm B, the CPU inverse shim installed,
@@ -42,6 +43,14 @@ from pathlib import Path
 SCHEMA = "spec-quant-abba/3"
 STQ_MODE = "pair1-w16-v1"
 APPLE_DEVICE_PREFIX = "Apple M"
+# The omarchy-egpu-pool runner (jw16) exposes an Intel Arc Pro B60 (BMG G21)
+# eGPU as the default Vulkan device — that card IS the pool's receipted
+# hardware (receipts/2026-12-31-g29-egpu-slot-throughput). The wired-path
+# ceiling receipt claims the pool's card, so accept its exact PCI identity
+# beside Apple Silicon iGPUs; any other vendor string stays refused.
+POOL_DEVICE_NAMES = frozenset({
+    "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)",
+})
 MIN_ACCEPTANCE = 0.5
 EXIT_OK = 0
 EXIT_MISSING = 2
@@ -89,8 +98,10 @@ def _check(receipt, min_ratio, min_cycles, min_tokens):
     if not isinstance(device, dict) or device.get("type") != "gpu":
         return EXIT_MALFORMED, f"device is {device!r}, not a gpu"
     name = device.get("device_name")
-    if not isinstance(name, str) or not name.startswith(APPLE_DEVICE_PREFIX):
-        return EXIT_MALFORMED, f"device_name {name!r} is not an Apple Silicon GPU"
+    if not isinstance(name, str) or not (
+        name.startswith(APPLE_DEVICE_PREFIX) or name in POOL_DEVICE_NAMES
+    ):
+        return EXIT_MALFORMED, f"device_name {name!r} is not an accepted receipt device"
     if receipt.get("valid_for_comparison") is not True:
         return EXIT_MALFORMED, "valid_for_comparison is not true"
 
@@ -285,6 +296,8 @@ CONTROLS = (
     ({"environment": {"provenance": {"verified": "match"}, "device": {"type": "cpu"}}}, EXIT_MALFORMED, "cpu device"),
     ({"environment": {"provenance": {"verified": "match"}, "device": {"type": "gpu", "device_name": "NVIDIA B60"}}},
      EXIT_MALFORMED, "non-Apple device"),
+    ({"environment": {"provenance": {"verified": "match"}, "device": {"type": "gpu", "device_name": "Intel(R) Arc(tm) A770 Graphics"}}},
+     EXIT_MALFORMED, "wrong pool card"),
     ({"environment": {"provenance": {"verified": "match"}, "device": {"type": "gpu"}}},
      EXIT_MALFORMED, "missing device_name"),
     ({"valid_for_comparison": False}, EXIT_MALFORMED, "smoke run"),
