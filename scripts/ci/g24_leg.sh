@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Strict mode first: tests/test_shell_strict_mode.py requires it within the
+# first 30 lines of every tracked .sh.
+set -euo pipefail
 # G24 hardware leg body, called by .github/workflows/g24-egpu-bench.yml as
 #
 #   bash scripts/ci/g24_leg.sh build   # CPU work only: overlay venv + pinned mlx wheel; no GPU, no lock
@@ -36,7 +39,6 @@
 # Environment (exported by the workflow steps): LEG_PYTHON, LEG_CYCLES,
 # LEG_TOKENS, RUNNER_TEMP, HF_HUB_OFFLINE, MLX_OMARCHY_DFLASH2_KERNELS.
 # The current directory must be the repo checkout.
-set -euo pipefail
 
 require_env() {
   [[ -f scripts/spec_quant_abba.py ]] || {
