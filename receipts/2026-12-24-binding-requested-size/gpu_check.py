@@ -1,6 +1,6 @@
 """Arrays that fit maxStorageBufferRange while their rounded allocation does not, on a real GPU.
 
-    python gpu_check.py            # needs about 8 GB free, on a part whose limit is 2^31 - 1
+    python gpu_check.py            # needs about 8 GB free at a 2^31 - 1 byte limit, 16 GB at 2^32 - 1
 
 Prints one line per check and exits 1 if any fails. A wheel without the fix fails "elementwise" with the
 maxStorageBufferRange refusal. Every element is compared on the host. --dry-run LIMIT runs the same checks
@@ -29,8 +29,12 @@ if not dry and prov["verified"] != "match":
 info = mx.device_info()
 limit = dry or info["max_storage_buffer_range"]
 print("device:", info.get("device_name"), "| limit:", limit, flush=True)
-if not dry and (limit != 2**31 - 1 or mx.default_device().type != mx.DeviceType.gpu):
-    sys.exit("needs the GPU of a part with a 2^31 - 1 byte limit; no result")
+# Every size below derives from the limit the driver reports, so any limit
+# of at least 2^31 - 1 exercises the same class. Borealis advertised
+# 2^31 - 1 when this was written; the 2026-12 fleet build advertises
+# 2^32 - 1, which needs about 16 GB free instead of 8.
+if not dry and (limit < 2**31 - 1 or mx.default_device().type != mx.DeviceType.gpu):
+    sys.exit("needs the GPU of a part with a limit of at least 2^31 - 1 bytes; no result")
 
 items = limit // 16 * 4  # int32: the largest array that is bound; the allocator rounds it past the limit
 failed = []

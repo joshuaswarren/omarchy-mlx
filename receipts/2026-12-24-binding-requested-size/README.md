@@ -1,6 +1,12 @@
 # Bind arrays that fit the 2 GiB limit when their allocation does not
 
-**Status: the GPU check has not run.** `gpu_check.py` must pass on one Mac before this merges.
+**Status: the GPU check passed 2026-12-31 on jw16 (Apple M1 Max G13C, Borealis Mesa 26.3.0-devel).**
+The control (release v0.7.58 wheel `53062f88`, pre-fix) failed `elementwise` and every other fitting-array
+check with the `maxStorageBufferRange` refusal and exited 1; the wheel built from the merge commit
+`a6413bf9a` passed all seven checks (every element host-compared) and exited 0. One caveat, recorded in
+`gpu_check.py`: the fleet driver advertises a 2^32 - 1 byte limit, not the 2^31 - 1 this receipt expected,
+so the run exercised the same class at the 4 GiB scale the driver actually enforces. The guard now
+accepts the device-reported limit instead of pinning 2^31 - 1.
 
 ## The problem
 
@@ -35,7 +41,7 @@ bytes do, it binds as much of the block as the limit allows.
 
 ## GPU check
 
-About 8 GB free, on a part with the 2^31 - 1 limit (M1 Max or M2 Max), with a wheel built from this branch:
+About 8 GB free at a 2^31 - 1 byte limit (16 GB at 2^32 - 1), on an Apple part (M1 Max or M2 Max), with a wheel built from this branch:
 
 ```sh
 python receipts/2026-12-24-binding-requested-size/gpu_check.py
