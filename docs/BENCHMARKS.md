@@ -404,6 +404,12 @@ two `MLX_OMARCHY_*` switches. The step summary carries the table, and
 `egpu-slots-<run_id>-<attempt>`. Pull requests run the contract tests and the
 planted-defect suite only.
 
+Every pull request also runs `egpu-pool-health`, part of the required `numerics spec`
+check. For each card it takes the newest `receipts/**/egpu-slots.json` and fails when the
+slot waves or temperature samples are missing, the run is over 30 days old, or the card
+reached the 85 °C pool limit of NeuralSplice's slot admission. To refresh a receipt,
+dispatch the workflow above on `main` and commit its `egpu-slots.json` under `receipts/`.
+
 ## Agent slots on a two-eGPU pool (llama.cpp)
 
 [`bench_egpu_pair_llama.py`](../scripts/bench_egpu_pair_llama.py) measures **4, 8 and 16
