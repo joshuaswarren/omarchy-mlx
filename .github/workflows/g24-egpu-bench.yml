@@ -8,12 +8,13 @@ name: G24 wired-path ceiling receipt (quantized + speculative ABBA)
 # LIMIT of the wired path, NOT a trained-model 2x claim: the drafter is
 # fitted to the target's measured transition table, and the gate says so.
 #
-#   0  receipt substantiates the wired-path ceiling (Apple Silicon GPU,
+#   0  receipt substantiates the wired-path ceiling (receipted GPU: the
+#      pool's Intel Arc Pro B60 (BMG G21) eGPU or an Apple Silicon iGPU,
 #      provenance verified=match, summary recomputed from the legs,
 #      exact-match parity, bootstrap ratio CI low >= --min-ratio 2.0,
 #      >= --min-cycles 3, >= --min-tokens 64)
 #   2  receipt missing or unreadable
-#   3  malformed (schema, provenance, CPU/non-Apple device, smoke run, CPU
+#   3  malformed (schema, provenance, CPU/non-receipted device, smoke run, CPU
 #      inverse shim, summary not matching legs, ABBA or draft counters
 #      broken, null numbers)
 #   4  the ceiling claim is unmet (too few cycles/tokens, ratio CI below the
