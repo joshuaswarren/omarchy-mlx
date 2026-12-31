@@ -117,17 +117,6 @@ jobs:
             ls /usr/lib/omarchy-mlx/venv/bin/python "$HOME"/venv*/bin/python 2>/dev/null || true
             exit 3
           }
-      - name: Verify the mlx-lm patch series (report only; repair happens under the lock)
-        run: |
-          set -euo pipefail
-          # Verify-only pass. A root-owned provisioned venv that already
-          # carries the series passes without write access; anything else is
-          # repaired under the GPU lock in the leg step (sudo fallback), so
-          # the live venv is never rewritten while another job holds the
-          # lock.
-          # Non-fatal: a lagging venv is repaired under the GPU lock below.
-          bash scripts/apply-mlx-lm-patches.sh "$(dirname "$(dirname "$LEG_PYTHON")")" || \
-            echo "series not in place for this checkout; repairing under the GPU lock"
       - name: Run the ABBA leg (patch series + benchmark under the host GPU lock)
         run: |
           set -euo pipefail
