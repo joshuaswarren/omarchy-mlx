@@ -25,12 +25,16 @@ def candidate():
 
 
 def rule_windows(count, vocab=128):
-    """Deterministic windows over a two-token rule: next = (7a + 3b + 1) % v."""
+    """Deterministic windows over a two-token rule: next = (7a + 3b + 1) % v.
+
+    Rows carry WINDOW trunk tokens plus DRAFT_WIDTH continuation tokens, the
+    label depth the labeller reads from the candidate's forward.
+    """
     windows = []
     for i in range(count):
         left, right = (i * 11 + 3) % vocab, (i * 5 + 1) % vocab
         row = [left, right]
-        for _ in range(g24_drafter.WINDOW - 2):
+        for _ in range(g24_drafter.WINDOW + g24_drafter.DRAFT_WIDTH - 2):
             row.append((row[-2] * 7 + row[-1] * 3 + 1) % vocab)
         windows.append(row)
     return windows
@@ -49,8 +53,9 @@ def test_distilled_drafter_learns_the_candidate_and_proposes_deterministically(c
     from scripts.g24_drafter import TinyDrafter, _block_loss_and_head1_agreement
     mx.random.seed(g24_drafter.SEED)
     untrained = TinyDrafter(128)
-    xs = np.array(corpus[-30:], dtype=np.int32)
-    ys = np.array(g24_drafter.label_windows(candidate, xs.tolist()), dtype=np.int32)
+    xs = np.array([row[:g24_drafter.WINDOW] for row in corpus[-30:]], dtype=np.int32)
+    ys = np.array(g24_drafter.label_windows(candidate, corpus[-30:]), dtype=np.int32)
+    assert ys.shape[1] == g24_drafter.DRAFT_WIDTH
     _, agree_after, total = _block_loss_and_head1_agreement(trained, xs, ys)
     _, agree_before, _ = _block_loss_and_head1_agreement(untrained, xs, ys)
     assert agree_after / total > agree_before / total

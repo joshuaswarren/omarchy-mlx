@@ -47,11 +47,13 @@ TRAIN_URL = ('https://raw.githubusercontent.com/openai/grade-school-math/'
 
 
 class TinyDrafter(nn.Module):
-    """One-layer trunk with per-position heads over a tied embedding.
+    """One-layer trunk; every head reads the LAST position plus a shift.
 
-    ``__call__`` returns ``width`` logits tensors [B, T', vocab] (T' =
-    T-width+1). Head i reads the hidden state ``width-1-i`` steps before the
-    end plus a learned per-head shift, so all heads come from ONE trunk pass.
+    All ``width`` heads come from ONE trunk pass over the anchor position, so
+    a propose costs one small forward and a single device sync no matter how
+    wide the block is. CI 52909152227 showed the per-position variant (logits
+    over all 62 trunk positions, three syncs per propose) cost more per round
+    than the verify it saved: arm B fell to 0.81x on SmolLM2.
     """
 
     def __init__(self, vocab: int, hidden: int = HIDDEN, width: int = DRAFT_WIDTH):
@@ -88,9 +90,8 @@ class TinyDrafter(nn.Module):
         return x + self.mlp(self.ln2(x))
 
     def __call__(self, tokens):
-        h = self.trunk(tokens)
-        w = self.width
-        h = h[:, : h.shape[1] - w + 1, :]
+        """Width logits tensors [B, vocab], all from the last position."""
+        h = self.trunk(tokens)[:, -1, :]
         return [head(h + self.head_shift[i]) for i, head in enumerate(self.heads)]
 
 
@@ -104,17 +105,26 @@ def training_questions():
 
 
 def build_label_windows(tokenizer, questions, prefix_ids):
-    """Token windows (prefixed with the benchmark prefix) for labelling."""
+    """Windows prefixed with the benchmark prefix, padded to the label depth.
+
+    A window carries ``WINDOW`` trunk tokens plus ``width`` extra tokens so
+    the candidate's forward yields a greedy argmax for every drafted depth.
+    """
     windows = []
     for question in questions:
-        ids = (list(prefix_ids) + tokenizer.encode(question, add_special_tokens=False))[:WINDOW + 1]
+        ids = (list(prefix_ids) + tokenizer.encode(question, add_special_tokens=False))
         if len(ids) >= WINDOW:
-            windows.append(ids[:WINDOW])
+            windows.append(ids[:WINDOW + DRAFT_WIDTH])
     return windows
 
 
 def label_windows(candidate, windows):
-    """The candidate's own teacher-forced greedy argmax per window position."""
+    """The candidate's greedy argmax after each window position, per depth.
+
+    Row i of the result is [argmax after position WINDOW-1, after WINDOW,
+    ...], the teacher-forced continuation of that window's own prefix - one
+    candidate forward per window.
+    """
     from mlx_lm.models.cache import KVCache
 
     labels = []
@@ -122,7 +132,8 @@ def label_windows(candidate, windows):
     for i, window in enumerate(windows):
         cache = [KVCache() for _ in candidate.layers]
         logits = candidate(mx.array([window]), cache=cache)
-        labels.append(logits[0].argmax(axis=-1).astype(mx.int32).tolist())
+        tail = logits[0, WINDOW - 1: WINDOW - 1 + DRAFT_WIDTH].argmax(axis=-1).astype(mx.int32).tolist()
+        labels.append(tail)
         if (i + 1) % 1000 == 0:
             print(f'  distilled labels {i + 1}/{len(windows)} ({time.time() - t0:.0f}s)', flush=True)
     return labels
@@ -132,26 +143,24 @@ EVAL_CHUNK = 64
 
 
 def _block_loss_and_head1_agreement(drafter, xs, ys):
-    """CE summed over the block heads, plus head-1 top-1 agreement.
+    """Mean CE over the block heads, plus head-1 top-1 agreement.
 
-    Chunks rows: logits for one chunk are [chunk, T', vocab], and an
+    ``ys`` rows carry one greedy label per drafted depth. Chunks rows: one
     unchunked holdout pass (10% of the corpus) overflowed Metal's 4 GB
-    buffer at llama's vocabulary.
+    buffer at llama's vocabulary (CI 52909152227).
     """
     xs, ys = mx.array(xs), mx.array(ys)
     w = drafter.width
     losses = []
     agree = total = 0
     chunks = 0
-    for b in range(0, xs.shape[0] - w + 1, EVAL_CHUNK):
+    for b in range(0, xs.shape[0], EVAL_CHUNK):
         logits = drafter(xs[b:b + EVAL_CHUNK])
         for i in range(w):
-            targets = ys[b:b + EVAL_CHUNK, w - 1 - i: xs.shape[1] - i]
-            losses.append(nn.losses.cross_entropy(
-                logits[i].reshape(-1, drafter.vocab), targets.reshape(-1), reduction='mean'))
-            pred = logits[0].argmax(axis=-1)
-            agree += int((pred == ys[b:b + EVAL_CHUNK, w - 1: xs.shape[1]]).sum())
-            total += pred.size
+            targets = ys[b:b + EVAL_CHUNK, i]
+            losses.append(nn.losses.cross_entropy(logits[i], targets, reduction='mean'))
+            agree += int((logits[0].argmax(axis=-1) == targets).sum())
+            total += targets.size
         chunks += 1
     if not chunks:
         raise ValueError('agreement batch smaller than the block width')
@@ -223,4 +232,5 @@ class DistilledSuffixDrafter:
             raise ValueError(f'distilled drafter proposes {self.net.width} tokens, got {k}')
         ctx = list(context)[-self.DRAFTER_CONTEXT:]
         logits = self.net(mx.array([ctx]))
-        return [int(logits[i][0, -1].argmax().item()) for i in range(int(k))]
+        picked = mx.stack([head_logits[0].argmax() for head_logits in logits])
+        return [int(tok) for tok in picked.tolist()[:int(k)]]
