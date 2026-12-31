@@ -1875,6 +1875,23 @@ inline bool qmm_multi_3w_r2s19_default_part(
 // MULTI_3W code path and in-slot per-column reduction tree as the
 // R2S8W2Fast3w base, so results are 0-ULP bit-identical; halves
 // per-lane register state and doubles the WG grid (16 -> 8 cols/WG).
+// 512-thread (32 cols/WG) software-pipelined twin of the qkv 3-member
+// UpfrontFast3M multi decode kernel
+// (QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontPipeFast3M): same W2_UPFRONT
+// + MULTI_3M_PLAIN code path, same dot/acc fma sequence and input_sum
+// order — the QMM_W2_PIPE loop only moves load issue timing so two
+// iterations of DRAM requests stay in flight, 0-ULP bit-identical.
+// A-b probe: env MLX_OMARCHY_MULTI_3M_PIPE=1 only, never on by
+// default. Pure.
+inline bool qmm_multi_3m_r2s16_pipe_default_part(
+    const std::string& /*device_name*/,
+    uint32_t /*total_n*/) {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_MULTI_3M_PIPE")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return false;
+}
+
 // G14C-stream probe: env MLX_OMARCHY_MULTI_3W_R1S8=1 only, never on by
 // default. Pure.
 inline bool qmm_multi_3w_r1s8_default_part(

@@ -3424,6 +3424,16 @@ enum class ComputeKernel : uint16_t {
   SdpaAddBiasF32,
   SdpaAddBiasF16,
   SdpaAddBiasBF16,
+  // Software-pipelined twin of
+  // QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M (qmm_vec.comp
+  // +QMM_W2_PIPE): primes iteration 0's weight/scale/bias/x loads, then
+  // issues iteration wi_+1's loads before the wi_ fma block so two
+  // iterations of DRAM requests stay in flight. Same dot/acc fma
+  // sequence and input_sum order, so 0-ULP bit-identical; only load
+  // issue timing moves. Env-gated probe
+  // (MLX_OMARCHY_MULTI_3M_PIPE). Appended before Count so earlier
+  // ComputeKernel ids stay stable.
+  QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontPipeFast3M,
   Count,
 };
 

@@ -21851,7 +21851,7 @@ bool dispatch_quantized_gemv_group(
         }
       }
     }
-    encoder.dispatch_compute(
+    ComputeKernel kernel3m =
         multi_f16_r2s16_trim3_active
             ? ComputeKernel::QmmVecQ4MultiSubgroupF16R2S16W2UpfrontFast3M
             : multi_r2s31_trim3_active
@@ -21864,7 +21864,22 @@ bool dispatch_quantized_gemv_group(
                                  ? ComputeKernel::
                                        QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M
                                  : ComputeKernel::
-                                       QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M))),
+                                       QmmVecQ4MultiSubgroupBF16R2S8W2UpfrontFast3M)));
+    // A-b probe: MLX_OMARCHY_MULTI_3M_PIPE=1 swaps the 512-lane 3M
+    // upfront kernel for its software-pipelined twin (QMM_W2_PIPE —
+    // same dot/acc fma sequence and input_sum order, 0-ULP
+    // bit-identical; only load issue timing moves). Identical grid,
+    // so total_groups is unchanged.
+    if (kernel3m ==
+            ComputeKernel::
+                QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M &&
+        omarchy::qmm_multi_3m_r2s16_pipe_default_part(
+            qmm_dev_name, 0u)) {
+      kernel3m = ComputeKernel::
+          QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontPipeFast3M;
+    }
+    encoder.dispatch_compute(
+        kernel3m,
         bindings3m,
         params,
         total_groups,

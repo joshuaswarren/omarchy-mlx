@@ -507,6 +507,7 @@
     "QmmVecQ4MultiSubgroupBF16R2S16W2",
     "QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast",
     "QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontFast3M",
+    "QmmVecQ4MultiSubgroupBF16R2S16W2UpfrontPipeFast3M",
     "QmmVecQ4MultiSubgroupBF16R2S31W2UpfrontFast3M",
     "QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast",
     "QmmVecQ4MultiSubgroupBF16R2S32W2UpfrontFast3M",
