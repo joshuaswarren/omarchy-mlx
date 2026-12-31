@@ -7,14 +7,18 @@ jobs:
     runs-on: [self-hosted, linux, omarchy-egpu-pool]
     timeout-minutes: 10
     steps:
-      - name: sleep-60
+      - name: timeout-only
         run: |
           date -u
-          sleep 60
-          date -u
-          echo SURVIVED-60
-      - name: flock-timeout-sleep-45
+          timeout -k 5s 60s sleep 30
+          echo SURVIVED-TIMEOUT-ONLY
+      - name: flock-only
         run: |
           date -u
-          flock -n /tmp/m1-gpu.lock timeout -k 5s 60s sleep 45
-          echo SURVIVED-FLOCK-SLEEP
+          flock -n /tmp/m1-gpu.lock sleep 30
+          echo SURVIVED-FLOCK-ONLY
+      - name: plain-sleep
+        run: |
+          date -u
+          sleep 30
+          echo SURVIVED-PLAIN

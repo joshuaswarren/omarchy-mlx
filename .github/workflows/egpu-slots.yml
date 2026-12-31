@@ -67,8 +67,51 @@ jobs:
           set -euo pipefail
           : "${EGPU_POOL_MODEL:?Configure a local quantized MLX-LM snapshot on the runner}"
           : "${VK_DRIVER_FILES:?Configure the external Vulkan ICD on the runner}"
-          flock -n /tmp/m1-gpu.lock timeout -k 15s 40m \
-            python3 scripts/bench_egpu_slots.py --model "$EGPU_POOL_MODEL" --output "$EGPU_SLOTS_RECEIPT"
+          # The measurement runs as its own transient systemd user unit, outside this
+          # job's process tree: the step only starts it and waits for its status file.
+          rc_file="$RUNNER_TEMP/g29-leg.rc"
+          rm -f "$rc_file"
+          cat > "$RUNNER_TEMP/g29-leg.sh" <<'SH'
+          #!/bin/bash
+          set -uo pipefail
+          if flock -n /tmp/m1-gpu.lock timeout -k 15s 40m \
+              python3 scripts/bench_egpu_slots.py --model "$EGPU_POOL_MODEL" --output "$EGPU_SLOTS_RECEIPT"; then
+            rc=0
+          else
+            rc=$?
+          fi
+          echo "$rc" > "$G29_LEG_RC"
+          exit "$rc"
+          SH
+          unit="egpu-slots-$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT}"
+          systemd-run --user --unit="$unit" --quiet \
+            --property=WorkingDirectory="$PWD" \
+            --setenv=PATH="$PATH" \
+            --setenv=MLX_OMARCHY_ALLOW_NON_APPLE="${MLX_OMARCHY_ALLOW_NON_APPLE:-1}" \
+            --setenv=MLX_OMARCHY_FOREIGN_ICD="${MLX_OMARCHY_FOREIGN_ICD:-1}" \
+            --setenv=VK_DRIVER_FILES="$VK_DRIVER_FILES" \
+            --setenv=EGPU_POOL_MODEL="$EGPU_POOL_MODEL" \
+            --setenv=EGPU_SLOTS_RECEIPT="$EGPU_SLOTS_RECEIPT" \
+            --setenv=G29_LEG_RC="$rc_file" \
+            --setenv=HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
+            --setenv=EGPU_FIRMWARE_0="${EGPU_FIRMWARE_0:-}" \
+            /usr/bin/bash "$RUNNER_TEMP/g29-leg.sh"
+          while [ ! -f "$rc_file" ]; do
+            if ! systemctl --user is-active --quiet "$unit"; then
+              sleep 2
+              [ -f "$rc_file" ] && break
+              echo "leg unit '$unit' ended without writing $rc_file" >&2
+              systemctl --user status "$unit" --no-pager >&2 || true
+              journalctl --user -u "$unit" -n 40 --no-pager >&2 || true
+              exit 1
+            fi
+            sleep 5
+          done
+          rc=$(cat "$rc_file")
+          systemctl --user stop "$unit" 2>/dev/null || true
+          systemctl --user reset-failed "$unit" 2>/dev/null || true
+          echo "g29 leg exit status: $rc"
+          [ "$rc" = 0 ]
       - name: Recompute per-slot throughput, shared-prefix hits and peak temperature from raw waves
         run: |
           set -euo pipefail
