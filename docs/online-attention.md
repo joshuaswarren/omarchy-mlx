@@ -27,9 +27,10 @@ A decode step at context N attends N + 1 keys, so the model call crosses the
 cap one token before the context count reaches it.
 
 Device gates beyond the part table: 1,024 threads (32 subgroups) and
-16,640 B shared memory for both widths by default. Setting
+16,768 B shared memory for both widths by default. Each subgroup stores a
+maximum, a sum and a padded row of 129 floats. Setting
 MLX_OMARCHY_SDPA_ONLINE=16 switches width 256 to the 512-thread (16-subgroup)
-twin at 8,320 B. K/V strides align to 4 bytes (width 128) or 8 bytes
+twin at 8,384 B. K/V strides align to 4 bytes (width 128) or 8 bytes
 (width 256);
 no sinks, no logsumexp output. Outside the gates the split-K pair or the
 composed route serves the call.

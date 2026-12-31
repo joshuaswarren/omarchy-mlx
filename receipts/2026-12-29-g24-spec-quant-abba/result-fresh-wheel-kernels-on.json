@@ -1,0 +1,299 @@
+{
+ "config": {
+  "arm_A": "stream_generate(bf16_target, prompt, max_tokens)",
+  "arm_B": "stream_generate(layerwise_target, prompt, draft_model=dflash2, draft_vocab, prompt_copy=True, gate=False, max_tokens)",
+  "bootstrap_iterations": 10000,
+  "cycles": 5,
+  "draft": {
+   "config": {
+    "architectures": [
+     "DFlash2DraftModel"
+    ],
+    "aux_hidden_state_layer_ids": [
+     0,
+     41,
+     42,
+     47,
+     48
+    ],
+    "block_size": 8,
+    "conv_group_size": 16,
+    "conv_kernel_size": 2,
+    "mask_token_id": 127,
+    "sample_from_anchor": true,
+    "selector_rank": 8,
+    "selector_top_k": 4,
+    "speculators_model_type": "dflash2",
+    "transformer_layer_config": {
+     "head_dim": 16,
+     "hidden_size": 64,
+     "intermediate_size": 128,
+     "num_attention_heads": 4,
+     "num_hidden_layers": 1,
+     "num_key_value_heads": 2,
+     "rms_norm_eps": 1e-06,
+     "rope_parameters": {
+      "rope_theta": 1000000.0
+     },
+     "sliding_window": 32,
+     "vocab_size": 128
+    }
+   },
+   "load": "load_dflash2 defaults (quant_bits=8, group_size=64)",
+   "vocab": 32
+  },
+  "layerwise": {
+   "bits": [
+    4,
+    8
+   ],
+   "group_sizes": [
+    64
+   ],
+   "lm_head_bits": 8,
+   "quantized_linears": 177
+  },
+  "max_tokens": 128,
+  "prompt": [
+   1,
+   2,
+   3,
+   4,
+   5,
+   6,
+   7
+  ],
+  "seed": 0,
+  "target": {
+   "hidden_size": 64,
+   "init": "random, mx.random.seed(0)",
+   "num_hidden_layers": 24,
+   "vocab_size": 128
+  },
+  "warmup_runs_per_arm": 1
+ },
+ "environment": {
+  "boot_id": "<boot-1>",
+  "device": {
+   "api_version": "1.4.363",
+   "device_name": "Apple M1 Max (G13C C0)",
+   "driver_info": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp",
+   "gpu_cores": 32,
+   "total_memory": 33432797184,
+   "type": "gpu"
+  },
+  "dflash2_kernels_enabled": true,
+  "dflash2_py_sha256": "f79a853a26bcf3e94c93802437f8465e0820ee6e32e8afd5d49063ee7e8b5472",
+  "generate_py_sha256": "19e22db58a5b6cb8ef8fd5ef998484941db760354b69cc738efce3612f38e112",
+  "host": "<host>",
+  "kernel": "7.3.0-6-2-egpu-ARCH",
+  "loadavg": [
+   5.4541015625,
+   6.955078125,
+   5.72900390625
+  ],
+  "mlx": "0.34.0.dev202612291453+2de145dafb",
+  "mlx_lm": "0.31.3",
+  "provenance": {
+   "dist_version": "0.34.0.dev202612291453+2de145dafb",
+   "line": "provenance: mlx-omarchy 0.34.0.dev202612291453+2de145dafb mx=0.34.0.dev202612291453+2de145dafb verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:35309b964d781bcc libmlx.so=sha256:ee7da62f9f8dce6c",
+   "verified": "match"
+  },
+  "python": "3.14.10",
+  "utc": "2026-12-29T14:56:12+00:00"
+ },
+ "legs": [
+  {
+   "arm": "A",
+   "draft_calls": 0,
+   "index": 0,
+   "tok_s": 8.798527515751086,
+   "tokens": 128,
+   "tokens_from_draft": 0
+  },
+  {
+   "arm": "B",
+   "draft_calls": 117,
+   "index": 1,
+   "tok_s": 7.800717513268789,
+   "tokens": 128,
+   "tokens_from_draft": 8
+  },
+  {
+   "arm": "B",
+   "draft_calls": 117,
+   "index": 2,
+   "tok_s": 7.657267864738833,
+   "tokens": 128,
+   "tokens_from_draft": 8
+  },
+  {
+   "arm": "A",
+   "draft_calls": 0,
+   "index": 3,
+   "tok_s": 7.742616470699867,
+   "tokens": 128,
+   "tokens_from_draft": 0
+  },
+  {
+   "arm": "A",
+   "draft_calls": 0,
+   "index": 4,
+   "tok_s": 7.6975750356014165,
+   "tokens": 128,
+   "tokens_from_draft": 0
+  },
+  {
+   "arm": "B",
+   "draft_calls": 117,
+   "index": 5,
+   "tok_s": 6.493094448164384,
+   "tokens": 128,
+   "tokens_from_draft": 8
+  },
+  {
+   "arm": "B",
+   "draft_calls": 117,
+   "index": 6,
+   "tok_s": 6.265386743571054,
+   "tokens": 128,
+   "tokens_from_draft": 8
+  },
+  {
+   "arm": "A",
+   "draft_calls": 0,
+   "index": 7,
+   "tok_s": 7.035067645782049,
+   "tokens": 128,
+   "tokens_from_draft": 0
+  },
+  {
+   "arm": "A",
+   "draft_calls": 0,
+   "index": 8,
+   "tok_s": 6.819713421069284,
+   "tokens": 128,
+   "tokens_from_draft": 0
+  },
+  {
+   "arm": "B",
+   "draft_calls": 117,
+   "index": 9,
+   "tok_s": 5.414825540808464,
+   "tokens": 128,
+   "tokens_from_draft": 8
+  },
+  {
+   "arm": "B",
+   "draft_calls": 117,
+   "index": 10,
+   "tok_s": 5.200102145899185,
+   "tokens": 128,
+   "tokens_from_draft": 8
+  },
+  {
+   "arm": "A",
+   "draft_calls": 0,
+   "index": 11,
+   "tok_s": 6.209606649120417,
+   "tokens": 128,
+   "tokens_from_draft": 0
+  },
+  {
+   "arm": "A",
+   "draft_calls": 0,
+   "index": 12,
+   "tok_s": 6.056188027271991,
+   "tokens": 128,
+   "tokens_from_draft": 0
+  },
+  {
+   "arm": "B",
+   "draft_calls": 117,
+   "index": 13,
+   "tok_s": 4.628203564571992,
+   "tokens": 128,
+   "tokens_from_draft": 8
+  },
+  {
+   "arm": "B",
+   "draft_calls": 117,
+   "index": 14,
+   "tok_s": 4.486915580216629,
+   "tokens": 128,
+   "tokens_from_draft": 8
+  },
+  {
+   "arm": "A",
+   "draft_calls": 0,
+   "index": 15,
+   "tok_s": 5.507838007724521,
+   "tokens": 128,
+   "tokens_from_draft": 0
+  },
+  {
+   "arm": "A",
+   "draft_calls": 0,
+   "index": 16,
+   "tok_s": 5.439960125163091,
+   "tokens": 128,
+   "tokens_from_draft": 0
+  },
+  {
+   "arm": "B",
+   "draft_calls": 117,
+   "index": 17,
+   "tok_s": 4.03374434300804,
+   "tokens": 128,
+   "tokens_from_draft": 8
+  },
+  {
+   "arm": "B",
+   "draft_calls": 117,
+   "index": 18,
+   "tok_s": 3.9332119417234033,
+   "tokens": 128,
+   "tokens_from_draft": 8
+  },
+  {
+   "arm": "A",
+   "draft_calls": 0,
+   "index": 19,
+   "tok_s": 5.1299265418494056,
+   "tokens": 128,
+   "tokens_from_draft": 0
+  }
+ ],
+ "measurement": "end-to-end greedy decode of a micro random-init Inkling-2 target, prompt included; harness evidence, not a serving rate",
+ "parity": {
+  "logit_cosine_mean": 0.9810154438018799,
+  "prefix_match_ratio": 0.046875,
+  "prefix_match_tokens": 6,
+  "teacher_forced_top1_agreement": 0.75,
+  "teacher_forced_top1_agreement_ceiling": 1.0
+ },
+ "schema": "spec-quant-abba/1",
+ "summary": {
+  "A": {
+   "mean_tps_bootstrap": {
+    "high": 7.362674591628767,
+    "low": 5.9695777203338,
+    "mean": 6.643701944003313
+   }
+  },
+  "B": {
+   "mean_tps_bootstrap": {
+    "high": 6.4591044661521755,
+    "low": 4.780960226951366,
+    "mean": 5.591346968597077
+   }
+  },
+  "legs_per_arm": 10,
+  "ratio_b_over_a_bootstrap": {
+   "high": 1.0071761254521447,
+   "low": 0.701436251378182,
+   "mean": 0.84160111572192
+  }
+ },
+ "valid_for_comparison": true
+}

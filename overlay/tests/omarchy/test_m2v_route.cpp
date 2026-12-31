@@ -396,6 +396,34 @@ TEST_CASE("dispatch validation") {
               variable_pointers, 2, {256, 1, 1}, false, features)
               .empty());
   }
+  SUBCASE("sparse texture capabilities need their device features") {
+    using mlx::core::omarchy::m2v::M2vDeviceFeatures;
+    auto with_caps = [&storage_only](const std::string& caps) {
+      auto doc = std::string(storage_only);
+      doc.replace(
+          doc.find("\"name\": \"k\","), 12,
+          "\"name\": \"k\", \"capabilities\": " + caps + ",");
+      return parse_reflection(doc);
+    };
+    const auto residency = with_caps(R"json(["Shader", "SparseResidency"])json");
+    const std::string residency_reason =
+        validate_dispatch(residency, 2, {256, 1, 1}, false);
+    CHECK(residency_reason.find("SparseResidency") != std::string::npos);
+    M2vDeviceFeatures half;
+    half.sparse_residency = true;
+    CHECK_FALSE(
+        validate_dispatch(residency, 2, {256, 1, 1}, false, half).empty());
+    half.shader_resource_residency = true;
+    CHECK(validate_dispatch(residency, 2, {256, 1, 1}, false, half).empty());
+    const auto min_lod = with_caps(R"json(["Shader", "MinLod"])json");
+    const std::string min_lod_reason =
+        validate_dispatch(min_lod, 2, {256, 1, 1}, false);
+    CHECK(min_lod_reason.find("MinLod") != std::string::npos);
+    M2vDeviceFeatures min_lod_features;
+    min_lod_features.shader_resource_min_lod = true;
+    CHECK(validate_dispatch(min_lod, 2, {256, 1, 1}, false, min_lod_features)
+              .empty());
+  }
   SUBCASE("a capability needing an unenabled feature refuses") {
     auto doc = std::string(storage_only);
     doc.replace(
@@ -417,6 +445,47 @@ TEST_CASE("dispatch validation") {
     unknown.replace(unknown.find("Float64"), 7, "NotARealCap");
     CHECK(validate_dispatch(parse_reflection(unknown), 2, {256, 1, 1}, false)
               .find("NotARealCap") != std::string::npos);
+  }
+  SUBCASE("atomic float add needs both storage-class feature bits") {
+    using mlx::core::omarchy::m2v::M2vDeviceFeatures;
+    auto doc = std::string(storage_only);
+    doc.replace(
+        doc.find("\"name\": \"k\","), 12,
+        "\"name\": \"k\", \"capabilities\": [\"AtomicFloat32AddEXT\"],");
+    const auto reflection = parse_reflection(doc);
+    // No bits: refused, naming the capability.
+    CHECK(validate_dispatch(reflection, 2, {256, 1, 1}, false)
+              .find("AtomicFloat32AddEXT") != std::string::npos);
+    M2vDeviceFeatures features;
+    // The reflection does not say which storage class the atomic touches,
+    // so the buffer bit alone (and the shared bit alone) still refuses.
+    features.shader_buffer_float32_atomic_add = true;
+    CHECK_FALSE(
+        validate_dispatch(reflection, 2, {256, 1, 1}, false, features).empty());
+    features.shader_buffer_float32_atomic_add = false;
+    features.shader_shared_float32_atomic_add = true;
+    CHECK_FALSE(
+        validate_dispatch(reflection, 2, {256, 1, 1}, false, features).empty());
+    features.shader_buffer_float32_atomic_add = true;
+    CHECK(
+        validate_dispatch(reflection, 2, {256, 1, 1}, false, features).empty());
+  }
+  SUBCASE("int64 atomics need both storage-class feature bits") {
+    using mlx::core::omarchy::m2v::M2vDeviceFeatures;
+    auto doc = std::string(storage_only);
+    doc.replace(
+        doc.find("\"name\": \"k\","), 12,
+        "\"name\": \"k\", \"capabilities\": [\"Int64Atomics\"],");
+    const auto reflection = parse_reflection(doc);
+    CHECK(validate_dispatch(reflection, 2, {256, 1, 1}, false)
+              .find("Int64Atomics") != std::string::npos);
+    M2vDeviceFeatures features;
+    features.shader_buffer_int64_atomics = true;
+    CHECK_FALSE(
+        validate_dispatch(reflection, 2, {256, 1, 1}, false, features).empty());
+    features.shader_shared_int64_atomics = true;
+    CHECK(
+        validate_dispatch(reflection, 2, {256, 1, 1}, false, features).empty());
   }
 }
 

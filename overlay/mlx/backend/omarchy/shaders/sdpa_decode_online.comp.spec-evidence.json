@@ -1,0 +1,38 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "90f6e2bc33eeab156bc05b14343f74358e9541f9d2f353de00946fb3a9c86580",
+  "backend": "Vulkan on Mesa 26.3.1 llvmpipe, LLVM 23.1.5, CPU, private build with 32-lane compute subgroups",
+  "driver_sha256": "0d7631ec7d6a577879a547901dd6a8c21ef5e881741e3bbd29df594b92ed1871",
+  "fixture": "One query of width 128. Q=K=1, scale=1/128. For key j and channel d use c=1+j%3+floor(j/32)+d%8. V=c for d<64, otherwise V=c/2+1. Mask entries are -inf unless listed. Run five cases, with 33 keys except the second. All hidden. With 65 keys set [0, 32] to -0x1.fep127 and [64] to zero. All -0x1.fep127 with sink -inf. Set [0, 1, 32] to zero with sink 1. Set [0, 1, 32] to [0, -1, -0.5] with sink 0.5. Use scalar FP64 attention rounded to bf16. A sink contributes only to the denominator. Empty rows return zero.",
+  "captures": [
+    {
+      "dtype": "bf16",
+      "spirv_sha256": "8b4c3eff4f43f613c8379921aed7b06f97c5b244cea84dd53a220ba5a1abb905",
+      "compile": "glslc -O --target-env=vulkan1.3 -DSUBGROUPS=32 -DHD=128 -DSDPA_MASK_SINKS=1",
+      "shape": [5, 128],
+      "rows": [0, 1, 2, 3, 4],
+      "columns": [0, 1, 7, 63, 64, 65, 71, 127],
+      "order": "row major",
+      "runs": 2,
+      "output_bytes": 1280,
+      "first_sha256": "49774aed525623ab1f1e7f79f44d176690e870c4dd7e2be9e1f9aceead848f3b",
+      "second_sha256": "49774aed525623ab1f1e7f79f44d176690e870c4dd7e2be9e1f9aceead848f3b",
+      "reference_sha256": "49774aed525623ab1f1e7f79f44d176690e870c4dd7e2be9e1f9aceead848f3b"
+    }
+  ],
+  "observations": [
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "bf16",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, 4, 5, 11, 11, 3, 3.5, 6.5, 6.5, 2.03125, 3.03125, 9, 9, 2.015625, 2.515625, 5.5, 5.5, 1.75, 2.5, 7, 7, 1.625, 2, 4.25, 4.25, 1.609375, 2.375, 6.96875, 6.96875, 1.5703125, 1.953125, 4.25, 4.25],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, 4, 5, 11, 11, 3, 3.5, 6.5, 6.5, 2.03125, 3.03125, 9, 9, 2.015625, 2.515625, 5.5, 5.5, 1.75, 2.5, 7, 7, 1.625, 2, 4.25, 4.25, 1.609375, 2.375, 6.96875, 6.96875, 1.5703125, 1.953125, 4.25, 4.25]
+    },
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "bf16",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, 4, 5, 11, 11, 3, 3.5, 6.5, 6.5, 2.03125, 3.03125, 9, 9, 2.015625, 2.515625, 5.5, 5.5, 1.75, 2.5, 7, 7, 1.625, 2, 4.25, 4.25, 1.609375, 2.375, 6.96875, 6.96875, 1.5703125, 1.953125, 4.25, 4.25],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, 4, 5, 11, 11, 3, 3.5, 6.5, 6.5, 2.03125, 3.03125, 9, 9, 2.015625, 2.515625, 5.5, 5.5, 1.75, 2.5, 7, 7, 1.625, 2, 4.25, 4.25, 1.609375, 2.375, 6.96875, 6.96875, 1.5703125, 1.953125, 4.25, 4.25]
+    }
+  ]
+}

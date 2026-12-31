@@ -18,6 +18,9 @@ namespace mlx::core::omarchy {
 // enable an extension the driver does not advertise.
 struct DeviceExtInput {
   bool shader_atomic_float_add{false};
+  // shaderSharedFloat32AtomicAdd half of VK_EXT_shader_atomic_float:
+  // the extension must be enabled when either atomic-add bit is on.
+  bool shader_shared_float32_atomic_add{false};
   bool cooperative_matrix_f32_8{false};
   bool cooperative_matrix_bf16_8{false};
   bool cooperative_matrix_bf16{false};

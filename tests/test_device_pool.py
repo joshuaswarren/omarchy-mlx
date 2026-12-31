@@ -6,7 +6,9 @@ real environment seam. No GPU is needed: the worker target echoes the
 index it was pinned to instead of evaluating a tensor.
 """
 
+import json
 import os
+import subprocess
 import sys
 import time
 import types
@@ -114,6 +116,230 @@ def test_requests_are_balanced_across_egpus():
                                 devices=[EGPU_A, EGPU_B, INTERNAL]) as pool:
         results = [pool.submit(i).result(timeout=T) for i in range(8)]
     assert sorted(r["pinned"] for r in results) == [0, 0, 0, 0, 1, 1, 1, 1]
+
+
+def gpu_row(device, total_gib, used_gib, busy):
+    return {
+        "name": device.name,
+        "pci_bus": device.pci_bus,
+        "device_type": "discrete",
+        "vulkan_available": True,
+        "external": True,
+        "vram_capacity_bytes": total_gib << 30,
+        "vram_used_bytes": used_gib << 30,
+        "gpu_busy_percent": busy,
+    }
+
+
+def mock_inventory(monkeypatch, rows):
+    def run(cmd, *, check, capture_output, timeout):
+        assert cmd == ["mlx-omarchy-info", "--list-devices", "--json"]
+        assert check and capture_output and 0 < timeout <= 5
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"devices": rows}))
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+def test_high_priority_routes_to_egpu_with_most_free_vram_and_lowest_load(monkeypatch):
+    # Same name, opposite inventory and backend order. The larger heap
+    # has only 2 GiB free; backend index 1 has 12 GiB free and is less busy.
+    devices = device_pool.enumerate_devices(fake_mx([
+        {"device_name": "Twin", "pci_bus": "0000:05:00.0"},
+        {"device_name": "Twin", "pci_bus": "0000:09:00.0"},
+        {"device_name": INTERNAL.name, "architecture": "borealis"},
+    ]))
+    a, b, internal = devices
+    rows = [
+        dict(gpu_row(b, 16, 4, 8.5), inventory_index=0),
+        dict(gpu_row(a, 24, 22, 90), inventory_index=1),
+        dict(gpu_row(internal, 64, 0, 0), external=False),
+    ]
+    mock_inventory(monkeypatch, rows)
+    with device_pool.DevicePool(echo_device_target, devices=devices) as pool:
+        reply = pool.submit("urgent", priority=1).result(timeout=T)
+        assert (reply["pinned"], reply["request"]) == (1, "urgent")
+        assert pool.running_devices == (b,)
+
+
+def test_priority_refreshes_load_and_breaks_free_vram_ties(monkeypatch):
+    rows = [gpu_row(EGPU_A, 16, 4, 75), gpu_row(EGPU_B, 24, 12, 5)]
+    mock_inventory(monkeypatch, rows)
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A, EGPU_B]) as pool:
+        assert pool.submit(1, priority=1).result(timeout=T)["pinned"] == 1
+        rows[0]["gpu_busy_percent"] = 0
+        assert pool.submit(2, priority=1).result(timeout=T)["pinned"] == 0
+
+
+def test_only_priority_prefers_free_bytes_over_heap_size_and_busy_percent(monkeypatch):
+    rows = [gpu_row(EGPU_A, 24, 23, 0), gpu_row(EGPU_B, 16, 4, 25)]
+    mock_inventory(monkeypatch, rows)
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A, EGPU_B]) as pool:
+        assert [pool.submit(i).result(timeout=T)["pinned"] for i in range(2)] == [0, 1]
+        assert pool.submit(2, priority=1).result(timeout=T)["pinned"] == 1
+
+
+def test_unknown_load_is_not_idle_and_evicted_cards_cannot_win(monkeypatch):
+    rows = [gpu_row(EGPU_A, 24, 0, None), gpu_row(EGPU_B, 16, 4, 25)]
+    mock_inventory(monkeypatch, rows)
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A, EGPU_B, INTERNAL]) as pool:
+        assert pool.submit(1, priority=1).result(timeout=T)["pinned"] == 1
+        rows[0]["gpu_busy_percent"] = 0
+        assert pool.submit("lost", priority=1).result(timeout=T)["pinned"] == 1
+        assert pool.evicted == (EGPU_A,)
+        assert pool.submit(2, priority=1).result(timeout=T)["pinned"] == 1
+
+
+def test_inventory_timeout_keeps_normal_balancing(monkeypatch):
+    def timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A, EGPU_B]) as pool:
+        assert [pool.submit(i, priority=1).result(timeout=T)["pinned"]
+                for i in range(2)] == [0, 1]
+
+
+# Thermal routing of slot admissions (G29). Two eGPUs with PCI addresses so
+# the telemetry has a stable ID. A has the larger free VRAM and is the less
+# busy card, so free VRAM and load alone pick it every time.
+HOT_A = device_pool.PoolDevice(0, "AMD Radeon RX 9070", "egpu", "0000:05:00.0")
+COOL_B = device_pool.PoolDevice(1, "AMD Radeon RX 9070", "egpu", "0000:09:00.0")
+# A over B by free VRAM and load: 22 GiB free at 5% busy against 4 GiB at 60%.
+A_WINS_ROWS = [gpu_row(HOT_A, 24, 2, 5), gpu_row(COOL_B, 16, 12, 60)]
+
+
+def lost_on_index_1_target(device):
+    """Worker entry: the card at index 1 loses its device on "lost"."""
+    def handle(request):
+        if request == "lost" and device.index == 1:
+            raise RuntimeError(
+                "[omarchy] vkQueueSubmit(...) failed with VK_ERROR_DEVICE_LOST")
+        return {"pinned": device.index}
+    return handle
+
+
+def test_slot_admission_goes_to_the_coolest_egpu_and_reports_both_levels(monkeypatch):
+    rows = [gpu_row(HOT_A, 24, 2, 5), gpu_row(COOL_B, 16, 12, 60)]
+    rows[0]["thermal_throttle_level"] = 2  # eGPU-A
+    rows[1]["thermal_throttle_level"] = 0  # eGPU-B
+    mock_inventory(monkeypatch, rows)
+    with device_pool.DevicePool(echo_device_target, devices=[HOT_A, COOL_B]) as pool:
+        reply = pool.submit("slot", priority=1).result(timeout=T)
+        assert (reply["pinned"], reply["request"]) == (1, "slot")
+        assert pool.running_devices == (COOL_B,)
+        admission = pool.admissions[-1]
+        assert admission["event"] == "slot_admission"
+        assert admission["device_id"] == "0000:09:00.0"  # eGPU-B, not the roomier card
+        assert admission["device_index"] == 1
+        assert admission["throttle_levels"] == {"0000:05:00.0": 2, "0000:09:00.0": 0}
+        assert admission["safe_throttle_level"] == 0
+        assert admission["thermal_routing"] is True
+        assert admission["attempt"] == 0
+
+
+def test_without_a_reported_throttle_free_vram_still_decides(monkeypatch):
+    mock_inventory(monkeypatch, A_WINS_ROWS)
+    with device_pool.DevicePool(echo_device_target, devices=[HOT_A, COOL_B]) as pool:
+        assert pool.submit(1, priority=1).result(timeout=T)["pinned"] == 0
+        admission = pool.admissions[-1]
+        assert admission["device_id"] == "0000:05:00.0"
+        # No row carried the key: both levels are unreported, not 0.
+        assert admission["throttle_levels"] == {"0000:05:00.0": None, "0000:09:00.0": None}
+        assert admission["thermal_routing"] is False
+
+
+def test_equal_throttle_levels_fall_back_to_free_vram(monkeypatch):
+    rows = [gpu_row(HOT_A, 24, 2, 5), gpu_row(COOL_B, 16, 12, 60)]
+    rows[0]["thermal_throttle_level"] = rows[1]["thermal_throttle_level"] = 2
+    mock_inventory(monkeypatch, rows)
+    with device_pool.DevicePool(echo_device_target, devices=[HOT_A, COOL_B]) as pool:
+        assert pool.submit(1, priority=1).result(timeout=T)["pinned"] == 0
+        assert pool.admissions[-1]["thermal_routing"] is True
+
+
+def test_a_cool_card_without_a_complete_reading_still_cannot_win(monkeypatch):
+    # Unknown load is not idle: the throttle level orders the cards that
+    # compete, it does not let an unread card into the race.
+    rows = [gpu_row(HOT_A, 24, 2, 5), gpu_row(COOL_B, 16, 12, 60)]
+    rows[0]["thermal_throttle_level"] = 2
+    rows[1]["thermal_throttle_level"] = 0
+    rows[1]["vram_used_bytes"] = None
+    mock_inventory(monkeypatch, rows)
+    with device_pool.DevicePool(echo_device_target, devices=[HOT_A, COOL_B]) as pool:
+        assert pool.submit(1, priority=1).result(timeout=T)["pinned"] == 0
+        # The levels are still reported, so the placement can be questioned.
+        assert pool.admissions[-1]["throttle_levels"] == {"0000:05:00.0": 2, "0000:09:00.0": 0}
+
+
+def test_a_reported_throttle_loses_to_a_card_that_reports_none(monkeypatch):
+    rows = [gpu_row(HOT_A, 24, 2, 5), gpu_row(COOL_B, 16, 12, 60)]
+    rows[0]["thermal_throttle_level"] = 2
+    mock_inventory(monkeypatch, rows)
+    with device_pool.DevicePool(echo_device_target, devices=[HOT_A, COOL_B]) as pool:
+        assert pool.submit(1, priority=1).result(timeout=T)["pinned"] == 1
+        assert pool.admissions[-1]["throttle_levels"] == {"0000:05:00.0": 2, "0000:09:00.0": None}
+
+
+def test_ordinary_submissions_neither_scan_nor_record(monkeypatch):
+    def run(cmd, **kwargs):
+        raise AssertionError(f"an ordinary submission scanned the inventory: {cmd}")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with device_pool.DevicePool(echo_device_target, devices=[HOT_A, COOL_B]) as pool:
+        assert pool.submit(1).result(timeout=T)["pinned"] == 0
+        assert pool.admissions == ()
+
+
+def test_on_admission_receives_each_payload_and_survives_a_raising_callback(monkeypatch):
+    rows = [gpu_row(HOT_A, 24, 2, 5), gpu_row(COOL_B, 16, 12, 60)]
+    rows[0]["thermal_throttle_level"] = 2
+    mock_inventory(monkeypatch, rows)
+    seen = []
+    with device_pool.DevicePool(echo_device_target, devices=[HOT_A, COOL_B],
+                                on_admission=seen.append) as pool:
+        assert pool.submit(1, priority=1).result(timeout=T)["pinned"] == 1
+    assert seen == list(pool.admissions)
+    assert [p["device_id"] for p in seen] == ["0000:09:00.0"]
+
+    def sink_down(payload):
+        raise RuntimeError("telemetry sink down")
+
+    with device_pool.DevicePool(echo_device_target, devices=[HOT_A, COOL_B],
+                                on_admission=sink_down) as pool:
+        assert pool.submit(1, priority=1).result(timeout=T)["pinned"] == 1
+        assert pool.admissions[-1]["device_id"] == "0000:09:00.0"
+
+
+def test_the_failover_hop_is_a_second_payload(monkeypatch):
+    rows = [gpu_row(HOT_A, 24, 2, 5), gpu_row(COOL_B, 16, 12, 60)]
+    rows[0]["thermal_throttle_level"] = 2
+    rows[1]["thermal_throttle_level"] = 0
+    mock_inventory(monkeypatch, rows)
+    with device_pool.DevicePool(lost_on_index_1_target, devices=[HOT_A, COOL_B]) as pool:
+        assert pool.submit("lost", priority=1).result(timeout=T)["pinned"] == 0
+        assert pool.evicted == (COOL_B,)
+        assert [(a["device_id"], a["attempt"]) for a in pool.admissions] == [
+            ("0000:09:00.0", 0),  # the cool card, which then lost its device
+            ("0000:05:00.0", 1)]  # the one failover hop
+        assert pool.admissions[-1]["throttle_levels"] == {"0000:05:00.0": 2, "0000:09:00.0": 0}
+
+
+@pytest.mark.parametrize("value, expected", [
+    (0, 0), (3, 3), (None, None), (1.0, None), (True, None), ("2", None), (-1, None),
+])
+def test_throttle_level_is_a_non_negative_integer_or_unreported(value, expected):
+    assert device_pool._throttle_level({"thermal_throttle_level": value}) == expected
+    assert device_pool._throttle_level({}) is None
+
+
+def test_reading_rank_is_coolest_then_most_free_vram_then_least_busy():
+    cool = device_pool.InventoryReading(4 << 30, 60.0, 0)
+    hot = device_pool.InventoryReading(22 << 30, 5.0, 2)
+    assert cool.rank < hot.rank
+    assert device_pool.InventoryReading(None, 60.0, 0).rank is None
+    assert device_pool.InventoryReading(4 << 30, None, 0).rank is None
+    assert device_pool.PoolDevice(0, "Twin", "egpu").device_id == "Twin"
+    assert COOL_B.device_id == "0000:09:00.0"
 
 
 def test_concurrent_requests_are_balanced_by_in_flight_load():

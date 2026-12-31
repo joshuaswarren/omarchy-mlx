@@ -1,0 +1,33 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "58a2c9814688e906f71bd75f3a40f137d12353f9542db6c3bcd614bfed57a917",
+  "spirv_sha256": "c813954dd516c02949dc32fd419215e9ccc39bcfe509cc83aa54df16eb9e4728",
+  "backend": "Vulkan on Mesa 26.3.1 llvmpipe, LLVM 23.1.5, CPU, subgroup 4",
+  "compile": "glslc --target-env=vulkan1.3 -O -DBF16_IO=1 -DSDPA_DIM=128 -DSDPA_MASK=1",
+  "capture": {
+    "shape": [4, 128],
+    "columns": [0, 1, 2, 63, 64, 125, 126, 127],
+    "order": "row major",
+    "runs": 2,
+    "output_bytes": 1024,
+    "first_sha256": "ab0ba0e17387a21f8ef4a6b9e3adaf28b2e10b05e51d0d909d280b991408408f",
+    "second_sha256": "ab0ba0e17387a21f8ef4a6b9e3adaf28b2e10b05e51d0d909d280b991408408f",
+    "reference_sha256": "ab0ba0e17387a21f8ef4a6b9e3adaf28b2e10b05e51d0d909d280b991408408f"
+  },
+  "fixture": "One head, 263 keys, Q=K=0. V[k,j]=(j%16)-7 at k=0, plus 4 at k=262, plus 8 at k=131, otherwise 17. All logits are -inf except (row,key,score)=(1,0,0),(1,262,0),(2,131,-10000),(3,0,-0x1.fep127). The empty row returns zero. The others average their visible values.",
+  "observations": [
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "bf16",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, -5, -4, -3, 10, -5, 8, 9, 10, 1, 2, 3, 16, 1, 14, 15, 16, -7, -6, -5, 8, -7, 6, 7, 8],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, -5, -4, -3, 10, -5, 8, 9, 10, 1, 2, 3, 16, 1, 14, 15, 16, -7, -6, -5, 8, -7, 6, 7, 8]
+    },
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "bf16",
+      "candidate": [0, 0, 0, 0, 0, 0, 0, 0, -5, -4, -3, 10, -5, 8, 9, 10, 1, 2, 3, 16, 1, 14, 15, 16, -7, -6, -5, 8, -7, 6, 7, 8],
+      "reference": [0, 0, 0, 0, 0, 0, 0, 0, -5, -4, -3, 10, -5, 8, 9, 10, 1, 2, 3, 16, 1, 14, 15, 16, -7, -6, -5, 8, -7, 6, 7, 8]
+    }
+  ]
+}

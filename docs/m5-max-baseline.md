@@ -9,12 +9,14 @@ reading.
 ## Memory bandwidth
 
 Apple rates the 128 GB M5 Max part at **614 GB/s**
-([specification](https://www.apple.com/macbook-pro/proled-xdr-display/specs/)).
-That figure is the target, not a current reading.
+([specification](https://support.apple.com/en-us/126318)). On Linux the GPU
+reached **563.65 GB/s (91.8% of spec)** in a 512 MiB streaming read, taking
+the median of the peak read rates from five runs under concurrent CPU load.
 
 | State | DRAM bandwidth | Source |
 | --- | --- | --- |
 | Apple specification, 128 GB, 40-core GPU | 614 GB/s | Apple specification page |
+| Vulkan streaming read, `vkbw` | 563.65 GB/s (91.8%) | [Five runs and checksums](../receipts/2026-12-27-m5-max-memory-bandwidth/) |
 | llama.cpp Q4_K_M dense decode, before the PMP AGX bandwidth vote | 102.0-108 GB/s | the private lab journal of 2026-12-10 |
 | MLX decode kernels, after the PMP vote on the board tree | `GatherQmmNvfp4` at 400.7 GB/s; `QmmVecQ4` at 344-550 GB/s | [receipts/2026-12-19-g17c-qwen4-moe-router-epi-fusion.md](../receipts/2026-12-19-g17c-qwen4-moe-router-epi-fusion.md) |
 
@@ -111,6 +113,39 @@ against it.
 Two rules follow from the same day. A plain reboot must land on a tree that
 keeps that combination. A device-tree change is staged under a new file name
 with the old tree kept as a backup, never written over the default.
+
+## Default-boot check
+
+The `M5 Max default-boot check` workflow
+([.github/workflows/m5-boot.yml](../.github/workflows/m5-boot.yml)) answers
+the first rule in CI. Dispatch it from `main` with
+`reboot_method = systemctl-reboot`: one job labels the current boot and
+reboots the machine; the next job is queued and the runner service picks it
+up when the machine returns on its own, then runs
+`scripts/ci/m5_boot_check.py probe` and `gate`.
+
+The gate passes when the boot label changed, the probe ran within 1800
+seconds of boot, and all four detections hold:
+
+| Detection | Passes when |
+| --- | --- |
+| Wi-Fi | an 802.11 PHY exists and one of its interfaces is up and associated (`operstate` `up`) |
+| Wired Ethernet | a physical Ethernet interface has carrier, is up, and negotiated 1000 Mb/s or faster |
+| Studio Display 5K | a DRM connector is `connected` and offers `5120x2880` |
+| MLX/NAX default-on | a bf16 matmul under `MLX_OMARCHY_TRACE_DISPATCH=1` dispatched a `Nax` kernel on a device named `M5 Max`, with no NAX env knob set and the provenance line read |
+
+The receipt carries the boot label (a digest of `boot_id`), the kernel,
+uptime, the interface, connector and kernel facts, and the provenance line.
+Host identity (addresses, MACs, hostnames, serials) fails the gate with exit
+6; the collectors' `Redactor` is the rule. `reboot_method = external` verifies
+a machine that was power-cycled before the dispatch and labels the reboot as
+not commanded by CI. `reboot_method = none` measures without rebooting and
+fails with exit 5 by design.
+
+The runner needs the `m5-max` label, a runner service enabled so it returns
+after reboot, the omarchy-mlx venv at
+`/usr/lib/omarchy-mlx/venv/bin/python`, and passwordless sudo for
+`systemd-run` and `systemctl reboot`.
 
 ## Requirements
 

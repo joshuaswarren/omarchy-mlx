@@ -1,0 +1,61 @@
+{
+ "checkpoint": "$G/fx2",
+ "control": false,
+ "env": {
+  "MLX_OMARCHY_VRAM_WEIGHTS": "$G/fx2",
+  "MLX_OMARCHY_HYBRID_OFFLOAD": "1",
+  "MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES": "20161822720",
+  "MLX_OMARCHY_VRAM_WEIGHTS_LOG": "1"
+ },
+ "plan": {
+  "vram_bytes": 2420637696,
+  "ram_bytes": 10489430016,
+  "dense_bytes": 564592640,
+  "kv_reserve_bytes": 22348365824,
+  "device_local_heap_bytes": 25400705024,
+  "activation_reserve_bytes": 2147483648,
+  "layers": 12
+ },
+ "meminfo_start": {
+  "MemTotal": 66866642944,
+  "MemFree": 1893810176,
+  "MemAvailable": 29782261760,
+  "Cached": 39636336640,
+  "SwapTotal": 8589918208,
+  "SwapFree": 5926518784
+ },
+ "vulkan_heaps_start": [
+  {
+   "heap": 0,
+   "size": 25400705024,
+   "budget": 7600078848,
+   "usage": 0
+  },
+  {
+   "heap": 1,
+   "size": 50149982208,
+   "budget": 26803699712,
+   "usage": 0
+  },
+  {
+   "heap": 2,
+   "size": 268435456,
+   "budget": 2097152,
+   "usage": 0
+  }
+ ],
+ "mlx": "0.34.0.dev202612281009+8b19bc7",
+ "device_info": {
+  "driver_info": "Mesa 26.3.1-arch1.3",
+  "total_memory": 50149982208,
+  "device_local_memory": 25400705024,
+  "device_name": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)",
+  "driver": "Intel open-source Mesa driver",
+  "max_recommended_working_set_size": 50149982208,
+  "unified_memory": 1
+ },
+ "mlx_lm": "0.31.3",
+ "load_error": "[omarchy] vkAllocateMemory failed: VK_ERROR_OUT_OF_DEVICE_MEMORY (request=268435456 bytes; active=4096 quarantined=0 bytes; cache released)",
+ "verdict": "FAIL",
+ "fail_reason": "load raised (allocation failure)"
+}

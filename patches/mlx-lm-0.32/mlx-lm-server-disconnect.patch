@@ -1,0 +1,109 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -17,5 +17,5 @@
+ from queue import Empty as QueueEmpty
+ from queue import Queue
+-from threading import Thread
++from threading import Event, Thread
+ from typing import (
+     Any,
+@@ -237,6 +237,11 @@
+     _detokenizer: Optional[StreamingDetokenizer] = None
+
++    _batch_stop: Optional[Event] = None
++
+     def stop(self):
+         self._should_stop = True
++        event = self._batch_stop
++        if event is not None:
++            event.set()
+
+
+@@ -1442,4 +1447,5 @@
+
+         unprocessed_requests = []
++        batch_stop = Event()
+
+         def get_next_request(timeout=None):
+@@ -1505,4 +1511,5 @@
+
+                     ctx = GenerationContext(
++                        _batch_stop=batch_stop,
+                         has_tool_calling=current_tokenizer.has_tool_calling,
+                         has_thinking=current_tokenizer.has_thinking,
+@@ -1602,6 +1609,8 @@
+                     continue
+
+-                uids_to_remove = []
+                 for _ in self._time_budget:
++                    # All ranks must reach the same collective after this loop.
++                    if batch_stop.is_set() and not self._is_distributed:
++                        break
+                     try:
+                         prompt_responses, gen_responses = batch_generator.next()
+@@ -1624,6 +1633,4 @@
+                         result = batch_results[r.uid]
+                         result["rqueue"].put(r.progress)
+-                        if result["ctx"]._should_stop:
+-                            uids_to_remove.append(r.uid)
+
+                     # Save the caches at end of segments
+@@ -1685,4 +1692,6 @@
+
+                         if r.finish_reason is not None:
++                            # The handler also calls stop() on normal completion.
++                            result["ctx"]._batch_stop = None
+                             result["rqueue"].put(None)
+                             self.prompt_cache.insert_cache(
+@@ -1694,7 +1703,4 @@
+                             del batch_results[r.uid]
+
+-                        if result["ctx"]._should_stop:
+-                            uids_to_remove.append(r.uid)
+-
+                     # Drop the responses before the next decode step and before the
+                     # worker waits for the next request: a finished response carries
+@@ -1707,4 +1713,14 @@
+                     mx.clear_cache()
+                     continue
++                # Include requests still waiting for prefill. Each live UID
++                # appears once, even after several responses in this window.
++                uids_to_remove = []
++                if batch_stop.is_set():
++                    # Clear first so a concurrent stop schedules another check.
++                    batch_stop.clear()
++                    uids_to_remove = [
++                        uid for uid, entry in batch_results.items()
++                        if entry["ctx"]._should_stop
++                    ]
+                 uids_to_remove = self._share_object(uids_to_remove)
+                 if uids_to_remove:
+@@ -2313,4 +2329,14 @@
+             return
+
++        # Generation is live as soon as we have the context. A disconnect
++        # can happen on the first header write, before we read any tokens.
++        try:
++            self._write_completion(request, args, ctx, response)
++        except (BrokenPipeError, ConnectionResetError):
++            self.close_connection = True
++        finally:
++            ctx.stop()
++
++    def _write_completion(self, request, args, ctx, response):
+         # Prepare the headers
+         if self.stream:
+@@ -2453,10 +2479,11 @@
+                 self.wfile.write(response_json)
+                 self.wfile.flush()
++        except (BrokenPipeError, ConnectionResetError):
++            # Do not try to write a generation error to a disconnected client.
++            raise
+         except Exception as error:
+             logging.error("Completion response failed: %s", type(error).__name__)
+             self._send_generation_error(stream_started=self.stream,
+                                         headers_sent=headers_sent)
+-        finally:
+-            ctx.stop()
+
+     def completion_usage_response(

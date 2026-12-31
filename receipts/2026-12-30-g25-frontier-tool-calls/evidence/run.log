@@ -1,0 +1,6 @@
+provenance: mlx 0.32.4 mx=0.32.4 verified=match harness=fae59f6 core.cpython-313-darwin.so=sha256:2e098722a444c9b5
+checkpoint: qwen3_moe 48 layers x 128 experts top-8, 99297525760 declared params, expert bits [2, 3], 144 banked modules
+perf leg: 64 prompt tokens, 64 pinned decode tokens, warmup 1, rounds 3
+tool leg: 4 cases
+{"decode_tok_s": 9.5601, "decode_tokens": 64, "engine": "moe_decode_bench", "peak_ram_bytes": 18984288256, "peak_vram_bytes": 39264570956, "rounds": 3, "tool_call_pass_rate": 1.0, "ttft_ms": 2184.9357}
+receipt: /tmp/g25/receipt.json

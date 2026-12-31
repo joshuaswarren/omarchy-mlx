@@ -1,0 +1,1 @@
+12	lane=cez-g25 class=validation engine=gpu dev=apple cez G25 MoE expert placement single-heap evidence	/home/<user>/scratch/g25/leg-apple.log	bash /home/<user>/scratch/g25/run_leg.sh apple
