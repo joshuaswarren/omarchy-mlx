@@ -3413,6 +3413,13 @@ enum class ComputeKernel : uint16_t {
   GatedDeltaProductWyOutK64BF16,
   // Two query rows per lane; same 32-row grid as SdpaPrefillFlashBF16Hd128.
   SdpaPrefillFlashBF16Hd128Reuse,
+  // BEY-02: 1024-thread (32 subgroups, 64 cols/WG) mid-loop scale/bias
+  // lm_head variant (SLOTS_PER_GROUP=32 + QMM_Q4_MIDSB + QMM_WORD_BATCH1,
+  // no W2_UPFRONT — the lowreg body issues scale/bias loads between the
+  // xa and xb quads so xb's FMAs hide their latency; 0-ULP vs the plain
+  // lowreg body). Appended before Count so earlier ComputeKernel ids
+  // stay stable.
+  QmmVecQ4WordSubgroupBF16R2S32W2FastMidsbB1,
   // Composed attention only. Existing kernel IDs stay stable.
   SdpaAddBiasF32,
   SdpaAddBiasF16,
