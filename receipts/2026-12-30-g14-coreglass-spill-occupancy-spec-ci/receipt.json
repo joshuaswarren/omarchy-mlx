@@ -2,7 +2,7 @@
  "schema": "omarchy/coreglass-gpu-registers-spec-receipt/v1",
  "pack": "gpu-registers",
  "coreglass_ref": "945c2ea542bfe1e6d2eb7935bab711382cc64553",
- "spec_sha256": "a0bbf10716cf6c390beb04e6e9037096a6b5cc4019abd62e023ff3effb2ac3c5",
+ "spec_sha256": "a9504e9b2b4cae24248c68cffb7ccd56b7088ea7e3a4d9ea8404c621c2a4306a",
  "invariants": 7,
  "source": "joshuaswarren/coreglass specs/gpu-registers.json",
  "generated": "2026-12-30"

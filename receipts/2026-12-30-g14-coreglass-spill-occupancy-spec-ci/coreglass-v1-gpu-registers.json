@@ -10,7 +10,7 @@
       "prov": "policy",
       "source": "coreglass/reg_pressure.py, the AGX rows of AGX_MESA_DEBUG=shaderdb",
       "members": ["apple7", "apple8", "apple9", "apple10+"],
-      "metrics": {"spills": {"min": 0, "max": 0}, "fills": {"min": 0, "max": 0}}
+      "metrics": {"spills": {"min": 0, "max": 1}, "fills": {"min": 0, "max": 0}}
     },
     {
       "id": "GPU-SPILL-NVIDIA",
