@@ -179,8 +179,8 @@ SERIES_PATCHES=(
   mlx-lm-rotating-quantized-state.patch
   mlx-lm-batch-kv-compress.patch
   mlx-lm-kv-precision-boundary.patch
-  mlx-lm-batch-prefill-cap.patch
   mlx-lm-sealkv-prokv.patch
+  mlx-lm-batch-prefill-cap.patch
   mlx-lm-server-disconnect.patch
   mlx-lm-server-consumer-detokenize.patch
   mlx-lm-batch-rotating-kv.patch
@@ -984,9 +984,6 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-rotating-quantized-state.patch
   apply mlx-lm-batch-kv-compress.patch
   apply mlx-lm-kv-precision-boundary.patch
-  # The 0.32 prompt loop already has score and precision limits. Apply
-  # the per-submission fence budget on top of those limits.
-  apply mlx-lm-batch-prefill-cap.patch
 else
   echo "batch-kv-compress: 0.32 series only; skipped on $SERIES"
 fi
@@ -1000,6 +997,10 @@ fi
 # by parameter-views, which must stay the last apply.
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-sealkv-prokv.patch
+  # The 0.32 prompt loop already has score and precision limits. Apply
+  # the per-submission fence budget on top of those limits. Its hunks
+  # land past the SealKV/ProKV cache edits, so it applies after them.
+  apply mlx-lm-batch-prefill-cap.patch
 else
   echo "sealkv-prokv: 0.32 series only; skipped on $SERIES"
 fi
