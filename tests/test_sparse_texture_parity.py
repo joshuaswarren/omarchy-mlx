@@ -266,3 +266,17 @@ def test_lab_machine_never_runs_pull_request_code():
     hosted, hardware = workflow.split("\n  hardware:\n")
     assert "github.event_name != 'pull_request' && github.ref == 'refs/heads/main'" in hardware
     assert "runs-on: [self-hosted" not in hosted
+
+
+def test_gpu_lock_holder_keeps_a_timeout_ancestor():
+    # The lab's idle-guard probe reclaims GPU-lock users whose parent chain has
+    # no sshd/gpu-turn/systemd-run/timeout/guard-job/tmux ancestor and SIGTERMs
+    # them. A bare `flock` as the step shell's own child was killed that way
+    # (run 52982784700, exit 143); the outer `timeout` keeps `timeout` on the
+    # flock's parent chain. The inner timeout still caps the suites at 60 s.
+    workflow = (ROOT / ".github/workflows/sparse-texture-parity.yml").read_text()
+    hardware = workflow.split("\n  hardware:\n")[1]
+    assert (
+        "timeout -k 5s 420s flock -w 300 -E 75 /tmp/m1-gpu.lock \\\n" in hardware
+    )
+    assert "timeout -k 5s 60s bash -euo pipefail -c" in hardware

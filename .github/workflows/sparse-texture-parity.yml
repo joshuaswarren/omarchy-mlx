@@ -153,7 +153,15 @@ jobs:
           test "$(cat sparse-texture-suite/SOURCE_COMMIT)" = "$GITHUB_SHA"
           chmod +x sparse-texture-suite/omarchy_*
           suite=sparse-texture-suite/omarchy_sparse_texture_parity
-          flock -w 300 -E 75 /tmp/m1-gpu.lock timeout -k 5s 60s bash -euo pipefail -c '
+          # The outer `timeout` puts `timeout` on the flock's parent chain.
+          # The lab's idle-guard probe reclaims GPU-lock users whose chain
+          # reaches init with no sshd/gpu-turn/systemd-run/timeout/guard-job/
+          # tmux ancestor and SIGTERMs them (reaper d-0126 p1). A bare flock
+          # was killed there mid-run with exit 143 (run 52982784700). The
+          # inner timeout still caps the suites at 60 s; the outer cap adds
+          # the 300 s lock wait and its own kill grace.
+          timeout -k 5s 420s flock -w 300 -E 75 /tmp/m1-gpu.lock \
+            timeout -k 5s 60s bash -euo pipefail -c '
             "$1" vulkan-1
             "$1" vulkan-2
             sparse-texture-suite/omarchy_sparse_bind_tests
