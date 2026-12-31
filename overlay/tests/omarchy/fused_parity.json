@@ -125,6 +125,14 @@
         "GatherQmmQ4W2R2S8SwigluF16"
       ]
     },
+    "gemv-gather-swiglu-rows4": {
+      "binary": "omarchy_fused_chain_tests",
+      "case": "q4 gather_qmm swiglu rows4 fold is bit-exact",
+      "kernels": [
+        "GatherQmmQ4W2R4S8SwigluBF16",
+        "GatherQmmQ4W2R4S8SwigluF16"
+      ]
+    },
     "gemv-3w-r2s19-sibling": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager q4 decode gemv group r2s19 fast3w sibling is bit-exact",

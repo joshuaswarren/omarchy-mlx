@@ -3912,6 +3912,83 @@ TEST_CASE("f16 gather_qmm swiglu fold is bit-exact") {
   unsetenv("MLX_OMARCHY_GATHER_SWIGLU_F16");
 }
 
+TEST_CASE("q4 gather_qmm swiglu rows4 fold is bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // MLX_OMARCHY_MOE_Q4_ROWS4=1 selects the 4-rows x 8-subgroups tile
+  // (columns_per_group 32) for both dtype twins; each arm replays the
+  // unfused chain as the baseline, so the fold must stay bit-exact.
+  // Both twins dispatch in one case so the timeline covers
+  // GatherQmmQ4W2R4S8SwigluBF16 and GatherQmmQ4W2R4S8SwigluF16. The
+  // matcher admits the fold only for a const-zero (decode) lhs, so
+  // lhs = arange(1) here.
+  const int E = 8, K = 1024, N = 256, M = 4;
+  array wg = multiply(
+      random::normal(Shape{E, N, K}, float32, std::nullopt, stream),
+      array(0.05f), stream);
+  array wu = multiply(
+      random::normal(Shape{E, N, K}, float32, std::nullopt, stream),
+      array(0.05f), stream);
+  auto qg = quantize(wg, 64, 4, "affine", std::nullopt, stream);
+  auto qu = quantize(wu, 64, 4, "affine", std::nullopt, stream);
+  const uint32_t ids[4] = {7u, 2u, 11u % E, 0u};
+  array rhs = array(ids, Shape{M}, uint32);
+  array lhs = arange(1, uint32, stream);
+  eval({qg[0], qu[0], rhs, lhs});
+  sync_stream(stream);
+
+  auto run_dtype = [&](const Dtype& dt) {
+    array gs = astype(qg[1], dt, stream);
+    array gb = astype(qg[2], dt, stream);
+    array us = astype(qu[1], dt, stream);
+    array ub = astype(qu[2], dt, stream);
+    array x = astype(
+        random::normal(Shape{1, 1, K}, float32, std::nullopt, stream),
+        dt, stream);
+    eval({gs, gb, us, ub, x});
+    sync_stream(stream);
+    auto forward = [&] {
+      array g = gather_qmm(
+          x, qg[0], gs, gb, lhs, rhs, true, 64, 4, "affine",
+          std::nullopt, false, stream);
+      array u = gather_qmm(
+          x, qu[0], us, ub, lhs, rhs, true, 64, 4, "affine",
+          std::nullopt, false, stream);
+      return multiply(multiply(sigmoid(g, stream), g, stream), u, stream);
+    };
+
+    setenv("MLX_OMARCHY_GATHER_QMM_SWIGLU", "0", 1);
+    omarchy::env_note_eval();
+    array baseline = forward();
+    uint64_t before = counters().vk_compute_dispatches.load();
+    eval({baseline});
+    sync_stream(stream);
+    uint64_t base_dispatches =
+        counters().vk_compute_dispatches.load() - before;
+
+    unsetenv("MLX_OMARCHY_GATHER_QMM_SWIGLU");
+    setenv("MLX_OMARCHY_MOE_Q4_ROWS4", "1", 1);
+    omarchy::env_note_eval();
+    array candidate = forward();
+    before = counters().vk_compute_dispatches.load();
+    eval({candidate});
+    sync_stream(stream);
+    uint64_t fused_dispatches =
+        counters().vk_compute_dispatches.load() - before;
+
+    CHECK_LT(fused_dispatches, base_dispatches);
+    INFO("fused vs unfused gather-qmm swiglu rows4");
+    expect_bit_exact(baseline, candidate, stream);
+    unsetenv("MLX_OMARCHY_MOE_Q4_ROWS4");
+  };
+  run_dtype(bfloat16);
+  run_dtype(float16);
+}
+
 TEST_CASE("eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exact at width 2048") {
   if (!compute_available()) {
     return;

@@ -99,11 +99,12 @@ layout(push_constant) uniform Params {
               (x0) * Q4_NIB(_pv, 0u)))); \
 }
 
-#define RUN_Q4_KLOOP(LHS_VAL, RHS_VAL, ACC_OUT) \
+// Load each activation pair once for all output rows in the subgroup.
+#define RUN_Q4_KLOOP(LHS_VAL, RHS_VAL, ROWS, ACC_OUT) \
   do { \
-    uint wp[ROWS_PER_SG]; \
-    uint sp[ROWS_PER_SG]; \
-    [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+    uint wp[ROWS]; \
+    uint sp[ROWS]; \
+    [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) { \
       uint c = min(col0 + r, n - 1u); \
       uint row = (RHS_VAL) * n + c; \
       wp[r] = w_base_pair + row * pairs_per_row + lane; \
@@ -112,8 +113,8 @@ layout(push_constant) uniform Params {
     } \
     uint xp = ((params.lhs_offset + (LHS_VAL) * k) >> 3u) + (lane << 1u); \
     for (uint p = lane; p < pairs_per_row; p += 32u) { \
-      uvec2 wv[ROWS_PER_SG]; \
-      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      uvec2 wv[ROWS]; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) { \
         wv[r] = input_w.values[wp[r]]; \
         wp[r] += 32u; \
       } \
@@ -121,27 +122,27 @@ layout(push_constant) uniform Params {
       uvec4 xb = input_x.values[xp + 1u]; \
       xp += 64u; \
       precise float input_sum = 0.0; \
-      precise float dot[ROWS_PER_SG]; \
-      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      precise float dot[ROWS]; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) { \
         dot[r] = 0.0; \
       } \
       { \
         UNPACK_X4(xa.x, xa.y, x0, x1, x2, x3) \
         input_sum += ((x0 + x1) + x2) + x3; \
-        [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) { \
           Q4_QUAD_ACC(wv[r].x, x0, x1, x2, x3, dot[r]) \
         } \
       } \
       { \
         UNPACK_X4(xa.z, xa.w, x0, x1, x2, x3) \
         input_sum += ((x0 + x1) + x2) + x3; \
-        [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) { \
           Q4_QUAD_ACC(wv[r].x >> 16u, x0, x1, x2, x3, dot[r]) \
         } \
       } \
-      float sc[ROWS_PER_SG]; \
-      float bi[ROWS_PER_SG]; \
-      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      float sc[ROWS]; \
+      float bi[ROWS]; \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) { \
         uint spr = sp[r]; \
         sp[r] = spr + g_step; \
         sc[r] = LOAD_VALUE(scales.values[spr]); \
@@ -150,18 +151,18 @@ layout(push_constant) uniform Params {
       { \
         UNPACK_X4(xb.x, xb.y, x0, x1, x2, x3) \
         input_sum += ((x0 + x1) + x2) + x3; \
-        [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) { \
           Q4_QUAD_ACC(wv[r].y, x0, x1, x2, x3, dot[r]) \
         } \
       } \
       { \
         UNPACK_X4(xb.z, xb.w, x0, x1, x2, x3) \
         input_sum += ((x0 + x1) + x2) + x3; \
-        [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+        [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) { \
           Q4_QUAD_ACC(wv[r].y >> 16u, x0, x1, x2, x3, dot[r]) \
         } \
       } \
-      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
+      [[unroll]] for (uint r = 0u; r < uint(ROWS); ++r) { \
         precise float bt = input_sum * bi[r]; \
         (ACC_OUT)[r] += fma(sc[r], dot[r], bt); \
       } \
@@ -183,13 +184,12 @@ void main() {
   uint sb_delta = params.shape[3] - params.shape[2];
 
 #if !defined(USE_FP16) || defined(GATHER_Q4_WSUM_ONLY)
-#ifndef GATHER_Q4_WSUM_ONLY
+#ifdef GATHER_Q4_WSUM_ONLY
+    const uint WSUM_ROWS = uint(ROWS_PER_SG);
+#else
   if ((params.flags & 1u) != 0u) {
-#endif
-    // 2 columns per subgroup (2 * SUBGROUPS = 16 columns/WG) balances x reuse
-    // with high grid occupancy (128 WGs at N=2048 vs 64 at 4 cols/sg) across
-    // M1..M6 GPUs during the serial top_k reduction loop.
     const uint WSUM_ROWS = 2u;
+#endif
     const uint WSUM_COLS_PER_WG = uint(SUBGROUPS) * WSUM_ROWS;
     uint top_k = params.dims;
     uint m_tokens = params.shape[0];
@@ -207,9 +207,10 @@ void main() {
     bool lhs_ident = (params.flags & 8u) != 0u;
     bool lhs_zero = (params.flags & 16u) != 0u;
 
-    precise float out_acc[2];
-    out_acc[0] = 0.0;
-    out_acc[1] = 0.0;
+    precise float out_acc[WSUM_ROWS];
+    [[unroll]] for (uint r = 0u; r < WSUM_ROWS; ++r) {
+      out_acc[r] = 0.0;
+    }
 
     for (uint e = 0u; e < top_k; ++e) {
       uint idx = tok * top_k + e;
@@ -217,66 +218,11 @@ void main() {
           ? idx
           : (lhs_zero ? 0u : lhs_index.values[params.in_strides[0] + idx]);
       uint rhs = rhs_index.values[params.out_strides[0] + idx];
-      uint c0 = min(col0, n - 1u);
-      uint c1 = min(col0 + 1u, n - 1u);
-      uint row0 = rhs * n + c0;
-      uint row1 = rhs * n + c1;
-      uint wp0 = w_base_pair + row0 * pairs_per_row + lane;
-      uint wp1 = w_base_pair + row1 * pairs_per_row + lane;
-      uint sp0 = params.shape[2] + row0 * groups_per_row + g0;
-      uint sp1 = params.shape[2] + row1 * groups_per_row + g0;
-      uint xp = ((params.lhs_offset + lhs * k) >> 3u) + (lane << 1u);
-      precise float acc0 = 0.0;
-      precise float acc1 = 0.0;
-      for (uint p = lane; p < pairs_per_row; p += 32u) {
-        uvec2 wv0 = input_w.values[wp0]; wp0 += 32u;
-        uvec2 wv1 = input_w.values[wp1]; wp1 += 32u;
-        uvec4 xa = input_x.values[xp];
-        uvec4 xb = input_x.values[xp + 1u];
-        xp += 64u;
-        precise float input_sum = 0.0;
-        precise float dot0 = 0.0;
-        precise float dot1 = 0.0;
-        {
-          UNPACK_X4(xa.x, xa.y, x0, x1, x2, x3)
-          input_sum += ((x0 + x1) + x2) + x3;
-          Q4_QUAD_ACC(wv0.x, x0, x1, x2, x3, dot0)
-          Q4_QUAD_ACC(wv1.x, x0, x1, x2, x3, dot1)
-        }
-        {
-          UNPACK_X4(xa.z, xa.w, x0, x1, x2, x3)
-          input_sum += ((x0 + x1) + x2) + x3;
-          Q4_QUAD_ACC(wv0.x >> 16u, x0, x1, x2, x3, dot0)
-          Q4_QUAD_ACC(wv1.x >> 16u, x0, x1, x2, x3, dot1)
-        }
-        float sc0 = LOAD_VALUE(scales.values[sp0]);
-        float bi0 = LOAD_VALUE(biases.values[sp0 + sb_delta]);
-        sp0 += g_step;
-        float sc1 = LOAD_VALUE(scales.values[sp1]);
-        float bi1 = LOAD_VALUE(biases.values[sp1 + sb_delta]);
-        sp1 += g_step;
-        {
-          UNPACK_X4(xb.x, xb.y, x0, x1, x2, x3)
-          input_sum += ((x0 + x1) + x2) + x3;
-          Q4_QUAD_ACC(wv0.y, x0, x1, x2, x3, dot0)
-          Q4_QUAD_ACC(wv1.y, x0, x1, x2, x3, dot1)
-        }
-        {
-          UNPACK_X4(xb.z, xb.w, x0, x1, x2, x3)
-          input_sum += ((x0 + x1) + x2) + x3;
-          Q4_QUAD_ACC(wv0.y >> 16u, x0, x1, x2, x3, dot0)
-          Q4_QUAD_ACC(wv1.y >> 16u, x0, x1, x2, x3, dot1)
-        }
-        precise float bt0 = input_sum * bi0;
-        precise float bt1 = input_sum * bi1;
-        acc0 += fma(sc0, dot0, bt0);
-        acc1 += fma(sc1, dot1, bt1);
-      }
+      precise float acc[WSUM_ROWS];
+      RUN_Q4_KLOOP(lhs, rhs, WSUM_ROWS, acc);
 
-      float t0 = subgroupAdd(acc0);
-      float t1 = subgroupAdd(acc1);
+      float we = 0.0;
       if (lane == 0u) {
-        float we = 0.0;
         if (w_is_f32) {
           uint wi = (params.aux_size + idx) << 1u;
           uint lo = uint(router_weights.values[wi]);
@@ -285,29 +231,22 @@ void main() {
         } else {
           we = LOAD_ROUTER_16(router_weights.values[params.aux_size + idx]);
         }
-        if (0u < col_count) {
-          float ev = ROUND_STORAGE(t0);
+      }
+      [[unroll]] for (uint r = 0u; r < WSUM_ROWS; ++r) {
+        float total = subgroupAdd(acc[r]);
+        if (lane == 0u && r < col_count) {
+          float ev = ROUND_STORAGE(total);
           precise float prod = ev * we;
           if (prod_round_bf16) prod = ROUND_STORAGE(prod);
-          out_acc[0] += prod;
-        }
-        if (1u < col_count) {
-          float ev = ROUND_STORAGE(t1);
-          precise float prod = ev * we;
-          if (prod_round_bf16) prod = ROUND_STORAGE(prod);
-          out_acc[1] += prod;
+          out_acc[r] += prod;
         }
       }
     }
 
-    if (lane == 0u) {
-      if (0u < col_count) {
-        output_data.values[params.output_offset + tok * n + col0] =
-            STORE_VALUE(out_acc[0]);
-      }
-      if (1u < col_count) {
-        output_data.values[params.output_offset + tok * n + col0 + 1u] =
-            STORE_VALUE(out_acc[1]);
+    [[unroll]] for (uint r = 0u; r < WSUM_ROWS; ++r) {
+      if (lane == 0u && r < col_count) {
+        output_data.values[params.output_offset + tok * n + col0 + r] =
+            STORE_VALUE(out_acc[r]);
       }
     }
     return;
@@ -335,7 +274,7 @@ void main() {
   uint rhs = rhs_index.values[params.out_strides[0] + batch];
 
   precise float acc[ROWS_PER_SG];
-  RUN_Q4_KLOOP(lhs, rhs, acc);
+  RUN_Q4_KLOOP(lhs, rhs, uint(ROWS_PER_SG), acc);
 
   [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) {
     float t = subgroupAdd(acc[r]);

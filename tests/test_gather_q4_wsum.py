@@ -47,6 +47,7 @@ class TestGatherQ4Wsum(unittest.TestCase):
         keepdims: bool = False,
         expect_fused: bool = True,
         dtype: str = "bfloat16",
+        rows4: bool = False,
     ) -> None:
         code = f"""
 import mlx.core as mx
@@ -122,7 +123,11 @@ print("SHAPE", tuple(out1.shape), "HEX", u1.tobytes().hex())
         self.assertEqual(rc_off, 0, msg=f"OFF failed:\n{err_off}")
         rc_on, out_on, err_on = _run_case(
             code,
-            {"MLX_OMARCHY_GATHER_Q4_WSUM": "1", "MLX_OMARCHY_TRACE_DISPATCH": "1"},
+            {
+                "MLX_OMARCHY_GATHER_Q4_WSUM": "1",
+                "MLX_OMARCHY_MOE_Q4_ROWS4": str(int(rows4)),
+                "MLX_OMARCHY_TRACE_DISPATCH": "1",
+            },
         )
         self.assertEqual(rc_on, 0, msg=f"ON failed:\n{err_on}")
         line_off = [l for l in out_off.splitlines() if l.startswith("SHAPE ")][-1]
@@ -218,6 +223,20 @@ print("AUX", np.array(aux.view(mx.uint16)).ravel().tobytes().hex())
         self._assert_bit_exact_and_fewer_dispatches(
             form="f16", m_tokens=2, top_k=3, n_dim=136, k_dim=128, lhs_mode="ident", keepdims=True, dtype="float16"
         )
+
+    def test_rows4_bit_exact_with_partial_tile(self) -> None:
+        for dtype, form in (("bfloat16", "f32"), ("float16", "f16")):
+            with self.subTest(dtype=dtype):
+                self._assert_bit_exact_and_fewer_dispatches(
+                    form=form,
+                    m_tokens=2,
+                    top_k=5,
+                    n_dim=136,
+                    k_dim=576,
+                    lhs_mode="ident",
+                    dtype=dtype,
+                    rows4=True,
+                )
 
 
 class TestGatherQ4WsumShaderContract(unittest.TestCase):
