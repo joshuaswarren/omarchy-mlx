@@ -4,7 +4,9 @@
 // Prefill GEMM (gemm.comp) parity + ABBA harness: dispatches one or two SPIR-V
 // builds of the same kernel on a real Vulkan device, checks both against a
 // host float32 oracle and against each other (bit-exact), then reports matched
-// interleaved A/B/A/B wall timings. Runs on any compute-capable device
+// interleaved A/B/A/B wall timings. --batch N times N dispatches per submit
+// and reports per-dispatch times, so host record/submit/fence-wait overhead
+// stops compressing device speedups. Runs on any compute-capable device
 // (no subgroup requirement), including software Vulkan stacks.
 //
 // Exit: 0 ok, 1 runtime error, 2 usage error, 3 parity failure.
@@ -51,7 +53,12 @@ uint32_t arg_u32(int argc, char** argv, const char* key, uint32_t fallback) {
 }
 
 // ------------------------- host fp16 ---------------------------------------
-// Round-to-nearest-even float -> IEEE half bits (software, portable).
+// Round-half-up (ties away from zero) float -> IEEE half bits (software,
+// portable). NOT round-to-nearest-even: an exact tie rounds up, where the
+// hardware conversion behind GLSL packHalf2x16 rounds to even. Fine here
+// (the oracle is fed from the decoded stored bits, never from these
+// pre-rounding floats), but do not copy this routine as a packHalf2x16
+// reference converter.
 uint16_t f32_to_f16_bits(float f) {
   uint32_t x;
   std::memcpy(&x, &f, 4);
@@ -69,7 +76,7 @@ uint16_t f32_to_f16_bits(float f) {
     return uint16_t(sign | bits);
   }
   uint32_t bits = sign | (uint32_t(exp) << 10) | (man >> 13);
-  if (man & 0x1000u) bits += 1u;  // round half up (matches GLSL packHalf2x16)
+  if (man & 0x1000u) bits += 1u;  // round half up (NOT packHalf2x16 RNE)
   return uint16_t(bits);
 }
 float f16_bits_to_f32(uint16_t h) {
@@ -129,14 +136,24 @@ int main(int argc, char** argv) {
   const uint32_t K = arg_u32(argc, argv, "--k", 512);
   const uint32_t iters = arg_u32(argc, argv, "--iters", 5);
   const uint32_t reps = arg_u32(argc, argv, "--reps", 5);
+  const uint32_t batch = arg_u32(argc, argv, "--batch", 1);
   const bool fp16 = arg_flag(argc, argv, "--fp16");
+  const bool base = arg_flag(argc, argv, "--base");
   const uint64_t seed =
       std::strtoull(arg_str(argc, argv, "--seed", "4242"), nullptr, 0);
-  if (!spv_a || !M || !N || !K || (K % 4u) || !iters || !reps) {
+  if (!spv_a || !M || !N || !K || (K % 4u) || !iters || !reps || !batch) {
     std::fprintf(stderr,
                  "usage: gemm_prefill_abba --spv-a old.spv [--spv-b new.spv] "
-                 "[--m M --n N --k K] [--iters n --reps n] [--fp16] [--seed s]\n"
-                 "  requires --spv-a, M,N>0, K%4==0, iters>0, reps>0\n");
+                 "[--m M --n N --k K] [--iters n --reps n] [--batch n] "
+                 "[--base] [--fp16] [--seed s]\n"
+                 "  requires --spv-a, M,N>0, K%%4==0, iters>0, reps>0, "
+                 "batch>0\n"
+                 "  --batch n: time n dispatches per submit, report "
+                 "per-dispatch times (amortizes host record/submit/fence-wait "
+                 "overhead; default 1 = one dispatch per sample)\n"
+                 "  --base: both arms are base single-buffered builds, so the "
+                 "shared-memory gate checks the base footprint instead of the "
+                 "double-buffered one\n");
     return 2;
   }
 
@@ -184,14 +201,20 @@ int main(int argc, char** argv) {
   }
   // The double-buffered shader needs 17,536 B (fp16: two uvec2 banks
   // 2*64*9 + 2*8*65 words) or 18,560 B (fp32: two vec4 banks 2*64*5 +
-  // 2*4*65 words) of workgroup shared memory.
-  const uint32_t shared_need = fp16 ? 17536u : 18560u;
+  // 2*4*65 words) of workgroup shared memory. The base single-buffered
+  // shader needs 8,512 B (fp16: sa[64][17] + tb[16][65] uint) or 17,024 B
+  // (fp32: the same layout in vec2). --base says both arms are base builds,
+  // so the gate checks the base footprint instead of demanding the
+  // double-buffered one.
+  const uint32_t shared_need =
+      base ? (fp16 ? 8512u : 17024u) : (fp16 ? 17536u : 18560u);
   if (chosen_props.limits.maxComputeSharedMemorySize < shared_need) {
     std::fprintf(stderr,
-                 "ERROR: device shared limit %uB is under the %uB the "
-                 "double-buffered %s build needs\n",
+                 "ERROR: device shared limit %uB is under the %uB the %s %s "
+                 "build needs\n",
                  chosen_props.limits.maxComputeSharedMemorySize,
-                 shared_need, fp16 ? "fp16" : "fp32");
+                 shared_need, base ? "base" : "double-buffered",
+                 fp16 ? "fp16" : "fp32");
     vkDestroyInstance(inst, nullptr);
     return 1;
   }
@@ -448,14 +471,14 @@ int main(int argc, char** argv) {
   req(vkCreateFence(dev, &fi, nullptr, &fence), "fence");
 
   const uint32_t gx = (N + 63) / 64, gy = (M + 63) / 64;
-  auto record = [&](VkPipeline pipe) {
+  auto record = [&](VkPipeline pipe, uint32_t count) {
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     req(vkBeginCommandBuffer(cb, &bi), "begin cb");
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds,
                             0, nullptr);
-    vkCmdDispatch(cb, gx, gy, 1);
+    for (uint32_t di = 0; di < count; ++di) vkCmdDispatch(cb, gx, gy, 1);
     VkMemoryBarrier mb{};
     mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
     mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -484,7 +507,7 @@ int main(int argc, char** argv) {
   std::vector<std::vector<float>> cgot(arms.size());
   for (size_t ai = 0; ai < arms.size(); ++ai) {
     std::memset(pc, 0xEE, c_bytes);
-    record(arms[ai].pipe);
+    record(arms[ai].pipe, 1);
     submit();
     cgot[ai].assign(pc, pc + size_t(M) * N);
     double max_abs = 0, max_rel = 0;
@@ -520,6 +543,9 @@ int main(int argc, char** argv) {
   }
 
   // ---------- ABBA timing ---------------------------------------------------
+  // Each sample's wall time covers record + submit + fence-wait; --batch N
+  // amortizes that host overhead across N dispatches and reports the
+  // per-dispatch time instead.
   std::vector<std::vector<double>> ts(arms.size());
   for (auto& v : ts) v.reserve(size_t(reps) * iters);
   for (uint32_t rep = 0; rep < reps; ++rep) {
@@ -528,11 +554,13 @@ int main(int argc, char** argv) {
         size_t idx = pass ? arms.size() - 1 - ai : ai;  // A,B then B,A
         for (uint32_t it = 0; it < iters; ++it) {
           auto t0 = std::chrono::steady_clock::now();
-          record(arms[idx].pipe);
+          record(arms[idx].pipe, batch);
           submit();
-          ts[idx].push_back(std::chrono::duration<double, std::milli>(
-                                std::chrono::steady_clock::now() - t0)
-                                .count());
+          ts[idx].push_back(
+              std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - t0)
+                  .count() /
+              double(batch));
         }
       }
     }
@@ -540,10 +568,11 @@ int main(int argc, char** argv) {
   for (size_t ai = 0; ai < arms.size(); ++ai) {
     std::sort(ts[ai].begin(), ts[ai].end());
     std::fprintf(stderr,
-                 "arm %zu (%s): median %.3f ms  min %.3f  max %.3f  "
-                 "(%zu samples)\n",
-                 ai, arms[ai].path, ts[ai][ts[ai].size() / 2], ts[ai].front(),
-                 ts[ai].back(), ts[ai].size());
+                 "arm %zu (%s): median %.3f ms%s  min %.3f  max %.3f  "
+                 "(%zu samples, %u dispatch/sample)\n",
+                 ai, arms[ai].path, ts[ai][ts[ai].size() / 2],
+                 batch > 1 ? "/dispatch" : "", ts[ai].front(), ts[ai].back(),
+                 ts[ai].size(), batch);
   }
   if (arms.size() == 2)
     std::fprintf(stderr, "ABBA speedup B-vs-A: %.3fx (median)\n",
