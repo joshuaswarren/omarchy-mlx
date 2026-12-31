@@ -73,14 +73,17 @@ jobs:
           # holder trees within seconds, and a benchmark that dies mid-run is no
           # receipt. The lock is genuinely taken before the benchmark starts and
           # its end state is logged either way.
-          ( exec 9>/tmp/m1-gpu.lock && flock -n 9 && exec sleep 4000 ) &
+          # Short scheduler probes also take this lock. Wait for the sibling to
+          # signal acquisition: a live process may still be waiting in flock.
+          exec 8< <(exec 9>/tmp/m1-gpu.lock && flock -w 120 9 && echo ready && exec sleep 4000)
           holder=$!
-          sleep 1
-          if ! kill -0 "$holder" 2>/dev/null; then
+          if ! read -r -u 8 || ! kill -0 "$holder" 2>/dev/null; then
             echo "g29 leg: /tmp/m1-gpu.lock is contended; refusing to run unreserved" >&2
             echo "1" > "$G29_LEG_RC"
             exit 1
           fi
+          exec 8<&-
+          trap 'kill "$holder" 2>/dev/null || true' EXIT
           # Quiescence witness: foreign GPU-server CPU deltas and xe GT resets
           # observed across the measurement window. The card must be measurably
           # quiet for a shared-pool throughput receipt; a co-tenant that runs
@@ -125,7 +128,6 @@ jobs:
           else
             echo "g29 leg: card lock holder was terminated during the run; the benchmark ran to completion outside its tree"
           fi
-          kill "$holder" 2>/dev/null || true
           echo "$rc" > "$G29_LEG_RC"
           exit "$rc"
           SH

@@ -53,7 +53,8 @@ jobs:
           set -euo pipefail
           : "${EGPU_POOL_MODEL:?Configure a local snapshot on the runner}"
           : "${VK_DRIVER_FILES:?Configure the external Vulkan ICDs on the runner}"
-          flock -n /tmp/m1-gpu.lock timeout -k 15s 30m \
+          # -w for the same reason as egpu-slots.yml: short scheduler probes take this lock.
+          flock -w 120 /tmp/m1-gpu.lock timeout -k 15s 30m \
             python3 scripts/bench_egpu_pool.py --model "$EGPU_POOL_MODEL" --output "$EGPU_POOL_RECEIPT"
       - name: Recompute throughput, overlap and scaling from raw rounds
         run: |
