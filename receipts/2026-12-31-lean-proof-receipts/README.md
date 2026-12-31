@@ -1,4 +1,8 @@
-# Lean 4 kernel proof receipt (2026-12-31, PR 3054 refresh)
+# Lean 4 kernel proof receipt (2026-12-31, PR 3054 refresh; superseded)
+
+PR #3236 changed the pinned `device.h` and `primitives.cpp`. The
+[merged-tree receipt](../2026-12-31-lean-proof-receipts-d/README.md)
+replaces this directory's JSON and build log. The original description follows.
 
 Tooling receipt, no runtime change and no speed claim. PR #3054 rebased the
 opt-in B60 Vulkan flash tile-reuse change onto main and changed the pinned

@@ -1,15 +1,9 @@
-# Lean 4 kernel proof receipt (2026-12-31, fourth refresh)
+# Lean 4 kernel proof receipt (2026-12-31, PR 3236 refresh)
 
-Tooling receipt, no runtime change and no speed claim. The third receipt went
-stale when this branch changed `overlay/mlx/backend/omarchy/device.h` and
-`overlay/mlx/backend/omarchy/primitives.cpp` for the R2S32W2 lm_head MIDSB
-screen arm (BEY-02); the Dispatch pin covers those bytes, so the gate asked
-for a full `lake build` and a regenerate. The prior refresh READMEs stay as
-history in
-[`../2026-12-30-lean-proof-receipts/`](../2026-12-30-lean-proof-receipts/README.md),
-[`../2026-12-30-lean-proof-receipts-b/`](../2026-12-30-lean-proof-receipts-b/README.md)
-and
-[`../2026-12-30-lean-proof-receipts-c/`](../2026-12-30-lean-proof-receipts-c/README.md).
+This build combines [PR #3054's SDPA tile reuse](../2026-12-31-lean-proof-receipts/README.md)
+with the R2S32W2 lm_head MIDSB option. The latter changes `device.h` and
+`primitives.cpp` without changing the SDPA split predicates or cooperative
+prefill ordering modeled in `Dispatch.lean`.
 
 This directory holds the live **Lean 4 proof receipt**
 (`lean-proof-receipt.json`, schema `omarchy/lean-proof-receipt/v1`) required by
@@ -28,7 +22,7 @@ registered kernel and proof module.
 ## Provenance
 
 Built 2026-12-31 with the pinned toolchain `leanprover/lean4:v4.35.0` at
-omarchy-mlx commit `dd1f2086e101ccfb811635ea9e0e6827429428b2`; coreglass
+omarchy-mlx commit `55371198ce5daaf89d9ba9804acde4e6b75d47cd`; coreglass
 pinned to `945c2ea542bfe1e6d2eb7935bab711382cc64553`. `lake build` summary:
 
 ```
