@@ -77,7 +77,7 @@ def installed(request, tmp_path_factory):
              "KVCache", "QuantizedKVCache", "BatchKVCache", "BatchQuantizedKVCache",
              "_entry_offset", "maybe_quantize_kv_cache",
              "_quantize_uniform_entry", "_omarchy_kv_prefill_rows",
-             "_omarchy_spec_layers", "_omarchy_spec_trim_only",
+             "_omarchy_spec_layers", "_omarchy_spec_trim_only", "_omarchy_spec_verify",
              "generate_step", "speculative_generate_step"}
     for path in (server, site / "models/cache.py", site / "generate.py"):
         module.body.extend(node for node in ast.parse(path.read_text()).body
