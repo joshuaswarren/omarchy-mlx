@@ -1,0 +1,6 @@
+{"alu": 2765, "code_size": 19792, "driver": "agx", "gprs": 103, "instrs": 2626, "kind": "CS", "loops": 7, "scratch": 0, "spills": 0, "spills_fills": "0:0", "threads": 1024, "uniforms": 162}
+{"alu": 333, "code_size": 2654, "driver": "agx", "gprs": 95, "instrs": 317, "kind": "CS", "loops": 1, "scratch": 0, "spills": 0, "spills_fills": "0:0", "threads": 1024, "uniforms": 72}
+{"alu": 477, "code_size": 4580, "driver": "agx", "gprs": 95, "instrs": 504, "kind": "CS", "loops": 1, "scratch": 0, "spills": 0, "spills_fills": "0:0", "threads": 1024, "uniforms": 134}
+{"alu": 1072, "code_size": 8666, "driver": "agx", "gprs": 103, "instrs": 1126, "kind": "CS", "loops": 5, "scratch": 0, "spills": 0, "spills_fills": "0:0", "threads": 1024, "uniforms": 90}
+{"alu": 293, "code_size": 2224, "driver": "agx", "gprs": 83, "instrs": 269, "kind": "CS", "loops": 1, "scratch": 0, "spills": 0, "spills_fills": "0:0", "threads": 1024, "uniforms": 78}
+{"alu": 543, "code_size": 5028, "driver": "agx", "gprs": 101, "instrs": 566, "kind": "CS", "loops": 3, "scratch": 0, "spills": 0, "spills_fills": "0:0", "threads": 1024, "uniforms": 68}

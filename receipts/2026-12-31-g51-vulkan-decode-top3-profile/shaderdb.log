@@ -1,0 +1,18 @@
+=== COMPILE /tmp/g51_spv/hc_mix_down_gate_q4.spv ===
+CS shader: 2626 instrs, 2765 alu, 2765 fscib, 388 ic, 19792 code size, 103 gprs, 162 uniforms, 0 scratch, 1024 threads, 7 loops, 0:0 spills:fills, 126 preamble inst, 2898 native, 33 native ldimm, 1 carriers, 0 cf drains, 0 loop cf drains, 0 staging copies, 18 loop immediates, 4 loop uniform copies, 0 texture operations
+AGX3 CProg: inputs=8 storage=32 scratch=32 gpr_halves=104 bytes=994 native_tps=1 staging_halfs=0 staging_known=1
+=== COMPILE /tmp/g51_spv/qmm_multi_r2s15_4m.spv ===
+CS shader: 317 instrs, 333 alu, 333 fscib, 68 ic, 2654 code size, 95 gprs, 72 uniforms, 0 scratch, 1024 threads, 1 loops, 0:0 spills:fills, 66 preamble inst, 330 native, 5 native ldimm, 0 carriers, 0 cf drains, 0 loop cf drains, 0 staging copies, 0 loop immediates, 0 loop uniform copies, 0 texture operations
+AGX3 CProg: inputs=8 storage=32 scratch=32 gpr_halves=48 bytes=612 native_tps=1 staging_halfs=0 staging_known=1
+=== COMPILE /tmp/g51_spv/qmm_multi_r2s16_up_fast.spv ===
+CS shader: 504 instrs, 477 alu, 477 fscib, 88 ic, 4580 code size, 95 gprs, 134 uniforms, 0 scratch, 1024 threads, 1 loops, 0:0 spills:fills, 87 preamble inst, 527 native, 5 native ldimm, 0 carriers, 0 cf drains, 0 loop cf drains, 0 staging copies, 0 loop immediates, 0 loop uniform copies, 0 texture operations
+AGX3 CProg: inputs=8 storage=32 scratch=32 gpr_halves=64 bytes=780 native_tps=1 staging_halfs=0 staging_known=1
+=== COMPILE /tmp/g51_spv/hc_mix_up_combine_q4.spv ===
+CS shader: 1126 instrs, 1072 alu, 1072 fscib, 338 ic, 8666 code size, 103 gprs, 90 uniforms, 0 scratch, 1024 threads, 5 loops, 0:0 spills:fills, 77 preamble inst, 1190 native, 25 native ldimm, 0 carriers, 0 cf drains, 0 loop cf drains, 0 staging copies, 24 loop immediates, 2 loop uniform copies, 0 texture operations
+AGX3 CProg: inputs=8 storage=32 scratch=32 gpr_halves=68 bytes=606 native_tps=1 staging_halfs=0 staging_known=1
+=== COMPILE /tmp/g51_spv/qmm_word_r2s4_b1.spv ===
+CS shader: 269 instrs, 293 alu, 293 fscib, 56 ic, 2224 code size, 83 gprs, 78 uniforms, 0 scratch, 1024 threads, 1 loops, 0:0 spills:fills, 49 preamble inst, 279 native, 5 native ldimm, 0 carriers, 0 cf drains, 0 loop cf drains, 0 staging copies, 0 loop immediates, 0 loop uniform copies, 0 texture operations
+AGX3 CProg: inputs=8 storage=32 scratch=32 gpr_halves=46 bytes=400 native_tps=1 staging_halfs=0 staging_known=1
+=== COMPILE /tmp/g51_spv/qwen4_router_fused_topk.spv ===
+CS shader: 566 instrs, 543 alu, 543 fscib, 290 ic, 5028 code size, 101 gprs, 68 uniforms, 0 scratch, 1024 threads, 3 loops, 0:0 spills:fills, 46 preamble inst, 588 native, 21 native ldimm, 1 carriers, 0 cf drains, 0 loop cf drains, 0 staging copies, 3 loop immediates, 0 loop uniform copies, 0 texture operations
+AGX3 CProg: inputs=8 storage=32 scratch=32 gpr_halves=48 bytes=348 native_tps=1 staging_halfs=0 staging_known=1

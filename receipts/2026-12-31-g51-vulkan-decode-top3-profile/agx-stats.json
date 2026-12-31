@@ -1,0 +1,85 @@
+{
+ "schema": "coreglass/agx-shader-stats/v1",
+ "prov": "measured",
+ "shaders": [
+  {
+   "shader": "CS 1",
+   "stage": "CS",
+   "gprs": 103,
+   "uniforms": 162,
+   "threads": 1024,
+   "scratch_bytes_per_thread": 0,
+   "spills": 0,
+   "fills": 0,
+   "instructions": 2626,
+   "code_bytes": 19792
+  },
+  {
+   "shader": "CS 2",
+   "stage": "CS",
+   "gprs": 95,
+   "uniforms": 72,
+   "threads": 1024,
+   "scratch_bytes_per_thread": 0,
+   "spills": 0,
+   "fills": 0,
+   "instructions": 317,
+   "code_bytes": 2654
+  },
+  {
+   "shader": "CS 3",
+   "stage": "CS",
+   "gprs": 95,
+   "uniforms": 134,
+   "threads": 1024,
+   "scratch_bytes_per_thread": 0,
+   "spills": 0,
+   "fills": 0,
+   "instructions": 504,
+   "code_bytes": 4580
+  },
+  {
+   "shader": "CS 4",
+   "stage": "CS",
+   "gprs": 103,
+   "uniforms": 90,
+   "threads": 1024,
+   "scratch_bytes_per_thread": 0,
+   "spills": 0,
+   "fills": 0,
+   "instructions": 1126,
+   "code_bytes": 8666
+  },
+  {
+   "shader": "CS 5",
+   "stage": "CS",
+   "gprs": 83,
+   "uniforms": 78,
+   "threads": 1024,
+   "scratch_bytes_per_thread": 0,
+   "spills": 0,
+   "fills": 0,
+   "instructions": 269,
+   "code_bytes": 2224
+  },
+  {
+   "shader": "CS 6",
+   "stage": "CS",
+   "gprs": 101,
+   "uniforms": 68,
+   "threads": 1024,
+   "scratch_bytes_per_thread": 0,
+   "spills": 0,
+   "fills": 0,
+   "instructions": 566,
+   "code_bytes": 5028
+  }
+ ],
+ "max_gprs": 103,
+ "min_threads": 1024,
+ "max_scratch_bytes_per_thread": 0,
+ "spills": 0,
+ "fills": 0,
+ "findings": [],
+ "ok": true
+}
