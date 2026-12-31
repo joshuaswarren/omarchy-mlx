@@ -3,7 +3,7 @@
  "date": "2026-12-31",
  "host": "offload-build",
  "proof_commit": "bdb1413015cfaf3a5efc15480e7faea00df5a926",
- "coreglass_ref": "945c2ea542bfe1e6d2eb7935bab711382cc64553",
+ "coreglass_ref": "e6e184091e1b6eb18b1460058c838c20590d2b11",
  "toolchain": "leanprover/lean4:v4.35.0",
  "lake_build": {
   "command": "lake build",
