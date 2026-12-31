@@ -595,6 +595,8 @@ CapabilityReport collect_capabilities(
   caps.shader_int16 = feats2.features.shaderInt16 == VK_TRUE;
   caps.shader_int64 = feats2.features.shaderInt64 == VK_TRUE;
   info.max_image_dimension_2d = limits.maxImageDimension2D;
+  caps.shader_buffer_int64_atomics = f12.shaderBufferInt64Atomics == VK_TRUE;
+  caps.shader_shared_int64_atomics = f12.shaderSharedInt64Atomics == VK_TRUE;
   caps.storage_buffer_16bit_access = f16.storageBuffer16BitAccess == VK_TRUE;
   caps.storage_buffer_8bit_access = f12.storageBuffer8BitAccess == VK_TRUE;
   caps.variable_pointers = vp.variablePointers == VK_TRUE;
@@ -633,6 +635,12 @@ CapabilityReport collect_capabilities(
   }
   info.sparse_queue_family = sparse_queue_family(
       feats2.features, families, caps.queue_family_index);
+  // The sparse page-binding fact is the pair the device enable uses, not the
+  // raw physical bit: sparseBinding without a sparse-capable queue stays off
+  // at device creation, and the report must agree with what the logical
+  // device enables.
+  caps.sparse_binding = feats2.features.sparseBinding == VK_TRUE &&
+      info.sparse_queue_family != VK_QUEUE_FAMILY_IGNORED;
   // Extension-gated features: the extension name must be listed AND the
   // feature bit must be on. llvmpipe advertises VK_EXT_shader_atomic_float
   // and clears the float32 buffer-add bit only when it truly lacks it;
@@ -640,6 +648,7 @@ CapabilityReport collect_capabilities(
   // honeykrisp-coopmat branch behind AGX_SIMDMAT, and stock Mesa 26.1.7
   // does not list it at all.
   caps.shader_atomic_float_add = false;
+  caps.shader_shared_float32_atomic_add = false;
   caps.cooperative_matrix_f32_8 = false;
   caps.cooperative_matrix_f16_8 = false;
   caps.cooperative_matrix_bf16_8 = false;
@@ -663,6 +672,8 @@ CapabilityReport collect_capabilities(
         if (std::strcmp(e.extensionName, "VK_EXT_shader_atomic_float") == 0) {
           caps.shader_atomic_float_add =
               fa.shaderBufferFloat32AtomicAdd == VK_TRUE;
+          caps.shader_shared_float32_atomic_add =
+              fa.shaderSharedFloat32AtomicAdd == VK_TRUE;
         } else if (
             std::strcmp(
                 e.extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) ==
@@ -1766,6 +1777,8 @@ Device::Device(uint32_t physical_device_index) {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_FLOAT_FEATURES_EXT};
   enabled_fa.shaderBufferFloat32AtomicAdd =
       hw.shader_atomic_float_add ? VK_TRUE : VK_FALSE;
+  enabled_fa.shaderSharedFloat32AtomicAdd =
+      hw.shader_shared_float32_atomic_add ? VK_TRUE : VK_FALSE;
   VkPhysicalDeviceCooperativeMatrixFeaturesKHR enabled_cm{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
   // Any advertised shape enables the feature: a driver that lists only
@@ -1803,6 +1816,13 @@ Device::Device(uint32_t physical_device_index) {
   // what Vulkan defines even on drivers that tolerate it (#2763).
   enabled12.storageBuffer8BitAccess =
       hw.storage_buffer_8bit_access ? VK_TRUE : VK_FALSE;
+  // Metal atomics parity (#2763): atomic_ulong lowers to SPIR-V
+  // Int64Atomics, legal in a storage buffer or workgroup memory only
+  // when the matching Vulkan 1.2 feature bit is enabled.
+  enabled12.shaderBufferInt64Atomics =
+      hw.shader_buffer_int64_atomics ? VK_TRUE : VK_FALSE;
+  enabled12.shaderSharedInt64Atomics =
+      hw.shader_shared_int64_atomics ? VK_TRUE : VK_FALSE;
   VkPhysicalDeviceVulkan13Features enabled13{
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
   enabled13.subgroupSizeControl =
@@ -1941,6 +1961,8 @@ Device::Device(uint32_t physical_device_index) {
   // the calibrated-timestamps extension only under trace.
   DeviceExtInput ext_in;
   ext_in.shader_atomic_float_add = hw.shader_atomic_float_add;
+  ext_in.shader_shared_float32_atomic_add =
+      hw.shader_shared_float32_atomic_add;
   ext_in.cooperative_matrix_f32_8 = hw.cooperative_matrix_f32_8;
   ext_in.cooperative_matrix_any_shape =
       !hw.cooperative_matrix_shapes.empty();

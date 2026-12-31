@@ -1,0 +1,101 @@
+{
+  "schema": "coreglass/spec-pack/v1",
+  "pack": "gpu-registers",
+  "title": "GPU register spill and occupancy ceilings",
+  "invariants": [
+    {
+      "id": "GPU-SPILL-APPLE",
+      "kind": "limits",
+      "statement": "A shader for an Apple GPU spills no register and fills none, on every GPU family from Apple7 up.",
+      "prov": "policy",
+      "source": "coreglass/reg_pressure.py, the AGX rows of AGX_MESA_DEBUG=shaderdb",
+      "members": ["apple7", "apple8", "apple9", "apple10+"],
+      "metrics": {"spills": {"min": 0, "max": 0}, "fills": {"min": 0, "max": 0}}
+    },
+    {
+      "id": "GPU-SPILL-NVIDIA",
+      "kind": "limits",
+      "statement": "A CUDA kernel has no spill stores and no spill loads.",
+      "prov": "policy",
+      "source": "coreglass/reg_pressure.py, the rows of ptxas -v; coreglass/gate.py, check 1 (static)",
+      "notes": "Local memory is a warning there, not a spill, and has no ceiling here.",
+      "metrics": {"spill_stores_bytes": {"min": 0, "max": 0}, "spill_loads_bytes": {"min": 0, "max": 0}}
+    },
+    {
+      "id": "GPU-SPILL-AMD",
+      "kind": "limits",
+      "statement": "A RADV shader spills no vector or scalar register and uses no scratch memory.",
+      "prov": "policy",
+      "source": "coreglass/reg_pressure.py, the rows of RADV_DEBUG=shaderstats",
+      "metrics": {
+        "spilled_vgprs": {"min": 0, "max": 0},
+        "spilled_sgprs": {"min": 0, "max": 0},
+        "scratch_bytes": {"min": 0, "max": 0}
+      }
+    },
+    {
+      "id": "GPU-SMEM-BUDGET",
+      "kind": "limits",
+      "statement": "A kernel uses at most 48 KiB of shared memory (CUDA) or threadgroup memory (Metal).",
+      "prov": "policy",
+      "source": "coreglass/gate.py, check 1 (static); smem_budget when the case gives none",
+      "metrics": {"smem_bytes": {"min": 0, "max": 49152}},
+      "code": {"coreglass.gate:DEFAULT_SMEM_BUDGET": "@metrics.smem_bytes.max"}
+    },
+    {
+      "id": "GPU-OCC-NVIDIA",
+      "kind": "occupancy",
+      "statement": "An SM has 65536 registers and gives them out 8 for each thread at a time, to warps of 32 threads. It keeps at most 64, 48 or 32 warps, by compute capability. A kernel leaves every one of them when its register count is within the number listed for its capability.",
+      "prov": "documented",
+      "source": "CUDA Programming Guide, 'Device and Streaming Multiprocessor (SM) Information per Compute Capability'; coreglass/reg_pressure.py",
+      "notes": "Capabilities 5.0 to 7.2 are from the 12.4 edition of the guide. Later editions no longer list them.",
+      "class_pattern": "sm_(\\d+)[a-z]*",
+      "register_file": 65536,
+      "grain": 8,
+      "threads_per_unit": 32,
+      "caps": {
+        "50": 64, "52": 64, "53": 64, "60": 64, "61": 64, "62": 64, "70": 64, "72": 64, "80": 64, "90": 64,
+        "100": 64, "103": 64,
+        "86": 48, "87": 48, "89": 48, "110": 48, "120": 48, "121": 48,
+        "75": 32, "107": 32
+      },
+      "full_occupancy_registers": {
+        "50": 32, "52": 32, "53": 32, "60": 32, "61": 32, "62": 32, "70": 32, "72": 32, "80": 32, "90": 32,
+        "100": 32, "103": 32,
+        "86": 40, "87": 40, "89": 40, "110": 40, "120": 40, "121": 40,
+        "75": 64, "107": 64
+      },
+      "code": {
+        "coreglass.reg_pressure:_NV_REGFILE": "@register_file",
+        "coreglass.reg_pressure:_NV_GRAIN": "@grain",
+        "coreglass.reg_pressure:_NV_MAX_WARPS": "@caps"
+      }
+    },
+    {
+      "id": "GPU-OCC-AMD",
+      "kind": "occupancy",
+      "statement": "A SIMD of an RDNA3 desktop GPU (NAVI31, NAVI32) or of any GFX12 GPU has 768 wave64 vector registers, or 1536 in wave32, and gives them out 8 or 16 at a time. It keeps at most 16 waves. A shader leaves every one of them with up to 48 vector registers in wave64, or 96 in wave32.",
+      "prov": "documented",
+      "source": "Mesa, ac_gpu_info.c (num_physical_wave64_vgprs_per_simd, max_waves_per_simd) and radv_get_max_waves; coreglass/vulkan_stats.py",
+      "notes": "The other GFX10 and later GPUs have 512 registers for each SIMD. This invariant does not cover them.",
+      "register_file": {"wave64": 768, "wave32": 1536},
+      "grain": {"wave64": 8, "wave32": 16},
+      "threads_per_unit": 1,
+      "caps": {"wave64": 16, "wave32": 16},
+      "full_occupancy_registers": {"wave64": 48, "wave32": 96},
+      "code": {
+        "coreglass.vulkan_stats:_PHYS_W64_VGPRS_PER_SIMD": "@register_file.wave64",
+        "coreglass.vulkan_stats:_MAX_WAVES_PER_SIMD": "@caps.wave64"
+      }
+    },
+    {
+      "id": "GPU-OCC-APPLE",
+      "kind": "no-ceiling",
+      "statement": "No Apple GPU family has an occupancy ceiling in this pack. An observation that states one has no table behind it.",
+      "prov": "documented",
+      "source": "coreglass/reg_pressure.py: there is no public occupancy table for AGX",
+      "members": ["apple7", "apple8", "apple9", "apple10+"],
+      "reason": "no public occupancy table for AGX"
+    }
+  ]
+}

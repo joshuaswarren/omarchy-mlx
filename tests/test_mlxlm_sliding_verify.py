@@ -132,6 +132,62 @@ def test_rowwise_model_does_not_leave_rejected_rows(decoder, monkeypatch, ring_s
     assert ring._temporal_order(ring.keys) == fed[:1] + fed[-3:]
 
 
+@pytest.mark.parametrize("kind", ["dense", "wrap", "hybrid"])
+@pytest.mark.parametrize("written", [0, 1, 3])
+def test_failed_verify_restores_the_pre_call_prefix(decoder, monkeypatch, kind, written):
+    """A failed call can leave each layer at a different position."""
+    monkeypatch.setenv("MLX_OMARCHY_SDPA_SPLIT_ROWS", "1")
+    monkeypatch.setenv("MLX_OMARCHY_SPEC_ADAPT", "0")
+
+    class Recurrent:
+        def __init__(self):
+            self.state = []
+
+        def is_trimmable(self):
+            return False
+
+        def update_and_fetch(self, keys, values):
+            self.state.extend(keys)
+
+    class Broken(Model):
+        def __call__(self, ids, cache):
+            if len(ids) == 1:
+                return super().__call__(ids, cache)
+            first, second, last = cache[0].caches
+            # The first layer can wrap in place. The second writes a
+            # different number of rows. The final layer never runs.
+            for token in ids[:written]:
+                first.update_and_fetch(Rows([token]), Rows([token]))
+            if written > 1:
+                second.update_and_fetch(Rows(ids[:1]), Rows(ids[:1]))
+            raise RuntimeError("interrupted verify")
+
+    prompt = Rows([1, 2, 3, 4, 5, 6, 7, 8])
+    first = decoder.KVCache() if kind == "dense" else decoder.RotatingKVCache(4, keep=1)
+    second = Recurrent() if kind == "hybrid" else decoder.KVCache()
+    last, draft = decoder.KVCache(), decoder.KVCache()
+    target = decoder.CacheList(first, second, last)
+    rows = decoder.speculative_generate_step(
+        prompt, Broken(), Model(draft=True), prompt_cache=[target, draft],
+        prefill_step_size=1, num_draft_tokens=3, max_tokens=8, sampler=lambda scores: scores,
+    )
+    with pytest.raises(RuntimeError, match="interrupted verify"):
+        next(rows)
+    prefix = prompt[:-1]
+    assert first.offset == last.offset == len(prefix)
+    if kind == "dense":
+        assert first.keys[:first.offset] == prefix
+    else:
+        assert first._temporal_order(first.keys) == prefix[:1] + prefix[-3:]
+        assert first._temporal_order(first.values) == prefix[:1] + prefix[-3:]
+    if kind == "hybrid":
+        assert second.state == prefix
+    else:
+        assert second.offset == len(prefix) and second.keys[:second.offset] == prefix
+    assert last.keys[:last.offset] == prefix
+    assert draft.offset == len(prompt) and draft.keys[:draft.offset] == prompt
+
+
 @pytest.mark.parametrize("window", [4, 10, 32])
 @pytest.mark.parametrize("route", ["lookup", "target", "draft", "nested"])
 @pytest.mark.parametrize("stop", [False, True])

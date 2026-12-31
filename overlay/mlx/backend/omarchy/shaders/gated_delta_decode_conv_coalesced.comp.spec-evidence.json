@@ -1,0 +1,90 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "32c0c7eedfe9ba4d67ddc775250a9567bfd18ef948c0e720067168faeb20b358",
+  "note": "Vulkan 1.3 software dispatch on Mesa lavapipe (LLVM 15.0.6, LP_NATIVE_VECTOR_WIDTH=1024, subgroup 32), glslc 2023.2. Two fresh runs. 16 evenly spaced samples; full BF16 arrays compared bitwise. Split4, SG32_FAST and POW2_TRIM; one head Dk=Dv=128, four groups. State/X/conv weights use (i%m-floor(m/2))/16 with m=17/13/7, recurrent state (i%23-11)/64, gates 0.75 and 0.5, qk epsilon 1e-6, scales 0.125 and 1. Reference: same variant on aa4052546b1781e2a70847afee154f062e2c7189. Recurrent state, carry and squares also matched byte for byte.",
+  "elements": 128,
+  "output_sha256": "ebe42e28b00a0a36ca15722902790b88211df124447c464e5098f93e41cbc7d5",
+  "observations": [
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "bf16",
+      "candidate": [
+        -0.609375,
+        0.63671875,
+        -0.291015625,
+        1.0234375,
+        -0.72265625,
+        0.166015625,
+        1.953125,
+        0.83984375,
+        -0.392578125,
+        -0.78125,
+        -2.125,
+        -0.83984375,
+        -0.7890625,
+        1.25,
+        -0.7421875,
+        0.2236328125
+      ],
+      "reference": [
+        -0.609375,
+        0.63671875,
+        -0.291015625,
+        1.0234375,
+        -0.72265625,
+        0.166015625,
+        1.953125,
+        0.83984375,
+        -0.392578125,
+        -0.78125,
+        -2.125,
+        -0.83984375,
+        -0.7890625,
+        1.25,
+        -0.7421875,
+        0.2236328125
+      ]
+    },
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "bf16",
+      "candidate": [
+        -0.609375,
+        0.63671875,
+        -0.291015625,
+        1.0234375,
+        -0.72265625,
+        0.166015625,
+        1.953125,
+        0.83984375,
+        -0.392578125,
+        -0.78125,
+        -2.125,
+        -0.83984375,
+        -0.7890625,
+        1.25,
+        -0.7421875,
+        0.2236328125
+      ],
+      "reference": [
+        -0.609375,
+        0.63671875,
+        -0.291015625,
+        1.0234375,
+        -0.72265625,
+        0.166015625,
+        1.953125,
+        0.83984375,
+        -0.392578125,
+        -0.78125,
+        -2.125,
+        -0.83984375,
+        -0.7890625,
+        1.25,
+        -0.7421875,
+        0.2236328125
+      ]
+    }
+  ]
+}

@@ -26,6 +26,7 @@ it. Only ``chunked_attention`` needs mlx; the tile and cache helpers are
 pure Python so they stay testable without it.
 """
 
+import copy
 import json
 import os
 import time
@@ -75,28 +76,64 @@ def _bucket(n):
     return 256 if n <= 256 else 1 << (n - 1).bit_length()
 
 
+# The resolved label is cached only on success — a transient device_info
+# failure must not pin "unknown" for the life of the process (and tests can
+# reset the module global).
+_DEVICE_LABEL = None
+
+
 def _device_label():
+    global _DEVICE_LABEL
+    if _DEVICE_LABEL is not None:
+        return _DEVICE_LABEL
     try:
         info = _require_mlx().device_info()
     except Exception:
         return "unknown"
-    return str(info.get("device_name", "unknown")).replace(" ", "_")
+    _DEVICE_LABEL = str(info.get("device_name", "unknown")).replace(" ", "_")
+    return _DEVICE_LABEL
 
 
 def _cache_file():
     return Path(os.environ.get("MLX_OMARCHY_PREFILL_TILE_CACHE", str(CACHE_PATH)))
 
 
+# resolve_tiles runs once per chunked attention call (every layer of every
+# prefill step), so the tile cache is read once per (path, ctime, ino, size)
+# change instead of once per call — ino/ctime join the stamp because a
+# same-size rewrite inside a coarse mtime tick would otherwise serve stale
+# data. record_tile refreshes the memo after a successful write.
+_TILE_CACHE_MEMO = {}
+
+
+def _tile_stamp(stat):
+    return (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, stat.st_size)
+
+
 def load_tile_cache():
+    path = _cache_file()
     try:
-        return json.loads(_cache_file().read_text())
-    except Exception:
+        stat = path.stat()
+    except (OSError, ValueError):
+        _TILE_CACHE_MEMO.pop(path, None)
         return {}
+    stamp = _tile_stamp(stat)
+    hit = _TILE_CACHE_MEMO.get(path)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    try:
+        data = json.loads(path.read_text())
+    except Exception:
+        data = {}
+    _TILE_CACHE_MEMO[path] = (stamp, data)
+    return data
 
 
 def record_tile(key, q_tile, kv_tile, ms):
     """Persist a measured (q_tile, kv_tile) -> ms pair; cache keeps the best."""
-    cache = load_tile_cache()
+    # Mutate a copy, not the memoized dict: if the write fails the memo must
+    # still match what is on disk, not this unsaved state.
+    cache = copy.deepcopy(load_tile_cache())
     slot = cache.setdefault(key, {"entries": {}})
     entries = slot.setdefault("entries", {})
     prev = entries.get(f"{q_tile}x{kv_tile}")
@@ -104,11 +141,19 @@ def record_tile(key, q_tile, kv_tile, ms):
         entries[f"{q_tile}x{kv_tile}"] = ms
     best = min(entries, key=entries.get)
     slot["best"] = [int(x) for x in best.split("x")]
+    path = _cache_file()
     try:
-        _cache_file().parent.mkdir(parents=True, exist_ok=True)
-        _cache_file().write_text(json.dumps(cache, indent=1, sort_keys=True))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(cache, indent=1, sort_keys=True))
     except OSError:
         pass
+    else:
+        # Disk now holds exactly `cache`; refresh the memo with the
+        # post-write stamp so the next read/mutation sees this state.
+        try:
+            _TILE_CACHE_MEMO[path] = (_tile_stamp(path.stat()), cache)
+        except OSError:
+            _TILE_CACHE_MEMO.pop(path, None)
     return slot["best"]
 
 

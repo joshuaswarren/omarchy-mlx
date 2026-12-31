@@ -9,7 +9,7 @@
 // the uint32 element guard nor Honeykrisp's uint32 descriptor byte
 // range (core dump at 15 GB of scores, 2026-10-05 repro).
 //
-// One 256-lane workgroup owns a 32-query-row tile of one head for the
+// One workgroup owns a 32-query-row tile of one head for the
 // whole K walk. K and V stream through 32-key shared tiles; the score
 // tile (32x32 f32, 4 KiB) doubles as the P tile in place. Online
 // softmax state (m, l, corr) lives per row in shared; the sub==0 lane
@@ -59,8 +59,19 @@ const uint HD = uint(SDPA_HD);
 const uint HD_WORDS = HD / 2u;        // bf16 pairs per row
 const uint Q_TILE = 32u;
 const uint K_TILE = 32u;
+// Like llama.cpp #36067, feed two 16-row query panels from each K/V
+// load and unpack. Here the loads are from shared memory, not ANV
+// coopmat registers. Components x/y carry independent rows r and r+16;
+// staging, total shared bytes, reduction order and grid stay the same.
+#ifdef SDPA_TILE_REUSE
+#define RowFloat vec2
+const uint WG = 128u;
+#else
+#define RowFloat float
 const uint WG = 256u;
-const uint SUB = 8u;                  // lanes per row
+#endif
+const uint SUB = 8u;                  // lanes per row or row pair
+const uint ROWS = WG / SUB;
 const uint KEYS_PER_LANE = K_TILE / SUB;      // 4 keys (phase 1)
 const uint COL_WORDS = HD_WORDS / SUB;        // 8 words (phase 2)
 const uint ACC = COL_WORDS * 2u;              // 16 f32 accumulators
@@ -68,7 +79,7 @@ const uint ACC = COL_WORDS * 2u;              // 16 f32 accumulators
 // keys store this and exp(NEGINF - m) underflows to exact 0.
 const float NEGINF = -3.4028234663852886e38;
 
-layout(local_size_x = 256) in;
+layout(local_size_x = WG) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer Query {
   uvec4 q4[];
@@ -130,10 +141,10 @@ layout(push_constant) uniform Params {
 shared uint s_q[Q_TILE * HD_WORDS];
 shared uint s_k[K_TILE * HD_WORDS];
 shared uint s_v[K_TILE * HD_WORDS];
-shared float s_s[Q_TILE * K_TILE];
-shared float s_m[Q_TILE];
-shared float s_l[Q_TILE];
-shared float s_c[Q_TILE];
+shared RowFloat s_s[ROWS * K_TILE];
+shared RowFloat s_m[ROWS];
+shared RowFloat s_l[ROWS];
+shared RowFloat s_c[ROWS];
 
 uint bf16_store(float value) {
   uint bits = floatBitsToUint(value);
@@ -189,15 +200,15 @@ void main() {
   }
 
   if (sub == 0u) {
-    s_m[row] = NEGINF;
-    s_l[row] = 0.0;
-    s_c[row] = 1.0;
+    s_m[row] = RowFloat(NEGINF);
+    s_l[row] = RowFloat(0.0);
+    s_c[row] = RowFloat(1.0);
   }
 
   const uint tiles = (lk + K_TILE - 1u) / K_TILE;
-  float acc[ACC];
+  RowFloat acc[ACC];
   for (uint i = 0u; i < ACC; ++i) {
-    acc[i] = 0.0;
+    acc[i] = RowFloat(0.0);
   }
 
   for (uint t = 0u; t < tiles; ++t) {
@@ -217,14 +228,18 @@ void main() {
     // Phase 1: this lane's 4 scores (dim loop outer, q unpacked once).
     {
       const uint j0 = sub * KEYS_PER_LANE;
-      float sc[KEYS_PER_LANE];
+      RowFloat sc[KEYS_PER_LANE];
       for (uint i = 0u; i < KEYS_PER_LANE; ++i) {
-        sc[i] = 0.0;
+        sc[i] = RowFloat(0.0);
       }
       for (uint w = 0u; w < hdw; ++w) {
+#ifdef SDPA_TILE_REUSE
+        uvec2 qw = uvec2(s_q[row * hdw + w], s_q[(row + ROWS) * hdw + w]);
+#else
         uint qw = s_q[row * hdw + w];
-        float q0 = uintBitsToFloat(qw << 16u);
-        float q1 = uintBitsToFloat(qw & 0xFFFF0000u);
+#endif
+        RowFloat q0 = uintBitsToFloat(qw << 16u);
+        RowFloat q1 = uintBitsToFloat(qw & 0xFFFF0000u);
         for (uint i = 0u; i < KEYS_PER_LANE; ++i) {
           uint kw = s_k[(j0 + i) * hdw + w];
           sc[i] += q0 * uintBitsToFloat(kw << 16u);
@@ -234,7 +249,7 @@ void main() {
       for (uint i = 0u; i < KEYS_PER_LANE; ++i) {
         uint j = j0 + i;
         s_s[row * K_TILE + j] =
-            (k_row0 + j < lk) ? sc[i] * params.alpha : NEGINF;
+            (k_row0 + j < lk) ? sc[i] * params.alpha : RowFloat(NEGINF);
       }
     }
     barrier();
@@ -243,16 +258,20 @@ void main() {
     // scores were. corr is 1 when the max did not move (the NEGINF ==
     // NEGINF case would NaN through exp otherwise).
     if (sub == 0u) {
-      float m_tile = s_s[row * K_TILE];
+      RowFloat m_tile = s_s[row * K_TILE];
       for (uint j = 1u; j < K_TILE; ++j) {
         m_tile = max(m_tile, s_s[row * K_TILE + j]);
       }
-      float m_old = s_m[row];
-      float m_new = max(m_old, m_tile);
+      RowFloat m_old = s_m[row];
+      RowFloat m_new = max(m_old, m_tile);
+#ifdef SDPA_TILE_REUSE
+      vec2 corr = mix(exp(m_old - m_new), vec2(1.0), equal(m_new, m_old));
+#else
       float corr = (m_new == m_old) ? 1.0 : exp(m_old - m_new);
-      float sum = 0.0;
+#endif
+      RowFloat sum = RowFloat(0.0);
       for (uint j = 0u; j < K_TILE; ++j) {
-        float p = exp(s_s[row * K_TILE + j] - m_new);
+        RowFloat p = exp(s_s[row * K_TILE + j] - m_new);
         s_s[row * K_TILE + j] = p;
         sum += p;
       }
@@ -266,16 +285,16 @@ void main() {
     // then PV over the staged V tile. Constant-bound loops so the 16
     // accumulators promote to registers (the famqwen spill class).
     {
-      const float corr = s_c[row];
+      const RowFloat corr = s_c[row];
       for (uint i = 0u; i < ACC; ++i) {
         acc[i] *= corr;
       }
       const uint wbase = sub * COL_WORDS;
       for (uint wi = 0u; wi < COL_WORDS; ++wi) {
-        float a0 = acc[wi * 2u];
-        float a1 = acc[wi * 2u + 1u];
+        RowFloat a0 = acc[wi * 2u];
+        RowFloat a1 = acc[wi * 2u + 1u];
         for (uint j = 0u; j < K_TILE; ++j) {
-          float p = s_s[row * K_TILE + j];
+          RowFloat p = s_s[row * K_TILE + j];
           uint vw = s_v[j * hdw + wbase + wi];
           a0 += p * uintBitsToFloat(vw << 16u);
           a1 += p * uintBitsToFloat(vw & 0xFFFF0000u);
@@ -292,15 +311,22 @@ void main() {
     const uint qt = params.dims + gl_WorkGroupID.x;
     const uint q_row0 = qt * Q_TILE;
     if (q_row0 + row < lq) {
-      const float inv_l = 1.0 / s_l[row];
+      const RowFloat inv_l = 1.0 / s_l[row];
       const uint wbase = sub * COL_WORDS;
       for (uint wi = 0u; wi < COL_WORDS; ++wi) {
-        float o0 = acc[wi * 2u] * inv_l;
-        float o1 = acc[wi * 2u + 1u] * inv_l;
+        RowFloat o0 = acc[wi * 2u] * inv_l;
+        RowFloat o1 = acc[wi * 2u + 1u] * inv_l;
         uint64_t dst = (o_base + uint64_t(q_row0 + row) * uint64_t(params.o_rowstride)) / 2u +
             wbase + wi;
-        words[uint(dst)] =
-            bf16_store(o0) | (bf16_store(o1) << 16u);
+#ifdef SDPA_TILE_REUSE
+        words[uint(dst)] = bf16_store(o0.x) | (bf16_store(o1.x) << 16u);
+        if (q_row0 + row + ROWS < lq) {
+          dst += uint64_t(ROWS) * params.o_rowstride / 2u;
+          words[uint(dst)] = bf16_store(o0.y) | (bf16_store(o1.y) << 16u);
+        }
+#else
+        words[uint(dst)] = bf16_store(o0) | (bf16_store(o1) << 16u);
+#endif
       }
     }
   }

@@ -50,6 +50,7 @@ NEW = """    def __call__(self, x) -> mx.array:
             and getattr(self.gate_proj, "bits", None) == 4
             and getattr(self.gate_proj, "group_size", None) == 64
             and getattr(self.up_proj, "bits", None) == 4
+            and getattr(self.up_proj, "group_size", None) == 64
             and (n := self.gate_proj.weight.shape[0]) % 32 == 0
             and self.gate_proj.weight.shape == (n, k // 8)
             and self.up_proj.weight.shape == (n, k // 8)
@@ -64,9 +65,12 @@ NEW = """    def __call__(self, x) -> mx.array:
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 """
 
+# STQ-4 reports bits=4 but has trellis planes instead of an affine weight.
+PREV_BITS_ONLY_UP = NEW.replace('            and getattr(self.up_proj, "group_size", None) == 64\n', "")
+
 # The block this script installed while it read gate_proj.weight on every call, which fails
 # on a LoRA-wrapped gate_proj or up_proj: the wrapper has no weight of its own.
-PREV_UNGUARDED_NEW = NEW.replace(
+PREV_UNGUARDED_NEW = PREV_BITS_ONLY_UP.replace(
     """        k = x.shape[-1]
         prefill_fold = (
             rows >= 128 and k % 64 == 0
@@ -642,6 +646,7 @@ def patch_qwen3_source(text: str, path: str) -> tuple[str, str | None]:
             _has_unique_line_match(text, NEW)
             and _has_unique_line_match(text, ROWS_LINE)
             and _has_unique_line_match(text, FLAG_LINE)
+            and PREV_BITS_ONLY_UP not in text
             and PREV_UNGUARDED_NEW not in text
             and PREV_M1_NEW not in text
             and PREV_M2MAX_NEW not in text
@@ -660,7 +665,7 @@ def patch_qwen3_source(text: str, path: str) -> tuple[str, str | None]:
         if NEW not in text and OLD not in text:
             present_prevs = [
                 prev
-                for prev in (PREV_UNGUARDED_NEW, PREV_M1_NEW, PREV_M2MAX_NEW, PREV_PREFILL512_NEW,
+                for prev in (PREV_BITS_ONLY_UP, PREV_UNGUARDED_NEW, PREV_M1_NEW, PREV_M2MAX_NEW, PREV_PREFILL512_NEW,
                              PREV_BOUNDED_NEW, PREV8_NEW, PREV_NEW)
                 if prev in text
             ]
