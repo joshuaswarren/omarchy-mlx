@@ -16,12 +16,30 @@ The coordinator owns conversation IDs, ordered events, opt-in history, cancellat
 PairManager prepares pinned chat and converted Laya artifacts, then reserves both workers through the existing memory ledger.
 Each worker inherits a lifetime pipe. Reservations remain until the manager verifies process exit.
 
+On Linux the serving ledger reads per-client GPU limits from `gpu_memory`.
+A zero limit imposes no ceiling on that ledger. When idle VM reclaim is
+unavailable or cannot be confirmed on the matching render node, apply the
+tighter nonzero limit from `client_limit` and `client_unreclaimable_limit`.
+With idle VM reclaim, only the general client limit applies to the estimate.
+Host memory and all concurrent reservations still constrain admission.
+
+The CLI checks the GPU limit during model selection and before downloading.
+Context hints recompute prefill scratch and KV allocations for the same slots,
+within the catalog backend limit or the conservative default. Pair sizing
+checks each client separately and charges the combined host requirement,
+including voice and any retained cache. The final transaction rereads the
+limits under the reservation lock.
+
 The shared GPU admission lock serializes generation, dictation, synthesis, setup, and transfer activation.
 The coordinator parks chat generation at a real decode boundary and hands the GPU lock to one queued speech request between chunks (mlx_omarchy_assistant.speech_yield + the pinned-server yield gate).
 A persistent synthesis worker returns PCM chunks over a pipe; the HTTP layer streams them to the browser.
 Recognition uses a bounded subprocess and retains the installed Parakeet fixture route.
 
 Sizing searches token counts against byte-based memory admission and declared model limits.
+Above the default context the CLI and pair manager both use the smallest
+covering measured mlx-lm worker tier, with the scalar peak as fallback.
+The measurement can raise the ordinary estimate. Extra active and retained
+KV slots and additional prefill rows are charged on top.
 Missing backend qualification imposes an explicit unqualified cap; it does not create a ready recommendation.
 All model inference, including speech, keeps the no-CPU-tensor contract below.
 The open acceptance gates are the measured workspace and latency curves below.

@@ -257,6 +257,9 @@ def _bind_repeating(port):
 
 class BasePairTest(unittest.TestCase):
     def setUp(self):
+        cap = mock.patch.object(budget, "gpu_client_cap", return_value=None)
+        cap.start()
+        self.addCleanup(cap.stop)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.home = Path(self.tmp.name) / "home"
@@ -333,6 +336,11 @@ def chat_total(memory, tokens):
 
 
 class CatalogPairSchemaTests(unittest.TestCase):
+    def setUp(self):
+        cap = mock.patch.object(budget, "gpu_client_cap", return_value=None)
+        cap.start()
+        self.addCleanup(cap.stop)
+
     @classmethod
     def setUpClass(cls):
         cls.bundled = json.loads(catalog.bundled_path().read_text(encoding="utf-8"))
@@ -620,12 +628,26 @@ class SelectionEvidenceTests(unittest.TestCase):
     """Without valid, scoped, current evidence nothing is recommended:
     priority, size, fit, and model receipts never rescue a pair."""
 
+    def setUp(self):
+        cap = mock.patch.object(budget, "gpu_client_cap", return_value=None)
+        cap.start()
+        self.addCleanup(cap.stop)
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+
     def _pick(self, cat, **kwargs):
+        kwargs.setdefault("home", self.home)
         kwargs.setdefault("preference", "balanced")
         kwargs.setdefault("chip_arch", "t6021")
         kwargs.setdefault("runtime_identity", RUNTIME_IDENTITY)
         kwargs.setdefault("available_bytes", 64 * GiB)
         return pairs.select_pair(cat["pairs"], cat["models"], **kwargs)
+
+    def test_qualified_pair_does_not_spend_held_memory(self):
+        budget.set_reservation("other", 62 * GiB, home=self.home)
+        with self.assertRaisesRegex(pairs.PairError, "memory"):
+            self._pick(selection_catalog())
 
     def test_unqualified_catalog_names_refusal(self):
         # the shipped shape: real pairs are untested and carry no measurements
@@ -834,6 +856,28 @@ class BatchAdmissionTests(unittest.TestCase):
             self.assertIsNotNone(record["parent"])
         self.assertEqual({r["claim_token"] for r in records},
                          {held[r["name"]]["owner"] for r in records})
+
+    def test_voice_host_reservation_checks_each_client(self):
+        # One host reservation covers two workers; neither is an 8 GiB client.
+        records = budget.admit_and_reserve_batch(
+            [("voice", 8 * GiB, "voice")], pair_id="everyday", home=self.home,
+            available_bytes=12 * GiB, gpu_client_cap_bytes=7 * GiB,
+            client_parts={"voice": (6 * GiB, 2 * GiB)})
+        self.assertEqual(records[0]["bytes"], 8 * GiB)
+        with self.assertRaisesRegex(budget.BudgetError, "client parts"):
+            budget.admit_and_reserve_batch(
+                [("other", 8 * GiB, "")], pair_id="other", home=self.home,
+                available_bytes=20 * GiB, client_parts={"other": (4 * GiB, 3 * GiB)})
+        with self.assertRaisesRegex(budget.BudgetError, "client parts"):
+            budget.admit_and_reserve_batch(
+                [("other", 8 * GiB, "")], pair_id="other", home=self.home,
+                available_bytes=20 * GiB, client_parts=[])
+        with self.assertRaisesRegex(budget.BudgetError, "gpu per-client cap"):
+            budget.admit_and_reserve_batch(
+                [("other", 8 * GiB, "")], pair_id="other", home=self.home,
+                available_bytes=20 * GiB, gpu_client_cap_bytes=5 * GiB,
+                client_parts={"other": (6 * GiB, 2 * GiB)})
+        self.assertEqual(set(budget.load_reservations(self.home)), {"voice"})
 
     def test_batch_refuses_duplicate_names(self):
         with self.assertRaises(budget.BudgetError):
@@ -1145,6 +1189,9 @@ class WaitHealthTests(unittest.TestCase):
 
 class ContextSizingTests(unittest.TestCase):
     def setUp(self):
+        cap = mock.patch.object(budget, "gpu_client_cap", return_value=None)
+        cap.start()
+        self.addCleanup(cap.stop)
         self.cat = fixture_catalog()
         self.chat = {m["id"]: m for m in self.cat["models"]}[CHAT_SMALL_ID]
         self.other_bytes = int(1.0 * GiB)
@@ -1153,6 +1200,47 @@ class ContextSizingTests(unittest.TestCase):
         return pairs.admissible_context(
             self.chat, other_bytes=self.other_bytes, preference="balanced",
             available_bytes=available)
+
+    def test_context_sizing_respects_per_client_cap_at_prefill_step(self):
+        self.chat["extension"] = {"backend_context_qualified_tokens": 32768}
+        self.chat["memory"]["kv_bytes_per_token"] = 32768
+        need = chat_total(self.chat["memory"], 16384)
+        args = dict(other_bytes=need, preference="balanced", available_bytes=64 * GiB)
+        # Separate chat and decision clients each get the cap. Their sum
+        # counts against host memory. The larger prefill at 16383 cannot fit.
+        with mock.patch.object(budget, "gpu_client_cap", return_value=need):
+            sizing = pairs.admissible_context(self.chat, **args)
+            self.assertEqual(sizing["context_tokens"], 16384)
+            self.assertEqual(sizing["binding"], "memory")
+            self.assertEqual(pairs.resolve_requested_context(
+                self.chat, requested=16384, **args), 16384)
+            with self.assertRaisesRegex(pairs.PairError, "memory"):
+                pairs.resolve_requested_context(self.chat, requested=16383, **args)
+            args["other_bytes"] += 1
+            with self.assertRaisesRegex(pairs.PairError, "decision.*gpu per-client cap"):
+                pairs.admissible_context(self.chat, **args)
+
+    def test_optional_cache_obeys_per_client_cap_and_host_reserve(self):
+        tokens = 4096
+        need = pairs.chat_estimate(self.chat, tokens, prompt_cache_size=1).total
+        args = dict(other_bytes=self.other_bytes, available_bytes=64 * GiB)
+        with mock.patch.object(budget, "gpu_client_cap", return_value=need - 1):
+            self.assertEqual(pairs.chat_prompt_cache_size(self.chat, tokens, **args), 0)
+        with mock.patch.object(budget, "gpu_client_cap", return_value=need):
+            self.assertEqual(pairs.chat_prompt_cache_size(self.chat, tokens, **args), 1)
+            self.assertEqual(pairs.chat_prompt_cache_size(
+                self.chat, tokens, reserved_bytes=60 * GiB, **args), 0)
+
+    def test_worker_matches_cli_model_scratch_fallback(self):
+        self.chat["id"] = "inkling-2-mini-4bit"
+        tokens = 4096
+        need = pairs.serve_cli.entry_estimate(self.chat, tokens).total
+        self.assertEqual(pairs.chat_estimate(self.chat, tokens).total, need)
+        with mock.patch.object(budget, "gpu_client_cap", return_value=need - 1):
+            with self.assertRaisesRegex(pairs.PairError, "memory"):
+                pairs.resolve_requested_context(
+                    self.chat, requested=tokens, other_bytes=self.other_bytes,
+                    preference="balanced", available_bytes=64 * GiB)
 
     def test_shorter_context_can_exceed_the_prefill_budget(self):
         self.chat["extension"] = {"backend_context_qualified_tokens": 32768}
@@ -1471,6 +1559,71 @@ class PairManagerTests(BasePairTest):
         # artifact bytes (the only fixture file is the catalog cache itself)
         hf = self.home / "hf"
         self.assertFalse(hf.is_dir() and any(p.is_file() for p in hf.rglob("*")))
+
+    def test_setup_accounts_for_voice_before_fetching(self):
+        with mock.patch.object(self.manager, "_voice_requirement_bytes", return_value=(8 * GiB, 1 * GiB)), \
+             mock.patch.object(budget, "gpu_client_cap", return_value=7 * GiB), \
+             mock.patch.object(self.manager, "_prepare_chat") as fetch:
+            with self.assertRaisesRegex(pairs.PairError, "voice.*gpu per-client cap"):
+                self.manager.setup("everyday", approve_download=True, voice=True,
+                                   available_bytes=64 * GiB)
+            fetch.assert_not_called()
+        with mock.patch.object(self.manager, "_voice_requirement_bytes", return_value=(3 * GiB, 3 * GiB)), \
+             mock.patch.object(budget, "gpu_client_cap", return_value=None):
+            with self.assertRaisesRegex(pairs.PairError, "memory"):
+                self.manager.setup("everyday", voice=True, available_bytes=10 * GiB)
+
+    def test_separate_voice_workers_fit_below_the_client_cap(self):
+        with mock.patch.object(self.manager, "_voice_requirement_bytes",
+                               return_value=(12 * GiB, 12 * GiB)), \
+             mock.patch.object(budget, "gpu_client_cap", return_value=20 * GiB):
+            result = self.manager.setup("everyday", voice=True,
+                                        available_bytes=64 * GiB)
+        self.assertEqual(result["state"], "planned")
+        self.assertEqual(result["voice_bytes"], 24 * GiB)
+
+    def test_unrelated_reservations_gate_recommendation_and_setup(self):
+        self.manager._available_bytes_override = 16 * GiB
+        budget.set_reservation("other", 13 * GiB, home=self.home)
+        self.assertIn("error", self.manager.status()["recommendation"])
+        with mock.patch.object(self.manager, "_prepare_chat") as fetch:
+            with self.assertRaisesRegex(pairs.PairError, "memory"):
+                self.manager.setup("everyday", approve_download=True, available_bytes=16 * GiB)
+            fetch.assert_not_called()
+        budget.set_reservation_state("other", "resident", resident_floor_bytes=12 * GiB,
+                                     home=self.home)
+        self.assertIn("pair_id", self.manager.status()["recommendation"])
+        self.assertEqual(self.manager.setup("everyday", available_bytes=16 * GiB)["state"], "planned")
+
+    def test_adopt_ignores_only_provably_gone_workers_of_the_same_pair(self):
+        chat = self.make_chat_snapshot(CHAT_SMALL_ID)
+        decision = self.make_converted_laya()
+        pairs.write_pair_lock(self.home, "everyday", {
+            "version": 1, "pair_id": "everyday", "context_tokens": 4096,
+            "models": {"chat": {"revision": "a" * 40, "path": str(chat)},
+                       "decision": {"revision": "a" * 40, "path": str(decision)}}})
+        gone = {"pid": 1, "starttime": 4}
+        live = {"pid": 2, "starttime": 5}
+        cases = (("everyday", gone, None, True), ("everyday", live, gone, True),
+                 ("everyday", gone, live, False), ("everyday", live, None, False),
+                 ("everyday", None, None, False), ("elsewhere", gone, None, False))
+        for pair_id, parent, claimed, fits in cases:
+            old = {"old": {"state": "pending", "bytes": 13 * GiB, "pair_id": pair_id,
+                           "parent": parent, "claimed": claimed, "owner": "old"}}
+            restarted = pairs.PairManager(self.home)
+            restarted._available_bytes_override = 16 * GiB
+            with self.subTest(pair=pair_id, parent=parent, claimed=claimed), \
+                 mock.patch.object(budget, "load_reservations", return_value=old), \
+                 mock.patch.object(budget, "identity_dead", side_effect=lambda ident: ident == gone), \
+                 mock.patch.object(budget, "clear_reservation") as clear:
+                if fits:
+                    self.assertEqual(restarted.adopt_saved("everyday")["state"], "prepared")
+                    self.assertIn("pair_id", restarted.status()["recommendation"])
+                else:
+                    with self.assertRaisesRegex(pairs.PairError, "memory"):
+                        restarted.adopt_saved("everyday")
+                clear.assert_not_called()
+                self.assertIn("old", old)
 
     def test_setup_context_adapts_to_reported_memory(self):
         # Without dev smoke, both memory sizes are capped at the same

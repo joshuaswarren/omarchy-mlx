@@ -275,7 +275,8 @@ def entry_context_tokens(entry: dict, requested: int | None) -> int | None:
     return limit if limit is not None else budget.DEFAULT_CONTEXT_TOKENS
 
 
-def pick_recommended(cat: dict, kind: str, context_tokens: int | None, home: Path | None):
+def pick_recommended(cat: dict, kind: str, context_tokens: int | None, home: Path | None,
+                     *, options=None):
     """Auto-pick = curated order among entries that are recommended:true
     AND pass every other gate (generation/http/managed qualified, working
     backend, device compatible, fit memory). The first fitting entry wins.
@@ -295,6 +296,7 @@ def pick_recommended(cat: dict, kind: str, context_tokens: int | None, home: Pat
         (e for e in cat["models"] if e["kind"] == kind),
         key=lambda e: (not e["recommended"], e["priority"]),
     )
+    client_cap = budget.gpu_client_cap()
     fits = []
     for entry in ranked:
         if auto_serve_reason(entry) is not None:
@@ -311,8 +313,12 @@ def pick_recommended(cat: dict, kind: str, context_tokens: int | None, home: Pat
                     continue
             except budget.BudgetError:
                 pass
-        est = entry_estimate(entry, ctx)
-        if budget.admit(est.total, home).fits:
+        try:
+            required = _candidate_bytes(entry, ctx, options)
+        except budget.BudgetError:
+            # Another candidate may support the requested slots and backend.
+            continue
+        if budget.admit(required, home, gpu_client_cap_bytes=client_cap).fits:
             fits.append(entry)
     return fits, ranked, soc
 
@@ -322,8 +328,7 @@ def entry_estimate(entry: dict, ctx: int) -> budget.Estimate:
     entries (including entries with no serve block, which backend_for serves
     through mlx-lm) launch a prefill chunk, so they carry its scratch
     (issue #240); every other backend keeps the plain estimate."""
-    step = budget.entry_prefill_step(entry, ctx)
-    return budget.estimate_required(entry["memory"], ctx, step, model_id=entry.get("id"))
+    return budget.entry_estimate(entry, ctx)
 
 
 def resolve_target(target: str | None, cat: dict) -> Resolved:
@@ -420,6 +425,62 @@ def disk_need_bytes(resolved: Resolved) -> int | None:
     return int(base * (1 + DISK_SLACK_FRACTION))
 
 
+def _worker_cost(resolved, memory, tokens, backend, *, prompt_cache_size=0,
+                 prefill_step_tokens=None, decode_concurrency=1, prompt_concurrency=1):
+    """Price the actual prefill step, active workers and retained slots."""
+    requested_step = (budget.DEFAULT_PREFILL_STEP_TOKENS
+                      if prefill_step_tokens is None else prefill_step_tokens)
+    if requested_step < 1:
+        raise budget.BudgetError("--prefill-step-size must be a positive number of tokens")
+    if backend == "mlx-lm":
+        if not 1 <= prompt_concurrency <= decode_concurrency:
+            raise budget.BudgetError(
+                "require 1 <= --prompt-concurrency <= --decode-concurrency")
+    elif (decode_concurrency, prompt_concurrency) != (1, 1):
+        raise budget.BudgetError("concurrency options apply only to the mlx-lm backend")
+
+    step = (budget.effective_prefill_step(requested_step, tokens, prompt_concurrency)
+            if backend == "mlx-lm" else None)
+    estimate = budget.estimate_required(memory, tokens, step, model_id=resolved.target)
+    if step is not None and resolved.entry is not None:
+        estimate = budget.with_worker_peak(
+            estimate, budget.backend_context_peak_bytes(resolved.entry, tokens))
+    scratch = (budget.prefill_scratch_bytes(
+        step, tokens, model_id=resolved.target, memory=memory) if step is not None else 0)
+    retained = max(prompt_cache_size, 0) if backend == "mlx-lm" else 0
+    required = (estimate.total + estimate.kv * (decode_concurrency - 1 + retained)
+                + scratch * (prompt_concurrency - 1))
+    if not estimate.kv_known and tokens > budget.DEFAULT_CONTEXT_TOKENS:
+        raise budget.BudgetError(
+            f"KV-per-token unknown for this model, so the budget cannot honestly "
+            f"cover {tokens} tokens; use --context <= "
+            f"{budget.DEFAULT_CONTEXT_TOKENS} or a catalog entry with KV facts"
+        )
+    if decode_concurrency > 1 and not estimate.kv_known:
+        raise budget.BudgetError("--decode-concurrency above 1 needs KV-per-token facts")
+    if prompt_cache_size > 0:
+        if backend != "mlx-lm":
+            raise budget.BudgetError("--prompt-cache-size applies only to the mlx-lm backend")
+        if not estimate.kv_known:
+            raise budget.BudgetError(
+                f"--prompt-cache-size {prompt_cache_size} needs KV facts to "
+                "budget the retained caches; this entry has unknown KV-per-token")
+    return estimate, step, scratch, required
+
+
+def _candidate_bytes(entry, ctx, args):
+    if args is None:
+        return entry_estimate(entry, ctx).total
+    resolved = Resolved(entry["id"], entry, None, entry["repo"], entry["revision"], named=False)
+    backend, _ = backend_for(resolved, getattr(args, "server", None))
+    return _worker_cost(
+        resolved, entry["memory"], ctx, backend,
+        prompt_cache_size=getattr(args, "prompt_cache_size", 0),
+        prefill_step_tokens=getattr(args, "prefill_step_size", None),
+        decode_concurrency=getattr(args, "decode_concurrency", 1),
+        prompt_concurrency=getattr(args, "prompt_concurrency", 1))[3]
+
+
 def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
                module: str | None, host: str, port: int,
                weights_override: int | None, home: Path | None,
@@ -448,41 +509,14 @@ def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
             )
         memory = {"weights_bytes": weights_override, "kv_bytes_per_token": None, "peak_estimate_bytes": None}
 
-    prefill_step = (budget.DEFAULT_PREFILL_STEP_TOKENS
-                    if prefill_step_tokens is None else prefill_step_tokens)
-    if prefill_step < 1:
-        raise budget.BudgetError("--prefill-step-size must be a positive number of tokens")
-    if backend == "mlx-lm":
-        if not 1 <= prompt_concurrency <= decode_concurrency:
-            raise budget.BudgetError(
-                "require 1 <= --prompt-concurrency <= --decode-concurrency")
-        prefill_step = budget.effective_prefill_step(
-            prefill_step, context_tokens, prompt_concurrency)
-    elif (decode_concurrency, prompt_concurrency) != (1, 1):
-        raise budget.BudgetError("concurrency options apply only to the mlx-lm backend")
-    est = budget.estimate_required(
-        memory, context_tokens, prefill_step if backend == "mlx-lm" else None,
-        model_id=resolved.target)
-    if not est.kv_known and context_tokens > budget.DEFAULT_CONTEXT_TOKENS:
-        raise budget.BudgetError(
-            f"KV-per-token unknown for this model, so the budget cannot honestly "
-            f"cover {context_tokens} tokens; use --context <= "
-            f"{budget.DEFAULT_CONTEXT_TOKENS} or a catalog entry with KV facts"
-        )
-    if decode_concurrency > 1 and not est.kv_known:
-        raise budget.BudgetError("--decode-concurrency above 1 needs KV-per-token facts")
-    cache_extra = 0
-    if backend == "mlx-lm" and prompt_cache_size > 0:
-        # Retained prompt-cache entries hold their own KV (each <= the
-        # capped request total). The admission must reserve them BEFORE
-        # launch; without KV facts they cannot be budgeted at all.
-        if not est.kv_known:
-            raise budget.BudgetError(
-                f"--prompt-cache-size {prompt_cache_size} needs KV facts to "
-                "budget the retained caches; this entry has unknown "
-                "KV-per-token"
-            )
-        cache_extra = est.kv * prompt_cache_size
+    def worker_cost(tokens):
+        return _worker_cost(
+            resolved, memory, tokens, backend, prompt_cache_size=prompt_cache_size,
+            prefill_step_tokens=prefill_step_tokens, decode_concurrency=decode_concurrency,
+            prompt_concurrency=prompt_concurrency)
+
+    est, prefill_step, scratch, required = worker_cost(context_tokens)
+    cache_extra = est.kv * max(prompt_cache_size, 0)
     lines.append(f"model:        {resolved.repo or resolved.local_path}")
     if resolved.revision:
         lines.append(f"revision:     {resolved.revision} (pinned)")
@@ -503,9 +537,6 @@ def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
     if patterns:
         lines.append(f"download filter: {len(patterns)} pattern(s) from the "
                      "catalog entry (whole-repo download prevented)")
-    scratch = (budget.prefill_scratch_bytes(
-        prefill_step, context_tokens, model_id=resolved.target, memory=memory)
-        if backend == "mlx-lm" else 0)
     scratch_extra = scratch * (prompt_concurrency - 1)
     label = "measured peak" if est.peak_override else "workspace margin, unmeasured estimate"
     lines.append(f"margin:       {(est.workspace + scratch_extra) / GiB:.2f} GiB ({label})")
@@ -521,11 +552,29 @@ def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
         disk_ok = ok
         lines.append(f"disk:         need {need / GiB:.2f} GiB, {free / GiB:.2f} GiB free at {where}"
                      + ("" if ok else "  -> INSUFFICIENT"))
-    admission = budget.admit(est.total + active_extra + cache_extra + scratch_extra, home)
+    client_cap = budget.gpu_client_cap()
+    admission = budget.admit(required, home, gpu_client_cap_bytes=client_cap)
     lines.extend("mem:          " + stripped for stripped in (ln.strip() for ln in admission.lines))
     verdict = "FITS" if disk_ok else "insufficient free space for a new download"
     if not admission.fits:
         verdict = "DOES NOT FIT — refusing (no swap/OOM gambles)"
+        # Shortening context can increase prefill scratch. Recompute each
+        # suggestion against the same snapshot and keep the request intact.
+        ceiling = admission.available - admission.safety - admission.reserved
+        if client_cap is not None:
+            ceiling = min(ceiling, client_cap)
+        extension = (resolved.entry or {}).get("extension") or {}
+        limit = extension.get("backend_context_qualified_tokens")
+        if type(limit) is not int or limit <= 0:
+            limit = budget.DEFAULT_CONTEXT_TOKENS
+        smaller = min(context_tokens // 2, limit)
+        while smaller >= catalog.MIN_CONTEXT_TOKENS:
+            if worker_cost(smaller)[3] <= ceiling:
+                lines.append(f"memory hint:  try --context {smaller} with the same options")
+                break
+            smaller //= 2
+        else:
+            lines.append("memory hint:  try a smaller model")
     lines.append("verdict:      " + verdict)
     return lines, admission, disk_ok
 
@@ -899,23 +948,25 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def cmd_recommend(args, cat, home) -> int:
     requested = args.context
-    fits, ranked, soc = pick_recommended(cat, args.kind, requested, home)
+    fits, ranked, soc = pick_recommended(cat, args.kind, requested, home, options=args)
     print(f"machine SoC: {soc or 'unknown'}; kind: {args.kind}; curated order "
           f"(auto-serve needs recommended + generation and http qualified + backend):")
     for entry in ranked:
         ctx = entry_context_tokens(entry, requested)
         reason = auto_serve_reason(entry)
-        if ctx is None:
-            est_total = entry_estimate(entry, entry["context"]["max_tokens"]).total
-            note = f"context {requested} over limit {entry['context']['max_tokens']}"
-        else:
-            est_total = entry_estimate(entry, ctx).total
-            note = reason or ""
+        note = (f"context {requested} over limit {entry['context']['max_tokens']}"
+                if ctx is None else reason or "")
+        try:
+            required = _candidate_bytes(entry, ctx or entry["context"]["max_tokens"], args)
+            cost = f"{required / GiB:6.2f} GiB"
+        except budget.BudgetError as exc:
+            cost = "       n/a"
+            note = note or str(exc)
         fits_now = entry in fits
         print(f"  {'*' if fits_now else ' '} {entry['id']:<28} {quant_label(entry):<10}"
               f" p{entry['priority']}"
               f" {'recommended' if entry['recommended'] else '           '}"
-              f" {est_total / GiB:6.2f} GiB"
+              f" {cost}"
               f" gen:{entry['qualification']['generation']['status']}"
               f" http:{entry['qualification']['http']['status']}"
               + (f"  [{note}]" if note else ""))
@@ -929,11 +980,11 @@ def cmd_recommend(args, cat, home) -> int:
     return 0
 
 
-def build_resolved(args, cat) -> Resolved:
+def build_resolved(args, cat, home=None) -> Resolved:
     resolved = resolve_target(args.target, cat)
     if resolved.target is None and args.command in ("serve", "plan", "pull"):
         fits, ranked, _soc = pick_recommended(
-            cat, "chat", args.context, None
+            cat, "chat", args.context, home, options=args
         )
         if not fits:
             raise budget.BudgetError(
@@ -945,10 +996,10 @@ def build_resolved(args, cat) -> Resolved:
             # Manual variant selection: every fitting quant variant is offered,
             # the curated pick is just the default. Never all of them.
             for i, candidate in enumerate(fits, 1):
-                est = entry_estimate(
-                    candidate, args.context or budget.DEFAULT_CONTEXT_TOKENS)
+                ctx = entry_context_tokens(candidate, args.context)
+                required = _candidate_bytes(candidate, ctx, args)
                 print(f"  {i}) {candidate['id']:<28} {quant_label(candidate):<10}"
-                      f" {est.total / GiB:.2f} GiB")
+                      f" {required / GiB:.2f} GiB")
             answer = input(f"Select variant [1-{len(fits)}] (default 1): ").strip()
             choice = int(answer) if answer.isdigit() and 1 <= int(answer) <= len(fits) else 1
             entry = fits[choice - 1]
@@ -962,7 +1013,7 @@ def build_resolved(args, cat) -> Resolved:
 
 
 def do_plan(args, cat, home) -> tuple[Resolved, list[str], budget.Admission | None, str, str | None]:
-    resolved = build_resolved(args, cat)
+    resolved = build_resolved(args, cat, home)
     context = budget.resolve_context(
         resolved.entry["context"] if resolved.entry else {"max_tokens": None},
         args.context,
