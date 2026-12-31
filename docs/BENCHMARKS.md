@@ -404,6 +404,42 @@ two `MLX_OMARCHY_*` switches. The step summary carries the table, and
 `egpu-slots-<run_id>-<attempt>`. Pull requests run the contract tests and the
 planted-defect suite only.
 
+### Ten-minute thermal soak
+
+`--soak` runs the same waves back to back for ten minutes at one slot count
+(`--slots 4`, `8` or `16`; 8 by default), after a cold wave and a warm-up wave.
+The setup is the one above.
+
+```bash
+export EGPU_SLOTS_RECEIPT="$PWD/egpu-soak.json"  # new file
+flock -n /tmp/m1-gpu.lock timeout -k 15s 40m \
+  python3 scripts/bench_egpu_slots.py --soak --slots 8 \
+    --model "$EGPU_POOL_MODEL" --output "$EGPU_SLOTS_RECEIPT"
+python3 scripts/ci/egpu_soak_receipt.py "$EGPU_SLOTS_RECEIPT"
+```
+
+Every 0.5 s the run reads the hottest GPU sensor, the hottest CPU core sensor,
+GPU and host fan RPM, the GPU clock and the throttle state. The terminal shows
+one status line per minute and one line, with its UTC time, when a throttle
+starts or ends. The report gives the maximum of each reading with its UTC time,
+a per-minute table with tok/s, and the throttle events.
+
+- **Throttle sources.** NVIDIA: the driver's clock event reasons plus its
+  cumulative slowdown counters, which also catch a throttle shorter than the
+  sampling interval. Intel `xe`: the per-GT `throttle/reason_*` files. Host CPU:
+  the kernel's `cpufreq` cooling devices. A card whose driver exposes no
+  throttle state is refused.
+- **Event kinds.** `thermal` and `power` are heat and power limits. `voltage` is
+  NVIDIA's board or reliability voltage limit, which normally holds the clock
+  at the top of its boost range. `hardware` is a slowdown the driver does not
+  explain, and `other` is a reason this harness does not know.
+- **Validation.** Less than 600 s, more than 2 s between two waves, under 95% of
+  the time inside a wave, or a telemetry gap over three seconds fails the
+  receipt. Throttling does not. Outputs that differ from the warm-up are counted.
+
+In CI, dispatch the same workflow with `soak` checked; the artifact is
+`egpu-soak-<run_id>-<attempt>`.
+
 ## Batch decode on the NVIDIA eGPU (RTX 5060 Ti 16 GB, jw16)
 
 Continuous-batching concurrency on the fleet's NVIDIA node (llama.cpp CUDA,
