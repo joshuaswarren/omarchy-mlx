@@ -175,9 +175,10 @@ struct CapabilityReport {
   bool variable_pointers_storage_buffer{false};
   // VkPhysicalDeviceFeatures::sparseBinding together with the
   // sparse-capable queue family the texture pages bind on (sparse_bind.h):
-  // the logical device enables sparseBinding only when both hold, so the
-  // metal2vk route validates OpCapability SparseBinding against this pair,
-  // not the raw feature bit (#2763).
+  // the logical device enables sparseBinding only when both hold, so this
+  // reports the enable pair, not the raw feature bit (#2763). Page binding
+  // has no SPIR-V capability; the shader-visible sparse texture rows in
+  // m2v_route.cpp are SparseResidency and MinLod.
   bool sparse_binding{false};
   // True when the device exposes VK_EXT_shader_atomic_float with the
   // shaderBufferFloat32AtomicAdd feature: measured true on llvmpipe;

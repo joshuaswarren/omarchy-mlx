@@ -635,10 +635,10 @@ CapabilityReport collect_capabilities(
   }
   info.sparse_queue_family = sparse_queue_family(
       feats2.features, families, caps.queue_family_index);
-  // The route-facing sparse fact is the pair the device enable uses, not the
+  // The sparse page-binding fact is the pair the device enable uses, not the
   // raw physical bit: sparseBinding without a sparse-capable queue stays off
-  // at device creation, so a module declaring OpCapability SparseBinding must
-  // be refused there too.
+  // at device creation, and the report must agree with what the logical
+  // device enables.
   caps.sparse_binding = feats2.features.sparseBinding == VK_TRUE &&
       info.sparse_queue_family != VK_QUEUE_FAMILY_IGNORED;
   // Extension-gated features: the extension name must be listed AND the
