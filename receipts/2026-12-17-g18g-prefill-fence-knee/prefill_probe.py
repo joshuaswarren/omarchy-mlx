@@ -2,12 +2,12 @@
 """One leg: load the model, prefill an N-token prompt with an explicit prefill_step_size, greedy-decode a few tokens.
 
 Prints one JSON line: step, n_prompt, prefill_s, prefill_tok_s, decode_tok_s, ids_sha256_16, device.
-Explicit prefill_step_size wins over the mlx-lm fence cap, so the A arm (default cap for an unlisted part) is step=64.
+Explicit prefill_step_size wins over the mlx-lm fence cap. In the December 17 measurement G18G was
+unlisted, so step 0 resolved to 64; main at the 2026-12-31 correction lists G18G at 256.
 """
 import argparse
 import hashlib
 import json
-import os
 import sys
 import time
 
