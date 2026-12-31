@@ -29,8 +29,11 @@ import hashlib
 import json
 import math
 import struct
+import sys
+from array import array
 from collections.abc import Sequence
 from dataclasses import dataclass
+from operator import mul
 from typing import Any
 
 STATE_DTYPE = "float32"
@@ -57,6 +60,60 @@ def _round_to(dtype: str, x: float) -> float:
     if dtype == "bfloat16":
         return bfloat16_round(x)
     raise ValueError(f"state dtype must be one of {STATE_DTYPES}, got {dtype!r}")
+
+
+def _round_vec(dtype: str, vals: list[float]) -> list[float]:
+    """``_round_to`` over a row. float32 rounds through one struct pass;
+    bfloat16 rounds all lanes inside a single packed integer. Both apply the
+    exact per-element arithmetic the scalar forms do."""
+    if dtype == "float32":
+        n = len(vals)
+        return list(struct.unpack(f">{n}f", struct.pack(f">{n}f", *vals)))
+    if dtype == "bfloat16":
+        return _bf16_round_vec(vals)
+    raise ValueError(f"state dtype must be one of {STATE_DTYPES}, got {dtype!r}")
+
+
+_BF16_LANES: dict[int, tuple[int, int, int, int, int]] = {}
+
+
+def _bf16_lanes(n: int) -> tuple[int, int, int, int, int]:
+    try:
+        return _BF16_LANES[n]
+    except KeyError:
+        rep = ((1 << (32 * n)) - 1) // 0xFFFFFFFF  # one 1 per 32-bit lane
+        lanes = (rep * 0xFFFF, rep * 0x7FFF, rep, rep * 0xFF, rep << 8)
+        _BF16_LANES[n] = lanes
+        return lanes
+
+
+def _bf16_round_vec(vals: list[float]) -> list[float]:
+    """One packed-integer pass of the ``bfloat16_round`` lane arithmetic:
+
+    per 32-bit lane ``b`` the scalar form computes
+    ``(b + 0x7FFF + ((b >> 16) & 1)) & 0xFFFF0000``. Split per lane into
+    ``hi = b >> 16``, ``lo = b & 0xFFFF``: the carry out of ``lo + inc`` is
+    one bit, so ``new_hi = (hi + carry) & 0xFFFF`` and the result is
+    ``new_hi << 16``. Lane sums stay under 2**17, so they cannot bleed into
+    the neighbouring lane."""
+    n = len(vals)
+    m_lo, m_7fff, rep, m_ff, m_bit8 = _bf16_lanes(n)
+    a = array("f", vals)  # f64 -> binary32 bits, but unlike struct.pack it
+    # silently saturates overflow to +-inf; the scalar raises OverflowError
+    # there, so defer any row holding a special-exponent lane to it.
+    x = int.from_bytes(a.tobytes(), sys.byteorder)
+    # A lane exponent of 0xFF (inf/NaN bits) means the scalar raises
+    # OverflowError on a finite-but-too-large input, or returns inf/NaN as-is;
+    # either way it owns such rows. Every remaining lane's hi half is under
+    # 0xFF80, so the lane sums below cannot bleed past bit 31.
+    if ((x >> 23) & m_ff) + rep & m_bit8:
+        return [bfloat16_round(v) for v in vals]
+    hi = (x >> 16) & m_lo
+    s = (x & m_lo) + ((x >> 16) & rep) + m_7fff
+    out = (hi + ((s >> 16) & rep)) & m_lo
+    b = array("I")
+    b.frombytes((out << 16).to_bytes(4 * n, sys.byteorder))
+    return array("f", b.tobytes()).tolist()
 
 
 # ---- 1. GDP recurrent state ------------------------------------------------
@@ -96,15 +153,16 @@ def gdp_step(state, k, v, beta, decay, *, dtype: str = STATE_DTYPE):
     so the dot product reads the decayed state, as the fused kernel does.
     ``k`` has ``dk`` entries and ``v`` has one entry per head row.
     """
-    if len(k) != len(state[0]) or len(v) != len(state):
+    # map and zip would silently truncate a ragged row.
+    if len(state) == 0 or len(v) != len(state) or any(len(row) != len(k) for row in state):
         raise ValueError("k must match dk and v must match the state's dv dimension")
     out = []
     for r, row in enumerate(state):
-        dec = [_round_to(dtype, x * decay) for x in row]
-        dot = sum(dec[j] * k[j] for j in range(len(k)))
-        upd = [_round_to(dtype, beta * _round_to(dtype, v[r] - _round_to(dtype, dot)) * k[j])
-               for j in range(len(k))]
-        out.append([_round_to(dtype, dec[j] + upd[j]) for j in range(len(k))])
+        dec = _round_vec(dtype, [x * decay for x in row])
+        dot = sum(map(mul, dec, k))
+        w = beta * _round_to(dtype, v[r] - _round_to(dtype, dot))
+        upd = _round_vec(dtype, [w * kj for kj in k])
+        out.append(_round_vec(dtype, [dj + uj for dj, uj in zip(dec, upd)]))
     return out
 
 

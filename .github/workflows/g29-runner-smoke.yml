@@ -1,0 +1,24 @@
+name: g29 runner smoke
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: [self-hosted, linux, omarchy-egpu-pool]
+    timeout-minutes: 10
+    steps:
+      - name: timeout-only
+        run: |
+          date -u
+          timeout -k 5s 60s sleep 30
+          echo SURVIVED-TIMEOUT-ONLY
+      - name: flock-only
+        run: |
+          date -u
+          flock -n /tmp/m1-gpu.lock sleep 30
+          echo SURVIVED-FLOCK-ONLY
+      - name: plain-sleep
+        run: |
+          date -u
+          sleep 30
+          echo SURVIVED-PLAIN

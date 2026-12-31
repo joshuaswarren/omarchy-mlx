@@ -19,8 +19,8 @@
 // the serial row walk — the reduce_row.comp precedent for a non-bit-equal
 // parallel row order. Rows shorter than the
 // chunked threshold, the sink and the causal forms keep the
-// single-workgroup kernel; its row rules (a fully masked row stores an
-// exact zero, a -inf or NaN row propagates NaN) do not apply here.
+// single-workgroup kernel. Both paths zero fully masked SDPA rows
+// (flags bit 1) but keep the NaN result for ordinary softmax.
 //
 // Variants: float32 (default), -DUSE_FP16, -DUSE_BF16. Grid: x = at most
 // kMaxComputeGroupCountX, grid-stride over count elements.
@@ -87,7 +87,8 @@ void main() {
     uint row = i / params.reduce_size;
     float x = LOAD_VALUE(input_data.values[params.lhs_offset + i]);
     vec2 ms = ms_data.values[params.rhs_offset + row];
+    bool hidden = (params.flags & 2u) != 0u && ms.x == uintBitsToFloat(0xff800000u);
     output_data.values[params.output_offset + i] =
-        STORE_VALUE(exp(x - ms.x) / ms.y);
+        STORE_VALUE(hidden ? 0.0 : exp(x - ms.x) / ms.y);
   }
 }

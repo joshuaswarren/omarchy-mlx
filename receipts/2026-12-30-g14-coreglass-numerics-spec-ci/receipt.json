@@ -1,0 +1,9 @@
+{
+ "schema": "omarchy/coreglass-numerics-spec-receipt/v1",
+ "pack": "numerics",
+ "coreglass_ref": "945c2ea542bfe1e6d2eb7935bab711382cc64553",
+ "spec_sha256": "af633aeed295cf457b15b6f4f65eed84336f4fec8a2dc83dd1ebbdf037ab8267",
+ "invariants": 8,
+ "source": "joshuaswarren/coreglass specs/numerics.json",
+ "generated": "2026-12-30"
+}

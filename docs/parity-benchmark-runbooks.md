@@ -257,6 +257,8 @@ measure gpu llama-prompt-gpu llama-gen-gpu
 
 Expect separate 512-token prompt and 128-token generation rates in `tokens/s`. Check the private log for all layers offloaded (`-ngl 999`), `-t 4 --poll 0 -fa 1`, Metal on macOS and Vulkan on Omarchy. Reject partial offload or a software device. M4: **101.3%**.
 
+For this category alone, `python3 benchmarks/par-m5/llama.py {macos,omarchy,score} "$BASE"` runs the same pinned `llama-bench` through each system's Mac Lab runner into `$BASE/<side>/gpu/`, refuses a missing or software Vulkan device, a partial offload, an inherited `VK_DRIVER_FILES` and a device that does not reopen, and `score` prints the paired receipt and grades the two ratios at 101.3%.
+
 ## 5. RAM
 
 Use STREAM **5.10**, Mac Lab `v0.2.0-rc.24`, clang `-O2`. Close memory-intensive applications and check for paging. Each double array is at least four times the largest cache (96 MiB cache floor).
