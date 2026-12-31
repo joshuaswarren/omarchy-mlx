@@ -404,6 +404,36 @@ two `MLX_OMARCHY_*` switches. The step summary carries the table, and
 `egpu-slots-<run_id>-<attempt>`. Pull requests run the contract tests and the
 planted-defect suite only.
 
+## Agent slots on a two-eGPU pool (llama.cpp)
+
+[`bench_egpu_pair_llama.py`](../scripts/bench_egpu_pair_llama.py) measures **4, 8 and 16
+agent slots on two external GPUs together**, against each card alone, when the two cards
+run different llama.cpp backends: the Arc Pro B60 through the Vulkan build with the Intel
+ICD pinned and `--device Vulkan0`, the RTX 5060 Ti through the CUDA build with every
+Vulkan variable unset.
+
+- **Split:** pooled slots divide in proportion to the rates the two cards reached alone at
+  the same slot count. Each card gets at least one slot.
+- **Aggregate tok/s:** all completion tokens over the wall time of the wave, so the slower
+  card's finish counts.
+- **Scaling:** pooled aggregate over the *faster* single card at the same slot count. A
+  pool that does not scale is a valid receipt and the table says so.
+- **Temperature:** both cards are sampled at 2 Hz — NVIDIA through `nvidia-smi`, the B60
+  through its xe hwmon. Every arm starts with both cards at or below 50 °C, and peaks are
+  reported per card and arm.
+
+It needs both cards free, a GGUF that fits each card, and the two llama.cpp builds. The run
+refuses to start when another process holds the NVIDIA card or a port is already serving.
+
+```sh
+python3 scripts/bench_egpu_pair_llama.py \
+  --model /path/to/model.gguf --prompt-file prompt.txt --output egpu-pair-llama.json \
+  --vulkan-binary ~/src/llama.cpp/build-vk-r13/bin/llama-server \
+  --cuda-binary ~/src/llama.cpp/build-cuda-5060/bin/llama-server \
+  --source-commit "$(git rev-parse HEAD)"
+python3 scripts/ci/egpu_pair_llama_receipt.py egpu-pair-llama.json
+```
+
 ## Batch decode on the NVIDIA eGPU (RTX 5060 Ti 16 GB, jw16)
 
 Continuous-batching concurrency on the fleet's NVIDIA node (llama.cpp CUDA,
