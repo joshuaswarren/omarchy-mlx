@@ -7,11 +7,11 @@ ROOT = Path(__file__).resolve().parents[1]
 PINS = {
     "mlx.lock": "4715d37c044b8aff5b27ef65f816e82abdfad508147c42f80a94780cbbdf5483",
     "overlay/mlx/backend/omarchy/encoder.cpp": "c7e19410d75ffb30a1584a5557637aeadc0e9d1429ba9906be449ea56734dd86",
-    "overlay/mlx/backend/omarchy/encoder.h": "34293c20ed7f76b0910aefcb5ff2ebae83ec93f9f7539c8c3370795d9b0f94b0",
+    "overlay/mlx/backend/omarchy/encoder.h": "f788e69ede5553bbab8a3675fb39028e2d21c5eaea01fbbe711707e2e44d1cab",
     "overlay/mlx/backend/omarchy/dep_tracker.h": "a74d735e1125c836652ce92d36357e4463c32ed81f82a1a17e0264e428ec353d",
     "overlay/mlx/backend/omarchy/fused_chain.cpp": "8f550d57aad7ebd66f988da1dc9ba03fbcfbf9775ff00d6706ec9aed991ebf76",
     "overlay/mlx/backend/omarchy/fused_chain.h": "479c3fa180fb3a7724742181482b7911dfc81d5fd260ac59cd308b446c70c33b",
-    "overlay/mlx/backend/omarchy/allocator.cpp": "6889a9304e9acb36d8b5197a5da65ed81412df9670a9c0937297cd75777cb7e3",
+    "overlay/mlx/backend/omarchy/allocator.cpp": "e5089ad313c0c13583316cd0111503f92ea419b977d4e6f821a4b69576063b59",
     "overlay/mlx/backend/omarchy/primitives.cpp": "1025d33285e3865903130e432ff4766612522479d566408ffc66935e10d8c2c5",
     "overlay/mlx/backend/omarchy/device.h": "3a23753f204f361b60bff6131fe0895559747cbf7487f847e5f5faf43f95a580",
     "overlay/mlx/backend/omarchy/qmm_prefill_select.h": "1e1a5469b3c23689494d7f49d58acf2a8e2337e0cb67d52fce24d91713e29fb4",
