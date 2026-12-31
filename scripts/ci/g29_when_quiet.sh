@@ -26,8 +26,14 @@ WATCH_PID=${1:-}
 sample() {
   ssh -o ConnectTimeout=8 "$HOST" 'pid='"${WATCH_PID:-$(pgrep -f "[l]lama-server" | head -1)}"'; if [ -n "$pid" ] && [ -d /proc/$pid ]; then awk "{print \$14+\$15}" /proc/$pid/stat; else echo exited; fi; for h in /sys/class/hwmon/hwmon*; do [ -r "$h/name" ] && grep -q macsmc "$h/name" 2>/dev/null && cat "$h/temp1_input" 2>/dev/null && break; done' 2>/dev/null
 }
-echo "watching $HOST for a quiet window (pid: ${WATCH_PID:-auto-detect})"
+# A single still minute is not a pause: the co-tenant's idle gaps can be
+# shorter than the leg's ~10-minute witness window (leg 53011695129 died on
+# exactly that race). Dispatch only after QUIET_SAMPLES consecutive still
+# minutes; the leg's own THERMAL_QUIET witness remains the final truth.
+QUIET_SAMPLES=${QUIET_SAMPLES:-5}
+echo "watching $HOST for a quiet window (pid: ${WATCH_PID:-auto-detect}, ${QUIET_SAMPLES} consecutive still minutes)"
 prev=""
+quiet_streak=0
 while :; do
   read -r cur temp_milli <<<"$(sample | tr '\n' ' ' | awk '{print $1, $2}')"
   if [ "${cur:-}" = exited ] || [ -z "${cur:-}" ]; then
@@ -38,7 +44,12 @@ while :; do
     delta=$(( cur - prev ))
     echo "delta=${delta} jiffies/60s die=${die_c}C"
     if [ "$delta" -le 20 ] && [ "$die_c" -lt 72 ]; then
-      echo "QUIET-WINDOW (delta $delta, die ${die_c}C)"; break
+      quiet_streak=$(( quiet_streak + 1 ))
+      if [ "$quiet_streak" -ge "$QUIET_SAMPLES" ]; then
+        echo "QUIET-WINDOW ($quiet_streak consecutive still minutes, delta $delta, die ${die_c}C)"; break
+      fi
+    else
+      quiet_streak=0
     fi
   fi
   prev=$cur
