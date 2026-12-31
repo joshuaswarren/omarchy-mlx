@@ -217,6 +217,64 @@ def test_receipt_records_all_three_and_keeps_negative_results(tmp_path, monkeypa
     assert len(result['families']['gemma3_text']['blocks']) == bench.CASES
 
 
+class StubArm:
+    """One arm of a stubbed model pair: a decode rate and a held-out loss, no weights."""
+
+    def __init__(self, tok_s, nll, speculative):
+        self.tok_s, self.nll, self.rows = tok_s, nll, [4]
+        self.states = [0] if speculative else []  # leg() names arm B by this
+        self.calls = 0
+
+
+def stub_pair(monkeypatch, drift=()):
+    """Stand a stubbed model pair behind measure(): the real warmup, A,B,B,A loop,
+    held-out losses and blocks run on it, with no mlx. ``drift`` names the
+    families whose arm B drifts past the BF16-parity perplexity margin. The
+    rate creeps per call so the bootstrap CI has something to resample."""
+    tokenizer = SimpleNamespace(encode=lambda text, **kw: list(range(4 if not kw else 12)))
+    margin = math.log(bench.PPL_MARGIN) + 0.01
+    monkeypatch.setattr(bench, 'load_checkpoint', lambda family: (family, tokenizer))
+    monkeypatch.setattr(bench, 'build_arms', lambda family, prefix, drafter: (
+        StubArm(10.0, 2.0, False),
+        StubArm(20.0, 2.0 + (margin if family in drift else 0.0), True),
+        {'stub': True}))
+
+    def leg(arm, prompt, tokens):
+        arm.calls += 1
+        return {'arm': 'B' if arm.states else 'A', 'tok_s': arm.tok_s * (1 + 0.01 * arm.calls)}
+
+    monkeypatch.setattr(bench, 'leg', leg)
+    monkeypatch.setattr(bench, 'nll', lambda arm, prompt, held_out: arm.nll)
+    monkeypatch.setattr(bench, 'environment', lambda: {'device': 'test'})
+    monkeypatch.setattr(bench, 'training_questions', lambda: ['train'])
+
+
+def test_stubbed_pair_runs_matched_abba_with_delta_ci_and_fails_on_ppl_drift(tmp_path, monkeypatch):
+    out = tmp_path / 'receipt.json'
+    stub_pair(monkeypatch)
+    assert bench.run(out) == 0
+    report = json.loads(out.read_text())
+    for result in report['families'].values():
+        rows = [(leg['arm'], leg['tok_s']) for block in result['blocks'] for leg in block['legs']]
+        assert [arm for arm, _ in rows] == list('ABBA') * bench.CASES
+        a = [tps for arm, tps in rows if arm == 'A']
+        b = [tps for arm, tps in rows if arm == 'B']
+        delta = result['summary']['tok_s_delta']
+        assert delta['estimate'] == pytest.approx(sum(b) / len(b) - sum(a) / len(a))
+        assert delta['low'] < delta['estimate'] < delta['high']
+        assert result['summary']['quality_passed'] is True
+
+    # One family past the margin fails the run, and the receipt is still written.
+    stub_pair(monkeypatch, drift=('llama',))
+    assert bench.run(out) == 1
+    report = json.loads(out.read_text())
+    llama = report['families']['llama']['summary']
+    assert llama['ppl_ratio']['estimate'] > bench.PPL_MARGIN
+    assert llama['quality_passed'] is False
+    assert report['families']['qwen3']['summary']['quality_passed'] is True
+    assert report['passed'] is False
+
+
 def test_training_cannot_include_test_questions(tmp_path, monkeypatch):
     monkeypatch.setattr(bench, 'environment', dict)
     first = json.loads(bench.QUESTIONS.read_text().splitlines()[0])
