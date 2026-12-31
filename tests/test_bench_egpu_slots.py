@@ -782,6 +782,19 @@ def inventory():
     return mx, {"devices": rows}, infos
 
 
+def test_card_identity_carries_every_device_field_the_slots_gate_requires(monkeypatch):
+    # The slots gate's check_header reads device["device_type"] == "discrete"
+    # (KeyError: 'device_type' on the 2026-12-31 hardware run); the recorded
+    # device block is Card.identity() plus before_c/after_c/reopen.
+    monkeypatch.setenv("EGPU_FIRMWARE_1", "test-fw")
+    mx, data, _ = inventory()
+    (card,) = bench_egpu_pool.select_cards(mx, data, count=1)
+    identity = card.identity()
+    assert identity["device_type"] == "discrete"
+    for key in ("external", "device_type", "device_name", "driver", "firmware", "sensor", "index"):
+        assert identity.get(key) not in (None, ""), key
+
+
 def test_select_cards_count_one_returns_the_first_external_card():
     mx, data, infos = inventory()
     (card,) = bench_egpu_pool.select_cards(mx, data, count=1)
