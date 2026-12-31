@@ -12,7 +12,7 @@ went stale. This directory is the delete-and-regenerate refresh the receipt
 README prescribes. The prior README stays as history; its JSON and build log
 were removed because exactly one live receipt may exist.
 
-This directory holds the live **Lean 4 proof receipt**
+This directory previously held the **Lean 4 proof receipt**
 (`lean-proof-receipt.json`, schema `omarchy/lean-proof-receipt/v1`) required by
 the `coreglass-kernel-proof-receipts` CI job, plus the full `lake build`
 transcript behind it (`lake-build.log`).

@@ -3420,6 +3420,10 @@ enum class ComputeKernel : uint16_t {
   // lowreg body). Appended before Count so earlier ComputeKernel ids
   // stay stable.
   QmmVecQ4WordSubgroupBF16R2S32W2FastMidsbB1,
+  // Composed attention only. Existing kernel IDs stay stable.
+  SdpaAddBiasF32,
+  SdpaAddBiasF16,
+  SdpaAddBiasBF16,
   Count,
 };
 

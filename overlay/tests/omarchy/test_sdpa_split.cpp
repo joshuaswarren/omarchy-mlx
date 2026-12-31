@@ -1403,13 +1403,32 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
 }
 
+// Even double precision loses a small dot product if the common BF16
+// offset is added first. Include the optional sink in the same translation.
+static double attention_bias_origin(
+    const std::vector<float>* mask,
+    const std::vector<float>* sinks,
+    int head,
+    int mask_head,
+    int keys) {
+  if (!mask) {
+    return 0.0;
+  }
+  auto begin = mask->begin() + static_cast<size_t>(mask_head) * keys;
+  double high = *std::max_element(begin, begin + keys);
+  if (sinks) {
+    high = std::max(high, static_cast<double>((*sinks)[head]));
+  }
+  return std::isfinite(high) ? high : 0.0;
+}
+
 static void set_finite_floor_mask(std::vector<float>& mask, int keys) {
   if (keys < 2 || mask.size() < static_cast<size_t>(keys)) {
     throw std::invalid_argument("finite-floor mask needs at least two keys");
   }
   // Keys 0 and 32 share a subgroup. Scaling either bias before subtracting
   // the max used to turn both into -inf and poison even the visible key.
-  // Other heads keep equal finite biases and must average their values.
+  // Other heads have equal biases and must retain their QK differences.
   std::fill(mask.begin(), mask.end(), -0x1.fep127f);
   mask[1] = -std::numeric_limits<float>::infinity();
   mask[keys - 1] = 0.0f;
@@ -1455,6 +1474,7 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
     for (int h = 0; h < heads; ++h) {
       const int kvh = h / group;
       const int mh = (mask_heads == 1) ? 0 : h;
+      const double origin = attention_bias_origin(mask, sinks, h, mh, keys);
       std::vector<double> scores(keys);
       double mx = -std::numeric_limits<double>::infinity();
       for (int j = 0; j < keys; ++j) {
@@ -1468,13 +1488,16 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
         for (int d = 0; d < width; ++d) {
           dot += static_cast<double>(q[static_cast<size_t>(h) * width + d]) * kr[d];
         }
-        scores[j] = dot * scale + mval;
+        scores[j] = dot * scale + (mval - origin);
         mx = std::max(mx, scores[j]);
       }
       double sink_val = -std::numeric_limits<double>::infinity();
       if (sinks != nullptr) {
-        sink_val = static_cast<double>((*sinks)[h]);
+        sink_val = static_cast<double>((*sinks)[h]) - origin;
         mx = std::max(mx, sink_val);
+      }
+      if (mx == -std::numeric_limits<double>::infinity()) {
+        continue;
       }
       double sum = (sinks != nullptr) ? std::exp(sink_val - mx) : 0.0;
       std::vector<double> acc(width, 0.0);
@@ -1506,6 +1529,7 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
     bool causal_no_mask;
     bool all_masked;
     bool finite_floor = false;
+    bool absent_sink = false;
   };
   const std::vector<Case> cases{
       {24, 8, 1,    true,  false, true,  false, false},
@@ -1521,6 +1545,8 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
       {24, 8, 65,   true,  false, false, false, false},
       {24, 8, 65,   true,  true,  false, false, false},
       {24, 8, 64,   true,  false, true,  false, true},
+      {24, 8, 64,   true,  false, false, false, true},
+      {24, 8, 64,   true,  false, true,  false, true, false, true},
       // 257 keys exceed SingleMs and GQA ratio 5 excludes SplitMs.
       {5, 1, 257, true, false, false, false, false, true},
   };
@@ -1559,9 +1585,11 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
     }
     std::optional<Stored> sinks_st;
     if (c.use_sinks) {
-      sinks_st = make_bf16(
-          pattern(static_cast<size_t>(c.heads), 509 + c.keys, 2.5f),
-          Shape{c.heads}, stream);
+      auto host = pattern(static_cast<size_t>(c.heads), 509 + c.keys, 2.5f);
+      if (c.absent_sink) {
+        std::fill(host.begin(), host.end(), -std::numeric_limits<float>::infinity());
+      }
+      sinks_st = make_bf16(host, Shape{c.heads}, stream);
     }
 
     std::vector<double> ref = ref_mask_sinks(
@@ -1610,6 +1638,9 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
       CHECK(std::isfinite(x));
     }
     if (c.all_masked) {
+      for (float x : base_out) {
+        CHECK_EQ(x, 0.0f);
+      }
       CHECK(e_fast.max == 0.0);
     } else {
       CHECK(e_fast.max <= e_base.max + 2.0 * rounding + 1e-6);
@@ -3886,6 +3917,7 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
     for (int h = 0; h < heads; ++h) {
       const int kvh = h / group;
       const int mh = (mask_heads == 1) ? 0 : h;
+      const double origin = attention_bias_origin(mask, sinks, h, mh, keys);
       std::vector<double> scores(keys);
       double mx = -std::numeric_limits<double>::infinity();
       for (int j = 0; j < keys; ++j) {
@@ -3899,12 +3931,12 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
         for (int d = 0; d < w; ++d) {
           dot += static_cast<double>(q[static_cast<size_t>(h) * w + d]) * kr[d];
         }
-        scores[j] = dot * sc + mval;
+        scores[j] = dot * sc + (mval - origin);
         mx = std::max(mx, scores[j]);
       }
       double sink_val = -std::numeric_limits<double>::infinity();
       if (sinks != nullptr) {
-        sink_val = static_cast<double>((*sinks)[h]);
+        sink_val = static_cast<double>((*sinks)[h]) - origin;
         mx = std::max(mx, sink_val);
       }
       if (mx == -std::numeric_limits<double>::infinity()) {
@@ -4165,6 +4197,7 @@ TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
     for (int h = 0; h < heads; ++h) {
       const int kvh = h / group;
       const int mh = (mask_heads == 1) ? 0 : h;
+      const double origin = attention_bias_origin(mask, sinks, h, mh, keys);
       std::vector<double> scores(keys);
       double mx = -std::numeric_limits<double>::infinity();
       for (int j = 0; j < keys; ++j) {
@@ -4178,12 +4211,12 @@ TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
         for (int d = 0; d < w; ++d) {
           dot += static_cast<double>(q[static_cast<size_t>(h) * w + d]) * kr[d];
         }
-        scores[j] = dot * sc + mval;
+        scores[j] = dot * sc + (mval - origin);
         mx = std::max(mx, scores[j]);
       }
       double sink_val = -std::numeric_limits<double>::infinity();
       if (sinks != nullptr) {
-        sink_val = static_cast<double>((*sinks)[h]);
+        sink_val = static_cast<double>((*sinks)[h]) - origin;
         mx = std::max(mx, sink_val);
       }
       if (mx == -std::numeric_limits<double>::infinity()) {

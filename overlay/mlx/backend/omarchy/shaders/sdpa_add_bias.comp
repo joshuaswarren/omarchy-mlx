@@ -1,0 +1,106 @@
+// SPDX-License-Identifier: MIT
+// Inference-only additive attention mask. Center the full scores and
+// optional sink before narrowing. The private dense result of QK^T
+// may be updated in place.
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "sdpa_score.h"
+
+#ifdef USE_FP16
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define STORAGE float16_t
+#define LOAD(x) float(x)
+#define STORE(x) float16_t(x)
+#elif defined(USE_BF16)
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define STORAGE uint16_t
+float LOAD(uint16_t u) {
+  return uintBitsToFloat(uint(u) << 16u);
+}
+uint16_t STORE(float x) {
+  uint b = floatBitsToUint(x);
+  if (isnan(x)) {
+    return uint16_t((b >> 16u) | 0x40u);
+  }
+  return uint16_t((b + 0x7fffu + ((b >> 16u) & 1u)) >> 16u);
+}
+#else
+#define STORAGE float
+#define LOAD(x) (x)
+#define STORE(x) (x)
+#endif
+
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0, std430) buffer Scores { STORAGE data[]; } scores;
+layout(set = 0, binding = 1, std430) readonly buffer Mask { STORAGE data[]; } mask;
+layout(set = 0, binding = 2, std430) readonly buffer Sinks { STORAGE data[]; } sinks;
+layout(set = 0, binding = 3, std430) writeonly buffer Centered { STORAGE data[]; } centered;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;    // 0: none, 1: per head, 2: per query, 3: per batch
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;  // keys
+  uint output_size;  // batch * heads * queries
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;     // queries
+  uint matrix_n;     // heads
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4]; // broadcast mask in B, H, Q, K order
+} p;
+
+shared vec2 maxima[256];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  float absent = uintBitsToFloat(0xff800000u);
+  for (uint row = gl_WorkGroupID.x; row < p.output_size; row += gl_NumWorkGroups.x) {
+    uint query = row % p.matrix_m;
+    uint head = (row / p.matrix_m) % p.matrix_n;
+    uint batch = row / p.matrix_m / p.matrix_n;
+    uint base = p.rhs_offset + batch * p.in_strides[0] +
+        head * p.in_strides[1] + query * p.in_strides[2];
+    uint first = p.lhs_offset + row * p.reduce_size;
+    vec2 sink = vec2(absent, 0.0);
+    if (tid == 0u && p.operation != 0u) {
+      uint index = p.operation == 3u ? batch : (p.operation == 2u ? query : 0u);
+      sink = sdpa_score(0.0, LOAD(sinks.data[p.aux_offset + index * p.matrix_n + head]));
+    }
+    vec2 top = sink;
+    for (uint i = tid; i < p.reduce_size; i += 256u) {
+      float bias = LOAD(mask.data[base + i * p.in_strides[3]]);
+      top = sdpa_max(top, sdpa_score(LOAD(scores.data[first + i]), bias));
+    }
+    maxima[tid] = top;
+    barrier();
+    for (uint w = 128u; w > 0u; w >>= 1u) {
+      if (tid < w) {
+        maxima[tid] = sdpa_max(maxima[tid], maxima[tid + w]);
+      }
+      barrier();
+    }
+    top = maxima[0];
+    if (tid == 0u && p.operation != 0u) {
+      centered.data[row] = STORE(sdpa_delta(sink, top));
+    }
+    // Each invocation revisits only its own dense score elements.
+    for (uint i = tid; i < p.reduce_size; i += 256u) {
+      float bias = LOAD(mask.data[base + i * p.in_strides[3]]);
+      vec2 score = sdpa_score(LOAD(scores.data[first + i]), bias);
+      scores.data[first + i] = STORE(sdpa_delta(score, top));
+    }
+    barrier();
+  }
+}
