@@ -6,7 +6,12 @@ name: Sparse texture parity
 #   build     Hosted ARM Linux. Compiles the suite, so the lab machine only
 #             runs it, and checks that the gate refuses a software device.
 #   hardware  Self-hosted M1 Max on Linux. Runs the suite in two processes and
-#             grades both against the baseline. Runs from main only.
+#             grades both against the baseline. Runs from main only. Its check
+#             is named vulkan_sparse_texture_parity.
+#
+# Each run also writes formats.json: every VkFormat the device enables, with
+# its sparse residency support. Both jobs fail when that report is missing or
+# empty. The hardware job publishes it as the sparse-format-report artifact.
 #
 # The baseline is overlay/tests/omarchy/metal/sparse_texture_baseline.json. It
 # comes from a physical Mac: hosted macOS runners stop at MTLGPUFamilyApple5,
@@ -19,6 +24,7 @@ on:
       - 'scripts/ci/sparse_texture_parity.py'
       - 'tests/test_sparse_texture_parity.py'
       - 'overlay/tests/omarchy/sparse_texture_cases.h'
+      - 'overlay/tests/omarchy/sparse_format_*'
       - 'overlay/tests/omarchy/test_sparse_texture_parity.cpp'
       - 'overlay/tests/omarchy/test_sparse_bind.cpp'
       - 'overlay/tests/omarchy/metal/sparse_texture_baseline.*'
@@ -103,6 +109,10 @@ jobs:
             echo 'Software Vulkan stored different texels than Metal' >&2
             exit 1
           fi
+      - name: Require a format report from the suite
+        run: |
+          python3 "$RUNNER_TEMP/suite/sparse_texture_parity.py" formats \
+            --vulkan "$RUNNER_TEMP/software" --output "$RUNNER_TEMP/software-formats.json"
       - uses: actions/upload-artifact@v4
         with:
           name: sparse-texture-suite
@@ -110,6 +120,7 @@ jobs:
           if-no-files-found: error
 
   hardware:
+    name: vulkan_sparse_texture_parity
     # Never run PR code on the lab machine.
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: build
@@ -156,8 +167,17 @@ jobs:
           python3 sparse-texture-suite/sparse_texture_parity.py check \
             --baseline sparse-texture-suite/sparse_texture_baseline.json \
             --vulkan vulkan-1 --vulkan vulkan-2 > report.md || status=$?
-          cat report.md environment.md | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 sparse-texture-suite/sparse_texture_parity.py formats \
+            --vulkan vulkan-1 --vulkan vulkan-2 \
+            --output sparse-format-report.json > formats.md || status=$?
+          cat report.md environment.md formats.md | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sparse-format-report
+          path: ${{ runner.temp }}/sparse-texture/sparse-format-report.json
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -224,7 +224,13 @@ def check_samples(samples):
         block = sample.get("admission")
         if block is not None:
             require(isinstance(block, dict) and block.get("state") in ADMISSION_STATES, "invalid admission state")
-            require(type(block.get("max_agent_slots")) is int and block["max_agent_slots"] >= 1, "invalid admission ceiling")
+            ceiling, batch = block.get("max_agent_slots"), block.get("batch_size")
+            # The governor publishes the ceiling only once a batch is admitted:
+            # before the first wave both are null, and that is correct, not a cut.
+            if ceiling is None:
+                require(batch is None, "admission ceiling missing while a batch is admitted")
+            else:
+                require(type(ceiling) is int and ceiling >= 1, "invalid admission ceiling")
             multiplier = block.get("batch_size_multiplier")
             require(type(multiplier) in (int, float) and 0 < multiplier <= 1, "invalid admission multiplier")
         if previous is not None:
@@ -321,7 +327,12 @@ def check_admission_windows(receipt, samples, levels):
         require(readings, f"no admission samples in the {name} window")
         for block in readings:
             require(block["state"] == "nominal", f"throttle engagement in the {name} window")
-            require(block["max_agent_slots"] == max(LEVELS), f"admission ceiling changed in the {name} window")
+            if name != "idle":
+                # The idle window shares its end instant with the cold wave's
+                # start, so a boundary sample may already carry the admitted
+                # batch; only the timed windows must pin the full ceiling.
+                require(block.get("max_agent_slots") == max(LEVELS), f"admission ceiling changed in the {name} window")
+                require(block.get("batch_size") == max(LEVELS), f"admitted batch changed in the {name} window")
             require(block["batch_size_multiplier"] == 1.0, f"admission multiplier changed in the {name} window")
     outside = 0
     for sample in samples:
@@ -596,12 +607,23 @@ def synthetic(*, slot_rate=40.0, start_ns=30_000_000_000):
         "queueing": False,
         "queued": 0,
     }
+    # Before the cold wave nothing is admitted: the governor publishes a null
+    # ceiling, exactly what the pinned server answers during the idle window.
+    idle_admission = {
+        "state": "nominal",
+        "max_agent_slots": None,
+        "batch_size": None,
+        "prefill_batch_size": None,
+        "batch_size_multiplier": 1.0,
+        "queueing": False,
+        "queued": 0,
+    }
     samples = [
         {
             "t_ns": t,
             "c": 60.0 + 10.0 * (t - start_ns) / span,
             "fan_rpm": int(762 + 900 * max(0, t - start_ns) / span),
-            "admission": dict(admission_block),
+            "admission": dict(idle_admission if t < start_ns else admission_block),
         }
         for t in range(idle_window["start_ns"], cursor, int(SAMPLE_INTERVAL_S * 1e9))
     ]

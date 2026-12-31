@@ -282,13 +282,16 @@ TEST_CASE("the 4-way Dv-split conv + delta + norm pair returns the fused kernel'
       omarchy::ComputeKernel::GatedDeltaNormApplyBF16Sg32);
   const char* names[3] = {"normed output", "recurrent state", "conv carry-out state"};
   for (uint32_t seed : {10u, 20u, 30u}) {
+    // Exercise both shared and unshared Q/K carry-out; all four slices
+    // must still emit their own V carry-out when key heads are shared.
+    const int hk = seed == 30u ? H / 2 : H;
     for (float state_scale : {0.05f, 2.0f}) {
-      Inputs in = make_inputs(seed, state_scale, s);
-      Run want = fused(in, s, true);
+      Inputs in = make_inputs(seed, state_scale, s, hk);
+      Run want = fused(in, s, true, hk);
       const int64_t want_kernel =
           omarchy::trace::counters().last_dispatched_kernel.load();
       setenv("MLX_OMARCHY_GDN_DVSPLIT", "1", 1);
-      Run got = fused(in, s, true);
+      Run got = fused(in, s, true, hk);
       setenv("MLX_OMARCHY_GDN_DVSPLIT", "0", 1);
       const int64_t got_kernel =
           omarchy::trace::counters().last_dispatched_kernel.load();

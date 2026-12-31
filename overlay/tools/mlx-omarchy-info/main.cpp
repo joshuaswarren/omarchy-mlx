@@ -510,6 +510,15 @@ int trace_smoke(uint32_t index) {
   encoder.copy_buffer(src_buf->buffer, dst_buf->buffer, kBytes);
   encoder.synchronize();
 
+  // On a discrete GPU the smoke's buffers take the device-local route with a
+  // host shadow (device-local activations default on). The pointer captured
+  // above predates the copy, and copy_buffer marks dst device_dirty:
+  // raw_ptr() downloads the device result into the shadow, so re-fetch before
+  // checking — otherwise the comparison reads the pre-copy shadow (all
+  // zeros) and the smoke fails on every discrete card (seen on RADV GFX1201,
+  // RX 9070 eGPU: 65274 of 65536 bytes mismatched, deterministic).
+  dst_ptr = static_cast<uint8_t*>(dst.raw_ptr());
+
   int mismatches = 0;
   for (size_t i = 0; i < kBytes; ++i) {
     if (src_ptr[i] != dst_ptr[i]) {

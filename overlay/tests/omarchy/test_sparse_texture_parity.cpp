@@ -5,6 +5,8 @@
 // CommandEncoder::dispatch_texture_upload with the driver's own
 // vkQueueBindSparse, reads the image back and writes the raw texels for
 // scripts/ci/sparse_texture_parity.py to compare with the Metal baseline.
+// It also writes formats.json, the sparse residency support of every VkFormat
+// the device enables (sparse_format_report.h).
 //
 //   omarchy_sparse_texture_parity OUTPUT_DIR
 //
@@ -15,12 +17,14 @@
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/vulkan.h"
 #include "source_commit.h"
+#include "sparse_format_report.h"
 #include "sparse_texture_cases.h"
 
 #include <cstring>
 #include <exception>
 #include <filesystem>
 #include <mutex>
+#include <set>
 
 using namespace mlx::core::omarchy;
 
@@ -28,7 +32,41 @@ namespace {
 
 vk::DeviceTable real;
 VkImageCreateFlags image_flags;
+std::set<VkFormat> image_formats;
 int sparse_binds;
+
+// The backend keeps its instance and physical device private. These hooks
+// record the pair behind device(), so the format report describes the device
+// the suite ran on. Install them before the backend starts.
+PFN_vkGetInstanceProcAddr real_get_proc;
+PFN_vkCreateDevice real_create_device;
+VkInstance instance;
+VkPhysicalDevice physical_device;
+
+void record_device_handles() {
+  if (!vk::load_loader()) {
+    throw std::runtime_error("no Vulkan loader");
+  }
+  real_get_proc = vk::GetInstanceProcAddr;
+  vk::GetInstanceProcAddr = [](VkInstance i,
+                               const char* name) -> PFN_vkVoidFunction {
+    const auto fn = real_get_proc(i, name);
+    if (i) {
+      instance = i;
+    }
+    if (!fn || std::strcmp(name, "vkCreateDevice") != 0) {
+      return fn;
+    }
+    real_create_device = reinterpret_cast<PFN_vkCreateDevice>(fn);
+    const PFN_vkCreateDevice hook =
+        [](VkPhysicalDevice pd, const VkDeviceCreateInfo* info,
+           const VkAllocationCallbacks* alloc, VkDevice* out) {
+          physical_device = pd;
+          return real_create_device(pd, info, alloc, out);
+        };
+    return reinterpret_cast<PFN_vkVoidFunction>(hook);
+  };
+}
 
 void install_hooks() {
   auto& dt = vk::device_table();
@@ -36,6 +74,7 @@ void install_hooks() {
   dt.CreateImage = [](VkDevice d, const VkImageCreateInfo* info,
                       const VkAllocationCallbacks* alloc, VkImage* image) {
     image_flags = info->flags;
+    image_formats.insert(info->format);
     auto readable = *info;
     readable.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     return real.CreateImage(d, &readable, alloc, image);
@@ -153,6 +192,7 @@ std::vector<uint8_t> read_back(Device& dev, const TexturePage& page) {
 
 int run(const std::string& dir) {
   std::filesystem::create_directories(dir);
+  record_device_handles();
   if (device_count() == 0) {
     throw std::runtime_error("no supported Vulkan device");
   }
@@ -176,8 +216,12 @@ int run(const std::string& dir) {
            sparse_binds, read_back(dev, *page)});
     }
   }
+  const auto driver = caps.driver_name + " " + caps.driver_info;
+  sparse_format::write_report(
+      dir, instance, physical_device, caps.device_name, driver,
+      MLX_OMARCHY_SOURCE_COMMIT, image_formats);
   return sparse_texture::write_results(
-      dir, "vulkan", caps.device_name, caps.driver_name + " " + caps.driver_info,
+      dir, "vulkan", caps.device_name, driver,
       is_apple_driver_id(caps.driver_id), results);
 }
 

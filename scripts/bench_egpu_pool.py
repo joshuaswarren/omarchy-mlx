@@ -128,6 +128,12 @@ class Card:
         return {
             "index": self.device.index,
             "external": True,
+            # select_cards only admits inventory rows whose device_type is
+            # "discrete", so every card this harness can record is discrete.
+            # The slots gate's check_header requires the field on the recorded
+            # device block (KeyError: 'device_type' without it, G29 hardware
+            # run 2026-12-31).
+            "device_type": "discrete",
             **self.info,
             "firmware": firmware,
             "sensor": "nvidia-smi:temperature.gpu" if self.info["vendor_id"] == 0x10DE else "pci:hwmon:max",
