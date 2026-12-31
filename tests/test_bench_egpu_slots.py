@@ -10,6 +10,7 @@ import threading
 import time
 import types
 import wave
+from itertools import accumulate
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -38,6 +39,11 @@ class FakeServer:
         self.pending = 0
         self.last_arrival = 0.0
         self.cold_requests = gate.LEVELS[0]
+        # Known wave sizes make the barrier exact: a wave starts when its last request arrives,
+        # however late the client threads are scheduled. Without them it waits for quiet.
+        # `peers` are the servers of one pool: a wave starts on all of them together.
+        self.wave_sizes = None
+        self.peers = [self]
         self.served = 0
         self.lock = threading.Lock()
         self.trace = dict.fromkeys(launcher.TRACE_FIELDS, 0)
@@ -93,6 +99,7 @@ class FakeServer:
                 slot = int(re.search(r"Task (\d{2}):", tail).group(1))
                 with server.lock:
                     server.served += 1
+                    wave = sum(end < server.served for end in accumulate(server.wave_sizes or ()))
                     server.pending += 1
                     server.last_arrival = time.monotonic()
                     cached = 0 if server.served <= server.cold_requests else server.cached_warm
@@ -101,7 +108,9 @@ class FakeServer:
                 while True:
                     with server.lock:
                         quiet = time.monotonic() - server.last_arrival >= server.barrier_quiet_s
-                        if quiet or server.pending >= max(gate.LEVELS):
+                        full = server.pending >= max(gate.LEVELS)
+                        arrived = all(p.served >= sum(p.wave_sizes[: wave + 1]) for p in server.peers if p.wave_sizes)
+                        if arrived if server.wave_sizes else quiet or full:
                             server.pending = 0
                             break
                     time.sleep(0.002)

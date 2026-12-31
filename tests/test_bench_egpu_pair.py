@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BUS = "0001:05:00.0"
 
 
-def measured(*, chunk_sleeps=(0.0005, 0.001), dispatches=(7, 7)):
+def measured(*, chunk_sleeps=(0.001, 0.002), dispatches=(7, 7)):
     """Run every arm against fake servers, one fresh server per member card, and gate the result."""
     receipt = gate.synthetic()
     cards = [FakeCard([41.0]), FakeCard([43.0])]
@@ -25,13 +25,19 @@ def measured(*, chunk_sleeps=(0.0005, 0.001), dispatches=(7, 7)):
 
     @contextmanager
     def servers(members):
-        # The cold wave ends once each server has answered its own share of it.
-        cold = [4] if len(members) == 1 else gate.split(4, pair.single_rates(arms_seen())[4])
+        rates = pair.single_rates(singles) if len(members) == 2 else None
+        shares = {n: gate.split(n, rates[n]) if rates else [n] for n in gate.LEVELS}
         fakes = []
-        for member, share in zip(members, cold, strict=True):
+        for position, member in enumerate(members):
             fake = FakeServer(chunk_sleep=chunk_sleeps[member], dispatch_per_request=dispatches[member])
-            fake.cold_requests = share
-            fakes.append(fake.start())
+            fake.cold_requests = shares[gate.LEVELS[0]][position]
+            fake.wave_sizes = [fake.cold_requests]
+            for slots in gate.LEVELS:
+                fake.wave_sizes += [shares[slots][position]] * (gate.REPEATS + 1)
+            fakes.append(fake)
+        for fake in fakes:
+            fake.peers = fakes
+            fake.start()
         started.append((members, fakes))
         try:
             yield [fake.port for fake in fakes]
@@ -41,9 +47,6 @@ def measured(*, chunk_sleeps=(0.0005, 0.001), dispatches=(7, 7)):
 
     singles = []
     real = pair.measure_arm
-
-    def arms_seen():
-        return singles
 
     def recording(ports, members, shares_at, samplers, _residency):
         resident = [3000.0 if card in members else 10.0 for card in range(2)]
