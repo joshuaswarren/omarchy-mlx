@@ -35,6 +35,7 @@ from mlx_omarchy_serve.device_pool import DEVICE_INDEX_ENV
 COOLDOWN_TIMEOUT_S = 900
 # A display compositor keeps a small allocation on every render node; a model does not fit in this.
 FOREIGN_VRAM_KIB = 256 * 1024
+MIB = 1024
 
 
 # --- Exclusive cards --------------------------------------------------------------
@@ -53,23 +54,35 @@ def vram_kib(fdinfo, bus):
     return total
 
 
+def drm_clients(card, proc=Path("/proc")):
+    """{pid: KiB held on the card} for every other process with an open DRM client."""
+    held = {}
+    for path in proc.glob("[0-9]*/fdinfo/*"):
+        pid = int(path.parts[-3])
+        try:
+            # Two descriptors of one client report the same total, so keep the largest.
+            held[pid] = max(held.get(pid, 0), vram_kib(path.read_text(), card.bus))
+        except OSError:  # the process exited, or belongs to another user
+            continue
+    held.pop(os.getpid(), None)
+    return held
+
+
+def resident_mib(card, proc=Path("/proc")):
+    """Device memory in use on the card."""
+    if card.info["vendor_id"] == 0x10DE:
+        return float(card.nvidia("memory.used"))
+    return sum(drm_clients(card, proc).values()) / MIB
+
+
 def foreign_clients(card, proc=Path("/proc")):
     """Pids other than this process that hold a workload on the card."""
-    own = os.getpid()
     if card.info["vendor_id"] == 0x10DE:
         output = command("nvidia-smi", "--query-compute-apps=gpu_bus_id,pid", "--format=csv,noheader", timeout=10)
         rows = [line.split(",") for line in output.splitlines() if "," in line]
         pids = {int(pid) for bus, pid in rows if bus.strip().lower() in (card.bus, "0000" + card.bus)}
-        return sorted(pids - {own})
-    pids = set()
-    for path in proc.glob("[0-9]*/fdinfo/*"):
-        try:
-            held = vram_kib(path.read_text(), card.bus)
-        except OSError:  # the process exited, or belongs to another user
-            continue
-        if held >= FOREIGN_VRAM_KIB:
-            pids.add(int(path.parts[-3]))
-    return sorted(pids - {own})
+        return sorted(pids - {os.getpid()})
+    return sorted(pid for pid, held in drm_clients(card, proc).items() if held >= FOREIGN_VRAM_KIB)
 
 
 def require_exclusive(cards):
@@ -77,6 +90,10 @@ def require_exclusive(cards):
         pids = foreign_clients(card)
         if pids:
             raise RuntimeError(f"card {number} ({card.device.name}) is in use by {len(pids)} other process(es): {pids}")
+        # nvidia-smi lists CUDA processes; a graphics or Vulkan client shows only in the total.
+        held = resident_mib(card)
+        if held > gate.IDLE_MAX_MIB:
+            raise RuntimeError(f"card {number} ({card.device.name}) has {held:.0f} MiB in use by an unlisted process")
 
 
 def cool_down(cards, *, timeout=COOLDOWN_TIMEOUT_S, interval=5.0):
@@ -114,9 +131,13 @@ def pool_wave(ports, cards, shares):
     }
 
 
-def measure_arm(ports, cards, shares_at, samplers):
-    """Cold wave, then warm-up plus timed rounds per level, bracketed by samples of both cards."""
+def measure_arm(ports, cards, shares_at, samplers, residency):
+    """Cold wave, then warm-up plus timed rounds per level, bracketed by samples of both cards.
+
+    Residency is read once the cold wave has loaded the model: it shows which cards hold it.
+    """
     cold = pool_wave(ports, cards, shares_at(gate.LEVELS[0]))
+    resident = residency()
     levels = []
     for slots in gate.LEVELS:
         shares = shares_at(slots)
@@ -137,7 +158,7 @@ def measure_arm(ports, cards, shares_at, samplers):
                 "rounds": rounds,
             }
         )
-    return {"cards": list(cards), "cold": cold, "levels": levels}
+    return {"cards": list(cards), "resident_mib": resident, "cold": cold, "levels": levels}
 
 
 def single_rates(arms):
@@ -155,6 +176,7 @@ def measure(arm_servers, cards, samplers):
     """All arms in order. `arm_servers(members)` yields one port per member card."""
     arms = []
     for members in gate.ARMS:
+        require_exclusive(cards)
         start_c = cool_down(cards)
         if len(members) == 1:
             shares_at = lambda slots: [slots]
@@ -162,7 +184,8 @@ def measure(arm_servers, cards, samplers):
             rates = single_rates(arms)
             shares_at = lambda slots, rates=rates: gate.split(slots, rates[slots])
         with arm_servers(members) as ports:
-            arms.append({**measure_arm(ports, members, shares_at, samplers), "start_c": start_c})
+            arm = measure_arm(ports, members, shares_at, samplers, lambda: [resident_mib(c) for c in cards])
+        arms.append({**arm, "start_c": start_c})
     return arms
 
 
@@ -263,7 +286,6 @@ def benchmark(model, output):
     for sampler in samplers:
         if sampler.error:
             raise RuntimeError(f"temperature sampler stopped: {sampler.error}")
-    require_exclusive(cards)
     if discover(info) != cards:
         raise RuntimeError("GPU inventory changed during the run")
     receipt["temperature"] = {
@@ -274,7 +296,10 @@ def benchmark(model, output):
     for card, device in zip(cards, receipt["devices"], strict=True):
         device["after_c"] = card.temperature()
         reopen(card)
-        device.update(reopen=True, exclusive=True)
+        device["reopen"] = True
+    require_exclusive(cards)
+    for device in receipt["devices"]:
+        device["exclusive"] = True
     receipt["summary"] = gate.summarize(receipt)
     return receipt
 

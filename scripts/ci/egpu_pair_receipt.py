@@ -29,6 +29,13 @@ require = one.require
 SCHEMA = "egpu-pair-v1"
 ARMS = ((0,), (1,), (0, 1))
 START_MAX_C = 50.0
+# The 4-bit 4B snapshot is over 2 GiB; an idle card carries a compositor or driver allocation at most.
+MODEL_MIN_MIB = 1024
+IDLE_MAX_MIB = 512
+SERVER_FLAGS = [
+    *("--host", "127.0.0.1", "--port", "0", "--prompt-cache-size", "1"),
+    *("--decode-concurrency", str(max(LEVELS)), "--prompt-concurrency", str(max(LEVELS))),
+]
 
 
 def split(slots, rates):
@@ -78,6 +85,12 @@ def summarize_arm(arm, cards, shares_at, samples):
     for value in arm["start_c"]:
         one.check_temperature(value)
         require(value <= START_MAX_C, "arm started on a warm card")
+    require(len(arm["resident_mib"]) == 2, "missing card residency")
+    for card, held in enumerate(arm["resident_mib"]):
+        if card in cards:
+            require(held >= MODEL_MIN_MIB, "the model was not resident on a card of the arm")
+        else:
+            require(held <= IDLE_MAX_MIB, "a card outside the arm was in use")
     check_pool_wave(arm["cold"], cards, shares_at(LEVELS[0]), cold=True)
     require(tuple(level["slots"] for level in arm["levels"]) == LEVELS, f"expected slot levels {LEVELS}")
     rows = []
@@ -113,6 +126,7 @@ def check_header(receipt):
     require(len(devices) == len(temperature["samples"]) == 2, "expected two cards")
     require(len({d["pci_bus"] for d in devices}) == 2, "expected two distinct cards")
     require(len({d["index"] for d in devices}) == 2, "expected two distinct device pins")
+    require(receipt["server_argv"][3:] == SERVER_FLAGS, "server flags differ from the harness")
     require(all(d["exclusive"] is True for d in devices), "another process was resident on a card")
     samples = []
     for device, series in zip(devices, temperature["samples"], strict=True):
@@ -248,13 +262,17 @@ def synthetic(*, rates=(40.0, 20.0)):
                     "rounds": waves[1:],
                 }
             )
-        arms.append({"cards": list(cards), "start_c": [40.0, 40.0], "cold": cold, "levels": levels})
+        resident = [3000.0 if card in cards else 10.0 for card in range(2)]
+        arms.append(
+            {"cards": list(cards), "start_c": [40.0, 40.0], "resident_mib": resident, "cold": cold, "levels": levels}
+        )
     step = int(SAMPLE_INTERVAL_S * 1e9)
     devices = [{**base["device"], "index": i, "pci_bus": f"0000:0{3 + i}:00.0", "exclusive": True} for i in range(2)]
     env = {k: v for k, v in base["env"].items() if k != "MLX_OMARCHY_DEVICE_INDEX"}
     receipt = {
         **{k: base[k] for k in ("source_commit", "started_utc", "kernel", "provenance", "runtime", "mlx_lm")},
-        **{k: base[k] for k in ("server_argv", "command", "workload")},
+        **{k: base[k] for k in ("command", "workload")},
+        "server_argv": ["mlx_lm.server", "--model", "synthetic", *SERVER_FLAGS],
         "schema": SCHEMA,
         "env": env,
         "devices": devices,
@@ -280,6 +298,9 @@ def negative_controls():
         ("missing-baseline", lambda r: r["arms"].pop(1), "each card alone and the pair"),
         ("arm-order", lambda r: r["arms"].reverse(), "expected the arm for cards"),
         ("warm-start", lambda r: r["arms"][2].update(start_c=[40.0, 70.0]), "started on a warm card"),
+        ("both-servers-on-one-card", lambda r: r["arms"][2].update(resident_mib=[6000.0, 10.0]), "not resident on a card"),
+        ("busy-other-card", lambda r: r["arms"][0].update(resident_mib=[3000.0, 9000.0]), "outside the arm was in use"),
+        ("server-flags", lambda r: r["server_argv"].__setitem__(-1, "1"), "server flags differ"),
         ("idle-card", lambda r: pair_round(r)["parts"][1].update(trace_after=pair_round(r)["parts"][1]["trace_before"]), "no Vulkan compute dispatches"),
         ("one-card-pool", lambda r: pair_round(r)["parts"].pop(), "wrong card coverage"),
         ("serial-cards", lambda r: [s.update(first_ns=s["last_ns"] - 1) for s in pair_round(r)["parts"][1]["slots"]], "decode at the same time"),

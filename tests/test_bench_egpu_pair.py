@@ -45,15 +45,16 @@ def measured(*, chunk_sleeps=(0.0005, 0.001), dispatches=(7, 7)):
     def arms_seen():
         return singles
 
-    def recording(ports, members, shares_at, samplers):
-        arm = real(ports, members, shares_at, samplers)
+    def recording(ports, members, shares_at, samplers, _residency):
+        resident = [3000.0 if card in members else 10.0 for card in range(2)]
+        arm = real(ports, members, shares_at, samplers, lambda: resident)
         singles.append(arm)
         return arm
 
     for sampler in samplers:
         sampler.start()
     try:
-        with patch.object(pair, "measure_arm", recording):
+        with patch.object(pair, "measure_arm", recording), patch.object(pair, "require_exclusive"):
             receipt["arms"] = pair.measure(servers, cards, samplers)
     finally:
         for sampler in samplers:
@@ -140,6 +141,26 @@ def test_foreign_clients_matches_the_nvidia_bus_with_its_long_domain():
     card = SimpleNamespace(bus="0001:09:00.0", info={"vendor_id": 0x10DE})
     with patch.object(pair, "command", return_value="00000001:09:00.0, 4242\n00000002:01:00.0, 7"):
         assert pair.foreign_clients(card) == [4242]
+
+
+def test_exclusive_check_catches_an_nvidia_client_that_is_not_listed():
+    card = SimpleNamespace(
+        bus="0001:09:00.0", info={"vendor_id": 0x10DE}, device=SimpleNamespace(name="5060"), nvidia=lambda field: "900"
+    )
+    with patch.object(pair, "command", return_value=""), pytest.raises(RuntimeError, match="900 MiB in use"):
+        pair.require_exclusive([card])
+
+
+def test_residency_counts_a_client_once_across_its_descriptors(tmp_path):
+    fdinfo = tmp_path / "102" / "fdinfo"
+    fdinfo.mkdir(parents=True)
+    for descriptor in ("7", "8"):
+        (fdinfo / descriptor).write_text(f"drm-pdev:\t{BUS}\ndrm-total-vram0:\t3000 MiB\n")
+    assert pair.resident_mib(SimpleNamespace(bus=BUS, info={"vendor_id": 0x8086}), proc=tmp_path) == 3000
+
+
+def test_harness_and_gate_agree_on_the_server_flags():
+    assert pair.slots_bench.server_command("m")[4:] == gate.SERVER_FLAGS
 
 
 def test_cool_down_waits_then_times_out():
