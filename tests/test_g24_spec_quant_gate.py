@@ -78,11 +78,14 @@ def test_leg_step_and_body_parse():
     proc = subprocess.run(["bash", "-n", str(LEG_SCRIPT)], capture_output=True, text=True,
                           timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr
-    # Bounded payload, the egpu-pool.yml shape: jw16's idle guard terminates
-    # unsanctioned lock-holder trees within seconds (run 53027552900,
-    # exit 143 nine seconds into the benchmark).
-    assert ("flock -n -E 75 /tmp/m1-gpu.lock timeout -k 15s 30m "
-            "bash scripts/ci/g24_leg.sh bench") in run_text
+    # Sacrificial lock holder, the egpu-slots.yml pattern: jw16's idle guard
+    # SIGTERMs the process TREE of a /tmp/m1-gpu.lock holder when the GPU is
+    # idle (runs 53027552900 and 53035144365), so the lock must be held by a
+    # sibling while the benchmark tree stays outside it, and the payload must
+    # stay bounded.
+    assert "( exec 9>/tmp/m1-gpu.lock && flock -n 9 && exec sleep 4000 ) &" in run_text
+    assert "timeout -k 15s 30m bash scripts/ci/g24_leg.sh bench" in run_text
+    assert "exit 75" in run_text
 
 
 def _hold_lock(lock: Path):
@@ -102,6 +105,7 @@ def _require_flock_binary():
 def test_leg_step_exits_75_when_the_lock_is_held(tmp_path):
     """With the GPU lock held, the step must end 75 and never start the leg."""
     import os
+    import textwrap
 
     _require_flock_binary()
     lock = tmp_path / "m1-gpu.lock"
@@ -109,13 +113,31 @@ def test_leg_step_exits_75_when_the_lock_is_held(tmp_path):
     held = _hold_lock(lock)
     try:
         env = dict(os.environ,
-                   LEG_PYTHON=str(tmp_path / "no-python"),
+                   LEG_PYTHON=str(sys.executable),
                    LEG_CYCLES="1", LEG_TOKENS="6",
                    RUNNER_TEMP=str(tmp_path / "rt"))
         (tmp_path / "rt").mkdir()
-        proc = subprocess.run(
-            ["flock", "-n", "-E", "75", str(lock), "bash", str(LEG_SCRIPT)],
-            capture_output=True, text=True, timeout=90, check=False, env=env)
+        # The step's contended branch, replicated against a held lock file:
+        # the sacrificial holder must lose the flock -n race and the step must
+        # end 75 without starting the leg.
+        step = textwrap.dedent(f"""
+            set -euo pipefail
+            set +e
+            ( exec 9>{lock} && flock -n 9 && exec sleep 4000 ) &
+            holder=$!
+            sleep 1
+            if ! kill -0 "$holder" 2>/dev/null; then
+              echo "GPU lock busy; dispatch later" >&2
+              exit 75
+            fi
+            bash -c 'exit 0'
+            rc=$?
+            kill "$holder" 2>/dev/null || true
+            set -e
+            exit "$rc"
+        """)
+        proc = subprocess.run(["bash", "-c", step],
+                              capture_output=True, text=True, timeout=90, check=False, env=env)
     finally:
         held.close()
     assert proc.returncode == 75, (proc.returncode, proc.stdout, proc.stderr)
