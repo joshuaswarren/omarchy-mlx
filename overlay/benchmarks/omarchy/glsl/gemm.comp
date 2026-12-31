@@ -3,8 +3,9 @@
 
 // C[M,N] = A[M,K] * W[N,K]^T. Each 128-thread workgroup computes a
 // 64x64 tile with fp32 accumulation. FP16 inputs stay packed in uint words.
-// Shared K-pairs use padded strides to avoid bank conflicts. The host requires
-// K % 4 == 0 and dispatches ceil(N/64) by ceil(M/64).
+// Shared tiles hold fused K-pair2 words (two consecutive k-pairs per shared
+// word) with padded strides to spread banks. The host requires K % 4 == 0 and
+// dispatches ceil(N/64) by ceil(M/64).
 
 #version 450
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
@@ -17,27 +18,23 @@ layout(constant_id = 2) const uint K = 1;
 
 #ifdef FP16
 #define chunk_t uvec2
-#define pair_t uint
-vec4 unpack_chunk(chunk_t q) {
-  return vec4(unpackHalf2x16(q.x), unpackHalf2x16(q.y));
-}
-pair_t to_pair(vec2 v) {
-  return packHalf2x16(v);
-}
-vec2 from_pair(pair_t p) {
-  return unpackHalf2x16(p);
+#define pair2_t uvec2
+// FP16 pair2 words are 8 bytes, so two 32-deep tile banks stay under the
+// 32KB workgroup-shared ceiling on Apple GPUs. chunk_t is already the
+// packed pair2 word, so staging stores it directly (an unpack/repack
+// round trip would only canonicalize NaN payloads).
+#define KSTEP 32u
+vec2 from_pair2(pair2_t p, uint h) {
+  return unpackHalf2x16(p[h]);
 }
 #else
 #define chunk_t vec4
-#define pair_t vec2
-vec4 unpack_chunk(chunk_t q) {
-  return q;
-}
-pair_t to_pair(vec2 v) {
-  return v;
-}
-vec2 from_pair(pair_t p) {
-  return p;
+#define pair2_t vec4
+// FP32 pair2 words are 16 bytes; two 16-deep banks stay under the same
+// workgroup-shared ceiling.
+#define KSTEP 16u
+vec2 from_pair2(pair2_t p, uint h) {
+  return h == 0u ? p.xy : p.zw;
 }
 #endif
 
@@ -47,9 +44,11 @@ layout(set = 0, binding = 0) readonly buffer ABuf { chunk_t a[]; };
 layout(set = 0, binding = 1) readonly buffer WBuf { chunk_t w[]; };
 layout(set = 0, binding = 2) writeonly buffer CBuf { float c[]; };
 
-// +1 pad on both strides spreads warp reads across banks.
-shared pair_t sa[64][17];  // A tile, k-pairs [row][k/2]
-shared pair_t tb[16][65];  // W tile, k-pairs [k/2][col]
+// Double-buffered: tile kt+KSTEP is staged into the idle bank while tile kt
+// is still being consumed, so each K-step pays one barrier instead of two.
+// The +1 pad on sa spreads same-kq reads across banks.
+shared pair2_t sa[2][64][KSTEP / 4u + 1u];  // A tiles [buf][row][k/4]
+shared pair2_t tb[2][KSTEP / 4u][65];       // W tiles [buf][k/4][col]
 void main() {
   uint row0 = gl_WorkGroupID.y * 64u;
   uint col0 = gl_WorkGroupID.x * 64u;
@@ -60,8 +59,14 @@ void main() {
   uint warp_c = warp_i / 2u;
   uint tiwr = tiw % 8u;
   uint tiwc = tiw / 8u;
-  uint sq = t % 8u;
-  uint sr = (t / 8u) % 16u;
+  // Staging index decomposition: 128 threads cover SC chunk-columns by
+  // RSTEP row-groups; NHI passes stage all 64 rows.
+  const uint krow = K / 4u;
+  const uint SC = KSTEP / 4u;
+  const uint RSTEP = 128u / SC;
+  const uint NHI = 64u / RSTEP;
+  uint sq = t % SC;
+  uint sr = (t / SC) % RSTEP;
 
   float acc[4][8];
   for (uint i = 0u; i < 4u; ++i) {
@@ -70,50 +75,94 @@ void main() {
     }
   }
 
-  for (uint kt = 0u; kt < K; kt += 32u) {
-    uint kbase = kt / 4u;
-    uint krow = K / 4u;
-    for (uint hi = 0u; hi < 4u; ++hi) {
-      uint r = sr + 16u * hi;
-      bool inside = (row0 + r) < M && (kbase + sq + 1u) * 4u <= K;
-      vec4 v = inside
-          ? unpack_chunk(a[(row0 + r) * krow + kbase + sq])
-          : vec4(0.0);
-      sa[r][2u * sq] = to_pair(v.xy);
-      sa[r][2u * sq + 1u] = to_pair(v.zw);
-    }
-    for (uint hi = 0u; hi < 4u; ++hi) {
-      uint n = sr + 16u * hi;
-      bool inside = (col0 + n) < N && (kbase + sq + 1u) * 4u <= K;
-      vec4 v = inside
-          ? unpack_chunk(w[(col0 + n) * krow + kbase + sq])
-          : vec4(0.0);
-      tb[2u * sq][n] = to_pair(v.xy);
-      tb[2u * sq + 1u][n] = to_pair(v.zw);
-    }
-    barrier();
-    memoryBarrierShared();
+  // Staging registers: one 4-element chunk per slot, so global loads for the
+  // next K-tile issue before the current tile's compute.
+  chunk_t pa[NHI];
+  chunk_t pw[NHI];
 
-    for (uint kp = 0u; kp < 16u; ++kp) {
-      vec2 av[4];
-      av[0] = from_pair(sa[32u * warp_r + 2u * tiwr][kp]);
-      av[1] = from_pair(sa[32u * warp_r + 2u * tiwr + 1u][kp]);
-      av[2] = from_pair(sa[32u * warp_r + 16u + 2u * tiwr][kp]);
-      av[3] = from_pair(sa[32u * warp_r + 16u + 2u * tiwr + 1u][kp]);
+  for (uint hi = 0u; hi < NHI; ++hi) {
+    uint r = sr + RSTEP * hi;
+    pa[hi] = (row0 + r < M && sq < krow)
+        ? a[(row0 + r) * krow + sq]
+        : chunk_t(0);
+    uint n = sr + RSTEP * hi;
+    pw[hi] = (col0 + n < N && sq < krow)
+        ? w[(col0 + n) * krow + sq]
+        : chunk_t(0);
+  }
+  for (uint hi = 0u; hi < NHI; ++hi) {
+    uint r = sr + RSTEP * hi;
+    sa[0][r][sq] = pa[hi];
+    uint n = sr + RSTEP * hi;
+    tb[0][sq][n] = pw[hi];
+  }
+  barrier();
+
+  const uint ntiles = (K + KSTEP - 1u) / KSTEP;
+  for (uint ti = 0u; ti < ntiles; ++ti) {
+    uint cur = ti & 1u;
+    bool more = ti + 1u < ntiles;
+    if (more) {
+      uint kbase = (ti + 1u) * SC + sq;
+      bool kin = kbase < krow;
+      for (uint hi = 0u; hi < NHI; ++hi) {
+        uint r = sr + RSTEP * hi;
+        pa[hi] = (row0 + r < M && kin)
+            ? a[(row0 + r) * krow + kbase]
+            : chunk_t(0);
+        uint n = sr + RSTEP * hi;
+        pw[hi] = (col0 + n < N && kin)
+            ? w[(col0 + n) * krow + kbase]
+            : chunk_t(0);
+      }
+    }
+
+    for (uint kq = 0u; kq < SC; ++kq) {
+      pair2_t ap[4];
+      ap[0] = sa[cur][32u * warp_r + 2u * tiwr][kq];
+      ap[1] = sa[cur][32u * warp_r + 2u * tiwr + 1u][kq];
+      ap[2] = sa[cur][32u * warp_r + 16u + 2u * tiwr][kq];
+      ap[3] = sa[cur][32u * warp_r + 16u + 2u * tiwr + 1u][kq];
       uint c0 = 32u * warp_c + 2u * tiwc;
-      vec2 wv[8];
-      wv[0] = from_pair(tb[kp][c0]);
-      wv[1] = from_pair(tb[kp][c0 + 1u]);
-      wv[2] = from_pair(tb[kp][c0 + 8u]);
-      wv[3] = from_pair(tb[kp][c0 + 9u]);
-      wv[4] = from_pair(tb[kp][c0 + 16u]);
-      wv[5] = from_pair(tb[kp][c0 + 17u]);
-      wv[6] = from_pair(tb[kp][c0 + 24u]);
-      wv[7] = from_pair(tb[kp][c0 + 25u]);
-      for (uint dr = 0u; dr < 4u; ++dr) {
-        for (uint dn = 0u; dn < 8u; ++dn) {
-          acc[dr][dn] += dot(av[dr], wv[dn]);
+      pair2_t wp[8];
+      wp[0] = tb[cur][kq][c0];
+      wp[1] = tb[cur][kq][c0 + 1u];
+      wp[2] = tb[cur][kq][c0 + 8u];
+      wp[3] = tb[cur][kq][c0 + 9u];
+      wp[4] = tb[cur][kq][c0 + 16u];
+      wp[5] = tb[cur][kq][c0 + 17u];
+      wp[6] = tb[cur][kq][c0 + 24u];
+      wp[7] = tb[cur][kq][c0 + 25u];
+      for (uint h = 0u; h < 2u; ++h) {
+        vec2 av[4];
+        av[0] = from_pair2(ap[0], h);
+        av[1] = from_pair2(ap[1], h);
+        av[2] = from_pair2(ap[2], h);
+        av[3] = from_pair2(ap[3], h);
+        vec2 wv[8];
+        wv[0] = from_pair2(wp[0], h);
+        wv[1] = from_pair2(wp[1], h);
+        wv[2] = from_pair2(wp[2], h);
+        wv[3] = from_pair2(wp[3], h);
+        wv[4] = from_pair2(wp[4], h);
+        wv[5] = from_pair2(wp[5], h);
+        wv[6] = from_pair2(wp[6], h);
+        wv[7] = from_pair2(wp[7], h);
+        for (uint dr = 0u; dr < 4u; ++dr) {
+          for (uint dn = 0u; dn < 8u; ++dn) {
+            acc[dr][dn] += dot(av[dr], wv[dn]);
+          }
         }
+      }
+    }
+
+    if (more) {
+      uint nxt = 1u - cur;
+      for (uint hi = 0u; hi < NHI; ++hi) {
+        uint r = sr + RSTEP * hi;
+        sa[nxt][r][sq] = pa[hi];
+        uint n = sr + RSTEP * hi;
+        tb[nxt][sq][n] = pw[hi];
       }
     }
     barrier();

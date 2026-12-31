@@ -1,0 +1,1 @@
+20	lane=cez-g25 class=validation engine=gpu dev=b60 cez G25 MoE expert placement mechanism leg 12Lx128E held until B60 memory free	/home/<user>/scratch/g25/leg-card.log	preflight: bash /home/<user>/scratch/g25/preflight_card.sh ;; bash /home/<user>/scratch/g25/run_leg.sh card

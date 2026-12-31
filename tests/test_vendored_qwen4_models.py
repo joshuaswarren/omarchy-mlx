@@ -27,6 +27,7 @@ import subprocess
 import sys
 import types
 import unittest
+from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 INSTALLER = REPO / "scripts" / "install-vendored-mlx-lm-models.sh"
@@ -238,18 +239,11 @@ class ImportGraphAndConfig(unittest.TestCase):
     """The landed files import as a package graph with mlx stubbed."""
 
     def setUp(self):
-        self._added = []
-        self.addCleanup(self._unload)
-
-    def _unload(self):
-        for name in self._added:
-            sys.modules.pop(name, None)
-
-    def _track(self, *names):
-        self._added.extend(names)
+        # Restore any loaded native mlx.core instead of forcing a second import.
+        self.enterContext(mock.patch.dict(sys.modules))
+        _stub_mlx_and_mlx_lm()
 
     def test_shim_resolves_and_parses_outer_config(self):
-        _stub_mlx_and_mlx_lm()
         import dataclasses
 
         base = sys.modules["mlx_lm.models.base"]
@@ -261,24 +255,16 @@ class ImportGraphAndConfig(unittest.TestCase):
                 return cls(**{k: v for k, v in args.items() if k in fields})
 
         base.BaseModelArgs = BaseModelArgs
-        self._track(
-            "mlx", "mlx.core", "mlx.nn", "mlx.fast", "mlx_lm", "mlx_lm.models",
-            "mlx_lm.models.base", "mlx_lm.models.cache", "mlx_lm.models.switch_layers",
-            "mlx_lm.models.gated_delta",
-        )
 
         _load_as("mlx_lm.models.qwen4_exp", VENDOR_MODELS / "qwen4_exp", is_pkg=True)
-        self._track("mlx_lm.models.qwen4_exp")
         for mod in ("config", "checkpoint", "_sparse_attention", "layers", "model"):
             _load_as(
                 f"mlx_lm.models.qwen4_exp.{mod}",
                 VENDOR_MODELS / "qwen4_exp" / f"{mod}.py",
                 is_pkg=False,
             )
-            self._track(f"mlx_lm.models.qwen4_exp.{mod}")
 
         shim = _load_as("mlx_lm.models.qwen4_moe", VENDOR_MODELS / "qwen4_moe", is_pkg=True)
-        self._track("mlx_lm.models.qwen4_moe")
 
         model_mod = sys.modules["mlx_lm.models.qwen4_exp.model"]
         self.assertIs(shim.Model, model_mod.Model)
@@ -293,20 +279,12 @@ class ImportGraphAndConfig(unittest.TestCase):
         # mlx-community/Qwen4-35B-A3B-4bit stores its 333 vision weights as
         # model.vision_tower.*; any key sanitize keeps fails mlx_lm.load's strict
         # load with "Received ... parameters not in model".
-        _stub_mlx_and_mlx_lm()
-        self._track(
-            "mlx", "mlx.core", "mlx.nn", "mlx.fast", "mlx_lm", "mlx_lm.models",
-            "mlx_lm.models.base", "mlx_lm.models.cache", "mlx_lm.models.switch_layers",
-            "mlx_lm.models.gated_delta",
-        )
         _load_as("mlx_lm.models.qwen4_exp", VENDOR_MODELS / "qwen4_exp", is_pkg=True)
-        self._track("mlx_lm.models.qwen4_exp")
         checkpoint = _load_as(
             "mlx_lm.models.qwen4_exp.checkpoint",
             VENDOR_MODELS / "qwen4_exp" / "checkpoint.py",
             is_pkg=False,
         )
-        self._track("mlx_lm.models.qwen4_exp.checkpoint")
 
         text = ["model.embed_tokens.weight", "model.layers.0.self_attn.q_proj.weight"]
         vision = [
