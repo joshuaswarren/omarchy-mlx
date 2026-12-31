@@ -30,6 +30,9 @@ class FakeCard:
             return self.hot
         return self.cool
 
+    def fan_rpm(self):
+        return None
+
 
 @pytest.fixture
 def pool(monkeypatch):
@@ -95,12 +98,13 @@ def test_card_hot_during_the_cold_wave_trips_before_the_soak(pool):
     assert receipt_from(records)["summary"]["verdict"] == "over_ceiling"
 
 
-def test_lost_sensor_ends_the_run_instead_of_passing(pool):
+@pytest.mark.parametrize("error", [RuntimeError, AttributeError])
+def test_lost_sensor_ends_the_run_instead_of_passing(pool, error):
     card = FakeCard()
 
     def temperature():
         if time.monotonic() - card.born > 0.5:
-            raise RuntimeError("sensor vanished")
+            raise error("sensor vanished")
         return 60.0
 
     card.temperature = temperature
