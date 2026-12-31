@@ -505,8 +505,6 @@ def benchmark(model, output):
     if sampler_error:
         raise RuntimeError(f"temperature sampler stopped: {sampler_error}")
     receipt["server_log_sha256"] = mlx_provenance.sha256_file(server_log)
-    receipt["cold"] = cold
-    receipt["levels"] = levels
     receipt["temperature"] = {
         "sensor": device["sensor"],
         "sample_interval_s": SAMPLE_INTERVAL_S,
@@ -525,6 +523,11 @@ def benchmark(model, output):
             "engagement_ns": engagement_ns,
             "note": "ceiling not held: the governor's sustained cut landed mid-run; only windows that ended before the engagement are reported",
         }
+    # Assigned after the trim so the receipt always carries exactly the
+    # windows the gate validates: trimmed at the engagement instant, or the
+    # full windows when the ceiling held.
+    receipt["cold"] = cold
+    receipt["levels"] = levels
     windows = {
         "idle": (idle["start_ns"], idle["end_ns"]),
         "cold": (cold["start_ns"], cold["end_ns"]),
