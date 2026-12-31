@@ -296,7 +296,9 @@ int main() {
     return 47;
   }
   if (sdpa_causal_flash_out_extent_admitted(-1, 32, 64, 128) ||
-      sdpa_causal_flash_out_extent_admitted(1, 32, -64, 128)) {
+      sdpa_causal_flash_out_extent_admitted(1, -32, 64, 128) ||
+      sdpa_causal_flash_out_extent_admitted(1, 32, -64, 128) ||
+      sdpa_causal_flash_out_extent_admitted(1, 32, 64, -128)) {
     return 48;
   }
 
