@@ -43,9 +43,11 @@ def check_device(receipt, device):
     """Hold one card to the single-card slot contract; return its temperature samples."""
     view = {
         **receipt,
-        "schema": slots_gate.SCHEMA,
+        # v1: a soak records no idle window, fan, admission or acoustic evidence, which v2 requires.
+        "schema": "egpu-slots-v1",
         "env": {**receipt["env"], "MLX_OMARCHY_DEVICE_INDEX": str(device["index"])},
         "workload": {**receipt["workload"], "levels": list(slots_gate.LEVELS)},
+        "levels": [{"slots": slots} for slots in slots_gate.LEVELS],
         # Reopen is judged in check_load: a card that overheated must still get its peak reported.
         "device": {**device, "reopen": True},
         "temperature": device["temperature"],

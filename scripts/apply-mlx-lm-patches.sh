@@ -104,6 +104,7 @@ SERIES_PATCHES=(
   mlx-lm-server-skip-logprob-read.patch
   mlx-lm-batch-decode-history.patch
   mlx-lm-server-cache-sampler.patch
+  mlx-lm-top-logprob-readback.patch
   mlx-lm-generation-failure.patch
   mlx-lm-exact-prompt.patch
   mlx-lm-release-finished.patch
@@ -375,6 +376,7 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   # sampler graphs per token, and skip tokenizer.encode("\n") on non-XTC
   # requests. Kill switch: MLX_OMARCHY_SERVER_CACHE_SAMPLER=0. 0.32 series only.
   apply mlx-lm-server-cache-sampler.patch
+  apply mlx-lm-top-logprob-readback.patch
 else
   # The 0.31.3 port: the same request-level gate on the pinned batched path.
   apply mlx-lm-server-skip-logprob-read.patch
