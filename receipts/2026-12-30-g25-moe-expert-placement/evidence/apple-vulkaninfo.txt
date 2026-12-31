@@ -1,0 +1,15 @@
+	deviceType        = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+	deviceName        = Apple M1 Max (G13C C0)
+	driverInfo                                           = Mesa 26.3.0-devel, Borealis, derived from Honeykrisp
+memoryHeaps: count = 1
+		size   = 33432797184 (0x7c8c00000) (31.14 GiB)
+			MEMORY_HEAP_DEVICE_LOCAL_BIT
+		propertyFlags = 0x000f: count = 4
+			MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+			MEMORY_PROPERTY_HOST_VISIBLE_BIT
+			MEMORY_PROPERTY_HOST_COHERENT_BIT
+			MEMORY_PROPERTY_HOST_CACHED_BIT
+		propertyFlags = 0x0007: count = 3
+			MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+			MEMORY_PROPERTY_HOST_VISIBLE_BIT
+			MEMORY_PROPERTY_HOST_COHERENT_BIT

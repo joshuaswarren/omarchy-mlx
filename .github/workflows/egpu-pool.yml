@@ -1,0 +1,66 @@
+name: eGPU pool scaling
+
+on:
+  pull_request:
+    paths: &pool-paths
+      - '.github/workflows/egpu-pool.yml'
+      - 'scripts/bench_egpu_pool.py'
+      - 'scripts/ci/egpu_pool_receipt.py'
+      - 'scripts/bench_decode.py'
+      - 'scripts/mlx_provenance.py'
+      - 'scripts/ab_dispatch_census.py'
+      - 'scripts/caps_sim_guard.py'
+      - 'serve/mlx_omarchy_serve/device_pool.py'
+      - 'tests/test_bench_egpu_pool.py'
+      - 'tests/test_device_pool.py'
+  push:
+    paths: *pool-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pytest
+      - run: python -m pytest -q tests/test_device_pool.py tests/test_bench_egpu_pool.py
+
+  hardware:
+    # Never run PR code on the lab machine. Only a complete measured matrix is an artifact.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: contracts
+    runs-on: [self-hosted, linux, omarchy-egpu-pool]
+    timeout-minutes: 35
+    concurrency:
+      group: egpu-pool-hardware
+      cancel-in-progress: false
+    env:
+      MLX_OMARCHY_ALLOW_NON_APPLE: '1'
+      EGPU_POOL_RECEIPT: ${{ github.workspace }}/egpu-pool.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Measure on one reserved, quiescent host
+        run: |
+          set -euo pipefail
+          : "${EGPU_POOL_MODEL:?Configure a local snapshot on the runner}"
+          : "${VK_DRIVER_FILES:?Configure the external Vulkan ICDs on the runner}"
+          flock -n /tmp/m1-gpu.lock timeout -k 15s 30m \
+            python3 scripts/bench_egpu_pool.py --model "$EGPU_POOL_MODEL" --output "$EGPU_POOL_RECEIPT"
+      - name: Recompute throughput, overlap and scaling from raw rounds
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/egpu_pool_receipt.py "$EGPU_POOL_RECEIPT" | tee "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: egpu-pool-${{ github.run_id }}-${{ github.run_attempt }}
+          path: egpu-pool.json
+          if-no-files-found: error

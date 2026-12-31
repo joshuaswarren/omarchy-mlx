@@ -1,0 +1,111 @@
+{
+  "schema": "coreglass/spec-pack/v1",
+  "pack": "numerics",
+  "title": "Bit parity, ULP tolerances and rounding contracts",
+  "invariants": [
+    {
+      "id": "NUM-BIT-DETERMINISM",
+      "kind": "ulp",
+      "statement": "Every captured run of one input has the same stored bits in its dtype. A NaN equals a NaN. +0 and -0 differ.",
+      "prov": "policy",
+      "source": "coreglass/gate.py, check 3 (determinism)",
+      "dtypes": ["f32", "f16", "bf16"],
+      "max_ulp": 0,
+      "bitwise": true
+    },
+    {
+      "id": "NUM-ULP-ACCURACY",
+      "kind": "ulp",
+      "statement": "A candidate output is within 1 ULP of its reference in the stored dtype. A NaN against a number, and an infinity against anything else, is out of bound at any tolerance.",
+      "prov": "policy",
+      "source": "coreglass/gate.py, check 2 (accuracy); tolerance_ulp when the case gives none",
+      "dtypes": ["f32", "f16", "bf16"],
+      "max_ulp": 1,
+      "code": {"coreglass.gate:DEFAULT_TOLERANCE_ULP": "@max_ulp"}
+    },
+    {
+      "id": "NUM-ULP-BATCH",
+      "kind": "ulp",
+      "statement": "The output of a request that runs alone is within 1 ULP of its row in a batch.",
+      "prov": "policy",
+      "source": "coreglass/gate.py, check 5 (batch); tolerance_ulp when the case gives none",
+      "dtypes": ["f32", "f16", "bf16"],
+      "max_ulp": 1,
+      "code": {"coreglass.gate:DEFAULT_TOLERANCE_ULP": "@max_ulp"}
+    },
+    {
+      "id": "NUM-KL-TOP-K",
+      "kind": "limits",
+      "statement": "The forward KL of a candidate from its BF16 reference, over the 20 most likely tokens of each row, is at most 0.01 nats.",
+      "prov": "policy",
+      "source": "coreglass/gate.py, check 4 (kl)",
+      "metrics": {"kl_nats": {"min": 0, "max": 0.01}, "top_k": {"min": 20, "max": 20}},
+      "code": {
+        "coreglass.gate:DEFAULT_KL_MAX": "@metrics.kl_nats.max",
+        "coreglass.gate:DEFAULT_KL_TOP_K": "@metrics.top_k.max"
+      }
+    },
+    {
+      "id": "RND-F16-NEAREST-EVEN",
+      "kind": "rounding",
+      "statement": "A number stored as fp16 is the nearest fp16 number. A number in the middle of two goes to the one with an even last bit. From 65520 up it is an infinity.",
+      "prov": "documented",
+      "source": "IEEE 754-2019, binary16, roundTiesToEven; the reference that coreglass/gate.py and coreglass/ane_binary_point.py round to",
+      "format": "f16",
+      "mode": "nearest-even",
+      "vectors": [
+        {"input": "0x1.002p+0", "bits": "0x3c00"},
+        {"input": "0x1.0020000000001p+0", "bits": "0x3c01"},
+        {"input": "0x1.006p+0", "bits": "0x3c02"},
+        {"input": "-0x1.006p+0", "bits": "0xbc02"},
+        {"input": "0x1.ffdffffffffffp+15", "bits": "0x7bff"},
+        {"input": "0x1.ffep+15", "bits": "0x7c00"},
+        {"input": "0x1p-25", "bits": "0x0000"},
+        {"input": "-0x1p-25", "bits": "0x8000"},
+        {"input": "0x1.0000000000001p-25", "bits": "0x0001"},
+        {"input": "0x1.8p-24", "bits": "0x0002"}
+      ]
+    },
+    {
+      "id": "RND-F32-NEAREST-EVEN",
+      "kind": "rounding",
+      "statement": "A number stored as fp32 is the nearest fp32 number. A number in the middle of two goes to the one with an even last bit.",
+      "prov": "documented",
+      "source": "IEEE 754-2019, binary32, roundTiesToEven",
+      "format": "f32",
+      "mode": "nearest-even",
+      "vectors": [
+        {"input": "0x1.000001p+0", "bits": "0x3f800000"},
+        {"input": "0x1.000003p+0", "bits": "0x3f800002"},
+        {"input": "0x1.000001p+24", "bits": "0x4b800000"},
+        {"input": "0x1p-150", "bits": "0x00000000"},
+        {"input": "0x1.8p-149", "bits": "0x00000002"}
+      ]
+    },
+    {
+      "id": "RND-BF16-LOW-BITS-CLEAR",
+      "kind": "representable",
+      "statement": "A bf16 number is an fp32 number whose low 16 bits are clear.",
+      "prov": "documented",
+      "source": "coreglass/gate.py, _bits",
+      "format": "bf16"
+    },
+    {
+      "id": "RND-ANE-ACCUMULATOR",
+      "kind": "fixed-point",
+      "statement": "The Neural Engine adds the products of a matmul output in a fixed-point accumulator with B fractional bits, B from 4 to 31. It counts in steps of 2^-B, and a sum that reaches 2^(31-B) overflows. A product of two fp16 numbers is a whole number of 2^-48.",
+      "prov": "modeled",
+      "source": "coreglass/ane_binary_point.py: documented by ane-native for an M4, measured on an M1 under Linux (tests/fixtures/ane/binary-point-m1.json)",
+      "notes": "How a product between two steps is rounded is not documented. This invariant bounds B and the sum. It does not say which neighbour a product goes to.",
+      "b_min": 4,
+      "b_max": 31,
+      "overflow_exponent": 31,
+      "product_unit_exponent": 48,
+      "code": {
+        "coreglass.ane_binary_point:B_MIN": "@b_min",
+        "coreglass.ane_binary_point:B_MAX": "@b_max",
+        "coreglass.ane_binary_point:_UNIT": "@product_unit_exponent"
+      }
+    }
+  ]
+}

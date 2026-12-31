@@ -126,9 +126,13 @@ def _is_soc(*names: str | None) -> bool:
     return any(hint in n.lower() for n in names if n for hint in SOC_SENSOR_HINTS)
 
 
+def _temperature_label(channel: Path) -> str | None:
+    return _read(channel.with_name(channel.name.replace("_input", "_label")))
+
+
 def read_sample(root: Path = HWMON_ROOT) -> ThermalSample:
     """Hottest SoC sensor and the fastest fan under the hwmon root."""
-    hottest: tuple[float, str] | None = None
+    hottest: tuple[float, str, Path, str | None] | None = None
     fan_rpm: int | None = None
     try:
         devices = sorted(root.glob("hwmon*"))
@@ -138,22 +142,27 @@ def read_sample(root: Path = HWMON_ROOT) -> ThermalSample:
         name = _read(dev / "name") or dev.name
         device_is_soc = _is_soc(name)
         for channel in sorted(dev.glob("temp*_input")):
+            # The request loop waits for these reads. Only mixed devices need labels to select channels.
+            label = None
+            if not device_is_soc:
+                label = _temperature_label(channel)
+                if not _is_soc(label):
+                    continue
             raw = _read(channel)
             if raw is None or not raw.lstrip("-").isdigit():
                 continue
-            label = _read(channel.with_name(channel.name.replace("_input", "_label")))
-            if not device_is_soc and not _is_soc(label):
-                continue
             temp_c = int(raw) / 1000.0
             if hottest is None or temp_c > hottest[0]:
-                hottest = (temp_c, f"hwmon:{name}:{label or channel.stem}")
+                hottest = (temp_c, name, channel, label)
         for channel in dev.glob("fan*_input"):
             raw = _read(channel)
             if raw is not None and raw.isdigit():
                 fan_rpm = max(fan_rpm or 0, int(raw))
     if hottest is None:
         return ThermalSample(0.0, None, "no soc sensor", fan_rpm)
-    return ThermalSample(round(pressure(hottest[0]), 3), hottest[0], hottest[1], fan_rpm)
+    temp_c, name, channel, label = hottest
+    sensor = label or _temperature_label(channel) or channel.stem
+    return ThermalSample(round(pressure(temp_c), 3), temp_c, f"hwmon:{name}:{sensor}", fan_rpm)
 
 
 def half_step(step: int) -> int:

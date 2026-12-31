@@ -309,6 +309,13 @@ void main() {
   }
   float row_max = s_tree[0];
   barrier();
+#ifdef SDPA_MASK
+  // No visible keys: skip the exponentials and the value scan, leaving
+  // the accumulator at zero just as in the composed attention route.
+  if (row_max == uintBitsToFloat(0xff800000u)) {
+    key_end = 0u;
+  }
+#endif
 
   // Denominator: strided sequential exp-sum per lane, then the tree.
   if (thread < 256u) {

@@ -1,0 +1,125 @@
+{
+  "schema": "sparse-texture-parity-v1",
+  "backend": "metal",
+  "device": "Apple M1 Ultra",
+  "driver": "macOS Version 26.6.2 (Build 25G83)",
+  "apple_gpu": true,
+  "cases": [
+    {
+      "name": "dense-1x1",
+      "sparse_image": false,
+      "sparse_binds": 0,
+      "texels": 1,
+      "sha256": "0a2c6ea0370d1d49c411a6e2396695fcd4eab03d96e9e7a8a3ec1ec312d9ab38"
+    },
+    {
+      "name": "dense-3x1",
+      "sparse_image": false,
+      "sparse_binds": 0,
+      "texels": 3,
+      "sha256": "d8b7f13ae33f1219e115d292fddd13d8112ad19c3704f5f3fc4c2156f6daa02b"
+    },
+    {
+      "name": "dense-127x129",
+      "sparse_image": false,
+      "sparse_binds": 0,
+      "texels": 16383,
+      "sha256": "459b32b847900e687d21b6f422ff254c836be709acc07071067e1cdd7effa58a"
+    },
+    {
+      "name": "dense-128x128",
+      "sparse_image": false,
+      "sparse_binds": 0,
+      "texels": 16384,
+      "sha256": "8d2e2d953e2780649742a6ee7b726a86bc707c14289796cf3069d52edb850c48"
+    },
+    {
+      "name": "dense-257x255",
+      "sparse_image": false,
+      "sparse_binds": 0,
+      "texels": 65535,
+      "sha256": "5e4b5599b26602a66efa9e06e8f0340ed8c8d144abf28527a67bc23c7dfa890c"
+    },
+    {
+      "name": "dense-1024x1024",
+      "sparse_image": false,
+      "sparse_binds": 0,
+      "texels": 1048576,
+      "sha256": "c1d7580382d65b80f1c8ba1a08d9f474a179f154a0b476736a79e8c4d57a3b2f"
+    },
+    {
+      "name": "dense-16384x64",
+      "sparse_image": false,
+      "sparse_binds": 0,
+      "texels": 1048576,
+      "sha256": "4bb45884dce17482e328b0edcc3b64d04ca4db009adfb40758e24860a9203523"
+    },
+    {
+      "name": "dense-2048x2048",
+      "sparse_image": false,
+      "sparse_binds": 0,
+      "texels": 4194304,
+      "sha256": "de26093bcf5a0cd024d7a0e3854955bdfe46bc3f6e2d1d6b33be51c2c4b10156"
+    },
+    {
+      "name": "sparse-1x1",
+      "sparse_image": true,
+      "sparse_binds": 1,
+      "texels": 1,
+      "sha256": "0a2c6ea0370d1d49c411a6e2396695fcd4eab03d96e9e7a8a3ec1ec312d9ab38"
+    },
+    {
+      "name": "sparse-3x1",
+      "sparse_image": true,
+      "sparse_binds": 1,
+      "texels": 3,
+      "sha256": "d8b7f13ae33f1219e115d292fddd13d8112ad19c3704f5f3fc4c2156f6daa02b"
+    },
+    {
+      "name": "sparse-127x129",
+      "sparse_image": true,
+      "sparse_binds": 1,
+      "texels": 16383,
+      "sha256": "459b32b847900e687d21b6f422ff254c836be709acc07071067e1cdd7effa58a"
+    },
+    {
+      "name": "sparse-128x128",
+      "sparse_image": true,
+      "sparse_binds": 1,
+      "texels": 16384,
+      "sha256": "8d2e2d953e2780649742a6ee7b726a86bc707c14289796cf3069d52edb850c48"
+    },
+    {
+      "name": "sparse-257x255",
+      "sparse_image": true,
+      "sparse_binds": 1,
+      "texels": 65535,
+      "sha256": "5e4b5599b26602a66efa9e06e8f0340ed8c8d144abf28527a67bc23c7dfa890c"
+    },
+    {
+      "name": "sparse-1024x1024",
+      "sparse_image": true,
+      "sparse_binds": 1,
+      "texels": 1048576,
+      "sha256": "c1d7580382d65b80f1c8ba1a08d9f474a179f154a0b476736a79e8c4d57a3b2f"
+    },
+    {
+      "name": "sparse-16384x64",
+      "sparse_image": true,
+      "sparse_binds": 1,
+      "texels": 1048576,
+      "sha256": "4bb45884dce17482e328b0edcc3b64d04ca4db009adfb40758e24860a9203523"
+    },
+    {
+      "name": "sparse-2048x2048",
+      "sparse_image": true,
+      "sparse_binds": 1,
+      "texels": 4194304,
+      "sha256": "de26093bcf5a0cd024d7a0e3854955bdfe46bc3f6e2d1d6b33be51c2c4b10156"
+    }
+  ],
+  "sources": {
+    "sparse_texture_cases.h": "a48db26e4936f2fc0ff5e08c12c6bd8c75b552832c1ed8375f60ff7dfa9cf36d",
+    "metal/sparse_texture_baseline.mm": "2a042020f21324e7848c9a249dabfc5f596e5f3576f7f2dc6ddb2099ae0c8eb8"
+  }
+}
