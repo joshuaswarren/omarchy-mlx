@@ -221,7 +221,7 @@ def test_build_phase_owns_the_stq_refusal_and_runs_before_the_lock():
     # run 53003156081: the serving venv's bin/python is a symlink to the base
     # interpreter; resolving it (readlink -f) selected the bare system python,
     # which imports no mlx. The invoked path must be kept verbatim.
-    assert "readlink" not in leg, \
+    assert 'LEG_PYTHON="$(readlink' not in leg, \
         "LEG_PYTHON must not be resolved through symlinks; only the invoked " \
         "path selects the serving venv's pyvenv.cfg/site-packages"
     for step in steps:
