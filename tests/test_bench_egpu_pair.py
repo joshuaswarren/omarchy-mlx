@@ -1,0 +1,187 @@
+"""Two-eGPU slot benchmark and receipt contracts. Every input here is a fixture, never a hardware result."""
+
+import os
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from scripts import bench_egpu_pair as pair
+from scripts.ci import egpu_pair_receipt as gate
+from tests.test_bench_egpu_slots import FakeCard, FakeServer
+
+ROOT = Path(__file__).resolve().parents[1]
+BUS = "0001:05:00.0"
+
+
+def measured(*, chunk_sleeps=(0.0005, 0.001), dispatches=(7, 7)):
+    """Run every arm against fake servers, one fresh server per member card, and gate the result."""
+    receipt = gate.synthetic()
+    cards = [FakeCard([41.0]), FakeCard([43.0])]
+    samplers = [pair.slots_bench.Sampler(card) for card in cards]
+    started = []
+
+    @contextmanager
+    def servers(members):
+        # The cold wave ends once each server has answered its own share of it.
+        cold = [4] if len(members) == 1 else gate.split(4, pair.single_rates(arms_seen())[4])
+        fakes = []
+        for member, share in zip(members, cold, strict=True):
+            fake = FakeServer(chunk_sleep=chunk_sleeps[member], dispatch_per_request=dispatches[member])
+            fake.cold_requests = share
+            fakes.append(fake.start())
+        started.append((members, fakes))
+        try:
+            yield [fake.port for fake in fakes]
+        finally:
+            for fake in fakes:
+                fake.stop()
+
+    singles = []
+    real = pair.measure_arm
+
+    def arms_seen():
+        return singles
+
+    def recording(ports, members, shares_at, samplers):
+        arm = real(ports, members, shares_at, samplers)
+        singles.append(arm)
+        return arm
+
+    for sampler in samplers:
+        sampler.start()
+    try:
+        with patch.object(pair, "measure_arm", recording):
+            receipt["arms"] = pair.measure(servers, cards, samplers)
+    finally:
+        for sampler in samplers:
+            sampler.stop.set()
+            sampler.join()
+    receipt["temperature"]["samples"] = [sorted(s.samples, key=lambda r: r["t_ns"]) for s in samplers]
+    receipt["summary"] = gate.summarize(receipt)
+    return receipt, started
+
+
+def test_every_arm_and_level_reaches_a_gated_report():
+    receipt, started = measured()
+    assert [members for members, _ in started] == [(0,), (1,), (0, 1)]
+    summary = receipt["summary"]
+    assert [row["slots"] for row in summary["pair"]] == [4, 8, 16]
+    for row in summary["pair"]:
+        assert sum(row["shares"]) == row["slots"] and min(row["shares"]) >= 1
+        assert row["compute_dispatches"] == [[7 * share for share in row["shares"]]] * gate.REPEATS
+        assert row["peak_c"] == [41.0, 43.0]
+    text = gate.report(receipt)
+    assert text.startswith("## Agent slots on two pooled eGPUs") and "41.0 / 43.0" in text
+
+
+def test_a_pooled_wave_reaches_both_servers_with_distinct_slots():
+    receipt, _ = measured()
+    parts = receipt["arms"][2]["levels"][2]["rounds"][0]["parts"]
+    ids = [[s["slot"] for s in part["slots"]] for part in parts]
+    assert sorted(ids[0] + ids[1]) == list(range(16)) and ids[0] and ids[1]
+
+
+def test_a_card_that_never_dispatched_fails_the_run():
+    with pytest.raises(ValueError, match="no Vulkan compute dispatches"):
+        measured(dispatches=(7, 0))
+
+
+@pytest.mark.parametrize(
+    ("slots", "rates", "shares"),
+    [(4, [1, 1], [2, 2]), (16, [300, 100], [12, 4]), (8, [100, 300], [2, 6]), (4, [1000, 1], [3, 1]), (4, [1, 1000], [1, 3])],
+)
+def test_split_follows_the_rates_and_never_idles_a_card(slots, rates, shares):
+    assert gate.split(slots, rates) == shares
+
+
+def test_scaling_is_against_the_faster_single_card():
+    summary = gate.synthetic(rates=(40.0, 20.0))["summary"]
+    for row, first, second in zip(summary["scaling"], *summary["singles"], strict=True):
+        assert row["best_single_card"] == 0
+        assert row["scaling"] == row["pair_tok_s"] / max(first["aggregate_tok_s"], second["aggregate_tok_s"])
+
+
+def test_a_pool_that_does_not_scale_is_reported_as_such():
+    # Constant per-slot rates: the pooled wave waits for the slow card, so it cannot beat card 0.
+    receipt = gate.synthetic(rates=(40.0, 20.0))
+    assert receipt["summary"]["scales_at_every_level"] is False
+    assert "does **not** beat" in gate.report(receipt)
+
+
+def test_negative_controls_reject_every_planted_defect():
+    assert gate.negative_controls() == []
+
+
+# --- Exclusive, cool cards ----------------------------------------------------------
+
+
+def test_vram_counts_only_the_named_card():
+    info = f"drm-driver:\txe\ndrm-pdev:\t{BUS}\ndrm-total-vram0:\t17 MiB\ndrm-total-gtt:\t900 MiB\n"
+    assert pair.vram_kib(info, BUS) == 17 * 1024
+    assert pair.vram_kib(info, "0001:09:00.0") == 0
+    assert pair.vram_kib("pos:\t0\nflags:\t02\n", BUS) == 0
+
+
+def test_foreign_clients_flags_a_resident_model_but_not_a_compositor(tmp_path):
+    for pid, held in ((101, "12 MiB"), (102, "17000 MiB"), (os.getpid(), "9000 MiB")):
+        path = tmp_path / str(pid) / "fdinfo"
+        path.mkdir(parents=True)
+        (path / "7").write_text(f"drm-pdev:\t{BUS}\ndrm-total-vram0:\t{held}\n")
+    card = SimpleNamespace(bus=BUS, info={"vendor_id": 0x8086}, device=SimpleNamespace(name="B60"))
+    assert pair.foreign_clients(card, proc=tmp_path) == [102]
+    with patch.object(pair, "foreign_clients", return_value=[102]), pytest.raises(RuntimeError, match="in use by 1 other"):
+        pair.require_exclusive([card])
+
+
+def test_foreign_clients_matches_the_nvidia_bus_with_its_long_domain():
+    card = SimpleNamespace(bus="0001:09:00.0", info={"vendor_id": 0x10DE})
+    with patch.object(pair, "command", return_value="00000001:09:00.0, 4242\n00000002:01:00.0, 7"):
+        assert pair.foreign_clients(card) == [4242]
+
+
+def test_cool_down_waits_then_times_out():
+    assert pair.cool_down([FakeCard([70.0, 45.0]), FakeCard([40.0])], interval=0) == [45.0, 40.0]
+    with pytest.raises(TimeoutError, match="did not cool"):
+        pair.cool_down([FakeCard([70.0])], timeout=0, interval=0)
+
+
+# --- Server ownership ---------------------------------------------------------------
+
+
+def test_each_server_is_pinned_to_its_own_card_and_stopped(tmp_path):
+    seen, stopped = [], []
+    cards = [SimpleNamespace(device=SimpleNamespace(index=i)) for i in (3, 5)]
+
+    def popen(argv, **kwargs):
+        seen.append(kwargs["env"][pair.DEVICE_INDEX_ENV])
+        return SimpleNamespace(pid=len(seen))
+
+    with (
+        patch.object(pair.subprocess, "Popen", popen),
+        patch.object(pair.slots_bench, "wait_healthy", lambda log, process: 9000 + process.pid),
+        patch.object(pair.slots_bench, "stop_server", lambda process: stopped.append(process.pid)),
+    ):
+        with pair.pinned_servers((0, 1), cards=cards, model="m", log_dir=tmp_path) as ports:
+            assert ports == [9001, 9002]
+        assert seen == ["3", "5"] and stopped == [1, 2]
+        with (
+            pytest.raises(RuntimeError, match="arm 0-1: wave timed out"),
+            pair.pinned_servers((0, 1), cards=cards, model="m", log_dir=tmp_path),
+        ):
+            raise TimeoutError("wave timed out")
+        assert stopped == [1, 2, 3, 4]
+    assert pair.DEVICE_INDEX_ENV not in os.environ
+
+
+# --- Workflow -----------------------------------------------------------------------
+
+
+def test_workflow_never_takes_the_gpu_and_gates_before_upload():
+    text = (ROOT / ".github/workflows/egpu-pair.yml").read_text()
+    hardware = text.split("\n  publish:\n", 1)[1]
+    assert "github.ref == 'refs/heads/main'" in hardware
+    assert "flock" not in hardware and "bench_egpu_pair.py" not in hardware
+    assert hardware.index("sha256sum -c") < hardware.index("egpu_pair_receipt.py") < hardware.index("upload-artifact")

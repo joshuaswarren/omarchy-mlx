@@ -201,23 +201,22 @@ def slot_request(port, slot, *, timeout=REQUEST_TIMEOUT_S):
     }
 
 
-def wave(port, slots, *, timeout=REQUEST_TIMEOUT_S):
-    """Submit every slot before waiting on any; one deadline for the whole wave.
+def fire(ports, *, timeout=REQUEST_TIMEOUT_S):
+    """Send slot i to ports[i]; submit every slot before waiting on any, one deadline for all.
 
     The slots run on daemon threads so a hung slot cannot hold the driver
     past the deadline: the wave fails, and the run ends, at the deadline.
     """
-    trace_before = http_json(port, "/g29/trace")
     start = time.monotonic_ns()
-    results, errors = [None] * slots, []
+    results, errors = [None] * len(ports), []
 
     def run(slot):
         try:
-            results[slot] = slot_request(port, slot, timeout=timeout)
+            results[slot] = slot_request(ports[slot], slot, timeout=timeout)
         except FAILURES as exc:
             errors.append(exc)
 
-    threads = [threading.Thread(target=run, args=(slot,), daemon=True) for slot in range(slots)]
+    threads = [threading.Thread(target=run, args=(slot,), daemon=True) for slot in range(len(ports))]
     for thread in threads:
         thread.start()
     deadline = time.monotonic() + timeout
@@ -228,10 +227,16 @@ def wave(port, slots, *, timeout=REQUEST_TIMEOUT_S):
         raise TimeoutError("wave timed out")
     if errors:
         raise errors[0]
-    rows = sorted(results, key=lambda r: r["slot"])
-    for row in rows:
+    for row in results:
         row["first_ns"] -= start
         row["last_ns"] -= start
+    return wall, results
+
+
+def wave(port, slots, *, timeout=REQUEST_TIMEOUT_S):
+    """One wave of slots against one server, with its trace counters and cache state."""
+    trace_before = http_json(port, "/g29/trace")
+    wall, rows = fire([port] * slots, timeout=timeout)
     return {
         "wall_ns": wall,
         "trace_before": trace_before,
@@ -394,20 +399,8 @@ def measure(port, sampler):
     return cold, levels
 
 
-def benchmark(model, output):
-    check_environment()
-    prov = verified_runtime()
-    line = mlx_provenance.provenance_line(prov)
-    print(line, flush=True)
-    package = Path(distribution("mlx-omarchy").locate_file("mlx"))
-    info = package / "bin" / "mlx-omarchy-info"
-    if DEVICE_INDEX_ENV.encode() not in (package / "lib" / "libmlx.so").read_bytes():
-        raise RuntimeError("wheel lacks the device-index pin")
-
-    card = discover(info)
-    pin_device(card)
-    server_log = output.with_suffix(".server.log")
-    argv = [
+def server_command(model):
+    return [
         sys.executable,
         str(SERVER),
         "--model",
@@ -423,6 +416,22 @@ def benchmark(model, output):
         "--prompt-concurrency",
         str(max(LEVELS)),
     ]
+
+
+def benchmark(model, output):
+    check_environment()
+    prov = verified_runtime()
+    line = mlx_provenance.provenance_line(prov)
+    print(line, flush=True)
+    package = Path(distribution("mlx-omarchy").locate_file("mlx"))
+    info = package / "bin" / "mlx-omarchy-info"
+    if DEVICE_INDEX_ENV.encode() not in (package / "lib" / "libmlx.so").read_bytes():
+        raise RuntimeError("wheel lacks the device-index pin")
+
+    card = discover(info)
+    pin_device(card)
+    server_log = output.with_suffix(".server.log")
+    argv = server_command(model)
     device = dict(card.identity(), before_c=card.temperature())
     receipt = {
         "schema": gate.SCHEMA,

@@ -157,10 +157,13 @@ def check_trace(trace):
         require(type(value) is int and value >= 0, f"invalid trace field {field}")
 
 
-def check_wave(wave, slots, *, cold, references=None):
-    """Validate one wave and return its aggregate and per-slot decode rates."""
+def check_wave(wave, slots, *, cold, references=None, ids=None):
+    """Validate one wave and return its aggregate and per-slot decode rates.
+
+    `ids` names the slots one card of a pool served; the default is all of them.
+    """
     slot_rows = wave["slots"]
-    require([s["slot"] for s in slot_rows] == list(range(slots)), "wrong slot coverage")
+    require([s["slot"] for s in slot_rows] == list(range(slots) if ids is None else ids), "wrong slot coverage")
     wall = wave["wall_ns"]
     require(type(wall) is int and wall > 0, "invalid wall time")
     check_trace(wave["trace_before"])

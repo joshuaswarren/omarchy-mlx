@@ -37,6 +37,7 @@ class FakeServer:
         self.barrier_quiet_s = barrier_quiet_s
         self.pending = 0
         self.last_arrival = 0.0
+        self.cold_requests = gate.LEVELS[0]
         self.served = 0
         self.lock = threading.Lock()
         self.trace = dict.fromkeys(launcher.TRACE_FIELDS, 0)
@@ -94,7 +95,7 @@ class FakeServer:
                     server.served += 1
                     server.pending += 1
                     server.last_arrival = time.monotonic()
-                    cached = 0 if server.served <= gate.LEVELS[0] else server.cached_warm
+                    cached = 0 if server.served <= server.cold_requests else server.cached_warm
                     for field in ("vk_compute_dispatches", "gpu_primitive_dispatches"):
                         server.trace[field] += server.dispatch_per_request
                 while True:
