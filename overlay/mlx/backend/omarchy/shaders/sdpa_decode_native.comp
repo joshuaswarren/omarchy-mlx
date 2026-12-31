@@ -19,6 +19,8 @@
 // above main().
 
 #version 460
+#extension GL_GOOGLE_include_directive : require
+#include "sdpa_score.h"
 
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
@@ -283,12 +285,43 @@ void main() {
       }
     }
     s_stream[key] = 1.0 * accumulator;
-#ifdef SDPA_MASK
-    s_stream[key] += bf16_load(mask_data.values[mask_base + key * params.operation]);
-#endif
   }
   barrier();
 
+#ifdef SDPA_MASK
+  // Keep the original QK values in s_stream until the winning score is
+  // known. Reduce 128 pairs in the existing 256-float tree.
+  if (thread < 128u) {
+    vec2 best = vec2(uintBitsToFloat(0xff800000u), 0.0);
+    for (uint i = thread; i < key_end; i += 128u) {
+      float bias = bf16_load(mask_data.values[mask_base + i * params.operation]);
+      best = sdpa_max(best, sdpa_score(s_stream[i], bias));
+    }
+    s_tree[thread] = best.x;
+    s_tree[thread + 128u] = best.y;
+  }
+  barrier();
+  for (uint stride = 64u; stride > 0u; stride >>= 1u) {
+    if (thread < stride) {
+      vec2 a = vec2(s_tree[thread], s_tree[thread + 128u]);
+      vec2 b = vec2(s_tree[thread + stride], s_tree[thread + stride + 128u]);
+      vec2 best = sdpa_max(a, b);
+      s_tree[thread] = best.x;
+      s_tree[thread + 128u] = best.y;
+    }
+    barrier();
+  }
+  vec2 top = vec2(s_tree[0], s_tree[128]);
+  if (top.x == uintBitsToFloat(0xff800000u)) {
+    key_end = 0u;
+  }
+  for (uint i = thread; i < key_end; i += 256u) {
+    float bias = bf16_load(mask_data.values[mask_base + i * params.operation]);
+    s_stream[i] = sdpa_delta(sdpa_score(s_stream[i], bias), top);
+  }
+  float row_max = 0.0;
+  barrier();
+#else
   // Row max: strided scan then the 256-lane binary tree.
   if (thread < 256u) {
     float local_max = uintBitsToFloat(0xff800000u);
@@ -309,6 +342,7 @@ void main() {
   }
   float row_max = s_tree[0];
   barrier();
+#endif
 
   // Denominator: strided sequential exp-sum per lane, then the tree.
   if (thread < 256u) {

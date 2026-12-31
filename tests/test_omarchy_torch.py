@@ -1252,6 +1252,31 @@ class TestOmarchyTorchBackend(unittest.TestCase):
         got = np.array(ATEN_TABLE["frac"](mx.array([-2.3])))
         self.assertTrue(abs(float(got[0]) - (-0.3)) < 1e-6, got)
 
+    def test_stable_log_exp_promotion(self):
+        import mlx.core as mx
+        import numpy as np
+        import torch
+        from mlx.omarchy_torch import ATEN_TABLE
+
+        for name in ("log1p", "expm1"):
+            for dtype in (torch.int32, torch.float16):
+                x = torch.tensor([0, 1, 2], dtype=dtype)
+                got = ATEN_TABLE[name](mx.array(x.numpy()))
+                ref = getattr(torch, name)(x)
+                self.assertEqual(got.dtype, mx.float32 if dtype == torch.int32 else mx.float16)
+                np.testing.assert_allclose(np.array(got), ref.numpy(), rtol=1e-6)
+
+        # Only the CPU backend supports double arithmetic. A narrow peer
+        # must not force an already-wide result through float32.
+        if mx.default_device() == mx.cpu:
+            wide = mx.array([1e100], dtype=mx.float64)
+            for dtype in (mx.float16, mx.bfloat16):
+                narrow = mx.array([1.0], dtype=dtype)
+                for args in ((wide, narrow), (narrow, wide)):
+                    got = ATEN_TABLE["logaddexp"](*args)
+                    self.assertEqual(got.dtype, mx.float64)
+                    self.assertEqual(got.item(), 1e100)
+
     def test_log1p_expm1_logaddexp_parity(self):
         """PT-AL-f: aten.log1p/expm1/logaddexp lower in the wheel
         backend — fp32 and bf16 parity vs torch on near-zero inputs

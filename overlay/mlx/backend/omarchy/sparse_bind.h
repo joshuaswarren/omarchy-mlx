@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstdint>
 #include <span>
 #include <vulkan/vulkan.h>
 
@@ -30,11 +32,19 @@ inline uint32_t sparse_queue_family(
   return family;
 }
 
+enum class PageResidency : uint8_t {
+  Unbound, // No memory attached; the device must not access the image.
+  Pending, // A submitted bind, upload or unbind has not retired its fence.
+  Bound, // Fully backed; contents undefined.
+  Resident, // Fully backed; texels uploaded.
+};
+
 // Transfer descriptor, not a sampled-image descriptor. The consumer must
 // transition the image out of TRANSFER_DST_OPTIMAL before sampling it.
 struct TexturePage {
   TexturePage(VkDevice device, VkExtent2D extent, bool sparse)
       : device(device),
+        sparse(sparse),
         extent{extent.width, extent.height, 1},
         imageLayout(sparse ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
                            : VK_IMAGE_LAYOUT_GENERAL) {}
@@ -42,11 +52,20 @@ struct TexturePage {
   TexturePage(const TexturePage&) = delete;
   TexturePage& operator=(const TexturePage&) = delete;
 
+  // Enter |state| once no submission can still use the old backing.
+  // Entering Unbound frees the memory.
+  void settle(PageResidency state);
+
   VkDevice device;
+  const bool sparse;
   const VkExtent3D extent;
   const VkImageLayout imageLayout;
   VkImage image{VK_NULL_HANDLE};
   VkDeviceMemory memory{VK_NULL_HANDLE};
+  // Written under Device::transfer_mutex_; readable from any thread.
+  std::atomic<PageResidency> residency{PageResidency::Unbound};
+  // The state a Pending page settles to when its fence retires.
+  PageResidency target{PageResidency::Unbound};
 };
 
 } // namespace mlx::core::omarchy

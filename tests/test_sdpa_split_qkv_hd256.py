@@ -208,6 +208,7 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
         (8, 16, 2, 2, 65, 96, "bcast", "2d"),
         (8, 16, 2, 4, 128, 160, "all_masked", None),
         (8, 16, 2, 8, 257, 320, "qsa", "2d"),
+        (8, 8, 1, 1, 32768, 0, "stride8", None),
     ]
 
     for bits, hq, hkv, q_len, s, cap, mask_mode, sinks_mode in cases:
@@ -230,6 +231,10 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
             elif mask_mode == "qsa":
                 mv.fill(-np.inf)
                 mv[:, :, :, [0, 31, 32, 63, 64, 127, 256]] = 0.0
+            elif mask_mode == "stride8":
+                # Every block is live, so the empty-block fast path cannot help.
+                mv.fill(-np.inf)
+                mv[..., ::8] = 0.0
             else:
                 mv[:, :, :, ::7] = -np.inf
             mask_mx = mx.array(mv).astype(mx.bfloat16)
@@ -303,14 +308,10 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
         err_s = float(np.max(np.abs(ys - ref)))
         err_b = float(np.max(np.abs(yb - ref)))
         rounding = float(np.max(np.abs(ref))) * (2.0 ** -8)
-        if mask_mode == "all_masked" and not np.isfinite(err_b):
-            # The unsplit base kernel emits NaN on a fully -inf-masked input
-            # (pre-existing; this path is not touched here). The reference
-            # defines the degenerate output as zeros, so keep the split-vs-
-            # reference check at the same floor the tolerance already allows.
-            tol = 3.0 * rounding + 1e-5
-        else:
-            tol = max(err_b + 2.0 * rounding + 1e-6, 3.0 * rounding + 1e-5)
+        if mask_mode == "all_masked":
+            assert err_b == 0.0, f"fully masked unsplit output must be zero: {err_b=}"
+            assert err_s == 0.0, f"fully masked split output must be zero: {err_s=}"
+        tol = max(err_b + 2.0 * rounding + 1e-6, 3.0 * rounding + 1e-5)
         assert err_s <= tol, (
             f"parity failure {(bits, hq, hkv, q_len, s, mask_mode, sinks_mode)}: "
             f"err_split={err_s:.6g} err_base={err_b:.6g} tol={tol:.6g}"
@@ -386,6 +387,15 @@ def run_runtime_parity(require_runtime: bool, expected_rev: str | None) -> int:
 class TestSdpaSplitQkvHd256(unittest.TestCase):
     def test_contract(self) -> None:
         run_contract_checks()
+
+    def test_stage64_skips_masked_rows_before_value_reads(self) -> None:
+        shader = REPO / "overlay/mlx/backend/omarchy/shaders/sdpa_decode_split_q8_ms_p1.comp"
+        value_phase = shader.read_text().split("// Phase 3:", 1)[1]
+        before_load = re.split(r"val_(?:q|scales|biases)\.values", value_phase, 1)[0]
+        self.assertRegex(
+            before_load,
+            r"if\s*\(bcast_mask\s*&&\s*s_bias\[kk\]\s*==\s*NEGINF\)\s*\{\s*continue;",
+        )
 
     def test_shader_compiles_all_hd256_q4_and_q8(self) -> None:
         glslc = shutil.which("glslc")

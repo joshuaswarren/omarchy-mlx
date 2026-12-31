@@ -81,6 +81,32 @@ def _patched_mlx_lm(root: pathlib.Path, version: str) -> pathlib.Path:
     return root / "lib" / "python3.11" / "site-packages" / "mlx_lm"
 
 
+def test_read_only_venv_verifies_and_keeps_the_record(tmp_path):
+    """A provisioned read-only venv (runner) must verify, not fail.
+
+    First run applies the series normally. Then the whole site-packages tree
+    loses its write bits: the second run must exit 0 - every patch already
+    applied, every copied helper identical (cmp), the record simply kept in
+    place - without needing a writable package directory. Before the guarded
+    copies, the plain cp of the shared request policies aborted here.
+    """
+    root = _pristine_venv(tmp_path, "0.31.3")
+    first = _apply(root)
+    assert first.returncode == 0, first.stderr[-400:]
+    site = root / "lib" / "python3.11" / "site-packages"
+    frozen = [site, *sorted(site.rglob("*"))]
+    for p in reversed(frozen):
+        p.chmod(p.stat().st_mode & ~0o222)
+    try:
+        second = _apply(root)
+    finally:
+        for p in frozen:
+            p.chmod(p.stat().st_mode | (0o700 if p.is_dir() else 0o600))
+    assert second.returncode == 0, second.stdout[-500:] + second.stderr[-1000:]
+    assert "read-only venv" in second.stderr
+    assert (site / "mlx_lm" / ".omarchy-serve-patches").exists()
+
+
 def _run_patched(code: str, site: pathlib.Path):
     """Run ``code`` in a fresh interpreter whose argv[1] is the patched mlx_lm."""
     r = subprocess.run([sys.executable, "-c", code, str(site)], capture_output=True,
@@ -318,7 +344,9 @@ def test_full_series_applies(venv):
     expected_series = "patches/mlx-lm-0.32" if version == "0.32.0" else "patches"
     assert f"mlx-lm patch series: {expected_series}" in r.stdout
     models = venv_root / "lib" / "python3.11" / "site-packages" / "mlx_lm" / "models"
-    qwen4 = (models / "qwen4_exp" / "layers.py").read_text()
+    layers = models / "qwen4_exp" / "layers.py"
+    qwen4 = layers.read_text()
+    compile(qwen4, str(layers), "exec")
     assert ("def _take_split(" in qwen4) == (version == "0.32.0")
     assets = {
         "bailing_moe_v3_vl.py": "ling33.py",
@@ -361,7 +389,14 @@ def test_one_run_is_a_fixed_point(tmp_path, version):
     """
     root = _pristine_venv(tmp_path, version)
     pkg = root / "lib" / "python3.11" / "site-packages" / "mlx_lm"
+    # Earlier patches shift later hunks. A successful offset match must
+    # neither overwrite a user's backup nor leave intermediate sources.
+    backup = pkg / "generate.py.orig"
+    backup.write_bytes(b"local backup\n")
     first = _apply(root)
+    assert first.returncode == 0, first.stdout[-800:] + first.stderr[-400:]
+    assert backup.read_bytes() == b"local backup\n"
+    assert list(pkg.rglob("*.orig")) == [backup]
     assert "no qwen4_exp/" not in first.stdout, (
         f"a Qwen4 patcher ran before qwen4_exp was installed on mlx-lm {version}")
     # A no-op patcher is also a fixed point. The vendored Qwen4 model and
@@ -375,6 +410,7 @@ def test_one_run_is_a_fixed_point(tmp_path, version):
     compile(loader, str(pkg / "utils.py"), "exec")
     after_first = _tree_digest(pkg)
     second = _apply(root)
+    assert second.returncode == 0, second.stdout[-800:] + second.stderr[-400:]
     assert "qwen4-loop: loop.py already installed" in second.stdout
     reapplied = re.findall(r"^applied: .*$", second.stdout, re.M)
     assert not reapplied, f"second run re-applied on mlx-lm {version}: {reapplied}"
@@ -691,6 +727,90 @@ assert r._host_offset is None
     )
     assert result.returncode == 0, result.stdout + result.stderr
     print(result.stdout, end="")
+
+
+def test_deferred_prompt_cache_stops_at_delivered_token(tmp_path, monkeypatch):
+    """#3241: the saved KV must match the key, even when the reader ran ahead."""
+    mlx_lm_dir = _patched_mlx_lm(tmp_path, "0.31.3")
+    monkeypatch.delenv("MLX_OMARCHY_DEFER_TOKENS", raising=False)
+    monkeypatch.delenv("MLX_OMARCHY_PROMPT_LOOKUP", raising=False)
+    _run_patched("""
+import sys
+from contextlib import closing
+from pathlib import Path
+
+sys.path.insert(0, str(Path(sys.argv[1]).parent))
+import mlx.core as mx
+import mlx.nn as nn
+from mlx_lm.generate import generate_step, stream_generate
+from mlx_lm.models.cache import ArraysCache, KVCache, LRUPromptCache, RotatingKVCache
+from mlx_provenance import native_provenance, provenance_line
+
+prov = native_provenance(upstream_cpu=True)
+assert prov["verified"] == "match", prov
+mx.set_default_device(mx.cpu)
+
+
+class Model(nn.Module):
+    def __call__(self, inputs, cache):
+        kv = inputs[:, None, :, None].astype(mx.float32)
+        cache[0].update_and_fetch(kv, kv)
+        return -(mx.arange(32) - (inputs[..., None] + 1)) ** 2
+
+
+class Tok:
+    bos_token = chat_template = None
+    clean_up_tokenization_spaces = False
+
+    def decode(self, ids, **kwargs):
+        return "a" * len(ids)
+
+    def get_vocab(self):
+        return {"a": 1}
+
+
+model = Model()
+prefix, prompt = [1, 2], [3]
+for stop, limit in [("eos", 20), ("sequence", 20), ("length", 6)]:
+    tok = Tok()
+    tok.eos_token_id = 5 if stop == "eos" else 31
+    layers = [KVCache()]
+    model(mx.array([prefix]), layers)
+    output = []
+    with closing(stream_generate(model, tok, prompt, max_tokens=limit, prompt_cache=layers)) as stream:
+        for response in stream:
+            output.append(response.token)
+            if response.finish_reason is not None:
+                assert response.finish_reason == ("stop" if stop == "eos" else "length")
+                expected = len(prefix + prompt + output)
+                assert layers[0].offset == expected, (
+                    stop, layers[0].offset, expected, provenance_line(prov)
+                )
+                break
+            if stop == "sequence" and output[-2:] == [4, 5]:
+                break
+
+    assert output == ([4, 5, 6, 7, 8, 9] if stop == "length" else [4, 5])
+    key = prefix + prompt + output
+    assert layers[0].offset == len(key), (stop, layers[0].offset, len(key), provenance_line(prov))
+    assert layers[0].state[0].reshape(-1).tolist() == key
+    saved = LRUPromptCache()
+    saved.insert_cache("model", key, layers)
+    cache, rest = saved.fetch_nearest_cache("model", prefix + [7])
+    assert rest == [7] and cache[0].offset == len(prefix)
+    assert cache[0].state[0].reshape(-1).tolist() == prefix
+
+# Close during the final drain. Recurrent and rotating caches must not run ahead.
+for layers, advanced in [
+    ([KVCache()], 6),
+    ([KVCache(), ArraysCache(size=1)], 1),
+    ([RotatingKVCache(max_size=4)], 1),
+]:
+    with closing(generate_step(mx.array(prompt), model, max_tokens=6, prompt_cache=layers)) as steps:
+        assert next(steps)[0] == 4
+        assert layers[0].offset == len(prompt) + advanced, provenance_line(prov)
+    assert layers[0].offset == len(prompt) + 1, provenance_line(prov)
+""", mlx_lm_dir)
 
 
 @pytest.mark.parametrize("defer", ["default", "0"])

@@ -137,8 +137,8 @@ jobs:
             -DMLX_BUILD_BENCHMARKS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF \
             -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
             -DCMAKE_BUILD_TYPE=Release
-      - name: Build embedded shader headers
-        run: cmake --build .work/build --target omarchy_shaders
+      - name: Build generated headers
+        run: cmake --build .work/build --target omarchy_shaders omarchy_sparse_format_names
       - name: Check the quantization dispatch parity table against the pinned Metal source
         # The prepared tree is what lets the gate re-derive the Metal dispatch
         # (route order, M >= 4 / K < 1024 ladder, gemv / steel_matmul split,

@@ -1,0 +1,17 @@
+--- a/mlx_lm/models/base.py
++++ b/mlx_lm/models/base.py
+@@ -204,6 +204,14 @@
+     mask: Optional[mx.array],
+     sinks: Optional[mx.array] = None,
+ ) -> mx.array:
++    if (sinks is None and hasattr(cache, "max_size")
++            and os.environ.get("MLX_OMARCHY_REFERENCE_WINDOW") == "1"):
++        from mlx_lm.omarchy_prefill_sdpa import reference_window
++        result = reference_window(
++            queries, keys, values, cache, scale, mask, quantized_scaled_dot_product_attention
++        )
++        if result is not None:
++            return result
+     if hasattr(cache, "bits"):
+         if sinks is not None:
+             raise ValueError("Quantized SDPA does not support attention sinks.")

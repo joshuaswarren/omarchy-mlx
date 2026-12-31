@@ -280,6 +280,9 @@
 #include "softmax_f16.h"
 #include "softmax_f32.h"
 #include "softmax_mscombine_f32.h"
+#include "sdpa_add_bias_bf16.h"
+#include "sdpa_add_bias_f16.h"
+#include "sdpa_add_bias_f32.h"
 #include "softmax_normalize_bf16.h"
 #include "softmax_normalize_f16.h"
 #include "softmax_normalize_f32.h"
@@ -623,6 +626,7 @@
 #include "sdpa_decode_masked_bf16_hd128.h"
 #include "sdpa_decode_rows_bf16_hd128.h"
 #include "sdpa_prefill_flash_bf16_hd128.h"
+#include "sdpa_prefill_flash_bf16_hd128_reuse.h"
 #include "sdpa_decode_native_bf16_hd160.h"
 #include "sdpa_decode_native_bf16_hd192.h"
 #include "sdpa_decode_native_bf16_hd224.h"
@@ -1656,6 +1660,7 @@
 #include "qmm_vec_q4_word_subgroup_bf16_b1_hc_inject_epi.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s4w2_fast_b1_hc_inject_epi.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_b1.h"
+#include "qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_midsb_b1.h"
 #include "qmm_prefill_fp_coopmat16_nax_f16.h"
 #include "qmm_prefill_nvfp4_coopmat16_nax_v2_m128k32_f16.h"
 #include "qmm_prefill_mxfp4_coopmat16_nax_v2_m128k32_f16.h"
@@ -2646,6 +2651,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2Fast:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2FastB1:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2FastMidsbB1:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2Fast:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2048:
@@ -4496,6 +4502,9 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {sdpa_decode_rows_bf16_hd128, sdpa_decode_rows_bf16_hd128_size};
     case ComputeKernel::SdpaPrefillFlashBF16Hd128:
       return {sdpa_prefill_flash_bf16_hd128, sdpa_prefill_flash_bf16_hd128_size};
+    case ComputeKernel::SdpaPrefillFlashBF16Hd128Reuse:
+      return {sdpa_prefill_flash_bf16_hd128_reuse,
+              sdpa_prefill_flash_bf16_hd128_reuse_size};
     case ComputeKernel::SdpaDecodeNativeTwoPassP1F16:
       return {sdpa_decode_native_p1_f16, sdpa_decode_native_p1_f16_size};
     case ComputeKernel::SdpaDecodeNativeTwoPassP2F16:
@@ -7121,6 +7130,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_b1,
           qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_b1_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2FastMidsbB1:
+      return {
+          qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_midsb_b1,
+          qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_midsb_b1_size};
     case ComputeKernel::QmmVecQ4SwigluBF16R1S8W2Fast:
       return {
           qmm_vec_q4_swiglu_bf16_r1s8w2_fast,
@@ -7141,6 +7154,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_up_fast_3m,
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_up_fast_3m_size};
+    case ComputeKernel::SdpaAddBiasF32:
+      return {sdpa_add_bias_f32, sdpa_add_bias_f32_size};
+    case ComputeKernel::SdpaAddBiasF16:
+      return {sdpa_add_bias_f16, sdpa_add_bias_f16_size};
+    case ComputeKernel::SdpaAddBiasBF16:
+      return {sdpa_add_bias_bf16, sdpa_add_bias_bf16_size};
     case ComputeKernel::Custom:
     case ComputeKernel::Count:
       break;

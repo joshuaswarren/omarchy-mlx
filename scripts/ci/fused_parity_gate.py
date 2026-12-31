@@ -12,7 +12,7 @@ section 8 has the rules.
   check  static, no GPU, about a second: every fused kernel is gated or in
          the shrinking unverified list, every gate case exists, every
          tolerance carries its bound, reason and receipt.
-  run    runs the lavapipe cases within a 90 s CI budget. Lavapipe uses
+  run    runs the lavapipe cases within the supplied budget. Lavapipe uses
          1024-bit vectors so it reports 32-lane subgroups, but llvmpipe
          still executes compute at most 16 lanes wide: a 128-wide workgroup
          runs as eight 16-lane subgroups, so a kernel must fold
@@ -420,6 +420,7 @@ def run(table, kernels, build, budget, runner=LAVAPIPE_RUNNER):
     env = gate_env(runner)
     start = time.monotonic()
     gates = list(selected.items())
+    attempted = failed = 0
     for n, (gid, gate) in enumerate(gates):
         binary = Path(build) / "tests/omarchy" / gate["binary"]
         t = time.monotonic()
@@ -428,19 +429,25 @@ def run(table, kernels, build, budget, runner=LAVAPIPE_RUNNER):
             errors.append("the %.0f s budget ran out before %s and %d more cases" % (budget, gid, len(gates) - n - 1))
             break
         output, rc, seen = run_case_and_read(binary, gate["case"], env, left, kernels)
+        attempted += 1
         found = judge(gid, gate, output, rc, seen)
         print("%-34s %5.1f s  %s" % (gid, time.monotonic() - t, "FAIL" if found else "ok"), flush=True)
         if found:
+            failed += 1
             print(output[-3000:], file=sys.stderr)
         elif runner == G14C_RUNNER:
             print(output, end="")
             print(f"{gid}: dispatched {', '.join(sorted(seen & set(gate.get('kernels', []))))}")
         errors += found
     wall = time.monotonic() - start
-    print(f"fused-parity: {len(gates)} {runner} cases, {wall:.1f} s wall")
     if budget and wall > budget:
         errors.append("the cases took %.1f s, over the %.0f s budget: speed up or drop the slowest case" % (
             wall, budget))
+    if not errors:
+        print(f"fused-parity: {len(gates)} {runner} cases, {wall:.1f} s wall")
+    else:
+        print(f"fused-parity: {runner} cases: {attempted - failed} passed, {failed} failed, "
+              f"{len(gates) - attempted} not run, {wall:.1f} s wall")
     return errors
 
 
