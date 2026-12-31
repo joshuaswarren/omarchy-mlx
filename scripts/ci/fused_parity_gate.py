@@ -440,14 +440,14 @@ def run(table, kernels, build, budget, runner=LAVAPIPE_RUNNER):
             print(f"{gid}: dispatched {', '.join(sorted(seen & set(gate.get('kernels', []))))}")
         errors += found
     wall = time.monotonic() - start
-    if attempted == len(gates) and not failed:
+    if budget and wall > budget:
+        errors.append("the cases took %.1f s, over the %.0f s budget: speed up or drop the slowest case" % (
+            wall, budget))
+    if not errors:
         print(f"fused-parity: {len(gates)} {runner} cases, {wall:.1f} s wall")
     else:
         print(f"fused-parity: {runner} cases: {attempted - failed} passed, {failed} failed, "
               f"{len(gates) - attempted} not run, {wall:.1f} s wall")
-    if budget and wall > budget:
-        errors.append("the cases took %.1f s, over the %.0f s budget: speed up or drop the slowest case" % (
-            wall, budget))
     return errors
 
 

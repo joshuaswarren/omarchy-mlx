@@ -234,18 +234,25 @@ class FusedParityRunTests(unittest.TestCase):
         self.assertEqual(out.getvalue().splitlines()[-1],
                          "fused-parity: lavapipe cases: 1 passed, 1 failed, 1 not run, 2.0 s wall")
 
-    def test_summary_when_no_case_starts_or_all_pass(self):
+    def test_summary_at_the_budget_boundary(self):
         table = {"gates": {"one": {"binary": "b", "case": "one", "kernels": []}}}
-        for budget, times, expected in (
-                (1.0, [0, 1, 1], "lavapipe cases: 0 passed, 0 failed, 1 not run, 1.0 s wall"),
-                (0.0, [0, 1, 2, 2], "1 lavapipe cases, 2.0 s wall")):
+        for budget, times, error, expected in (
+                (1.0, [0, 1, 1], "budget ran out", "lavapipe cases: 0 passed, 0 failed, 1 not run, 1.0 s wall"),
+                (0.0, [0, 1, 2, 2], None, "1 lavapipe cases, 2.0 s wall"),
+                (2.0, [0, 1, 2, 2], None, "1 lavapipe cases, 2.0 s wall"),
+                # Only the final wall-clock check sees the overrun. The case itself passed.
+                (2.0, [0, 1, 2, 2.5], "over the 2 s budget", "lavapipe cases: 1 passed, 0 failed, 0 not run, 2.5 s wall")):
             out = io.StringIO()
-            with self.subTest(budget=budget), contextlib.redirect_stdout(out), \
+            with self.subTest(budget=budget, times=times), contextlib.redirect_stdout(out), \
                     mock.patch.object(gate, "provenance", return_value=([], [])), \
                     mock.patch.object(gate, "run_case_and_read", return_value=(PASSED, 0, set())), \
                     mock.patch.object(gate.time, "monotonic", side_effect=times):
                 errors = gate.run(table, KERNELS, "build", budget)
-                self.assertEqual(bool(errors), bool(budget))
+                if error:
+                    self.assertEqual(len(errors), 1)
+                    self.assertIn(error, errors[0])
+                else:
+                    self.assertEqual(errors, [])
                 self.assertEqual(out.getvalue().splitlines()[-1], "fused-parity: " + expected)
 
     def test_the_run_stops_when_the_budget_runs_out(self):
