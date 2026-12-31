@@ -3,6 +3,7 @@
 
   sparse_texture_parity.py check --baseline FILE --vulkan DIR [--vulkan DIR ...]
   sparse_texture_parity.py record --metal DIR > FILE
+  sparse_texture_parity.py formats --vulkan DIR [--vulkan DIR ...] --output FILE
 
 `check` grades suite runs. Each DIR holds result.json and one <case>.bin per
 page, written by omarchy_sparse_texture_parity. Pass --vulkan once per process:
@@ -15,6 +16,11 @@ it prints a Markdown table.
 into the baseline file. Run it on a physical Mac: Metal sparse textures need
 MTLGPUFamilyApple6, which hosted macOS runners do not have. Record again when
 the page generator or the Metal program changes.
+
+`formats` grades DIR/formats.json, the sparse residency support of every
+VkFormat the device enables. It exits 1 when a report is missing, empty or
+malformed, or when two processes disagree. Otherwise it writes the report with
+its totals to FILE and prints the gaps as Markdown.
 """
 
 import argparse
@@ -28,6 +34,8 @@ EXTENTS = (
 )
 SOURCES = ("sparse_texture_cases.h", "metal/sparse_texture_baseline.mm")
 SOURCE_ROOT = Path(__file__).resolve().parents[2] / "overlay/tests/omarchy"
+# The format of every page the backend uploads (allocator.cpp).
+UPLOAD_FORMAT = "VK_FORMAT_R8_UINT"
 
 
 def case_names():
@@ -154,6 +162,89 @@ def check(baseline, vulkan_dirs):
     return "\n".join(lines), defects
 
 
+def load_format_report(path):
+    """Return (report, defects) for one formats.json."""
+    if not path.is_file():
+        return None, [f"{path} is missing"]
+    text = path.read_text()
+    if not text.strip():
+        return None, [f"{path} is empty"]
+    try:
+        report = json.loads(text)
+    except ValueError as error:
+        return None, [f"{path} is not JSON: {error}"]
+    if not isinstance(report, dict) or report.get("schema") != "sparse-format-report-v1":
+        return None, [f"{path} has the wrong schema"]
+    formats = report.get("formats")
+    if not isinstance(formats, list) or not formats:
+        return None, [f"{path} lists no formats"]
+    defects = []
+    for entry in formats:
+        name = entry.get("format")
+        status = entry.get("sparse_residency")
+        if status not in ("supported", "unsupported"):
+            defects.append(f"{path}: {name} has sparse residency status {status!r}")
+        elif (status == "supported") != bool(entry.get("page_texels")):
+            defects.append(
+                f"{path}: {name} is {status} with page size {entry.get('page_texels')}"
+            )
+    names = [entry.get("format") for entry in formats]
+    if len(set(names)) != len(names):
+        defects.append(f"{path} lists a format twice")
+    if len(names) > report.get("formats_queried", 0):
+        defects.append(f"{path} lists more formats than the suite queried")
+    tested = [entry["format"] for entry in formats if entry.get("parity_tested")]
+    if tested != [UPLOAD_FORMAT]:
+        defects.append(f"{path}: the suite uploaded {tested}, not {UPLOAD_FORMAT}")
+    return report, defects
+
+
+def name_list(entries):
+    return ", ".join(f"`{e['format'].removeprefix('VK_FORMAT_')}`" for e in entries) or "none"
+
+
+def check_formats(vulkan_dirs):
+    """Return (report with totals, Markdown summary, defects)."""
+    reports, defects = [], []
+    for directory in vulkan_dirs:
+        report, found = load_format_report(Path(directory) / "formats.json")
+        reports.append(report)
+        defects += found
+    if any(report != reports[0] for report in reports):
+        defects.append("the processes report different formats")
+    if defects:
+        return None, "", defects
+    report = reports[0]
+    formats = report["formats"]
+    supported = [e for e in formats if e["sparse_residency"] == "supported"]
+    unsupported = [e for e in formats if e["sparse_residency"] == "unsupported"]
+    untested = [e for e in supported if not e["parity_tested"]]
+    report = {
+        **report,
+        "totals": {
+            "enabled": len(formats),
+            "sparse_residency_supported": len(supported),
+            "sparse_residency_unsupported": len(unsupported),
+            "supported_without_parity_test": len(untested),
+        },
+    }
+    lines = [
+        "## Sparse residency by VkFormat",
+        "",
+        f"- Device: {report['device']}, {report['driver']}",
+        f"- Image: {report['image']}",
+        f"- Enabled formats: {len(formats)} of {report['formats_queried']} queried",
+        f"- Sparse residency supported: {len(supported)}",
+        f"- Sparse residency unsupported: {len(unsupported)}",
+        f"- Supported, but no texel parity case: {len(untested)}",
+        "",
+        f"**No sparse residency:** {name_list(unsupported)}",
+        "",
+        f"**No texel parity case:** {name_list(untested)}",
+    ]
+    return report, "\n".join(lines), []
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -164,11 +255,19 @@ def main():
     checker.add_argument("--vulkan", required=True, action="append")
     recorder = commands.add_parser("record")
     recorder.add_argument("--metal", required=True)
+    lister = commands.add_parser("formats")
+    lister.add_argument("--vulkan", required=True, action="append")
+    lister.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if args.command == "record":
         print(json.dumps(record(args.metal), indent=2))
         return 0
-    report, defects = check(json.loads(args.baseline.read_text()), args.vulkan)
+    if args.command == "formats":
+        formats, report, defects = check_formats(args.vulkan)
+        if formats:
+            args.output.write_text(json.dumps(formats, indent=2) + "\n")
+    else:
+        report, defects = check(json.loads(args.baseline.read_text()), args.vulkan)
     print(report)
     for defect in defects:
         print(f"FAIL: {defect}", file=sys.stderr)
