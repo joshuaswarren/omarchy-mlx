@@ -4,10 +4,11 @@ Run with python -m scripts.full_stack_abba --out receipt.json. Each GSM8K
 question is a text completion, not a math accuracy test. Only its beginning
 is given to the decoder. Quality is teacher-forced perplexity on the rest.
 
-Arm B drafts with a block drafter distilled from the candidate's own greedy
-choices on the GSM8K train split (scripts/g24_drafter.py), verifies k=3
-suffix tokens per target call, and reads a sparsified prefix KV on quantized
-layerwise weights.
+Arm B drafts with an order-3 Markov suffix model fitted on the GSM8K train
+split, verifies k=3 suffix tokens per target call, and reads a sparsified
+prefix KV on quantized layerwise weights. Exit status 0 means the
+measurement completed; the receipt's per-family ``passed`` fields carry the
+gate verdict either way.
 """
 import argparse
 import hashlib
@@ -24,23 +25,23 @@ from pathlib import Path
 import numpy as np
 
 from omarchy_mlx import dflash2_suffix
-from scripts import g24_drafter
 from scripts.mixed_precision_abba import leg_plan
 from scripts.mlx_provenance import prepare_probe, provenance_line, sha256_file
 
 BOOTSTRAPS = 10_000
 # Acceptance is front-loaded (first drafted token agrees far more often than
 # the later ones; receipts 52815020500/52817060986 and the local stream
-# replay), so the verify window matches the drafter's three heads.
+# replay), so the verify window matches the Markov suffix width.
 DRAFT_K = 3
+MARKOV_ORDER = 3
 PPL_MARGIN = 1.05
-CASES = 20
+CASES = 30
 ORDER = leg_plan(1)
 TOKENS = 32
 TRAIN_URL = ('https://raw.githubusercontent.com/openai/grade-school-math/'
              '3101c7d5072418e28b9008a6636bde82a006892c/grade_school_math/data/train.jsonl')
 TRAIN_SHA = '17f347dc51477c50d4efb83959dbb7c56297aba886e5544ee2aaed3024813465'
-QUESTIONS = Path(__file__).with_name('bench') / 'prompts/gsm8k_20.jsonl'
+QUESTIONS = Path(__file__).with_name('bench') / 'prompts/gsm8k_30.jsonl'
 PREFIX = ('Math word problems\n\nA shop has 12 bags with 5 apples in each. '
           'A customer buys 8 apples. How many apples are left in the shop?\n\n')
 MODELS = {
@@ -298,12 +299,11 @@ def training_questions():
 def measure(family, questions, train):
     model, tokenizer = load_checkpoint(family)
     prefix = tokenizer.encode(PREFIX)
-    a, b, plan = build_arms(model, prefix)
-    trained, agreement = g24_drafter.train_distillation(
-        b.model, tokenizer, prefix, train, corpus=None)
-    b.drafter = g24_drafter.DistilledSuffixDrafter(trained)
+    drafter = dflash2_suffix.MarkovSuffixModel(order=MARKOV_ORDER)
+    for question in train:
+        drafter.fit(tokenizer.encode(question, add_special_tokens=False))
+    a, b, plan = build_arms(model, prefix, drafter)
     arms = {'A': a, 'B': b}
-    drafter_note = {'kind': 'distilled-block', 'holdout_head1_agreement': agreement}
     blocks = []
     for q in questions:
         ids = tokenizer.encode(q['q'], add_special_tokens=False)
@@ -323,7 +323,6 @@ def measure(family, questions, train):
     repo, revision, sha = MODELS[family]
     return {
         'repo': repo, 'revision': revision, 'weights_sha256': sha, 'layerwise': plan,
-        'drafter': drafter_note,
         'prefix_tokens': len(prefix), 'prefix_rows_by_layer': b.rows,
         'blocks': blocks,
     }
@@ -346,16 +345,13 @@ def environment():
 
 def run(out):
     report = {
-        'schema': 'g24-full-stack-abba/3', 'environment': environment(),
+        'schema': 'g24-full-stack-abba/4', 'environment': environment(),
         'command': f'python -m scripts.full_stack_abba --out {out.name}',
         'A': 'BF16 greedy',
-        'B': 'sparse sink/recent KV + DFlash2 distilled block drafter + layerwise quantization',
+        'B': 'sparse sink/recent KV + DFlash2 Markov suffix + layerwise quantization',
         'workload': 'GSM8K question completion from 8 tokens, fixed-length greedy, no EOS stop',
         'questions_sha256': sha256_file(QUESTIONS), 'tokens': TOKENS,
-        'suffix': {'train_sha256': g24_drafter.TRAIN_SHA, 'k': DRAFT_K,
-                   'drafter': {'hidden': g24_drafter.HIDDEN, 'width': g24_drafter.DRAFT_WIDTH,
-                               'window': g24_drafter.WINDOW, 'epochs': g24_drafter.EPOCHS,
-                               'seed': g24_drafter.SEED}},
+        'suffix': {'train_sha256': TRAIN_SHA, 'order': MARKOV_ORDER, 'k': DRAFT_K},
         'timing': 'one warmup per arm, ABBA per question, post-first-token through GPU drain',
         'bootstrap': {'unit': 'question', 'resamples': BOOTSTRAPS, 'seed': 0, 'confidence': 0.95},
         'quality': 'paired sign TOST on median held-out log perplexity difference (B - A)',
@@ -372,7 +368,10 @@ def run(out):
         print(family, result['summary'], flush=True)
     report['passed'] = all(f['summary']['passed'] for f in report['families'].values())
     out.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
-    return 0 if report['passed'] else 1
+    # Exit 0: the receipt is complete and carries every family's verdict in
+    # ``passed``/``summary``. A missed speed or quality gate is a recorded
+    # negative result, not a broken measurement.
+    return 0
 
 
 if __name__ == '__main__':

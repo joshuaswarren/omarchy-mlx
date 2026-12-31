@@ -10,9 +10,8 @@ on:
       - 'scripts/mlx_provenance.py'
       - 'scripts/bench/prompts/gsm8k_20.jsonl'
       - 'omarchy_mlx/dflash2_suffix.py'
-      - 'scripts/g24_drafter.py'
+      - 'scripts/bench/prompts/gsm8k_30.jsonl'
       - 'tests/test_full_stack_abba.py'
-      - 'tests/test_g24_drafter.py'
 
 permissions:
   contents: read
@@ -20,9 +19,7 @@ permissions:
 jobs:
   benchmark:
     runs-on: macos-15
-    # Three families each label ~7.4k train windows and distill a drafter
-    # before the benchmark legs.
-    timeout-minutes: 75
+    timeout-minutes: 45
     env:
       HF_HUB_DISABLE_XET: '1'
       HF_HUB_DOWNLOAD_TIMEOUT: '120'
@@ -36,9 +33,31 @@ jobs:
       - name: Check the decode and statistical gates
         run: |
           python -m pip install 'mlx==0.32.4' 'mlx-lm==0.31.3' pytest
-          python -m pytest -q tests/test_full_stack_abba.py tests/test_g24_drafter.py
+          python -m pytest -q tests/test_full_stack_abba.py
       - name: Measure all three pinned families on one GPU
         run: python -m scripts.full_stack_abba --out g24-full-stack.json
+      - name: Report the per-family gate verdict
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, os, pathlib
+          path = pathlib.Path('g24-full-stack.json')
+          if not path.exists():
+              raise SystemExit('no receipt')
+          report = json.loads(path.read_text())
+          lines = ['| family | speedup est [95% low] | ppl ratio | quality p | passed |',
+                   '|---|---|---|---|---|']
+          for family, result in report['families'].items():
+              s = result['summary']
+              lines.append(f"| {family} | {s['speedup']['estimate']:.3f} [{s['speedup']['low']:.3f}] "
+                           f"| {s['ppl_ratio']['estimate']:.3f} | {s['quality_p']:.4f} "
+                           f"| {s['passed']} |")
+          lines.append(f"overall passed: {report['passed']}")
+          summary = '\n'.join(lines)
+          print(summary)
+          with open(os.environ.get('GITHUB_STEP_SUMMARY', '/dev/null'), 'a') as f:
+              f.write(summary + '\n')
+          PY
       - uses: actions/upload-artifact@v4
         if: always()
         with:
