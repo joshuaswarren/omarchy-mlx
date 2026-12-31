@@ -90,14 +90,15 @@ jobs:
           snap > "$PWD/.g29-witness.start"
           resets_before=$(dmesg -T 2>/dev/null | grep -c 'reset started' || true)
           # Acoustic preflight: the thermal-ceiling receipt requires the host mic,
-          # so fail here (seconds) rather than after the model loads.
+          # so fail here (seconds) rather than after the model loads. The unit has
+          # no RUNNER_TEMP (GitHub-only), so the scratch wav lands in the checkout.
           if ! arecord -D "${G29_AUDIO_DEVICE:-default}" -d 1 -f S16_LE \
-               -r "${G29_AUDIO_RATE:-48000}" -c 1 "$RUNNER_TEMP/g29-mic-preflight.wav" >/dev/null 2>&1; then
+               -r "${G29_AUDIO_RATE:-48000}" -c 1 "$PWD/.g29-mic-preflight.wav" >/dev/null 2>&1; then
             echo "g29 leg: acoustic preflight failed on device '${G29_AUDIO_DEVICE:-default}'" >&2
             echo "1" > "$G29_LEG_RC"
             exit 1
           fi
-          rm -f "$RUNNER_TEMP/g29-mic-preflight.wav"
+          rm -f "$PWD/.g29-mic-preflight.wav"
           if timeout -k 15s 40m python3 scripts/bench_egpu_slots.py --model "$EGPU_POOL_MODEL" --output "$EGPU_SLOTS_RECEIPT"; then
             rc=0
           else
