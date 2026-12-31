@@ -49,3 +49,96 @@ def test_gate_verdicts(tmp_path, min_ratio, expected):
 def test_gate_names_a_missing_receipt(tmp_path):
     result = _run("gate", "--receipt", str(tmp_path / "absent.json"))
     assert result.returncode == 2
+
+
+WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "g24-egpu-bench.yml"
+LEG_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "ci" / "g24_leg.sh"
+
+
+def _leg_step_run() -> str:
+    """The run text of the ABBA-leg step, parsed from the real workflow."""
+    yaml = pytest.importorskip("yaml")
+    doc = yaml.safe_load(WORKFLOW.read_text())
+    steps = doc["jobs"]["egpu-leg"]["steps"]
+    runs = [s["run"] for s in steps if s.get("name", "").startswith("Run the ABBA leg") and "run" in s]
+    assert len(runs) == 1, "the workflow must have exactly one ABBA-leg run step"
+    return runs[0]
+
+
+def test_leg_step_and_body_parse():
+    """w71, round 5: an inline bash -c body broke on its first apostrophe and
+    the benchmark ran outside the lock. Pin the syntax of both the step text
+    and the body file, and pin that the step still delegates to the file
+    under flock -n -E 75."""
+    run_text = _leg_step_run()
+    proc = subprocess.run(["bash", "-n"], input=run_text, text=True, capture_output=True,
+                          timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    proc = subprocess.run(["bash", "-n", str(LEG_SCRIPT)], capture_output=True, text=True,
+                          timeout=60, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert "flock -n -E 75 /tmp/m1-gpu.lock bash scripts/ci/g24_leg.sh" in run_text
+
+
+def _hold_lock(lock: Path):
+    """Hold a flock on ``lock`` from a detached child for ~60 s."""
+    holder = subprocess.Popen(
+        ["flock", str(lock), "sleep", "60"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    # flock(1) blocks until it owns the file; the parent must not race the
+    # leg below, so wait for the exclusive hold before returning.
+    probe = subprocess.run(
+        ["flock", "-n", str(lock), "true"], capture_output=True, timeout=60, check=False)
+    assert probe.returncode != 0, "the lock holder did not take the lock in time"
+    return holder
+
+
+def test_leg_step_exits_75_when_the_lock_is_held(tmp_path):
+    """With the GPU lock held, the step must end 75 and never start the leg."""
+    import os
+
+    lock = tmp_path / "m1-gpu.lock"
+    lock.touch()
+    holder = _hold_lock(lock)
+    env = dict(os.environ,
+               LEG_PYTHON=str(tmp_path / "no-python"),
+               LEG_CYCLES="1", LEG_TOKENS="6",
+               RUNNER_TEMP=str(tmp_path / "rt"))
+    (tmp_path / "rt").mkdir()
+    proc = subprocess.run(
+        ["flock", "-n", "-E", "75", str(lock), "bash", str(LEG_SCRIPT)],
+        capture_output=True, text=True, timeout=90, check=False, env=env)
+    holder.kill()
+    assert proc.returncode == 75, (proc.returncode, proc.stdout, proc.stderr)
+
+
+def test_leg_body_reaches_the_benchmark_when_unlocked(tmp_path):
+    """Without a competing holder, the step body runs and reaches the
+    benchmark (stub interpreter; G24_LEG_BENCH_ONLY keeps the test offline)."""
+    import os
+    import textwrap
+
+    stub = tmp_path / "stub-python"
+    marker = tmp_path / "bench-ran"
+    stub.write_text(textwrap.dedent(f"""
+        #!/usr/bin/env bash
+        echo "$@" > {marker}
+    """))
+    stub.chmod(0o755)
+    rt = tmp_path / "rt"
+    rt.mkdir()
+    env = dict(os.environ,
+               LEG_PYTHON=str(stub), LEG_CYCLES="1", LEG_TOKENS="6",
+               RUNNER_TEMP=str(rt), G24_LEG_BENCH_ONLY="1")
+    lock = tmp_path / "free.lock"
+    lock.touch()
+    proc = subprocess.run(
+        ["flock", "-n", "-E", "75", str(lock), "bash", str(LEG_SCRIPT)],
+        capture_output=True, text=True, timeout=90, check=False, env=env,
+        cwd=LEG_SCRIPT.parents[2])
+    assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+    assert marker.exists()
+    argv = marker.read_text().split()
+    assert argv[0] == "scripts/spec_quant_abba.py" and "--rule-target" in argv
+    assert "--out" in argv and argv[argv.index("--out") + 1].endswith("result.json")

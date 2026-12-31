@@ -122,36 +122,11 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/g24"
           set +e
-          flock -n -E 75 /tmp/m1-gpu.lock bash -c '
-            set -euo pipefail
-            # Runner-local overlay venv over the serving venv's site-packages:
-            # a .pth file appends the serving venv (where the omarchy Metal
-            # mlx build lives) AFTER this venv's own site-packages, so the
-            # pinned, fully patched mlx-lm below shadows the serving copy
-            # while mlx resolves to the Metal build. The serving venv itself
-            # is not written by this leg, and a run that fails mid-repair
-            # leaves nothing behind ($RUNNER_TEMP is per-run). (An earlier
-            # sudo repair pass on run 52922611041 did modify the serving
-            # venv; that path is gone.)
-            VENV="$RUNNER_TEMP/g24-venv"
-            rm -rf "$VENV"
-            "$LEG_PYTHON" -m venv "$VENV"
-            SP="$("$VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-            PARENT_SITE="$("$LEG_PYTHON" -c 'import mlx.core, os; print(os.path.dirname(os.path.dirname(mlx.core.__file__)))')"
-            printf '%s\n' "$PARENT_SITE" > "$SP/_g24-parent-site.pth"
-            # The version the 0.32 patch series and its tests pin
-            # (tests/test_apply_mlxlm_series.py VERSIONS); mlx-lm 0.32.x
-            # release builds drift from the series and must not be patched.
-            "$VENV/bin/python" -m pip install --no-deps --quiet "mlx-lm==0.32.0"
-            bash scripts/apply-mlx-lm-patches.sh "$VENV"
-            # The benchmark must measure the overlay venv's patched mlx_lm,
-            # with mlx resolving to the Metal build through the parent site.
-            "$VENV/bin/python" -c 'import sys, mlx.core, mlx_lm; venv = sys.argv[1]; assert mlx_lm.__file__.startswith(venv), "mlx_lm is not from the overlay venv: " + mlx_lm.__file__; print("mlx:", mlx.core.__file__); print("mlx_lm:", mlx_lm.__file__)' "$VENV"
-            "$VENV/bin/python" scripts/spec_quant_abba.py \
-              --cycles "$LEG_CYCLES" --tokens "$LEG_TOKENS" \
-              --rule-target --bootstrap 10000 \
-              --out "$RUNNER_TEMP/g24/result.json"
-          ' 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
+          # The body lives in scripts/ci/g24_leg.sh: an inline bash -c body
+          # broke the moment it contained an apostrophe or a python -c, and
+          # at c5c86b7fca that ended the quoted text early and the benchmark
+          # ran outside the lock.
+          flock -n -E 75 /tmp/m1-gpu.lock bash scripts/ci/g24_leg.sh 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
           rc=${PIPESTATUS[0]}
           set -e
           if [ "$rc" -eq 75 ]; then
