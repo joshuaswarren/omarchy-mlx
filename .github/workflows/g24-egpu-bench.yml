@@ -112,8 +112,8 @@ jobs:
       - name: Check the interpreter before touching the GPU
         run: |
           set -euo pipefail
-          "$LEG_PYTHON" -c 'import mlx.core as mx; print("mlx", mx.__version__, mx.default_device())' || {
-            echo "LEG_PYTHON=$LEG_PYTHON has no usable mlx" >&2
+          "$LEG_PYTHON" -c 'import mlx.core as mx; print("mlx", mx.__version__, mx.default_device()); assert hasattr(mx.fast, "stq_decode"), "the serving mlx build predates mx.fast.stq_decode (#3048); rebuild and reinstall the serving wheel before this leg can run"' || {
+            echo "LEG_PYTHON=$LEG_PYTHON has no usable mlx (or no stq_decode)" >&2
             ls /usr/lib/omarchy-mlx/venv/bin/python "$HOME"/venv*/bin/python 2>/dev/null || true
             exit 3
           }
