@@ -54,15 +54,18 @@ onto a device feature the logical device enables (`M2vDeviceFeatures` in
 texture family is mapped: `SparseResidency` needs `sparseResidency` and
 `shaderResourceResidency`, `MinLod` needs `shaderResourceMinLod`, and the
 device chain enables none of the three, so such a module is refused today.
-Sparse page binding has no shader capability: the backend enables
-`VkPhysicalDeviceFeatures::sparseBinding` where the device reports the
-feature and a sparse-capable queue, and `CapabilityReport::sparse_binding`
-records that pair. A module may bind only the arguments it reads: its
-bindings are dense, and each lists the ordinal of the kernel buffer it takes,
-so a dropped unused argument leaves a gap in the ordinals but none in the
-bindings. Anything else fails the metal2vk route for that kernel with the
-reason logged, and the translator route runs it. A module that failed
-spirv-val never dispatches.
+`SparseTexture`, the capability the metal2vk route emits for Metal sparse
+textures, maps onto `VkPhysicalDeviceFeatures::sparseBinding`: the backend
+enables it where the device reports the feature and a sparse-capable queue
+(`CapabilityReport::sparse_binding` records that pair) and backs sparse
+requests with fully bound opaque memory, so page binding is the only feature
+the capability needs and a module declaring it is admitted exactly when the
+logical device enables the pair. A module may bind only the arguments it
+reads: its bindings are dense, and each lists the ordinal of the kernel
+buffer it takes, so a dropped unused argument leaves a gap in the ordinals
+but none in the bindings. Anything else fails the metal2vk route for that
+kernel with the reason logged, and the translator route runs it. A module
+that failed spirv-val never dispatches.
 
 A resolved module, or the reason it failed, is remembered for the life of
 the process, so a failing kernel runs `m2v-compile` at most once and every

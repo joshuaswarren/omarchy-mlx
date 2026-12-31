@@ -857,6 +857,11 @@ std::string validate_dispatch(
        &M2vDeviceFeatures::sparse_residency,
        &M2vDeviceFeatures::shader_resource_residency},
       {"MinLod", &M2vDeviceFeatures::shader_resource_min_lod, nullptr},
+      // SparseTexture (Metal sparse textures): the backend backs sparse
+      // requests with fully bound opaque memory, so page binding is the
+      // only feature the capability needs; CapabilityReport::sparse_binding
+      // reports the same enable pair.
+      {"SparseTexture", &M2vDeviceFeatures::sparse_binding, nullptr},
       {"AtomicFloat32AddEXT",
        &M2vDeviceFeatures::shader_buffer_float32_atomic_add,
        &M2vDeviceFeatures::shader_shared_float32_atomic_add},

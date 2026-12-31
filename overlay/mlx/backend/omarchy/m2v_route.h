@@ -160,6 +160,12 @@ struct M2vDeviceFeatures {
   bool sparse_residency{false};
   bool shader_resource_residency{false};
   bool shader_resource_min_lod{false};
+  // SparseTexture (the capability the metal2vk route emits for Metal
+  // sparse textures) binds through sparseBinding: CapabilityReport::
+  // sparse_binding reports that enable pair, the backend backs sparse
+  // requests with fully bound opaque memory, and no sparseResidency* bit
+  // is ever enabled, so page binding is the only feature it needs.
+  bool sparse_binding{false};
   // Metal atomic parity (#2763): atomic<float> lowers to
   // AtomicFloat32AddEXT and atomic_ulong to Int64Atomics. The reflection
   // records the declared capability but not each atomic's storage class,

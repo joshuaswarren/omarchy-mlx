@@ -5448,6 +5448,9 @@ void CustomKernel::eval_gpu(
           m2v_caps.shader_buffer_int64_atomics;
       m2v_features.shader_shared_int64_atomics =
           m2v_caps.shader_shared_int64_atomics;
+      // SparseTexture modules (Metal sparse textures) need the device's
+      // sparseBinding pair as CapabilityReport reports it.
+      m2v_features.sparse_binding = m2v_caps.sparse_binding;
       const std::string problem = m2v::validate_dispatch(
           module.reflection,
           bindings.size(),
