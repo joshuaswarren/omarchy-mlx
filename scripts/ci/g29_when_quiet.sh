@@ -45,7 +45,7 @@ while :; do
   sleep 60
 done
 echo "dispatching $WORKFLOW on main"
-gh workflow dispatch "$WORKFLOW" --repo "$REPO" --ref main
+gh workflow run "$WORKFLOW" --repo "$REPO" --ref main
 RUN_ID=$(gh run list --repo "$REPO" --workflow "$WORKFLOW" --limit 1 --json databaseId -q '.[0].databaseId')
 RUN_URL="https://github.com/$REPO/actions/runs/$RUN_ID"
 echo "run: $RUN_URL"
