@@ -4943,8 +4943,9 @@ TEST_CASE("BEY-05 G13C lm_head R2S32 default, midsb fallback") {
 
 // BEY-02: the 1024-thread lowreg R2S32 lm_head build with mid-loop
 // scale/bias issue (QmmVecQ4WordSubgroupBF16R2S32W2FastMidsbB1) is an
-// env-only screen arm — no device default until the matched 13m1mbp
-// ABBA reads out. =1 arms, =0 or unset keeps the plain R2S32W2FastB1
+// env-only screen arm — the matched G13G ABBA read out bit-exact and
+// perf-neutral, so no device default. =1 arms, =0 or unset keeps the
+// plain R2S32W2FastB1
 // pick; an empty string behaves as unset.
 TEST_CASE("BEY-02 lm_head r2s32 midsb screen arm") {
   using namespace omarchy;

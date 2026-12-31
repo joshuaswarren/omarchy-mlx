@@ -17901,7 +17901,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
                  std::strcmp(lmb1_env, "0") != 0);
             // BEY-02 MIDSB screen arm (same as the composed QuantizedMatmul
             // site): 1024-thread lowreg R2S32 build with mid-loop
-            // scale/bias issue; env-only until the 13m1mbp ABBA reads out.
+            // scale/bias issue; stays env-only - the G13G ABBA read
+            // bit-exact and perf-neutral.
             const char* lm_midsb_env =
                 omarchy::env_str("MLX_OMARCHY_LM_R2S32_MIDSB");
             if (lm_fo && lmb1_allow &&
