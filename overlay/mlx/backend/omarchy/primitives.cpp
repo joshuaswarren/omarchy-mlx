@@ -39155,6 +39155,23 @@ void ScaledDotProductAttention::eval_gpu(
               hw.max_compute_work_group_invocations >= 256u &&
               hw.max_compute_shared_memory_size >= 28928u);
     }
+    // Reuse halves the lane count, not the tile or its shared storage.
+    // Keep the parent gate above, and never let a simulated B60 opt in
+    // different hardware (or vice versa).
+    const char* reuse_env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_TILE_REUSE");
+    const auto reuse_ok = [&](const omarchy::CapabilityReport& caps) {
+      return caps.shader_int64 && omarchy::sdpa_prefill_tile_reuse_requested(
+          reuse_env,
+          caps.vendor_id,
+          caps.device_id,
+          caps.driver_id == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,
+          params.matrix_m,
+          params.matrix_n);
+    };
+    const auto flash_kernel =
+        reuse_ok(flash_caps) && reuse_ok(encoder.device().hardware_capabilities())
+        ? omarchy::ComputeKernel::SdpaPrefillFlashBF16Hd128Reuse
+        : omarchy::ComputeKernel::SdpaPrefillFlashBF16Hd128;
     constexpr int kFlashRowsPerTile = 32;
     const int q_tiles = (q_len + kFlashRowsPerTile - 1) / kFlashRowsPerTile;
     // One q tile per dispatch: all heads ride the same dispatch, the
@@ -39176,7 +39193,7 @@ void ScaledDotProductAttention::eval_gpu(
     for (int tile = 0; tile < q_tiles; ++tile) {
       params.dims = checked_u32(tile, tag, out);
       encoder.dispatch_compute(
-          omarchy::ComputeKernel::SdpaPrefillFlashBF16Hd128,
+          flash_kernel,
           flash_bindings,
           params,
           1u,

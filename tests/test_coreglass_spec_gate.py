@@ -9,6 +9,8 @@ import yaml
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/kernel-numerics.yml"
 GATE = "coreglass-spec-gate"
 SPILL_GATE = "coreglass-spill-occupancy-spec"
+PROOF_GATE = "coreglass-kernel-proof-receipts"
+REQUIRED_GATES = (GATE, SPILL_GATE, PROOF_GATE)
 
 
 class CoreglassWorkflowTests(unittest.TestCase):
@@ -20,7 +22,7 @@ class CoreglassWorkflowTests(unittest.TestCase):
 
     def test_every_pr_runs_the_gates_without_optional_steps(self):
         self.assertIsNone(self.events["pull_request"])
-        for gate in (GATE, SPILL_GATE):
+        for gate in REQUIRED_GATES:
             with self.subTest(gate=gate):
                 job = self.jobs[gate]
                 self.assertEqual(job.get("name", gate), gate)
@@ -39,6 +41,11 @@ class CoreglassWorkflowTests(unittest.TestCase):
         for command in ("check", "negative-control"):
             self.assertIn(f"coreglass_spec_bundle.py {command} --pack gpu-registers", commands)
 
+    def test_the_proof_gate_checks_the_receipt_and_its_control(self):
+        commands = "\n".join(s.get("run", "") for s in self.jobs[PROOF_GATE]["steps"])
+        for command in ("check", "negative-control"):
+            self.assertIn(f"coreglass_kernel_proof_receipts.py {command}", commands)
+
     def test_pinned_bundle_and_repository_checks_run_together(self):
         steps = self.jobs[GATE]["steps"]
         refs = [s["with"]["ref"] for s in steps
@@ -47,6 +54,8 @@ class CoreglassWorkflowTests(unittest.TestCase):
         self.assertRegex(refs[0], r"^[0-9a-f]{40}$")
         commands = "\n".join(s.get("run", "") for s in steps)
         for command in ("coreglass check-specs", "specs/evidence/ci.json",
+                        "coreglass_spec_bundle.py check --pack ane-hardware",
+                        "coreglass_spec_bundle.py negative-control --pack ane-hardware",
                         "scripts/ci/coreglass_evidence.py", "test_coreglass_evidence.py",
                         "check_compute_kernel_wiring.py", "fused_parity_gate.py check",
                         "fused_parity_gate.py check --negative-control",
@@ -57,14 +66,14 @@ class CoreglassWorkflowTests(unittest.TestCase):
     def test_required_check_propagates_unsuccessful_gate(self):
         job = self.jobs["spec"]
         self.assertEqual(job["name"], "numerics spec")
-        self.assertEqual(job["needs"], [GATE, SPILL_GATE])
+        self.assertEqual(job["needs"], list(REQUIRED_GATES))
         self.assertEqual(job["if"], "${{ !cancelled() }}")
         guard = job["steps"][0]["run"]
         outcomes = ("success", "failure", "skipped", "cancelled")
-        for results in itertools.product(outcomes, repeat=2):
+        for results in itertools.product(outcomes, repeat=len(REQUIRED_GATES)):
             with self.subTest(results=results):
                 command = guard
-                for gate, result in zip((GATE, SPILL_GATE), results):
+                for gate, result in zip(REQUIRED_GATES, results):
                     command = command.replace(f"${{{{ needs.{gate}.result }}}}", result)
                 run = subprocess.run(["bash", "-ec", command], check=False)
                 self.assertEqual(run.returncode == 0, set(results) == {"success"})

@@ -403,6 +403,70 @@ two `MLX_OMARCHY_*` switches. The step summary carries the table, and
 `egpu-slots.json` with the server log upload as
 `egpu-slots-<run_id>-<attempt>`. Pull requests run the contract tests and the
 planted-defect suite only.
+## Ten-minute thermal soak of the eGPU pool
+
+[`bench_egpu_pool_soak.py`](../scripts/bench_egpu_pool_soak.py) holds **eight
+agent slots on every external Vulkan card for ten minutes** and fails if any
+card reaches **90 °C**. Each card gets its own pinned server and an even share
+of the eight slots: one card carries all eight, two carry four each. The host
+requirements and the prompts are those of the shared-prefix benchmark above.
+
+```bash
+export MLX_OMARCHY_ALLOW_NON_APPLE=1 MLX_OMARCHY_FOREIGN_ICD=1
+export VK_DRIVER_FILES=/path/to/a_icd.json:/path/to/b_icd.json   # one manifest per card driver
+export EGPU_POOL_MODEL=/path/to/local/Qwen3-4B-Instruct-2507-4bit
+export EGPU_SOAK_RECEIPT="$PWD/egpu-pool-soak.json"  # new file
+flock -n /tmp/m1-gpu.lock timeout -k 15s 20m \
+  python3 scripts/bench_egpu_pool_soak.py --model "$EGPU_POOL_MODEL" --output "$EGPU_SOAK_RECEIPT"
+python3 scripts/ci/egpu_pool_soak_receipt.py "$EGPU_SOAK_RECEIPT"
+```
+
+Every card is sampled every 0.5 s, from the first request on, at its hottest
+sensor. The first sample at or over the ceiling stops all servers; the receipt
+is still written and both commands exit 1. `--ceiling-c` sets a lower ceiling;
+a higher one is refused. The receipt lists each card's peak temperature, its
+margin to the ceiling and when the peak occurred, and names any external card
+without a usable Vulkan driver, which the soak does not measure.
+
+A run below the ceiling passes only if every card was under load for the full
+600 s: gaps between waves of at most 2 s, at least 95% of the time inside a
+wave, all slots decoding together, and no temperature gap over 3 s.
+
+For CI, dispatch [eGPU pool thermal soak](../.github/workflows/egpu-pool-soak.yml)
+on `main` with the runner configured as above. The table goes to the run
+summary, and `egpu-pool-soak.json` with the server logs uploads as
+`egpu-pool-soak-<run_id>-<attempt>`, also when the soak fails.
+
+
+## Agent slots on a two-eGPU pool (llama.cpp)
+
+[`bench_egpu_pair_llama.py`](../scripts/bench_egpu_pair_llama.py) measures **4, 8 and 16
+agent slots on two external GPUs together**, against each card alone, when the two cards
+run different llama.cpp backends: the Arc Pro B60 through the Vulkan build with the Intel
+ICD pinned and `--device Vulkan0`, the RTX 5060 Ti through the CUDA build with every
+Vulkan variable unset.
+
+- **Split:** pooled slots divide in proportion to the rates the two cards reached alone at
+  the same slot count. Each card gets at least one slot.
+- **Aggregate tok/s:** all completion tokens over the wall time of the wave, so the slower
+  card's finish counts.
+- **Scaling:** pooled aggregate over the *faster* single card at the same slot count. A
+  pool that does not scale is a valid receipt and the table says so.
+- **Temperature:** both cards are sampled at 2 Hz — NVIDIA through `nvidia-smi`, the B60
+  through its xe hwmon. Every arm starts with both cards at or below 50 °C, and peaks are
+  reported per card and arm.
+
+It needs both cards free, a GGUF that fits each card, and the two llama.cpp builds. The run
+refuses to start when another process holds the NVIDIA card or a port is already serving.
+
+```sh
+python3 scripts/bench_egpu_pair_llama.py \
+  --model /path/to/model.gguf --prompt-file prompt.txt --output egpu-pair-llama.json \
+  --vulkan-binary ~/src/llama.cpp/build-vk-r13/bin/llama-server \
+  --cuda-binary ~/src/llama.cpp/build-cuda-5060/bin/llama-server \
+  --source-commit "$(git rev-parse HEAD)"
+python3 scripts/ci/egpu_pair_llama_receipt.py egpu-pair-llama.json
+```
 
 ## Batch decode on the NVIDIA eGPU (RTX 5060 Ti 16 GB, jw16)
 

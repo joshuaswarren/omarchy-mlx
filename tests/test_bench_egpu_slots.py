@@ -2,20 +2,23 @@
 
 import http.server
 import json
+import math
 import os
 import re
 import sys
 import threading
 import time
 import types
+import wave
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 
-from scripts import bench_egpu_pool, bench_egpu_slots as bench, egpu_slots_server as launcher
+from scripts import acoustic_capture, bench_egpu_pool
+from scripts import bench_egpu_slots as bench
+from scripts import egpu_slots_server as launcher
 from scripts.ci import egpu_slots_receipt as gate
-
 
 # --- Fake server: the pinned wire contract, served from a thread -------------------
 
@@ -54,8 +57,17 @@ class FakeServer:
                 self.wfile.write(body)
 
             def do_GET(self):
-                if self.path == "/health":
-                    self.json({"status": "ok"})
+                if self.path.split("?", 1)[0] == "/health":
+                    self.json({
+                        "status": "ok",
+                        "state": "nominal",
+                        "max_agent_slots": max(gate.LEVELS),
+                        "batch_size": max(gate.LEVELS),
+                        "prefill_batch_size": max(gate.LEVELS),
+                        "batch_size_multiplier": 1.0,
+                        "queueing": False,
+                        "queued": 0,
+                    })
                 elif self.path == "/g29/trace":
                     self.json(server.trace)
                 elif self.path == "/g29/cache":
@@ -145,27 +157,115 @@ class FakeCard:
     def __init__(self, readings=None):
         self.readings = list(readings or [55.0])
         self.calls = 0
+        self.fan_calls = 0
 
     def temperature(self):
         value = self.readings[min(self.calls, len(self.readings) - 1)]
         self.calls += 1
         return value
 
+    def fan_rpm(self):
+        self.fan_calls += 1
+        return 900 + self.fan_calls
+
+
+def fixture_acoustic(receipt, idle_window):
+    """Regenerate the v2 acoustic block around the real measured windows.
+
+    The synthetic fixture's windows belong to the synthetic timeline; after the
+    real measurement core runs, the block must describe the measured windows so
+    the gate's series recompute checks the real brackets. The fake waves are
+    sub-second, so every measured bracket is padded outward by 1.5 s to carry
+    complete 1 Hz frames; the gate only requires the acoustic window to COVER
+    the measured one, and the hardware bench brackets them exactly.
+    """
+    windows = {
+        "idle": (idle_window["start_ns"], idle_window["end_ns"]),
+        "cold": (receipt["cold"]["start_ns"] - 1_500_000_000, receipt["cold"]["end_ns"] + 1_500_000_000),
+    }
+    windows.update(
+        {
+            str(level["slots"]): (level["start_ns"] - 1_500_000_000, level["end_ns"] + 1_500_000_000)
+            for level in receipt["levels"]
+        }
+    )
+    wav_start_ns = idle_window["start_ns"]
+    end_ns = max(window[1] for window in windows.values())
+    window_levels = {"idle": -32.0, "cold": -38.5, "4": -41.0, "8": -44.5, "16": -52.3}
+    series = []
+    for t_s in range(int((end_ns - wav_start_ns) // 1e9)):
+        frame_start_ns = wav_start_ns + t_s * 1e9
+        value = -40.0
+        for name, (start, end) in windows.items():
+            if frame_start_ns >= start and frame_start_ns + 1e9 <= end:
+                value = window_levels[name]
+                break
+        series.append({"t_s": t_s, "laeq_afs_db": value})
+    receipt["acoustic"] = {
+        "wav": "fixture.acoustic.wav",
+        "wav_sha256": "f" * 64,
+        "wav_start_ns": wav_start_ns,
+        "wav_seconds": round((end_ns - wav_start_ns) / 1e9, 3),
+        "device": "fixture-mic",
+        "rate": 48000,
+        "channels": 1,
+        "bits": 16,
+        "method": "fixture method",
+        "series_1hz": series,
+        "windows": {
+            name: {
+                "start_ns": start,
+                "end_ns": end,
+                "laeq_afs_db": round(gate.window_laeq_from_series(series, start, end, wav_start_ns), 2),
+            }
+            for name, (start, end) in windows.items()
+        },
+        "bands": {
+            "window": "16",
+            "center_hz": [float(f) for f in (20, 25, 31.5, 40, 50, 63, 80, 100, 125, 160,
+                                              200, 250, 315, 400, 500, 630, 800, 1000, 1250, 1600, 2000)],
+            "laeq_afs_db": [round(-45.0 + 0.1 * i, 2) for i in range(21)],
+        },
+    }
+
 
 def measured(server, card=None):
-    """Run the real measurement core against the fake server and validate the receipt."""
+    """Run the real measurement core against the fake server and validate the receipt.
+
+    The idle bracket ahead of the cold wave is fabricated at fixture level (a real
+    15+ s idle would slow every test); its admission and fan readings are the same
+    fixture blocks the sampler records, on the measured timeline.
+    """
     receipt = gate.synthetic()
-    sampler = bench.Sampler(card or FakeCard())
+    sampler = bench.Sampler(card or FakeCard(), server.port)
     cold, levels = bench.measure(server.port, sampler)
+    idle_window = {"start_ns": cold["start_ns"] - 20_000_000_000, "end_ns": cold["start_ns"]}
+    nominal = {
+        "state": "nominal",
+        "max_agent_slots": max(gate.LEVELS),
+        "batch_size": max(gate.LEVELS),
+        "prefill_batch_size": max(gate.LEVELS),
+        "batch_size_multiplier": 1.0,
+        "queueing": False,
+        "queued": 0,
+    }
+    idle_samples = [
+        {"t_ns": idle_window["start_ns"] + i * int(gate.SAMPLE_INTERVAL_S * 1e9),
+         "c": 50.0, "fan_rpm": 900, "admission": dict(nominal)}
+        for i in range(40)
+    ]
     receipt.update(
         cold=cold,
         levels=levels,
         temperature={
             "sensor": receipt["device"]["sensor"],
             "sample_interval_s": gate.SAMPLE_INTERVAL_S,
-            "samples": sorted(sampler.samples, key=lambda s: s["t_ns"]),
+            "samples": sorted(idle_samples + list(sampler.samples), key=lambda s: s["t_ns"]),
         },
     )
+    receipt["idle_window"] = idle_window
+    receipt["thermal_events"] = []
+    fixture_acoustic(receipt, idle_window)
     receipt["summary"] = gate.summarize(receipt)
     return receipt
 
@@ -189,11 +289,11 @@ def test_measure_produces_a_valid_receipt_at_every_level(server):
 def test_every_slot_sends_the_shared_prefix_and_its_own_tail(server):
     receipt = measured(server)
     for level in receipt["levels"]:
-        for wave in [level["warmup"], *level["rounds"]]:
-            assert [s["slot"] for s in wave["slots"]] == list(range(level["slots"]))
-            for slot in wave["slots"]:
+        for leg in [level["warmup"], *level["rounds"]]:
+            assert [s["slot"] for s in leg["slots"]] == list(range(level["slots"]))
+            for slot in leg["slots"]:
                 assert slot["prompt_tokens"] - slot["cached_tokens"] <= gate.suffix_bound(slot["slot"])
-                assert 0 <= slot["first_ns"] < slot["last_ns"] <= wave["wall_ns"]
+                assert 0 <= slot["first_ns"] < slot["last_ns"] <= leg["wall_ns"]
                 assert slot["first_ns"] > 0  # every slot waited for at least one prefill
     digests = [{s["slot"]: s["text_sha256"] for s in level["warmup"]["slots"]} for level in receipt["levels"]]
     assert len({d for level in digests for d in level.values()}) == 16  # every slot has its own output
@@ -270,9 +370,59 @@ def test_read_stream_surfaces_server_errors_and_missing_usage():
 
 
 def test_http_json_reaches_health_and_reports_unknown_routes(server):
-    assert bench.http_json(server.port, "/health") == {"status": "ok"}
+    health = bench.http_json(server.port, "/health")
+    assert health["status"] == "ok"
+    assert health["max_agent_slots"] == max(gate.LEVELS)
     with pytest.raises(RuntimeError, match="HTTP 404"):
         bench.http_json(server.port, "/missing")
+
+
+def test_admission_poll_records_the_governor_block(server):
+    block = bench.admission(server.port)
+    assert block["state"] == "nominal"
+    assert block["max_agent_slots"] == max(gate.LEVELS)
+    assert block["batch_size_multiplier"] == 1.0
+    assert bench.admission(server.port + 1) is None  # a dead port is a missed poll, not a crash
+
+
+def test_sampler_records_fan_rpm_and_admission(server):
+    sampler = bench.Sampler(FakeCard([55.0]), server.port)
+    sample = sampler.take()
+    assert sample["c"] == 55.0
+    assert sample["fan_rpm"] >= 0
+    assert sample["admission"]["state"] == "nominal"
+    assert sampler.take()["fan_rpm"] > sample["fan_rpm"]
+
+
+def test_acoustic_analyzer_reduces_a_sine_to_its_a_weighted_level(tmp_path):
+    pytest.importorskip("numpy")
+    rate, seconds = 48000, 3
+    path = tmp_path / "tone.wav"
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(
+            b"".join(
+                int(32767 * math.sin(2 * math.pi * 1000.0 * n / rate)).to_bytes(2, "little", signed=True)
+                for n in range(rate * seconds)
+            )
+        )
+    out = acoustic_capture.analyze(
+        path,
+        {"idle": (0, int(1e9)), "load": (int(1e9), int(3e9))},
+        wav_start_ns=0,
+        device="test-mic",
+    )
+    assert out["rate"] == 48000 and out["channels"] == 1 and out["bits"] == 16
+    # A full-scale 1 kHz sine sits at -3.01 dB(A) FS: A(1 kHz) is 0 by definition.
+    assert abs(out["windows"]["idle"]["laeq_afs_db"] + 3.01) <= 0.15
+    assert abs(out["windows"]["load"]["laeq_afs_db"] + 3.01) <= 0.15
+    # The gate recomputes the same number from the series alone.
+    recomputed = gate.window_laeq_from_series(out["series_1hz"], int(1e9), int(3e9), 0)
+    assert abs(recomputed - out["windows"]["load"]["laeq_afs_db"]) <= 0.01
+    assert out["bands"] is None  # no band window requested, no band table
+    assert len(out["series_1hz"]) == seconds  # one 1 Hz frame per complete second
 
 
 def test_bound_port_comes_from_the_servers_own_report(tmp_path):
@@ -630,6 +780,19 @@ def inventory():
     ]
     mx = SimpleNamespace(gpu="gpu", device_count=lambda _: len(infos), device_info=infos.__getitem__, Device=lambda _, i: i)
     return mx, {"devices": rows}, infos
+
+
+def test_card_identity_carries_every_device_field_the_slots_gate_requires(monkeypatch):
+    # The slots gate's check_header reads device["device_type"] == "discrete"
+    # (KeyError: 'device_type' on the 2026-12-31 hardware run); the recorded
+    # device block is Card.identity() plus before_c/after_c/reopen.
+    monkeypatch.setenv("EGPU_FIRMWARE_1", "test-fw")
+    mx, data, _ = inventory()
+    (card,) = bench_egpu_pool.select_cards(mx, data, count=1)
+    identity = card.identity()
+    assert identity["device_type"] == "discrete"
+    for key in ("external", "device_type", "device_name", "driver", "firmware", "sensor", "index"):
+        assert identity.get(key) not in (None, ""), key
 
 
 def test_select_cards_count_one_returns_the_first_external_card():

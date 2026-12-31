@@ -99,6 +99,23 @@ class Card:
             raise ValueError(f"invalid GPU temperature for device {self.device.index}")
         return value
 
+    def fan_rpm(self):
+        """Fastest tach on the card, or None when the card exposes none.
+
+        The xe and amdgpu hwmon devices publish fan*_input in RPM. NVIDIA
+        cards report a duty percentage through nvidia-smi, which is not an
+        RPM, so an NVIDIA card records no fan_rpm rather than a converted
+        guess.
+        """
+        if self.info["vendor_id"] == 0x10DE:
+            return None
+        values = []
+        for channel in self.sysfs.glob("hwmon/hwmon*/fan*_input"):
+            raw = channel.read_text().strip()
+            if raw.isdigit():
+                values.append(int(raw))
+        return max(values) if values else None
+
     def identity(self):
         if self.info["vendor_id"] == 0x10DE:
             firmware = self.nvidia("vbios_version")
@@ -111,9 +128,16 @@ class Card:
         return {
             "index": self.device.index,
             "external": True,
+            # select_cards only admits inventory rows whose device_type is
+            # "discrete", so every card this harness can record is discrete.
+            # The slots gate's check_header requires the field on the recorded
+            # device block (KeyError: 'device_type' without it, G29 hardware
+            # run 2026-12-31).
+            "device_type": "discrete",
             **self.info,
             "firmware": firmware,
             "sensor": "nvidia-smi:temperature.gpu" if self.info["vendor_id"] == 0x10DE else "pci:hwmon:max",
+            "fan_sensor": "nvidia-smi:fan.speed" if self.info["vendor_id"] == 0x10DE else "pci:hwmon:fan",
         }
 
 

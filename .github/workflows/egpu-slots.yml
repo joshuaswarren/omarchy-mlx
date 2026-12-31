@@ -48,6 +48,9 @@ jobs:
       MLX_OMARCHY_ALLOW_NON_APPLE: '1'
       MLX_OMARCHY_FOREIGN_ICD: '1'
       EGPU_SLOTS_RECEIPT: ${{ github.workspace }}/egpu-slots.json
+      G29_AUDIO_DEVICE: ${{ vars.G29_AUDIO_DEVICE || 'default' }}
+      G29_AUDIO_RATE: ${{ vars.G29_AUDIO_RATE || '48000' }}
+      G29_IDLE_WINDOW_S: ${{ vars.G29_IDLE_WINDOW_S || '20' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -86,6 +89,16 @@ jobs:
           snap() { for p in $foreign_pids; do j=$(awk '{print $14+$15}' "/proc/$p/stat" 2>/dev/null) && echo "$p $j"; done; }
           snap > "$PWD/.g29-witness.start"
           resets_before=$(dmesg -T 2>/dev/null | grep -c 'reset started' || true)
+          # Acoustic preflight: the thermal-ceiling receipt requires the host mic,
+          # so fail here (seconds) rather than after the model loads. The unit has
+          # no RUNNER_TEMP (GitHub-only), so the scratch wav lands in the checkout.
+          if ! arecord -D "${G29_AUDIO_DEVICE:-default}" -d 1 -f S16_LE \
+               -r "${G29_AUDIO_RATE:-48000}" -c 1 "$PWD/.g29-mic-preflight.wav" >/dev/null 2>&1; then
+            echo "g29 leg: acoustic preflight failed on device '${G29_AUDIO_DEVICE:-default}'" >&2
+            echo "1" > "$G29_LEG_RC"
+            exit 1
+          fi
+          rm -f "$PWD/.g29-mic-preflight.wav"
           if timeout -k 15s 40m python3 scripts/bench_egpu_slots.py --model "$EGPU_POOL_MODEL" --output "$EGPU_SLOTS_RECEIPT"; then
             rc=0
           else
@@ -126,6 +139,9 @@ jobs:
             --setenv=EGPU_POOL_MODEL="$EGPU_POOL_MODEL" \
             --setenv=EGPU_SLOTS_RECEIPT="$EGPU_SLOTS_RECEIPT" \
             --setenv=G29_LEG_RC="$rc_file" \
+            --setenv=G29_AUDIO_DEVICE="${G29_AUDIO_DEVICE:-default}" \
+            --setenv=G29_AUDIO_RATE="${G29_AUDIO_RATE:-48000}" \
+            --setenv=G29_IDLE_WINDOW_S="${G29_IDLE_WINDOW_S:-20}" \
             --setenv=HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
             --setenv=EGPU_FIRMWARE_0="${EGPU_FIRMWARE_0:-}" \
             /usr/bin/bash "$RUNNER_TEMP/g29-leg.sh"
@@ -145,7 +161,7 @@ jobs:
           systemctl --user reset-failed "$unit" 2>/dev/null || true
           echo "g29 leg exit status: $rc"
           [ "$rc" = 0 ]
-      - name: Recompute per-slot throughput, shared-prefix hits and peak temperature from raw waves
+      - name: Recompute per-slot throughput, shared-prefix hits, peak temperature, fan RPM and dB(A) equivalents from raw waves
         run: |
           set -euo pipefail
           python3 scripts/ci/egpu_slots_receipt.py "$EGPU_SLOTS_RECEIPT" | tee "$GITHUB_STEP_SUMMARY"
@@ -155,6 +171,7 @@ jobs:
           name: egpu-slots-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             egpu-slots.json
+            egpu-slots.acoustic.wav
             egpu-slots.server.log
             egpu-slots.witness.log
           if-no-files-found: warn

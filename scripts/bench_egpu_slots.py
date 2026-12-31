@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "serve"), str(ROOT / "scripts")]
 
 # No mlx import here: the server must see its pin before the first import.
+import acoustic_capture
 import caps_sim_guard
 import egpu_slots_server as launcher
 import mlx_provenance
@@ -54,6 +55,16 @@ FORBIDDEN_ENV = (
 REQUEST_TIMEOUT_S = 600
 HEALTH_TIMEOUT_S = 180
 FAILURES = (OSError, ValueError, RuntimeError, TimeoutError, subprocess.SubprocessError)
+# The idle window brackets the acoustic baseline and the card's fan floor: long
+# enough for complete 1 Hz acoustic frames (the gate demands 15 s), short enough
+# to keep the leg inside its budget.
+IDLE_WINDOW_S = float(os.environ.get("G29_IDLE_WINDOW_S", "20"))
+# /health keys the sampler copies into every admission sample; the gate checks
+# the governor's state and ceiling against them.
+ADMISSION_KEYS = (
+    "state", "max_agent_slots", "batch_size", "prefill_batch_size",
+    "batch_size_multiplier", "queueing", "queued",
+)
 
 
 # --- Server -----------------------------------------------------------------------
@@ -72,6 +83,16 @@ def bound_port(log_text):
     """The port the server reported on stderr, or None until it has."""
     found = re.findall(rf"^{re.escape(launcher.BOUND_PORT_PREFIX)}(\d+)$", log_text, flags=re.MULTILINE)
     return int(found[-1]) if found else None
+
+
+def admission(port):
+    """The governor state the pinned server publishes, or None on a missed poll."""
+    try:
+        health = http_json(port, "/health", timeout=2)
+    except FAILURES:
+        return None
+    block = {key: health[key] for key in ADMISSION_KEYS if key in health}
+    return block or None
 
 
 def wait_healthy(log_path, process):
@@ -224,11 +245,17 @@ def wave(port, slots, *, timeout=REQUEST_TIMEOUT_S):
 
 
 class Sampler(threading.Thread):
-    """Poll the card on a fixed cadence; `take()` adds a sample on the caller's thread."""
+    """Poll the card, its fan and the governor on a fixed cadence.
 
-    def __init__(self, card):
+    A missed /health poll records `None` for that sample rather than killing
+    the sampler: the gate demands admission coverage per window, so misses
+    surface as failures there instead of aborting the run mid-wave.
+    """
+
+    def __init__(self, card, port=None):
         super().__init__(daemon=True)
         self.card = card
+        self.port = port
         self.samples = []
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -236,6 +263,11 @@ class Sampler(threading.Thread):
 
     def take(self):
         sample = {"t_ns": time.monotonic_ns(), "c": self.card.temperature()}
+        fan = self.card.fan_rpm()
+        if fan is not None:
+            sample["fan_rpm"] = fan
+        if self.port is not None:
+            sample["admission"] = admission(self.port)
         with self.lock:
             self.samples.append(sample)
         return sample
@@ -244,7 +276,7 @@ class Sampler(threading.Thread):
         while not self.stop.is_set():
             try:
                 self.take()
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            except Exception as exc:  # a silent death would leave the card under load unwatched
                 self.error = exc
                 return
             self.stop.wait(SAMPLE_INTERVAL_S)
@@ -253,8 +285,29 @@ class Sampler(threading.Thread):
 # --- Benchmark --------------------------------------------------------------------
 
 
+def thermal_events(log_path):
+    """Every `[thermal]` line the server emitted: sustained transitions only.
+
+    An empty list is the "throttle never engaged" evidence the thermal-ceiling
+    receipt rests on; a line here means the die held over the threshold for
+    SUSTAINED_SECONDS and the governor cut the batch.
+    """
+    events = []
+    for line in log_path.read_text(errors="replace").splitlines():
+        if "[thermal]" not in line:
+            continue
+        payload = line.split("[thermal]", 1)[1].strip()
+        try:
+            events.append(json.loads(payload))
+        except json.JSONDecodeError:
+            events.append({"unparsed": payload})
+    return events
+
+
 def check_environment():
     caps_sim_guard.refuse_if_simulated("bench_egpu_slots")
+    if not 15 <= IDLE_WINDOW_S <= 60:
+        raise RuntimeError("G29_IDLE_WINDOW_S must be 15..60 s")
     for key in FORBIDDEN_ENV:
         if key in os.environ:
             raise RuntimeError(f"unset {key} before running the slot benchmark")
@@ -312,10 +365,23 @@ def pin_device(card):
     return card.device.index
 
 
+def idle_window(sampler):
+    """The card at rest with the recorder already running: the acoustic and fan baseline."""
+    start_ns = time.monotonic_ns()
+    sampler.take()
+    time.sleep(IDLE_WINDOW_S)
+    end_ns = time.monotonic_ns()
+    sampler.take()
+    return {"start_ns": int(start_ns), "end_ns": int(end_ns)}
+
+
 def measure(port, sampler):
     """Cold wave, then warm-up plus timed rounds per level; bracket every level with a sample."""
     sampler.take()
+    cold_start_ns = time.monotonic_ns()
     cold = wave(port, LEVELS[0])
+    cold["start_ns"] = int(cold_start_ns)
+    cold["end_ns"] = int(time.monotonic_ns())
     levels = []
     for slots in LEVELS:
         start_ns = time.monotonic_ns()
@@ -378,18 +444,25 @@ def benchmark(model, output):
         "device": device,
     }
     sampler_error = failure = None
+    recorder = None
     with server_log.open("wb") as log:
         process = subprocess.Popen(argv, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
         try:
             port = wait_healthy(server_log, process)
-            sampler = Sampler(card)
+            # The recorder starts before the idle window so the baseline sits
+            # inside the wav, and stops after the last wave so every window is
+            # covered; a device failure fails the leg loudly, never silently.
+            recorder = acoustic_capture.Recorder(output.with_suffix(".acoustic.wav"))
+            sampler = Sampler(card, port)
             sampler.start()
             try:
+                idle = idle_window(sampler)
                 cold, levels = measure(port, sampler)
             finally:
                 sampler.stop.set()
                 sampler.join()
                 sampler_error = sampler.error
+                recorder.stop()
         except FAILURES as exc:  # re-raised below with the server's own account
             failure = exc
         finally:
@@ -406,6 +479,22 @@ def benchmark(model, output):
         "sample_interval_s": SAMPLE_INTERVAL_S,
         "samples": sorted(sampler.samples, key=lambda s: s["t_ns"]),
     }
+    receipt["fan_rpm_sensor"] = device["fan_sensor"]
+    receipt["idle_window"] = idle
+    receipt["thermal_events"] = thermal_events(server_log)
+    windows = {
+        "idle": (idle["start_ns"], idle["end_ns"]),
+        "cold": (cold["start_ns"], cold["end_ns"]),
+    }
+    for level in levels:
+        windows[str(level["slots"])] = (level["start_ns"], level["end_ns"])
+    receipt["acoustic"] = acoustic_capture.analyze(
+        recorder.out_wav,
+        windows,
+        wav_start_ns=recorder.start_ns,
+        device=recorder.device,
+        band_window=str(max(LEVELS)),
+    )
     if discover(info) != card:
         raise RuntimeError("GPU inventory changed during the run")
     device["after_c"] = card.temperature()

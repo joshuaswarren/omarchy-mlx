@@ -466,7 +466,7 @@ build directory. No CMake output passes from one job to the other.
 Both jobs use at most two build workers.
 
 Set `CMAKE_EXPORT_COMPILE_COMMANDS=ON` when you configure the build.
-Build `omarchy_shaders`, then run:
+Build `omarchy_shaders` and `omarchy_sparse_format_names`, then run:
 
 ```bash
 python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs 2

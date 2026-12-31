@@ -389,6 +389,19 @@ void main() {
   }
   barrier();
 
+  // Retire block_max before the value accumulators become live.
+  if (t == 0u) {
+    [[unroll]] for (uint r = 0u; r < uint(SPLIT_R); ++r) {
+      uint base = ((q_row * params.matrix_m + head0 + r) * nblocks + block) * (D + 4u);
+      scratch_data.values[base + D] = block_max[r];
+      scratch_data.values[base + D + 1u] =
+          s_sum[r * SUBGROUPS + 0u] + s_sum[r * SUBGROUPS + 1u] +
+          s_sum[r * SUBGROUPS + 2u] + s_sum[r * SUBGROUPS + 3u];
+      scratch_data.values[base + D + 2u] = 0.0;
+      scratch_data.values[base + D + 3u] = 0.0;
+    }
+  }
+
   // Phase 3: Value phase (Q is dead; pure FMA with coalesced 128-byte V loads).
   vec4 o[SPLIT_R];
 #if HEAD_DIM == 256
@@ -498,14 +511,8 @@ void main() {
         s_o[0u * D + t1] + s_o[1u * D + t1] +
         s_o[2u * D + t1] + s_o[3u * D + t1];
 #endif
-    if (t == 0u) {
-      scratch_data.values[base + D] = block_max[r];
-      scratch_data.values[base + D + 1u] =
-          s_sum[r * SUBGROUPS + 0u] + s_sum[r * SUBGROUPS + 1u] +
-          s_sum[r * SUBGROUPS + 2u] + s_sum[r * SUBGROUPS + 3u];
-      scratch_data.values[base + D + 2u] = 0.0;
-      scratch_data.values[base + D + 3u] = 0.0;
+    if (r + 1u < uint(SPLIT_R)) {
+      barrier();  // Finish reading s_o before the next head reuses it.
     }
-    barrier();
   }
 }
