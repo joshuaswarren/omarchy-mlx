@@ -1,28 +1,34 @@
-name: G24 quantized+speculative decode receipt
+name: G24 wired-path ceiling receipt (quantized + speculative ABBA)
 
-# The G24 gate receipt for the combined decode path: arm A is plain BF16
-# greedy decode; arm B is the same weights through the production mixed
-# loader (oQ3e affine 4/8-bit + one STQ-4 pair1-w16-v1 routed-expert bank
-# bound by mlx.omarchy_mixed.prepare_mixed) decoded with DFlash2 suffix
-# drafting. The gate passes only when quality parity is exact-match and the
-# bootstrap CI for the B/A effective-tok/s ratio sits at or above
-# --min-ratio (default 2.0) on an Apple Silicon GPU.
+# The wired-path ceiling receipt for the combined decode path: arm A is
+# plain BF16 greedy decode; arm B is the same weights through the production
+# mixed loader (oQ3e affine 4/8-bit + one STQ-4 pair1-w16-v1 routed-expert
+# bank bound by mlx.omarchy_mixed.prepare_mixed) decoded with DFlash2 suffix
+# drafting on a constructed rule-following micro target. This is the UPPER
+# LIMIT of the wired path, NOT a trained-model 2x claim: the drafter is
+# fitted to the target's measured transition table, and the gate says so.
 #
-#   0  receipt substantiates the G24 claim
+#   0  receipt substantiates the wired-path ceiling (Apple Silicon GPU,
+#      provenance verified=match, summary recomputed from the legs,
+#      exact-match parity, bootstrap ratio CI low >= --min-ratio 2.0,
+#      >= --min-cycles 3, >= --min-tokens 64)
 #   2  receipt missing or unreadable
-#   3  malformed (schema, provenance, CPU device, smoke run, shim, ABBA
-#      or drafting counters broken)
-#   4  the claim is unmet (ratio CI below the floor, parity not exact-match,
-#      no acceptance)
+#   3  malformed (schema, provenance, CPU/non-Apple device, smoke run, CPU
+#      inverse shim, summary not matching legs, ABBA or draft counters
+#      broken, null numbers)
+#   4  the ceiling claim is unmet (too few cycles/tokens, ratio CI below the
+#      floor, parity not exact-match, almost no acceptance)
 #
 # The receipt job is not a required check on main: a run whose ratio lands
 # below the floor still leaves the receipt artifact as the record.
 #
 # Runner: one self-hosted Apple Silicon Linux runner registered per label
 # with the agent's user (labels `self-hosted`, `Linux`, `ARM64`,
-# `omarchy-egpu-pool`), the omarchy-mlx venv with the pinned mlx build
-# already installed, and the host GPU lock taken by the runner's own
-# wrapper. The hardware leg only ever runs on reviewed main.
+# `omarchy-egpu-pool`) and the omarchy-mlx venv with the pinned mlx build.
+# Like egpu-pool.yml, egpu-slots.yml and g29-runner-smoke.yml this leg
+# takes the host GPU lock itself with `flock -n /tmp/m1-gpu.lock`, so a
+# busy GPU fails the dispatch instead of disturbing another run. The
+# hardware leg only ever runs on reviewed main.
 
 on:
   pull_request:
@@ -109,14 +115,22 @@ jobs:
           }
       - name: Apply the mlx-lm patch series (idempotent)
         run: bash scripts/apply-mlx-lm-patches.sh "$(dirname "$(dirname "$LEG_PYTHON")")"
-      - name: Run the ABBA leg
+      - name: Run the ABBA leg (host GPU lock taken by this job)
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/g24"
-          "$LEG_PYTHON" scripts/spec_quant_abba.py \
-            --cycles "$LEG_CYCLES" --tokens "$LEG_TOKENS" \
-            --rule-target --bootstrap 10000 \
-            --out "$RUNNER_TEMP/g24/result.json" 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
+          set +e
+          flock -n -E 75 /tmp/m1-gpu.lock \
+            "$LEG_PYTHON" scripts/spec_quant_abba.py \
+              --cycles "$LEG_CYCLES" --tokens "$LEG_TOKENS" \
+              --rule-target --bootstrap 10000 \
+              --out "$RUNNER_TEMP/g24/result.json" 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -eq 75 ]; then
+            echo "GPU lock /tmp/m1-gpu.lock is busy; dispatch later" >&2
+          fi
+          exit "$rc"
       - name: Upload the leg artifact
         if: always()
         uses: actions/upload-artifact@v4
@@ -162,4 +176,4 @@ jobs:
         run: |
           python3 scripts/ci/g24_spec_quant_gate.py gate \
             --receipt "$(ls "$RUNNER_TEMP"/g24/*/result.json "$RUNNER_TEMP"/g24/result.json 2>/dev/null | head -n 1)" \
-            --min-ratio 2.0
+            --min-ratio 2.0 --min-cycles 3 --min-tokens 64

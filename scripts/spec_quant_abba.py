@@ -13,14 +13,17 @@ DFlash2 block for short tails. Both arms use the same MLX build and token
 budget.
 
 ``--rule-target`` rebuilds the micro target as an ascending-cycle rule
-machine (next = prev + 1 mod vocab) with wide logit margins, then fits the
-suffix drafter on that rule with ``fit_rule``. A rule-following target is
-the only honest way to show the path's ceiling speedup on random-init
-weights: a Markov drafter cannot beat an iid target, so the default random
-mode measures wiring and parity, not speculative headroom (the 2026-12-29
-receipt reads B/A 0.599 for exactly that reason). The rule target keeps
-quantization argmax-exact by construction and is greedy-lossless under
-draft+verify, so any token divergence is a defect, not a measurement.
+machine (residual stream carries the previous embedding, lm_head reads the
+next token's embedding, routed experts stay small but nonzero) with wide
+logit margins. The drafter is fitted on the target's OWN transition table:
+the dense target is teacher-forced over the vocab to MEASURE its greedy
+next token for every preceding token, so a quantized weight change that
+moved any transition fails the exact-match check instead of being assumed
+away. This mode is the wired path's UPPER LIMIT on a target built to be
+predictable: a Markov drafter cannot beat an iid random target either, so
+the default random mode measures wiring and parity, not speculative
+headroom (the 2026-12-29 receipt reads B/A 0.599 for exactly that reason).
+It is NOT a trained-model 2x claim.
 
 tok/s counts only tokens AFTER the first, through generation stream drain.
 Each leg records time to first token separately. The random-init micro
@@ -61,7 +64,7 @@ PROMPT = [1, 2, 3, 4, 5, 6, 7]
 DRAFT_VOCAB = 32
 STQ_MODE = "pair1-w16-v1"
 RULE_TEXT = "next = (prev + 1) mod vocab_size"
-EXPERT_SCALE = 0.01  # tiny but nonzero: the STQ bank must carry real data
+EXPERT_SCALE = 0.02  # small but nonzero: the STQ bank must carry real data
 
 
 def dflash2_config(hidden, vocab):
@@ -335,6 +338,23 @@ def apply_layerwise_mixed(target, stq_path):
     return {"path": stq_path, "mode": STQ_MODE, "bits": 4, "group_size": 128}
 
 
+def measure_transitions(target, vocab):
+    """The dense target's greedy next token after each token id (measured).
+
+    One teacher-forced forward over [b, b] rows for every b in the vocab;
+    the last row's argmax is the target's own transition. The rule mode's
+    drafter learns this table, so the drafter never assumes the construction
+    and a quantized arm that moves a transition fails exact-match parity.
+    """
+    import mlx.core as mx
+    from mlx_lm.models.cache import make_prompt_cache
+
+    ids = mx.array([[b, b] for b in range(vocab)])
+    logits = target(ids, cache=make_prompt_cache(target))  # [rows, 2, vocab]
+    last = logits[:, -1].astype(mx.float32)
+    return [int(t) for t in mx.argmax(last, axis=-1).tolist()]
+
+
 def build_drafter(target, work):
     """Random-init micro DFlash2 drafter, saved and loaded the exercise_g24 way."""
     import mlx.core as mx
@@ -488,7 +508,11 @@ def benchmark(args):
         draft, draft_vocab = build_drafter(target_b, Path(tmp))
         vocab = int(text.vocab_size)
         if rule:
-            suffix = MarkovSuffixModel().fit_rule(lambda _left, right: (right + 1) % vocab, vocab)
+            # Measure the target's own greedy next token for every preceding
+            # token; the drafter learns that measured table, not an assumed
+            # rule, so any transition the quantized arm moves fails parity.
+            table = measure_transitions(target_a, vocab)
+            suffix = MarkovSuffixModel().fit_rule(lambda _left, right, t=table: t[right], vocab)
         else:
             suffix = MarkovSuffixModel().fit(PROMPT)
         attach_suffix_model(draft, suffix)
@@ -511,12 +535,6 @@ def benchmark(args):
         for _ in range(args.warmup):  # untimed; A's run is the BF16 reference
             _, reference = leg("A")
             _, generated = leg("B")
-        if not rule:
-            # A random target gives the drafter nothing to learn from a
-            # 7-token prompt; the warmup reference is the only sample of the
-            # target's actual chain. A rule target is fitted exactly instead.
-            suffix = MarkovSuffixModel().fit(list(PROMPT) + list(reference))
-            attach_suffix_model(draft, suffix)
         scores = parity(target_a, target_b, reference, generated)
         mx.synchronize()
         legs = []
@@ -552,9 +570,11 @@ def benchmark(args):
             "mixed": {"stq": stq_info, "affine_predicate": "4-bit dominant, 8-bit lm_head and k/v, gates native",
                       "binder": "mlx.omarchy_mixed.prepare_mixed",
                       "cpu_stq_inverse": bool(smoke)},
-            "rule_target": {"enabled": rule, "rule": RULE_TEXT if rule else None,
-                            "drafter_fit": "fit_rule on the target rule" if rule
-                            else "MarkovSuffixModel(order=2).fit(prompt + warmup reference)"},
+            "rule_target": {"enabled": rule,
+                            "construction": RULE_TEXT if rule else None,
+                            "drafter_fit": "fit_rule over the transition table measured "
+                                           "from the dense target" if rule
+                            else "MarkovSuffixModel(order=2).fit(prompt)"},
             "draft": {"config": dflash2_config(text.hidden_size, text.vocab_size), "vocab": DRAFT_VOCAB,
                       "load": "load_dflash2 defaults (quant_bits=8, group_size=64)"},
             "arm_A": "stream_generate(plain_target, prompt, max_tokens)",

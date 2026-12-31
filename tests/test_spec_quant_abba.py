@@ -112,11 +112,11 @@ assert r['valid_for_comparison'] is False  # upstream CPU smoke, not GPU timing
 def test_rule_target_stays_exact_and_drafts_most_tokens(tmp_path, monkeypatch, version):
     """The ascending-cycle target: argmax-exact under mixed quantization.
 
-    The drafter is fitted on the target's own rule, so every B leg must
-    verify four accepted drafts plus a bonus per round and stay token-exact
-    with the BF16 arm. Divergence is a defect, not a measurement: the
-    harness refuses to emit numbers, and this case asserts the receipt says
-    so only when the construction actually broke.
+    The drafter is fitted on the transition table MEASURED from the dense
+    target, so every B leg must verify accepted drafts plus a bonus per
+    round and stay token-exact with the BF16 arm, and a quantized arm that
+    moved any transition would fail parity. Divergence is a defect, not a
+    measurement: the harness refuses to emit numbers.
     """
     monkeypatch.setenv('MLX_OMARCHY_DFLASH2_KERNELS', '0')
     monkeypatch.setenv('MLX_TEST_UPSTREAM_CPU', '1')
@@ -134,8 +134,8 @@ assert spec_quant_abba.main() == 0
 r = json.load(open({str(out)!r}))
 assert r['schema'] == 'spec-quant-abba/3', r['schema']
 assert r['config']['rule_target'] == {{
-    'enabled': True, 'rule': 'next = (prev + 1) mod vocab_size',
-    'drafter_fit': 'fit_rule on the target rule',
+    'enabled': True, 'construction': 'next = (prev + 1) mod vocab_size',
+    'drafter_fit': 'fit_rule over the transition table measured from the dense target',
 }}, r['config']['rule_target']
 for leg in r['legs']:
     if leg['arm'] == 'B':
