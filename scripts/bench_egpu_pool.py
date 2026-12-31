@@ -146,7 +146,7 @@ def select_cards(mx, inventory, count=None):
         ):
             raise RuntimeError(f"backend and inventory disagree at index {device.index}")
         fields = ("device_name", "vendor_id", "device_id", "driver", "driver_info", "driver_version")
-        cards.append(Card(device, bus, {k: info[k] for k in fields}))
+        cards.append(Card(device, bus, {**{k: info[k] for k in fields}, "device_type": row["device_type"]}))
     cards = cards[:count]
     if len({c.bus for c in cards}) != count:
         raise RuntimeError(f"{count} distinct external Vulkan GPU(s) are required")
