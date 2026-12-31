@@ -38,7 +38,7 @@ jobs:
         os: [ubuntu-latest, macos-15]
         python: ['3.11', '3.14']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40  # ubuntu with 3.11 takes 21 to 25 minutes
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
