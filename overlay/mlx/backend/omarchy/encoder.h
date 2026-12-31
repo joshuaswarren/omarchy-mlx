@@ -701,6 +701,16 @@ class MLX_API CommandEncoder
       std::span<const uint8_t> texels,
       bool request_sparse);
 
+  // Detach and free a sparse page's memory, keeping its image. The caller
+  // must first retire all GPU work that reads the page. On a timeout the
+  // memory stays allocated until the unbind fence retires.
+  void unmap_texture_page(const std::shared_ptr<TexturePage>& page);
+
+  // Back an unmapped sparse page with fresh memory and upload |texels|.
+  void map_texture_page(
+      const std::shared_ptr<TexturePage>& page,
+      std::span<const uint8_t> texels);
+
   // Record a device-to-device buffer copy. Both buffers must have
   // VK_BUFFER_USAGE_TRANSFER_* usage bits (all backend buffers do).
   void copy_buffer(
