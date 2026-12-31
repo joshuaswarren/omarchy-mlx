@@ -115,6 +115,23 @@ def test_card_specific_temperature(tmp_path, monkeypatch):
             c.temperature()
 
 
+def test_card_fan_rpm_reads_the_fastest_tach_or_none(tmp_path, monkeypatch):
+    a, b, c = bench.select_cards(*inventory())
+    monkeypatch.setattr(bench.Card, "sysfs", property(lambda card: tmp_path / card.bus))
+    d = a.sysfs / "hwmon/hwmon0"
+    d.mkdir(parents=True)
+    (d / "fan1_input").write_text("762")
+    (d / "fan2_input").write_text("1104")
+    (d / "temp1_input").write_text("50000")
+    assert a.fan_rpm() == 1104
+    e = b.sysfs / "hwmon/hwmon0"
+    e.mkdir(parents=True)
+    (e / "temp1_input").write_text("50000")
+    assert b.fan_rpm() is None  # a card without a tach records none
+    c.info["vendor_id"] = 0x10DE
+    assert c.fan_rpm() is None  # nvidia-smi exposes a duty percentage, not an RPM
+
+
 def test_snapshot_tracks_quantization_and_weights_without_local_paths(tmp_path):
     def config(bits):
         (tmp_path / "config.json").write_text(
@@ -357,3 +374,19 @@ def test_no_simulation_receipt(tmp_path):
         check=False,
     )
     assert result.returncode == 3 and not out.exists()
+
+
+def test_forced_glvnd_vendor_is_refused(tmp_path):
+    # jw16's /etc/environment pins the Mesa EGL vendor; under it the NVIDIA ICD refuses vkCreateInstance.
+    out = tmp_path / "receipt.json"
+    env = {k: v for k, v in os.environ.items() if k != "MLX_OMARCHY_CAPS_SIM"}
+    result = subprocess.run(
+        [sys.executable, bench.__file__, "--model", str(tmp_path), "--output", str(out)],
+        env={**env, "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json"},
+        timeout=10,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode != 0 and "unset __EGL_VENDOR_LIBRARY_FILENAMES" in result.stderr
+    assert not out.exists()

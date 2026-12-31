@@ -4941,6 +4941,33 @@ TEST_CASE("BEY-05 G13C lm_head R2S32 default, midsb fallback") {
   CHECK(!qmm_lm_r2s16_midsb_default_part(g13c));
 }
 
+// BEY-02: the 1024-thread lowreg R2S32 lm_head build with mid-loop
+// scale/bias issue (QmmVecQ4WordSubgroupBF16R2S32W2FastMidsbB1) is an
+// env-only screen arm — the matched G13G ABBA read out bit-exact and
+// perf-neutral, so no device default. =1 arms, =0 or unset keeps the
+// plain R2S32W2FastB1
+// pick; an empty string behaves as unset.
+TEST_CASE("BEY-02 lm_head r2s32 midsb screen arm") {
+  using namespace omarchy;
+
+  EnvScope midsb("MLX_OMARCHY_LM_R2S32_MIDSB");
+  unsetenv("MLX_OMARCHY_LM_R2S32_MIDSB");
+  omarchy::env_note_eval();
+
+  const char* unset_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32_MIDSB");
+  CHECK(!qmm_lm_r2s32_midsb_want(unset_env));
+
+  setenv("MLX_OMARCHY_LM_R2S32_MIDSB", "1", 1);
+  omarchy::env_note_eval();
+  CHECK(qmm_lm_r2s32_midsb_want(omarchy::env_str("MLX_OMARCHY_LM_R2S32_MIDSB")));
+  setenv("MLX_OMARCHY_LM_R2S32_MIDSB", "0", 1);
+  omarchy::env_note_eval();
+  CHECK(!qmm_lm_r2s32_midsb_want(omarchy::env_str("MLX_OMARCHY_LM_R2S32_MIDSB")));
+  setenv("MLX_OMARCHY_LM_R2S32_MIDSB", "", 1);
+  omarchy::env_note_eval();
+  CHECK(!qmm_lm_r2s32_midsb_want(omarchy::env_str("MLX_OMARCHY_LM_R2S32_MIDSB")));
+}
+
 TEST_CASE("exl3 gemv mr follows the subgroup32 admission gate") {
   if (!compute_available()) {
     return;

@@ -3696,6 +3696,31 @@ def _softsign(a):
     a, f = _opmath_f32(a)
     return (f / (1.0 + mx.abs(f))).astype(a.dtype)
 
+def _log1p(a, inplace=False):
+    # aten.log1p(input): log(1 + x) with the small-x accuracy the naive
+    # log(1+x) form loses — -1 -> -inf, below -1 -> NaN. The inplace
+    # flag is an aten alias detail, not an extra computation.
+    a, f = _opmath_f32(a)
+    out = mx.log1p(f)
+    return out.astype(a.dtype) if f.dtype != a.dtype else out
+
+def _expm1(a, inplace=False):
+    # aten.expm1(input): exp(x) - 1 with the small-x accuracy the
+    # exp(x)-1 form cancels away. Same alias detail as log1p_.
+    a, f = _opmath_f32(a)
+    out = mx.expm1(f)
+    return out.astype(a.dtype) if f.dtype != a.dtype else out
+
+def _logaddexp(a, b):
+    # aten.logaddexp(input, other): log(exp(a) + exp(b)), computed as
+    # max + log1p(exp(-|a-b|)). A pair of -inf gives -inf; one +inf
+    # side gives +inf. No params.
+    a, b = _mx(a), _mx(b)
+    dtype = mx.result_type(a.dtype, b.dtype)
+    if dtype in (mx.bfloat16, mx.float16):
+        return mx.logaddexp(a.astype(mx.float32), b.astype(mx.float32)).astype(dtype)
+    return mx.logaddexp(a, b)
+
 def _elu_backward(g, alpha, scale, input_scale, is_result, sor):
     # aten.elu_backward(g, alpha, scale, input_scale, is_result, self_or_result)
     a, f = _opmath_f32(g)
@@ -7285,7 +7310,7 @@ _FUNC_SPECS = {
     "special_erfc": _erfc,
     "special_expit": lambda a: mx.sigmoid(_mx(a)),
     "entr": _entr,
-    "special_log1p": lambda a: mx.log1p(_mx(a)),
+    "special_log1p": _log1p,
     "special_round": lambda a: mx.round(_mx(a)),
     "special_sinc": _sinc_pi,
     "chain_matmul": _chain_matmul,
@@ -7385,7 +7410,7 @@ _FUNC_SPECS = {
     "special_logit": _logit,
     "special_xlogy": _xlogy,
     "special_exp2": lambda a: mx.exp(_mx(a).astype(mx.float32) * math.log(2)).astype(_mx(a).dtype),
-    "special_expm1": mx.expm1,
+    "special_expm1": _expm1,
     "special_gammaln": _gammaln,
     "special_digamma": _digamma,
     "special_i0": _i0, "special_modified_bessel_i0": _i0,
@@ -7664,11 +7689,11 @@ _FUNC_SPECS = {
     "not_equal": lambda a, b: mx.not_equal(_mx(a), _mx(b)),
     "gt": lambda a, b: mx.greater(_mx(a), _mx(b)),
     "lt": lambda a, b: mx.less(_mx(a), _mx(b)),
-    "cos": mx.cos, "sin": mx.sin, "log1p": mx.log1p,
-    # PT-AL-f: the wheel table already carries these; the dev table
-    # must match so traced graphs lower them too.
-    "expm1": mx.expm1, "expm1_": mx.expm1,
-    "logaddexp": lambda a, b: mx.logaddexp(_mx(a), _mx(b)),
+    # PT-AL-f: log/exp stability family as named specs (log1p/expm1 keep
+    # small-x accuracy, logaddexp is max + log1p(exp(-|a-b|))).
+    "cos": mx.cos, "sin": mx.sin, "log1p": _log1p,
+    "expm1": _expm1, "expm1_": _expm1,
+    "logaddexp": _logaddexp,
     "as_strided": _as_strided,
     # Q-16: the logaddexp family beyond the wheel's logaddexp. hypot uses
     # the scaled form so 1e200-scale inputs do not overflow the squares;
@@ -7797,7 +7822,7 @@ _FUNC_SPECS = {
     "subtract": lambda a, b, alpha=1, *k: _alpha_arith(a, b, alpha, -1),
     "pow_": lambda a, b: mx.power(_mx(a), _mx(b)),
     "sqrt_": mx.sqrt, "rsqrt_": mx.rsqrt, "exp_": mx.exp, "log_": mx.log,
-    "log1p_": mx.log1p,
+    "log1p_": _log1p,
     "neg_": lambda a: -a,
     "abs_": mx.abs, "sign_": mx.sign,
     "floor_": mx.floor, "ceil_": mx.ceil, "round_": mx.round,

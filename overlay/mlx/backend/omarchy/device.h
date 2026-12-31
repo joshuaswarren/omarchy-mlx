@@ -173,6 +173,13 @@ struct CapabilityReport {
   bool storage_buffer_8bit_access{false};
   bool variable_pointers{false};
   bool variable_pointers_storage_buffer{false};
+  // VkPhysicalDeviceFeatures::sparseBinding together with the
+  // sparse-capable queue family the texture pages bind on (sparse_bind.h):
+  // the logical device enables sparseBinding only when both hold, so this
+  // reports the enable pair, not the raw feature bit (#2763). Page binding
+  // has no SPIR-V capability; the shader-visible sparse texture rows in
+  // m2v_route.cpp are SparseResidency and MinLod.
+  bool sparse_binding{false};
   // True when the device exposes VK_EXT_shader_atomic_float with the
   // shaderBufferFloat32AtomicAdd feature: measured true on llvmpipe;
   // the M1 G13G B1 Honeykrisp does not advertise the extension at all
@@ -2047,6 +2054,20 @@ inline bool qmm_lm_r2s16_midsb_want(const std::string& device_name,
   return !lm_r2s32_forced &&
       qmm_lm_r2s16_midsb_default_part(device_name) &&
       !(qmm_lm_r2s32_want(device_name, lm_r2s32_env) && lm_r2s32_admitted);
+}
+
+// BEY-02 G13G lm_head MIDSB screen arm: the 1024-thread (32 subgroups,
+// 64 cols/WG) lowreg-word variant whose MIDSB body issues scale/bias
+// loads between the xa and xb quads so xb's FMAs hide their latency
+// (QmmVecQ4WordSubgroupBF16R2S32W2FastMidsbB1; 0-ULP vs the plain lowreg
+// body by construction). Consulted only where the R2S32 lm_head pick is
+// both wanted and workgroup-admitted. The matched G13G ABBA read out
+// bit-exact and perf-neutral (+0.7% @512, -0.3% @2048;
+// receipts/2026-12-31-g13g-bey02-midsb-abba.md), so it stays env-only:
+// MLX_OMARCHY_LM_R2S32_MIDSB=1 arms it, =0 or unset vetoes. Pure.
+inline bool qmm_lm_r2s32_midsb_want(const char* lm_r2s32_midsb_env) {
+  return lm_r2s32_midsb_env != nullptr && lm_r2s32_midsb_env[0] != '\0' &&
+      std::strcmp(lm_r2s32_midsb_env, "0") != 0;
 }
 
 // QmmQ4Top1 on one decode row takes the head GEMV the composed QuantizedMatmul

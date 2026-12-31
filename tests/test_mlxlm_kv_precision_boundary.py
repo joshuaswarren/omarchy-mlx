@@ -82,23 +82,42 @@ sys.modules["mlx_lm"] = pkg
 import mlx.core as mx
 import mlx.nn as nn
 from mlx_lm.generate import generate_step
-from mlx_lm.models.cache import KVCache, QuantizedKVCache
+from mlx_lm.models.cache import KVCache
 
 class Model(nn.Module):
     def __call__(self, x, cache):
         rows = x.shape[1]
-        seen.extend([isinstance(cache[0], QuantizedKVCache)] * rows)
+        seen.extend([getattr(cache[0], "bits", None) is not None] * rows)
         plane = mx.ones((1, 1, rows, 64))
         cache[0].update_and_fetch(plane, plane)
         return mx.zeros((1, rows, 8))
 
 for bits in (4, 8):
     for step in (1, 3, 16):
-        seen = []
-        list(generate_step(mx.arange(17), Model(), max_tokens=1, prompt_cache=[KVCache()],
-                           prefill_step_size=step, kv_bits=bits, kv_group_size=64,
-                           quantized_kv_start=13))
-        assert seen[:17] == [False] * 13 + [True] * 4, (bits, step, seen)
+        for start, dense in ((13, 13), (1, 1), (0, 1)):
+            seen = []
+            list(generate_step(mx.arange(17), Model(), max_tokens=1, prompt_cache=[KVCache()],
+                               prefill_step_size=step, kv_bits=bits, kv_group_size=64,
+                               quantized_kv_start=start))
+            assert seen[:17] == [False] * dense + [True] * (17 - dense), (bits, step, start, seen)
+
+# Reuse a dense five-row prefix, then enable compression after the
+# requested threshold. The first resumed input still uses the old cache.
+from mlx_lm.generate import _omarchy_kv_prefill_rows
+from mlx_lm.models.cache import RotatingKVCache
+for cls in (KVCache, lambda: RotatingKVCache(max_size=8)):
+    for bits in (4, 8):
+        for step in (1, 16):
+            for start in (0, 3, 5, 9):
+                dense = max(6, start)
+                seen = []
+                layers = [cls()]
+                list(generate_step(mx.arange(5), Model(), max_tokens=0, prompt_cache=layers))
+                list(generate_step(mx.arange(5, 15), Model(), max_tokens=1, prompt_cache=layers,
+                                   prefill_step_size=step, kv_bits=bits, kv_group_size=64,
+                                   quantized_kv_start=start))
+                assert seen[:15] == [False] * dense + [True] * (15-dense), (bits, step, start, seen)
+                assert _omarchy_kv_prefill_rows(16, layers, bits, start) == 16
 """, site)
 
 
@@ -126,11 +145,11 @@ class Model:
         # Expose the precision used for this prediction as a greedy token.
         return mx.broadcast_to(mx.array([0., 1., 2. if packed else 0.]), (b, n, 3))
 
-def run(lengths, caches=None):
+def run(lengths, caches=None, start=13):
     calls.clear()
     gen = BatchGenerator(Model(), max_tokens=8, prefill_batch_size=2,
                          completion_batch_size=2, prefill_step_size=step,
-                         kv_bits=bits, kv_group_size=64, quantized_kv_start=13)
+                         kv_bits=bits, kv_group_size=64, quantized_kv_start=start)
     ids = gen.insert([[3] * n for n in lengths], caches=caches)
     output = {u: [] for u in ids}
     done = {}
@@ -160,6 +179,12 @@ for bits in (4, 8):
         # A restored packed prefix must not promote a fresh prompt at merge.
         out, _ = run([2, 9], caches=[caches[1], None])
         assert out == [[2] * 8, [1] * 5 + [2] * 3], (bits, step, out)
+        # With immediate packing the first input still creates the KV
+        # planes. A packed peer must not change that first prediction.
+        out, caches = run([1, 9], start=0)
+        assert out == [[1] + [2] * 7, [2] * 8], (bits, step, out)
+        out, _ = run([2, 1], caches=[caches[1], None], start=0)
+        assert out == [[2] * 8, [1] + [2] * 7], (bits, step, out)
 
 # Cancel in the middle of two dense rows and a packed peer. Check lookup
 # across the group boundary and make sure accounting retires every row.
