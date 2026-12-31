@@ -4072,7 +4072,8 @@ void dispatch_softmax(
     const array* sinks = nullptr,
     int q_len = 0,
     bool causal = false,
-    int causal_offset = 0) {
+    int causal_offset = 0,
+    bool masked_attention = false) {
   auto& encoder = omarchy::get_command_encoder(s);
   require_float_dtype(name, input, out, encoder);
   std::optional<array> dense_temp;
@@ -4096,6 +4097,9 @@ void dispatch_softmax(
   params.output_size = output_size;
   params.lhs_offset = checked_item_offset(src, src.size(), name, out);
   params.output_offset = checked_item_offset(out, out.size(), name, out);
+  // Bit 1: an all -inf attention row has no visible key. Ordinary
+  // softmax on the same input must still propagate NaN.
+  params.flags = masked_attention ? 2u : 0u;
   // Chunked long-row softmax: one wide row (a 248320-wide logits row, say)
   // puts all of softmax_suffix.comp's work on a single 256-lane workgroup.
   // With no sinks and no causal masking, softmax(x) = exp(x - m) / s rides
@@ -4156,7 +4160,7 @@ void dispatch_softmax(
     }
   }
   if (causal) {
-    params.flags = 1u;
+    params.flags |= 1u;
     params.aux_size = checked_u32(q_len, name, out);
     // Two's complement on purpose: negative offsets ride the same u32
     // and the shader recovers the signed value per row.
@@ -9454,7 +9458,6 @@ static bool dispatch_softmax_chunked(
   // Phase 3: out[i] = exp(x[i] - m[row]) / s[row] grid-stride over every
   // element.
   omarchy::ComputeParams norm_params = params;
-  norm_params.flags = 0;
   norm_params.count = checked_u32(src.size(), name, out);
   norm_params.output_size = output_size;
   norm_params.rhs_offset = 0;
@@ -36292,14 +36295,16 @@ void ScaledDotProductAttention::eval_gpu(
     std::memset(zero_scalar.data<void>(), 0, zero_scalar.nbytes());
     encoder.add_temporary(zero_scalar);
 
+    // A finite floor gives uniform weights when every key is hidden.
+    // Use the same sentinel as an explicit -inf attention mask.
     array min_scalar(Shape{1}, target_dtype, nullptr, {});
     min_scalar.set_data(allocate_omarchy(min_scalar.nbytes()));
     if (target_dtype == float32) {
-      min_scalar.data<float>()[0] = -std::numeric_limits<float>::max();
+      min_scalar.data<float>()[0] = -std::numeric_limits<float>::infinity();
     } else if (target_dtype == bfloat16) {
-      min_scalar.data<uint16_t>()[0] = 0xFF7Fu;
+      min_scalar.data<uint16_t>()[0] = 0xFF80u;
     } else if (target_dtype == float16) {
-      min_scalar.data<uint16_t>()[0] = 0xFBFFu;
+      min_scalar.data<uint16_t>()[0] = 0xFC00u;
     } else {
       omarchy::unsupported("attention bool mask dtype " + tag, out);
     }
@@ -37572,7 +37577,8 @@ void ScaledDotProductAttention::eval_gpu(
       const bool online_sg16 = head_dim == 256 && online_raw != nullptr &&
           std::strcmp(online_raw, "16") == 0;
       const uint32_t min_threads = online_sg16 ? 512u : 1024u;
-      const uint32_t min_shared = online_sg16 ? 8320u : 16640u;
+      // Each subgroup holds a max, a sum and a padded 129-float output row.
+      const uint32_t min_shared = online_sg16 ? 8384u : 16768u;
       constexpr VkSubgroupFeatureFlags kOnlineSubgroupFeatures =
           VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
           VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
@@ -37692,7 +37698,7 @@ void ScaledDotProductAttention::eval_gpu(
         k.strides()[1] % 4 == 0 && k.strides()[2] % 4 == 0 &&
         v.strides()[1] % 4 == 0 && v.strides()[2] % 4 == 0) {
       constexpr uint32_t kMsThreads = 1024u;
-      constexpr uint32_t kMsShared = 16640u;
+      constexpr uint32_t kMsShared = 16768u;
       constexpr VkSubgroupFeatureFlags kMsFeatures =
           VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |
           VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
@@ -39130,6 +39136,23 @@ void ScaledDotProductAttention::eval_gpu(
               hw.max_compute_work_group_invocations >= 256u &&
               hw.max_compute_shared_memory_size >= 28928u);
     }
+    // Reuse halves the lane count, not the tile or its shared storage.
+    // Keep the parent gate above, and never let a simulated B60 opt in
+    // different hardware (or vice versa).
+    const char* reuse_env = omarchy::env_str("MLX_OMARCHY_SDPA_FLASH_TILE_REUSE");
+    const auto reuse_ok = [&](const omarchy::CapabilityReport& caps) {
+      return caps.shader_int64 && omarchy::sdpa_prefill_tile_reuse_requested(
+          reuse_env,
+          caps.vendor_id,
+          caps.device_id,
+          caps.driver_id == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,
+          params.matrix_m,
+          params.matrix_n);
+    };
+    const auto flash_kernel =
+        reuse_ok(flash_caps) && reuse_ok(encoder.device().hardware_capabilities())
+        ? omarchy::ComputeKernel::SdpaPrefillFlashBF16Hd128Reuse
+        : omarchy::ComputeKernel::SdpaPrefillFlashBF16Hd128;
     constexpr int kFlashRowsPerTile = 32;
     const int q_tiles = (q_len + kFlashRowsPerTile - 1) / kFlashRowsPerTile;
     // One q tile per dispatch: all heads ride the same dispatch, the
@@ -39151,7 +39174,7 @@ void ScaledDotProductAttention::eval_gpu(
     for (int tile = 0; tile < q_tiles; ++tile) {
       params.dims = checked_u32(tile, tag, out);
       encoder.dispatch_compute(
-          omarchy::ComputeKernel::SdpaPrefillFlashBF16Hd128,
+          flash_kernel,
           flash_bindings,
           params,
           1u,
@@ -40619,7 +40642,8 @@ void ScaledDotProductAttention::eval_gpu(
         sinks,
         q_len,
         do_causal_,
-        do_causal_ ? static_cast<int>(causal_offset) : 0);
+        do_causal_ ? static_cast<int>(causal_offset) : 0,
+        has_arr_mask);
     encoder.add_temporary(probs);
 
     Shape result_shape = probs.shape();
@@ -40647,9 +40671,6 @@ void ScaledDotProductAttention::eval_gpu(
   // far beyond float16 stay finite. Only the result narrows back to
   // the output dtype.
 
-  // The backend allocator is host-visible, so constants and the causal
-  // mask are written straight into fresh allocations (the Load idiom)
-  // before any command references them.
   auto to_f32 = [&](const array& x) {
     return cast_float_in_eval(x, float32, encoder, s);
   };
@@ -41102,27 +41123,7 @@ void ScaledDotProductAttention::eval_gpu(
   sinks = cast_sinks_in_eval(sinks, float32, sinks_cast, tag, out, encoder, s);
   const bool has_arr_mask =
       (inputs.size() == 5) || (inputs.size() == 4 && !has_sinks_);
-  if (!causal_fast && do_causal_) {
-    // The additive causal mask holds 0 for attended positions and
-    // -1e30 elsewhere: the same float32 tensor the validated
-    // composition built from arange/greater_equal and
-    // (1 - cast) * -1e30, without Select or repeat. Kept only for
-    // k_len < q_len: a row with zero admissible keys normalizes to
-    // 1/k_len under the additive mask but stores an all-zero row in
-    // the softmax causal mode, so the two agree only from offset >= 0.
-    array mask(Shape{q_len, k_len}, float32, nullptr, {});
-    mask.set_data(allocate_omarchy(mask.nbytes()));
-    float* values = mask.data<float>();
-    int offset = k_len - q_len;
-    for (int row = 0; row < q_len; ++row) {
-      for (int col = 0; col < k_len; ++col) {
-        values[row * k_len + col] = offset + row >= col ? 0.0f : -1e30f;
-      }
-    }
-    encoder.add_temporary(mask);
-    masked = array(scores.shape(), float32, nullptr, {});
-    dispatch_elementwise(tag, AddOperation, {scores, mask}, *masked, s);
-  } else if (has_arr_mask) {
+  if (has_arr_mask) {
     const array& raw_mask = get_additive_mask(float32);
     array mask = raw_mask.dtype() == float32
         ? raw_mask
@@ -41168,8 +41169,11 @@ void ScaledDotProductAttention::eval_gpu(
       s,
       sinks,
       q_len,
-      causal_fast,
-      static_cast<int>(causal_offset));
+      // Unlike the matmul skip, softmax accepts a negative causal
+      // offset and zeroes leading rows that have no visible key.
+      do_causal_,
+      do_causal_ ? k_len - q_len : 0,
+      has_arr_mask);
   encoder.add_temporary(probs);
 
   Shape result_shape = probs.shape();
@@ -45671,8 +45675,7 @@ bool QuantizedSdpaDecode::use_fallback(Stream s) {
   const auto& caps = dev.capabilities();
   constexpr uint32_t kQ8Threads = 1024u;
   // Shader shared usage: s_max[32] + s_sum[32] + s_o[32 * (D + 1)] with
-  // S_O_STRIDE = 129 = 4192 floats = 16,768 B (the sibling bf16 kernel's
-  // 16,640 constant has an unpadded 32x128 s_o tile — do not copy it).
+  // S_O_STRIDE = 129, totaling 4192 floats = 16,768 B as in dense BF16.
   constexpr uint32_t kQ8Shared = 16768u;
   constexpr VkSubgroupFeatureFlags kQ8Features =
       VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT |

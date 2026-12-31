@@ -13,10 +13,12 @@ def site(tmp_path_factory):
 
 
 CHILD = r"""
+import os
 import sys
 from pathlib import Path
 
 import mlx.core as mx
+from mlx.utils import tree_flatten
 from mlx_provenance import native_provenance, provenance_line
 
 prov = native_provenance(upstream_cpu=True)
@@ -27,6 +29,7 @@ sys.path.insert(0, str(Path(sys.argv[1]).parent))
 
 from mlx_lm.generate import configure_seal_kv, maybe_quantize_kv_cache
 from mlx_lm.models.cache import KVCache, SealedQuantizedKVCache
+from mlx_lm.models.kvarn import KVarNQuantizedKVCache
 
 restore, initial, trim, tail = CASE
 mx.random.seed(42)
@@ -106,21 +109,51 @@ add_k, add_v = k[..., -17:, :], v[..., -17:, :]
 got.update_and_fetch(add_k, add_v)
 ref.update_and_fetch(add_k, add_v)
 check_view(live + 17)
+
+# KVarN tiles may straddle the split. Compare packed planes and the residual
+# against quantizing the original logical rows in one contiguous update.
+configure_seal_kv(False)
+os.environ["MLX_OMARCHY_KVARN"] = "1"
+for tile in (64, 128):
+    os.environ["MLX_OMARCHY_KVARN_TILE"] = str(tile)
+    caches = [cache]
+    maybe_quantize_kv_cache(caches, live, 64, 4)
+    got = caches[0]
+    assert isinstance(got, KVarNQuantizedKVCache)
+    ref = KVarNQuantizedKVCache(tile=tile)
+    if live:
+        ref.update_and_fetch(expected_k, expected_v)
+    for length in (live, live + 17):
+        if length != live:
+            got.update_and_fetch(add_k, add_v)
+            ref.update_and_fetch(add_k, add_v)
+        assert got.offset == ref.offset == length, (tile, got.offset, length)
+        if not length:
+            assert got.empty()
+            continue
+        actual, expected = map(lambda c: dict(tree_flatten(c.state)), (got, ref))
+        assert actual.keys() == expected.keys()
+        for name, a in actual.items():
+            b = expected[name]
+            assert a.dtype == b.dtype and mx.array_equal(a, b).item(), (tile, length, name)
 if restore:
     assert src.offset == initial
 """
 
 
 @pytest.mark.parametrize(
-    "case",
+    "restore,initial_lengths,trim,tail",
     [
-        (False, 33, 0, 0),
-        (True, 0, 0, 0),
-        (True, 273, 0, 0),
-        (True, 31, 0, 7),
-        (True, 273, 11, 5),
+        (False, (33,), 0, 0),
+        (True, (0,), 0, 0),
+        (True, (273,), 0, 0),
+        # The same seven-token tail stays within a tile or crosses both tile sizes.
+        (True, (31, 125), 0, 7),
+        (True, (273,), 11, 5),
     ],
     ids=["unsplit", "empty-restore", "prefix-only", "prefix-and-tail", "trim-into-prefix"],
 )
-def test_quantization_preserves_restored_kv(site, case):
-    _run_patched(f"CASE = {case!r}\n{CHILD}", site)
+def test_quantization_preserves_restored_kv(site, restore, initial_lengths, trim, tail):
+    for initial in initial_lengths:
+        case = restore, initial, trim, tail
+        _run_patched(f"CASE = {case!r}\n{CHILD}", site)
