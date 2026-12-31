@@ -28,6 +28,14 @@ see moe_fixture.py), warms it up, then measures:
                      rate of the decode/parse/validate pipeline; the full
                      MoE forward still runs for every token.
 
+--checkpoint DIR runs the same legs against a banked sparse-MoE
+checkpoint written by scripts/moe_expert_banks.py: a 95B+-class
+frontier fixture with every layer's experts quantized affine at that
+layer's own bit width (mixed precision, expert_bits.json). The receipt
+carries the checkpoint as its ``model`` block (``--min-model-params``
+refuses to measure below a declared parameter bar; the banked loader
+keeps ram banks lazy, so nothing blanket-evals the tree).
+
 Cold start (the first round before warm-up) is recorded separately from
 the warm steady state, and the tool leg's timings are kept apart from the
 greedy perf leg.
@@ -69,6 +77,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent.parent / "scripts"))
 
+import moe_checkpoint as ck  # noqa: E402
 import moe_fixture as fx  # noqa: E402
 
 SCHEMA = "moe-decode-bench/1"
@@ -166,7 +175,14 @@ def measure_decode(generate_step: Callable, mx_mod: Any, model: Any,
     """
     if n_tokens < 2:
         raise ValueError("n_tokens must be >= 2: a decode rate needs one inter-token gap")
-    cache = model.make_prompt_cache()
+    # mlx-lm 0.31.3 keeps make_prompt_cache on the model; the 0.32 line
+    # moved it to mlx_lm.models.cache.
+    if hasattr(model, "make_prompt_cache"):
+        cache = model.make_prompt_cache()
+    else:
+        from mlx_lm.models.cache import make_prompt_cache  # noqa: PLC0415
+
+        cache = make_prompt_cache(model)
     t0 = time.perf_counter()
     it = generate_step(mx_mod.array(list(prompt_ids)), model, max_tokens=n_tokens,
                        sampler=sampler, logits_processors=logits_processors,
@@ -235,13 +251,17 @@ def _require_pinned(run: DecodeRun, n_tokens: int, phase: str) -> None:
 
 def run_tool_leg(measure: Callable[..., DecodeRun], tokenizer: Any,
                  cases: Sequence[fx.ToolCase],
-                 processor_factory: Callable = fx.scripted_logits_processor
+                 processor_factory: Callable = fx.scripted_logits_processor,
+                 vocab: int | None = None
                  ) -> dict[str, Any]:
     """Each case: live constrained decode -> parse -> schema validation.
 
     ``processor_factory(script, prompt_len, vocab=)`` returns the logits
     processor that pins the selection; the live path uses
-    moe_fixture.scripted_logits_processor, the self-test a stub.
+    moe_fixture.scripted_logits_processor, the self-test a stub. ``vocab``
+    is the decoded-vocabulary size the selection is pinned within; the
+    fixture's byte tokenizer by default, the checkpoint's own on a
+    checkpoint run.
     """
     results = []
     for case in cases:
@@ -252,7 +272,7 @@ def run_tool_leg(measure: Callable[..., DecodeRun], tokenizer: Any,
         prompt_ids = tokenizer.encode(prompt)
         script_text = fx.tool_call_text(case.name, case.arguments)
         script = tokenizer.encode(script_text) + [tokenizer.eos_token_id]
-        processor = processor_factory(script, len(prompt_ids), vocab=tokenizer.vocab_size)
+        processor = processor_factory(script, len(prompt_ids), vocab=vocab or tokenizer.vocab_size)
         run = measure(prompt_ids, len(script), logits_processors=[processor],
                       eos_id=tokenizer.eos_token_id)
         text = tokenizer.decode(run.ids)
@@ -363,16 +383,23 @@ def provenance_block() -> dict[str, Any]:
 
 
 def build_receipt(*, perf: dict[str, Any], tools: dict[str, Any], memory: dict[str, Any],
-                  fixture: dict[str, Any], prompt: dict[str, Any],
+                  fixture: dict[str, Any] | None = None, model: dict[str, Any] | None = None,
+                  prompt: dict[str, Any],
                   provenance: dict[str, Any], env: dict[str, Any],
                   generated_at: str | None = None) -> dict[str, Any]:
-    """Assemble the receipt; the five required fields sit at the top level."""
+    """Assemble the receipt; the five required fields sit at the top level.
+
+    Exactly one of ``fixture`` (the sparse-moe-fixture block) or ``model``
+    (the banked-checkpoint block) is recorded.
+    """
     ttft = perf["ttft_ms"]["median"]
     tps = perf["decode_tok_s"]["median"]
     rate = tools["pass_rate"]
     if ttft is None or tps is None or rate is None:
         raise ValueError("refusing to build a receipt with an unmeasured field")
-    return {
+    if (fixture is None) == (model is None):
+        raise ValueError("exactly one of fixture or model must be recorded")
+    receipt = {
         "schema": SCHEMA, "engine": ENGINE,
         "generated_at": generated_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "ttft_ms": ttft, "decode_tok_s": tps,
@@ -390,9 +417,11 @@ def build_receipt(*, perf: dict[str, Any], tools: dict[str, Any], memory: dict[s
                                                     "prompt_tokens", "ttft_ms",
                                                     "decode_tok_s", "ids_sha256")}
                                  for c in tools["cases"]]},
-        "memory": memory, "fixture": fixture, "prompt": prompt,
+        "memory": memory, "prompt": prompt,
         "provenance": provenance, "env": env,
     }
+    receipt["fixture" if fixture is not None else "model"] = fixture if fixture is not None else model
+    return receipt
 
 
 def validate_receipt_shape(receipt: dict[str, Any]) -> list[str]:
@@ -412,6 +441,20 @@ def validate_receipt_shape(receipt: dict[str, Any]) -> list[str]:
         errors.append(f"tool_call_pass_rate must be within [0, 1], got {r!r}")
     if receipt.get("schema") != SCHEMA:
         errors.append(f"schema must be {SCHEMA!r}, got {receipt.get('schema')!r}")
+    has_fixture = isinstance(receipt.get("fixture"), dict)
+    has_model = isinstance(receipt.get("model"), dict)
+    if has_fixture == has_model:
+        errors.append("receipt must carry exactly one of fixture (sparse-moe-fixture) "
+                      "or model (banked-moe-checkpoint)")
+    elif has_fixture:
+        block = receipt["fixture"]
+        if block.get("kind") != "sparse-moe-fixture" \
+                or not (block.get("experts", 0) >= 2 and block.get("top_k", 0) >= 1):
+            errors.append("fixture must be a sparse MoE block with >= 2 experts")
+    else:
+        block = receipt["model"]
+        if block.get("kind") != ck.CHECKPOINT_KIND:
+            errors.append(f"model must be a {ck.CHECKPOINT_KIND!r} block, got {block.get('kind')!r}")
     return errors
 
 
@@ -676,6 +719,37 @@ def self_test() -> int:
     check(receipt["memory"] is memory, "memory block travels unchanged")
     check(len(receipt["decode"]["all"]) == 2, "every timed decode rate is kept")
 
+    # checkpoint receipts: exactly one of fixture/model, kind checks, and
+    # the frontier identity contract (banked, mixed bit widths, 95B+)
+    both = dict(receipt)
+    both["model"] = {"kind": ck.CHECKPOINT_KIND}
+    check(validate_receipt_shape(both) != [], "fixture and model together rejected")
+    neither = dict(receipt)
+    del neither["fixture"]
+    check(validate_receipt_shape(neither) != [], "missing fixture and model rejected")
+    model_ident = {"kind": ck.CHECKPOINT_KIND, "model_type": "qwen3_moe", "layers": 4,
+                   "experts": 128, "top_k": 8, "hidden": 4096, "moe_intermediate": 1280,
+                   "vocab": 151936, "n_params": 99_000_000_000, "n_bytes": 1, "shards": 1,
+                   "banked": True, "banked_modules": 12,
+                   "expert_bits": [4, 3, 4, 3], "distinct_expert_bits": [3, 4],
+                   "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+                   "hot_experts": [8, 8, 8, 8], "router": "planted"}
+    ck_receipt = dict(receipt)
+    del ck_receipt["fixture"]
+    ck_receipt["model"] = model_ident
+    shape_errors = validate_receipt_shape(ck_receipt)
+    check(shape_errors == [], f"checkpoint receipt passes its shape: {shape_errors}")
+    check(ck.identity_errors(model_ident, min_params=95_000_000_000) == [],
+          "frontier identity passes")
+    low = dict(model_ident, n_params=94_000_000_000)
+    check(any("below the required" in e for e in ck.identity_errors(low, min_params=95_000_000_000)),
+          "sub-frontier parameter count rejected")
+    uniform = dict(model_ident, expert_bits=[4] * 4, distinct_expert_bits=[4])
+    check(any("mixed precision" in e for e in ck.identity_errors(uniform)),
+          "a single expert bit width is not mixed precision")
+    check(any("must be true" in e for e in ck.identity_errors(dict(model_ident, banked=False))),
+          "an unbanked checkpoint is rejected")
+
     # the env block is an allowlist, checked on any host
     env = {"platform": "macOS-15.8.3-arm64-arm-64bit", "system": "Darwin", "machine": "arm64",
            "chip": "Apple M1 (Virtual)", "python": "3.11.9", "mlx": "0.32.4",
@@ -726,7 +800,12 @@ def _live(args: argparse.Namespace) -> int:
         return 2
 
     import mlx.core as mx  # noqa: PLC0415
-    from mlx_lm.generate import generate_step  # noqa: PLC0415
+    try:
+        from mlx_lm.generate import generate_step  # noqa: PLC0415
+    except ImportError as exc:
+        print(f"ERROR: mlx_lm is not importable in this interpreter: {exc}",
+              file=sys.stderr)
+        return 2
 
     env = env_block(mx)
     reasons = is_m_series(env["system"], env["machine"], env["chip"])
@@ -735,13 +814,8 @@ def _live(args: argparse.Namespace) -> int:
               "Silicon (" + "; ".join(reasons) + ")", file=sys.stderr)
         return 5
 
-    cfg = fx.FixtureConfig(experts=args.experts, top_k=args.top_k,
-                           layers=args.layers, dim=args.dim, heads=args.heads,
-                           kv_heads=args.kv_heads, ffn=args.ffn, seed=args.seed)
-    try:
-        cfg.validate()
-    except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+    if args.min_model_params and not args.checkpoint:
+        print("ERROR: --min-model-params needs --checkpoint", file=sys.stderr)
         return 2
     if args.tokens < 2:
         print("ERROR: --tokens must be >= 2", file=sys.stderr)
@@ -751,21 +825,68 @@ def _live(args: argparse.Namespace) -> int:
         print("ERROR: --tool-cases must be >= 1", file=sys.stderr)
         return 2
 
-    print(f"fixture: {cfg.experts} experts top-{cfg.top_k}, {cfg.layers} layers, "
-          f"dim {cfg.dim}, {cfg.n_params} params, seed {cfg.seed}")
-    try:
-        model = fx.build_model(cfg)
-    except Exception as exc:  # noqa: BLE001
-        if is_memory_error(exc):
-            print(f"REFUSING TO EMIT NUMBERS: fixture build OOM ({exc})", file=sys.stderr)
-            return 4
-        raise
+    model = None
+    if args.checkpoint:
+        try:
+            ident = ck.read_identity(args.checkpoint)
+        except (ck.CheckpointError, ValueError, OSError) as exc:
+            print(f"ERROR: {args.checkpoint}: {exc}", file=sys.stderr)
+            return 2
+        errors = ck.identity_errors(ident, min_params=args.min_model_params)
+        if errors:
+            print("ERROR: checkpoint does not satisfy the frontier contract: "
+                  + "; ".join(errors), file=sys.stderr)
+            return 2
+        print(f"checkpoint: {ident['model_type']} {ident['layers']} layers x "
+              f"{ident['experts']} experts top-{ident['top_k']}, "
+              f"{ident['n_params']} declared params, expert bits "
+              f"{ident['distinct_expert_bits']}, {ident['banked_modules']} banked modules")
+        try:
+            model, loaded = ck.load_checkpoint(args.checkpoint)
+        except ck.CheckpointError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        except Exception as exc:  # noqa: BLE001
+            if is_memory_error(exc):
+                print(f"REFUSING TO EMIT NUMBERS: checkpoint load OOM ({exc})", file=sys.stderr)
+                return 4
+            raise
+        if sorted(loaded.get("expert_bits") or []) != ident["distinct_expert_bits"]:
+            print("REFUSING TO EMIT NUMBERS: the loaded banks carry bit widths "
+                  f"{loaded.get('expert_bits')}, the checkpoint declares "
+                  f"{ident['distinct_expert_bits']}", file=sys.stderr)
+            return 2
+        vocab_size = ident["vocab"]
+    else:
+        cfg = fx.FixtureConfig(experts=args.experts, top_k=args.top_k,
+                               layers=args.layers, dim=args.dim, heads=args.heads,
+                               kv_heads=args.kv_heads, ffn=args.ffn, seed=args.seed)
+        try:
+            cfg.validate()
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(f"fixture: {cfg.experts} experts top-{cfg.top_k}, {cfg.layers} layers, "
+              f"dim {cfg.dim}, {cfg.n_params} params, seed {cfg.seed}")
+        try:
+            model = fx.build_model(cfg)
+        except Exception as exc:  # noqa: BLE001
+            if is_memory_error(exc):
+                print(f"REFUSING TO EMIT NUMBERS: fixture build OOM ({exc})", file=sys.stderr)
+                return 4
+            raise
+        ident = None
+        vocab_size = None
     tokenizer = fx.ByteTokenizer()
     prompt_text = tokenizer.apply_chat_template(
         [{"role": "system", "content": args.system},
          {"role": "user", "content": args.prompt}])
     prompt_ids = perf_prompt_ids(tokenizer, prompt_text, args.prompt_tokens)
-    mx.eval(model.parameters())
+    if ident is None:
+        # The fixture is fully in memory already; the checkpoint path must
+        # NOT blanket-eval: the banked loader's order is the placement
+        # contract and the ram banks stay lazy.
+        mx.eval(model.parameters())
 
     def measure(prompt_ids_, n_tokens, *, sampler=None, logits_processors=None, eos_id=None):
         return measure_decode(generate_step, mx, model, prompt_ids_, n_tokens,
@@ -778,7 +899,7 @@ def _live(args: argparse.Namespace) -> int:
         mx.clear_cache()
         perf = run_perf_leg(measure, prompt_ids, args.tokens, args.warmup, args.rounds)
         print(f"tool leg: {len(cases)} cases")
-        tools = run_tool_leg(measure, tokenizer, cases)
+        tools = run_tool_leg(measure, tokenizer, cases, vocab=vocab_size)
         mx.eval(mx.zeros(1))
         peak_vram = int(mx.get_peak_memory())
     except Exception as exc:  # noqa: BLE001
@@ -794,7 +915,9 @@ def _live(args: argparse.Namespace) -> int:
               "note": ("on Apple Silicon both draw from one unified memory pool; "
                        "they overlap and are not additive")}
     receipt = build_receipt(
-        perf=perf, tools=tools, memory=memory, fixture=fx.fixture_identity(cfg),
+        perf=perf, tools=tools, memory=memory,
+        fixture=fx.fixture_identity(cfg) if ident is None else None,
+        model=ident,
         prompt={"tokens": len(prompt_ids), "sha256": ids_digest(prompt_ids),
                 "text_sha256": hashlib.sha256(prompt_text.encode()).hexdigest()},
         provenance=prov, env=env)
@@ -826,6 +949,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         argv = sys.argv[1:]
     if "--self-test" in argv:
         return self_test()
+    if "--min-model-params" in argv and "--checkpoint" not in argv:
+        print("ERROR: --min-model-params needs --checkpoint", file=sys.stderr)
+        return 2
     ap = argparse.ArgumentParser(prog=ENGINE, description=__doc__.split("\n\n")[0])
     ap.add_argument("--experts", type=int, default=32, help="routed experts per block")
     ap.add_argument("--top-k", type=int, default=4, help="experts per token")
@@ -842,6 +968,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--tool-cases", type=int, default=4)
+    ap.add_argument("--checkpoint", default=None, metavar="DIR",
+                    help="decode a banked sparse-MoE checkpoint directory "
+                         "(scripts/moe_expert_banks.py output) instead of the "
+                         "fixture; the fixture shape flags do not apply")
+    ap.add_argument("--min-model-params", type=int, default=0,
+                    help="with --checkpoint: refuse to measure below this "
+                         "declared parameter count (the frontier bar is 95000000000)")
     ap.add_argument("--out", default="moe-decode-receipt.json")
     ap.add_argument("--require-m-series", action="store_true",
                     help="exit 5 unless the host is Apple Silicon (arm64, Apple M chip)")

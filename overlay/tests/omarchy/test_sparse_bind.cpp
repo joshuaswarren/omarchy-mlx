@@ -7,6 +7,9 @@
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/vulkan.h"
 
+#include <cstdint>
+#include <type_traits>
+
 using namespace mlx::core::omarchy;
 
 namespace {
@@ -17,6 +20,20 @@ vk::DeviceTable real;
 VkImageCreateFlags flags;
 VkImageLayout copy_layout;
 int dense_binds, sparse_binds;
+int destroy_image_calls, free_memory_calls;
+int allocate_memory_calls;
+int null_destroy_image_calls, null_free_memory_calls;
+VkImage last_destroyed_image;
+VkDeviceMemory last_freed_memory;
+
+template <typename Handle>
+Handle fake_handle(uintptr_t value) {
+  if constexpr (std::is_pointer_v<Handle>) {
+    return reinterpret_cast<Handle>(value);
+  } else {
+    return static_cast<Handle>(value);
+  }
+}
 
 struct Capture {
   Device& dev;
@@ -91,6 +108,97 @@ TEST_CASE("sparse binding needs the physical feature and a supporting queue") {
   CHECK(sparse_queue_family(features, queues, 1) == VK_QUEUE_FAMILY_IGNORED);
 }
 
+TEST_CASE("texture page destruction skips null Vulkan handles") {
+  auto& dt = vk::device_table();
+  const auto real_destroy_image = dt.DestroyImage;
+  const auto real_free_memory = dt.FreeMemory;
+  destroy_image_calls = free_memory_calls = 0;
+  last_destroyed_image = VK_NULL_HANDLE;
+  last_freed_memory = VK_NULL_HANDLE;
+  dt.DestroyImage = [](VkDevice, VkImage image,
+                       const VkAllocationCallbacks*) {
+    ++destroy_image_calls;
+    last_destroyed_image = image;
+  };
+  dt.FreeMemory = [](VkDevice, VkDeviceMemory memory,
+                     const VkAllocationCallbacks*) {
+    ++free_memory_calls;
+    last_freed_memory = memory;
+  };
+
+  {
+    TexturePage image_only(fake_handle<VkDevice>(0x101), {1, 1}, false);
+    image_only.image = fake_handle<VkImage>(0x202);
+  }
+  {
+    TexturePage memory_only(fake_handle<VkDevice>(0x101), {1, 1}, false);
+    memory_only.memory = fake_handle<VkDeviceMemory>(0x303);
+  }
+  {
+    TexturePage empty(fake_handle<VkDevice>(0x101), {1, 1}, false);
+  }
+
+  dt.DestroyImage = real_destroy_image;
+  dt.FreeMemory = real_free_memory;
+  CHECK(destroy_image_calls == 1);
+  CHECK(last_destroyed_image == fake_handle<VkImage>(0x202));
+  CHECK(free_memory_calls == 1);
+  CHECK(last_freed_memory == fake_handle<VkDeviceMemory>(0x303));
+}
+
+TEST_CASE("texture upload allocation failure destroys only live handles") {
+  REQUIRE(device_count() > 0);
+  auto& dev = device();
+  CommandEncoder encoder(dev);
+  Capture capture(dev);
+  dev.transfer_state_.sparse_queue = dev.queue();
+
+  auto& dt = vk::device_table();
+  const auto real_allocate_memory = dt.AllocateMemory;
+  const auto real_destroy_image = dt.DestroyImage;
+  const auto real_free_memory = dt.FreeMemory;
+  allocate_memory_calls = 0;
+  destroy_image_calls = free_memory_calls = 0;
+  null_destroy_image_calls = null_free_memory_calls = 0;
+  dt.AllocateMemory = [](VkDevice, const VkMemoryAllocateInfo*,
+                         const VkAllocationCallbacks*, VkDeviceMemory*) {
+    ++allocate_memory_calls;
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+  };
+  dt.DestroyImage = [](VkDevice device, VkImage image,
+                       const VkAllocationCallbacks* callbacks) {
+    ++destroy_image_calls;
+    if (image == VK_NULL_HANDLE) {
+      ++null_destroy_image_calls;
+      return;
+    }
+    real.DestroyImage(device, image, callbacks);
+  };
+  dt.FreeMemory = [](VkDevice device, VkDeviceMemory memory,
+                     const VkAllocationCallbacks* callbacks) {
+    ++free_memory_calls;
+    if (memory == VK_NULL_HANDLE) {
+      ++null_free_memory_calls;
+      return;
+    }
+    real.FreeMemory(device, memory, callbacks);
+  };
+
+  const uint8_t pixel[] = {42};
+  CHECK_THROWS_AS(
+      encoder.dispatch_texture_upload({1, 1}, pixel, true),
+      std::runtime_error);
+  dt.AllocateMemory = real_allocate_memory;
+  dt.DestroyImage = real_destroy_image;
+  dt.FreeMemory = real_free_memory;
+
+  CHECK(allocate_memory_calls == 1);
+  CHECK(destroy_image_calls == 1);
+  CHECK(null_destroy_image_calls == 0);
+  CHECK(free_memory_calls == 0);
+  CHECK(null_free_memory_calls == 0);
+}
+
 TEST_CASE("texture upload dispatch binds sparse pages only on request and support") {
   REQUIRE(device_count() > 0);
   auto& dev = device();
@@ -128,6 +236,8 @@ TEST_CASE("texture upload dispatch binds sparse pages only on request and suppor
   CHECK_THROWS_AS(
       encoder.dispatch_texture_upload({2, 2}, pixels, true), std::runtime_error);
   CHECK(copy_layout == VK_IMAGE_LAYOUT_UNDEFINED);
+  CHECK(dev.transfer_state_.pending_texture == nullptr);
+  CHECK(!dev.transfer_state_.in_flight);
 }
 
 TEST_CASE("a timed-out sparse bind retains the page until the fence retires") {

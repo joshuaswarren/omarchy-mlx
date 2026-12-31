@@ -1,0 +1,116 @@
+name: eGPU shared-prefix slots
+
+on:
+  pull_request:
+    paths: &slot-paths
+      - '.github/workflows/egpu-slots.yml'
+      - 'scripts/bench_egpu_slots.py'
+      - 'scripts/egpu_slots_server.py'
+      - 'scripts/ci/egpu_slots_receipt.py'
+      - 'scripts/bench_egpu_pool.py'
+      - 'scripts/mlx_provenance.py'
+      - 'scripts/caps_sim_guard.py'
+      - 'serve/mlx_omarchy_serve/device_pool.py'
+      - 'tests/test_bench_egpu_slots.py'
+  push:
+    branches: [main]
+    paths: *slot-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pytest
+      - name: Negative controls (every planted defect must fail with its message)
+        run: python3 scripts/ci/egpu_slots_receipt.py --negative-controls
+      - name: Driver against a fake streaming server, launcher probes, card selection
+        run: python -m pytest -q tests/test_bench_egpu_slots.py tests/test_bench_egpu_pool.py tests/test_device_pool.py
+
+  hardware:
+    # Never run PR code on the lab machine. Only a complete measured matrix is an artifact.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: contracts
+    runs-on: [self-hosted, linux, omarchy-egpu-pool]
+    timeout-minutes: 45
+    concurrency:
+      group: egpu-slots-hardware
+      cancel-in-progress: false
+    env:
+      MLX_OMARCHY_ALLOW_NON_APPLE: '1'
+      MLX_OMARCHY_FOREIGN_ICD: '1'
+      EGPU_SLOTS_RECEIPT: ${{ github.workspace }}/egpu-slots.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Measure 4, 8 and 16 shared-prefix slots on one reserved, quiescent eGPU
+        run: |
+          set -euo pipefail
+          : "${EGPU_POOL_MODEL:?Configure a local quantized MLX-LM snapshot on the runner}"
+          : "${VK_DRIVER_FILES:?Configure the external Vulkan ICD on the runner}"
+          # The measurement runs as its own transient systemd user unit, outside this
+          # job's process tree: the step only starts it and waits for its status file.
+          rc_file="$RUNNER_TEMP/g29-leg.rc"
+          rm -f "$rc_file"
+          cat > "$RUNNER_TEMP/g29-leg.sh" <<'SH'
+          #!/bin/bash
+          set -uo pipefail
+          if flock -n /tmp/m1-gpu.lock timeout -k 15s 40m \
+              python3 scripts/bench_egpu_slots.py --model "$EGPU_POOL_MODEL" --output "$EGPU_SLOTS_RECEIPT"; then
+            rc=0
+          else
+            rc=$?
+          fi
+          echo "$rc" > "$G29_LEG_RC"
+          exit "$rc"
+          SH
+          unit="egpu-slots-$GITHUB_RUN_ID-${GITHUB_RUN_ATTEMPT}"
+          systemd-run --user --unit="$unit" --quiet \
+            --property=WorkingDirectory="$PWD" \
+            --setenv=PATH="$PATH" \
+            --setenv=MLX_OMARCHY_ALLOW_NON_APPLE="${MLX_OMARCHY_ALLOW_NON_APPLE:-1}" \
+            --setenv=MLX_OMARCHY_FOREIGN_ICD="${MLX_OMARCHY_FOREIGN_ICD:-1}" \
+            --setenv=VK_DRIVER_FILES="$VK_DRIVER_FILES" \
+            --setenv=EGPU_POOL_MODEL="$EGPU_POOL_MODEL" \
+            --setenv=EGPU_SLOTS_RECEIPT="$EGPU_SLOTS_RECEIPT" \
+            --setenv=G29_LEG_RC="$rc_file" \
+            --setenv=HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
+            --setenv=EGPU_FIRMWARE_0="${EGPU_FIRMWARE_0:-}" \
+            /usr/bin/bash "$RUNNER_TEMP/g29-leg.sh"
+          while [ ! -f "$rc_file" ]; do
+            if ! systemctl --user is-active --quiet "$unit"; then
+              sleep 2
+              [ -f "$rc_file" ] && break
+              echo "leg unit '$unit' ended without writing $rc_file" >&2
+              systemctl --user status "$unit" --no-pager >&2 || true
+              journalctl --user -u "$unit" -n 40 --no-pager >&2 || true
+              exit 1
+            fi
+            sleep 5
+          done
+          rc=$(cat "$rc_file")
+          systemctl --user stop "$unit" 2>/dev/null || true
+          systemctl --user reset-failed "$unit" 2>/dev/null || true
+          echo "g29 leg exit status: $rc"
+          [ "$rc" = 0 ]
+      - name: Recompute per-slot throughput, shared-prefix hits and peak temperature from raw waves
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/egpu_slots_receipt.py "$EGPU_SLOTS_RECEIPT" | tee "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: egpu-slots-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            egpu-slots.json
+            egpu-slots.server.log
+          if-no-files-found: warn

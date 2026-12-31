@@ -6,7 +6,9 @@ real environment seam. No GPU is needed: the worker target echoes the
 index it was pinned to instead of evaluating a tensor.
 """
 
+import json
 import os
+import subprocess
 import sys
 import time
 import types
@@ -114,6 +116,87 @@ def test_requests_are_balanced_across_egpus():
                                 devices=[EGPU_A, EGPU_B, INTERNAL]) as pool:
         results = [pool.submit(i).result(timeout=T) for i in range(8)]
     assert sorted(r["pinned"] for r in results) == [0, 0, 0, 0, 1, 1, 1, 1]
+
+
+def gpu_row(device, total_gib, used_gib, busy):
+    return {
+        "name": device.name,
+        "pci_bus": device.pci_bus,
+        "device_type": "discrete",
+        "vulkan_available": True,
+        "external": True,
+        "vram_capacity_bytes": total_gib << 30,
+        "vram_used_bytes": used_gib << 30,
+        "gpu_busy_percent": busy,
+    }
+
+
+def mock_inventory(monkeypatch, rows):
+    def run(cmd, *, check, capture_output, timeout):
+        assert cmd == ["mlx-omarchy-info", "--list-devices", "--json"]
+        assert check and capture_output and 0 < timeout <= 5
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"devices": rows}))
+
+    monkeypatch.setattr(subprocess, "run", run)
+
+
+def test_high_priority_routes_to_egpu_with_most_free_vram_and_lowest_load(monkeypatch):
+    # Same name, opposite inventory and backend order. The larger heap
+    # has only 2 GiB free; backend index 1 has 12 GiB free and is less busy.
+    devices = device_pool.enumerate_devices(fake_mx([
+        {"device_name": "Twin", "pci_bus": "0000:05:00.0"},
+        {"device_name": "Twin", "pci_bus": "0000:09:00.0"},
+        {"device_name": INTERNAL.name, "architecture": "borealis"},
+    ]))
+    a, b, internal = devices
+    rows = [
+        dict(gpu_row(b, 16, 4, 8.5), inventory_index=0),
+        dict(gpu_row(a, 24, 22, 90), inventory_index=1),
+        dict(gpu_row(internal, 64, 0, 0), external=False),
+    ]
+    mock_inventory(monkeypatch, rows)
+    with device_pool.DevicePool(echo_device_target, devices=devices) as pool:
+        reply = pool.submit("urgent", priority=1).result(timeout=T)
+        assert (reply["pinned"], reply["request"]) == (1, "urgent")
+        assert pool.running_devices == (b,)
+
+
+def test_priority_refreshes_load_and_breaks_free_vram_ties(monkeypatch):
+    rows = [gpu_row(EGPU_A, 16, 4, 75), gpu_row(EGPU_B, 24, 12, 5)]
+    mock_inventory(monkeypatch, rows)
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A, EGPU_B]) as pool:
+        assert pool.submit(1, priority=1).result(timeout=T)["pinned"] == 1
+        rows[0]["gpu_busy_percent"] = 0
+        assert pool.submit(2, priority=1).result(timeout=T)["pinned"] == 0
+
+
+def test_only_priority_prefers_free_bytes_over_heap_size_and_busy_percent(monkeypatch):
+    rows = [gpu_row(EGPU_A, 24, 23, 0), gpu_row(EGPU_B, 16, 4, 25)]
+    mock_inventory(monkeypatch, rows)
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A, EGPU_B]) as pool:
+        assert [pool.submit(i).result(timeout=T)["pinned"] for i in range(2)] == [0, 1]
+        assert pool.submit(2, priority=1).result(timeout=T)["pinned"] == 1
+
+
+def test_unknown_load_is_not_idle_and_evicted_cards_cannot_win(monkeypatch):
+    rows = [gpu_row(EGPU_A, 24, 0, None), gpu_row(EGPU_B, 16, 4, 25)]
+    mock_inventory(monkeypatch, rows)
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A, EGPU_B, INTERNAL]) as pool:
+        assert pool.submit(1, priority=1).result(timeout=T)["pinned"] == 1
+        rows[0]["gpu_busy_percent"] = 0
+        assert pool.submit("lost", priority=1).result(timeout=T)["pinned"] == 1
+        assert pool.evicted == (EGPU_A,)
+        assert pool.submit(2, priority=1).result(timeout=T)["pinned"] == 1
+
+
+def test_inventory_timeout_keeps_normal_balancing(monkeypatch):
+    def timeout(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with device_pool.DevicePool(echo_device_target, devices=[EGPU_A, EGPU_B]) as pool:
+        assert [pool.submit(i, priority=1).result(timeout=T)["pinned"]
+                for i in range(2)] == [0, 1]
 
 
 def test_concurrent_requests_are_balanced_by_in_flight_load():
