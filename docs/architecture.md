@@ -91,8 +91,8 @@ The Vulkan backend owns these responsibilities:
   and a sparse queue are available. Its transfer descriptor uses
   `VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL`; dense uploads use `GENERAL`.
   This is a transfer path, not a shader descriptor or an MSL texture argument.
-  `.github/workflows/sparse-texture-parity.yml` uploads the same pages on an
-  M1 Max and through Metal sparse heaps, and requires every texel to match.
+  `.github/workflows/sparse-texture-parity.yml` uploads pages on an M1 Max and
+  requires every texel to equal the page a Metal sparse heap stored.
 - SPIR-V kernels for each `eval_gpu` primitive
 - Matmul and quantized matmul kernels
 - Runtime fusion compilation and a content-addressed shader cache

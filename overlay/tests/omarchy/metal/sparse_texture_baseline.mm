@@ -31,11 +31,13 @@ void finish(id<MTLCommandBuffer> cmd, const char* what) {
 }
 
 // Returns a texture with every tile backed, the full-backing equivalent of
-// the Vulkan path's single opaque bind.
+// the Vulkan path's single opaque bind. The caller must keep `heap` alive
+// until the GPU is done: the texture does not keep its tiles' memory.
 id<MTLTexture> sparse_texture_for(
     id<MTLDevice> dev,
     id<MTLCommandQueue> queue,
     MTLTextureDescriptor* desc,
+    __strong id<MTLHeap>& heap,
     int& maps) {
   const MTLSize tile = [dev sparseTileSizeWithTextureType:desc.textureType
                                               pixelFormat:desc.pixelFormat
@@ -51,7 +53,7 @@ id<MTLTexture> sparse_texture_for(
   heap_desc.storageMode = MTLStorageModePrivate;
   // One spare tile covers a mip tail on pages smaller than a tile.
   heap_desc.size = (across * down + 1) * tile_bytes;
-  id<MTLHeap> heap = [dev newHeapWithDescriptor:heap_desc];
+  heap = [dev newHeapWithDescriptor:heap_desc];
   id<MTLTexture> texture = [heap newTextureWithDescriptor:desc];
   if (!texture || !texture.isSparse) {
     throw std::runtime_error("cannot create a sparse texture");
@@ -86,8 +88,9 @@ sparse_texture::Result run_case(
   desc.storageMode = MTLStorageModePrivate;
   desc.usage = MTLTextureUsageShaderRead;
   int maps = 0;
+  __attribute__((objc_precise_lifetime)) id<MTLHeap> heap = nil;
   id<MTLTexture> texture = sparse
-      ? sparse_texture_for(dev, queue, desc, maps)
+      ? sparse_texture_for(dev, queue, desc, heap, maps)
       : [dev newTextureWithDescriptor:desc];
   const auto source = sparse_texture::texels(extent);
   id<MTLBuffer> upload = [dev newBufferWithBytes:source.data()
@@ -114,6 +117,10 @@ sparse_texture::Result run_case(
          destinationLevel:0
         destinationOrigin:origin];
   [up endEncoding];
+  // Heap textures have untracked hazards: Metal does not order the readback
+  // after the upload, so the upload completes first.
+  finish(cmd, "texture upload");
+  cmd = [queue commandBuffer];
   id<MTLBlitCommandEncoder> down = [cmd blitCommandEncoder];
   [down copyFromTexture:texture
                    sourceSlice:0
@@ -125,7 +132,7 @@ sparse_texture::Result run_case(
         destinationBytesPerRow:extent.width
       destinationBytesPerImage:source.size()];
   [down endEncoding];
-  finish(cmd, "texture copy");
+  finish(cmd, "texture readback");
   const auto* data = static_cast<const uint8_t*>(readback.contents);
   return {extent, sparse, bool(texture.isSparse), maps,
           std::vector<uint8_t>(data, data + source.size())};
