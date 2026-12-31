@@ -7,15 +7,23 @@ on:
       - 'scripts/bench_egpu_slots.py'
       - 'scripts/egpu_slots_server.py'
       - 'scripts/ci/egpu_slots_receipt.py'
+      - 'scripts/ci/egpu_soak_receipt.py'
+      - 'scripts/egpu_thermals.py'
       - 'scripts/bench_egpu_pool.py'
       - 'scripts/mlx_provenance.py'
       - 'scripts/caps_sim_guard.py'
       - 'serve/mlx_omarchy_serve/device_pool.py'
       - 'tests/test_bench_egpu_slots.py'
+      - 'tests/test_bench_egpu_soak.py'
   push:
     branches: [main]
     paths: *slot-paths
   workflow_dispatch:
+    inputs:
+      soak:
+        description: Run the ten-minute thermal soak instead of the slot matrix
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -31,9 +39,11 @@ jobs:
           python-version: '3.11'
       - run: python -m pip install pytest
       - name: Negative controls (every planted defect must fail with its message)
-        run: python3 scripts/ci/egpu_slots_receipt.py --negative-controls
-      - name: Driver against a fake streaming server, launcher probes, card selection
-        run: python -m pytest -q tests/test_bench_egpu_slots.py tests/test_bench_egpu_pool.py tests/test_device_pool.py
+        run: |
+          python3 scripts/ci/egpu_slots_receipt.py --negative-controls
+          python3 scripts/ci/egpu_soak_receipt.py --negative-controls
+      - name: Driver against a fake streaming server, launcher probes, telemetry readers, card selection
+        run: python -m pytest -q tests/test_bench_egpu_slots.py tests/test_bench_egpu_soak.py tests/test_bench_egpu_pool.py tests/test_device_pool.py
 
   hardware:
     # Never run PR code on the lab machine. Only a complete measured matrix is an artifact.
@@ -47,12 +57,14 @@ jobs:
     env:
       MLX_OMARCHY_ALLOW_NON_APPLE: '1'
       MLX_OMARCHY_FOREIGN_ICD: '1'
-      EGPU_SLOTS_RECEIPT: ${{ github.workspace }}/egpu-slots.json
+      LEG: ${{ inputs.soak && 'egpu-soak' || 'egpu-slots' }}
+      LEG_ARGS: ${{ inputs.soak && '--soak' || '' }}
+      EGPU_SLOTS_RECEIPT: ${{ github.workspace }}/${{ inputs.soak && 'egpu-soak' || 'egpu-slots' }}.json
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Measure 4, 8 and 16 shared-prefix slots on one reserved, quiescent eGPU
+      - name: Measure 4, 8 and 16 shared-prefix slots, or run the ten-minute soak, on one reserved, quiescent eGPU
         run: |
           set -euo pipefail
           : "${EGPU_POOL_MODEL:?Configure a local quantized MLX-LM snapshot on the runner}"
@@ -65,7 +77,7 @@ jobs:
           #!/bin/bash
           set -uo pipefail
           if flock -n /tmp/m1-gpu.lock timeout -k 15s 40m \
-              python3 scripts/bench_egpu_slots.py --model "$EGPU_POOL_MODEL" --output "$EGPU_SLOTS_RECEIPT"; then
+              python3 scripts/bench_egpu_slots.py $LEG_ARGS --model "$EGPU_POOL_MODEL" --output "$EGPU_SLOTS_RECEIPT"; then
             rc=0
           else
             rc=$?
@@ -83,6 +95,7 @@ jobs:
             --setenv=EGPU_POOL_MODEL="$EGPU_POOL_MODEL" \
             --setenv=EGPU_SLOTS_RECEIPT="$EGPU_SLOTS_RECEIPT" \
             --setenv=G29_LEG_RC="$rc_file" \
+            --setenv=LEG_ARGS="$LEG_ARGS" \
             --setenv=HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" \
             --setenv=EGPU_FIRMWARE_0="${EGPU_FIRMWARE_0:-}" \
             /usr/bin/bash "$RUNNER_TEMP/g29-leg.sh"
@@ -102,15 +115,15 @@ jobs:
           systemctl --user reset-failed "$unit" 2>/dev/null || true
           echo "g29 leg exit status: $rc"
           [ "$rc" = 0 ]
-      - name: Recompute per-slot throughput, shared-prefix hits and peak temperature from raw waves
+      - name: Recompute the published table from the raw waves and samples
         run: |
           set -euo pipefail
-          python3 scripts/ci/egpu_slots_receipt.py "$EGPU_SLOTS_RECEIPT" | tee "$GITHUB_STEP_SUMMARY"
+          python3 "scripts/ci/${LEG/-/_}_receipt.py" "$EGPU_SLOTS_RECEIPT" | tee "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: egpu-slots-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ env.LEG }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            egpu-slots.json
-            egpu-slots.server.log
+            ${{ env.LEG }}.json
+            ${{ env.LEG }}.server.log
           if-no-files-found: warn

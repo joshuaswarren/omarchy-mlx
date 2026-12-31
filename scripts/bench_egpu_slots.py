@@ -6,6 +6,9 @@ prompt plus a private tail; the server's prompt cache serves the shared prefix
 from the second wave on, and the private tails decode in one batch. A cold wave
 with an empty cache is recorded first so the shared-prefix hits in the timed
 waves have a visible opposite. The card temperature is sampled continuously.
+
+`--soak` runs the same waves back to back for ten minutes at one slot count and records
+CPU and GPU temperature, fan RPM and every automatic throttle event with its UTC time.
 """
 
 from __future__ import annotations
@@ -35,7 +38,9 @@ import egpu_slots_server as launcher
 import mlx_provenance
 from bench_egpu_pool import command, select_cards, snapshot, verified_runtime
 from ci import egpu_slots_receipt as gate
+from ci import egpu_soak_receipt as soak_gate
 from ci.egpu_slots_receipt import LEVELS, PREFIX, REPEATS, SAMPLE_INTERVAL_S, suffix
+from egpu_thermals import SoakSensors
 from mlx_omarchy_serve.device_pool import DEVICE_INDEX_ENV
 
 SERVER = ROOT / "scripts" / "egpu_slots_server.py"
@@ -212,6 +217,7 @@ def wave(port, slots, *, timeout=REQUEST_TIMEOUT_S):
         row["first_ns"] -= start
         row["last_ns"] -= start
     return {
+        "start_ns": start,
         "wall_ns": wall,
         "trace_before": trace_before,
         "trace_after": http_json(port, "/g29/trace"),
@@ -248,6 +254,34 @@ class Sampler(threading.Thread):
                 self.error = exc
                 return
             self.stop.wait(SAMPLE_INTERVAL_S)
+
+
+class SoakSampler(Sampler):
+    """Card and host telemetry; prints each throttle transition as it is seen."""
+
+    def __init__(self, sensors):
+        super().__init__(card=None)
+        self.sensors = sensors
+        self.clock = {"monotonic_ns": time.monotonic_ns(), "utc": datetime.now(UTC).isoformat()}
+        self.throttled = set()
+
+    def take(self):
+        with self.lock:  # both threads sample; the lock keeps them in time order
+            sample = {"t_ns": time.monotonic_ns(), **self.sensors.read()}
+            now = soak_gate.throttled(self.samples[-1] if self.samples else None, sample)
+            self.samples.append(sample)
+            changes = [("start", r) for r in sorted(now - self.throttled)]
+            changes += [("end", r) for r in sorted(self.throttled - now)]
+            self.throttled = now
+        for edge, reason in changes:
+            print(f"{self.describe(sample)} throttle {edge}: {soak_gate.kind_of(reason)} {reason}", flush=True)
+        return sample
+
+    def describe(self, sample):
+        return (
+            f"{soak_gate.utc(self.clock, sample['t_ns'])} gpu={sample['c']:.1f}C cpu={sample['cpu_c']:.1f}C "
+            f"gpu_fan={sample['gpu_fan_rpm']}rpm host_fan={sample['host_fan_rpm']}rpm gpu_clock={sample['gpu_mhz']}MHz"
+        )
 
 
 # --- Benchmark --------------------------------------------------------------------
@@ -328,7 +362,27 @@ def measure(port, sampler):
     return cold, levels
 
 
-def benchmark(model, output):
+def soak(port, sampler, slots):
+    """Cold and warm-up waves, then back-to-back waves until the soak time has passed."""
+    cold, warmup = wave(port, slots), wave(port, slots)
+    start_ns = time.monotonic_ns()
+    sampler.take()
+    sampler.start()
+    waves, next_log = [], start_ns
+    while time.monotonic_ns() - start_ns < soak_gate.SOAK_SECONDS * 10**9:
+        if sampler.error:
+            raise RuntimeError(f"telemetry stopped: {sampler.error}")
+        if time.monotonic_ns() >= next_log:
+            print(f"{sampler.describe(sampler.samples[-1])} waves={len(waves)}", flush=True)
+            next_log += 60 * 10**9
+        waves.append(wave(port, slots))
+    end_ns = time.monotonic_ns()
+    sampler.take()
+    return cold, warmup, {"start_ns": start_ns, "end_ns": end_ns, "waves": waves}
+
+
+def benchmark(model, output, soak_slots=None):
+    """The slot matrix, or with `soak_slots` the ten-minute soak at that slot count."""
     check_environment()
     prov = verified_runtime()
     line = mlx_provenance.provenance_line(prov)
@@ -341,6 +395,10 @@ def benchmark(model, output):
     card = discover(info)
     pin_device(card)
     server_log = output.with_suffix(".server.log")
+    slots = soak_slots or max(LEVELS)
+    # Built before the server starts: a card without a throttle source stops here.
+    sampler = SoakSampler(SoakSensors(card)) if soak_slots else Sampler(card)
+    mode = f" --soak --slots {soak_slots}" if soak_slots else ""
     argv = [
         sys.executable,
         str(SERVER),
@@ -353,13 +411,13 @@ def benchmark(model, output):
         "--prompt-cache-size",
         "1",
         "--decode-concurrency",
-        str(max(LEVELS)),
+        str(slots),
         "--prompt-concurrency",
-        str(max(LEVELS)),
+        str(slots),
     ]
     device = dict(card.identity(), before_c=card.temperature())
     receipt = {
-        "schema": gate.SCHEMA,
+        "schema": soak_gate.SCHEMA if soak_slots else gate.SCHEMA,
         "source_commit": command("git", "-C", str(ROOT), "rev-parse", "HEAD"),
         "started_utc": datetime.now(UTC).isoformat(),
         "kernel": platform.release(),
@@ -368,12 +426,12 @@ def benchmark(model, output):
         "mlx_lm": version("mlx-lm"),
         "server_argv": ["mlx_lm.server", "--model", "$EGPU_POOL_MODEL", *argv[4:]],
         "env": {key: os.environ.get(key, "") for key in RECORDED_ENV},
-        "command": 'python3 scripts/bench_egpu_slots.py --model "$EGPU_POOL_MODEL" --output "$EGPU_SLOTS_RECEIPT"',
+        "command": f'python3 scripts/bench_egpu_slots.py{mode} --model "$EGPU_POOL_MODEL" --output "$EGPU_SLOTS_RECEIPT"',
         "workload": {
             **snapshot(model, prompt=PREFIX),
             "workload_sha256": gate.workload_digest(),
             "max_tokens": gate.TOKENS,
-            "levels": list(LEVELS),
+            **({"slots": slots, "soak_s": soak_gate.SOAK_SECONDS} if soak_slots else {"levels": list(LEVELS)}),
         },
         "device": device,
     }
@@ -382,13 +440,16 @@ def benchmark(model, output):
         process = subprocess.Popen(argv, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)
         try:
             port = wait_healthy(server_log, process)
-            sampler = Sampler(card)
-            sampler.start()
             try:
-                cold, levels = measure(port, sampler)
+                if soak_slots:
+                    receipt["cold"], receipt["warmup"], receipt["soak"] = soak(port, sampler, slots)
+                else:
+                    sampler.start()
+                    receipt["cold"], receipt["levels"] = measure(port, sampler)
             finally:
                 sampler.stop.set()
-                sampler.join()
+                if sampler.ident is not None:  # a failed warm-up ends the soak before it samples
+                    sampler.join()
                 sampler_error = sampler.error
         except FAILURES as exc:  # re-raised below with the server's own account
             failure = exc
@@ -399,19 +460,17 @@ def benchmark(model, output):
     if sampler_error:
         raise RuntimeError(f"temperature sampler stopped: {sampler_error}")
     receipt["server_log_sha256"] = mlx_provenance.sha256_file(server_log)
-    receipt["cold"] = cold
-    receipt["levels"] = levels
-    receipt["temperature"] = {
-        "sensor": device["sensor"],
-        "sample_interval_s": SAMPLE_INTERVAL_S,
-        "samples": sorted(sampler.samples, key=lambda s: s["t_ns"]),
-    }
+    samples = {"sample_interval_s": SAMPLE_INTERVAL_S, "samples": sorted(sampler.samples, key=lambda s: s["t_ns"])}
+    if soak_slots:
+        receipt["telemetry"] = {**sampler.sensors.describe(), "clock": sampler.clock, **samples}
+    else:
+        receipt["temperature"] = {"sensor": device["sensor"], **samples}
     if discover(info) != card:
         raise RuntimeError("GPU inventory changed during the run")
     device["after_c"] = card.temperature()
     reopen_smoke(card)
     device["reopen"] = True
-    receipt["summary"] = gate.summarize(receipt)
+    receipt["summary"] = (soak_gate if soak_slots else gate).summarize(receipt)
     return receipt
 
 
@@ -419,13 +478,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True, help="local quantized MLX-LM snapshot")
     parser.add_argument("--output", type=Path, required=True, help="new receipt path")
+    parser.add_argument("--soak", action="store_true", help="ten-minute thermal soak instead of the slot matrix")
+    parser.add_argument("--slots", type=int, choices=LEVELS, help="concurrent slots during --soak (default 8)")
     args = parser.parse_args()
+    if args.slots and not args.soak:
+        parser.error("--slots applies to --soak; the slot matrix always runs every level")
     try:
         if args.output.exists():
             raise FileExistsError("receipt already exists; choose a new path")
-        receipt = benchmark(args.model.resolve(strict=True), args.output.resolve())
-        args.output.write_text(json.dumps(receipt, indent=2, allow_nan=False) + "\n")
-        print(gate.report(json.loads(args.output.read_text())))
+        receipt = benchmark(args.model.resolve(strict=True), args.output.resolve(), (args.slots or 8) if args.soak else None)
+        args.output.write_text(json.dumps(receipt, indent=None if args.soak else 2, allow_nan=False) + "\n")
+        print((soak_gate if args.soak else gate).report(json.loads(args.output.read_text())))
     except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"eGPU slot benchmark failed: {exc}\n")
 

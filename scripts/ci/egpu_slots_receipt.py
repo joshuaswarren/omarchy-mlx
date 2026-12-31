@@ -147,8 +147,11 @@ def check_trace(trace):
         require(type(value) is int and value >= 0, f"invalid trace field {field}")
 
 
-def check_wave(wave, slots, *, cold, references=None):
-    """Validate one wave and return its aggregate and per-slot decode rates."""
+def check_wave(wave, slots, *, cold, references=None, overlap=True):
+    """Validate one wave and return its aggregate and per-slot decode rates.
+
+    `overlap` requires every slot to decode at once, which a per-slot rate needs.
+    """
     slot_rows = wave["slots"]
     require([s["slot"] for s in slot_rows] == list(range(slots)), "wrong slot coverage")
     wall = wave["wall_ns"]
@@ -187,7 +190,7 @@ def check_wave(wave, slots, *, cold, references=None):
         if references is not None:
             require(slot["text_sha256"] == references[slot["slot"]], "greedy output changed across rounds")
         rates.append((TOKENS - 1) * 1e9 / (last - first))
-    if not cold:
+    if overlap and not cold:
         require(
             max(s["first_ns"] for s in slot_rows) < min(s["last_ns"] for s in slot_rows),
             "decode windows did not overlap",
@@ -226,8 +229,9 @@ def window_peak(samples, start_ns, end_ns):
     return inside
 
 
-def check_header(receipt):
-    require(receipt["schema"] == SCHEMA, "wrong receipt schema")
+def check_identity(receipt, schema):
+    """The commit, wheel, environment and card checks shared with the soak receipt."""
+    require(receipt["schema"] == schema, "wrong receipt schema")
     require(re.fullmatch(r"[a-f0-9]{40}", receipt["source_commit"]) is not None, "invalid source commit")
     require(datetime.fromisoformat(receipt["started_utc"]).tzinfo is not None, "missing time zone")
     require(receipt["mlx_lm"] == MLX_LM_PIN, f"mlx-lm {MLX_LM_PIN} is the pinned server contract")
@@ -255,7 +259,7 @@ def check_header(receipt):
     )
     workload = receipt["workload"]
     require(workload["workload_sha256"] == workload_digest(), "workload digest disagrees with the pinned prompts")
-    require(workload["max_tokens"] == TOKENS and workload["levels"] == list(LEVELS), "workload constants changed")
+    require(workload["max_tokens"] == TOKENS, "workload constants changed")
     for key in ("model_sha256", "quantization_sha256"):
         require(re.fullmatch(r"[a-f0-9]{64}", workload[key]) is not None, f"invalid {key}")
     device = receipt["device"]
@@ -272,7 +276,12 @@ def check_header(receipt):
     )
     check_temperature(device["before_c"])
     check_temperature(device["after_c"])
-    temperature = receipt["temperature"]
+
+
+def check_header(receipt):
+    check_identity(receipt, SCHEMA)
+    require(receipt["workload"]["levels"] == list(LEVELS), "workload constants changed")
+    device, temperature = receipt["device"], receipt["temperature"]
     require(temperature["sensor"] == device["sensor"], "temperature sensor disagrees with the card")
     require(temperature["sample_interval_s"] == SAMPLE_INTERVAL_S, "temperature cadence changed")
     return check_samples(temperature["samples"])
