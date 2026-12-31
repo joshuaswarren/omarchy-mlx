@@ -1,0 +1,163 @@
+name: G24 quantized+speculative decode receipt
+
+# The G24 gate receipt for the combined decode path: arm A is plain BF16
+# greedy decode; arm B is the same weights through the production mixed
+# loader (oQ3e affine 4/8-bit + one STQ-4 pair1-w16-v1 routed-expert bank
+# bound by mlx.omarchy_mixed.prepare_mixed) decoded with DFlash2 suffix
+# drafting. The gate passes only when quality parity is exact-match and the
+# bootstrap CI for the B/A effective-tok/s ratio sits at or above
+# --min-ratio (default 2.0) on an Apple Silicon GPU.
+#
+#   0  receipt substantiates the G24 claim
+#   2  receipt missing or unreadable
+#   3  malformed (schema, provenance, CPU device, smoke run, shim, ABBA
+#      or drafting counters broken)
+#   4  the claim is unmet (ratio CI below the floor, parity not exact-match,
+#      no acceptance)
+#
+# The receipt job is not a required check on main: a run whose ratio lands
+# below the floor still leaves the receipt artifact as the record.
+#
+# Runner: one self-hosted Apple Silicon Linux runner registered per label
+# with the agent's user (labels `self-hosted`, `Linux`, `ARM64`,
+# `omarchy-egpu-pool`), the omarchy-mlx venv with the pinned mlx build
+# already installed, and the host GPU lock taken by the runner's own
+# wrapper. The hardware leg only ever runs on reviewed main.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/g24-egpu-bench.yml'
+      - 'scripts/spec_quant_abba.py'
+      - 'scripts/ci/g24_spec_quant_gate.py'
+      - 'tests/test_spec_quant_abba.py'
+      - 'tests/test_g24_spec_quant_gate.py'
+      - 'tests/stq4_fixture.py'
+      - 'tests/test_mlx_lm_inkling2_load.py'
+  workflow_dispatch:
+    inputs:
+      cycles:
+        description: 'ABBA cycles (one cycle is A,B,B,A)'
+        required: true
+        default: '5'
+      tokens:
+        description: 'Decode tokens per measurement'
+        required: true
+        default: '128'
+      python:
+        description: 'Interpreter with the omarchy mlx build and mlx_lm installed'
+        required: true
+        default: '/usr/lib/omarchy-mlx/venv/bin/python'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g24-egpu-bench
+  cancel-in-progress: false
+
+jobs:
+  gate-tests:
+    name: gate tests (offline)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install pytest
+      - name: Gate self-test and negative controls
+        run: |
+          python3 scripts/ci/g24_spec_quant_gate.py --self-test
+          python3 scripts/ci/g24_spec_quant_gate.py --negative-controls
+      - name: Harness self-test and gate unit tests
+        run: |
+          python3 scripts/spec_quant_abba.py --self-test
+          python3 -m pytest -q tests/test_g24_spec_quant_gate.py
+
+  egpu-leg:
+    name: ABBA leg (omarchy eGPU pool)
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'joshuaswarren/omarchy-mlx'
+    needs: gate-tests
+    runs-on: [self-hosted, Linux, ARM64, omarchy-egpu-pool]
+    timeout-minutes: 60
+    env:
+      LEG_PYTHON: ${{ inputs.python }}
+      LEG_CYCLES: ${{ inputs.cycles }}
+      LEG_TOKENS: ${{ inputs.tokens }}
+      HF_HUB_OFFLINE: '1'
+      MLX_OMARCHY_DFLASH2_KERNELS: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the interpreter before touching the GPU
+        run: |
+          set -euo pipefail
+          "$LEG_PYTHON" -c 'import mlx.core as mx; print("mlx", mx.__version__, mx.default_device())' || {
+            echo "LEG_PYTHON=$LEG_PYTHON has no usable mlx" >&2
+            ls /usr/lib/omarchy-mlx/venv/bin/python "$HOME"/venv*/bin/python 2>/dev/null || true
+            exit 3
+          }
+      - name: Apply the mlx-lm patch series (idempotent)
+        run: bash scripts/apply-mlx-lm-patches.sh "$(dirname "$(dirname "$LEG_PYTHON")")"
+      - name: Run the ABBA leg
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/g24"
+          "$LEG_PYTHON" scripts/spec_quant_abba.py \
+            --cycles "$LEG_CYCLES" --tokens "$LEG_TOKENS" \
+            --rule-target --bootstrap 10000 \
+            --out "$RUNNER_TEMP/g24/result.json" 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
+      - name: Upload the leg artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g24-leg
+          path: ${{ runner.temp }}/g24/
+          if-no-files-found: error
+          retention-days: 90
+
+  receipt:
+    name: receipt + gate
+    needs: [egpu-leg]
+    if: always() && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download the leg artifact
+        # A leg that never ran leaves no artifact. That is a receipt that
+        # says so, not a reason to skip the gate.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/g24
+          pattern: g24-leg
+      - name: Upload the receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g24-receipt
+          path: |
+            ${{ runner.temp }}/g24/**/result.json
+            ${{ runner.temp }}/g24/**/run.stdout
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Gate (the job's verdict)
+        if: always()
+        run: |
+          python3 scripts/ci/g24_spec_quant_gate.py gate \
+            --receipt "$(ls "$RUNNER_TEMP"/g24/*/result.json "$RUNNER_TEMP"/g24/result.json 2>/dev/null | head -n 1)" \
+            --min-ratio 2.0
