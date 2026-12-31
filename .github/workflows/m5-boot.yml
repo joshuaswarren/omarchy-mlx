@@ -1,0 +1,166 @@
+name: M5 Max default-boot check
+
+# The CI form of the device-status question in docs/m5-max-baseline.md: after
+# a reboot, does the default boot entry land on Wi-Fi, wired Ethernet, the
+# 5K Studio Display and the MLX/NAX default-on path, with nobody touching
+# the machine? scripts/ci/m5_boot_check.py is the whole mechanism; this file
+# only decides where and when it runs.
+#
+# Three jobs:
+#
+#   contracts   Hosted, on every pull request and push to main that touches
+#               the tooling: the unit tests, the self-test, and the negative
+#               controls (every planted defect refused with its documented
+#               exit code, through the real gate CLI). No Apple hardware.
+#
+#   reboot      Self-hosted Linux ARM64 runner labelled `m5-max`. Dispatch
+#               only, main only, this repository only: never PR code on the
+#               lab machine. Labels the current boot (a one-way hash of
+#               boot_id) and uploads it. With reboot_method
+#               `systemctl-reboot` it then schedules the reboot 90 s out so
+#               this job finishes first; `sudo -n` fails fast when the
+#               runner has no passwordless sudo rather than hanging.
+#
+#   verify      Same runner, needs `reboot`. GitHub queues it; the runner
+#               service, enabled on the host, comes back by itself after the
+#               reboot and picks it up. That is what makes "no manual
+#               intervention" a property of the run. The probe waits for the
+#               links, measures the four detections and writes the receipt;
+#               the gate re-judges the receipt from its facts and is the
+#               job's verdict: the boot hash changed, uptime is within
+#               bound, all four detected, no host identity in the receipt.
+#
+# reboot_method `external` verifies a machine that was power-cycled out of
+# band before the dispatch (freshness from uptime alone; the receipt says
+# CI did not command it). `none` measures without rebooting and the gate
+# fails with 5 by design: a measure-only run must not read as a boot check.
+#
+# Runner prerequisites: label `m5-max` on the M5 Max, the runner service
+# enabled so it returns after reboot, the omarchy-mlx venv at its default
+# path, and passwordless sudo for `systemd-run` and `systemctl reboot`.
+
+on:
+  pull_request:
+    paths: &boot-paths
+      - '.github/workflows/m5-boot.yml'
+      - 'scripts/ci/m5_boot_check.py'
+      - 'scripts/bench_nax_decode_prefill.py'
+      - 'scripts/mlx_provenance.py'
+      - 'scripts/collect_common.py'
+      - 'scripts/caps_sim_guard.py'
+      - 'tests/test_m5_boot_check.py'
+  push:
+    branches: [main]
+    paths: *boot-paths
+  workflow_dispatch:
+    inputs:
+      reboot_method:
+        description: 'systemctl-reboot: CI reboots and verifies the next boot. external: power-cycled before this dispatch. none: measure only.'
+        required: true
+        default: 'systemctl-reboot'
+        type: choice
+        options: [systemctl-reboot, external, none]
+      max_uptime_seconds:
+        description: 'Verify must measure within this many seconds of boot'
+        required: true
+        default: '1800'
+
+permissions:
+  contents: read
+
+# One run at a time: a reboot leg must never be cancelled midway, and two
+# jobs must not share the runner across a reboot.
+concurrency:
+  group: m5-boot-hardware
+  cancel-in-progress: false
+
+jobs:
+  contracts:
+    name: probe and gate contracts
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Unit tests, self-test and negative controls
+        run: |
+          python3 scripts/ci/m5_boot_check.py --self-test
+          python3 scripts/ci/m5_boot_check.py --negative-controls
+          python3 -m unittest tests.test_m5_boot_check -v
+
+  reboot:
+    name: label this boot, then reboot
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'joshuaswarren/omarchy-mlx'
+    needs: contracts
+    runs-on: [self-hosted, linux, arm64, m5-max]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Label the current boot
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/m5-boot"
+          python3 scripts/ci/m5_boot_check.py boot --out "$RUNNER_TEMP/m5-boot/pre-reboot.json"
+      - name: Upload the boot label
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m5-boot-pre-reboot
+          path: ${{ runner.temp }}/m5-boot/pre-reboot.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Reboot in 90 s (systemctl-reboot only)
+        if: inputs.reboot_method == 'systemctl-reboot'
+        run: |
+          set -euo pipefail
+          # Passwordless sudo or a fast failure: never hang on a prompt.
+          sudo -n true
+          # Delayed so this job finishes and its upload lands first.
+          sudo -n systemd-run --on-active=90s --unit=m5-boot-ci-reboot systemctl reboot
+          echo "reboot scheduled in 90 s"
+
+  verify:
+    name: probe the next boot, then gate
+    needs: reboot
+    runs-on: [self-hosted, linux, arm64, m5-max]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Download the boot label
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          name: m5-boot-pre-reboot
+          path: ${{ runner.temp }}/m5-boot/
+      - name: Probe (wait for the links, measure the four detections)
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/m5_boot_check.py probe \
+            --reboot-method "${{ inputs.reboot_method }}" \
+            --out "$RUNNER_TEMP/m5-boot/boot-check.json" | tee "$GITHUB_STEP_SUMMARY"
+      - name: Upload the receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: m5-boot-check-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/m5-boot/boot-check.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Gate (the job's verdict)
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/m5_boot_check.py gate \
+            --receipt "$RUNNER_TEMP/m5-boot/boot-check.json" \
+            --pre-reboot "$RUNNER_TEMP/m5-boot/pre-reboot.json" \
+            --max-uptime-seconds "${{ inputs.max_uptime_seconds }}" | tee -a "$GITHUB_STEP_SUMMARY"
