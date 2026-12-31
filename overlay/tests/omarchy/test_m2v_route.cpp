@@ -418,6 +418,21 @@ TEST_CASE("dispatch validation") {
     CHECK(validate_dispatch(parse_reflection(unknown), 2, {256, 1, 1}, false)
               .find("NotARealCap") != std::string::npos);
   }
+  SUBCASE("SparseTexture maps onto the enabled sparseBinding feature") {
+    using mlx::core::omarchy::m2v::M2vDeviceFeatures;
+    auto doc = std::string(storage_only);
+    doc.replace(
+        doc.find("\"name\": \"k\","), 12,
+        "\"name\": \"k\", \"capabilities\": [\"SparseTexture\"],");
+    const std::string reason =
+        validate_dispatch(parse_reflection(doc), 2, {256, 1, 1}, false);
+    CHECK(reason.find("SparseTexture") != std::string::npos);
+    M2vDeviceFeatures features;
+    features.sparse_binding = true;
+    CHECK(validate_dispatch(
+              parse_reflection(doc), 2, {256, 1, 1}, false, features)
+              .empty());
+  }
 }
 
 TEST_CASE("push constants a module reads") {

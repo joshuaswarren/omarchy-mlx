@@ -1758,6 +1758,9 @@ Device::Device(uint32_t physical_device_index) {
   caps_ = info.caps;
   hardware_caps_ = info.hardware;
   physical_type_ = info.type;
+  // sparseBinding as VkDevice creation enables it below; the metal2vk
+  // route reads this instead of re-deriving sparse support.
+  sparse_binding_ = info.sparse_queue_family != VK_QUEUE_FAMILY_IGNORED;
   const CapabilityReport& hw = hardware_caps_;
   VkPhysicalDevice pd = info.handle;
   auto& it = vk::instance_table();

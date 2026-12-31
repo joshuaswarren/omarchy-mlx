@@ -839,6 +839,7 @@ std::string validate_dispatch(
            &M2vDeviceFeatures::variable_pointers_storage_buffer},
           {"VulkanMemoryModel", &M2vDeviceFeatures::vulkan_memory_model},
           {"CooperativeMatrixKHR", &M2vDeviceFeatures::cooperative_matrix},
+          {"SparseTexture", &M2vDeviceFeatures::sparse_binding},
       };
   for (const auto& capability : reflection.capabilities) {
     if (capability == "Shader" ||

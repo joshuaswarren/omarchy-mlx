@@ -631,6 +631,13 @@ class Device {
     return hardware_caps_;
   }
 
+  // sparseBinding as the created VkDevice enables it: the one fact that
+  // sets enabled2.features.sparseBinding at creation, so the metal2vk
+  // feature query and the feature chain cannot disagree.
+  bool sparse_binding() const {
+    return sparse_binding_;
+  }
+
   std::mutex& queue_mutex() {
     return queue_mutex_;
   }
@@ -696,6 +703,7 @@ class Device {
 
   CapabilityReport caps_;
   CapabilityReport hardware_caps_{};
+  bool sparse_binding_{false};
   VkPhysicalDeviceMemoryProperties mem_props_{};
   VkPhysicalDeviceType physical_type_{VK_PHYSICAL_DEVICE_TYPE_OTHER};
   std::mutex weight_upload_mutex_;

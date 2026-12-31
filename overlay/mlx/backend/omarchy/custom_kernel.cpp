@@ -5440,6 +5440,9 @@ void CustomKernel::eval_gpu(
           m2v_caps.cooperative_matrix_s8_16 ||
           m2v_caps.cooperative_matrix_s8_m8n16k32 ||
           !m2v_caps.cooperative_matrix_shapes.empty();
+      // SparseTexture modules (Metal sparse textures) need the device's
+      // sparseBinding, enabled exactly when a sparse queue family exists.
+      m2v_features.sparse_binding = encoder.device().sparse_binding();
       const std::string problem = m2v::validate_dispatch(
           module.reflection,
           bindings.size(),

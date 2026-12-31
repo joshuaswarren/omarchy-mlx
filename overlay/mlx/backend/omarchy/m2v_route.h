@@ -150,6 +150,10 @@ struct M2vDeviceFeatures {
   bool variable_pointers_storage_buffer{false};
   bool vulkan_memory_model{false};
   bool cooperative_matrix{false};
+  // SparseTexture (Metal sparse textures through the clspv route) binds
+  // through sparseBinding alone: the backend backs sparse requests with
+  // fully bound opaque memory and never enables a sparseResidency* bit.
+  bool sparse_binding{false};
 };
 
 // Dispatch-time check of a resolved module against what the encoder will

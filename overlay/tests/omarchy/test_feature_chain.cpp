@@ -243,6 +243,10 @@ TEST_CASE("VkDeviceCreateInfo requests only the audited feature set") {
   CHECK(!cap_f2.features.robustBufferAccess);
   CHECK((cap_f2.features.sparseBinding == VK_TRUE) ==
         (dev.transfer_state_.sparse_queue != VK_NULL_HANDLE));
+  // The metal2vk feature query reads sparse_binding(); it must agree with
+  // what creation enabled, or a SparseTexture module would be refused on a
+  // device that enables the feature (or admitted on one that does not).
+  CHECK(dev.sparse_binding() == (cap_f2.features.sparseBinding == VK_TRUE));
   CHECK(!cap_f2.features.sparseResidencyBuffer);
   CHECK(!cap_f2.features.sparseResidencyImage2D);
   CHECK(!cap_f2.features.sparseResidencyImage3D);

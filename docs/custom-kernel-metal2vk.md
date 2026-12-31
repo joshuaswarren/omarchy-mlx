@@ -51,7 +51,12 @@ pipeline layout, and a workgroup size (spec constants 0..2, or a fixed size
 equal to the dispatch). A module may bind only the arguments it reads: its
 bindings are dense, and each lists the ordinal of the kernel buffer it takes,
 so a dropped unused argument leaves a gap in the ordinals but none in the
-bindings. Anything else fails the metal2vk route for that kernel with the
+bindings. Every SPIR-V capability the module declares must either need no
+device feature or map onto one the logical device enables: `SparseTexture`
+(Metal sparse textures) maps onto `sparseBinding`, the backend backs sparse
+requests with fully bound opaque memory, and a capability the route cannot
+map refuses the route instead of being trusted. Anything else fails the
+metal2vk route for that kernel with the
 reason logged, and the translator route runs it. A module that failed
 spirv-val never dispatches.
 
