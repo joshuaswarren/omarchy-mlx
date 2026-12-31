@@ -60,9 +60,20 @@ Scratch merge worktrees under /tmp were removed after the pushes; the
 local refs `merge-3030` and `merge-3176` remain as pointers (deletion
 needs interactive approval).
 
-## What this receipt does not claim
+## Final verified suite state (watchers completed)
 
-No verdict on #3176's final suite state as of writing (watchers
-running); no hardware or boot experiment was executed by this session,
-so the private research notebook is not implicated and no notebook
-content is reproduced here.
+- **#3176** on `a9c77a020`: every check passes — `Kilo Code Review`
+  pass 3m44s (app.kilo.ai/code-reviews/8dce4819), `Analyze (swift)` pass
+  17m05s, all six OS×Python test matrices pass, both
+  `probe and gate contracts` pass. Only the hardware-gated boot jobs
+  (`label this boot, then reboot`, `probe the next boot, then gate`,
+  `hardware`, `FP16 bit-parity`) skip, as designed for hosted runners.
+  The PR's standing instruction ("Re-verdict when the suite is green")
+  is now satisfiable.
+
+- **#3030** on `827a37c7b`: every check passes (all test matrices,
+  swift CodeQL, benchmark, contracts), and the PR reports `MERGEABLE`.
+
+No hardware or boot experiment was executed by this session, so the
+private research notebook is not implicated and no notebook content is
+reproduced here.
