@@ -276,7 +276,7 @@ class Sampler(threading.Thread):
         while not self.stop.is_set():
             try:
                 self.take()
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            except Exception as exc:  # a silent death would leave the card under load unwatched
                 self.error = exc
                 return
             self.stop.wait(SAMPLE_INTERVAL_S)
