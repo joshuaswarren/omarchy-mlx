@@ -57,6 +57,14 @@ printf '%s\n' "$PARENT_SITE" > "$SP/_g24-parent-site.pth"
 # (tests/test_apply_mlxlm_series.py VERSIONS); mlx-lm 0.32.x release builds
 # drift from the series and must not be patched.
 "$VENV/bin/python" -m pip install --no-deps --quiet "mlx-lm==0.32.0"
+# The harness builds its random-init Inkling-2 through the shared
+# test fixture (tests.test_mlx_lm_inkling2_load), whose module top level
+# imports pytest. The serving venv is a runtime venv and carries no test
+# dependency, so the overlay venv installs pytest itself (run 52943695237:
+# ModuleNotFoundError: No module named 'pytest'). Numeric packages are not
+# installed here on purpose: numpy and friends resolve to the parent
+# serving venv, the exact versions the fleet serves with.
+"$VENV/bin/python" -m pip install --quiet pytest
 bash scripts/apply-mlx-lm-patches.sh "$VENV"
 
 # The benchmark must measure the overlay venv's patched mlx_lm, with mlx
