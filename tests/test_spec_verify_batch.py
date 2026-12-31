@@ -274,3 +274,48 @@ def test_dense_fallback_temperature_only_matches_analytic_target():
     mx.eval(freq)
     assert mx.max(mx.abs(freq - target)).item() < 0.05
     assert mx.max(mx.abs(freq - untarget)).item() > 0.10
+
+
+def test_mixed_kind_batch_groups_fast_paths_and_preserves_row_layout():
+    """A mixed batch (top-k + nucleus + dense rows) returns one packet per
+    input row, in order, with the sparse path never building log-probs."""
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(90210)
+        vocab = 2048
+        logits = mx.random.normal((6, 5, vocab)).astype(mx.float32) * 1.5
+        drafts = mx.array(
+            [[3, 17], [4, 9], [7, 7], [2, 30], [11, 5], [8, 21]],
+            dtype=mx.int32,
+        )
+        sampling_logits = lambda lp: lp + 0.5  # noqa: E731
+        samplers = [
+            _S(temp=0.8, top_k=16),
+            _S(temp=1.1, top_k=8),
+            _S(temp=1.0, top_p=0.9, sampling_logits=sampling_logits),
+            _S(temp=1.0, top_p=0.8, sampling_logits=sampling_logits),
+            _S(temp=0.7, min_p=0.05),
+            _S(temp=1.0, top_p=0.9),  # no hook -> dense fallback
+        ]
+        q = mx.zeros((vocab,), dtype=mx.float32)
+        pkt, lp = sv.verify_stochastic_batch(
+            samplers, logits, drafts, [[q, q] for _ in range(6)]
+        )
+        assert lp is None
+        assert pkt.shape == (6, 7)
+        # drafts echoed verbatim, accept counts bounded, exact flags set
+        assert mx.array_equal(pkt[:, 1:3], drafts).item()
+        assert mx.all((pkt[:, 0] >= 0) & (pkt[:, 0] <= 2)).item()
+        lp_full = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+        want_flags = [
+            1,
+            1,
+            int(sv._nucleus_support(samplers[2], lp_full[2])[2].item()),
+            int(sv._nucleus_support(samplers[3], lp_full[3])[2].item()),
+            1,
+            1,
+        ]
+        assert pkt[:, -1].tolist() == want_flags
+    finally:
+        mx.set_default_device(previous_device)
