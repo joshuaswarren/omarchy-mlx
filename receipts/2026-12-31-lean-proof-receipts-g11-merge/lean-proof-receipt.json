@@ -1,15 +1,15 @@
 {
  "schema": "omarchy/lean-proof-receipt/v1",
  "date": "2026-12-31",
- "host": "linux-aarch64",
- "proof_commit": "08958546d3a12fd23a8b3e7fb70083296a0d0284",
+ "host": "worker-j1",
+ "proof_commit": "a6413bf9a661920df7814ff306156675ce6f5f06",
  "coreglass_ref": "945c2ea542bfe1e6d2eb7935bab711382cc64553",
  "toolchain": "leanprover/lean4:v4.35.0",
  "lake_build": {
   "command": "lake build",
   "status": "pass",
   "log": "lake-build.log",
-  "summary": "Build completed successfully (9 jobs)."
+  "summary": "info: installing /home/joshuawarren/.elan/toolchains/leanprover--lean4---v4.35.0"
  },
  "kernels": [
   {
@@ -18,7 +18,7 @@
   },
   {
    "path": "overlay/mlx/backend/omarchy/allocator.cpp",
-   "sha256": "e5089ad313c0c13583316cd0111503f92ea419b977d4e6f821a4b69576063b59"
+   "sha256": "d64e6d9c25ca8bb912df071c6a7bb47db3c8e151d546c7d568f8fbf31030024d"
   },
   {
    "path": "overlay/mlx/backend/omarchy/dep_tracker.h",
@@ -34,7 +34,7 @@
   },
   {
    "path": "overlay/mlx/backend/omarchy/encoder.h",
-   "sha256": "f788e69ede5553bbab8a3675fb39028e2d21c5eaea01fbbe711707e2e44d1cab"
+   "sha256": "49d0d1ac6c51c33dd2caf09a26c3233717d44b83e2f70a72266eb2c1945a1a45"
   },
   {
    "path": "overlay/mlx/backend/omarchy/fused_chain.cpp",
