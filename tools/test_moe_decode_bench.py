@@ -348,13 +348,18 @@ def test_checkpoint_load_binds_weights_config_and_parser(tmp_path, monkeypatch):
     bank = SimpleNamespace(gate_proj=SimpleNamespace(bits=2), up_proj=SimpleNamespace(bits=2),
                            down_proj=SimpleNamespace(bits=4))
     block = SimpleNamespace(num_experts=256, top_k=8, switch_mlp=bank)
-    cast = []
+    cast, cache_limits = [], []
     model = SimpleNamespace(layers=[SimpleNamespace(mlp=block)], set_dtype=cast.append)
     mx = SimpleNamespace(cpu="cpu", default_device=lambda: "cpu", float32="float32",
-                         set_cache_limit=lambda _: None)
+                         set_cache_limit=cache_limits.append)
     parser = SimpleNamespace(__module__=cp.PARSER)
     tokenizer = SimpleNamespace(has_tool_calling=True, tool_parser=parser)
-    monkeypatch.setitem(sys.modules, "mlx_lm", SimpleNamespace(load=lambda _, lazy: (model, tokenizer)))
+
+    def load(_, *, lazy):
+        assert lazy  # avoid materializing the whole checkpoint twice
+        return model, tokenizer
+
+    monkeypatch.setitem(sys.modules, "mlx_lm", SimpleNamespace(load=load))
     monkeypatch.setitem(sys.modules, "mlx_lm.utils",
                         SimpleNamespace(get_total_parameters=lambda _: 122_111_522_304))
     info = cp.load_checkpoint(snapshot, mx)[2]
@@ -363,6 +368,7 @@ def test_checkpoint_load_binds_weights_config_and_parser(tmp_path, monkeypatch):
     mx.default_device = lambda: "gpu"
     assert cp.load_checkpoint(snapshot, mx)[2]["floating_dtype"] == "bfloat16"
     assert cast == ["float32"]
+    assert cache_limits == [1 << 30]
     parser.__module__ = mdb.TOOL_PARSER
     with pytest.raises(ValueError, match="parser"):
         cp.load_checkpoint(snapshot, mx)
