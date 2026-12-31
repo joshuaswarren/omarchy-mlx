@@ -10,7 +10,10 @@ name: Kernel numerics spec
 # coreglass-spec-gate checks the v1 spec pack, kernel wiring, parity table
 # and spill/occupancy receipts on every PR. It fails a change to ANE code
 # whose ANE safety spec bundle is missing or stale
-# (scripts/ci/coreglass_evidence.py).
+# (scripts/ci/coreglass_evidence.py). It also holds the pinned Coreglass
+# numerics and rounding spec pack (specs/numerics.json) to its committed CI
+# receipt: a coreglass bump that deletes or edits the pack without
+# refreshing the receipt fails the job (scripts/ci/coreglass_spec_bundle.py).
 #
 # coreglass-kernel-proof-receipts requires a fresh Lean 4 proof receipt for
 # every registered kernel (the pin table of proofs/verify_pin.py, the
@@ -68,6 +71,14 @@ jobs:
           ref: 945c2ea542bfe1e6d2eb7935bab711382cc64553
           path: .work/coreglass
           persist-credentials: false
+      - name: Hold the numerics and rounding spec pack to its CI receipt
+        run: |
+          # The pinned Coreglass commit is part of the spec: when it deletes
+          # or edits specs/numerics.json, this gate stays red until the
+          # committed receipt is refreshed in the same change.
+          python3 -P scripts/ci/coreglass_spec_bundle.py check --specs .work/coreglass/specs
+          python3 -P tests/test_coreglass_spec_bundle.py -v
+          python3 -P scripts/ci/coreglass_spec_bundle.py negative-control
       - name: Check the spec pack, its controls and submitted evidence
         shell: bash
         env:

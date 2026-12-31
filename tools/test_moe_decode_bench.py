@@ -26,7 +26,8 @@ import pytest
 HERE = Path(__file__).parent / "moe-decode-bench"
 sys.path.insert(0, str(HERE))
 
-import moe_checkpoint as cp  # noqa: E402
+import moe_checkpoint as ck  # noqa: E402
+import moe_trained as cp  # noqa: E402
 import moe_decode_bench as mdb  # noqa: E402
 import moe_fixture as fx  # noqa: E402
 import validate_receipt as vr  # noqa: E402
@@ -234,8 +235,19 @@ def test_measure_decode_stops_at_eos():
     assert run.ids == [10, 11, 12, fx.EOS_ID]
 
 
+def test_decode_materializes_array_tokens_until_native_eos():
+    evaluated = []
+    mx = SimpleNamespace(array=list, eval=evaluated.append)
+
+    def generate(*args, **kwargs):
+        yield from [(1.0,), (2.0,), (3.0,)]
+
+    run = mdb.measure_decode(generate, mx, _StubModel(), [1], 5, eos_id={2, 4})
+    assert run.ids == [1, 2] and evaluated == [1.0, 2.0]
+
+
 def test_native_model_stops_even_on_first_eos():
-    run = mdb.measure_decode(_stub_generate_step, _StubMX(), object(), [42], 6,
+    run = mdb.measure_decode(_stub_generate_step, _StubMX(), _StubModel(), [42], 6,
                              eos_id={41, 42})
     assert run.ids == [42] and run.decode_tok_s is None
 
@@ -334,6 +346,13 @@ def test_checkpoint_scores_unforced_calls_including_failed_generations():
     assert [c["pass"] for c in tools["cases"]] == [True, False, False, False]
     assert tools["cases"][0]["call"]["arguments"] == cases[0].arguments
     assert all(c["violations"] for c in tools["cases"][1:])
+    receipt = mdb.build_receipt(perf=_perf(), tools=tools, memory=_memory(),
+                                model={"kind": "sparse-moe-checkpoint"},
+                                prompt={}, provenance={}, env={})
+    assert mdb.validate_receipt_shape(receipt) == []
+    assert receipt["tool_calls"]["decoding"] == "greedy"
+    assert receipt["tool_calls"]["cases"][0]["call"] == tools["cases"][0]["call"]
+    assert "text" not in receipt["tool_calls"]["cases"][0]
 
 
 def test_checkpoint_load_binds_weights_config_and_parser(tmp_path, monkeypatch):
@@ -479,8 +498,19 @@ def test_build_receipt_refuses_an_unmeasured_field():
 
 def test_validate_receipt_shape_is_fail_closed():
     receipt = mdb.build_receipt(perf=_perf(), tools=_tools(), memory=_memory(),
-                                fixture={}, prompt={}, provenance={}, env={})
+                                fixture={"kind": "sparse-moe-fixture", "experts": 32, "top_k": 4},
+                                prompt={}, provenance={}, env={})
     assert mdb.validate_receipt_shape(receipt) == []
+    # an empty fixture block is not a sparse MoE description
+    empty = mdb.build_receipt(perf=_perf(), tools=_tools(), memory=_memory(),
+                              fixture={}, prompt={}, provenance={}, env={})
+    assert any("sparse MoE block" in e for e in mdb.validate_receipt_shape(empty))
+    # exactly one of fixture / model
+    both = dict(receipt, model={"kind": "banked-moe-checkpoint"})
+    assert any("exactly one" in e for e in mdb.validate_receipt_shape(both))
+    neither = dict(receipt)
+    del neither["fixture"]
+    assert any("exactly one" in e for e in mdb.validate_receipt_shape(neither))
     for key in mdb.REQUIRED_FIELDS:
         bad = dict(receipt)
         del bad[key]
@@ -636,8 +666,227 @@ def _good_receipt():
     return vr._good_receipt()
 
 
+# -- checkpoint leg (G25): banked frontier checkpoint, mixed expert bits -----
+
+import struct  # noqa: E402
+
+from omarchy_mlx.moe_expert_placement import LayerPlan, PlacementPlan  # noqa: E402
+
+_ITEMS = {"U32": 4, "F16": 2, "I32": 4}
+
+
+def _fake_checkpoint(tmp_path, *, layers=2, experts=16, bits=(4, 3), vram=8,
+                     plan=True, name="ckpt"):
+    """A banked checkpoint the way scripts/moe_expert_banks.py lays it out,
+    shrunk to headers-only sizes (identity never reads tensor data)."""
+    d = tmp_path / name
+    d.mkdir()
+    (d / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_moe", "num_hidden_layers": layers, "num_experts": experts,
+        "num_experts_per_tok": 4, "hidden_size": 256, "moe_intermediate_size": 128,
+        "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 32,
+        "vocab_size": 1024, "rms_norm_eps": 1e-6, "tie_word_embeddings": True,
+        "quantization": {"group_size": 64, "bits": 4, "mode": "affine"},
+    }))
+    (d / "expert_bits.json").write_text(json.dumps({
+        "schema": "omarchy-mlx/moe-expert-bits/v1", "model_type": "qwen3_moe",
+        "mode": "affine", "group_size": 64,
+        "layers": {f"model.layers.{l}": bits[l % len(bits)] for l in range(layers)},
+    }))
+    (d / "planted_hot_experts.json").write_text("{}")
+    header: dict[str, dict] = {}
+    offset = 0
+    for l in range(layers):
+        words = 2 * bits[l % len(bits)]  # in_dim 64: words = 64 * bits / 32
+        for mod in ("gate_proj", "up_proj", "down_proj"):
+            base = f"model.layers.{l}.mlp.switch_mlp.{mod}"
+            for bank, count in (("vram", vram), ("ram", experts - vram)):
+                for leaf, dtype, shape in (
+                        ("weight", "U32", (count, 4, words)),
+                        ("scales", "F16", (count, 4, 1)),
+                        ("biases", "F16", (count, 4, 1))):
+                    size = 1
+                    for dim in shape:
+                        size *= dim
+                    size *= _ITEMS[dtype]
+                    header[f"{base}.banks.{bank}.{leaf}"] = {
+                        "dtype": dtype, "shape": list(shape),
+                        "data_offsets": [offset, offset + size]}
+                    offset += size
+            for leaf in ("weight_placement", "bank_index"):
+                size = experts * _ITEMS["I32"]
+                header[f"{base}.{leaf}"] = {
+                    "dtype": "I32", "shape": [experts],
+                    "data_offsets": [offset, offset + size]}
+                offset += size
+    encoded = json.dumps(header, separators=(",", ":")).encode()
+    encoded += b" " * ((-len(encoded)) % 8)
+    (d / "model.safetensors").write_bytes(struct.pack("<Q", len(encoded)) + encoded + bytes(offset))
+    if plan:
+        plan_obj = PlacementPlan(
+            experts,
+            tuple(LayerPlan(f"model.layers.{l}", tuple(range(vram)),
+                            tuple(range(vram, experts))) for l in range(layers)),
+            1, 1, 1000)
+        (d / "placement_plan.json").write_text(json.dumps(plan_obj.to_json()))
+    return d
+
+
+def test_checkpoint_identity_is_read_from_headers_alone(tmp_path):
+    d = _fake_checkpoint(tmp_path)
+    ident = ck.read_identity(d)
+    assert ident["kind"] == ck.CHECKPOINT_KIND
+    assert ident["model_type"] == "qwen3_moe" and ident["banked"] is True
+    assert ident["banked_modules"] == 6  # 2 layers x gate/up/down
+    assert ident["expert_bits"] == [4, 3] and ident["distinct_expert_bits"] == [3, 4]
+    assert ident["n_params"] == (2 * 16 * 3 * 128 * 256 + 2 * (2 * 128 * 256 + 2 * 64 * 256)
+                                 + 2 * 16 * 256 + 1024 * 256)
+    assert ident["hot_experts"] == [8, 8] and ident["router"] == "planted"
+    assert ident["tokenizer"] == "byte-level" and ident["shards"] == 1
+    assert len(ident["checkpoint_sha256"]) == 64
+    # the identity is a pure function of the bytes: a second build matches
+    again = ck.read_identity(_fake_checkpoint(tmp_path, name="again"))
+    assert again["checkpoint_sha256"] == ident["checkpoint_sha256"]
+    assert ck.identity_errors(ident) == []
+    assert ck.identity_errors(ident, min_params=ck.FRONTIER_MIN_PARAMS) != []
+
+
+def test_checkpoint_identity_rejects_broken_checkpoints(tmp_path):
+    d = _fake_checkpoint(tmp_path, name="nomod")
+    (d / "config.json").unlink()
+    with pytest.raises(ck.CheckpointError):
+        ck.read_identity(d)
+    # a layer whose modules disagree on the bit width
+    d = _fake_checkpoint(tmp_path, name="mixed-layer")
+    blob = (d / "model.safetensors").read_bytes()
+    (header_len,) = struct.unpack("<Q", blob[:8])
+    header = json.loads(blob[8:8 + header_len])
+    key = "model.layers.0.mlp.switch_mlp.up_proj.banks.vram.weight"
+    # one fewer U32 word: that bank now describes a different bit width
+    header[key]["shape"][2] = header[key]["shape"][2] // 2
+    start, end = header[key]["data_offsets"]
+    header[key]["data_offsets"][1] = start + (end - start) // 2
+    encoded = json.dumps(header, separators=(",", ":")).encode()
+    encoded += b" " * ((-len(encoded)) % 8)
+    data = blob[8 + header_len:]
+    (d / "model.safetensors").write_bytes(struct.pack("<Q", len(encoded)) + encoded + data)
+    with pytest.raises(ck.CheckpointError, match="disagree"):
+        ck.read_identity(d)
+    # banks that do not sum to the declared expert count (missing ram bank)
+    d = _fake_checkpoint(tmp_path, name="noram")
+    blob = (d / "model.safetensors").read_bytes()
+    (header_len,) = struct.unpack("<Q", blob[:8])
+    header = json.loads(blob[8:8 + header_len])
+    dropped = [k for k in header if ".banks.ram." in k]
+    for k in dropped:
+        del header[k]
+    encoded = json.dumps(header, separators=(",", ":")).encode()
+    encoded += b" " * ((-len(encoded)) % 8)
+    (d / "model.safetensors").write_bytes(struct.pack("<Q", len(encoded)) + encoded)
+    with pytest.raises(ck.CheckpointError, match="experts"):
+        ck.read_identity(d)
+    # a bit width outside 2..8
+    d = _fake_checkpoint(tmp_path, bits=(1,), name="tiny-bits")
+    with pytest.raises(ck.CheckpointError, match="2..8"):
+        ck.read_identity(d)
+
+
+def test_validator_expect_checkpoint_rules(tmp_path):
+    ident = ck.read_identity(_fake_checkpoint(tmp_path))
+    receipt = _good_receipt()
+    del receipt["fixture"]
+    receipt["model"] = ident
+    base = dict(require_m_series=False, min_tool_pass=1.0, min_decode_tok_s=0.0)
+    assert vr.validate(receipt, **base) == []
+    assert vr.validate(receipt, **base, expect_checkpoint=True) == []
+    frontier = {**base, "expect_checkpoint": True, "min_model_params": ck.FRONTIER_MIN_PARAMS}
+    assert any("below the required" in e for e in vr.validate(receipt, **frontier))
+    bumped = dict(receipt)
+    bumped["model"] = dict(ident, n_params=ck.FRONTIER_MIN_PARAMS + 1)
+    assert vr.validate(bumped, **frontier) == []
+    uniform = dict(receipt)
+    uniform["model"] = dict(ident, expert_bits=[4, 4], distinct_expert_bits=[4])
+    assert any("mixed precision" in e for e in vr.validate(uniform, **frontier))
+    both = dict(receipt, fixture={"kind": "sparse-moe-fixture", "experts": 32, "top_k": 4})
+    assert vr.validate(both, **frontier)
+    assert vr.validate(_good_receipt(), **frontier)
+    lone = {**base, "min_model_params": 1}
+    assert any("--expect-checkpoint" in e for e in vr.validate(receipt, **lone))
+
+
+def test_validator_cli_checkpoint_and_provenance_flags(tmp_path):
+    receipt = _good_receipt()
+    del receipt["fixture"]
+    receipt["model"] = ck.read_identity(_fake_checkpoint(tmp_path))
+    path = tmp_path / "ckpt.json"
+    path.write_text(json.dumps(receipt))
+    out = subprocess.run([sys.executable, str(HERE / "validate_receipt.py"), str(path),
+                          "--expect-checkpoint"], capture_output=True, text=True,
+                         timeout=120, check=False)
+    assert out.returncode == 0, out.stderr
+    out = subprocess.run([sys.executable, str(HERE / "validate_receipt.py"), str(path),
+                          "--expect-checkpoint", "--min-model-params", "95000000000"],
+                         capture_output=True, text=True, timeout=120, check=False)
+    assert out.returncode == 1 and "below the required" in out.stderr
+    out = subprocess.run([sys.executable, str(HERE / "validate_receipt.py"), str(path),
+                          "--min-model-params", "5"], capture_output=True, text=True,
+                         timeout=120, check=False)
+    assert out.returncode == 2 and "--expect-checkpoint" in out.stderr
+    receipt["provenance"] = {"verified": "no-record", "harness_commit": "abc1234"}
+    path.write_text(json.dumps(receipt))
+    out = subprocess.run([sys.executable, str(HERE / "validate_receipt.py"), str(path),
+                          "--expect-checkpoint"], capture_output=True, text=True,
+                         timeout=120, check=False)
+    assert out.returncode == 1 and "'match'" in out.stderr
+    out = subprocess.run([sys.executable, str(HERE / "validate_receipt.py"), str(path),
+                          "--expect-checkpoint", "--allow-unverified-provenance"],
+                         capture_output=True, text=True, timeout=120, check=False)
+    assert out.returncode == 0, out.stderr
+
+
+def test_run_tool_leg_pins_selection_within_the_checkpoint_vocab():
+    seen: dict[str, int] = {}
+
+    def factory(script, prompt_len, vocab=0):
+        seen["vocab"] = vocab
+        return type("P", (), {"_script_ids": list(script)})()
+
+    tok = fx.ByteTokenizer()
+    leg = mdb.run_tool_leg(_stub_measure(), tok, fx.default_tool_cases()[:2],
+                           processor_factory=factory)
+    assert seen["vocab"] == fx.VOCAB_SIZE and leg["total"] == 2
+    leg = mdb.run_tool_leg(_stub_measure(), tok, fx.default_tool_cases()[:2],
+                           processor_factory=factory, vocab=151936)
+    assert seen["vocab"] == 151936 and leg["pass_rate"] == 1.0
+
+
+def test_checkpoint_mode_refuses_cleanly_without_mlx(tmp_path):
+    d = _fake_checkpoint(tmp_path)
+    out = subprocess.run([sys.executable, str(HERE / "moe_decode_bench.py"),
+                          "--checkpoint", str(d), "--min-model-params", "95000000000",
+                          "--out", str(tmp_path / "x.json")],
+                         capture_output=True, text=True, timeout=120, check=False)
+    # provenance runs first: no mlx here, so the run refuses before the
+    # checkpoint is even described — never a traceback
+    assert out.returncode in (2, 3) and "Traceback" not in out.stderr
+    out = subprocess.run([sys.executable, str(HERE / "moe_decode_bench.py"),
+                          "--min-model-params", "5", "--out", str(tmp_path / "y.json")],
+                         capture_output=True, text=True, timeout=120, check=False)
+    assert out.returncode == 2 and "--min-model-params needs --checkpoint" in out.stderr
+
+
+def test_trained_cli_excludes_scripted_checkpoint_and_partial_suite(tmp_path, monkeypatch):
+    monkeypatch.setattr(mdb, "_live", lambda args: args)
+    parsed = mdb.main(["--trained-checkpoint", str(tmp_path)])
+    assert parsed.trained_checkpoint == tmp_path and parsed.checkpoint is None
+    for args in (["--checkpoint", "banked"], ["--tool-cases", "2"]):
+        with pytest.raises(SystemExit) as exc:
+            mdb.main(["--trained-checkpoint", str(tmp_path), *args])
+        assert exc.value.code == 2
+
+
 def test_checkpoint_gate_rejects_scripted_and_rescores_normalized_calls():
-    kw = dict(require_checkpoint=True, require_m_series=False,
+    kw = dict(expect_trained=True, require_m_series=False,
               min_tool_pass=0.0, min_decode_tok_s=0.0)
     r = _good_receipt()
     assert vr.validate(r, **kw)
@@ -652,20 +901,61 @@ def test_checkpoint_gate_rejects_scripted_and_rescores_normalized_calls():
     r["tool_calls"] = {"passed": 4, "total": 4, "parser": cp.PARSER, "cases": cases,
                        "decoding": "greedy"}
     assert vr.validate(r, **kw) == []
+    assert "fixture" in r  # the first measured run predates the model block
+    current = r.copy()
+    current["model"] = current.pop("fixture")
+    assert vr.validate(current, **kw) == []
+    assert vr.validate({**current, "fixture": r["fixture"]}, **kw)
+    assert vr.validate({**current, "provenance": {"verified": "unverified", "harness_commit": "a"}},
+                       allow_unverified_provenance=True, **kw)
+    assert vr.validate(current, **{**kw, "expect_trained": False, "expect_checkpoint": True})
     for key, value in [("n_params", 94_999_999_999), ("top_k", 256),
                        ("expert_bank_bits", {"2": 144}), ("revision", "main")]:
         assert vr.validate({**r, "fixture": {**r["fixture"], key: value}}, **kw)
     for key, value in [("decoding", "scripted"), ("parser", mdb.TOOL_PARSER),
                        ("cases", cases[:1])]:
         assert vr.validate({**r, "tool_calls": {**r["tool_calls"], key: value}}, **kw)
+    partial = {**r["tool_calls"], "cases": cases[:1], "passed": 1, "total": 1}
+    assert vr.validate({**r, "tool_calls": partial}, **kw)
+    for mutation in ({"tool": "other"}, {"pass": False}, {"call": None}):
+        changed = [{**cases[0], **mutation}, *cases[1:]]
+        assert vr.validate({**r, "tool_calls": {**r["tool_calls"], "cases": changed}}, **kw)
     cases[0]["call"] = None
-    assert vr.validate(r, **kw)
     cases[0].update({"pass": False, "violations": cp.violations(None, fx.default_tool_cases()[0]),
                      "tokens": 1, "decode_tok_s": None})
     assert vr.validate(r, **kw)  # stale 4/4
-    r["tool_calls"]["passed"] = 3
     r["tool_call_pass_rate"] = 0.75
+    assert vr.validate(r, **kw)  # stale numerator even when the rate agrees
+    r["tool_calls"]["passed"] = 3
     assert vr.validate(r, **kw) == []
+    saved = cases[0]["violations"]
+    cases[0]["violations"] = ["not the replayed violation"]
+    assert vr.validate(r, **kw)
+    cases[0]["violations"] = saved
+    del cases[0]["call"]
+    assert vr.validate(r, **kw)
+
+
+def test_gate_handles_zero_trials_and_immediate_eos():
+    assert vr.tool_errors({"cases": [], "total": 0, "passed": 0}, 0)
+    case = {"pass": False, "violations": ["bad call"], "tokens": 2, "decode_tok_s": 0.5}
+    tc = {"cases": [case], "total": 1, "passed": 0}
+    assert not vr.tool_errors(tc, 0)
+    for tokens, rate in ((2, 0), (2, None), (1, 0)):
+        case.update(tokens=tokens, decode_tok_s=rate)
+        assert vr.tool_errors(tc, 0)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("total", True), ("total", 0), ("total", 2), ("passed", True),
+    ("cases", [None]), ("cases", [{"pass": 1, "decode_tok_s": 1}]),
+    ("cases", [{"pass": False, "decode_tok_s": 1}]),
+    ("cases", [{"pass": True, "decode_tok_s": True}]),
+])
+def test_tool_gate_requires_consistent_counts_and_typed_results(key, value):
+    r = _good_receipt()
+    r["tool_calls"][key] = value
+    assert vr.validate(r, require_m_series=False, min_tool_pass=0, min_decode_tok_s=0)
 
 
 def test_validator_gate_rules():

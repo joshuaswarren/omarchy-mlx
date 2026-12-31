@@ -16,6 +16,12 @@ For STQ-4 pass explicit Layout(4, 128, 'pair1-w16-v1') expert and e.g.
 Layout(6, 128, 'spec1-w16') trunk entries matching the pack. ``matmul``
 takes the flat trellis and suh/svh planes in place of affine w/scales/biases.
 Only row-major grids of 16x16 tiles are accepted, not repacked GPU caches.
+
+Patched mlx-lm loads both formats in one checkpoint. Under ``quantization``
+use affine defaults (e.g. bits=3, group_size=64) and override each STQ
+projection by its full module path with bits=4, group_size=128 and
+mode='pair1-w16-v1'. Store ``.trellis``, ``.suh`` and ``.svh`` instead
+of ``.weight`` there. The same modules run prefill and cached decode.
 """
 
 from dataclasses import dataclass
@@ -134,11 +140,101 @@ class Plan:
         return mx.quantized_matmul(x, weight, scales, biases, transpose=True, **args)
 
 
-def _stq_matmul(mx, layout, x, trellis, suh, svh, indices):
+def prepare_mixed(model, weights, quantization):
+    """Bind STQ projections before mlx-lm's normal affine and strict weight load.
+
+    Return a private copy of the MLX overrides. A bound projection is already
+    packed, so the affine conversion predicate must return False for it.
+    """
+    import mlx.core as mx
+    from mlx import nn
+    from mlx.utils import tree_unflatten
+
+    # Bank-specific metadata (per_expert_bits, global_scale, etc.) belongs
+    # to the existing loader, not to a uniform per-projection Layout.
+    plan = Plan.from_mlx({
+        path: entry for path, entry in quantization.items()
+        if not isinstance(entry, dict) or entry.get('mode', 'affine') != 'affine'
+        or entry.keys() <= {'bits', 'group_size', 'mode'}
+    })
+    modules = dict(model.named_modules())
+    overrides = dict(quantization)
+    replacements = {}
+
+    class STQLinear(nn.Module):
+        def __init__(self, layer, layout, planes):
+            super().__init__()
+            self._layout = layout
+            self.bits, self.mode = layout.bits, layout.mode
+            shape = layer.weight.shape
+            self.input_dims, self.output_dims = shape[-1], shape[-2]
+            if len(shape) == 3:
+                self.num_experts = shape[0]
+            self.trellis, self.suh, self.svh = planes
+            if 'bias' in layer:
+                self.bias = layer.bias
+            self.freeze()
+
+        def __call__(self, x, indices=None, sorted_indices=False):
+            if hasattr(self, 'num_experts') != (indices is not None):
+                raise ValueError('STQ expert banks require indices; linears do not')
+            y = _stq_matmul(mx, self._layout, x, self.trellis, self.suh,
+                            self.svh, indices, sorted_indices)
+            if 'bias' in self:
+                bias = self.bias if indices is None else mx.expand_dims(self.bias[indices], -2)
+                y = y + bias
+            return y
+
+    for path, layout in plan.layers.items():
+        if layout is None:
+            continue
+        if layout.mode == 'affine':
+            # Partial oQ3e overrides inherit the checkpoint's global layout,
+            # not the defaults of Linear.to_quantized.
+            overrides[path] = layout.affine_args()
+            continue
+        layer = modules.get(path)
+        if not (isinstance(layer, nn.Linear) or
+                (hasattr(layer, 'to_quantized') and hasattr(layer, 'num_experts')
+                 and layer.weight.ndim == 3)):
+            raise ValueError(f'{path}: expected a linear projection or switch bank')
+        planes = _stq_planes(mx, path, layout, layer.weight.shape, weights)
+        replacements[path] = STQLinear(layer, layout, planes)
+        overrides[path] = False
+
+    if replacements:
+        if not hasattr(mx.fast, 'stq_decode'):
+            raise RuntimeError('STQ checkpoints require Omarchy Vulkan mx.fast.stq_decode')
+        model.update_modules(tree_unflatten(replacements))
+    return overrides
+
+
+def _stq_planes(mx, path, layout, shape, weights):
+    """Validate against the model, not just the self-reported scale lengths."""
+    *batch, n, k = shape
+    try:
+        t, u, v = (weights[f'{path}.{key}'] for key in ('trellis', 'suh', 'svh'))
+    except KeyError as exc:
+        raise ValueError(f'{path}: missing STQ plane {exc}') from exc
+    if any(f'{path}.{key}' in weights for key in ('weight', 'scales', 'biases')):
+        raise ValueError(f'{path}: ambiguous STQ and dense or affine weights')
+    if (not k or not n or k % 128 or n % 128 or
+            t.dtype != mx.uint16 or u.dtype not in (mx.float16, mx.uint16) or
+            v.dtype not in (mx.float16, mx.uint16) or
+            u.shape != (*batch, k) or v.shape != (*batch, n) or
+            t.shape not in ((*batch, k * n * layout.bits // 16),
+                            (*batch, k // 16, n // 16, layout.bits * 16))):
+        raise ValueError(f'{path}: invalid STQ planes for {shape} and {layout}')
+    return t, u, v
+
+
+def _stq_matmul(mx, layout, x, trellis, suh, svh, indices, sorted_indices=False):
     if not svh.shape or not x.shape:
         raise ValueError('expected STQ input and scale vectors')
     k, n = x.shape[-1], svh.shape[-1]
     batch = () if indices is None else trellis.shape[:1]
+    if trellis.shape == (*batch, k // 16, n // 16, layout.bits * 16):
+        trellis = trellis.reshape(*batch, -1)
     if (not k or not n or k % 128 or n % 128 or
             trellis.shape != (*batch, k * n * layout.bits // 16) or
             suh.shape != (*batch, k) or svh.shape != (*batch, n)):
@@ -150,10 +246,14 @@ def _stq_matmul(mx, layout, x, trellis, suh, svh, indices):
 
     if indices is None:
         return mx.matmul(x, decode(trellis, suh, svh))
-    # Decode only selected banks. Keep the indices on device. This reference
-    # path materializes one matrix per selection and is for small decode batches.
+    # Keep indices on device. For a long prefill bound reconstruction by the
+    # bank size rather than materializing a matrix for every token and slot.
     if not indices.size:
         raise ValueError('empty STQ expert selection')
+    if indices.size >= trellis.shape[0]:
+        bank = mx.stack([decode(trellis[i], suh[i], svh[i])
+                         for i in range(trellis.shape[0])])
+        return mx.gather_mm(x, bank, rhs_indices=indices, sorted_indices=sorted_indices)
     flat = indices.reshape(-1)
     t, u, v = (mx.take(a, flat, axis=0) for a in (trellis, suh, svh))
     selected = mx.stack([decode(t[i], u[i], v[i]) for i in range(indices.size)])

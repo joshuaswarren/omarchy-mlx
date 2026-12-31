@@ -332,38 +332,45 @@ TEST_CASE("the GDN conv + delta default is the 13-inch and the 14-inch, and the 
   CHECK(omarchy::gdn_conv_delta_norm_default_part("Apple M1 Max (G13C C0)"));
   CHECK_FALSE(omarchy::gdn_conv_delta_norm_default_part("Apple M6 (G18G B1)"));
   CHECK(omarchy::gdn_conv_delta_norm_default_part(""));
-  // The single resolver, host-only (it takes the device name, so every part is observable on any machine): an explicit flag value wins over the
-  // per-chip default, "0" and anything else read as the stock route, and UNSET follows the default: 2 on G13G and G14C, 0 elsewhere.
+  // Direct resolver calls don't cross the eval boundary that refreshes the env cache.
+  auto set_mode = [](const char* value) {
+    if (value) {
+      setenv("MLX_OMARCHY_GDN_CONV_DELTA", value, 1);
+    } else {
+      unsetenv("MLX_OMARCHY_GDN_CONV_DELTA");
+    }
+    omarchy::env_note_eval();
+  };
   const std::string m1 = "Apple M1 (G13G B1)";
   const std::string m1max = "Apple M1 Max (G13C C0)";
   const std::string m2max = "Apple M2 Max (G14C B1)";
-  unsetenv("MLX_OMARCHY_GDN_CONV_DELTA");
+  set_mode(nullptr);
   CHECK(omarchy::gdn_conv_delta_resolved_mode(m1) == 2);
   CHECK(omarchy::gdn_conv_delta_resolved_mode(m2max) == 2);
   CHECK(omarchy::gdn_conv_delta_resolved_mode(m1max) == 2);
   CHECK(omarchy::gdn_conv_delta_resolved_mode("") == 2);
-  setenv("MLX_OMARCHY_GDN_CONV_DELTA", "", 1);  // an empty value counts as unset
+  set_mode("");  // an empty value counts as unset
   CHECK(omarchy::gdn_conv_delta_resolved_mode(m1) == 2);
   for (const std::string& part : {m1, m1max, m2max}) {
-    setenv("MLX_OMARCHY_GDN_CONV_DELTA", "2", 1);
+    set_mode("2");
     CHECK(omarchy::gdn_conv_delta_resolved_mode(part) == 2);
-    setenv("MLX_OMARCHY_GDN_CONV_DELTA", "1", 1);
+    set_mode("1");
     CHECK(omarchy::gdn_conv_delta_resolved_mode(part) == 1);
-    setenv("MLX_OMARCHY_GDN_CONV_DELTA", "0", 1);
+    set_mode("0");
     CHECK(omarchy::gdn_conv_delta_resolved_mode(part) == 0);
-    setenv("MLX_OMARCHY_GDN_CONV_DELTA", "3", 1);
+    set_mode("3");
     CHECK(omarchy::gdn_conv_delta_resolved_mode(part) == 0);
   }
-  unsetenv("MLX_OMARCHY_GDN_CONV_DELTA");
+  set_mode(nullptr);
   // The C ABI the mlx-lm patch reads answers exactly what the resolver answers for this device.
   if (gpu::is_available()) {
     const auto& info = gpu::device_info(0);
     auto it = info.find("device_name");
     std::string name = it != info.end() ? std::get<std::string>(it->second) : std::string();
     CHECK(mlx_omarchy_gdn_conv_delta_default() == omarchy::gdn_conv_delta_resolved_mode(name));
-    setenv("MLX_OMARCHY_GDN_CONV_DELTA", "1", 1);
+    set_mode("1");
     CHECK(mlx_omarchy_gdn_conv_delta_default() == 1);
-    unsetenv("MLX_OMARCHY_GDN_CONV_DELTA");
+    set_mode(nullptr);
   }
 }
 
@@ -471,14 +478,17 @@ TEST_CASE("the conv tap burst returns the tap loop's bits at unequal head counts
         in.weight = abs(in.weight, s);
         eval({in.conv_state, in.qkv, in.weight});
       }
+      // All three per-row variants share the norm reductions; check against the unfused tree.
+      Run reference = production_pair(in, s, true, 16, hv);
       Run loop = run(in, "0", omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqa);
       Run burst = run(in, "1", omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurst);
       Run wide = run(in, "2", omarchy::ComputeKernel::GatedDeltaDecodeConvNormBF16PfGqaBurstWide);
-      for (const Run* got : {&burst, &wide}) {
+      for (const Run* got : {&loop, &burst, &wide}) {
         REQUIRE(got->out.size() == 3);
         CHECK(got->dispatches == loop.dispatches);
+        const char* variant = got == &loop ? "loop" : got == &wide ? "wide" : "burst";
         for (int i = 0; i < 3; ++i) {
-          CHECK_MESSAGE(same_bits(got->out[i], loop.out[i]), (got == &wide ? "wide" : "burst"), ", output ", i, ", hv ", hv, ", seed ", seed);
+          CHECK_MESSAGE(same_bits(got->out[i], reference.out[i]), variant, ", output ", i, ", hv ", hv, ", seed ", seed);
         }
       }
     }

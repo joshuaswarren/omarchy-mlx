@@ -133,6 +133,7 @@ SERIES_PATCHES=(
   mlx-lm-twoseg-kv.patch
   mlx-lm-twoseg-sealkv.patch
   mlx-lm-twoseg-affine-quant.patch
+  mlx-lm-twoseg-kvarn.patch
   mlx-lm-prefill-sdpa-tiles.patch
   mlx-lm-prefill-keep-cache.patch
   mlx-lm-prefill-keep-cache-b60.patch
@@ -147,10 +148,12 @@ SERIES_PATCHES=(
   mlx-lm-batch-kv-compress.patch
   mlx-lm-kv-precision-boundary.patch
   mlx-lm-sealkv-prokv.patch
+  mlx-lm-server-disconnect.patch
   mlx-lm-server-consumer-detokenize.patch
   mlx-lm-batch-rotating-kv.patch
   mlx-lm-request-admission.patch
   mlx-lm-moe-mixed-experts.patch
+  mlx-lm-mixed-decode.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
   mlx-lm-moe-expert-banks.patch
@@ -855,6 +858,7 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   # Repair the SealKV conversion on fresh and already patched installs.
   apply mlx-lm-twoseg-sealkv.patch
   apply mlx-lm-twoseg-affine-quant.patch
+  apply mlx-lm-twoseg-kvarn.patch
 else
   echo "twoseg-kv: 0.32 series only; skipped on $SERIES"
 fi
@@ -965,6 +969,8 @@ apply mlx-lm-request-admission.patch
 # parameter-views, which stays last: its hunks anchor on the final inkling2
 # layers.py and, with looptopk after it, neither touches this patch's files.
 apply mlx-lm-moe-mixed-experts.patch
+# STQ-4 layers share the affine loader's predicate on both API lines.
+apply mlx-lm-mixed-decode.patch
 
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
@@ -1011,6 +1017,8 @@ mkdir -p "$SITE/omarchy_mlx"
 cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
    "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
 apply mlx-lm-cold-prefix-kv.patch
+# Both lines, after the 0.32 consumer patch has extended GenerationContext.
+apply mlx-lm-server-disconnect.patch
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"

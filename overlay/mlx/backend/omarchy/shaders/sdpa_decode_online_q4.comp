@@ -130,7 +130,10 @@ void main() {
   uint group_shift = 4u;
   uint g = lane >> group_shift;
 
-  float s_scale = params.alpha * LOG2E;
+  // Scaling a raw BF16 floor by LOG2E can overflow before max subtraction.
+  // Keep masked scores in natural units until the differences are non-positive.
+  float s_scale = params.flags == 0u ? params.alpha * LOG2E : params.alpha;
+  float exp_scale = params.flags == 0u ? 1.0 : LOG2E;
   float m_i = uintBitsToFloat(0xff800000u);
   float l_i = 0.0;
 
@@ -187,7 +190,7 @@ void main() {
         float k3 = fma(float((kw >> (kshift + 12u)) & 0xFu), ks, kb);
 
         float dot = fma(q0, k0, fma(q1, k1, fma(q2, k2, q3 * k3)));
-        float score = subgroupAdd(dot) + (has_mask ? m_bias * LOG2E : 0.0);
+        float score = subgroupAdd(dot) + m_bias;
 
         uint vshift = (lane & 1u) << 4u;
         float v0 = fma(float((vw >> vshift) & 0xFu), vs, vb);
@@ -204,8 +207,8 @@ void main() {
           o3 = v3;
         } else {
           float new_max = max(m_i, score);
-          float factor = exp2(m_i - new_max);
-          float p = exp2(score - new_max);
+          float factor = exp2((m_i - new_max) * exp_scale);
+          float p = exp2((score - new_max) * exp_scale);
           m_i = new_max;
           l_i = fma(l_i, factor, p);
           o0 = fma(o0, factor, p * v0);
@@ -245,12 +248,16 @@ void main() {
     bool has_sinks = (params.flags & 2u) != 0u;
     float sink_m = uintBitsToFloat(0xff800000u);
     if (has_sinks) {
-      sink_m = bf16_load(sinks_data.values[params.aux_size + head * params.dims]) * LOG2E;
+      sink_m = bf16_load(sinks_data.values[params.aux_size + head * params.dims]);
       gmax = max(gmax, sink_m);
     }
-    float w = lane_valid ? exp2(m - gmax) : 0.0;
-    float sink_w = has_sinks ? exp2(sink_m - gmax) : 0.0;
+    float w = lane_valid ? exp2((m - gmax) * exp_scale) : 0.0;
+    float sink_w = sink_m == uintBitsToFloat(0xff800000u) ? 0.0 : exp2((sink_m - gmax) * exp_scale);
     float denom = subgroupAdd(ls * w) + sink_w;
+    // With every key hidden and no finite sink, the numerator is already zero.
+    if (denom == 0.0) {
+      denom = 1.0;
+    }
 
     uint d0 = sg * D_PER_SG;
     uint rbase = (lane_valid ? lane : 0u) * S_O_STRIDE + d0;

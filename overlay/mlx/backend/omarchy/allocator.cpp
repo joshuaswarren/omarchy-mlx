@@ -502,8 +502,12 @@ void Device::wait_transfer_fence_locked(
 TexturePage::~TexturePage() {
   if (device != VK_NULL_HANDLE) {
     auto& dt = vk::device_table();
-    dt.DestroyImage(device, image, nullptr);
-    dt.FreeMemory(device, memory, nullptr);
+    if (image != VK_NULL_HANDLE) {
+      dt.DestroyImage(device, image, nullptr);
+    }
+    if (memory != VK_NULL_HANDLE) {
+      dt.FreeMemory(device, memory, nullptr);
+    }
   }
 }
 
