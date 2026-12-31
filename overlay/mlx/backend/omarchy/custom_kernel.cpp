@@ -5440,6 +5440,14 @@ void CustomKernel::eval_gpu(
           m2v_caps.cooperative_matrix_s8_16 ||
           m2v_caps.cooperative_matrix_s8_m8n16k32 ||
           !m2v_caps.cooperative_matrix_shapes.empty();
+      m2v_features.shader_buffer_float32_atomic_add =
+          m2v_caps.shader_atomic_float_add;
+      m2v_features.shader_shared_float32_atomic_add =
+          m2v_caps.shader_shared_float32_atomic_add;
+      m2v_features.shader_buffer_int64_atomics =
+          m2v_caps.shader_buffer_int64_atomics;
+      m2v_features.shader_shared_int64_atomics =
+          m2v_caps.shader_shared_int64_atomics;
       const std::string problem = m2v::validate_dispatch(
           module.reflection,
           bindings.size(),

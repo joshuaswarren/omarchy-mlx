@@ -1,0 +1,9 @@
+{
+ "schema": "omarchy/coreglass-ane-hardware-spec-receipt/v1",
+ "pack": "ane-hardware",
+ "coreglass_ref": "945c2ea542bfe1e6d2eb7935bab711382cc64553",
+ "spec_sha256": "db6a439235f50b27dda11eddf256b205bc441c9b7f4c8295938eae2f99e420f1",
+ "invariants": 40,
+ "source": "joshuaswarren/coreglass specs/ane-hardware.json",
+ "generated": "2026-12-31"
+}

@@ -1,0 +1,213 @@
+{
+ "cold_start": {
+  "decode_tok_s": 0.11182806336550642,
+  "ttft_ms": 1180849.7012
+ },
+ "decode": {
+  "all": [
+   0.1004,
+   0.0976
+  ],
+  "max": 0.1004,
+  "mean": 0.099,
+  "median": 0.099,
+  "min": 0.0976,
+  "n": 2,
+  "stdev": 0.002
+ },
+ "decode_digest": "e748f07ee738fc9990632018219ad49fb377cc0d401d64331258ab6f6d7bab27",
+ "decode_tok_s": 0.099,
+ "decode_tokens": 64,
+ "engine": "moe_decode_bench",
+ "env": {
+  "chip": "x86_64",
+  "device": "Device(cpu, 0)",
+  "load1": 135.775,
+  "machine": "x86_64",
+  "mlx": "0.32.4",
+  "mlx_lm": "0.31.3",
+  "platform": "Linux-7.0.14-37-pve-x86_64-with-glibc2.36",
+  "python": "3.11.15",
+  "system": "Linux"
+ },
+ "first_ids": [
+  [
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   72240,
+   20340
+  ],
+  [
+   13,
+   248046,
+   198,
+   248045,
+   846,
+   198,
+   72240,
+   20340
+  ]
+ ],
+ "fixture": {
+  "expert_bank_bits": {
+   "2": 113,
+   "4": 31
+  },
+  "experts": 256,
+  "floating_dtype": "float32",
+  "kind": "sparse-moe-checkpoint",
+  "layers": 48,
+  "manifest_sha256": "8f8a8fe7e3c682af198317f6296768c15d196727a30401d41836a546b999e58b",
+  "model": "mlx-community/Qwen3.5-122B-A10B-OptiQ-2bit",
+  "n_params": 122111522304,
+  "revision": "8284ab1029a2b0114824175aa7f04740ff318934",
+  "tool_max_tokens": 128,
+  "top_k": 8
+ },
+ "generated_at": "2026-12-31T03:24:33Z",
+ "ids_sha256": [
+  "71db26f1bc4bfc18c253a4497f7547c465a8490c66a98a02b54db16da6dffdbe",
+  "71db26f1bc4bfc18c253a4497f7547c465a8490c66a98a02b54db16da6dffdbe"
+ ],
+ "memory": {
+  "note": "CPU oracle: peak_vram_bytes is MLX allocator memory, not GPU memory",
+  "peak_ram_bytes": 57806655488,
+  "peak_vram_bytes": 56778786052,
+  "ram_metric": "getrusage ru_maxrss (process peak resident set)",
+  "vram_metric": "mx.get_peak_memory (peak over the whole run)"
+ },
+ "peak_ram_bytes": 57806655488,
+ "peak_vram_bytes": 56778786052,
+ "prompt": {
+  "sha256": "bbd43e96327739a702b844c4f59e69849efd79ebce26349c1a1756a6440e6623",
+  "text_sha256": "126b1402258d303eeab315bdf8b3b583fe6059a142e380ff862c86b30b0a3d78",
+  "tokens": 128
+ },
+ "provenance": {
+  "dist": "mlx",
+  "dist_version": "0.32.4",
+  "files": [
+   {
+    "match": true,
+    "path": "core.cpython-311-x86_64-linux-gnu.so",
+    "record_sha256": [
+     "1e99e5ce3969f6d40906a3a87cb0b4b4303faf3deaa83b6d0fb7252791e54628"
+    ],
+    "sha256": "1e99e5ce3969f6d40906a3a87cb0b4b4303faf3deaa83b6d0fb7252791e54628"
+   },
+   {
+    "match": true,
+    "path": "libmlx.so",
+    "record_sha256": [
+     "20f8ff465a7bbc991e90d87776bc18ee3e0ee772c70e9a320c4f8f31cc614ab7"
+    ],
+    "sha256": "20f8ff465a7bbc991e90d87776bc18ee3e0ee772c70e9a320c4f8f31cc614ab7"
+   }
+  ],
+  "harness_commit": "e615454e3",
+  "mismatch": null,
+  "mx_version": "0.32.4",
+  "verified": "match"
+ },
+ "rounds": 2,
+ "schema": "moe-decode-bench/1",
+ "tool_call_pass_rate": 1.0,
+ "tool_calls": {
+  "cases": [
+   {
+    "call": {
+     "arguments": {
+      "city": "Paris",
+      "units": "celsius"
+     },
+     "name": "get_weather"
+    },
+    "decode_tok_s": 0.108,
+    "ids_sha256": "ece1aa287ae0a0a1a23ed8e15aa27b7f2814a0e04ccaa17fab30d5a53fc75b7c",
+    "pass": true,
+    "prompt_sha256": "711750a4ee6da95c8c8ba5059ece137855d05eb5a190b17589cdb79ff6ac0c4c",
+    "prompt_tokens": 489,
+    "tokens": 39,
+    "tool": "get_weather",
+    "ttft_ms": 4084916.3713,
+    "violations": []
+   },
+   {
+    "call": {
+     "arguments": {
+      "label": "tea",
+      "seconds": 90
+     },
+     "name": "set_timer"
+    },
+    "decode_tok_s": 0.1096,
+    "ids_sha256": "7e29cb803549b03167138ca00bead163b23201e853d6cfa39e33b38ba6034653",
+    "pass": true,
+    "prompt_sha256": "515db08e0b44cd877437e90381a4e8e43d68fcf2cce25239c58f58302f5db7f8",
+    "prompt_tokens": 489,
+    "tokens": 38,
+    "tool": "set_timer",
+    "ttft_ms": 3962241.672,
+    "violations": []
+   },
+   {
+    "call": {
+     "arguments": {
+      "max_results": 5,
+      "query": "moe routing"
+     },
+     "name": "search_documents"
+    },
+    "decode_tok_s": 0.0919,
+    "ids_sha256": "9956e27faf80c453624b06c477d89f93b05a0381016808c19f5928b18adba7e8",
+    "pass": true,
+    "prompt_sha256": "29a909b901e232642bcc93a398d687a167d6a62c4fa392b573da6cf4a2950432",
+    "prompt_tokens": 490,
+    "tokens": 39,
+    "tool": "search_documents",
+    "ttft_ms": 4756660.3083,
+    "violations": []
+   },
+   {
+    "call": {
+     "arguments": {
+      "city": "Reykjav\u00edk",
+      "units": "fahrenheit"
+     },
+     "name": "get_weather"
+    },
+    "decode_tok_s": 0.0844,
+    "ids_sha256": "ec86874a395f72639b746398282b11100db8878965efabafdab5a65ae9d3d22d",
+    "pass": true,
+    "prompt_sha256": "a7d405635d3c8a11bb03031d502cf08651e8b05a1e7ab080fc84c4fbc492cf6d",
+    "prompt_tokens": 489,
+    "tokens": 42,
+    "tool": "get_weather",
+    "ttft_ms": 4797143.179,
+    "violations": []
+   }
+  ],
+  "decoding": "greedy",
+  "parser": "mlx_lm.tool_parsers.qwen3_coder",
+  "passed": 4,
+  "total": 4
+ },
+ "ttft": {
+  "all": [
+   1223940.724,
+   1102724.2223
+  ],
+  "max": 1223940.724,
+  "mean": 1163332.4731,
+  "median": 1163332.4731,
+  "min": 1102724.2223,
+  "n": 2,
+  "stdev": 85713.0104
+ },
+ "ttft_ms": 1163332.4731,
+ "warmup": 1
+}

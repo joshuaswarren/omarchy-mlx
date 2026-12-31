@@ -37,3 +37,6 @@ packaging/omlx-linux/__pycache__/
 squeal-parts/
 squeal-results-*.json.gz
 squeal-run.json
+
+# g29 slot leg scratch (witness snapshots)
+.g29-witness.*
