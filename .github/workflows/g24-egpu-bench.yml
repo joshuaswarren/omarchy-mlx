@@ -32,8 +32,9 @@ name: G24 wired-path ceiling receipt (quantized + speculative ABBA)
 # Like egpu-pool.yml, egpu-slots.yml and g29-runner-smoke.yml this leg
 # takes the host GPU lock itself with `flock -n /tmp/m1-gpu.lock`, so a
 # busy GPU fails the dispatch instead of disturbing another run; the CPU
-# venv + wheel build runs BEFORE the lock (it never touches the GPU). The
-# hardware leg only ever runs on reviewed main.
+# venv + wheel build runs BEFORE the lock (it never touches the GPU), and
+# the locked payload is bounded (`timeout -k 15s 30m`) per the host's
+# idle-guard rule. The hardware leg only ever runs on reviewed main.
 
 on:
   pull_request:
@@ -146,7 +147,11 @@ jobs:
           # broke the moment it contained an apostrophe or a python -c, and
           # at c5c86b7fca that ended the quoted text early and the benchmark
           # ran outside the lock.
-          flock -n -E 75 /tmp/m1-gpu.lock bash scripts/ci/g24_leg.sh bench 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
+          # Bounded payload, the egpu-pool.yml shape: jw16's idle guard
+          # terminates unsanctioned lock-holder trees within seconds
+          # (run 53027552900: exit 143 nine seconds into the benchmark), and
+          # legs it leaves alone wrap their payload in `timeout -k 15s 30m`.
+          flock -n -E 75 /tmp/m1-gpu.lock timeout -k 15s 30m bash scripts/ci/g24_leg.sh bench 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
           rc=${PIPESTATUS[0]}
           set -e
           if [ "$rc" -eq 75 ]; then
