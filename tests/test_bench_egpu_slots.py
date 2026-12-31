@@ -247,8 +247,19 @@ def measured(server, card=None):
     fixture blocks the sampler records, on the measured timeline.
     """
     receipt = gate.synthetic()
+    # The single-card schedule is known too: cold, then warmup and rounds.
+    server.wave_sizes = [gate.LEVELS[0]]
+    for slots in gate.LEVELS:
+        server.wave_sizes.extend([slots] * (gate.REPEATS + 1))
     sampler = bench.Sampler(card or FakeCard(), server.port)
-    cold, levels = bench.measure(server.port, sampler)
+    # Slow runners can stretch a level beyond the two bracketing samples.
+    sampler.start()
+    try:
+        cold, levels = bench.measure(server.port, sampler)
+    finally:
+        sampler.stop.set()
+        sampler.join()
+    assert sampler.error is None
     idle_window = {"start_ns": cold["start_ns"] - 20_000_000_000, "end_ns": cold["start_ns"]}
     nominal = {
         "state": "nominal",

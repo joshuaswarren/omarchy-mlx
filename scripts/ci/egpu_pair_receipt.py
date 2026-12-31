@@ -131,10 +131,9 @@ def check_header(receipt):
     samples = []
     for device, series in zip(devices, temperature["samples"], strict=True):
         samples.append(
-            one.check_header(
+            one.check_card_header(
                 {
                     **receipt,
-                    "schema": one.SCHEMA,
                     "device": device,
                     "env": {**receipt["env"], "MLX_OMARCHY_DEVICE_INDEX": str(device["index"])},
                     "temperature": {
@@ -142,7 +141,8 @@ def check_header(receipt):
                         "sample_interval_s": temperature["sample_interval_s"],
                         "samples": series,
                     },
-                }
+                },
+                require_fan=False,
             )
         )
     return samples

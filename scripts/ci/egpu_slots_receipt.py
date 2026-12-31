@@ -347,8 +347,8 @@ def check_admission_windows(receipt, samples, levels):
     return outside
 
 
-def check_header(receipt):
-    require(receipt["schema"] in (SCHEMA,) + LEGACY_SCHEMAS, "wrong receipt schema")
+def check_card_header(receipt, *, require_fan):
+    """Validate the runtime, workload, card identity and samples shared by both benchmarks."""
     require(re.fullmatch(r"[a-f0-9]{40}", receipt["source_commit"]) is not None, "invalid source commit")
     require(datetime.fromisoformat(receipt["started_utc"]).tzinfo is not None, "missing time zone")
     require(receipt["mlx_lm"] == MLX_LM_PIN, f"mlx-lm {MLX_LM_PIN} is the pinned server contract")
@@ -380,7 +380,6 @@ def check_header(receipt):
     for key in ("model_sha256", "quantization_sha256"):
         require(re.fullmatch(r"[a-f0-9]{64}", workload[key]) is not None, f"invalid {key}")
     device = receipt["device"]
-    modern = receipt["schema"] == SCHEMA
     require(
         device["external"] is True
         and device["reopen"] is True
@@ -389,7 +388,7 @@ def check_header(receipt):
         and device["driver"]
         and device["firmware"]
         and device["sensor"]
-        and (not modern or device.get("fan_sensor"))
+        and (not require_fan or device.get("fan_sensor"))
         and str(device["index"]) == env["MLX_OMARCHY_DEVICE_INDEX"],
         "incomplete GPU identity, reopen or pin",
     )
@@ -398,6 +397,14 @@ def check_header(receipt):
     temperature = receipt["temperature"]
     require(temperature["sensor"] == device["sensor"], "temperature sensor disagrees with the card")
     require(temperature["sample_interval_s"] == SAMPLE_INTERVAL_S, "temperature cadence changed")
+    return check_samples(temperature["samples"])
+
+
+def check_header(receipt):
+    require(receipt["schema"] in (SCHEMA,) + LEGACY_SCHEMAS, "wrong receipt schema")
+    modern = receipt["schema"] == SCHEMA
+    samples = check_card_header(receipt, require_fan=modern)
+    device = receipt["device"]
     require(tuple(level["slots"] for level in receipt["levels"]) == LEVELS, f"expected slot levels {LEVELS}")
     if modern:
         require(receipt.get("fan_rpm_sensor") == device.get("fan_sensor"), "fan sensor disagrees with the card")
@@ -406,7 +413,7 @@ def check_header(receipt):
         require(idle["end_ns"] - idle["start_ns"] >= IDLE_WINDOW_MIN_S * 1e9, "idle window too short")
         require(receipt.get("thermal_events") == [], "throttle engagement during the run")
         check_acoustic(receipt)
-    return check_samples(temperature["samples"])
+    return samples
 
 
 def summarize(receipt):
