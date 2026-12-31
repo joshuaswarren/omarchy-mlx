@@ -1,39 +1,43 @@
 #!/usr/bin/env python3
 # Copyright © 2026 Joshua Warren / mlx-omarchy contributors.
 # SPDX-License-Identifier: MIT
-"""coreglass_spec_bundle: hold the Coreglass numerics and rounding spec
-pack to its committed CI receipt.
+"""coreglass_spec_bundle: hold the Coreglass spec packs this repository is
+judged against to their committed CI receipts.
 
 omarchy-mlx judges every pull request against a pinned Coreglass checkout
 (the `joshuaswarren/coreglass` step of
-.github/workflows/kernel-numerics.yml). The pack that defines the numerics
-and rounding invariants, specs/numerics.json, is part of that judgment:
-when a coreglass bump deletes it, edits a bound or rewrites a rounding
-vector, the CI receipt this repository commits for the pack must be
+.github/workflows/kernel-numerics.yml). The packs of that checkout held
+here are selected with --pack:
+
+- numerics  specs/numerics.json, the numerics and rounding invariants.
+
+When a coreglass bump deletes a pack, edits a bound or rewrites a rounding
+vector, the CI receipt committed for the pack must be
 refreshed in the same change, so the drift is a reviewed decision instead
 of a silent one.
 
-The receipt directory receipts/2026-12-30-g14-coreglass-numerics-spec-ci/
-holds:
+Each pack has a receipt directory (Pack.receipt_dir) that holds:
 
-- coreglass-v1-numerics.json  the pack, byte for byte, as the pinned
+- coreglass-v1-<pack>.json  the pack, byte for byte, as the pinned
   Coreglass commit ships it;
 - receipt.json  the CI receipt: schema
-  omarchy/coreglass-numerics-spec-receipt/v1, the pinned coreglass commit,
+  omarchy/coreglass-<pack>-spec-receipt/v1, the pinned coreglass commit,
   the sha256 of the pack copy and its invariant count.
 
 check compares the checkout's pack against that receipt and fails (exit 1,
 one finding per line) when the pack or the receipt is missing or stale: a
-pin that moved, a pack that no longer matches its recorded bytes, a receipt
-whose digest no longer matches the copy, or a pack that stopped being the
-v1 numerics pack. negative-control plants every one of those failures in a
-temporary tree and requires the same verdict logic to reject them. emit
-refreshes the receipt from a Coreglass checkout after a reviewed bump.
+receipt with no hash or no pinned commit, a pin that moved, a pack that no
+longer matches its recorded bytes, a receipt whose digest no longer matches
+the copy, or a file that stopped being that v1 pack. negative-control
+plants every one of those failures in a temporary tree and requires the
+same verdict logic to reject them. emit refreshes the receipt from a
+Coreglass checkout after a reviewed bump.
 
-Usage:
-  coreglass_spec_bundle.py check [--specs DIR] [--receipt DIR] [--workflow FILE]
-  coreglass_spec_bundle.py negative-control
-  coreglass_spec_bundle.py emit [--specs DIR] [--out DIR]
+Usage (--pack defaults to numerics):
+  coreglass_spec_bundle.py check [--pack P] [--specs DIR] [--receipt DIR]
+                                 [--workflow FILE]
+  coreglass_spec_bundle.py negative-control [--pack P]
+  coreglass_spec_bundle.py emit [--pack P] [--specs DIR] [--out DIR]
 
 Exit: 0 pass, 1 gate failure, 2 usage error. Standard library only: the
 pack is judged by receipt equality, not by importing coreglass.
@@ -47,6 +51,7 @@ import json
 import re
 import sys
 import tempfile
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -54,16 +59,46 @@ ROOT = Path(__file__).resolve().parents[2]
 REPO = "joshuaswarren/coreglass"
 COREGLASS_REF = "945c2ea542bfe1e6d2eb7935bab711382cc64553"
 WORKFLOW = ".github/workflows/kernel-numerics.yml"
-SPEC_PATH = "specs/numerics.json"
-RECEIPT_DIR = Path("receipts/2026-12-30-g14-coreglass-numerics-spec-ci")
-BUNDLE_NAME = "coreglass-v1-numerics.json"
 RECEIPT_NAME = "receipt.json"
-RECEIPT_SCHEMA = "omarchy/coreglass-numerics-spec-receipt/v1"
 PACK_SCHEMA = "coreglass/spec-pack/v1"
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 # The same shape coreglass/spec_check.py requires of an invariant id.
 INVARIANT_ID = re.compile(r"[A-Z][A-Z0-9]*(-[A-Z0-9]+)+\Z")
+
+
+@dataclass(frozen=True)
+class Pack:
+    """One Coreglass spec pack and the receipt that holds it."""
+
+    name: str
+    title: str
+    receipt_dir: Path
+
+    @property
+    def file_name(self) -> str:
+        return f"{self.name}.json"
+
+    @property
+    def spec_path(self) -> str:
+        return f"specs/{self.file_name}"
+
+    @property
+    def bundle_name(self) -> str:
+        return f"coreglass-v1-{self.name}.json"
+
+    @property
+    def receipt_schema(self) -> str:
+        return f"omarchy/coreglass-{self.name}-spec-receipt/v1"
+
+    @property
+    def emit_command(self) -> str:
+        return f"scripts/ci/coreglass_spec_bundle.py emit --pack {self.name}"
+
+
+NUMERICS = Pack("numerics", "numerics and rounding",
+                Path("receipts/2026-12-30-g14-coreglass-numerics-spec-ci"))
+PACKS = {pack.name: pack for pack in (NUMERICS,)}
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -74,15 +109,15 @@ def pack_bytes(doc) -> bytes:
     return (json.dumps(doc, indent=1) + "\n").encode("utf-8")
 
 
-def receipt_for(raw: bytes, count: int) -> dict:
+def receipt_for(pack: Pack, raw: bytes, count: int) -> dict:
     """The CI receipt for a pack copy of `raw` with `count` invariants."""
     return {
-        "schema": RECEIPT_SCHEMA,
-        "pack": "numerics",
+        "schema": pack.receipt_schema,
+        "pack": pack.name,
         "coreglass_ref": COREGLASS_REF,
         "spec_sha256": sha256_bytes(raw),
         "invariants": count,
-        "source": f"{REPO} {SPEC_PATH}",
+        "source": f"{REPO} {pack.spec_path}",
         "generated": date.today().isoformat(),
     }
 
@@ -119,15 +154,15 @@ def workflow_refs(text: str) -> list[str]:
     return refs
 
 
-def pack_problems(doc) -> list[str]:
-    """What disqualifies `doc` as the Coreglass v1 numerics pack."""
+def pack_problems(pack: Pack, doc) -> list[str]:
+    """What disqualifies `doc` as that Coreglass v1 pack."""
     if not isinstance(doc, dict):
         return [f"pack: expected an object with schema {PACK_SCHEMA}, got {type(doc).__name__}"]
     problems = []
     if doc.get("schema") != PACK_SCHEMA:
         problems.append(f"pack: schema must be {PACK_SCHEMA}, got {doc.get('schema')!r}")
-    if doc.get("pack") != "numerics":
-        problems.append(f"pack: pack must be numerics, got {doc.get('pack')!r}")
+    if doc.get("pack") != pack.name:
+        problems.append(f"pack: pack must be {pack.name}, got {doc.get('pack')!r}")
     invariants = doc.get("invariants")
     if not isinstance(invariants, list) or not invariants:
         problems.append("pack: invariants is missing or empty — a pack with "
@@ -169,7 +204,7 @@ def diff_lines(committed, upstream) -> list[str]:
     return lines
 
 
-def receipt_problems(path: Path):
+def receipt_problems(pack: Pack, path: Path):
     """Load the CI receipt; returns (doc, problems). doc is None when the
     receipt is absent or unreadable, so digest checks are skipped."""
     try:
@@ -177,7 +212,7 @@ def receipt_problems(path: Path):
     except OSError:
         return None, [(
             f"missing: the CI receipt {path} is absent; refresh it with "
-            "scripts/ci/coreglass_spec_bundle.py emit"
+            f"{pack.emit_command}"
         )]
     try:
         doc = json.loads(raw.decode("utf-8"))
@@ -185,16 +220,23 @@ def receipt_problems(path: Path):
         return None, [f"stale: the CI receipt {path} is not valid JSON: {exc}"]
     if not isinstance(doc, dict):
         return None, [
-            f"stale: the CI receipt {path} must be an object with schema {RECEIPT_SCHEMA}",
+            f"stale: the CI receipt {path} must be an object with schema {pack.receipt_schema}",
         ]
     problems = []
-    if doc.get("schema") != RECEIPT_SCHEMA:
-        problems.append(f"stale: the CI receipt {path}: schema must be {RECEIPT_SCHEMA}, "
+    if doc.get("schema") != pack.receipt_schema:
+        problems.append(f"stale: the CI receipt {path}: schema must be "
+                        f"{pack.receipt_schema}, "
                         f"got {doc.get('schema')!r}")
-    if not isinstance(doc.get("coreglass_ref"), str) or not HEX40.fullmatch(doc["coreglass_ref"]):
+    if not doc.get("coreglass_ref"):
+        problems.append(f"missing: the CI receipt {path} has no coreglass_ref, so it "
+                        f"pins no Coreglass version; refresh it with {pack.emit_command}")
+    elif not isinstance(doc["coreglass_ref"], str) or not HEX40.fullmatch(doc["coreglass_ref"]):
         problems.append(f"stale: the CI receipt {path}: coreglass_ref must be a 40-hex "
                         f"commit, got {doc.get('coreglass_ref')!r}")
-    if not isinstance(doc.get("spec_sha256"), str) or not HEX64.fullmatch(doc["spec_sha256"]):
+    if not doc.get("spec_sha256"):
+        problems.append(f"missing: the CI receipt {path} has no spec_sha256 hash; "
+                        f"refresh it with {pack.emit_command}")
+    elif not isinstance(doc["spec_sha256"], str) or not HEX64.fullmatch(doc["spec_sha256"]):
         problems.append(f"stale: the CI receipt {path}: spec_sha256 must be a 64-hex "
                         f"digest, got {doc.get('spec_sha256')!r}")
     count = doc.get("invariants")
@@ -204,7 +246,7 @@ def receipt_problems(path: Path):
     return doc, problems
 
 
-def check(specs, receipt_dir, workflow_text: str) -> list[str]:
+def check(pack: Pack, specs, receipt_dir, workflow_text: str) -> list[str]:
     """Every finding that makes the bundle missing or stale; empty is green.
     `specs` is the specs/ folder of the Coreglass checkout under review."""
     specs, receipt_dir = Path(specs), Path(receipt_dir)
@@ -219,23 +261,23 @@ def check(specs, receipt_dir, workflow_text: str) -> list[str]:
                             f"{COREGLASS_REF}; move the gate and the receipt in the "
                             "same change")
 
-    receipt, receipt_bad = receipt_problems(receipt_dir / RECEIPT_NAME)
+    receipt, receipt_bad = receipt_problems(pack, receipt_dir / RECEIPT_NAME)
     problems += receipt_bad
 
-    upstream = specs / "numerics.json"
+    upstream = specs / pack.file_name
     if not specs.is_dir():
         problems.append(f"missing: no Coreglass checkout at {specs}; CI checks out "
                         f"{REPO} at {COREGLASS_REF} to .work/coreglass, or pass --specs")
     elif not upstream.is_file():
-        problems.append(f"missing: {SPEC_PATH} is absent from the Coreglass checkout at "
-                        f"{specs}; the numerics and rounding pack is gone")
+        problems.append(f"missing: {pack.spec_path} is absent from the Coreglass checkout "
+                        f"at {specs}; the {pack.title} pack is gone")
 
     bundle_raw = None
     try:
-        bundle_raw = (receipt_dir / BUNDLE_NAME).read_bytes()
+        bundle_raw = (receipt_dir / pack.bundle_name).read_bytes()
     except OSError:
-        problems.append(f"missing: the committed pack copy {receipt_dir / BUNDLE_NAME} "
-                        "is absent; refresh it with scripts/ci/coreglass_spec_bundle.py emit")
+        problems.append(f"missing: the committed pack copy {receipt_dir / pack.bundle_name} "
+                        f"is absent; refresh it with {pack.emit_command}")
     upstream_raw = None
     if upstream.is_file():
         try:
@@ -245,20 +287,22 @@ def check(specs, receipt_dir, workflow_text: str) -> list[str]:
 
     if bundle_raw is not None and upstream_raw is not None:
         if bundle_raw != upstream_raw:
-            problems += stale_copy(upstream_raw, bundle_raw, upstream, receipt_dir)
+            problems += stale_copy(pack, upstream_raw, bundle_raw, upstream, receipt_dir)
         else:
-            problems += receipt_matches(receipt, bundle_raw, receipt_dir)
+            problems += receipt_matches(pack, receipt, bundle_raw, receipt_dir)
     elif bundle_raw is None and upstream_raw is not None:
-        problems += live_pack_problems(upstream_raw)
+        problems += live_pack_problems(pack, upstream_raw)
 
     if receipt is not None and refs and all(r == COREGLASS_REF for r in refs) \
-            and receipt.get("coreglass_ref") != COREGLASS_REF:
+            and receipt.get("coreglass_ref") \
+            and receipt["coreglass_ref"] != COREGLASS_REF:
         problems.append(f"stale: the CI receipt pins coreglass {receipt.get('coreglass_ref')!r} "
                         f"but the workflow pins {COREGLASS_REF}; refresh the receipt")
     return problems
 
 
-def stale_copy(upstream_raw: bytes, bundle_raw: bytes, upstream: Path, receipt_dir: Path):
+def stale_copy(pack: Pack, upstream_raw: bytes, bundle_raw: bytes, upstream: Path,
+               receipt_dir: Path):
     """The checkout's pack no longer matches the committed copy."""
     note = ""
     try:
@@ -273,20 +317,20 @@ def stale_copy(upstream_raw: bytes, bundle_raw: bytes, upstream: Path, receipt_d
         pass
     return [(
         f"stale: the pinned pack {upstream} differs from the CI receipt copy "
-        f"{receipt_dir / BUNDLE_NAME}{note}; refresh the receipt with "
-        "scripts/ci/coreglass_spec_bundle.py emit"
+        f"{receipt_dir / pack.bundle_name}{note}; refresh the receipt with "
+        f"{pack.emit_command}"
     )]
 
 
-def receipt_matches(receipt, bundle_raw: bytes, receipt_dir: Path) -> list[str]:
+def receipt_matches(pack: Pack, receipt, bundle_raw: bytes, receipt_dir: Path) -> list[str]:
     """The copy is byte-identical to the pack; hold the receipt to it."""
     problems = []
     digest = sha256_bytes(bundle_raw)
     if receipt is not None:
-        if receipt.get("spec_sha256") != digest:
+        if receipt.get("spec_sha256") and receipt["spec_sha256"] != digest:
             problems.append(f"stale: the CI receipt records spec_sha256 "
                             f"{receipt.get('spec_sha256')!r} but "
-                            f"{receipt_dir / BUNDLE_NAME} hashes to {digest}; refresh "
+                            f"{receipt_dir / pack.bundle_name} hashes to {digest}; refresh "
                             "the receipt")
         try:
             doc = json.loads(bundle_raw.decode("utf-8"))
@@ -296,42 +340,43 @@ def receipt_matches(receipt, bundle_raw: bytes, receipt_dir: Path) -> list[str]:
             live = len(doc.get("invariants") or [])
             if receipt.get("invariants") != live:
                 problems.append(f"stale: the CI receipt counts {receipt.get('invariants')!r} "
-                                f"invariants but {receipt_dir / BUNDLE_NAME} carries {live}; "
+                                f"invariants but {receipt_dir / pack.bundle_name} carries {live}; "
                                 "refresh the receipt")
-            problems += [f"{SPEC_PATH}: {p}" for p in pack_problems(doc)]
+            problems += [f"{pack.spec_path}: {p}" for p in pack_problems(pack, doc)]
     return problems
 
 
-def live_pack_problems(upstream_raw: bytes) -> list[str]:
+def live_pack_problems(pack: Pack, upstream_raw: bytes) -> list[str]:
     """Judge the checkout's pack even when the committed copy is gone."""
     try:
         doc = json.loads(upstream_raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         return []
-    return [f"{SPEC_PATH}: {p}" for p in pack_problems(doc)]
+    return [f"{pack.spec_path}: {p}" for p in pack_problems(pack, doc)]
 
 
 class Fixture:
     """A temporary tree with the shape the gate reads."""
 
-    def __init__(self, root, ref: str = COREGLASS_REF):
+    def __init__(self, pack: Pack, root, ref: str = COREGLASS_REF):
+        self.pack = pack
         self.root = Path(root)
         self.specs = self.root / "specs"
         self.receipt = self.root / "receipt"
         self.specs.mkdir(parents=True)
         self.receipt.mkdir()
-        self.doc = demo_pack()
+        self.doc = demo_pack(pack)
         self.write_pack(self.doc)
         self.write_bundle()
-        self.write_receipt(receipt_for(self.pack_bytes, len(self.doc["invariants"])))
+        self.write_receipt(receipt_for(pack, self.pack_bytes, len(self.doc["invariants"])))
         self.workflow_text = workflow_with(ref)
 
     def write_pack(self, doc):
         self.pack_bytes = pack_bytes(doc)
-        (self.specs / "numerics.json").write_bytes(self.pack_bytes)
+        (self.specs / self.pack.file_name).write_bytes(self.pack_bytes)
 
     def write_bundle(self):
-        (self.receipt / BUNDLE_NAME).write_bytes(self.pack_bytes)
+        (self.receipt / self.pack.bundle_name).write_bytes(self.pack_bytes)
 
     def write_receipt(self, doc):
         (self.receipt / RECEIPT_NAME).write_text(json.dumps(doc, indent=1) + "\n")
@@ -340,28 +385,39 @@ class Fixture:
         return json.loads((self.receipt / RECEIPT_NAME).read_text())
 
     def problems(self, **over) -> list[str]:
-        return check(over.get("specs", self.specs), self.receipt,
+        return check(self.pack, over.get("specs", self.specs), self.receipt,
                      over.get("workflow", self.workflow_text))
 
 
-def demo_pack() -> dict:
-    """A small valid v1 numerics pack for the negative control."""
+# Small valid invariants per pack for the negative control.
+DEMO_INVARIANTS = {
+    "numerics": [
+        {"id": "NUM-DEMO-BIT", "kind": "ulp", "statement": "same stored bits",
+         "prov": "policy", "dtypes": ["f16"], "max_ulp": 0, "bitwise": True},
+        {"id": "RND-DEMO-NEAREST", "kind": "rounding",
+         "statement": "nearest fp16 number, ties to even", "prov": "documented",
+         "format": "f16", "mode": "nearest-even",
+         "vectors": [{"input": "0x1.002p+0", "bits": "0x3c00"}]},
+    ],
+}
+
+
+def demo_pack(pack: Pack) -> dict:
+    """A small valid v1 pack for the negative control."""
     return {
         "schema": PACK_SCHEMA,
-        "pack": "numerics",
+        "pack": pack.name,
         "title": "synthetic negative-control pack",
-        "invariants": [
-            {"id": "NUM-DEMO-BIT", "kind": "ulp", "statement": "same stored bits",
-             "prov": "policy", "dtypes": ["f16"], "max_ulp": 0, "bitwise": True},
-            {"id": "RND-DEMO-NEAREST", "kind": "rounding",
-             "statement": "nearest fp16 number, ties to even", "prov": "documented",
-             "format": "f16", "mode": "nearest-even",
-             "vectors": [{"input": "0x1.002p+0", "bits": "0x3c00"}]},
-        ],
+        "invariants": copy.deepcopy(DEMO_INVARIANTS[pack.name]),
     }
 
 
-def cmd_negative_control() -> int:
+def loosen(doc):
+    """Loosen the first invariant of a demo pack, as a silent bump would."""
+    doc["invariants"][0]["max_ulp"] = 1
+
+
+def cmd_negative_control(pack: Pack) -> int:
     """Plant missing and stale cases in temporary trees; the verdict logic
     CI runs must reject each one with its failure class named. The tree is
     never touched: every case lives under its own TemporaryDirectory."""
@@ -372,22 +428,24 @@ def cmd_negative_control() -> int:
         ("an unreadable upstream pack", "stale", unreadable_upstream),
         ("a moved workflow pin", "stale", moved_pin),
         ("a deleted receipt", "missing", lambda fixture: delete_receipt(fixture)),
+        ("a receipt with no hash", "has no spec_sha256", without_hash),
+        ("a receipt with no pinned commit", "has no coreglass_ref", without_ref),
         ("a tampered receipt digest", "stale", tampered_digest),
         ("a receipt pinned to another commit", "stale", receipt_other_ref),
         ("a deleted pack copy", "missing", lambda fixture: delete_bundle(fixture)),
-        ("a pack that is not the v1 numerics pack", "pack", broken_pack),
+        ("a file that is not the v1 pack", "pack:", broken_pack),
         ("a missing Coreglass checkout", "missing", missing_checkout),
     ]
     failures = []
     for name, wanted, plant in cases[1:]:
         with tempfile_dir() as tmp:
-            problems = plant(Fixture(tmp))
+            problems = plant(Fixture(pack, tmp))
         if not any(wanted in p for p in problems):
             failures.append(f"{name}: wanted a {wanted} finding, got "
                             f"{problems or 'an accepted change'}")
 
     with tempfile_dir() as tmp:
-        clean = Fixture(tmp).problems()
+        clean = Fixture(pack, tmp).problems()
     if clean:
         print("coreglass-spec-bundle: the clean fixture must pass, got:", file=sys.stderr)
         for line in clean:
@@ -399,7 +457,8 @@ def cmd_negative_control() -> int:
         for line in failures:
             print(f"  {line}", file=sys.stderr)
         return 1
-    print(f"coreglass-spec-bundle: planted cases all rejected ({len(cases) - 1} planted)")
+    print(f"coreglass-spec-bundle: {pack.name}: planted cases all rejected "
+          f"({len(cases) - 1} planted)")
     return 0
 
 
@@ -408,20 +467,19 @@ def tempfile_dir():
 
 
 def deleted_upstream(fixture):
-    (fixture.specs / "numerics.json").unlink()
+    (fixture.specs / fixture.pack.file_name).unlink()
     return fixture.problems()
 
 
 def edited_upstream(fixture):
     doc = copy.deepcopy(fixture.doc)
-    doc["invariants"][0]["max_ulp"] = 1
-    doc["invariants"][1]["vectors"][0]["bits"] = "0x3c01"
+    loosen(doc)
     fixture.write_pack(doc)
     return fixture.problems()
 
 
 def unreadable_upstream(fixture):
-    (fixture.specs / "numerics.json").write_bytes(b"{ not json")
+    (fixture.specs / fixture.pack.file_name).write_bytes(b"{ not json")
     return fixture.problems()
 
 
@@ -431,6 +489,20 @@ def moved_pin(fixture):
 
 def delete_receipt(fixture):
     (fixture.receipt / RECEIPT_NAME).unlink()
+    return fixture.problems()
+
+
+def without_hash(fixture):
+    doc = fixture.live_receipt()
+    del doc["spec_sha256"]
+    fixture.write_receipt(doc)
+    return fixture.problems()
+
+
+def without_ref(fixture):
+    doc = fixture.live_receipt()
+    del doc["coreglass_ref"]
+    fixture.write_receipt(doc)
     return fixture.problems()
 
 
@@ -449,16 +521,17 @@ def receipt_other_ref(fixture):
 
 
 def delete_bundle(fixture):
-    (fixture.receipt / BUNDLE_NAME).unlink()
+    (fixture.receipt / fixture.pack.bundle_name).unlink()
     return fixture.problems()
 
 
 def broken_pack(fixture):
-    bad = {"schema": "coreglass/spec-pack/v0", "pack": "numerics",
+    bad = {"schema": "coreglass/spec-pack/v0", "pack": fixture.pack.name,
            "invariants": [{"id": "NUM-DUP"}, {"id": "NUM-DUP"}]}
     fixture.write_pack(bad)
     fixture.write_bundle()
-    fixture.write_receipt(receipt_for(fixture.pack_bytes, len(bad["invariants"])))
+    fixture.write_receipt(receipt_for(fixture.pack, fixture.pack_bytes,
+                                      len(bad["invariants"])))
     return fixture.problems()
 
 
@@ -467,41 +540,44 @@ def missing_checkout(fixture):
 
 
 def cmd_check(args) -> int:
+    pack = PACKS[args.pack]
+    receipt_dir = Path(args.receipt or ROOT / pack.receipt_dir)
     try:
         workflow_text = Path(args.workflow).read_text(encoding="utf-8")
     except OSError as exc:
         print(f"coreglass-spec-bundle: missing: cannot read the workflow "
               f"{args.workflow}: {exc}", file=sys.stderr)
         return 1
-    problems = check(args.specs, args.receipt, workflow_text)
+    problems = check(pack, args.specs, receipt_dir, workflow_text)
     if problems:
         print(f"coreglass-spec-bundle: {len(problems)} finding(s):", file=sys.stderr)
         for line in problems:
             print(f"coreglass-spec-bundle: {line}", file=sys.stderr)
         return 1
-    count = len(json.loads((Path(args.receipt) / BUNDLE_NAME)
+    count = len(json.loads((receipt_dir / pack.bundle_name)
                            .read_bytes().decode("utf-8")).get("invariants") or [])
-    print(f"coreglass-spec-bundle: the numerics and rounding pack is fresh at "
+    print(f"coreglass-spec-bundle: the {pack.title} pack is fresh at "
           f"{COREGLASS_REF} ({count} invariants)")
     return 0
 
 
 def cmd_emit(args) -> int:
-    upstream = Path(args.specs) / "numerics.json"
+    pack = PACKS[args.pack]
+    upstream = Path(args.specs) / pack.file_name
     raw = upstream.read_bytes()
     try:
         doc = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:
         raise ValueError(f"{upstream} is not valid JSON: {exc}") from exc
-    bad = pack_problems(doc)
+    bad = pack_problems(pack, doc)
     if bad:
         raise ValueError("; ".join(bad))
-    out = Path(args.out)
+    out = Path(args.out or ROOT / pack.receipt_dir)
     out.mkdir(parents=True, exist_ok=True)
-    (out / BUNDLE_NAME).write_bytes(raw)
-    receipt = receipt_for(raw, len(doc["invariants"]))
+    (out / pack.bundle_name).write_bytes(raw)
+    receipt = receipt_for(pack, raw, len(doc["invariants"]))
     (out / RECEIPT_NAME).write_text(json.dumps(receipt, indent=1) + "\n", encoding="utf-8")
-    print(f"coreglass-spec-bundle: wrote {out / BUNDLE_NAME} and {out / RECEIPT_NAME}")
+    print(f"coreglass-spec-bundle: wrote {out / pack.bundle_name} and {out / RECEIPT_NAME}")
     print(f"coreglass-spec-bundle: {len(doc['invariants'])} invariants, "
           f"spec_sha256 {receipt['spec_sha256']}, coreglass {COREGLASS_REF}")
     print("coreglass-spec-bundle: review the copy diff, update the receipt README "
@@ -511,31 +587,33 @@ def cmd_emit(args) -> int:
 
 def main(argv):
     parser = argparse.ArgumentParser(
-        description="hold the Coreglass numerics and rounding spec pack to its "
-                    "committed CI receipt")
+        description="hold a Coreglass spec pack to its committed CI receipt")
+    which = argparse.ArgumentParser(add_help=False)
+    which.add_argument("--pack", choices=sorted(PACKS), default=NUMERICS.name,
+                       help="the Coreglass spec pack to hold (default: %(default)s)")
     sub = parser.add_subparsers(dest="cmd", required=True)
     p_check = sub.add_parser(
-        "check", help="hold the checkout's pack to the committed CI receipt")
+        "check", parents=[which], help="hold the checkout's pack to the committed CI receipt")
     p_check.add_argument("--specs", default=str(ROOT / ".work/coreglass/specs"),
                          help="the specs/ folder of the Coreglass checkout")
-    p_check.add_argument("--receipt", default=str(ROOT / RECEIPT_DIR),
-                         help="the committed receipt directory")
+    p_check.add_argument("--receipt",
+                         help="the receipt directory (default: the pack's committed one)")
     p_check.add_argument("--workflow", default=str(ROOT / WORKFLOW),
                          help="the workflow that pins the Coreglass commit")
-    sub.add_parser("negative-control",
+    sub.add_parser("negative-control", parents=[which],
                    help="planted missing and stale cases must fail")
-    p_emit = sub.add_parser("emit",
+    p_emit = sub.add_parser("emit", parents=[which],
                             help="refresh the CI receipt from a Coreglass checkout")
     p_emit.add_argument("--specs", default=str(ROOT / ".work/coreglass/specs"),
                         help="the specs/ folder of the Coreglass checkout")
-    p_emit.add_argument("--out", default=str(ROOT / RECEIPT_DIR),
-                        help="the committed receipt directory")
+    p_emit.add_argument("--out",
+                        help="the receipt directory (default: the pack's committed one)")
     args = parser.parse_args(argv)
     try:
         if args.cmd == "check":
             return cmd_check(args)
         if args.cmd == "negative-control":
-            return cmd_negative_control()
+            return cmd_negative_control(PACKS[args.pack])
         return cmd_emit(args)
     except (ValueError, OSError) as exc:
         print(f"coreglass-spec-bundle: {exc}", file=sys.stderr)
