@@ -1,0 +1,288 @@
+{
+  "policy": "tail",
+  "frac8": 0.25,
+  "group_size": 64,
+  "batched_mode": "low",
+  "per_expert_bits": {
+    "model.layers.0": {
+      "0": 8,
+      "1": 4,
+      "2": 4,
+      "3": 4
+    },
+    "model.layers.1": {
+      "0": 4,
+      "1": 4,
+      "2": 4,
+      "3": 8
+    }
+  },
+  "batched_block_bits": {
+    "model.layers.0": 4,
+    "model.layers.1": 4
+  },
+  "tensors": [
+    {
+      "key": "lm_head.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 12288,
+      "out_bytes": 12288
+    },
+    {
+      "key": "model.embed_tokens.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 12288,
+      "out_bytes": 12288
+    },
+    {
+      "key": "model.layers.0.input_layernorm.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 128,
+      "out_bytes": 128
+    },
+    {
+      "key": "model.layers.0.mlp.experts.0.down_proj.weight",
+      "kind": "expert",
+      "bits": 8,
+      "src_bytes": 16384,
+      "out_bytes": 8704
+    },
+    {
+      "key": "model.layers.0.mlp.experts.0.gate_up_proj.weight",
+      "kind": "expert",
+      "bits": 8,
+      "src_bytes": 32768,
+      "out_bytes": 17408
+    },
+    {
+      "key": "model.layers.0.mlp.experts.1.down_proj.weight",
+      "kind": "expert",
+      "bits": 4,
+      "src_bytes": 16384,
+      "out_bytes": 4608
+    },
+    {
+      "key": "model.layers.0.mlp.experts.1.gate_up_proj.weight",
+      "kind": "expert",
+      "bits": 4,
+      "src_bytes": 32768,
+      "out_bytes": 9216
+    },
+    {
+      "key": "model.layers.0.mlp.experts.2.down_proj.weight",
+      "kind": "expert",
+      "bits": 4,
+      "src_bytes": 16384,
+      "out_bytes": 4608
+    },
+    {
+      "key": "model.layers.0.mlp.experts.2.gate_up_proj.weight",
+      "kind": "expert",
+      "bits": 4,
+      "src_bytes": 32768,
+      "out_bytes": 9216
+    },
+    {
+      "key": "model.layers.0.mlp.experts.3.down_proj.weight",
+      "kind": "expert",
+      "bits": 4,
+      "src_bytes": 16384,
+      "out_bytes": 4608
+    },
+    {
+      "key": "model.layers.0.mlp.experts.3.gate_up_proj.weight",
+      "kind": "expert",
+      "bits": 4,
+      "src_bytes": 32768,
+      "out_bytes": 9216
+    },
+    {
+      "key": "model.layers.0.mlp.gate.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 512,
+      "out_bytes": 512
+    },
+    {
+      "key": "model.layers.0.self_attn.k_proj.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 8192,
+      "out_bytes": 8192
+    },
+    {
+      "key": "model.layers.0.self_attn.o_proj.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 8192,
+      "out_bytes": 8192
+    },
+    {
+      "key": "model.layers.0.self_attn.q_proj.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 8192,
+      "out_bytes": 8192
+    },
+    {
+      "key": "model.layers.0.self_attn.v_proj.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 8192,
+      "out_bytes": 8192
+    },
+    {
+      "key": "model.layers.1.input_layernorm.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 128,
+      "out_bytes": 128
+    },
+    {
+      "key": "model.layers.1.mlp.gate.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 512,
+      "out_bytes": 512
+    },
+    {
+      "key": "model.layers.1.mlp.switch_mlp.down_proj.weight",
+      "kind": "batched",
+      "bits": 4,
+      "src_bytes": 65536,
+      "out_bytes": 18432
+    },
+    {
+      "key": "model.layers.1.mlp.switch_mlp.gate_proj.weight",
+      "kind": "batched",
+      "bits": 4,
+      "src_bytes": 65536,
+      "out_bytes": 18432
+    },
+    {
+      "key": "model.layers.1.mlp.switch_mlp.up_proj.weight",
+      "kind": "batched",
+      "bits": 4,
+      "src_bytes": 65536,
+      "out_bytes": 18432
+    },
+    {
+      "key": "model.layers.1.self_attn.k_proj.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 8192,
+      "out_bytes": 8192
+    },
+    {
+      "key": "model.layers.1.self_attn.o_proj.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 8192,
+      "out_bytes": 8192
+    },
+    {
+      "key": "model.layers.1.self_attn.q_proj.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 8192,
+      "out_bytes": 8192
+    },
+    {
+      "key": "model.layers.1.self_attn.v_proj.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 8192,
+      "out_bytes": 8192
+    },
+    {
+      "key": "model.norm.weight",
+      "kind": "other",
+      "bits": null,
+      "src_bytes": 128,
+      "out_bytes": 128
+    }
+  ],
+  "src_bytes": 484736,
+  "out_bytes": 214400,
+  "reduction": 0.5576973857935041,
+  "roundtrip": {
+    "n": 11,
+    "max_abs_err": 0.0108489990234375,
+    "max_rel_err": 0.36284255674367466,
+    "nonfinite": 0
+  },
+  "quantization_config": {
+    "group_size": 64,
+    "bits": 4,
+    "mode": "affine",
+    "model.layers.0.mlp.experts.0.down_proj": {
+      "group_size": 64,
+      "bits": 8,
+      "mode": "affine"
+    },
+    "model.layers.0.mlp.experts.0.gate_up_proj": {
+      "group_size": 64,
+      "bits": 8,
+      "mode": "affine"
+    },
+    "model.layers.0.mlp.experts.1.down_proj": {
+      "group_size": 64,
+      "bits": 4,
+      "mode": "affine"
+    },
+    "model.layers.0.mlp.experts.1.gate_up_proj": {
+      "group_size": 64,
+      "bits": 4,
+      "mode": "affine"
+    },
+    "model.layers.0.mlp.experts.2.down_proj": {
+      "group_size": 64,
+      "bits": 4,
+      "mode": "affine"
+    },
+    "model.layers.0.mlp.experts.2.gate_up_proj": {
+      "group_size": 64,
+      "bits": 4,
+      "mode": "affine"
+    },
+    "model.layers.0.mlp.experts.3.down_proj": {
+      "group_size": 64,
+      "bits": 4,
+      "mode": "affine"
+    },
+    "model.layers.0.mlp.experts.3.gate_up_proj": {
+      "group_size": 64,
+      "bits": 4,
+      "mode": "affine"
+    },
+    "model.layers.1.mlp.switch_mlp.down_proj": {
+      "group_size": 64,
+      "bits": 4,
+      "mode": "affine"
+    },
+    "model.layers.1.mlp.switch_mlp.gate_proj": {
+      "group_size": 64,
+      "bits": 4,
+      "mode": "affine"
+    },
+    "model.layers.1.mlp.switch_mlp.up_proj": {
+      "group_size": 64,
+      "bits": 4,
+      "mode": "affine"
+    }
+  },
+  "stored_bytes": 220008,
+  "nll_proxy": {
+    "nll_ref": 4.564473628997803,
+    "nll_quant": 4.564473628997803,
+    "logit_drift": 2.855136915901195e-05,
+    "note": "synthetic proxy LM: logit drift is one-sided evidence of quantization damage; perplexity degradation on a validation set requires a trained model and is pending on-host"
+  },
+  "untested_on_this_host": {
+    "real_model_perplexity": "not run: no MLX runtime or model weights on this guest (1.5 GiB free); requires an Apple Silicon host",
+    "mlx_lm_gpu_inference": "not run: same constraints; loader contract verified by unit tests against the pinned class_predicate/infer_quant_config"
+  }
+}
