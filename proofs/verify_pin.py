@@ -9,13 +9,13 @@ PINS = {
     "overlay/mlx/backend/omarchy/encoder.cpp": "c7e19410d75ffb30a1584a5557637aeadc0e9d1429ba9906be449ea56734dd86",
     "overlay/mlx/backend/omarchy/encoder.h": "49d0d1ac6c51c33dd2caf09a26c3233717d44b83e2f70a72266eb2c1945a1a45",
     "overlay/mlx/backend/omarchy/dep_tracker.h": "a74d735e1125c836652ce92d36357e4463c32ed81f82a1a17e0264e428ec353d",
-    "overlay/mlx/backend/omarchy/fused_chain.cpp": "8f550d57aad7ebd66f988da1dc9ba03fbcfbf9775ff00d6706ec9aed991ebf76",
+    "overlay/mlx/backend/omarchy/fused_chain.cpp": "f601f198280e35d856c8d422b47d6121c826812931782934ee5b83ea7faa5ca0",
     "overlay/mlx/backend/omarchy/fused_chain.h": "479c3fa180fb3a7724742181482b7911dfc81d5fd260ac59cd308b446c70c33b",
     "overlay/mlx/backend/omarchy/allocator.cpp": "d64e6d9c25ca8bb912df071c6a7bb47db3c8e151d546c7d568f8fbf31030024d",
-    "overlay/mlx/backend/omarchy/primitives.cpp": "636e7970e41545df2fdaf9e4ce17a276018d0f655d119c5ea8ea23e6b9cdd22a",
+    "overlay/mlx/backend/omarchy/primitives.cpp": "663b6e5ee405ec63b0fc86e93d077f773e97d2b2e3d4901d0cd2fd4d111cc998",
     "overlay/mlx/backend/omarchy/device.h": "ef89b4825622fcd7f55f498523af9820b9211657b38700ab27df619c97e11f07",
-    "overlay/mlx/backend/omarchy/qmm_prefill_select.h": "1e1a5469b3c23689494d7f49d58acf2a8e2337e0cb67d52fce24d91713e29fb4",
-    "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp": "920d3cc7d6f0cbcbb9af3fa430bde229fc68728a50f48af697215a4e4857a951",
+    "overlay/mlx/backend/omarchy/qmm_prefill_select.h": "cdb6887febe5ace0e26057c33ac4aedea7f35afec5b1cd463b5f33f22ef9ad0a",
+    "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp": "ff061cfc739abd3bd7684eb244ac6305f0dabab83bcf29bd9235dfcb78a41ef9",
     "overlay/mlx/backend/omarchy/shaders/sdpa_decode_native_rope.comp": "d13ab4730022bfa9d8993a049c74f2bd282db4b53f927a0bbb6d57e919044290",
     "overlay/mlx/backend/omarchy/shaders/qmm_vec.comp": "23c268db5b7d5a6c95606bb0fe017710205f26618f987f521abd6adb4f97ed98"
 }

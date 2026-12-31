@@ -3424,6 +3424,19 @@ enum class ComputeKernel : uint16_t {
   SdpaAddBiasF32,
   SdpaAddBiasF16,
   SdpaAddBiasBF16,
+  // Load-ahead twins of the K64 FullM / ShiftM prefill tiles (qmm_coopmat.comp
+  // -DA_AHEAD), bit-identical. Appended before Count so earlier ComputeKernel
+  // ids stay stable.
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead,
+  QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead,
+  QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead,
+  // The same for the N1 (RASTER_GM=1) tiles.
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1Ahead,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1Ahead,
+  // The fused SwiGLU tiles with plain activation reads.
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluAhead,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftMAhead,
   Count,
 };
 

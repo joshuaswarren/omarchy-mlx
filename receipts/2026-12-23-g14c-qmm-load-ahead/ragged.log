@@ -1,0 +1,28 @@
+start 2026-12-23T14:49:38Z
+Apple M2 Max (G14C B1) M=2047 N=4096 K=4096 rounds=4
+fms_off.spv                groups=  2048 min=   7223.8 med=   7349.7 max=   7432.4 us   9.35 TFLOP/s   +0.00% speed  bit-identical
+fms_loud.spv               groups=  2048 min=   6512.5 med=   6624.3 max=   6745.8 us  10.37 TFLOP/s  +10.95% speed  bit-identical
+sg4fms_off.spv             groups=  4096 min=   7727.4 med=   7799.9 max=   7887.4 us   8.81 TFLOP/s   -5.77% speed  bit-identical
+sg4fms_loud.spv            groups=  4096 min=   6884.8 med=   6940.3 max=   6979.7 us   9.90 TFLOP/s   +5.90% speed  bit-identical
+Apple M2 Max (G14C B1) M=1025 N=8192 K=4096 rounds=4
+fms_off.spv                groups=  3072 min=   8185.1 med=   8338.7 max=   8646.1 us   8.25 TFLOP/s   +0.00% speed  bit-identical
+fms_loud.spv               groups=  3072 min=   7414.7 med=   7621.1 max=   9063.0 us   9.03 TFLOP/s   +9.42% speed  bit-identical
+sg4fms_off.spv             groups=  5120 min=   8209.8 med=   8359.9 max=   8382.7 us   8.23 TFLOP/s   -0.25% speed  bit-identical
+sg4fms_loud.spv            groups=  5120 min=   7304.8 med=   7446.1 max=   7467.6 us   9.24 TFLOP/s  +11.99% speed  bit-identical
+Apple M2 Max (G14C B1) M=511 N=12288 K=4096 rounds=4
+fms_off.spv                groups=  1536 min=   5449.3 med=   5475.5 max=   5523.2 us   9.39 TFLOP/s   +0.00% speed  bit-identical
+fms_loud.spv               groups=  1536 min=   4910.6 med=   4942.5 max=   5388.4 us  10.41 TFLOP/s  +10.78% speed  bit-identical
+sg4fms_off.spv             groups=  3072 min=   5874.8 med=   5894.0 max=   6613.8 us   8.73 TFLOP/s   -7.10% speed  bit-identical
+sg4fms_loud.spv            groups=  3072 min=   5219.1 med=   5235.9 max=   5259.9 us   9.82 TFLOP/s   +4.57% speed  bit-identical
+Apple M2 Max (G14C B1) M=129 N=4096 K=12288 rounds=4
+fms_off.spv                groups=   512 min=   3885.2 med=   3899.6 max=   4152.4 us   3.33 TFLOP/s   +0.00% speed  bit-identical
+fms_loud.spv               groups=   512 min=   2979.2 med=   3520.8 max=   3542.3 us   3.69 TFLOP/s  +10.76% speed  bit-identical
+sg4fms_off.spv             groups=   512 min=   2730.7 med=   2743.4 max=   2816.1 us   4.73 TFLOP/s  +42.15% speed  bit-identical
+sg4fms_loud.spv            groups=   512 min=   2467.2 med=   2477.6 max=   2494.1 us   5.24 TFLOP/s  +57.39% speed  bit-identical
+== guard proof: badlayout must NOT match
+Apple M2 Max (G14C B1) M=256 N=4096 K=4096 rounds=1
+shipped.spv                groups=   512 min=   1554.4 med=   1969.3 max=   1969.3 us   4.36 TFLOP/s   +0.00% speed  bit-identical
+badlayout.spv              groups=   512 min=   1755.4 med=   1775.1 max=   1775.1 us   4.84 TFLOP/s  +10.94% speed  MISMATCH 1048576
+end 2026-12-23T14:49:39Z rc=0
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-USED count=0

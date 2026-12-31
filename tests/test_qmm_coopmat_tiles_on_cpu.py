@@ -75,6 +75,11 @@ VIEWS = (6, 5, 3, 7, 24)  # the output starts on a 16-byte boundary, or it could
 CASES = [
     *(Case(device, m) for device in (M1, M1_MAX, M4_PRO, M5_PRO) for m in EDGES),
     *(Case(device, m) for device in (M1_MAX, M2_MAX) for m in (1024, 1025)),  # their first 128-row tiles
+    # The M2 Max read-ahead tiles: 64 and 128 rows, whole and shifted back, over one to three 64-wide steps.
+    # They start at 128 rows, so three packed matrices of 70 rows take one and a single matrix does not.
+    *(Case(M2_MAX, m, k=k, starts=VIEWS) for m in (127, 128, 129, 191) for k in (64, 128, 192)),
+    *(Case(M2_MAX, m, 64, 128, starts=VIEWS) for m in (1024, 1151)),
+    *(Case(M2_MAX, m, k=128, batch=3, own=own, starts=VIEWS) for m in (70, 130) for own in (0, 1)),
     # Split outputs, ragged pieces among them. The last piece of 300 rows after 260 is shorter than the
     # tile that was picked for the whole call.
     *(Case(device, m, fit=fit, starts=VIEWS)
@@ -87,6 +92,12 @@ CASES = [
       for device in (M1, M1_MAX, M5_PRO) for m in (40, 300) for n in (64, 72) for limit in (65535, 3)),
     # The builds without the row raster. M1 and M1 Max take them from K = 8192 on their own.
     *(Case(M1, m, n, env=f"{ANY_WIDTH},MLX_OMARCHY_QMM_N1=1") for m in (256, 257, 300) for n in (32, 64)),
+    # The read-ahead twins are the default on G13C (every tile) and G13G (all but the 64-row tile). With the
+    # twins off, the plain whole and shifted tiles stay covered: SG8 on G13G, SG4 on G13C, and the N1 pair.
+    *(Case(M1, m, env=f"{ANY_WIDTH},MLX_OMARCHY_QMM_LOAD_AHEAD=0") for m in (129, 256, 257)),
+    *(Case(M1_MAX, m, env=f"{ANY_WIDTH},MLX_OMARCHY_QMM_LOAD_AHEAD=0") for m in (128, 191, 256, 257)),
+    *(Case(M1, m, n, env=f"{ANY_WIDTH},MLX_OMARCHY_QMM_N1=1,MLX_OMARCHY_QMM_LOAD_AHEAD=0")
+      for m in (256, 257) for n in (32, 64)),
     # The shift-back tile off: a ragged last tile goes through the staged copy instead.
     *(Case(M1_MAX, m, env=f"{ANY_WIDTH},MLX_OMARCHY_QMM_SHIFT_FM=0") for m in (129, 191, 257, 261)),
     # A whole number of tiles, split into pieces that are not; and short calls that end inside a column tile.
@@ -268,7 +279,14 @@ REACHED = {
     # 64 and 128 rows, 4-bit group 64: staged last tile, whole tiles only, last tile shifted back
     "M64BF16X32FullNLdsPadK32", "SG4BF16X32FullNLdsPadK32",
     *(f"SG4BF16X32FullNLdsPadK64{tail}" for tail in ("", "FullM", "ShiftM")),
-    *(f"SG8BF16X32FullNLdsPadK64{tail}" for tail in ("", "FullM", "ShiftM", "FullMN1", "ShiftMN1")),
+    *(f"SG8BF16X32FullNLdsPadK64{tail}" for tail in ("", "FullM", "ShiftM")),
+    # the same whole and shifted tiles, reading the activation one block ahead: the default on G13C (every
+    # tile) and G13G (all but the 64-row tile, receipts/2026-12-23-g14c-qmm-load-ahead,
+    # 2026-12-24-g13-qmm-load-ahead). The plain tiles above stay reachable with MLX_OMARCHY_QMM_LOAD_AHEAD=0.
+    *(f"SG{size}BF16X32FullNLdsPadK64{tail}Ahead" for size in (4, 8) for tail in ("FullM", "ShiftM")),
+    # the N1 raster-off pair: read ahead on G13G by default, plain with the twins off
+    *(f"SG8BF16X32FullNLdsPadK64{tail}" for tail in ("FullMN1", "ShiftMN1")),
+    *(f"SG8BF16X32FullNLdsPadK64{tail}Ahead" for tail in ("FullMN1", "ShiftMN1")),
     # 16 and 32 rows, bf16 activations read in place
     *(f"{rows}BF16Xbf16FullN{fmt}" for rows in ("", "M16") for fmt in ("", "Q4G32", "Q8G32", "Q8G64", "Q8G128")),
     *(f"{rows}BF16Xbf16{fmt}" for rows in ("", "M16") for fmt in ("Q8G32", "Q8G64", "Q8G128")),
@@ -324,7 +342,19 @@ FAULTS = {
         "shader", "      subgroupMemoryBarrierShared();\n      subgroupBarrier();\n      uint r_base", "      uint r_base",
         Case(M1_MAX, 256), WRONG),
     "same_k_block_every_step": (
-        "shader", "x_row_ptr[rb] + k_base + ks * MAT", "x_row_ptr[rb] + k_base", Case(M1_MAX, 256), WRONG),
+        # the plain build: G13C reads ahead by default, and the ahead read has its own fault below
+        "shader", "x_row_ptr[rb] + k_base + ks * MAT", "x_row_ptr[rb] + k_base",
+        Case(M1_MAX, 256, env=f"{ANY_WIDTH},MLX_OMARCHY_QMM_LOAD_AHEAD=0"), WRONG),
+    "read_ahead_repeats_a_row_block": (
+        "shader", "A_PAIR(a_ptr + (rb + 1u) * a_block", "A_PAIR(a_ptr + rb * a_block", Case(M2_MAX, 128), WRONG),
+    "read_ahead_repeats_a_k_block": (
+        "shader", "A_PAIR(a_ptr + k_base + (ks + 1u) * MAT)", "A_PAIR(a_ptr + k_base + ks * MAT)",
+        Case(M2_MAX, 128), WRONG),
+    "read_ahead_forgets_the_lane_column": (
+        "shader", "(cell / MAT) * params.matrix_k + cell % MAT;", "(cell / MAT) * params.matrix_k;",
+        Case(M2_MAX, 191), WRONG),
+    "read_ahead_layout_check_fails": (  # a failed check has to spoil the output, not pass unseen
+        "shader", "a_pairs = cells.length() == 2 &&", "a_pairs = cells.length() == 1 &&", Case(M2_MAX, 1025), WRONG),
     "weight_tile_without_its_padding": (
         "shader", "shared W_T w_s[QMM_W_ROWS * QMM_W_STRIDE];", "shared W_T w_s[QMM_W_ROWS * TILE_N];",
         Case(M1_MAX, 256), "out of bounds for type"),

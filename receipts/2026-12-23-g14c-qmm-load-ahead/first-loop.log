@@ -1,0 +1,26 @@
+start 2026-12-23T13:30:53Z load 3.31 2.81 2.86
+== compiler statistics, one line per arm in order
+Apple M2 Max (G14C B1) M=2048 N=12288 K=4096 rounds=6
+shipped.spv                groups=  6144 min=  20895.5 med=  21054.0 max=  21094.8 us   9.79 TFLOP/s   +0.00% speed  bit-identical
+near.spv                   groups=  6144 min=  19892.3 med=  19923.7 max=  20013.4 us  10.35 TFLOP/s   +5.67% speed  bit-identical
+loud.spv                   groups=  6144 min=  19857.3 med=  19886.9 max=  19930.2 us  10.37 TFLOP/s   +5.87% speed  bit-identical
+badlayout.spv              groups=  6144 min=  19884.4 med=  19921.7 max=  20035.8 us  10.35 TFLOP/s   +5.68% speed  not compared
+sg4_off.spv                groups= 12288 min=  22514.9 med=  22535.6 max=  22613.1 us   9.15 TFLOP/s   -6.57% speed  bit-identical
+sg4_loud.spv               groups= 12288 min=  20430.5 med=  20457.9 max=  20602.2 us  10.08 TFLOP/s   +2.91% speed  bit-identical
+Apple M2 Max (G14C B1) M=2048 N=4096 K=12288 rounds=6
+shipped.spv                groups=  2048 min=  21471.5 med=  21598.2 max=  21739.9 us   9.55 TFLOP/s   +0.00% speed  bit-identical
+near.spv                   groups=  2048 min=  20604.3 med=  20638.7 max=  20739.4 us   9.99 TFLOP/s   +4.65% speed  bit-identical
+loud.spv                   groups=  2048 min=  20580.1 med=  20618.3 max=  20666.2 us  10.00 TFLOP/s   +4.75% speed  bit-identical
+badlayout.spv              groups=  2048 min=  20607.0 med=  20650.1 max=  20723.3 us   9.98 TFLOP/s   +4.59% speed  not compared
+sg4_off.spv                groups=  4096 min=  23009.5 med=  23074.6 max=  23383.1 us   8.93 TFLOP/s   -6.40% speed  bit-identical
+sg4_loud.spv               groups=  4096 min=  20740.0 med=  20781.0 max=  20860.2 us   9.92 TFLOP/s   +3.93% speed  bit-identical
+Apple M2 Max (G14C B1) M=2048 N=8192 K=4096 rounds=6
+shipped.spv                groups=  4096 min=  14160.1 med=  14222.1 max=  14587.2 us   9.66 TFLOP/s   +0.00% speed  bit-identical
+near.spv                   groups=  4096 min=  13481.5 med=  13510.2 max=  13719.8 us  10.17 TFLOP/s   +5.27% speed  bit-identical
+loud.spv                   groups=  4096 min=  13446.1 med=  13511.0 max=  13686.4 us  10.17 TFLOP/s   +5.26% speed  bit-identical
+badlayout.spv              groups=  4096 min=  13477.3 med=  13511.7 max=  13907.4 us  10.17 TFLOP/s   +5.26% speed  not compared
+sg4_off.spv                groups=  8192 min=  15108.2 med=  15169.2 max=  15448.5 us   9.06 TFLOP/s   -6.24% speed  bit-identical
+sg4_loud.spv               groups=  8192 min=  13715.5 med=  13749.7 max=  14011.9 us  10.00 TFLOP/s   +3.44% speed  bit-identical
+end 2026-12-23T13:30:59Z load 3.12 2.78 2.85 rc=0
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-USED count=0
