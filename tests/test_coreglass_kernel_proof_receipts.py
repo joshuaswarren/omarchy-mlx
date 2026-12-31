@@ -145,6 +145,12 @@ class GateIntegrationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("fresh Lean 4 proof receipt", result.stdout)
 
+    def test_check_runs_without_the_script_directory_on_the_path(self):
+        result = subprocess.run([sys.executable, "-P", str(GATE), "check"], check=False,
+                                capture_output=True, text=True, cwd=ROOT)
+        self.assertNotIn("ModuleNotFoundError", result.stderr)
+        self.assertIn("coreglass-kernel-proof-receipts:", result.stdout)
+
     def test_exactly_one_live_receipt(self):
         self.assertIsNotNone(receipt_path(),
                              "zero receipts fail as missing, several as ambiguous")

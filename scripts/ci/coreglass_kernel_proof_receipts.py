@@ -47,7 +47,12 @@ import subprocess
 import sys
 from pathlib import Path
 
-from coreglass_spec_bundle import COREGLASS_REF
+# python3 -P leaves the script's own directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    from coreglass_spec_bundle import COREGLASS_REF
+finally:
+    sys.path.pop(0)
 
 ROOT = Path(__file__).resolve().parents[2]
 RECEIPT_NAME = "lean-proof-receipt.json"
