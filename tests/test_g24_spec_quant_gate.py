@@ -220,7 +220,8 @@ def test_build_phase_owns_the_stq_refusal_and_runs_before_the_lock():
     assert "git rev-parse HEAD" in leg, "the run log must carry the mlx source commit SHA"
     # run 53003156081: the serving venv's bin/python is a symlink to the base
     # interpreter; resolving it (readlink -f) selected the bare system python,
-    # which imports no mlx. The invoked path must be kept verbatim.
+    # which imports no mlx. require_env may make the path absolute via
+    # dirname/pwd, but the final symlink must stay intact.
     assert 'LEG_PYTHON="$(readlink' not in leg, \
         "LEG_PYTHON must not be resolved through symlinks; only the invoked " \
         "path selects the serving venv's pyvenv.cfg/site-packages"
@@ -255,6 +256,27 @@ def test_require_env_keeps_a_real_venv_interpreter_alive(tmp_path):
     assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
     assert "venv-only" in proc.stdout, (proc.returncode, proc.stdout, proc.stderr)
     assert proc.stdout.strip().splitlines()[-1] == str(py), proc.stdout
+
+    # The normalization must also make a RELATIVE LEG_PYTHON absolute without
+    # following the venv symlink (Kilo review on #3240: pin the normalization,
+    # not only the readlink regression). require_env runs from the repo
+    # checkout, so the relative path is one relative to it.
+    import os as _os
+
+    rel_py = _os.path.relpath(py, repo)
+    proc = subprocess.run(
+        ["bash", "-c",
+         ('set -euo pipefail; source "$1/scripts/ci/g24_leg.sh"; '
+          'export LEG_PYTHON="$4"; export RUNNER_TEMP="$3"; require_env; '
+          '"$LEG_PYTHON" -c \'import g24_only_here; print(g24_only_here.MARK)\'; '
+          'printf \'%s\\n\' "$LEG_PYTHON"'),
+         "g24_leg_test", str(repo), str(py), str(tmp_path / "rt2"), rel_py],
+        capture_output=True, text=True, timeout=240, check=False, cwd=repo)
+    assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+    assert "venv-only" in proc.stdout, (proc.returncode, proc.stdout, proc.stderr)
+    normalized = proc.stdout.strip().splitlines()[-1]
+    assert normalized == str(py), normalized
+    assert Path(normalized).is_absolute(), normalized
 
 
 def test_bench_phase_refuses_a_missing_overlay_venv(tmp_path):
