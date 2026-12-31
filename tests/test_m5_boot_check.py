@@ -411,6 +411,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("--negative-controls", runs)
         self.assertIn("tests.test_m5_boot_check", runs)
         self.assertNotIn("m5-max", json.dumps(job))
+        # Without PyYAML this class skips as one and CI reads green with the
+        # job graph unverified; neither hosted image ships it.
+        self.assertIn("pip install pyyaml", runs)
 
     def test_hardware_jobs_are_dispatch_main_repo_pinned_and_needs_contracts(self):
         guard = ("github.event_name == 'workflow_dispatch' && "
