@@ -14,6 +14,7 @@ name: Kernel numerics spec
 # numerics and rounding spec pack (specs/numerics.json) to its committed CI
 # receipt: a coreglass bump that deletes or edits the pack without
 # refreshing the receipt fails the job (scripts/ci/coreglass_spec_bundle.py).
+# The ANE hardware address pack (specs/ane-hardware.json) is held the same way.
 #
 # coreglass-spill-occupancy-spec holds the pinned Coreglass spill, shared
 # memory and occupancy ceilings (specs/gpu-registers.json) to their committed
@@ -86,6 +87,10 @@ jobs:
           python3 -P scripts/ci/coreglass_spec_bundle.py check --specs .work/coreglass/specs
           python3 -P tests/test_coreglass_spec_bundle.py -v
           python3 -P scripts/ci/coreglass_spec_bundle.py negative-control
+      - name: Hold the ANE hardware address pack to its CI receipt
+        run: |
+          python3 -P scripts/ci/coreglass_spec_bundle.py check --pack ane-hardware --specs .work/coreglass/specs
+          python3 -P scripts/ci/coreglass_spec_bundle.py negative-control --pack ane-hardware
       - name: Check the spec pack, its controls and submitted evidence
         shell: bash
         env:

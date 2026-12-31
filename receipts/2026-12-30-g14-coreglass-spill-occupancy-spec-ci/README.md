@@ -37,12 +37,13 @@ The required `numerics spec` check fails unless this job succeeds.
 
 The pack changes only when the coreglass pin moves. Change both checkout
 pins in the workflow, `COREGLASS_REF` in `scripts/ci/coreglass_spec_bundle.py`
-and both pack receipts together:
+and all three pack receipts together:
 
 ```sh
 python3 scripts/ci/coreglass_spec_bundle.py emit --pack numerics
 python3 scripts/ci/coreglass_spec_bundle.py emit --pack gpu-registers
+python3 scripts/ci/coreglass_spec_bundle.py emit --pack ane-hardware
 ```
 
-Both read `.work/coreglass/specs`. Review the diff of each pack copy before
+All three read `.work/coreglass/specs`. Review the diff of each pack copy before
 you commit it.

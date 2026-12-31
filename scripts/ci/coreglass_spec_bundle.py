@@ -6,12 +6,13 @@ judged against to their committed CI receipts.
 
 omarchy-mlx judges every pull request against a pinned Coreglass checkout
 (the `joshuaswarren/coreglass` steps of
-.github/workflows/kernel-numerics.yml). Two packs of that checkout are held
+.github/workflows/kernel-numerics.yml). Three packs of that checkout are held
 here, selected with --pack:
 
 - numerics       specs/numerics.json, the numerics and rounding invariants;
 - gpu-registers  specs/gpu-registers.json, the register spill, shared
-                 memory and occupancy ceilings.
+                 memory and occupancy ceilings;
+- ane-hardware   specs/ane-hardware.json, the ANE addresses of each chip.
 
 When a coreglass bump deletes a pack, raises a ceiling, edits a bound or
 rewrites a rounding vector, the CI receipt committed for the pack must be
@@ -102,7 +103,9 @@ NUMERICS = Pack("numerics", "numerics and rounding",
                 Path("receipts/2026-12-30-g14-coreglass-numerics-spec-ci"))
 GPU_REGISTERS = Pack("gpu-registers", "spill and occupancy ceiling",
                      Path("receipts/2026-12-30-g14-coreglass-spill-occupancy-spec-ci"))
-PACKS = {pack.name: pack for pack in (NUMERICS, GPU_REGISTERS)}
+ANE_HARDWARE = Pack("ane-hardware", "ANE hardware address",
+                    Path("receipts/2026-12-31-g14-coreglass-ane-hardware-spec-ci"))
+PACKS = {pack.name: pack for pack in (NUMERICS, GPU_REGISTERS, ANE_HARDWARE)}
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -410,6 +413,12 @@ DEMO_INVARIANTS = {
          "statement": "registers per thread bound the resident threads",
          "prov": "documented", "caps": {"70": 64}},
     ],
+    "ane-hardware": [
+        {"id": "ANE-DEMO-ENGINE", "kind": "limits", "statement": "engine node address",
+         "prov": "documented", "metrics": {"engine_base": {"min": 4096, "max": 4096}}},
+        {"id": "ANE-DEMO-REG", "kind": "limits", "statement": "engine reg base",
+         "prov": "documented", "metrics": {"reg_base": {"min": 4096, "max": 4096}}},
+    ],
 }
 
 
@@ -428,6 +437,8 @@ def loosen(pack: Pack, doc):
     first = doc["invariants"][0]
     if pack is GPU_REGISTERS:
         first["metrics"]["spills"]["max"] = 1
+    elif pack is ANE_HARDWARE:
+        first["metrics"]["engine_base"]["max"] = 8192
     else:
         first["max_ulp"] = 1
 
