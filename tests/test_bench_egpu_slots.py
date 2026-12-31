@@ -815,6 +815,31 @@ def test_pin_device_exports_the_selected_cards_backend_index():
         assert bench.pin_device(card) == 1 and os.environ[bench.DEVICE_INDEX_ENV] == "1"
 
 
+def nvidia_card():
+    return bench_egpu_pool.Card(
+        SimpleNamespace(index=0, name="NVIDIA GeForce RTX 5060 Ti", pci_bus="0001:09:00.0", kind="egpu"),
+        "0001:09:00.0",
+        {"device_name": "NVIDIA GeForce RTX 5060 Ti", "vendor_id": 0x10DE, "device_id": 11524, "driver": "NVIDIA", "driver_info": "x", "driver_version": 1},
+    )
+
+
+def test_require_quiescent_refuses_a_nvidia_card_another_process_holds():
+    card = nvidia_card()
+    with (
+        patch.object(bench, "command", return_value="905146, /home/x/scratch/wH4-rsi/venv/bin/python"),
+        pytest.raises(RuntimeError, match="another process holds NVIDIA GeForce RTX 5060 Ti.*905146"),
+    ):
+        bench.require_quiescent(card)
+    with patch.object(bench, "command", return_value="") as command:
+        assert bench.require_quiescent(card) == []
+    assert command.call_args.args[:2] == ("nvidia-smi", "--query-compute-apps=pid,process_name")
+    mx, data, _ = inventory()  # the fixture's cards are not NVIDIA: no per-process view, no call
+    (other,) = bench_egpu_pool.select_cards(mx, data, count=1)
+    with patch.object(bench, "command") as command:
+        assert bench.require_quiescent(other) is None
+    command.assert_not_called()
+
+
 def test_reopen_smoke_reopens_the_card_in_a_fresh_pinned_process():
     # A real Card from select_cards: the probe runs under the inherited pin and must name the card.
     mx, data, _ = inventory()

@@ -408,6 +408,23 @@ def trim_windows_at_engagement(cold, levels, engagement_ns):
     return trimmed_cold, kept
 
 
+def require_quiescent(card):
+    """Refuse to measure a card that another process is already using.
+
+    The GPU lock only orders the harnesses that take it. On 2026-12-30/31 another lane's job sat
+    on jw16's RTX 5060 Ti at 100 % for hours without taking the lock; measured through that, its
+    load would be reported as this card's slot throughput and peak temperature. NVIDIA lists the
+    holders; a card without a per-process view is not checked and the receipt says so.
+    """
+    checked = card.info["vendor_id"] == 0x10DE
+    if not checked:
+        return None
+    holders = [line.strip() for line in command("nvidia-smi", "--query-compute-apps=pid,process_name", "--format=csv,noheader", timeout=5).splitlines() if line.strip()]
+    if holders:
+        raise RuntimeError(f"another process holds {card.device.name} (not the GPU lock): {'; '.join(holders)}")
+    return []
+
+
 def measure(port, sampler):
     """Cold wave, then warm-up plus timed rounds per level; bracket every level with a sample."""
     sampler.take()
@@ -439,6 +456,7 @@ def benchmark(model, output):
 
     card = discover(info)
     pin_device(card)
+    quiescent = require_quiescent(card)
     server_log = output.with_suffix(".server.log")
     argv = [
         sys.executable,
@@ -456,7 +474,8 @@ def benchmark(model, output):
         "--prompt-concurrency",
         str(max(LEVELS)),
     ]
-    device = dict(card.identity(), before_c=card.temperature())
+    # None when the card cannot be checked for other holders; the gate reads the identity fields.
+    device = dict(card.identity(), before_c=card.temperature(), quiescent=quiescent is not None)
     receipt = {
         "schema": gate.SCHEMA,
         "source_commit": command("git", "-C", str(ROOT), "rev-parse", "HEAD"),

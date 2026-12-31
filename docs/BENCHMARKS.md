@@ -358,7 +358,10 @@ benchmarks refuse to start while it is set.
 The host requirements are those of the per-card benchmark above: Python 3.11+,
 a release `mlx-omarchy` wheel with device pinning and `mlx-omarchy-info`,
 MLX-LM, and a local quantized snapshot that fits on the card. The first
-external Vulkan card in backend order is used.
+external Vulkan card in backend order is used. On an NVIDIA card the benchmark refuses to
+start while another process holds it (`nvidia-smi --query-compute-apps`): the GPU lock only
+orders the harnesses that take it, and a job that never takes it would otherwise be measured
+as this card's throughput and peak temperature. The receipt records `quiescent: true`.
 
 ```bash
 export MLX_OMARCHY_ALLOW_NON_APPLE=1 MLX_OMARCHY_FOREIGN_ICD=1
