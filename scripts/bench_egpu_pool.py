@@ -238,7 +238,9 @@ def measure_level(cards, target):
 
 def benchmark(model):
     caps_sim_guard.refuse_if_simulated("bench_egpu_pool")
-    for key in (DEVICE_INDEX_ENV, "MLX_OMARCHY_TRACE_DISPATCH", "MLX_OMARCHY_LIBMLX"):
+    # __EGL_VENDOR_LIBRARY_FILENAMES: a forced glvnd vendor makes the NVIDIA ICD refuse
+    # vkCreateInstance (see bench_egpu_slots.FORBIDDEN_ENV).
+    for key in (DEVICE_INDEX_ENV, "MLX_OMARCHY_TRACE_DISPATCH", "MLX_OMARCHY_LIBMLX", "__EGL_VENDOR_LIBRARY_FILENAMES"):
         if key in os.environ:
             raise RuntimeError(f"unset {key} before running the pool benchmark")
     os.environ.update(HF_HUB_OFFLINE="1", MLX_OMARCHY_DEFER_TOKENS="0", MLX_DISABLE_COMPILE="1")
