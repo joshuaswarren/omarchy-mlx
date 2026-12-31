@@ -207,6 +207,28 @@ def test_verify_quantizes_only_committed_rows(decode, monkeypatch, kind, bits, s
         assert isinstance(layer, Packed) == (layer.offset >= start)
 
 
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("lookup", [False, True])
+def test_single_row_conversion_filters_the_token_before_yield(decode, monkeypatch, bits, lookup):
+    monkeypatch.setenv("MLX_OMARCHY_SPEC_ADAPT", "0")
+    monkeypatch.setenv("MLX_OMARCHY_SDPA_SPLIT_ROWS", "1")
+    histories = []
+
+    def processor(tokens, scores):
+        histories.append(list(tokens))
+        return Tokens([40 + len(tokens)])  # Replace the target's unfiltered ID of 9.
+
+    # One prompt ID and a conversion at row two force two single-row steps.
+    layers = [Layer()] if lookup else [Layer(), Layer()]
+    draft = None if lookup else Model(1, 61)
+    steps = decode(Tokens([15]), Model(1, 9), draft, prompt_cache=layers,
+                   logits_processors=[processor], sampler=lambda scores: scores,
+                   kv_bits=bits, quantized_kv_start=2, num_draft_tokens=3, max_tokens=2)
+    assert [row[0] for row in steps] == [41, 42]
+    assert histories == [[15], [15, 41]]
+    assert all(isinstance(layer, Packed) and layer.rows == [15, 41] for layer in layers)
+
+
 @pytest.mark.parametrize("lookup", [False, True])
 @pytest.mark.parametrize("length,start", [(1, 0), (4, 4), (4, 5)])
 def test_prefill_only_never_yields_at_conversion(decode, monkeypatch, lookup, length, start):
