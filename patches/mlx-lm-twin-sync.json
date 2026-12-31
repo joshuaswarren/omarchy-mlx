@@ -2,6 +2,11 @@
   "version": 1,
   "comment": "Declared mlx-lm twin-patch divergences (patches/ = 0.31.3 series, patches/mlx-lm-0.32/ = 0.32 series). sha031/sha032 pin each copy's normalized +/-/\\ payload; scripts/ci/mlx_lm_twin_sync.py check fails when either side drifts past them.",
   "diverged": {
+    "mlx-lm-batch-prefill-cap.patch": {
+      "sha031": "de0ee169e88ee99d83620b10866a697d6f3d8bf282eddcd42e1157e5a1eeed56",
+      "sha032": "c43d3ae9ccebc3a2800cdf35b5b7cb45e77f403b24009517bb63bf95c1d1bfc2",
+      "reason": "0.32's _omarchy_batch_cache_offset prefers the cache.size() API first (0.32 packed KV keys can be tuples and a cache may expose a logical length with no offset attribute), then shares the .offset fallback; its call sites also hoist headroom and match the 0.32 generate signature's stream kwarg"
+    },
     "mlx-lm-cache-checkpoint.patch": {
       "sha031": "fece1824a1f92fc5898e512808515abd6599ec6c7b1a50662bc2aae93b193bec",
       "sha032": "e2177c9f979aa141185db4b2220d88094156d327272127bf6634ec3f1c67c99a",
