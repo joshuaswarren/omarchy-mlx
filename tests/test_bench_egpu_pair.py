@@ -10,7 +10,7 @@ import pytest
 
 from scripts import bench_egpu_pair as pair
 from scripts.ci import egpu_pair_receipt as gate
-from tests.test_bench_egpu_slots import FakeCard, FakeServer
+from tests.test_bench_egpu_slots import FakeCard, FakeServer, inventory
 
 ROOT = Path(__file__).resolve().parents[1]
 BUS = "0001:05:00.0"
@@ -195,6 +195,63 @@ def test_each_server_is_pinned_to_its_own_card_and_stopped(tmp_path):
             raise TimeoutError("wave timed out")
         assert stopped == [1, 2, 3, 4]
     assert pair.DEVICE_INDEX_ENV not in os.environ
+
+
+# --- The whole benchmark with only the hardware edges faked ----------------------------
+
+
+@pytest.fixture
+def staged(tmp_path, monkeypatch):
+    """benchmark() with real Cards from select_cards; returns (synthetic receipt, output path)."""
+    fixture = gate.synthetic()
+    mx, data, _ = inventory()
+    cards = pair.select_cards(mx, data, count=2)
+    (tmp_path / "mlx" / "lib").mkdir(parents=True)
+    (tmp_path / "mlx" / "lib" / "libmlx.so").write_bytes(pair.DEVICE_INDEX_ENV.encode())
+    series = iter(fixture["temperature"]["samples"])
+
+    class Sampler:
+        error = None
+
+        def __init__(self, card):
+            self.samples = next(series)
+            self.stop = SimpleNamespace(set=lambda: None)
+            self.start = self.join = lambda: None
+
+    workload = {k: fixture["workload"][k] for k in ("model_type", "model_sha256", "quantization_sha256")}
+    monkeypatch.setattr(type(cards[0]), "temperature", lambda self: 40.0)
+    monkeypatch.setattr(pair.slots_bench, "check_environment", lambda: None)
+    monkeypatch.setattr(pair.slots_bench, "Sampler", Sampler)
+    monkeypatch.setattr(pair.mlx_provenance, "provenance_line", lambda prov: "line")
+    monkeypatch.setattr(pair, "verified_runtime", lambda: fixture["runtime"])
+    monkeypatch.setattr(pair, "distribution", lambda name: SimpleNamespace(locate_file=lambda sub: tmp_path / sub))
+    monkeypatch.setattr(pair, "version", lambda name: fixture["mlx_lm"])
+    monkeypatch.setattr(pair, "command", lambda *args, **kwargs: "a" * 40)
+    monkeypatch.setattr(pair, "snapshot", lambda model, prompt: workload)
+    monkeypatch.setattr(pair, "discover", lambda info: cards)
+    monkeypatch.setattr(pair, "require_exclusive", lambda cards: None)
+    monkeypatch.setattr(pair, "reopen", lambda card: None)
+    monkeypatch.setattr(pair, "measure", lambda servers, cards, samplers: fixture["arms"])
+    for key, value in fixture["env"].items():
+        monkeypatch.setenv(key, value)
+    for index in (1, 2):
+        monkeypatch.setenv(f"EGPU_FIRMWARE_{index}", "fw")
+    return fixture, tmp_path / "egpu-pair.json"
+
+
+def test_benchmark_assembles_a_receipt_the_gate_accepts(staged):
+    _, output = staged
+    receipt = pair.benchmark(Path("model"), output)
+    assert [d["device_type"] for d in receipt["devices"]] == ["discrete", "discrete"]
+    assert gate.report(receipt).startswith("## Agent slots on two pooled eGPUs")
+
+
+def test_a_rejected_measurement_keeps_its_raw_waves(staged):
+    fixture, output = staged
+    fixture["arms"][2]["start_c"] = [40.0, 90.0]
+    with pytest.raises(ValueError, match="warm card"):
+        pair.benchmark(Path("model"), output)
+    assert '"arms"' in output.with_suffix(".raw.json").read_text() and not output.exists()
 
 
 # --- Workflow -----------------------------------------------------------------------

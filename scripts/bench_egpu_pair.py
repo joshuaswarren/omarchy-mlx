@@ -300,6 +300,8 @@ def benchmark(model, output):
     require_exclusive(cards)
     for device in receipt["devices"]:
         device["exclusive"] = True
+    # Keep the measurement if the gate rejects it: the waves cannot be recovered otherwise.
+    output.with_suffix(".raw.json").write_text(json.dumps(receipt, indent=2) + "\n")
     receipt["summary"] = gate.summarize(receipt)
     return receipt
 

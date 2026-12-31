@@ -800,6 +800,8 @@ def test_select_cards_count_one_returns_the_first_external_card():
     mx, data, infos = inventory()
     (card,) = bench_egpu_pool.select_cards(mx, data, count=1)
     assert (card.device.index, card.bus) == (1, "0000:01:00.0")
+    with patch.dict(os.environ, {"EGPU_FIRMWARE_1": "fw"}):
+        assert card.identity()["device_type"] == "discrete"  # the receipt gate requires it
     assert [c.device.index for c in bench_egpu_pool.select_cards(mx, data, count=2)] == [1, 2]
     assert [c.device.index for c in bench_egpu_pool.select_cards(mx, data)] == [1, 2, 3]
     two = SimpleNamespace(gpu="gpu", device_count=lambda _: 2, device_info=infos[:2].__getitem__, Device=mx.Device)
