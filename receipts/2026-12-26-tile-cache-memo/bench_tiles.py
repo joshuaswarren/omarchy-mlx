@@ -8,8 +8,9 @@ CHUNK_MIN_BYTES (a 32K prompt at prefill_step 512 on a 60-layer model is
 ~3800 calls). Arm A is ``resolve_tiles`` as shipped: ``load_tile_cache``
 opens, reads and json-parses the tile cache file and ``_device_label``
 queries the driver on every call. Arm B is the patched module: the parsed
-cache is keyed on (path, mtime_ns, size) so a call only stats the file, and
-the device label is computed once.
+cache is keyed on (path, mtime_ns, ctime_ns, ino, size) so a call only
+stats the file, and the device label is computed once (a failed query
+returns "unknown" without pinning it).
 
 Arm A is loaded from the module at the merge-base of HEAD and main (pass
 ``--base`` to pin another ref), arm B from the worktree, so the comparison

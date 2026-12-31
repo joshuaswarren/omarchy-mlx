@@ -10,13 +10,16 @@ through `_device_label`.
 
 ## Change
 
-- `load_tile_cache` keys the parsed JSON on (path, mtime_ns, size): a call
-  now stats the file (~1us) instead of open+read+parse (~70us). A rewrite
-  by `record_tile` or an external autotune bumps the stamp, so the next
-  call re-reads -- missing, rewritten, unparsable and deleted files behave
+- `load_tile_cache` keys the parsed JSON on (path, mtime_ns, ctime_ns,
+  ino, size): a call now stats the file (~1us) instead of open+read+parse
+  (~70us). ino/ctime join the stamp because a same-size rewrite inside a
+  coarse mtime tick would otherwise serve stale data. A rewrite by
+  `record_tile` or an external autotune bumps the stamp, so the next call
+  re-reads -- missing, rewritten, unparsable and deleted files behave
   exactly as before.
-- `_device_label` is `lru_cache(maxsize=1)`: the device name cannot change
-  inside a process, so the driver query runs once.
+- `_device_label` memoizes through a module global: the device name cannot
+  change inside a process, so the driver query runs once. A failed query
+  returns "unknown" without pinning it, so the next call retries.
 
 ## Parity
 
@@ -27,7 +30,7 @@ through `_device_label`.
 - The bench re-asserts identical tile pairs every rep, including one
   mid-run cache rewrite.
 
-## ABBA (200 calls/rep, 9 reps, Jarvis llvmpipe host)
+## ABBA (200 calls/rep, 9 reps, x86 Linux host, software Vulkan)
 
 | arm                  | median per call |
 |----------------------|-----------------|
