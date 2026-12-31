@@ -181,7 +181,7 @@ jobs:
         if: always()
         run: |
           set -euo pipefail
-          receipt="$(find "$RUNNER_TEMP"/g24 -name result.json -type f 2>/dev/null | head -n 1)"
+          receipt="$(find "$RUNNER_TEMP"/g24 -name result.json -type f 2>/dev/null | head -n 1 || true)"
           if [ -z "$receipt" ]; then
             echo "the leg produced no receipt to gate" >&2
             exit 2

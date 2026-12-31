@@ -62,6 +62,31 @@ if [[ "${MLX_OMARCHY_CONV_RING:-0}" == 1 && "$SERIES" != "patches" ]]; then
   echo "error: conv-ring has no mlx-lm 0.32 port (experimental, off by default); unset MLX_OMARCHY_CONV_RING" >&2
   exit 6
 fi
+# Copy a file into the venv only when the destination is missing or differs.
+# A provisioned read-only venv (a runner that only verifies the series)
+# already carries identical copies and must pass without write access; a
+# missing or genuinely different file under an unwritable directory fails
+# loudly instead of falling over mid-copy.
+copy_as() { # copy_as SRC DST - DST may be renamed
+  local src="$1" dst="$2"
+  if [[ -e "$dst" ]] && cmp -s "$src" "$dst"; then
+    return 0
+  fi
+  if ! cp "$src" "$dst" 2>/dev/null; then
+    if [[ ! -w "$(dirname "$dst")" ]]; then
+      echo "error: cannot write $dst (read-only venv directory $(dirname "$dst"); the file is missing or differs from $src)" >&2
+      exit 1
+    fi
+    cp "$src" "$dst" # writable: surface the real error
+  fi
+}
+copy_into_site() {
+  local dst_dir="$1"; shift
+  local src
+  for src in "$@"; do
+    copy_as "$src" "$dst_dir/$(basename "$src")"
+  done
+}
 # A patch whose own reverse no longer matches can still be proven applied,
 # file by file:
 # - Any file NOT touched by a later patch in SERIES_PATCHES must still match
@@ -908,19 +933,19 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" && -f "$SITE/mlx_lm/models/bailing_moe_
       ! -e "$SITE/mlx_lm/models/bailing_moe_v3_vl/__init__.py" ]]; then
   LING_MODEL="$SITE/mlx_lm/models/bailing_moe_v3_vl.py"
   if [[ ! -e "$LING_MODEL" ]] || grep -q 'inclusionAI/Ling-3.3-flash (Bailing MoE V3.3)' "$LING_MODEL"; then
-    cp "$ROOT/omarchy_mlx/ling33_csa.py" "$SITE/mlx_lm/models/ling33_csa.py"
-    cp "$ROOT/omarchy_mlx/ling33-csa-license.txt" "$SITE/mlx_lm/models/ling33_csa.LICENSE"
-    cp "$ROOT/omarchy_mlx/ling33.py" "$LING_MODEL"
+    copy_as "$ROOT/omarchy_mlx/ling33_csa.py" "$SITE/mlx_lm/models/ling33_csa.py"
+    copy_as "$ROOT/omarchy_mlx/ling33-csa-license.txt" "$SITE/mlx_lm/models/ling33_csa.LICENSE"
+    copy_as "$ROOT/omarchy_mlx/ling33.py" "$LING_MODEL"
   fi
 fi
 # Keep request policies shared between the two generator APIs.
-cp "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
-   "$ROOT/scripts/omarchy_drafter.py" "$ROOT/scripts/omarchy_prefill_sdpa.py" \
-   "$SITE/mlx_lm/"
+copy_into_site "$SITE/mlx_lm" \
+  "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
+  "$ROOT/scripts/omarchy_drafter.py" "$ROOT/scripts/omarchy_prefill_sdpa.py"
 apply mlx-lm-maya.patch
 # Opt-in GPU-resident suffix corpus, using the existing single-sequence verifier.
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
-  cp "$ROOT/scripts/omarchy_suffix.py" "$SITE/mlx_lm/omarchy_suffix.py"
+  copy_into_site "$SITE/mlx_lm" "$ROOT/scripts/omarchy_suffix.py"
   apply mlx-lm-gpu-suffix.patch
 fi
 # Track K compact KV (robbiemu/sufficient-work, MIT): asymmetric K10/V6
@@ -1020,8 +1045,9 @@ apply mlx-lm-moe-expert-banks.patch
 # MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0.
 python3 "$ROOT/scripts/patch-mlx-lm-adapter-switch.py" "$VENV"
 mkdir -p "$SITE/omarchy_mlx"
-cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
-   "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
+copy_into_site "$SITE/omarchy_mlx" \
+  "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
+  "$ROOT/omarchy_mlx/prefix_kv.py"
 apply mlx-lm-cold-prefix-kv.patch
 # Both lines, after the 0.32 consumer patch has extended GenerationContext.
 apply mlx-lm-server-disconnect.patch
@@ -1029,7 +1055,14 @@ apply mlx-lm-server-disconnect.patch
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
 if ! printf 'series=%s\nmlx_lm=%s\n' "$SERIES" "${DIST_DIR#mlx_lm-}" > "$RECORD_FILE" 2>/dev/null; then
-  # Read-only venv (runner verification only): the patches above are applied
-  # or verified either way, so the missing record must not fail the run.
-  echo "note: could not write $RECORD_FILE (read-only venv); series verified without a record" >&2
+  # A missing record is only acceptable when the directory itself is not
+  # writable (a runner that only verifies the series). Anything else - a
+  # full disk, immutable bits - must fail: serve and scripts/mlx_patch_stamp.py
+  # read this record.
+  if [[ ! -w "$SITE/mlx_lm" ]]; then
+    echo "note: could not write $RECORD_FILE (read-only venv); series verified without a record" >&2
+  else
+    echo "error: could not write $RECORD_FILE although $SITE/mlx_lm is writable" >&2
+    exit 1
+  fi
 fi
