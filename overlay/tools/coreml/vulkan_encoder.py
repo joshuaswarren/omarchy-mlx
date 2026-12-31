@@ -82,6 +82,15 @@ CONST_CACHE_ENABLED = (
     os.environ.get("MLX_OMARCHY_ENCODER_CONST_CACHE", "0") not in ("0", "false", "no")
 )
 
+# Host-side rel-pos bias chain (see coreml.host_bias_chain). On by
+# default: the planner is fail-closed, so a subgraph it cannot prove
+# host-safe behaves exactly as it does with the knob off. Set
+# MLX_OMARCHY_HOST_BIAS=0 to keep the whole chain on the device path
+# -- that is the A/B arm flag for the jw16 ticket.
+HOST_BIAS_ENABLED = (
+    os.environ.get("MLX_OMARCHY_HOST_BIAS", "1") not in ("0", "false", "no")
+)
+
 STMT = re.compile(
     r"^\s*(?P<type>tensor<[^>]*>|string|int32|bool|fp16|fp32)\s+"
     r"(?P<name>[A-Za-z_][A-Za-z0-9_@]*)\s*=\s*"
@@ -132,6 +141,12 @@ from coreml.vulkan_kernels import (
     _pw,
     _sigmoid_kernel,
 )
+from coreml.host_bias_chain import (
+    apply_host as _apply_host_stmt,
+    plan_bias_chain,
+)
+
+
 class EncoderRunError(RuntimeError):
     """The run cannot continue; the reason is named."""
 
@@ -252,6 +267,21 @@ RESIDENT_BUNDLES = (
 WHOLE_ENCODER_OP = "whole-encoder"
 
 
+def _check_whole_encoder_target(compiler) -> None:
+    if not isinstance(compiler, dict) or compiler.get("target") != "h13":
+        return
+    try:
+        compatible = Path("/proc/device-tree/compatible").read_bytes().split(b"\0")
+    except OSError:
+        return  # The worker still validates the bundle on hosts without a readable DT.
+    m2 = {b"apple,t8112", b"apple,t6020", b"apple,t6021", b"apple,t6022"}
+    if m2.intersection(compatible):
+        raise EncoderRunError(
+            "The selected Parakeet encoder targets H13 (M1). This M2 requires "
+            "an H14 encoder bundle; updating libane alone cannot run H13 programs."
+        )
+
+
 def _manifest_operation(manifest_path: Path) -> str | None:
     try:
         manifest = json.loads(manifest_path.read_text())
@@ -261,6 +291,8 @@ def _manifest_operation(manifest_path: Path) -> str | None:
     if not isinstance(programs, list) or not programs:
         return None
     op = programs[0].get("operation") if isinstance(programs[0], dict) else None
+    if op == WHOLE_ENCODER_OP:
+        _check_whole_encoder_target(manifest.get("compiler"))
     return op if isinstance(op, str) else None
 
 
@@ -288,6 +320,25 @@ def _pin_declares_whole_bundle() -> bool:
         if isinstance(bundles, dict) and "parakeet-encoder-whole" in bundles:
             return True
     return False
+
+
+def _scan_whole_bundles(roots: list[Path]) -> Path | None:
+    incompatible_error = None
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for manifest_path in sorted(root.rglob("manifest.json")):
+            try:
+                operation = _manifest_operation(manifest_path)
+            except EncoderRunError as error:
+                if incompatible_error is None:
+                    incompatible_error = error
+                continue
+            if operation == WHOLE_ENCODER_OP:
+                return manifest_path.parent
+    if incompatible_error is not None:
+        raise incompatible_error
+    return None
 
 
 def _discover_whole_bundle() -> Path | None:
@@ -320,12 +371,9 @@ def _discover_whole_bundle() -> Path | None:
         roots.append(default_cache_root())
     except Exception:
         pass
-    for root in roots:
-        if not root.is_dir():
-            continue
-        for manifest_path in sorted(root.rglob("manifest.json")):
-            if _manifest_operation(manifest_path) == WHOLE_ENCODER_OP:
-                return manifest_path.parent
+    discovered = _scan_whole_bundles(roots)
+    if discovered is not None:
+        return discovered
     # Fail loud: when the runtime pin declares the whole-encoder bundle
     # as a required asset, a missing discovery is no longer a quiet
     # fallback to the split-island path -- the installed wheel was
@@ -698,8 +746,15 @@ class AneIsland:
             in_bytes += memoryview(value).nbytes
         return payload, in_bytes, time.monotonic_ns() - marshal_started
 
-    def _pack_results(self, results: dict, outputs: dict, tag: str) -> tuple[dict, int]:
-        """Wire bytes back into mx tensors, with the byte-count check."""
+    def _pack_results(self, results: dict, outputs: dict, tag: str,
+                      host_names: frozenset = frozenset()) -> tuple[dict, int]:
+        """Wire bytes back into tensors, with the byte-count check.
+
+        An output named in ``host_names`` stays a numpy array: its only
+        consumers are host-chain statements and wire marshals, so the
+        device copy would be uploaded and drained without ever running
+        a device op on it.
+        """
         out_bytes = 0
         packed = {}
         for name, (shape, dtype_name) in outputs.items():
@@ -714,7 +769,10 @@ class AneIsland:
                 )
             out_bytes += len(raw)
             host = np.frombuffer(raw, dtype=NP_DTYPES[dtype_name], count=count)
-            packed[name] = mx.array(host).reshape(shape)
+            if name in host_names:
+                packed[name] = host.reshape(shape)
+            else:
+                packed[name] = mx.array(host).reshape(shape)
         return packed, out_bytes
 
     def _record_round(self, tag: str, bundle: str, elapsed: int, session,
@@ -746,7 +804,8 @@ class AneIsland:
         self.log.append(record)
 
     def _submit_resident(self, bundle: str, tag: str, inputs: dict, outputs: dict,
-                         keep: set | None = None) -> dict:
+                         keep: set | None = None,
+                         host_names: frozenset = frozenset()) -> dict:
         """One round inside the open batch: same bytes, no files, one session."""
         session = self._ensure_session()
         payload, in_bytes, marshal_ns = self._marshal_inputs(inputs)
@@ -766,7 +825,9 @@ class AneIsland:
             ) from error
         elapsed = time.monotonic_ns() - started
         back_started = time.monotonic_ns()
-        packed, out_bytes = self._pack_results(results, outputs, tag)
+        packed, out_bytes = self._pack_results(
+            results, outputs, tag, host_names=host_names
+        )
         back_ns = time.monotonic_ns() - back_started
         self.back_ns += back_ns
         self._record_round(
@@ -788,10 +849,12 @@ class AneIsland:
         for job in jobs:
             bundle, tag, inputs, outputs = job[:4]
             keep = job[4] if len(job) > 4 else None
+            host_names = job[5] if len(job) > 5 else frozenset()
             payload, in_bytes, marshal_ns = self._marshal_inputs(inputs)
             self.marshal_ns += marshal_ns
             marshalled.append(
-                (bundle, tag, payload, outputs, marshal_ns, in_bytes, keep)
+                (bundle, tag, payload, outputs, marshal_ns, in_bytes,
+                 keep, host_names)
             )
         started = time.monotonic_ns()
         log_base = len(getattr(session, "log", []) or [])
@@ -799,7 +862,8 @@ class AneIsland:
             results_many = session.submit_many(
                 [
                     (bundle, tag, payload, list(out_names), keep)
-                    for bundle, tag, payload, out_names, _, _, keep in marshalled
+                    for bundle, tag, payload, out_names, _, _, keep, _
+                    in marshalled
                 ]
             )
         except Exception as error:
@@ -818,14 +882,17 @@ class AneIsland:
         # sibling job.
         elapsed = time.monotonic_ns() - started
         packed_many = []
-        for position, ((bundle, tag, _, outputs, marshal_ns, in_bytes, _), results) in enumerate(
-            zip(marshalled, results_many)
-        ):
+        for position, (
+            (bundle, tag, _, outputs, marshal_ns, in_bytes, _, host_names),
+            results,
+        ) in enumerate(zip(marshalled, results_many)):
             session_log = getattr(session, "log", []) or []
             child = session_log[log_base + position] if log_base + position < len(session_log) else None
             job_elapsed = child.get("elapsed_ns", 0) if child else 0
             back_started = time.monotonic_ns()
-            packed, out_bytes = self._pack_results(results, outputs, tag)
+            packed, out_bytes = self._pack_results(
+                results, outputs, tag, host_names=host_names
+            )
             back_ns = time.monotonic_ns() - back_started
             self.back_ns += back_ns
             self._record_round(
@@ -838,15 +905,21 @@ class AneIsland:
         return packed_many
 
     def submit(self, bundle: str, tag: str, inputs: dict, outputs: dict,
-               keep: set | None = None) -> dict:
+               keep: set | None = None,
+               host_names: frozenset = frozenset()) -> dict:
         """inputs: name -> mx array or host buffer. outputs: name -> (shape, dtype name).
 
         ``keep`` names inputs whose bytes the resident may serve from
         its carry on repeat submits (pass-constant wire inputs); a
         session without the keep capability sends them inline anyway.
+        ``host_names`` names outputs that stay numpy arrays (their only
+        consumers read host bytes); launch mode packs mx arrays.
         """
         if self._mode == "resident-batch":
-            return self._submit_resident(bundle, tag, inputs, outputs, keep=keep)
+            return self._submit_resident(
+                bundle, tag, inputs, outputs, keep=keep,
+                host_names=host_names,
+            )
         return self._submit_launch(self.bundles / bundle, tag, inputs, outputs)
 
     def submit_many(self, jobs: list) -> list:
@@ -856,6 +929,8 @@ class AneIsland:
         launch mode has no session to pipeline under and runs the jobs
         serially on the same code path as submit(). A job tuple may
         carry a fifth element: the keep input-name set submit() takes.
+        A sixth element carries the host output-name set _pack_results
+        takes; launch mode ignores it.
         """
         if self._mode == "resident-batch":
             return self._submit_resident_many(jobs)
@@ -1028,6 +1103,15 @@ class EncoderRunner:
         # island-B's constant inputs: a keep frame reuses them only
         # while the marshalled object is the one last sent.
         self._island_b_carry: dict[str, np.ndarray] = {}
+        # Host-side rel-pos bias chain: the pad/reshape/slice/mul
+        # statements between island A's scores and island B's select
+        # can run on numpy -- every input is already host-resident, so
+        # island B's marshal carries no device wait. Filled by
+        # _index_islands; stays empty whenever the subgraph cannot be
+        # proven host-safe, leaving the pass on the device path.
+        self._host_chain: set[int] = set()
+        self._host_roots: set[str] = set()
+        self._host_consts: set[str] = set()
         # MLX_OMARCHY_PIPE: issue-only async_eval per GPU statement so the
         # Vulkan queue stays saturated between island-boundary drains.
         # Scheduling only - same graph, same values, no host sync.
@@ -1144,6 +1228,40 @@ class EncoderRunner:
             self.island.resident_bundles.update(
                 f"island-oproj-L{layer:02d}" for layer, _ in oproj.values()
             )
+        self._index_host_bias()
+
+    def _index_host_bias(self) -> None:
+        """Plan host execution of the rel-pos bias chain.
+
+        Each island-B select's ``b`` operand is built by a short
+        pad/reshape/slice/mul chain rooted at the layer's island-A
+        ``attention_scores_*``. On the device path that chain is four
+        dispatches plus the drain that the select's marshal waits on;
+        every input is already host-resident (the wire bytes and const
+        weights), so the chain can run on numpy with identical fp16
+        semantics. plan_bias_chain is fail-closed: an op or operand it
+        cannot prove host-safe leaves the pass on the device path.
+        """
+        if not HOST_BIAS_ENABLED:
+            return
+        if self.island is None or "B" not in self.placed:
+            return
+        (
+            self._host_chain,
+            self._host_roots,
+            self._host_consts,
+        ) = plan_bias_chain(
+            self.statements,
+            [s for _, s in self.island_b.values()],
+            {s.names[0] for _, s, _ in self.island_a.values()},
+            lambda name: name in self.const_stmt,
+            self._operand_names,
+            forbidden=(
+                set(self.island_a) | set(self.island_a_partner)
+                | set(self.island_b) | set(self.island_c)
+                | set(self.island_oproj)
+            ),
+        )
 
     def _index_fusions(self) -> None:
         """Find the conv-module GLU: sigmoid(split_1) consumed by exactly one
@@ -1263,7 +1381,13 @@ class EncoderRunner:
         token = token.strip()
         self.ensure(token)
         if token in self.values:
-            return self.values[token]
+            value = self.values[token]
+            if not isinstance(value, mx.array):
+                # A host-produced value read by a device consumer:
+                # promote once so handlers keep seeing mx dtypes.
+                value = mx.array(value)
+                self.values[token] = value
+            return value
         if token in self.meta:
             value = self.meta[token]
             return mx.array(value)
@@ -1352,6 +1476,97 @@ class EncoderRunner:
             # Scalar weights are also pad values / multipliers read as metadata.
             self.meta[name] = float(host[0]) if np_dtype != np.int32 else int(host[0])
 
+    def _host_eval_const(self, stmt: Statement) -> None:
+        """_eval_const without the device copy.
+
+        Every reader of this const is a host-chain statement or an
+        island wire marshal, both of which read host bytes directly --
+        the mx.array would be dead weight.
+        """
+        name = stmt.names[0]
+        dtype_name, shape = stmt.dtype, stmt.shape
+        value_text = stmt.const_kwargs["val"]
+        if dtype_name == "string":
+            self.meta[name] = re.search(r'"([^"]*)"', value_text).group(1)
+        else:
+            blob = BLOBFILE.search(value_text)
+            if blob is None:
+                inner = value_text[value_text.index("(") + 1 : value_text.rindex(")")]
+                payload = inner.strip("[] ")
+                if dtype_name == "bool":
+                    parsed = [item.strip() == "true" for item in payload.split(",")]
+                elif dtype_name == "int32":
+                    parsed = [int(item) for item in payload.split(",")]
+                else:
+                    parsed = [float(item) for item in payload.split(",")]
+                self.meta[name] = parsed if shape else parsed[0]
+                self.values[name] = np.array(
+                    parsed, dtype=NP_DTYPES[dtype_name]
+                ).reshape(shape)
+            else:
+                count = 1
+                for dim in shape:
+                    count *= dim
+                np_dtype = NP_DTYPES[dtype_name]
+                raw = self.blobs.read_bytes(
+                    blob.group("path"), int(blob.group("offset")),
+                    count * np_dtype.itemsize,
+                )
+                host = np.frombuffer(raw, dtype=np_dtype, count=count)
+                if shape:
+                    self.const_src[name] = (
+                        blob.group("path"),
+                        int(blob.group("offset")),
+                        tuple(shape),
+                        dtype_name,
+                    )
+                    self.values[name] = host.reshape(shape)
+                else:
+                    self.meta[name] = (
+                        float(host[0]) if np_dtype != np.int32 else int(host[0])
+                    )
+        if not self._const_cache:
+            return
+        if name in self.values:
+            self.const_values[name] = self.values[name]
+        if name in self.meta:
+            self.const_meta[name] = self.meta[name]
+
+    def _host_resolve(self, name: str) -> np.ndarray:
+        """A host-chain operand as a numpy value, no device touch.
+
+        Consts come from meta or the blob slice; chain results are the
+        numpy values _execute stored; an island root arrives as the
+        np.ndarray _pack_results left it. A device-resident tensor that
+        somehow lands here drains once -- plan_bias_chain proves the
+        marked chains never reach that branch.
+        """
+        name = name.strip()
+        if name in self.meta:
+            return np.asarray(self.meta[name])
+        if name in self.values:
+            value = self.values[name]
+            return (
+                value
+                if isinstance(value, np.ndarray)
+                else np.asarray(value)
+            )
+        if name in self.const_src:
+            return self._wire_input(name)
+        self.ensure(name)
+        if name in self.meta:
+            return np.asarray(self.meta[name])
+        if name in self.values:
+            value = self.values[name]
+            return (
+                value
+                if isinstance(value, np.ndarray)
+                else np.asarray(value)
+            )
+        if name in self.const_src:
+            return self._wire_input(name)
+        raise EncoderRunError(f"unresolvable host operand {name!r}")
+
     # --------------------------------------------------------------- dispatch
 
     def _pipe(self, *values, op: str = "") -> None:
@@ -1377,7 +1592,10 @@ class EncoderRunner:
             return
         stmt.done = True
         if stmt.op == "const":
-            self.eval_const(stmt)
+            if stmt.names[0] in self._host_consts:
+                self._host_eval_const(stmt)
+            else:
+                self.eval_const(stmt)
             self.executed += 1
             return
 
@@ -1392,6 +1610,13 @@ class EncoderRunner:
             return
         if "O" in self.placed and stmt.index in self.island_oproj:
             self._run_island_oproj(stmt)
+            return
+        if stmt.index in self._host_chain:
+            self.values[stmt.names[0]] = _apply_host_stmt(
+                stmt, self._host_resolve, self.ints, self.bools,
+                self.scalar, operand_names=self._operand_names,
+            )
+            self.executed += 1
             return
         if (
             "A" in self.placed
@@ -1468,7 +1693,16 @@ class EncoderRunner:
         self.ensure(name)
         src = self.const_src.get(name)
         if src is None:
-            value = self.tensor(name)
+            value = self.values.get(name)
+            if value is None:
+                value = self.tensor(name)
+            if isinstance(value, np.ndarray):
+                # Host-chain result: already the bytes the wire wants,
+                # so it crosses without a device round trip.
+                return (
+                    np.ascontiguousarray(np.swapaxes(value, -1, -2))
+                    if transpose_last else value
+                )
             return mx.swapaxes(value, -1, -2) if transpose_last else value
         path, offset, shape, dtype_name = src
         np_dtype = NP_DTYPES[dtype_name]
@@ -1495,21 +1729,24 @@ class EncoderRunner:
         broadcast + drain pairs for bytes that never change. They are
         built once here and reused; matrix_bd keeps whatever its
         producer says (blob bytes for a const, the device tensor for a
-        computed bias).
+        computed bias, the numpy result of a host-run bias chain).
         """
         fill_name = sel_stmt.kwargs["a"]
         cond_name = sel_stmt.kwargs["cond"]
-        fill = self.tensor(fill_name)
-        cond = self.tensor(cond_name)
+        # fill/cond are pass-constant blobs; resolving them on the host
+        # skips an mx.array upload plus the np.asarray drain the shape
+        # and census checks would pay anyway.
+        fill = self._host_resolve(fill_name)
+        cond = self._host_resolve(cond_name)
         matrix_name = sel_stmt.kwargs["b"]
-        matrix_bd = self.tensor(matrix_name)
+        matrix_bd = self._host_resolve(matrix_name)
         if fill.shape != ():
             raise EncoderRunError(f"layer {layer} select fill is {fill.shape}, want scalar")
         if tuple(cond.shape) != (1, 1, 375, 375):
             raise EncoderRunError(f"layer {layer} select cond is {tuple(cond.shape)}")
         if tuple(matrix_bd.shape) != ISLAND_B_SHAPE:
             raise EncoderRunError(f"layer {layer} select b is {tuple(matrix_bd.shape)}")
-        if cond.dtype != mx.bool_:
+        if cond.dtype != np.bool_:
             raise EncoderRunError(f"layer {layer} select cond dtype {cond.dtype}")
         cond_wire = self._host_wires.get(cond_name)
         if cond_wire is None:
@@ -1582,6 +1819,16 @@ class EncoderRunner:
                     "attention_scores_1": (scores_stmt.shape, "fp16"),
                     "matmul_0": (content_stmt.shape, "fp16"),
                 },
+                None,
+                # A scores output whose bias chain runs on the host
+                # packs as numpy -- its only readers are the host
+                # chain's pad/reshape/slice/mul ops, so the mx.array
+                # would ride the device for nothing.
+                frozenset(
+                    {"attention_scores_1"}
+                    if scores_stmt.names[0] in self._host_roots
+                    else ()
+                ),
             )
         ]
         results = self.island.submit_many(jobs)
@@ -2245,7 +2492,7 @@ class EncoderRunner:
         missing = set(wanted) - keep.keys()
         if missing:
             raise EncoderRunError(f"never produced {sorted(missing)}")
-        mx.eval(list(keep.values()))
+        mx.eval([v for v in keep.values() if isinstance(v, mx.array)])
         if os.environ.get("ANE_OP_WALL"):
             total = sum(self.op_wall_ns.values()) / 1e6
             print(f"op_wall_ms total={total:.0f}", flush=True)

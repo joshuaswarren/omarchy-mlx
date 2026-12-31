@@ -321,7 +321,9 @@ std::optional<Translation> translate_cbq(
               << (atomic ? "atomic<" : "") << p.type << (atomic ? ">" : "")
               << "* " << a.name << " [[buffer(" << i << ")]],\n";
     if (p.type == "int8_t" || p.type == "uint8_t") {
-      // The logical device does not enable storageBuffer8BitAccess.
+      // storageBuffer8BitAccess is optional in Vulkan: one translation
+      // serves every device, so 8-bit buffers stay packed into uint words
+      // and the kernel's own offsets carry the byte packing.
       glsl << buffer_declaration({"uint", p.name, p.binding, false, false, false}, out);
     } else {
       glsl << buffer_declaration(p, out);

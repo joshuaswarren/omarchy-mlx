@@ -122,6 +122,8 @@ std::vector<size_t> device_order(const std::vector<VkPhysicalDeviceType>& types)
 // mlx-omarchy-info and stored in hardware receipts.
 struct CapabilityReport {
   std::string device_name;
+  // Same PCI address as mlx-omarchy-info --list-devices, when exposed.
+  std::string pci_bus;
   std::string driver_name;
   std::string driver_info;
   std::string driver_sha;
@@ -158,6 +160,11 @@ struct CapabilityReport {
   bool shader_int8{false};
   bool shader_int16{false};
   bool shader_int64{false};
+  // VkPhysicalDeviceVulkan12Features int64-atomic pair (Vulkan 1.2 core,
+  // no extension): Metal's atomic_ulong lowers to SPIR-V Int64Atomics,
+  // whose storage-buffer and workgroup uses each need their own bit.
+  bool shader_buffer_int64_atomics{false};
+  bool shader_shared_int64_atomics{false};
   bool storage_buffer_16bit_access{false};
   // VkPhysicalDeviceVulkan12Features::storageBuffer8BitAccess and the
   // Vulkan 1.1 variable-pointer pair: shipped m2v AOT modules declare
@@ -166,6 +173,13 @@ struct CapabilityReport {
   bool storage_buffer_8bit_access{false};
   bool variable_pointers{false};
   bool variable_pointers_storage_buffer{false};
+  // VkPhysicalDeviceFeatures::sparseBinding together with the
+  // sparse-capable queue family the texture pages bind on (sparse_bind.h):
+  // the logical device enables sparseBinding only when both hold, so this
+  // reports the enable pair, not the raw feature bit (#2763). Page binding
+  // has no SPIR-V capability; the shader-visible sparse texture rows in
+  // m2v_route.cpp are SparseResidency and MinLod.
+  bool sparse_binding{false};
   // True when the device exposes VK_EXT_shader_atomic_float with the
   // shaderBufferFloat32AtomicAdd feature: measured true on llvmpipe;
   // the M1 G13G B1 Honeykrisp does not advertise the extension at all
@@ -174,6 +188,9 @@ struct CapabilityReport {
   // scatter Sum hardware-atomicAdd kernels and the FCAS
   // compare-exchange twins.
   bool shader_atomic_float_add{false};
+  // Same extension, shaderSharedFloat32AtomicAdd: Metal's threadgroup
+  // atomic<float> lowers to a workgroup-storage atomic needing this bit.
+  bool shader_shared_float32_atomic_add{false};
   // True when VK_KHR_cooperative_matrix is present, the cooperativeMatrix
   // feature is on, and the device lists an 8x8x8 all-fp32 subgroup shape.
   // Honeykrisp advertises this behind AGX_SIMDMAT; llvmpipe does not.
