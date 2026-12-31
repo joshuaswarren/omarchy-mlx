@@ -4,7 +4,7 @@ History of the first receipt. Its `lean-proof-receipt.json` and
 `lake-build.log` were removed the same day, after `overlay/mlx/backend/omarchy/device.h`
 moved in #3131 and made every recorded kernel digest stale; exactly one live
 receipt may exist, and the live one is in
-[`../2026-12-30-lean-proof-receipts-c/`](../2026-12-30-lean-proof-receipts-c/README.md).
+[`../2026-12-31-lean-proof-receipts-b/`](../2026-12-31-lean-proof-receipts-b/README.md).
 The text below describes the receipt as written.
 
 Tooling receipt, no runtime change and no speed claim. This directory held

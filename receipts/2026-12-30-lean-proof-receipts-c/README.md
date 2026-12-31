@@ -4,7 +4,7 @@ History of the third receipt. Its `lean-proof-receipt.json` and
 `lake-build.log` were removed on 2026-12-31 after PR #3054 changed
 `overlay/mlx/backend/omarchy/primitives.cpp` and made the recorded digest
 stale; exactly one live receipt may exist, and the live one is in
-[`../2026-12-31-lean-proof-receipts/`](../2026-12-31-lean-proof-receipts/README.md).
+[`../2026-12-31-lean-proof-receipts-b/`](../2026-12-31-lean-proof-receipts-b/README.md).
 The text below describes the receipt as written.
 
 Tooling receipt, no runtime change and no speed claim. The second receipt went
