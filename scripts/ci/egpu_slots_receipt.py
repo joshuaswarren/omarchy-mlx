@@ -425,11 +425,13 @@ def summarize(receipt):
                 "shared_prefix_tokens": median(m["cached_tokens"] for m in measured),
                 "compute_dispatches": [m["compute_dispatches"] for m in measured],
                 "peak_c": max(s["c"] for s in inside),
-                "peak_fan_rpm": max(fan_inside) if fan_inside else None,
                 "temperature_samples": len(inside),
                 "wall_s": (end_ns - start_ns) / 1e9,
             }
         )
+        if receipt["schema"] == SCHEMA:
+            # A v1 summary has no fan field, and report() compares it for equality.
+            rows[-1]["peak_fan_rpm"] = max(fan_inside) if fan_inside else None
     baseline = rows[0]["aggregate_tok_s"]
     for row in rows:
         row["scaling_vs_first_level"] = row["aggregate_tok_s"] / baseline
