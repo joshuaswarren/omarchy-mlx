@@ -53,9 +53,10 @@ require_env() {
     echo "g24 leg: LEG_PYTHON is not an executable interpreter: $LEG_PYTHON" >&2
     exit 4
   }
-  # The parent-site .pth and the wheel build both derive paths from this, so
-  # resolve it once here and keep it absolute.
-  LEG_PYTHON="$(readlink -f "$LEG_PYTHON")"
+  # Do NOT resolve LEG_PYTHON through symlinks (run 53003156081): the serving
+  # venv's bin/python is a symlink to the base interpreter, and only the
+  # invoked path makes Python pick up the venv's pyvenv.cfg and site-packages.
+  # readlink -f turned it into the bare system python, which imports no mlx.
 }
 
 run_benchmark() { # interpreter cycles tokens

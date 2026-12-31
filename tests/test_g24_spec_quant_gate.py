@@ -218,6 +218,12 @@ def test_build_phase_owns_the_stq_refusal_and_runs_before_the_lock():
     assert 'hasattr(mx.fast, "stq_decode")' in leg
     assert 'require_stq_decode "$VENV/bin/python"' in leg
     assert "git rev-parse HEAD" in leg, "the run log must carry the mlx source commit SHA"
+    # run 53003156081: the serving venv's bin/python is a symlink to the base
+    # interpreter; resolving it (readlink -f) selected the bare system python,
+    # which imports no mlx. The invoked path must be kept verbatim.
+    assert "readlink" not in leg, \
+        "LEG_PYTHON must not be resolved through symlinks; only the invoked " \
+        "path selects the serving venv's pyvenv.cfg/site-packages"
     for step in steps:
         run = step.get("run") or ""
         assert "hasattr(mx.fast" not in run, (
