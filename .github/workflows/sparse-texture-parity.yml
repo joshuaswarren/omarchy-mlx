@@ -5,7 +5,9 @@ name: Sparse texture parity
 #
 #   metal     Hosted Apple Silicon macOS. Produces the baseline.
 #   build     Hosted ARM Linux. Compiles the suite, so the lab machine only
-#             runs it, and checks that the gate refuses a software device.
+#             runs it.
+#   software-control  Hosted. The gate must refuse the same suite on software
+#             Vulkan because of its device, not its texels.
 #   hardware  Self-hosted M1 Max on Linux. Runs the suite in two processes and
 #             grades both against the baseline. Runs from main only.
 
@@ -53,7 +55,6 @@ jobs:
           if-no-files-found: error
 
   build:
-    needs: metal
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
@@ -95,11 +96,7 @@ jobs:
           cd "$RUNNER_TEMP/suite"
           sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" .
-      - uses: actions/download-artifact@v4
-        with:
-          name: sparse-texture-metal
-          path: ${{ runner.temp }}/metal
-      - name: Run on software Vulkan and require the gate to refuse it
+      - name: Run the suite on software Vulkan
         env:
           MLX_OMARCHY_ALLOW_NON_APPLE: '1'
         run: |
@@ -108,27 +105,48 @@ jobs:
           [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
           export VK_DRIVER_FILES="${icds[0]}"
           "$RUNNER_TEMP/suite/omarchy_sparse_texture_parity" "$RUNNER_TEMP/software"
-          if python3 scripts/ci/sparse_texture_parity.py --metal "$RUNNER_TEMP/metal" \
-              --vulkan "$RUNNER_TEMP/software" 2> "$RUNNER_TEMP/refusal"; then
-            echo 'The gate accepted a software device' >&2
-            exit 1
-          fi
-          cat "$RUNNER_TEMP/refusal"
-          grep -q 'is not an Apple GPU' "$RUNNER_TEMP/refusal"
-          if grep -E 'texels|differs' "$RUNNER_TEMP/refusal"; then
-            echo 'Software Vulkan stored different texels than Metal' >&2
-            exit 1
-          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: software-vulkan
+          path: ${{ runner.temp }}/software/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: sparse-texture-suite
           path: ${{ runner.temp }}/suite/
           if-no-files-found: error
 
+  software-control:
+    needs: [metal, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/pages
+      - name: Require the gate to refuse a software device with matching texels
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/pages"
+          if python3 "$GITHUB_WORKSPACE/scripts/ci/sparse_texture_parity.py" \
+              --metal sparse-texture-metal --vulkan software-vulkan 2> refusal; then
+            echo 'The gate accepted a software device' >&2
+            exit 1
+          fi
+          cat refusal
+          grep -q 'is not an Apple GPU' refusal
+          if grep -E 'texels|differs' refusal; then
+            echo 'Software Vulkan stored different texels than Metal' >&2
+            exit 1
+          fi
+
   hardware:
     # Never run PR code on the lab machine.
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: [metal, build]
+    needs: [metal, build, software-control]
     runs-on: [self-hosted, Linux, ARM64, omarchy-egpu-pool]
     timeout-minutes: 10
     concurrency:
