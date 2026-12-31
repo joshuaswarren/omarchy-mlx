@@ -216,6 +216,56 @@ merged = layer.merge(state)
 assert merged.keys[0, 0, :3, :].sum().item() == 12
 ''', site)
 
+def test_packed_prefill_growth_and_trim(tmp_path):
+    mlx_lm_dir = _patched_mlx_lm(tmp_path, "0.32.0")
+    _run_patched("""
+import os
+import pathlib
+import sys
+sys.path.insert(0, str(pathlib.Path(sys.argv[1]).parent))
+import mlx.core as mx
+from mlx_lm.models.cache import QuantizedKVCache
+
+
+def run(bits, fast):
+    os.environ["MLX_OMARCHY_PACKED_KV_GROWTH"] = "1" if fast else "0"
+    c = QuantizedKVCache(group_size=64, bits=bits)
+    growths = 0
+    x = (mx.arange(64 * 64, dtype=mx.float32) % 127).reshape(1, 1, 64, 64)
+    for i in range(512):
+        before = c.keys[0].shape[-2] if c.keys is not None else 0
+        k, v = c.update_and_fetch(x + (i % 13), x - (i % 11))
+        mx.eval(c.state)
+        after = c.keys[0].shape[-2]
+        growths += before != after
+        assert 0 <= after - c.offset < 2048
+        assert k[0].shape[-2] == v[0].shape[-2] == c.offset
+    assert c.offset == 32768
+    # Keep each visible plane before altering the cache.
+    prompt = tuple(mx.array(p) for p in (*k, *v))
+    # Restored caches have no allocator metadata beyond the packed state.
+    c = QuantizedKVCache.from_state(c.state)
+    assert c.trim(1024) == 1024
+    for _ in range(1537):
+        before = c.keys[0].shape[-2]
+        end = c.offset
+        k, v = c.update_and_fetch(x[..., :1, :], -x[..., :1, :])
+        mx.eval(c.state)
+        if c.keys[0].shape[-2] != before:
+            assert c.keys[0].shape[-2] == end + c.step
+    assert c.offset == 33281
+    return growths, (*prompt, *k, *v)
+
+
+for bits in (4, 8):
+    stock_growths, stock = run(bits, False)
+    new_growths, new = run(bits, True)
+    assert stock_growths == 128
+    assert new_growths <= 32, new_growths
+    assert all(mx.array_equal(a, b).item() for a, b in zip(stock, new))
+""", mlx_lm_dir)
+
+
 
 @pytest.mark.parametrize("version", VERSIONS)
 def test_vendored_qwen4_loop_commits_only_the_first_pass(tmp_path, version):

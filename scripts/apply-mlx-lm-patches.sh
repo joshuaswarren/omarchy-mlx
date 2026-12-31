@@ -185,6 +185,7 @@ SERIES_PATCHES=(
   mlx-lm-request-admission.patch
   mlx-lm-moe-mixed-experts.patch
   mlx-lm-mixed-decode.patch
+  mlx-lm-packed-kv-growth.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
   mlx-lm-moe-expert-banks.patch
@@ -978,6 +979,8 @@ fi
 # by parameter-views, which must stay the last apply.
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-sealkv-prokv.patch
+  # Optional bounded growth for stock Q4/Q8 prefill backing.
+  apply mlx-lm-packed-kv-growth.patch
 else
   echo "sealkv-prokv: 0.32 series only; skipped on $SERIES"
 fi
