@@ -421,7 +421,8 @@ def test_acoustic_analyzer_reduces_a_sine_to_its_a_weighted_level(tmp_path):
     # The gate recomputes the same number from the series alone.
     recomputed = gate.window_laeq_from_series(out["series_1hz"], int(1e9), int(3e9), 0)
     assert abs(recomputed - out["windows"]["load"]["laeq_afs_db"]) <= 0.01
-    assert out["bands"]["window"] == "load" or out["bands"] is not None
+    assert out["bands"] is None  # no band window requested, no band table
+    assert len(out["series_1hz"]) == seconds  # one 1 Hz frame per complete second
 
 
 def test_bound_port_comes_from_the_servers_own_report(tmp_path):
