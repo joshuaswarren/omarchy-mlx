@@ -350,6 +350,11 @@ Every slot sends the same system prompt (the agent rules and tool schema in
 private task tail. The server serves the shared prefix from its prompt cache
 and decodes the private tails in one batch.
 
+Unset `__EGL_VENDOR_LIBRARY_FILENAMES` first: jw16's `/etc/environment` pins it to the
+Mesa EGL vendor, and under that pin the NVIDIA ICD loads but refuses `vkCreateInstance`
+(the loader reports `VK_ERROR_INCOMPATIBLE_DRIVER` as if no driver were installed). Both
+benchmarks refuse to start while it is set.
+
 The host requirements are those of the per-card benchmark above: Python 3.11+,
 a release `mlx-omarchy` wheel with device pinning and `mlx-omarchy-info`,
 MLX-LM, and a local quantized snapshot that fits on the card. The first

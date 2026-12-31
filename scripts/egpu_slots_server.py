@@ -3,9 +3,11 @@
 
 The device pin (`MLX_OMARCHY_DEVICE_INDEX`), the foreign ICD switch and
 `VK_DRIVER_FILES` are inherited from the environment and must be set before
-this process imports mlx. The upstream parser is kept whole: only `run` is
-routed through a handler that adds two read-only routes beside the upstream
-ones, so the wire contract a slot sees is the pinned server's own.
+this process imports mlx. The upstream parser is kept whole: the HTTP seam
+(`_run_http_server`, which 0.31.3's `run()` calls without forwarding its own
+`server_class`/`handler_class`) is routed through a handler that adds two
+read-only routes beside the upstream ones, so the wire contract a slot sees is
+the pinned server's own.
 
 - `GET /g29/trace` returns this process's `MlxOmarchyTraceSnapshot` by field
   name (overlay/mlx/backend/omarchy/trace.h), read through the same C ABI
@@ -133,25 +135,43 @@ def server_argv(args):
 
 
 def check_upstream(module):
-    """Refuse before the model loads if the pinned server's seams have moved."""
+    """Refuse before the model loads if the pinned server's seams have moved.
+
+    0.31.3's `run()` accepts `server_class`/`handler_class` but calls
+    `_run_http_server(host, port, response_generator)` without forwarding either. The
+    classes are installed at `_run_http_server`, so that is the seam checked here; checking
+    `run()`'s signature alone passed while the slot server and probes were never installed.
+    """
     import mlx_lm
 
     if mlx_lm.__version__ != MLX_LM_PIN:
         raise SystemExit(f"mlx-lm {MLX_LM_PIN} is pinned; found {mlx_lm.__version__}")
-    parameters = inspect.signature(module.run).parameters
+    missing = [name for name in ("run", "_run_http_server", "APIHandler", "main") if not callable(getattr(module, name, None))]
+    if missing:
+        raise SystemExit(f"mlx_lm.server lacks a callable {missing}; the pin moved")
+    parameters = inspect.signature(module._run_http_server).parameters
     missing = [name for name in ("server_class", "handler_class") if name not in parameters]
-    if missing or not callable(getattr(module, "APIHandler", None)) or not callable(getattr(module, "main", None)):
-        raise SystemExit(f"mlx_lm.server.run/APIHandler/main lack {missing or 'a callable'}; the pin moved")
+    if missing:
+        raise SystemExit(f"mlx_lm.server._run_http_server lacks {missing}; the pin moved")
 
 
 def serve(args, module):
-    """Run the upstream `main()` with `run` routed through the probe handler."""
+    """Run the upstream `main()` with the HTTP seam routed through the probe handler."""
     handler = probe_handler_class(module.APIHandler)
+    upstream_http = module._run_http_server
     upstream_run = module.run
 
-    def run(host, port, model_provider):
-        upstream_run(host, port, model_provider, server_class=SlotServer, handler_class=handler)
+    def run_http_server(host, port, response_generator, *rest, **kwargs):
+        # 0.31.3's run() drops its own classes here; install ours unless a pin that forwards
+        # them already chose (the same classes, through `run` below).
+        kwargs.setdefault("server_class", SlotServer)
+        kwargs.setdefault("handler_class", handler)
+        return upstream_http(host, port, response_generator, *rest, **kwargs)
 
+    def run(host, port, model_provider):
+        return upstream_run(host, port, model_provider, server_class=SlotServer, handler_class=handler)
+
+    module._run_http_server = run_http_server
     module.run = run
     sys.argv = server_argv(args)
     module.main()

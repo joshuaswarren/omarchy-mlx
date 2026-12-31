@@ -69,6 +69,10 @@ class FakeServer:
                     return
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 tokens = server.tokens
+                # Faithful to the pinned server: a `model` other than its registry key is a path to load.
+                if body.get("model", "default_model") != "default_model":
+                    self.json({"error": "Cannot find an appropriate cached snapshot folder"}, 404)
+                    return
                 assert body["stream"] is True and body["stream_options"]["include_usage"] is True
                 assert body["messages"][0] == {"role": "system", "content": gate.PREFIX}
                 tail = body["messages"][1]["content"]
@@ -304,6 +308,11 @@ def test_environment_guard_requires_the_pin_and_refuses_pollution():
         RuntimeError, match="unset MLX_OMARCHY_DEVICE_INDEX"
     ):
         bench.check_environment()
+    # jw16's /etc/environment pins the Mesa EGL vendor; under it the NVIDIA ICD refuses vkCreateInstance.
+    with patch.dict(
+        os.environ, {**clean, "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json"}, clear=True
+    ), pytest.raises(RuntimeError, match="unset __EGL_VENDOR_LIBRARY_FILENAMES"):
+        bench.check_environment()
     with patch.dict(os.environ, {**clean, "MLX_OMARCHY_CAPS_SIM": "m1"}, clear=True), pytest.raises(SystemExit):
         bench.check_environment()
     with patch.dict(os.environ, {"MLX_OMARCHY_ALLOW_NON_APPLE": "1"}, clear=True), pytest.raises(
@@ -423,7 +432,10 @@ def pinned_module(**overrides):
     def run(host, port, model_provider, server_class=None, handler_class=None):
         return None
 
-    module = types.SimpleNamespace(APIHandler=StubBase, run=run, main=lambda: None)
+    def _run_http_server(host, port, response_generator, server_class=None, handler_class=None, **kwargs):
+        return None
+
+    module = types.SimpleNamespace(APIHandler=StubBase, run=run, _run_http_server=_run_http_server, main=lambda: None)
     module.__dict__.update(overrides)
     return module
 
@@ -444,9 +456,11 @@ def test_check_upstream_accepts_the_pinned_seams(monkeypatch):
     "version, overrides, message",
     [
         ("0.32.0", {}, "is pinned; found 0.32.0"),
-        (gate.MLX_LM_PIN, {"run": lambda host, port, model_provider: None}, "lack \\['server_class', 'handler_class'\\]"),
-        (gate.MLX_LM_PIN, {"APIHandler": None}, "lack a callable"),
-        (gate.MLX_LM_PIN, {"main": None}, "lack a callable"),
+        # run() may drop its classes (0.31.3 does); the classes are installed at _run_http_server.
+        (gate.MLX_LM_PIN, {"_run_http_server": lambda host, port, response_generator: None}, "_run_http_server lacks \\['server_class', 'handler_class'\\]"),
+        (gate.MLX_LM_PIN, {"_run_http_server": None}, "lacks a callable"),
+        (gate.MLX_LM_PIN, {"APIHandler": None}, "lacks a callable"),
+        (gate.MLX_LM_PIN, {"main": None}, "lacks a callable"),
     ],
 )
 def test_check_upstream_refuses_a_moved_pin(monkeypatch, version, overrides, message):
@@ -526,13 +540,20 @@ def test_serve_routes_the_upstream_main_through_the_probe_handler():
         module.run("127.0.0.1", 8001, "provider")
 
     def run(host, port, model_provider, server_class=None, handler_class=None):
-        seen.update(host=host, port=port, model_provider=model_provider, handler_class=handler_class, server_class=server_class)
+        # Faithful to 0.31.3: run() takes the classes, drops them, and calls _run_http_server bare.
+        seen["run_classes"] = (server_class, handler_class)
+        module._run_http_server(host, port, "provider")
 
-    module = types.SimpleNamespace(APIHandler=StubBase, run=run, main=main)
+    def _run_http_server(host, port, response_generator, server_class=None, handler_class=None, **kwargs):
+        seen.update(host=host, port=port, handler_class=handler_class, server_class=server_class)
+
+    module = types.SimpleNamespace(APIHandler=StubBase, run=run, _run_http_server=_run_http_server, main=main)
     with patch.object(sys, "argv", ["ignored"]):
         launcher.serve(launcher.parse_args(["--model", "/m", "--port", "8001"]), module)
+    assert (seen["host"], seen["port"]) == ("127.0.0.1", 8001)
     assert issubclass(seen["handler_class"], StubBase)
     assert seen["server_class"] is launcher.SlotServer and seen["server_class"].request_queue_size >= 16
+    assert seen["run_classes"] == (seen["server_class"], seen["handler_class"])
     argv = seen["argv"]
     assert argv[argv.index("--model") + 1] == "/m" and argv[argv.index("--port") + 1] == "8001"
 
@@ -620,6 +641,29 @@ def test_select_cards_count_one_returns_the_first_external_card():
     two = SimpleNamespace(gpu="gpu", device_count=lambda _: 2, device_info=infos[:2].__getitem__, Device=mx.Device)
     with pytest.raises(RuntimeError, match="2 distinct external Vulkan GPU"):
         bench_egpu_pool.select_cards(two, {"devices": data["devices"][:2]}, count=2)
+
+
+def test_pin_device_exports_the_selected_cards_backend_index():
+    # A real Card from select_cards: the index lives on card.device, not on the Card itself.
+    mx, data, _ = inventory()
+    (card,) = bench_egpu_pool.select_cards(mx, data, count=1)
+    with patch.dict(os.environ, {}, clear=True):
+        assert bench.pin_device(card) == 1 and os.environ[bench.DEVICE_INDEX_ENV] == "1"
+
+
+def test_reopen_smoke_reopens_the_card_in_a_fresh_pinned_process():
+    # A real Card from select_cards: the probe runs under the inherited pin and must name the card.
+    mx, data, _ = inventory()
+    (card,) = bench_egpu_pool.select_cards(mx, data, count=1)
+    ok = f"buffer round trip: OK {card.device.name} {card.bus}"
+    with patch.object(bench, "command", return_value=ok) as command:
+        assert bench.reopen_smoke(card) == ok
+    args = command.call_args.args
+    assert args[:3] == (sys.executable, "-c", bench.REOPEN_PROBE) and args[3:] == (card.device.name, card.bus)
+    assert "mx.set_default_device(mx.gpu)" in bench.REOPEN_PROBE and "np.array_equal" in bench.REOPEN_PROBE
+    for bad in ("buffer round trip: MISMATCH Test GPU 0000:01:00.0", f"buffer round trip: OK other card {card.bus}"):
+        with patch.object(bench, "command", return_value=bad), pytest.raises(RuntimeError, match="GPU reopen failed"):
+            bench.reopen_smoke(card)
 
 
 def test_server_log_tail_reads_the_end_and_survives_a_missing_file(tmp_path):
