@@ -17899,7 +17899,16 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
             const bool lmb1_allow =
                 (lmb1_env == nullptr || lmb1_env[0] == '\0' ||
                  std::strcmp(lmb1_env, "0") != 0);
-            if (lm_fo && lmb1_allow) {
+            // BEY-02 MIDSB screen arm (same as the composed QuantizedMatmul
+            // site): 1024-thread lowreg R2S32 build with mid-loop
+            // scale/bias issue; env-only until the 13m1mbp ABBA reads out.
+            const char* lm_midsb_env =
+                omarchy::env_str("MLX_OMARCHY_LM_R2S32_MIDSB");
+            if (lm_fo && lmb1_allow &&
+                omarchy::qmm_lm_r2s32_midsb_want(lm_midsb_env)) {
+              vec_kernel = omarchy::ComputeKernel::
+                  QmmVecQ4WordSubgroupBF16R2S32W2FastMidsbB1;
+            } else if (lm_fo && lmb1_allow) {
               vec_kernel = omarchy::ComputeKernel::
                   QmmVecQ4WordSubgroupBF16R2S32W2FastB1;
             } else {
@@ -32865,7 +32874,16 @@ static std::pair<omarchy::ComputeKernel, uint32_t> lm_head_gemv_pick(
     const char* lmb1_env = omarchy::env_str("MLX_OMARCHY_LM_B1");
     const bool lmb1_allow = (lmb1_env == nullptr || lmb1_env[0] == '\0' ||
                              std::strcmp(lmb1_env, "0") != 0);
-    if (lm_fo && lmb1_allow) {
+    // BEY-02 MIDSB screen arm: the 1024-thread lowreg R2S32 build with
+    // mid-loop scale/bias issue. Same admission geometry as the B1 pick
+    // (batch==1, k % 512 == 0, n % 8 == 0, even w_base) — the shader's
+    // own fast-path guard covers matrix_k % 64.
+    const char* lm_midsb_env = omarchy::env_str("MLX_OMARCHY_LM_R2S32_MIDSB");
+    if (lm_fo && lmb1_allow && x_size == static_cast<size_t>(k) &&
+        omarchy::qmm_lm_r2s32_midsb_want(lm_midsb_env)) {
+      gemv_kernel =
+          omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2FastMidsbB1;
+    } else if (lm_fo && lmb1_allow) {
       gemv_kernel = omarchy::ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2FastB1;
     } else {
       gemv_kernel = lm_fo
