@@ -151,6 +151,14 @@ class GateIntegrationTest(unittest.TestCase):
         self.assertNotIn("ModuleNotFoundError", result.stderr)
         self.assertIn("coreglass-kernel-proof-receipts:", result.stdout)
 
+    def test_gate_is_not_quarantined(self):
+        """A stale receipt fails the same way every run, so it is not a flake.
+        tests/quarantine.txt would turn that failure into an xfail."""
+        muted = [line.strip() for line in
+                 (ROOT / "tests" / "quarantine.txt").read_text(encoding="utf-8").splitlines()
+                 if line.strip().startswith(f"tests/{Path(__file__).name}")]
+        self.assertEqual(muted, [], "regenerate the receipt instead of muting its gate")
+
     def test_exactly_one_live_receipt(self):
         self.assertIsNotNone(receipt_path(),
                              "zero receipts fail as missing, several as ambiguous")
