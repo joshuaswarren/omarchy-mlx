@@ -273,12 +273,33 @@ def discover(info):
     return select_cards(mx, inventory, count=1)[0]
 
 
-def reopen_smoke(info, card):
-    """Fresh process, same pin: reopen the card by backend index and check the buffer round trip."""
-    smoke = command(info, "--device", str(card.device.index), "--trace-smoke")
-    if "buffer round trip: OK" not in smoke or card.device.name not in smoke:
+# Fresh process, same pin: reopen the card through the public MLX API and compare a 64 KiB
+# pattern after a copy, then confirm the device identity. `mlx-omarchy-info --trace-smoke` does
+# the same copy but reads the host shadow of a device-local buffer without a download, so on
+# discrete cards it reports the zero-filled shadow (65274 of 65536 bytes "mismatching" on both
+# jw16 cards, 2026-12-30) while this round trip is exact on the same card in the same minute.
+REOPEN_PROBE = """
+import sys
+import numpy as np
+import mlx.core as mx
+mx.set_default_device(mx.gpu)
+info = mx.device_info(mx.default_device())
+pattern = (np.arange(1 << 16) % 251).astype(np.uint8)
+dst = mx.array(mx.array(pattern))
+mx.eval(dst)
+exact = np.array_equal(np.array(dst), pattern)
+same = info.get("device_name") == sys.argv[1] and info.get("pci_bus") == sys.argv[2]
+print("buffer round trip:", "OK" if exact and same else "MISMATCH", info.get("device_name"), info.get("pci_bus"))
+sys.exit(0 if exact and same else 1)
+"""
+
+
+def reopen_smoke(card):
+    """Fresh process, same pin: reopen the card and check a byte-exact buffer round trip."""
+    probe = command(sys.executable, "-c", REOPEN_PROBE, card.device.name, card.bus, timeout=180)
+    if "buffer round trip: OK" not in probe or card.device.name not in probe:
         raise RuntimeError("GPU reopen failed")
-    return smoke
+    return probe
 
 
 def pin_device(card):
@@ -388,7 +409,7 @@ def benchmark(model, output):
     if discover(info) != card:
         raise RuntimeError("GPU inventory changed during the run")
     device["after_c"] = card.temperature()
-    reopen_smoke(info, card)
+    reopen_smoke(card)
     device["reopen"] = True
     receipt["summary"] = gate.summarize(receipt)
     return receipt

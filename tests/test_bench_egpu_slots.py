@@ -651,18 +651,19 @@ def test_pin_device_exports_the_selected_cards_backend_index():
         assert bench.pin_device(card) == 1 and os.environ[bench.DEVICE_INDEX_ENV] == "1"
 
 
-def test_reopen_smoke_addresses_the_card_by_backend_index(tmp_path):
+def test_reopen_smoke_reopens_the_card_in_a_fresh_pinned_process():
+    # A real Card from select_cards: the probe runs under the inherited pin and must name the card.
     mx, data, _ = inventory()
     (card,) = bench_egpu_pool.select_cards(mx, data, count=1)
-    info = tmp_path / "mlx-omarchy-info"
-    with patch.object(bench, "command", return_value=f"{card.device.name}\nbuffer round trip: OK") as command:
-        assert bench.reopen_smoke(info, card)
-    assert command.call_args.args == (info, "--device", "1", "--trace-smoke")
-    with (
-        patch.object(bench, "command", return_value="buffer round trip: failed"),
-        pytest.raises(RuntimeError, match="GPU reopen failed"),
-    ):
-        bench.reopen_smoke(info, card)
+    ok = f"buffer round trip: OK {card.device.name} {card.bus}"
+    with patch.object(bench, "command", return_value=ok) as command:
+        assert bench.reopen_smoke(card) == ok
+    args = command.call_args.args
+    assert args[:3] == (sys.executable, "-c", bench.REOPEN_PROBE) and args[3:] == (card.device.name, card.bus)
+    assert "mx.set_default_device(mx.gpu)" in bench.REOPEN_PROBE and "np.array_equal" in bench.REOPEN_PROBE
+    for bad in ("buffer round trip: MISMATCH Test GPU 0000:01:00.0", f"buffer round trip: OK other card {card.bus}"):
+        with patch.object(bench, "command", return_value=bad), pytest.raises(RuntimeError, match="GPU reopen failed"):
+            bench.reopen_smoke(card)
 
 
 def test_server_log_tail_reads_the_end_and_survives_a_missing_file(tmp_path):
