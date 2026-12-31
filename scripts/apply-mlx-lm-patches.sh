@@ -22,6 +22,14 @@ if ! command -v patch >/dev/null 2>&1; then
   echo "error: patch is not installed; install it (e.g. pacman -S patch) and rerun." >&2
   exit 6
 fi
+# Earlier patches can shift an exact hunk. Do not write an intermediate
+# version to .orig or overwrite a backup the user already had. On macOS
+# patch needs -V none to suppress backups.
+if [[ "$(patch --version 2>&1)" == *"GNU patch"* ]]; then
+  no_backup=(--no-backup-if-mismatch)
+else
+  no_backup=(-V none)
+fi
 VENV="${1:?usage: apply-mlx-lm-patches.sh /path/to/venv}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Layout 1 (installed by install.sh): script and patches/ in $PREFIX.
@@ -336,7 +344,7 @@ apply() {
     # add a second def _q4_sdpa_decode_ok (#2562).
     echo "already applied: $name"
   elif (( forward_rc == 0 )); then
-    patch --directory="$SITE" --strip=1 --forward --fuzz=0 \
+    patch --directory="$SITE" --strip=1 --forward --fuzz=0 "${no_backup[@]}" \
       < "$ROOT/$SERIES/$name"
     echo "applied: $name"
   elif patch --dry-run --directory="$SITE" --strip=1 --reverse \
@@ -725,7 +733,7 @@ if [[ -d "$SITE/mlx_audio/sts/models/mossformer2_se" ]]; then
   # record is written.
   if patch --batch --forward -p1 --dry-run --fuzz=0 -d "$SITE" \
        < "$AUDIO_PATCH" >/dev/null 2>&1; then
-    patch --batch --forward -p1 --fuzz=0 -d "$SITE" < "$AUDIO_PATCH"
+    patch --batch --forward -p1 --fuzz=0 -d "$SITE" "${no_backup[@]}" < "$AUDIO_PATCH"
     echo "mlx-audio patch series: depthwise Metal gate applied"
   elif grep -q "mx.metal.is_available()" "$AUDIO_FILE" \
        && patch --batch -R -p1 --dry-run --fuzz=0 -d "$SITE" \
@@ -933,7 +941,7 @@ if [[ "$SERIES" == "patches" ]]; then
   # Undo #2578 on old installs: the qualifying B60 run used 0.32, not 0.31.3.
   legacy="$ROOT/$SERIES/mlx-lm-prefill-keep-cache-b60.patch"
   if patch --dry-run --reverse --force --fuzz=0 -p1 -d "$SITE" < "$legacy" >/dev/null 2>&1; then
-    patch --reverse --force --fuzz=0 -p1 -d "$SITE" < "$legacy"
+    patch --reverse --force --fuzz=0 -p1 -d "$SITE" "${no_backup[@]}" < "$legacy"
   fi
   apply mlx-lm-prefill-keep-cache.patch
 else
