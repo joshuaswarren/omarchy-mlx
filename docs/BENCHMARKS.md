@@ -407,7 +407,9 @@ planted-defect suite only.
 Every pull request also runs `egpu-pool-health`, part of the required `numerics spec`
 check. For each card it takes the newest `receipts/**/egpu-slots.json` and fails when the
 slot waves or temperature samples are missing, the run is over 30 days old, or the card
-reached the 85 °C pool limit of NeuralSplice's slot admission. To refresh a receipt,
+reached the 85 °C pool limit of NeuralSplice's slot admission. An unreadable or
+future-dated receipt fails too, as does one whose table does not recompute from its raw
+waves. To refresh a receipt,
 dispatch the workflow above on `main` and commit its `egpu-slots.json` under `receipts/`.
 
 ## Agent slots on a two-eGPU pool (llama.cpp)

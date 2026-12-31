@@ -33,8 +33,9 @@ name: Kernel numerics spec
 # egpu-pool-health holds the committed eGPU slot receipts to the slot
 # admission and thermal rules of NeuralSplice PR #629, checked out at its merge
 # commit. It fails every PR on which a card's slot admission or pool health
-# receipt is missing, is over 30 days old, or reports a card at the 85 C pool
-# limit (scripts/ci/egpu_pool_health_gate.py). It reads receipts only and never
+# receipt is missing, is over 30 days old, reports a card at the 85 C pool
+# limit, or is invalid: unreadable, future-dated, or not reproducible from its
+# raw waves (scripts/ci/egpu_pool_health_gate.py). It reads receipts only and never
 # touches a GPU.
 #
 # The existing ruleset on main requires two checks:
