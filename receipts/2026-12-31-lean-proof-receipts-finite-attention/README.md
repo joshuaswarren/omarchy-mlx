@@ -1,5 +1,8 @@
 # Lean 4 kernel proof receipt for the attention update
 
+> **Superseded 2026-12-31 by [the g11-merge receipt](../2026-12-31-lean-proof-receipts-g11-merge/README.md)**: the merge of main into PR #2762 moved the bytes of `encoder.h` and `allocator.cpp`, so this receipt went stale and its JSON and build log were removed. Only one receipt can be live.
+
+
 The [receipt](lean-proof-receipt.json) covers 13 source pins and four Lean
 modules at `08958546d3a12fd23a8b3e7fb70083296a0d0284`. This
 includes the [MIDSB kernel](../2026-12-31-lean-proof-receipts-d/README.md)
