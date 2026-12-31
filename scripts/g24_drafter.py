@@ -113,7 +113,7 @@ def build_label_windows(tokenizer, questions, prefix_ids):
     windows = []
     for question in questions:
         ids = (list(prefix_ids) + tokenizer.encode(question, add_special_tokens=False))
-        if len(ids) >= WINDOW:
+        if len(ids) >= WINDOW + DRAFT_WIDTH:
             windows.append(ids[:WINDOW + DRAFT_WIDTH])
     return windows
 
