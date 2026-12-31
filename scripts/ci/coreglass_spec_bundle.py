@@ -5,14 +5,16 @@
 judged against to their committed CI receipts.
 
 omarchy-mlx judges every pull request against a pinned Coreglass checkout
-(the `joshuaswarren/coreglass` step of
-.github/workflows/kernel-numerics.yml). The packs of that checkout held
-here are selected with --pack:
+(the `joshuaswarren/coreglass` steps of
+.github/workflows/kernel-numerics.yml). Two packs of that checkout are held
+here, selected with --pack:
 
-- numerics  specs/numerics.json, the numerics and rounding invariants.
+- numerics       specs/numerics.json, the numerics and rounding invariants;
+- gpu-registers  specs/gpu-registers.json, the register spill, shared
+                 memory and occupancy ceilings.
 
-When a coreglass bump deletes a pack, edits a bound or rewrites a rounding
-vector, the CI receipt committed for the pack must be
+When a coreglass bump deletes a pack, raises a ceiling, edits a bound or
+rewrites a rounding vector, the CI receipt committed for the pack must be
 refreshed in the same change, so the drift is a reviewed decision instead
 of a silent one.
 
@@ -98,7 +100,9 @@ class Pack:
 
 NUMERICS = Pack("numerics", "numerics and rounding",
                 Path("receipts/2026-12-30-g14-coreglass-numerics-spec-ci"))
-PACKS = {pack.name: pack for pack in (NUMERICS,)}
+GPU_REGISTERS = Pack("gpu-registers", "spill and occupancy ceiling",
+                     Path("receipts/2026-12-30-g14-coreglass-spill-occupancy-spec-ci"))
+PACKS = {pack.name: pack for pack in (NUMERICS, GPU_REGISTERS)}
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -399,6 +403,13 @@ DEMO_INVARIANTS = {
          "format": "f16", "mode": "nearest-even",
          "vectors": [{"input": "0x1.002p+0", "bits": "0x3c00"}]},
     ],
+    "gpu-registers": [
+        {"id": "GPU-DEMO-SPILL", "kind": "limits", "statement": "no register spills",
+         "prov": "policy", "metrics": {"spills": {"min": 0, "max": 0}}},
+        {"id": "GPU-DEMO-OCC", "kind": "occupancy",
+         "statement": "registers per thread bound the resident threads",
+         "prov": "documented", "caps": {"70": 64}},
+    ],
 }
 
 
@@ -412,9 +423,13 @@ def demo_pack(pack: Pack) -> dict:
     }
 
 
-def loosen(doc):
+def loosen(pack: Pack, doc):
     """Loosen the first invariant of a demo pack, as a silent bump would."""
-    doc["invariants"][0]["max_ulp"] = 1
+    first = doc["invariants"][0]
+    if pack is GPU_REGISTERS:
+        first["metrics"]["spills"]["max"] = 1
+    else:
+        first["max_ulp"] = 1
 
 
 def cmd_negative_control(pack: Pack) -> int:
@@ -473,7 +488,7 @@ def deleted_upstream(fixture):
 
 def edited_upstream(fixture):
     doc = copy.deepcopy(fixture.doc)
-    loosen(doc)
+    loosen(fixture.pack, doc)
     fixture.write_pack(doc)
     return fixture.problems()
 

@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: MIT
 """Offline coverage for the Coreglass spec pack receipt gate
 (scripts/ci/coreglass_spec_bundle.py): the committed receipts cannot rot
-past the suite, and every planted missing and stale case fails."""
+past the suite, and every planted missing and stale case fails. Each suite
+runs for the numerics pack and again for the spill and occupancy pack."""
 
 import copy
 import json
@@ -23,14 +24,17 @@ COREGLASS = ROOT / ".work/coreglass"
 NUMERICS = {"NUM-BIT-DETERMINISM", "NUM-ULP-ACCURACY", "NUM-ULP-BATCH", "NUM-KL-TOP-K"}
 ROUNDING = {"RND-F16-NEAREST-EVEN", "RND-F32-NEAREST-EVEN",
             "RND-BF16-LOW-BITS-CLEAR", "RND-ANE-ACCUMULATOR"}
+# The invariants that make this pack the spill and occupancy ceilings.
+SPILL = {"GPU-SPILL-APPLE", "GPU-SPILL-NVIDIA", "GPU-SPILL-AMD", "GPU-SMEM-BUDGET"}
+OCCUPANCY = {"GPU-OCC-NVIDIA", "GPU-OCC-AMD", "GPU-OCC-APPLE"}
 
 
 class WorkflowPinTests(unittest.TestCase):
     def test_the_gate_constant_is_the_workflow_pin(self):
-        # The gate pins the same commit the workflow checks out; a bump must
-        # touch both, or the pin drift goes red here.
+        # The gate pins the same commit both jobs check out; a bump must
+        # touch all three, or the pin drift goes red here.
         self.assertEqual(gate.workflow_refs(WORKFLOW.read_text(encoding="utf-8")),
-                         [gate.COREGLASS_REF])
+                         [gate.COREGLASS_REF] * 2)
 
     def test_the_parser_reads_the_checkout_step(self):
         text = gate.workflow_with() + "      - uses: actions/checkout@v4\n"
@@ -48,7 +52,7 @@ class WorkflowPinTests(unittest.TestCase):
         text = gate.workflow_with() + gate.workflow_with("e" * 40)
         self.assertEqual(gate.workflow_refs(text), [gate.COREGLASS_REF, "e" * 40])
         with tempfile_dir() as tmp:
-            problems = Fixture(gate.NUMERICS, tmp).problems(workflow=text)
+            problems = Fixture(gate.GPU_REGISTERS, tmp).problems(workflow=text)
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("e" * 40, problems[0])
 
@@ -105,6 +109,11 @@ class CommittedReceiptTests(unittest.TestCase):
         self.assertEqual(pinned.stdout, self.bundle.read_bytes())
 
 
+class SpillOccupancyCommittedReceiptTests(CommittedReceiptTests):
+    PACK = gate.GPU_REGISTERS
+    INVARIANTS = SPILL | OCCUPANCY
+
+
 class DiffLineTests(unittest.TestCase):
     def test_added_removed_and_changed_invariants_are_named(self):
         ours = gate.demo_pack(gate.NUMERICS)
@@ -149,7 +158,7 @@ class GateVerdictTests(unittest.TestCase):
 
     def test_an_edited_upstream_pack_fails_as_stale_and_names_the_invariant(self):
         doc = copy.deepcopy(self.fixture.doc)
-        gate.loosen(doc)
+        gate.loosen(self.PACK, doc)
         self.fixture.write_pack(doc)
         problems = self.fixture.problems()
         self.assertIn("stale", self.joined(problems))
@@ -235,6 +244,20 @@ class GateVerdictTests(unittest.TestCase):
         self.assertIn("absent", self.joined(problems))
 
 
+class SpillOccupancyGateVerdictTests(GateVerdictTests):
+    PACK = gate.GPU_REGISTERS
+
+    def test_the_other_pack_and_its_receipt_do_not_stand_in(self):
+        other = gate.demo_pack(gate.NUMERICS)
+        self.fixture.write_pack(other)
+        self.fixture.write_bundle()
+        self.fixture.write_receipt(gate.receipt_for(
+            gate.NUMERICS, self.fixture.pack_bytes, len(other["invariants"])))
+        text = self.joined(self.fixture.problems())
+        self.assertIn("schema must be", text)
+        self.assertIn("pack must be gpu-registers", text)
+
+
 class CliTests(unittest.TestCase):
     """The same invocations CI runs."""
 
@@ -306,6 +329,15 @@ class CliTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("not valid JSON", result.stderr)
             self.assertEqual(list(Path(out).iterdir()), [])
+
+
+class SpillOccupancyCliTests(CliTests):
+    PACK = gate.GPU_REGISTERS
+
+    def test_an_unknown_pack_is_a_usage_error(self):
+        result = subprocess.run([sys.executable, str(GATE), "check", "--pack", "nope"],
+                                check=False, capture_output=True, cwd=ROOT)
+        self.assertEqual(result.returncode, 2)
 
 
 def tempfile_dir():
