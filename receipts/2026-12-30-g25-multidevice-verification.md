@@ -84,9 +84,10 @@ Transcripts and host probes are archived with SHA256SUMS under
    header-only plan plus software checks.
 2. **No PR** for `agent/g25-multidevice-0ab90c0f`.
 3. **No two-device decode receipt on any ref.** Every `receipts/` file ever
-   added on any ref, filtered to `g25`, is 29 files in four receipts
-   (`git log --all --diff-filter=A --name-only -- receipts | sort -u | grep -i
-   g25`), and none is a decode across two devices:
+   added on any ref, filtered to `g25`, is 29 files (`git log --all
+   --diff-filter=A --name-only -- receipts | sort -u | grep -i g25`): this
+   verification receipt plus 28 files in four others, and none of the four is
+   a decode across two devices:
    - `receipts/2026-12-30-g25-multidevice-plan.json` — this branch's
      header-only plan, `live_decode` all null;
    - `receipts/2026-12-30-g25-gpt-oss-120b/preflight.json` —
