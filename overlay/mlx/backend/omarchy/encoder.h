@@ -1326,3 +1326,5 @@ void synchronize_pending_encoders();
 void flush_deferred_signal_encoders();
 
 } // namespace mlx::core::omarchy
+
+// G14 stale-receipt CI discriminator: cosmetic byte, no semantic change.
