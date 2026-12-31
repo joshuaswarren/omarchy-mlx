@@ -253,6 +253,19 @@ on macOS and Linux page-cache discard advice after reads and synchronized writes
 Closing the last owner releases its blocks. No attention kernel changes are
 needed to use either tier.
 
+## Reference order for a sliding window
+
+Set `MLX_OMARCHY_REFERENCE_WINDOW=1` in a separate diagnostic process to
+compare prompt or verification chunks with one-token decode. The standard
+single-request rotating caches with no fixed prefix use their logical
+token positions to reproduce the physical slot order of single-token
+writes. Dense and Q4/Q8 windows support this check. Nonstandard visibility
+masks, attention sinks and batches keep their usual dispatch.
+
+The check synchronizes mask comparisons and evaluates one query at a time.
+It bounds each reordered view to a window and retains the output rows.
+Leave the variable unset for throughput measurements.
+
 ## Sliding-window reference cache
 
 `omarchy_mlx.window_ring_kv.WindowRingCache` stages at most two rings of
