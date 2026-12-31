@@ -128,21 +128,34 @@ def label_windows(candidate, windows):
     return labels
 
 
+EVAL_CHUNK = 64
+
+
 def _block_loss_and_head1_agreement(drafter, xs, ys):
-    """CE summed over the block heads, plus head-1 top-1 agreement."""
+    """CE summed over the block heads, plus head-1 top-1 agreement.
+
+    Chunks rows: logits for one chunk are [chunk, T', vocab], and an
+    unchunked holdout pass (10% of the corpus) overflowed Metal's 4 GB
+    buffer at llama's vocabulary.
+    """
     xs, ys = mx.array(xs), mx.array(ys)
-    logits = drafter(xs)  # list of [B, T', vocab]
     w = drafter.width
     losses = []
     agree = total = 0
-    for i in range(w):
-        targets = ys[:, w - 1 - i: xs.shape[1] - i]
-        losses.append(nn.losses.cross_entropy(
-            logits[i].reshape(-1, drafter.vocab), targets.reshape(-1), reduction='mean'))
-        pred = logits[0].argmax(axis=-1)
-        agree += int((pred == ys[:, w - 1: xs.shape[1]]).sum())
-        total += pred.size
-    return sum(losses), agree, total
+    chunks = 0
+    for b in range(0, xs.shape[0] - w + 1, EVAL_CHUNK):
+        logits = drafter(xs[b:b + EVAL_CHUNK])
+        for i in range(w):
+            targets = ys[b:b + EVAL_CHUNK, w - 1 - i: xs.shape[1] - i]
+            losses.append(nn.losses.cross_entropy(
+                logits[i].reshape(-1, drafter.vocab), targets.reshape(-1), reduction='mean'))
+            pred = logits[0].argmax(axis=-1)
+            agree += int((pred == ys[b:b + EVAL_CHUNK, w - 1: xs.shape[1]]).sum())
+            total += pred.size
+        chunks += 1
+    if not chunks:
+        raise ValueError('agreement batch smaller than the block width')
+    return sum(losses) / chunks, agree, total
 
 
 def train_distillation(candidate, tokenizer, prefix_ids, questions, corpus=None):
