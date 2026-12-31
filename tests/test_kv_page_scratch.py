@@ -1,9 +1,10 @@
 """Parity and contract tests for omarchy_mlx.kv_page_scratch (Joshua #17938)."""
-import gc
 import random
 import sys
+import time
 import unittest
 from pathlib import Path
+from statistics import median
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from omarchy_mlx.kv_page_scratch import NaivePageIndex, ScratchPool
@@ -158,21 +159,29 @@ class PageScratchTest(unittest.TestCase):
         for s in range(16):
             idx.begin(s)
             pool.begin(s)
-        import time
         for _ in range(64):  # short-context steady state
             for s in range(16):
                 idx.append(s)
                 pool.append(s)
-        t0 = time.perf_counter_ns()
-        idx.materialize()
-        short_naive = time.perf_counter_ns() - t0
         for _ in range(600):  # long context: 41+ pages per slot
             for s in range(16):
                 pool.append(s)
-        t0 = time.perf_counter_ns()
-        pool.materialize()
-        long_scratch = time.perf_counter_ns() - t0
-        self.assertLess(long_scratch, short_naive)
+
+        # A single call takes microseconds. A descheduled thread can invert
+        # that comparison. Time equal blocks in both orders and compare medians.
+        def sample(materialize):
+            start = time.perf_counter_ns()
+            for _ in range(64):
+                materialize()
+            return time.perf_counter_ns() - start
+
+        short_naive, long_scratch = [], []
+        for _ in range(7):
+            short_naive.append(sample(idx.materialize))
+            long_scratch.append(sample(pool.materialize))
+            long_scratch.append(sample(pool.materialize))
+            short_naive.append(sample(idx.materialize))
+        self.assertLess(median(long_scratch), median(short_naive))
 
 
 if __name__ == "__main__":

@@ -78,13 +78,17 @@ function(omarchy_shader name source)
   set(output_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
   set(spirv "${output_dir}/${name}.spv")
   set(header "${output_dir}/${name}.h")
+  set(sdpa_deps "")
+  if(source MATCHES "^shaders/sdpa_(add_bias|decode_(native|online(_q[48])?))[.]comp$")
+    set(sdpa_deps "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sdpa_score.h")
+  endif()
   if(OMARCHY_GLSLC)
     add_custom_command(
       OUTPUT "${spirv}"
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${output_dir}"
       COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 ${ARGN}
               "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${spirv}"
-      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${source}" ${sdpa_deps}
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_trig.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_half.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/inkling_sum_sq.h"
@@ -95,7 +99,7 @@ function(omarchy_shader name source)
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${output_dir}"
       COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3 ${ARGN}
               "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${spirv}"
-      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${source}" ${sdpa_deps}
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_trig.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_half.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/inkling_sum_sq.h"
@@ -249,6 +253,9 @@ omarchy_shader(fill_bf16 shaders/fill.comp -DUSE_BF16=1)
 omarchy_shader(softmax_f32 shaders/softmax_suffix.comp)
 omarchy_shader(softmax_f16 shaders/softmax_suffix.comp -DUSE_FP16=1)
 omarchy_shader(softmax_bf16 shaders/softmax_suffix.comp -DUSE_BF16=1)
+omarchy_shader(sdpa_add_bias_f32 shaders/sdpa_add_bias.comp)
+omarchy_shader(sdpa_add_bias_f16 shaders/sdpa_add_bias.comp -DUSE_FP16=1)
+omarchy_shader(sdpa_add_bias_bf16 shaders/sdpa_add_bias.comp -DUSE_BF16=1)
 omarchy_shader(softmax_normalize_f32 shaders/softmax_normalize.comp)
 omarchy_shader(softmax_normalize_f16 shaders/softmax_normalize.comp -DUSE_FP16=1)
 omarchy_shader(softmax_normalize_bf16 shaders/softmax_normalize.comp -DUSE_BF16=1)

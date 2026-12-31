@@ -5,7 +5,7 @@ History of the second receipt. Its `lean-proof-receipt.json` and
 `overlay/mlx/backend/omarchy/device.h` moved in #3160 (three added
 capability-report bookkeeping fields) and made every recorded kernel digest
 stale; exactly one live receipt may exist, and the live one is in
-[`../2026-12-30-lean-proof-receipts-c/`](../2026-12-30-lean-proof-receipts-c/README.md).
+[`../2026-12-31-lean-proof-receipts-finite-attention/`](../2026-12-31-lean-proof-receipts-finite-attention/README.md).
 The first receipt's history is in
 [`../2026-12-30-lean-proof-receipts/`](../2026-12-30-lean-proof-receipts/README.md).
 The text below describes the receipt as written.

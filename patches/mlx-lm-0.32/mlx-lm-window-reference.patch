@@ -1,0 +1,17 @@
+--- a/mlx_lm/models/base.py
++++ b/mlx_lm/models/base.py
+@@ -407,6 +407,14 @@
+     mask: Optional[mx.array],
+     sinks: Optional[mx.array] = None,
+ ) -> mx.array:
++    if (sinks is None and hasattr(cache, "max_size")
++            and os.environ.get("MLX_OMARCHY_REFERENCE_WINDOW") == "1"):
++        from mlx_lm.omarchy_prefill_sdpa import reference_window
++        result = reference_window(
++            queries, keys, values, cache, scale, mask, quantized_scaled_dot_product_attention
++        )
++        if result is not None:
++            return result
+     fused = getattr(cache, "kvarn_fused_sdpa", None)
+     if fused is not None:
+         out = fused(queries, keys, values, scale, mask, sinks)

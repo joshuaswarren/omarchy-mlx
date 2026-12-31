@@ -168,6 +168,18 @@ jobs:
         run: |
           python -c 'import mlx.core'
           python -m unittest discover -s tests -p test_prefill_sdpa_tiles.py -v
+      - name: Check rotating attention order on both MLX-LM pins
+        if: runner.os == 'Linux' && matrix.python == '3.11'
+        run: |
+          python -m pytest -q tests/test_mlxlm_window_reference.py \
+            --junitxml="$RUNNER_TEMP/window-reference.xml"
+          python - "$RUNNER_TEMP/window-reference.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if len(cases) != 8 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Expected 8 rotating attention order cases across both MLX-LM pins without skips")
+          PY
       - name: Check GPU suffix semantics on upstream MLX CPU
         if: runner.os == 'Linux' && matrix.python == '3.11'
         run: |

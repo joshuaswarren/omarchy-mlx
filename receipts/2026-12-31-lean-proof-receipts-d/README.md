@@ -1,11 +1,15 @@
 # Lean 4 kernel proof receipt (2026-12-31, PR 3236 refresh)
 
+The [current receipt](../2026-12-31-lean-proof-receipts-finite-attention/README.md)
+includes the attention change in #3161. Only one receipt can be live.
+The earlier JSON and build log were removed when the pin changed.
+
 This build combines [PR #3054's SDPA tile reuse](../2026-12-31-lean-proof-receipts/README.md)
 with the R2S32W2 lm_head MIDSB option. The latter changes `device.h` and
 `primitives.cpp` without changing the SDPA split predicates or cooperative
 prefill ordering modeled in `Dispatch.lean`.
 
-This directory holds the live **Lean 4 proof receipt**
+This directory previously held the **Lean 4 proof receipt**
 (`lean-proof-receipt.json`, schema `omarchy/lean-proof-receipt/v1`) required by
 the `coreglass-kernel-proof-receipts` CI job, plus the full `lake build`
 transcript behind it (`lake-build.log`).
