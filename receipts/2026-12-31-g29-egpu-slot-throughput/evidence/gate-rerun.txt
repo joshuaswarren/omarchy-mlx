@@ -1,0 +1,13 @@
+## Concurrent agent slots on one eGPU (shared prefix)
+
+`provenance: mlx-omarchy 0.34.0.dev202612302237+5e86bdb mx=0.34.0.dev202612302237+5e86bdb verified=match harness=d70ac85 core.cpython-314-aarch64-linux-gnu.so=sha256:35309b964d781bcc libmlx.so=sha256:38a1d9d25ddcda87`
+
+0: Intel(R) Arc(tm) Pro B60 Graphics (BMG G21) (Intel open-source Mesa driver), qwen3, mlx-lm 0.31.3, 128 greedy tokens per slot, 696 prompt tokens per slot of which 655 served from the cache (cold wave: 0).
+
+| Slots | Aggregate tok/s | vs 4 | Median slot tok/s | Worst slot tok/s | Slot share | TTFT s | Compute dispatches | Peak °C | Samples |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4 | 22.46 | 1.000× | 5.91 | 5.90 | 1.000 | 1.319 | 85606, 85178, 85606 | 43.0 | 185 |
+| 8 | 29.55 | 1.316× | 3.97 | 3.97 | 0.673 | 2.322 | 100759, 100759, 100759 | 50.0 | 277 |
+| 16 | 51.58 | 2.297× | 3.54 | 3.54 | 0.599 | 3.789 | 103977, 103975, 103975 | 57.0 | 319 |
+
+Peak eGPU temperature over the run: **57.0 °C** (pci:hwmon:max, sampled every 0.5 s).

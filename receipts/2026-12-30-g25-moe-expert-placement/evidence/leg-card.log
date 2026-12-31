@@ -1,0 +1,30 @@
+IDLE-GUARD-JOB-START 20261230T030655Z lane=lane=lab-cez-g25 class=validation engine=gpu dev=b60 cez G25 MoE expert placement mechanism leg 12Lx128E
+KERNEL-CMDLINE asahi-words:  kernel=7.3.0-6-2-egpu-ARCH
+SETTLE runnable=2.1910 SETTLE-SKIPPED
+GPU-TIMEOUTS before=0 boot=c554f3b6-1c8e-4eff-898e-957d4f617029
+FOREIGN-GPU-START 2026-12-30T03:07:00Z count=4
+FOREIGN-GPU pid=578645 ns=0 cyc=0 dev=other comm=darkhorse-daemo
+FOREIGN-GPU pid=662617 ns=0 cyc=3070987899966 dev=own comm=llama-server
+FOREIGN-GPU pid=662617 ns=0 cyc=3070988777861 dev=own comm=llama-server
+FOREIGN-GPU pid=662617 ns=0 cyc=3070989638995 dev=own comm=llama-server
+{"out": "$G/fx2", "layers": 12, "experts": 128, "hot_experts": 24, "top_k": 8, "seed": 0, "params": 23595057152, "expert_bytes": 12910067712, "dense_bytes": 564592640, "shards": 4, "total_size": 13474721744, "kv_reserve_bytes": 22348365824, "planner_choice": 128, "env": {"MLX_OMARCHY_VRAM_WEIGHTS": "$G/fx2", "MLX_OMARCHY_HYBRID_OFFLOAD": "1", "MLX_OMARCHY_HYBRID_KV_RESERVE_BYTES": "22348365824"}}
+LEG-START kind=card 2026-12-30T03:07:19Z boot=c554f3b6-1c8e-4eff-898e-957d4f617029 kernel=7.3.0-6-2-egpu-ARCH
+mlx wheel: 0.34.0.dev202612281009+8b19bc7
+Mem:              62          34           1           8          37          27
+{'device_name': 'Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)', 'driver': 'Intel open-source Mesa driver', 'driver_info': 'Mesa 26.3.1-arch1.3', 'total_memory': 50149982208, 'device_local_memory': 25400705024, 'unified_memory': 1}
+ARM-A env: VRAM_WEIGHTS=$G/fx2 HYBRID_OFFLOAD=1 KV_RESERVE=20161822720
+ARM-A rc=1
+ARM-C rc=1
+ARM-B rc=1
+Mem:              62          50           1          27          39          11
+SUMMARY card {"armA": "FAIL", "armB": "FAIL"}
+LEG-DONE kind=card 2026-12-30T03:09:51Z
+GPU-TIMEOUTS after=0 delta=0
+FOREIGN-GPU-END 2026-12-30T03:09:52Z count=3
+FOREIGN-GPU pid=578645 ns=0 cyc=0 dev=other comm=darkhorse-daemo
+FOREIGN-GPU pid=662617 ns=0 cyc=3073181042254 dev=own comm=llama-server
+FOREIGN-GPU pid=662617 ns=0 cyc=3073181298196 dev=own comm=llama-server
+FOREIGN-GPU-SIBLING pid=72153 ns=0 cyc=0 dev=other comm=python
+FOREIGN-GPU-USED count=2
+FOREIGN-GPU-USED pid=662617 ns=0 cyc=3073181042254 dev=own comm=llama-server delta-ns=0 delta-cyc=2193142288
+FOREIGN-GPU-USED pid=662617 ns=0 cyc=3073181298196 dev=own comm=llama-server delta-ns=0 delta-cyc=2193398230

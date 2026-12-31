@@ -22,7 +22,7 @@ cmake -S .work/mlx -B .work/build -G Ninja \
   -DMLX_BUILD_TESTS=ON -DMLX_BUILD_EXAMPLES=OFF \
   -DMLX_BUILD_BENCHMARKS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF \
   -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build .work/build --target omarchy_shaders omarchy_m2v_route_tests
+cmake --build .work/build --target omarchy_shaders omarchy_sparse_format_names omarchy_m2v_route_tests
 ctest --test-dir .work/build -R '^omarchy_m2v_route_tests$' --no-tests=error --output-on-failure
 python3 scripts/ci/quant_dispatch_parity.py check
 python3 scripts/ci/omarchy_syntax_check.py .work/build --jobs "$CMAKE_BUILD_PARALLEL_LEVEL" --require-tests

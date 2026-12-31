@@ -10,7 +10,7 @@ std::vector<const char*> device_extension_names(
     bool low_queue,
     bool trace_timestamps) {
   std::vector<const char*> names;
-  if (in.shader_atomic_float_add) {
+  if (in.shader_atomic_float_add || in.shader_shared_float32_atomic_add) {
     names.push_back("VK_EXT_shader_atomic_float");
   }
   if (in.cooperative_matrix_f32_8 || in.cooperative_matrix_bf16 ||

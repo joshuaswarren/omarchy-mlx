@@ -243,6 +243,10 @@ TEST_CASE("VkDeviceCreateInfo requests only the audited feature set") {
   CHECK(!cap_f2.features.robustBufferAccess);
   CHECK((cap_f2.features.sparseBinding == VK_TRUE) ==
         (dev.transfer_state_.sparse_queue != VK_NULL_HANDLE));
+  // The capability report's sparse_binding field is the same pair: it
+  // records exactly what the logical device enables for sparse page binding.
+  CHECK(dev.hardware_capabilities().sparse_binding ==
+        (dev.transfer_state_.sparse_queue != VK_NULL_HANDLE));
   CHECK(!cap_f2.features.sparseResidencyBuffer);
   CHECK(!cap_f2.features.sparseResidencyImage2D);
   CHECK(!cap_f2.features.sparseResidencyImage3D);
@@ -274,7 +278,9 @@ TEST_CASE("VkDeviceCreateInfo requests only the audited feature set") {
       (cap_f12.timelineSemaphore ? 1 : 0) + (cap_f12.shaderFloat16 ? 1 : 0) +
           (cap_f12.shaderInt8 ? 1 : 0) + (cap_f12.vulkanMemoryModel ? 1 : 0) +
           (cap_f12.shaderSubgroupExtendedTypes ? 1 : 0) +
-          (cap_f12.storageBuffer8BitAccess ? 1 : 0));
+          (cap_f12.storageBuffer8BitAccess ? 1 : 0) +
+          (cap_f12.shaderBufferInt64Atomics ? 1 : 0) +
+          (cap_f12.shaderSharedInt64Atomics ? 1 : 0));
   CHECK(
       TRUE_FIELDS(cap_vp, variablePointersStorageBuffer, variablePointers) ==
       (cap_vp.variablePointers ? 1 : 0) +
@@ -292,7 +298,8 @@ TEST_CASE("VkDeviceCreateInfo requests only the audited feature set") {
     CHECK(
         TRUE_FIELDS(
             cap_fa, shaderBufferFloat32Atomics, sparseImageFloat32AtomicAdd) ==
-        (cap_fa.shaderBufferFloat32AtomicAdd ? 1 : 0));
+        (cap_fa.shaderBufferFloat32AtomicAdd ? 1 : 0) +
+            (cap_fa.shaderSharedFloat32AtomicAdd ? 1 : 0));
   }
 #ifdef VK_KHR_cooperative_matrix
   if (seen_cm) {
