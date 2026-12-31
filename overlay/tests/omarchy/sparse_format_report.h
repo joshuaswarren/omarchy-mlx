@@ -8,7 +8,7 @@
 //
 // A format is enabled when the driver reports a linear, optimal or buffer
 // feature for it. The candidates are every VkFormat in the Vulkan headers of
-// the build; CMakeLists.txt generates sparse_format_names.inc from them.
+// the build; sparse_format_names.cmake lists them.
 //
 // The residency query describes the image the backend uploads to: 2D, optimal
 // tiling, one sample, sampled and transfer-destination usage. Usage bits the

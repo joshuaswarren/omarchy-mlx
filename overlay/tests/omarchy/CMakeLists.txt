@@ -431,24 +431,19 @@ set_tests_properties(omarchy_sparse_bind_tests PROPERTIES
 
 # Sparse texture parity suite. It writes texels for a comparison with Metal
 # (.github/workflows/sparse-texture-parity.yml), so ctest does not run it.
-# sparse_format_names.inc lists each VkFormat the Vulkan headers define with a
-# number, which leaves out aliases. VK_FORMAT_UNDEFINED is not a format.
-file(STRINGS "${Vulkan_INCLUDE_DIR}/vulkan/vulkan_core.h" SPARSE_FORMAT_LINES
-     REGEX "^    VK_FORMAT_[A-Za-z0-9_]+ = [0-9]+,")
-set(SPARSE_FORMAT_NAMES "")
-foreach(line IN LISTS SPARSE_FORMAT_LINES)
-  string(REGEX MATCH "VK_FORMAT_[A-Za-z0-9_]+" name "${line}")
-  if(NOT name STREQUAL "VK_FORMAT_UNDEFINED")
-    string(APPEND SPARSE_FORMAT_NAMES "SPARSE_FORMAT(${name})\n")
-  endif()
-endforeach()
-if(NOT SPARSE_FORMAT_NAMES MATCHES "VK_FORMAT_R8_UINT\\)")
-  message(FATAL_ERROR "No VkFormat list in ${Vulkan_INCLUDE_DIR}/vulkan/vulkan_core.h")
-endif()
-file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/sparse_format/sparse_format_names.inc"
-     CONTENT "${SPARSE_FORMAT_NAMES}" @ONLY)
+set(SPARSE_FORMAT_NAMES
+    ${CMAKE_CURRENT_BINARY_DIR}/sparse_format/sparse_format_names.inc)
+add_custom_command(
+  OUTPUT ${SPARSE_FORMAT_NAMES}
+  COMMAND ${CMAKE_COMMAND} -DHEADER=${Vulkan_INCLUDE_DIR}/vulkan/vulkan_core.h
+          -DOUTPUT=${SPARSE_FORMAT_NAMES}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/sparse_format_names.cmake
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/sparse_format_names.cmake
+          ${Vulkan_INCLUDE_DIR}/vulkan/vulkan_core.h
+  VERBATIM)
 add_executable(omarchy_sparse_texture_parity
-               ${CMAKE_CURRENT_SOURCE_DIR}/test_sparse_texture_parity.cpp)
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_sparse_texture_parity.cpp
+               ${SPARSE_FORMAT_NAMES})
 target_include_directories(omarchy_sparse_texture_parity
                            PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/sparse_format)
 target_link_libraries(omarchy_sparse_texture_parity PRIVATE mlx)

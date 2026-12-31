@@ -24,7 +24,7 @@ on:
       - 'scripts/ci/sparse_texture_parity.py'
       - 'tests/test_sparse_texture_parity.py'
       - 'overlay/tests/omarchy/sparse_texture_cases.h'
-      - 'overlay/tests/omarchy/sparse_format_report.h'
+      - 'overlay/tests/omarchy/sparse_format_*'
       - 'overlay/tests/omarchy/test_sparse_texture_parity.cpp'
       - 'overlay/tests/omarchy/test_sparse_bind.cpp'
       - 'overlay/tests/omarchy/metal/sparse_texture_baseline.*'
