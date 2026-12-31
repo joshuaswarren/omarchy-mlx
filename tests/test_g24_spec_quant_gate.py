@@ -150,3 +150,100 @@ def test_leg_body_reaches_the_benchmark_when_unlocked(tmp_path):
     assert argv[0] == "scripts/spec_quant_abba.py" and "--rule-target" in argv
     out_arg = argv[argv.index("--out") + 1]
     assert out_arg.endswith("g24/result.json"), out_arg
+
+# --- #3226/#3232: the leg builds its own pinned mlx into the overlay venv ---
+
+def _stub_mlx(tmp_path: Path, with_stq: bool) -> Path:
+    """A stub mlx package whose mlx.core lacks (or carries) stq_decode.
+
+    The real interpreter runs the leg's actual refusal code against it via
+    PYTHONPATH, so the negative control exercises the production logic.
+    """
+    stub = tmp_path / ("mlx-with-stq" if with_stq else "mlx-without-stq")
+    (stub / "mlx").mkdir(parents=True)
+    (stub / "mlx" / "__init__.py").write_text("")
+    fast = ("fast = type('Fast', (), {'stq_decode': staticmethod(lambda *a, **k: None)})()\n"
+            if with_stq else "fast = type('Fast', (), {})()\n")
+    (stub / "mlx" / "core.py").write_text(
+        "__version__ = 'stub-mlx'\n"
+        "def default_device():\n"
+        "    return type('Device', (), {})()\n"
+        + fast)
+    return stub
+
+
+def _run_refusal(stub: Path):
+    """Source the leg body and call its require_stq_decode on the stub mlx."""
+    repo = LEG_SCRIPT.parents[2]
+    return subprocess.run(
+        ["bash", "-c",
+         'set -euo pipefail; source "$1/scripts/ci/g24_leg.sh"; '
+         'export PYTHONPATH="$2"; require_stq_decode "$3"; echo stq-ok',
+         "g24_leg_test", str(repo), str(stub), sys.executable],
+        capture_output=True, text=True, timeout=120, check=False,
+        cwd=repo)
+
+
+def test_stq_preflight_refuses_an_mlx_without_stq_decode(tmp_path):
+    """#3232, re-pointed by #3226: the refusal must still exit 3 with the
+    documented reason when the mlx the leg will run lacks stq_decode."""
+    proc = _run_refusal(_stub_mlx(tmp_path, with_stq=False))
+    assert proc.returncode == 3, (proc.returncode, proc.stdout, proc.stderr)
+    assert "this mlx build predates mx.fast.stq_decode (#3048)" in proc.stderr
+    assert "has no usable mlx (or no mx.fast.stq_decode)" in proc.stderr
+
+
+def test_stq_preflight_passes_an_mlx_with_stq_decode(tmp_path):
+    proc = _run_refusal(_stub_mlx(tmp_path, with_stq=True))
+    assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+    assert "mlx stub-mlx" in proc.stdout
+    assert "stq-ok" in proc.stdout
+
+
+def test_build_phase_owns_the_stq_refusal_and_runs_before_the_lock():
+    """The wheel build (the step that can refuse on stq_decode) must run
+    before the flock step, the refusal must live in the leg body against
+    the overlay venv, and no workflow step may ask the serving interpreter
+    for stq_decode again (it predates #3048 by design; #3226)."""
+    yaml = pytest.importorskip("yaml")
+    doc = yaml.safe_load(WORKFLOW.read_text())
+    steps = doc["jobs"]["egpu-leg"]["steps"]
+    build_idx = next(i for i, s in enumerate(steps)
+                     if "Build the pinned mlx wheel" in s.get("name", ""))
+    bench_idx = next(i for i, s in enumerate(steps)
+                     if s.get("name", "").startswith("Run the ABBA leg"))
+    assert build_idx < bench_idx, "the wheel build must run before the GPU lock step"
+    assert "bash scripts/ci/g24_leg.sh build" in steps[build_idx]["run"]
+    leg = LEG_SCRIPT.read_text()
+    assert 'hasattr(mx.fast, "stq_decode")' in leg
+    assert 'require_stq_decode "$VENV/bin/python"' in leg
+    assert "git rev-parse HEAD" in leg, "the run log must carry the mlx source commit SHA"
+    for step in steps:
+        run = step.get("run") or ""
+        assert "hasattr(mx.fast" not in run, (
+            f"step {step.get('name')!r} still asserts stq_decode in the workflow;"
+            " the refusal belongs to the leg body against the overlay venv (#3226)")
+
+
+def test_bench_phase_refuses_a_missing_overlay_venv(tmp_path):
+    """The bench phase (under the lock) must fail loudly, not silently fall
+    back to the serving venv, when the build phase did not run."""
+    import os
+
+    _require_flock_binary()
+    stub = tmp_path / "stub-python"
+    stub.write_text("#!/usr/bin/env bash\n")
+    stub.chmod(0o755)
+    rt = tmp_path / "rt"
+    rt.mkdir()
+    env = dict(os.environ,
+               LEG_PYTHON=str(stub), LEG_CYCLES="1", LEG_TOKENS="6",
+               RUNNER_TEMP=str(rt))
+    lock = tmp_path / "free.lock"
+    lock.touch()
+    proc = subprocess.run(
+        ["flock", "-n", "-E", "75", str(lock), "bash", str(LEG_SCRIPT), "bench"],
+        capture_output=True, text=True, timeout=90, check=False, env=env,
+        cwd=LEG_SCRIPT.parents[2])
+    assert proc.returncode == 4, (proc.returncode, proc.stdout, proc.stderr)
+    assert "run the build phase first" in proc.stderr
