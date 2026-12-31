@@ -971,9 +971,15 @@ see docs for the repo's receipt standard.
 - [2026-12-31-lean-proof-receipts-finite-attention](2026-12-31-lean-proof-receipts-finite-attention/) — Lean 4 kernel proof receipt for the attention update (superseded)
 - [2026-12-31-lean-proof-receipts-g11-merge](2026-12-31-lean-proof-receipts-g11-merge/) — Lean 4 kernel proof receipt for the #2762 main merge (superseded)
 - [2026-12-31-lean-proof-receipts-qmm-load-ahead](2026-12-31-lean-proof-receipts-qmm-load-ahead/) — Lean 4 kernel proof receipt for the QMM load-ahead merge
+- [2027-01-01-g24-spec-acceptance](2027-01-01-g24-spec-acceptance/) — G24 per-step acceptance and quantization divergence (PR #3282)
+- [2027-01-01-g29-5060ti-vulkan-bringup](2027-01-01-g29-5060ti-vulkan-bringup/) — 2027-01-01 — G29: RTX 5060 Ti Vulkan bring-up and two-eGPU pool leg (#3201)
 - [2027-01-01-g41-m5-max-stream-ram](2027-01-01-g41-m5-max-stream-ram/) — G41 M5 Max Linux STREAM 5.10 RAM benchmark receipt (2027-01-01)
+- [2027-01-01-lean-proof-receipts-f16c8-rebase](2027-01-01-lean-proof-receipts-f16c8-rebase/) — Lean 4 kernel proof receipt for the F16C8 prefill rebase (superseded)
 - [2027-01-01-lean-proof-receipts-g13c-rebase](2027-01-01-lean-proof-receipts-g13c-rebase/) — Lean 4 kernel proof receipt for the #3066 G13C rebase onto main
 - [2027-01-01-lean-proof-receipts-head-select](2027-01-01-lean-proof-receipts-head-select/) — Lean 4 kernel proof receipt for the head-select GPU-evidence merge (superseded)
+- [2027-01-01-lean-proof-receipts-pr3067-pr3132-postmerge](2027-01-01-lean-proof-receipts-pr3067-pr3132-postmerge/) — Lean 4 kernel proof receipt for the #3067 + #3132 post-merge tree
+- [2027-01-01-lean-proof-receipts-q4-gather-binding](2027-01-01-lean-proof-receipts-q4-gather-binding/) — 2027-01-01-lean-proof-receipts-q4-gather-binding
+- [2027-01-01-lean-proof-receipts-q4-sg32](2027-01-01-lean-proof-receipts-q4-sg32/) — Lean 4 kernel proof receipt for the subgroup-32 affine Q4 gather (PR #3132) (superseded)
 - [agentic-kv-hot-cold](agentic-kv-hot-cold/) — agentic-kv-hot-cold
 - [r98-kv-footprint](r98-kv-footprint/) — R98: KV-cache memory footprint per ctx, Qwen3-4B-Instruct-2507-4bit
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05
