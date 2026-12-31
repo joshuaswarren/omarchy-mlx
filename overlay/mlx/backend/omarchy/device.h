@@ -2056,6 +2056,20 @@ inline bool qmm_lm_r2s16_midsb_want(const std::string& device_name,
       !(qmm_lm_r2s32_want(device_name, lm_r2s32_env) && lm_r2s32_admitted);
 }
 
+// BEY-02 G13G lm_head MIDSB screen arm: the 1024-thread (32 subgroups,
+// 64 cols/WG) lowreg-word variant whose MIDSB body issues scale/bias
+// loads between the xa and xb quads so xb's FMAs hide their latency
+// (QmmVecQ4WordSubgroupBF16R2S32W2FastMidsbB1; 0-ULP vs the plain lowreg
+// body by construction). Consulted only where the R2S32 lm_head pick is
+// both wanted and workgroup-admitted. The matched G13G ABBA read out
+// bit-exact and perf-neutral (+0.7% @512, -0.3% @2048;
+// receipts/2026-12-31-g13g-bey02-midsb-abba.md), so it stays env-only:
+// MLX_OMARCHY_LM_R2S32_MIDSB=1 arms it, =0 or unset vetoes. Pure.
+inline bool qmm_lm_r2s32_midsb_want(const char* lm_r2s32_midsb_env) {
+  return lm_r2s32_midsb_env != nullptr && lm_r2s32_midsb_env[0] != '\0' &&
+      std::strcmp(lm_r2s32_midsb_env, "0") != 0;
+}
+
 // QmmQ4Top1 on one decode row takes the head GEMV the composed QuantizedMatmul
 // picks and a top-1 pass over its bf16 logits (QmmVecQ4Top1LogitsBF16) in
 // place of the fused top-1 pass 1: explicit MLX_OMARCHY_Q4_TOP1_GEMV wins
