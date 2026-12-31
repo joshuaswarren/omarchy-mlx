@@ -45,13 +45,17 @@ fi
 echo "watching $HOST for a quiet window (pid: ${WATCH_PID:-auto-detect}, ${QUIET_SAMPLES} consecutive still minutes)"
 prev=""
 quiet_streak=0
+last_kind=""
 while :; do
   read -r cur temp_milli <<<"$(sample | tr '\n' ' ' | awk '{print $1, $2}')"
   if [ "${cur:-}" = exited ]; then
     # The server is gone, but that is evidence too: it must hold for the
     # whole streak, not one sample (a dying pid can blip between pgrep and
-    # /proc, or restart on the next minute).
+    # /proc, or restart on the next minute). Streaks of different evidence
+    # kinds do not carry into each other.
+    [ "$last_kind" = exited ] || quiet_streak=0
     quiet_streak=$(( quiet_streak + 1 ))
+    last_kind=exited
     echo "no serving pid ($quiet_streak/$QUIET_SAMPLES)"
     if [ "$quiet_streak" -ge "$QUIET_SAMPLES" ]; then
       echo "QUIET-WINDOW (server absent for $quiet_streak consecutive minutes)"; break
@@ -79,12 +83,15 @@ while :; do
     echo "delta=${delta} jiffies/60s die=${die_c}C"
     # A negative delta (pid reuse or a jiffies counter reset) is not quiet.
     if [ "$delta" -ge 0 ] && [ "$delta" -le 20 ] && [ "$die_c" -lt 72 ]; then
+      [ "$last_kind" = still ] || quiet_streak=0
       quiet_streak=$(( quiet_streak + 1 ))
+      last_kind=still
       if [ "$quiet_streak" -ge "$QUIET_SAMPLES" ]; then
         echo "QUIET-WINDOW ($quiet_streak consecutive still minutes, delta $delta, die ${die_c}C)"; break
       fi
     else
       quiet_streak=0
+      last_kind=""
     fi
   fi
   prev=$cur
