@@ -231,6 +231,32 @@ def test_build_phase_owns_the_stq_refusal_and_runs_before_the_lock():
             " the refusal belongs to the leg body against the overlay venv (#3226)")
 
 
+def test_require_env_keeps_a_real_venv_interpreter_alive(tmp_path):
+    """Kilo review 2026-12-31, with a REAL venv: require_env must leave
+    LEG_PYTHON as the invoked venv path (bin/python is a symlink to the
+    base interpreter on Linux and macOS), so a module installed only in
+    that venv stays importable after the absolute-path normalization."""
+    repo = LEG_SCRIPT.parents[2]
+    venv = tmp_path / "serving-like"
+    subprocess.run([sys.executable, "-m", "venv", str(venv)], check=True,
+                   capture_output=True, timeout=180)
+    py = venv / "bin" / "python"
+    assert py.exists()
+    site = next(venv.glob("lib/python3.*/site-packages"))
+    (site / "g24_only_here.py").write_text("MARK = 'venv-only'\n")
+    proc = subprocess.run(
+        ["bash", "-c",
+         ('set -euo pipefail; source "$1/scripts/ci/g24_leg.sh"; '
+          'export LEG_PYTHON="$2"; export RUNNER_TEMP="$3"; require_env; '
+          '"$LEG_PYTHON" -c \'import g24_only_here; print(g24_only_here.MARK)\'; '
+          'printf \'%s\\n\' "$LEG_PYTHON"'),
+         "g24_leg_test", str(repo), str(py), str(tmp_path / "rt")],
+        capture_output=True, text=True, timeout=240, check=False, cwd=repo)
+    assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
+    assert "venv-only" in proc.stdout, (proc.returncode, proc.stdout, proc.stderr)
+    assert proc.stdout.strip().splitlines()[-1] == str(py), proc.stdout
+
+
 def test_bench_phase_refuses_a_missing_overlay_venv(tmp_path):
     """The bench phase (under the lock) must fail loudly, not silently fall
     back to the serving venv, when the build phase did not run."""
