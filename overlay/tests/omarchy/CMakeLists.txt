@@ -429,6 +429,16 @@ set_tests_properties(omarchy_sparse_bind_tests PROPERTIES
                      ENVIRONMENT "MLX_OMARCHY_ALLOW_NON_APPLE=1"
                      TIMEOUT 120)
 
+# Sparse texture parity suite. It writes texels for a comparison with Metal
+# (.github/workflows/sparse-texture-parity.yml), so ctest does not run it.
+add_executable(omarchy_sparse_texture_parity
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_sparse_texture_parity.cpp)
+target_link_libraries(omarchy_sparse_texture_parity PRIVATE mlx)
+target_compile_options(omarchy_sparse_texture_parity
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_sparse_texture_parity
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+
 # Device extension-name selection: pure C++, no GPU, no Vulkan, no mlx
 # linkage. device_exts.cpp is deliberately free of all three.
 add_executable(omarchy_device_exts_tests

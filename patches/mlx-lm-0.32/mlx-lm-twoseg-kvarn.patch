@@ -1,0 +1,11 @@
+--- a/mlx_lm/models/cache.py
++++ b/mlx_lm/models/cache.py
+@@ -923,6 +923,4 @@
+             if self.keys is not None and self.offset > 0:
+-                kvarn.update_and_fetch(
+-                    self.keys[..., : self.offset, :],
+-                    self.values[..., : self.offset, :],
+-                )
++                # A tile may span the restored prefix and the live tail.
++                kvarn.update_and_fetch(*self.keys_and_values())
+             return kvarn

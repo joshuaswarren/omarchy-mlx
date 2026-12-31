@@ -184,6 +184,10 @@ void main() {
     if (has_sink) {
       row_max = nan_max(row_max, sink_value);
     }
+    // Masked SDPA reuses the zero-length causal row for all-hidden keys.
+    if ((params.flags & 2u) != 0u && row_max == uintBitsToFloat(0xff800000u)) {
+      valid = 0u;
+    }
 
     // Exp-sum scan, same per-virtual-lane accumulation order. The scalar
     // kernel adds the sink term to thread 0's accumulator before the

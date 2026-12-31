@@ -1,0 +1,12 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "81119c32175c77ea60da0dacc504e7bf0f2ab63a065eb8d41a1f2779d775d1b0",
+  "note": "Apple M1 Max, subgroup 32. First eight BF16 outputs after the unchanged P2 fold. Determinism compares two candidate dispatches. Full P1 byte comparison: tests/test_sdpa_split_affine_bits.sh. Observations 0-1 Q4 and 2-3 Q8: D128 R4, 131 keys, 2 queries, group 32, per-head mask and sinks. Arrays captured 2026-12-29 against 1e9b26f1; re-pinned 2026-12-31 to the post-rebase shader after measuring full-grid P1 byte-parity on Apple M1 Max and Intel Arc B60 (75/75 each), byte-identical observation-config outputs across 1e9b26f1, e1f21dae1 and 04e56e899, and an unchanged P2 fold. Receipt: receipts/2026-12-31-sdpa-affine-sg32-evidence-refresh.json.",
+  "observations": [
+    {"dtype": "bf16", "invariant": "NUM-ULP-ACCURACY", "reference": [0.039794921875, 0.0439453125, 0.0439453125, 0.04248046875, 0.0439453125, 0.044189453125, 0.039794921875, 0.04248046875], "candidate": [0.039794921875, 0.0439453125, 0.0439453125, 0.04248046875, 0.0439453125, 0.044189453125, 0.039794921875, 0.04248046875]},
+    {"dtype": "bf16", "invariant": "NUM-BIT-DETERMINISM", "reference": [0.039794921875, 0.0439453125, 0.0439453125, 0.04248046875, 0.0439453125, 0.044189453125, 0.039794921875, 0.04248046875], "candidate": [0.039794921875, 0.0439453125, 0.0439453125, 0.04248046875, 0.0439453125, 0.044189453125, 0.039794921875, 0.04248046875]},
+    {"dtype": "bf16", "invariant": "NUM-ULP-ACCURACY", "reference": [0.365234375, 0.40234375, 0.396484375, 0.431640625, 0.416015625, 0.41796875, 0.455078125, 0.427734375], "candidate": [0.365234375, 0.40234375, 0.396484375, 0.431640625, 0.416015625, 0.41796875, 0.455078125, 0.427734375]},
+    {"dtype": "bf16", "invariant": "NUM-BIT-DETERMINISM", "reference": [0.365234375, 0.40234375, 0.396484375, 0.431640625, 0.416015625, 0.41796875, 0.455078125, 0.427734375], "candidate": [0.365234375, 0.40234375, 0.396484375, 0.431640625, 0.416015625, 0.41796875, 0.455078125, 0.427734375]}
+  ]
+}

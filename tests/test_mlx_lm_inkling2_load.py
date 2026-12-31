@@ -14,10 +14,12 @@ mx = pytest.importorskip("mlx.core")
 import mlx.core as mx
 
 
-def micro_text_config():
+def micro_text_config(**overrides):
     """The vendored text_config at tiny dims — the same field set the real
     checkpoint config carries (24 layers -> 20 local + 4 unique core layers
-    x3 passes = the 48-visit loop)."""
+    x3 passes = the 48-visit loop). Overrides let the G24 harness size the
+    routed-expert banks to the 128-wide tiles STQ-4 packs natively; the
+    defaults stay byte-identical for every other caller."""
     return {
         "hidden_size": 64,
         "num_hidden_layers": 24,
@@ -54,17 +56,18 @@ def micro_text_config():
             "gate_rank": 16,
             "is_varloop": False,
         },
+        **overrides,
     }
 
 
-def micro_model_args():
+def micro_model_args(**overrides):
     from mlx_lm.models import inkling2
 
     return inkling2.ModelArgs.from_dict(
         {
             "model_type": "inkling2_loop",
             "architectures": ["Inkling2LoopForConditionalGeneration"],
-            "text_config": micro_text_config(),
+            "text_config": micro_text_config(**overrides),
         }
     )
 

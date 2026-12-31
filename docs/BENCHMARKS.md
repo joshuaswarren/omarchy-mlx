@@ -285,6 +285,155 @@ _preemption kernel option on_
 _A cell shows Linux tokens per second, or Linux / macOS = share where both sides produce identical tokens. Governor: the CPU governor, with the ANE filler off or on._
 <!-- END GENERATED: bench-chip:g14c -->
 
+## Concurrent agent slots across eGPUs
+
+[`bench_egpu_pool.py`](../scripts/bench_egpu_pool.py) measures **one agent
+slot per card** on one Linux host. The [device pool](serve.md#egpu-device-pool)
+runs one model replica per pinned process. It uses the first external card,
+then the first two, then all three, in backend order. This measures concurrent
+requests, not model sharding or batching multiple streams on a single GPU.
+
+Use a reserved, idle host outside the serving rotation. It needs Python 3.11+,
+a release `mlx-omarchy` wheel with device pinning and `pci_bus` in
+`mx.device_info()`, MLX-LM, and a local quantized snapshot that fits on
+each card. Set `VK_DRIVER_FILES` to the colon-separated Vulkan ICD manifests.
+Check that three distinct PCI devices report `external: true`,
+`device_type: discrete` and `vulkan_available: true` in the JSON inventory.
+For a driver without a readable VBIOS version, export `EGPU_FIRMWARE_N`
+with the firmware version for backend index `N`.
+
+```bash
+export MLX_OMARCHY_ALLOW_NON_APPLE=1
+export EGPU_POOL_MODEL=/path/to/local/Qwen3-4B-Instruct-2507-4bit
+export EGPU_POOL_RECEIPT="$PWD/egpu-pool.json"  # new file
+mlx-omarchy-info --list-devices --json
+flock -n /tmp/m1-gpu.lock timeout -k 15s 30m \
+  python3 scripts/bench_egpu_pool.py --model "$EGPU_POOL_MODEL" --output "$EGPU_POOL_RECEIPT"
+python3 scripts/ci/egpu_pool_receipt.py "$EGPU_POOL_RECEIPT"
+```
+
+Each width gets one untimed warmup and three timed rounds. Each generation
+records the worker's Vulkan compute dispatch count.
+Every slot generates 64 greedy tokens from the same prompt with EOS disabled.
+The workers must match the solo token-ID digest and their decode windows must
+overlap. A lost worker, short output, missing temperature or failed Vulkan
+reopen stops the run.
+
+- **Wall tok/s** is the median round rate. A round divides actual completion
+  tokens across all slots by one wall interval, from the first submission
+  through the last reply, including prefill and IPC. **Scaling factor** is
+  that median divided by the one-card median. On mixed cards the first
+  card sets the baseline; the slowest reply sets the end of each round.
+- **Per-card decode tok/s** uses the 63 gaps between the first and last
+  tokens. These rates exclude prefill and are not added to get wall tok/s.
+- **Temperature (°C)** is sampled outside the timer before and after each
+  round, using the hottest `hwmon` channel on the card's PCI device or
+  `nvidia-smi` GPU temperature by PCI bus. The table reports first, last
+  and highest sampled readings, not a continuous peak.
+
+For CI, dispatch [eGPU pool scaling](../.github/workflows/egpu-pool.yml)
+on `main` with a dedicated `self-hosted, linux, omarchy-egpu-pool` runner.
+Configure its `python3`, `VK_DRIVER_FILES`, `EGPU_POOL_MODEL` and any
+firmware overrides as above. The job recomputes the table from the raw
+rounds, writes it to the run summary and uploads `egpu-pool.json` as
+`egpu-pool-<run_id>-<attempt>`. Pull requests run the contract tests only.
+
+## Agent slots on one eGPU with a shared prefix
+
+[`bench_egpu_slots.py`](../scripts/bench_egpu_slots.py) measures **4, 8 and 16
+agent slots on one card**. One pinned MLX-LM server process owns the card:
+[`egpu_slots_server.py`](../scripts/egpu_slots_server.py) runs the pinned
+0.31.3 server with `--prompt-cache-size 1`, decode and prompt concurrency 16,
+a listen backlog that admits a whole wave, and two read-only probe routes.
+Every slot sends the same system prompt (the agent rules and tool schema in
+[`ci/egpu_slots_receipt.py`](../scripts/ci/egpu_slots_receipt.py)) plus a
+private task tail. The server serves the shared prefix from its prompt cache
+and decodes the private tails in one batch.
+
+Unset `__EGL_VENDOR_LIBRARY_FILENAMES` first: jw16's `/etc/environment` pins it to the
+Mesa EGL vendor, and under that pin the NVIDIA ICD loads but refuses `vkCreateInstance`
+(the loader reports `VK_ERROR_INCOMPATIBLE_DRIVER` as if no driver were installed). Both
+benchmarks refuse to start while it is set.
+
+The host requirements are those of the per-card benchmark above: Python 3.11+,
+a release `mlx-omarchy` wheel with device pinning and `mlx-omarchy-info`,
+MLX-LM, and a local quantized snapshot that fits on the card. The first
+external Vulkan card in backend order is used.
+
+```bash
+export MLX_OMARCHY_ALLOW_NON_APPLE=1 MLX_OMARCHY_FOREIGN_ICD=1
+export VK_DRIVER_FILES=/path/to/nvidia_icd.json   # the card's ICD manifest only
+export EGPU_POOL_MODEL=/path/to/local/Qwen3-4B-Instruct-2507-4bit
+export EGPU_SLOTS_RECEIPT="$PWD/egpu-slots.json"  # new file
+mlx-omarchy-info --list-devices --json
+flock -n /tmp/m1-gpu.lock timeout -k 15s 40m \
+  python3 scripts/bench_egpu_slots.py --model "$EGPU_POOL_MODEL" --output "$EGPU_SLOTS_RECEIPT"
+python3 scripts/ci/egpu_slots_receipt.py "$EGPU_SLOTS_RECEIPT"
+```
+
+A **cold wave** of four slots runs first against the empty cache and must
+report zero cached tokens in every slot. Each level then gets one warm-up
+wave and three timed rounds. Every wave reads the server's Vulkan dispatch
+counters over the probe route before and after; a wave without compute
+dispatches fails. Every slot generates 128 greedy tokens. A short completion,
+a slot that evaluates more prompt tokens than its private tail allows, or a
+greedy output that differs from the warm-up fails the run. The card
+temperature is sampled every 0.5 s for the whole run, with a sample
+bracketing every level.
+
+- **Aggregate tok/s** is the median round rate: all completion tokens across
+  the slots divided by one wall interval from the first submission to the
+  last reply, including prefill and HTTP.
+- **Median and worst slot tok/s**: per slot, the 127 gaps between its first
+  and last token, median over the three rounds; the worst slot is the minimum
+  across slots. **Slot share** divides the median slot by its 4-slot value.
+- **Shared prefix** is `usage.prompt_tokens_details.cached_tokens`, median per
+  level. The private part is bounded by the tail's byte length plus 16
+  chat-template tokens.
+- **TTFT** is the median time to a slot's first token, including the queue
+  and the tail prefill.
+- **Peak °C** is the hottest sample inside the level window; the summary
+  line gives the run maximum. Fewer than one sample per second of a level,
+  or a gap over three seconds inside one, fails validation.
+
+For CI, dispatch [eGPU shared-prefix slots](../.github/workflows/egpu-slots.yml)
+on `main` with the `self-hosted, linux, omarchy-egpu-pool` runner. Configure
+`EGPU_POOL_MODEL` and `VK_DRIVER_FILES` on the runner; the workflow sets the
+two `MLX_OMARCHY_*` switches. The step summary carries the table, and
+`egpu-slots.json` with the server log upload as
+`egpu-slots-<run_id>-<attempt>`. Pull requests run the contract tests and the
+planted-defect suite only.
+
+## Agent slots on a two-eGPU pool (llama.cpp)
+
+[`bench_egpu_pair_llama.py`](../scripts/bench_egpu_pair_llama.py) measures **4, 8 and 16
+agent slots on two external GPUs together**, against each card alone, when the two cards
+run different llama.cpp backends: the Arc Pro B60 through the Vulkan build with the Intel
+ICD pinned and `--device Vulkan0`, the RTX 5060 Ti through the CUDA build with every
+Vulkan variable unset.
+
+- **Split:** pooled slots divide in proportion to the rates the two cards reached alone at
+  the same slot count. Each card gets at least one slot.
+- **Aggregate tok/s:** all completion tokens over the wall time of the wave, so the slower
+  card's finish counts.
+- **Scaling:** pooled aggregate over the *faster* single card at the same slot count. A
+  pool that does not scale is a valid receipt and the table says so.
+- **Temperature:** both cards are sampled at 2 Hz — NVIDIA through `nvidia-smi`, the B60
+  through its xe hwmon. Every arm starts with both cards at or below 50 °C, and peaks are
+  reported per card and arm.
+
+It needs both cards free, a GGUF that fits each card, and the two llama.cpp builds. The run
+refuses to start when another process holds the NVIDIA card or a port is already serving.
+
+```sh
+python3 scripts/bench_egpu_pair_llama.py \
+  --model /path/to/model.gguf --prompt-file prompt.txt --output egpu-pair-llama.json \
+  --vulkan-binary ~/src/llama.cpp/build-vk-r13/bin/llama-server \
+  --cuda-binary ~/src/llama.cpp/build-cuda-5060/bin/llama-server \
+  --source-commit "$(git rev-parse HEAD)"
+python3 scripts/ci/egpu_pair_llama_receipt.py egpu-pair-llama.json
+```
+
 ## Batch decode on the NVIDIA eGPU (RTX 5060 Ti 16 GB, jw16)
 
 Continuous-batching concurrency on the fleet's NVIDIA node (llama.cpp CUDA,

@@ -59,12 +59,31 @@ flowchart TB
 
 The Vulkan backend owns these responsibilities:
 
-- Honeykrisp device discovery and capability checks
+- Honeykrisp device discovery and capability checks. On drivers with
+  `VK_EXT_pci_bus_info`, `mx.device_info()` reports `pci_bus` so the
+  [eGPU pool](serve.md#egpu-device-pool) can match inventory to supported
+  devices independently of enumeration order.
 - Mapped tensor allocation and [opt-in VRAM placement for inference weights](ANY-GPU.md#discrete-gpu-checkpoint-placement)
 - Hybrid weight residency under `MLX_OMARCHY_HYBRID_OFFLOAD`: card-resident weights
   stop short of the device-local heap by a KV reserve, the remainder stays
   host-resident, and `device_info()["device_local_weight_memory"]` reports the
   card share so the KV context is capped to the remaining space
+- [Expert-granular weight placement](ANY-GPU.md#expert-placement-on-unified-memory)
+  for MoE checkpoints on a two-heap device (a discrete card with pure
+  device-local VRAM beside host-visible system memory): the backend's loads
+  are lazy and the fill runs at evaluation, so evaluation order is the
+  placement priority; a banked checkpoint (`scripts/moe_expert_banks.py`,
+  planned by `omarchy_mlx.moe_expert_placement`) stores every layer's hot
+  experts as `banks.vram` tensors and the cold experts as `banks.ram`
+  tensors; the backend's loads are lazy and the fill runs at evaluation, so
+  the patched loader evaluates the dense weights and every `banks.vram`
+  tensor before any `banks.ram` tensor (evaluation order is the placement
+  priority), and the hybrid KV reserve, set to the VRAM heap minus the dense
+  weights and the hot banks, refuses VRAM to every later tensor. No backend
+  change: the fill, the budget and the counters are G27's.
+  The Apple GPU under Borealis reports one unified
+  `DEVICE_LOCAL | HOST_VISIBLE` heap and no host-only heap, so the card-memory
+  route is unavailable there and every weight is mapped.
 - MLX streams, events, command buffers, queues, and fences
 - Copies, views, aliasing, and lifetime rules
 - `CommandEncoder::dispatch_texture_upload` transfers one R8_UINT page (up to 4 MiB).
@@ -72,6 +91,12 @@ The Vulkan backend owns these responsibilities:
   and a sparse queue are available. Its transfer descriptor uses
   `VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL`; dense uploads use `GENERAL`.
   This is a transfer path, not a shader descriptor or an MSL texture argument.
+  `.github/workflows/sparse-texture-parity.yml` uploads pages on an M1 Max and
+  requires every texel to equal the page a Metal sparse heap stored.
+  `CommandEncoder::unmap_texture_page` unbinds a sparse page and frees its memory
+  while keeping the image; `map_texture_page` backs it again and uploads new texels.
+  `TexturePage::residency` is `Unbound`, `Pending`, `Bound` or `Resident`. A page
+  whose fence has not retired stays `Pending` and keeps its memory.
 - SPIR-V kernels for each `eval_gpu` primitive
 - Matmul and quantized matmul kernels
 - Runtime fusion compilation and a content-addressed shader cache

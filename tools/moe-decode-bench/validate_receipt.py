@@ -14,6 +14,16 @@ agree with its pass rate, the pass rate meets --min-tool-pass, the decode
 rate meets --min-decode-tok-s, every timed round is present, the loaded
 mlx binary matched its wheel RECORD (provenance.verified == "match"), and,
 with --require-m-series, the run was on macOS arm64 with an Apple M chip.
+
+--expect-trained verifies the pinned 122B mixed-precision model and
+replays the scores from its normalized greedy tool calls.
+
+--expect-checkpoint gates a checkpoint run's receipt instead: the model
+block must satisfy the frontier contract (banked sparse MoE, affine expert
+quantization at two or more bit widths, and, with --min-model-params N, a
+declared parameter count at or above N — 95000000000 pins the 95B+ bar).
+--allow-unverified-provenance accepts a CPU-oracle drive whose wheel
+carries no RECORD hash; it is never valid for a pinned hardware receipt.
 Every miss is printed; the first one sets exit 1. --self-test proves the
 gate rejects a broken receipt and accepts a good one (no mlx needed).
 """
@@ -29,15 +39,92 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import moe_checkpoint as ck  # noqa: E402
 import moe_decode_bench as mdb  # noqa: E402
+import moe_fixture as fx  # noqa: E402
+import moe_trained as cp  # noqa: E402
+
+
+def trained_errors(model, tools, env):
+    """Replay the four unforced calls without MLX or the model weights."""
+    cpu = isinstance(env, dict) and "cpu" in str(env.get("device"))
+    expected = {"kind": cp.KIND, "model": cp.MODEL, "revision": cp.REVISION,
+                "manifest_sha256": cp.MANIFEST_SHA256, "n_params": 122_111_522_304,
+                "experts": 256, "top_k": 8, "layers": 48, "expert_bank_bits": {"2": 113, "4": 31},
+                "tool_max_tokens": cp.MAX_TOKENS, "floating_dtype": "float32" if cpu else "bfloat16"}
+    if model != expected:
+        return ["expected the pinned 122B sparse checkpoint with mixed 2/4-bit routed expert banks"]
+    if not isinstance(tools, dict) or tools.get("decoding") != "greedy" or tools.get("parser") != cp.PARSER:
+        return ["checkpoint requires greedy calls and the native tool parser"]
+    return replay_calls(tools.get("cases"))
+
+
+def replay_calls(cases):
+    prompts = fx.default_tool_cases()
+    if not isinstance(cases, list) or len(cases) != len(prompts):
+        return ["checkpoint requires every tool case"]
+    errors = []
+    for case, prompt in zip(cases, prompts):
+        if not isinstance(case, dict) or case.get("tool") != prompt.name or "call" not in case:
+            errors.append(f"missing checkpoint call for {prompt.name}")
+            continue
+        violations = cp.violations(case["call"], prompt)
+        passed = not violations
+        if case.get("violations") != violations or case.get("pass") is not passed:
+            errors.append(f"checkpoint call for {prompt.name} disagrees with its score")
+    return errors
+
+
+def tool_errors(tc, rate):
+    if not isinstance(tc, dict) or type(tc.get("total")) is not int or tc["total"] < 1:
+        return ["tool_calls.total must be >= 1 (a pass rate needs cases)"]
+    cases = tc.get("cases")
+    if not isinstance(cases, list) or len(cases) != tc["total"]:
+        return ["tool_calls.cases must list one entry per case"]
+    if not all(isinstance(c, dict) and type(c.get("pass")) is bool for c in cases):
+        return ["tool_calls.cases must contain boolean outcomes"]
+    return score_errors(tc["cases"], tc.get("passed"), rate)
+
+
+def score_errors(cases, recorded, rate):
+    passed = sum(c["pass"] for c in cases)
+    errors = []
+    if type(recorded) is not int or recorded != passed or rate != round(passed / len(cases), 4):
+        errors.append("tool_calls passed/total disagrees with cases or tool_call_pass_rate")
+    for case in cases:
+        errors.extend(case_errors(case))
+    return errors
+
+
+def case_errors(case):
+    errors = []
+    tool = case.get("tool")
+    if case["pass"] == bool(case.get("violations")):
+        reason = "passes with violations" if case["pass"] else "fails without a named violation"
+        errors.append(f"case {tool!r} {reason}")
+    rate = case.get("decode_tok_s")
+    if not case["pass"] and case.get("tokens") == 1 and rate is None:
+        return errors  # immediate EOS has no inter-token gap
+    if type(rate) not in (int, float) or not rate > 0:
+        errors.append(f"case {tool!r} has no decode rate")
+    return errors
 
 
 def validate(receipt: Any, *, require_m_series: bool, min_tool_pass: float,
-             min_decode_tok_s: float) -> list[str]:
+             min_decode_tok_s: float, expect_checkpoint: bool = False,
+             min_model_params: int = 0, expect_trained: bool = False,
+             allow_unverified_provenance: bool = False) -> list[str]:
     """Every rule the CI gate enforces; empty list means pass."""
     errors: list[str] = []
     if not isinstance(receipt, dict):
         return ["receipt is not a JSON object"]
+    # The first trained measurement (e615454e3) predates the separate model block.
+    fixture = receipt.get("fixture")
+    if isinstance(fixture, dict) and fixture.get("kind") == cp.KIND and "model" not in receipt:
+        receipt = receipt.copy()
+        receipt["model"] = receipt.pop("fixture")
+    model = receipt.get("model")
+    trained = expect_trained or (isinstance(model, dict) and model.get("kind") == cp.KIND)
     errors += mdb.validate_receipt_shape(receipt)
     # Field-dependent rules run only when the field they read is usable,
     # so a receipt with several defects reports all of them.
@@ -48,21 +135,7 @@ def validate(receipt: Any, *, require_m_series: bool, min_tool_pass: float,
     if isinstance(tps, (int, float)) and not isinstance(tps, bool) and tps < min_decode_tok_s:
         errors.append(f"decode_tok_s {tps} < required {min_decode_tok_s}")
     tc = receipt.get("tool_calls")
-    if not isinstance(tc, dict) or not (isinstance(tc.get("total"), int) and tc["total"] >= 1):
-        errors.append("tool_calls.total must be >= 1 (a pass rate needs cases)")
-    elif isinstance(rate, (int, float)) and abs(tc.get("passed", -1) / tc["total"] - rate) > 1e-3:
-        errors.append("tool_calls passed/total disagrees with tool_call_pass_rate")
-    cases = tc.get("cases") if isinstance(tc, dict) else None
-    if not isinstance(cases, list) or len(cases) != (tc.get("total") if isinstance(tc, dict) else -1):
-        errors.append("tool_calls.cases must list one entry per case")
-    else:
-        for c in cases:
-            if c.get("pass") and c.get("violations"):
-                errors.append(f"case {c.get('tool')!r} passes with violations")
-            if not c.get("pass") and not c.get("violations"):
-                errors.append(f"case {c.get('tool')!r} fails without a named violation")
-            if not (isinstance(c.get("decode_tok_s"), (int, float)) and c["decode_tok_s"] > 0):
-                errors.append(f"case {c.get('tool')!r} has no decode rate")
+    errors += tool_errors(tc, rate)
 
     dec = receipt.get("decode")
     if not isinstance(dec, dict) or not (isinstance(dec.get("n"), int) and dec["n"] >= 1) \
@@ -80,7 +153,8 @@ def validate(receipt: Any, *, require_m_series: bool, min_tool_pass: float,
         errors.append("cold_start must be recorded separately")
 
     prov = receipt.get("provenance")
-    if not isinstance(prov, dict) or prov.get("verified") != "match":
+    if not isinstance(prov, dict) or (prov.get("verified") != "match"
+                                     and (trained or not allow_unverified_provenance)):
         errors.append("provenance.verified must be 'match' (loaded binary == wheel RECORD)")
     if not isinstance(prov, dict) or not prov.get("harness_commit"):
         errors.append("provenance.harness_commit is missing")
@@ -100,9 +174,20 @@ def validate(receipt: Any, *, require_m_series: bool, min_tool_pass: float,
             errors.append("env.mlx version is missing")
 
     fixture = receipt.get("fixture")
-    if not isinstance(fixture, dict) or fixture.get("kind") != "sparse-moe-fixture" \
-            or not (fixture.get("experts", 0) >= 2 and fixture.get("top_k", 0) >= 1):
+    if fixture is not None and (not isinstance(fixture, dict)
+                                or fixture.get("kind") != "sparse-moe-fixture"
+                                or not (fixture.get("experts", 0) >= 2
+                                        and fixture.get("top_k", 0) >= 1)):
         errors.append("fixture must be a sparse MoE block with >= 2 experts")
+    if min_model_params and not expect_checkpoint:
+        errors.append("--min-model-params needs --expect-checkpoint")
+    if trained:
+        errors += trained_errors(model, tc, env)
+    if expect_checkpoint:
+        if not isinstance(model, dict):
+            errors.append("--expect-checkpoint: the receipt carries no model block")
+        else:
+            errors += ck.identity_errors(model, min_params=min_model_params)
     blob = json.dumps(receipt, sort_keys=True)
     import socket  # noqa: PLC0415
     host = socket.gethostname()
@@ -182,6 +267,46 @@ def self_test() -> int:
           "non-version env.mlx rejected")
     check(validate("not a dict", **kw) == ["receipt is not a JSON object"], "non-object rejected")
 
+    # checkpoint gating: the model block and the frontier contract
+    ident = {"kind": mdb.ck.CHECKPOINT_KIND, "model_type": "qwen3_moe", "layers": 2,
+             "experts": 128, "top_k": 8, "hidden": 4096, "moe_intermediate": 1280,
+             "vocab": 151936, "n_params": 99_000_000_000, "n_bytes": 1, "shards": 1,
+             "banked": True, "banked_modules": 6,
+             "expert_bits": [4, 3], "distinct_expert_bits": [3, 4],
+             "quantization": {"group_size": 64, "bits": 4, "mode": "affine"}}
+    ck_receipt = _good_receipt()
+    del ck_receipt["fixture"]
+    ck_receipt["model"] = ident
+    check(validate(ck_receipt, require_m_series=False, min_tool_pass=1.0,
+                   min_decode_tok_s=0.0) == [], "fixture-less receipt passes without --expect-checkpoint")
+    frontier = dict(require_m_series=False, min_tool_pass=1.0, min_decode_tok_s=0.0,
+                    expect_checkpoint=True, min_model_params=95_000_000_000)
+    check(validate(ck_receipt, **frontier) == [], "frontier checkpoint receipt passes")
+    bad = dict(ck_receipt)
+    bad["model"] = dict(ident, n_params=94_000_000_000)
+    check(any("below the required" in e for e in validate(bad, **frontier)),
+          "sub-frontier parameter count rejected")
+    bad = dict(ck_receipt)
+    bad["model"] = dict(ident, expert_bits=[4, 4], distinct_expert_bits=[4])
+    check(any("mixed precision" in e for e in validate(bad, **frontier)),
+          "uniform expert bit width rejected")
+    bad = dict(ck_receipt)
+    bad["fixture"] = {"kind": "sparse-moe-fixture", "experts": 32, "top_k": 4}
+    check(validate(bad, **frontier) != [], "a fixture block alongside a model block rejected")
+    check(validate(_good_receipt(), **frontier) != [],
+          "a fixture receipt does not pass --expect-checkpoint")
+    check(any("needs --expect-checkpoint" in e
+              for e in validate(ck_receipt, require_m_series=False, min_tool_pass=1.0,
+                                min_decode_tok_s=0.0, expect_checkpoint=False,
+                                min_model_params=95_000_000_000)),
+          "--min-model-params alone is rejected")
+    # the CPU oracle may emit an unverifiable provenance line, but only
+    # when the gate says so
+    unverified = _good_receipt()
+    unverified["provenance"] = {"verified": "no-record", "harness_commit": "abc1234"}
+    kw_np = dict(kw, allow_unverified_provenance=True)
+    check(validate(unverified, **kw) != [], "unverified provenance rejected by default")
+    check(validate(unverified, **kw_np) == [], "unverified provenance allowed under the flag")
     if failures:
         print("VALIDATOR SELF-TEST FAILED:")
         for f in failures:
@@ -198,11 +323,26 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="validate_receipt", description=__doc__.split("\n\n")[0])
     ap.add_argument("receipt", help="path to a moe-decode-bench JSON receipt")
     ap.add_argument("--require-m-series", action="store_true")
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--expect-trained", action="store_true",
+                        help="require unforced greedy calls on the pinned 122B checkpoint")
+    source.add_argument("--expect-checkpoint", action="store_true",
+                        help="the receipt must record a banked sparse-MoE checkpoint "
+                             "with mixed-precision expert quantization (the model block)")
+    ap.add_argument("--min-model-params", type=int, default=0,
+                    help="with --expect-checkpoint: the declared parameter count "
+                         "must be at or above this bar (95000000000 for the frontier)")
+    ap.add_argument("--allow-unverified-provenance", action="store_true",
+                    help="accept a receipt whose loaded binary could not be checked "
+                         "against a wheel RECORD (the upstream CPU oracle); never "
+                         "valid for a pinned hardware receipt")
     ap.add_argument("--min-tool-pass", type=float, default=1.0)
     ap.add_argument("--min-decode-tok-s", type=float, default=0.0)
     args = ap.parse_args(argv)
     if not 0.0 <= args.min_tool_pass <= 1.0:
         ap.error("--min-tool-pass must be within [0, 1]")
+    if args.min_model_params and not args.expect_checkpoint:
+        ap.error("--min-model-params needs --expect-checkpoint")
     path = Path(args.receipt)
     try:
         receipt = json.loads(path.read_text())
@@ -211,7 +351,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     errors = validate(receipt, require_m_series=args.require_m_series,
                       min_tool_pass=args.min_tool_pass,
-                      min_decode_tok_s=args.min_decode_tok_s)
+                      min_decode_tok_s=args.min_decode_tok_s,
+                      expect_checkpoint=args.expect_checkpoint,
+                      expect_trained=args.expect_trained,
+                      min_model_params=args.min_model_params,
+                      allow_unverified_provenance=args.allow_unverified_provenance)
     if errors:
         print(f"REJECTED: {path}", file=sys.stderr)
         for e in errors:
