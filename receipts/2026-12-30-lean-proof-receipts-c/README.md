@@ -1,5 +1,9 @@
 # Lean 4 kernel proof receipt (2026-12-30, third refresh)
 
+The [current receipt](../2026-12-31-lean-proof-receipts/README.md)
+includes the attention update in #3161. This page preserves the
+history of the preceding allocator and sparse texture changes.
+
 Tooling receipt, no runtime change and no speed claim. The second receipt went
 stale when #3160 changed `overlay/mlx/backend/omarchy/device.h` and this branch
 changed `overlay/mlx/backend/omarchy/allocator.cpp`. The merged tree also
@@ -22,7 +26,7 @@ Regenerated 2026-12-31 with a full `lake build` for sparse texture page unmap
 and residency (G11), which changed `allocator.cpp` and `encoder.h`. The Lean
 allocator model covers buffer quarantine and reuse; that code is unchanged.
 
-This directory holds the live **Lean 4 proof receipt**
+This directory previously held the **Lean 4 proof receipt**
 (`lean-proof-receipt.json`, schema `omarchy/lean-proof-receipt/v1`) required by
 the `coreglass-kernel-proof-receipts` CI job, plus the full `lake build`
 transcript behind it (`lake-build.log`).
