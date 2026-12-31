@@ -17,9 +17,10 @@ they overlap and are not additive.
 
 ## Requirements
 
-- macOS on Apple Silicon (arm64), or Linux with the `mlx-omarchy` wheel
+- macOS on Apple Silicon (arm64), Linux with the `mlx-omarchy` wheel, or
+  the upstream `mlx[cpu]` oracle for host-only checks
 - Python 3.9+, `mlx`, `mlx-lm` (0.31.3 and the 0.32 line)
-- No model download: the fixture is built from seeded random weights
+- The default fixture uses seeded random weights. Checkpoint modes read local files.
 
 ## Run
 
@@ -55,9 +56,28 @@ the loaded banks' bit widths are cross-checked against the headers before
 any number is emitted. `--expect-checkpoint` gates exactly that contract:
 banked sparse MoE, affine expert quantization at two or more bit widths
 (mixed precision), and, with `--min-model-params`, a declared parameter
-bar — 95000000000 pins the 95B+ frontier line. On the upstream CPU oracle
-(the wheel has no RECORD to verify) add `--allow-unverified-provenance`;
-it is never valid for a pinned hardware receipt.
+bar — 95000000000 pins the 95B+ frontier line.
+
+## Trained model tool calls (G25)
+
+`--trained-checkpoint DIR` uses the nine text shards, index, configs,
+tokenizer and chat template of `mlx-community/Qwen3.5-122B-A10B-OptiQ-2bit`
+at `8284ab1029a2b0114824175aa7f04740ff318934`. The harness checks their
+digest and counts the loaded routed gate, up and down projections: 113
+at 2 bits and 31 at 4 bits, with 8 of 256 experts active per token.
+The upstream CPU run uses `mlx[cpu]==0.32.4`, `mlx-lm==0.31.3` and FP32
+floating parameters with packed expert weights.
+
+```bash
+python3 tools/moe-decode-bench/moe_decode_bench.py --trained-checkpoint DIR \
+    --warmup 1 --rounds 2 --out trained.json
+python3 tools/moe-decode-bench/validate_receipt.py trained.json --expect-trained
+```
+
+Generation is greedy with thinking off and no scripted tokens. Each of
+the four prompts requires one call that the model's `qwen3_coder` parser
+can read, with the requested tool, schema and argument values. CI regrades
+the normalized calls in `receipts/g25-moe-decode.json` without weights.
 
 The harness prints the provenance line (`scripts/mlx_provenance.py`: the
 loaded mlx binary against its wheel RECORD, plus the harness commit), then
@@ -93,7 +113,7 @@ numbers are the harness's numbers for this block on this machine, not a
 served model's. To benchmark a real checkpoint use `scripts/bench_decode.py`
 or the `score_bench.py` protocol in `docs/BENCHMARKS.md`.
 
-## What `tool_call_pass_rate` measures here
+## Scripted tool calls (default and banked fixtures)
 
 Each of the four cases (`get_weather`, `set_timer`, `search_documents`,
 `get_weather` with a multi-byte city) runs a live prefill and one forward
@@ -117,7 +137,7 @@ median), `decode_digest` (sha256 over the exact generated ids of every
 timed round), `ids_sha256` (one digest per timed round) and `first_ids`
 (first eight ids of each round), so greedy identity between two builds is
 decided on the ids; `tool_calls` (per-case pass, violations, tokens,
-timings, ids digest), `memory`, `fixture`, `prompt`, `provenance` and
+timings, ids digest), `memory`, `fixture` or `model`, `prompt`, `provenance` and
 `env`. The env block is an allowlist of nine keys (platform, system,
 machine, chip, python, mlx, mlx_lm, device, load1), each with a declared
 value shape; the harness and the validator both reject an undeclared key
@@ -141,7 +161,6 @@ CI: `.github/workflows/moe-decode-bench.yml` runs the unit tests on
 ubuntu, drives the checkpoint leg on the CPU oracle through the patched
 mlx-lm series (a scaled banked mixed-bits checkpoint: the code path, not
 the performance), and gates the live 32-expert run on `macos-15` (Apple
-Silicon) with `validate_receipt.py --require-m-series`. Once the frontier
-receipt is recorded it is pinned (`receipts/2026-12-30-g25-frontier-tool-calls/`):
-a CI job holds it to its sha256 and re-checks the frontier contract on
-every PR that touches the harness.
+Silicon) with `validate_receipt.py --require-m-series`. CI checks the
+SHA-256 and tool-call scores of the banked and trained frontier receipts
+on every PR that touches the harness.

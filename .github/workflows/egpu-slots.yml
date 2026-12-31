@@ -84,26 +84,26 @@ jobs:
           # during the window, or a driver reset, voids the run.
           foreign_pids=$(pgrep -x llama-server 2>/dev/null; pgrep -f 'vllm|sglang' 2>/dev/null || true)
           snap() { for p in $foreign_pids; do j=$(awk '{print $14+$15}' "/proc/$p/stat" 2>/dev/null) && echo "$p $j"; done; }
-          snap > "$RUNNER_TEMP/g29-witness.start"
+          snap > "$PWD/.g29-witness.start"
           resets_before=$(dmesg -T 2>/dev/null | grep -c 'reset started' || true)
           if timeout -k 15s 40m python3 scripts/bench_egpu_slots.py --model "$EGPU_POOL_MODEL" --output "$EGPU_SLOTS_RECEIPT"; then
             rc=0
           else
             rc=$?
           fi
-          snap > "$RUNNER_TEMP/g29-witness.end"
+          snap > "$PWD/.g29-witness.end"
           resets_after=$(dmesg -T 2>/dev/null | grep -c 'reset started' || true)
           {
             echo "# g29 quiescence witness $(date -u +%FT%TZ)"
             echo "# foreign-gpu-server cpu jiffies: before -> after"
-            paste "$RUNNER_TEMP/g29-witness.start" "$RUNNER_TEMP/g29-witness.end" | awk '{printf "pid %s: %s -> %s (delta %s)\n", $1, $2, $4, $4-$2}'
+            paste "$PWD/.g29-witness.start" "$PWD/.g29-witness.end" | awk '{printf "pid %s: %s -> %s (delta %s)\n", $1, $2, $4, $4-$2}'
             echo "# xe GT resets: $resets_before -> $resets_after"
           } | tee "$PWD/egpu-slots.witness.log"
           if [ "$resets_after" -gt "$resets_before" ]; then
             echo "g29 leg: xe GT reset during the measurement window; receipt void" >&2
             rc=1
           fi
-          if paste "$RUNNER_TEMP/g29-witness.start" "$RUNNER_TEMP/g29-witness.end" | awk '{d=$4-$2; if (d>20) {print "g29 leg: foreign GPU server pid " $1 " consumed " d " jiffies during the window"; exit 1}}'; then :; else
+          if paste "$PWD/.g29-witness.start" "$PWD/.g29-witness.end" | awk '{d=$4-$2; if (d>20) {print "g29 leg: foreign GPU server pid " $1 " consumed " d " jiffies during the window"; exit 1}}'; then :; else
             echo "g29 leg: card was not quiet during the run" >&2
             rc=1
           fi

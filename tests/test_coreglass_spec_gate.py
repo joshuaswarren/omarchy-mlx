@@ -1,4 +1,5 @@
 """The Coreglass bundle must gate even a docs-only pull request."""
+import itertools
 import subprocess
 import unittest
 from pathlib import Path
@@ -7,6 +8,7 @@ import yaml
 
 WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/kernel-numerics.yml"
 GATE = "coreglass-spec-gate"
+SPILL_GATE = "coreglass-spill-occupancy-spec"
 
 
 class CoreglassWorkflowTests(unittest.TestCase):
@@ -16,14 +18,26 @@ class CoreglassWorkflowTests(unittest.TestCase):
         cls.events = workflow.get("on", workflow.get(True))
         cls.jobs = workflow["jobs"]
 
-    def test_every_pr_runs_the_gate_without_optional_steps(self):
+    def test_every_pr_runs_the_gates_without_optional_steps(self):
         self.assertIsNone(self.events["pull_request"])
-        job = self.jobs[GATE]
-        self.assertEqual(job.get("name", GATE), GATE)
-        self.assertNotIn("needs", job)
-        for item in [job, *job["steps"]]:
-            self.assertNotIn("if", item)
-            self.assertNotIn("continue-on-error", item)
+        for gate in (GATE, SPILL_GATE):
+            with self.subTest(gate=gate):
+                job = self.jobs[gate]
+                self.assertEqual(job.get("name", gate), gate)
+                self.assertNotIn("needs", job)
+                for item in [job, *job["steps"]]:
+                    self.assertNotIn("if", item)
+                    self.assertNotIn("continue-on-error", item)
+
+    def test_the_spill_gate_checks_the_pinned_pack_and_its_control(self):
+        steps = self.jobs[SPILL_GATE]["steps"]
+        refs = [s["with"]["ref"] for s in steps
+                if s.get("with", {}).get("repository") == "joshuaswarren/coreglass"]
+        self.assertEqual(len(refs), 1)
+        self.assertRegex(refs[0], r"^[0-9a-f]{40}$")
+        commands = "\n".join(s.get("run", "") for s in steps)
+        for command in ("check", "negative-control"):
+            self.assertIn(f"coreglass_spec_bundle.py {command} --pack gpu-registers", commands)
 
     def test_pinned_bundle_and_repository_checks_run_together(self):
         steps = self.jobs[GATE]["steps"]
@@ -43,14 +57,17 @@ class CoreglassWorkflowTests(unittest.TestCase):
     def test_required_check_propagates_unsuccessful_gate(self):
         job = self.jobs["spec"]
         self.assertEqual(job["name"], "numerics spec")
-        self.assertEqual(job["needs"], GATE)
+        self.assertEqual(job["needs"], [GATE, SPILL_GATE])
         self.assertEqual(job["if"], "${{ !cancelled() }}")
         guard = job["steps"][0]["run"]
-        for result in ("success", "failure", "skipped", "cancelled"):
-            with self.subTest(result=result):
-                command = guard.replace("${{ needs.coreglass-spec-gate.result }}", result)
+        outcomes = ("success", "failure", "skipped", "cancelled")
+        for results in itertools.product(outcomes, repeat=2):
+            with self.subTest(results=results):
+                command = guard
+                for gate, result in zip((GATE, SPILL_GATE), results):
+                    command = command.replace(f"${{{{ needs.{gate}.result }}}}", result)
                 run = subprocess.run(["bash", "-ec", command], check=False)
-                self.assertEqual(run.returncode == 0, result == "success")
+                self.assertEqual(run.returncode == 0, set(results) == {"success"})
 
 
 if __name__ == "__main__":

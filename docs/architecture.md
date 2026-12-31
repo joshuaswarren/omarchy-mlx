@@ -93,6 +93,10 @@ The Vulkan backend owns these responsibilities:
   This is a transfer path, not a shader descriptor or an MSL texture argument.
   `.github/workflows/sparse-texture-parity.yml` uploads pages on an M1 Max and
   requires every texel to equal the page a Metal sparse heap stored.
+  `CommandEncoder::unmap_texture_page` unbinds a sparse page and frees its memory
+  while keeping the image; `map_texture_page` backs it again and uploads new texels.
+  `TexturePage::residency` is `Unbound`, `Pending`, `Bound` or `Resident`. A page
+  whose fence has not retired stays `Pending` and keeps its memory.
 - SPIR-V kernels for each `eval_gpu` primitive
 - Matmul and quantized matmul kernels
 - Runtime fusion compilation and a content-addressed shader cache
