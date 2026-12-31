@@ -91,8 +91,12 @@ jobs:
 
   egpu-leg:
     name: ABBA leg (omarchy eGPU pool)
+    # No `needs: gate-tests`: the leg is manual-dispatch only and protects
+    # itself (interpreter probe, provenance refusal, downstream receipt
+    # gate), exactly like the nax-ane/par-m5 hardware legs. Depending on the
+    # matrix would park the GPU leg behind the GitHub-hosted macOS queue,
+    # which is unrelated to this Linux ARM64 runner.
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'joshuaswarren/omarchy-mlx'
-    needs: gate-tests
     runs-on: [self-hosted, Linux, ARM64, omarchy-egpu-pool]
     timeout-minutes: 60
     env:
