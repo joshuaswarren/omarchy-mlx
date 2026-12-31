@@ -1,15 +1,15 @@
 {
  "schema": "omarchy/lean-proof-receipt/v1",
  "date": "2026-12-31",
- "host": "worker-j1",
- "proof_commit": "a6413bf9a661920df7814ff306156675ce6f5f06",
+ "host": "worker-j13",
+ "proof_commit": "11b6b922fa7ab8042ebb0aa60650f86f8b7c1e77",
  "coreglass_ref": "945c2ea542bfe1e6d2eb7935bab711382cc64553",
  "toolchain": "leanprover/lean4:v4.35.0",
  "lake_build": {
   "command": "lake build",
   "status": "pass",
   "log": "lake-build.log",
-  "summary": "info: installing /home/joshuawarren/.elan/toolchains/leanprover--lean4---v4.35.0"
+  "summary": "Build completed successfully (9 jobs)."
  },
  "kernels": [
   {
@@ -46,7 +46,7 @@
   },
   {
    "path": "overlay/mlx/backend/omarchy/primitives.cpp",
-   "sha256": "fa740b997bfcab3b80d7ac99f830c499fbc63274eb42a96550052f08d8559b9d"
+   "sha256": "636e7970e41545df2fdaf9e4ce17a276018d0f655d119c5ea8ea23e6b9cdd22a"
   },
   {
    "path": "overlay/mlx/backend/omarchy/qmm_prefill_select.h",
