@@ -243,6 +243,12 @@ TEST_CASE("VkDeviceCreateInfo requests only the audited feature set") {
   CHECK(!cap_f2.features.robustBufferAccess);
   CHECK((cap_f2.features.sparseBinding == VK_TRUE) ==
         (dev.transfer_state_.sparse_queue != VK_NULL_HANDLE));
+  // The route-facing sparse fact is the same pair: the metal2vk capability
+  // matrix reads hardware_capabilities().sparse_binding, so a module
+  // declaring OpCapability SparseBinding is validated against exactly what
+  // the logical device enables.
+  CHECK(dev.hardware_capabilities().sparse_binding ==
+        (dev.transfer_state_.sparse_queue != VK_NULL_HANDLE));
   CHECK(!cap_f2.features.sparseResidencyBuffer);
   CHECK(!cap_f2.features.sparseResidencyImage2D);
   CHECK(!cap_f2.features.sparseResidencyImage3D);

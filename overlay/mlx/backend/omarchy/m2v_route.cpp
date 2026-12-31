@@ -848,6 +848,7 @@ std::string validate_dispatch(
        &M2vDeviceFeatures::variable_pointers_storage_buffer, nullptr},
       {"VulkanMemoryModel", &M2vDeviceFeatures::vulkan_memory_model, nullptr},
       {"CooperativeMatrixKHR", &M2vDeviceFeatures::cooperative_matrix, nullptr},
+      {"SparseBinding", &M2vDeviceFeatures::sparse_binding, nullptr},
       {"AtomicFloat32AddEXT",
        &M2vDeviceFeatures::shader_buffer_float32_atomic_add,
        &M2vDeviceFeatures::shader_shared_float32_atomic_add},

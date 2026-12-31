@@ -150,6 +150,11 @@ struct M2vDeviceFeatures {
   bool variable_pointers_storage_buffer{false};
   bool vulkan_memory_model{false};
   bool cooperative_matrix{false};
+  // Sparse texture binding (#2763): the backend enables sparseBinding for
+  // its opaque sparse image pages exactly where the device reports the
+  // feature and a sparse-capable queue exists, and CapabilityReport
+  // records that pair as sparse_binding.
+  bool sparse_binding{false};
   // Metal atomic parity (#2763): atomic<float> lowers to
   // AtomicFloat32AddEXT and atomic_ulong to Int64Atomics. The reflection
   // records the declared capability but not each atomic's storage class,

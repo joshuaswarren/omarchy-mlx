@@ -48,7 +48,12 @@ nothing falls back silently.
 Before dispatch, the module's reflection must describe storage-buffer
 arguments in kernel-argument order, a push-constant block inside the shared
 pipeline layout, and a workgroup size (spec constants 0..2, or a fixed size
-equal to the dispatch). A module may bind only the arguments it reads: its
+equal to the dispatch). Every `OpCapability` the module declares must map
+onto a device feature the logical device enables (`M2vDeviceFeatures` in
+`m2v_route.cpp`, mirrored by `tests/test_m2v_aot_modules.py`): `SparseBinding`
+is supported where the device reports the `sparseBinding` feature and a
+sparse-capable queue, the same pair that lets the backend bind its opaque
+sparse texture pages. A module may bind only the arguments it reads: its
 bindings are dense, and each lists the ordinal of the kernel buffer it takes,
 so a dropped unused argument leaves a gap in the ordinals but none in the
 bindings. Anything else fails the metal2vk route for that kernel with the

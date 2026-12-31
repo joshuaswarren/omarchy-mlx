@@ -396,6 +396,21 @@ TEST_CASE("dispatch validation") {
               variable_pointers, 2, {256, 1, 1}, false, features)
               .empty());
   }
+  SUBCASE("sparse texture binding needs the device enable") {
+    using mlx::core::omarchy::m2v::M2vDeviceFeatures;
+    auto doc = std::string(storage_only);
+    doc.replace(
+        doc.find("\"name\": \"k\","), 12,
+        "\"name\": \"k\", \"capabilities\": [\"SparseBinding\"],");
+    const std::string reason =
+        validate_dispatch(parse_reflection(doc), 2, {256, 1, 1}, false);
+    CHECK(reason.find("SparseBinding") != std::string::npos);
+    M2vDeviceFeatures features;
+    features.sparse_binding = true;
+    CHECK(validate_dispatch(
+              parse_reflection(doc), 2, {256, 1, 1}, false, features)
+              .empty());
+  }
   SUBCASE("a capability needing an unenabled feature refuses") {
     auto doc = std::string(storage_only);
     doc.replace(

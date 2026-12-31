@@ -61,7 +61,8 @@ def group_op_capability(opcode):
 CAPABILITIES = {
     1: "Shader", 9: "Float16", 10: "Float64", 11: "Int64", 12: "Int64Atomics",
     22: "Int16",
-    39: "Int8", 61: "GroupNonUniform", 62: "GroupNonUniformVote",
+    39: "Int8", 42: "SparseBinding",
+    61: "GroupNonUniform", 62: "GroupNonUniformVote",
     63: "GroupNonUniformArithmetic", 64: "GroupNonUniformBallot",
     65: "GroupNonUniformShuffle", 66: "GroupNonUniformShuffleRelative",
     4441: "VariablePointersStorageBuffer", 4442: "VariablePointers",
@@ -83,6 +84,11 @@ CAPABILITY_FEATURES = {
     "VariablePointers": ("variablePointers",),
     "VulkanMemoryModel": ("vulkanMemoryModel",),
     "CooperativeMatrixKHR": ("cooperativeMatrix",),
+    # The backend enables sparseBinding for its opaque sparse image pages
+    # only where the device reports the feature and a sparse-capable queue
+    # exists, so CapabilityReport.sparse_binding carries the pair, and the
+    # route validates SparseBinding against it.
+    "SparseBinding": ("sparseBinding",),
     # The record does not say which storage class an atomic touches, matching
     # m2v_route.cpp: both bits are needed so either class is legal.
     "Int64Atomics": ("shaderBufferInt64Atomics", "shaderSharedInt64Atomics"),

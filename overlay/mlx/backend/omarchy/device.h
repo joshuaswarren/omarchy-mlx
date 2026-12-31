@@ -173,6 +173,12 @@ struct CapabilityReport {
   bool storage_buffer_8bit_access{false};
   bool variable_pointers{false};
   bool variable_pointers_storage_buffer{false};
+  // VkPhysicalDeviceFeatures::sparseBinding together with the
+  // sparse-capable queue family the texture pages bind on (sparse_bind.h):
+  // the logical device enables sparseBinding only when both hold, so the
+  // metal2vk route validates OpCapability SparseBinding against this pair,
+  // not the raw feature bit (#2763).
+  bool sparse_binding{false};
   // True when the device exposes VK_EXT_shader_atomic_float with the
   // shaderBufferFloat32AtomicAdd feature: measured true on llvmpipe;
   // the M1 G13G B1 Honeykrisp does not advertise the extension at all
