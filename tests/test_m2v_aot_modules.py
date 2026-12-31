@@ -61,7 +61,7 @@ def group_op_capability(opcode):
 CAPABILITIES = {
     1: "Shader", 9: "Float16", 10: "Float64", 11: "Int64", 12: "Int64Atomics",
     22: "Int16",
-    39: "Int8", 42: "SparseBinding",
+    39: "Int8", 41: "SparseResidency", 42: "MinLod",
     61: "GroupNonUniform", 62: "GroupNonUniformVote",
     63: "GroupNonUniformArithmetic", 64: "GroupNonUniformBallot",
     65: "GroupNonUniformShuffle", 66: "GroupNonUniformShuffleRelative",
@@ -84,11 +84,15 @@ CAPABILITY_FEATURES = {
     "VariablePointers": ("variablePointers",),
     "VulkanMemoryModel": ("vulkanMemoryModel",),
     "CooperativeMatrixKHR": ("cooperativeMatrix",),
-    # The backend enables sparseBinding for its opaque sparse image pages
-    # only where the device reports the feature and a sparse-capable queue
-    # exists, so CapabilityReport.sparse_binding carries the pair, and the
-    # route validates SparseBinding against it.
-    "SparseBinding": ("sparseBinding",),
+    # Sparse textures: VkPhysicalDeviceFeatures::sparseBinding (page binding)
+    # has no OpCapability; CapabilityReport.sparse_binding reports that device
+    # enable pair. These two are the shader-visible capabilities. The device
+    # chain enables none of their features (sparse residency is audited off),
+    # so a module declaring either one takes the translator fallback.
+    # SparseResidency covers the OpImageSparse* family and needs both bits,
+    # matching m2v_route.cpp.
+    "SparseResidency": ("sparseResidency", "shaderResourceResidency"),
+    "MinLod": ("shaderResourceMinLod",),
     # The record does not say which storage class an atomic touches, matching
     # m2v_route.cpp: both bits are needed so either class is legal.
     "Int64Atomics": ("shaderBufferInt64Atomics", "shaderSharedInt64Atomics"),

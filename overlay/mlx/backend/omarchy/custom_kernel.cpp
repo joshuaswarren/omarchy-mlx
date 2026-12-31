@@ -5435,7 +5435,6 @@ void CustomKernel::eval_gpu(
       m2v_features.variable_pointers_storage_buffer =
           m2v_caps.variable_pointers_storage_buffer;
       m2v_features.vulkan_memory_model = m2v_caps.vulkan_memory_model;
-      m2v_features.sparse_binding = m2v_caps.sparse_binding;
       m2v_features.cooperative_matrix =
           m2v_caps.cooperative_matrix_f32_8 || m2v_caps.cooperative_matrix_bf16 ||
           m2v_caps.cooperative_matrix_s8_16 ||
