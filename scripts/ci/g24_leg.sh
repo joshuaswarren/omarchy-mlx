@@ -53,10 +53,12 @@ require_env() {
     echo "g24 leg: LEG_PYTHON is not an executable interpreter: $LEG_PYTHON" >&2
     exit 4
   }
-  # Do NOT resolve LEG_PYTHON through symlinks (run 53003156081): the serving
-  # venv's bin/python is a symlink to the base interpreter, and only the
-  # invoked path makes Python pick up the venv's pyvenv.cfg and site-packages.
-  # readlink -f turned it into the bare system python, which imports no mlx.
+  # Absolute WITHOUT following the final symlink (Kilo review 2026-12-31;
+  # run 53003156081): the serving venv's bin/python is a symlink to the base
+  # interpreter, and only the invoked path makes Python pick up the venv's
+  # pyvenv.cfg and site-packages. readlink -f turned it into the bare system
+  # python, which imports no mlx; dirname/pwd keeps it absolute but intact.
+  LEG_PYTHON="$(cd "$(dirname "$LEG_PYTHON")" && pwd)/$(basename "$LEG_PYTHON")"
 }
 
 run_benchmark() { # interpreter cycles tokens
