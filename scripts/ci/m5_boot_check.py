@@ -489,11 +489,11 @@ def _structurally_valid(receipt: Any) -> list[str]:
     return bad
 
 
-def privacy_findings(receipt: dict[str, Any], hostname: str | None = None
-                     ) -> list[str]:
+def privacy_findings(receipt: dict[str, Any], hostname: str | None = None,
+                     username: str | None = None) -> list[str]:
     """Run the community collectors' Redactor over the receipt text. Any
     replacement it makes is host identity the receipt must not carry."""
-    redactor = collect_common.Redactor(hostname=hostname)
+    redactor = collect_common.Redactor(hostname=hostname, username=username)
     redactor.apply(json.dumps(receipt, indent=1, sort_keys=True))
     if redactor.counts:
         kinds = ", ".join(f"{k} x{n}" for k, n in sorted(redactor.counts.items()))
@@ -504,7 +504,8 @@ def privacy_findings(receipt: dict[str, Any], hostname: str | None = None
 def check_receipt(receipt: Any, *, pre_reboot: dict[str, Any] | None = None,
                   max_uptime_s: int = DEFAULT_MAX_UPTIME_S,
                   allow_synthetic: bool = False, allow_stale_boot: bool = False,
-                  hostname: str | None = None) -> list[str]:
+                  hostname: str | None = None, username: str | None = None
+                  ) -> list[str]:
     bad = _structurally_valid(receipt)
     if bad:
         return bad
@@ -513,7 +514,7 @@ def check_receipt(receipt: Any, *, pre_reboot: dict[str, Any] | None = None,
     if receipt.get("data_kind") != "hardware" and not allow_synthetic:
         findings.append(f"malformed: data_kind {receipt.get('data_kind')!r} "
                         "is not a hardware receipt")
-    findings += privacy_findings(receipt, hostname)
+    findings += privacy_findings(receipt, hostname, username)
     if findings:
         return findings
 
@@ -985,7 +986,9 @@ def main_parser() -> argparse.ArgumentParser:
     probe.add_argument("--nax-size", type=int, default=1024)
     probe.add_argument("--timeout", type=int, default=300)
     probe.add_argument("--reboot-method", choices=REBOOT_METHODS, default="none")
-    probe.add_argument("--host-placeholder", default="m5-boot-runner")
+    # Underscore-joined: the Redactor's username and host-alias rules match
+    # whole word tokens, and a CI runner's user is often `runner`.
+    probe.add_argument("--host-placeholder", default="m5_max")
     probe.add_argument("--hostname", default=None,
                        help="host name to redact (default: this machine's)")
     boot = sub.add_parser("boot", help="label this boot (the reboot job)")

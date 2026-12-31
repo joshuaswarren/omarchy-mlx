@@ -36,7 +36,7 @@ def good_receipt() -> dict:
     return {
         "schema": mbc.SCHEMA,
         "data_kind": "hardware",
-        "host": {"placeholder": "m5-boot-runner"},
+        "host": {"placeholder": "m5_max"},
         "reboot": {"method": "systemctl-reboot", "commanded_by_ci": True},
         "boot": {"boot_hash": "aaaaaaaaaaaaaaaa", "uptime_s": 240.5,
                  "kernel": "7.3.0", "boot_time_utc": "2026-12-31T00:00:00+00:00"},
@@ -265,6 +265,19 @@ class PrivacyTests(unittest.TestCase):
             findings = mbc.check_receipt(r, pre_reboot=PRE, hostname=host)
             self.assertEqual(mbc.exit_code(findings), mbc.EXIT_PRIVACY, findings)
             self.assertTrue(findings[0].startswith("identity:"), findings)
+
+    def test_placeholder_survives_a_runner_whose_user_is_runner(self):
+        # GitHub-hosted runners run as user `runner` with hostnames like
+        # fv-az1234-5; the Redactor's username and alias rules must find
+        # nothing in the probe's own words (regression: `m5-boot-runner`).
+        self.assertEqual(mbc.privacy_findings(
+            good_receipt(), hostname="fv-az1234-5", username="runner"), [])
+        self.assertEqual(mbc.privacy_findings(
+            good_receipt(), hostname="m5max-lab-01", username="agent"), [])
+        leaky = good_receipt()
+        leaky["host"]["placeholder"] = "m5-boot-runner"
+        self.assertEqual(mbc.exit_code(mbc.privacy_findings(
+            leaky, hostname="fv-az1234-5", username="runner")), mbc.EXIT_PRIVACY)
 
     def test_boot_hash_is_a_digest_the_redactor_leaves_alone(self):
         a, b = mbc.boot_hash("0f0e0d0c-0b0a-0908-0706-050403020100"), \
