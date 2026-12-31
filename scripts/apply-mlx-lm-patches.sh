@@ -180,6 +180,7 @@ SERIES_PATCHES=(
   mlx-lm-batch-kv-compress.patch
   mlx-lm-kv-precision-boundary.patch
   mlx-lm-sealkv-prokv.patch
+  mlx-lm-batch-prefill-cap.patch
   mlx-lm-server-disconnect.patch
   mlx-lm-server-consumer-detokenize.patch
   mlx-lm-batch-rotating-kv.patch
@@ -535,6 +536,22 @@ apply mlx-lm-fence-step-cap.patch
 # completed with the cache allocated once. Quantized KV and other cache classes are unchanged.
 # Kill switch MLX_OMARCHY_KV_PRESIZE=0.
 apply mlx-lm-kv-presize.patch
+# Batch serve path: the memory ladder and fence cap only reached generate_step;
+# PromptProcessingBatch.prompt chunked each prefill eval by the raw
+# --prefill-step-size (2048) and the server never passed None, so a bundled
+# [B x 2048] prompt eval over a 32K context submitted past the 1000 ms
+# drm_sched fence on G17C (cap 256) and generation_failed took down every
+# queued chat. The batch loop now resolves the same auto step per prompt
+# batch, the CLI default becomes None (explicit --prefill-step-size still
+# wins), and segment slicing falls back to 2048 when unset. The auto step is
+# divided across the batch's B rows (one eval submits B*n tokens), cache
+# offsets resolve through a scalar helper (batch cache .offset is a
+# per-request mx.array), and an unset step is stripped before
+# speculative_generate_step, which needs an int. Off the omarchy build
+# headroom is None and the resolved step is 2048 = upstream.
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-batch-prefill-cap.patch
+fi
 # Both pins carry the non-Metal BitLinear gate from ml-explore/mlx-lm #2088.
 # Apply the precision correction separately so existing venvs get it too.
 apply mlx-lm-bitlinear-cpu-fallback.patch mlx-lm-bitlinear-fp32.patch
@@ -980,6 +997,10 @@ fi
 # by parameter-views, which must stay the last apply.
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-sealkv-prokv.patch
+  # The 0.32 prompt loop already has score and precision limits. Apply
+  # the per-submission fence budget on top of those limits. Its hunks
+  # land past the SealKV/ProKV cache edits, so it applies after them.
+  apply mlx-lm-batch-prefill-cap.patch
 else
   echo "sealkv-prokv: 0.32 series only; skipped on $SERIES"
 fi
