@@ -4,6 +4,7 @@ Pure parsing/formatting pins, plus a fake-vkbw subprocess case that checks the
 CLI refuses a device other than the requested M5 Max.
 """
 import importlib.util
+import json
 import stat
 import sys
 from pathlib import Path
@@ -107,3 +108,21 @@ def test_cli_reports_percentage_on_the_matching_device(tmp_path):
     assert f"read peak: 577.0 GB/s = {577.0 / 614.0 * 100:.1f}% of spec" in proc.stdout
     assert "device: Apple M5 Max (G17C B1) (integrated)" in proc.stdout
     assert (out / "m5-bandwidth-run1.csv").exists()
+
+def test_cli_writes_a_g04_result_receipt(tmp_path):
+    fake = tmp_path / "vkbw"
+    _fake_vkbw(fake, "Apple M5 Max (G17C B1)")
+    out = tmp_path / "csv"
+    receipt = tmp_path / "receipts" / "result.json"
+    proc = mb.subprocess.run(
+        [sys.executable, str(SCRIPT), "--vkbw", str(fake), "--runs", "1",
+         "--out-dir", str(out), "--json", str(receipt)],
+        capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    result = json.loads(receipt.read_text())
+    assert result["goal_id"] == "G04"
+    assert result["measured_gbps"] == 577.0
+    assert result["theoretical_gbps"] == 614.0
+    assert result["percent_of_spec"] == round(577.0 / 614.0 * 100, 1)
+    assert result["buffer_mib"] == 512
+    assert result["runs"] == 1

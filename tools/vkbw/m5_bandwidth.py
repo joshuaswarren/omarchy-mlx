@@ -15,6 +15,8 @@ Usage:
 """
 import argparse
 import csv
+import datetime
+import json
 import math
 import re
 import statistics
@@ -137,6 +139,8 @@ def build_parser():
                         "use 460 on the 32-core M5 Max)")
     p.add_argument("--out-dir", type=Path,
                    help="keep per-run CSVs in this directory")
+    p.add_argument("--json", type=Path,
+                   help="write a G04 result receipt (measured GB/s, % of spec)")
     p.add_argument("--vkbw", type=Path, default=SCRIPT_DIR / "vkbw",
                    help="vkbw binary (built from the sibling Makefile if absent)")
     p.add_argument("--device", default=EXPECTED_DEVICE,
@@ -215,6 +219,28 @@ def main(argv=None):
             scratch.cleanup()
 
     read = summarize_peak(read_peaks, args.spec_gbps)
+    result = {
+        "goal_id": "G04",
+        "date_utc": datetime.datetime.now(datetime.UTC).date().isoformat(),
+        "device": meta.get("device", "unknown"),
+        "driver": meta.get("driver", "unknown"),
+        "benchmark": "vkbw",
+        "metric": "median of per-run peak read gbs_median",
+        "buffer_mib": int(args.sizes_mib),
+        "runs": len(read_peaks),
+        "measured_gbps": round(read["median"], 2),
+        "read_min_gbps": round(read["min"], 2),
+        "read_max_gbps": round(read["max"], 2),
+        "theoretical_gbps": args.spec_gbps,
+        "percent_of_spec": round(read["pct"], 1),
+        "spec_url": "https://support.apple.com/en-us/126318",
+    }
+    if copy_peaks:
+        copy = summarize_peak(copy_peaks, args.spec_gbps)
+        result["copy_gbps"] = round(copy["median"], 2)
+    if args.json:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps(result, indent=2) + "\n")
     print(f"device: {meta.get('device', 'unknown')}")
     print(f"driver: {meta.get('driver', 'unknown')}")
     print(f"spec: {args.spec_gbps:g} GB/s (Apple M5 Max)")
@@ -227,6 +253,7 @@ def main(argv=None):
               f"best: {format_explanation(best_read)}]")
     if copy_peaks:
         copy = summarize_peak(copy_peaks, args.spec_gbps)
+        result["copy_gbps"] = round(copy["median"], 2)
         print(f"copy peak: {copy['median']:.1f} GB/s = {copy['pct']:.1f}% of spec "
               f"[read+write bytes, {format_explanation(best_copy)}]")
     return 0
