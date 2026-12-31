@@ -91,8 +91,12 @@ jobs:
 
   egpu-leg:
     name: ABBA leg (omarchy eGPU pool)
+    # No `needs: gate-tests`: the leg is manual-dispatch only and protects
+    # itself (interpreter probe, provenance refusal, downstream receipt
+    # gate), exactly like the nax-ane/par-m5 hardware legs. Depending on the
+    # matrix would park the GPU leg behind the GitHub-hosted macOS queue,
+    # which is unrelated to this Linux ARM64 runner.
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'joshuaswarren/omarchy-mlx'
-    needs: gate-tests
     runs-on: [self-hosted, Linux, ARM64, omarchy-egpu-pool]
     timeout-minutes: 60
     env:
@@ -137,7 +141,9 @@ jobs:
         with:
           name: g24-leg
           path: ${{ runner.temp }}/g24/
-          if-no-files-found: error
+          # A leg that fails before writing anything (busy lock, interpreter
+          # probe) must still leave a green upload behind the failure.
+          if-no-files-found: warn
           retention-days: 90
 
   receipt:
@@ -174,6 +180,12 @@ jobs:
       - name: Gate (the job's verdict)
         if: always()
         run: |
+          set -euo pipefail
+          receipt="$(find "$RUNNER_TEMP"/g24 -name result.json -type f 2>/dev/null | head -n 1 || true)"
+          if [ -z "$receipt" ]; then
+            echo "the leg produced no receipt to gate" >&2
+            exit 2
+          fi
           python3 scripts/ci/g24_spec_quant_gate.py gate \
-            --receipt "$(ls "$RUNNER_TEMP"/g24/*/result.json "$RUNNER_TEMP"/g24/result.json 2>/dev/null | head -n 1)" \
+            --receipt "$receipt" \
             --min-ratio 2.0 --min-cycles 3 --min-tokens 64

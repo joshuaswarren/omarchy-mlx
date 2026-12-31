@@ -81,6 +81,32 @@ def _patched_mlx_lm(root: pathlib.Path, version: str) -> pathlib.Path:
     return root / "lib" / "python3.11" / "site-packages" / "mlx_lm"
 
 
+def test_read_only_venv_verifies_and_keeps_the_record(tmp_path):
+    """A provisioned read-only venv (runner) must verify, not fail.
+
+    First run applies the series normally. Then the whole site-packages tree
+    loses its write bits: the second run must exit 0 - every patch already
+    applied, every copied helper identical (cmp), the record simply kept in
+    place - without needing a writable package directory. Before the guarded
+    copies, the plain cp of the shared request policies aborted here.
+    """
+    root = _pristine_venv(tmp_path, "0.31.3")
+    first = _apply(root)
+    assert first.returncode == 0, first.stderr[-400:]
+    site = root / "lib" / "python3.11" / "site-packages"
+    frozen = [site, *sorted(site.rglob("*"))]
+    for p in reversed(frozen):
+        p.chmod(p.stat().st_mode & ~0o222)
+    try:
+        second = _apply(root)
+    finally:
+        for p in frozen:
+            p.chmod(p.stat().st_mode | (0o700 if p.is_dir() else 0o600))
+    assert second.returncode == 0, second.stdout[-500:] + second.stderr[-1000:]
+    assert "read-only venv" in second.stderr
+    assert (site / "mlx_lm" / ".omarchy-serve-patches").exists()
+
+
 def _run_patched(code: str, site: pathlib.Path):
     """Run ``code`` in a fresh interpreter whose argv[1] is the patched mlx_lm."""
     r = subprocess.run([sys.executable, "-c", code, str(site)], capture_output=True,
