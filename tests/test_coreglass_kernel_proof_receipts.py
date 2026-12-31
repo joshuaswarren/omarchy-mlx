@@ -125,6 +125,13 @@ class VerdictTest(unittest.TestCase):
         problems = self.verdict(doc)
         self.assertTrue(any("stale" in p and "toolchain" in p for p in problems), problems)
 
+    def test_another_coreglass_pin_fails(self):
+        doc = copy.deepcopy(self.doc)
+        doc["coreglass_ref"] = gate.flip(gate.COREGLASS_REF)
+        problems = self.verdict(doc)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("stale: the receipt names coreglass", problems[0])
+
 
 class GateIntegrationTest(unittest.TestCase):
     """The same invocations CI runs."""
