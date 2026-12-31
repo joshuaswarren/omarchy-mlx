@@ -164,6 +164,7 @@ def write_formats(directory, change=lambda report: None):
         "image": "2D",
         "sparse_residency_image_2d": True,
         "formats_queried": 207,
+        "residency_formats": ["VK_FORMAT_R8_UINT", "VK_FORMAT_R16_UINT"],
         "formats": [
             {
                 "format": name,
@@ -237,11 +238,30 @@ def test_missing_or_empty_format_report_fails(tmp_path, text, defect):
     (lambda r: r["formats"].append(r["formats"][1]), "lists a format twice"),
     (lambda r: r.update(formats_queried=2), "more formats than the suite queried"),
     (lambda r: r["formats"].pop(0), "the suite uploaded []"),
+    (lambda r: r["formats"].pop(1), "VK_FORMAT_R16_UINT has sparse residency but no report entry"),
+    (
+        lambda r: r["formats"][1].update(sparse_residency="unsupported", page_texels=None),
+        "VK_FORMAT_R16_UINT has sparse residency but is reported unsupported",
+    ),
+    (lambda r: r.pop("residency_formats"), "names no format with sparse residency"),
+    (lambda r: r.update(residency_formats=[]), "names no format with sparse residency"),
 ])
 def test_malformed_format_report_fails(tmp_path, change, defect):
     run, _ = run_formats(tmp_path, write_formats(tmp_path / "1", change))
     assert run.returncode == 1
     assert defect in run.stderr
+
+
+def test_an_omission_by_both_processes_fails(tmp_path):
+    def omit(report):
+        report["formats"].pop(1)
+
+    run, output = run_formats(
+        tmp_path, write_formats(tmp_path / "1", omit), write_formats(tmp_path / "2", omit)
+    )
+    assert run.returncode == 1
+    assert "VK_FORMAT_R16_UINT has sparse residency but no report entry" in run.stderr
+    assert not output.exists()
 
 
 def test_processes_must_report_the_same_formats(tmp_path):
@@ -259,6 +279,19 @@ def test_hardware_job_requires_the_format_report():
     upload = hardware.split("name: sparse-format-report\n")[1]
     assert "sparse-format-report.json" in upload
     assert "if-no-files-found: error" in upload
+
+
+def test_sparse_format_report_job_grades_the_hardware_report_on_main():
+    workflow = (ROOT / ".github/workflows/sparse-texture-parity.yml").read_text()
+    job = workflow.split("\n  sparse-format-report:\n")[1]
+    assert "needs: [build, hardware]" in job
+    assert "if: ${{ !cancelled() }}" in job
+    assert (
+        "github.event_name != 'pull_request' && github.ref == 'refs/heads/main'"
+        " && 'sparse-format-report' || 'software-format-report'" in job
+    )
+    assert 'sparse_texture_parity.py" formats' in job
+    assert "continue-on-error" not in job
 
 
 def test_lab_machine_never_runs_pull_request_code():

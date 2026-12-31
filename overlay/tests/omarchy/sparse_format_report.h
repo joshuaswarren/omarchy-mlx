@@ -13,6 +13,11 @@
 // The residency query describes the image the backend uploads to: 2D, optimal
 // tiling, one sample, sampled and transfer-destination usage. Usage bits the
 // format does not support are left out.
+//
+// residency_formats is a second answer to the same question, and the gate
+// requires an entry for each format in it. It asks the driver whether an image
+// with the residency flag can be created, for every candidate, and does not
+// look at the entries.
 
 #include "mlx/backend/omarchy/vulkan.h"
 #include "sparse_texture_cases.h"
@@ -64,6 +69,9 @@ inline void write_report(
   const auto get_format =
       instance_function<PFN_vkGetPhysicalDeviceFormatProperties2>(
           instance, "vkGetPhysicalDeviceFormatProperties2");
+  const auto get_image =
+      instance_function<PFN_vkGetPhysicalDeviceImageFormatProperties2>(
+          instance, "vkGetPhysicalDeviceImageFormatProperties2");
   const auto get_sparse =
       instance_function<PFN_vkGetPhysicalDeviceSparseImageFormatProperties2>(
           instance, "vkGetPhysicalDeviceSparseImageFormatProperties2");
@@ -130,6 +138,30 @@ inline void write_report(
   }
 
   using sparse_texture::quoted;
+  std::string residency;
+  for (const auto& [format, name] : kFormats) {
+    VkPhysicalDeviceImageFormatInfo2 info{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2};
+    info.format = format;
+    info.type = VK_IMAGE_TYPE_2D;
+    info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    info.flags = VK_IMAGE_CREATE_SPARSE_BINDING_BIT |
+        VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT;
+    VkImageFormatProperties2 props{
+        VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+    const VkResult result = get_image(physical, &info, &props);
+    if (result == VK_ERROR_FORMAT_NOT_SUPPORTED) {
+      continue;
+    }
+    if (result != VK_SUCCESS) {
+      throw std::runtime_error(
+          std::string("cannot query sparse residency of ") + name);
+    }
+    if (residency_2d) {
+      residency += (residency.empty() ? "" : ", ") + quoted(name);
+    }
+  }
   const std::string path = dir + "/formats.json";
   std::ofstream out(path);
   out << "{\n  \"schema\": \"sparse-format-report-v1\",\n"
@@ -142,6 +174,7 @@ inline void write_report(
       << "  \"sparse_residency_image_2d\": "
       << (residency_2d ? "true" : "false") << ",\n"
       << "  \"formats_queried\": " << std::size(kFormats) << ",\n"
+      << "  \"residency_formats\": [" << residency << "],\n"
       << "  \"formats\": [\n"
       << rows << "\n  ]\n}\n";
   out.close();
