@@ -125,6 +125,16 @@ float gdn_dk_term(float delta, float k_i) {
   return p;
 }
 
+#ifdef GDN_DVSPLIT4
+void store_split_row(uint head, uint row, float value) {
+  uint i = head * 128u + row;
+  uint16_t rounded = bf16_store(value);
+  float v = bf16_load(rounded);
+  y_buf.v[params.output_offset + i] = rounded;
+  ssq_buf.v[i] = v * v;
+}
+#endif
+
 float tree_reduce32(float v) {
 #ifdef GDN_SG32_FAST
   return subgroupAdd(v);
@@ -469,9 +479,8 @@ void main() {
 #endif
   uint16_t act_val = uint16_t(0u);
 #ifdef GDN_DVSPLIT4
-  // 256 threads: tid 0..127 conv Q, 128..255 conv K; tid 0..127 then conv V.
-  // conv_state_out is written by slice 0 only (its conv results equal the
-  // other slices', so the carry-out lands exactly once per channel).
+  // Each slice needs every Q/K channel, but only its own 32 V channels.
+  // Slice 0 owns Q/K carry-out; each slice owns its disjoint V carry-out.
   {
     const uint key_dim = params.rhs_size;
     const uint c = tid & 127u;
@@ -491,11 +500,11 @@ void main() {
     act_val = gdn_conv_channel_and_state(ch, lead && is_slice0);
     float v_act = bf16_load(act_val);
     s_norm_buf[tid] = v_act * v_act;
-    if (tid < 128u) {
-      // act_val keeps the q conv result for the QK-norm stage below.
+    if (tid < 32u) {
+      uint r = row_base + tid;
       uint16_t v_val = gdn_conv_channel_and_state(
-          2u * key_dim + head * 128u + c, is_slice0);
-      sv[c] = bf16_load(v_val);
+          2u * key_dim + head * 128u + r, true);
+      sv[r] = bf16_load(v_val);
     }
   }
 #else
@@ -705,10 +714,19 @@ void main() {
     float oa2 = subgroupAdd(op2);
     float oa3 = subgroupAdd(op3);
     if (lane == 0u) {
+#ifdef GDN_DVSPLIT4
+      // The next dispatch consumes these rows; no in-workgroup reader needs
+      // them. Store directly instead of staging and synchronizing a second time.
+      store_split_row(head, r0, oa0);
+      store_split_row(head, r1, oa1);
+      store_split_row(head, r2, oa2);
+      store_split_row(head, r3, oa3);
+#else
       float ov0 = bf16_load(bf16_store(oa0)); so[r0] = ov0; s_norm_buf[r0] = ov0 * ov0;
       float ov1 = bf16_load(bf16_store(oa1)); so[r1] = ov1; s_norm_buf[r1] = ov1 * ov1;
       float ov2 = bf16_load(bf16_store(oa2)); so[r2] = ov2; s_norm_buf[r2] = ov2 * ov2;
       float ov3 = bf16_load(bf16_store(oa3)); so[r3] = ov3; s_norm_buf[r3] = ov3 * ov3;
+#endif
     }
 #else
     uint r0 = sg;
@@ -747,18 +765,9 @@ void main() {
     #undef GDN_P4_ROW
 #endif
   }
+#ifndef GDN_DVSPLIT4
   barrier();
 
-#ifdef GDN_DVSPLIT4
-  // Stage this slice's bf16-rounded outputs and their per-row squares: the
-  // norm-apply kernel replays the fused epilogue's exact stride-64..1
-  // tree_reduce32 over all 128 rows, so the rms result is bit-identical.
-  if (tid < 32u) {
-    uint r = row_base + tid;
-    y_buf.v[params.output_offset + head * 128u + r] = bf16_store(so[r]);
-    ssq_buf.v[head * 128u + r] = s_norm_buf[r];
-  }
-#else
   // Phase 3: Gated RMSNorm epilogue with zero extra barriers (SGs 0..3 each
   // run the exact stride-64..1 tree_reduce32, bit-identical to gdn_norm_epilogue).
   if (tid < 128u) {

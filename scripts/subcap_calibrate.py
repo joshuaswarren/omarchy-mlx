@@ -109,6 +109,10 @@ def ms_per_submit(profile_path, grace_seconds=10.0):
 def percentile(vals, p):
     if not vals:
         return 0.0
+    if len(vals) < 2:
+        # statistics.quantiles needs >= 2 points; a one-submission
+        # profile pass must not take down the whole summary.
+        return float(vals[0])
     return statistics.quantiles(vals, n=100, method="inclusive")[p - 1]
 
 

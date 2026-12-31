@@ -1,8 +1,8 @@
 {
  "schema": "omarchy/lean-proof-receipt/v1",
- "date": "2026-12-30",
- "host": "worker-j5",
- "proof_commit": "b8705eb1cf3b43c832eac37e054a1025a481b7b6",
+ "date": "2026-12-31",
+ "host": "offload-build",
+ "proof_commit": "baab24df1e09581c9382d8284cf3de17e2726372",
  "coreglass_ref": "945c2ea542bfe1e6d2eb7935bab711382cc64553",
  "toolchain": "leanprover/lean4:v4.35.0",
  "lake_build": {
@@ -18,7 +18,7 @@
   },
   {
    "path": "overlay/mlx/backend/omarchy/allocator.cpp",
-   "sha256": "ddddd7eb5c7b9c4d5944c84a4246f0537bf36b2e7aeb78cd2b027c9840772927"
+   "sha256": "e5089ad313c0c13583316cd0111503f92ea419b977d4e6f821a4b69576063b59"
   },
   {
    "path": "overlay/mlx/backend/omarchy/dep_tracker.h",
@@ -26,7 +26,7 @@
   },
   {
    "path": "overlay/mlx/backend/omarchy/device.h",
-   "sha256": "bb002d8f356fd92c86c80c17c85eb34606b69122b7bf1fb8af5ec9e7b8a4155d"
+   "sha256": "3a23753f204f361b60bff6131fe0895559747cbf7487f847e5f5faf43f95a580"
   },
   {
    "path": "overlay/mlx/backend/omarchy/encoder.cpp",
@@ -34,7 +34,7 @@
   },
   {
    "path": "overlay/mlx/backend/omarchy/encoder.h",
-   "sha256": "34293c20ed7f76b0910aefcb5ff2ebae83ec93f9f7539c8c3370795d9b0f94b0"
+   "sha256": "f788e69ede5553bbab8a3675fb39028e2d21c5eaea01fbbe711707e2e44d1cab"
   },
   {
    "path": "overlay/mlx/backend/omarchy/fused_chain.cpp",
@@ -46,7 +46,7 @@
   },
   {
    "path": "overlay/mlx/backend/omarchy/primitives.cpp",
-   "sha256": "1025d33285e3865903130e432ff4766612522479d566408ffc66935e10d8c2c5"
+   "sha256": "002e3c52a065c3551867c1c4a89533743f7e051a12a86ffeab0e591062af7072"
   },
   {
    "path": "overlay/mlx/backend/omarchy/qmm_prefill_select.h",
