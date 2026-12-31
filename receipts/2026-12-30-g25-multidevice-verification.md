@@ -66,6 +66,9 @@ OPENBLAS_NUM_THREADS=1 PYTHONPATH=<worktree> python -m pytest -q -rs \
 Both counts match the branch receipt's `software_checks` (21, then 109 with 5
 subtests), and the MLX binary hashes match the receipt's second check exactly
 (`core…so=sha256:488b7b2df84f738d`, `libmlx.so=sha256:2ce0d7cd60baff1e`).
+The 21 is pytest's own count: `tests/test_expert_sharding.py` defines 16 test
+functions, one of them parametrized `bits` × `paged` = 3 × 2, so
+15 + 6 = 21 collected.
 The receipt names a *patched* MLX-LM 0.31.3 for that leg; this run used the
 stock PyPI wheel and reached the same counts.
 
@@ -80,11 +83,19 @@ Transcripts and host probes are archived with SHA256SUMS under
    script's `--plan` path never writes those fields, so the receipt is a
    header-only plan plus software checks.
 2. **No PR** for `agent/g25-multidevice-0ab90c0f`.
-3. **No other G25 decode receipt on any ref.** A search of every `receipts/`
-   file added on any ref (`git log --all --diff-filter=A --name-only --
-   receipts`) finds only `receipts/2026-12-30-g25-multidevice-plan.json`
-   (nulls) and `receipts/2026-12-30-g25-gpt-oss-120b/preflight.json`
-   (`"status": "blocked_before_inference"`, 120B, single host).
+3. **No two-device decode receipt on any ref.** Every `receipts/` file ever
+   added on any ref, filtered to `g25`, is 29 files in four receipts
+   (`git log --all --diff-filter=A --name-only -- receipts | sort -u | grep -i
+   g25`), and none is a decode across two devices:
+   - `receipts/2026-12-30-g25-multidevice-plan.json` — this branch's
+     header-only plan, `live_decode` all null;
+   - `receipts/2026-12-30-g25-gpt-oss-120b/preflight.json` —
+     `"status": "blocked_before_inference"`, 120B, one host, `"measurements": []`;
+   - `receipts/2026-12-27-g25-moe-mixed-quant-pass/*` — a quantization-pass
+     receipt (17 passed, 1 skipped, no MLX runtime on that guest), no decode;
+   - `receipts/2026-12-30-g25-moe-expert-placement/*` — the merged VRAM/RAM
+     placement receipt, one device per leg (an Intel Arc Pro B60 and, separately,
+     the Apple M1 Max), stating "The 95B leg was not run. No speed claim."
 4. **Scale is untested.** The largest fixture in `tests/test_expert_sharding.py`
    is 2 layers × 7 experts at width 64; the planned target is 48 layers × 512
    experts, top-k 10, 176.94B text parameters, 83.05 GB expert pool and a
