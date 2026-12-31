@@ -2,7 +2,7 @@
  "schema": "omarchy/lean-proof-receipt/v1",
  "date": "2026-12-31",
  "host": "worker-j13",
- "proof_commit": "11b6b922fa7ab8042ebb0aa60650f86f8b7c1e77",
+ "proof_commit": "99f5aa4a88cb5711e2aa8f36711e10df8e7f4e68",
  "coreglass_ref": "945c2ea542bfe1e6d2eb7935bab711382cc64553",
  "toolchain": "leanprover/lean4:v4.35.0",
  "lake_build": {
@@ -38,7 +38,7 @@
   },
   {
    "path": "overlay/mlx/backend/omarchy/fused_chain.cpp",
-   "sha256": "8f550d57aad7ebd66f988da1dc9ba03fbcfbf9775ff00d6706ec9aed991ebf76"
+   "sha256": "f601f198280e35d856c8d422b47d6121c826812931782934ee5b83ea7faa5ca0"
   },
   {
    "path": "overlay/mlx/backend/omarchy/fused_chain.h",
@@ -46,15 +46,15 @@
   },
   {
    "path": "overlay/mlx/backend/omarchy/primitives.cpp",
-   "sha256": "636e7970e41545df2fdaf9e4ce17a276018d0f655d119c5ea8ea23e6b9cdd22a"
+   "sha256": "663b6e5ee405ec63b0fc86e93d077f773e97d2b2e3d4901d0cd2fd4d111cc998"
   },
   {
    "path": "overlay/mlx/backend/omarchy/qmm_prefill_select.h",
-   "sha256": "1e1a5469b3c23689494d7f49d58acf2a8e2337e0cb67d52fce24d91713e29fb4"
+   "sha256": "cdb6887febe5ace0e26057c33ac4aedea7f35afec5b1cd463b5f33f22ef9ad0a"
   },
   {
    "path": "overlay/mlx/backend/omarchy/shaders/qmm_coopmat.comp",
-   "sha256": "920d3cc7d6f0cbcbb9af3fa430bde229fc68728a50f48af697215a4e4857a951"
+   "sha256": "ff061cfc739abd3bd7684eb244ac6305f0dabab83bcf29bd9235dfcb78a41ef9"
   },
   {
    "path": "overlay/mlx/backend/omarchy/shaders/qmm_vec.comp",
