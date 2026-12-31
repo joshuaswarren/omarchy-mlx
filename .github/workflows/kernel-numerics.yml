@@ -26,14 +26,16 @@ name: Kernel numerics spec
 # every registered kernel (the pin table of proofs/verify_pin.py, the
 # sources the proofs/ models assert properties of). Freshness is digest
 # equality: a kernel or proof module whose bytes moved after the receipt
-# makes it stale, and a kernel the receipt does not cover fails as missing.
+# makes it stale, and a kernel the receipt does not cover fails as missing. A
+# receipt that names another Coreglass commit than the pinned one is stale too.
 # The job runs offline, in seconds, on every PR; its negative control plants
 # missing and stale copies and requires the gate to reject them
 # (scripts/ci/coreglass_kernel_proof_receipts.py). The existing ruleset on main
 # requires two checks:
 #
-#   numerics spec    Requires a green coreglass-spec-gate and
-#                    coreglass-spill-occupancy-spec, and determines which
+#   numerics spec    Requires a green coreglass-spec-gate,
+#                    coreglass-spill-occupancy-spec and
+#                    coreglass-kernel-proof-receipts, and determines which
 #                    changes need runtime parity.
 #   FP16 bit-parity  Builds the differential binaries, runs every lavapipe
 #                    gate (including FP16/BF16 rounding against fixed bits),
@@ -170,7 +172,7 @@ jobs:
 
   spec:
     name: numerics spec
-    needs: [coreglass-spec-gate, coreglass-spill-occupancy-spec]
+    needs: [coreglass-spec-gate, coreglass-spill-occupancy-spec, coreglass-kernel-proof-receipts]
     # A skipped required job counts as green. Propagate failures explicitly.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
@@ -182,6 +184,7 @@ jobs:
         run: |
           test "${{ needs.coreglass-spec-gate.result }}" = success
           test "${{ needs.coreglass-spill-occupancy-spec.result }}" = success
+          test "${{ needs.coreglass-kernel-proof-receipts.result }}" = success
       - uses: actions/checkout@v4
         with:
           # Shallow: the scope step compares two trees, so the base commit

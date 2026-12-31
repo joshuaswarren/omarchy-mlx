@@ -47,3 +47,10 @@ python3 scripts/ci/coreglass_spec_bundle.py emit --pack ane-hardware
 
 All three read `.work/coreglass/specs`. Review the diff of each pack copy before
 you commit it.
+
+The Lean 4 proof receipt names the same pin and goes stale with it. Delete the
+old `lean-proof-receipt.json` and regenerate it in the same change:
+
+```sh
+python3 scripts/ci/coreglass_kernel_proof_receipts.py emit --out receipts/<date>-lean-proof-receipts
+```
