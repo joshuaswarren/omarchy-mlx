@@ -1,0 +1,104 @@
+name: Sparse-format report
+
+# The merge gate for the sparse texture residency mapping (#2763). The
+# omarchy device layer queries vkGetPhysicalDeviceImageFormatProperties and
+# vkGetPhysicalDeviceSparseImageFormatProperties for every enabled sparse
+# format (overlay/mlx/backend/omarchy/sparse_formats.h); this job holds the
+# emitted mlx-omarchy-info report to what those queries may legally say:
+#
+#  - the focused doctest suite (omarchy_sparse_formats_tests) pins the
+#    probe against stubbed entry points, the enabled-format table contract,
+#    and — on this runner's lavapipe — the live report's invariants;
+#  - scripts/ci/sparse_format_report.py checks the JSON report against the
+#    header table (row coverage, per-row bit invariants, feature
+#    implications) and plants ten corruptions that must all be refused.
+#
+# On lavapipe the sparseBinding feature is off, so the feature-implies rule
+# carries the negative direction: a report with any support bit under a
+# feature-less driver fails. A sparse-capable driver (the eGPU battery)
+# exercises the positive direction through the same rules.
+#
+# Like kernel-numerics.yml this is a merge gate with no path filter: a
+# required status check cannot come from a path-filtered workflow, because
+# a pull request the filter skips never reports it.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: sparse-format-report-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CMAKE_BUILD_PARALLEL_LEVEL: 2
+
+jobs:
+  report:
+    name: sparse-format-report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache pinned MLX source archive
+        uses: actions/cache@v4
+        with:
+          path: .work/mlx-*.tar.gz
+          key: mlx-archive-${{ hashFiles('mlx.lock') }}
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build libvulkan-dev \
+            libopenblas-dev libblas-dev liblapack-dev liblapacke-dev \
+            mesa-vulkan-drivers
+      - name: Prepare patched MLX tree
+        run: bash scripts/prepare-mlx.sh
+      - name: Configure (CPU-only, omarchy backend, tests on)
+        env:
+          CMAKE_INCLUDE_PATH: /usr/include/openblas
+        run: |
+          cmake -S .work/mlx -B .work/build -G Ninja \
+            -DMLX_BUILD_OMARCHY=ON -DMLX_BUILD_CPU=ON \
+            -DMLX_BUILD_METAL=OFF -DMLX_BUILD_CUDA=OFF \
+            -DMLX_BUILD_TESTS=ON -DMLX_BUILD_EXAMPLES=OFF \
+            -DMLX_BUILD_BENCHMARKS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+      - name: Build the info CLI and the sparse-format test suite
+        run: |
+          cmake --build .work/build --target mlx-omarchy-info \
+            omarchy_sparse_formats_tests
+      - name: Select the software Vulkan driver
+        run: |
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
+      - name: Run the sparse-format tests (software Vulkan)
+        env:
+          MLX_OMARCHY_ALLOW_NON_APPLE: "1"
+        run: |
+          ctest --test-dir .work/build \
+            -R '^omarchy_sparse_formats_tests$' \
+            --no-tests=error --output-on-failure --timeout 120
+      - name: Emit the sparse-format report
+        env:
+          MLX_OMARCHY_ALLOW_NON_APPLE: "1"
+        run: |
+          .work/build/tools/mlx-omarchy-info/mlx-omarchy-info --json \
+            > sparse-format-report.json
+          python3 -c "import json; r = json.load(open('sparse-format-report.json')); assert r['sparse_formats'], r"
+      - name: Check the report against the enabled-format table
+        run: |
+          python3 scripts/ci/sparse_format_report.py check \
+            sparse-format-report.json \
+            overlay/mlx/backend/omarchy/sparse_formats.h
+      - name: Negative control (every planted corruption must be refused)
+        run: |
+          python3 scripts/ci/sparse_format_report.py negative-control \
+            sparse-format-report.json \
+            overlay/mlx/backend/omarchy/sparse_formats.h

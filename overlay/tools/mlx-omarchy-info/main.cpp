@@ -397,6 +397,32 @@ void print_json(uint32_t index) {
       caps.max_descriptor_set_storage_buffers,
       true);
   num_field("non_apple_dev_override", non_apple ? 1 : 0, true);
+  // Sparse-format residency report (sparse_formats.h). Identity fields come
+  // from the compiled-in table so a simulated report still names every
+  // enabled format; the bits come from the capability report, whose rows
+  // are compile-pinned to the same table.
+  num_field("sparse_binding", caps.sparse_binding ? 1 : 0, true);
+  num_field(
+      "sparse_binding_feature", caps.sparse_binding_feature ? 1 : 0, true);
+  std::cout << "  \"sparse_formats\": [\n";
+  for (size_t i = 0; i < omarchy::sparse_format_count; ++i) {
+    const auto& row = omarchy::sparse_enabled_formats[i];
+    const auto& sup = caps.sparse_formats[i];
+    std::cout << "    {\"name\": \"" << json_escape(row.name) << "\", "
+              << "\"format\": \"" << json_escape(row.symbol) << "\", "
+              << "\"format_value\": "
+              << static_cast<unsigned long long>(sup.format) << ", "
+              << "\"usage\": " << static_cast<unsigned long long>(sup.usage)
+              << ", \"binding\": " << (sup.binding ? 1 : 0)
+              << ", \"residency\": " << (sup.residency ? 1 : 0)
+              << ", \"aliased\": " << (sup.aliased ? 1 : 0)
+              << ", \"sparse_property_count\": " << sup.sparse_property_count
+              << ", \"granularity\": [" << sup.granularity.width << ", "
+              << sup.granularity.height << ", " << sup.granularity.depth
+              << "]" << (i + 1 < omarchy::sparse_format_count ? "},\n"
+                                                              : "}\n");
+  }
+  std::cout << "  ],\n";
   if (caps.simulated) {
     num_field("simulated", 1, true);
     str_field("simulation_profile", caps.simulation_profile, true);
@@ -464,6 +490,23 @@ void print_text(uint32_t index) {
             << "\n";
   std::cout << "  16-bit storage:    "
             << (caps.storage_buffer_16bit_access ? "yes" : "no") << "\n";
+  std::cout << "  sparse binding:    " << (caps.sparse_binding ? "yes" : "no")
+            << " (feature: " << (caps.sparse_binding_feature ? "yes" : "no")
+            << ")\n";
+  for (size_t i = 0; i < omarchy::sparse_format_count; ++i) {
+    const auto& row = omarchy::sparse_enabled_formats[i];
+    const auto& sup = caps.sparse_formats[i];
+    std::cout << "  sparse format " << row.name << ":  "
+              << "binding=" << (sup.binding ? "yes" : "no")
+              << " residency=" << (sup.residency ? "yes" : "no")
+              << " aliased=" << (sup.aliased ? "yes" : "no");
+    if (sup.residency) {
+      std::cout << " granularity=" << sup.granularity.width << "x"
+                << sup.granularity.height << "x" << sup.granularity.depth
+                << " (" << sup.sparse_property_count << " rows)";
+    }
+    std::cout << "\n";
+  }
   std::cout << "  max compute shm:   " << caps.max_compute_shared_memory_size
             << " B\n";
   std::cout << "  max wg invocations:"

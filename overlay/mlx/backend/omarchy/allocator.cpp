@@ -678,15 +678,20 @@ std::shared_ptr<TexturePage> CommandEncoder::dispatch_texture_upload(
   const bool sparse = request_sparse && transfer.sparse_queue != VK_NULL_HANDLE;
   const auto handle = device_.handle();
   auto page = std::make_shared<TexturePage>(handle, extent, sparse);
+  // The sparse-format table (sparse_formats.h) owns the page shape: the
+  // capability report probes these exact parameters, so the creator reads
+  // them back from the table and cannot drift.
+  const SparseFormatRow& sparse_row =
+      sparse_enabled_formats[kSparseTexturePageRow];
   VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   ci.flags = sparse ? VK_IMAGE_CREATE_SPARSE_BINDING_BIT : 0;
-  ci.imageType = VK_IMAGE_TYPE_2D;
-  ci.format = VK_FORMAT_R8_UINT;
+  ci.imageType = kSparseImageType;
+  ci.format = sparse_row.format;
   ci.extent = page->extent;
   ci.mipLevels = ci.arrayLayers = 1;
-  ci.samples = VK_SAMPLE_COUNT_1_BIT;
-  ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-  ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+  ci.samples = kSparseImageSamples;
+  ci.tiling = kSparseImageTiling;
+  ci.usage = sparse_row.usage;
   auto& dt = vk::device_table();
   VkImage image;
   VKX_CHECK(dt.CreateImage(handle, &ci, nullptr, &image));

@@ -439,6 +439,23 @@ target_compile_options(omarchy_sparse_texture_parity
 target_link_options(omarchy_sparse_texture_parity
                     PRIVATE ${SANITIZER_LINK_FLAGS})
 
+# Sparse-format residency mapping: the probe against stubbed core 1.0
+# physical-device entry points, the enabled-format table contract, and —
+# when the host has a Vulkan driver — the hardware report's live agreement.
+add_executable(omarchy_sparse_formats_tests
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_sparse_formats.cpp)
+target_link_libraries(omarchy_sparse_formats_tests PRIVATE mlx doctest)
+target_compile_options(omarchy_sparse_formats_tests
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_sparse_formats_tests
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
+
+add_test(NAME omarchy_sparse_formats_tests
+         COMMAND omarchy_sparse_formats_tests)
+set_tests_properties(omarchy_sparse_formats_tests PROPERTIES
+                     ENVIRONMENT "MLX_OMARCHY_ALLOW_NON_APPLE=1"
+                     TIMEOUT 120)
+
 # Device extension-name selection: pure C++, no GPU, no Vulkan, no mlx
 # linkage. device_exts.cpp is deliberately free of all three.
 add_executable(omarchy_device_exts_tests

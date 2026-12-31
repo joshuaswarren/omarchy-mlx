@@ -26,6 +26,7 @@
 #include "mlx/backend/omarchy/device_local_activations.h"
 #include "mlx/backend/omarchy/env.h"
 #include "mlx/backend/omarchy/rdna_fa_select.h"
+#include "mlx/backend/omarchy/sparse_formats.h"
 
 namespace mlx::core::io {
 class Reader;
@@ -180,6 +181,20 @@ struct CapabilityReport {
   // has no SPIR-V capability; the shader-visible sparse texture rows in
   // m2v_route.cpp are SparseResidency and MinLod.
   bool sparse_binding{false};
+  // Raw VkPhysicalDeviceFeatures::sparseBinding, before the sparse-queue
+  // requirement is applied. sparse_binding is the enable pair derived from
+  // this bit plus the queue. The raw bit is provenance, not an upper bound:
+  // some drivers accept sparse create-flag queries while the feature is off
+  // (measured on Mesa 22.3.6 lavapipe), so row bits imply the enable pair's
+  // use, never the raw bit (sparse_formats.h).
+  bool sparse_binding_feature{false};
+  // Driver-truth sparse residency support bits per enabled format
+  // (sparse_formats.h): what vkGetPhysicalDeviceImageFormatProperties and
+  // vkGetPhysicalDeviceSparseImageFormatProperties return for the exact
+  // image shape the sparse page path creates. Rows follow
+  // sparse_enabled_formats in order; the length is compile-pinned to the
+  // table.
+  std::array<SparseFormatSupport, sparse_format_count> sparse_formats{};
   // True when the device exposes VK_EXT_shader_atomic_float with the
   // shaderBufferFloat32AtomicAdd feature: measured true on llvmpipe;
   // the M1 G13G B1 Honeykrisp does not advertise the extension at all

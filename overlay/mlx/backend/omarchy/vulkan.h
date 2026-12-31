@@ -91,6 +91,12 @@ struct InstanceTable {
   PFN_vkGetPhysicalDeviceFeatures2 GetPhysicalDeviceFeatures2{nullptr};
   PFN_vkGetPhysicalDeviceMemoryProperties2 GetPhysicalDeviceMemoryProperties2{
       nullptr};
+  // Core 1.0 physical-device entry points for the sparse-format residency
+  // probe (sparse_formats.h).
+  PFN_vkGetPhysicalDeviceImageFormatProperties
+      GetPhysicalDeviceImageFormatProperties{nullptr};
+  PFN_vkGetPhysicalDeviceSparseImageFormatProperties
+      GetPhysicalDeviceSparseImageFormatProperties{nullptr};
   PFN_vkGetPhysicalDeviceQueueFamilyProperties
       GetPhysicalDeviceQueueFamilyProperties{nullptr};
   // Optional (core 1.1): loaded best-effort for the global-priority

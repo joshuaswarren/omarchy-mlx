@@ -641,6 +641,15 @@ CapabilityReport collect_capabilities(
   // device enables.
   caps.sparse_binding = feats2.features.sparseBinding == VK_TRUE &&
       info.sparse_queue_family != VK_QUEUE_FAMILY_IGNORED;
+  caps.sparse_binding_feature = feats2.features.sparseBinding == VK_TRUE;
+  // Per-format sparse residency truth (sparse_formats.h): queried from the
+  // driver for every enabled format, never assumed from the feature bit.
+  for (size_t i = 0; i < sparse_format_count; ++i) {
+    caps.sparse_formats[i] =
+        probe_sparse_format(sparse_enabled_formats[i], pd,
+                            it.GetPhysicalDeviceImageFormatProperties,
+                            it.GetPhysicalDeviceSparseImageFormatProperties);
+  }
   // Extension-gated features: the extension name must be listed AND the
   // feature bit must be on. llvmpipe advertises VK_EXT_shader_atomic_float
   // and clears the float32 buffer-add bit only when it truly lacks it;
@@ -1003,6 +1012,14 @@ bool Runtime::init_impl() {
       reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties2>(
           vk::GetInstanceProcAddr(
               instance, "vkGetPhysicalDeviceMemoryProperties2"));
+  it.GetPhysicalDeviceImageFormatProperties =
+      reinterpret_cast<PFN_vkGetPhysicalDeviceImageFormatProperties>(
+          vk::GetInstanceProcAddr(
+              instance, "vkGetPhysicalDeviceImageFormatProperties"));
+  it.GetPhysicalDeviceSparseImageFormatProperties =
+      reinterpret_cast<PFN_vkGetPhysicalDeviceSparseImageFormatProperties>(
+          vk::GetInstanceProcAddr(
+              instance, "vkGetPhysicalDeviceSparseImageFormatProperties"));
   it.GetPhysicalDeviceQueueFamilyProperties =
       reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties>(
           vk::GetInstanceProcAddr(
@@ -1022,6 +1039,8 @@ bool Runtime::init_impl() {
   if (!it.EnumeratePhysicalDevices || !it.GetPhysicalDeviceProperties2 ||
       !it.GetPhysicalDeviceFeatures2 ||
       !it.GetPhysicalDeviceMemoryProperties2 ||
+      !it.GetPhysicalDeviceImageFormatProperties ||
+      !it.GetPhysicalDeviceSparseImageFormatProperties ||
       !it.GetPhysicalDeviceQueueFamilyProperties || !it.CreateDevice ||
       !it.DestroyInstance || !it.EnumerateDeviceExtensionProperties) {
     error = "[omarchy] Vulkan instance does not expose required 1.3 functions.";
