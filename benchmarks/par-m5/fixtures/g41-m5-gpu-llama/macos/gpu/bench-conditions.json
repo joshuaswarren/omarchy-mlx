@@ -1,0 +1,6 @@
+{
+  "on_ac": true,
+  "cpu_busy_percent": 2,
+  "backlight_percent": 50,
+  "low_power_mode": false
+}

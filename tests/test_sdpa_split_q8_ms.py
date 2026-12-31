@@ -227,15 +227,13 @@ def run_runtime_parity(bench: bool, require_verified: bool) -> int:
         vs_f64 = float(np.max(np.abs(new_np - ref_f64)))
         assert vs_f64 <= 1e-2, f"{name}: vs_f64={vs_f64} > 1e-2"
 
-        if mask_kind == "all_masked" and not use_sinks:
-            # Online kernel may produce NaN on all-masked without sinks; Split-K returns 0.0 matching ref_f64
-            vs_online_str = "n/a(all-masked)"
-        else:
-            vs_online = float(np.max(np.abs(new_np - old_np)))
-            assert vs_online <= 1e-2, f"{name}: vs_online={vs_online} > 1e-2"
-            vs_online_str = f"{vs_online:.2e}"
+        vs_online = float(np.max(np.abs(new_np - old_np)))
+        assert vs_online <= 1e-2, f"{name}: vs_online={vs_online} > 1e-2"
+        if mask_kind == "all_masked":
+            assert vs_f64 == 0.0, f"{name}: fully masked split output must be zero"
+            assert vs_online == 0.0, f"{name}: fully masked online output must be zero"
 
-        print(f"sdpa_split_q8 {name:42s}: vs_f64={vs_f64:.2e} vs_online={vs_online_str} det=0.0", flush=True)
+        print(f"sdpa_split_q8 {name:42s}: vs_f64={vs_f64:.2e} vs_online={vs_online:.2e} det=0.0", flush=True)
 
     if bench:
         for label, hq, hkv, k_len in [

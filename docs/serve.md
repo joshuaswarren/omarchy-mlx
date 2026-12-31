@@ -612,8 +612,38 @@ one request across cards.
 - `pool.live_devices`, `pool.running_devices` and `pool.evicted` report
   the devices not evicted, the devices with a live worker, and the
   devices lost.
-- Balance: each request goes to the worker with the fewest requests in
-  flight, round-robin among equals.
+- Balance: `submit(request)` goes to the worker with the fewest requests
+  in flight, round-robin among equals.
+- `submit(request, priority=1)` is a slot admission: it goes to the coolest
+  eGPU once any live card's thermal throttle level is past
+  `THERMAL_SAFE_LEVEL` (0: any reported throttle), then prefers the eGPU
+  with the most free VRAM (total minus used bytes), then the lowest GPU busy
+  percentage. Positive priority affects placement, not queue order. With
+  multiple live eGPUs the pool reads `mlx-omarchy-info --list-devices --json`
+  and matches workers by PCI address or, without one, by unique device name.
+  Only complete VRAM and load readings compete, whatever their throttle
+  level. Ties and unavailable inventory use normal balancing.
+- The throttle level is the inventory row's optional `thermal_throttle_level`
+  (a non-negative integer, higher is deeper); a missing or malformed value
+  is unreported, not 0. `mlx-omarchy-info` does not emit the key yet: until a
+  driver's row carries it every card reads as unreported and placement is by
+  free VRAM and load, as before.
+- Slot-admission telemetry: every placement that read the inventory is
+  recorded on `pool.admissions` (oldest first, most recent 64) and passed to
+  the `DevicePool(..., on_admission=callback)` callback when there is one; a
+  raising callback is logged and the placement stands. One payload names the
+  card the slot went to and carries every scanned eGPU's level:
+
+  ```json
+  {"event": "slot_admission", "device_id": "0000:09:00.0", "device_index": 1,
+   "throttle_levels": {"0000:05:00.0": 2, "0000:09:00.0": 0},
+   "safe_throttle_level": 0, "thermal_routing": true, "attempt": 0}
+  ```
+
+  `device_id` is the PCI address (or the name without one), `throttle_levels`
+  is keyed the same way and `null` for a card that reported no level, and
+  `thermal_routing` says whether any card was past the safe level. The one
+  failover hop is a second payload with `"attempt": 1`.
 - Failover: a worker that reports `VK_ERROR_DEVICE_LOST`, exits, or cannot
   start is evicted and its request is retried once on a surviving eGPU.
   When no eGPU is left the internal GPU takes over, and only then is its
@@ -622,8 +652,12 @@ one request across cards.
 - Without an eGPU the internal GPU serves alone; with no device the pool
   raises.
 
-`tests/test_device_pool.py` covers classification, balance, and failover
-with real worker processes.
+`tests/test_device_pool.py` covers classification, balance, failover, and
+thermal slot routing with its telemetry, with real worker processes.
+See [concurrent agent slots across eGPUs](BENCHMARKS.md#concurrent-agent-slots-across-egpus)
+for the one-, two- and three-card benchmark and CI receipt, and
+[agent slots on one eGPU with a shared prefix](BENCHMARKS.md#agent-slots-on-one-egpu-with-a-shared-prefix)
+for the 4-, 8- and 16-slot batched benchmark on one card.
 
 ## Install and check the backend
 
@@ -761,6 +795,12 @@ This is an advertisement of the cut the server applies, not a promise about a
 real die: the states and ceilings are pinned by unit tests with scripted
 readings (`tests/test_serve_thermal_slots.py`), and no Apple Silicon run has
 driven them under real pressure yet.
+
+The ceiling says how many slots this host admits. Which eGPU a slot lands on
+is the [device pool](#egpu-device-pool)'s call: an admission reads each
+card's reported thermal throttle level and, once one is past the safe level,
+goes to the coolest card, with the chosen card and every card's level
+recorded as `slot_admission` telemetry.
 
 ### Interactive priority for dedicated MLX-LM workers
 

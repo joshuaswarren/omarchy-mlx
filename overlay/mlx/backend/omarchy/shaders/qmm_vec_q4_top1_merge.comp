@@ -78,27 +78,31 @@ void main() {
     }
   }
 
-  s_vals[tid] = best_v;
-  s_idxs[tid] = best_i;
-  barrier();
+  // Only retiring lanes publish. Each slot is written once, so later
+  // rounds cannot overwrite a peer's input and need no second barrier.
+  for (uint stride = 64u; stride > 0u; stride >>= 2u) {
+    if (tid >= stride && tid < 4u * stride) {
+      s_vals[tid] = best_v;
+      s_idxs[tid] = best_i;
+    }
+    barrier();
 
-  for (uint stride = 128u; stride > 0u; stride >>= 1u) {
     if (tid < stride) {
-      uint ci = s_idxs[tid + stride];
-      if (ci != 0xFFFFFFFFu) {
-        uint mi = s_idxs[tid];
-        float cv = s_vals[tid + stride];
-        if (mi == 0xFFFFFFFFu || challenger_wins(s_vals[tid], mi, cv, ci)) {
-          s_vals[tid] = cv;
-          s_idxs[tid] = ci;
+      for (uint peer = 1u; peer < 4u; ++peer) {
+        uint other = tid + peer * stride;
+        uint ci = s_idxs[other];
+        float cv = s_vals[other];
+        // An empty lane's (-inf, UINT_MAX) loses even to a valid -inf.
+        if (challenger_wins(best_v, best_i, cv, ci)) {
+          best_v = cv;
+          best_i = ci;
         }
       }
     }
-    barrier();
   }
 
   if (tid == 0u) {
     out_tokens.values[params.output_offset + batch_idx] =
-        (s_idxs[0] == 0xFFFFFFFFu) ? 0u : s_idxs[0];
+        (best_i == 0xFFFFFFFFu) ? 0u : best_i;
   }
 }

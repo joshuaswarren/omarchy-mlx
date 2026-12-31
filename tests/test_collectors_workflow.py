@@ -25,6 +25,7 @@ REQUIRED_PATHS = {
     "tests/**",
     "qualification-kit/**",
     ".github/workflows/community-data.yml",
+    ".github/workflows/release-cadence-check.yml",
     ".github/workflows/serve-catalog-refresh.yml",
 }
 

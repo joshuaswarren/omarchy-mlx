@@ -1,0 +1,39 @@
+{
+  "kernel": "Q4/Q8 KV Split-K pass 1, Vulkan (sdpa_decode_split_q8_ms_p1.comp) - spec-evidence re-pin after the 2026-12-31 rebase",
+  "date": "2026-12-31",
+  "sidecar": "overlay/mlx/backend/omarchy/shaders/sdpa_decode_split_q8_ms_p1.comp.spec-evidence.json",
+  "source_sha256_before": "233e80ff1a75175544bde641cc2a132a413efd706455d78a25b09157d99227d0",
+  "source_sha256_after": "81119c32175c77ea60da0dacc504e7bf0f2ab63a065eb8d41a1f2779d775d1b0",
+  "change": "Re-pin only; no shader bytes change in this commit. The 2026-12-31 rebase onto e1f21dae1 resolved an add/add conflict on this sidecar by keeping the pre-rebase pin (233e80ff), which matches no shader in the post-rebase tree, so coreglass-spec-gate went red (run 52929156584, job 163867455549: need measured evidence with source_sha256 matching the source).",
+  "device": "Apple M1 Max G13C C0 (T6001), subgroup 32, host jw16-linux, Vulkan Borealis (Mesa) driver 109060195, api 4211051; device forced with MESA_VK_DEVICE_SELECT=10005:6001; every GPU submit under flock /tmp/m1-gpu.lock",
+  "cross_check_device": "Intel Arc Pro B60 (BMG G21, 8086:e211), driver 109064193, subgroup 32 - full grid also bit-parity there (75/75 PARITY, exit 0)",
+  "environment": "jw16 up 7 days, load average near 2. Bit-parity claims only; no timing claim is taken in this receipt.",
+  "baseline_lineage": "1e9b26f1 (#3119, the 2026-12-29 measurement baseline) -> e1f21dae1 (rebase target): sdpa_decode_split_q8_ms_p1.comp differs by 21 lines (hoisted mask flags, loop-carried index increments, STAGE_K64-scoped broadcast-NEGINF skip); sdpa_decode_split_ms_p2.comp is byte-identical (f249d65b3eef3117efb8) on both commits, so the P2 fold of the recorded arrays is unchanged.",
+  "replay": [
+    "git fetch origin main perf/kvdecode-affine-sg32 && git worktree add /tmp/pr3135-jw16 origin/perf/kvdecode-affine-sg32 --detach",
+    "git show origin/main:overlay/mlx/backend/omarchy/shaders/sdpa_decode_split_q8_ms_p1.comp > /tmp/pr3135-baseline.comp  # 256ad444",
+    "MESA_VK_DEVICE_SELECT=10005:6001 flock /tmp/m1-gpu.lock bash tests/test_sdpa_split_affine_bits.sh /tmp/pr3135-baseline.comp",
+    "glslc -O --target-env=vulkan1.3 -DSPLIT_BITS=<bits> -DHEAD_DIM=128 -DSPLIT_R=4 <source.comp> -o <out>.spv",
+    "flock /tmp/m1-gpu.lock ./probe <a.spv> <b.spv> <bits> <bits> 128 4 131 0 2 2 32 affine 0 [dump.bin]  # probe = c++ -O2 -std=c++20 tools/sealkv_value_abba.cpp -lvulkan"
+  ],
+  "results": {
+    "harness": "tests/test_sdpa_split_affine_bits.sh, 19 configs x 4 probes: 75 PARITY, 0 MISMATCH, exit 0, all 75 device lines Apple M1 Max - run twice (logs /tmp/pr3135-apple.log, /tmp/pr3135-apple2.log on jw16)",
+    "harness_intel_cross_check": "same harness on Intel Arc Pro B60: 75 PARITY, exit 0 (log /tmp/pr3135-harness.log)",
+    "ab_observation_configs": "Q4 (4 4 128 4 131 0 2 2 32 affine 0) PARITY x3; Q8 (8 8 128 4 131 0 2 2 32 affine 0) PARITY x3",
+    "fixture_error_note": "Two earlier probes reported MISMATCH because the baseline SPV had been compiled with -DSPLIT_BITS=4 while the candidate used -DSPLIT_BITS=8 - a Q4 pipeline compared against a Q8 pipeline. The same config compiled with matching flags PARITYes; those MISMATCH lines are fixture error, not shader behavior.",
+    "self_determinism": "candidate-vs-candidate PARITY x5 and baseline-vs-baseline PARITY on the Q8 observation config; two candidate dispatch dumps hash identically",
+    "output_dumps": {
+      "q4_baseline": "53d75d121b17207edb2cd4614863bf2af77ab349b3f868c98277404b297ab5d5",
+      "q4_candidate": "53d75d121b17207edb2cd4614863bf2af77ab349b3f868c98277404b297ab5d5",
+      "q8_baseline": "d8699c1409d2736fd29d5de2508469c3041279984f3cc222e4b74320610ee92f",
+      "q8_candidate": "d8699c1409d2736fd29d5de2508469c3041279984f3cc222e4b74320610ee92f"
+    },
+    "old_vs_new_baseline_observation_configs": "1e9b26f1 shader vs 256ad444 shader: Q4 PARITY x2, Q8 PARITY x2; old-baseline vs candidate Q8 PARITY - the recorded arrays are byte-identical to the current candidate's outputs",
+    "spv_sha256": {
+      "baseline_bits4": "f2284e524112b14c3867a1773d6a3f45ced29139e6e38a383ca099bce0004d57",
+      "candidate_bits4": "0956cd6423a10dc23294396f67dd835528778471183e6fd6e9675ddb3807a897",
+      "candidate_bits8": "29a575514a16d7efca1aa5d4eb1ae158e73648629a564a5706251cc71b288e35"
+    }
+  },
+  "conclusion": "The candidate shader (81119c32) is bit-exact against the current baseline (256ad444) across the full grid on the target device and deterministic; the recorded observation arrays remain the measured values for the current head; source_sha256 is re-pinned from 233e80ff to 81119c32."
+}
