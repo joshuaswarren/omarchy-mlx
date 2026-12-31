@@ -1,0 +1,527 @@
+{
+ "schema": "coreglass/spec-pack/v1",
+ "pack": "ane-hardware",
+ "title": "ANE hardware address facts per chip, frozen from omarchy-ane@97f9a0a (G14)",
+ "invariants": [
+  {
+   "id": "ANE-ADT-ANE-T6030",
+   "kind": "limits",
+   "statement": "T6030: ADT 'ane' register-window base sits at 0x309400000 (13040091136); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a data/ane-soc/t6030.json: ane.reg[ane].base",
+   "metrics": {
+    "ane_base": {
+     "min": 13040091136,
+     "max": 13040091136
+    }
+   }
+  },
+  {
+   "id": "ANE-ADT-ANE-T6031",
+   "kind": "limits",
+   "statement": "T6031: ADT 'ane' register-window base sits at 0x3c9400000 (16261316608); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a data/ane-soc/t6031.json: ane.reg[ane].base",
+   "metrics": {
+    "ane_base": {
+     "min": 16261316608,
+     "max": 16261316608
+    }
+   }
+  },
+  {
+   "id": "ANE-ADT-ANE-T8122",
+   "kind": "limits",
+   "statement": "T8122: ADT 'ane' register-window base sits at 0x311400000 (13174308864); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a data/ane-soc/t8122.json: ane.reg[ane].base",
+   "metrics": {
+    "ane_base": {
+     "min": 13174308864,
+     "max": 13174308864
+    }
+   }
+  },
+  {
+   "id": "ANE-ADT-ENGINE-T6030",
+   "kind": "limits",
+   "statement": "T6030: ADT 'engine' register-window base (the 32 MiB engine window) sits at 0x308000000 (13019119616); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a data/ane-soc/t6030.json: ane.reg[engine].base",
+   "metrics": {
+    "engine_base": {
+     "min": 13019119616,
+     "max": 13019119616
+    }
+   }
+  },
+  {
+   "id": "ANE-ADT-ENGINE-T6031",
+   "kind": "limits",
+   "statement": "T6031: ADT 'engine' register-window base (the 32 MiB engine window) sits at 0x3c8000000 (16240345088); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a data/ane-soc/t6031.json: ane.reg[engine].base",
+   "metrics": {
+    "engine_base": {
+     "min": 16240345088,
+     "max": 16240345088
+    }
+   }
+  },
+  {
+   "id": "ANE-ADT-ENGINE-T8122",
+   "kind": "limits",
+   "statement": "T8122: ADT 'engine' register-window base (the 32 MiB engine window) sits at 0x310000000 (13153337344); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a data/ane-soc/t8122.json: ane.reg[engine].base",
+   "metrics": {
+    "engine_base": {
+     "min": 13153337344,
+     "max": 13153337344
+    }
+   }
+  },
+  {
+   "id": "ANE-DATAONLY-ENGINE-T6030",
+   "kind": "limits",
+   "statement": "T6030: data-only overlay ane-reg engine-window base sits at 0x308000000 (13019119616); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6030-ane-dataonly.dts: ane-reg engine window base",
+   "metrics": {
+    "engine_base": {
+     "min": 13019119616,
+     "max": 13019119616
+    }
+   }
+  },
+  {
+   "id": "ANE-DATAONLY-ENGINE-T6031",
+   "kind": "limits",
+   "statement": "T6031: data-only overlay ane-reg engine-window base sits at 0x3c8000000 (16240345088); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6031-ane-dataonly.dts: ane-reg engine window base",
+   "metrics": {
+    "engine_base": {
+     "min": 16240345088,
+     "max": 16240345088
+    }
+   }
+  },
+  {
+   "id": "ANE-DATAONLY-ENGINE-T6040",
+   "kind": "limits",
+   "statement": "T6040: data-only overlay ane-reg engine-window base sits at 0x484000000 (19394461696); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6040-ane-dataonly.dts: ane-reg engine window base",
+   "metrics": {
+    "engine_base": {
+     "min": 19394461696,
+     "max": 19394461696
+    }
+   }
+  },
+  {
+   "id": "ANE-DATAONLY-ENGINE-T6041",
+   "kind": "limits",
+   "statement": "T6041: data-only overlay ane-reg engine-window base sits at 0x484000000 (19394461696); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6041-ane-dataonly.dts: ane-reg engine window base",
+   "metrics": {
+    "engine_base": {
+     "min": 19394461696,
+     "max": 19394461696
+    }
+   }
+  },
+  {
+   "id": "ANE-DATAONLY-ENGINE-T8122",
+   "kind": "limits",
+   "statement": "T8122: data-only overlay ane-reg engine-window base sits at 0x310000000 (13153337344); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t8122-ane-dataonly.dts: ane-reg engine window base",
+   "metrics": {
+    "engine_base": {
+     "min": 13153337344,
+     "max": 13153337344
+    }
+   }
+  },
+  {
+   "id": "ANE-DATAONLY-ENGINE-T8132",
+   "kind": "limits",
+   "statement": "T8132: data-only overlay ane-reg engine-window base sits at 0x500000000 (21474836480); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t8132-ane-dataonly.dts: ane-reg engine window base",
+   "metrics": {
+    "engine_base": {
+     "min": 21474836480,
+     "max": 21474836480
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-DIE1-T6002",
+   "kind": "limits",
+   "statement": "T6002: device-tree overlay die-1 engine node (ane1: ane@284000000) sits at 0x284000000 (10804527104); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6002-ane-die1.dts: ane1: ane@284000000",
+   "metrics": {
+    "engine_base": {
+     "min": 10804527104,
+     "max": 10804527104
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-DIE1-T6022",
+   "kind": "limits",
+   "statement": "T6022: device-tree overlay die-1 engine node (ane1: ane@284000000) sits at 0x284000000 (10804527104); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6022-ane-die1.dts: ane1: ane@284000000",
+   "metrics": {
+    "engine_base": {
+     "min": 10804527104,
+     "max": 10804527104
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-T6000",
+   "kind": "limits",
+   "statement": "T6000: device-tree overlay engine node (ane@284000000) sits at 0x284000000 (10804527104); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t600x-ane.dtsi: ane@284000000",
+   "metrics": {
+    "engine_base": {
+     "min": 10804527104,
+     "max": 10804527104
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-T6001",
+   "kind": "limits",
+   "statement": "T6001: device-tree overlay engine node (ane@284000000) sits at 0x284000000 (10804527104); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6001-ane.dts: ane@284000000",
+   "metrics": {
+    "engine_base": {
+     "min": 10804527104,
+     "max": 10804527104
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-T6002",
+   "kind": "limits",
+   "statement": "T6002: device-tree overlay engine node (ane@284000000) sits at 0x284000000 (10804527104); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t600x-ane.dtsi: ane@284000000",
+   "metrics": {
+    "engine_base": {
+     "min": 10804527104,
+     "max": 10804527104
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-T6020",
+   "kind": "limits",
+   "statement": "T6020: device-tree overlay engine node (ane@284000000) sits at 0x284000000 (10804527104); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6020-ane.dts: ane@284000000",
+   "metrics": {
+    "engine_base": {
+     "min": 10804527104,
+     "max": 10804527104
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-T6021",
+   "kind": "limits",
+   "statement": "T6021: device-tree overlay engine node (ane@284000000) sits at 0x284000000 (10804527104); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t602x-ane.dtsi: ane@284000000",
+   "metrics": {
+    "engine_base": {
+     "min": 10804527104,
+     "max": 10804527104
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-T6022",
+   "kind": "limits",
+   "statement": "T6022: device-tree overlay engine node (ane@284000000) sits at 0x284000000 (10804527104); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6022-ane.dts: ane@284000000",
+   "metrics": {
+    "engine_base": {
+     "min": 10804527104,
+     "max": 10804527104
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-T6031",
+   "kind": "limits",
+   "statement": "T6031: device-tree overlay engine node (ane@3c8000000) sits at 0x3c8000000 (16240345088); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6031-ane-experimental.dts: ane@3c8000000",
+   "metrics": {
+    "engine_base": {
+     "min": 16240345088,
+     "max": 16240345088
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-T8103",
+   "kind": "limits",
+   "statement": "T8103: device-tree overlay engine node (ane@26bc04000) sits at 0x26bc04000 (10397696000); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t8103-ane.dts: ane@26bc04000",
+   "metrics": {
+    "engine_base": {
+     "min": 10397696000,
+     "max": 10397696000
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-T8112",
+   "kind": "limits",
+   "statement": "T8112: device-tree overlay engine node (ane@26a000000) sits at 0x26a000000 (10368319488); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t8112-ane.dts: ane@26a000000",
+   "metrics": {
+    "engine_base": {
+     "min": 10368319488,
+     "max": 10368319488
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-T8122",
+   "kind": "limits",
+   "statement": "T8122: device-tree overlay engine node (ane@310000000) sits at 0x310000000 (13153337344); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t8122-ane-experimental.dts: ane@310000000",
+   "metrics": {
+    "engine_base": {
+     "min": 13153337344,
+     "max": 13153337344
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-T8140",
+   "kind": "limits",
+   "statement": "T8140: device-tree overlay engine node (ane@400000000) sits at 0x400000000 (17179869184); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t8140-ane-dataonly.dts: ane@400000000",
+   "metrics": {
+    "engine_base": {
+     "min": 17179869184,
+     "max": 17179869184
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-ENGINE-T8152",
+   "kind": "limits",
+   "statement": "T8152: device-tree overlay engine node (ane@419600000) sits at 0x419600000 (17605591040); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t8152-ane-dataonly.dts: ane@419600000",
+   "metrics": {
+    "engine_base": {
+     "min": 17605591040,
+     "max": 17605591040
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-DIE1-T6002",
+   "kind": "limits",
+   "statement": "T6002: the first `reg` entry base of that overlay's die-1 engine node sits at 0x285c04000 (10833903616); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6002-ane-die1.dts: ane1: ane@284000000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 10833903616,
+     "max": 10833903616
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-DIE1-T6022",
+   "kind": "limits",
+   "statement": "T6022: the first `reg` entry base of that overlay's die-1 engine node sits at 0x284000000 (10804527104); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6022-ane-die1.dts: ane1: ane@284000000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 10804527104,
+     "max": 10804527104
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-T6000",
+   "kind": "limits",
+   "statement": "T6000: the first `reg` entry base of that overlay's engine node \u2014 what the kernel consumes sits at 0x285c04000 (10833903616); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t600x-ane.dtsi: ane@284000000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 10833903616,
+     "max": 10833903616
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-T6001",
+   "kind": "limits",
+   "statement": "T6001: the first `reg` entry base of that overlay's engine node \u2014 what the kernel consumes sits at 0x285c04000 (10833903616); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6001-ane.dts: ane@284000000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 10833903616,
+     "max": 10833903616
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-T6002",
+   "kind": "limits",
+   "statement": "T6002: the first `reg` entry base of that overlay's engine node \u2014 what the kernel consumes sits at 0x285c04000 (10833903616); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t600x-ane.dtsi: ane@284000000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 10833903616,
+     "max": 10833903616
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-T6020",
+   "kind": "limits",
+   "statement": "T6020: the first `reg` entry base of that overlay's engine node \u2014 what the kernel consumes sits at 0x284000000 (10804527104); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t602x-ane.dtsi: ane@284000000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 10804527104,
+     "max": 10804527104
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-T6021",
+   "kind": "limits",
+   "statement": "T6021: the first `reg` entry base of that overlay's engine node \u2014 what the kernel consumes sits at 0x284000000 (10804527104); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t602x-ane.dtsi: ane@284000000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 10804527104,
+     "max": 10804527104
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-T6022",
+   "kind": "limits",
+   "statement": "T6022: the first `reg` entry base of that overlay's engine node \u2014 what the kernel consumes sits at 0x284000000 (10804527104); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t602x-ane.dtsi: ane@284000000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 10804527104,
+     "max": 10804527104
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-T6031",
+   "kind": "limits",
+   "statement": "T6031: the first `reg` entry base of that overlay's engine node \u2014 what the kernel consumes sits at 0x3c8000000 (16240345088); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t6031-ane-experimental.dts: ane@3c8000000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 16240345088,
+     "max": 16240345088
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-T8103",
+   "kind": "limits",
+   "statement": "T8103: the first `reg` entry base of that overlay's engine node \u2014 what the kernel consumes sits at 0x26bc04000 (10397696000); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t8103-ane.dts: ane@26bc04000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 10397696000,
+     "max": 10397696000
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-T8112",
+   "kind": "limits",
+   "statement": "T8112: the first `reg` entry base of that overlay's engine node \u2014 what the kernel consumes sits at 0x26a000000 (10368319488); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t8112-ane.dts: ane@26a000000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 10368319488,
+     "max": 10368319488
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-T8122",
+   "kind": "limits",
+   "statement": "T8122: the first `reg` entry base of that overlay's engine node \u2014 what the kernel consumes sits at 0x310000000 (13153337344); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t8122-ane-experimental.dts: ane@310000000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 13153337344,
+     "max": 13153337344
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-T8140",
+   "kind": "limits",
+   "statement": "T8140: the first `reg` entry base of that overlay's engine node \u2014 what the kernel consumes sits at 0x400000000 (17179869184); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t8140-ane-dataonly.dts: ane@400000000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 17179869184,
+     "max": 17179869184
+    }
+   }
+  },
+  {
+   "id": "ANE-DT-REG-T8152",
+   "kind": "limits",
+   "statement": "T8152: the first `reg` entry base of that overlay's engine node \u2014 what the kernel consumes sits at 0x419600000 (17605591040); any other address is a violation.",
+   "prov": "documented",
+   "source": "joshuaswarren/omarchy-ane@97f9a0a packaging/dt/t8152-ane-dataonly.dts: ane@419600000 reg base",
+   "metrics": {
+    "reg_base": {
+     "min": 17605591040,
+     "max": 17605591040
+    }
+   }
+  }
+ ]
+}

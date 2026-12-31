@@ -1,0 +1,61 @@
+{
+  "scope": "Seeded Qwen3 MoE micro-model; cached generation and teacher-forced numerical parity, not pretrained task quality or speed",
+  "utc": "2026-12-30T14:27:42Z",
+  "source": {
+    "python_commit": "4a9061ba362cda3ed8e48e370a5e3f819c7ee553",
+    "overlay_sha256": "fbb89ea235c342db64cc851b72a4046bb2e1535343e2438ec5f83f592a4024c0",
+    "test_sha256": "c45931d42f31c7fb681228d183082eaae654b0ebaf247de94700f1acefd3ebeb",
+    "mlx_lm": "0.31.3 with the mixed-decode patch",
+    "patched_utils_sha256": "231b02c54a1039f21e773aca8c6ac655196e3f51ec15e8094b4e45b4fcf3f650",
+    "backend_commit": "2de145dafb06632c80b59a5324d75fa6e1090f1e",
+    "wheel_sha256": "fb3ea04692f47e36755b8d0a4a27ce2a5ed318c9156a1990ea93b8ae63be2ca0",
+    "provenance": "mlx-omarchy 0.34.0.dev202612291453+2de145dafb mx=0.34.0.dev202612291453+2de145dafb verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:35309b964d781bcc libmlx.so=sha256:ee7da62f9f8dce6c",
+    "harness_note": "Staged Python files outside a Git checkout; exact bytes identified by SHA-256 above."
+  },
+  "device": {
+    "gpu": "Apple M1 Max (G13C C0)",
+    "kernel": "7.3.0-6-2-egpu-ARCH",
+    "vulkan": "1.4.363",
+    "driver": "Mesa 26.3.0-devel, Borealis, derived from Honeykrisp",
+    "firmware": "13.5.0",
+    "ane": "not used",
+    "reopen_in_new_process": "passed"
+  },
+  "command": "PYTHONPATH=.:scripts:tests:overlay/python HF_HUB_OFFLINE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MLX_OMARCHY_TRACE_DISPATCH=1 flock -w 10 /tmp/m1-gpu.lock timeout -k 5 150 python -u tests/test_mlx_lm_mixed_decode.py",
+  "fixture": {
+    "model_seed": 11,
+    "input_seed": 24,
+    "input_i32_sha256": "7c2e4fde03540e212581225ecb57ad9f2efd06362284d04d469d1fa02400e9bd",
+    "checkpoint_sha256_first_serialization": "d9902528f6efb694ed5f5f76c3d6360409f4fe22463e5811e40806d824a5ba83",
+    "mixed_planes_in_sorted_key_order_sha256": "a0cfc3b01c3d2f9cedeb2e7f2016e4e88466f4a7ab6812b9f2219dfede6400e1",
+    "model.layers.0.mlp.switch_mlp.down_proj": "affine 3-bit group 64",
+    "model.layers.1.mlp.switch_mlp.down_proj": "pair1-w16-v1 4-bit H128",
+    "other_weights": "dense FP32"
+  },
+  "dispatch_trace": {
+    "sha256": "c3edc942aa01acb0ee47f9e7fe70bd9f93df1452ff1d568cafde2b52256c27ce",
+    "total_vulkan": 5728,
+    "kernel_218_GatherQmmF32": 35,
+    "kernel_584_Exl3DecodeF32_STQ": 70,
+    "kernel_212_GatherMmF32": 385,
+    "cpu_dispatch_markers": 0
+  },
+  "reference": "Same packed weights expanded with mx.dequantize and the offline PAIR1 inverse before inference",
+  "greedy": {
+    "prompt_length": 8,
+    "matching_tokens": 32,
+    "tokens": 32,
+    "token_u8_sha256": "bc0ab176e838ef316c9fa93f11c79df845b5779a4eb93767c62584fd8e9e6ee4",
+    "max_abs_logprob_error": 9.536743e-7
+  },
+  "teacher_forced": {
+    "targets": 128,
+    "max_abs_logit_error": 7.1525574e-7,
+    "absolute_error_limit": 0.01,
+    "dense_ppl": 147.62681579589844,
+    "reference_ppl": 146.9419403076172,
+    "mixed_ppl": 146.9419403076172,
+    "ppl_delta_vs_dense_percent": -0.4639234983081386,
+    "max_degradation_percent_exclusive": 0.5
+  }
+}

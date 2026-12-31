@@ -33,7 +33,11 @@ def server(tmp_path, monkeypatch):
     if "class _InteractiveQueue" not in path.read_text():
         patch = Path(__file__).resolve().parents[1] / "patches/mlx-lm-interactive-priority.patch"
         subprocess.run(["patch", "--fuzz=0", "-p1", "-i", str(patch)], cwd=tmp_path, check=True)
+    return load_server(path, monkeypatch)
 
+
+def load_server(path, monkeypatch):
+    """Import either pinned server with the device and model loaders stubbed."""
     def stub(name, **attrs):
         module = ModuleType(name)
         vars(module).update(attrs)
@@ -42,6 +46,7 @@ def server(tmp_path, monkeypatch):
 
     group = NS(size=lambda: 1, rank=lambda: 0)
     core = stub("mlx.core", __version__="fixture", distributed=NS(init=lambda: group),
+                clear_cache=lambda: None,
                 default_device=lambda: None, default_stream=lambda _: None,
                 device_info=lambda: {"architecture": "fixture"})
     stub("mlx", core=core)
@@ -49,11 +54,15 @@ def server(tmp_path, monkeypatch):
     pkg = "_priority_fixture"
     stub(pkg, __path__=[])
     stub(f"{pkg}._version", __version__="fixture")
-    stub(f"{pkg}.generate", BatchGenerator=None, SequenceStateMachine=None, stream_generate=None)
+    stub(f"{pkg}.generate", BatchGenerator=None, SequenceStateMachine=None, stream_generate=None,
+         DEFAULT_QUANTIZED_KV_START=0, TextStateMachine=None,
+         make_stop_sequences=None, make_text_state_machine=None)
+    stub(f"{pkg}.tokenizer_utils", StreamingDetokenizer=object)
     stub(f"{pkg}.models", __path__=[])
     stub(f"{pkg}.models.cache", LRUPromptCache=None, make_prompt_cache=lambda _: [])
     stub(f"{pkg}.sample_utils", make_logits_processors=lambda *a, **kw: [], make_sampler=lambda *a, **kw: None)
-    stub(f"{pkg}.utils", _parse_size=None, load=None, sharded_load=None)
+    stub(f"{pkg}.utils", _parse_size=None, load=None, sharded_load=None,
+         maybe_set_recommended_wired_limit=None)
     name = f"{pkg}.server"
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)

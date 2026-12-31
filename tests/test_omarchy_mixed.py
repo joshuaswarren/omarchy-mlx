@@ -108,6 +108,39 @@ class TestDispatch(unittest.TestCase):
             with self.assertRaises(ValueError):
                 plan.matmul('trunk', self.x, t, v, u)
 
+    def test_packed_checkpoint_must_match_the_model_grid(self):
+        layout = Layout(4, 128, 'pair1-w16-v1')
+        shape = (3, 128, 256)
+        t = SimpleNamespace(shape=(3, 16, 8, 64), dtype=self.mx.uint16)
+        u = SimpleNamespace(shape=(3, 256), dtype=self.mx.float16)
+        v = SimpleNamespace(shape=(3, 128), dtype=self.mx.float16)
+        weights = {'bank.trellis': t, 'bank.suh': u, 'bank.svh': v}
+        self.assertEqual(mixed._stq_planes(self.mx, 'bank', layout, shape, weights),
+                         (t, u, v))
+        for bad in (
+            {'bank.weight': t}, {'bank.suh': v},
+            {'bank.trellis': SimpleNamespace(shape=t.shape, dtype=self.mx.uint32)},
+            # Same element count, different tile order.
+            {'bank.trellis': SimpleNamespace(shape=(3, 8, 16, 64), dtype=t.dtype)},
+            {'bank.svh': SimpleNamespace(shape=v.shape, dtype=self.mx.bfloat16)},
+        ):
+            with self.assertRaisesRegex(ValueError, 'bank'):
+                mixed._stq_planes(self.mx, 'bank', layout, shape, {**weights, **bad})
+        del weights['bank.suh']
+        with self.assertRaisesRegex(ValueError, 'bank.suh'):
+            mixed._stq_planes(self.mx, 'bank', layout, shape, weights)
+
+    def test_prefill_reconstructs_at_most_one_matrix_per_expert(self):
+        layout = Layout(4, 128, 'pair1-w16-v1')
+        t = MagicMock(shape=(3, 8192))
+        u, v = MagicMock(shape=(3, 256)), MagicMock(shape=(3, 128))
+        ids = MagicMock(size=128, shape=(128,))
+        mixed._stq_matmul(self.mx, layout, self.x, t, u, v, ids, True)
+        self.assertEqual(self.mx.fast.stq_decode.call_count, 3)
+        self.mx.take.assert_not_called()
+        self.mx.gather_mm.assert_called_once_with(
+            self.x, self.mx.stack.return_value, rhs_indices=ids, sorted_indices=True)
+
     def test_pair1_only_decodes_selected_experts(self):
         for bits in (3, 4):
             self.mx.reset_mock()
