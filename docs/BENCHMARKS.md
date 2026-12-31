@@ -437,7 +437,7 @@ a per-minute table with tok/s, and the throttle events.
   the time inside a wave, or a telemetry gap over three seconds fails the
   receipt. Throttling does not. Outputs that differ from the warm-up are counted.
 
-In CI, dispatch the same workflow with `soak` checked; the artifact is
+In CI, dispatch the same workflow with `soak` checked. The artifact is
 `egpu-soak-<run_id>-<attempt>`.
 
 ## Batch decode on the NVIDIA eGPU (RTX 5060 Ti 16 GB, jw16)
