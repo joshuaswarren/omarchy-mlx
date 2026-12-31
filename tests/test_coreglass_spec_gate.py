@@ -47,6 +47,8 @@ class CoreglassWorkflowTests(unittest.TestCase):
         self.assertRegex(refs[0], r"^[0-9a-f]{40}$")
         commands = "\n".join(s.get("run", "") for s in steps)
         for command in ("coreglass check-specs", "specs/evidence/ci.json",
+                        "coreglass_spec_bundle.py check --pack ane-hardware",
+                        "coreglass_spec_bundle.py negative-control --pack ane-hardware",
                         "scripts/ci/coreglass_evidence.py", "test_coreglass_evidence.py",
                         "check_compute_kernel_wiring.py", "fused_parity_gate.py check",
                         "fused_parity_gate.py check --negative-control",
