@@ -27,8 +27,14 @@ import inspect
 import json
 import sys
 from http.server import ThreadingHTTPServer
+from pathlib import Path
+
+# serve/ carries the shim the governor and the admission /health block come
+# from; scripts/ is already sys.path[0] because this file runs from there.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "serve"))
 
 from ci.egpu_slots_receipt import MLX_LM_PIN, TRACE_FIELDS
+from mlx_omarchy_serve._mlxlm_server import _health_thermal, install_thermal_governor
 
 COMPUTE_DISPATCHES_INDEX = 4
 BOUND_PORT_PREFIX = "g29-bound-port="
@@ -90,7 +96,7 @@ def send_json(handler, payload, status=200):
     handler.wfile.flush()
 
 
-def probe_handler_class(api_handler):
+def probe_handler_class(api_handler, governor=None):
     """Subclass the pinned APIHandler with the two read-only probe routes.
 
     A failing probe answers 500 with the error text; an exception inside the
@@ -99,6 +105,11 @@ def probe_handler_class(api_handler):
 
     class ProbeHandler(api_handler):
         def do_GET(self):
+            if self.path.split("?", 1)[0] == "/health":
+                # The admission interface the driver samples: the governor's
+                # discrete state and ceiling beside the plain "status: ok".
+                send_json(self, {"status": "ok", **_health_thermal(governor, self.response_generator)})
+                return
             if self.path in ("/g29/trace", "/g29/cache"):
                 try:
                     if self.path == "/g29/trace":
@@ -157,7 +168,13 @@ def check_upstream(module):
 
 def serve(args, module):
     """Run the upstream `main()` with the HTTP seam routed through the probe handler."""
-    handler = probe_handler_class(module.APIHandler)
+    # The governor closes the loop from SoC pressure to the batch sizes the
+    # slot waves run at; MLX_OMARCHY_THERMAL_STEP=0 installs none, and the
+    # /health block then reports the bare reading with no ceiling.
+    governor = install_thermal_governor(module)
+    sys.stderr.write(f"g29-governor={'installed' if governor else 'off (kill switch)'}\n")
+    sys.stderr.flush()
+    handler = probe_handler_class(module.APIHandler, governor)
     upstream_http = module._run_http_server
     upstream_run = module.run
 
