@@ -33,6 +33,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: sparse-texture-parity-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   metal:
     runs-on: macos-15
@@ -162,10 +166,15 @@ jobs:
       - name: Run the suite on the Apple GPU and grade it against Metal
         run: |
           set -euo pipefail
-          # The pool runner points Vulkan at its external cards. This suite
-          # wants the Apple GPU through the packaged driver, and nothing else.
-          unset VK_DRIVER_FILES VK_ICD_FILENAMES VK_LOADER_DRIVERS_SELECT
+          # The pool runner points Vulkan at its external cards. This suite runs
+          # on the Apple GPU through the driver omarchy-mlx-vulkan installs.
+          # Without this pin MLX selects the system vulkan-aurora driver, and
+          # its ea19aab59df4 build crashes in vkCmdCopyBufferToImage.
+          icd=/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json
+          unset VK_ICD_FILENAMES VK_LOADER_DRIVERS_SELECT
           unset MLX_OMARCHY_ALLOW_NON_APPLE MLX_OMARCHY_FOREIGN_ICD MLX_OMARCHY_DEVICE_INDEX
+          export VK_DRIVER_FILES="$icd"
+          driver=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$icd")
           cd "$RUNNER_TEMP/sparse-texture"
           (cd sparse-texture-suite && sha256sum --strict -c SHA256SUMS)
           test "$(cat sparse-texture-suite/SOURCE_COMMIT)" = "$GITHUB_SHA"
@@ -179,6 +188,7 @@ jobs:
           {
             echo "- Source commit: $GITHUB_SHA"
             echo "- Kernel: $(uname -r)"
+            echo "- Vulkan driver SHA-256: $(sha256sum "$driver" | cut -d' ' -f1)"
           } > environment.md
           status=0
           python3 sparse-texture-suite/sparse_texture_parity.py \
