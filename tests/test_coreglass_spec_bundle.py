@@ -3,7 +3,7 @@
 """Offline coverage for the Coreglass spec pack receipt gate
 (scripts/ci/coreglass_spec_bundle.py): the committed receipts cannot rot
 past the suite, and every planted missing and stale case fails. Each suite
-runs for the numerics pack and again for the spill and occupancy pack."""
+runs for the numerics, spill and occupancy, and ANE hardware packs."""
 
 import copy
 import json
@@ -112,6 +112,18 @@ class CommittedReceiptTests(unittest.TestCase):
 class SpillOccupancyCommittedReceiptTests(CommittedReceiptTests):
     PACK = gate.GPU_REGISTERS
     INVARIANTS = SPILL | OCCUPANCY
+
+
+class AneHardwareCommittedReceiptTests(CommittedReceiptTests):
+    PACK = gate.ANE_HARDWARE
+
+    def test_the_committed_copy_carries_every_invariant(self):
+        # One row per chip and address: hold the families, not 40 ids.
+        ids = {inv["id"] for inv in json.loads(self.bundle.read_bytes())["invariants"]}
+        for family in ("ANE-ADT-ANE-", "ANE-ADT-ENGINE-", "ANE-DATAONLY-ENGINE-",
+                       "ANE-DT-ENGINE-", "ANE-DT-REG-"):
+            with self.subTest(family=family):
+                self.assertTrue([i for i in ids if i.startswith(family)], ids)
 
 
 class DiffLineTests(unittest.TestCase):
@@ -258,6 +270,10 @@ class SpillOccupancyGateVerdictTests(GateVerdictTests):
         self.assertIn("pack must be gpu-registers", text)
 
 
+class AneHardwareGateVerdictTests(GateVerdictTests):
+    PACK = gate.ANE_HARDWARE
+
+
 class CliTests(unittest.TestCase):
     """The same invocations CI runs."""
 
@@ -338,6 +354,10 @@ class SpillOccupancyCliTests(CliTests):
         result = subprocess.run([sys.executable, str(GATE), "check", "--pack", "nope"],
                                 check=False, capture_output=True, cwd=ROOT)
         self.assertEqual(result.returncode, 2)
+
+
+class AneHardwareCliTests(CliTests):
+    PACK = gate.ANE_HARDWARE
 
 
 def tempfile_dir():

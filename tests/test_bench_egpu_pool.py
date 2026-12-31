@@ -115,6 +115,23 @@ def test_card_specific_temperature(tmp_path, monkeypatch):
             c.temperature()
 
 
+def test_card_fan_rpm_reads_the_fastest_tach_or_none(tmp_path, monkeypatch):
+    a, b, c = bench.select_cards(*inventory())
+    monkeypatch.setattr(bench.Card, "sysfs", property(lambda card: tmp_path / card.bus))
+    d = a.sysfs / "hwmon/hwmon0"
+    d.mkdir(parents=True)
+    (d / "fan1_input").write_text("762")
+    (d / "fan2_input").write_text("1104")
+    (d / "temp1_input").write_text("50000")
+    assert a.fan_rpm() == 1104
+    e = b.sysfs / "hwmon/hwmon0"
+    e.mkdir(parents=True)
+    (e / "temp1_input").write_text("50000")
+    assert b.fan_rpm() is None  # a card without a tach records none
+    c.info["vendor_id"] = 0x10DE
+    assert c.fan_rpm() is None  # nvidia-smi exposes a duty percentage, not an RPM
+
+
 def test_snapshot_tracks_quantization_and_weights_without_local_paths(tmp_path):
     def config(bits):
         (tmp_path / "config.json").write_text(

@@ -117,18 +117,23 @@ jobs:
             ls /usr/lib/omarchy-mlx/venv/bin/python "$HOME"/venv*/bin/python 2>/dev/null || true
             exit 3
           }
-      - name: Apply the mlx-lm patch series (idempotent)
-        run: bash scripts/apply-mlx-lm-patches.sh "$(dirname "$(dirname "$LEG_PYTHON")")"
-      - name: Run the ABBA leg (host GPU lock taken by this job)
+      - name: Run the ABBA leg (patch series + benchmark under the host GPU lock)
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/g24"
           set +e
-          flock -n -E 75 /tmp/m1-gpu.lock \
+          flock -n -E 75 /tmp/m1-gpu.lock bash -c '
+            set -euo pipefail
+            VENV="$(dirname "$(dirname "$LEG_PYTHON")")"
+            if ! bash scripts/apply-mlx-lm-patches.sh "$VENV"; then
+              echo "the series needs write access to $VENV; retrying with sudo -n" >&2
+              sudo -n bash scripts/apply-mlx-lm-patches.sh "$VENV"
+            fi
             "$LEG_PYTHON" scripts/spec_quant_abba.py \
               --cycles "$LEG_CYCLES" --tokens "$LEG_TOKENS" \
               --rule-target --bootstrap 10000 \
-              --out "$RUNNER_TEMP/g24/result.json" 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
+              --out "$RUNNER_TEMP/g24/result.json"
+          ' 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
           rc=${PIPESTATUS[0]}
           set -e
           if [ "$rc" -eq 75 ]; then
