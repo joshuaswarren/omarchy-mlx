@@ -47,6 +47,13 @@ require_env() {
     echo "g24 leg: LEG_PYTHON and RUNNER_TEMP are required" >&2
     exit 4
   }
+  [[ -x "$LEG_PYTHON" ]] || {
+    echo "g24 leg: LEG_PYTHON is not an executable interpreter: $LEG_PYTHON" >&2
+    exit 4
+  }
+  # The parent-site .pth and the wheel build both derive paths from this, so
+  # resolve it once here and keep it absolute.
+  LEG_PYTHON="$(readlink -f "$LEG_PYTHON")"
 }
 
 run_benchmark() { # interpreter cycles tokens
@@ -116,7 +123,9 @@ build_phase() {
   }
 
   SRC_COMMIT="$(git rev-parse HEAD)"
-  echo "g24 leg: building the pinned mlx wheel from source commit $SRC_COMMIT (includes #3048, mx.fast.stq_decode)"
+  # shellcheck source=/dev/null
+  source mlx.lock
+  echo "g24 leg: building the pinned mlx wheel from source commit $SRC_COMMIT (mlx.lock pins upstream mlx $MLX_VERSION at $MLX_COMMIT)"
   # PATH keeps the serving venv's python3 first so the wheel's ABI tag
   # (cp314) matches the overlay venv that will install it.
   MLX_OMARCHY_WHOLE_BUNDLE_DIR="$BUNDLE" PATH="$(dirname "$LEG_PYTHON"):$PATH" \
@@ -138,7 +147,7 @@ build_phase() {
   require_mlx_from_venv "$VENV/bin/python" "$VENV"
   require_stq_decode "$VENV/bin/python"
   "$VENV/bin/python" scripts/mlx_provenance.py
-  echo "g24 leg: overlay venv carries the pinned mlx build from commit $SRC_COMMIT; serving venv untouched"
+  echo "g24 leg: overlay venv carries the pinned mlx build from commit $SRC_COMMIT (mx.fast.stq_decode present); serving venv untouched"
 }
 
 bench_phase() {
