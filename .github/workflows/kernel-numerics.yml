@@ -14,19 +14,29 @@ name: Kernel numerics spec
 # numerics and rounding spec pack (specs/numerics.json) to its committed CI
 # receipt: a coreglass bump that deletes or edits the pack without
 # refreshing the receipt fails the job (scripts/ci/coreglass_spec_bundle.py).
+# The ANE hardware address pack (specs/ane-hardware.json) is held the same way.
+#
+# coreglass-spill-occupancy-spec holds the pinned Coreglass spill, shared
+# memory and occupancy ceilings (specs/gpu-registers.json) to their committed
+# CI receipt with the same script. It fails every PR on which the pack, its
+# copy or its receipt is missing, the receipt has no hash or pinned commit,
+# or any of them does not match the pinned Coreglass version.
 #
 # coreglass-kernel-proof-receipts requires a fresh Lean 4 proof receipt for
 # every registered kernel (the pin table of proofs/verify_pin.py, the
 # sources the proofs/ models assert properties of). Freshness is digest
 # equality: a kernel or proof module whose bytes moved after the receipt
-# makes it stale, and a kernel the receipt does not cover fails as missing.
+# makes it stale, and a kernel the receipt does not cover fails as missing. A
+# receipt that names another Coreglass commit than the pinned one is stale too.
 # The job runs offline, in seconds, on every PR; its negative control plants
 # missing and stale copies and requires the gate to reject them
 # (scripts/ci/coreglass_kernel_proof_receipts.py). The existing ruleset on main
 # requires two checks:
 #
-#   numerics spec    Requires a green coreglass-spec-gate and determines
-#                    which changes need runtime parity.
+#   numerics spec    Requires a green coreglass-spec-gate,
+#                    coreglass-spill-occupancy-spec and
+#                    coreglass-kernel-proof-receipts, and determines which
+#                    changes need runtime parity.
 #   FP16 bit-parity  Builds the differential binaries, runs every lavapipe
 #                    gate (including FP16/BF16 rounding against fixed bits),
 #                    then flips the low mantissa bit of the fused
@@ -79,6 +89,10 @@ jobs:
           python3 -P scripts/ci/coreglass_spec_bundle.py check --specs .work/coreglass/specs
           python3 -P tests/test_coreglass_spec_bundle.py -v
           python3 -P scripts/ci/coreglass_spec_bundle.py negative-control
+      - name: Hold the ANE hardware address pack to its CI receipt
+        run: |
+          python3 -P scripts/ci/coreglass_spec_bundle.py check --pack ane-hardware --specs .work/coreglass/specs
+          python3 -P scripts/ci/coreglass_spec_bundle.py negative-control --pack ane-hardware
       - name: Check the spec pack, its controls and submitted evidence
         shell: bash
         env:
@@ -121,6 +135,26 @@ jobs:
       - name: Enforce per-shader limits on the raw captures
         run: python3 tests/test_spill_occupancy_gate.py -v
 
+  coreglass-spill-occupancy-spec:
+    name: coreglass-spill-occupancy-spec
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out the pinned Coreglass spec packs
+        uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/coreglass
+          ref: 945c2ea542bfe1e6d2eb7935bab711382cc64553
+          path: .work/coreglass
+          persist-credentials: false
+      - name: Hold the spill and occupancy ceilings to their CI receipt
+        run: python3 -P scripts/ci/coreglass_spec_bundle.py check --pack gpu-registers --specs .work/coreglass/specs
+      - name: Negative control (planted missing, unhashed and stale bundles must fail)
+        run: python3 -P scripts/ci/coreglass_spec_bundle.py negative-control --pack gpu-registers
+
   coreglass-kernel-proof-receipts:
     name: coreglass-kernel-proof-receipts
     runs-on: ubuntu-24.04
@@ -138,7 +172,7 @@ jobs:
 
   spec:
     name: numerics spec
-    needs: coreglass-spec-gate
+    needs: [coreglass-spec-gate, coreglass-spill-occupancy-spec, coreglass-kernel-proof-receipts]
     # A skipped required job counts as green. Propagate failures explicitly.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
@@ -146,8 +180,11 @@ jobs:
     outputs:
       kernels: ${{ steps.scope.outputs.kernels }}
     steps:
-      - name: Require the Coreglass gate to pass
-        run: test "${{ needs.coreglass-spec-gate.result }}" = success
+      - name: Require the Coreglass gates to pass
+        run: |
+          test "${{ needs.coreglass-spec-gate.result }}" = success
+          test "${{ needs.coreglass-spill-occupancy-spec.result }}" = success
+          test "${{ needs.coreglass-kernel-proof-receipts.result }}" = success
       - uses: actions/checkout@v4
         with:
           # Shallow: the scope step compares two trees, so the base commit

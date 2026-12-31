@@ -22,6 +22,7 @@ on:
       - '.github/workflows/collectors.yml'
       - '.github/workflows/community-data.yml'
       - '.github/workflows/kernel-numerics.yml'
+      - '.github/workflows/release-cadence-check.yml'
       - '.github/workflows/serve-catalog-refresh.yml'
   push:
     paths: *collector-paths
@@ -37,7 +38,7 @@ jobs:
         os: [ubuntu-latest, macos-15]
         python: ['3.11', '3.14']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 40  # ubuntu with 3.11 takes 21 to 25 minutes
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -153,8 +154,8 @@ jobs:
           import xml.etree.ElementTree as ET
 
           cases = ET.parse(sys.argv[1]).findall(".//testcase")
-          if len(cases) != 105 or any(case.find("skipped") is not None for case in cases):
-              sys.exit("Expected one host-offset, two BitLinear, eighteen speculative-lookup, seven maya-generation, five spec-quant ABBA, eight omarchy-shortlist, two transformers-advisory, one chat-torch-free, twenty kv-presize, five two-segment SealKV, four nested KV, two tiled prefill, four inkling2 q8 KV, six inkling2 LoopAhead, two global-scale load, two per-expert mixed-bank load, two mixed decode, six trackk-kv, six PEFT adapter parity and two qwen38-distill-quant sample-quality CPU regressions")
+          if len(cases) != 107 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Expected one host-offset, two BitLinear, eighteen speculative-lookup, seven maya-generation, seven spec-quant ABBA, eight omarchy-shortlist, two transformers-advisory, one chat-torch-free, twenty kv-presize, five two-segment SealKV, four nested KV, two tiled prefill, four inkling2 q8 KV, six inkling2 LoopAhead, two global-scale load, two per-expert mixed-bank load, two mixed decode, six trackk-kv, six PEFT adapter parity and two qwen38-distill-quant sample-quality CPU regressions")
           PY
       - name: Check interactive preemption and the thermal batch governor on the pinned MLX-LM HTTP server
         if: runner.os == 'Linux' && matrix.python == '3.11'

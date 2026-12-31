@@ -36,7 +36,7 @@ lives in coreglass). Bump the pin in the workflow, the gate constant
 change:
 
 ```sh
-python3 scripts/ci/coreglass_spec_bundle.py emit --specs .work/coreglass/specs
+python3 scripts/ci/coreglass_spec_bundle.py emit --pack numerics --specs .work/coreglass/specs
 ```
 
 Review the copy diff, update the date in this README, commit

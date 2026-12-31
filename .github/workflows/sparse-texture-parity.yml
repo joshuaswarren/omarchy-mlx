@@ -1,0 +1,190 @@
+name: Sparse texture parity
+
+# Uploads R8_UINT pages through the Vulkan sparse texture path on an Apple GPU
+# and requires every texel to equal the page a Metal sparse heap stored.
+#
+#   build     Hosted ARM Linux. Compiles the suite, so the lab machine only
+#             runs it, and checks that the gate refuses a software device.
+#   hardware  Self-hosted M1 Max on Linux. Runs the suite in two processes and
+#             grades both against the baseline. Runs from main only. Its check
+#             is named vulkan_sparse_texture_parity.
+#
+# Each run also writes formats.json: every VkFormat the device enables, with
+# its sparse residency support. Both jobs fail when that report is missing or
+# empty. The hardware job publishes it as the sparse-format-report artifact.
+#
+# The baseline is overlay/tests/omarchy/metal/sparse_texture_baseline.json. It
+# comes from a physical Mac: hosted macOS runners stop at MTLGPUFamilyApple5,
+# and Metal sparse textures need Apple6.
+
+on:
+  pull_request:
+    paths: &sparse-paths
+      - '.github/workflows/sparse-texture-parity.yml'
+      - 'scripts/ci/sparse_texture_parity.py'
+      - 'tests/test_sparse_texture_parity.py'
+      - 'overlay/tests/omarchy/sparse_texture_cases.h'
+      - 'overlay/tests/omarchy/sparse_format_*'
+      - 'overlay/tests/omarchy/test_sparse_texture_parity.cpp'
+      - 'overlay/tests/omarchy/test_sparse_bind.cpp'
+      - 'overlay/tests/omarchy/metal/sparse_texture_baseline.*'
+      - 'overlay/mlx/backend/omarchy/sparse_bind.h'
+      - 'overlay/mlx/backend/omarchy/allocator.cpp'
+      - 'overlay/mlx/backend/omarchy/device.cpp'
+      - 'mlx.lock'
+  push:
+    branches: [main]
+    paths: *sparse-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sparse-texture-parity-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Cache pinned MLX source archive
+        uses: actions/cache@v4
+        with:
+          path: .work/mlx-*.tar.gz
+          key: mlx-archive-${{ hashFiles('mlx.lock') }}
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ninja-build glslang-tools libvulkan-dev mesa-vulkan-drivers python3-pytest
+      - name: Check the gate against planted defects
+        run: python3 -m pytest -q tests/test_sparse_texture_parity.py
+      - name: Build the suite without CPU primitives
+        run: |
+          set -euo pipefail
+          bash scripts/prepare-mlx.sh
+          cmake -S .work/mlx -B .work/build -G Ninja \
+            -DMLX_BUILD_OMARCHY=ON -DMLX_BUILD_CPU=OFF \
+            -DMLX_BUILD_METAL=OFF -DMLX_BUILD_CUDA=OFF \
+            -DMLX_BUILD_TESTS=ON -DMLX_BUILD_EXAMPLES=OFF \
+            -DMLX_BUILD_BENCHMARKS=OFF -DMLX_BUILD_PYTHON_BINDINGS=OFF \
+            -DCMAKE_BUILD_TYPE=Release
+          cmake --build .work/build --target omarchy_sparse_texture_parity omarchy_sparse_bind_tests
+      - name: Assemble the hardware bundle
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/suite"
+          for name in omarchy_sparse_texture_parity omarchy_sparse_bind_tests; do
+            cp "$(find .work/build -type f -name "$name" -perm -u+x)" "$RUNNER_TEMP/suite/"
+          done
+          cp scripts/ci/sparse_texture_parity.py overlay/tests/omarchy/metal/sparse_texture_baseline.json \
+            "$RUNNER_TEMP/suite/"
+          git rev-parse HEAD > "$RUNNER_TEMP/suite/SOURCE_COMMIT"
+          cd "$RUNNER_TEMP/suite"
+          sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
+          mv "$RUNNER_TEMP/SHA256SUMS" .
+      - name: Require the gate to refuse software Vulkan for its device alone
+        env:
+          MLX_OMARCHY_ALLOW_NON_APPLE: '1'
+        run: |
+          set -euo pipefail
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          [[ ${#icds[@]} -eq 1 && -f ${icds[0]} ]]
+          export VK_DRIVER_FILES="${icds[0]}"
+          cd "$RUNNER_TEMP/suite"
+          ./omarchy_sparse_texture_parity "$RUNNER_TEMP/software"
+          if python3 sparse_texture_parity.py check --baseline sparse_texture_baseline.json \
+              --vulkan "$RUNNER_TEMP/software" 2> "$RUNNER_TEMP/refusal"; then
+            echo 'The gate accepted a software device' >&2
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/refusal"
+          grep -q 'is not an Apple GPU' "$RUNNER_TEMP/refusal"
+          if grep 'texels' "$RUNNER_TEMP/refusal"; then
+            echo 'Software Vulkan stored different texels than Metal' >&2
+            exit 1
+          fi
+      - name: Require a format report from the suite
+        run: |
+          python3 "$RUNNER_TEMP/suite/sparse_texture_parity.py" formats \
+            --vulkan "$RUNNER_TEMP/software" --output "$RUNNER_TEMP/software-formats.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sparse-texture-suite
+          path: ${{ runner.temp }}/suite/
+          if-no-files-found: error
+
+  hardware:
+    name: vulkan_sparse_texture_parity
+    # Never run PR code on the lab machine.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: [self-hosted, Linux, ARM64, omarchy-egpu-pool]
+    timeout-minutes: 10
+    concurrency:
+      group: sparse-texture-hardware
+      cancel-in-progress: false
+    steps:
+      - name: Clear the previous run
+        run: rm -rf "$RUNNER_TEMP/sparse-texture"
+      - uses: actions/download-artifact@v4
+        with:
+          name: sparse-texture-suite
+          path: ${{ runner.temp }}/sparse-texture/sparse-texture-suite
+      - name: Run the suite on the Apple GPU and grade it against Metal
+        run: |
+          set -euo pipefail
+          # The pool runner points Vulkan at its external cards. This suite runs
+          # on the Apple GPU through the driver omarchy-mlx-vulkan installs.
+          # Without this pin MLX selects the system vulkan-aurora driver, and
+          # its ea19aab59df4 build crashes in vkCmdCopyBufferToImage.
+          icd=/usr/lib/omarchy-mlx/vulkan/honeykrisp_icd.aarch64.json
+          unset VK_ICD_FILENAMES VK_LOADER_DRIVERS_SELECT
+          unset MLX_OMARCHY_ALLOW_NON_APPLE MLX_OMARCHY_FOREIGN_ICD MLX_OMARCHY_DEVICE_INDEX
+          export VK_DRIVER_FILES="$icd"
+          driver=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$icd")
+          cd "$RUNNER_TEMP/sparse-texture"
+          (cd sparse-texture-suite && sha256sum --strict -c SHA256SUMS)
+          test "$(cat sparse-texture-suite/SOURCE_COMMIT)" = "$GITHUB_SHA"
+          chmod +x sparse-texture-suite/omarchy_*
+          suite=sparse-texture-suite/omarchy_sparse_texture_parity
+          flock -w 300 -E 75 /tmp/m1-gpu.lock timeout -k 5s 60s bash -euo pipefail -c '
+            "$1" vulkan-1
+            "$1" vulkan-2
+            sparse-texture-suite/omarchy_sparse_bind_tests
+          ' suite "$suite"
+          {
+            echo "- Source commit: $GITHUB_SHA"
+            echo "- Kernel: $(uname -r)"
+            echo "- Vulkan driver SHA-256: $(sha256sum "$driver" | cut -d' ' -f1)"
+          } > environment.md
+          status=0
+          python3 sparse-texture-suite/sparse_texture_parity.py check \
+            --baseline sparse-texture-suite/sparse_texture_baseline.json \
+            --vulkan vulkan-1 --vulkan vulkan-2 > report.md || status=$?
+          python3 sparse-texture-suite/sparse_texture_parity.py formats \
+            --vulkan vulkan-1 --vulkan vulkan-2 \
+            --output sparse-format-report.json > formats.md || status=$?
+          cat report.md environment.md formats.md | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sparse-format-report
+          path: ${{ runner.temp }}/sparse-texture/sparse-format-report.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sparse-texture-receipt
+          path: |
+            ${{ runner.temp }}/sparse-texture/report.md
+            ${{ runner.temp }}/sparse-texture/environment.md
+            ${{ runner.temp }}/sparse-texture/vulkan-*/result.json
+            ${{ runner.temp }}/sparse-texture/sparse-texture-suite/SHA256SUMS
+          if-no-files-found: error
