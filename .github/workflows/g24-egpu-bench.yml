@@ -1,0 +1,196 @@
+name: G24 wired-path ceiling receipt (quantized + speculative ABBA)
+
+# The wired-path ceiling receipt for the combined decode path: arm A is
+# plain BF16 greedy decode; arm B is the same weights through the production
+# mixed loader (oQ3e affine 4/8-bit + one STQ-4 pair1-w16-v1 routed-expert
+# bank bound by mlx.omarchy_mixed.prepare_mixed) decoded with DFlash2 suffix
+# drafting on a constructed rule-following micro target. This is the UPPER
+# LIMIT of the wired path, NOT a trained-model 2x claim: the drafter is
+# fitted to the target's measured transition table, and the gate says so.
+#
+#   0  receipt substantiates the wired-path ceiling (Apple Silicon GPU,
+#      provenance verified=match, summary recomputed from the legs,
+#      exact-match parity, bootstrap ratio CI low >= --min-ratio 2.0,
+#      >= --min-cycles 3, >= --min-tokens 64)
+#   2  receipt missing or unreadable
+#   3  malformed (schema, provenance, CPU/non-Apple device, smoke run, CPU
+#      inverse shim, summary not matching legs, ABBA or draft counters
+#      broken, null numbers)
+#   4  the ceiling claim is unmet (too few cycles/tokens, ratio CI below the
+#      floor, parity not exact-match, almost no acceptance)
+#
+# The receipt job is not a required check on main: a run whose ratio lands
+# below the floor still leaves the receipt artifact as the record.
+#
+# Runner: one self-hosted Apple Silicon Linux runner registered per label
+# with the agent's user (labels `self-hosted`, `Linux`, `ARM64`,
+# `omarchy-egpu-pool`) and the omarchy-mlx venv with the pinned mlx build.
+# Like egpu-pool.yml, egpu-slots.yml and g29-runner-smoke.yml this leg
+# takes the host GPU lock itself with `flock -n /tmp/m1-gpu.lock`, so a
+# busy GPU fails the dispatch instead of disturbing another run. The
+# hardware leg only ever runs on reviewed main.
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/g24-egpu-bench.yml'
+      - 'scripts/spec_quant_abba.py'
+      - 'scripts/ci/g24_spec_quant_gate.py'
+      - 'tests/test_spec_quant_abba.py'
+      - 'tests/test_g24_spec_quant_gate.py'
+      - 'tests/stq4_fixture.py'
+      - 'tests/test_mlx_lm_inkling2_load.py'
+  workflow_dispatch:
+    inputs:
+      cycles:
+        description: 'ABBA cycles (one cycle is A,B,B,A)'
+        required: true
+        default: '5'
+      tokens:
+        description: 'Decode tokens per measurement'
+        required: true
+        default: '128'
+      python:
+        description: 'Interpreter with the omarchy mlx build and mlx_lm installed'
+        required: true
+        default: '/usr/lib/omarchy-mlx/venv/bin/python'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: g24-egpu-bench
+  cancel-in-progress: false
+
+jobs:
+  gate-tests:
+    name: gate tests (offline)
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install pytest numpy
+      - name: Gate self-test and negative controls
+        run: |
+          python3 scripts/ci/g24_spec_quant_gate.py --self-test
+          python3 scripts/ci/g24_spec_quant_gate.py --negative-controls
+      - name: Harness self-test and gate unit tests
+        run: |
+          # The bootstrap helpers import numpy; the harness self-test needs
+          # nothing else (no mlx, no model).
+          python3 scripts/spec_quant_abba.py --self-test
+          python3 -m pytest -q tests/test_g24_spec_quant_gate.py
+
+  egpu-leg:
+    name: ABBA leg (omarchy eGPU pool)
+    # No `needs: gate-tests`: the leg is manual-dispatch only and protects
+    # itself (interpreter probe, provenance refusal, downstream receipt
+    # gate), exactly like the nax-ane/par-m5 hardware legs. Depending on the
+    # matrix would park the GPU leg behind the GitHub-hosted macOS queue,
+    # which is unrelated to this Linux ARM64 runner.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'joshuaswarren/omarchy-mlx'
+    runs-on: [self-hosted, Linux, ARM64, omarchy-egpu-pool]
+    timeout-minutes: 60
+    env:
+      LEG_PYTHON: ${{ inputs.python }}
+      LEG_CYCLES: ${{ inputs.cycles }}
+      LEG_TOKENS: ${{ inputs.tokens }}
+      HF_HUB_OFFLINE: '1'
+      MLX_OMARCHY_DFLASH2_KERNELS: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the interpreter before touching the GPU
+        run: |
+          set -euo pipefail
+          "$LEG_PYTHON" -c 'import mlx.core as mx; print("mlx", mx.__version__, mx.default_device())' || {
+            echo "LEG_PYTHON=$LEG_PYTHON has no usable mlx" >&2
+            ls /usr/lib/omarchy-mlx/venv/bin/python "$HOME"/venv*/bin/python 2>/dev/null || true
+            exit 3
+          }
+      - name: Run the ABBA leg (patch series + benchmark under the host GPU lock)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/g24"
+          set +e
+          flock -n -E 75 /tmp/m1-gpu.lock bash -c '
+            set -euo pipefail
+            VENV="$(dirname "$(dirname "$LEG_PYTHON")")"
+            if ! bash scripts/apply-mlx-lm-patches.sh "$VENV"; then
+              echo "the series needs write access to $VENV; retrying with sudo -n" >&2
+              sudo -n bash scripts/apply-mlx-lm-patches.sh "$VENV"
+            fi
+            "$LEG_PYTHON" scripts/spec_quant_abba.py \
+              --cycles "$LEG_CYCLES" --tokens "$LEG_TOKENS" \
+              --rule-target --bootstrap 10000 \
+              --out "$RUNNER_TEMP/g24/result.json"
+          ' 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -eq 75 ]; then
+            echo "GPU lock /tmp/m1-gpu.lock is busy; dispatch later" >&2
+          fi
+          exit "$rc"
+      - name: Upload the leg artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g24-leg
+          path: ${{ runner.temp }}/g24/
+          # A leg that fails before writing anything (busy lock, interpreter
+          # probe) must still leave a green upload behind the failure.
+          if-no-files-found: warn
+          retention-days: 90
+
+  receipt:
+    name: receipt + gate
+    needs: [egpu-leg]
+    if: always() && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Download the leg artifact
+        # A leg that never ran leaves no artifact. That is a receipt that
+        # says so, not a reason to skip the gate.
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/g24
+          pattern: g24-leg
+      - name: Upload the receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g24-receipt
+          path: |
+            ${{ runner.temp }}/g24/**/result.json
+            ${{ runner.temp }}/g24/**/run.stdout
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Gate (the job's verdict)
+        if: always()
+        run: |
+          set -euo pipefail
+          receipt="$(find "$RUNNER_TEMP"/g24 -name result.json -type f 2>/dev/null | head -n 1 || true)"
+          if [ -z "$receipt" ]; then
+            echo "the leg produced no receipt to gate" >&2
+            exit 2
+          fi
+          python3 scripts/ci/g24_spec_quant_gate.py gate \
+            --receipt "$receipt" \
+            --min-ratio 2.0 --min-cycles 3 --min-tokens 64

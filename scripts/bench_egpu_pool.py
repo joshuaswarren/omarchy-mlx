@@ -99,6 +99,23 @@ class Card:
             raise ValueError(f"invalid GPU temperature for device {self.device.index}")
         return value
 
+    def fan_rpm(self):
+        """Fastest tach on the card, or None when the card exposes none.
+
+        The xe and amdgpu hwmon devices publish fan*_input in RPM. NVIDIA
+        cards report a duty percentage through nvidia-smi, which is not an
+        RPM, so an NVIDIA card records no fan_rpm rather than a converted
+        guess.
+        """
+        if self.info["vendor_id"] == 0x10DE:
+            return None
+        values = []
+        for channel in self.sysfs.glob("hwmon/hwmon*/fan*_input"):
+            raw = channel.read_text().strip()
+            if raw.isdigit():
+                values.append(int(raw))
+        return max(values) if values else None
+
     def identity(self):
         if self.info["vendor_id"] == 0x10DE:
             firmware = self.nvidia("vbios_version")
@@ -114,6 +131,7 @@ class Card:
             **self.info,
             "firmware": firmware,
             "sensor": "nvidia-smi:temperature.gpu" if self.info["vendor_id"] == 0x10DE else "pci:hwmon:max",
+            "fan_sensor": "nvidia-smi:fan.speed" if self.info["vendor_id"] == 0x10DE else "pci:hwmon:fan",
         }
 
 
@@ -146,7 +164,7 @@ def select_cards(mx, inventory, count=None):
         ):
             raise RuntimeError(f"backend and inventory disagree at index {device.index}")
         fields = ("device_name", "vendor_id", "device_id", "driver", "driver_info", "driver_version")
-        cards.append(Card(device, bus, {k: info[k] for k in fields}))
+        cards.append(Card(device, bus, {**{k: info[k] for k in fields}, "device_type": row["device_type"]}))
     cards = cards[:count]
     if len({c.bus for c in cards}) != count:
         raise RuntimeError(f"{count} distinct external Vulkan GPU(s) are required")

@@ -12,12 +12,14 @@ contracts (pinned length, pass-rate counting, receipt shape), not timings.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import platform
 import socket
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,6 +27,7 @@ HERE = Path(__file__).parent / "moe-decode-bench"
 sys.path.insert(0, str(HERE))
 
 import moe_checkpoint as ck  # noqa: E402
+import moe_trained as cp  # noqa: E402
 import moe_decode_bench as mdb  # noqa: E402
 import moe_fixture as fx  # noqa: E402
 import validate_receipt as vr  # noqa: E402
@@ -232,6 +235,23 @@ def test_measure_decode_stops_at_eos():
     assert run.ids == [10, 11, 12, fx.EOS_ID]
 
 
+def test_decode_materializes_array_tokens_until_native_eos():
+    evaluated = []
+    mx = SimpleNamespace(array=list, eval=evaluated.append)
+
+    def generate(*args, **kwargs):
+        yield from [(1.0,), (2.0,), (3.0,)]
+
+    run = mdb.measure_decode(generate, mx, _StubModel(), [1], 5, eos_id={2, 4})
+    assert run.ids == [1, 2] and evaluated == [1.0, 2.0]
+
+
+def test_native_model_stops_even_on_first_eos():
+    run = mdb.measure_decode(_stub_generate_step, _StubMX(), _StubModel(), [42], 6,
+                             eos_id={41, 42})
+    assert run.ids == [42] and run.decode_tok_s is None
+
+
 def test_run_perf_leg_refuses_a_short_generation():
     def short(prompt_ids, n_tokens, **_):
         return mdb.DecodeRun(ttft_s=0.0, decode_s=0.0, n_tokens=n_tokens - 1, ids=[1])
@@ -289,6 +309,134 @@ def test_run_tool_leg_counts_passes_and_names_violations():
 
     empty = mdb.run_tool_leg(_stub_measure(), tok, [], processor_factory=_stub_processor_factory)
     assert empty["pass_rate"] is None and empty["total"] == 0
+
+
+def test_checkpoint_scores_unforced_calls_including_failed_generations():
+    cases = fx.default_tool_cases()
+    # Correct, wrong offered tool, malformed, duplicate.
+    bodies = ["weather", "weather", "bad", "weather"]
+    calls = [f"<tool_call><function={body}></function></tool_call>" for body in bodies]
+    calls[-1] *= 2
+
+    class Tokenizer:
+        eos_token_ids = {42}
+
+        def apply_chat_template(self, messages, *, tools, add_generation_prompt, enable_thinking):
+            assert tools[0]["function"]["name"] == "get_weather"
+            assert add_generation_prompt and not enable_thinking
+            return [len(messages[-1]["content"])]
+
+        def tool_parser(self, body, tools):
+            if body == "<function=bad></function>":
+                raise ValueError("malformed")
+            return {"name": "get_weather", "arguments": cases[0].arguments}
+
+        def decode(self, ids):
+            return calls[ids[0]]
+
+    def measure(prompt, limit, *, eos_id):
+        # No sampler, scripted ids or logits_processors accepted.
+        assert eos_id == {42} and limit == 128
+        i = next(indices)
+        return mdb.DecodeRun(0.1, 0.2, 2, [i, 42])
+
+    indices = iter(range(4))
+    tools = mdb.run_tool_leg(measure, Tokenizer(), cases, processor_factory=None)
+    assert tools["pass_rate"] == 0.25
+    assert [c["pass"] for c in tools["cases"]] == [True, False, False, False]
+    assert tools["cases"][0]["call"]["arguments"] == cases[0].arguments
+    assert all(c["violations"] for c in tools["cases"][1:])
+    receipt = mdb.build_receipt(perf=_perf(), tools=tools, memory=_memory(),
+                                model={"kind": "sparse-moe-checkpoint"},
+                                prompt={}, provenance={}, env={})
+    assert mdb.validate_receipt_shape(receipt) == []
+    assert receipt["tool_calls"]["decoding"] == "greedy"
+    assert receipt["tool_calls"]["cases"][0]["call"] == tools["cases"][0]["call"]
+    assert "text" not in receipt["tool_calls"]["cases"][0]
+
+
+def test_checkpoint_load_binds_weights_config_and_parser(tmp_path, monkeypatch):
+    files = {"model.safetensors": b"weights", "config.json": b"{}"}
+    for name, data in files.items():
+        (tmp_path / name).write_bytes(data)
+    # A snapshot's identity must not depend on filesystem iteration order.
+    snapshot = SimpleNamespace(iterdir=lambda: (tmp_path / name for name in files))
+    hashes = {k: hashlib.sha256(v).hexdigest() for k, v in files.items()}
+    manifest = hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest()
+    monkeypatch.setattr(cp, "MANIFEST_SHA256", manifest)
+    bank = SimpleNamespace(gate_proj=SimpleNamespace(bits=2), up_proj=SimpleNamespace(bits=2),
+                           down_proj=SimpleNamespace(bits=4))
+    block = SimpleNamespace(num_experts=256, top_k=8, switch_mlp=bank)
+    cast, cache_limits = [], []
+    model = SimpleNamespace(layers=[SimpleNamespace(mlp=block)], set_dtype=cast.append)
+    mx = SimpleNamespace(cpu="cpu", default_device=lambda: "cpu", float32="float32",
+                         set_cache_limit=cache_limits.append)
+    parser = SimpleNamespace(__module__=cp.PARSER)
+    tokenizer = SimpleNamespace(has_tool_calling=True, tool_parser=parser)
+
+    def load(_, *, lazy):
+        assert lazy  # avoid materializing the whole checkpoint twice
+        return model, tokenizer
+
+    monkeypatch.setitem(sys.modules, "mlx_lm", SimpleNamespace(load=load))
+    monkeypatch.setitem(sys.modules, "mlx_lm.utils",
+                        SimpleNamespace(get_total_parameters=lambda _: 122_111_522_304))
+    info = cp.load_checkpoint(snapshot, mx)[2]
+    assert info["manifest_sha256"] == manifest
+    assert info["floating_dtype"] == "float32" and cast == ["float32"]
+    mx.default_device = lambda: "gpu"
+    assert cp.load_checkpoint(snapshot, mx)[2]["floating_dtype"] == "bfloat16"
+    assert cast == ["float32"]
+    assert cache_limits == [1 << 30]
+    parser.__module__ = mdb.TOOL_PARSER
+    with pytest.raises(ValueError, match="parser"):
+        cp.load_checkpoint(snapshot, mx)
+    (tmp_path / "model.safetensors").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="checkpoint must match"):
+        cp.load_checkpoint(snapshot, mx)
+
+
+def test_checkpoint_measures_only_routed_expert_precision(tmp_path):
+    q2, q4 = SimpleNamespace(bits=2), SimpleNamespace(bits=4)
+    bank = SimpleNamespace(gate_proj=q2, up_proj=q2, down_proj=q4)
+    mlp = SimpleNamespace(num_experts=256, top_k=1, switch_mlp=bank, shared_expert=q4)
+    model = SimpleNamespace(layers=[SimpleNamespace(mlp=mlp)])
+    identity = cp.identity(model, 95_000_000_000)
+    assert identity["expert_bank_bits"] == {"2": 2, "4": 1}
+    assert identity["experts"] == 256 and identity["top_k"] == 1
+    with pytest.raises(ValueError, match="95B"):
+        cp.identity(model, 35_000_000_000)
+    bank.down_proj = q2
+    with pytest.raises(ValueError, match="mixed"):
+        cp.identity(model, 122_000_000_000)
+    bank.down_proj = q4
+    for k in (0, mlp.num_experts):
+        mlp.top_k = k
+        with pytest.raises(ValueError, match="sparse"):
+            cp.identity(model, 122_000_000_000)
+    with pytest.raises(ValueError, match="checkpoint"):
+        cp.load_checkpoint(tmp_path, None)
+
+
+@pytest.mark.parametrize("text", [
+    "<tool_call><function=x></function>",
+    "<tool_call><tool_call><function=x></function></tool_call>",
+    "<function=x></function></tool_call>",
+    "</tool_call><tool_call><function=x></function>",
+    "<tool_call><function=x><function=y></function></tool_call>",
+    "<tool_call><function=x></function></function></tool_call>",
+])
+def test_checkpoint_rejects_incomplete_or_multiple_calls(text):
+    assert cp.parse_call(text, lambda *_: pytest.fail("ambiguous call"), []) is None
+
+
+def test_checkpoint_grades_schema_and_requested_values():
+    weather, timer, search, _ = fx.default_tool_cases()
+    assert cp.violations({"name": timer.name, "arguments": {"seconds": True}}, timer)
+    assert cp.violations({"name": weather.name, "arguments": {
+        "city": "London", "units": "celsius"}}, weather)
+    assert cp.violations({"name": search.name, "arguments": {
+        "query": "moe routing", "max_results": 5}}, search) == []
 
 
 def test_perf_prompt_ids_is_deterministic_and_pinned():
@@ -725,6 +873,89 @@ def test_checkpoint_mode_refuses_cleanly_without_mlx(tmp_path):
                           "--min-model-params", "5", "--out", str(tmp_path / "y.json")],
                          capture_output=True, text=True, timeout=120, check=False)
     assert out.returncode == 2 and "--min-model-params needs --checkpoint" in out.stderr
+
+
+def test_trained_cli_excludes_scripted_checkpoint_and_partial_suite(tmp_path, monkeypatch):
+    monkeypatch.setattr(mdb, "_live", lambda args: args)
+    parsed = mdb.main(["--trained-checkpoint", str(tmp_path)])
+    assert parsed.trained_checkpoint == tmp_path and parsed.checkpoint is None
+    for args in (["--checkpoint", "banked"], ["--tool-cases", "2"]):
+        with pytest.raises(SystemExit) as exc:
+            mdb.main(["--trained-checkpoint", str(tmp_path), *args])
+        assert exc.value.code == 2
+
+
+def test_checkpoint_gate_rejects_scripted_and_rescores_normalized_calls():
+    kw = dict(expect_trained=True, require_m_series=False,
+              min_tool_pass=0.0, min_decode_tok_s=0.0)
+    r = _good_receipt()
+    assert vr.validate(r, **kw)
+    r["fixture"] = {"kind": "sparse-moe-checkpoint", "model": cp.MODEL, "revision": cp.REVISION,
+                    "manifest_sha256": cp.MANIFEST_SHA256, "n_params": 122_111_522_304,
+                    "layers": 48, "experts": 256, "top_k": 8, "tool_max_tokens": 128,
+                    "floating_dtype": "bfloat16",
+                    "expert_bank_bits": {"2": 113, "4": 31}}
+    cases = [{"tool": c.name, "call": {"name": c.name, "arguments": c.arguments},
+              "pass": True, "violations": [], "decode_tok_s": 10, "tokens": 20}
+             for c in fx.default_tool_cases()]
+    r["tool_calls"] = {"passed": 4, "total": 4, "parser": cp.PARSER, "cases": cases,
+                       "decoding": "greedy"}
+    assert vr.validate(r, **kw) == []
+    assert "fixture" in r  # the first measured run predates the model block
+    current = r.copy()
+    current["model"] = current.pop("fixture")
+    assert vr.validate(current, **kw) == []
+    assert vr.validate({**current, "fixture": r["fixture"]}, **kw)
+    assert vr.validate({**current, "provenance": {"verified": "unverified", "harness_commit": "a"}},
+                       allow_unverified_provenance=True, **kw)
+    assert vr.validate(current, **{**kw, "expect_trained": False, "expect_checkpoint": True})
+    for key, value in [("n_params", 94_999_999_999), ("top_k", 256),
+                       ("expert_bank_bits", {"2": 144}), ("revision", "main")]:
+        assert vr.validate({**r, "fixture": {**r["fixture"], key: value}}, **kw)
+    for key, value in [("decoding", "scripted"), ("parser", mdb.TOOL_PARSER),
+                       ("cases", cases[:1])]:
+        assert vr.validate({**r, "tool_calls": {**r["tool_calls"], key: value}}, **kw)
+    partial = {**r["tool_calls"], "cases": cases[:1], "passed": 1, "total": 1}
+    assert vr.validate({**r, "tool_calls": partial}, **kw)
+    for mutation in ({"tool": "other"}, {"pass": False}, {"call": None}):
+        changed = [{**cases[0], **mutation}, *cases[1:]]
+        assert vr.validate({**r, "tool_calls": {**r["tool_calls"], "cases": changed}}, **kw)
+    cases[0]["call"] = None
+    cases[0].update({"pass": False, "violations": cp.violations(None, fx.default_tool_cases()[0]),
+                     "tokens": 1, "decode_tok_s": None})
+    assert vr.validate(r, **kw)  # stale 4/4
+    r["tool_call_pass_rate"] = 0.75
+    assert vr.validate(r, **kw)  # stale numerator even when the rate agrees
+    r["tool_calls"]["passed"] = 3
+    assert vr.validate(r, **kw) == []
+    saved = cases[0]["violations"]
+    cases[0]["violations"] = ["not the replayed violation"]
+    assert vr.validate(r, **kw)
+    cases[0]["violations"] = saved
+    del cases[0]["call"]
+    assert vr.validate(r, **kw)
+
+
+def test_gate_handles_zero_trials_and_immediate_eos():
+    assert vr.tool_errors({"cases": [], "total": 0, "passed": 0}, 0)
+    case = {"pass": False, "violations": ["bad call"], "tokens": 2, "decode_tok_s": 0.5}
+    tc = {"cases": [case], "total": 1, "passed": 0}
+    assert not vr.tool_errors(tc, 0)
+    for tokens, rate in ((2, 0), (2, None), (1, 0)):
+        case.update(tokens=tokens, decode_tok_s=rate)
+        assert vr.tool_errors(tc, 0)
+
+
+@pytest.mark.parametrize("key,value", [
+    ("total", True), ("total", 0), ("total", 2), ("passed", True),
+    ("cases", [None]), ("cases", [{"pass": 1, "decode_tok_s": 1}]),
+    ("cases", [{"pass": False, "decode_tok_s": 1}]),
+    ("cases", [{"pass": True, "decode_tok_s": True}]),
+])
+def test_tool_gate_requires_consistent_counts_and_typed_results(key, value):
+    r = _good_receipt()
+    r["tool_calls"][key] = value
+    assert vr.validate(r, require_m_series=False, min_tool_pass=0, min_decode_tok_s=0)
 
 
 def test_validator_gate_rules():

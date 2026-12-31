@@ -36,6 +36,10 @@ carries the checkpoint as its ``model`` block (``--min-model-params``
 refuses to measure below a declared parameter bar; the banked loader
 keeps ram banks lazy, so nothing blanket-evals the tree).
 
+--trained-checkpoint DIR runs the pinned Qwen3.5-122B text checkpoint
+with its own tokenizer and greedy decoding. Calls must also match the
+requested tool and argument values.
+
 Cold start (the first round before warm-up) is recorded separately from
 the warm steady state, and the tool leg's timings are kept apart from the
 greedy perf leg.
@@ -79,6 +83,7 @@ sys.path.insert(0, str(HERE.parent.parent / "scripts"))
 
 import moe_checkpoint as ck  # noqa: E402
 import moe_fixture as fx  # noqa: E402
+import moe_trained as cp  # noqa: E402
 
 SCHEMA = "moe-decode-bench/1"
 ENGINE = "moe_decode_bench"
@@ -162,11 +167,18 @@ def is_memory_error(exc: BaseException) -> bool:
 # mlx_lm.generate.generate_step and mlx.core.
 # ---------------------------------------------------------------------------
 
+def _token(mx_mod, tok):
+    if not isinstance(tok, int):
+        mx_mod.eval(tok)
+        return int(tok)
+    return tok
+
+
 def measure_decode(generate_step: Callable, mx_mod: Any, model: Any,
                    prompt_ids: Sequence[int], n_tokens: int, *,
                    sampler: Callable | None = None,
                    logits_processors: list | None = None,
-                   eos_id: int | None = None) -> DecodeRun:
+                   eos_id: int | set[int] | None = None) -> DecodeRun:
     """Run one decode through mlx_lm's generate_step and time it.
 
     TTFT spans creating the iterator to the first token in hand (prompt
@@ -183,24 +195,21 @@ def measure_decode(generate_step: Callable, mx_mod: Any, model: Any,
         from mlx_lm.models.cache import make_prompt_cache  # noqa: PLC0415
 
         cache = make_prompt_cache(model)
+    stops = {eos_id} if isinstance(eos_id, int) else eos_id or set()
     t0 = time.perf_counter()
     it = generate_step(mx_mod.array(list(prompt_ids)), model, max_tokens=n_tokens,
                        sampler=sampler, logits_processors=logits_processors,
                        prompt_cache=cache)
-    tok = next(it)[0]
-    if not isinstance(tok, int):
-        mx_mod.eval(tok)
-        tok = int(tok)
+    tok = _token(mx_mod, next(it)[0])
     ttft_s = time.perf_counter() - t0
     ids = [tok]
+    if tok in stops:
+        return DecodeRun(ttft_s, 0.0, 1, ids)
     t1 = time.perf_counter()
     for item in it:
-        tok = item[0]
-        if not isinstance(tok, int):
-            mx_mod.eval(tok)
-            tok = int(tok)
+        tok = _token(mx_mod, item[0])
         ids.append(tok)
-        if eos_id is not None and tok == eos_id:
+        if tok in stops:
             break
         if len(ids) >= n_tokens:
             break
@@ -249,54 +258,53 @@ def _require_pinned(run: DecodeRun, n_tokens: int, phase: str) -> None:
         raise SystemExit(1)
 
 
+def _scripted_call(measure, tokenizer, messages, case, processor_factory, vocab):
+    prompt = tokenizer.apply_chat_template(messages, tools=case.tools, add_generation_prompt=True)
+    prompt_ids = tokenizer.encode(prompt)
+    script = tokenizer.encode(fx.tool_call_text(case.name, case.arguments)) + [tokenizer.eos_token_id]
+    processor = processor_factory(script, len(prompt_ids), vocab=vocab or tokenizer.vocab_size)
+    run = measure(prompt_ids, len(script), logits_processors=[processor], eos_id=tokenizer.eos_token_id)
+    text = tokenizer.decode(run.ids)
+    violations = [] if run.ids == script else ["scripted ids diverged"]
+    parsed = fx.parse_tool_call(text)
+    if parsed is None:
+        violations.append("no well-formed tool_call body")
+    else:
+        violations.extend(fx.validate_tool_call(parsed, case.tools))
+    return prompt_ids, run, text, violations, {}
+
+
 def run_tool_leg(measure: Callable[..., DecodeRun], tokenizer: Any,
                  cases: Sequence[fx.ToolCase],
-                 processor_factory: Callable = fx.scripted_logits_processor,
+                 processor_factory: Callable | None = fx.scripted_logits_processor,
                  vocab: int | None = None
                  ) -> dict[str, Any]:
-    """Each case: live constrained decode -> parse -> schema validation.
-
-    ``processor_factory(script, prompt_len, vocab=)`` returns the logits
-    processor that pins the selection; the live path uses
-    moe_fixture.scripted_logits_processor, the self-test a stub. ``vocab``
-    is the decoded-vocabulary size the selection is pinned within; the
-    fixture's byte tokenizer by default, the checkpoint's own on a
-    checkpoint run.
-    """
+    """Fixtures pin the answer within their vocabulary; trained runs pass no processor."""
     results = []
     for case in cases:
         messages = [{"role": "system", "content": "You call tools exactly as specified."},
                     {"role": "user", "content": case.user_text}]
-        prompt = tokenizer.apply_chat_template(messages, tools=case.tools,
-                                               add_generation_prompt=True)
-        prompt_ids = tokenizer.encode(prompt)
-        script_text = fx.tool_call_text(case.name, case.arguments)
-        script = tokenizer.encode(script_text) + [tokenizer.eos_token_id]
-        processor = processor_factory(script, len(prompt_ids), vocab=vocab or tokenizer.vocab_size)
-        run = measure(prompt_ids, len(script), logits_processors=[processor],
-                      eos_id=tokenizer.eos_token_id)
-        text = tokenizer.decode(run.ids)
-        violations: list[str] = []
-        if run.ids != script:
-            violations.append("scripted ids diverged")
-        parsed = fx.parse_tool_call(text)
-        if parsed is None:
-            violations.append("no well-formed tool_call body")
+        if processor_factory is None:
+            prompt_ids, run, text, violations, extra = cp.decode_call(measure, tokenizer, messages, case)
         else:
-            violations.extend(fx.validate_tool_call(parsed, case.tools))
+            prompt_ids, run, text, violations, extra = _scripted_call(
+                measure, tokenizer, messages, case, processor_factory, vocab)
         results.append({
+            **extra,
             "tool": case.name, "pass": not violations, "violations": violations,
             "tokens": run.n_tokens, "prompt_tokens": len(prompt_ids),
             "ttft_ms": round(run.ttft_s * 1000, 4),
             "decode_tok_s": (round(run.decode_tok_s, 4)
                              if run.decode_tok_s is not None else None),
             "ids_sha256": ids_digest(run.ids),
+            "prompt_sha256": ids_digest(prompt_ids),
             "text": text,
         })
     passed = sum(1 for r in results if r["pass"])
     return {"passed": passed, "total": len(results),
             "pass_rate": pass_rate(passed, len(results)), "cases": results,
-            "parser": TOOL_PARSER}
+            "parser": cp.PARSER if processor_factory is None else TOOL_PARSER,
+            "decoding": "greedy" if processor_factory is None else "scripted"}
 
 
 def perf_prompt_ids(tokenizer: Any, text: str, n_tokens: int) -> list[int]:
@@ -368,15 +376,11 @@ def env_block(mx_mod: Any, system: str | None = None) -> dict[str, Any]:
 
 def provenance_block() -> dict[str, Any]:
     """Loaded-binary identity and harness commit (mlx_provenance)."""
-    import importlib.metadata as im  # noqa: PLC0415
-    from mlx_provenance import harness_commit, installed_provenance  # noqa: PLC0415
+    from mlx_provenance import harness_commit, installed_provenance, native_provenance
 
-    dist = "mlx-omarchy"
-    try:
-        im.distribution(dist)
-    except im.PackageNotFoundError:
-        dist = "mlx"
-    prov = installed_provenance(dist_name=dist)
+    prov = installed_provenance()
+    if prov["verified"] == "no-metadata":
+        prov = native_provenance(upstream_cpu=sys.platform == "linux")
     return {**{k: prov.get(k) for k in ("dist", "dist_version", "mx_version",
                                         "verified", "mismatch", "files")},
             "harness_commit": harness_commit()}
@@ -412,10 +416,10 @@ def build_receipt(*, perf: dict[str, Any], tools: dict[str, Any], memory: dict[s
         "decode_digest": perf["decode_digest"],
         "ids_sha256": perf["ids_sha256"], "first_ids": perf["first_ids"],
         "tool_calls": {"passed": tools["passed"], "total": tools["total"],
-                       "parser": tools["parser"],
+                       "parser": tools["parser"], "decoding": tools["decoding"],
                        "cases": [{k: c[k] for k in ("tool", "pass", "violations", "tokens",
-                                                    "prompt_tokens", "ttft_ms",
-                                                    "decode_tok_s", "ids_sha256")}
+                                                    "prompt_tokens", "ttft_ms", "decode_tok_s",
+                                                    "ids_sha256", "prompt_sha256", "call") if k in c}
                                  for c in tools["cases"]]},
         "memory": memory, "prompt": prompt,
         "provenance": provenance, "env": env,
@@ -444,8 +448,7 @@ def validate_receipt_shape(receipt: dict[str, Any]) -> list[str]:
     has_fixture = isinstance(receipt.get("fixture"), dict)
     has_model = isinstance(receipt.get("model"), dict)
     if has_fixture == has_model:
-        errors.append("receipt must carry exactly one of fixture (sparse-moe-fixture) "
-                      "or model (banked-moe-checkpoint)")
+        errors.append("receipt must carry exactly one of fixture or model")
     elif has_fixture:
         block = receipt["fixture"]
         if block.get("kind") != "sparse-moe-fixture" \
@@ -453,8 +456,8 @@ def validate_receipt_shape(receipt: dict[str, Any]) -> list[str]:
             errors.append("fixture must be a sparse MoE block with >= 2 experts")
     else:
         block = receipt["model"]
-        if block.get("kind") != ck.CHECKPOINT_KIND:
-            errors.append(f"model must be a {ck.CHECKPOINT_KIND!r} block, got {block.get('kind')!r}")
+        if block.get("kind") not in (ck.CHECKPOINT_KIND, cp.KIND):
+            errors.append(f"unknown checkpoint kind: {block.get('kind')!r}")
     return errors
 
 
@@ -791,7 +794,7 @@ def _live(args: argparse.Namespace) -> int:
         print(f"REFUSING TO EMIT NUMBERS: {exc}", file=sys.stderr)
         return 3
     print(provenance_line(prov))
-    if prov["verified"] == "mismatch":
+    if prov["verified"] == "mismatch" or (args.trained_checkpoint and prov["verified"] != "match"):
         print(f"REFUSING TO EMIT NUMBERS: {prov['mismatch']}", file=sys.stderr)
         return 3
     if prov["verified"] == "no-mlx":
@@ -825,8 +828,22 @@ def _live(args: argparse.Namespace) -> int:
         print("ERROR: --tool-cases must be >= 1", file=sys.stderr)
         return 2
 
-    model = None
-    if args.checkpoint:
+    tokenizer = fx.ByteTokenizer()
+    vocab_size = None
+    if args.trained_checkpoint:
+        try:
+            model, tokenizer, ident = cp.load_checkpoint(args.trained_checkpoint, mx)
+            mx.eval(model.parameters())
+        except (OSError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        except Exception as exc:  # noqa: BLE001
+            if is_memory_error(exc):
+                print(f"REFUSING TO EMIT NUMBERS: checkpoint load OOM ({exc})", file=sys.stderr)
+                return 4
+            raise
+        print("model:", ident)
+    elif args.checkpoint:
         try:
             ident = ck.read_identity(args.checkpoint)
         except (ck.CheckpointError, ValueError, OSError) as exc:
@@ -876,11 +893,9 @@ def _live(args: argparse.Namespace) -> int:
                 return 4
             raise
         ident = None
-        vocab_size = None
-    tokenizer = fx.ByteTokenizer()
     prompt_text = tokenizer.apply_chat_template(
         [{"role": "system", "content": args.system},
-         {"role": "user", "content": args.prompt}])
+         {"role": "user", "content": args.prompt}], tokenize=False, add_generation_prompt=True)
     prompt_ids = perf_prompt_ids(tokenizer, prompt_text, args.prompt_tokens)
     if ident is None:
         # The fixture is fully in memory already; the checkpoint path must
@@ -889,9 +904,13 @@ def _live(args: argparse.Namespace) -> int:
         mx.eval(model.parameters())
 
     def measure(prompt_ids_, n_tokens, *, sampler=None, logits_processors=None, eos_id=None):
-        return measure_decode(generate_step, mx, model, prompt_ids_, n_tokens,
-                              sampler=sampler, logits_processors=logits_processors,
-                              eos_id=eos_id)
+        run = measure_decode(generate_step, mx, model, prompt_ids_, n_tokens,
+                             sampler=sampler, logits_processors=logits_processors,
+                             eos_id=eos_id)
+        if args.trained_checkpoint:
+            print(f"completed {len(prompt_ids_)} prompt + {run.n_tokens} generated tokens "
+                  f"in {run.ttft_s + run.decode_s:.1f}s", flush=True)
+        return run
 
     print(f"perf leg: {args.prompt_tokens} prompt tokens, {args.tokens} pinned decode "
           f"tokens, warmup {args.warmup}, rounds {args.rounds}")
@@ -899,7 +918,8 @@ def _live(args: argparse.Namespace) -> int:
         mx.clear_cache()
         perf = run_perf_leg(measure, prompt_ids, args.tokens, args.warmup, args.rounds)
         print(f"tool leg: {len(cases)} cases")
-        tools = run_tool_leg(measure, tokenizer, cases, vocab=vocab_size)
+        tools = run_tool_leg(measure, tokenizer, cases, vocab=vocab_size,
+                             processor_factory=None if args.trained_checkpoint else fx.scripted_logits_processor)
         mx.eval(mx.zeros(1))
         peak_vram = int(mx.get_peak_memory())
     except Exception as exc:  # noqa: BLE001
@@ -912,7 +932,9 @@ def _live(args: argparse.Namespace) -> int:
     memory = {"peak_vram_bytes": peak_vram, "peak_ram_bytes": peak_ram,
               "vram_metric": "mx.get_peak_memory (peak over the whole run)",
               "ram_metric": "getrusage ru_maxrss (process peak resident set)",
-              "note": ("on Apple Silicon both draw from one unified memory pool; "
+              "note": ("CPU oracle: peak_vram_bytes is MLX allocator memory, not GPU memory"
+                       if mx.default_device() == mx.cpu else
+                       "on Apple Silicon both draw from one unified memory pool; "
                        "they overlap and are not additive")}
     receipt = build_receipt(
         perf=perf, tools=tools, memory=memory,
@@ -968,10 +990,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--rounds", type=int, default=5)
     ap.add_argument("--tool-cases", type=int, default=4)
-    ap.add_argument("--checkpoint", default=None, metavar="DIR",
-                    help="decode a banked sparse-MoE checkpoint directory "
-                         "(scripts/moe_expert_banks.py output) instead of the "
-                         "fixture; the fixture shape flags do not apply")
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("--checkpoint", metavar="DIR",
+                        help="decode a banked sparse-MoE checkpoint directory "
+                             "(scripts/moe_expert_banks.py output) instead of the "
+                             "fixture; the fixture shape flags do not apply")
+    source.add_argument("--trained-checkpoint", metavar="DIR", type=Path,
+                        help=f"greedy tool calls on local {cp.MODEL} at {cp.REVISION}")
     ap.add_argument("--min-model-params", type=int, default=0,
                     help="with --checkpoint: refuse to measure below this "
                          "declared parameter count (the frontier bar is 95000000000)")
@@ -980,6 +1005,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="exit 5 unless the host is Apple Silicon (arm64, Apple M chip)")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
+    if args.trained_checkpoint and args.tool_cases != len(fx.default_tool_cases()):
+        ap.error("--trained-checkpoint requires the full tool suite")
     if args.warmup < 0 or args.rounds < 1:
         ap.error("--warmup must be >= 0 and --rounds >= 1")
     if args.prompt_tokens < 8:

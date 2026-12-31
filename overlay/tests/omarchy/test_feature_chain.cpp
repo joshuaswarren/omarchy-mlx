@@ -243,6 +243,10 @@ TEST_CASE("VkDeviceCreateInfo requests only the audited feature set") {
   CHECK(!cap_f2.features.robustBufferAccess);
   CHECK((cap_f2.features.sparseBinding == VK_TRUE) ==
         (dev.transfer_state_.sparse_queue != VK_NULL_HANDLE));
+  // The capability report's sparse_binding field is the same pair: it
+  // records exactly what the logical device enables for sparse page binding.
+  CHECK(dev.hardware_capabilities().sparse_binding ==
+        (dev.transfer_state_.sparse_queue != VK_NULL_HANDLE));
   CHECK(!cap_f2.features.sparseResidencyBuffer);
   CHECK(!cap_f2.features.sparseResidencyImage2D);
   CHECK(!cap_f2.features.sparseResidencyImage3D);

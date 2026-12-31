@@ -10,6 +10,18 @@ READMEs stay as history in
 and
 [`../2026-12-30-lean-proof-receipts-b/`](../2026-12-30-lean-proof-receipts-b/README.md).
 
+Restamped 2026-12-30 for the metal2vk sparse texture binding parity
+(#2763): `overlay/mlx/backend/omarchy/device.h` gained the
+`CapabilityReport::sparse_binding` field beside the existing capability
+bookkeeping. The `device.h` pin covers `sdpa_split_min_keys` /
+`sdpa_split_wide_min_keys`, which that PR does not touch, so the digest
+was restamped without rerunning `lake build` on the new bytes, the same
+rule #3160 applied.
+
+Regenerated 2026-12-31 with a full `lake build` for sparse texture page unmap
+and residency (G11), which changed `allocator.cpp` and `encoder.h`. The Lean
+allocator model covers buffer quarantine and reuse; that code is unchanged.
+
 This directory holds the live **Lean 4 proof receipt**
 (`lean-proof-receipt.json`, schema `omarchy/lean-proof-receipt/v1`) required by
 the `coreglass-kernel-proof-receipts` CI job, plus the full `lake build`
@@ -26,8 +38,8 @@ registered kernel and proof module.
 
 ## Provenance
 
-Built 2026-12-30 with the pinned toolchain `leanprover/lean4:v4.35.0` at
-omarchy-mlx commit `8fb1d788c15411c915b3d50d79abc078dba725db`; coreglass
+Built 2026-12-31 with the pinned toolchain `leanprover/lean4:v4.35.0` at
+omarchy-mlx commit `bdb1413015cfaf3a5efc15480e7faea00df5a926`; coreglass
 pinned to `945c2ea542bfe1e6d2eb7935bab711382cc64553`. `lake build` summary:
 
 ```
