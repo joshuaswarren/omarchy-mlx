@@ -92,6 +92,26 @@ jobs:
           .work/build/tools/mlx-omarchy-info/mlx-omarchy-info --json \
             > sparse-format-report.json
           python3 -c "import json; r = json.load(open('sparse-format-report.json')); assert r['sparse_formats'], r"
+          python3 - <<'PY'
+          import json
+          r = json.load(open("sparse-format-report.json"))
+          print("sparse_binding_feature:", r["sparse_binding_feature"])
+          print("sparse_binding:", r["sparse_binding"])
+          for row in r["sparse_formats"]:
+              print(
+                  row["name"], row["format"],
+                  "binding=" + str(row["binding"]),
+                  "residency=" + str(row["residency"]),
+                  "aliased=" + str(row["aliased"]),
+                  "sparse_property_count=" + str(row["sparse_property_count"]),
+                  "granularity=" + str(row["granularity"]),
+              )
+          PY
+      - name: Upload the sparse-format report
+        uses: actions/upload-artifact@v4
+        with:
+          name: sparse-format-report
+          path: sparse-format-report.json
       - name: Check the report against the enabled-format table
         run: |
           python3 scripts/ci/sparse_format_report.py check \
