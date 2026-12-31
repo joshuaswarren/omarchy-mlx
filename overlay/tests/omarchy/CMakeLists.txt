@@ -441,9 +441,12 @@ add_custom_command(
   DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/sparse_format_names.cmake
           ${Vulkan_INCLUDE_DIR}/vulkan/vulkan_core.h
   VERBATIM)
+# The syntax gate compiles this suite without building it, so it builds this.
+add_custom_target(omarchy_sparse_format_names DEPENDS ${SPARSE_FORMAT_NAMES})
 add_executable(omarchy_sparse_texture_parity
                ${CMAKE_CURRENT_SOURCE_DIR}/test_sparse_texture_parity.cpp
                ${SPARSE_FORMAT_NAMES})
+add_dependencies(omarchy_sparse_texture_parity omarchy_sparse_format_names)
 target_include_directories(omarchy_sparse_texture_parity
                            PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/sparse_format)
 target_link_libraries(omarchy_sparse_texture_parity PRIVATE mlx)
