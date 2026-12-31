@@ -14,7 +14,9 @@ omarchy/lean-proof-receipt/v1. It records, at the time lake build passed:
   proofs    every proof module with the sha256 of its bytes
   toolchain the proofs/lean-toolchain pin the build used
   proof_commit   the commit whose tree was proven
-  coreglass_ref  the pinned coreglass ref of the evidence ecosystem
+  coreglass_ref  the coreglass commit the workflow pinned; the pin has one
+                 constant, COREGLASS_REF in coreglass_spec_bundle.py, and a
+                 receipt that names another commit is stale
 
 Freshness is digest equality: the receipt is fresh for a kernel only if it
 recorded the sha256 of the bytes the tree carries now. A commit that moves
@@ -45,10 +47,16 @@ import subprocess
 import sys
 from pathlib import Path
 
+# python3 -P leaves the script's own directory off sys.path.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+try:
+    from coreglass_spec_bundle import COREGLASS_REF
+finally:
+    sys.path.pop(0)
+
 ROOT = Path(__file__).resolve().parents[2]
 RECEIPT_NAME = "lean-proof-receipt.json"
 SCHEMA = "omarchy/lean-proof-receipt/v1"
-COREGLASS_REF = "945c2ea542bfe1e6d2eb7935bab711382cc64553"
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 
@@ -150,6 +158,9 @@ def verdict(doc, digests, live_proofs, wanted_kernels, wanted_proofs, where):
         problems.append(f"{where}: proof_commit must be a 40-hex commit")
     if not isinstance(doc.get("coreglass_ref"), str) or not HEX40.match(doc["coreglass_ref"]):
         problems.append(f"{where}: coreglass_ref must be a 40-hex commit")
+    elif doc["coreglass_ref"] != COREGLASS_REF:
+        problems.append(f"stale: the receipt names coreglass {doc['coreglass_ref']} but the "
+                        f"gate pins {COREGLASS_REF}; re-run lake build and regenerate it")
     return problems
 
 
@@ -222,6 +233,8 @@ def cmd_negative_control():
         {"path": "overlay/mlx/backend/omarchy/not_registered.cpp",
          "sha256": "0" * 64}]
     cases["receipt covering an unregistered kernel"] = (extra, "not a registered kernel")
+    cases["receipt from another coreglass pin"] = (
+        dict(copy.deepcopy(doc), coreglass_ref=flip(COREGLASS_REF)), "stale: the receipt names coreglass")
     bad = []
     for name, (mutant, tag) in cases.items():
         problems = (["missing: no receipt"] if mutant is None else

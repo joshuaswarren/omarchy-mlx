@@ -1,0 +1,79 @@
+name: eGPU pool thermal soak
+
+on:
+  pull_request:
+    paths: &soak-paths
+      - '.github/workflows/egpu-pool-soak.yml'
+      - 'scripts/bench_egpu_pool_soak.py'
+      - 'scripts/ci/egpu_pool_soak_receipt.py'
+      - 'scripts/bench_egpu_slots.py'
+      - 'scripts/egpu_slots_server.py'
+      - 'scripts/ci/egpu_slots_receipt.py'
+      - 'scripts/bench_egpu_pool.py'
+      - 'scripts/mlx_provenance.py'
+      - 'serve/mlx_omarchy_serve/device_pool.py'
+      - 'tests/test_bench_egpu_pool_soak.py'
+      - 'tests/test_bench_egpu_slots.py'
+  push:
+    branches: [main]
+    paths: *soak-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pytest
+      - name: Negative controls (every planted defect must fail with its message)
+        run: python3 scripts/ci/egpu_pool_soak_receipt.py --negative-controls
+      - name: Soak driver against fake cards and servers
+        run: python -m pytest -q tests/test_bench_egpu_pool_soak.py
+
+  hardware:
+    # Never run PR code on the lab machine.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: contracts
+    runs-on: [self-hosted, linux, omarchy-egpu-pool]
+    timeout-minutes: 30
+    concurrency:
+      group: egpu-pool-hardware
+      cancel-in-progress: false
+    env:
+      MLX_OMARCHY_ALLOW_NON_APPLE: '1'
+      MLX_OMARCHY_FOREIGN_ICD: '1'
+      EGPU_SOAK_RECEIPT: ${{ github.workspace }}/egpu-pool-soak.json
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Hold 8 slots on the eGPU pool for 10 minutes
+        run: |
+          set -euo pipefail
+          : "${EGPU_POOL_MODEL:?Configure a local quantized MLX-LM snapshot on the runner}"
+          : "${VK_DRIVER_FILES:?Configure the external Vulkan ICDs on the runner}"
+          # The load runs under the card lock itself: a host guard that ends an unsanctioned
+          # lock holder ends the load too.
+          flock -n /tmp/m1-gpu.lock env -u __EGL_VENDOR_LIBRARY_FILENAMES timeout -k 15s 20m \
+            python3 scripts/bench_egpu_pool_soak.py --model "$EGPU_POOL_MODEL" --output "$EGPU_SOAK_RECEIPT"
+      - name: Recompute per-card peaks and fail at the thermal ceiling
+        # Also after a failed soak: an overheated card still gets its peak reported.
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci/egpu_pool_soak_receipt.py "$EGPU_SOAK_RECEIPT" | tee "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: egpu-pool-soak-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            egpu-pool-soak.json
+            egpu-pool-soak.server*.log
+          if-no-files-found: warn
