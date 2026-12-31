@@ -29,7 +29,9 @@ jobs:
       - name: Re-derive the archived receipt from its own CSVs
         run: python3 tools/vkbw/g04_gate.py validate receipts/2026-12-27-m5-max-memory-bandwidth
       - name: Harness and gate tests
-        run: python3 -m pytest -q tests/test_m5_bandwidth.py tests/test_g04_gate.py
+        run: |
+          pip install -r requirements-dev.txt
+          python3 -m pytest -q tests/test_m5_bandwidth.py tests/test_g04_gate.py
 
   # Never check out pull request code on a physical runner. Dispatch from
   # reviewed main on an isolated M5 Max with an idle desktop.
