@@ -24,7 +24,15 @@ ARTDIR=$HOME/.local/share/apple-silicon-lab/artifacts/cez/g29-thermal-ceiling
 NOTEBOOK=$HOME/.local/share/apple-silicon-lab/entries/cez/20261231T055500Z-jw16-g29-thermal-ceiling.md
 WATCH_PID=${1:-}
 sample() {
-  ssh -o ConnectTimeout=8 "$HOST" 'pid='"${WATCH_PID:-$(pgrep -f "[l]lama-server" | head -1)}"'; if [ -n "$pid" ] && [ -d /proc/$pid ]; then awk "{print \$14+\$15}" /proc/$pid/stat; else echo exited; fi; for h in /sys/class/hwmon/hwmon*; do [ -r "$h/name" ] && grep -q macsmc "$h/name" 2>/dev/null && cat "$h/temp1_input" 2>/dev/null && break; done' 2>/dev/null
+  # Everything below runs ON the host: the previous quoting substituted the
+  # pgrep locally, so this box (no llama-server) always reported "exited" and
+  # the watcher dispatched blindly (legs 53011695129, 53022765563).
+  local pid_expr='pgrep -f "[l]lama-server" | head -1'
+  [ -n "${WATCH_PID:-}" ] && pid_expr="echo $WATCH_PID"
+  ssh -o ConnectTimeout=8 "$HOST" "
+pid=\$($pid_expr)
+if [ -n \"\$pid\" ] && [ -d /proc/\$pid ]; then awk '{print \$14+\$15}' /proc/\$pid/stat; else echo exited; fi
+for h in /sys/class/hwmon/hwmon*; do [ -r \"\$h/name\" ] && grep -q macsmc \"\$h/name\" 2>/dev/null && cat \"\$h/temp1_input\" 2>/dev/null && break; done" 2>/dev/null
 }
 # A single still minute is not a pause: the co-tenant's idle gaps can be
 # shorter than the leg's ~10-minute witness window (leg 53011695129 died on
