@@ -5,6 +5,7 @@ Stdlib only: the gate script imports no mlx, so these run on any CI box.
 """
 
 import json
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -81,36 +82,40 @@ def test_leg_step_and_body_parse():
 
 
 def _hold_lock(lock: Path):
-    """Hold a flock on ``lock`` from a detached child for ~60 s."""
-    holder = subprocess.Popen(
-        ["flock", str(lock), "sleep", "60"],
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    # flock(1) blocks until it owns the file; the parent must not race the
-    # leg below, so wait for the exclusive hold before returning.
-    probe = subprocess.run(
-        ["flock", "-n", str(lock), "true"], capture_output=True, timeout=60, check=False)
-    assert probe.returncode != 0, "the lock holder did not take the lock in time"
-    return holder
+    """Hold an exclusive flock on ``lock`` in this process until closed."""
+    import fcntl
+
+    fh = open(lock, "r")
+    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fh
+
+
+def _require_flock_binary():
+    if shutil.which("flock") is None:
+        pytest.skip("flock(1) is not on PATH (macOS); the leg itself runs on Linux")
 
 
 def test_leg_step_exits_75_when_the_lock_is_held(tmp_path):
     """With the GPU lock held, the step must end 75 and never start the leg."""
     import os
 
+    _require_flock_binary()
     lock = tmp_path / "m1-gpu.lock"
     lock.touch()
-    holder = _hold_lock(lock)
-    env = dict(os.environ,
-               LEG_PYTHON=str(tmp_path / "no-python"),
-               LEG_CYCLES="1", LEG_TOKENS="6",
-               RUNNER_TEMP=str(tmp_path / "rt"))
-    (tmp_path / "rt").mkdir()
-    proc = subprocess.run(
-        ["flock", "-n", "-E", "75", str(lock), "bash", str(LEG_SCRIPT)],
-        capture_output=True, text=True, timeout=90, check=False, env=env)
-    holder.kill()
+    held = _hold_lock(lock)
+    try:
+        env = dict(os.environ,
+                   LEG_PYTHON=str(tmp_path / "no-python"),
+                   LEG_CYCLES="1", LEG_TOKENS="6",
+                   RUNNER_TEMP=str(tmp_path / "rt"))
+        (tmp_path / "rt").mkdir()
+        proc = subprocess.run(
+            ["flock", "-n", "-E", "75", str(lock), "bash", str(LEG_SCRIPT)],
+            capture_output=True, text=True, timeout=90, check=False, env=env)
+    finally:
+        held.close()
     assert proc.returncode == 75, (proc.returncode, proc.stdout, proc.stderr)
+    assert not (tmp_path / "rt" / "g24").exists(), "the leg must not start under a held lock"
 
 
 def test_leg_body_reaches_the_benchmark_when_unlocked(tmp_path):
@@ -118,6 +123,8 @@ def test_leg_body_reaches_the_benchmark_when_unlocked(tmp_path):
     benchmark (stub interpreter; G24_LEG_BENCH_ONLY keeps the test offline)."""
     import os
     import textwrap
+
+    _require_flock_binary()
 
     stub = tmp_path / "stub-python"
     marker = tmp_path / "bench-ran"
@@ -141,4 +148,5 @@ def test_leg_body_reaches_the_benchmark_when_unlocked(tmp_path):
     assert marker.exists()
     argv = marker.read_text().split()
     assert argv[0] == "scripts/spec_quant_abba.py" and "--rule-target" in argv
-    assert "--out" in argv and argv[argv.index("--out") + 1].endswith("result.json")
+    out_arg = argv[argv.index("--out") + 1]
+    assert out_arg.endswith("g24/result.json"), out_arg

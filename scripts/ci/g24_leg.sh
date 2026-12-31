@@ -22,17 +22,20 @@ set -euo pipefail
   exit 4
 }
 
-run_benchmark() { # interpreter cycles tokens out_dir
+OUT_DIR="$RUNNER_TEMP/g24"
+mkdir -p "$OUT_DIR"
+
+run_benchmark() { # interpreter cycles tokens
   "$1" scripts/spec_quant_abba.py \
     --cycles "$2" --tokens "$3" \
     --rule-target --bootstrap 10000 \
-    --out "$4/result.json"
+    --out "$OUT_DIR/result.json"
 }
 
 # Offline contract tests run the benchmark invocation alone against a stub
 # interpreter; the hardware leg always builds the overlay venv first.
 if [[ "${G24_LEG_BENCH_ONLY:-0}" == 1 ]]; then
-  run_benchmark "$LEG_PYTHON" "$LEG_CYCLES" "$LEG_TOKENS" "$RUNNER_TEMP"
+  run_benchmark "$LEG_PYTHON" "$LEG_CYCLES" "$LEG_TOKENS"
   exit 0
 fi
 
@@ -60,4 +63,4 @@ bash scripts/apply-mlx-lm-patches.sh "$VENV"
 # resolving to the Metal build through the parent site.
 "$VENV/bin/python" -c 'import sys, mlx.core, mlx_lm; venv = sys.argv[1]; assert mlx_lm.__file__.startswith(venv), "mlx_lm is not from the overlay venv: " + mlx_lm.__file__; print("mlx:", mlx.core.__file__); print("mlx_lm:", mlx_lm.__file__)' "$VENV"
 
-run_benchmark "$VENV/bin/python" "$LEG_CYCLES" "$LEG_TOKENS" "$RUNNER_TEMP"
+run_benchmark "$VENV/bin/python" "$LEG_CYCLES" "$LEG_TOKENS"
