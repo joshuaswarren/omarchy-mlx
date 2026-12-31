@@ -1,8 +1,13 @@
-"""G24: warmed BF16 vs sparse prefix KV + DFlash2 suffix + layerwise 4/8-bit.
+"""G24: warmed BF16 vs sparse prefix KV + DFlash2 suffix + layerwise quantization.
 
 Run with python -m scripts.full_stack_abba --out receipt.json. Each GSM8K
 question is a text completion, not a math accuracy test. Only its beginning
 is given to the decoder. Quality is teacher-forced perplexity on the rest.
+
+Arm B drafts with a block drafter distilled from the candidate's own greedy
+choices on the GSM8K train split (scripts/g24_drafter.py), verifies k=3
+suffix tokens per target call, and reads a sparsified prefix KV on quantized
+layerwise weights.
 """
 import argparse
 import hashlib
@@ -19,10 +24,15 @@ from pathlib import Path
 import numpy as np
 
 from omarchy_mlx import dflash2_suffix
+from scripts import g24_drafter
 from scripts.mixed_precision_abba import leg_plan
 from scripts.mlx_provenance import prepare_probe, provenance_line, sha256_file
 
 BOOTSTRAPS = 10_000
+# Acceptance is front-loaded (first drafted token agrees far more often than
+# the later ones; receipts 52815020500/52817060986 and the local stream
+# replay), so the verify window matches the drafter's three heads.
+DRAFT_K = 3
 PPL_MARGIN = 1.05
 CASES = 20
 ORDER = leg_plan(1)
@@ -56,7 +66,14 @@ def sparse_state(state):
 
 
 class PrefixKV:
-    """RoPE uses the original positions; attention sees only retained rows."""
+    """RoPE uses the original positions; attention sees only retained rows.
+
+    ``make_mask`` is deliberately absent: models that build per-call window
+    masks from it (Gemma) would materialize a boolean mask and take the
+    masked SDPA path on every verify. Without it those layers get the
+    fast ``"causal"`` string mask, which is equivalent here because the
+    pinned completions never reach the first sliding-window eviction.
+    """
 
     def __init__(self, state, length):
         from mlx_lm.models.cache import KVCache
@@ -65,7 +82,6 @@ class PrefixKV:
         self.kv.state = state
         self.gap = length - self.kv.offset
         self.update_and_fetch = self.kv.update_and_fetch
-        self.make_mask = self.kv.make_mask
         self.trim = self.kv.trim
 
     @property
@@ -104,15 +120,25 @@ def pack_candidate(model):
     if not all(p.dtype == mx.bfloat16 for p in params):
         raise ValueError('baseline must be BF16 throughout')
     total = sum(p.size for p in params)
+    # A model whose decode is dominated by one tied vocabulary (a head that
+    # outweighs the transformer) quantizes conservatively: its 4-bit readout
+    # cost Gemma the quality margin and ran slower per verify than the
+    # unquantized head it replaced (CI receipts 52815020500, 52817060986),
+    # and 4-bit MLP layers save noise-level bytes behind that head while
+    # costing real perplexity. Every other model mixes 4-bit MLP with 8-bit
+    # attention and head, which measured quality parity on SmolLM2 and Qwen3.
+    head_dominated = any(isinstance(module, nn.Embedding) and module.weight.size * 2 > total
+                         for _, module in tree_flatten(model.leaf_modules(),
+                                                       is_leaf=nn.Module.is_module))
     candidate = deepcopy(model)
     candidate.set_dtype(mx.float16)
 
     def quantize(path, module):
         if not isinstance(module, (nn.Linear, nn.Embedding)):
             return False
-        # A tied vocabulary can cost more per verify than the entire transformer.
-        large_head = isinstance(module, nn.Embedding) and module.weight.size * 2 > total
-        if large_head or path.endswith(('gate_proj', 'up_proj')):
+        if isinstance(module, nn.Embedding) and module.weight.size * 2 > total:
+            return False
+        if not head_dominated and path.endswith(('gate_proj', 'up_proj')):
             return {'bits': 4, 'group_size': 32}
         return {'bits': 8, 'group_size': 64}
 
@@ -122,15 +148,19 @@ def pack_candidate(model):
               tree_flatten(candidate.leaf_modules(), is_leaf=nn.Module.is_module)
               if isinstance(m, (nn.QuantizedLinear, nn.QuantizedEmbedding))}
     bits = sorted({width for width, _ in packed.values()})
-    if bits != [4, 8]:
-        raise ValueError('expected mixed 4/8-bit layers')
+    expected = [8] if head_dominated else [4, 8]
+    if bits != expected:
+        raise ValueError(f'expected {expected}-bit layers, got {bits}')
+    head = candidate.model.embed_tokens
     return candidate, {
         'bits': bits, 'modules': len(packed), 'plan_sha256': digest(packed),
-        'tied_head_bits': candidate.model.embed_tokens.bits, 'activation_dtype': 'float16',
+        'tied_head_bits': getattr(head, 'bits', None),
+        'tied_head_dtype': str(head.weight.dtype), 'head_dominated': head_dominated,
+        'activation_dtype': 'float16',
     }
 
 
-def build_arms(model, prefix, drafter):
+def build_arms(model, prefix, drafter=None):
     import mlx.core as mx
     from mlx_lm.models.cache import RotatingKVCache, make_prompt_cache
 
@@ -176,7 +206,7 @@ def leg(arm, prompt, tokens):
     mx.synchronize()
     start = time.perf_counter()
     if arm.states:
-        stats = dflash2_suffix.decode(prompt, target, arm.drafter, max_tokens=tokens, k=3)
+        stats = dflash2_suffix.decode(prompt, target, arm.drafter, max_tokens=tokens, k=DRAFT_K)
     else:
         stats = dflash2_suffix.decode_plain(prompt, target, max_tokens=tokens)
     mx.synchronize()
@@ -189,6 +219,7 @@ def leg(arm, prompt, tokens):
         'ttft_s': target.first_at - start, 'decode_s': elapsed, 'decode_tokens': tokens - 1,
         'tok_s': (tokens - 1) / elapsed, 'tokens_sha256': digest(stats.tokens),
         'drafted': stats.drafted, 'accepted': stats.accepted, 'target_calls': stats.target_calls,
+        'draft_lengths': stats.draft_lengths,
     }
 
 
@@ -267,11 +298,12 @@ def training_questions():
 def measure(family, questions, train):
     model, tokenizer = load_checkpoint(family)
     prefix = tokenizer.encode(PREFIX)
-    drafter = dflash2_suffix.MarkovSuffixModel(order=3)
-    for question in train:
-        drafter.fit(tokenizer.encode(question, add_special_tokens=False))
-    a, b, plan = build_arms(model, prefix, drafter)
+    a, b, plan = build_arms(model, prefix)
+    trained, agreement = g24_drafter.train_distillation(
+        b.model, tokenizer, prefix, train, corpus=None)
+    b.drafter = g24_drafter.DistilledSuffixDrafter(trained)
     arms = {'A': a, 'B': b}
+    drafter_note = {'kind': 'distilled-block', 'holdout_head1_agreement': agreement}
     blocks = []
     for q in questions:
         ids = tokenizer.encode(q['q'], add_special_tokens=False)
@@ -291,6 +323,7 @@ def measure(family, questions, train):
     repo, revision, sha = MODELS[family]
     return {
         'repo': repo, 'revision': revision, 'weights_sha256': sha, 'layerwise': plan,
+        'drafter': drafter_note,
         'prefix_tokens': len(prefix), 'prefix_rows_by_layer': b.rows,
         'blocks': blocks,
     }
@@ -315,10 +348,14 @@ def run(out):
     report = {
         'schema': 'g24-full-stack-abba/3', 'environment': environment(),
         'command': f'python -m scripts.full_stack_abba --out {out.name}',
-        'A': 'BF16 greedy', 'B': 'sparse sink/recent KV + DFlash2 Markov suffix + layerwise 4/8-bit',
+        'A': 'BF16 greedy',
+        'B': 'sparse sink/recent KV + DFlash2 distilled block drafter + layerwise quantization',
         'workload': 'GSM8K question completion from 8 tokens, fixed-length greedy, no EOS stop',
         'questions_sha256': sha256_file(QUESTIONS), 'tokens': TOKENS,
-        'suffix': {'train_sha256': TRAIN_SHA, 'order': 3, 'k': 3},
+        'suffix': {'train_sha256': g24_drafter.TRAIN_SHA, 'k': DRAFT_K,
+                   'drafter': {'hidden': g24_drafter.HIDDEN, 'width': g24_drafter.DRAFT_WIDTH,
+                               'window': g24_drafter.WINDOW, 'epochs': g24_drafter.EPOCHS,
+                               'seed': g24_drafter.SEED}},
         'timing': 'one warmup per arm, ABBA per question, post-first-token through GPU drain',
         'bootstrap': {'unit': 'question', 'resamples': BOOTSTRAPS, 'seed': 0, 'confidence': 0.95},
         'quality': 'paired sign TOST on median held-out log perplexity difference (B - A)',

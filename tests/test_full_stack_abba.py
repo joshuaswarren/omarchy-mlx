@@ -23,12 +23,25 @@ def model():
     return model
 
 
+class ScriptedDrafter:
+    """Minimal SuffixDrafter: repeats the last committed token, shifted."""
+
+    def __init__(self, vocab):
+        self.calls = 0
+        self.vocab = vocab
+
+    def propose(self, context, k):
+        self.calls += 1
+        return [(context[-1] + i + 1) % self.vocab for i in range(k)]
+
+
 def test_combined_decode_reuses_sparse_prefix_without_mutating_it(model):
     import mlx.core as mx
 
     prefix = list(range(32))
-    drafter = bench.dflash2_suffix.MarkovSuffixModel().fit(prefix)
-    a, b, quant = bench.build_arms(model, prefix, drafter)
+    drafter = ScriptedDrafter(128)
+    a, b, quant = bench.build_arms(model, prefix)
+    b.drafter = drafter
     assert set(quant['bits']) == {4, 8}
     assert model.layers[0].mlp.up_proj.weight.dtype == mx.bfloat16
     assert b.model.layers[0].mlp.up_proj.bits == 4
@@ -42,7 +55,10 @@ def test_combined_decode_reuses_sparse_prefix_without_mutating_it(model):
     combined = bench.leg(b, prompt, 12)
     assert plain['drafted'] == plain['reused_kv'] == 0
     assert combined['drafted'] > 0 and 0 < combined['reused_kv'] < len(prefix)
-    assert combined['drafted'] == drafter.calls * 3
+    assert combined['drafted'] == sum(combined['draft_lengths'])
+    assert all(bench.dflash2_suffix.DRAFT_MIN <= n <= bench.DRAFT_K
+               for n in combined['draft_lengths'])
+    assert drafter.calls == len(combined['draft_lengths'])
     assert combined['tokens_sha256'] == bench.leg(b, prompt, 12)['tokens_sha256']
     for row in plain, combined:
         assert row['decode_tokens'] == 11
@@ -65,18 +81,28 @@ def test_large_tied_readout_and_sliding_layers():
     target.set_dtype(mx.bfloat16)
     target.eval()
     prefix = list(range(32))
-    drafter = bench.dflash2_suffix.MarkovSuffixModel().fit(prefix)
-    _, b, _ = bench.build_arms(target, prefix, drafter)
-    assert b.model.model.embed_tokens.bits == 4
+    _, b, plan = bench.build_arms(target, prefix, ScriptedDrafter(2048))
+    head = b.model.model.embed_tokens
+    assert not hasattr(head, 'bits') and head.weight.dtype == mx.float16
+    # A head-dominated model quantizes its transformer conservatively.
+    assert b.model.layers[0].mlp.up_proj.bits == 8
+    assert plan['head_dominated'] is True
     assert b.rows == [32, 28]
     assert bench.leg(b, prefix + [7, 8], 8)['reused_kv'] == 28
 
 
 def test_measured_block_excludes_warmup_and_holds_out_continuation(model, monkeypatch):
+    import scripts.g24_drafter as g24
+
     tokenizer = SimpleNamespace(encode=lambda s, **kw: list(range(16)) if kw else list(range(32)))
     monkeypatch.setattr(bench, 'load_checkpoint', lambda family: (model, tokenizer))
-    result = bench.measure('qwen3', [{'index': 0, 'q': 'test'}], ['train'])
+    # The synthetic corpus is short: shrink the window and batch so the
+    # plumbing test still exercises real distillation steps.
+    monkeypatch.setattr(g24, 'WINDOW', 32)
+    monkeypatch.setattr(g24, 'BATCH', 4)
+    result = bench.measure('qwen3', [{'index': 0, 'q': 'test'}], ['train'] * 40)
     block, = result['blocks']
+    assert 0.0 < result['drafter']['holdout_head1_agreement'] <= 1.0
     assert block['held_out_tokens'] == 8
     assert block['prompt_sha256'] == bench.digest(list(range(32)) + list(range(8)))
     assert [leg['arm'] for leg in block['legs']] == list('ABBA')
