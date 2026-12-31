@@ -157,6 +157,19 @@ jobs:
           if len(cases) != 107 or any(case.find("skipped") is not None for case in cases):
               sys.exit("Expected one host-offset, two BitLinear, eighteen speculative-lookup, seven maya-generation, seven spec-quant ABBA, eight omarchy-shortlist, two transformers-advisory, one chat-torch-free, twenty kv-presize, five two-segment SealKV, four nested KV, two tiled prefill, four inkling2 q8 KV, six inkling2 LoopAhead, two global-scale load, two per-expert mixed-bank load, two mixed decode, six trackk-kv, six PEFT adapter parity and two qwen38-distill-quant sample-quality CPU regressions")
           PY
+      - name: Check speculative rollback on both MLX-LM pins
+        if: runner.os == 'Linux' && matrix.python == '3.11'
+        run: |
+          python -m pytest -q tests/test_mlxlm_spec_cache_replacements.py \
+            tests/test_mlxlm_sliding_verify.py \
+            --junitxml="$RUNNER_TEMP/speculative-rollback.xml"
+          python - "$RUNNER_TEMP/speculative-rollback.xml" <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          cases = ET.parse(sys.argv[1]).findall(".//testcase")
+          if len(cases) != 162 or any(case.find("skipped") is not None for case in cases):
+              sys.exit("Expected 162 speculative rollback cases across both MLX-LM pins without skips")
+          PY
       - name: Check interactive preemption and the thermal batch governor on the pinned MLX-LM HTTP server
         if: runner.os == 'Linux' && matrix.python == '3.11'
         run: |

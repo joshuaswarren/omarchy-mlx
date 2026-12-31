@@ -1,6 +1,6 @@
 --- a/mlx_lm/generate.py
 +++ b/mlx_lm/generate.py
-@@ -1239,6 +1239,113 @@
+@@ -1239,6 +1239,140 @@
              c.state = s
 
 
@@ -95,7 +95,7 @@
 +    return True
 +
 +
-+def _omarchy_spec_restore(entries, snapshot, width):
++def _omarchy_spec_reset_rings(entries, snapshot):
 +    roots, rings, other = snapshot
 +    for i, c in roots:
 +        if entries[i] is not c:
@@ -108,13 +108,40 @@
 +                plane[..., start:stop, :] = rows
 +        else:
 +            remaining.append(layer)
++    return remaining, other
++
++
++def _omarchy_spec_restore(entries, snapshot, width):
++    remaining, other = _omarchy_spec_reset_rings(entries, snapshot)
 +    _omarchy_restore(remaining, other, width)
++
++
++def _omarchy_spec_verify(model, inputs, entries, snapshot):
++    # A forward can fail between layers or even between rows of one layer.
++    # Save positions without reading back tensors or copying dense caches.
++    starts = [getattr(c, "offset", None) for c in _omarchy_spec_layers(entries)]
++    try:
++        return model(inputs, cache=entries)
++    except BaseException:
++        # No token from this call is committed. Restore overwritten ring
++        # rows and recurrent states, then trim only the rows actually written.
++        if snapshot is not None:
++            remaining, other = _omarchy_spec_reset_rings(entries, snapshot)
++            for layer, state in zip(remaining, other):
++                if state is not None:
++                    layer.state = state
++        for layer, start in zip(_omarchy_spec_layers(entries), starts):
++            end = getattr(layer, "offset", None)
++            if (isinstance(start, int) and isinstance(end, int)
++                    and end > start and layer.is_trimmable()):
++                layer.trim(end - start)
++        raise
 +
 +
  def speculative_generate_step(
      prompt: mx.array,
      model: nn.Module,
-@@ -1311,8 +1418,8 @@
+@@ -1311,8 +1445,8 @@
          model_cache = prompt_cache[: len(model.layers)]
          draft_cache = prompt_cache[len(model.layers) :]
 
@@ -125,13 +152,16 @@
      # Verify rows on the split-K SDPA route (q_len 2..16) are bit-equal to the same
      # tokens decoded alone; the default multi-row route drifts from plain greedy ids
      # as the context grows (rows differed from 368 keys on, row 0 at 5,680, on the
-@@ -1356,6 +1463,13 @@
+@@ -1356,6 +1490,15 @@
      def _step(model, cache, y, n_predict=1):
 +        nonlocal pending, draft_steps
          with mx.stream(generation_stream):
-             logits = model(y[None], cache=cache)
-+            # Only a successful forward wrote the verification rows.
-+            # A sampler or evaluation error must roll these writes back.
+-            logits = model(y[None], cache=cache)
++            if n_predict > 1:
++                logits = _omarchy_spec_verify(model, y[None], cache, model_snap)
++            else:
++                logits = model(y[None], cache=cache)
++            # A later sampler or evaluation error needs the ordinary rewind.
 +            if cache is draft_cache:
 +                draft_steps += 1
 +            elif n_predict > 1:
@@ -139,7 +169,7 @@
              logits = logits[:, -n_predict:, :]
 
              quantize_cache_fn(cache)
-@@ -1401,10 +1515,42 @@
+@@ -1401,10 +1544,42 @@
                  mx.eval([c.state for c in cache])
 
 +    draft_by_row = (
@@ -186,7 +216,7 @@
 
      def _draft_generate(y, num_draft):
          if num_draft == 0:
-@@ -1435,6 +1581,8 @@
+@@ -1435,6 +1610,8 @@
      n = 0
      draft_list = []
      model_snap = None
@@ -195,7 +225,7 @@
      try:
          while True:
              num_draft = num_draft_tokens if max_tokens < 0 else min(max_tokens - ntoks, num_draft_tokens)
-@@ -1474,9 +1622,14 @@
+@@ -1474,9 +1651,14 @@
                      if max_tokens < 0
                      else min(num_draft_tokens, max_tokens - ntoks),
                  )
@@ -212,7 +242,7 @@
              draft_tokens = _draft_generate(draft_y, num_draft)
              if prev_tokens is not None:
                  prev_tokens = prev_tokens[: prev_tokens.size - y.size - num_draft + 1]
-@@ -1511,18 +1664,9 @@
+@@ -1511,18 +1693,9 @@
              if ntoks == max_tokens:
                  break
 
@@ -234,7 +264,7 @@
 
              y = mx.array([tokens[n]], mx.uint32)
              draft_y = y
-@@ -1537,17 +1681,14 @@
+@@ -1537,17 +1710,14 @@
 
 -            if prev_tokens is not None:
 +            # A one-row catch-up does not feed the accepted ID to

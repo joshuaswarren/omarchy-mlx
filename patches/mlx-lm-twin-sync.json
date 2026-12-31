@@ -88,8 +88,8 @@
       "reason": "0.31.3 copy keeps the original need_logprob result key and minimal comments; the 0.32 copy uses need_logprobs, widens top_tokens to Optional, and carries the fuller comment block (series-specific server.py layouts)"
     },
     "mlx-lm-sliding-verify.patch": {
-      "sha031": "0a4ca7cbe00f73b101abc867df54367ac7f840b6ce7acdf8882d5cdfb041239e",
-      "sha032": "3e7c443e1188062850d7fe6b1ddd9adf6e5cab3da085799648abf3a80d79b83a",
+      "sha031": "9735de42aac5f5ac7b789c3b845a239354f8b482a383d5aefa10018a2d524c55",
+      "sha032": "3cf2ea790cee6ba7111d3a9fdbda79690563becee9bedf015b0cd9646bcbcc95",
       "reason": "0.32 wraps the verification loop in a stream and imports trim_prompt_cache directly. Both pins trim verified windows or restore the window and cursor before replay."
     },
     "mlx-lm-speculative-verify.patch": {
