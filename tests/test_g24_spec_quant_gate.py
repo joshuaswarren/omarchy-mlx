@@ -78,7 +78,11 @@ def test_leg_step_and_body_parse():
     proc = subprocess.run(["bash", "-n", str(LEG_SCRIPT)], capture_output=True, text=True,
                           timeout=60, check=False)
     assert proc.returncode == 0, proc.stderr
-    assert "flock -n -E 75 /tmp/m1-gpu.lock bash scripts/ci/g24_leg.sh" in run_text
+    # Bounded payload, the egpu-pool.yml shape: jw16's idle guard terminates
+    # unsanctioned lock-holder trees within seconds (run 53027552900,
+    # exit 143 nine seconds into the benchmark).
+    assert ("flock -n -E 75 /tmp/m1-gpu.lock timeout -k 15s 30m "
+            "bash scripts/ci/g24_leg.sh bench") in run_text
 
 
 def _hold_lock(lock: Path):
