@@ -47,6 +47,14 @@ class CoreglassWorkflowTests(unittest.TestCase):
         for command in ("check", "negative-control"):
             self.assertIn(f"coreglass_kernel_proof_receipts.py {command}", commands)
 
+    def test_the_proof_gate_asserts_it_is_not_muted(self):
+        """The freshness checks are deterministic, so a mute in
+        tests/quarantine.txt or a skip/xfail mark would hide exactly the
+        staleness the gate exists to report (issue #3220). The workflow
+        step is pinned here because no other test requires it."""
+        commands = "\n".join(s.get("run", "") for s in self.jobs[PROOF_GATE]["steps"])
+        self.assertIn("coreglass_kernel_proof_receipts.py mute-audit", commands)
+
     def test_the_numerics_gate_checks_the_pinned_pack_and_its_control(self):
         """Without this step the numerics pack is unguarded: the gate's own
         verdict logic runs inside the step (test_coreglass_spec_bundle.py),
