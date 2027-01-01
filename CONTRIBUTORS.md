@@ -5,6 +5,7 @@
 - [@allanclempe](https://github.com/allanclempe)
 - [@antoniopicone](https://github.com/antoniopicone)
 - [@ddalcu](https://github.com/ddalcu)
+- [@DeeStiz](https://github.com/DeeStiz)
 - [@fbalazsy](https://github.com/fbalazsy)
 - [@fgilio](https://github.com/fgilio)
 - [@harg74](https://github.com/harg74)
