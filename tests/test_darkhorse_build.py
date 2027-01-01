@@ -198,7 +198,7 @@ class DarkhorseBuild(unittest.TestCase):
         self.assertEqual(failed['error'], 'RuntimeError: x')
 
     def test_build_stamps_the_script_digest_on_the_receipt(self):
-        async def fake_dispatch(pool, project, sha, message):
+        async def fake_dispatch(pool, project, sha, message, directory):
             return 'worker'
 
         captured = {}
@@ -252,6 +252,83 @@ class DarkhorseBuild(unittest.TestCase):
                 build_module.build(SHA)
             gate = 'Set DARKHORSE_T3_PROJECT' if ' ' in project else 'pool sentinel'
             self.assertIn(gate, str(raised.exception))
+
+    def _fake_t3_modules(self, adapter):
+        """Stand-ins for the darkhorse modules dispatch() imports lazily."""
+        import types
+        t3 = types.ModuleType('darkhorse.packs.crew.adapters.t3')
+        t3.T3WorkerAdapter = adapter
+        adapters = types.ModuleType('darkhorse.packs.crew.adapters')
+        adapters.t3 = t3
+        crew = types.ModuleType('darkhorse.packs.crew')
+        crew.adapters = adapters
+        packs = types.ModuleType('darkhorse.packs')
+        packs.crew = crew
+        darkhorse = types.ModuleType('darkhorse')
+        darkhorse.packs = packs
+        return {'darkhorse': darkhorse, 'darkhorse.packs': packs,
+                'darkhorse.packs.crew': crew,
+                'darkhorse.packs.crew.adapters': adapters,
+                'darkhorse.packs.crew.adapters.t3': t3}
+
+    def test_dispatch_completes_on_the_marker_without_an_idle_thread(self):
+        # A provider that never reports completion (observed live on the pi
+        # pool: the server keeps the run "running" after the agent's final
+        # turn) must not turn a finished build into a timeout FAIL. The
+        # marker is the acceptance contract; verify() judges its content.
+        import asyncio
+
+        calls = {'probes': 0, 'stopped': 0, 'sent': None}
+
+        class FakeAdapter:
+            async def send(self, worker, message, **kwargs):
+                calls['sent'] = worker['id']
+
+            async def probe(self, worker):
+                calls['probes'] += 1
+                return 'running'
+
+            async def stop(self, worker):
+                calls['stopped'] += 1
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(sys.modules, self._fake_t3_modules(FakeAdapter)), \
+             patch.object(build_module, 'PROBE_INTERVAL_S', 0.01):
+            directory = Path(tmp)
+            (directory / 'passed').write_text(SHA)
+            worker_id = asyncio.run(build_module.dispatch(
+                {'id': 'ci-host-pool', 'endpoint': 'http://127.0.0.1:3773/mcp',
+                 'provider': 'pi', 'model': 'default'},
+                'proj', SHA, 'message', directory))
+        self.assertEqual(worker_id, calls['sent'])
+        self.assertEqual(calls['stopped'], 0)
+
+    def test_dispatch_bounds_a_worker_that_never_finishes(self):
+        import asyncio
+
+        calls = {'stopped': 0}
+
+        class FakeAdapter:
+            async def send(self, worker, message, **kwargs):
+                pass
+
+            async def probe(self, worker):
+                return 'running'
+
+            async def stop(self, worker):
+                calls['stopped'] += 1
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(sys.modules, self._fake_t3_modules(FakeAdapter)), \
+             patch.object(build_module, 'PROBE_INTERVAL_S', 0.01), \
+             patch.object(build_module, 'DEFAULT_TIMEOUT_S', 0.05), \
+             self.assertRaises(TimeoutError):
+            asyncio.run(build_module.dispatch(
+                {'id': 'ci-host-pool', 'endpoint': 'http://127.0.0.1:3773/mcp',
+                 'provider': 'pi', 'model': 'default'},
+                'proj', SHA, 'message', Path(tmp)))
+        # The deadline stops the worker, so a hung worker cannot hold a slot.
+        self.assertEqual(calls['stopped'], 1)
 
     def test_land_dispatches_only_the_public_fields(self):
         record = build_module.receipt('mlx-t3', 'mlx-ci-worker-id', SHA,
