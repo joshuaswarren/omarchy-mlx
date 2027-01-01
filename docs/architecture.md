@@ -237,6 +237,22 @@ The runtime rebinds per-step inputs and tears down residency after a graph, shap
 The partitioner runs before `mx.compile` fusion.
 It replaces selected regions with opaque `AneRegion` primitives and fuses the remaining graph for Vulkan.
 
+## Affine attention masks in MLX-LM
+
+The Python fallback accepts shared and per-batch masks, plus a head
+axis of size one, KV heads or query heads. Use an explicit batch axis
+when the batch size equals the number of heads. With no visible keys
+the output row is zero. A finite additive bias is always visible.
+
+The fallback subtracts a common bias per row before adding it to the
+logits. This keeps differences between keys when a large offset would
+otherwise swamp them. The monolithic additive path uses FP32 intermediates
+and restores the promoted probability dtype before multiplying by values.
+The 0.32 tiled path computes the offset across all keys for the current
+query tile and widens only the current bias tile. It keeps the value
+dtype for that multiplication and the query dtype for its output.
+Boolean masks skip this offset calculation.
+
 ## Agentic KV residency
 
 `omarchy_mlx.kv_hot_cold.TieredKV` holds immutable named KV blocks in a byte-budgeted

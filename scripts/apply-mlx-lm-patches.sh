@@ -197,6 +197,7 @@ SERIES_PATCHES=(
   mlx-lm-server-disconnect.patch
   mlx-lm-server-consumer-detokenize.patch
   mlx-lm-batch-rotating-kv.patch
+  mlx-lm-affine-attention-mask.patch
   mlx-lm-request-admission.patch
   mlx-lm-window-reference.patch
   mlx-lm-moe-mixed-experts.patch
@@ -1039,6 +1040,8 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   # Serve compressed sliding windows through the single-request decoder.
   apply mlx-lm-batch-rotating-kv.patch
 fi
+# Keep hidden rows empty on the affine attention fallback.
+apply mlx-lm-affine-attention-mask.patch
 # Reject tokenless input and publish the context only after batch insertion.
 # The 0.32 detokenizer patch above needs the original context publication.
 apply mlx-lm-request-admission.patch

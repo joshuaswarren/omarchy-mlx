@@ -1,0 +1,58 @@
+--- a/mlx_lm/models/base.py
++++ b/mlx_lm/models/base.py
+@@ -148,5 +148,5 @@
+     n_repeats = n_q_heads // n_kv_heads
+
+-    queries *= scale
++    queries = queries * scale
+
+     if n_repeats > 1:
+@@ -158,18 +158,45 @@
+         queries, *q_keys, transpose=True, group_size=group_size, bits=bits
+     )
++    visible = prob_dtype = None
+     if mask is not None:
+-        if isinstance(mask, str):
++        causal = isinstance(mask, str)
++        if causal:
+             qL, kL = scores.shape[-2:]
+             q_indices = mx.arange(kL - qL, kL)
+             k_indices = mx.arange(kL)
+             mask = q_indices[:, None] >= k_indices[None]
++        # Use the tiled layout for batch, KV-head and query-head masks.
++        if mask.ndim == 3:
++            mask = mask[:, None] if mask.shape[0] in (1, B) else mask[None]
++        if n_repeats > 1 and mask.ndim == 4:
++            if mask.shape[1] == n_q_heads:
++                mask = mask.reshape(mask.shape[0], n_kv_heads, n_repeats, *mask.shape[-2:])
++            else:
++                mask = mask[:, :, None]
++        # Avoid a softmax of all -inf, then zero just the empty outputs.
++        # Use the mask itself so a finite additive bias stays visible.
+         if mask.dtype == mx.bool_:
+-            scores = mx.where(mask, scores, mx.finfo(scores.dtype).min)
++            if causal and kL >= qL:
++                scores = mx.where(mask, scores, -mx.inf)
++            else:
++                visible = mx.any(mask, axis=-1, keepdims=True)
++                fill = mx.where(visible, -mx.inf, 0.0).astype(scores.dtype)
++                scores = mx.where(mask, scores, fill)
+         else:
+-            scores += mask
++            # A common row offset cancels in softmax. Remove it first:
++            # adding a finite FP16 minimum to -32 would become -inf.
++            prob_dtype = mx.result_type(scores.dtype, mask.dtype)
++            shift = mx.max(mask, axis=-1, keepdims=True)
++            visible = shift != -mx.inf
++            bias = mask.astype(mx.float32) - mx.where(visible, shift, 0.0)
++            scores = mx.where(visible, scores + bias, 0.0)
+     scores = mx.softmax(scores, axis=-1, precise=True)
++    if prob_dtype is not None:
++        scores = scores.astype(prob_dtype)
+     out = mx.quantized_matmul(
+         scores, *q_values, transpose=False, group_size=group_size, bits=bits
+     )
++    if visible is not None:
++        out = mx.where(visible, out, 0.0)
+
+     if n_repeats > 1:
