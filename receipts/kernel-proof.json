@@ -1,0 +1,11 @@
+{
+ "schema": "kernel-proof/v1",
+ "verified_at": "2027-01-01T08:39:53Z",
+ "commit": "4237afa9ea8d7b655adbea28b4096b72567d611e",
+ "toolchain": "leanprover/lean4:v4.35.0",
+ "proofs": [
+  "Replay",
+  "Dispatch",
+  "Barrier"
+ ]
+}

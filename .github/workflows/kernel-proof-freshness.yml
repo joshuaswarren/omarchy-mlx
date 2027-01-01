@@ -1,0 +1,58 @@
+name: Kernel-proof receipt freshness
+
+# The Lean 4 kernel proofs in proofs/ (Replay, Dispatch, Barrier) model the
+# omarchy backend sources. receipts/kernel-proof.json records the last
+# verified `lake build`: when it ran (verified_at), the checkout it verified
+# (commit), the toolchain and the proof targets. A proof is a claim about the
+# sources, so it goes stale when kernel spec pull requests merge without a
+# re-run.
+#
+# One job, seconds, on every pull request and push to main. There is no
+# `paths:` filter on purpose (kernel-numerics.yml documents why): a required
+# status check from a filtered workflow never reports on a pull request that
+# does not touch the filter and blocks the merge. The gate fails when the
+# receipt is missing, unreadable, or older than the last 2 merged pull
+# requests touching the kernel spec bundle: mlx.lock,
+# overlay/mlx/backend/omarchy/ and proofs/ (the paths replay-proofs.yml
+# rebuilds the proofs on). On a pull request the gate also counts the pull
+# request itself, so the second kernel spec pull request since the receipt
+# fails before it merges instead of turning main red after it.
+#
+# Refreshing the receipt, after a clean `lake build` in proofs/:
+#
+#   python3 scripts/ci/kernel_proof_freshness.py refresh
+#
+# which refuses to write while a reviewed source is uncommitted or has
+# drifted from the digests proofs/verify_pin.py holds: the receipt records a
+# verified build of the reviewed sources, not of a tree under edit.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  freshness:
+    name: Kernel-proof receipt freshness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history: the gate counts merged kernel spec pull requests
+          # back to the receipt's date and refuses a shallow checkout,
+          # which would silently undercount.
+          fetch-depth: 0
+      - name: Test the freshness gate rules
+        run: python3 -m unittest discover -s tests -p test_kernel_proof_freshness.py -v
+      - name: Gate the kernel-proof receipt
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 scripts/ci/kernel_proof_freshness.py check --pull-request
+          else
+            python3 scripts/ci/kernel_proof_freshness.py check
+          fi

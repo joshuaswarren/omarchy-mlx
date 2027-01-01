@@ -1,10 +1,19 @@
 name: Vulkan replay proofs
+# The Lean 4 kernel proofs (Replay, Dispatch, Barrier) rebuild on every change
+# to the sources they model. Whether the kernel-proof receipt recording the
+# last verified `lake build` is current — it must stay newer than the last 2
+# merged pull requests touching those sources — is gated separately, on every
+# pull request and push to main: kernel-proof-freshness.yml and
+# scripts/ci/kernel_proof_freshness.py. A pull request that refreshes
+# receipts/kernel-proof.json rebuilds the proofs here, so the receipt lands
+# only with a build that passed.
 on:
   pull_request:
     paths: &sources
       - 'mlx.lock'
       - 'overlay/mlx/backend/omarchy/**'
       - 'proofs/**'
+      - 'receipts/kernel-proof.json'
       - '.github/workflows/replay-proofs.yml'
   push:
     branches: [main]
