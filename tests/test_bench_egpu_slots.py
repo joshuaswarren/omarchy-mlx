@@ -815,6 +815,85 @@ def test_pin_device_exports_the_selected_cards_backend_index():
         assert bench.pin_device(card) == 1 and os.environ[bench.DEVICE_INDEX_ENV] == "1"
 
 
+def nvidia_card():
+    return bench_egpu_pool.Card(
+        SimpleNamespace(index=0, name="NVIDIA GeForce RTX 5090", pci_bus="0001:09:00.0", kind="egpu"),
+        "0001:09:00.0",
+        {"device_name": "NVIDIA GeForce RTX 5090", "vendor_id": 0x10DE, "device_id": 11524, "driver": "NVIDIA", "driver_info": "x", "driver_version": 1},
+    )
+
+
+OTHER_CARDS_HOLDERS = (
+    # Both spellings NVML uses for a bus id, on cards this run did not select.
+    "00000001:07:00.0, 900001, /home/lane/venv/bin/python\n"
+    "0001:0b:00.0, 900003, /home/lane/venv/bin/python"
+)
+
+
+def test_require_quiescent_refuses_a_holder_on_the_selected_card_only():
+    card = nvidia_card()
+    holders = OTHER_CARDS_HOLDERS + "\n00000001:09:00.0, 905146, /home/lane/venv/bin/python"
+    with (
+        patch.object(bench, "command", return_value=holders),
+        patch.object(bench_egpu_pool.Card, "nvidia", return_value="2"),
+        pytest.raises(RuntimeError, match="another process holds NVIDIA GeForce RTX 5090.*905146"),
+    ):
+        bench.require_quiescent(card)
+    # The four-digit spelling NVML sometimes prints matches the same card.
+    with (
+        patch.object(bench, "command", return_value="0001:09:00.0, 905147, /home/lane/venv/bin/python"),
+        patch.object(bench_egpu_pool.Card, "nvidia", return_value="2"),
+        pytest.raises(RuntimeError, match="another process holds.*905147"),
+    ):
+        bench.require_quiescent(card)
+    with patch.object(bench, "command", return_value=OTHER_CARDS_HOLDERS) as command, patch.object(bench_egpu_pool.Card, "nvidia", return_value="2"):
+        assert bench.require_quiescent(card) == []
+    assert command.call_args.args[:2] == ("nvidia-smi", "--query-compute-apps=gpu_bus_id,pid,process_name")
+
+
+def test_require_quiescent_ignores_the_harness_itself_and_other_cards_holders():
+    card = nvidia_card()
+    with (
+        patch.object(bench, "command", return_value=f"00000001:09:00.0, {os.getpid()}, /proc/self/exe"),
+        patch.object(bench_egpu_pool.Card, "nvidia", return_value="2"),
+    ):
+        assert bench.require_quiescent(card) == []
+    # A holder on a second NVIDIA card must not refuse this card's run.
+    with (
+        patch.object(bench, "command", return_value=OTHER_CARDS_HOLDERS),
+        patch.object(bench_egpu_pool.Card, "nvidia", return_value="2"),
+    ):
+        assert bench.require_quiescent(card) == []
+
+
+def test_require_quiescent_refuses_an_unlisted_client_only_the_memory_total_shows():
+    card = nvidia_card()
+    # nvidia-smi lists CUDA clients; a graphics or Vulkan client shows only in the total.
+    with (
+        patch.object(bench, "command", return_value=""),
+        patch.object(bench_egpu_pool.Card, "nvidia", return_value="4096"),
+        pytest.raises(RuntimeError, match="4096 MiB outside any listed process"),
+    ):
+        bench.require_quiescent(card)
+    with (
+        patch.object(bench, "command", return_value=""),
+        patch.object(bench_egpu_pool.Card, "nvidia", return_value=None),
+        pytest.raises(RuntimeError, match="could not read the memory in use"),
+    ):
+        bench.require_quiescent(card)
+    with patch.object(bench, "command", return_value=""), patch.object(bench_egpu_pool.Card, "nvidia", return_value=str(bench.IDLE_MAX_MIB)):
+        assert bench.require_quiescent(card) == []
+
+
+def test_require_quiescent_skips_a_card_without_a_per_process_view():
+    mx, data, _ = inventory()  # the fixture's cards are not NVIDIA: no per-process view, no call
+    (other,) = bench_egpu_pool.select_cards(mx, data, count=1)
+    with patch.object(bench, "command") as command, patch.object(bench_egpu_pool.Card, "nvidia") as nvidia:
+        assert bench.require_quiescent(other) is None
+        command.assert_not_called()
+        nvidia.assert_not_called()
+
+
 def test_reopen_smoke_reopens_the_card_in_a_fresh_pinned_process():
     # A real Card from select_cards: the probe runs under the inherited pin and must name the card.
     mx, data, _ = inventory()
