@@ -53,7 +53,7 @@ def fixture_origin(tmp):
     return origin, head
 
 
-def run_dispatch(send, probes, timeout='30', poll='0'):
+def run_dispatch(send, probes, timeout='30', poll='0', marker=False):
     """Runs dispatch against a stand-in T3 adapter; returns the adapter and the worker id or the error."""
     adapter = AsyncMock()
     adapter.send.side_effect = send
@@ -62,12 +62,16 @@ def run_dispatch(send, probes, timeout='30', poll='0'):
     modules = {'.'.join(name.split('.')[:n]): types.ModuleType('stub') for n in range(1, 6)}
     modules[name].T3WorkerAdapter = Mock(return_value=adapter)
     pool = {'id': 'ci-host-pool', 'endpoint': 'local', 'provider': 'opencode', 'model': 'small'}
-    with patch.dict(sys.modules, modules), \
-         patch.dict(os.environ, {'DARKHORSE_CI_TIMEOUT': timeout, 'DARKHORSE_CI_POLL': poll}):
-        try:
-            return adapter, asyncio.run(build_module.dispatch(pool, 'proj', SHA, 'build'))
-        except RuntimeError as error:
-            return adapter, error
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        if marker:
+            (directory / 'passed').write_text(SHA + '\n')
+        with patch.dict(sys.modules, modules), \
+             patch.dict(os.environ, {'DARKHORSE_CI_TIMEOUT': timeout, 'DARKHORSE_CI_POLL': poll}):
+            try:
+                return adapter, asyncio.run(build_module.dispatch(pool, 'proj', SHA, 'build', directory))
+            except RuntimeError as error:
+                return adapter, error
 
 
 class DarkhorseBuild(unittest.TestCase):
@@ -81,6 +85,14 @@ class DarkhorseBuild(unittest.TestCase):
                 self.assertEqual(adapter.probe.await_count, 3)
                 adapter.stop.assert_not_awaited()
 
+    def test_dispatch_verifies_without_waiting_when_the_marker_is_already_there(self):
+        # The marker is the acceptance contract: send's long-poll can hold far
+        # past the worker's last turn (darkhorse#2983), and verifying only after
+        # it ends leaves the outputs exposed to the host's ephemeral-tmp policy.
+        adapter, worker = run_dispatch(TimeoutError, ['working'], marker=True)
+        self.assertTrue(str(worker).startswith('mlx-ci-'), worker)
+        adapter.probe.assert_not_awaited()
+        adapter.stop.assert_not_awaited()
     def test_dispatch_stops_a_worker_that_is_lost_or_late(self):
         late = lambda worker: 'working'
         for probes, timeout, message in ((['gone'], '30', 'is gone'), ([None], '30', 'is gone'),
@@ -198,7 +210,7 @@ class DarkhorseBuild(unittest.TestCase):
         self.assertEqual(failed['error'], 'RuntimeError: x')
 
     def test_build_stamps_the_script_digest_on_the_receipt(self):
-        async def fake_dispatch(pool, project, sha, message):
+        async def fake_dispatch(pool, project, sha, message, directory):
             return 'worker'
 
         captured = {}

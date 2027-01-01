@@ -162,7 +162,7 @@ def land(receipt):
     ], check=True)
 
 
-async def dispatch(pool, project, sha, message):
+async def dispatch(pool, project, sha, message, directory):
     from darkhorse.packs.crew.adapters.t3 import T3WorkerAdapter
 
     adapter = T3WorkerAdapter()
@@ -171,30 +171,53 @@ async def dispatch(pool, project, sha, message):
         'thread': f"t3 {pool['endpoint']} {project}",
     }
     print(f'commit={sha} runner=t3 pool={pool["id"]} worker={worker["id"]}', flush=True)
+    # One deadline covers the whole run. A return of send does not mean that
+    # the worker is done: its own wait can end first ('delivered (working)',
+    # 'awaiting approval'), and it can also miss the end of a run that passed.
+    # Only probe's 'idle' counts, so a passed build cannot land as FAIL and a
+    # live worker keeps its build directory.
+    loop = asyncio.get_running_loop()
+    limit = seconds_from_env('DARKHORSE_CI_TIMEOUT', DEFAULT_TIMEOUT_S)
+    poll = seconds_from_env('DARKHORSE_CI_POLL', DEFAULT_POLL_S)
+    deadline = loop.time() + limit
+    # Poll the marker concurrently with send's own wait. The wait is a
+    # long-poll whose thread cannot be interrupted early, and against a
+    # provider that never settles the run it holds for its full bound
+    # (darkhorse#2983) - verifying only after it ends left the 2027-01-01
+    # 21daf468 run's built outputs exposed to this host's ephemeral-tmp
+    # policy for half an hour, and verify failed on a vanished tree.
+    send_task = asyncio.create_task(adapter.send(
+        worker, message, model_selection=f"{pool['provider']}/{pool['model']}",
+        runtime_mode=pool.get('runtimeMode'), auto_approve=pool.get('autoApprove')))
     try:
-        # One deadline covers the whole run. A return of send does not mean that
-        # the worker is done: its own wait can end first ('delivered (working)',
-        # 'awaiting approval'), and it can also miss the end of a run that passed.
-        # Only probe's 'idle' counts, so a passed build cannot land as FAIL and a
-        # live worker keeps its build directory.
-        loop = asyncio.get_running_loop()
-        limit = seconds_from_env('DARKHORSE_CI_TIMEOUT', DEFAULT_TIMEOUT_S)
-        poll = seconds_from_env('DARKHORSE_CI_POLL', DEFAULT_POLL_S)
-        deadline = loop.time() + limit
-        with contextlib.suppress(TimeoutError):
-            async with asyncio.timeout(min(limit, SEND_WAIT_S)):
-                await adapter.send(worker, message, model_selection=f"{pool['provider']}/{pool['model']}",
-                                   runtime_mode=pool.get('runtimeMode'), auto_approve=pool.get('autoApprove'))
-        while (state := await adapter.probe(worker)) != 'idle':
-            if state in (None, 'gone'):  # None: no thread was ever started
-                raise RuntimeError('the T3 worker thread is gone')
+        while not (directory / 'passed').is_file():
+            if send_task.done():
+                try:
+                    send_task.result()  # re-raises the send's own failure
+                except TimeoutError:
+                    pass  # the send's wait cap: judge via the probe below
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise RuntimeError('the deadline passed before the T3 worker finished')
             await asyncio.sleep(min(poll, remaining))
+            if (directory / 'passed').is_file():
+                break
+            state = await adapter.probe(worker)
+            if state in (None, 'gone'):  # None: no thread was ever started
+                raise RuntimeError('the T3 worker thread is gone')
+            if state == 'idle':
+                break
     except BaseException:
+        send_task.cancel()
         await adapter.stop(worker)
         raise
+    if not send_task.done():
+        send_task.cancel()
+        # consume the cancelled send's exception so shutdown stays quiet
+        send_task.add_done_callback(lambda task: task.cancelled() or task.exception())
+    else:
+        with contextlib.suppress(BaseException):
+            send_task.result()
     return worker['id']
 
 
@@ -230,7 +253,7 @@ def build(sha, pool=None):
             if pool is None:
                 pool = pick_pool()
             message = prepare(directory, sha)
-            worker_id = asyncio.run(dispatch(pool, project, sha, message))
+            worker_id = asyncio.run(dispatch(pool, project, sha, message, directory))
             outputs = verify(directory, sha)
         except (Exception, SystemExit) as error:  # noqa: BLE001 — a failed run still lands its receipt
             failure = f'{type(error).__name__}: {error}'
