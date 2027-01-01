@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -35,7 +36,7 @@ class StreamTest(unittest.TestCase):
             (self.linux, {"power_profile": "balanced"}),
         ]:
             folder.mkdir(parents=True)
-            (folder / "complete").touch()
+            (folder / "complete").write_text(datetime.now(UTC).isoformat() + "\n")
             run.save(
                 folder / "bench-conditions.json",
                 dict(on_ac=True, backlight_percent=50, cpu_busy_percent=1, **profile),
@@ -95,6 +96,81 @@ class StreamTest(unittest.TestCase):
             self.assertEqual(out.getvalue(), "")
         self.assertNotIn("private data", out.getvalue())
         return err.getvalue() if code == 2 else out.getvalue()
+
+    def test_ci_checks_the_published_stream_capture(self):
+        workflow = (ROOT / ".github/workflows/par-m5.yml").read_text()
+        self.assertIn("receipts/m5-max-stream/**", workflow)
+        # A duplicate YAML job ID could silently replace the live gate with
+        # G41's paired fixture check, even when both commands appear in text.
+        self.assertEqual(workflow.count("\n  stream-ram-receipt-gate:\n"), 1)
+        self.assertEqual(workflow.count("\n  stream-ram-spec-gate:\n"), 1)
+        job = workflow.split("\n  stream-ram-spec-gate:\n")[1].split("\n\n")[0]
+        self.assertIn(
+            "run: python3 benchmarks/par-m5/stream.py gate receipts/m5-max-stream",
+            job,
+        )
+        self.assertNotIn("continue-on-error", job)
+        self.assertNotIn("if:", job)
+
+    def test_gate_needs_all_linux_files_but_no_macos_reference(self):
+        self.mac.parent.rename(self.base / "unused")
+        self.set_linux(550, 550)
+        self.cli("gate", 0)
+        for name in ("complete", "ram.json", "bench.json", "bench-conditions.json"):
+            with self.subTest(missing=name):
+                path = self.linux / name
+                saved = path.rename(self.base / name)
+                self.assertIn(name, self.cli("gate", 2))
+                saved.rename(path)
+        bench = self.linux / "bench.json"
+        bench.write_text(bench.read_text() + " ")
+        self.assertIn("matching M5 Max", self.cli("gate", 2))
+
+    def test_gate_uses_capture_time_not_checkout_time(self):
+        self.set_linux(550, 550)
+        marker = self.linux / "complete"
+        now = datetime.now(UTC)
+        cutoff = now - timedelta(days=7)
+        marker.write_text(cutoff.isoformat() + "\n")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(stream.gate(self.base, now))
+        marker.write_text((cutoff - timedelta(microseconds=1)).isoformat())
+        self.assertIn("stale", self.cli("gate", 2))
+        for stamp in (
+            "",
+            "not a timestamp",
+            now.replace(tzinfo=None).isoformat(),
+            (now + timedelta(days=1)).isoformat(),
+        ):
+            with self.subTest(stamp=stamp):
+                marker.write_text(stamp)
+                self.cli("gate", 2)
+
+    def test_gate_enforces_the_exact_spec_floor_for_each_rate(self):
+        self.set_linux(521.9, 521.9)
+        self.assertEqual(self.cli("gate", 0).count("PASS"), 2)
+        for metric, rates in [
+            ("stream-copy", (521.899999, 600)),
+            ("stream-triad", (600, 521.899999)),
+        ]:
+            with self.subTest(metric=metric):
+                self.set_linux(*rates)
+                output = self.cli("gate", 1)
+                self.assertIn(f"FAIL M5 Max {metric}", output)
+                self.assertEqual(output.count("FAIL"), 1)
+
+    def test_gate_reads_the_configured_spec_and_refuses_an_invalid_target(self):
+        config = self.base / "config.json"
+        self.set_linux(510, 510)
+        self.cli("gate", 1)
+        with patch.object(stream, "CONFIG", config):
+            self.cli("gate", 2)
+            run.save(config, {"m5_max": {"ram_spec_gb_s": 600}})
+            self.cli("gate", 0)
+            for spec in (0, -1, None, True, "600"):
+                with self.subTest(spec=spec):
+                    run.save(config, {"m5_max": {"ram_spec_gb_s": spec}})
+                    self.cli("gate", 2)
 
     def test_higher_is_better_geometric_mean(self):
         # sqrt(0.5 x 2) is 100%, not the arithmetic mean of the ratios.
@@ -347,6 +423,7 @@ class StreamTest(unittest.TestCase):
             # The capture directory is written once and never overwritten.
             self.cli("capture", 2)
         self.assertEqual(json.loads(self.cli("score", 0))["ram_percent"], 98.8)
+        self.assertEqual(self.cli("gate", 1).count("FAIL"), 2)
 
     @unittest.skipUnless(os.getenv("PAR_M5_TEST_REFERENCE") == "1", "CI checks pinned STREAM runner")
     def test_pinned_stream_kernels(self):

@@ -4,19 +4,35 @@ on:
   pull_request:
     paths: &parity-paths
       - 'benchmarks/par-m5/**'
+      - 'receipts/m5-max-stream/**'
       - '.github/workflows/par-m5.yml'
       - 'scripts/ab_dispatch_census.py'
       - 'scripts/mlx_provenance.py'
   push:
     branches: [main]
     paths: *parity-paths
+  schedule:
+    # Catch expired receipts even when the benchmark code hasn't changed.
+    - cron: '23 6 * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  # G04 checks published Linux measurements, not the G41 parity fixture below.
+  stream-ram-spec-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check M5 Max STREAM receipt age and bandwidth against the RAM spec
+        run: python3 benchmarks/par-m5/stream.py gate receipts/m5-max-stream
+
   m5-parity-gate:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -27,6 +43,7 @@ jobs:
         run: python3 benchmarks/par-m5/parity_gate.py benchmarks/par-m5/fixtures/m5-max-parity.json
 
   nvme-fio-receipt-gate:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -37,6 +54,7 @@ jobs:
         run: python3 benchmarks/par-m5/nvme.py score benchmarks/par-m5/fixtures/g41-m5-nvme-fio
 
   gpu-llama-receipt-gate:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -47,6 +65,7 @@ jobs:
         run: python3 benchmarks/par-m5/llama.py score benchmarks/par-m5/fixtures/g41-m5-gpu-llama
 
   stream-ram-receipt-gate:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -57,6 +76,7 @@ jobs:
         run: python3 benchmarks/par-m5/stream.py grade benchmarks/par-m5/fixtures/g41-m5-stream-ram
 
   contract:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
