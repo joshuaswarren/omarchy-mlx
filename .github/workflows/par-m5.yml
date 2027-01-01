@@ -46,6 +46,16 @@ jobs:
       - name: Grade the g41/m5-gpu-llama llama.cpp Vulkan against Metal receipt
         run: python3 benchmarks/par-m5/llama.py score benchmarks/par-m5/fixtures/g41-m5-gpu-llama
 
+  stream-ram-receipt-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Grade the g41/m5-stream-ram Triad and Copy boundary receipt
+        run: python3 benchmarks/par-m5/stream.py grade benchmarks/par-m5/fixtures/g41-m5-stream-ram
+
   contract:
     runs-on: ubuntu-24.04
     timeout-minutes: 5

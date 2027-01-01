@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
-"""Measure M5 Max Linux STREAM Triad and Copy and compare with M4 macOS (Python 3.11+).
+"""Measure M5 Max Linux STREAM Triad and Copy and grade against macOS (Python 3.11+).
 
-Reserve an idle M5 Max as in docs/parity-benchmark-runbooks.md, RAM.
-Use AC, only the internal display at 50% and the balanced power profile.
-From a clean checkout, as the desktop user:
+For G41, follow docs/parity-benchmark-runbooks.md on both boots of the
+same idle M5 Max. Use the runbook's BASE and retain pair, source and maclab
+on each side. On macOS run `measure ram stream-triad stream-copy`. Copy
+the verified macos/ directory into the Linux BASE. On Linux use AC, only
+the internal display at 50% and the balanced power profile. If both runbook
+captures and their SHA256SUMS already exist, run only the grade command.
+Otherwise, from a clean checkout as the desktop user, replace the Linux RAM
+step with prepare and capture:
 
-    BASE=$(mktemp -d /var/tmp/stream.XXXXXXXX)
     python3 benchmarks/par-m5/stream.py prepare "$BASE"
     timeout -k 30 2700 python3 benchmarks/par-m5/stream.py capture "$BASE"
-    python3 benchmarks/par-m5/stream.py score "$BASE" > stream.json
+    python3 benchmarks/par-m5/stream.py grade "$BASE" > stream.txt
 
-Only prepare needs network access. capture runs the pinned Mac Lab bench-4
-STREAM 5.10 build offline. Keep command.log private. For score, copy the M4
-runbook's macos/{platform.txt,maclab,ram/} into BASE first (use Apple M4 in
-place of the M5 hardware checks on the reference Mac). This cross-chip result
-is not the same-machine parity.json. Exit 1 means a measured miss, 2 invalid
-input. Both kernels are throughput in GB/s, higher is better.
+Only prepare uses the network. Grade passes if Copy AND Triad each reach
+98.8% of their own macOS rate. Keep the printed receipt, not the raw logs.
+
+The separate `score` action compares with an M4 macOS reference, not this
+same-machine pair. It takes macos/{platform.txt,maclab,ram/} from the M4
+and retains the geometric-mean exit status. Keep command.log private.
+Exit 1 means a measured miss, 2 invalid input. Rates are decimal GB/s.
 """
 
 import argparse
@@ -125,21 +130,21 @@ def rates(folder):
     return {r["metric"]: r["value"] for r in rows}
 
 
-def reference_rates(mac):
+def reference_rates(mac, chip):
     platform_info = (mac / "platform.txt").read_text()
+    required = {f"machdep.cpu.brand_string: Apple {chip}"}
+    if chip == "M5 Max":
+        required.update({"hw.model: Mac17,11", "hw.physicalcpu: 18", "hw.memsize: 137438953472"})
     if (
         not re.search(r"^ProductVersion:[ \t]*27\.2\.1$", platform_info, re.MULTILINE)
-        or "machdep.cpu.brand_string: Apple M4" not in platform_info.splitlines()
+        or not required.issubset(platform_info.splitlines())
         or (mac / "maclab").read_text().strip() != maclab.COMMIT
     ):
-        raise ValueError("expected the pinned Apple M4 macOS capture")
+        raise ValueError(f"expected the pinned Apple {chip} macOS capture")
     return rates(mac)
 
 
-def score(base):
-    mac = base / "macos"
-    linux = base / "omarchy"
-    reference = reference_rates(mac)
+def linux_capture(linux):
     measured = rates(linux)
     path = linux / "ram/ram.json"
     info = maclab.read_json(path)
@@ -152,6 +157,80 @@ def score(base):
         != hashlib.sha256((linux / "ram/bench.json").read_bytes()).hexdigest()
     ):
         raise ValueError("expected matching M5 Max STREAM and benchmark captures")
+    return measured, info
+
+
+def kernel_grades(measured, reference, chip):
+    for key in METRICS:
+        passed = Fraction(measured[key]) * 100 >= Fraction(TARGET) * Fraction(reference[key])
+        name = key.removeprefix("stream-").title()
+        line = (
+            f"{'PASS' if passed else 'FAIL'} STREAM {name}: M5 Max Linux {measured[key]} GB/s "
+            f"{'>=' if passed else '<'} {TARGET}% of {chip} macOS {reference[key]} GB/s"
+        )
+        yield passed, line
+
+
+def check_runbook(side):
+    # `measure` writes a manifest instead of capture's ram.json. Only read
+    # the files used for grading, never arbitrary paths from the manifest.
+    manifest = (side / "SHA256SUMS").read_text().splitlines()
+    files = (
+        "pair", "source", "maclab", "platform.txt",
+        "ram/bench.json", "ram/bench-conditions.json", "ram/complete",
+    )
+    hashes = {}
+    for name in files:
+        hashes[name] = hashlib.sha256((side / name).read_bytes()).hexdigest()
+        if f"{hashes[name]}  {name}" not in manifest:
+            raise ValueError(f"{side.name}: missing or mismatched checksum for {name}")
+    return hashes["ram/bench.json"]
+
+
+def grade(base):
+    mac, linux = base / "macos", base / "omarchy"
+    reference = reference_rates(mac, "M5 Max")
+    pair = (mac / "pair").read_text().strip()
+    if not pair or pair != (linux / "pair").read_text().strip():
+        raise ValueError("unmatched STREAM pair")
+    source = (mac / "source").read_text().strip()
+    if (
+        not re.fullmatch("[0-9a-f]{40}", source)
+        or (linux / "source").read_text().strip() != source
+        or (linux / "maclab").read_text().strip() != maclab.COMMIT
+    ):
+        raise ValueError("unmatched STREAM source or Mac Lab revision")
+
+    reference_hash = check_runbook(mac)
+    platform_info = (linux / "platform.txt").read_text().splitlines()
+    if (
+        not {"apple,k114c", "apple,t6050", "18"}.issubset(platform_info)
+        or not re.fullmatch(r"[\w.+-]+", platform_info[0])
+        or not any("G17C B1" in line for line in platform_info)
+    ):
+        raise ValueError("expected M5 Max Linux runbook platform")
+    kernel = platform_info[0]
+    if (linux / "ram/ram.json").exists():
+        measured, info = linux_capture(linux)
+        if info["source"] != source or info["kernel"] != kernel:
+            raise ValueError("STREAM capture does not match pair source or kernel")
+        linux_hash = info["bench_sha256"]
+    else:
+        linux_hash = check_runbook(linux)
+        measured = rates(linux)
+
+    grades = list(kernel_grades(measured, reference, "M5 Max"))
+    print(f"STREAM 5.10 bench-4 | source={source} kernel={kernel} macOS=27.2.1")
+    print(f"maclab={maclab.COMMIT} linux_sha256={linux_hash} macos_sha256={reference_hash}")
+    for _, line in grades:
+        print(line)
+    return 0 if all(passed for passed, _ in grades) else 1
+
+
+def score(base):
+    mac, linux = base / "macos", base / "omarchy"
+    reference = reference_rates(mac, "M4")
+    measured, info = linux_capture(linux)
     product = math.prod(Fraction(measured[k]) / Fraction(reference[k]) for k in METRICS)
     passed = product >= (Fraction(TARGET) / 100) ** len(METRICS)
     return {
@@ -166,6 +245,7 @@ def score(base):
         "bench_sha256": info["bench_sha256"],
         "m4_macos": {k: float(v) for k, v in reference.items()},
         "m5_max_linux": {k: float(v) for k, v in measured.items()},
+        "kernel_grades": [line for _, line in kernel_grades(measured, reference, "M4")],
         "ram_percent": float(100 * (Decimal(product.numerator) / product.denominator).sqrt()),
         "target_percent": float(TARGET),
         "passed": passed,
@@ -176,11 +256,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("action", choices=("prepare", "capture", "score"))
+    parser.add_argument("action", choices=("prepare", "capture", "grade", "score"))
     parser.add_argument("base", type=Path)
     args = parser.parse_args(argv)
     base = args.base.resolve()
     try:
+        if args.action == "grade":
+            return grade(base)
         if args.action == "score":
             receipt = score(base)
             print(json.dumps(receipt, allow_nan=False, indent=2))

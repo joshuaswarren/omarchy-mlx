@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,9 @@ from unittest.mock import Mock, patch
 import maclab
 import run
 import stream
+
+FIXTURE = Path(__file__).resolve().parent / "fixtures/g41-m5-stream-ram"
+ROOT = Path(__file__).resolve().parents[2]
 
 STREAM_TEXT = """STREAM Version 5.10
 Copy:      123456.7    120000.0    110000.0    125000.0
@@ -87,6 +91,8 @@ class StreamTest(unittest.TestCase):
             except SystemExit as exc:
                 status = exc.code
         self.assertEqual(status, code, err.getvalue())
+        if code == 2:
+            self.assertEqual(out.getvalue(), "")
         self.assertNotIn("private data", out.getvalue())
         return err.getvalue() if code == 2 else out.getvalue()
 
@@ -101,6 +107,143 @@ class StreamTest(unittest.TestCase):
         self.assertEqual(receipt["units"], dict.fromkeys(stream.METRICS, "GB/s"))
         self.assertEqual(receipt["target_percent"], 98.8)
         self.assertEqual(receipt["macos_version"], "27.2.1")
+        self.assertEqual(receipt["kernel_grades"], [
+            "FAIL STREAM Copy: M5 Max Linux 50 GB/s < 98.8% of M4 macOS 100 GB/s",
+            "PASS STREAM Triad: M5 Max Linux 200 GB/s >= 98.8% of M4 macOS 100 GB/s",
+        ])
+
+    @staticmethod
+    def manifest(side):
+        (side / "SHA256SUMS").write_text("".join(
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(side)}\n"
+            for path in sorted(side.rglob("*")) if path.is_file() and path.name != "SHA256SUMS"
+        ))
+
+    def pair_m5(self):
+        (self.linux.parent / "platform.txt").write_text(
+            "7.3.0\napple,k114c\napple,t6050\n18\ndeviceName = G17C B1\n"
+        )
+        (self.mac.parent / "platform.txt").write_text(
+            "ProductVersion:\t27.2.1\nhw.model: Mac17,11\n"
+            "machdep.cpu.brand_string: Apple M5 Max\n"
+            "hw.physicalcpu: 18\nhw.memsize: 137438953472\nprivate data\n"
+        )
+        for side in (self.mac.parent, self.linux.parent):
+            (side / "pair").write_text("private pair\n")
+            (side / "source").write_text("a" * 40 + "\n")
+            (side / "maclab").write_text(maclab.COMMIT + "\n")
+        self.manifest(self.mac.parent)
+
+    def test_grade_each_kernel_against_its_own_macos_rate(self):
+        self.pair_m5()
+        rows = json.loads((self.mac / "bench.json").read_text())
+        rows[1]["value"] = 200
+        run.save(self.mac / "bench.json", rows[::-1])
+        self.manifest(self.mac.parent)
+        self.set_linux(98.8, 197.6)
+        out = self.cli("grade", 0)
+        self.assertNotIn("private pair", out)
+        self.assertIn("source=" + "a" * 40, out)
+        self.assertIn("kernel=7.3.0 macOS=27.2.1", out)
+        for side, folder in [("macos", self.mac), ("linux", self.linux)]:
+            digest = hashlib.sha256((folder / "bench.json").read_bytes()).hexdigest()
+            self.assertIn(f"{side}_sha256={digest}", out)
+        self.assertIn("PASS STREAM Copy: M5 Max Linux 98.8 GB/s >= 98.8% of M5 Max macOS 100 GB/s", out)
+        self.assertIn("PASS STREAM Triad: M5 Max Linux 197.6 GB/s >= 98.8% of M5 Max macOS 200 GB/s", out)
+
+    def test_grade_cannot_average_away_a_miss(self):
+        self.pair_m5()
+        for copy, triad, missed, passed in [
+            (98.7999999999, 150, "Copy", "Triad"),
+            (150, 98.7999999999, "Triad", "Copy"),
+        ]:
+            with self.subTest(missed=missed):
+                self.set_linux(copy, triad)
+                out = self.cli("grade", 1)
+                self.assertIn(f"FAIL STREAM {missed}: M5 Max Linux 98.7999999999 GB/s < 98.8%", out)
+                self.assertIn(f"PASS STREAM {passed}:", out)
+
+    def test_grade_requires_matched_m5_captures(self):
+        self.cli("grade", 2)  # M4 is only valid for the legacy cross-chip score.
+        self.pair_m5()
+        self.cli("score", 2)
+        for path, bad in [
+            (self.mac.parent / "platform.txt", "ProductVersion: 27.2.1\nmachdep.cpu.brand_string: Apple M4\n"),
+            (self.mac.parent / "source", "b" * 40),
+            (self.linux.parent / "pair", "other"),
+            (self.linux.parent / "maclab", "0" * 40),
+            (self.linux.parent / "platform.txt", "7.3.1\napple,k114c\napple,t6050\n18\nG17C B1\n"),
+            (self.mac.parent / "pair", ""),
+        ]:
+            with self.subTest(path=path):
+                original = path.read_text()
+                path.write_text(bad)
+                self.cli("grade", 2)
+                path.write_text(original)
+        with (self.linux / "bench.json").open("a") as f:
+            f.write("\n")
+        self.cli("grade", 2)
+
+    def test_grade_native_runbook_pair_without_recapture(self):
+        self.pair_m5()
+        (self.linux / "ram.json").unlink()
+        platform = self.linux.parent / "platform.txt"
+        self.manifest(self.linux.parent)
+        self.assertEqual(self.cli("grade", 0).count("PASS STREAM"), 2)
+        with (self.linux / "bench.json").open("a") as f:
+            f.write("\n")
+        self.cli("grade", 2)
+        platform.write_text(platform.read_text().replace("k114c", "k114s"))
+        self.manifest(self.linux.parent)
+        self.cli("grade", 2)
+
+    def test_grade_rejects_unverified_reference_and_disagreeing_source(self):
+        self.pair_m5()
+        with (self.mac / "bench.json").open("a") as f:
+            f.write("\n")
+        self.cli("grade", 2)
+        for side in (self.mac.parent, self.linux.parent):
+            (side / "source").write_text("b" * 40)
+        self.manifest(self.mac.parent)
+        self.cli("grade", 2)
+
+    def test_ci_job_grades_the_checked_in_g41_receipt(self):
+        workflow = (ROOT / ".github/workflows/par-m5.yml").read_text()
+        self.assertIn("stream-ram-receipt-gate:", workflow)
+        self.assertIn(
+            "python3 benchmarks/par-m5/stream.py grade "
+            "benchmarks/par-m5/fixtures/g41-m5-stream-ram",
+            workflow,
+        )
+
+    def test_g41_fixture_grades_at_target_and_fails_below(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            status = stream.main(["grade", str(FIXTURE)])
+        self.assertEqual(status, 0, err.getvalue())
+        self.assertIn("PASS STREAM Copy: M5 Max Linux 98.8 GB/s >= 98.8% of M5 Max macOS 100 GB/s", out.getvalue())
+        self.assertIn("PASS STREAM Triad: M5 Max Linux 197.6 GB/s >= 98.8% of M5 Max macOS 200 GB/s", out.getvalue())
+
+        for metric, missed, passed, low in [
+            ("stream-copy", "Copy", "Triad", 98.79),
+            ("stream-triad", "Triad", "Copy", 197.59),
+        ]:
+            with self.subTest(metric=metric):
+                copy_dir = self.base / f"fixture-{metric}"
+                shutil.copytree(FIXTURE, copy_dir)
+                bench = copy_dir / "omarchy/ram/bench.json"
+                rows = json.loads(bench.read_text())
+                for row in rows:
+                    if row["metric"] == metric:
+                        row["value"] = low
+                run.save(bench, rows)
+                self.manifest(copy_dir / "omarchy")
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    status = stream.main(["grade", str(copy_dir)])
+                self.assertEqual(status, 1, err.getvalue())
+                self.assertIn(f"FAIL STREAM {missed}:", out.getvalue())
+                self.assertIn(f"PASS STREAM {passed}:", out.getvalue())
 
     def test_macos_rows_omit_the_empty_api_field(self):
         # Mac Lab's macOS runner writes api with omitempty, so a STREAM row has

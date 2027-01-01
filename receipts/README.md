@@ -971,6 +971,7 @@ see docs for the repo's receipt standard.
 - [2026-12-31-lean-proof-receipts-finite-attention](2026-12-31-lean-proof-receipts-finite-attention/) — Lean 4 kernel proof receipt for the attention update (superseded)
 - [2026-12-31-lean-proof-receipts-g11-merge](2026-12-31-lean-proof-receipts-g11-merge/) — Lean 4 kernel proof receipt for the #2762 main merge (superseded)
 - [2026-12-31-lean-proof-receipts-qmm-load-ahead](2026-12-31-lean-proof-receipts-qmm-load-ahead/) — Lean 4 kernel proof receipt for the QMM load-ahead merge
+- [2027-01-01-g41-m5-max-stream-ram](2027-01-01-g41-m5-max-stream-ram/) — G41 M5 Max Linux STREAM 5.10 RAM benchmark receipt (2027-01-01)
 - [2027-01-01-lean-proof-receipts-g13c-rebase](2027-01-01-lean-proof-receipts-g13c-rebase/) — Lean 4 kernel proof receipt for the #3066 G13C rebase onto main
 - [2027-01-01-lean-proof-receipts-head-select](2027-01-01-lean-proof-receipts-head-select/) — Lean 4 kernel proof receipt for the head-select GPU-evidence merge (superseded)
 - [agentic-kv-hot-cold](agentic-kv-hot-cold/) — agentic-kv-hot-cold

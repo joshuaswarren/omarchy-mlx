@@ -1,0 +1,22 @@
+[
+  {
+    "metric": "stream-triad",
+    "value": 200,
+    "unit": "GB/s",
+    "version": "5.10",
+    "set": "bench-4",
+    "category": "Memory",
+    "higher_is_better": true,
+    "reason": null
+  },
+  {
+    "metric": "stream-copy",
+    "value": 100,
+    "unit": "GB/s",
+    "version": "5.10",
+    "set": "bench-4",
+    "category": "Memory",
+    "higher_is_better": true,
+    "reason": null
+  }
+]
