@@ -30,13 +30,22 @@ name: Kernel numerics spec
 # receipt that names another Coreglass commit than the pinned one is stale too.
 # The job runs offline, in seconds, on every PR; its negative control plants
 # missing and stale copies and requires the gate to reject them
-# (scripts/ci/coreglass_kernel_proof_receipts.py). The existing ruleset on main
-# requires two checks:
+# (scripts/ci/coreglass_kernel_proof_receipts.py).
+#
+# egpu-pool-health holds the committed eGPU slot receipts to the slot
+# admission and thermal rules of NeuralSplice PR #629, checked out at its merge
+# commit. It fails every PR on which a card's slot admission or pool health
+# receipt is missing, is over 30 days old, reports a card at the 85 C pool
+# limit, or is invalid: unreadable, future-dated, or not reproducible from its
+# raw waves (scripts/ci/egpu_pool_health_gate.py). It reads receipts only and never
+# touches a GPU.
+#
+# The existing ruleset on main requires two checks:
 #
 #   numerics spec    Requires a green coreglass-spec-gate,
-#                    coreglass-spill-occupancy-spec and
-#                    coreglass-kernel-proof-receipts, and determines which
-#                    changes need runtime parity.
+#                    coreglass-spill-occupancy-spec,
+#                    coreglass-kernel-proof-receipts and egpu-pool-health,
+#                    and determines which changes need runtime parity.
 #   FP16 bit-parity  Builds the differential binaries, runs every lavapipe
 #                    gate (including FP16/BF16 rounding against fixed bits),
 #                    then flips the low mantissa bit of the fused
@@ -170,9 +179,37 @@ jobs:
       - name: Negative control (planted missing and stale receipts must fail)
         run: python3 scripts/ci/coreglass_kernel_proof_receipts.py negative-control
 
+  egpu-pool-health:
+    name: egpu-pool-health
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      PYTHONPATH: .work/neuralsplice/composer/src
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check out the merged NeuralSplice eGPU health check (PR 629)
+        uses: actions/checkout@v4
+        with:
+          repository: joshuaswarren/neuralsplice
+          ref: 1c14a0d9f27836ef178bdf7deaa8ee822f58e0c1
+          path: .work/neuralsplice
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pytest
+      - name: Require fresh slot admission and pool health receipts under the thermal limit
+        run: python scripts/ci/egpu_pool_health_gate.py check
+      - name: Negative control (planted missing, stale and overheated receipts must fail)
+        run: python scripts/ci/egpu_pool_health_gate.py negative-control
+      - name: Test the receipt gate and the NeuralSplice health check it runs
+        run: python -m pytest -q tests/test_egpu_pool_health_gate.py .work/neuralsplice/composer/tests/test_egpu_health.py
+
   spec:
     name: numerics spec
-    needs: [coreglass-spec-gate, coreglass-spill-occupancy-spec, coreglass-kernel-proof-receipts]
+    needs: [coreglass-spec-gate, coreglass-spill-occupancy-spec, coreglass-kernel-proof-receipts, egpu-pool-health]
     # A skipped required job counts as green. Propagate failures explicitly.
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
@@ -180,11 +217,12 @@ jobs:
     outputs:
       kernels: ${{ steps.scope.outputs.kernels }}
     steps:
-      - name: Require the Coreglass gates to pass
+      - name: Require the Coreglass and eGPU receipt gates to pass
         run: |
           test "${{ needs.coreglass-spec-gate.result }}" = success
           test "${{ needs.coreglass-spill-occupancy-spec.result }}" = success
           test "${{ needs.coreglass-kernel-proof-receipts.result }}" = success
+          test "${{ needs.egpu-pool-health.result }}" = success
       - uses: actions/checkout@v4
         with:
           # Shallow: the scope step compares two trees, so the base commit

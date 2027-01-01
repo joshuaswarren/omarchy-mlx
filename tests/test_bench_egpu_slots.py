@@ -10,6 +10,7 @@ import threading
 import time
 import types
 import wave
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -835,3 +836,10 @@ def test_server_log_tail_reads_the_end_and_survives_a_missing_file(tmp_path):
     tail = bench.server_log_tail(log, lines=5)
     assert tail == "line 95\nline 96\nline 97\nline 98\nline 99\n"
     assert bench.server_log_tail(tmp_path / "missing.log") == "(no server log)\n"
+
+
+def test_every_committed_receipt_still_recomputes():
+    receipts = sorted((Path(__file__).resolve().parents[1] / "receipts").rglob("egpu-slots.json"))
+    assert receipts
+    for path in receipts:
+        assert "Peak eGPU temperature" in gate.report(json.loads(path.read_text())), path

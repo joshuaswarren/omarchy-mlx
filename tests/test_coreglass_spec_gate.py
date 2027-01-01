@@ -10,7 +10,8 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/kernel-numer
 GATE = "coreglass-spec-gate"
 SPILL_GATE = "coreglass-spill-occupancy-spec"
 PROOF_GATE = "coreglass-kernel-proof-receipts"
-REQUIRED_GATES = (GATE, SPILL_GATE, PROOF_GATE)
+EGPU_GATE = "egpu-pool-health"
+REQUIRED_GATES = (GATE, SPILL_GATE, PROOF_GATE, EGPU_GATE)
 
 
 class CoreglassWorkflowTests(unittest.TestCase):
@@ -56,6 +57,16 @@ class CoreglassWorkflowTests(unittest.TestCase):
                         "python3 -P scripts/ci/coreglass_spec_bundle.py negative-control",
                         "python3 -P tests/test_coreglass_spec_bundle.py -v"):
             self.assertIn(command, lines)
+
+    def test_the_egpu_gate_runs_the_pinned_health_check_and_its_control(self):
+        steps = self.jobs[EGPU_GATE]["steps"]
+        refs = [s["with"]["ref"] for s in steps
+                if s.get("with", {}).get("repository") == "joshuaswarren/neuralsplice"]
+        self.assertEqual(len(refs), 1)
+        self.assertRegex(refs[0], r"^[0-9a-f]{40}$")
+        commands = "\n".join(s.get("run", "") for s in steps)
+        for command in ("check", "negative-control"):
+            self.assertIn(f"egpu_pool_health_gate.py {command}", commands)
 
     def test_pinned_bundle_and_repository_checks_run_together(self):
         steps = self.jobs[GATE]["steps"]
