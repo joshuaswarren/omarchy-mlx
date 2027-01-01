@@ -16,6 +16,13 @@ The coordinator owns conversation IDs, ordered events, opt-in history, cancellat
 PairManager prepares pinned chat and converted Laya artifacts, then reserves both workers through the existing memory ledger.
 Each worker inherits a lifetime pipe. Reservations remain until the manager verifies process exit.
 
+On Linux the serving ledger reads per-client GPU limits from `gpu_memory`.
+A zero limit imposes no ceiling on that ledger. When idle VM reclaim is
+unavailable or cannot be confirmed on the matching render node, apply the
+tighter nonzero limit from `client_limit` and `client_unreclaimable_limit`.
+With idle VM reclaim, only the general client limit applies to the estimate.
+Host memory and all concurrent reservations still constrain admission.
+
 The shared GPU admission lock serializes generation, dictation, synthesis, setup, and transfer activation.
 The coordinator parks chat generation at a real decode boundary and hands the GPU lock to one queued speech request between chunks (mlx_omarchy_assistant.speech_yield + the pinned-server yield gate).
 A persistent synthesis worker returns PCM chunks over a pipe; the HTTP layer streams them to the browser.
@@ -92,7 +99,10 @@ The Vulkan backend owns these responsibilities:
   `VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL`; dense uploads use `GENERAL`.
   This is a transfer path, not a shader descriptor or an MSL texture argument.
   `.github/workflows/sparse-texture-parity.yml` uploads pages on an M1 Max and
-  requires every texel to equal the page a Metal sparse heap stored.
+  requires every texel to equal the page a Metal sparse heap stored. The same
+  job publishes `sparse-format-report.json`: every `VkFormat` the driver
+  enables, with its 2D sparse residency support. The `sparse-format-report` job
+  fails when a format with sparse residency has no entry in that report.
   `CommandEncoder::unmap_texture_page` unbinds a sparse page and frees its memory
   while keeping the image; `map_texture_page` backs it again and uploads new texels.
   `TexturePage::residency` is `Unbound`, `Pending`, `Bound` or `Resident`. A page
@@ -112,7 +122,7 @@ BF16 RMSNorm, scaled and gated normalization, GDN decode normalization, and RoPE
 M1 Vulkan reports FP16 support but lacks native BF16, FP4, integer dot-product, and matrix-core operations.
 The backend must implement MLX storage and arithmetic semantics with Vulkan packing and conversion.
 A missing native format does not permit CPU fallback.
-Each storage-buffer binding covers its array's bytes, not the binned allocation behind it (up to 12.5% larger), and a binding past the device's `maxStorageBufferRange` (2 GiB - 1 on Honeykrisp) is refused by name before the driver sees it.
+Each storage-buffer binding covers the whole allocation behind its array, or as much of it as the limit allows when the array fits and the allocation does not (it can be up to 12.5% larger, or a larger recycled block), and a binding past the device's `maxStorageBufferRange` (2 GiB - 1 on Honeykrisp) is refused by name before the driver sees it.
 
 `MLX_OMARCHY_MATMUL_BM32=1` selects the Vulkan 32×64×16 tile for eligible dense BF16 projections (`x @ weight.T`). It reads packed BF16 words, accumulates in FP32, and rounds to BF16 at the store. Other shapes and layouts keep the normal Vulkan matmul selection.
 
@@ -234,6 +244,22 @@ The runtime rebinds per-step inputs and tears down residency after a graph, shap
 The partitioner runs before `mx.compile` fusion.
 It replaces selected regions with opaque `AneRegion` primitives and fuses the remaining graph for Vulkan.
 
+## Affine attention masks in MLX-LM
+
+The Python fallback accepts shared and per-batch masks, plus a head
+axis of size one, KV heads or query heads. Use an explicit batch axis
+when the batch size equals the number of heads. With no visible keys
+the output row is zero. A finite additive bias is always visible.
+
+The fallback subtracts a common bias per row before adding it to the
+logits. This keeps differences between keys when a large offset would
+otherwise swamp them. The monolithic additive path uses FP32 intermediates
+and restores the promoted probability dtype before multiplying by values.
+The 0.32 tiled path computes the offset across all keys for the current
+query tile and widens only the current bias tile. It keeps the value
+dtype for that multiplication and the query dtype for its output.
+Boolean masks skip this offset calculation.
+
 ## Agentic KV residency
 
 `omarchy_mlx.kv_hot_cold.TieredKV` holds immutable named KV blocks in a byte-budgeted
@@ -250,6 +276,19 @@ on macOS and Linux page-cache discard advice after reads and synchronized writes
 Closing the last owner releases its blocks. No attention kernel changes are
 needed to use either tier.
 
+## Reference order for a sliding window
+
+Set `MLX_OMARCHY_REFERENCE_WINDOW=1` in a separate diagnostic process to
+compare prompt or verification chunks with one-token decode. The standard
+single-request rotating caches with no fixed prefix use their logical
+token positions to reproduce the physical slot order of single-token
+writes. Dense and Q4/Q8 windows support this check. Nonstandard visibility
+masks, attention sinks and batches keep their usual dispatch.
+
+The check synchronizes mask comparisons and evaluates one query at a time.
+It bounds each reordered view to a window and retains the output rows.
+Leave the variable unset for throughput measurements.
+
 ## Sliding-window reference cache
 
 `omarchy_mlx.window_ring_kv.WindowRingCache` stages at most two rings of
@@ -257,6 +296,16 @@ token payloads during a prefill. It slices common built-in sequences to the
 surviving suffix and consumes other iterables in bounded chunks. Skipped
 blocks advance the ring counters without writing spans. Full-attention
 layers keep the complete stream.
+
+## Speculative cache ownership
+
+MLX-LM keeps the target and draft segments of a caller's cache in sync
+when a layer switches to affine storage. Verification advances one input
+at a time across a pending conversion. A rejection or an interrupted
+iterator drops uncommitted rows. A draft ring saves at most one copy
+of each live row at risk of overwrite, excluding any fixed prefix.
+A verified target can trim the rejected suffix when its window is
+contiguous. Recurrent state requires restoration and replay.
 
 ## Failure rules
 

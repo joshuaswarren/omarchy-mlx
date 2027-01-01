@@ -219,6 +219,42 @@ class FusedParityRunTests(unittest.TestCase):
             self.assertTrue(any("missing: not built" in e for e in errors), errors)
             self.assertTrue(any("b is older than the compute.h" in e for e in errors), errors)
 
+    def test_summary_counts_a_timeout_once_and_excludes_unstarted_cases(self):
+        gates = {g: {"binary": "b", "case": g, "kernels": []} for g in ("one", "two", "three")}
+        results = [(PASSED, 0, set()), ("[killed after 1 s]", -9, None)]
+        out = io.StringIO()
+        with mock.patch.object(gate, "provenance", return_value=([], [])), \
+                mock.patch.object(gate, "run_case_and_read", side_effect=results) as run, \
+                mock.patch.object(gate.time, "monotonic", side_effect=[0, 0, 1, 1, 2, 2, 2]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            errors = gate.run({"gates": gates}, KERNELS, "build", 2.0)
+        self.assertEqual(run.call_count, 2)
+        self.assertTrue(any("exit status -9" in e for e in errors), errors)
+        self.assertTrue(any("budget ran out before three" in e for e in errors), errors)
+        self.assertEqual(out.getvalue().splitlines()[-1],
+                         "fused-parity: lavapipe cases: 1 passed, 1 failed, 1 not run, 2.0 s wall")
+
+    def test_summary_at_the_budget_boundary(self):
+        table = {"gates": {"one": {"binary": "b", "case": "one", "kernels": []}}}
+        for budget, times, error, expected in (
+                (1.0, [0, 1, 1], "budget ran out", "lavapipe cases: 0 passed, 0 failed, 1 not run, 1.0 s wall"),
+                (0.0, [0, 1, 2, 2], None, "1 lavapipe cases, 2.0 s wall"),
+                (2.0, [0, 1, 2, 2], None, "1 lavapipe cases, 2.0 s wall"),
+                # Only the final wall-clock check sees the overrun. The case itself passed.
+                (2.0, [0, 1, 2, 2.5], "over the 2 s budget", "lavapipe cases: 1 passed, 0 failed, 0 not run, 2.5 s wall")):
+            out = io.StringIO()
+            with self.subTest(budget=budget, times=times), contextlib.redirect_stdout(out), \
+                    mock.patch.object(gate, "provenance", return_value=([], [])), \
+                    mock.patch.object(gate, "run_case_and_read", return_value=(PASSED, 0, set())), \
+                    mock.patch.object(gate.time, "monotonic", side_effect=times):
+                errors = gate.run(table, KERNELS, "build", budget)
+                if error:
+                    self.assertEqual(len(errors), 1)
+                    self.assertIn(error, errors[0])
+                else:
+                    self.assertEqual(errors, [])
+                self.assertEqual(out.getvalue().splitlines()[-1], "fused-parity: " + expected)
+
     def test_the_run_stops_when_the_budget_runs_out(self):
         clock = {"now": 0.0}
         timeouts = []

@@ -1,0 +1,40 @@
+--- a/mlx/io/CMakeLists.txt
++++ b/mlx/io/CMakeLists.txt
+@@ -15,8 +15,35 @@
+   FetchContent_MakeAvailable(gguflib)
+   target_include_directories(mlx
+                              PRIVATE $<BUILD_INTERFACE:${gguflib_SOURCE_DIR}>)
+-  add_library(gguflib STATIC ${gguflib_SOURCE_DIR}/fp16.c
+-                             ${gguflib_SOURCE_DIR}/gguflib.c)
++  set(gguf_source "${gguflib_SOURCE_DIR}/gguflib.c")
++  if(MLX_BUILD_OMARCHY)
++    # Keep FetchContent and shared source overrides untouched. Drop when
++    # the pin includes https://github.com/antirez/gguf-tools/pull/36.
++    set(fix "${CMAKE_CURRENT_SOURCE_DIR}/omarchy-q4-k.patch")
++    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
++                 "${gguf_source}" "${fix}")
++    # A distributor may already carry the exact change. Test it with
++    # zero fuzz before applying the forward hunk to a private copy.
++    execute_process(
++      COMMAND patch --dry-run --force --reverse --fuzz=0 -i "${fix}" "${gguf_source}"
++      RESULT_VARIABLE already_applied OUTPUT_QUIET)
++    if(NOT already_applied STREQUAL "0")
++      set(corrected "${CMAKE_CURRENT_BINARY_DIR}/gguflib.c")
++      execute_process(
++        COMMAND patch --batch --forward --fuzz=0 --reject-file=- --silent
++                -i "${fix}" -o "${corrected}.tmp" "${gguf_source}"
++        RESULT_VARIABLE status)
++      if(NOT status STREQUAL "0")
++        file(REMOVE "${corrected}.tmp")
++        message(FATAL_ERROR "Review the Q4_K fix against this gguflib source")
++      endif()
++      file(COPY_FILE "${corrected}.tmp" "${corrected}" ONLY_IF_DIFFERENT)
++      file(REMOVE "${corrected}.tmp")
++      set(gguf_source "${corrected}")
++    endif()
++  endif()
++  add_library(gguflib STATIC ${gguflib_SOURCE_DIR}/fp16.c "${gguf_source}")
++  target_include_directories(gguflib PRIVATE "${gguflib_SOURCE_DIR}")
+   # gguflib uses assert() to reject malformed tensor headers (e.g. ndim > 8).
+   # Those checks are otherwise compiled out by -DNDEBUG in release builds, which
+   # leaves out-of-bounds reads/writes unguarded when loading untrusted GGUF

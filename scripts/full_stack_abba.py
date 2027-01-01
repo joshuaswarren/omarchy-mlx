@@ -6,9 +6,11 @@ is given to the decoder. Quality is teacher-forced perplexity on the rest.
 
 Arm B drafts with an order-3 Markov suffix model fitted on the GSM8K train
 split, verifies k=3 suffix tokens per target call, and reads a sparsified
-prefix KV on quantized layerwise weights. Exit status 0 means the
-measurement completed; the receipt's per-family ``passed`` fields carry the
-gate verdict either way.
+prefix KV on quantized layerwise weights. The receipt's per-family
+``passed`` and ``quality_passed`` fields carry the gate verdict. Exit status
+1 means at least one family's perplexity drifted past the BF16-parity margin
+(``ppl_margin_factor``); a missed speed gate alone is a recorded negative
+result with exit 0.
 """
 import argparse
 import hashlib
@@ -17,6 +19,7 @@ import json
 import math
 import platform
 import subprocess
+import sys
 import time
 import urllib.request
 from copy import deepcopy
@@ -264,11 +267,13 @@ def summarize(blocks):
     margin = math.log(PPL_MARGIN)
     lower, upper = sign_tail(delta > -margin), sign_tail(delta < margin)
     p = max(lower, upper)
+    quality = p < 0.05  # B's perplexity is statistically inside the BF16-parity margin
     return {
         'A_tok_s': interval(a.mean(), ra), 'B_tok_s': interval(b.mean(), rb),
+        'tok_s_delta': interval(b.mean() - a.mean(), rb - ra),
         'speedup': speedup, 'ppl_ratio': ppl,
-        'p_lower': lower, 'p_upper': upper, 'quality_p': p,
-        'passed': speedup['low'] >= 2 and p < 0.05,
+        'p_lower': lower, 'p_upper': upper, 'quality_p': p, 'quality_passed': quality,
+        'passed': speedup['low'] >= 2 and quality,
     }
 
 
@@ -345,7 +350,7 @@ def environment():
 
 def run(out):
     report = {
-        'schema': 'g24-full-stack-abba/4', 'environment': environment(),
+        'schema': 'g24-full-stack-abba/5', 'environment': environment(),
         'command': f'python -m scripts.full_stack_abba --out {out.name}',
         'A': 'BF16 greedy',
         'B': 'sparse sink/recent KV + DFlash2 Markov suffix + layerwise quantization',
@@ -368,9 +373,13 @@ def run(out):
         print(family, result['summary'], flush=True)
     report['passed'] = all(f['summary']['passed'] for f in report['families'].values())
     out.write_text(json.dumps(report, indent=2, allow_nan=False) + '\n')
-    # Exit 0: the receipt is complete and carries every family's verdict in
-    # ``passed``/``summary``. A missed speed or quality gate is a recorded
-    # negative result, not a broken measurement.
+    # A missed speed gate is a recorded negative result: exit 0, verdict in the
+    # receipt. A family whose perplexity drifted past the BF16-parity margin
+    # fails the run; the receipt is already written either way.
+    drifted = [f for f, r in report['families'].items() if not r['summary']['quality_passed']]
+    if drifted:
+        print(f'BF16-parity quality gate failed: {", ".join(drifted)}', file=sys.stderr)
+        return 1
     return 0
 
 

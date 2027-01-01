@@ -1,0 +1,45 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -688,4 +688,26 @@
+     peak_memory: float
+     finish_reason: Optional[str] = None
++
++
++def _omarchy_kv_prefill_rows(rows, entries, bits, start, nested=False):
++    """Stop each prefill at the first pending affine KV conversion."""
++    if bits not in (4, 8) or start < 0 or _TRACKK_KV or rows <= 1:
++        return rows
++    # The first input creates the planes and lets the model mark indexers.
++    for entry in entries:
++        if isinstance(entry, CacheList):
++            entry = entry.caches
++        if isinstance(entry, (tuple, list)):
++            rows = _omarchy_kv_prefill_rows(rows, entry, bits, start, True)
++        elif isinstance(entry, (KVCache, RotatingKVCache)):
++            if nested and isinstance(entry, RotatingKVCache):
++                continue
++            if getattr(entry, "_omarchy_indexer", False):
++                continue
++            # A restored dense prefix may already be past the threshold.
++            # Packed rotating leaves inherit RotatingKVCache.
++            if getattr(entry, "bits", None) is None:
++                rows = min(rows, max(1, start - entry.offset))
++    return rows
+
+
+@@ -1085,4 +1107,7 @@
+             n_to_process = min(prefill_step_size, remaining)
+             n_to_process = _omarchy_prefill_chunk(n_to_process, remaining)
++            n_to_process = _omarchy_kv_prefill_rows(
++                n_to_process, prompt_cache, kv_bits, quantized_kv_start
++            )
+             _model_call(
+                 input_tokens=prompt[:n_to_process][None],
+@@ -1384,4 +1409,7 @@
+         while y.size > 1:
+             n_to_process = min(prefill_step_size, y.size - 1)
++            n_to_process = _omarchy_kv_prefill_rows(
++                n_to_process, cache, kv_bits, quantized_kv_start
++            )
+             if serve_step is None:
+                 model(y[:n_to_process][None], cache=cache)

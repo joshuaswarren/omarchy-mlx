@@ -319,7 +319,12 @@ def apply_layerwise_mixed(target, stq_path):
     if str(overlay) not in sys.path:
         sys.path.insert(0, str(overlay))
     dense = dict(tree_flatten(target.parameters()))
-    words, suh, svh = pack(np.asarray(dense[f"{stq_path}.weight"]))
+    # Promote to float32 in mlx before numpy: the 0.34 buffer protocol hands
+    # bf16 to numpy as the PEP 3118 code 'oat16', which numpy refuses
+    # (dispatch 53016870357, run log). bf16 -> float32 is exact, and this is
+    # the same conversion mixed_precision_abba.py already does for 0.34
+    # wheels; the old implicit fallback died with the wheel upgrade.
+    words, suh, svh = pack(np.asarray(dense[f"{stq_path}.weight"].astype(mx.float32)))
     # A mixed checkpoint stores the packed planes in place of the dense bank,
     # exactly what _stq_planes validates against the module shape.
     weights = {key: value for key, value in dense.items() if key != f"{stq_path}.weight"}

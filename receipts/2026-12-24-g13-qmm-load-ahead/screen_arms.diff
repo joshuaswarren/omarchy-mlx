@@ -1,0 +1,111 @@
+--- a/qmm_coopmat.comp
++++ b/qmm_coopmat.comp
+@@ -230,8 +230,7 @@
+ #else
+ #define STEP_K 16
+ #endif
+-// Direct-load A as plain buffer reads, each requested one block ahead of use
+-// (the fused SwiGLU tile reads them at the point of use).
++// Direct-load A as plain buffer reads, each requested one block ahead of use.
+ #ifdef A_AHEAD
+ #if !defined(X_F32) || !defined(FULL_M) || defined(CMAT16)
+ #error "A_AHEAD is for the X_F32 FullM/ShiftM 8x8 builds"
+@@ -536,9 +535,35 @@
+       up_s[idx] = W_STORE(up_scale * NIB_F32((up_word >> shift) & 0xfu) + up_bias);
+     }
+     barrier();
+-#ifdef A_AHEAD
+-    // Plain A reads where they are used, not one block ahead: holding a request as well costs this
+-    // two-weight tile threads, and it was slower on ragged M (M1, G13G).
++#if defined(A_AHEAD) && A_AHEAD == 1
++    // Hold one A block and one request; both weight tiles share each A block.
++    const uint a_block = MAT * params.matrix_k;
++    const uint a_base = a_ptr + chunk * STEP_K;
++    vec2 a_next = A_PAIR(a_base);
++    for (uint ks = 0u; ks < STEP_K / MAT; ++ks) {
++      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> gate_b[COL_BLOCKS], up_b[COL_BLOCKS];
++      for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
++        const uint offset = ks * MAT * QMM_W_STRIDE + cb * MAT;
++        coopMatLoad(gate_b[cb], w_s, offset, QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(up_b[cb], up_s, offset, QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
++      }
++      for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
++        coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> mat_a;
++        mat_a[0] = a_next.x;
++        mat_a[1] = a_next.y;
++        if (rb + 1u < SUBGROUP_ROW_BLOCKS) {
++          a_next = A_PAIR(a_base + (rb + 1u) * a_block + ks * MAT);
++        } else if (ks + 1u < STEP_K / MAT) {
++          a_next = A_PAIR(a_base + (ks + 1u) * MAT);
++        }
++        for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
++          gate_acc[rb][cb] = coopMatMulAdd(mat_a, gate_b[cb], gate_acc[rb][cb]);
++          up_acc[rb][cb] = coopMatMulAdd(mat_a, up_b[cb], up_acc[rb][cb]);
++        }
++      }
++    }
++#elif defined(A_AHEAD) && A_AHEAD == 3
++    // Screen arm: the shipped loop order, A read with plain indexing where it is used.
+     const uint a_block = MAT * params.matrix_k;
+     const uint a_base = a_ptr + chunk * STEP_K;
+     for (uint ks = 0u; ks < STEP_K / MAT; ++ks) {
+@@ -550,6 +575,59 @@
+       }
+       for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+         coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> gate_b, up_b;
++        const uint offset = ks * MAT * QMM_W_STRIDE + cb * MAT;
++        coopMatLoad(gate_b, w_s, offset, QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(up_b, up_s, offset, QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
++        for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
++          gate_acc[rb][cb] = coopMatMulAdd(mat_a[rb], gate_b, gate_acc[rb][cb]);
++          up_acc[rb][cb] = coopMatMulAdd(mat_a[rb], up_b, up_acc[rb][cb]);
++        }
++      }
++    }
++#elif defined(A_AHEAD) && A_AHEAD == 4
++    // Screen arm: one A block and one request; each weight block is loaded per multiply, not held.
++    const uint a_block = MAT * params.matrix_k;
++    const uint a_base = a_ptr + chunk * STEP_K;
++    vec2 a_next = A_PAIR(a_base);
++    for (uint ks = 0u; ks < STEP_K / MAT; ++ks) {
++      for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
++        coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> mat_a;
++        mat_a[0] = a_next.x;
++        mat_a[1] = a_next.y;
++        if (rb + 1u < SUBGROUP_ROW_BLOCKS) {
++          a_next = A_PAIR(a_base + (rb + 1u) * a_block + ks * MAT);
++        } else if (ks + 1u < STEP_K / MAT) {
++          a_next = A_PAIR(a_base + (ks + 1u) * MAT);
++        }
++        for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
++          coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> gate_b, up_b;
++          const uint offset = ks * MAT * QMM_W_STRIDE + cb * MAT;
++          coopMatLoad(gate_b, w_s, offset, QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
++          coopMatLoad(up_b, up_s, offset, QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
++          gate_acc[rb][cb] = coopMatMulAdd(mat_a, gate_b, gate_acc[rb][cb]);
++          up_acc[rb][cb] = coopMatMulAdd(mat_a, up_b, up_acc[rb][cb]);
++        }
++      }
++    }
++#elif defined(A_AHEAD)
++    // Screen arm: the shipped loop order with a step of A blocks requested one step ahead.
++    const uint a_block = MAT * params.matrix_k;
++    const uint a_base = a_ptr + chunk * STEP_K;
++    vec2 a_next[SUBGROUP_ROW_BLOCKS];
++    for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
++      a_next[rb] = A_PAIR(a_base + rb * a_block);
++    }
++    for (uint ks = 0u; ks < STEP_K / MAT; ++ks) {
++      coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA> mat_a[SUBGROUP_ROW_BLOCKS];
++      for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
++        mat_a[rb][0] = a_next[rb].x;
++        mat_a[rb][1] = a_next[rb].y;
++        if (ks + 1u < STEP_K / MAT) {
++          a_next[rb] = A_PAIR(a_base + rb * a_block + (ks + 1u) * MAT);
++        }
++      }
++      for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
++        coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> gate_b, up_b;
+         const uint offset = ks * MAT * QMM_W_STRIDE + cb * MAT;
+         coopMatLoad(gate_b, w_s, offset, QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+         coopMatLoad(up_b, up_s, offset, QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);

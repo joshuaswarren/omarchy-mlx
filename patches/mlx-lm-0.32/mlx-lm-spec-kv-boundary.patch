@@ -1,0 +1,61 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -1705,4 +1705,24 @@
+         y = _prefill(model, model_cache, y)
+
++        # A verify pass sees one cache format for every row. If it spans
++        # conversion, later rows use dense KV and even rejected proposals
++        # can switch the committed prefix to packed KV too early.
++        transitions = set()
++        if kv_bits is not None and max_tokens != 0:
++            def collect(entries):
++                for layer in entries:
++                    children = getattr(layer, "caches", None)
++                    if children is not None:
++                        collect(children)
++                    elif isinstance(layer, (list, tuple)):
++                        collect(layer)
++                    elif hasattr(layer, "to_quantized"):
++                        offset = getattr(layer, "offset", None)
++                        if isinstance(offset, int) and (offset < quantized_kv_start or prompt.size == 1):
++                            transitions.add(max(1, quantized_kv_start - offset))
++
++            collect(model_cache)
++            collect(draft_cache)
++
+         ntoks = 0
+         # Set these so the finally block doesn't raise
+@@ -1714,4 +1734,33 @@
+             while True:
+                 num_draft = num_draft_tokens if max_tokens < 0 else min(max_tokens - ntoks, num_draft_tokens)
++                # After full acceptance the drafter is one token behind.
++                # Catch up before snapshotting. Combining this committed ID
++                # with the next input can change a quantized key on rounding.
++                if draft_by_row and draft_y.size > 1:
++                    _replay(draft_model, draft_cache, draft_y[:-1])
++                    quantize_cache_fn(draft_cache)
++                    draft_y = draft_y[-1:]
++                if transitions and any(ntoks < at <= ntoks + num_draft + 1 for at in transitions):
++                    # Commit one row at a time through conversion. Advance the
++                    # drafter without sampling or changing the processor history.
++                    num_draft = n = 0
++                    model_snap = None
++                    if not lookup:
++                        serve_step = getattr(draft_model, "serve_token_id", None)
++                        if serve_step is None:
++                            _replay(draft_model, draft_cache, draft_y)
++                        else:
++                            serve_step(draft_y)
++                        quantize_cache_fn(draft_cache)
++                    y, scores = _step(model, model_cache, y)
++                    draft_y = y
++                    token = y.tolist()[0]
++                    if lookup:
++                        history.append(token)
++                    ntoks += 1
++                    yield token, scores[0], False
++                    if ntoks == max_tokens:
++                        break
++                    continue
+                 if suffix_session is not None:
+                     suffix_draft = suffix_session.propose(num_draft)

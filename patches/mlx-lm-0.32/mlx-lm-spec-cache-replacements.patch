@@ -1,0 +1,44 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -1492,6 +1492,29 @@
+                 os.environ[k] = v
+
+
++class _SpeculativeCache(list):
++    """Keep layer replacements in a fixed target or draft segment visible to its owner."""
++
++    def __init__(self, owner, start, stop):
++        super().__init__(owner[start:stop])
++        self._owner = owner
++        self._slots = range(start, stop)
++
++    def __setitem__(self, index, layer):
++        # Quantization replaces one layer at a time. Release the dense
++        # reference immediately and let later rollback reach the same layer.
++        slot = self._slots[index]
++        if isinstance(index, slice):
++            layer = list(layer)
++            if len(layer) != len(slot):
++                raise ValueError("Cannot resize a speculative cache segment")
++            for i, entry in zip(slot, layer):
++                self._owner[i] = entry
++        else:
++            self._owner[slot] = layer
++        super().__setitem__(index, layer)
++
++
+ def _omarchy_snapshot(prompt_cache):
+     # Recurrent layers (ArraysCache: GDN, conv state) cannot be trimmed; keep
+     # their state so a rejected draft can be rolled back. The state tuples hold
+@@ -1689,8 +1712,9 @@
+     elif lookup:
+         model_cache, draft_cache = prompt_cache, []
+     else:
+-        model_cache = prompt_cache[: len(model.layers)]
+-        draft_cache = prompt_cache[len(model.layers) :]
++        split = len(model.layers)
++        model_cache = _SpeculativeCache(prompt_cache, 0, split)
++        draft_cache = _SpeculativeCache(prompt_cache, split, len(prompt_cache))
+
+     model_trim = _omarchy_spec_trim_only(model_cache)
+     draft_trim = lookup or _omarchy_spec_trim_only(draft_cache)

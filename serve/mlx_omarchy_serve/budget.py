@@ -58,9 +58,11 @@ import os
 import shutil
 import signal
 import stat
+import struct
 import tempfile
 import threading
 import uuid
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -578,27 +580,61 @@ def disk_check(need: int, path: Path) -> tuple[bool, int, str]:
     return free >= need, free, str(path)
 
 
+def _idle_vm_reclaim(node: Path) -> bool:
+    """Ask the same GPU as the ledger. Use the conservative limit if the query fails."""
+    # include/uapi/drm/asahi_drm.h: GET_PARAMS group 0 permits a short
+    # reply. Its first u64 is features, including IDLE_VM_RECLAIM (bit 49).
+    try:
+        device = node.parent
+        if (device / "driver").resolve(strict=True).name not in ("asahi", "aurora", "aurora-g16"):
+            return False
+        for render in (device / "drm").glob("renderD[0-9]*"):
+            with (Path("/dev/dri") / render.name).open("r+b", buffering=0) as stream:
+                actual = os.fstat(stream.fileno())
+                if not stat.S_ISCHR(actual.st_mode):
+                    continue
+                number = f"{os.major(actual.st_rdev)}:{os.minor(actual.st_rdev)}"
+                if (render / "dev").read_text().strip() != number:
+                    continue
+                features = array("Q", [0])
+                request = struct.pack("=IIQQ", 0, 0, features.buffer_info()[0], features.itemsize)
+                fcntl.ioctl(stream, 0x40186440, request)  # DRM_IOCTL_ASAHI_GET_PARAMS
+                return bool(features[0] & (1 << 49))
+    except OSError:
+        pass
+    return False
+
+
 def gpu_client_cap(path: Path | None = None) -> int | None:
-    """The per-client GPU memory cap from the Apple Silicon sysfs node, or
-    None when the machine has none (any non-Apple GPU, or a kernel without
-    the accounting). A model larger than this cap can never allocate its
-    buffers, no matter what MemAvailable says."""
+    """The tightest applicable nonzero per-client cap, if the driver exposes one.
+
+    A zero client_limit removes the general ceiling. Without idle VM
+    reclaim, the driver also charges private buffers to its unreclaimable
+    ledger. Its separate limit can therefore be the only active bound.
+    """
     candidates = [path] if path is not None else \
         sorted(Path("/sys/devices/platform/soc").glob("*/gpu_memory"))
     for node in candidates:
         try:
-            caps = [int(line.partition(" ")[2])
-                    for line in node.read_text(encoding="utf-8").splitlines()
-                    if line.partition(" ")[0] == "client_limit"]
-            if not caps:
+            lines = node.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeError):
+            continue
+        limits = {}
+        for line in lines:
+            key, _, raw = line.partition(" ")
+            if key not in ("client_limit", "client_unreclaimable_limit"):
                 continue
-            if len(set(caps)) > 1:
-                # disagreeing lines: trust the smallest cap. It is the
-                # safe bound; a 6 GiB model must not pass a 4 GiB line.
-                return min(caps)
-            return caps[-1]
-        except (OSError, ValueError):
-            return None
+            if not raw.isascii() or not raw.isdecimal() or len(raw) > 20:
+                continue
+            value = int(raw)
+            if 0 < value < 1 << 64:
+                limits[key] = min(limits.get(key, value), value)
+        cap = limits.get("client_limit")
+        fixed = limits.get("client_unreclaimable_limit")
+        if fixed is not None and (cap is None or fixed < cap) and not _idle_vm_reclaim(node):
+            return fixed
+        if cap is not None:
+            return cap
     return None
 
 
@@ -662,8 +698,7 @@ def admit_and_reserve(
         if cap is not None and byte_count > cap:
             raise BudgetError(
                 f"does not fit: gpu per-client cap {cap / GiB:.2f} GiB < "
-                f"requirement {byte_count / GiB:.2f} GiB — this model can "
-                "never allocate its buffers on this machine; lower --context "
+                f"requirement {byte_count / GiB:.2f} GiB — lower --context "
                 "or use a smaller model"
             )
         data[name] = {"bytes": byte_count, "note": note, "state": state,

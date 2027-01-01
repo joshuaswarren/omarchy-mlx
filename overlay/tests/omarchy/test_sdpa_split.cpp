@@ -44,6 +44,14 @@ using namespace mlx::core;
 
 namespace {
 
+// Policy helpers cache getenv for one eval. A direct host assertion has
+// no graph eval between overrides, so advance this thread's epoch here.
+void set_policy_override(const char* name, const char* value = nullptr) {
+  int result = value ? setenv(name, value, 1) : unsetenv(name);
+  REQUIRE(result == 0);
+  omarchy::env_note_eval();
+}
+
 bool compute_available() {
   if (!gpu::is_available()) {
     printf("Skipping: no qualifying Vulkan device\n");
@@ -738,6 +746,7 @@ TEST_CASE("split-K decode SDPA default: the part rule and its key thresholds") {
 }
 
 TEST_CASE("fused bf16 decode SDPA: the part rule re-admits G17C after re-qualification") {
+  omarchy::env_note_eval();
   // The arm's bitwise-identity contract with the f32-score composition
   // was qualified on G13/G14/G15/G16 silicon. The first G17C run
   // (capsim m5-g17c, 2026-12-02) stored ~1.3e3 words different from
@@ -754,11 +763,11 @@ TEST_CASE("fused bf16 decode SDPA: the part rule re-admits G17C after re-qualifi
   CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M4 (G16G B0)"));
   CHECK(omarchy::sdpa_decode_bf16_fused_part(""));
   // Env override for re-qualification on the part.
-  setenv("MLX_OMARCHY_SDPA_BF16_FUSED_PART", "1", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_BF16_FUSED_PART", "1");
   CHECK(omarchy::sdpa_decode_bf16_fused_part("Apple M5 Max (G17C B1)"));
-  setenv("MLX_OMARCHY_SDPA_BF16_FUSED_PART", "0", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_BF16_FUSED_PART", "0");
   CHECK_FALSE(omarchy::sdpa_decode_bf16_fused_part("Apple M1 (G13G B1)"));
-  unsetenv("MLX_OMARCHY_SDPA_BF16_FUSED_PART");
+  set_policy_override("MLX_OMARCHY_SDPA_BF16_FUSED_PART");
 }
 
 TEST_CASE("split-K decode SDPA: the value-phase variant default is on up to a key limit on G14C, G13C and G16S and off on G13G") {
@@ -860,6 +869,7 @@ TEST_CASE("split-K decode SDPA: the width-256 value-phase variant needs group 4,
 }
 
 TEST_CASE("split-K decode SDPA: the M3 Pro (G15S) defaults and their variable overrides; the unlisted M3 (G15G) takes the newest-class defaults") {
+  omarchy::env_note_eval();
   const std::string m3pro = "Apple M3 Pro (G15S B1)";
   const std::string m3 = "Apple M3 (G15G B1)";
   CHECK(omarchy::sdpa_split_min_keys(m3pro) == 192);
@@ -890,25 +900,25 @@ TEST_CASE("split-K decode SDPA: the M3 Pro (G15S) defaults and their variable ov
                            "MLX_OMARCHY_SDPA_SPLIT_BK64_MAX_KEYS", "MLX_OMARCHY_SDPA_HD256_PV_LIMIT"}) {
     REQUIRE(std::getenv(name) == nullptr);
   }
-  setenv("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS", "4096", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS", "4096");
   CHECK(omarchy::sdpa_split_min_keys(m3pro) == 4096);
   CHECK(omarchy::sdpa_split_min_keys(m3) == 4096);
   CHECK(omarchy::sdpa_split_wide_min_keys(m3) == 4096);
   CHECK(omarchy::sdpa_split_wide_min_keys(m3pro) == 1408);
-  unsetenv("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS");
-  setenv("MLX_OMARCHY_SDPA_SPLIT_WIDE_MIN_KEYS", "0", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_MIN_KEYS");
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_WIDE_MIN_KEYS", "0");
   CHECK_FALSE(omarchy::sdpa_split_default(m3pro, 4096, 256));
   CHECK(omarchy::sdpa_split_default(m3pro, 4096, 128));
-  unsetenv("MLX_OMARCHY_SDPA_SPLIT_WIDE_MIN_KEYS");
-  setenv("MLX_OMARCHY_SDPA_SPLIT_PV_MAX_KEYS", "0", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_WIDE_MIN_KEYS");
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_PV_MAX_KEYS", "0");
   CHECK_FALSE(omarchy::sdpa_split_pv_default(m3pro, 320));
-  unsetenv("MLX_OMARCHY_SDPA_SPLIT_PV_MAX_KEYS");
-  setenv("MLX_OMARCHY_SDPA_SPLIT_BK64_MAX_KEYS", "0", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_PV_MAX_KEYS");
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_BK64_MAX_KEYS", "0");
   CHECK_FALSE(omarchy::sdpa_split_bk64_default(m3pro, 320));
-  unsetenv("MLX_OMARCHY_SDPA_SPLIT_BK64_MAX_KEYS");
-  setenv("MLX_OMARCHY_SDPA_HD256_PV_LIMIT", "0", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_SPLIT_BK64_MAX_KEYS");
+  set_policy_override("MLX_OMARCHY_SDPA_HD256_PV_LIMIT", "0");
   CHECK_FALSE(omarchy::sdpa_split_pv_wide(256, 4, 2, -1, 500, m3pro, 0, 8192, 256));
-  unsetenv("MLX_OMARCHY_SDPA_HD256_PV_LIMIT");
+  set_policy_override("MLX_OMARCHY_SDPA_HD256_PV_LIMIT");
   CHECK(omarchy::sdpa_split_pv_wide(256, 4, 2, -1, 500, m3pro, 0, 8192, 256));
 }
 
@@ -1254,7 +1264,7 @@ TEST_CASE("split-K P1KV: float64 accuracy gate and two-dispatch count across HD=
 }
 
 TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and single-dispatch count") {
-  unsetenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS");
+  set_policy_override("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS");
   CHECK(omarchy::sdpa_online_default("Apple M1 Max (G13C C0)", 512u, 128));
   CHECK(omarchy::sdpa_online_default("Apple M1 Max (G13C C0)", 2304u, 128));
   CHECK(!omarchy::sdpa_online_default("Apple M1 Max (G13C C0)", 2305u, 128));
@@ -1296,10 +1306,10 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   CHECK(omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 7959u, 256));
   CHECK(!omarchy::sdpa_online_default("NVIDIA GeForce RTX 5060 Ti", 7960u, 256));
   // The environment cap overrides the part entry.
-  setenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS", "2048", 1);
+  set_policy_override("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS", "2048");
   CHECK(omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 2048u, 128));
   CHECK(!omarchy::sdpa_online_default("Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)", 2049u, 128));
-  unsetenv("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS");
+  set_policy_override("MLX_OMARCHY_SDPA_ONLINE_MAX_KEYS");
 
   if (!compute_available()) {
     return;
@@ -1403,13 +1413,32 @@ TEST_CASE("online-softmax 1-dispatch SDPA: default gating, float64 accuracy, and
   unsetenv("MLX_OMARCHY_SDPA_DECODE_SPLIT");
 }
 
+// Even double precision loses a small dot product if the common BF16
+// offset is added first. Include the optional sink in the same translation.
+static double attention_bias_origin(
+    const std::vector<float>* mask,
+    const std::vector<float>* sinks,
+    int head,
+    int mask_head,
+    int keys) {
+  if (!mask) {
+    return 0.0;
+  }
+  auto begin = mask->begin() + static_cast<size_t>(mask_head) * keys;
+  double high = *std::max_element(begin, begin + keys);
+  if (sinks) {
+    high = std::max(high, static_cast<double>((*sinks)[head]));
+  }
+  return std::isfinite(high) ? high : 0.0;
+}
+
 static void set_finite_floor_mask(std::vector<float>& mask, int keys) {
   if (keys < 2 || mask.size() < static_cast<size_t>(keys)) {
     throw std::invalid_argument("finite-floor mask needs at least two keys");
   }
   // Keys 0 and 32 share a subgroup. Scaling either bias before subtracting
   // the max used to turn both into -inf and poison even the visible key.
-  // Other heads keep equal finite biases and must average their values.
+  // Other heads have equal biases and must retain their QK differences.
   std::fill(mask.begin(), mask.end(), -0x1.fep127f);
   mask[1] = -std::numeric_limits<float>::infinity();
   mask[keys - 1] = 0.0f;
@@ -1455,6 +1484,7 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
     for (int h = 0; h < heads; ++h) {
       const int kvh = h / group;
       const int mh = (mask_heads == 1) ? 0 : h;
+      const double origin = attention_bias_origin(mask, sinks, h, mh, keys);
       std::vector<double> scores(keys);
       double mx = -std::numeric_limits<double>::infinity();
       for (int j = 0; j < keys; ++j) {
@@ -1468,13 +1498,16 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
         for (int d = 0; d < width; ++d) {
           dot += static_cast<double>(q[static_cast<size_t>(h) * width + d]) * kr[d];
         }
-        scores[j] = dot * scale + mval;
+        scores[j] = dot * scale + (mval - origin);
         mx = std::max(mx, scores[j]);
       }
       double sink_val = -std::numeric_limits<double>::infinity();
       if (sinks != nullptr) {
-        sink_val = static_cast<double>((*sinks)[h]);
+        sink_val = static_cast<double>((*sinks)[h]) - origin;
         mx = std::max(mx, sink_val);
+      }
+      if (mx == -std::numeric_limits<double>::infinity()) {
+        continue;
       }
       double sum = (sinks != nullptr) ? std::exp(sink_val - mx) : 0.0;
       std::vector<double> acc(width, 0.0);
@@ -1506,6 +1539,7 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
     bool causal_no_mask;
     bool all_masked;
     bool finite_floor = false;
+    bool absent_sink = false;
   };
   const std::vector<Case> cases{
       {24, 8, 1,    true,  false, true,  false, false},
@@ -1521,6 +1555,8 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
       {24, 8, 65,   true,  false, false, false, false},
       {24, 8, 65,   true,  true,  false, false, false},
       {24, 8, 64,   true,  false, true,  false, true},
+      {24, 8, 64,   true,  false, false, false, true},
+      {24, 8, 64,   true,  false, true,  false, true, false, true},
       // 257 keys exceed SingleMs and GQA ratio 5 excludes SplitMs.
       {5, 1, 257, true, false, false, false, false, true},
   };
@@ -1559,9 +1595,11 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
     }
     std::optional<Stored> sinks_st;
     if (c.use_sinks) {
-      sinks_st = make_bf16(
-          pattern(static_cast<size_t>(c.heads), 509 + c.keys, 2.5f),
-          Shape{c.heads}, stream);
+      auto host = pattern(static_cast<size_t>(c.heads), 509 + c.keys, 2.5f);
+      if (c.absent_sink) {
+        std::fill(host.begin(), host.end(), -std::numeric_limits<float>::infinity());
+      }
+      sinks_st = make_bf16(host, Shape{c.heads}, stream);
     }
 
     std::vector<double> ref = ref_mask_sinks(
@@ -1610,6 +1648,9 @@ TEST_CASE("online decode SDPA with additive mask and sinks matches fp64 referenc
       CHECK(std::isfinite(x));
     }
     if (c.all_masked) {
+      for (float x : base_out) {
+        CHECK_EQ(x, 0.0f);
+      }
       CHECK(e_fast.max == 0.0);
     } else {
       CHECK(e_fast.max <= e_base.max + 2.0 * rounding + 1e-6);
@@ -3886,6 +3927,7 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
     for (int h = 0; h < heads; ++h) {
       const int kvh = h / group;
       const int mh = (mask_heads == 1) ? 0 : h;
+      const double origin = attention_bias_origin(mask, sinks, h, mh, keys);
       std::vector<double> scores(keys);
       double mx = -std::numeric_limits<double>::infinity();
       for (int j = 0; j < keys; ++j) {
@@ -3899,12 +3941,12 @@ TEST_CASE("sdpa decode online q8 mask sinks matches float64 reference") {
         for (int d = 0; d < w; ++d) {
           dot += static_cast<double>(q[static_cast<size_t>(h) * w + d]) * kr[d];
         }
-        scores[j] = dot * sc + mval;
+        scores[j] = dot * sc + (mval - origin);
         mx = std::max(mx, scores[j]);
       }
       double sink_val = -std::numeric_limits<double>::infinity();
       if (sinks != nullptr) {
-        sink_val = static_cast<double>((*sinks)[h]);
+        sink_val = static_cast<double>((*sinks)[h]) - origin;
         mx = std::max(mx, sink_val);
       }
       if (mx == -std::numeric_limits<double>::infinity()) {
@@ -4165,6 +4207,7 @@ TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
     for (int h = 0; h < heads; ++h) {
       const int kvh = h / group;
       const int mh = (mask_heads == 1) ? 0 : h;
+      const double origin = attention_bias_origin(mask, sinks, h, mh, keys);
       std::vector<double> scores(keys);
       double mx = -std::numeric_limits<double>::infinity();
       for (int j = 0; j < keys; ++j) {
@@ -4178,12 +4221,12 @@ TEST_CASE("sdpa decode online q4 mask sinks matches float64 reference") {
         for (int d = 0; d < w; ++d) {
           dot += static_cast<double>(q[static_cast<size_t>(h) * w + d]) * kr[d];
         }
-        scores[j] = dot * sc + mval;
+        scores[j] = dot * sc + (mval - origin);
         mx = std::max(mx, scores[j]);
       }
       double sink_val = -std::numeric_limits<double>::infinity();
       if (sinks != nullptr) {
-        sink_val = static_cast<double>((*sinks)[h]);
+        sink_val = static_cast<double>((*sinks)[h]) - origin;
         mx = std::max(mx, sink_val);
       }
       if (mx == -std::numeric_limits<double>::infinity()) {

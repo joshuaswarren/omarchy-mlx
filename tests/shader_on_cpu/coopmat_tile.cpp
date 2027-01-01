@@ -9,13 +9,22 @@
 // reads the cells that its own cells need and stores only its own cells, so a missing barrier shows. The
 // products of one 8x8 multiply are added in ascending k with fma, and so are those of the reference. A
 // driver may choose otherwise; this checks which numbers are used and where they go.
+//
+// The A_AHEAD builds fill a matrix cell by cell, so there each lane holds only its own two cells and the
+// lanes exchange them in the multiply: that is the model in coopmat_on_cpu.h.
 
 #include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <sstream>
+#include <vector>
 
 #include "glsl_on_cpu.h"
 
+#ifdef A_AHEAD
+#include "coopmat_on_cpu.h"
+#else
 struct vec2 {
   float x, y;
 };
@@ -73,6 +82,7 @@ C coopMatMulAdd(const A& a, const B& b, C sum) {
   }
   return sum;
 }
+#endif
 
 namespace tile {
 #include "shader.inc"
@@ -153,6 +163,7 @@ int main() {
 
     uint64_t wrong = 0, not_once = 0, first_wrong = 0;
     const auto* got = reinterpret_cast<const uint16_t*>(out.memory->words.data()) + p.output_offset;
+    std::vector<uint16_t> reference(rows * n);
     for (uint64_t r = 0; r < rows; ++r) {
       const uint64_t row = row0 + r, set = own ? row / m : 0;
       for (uint64_t c = 0; c < n; ++c) {
@@ -164,7 +175,8 @@ int main() {
           const float scaled = widen(bf16_at(kScale, at / group)) * static_cast<float>(code);
           sum = std::fma(x_at(row, j), scaled + widen(bf16_at(kBias, at / group)), sum);
         }
-        if (got[r * n + c] != round_to_bf16(sum)) {
+        reference[r * n + c] = round_to_bf16(sum);
+        if (got[r * n + c] != reference[r * n + c]) {
           first_wrong = wrong == 0 ? r * n + c : first_wrong;
           ++wrong;
         }
@@ -182,5 +194,15 @@ int main() {
       std::cout << not_once << " outputs not written once; ";
     }
     std::cout << (cpu::faults.empty() && wrong == 0 && not_once == 0 ? "ok" : "") << std::endl;
+    // Numerics evidence can ask for the exact measured output words without
+    // changing the test contract: opt in per process, never by default.
+    if (const char* dump = std::getenv("CPU_TILE_DUMP")) {
+      std::ofstream out_file(dump, std::ios::binary | std::ios::trunc);
+      out_file.write(reinterpret_cast<const char*>(got), rows * n * sizeof(uint16_t));
+    }
+    if (const char* dump = std::getenv("CPU_TILE_REFERENCE_DUMP")) {
+      std::ofstream out_file(dump, std::ios::binary | std::ios::trunc);
+      out_file.write(reinterpret_cast<const char*>(reference.data()), reference.size() * sizeof(uint16_t));
+    }
   }
 }
