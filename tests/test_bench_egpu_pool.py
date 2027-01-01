@@ -84,6 +84,29 @@ def test_sysfs_only_row_does_not_shift_pins_or_thermal_sensors():
     assert [(c.device.index, c.bus) for c in cards] == [(i, f"0000:0{i}:00.0") for i in (1, 2, 3)]
 
 
+def test_pool_card_without_a_vulkan_device_is_named_in_the_failure():
+    # The shape of #3201: a two-eGPU pool with one card exposing no Vulkan device.
+    mx, data = inventory()
+    rows = data["devices"][1:3]  # the two external discrete cards, 0000:01 and 0000:02
+    infos = [mx.device_info(i) for i in (1, 2)]
+    two = SimpleNamespace(
+        gpu="gpu", device_count=lambda _: 2, device_info=infos.__getitem__, Device=lambda _, i: i
+    )
+    rows[1].update({"name": "RTX 5060 Ti", "vulkan_available": False, "vulkan_index": None})
+    data["devices"] = rows
+    with pytest.raises(RuntimeError, match=r"RTX 5060 Ti \(0000:02:00\.0\) exposes no Vulkan device"):
+        bench.select_cards(two, data, count=2)
+
+
+def test_default_width_names_every_missing_vulkan_pool_card():
+    mx, data = inventory()
+    data["devices"][3].update(
+        {"name": "RTX 5060 Ti", "vulkan_available": False, "vulkan_index": None, "pci_bus": "0000:03:00.0"}
+    )
+    with pytest.raises(RuntimeError, match=r"RTX 5060 Ti \(0000:03:00\.0\) exposes no Vulkan device"):
+        bench.select_cards(mx, data)
+
+
 def test_identical_cards_require_a_pci_identity_from_the_backend():
     mx, data = inventory()
     mx.device_info(2).pop("pci_bus")
