@@ -156,7 +156,7 @@ def test_leg_body_reaches_the_benchmark_when_unlocked(tmp_path):
     marker = tmp_path / "bench-ran"
     stub.write_text(textwrap.dedent(f"""
         #!/usr/bin/env bash
-        echo "$@" > {marker}
+        echo "$@" >> {marker}
     """))
     stub.chmod(0o755)
     rt = tmp_path / "rt"
@@ -172,10 +172,15 @@ def test_leg_body_reaches_the_benchmark_when_unlocked(tmp_path):
         cwd=LEG_SCRIPT.parents[2])
     assert proc.returncode == 0, (proc.returncode, proc.stdout, proc.stderr)
     assert marker.exists()
-    argv = marker.read_text().split()
-    assert argv[0] == "scripts/spec_quant_abba.py" and "--rule-target" in argv
-    out_arg = argv[argv.index("--out") + 1]
-    assert out_arg.endswith("g24/result.json"), out_arg
+    # The phase runs the ABBA benchmark, then the per-step acceptance profile.
+    calls = [line.split() for line in marker.read_text().splitlines()]
+    assert [argv[0] for argv in calls] == [
+        "scripts/spec_quant_abba.py", "scripts/spec_acceptance_profile.py"], calls
+    bench, profile = calls
+    assert "--rule-target" in bench
+    assert bench[bench.index("--out") + 1].endswith("g24/result.json")
+    assert "--rule-target" in profile and profile[profile.index("--prompt-tokens") + 1] == "2048"
+    assert profile[profile.index("--out") + 1].endswith("g24/profile.json")
 
 # --- #3226/#3232: the leg builds its own pinned mlx into the overlay venv ---
 

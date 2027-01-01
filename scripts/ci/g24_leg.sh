@@ -68,6 +68,23 @@ run_benchmark() { # interpreter cycles tokens
     --out "$OUT_DIR/result.json"
 }
 
+# G24 per-step acceptance + divergence, on the fixed 2048-token prompt. Runs
+# on the argmax-exact rule target: arm S (BF16 through DFlash2) must be
+# token-exact against plain BF16, so arm Q's divergence measures the mixed
+# weights and not the draft/verify loop. Exit 4 is a recorded negative
+# result, so it must not stop the receipt upload.
+run_profile() { # interpreter
+  local rc=0
+  "$1" scripts/spec_acceptance_profile.py \
+    --prompt-tokens 2048 --steps 64 --rule-target \
+    --out "$OUT_DIR/profile.json" || rc=$?
+  if [ "$rc" -eq 4 ]; then
+    echo "g24 leg: profile recorded a divergence outside the ceiling (negative result)" >&2
+    return 0
+  fi
+  return "$rc"
+}
+
 # The #3232 pre-flight contract, now against the mlx the leg actually runs:
 # refuse (exit 3, in seconds, with the reason) any mlx build that predates
 # mx.fast.stq_decode (#3048), before the GPU is touched.
@@ -168,6 +185,7 @@ bench_phase() {
   "$VENV/bin/python" -c 'import sys, mlx.core, mlx_lm; venv = sys.argv[1]; assert mlx_lm.__file__.startswith(venv), "mlx_lm is not from the overlay venv: " + mlx_lm.__file__; print("mlx:", mlx.core.__file__); print("mlx_lm:", mlx_lm.__file__)' "$VENV"
 
   run_benchmark "$VENV/bin/python" "$LEG_CYCLES" "$LEG_TOKENS"
+  run_profile "$VENV/bin/python"
 }
 
 g24_leg_main() {
@@ -179,6 +197,7 @@ g24_leg_main() {
     OUT_DIR="$RUNNER_TEMP/g24"
     mkdir -p "$OUT_DIR"
     run_benchmark "$LEG_PYTHON" "$LEG_CYCLES" "$LEG_TOKENS"
+    run_profile "$LEG_PYTHON"
     return 0
   fi
   case "$phase" in
