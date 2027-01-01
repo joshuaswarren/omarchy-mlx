@@ -1,4 +1,5 @@
 """No worker, build, GitHub access or Darkhorse install needed for the routing checks."""
+import asyncio
 import contextlib
 import hashlib
 import importlib.util
@@ -7,9 +8,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -51,7 +53,43 @@ def fixture_origin(tmp):
     return origin, head
 
 
+def run_dispatch(send, probes, timeout='30', poll='0'):
+    """Runs dispatch against a stand-in T3 adapter; returns the adapter and the worker id or the error."""
+    adapter = AsyncMock()
+    adapter.send.side_effect = send
+    adapter.probe.side_effect = probes
+    name = 'darkhorse.packs.crew.adapters.t3'
+    modules = {'.'.join(name.split('.')[:n]): types.ModuleType('stub') for n in range(1, 6)}
+    modules[name].T3WorkerAdapter = Mock(return_value=adapter)
+    pool = {'id': 'ci-host-pool', 'endpoint': 'local', 'provider': 'opencode', 'model': 'small'}
+    with patch.dict(sys.modules, modules), \
+         patch.dict(os.environ, {'DARKHORSE_CI_TIMEOUT': timeout, 'DARKHORSE_CI_POLL': poll}):
+        try:
+            return adapter, asyncio.run(build_module.dispatch(pool, 'proj', SHA, 'build'))
+        except RuntimeError as error:
+            return adapter, error
+
+
 class DarkhorseBuild(unittest.TestCase):
+    def test_dispatch_waits_until_the_worker_is_idle(self):
+        # send returns normally when its own wait ends, and it can also outlive
+        # its slice. Neither says that the worker is done; only probe does.
+        for send in (['delivered (working)'], ['awaiting approval: 7'], TimeoutError):
+            with self.subTest(send=send):
+                adapter, worker = run_dispatch(send, ['working', 'working', 'idle'])
+                self.assertTrue(str(worker).startswith('mlx-ci-'), worker)
+                self.assertEqual(adapter.probe.await_count, 3)
+                adapter.stop.assert_not_awaited()
+
+    def test_dispatch_stops_a_worker_that_is_lost_or_late(self):
+        late = lambda worker: 'working'
+        for probes, timeout, message in ((['gone'], '30', 'is gone'), ([None], '30', 'is gone'),
+                                         (late, '0.05', 'deadline')):
+            with self.subTest(message=message, probes=probes):
+                adapter, error = run_dispatch(TimeoutError, probes, timeout, '0.01')
+                self.assertIsInstance(error, RuntimeError)
+                self.assertIn(message, str(error))
+                adapter.stop.assert_awaited_once()
     def test_select_pool_keeps_only_local_unmetered_t3(self):
         pools = [
             {'id': 'cloud-metered', 'runner': 't3', 'metered': True,
