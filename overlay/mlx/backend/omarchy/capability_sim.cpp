@@ -306,6 +306,24 @@ const SimulationProfile kProfiles[] = {
         134217728ull,
     },
     {
+        "storage-range-below-bin",
+        "other",
+        "maxStorageBufferRange 2^27 - 1, one byte below an allocator size "
+        "bin, as 2^31 - 1 is on Honeykrisp: arrays that fit the limit "
+        "while their rounded allocation does not",
+        -1,
+        0,
+        kAllSubgroupOps,
+        -1,
+        0,
+        0,
+        0,
+        -1,
+        nullptr,
+        -1,
+        134217727ull,
+    },
+    {
         "radv-rdna-subgroup64-pin32",
         "radv",
         "RADV/RDNA-class discrete GPU: native subgroup size 64 with the "

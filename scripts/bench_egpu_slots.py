@@ -276,7 +276,7 @@ class Sampler(threading.Thread):
         while not self.stop.is_set():
             try:
                 self.take()
-            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            except Exception as exc:  # a silent death would leave the card under load unwatched
                 self.error = exc
                 return
             self.stop.wait(SAMPLE_INTERVAL_S)
@@ -373,6 +373,39 @@ def idle_window(sampler):
     end_ns = time.monotonic_ns()
     sampler.take()
     return {"start_ns": int(start_ns), "end_ns": int(end_ns)}
+
+
+def trim_windows_at_engagement(cold, levels, engagement_ns):
+    """Keep only the sustained load BEFORE the first throttle engagement.
+
+    A window that ends after the engagement instant is dropped; the window the
+    engagement landed inside is truncated to the instant and keeps only its
+    fully-completed rounds, recomputed from the sequential wave walls. This is
+    the ceiling-not-held outcome the receipt records and the gate validates."""
+    def trim(window, is_cold=False):
+        if window["end_ns"] <= engagement_ns:
+            return window
+        if window["start_ns"] >= engagement_ns:
+            return None
+        trimmed = dict(window)
+        trimmed["end_ns"] = engagement_ns
+        if not is_cold:
+            cursor, rounds = window["start_ns"], []
+            for round_data in window["rounds"]:
+                cursor += round_data["wall_ns"]
+                if cursor <= engagement_ns:
+                    rounds.append(round_data)
+            trimmed["rounds"] = rounds
+        trimmed["truncated_at_engagement"] = True
+        return trimmed
+
+    trimmed_cold = trim(cold, is_cold=True)
+    kept = []
+    for level in levels:
+        trimmed = trim(level)
+        if trimmed is not None:
+            kept.append(trimmed)
+    return trimmed_cold, kept
 
 
 def measure(port, sampler):
@@ -472,8 +505,6 @@ def benchmark(model, output):
     if sampler_error:
         raise RuntimeError(f"temperature sampler stopped: {sampler_error}")
     receipt["server_log_sha256"] = mlx_provenance.sha256_file(server_log)
-    receipt["cold"] = cold
-    receipt["levels"] = levels
     receipt["temperature"] = {
         "sensor": device["sensor"],
         "sample_interval_s": SAMPLE_INTERVAL_S,
@@ -482,6 +513,21 @@ def benchmark(model, output):
     receipt["fan_rpm_sensor"] = device["fan_sensor"]
     receipt["idle_window"] = idle
     receipt["thermal_events"] = thermal_events(server_log)
+    engagement_ns = gate.first_engagement_ns(receipt["temperature"]["samples"])
+    if engagement_ns is not None:
+        cold, levels = trim_windows_at_engagement(cold, levels, engagement_ns)
+        if not levels:
+            raise RuntimeError("ceiling not held before any slot level completed; no receipt possible")
+        receipt["ceiling"] = {
+            "throttle_engaged": True,
+            "engagement_ns": engagement_ns,
+            "note": "ceiling not held: the governor's sustained cut landed mid-run; only windows that ended before the engagement are reported",
+        }
+    # Assigned after the trim so the receipt always carries exactly the
+    # windows the gate validates: trimmed at the engagement instant, or the
+    # full windows when the ceiling held.
+    receipt["cold"] = cold
+    receipt["levels"] = levels
     windows = {
         "idle": (idle["start_ns"], idle["end_ns"]),
         "cold": (cold["start_ns"], cold["end_ns"]),
@@ -493,7 +539,7 @@ def benchmark(model, output):
         windows,
         wav_start_ns=recorder.start_ns,
         device=recorder.device,
-        band_window=str(max(LEVELS)),
+        band_window=str(levels[-1]["slots"]),
     )
     if discover(info) != card:
         raise RuntimeError("GPU inventory changed during the run")

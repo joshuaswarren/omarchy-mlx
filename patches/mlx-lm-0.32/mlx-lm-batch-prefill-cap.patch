@@ -1,0 +1,101 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -1986,6 +1986,11 @@
+     else:
+         kwargs.pop("max_kv_size", None)
+         kwargs.pop("prompt_progress_callback", None)
++        # prefill_step_size=None means "auto" only on the paths that resolve
++        # the omarchy step ladder; speculative_generate_step expects an int
++        # (its own default is 512), so an unset value must not reach it.
++        if kwargs.get("prefill_step_size") is None:
++            kwargs.pop("prefill_step_size", None)
+         token_generator = speculative_generate_step(
+             prompt, model, draft_model, stream, **kwargs
+         )
+@@ -2340,6 +2345,30 @@
+     return TextStateMachine(transitions or None)
+ 
+ 
++def _omarchy_batch_cache_offset(cache):
++    # BatchKVCache/BatchRotatingKVCache.offset is an mx.array holding one
++    # offset per request (negative while left padding is still resident);
++    # single-request caches carry a plain int. max() over the arrays raises
++    # on the truth value of a multi-element comparison, so the batch path
++    # resolves a scalar resident KV length for step sizing: the allocated
++    # KV width when keys exist, else the largest absolute per-request
++    # offset as a bound on pending padding.
++    # Prefer the 0.32 cache API: packed KV keys can be tuples, and a
++    # cache may expose a logical length without an offset attribute.
++    if callable(getattr(cache, "size", None)):
++        size = cache.size()
++        if isinstance(size, int):
++            return size
++    offset = getattr(cache, "offset", 0)
++    if not isinstance(offset, mx.array):
++        return int(offset)
++    keys = getattr(cache, "keys", None)
++    shape = getattr(keys, "shape", None)
++    if shape is not None:
++        return int(shape[-2])
++    return int(offset.abs().max().item()) if offset.size else 0
++
++
+ class PromptProcessingBatch:
+     """
+     A batch processor for prompt tokens with support for incremental processing.
+@@ -2493,16 +2522,28 @@
+ 
+         # Actual prompt processing loop
+         while tokens.shape[1] > 0:
+-            cached_ctx = max((c.size() for c in self.prompt_cache), default=0)
++            cached_ctx = max(
++                (_omarchy_batch_cache_offset(c) for c in self.prompt_cache), default=0
++            )
++            headroom = _omarchy_prefill_headroom_bytes()
+             step = _omarchy_batch_prefill_step(
+                 self.prefill_step_size,
+                 len(self.uids),
+                 cached_ctx + tokens.shape[1],
+-                _omarchy_prefill_headroom_bytes(),
++                headroom,
+                 retained_layers=retained_layers,
+                 score_heads=score_heads,
+             )
+-            n_to_process = min(step, tokens.shape[1])
++            if self.prefill_step_size is None:
++                # Keep the batch score/storage limits and share the single-stream
++                # fence budget across all rows in this submission.
++                budget = _omarchy_prefill_step(
++                    None, cached_ctx + tokens.shape[1], headroom, retained_layers
++                )
++                step = min(step, max(1, budget // len(self.uids)))
++            n_to_process = _omarchy_prefill_chunk(
++                min(step, tokens.shape[1]), tokens.shape[1]
++            )
+             n_to_process = _omarchy_kv_prefill_rows(
+                 n_to_process, self.prompt_cache, self.kv_bits, self.quantized_kv_start
+             )
+@@ -3441,7 +3482,8 @@
+         prompts = []
+         if self._currently_processing:
+             cached_ctx = max(
+-                (c.size() for c in self._prompt_batch.prompt_cache), default=0
++                (_omarchy_batch_cache_offset(c) for c in self._prompt_batch.prompt_cache),
++                default=0,
+             )
+             max_seg_rem = max(len(seq[0][0]) for seq in self._currently_processing)
+             step = _omarchy_batch_prefill_step(
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -2736,8 +2736,9 @@
+     parser.add_argument(
+         "--prefill-step-size",
+         type=int,
+-        default=2048,
+-        help="Step size for prefill processing (default: 2048)",
++        default=None,
++        help="Step size for prefill processing (default: up to 2048, "
++        "smaller when the GPU heap or fence budget is short)",
+     )
+     parser.add_argument(
+         "--prompt-cache-size",

@@ -451,6 +451,46 @@ TEST_CASE("the flash pin alone forces flash dispatches at small shapes") {
   CHECK_EQ(pinned_dispatches, flash_tiles);
 }
 
+TEST_CASE("B60 flash tile reuse preserves both panels across ragged GQA tiles") {
+  if (!compute_available()) return;
+  Stream stream = gpu_stream();
+  auto& encoder = omarchy::get_command_encoder(stream);
+  const auto& hw = encoder.device().hardware_capabilities();
+  if (hw.vendor_id != 0x8086u || hw.device_id != 0xe211u ||
+      hw.driver_id != VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) {
+    MESSAGE("skip: paired flash requires an Arc Pro B60 on Mesa ANV");
+    return;
+  }
+  using K = omarchy::ComputeKernel;
+  struct EnvRestore {
+    ~EnvRestore() {
+      unsetenv("MLX_OMARCHY_SDPA_FLASH_TILE_REUSE");
+      unsetenv("MLX_OMARCHY_SDPA_PREFILL_FLASH");
+    }
+  } restore;
+  setenv("MLX_OMARCHY_SDPA_PREFILL_FLASH", "1", 1);
+  // Last tile: only the first panel has a row, then both panels do.
+  for (int lq : {65, 81}) {
+    CAPTURE(lq);
+    auto q = make_bf16({2, 4, lq, kHd}, 711, stream);
+    auto k = make_bf16({2, 2, 97, kHd}, 712, stream);
+    auto v = make_bf16({2, 2, 97, kHd}, 713, stream);
+    auto run = [&](const char* reuse, K expected) {
+      setenv("MLX_OMARCHY_SDPA_FLASH_TILE_REUSE", reuse, 1);
+      auto out = sdpa(q, k, v, stream);
+      out.eval();
+      encoder.synchronize();
+      CHECK_EQ(omarchy::trace::counters().last_dispatched_kernel.load(),
+               static_cast<int64_t>(expected));
+      return flat(out, stream);
+    };
+    const auto base = run("0", K::SdpaPrefillFlashBF16Hd128);
+    const auto paired = run("1", K::SdpaPrefillFlashBF16Hd128Reuse);
+    REQUIRE_EQ(base.size(), paired.size());
+    CHECK_EQ(std::memcmp(base.data(), paired.data(), base.size() * sizeof(float)), 0);
+  }
+}
+
 TEST_CASE("big masked bf16 keeps the named storage-binding refusal under BF16_FAST") {
   if (!compute_available()) return;
   Stream stream = gpu_stream();

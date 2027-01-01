@@ -3411,6 +3411,37 @@ enum class ComputeKernel : uint16_t {
   GatedDeltaProductWyPrepK64BF16,
   GatedDeltaProductWyScanK64BF16,
   GatedDeltaProductWyOutK64BF16,
+  // Two query rows per lane; same 32-row grid as SdpaPrefillFlashBF16Hd128.
+  SdpaPrefillFlashBF16Hd128Reuse,
+  // BEY-02: 1024-thread (32 subgroups, 64 cols/WG) mid-loop scale/bias
+  // lm_head variant (SLOTS_PER_GROUP=32 + QMM_Q4_MIDSB + QMM_WORD_BATCH1,
+  // no W2_UPFRONT — the lowreg body issues scale/bias loads between the
+  // xa and xb quads so xb's FMAs hide their latency; 0-ULP vs the plain
+  // lowreg body). Appended before Count so earlier ComputeKernel ids
+  // stay stable.
+  QmmVecQ4WordSubgroupBF16R2S32W2FastMidsbB1,
+  // Composed attention only. Existing kernel IDs stay stable.
+  SdpaAddBiasF32,
+  SdpaAddBiasF16,
+  SdpaAddBiasBF16,
+  // Load-ahead twins of the K64 FullM / ShiftM prefill tiles (qmm_coopmat.comp
+  // -DA_AHEAD), bit-identical. Appended before Count so earlier ComputeKernel
+  // ids stay stable.
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead,
+  QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead,
+  QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead,
+  // The same for the N1 (RASTER_GM=1) tiles.
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1Ahead,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1Ahead,
+  // The fused SwiGLU tiles with plain activation reads.
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluAhead,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftMAhead,
+  // Head select for float32 ArgPartition, kth < 512, rows of 8193 to 2^20
+  // (shaders/argpartition_head.comp, MLX_OMARCHY_ARGPARTITION_HEAD=1): the
+  // first kth + 1 indices of the stable argsort, in 4 dispatches where the wide
+  // radix sort takes 12. Appended before Count so kernel ids stay stable.
+  ArgPartitionHeadF32,
   Count,
 };
 

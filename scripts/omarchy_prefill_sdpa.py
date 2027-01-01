@@ -26,6 +26,7 @@ it. Only ``chunked_attention`` needs mlx; the tile and cache helpers are
 pure Python so they stay testable without it.
 """
 
+import copy
 import json
 import os
 import time
@@ -59,6 +60,72 @@ KV_TILES = (512, 1024, 2048, 4096, 8192)
 CACHE_PATH = Path.home() / ".cache" / "omarchy-mlx" / "prefill_tiles.json"
 
 
+def reference_window(q, k, v, cache, scale, mask, affine):
+    """Match single-token ring order across prompt chunks and verification.
+
+    Opt-in diagnostic for a single, unpadded, zero-prefix rotating cache.
+    Validate the complete visible span before dropping a mask. Keep at
+    most one reordered row of attention operands live at a time.
+    """
+    from mlx_lm.models.cache import RotatingKVCache, RotatingQuantizedKVCache
+
+    if type(cache) not in (RotatingKVCache, RotatingQuantizedKVCache):
+        return None
+    if cache.keep or q.shape[0] != 1 or not isinstance(cache.offset, int):
+        return None
+    packed = type(cache) is RotatingQuantizedKVCache
+    if packed and cache.bits not in (4, 8):
+        return None
+    width = cache.max_size
+    rows = q.shape[-2]
+    cols = (k[0] if packed else k).shape[-2]
+    start = cache.offset - rows
+    if width < 1 or start < 0 or rows < 1 or cols != min(width - 1, start) + rows:
+        return None
+    if rows == 1:
+        if mask is not None:
+            return None
+    elif isinstance(mask, str):
+        if mask != "causal" or cols > width:
+            return None
+    elif isinstance(mask, mx.array) and mask.dtype == mx.bool_ and mask.shape == (rows, cols):
+        keys = mx.arange(cols)
+        for i in range(rows):
+            end = cols - rows + i + 1
+            visible = (keys < end) & (keys >= end - width)
+            if not mx.array_equal(mask[i], visible).item():
+                return None
+    else:
+        return None
+
+    def view(data, lo, hi, shift):
+        def order(x):
+            block = x[..., lo:hi, :]
+            return mx.roll(block, shift, axis=-2) if shift else block
+
+        return tuple(order(x) for x in data) if packed else order(data)
+
+    results = []
+    for i in range(rows):
+        hi = cols - rows + i + 1
+        lo = max(0, hi - width)
+        # A concatenated window is chronological. A one-token write
+        # returns physical storage, whose next slot is the live cursor.
+        shift = 0
+        if hi >= width:
+            shift = (start + i + 1 - (cache._idx if rows == 1 else 0)) % width
+        qi = q[..., i : i + 1, :]
+        ki, vi = view(k, lo, hi, shift), view(v, lo, hi, shift)
+        if packed:
+            out = affine(qi, ki, vi, scale=scale, mask=None,
+                         group_size=cache.group_size, bits=cache.bits)
+        else:
+            out = mx.fast.scaled_dot_product_attention(qi, ki, vi, scale=scale)
+        mx.eval(out)
+        results.append(out)
+    return results[0] if rows == 1 else mx.concatenate(results, axis=-2)
+
+
 def _env_int(name):
     raw = os.environ.get(name)
     if raw is None:
@@ -75,28 +142,64 @@ def _bucket(n):
     return 256 if n <= 256 else 1 << (n - 1).bit_length()
 
 
+# The resolved label is cached only on success — a transient device_info
+# failure must not pin "unknown" for the life of the process (and tests can
+# reset the module global).
+_DEVICE_LABEL = None
+
+
 def _device_label():
+    global _DEVICE_LABEL
+    if _DEVICE_LABEL is not None:
+        return _DEVICE_LABEL
     try:
         info = _require_mlx().device_info()
     except Exception:
         return "unknown"
-    return str(info.get("device_name", "unknown")).replace(" ", "_")
+    _DEVICE_LABEL = str(info.get("device_name", "unknown")).replace(" ", "_")
+    return _DEVICE_LABEL
 
 
 def _cache_file():
     return Path(os.environ.get("MLX_OMARCHY_PREFILL_TILE_CACHE", str(CACHE_PATH)))
 
 
+# resolve_tiles runs once per chunked attention call (every layer of every
+# prefill step), so the tile cache is read once per (path, ctime, ino, size)
+# change instead of once per call — ino/ctime join the stamp because a
+# same-size rewrite inside a coarse mtime tick would otherwise serve stale
+# data. record_tile refreshes the memo after a successful write.
+_TILE_CACHE_MEMO = {}
+
+
+def _tile_stamp(stat):
+    return (stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino, stat.st_size)
+
+
 def load_tile_cache():
+    path = _cache_file()
     try:
-        return json.loads(_cache_file().read_text())
-    except Exception:
+        stat = path.stat()
+    except (OSError, ValueError):
+        _TILE_CACHE_MEMO.pop(path, None)
         return {}
+    stamp = _tile_stamp(stat)
+    hit = _TILE_CACHE_MEMO.get(path)
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    try:
+        data = json.loads(path.read_text())
+    except Exception:
+        data = {}
+    _TILE_CACHE_MEMO[path] = (stamp, data)
+    return data
 
 
 def record_tile(key, q_tile, kv_tile, ms):
     """Persist a measured (q_tile, kv_tile) -> ms pair; cache keeps the best."""
-    cache = load_tile_cache()
+    # Mutate a copy, not the memoized dict: if the write fails the memo must
+    # still match what is on disk, not this unsaved state.
+    cache = copy.deepcopy(load_tile_cache())
     slot = cache.setdefault(key, {"entries": {}})
     entries = slot.setdefault("entries", {})
     prev = entries.get(f"{q_tile}x{kv_tile}")
@@ -104,11 +207,19 @@ def record_tile(key, q_tile, kv_tile, ms):
         entries[f"{q_tile}x{kv_tile}"] = ms
     best = min(entries, key=entries.get)
     slot["best"] = [int(x) for x in best.split("x")]
+    path = _cache_file()
     try:
-        _cache_file().parent.mkdir(parents=True, exist_ok=True)
-        _cache_file().write_text(json.dumps(cache, indent=1, sort_keys=True))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(cache, indent=1, sort_keys=True))
     except OSError:
         pass
+    else:
+        # Disk now holds exactly `cache`; refresh the memo with the
+        # post-write stamp so the next read/mutation sees this state.
+        try:
+            _TILE_CACHE_MEMO[path] = (_tile_stamp(path.stat()), cache)
+        except OSError:
+            _TILE_CACHE_MEMO.pop(path, None)
     return slot["best"]
 
 

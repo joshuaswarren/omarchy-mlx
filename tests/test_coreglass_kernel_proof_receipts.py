@@ -125,6 +125,13 @@ class VerdictTest(unittest.TestCase):
         problems = self.verdict(doc)
         self.assertTrue(any("stale" in p and "toolchain" in p for p in problems), problems)
 
+    def test_another_coreglass_pin_fails(self):
+        doc = copy.deepcopy(self.doc)
+        doc["coreglass_ref"] = gate.flip(gate.COREGLASS_REF)
+        problems = self.verdict(doc)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("stale: the receipt names coreglass", problems[0])
+
 
 class GateIntegrationTest(unittest.TestCase):
     """The same invocations CI runs."""
@@ -137,6 +144,20 @@ class GateIntegrationTest(unittest.TestCase):
         result = self.run_gate("check")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("fresh Lean 4 proof receipt", result.stdout)
+
+    def test_check_runs_without_the_script_directory_on_the_path(self):
+        result = subprocess.run([sys.executable, "-P", str(GATE), "check"], check=False,
+                                capture_output=True, text=True, cwd=ROOT)
+        self.assertNotIn("ModuleNotFoundError", result.stderr)
+        self.assertIn("coreglass-kernel-proof-receipts:", result.stdout)
+
+    def test_gate_is_not_quarantined(self):
+        """A stale receipt fails the same way every run, so it is not a flake.
+        tests/quarantine.txt would turn that failure into an xfail."""
+        muted = [line.strip() for line in
+                 (ROOT / "tests" / "quarantine.txt").read_text(encoding="utf-8").splitlines()
+                 if line.strip().startswith(f"tests/{Path(__file__).name}")]
+        self.assertEqual(muted, [], "regenerate the receipt instead of muting its gate")
 
     def test_exactly_one_live_receipt(self):
         self.assertIsNotNone(receipt_path(),
