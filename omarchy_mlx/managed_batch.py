@@ -3,7 +3,7 @@
 from threading import local
 
 
-def install(server):
+def install(server, *, governor=None):
     # The pinned server pulls another HTTP request before every generation
     # iteration. It fetches and copies cached state during insert_segments,
     # *not* when the row finally gets a prompt slot. Bound all three stages,
@@ -25,6 +25,15 @@ def install(server):
     def next_admitted_request(self, timeout=None):
         batch = getattr(current, "batch", None)
         if batch is not None:
+            if governor is not None and not getattr(self, "_is_distributed", False):
+                decision = governor.observe()
+                if decision.reject_prefill:
+                    # Let the inner thermal hook update the batch cap and reject
+                    # arriving prefill requests instead of stalling behind full.
+                    return next_request(self, timeout)
+                if (isinstance(decision.batch_size, int) and decision.batch_size > 0
+                        and batch.completion_batch_size != decision.batch_size):
+                    batch.completion_batch_size = decision.batch_size
             resident = (len(batch._unprocessed_sequences)
                         + len(batch._prompt_batch) + len(batch._generation_batch))
             if resident >= batch.completion_batch_size:

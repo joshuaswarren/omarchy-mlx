@@ -738,7 +738,16 @@ The serve loop samples the SoC die sensors and fans once a second
 (`serve/mlx_omarchy_serve/thermal.py`). While the pressure is over its
 threshold it halves the decode batch, the prefill batch and the prefill
 chunk, and holds new requests in a queue instead of admitting them past the
-shrunken batch. `MLX_OMARCHY_THERMAL_STEP=0` installs no governor at all.
+shrunken batch. Setting `MLX_OMARCHY_THERMAL_REJECT_PREFILL=1` (or passing
+`reject_prefill=True` to `install_thermal_governor`) switches admission while
+`throttled` or `critical` from queueing to rejecting new prefill requests:
+`max_batch_size` (`completion_batch_size`) drops by 50% (and to 1 in
+`critical`), `prefill_batch_size` drops to 0, HTTP completion endpoints return
+`503 Service Unavailable` with `Retry-After` and error type
+`thermal_throttled`, and scheduler-level arrivals raise
+`ThermalPrefillRejectedError` until the thermal state clears back to `nominal`
+while in-flight decode sequences finish. `MLX_OMARCHY_THERMAL_STEP=0` installs
+no governor at all.
 
 The loop reports the *sustained* state on stderr, one line per transition:
 
