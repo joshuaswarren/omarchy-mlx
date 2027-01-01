@@ -75,8 +75,10 @@ EXPERT_SCALE = 0.02  # small but nonzero: the STQ bank must carry real data
 #   - argmax agreement == 1.0 on the rule fixture (argmax-exact by design).
 # Measured on the CPU stand-in wheel (upstream mlx[cpu]==0.32.4, seed 0, the
 # 12 rule-appended positions after the shared prompt; upstream CPU GatherMM
-# is float32-only, which is the documented stand-in for the GPU BF16 leg):
-# cosine_min 0.976, cosine_mean 0.989, rel_l2_mean 0.148, rel_l2_max 0.221.
+# is float32-only). These limits are proven for float32 on the CPU wheel:
+# the GPU leg's gate checks exact tokens and top-1 agreement, not this
+# tolerance. Measured values: cosine_min 0.976, cosine_mean 0.989,
+# rel_l2_mean 0.148, rel_l2_max 0.221.
 # The thresholds pin that measurement with headroom; a regression that
 # loosens them must re-measure and re-document, not drift.
 LOGITS_PARITY_TOLERANCE = {

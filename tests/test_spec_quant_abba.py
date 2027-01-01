@@ -169,7 +169,9 @@ def test_quantized_verify_logits_match_reference_within_documented_tolerance(
     mean relative L2 <= 0.25 — measured on this fixture and documented at the
     constant) with argmax-exact emission on the rule target, and the emitted
     speculative stream must reproduce the reference tokens exactly while the
-    DFlash2 suffix and neural verify block actually run.
+    DFlash2 suffix model proposes. The neural draft block is not exercised on
+    this fixture: a fitted Markov table keeps every verify round on the
+    suffix path.
     """
     monkeypatch.setenv('MLX_OMARCHY_DFLASH2_KERNELS', '0')
     monkeypatch.setenv('MLX_TEST_UPSTREAM_CPU', '1')
@@ -188,8 +190,9 @@ from scripts import spec_quant_abba as bench
 
 mx.set_default_device(mx.cpu)
 # Upstream CPU GatherMM is float32-only (benchmark() documents the same
-# constraint): this CPU wheel is the documented stand-in for the GPU leg,
-# which runs the identical comparison in BF16.
+# constraint): these cosine/L2 limits are proven for float32 on the CPU
+# wheel only. The GPU leg's gate checks exact tokens and top-1 agreement,
+# not this tolerance.
 dtype = mx.float32
 reference_target = bench.build_target(0, dtype, rule=True)
 quantized_target = bench.build_target(0, dtype, rule=True)
@@ -250,7 +253,7 @@ with tempfile.TemporaryDirectory() as tmp:
         drafted += bool(row.from_draft)
     mx.synchronize(generation_stream)
 assert generated == reference, generated
-# suffix.calls is the DFlash2 proposal counter: every verify round proposed.
+# suffix.calls is the proposal counter: the suffix model was called.
 assert suffix.calls > 0, suffix.calls
 assert drafted >= 3, drafted
 print('LOGITS_PARITY ' + json.dumps({{'metrics': metrics, 'tolerance': tolerance,
