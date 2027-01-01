@@ -23,15 +23,34 @@ case "${1:-}" in
     sha256sum "$OUT"/*.spv
     ;;
   run)
+    rc=0
     for pass in 1 2; do
       echo "== pass $pass"
       # M N K: gate/up and down projection shapes, then short and ragged prompts.
       for spec in "fm 2048 12288 4096" "fm 2048 4096 12288" "fm 512 12288 4096" "fms 2000 12288 4096" "fms 511 12288 4096"; do
         read -r tile m n k <<<"$spec"
-        timeout 120 "$OUT/tile_bench" "$m" "$n" "$k" "${ROUNDS:-8}" "$DEVICE" \
-          "$OUT/${tile}_shipped.spv:128:32:4" "$OUT/${tile}_ahead.spv:128:32:4" "$OUT/${tile}_early.spv:128:32:4"
+        out=$(timeout 120 "$OUT/tile_bench" "$m" "$n" "$k" "${ROUNDS:-8}" "$DEVICE" \
+          "$OUT/${tile}_shipped.spv:128:32:4" "$OUT/${tile}_ahead.spv:128:32:4" "$OUT/${tile}_early.spv:128:32:4") || rc=1
+        printf '%s\n' "$out"
+        printf '%s\n' "$out" | awk -v tile="$tile" '
+          function med(line, s) {
+            s = line
+            if (sub(/.*med=[[:space:]]*/, "", s) == 0) return 0
+            sub(/[^0-9.].*/, "", s)
+            return s + 0
+          }
+          $1 ~ ("(^|/)" tile "_ahead\\.spv$") { ahead = med($0) }
+          $1 ~ ("(^|/)" tile "_early\\.spv$") { early = med($0) }
+          END {
+            if (ahead <= 0 || early <= 0) { printf "  FAIL missing median for %s\n", tile; exit 1 }
+            pct = 100.0 * (ahead / early - 1.0)
+            ok = (pct >= 2.0)
+            printf "  early vs ahead: %+.2f%% (%s, bar >= +2.00%%)\n", pct, ok ? "PASS" : "FAIL"
+            exit ok ? 0 : 1
+          }' || rc=1
       done
     done
+    exit "$rc"
     ;;
   *) sed -n '2,4p' "$0"; exit 2 ;;
 esac

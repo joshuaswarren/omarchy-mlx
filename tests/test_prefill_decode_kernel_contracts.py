@@ -225,6 +225,7 @@ def test_resnorm_check_sees_a_swapped_blob_and_a_wrong_width():
 TWINS = {
     "Kslab": ("_kslab", "EXL3_KSLAB"),
     "Ahead": ("_ahead", "A_AHEAD"),
+    "Early": ("_early", "EARLY_LOADS"),
     "PlainKv": ("_plainkv", "PLAIN_KV"),
 }
 
