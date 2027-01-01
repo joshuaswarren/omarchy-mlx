@@ -63,6 +63,8 @@ STAMP_FILE = ".build-commit"  # written by install.sh next to this module
 SUPPORTED_MLXLM_VERSIONS = ("0.31.3",)
 # 0 keeps every admitted size and admits every request when the SoC is hot
 THERMAL_STEP_ENV = "MLX_OMARCHY_THERMAL_STEP"
+# 1 rejects new prefill requests while thermally throttled/critical until cleared
+THERMAL_REJECT_PREFILL_ENV = "MLX_OMARCHY_THERMAL_REJECT_PREFILL"
 # 0 silences the thermal-pressure event on the serve loop's stderr stream. The
 # event is one JSON line per sustained-state transition, which is what the
 # NeuralSplice admission gate tails; it is on by default because a gate that
@@ -628,7 +630,17 @@ def _holds(decision, batch) -> bool:
             and _occupied(batch) >= decision.batch_size)
 
 
-def install_thermal_governor(server_module):
+def _reject_request(request, decision, thermal_mod) -> None:
+    """Reject a queued (rqueue, request, args) tuple with a thermal error."""
+    if isinstance(request, tuple) and request:
+        put = getattr(request[0], "put", None)
+        if callable(put):
+            put(thermal_mod.ThermalPrefillRejectedError(
+                decision.state, decision.max_batch_size))
+
+
+def install_thermal_governor(server_module, *, reject_prefill: bool | None = None,
+                             state_reader=None, sample=None, interval: float | None = None):
     """Close the loop from SoC pressure to the batch (thermal.py's
     BatchGovernor); returns the governor, or None when it is off.
 
@@ -642,7 +654,12 @@ def install_thermal_governor(server_module):
     While hot, a request that would take the live batch past the shrunken
     size is not tokenized and inserted: the poll holds it on the server
     (``_omarchy_held``) and it goes in first, ahead of newer arrivals, once
-    the batch drains below that size or the pressure stands down. Sequences
+    the batch drains below that size or the pressure stands down. When
+    ``reject_prefill`` is enabled (or ``MLX_OMARCHY_THERMAL_REJECT_PREFILL=1``),
+    new prefill requests are rejected immediately with
+    ``ThermalPrefillRejectedError`` (and ``prefill_batch_size`` is capped to 0)
+    until the thermal state clears back to ``nominal``, while in-flight decode
+    sequences continue running at the halved ``max_batch_size``. Sequences
     decoding, prefilling, or waiting in the generator's own queue all count
     towards the size. A request the loop itself parked while it loaded a
     model or drained a batch (upstream's ``unprocessed_requests``) re-enters
@@ -667,11 +684,20 @@ def install_thermal_governor(server_module):
     from collections import deque as _deque
 
     thermal = _thermal()
+    if reject_prefill is None:
+        reject_prefill = os.environ.get(THERMAL_REJECT_PREFILL_ENV, "").lower() in (
+            "1", "on", "true", "yes")
     # The serve loop owns the event stream: the governor reports sustained
     # transitions to it, and it is off only when the operator says so.
     events_on = os.environ.get(THERMAL_EVENT_ENV, "").lower() not in (
         "0", "off", "false", "no")
-    governor = thermal.BatchGovernor(emit=thermal_event if events_on else None)
+    governor = thermal.BatchGovernor(
+        emit=thermal_event if events_on else None,
+        reject_prefill=bool(reject_prefill),
+        state_reader=state_reader,
+        sample=sample,
+        interval=interval,
+    )
     # None until the loop's first turn says whether this server governs its
     # batch alone; nothing is governed before that.
     state = {"batch": None, "solo": None}
@@ -690,15 +716,21 @@ def install_thermal_governor(server_module):
             cli.prefill_step_size = step
         if batch is None:
             return
-        for name, size in (("completion_batch_size", decision.batch_size),
-                           ("prefill_batch_size", decision.prefill_batch_size),
-                           ("prefill_step_size", step)):
-            if isinstance(size, int) and size > 0 and getattr(batch, name, None) != size:
+        for name, size, allow_zero in (
+            ("completion_batch_size", decision.batch_size, False),
+            ("prefill_batch_size", decision.prefill_batch_size, decision.reject_prefill),
+            ("prefill_step_size", step, False),
+        ):
+            valid = isinstance(size, int) and (size >= 0 if allow_zero else size > 0)
+            if valid and getattr(batch, name, None) != size:
                 setattr(batch, name, size)
 
     real_batch = getattr(server_module, "BatchGenerator", None)
     if real_batch is not None and not getattr(real_batch, "_omarchy_thermal_step", False):
         has_close = callable(getattr(real_batch, "close", None))
+        has_insert_segments = callable(getattr(real_batch, "insert_segments", None))
+        has_insert = callable(getattr(real_batch, "insert", None))
+        has_next = callable(getattr(real_batch, "next", None))
 
         class _GovernedBatchGenerator(real_batch):
             _omarchy_thermal_step = True
@@ -712,6 +744,43 @@ def install_thermal_governor(server_module):
                 state["batch"] = weakref.ref(self)
                 if state["solo"]:
                     apply(governor.observe(), None, self)  # built while hot: starts governed
+
+            if not hasattr(real_batch, "max_batch_size"):
+                @property
+                def max_batch_size(self):
+                    return getattr(self, "completion_batch_size", None)
+
+                @max_batch_size.setter
+                def max_batch_size(self, value):
+                    self.completion_batch_size = value
+
+            if has_insert_segments:
+                @functools.wraps(real_batch.insert_segments)
+                def insert_segments(self, *args, **kwargs):
+                    if state["solo"]:
+                        decision = governor.observe()
+                        apply(decision, None, self)
+                        if decision.reject_prefill:
+                            raise thermal.ThermalPrefillRejectedError(
+                                decision.state, decision.max_batch_size)
+                    return super().insert_segments(*args, **kwargs)
+            elif has_insert:
+                @functools.wraps(real_batch.insert)
+                def insert(self, *args, **kwargs):
+                    if state["solo"]:
+                        decision = governor.observe()
+                        apply(decision, None, self)
+                        if decision.reject_prefill:
+                            raise thermal.ThermalPrefillRejectedError(
+                                decision.state, decision.max_batch_size)
+                    return super().insert(*args, **kwargs)
+
+            if has_next:
+                @functools.wraps(real_batch.next)
+                def next(self, *args, **kwargs):
+                    if state["solo"]:
+                        apply(governor.observe(), None, self)
+                    return super().next(*args, **kwargs)
 
             if has_close:
                 def close(self, *args, **kwargs):
@@ -731,7 +800,11 @@ def install_thermal_governor(server_module):
             step = getattr(cli, "prefill_step_size", None)
             if isinstance(step, int) and step > 0:
                 governor.admit(prefill_step=step)
-            apply(governor.observe(), cli, live_batch())
+            decision = governor.observe()
+            apply(decision, cli, live_batch())
+            if decision.reject_prefill:
+                raise thermal.ThermalPrefillRejectedError(
+                    decision.state, decision.max_batch_size)
         return original(self, tokenizer, request, args)
 
     _tokenize._omarchy_thermal_step = True  # noqa: B010 - guard flag
@@ -747,6 +820,13 @@ def install_thermal_governor(server_module):
             decision = governor.observe()
             apply(decision, getattr(self, "cli_args", None), batch)
             held = getattr(self, "_omarchy_held", None)
+            if decision.reject_prefill:
+                while held:
+                    _reject_request(held.popleft(), decision, thermal)
+                request = original_next(self, timeout)
+                if request is not None:
+                    _reject_request(request, decision, thermal)
+                return None
             if held:
                 if _holds(decision, batch):
                     return None  # still hot and full: the batch runs on, the request waits
@@ -803,6 +883,7 @@ def _health_thermal(governor, response_generator) -> dict:
         return {"thermal": dataclasses.asdict(reading),
                 "prefill_step": step, "batch_size": None, "prefill_batch_size": None,
                 "batch_size_multiplier": 1.0, "queueing": False, "queued": 0,
+                "reject_prefill": False,
                 "state": thermal.governor_state(reading.pressure),
                 "max_agent_slots": None}
     decision = governor.observe()
@@ -813,6 +894,7 @@ def _health_thermal(governor, response_generator) -> dict:
             "batch_size_multiplier": decision.batch_size_multiplier,
             "queueing": decision.queueing,
             "queued": len(getattr(response_generator, "_omarchy_held", ())),
+            "reject_prefill": decision.reject_prefill,
             "state": decision.state,
             "max_agent_slots": decision.max_agent_slots}
 
@@ -932,6 +1014,7 @@ def install_health_route(server_module, governor=None) -> None:
                         "batch_size_multiplier": thermal_block["batch_size_multiplier"],
                         "queueing": thermal_block["queueing"],
                         "queued": thermal_block["queued"],
+                        "reject_prefill": thermal_block["reject_prefill"],
                         # The admission interface: the discrete governor state
                         # and the agent-slot ceiling it admits.
                         "state": thermal_block["state"],
@@ -948,6 +1031,26 @@ def install_health_route(server_module, governor=None) -> None:
             def do_POST(self):  # noqa: N802 (stdlib API)
                 path = self.path.split("?", 1)[0]
                 if path in ("/v1/chat/completions", "/v1/completions"):
+                    if (governor is not None
+                            and not getattr(self.response_generator, "_is_distributed", False)):
+                        decision = governor.observe()
+                        if decision.reject_prefill:
+                            err = _thermal().ThermalPrefillRejectedError(
+                                decision.state, decision.max_batch_size)
+                            raw = json.dumps({
+                                "error": {
+                                    "message": str(err),
+                                    "type": "thermal_throttled",
+                                    "state": decision.state,
+                                    "max_batch_size": decision.max_batch_size,
+                                },
+                            }).encode("utf-8")
+                            self._set_completion_headers(503)
+                            self.send_header("Retry-After", "5")
+                            self.send_header("Content-Length", str(len(raw)))
+                            self.end_headers()
+                            self.wfile.write(raw)
+                            return
                     with tracker["lock"]:
                         tracker["in_flight"] += 1
                     try:
@@ -1656,7 +1759,7 @@ def main() -> None:
     governor = install_thermal_governor(server_module)
     if os.environ.get(BOUNDED_BATCH_ENV) == "1":
         from omarchy_mlx import managed_batch
-        managed_batch.install(server_module)
+        managed_batch.install(server_module, governor=governor)
     gate = None
     if getattr(server_module, "BatchGenerator", None) is not None and getattr(server_module, "_run_http_server", None) is not None:
         gate = YieldGate()

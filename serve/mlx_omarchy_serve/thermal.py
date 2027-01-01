@@ -226,14 +226,39 @@ def agent_slot_ceiling(state: str, admitted_slots: int | None,
     return max(minimum, min(admitted_slots, int(admitted_slots * keep)))
 
 
+class ThermalPrefillRejectedError(RuntimeError):
+    """New prefill request rejected while the thermal governor is throttled."""
+
+    def __init__(self, state: str, max_batch_size: int | None = None) -> None:
+        self.state = state
+        self.max_batch_size = max_batch_size
+        cap = f" (max_batch_size={max_batch_size})" if max_batch_size is not None else ""
+        super().__init__(
+            f"prefill request rejected: thermal state is {state!r}{cap}; retry once cleared"
+        )
+
+
+def _sample_from_state(raw_state: str) -> ThermalSample:
+    """Validate an explicit governor state and map it to a synthetic sample."""
+    if raw_state == STATE_NOMINAL:
+        return ThermalSample(0.0, None, "state_reader", None)
+    if raw_state == STATE_THROTTLED:
+        return ThermalSample(PRESSURE_THRESHOLD + 0.1, None, "state_reader", None)
+    if raw_state == STATE_CRITICAL:
+        return ThermalSample(1.0, None, "state_reader", None)
+    raise ValueError(f"unknown governor state {raw_state!r}; expected one of {GOVERNOR_STATES}")
+
+
 @dataclass(frozen=True)
 class GovernorDecision:
     """What the batch runs with for the reading it was made from.
 
     ``queueing`` is set while the SoC is over the threshold: a request that
     would take the batch past ``batch_size`` waits in the queue instead of
-    being admitted. A size is None when the server was launched without one
-    and mlx-lm keeps its own choice.
+    being admitted. When ``reject_prefill`` is set, new prefill requests are
+    rejected outright (``prefill_batch_size == 0``) until the thermal state
+    clears back to ``nominal``. A size is None when the server was launched
+    without one and mlx-lm keeps its own choice.
 
     ``admitted_batch_size`` is the decode batch the server was launched with,
     kept so the decision can state the ``batch_size_multiplier`` it runs at
@@ -246,6 +271,12 @@ class GovernorDecision:
     queueing: bool
     sample: ThermalSample
     admitted_batch_size: int | None = None
+    reject_prefill: bool = False
+
+    @property
+    def max_batch_size(self) -> int | None:
+        """Effective maximum decode batch size for this decision."""
+        return self.batch_size
 
     @property
     def state(self) -> str:
@@ -335,9 +366,13 @@ class BatchGovernor:
     def __init__(self, *, threshold: float = PRESSURE_THRESHOLD,
                  hysteresis: float = HYSTERESIS, interval: float | None = None,
                  sample: Callable[[], ThermalSample] | None = None,
+                 state_reader: Callable[[], str] | None = None,
                  clock: Callable[[], float] = time.monotonic,
                  emit: Callable[[dict], None] | None = None,
-                 sustained_seconds: float | None = None) -> None:
+                 sustained_seconds: float | None = None,
+                 reject_prefill: bool = False) -> None:
+        if sample is not None and state_reader is not None:
+            raise ValueError("pass either sample or state_reader, not both")
         self.threshold = threshold
         self.hysteresis = hysteresis
         # None follows the module's SAMPLE_INTERVAL_S at every turn.
@@ -346,6 +381,8 @@ class BatchGovernor:
         self.sustained_seconds = (SUSTAINED_SECONDS if sustained_seconds is None
                                   else sustained_seconds)
         self._sample = sample
+        self._state_reader = state_reader
+        self._reject_prefill = bool(reject_prefill)
         self._emit = emit
         self._clock = clock
         self._admitted: dict[str, int | None] = {
@@ -381,12 +418,16 @@ class BatchGovernor:
             interval = SAMPLE_INTERVAL_S if self.interval is None else self.interval
             transition = None
             if self._sensed_at is None or now - self._sensed_at >= interval:
-                reading = (self._sample or read_sample)()
-                self._sensed_at = now
-                if self._hot:
-                    self._hot = reading.pressure > self.threshold - self.hysteresis
-                else:
+                if self._state_reader is not None:
+                    reading = _sample_from_state(self._state_reader())
                     self._hot = reading.pressure > self.threshold
+                else:
+                    reading = (self._sample or read_sample)()
+                    if self._hot:
+                        self._hot = reading.pressure > self.threshold - self.hysteresis
+                    else:
+                        self._hot = reading.pressure > self.threshold
+                self._sensed_at = now
                 self._decision = self._decide(reading, self._hot)
                 transition = self._track_sustained(now, self._decision)
             decision = self._decision
@@ -443,18 +484,24 @@ class BatchGovernor:
         if not hot:
             return GovernorDecision(admitted["batch_size"], admitted["prefill_batch_size"],
                                     admitted["prefill_step"], False, reading,
-                                    admitted["batch_size"])
+                                    admitted["batch_size"], reject_prefill=False)
         step = admitted["prefill_step"]
         # The decode batch the loop admits is the agent-slot ceiling itself, so
         # the number a consumer reads is the number the loop enforces. That is
         # the governor's half-cut in the throttled band (and through the
         # hysteresis band while hot) and one slot in critical; the prefill
-        # batch and chunk keep the half-cut throughout.
+        # batch keeps the half-cut unless prefill rejection is active, in which
+        # case new prefills are rejected (prefill_batch_size=0) until cleared.
         slots = agent_slot_ceiling(governor_state(reading.pressure, hot=hot),
                                    admitted["batch_size"])
+        if self._reject_prefill:
+            prefill_batch = 0 if admitted["prefill_batch_size"] is not None else None
+        else:
+            prefill_batch = (None if admitted["prefill_batch_size"] is None
+                             else batch_cap(admitted["prefill_batch_size"]))
         return GovernorDecision(
             slots,
-            None if admitted["prefill_batch_size"] is None
-            else batch_cap(admitted["prefill_batch_size"]),
+            prefill_batch,
             None if step is None else half_step(step),
-            True, reading, admitted["batch_size"])
+            True, reading, admitted["batch_size"],
+            reject_prefill=self._reject_prefill)
