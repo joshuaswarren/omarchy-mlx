@@ -151,3 +151,108 @@ assert stq['mode'] == 'pair1-w16-v1' and stq['path'].endswith('down_proj'), stq
 assert 0 < r['speculative_acceptance_rate_b'] <= 1, r['speculative_acceptance_rate_b']
 assert r['valid_for_comparison'] is False  # upstream CPU smoke, not GPU timing
 ''', site)
+
+@pytest.mark.parametrize('version', ['0.31.3', '0.32.0'])
+def test_quantized_verify_logits_match_reference_within_documented_tolerance(
+        tmp_path, monkeypatch, version):
+    """Unit-sized statement of the G24 parity clause, in-process.
+
+    The micro rule fixture is built twice with the same seed; one copy is
+    layerwise-quantized through the production path (bench.apply_layerwise_mixed:
+    mlx.omarchy_mixed.prepare_mixed binds the STQ-4 pair1-w16-v1 bank, then
+    nn.quantize applies the oQ3e-style 4/8-bit affine predicate), and the
+    QUANTIZED copy is the model of a DFlash2 speculative stream_generate run —
+    so every speculative verify step scores against the quantized weights.
+
+    The teacher-forced logits of the quantized copy must match the reference
+    run within bench.LOGITS_PARITY_TOLERANCE (per-position cosine >= 0.95,
+    mean relative L2 <= 0.25 — measured on this fixture and documented at the
+    constant) with argmax-exact emission on the rule target, and the emitted
+    speculative stream must reproduce the reference tokens exactly while the
+    DFlash2 suffix and neural verify block actually run.
+    """
+    monkeypatch.setenv('MLX_OMARCHY_DFLASH2_KERNELS', '0')
+    monkeypatch.setenv('MLX_TEST_UPSTREAM_CPU', '1')
+    monkeypatch.setenv('HF_HUB_OFFLINE', '1')
+    site = _patched_mlx_lm(tmp_path, version)
+    _run_patched(f'''
+import json, sys, tempfile
+from pathlib import Path
+sys.path[:0] = [str(Path(sys.argv[1]).parent), {str(REPO)!r}]
+import mlx.core as mx
+import numpy as np
+from mlx_lm.generate import generation_stream, stream_generate
+from mlx_lm.models.cache import make_prompt_cache
+from mlx_lm.tokenizer_utils import TokenizerWrapper
+from scripts import spec_quant_abba as bench
+
+mx.set_default_device(mx.cpu)
+# Upstream CPU GatherMM is float32-only (benchmark() documents the same
+# constraint): this CPU wheel is the documented stand-in for the GPU leg,
+# which runs the identical comparison in BF16.
+dtype = mx.float32
+reference_target = bench.build_target(0, dtype, rule=True)
+quantized_target = bench.build_target(0, dtype, rule=True)
+assert bench.same_weights(reference_target, quantized_target)
+table = bench.measure_transitions(reference_target,
+                                  int(reference_target.args.text.vocab_size))
+reference = []
+token = bench.PROMPT[-1]
+for _ in range(12):
+    token = table[token]
+    reference.append(int(token))
+
+seq = mx.array(bench.PROMPT + reference)[None]
+la = reference_target(seq, cache=make_prompt_cache(reference_target))[0].astype(mx.float32)
+
+stq_path = bench.find_stq_path(quantized_target)
+bench.install_stq_cpu_inverse(mx, np)
+stq_info = bench.apply_layerwise_mixed(quantized_target, stq_path)
+layerwise = bench.layerwise_summary(quantized_target)
+assert stq_info['path'] == stq_path and stq_info['mode'] == 'pair1-w16-v1', stq_info
+assert layerwise['bits'] == [4, 8] and layerwise['lm_head_bits'] == 8, layerwise
+assert stq_path in layerwise['stq_modules'], layerwise
+assert not bench.same_weights(reference_target, quantized_target)
+
+lb = quantized_target(seq, cache=make_prompt_cache(quantized_target))[0].astype(mx.float32)
+positions = mx.arange(len(bench.PROMPT) - 1, len(bench.PROMPT) - 1 + len(reference))
+la, lb, nexts = la[positions], lb[positions], mx.array(reference)
+cos = mx.sum(la * lb, axis=-1) / (mx.linalg.norm(la, axis=-1) * mx.linalg.norm(lb, axis=-1))
+rel = mx.linalg.norm(lb - la, axis=-1) / mx.linalg.norm(la, axis=-1)
+mx.eval(cos, rel)
+metrics = {{
+    'cosine_min': float(cos.min()), 'cosine_mean': float(cos.mean()),
+    'rel_l2_mean': float(rel.mean()), 'rel_l2_max': float(rel.max()),
+    'top1_agreement': float((lb.argmax(axis=-1) == nexts).mean()),
+}}
+tolerance = bench.LOGITS_PARITY_TOLERANCE
+assert metrics['cosine_min'] >= tolerance['cosine_min'], metrics
+assert metrics['rel_l2_mean'] <= tolerance['rel_l2_mean_max'], metrics
+assert metrics['top1_agreement'] == 1.0, metrics
+
+# Wire the quantized target into the speculative decode: the DFlash2 suffix
+# proposes, every verify forward scores the quantized weights.
+with tempfile.TemporaryDirectory() as tmp:
+    draft, draft_vocab = bench.build_drafter(quantized_target, Path(tmp))
+    suffix = bench.MarkovSuffixModel().fit_rule(
+        lambda _left, right, t=table: t[right],
+        int(quantized_target.args.text.vocab_size))
+    bench.attach_suffix_model(draft, suffix)
+    suffix.calls = 0
+    spec = {{'draft_model': draft, 'draft_vocab': draft_vocab,
+            'prompt_copy': True, 'gate': False}}
+    tokenizer = bench.make_tokenizer(TokenizerWrapper)
+    generated = []
+    drafted = 0
+    for row in stream_generate(quantized_target, tokenizer, mx.array(bench.PROMPT),
+                               max_tokens=len(reference), **spec):
+        generated.append(int(row.token))
+        drafted += bool(row.from_draft)
+    mx.synchronize(generation_stream)
+assert generated == reference, generated
+# suffix.calls is the DFlash2 proposal counter: every verify round proposed.
+assert suffix.calls > 0, suffix.calls
+assert drafted >= 3, drafted
+print('LOGITS_PARITY ' + json.dumps({{'metrics': metrics, 'tolerance': tolerance,
+                                     'stq': stq_info, 'drafted': drafted}}))
+''', site)
