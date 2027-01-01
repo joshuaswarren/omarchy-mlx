@@ -6764,7 +6764,7 @@ void dispatch_gather_qmm(
       params.shape[3] = static_cast<uint32_t>(biases_d->offset() / 2);
       // Fast-only 256-thread R4S8 coalesced uvec2 4-bit group-64 route
       // (shaders/gather_qmm_q4_w2.comp): 32 cols/WG per (batch, expert), zero
-      // shmem/barriers, MIDSB latency hiding, exact 0-ULP dense bf16 parity.
+      // shmem/barriers, exact 0-ULP dense bf16 parity.
       const bool use_q4_w2 = !word_stream && !word2 &&
           (out.dtype() == bfloat16 || word4_f16) &&
           (out.dtype() != bfloat16 ||

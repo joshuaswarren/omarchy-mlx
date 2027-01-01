@@ -372,11 +372,13 @@ def cmd_emit(out):
     lines = [line for line in transcript.splitlines() if line.strip()]
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     import datetime
-    import socket
+    import platform
     doc = {
         "schema": SCHEMA,
         "date": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d"),
-        "host": socket.gethostname(),
+        # Neutral platform label, never a machine hostname: receipts are
+        # public and a hostname pins the build to one box.
+        "host": f"{platform.system().lower()}-{platform.machine().lower()}",
         "proof_commit": commit,
         "coreglass_ref": COREGLASS_REF,
         "toolchain": (proofs_dir / "lean-toolchain").read_text(encoding="utf-8").strip(),

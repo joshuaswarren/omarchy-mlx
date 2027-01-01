@@ -12,7 +12,7 @@ Verifies:
    unsigned 32-bit sb_delta wraparound across g32, g64, g128 and arbitrary
    scales/biases buffer offsets.
 4. Bit-exact 0-ULP equivalence between GatherQmmQ4W2R4S8BF16 (R4S8, 32 cols/WG,
-   uvec2 coalesced, MIDSB) and the prior R4S4 GatherQmmWordBF16 across aligned
+   coalesced uvec2 loads) and the prior R4S4 GatherQmmWordBF16 across aligned
    and non-32-multiple N (e.g. N=16, 24, 40) and K=512, 1024.
 5. Exact equivalence between the streamed-pointer 3-bit loop (Q3_FAST_PTR) and
    the upfront 1-wave 3-bit loop across g32, g64, g128 and odd N=21.
