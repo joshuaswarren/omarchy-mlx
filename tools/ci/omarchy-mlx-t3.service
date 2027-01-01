@@ -39,6 +39,10 @@ ExecStart=%h/src/darkhorse/.venv/bin/python -u %h/.local/lib/omarchy-mlx-ci/dark
 # with a narrow write surface instead: read-only system and home, writes only
 # to the working clone, /tmp and the state directory, and the MCP token and
 # env file bound read-only. NoNewPrivileges keeps the build from escalating.
+# In a user unit ProtectSystem/ProtectHome are silently ignored without a
+# user namespace (verified on systemd 252), so PrivateUsers is required for
+# the write limits to exist at all; the manager's uid maps 1:1 inside.
+PrivateUsers=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only

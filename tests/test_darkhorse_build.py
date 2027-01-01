@@ -181,6 +181,24 @@ class DarkhorseBuild(unittest.TestCase):
         self.assertEqual(record['script_sha256'],
                          hashlib.sha256(build_module.BUILD.read_bytes()).hexdigest())
 
+    def test_a_failed_fetch_lands_a_red_receipt_not_a_silent_skip(self):
+        captured = {}
+        with patch.dict(os.environ, {'DARKHORSE_T3_PROJECT': 'proj'}), \
+             patch.object(build_module, 'pick_pool', return_value={'id': 'ci-host-pool'}), \
+             patch.object(build_module, 'prepare',
+                          side_effect=subprocess.CalledProcessError(128, 'git fetch')), \
+             patch.object(build_module, 'save_receipt',
+                          lambda record: captured.setdefault('record', record)), \
+             patch.object(build_module, 'land', lambda record: None), \
+             self.assertRaises(subprocess.CalledProcessError):
+            build_module.build(SHA)
+        record = captured['record']
+        self.assertEqual(record['outcome'], 'FAIL')
+        self.assertIn('CalledProcessError', record['error'])
+        self.assertEqual(record['sha'], SHA)
+        self.assertEqual(record['pool'], 'ci-host-pool')
+        self.assertEqual(record['worker'], '')
+
     def test_land_dispatches_only_the_public_fields(self):
         record = build_module.receipt('mlx-t3', 'mlx-ci-worker-id', SHA,
                                       {'out': 'd' * 64}, None, 'build log tail')
@@ -235,6 +253,33 @@ class DarkhorseBuild(unittest.TestCase):
                 pick.assert_called_once_with()
                 build.assert_called_once_with(nxt, {'id': 'ci-host-pool'})
                 self.assertEqual(state.read_text().strip(), nxt)
+
+    def test_a_pool_outage_records_nothing_and_retries_next_tick(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            origin, head = fixture_origin(run)
+            state = run / 'state'
+            with patch.dict(os.environ, {
+                'GIT_CONFIG_COUNT': '1',
+                'GIT_CONFIG_KEY_0': f'url.{origin.as_uri()}.insteadOf',
+                'GIT_CONFIG_VALUE_0': REMOTE,
+                'GIT_ALLOW_PROTOCOL': 'file',
+                'DARKHORSE_CI_STATE': str(state),
+            }), patch.object(build_module, 'pick_pool',
+                             side_effect=SystemExit('No eligible unmetered Darkhorse T3 pool')), \
+               patch.object(build_module, 'build') as build:
+                with self.assertRaises(SystemExit):
+                    build_module.main()
+                build.assert_not_called()
+                # The outage is not an attempt: nothing was written, so the
+                # next tick must pick and dispatch the same commit rather
+                # than skipping it as already tried.
+                self.assertEqual(state.read_text(), '')
+                with patch.object(build_module, 'pick_pool',
+                                  return_value={'id': 'ci-host-pool'}):
+                    build_module.main()
+                build.assert_called_once_with(head, {'id': 'ci-host-pool'})
+                self.assertEqual(state.read_text().strip(), head)
 
 
 if __name__ == '__main__':

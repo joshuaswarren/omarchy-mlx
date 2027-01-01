@@ -146,7 +146,7 @@ def save_receipt(receipt):
 def land(receipt):
     """Dispatch the receipt workflow so the run lands on GitHub without a manual step.
 
-    Only the commit, the outcome and the output hashes leave the host (w71):
+    Only the commit, the outcome and the output hashes leave the host:
     the workflow log and its artifacts are public, and a log tail, worker or
     pool id says which machine and account built main. DARKHORSE_CI_RECEIPTS
     keeps the full receipt.
