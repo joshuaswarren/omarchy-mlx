@@ -16,8 +16,10 @@ Idempotent patch for mlx-lm builds that ship mlx_lm/models/qwen4_exp/layers.py;
 no-op where the file or target anchors are absent. Every site checks
 mx.default_device() == mx.gpu and hasattr(mx.fast, ...), so CPU and older
 wheels run the exact stock composed path unchanged.
-Kill switches:
-  MLX_OMARCHY_QWEN4_GDN_FAST=0   restores all stock composed paths
+Opt-in flag (w71 point 2 on PR #3002: the fused path ships OFF until a
+full-model real-kernel greedy receipt lands on a Vulkan device; flip to 1
+with that receipt):
+  MLX_OMARCHY_QWEN4_GDN_FAST=1   enables the fused path (default 0 = stock)
   MLX_OMARCHY_GDN_CONV_DELTA=0   disables single-dispatch conv+delta fusion
   MLX_OMARCHY_GDN_QKNORM_FUSE=0  disables F4 q/k norm epilogue in conv update
 
@@ -61,7 +63,7 @@ NORM_QK_OLD = """    rms_eps = eps * inv_scale**2
 
 NORM_QK_NEW = """    rms_eps = eps * inv_scale**2
     if (
-        os.environ.get("MLX_OMARCHY_QWEN4_GDN_FAST", "1") != "0"
+        os.environ.get("MLX_OMARCHY_QWEN4_GDN_FAST", "0") != "0"
         and q.dtype == mx.bfloat16
         and k.dtype == mx.bfloat16
         and mx.default_device() == mx.gpu
@@ -82,7 +84,7 @@ GATED_NORM_OLD = """    def __call__(self, x: mx.array, gate: mx.array) -> mx.ar
 GATED_NORM_NEW = """    def __call__(self, x: mx.array, gate: mx.array) -> mx.array:
         if (
             self.activation != "sigmoid"
-            and os.environ.get("MLX_OMARCHY_QWEN4_GDN_FAST", "1") != "0"
+            and os.environ.get("MLX_OMARCHY_QWEN4_GDN_FAST", "0") != "0"
             and x.dtype == mx.bfloat16
             and gate.dtype == mx.bfloat16
             and self.weight.dtype == mx.bfloat16
@@ -129,7 +131,7 @@ GDN_CALL_OLD = """        if mask is not None:
         return self.out_proj(self.norm(out, gate=z).reshape(B, S, -1))"""
 
 GDN_CALL_NEW = """        gdn_fast = (
-            os.environ.get("MLX_OMARCHY_QWEN4_GDN_FAST", "1") != "0"
+            os.environ.get("MLX_OMARCHY_QWEN4_GDN_FAST", "0") != "0"
             and not self.training
             and mask is None
             and S == 1
