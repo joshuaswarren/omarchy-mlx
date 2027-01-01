@@ -1,0 +1,92 @@
+name: G51 Aurora Vulkan Q4 gather benchmark
+
+# Hosted receipt gate + optional self-hosted Apple M5 Max hardware rerun.
+#
+#   receipt-gate  ubuntu-24.04. Validates the committed before-receipt
+#                 (SHA256SUMS, provenance, re-derived median tok/s,
+#                 GatherQmmQ4* dispatch trace, numerical parity, Vulkan
+#                 reopen), runs the offline self-tests, negative-control
+#                 matrix, and pytest suite, and uploads the validated
+#                 before-receipt as a CI artifact.
+#
+#   hardware      workflow_dispatch on reviewed main only. Re-runs
+#                 scripts/bench_q4_gather.py on the M5 Max runner, checks
+#                 throughput against the banked before-receipt, and uploads
+#                 the run artifact.
+
+on:
+  pull_request:
+    paths: &g51-q4-paths
+      - 'scripts/bench_q4_gather.py'
+      - 'scripts/ci/g51_q4_gather_receipt.py'
+      - 'tests/test_q4_gather_bench.py'
+      - 'receipts/2027-01-01-g51-m5-max-q4-gather-before/**'
+      - '.github/workflows/g51-q4-gather-bench.yml'
+  push:
+    branches: [main]
+    paths: *g51-q4-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  receipt-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Validate committed G51 Q4 gather before-receipt
+        run: |
+          python3 scripts/ci/g51_q4_gather_receipt.py validate \
+            receipts/2027-01-01-g51-m5-max-q4-gather-before
+      - name: Run offline self-tests and negative-control matrix
+        run: |
+          python3 scripts/bench_q4_gather.py --self-test
+          python3 scripts/ci/g51_q4_gather_receipt.py --self-test --negative-controls
+      - name: Run unit and receipt tests
+        run: |
+          pip install -q -r requirements-dev.txt
+          python3 -m pytest -q tests/test_q4_gather_bench.py
+      - name: Upload G51 before-receipt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: g51-q4-gather-before-receipt
+          if-no-files-found: error
+          path: receipts/2027-01-01-g51-m5-max-q4-gather-before/**
+
+  hardware:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'joshuaswarren/omarchy-mlx'
+    needs: receipt-gate
+    runs-on: [self-hosted, Linux, ARM64, m5-max]
+    concurrency: g51-q4-gather-hardware
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run live Aurora Vulkan Q4 gather benchmark on M5 Max
+        env:
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/aurora_icd.aarch64.json
+          MLX_OMARCHY_FOREIGN_ICD: /usr/share/vulkan/icd.d/aurora_icd.aarch64.json
+        run: |
+          /usr/lib/omarchy-mlx/venv/bin/python scripts/bench_q4_gather.py \
+            --out-dir "$RUNNER_TEMP/g51-q4-gather"
+      - name: Compare against banked before-receipt
+        run: |
+          python3 scripts/ci/g51_q4_gather_receipt.py compare \
+            "$RUNNER_TEMP/g51-q4-gather/receipt.json" \
+            --ref receipts/2027-01-01-g51-m5-max-q4-gather-before/receipt.json \
+            --max-regression-pct 5
+      - name: Upload live G51 hardware run artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g51-q4-gather-run-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: ${{ runner.temp }}/g51-q4-gather/**

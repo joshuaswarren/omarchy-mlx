@@ -1,0 +1,62 @@
+{
+  "ane": {
+    "accel0": 1,
+    "accel0_character_device": 1,
+    "available": 1,
+    "fdt_compatible": [
+      "apple,t6050-ane"
+    ],
+    "fdt_node": 1,
+    "module_present": 1,
+    "module_version": ""
+  },
+  "api_version": "1.4.370",
+  "coreml": {
+    "cache_entries": 0,
+    "cache_present": 0,
+    "cache_root": "<home>/.cache/mlx-omarchy/coreml",
+    "command_present": 0,
+    "frontend_present": 0
+  },
+  "device_id": 24656,
+  "device_name": "Apple M5 Max (G17C B1)",
+  "driver_info": "Mesa 27.0.0-devel (git-d3ab9bb2a0), Borealis",
+  "driver_name": "Borealis",
+  "driver_sha": "d3ab9bb2a0",
+  "driver_version_raw": "109457507",
+  "expected_sha": "",
+  "expected_sha_source": "",
+  "host_visible_coherent": 1,
+  "icd_fallback_from": "",
+  "icd_path": "/usr/share/vulkan/icd.d/aurora_icd.aarch64.json",
+  "icd_source": "override",
+  "max_allocation_bytes": 0,
+  "max_buffer_bytes": 0,
+  "max_compute_shared_memory_bytes": 32768,
+  "max_compute_work_group_invocations": 1024,
+  "max_compute_work_group_size_x": 1024,
+  "max_descriptor_set_storage_buffers": 1048576,
+  "max_per_stage_descriptor_storage_buffers": 1048576,
+  "max_storage_buffer_range_bytes": 2147483632,
+  "non_apple_dev_override": 0,
+  "queue_count": 8,
+  "queue_family_index": 0,
+  "shader_float16": 1,
+  "shader_int16": 1,
+  "stock_driver_warning": "",
+  "storage_buffer_16bit_access": 1,
+  "timeline_semaphore": 1,
+  "tool": "mlx-omarchy-info",
+  "total_memory_bytes": 66571993088,
+  "trace": {
+    "compiled_tape_dispatches": 0,
+    "compiled_tape_node_evaluations": 0,
+    "gpu_primitive_dispatches": 0,
+    "vk_buffer_copies": 0,
+    "vk_buffer_fills": 0,
+    "vk_compute_dispatches": 0,
+    "vk_submissions": 0
+  },
+  "unified_memory": 1,
+  "vendor_id": 65541
+}

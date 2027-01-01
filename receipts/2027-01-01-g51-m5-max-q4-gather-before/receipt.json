@@ -1,0 +1,192 @@
+{
+  "command": "VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/aurora_icd.aarch64.json MLX_OMARCHY_FOREIGN_ICD=/usr/share/vulkan/icd.d/aurora_icd.aarch64.json /usr/lib/omarchy-mlx/venv/bin/python scripts/bench_q4_gather.py --experts 256 --top-k 8 --hidden 2048 --intermediate 512 --layers 40 --banks 8 --group-size 64 --tokens 64 --warmup 8 --reps 5 --dtype bfloat16",
+  "config": {
+    "active_bytes_per_token": 568565760,
+    "active_mib_per_token": 542.227,
+    "banks": 8,
+    "bits": 4,
+    "dispatches_per_token": 120,
+    "dtype": "bfloat16",
+    "experts": 256,
+    "group_size": 64,
+    "hidden": 2048,
+    "intermediate": 512,
+    "layers": 40,
+    "reps": 5,
+    "seed": 0,
+    "tokens": 64,
+    "top_k": 8,
+    "warmup": 8
+  },
+  "data_kind": "hardware",
+  "device": {
+    "api_version": "1.4.370",
+    "device_id": "0x6050",
+    "device_name": "Apple M5 Max (G17C B1)",
+    "driver_info": "Mesa 27.0.0-devel (git-d3ab9bb2a0), Borealis",
+    "driver_name": "Borealis",
+    "driver_sha": "d3ab9bb2a0",
+    "icd_path": "/usr/share/vulkan/icd.d/aurora_icd.aarch64.json",
+    "mlx_device": "Device(gpu, 0)",
+    "vendor_id": "0x10005"
+  },
+  "dispatch_trace": {
+    "down_dispatches": 2,
+    "gate_up_dispatches": 3,
+    "q4_gather_dispatches": 2,
+    "q4_gather_kernels": {
+      "GatherQmmQ4W2R4S8BF16": {
+        "down": 1,
+        "gate_up": 1
+      }
+    }
+  },
+  "generated_at": "2027-01-01T19:37:22+00:00",
+  "goal_id": "G51",
+  "host": {
+    "agx_busy_ns_delta": 181360000,
+    "kernel": "Linux 7.3.0-k114c-ARCH-m5-3in1r2 #5 SMP PREEMPT_DYNAMIC Thu Dec 10 09:47:15 CST 2026 aarch64",
+    "loadavg_after": [
+      5.174,
+      5.052,
+      5.494
+    ],
+    "loadavg_before": [
+      5.174,
+      5.052,
+      5.494
+    ],
+    "python": "3.14.10"
+  },
+  "numerics": {
+    "bit_exact_across_reps": true,
+    "down_max_abs_diff": 0.00493479,
+    "expected_output_sha256": "90ffed0af73fee2e539a99f37605db1970f39ba21a58c6a37b4fa8b87e63ee15",
+    "gate_up_max_abs_diff": 0.00842404,
+    "max_abs_diff": 0.00842404
+  },
+  "projections": {
+    "down": {
+      "active_bytes_per_call": 4752384,
+      "batches_per_rep": 32,
+      "effective_gb_s_median": 240.438,
+      "k": 512,
+      "latency_us": {
+        "max": 20.6497,
+        "mean": 19.9457,
+        "median": 19.7655,
+        "min": 19.3658,
+        "p10": 19.3658,
+        "p90": 20.6497
+      },
+      "n": 2048,
+      "output_sha256": "8969a2c93a5a0afa3a479edf42dd0a4c3a22c0db30f99a6e84f868b59c81d770",
+      "samples_us": [
+        20.3827,
+        19.565,
+        19.3658,
+        19.7655,
+        20.6497
+      ]
+    },
+    "gate_up": {
+      "active_bytes_per_call": 4730880,
+      "batches_per_rep": 32,
+      "effective_gb_s_median": 228.505,
+      "k": 2048,
+      "latency_us": {
+        "max": 21.3525,
+        "mean": 20.4711,
+        "median": 20.7036,
+        "min": 19.0892,
+        "p10": 19.0892,
+        "p90": 21.3525
+      },
+      "n": 512,
+      "output_sha256": "d18bf82af604e447263bef22e713ef45cc8f075d6b65a6cafd221678a133ecf3",
+      "samples_us": [
+        21.3525,
+        20.7205,
+        20.7036,
+        20.4899,
+        19.0892
+      ]
+    }
+  },
+  "provenance": {
+    "dist": "mlx-omarchy",
+    "dist_version": "0.32.4.dev202612031906+9a89fad90",
+    "mx_version": "0.32.4.dev202612031906+9a89fad90",
+    "summary_line": "provenance: mlx-omarchy 0.32.4.dev202612031906+9a89fad90 mx=0.32.4.dev202612031906+9a89fad90 verified=match harness=d809b9967-dirty core.cpython-314-aarch64-linux-gnu.so=sha256:394de24066e5d6d7 libmlx.so=sha256:8b9cf42841721799",
+    "verified": "match"
+  },
+  "reopen": {
+    "device": "Device(gpu, 0)",
+    "dtype": "mlx.core.bfloat16",
+    "ok": true,
+    "shape": [
+      1,
+      4,
+      1,
+      128
+    ]
+  },
+  "role": "before",
+  "runs": [
+    {
+      "elapsed_s": 0.149118,
+      "output_sha256": "90ffed0af73fee2e539a99f37605db1970f39ba21a58c6a37b4fa8b87e63ee15",
+      "rep": 1,
+      "tokens": 64,
+      "tokens_per_sec": 429.1894
+    },
+    {
+      "elapsed_s": 0.142371,
+      "output_sha256": "90ffed0af73fee2e539a99f37605db1970f39ba21a58c6a37b4fa8b87e63ee15",
+      "rep": 2,
+      "tokens": 64,
+      "tokens_per_sec": 449.5312
+    },
+    {
+      "elapsed_s": 0.136407,
+      "output_sha256": "90ffed0af73fee2e539a99f37605db1970f39ba21a58c6a37b4fa8b87e63ee15",
+      "rep": 3,
+      "tokens": 64,
+      "tokens_per_sec": 469.1845
+    },
+    {
+      "elapsed_s": 0.141616,
+      "output_sha256": "90ffed0af73fee2e539a99f37605db1970f39ba21a58c6a37b4fa8b87e63ee15",
+      "rep": 4,
+      "tokens": 64,
+      "tokens_per_sec": 451.9262
+    },
+    {
+      "elapsed_s": 0.136592,
+      "output_sha256": "90ffed0af73fee2e539a99f37605db1970f39ba21a58c6a37b4fa8b87e63ee15",
+      "rep": 5,
+      "tokens": 64,
+      "tokens_per_sec": 468.5488
+    }
+  ],
+  "schema": "omarchy-mlx/g51-q4-gather-before-receipt.v1",
+  "shaderdb": {
+    "captured": true,
+    "shader_count": 9,
+    "summary": null
+  },
+  "source_commit": "d809b99670e2e8259fe260ca02a6eb28b25e8665",
+  "summary": {
+    "effective_gb_s_median": 256.95,
+    "tokens_per_sec": {
+      "max": 469.1845,
+      "mean": 453.676,
+      "median": 451.9262,
+      "min": 429.1894,
+      "p10": 429.1894,
+      "p90": 469.1845
+    },
+    "tokens_per_sec_median": 451.9262
+  },
+  "tool": "scripts/bench_q4_gather.py"
+}

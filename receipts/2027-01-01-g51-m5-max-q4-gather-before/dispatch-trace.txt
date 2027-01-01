@@ -1,0 +1,9 @@
+[q4bench] MARK gate_up_start 4249393397609
+[rtmod] DISPATCH kernel=79 count=1 gx=1 gy=1 gz=1  # ArangeU32
+[rtmod] DISPATCH kernel=59 count=8 gx=1 gy=1 gz=1  # CopyGeneralU32
+[rtmod] DISPATCH kernel=984 count=4096 gx=128 gy=1 gz=1  # GatherQmmQ4W2R4S8BF16
+[q4bench] MARK gate_up_done 4249393793030
+[q4bench] MARK down_start 4249393798714
+[rtmod] DISPATCH kernel=79 count=8 gx=1 gy=1 gz=1  # ArangeU32
+[rtmod] DISPATCH kernel=984 count=16384 gx=512 gy=1 gz=1  # GatherQmmQ4W2R4S8BF16
+[q4bench] MARK down_done 4249394041896
