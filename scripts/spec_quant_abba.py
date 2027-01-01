@@ -66,6 +66,26 @@ STQ_MODE = "pair1-w16-v1"
 RULE_TEXT = "next = (prev + 1) mod vocab_size"
 EXPERT_SCALE = 0.02  # small but nonzero: the STQ bank must carry real data
 
+# Documented tolerance for the layerwise-quantized logits against the dense
+# reference on the micro rule fixture (oQ3e-style affine 4/8-bit linears plus
+# one STQ-4 pair1-w16-v1 expert bank, bound by mlx.omarchy_mixed.prepare_mixed
+# before any DFlash2 verify step):
+#   - per-position teacher-forced cosine similarity >= cosine_min,
+#   - mean relative L2 distance            <= rel_l2_mean_max,
+#   - argmax agreement == 1.0 on the rule fixture (argmax-exact by design).
+# Measured on the CPU stand-in wheel (upstream mlx[cpu]==0.32.4, seed 0, the
+# 12 rule-appended positions after the shared prompt; upstream CPU GatherMM
+# is float32-only). These limits are proven for float32 on the CPU wheel:
+# the GPU leg's gate checks exact tokens and top-1 agreement, not this
+# tolerance. Measured values: cosine_min 0.976, cosine_mean 0.989,
+# rel_l2_mean 0.148, rel_l2_max 0.221.
+# The thresholds pin that measurement with headroom; a regression that
+# loosens them must re-measure and re-document, not drift.
+LOGITS_PARITY_TOLERANCE = {
+    "cosine_min": 0.95,
+    "rel_l2_mean_max": 0.25,
+}
+
 
 def dflash2_config(hidden, vocab):
     """The exercise_g24 drafter config at the target's hidden size and vocab."""
