@@ -196,6 +196,7 @@ SERIES_PATCHES=(
   mlx-lm-sealkv-prokv.patch
   mlx-lm-batch-prefill-cap.patch
   mlx-lm-server-disconnect.patch
+  mlx-lm-server-tool-keepalive.patch
   mlx-lm-server-consumer-detokenize.patch
   mlx-lm-batch-rotating-kv.patch
   mlx-lm-affine-attention-mask.patch
@@ -1111,7 +1112,9 @@ copy_into_site "$SITE/omarchy_mlx" \
   "$ROOT/omarchy_mlx/prefix_kv.py"
 apply mlx-lm-cold-prefix-kv.patch
 # Both lines, after the 0.32 consumer patch has extended GenerationContext.
-apply mlx-lm-server-disconnect.patch
+# Both touch server.py but neither supersedes the other. Verify each separately.
+apply mlx-lm-server-disconnect.patch ""
+apply mlx-lm-server-tool-keepalive.patch ""
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"

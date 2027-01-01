@@ -1,6 +1,7 @@
 """A lost SSE connection must not keep an MLX-LM batch slot busy."""
 from collections import deque
 from io import BytesIO
+import json
 from queue import Queue
 import sys
 from types import ModuleType, SimpleNamespace as NS
@@ -59,6 +60,55 @@ def test_disconnect_before_first_token(server, fail_at):
     ctx.stop.assert_called_once_with()
     assert b"text/event-stream" in sock.sendall.call_args_list[0].args[0]
     assert sock.sendall.call_count == (1 if fail_at == "headers" else 2)
+
+
+@pytest.mark.parametrize("stream,disconnect", [(True, True), (True, False), (False, False)])
+def test_keepalive_while_buffering_tool_arguments(server, monkeypatch, stream, disconnect):
+    body = json.dumps({"messages": [{"role": "user", "content": "hi"}], "stream": stream}).encode()
+    sock = Mock()
+    sock.makefile.return_value = BytesIO(
+        b"POST /v1/chat/completions HTTP/1.1\r\nContent-Length: %d\r\n\r\n" % len(body) + body
+    )
+    ticks, pings = [], []
+
+    def send(data):
+        if data.startswith(b":"):
+            assert data == b": keepalive\n\n"
+            pings.append(ticks[-1])
+            if disconnect:
+                raise BrokenPipeError()
+
+    sock.sendall.side_effect = send
+    ctx = Mock(prompt=[1], prompt_cache_count=0, initial_state="normal")
+    ctx.tool_parser.return_value = {"name": "lookup", "arguments": {"count": 6}}
+    monkeypatch.setattr(server, "time", NS(time=lambda: 1000, monotonic=lambda: ticks[-1]))
+    # 0.31 passes the state on each response. 0.32 classifies it on receipt.
+    if hasattr(server, "TextStateMachine"):
+        monkeypatch.setattr(server, "TextStateMachine", NS(step=lambda s, text: (s, text, "tool")))
+
+    def generate(request, args, progress_callback):
+        def responses():
+            for t in (0, 0.5, 0.99, 1, 1.5, 2):
+                ticks.append(t)
+                yield NS(text="part", state="tool", token=1, finish_reason=None)
+        return ctx, responses()
+
+    cli = NS(allowed_origins=[], num_draft_tokens=0, max_tokens=8, temp=0.0,
+             top_p=1.0, top_k=0, min_p=0.0)
+    server.APIHandler(NS(cli_args=cli, generate=generate), sock, ("fixture", 0), None,
+                      system_fingerprint="fixture")
+    ctx.stop.assert_called_once_with()
+    wire = b"".join(c.args[0] for c in sock.sendall.call_args_list)
+    assert b"part" not in wire
+    if disconnect:
+        assert pings == [1] and len(ticks) == 4
+        assert sock.sendall.call_count == 2  # headers, then one failed comment
+        ctx.tool_parser.assert_not_called()
+    else:
+        assert pings == ([1, 2] if stream else [])
+        ctx.tool_parser.assert_called_once()
+        assert ctx.tool_parser.call_args.args[0] == "part" * 6
+        assert wire.count(b'"lookup"') == 1
 
 
 @pytest.mark.parametrize("stop_at,expected", [
