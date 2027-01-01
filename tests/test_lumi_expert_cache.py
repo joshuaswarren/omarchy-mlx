@@ -558,6 +558,73 @@ class TestInclusiveCacheAndAnchors(unittest.TestCase):
                 cache.close()
 
 
+class TestNextLayerPrefetch(unittest.TestCase):
+    """A1706: next-layer streaming prefetch warms the Host tier before the
+    next layer's decode fetch, overlapping the SSD read with current-layer
+    compute, and stays a no-op when the cache is already warm."""
+
+    def _cache(self, tmp, n_layers=2, n_experts=6, **kw):
+        src = Path(tmp) / "src"
+        dst = Path(tmp) / "pack"
+        src.mkdir()
+        _make_ergo_mxfp4_checkpoint(src, n_layers=n_layers, n_experts=n_experts)
+        pack = lumi.AlignedExpertPack.build_from_safetensors(
+            src, dst, lumi.discover_ergo_bindings(src, list(range(n_layers)))
+        )
+        return lumi.InclusiveExpertCache(pack, h2d_upload=_host_copy_uploader, **kw)
+
+    def test_next_layer_prefetch_starts_before_current_layer_compute(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = self._cache(tmp, gpu_slots=2, host_slots=8, anchor_per_layer=0)
+            ssd_started = threading.Event()
+            ssd_release = threading.Event()
+            orig_ssd = cache._read_ssd_batch
+
+            def gated_ssd(keys):
+                if any(k[0] == 1 for k in keys):
+                    ssd_started.set()
+                    ssd_release.wait(timeout=2.0)  # hold the read "in flight" until released
+                return orig_ssd(keys)
+
+            cache._read_ssd_batch = gated_ssd  # type: ignore[method-assign]
+            try:
+                # Layer 0 decodes first; its route set predicts layer 1.
+                cache.fetch_experts(0, [0, 1])
+                fut = cache.prefetch_next_layer(1, [2, 3])
+                # The next layer's SSD read must have *begun* before the
+                # current layer's next compute (fetch) completes.
+                self.assertIsNotNone(fut)
+                self.assertTrue(ssd_started.wait(timeout=2.0), "prefetch never started")
+                self.assertEqual(cache.stats.next_layer_prefetches, 1)
+                # A second hint while one is in flight is dropped, not queued.
+                self.assertIsNone(cache.prefetch_next_layer(1, [4]))
+                ssd_release.set()
+                fut.result(timeout=2.0)
+                self.assertIn((1, 2), cache.resident_host_keys())
+                self.assertIn((1, 3), cache.resident_host_keys())
+                self.assertNotIn((1, 2), cache.resident_gpu_keys())  # Host only: demand still loads GPU
+                # Demand fetch now hits the warmed Host tier, attributed to the prefetch.
+                before = cache.stats.ssd_misses
+                cache.fetch_experts(1, [2, 3])
+                self.assertEqual(cache.stats.ssd_misses, before)
+                self.assertEqual(cache.stats.next_layer_prefetch_hits, 2)
+                cache.assert_invariants()
+            finally:
+                cache.close()
+
+    def test_next_layer_prefetch_noop_when_warm_and_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = self._cache(tmp, gpu_slots=2, host_slots=8, anchor_per_layer=0)
+            try:
+                self.assertIsNone(cache.prefetch_next_layer(1, []))
+                cache.fetch_experts(1, [0, 1])
+                # Already host-resident: no hint, no stats.
+                self.assertIsNone(cache.prefetch_next_layer(1, [0, 1]))
+                self.assertEqual(cache.stats.next_layer_prefetches, 0)
+            finally:
+                cache.close()
+
+
 class TestWavePrefillScheduler(unittest.TestCase):
     def test_wave_prefill_overlaps_next_wave_load_with_compute_and_matches_resident(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -852,6 +919,148 @@ with tempfile.TemporaryDirectory() as tmp:
     except ValueError:
         pass
     store3.close()
+print("ok")
+"""
+        r = subprocess.run([sys.executable, "-c", script, str(SERVE_DIR)], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:] or r.stdout[-2000:])
+
+
+    def test_decode_next_layer_prefetch_flag_on_starts_before_layer0_compute(self):
+        script = r"""
+import json, struct, sys, tempfile, types
+from pathlib import Path
+import numpy as np
+
+sys.path.insert(0, sys.argv[1])
+mlx = types.ModuleType("mlx")
+core = types.ModuleType("mlx.core")
+core.uint32 = np.uint32
+core.array = lambda a, dtype=None: np.asarray(a, dtype=dtype)
+core.zeros = lambda shape, dtype=None: np.zeros(shape, dtype=dtype)
+core.stack = lambda arrs: np.stack(arrs)
+core.concatenate = lambda arrs, axis=0: np.concatenate(arrs, axis=axis)
+core.take = lambda a, idx, axis=0: np.take(a, idx, axis=axis)
+core.eval = lambda *a, **kw: None
+nn = types.ModuleType("mlx.nn")
+nn.Module = object
+mlx.core, mlx.nn = core, nn
+sys.modules["mlx"], sys.modules["mlx.core"], sys.modules["mlx.nn"] = mlx, core, nn
+
+from omarchy_mlx import lumi_expert_cache as lumi
+from mlx_omarchy_ergo.stream import LumiExpertStore, LumiStreamedSwitchMLP
+
+class FakeSwitchLinear:
+    def __init__(self, w, s):
+        self.weight = w; self.scales = s
+class FakeSwitchMLP:
+    def __init__(self, w1, s1, w2, s2):
+        self.fc1 = FakeSwitchLinear(w1, s1); self.fc2 = FakeSwitchLinear(w2, s2)
+    def __call__(self, x, indices):
+        idx = np.asarray(indices, dtype=np.int64)
+        d = x.shape[-1]; x_flat = x.reshape(-1, d)
+        idx_flat = idx.reshape(x_flat.shape[0], -1); k = idx_flat.shape[1]
+        out = np.empty((x_flat.shape[0], k, d), dtype=np.float32)
+        for i in range(x_flat.shape[0]):
+            for j in range(k):
+                e = int(idx_flat[i, j])
+                w1 = self.fc1.weight[e].view(np.uint8).astype(np.float32)[:d, :d]
+                s1 = self.fc1.scales[e].astype(np.float32)[:d, 0]
+                w2 = self.fc2.weight[e].view(np.uint8).astype(np.float32)[:d, :d]
+                s2 = self.fc2.scales[e].astype(np.float32)[:d, 0]
+                h = np.maximum(0.0, (x_flat[i] @ w1) + s1)
+                out[i, j] = (h @ w2) + s2
+        return out.reshape(*idx.shape, d)
+
+rng = np.random.default_rng(77)
+n_exp = 8
+with tempfile.TemporaryDirectory() as tmp:
+    src = Path(tmp) / "src"; pack_dir = Path(tmp) / "pack"; src.mkdir()
+    tensors = {}
+    for layer in (0, 1):
+        up_w = rng.integers(0, 16, size=(n_exp, 4, 16), dtype=np.uint8)
+        up_s = rng.integers(1, 8, size=(n_exp, 4, 2), dtype=np.uint8)
+        dn_w = rng.integers(0, 16, size=(n_exp, 4, 16), dtype=np.uint8)
+        dn_s = rng.integers(1, 8, size=(n_exp, 4, 2), dtype=np.uint8)
+        tensors[f"layers.{layer}.feed_forward.up_proj"] = up_w
+        tensors[f"layers.{layer}.feed_forward.up_proj_scale"] = up_s
+        tensors[f"layers.{layer}.feed_forward.down_proj"] = dn_w
+        tensors[f"layers.{layer}.feed_forward.down_proj_scale"] = dn_s
+    hdr, blob = {}, b""
+    for name, arr in tensors.items():
+        raw = arr.tobytes()
+        hdr[name] = {"dtype": "U8", "shape": list(arr.shape), "data_offsets": [len(blob), len(blob) + len(raw)]}
+        blob += raw
+    enc = json.dumps(hdr).encode()
+    (src / "shard.safetensors").write_bytes(struct.pack("<Q", len(enc)) + enc + blob)
+    (src / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(tensors, "shard.safetensors")}))
+
+    binds = lumi.discover_ergo_bindings(src, [0, 1])
+    pack = lumi.AlignedExpertPack.build_from_safetensors(src, pack_dir, binds, verify_checksum=True)
+    row_b = pack.row_bytes
+
+    # Flag OFF by default: decode issues no next-layer hints.
+    store_off = LumiExpertStore(src, [0, 1], gpu_cache_bytes=8 * row_b, host_cache_bytes=16 * row_b,
+                                aligned_pack_dir=pack_dir, wave_size=4, next_layer_prefetch=False)
+    assert store_off.next_layer_prefetch is False, store_off.next_layer_prefetch
+    m0 = LumiStreamedSwitchMLP(FakeSwitchMLP(rng.integers(0, 16, size=(n_exp, 4, 16), dtype=np.uint8).view(np.uint32),
+                                            rng.integers(1, 8, size=(n_exp, 4, 2), dtype=np.uint8),
+                                            rng.integers(0, 16, size=(n_exp, 4, 16), dtype=np.uint8).view(np.uint32),
+                                            rng.integers(1, 8, size=(n_exp, 4, 2), dtype=np.uint8)), store_off, 0)
+    m1 = LumiStreamedSwitchMLP(FakeSwitchMLP(rng.integers(0, 16, size=(n_exp, 4, 16), dtype=np.uint8).view(np.uint32),
+                                            rng.integers(1, 8, size=(n_exp, 4, 2), dtype=np.uint8),
+                                            rng.integers(0, 16, size=(n_exp, 4, 16), dtype=np.uint8).view(np.uint32),
+                                            rng.integers(1, 8, size=(n_exp, 4, 2), dtype=np.uint8)), store_off, 1)
+    x = rng.standard_normal((1, 1, 4)).astype(np.float32)
+    m0(x, np.array([[[0, 1]]], dtype=np.uint32)); m1(x, np.array([[[2, 3]]], dtype=np.uint32))
+    assert store_off.cache.stats.next_layer_prefetches == 0, store_off.cache.stats
+    store_off.close()
+
+    # Flag ON: layer-0 decode must start warming layer 1's last-seen experts
+    # BEFORE layer-0 compute finishes. A gated SSD read proves the start.
+    import threading
+    started = threading.Event(); release = threading.Event()
+    release.set()  # first decode + eviction run ungated
+    # 4 host slots / 2 GPU slots, no anchors: token 1 fills the host tier,
+    # leaving GPU headroom so a prefetch has slots to warm into; the
+    # (0,4..7) sweep then evicts (0,0),(0,1),(1,2),(1,3) in LRU order.
+    store = LumiExpertStore(src, [0, 1], gpu_cache_bytes=2 * row_b, host_cache_bytes=4 * row_b,
+                            aligned_pack_dir=pack_dir, wave_size=4, next_layer_prefetch=True, anchor_per_layer=0)
+    orig_ssd = store.cache._read_ssd_batch
+    def gated_ssd(keys):
+        if any(k[0] == 1 for k in keys):
+            started.set(); release.wait(timeout=2.0)
+        return orig_ssd(keys)
+    store.cache._read_ssd_batch = gated_ssd
+    layer0 = LumiStreamedSwitchMLP(FakeSwitchMLP(rng.integers(0, 16, size=(n_exp, 4, 16), dtype=np.uint8).view(np.uint32),
+                                                rng.integers(1, 8, size=(n_exp, 4, 2), dtype=np.uint8),
+                                                rng.integers(0, 16, size=(n_exp, 4, 16), dtype=np.uint8).view(np.uint32),
+                                                rng.integers(1, 8, size=(n_exp, 4, 2), dtype=np.uint8)), store, 0)
+    layer1 = LumiStreamedSwitchMLP(FakeSwitchMLP(rng.integers(0, 16, size=(n_exp, 4, 16), dtype=np.uint8).view(np.uint32),
+                                                rng.integers(1, 8, size=(n_exp, 4, 2), dtype=np.uint8),
+                                                rng.integers(0, 16, size=(n_exp, 4, 16), dtype=np.uint8).view(np.uint32),
+                                                rng.integers(1, 8, size=(n_exp, 4, 2), dtype=np.uint8)), store, 1)
+    # First decode token: layer 1 has no recorded routes, so no hint yet.
+    layer0(x, np.array([[[0, 1]]], dtype=np.uint32)); layer1(x, np.array([[[2, 3]]], dtype=np.uint32))
+    assert store.cache.stats.next_layer_prefetches == 0, store.cache.stats
+    assert (1, 2) in store.cache.resident_host_keys() and (1, 3) in store.cache.resident_host_keys()
+    # Evict layer 1's (1, 2)/(1, 3) from the Host tier with layer-0 traffic
+    # only, so layer 1's last-seen route (2, 3) stays the prediction.
+    layer0(x, np.array([[[4, 5]]], dtype=np.uint32))
+    layer0(x, np.array([[[6, 7]]], dtype=np.uint32))
+    assert (1, 2) not in store.cache.resident_host_keys() and (1, 3) not in store.cache.resident_host_keys(), store.cache.resident_host_keys()
+    # Second token, run layer 0 in a thread: the prefetch for layer 1 must
+    # start BEFORE layer 0's own decode completes (thread still blocked on
+    # the gated layer-1 read queued behind it in the serialized io pool).
+    started.clear(); release.clear()
+    t = threading.Thread(target=lambda: layer0(x, np.array([[[4, 1]]], dtype=np.uint32)))
+    t.start()
+    assert started.wait(timeout=2.0), "next-layer prefetch did not start during layer-0 decode"
+    assert t.is_alive(), "layer 0 finished before the prefetch was released"
+    release.set(); t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert store.cache.stats.next_layer_prefetches >= 1, store.cache.stats
+    store.cache.assert_invariants()
+    store.close()
 print("ok")
 """
         r = subprocess.run([sys.executable, "-c", script, str(SERVE_DIR)], capture_output=True, text=True, timeout=60)

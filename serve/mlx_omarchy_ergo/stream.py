@@ -26,6 +26,10 @@ import mlx.nn as nn
 import numpy as np
 
 _PROJ = {"fc1": "up_proj", "fc2": "down_proj"}
+# Next-layer streaming prefetch in the decode loop (A1706): default OFF.
+# Set OMARCHY_EXPERT_NEXT_LAYER_PREFETCH=1 to warm the next streamed layer's
+# last-seen experts in the Host tier while the current layer computes.
+EXPERT_NEXT_LAYER_PREFETCH_ENV = "OMARCHY_EXPERT_NEXT_LAYER_PREFETCH"
 _ONE_BYTE = {"U8", "F8_E4M3", "F8_E5M2"}
 READERS = 4
 READ_BATCH = 16  # bound in-flight pread results per step (~16 x 5.7 MiB numpy)
@@ -236,7 +240,13 @@ class LumiExpertStore:
         anchor_per_layer=1,
         unified_memory=False,
         wave_size=None,
+        next_layer_prefetch=None,
     ):
+        # Resolve the flag at construction so per-call reads never hit the
+        # environment in the hot decode path. An explicit value wins.
+        if next_layer_prefetch is None:
+            next_layer_prefetch = os.environ.get(EXPERT_NEXT_LAYER_PREFETCH_ENV, "0") == "1"
+        self.next_layer_prefetch = bool(next_layer_prefetch)
         self.path = Path(path)
         if aligned_pack_dir is not None:
             source = lumi_expert_cache.AlignedExpertPack.open(aligned_pack_dir)
@@ -265,6 +275,28 @@ class LumiExpertStore:
             force_pread=os.environ.get("OMARCHY_EXPERT_IO", "1") == "0",
         )
         self.wave_scheduler = lumi_expert_cache.WavePrefillScheduler(self.cache, wave_size=wave_size)
+        self._streamed_layers = sorted({int(ly) for ly in layers})
+        self._last_routes: dict[int, tuple[int, ...]] = {}
+
+    def record_routes(self, layer: int, experts) -> None:
+        """Remember the routed experts of one layer's latest decode call."""
+        self._last_routes[int(layer)] = tuple(sorted({int(e) for e in experts}))
+
+    def prefetch_next_layer(self, current_layer: int) -> None:
+        """Warm the next streamed layer's last-seen experts, if the flag is on.
+
+        No-op when the flag is off, when the next streamed layer has no
+        recorded routes yet (first token), or when it is not a streamed
+        layer. The hint is fire-and-forget: the cache drops it if a prefetch
+        is already in flight, so a cold prediction never queues ahead of
+        demand.
+        """
+        if not self.next_layer_prefetch:
+            return
+        nxt = next((ly for ly in self._streamed_layers if ly > current_layer), None)
+        if nxt is None or nxt not in self._last_routes:
+            return
+        self.cache.prefetch_next_layer(nxt, self._last_routes[nxt])
 
     @property
     def stats(self):
@@ -328,6 +360,13 @@ class LumiStreamedSwitchMLP(nn.Module):
     def __call__(self, x, indices):
         idx_np = np.array(indices, dtype=np.int64)
         picked = np.unique(idx_np)
+        # Decode only: exactly one position. Record this layer's routes, then
+        # start warming the next streamed layer's last-seen experts BEFORE this
+        # layer's fetch/compute below, so the SSD read overlaps it. Prefill
+        # (multi-token) takes the wave path and does not use this hint.
+        if idx_np.ndim >= 1 and idx_np.shape[0] == 1:
+            self._store.record_routes(self._layer, picked)
+            self._store.prefetch_next_layer(self._layer)
         if len(picked) == 0:
             return mx.zeros((*indices.shape, x.shape[-1]), dtype=x.dtype)
 
@@ -384,6 +423,7 @@ def stream_experts_lumi(
     anchor_per_layer=1,
     unified_memory=False,
     wave_size=None,
+    next_layer_prefetch=None,
 ):
     """Stream routed experts using LUMI inclusive GPU/Host/SSD cache + overlapped wave prefill."""
     from mlx_lm.models.switch_layers import QuantizedSwitchLinear
@@ -397,6 +437,7 @@ def stream_experts_lumi(
         anchor_per_layer=anchor_per_layer,
         unified_memory=unified_memory,
         wave_size=wave_size,
+        next_layer_prefetch=next_layer_prefetch,
     )
     for i, layer in enumerate(model.model.layers):
         if layer is None or i not in layers:
@@ -421,6 +462,7 @@ def stream_experts(
     anchor_per_layer=1,
     unified_memory=False,
     wave_size=None,
+    next_layer_prefetch=None,
 ):
     """Stream the routed experts of `layers` (layer numbers this rank holds) from the shards under `path`.
     Call after the pipeline split and before evaluating the parameters, so the dropped experts are never read.
@@ -436,6 +478,7 @@ def stream_experts(
             anchor_per_layer=anchor_per_layer,
             unified_memory=unified_memory,
             wave_size=wave_size,
+            next_layer_prefetch=next_layer_prefetch,
         )
     from mlx_lm.models.switch_layers import QuantizedSwitchLinear
 

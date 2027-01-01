@@ -26,7 +26,8 @@ except ValueError:
     STREAM_GB_CAP = 20.0
 
 
-def load(path, stream="all", cache_gb=8.0, host_cache_gb=None, aligned_pack=None):
+def load(path, stream="all", cache_gb=8.0, host_cache_gb=None, aligned_pack=None,
+         next_layer_prefetch=None):
     """(model, tokenizer, store): the model with every MoE layer streaming (stream="all") or resident ("none")."""
     import mlx.core as mx
     from mlx_lm.utils import load_model, load_tokenizer
@@ -51,6 +52,7 @@ def load(path, stream="all", cache_gb=8.0, host_cache_gb=None, aligned_pack=None
             int(cache_gb * 2**30),
             host_cache_bytes=host_bytes,
             aligned_pack_dir=aligned_pack,
+            next_layer_prefetch=next_layer_prefetch,
         )
     # One mx.eval of ~47 GiB trips the Metal command-buffer watchdog on macOS; staged per-layer eval stays under it.
     for layer in model.model.layers:
@@ -114,6 +116,9 @@ def main(argv=None):
                    help="inclusive host RAM expert cache, GiB (enables LUMI GPU<=Host<=SSD + wave prefill)")
     p.add_argument("--aligned-pack", default=None,
                    help="path to a 4 KiB-aligned LUMI expert-row pack directory (lumi_index.json)")
+    p.add_argument("--next-layer-prefetch", action="store_true",
+                   help="warm the next streamed layer's last-seen experts in the Host tier while "
+                        "the current layer decodes (default off; OMARCHY_EXPERT_NEXT_LAYER_PREFETCH=1 also enables it)")
     p.add_argument("--prefill-step", type=int, default=None,
                    help="prompt chunk size; default 8 positions when streaming, library default otherwise")
     p.add_argument("--raw", action="store_true", help="send the prompt as is, without the chat template")
@@ -126,7 +131,8 @@ def main(argv=None):
 
     print(_provenance(), flush=True)
     t0 = time.perf_counter()
-    model, tokenizer, store = load(a.model, a.stream, a.stream_gb, a.host_cache_gb, a.aligned_pack)
+    model, tokenizer, store = load(a.model, a.stream, a.stream_gb, a.host_cache_gb, a.aligned_pack,
+                                   next_layer_prefetch=a.next_layer_prefetch or None)
     print(f"loaded in {time.perf_counter() - t0:.1f} s, active {mx.get_active_memory() / 2**30:.2f} GiB", flush=True)
     if a.seed is not None:
         mx.random.seed(a.seed)
