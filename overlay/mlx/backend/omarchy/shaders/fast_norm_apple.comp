@@ -15,7 +15,7 @@
 //     paths fill reg_x in element order, so the reduction is bit-identical,
 //   - cross-lane reduction = hardware subgroupSum (32 lanes per subgroup, 8
 //     subgroups per WG) + 1 second-level shared stage of WG/32 partials +
-//     subgroupSum again = 3 threadgroup barriers,
+//     subgroupSum again in each subgroup (one barrier, plus one on row reuse),
 //   - weight loaded once per output element (from registers if scalar),
 //   - width 4096 (G16S, omarchy::apple_norm_4096_allowed) keeps the same 256-thread tree with sixteen contiguous values per thread. That order is this
 //     kernel's own; it is not claimed to equal another backend's reduction order at that width.
@@ -241,16 +241,9 @@ void main() {
       s_partial[sub_id] = sub_partial;
     }
     barrier();
-    float total;
-    if (sub_id == 0u) {
-      float v = (lane < NSUB) ? s_partial[lane] : 0.0;
-      total = subgroupAdd(v);
-      if (lane == 0u) {
-        s_partial[0] = total;
-      }
-    }
-    barrier();
-    float mean_square = s_partial[0] / float(row_length);
+    // Each subgroup finishes the same tree; no shared total to publish.
+    float total = subgroupAdd(lane < NSUB ? s_partial[lane] : 0.0);
+    float mean_square = total / float(row_length);
     float norm = inversesqrt(mean_square + eps);
 
     uint obase = params.output_offset + row * row_length;

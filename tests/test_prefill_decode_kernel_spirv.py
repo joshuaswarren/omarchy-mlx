@@ -115,6 +115,19 @@ def test_resnorm_build_fits_what_the_route_checks(kernel, tmp_path):
     assert max(access) < bound_buffers(kernel)
 
 
+@pytest.mark.parametrize(
+    "kernel", ["FastRmsNormAppleBF16", "FastRmsNormAppleBF16WG128", "FastAddRmsNormAppleBF16"]
+)
+def test_apple_rmsnorm_barriers(kernel, tmp_path):
+    asm = assembly(kernel, tmp_path)
+    # The only barrier after the second reduction protects reuse on another row.
+    first, second, tail = asm.split("OpGroupNonUniformFAdd")
+    assert "OpControlBarrier" not in first
+    assert second.count("OpControlBarrier") == 1
+    assert tail.count("OpControlBarrier") == 1
+    assert "OpBranchConditional" in tail.split("OpControlBarrier")[0]
+
+
 def test_kslab_accumulators_are_read_and_written(tmp_path):
     """The encoder orders the slabs of a chain only because binding 5 is both read and written."""
     lanes, shared, access = compile_kernel("Exl3GemvMrKslabF32", tmp_path)
