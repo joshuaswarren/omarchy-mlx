@@ -1468,6 +1468,8 @@ omarchy_shader(gather_qmm_tile_affine_q4_coopmat16_v2_m64k32_radv_f16 shaders/ga
 omarchy_shader(gather_qmm_tile_affine_q4_coopmat16_v2_m128k32_radv_f16 shaders/gather_qmm_tile_affine_coopmat16_v2_radv.comp -DUSE_FP16=1 -DTILE_M=128)
 omarchy_shader(gather_qmm_tile_affine_coopmat8_f16 shaders/gather_qmm_tile_affine_coopmat8.comp -DUSE_FP16=1)
 omarchy_shader(gather_qmm_tile_affine_coopmat8_exp_f16 shaders/gather_qmm_tile_affine_coopmat8.comp -DUSE_FP16=1 -DEXPERT_ALIGNED=1)
+omarchy_shader(gather_qmm_tile_affine_coopmat8_bf16_as_f16 shaders/gather_qmm_tile_affine_coopmat8.comp -DUSE_BF16_AS_F16=1)
+omarchy_shader(gather_qmm_tile_affine_coopmat8_exp_bf16_as_f16 shaders/gather_qmm_tile_affine_coopmat8.comp -DUSE_BF16_AS_F16=1 -DEXPERT_ALIGNED=1)
 omarchy_shader(swiglu_f16 shaders/swiglu.comp -DUSE_FP16=1)
 omarchy_shader(swiglu_bf16 shaders/swiglu.comp -DUSE_BF16=1)
 omarchy_shader(silu_f16 shaders/swiglu.comp -DUSE_FP16=1 -DSILU_ONLY=1)

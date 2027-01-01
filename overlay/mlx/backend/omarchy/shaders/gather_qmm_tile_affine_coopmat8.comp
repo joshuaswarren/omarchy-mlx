@@ -22,7 +22,7 @@
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_EXT_shader_16bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
-#ifdef USE_FP16
+#if defined(USE_FP16) || defined(USE_BF16_AS_F16)
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #define ELEM_T float16_t
 #else
@@ -48,9 +48,15 @@ layout(set = 0, binding = 1, std430) readonly buffer Scales {
 layout(set = 0, binding = 2, std430) readonly buffer InputW {
   uint values[];
 } input_w;
+#ifdef USE_BF16_AS_F16
+layout(set = 0, binding = 3, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+#else
 layout(set = 0, binding = 3, std430) writeonly buffer Output {
   ELEM_T values[];
 } output_data;
+#endif
 layout(set = 0, binding = 4, std430) readonly buffer Biases {
   uint16_t values[];
 } biases;
@@ -113,6 +119,21 @@ float param_load(uint h) {
 #ifdef USE_FP16
 #define PACK2(v0, v1) packHalf2x16(vec2(v0, v1))
 #define STORE_ELEM(v) float16_t(v)
+#elif defined(USE_BF16_AS_F16)
+#define PACK2(v0, v1) packHalf2x16(vec2(v0, v1))
+#define STORE_ELEM(v) uint16_t(bf16_bits_safe(v))
+uint bf16_pair_to_f16(uint w) {
+  return packHalf2x16(vec2(
+      uintBitsToFloat((w & 0xffffu) << 16u),
+      uintBitsToFloat(w & 0xffff0000u)));
+}
+uvec4 bf16_uvec4_to_f16(uvec4 v) {
+  return uvec4(
+      bf16_pair_to_f16(v.x),
+      bf16_pair_to_f16(v.y),
+      bf16_pair_to_f16(v.z),
+      bf16_pair_to_f16(v.w));
+}
 #else
 #define PACK2(v0, v1) (bf16_bits_fast(v0) | (bf16_bits_fast(v1) << 16u))
 #define STORE_ELEM(v) bfloat16_t(uintBitsToFloat(bf16_bits_safe(v) << 16u))
@@ -166,6 +187,15 @@ shared uint sRhs[TM];             // 32 expert indices (128 B)
     subgroupBarrier();                                                                    \
   } while (false)
 
+#ifdef USE_BF16_AS_F16
+#define DRAIN_QUAD(A0, A1, A2, A3, MOFF)                                                  \
+  do {                                                                                    \
+    DRAIN_TAIL_BLOCK(A0, MOFF, 0u);                                                       \
+    DRAIN_TAIL_BLOCK(A1, MOFF, 8u);                                                       \
+    DRAIN_TAIL_BLOCK(A2, MOFF, 16u);                                                      \
+    DRAIN_TAIL_BLOCK(A3, MOFF, 24u);                                                      \
+  } while (false)
+#else
 #define DRAIN_QUAD(A0, A1, A2, A3, MOFF)                                                  \
   do {                                                                                    \
     if ((MOFF) + 8u <= run_len) {                                                         \
@@ -189,6 +219,7 @@ shared uint sRhs[TM];             // 32 expert indices (128 B)
       DRAIN_TAIL_BLOCK(A3, MOFF, 24u);                                                    \
     }                                                                                     \
   } while (false)
+#endif
 
 #ifdef EXPERT_ALIGNED
 // One block of up to TM sorted rows of a single expert starting at r0.
@@ -287,7 +318,12 @@ void main() {
 
     for (uint k0 = 0u; k0 < K; k0 += TK) {
       if (x_row < run_len) {
+#ifdef USE_BF16_AS_F16
+        sX[x_row * LDV + x_kv] = bf16_uvec4_to_f16(
+            input_x.values[x_vec_base + x_lhs_off + (k0 >> 3u) + x_kv]);
+#else
         sX[x_row * LDV + x_kv] = input_x.values[x_vec_base + x_lhs_off + (k0 >> 3u) + x_kv];
+#endif
       } else if (x_row < (n_m << 3u)) {
         sX[x_row * LDV + x_kv] = uvec4(0u);
       }
