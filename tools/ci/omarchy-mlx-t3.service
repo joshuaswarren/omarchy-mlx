@@ -1,19 +1,34 @@
+# Trusted CI host only (the one running darkhorse-t3.service). One-time
+# setup, in order:
+#   git clone https://github.com/joshuaswarren/omarchy-mlx.git ~/src/omarchy-mlx-ci
+#   cp scripts/ci/darkhorse_build.py scripts/ci/darkhorse-worker.sh \
+#      ~/.local/lib/omarchy-mlx-ci/          # provisioned copy, no checkout needed there
+#   printf 'DARKHORSE_T3_PROJECT=<the omarchy-mlx workspace project id>\n' \
+#     > ~/.config/omarchy-mlx-t3.env
+#   cp tools/ci/omarchy-mlx-t3.service tools/ci/omarchy-mlx-t3.timer \
+#      ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now omarchy-mlx-t3.timer
+# gh must be logged in with Actions write to this repo: every run lands its
+# receipt as a darkhorse-ci-receipt workflow dispatch. The state file marks
+# the last attempted SHA, so a bad build cannot loop; the next main commit
+# retries naturally.
 [Unit]
-Description=Compile new omarchy-mlx main revisions on the Darkhorse T3 build pool
+Description=Build trusted omarchy-mlx main on the Darkhorse T3 pool and land the receipt
+After=network-online.target darkhorse-t3.service
 
 [Service]
 Type=oneshot
-# The CI host provisions this directory with scripts/ci/darkhorse* and a
-# Python environment containing Darkhorse Crew. No GitHub token is needed.
-ExecStart=%h/.local/lib/omarchy-mlx-ci/bin/python %h/.local/lib/omarchy-mlx-ci/darkhorse_build.py --main
-Environment=PATH=%h/.local/lib/omarchy-mlx-ci/bin:/usr/bin:/bin
-Environment=GIT_TERMINAL_PROMPT=0 PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
-StateDirectory=omarchy-mlx-ci
-Environment=HOME=%S/omarchy-mlx-ci XDG_DATA_HOME=%S/omarchy-mlx-ci
-ProtectHome=tmpfs
-BindReadOnlyPaths=%h/.local/lib/omarchy-mlx-ci
-BindPaths=%S/omarchy-mlx-ci
-PrivateTmp=yes
-NoNewPrivileges=yes
-TimeoutStartSec=30min
-Nice=10
+WorkingDirectory=%h/src/omarchy-mlx-ci
+EnvironmentFile=%h/.config/omarchy-mlx-t3.env
+Environment=PYTHONPATH=%h/src/darkhorse
+Environment=T3_MCP_TOKEN_FILE=%h/.config/darkhorse/t3-mcp-token
+Environment=DARKHORSE_CI_STATE=%h/.local/state/omarchy-mlx-ci/main.sha
+Environment=DARKHORSE_CI_RECEIPTS=%h/.local/state/omarchy-mlx-ci/receipts
+Environment=DARKHORSE_CI_TIMEOUT=1500
+Environment=GIT_TERMINAL_PROMPT=0
+ExecStartPre=/usr/bin/mkdir -p %h/.local/state/omarchy-mlx-ci/receipts
+ExecStart=%h/src/darkhorse/.venv/bin/python -u %h/.local/lib/omarchy-mlx-ci/darkhorse_build.py
+TimeoutStartSec=1800
+UMask=0077
+SyslogIdentifier=omarchy-mlx-t3

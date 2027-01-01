@@ -1,5 +1,5 @@
 [Unit]
-Description=Check for new omarchy-mlx build revisions
+Description=Check the Darkhorse T3 pool for new omarchy-mlx build revisions
 
 [Timer]
 OnStartupSec=2min

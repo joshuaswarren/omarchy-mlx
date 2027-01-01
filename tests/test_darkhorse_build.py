@@ -1,76 +1,193 @@
-"""No external worker, build, or GitHub access needed for the routing checks."""
+"""No worker, build, GitHub access or Darkhorse install needed for the routing checks."""
+import contextlib
 import importlib.util
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-CI = Path(__file__).resolve().parents[1] / 'scripts' / 'ci'
-POOLS = CI / 'darkhorse-pools.json'
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from scripts.ci import darkhorse_build as build_module
+
 SHA = 'a' * 40
+OTHER = 'b' * 40
+REMOTE = f'https://github.com/{build_module.REPO}.git'
+
+
+def stub_picker(recorded):
+    """Stands in for pool_picker.PoolPicker and records what it was given."""
+
+    class Picker:
+        def __init__(self, candidates):
+            recorded['candidates'] = list(candidates)
+
+        def choose(self, assignment, *, route):
+            recorded['assignment'] = dict(assignment)
+            recorded['route'] = route
+            return {'id': 'stub-pick', 'tiers': assignment['tier']} if recorded['candidates'] else None
+
+    return Picker
+
+
+def fixture_origin(tmp):
+    """A local main whose tip SHA the offline fetch can advertise."""
+    origin = Path(tmp) / 'origin'
+    subprocess.run(['git', 'init', '-q', '-b', 'main', origin], check=True)
+    git = ['git', '-C', origin]
+    subprocess.run([*git, 'config', 'user.email', 'ci@example.invalid'], check=True)
+    subprocess.run([*git, 'config', 'user.name', 'ci'], check=True)
+    subprocess.run([*git, 'config', 'uploadpack.allowReachableSHA1InWant', 'true'], check=True)
+    (origin / 'README.md').write_text('fixture\n')
+    subprocess.run([*git, 'add', 'README.md'], check=True)
+    subprocess.run([*git, 'commit', '-qm', 'initial'], check=True)
+    head = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+    return origin, head
 
 
 class DarkhorseBuild(unittest.TestCase):
-    def test_worker_pool_only(self):
-        pool, = json.loads(POOLS.read_text())['pools']
-        self.assertEqual(pool['tiers'], ['T3'])
-        self.assertEqual(pool['route'], 'worker')
-        self.assertEqual(pool['provider'], 'local')
-        self.assertEqual(pool['runner'], 'omp')
-        self.assertEqual(pool['max_concurrency'], 1)
-
-    def test_wrong_revision_is_never_accepted(self):
-        with tempfile.TemporaryDirectory() as run:
-            proc = subprocess.run(
-                ['bash', CI / 'darkhorse-worker.sh', SHA, run],
-                check=False, input=f'crew: build joshuaswarren/omarchy-mlx {"b" * 40} tier=T3\n',
-                text=True, capture_output=True, timeout=5)
-            self.assertNotEqual(proc.returncode, 0)
-            self.assertEqual(proc.stdout, '')
-            self.assertFalse((Path(run) / 'build.log').exists())
+    def test_select_pool_keeps_only_local_unmetered_t3(self):
+        pools = [
+            {'id': 'cloud-metered', 'runner': 't3', 'metered': True,
+             'endpoint': 'http://127.0.0.1/mcp'},
+            {'id': 'no-endpoint', 'runner': 't3', 'metered': False},
+            {'id': 'omp-worker', 'runner': 'omp', 'metered': False,
+             'endpoint': 'http://127.0.0.1/mcp'},
+            {'id': 'mlx-t3', 'runner': 't3', 'metered': False,
+             'endpoint': 'http://127.0.0.1/mcp'},
+        ]
+        recorded = {}
+        self.assertEqual(build_module.select_pool(pools, stub_picker(recorded))['id'], 'stub-pick')
+        self.assertEqual([p['id'] for p in recorded['candidates']], ['mlx-t3'])
+        # A fixed build command is scoped work: tier T1, worker route.
+        self.assertEqual(recorded['assignment']['tier'], 'T1')
+        self.assertEqual(recorded['route'], 'worker')
+        with self.assertRaises(SystemExit):
+            build_module.select_pool(pools[:3], stub_picker({}))
 
     @unittest.skipUnless(importlib.util.find_spec('darkhorse'), 'requires Darkhorse Crew')
-    def test_timer_fetches_main_and_skips_only_successful_heads(self):
-        from scripts.ci.darkhorse_build import REPO, upstream
+    def test_select_pool_uses_the_crew_picker(self):
+        from darkhorse.packs.crew import pool_picker
+        pool = build_module.select_pool([
+            {'id': 'mlx-t3', 'runner': 't3', 'provider': 'pi', 'model': 'default',
+             'family': 'pi', 'tiers': ['T1', 'T2', 'T3'], 'max_concurrency': 4,
+             'metered': False, 'endpoint': 'http://127.0.0.1/mcp'},
+        ], pool_picker.PoolPicker)
+        self.assertEqual(pool['id'], 'mlx-t3')
 
+    def test_prepare_binds_one_fixed_command_to_the_pinned_tree(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp)
-            origin = run / 'origin'
-            subprocess.run(['git', 'init', '-q', '-b', 'main', origin], check=True)
-            git = ['git', '-C', origin]
-            subprocess.run([*git, 'commit', '--allow-empty', '-qm', 'initial'], check=True)
-            head = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True)
-            last_pass = run / 'last-pass'
-            last_pass.write_text(SHA)
-            # Exercise real ls-remote and a shallow clone without network access.
+            origin, head = fixture_origin(run)
+            # prepare() fetches and archives from its working directory, the
+            # way the unit's WorkingDirectory clone does; keep that scratch
+            # repo inside the test tree.
+            work = run / 'workrepo'
+            subprocess.run(['git', 'init', '-q', work], check=True)
             with patch.dict(os.environ, {
                 'GIT_CONFIG_COUNT': '1',
                 'GIT_CONFIG_KEY_0': f'url.{origin.as_uri()}.insteadOf',
-                'GIT_CONFIG_VALUE_0': f'https://github.com/{REPO}.git',
+                'GIT_CONFIG_VALUE_0': REMOTE,
                 'GIT_ALLOW_PROTOCOL': 'file',
-            }):
-                checkout = upstream(run, last_pass)
-                self.assertEqual(subprocess.check_output(
-                    ['git', '-C', checkout, 'rev-parse', 'HEAD'], text=True), head)
-                self.assertEqual(last_pass.read_text(), SHA)
-                last_pass.write_text(head)
-                self.assertIsNone(upstream(run, last_pass))
+            }), contextlib.chdir(work):
+                message = build_module.prepare(run, head)
+            # The extracted tree holds the pinned commit, the worker script is
+            # copied beside it, and the prompt is one fixed command whose only
+            # success path writes the commit into ../passed.
+            self.assertTrue((run / 'src' / 'README.md').is_file())
+            self.assertTrue((run / 'build.sh').is_file())
+            self.assertTrue(message.startswith(
+                'Run exactly this CI command once, without edits, retries, or other actions.'))
+            command = message.splitlines()[1]
+            self.assertIn(head, command)
+            self.assertIn(f'echo {head} >../passed', command)
+            self.assertNotIn('git ', command)
 
-    @unittest.skipUnless(importlib.util.find_spec('darkhorse'), 'requires Darkhorse Crew')
-    def test_picker_fails_closed(self):
-        from scripts.ci.darkhorse_build import pick
-
-        self.assertEqual(pick(POOLS, SHA)['id'], 'mlx-build-t3')
+    def test_verify_demands_the_marker_and_nonempty_outputs(self):
         with tempfile.TemporaryDirectory() as tmp:
-            config = Path(tmp) / 'pools.json'
-            for override in ({'tiers': ['T2']}, {'policy_tags': ['main_only']},
-                             {'route': 'reasoner'}, {'runner': 'pane'}):
-                with self.subTest(override=override):
-                    data = json.loads(POOLS.read_text())
-                    data['pools'][0].update(override)
-                    config.write_text(json.dumps(data))
-                    with self.assertRaises(RuntimeError):
-                        pick(config, SHA)
+            run = Path(tmp)
+            (run / 'passed').write_text(OTHER + '\n')
+            with self.assertRaisesRegex(RuntimeError, 'missing or mismatched'):
+                build_module.verify(run, SHA)
+            (run / 'passed').write_text(SHA + '\n')
+            (run / 'src' / build_module.OUTPUTS[0]).parent.mkdir(parents=True)
+            (run / 'src' / build_module.OUTPUTS[0]).write_bytes(b'')
+            with self.assertRaisesRegex(RuntimeError, 'empty build output'):
+                build_module.verify(run, SHA)
+            for name in build_module.OUTPUTS:
+                path = run / 'src' / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'omarchy\n')
+            hashes = build_module.verify(run, SHA)
+            self.assertEqual(sorted(hashes), sorted(build_module.OUTPUTS))
+            for digest in hashes.values():
+                self.assertRegex(digest, '[0-9a-f]{64}')
+
+    def test_receipt_pins_the_run_and_truncates_the_log(self):
+        record = build_module.receipt('mlx-t3', 'mlx-ci-w', SHA, {'out': 'd' * 64}, None, 'x' * 9000)
+        self.assertEqual(record['runner'], 't3')
+        self.assertEqual(record['outcome'], 'PASS')
+        self.assertEqual(record['error'], '')
+        self.assertEqual(len(record['log_tail']), build_module.LOG_TAIL_CHARS)
+        failed = build_module.receipt('mlx-t3', 'mlx-ci-w', SHA, {}, 'RuntimeError: x', '')
+        self.assertEqual(failed['outcome'], 'FAIL')
+        self.assertEqual(failed['error'], 'RuntimeError: x')
+
+    def test_land_dispatches_only_the_public_fields(self):
+        record = build_module.receipt('mlx-t3', 'mlx-ci-worker-id', SHA,
+                                      {'out': 'd' * 64}, None, 'build log tail')
+        with patch.object(build_module.subprocess, 'run') as run:
+            build_module.land(record)
+        argv = run.call_args.args[0]
+        self.assertEqual(argv[:4], ['gh', 'workflow', 'run', build_module.RECEIPT_WORKFLOW])
+        self.assertIn('--repo', argv)
+        self.assertEqual(argv[argv.index('--repo') + 1], build_module.REPO)
+        self.assertEqual(argv[argv.index('--ref') + 1], 'main')
+        inputs = dict(pair.split('=', 1) for pair in argv if pair.startswith(('sha=', 'outcome=', 'outputs=')))
+        self.assertEqual(inputs['sha'], SHA)
+        self.assertEqual(inputs['outcome'], 'PASS')
+        # The worker id and the log tail never leave the host.
+        self.assertNotIn('worker', json.dumps(inputs))
+        self.assertNotIn('build log tail', json.dumps(inputs))
+
+    def test_worker_never_writes_the_marker_when_a_gate_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            src = run / 'src'
+            (src / 'scripts').mkdir(parents=True)
+            (src / 'scripts' / 'prepare-mlx.sh').write_text('#!/bin/bash\nexit 3\n')
+            proc = subprocess.run(['bash', build_module.BUILD], cwd=src,
+                                  check=False, capture_output=True, timeout=60)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse((run / 'passed').exists())
+
+    def test_state_file_skips_the_attempted_head(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            origin, head = fixture_origin(run)
+            state = run / 'state'
+            state.write_text(head + '\n')
+            with patch.dict(os.environ, {
+                'GIT_CONFIG_COUNT': '1',
+                'GIT_CONFIG_KEY_0': f'url.{origin.as_uri()}.insteadOf',
+                'GIT_CONFIG_VALUE_0': REMOTE,
+                'GIT_ALLOW_PROTOCOL': 'file',
+                'DARKHORSE_CI_STATE': str(state),
+            }), patch.object(build_module, 'build') as build:
+                self.assertIsNone(build_module.main())
+                build.assert_not_called()
+                # A new head builds exactly once and records the attempt.
+                subprocess.run(['git', '-C', origin, 'commit', '--allow-empty', '-qm', 'next'], check=True)
+                nxt = subprocess.check_output(['git', '-C', origin, 'rev-parse', 'HEAD'], text=True).strip()
+                build_module.main()
+                build.assert_called_once_with(nxt)
+                self.assertEqual(state.read_text().strip(), nxt)
+
+
+if __name__ == '__main__':
+    unittest.main()
