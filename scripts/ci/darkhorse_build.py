@@ -33,7 +33,6 @@ and DARKHORSE_CI_POLL is the time between two looks at the worker (default 30).
 """
 
 import asyncio
-import contextlib
 import fcntl
 import hashlib
 import json
@@ -42,8 +41,8 @@ import re
 import shlex
 import shutil
 import subprocess
-import sys
 import tempfile
+import threading
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -172,31 +171,33 @@ async def dispatch(pool, project, sha, message, directory):
         'thread': f"t3 {pool['endpoint']} {project}",
     }
     print(f'commit={sha} runner=t3 pool={pool["id"]} worker={worker["id"]}', flush=True)
-    # One deadline covers the whole run. A return of send does not mean that
-    # the worker is done: its own wait can end first ('delivered (working)',
-    # 'awaiting approval'), and it can also miss the end of a run that passed.
-    # Only probe's 'idle' counts, so a passed build cannot land as FAIL and a
-    # live worker keeps its build directory.
+    # One deadline covers the whole run. Only probe's 'idle' and the marker
+    # say the worker is done; send's return and its wait say nothing.
     loop = asyncio.get_running_loop()
     limit = seconds_from_env('DARKHORSE_CI_TIMEOUT', DEFAULT_TIMEOUT_S)
     poll = seconds_from_env('DARKHORSE_CI_POLL', DEFAULT_POLL_S)
     deadline = loop.time() + limit
-    # Poll the marker concurrently with send's own wait. The wait is a
-    # long-poll whose thread cannot be interrupted early, and against a
-    # provider that never settles the run it holds for its full bound
-    # (darkhorse#2983) - verifying only after it ends left the 2027-01-01
-    # 21daf468 run's built outputs exposed to this host's ephemeral-tmp
-    # policy for half an hour, and verify failed on a vanished tree.
-    send_task = asyncio.create_task(adapter.send(
-        worker, message, model_selection=f"{pool['provider']}/{pool['model']}",
-        runtime_mode=pool.get('runtimeMode'), auto_approve=pool.get('autoApprove')))
+    # Run send in a daemon thread and poll the marker concurrently. send's
+    # wait is a long-poll whose thread cannot be interrupted (darkhorse#2983):
+    # a task in the default executor would be joined by asyncio.run before
+    # dispatch returns, and on the 2027-01-01 21daf468 runs that delayed
+    # verify minutes past the marker - long enough for this host's ephemeral
+    # cleanup to delete the freshly built outputs and fail the run. The
+    # marker is the acceptance contract: verify runs as soon as it exists,
+    # the daemon thread is abandoned at interpreter exit, and probe keeps
+    # working concurrently (the adapter registers the thread before its wait,
+    # and each MCP call opens its own connection).
+    def run_send():
+        try:
+            asyncio.run(adapter.send(worker, message,
+                                     model_selection=f"{pool['provider']}/{pool['model']}",
+                                     runtime_mode=pool.get('runtimeMode'),
+                                     auto_approve=pool.get('autoApprove')))
+        except BaseException as error:  # noqa: BLE001 — the wait must not take the run down
+            print(f'send ended: {type(error).__name__}: {error}', flush=True)
+    threading.Thread(target=run_send, daemon=True, name='mlx-ci-send').start()
     try:
         while not (directory / 'passed').is_file():
-            if send_task.done():
-                try:
-                    send_task.result()  # re-raises the send's own failure
-                except TimeoutError:
-                    pass  # the send's wait cap: judge via the probe below
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise RuntimeError('the deadline passed before the T3 worker finished')
@@ -209,16 +210,8 @@ async def dispatch(pool, project, sha, message, directory):
             if state == 'idle':
                 break
     except BaseException:
-        send_task.cancel()
         await adapter.stop(worker)
         raise
-    if not send_task.done():
-        send_task.cancel()
-        # consume the cancelled send's exception so shutdown stays quiet
-        send_task.add_done_callback(lambda task: task.cancelled() or task.exception())
-    else:
-        with contextlib.suppress(BaseException):
-            send_task.result()
     return worker['id']
 
 
@@ -271,18 +264,6 @@ def build(sha, pool=None):
         if failure:
             raise failure_exc
         print(f'PASS {sha}')
-        # The send task's long-poll thread still runs in the default executor;
-        # asyncio.run joins it before returning (up to its full wait bound), and
-        # a join this long would hold the next timer run's flock for nothing.
-        # The receipt and the workflow dispatch are landed: leave now and let
-        # the host's ephemeral-tmp policy collect the tmpdir.
-        sys.stdout.flush()
-        hard_exit(0)
-
-
-def hard_exit(code):
-    """Skips interpreter teardown; patchable so tests can survive the PASS exit."""
-    os._exit(code)
 
 
 def main():
