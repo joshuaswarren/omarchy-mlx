@@ -274,6 +274,16 @@ surviving suffix and consumes other iterables in bounded chunks. Skipped
 blocks advance the ring counters without writing spans. Full-attention
 layers keep the complete stream.
 
+## Speculative cache ownership
+
+MLX-LM keeps the target and draft segments of a caller's cache in sync
+when a layer switches to affine storage. Verification advances one input
+at a time across a pending conversion. A rejection or an interrupted
+iterator drops uncommitted rows. A draft ring saves at most one copy
+of each live row at risk of overwrite, excluding any fixed prefix.
+A verified target can trim the rejected suffix when its window is
+contiguous. Recurrent state requires restoration and replay.
+
 ## Failure rules
 
 - An ANE-ineligible region stays on Vulkan.
