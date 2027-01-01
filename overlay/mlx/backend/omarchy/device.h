@@ -1875,18 +1875,6 @@ inline bool qmm_multi_3w_r2s19_default_part(
 // MULTI_3W code path and in-slot per-column reduction tree as the
 // R2S8W2Fast3w base, so results are 0-ULP bit-identical; halves
 // per-lane register state and doubles the WG grid (16 -> 8 cols/WG).
-// Vec4 bf16->f32 cast twin (cast_vec.comp): 0-ULP bit-identical to
-// CastBF16F32 (pure bit-shift widening, preserved element order).
-// Default on; MLX_OMARCHY_CAST_V4=0 disables. Admitted on the M2 Max
-// (G14C, Honeykrisp/AGX): 5-pair interleaved ABBA on Qwen3.8-2B-4bit,
-// +1.46% decode (102.42 -> 103.91 tok/s median), identical greedy ids
-// sha 78bee077563e2985 on all 10 legs
-// (receipts/2027-01-01-w82-ab-cast-bf16f32-v4/). Pure.
-inline bool cast_bf16_f32_v4_default_part() {
-  const char* env = omarchy::env_str("MLX_OMARCHY_CAST_V4");
-  return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
-}
-
 // G14C-stream probe: env MLX_OMARCHY_MULTI_3W_R1S8=1 only, never on by
 // default. Pure.
 inline bool qmm_multi_3w_r1s8_default_part(

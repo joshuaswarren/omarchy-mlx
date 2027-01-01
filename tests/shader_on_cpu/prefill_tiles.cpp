@@ -61,6 +61,11 @@ const char* env_str(const char* name) {
   const auto at = environment.find(name);
   return at == environment.end() ? nullptr : at->second.c_str();
 }
+// Same gate as env.h's: default on, MLX_OMARCHY_CAST_V4=0 disables.
+bool cast_bf16_f32_v4_default_part() {
+  const char* env = env_str("MLX_OMARCHY_CAST_V4");
+  return env == nullptr || env[0] == '\0' || !(env[0] == '0' && env[1] == '\0');
+}
 uint32_t compute_dispatch_group_count(uint32_t) {
   return 1;
 }
