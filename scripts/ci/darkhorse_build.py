@@ -1,106 +1,257 @@
 #!/usr/bin/env python3
-"""Run from a trusted checkout on a Linux CI host with Darkhorse Crew installed.
+"""Build trusted omarchy-mlx main through the Darkhorse T3 pool, never in a PR job.
 
-    python3 scripts/ci/darkhorse_build.py
+Run on the trusted CI host only (the one running darkhorse-t3.service), from a
+clone of this repository:
 
-Uses a T3 scheduling tier, not a T3 Code agent. The worker builds the committed
-HEAD in a fresh directory. The systemd timer uses --main to build new upstream
-heads only. No PR text, remote commands or model calls.
+    git clone https://github.com/joshuaswarren/omarchy-mlx.git ~/src/omarchy-mlx-ci
+    DARKHORSE_T3_PROJECT=<project id> python3 scripts/ci/darkhorse_build.py
+
+The dispatcher fetches the pinned main commit from GitHub, hands the Darkhorse
+T3 pool one fixed command (scripts/ci/darkhorse-worker.sh), and verifies the
+completion marker and the build output hashes itself: the worker's word is
+never the acceptance. The pool comes from the host's Darkhorse Crew pools.json: a T3 Code runner
+(runner=t3) that is unmetered and names an endpoint, at the T1 scheduling tier
+for a fixed build command (scoped work; T3 is the planning/hard reasoning
+tier). A cloud coder cannot reach the dispatcher's build directory, so without
+DARKHORSE_T3_POOL the pick narrows to the launcher's own local coder
+(provider opencode); set DARKHORSE_T3_POOL to a pool id to pin the one pool
+whose threads are known to execute on this host.
+
+Exit nonzero on dispatch, build, test or receipt failure.
+
+Every run lands its receipt twice: a JSON copy under DARKHORSE_CI_RECEIPTS when
+that directory is set, and a darkhorse-ci-receipt workflow dispatch that pins
+the commit, the outcome and the output hashes, and sets the ci/darkhorse-t3
+commit status on the built commit. The recurring unit is
+tools/ci/omarchy-mlx-t3.timer; see its comments for setup.
+
+DARKHORSE_CI_STATE records the last attempted SHA so a bad build cannot loop;
+run without it for a manual retry. DARKHORSE_CI_TIMEOUT bounds one dispatch in
+seconds (default 1500, the budget the backend compile gate is measured to fit
+in; the systemd unit keeps its own TimeoutStartSec above it).
 """
-import argparse
+
 import asyncio
 import fcntl
+import hashlib
+import json
+import os
+import re
 import shlex
+import shutil
 import subprocess
 import tempfile
-import time
-from contextlib import chdir
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
-from darkhorse.packs.crew import dispatch, pool_picker, pools, registry
-from darkhorse.packs.crew.adapters.omp import OmpWorkerAdapter
-
-HERE = Path(__file__).resolve().parent
 REPO = 'joshuaswarren/omarchy-mlx'
+REPO_URL = f'https://github.com/{REPO}.git'
+RECEIPT_WORKFLOW = 'darkhorse-ci-receipt.yml'
+LOG_TAIL_CHARS = 4000
+DEFAULT_TIMEOUT_S = 1500.0
+BUILD = Path(__file__).with_name('darkhorse-worker.sh')
+OUTPUTS = (
+    '.work/build/overlay/tests/omarchy/omarchy_m2v_route_tests',
+    '.work/build/overlay/tests/omarchy/sparse_format/sparse_format_names.inc',
+    '.work/build/overlay/mlx/backend/omarchy/shaders/kernel_names.h',
+    '.work/build/overlay/mlx/backend/omarchy/shaders/translation_version.h',
+)
 
 
-def pick(config, sha):
-    request = {'repo': REPO, 'sha': sha, 'tier': 'T3', 'actor': 'worker'}
-    rejected = {}
-    pool = pool_picker.PoolPicker(pools.load(config)).choose(
-        request, route='worker', rejections=rejected)
-    if not pool or pool['runner'] != 'omp' or pool['provider'] != 'local':
-        raise RuntimeError(f'No eligible local T3 build pool: {rejected}')
+def main_revision():
+    # Only the official main branch is trusted to run on the build host.
+    line = subprocess.check_output(['git', 'ls-remote', '--exit-code', REPO_URL, 'refs/heads/main'], text=True)
+    sha, ref = line.split()
+    if ref != 'refs/heads/main' or not re.fullmatch('[0-9a-f]{40}', sha):
+        raise RuntimeError('unexpected main ref')
+    return sha
+
+
+def select_pool(configured, picker, pool_id=None):
+    candidates = [p for p in configured
+                  if p['runner'] == 't3' and p.get('endpoint') and not p['metered']]
+    # T3 Code is the runner. The independent workload tier for a fixed
+    # build command is T1 (scoped work), not T3 (planning/hard reasoning).
+    # The picked pool's threads must execute on this host: a cloud coder runs
+    # the command in its own sandbox and the dispatcher's marker never appears.
+    # Without a pin, the only documented host-side coder is the launcher's
+    # own (provider opencode).
+    if pool_id:
+        candidates = [p for p in candidates if p['id'] == pool_id]
+    else:
+        candidates = [p for p in candidates if p['provider'] == 'opencode']
+    pool = picker(candidates).choose({'tier': 'T1'}, route='worker')
+    if not pool:
+        raise SystemExit('No eligible unmetered Darkhorse T3 pool')
     return pool
 
 
-async def build(pool, sha, run):
-    worker = pool['id']
-    command = shlex.join(['bash', str(HERE / 'darkhorse-worker.sh'), sha, str(run)])
-    # Keep this single-job roster separate from interactive crew assignments.
-    adapter = OmpWorkerAdapter()
-    crew = registry.Registry(run / 'workers.json', roster=run / 'kinds.json',
-                             adapters={'omp': adapter})
-    crew.register(worker, pool['runner'], cmd=command, repos=[REPO])
-    crew.open(worker, assignment=f'A{time.time_ns()}')
-    message = f'build {REPO} {sha} tier=T3'
-    print(f'{message} pool={worker}', flush=True)
-    try:
-        reply = await dispatch.dispatch(crew, worker, message)
-        if reply != f'accepted {sha}':
-            raise RuntimeError(f'Build not accepted: {reply!r}')
-        while await adapter.probe(crew.get(worker)) != 'gone':
-            await asyncio.sleep(1)
-        marker = run / 'passed'
-        if not marker.is_file() or marker.read_text().strip() != sha:
-            raise RuntimeError(f'Build failed for {sha}')
-    finally:
-        await crew.close()
-        if (run / 'build.log').exists():
-            print((run / 'build.log').read_text(errors='replace'), flush=True)
-    print(f'PASS {message} pool={worker}')
+def prepare(directory, sha):
+    # Never switch the project's checkout or mix source files with CI receipts.
+    # The fetch lands the pinned commit in the working clone's object store
+    # without moving any branch.
+    source = directory / 'src'
+    source.mkdir()
+    subprocess.run(['git', 'fetch', '--no-write-fetch-head', '--no-tags',
+                    '--no-recurse-submodules', REPO_URL, sha], check=True)
+    with tempfile.TemporaryFile() as archive:
+        subprocess.run(['git', 'archive', sha], stdout=archive, check=True)
+        archive.seek(0)
+        subprocess.run(['tar', '-xf', '-', '-C', source], stdin=archive, check=True)
+    shutil.copyfile(BUILD, directory / 'build.sh')
+    command = f'cd {shlex.quote(str(source))} && bash ../build.sh >../build.log 2>&1 && echo {sha} >../passed'
+    return f'Run exactly this CI command once, without edits, retries, or other actions. Report its exit code.\n{command}'
 
 
-def upstream(run, last_pass):
-    # Only the official main branch is trusted to run on the build host.
-    url = f'https://github.com/{REPO}.git'
-    head = subprocess.check_output(
-        ['git', 'ls-remote', '--exit-code', url, 'refs/heads/main'], text=True
-    ).split()[0]
-    if last_pass.is_file() and last_pass.read_text().strip() == head:
+def verify(directory, sha):
+    if (directory / 'passed').read_text().strip() != sha:
+        raise RuntimeError('missing or mismatched CI completion')
+    hashes = {}
+    for name in OUTPUTS:
+        data = (directory / 'src' / name).read_bytes()
+        if not data:
+            raise RuntimeError(f'empty build output: {name}')
+        digest = hashlib.sha256(data).hexdigest()
+        hashes[name] = digest
+        print(digest, name)
+    return hashes
+
+
+def receipt(pool_id, worker_id, sha, outputs, failure, log_tail):
+    return {
+        'sha': sha,
+        'runner': 't3',
+        'pool': pool_id,
+        'worker': worker_id,
+        'finished': datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ'),
+        'outcome': 'FAIL' if failure else 'PASS',
+        'error': failure or '',
+        'outputs': outputs,
+        'log_tail': (log_tail or '')[-LOG_TAIL_CHARS:],
+    }
+
+
+def save_receipt(receipt):
+    directory = os.environ.get('DARKHORSE_CI_RECEIPTS', '')
+    if not directory:
         return None
-    checkout = run / 'upstream.git'
-    subprocess.run(['git', 'clone', '--bare', '--depth=1', '--no-tags',
-                    '--branch=main', url, checkout], check=True)
-    # Do not report a different commit if the branch moved during the clone.
-    actual = subprocess.check_output(['git', '-C', checkout, 'rev-parse', 'HEAD'], text=True)
-    if actual.strip() != head:
-        raise RuntimeError('main moved during checkout; retry on the next trigger')
-    return checkout
+    path = Path(directory) / f"{receipt['finished']}-{receipt['sha'][:12]}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(receipt, indent=2) + '\n')
+    return path
+
+
+def land(receipt):
+    """Dispatch the receipt workflow so the run lands on GitHub without a manual step.
+
+    Only the commit, the outcome and the output hashes leave the host:
+    the workflow log and its artifacts are public, and a log tail, worker or
+    pool id says which machine and account built main. DARKHORSE_CI_RECEIPTS
+    keeps the full receipt.
+    """
+    subprocess.run([
+        'gh', 'workflow', 'run', RECEIPT_WORKFLOW, '--repo', REPO, '--ref', 'main',
+        '-f', f"sha={receipt['sha']}",
+        '-f', f"outcome={receipt['outcome']}",
+        '-f', f"outputs={json.dumps(receipt['outputs'], sort_keys=True)}",
+    ], check=True)
+
+
+async def dispatch(pool, project, sha, message):
+    from darkhorse.packs.crew.adapters.t3 import T3WorkerAdapter
+
+    adapter = T3WorkerAdapter()
+    worker = {
+        'id': f'mlx-ci-{sha[:12]}-{uuid.uuid4().hex[:12]}',
+        'thread': f"t3 {pool['endpoint']} {project}",
+    }
+    print(f'commit={sha} runner=t3 pool={pool["id"]} worker={worker["id"]}', flush=True)
+    try:
+        # A T3 worker spends time on session boot before the one command; a
+        # hung worker is stopped by the same deadline (the state file keeps a
+        # bad build from looping either way).
+        try:
+            limit = float(os.environ.get('DARKHORSE_CI_TIMEOUT', '') or DEFAULT_TIMEOUT_S)
+        except ValueError:
+            limit = DEFAULT_TIMEOUT_S
+        async with asyncio.timeout(limit):
+            await adapter.send(worker, message, model_selection=f"{pool['provider']}/{pool['model']}",
+                               runtime_mode=pool.get('runtimeMode'), auto_approve=pool.get('autoApprove'))
+            if await adapter.probe(worker) != 'idle':
+                raise RuntimeError('T3 worker did not finish')
+    except BaseException:
+        await adapter.stop(worker)
+        raise
+    return worker['id']
+
+
+def pick_pool():
+    from darkhorse.packs.crew import pool_picker, pools
+
+    return select_pool(pools.load(pools.pools_path()), pool_picker.PoolPicker,
+                       os.environ.get('DARKHORSE_T3_POOL') or None)
+
+
+def build(sha, pool=None):
+    project = os.environ.get('DARKHORSE_T3_PROJECT', '')
+    if not re.fullmatch(r'[\w-]+', project):
+        raise SystemExit('Set DARKHORSE_T3_PROJECT to the repository\'s T3 project ID')
+    failure = None       # the receipt's one-line cause
+    failure_exc = None   # the original exception, re-raised after landing
+    worker_id = ''
+    outputs = {}
+    log_text = ''
+    # The receipt records which provisioned worker script produced the run,
+    # so a drifted or edited copy is visible in the audit trail.
+    script_digest = hashlib.sha256(BUILD.read_bytes()).hexdigest()
+    with tempfile.TemporaryDirectory(prefix='mlx-ci-') as tmp:
+        directory = Path(tmp)
+        try:
+            if pool is None:
+                pool = pick_pool()
+            message = prepare(directory, sha)
+            worker_id = asyncio.run(dispatch(pool, project, sha, message))
+            outputs = verify(directory, sha)
+        except (Exception, SystemExit) as error:  # noqa: BLE001 — a failed run still lands its receipt
+            failure = f'{type(error).__name__}: {error}'
+            failure_exc = error
+        finally:
+            log = directory / 'build.log'
+            if log.is_file():
+                log_text = log.read_text(errors='replace')
+                print(log_text)
+        record = receipt(pool['id'] if pool else '', worker_id, sha, outputs, failure, log_text)
+        record['script_sha256'] = script_digest
+        save_receipt(record)
+        land(record)
+        if not failure:
+            print(f'PASS {sha}')
+    if failure_exc is not None:
+        raise failure_exc
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--main', action='store_true', help='build new upstream main commits')
-    args = parser.parse_args()
-    state = dispatch.journal_path().parent
-    state.mkdir(parents=True, exist_ok=True)
-    last_pass = state / 'mlx-main.passed'
-    with (state / 'mlx-build.lock').open('a') as lock, tempfile.TemporaryDirectory() as tmp:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SystemExit('T3 build slot already in use') from None
-        run = Path(tmp)
-        checkout = upstream(run, last_pass) if args.main else HERE.parents[1]
-        if checkout is None:
+    state = os.environ.get('DARKHORSE_CI_STATE')
+    if not state:
+        return build(main_revision())
+    with open(state, 'a+') as fp:
+        fcntl.flock(fp, fcntl.LOCK_EX)
+        sha = main_revision()
+        fp.seek(0)
+        if fp.read().strip() == sha:
             return
-        with chdir(checkout):
-            sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-            pool = pick(HERE / 'darkhorse-pools.json', sha)
-            asyncio.run(asyncio.wait_for(build(pool, sha, run), timeout=1500))
-            if args.main:
-                last_pass.write_text(sha + '\n')
+        # The pool choice is the only purely transient pre-flight: fail it
+        # before the attempt is recorded, so the next tick retries instead of
+        # skipping the commit. Once the pool is picked, the attempt is final -
+        # the state file keeps a bad build from looping (a red receipt is
+        # landed for it; to retry a sha, run once without DARKHORSE_CI_STATE).
+        pool = pick_pool()
+        fp.truncate(0)
+        fp.write(sha + '\n')
+        fp.flush()
+        build(sha, pool)
 
 
 if __name__ == '__main__':

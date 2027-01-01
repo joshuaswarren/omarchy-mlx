@@ -1,0 +1,126 @@
+name: Darkhorse T3 CI receipt
+
+# The trusted build host dispatches this after every trusted main build
+# (scripts/ci/darkhorse_build.py). This run is the receipt: it pins the commit,
+# the outcome and the four build output hashes — the only fields that leave
+# the host (the build log, the worker and the pool stay in DARKHORSE_CI_RECEIPTS
+# there) — and sets the ci/darkhorse-t3 commit status on the built commit.
+# A malformed receipt fails the run, and a FAIL outcome lands as a red
+# receipt and a red status, never silently. The expected-output tuple below
+# mirrors scripts/ci/darkhorse_build.py OUTPUTS: a receipt missing any named
+# output or carrying a malformed hash fails here, so drift between the two
+# lists is never silent.
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: The main commit the T3 pool built
+        required: true
+        type: string
+      outcome:
+        description: PASS or FAIL from scripts/ci/darkhorse_build.py
+        required: true
+        type: string
+      outputs:
+        description: JSON object of build output name to sha256
+        required: false
+        type: string
+        default: "{}"
+permissions:
+  contents: read
+  statuses: write
+
+jobs:
+  receipt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Judge the receipt and land the commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RECEIPT_SHA: ${{ inputs.sha }}
+          RECEIPT_OUTCOME: ${{ inputs.outcome }}
+          RECEIPT_OUTPUTS: ${{ inputs.outputs }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, pathlib
+
+          sha = os.environ["RECEIPT_SHA"].strip()
+          outcome = os.environ["RECEIPT_OUTCOME"].strip().upper()
+          repo = os.environ["REPO"]
+          run_url = os.environ["RUN_URL"]
+          expected = (
+              ".work/build/overlay/tests/omarchy/omarchy_m2v_route_tests",
+              ".work/build/overlay/tests/omarchy/sparse_format/sparse_format_names.inc",
+              ".work/build/overlay/mlx/backend/omarchy/shaders/kernel_names.h",
+              ".work/build/overlay/mlx/backend/omarchy/shaders/translation_version.h",
+          )
+
+          problems = []
+          if not re.fullmatch(r"[0-9a-f]{40}", sha):
+              problems.append(f"sha is not a full commit sha: {sha!r}")
+          if outcome not in ("PASS", "FAIL"):
+              problems.append(f"outcome must be PASS or FAIL, got {outcome!r}")
+          try:
+              outputs = json.loads(os.environ.get("RECEIPT_OUTPUTS") or "{}")
+              if not isinstance(outputs, dict):
+                  raise ValueError("not a JSON object")
+          except ValueError as error:
+              outputs = {}
+              problems.append(f"outputs is not valid JSON: {error}")
+          if outcome == "PASS":
+              for name in expected:
+                  digest = outputs.get(name, "")
+                  if not re.fullmatch(r"[0-9a-f]{64}", str(digest)):
+                      problems.append(f"missing or malformed hash for {name}")
+
+          receipt_dir = pathlib.Path("receipt")
+          receipt_dir.mkdir(exist_ok=True)
+          receipt = {
+              "sha": sha, "outcome": outcome,
+              "outputs": outputs, "problems": problems,
+              "run_url": run_url,
+          }
+          (receipt_dir / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          print(json.dumps(receipt, indent=2))
+
+          summary = pathlib.Path(os.environ["GITHUB_STEP_SUMMARY"])
+          lines = [
+              "## Darkhorse T3 CI receipt",
+              "",
+              f"- commit: `{sha}`",
+              f"- outcome: **{outcome}**",
+              f"- problems: {len(problems)}",
+              "",
+          ]
+          lines += [f"- `{name}` `{digest}`" for name, digest in sorted(outputs.items())]
+          if problems:
+              lines += ["", "### problems"] + [f"- {problem}" for problem in problems]
+          lines += ["", f"run: {run_url}", ""]
+          summary.write_text("\n".join(lines))
+
+          state = "success" if outcome == "PASS" and not problems else "failure"
+          description = f"darkhorse t3: {outcome}"
+          if problems:
+              description += f" ({len(problems)} problems)"
+          description = description[:140]
+          if re.fullmatch(r"[0-9a-f]{40}", sha):
+              subprocess.run(["gh", "api", "--method", "POST", f"repos/{repo}/statuses/{sha}",
+                              "-f", f"state={state}",
+                              "-f", "context=ci/darkhorse-t3",
+                              "-f", f"description={description}",
+                              "-f", f"target_url={run_url}"], check=True)
+          else:
+              print("no valid sha: the commit status cannot land")
+          if problems or outcome != "PASS":
+              sys.exit(1)
+          PY
+      - name: Upload the receipt artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: darkhorse-t3-receipt
+          path: receipt/
