@@ -29,7 +29,7 @@ Environment=PYTHONPATH=%h/src/darkhorse
 Environment=T3_MCP_TOKEN_FILE=%h/.config/darkhorse/t3-mcp-token
 Environment=DARKHORSE_CI_STATE=%S/omarchy-mlx-ci/main.sha
 Environment=DARKHORSE_CI_RECEIPTS=%S/omarchy-mlx-ci/receipts
-Environment=DARKHORSE_CI_TIMEOUT=1500
+Environment=DARKHORSE_CI_TIMEOUT=2400
 Environment=GIT_TERMINAL_PROMPT=0
 StateDirectory=omarchy-mlx-ci
 ExecStart=%h/src/darkhorse/.venv/bin/python -u %h/.local/lib/omarchy-mlx-ci/darkhorse_build.py
@@ -50,4 +50,4 @@ ReadWritePaths=%h/src/omarchy-mlx-ci /tmp
 BindReadOnlyPaths=%h/.config/darkhorse/t3-mcp-token %h/.config/omarchy-mlx-t3.env
 UMask=0077
 SyslogIdentifier=omarchy-mlx-t3
-TimeoutStartSec=1800
+TimeoutStartSec=2600

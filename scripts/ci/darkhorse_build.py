@@ -28,11 +28,12 @@ tools/ci/omarchy-mlx-t3.timer; see its comments for setup.
 
 DARKHORSE_CI_STATE records the last attempted SHA so a bad build cannot loop;
 run without it for a manual retry. DARKHORSE_CI_TIMEOUT bounds one dispatch in
-seconds (default 1500, the budget the backend compile gate is measured to fit
-in; the systemd unit keeps its own TimeoutStartSec above it).
+seconds (default 2400; the systemd unit keeps its own TimeoutStartSec above it),
+and DARKHORSE_CI_POLL is the time between two looks at the worker (default 30).
 """
 
 import asyncio
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -50,7 +51,9 @@ REPO = 'joshuaswarren/omarchy-mlx'
 REPO_URL = f'https://github.com/{REPO}.git'
 RECEIPT_WORKFLOW = 'darkhorse-ci-receipt.yml'
 LOG_TAIL_CHARS = 4000
-DEFAULT_TIMEOUT_S = 1500.0
+DEFAULT_TIMEOUT_S = 2400.0
+DEFAULT_POLL_S = 30.0
+SEND_WAIT_S = 1815.0  # just above the 1800 s that the adapter's send waits by itself
 BUILD = Path(__file__).with_name('darkhorse-worker.sh')
 OUTPUTS = (
     '.work/build/overlay/tests/omarchy/omarchy_m2v_route_tests',
@@ -169,22 +172,37 @@ async def dispatch(pool, project, sha, message):
     }
     print(f'commit={sha} runner=t3 pool={pool["id"]} worker={worker["id"]}', flush=True)
     try:
-        # A T3 worker spends time on session boot before the one command; a
-        # hung worker is stopped by the same deadline (the state file keeps a
-        # bad build from looping either way).
-        try:
-            limit = float(os.environ.get('DARKHORSE_CI_TIMEOUT', '') or DEFAULT_TIMEOUT_S)
-        except ValueError:
-            limit = DEFAULT_TIMEOUT_S
-        async with asyncio.timeout(limit):
-            await adapter.send(worker, message, model_selection=f"{pool['provider']}/{pool['model']}",
-                               runtime_mode=pool.get('runtimeMode'), auto_approve=pool.get('autoApprove'))
-            if await adapter.probe(worker) != 'idle':
-                raise RuntimeError('T3 worker did not finish')
+        # One deadline covers the whole run. A return of send does not mean that
+        # the worker is done: its own wait can end first ('delivered (working)',
+        # 'awaiting approval'), and it can also miss the end of a run that passed.
+        # Only probe's 'idle' counts, so a passed build cannot land as FAIL and a
+        # live worker keeps its build directory.
+        loop = asyncio.get_running_loop()
+        limit = seconds_from_env('DARKHORSE_CI_TIMEOUT', DEFAULT_TIMEOUT_S)
+        poll = seconds_from_env('DARKHORSE_CI_POLL', DEFAULT_POLL_S)
+        deadline = loop.time() + limit
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(min(limit, SEND_WAIT_S)):
+                await adapter.send(worker, message, model_selection=f"{pool['provider']}/{pool['model']}",
+                                   runtime_mode=pool.get('runtimeMode'), auto_approve=pool.get('autoApprove'))
+        while (state := await adapter.probe(worker)) != 'idle':
+            if state in (None, 'gone'):  # None: no thread was ever started
+                raise RuntimeError('the T3 worker thread is gone')
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise RuntimeError('the deadline passed before the T3 worker finished')
+            await asyncio.sleep(min(poll, remaining))
     except BaseException:
         await adapter.stop(worker)
         raise
     return worker['id']
+
+
+def seconds_from_env(name, default):
+    try:
+        return float(os.environ.get(name, '') or default)
+    except ValueError:
+        return default
 
 
 def pick_pool():
