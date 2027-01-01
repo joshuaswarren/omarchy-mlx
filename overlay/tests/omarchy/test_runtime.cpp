@@ -1083,7 +1083,7 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
   // 80000 (receipts/2026-11-26-g13c-batch-work-80000.md); G14C sits at
   // 200000 (receipts/2026-11-24-g14c-batch-work-200000); G16G sits at
   // 60000 (receipts/2026-11-24-m4-g16g-batch-work); G17C keeps the
-  // 100000 calibrated mid-band (its prefill cap calibrated at 15000);
+  // 100000 calibrated mid-band (its prefill cap calibrated at 60000);
   // G18G is uncapped
   // (headless, receipts/2026-11-23-g621-batch-budget-submits) — naming
   // its ceiling here also repairs the stale bound the row introduced;
@@ -1099,7 +1099,12 @@ TEST_CASE("submission-cap default resolves per calibrated board") {
                            : row.board == "B60" ? 120000
                                                  : 40000));
     }
-    if (row.prefill_budget > 0) {
+    // G14G has separate measured caps. The 8000 decode limit bounds
+    // stutter. The prefill sweep above selected 30000 for longer prompts.
+    if (row.board == "G14G") {
+      CHECK(row.budget == 8000);
+      CHECK(row.prefill_budget == 30000);
+    } else if (row.prefill_budget > 0) {
       CHECK(row.prefill_budget <= row.budget);
     }
     // Either direction is legal: MoE decode wants WIDER submissions where
