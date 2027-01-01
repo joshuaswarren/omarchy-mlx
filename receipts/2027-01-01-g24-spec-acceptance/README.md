@@ -36,12 +36,15 @@ Host and boot identifiers, local paths and process listings are redacted.
   at hidden 128 (STQ packs 128-wide tiles), random init at seed 0, float32.
   The DFlash2 drafter is `load_dflash2` defaults (quant_bits 8, group 64).
 - Harness commit per file, from the `provenance` line each run printed:
-  - `profile-rule-2048.json` — `3450df84a-dirty`
   - `profile-rule-1024.json` — `23c5cc695-dirty`
+  - `profile-rule-2048.json` — `3450df84a-dirty`
+  - `profile-random-1024.json` — `23c5cc695-dirty`
   - `profile-random-2048.json` — `0091330c2-dirty` (pre-dates the 1024 default
     and the S-first ordering; kept as the original measurement)
 - Commands, all `--prompt-tokens 2048`:
   - `--steps 1024 --rule-target --out profile-rule-1024.json` (exit 0)
+  - `--steps 1024 --out profile-random-1024.json` (exit 4, a recorded negative
+    result)
   - `--steps 64 --rule-target --out profile-rule-2048.json` (exit 0)
   - `--steps 64 --out profile-random-2048.json` (exit 4, a recorded negative
     result)
@@ -99,36 +102,45 @@ comparison. None moved.
 10 scored). This run cannot express the ceiling, so it shows the path works
 and not that the goal is met. It is superseded by the 1024-step run above.
 
-## Result — random micro target, 64 steps
+## Result — random micro target, 1024 steps
 
 | | S vs A | Q vs A |
 |---|---:|---:|
-| differing tokens | 0 / 64 | **63 / 64** |
-| divergence fraction | 0.000000 | 0.984375 |
-| verify rounds | 63 | 63 |
-| drafted / accepted | 304 / 0 | 304 / 0 |
-| acceptance rate | 0.000 | 0.000 |
-| tokens per round | 1.00 | 1.00 |
+| differing tokens | 0 / 1024 | **1015 / 1024** |
+| divergence fraction | 0.000000 | 0.991211 |
+| verify rounds | 1016 | 1015 |
+| drafted / accepted | 5069 / 7 | 5064 / 8 |
+| acceptance rate | 0.0014 | 0.0016 |
+| tokens per round | 1.01 | 1.01 |
+| acceptance at draft position 0 | 8 / 1015 | 8 / 1015 |
+| acceptance at draft positions 1-4 | 0 / ~1013 | 0 / ~1013 |
 
-304 drafted tokens, none accepted. Every round pays a full draft and a full
-verify forward to advance one token. S — identical weights, same loop, no
-quantization — is token-exact, which rules the draft/verify machinery out.
+Acceptance is 0.14% in **both** arms. The quantization barely changes it: the
+drafter already fails on the unquantized weights, so there is no acceptance
+left for quantization to remove. Every round pays a full draft and a full
+verify forward to advance one token, in both arms. What quantization changes
+is the token stream, not the rate: Q separates from A at position 0.
 
-Two causes stack here, and they are not the same:
+The 64-step version of this run measured the same thing at coarser
+resolution: 0 of 304 drafted accepted in both arms, Q 63/64 divergent.
 
-1. **Acceptance.** The drafter is an order-2 Markov table fitted on the whole
-   2048-token prompt, and the prompt is random ids, so it carries no
-   learnable structure for the drafter to transfer. No proposal ever matches.
-2. **Argmax.** Once the quantized target runs, its own greedy token differs
-   from BF16 at position 0, so the streams separate immediately even though
-   the drafter is equally uninformative in both arms.
+Two properties stack here, and they are not the same:
+
+1. **Acceptance depends on the drafter, not the weights.** The drafter is an
+   order-2 Markov table fitted on the whole 2048-token prompt, and the prompt
+   is random ids, so it carries no learnable structure to transfer. Both arms
+   accept 0.15%, which is the drafter failing, and S proves the loop is not at
+   fault.
+2. **Argmax depends on the weights.** The quantized target's greedy token
+   differs from BF16 at position 0, so the streams separate immediately even
+   though the drafter is equally uninformative in both arms.
 
 **This run makes the 0.599x mechanism likely; it does not measure it.** The
 0.599x receipt (`receipts/2026-12-29-g24-spec-quant-abba`) fitted its drafter
 on a 7-token prompt and used the shipped fixture; this run fits 2048 tokens of
-a different prompt. What both share is zero acceptance on a target with no
-learnable structure, and what this run adds is the control that separates the
-loop from the weights.
+a different prompt. What both share is near-zero acceptance on a target with
+no learnable structure, and what this run adds is the control that separates
+the loop from the weights.
 
 ## Verification run with this change
 

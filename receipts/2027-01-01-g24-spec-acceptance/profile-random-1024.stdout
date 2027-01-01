@@ -1,0 +1,7 @@
+provenance: mlx 0.32.5 mx=0.32.5 verified=match harness=23c5cc695-dirty core.cpython-311-x86_64-linux-gnu.so=sha256:488b7b2df84f738d libmlx.so=sha256:2ce0d7cd60baff1e
+arm A: 1024 tokens, 0 proposals
+arm S: 1024 tokens, 1016 proposals
+arm Q: 1024 tokens, 1015 proposals
+divergence S vs A: 0/1024 (0.000000), acceptance 0.0014 over 1016 rounds
+divergence Q vs A: 1015/1024 (0.991211), acceptance 0.0016 over 1015 rounds
+REFUSING THE ATTRIBUTION: quantized divergence 0.991211 is outside the 0.001 ceiling
