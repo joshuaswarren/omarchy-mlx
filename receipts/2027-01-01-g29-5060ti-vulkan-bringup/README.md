@@ -71,7 +71,8 @@ Full outputs: [`two-egpu-pool-leg.stdout`](two-egpu-pool-leg.stdout) and [`two-e
 
 - **Concurrent overlap:** `decode_windows_overlapped: true` (timed wave: RTX 5060 Ti `0.943s..3.100s`, Intel Arc Pro B60 `1.197s..6.649s`, wall `6.6567s`).
 - **Numerical check:** exact 64-token greedy digest match (`fc6378f17ec6aade`) across both cards and both waves.
-- **Dispatch check:** positive Vulkan compute dispatches on both cards, zero CPU tensor dispatches.
+- **Dispatch check:** positive Vulkan compute dispatches on both cards; the harness samples only the
+  Vulkan compute dispatch counter (libmlx trace snapshot), so no CPU dispatch count is recorded here.
 - **Reopen check:** fresh-process pinned `mlx.core` fp16 `64x64` matmul round-trip verified on both devices (`device_name`, `pci_bus`, and result `64.0` exact).
 - **Quiescence note:** this is a bring-up and functional pool-execution receipt, not a quiet-host throughput claim; co-tenant workloads were active on both cards during the 79 s leg and remained healthy afterward.
 
