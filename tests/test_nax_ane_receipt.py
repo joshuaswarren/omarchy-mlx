@@ -360,6 +360,32 @@ class LegFactsTests(unittest.TestCase):
                           facts["busy_ns_delta"]), (100, 200, 100))
         self.assertEqual(facts["smoke"], {"ane": "match"})
 
+    def test_counter_must_belong_to_one_device_for_the_entire_leg(self):
+        for change in ("same", "other-node", "rebound"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                devices = root / "sys/class/accel"
+                first = devices / "accel0/device/ane_stats"
+                first.parent.mkdir(parents=True)
+                first.write_text("busy_ns 100\n")
+
+                def sample():
+                    return nar.ane_busy_ns(root=root)
+
+                facts = nar.ane_facts_open(smoke=lambda: {"ane": "match"}, busy=sample)
+                second = first
+                if change != "same":
+                    # Keep the old file alive so its inode cannot be reused.
+                    first.rename(root / "old")
+                    if change == "other-node":
+                        second = devices / "accel1/device/ane_stats"
+                        second.parent.mkdir(parents=True)
+                second.write_text("busy_ns 200\n")
+                nar.ane_facts_close(facts, busy=sample)
+                self.assertEqual(facts["busy_ns_delta"], 100 if change == "same" else None)
+                self.assertEqual(nar.ane_default_enabled(facts)[0], change == "same")
+                self.assertNotIn("_counter_id", facts)
+
     def test_unmeasured_busy_counter_leaves_delta_null(self):
         def busy():
             return {"stats_path": None, "busy_ns": None}
