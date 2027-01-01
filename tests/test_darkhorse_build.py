@@ -192,22 +192,31 @@ class DarkhorseBuild(unittest.TestCase):
             self.assertNotIn('git ', command)
 
     def test_verify_demands_the_marker_and_nonempty_outputs(self):
+        # Use paths from the actual configure/build layout, not from verify().
+        outputs = (
+            '.work/build/tests/omarchy/omarchy_m2v_route_tests',
+            '.work/build/tests/omarchy/sparse_format/sparse_format_names.inc',
+            '.work/build/mlx/backend/omarchy/shaders/kernel_names.h',
+            '.work/build/mlx/backend/omarchy/shaders/translation_version.h',
+        )
+        # An OUTPUTS drift fails loudly here instead of indirectly below.
+        self.assertEqual(sorted(build_module.OUTPUTS), sorted(outputs))
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp)
             (run / 'passed').write_text(OTHER + '\n')
             with self.assertRaisesRegex(RuntimeError, 'missing or mismatched'):
                 build_module.verify(run, SHA)
             (run / 'passed').write_text(SHA + '\n')
-            (run / 'src' / build_module.OUTPUTS[0]).parent.mkdir(parents=True)
-            (run / 'src' / build_module.OUTPUTS[0]).write_bytes(b'')
+            (run / 'src' / outputs[0]).parent.mkdir(parents=True)
+            (run / 'src' / outputs[0]).write_bytes(b'')
             with self.assertRaisesRegex(RuntimeError, 'empty build output'):
                 build_module.verify(run, SHA)
-            for name in build_module.OUTPUTS:
+            for name in outputs:
                 path = run / 'src' / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b'omarchy\n')
             hashes = build_module.verify(run, SHA)
-            self.assertEqual(sorted(hashes), sorted(build_module.OUTPUTS))
+            self.assertEqual(sorted(hashes), sorted(outputs))
             for digest in hashes.values():
                 self.assertRegex(digest, '[0-9a-f]{64}')
 
