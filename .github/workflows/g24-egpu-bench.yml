@@ -45,8 +45,10 @@ on:
     paths:
       - '.github/workflows/g24-egpu-bench.yml'
       - 'scripts/spec_quant_abba.py'
+      - 'scripts/spec_acceptance_profile.py'
       - 'scripts/ci/g24_spec_quant_gate.py'
       - 'tests/test_spec_quant_abba.py'
+      - 'tests/test_spec_acceptance_profile.py'
       - 'tests/test_g24_spec_quant_gate.py'
       - 'tests/stq4_fixture.py'
       - 'tests/test_mlx_lm_inkling2_load.py'
@@ -97,6 +99,7 @@ jobs:
           # The bootstrap helpers import numpy; the harness self-test needs
           # nothing else (no mlx, no model).
           python3 scripts/spec_quant_abba.py --self-test
+          python3 scripts/spec_acceptance_profile.py --self-test
           python3 -m pytest -q tests/test_g24_spec_quant_gate.py
 
   egpu-leg:
