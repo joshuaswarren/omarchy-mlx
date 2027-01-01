@@ -32,7 +32,7 @@ Receipts/ keeps the README of each refresh instead.
 
 Usage:
   coreglass_kernel_proof_receipts.py check             exit 0 pass, 1 failure, 2 usage
-  coreglass_kernel_proof_receipts.py negative-control  planted missing/stale receipts must fail
+  coreglass_kernel_proof_receipts.py negative-control  planted missing, stale, and duplicate receipts must fail
   coreglass_kernel_proof_receipts.py mute-audit        the gate itself is not muted (no
                                                        quarantine entry, no skip mark)
   coreglass_kernel_proof_receipts.py emit --out DIR    run lake build, write the receipt and log
@@ -310,8 +310,9 @@ def cmd_mute_audit():
 
 
 def cmd_negative_control():
-    """A planted stale or missing receipt must fail the same verdict logic,
-    with the failure class named. No tree mutation: copies in memory."""
+    """A planted stale, missing, or duplicate live receipt must fail the
+    gate's logic, with the failure class named. No tree mutation: copies
+    in memory; the duplicate case plants a second live path only."""
     live = receipts()
     if len(live) != 1:
         print("negative control needs exactly one live receipt to mutate")
@@ -351,10 +352,22 @@ def cmd_negative_control():
             print(f"UNCAUGHT {name}: verdict {problems!r}")
         else:
             print(f"caught {name}: {problems[0]}")
+    # The duplicate-live class (issue #3263) is judged by check(live=...),
+    # not by verdict(): a second receipt beside the live one must fail as
+    # ambiguous and name both paths, or a refresh that forgets to delete
+    # its predecessor re-opens the ambiguity on main.
+    duplicate = check(live=[live[0], Path("receipts/duplicate-live/lean-proof-receipt.json")])
+    if len(duplicate) != 1 or not duplicate[0].startswith(
+            "ambiguous: more than one live proof receipt"):
+        bad.append("two live receipts at once")
+        print(f"UNCAUGHT two live receipts at once: check {duplicate!r}")
+    else:
+        print(f"caught two live receipts at once: {duplicate[0]}")
+    planted = len(cases) + 1  # cases above, plus the duplicate-live case
     if bad:
         print(f"negative control FAILED: {len(bad)} planted case(s) passed the verdict")
         return 1
-    print(f"negative control: {len(cases)} planted cases all rejected")
+    print(f"negative control: {planted} planted cases all rejected")
     return 0
 
 

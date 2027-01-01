@@ -183,6 +183,14 @@ class GateIntegrationTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("planted cases all rejected", result.stdout)
 
+    def test_negative_control_plants_two_live_receipts(self):
+        """The duplicate-live class that blocked every PR with issue #3263
+        is judged by check(live=...), not by verdict(), so CI must plant
+        and reject it; the unit check above alone could rot past CI."""
+        result = self.run_gate("negative-control")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("caught two live receipts at once", result.stdout)
+
     def test_no_receipt_fails_as_missing(self):
         self.assertTrue(any("missing" in p for p in
                             gate.check(live=[]) or []),
@@ -192,6 +200,17 @@ class GateIntegrationTest(unittest.TestCase):
         problems = gate.check(live=[Path("receipts/a/lean-proof-receipt.json"),
                                     Path("receipts/b/lean-proof-receipt.json")])
         self.assertTrue(any("ambiguous" in p for p in problems), problems)
+
+    def test_ambiguous_finding_names_every_live_receipt(self):
+        """The ambiguity verdict must name each live receipt and the remedy,
+        so a collision triage is mechanical (issue #3263: the failing run
+        had to say which of f16c8-rebase and q4-sg32 to drop)."""
+        paths = [Path("receipts/a/lean-proof-receipt.json"),
+                 Path("receipts/b/lean-proof-receipt.json")]
+        problems = gate.check(live=paths)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(all(str(p) in problems[0] for p in paths), problems)
+        self.assertIn("refresh deletes the receipt it supersedes", problems[0])
 
 
 class MuteAuditTest(unittest.TestCase):
