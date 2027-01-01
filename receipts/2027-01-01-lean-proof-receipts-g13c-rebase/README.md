@@ -1,13 +1,18 @@
 # Lean 4 kernel proof receipt for the #3066 G13C rebase onto main
 
 The [receipt](lean-proof-receipt.json) covers 14 source pins and four Lean
-modules at `83020d4e9`. The rebase of PR #3066
-(`feat/g13c-gather-qmm-prefill`) onto main combines the branch's
+modules at `65f80f812`, the pre-refresh head of the rebase of PR #3066
+(`feat/g13c-gather-qmm-prefill`) onto main; the refresh commits themselves
+touch only `proofs/verify_pin.py` and these receipt files, so the certified
+kernel and proof bytes are identical. That rebase onto the newer main tip combines
+the branch's
 sorted-expert gather_qmm prefill and f16 coopmat8 kernels with main's
 head-select, load-ahead and composed-attention work, moving the pinned
 `fused_chain.cpp`, `primitives.cpp`, `allocator.cpp`, `device.h`,
-`encoder.h`, `qmm_prefill_select.h` and `qmm_coopmat.comp` past the bytes the
+`encoder.cpp`, `encoder.h`, `qmm_prefill_select.h` and `qmm_coopmat.comp` past
+the bytes the
 [head-select receipt](../2027-01-01-lean-proof-receipts-head-select/README.md)
+and the [pr3067 receipt](../2027-01-01-lean-proof-receipts-pr3067-pr3132-postmerge/README.md)
 recorded. The pin table also gained
 `overlay/mlx/backend/omarchy/gather_qmm_prefill_select.h`, the split gather
 admission selector, which no prior receipt covered.
