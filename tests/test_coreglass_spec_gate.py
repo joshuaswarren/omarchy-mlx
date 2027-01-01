@@ -46,6 +46,17 @@ class CoreglassWorkflowTests(unittest.TestCase):
         for command in ("check", "negative-control"):
             self.assertIn(f"coreglass_kernel_proof_receipts.py {command}", commands)
 
+    def test_the_numerics_gate_checks_the_pinned_pack_and_its_control(self):
+        """Without this step the numerics pack is unguarded: the gate's own
+        verdict logic runs inside the step (test_coreglass_spec_bundle.py),
+        so no other test requires the workflow to keep it."""
+        lines = [line.strip() for step in self.jobs[GATE]["steps"]
+                 for line in step.get("run", "").splitlines()]
+        for command in ("python3 -P scripts/ci/coreglass_spec_bundle.py check --specs .work/coreglass/specs",
+                        "python3 -P scripts/ci/coreglass_spec_bundle.py negative-control",
+                        "python3 -P tests/test_coreglass_spec_bundle.py -v"):
+            self.assertIn(command, lines)
+
     def test_pinned_bundle_and_repository_checks_run_together(self):
         steps = self.jobs[GATE]["steps"]
         refs = [s["with"]["ref"] for s in steps
