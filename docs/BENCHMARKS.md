@@ -359,9 +359,12 @@ The host requirements are those of the per-card benchmark above: Python 3.11+,
 a release `mlx-omarchy` wheel with device pinning and `mlx-omarchy-info`,
 MLX-LM, and a local quantized snapshot that fits on the card. The first
 external Vulkan card in backend order is used. On an NVIDIA card the benchmark refuses to
-start while another process holds it (`nvidia-smi --query-compute-apps`): the GPU lock only
-orders the harnesses that take it, and a job that never takes it would otherwise be measured
-as this card's throughput and peak temperature. The receipt records `quiescent: true`.
+start while another process holds it: `nvidia-smi --query-compute-apps` must list no compute
+client on this card, and the card's `memory.used` must stay within idle headroom, since a
+graphics or Vulkan client shows only in the total. The GPU lock only orders the harnesses
+that take it, and a job that never takes it would otherwise be measured as this card's
+throughput and peak temperature. The receipt records `quiescent: true`; a card without a
+per-process view records `quiescent: false`.
 
 ```bash
 export MLX_OMARCHY_ALLOW_NON_APPLE=1 MLX_OMARCHY_FOREIGN_ICD=1
