@@ -33,12 +33,22 @@ Receipts/ keeps the README of each refresh instead.
 Usage:
   coreglass_kernel_proof_receipts.py check             exit 0 pass, 1 failure, 2 usage
   coreglass_kernel_proof_receipts.py negative-control  planted missing/stale receipts must fail
+  coreglass_kernel_proof_receipts.py mute-audit        the gate itself is not muted (no
+                                                       quarantine entry, no skip mark)
   coreglass_kernel_proof_receipts.py emit --out DIR    run lake build, write the receipt and log
 
 check prints one verdict per registered kernel and proof module. The
 negative control mutates copies in memory and requires the same verdict
 logic to reject them; the tree is never touched.
+
+mute-audit keeps the gate itself unmuted. A stale receipt fails the same
+way on every run, so the freshness checks are deterministic, not flaky,
+and the quarantine list (tests/quarantine.txt) is the wrong tool: an
+entry there turns a real staleness red into a green xfail in the pytest
+workflows. The audit fails if the gate's tests are quarantined, carry
+skip/xfail marks, or are special-cased by the conftest hook.
 """
+import ast
 import copy
 import hashlib
 import json
@@ -57,6 +67,43 @@ finally:
 ROOT = Path(__file__).resolve().parents[2]
 RECEIPT_NAME = "lean-proof-receipt.json"
 SCHEMA = "omarchy/lean-proof-receipt/v1"
+GATE_TEST = "tests/test_coreglass_kernel_proof_receipts.py"
+QUARANTINE = "tests/quarantine.txt"
+# Calls and decorators that silence a test. The audit reads the AST, not
+# the text: plain prose and planted example strings may mention quarantine
+# or xfail (the guard tests do), and only a real mark mutes one.
+MUTE_NAMES = {"skip", "skipIf", "skipUnless", "expectedFailure", "xfail"}
+
+
+def _dotted_name(node):
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+        return ".".join(reversed(parts))
+    return None
+
+
+def mute_marks(source):
+    """The skip/xfail marks that appear as live code in the module."""
+    marks = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for deco in node.decorator_list:
+                name = _dotted_name(deco)
+                if name and name.rsplit(".", 1)[-1] in MUTE_NAMES:
+                    marks.add(name)
+        elif isinstance(node, ast.Call):
+            name = _dotted_name(node.func)
+            if name and name.rsplit(".", 1)[-1] in MUTE_NAMES:
+                marks.add(name)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name in MUTE_NAMES:
+                    marks.add(f"{node.module}.{alias.name}")
+    return marks
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 
@@ -203,6 +250,65 @@ def flip(digest):
     return ("0" if digest[0] != "0" else "1") + digest[1:]
 
 
+def mute_audit(module=None, quarantine=None, conftest=None):
+    """Returns the findings; empty means the freshness gate is not muted.
+
+    Injectable paths, like check(): the tests plant copies to prove the
+    audit rejects every mute vector it claims to.
+    """
+    module_path = ROOT / GATE_TEST if module is None else Path(module)
+    quarantine_path = ROOT / QUARANTINE if quarantine is None else Path(quarantine)
+    conftest_path = ROOT / "tests/conftest.py" if conftest is None else Path(conftest)
+    problems = []
+    if quarantine_path.is_file():
+        muted = [line.strip()
+                 for line in quarantine_path.read_text(encoding="utf-8").splitlines()
+                 if line.strip() and not line.lstrip().startswith("#")
+                 and (GATE_TEST in line or Path(GATE_TEST).name in line)]
+        if muted:
+            names = ", ".join(muted)
+            problems.append(f"muted: {GATE_TEST} is quarantined in {QUARANTINE} "
+                            f"({names}); a stale receipt fails the same way every "
+                            "run, so it is not a flake - regenerate the receipt "
+                            "instead of xfail-ing its gate")
+    else:
+        problems.append(f"{QUARANTINE}: missing; the quarantine list must exist "
+                        "so the audit can prove the gate is not on it")
+    if not module_path.is_file():
+        problems.append(f"{GATE_TEST}: missing; the freshness gate's tests "
+                        "must exist for the audit to vouch for them")
+    else:
+        try:
+            marks = sorted(mute_marks(module_path.read_text(encoding="utf-8")))
+        except SyntaxError as exc:
+            problems.append(f"{GATE_TEST}: unreadable to the mute audit: {exc}")
+            marks = []
+        if marks:
+            problems.append(f"muted: {GATE_TEST} carries skip/xfail marks "
+                            f"({', '.join(marks)}); the gate must fail loudly")
+    if conftest_path.is_file():
+        hook = conftest_path.read_text(encoding="utf-8")
+        if Path(GATE_TEST).name in hook:
+            problems.append(f"muted: tests/conftest.py special-cases "
+                            f"{Path(GATE_TEST).name}; the quarantine hook must "
+                            "stay module-agnostic")
+    return problems
+
+
+def cmd_mute_audit():
+    problems = mute_audit()
+    if problems:
+        for problem in problems:
+            print(f"FAIL {problem}")
+        print(f"coreglass-kernel-proof-receipts: mute audit failed, "
+              f"{len(problems)} finding(s)")
+        return 1
+    print("coreglass-kernel-proof-receipts: mute audit clean - the Lean 4 "
+          "kernel proof freshness gate is not quarantined, carries no "
+          "skip/xfail marks, and is not special-cased by tests/conftest.py")
+    return 0
+
+
 def cmd_negative_control():
     """A planted stale or missing receipt must fail the same verdict logic,
     with the failure class named. No tree mutation: copies in memory."""
@@ -295,6 +401,8 @@ def main(argv):
         return cmd_check()
     if argv == ["negative-control"]:
         return cmd_negative_control()
+    if argv == ["mute-audit"]:
+        return cmd_mute_audit()
     if len(argv) == 3 and argv[0] == "emit" and argv[1] == "--out":
         return cmd_emit(Path(argv[2]).resolve())
     print(__doc__.splitlines()[0])
