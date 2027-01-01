@@ -188,6 +188,13 @@
         "GatherQmmQ4W2R2S4MoeEpiBF16"
       ]
     },
+    "argpartition-head": {
+      "binary": "omarchy_indexing_ops_tests",
+      "case": "argpartition head select matches the stable argsort head bit for bit",
+      "kernels": [
+        "ArgPartitionHeadF32"
+      ]
+    },
     "q4-qkv-cache-in-place": {
       "binary": "omarchy_fused_chain_tests",
       "case": "q4 qkv projections store the k/v rows into owned caches in place",
