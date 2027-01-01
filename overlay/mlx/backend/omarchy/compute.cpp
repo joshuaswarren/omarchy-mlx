@@ -280,6 +280,9 @@
 #include "softmax_f16.h"
 #include "softmax_f32.h"
 #include "softmax_mscombine_f32.h"
+#include "sdpa_add_bias_bf16.h"
+#include "sdpa_add_bias_f16.h"
+#include "sdpa_add_bias_f32.h"
 #include "softmax_normalize_bf16.h"
 #include "softmax_normalize_f16.h"
 #include "softmax_normalize_f32.h"
@@ -920,6 +923,14 @@
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1.h"
 #include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_ahead.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_ahead.h"
+#include "qmm_coopmat_sg4_x32_fn_g4_pad_k64_fm_ahead.h"
+#include "qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms_ahead.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1_ahead.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1_ahead.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_ahead.h"
+#include "qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms_ahead.h"
 #include "gated_delta_decode_bf16.h"
 #include "gated_delta_decode_perrow_bf16.h"
 #include "gated_delta_decode_perrow_pf_bf16.h"
@@ -1649,6 +1660,7 @@
 #include "qmm_vec_q4_word_subgroup_bf16_b1_hc_inject_epi.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s4w2_fast_b1_hc_inject_epi.h"
 #include "qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_b1.h"
+#include "qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_midsb_b1.h"
 #include "qmm_prefill_fp_coopmat16_nax_f16.h"
 #include "qmm_prefill_nvfp4_coopmat16_nax_v2_m128k32_f16.h"
 #include "qmm_prefill_mxfp4_coopmat16_nax_v2_m128k32_f16.h"
@@ -1769,6 +1781,8 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
   switch (kernel) {
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu:
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM:
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluAhead:
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftMAhead:
       return 256u;
 
     // 32-lane workgroups: a single subgroup per workgroup.
@@ -2637,6 +2651,7 @@ uint32_t kernel_subgroup32_workgroup(ComputeKernel kernel) {
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2Fast:
     case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2FastB1:
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2FastMidsbB1:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2Fast:
     case ComputeKernel::QmmVecQ4ResNormVec4BF16R2S32W2FastD2048:
@@ -6682,6 +6697,24 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1_size};
     case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1:
       return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMAhead:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_ahead, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_ahead_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMAhead:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_ahead, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_ahead_size};
+    case ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64FullMAhead:
+      return {qmm_coopmat_sg4_x32_fn_g4_pad_k64_fm_ahead, qmm_coopmat_sg4_x32_fn_g4_pad_k64_fm_ahead_size};
+    case ComputeKernel::QmmPrefillCoopmatSG4BF16X32FullNLdsPadK64ShiftMAhead:
+      return {qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms_ahead, qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms_ahead_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMN1Ahead:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1_ahead, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1_ahead_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMN1Ahead:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1_ahead, qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1_ahead_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluAhead:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_ahead,
+              qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_ahead_size};
+    case ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftMAhead:
+      return {qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms_ahead,
+              qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms_ahead_size};
     case ComputeKernel::QmmVecQ4ResNormBF16:
       return {qmm_vec_q4_resnorm_bf16, qmm_vec_q4_resnorm_bf16_size};
     case ComputeKernel::QmmVecQ4OutgateResNormBF16:
@@ -7097,6 +7130,10 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_b1,
           qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_b1_size};
+    case ComputeKernel::QmmVecQ4WordSubgroupBF16R2S32W2FastMidsbB1:
+      return {
+          qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_midsb_b1,
+          qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_midsb_b1_size};
     case ComputeKernel::QmmVecQ4SwigluBF16R1S8W2Fast:
       return {
           qmm_vec_q4_swiglu_bf16_r1s8w2_fast,
@@ -7117,6 +7154,12 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_up_fast_3m,
           qmm_vec_q4_multi_subgroup_bf16_r2s8w2_up_fast_3m_size};
+    case ComputeKernel::SdpaAddBiasF32:
+      return {sdpa_add_bias_f32, sdpa_add_bias_f32_size};
+    case ComputeKernel::SdpaAddBiasF16:
+      return {sdpa_add_bias_f16, sdpa_add_bias_f16_size};
+    case ComputeKernel::SdpaAddBiasBF16:
+      return {sdpa_add_bias_bf16, sdpa_add_bias_bf16_size};
     case ComputeKernel::Custom:
     case ComputeKernel::Count:
       break;

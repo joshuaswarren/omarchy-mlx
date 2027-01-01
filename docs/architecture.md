@@ -115,7 +115,7 @@ BF16 RMSNorm, scaled and gated normalization, GDN decode normalization, and RoPE
 M1 Vulkan reports FP16 support but lacks native BF16, FP4, integer dot-product, and matrix-core operations.
 The backend must implement MLX storage and arithmetic semantics with Vulkan packing and conversion.
 A missing native format does not permit CPU fallback.
-Each storage-buffer binding covers its array's bytes, not the binned allocation behind it (up to 12.5% larger), and a binding past the device's `maxStorageBufferRange` (2 GiB - 1 on Honeykrisp) is refused by name before the driver sees it.
+Each storage-buffer binding covers the whole allocation behind its array, or as much of it as the limit allows when the array fits and the allocation does not (it can be up to 12.5% larger, or a larger recycled block), and a binding past the device's `maxStorageBufferRange` (2 GiB - 1 on Honeykrisp) is refused by name before the driver sees it.
 
 `MLX_OMARCHY_MATMUL_BM32=1` selects the Vulkan 32×64×16 tile for eligible dense BF16 projections (`x @ weight.T`). It reads packed BF16 words, accumulates in FP32, and rounds to BF16 at the store. Other shapes and layouts keep the normal Vulkan matmul selection.
 
@@ -252,6 +252,19 @@ or scratch files in a caller-provided directory. The file tier uses `F_NOCACHE`
 on macOS and Linux page-cache discard advice after reads and synchronized writes.
 Closing the last owner releases its blocks. No attention kernel changes are
 needed to use either tier.
+
+## Reference order for a sliding window
+
+Set `MLX_OMARCHY_REFERENCE_WINDOW=1` in a separate diagnostic process to
+compare prompt or verification chunks with one-token decode. The standard
+single-request rotating caches with no fixed prefix use their logical
+token positions to reproduce the physical slot order of single-token
+writes. Dense and Q4/Q8 windows support this check. Nonstandard visibility
+masks, attention sinks and batches keep their usual dispatch.
+
+The check synchronizes mask comparisons and evaluates one query at a time.
+It bounds each reordered view to a window and retains the output rows.
+Leave the variable unset for throughput measurements.
 
 ## Sliding-window reference cache
 

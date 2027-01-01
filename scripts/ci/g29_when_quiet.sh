@@ -24,28 +24,81 @@ ARTDIR=$HOME/.local/share/apple-silicon-lab/artifacts/cez/g29-thermal-ceiling
 NOTEBOOK=$HOME/.local/share/apple-silicon-lab/entries/cez/20261231T055500Z-jw16-g29-thermal-ceiling.md
 WATCH_PID=${1:-}
 sample() {
-  ssh -o ConnectTimeout=8 "$HOST" 'pid='"${WATCH_PID:-$(pgrep -f "[l]lama-server" | head -1)}"'; if [ -n "$pid" ] && [ -d /proc/$pid ]; then awk "{print \$14+\$15}" /proc/$pid/stat; else echo exited; fi; for h in /sys/class/hwmon/hwmon*; do [ -r "$h/name" ] && grep -q macsmc "$h/name" 2>/dev/null && cat "$h/temp1_input" 2>/dev/null && break; done' 2>/dev/null
+  # Everything below runs ON the host: the previous quoting substituted the
+  # pgrep locally, so this box (no llama-server) always reported "exited" and
+  # the watcher dispatched blindly (legs 53011695129, 53022765563).
+  local pid_expr='pgrep -f "[l]lama-server" | head -1'
+  [ -n "${WATCH_PID:-}" ] && pid_expr="echo $WATCH_PID"
+  ssh -o ConnectTimeout=8 "$HOST" "
+pid=\$($pid_expr)
+if [ -n \"\$pid\" ] && [ -d /proc/\$pid ]; then awk '{print \$14+\$15}' /proc/\$pid/stat; else echo exited; fi
+for h in /sys/class/hwmon/hwmon*; do [ -r \"\$h/name\" ] && grep -q macsmc \"\$h/name\" 2>/dev/null && cat \"\$h/temp1_input\" 2>/dev/null && break; done" 2>/dev/null
 }
-echo "watching $HOST for a quiet window (pid: ${WATCH_PID:-auto-detect})"
+# A single still minute is not a pause: the co-tenant's idle gaps can be
+# shorter than the leg's ~10-minute witness window (leg 53011695129 died on
+# exactly that race). Dispatch only after QUIET_SAMPLES consecutive still
+# minutes; the leg's own THERMAL_QUIET witness remains the final truth.
+QUIET_SAMPLES=${QUIET_SAMPLES:-5}
+if [ -n "${WATCH_PID:-}" ]; then
+  [[ "$WATCH_PID" =~ ^[0-9]+$ ]] || { echo "WATCH_PID must be numeric: '$WATCH_PID'" >&2; exit 2; }
+fi
+echo "watching $HOST for a quiet window (pid: ${WATCH_PID:-auto-detect}, ${QUIET_SAMPLES} consecutive still minutes)"
 prev=""
+quiet_streak=0
+last_kind=""
 while :; do
   read -r cur temp_milli <<<"$(sample | tr '\n' ' ' | awk '{print $1, $2}')"
-  if [ "${cur:-}" = exited ] || [ -z "${cur:-}" ]; then
-    echo "no serving pid: quiet"; break
+  if [ "${cur:-}" = exited ]; then
+    # The server is gone, but that is evidence too: it must hold for the
+    # whole streak, not one sample (a dying pid can blip between pgrep and
+    # /proc, or restart on the next minute). Streaks of different evidence
+    # kinds do not carry into each other.
+    [ "$last_kind" = exited ] || quiet_streak=0
+    quiet_streak=$(( quiet_streak + 1 ))
+    last_kind=exited
+    echo "no serving pid ($quiet_streak/$QUIET_SAMPLES)"
+    if [ "$quiet_streak" -ge "$QUIET_SAMPLES" ]; then
+      echo "QUIET-WINDOW (server absent for $quiet_streak consecutive minutes)"; break
+    fi
+    prev=""
+    sleep 60
+    continue
   fi
-  die_c=$(( temp_milli / 1000 ))  # macsmc hwmon exposes milli-degrees Celsius
+  # An incomplete sample (empty jiffies, or no readable macsmc temperature)
+  # is NOT quiet evidence: an empty arithmetic operand would evaluate to 0
+  # and pass the thermal gate with no reading behind it.
+  case "$temp_milli" in
+    ''|*[!0-9]*) die_c="" ;;
+    *) die_c=$(( temp_milli / 1000 )) ;;  # macsmc hwmon exposes milli-degrees Celsius
+  esac
+  if [ -z "${cur:-}" ] || [ -z "$die_c" ]; then
+    echo "incomplete sample (cur='${cur:-}' temp='${temp_milli:-}'): streak reset"
+    quiet_streak=0
+    prev=""
+    sleep 60
+    continue
+  fi
   if [ -n "$prev" ]; then
     delta=$(( cur - prev ))
     echo "delta=${delta} jiffies/60s die=${die_c}C"
-    if [ "$delta" -le 20 ] && [ "$die_c" -lt 72 ]; then
-      echo "QUIET-WINDOW (delta $delta, die ${die_c}C)"; break
+    # A negative delta (pid reuse or a jiffies counter reset) is not quiet.
+    if [ "$delta" -ge 0 ] && [ "$delta" -le 20 ] && [ "$die_c" -lt 72 ]; then
+      [ "$last_kind" = still ] || quiet_streak=0
+      quiet_streak=$(( quiet_streak + 1 ))
+      last_kind=still
+      if [ "$quiet_streak" -ge "$QUIET_SAMPLES" ]; then
+        echo "QUIET-WINDOW ($quiet_streak consecutive still minutes, delta $delta, die ${die_c}C)"; break
+      fi
+    else
+      quiet_streak=0
+      last_kind=""
     fi
   fi
   prev=$cur
   sleep 60
 done
 echo "dispatching $WORKFLOW on main"
-gh workflow dispatch "$WORKFLOW" --repo "$REPO" --ref main
+gh workflow run "$WORKFLOW" --repo "$REPO" --ref main
 RUN_ID=$(gh run list --repo "$REPO" --workflow "$WORKFLOW" --limit 1 --json databaseId -q '.[0].databaseId')
 RUN_URL="https://github.com/$REPO/actions/runs/$RUN_ID"
 echo "run: $RUN_URL"

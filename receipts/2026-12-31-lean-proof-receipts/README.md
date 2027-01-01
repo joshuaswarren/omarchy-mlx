@@ -1,4 +1,8 @@
-# Lean 4 kernel proof receipt (2026-12-31, PR 3054 refresh)
+# Lean 4 kernel proof receipt (2026-12-31, PR 3054 refresh; superseded)
+
+PR #3236 changed the pinned `device.h` and `primitives.cpp`. The
+[merged-tree receipt](../2026-12-31-lean-proof-receipts-d/README.md)
+replaces this directory's JSON and build log. The original description follows.
 
 Tooling receipt, no runtime change and no speed claim. PR #3054 rebased the
 opt-in B60 Vulkan flash tile-reuse change onto main and changed the pinned
@@ -8,7 +12,7 @@ went stale. This directory is the delete-and-regenerate refresh the receipt
 README prescribes. The prior README stays as history; its JSON and build log
 were removed because exactly one live receipt may exist.
 
-This directory holds the live **Lean 4 proof receipt**
+This directory previously held the **Lean 4 proof receipt**
 (`lean-proof-receipt.json`, schema `omarchy/lean-proof-receipt/v1`) required by
 the `coreglass-kernel-proof-receipts` CI job, plus the full `lake build`
 transcript behind it (`lake-build.log`).

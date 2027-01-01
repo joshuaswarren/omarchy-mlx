@@ -8,12 +8,13 @@ name: G24 wired-path ceiling receipt (quantized + speculative ABBA)
 # LIMIT of the wired path, NOT a trained-model 2x claim: the drafter is
 # fitted to the target's measured transition table, and the gate says so.
 #
-#   0  receipt substantiates the wired-path ceiling (Apple Silicon GPU,
+#   0  receipt substantiates the wired-path ceiling (receipted GPU: the
+#      pool's Intel Arc Pro B60 (BMG G21) eGPU or an Apple Silicon iGPU,
 #      provenance verified=match, summary recomputed from the legs,
 #      exact-match parity, bootstrap ratio CI low >= --min-ratio 2.0,
 #      >= --min-cycles 3, >= --min-tokens 64)
 #   2  receipt missing or unreadable
-#   3  malformed (schema, provenance, CPU/non-Apple device, smoke run, CPU
+#   3  malformed (schema, provenance, CPU/non-receipted device, smoke run, CPU
 #      inverse shim, summary not matching legs, ABBA or draft counters
 #      broken, null numbers)
 #   4  the ceiling claim is unmet (too few cycles/tokens, ratio CI below the
@@ -29,11 +30,15 @@ name: G24 wired-path ceiling receipt (quantized + speculative ABBA)
 # main commit, mlx.lock + overlay + patches, so it always carries
 # mx.fast.stq_decode (#3048) - into a $RUNNER_TEMP overlay venv, so a
 # serving wheel that predates #3048 cannot block the leg again.
-# Like egpu-pool.yml, egpu-slots.yml and g29-runner-smoke.yml this leg
-# takes the host GPU lock itself with `flock -n /tmp/m1-gpu.lock`, so a
-# busy GPU fails the dispatch instead of disturbing another run; the CPU
-# venv + wheel build runs BEFORE the lock (it never touches the GPU). The
-# hardware leg only ever runs on reviewed main.
+# Like egpu-slots.yml this leg reserves the host GPU with `flock -n
+# /tmp/m1-gpu.lock` held by a SACRIFICIAL SIBLING while the benchmark runs
+# outside the holder's tree: the host idle guard SIGTERMs the process tree
+# of any lock holder while the GPU is idle (runs 53027552900 and
+# 53035144365), so an in-tree flock cannot survive the harness's
+# post-GPU finalization. A busy GPU ends the dispatch 75; the locked
+# payload is bounded (`timeout -k 15s 30m`) and the CPU venv + wheel
+# build runs BEFORE any of this (it never touches the GPU). The hardware
+# leg only ever runs on reviewed main.
 
 on:
   pull_request:
@@ -146,12 +151,26 @@ jobs:
           # broke the moment it contained an apostrophe or a python -c, and
           # at c5c86b7fca that ended the quoted text early and the benchmark
           # ran outside the lock.
-          flock -n -E 75 /tmp/m1-gpu.lock bash scripts/ci/g24_leg.sh bench 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
-          rc=${PIPESTATUS[0]}
-          set -e
-          if [ "$rc" -eq 75 ]; then
+          # Sacrificial lock holder, the egpu-slots.yml pattern: jw16's idle
+          # guard SIGTERMs the process TREE of a /tmp/m1-gpu.lock holder
+          # whenever the GPU is idle with the lock held (run 53035144365:
+          # the flock-in-tree shape survived 19.5 min of GPU work and was
+          # killed 139 ms after the harness's last GPU op, so the receipt
+          # never got written). The holder is a sibling, and this
+          # benchmark tree stays outside it: if the holder loses the lock
+          # race, the dispatch ends 75; if the guard reaps the sleep holder
+          # mid-run, the harness's own receipt gates still arbitrate.
+          ( exec 9>/tmp/m1-gpu.lock && flock -n 9 && exec sleep 4000 ) &
+          holder=$!
+          sleep 1
+          if ! kill -0 "$holder" 2>/dev/null; then
             echo "GPU lock /tmp/m1-gpu.lock is busy; dispatch later" >&2
+            exit 75
           fi
+          timeout -k 15s 30m bash scripts/ci/g24_leg.sh bench 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
+          rc=${PIPESTATUS[0]}
+          kill "$holder" 2>/dev/null || true
+          set -e
           exit "$rc"
       - name: Upload the leg artifact
         if: always()

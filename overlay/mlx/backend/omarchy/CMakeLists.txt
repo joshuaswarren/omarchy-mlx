@@ -78,13 +78,17 @@ function(omarchy_shader name source)
   set(output_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
   set(spirv "${output_dir}/${name}.spv")
   set(header "${output_dir}/${name}.h")
+  set(sdpa_deps "")
+  if(source MATCHES "^shaders/sdpa_(add_bias|decode_(native|online(_q[48])?))[.]comp$")
+    set(sdpa_deps "${CMAKE_CURRENT_SOURCE_DIR}/shaders/sdpa_score.h")
+  endif()
   if(OMARCHY_GLSLC)
     add_custom_command(
       OUTPUT "${spirv}"
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${output_dir}"
       COMMAND "${OMARCHY_GLSLC}" -O --target-env=vulkan1.3 ${ARGN}
               "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${spirv}"
-      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${source}" ${sdpa_deps}
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_trig.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_half.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/inkling_sum_sq.h"
@@ -95,7 +99,7 @@ function(omarchy_shader name source)
       COMMAND "${CMAKE_COMMAND}" -E make_directory "${output_dir}"
       COMMAND "${OMARCHY_GLSLANG}" -V -Os --target-env vulkan1.3 ${ARGN}
               "${CMAKE_CURRENT_SOURCE_DIR}/${source}" -o "${spirv}"
-      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
+      DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/${source}" ${sdpa_deps}
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_trig.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/omarchy_half.h"
               "${CMAKE_CURRENT_SOURCE_DIR}/shaders/inkling_sum_sq.h"
@@ -249,6 +253,9 @@ omarchy_shader(fill_bf16 shaders/fill.comp -DUSE_BF16=1)
 omarchy_shader(softmax_f32 shaders/softmax_suffix.comp)
 omarchy_shader(softmax_f16 shaders/softmax_suffix.comp -DUSE_FP16=1)
 omarchy_shader(softmax_bf16 shaders/softmax_suffix.comp -DUSE_BF16=1)
+omarchy_shader(sdpa_add_bias_f32 shaders/sdpa_add_bias.comp)
+omarchy_shader(sdpa_add_bias_f16 shaders/sdpa_add_bias.comp -DUSE_FP16=1)
+omarchy_shader(sdpa_add_bias_bf16 shaders/sdpa_add_bias.comp -DUSE_BF16=1)
 omarchy_shader(softmax_normalize_f32 shaders/softmax_normalize.comp)
 omarchy_shader(softmax_normalize_f16 shaders/softmax_normalize.comp -DUSE_FP16=1)
 omarchy_shader(softmax_normalize_bf16 shaders/softmax_normalize.comp -DUSE_BF16=1)
@@ -509,6 +516,7 @@ omarchy_shader(qmm_vec_q4_word_subgroup_bf16_r2s4w2_fast_b1_hc_inject_epi shader
 omarchy_shader(qmm_vec_q4_word_subgroup_bf16_r2s32w2 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=32 -DQMM_W2=1 -DQMM_W2_UPFRONT=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=32 -DQMM_W2=1 -DQMM_W2_UPFRONT=1 -DQMM_FAST_ONLY=1)
 omarchy_shader(qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_b1 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=32 -DQMM_W2=1 -DQMM_W2_UPFRONT=1 -DQMM_FAST_ONLY=1 -DQMM_WORD_BATCH1=1)
+omarchy_shader(qmm_vec_q4_word_subgroup_bf16_r2s32w2_fast_midsb_b1 shaders/qmm_vec.comp -DUSE_BF16=1 -DUSE_SUBGROUP=1 -DQMM_VEC_Q4_WORD=1 -DROWS_PER_SLOT=2 -DSLOTS_PER_GROUP=32 -DQMM_W2=1 -DQMM_FAST_ONLY=1 -DQMM_Q4_MIDSB=1 -DQMM_WORD_BATCH1=1)
 # Decode column-geometry variants (MLX_OMARCHY_QMM_GEOM=<rows>x<slots>): same per-column chain, other columns per workgroup and threads per workgroup.
 # Batch-shared decode GEMV (default on, MLX_OMARCHY_QMV_BATCH=0 disables): up to four x rows
 # against one 2D weight, weight words read once per block.
@@ -1280,6 +1288,18 @@ omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms ${_QDQ_BASE} -DTILE_ROWS=12
 set(_QDQ_N1 shaders/qmm_coopmat.comp -DX_F32=1 -DOUT_BF16=1 -DFULL_N=1 -DRASTER_GM=1 -DLDS_PAD=1)
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1 ${_QDQ_N1} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1)
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1 ${_QDQ_N1} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1)
+# Load-ahead twins of the four K64 FullM/ShiftM builds: A is read with plain
+# indexing, one 8x8 block before use, instead of coopMatLoad. Same k chain.
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_ahead ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DA_AHEAD=1)
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_ahead ${_QDQ_BASE} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1 -DA_AHEAD=1)
+omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_k64_fm_ahead ${_QDQ_BASE} -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DA_AHEAD=1)
+omarchy_shader(qmm_coopmat_sg4_x32_fn_g4_pad_k64_fms_ahead ${_QDQ_BASE} -DTILE_ROWS=64 -DSG4=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1 -DA_AHEAD=1)
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fm_n1_ahead ${_QDQ_N1} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DA_AHEAD=1)
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_fms_n1_ahead ${_QDQ_N1} -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1 -DA_AHEAD=1)
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_ahead ${_QDQ_BASE}
+  -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DFUSED_SWIGLU=1 -DA_AHEAD=1)
+omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms_ahead ${_QDQ_BASE}
+  -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1 -DFUSED_SWIGLU=1 -DA_AHEAD=1)
 omarchy_shader(qmm_fma_f16 shaders/qmm_fma.comp)
 omarchy_shader(qmm_fma_precise_f16 shaders/qmm_fma.comp -DPRECISE_ACCUM=1)
 omarchy_shader(qmm_fma_bf16 shaders/qmm_fma.comp -DUSE_BF16=1)
