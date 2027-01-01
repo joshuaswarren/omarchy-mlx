@@ -58,9 +58,31 @@ from omarchy_mlx.dflash2_suffix import MarkovSuffixModel, attach_suffix_model
 
 SCHEMA = "spec-acceptance-profile/1"
 DEFAULT_PROMPT_TOKENS = 2048
-DEFAULT_STEPS = 64
+# The ceiling is a fraction of the emitted stream, so the stream must be long
+# enough for one differing token to sit BELOW it: 1/1024 = 0.098% < 0.1%. A
+# 64-token stream cannot express the claim at all (one token is already 1.56%).
+DEFAULT_STEPS = 1024
 DEFAULT_DIVERGENCE_CEILING = 0.001  # 0.1% of the generated stream
+EXIT_UNRESOLVED_CEILING = 2
+EXIT_REFUSED = 3
+EXIT_OVER_CEILING = 4
+EXIT_SPECULATIVE_PATH_DEFECT = 5
 ARMS = ("A", "S", "Q")
+
+
+def check_resolution(steps, ceiling):
+    """Refuse a ceiling the stream is too short to express.
+
+    ``steps`` tokens give a 1/steps resolution. A ceiling at or below one
+    token's share cannot be met OR missed by this run, so the number would be
+    a statement about the fixture rather than about divergence.
+    """
+    finest = 1.0 / int(steps)
+    if finest >= ceiling:
+        raise ValueError(
+            f"--steps {steps} resolves divergence no finer than {finest:.4%}, "
+            f"so it cannot show a ceiling of {ceiling:.4%}; use at least "
+            f"{math.ceil(1 / ceiling)} steps")
 
 
 def pair_rounds(flags, proposals):
@@ -208,6 +230,51 @@ def collect_stream(rows, max_tokens, label):
     return tokens, flags
 
 
+def build_result(args, env, text, target_a, layerwise, stq_info, smoke, arms, rule,
+                 prompt, verdicts):
+    """The receipt. A quantization verdict is present only when arm Q was scored."""
+    return {
+        "schema": SCHEMA,
+        "measurement": "per-round speculative acceptance and token divergence from a "
+                       "BF16 plain-greedy baseline on one fixed prompt",
+        "environment": env,
+        "config": {
+            "prompt_tokens": args.prompt_tokens,
+            "prompt_sha256": hashlib.sha256(bytes(prompt.tolist())).hexdigest(),
+            "max_tokens": args.steps, "seed": args.seed, "rule_target": rule,
+            "drafter_fit": "fit_rule over the transition table measured from the dense target"
+                           if rule else "MarkovSuffixModel(order=2).fit(prompt)",
+            "target": {"hidden_size": text.hidden_size,
+                       "num_hidden_layers": text.num_hidden_layers,
+                       "vocab_size": text.vocab_size,
+                       "weight_dtype": str(target_a.lm_head.weight.dtype)},
+            "layerwise": layerwise,
+            "mixed": {"stq": stq_info,
+                      "affine_predicate": "4-bit dominant, 8-bit lm_head and k/v, gates native",
+                      "binder": "mlx.omarchy_mixed.prepare_mixed",
+                      "cpu_stq_inverse": bool(smoke)},
+            "draft": {"block_size": abba.dflash2_config(
+                          text.hidden_size, text.vocab_size)["block_size"],
+                      "vocab": abba.DRAFT_VOCAB,
+                      "load": "load_dflash2 defaults (quant_bits=8, group_size=64)"},
+            "prompt_copy": False, "gate": False,
+            "arm_A": "stream_generate(plain_target, prompt, max_tokens)",
+            "arm_S": "the same BF16 weights with draft_model and no quantization",
+            "arm_Q": "the layerwise mixed weights with draft_model (the merged path)",
+            "divergence_ceiling": args.divergence_ceiling,
+            "ceiling_resolution": 1.0 / args.steps,
+        },
+        "arms": arms,
+        "pass": verdicts,
+        "valid_for_comparison": not smoke,
+    }
+
+
+def write_result(out, result):
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
+
+
 def profile(args):
     env, prov = abba.environment()
     print(env["provenance"]["line"])
@@ -309,59 +376,49 @@ def profile(args):
 
     reference = streams["A"][0]
     arms = {"A": {"tokens_sha256": hashlib.sha256(bytes(reference)).hexdigest()}}
-    for arm in ("S", "Q"):
+
+    def score(arm):
         rounds, truncated = pair_rounds(streams[arm][1], logs[arm])
-        arms[arm] = {
+        return {
             "tokens_sha256": hashlib.sha256(bytes(streams[arm][0])).hexdigest(),
             "divergence_vs_a": divergence(reference, streams[arm][0]),
             "acceptance": acceptance(rounds),
             "truncated_tail": truncated,
         }
 
+    # The same-weights arm is scored and judged FIRST. A defect in the draft
+    # and verify loop is a different claim from a quantization loss, and it
+    # gets its own exit code so the leg can fail on it instead of recording a
+    # negative result. When S diverges, Q is never scored and no quantization
+    # verdict reaches the receipt.
+    arms["S"] = score("S")
     spec_exact = arms["S"]["divergence_vs_a"]["differing"] == 0
+    if not spec_exact:
+        result = build_result(
+            args, env, text, target_a, layerwise, stq_info, smoke, arms, rule, prompt,
+            {"speculative_path_is_token_exact": False})
+        write_result(args.out, result)
+        print(f"divergence S vs A: {arms['S']['divergence_vs_a']['differing']}"
+              f"/{arms['S']['divergence_vs_a']['tokens']}, "
+              f"acceptance {arms['S']['acceptance']['overall_rate']:.4f} "
+              f"over {arms['S']['acceptance']['rounds']} rounds")
+        print("SPECULATIVE PATH DEFECT: the same BF16 weights through DFlash2 "
+              "diverged from plain BF16 greedy decode, so the draft/verify loop is "
+              "not token-exact. Arm Q was not scored and no quantization verdict was "
+              "written: fix the loop before measuring quantization.", file=sys.stderr)
+        return EXIT_SPECULATIVE_PATH_DEFECT
+
+    arms["Q"] = score("Q")
     under_ceiling = arms["Q"]["divergence_vs_a"]["fraction"] < args.divergence_ceiling
-    result = {
-        "schema": SCHEMA,
-        "measurement": "per-round speculative acceptance and token divergence from a "
-                       "BF16 plain-greedy baseline on one fixed prompt",
-        "environment": env,
-        "config": {
-            "prompt_tokens": args.prompt_tokens,
-            "prompt_sha256": hashlib.sha256(bytes(prompt.tolist())).hexdigest(),
-            "max_tokens": args.steps, "seed": args.seed, "rule_target": rule,
-            "drafter_fit": "fit_rule over the transition table measured from the dense target"
-                           if rule else "MarkovSuffixModel(order=2).fit(prompt)",
-            "target": {"hidden_size": text.hidden_size,
-                       "num_hidden_layers": text.num_hidden_layers,
-                       "vocab_size": text.vocab_size,
-                       "weight_dtype": str(target_a.lm_head.weight.dtype)},
-            "layerwise": layerwise,
-            "mixed": {"stq": stq_info,
-                      "affine_predicate": "4-bit dominant, 8-bit lm_head and k/v, gates native",
-                      "binder": "mlx.omarchy_mixed.prepare_mixed",
-                      "cpu_stq_inverse": bool(smoke)},
-            "draft": {"block_size": abba.dflash2_config(text.hidden_size, text.vocab_size)["block_size"],
-                      "vocab": abba.DRAFT_VOCAB,
-                      "load": "load_dflash2 defaults (quant_bits=8, group_size=64)"},
-            "prompt_copy": False, "gate": False,
-            "arm_A": "stream_generate(plain_target, prompt, max_tokens)",
-            "arm_S": "the same BF16 weights with draft_model and no quantization",
-            "arm_Q": "the layerwise mixed weights with draft_model (the merged path)",
-            "divergence_ceiling": args.divergence_ceiling,
-        },
-        "arms": arms,
-        "pass": {
-            "speculative_path_is_token_exact": spec_exact,
-            "quantization_divergence_under_ceiling": under_ceiling,
-        },
-        "valid_for_comparison": not smoke,
-    }
+    result = build_result(
+        args, env, text, target_a, layerwise, stq_info, smoke, arms, rule, prompt,
+        {"speculative_path_is_token_exact": True,
+         "quantization_divergence_under_ceiling": under_ceiling})
     bad = list(abba.nonfinite_paths(result))
     if bad:
         print(f"REFUSING TO EMIT NUMBERS: non-finite values at {bad}", file=sys.stderr)
-        return 2
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
+        return EXIT_UNRESOLVED_CEILING
+    write_result(args.out, result)
     for arm in ("S", "Q"):
         entry = arms[arm]
         print(f"divergence {arm} vs A: {entry['divergence_vs_a']['differing']}"
@@ -369,16 +426,11 @@ def profile(args):
               f" ({entry['divergence_vs_a']['fraction']:.6f}), "
               f"acceptance {entry['acceptance']['overall_rate']:.4f} "
               f"over {entry['acceptance']['rounds']} rounds")
-    if not spec_exact:
-        print("BF16 speculative decode diverged from plain BF16 decode: the draft/verify "
-              "path is not token-exact, so the quantized arm's divergence cannot be "
-              "attributed to quantization", file=sys.stderr)
-        return 4
     if not under_ceiling:
         print(f"REFUSING THE ATTRIBUTION: quantized divergence "
               f"{arms['Q']['divergence_vs_a']['fraction']:.6f} is outside the "
               f"{args.divergence_ceiling} ceiling", file=sys.stderr)
-        return 4
+        return EXIT_OVER_CEILING
     return 0
 
 
@@ -405,6 +457,16 @@ def self_test():
     # a legitimate zero-acceptance round: the anchor, then one bonus token
     rounds, truncated = pair_rounds([False, False], [3])
     assert rounds == [{"accepted": 0, "drafted": 3}] and not truncated
+
+    # A 64-token stream cannot express a 0.1% ceiling: one token is 1.56%.
+    check_resolution(1024, 0.001)
+    check_resolution(4096, 0.001)
+    for steps in (64, 100, 1000):
+        try:
+            check_resolution(steps, 0.001)
+            raise AssertionError(f"{steps} steps must not resolve a 0.1% ceiling")
+        except ValueError:
+            pass
 
     for flags, proposals in (
         ([False, True, False], []),             # a round no proposal explains
@@ -456,7 +518,8 @@ def main():
     parser.add_argument("--prompt-tokens", type=int, default=DEFAULT_PROMPT_TOKENS,
                         help="fixed prompt length in tokens (default: 2048)")
     parser.add_argument("--steps", type=int, default=DEFAULT_STEPS,
-                        help="emitted tokens per arm, prompt excluded (default: 64)")
+                        help="emitted tokens per arm, prompt excluded (default: 1024: "
+                             "the shortest stream that can resolve a 0.1%% ceiling)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--rule-target", action="store_true",
                         help="use the argmax-exact rule target instead of the random fixture")
@@ -473,10 +536,12 @@ def main():
         parser.error("--out is required")
     if args.prompt_tokens < 2:
         parser.error("--prompt-tokens must be at least 2")
-    if args.steps < 8:
-        parser.error("--steps must be at least 8 (one prefill token plus verify rounds)")
     if not math.isfinite(args.divergence_ceiling) or not 0 < args.divergence_ceiling <= 1:
         parser.error("--divergence-ceiling must be in (0, 1]")
+    try:
+        check_resolution(args.steps, args.divergence_ceiling)
+    except ValueError as exc:
+        parser.error(str(exc))
     return profile(args)
 
 

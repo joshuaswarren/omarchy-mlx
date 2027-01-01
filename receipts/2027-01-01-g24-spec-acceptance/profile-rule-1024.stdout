@@ -1,0 +1,6 @@
+provenance: mlx 0.32.5 mx=0.32.5 verified=match harness=23c5cc695-dirty core.cpython-311-x86_64-linux-gnu.so=sha256:488b7b2df84f738d libmlx.so=sha256:2ce0d7cd60baff1e
+arm A: 1024 tokens, 0 proposals
+arm S: 1024 tokens, 171 proposals
+arm Q: 1024 tokens, 171 proposals
+divergence S vs A: 0/1024 (0.000000), acceptance 1.0000 over 170 rounds
+divergence Q vs A: 0/1024 (0.000000), acceptance 1.0000 over 170 rounds

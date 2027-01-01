@@ -181,6 +181,43 @@ def test_leg_body_reaches_the_benchmark_when_unlocked(tmp_path):
     assert bench[bench.index("--out") + 1].endswith("g24/result.json")
     assert "--rule-target" in profile and profile[profile.index("--prompt-tokens") + 1] == "2048"
     assert profile[profile.index("--out") + 1].endswith("g24/profile.json")
+    # 64 steps cannot express a 0.1% ceiling; the leg must ask for 1024.
+    assert profile[profile.index("--steps") + 1] == "1024"
+
+def test_leg_fails_on_a_speculative_path_defect_and_records_a_ceiling_miss(tmp_path):
+    """Exit 5 is a broken draft/verify loop; exit 4 is a measurement.
+
+    The profile writes 5 when arm S (identical BF16 weights through DFlash2)
+    diverges from plain BF16, and 4 when only the quantized arm is over the
+    ceiling. Treating them alike once turned a real defect into a green leg,
+    so both outcomes are pinned here through the real leg body.
+    """
+    import os
+    import textwrap
+
+    repo = LEG_SCRIPT.parents[2]
+    for profile_rc, leg_rc in ((5, 5), (4, 0)):
+        stub = tmp_path / f"stub-{profile_rc}"
+        stub.write_text(textwrap.dedent(f"""
+            #!/usr/bin/env bash
+            case "$*" in
+              *spec_acceptance_profile*) exit {profile_rc} ;;
+            esac
+            exit 0
+        """))
+        stub.chmod(0o755)
+        rt = tmp_path / f"rt-{profile_rc}"
+        rt.mkdir()
+        env = dict(os.environ, LEG_PYTHON=str(stub), LEG_CYCLES="1", LEG_TOKENS="6",
+                   RUNNER_TEMP=str(rt), G24_LEG_BENCH_ONLY="1")
+        proc = subprocess.run(["bash", str(LEG_SCRIPT)], capture_output=True, text=True,
+                              timeout=90, check=False, env=env, cwd=repo)
+        assert proc.returncode == leg_rc, (profile_rc, proc.returncode, proc.stderr)
+        if profile_rc == 5:
+            assert "not token-exact" in proc.stderr, proc.stderr
+        else:
+            assert "negative result" in proc.stderr, proc.stderr
+
 
 # --- #3226/#3232: the leg builds its own pinned mlx into the overlay venv ---
 

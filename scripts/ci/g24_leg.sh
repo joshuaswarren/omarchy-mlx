@@ -75,12 +75,21 @@ run_benchmark() { # interpreter cycles tokens
 # result, so it must not stop the receipt upload.
 run_profile() { # interpreter
   local rc=0
+  # 1024 steps, not 64: a 64-token stream resolves divergence no finer than
+  # 1.56%, so it cannot express a 0.1% ceiling at all.
   "$1" scripts/spec_acceptance_profile.py \
-    --prompt-tokens 2048 --steps 64 --rule-target \
+    --prompt-tokens 2048 --steps 1024 --rule-target \
     --out "$OUT_DIR/profile.json" || rc=$?
+  # Exit 5 is a defect in the draft/verify loop (arm S diverged from plain
+  # BF16 on identical weights). That is a broken build, never a recorded
+  # negative result, so the leg fails on it. Exit 4 is only the quantized
+  # arm over the ceiling, which is a real measurement worth recording.
   if [ "$rc" -eq 4 ]; then
-    echo "g24 leg: profile recorded a divergence outside the ceiling (negative result)" >&2
+    echo "g24 leg: profile recorded a quantization divergence outside the ceiling (negative result)" >&2
     return 0
+  fi
+  if [ "$rc" -eq 5 ]; then
+    echo "g24 leg: profile found the speculative path is not token-exact; failing the leg" >&2
   fi
   return "$rc"
 }

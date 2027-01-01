@@ -10,10 +10,11 @@ prompt. Three arms in one process, one wheel:
 | S | the same BF16 weights | DFlash2 suffix drafting |
 | Q | layerwise mixed oQ3e 4/8-bit + one STQ-4 `pair1-w16-v1` expert bank | DFlash2 suffix drafting |
 
-S against A is the control that makes the claim possible. Both arms run
-byte-identical weights through different loops, so divergence there is a
-draft/verify defect and the run exits 4 before it scores the quantized arm.
-Q against A is the quantization number, held under a 0.1% ceiling.
+S against A is the control that makes the attribution possible. Both arms run
+byte-identical weights through different loops, so a differing token there is a
+draft/verify defect. S is scored first and the run exits **5** when it differs:
+arm Q is then never scored and no quantization verdict is written. Q against A
+is the quantization number and exits 4 when it exceeds the ceiling.
 
 Host and boot identifiers, local paths and process listings are redacted.
 `SHA256SUMS` covers every file here; the numbers are unmodified.
@@ -22,9 +23,9 @@ Host and boot identifiers, local paths and process listings are redacted.
 
 - `mlx-cpu` 0.32.5 (`mlx 0.32.5 mx=0.32.5 verified=match`), x86_64 CPU oracle
   container, kernel `7.0.14-37-pve`. **Not** an Apple Silicon device number:
-  both receipts record `valid_for_comparison: false`.
+  every receipt records `valid_for_comparison: false`.
 - `mlx-lm` 0.32.0 with this tree's `patches/` series applied by
-  `scripts/apply-mlx-lm-patches.sh`; harness at commit `3450df84a` (dirty).
+  `scripts/apply-mlx-lm-patches.sh`.
 - `MLX_TEST_UPSTREAM_CPU=1`, `MLX_OMARCHY_DFLASH2_KERNELS=0`. The STQ-4 bank
   ran on the documented CPU inverse shim (`install_stq_cpu_inverse`), which
   reconstructs the bank through `tests/stq4_fixture.unpack_reference`.
@@ -34,34 +35,71 @@ Host and boot identifiers, local paths and process listings are redacted.
 - Micro Inkling-2 target from `tests/test_mlx_lm_inkling2_load.micro_model_args`
   at hidden 128 (STQ packs 128-wide tiles), random init at seed 0, float32.
   The DFlash2 drafter is `load_dflash2` defaults (quant_bits 8, group 64).
-- Commands:
-  - `python3 scripts/spec_acceptance_profile.py --prompt-tokens 2048 --steps 64 --rule-target --out profile-rule-2048.json`
-    (exit 0)
-  - `python3 scripts/spec_acceptance_profile.py --prompt-tokens 2048 --steps 64 --out profile-random-2048.json`
-    (exit 4, a recorded negative result)
+- Harness commit per file, from the `provenance` line each run printed:
+  - `profile-rule-2048.json` — `3450df84a-dirty`
+  - `profile-rule-1024.json` — `23c5cc695-dirty`
+  - `profile-random-2048.json` — `0091330c2-dirty` (pre-dates the 1024 default
+    and the S-first ordering; kept as the original measurement)
+- Commands, all `--prompt-tokens 2048`:
+  - `--steps 1024 --rule-target --out profile-rule-1024.json` (exit 0)
+  - `--steps 64 --rule-target --out profile-rule-2048.json` (exit 0)
+  - `--steps 64 --out profile-random-2048.json` (exit 4, a recorded negative
+    result)
 
-## Result — the goal's configuration, argmax-exact rule target
+## Resolution: why 1024 steps, not 64
+
+The ceiling is a fraction of the emitted stream, so one token must be able to
+fall below it. Over 64 tokens one differing token is 1.56%; over 1024 it is
+0.098%. A 64-token run therefore cannot show a 0.1% ceiling at all — it can
+only pass. `check_resolution` now refuses such a run:
+
+```
+--steps 64 resolves divergence no finer than 1.5625%, so it cannot show a
+ceiling of 0.1000%; use at least 1000 steps
+```
+
+The 64-step receipts below are kept because they were the first measurements
+and their hashes are already published. They are labelled as unable to
+express the ceiling, and the 1024-step rule run is the one that meets the goal.
+
+## Result — the goal's configuration, argmax-exact rule target, 1024 steps
 
 | | S vs A | Q vs A |
 |---|---:|---:|
-| differing tokens | 0 / 64 | **0 / 64** |
+| differing tokens | 0 / 1024 | **0 / 1024** |
 | divergence fraction | 0.000000 | **0.000000** |
-| first differing index | — | — |
-| verify rounds | 10 | 10 |
-| drafted / accepted | 50 / 50 | 50 / 50 |
+| verify rounds | 170 | 170 |
+| drafted / accepted | 850 / 850 | 850 / 850 |
 | acceptance rate | 1.000 | 1.000 |
 | tokens per round | 6.00 | 6.00 |
-| acceptance at each draft position | 1.0 x5 | 1.0 x5 |
 
 `pass: speculative_path_is_token_exact: true, quantization_divergence_under_ceiling: true`.
+`ceiling_resolution` 0.000977 is below the 0.001 ceiling, so this run can
+express the claim and it meets it.
+
+Token accounting: 1024 emitted = 1 prefill anchor + 170 complete rounds of 6
+tokens + 3 accepted drafts of a 171st round that `max_tokens` cut before its
+bonus token. Those 3 tokens belong to no scored round, the 171st proposal has
+no bonus to close it, and `truncated_tail: true` records that. 171 proposals
+were observed, 170 were scored.
+
 The drafter is fitted on the transition table MEASURED from the dense target,
 so a quantized weight change that moved any argmax would have failed the
-comparison; none moved. The remaining 5 tokens of the 64 are the prefill
-anchor and a truncated tail: the stream ends inside an accepted run, whose
-proposal has no bonus token, so `truncated_tail: true` and that proposal is
-not scored as a round.
+comparison. None moved.
 
-## Result — random micro target (the 0.599x mechanism)
+## Result — rule target at 64 steps (the first measurement)
+
+| | S vs A | Q vs A |
+|---|---:|---:|
+| differing tokens | 0 / 64 | 0 / 64 |
+| verify rounds | 10 | 10 |
+| drafted / accepted | 50 / 50 | 50 / 50 |
+
+64 emitted = 1 anchor + 10 rounds of 6 + 3 truncated-tail drafts (11 proposals,
+10 scored). This run cannot express the ceiling, so it shows the path works
+and not that the goal is met. It is superseded by the 1024-step run above.
+
+## Result — random micro target, 64 steps
 
 | | S vs A | Q vs A |
 |---|---:|---:|
@@ -72,39 +110,38 @@ not scored as a round.
 | acceptance rate | 0.000 | 0.000 |
 | tokens per round | 1.00 | 1.00 |
 
-This is the measured shape behind the 0.599x B/A ratio in
-`receipts/2026-12-29-g24-spec-quant-abba`: 304 drafted tokens, none accepted.
-Every round pays a full draft and a full verify forward to advance one token,
-so the speculative path is strictly slower than plain decode. S — identical
-weights, same loop, no quantization — is token-exact, which rules the
-draft/verify machinery out as the cause.
+304 drafted tokens, none accepted. Every round pays a full draft and a full
+verify forward to advance one token. S — identical weights, same loop, no
+quantization — is token-exact, which rules the draft/verify machinery out.
 
-Two separate causes stack here, and they are not both quantization:
+Two causes stack here, and they are not the same:
 
-1. **Acceptance.** The drafter is a Markov suffix model fitted on the 7-token
-   prompt. Against a random-init micro target there is no transferable
-   structure, so no proposal ever matches. The merged path's cost model
-   assumes acceptance.
-2. **Argmax.** Once the quantized target runs, its own greedy tokens differ
+1. **Acceptance.** The drafter is an order-2 Markov table fitted on the whole
+   2048-token prompt, and the prompt is random ids, so it carries no
+   learnable structure for the drafter to transfer. No proposal ever matches.
+2. **Argmax.** Once the quantized target runs, its own greedy token differs
    from BF16 at position 0, so the streams separate immediately even though
    the drafter is equally uninformative in both arms.
 
-The goal's attribution holds where it can be tested cleanly: on a target
-whose argmax is stable by construction, quantization alone moves nothing,
-which is what a kernel-versus-precision question needs. On an arbitrary
-target, a loss of acceptance is expected from an unfitted drafter, and the
-0.599x ratio is that cost, not evidence of a kernel defect.
+**This run makes the 0.599x mechanism likely; it does not measure it.** The
+0.599x receipt (`receipts/2026-12-29-g24-spec-quant-abba`) fitted its drafter
+on a 7-token prompt and used the shipped fixture; this run fits 2048 tokens of
+a different prompt. What both share is zero acceptance on a target with no
+learnable structure, and what this run adds is the control that separates the
+loop from the weights.
 
 ## Verification run with this change
 
-- `--self-test`: pairing, acceptance and divergence assertions. Passes.
+- `--self-test`: pairing, acceptance, divergence, and the resolution refusal.
+  Passes.
 - `tests/test_spec_acceptance_profile.py`, 5 tests including an in-process
   patched-mlx-lm run. Passes.
-- `tests/test_g24_spec_quant_gate.py`, 13 tests including the leg-body
-  invocation order. Passes.
+- `tests/test_g24_spec_quant_gate.py`, 14 tests, including exit 5 failing the
+  leg and exit 4 still recording. Passes.
 
 ## Next
 
-The Apple Silicon number for the goal's configuration comes from the G24
-eGPU leg (`g24-egpu-bench.yml`), which now runs the profile on the 2048-token
-rule target after the ABBA benchmark. This container has no Apple GPU.
+The Apple Silicon number for the goal's configuration comes from the G24 eGPU
+leg (`g24-egpu-bench.yml`), which now runs the profile at 1024 steps on the
+2048-token rule target after the ABBA benchmark. This container has no Apple
+GPU.

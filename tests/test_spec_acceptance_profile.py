@@ -75,11 +75,13 @@ from pathlib import Path
 sys.path[:0] = [str(Path(sys.argv[1]).parent), {str(REPO)!r}]
 from scripts import spec_acceptance_profile
 sys.argv = ['spec_acceptance_profile', '--prompt-tokens', '8', '--steps', '12',
+            '--divergence-ceiling', '0.1',
             '--rule-target', '--out', {str(out)!r}]
 assert spec_acceptance_profile.main() == 0
 r = json.load(open({str(out)!r}))
 assert r['schema'] == 'spec-acceptance-profile/1', r['schema']
 assert r['config']['prompt_tokens'] == 8 and r['config']['max_tokens'] == 12
+assert r['config']['ceiling_resolution'] < r['config']['divergence_ceiling']
 stq = r['config']['mixed']['stq']
 assert stq['mode'] == 'pair1-w16-v1' and stq['path'].endswith('down_proj'), stq
 assert r['config']['prompt_copy'] is False and r['config']['gate'] is False
