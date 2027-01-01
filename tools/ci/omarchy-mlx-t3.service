@@ -3,10 +3,13 @@
 #   git clone https://github.com/joshuaswarren/omarchy-mlx.git ~/src/omarchy-mlx-ci
 #   cp scripts/ci/darkhorse_build.py scripts/ci/darkhorse-worker.sh \
 #      ~/.local/lib/omarchy-mlx-ci/          # provisioned copy, no checkout needed there
-#   printf 'DARKHORSE_T3_PROJECT=<the omarchy-mlx workspace project id>\n' \
+#   printf 'DARKHORSE_T3_PROJECT=<the omarchy-mlx workspace project id>\nDARKHORSE_T3_POOL=<a pool id whose threads execute on this host>\n' \
 #     > ~/.config/omarchy-mlx-t3.env
 #   cp tools/ci/omarchy-mlx-t3.service tools/ci/omarchy-mlx-t3.timer \
 #      ~/.config/systemd/user/
+# A cloud coder runs the command in its own sandbox and the dispatcher's marker
+# never appears; DARKHORSE_T3_POOL pins the pool that was proven host-side.
+# Without it the pick narrows to the launcher's own local coder (opencode).
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now omarchy-mlx-t3.timer
 # gh must be logged in with Actions write to this repo: every run lands its

@@ -58,24 +58,44 @@ class DarkhorseBuild(unittest.TestCase):
             {'id': 'no-endpoint', 'runner': 't3', 'metered': False},
             {'id': 'omp-worker', 'runner': 'omp', 'metered': False,
              'endpoint': 'http://127.0.0.1/mcp'},
-            {'id': 'mlx-t3', 'runner': 't3', 'metered': False,
+            {'id': 'cloud-sandbox', 'runner': 't3', 'metered': False,
+             'provider': 'devin', 'endpoint': 'http://127.0.0.1/mcp'},
+            {'id': 'mlx-t3', 'runner': 't3', 'metered': False, 'provider': 'opencode',
              'endpoint': 'http://127.0.0.1/mcp'},
         ]
         recorded = {}
         self.assertEqual(build_module.select_pool(pools, stub_picker(recorded))['id'], 'stub-pick')
+        # A cloud coder runs the command in its own sandbox: without a pin,
+        # only the launcher's local coder survives the filter.
         self.assertEqual([p['id'] for p in recorded['candidates']], ['mlx-t3'])
         # A fixed build command is scoped work: tier T1, worker route.
         self.assertEqual(recorded['assignment']['tier'], 'T1')
         self.assertEqual(recorded['route'], 'worker')
         with self.assertRaises(SystemExit):
-            build_module.select_pool(pools[:3], stub_picker({}))
+            build_module.select_pool(pools[:4], stub_picker({}))
+
+    def test_select_pool_pins_the_ci_host_pool(self):
+        # DARKHORSE_T3_POOL pins one pool whose threads are known to execute
+        # on the CI host, whatever provider backs it.
+        pools = [
+            {'id': 'cloud-sandbox', 'runner': 't3', 'metered': False,
+             'provider': 'devin', 'endpoint': 'http://127.0.0.1/mcp'},
+            {'id': 'ci-host-pool', 'runner': 't3', 'metered': False,
+             'provider': 'pi', 'endpoint': 'http://127.0.0.1/mcp'},
+        ]
+        recorded = {}
+        picked = build_module.select_pool(pools, stub_picker(recorded), 'ci-host-pool')
+        self.assertEqual(picked['id'], 'stub-pick')
+        self.assertEqual([p['id'] for p in recorded['candidates']], ['ci-host-pool'])
+        with self.assertRaises(SystemExit):
+            build_module.select_pool(pools, stub_picker({}), 'missing-pool')
 
     @unittest.skipUnless(importlib.util.find_spec('darkhorse'), 'requires Darkhorse Crew')
     def test_select_pool_uses_the_crew_picker(self):
         from darkhorse.packs.crew import pool_picker
         pool = build_module.select_pool([
-            {'id': 'mlx-t3', 'runner': 't3', 'provider': 'pi', 'model': 'default',
-             'family': 'pi', 'tiers': ['T1', 'T2', 'T3'], 'max_concurrency': 4,
+            {'id': 'mlx-t3', 'runner': 't3', 'provider': 'opencode', 'model': 'local-coder',
+             'family': 'qwen', 'tiers': ['T0', 'T1'], 'max_concurrency': 1,
              'metered': False, 'endpoint': 'http://127.0.0.1/mcp'},
         ], pool_picker.PoolPicker)
         self.assertEqual(pool['id'], 'mlx-t3')

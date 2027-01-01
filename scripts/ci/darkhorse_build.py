@@ -10,10 +10,13 @@ clone of this repository:
 The dispatcher fetches the pinned main commit from GitHub, hands the Darkhorse
 T3 pool one fixed command (scripts/ci/darkhorse-worker.sh), and verifies the
 completion marker and the build output hashes itself: the worker's word is
-never the acceptance. The pool comes from the host's Darkhorse Crew pools.json:
-a T3 Code runner (runner=t3) that is unmetered and names an endpoint - a cloud
-coder cannot reach the dispatcher's build directory. The scheduling tier for a
-fixed build command is T1 (scoped work), not T3 (planning/hard reasoning).
+never the acceptance. The pool comes from the host's Darkhorse Crew pools.json: a T3 Code runner
+(runner=t3) that is unmetered and names an endpoint, at the T1 scheduling tier
+for a fixed build command (scoped work; T3 is the planning/hard reasoning
+tier). A cloud coder cannot reach the dispatcher's build directory, so without
+DARKHORSE_T3_POOL the pick narrows to the launcher's own local coder
+(provider opencode); set DARKHORSE_T3_POOL to a pool id to pin the one pool
+whose threads are known to execute on this host.
 
 Exit nonzero on dispatch, build, test or receipt failure.
 
@@ -66,11 +69,19 @@ def main_revision():
     return sha
 
 
-def select_pool(configured, picker):
+def select_pool(configured, picker, pool_id=None):
     candidates = [p for p in configured
                   if p['runner'] == 't3' and p.get('endpoint') and not p['metered']]
     # T3 Code is the runner. The independent workload tier for a fixed
     # build command is T1 (scoped work), not T3 (planning/hard reasoning).
+    # The picked pool's threads must execute on this host: a cloud coder runs
+    # the command in its own sandbox and the dispatcher's marker never appears.
+    # Without a pin, the only documented host-side coder is the launcher's
+    # own (provider opencode).
+    if pool_id:
+        candidates = [p for p in candidates if p['id'] == pool_id]
+    else:
+        candidates = [p for p in candidates if p['provider'] == 'opencode']
     pool = picker(candidates).choose({'tier': 'T1'}, route='worker')
     if not pool:
         raise SystemExit('No eligible unmetered Darkhorse T3 pool')
@@ -180,7 +191,8 @@ def build(sha):
     project = os.environ.get('DARKHORSE_T3_PROJECT', '')
     if not re.fullmatch(r'[\w-]+', project):
         raise SystemExit('Set DARKHORSE_T3_PROJECT to the repository\'s T3 project ID')
-    pool = select_pool(pools.load(pools.pools_path()), pool_picker.PoolPicker)
+    pool = select_pool(pools.load(pools.pools_path()), pool_picker.PoolPicker,
+                       os.environ.get('DARKHORSE_T3_POOL') or None)
     failure = None       # the receipt's one-line cause
     failure_exc = None   # the original exception, re-raised after landing
     worker_id = ''
