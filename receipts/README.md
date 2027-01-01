@@ -973,6 +973,7 @@ see docs for the repo's receipt standard.
 - [2026-12-31-lean-proof-receipts-qmm-load-ahead](2026-12-31-lean-proof-receipts-qmm-load-ahead/) — Lean 4 kernel proof receipt for the QMM load-ahead merge
 - [2027-01-01-lean-proof-receipts-g13c-rebase](2027-01-01-lean-proof-receipts-g13c-rebase/) — Lean 4 kernel proof receipt for the #3066 G13C rebase onto main
 - [2027-01-01-lean-proof-receipts-head-select](2027-01-01-lean-proof-receipts-head-select/) — Lean 4 kernel proof receipt for the head-select GPU-evidence merge (superseded)
+- [2027-01-01-m6-mini-video-gpu-parity](2027-01-01-m6-mini-video-gpu-parity/) — M6 mini hardware video decode and GPU Compute AI (G42)
 - [agentic-kv-hot-cold](agentic-kv-hot-cold/) — agentic-kv-hot-cold
 - [r98-kv-footprint](r98-kv-footprint/) — R98: KV-cache memory footprint per ctx, Qwen3-4B-Instruct-2507-4bit
 - [upstream-watch](upstream-watch/) — Upstream-watch triage — 2026-10-05
