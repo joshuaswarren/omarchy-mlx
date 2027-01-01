@@ -1,0 +1,220 @@
+{
+ "boot": {
+  "boot_hash": "1a9b23756a0e0130",
+  "boot_time_utc": "2027-01-01T18:26:33+00:00",
+  "kernel": "7.3.0-k114c-ARCH-m5-3in1r2",
+  "uptime_s": 4066.5
+ },
+ "data_kind": "hardware",
+ "detected": {
+  "display": true,
+  "ethernet": true,
+  "mlx_nax": false,
+  "wifi": true
+ },
+ "devices": {
+  "display": {
+   "connectors": [
+    {
+     "connector": "card2-DP-1",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-2",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-3",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-4",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-5",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-6",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-7",
+     "edid": {
+      "manufacturer": "APP",
+      "model_year": 2022,
+      "monitor_name": null
+     },
+     "enabled": "enabled",
+     "five_k_modes": [
+      "5120x2880"
+     ],
+     "mode_count": 4,
+     "preferred_mode": "5120x2880",
+     "status": "connected"
+    },
+    {
+     "connector": "card2-DP-8",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-9",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-eDP-1",
+     "edid": {
+      "manufacturer": "APP",
+      "model_year": 2024,
+      "monitor_name": null
+     },
+     "enabled": "enabled",
+     "five_k_modes": [],
+     "mode_count": 26,
+     "preferred_mode": "3024x1986",
+     "status": "connected"
+    }
+   ]
+  },
+  "ethernet": {
+   "interfaces": [
+    {
+     "carrier": 1,
+     "driver": "atlantic",
+     "duplex": "full",
+     "name": "enP1p7s0",
+     "operstate": "up",
+     "speed_mbps": 10000
+    },
+    {
+     "carrier": 1,
+     "driver": "thunderbolt-net",
+     "duplex": "full",
+     "name": "thunderbolt0",
+     "operstate": "up",
+     "speed_mbps": 40000
+    }
+   ]
+  },
+  "mlx_nax": {
+   "compute_header_found": false,
+   "data_kind": "hardware",
+   "device": null,
+   "error_tail": [
+    "Traceback (most recent call last):",
+    "  File \"<string>\", line 5, in <module>",
+    "    mx.random.seed(0)",
+    "    ~~~~~~~~~~~~~~^^^",
+    "RuntimeError: [omarchy] the Vulkan loader found no usable driver (vkCreateInstance returned VK_ERROR_INCOMPATIBLE_DRIVER). Is the Mesa Honeykrisp driver installed?"
+   ],
+   "kernel_counts": {},
+   "matmul_size": 1024,
+   "mlx_version": null,
+   "nax_dispatches": 0,
+   "nax_env_knobs": {},
+   "nax_kernel_counts": {},
+   "numerical_result": null,
+   "provenance": "provenance: mlx-omarchy 0.32.4.dev202612031906+9a89fad90 mx=0.32.4.dev202612031906+9a89fad90 verified=match harness=d809b9967 core.cpython-314-aarch64-linux-gnu.so=sha256:394de24066e5d6d7 libmlx.so=sha256:8b9cf42841721799",
+   "rc": 1
+  },
+  "wifi": {
+   "interfaces": [
+    {
+     "carrier": 1,
+     "driver": "apple_centauri_t6050",
+     "name": "wlan0",
+     "operstate": "up",
+     "up": true
+    }
+   ],
+   "phy_count": 1
+  }
+ },
+ "env_knobs": {},
+ "generated_at": "2027-01-01T19:34:19+00:00",
+ "host": {
+  "machine": "aarch64",
+  "placeholder": "m5_max",
+  "release": "7.3.0-k114c-ARCH-m5-3in1r2",
+  "system": "Linux"
+ },
+ "reboot": {
+  "commanded_by_ci": false,
+  "method": "external"
+ },
+ "schema": "omarchy-mlx/m5-boot-check.v1",
+ "source_commit": "d809b99670e2e8259fe260ca02a6eb28b25e8665"
+}

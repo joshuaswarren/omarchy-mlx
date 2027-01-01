@@ -1,0 +1,229 @@
+{
+ "boot": {
+  "boot_hash": "1a9b23756a0e0130",
+  "boot_time_utc": "2027-01-01T18:26:33+00:00",
+  "kernel": "7.3.0-k114c-ARCH-m5-3in1r2",
+  "uptime_s": 4054.4
+ },
+ "data_kind": "hardware",
+ "detected": {
+  "display": true,
+  "ethernet": true,
+  "mlx_nax": true,
+  "wifi": true
+ },
+ "devices": {
+  "display": {
+   "connectors": [
+    {
+     "connector": "card2-DP-1",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-2",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-3",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-4",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-5",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-6",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-7",
+     "edid": {
+      "manufacturer": "APP",
+      "model_year": 2022,
+      "monitor_name": null
+     },
+     "enabled": "enabled",
+     "five_k_modes": [
+      "5120x2880"
+     ],
+     "mode_count": 4,
+     "preferred_mode": "5120x2880",
+     "status": "connected"
+    },
+    {
+     "connector": "card2-DP-8",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-DP-9",
+     "edid": {
+      "manufacturer": null,
+      "model_year": null,
+      "monitor_name": null
+     },
+     "enabled": "disabled",
+     "five_k_modes": [],
+     "mode_count": 0,
+     "preferred_mode": null,
+     "status": "disconnected"
+    },
+    {
+     "connector": "card2-eDP-1",
+     "edid": {
+      "manufacturer": "APP",
+      "model_year": 2024,
+      "monitor_name": null
+     },
+     "enabled": "enabled",
+     "five_k_modes": [],
+     "mode_count": 26,
+     "preferred_mode": "3024x1986",
+     "status": "connected"
+    }
+   ]
+  },
+  "ethernet": {
+   "interfaces": [
+    {
+     "carrier": 1,
+     "driver": "atlantic",
+     "duplex": "full",
+     "name": "enP1p7s0",
+     "operstate": "up",
+     "speed_mbps": 10000
+    },
+    {
+     "carrier": 1,
+     "driver": "thunderbolt-net",
+     "duplex": "full",
+     "name": "thunderbolt0",
+     "operstate": "up",
+     "speed_mbps": 40000
+    }
+   ]
+  },
+  "mlx_nax": {
+   "compute_header_found": true,
+   "data_kind": "hardware",
+   "device": "Apple M5 Max (G17C B1)",
+   "error_tail": [],
+   "kernel_counts": {
+    "BinarySimpleF32": 8388610,
+    "CastBF16F32": 1048576,
+    "CastF32BF16": 2097152,
+    "CastU32F32": 2097152,
+    "ElementwiseF32": 4194308,
+    "MatmulBF16Coopmat16Nax": 1048576,
+    "RandomBitsU32": 2097160,
+    "ReduceRowChunkF32": 64,
+    "ReduceRowCombineF32": 1
+   },
+   "matmul_size": 1024,
+   "mlx_version": "0.32.4.dev202612031906+9a89fad90",
+   "nax_dispatches": 1048576,
+   "nax_env_knobs": {},
+   "nax_kernel_counts": {
+    "MatmulBF16Coopmat16Nax": 1048576
+   },
+   "numerical_result": "-53337.5078125",
+   "provenance": "provenance: mlx-omarchy 0.32.4.dev202612031906+9a89fad90 mx=0.32.4.dev202612031906+9a89fad90 verified=match harness=d809b9967 core.cpython-314-aarch64-linux-gnu.so=sha256:394de24066e5d6d7 libmlx.so=sha256:8b9cf42841721799",
+   "rc": 0
+  },
+  "wifi": {
+   "interfaces": [
+    {
+     "carrier": 1,
+     "driver": "apple_centauri_t6050",
+     "name": "wlan0",
+     "operstate": "up",
+     "up": true
+    }
+   ],
+   "phy_count": 1
+  }
+ },
+ "env_knobs": {
+  "MLX_OMARCHY_RECOGNITION_BACKEND": "gpu",
+  "VK_ICD_FILENAMES": "/usr/share/vulkan/icd.d/aurora_icd.aarch64.json"
+ },
+ "generated_at": "2027-01-01T19:34:07+00:00",
+ "host": {
+  "machine": "aarch64",
+  "placeholder": "m5_max",
+  "release": "7.3.0-k114c-ARCH-m5-3in1r2",
+  "system": "Linux"
+ },
+ "reboot": {
+  "commanded_by_ci": false,
+  "method": "external"
+ },
+ "schema": "omarchy-mlx/m5-boot-check.v1",
+ "source_commit": "d809b99670e2e8259fe260ca02a6eb28b25e8665"
+}

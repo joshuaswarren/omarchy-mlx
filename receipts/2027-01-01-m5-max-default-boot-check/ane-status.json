@@ -1,0 +1,32 @@
+{
+  "recorded_at": "2027-01-01T19:34:07+00:00",
+  "host_placeholder": "m5_max",
+  "kernel": "7.3.0-k114c-ARCH-m5-3in1r2",
+  "package": "omarchy-ane 0.5.14-1",
+  "sysfs": {
+    "node": "/dev/accel/accel0",
+    "driver": "ane_t6021",
+    "modalias": "of:Nneural-processorT(null)Capple,t6050-ane",
+    "firmware_stage": "probe",
+    "wedged": 0,
+    "ane_stats": {
+      "busy_ns": 0,
+      "jobs": 0
+    }
+  },
+  "ane_smoke": {
+    "command": "python3 tools/ane_smoke.py",
+    "rc": 1,
+    "output": {
+      "ane": "unavailable",
+      "node": "/dev/accel/accel0",
+      "chip": "t6050",
+      "error": "t6050: no omarchy-ane driver for this chip"
+    }
+  },
+  "ane_check": {
+    "command": "/usr/bin/omarchy-ane-check",
+    "rc": 1,
+    "summary": "driver_source=intree (ane: (builtin)); UNTESTED SoC: t6050; FAIL no omarchy-ane driver supports the t6050 ANE"
+  }
+}
