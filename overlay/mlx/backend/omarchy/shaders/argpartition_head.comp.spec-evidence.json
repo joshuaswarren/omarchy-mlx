@@ -2,7 +2,7 @@
   "schema": "coreglass/spec-evidence/v1",
   "prov": "measured",
   "source_sha256": "e3a10a5713572261d2f30b8bf024b119f22795c6c4b73362fa7d0ec144fe618a",
-  "backend": "Vulkan 1.4.363 on Borealis (Honeykrisp), Apple M1 Max (G13C C0), host jw16-linux, kernel 7.3.0-6-2-egpu-ARCH",
+  "backend": "Vulkan 1.4.363 on Borealis (Honeykrisp), Apple M1 Max (G13C C0), host <m1-max-egpu-host>, kernel 7.3.0-6-2-egpu-ARCH",
   "driver_sha256": "d85408e6e7fbcb6a01d2ad1ed265412304dd0f3e26ed997f3378d109824767b0",
   "fixture": "float32 rows of 8193 to 1048576 elements with argpartition(x, 511) (512 picks): Qwen4 QSA block-pick scores (negated relu sums, last third +inf), random, all-equal, five-values, signed zeros, fewer-visible-than-k, NaN/+inf/-inf mixes, mostly-NaN and subnormal rows, one leading element so rows start at a nonzero offset. Every case is compared against a host std::stable_sort on the documented order-preserving sign-flip key map (NaN last, -0.0 equal to +0.0) over two device runs on the same input; a device that flushes subnormals may reorder equal-zero ties, which the row-order check tolerates. The device row is a permutation whose FIRST kth+1 indices must equal the stable sort's head bit for bit; the tail is the unordered permutation ArgPartition promises, so the capture digests cover exactly the first 512 indices of every row (2048 bytes for the one-row shapes) and output_bytes is the full row buffer.",
   "captures": [
