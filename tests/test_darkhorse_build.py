@@ -53,8 +53,16 @@ def fixture_origin(tmp):
     return origin, head
 
 
-def run_dispatch(send, probes, timeout='30', poll='0'):
-    """Runs dispatch against a stand-in T3 adapter; returns the adapter and the worker id or the error."""
+def run_dispatch(send, probes, timeout='30', poll='0', marker=None):
+    """Runs dispatch against a stand-in T3 adapter; returns the adapter and the worker id or the error.
+
+    marker: a callable run before dispatch, so a test can simulate the worker
+    writing the completion marker (or not) while the provider keeps reporting
+    a live thread."""
+    tmp = tempfile.TemporaryDirectory()
+    directory = Path(tmp.name)
+    if marker is not None:
+        marker(directory)
     adapter = AsyncMock()
     adapter.send.side_effect = send
     adapter.probe.side_effect = probes
@@ -65,7 +73,11 @@ def run_dispatch(send, probes, timeout='30', poll='0'):
     with patch.dict(sys.modules, modules), \
          patch.dict(os.environ, {'DARKHORSE_CI_TIMEOUT': timeout, 'DARKHORSE_CI_POLL': poll}):
         try:
-            return adapter, asyncio.run(build_module.dispatch(pool, 'proj', SHA, 'build'))
+            try:
+                return adapter, asyncio.run(
+                    build_module.dispatch(pool, 'proj', SHA, 'build', directory))
+            finally:
+                tmp.cleanup()
         except RuntimeError as error:
             return adapter, error
 
@@ -90,6 +102,18 @@ class DarkhorseBuild(unittest.TestCase):
                 self.assertIsInstance(error, RuntimeError)
                 self.assertIn(message, str(error))
                 adapter.stop.assert_awaited_once()
+
+    def test_dispatch_accepts_the_marker_over_a_live_thread(self):
+        # A provider that never reports completion (darkhorse#2983: the pi
+        # pool kept the run "running" after the agent's final turn) must not
+        # turn a finished build into a deadline FAIL. The marker is the
+        # acceptance contract; verify() judges its content.
+        adapter, worker = run_dispatch(
+            TimeoutError, lambda worker: 'working',
+            marker=lambda directory: (directory / 'passed').write_text(SHA))
+        self.assertTrue(str(worker).startswith('mlx-ci-'), worker)
+        adapter.probe.assert_not_awaited()
+        adapter.stop.assert_not_awaited()
     def test_select_pool_keeps_only_local_unmetered_t3(self):
         pools = [
             {'id': 'cloud-metered', 'runner': 't3', 'metered': True,
@@ -285,65 +309,6 @@ class DarkhorseBuild(unittest.TestCase):
                self.assertRaises(SystemExit):
                 build_module.main()
             self.assertNotIn(SHA, state.read_text())
-
-    def test_dispatch_completes_on_the_marker_without_an_idle_thread(self):
-        # A provider that never reports completion (observed live on the pi
-        # pool: the server keeps the run "running" after the agent's final
-        # turn) must not turn a finished build into a timeout FAIL. The
-        # marker is the acceptance contract; verify() judges its content.
-        import asyncio
-
-        calls = {'probes': 0, 'stopped': 0, 'sent': None}
-
-        class FakeAdapter:
-            async def send(self, worker, message, **kwargs):
-                calls['sent'] = worker['id']
-
-            async def probe(self, worker):
-                calls['probes'] += 1
-                return 'running'
-
-            async def stop(self, worker):
-                calls['stopped'] += 1
-
-        with tempfile.TemporaryDirectory() as tmp, \
-             patch.dict(sys.modules, self._fake_t3_modules(FakeAdapter)), \
-             patch.object(build_module, 'PROBE_INTERVAL_S', 0.01):
-            directory = Path(tmp)
-            (directory / 'passed').write_text(SHA)
-            worker_id = asyncio.run(build_module.dispatch(
-                {'id': 'ci-host-pool', 'endpoint': 'http://127.0.0.1:3773/mcp',
-                 'provider': 'pi', 'model': 'default'},
-                'proj', SHA, 'message', directory))
-        self.assertEqual(worker_id, calls['sent'])
-        self.assertEqual(calls['stopped'], 0)
-
-    def test_dispatch_bounds_a_worker_that_never_finishes(self):
-        import asyncio
-
-        calls = {'stopped': 0}
-
-        class FakeAdapter:
-            async def send(self, worker, message, **kwargs):
-                pass
-
-            async def probe(self, worker):
-                return 'running'
-
-            async def stop(self, worker):
-                calls['stopped'] += 1
-
-        with tempfile.TemporaryDirectory() as tmp, \
-             patch.dict(sys.modules, self._fake_t3_modules(FakeAdapter)), \
-             patch.object(build_module, 'PROBE_INTERVAL_S', 0.01), \
-             patch.object(build_module, 'DEFAULT_TIMEOUT_S', 0.05), \
-             self.assertRaises(TimeoutError):
-            asyncio.run(build_module.dispatch(
-                {'id': 'ci-host-pool', 'endpoint': 'http://127.0.0.1:3773/mcp',
-                 'provider': 'pi', 'model': 'default'},
-                'proj', SHA, 'message', Path(tmp)))
-        # The deadline stops the worker, so a hung worker cannot hold a slot.
-        self.assertEqual(calls['stopped'], 1)
 
     def test_land_dispatches_only_the_public_fields(self):
         record = build_module.receipt('mlx-t3', 'mlx-ci-worker-id', SHA,
