@@ -31,12 +31,14 @@ Inkling-2 fixture exercises the decode path, not a trained serving model.
 
 Run from a checkout with patched mlx-lm and the test dependencies:
     python3 scripts/spec_quant_abba.py --cycles 5 --tokens 128 --out result.json
+    python3 scripts/spec_quant_abba.py --sensitivity-sweep --layers 0,1,2 --out sensitivity.json
     python3 scripts/spec_quant_abba.py --self-test
 """
 
 import argparse
 import hashlib
 import importlib.metadata
+import itertools
 import json
 import math
 import os
@@ -60,6 +62,11 @@ from mixed_precision_abba import (
 from omarchy_mlx.dflash2_suffix import DRAFT_MIN, MarkovSuffixModel, attach_suffix_model
 
 SCHEMA = "spec-quant-abba/3"
+SENSITIVITY_SCHEMA = "spec-quant-sensitivity/1"
+SENSITIVITY_SCHEMES = ("oQ3e", "STQ-4", "BF16")
+DEFAULT_SENSITIVITY_LAYERS = "0,1,2"
+DEFAULT_MAX_PPL_DEGRADATION = 0.005  # 0.5% relative perplexity degradation ceiling
+DEFAULT_SENSITIVITY_EVAL_TOKENS = 32
 PROMPT = [1, 2, 3, 4, 5, 6, 7]
 DRAFT_VOCAB = 32
 STQ_MODE = "pair1-w16-v1"
@@ -315,6 +322,7 @@ def install_stq_cpu_inverse(mx, numpy):
         return mx.array(bank[0], dtype=out_dtype)
 
     decode._omarchy_test_shim = True
+    decode._omarchy_real = False
     mx.fast.stq_decode = decode
 
 
@@ -361,6 +369,482 @@ def apply_layerwise_mixed(target, stq_path):
     nn.quantize(target, class_predicate=make_mixed_predicate(nn))
     assert stq_path in overrides and overrides[stq_path] is False, overrides
     return {"path": stq_path, "mode": STQ_MODE, "bits": 4, "group_size": 128}
+
+
+def parse_layer_subset(raw, num_layers=None):
+    """Parse a comma-separated string or iterable of unique layer indices."""
+    items = [part.strip() for part in raw.split(",")] if isinstance(raw, str) else list(raw)
+    if not items or any(item == "" for item in items):
+        raise ValueError(f"layer subset must be non-empty: {raw!r}")
+    layers = []
+    seen = set()
+    for item in items:
+        if isinstance(item, bool):
+            raise TypeError(f"invalid layer index: {item!r}")
+        try:
+            idx = int(item)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid layer index {item!r}") from exc
+        if idx < 0 or (num_layers is not None and idx >= num_layers):
+            raise ValueError(f"layer index {idx} out of range [0, {num_layers})")
+        if idx in seen:
+            raise ValueError(f"duplicate layer index: {idx}")
+        seen.add(idx)
+        layers.append(idx)
+    return layers
+
+
+def ppl_delta_metrics(baseline_ppl, measured_ppl):
+    """Signed and non-negative relative perplexity deltas against BF16 baseline."""
+    base = float(baseline_ppl)
+    meas = float(measured_ppl)
+    if not (math.isfinite(base) and math.isfinite(meas) and base > 0 and meas > 0):
+        raise ValueError(f"perplexities must be finite and positive: baseline={base}, measured={meas}")
+    delta = meas - base
+    delta_pct = 100.0 * delta / base
+    return {
+        "ppl": meas,
+        "ppl_delta": delta,
+        "ppl_delta_pct": delta_pct,
+        "ppl_degradation_pct": max(0.0, delta_pct),
+    }
+
+
+def next_higher_precision_scheme(schemes, current_scheme):
+    """Return the lowest-bitwidth scheme strictly wider than current_scheme, or None."""
+    cur_bits = float(schemes[current_scheme]["avg_bits"])
+    wider = sorted(
+        ((float(info["avg_bits"]), name) for name, info in schemes.items()
+         if float(info["avg_bits"]) > cur_bits + 1e-9),
+        key=lambda item: (item[0], item[1]),
+    )
+    return wider[0][1] if wider else None
+
+
+def recommend_mixed_precision_layout(per_layer, max_ppl_degradation=DEFAULT_MAX_PPL_DEGRADATION):
+    """Pick the lowest-bitwidth per-layer scheme assignment under the PPL budget.
+
+    Uses conservative additive degradation (clamping negative noise to 0 per
+    layer so a lucky drop on one layer cannot hide a regression on another).
+    Exact search for <= 8 layers (27 states for a 3-layer subset); greedy
+    upgrade by degradation-reduction-per-added-bit for larger sweeps.
+    """
+    budget = float(max_ppl_degradation)
+    if not math.isfinite(budget) or budget <= 0:
+        raise ValueError(f"max_ppl_degradation must be finite and positive: {budget}")
+    if not per_layer:
+        raise ValueError("per_layer sensitivity entries must be non-empty")
+    budget_pct = budget * 100.0
+    rank = {name: i for i, name in enumerate(SENSITIVITY_SCHEMES)}
+
+    for entry in per_layer:
+        schemes = entry.get("schemes") or {}
+        if "BF16" not in schemes:
+            raise ValueError(f"layer {entry.get('layer')} is missing baseline BF16 entry")
+        for name, metrics in schemes.items():
+            for field in ("avg_bits", "ppl_delta_pct", "ppl_degradation_pct"):
+                val = float(metrics[field])
+                if not math.isfinite(val):
+                    raise ValueError(f"non-finite {field} for layer {entry.get('layer')} {name}")
+
+    def score_combo(combo):
+        n = len(per_layer)
+        avg_bits = sum(float(row["schemes"][s]["avg_bits"]) for row, s in zip(per_layer, combo)) / n
+        deg_pct = sum(float(row["schemes"][s]["ppl_degradation_pct"]) for row, s in zip(per_layer, combo))
+        signed_pct = sum(float(row["schemes"][s]["ppl_delta_pct"]) for row, s in zip(per_layer, combo))
+        tie = tuple(rank.get(s, len(rank)) for s in combo)
+        return (round(avg_bits, 9), deg_pct, signed_pct, tie), avg_bits, deg_pct, signed_pct
+
+    if len(per_layer) <= 8:
+        option_lists = [list(row["schemes"].keys()) for row in per_layer]
+        best = None
+        for combo in itertools.product(*option_lists):
+            key, avg_bits, deg_pct, signed_pct = score_combo(combo)
+            if deg_pct < budget_pct and (best is None or key < best[0]):
+                best = (key, combo, avg_bits, deg_pct, signed_pct)
+        if best is None:
+            combo = tuple("BF16" for _ in per_layer)
+            _, avg_bits, deg_pct, signed_pct = score_combo(combo)
+        else:
+            _, combo, avg_bits, deg_pct, signed_pct = best
+    else:
+        chosen = [
+            min(row["schemes"], key=lambda s: (float(row["schemes"][s]["avg_bits"]), rank.get(s, len(rank))))
+            for row in per_layer
+        ]
+        while True:
+            _, avg_bits, deg_pct, signed_pct = score_combo(chosen)
+            if deg_pct < budget_pct:
+                break
+            candidates = []
+            for idx, (row, cur) in enumerate(zip(per_layer, chosen)):
+                nxt = next_higher_precision_scheme(row["schemes"], cur)
+                if nxt is None:
+                    continue
+                cur_m, nxt_m = row["schemes"][cur], row["schemes"][nxt]
+                gain = float(cur_m["ppl_degradation_pct"]) - float(nxt_m["ppl_degradation_pct"])
+                bit_cost = max(float(nxt_m["avg_bits"]) - float(cur_m["avg_bits"]), 1e-9)
+                candidates.append((gain / bit_cost, float(cur_m["ppl_degradation_pct"]), -idx, idx, nxt))
+            if not candidates:
+                break
+            _, _, _, best_idx, best_next = max(candidates)
+            chosen[best_idx] = best_next
+        combo = tuple(chosen)
+        _, avg_bits, deg_pct, signed_pct = score_combo(combo)
+
+    return {
+        "target_max_ppl_degradation": budget,
+        "target_max_ppl_degradation_pct": budget_pct,
+        "layers": {str(row["layer"]): scheme for row, scheme in zip(per_layer, combo)},
+        "estimated_total_ppl_delta_pct": float(signed_pct),
+        "estimated_total_ppl_degradation_pct": float(deg_pct),
+        "effective_avg_bits": float(avg_bits),
+        "estimated_within_target": bool(deg_pct < budget_pct),
+    }
+
+
+def verify_and_refine_layout(per_layer, base_ppl, recommended, eval_layout_fn):
+    """Verify the recommended layout jointly and upgrade sensitive layers if needed.
+
+    Additive per-layer deltas can underestimate cross-layer quantization
+    interaction. If the joint evaluation degrades perplexity at or above the
+    target ceiling, greedily promote the highest-sensitivity non-BF16 layer to
+    its next wider scheme until the combined measurement meets the target (or
+    every layer reaches BF16).
+    """
+    budget_pct = float(recommended["target_max_ppl_degradation_pct"])
+    layers = [int(row["layer"]) for row in per_layer]
+    row_by_layer = {int(row["layer"]): row for row in per_layer}
+    active = {int(k): v for k, v in recommended["layers"].items()}
+    refinement_steps = []
+
+    def score(layout_map):
+        ppl, nll, eff_bits = eval_layout_fn(layout_map)
+        metrics = ppl_delta_metrics(base_ppl, ppl)
+        metrics["nll"] = float(nll)
+        metrics["meets_target"] = bool(metrics["ppl_degradation_pct"] < budget_pct)
+        return metrics, float(eff_bits)
+
+    verified, effective_bits = score(active)
+    while not verified["meets_target"]:
+        upgradable = []
+        for idx in layers:
+            cur = active[idx]
+            nxt = next_higher_precision_scheme(row_by_layer[idx]["schemes"], cur)
+            if nxt is not None:
+                m = row_by_layer[idx]["schemes"][cur]
+                upgradable.append((m["ppl_degradation_pct"], m["ppl_delta_pct"], -idx, idx, cur, nxt))
+        if not upgradable:
+            break
+        _, _, _, pick_idx, old_scheme, new_scheme = max(upgradable)
+        active[pick_idx] = new_scheme
+        prev_deg = verified["ppl_degradation_pct"]
+        verified, effective_bits = score(active)
+        refinement_steps.append({
+            "layer": pick_idx,
+            "from": old_scheme,
+            "to": new_scheme,
+            "previous_combined_degradation_pct": prev_deg,
+            "new_combined_degradation_pct": verified["ppl_degradation_pct"],
+        })
+
+    out = dict(recommended)
+    out["layers"] = {str(idx): active[idx] for idx in layers}
+    out["effective_avg_bits"] = effective_bits
+    out["estimated_total_ppl_delta_pct"] = float(
+        sum(row_by_layer[idx]["schemes"][active[idx]]["ppl_delta_pct"] for idx in layers)
+    )
+    out["estimated_total_ppl_degradation_pct"] = float(
+        sum(row_by_layer[idx]["schemes"][active[idx]]["ppl_degradation_pct"] for idx in layers)
+    )
+    out["estimated_within_target"] = bool(out["estimated_total_ppl_degradation_pct"] < budget_pct)
+    out["verified_combined"] = verified
+    out["refinement_steps"] = refinement_steps
+    out["meets_target"] = verified["meets_target"]
+    return out
+
+
+def layer_module_prefix(model, layer_idx):
+    """Find the module-path prefix for layer_idx (e.g. 'model.language_model.layers.0.')."""
+    needle = f"layers.{layer_idx}."
+    for path in sorted(dict(model.named_modules())):
+        if path.startswith(needle):
+            return needle
+        pos = path.find(f".{needle}")
+        if pos != -1:
+            return path[:pos + 1 + len(needle)]
+    raise ValueError(f"layer {layer_idx} not found in model modules")
+
+
+def layer_precision_stats(model, prefix):
+    """Weighted average bits and projection counts across one layer."""
+    from mlx import nn
+    from mlx.utils import tree_flatten
+
+    total_elems = 0
+    weighted_bits = 0.0
+    counts = {
+        "quantized_linears": 0,
+        "quantized_experts": 0,
+        "stq_modules": 0,
+        "dense_projections": 0,
+    }
+    for path, mod in tree_flatten(model.leaf_modules(), is_leaf=nn.Module.is_module):
+        if not path.startswith(prefix):
+            continue
+        if hasattr(mod, "mode") and hasattr(mod, "trellis"):
+            elems = int(getattr(mod, "num_experts", 1)) * int(mod.output_dims) * int(mod.input_dims)
+            weighted_bits += elems * float(mod.bits)
+            total_elems += elems
+            counts["stq_modules"] += 1
+        elif hasattr(mod, "bits") and hasattr(mod, "scales"):
+            in_dims = int(mod.scales.shape[-1]) * int(mod.group_size)
+            elems = math.prod(int(d) for d in mod.weight.shape[:-1]) * in_dims
+            weighted_bits += elems * float(mod.bits)
+            total_elems += elems
+            if mod.weight.ndim == 3:
+                counts["quantized_experts"] += 1
+            else:
+                counts["quantized_linears"] += 1
+        elif hasattr(mod, "weight") and hasattr(mod, "to_quantized"):
+            elems = int(mod.weight.size)
+            weighted_bits += elems * 16.0  # BF16 reference width
+            total_elems += elems
+            counts["dense_projections"] += 1
+    if total_elems <= 0:
+        raise ValueError(f"no projection modules found under {prefix!r}")
+    return weighted_bits / total_elems, counts
+
+
+def apply_layer_scheme(model, layer_idx, scheme):
+    """Apply BF16, oQ3e, or STQ-4 to one layer without modifying other layers."""
+    if scheme not in SENSITIVITY_SCHEMES:
+        raise ValueError(f"unknown quantization scheme {scheme!r}; expected {SENSITIVITY_SCHEMES}")
+    prefix = layer_module_prefix(model, layer_idx)
+    if scheme == "BF16":
+        return layer_precision_stats(model, prefix)
+
+    import mlx.core as mx
+    from mlx import nn
+
+    def attention_quant_args(path, mod):
+        if not path.startswith(prefix) or "_message_gate" in path:
+            return False
+        if not isinstance(mod, nn.Linear) or hasattr(mod, "scales") or hasattr(mod, "trellis"):
+            return False
+        in_features = int(mod.weight.shape[1])
+        for group in (64, 32, 16):
+            if in_features % group == 0:
+                return {"bits": 8, "group_size": group}
+        return False
+
+    if scheme == "oQ3e":
+        def oq3e_predicate(path, mod):
+            if not path.startswith(prefix) or "_message_gate" in path:
+                return False
+            if hasattr(mod, "scales") or hasattr(mod, "trellis"):
+                return False
+            if hasattr(mod, "to_quantized") and hasattr(mod, "num_experts"):
+                in_features = int(mod.weight.shape[-1])
+                for group in (64, 32):
+                    if in_features % group == 0:
+                        return {"bits": 3, "group_size": group}
+                return False
+            return attention_quant_args(path, mod)
+
+        nn.quantize(model, class_predicate=oq3e_predicate)
+        mx.eval(model.parameters())
+        return layer_precision_stats(model, prefix)
+
+    # STQ-4: bind 128-aligned routed-expert banks via prepare_mixed, 8-bit affine on attention linears.
+    import numpy as np
+    from mlx.utils import tree_flatten
+
+    from tests.stq4_fixture import pack
+
+    overlay = _ROOT / "overlay" / "python"
+    if str(overlay) not in sys.path:
+        sys.path.insert(0, str(overlay))
+    from mlx.omarchy_mixed import prepare_mixed
+
+    dense = dict(tree_flatten(model.parameters()))
+    stq_weights = {}
+    quantization = {"bits": 4, "group_size": 64}
+    stq_paths = []
+    for path, mod in sorted(dict(model.named_modules()).items()):
+        if not path.startswith(prefix):
+            continue
+        weight = getattr(mod, "weight", None)
+        if weight is None or weight.ndim != 3:
+            continue
+        if not (hasattr(mod, "to_quantized") and hasattr(mod, "num_experts")):
+            continue
+        k, n = int(weight.shape[-1]), int(weight.shape[-2])
+        if k % 128 == 0 and n % 128 == 0:
+            words, suh, svh = pack(np.asarray(dense[f"{path}.weight"].astype(mx.float32)))
+            stq_weights[f"{path}.trellis"] = mx.array(words)
+            stq_weights[f"{path}.suh"] = mx.array(suh)
+            stq_weights[f"{path}.svh"] = mx.array(svh)
+            quantization[path] = {"bits": 4, "group_size": 128, "mode": STQ_MODE}
+            stq_paths.append(path)
+    if not stq_paths:
+        raise RuntimeError(f"layer {layer_idx} has no 128-aligned routed-expert banks for STQ-4")
+    overrides = prepare_mixed(model, stq_weights, quantization)
+    assert all(overrides.get(p) is False for p in stq_paths), overrides
+    nn.quantize(model, class_predicate=attention_quant_args)
+    mx.eval(model.parameters())
+    return layer_precision_stats(model, prefix)
+
+
+def measure_perplexity(model, seq_ids):
+    """Teacher-forced perplexity and mean NLL over a token sequence."""
+    import mlx.core as mx
+    from mlx_lm.models.cache import make_prompt_cache
+
+    if len(seq_ids) < 2:
+        raise ValueError("perplexity evaluation requires at least 2 tokens")
+    seq = mx.array(seq_ids)[None]
+    logits = model(seq[:, :-1], cache=make_prompt_cache(model))[0].astype(mx.float32)
+    targets = seq[0, 1:]
+    target_logits = mx.take_along_axis(logits, targets[:, None], axis=-1).squeeze(-1)
+    nll = float(mx.mean(mx.logsumexp(logits, axis=-1) - target_logits).item())
+    return math.exp(nll), nll
+
+
+def build_eval_sequence(target, eval_tokens, seed, *, rule=False):
+    """Deterministic evaluation token sequence for perplexity sensitivity sweeps."""
+    import numpy as np
+
+    vocab = int(target.args.text.vocab_size)
+    if rule:
+        table = measure_transitions(target, vocab)
+        seq = list(PROMPT)
+        tok = seq[-1]
+        for _ in range(eval_tokens):
+            tok = table[tok]
+            seq.append(int(tok))
+        return seq
+    rng = np.random.default_rng(seed)
+    return list(PROMPT) + [int(t) for t in rng.integers(0, vocab, size=eval_tokens).tolist()]
+
+
+def sensitivity_sweep(args):
+    """Run the per-layer quantization sensitivity sweep and recommend a mixed layout."""
+    env, prov = environment()
+    print(env["provenance"]["line"])
+    if prov["verified"] != "match":
+        print(f"REFUSING TO EMIT NUMBERS: provenance is {prov['verified']}: {prov.get('mismatch')}",
+              file=sys.stderr)
+        return 3
+
+    import mlx.core as mx
+    import numpy as np
+
+    smoke = mx.default_device().type == mx.cpu
+    if smoke and os.environ.get("MLX_TEST_UPSTREAM_CPU") != "1":
+        print("GPU required (MLX_TEST_UPSTREAM_CPU=1 is for CI only)", file=sys.stderr)
+        return 3
+    if smoke and hasattr(mx.fast, "stq_decode") and getattr(mx.fast.stq_decode, "_omarchy_real", True):
+        print("CPU smoke mode requires upstream MLX (no real stq_decode)", file=sys.stderr)
+        return 3
+    if not smoke and not hasattr(mx.fast, "stq_decode"):
+        print("REFUSING TO EMIT NUMBERS: this MLX build has no mx.fast.stq_decode; "
+              "use a build containing PR #3048 or newer", file=sys.stderr)
+        return 3
+    if smoke:
+        install_stq_cpu_inverse(mx, np)
+
+    dtype = mx.float32 if smoke else mx.bfloat16
+    rule = bool(args.rule_target)
+    baseline = build_target(args.seed, dtype, rule=rule)
+    check_copy = build_target(args.seed, dtype, rule=rule)
+    if not same_weights(baseline, check_copy):
+        print("REFUSING TO EMIT NUMBERS: seeded target build is not deterministic", file=sys.stderr)
+        return 3
+    del check_copy
+
+    text = baseline.args.text
+    layers = parse_layer_subset(args.layers, num_layers=int(text.num_hidden_layers))
+    eval_seq = build_eval_sequence(baseline, args.eval_tokens, args.seed, rule=rule)
+    base_ppl, base_nll = measure_perplexity(baseline, eval_seq)
+
+    per_layer = []
+    for layer_idx in layers:
+        prefix = layer_module_prefix(baseline, layer_idx)
+        base_bits, base_counts = layer_precision_stats(baseline, prefix)
+        schemes_out = {}
+        for scheme in SENSITIVITY_SCHEMES:
+            if scheme == "BF16":
+                ppl, nll = base_ppl, base_nll
+                avg_bits, mod_counts = base_bits, base_counts
+            else:
+                candidate = build_target(args.seed, dtype, rule=rule)
+                avg_bits, mod_counts = apply_layer_scheme(candidate, layer_idx, scheme)
+                ppl, nll = measure_perplexity(candidate, eval_seq)
+            metrics = ppl_delta_metrics(base_ppl, ppl)
+            metrics.update(nll=nll, avg_bits=avg_bits, modules=mod_counts)
+            schemes_out[scheme] = metrics
+            print(
+                f"layer {layer_idx:2d} {scheme:5s}: ppl={ppl:.6f} "
+                f"delta={metrics['ppl_delta']:+.6f} ({metrics['ppl_delta_pct']:+.4f}%) "
+                f"avg_bits={avg_bits:.2f}"
+            )
+        per_layer.append({"layer": layer_idx, "prefix": prefix, "schemes": schemes_out})
+
+    recommended = recommend_mixed_precision_layout(
+        per_layer, max_ppl_degradation=args.max_ppl_degradation,
+    )
+    budget_pct = float(args.max_ppl_degradation) * 100.0
+
+    def eval_combined(layout_map):
+        combined = build_target(args.seed, dtype, rule=rule)
+        bits_list = [apply_layer_scheme(combined, idx, layout_map[idx])[0] for idx in layers]
+        ppl, nll = measure_perplexity(combined, eval_seq)
+        return ppl, nll, sum(bits_list) / len(bits_list)
+
+    recommended = verify_and_refine_layout(per_layer, base_ppl, recommended, eval_combined)
+
+    result = {
+        "schema": SENSITIVITY_SCHEMA,
+        "measurement": (
+            "per-layer quantization sensitivity sweep (oQ3e, STQ-4, BF16) with "
+            "teacher-forced perplexity deltas and recommended mixed-precision layout"
+        ),
+        "environment": env,
+        "config": {
+            "layers": layers,
+            "schemes": list(SENSITIVITY_SCHEMES),
+            "max_ppl_degradation": float(args.max_ppl_degradation),
+            "max_ppl_degradation_pct": budget_pct,
+            "eval_tokens": int(args.eval_tokens),
+            "eval_sequence_length": len(eval_seq),
+            "seed": int(args.seed),
+            "rule_target": rule,
+            "target": {
+                "hidden_size": int(text.hidden_size),
+                "num_hidden_layers": int(text.num_hidden_layers),
+                "vocab_size": int(text.vocab_size),
+                "weight_dtype": str(baseline.lm_head.weight.dtype),
+            },
+            "cpu_stq_inverse": bool(smoke),
+        },
+        "baseline": {
+            "scheme": "BF16",
+            "ppl": base_ppl,
+            "nll": base_nll,
+        },
+        "per_layer": per_layer,
+        "recommended_layout": recommended,
+    }
+    bad = list(nonfinite_paths(result))
+    if bad:
+        print(f"REFUSING TO EMIT NUMBERS: non-finite values at {bad}", file=sys.stderr)
+        return 2
+    result["valid_for_comparison"] = not smoke
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(json.dumps(result, indent=1, sort_keys=True) + "\n")
+    print("recommended_layout: " + json.dumps(recommended, sort_keys=True))
+    return 0
 
 
 def measure_transitions(target, vocab):
@@ -641,6 +1125,27 @@ def self_test():
     cfg = dflash2_config(64, 128)
     assert cfg["mask_token_id"] == 127 and cfg["transformer_layer_config"]["vocab_size"] == 128
     assert list(nonfinite_paths({"a": [1.0, float("nan")]})) == ["result.a[1]"]
+    assert parse_layer_subset("0, 1, 2", num_layers=24) == [0, 1, 2]
+    m = ppl_delta_metrics(100.0, 100.25)
+    assert math.isclose(m["ppl_delta_pct"], 0.25) and math.isclose(m["ppl_degradation_pct"], 0.25)
+    rec = recommend_mixed_precision_layout([
+        {"layer": 0, "schemes": {
+            "oQ3e": {**ppl_delta_metrics(100.0, 100.8), "avg_bits": 3.4},
+            "STQ-4": {**ppl_delta_metrics(100.0, 100.2), "avg_bits": 4.3},
+            "BF16": {**ppl_delta_metrics(100.0, 100.0), "avg_bits": 16.0},
+        }},
+        {"layer": 1, "schemes": {
+            "oQ3e": {**ppl_delta_metrics(100.0, 100.1), "avg_bits": 3.4},
+            "STQ-4": {**ppl_delta_metrics(100.0, 100.05), "avg_bits": 4.3},
+            "BF16": {**ppl_delta_metrics(100.0, 100.0), "avg_bits": 16.0},
+        }},
+        {"layer": 2, "schemes": {
+            "oQ3e": {**ppl_delta_metrics(100.0, 100.1), "avg_bits": 3.4},
+            "STQ-4": {**ppl_delta_metrics(100.0, 100.05), "avg_bits": 4.3},
+            "BF16": {**ppl_delta_metrics(100.0, 100.0), "avg_bits": 16.0},
+        }},
+    ])
+    assert rec["layers"] == {"0": "STQ-4", "1": "oQ3e", "2": "oQ3e"} and rec["estimated_within_target"]
     print("self-test: OK")
 
 
@@ -653,6 +1158,14 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--rule-target", action="store_true",
                         help="build the ascending-cycle rule target and fit the drafter on its rule")
+    parser.add_argument("--sensitivity-sweep", action="store_true",
+                        help="run per-layer quantization sensitivity sweep (oQ3e, STQ-4, BF16)")
+    parser.add_argument("--layers", default=DEFAULT_SENSITIVITY_LAYERS,
+                        help="comma-separated layer indices for --sensitivity-sweep (default: 0,1,2)")
+    parser.add_argument("--eval-tokens", type=int, default=DEFAULT_SENSITIVITY_EVAL_TOKENS,
+                        help="tokens after PROMPT scored for perplexity in --sensitivity-sweep")
+    parser.add_argument("--max-ppl-degradation", type=float, default=DEFAULT_MAX_PPL_DEGRADATION,
+                        help="target relative perplexity degradation ceiling (default: 0.005 = 0.5%%)")
     parser.add_argument("--out", type=Path, help="write the full JSON result here")
     parser.add_argument("--self-test", action="store_true", help="offline checks, no mlx or model")
     args = parser.parse_args()
@@ -662,6 +1175,16 @@ def main():
         return 0
     if args.out is None:
         parser.error("--out is required")
+    if args.sensitivity_sweep:
+        try:
+            parse_layer_subset(args.layers)
+        except ValueError as exc:
+            parser.error(str(exc))
+        if args.eval_tokens < 4:
+            parser.error("--eval-tokens must be at least 4")
+        if not math.isfinite(args.max_ppl_degradation) or args.max_ppl_degradation <= 0:
+            parser.error("--max-ppl-degradation must be finite and positive")
+        return sensitivity_sweep(args)
     if args.cycles < 1 or args.tokens < 1 + DRAFT_MIN or args.warmup < 1:
         parser.error(f"--cycles >= 1, --tokens >= {1 + DRAFT_MIN} and --warmup >= 1 are required")
     if args.bootstrap < 100:
