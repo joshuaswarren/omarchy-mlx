@@ -83,7 +83,56 @@ One more candidate, not built: the ragged 64-row tile uses 107 registers and get
 eight. Its weight, scale and bias row pointers are one per-lane value plus three constants, so one register pair could replace
 three.
 
+## M2 Max screen: fail (2027-01-01)
+
+`screen.sh` on the Apple M2 Max (G14C), exact PR-head sources, two passes, bit-identical
+output everywhere. `early` vs `ahead` medians per shape, pass 1 / pass 2:
+
+| shape | pass 1 | pass 2 |
+|---|---:|---:|
+| `fm 2048 12288 4096` | +1.69% | +1.78% |
+| `fm 2048 4096 12288` | +2.82% | +2.86% |
+| `fm 512 12288 4096` | +1.96% | +1.64% |
+| `fms 2000 12288 4096` | -1.01% | -0.87% |
+| `fms 511 12288 4096` | -0.81% | -1.03% |
+
+Registers (`AGX_MESA_DEBUG=shaderdb`): `fm_early` 103 gprs / 1024 threads, `fms_early`
+107 gprs / 896 threads. The ragged tile crosses the 104-register occupancy step and loses
+the fourth 256-lane workgroup.
+
+## Iteration on the register question (2027-01-01)
+
+Twelve shader variants were compiled and screened on the same device to answer the
+review's "reduce the Shift-M early tile to <= 104 gprs" item. Findings:
+
+- The 107 gprs are the drain's shifted-row state. Dropping the output-once skip
+  (`row >= min_row`) entirely puts `fms_early` at 103 gprs and passes the bar
+  (+2.30/+2.40 and +2.34/+2.35 at the two ragged shapes), but the overlapped rows of the
+  final tile are then stored twice, which the output-once contract and the CPU harness
+  forbid. It is not a deliverable; it is the proof of causality.
+- Every legal skip variant measured costs more: recomputing the skip from `row_base`
+  (111 gprs), a matrix-only tail predicate (115 gprs), or per-row tail predicates
+  (115 gprs, loops no longer unrolled cleanly).
+- A natural-grid ragged twin with per-request guarded A pairs instead of the shift
+  compiles to 127 gprs: the runtime guards defeat the loop unrolling the `A_AHEAD`
+  schedule depends on (36 loop immediates vs 4). The shifted design exists precisely to
+  keep the multiply loops compile-time static.
+- Moving the scale/bias request to the second-to-last multiply block (full coverage,
+  103 gprs) is the best legal schedule for `fm`: +1.90/+1.99 at `fm 2048 12288 4096`,
+  +2.98/+2.95 at `fm 2048 4096 12288`, +2.05/+1.90 at `fm 512 12288 4096` — an
+  improvement over the head (+1.69/+1.78, +2.82/+2.86, +1.96/+1.64) but still below the
+  +2.00% bar at two of three Full-M shapes. With the skip restored it costs the ragged
+  tile 111 gprs, so it cannot help `fms`.
+- `fm` at N = 12288 caps around +1.9% for weight-ahead alone: the A-side traffic of a
+  12288-wide matrix dominates there (halving the per-chunk barrier count with a
+  `STEP_K = 128` experiment moved `fms` past the bar but not `fm`, and it is a different
+  tile, outside this PR).
+
+Conclusion: within this tile design there is no legal variant at or under 104 registers
+for the ragged twin, and the Full-M twin lacks margin at N = 12288 shapes. The ragged
+weight-ahead tile needs a redesign that keeps the multiply loops compile-time static
+without carrying shifted row state through the multiply peak. The PR stays draft.
+
 ## Not checked
 
-- Speed, register count and thread count of the new tiles.
 - The unit tests on Apple hardware.

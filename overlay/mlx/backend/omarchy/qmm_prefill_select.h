@@ -373,7 +373,7 @@ inline bool qmm_cheap_deq_env() {
 // Ragged-M eligibility for the shift-back K64 FullM twins: a prompt whose row
 // count is at least one tile but not a multiple of it (mlx-lm prefills
 // prompt[:-1], so ctx 512 -> M 511 and ctx 2048 -> M 2047) takes the tail-free
-// 103-GPR build with the final row tile shifted back to matrix_m - rows,
+// build with the final row tile shifted back to matrix_m - rows,
 // instead of the a_tail-staged build. Same per-output k chain: bit-exact.
 // MLX_OMARCHY_QMM_SHIFT_FM=0 restores the staged tail build for A/B. Pure.
 inline bool qmm_shift_m_eligible(uint32_t matrix_m, uint32_t rows) {

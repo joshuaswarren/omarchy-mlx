@@ -247,8 +247,9 @@ const uint CHUNK_K = 64u;
 // the chunk's first A block is requested before the dequant stores.
 #ifdef EARLY_LOADS
 #if !defined(SG8) || STEP_K != 64 || !defined(FULL_N) || \
-    defined(FUSED_SWIGLU) || QBITS != 4 || QGROUP != 64
-#error "EARLY_LOADS is for the 128-row K64 4-bit group-64 tiles"
+    defined(FUSED_SWIGLU) || defined(X_BF16) || defined(CMAT16) || \
+    defined(TILE_N_VAL) || QBITS != 4 || QGROUP != 64
+#error "EARLY_LOADS is for the 32-column 128-row K64 4-bit group-64 tiles"
 #endif
 #endif
 #ifdef CMAT16
@@ -429,7 +430,8 @@ layout(push_constant) uniform Params {
 #ifdef X_BF16
 shared X_T x_s[TILE_M * STEP_K];
 #elif defined(FULL_M)
-// FULL_M guarantees matrix_m % TILE_M == 0 on the host: no tail A scratch.
+// FULL_M hosts only send matrix_m % TILE_M == 0 here, so no row of the tile
+// needs the tail A scratch; ragged prompts take the Shift-M twins.
 #elif defined(SUBGROUP_DRAIN)
 // Compact straddling-block tail scratch: for any M, at most one 8-row
 // block in the tile straddles matrix_m (r0 < M && r0 + 8 > M). Only that

@@ -6,6 +6,8 @@ adds PR #2755's opt-in `Early` rows alongside `main`'s `f16c8` rows,
 `qmm_coopmat.comp` carries PR #2755's opt-in `EARLY_LOADS` build, and
 `gather_qmm_prefill_select.h`, `primitives.cpp`, and `fused_chain.cpp` stay at
 their `main` digests. Neither superseded receipt covers that combined tree.
+Refreshed after the review-comment pass on the two pinned files (comment-only;
+every `qmm_coopmat.comp` build still compiles to the same SPIR-V).
 
 On Linux x86-64 the generator ran `lake build` with the pinned Lean 4.35.0
 toolchain. Lake completed all nine jobs before the receipt was written; the
