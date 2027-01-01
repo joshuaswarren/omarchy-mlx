@@ -221,10 +221,14 @@ class DarkhorseBuild(unittest.TestCase):
              patch.object(build_module, 'verify', return_value={'out': 'd' * 64}), \
              patch.object(build_module, 'save_receipt',
                           lambda record: captured.setdefault('record', record)), \
-             patch.object(build_module, 'land', lambda record: None):
+             patch.object(build_module, 'land', lambda record: None), \
+             patch.object(build_module, 'hard_exit', lambda code: captured.setdefault('exit', code)):
             build_module.build(SHA)
         record = captured['record']
         self.assertEqual(record['outcome'], 'PASS')
+        # The PASS path leaves immediately once the receipt is landed: the send
+        # task's long-poll thread would otherwise be joined for its full bound.
+        self.assertEqual(captured['exit'], 0)
         self.assertEqual(record['pool'], 'ci-host-pool')
         # The receipt pins the exact provisioned worker script that produced
         # the run, so a drifted or edited copy is visible in the audit trail.

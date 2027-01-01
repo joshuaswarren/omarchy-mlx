@@ -42,6 +42,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 from datetime import UTC, datetime
@@ -267,10 +268,21 @@ def build(sha, pool=None):
         record['script_sha256'] = script_digest
         save_receipt(record)
         land(record)
-        if not failure:
-            print(f'PASS {sha}')
-    if failure_exc is not None:
-        raise failure_exc
+        if failure:
+            raise failure_exc
+        print(f'PASS {sha}')
+        # The send task's long-poll thread still runs in the default executor;
+        # asyncio.run joins it before returning (up to its full wait bound), and
+        # a join this long would hold the next timer run's flock for nothing.
+        # The receipt and the workflow dispatch are landed: leave now and let
+        # the host's ephemeral-tmp policy collect the tmpdir.
+        sys.stdout.flush()
+        hard_exit(0)
+
+
+def hard_exit(code):
+    """Skips interpreter teardown; patchable so tests can survive the PASS exit."""
+    os._exit(code)
 
 
 def main():
