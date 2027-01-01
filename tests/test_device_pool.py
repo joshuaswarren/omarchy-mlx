@@ -342,6 +342,250 @@ def test_reading_rank_is_coolest_then_most_free_vram_then_least_busy():
     assert COOL_B.device_id == "0000:09:00.0"
 
 
+# Thermal-aware slot admission pause/queue/resume (G29).
+
+
+def _wait_until(predicate, timeout=5.0, step=0.01):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(step)
+    return predicate()
+
+
+def test_thermal_admission_gate_hysteresis_and_fail_safe_unreported():
+    gate = device_pool.ThermalAdmissionGate(threshold_c=80.0, safe_temp_c=75.0)
+    assert gate.paused is False
+    assert gate.evaluate(None) is True
+    assert gate.evaluate(80.0) is True  # at threshold is still safe
+    assert gate.paused is False
+
+    # Exceeding threshold pauses admission.
+    assert gate.evaluate(80.1) is False
+    assert gate.paused is True
+    assert gate.last_temp_c == 80.1
+
+    # Unreported/malformed reading while paused stays fail-safe paused.
+    assert gate.evaluate(None) is False
+    assert gate.evaluate(float("nan")) is False
+    assert gate.paused is True
+
+    # Cooling into the hysteresis band (75.0..80.0) stays paused.
+    assert gate.evaluate(79.0) is False
+    assert gate.evaluate(75.0) is False
+    assert gate.paused is True
+
+    # Cooling strictly below the safe level resumes admission.
+    assert gate.evaluate(74.9) is True
+    assert gate.paused is False
+    assert gate.last_temp_c == 74.9
+
+    # Warming back into the band does not re-pause until threshold is exceeded.
+    assert gate.evaluate(79.5) is True
+    assert gate.paused is False
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"threshold_c": 0.0},
+    {"threshold_c": -5.0},
+    {"threshold_c": float("nan")},
+    {"threshold_c": True},
+    {"threshold_c": 80.0, "safe_temp_c": 85.0},
+    {"threshold_c": 80.0, "safe_temp_c": float("inf")},
+    {"threshold_c": 80.0, "safe_temp_c": False},
+])
+def test_thermal_admission_gate_rejects_invalid_thresholds(kwargs):
+    with pytest.raises(ValueError):
+        device_pool.ThermalAdmissionGate(**kwargs)
+
+
+@pytest.mark.parametrize("value, expected", [
+    (72, 72.0), (85.5, 85.5), (0, 0.0), (None, None),
+    (True, None), ("85", None), (float("nan"), None), (float("inf"), None),
+])
+def test_temperature_c_parses_finite_numbers_only(value, expected):
+    assert device_pool._temperature_c({"temperature_c": value}) == expected
+    assert device_pool._temperature_c({}) is None
+
+
+def test_slot_creation_rejected_and_queued_above_threshold_then_resumes_after_cooling():
+    """Integration: real spawned workers, simulated pool temperature."""
+    sim_temp = {"c": 70.0}
+    events = []
+
+    with device_pool.DevicePool(
+        echo_device_target,
+        devices=[HOT_A, COOL_B],
+        on_admission=events.append,
+        temp_threshold_c=80.0,
+        safe_temp_c=75.0,
+        temp_reader=lambda: sim_temp["c"],
+        thermal_poll_s=0.02,
+    ) as pool:
+        # Cool pool admits immediately.
+        first = pool.submit("cool-slot", priority=1).result(timeout=T)
+        assert first["request"] == "cool-slot"
+        assert pool.thermal_paused is False
+        assert pool.queued_slots == 0
+        assert pool.pool_temp_c == 70.0
+        assert events[-1]["admitted"] is True
+
+        # Exceed threshold: slot creation is rejected and queued; no new worker runs it.
+        sim_temp["c"] = 85.0
+        f1 = pool.submit("hot-slot-1", priority=1)
+        f2 = pool.submit("hot-slot-2", priority=1)
+        assert pool.thermal_paused is True
+        assert pool.queued_slots == 2
+        assert not f1.done() and not f2.done()
+
+        rejected = [e for e in events if e.get("admitted") is False]
+        assert len(rejected) == 2
+        assert rejected[0]["event"] == device_pool.SLOT_ADMISSION_EVENT
+        assert rejected[0]["queued"] is True
+        assert rejected[0]["reason"] == "thermal_threshold_exceeded"
+        assert rejected[0]["pool_temp_c"] == 85.0
+        assert rejected[0]["threshold_c"] == 80.0
+        assert rejected[0]["safe_temp_c"] == 75.0
+        assert [r["queued_slots"] for r in rejected] == [1, 2]
+
+        # Cooling to hysteresis band (below 80 C, still >= 75 C) keeps slots paused.
+        sim_temp["c"] = 77.0
+        time.sleep(0.08)
+        assert pool.thermal_paused is True
+        assert pool.queued_slots == 2
+        assert not f1.done() and not f2.done()
+
+        # Sensor error while paused stays fail-safe paused.
+        sim_temp["c"] = None
+        time.sleep(0.06)
+        assert pool.thermal_paused is True
+        assert pool.queued_slots == 2
+
+        # Cooling below safe level (75 C) resumes queued slots in FIFO order.
+        sim_temp["c"] = 72.0
+        r1 = f1.result(timeout=T)
+        r2 = f2.result(timeout=T)
+        assert (r1["request"], r2["request"]) == ("hot-slot-1", "hot-slot-2")
+        assert _wait_until(lambda: not pool.thermal_paused and pool.queued_slots == 0)
+        assert pool.pool_temp_c == 72.0
+
+        # Subsequent slot is admitted immediately after cooldown.
+        after = pool.submit("after-cool", priority=1).result(timeout=T)
+        assert after["request"] == "after-cool"
+        admitted = [e for e in pool.admissions if e.get("admitted") is True]
+        assert len(admitted) == 4
+
+
+def test_inventory_temperature_pauses_and_resumes_slot_admission(monkeypatch):
+    """Integration: pool temperature read from mlx-omarchy-info inventory rows."""
+    rows = [gpu_row(HOT_A, 24, 2, 5), gpu_row(COOL_B, 16, 12, 60)]
+    rows[0]["temperature_c"] = 88.0  # hottest card exceeds 82 C threshold
+    rows[1]["temperature_c"] = 64.0
+    rows[0]["thermal_throttle_level"] = 2
+    rows[1]["thermal_throttle_level"] = 0
+    mock_inventory(monkeypatch, rows)
+
+    with device_pool.DevicePool(
+        echo_device_target,
+        devices=[HOT_A, COOL_B],
+        temp_threshold_c=82.0,
+        safe_temp_c=76.0,
+        thermal_poll_s=0.02,
+    ) as pool:
+        future = pool.submit("inv-slot", priority=1)
+        assert pool.thermal_paused is True
+        assert pool.queued_slots == 1
+        assert pool.running_devices == ()  # no worker spun up while paused
+        assert not future.done()
+        assert pool.admissions[-1]["admitted"] is False
+        assert pool.admissions[-1]["pool_temp_c"] == 88.0
+
+        # Cool below safe level: resumes and routes to the cooler card (COOL_B).
+        rows[0]["temperature_c"] = 74.0
+        reply = future.result(timeout=T)
+        assert (reply["pinned"], reply["request"]) == (1, "inv-slot")
+        assert _wait_until(lambda: not pool.thermal_paused and pool.queued_slots == 0)
+        assert pool.admissions[-1]["admitted"] is True
+        assert pool.admissions[-1]["device_id"] == "0000:09:00.0"
+
+
+def test_close_while_slots_are_thermally_queued_fails_them_cleanly():
+    pool = device_pool.DevicePool(
+        echo_device_target,
+        devices=[HOT_A],
+        temp_threshold_c=80.0,
+        safe_temp_c=75.0,
+        temp_reader=lambda: 90.0,
+        thermal_poll_s=0.02,
+    )
+    f1 = pool.submit("stuck-1", priority=1)
+    f2 = pool.submit("stuck-2", priority=1)
+    assert pool.queued_slots == 2
+    pool.close()
+    assert pool.queued_slots == 0
+    for f in (f1, f2):
+        with pytest.raises(RuntimeError, match="closed"):
+            f.result(timeout=T)
+
+
+def test_temp_reader_exception_stays_fail_safe_paused():
+    state = {"temp": 90.0, "fail": False}
+
+    def reader():
+        if state["fail"]:
+            raise OSError("sensor bus offline")
+        return state["temp"]
+
+    with device_pool.DevicePool(
+        echo_device_target,
+        devices=[HOT_A],
+        temp_threshold_c=80.0,
+        safe_temp_c=75.0,
+        temp_reader=reader,
+        thermal_poll_s=0.02,
+    ) as pool:
+        future = pool.submit("guarded", priority=1)
+        assert pool.thermal_paused is True
+        state["fail"] = True
+        time.sleep(0.06)
+        assert pool.thermal_paused is True
+        assert not future.done()
+        state["fail"] = False
+        state["temp"] = 70.0
+        assert future.result(timeout=T)["request"] == "guarded"
+
+
+def test_cooled_arrival_drains_queued_slots_fifo_without_waiting_for_poll():
+    sim_temp = {"c": 90.0}
+    with device_pool.DevicePool(
+        echo_device_target,
+        devices=[HOT_A, COOL_B],
+        temp_threshold_c=80.0,
+        safe_temp_c=75.0,
+        temp_reader=lambda: sim_temp["c"],
+        thermal_poll_s=10.0,  # long poll interval proves arrival triggers drain
+    ) as pool:
+        queued = pool.submit("first-queued", priority=1)
+        assert pool.queued_slots == 1
+        sim_temp["c"] = 70.0
+        arrived = pool.submit("second-cool", priority=1)
+        assert queued.result(timeout=T)["request"] == "first-queued"
+        assert arrived.result(timeout=T)["request"] == "second-cool"
+        assert pool.thermal_paused is False
+        assert pool.queued_slots == 0
+        # Only the first slot was rejected/queued; both were admitted on cool.
+        assert [a["admitted"] for a in pool.admissions] == [False, True, True]
+
+
+@pytest.mark.parametrize("bad_poll", [0.0, -1.0, float("nan"), True])
+def test_device_pool_rejects_invalid_thermal_poll_interval(bad_poll):
+    with pytest.raises(ValueError):
+        device_pool.DevicePool(
+            echo_device_target, devices=[HOT_A], thermal_poll_s=bad_poll
+        )
+
+
 def test_concurrent_requests_are_balanced_by_in_flight_load():
     with device_pool.DevicePool(echo_device_target,
                                 devices=[EGPU_A, EGPU_B, INTERNAL]) as pool:
