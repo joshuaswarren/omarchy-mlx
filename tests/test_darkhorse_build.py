@@ -53,8 +53,16 @@ def fixture_origin(tmp):
     return origin, head
 
 
-def run_dispatch(send, probes, timeout='30', poll='0'):
-    """Runs dispatch against a stand-in T3 adapter; returns the adapter and the worker id or the error."""
+def run_dispatch(send, probes, timeout='30', poll='0', marker=None):
+    """Runs dispatch against a stand-in T3 adapter; returns the adapter and the worker id or the error.
+
+    marker: a callable run before dispatch, so a test can simulate the worker
+    writing the completion marker (or not) while the provider keeps reporting
+    a live thread."""
+    tmp = tempfile.TemporaryDirectory()
+    directory = Path(tmp.name)
+    if marker is not None:
+        marker(directory)
     adapter = AsyncMock()
     adapter.send.side_effect = send
     adapter.probe.side_effect = probes
@@ -65,7 +73,11 @@ def run_dispatch(send, probes, timeout='30', poll='0'):
     with patch.dict(sys.modules, modules), \
          patch.dict(os.environ, {'DARKHORSE_CI_TIMEOUT': timeout, 'DARKHORSE_CI_POLL': poll}):
         try:
-            return adapter, asyncio.run(build_module.dispatch(pool, 'proj', SHA, 'build'))
+            try:
+                return adapter, asyncio.run(
+                    build_module.dispatch(pool, 'proj', SHA, 'build', directory))
+            finally:
+                tmp.cleanup()
         except RuntimeError as error:
             return adapter, error
 
@@ -90,6 +102,18 @@ class DarkhorseBuild(unittest.TestCase):
                 self.assertIsInstance(error, RuntimeError)
                 self.assertIn(message, str(error))
                 adapter.stop.assert_awaited_once()
+
+    def test_dispatch_accepts_the_marker_over_a_live_thread(self):
+        # A provider that never reports completion (darkhorse#2983: the pi
+        # pool kept the run "running" after the agent's final turn) must not
+        # turn a finished build into a deadline FAIL. The marker is the
+        # acceptance contract; verify() judges its content.
+        adapter, worker = run_dispatch(
+            TimeoutError, lambda worker: 'working',
+            marker=lambda directory: (directory / 'passed').write_text(SHA))
+        self.assertTrue(str(worker).startswith('mlx-ci-'), worker)
+        adapter.probe.assert_not_awaited()
+        adapter.stop.assert_not_awaited()
     def test_select_pool_keeps_only_local_unmetered_t3(self):
         pools = [
             {'id': 'cloud-metered', 'runner': 't3', 'metered': True,
@@ -198,7 +222,7 @@ class DarkhorseBuild(unittest.TestCase):
         self.assertEqual(failed['error'], 'RuntimeError: x')
 
     def test_build_stamps_the_script_digest_on_the_receipt(self):
-        async def fake_dispatch(pool, project, sha, message):
+        async def fake_dispatch(pool, project, sha, message, directory):
             return 'worker'
 
         captured = {}
@@ -236,6 +260,39 @@ class DarkhorseBuild(unittest.TestCase):
         self.assertEqual(record['sha'], SHA)
         self.assertEqual(record['pool'], 'ci-host-pool')
         self.assertEqual(record['worker'], '')
+
+    def test_project_id_accepts_bare_and_mcp_prefixed_ids(self):
+        # A desktop-created project carries a bare uuid; one created through
+        # the MCP carries an "mcp:" prefix. Both must pass the config gate;
+        # a whitespace-bearing value trips the gate before the pool pick.
+        # land is stubbed: a passing gate would otherwise run gh for real.
+        for project in ('1f2e3d4c-5b6a-4788-9aab-bbccddeeff00',
+                        'mcp:0f1e2d3c-4b5a-4667-8998-aabbccddeeff',
+                        'not "a project"'):
+            with self.subTest(project=project), \
+                 patch.dict(os.environ, {'DARKHORSE_T3_PROJECT': project}), \
+                 patch.object(build_module, 'pick_pool',
+                              side_effect=SystemExit('pool sentinel')), \
+                 patch.object(build_module, 'land', lambda record: None), \
+                 self.assertRaises(SystemExit) as raised:
+                build_module.build(SHA)
+            gate = 'Set DARKHORSE_T3_PROJECT' if ' ' in project else 'pool sentinel'
+            self.assertIn(gate, str(raised.exception))
+
+    def test_a_bad_project_value_records_no_attempt(self):
+        # The project id is config, not an attempt: main() validates it next
+        # to the pool pick, before the state write, so a bad value costs no
+        # commit and the next tick retries instead of skipping silently.
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'main.sha'
+            with patch.dict(os.environ, {
+                'DARKHORSE_CI_STATE': str(state),
+                'DARKHORSE_T3_PROJECT': 'not "a project"',
+            }), patch.object(build_module, 'main_revision', return_value=SHA), \
+               patch.object(build_module, 'pick_pool', return_value={'id': 'p'}), \
+               self.assertRaises(SystemExit):
+                build_module.main()
+            self.assertNotIn(SHA, state.read_text())
 
     def test_land_dispatches_only_the_public_fields(self):
         record = build_module.receipt('mlx-t3', 'mlx-ci-worker-id', SHA,
@@ -277,6 +334,7 @@ class DarkhorseBuild(unittest.TestCase):
                 'GIT_CONFIG_VALUE_0': REMOTE,
                 'GIT_ALLOW_PROTOCOL': 'file',
                 'DARKHORSE_CI_STATE': str(state),
+                'DARKHORSE_T3_PROJECT': 'proj',
             }), patch.object(build_module, 'pick_pool',
                              return_value={'id': 'ci-host-pool'}) as pick, \
                patch.object(build_module, 'build') as build:
@@ -289,7 +347,7 @@ class DarkhorseBuild(unittest.TestCase):
                 nxt = subprocess.check_output(['git', '-C', origin, 'rev-parse', 'HEAD'], text=True).strip()
                 build_module.main()
                 pick.assert_called_once_with()
-                build.assert_called_once_with(nxt, {'id': 'ci-host-pool'})
+                build.assert_called_once_with(nxt, {'id': 'ci-host-pool'}, 'proj')
                 self.assertEqual(state.read_text().strip(), nxt)
 
     def test_a_pool_outage_records_nothing_and_retries_next_tick(self):
@@ -303,6 +361,7 @@ class DarkhorseBuild(unittest.TestCase):
                 'GIT_CONFIG_VALUE_0': REMOTE,
                 'GIT_ALLOW_PROTOCOL': 'file',
                 'DARKHORSE_CI_STATE': str(state),
+                'DARKHORSE_T3_PROJECT': 'proj',
             }), patch.object(build_module, 'pick_pool',
                              side_effect=SystemExit('No eligible unmetered Darkhorse T3 pool')), \
                patch.object(build_module, 'build') as build:
@@ -316,7 +375,7 @@ class DarkhorseBuild(unittest.TestCase):
                 with patch.object(build_module, 'pick_pool',
                                   return_value={'id': 'ci-host-pool'}):
                     build_module.main()
-                build.assert_called_once_with(head, {'id': 'ci-host-pool'})
+                    build.assert_called_once_with(head, {'id': 'ci-host-pool'}, 'proj')
                 self.assertEqual(state.read_text().strip(), head)
 
 

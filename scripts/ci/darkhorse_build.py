@@ -162,7 +162,7 @@ def land(receipt):
     ], check=True)
 
 
-async def dispatch(pool, project, sha, message):
+async def dispatch(pool, project, sha, message, directory):
     from darkhorse.packs.crew.adapters.t3 import T3WorkerAdapter
 
     adapter = T3WorkerAdapter()
@@ -175,8 +175,13 @@ async def dispatch(pool, project, sha, message):
         # One deadline covers the whole run. A return of send does not mean that
         # the worker is done: its own wait can end first ('delivered (working)',
         # 'awaiting approval'), and it can also miss the end of a run that passed.
-        # Only probe's 'idle' counts, so a passed build cannot land as FAIL and a
-        # live worker keeps its build directory.
+        # The completion marker is the acceptance contract: verify() rereads and
+        # hashes it, so a finished run whose provider never reports completion
+        # still lands its PASS receipt (observed live on the pi pool,
+        # darkhorse#2983: the server kept the run "running" long after the
+        # agent's final turn). The thread state only bounds a worker that never
+        # writes the marker; an idle thread with no marker still fails in
+        # verify().
         loop = asyncio.get_running_loop()
         limit = seconds_from_env('DARKHORSE_CI_TIMEOUT', DEFAULT_TIMEOUT_S)
         poll = seconds_from_env('DARKHORSE_CI_POLL', DEFAULT_POLL_S)
@@ -185,9 +190,12 @@ async def dispatch(pool, project, sha, message):
             async with asyncio.timeout(min(limit, SEND_WAIT_S)):
                 await adapter.send(worker, message, model_selection=f"{pool['provider']}/{pool['model']}",
                                    runtime_mode=pool.get('runtimeMode'), auto_approve=pool.get('autoApprove'))
-        while (state := await adapter.probe(worker)) != 'idle':
+        while not (directory / 'passed').is_file():
+            state = await adapter.probe(worker)
             if state in (None, 'gone'):  # None: no thread was ever started
                 raise RuntimeError('the T3 worker thread is gone')
+            if state == 'idle':
+                break
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise RuntimeError('the deadline passed before the T3 worker finished')
@@ -212,10 +220,9 @@ def pick_pool():
                        os.environ.get('DARKHORSE_T3_POOL') or None)
 
 
-def build(sha, pool=None):
-    project = os.environ.get('DARKHORSE_T3_PROJECT', '')
-    if not re.fullmatch(r'[\w-]+', project):
-        raise SystemExit('Set DARKHORSE_T3_PROJECT to the repository\'s T3 project ID')
+def build(sha, pool=None, project=None):
+    if project is None:
+        project = check_project()
     failure = None       # the receipt's one-line cause
     failure_exc = None   # the original exception, re-raised after landing
     worker_id = ''
@@ -230,7 +237,7 @@ def build(sha, pool=None):
             if pool is None:
                 pool = pick_pool()
             message = prepare(directory, sha)
-            worker_id = asyncio.run(dispatch(pool, project, sha, message))
+            worker_id = asyncio.run(dispatch(pool, project, sha, message, directory))
             outputs = verify(directory, sha)
         except (Exception, SystemExit) as error:  # noqa: BLE001 — a failed run still lands its receipt
             failure = f'{type(error).__name__}: {error}'
@@ -250,6 +257,18 @@ def build(sha, pool=None):
         raise failure_exc
 
 
+def check_project():
+    """The project id is config, not an attempt: validate it before main()
+    records the commit, so a bad value costs nothing and retries next tick."""
+    project = os.environ.get('DARKHORSE_T3_PROJECT', '')
+    # A project created through the MCP carries an "mcp:" prefix on its id;
+    # a project created in the desktop app carries a bare uuid. Both reach
+    # t3_thread_launch as one whitespace-free token.
+    if not re.fullmatch(r'[\w:-]+', project):
+        raise SystemExit('Set DARKHORSE_T3_PROJECT to the repository\'s T3 project ID')
+    return project
+
+
 def main():
     state = os.environ.get('DARKHORSE_CI_STATE')
     if not state:
@@ -260,16 +279,18 @@ def main():
         fp.seek(0)
         if fp.read().strip() == sha:
             return
-        # The pool choice is the only purely transient pre-flight: fail it
-        # before the attempt is recorded, so the next tick retries instead of
-        # skipping the commit. Once the pool is picked, the attempt is final -
-        # the state file keeps a bad build from looping (a red receipt is
-        # landed for it; to retry a sha, run once without DARKHORSE_CI_STATE).
+        # The pool choice and the project id are the only purely transient
+        # pre-flights: fail them before the attempt is recorded, so the next
+        # tick retries instead of skipping the commit. Once they pass, the
+        # attempt is final - the state file keeps a bad build from looping
+        # (a red receipt is landed for it; to retry a sha, run once without
+        # DARKHORSE_CI_STATE).
         pool = pick_pool()
+        project = check_project()
         fp.truncate(0)
         fp.write(sha + '\n')
         fp.flush()
-        build(sha, pool)
+        build(sha, pool, project)
 
 
 if __name__ == '__main__':
