@@ -35,6 +35,10 @@ struct CapabilityReport {
   uint32_t max_compute_shared_memory_size{32768};
   uint32_t subgroup_size_32_admitted_max_wg{0};
   bool subgroup_size_64_admitted{false};
+  bool cooperative_matrix_f16_8{false};
+  bool shader_float16{false};
+  bool storage_buffer_16bit_access{false};
+  bool shader_int16{false};
   std::set<std::string> cooperative_matrix_shapes; // only those that the 16x16 route asks for
 };
 CapabilityReport capabilities;
@@ -73,7 +77,7 @@ size_t shared_bytes;
 struct Encoder {
   Device device() const { return {}; }
   void add_temporary(const array&) {}
-  const array* find_widened_x_f32(const void*, uint32_t, size_t) { return nullptr; }
+  const array* find_widened_x_f32(const void*, uint32_t, size_t, Dtype) { return nullptr; }
   void note_widened_x_f32(const void*, uint32_t, size_t, const array&) {}
   template <typename Bindings>
   void dispatch_compute(

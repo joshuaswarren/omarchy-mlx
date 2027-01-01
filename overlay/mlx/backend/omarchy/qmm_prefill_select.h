@@ -413,6 +413,62 @@ inline bool qmm_k64_n1_requested(
        device_name.find("G13G") != std::string::npos);
 }
 
+// BF16 values outside the FP16 range can become zero or infinity on this path.
+inline bool qmm_cmat8_f16_enabled(const CapabilityReport& caps) {
+  if (!caps.cooperative_matrix_f16_8 || !caps.shader_float16 ||
+      !caps.storage_buffer_16bit_access || !caps.shader_int16 ||
+      caps.subgroup_size != 32u ||
+      caps.max_compute_work_group_invocations < 128u ||
+      caps.max_compute_work_group_size[0] < 128u) {
+    return false;
+  }
+  const char* flag = omarchy::env_str("MLX_OMARCHY_QMM_CMAT8_F16");
+  return flag && std::strcmp(flag, "1") == 0;
+}
+
+// Physical-hardware backing predicate for capsim::require_backed before
+// CastBF16F16 and qmm_coopmat_f16c8 dispatch: requires the physical device to
+// support the F16 8x8x8 shape, 16-bit shader/storage features, subgroup size
+// 32, shared-memory footprint, and the selected SG4 (128) or SG8 (256)
+// workgroup limits so a simulated F16 profile fails closed on F32-only hosts.
+inline bool qmm_cmat8_f16_hw_backed(
+    const CapabilityReport& hw,
+    uint32_t coopmat_rows,
+    uint32_t shared_bytes) {
+  const uint32_t needed_wg = coopmat_rows == 128u ? 256u : 128u;
+  return hw.cooperative_matrix_f16_8 && hw.shader_float16 &&
+      hw.storage_buffer_16bit_access && hw.shader_int16 &&
+      hw.subgroup_size == 32u &&
+      hw.max_compute_work_group_invocations >= needed_wg &&
+      hw.max_compute_work_group_size[0] >= needed_wg &&
+      hw.max_compute_shared_memory_size >= shared_bytes;
+}
+
+inline omarchy::ComputeKernel qmm_g4_pad_f16c8_kernel(
+    uint32_t rows,
+    bool full_m = false,
+    bool shift_m = false,
+    bool n1 = false) {
+  using K = omarchy::ComputeKernel;
+  if (rows == 128u) {
+    if (n1 && (full_m || shift_m)) {
+      return shift_m
+          ? K::QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64ShiftMN1
+          : K::QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64FullMN1;
+    }
+    if (shift_m) {
+      return K::QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64ShiftM;
+    }
+    return full_m ? K::QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64FullM
+                  : K::QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64;
+  }
+  if (shift_m) {
+    return K::QmmPrefillCoopmatSG4BF16F16C8FullNLdsPadK64ShiftM;
+  }
+  return full_m ? K::QmmPrefillCoopmatSG4BF16F16C8FullNLdsPadK64FullM
+                : K::QmmPrefillCoopmatSG4BF16F16C8FullNLdsPadK64;
+}
+
 inline omarchy::ComputeKernel qmm_g4_pad_ratio_kernel(
     uint32_t rows,
     bool sg4,
@@ -603,13 +659,23 @@ inline uint32_t coopmat_tile_rows(
     uint32_t n_groups,
     const CapabilityReport& caps,
     bool allow_rows64 = false,
-    bool allow_rows128 = true) {
+    bool allow_rows128 = true,
+    bool cmat8_f16_active = false) {
   if (matrix_m <= 16u) {
     return 16u;
   }
   const std::string& device_name = caps.device_name;
   uint32_t cores = apple_gpu_cores(device_name);
   uint32_t per_core = coopmat_workgroups_per_core();
+  // Under CMAT8_F16 on measured M1 Max (G13C), 128-row SG8 uses 7 KiB LDS
+  // (4 WGs/core) and beats 64-row SG4 starting at M=256 unless the user set
+  // MLX_OMARCHY_QMM_COOPMAT_P64_M explicitly.
+  const uint32_t pref64_m =
+      (cmat8_f16_active &&
+       omarchy::env_str("MLX_OMARCHY_QMM_COOPMAT_P64_M") == nullptr &&
+       device_name.find("G13C") != std::string::npos)
+          ? 0u
+          : qmm_coopmat_pref64_m(device_name);
   // 128-row SG8 K=64 (256 threads/WG): take it when M reaches
   // qmm_rows128_min_m and the 128-row grid provides at least 4 workgroups
   // per core (1024 threads/core). The prefer-64 gate skips it entirely
@@ -617,7 +683,7 @@ inline uint32_t coopmat_tile_rows(
   if (allow_rows64 && allow_rows128 &&
       qmm_coopmat_rows128_requested(caps) &&
       matrix_m >= qmm_rows128_min_m(device_name, matrix_m) &&
-      matrix_m >= qmm_coopmat_pref64_m(device_name)) {
+      matrix_m >= pref64_m) {
     uint32_t m_groups_128 = (matrix_m + 127u) / 128u;
     uint32_t sg8_per_core = per_core == 0u ? 0u : std::min(per_core, 4u);
     if (cores == 0u || sg8_per_core == 0u ||

@@ -1301,6 +1301,18 @@ omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_ahead ${_QDQ_BASE}
   -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DFUSED_SWIGLU=1 -DA_AHEAD=1)
 omarchy_shader(qmm_coopmat_sg8_x32_fn_g4_pad_k64_swiglu_fms_ahead ${_QDQ_BASE}
   -DTILE_ROWS=128 -DSG8=1 -DSTEP_K_VAL=64 -DCOALESCED_W=1 -DFULL_M=1 -DSHIFT_M=1 -DFUSED_SWIGLU=1 -DA_AHEAD=1)
+# Standalone full-rate {F16, F16, F32} 8x8x8 coopmat builds for bf16-hybrid
+# models on Apple M1-family GPUs (G13C/G13D/G13G) without touching qmm_coopmat.comp.
+set(_QDQ_F16C8 shaders/qmm_coopmat_f16c8.comp -DRASTER_GM=4)
+omarchy_shader(qmm_coopmat_sg4_f16c8_fn_g4_pad_k64 ${_QDQ_F16C8} -DTILE_ROWS=64 -DSG4=1)
+omarchy_shader(qmm_coopmat_sg4_f16c8_fn_g4_pad_k64_fm ${_QDQ_F16C8} -DTILE_ROWS=64 -DSG4=1 -DFULL_M=1)
+omarchy_shader(qmm_coopmat_sg4_f16c8_fn_g4_pad_k64_fms ${_QDQ_F16C8} -DTILE_ROWS=64 -DSG4=1 -DFULL_M=1 -DSHIFT_M=1)
+omarchy_shader(qmm_coopmat_sg8_f16c8_fn_g4_pad_k64 ${_QDQ_F16C8} -DTILE_ROWS=128 -DSG8=1)
+omarchy_shader(qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fm ${_QDQ_F16C8} -DTILE_ROWS=128 -DSG8=1 -DFULL_M=1)
+omarchy_shader(qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fms ${_QDQ_F16C8} -DTILE_ROWS=128 -DSG8=1 -DFULL_M=1 -DSHIFT_M=1)
+set(_QDQ_F16C8_N1 shaders/qmm_coopmat_f16c8.comp -DRASTER_GM=1)
+omarchy_shader(qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fm_n1 ${_QDQ_F16C8_N1} -DTILE_ROWS=128 -DSG8=1 -DFULL_M=1)
+omarchy_shader(qmm_coopmat_sg8_f16c8_fn_g4_pad_k64_fms_n1 ${_QDQ_F16C8_N1} -DTILE_ROWS=128 -DSG8=1 -DFULL_M=1 -DSHIFT_M=1)
 omarchy_shader(qmm_fma_f16 shaders/qmm_fma.comp)
 omarchy_shader(qmm_fma_precise_f16 shaders/qmm_fma.comp -DPRECISE_ACCUM=1)
 omarchy_shader(qmm_fma_bf16 shaders/qmm_fma.comp -DUSE_BF16=1)

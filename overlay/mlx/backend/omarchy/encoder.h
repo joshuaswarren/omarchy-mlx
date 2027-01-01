@@ -583,7 +583,10 @@ class MLX_API CommandEncoder
   // never alias stale content. Disabled under wave scheduling, whose
   // tracker state updates at emit time rather than record time.
   const array* find_widened_x_f32(
-      VkBuffer buffer, uint64_t elem_offset, uint64_t elem_count);
+      VkBuffer buffer,
+      uint64_t elem_offset,
+      uint64_t elem_count,
+      Dtype target_dtype = float32);
   void note_widened_x_f32(
       VkBuffer buffer,
       uint64_t elem_offset,
