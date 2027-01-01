@@ -63,7 +63,7 @@ import tempfile
 import threading
 import uuid
 from array import array
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 GiB = 1024**3
@@ -237,6 +237,52 @@ class Estimate:
     workspace: int
     peak_override: bool
     total: int
+
+
+def backend_context_peak_bytes(entry: dict, tokens: int) -> int | None:
+    """Minimum measured worker budget at this context, before extra KV slots."""
+    if tokens <= DEFAULT_CONTEXT_TOKENS:
+        return None
+    extension = entry.get("extension") or {}
+    tiers = extension.get("backend_context_peak_bytes_by_tokens")
+    if tiers is not None:
+        if not isinstance(tiers, dict):
+            raise BudgetError("catalog extension.backend_context_peak_bytes_by_tokens must be a dict")
+        peaks = {}
+        for raw, value in tiers.items():
+            try:
+                limit = int(raw)
+            except (TypeError, ValueError, OverflowError):
+                limit = 0
+            if (type(raw) not in (str, int) or limit < 1 or limit in peaks
+                    or type(value) is not int or value < 1):
+                raise BudgetError(
+                    f"invalid catalog extension.backend_context_peak_bytes_by_tokens[{raw!r}]")
+            peaks[limit] = value
+        for limit in sorted(peaks):
+            if tokens <= limit:
+                return peaks[limit]
+    peak = extension.get("backend_context_peak_bytes")
+    if peak is not None and (type(peak) is not int or peak < 1):
+        raise BudgetError("catalog extension.backend_context_peak_bytes must be a positive int")
+    return peak
+
+
+def with_worker_peak(estimate: Estimate, peak: int | None) -> Estimate:
+    """A worker peak can raise the workspace floor, never shrink an estimate."""
+    if peak is None or peak <= estimate.total:
+        return estimate
+    return replace(estimate, workspace=peak - estimate.weights - estimate.kv,
+                   peak_override=True, total=peak)
+
+
+def entry_estimate(entry: dict, tokens: int) -> Estimate:
+    """CLI and site estimate with a catalog entry's actual default backend."""
+    step = entry_prefill_step(entry, tokens)
+    estimate = estimate_required(entry["memory"], tokens, step, model_id=entry.get("id"))
+    if step is not None:
+        estimate = with_worker_peak(estimate, backend_context_peak_bytes(entry, tokens))
+    return estimate
 
 
 def estimate_required(memory: dict, context_tokens: int,

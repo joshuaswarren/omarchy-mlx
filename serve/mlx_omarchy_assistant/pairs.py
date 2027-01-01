@@ -612,46 +612,10 @@ def _boot_id() -> str | None:
 # ------------------------------------------------------------------ workers
 
 def _peak_override_bytes(chat_entry: dict, tokens: int) -> int | None:
-    """Measured worker peak bytes governing `tokens` (> DEFAULT_CONTEXT_TOKENS).
-
-    When `extension.backend_context_peak_bytes_by_tokens` lists measured tiers
-    (e.g. {"8192": ..., "16384": ...}), select the smallest qualified tier >=
-    `tokens` so a smaller context (8192 on 16 GiB) uses its own measured peak
-    while larger contexts keep the higher-tier peak. Falls back to scalar
-    `extension.backend_context_peak_bytes` when absent or above all tiers.
-    """
-    if tokens <= budget.DEFAULT_CONTEXT_TOKENS:
-        return None
-    extension = chat_entry.get("extension") or {}
-    by_tokens = extension.get("backend_context_peak_bytes_by_tokens")
-    if by_tokens is not None:
-        if not isinstance(by_tokens, dict):
-            raise PairError(
-                "catalog extension.backend_context_peak_bytes_by_tokens must be a dict or absent")
-        tiers: list[tuple[int, int]] = []
-        for raw_tok, raw_peak in by_tokens.items():
-            try:
-                tok = int(raw_tok)
-            except (TypeError, ValueError) as exc:
-                raise PairError(
-                    f"catalog extension.backend_context_peak_bytes_by_tokens key {raw_tok!r} "
-                    "must be a positive int") from exc
-            if isinstance(raw_tok, bool) or tok <= 0:
-                raise PairError(
-                    f"catalog extension.backend_context_peak_bytes_by_tokens key {raw_tok!r} "
-                    "must be a positive int")
-            peak = _opt_int(raw_peak, f"backend_context_peak_bytes_by_tokens[{raw_tok}]")
-            if peak is None:
-                raise PairError(
-                    f"catalog extension.backend_context_peak_bytes_by_tokens[{raw_tok}] "
-                    "must be a positive int")
-            tiers.append((tok, peak))
-        tiers.sort()
-        for tier_tok, tier_peak in tiers:
-            if tokens <= tier_tok:
-                return tier_peak
-    return _opt_int(extension.get("backend_context_peak_bytes"),
-                    "backend_context_peak_bytes")
+    try:
+        return budget.backend_context_peak_bytes(chat_entry, tokens)
+    except budget.BudgetError as exc:
+        raise PairError(str(exc)) from exc
 
 
 def chat_estimate(chat_entry: dict, tokens: int,
@@ -673,10 +637,7 @@ def chat_estimate(chat_entry: dict, tokens: int,
         chat_entry["memory"], tokens,
         budget.effective_prefill_step(budget.DEFAULT_PREFILL_STEP_TOKENS, tokens))
     peak = None if ignore_peak_override else _peak_override_bytes(chat_entry, tokens)
-    if peak is not None and tokens > budget.DEFAULT_CONTEXT_TOKENS and peak > estimate.total:
-        estimate = dataclasses.replace(
-            estimate, workspace=peak - estimate.weights - estimate.kv,
-            peak_override=True, total=peak)
+    estimate = budget.with_worker_peak(estimate, peak)
     if prompt_cache_size > 0:
         if not estimate.kv_known:
             raise PairError(

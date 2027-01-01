@@ -29,6 +29,10 @@ A persistent synthesis worker returns PCM chunks over a pipe; the HTTP layer str
 Recognition uses a bounded subprocess and retains the installed Parakeet fixture route.
 
 Sizing searches token counts against byte-based memory admission and declared model limits.
+Above the default context the CLI and pair manager both use the smallest
+covering measured mlx-lm worker tier, with the scalar peak as fallback.
+The measurement can raise the ordinary estimate. Extra active and retained
+KV slots and additional prefill rows are charged on top.
 Missing backend qualification imposes an explicit unqualified cap; it does not create a ready recommendation.
 All model inference, including speech, keeps the no-CPU-tensor contract below.
 The open acceptance gates are the measured workspace and latency curves below.
