@@ -350,10 +350,12 @@ Every slot sends the same system prompt (the agent rules and tool schema in
 private task tail. The server serves the shared prefix from its prompt cache
 and decodes the private tails in one batch.
 
-Unset `__EGL_VENDOR_LIBRARY_FILENAMES` first: jw16's `/etc/environment` pins it to the
-Mesa EGL vendor, and under that pin the NVIDIA ICD loads but refuses `vkCreateInstance`
-(the loader reports `VK_ERROR_INCOMPATIBLE_DRIVER` as if no driver were installed). Both
-benchmarks refuse to start while it is set.
+Keep `__EGL_VENDOR_LIBRARY_FILENAMES` unset outside the desktop compositor: pinning it
+to a Mesa-only vendor (such as `/usr/share/glvnd/egl_vendor.d/50_mesa.json`) prevents
+NVIDIA's aarch64 Vulkan ICD from loading `10_nvidia.json` / `libEGL_nvidia.so.0` and
+causes `vkCreateInstance` to fail with no NVIDIA device. Scope compositor EGL pinning to
+the compositor unit instead of `/etc/environment`; both benchmarks refuse to start while
+`__EGL_VENDOR_LIBRARY_FILENAMES` is set.
 
 The host requirements are those of the per-card benchmark above: Python 3.11+,
 a release `mlx-omarchy` wheel with device pinning and `mlx-omarchy-info`,

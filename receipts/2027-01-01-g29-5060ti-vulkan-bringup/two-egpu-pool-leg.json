@@ -1,0 +1,158 @@
+{
+  "schema": "egpu-two-card-bringup-v1",
+  "issue": 3201,
+  "source_commit": "900b88bfb337203b06f405adef42ccb399f82edd",
+  "started_utc": "2027-01-01T20:23:26.661442+00:00",
+  "kernel": "7.3.0-6-2-egpu-ARCH",
+  "provenance": "provenance: mlx-omarchy 0.34.0.dev202612302237+5e86bdb mx=0.34.0.dev202612302237+5e86bdb verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:35309b964d781bcc libmlx.so=sha256:38a1d9d25ddcda87",
+  "runtime": {
+    "dist": "mlx-omarchy",
+    "verified": "match",
+    "mismatch": null,
+    "files": [
+      {
+        "path": "mlx/core.cpython-314-aarch64-linux-gnu.so",
+        "label": "mlx.core extension",
+        "sha256": "35309b964d781bcc1f398adf2d0c965b512e94f9689701204815d50f4a6233d9",
+        "record_sha256": "35309b964d781bcc1f398adf2d0c965b512e94f9689701204815d50f4a6233d9",
+        "match": true
+      },
+      {
+        "path": "mlx/lib/libmlx.so",
+        "label": "mlx/lib/libmlx.so",
+        "sha256": "38a1d9d25ddcda87b97af7c3540b668256447eb0f907e1e112c8d4de4223b652",
+        "record_sha256": "38a1d9d25ddcda87b97af7c3540b668256447eb0f907e1e112c8d4de4223b652",
+        "match": true
+      }
+    ],
+    "dist_version": "0.34.0.dev202612302237+5e86bdb",
+    "mx_version": "0.34.0.dev202612302237+5e86bdb",
+    "version_match": true
+  },
+  "mlx_lm": "0.31.3",
+  "workload": {
+    "model_type": "qwen3",
+    "model_sha256": "d428b00e57f6e8cc450df65ceb97d1d723a3a9a62e03bc443a030245a9e37577",
+    "quantization_sha256": "72326bce7d5c0a3cccbda75df1a6fe32aa20b7ec423271b05a95a905472aa1d8",
+    "prompt_sha256": "be8cdaaf4042cfbd26cd6c9164129eb76e527d1d3670104091cdb27b5a9da3c3"
+  },
+  "devices": [
+    {
+      "index": 0,
+      "external": true,
+      "device_type": "discrete",
+      "device_name": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)",
+      "vendor_id": 32902,
+      "device_id": 57873,
+      "driver": "Intel open-source Mesa driver",
+      "driver_info": "Mesa 26.3.1-arch1.3",
+      "driver_version": 109064193,
+      "firmware": "GuC 70.72.1 HuC 8.2.10 DMC 2.6",
+      "sensor": "pci:hwmon:max",
+      "fan_sensor": "pci:hwmon:fan",
+      "before_c": 55.0,
+      "reopen": true,
+      "after_c": 58.0
+    },
+    {
+      "index": 1,
+      "external": true,
+      "device_type": "discrete",
+      "device_name": "NVIDIA GeForce RTX 5060 Ti",
+      "vendor_id": 4318,
+      "device_id": 11524,
+      "driver": "NVIDIA",
+      "driver_info": "620.73.04",
+      "driver_version": 2601664768,
+      "firmware": "98.06.4E.00.17",
+      "sensor": "nvidia-smi:temperature.gpu",
+      "fan_sensor": "nvidia-smi:fan.speed",
+      "before_c": 76.78,
+      "reopen": true,
+      "after_c": 67.25
+    }
+  ],
+  "warmup": {
+    "wall_ns": 67564690665,
+    "slots": [
+      {
+        "index": 0,
+        "prompt_tokens": 26,
+        "vk_compute_dispatches": 39258,
+        "completion_tokens": 64,
+        "ids_digest": "fc6378f17ec6aade",
+        "first_ns": 63196610455,
+        "last_ns": 67556911124,
+        "device_name": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)",
+        "pci_bus": "0001:05:00.0"
+      },
+      {
+        "index": 1,
+        "prompt_tokens": 26,
+        "vk_compute_dispatches": 15718,
+        "completion_tokens": 64,
+        "ids_digest": "fc6378f17ec6aade",
+        "first_ns": 37735171539,
+        "last_ns": 40196378504,
+        "device_name": "NVIDIA GeForce RTX 5060 Ti",
+        "pci_bus": "0001:09:00.0"
+      }
+    ]
+  },
+  "timed": {
+    "wall_ns": 6656705131,
+    "slots": [
+      {
+        "index": 0,
+        "prompt_tokens": 26,
+        "vk_compute_dispatches": 39249,
+        "completion_tokens": 64,
+        "ids_digest": "fc6378f17ec6aade",
+        "first_ns": 1196743642,
+        "last_ns": 6648951590,
+        "device_name": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)",
+        "pci_bus": "0001:05:00.0",
+        "before_c": 59.0,
+        "after_c": 59.0
+      },
+      {
+        "index": 1,
+        "prompt_tokens": 26,
+        "vk_compute_dispatches": 15658,
+        "completion_tokens": 64,
+        "ids_digest": "fc6378f17ec6aade",
+        "first_ns": 943257997,
+        "last_ns": 3100047932,
+        "device_name": "NVIDIA GeForce RTX 5060 Ti",
+        "pci_bus": "0001:09:00.0",
+        "before_c": 66.37,
+        "after_c": 64.95
+      }
+    ]
+  },
+  "reopen_checks": [
+    {
+      "device_name": "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21)",
+      "pci_bus": "0001:05:00.0",
+      "matmul_00": 64.0
+    },
+    {
+      "device_name": "NVIDIA GeForce RTX 5060 Ti",
+      "pci_bus": "0001:09:00.0",
+      "matmul_00": 64.0
+    }
+  ],
+  "summary": {
+    "width": 2,
+    "tokens_per_card": 64,
+    "wall_s": 6.6567,
+    "aggregate_tok_s": 19.23,
+    "greedy_digests_match": true,
+    "greedy_digest": "fc6378f17ec6aade",
+    "decode_windows_overlapped": true,
+    "cards": [
+      "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21) (0001:05:00.0)",
+      "NVIDIA GeForce RTX 5060 Ti (0001:09:00.0)"
+    ]
+  }
+}
