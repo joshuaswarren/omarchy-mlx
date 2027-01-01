@@ -53,10 +53,10 @@ jobs:
           repo = os.environ["REPO"]
           run_url = os.environ["RUN_URL"]
           expected = (
-              ".work/build/overlay/tests/omarchy/omarchy_m2v_route_tests",
-              ".work/build/overlay/tests/omarchy/sparse_format/sparse_format_names.inc",
-              ".work/build/overlay/mlx/backend/omarchy/shaders/kernel_names.h",
-              ".work/build/overlay/mlx/backend/omarchy/shaders/translation_version.h",
+              ".work/build/tests/omarchy/omarchy_m2v_route_tests",
+              ".work/build/tests/omarchy/sparse_format/sparse_format_names.inc",
+              ".work/build/mlx/backend/omarchy/shaders/kernel_names.h",
+              ".work/build/mlx/backend/omarchy/shaders/translation_version.h",
           )
 
           problems = []
