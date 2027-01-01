@@ -464,9 +464,10 @@
       "token_parity_receipt": "receipts/2026-12-13-kvarn-k4v2-sdpa-parity.md"
     }
   },
-  "unverified_cap": 151,
+  "unverified_cap": 152,
   "unverified": [
     "ArgReduceCombine",
+    "CastBF16F32V4",
     "ErgoMoeCombineBF16",
     "ErgoMoeCombineF16",
     "ErgoPostResNormBF16",

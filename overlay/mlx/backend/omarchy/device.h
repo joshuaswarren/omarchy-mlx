@@ -1875,6 +1875,17 @@ inline bool qmm_multi_3w_r2s19_default_part(
 // MULTI_3W code path and in-slot per-column reduction tree as the
 // R2S8W2Fast3w base, so results are 0-ULP bit-identical; halves
 // per-lane register state and doubles the WG grid (16 -> 8 cols/WG).
+// A-b probe: env MLX_OMARCHY_CAST_V4=1 only, never on by default.
+// Selects the vec4 bf16->f32 cast twin (cast_vec.comp): 0-ULP
+// bit-identical to CastBF16F32 (pure bit-shift widening, preserved
+// element order). Pure.
+inline bool cast_bf16_f32_v4_default_part() {
+  if (const char* env = omarchy::env_str("MLX_OMARCHY_CAST_V4")) {
+    return env[0] != '\0' && std::strcmp(env, "0") != 0;
+  }
+  return false;
+}
+
 // G14C-stream probe: env MLX_OMARCHY_MULTI_3W_R1S8=1 only, never on by
 // default. Pure.
 inline bool qmm_multi_3w_r1s8_default_part(

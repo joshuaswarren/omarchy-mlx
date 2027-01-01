@@ -16203,7 +16203,10 @@ bool dispatch_sg8_swiglu(array& node, const GatherQmmSwigluFold& fold, const Str
   widen.count = static_cast<uint32_t>(x.size());
   const std::array<ComputeBinding, 3> cast{binding(x), binding(x), binding(x_f32)};
   encoder.dispatch_compute(
-      ComputeKernel::CastBF16F32, cast, widen, compute_dispatch_group_count(widen.count));
+      omarchy::cast_bf16_f32_v4_default_part()
+          ? ComputeKernel::CastBF16F32V4
+          : ComputeKernel::CastBF16F32,
+      cast, widen, compute_dispatch_group_count(widen.count));
   ComputeParams params{};
   params.count = static_cast<uint32_t>(node.size());
   params.matrix_m = static_cast<uint32_t>(x.shape(-2));

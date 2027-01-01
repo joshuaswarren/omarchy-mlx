@@ -11039,7 +11039,9 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
             binding(src), binding(src), binding(dst)};
         encoder.dispatch_compute(
             src.dtype() == float16 ? omarchy::ComputeKernel::CastF16F32
-                                   : omarchy::ComputeKernel::CastBF16F32,
+                                   : (omarchy::cast_bf16_f32_v4_default_part()
+                                          ? omarchy::ComputeKernel::CastBF16F32V4
+                                          : omarchy::ComputeKernel::CastBF16F32),
             cbindings,
             cparams,
             omarchy::compute_dispatch_group_count(cparams.count));
@@ -11252,7 +11254,9 @@ void Convolution::eval_gpu(const std::vector<array>& inputs, array& out) {
             binding(src), binding(src), binding(dst)};
         encoder.dispatch_compute(
             src.dtype() == float16 ? omarchy::ComputeKernel::CastF16F32
-                                   : omarchy::ComputeKernel::CastBF16F32,
+                                   : (omarchy::cast_bf16_f32_v4_default_part()
+                                          ? omarchy::ComputeKernel::CastBF16F32V4
+                                          : omarchy::ComputeKernel::CastBF16F32),
             cbindings,
             cparams,
             omarchy::compute_dispatch_group_count(cparams.count));
@@ -19584,7 +19588,9 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
               binding(x_d), binding(x_d), binding(x_f32)};
           encoder.dispatch_compute(
               use_cmat8_f16 ? omarchy::ComputeKernel::CastBF16F16
-                            : omarchy::ComputeKernel::CastBF16F32,
+                            : (omarchy::cast_bf16_f32_v4_default_part()
+                                   ? omarchy::ComputeKernel::CastBF16F32V4
+                                   : omarchy::ComputeKernel::CastBF16F32),
               cbindings,
               cparams,
               omarchy::compute_dispatch_group_count(cparams.count));
@@ -43117,7 +43123,9 @@ void InklingMoeRouter::eval_gpu(
         std::array<omarchy::ComputeBinding, 3> cbindings{
             binding(xv), binding(xv), binding(xf32)};
         encoder.dispatch_compute(
-            omarchy::ComputeKernel::CastBF16F32,
+            omarchy::cast_bf16_f32_v4_default_part()
+                ? omarchy::ComputeKernel::CastBF16F32V4
+                : omarchy::ComputeKernel::CastBF16F32,
             cbindings,
             cparams,
             omarchy::compute_dispatch_group_count(cparams.count));
