@@ -70,7 +70,7 @@
 +    tokens, window = _processor_history(prompt, logits_processors)
 
      # Create the KV cache for generation
-     if prompt_cache is None:
+     reuse_cache = prompt_cache is not None
 @@ -1047,11 +1068,7 @@
              logits = logits[:, -1, :]
 

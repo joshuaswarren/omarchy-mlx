@@ -988,6 +988,13 @@ apply mlx-lm-spec-cache-replacements.patch
 apply mlx-lm-spec-kv-boundary.patch
 # Keep penalties aligned with the prompt after a cache hit or draft rejection.
 apply mlx-lm-processor-history.patch
+# Later patches also touch server.py and generate.py. Their presence alone
+# cannot establish that the processor history changes landed on both files.
+if ! patch --dry-run --directory="$SITE" --strip=1 --reverse --force --fuzz=0 \
+    < "$ROOT/$SERIES/mlx-lm-processor-history.patch" >/dev/null 2>&1; then
+  echo "error: incomplete mlx-lm-processor-history.patch; reinstall mlx-lm cleanly and rerun apply-mlx-lm-patches.sh" >&2
+  exit 1
+fi
 # Track K compact KV (robbiemu/sufficient-work, MIT): asymmetric K10/V6
 # per-channel affine tile seals, 128-row tiles at ~52% of dense BF16 with
 # per-32-row Euclidean error bounds. --trackk-kv converts KVCache leaves on

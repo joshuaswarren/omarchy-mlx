@@ -83,6 +83,9 @@ def installed(request, tmp_path_factory):
         module.body.extend(node for node in ast.parse(path.read_text()).body
                            if getattr(node, "name", None) in names)
     exec(compile(module, str(site / "generate.py"), "exec"), ns)
+    # The 0.31.3 generator checks whether a reused cache can rewind.
+    cache.KVCache = ns["KVCache"]
+    cache.QuantizedKVCache = ns["QuantizedKVCache"]
     return server, request.param, NS(**ns)
 
 
