@@ -340,6 +340,32 @@ def test_lora_wrapped_projections_run_and_never_take_the_fold(tmp_path, monkeypa
 
 
 @FAMILIES
+def test_stq4_up_projection_skips_affine_prefill_fold(tmp_path, patcher, make, stub):
+    """An STQ-4 projection has bits=4 but no affine weight matrix."""
+    venv, target = make(tmp_path, stub)
+    cmd = [sys.executable, str(patcher), str(venv)]
+    subprocess.run(cmd, check=True, capture_output=True)
+    current = target.read_text()
+    call, routes, device = _patched_call(current)
+    device["device_name"] = "Apple M1 (G13G B1)"
+    mlp = SimpleNamespace(
+        gate_proj=mock.Mock(return_value=2, bits=4, group_size=64, weight=SimpleNamespace(shape=(6144, 256))),
+        up_proj=mock.Mock(return_value=3, spec=["bits", "mode", "trellis"], bits=4, mode="pair1-w16-v1"),
+        down_proj=lambda value: value,
+    )
+    call(mlp, SimpleNamespace(shape=(1, 128, 2048), ndim=3))
+    assert routes == ["compiled"]
+    mlp.up_proj.assert_called_once()
+
+    # Upgrading an existing installation must add the guard too.
+    previous = current.replace('            and getattr(self.up_proj, "group_size", None) == 64\n', "")
+    assert previous != current
+    target.write_text(previous)
+    subprocess.run(cmd, check=True, capture_output=True)
+    assert target.read_text() == current
+
+
+@FAMILIES
 def test_upgrades_the_block_that_read_gate_weight_on_every_call(tmp_path, patcher, make, stub):
     venv, target = make(tmp_path, stub)
     subprocess.run([sys.executable, str(patcher), str(venv)], check=True, capture_output=True)

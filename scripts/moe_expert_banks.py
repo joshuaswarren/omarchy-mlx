@@ -24,6 +24,10 @@ Standard library plus numpy; ``materialize`` also needs ``mlx`` and
     checkpoint carries the planted routing counts, so ``plan`` on the
     fixture reproduces its banks exactly. Without ``--hot-experts`` the
     subset is whatever the planner picks for ``--device-local-heap-bytes``.
+    ``--expert-bits 4,4,3,3`` cycles the affine bit width across layers
+    (mixed-precision expert quantization); the per-layer widths land in
+    ``expert_bits.json`` and the packed shapes, so the banked loader
+    rebuilds every bank at its own width from headers alone.
 
 Why evaluation order matters: on the Omarchy Vulkan backend only a direct
 Safetensors load can land in the pure device-local heap (VRAM), the loads are
@@ -90,6 +94,27 @@ DTYPES = {
 
 LEAVES = ("weight", "scales", "biases")
 RAM_MARKER = f".banks.{RAM_BANK}."
+EXPERT_BITS_SCHEMA = "omarchy-mlx/moe-expert-bits/v1"
+
+
+def _parse_expert_bits(spec: str) -> list[int]:
+    """``--expert-bits``: a comma list of affine bit widths, cycled per layer."""
+    try:
+        bits = [int(part) for part in str(spec).split(",") if part.strip()]
+    except ValueError:
+        raise ExpertPlacementError(f"--expert-bits must be a comma list of integers, got {spec!r}")
+    if not bits:
+        raise ExpertPlacementError("--expert-bits must name at least one bit width")
+    for bits_one in bits:
+        if not 2 <= bits_one <= 8:
+            raise ExpertPlacementError(f"expert bit width {bits_one} outside 2..8")
+    return bits
+
+
+def per_expert_bytes(moe_inter: int, hidden: int, bits: int) -> int:
+    """Bytes per expert per layer: the three switched projections packed
+    affine at ``bits`` bits, group 64 (weights U32 plus F16 scales/biases)."""
+    return 3 * (moe_inter * hidden * bits // 8 + 2 * moe_inter * hidden // 64 * 2)
 
 
 def tensor_bytes(dtype: str, shape) -> int:
@@ -396,7 +421,17 @@ def cmd_fixture(args: argparse.Namespace) -> int:
     if not 0 < top_k <= E:
         raise ExpertPlacementError("top-k must be between 1 and the expert count")
     q_dim, kv_dim = heads * head_dim, kv_heads * head_dim
-    per_expert = 3 * (I * H // 8 * 4 + 2 * I * H // 64 * 2)
+    bits_cycle = _parse_expert_bits(args.expert_bits)
+    layer_bits = {layer: bits_cycle[layer % len(bits_cycle)] for layer in range(L)}
+    for layer, bits in layer_bits.items():
+        for in_dim in (H, I):
+            if (in_dim * bits) % 32:
+                raise ExpertPlacementError(
+                    f"layer {layer}: input dim {in_dim} at {bits} bits does not pack "
+                    "into whole 32-bit words")
+    per_expert_bits = {bits: per_expert_bytes(I, H, bits) for bits in set(layer_bits.values())}
+    per_expert = per_expert_bits[layer_bits[0]]
+    expert_bytes = E * sum(per_expert_bits[layer_bits[layer]] for layer in range(L))
     dense = (
         L * (2 * q_dim * H + 2 * kv_dim * H) // 8 * 4  # attention weights
         + L * (2 * q_dim * H + 2 * kv_dim * H) // 64 * 4  # attention scales + biases
@@ -408,6 +443,10 @@ def cmd_fixture(args: argparse.Namespace) -> int:
     if args.hot_experts is not None:
         K = args.hot_experts
     else:
+        if len(per_expert_bits) > 1:
+            raise ExpertPlacementError(
+                "mixed --expert-bits needs --hot-experts: the planner splits the heap "
+                "per layer by that layer's byte share, so no single K reproduces it")
         if args.device_local_heap_bytes is None:
             raise ExpertPlacementError("fixture needs --hot-experts or --device-local-heap-bytes")
         budget = args.device_local_heap_bytes - dense - WEIGHT_HEAP_HEADROOM_BYTES - args.activation_reserve_bytes
@@ -469,6 +508,11 @@ def cmd_fixture(args: argparse.Namespace) -> int:
     (out / "config.json").write_text(json.dumps(config, indent=1) + "\n")
     dump_hotness(out / "expert_stats.json", stats, model=f"qwen3_moe-fixture:{args.seed}", tokens=2048 * top_k)
     (out / "planted_hot_experts.json").write_text(json.dumps(planted, indent=1, sort_keys=True) + "\n")
+    (out / "expert_bits.json").write_text(json.dumps({
+        "schema": EXPERT_BITS_SCHEMA, "model_type": "qwen3_moe",
+        "mode": "affine", "group_size": 64,
+        "layers": {f"model.layers.{layer}": layer_bits[layer] for layer in range(L)},
+    }, indent=1, sort_keys=True) + "\n")
 
     # Layout: (name, dtype, shape). Every tensor is produced at write time
     # from a seed derived from (seed, layout index), so write order never
@@ -490,12 +534,14 @@ def cmd_fixture(args: argparse.Namespace) -> int:
         add(f"{p}.self_attn.k_norm.weight", "F32", (head_dim,))
         vram = planted[p]
         ram = tuple(e for e in range(E) if e not in set(vram))
+        bits = layer_bits[l]
         for name, out_dim, in_dim in (("gate_proj", I, H), ("up_proj", I, H), ("down_proj", H, I)):
             module = f"{p}.mlp.switch_mlp.{name}"
+            words, groups = in_dim * bits // 32, in_dim // 64
             for bank, ids in ((VRAM_BANK, vram), (RAM_BANK, ram)):
                 for leaf in LEAVES:
                     add(f"{module}.banks.{bank}.{leaf}", "U32" if leaf == "weight" else "F16",
-                        (len(ids), out_dim, in_dim // (8 if leaf == "weight" else 64)))
+                        (len(ids), out_dim, words if leaf == "weight" else groups))
             add(f"{module}.weight_placement", "I32", (E,))
             add(f"{module}.bank_index", "I32", (E,))
         add(f"{p}.mlp.gate.weight", "F16", (E, H))
@@ -592,7 +638,8 @@ def cmd_fixture(args: argparse.Namespace) -> int:
     params = L * E * 3 * I * H + L * (2 * q_dim * H + 2 * kv_dim * H) + L * E * H + vocab * H
     print(json.dumps({
         "out": str(out), "layers": L, "experts": E, "hot_experts": K, "top_k": top_k, "seed": args.seed,
-        "params": int(params), "expert_bytes": int(L * E * per_expert), "dense_bytes": int(dense),
+        "params": int(params), "expert_bytes": int(expert_bytes), "dense_bytes": int(dense),
+        "expert_bits": {f"model.layers.{layer}": layer_bits[layer] for layer in range(L)},
         "shards": total, "total_size": total_size,
         "kv_reserve_bytes": result.kv_reserve_bytes if result else None,
         "planner_choice": planner_choice,
@@ -634,6 +681,8 @@ def main(argv=None) -> int:
     f.add_argument("--vocab", type=int, default=151936)
     f.add_argument("--top-k", type=int, default=8)
     f.add_argument("--hot-experts", type=int, help="planted hot experts per layer (default: what the heap allows)")
+    f.add_argument("--expert-bits", default="4",
+                   help="affine bit widths cycled across layers, e.g. 4,4,3,3 (default: 4)")
     f.add_argument("--device-local-heap-bytes", type=int)
     f.add_argument("--activation-reserve-bytes", type=int, default=DEFAULT_ACTIVATION_RESERVE_BYTES)
     f.add_argument("--seed", type=int, default=0)

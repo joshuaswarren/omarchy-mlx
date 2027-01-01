@@ -22,6 +22,14 @@ if ! command -v patch >/dev/null 2>&1; then
   echo "error: patch is not installed; install it (e.g. pacman -S patch) and rerun." >&2
   exit 6
 fi
+# Earlier patches can shift an exact hunk. Do not write an intermediate
+# version to .orig or overwrite a backup the user already had. On macOS
+# patch needs -V none to suppress backups.
+if [[ "$(patch --version 2>&1)" == *"GNU patch"* ]]; then
+  no_backup=(--no-backup-if-mismatch)
+else
+  no_backup=(-V none)
+fi
 VENV="${1:?usage: apply-mlx-lm-patches.sh /path/to/venv}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Layout 1 (installed by install.sh): script and patches/ in $PREFIX.
@@ -38,7 +46,13 @@ SITE="$(dirname "$(ls -d "$VENV"/lib/python3.*/site-packages/mlx_lm 2>/dev/null 
 [[ -d "$SITE/mlx_lm" ]] || { echo "mlx_lm not found under $VENV" >&2; exit 3; }
 # Completion record: removed now, written only after every step below succeeded (set -e), so a half-applied tree never has one.
 RECORD_FILE="$SITE/mlx_lm/.omarchy-serve-patches"
-rm -f "$RECORD_FILE"
+# A provisioned venv may be root-owned while a runner or service agent only
+# verifies the series. Removing the record needs write access to the package
+# directory; without it, keep the record and rely on the per-patch probes
+# below (every patch is skipped only when its reverse still matches).
+rm -f "$RECORD_FILE" 2>/dev/null || [[ ! -e "$RECORD_FILE" ]] || {
+  echo "note: $RECORD_FILE is not writable by $(id -un); keeping it and verifying per patch" >&2
+}
 # Two series: patches/ for mlx-lm 0.31.3 (every vendor lock), patches/mlx-lm-0.32/ for the 0.32 API
 # line (mlx-lm 94cdcae, the commit oMLX pins). StopSequences is the 0.32 API marker.
 SERIES="patches"
@@ -56,6 +70,31 @@ if [[ "${MLX_OMARCHY_CONV_RING:-0}" == 1 && "$SERIES" != "patches" ]]; then
   echo "error: conv-ring has no mlx-lm 0.32 port (experimental, off by default); unset MLX_OMARCHY_CONV_RING" >&2
   exit 6
 fi
+# Copy a file into the venv only when the destination is missing or differs.
+# A provisioned read-only venv (a runner that only verifies the series)
+# already carries identical copies and must pass without write access; a
+# missing or genuinely different file under an unwritable directory fails
+# loudly instead of falling over mid-copy.
+copy_as() { # copy_as SRC DST - DST may be renamed
+  local src="$1" dst="$2"
+  if [[ -e "$dst" ]] && cmp -s "$src" "$dst"; then
+    return 0
+  fi
+  if ! cp "$src" "$dst" 2>/dev/null; then
+    if [[ ! -w "$(dirname "$dst")" ]]; then
+      echo "error: cannot write $dst (read-only venv directory $(dirname "$dst"); the file is missing or differs from $src)" >&2
+      exit 1
+    fi
+    cp "$src" "$dst" # writable: surface the real error
+  fi
+}
+copy_into_site() {
+  local dst_dir="$1"; shift
+  local src
+  for src in "$@"; do
+    copy_as "$src" "$dst_dir/$(basename "$src")"
+  done
+}
 # A patch whose own reverse no longer matches can still be proven applied,
 # file by file:
 # - Any file NOT touched by a later patch in SERIES_PATCHES must still match
@@ -73,6 +112,7 @@ SERIES_PATCHES=(
   mlx-lm-server-skip-logprob-read.patch
   mlx-lm-batch-decode-history.patch
   mlx-lm-server-cache-sampler.patch
+  mlx-lm-top-logprob-readback.patch
   mlx-lm-generation-failure.patch
   mlx-lm-exact-prompt.patch
   mlx-lm-release-finished.patch
@@ -133,6 +173,7 @@ SERIES_PATCHES=(
   mlx-lm-twoseg-kv.patch
   mlx-lm-twoseg-sealkv.patch
   mlx-lm-twoseg-affine-quant.patch
+  mlx-lm-twoseg-kvarn.patch
   mlx-lm-prefill-sdpa-tiles.patch
   mlx-lm-prefill-keep-cache.patch
   mlx-lm-prefill-keep-cache-b60.patch
@@ -141,16 +182,27 @@ SERIES_PATCHES=(
   mlx-lm-inkling2-dflash2.patch
   mlx-lm-dflash2-tree.patch
   mlx-lm-maya.patch
+  mlx-lm-legacy-kv-prefill.patch
   mlx-lm-gpu-suffix.patch
+  mlx-lm-sliding-verify.patch
+  mlx-lm-spec-cache-replacements.patch
+  mlx-lm-spec-kv-boundary.patch
+  mlx-lm-processor-history.patch
   mlx-lm-trackk-kv.patch
   mlx-lm-rotating-quantized-state.patch
   mlx-lm-batch-kv-compress.patch
   mlx-lm-kv-precision-boundary.patch
+  mlx-lm-immediate-kv.patch
   mlx-lm-sealkv-prokv.patch
+  mlx-lm-batch-prefill-cap.patch
+  mlx-lm-server-disconnect.patch
   mlx-lm-server-consumer-detokenize.patch
   mlx-lm-batch-rotating-kv.patch
+  mlx-lm-affine-attention-mask.patch
   mlx-lm-request-admission.patch
+  mlx-lm-window-reference.patch
   mlx-lm-moe-mixed-experts.patch
+  mlx-lm-mixed-decode.patch
   mlx-lm-inkling2-parameter-views.patch
   mlx-lm-inkling2-looptopk.patch
   mlx-lm-moe-expert-banks.patch
@@ -299,7 +351,7 @@ apply() {
     # add a second def _q4_sdpa_decode_ok (#2562).
     echo "already applied: $name"
   elif (( forward_rc == 0 )); then
-    patch --directory="$SITE" --strip=1 --forward --fuzz=0 \
+    patch --directory="$SITE" --strip=1 --forward --fuzz=0 "${no_backup[@]}" \
       < "$ROOT/$SERIES/$name"
     echo "applied: $name"
   elif patch --dry-run --directory="$SITE" --strip=1 --reverse \
@@ -341,6 +393,7 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   # sampler graphs per token, and skip tokenizer.encode("\n") on non-XTC
   # requests. Kill switch: MLX_OMARCHY_SERVER_CACHE_SAMPLER=0. 0.32 series only.
   apply mlx-lm-server-cache-sampler.patch
+  apply mlx-lm-top-logprob-readback.patch
 else
   # The 0.31.3 port: the same request-level gate on the pinned batched path.
   apply mlx-lm-server-skip-logprob-read.patch
@@ -499,6 +552,22 @@ apply mlx-lm-fence-step-cap.patch
 # completed with the cache allocated once. Quantized KV and other cache classes are unchanged.
 # Kill switch MLX_OMARCHY_KV_PRESIZE=0.
 apply mlx-lm-kv-presize.patch
+# Batch serve path: the memory ladder and fence cap only reached generate_step;
+# PromptProcessingBatch.prompt chunked each prefill eval by the raw
+# --prefill-step-size (2048) and the server never passed None, so a bundled
+# [B x 2048] prompt eval over a 32K context submitted past the 1000 ms
+# drm_sched fence on G17C (cap 256) and generation_failed took down every
+# queued chat. The batch loop now resolves the same auto step per prompt
+# batch, the CLI default becomes None (explicit --prefill-step-size still
+# wins), and segment slicing falls back to 2048 when unset. The auto step is
+# divided across the batch's B rows (one eval submits B*n tokens), cache
+# offsets resolve through a scalar helper (batch cache .offset is a
+# per-request mx.array), and an unset step is stripped before
+# speculative_generate_step, which needs an int. Off the omarchy build
+# headroom is None and the resolved step is 2048 = upstream.
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-batch-prefill-cap.patch
+fi
 # Both pins carry the non-Metal BitLinear gate from ml-explore/mlx-lm #2088.
 # Apply the precision correction separately so existing venvs get it too.
 apply mlx-lm-bitlinear-cpu-fallback.patch mlx-lm-bitlinear-fp32.patch
@@ -671,7 +740,7 @@ if [[ -d "$SITE/mlx_audio/sts/models/mossformer2_se" ]]; then
   # record is written.
   if patch --batch --forward -p1 --dry-run --fuzz=0 -d "$SITE" \
        < "$AUDIO_PATCH" >/dev/null 2>&1; then
-    patch --batch --forward -p1 --fuzz=0 -d "$SITE" < "$AUDIO_PATCH"
+    patch --batch --forward -p1 --fuzz=0 -d "$SITE" "${no_backup[@]}" < "$AUDIO_PATCH"
     echo "mlx-audio patch series: depthwise Metal gate applied"
   elif grep -q "mx.metal.is_available()" "$AUDIO_FILE" \
        && patch --batch -R -p1 --dry-run --fuzz=0 -d "$SITE" \
@@ -855,6 +924,7 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   # Repair the SealKV conversion on fresh and already patched installs.
   apply mlx-lm-twoseg-sealkv.patch
   apply mlx-lm-twoseg-affine-quant.patch
+  apply mlx-lm-twoseg-kvarn.patch
 else
   echo "twoseg-kv: 0.32 series only; skipped on $SERIES"
 fi
@@ -878,7 +948,7 @@ if [[ "$SERIES" == "patches" ]]; then
   # Undo #2578 on old installs: the qualifying B60 run used 0.32, not 0.31.3.
   legacy="$ROOT/$SERIES/mlx-lm-prefill-keep-cache-b60.patch"
   if patch --dry-run --reverse --force --fuzz=0 -p1 -d "$SITE" < "$legacy" >/dev/null 2>&1; then
-    patch --reverse --force --fuzz=0 -p1 -d "$SITE" < "$legacy"
+    patch --reverse --force --fuzz=0 -p1 -d "$SITE" "${no_backup[@]}" < "$legacy"
   fi
   apply mlx-lm-prefill-keep-cache.patch
 else
@@ -898,20 +968,38 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" && -f "$SITE/mlx_lm/models/bailing_moe_
       ! -e "$SITE/mlx_lm/models/bailing_moe_v3_vl/__init__.py" ]]; then
   LING_MODEL="$SITE/mlx_lm/models/bailing_moe_v3_vl.py"
   if [[ ! -e "$LING_MODEL" ]] || grep -q 'inclusionAI/Ling-3.3-flash (Bailing MoE V3.3)' "$LING_MODEL"; then
-    cp "$ROOT/omarchy_mlx/ling33_csa.py" "$SITE/mlx_lm/models/ling33_csa.py"
-    cp "$ROOT/omarchy_mlx/ling33-csa-license.txt" "$SITE/mlx_lm/models/ling33_csa.LICENSE"
-    cp "$ROOT/omarchy_mlx/ling33.py" "$LING_MODEL"
+    copy_as "$ROOT/omarchy_mlx/ling33_csa.py" "$SITE/mlx_lm/models/ling33_csa.py"
+    copy_as "$ROOT/omarchy_mlx/ling33-csa-license.txt" "$SITE/mlx_lm/models/ling33_csa.LICENSE"
+    copy_as "$ROOT/omarchy_mlx/ling33.py" "$LING_MODEL"
   fi
 fi
 # Keep request policies shared between the two generator APIs.
-cp "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
-   "$ROOT/scripts/omarchy_drafter.py" "$ROOT/scripts/omarchy_prefill_sdpa.py" \
-   "$SITE/mlx_lm/"
+copy_into_site "$SITE/mlx_lm" \
+  "$ROOT/scripts/omarchy_maya.py" "$ROOT/scripts/omarchy_shortlist.py" \
+  "$ROOT/scripts/omarchy_drafter.py" "$ROOT/scripts/omarchy_prefill_sdpa.py"
 apply mlx-lm-maya.patch
+# Direct and speculative prefill on the pinned 0.31.3 generator.
+if [[ "$SERIES" == "patches" ]]; then
+  apply mlx-lm-legacy-kv-prefill.patch
+fi
 # Opt-in GPU-resident suffix corpus, using the existing single-sequence verifier.
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
-  cp "$ROOT/scripts/omarchy_suffix.py" "$SITE/mlx_lm/omarchy_suffix.py"
+  copy_into_site "$SITE/mlx_lm" "$ROOT/scripts/omarchy_suffix.py"
   apply mlx-lm-gpu-suffix.patch
+fi
+# Restore rotating caches when a verification crosses the window.
+apply mlx-lm-sliding-verify.patch
+# Expose converted layers to the prompt owner and switch formats on committed rows.
+apply mlx-lm-spec-cache-replacements.patch
+apply mlx-lm-spec-kv-boundary.patch
+# Keep penalties aligned with the prompt after a cache hit or draft rejection.
+apply mlx-lm-processor-history.patch
+# Later patches also touch server.py and generate.py. Their presence alone
+# cannot establish that the processor history changes landed on both files.
+if ! patch --dry-run --directory="$SITE" --strip=1 --reverse --force --fuzz=0 \
+    < "$ROOT/$SERIES/mlx-lm-processor-history.patch" >/dev/null 2>&1; then
+  echo "error: incomplete mlx-lm-processor-history.patch; reinstall mlx-lm cleanly and rerun apply-mlx-lm-patches.sh" >&2
+  exit 1
 fi
 # Track K compact KV (robbiemu/sufficient-work, MIT): asymmetric K10/V6
 # per-channel affine tile seals, 128-row tiles at ~52% of dense BF16 with
@@ -930,6 +1018,7 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-rotating-quantized-state.patch
   apply mlx-lm-batch-kv-compress.patch
   apply mlx-lm-kv-precision-boundary.patch
+  apply mlx-lm-immediate-kv.patch
 else
   echo "batch-kv-compress: 0.32 series only; skipped on $SERIES"
 fi
@@ -943,6 +1032,10 @@ fi
 # by parameter-views, which must stay the last apply.
 if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   apply mlx-lm-sealkv-prokv.patch
+  # The 0.32 prompt loop already has score and precision limits. Apply
+  # the per-submission fence budget on top of those limits. Its hunks
+  # land past the SealKV/ProKV cache edits, so it applies after them.
+  apply mlx-lm-batch-prefill-cap.patch
 else
   echo "sealkv-prokv: 0.32 series only; skipped on $SERIES"
 fi
@@ -952,9 +1045,12 @@ if [[ "$SERIES" == "patches/mlx-lm-0.32" ]]; then
   # Serve compressed sliding windows through the single-request decoder.
   apply mlx-lm-batch-rotating-kv.patch
 fi
+# Keep hidden rows empty on the affine attention fallback.
+apply mlx-lm-affine-attention-mask.patch
 # Reject tokenless input and publish the context only after batch insertion.
 # The 0.32 detokenizer patch above needs the original context publication.
 apply mlx-lm-request-admission.patch
+apply mlx-lm-window-reference.patch
 
 # Per-expert mixed-precision MoE banks (G25): a switch_mlp bank whose config
 # entry or saved weight_bits vector carries per-expert bit widths loads as a
@@ -965,6 +1061,8 @@ apply mlx-lm-request-admission.patch
 # parameter-views, which stays last: its hunks anchor on the final inkling2
 # layers.py and, with looptopk after it, neither touches this patch's files.
 apply mlx-lm-moe-mixed-experts.patch
+# STQ-4 layers share the affine loader's predicate on both API lines.
+apply mlx-lm-mixed-decode.patch
 
 # Parameter views built once: BlockAttentionResidual reshaped its query and
 # MessageInput sliced and squeezed its query row on every decode token, four
@@ -1008,10 +1106,24 @@ apply mlx-lm-moe-expert-banks.patch
 # MLX_OMARCHY_INPLACE_ADAPTER_SWITCH=0.
 python3 "$ROOT/scripts/patch-mlx-lm-adapter-switch.py" "$VENV"
 mkdir -p "$SITE/omarchy_mlx"
-cp "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
-   "$ROOT/omarchy_mlx/prefix_kv.py" "$SITE/omarchy_mlx/"
+copy_into_site "$SITE/omarchy_mlx" \
+  "$ROOT/omarchy_mlx/__init__.py" "$ROOT/omarchy_mlx/kv_hot_cold.py" \
+  "$ROOT/omarchy_mlx/prefix_kv.py"
 apply mlx-lm-cold-prefix-kv.patch
+# Both lines, after the 0.32 consumer patch has extended GenerationContext.
+apply mlx-lm-server-disconnect.patch
 # Every step succeeded: record the series and the mlx-lm version it was applied to (mlx-omarchy serve and the
 # diag profiling harnesses, through scripts/mlx_patch_stamp.py, read this).
 DIST_DIR="$(basename "$(ls -d "$SITE"/mlx_lm-*.dist-info 2>/dev/null | head -n 1)" .dist-info)"
-printf 'series=%s\nmlx_lm=%s\n' "$SERIES" "${DIST_DIR#mlx_lm-}" > "$RECORD_FILE"
+if ! printf 'series=%s\nmlx_lm=%s\n' "$SERIES" "${DIST_DIR#mlx_lm-}" > "$RECORD_FILE" 2>/dev/null; then
+  # A missing record is only acceptable when the directory itself is not
+  # writable (a runner that only verifies the series). Anything else - a
+  # full disk, immutable bits - must fail: serve and scripts/mlx_patch_stamp.py
+  # read this record.
+  if [[ ! -w "$SITE/mlx_lm" ]]; then
+    echo "note: could not write $RECORD_FILE (read-only venv); series verified without a record" >&2
+  else
+    echo "error: could not write $RECORD_FILE although $SITE/mlx_lm is writable" >&2
+    exit 1
+  fi
+fi

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-// SealKV P1 scratch parity and Vulkan GPU timestamp ABBA.
+// SealKV and affine Q4/Q8 P1 scratch parity and Vulkan GPU timestamp ABBA.
 // Derived from receipts/2026-12-26-sealkv-parallel-pack/bench.cpp.
 // Usage: probe A.spv B.spv Kbits Vbits HD R sealed tail Q mask group block reps [scratch.bin]
 // mask: 0=none, 1=broadcast, 2=per-head, 3=broadcast all-masked; reps=0 checks parity only.
+// For affine Split-K use sealed=k_len, tail=0 and block=affine.
 #include <vulkan/vulkan.h>
 #include <algorithm>
 #include <cassert>
@@ -56,7 +57,7 @@ struct Harness {
         props = p2.properties;
         if (sg.subgroupSize != 32 || !(sg.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) ||
             !(sg.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)) {
-            throw std::runtime_error("SealKV requires subgroup32 with arithmetic");
+            throw std::runtime_error("KV decode requires subgroup32 with arithmetic");
         }
         if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU) throw std::runtime_error("software Vulkan");
         vkGetPhysicalDeviceMemoryProperties(phys, &mem);
@@ -161,11 +162,13 @@ int main(int argc, char** argv) try {
     auto arg=[&](int i){return unsigned(std::stoi(argv[i]));};
     unsigned K=arg(3), V=arg(4), D=arg(5), R=arg(6), S=arg(7), T=arg(8), Q=arg(9), M=arg(10);
     unsigned H=8, heads=H*R, n=S+T, blocks=(n+127)/128, kcols=D*K/32, vcols=D*V/32;
-    unsigned G=arg(11), B=arg(12), reps=arg(13);
+    bool affine=std::strcmp(argv[12],"affine")==0;
+    unsigned G=arg(11), B=affine ? 1 : arg(12), reps=arg(13);
+    if (affine && (T || K!=V || (R==3 && D!=128))) return 2;
     if ((G!=32 && G!=64) || !B || !std::has_single_bit(B) || B>128 || !n || !Q || Q>8 || M>3 ||
-        (D!=128 && D!=256) || (R!=1 && R!=2 && R!=4 && R!=8) ||
+        (D!=128 && D!=256) || (R!=1 && R!=2 && !(affine && R==3) && R!=4 && R!=8) ||
         !((K==4 && (V==4 || V==2)) || (K==8 && V==8))) return 2;
-    unsigned scols=D/G, sz=(S+B-1)/B+3, cap=S+5;
+    unsigned scols=D/G, sz=affine ? 1 : (S+B-1)/B+3, cap=S+5;
     Params p{};
     p.count=(sz<<16)|T; p.operation=G; p.reduce_size=scols+1; p.rhs_size=cap*p.reduce_size;
     p.output_size=13; p.lhs_size=17; p.lhs_offset=3; p.rhs_offset=5; p.aux_size=D+4;
@@ -179,7 +182,7 @@ int main(int argc, char** argv) try {
     std::cout << h.props.deviceName << " api=" << h.props.apiVersion << " driver=" << h.props.driverVersion
               << " subgroup=32 timestamp_bits=" << h.timestamp_bits << '\n';
     std::cout << "CASE " << K << ' ' << V << ' ' << D << ' ' << R << ' ' << S << ' ' << T
-              << ' ' << Q << ' ' << M << ' ' << G << ' ' << B << ' ' << reps << '\n';
+              << ' ' << Q << ' ' << M << ' ' << G << ' ' << argv[12] << ' ' << reps << '\n';
     auto q=h.buf(2ull*(p.lhs_offset+heads*p.shape[0]));
     auto kq=h.buf(4ull*(p.rhs_offset+H*p.shape[1])); auto ks=h.buf(2ull*(p.aux_offset+H*p.in_strides[1]));
     auto kb=h.buf(2ull*(p.out_strides[1]+H*p.in_strides[1]));
@@ -197,8 +200,11 @@ int main(int argc, char** argv) try {
         if(b.b==mask.b && (M==3 || i%19==0)) x=-INFINITY;
         static_cast<uint16_t*>(b.ptr)[i]=std::bit_cast<uint32_t>(x)>>16;
     }
-    auto a=h.pipe(argv[1],{q,kq,ks,kb,vq,vs,vb,aout,km,vm,kt,vt,mask});
-    auto b=h.pipe(argv[2],{q,kq,ks,kb,vq,vs,vb,bout,km,vm,kt,vt,mask});
+    auto pipe=[&](const char* path,Harness::Buffer out){
+        if(affine) return h.pipe(path,{q,kq,ks,kb,vq,vs,vb,out,mask});
+        return h.pipe(path,{q,kq,ks,kb,vq,vs,vb,out,km,vm,kt,vt,mask});
+    };
+    auto a=pipe(argv[1],aout), b=pipe(argv[2],bout);
     auto run=[&](auto pipeline,unsigned reps){return h.bench([&]{h.dispatch(pipeline,p,blocks,R==1?heads:H,Q);},reps);};
     std::memset(aout.ptr,0xcd,aout.n); std::memset(bout.ptr,0xef,bout.n);
     run(a,1); run(b,1);

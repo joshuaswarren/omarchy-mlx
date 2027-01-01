@@ -176,6 +176,7 @@ VulkanBuffer make_weight_buffer(
   const auto handle = dev.handle();
   VulkanBuffer buf{};
   buf.size = size;
+  buf.bind_size = size;
   buf.inference_weight = !staging;
   VkBufferCreateInfo create{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   create.size = size;
@@ -441,7 +442,9 @@ void Device::check_prior_transfer_locked(const char* direction) {
     return dt.GetFenceStatus(device_, transfer_fence_);
   });
   if (st == VK_SUCCESS) {
-    transfer_state_.pending_texture.reset();
+    if (auto page = std::move(transfer_state_.pending_texture)) {
+      page->settle(page->target);
+    }
     if (transfer_in_flight_buffer_ != VK_NULL_HANDLE) {
       omarchy::allocator().mark_transfer_in_flight(
           transfer_in_flight_buffer_, false);
@@ -502,15 +505,78 @@ void Device::wait_transfer_fence_locked(
 TexturePage::~TexturePage() {
   if (device != VK_NULL_HANDLE) {
     auto& dt = vk::device_table();
-    dt.DestroyImage(device, image, nullptr);
-    dt.FreeMemory(device, memory, nullptr);
+    if (image != VK_NULL_HANDLE) {
+      dt.DestroyImage(device, image, nullptr);
+    }
+    if (memory != VK_NULL_HANDLE) {
+      dt.FreeMemory(device, memory, nullptr);
+    }
   }
 }
 
+void TexturePage::settle(PageResidency state) {
+  if (state == PageResidency::Unbound && memory != VK_NULL_HANDLE) {
+    vk::device_table().FreeMemory(device, memory, nullptr);
+    memory = VK_NULL_HANDLE;
+  }
+  residency = state;
+}
+
+// Run |submit|, which submits and waits. If its fence is still outstanding on
+// failure, the transfer state keeps the page Pending until the fence retires;
+// if nothing is in flight, the page returns to its prior state.
+template <typename SubmitFn>
+static void transition_page_locked(
+    Device& dev,
+    const std::shared_ptr<TexturePage>& page,
+    PageResidency target,
+    SubmitFn&& submit) {
+  const PageResidency prior = page->residency;
+  page->target = target;
+  page->residency = PageResidency::Pending;
+  try {
+    submit();
+  } catch (...) {
+    if (dev.transfer_state_.in_flight) {
+      dev.transfer_state_.pending_texture = page;
+    } else {
+      page->settle(prior);
+    }
+    throw;
+  }
+  page->settle(target);
+}
+
+static VkDeviceSize page_memory_size(const TexturePage& page) {
+  VkMemoryRequirements reqs{};
+  vk::device_table().GetImageMemoryRequirements(
+      page.device, page.image, &reqs);
+  return reqs.size;
+}
+
+static void allocate_page_memory(Device& dev, TexturePage& page) {
+  auto& dt = vk::device_table();
+  VkMemoryRequirements reqs{};
+  dt.GetImageMemoryRequirements(page.device, page.image, &reqs);
+  VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+  alloc.allocationSize = reqs.size;
+  alloc.memoryTypeIndex = capacity_aware_memory_type(
+      dev.memory_properties(),
+      reqs.memoryTypeBits,
+      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+  if (alloc.memoryTypeIndex == UINT32_MAX) {
+    throw std::runtime_error("[omarchy] no device-local texture memory");
+  }
+  VkDeviceMemory memory;
+  VKX_CHECK(dt.AllocateMemory(page.device, &alloc, nullptr, &memory));
+  page.memory = memory;
+}
+
+// Bind |memory| to the whole page; VK_NULL_HANDLE unbinds it.
 static void bind_sparse_page_locked(
-    Device& dev, const TexturePage& page, VkDeviceSize size) {
+    Device& dev, const TexturePage& page, VkDeviceMemory memory) {
   // sparseBinding without sparse residency requires full opaque backing.
-  VkSparseMemoryBind range{0, size, page.memory, 0, 0};
+  VkSparseMemoryBind range{0, page_memory_size(page), memory, 0, 0};
   VkSparseImageOpaqueMemoryBindInfo image{page.image, 1, &range};
   VkBindSparseInfo bind{VK_STRUCTURE_TYPE_BIND_SPARSE_INFO};
   bind.imageOpaqueBindCount = 1;
@@ -524,7 +590,8 @@ static void bind_sparse_page_locked(
   }
   // Wait before submitting the first image access, even on the same queue.
   dev.transfer_state_.mark_submitted();
-  dev.wait_transfer_fence_locked(VK_NULL_HANDLE, "sparse image bind");
+  dev.wait_transfer_fence_locked(
+      VK_NULL_HANDLE, memory ? "sparse image bind" : "sparse image unbind");
 }
 
 static void upload_locked(
@@ -533,6 +600,70 @@ static void upload_locked(
     const void* src,
     size_t bytes,
     const TexturePage* page);
+
+// Bind an allocated page and upload its texels.
+static void back_page_locked(
+    Device& dev,
+    const std::shared_ptr<TexturePage>& page,
+    std::span<const uint8_t> texels) {
+  if (page->residency == PageResidency::Unbound) {
+    transition_page_locked(dev, page, PageResidency::Bound, [&] {
+      if (page->sparse) {
+        bind_sparse_page_locked(dev, *page, page->memory);
+      } else {
+        VKX_CHECK(vk::device_table().BindImageMemory(
+            page->device, page->image, page->memory, 0));
+      }
+    });
+  }
+  transition_page_locked(dev, page, PageResidency::Resident, [&] {
+    upload_locked(
+        dev, VK_NULL_HANDLE, texels.data(), texels.size(), page.get());
+  });
+}
+
+static void check_sparse_page(
+    const Device& dev,
+    const std::shared_ptr<TexturePage>& page) {
+  if (!page || !page->sparse || page->device != dev.handle() ||
+      page->image == VK_NULL_HANDLE) {
+    throw std::invalid_argument(
+        "[omarchy] not a sparse texture page of this device");
+  }
+}
+
+void CommandEncoder::unmap_texture_page(
+    const std::shared_ptr<TexturePage>& page) {
+  check_sparse_page(device_, page);
+  std::lock_guard lk(device_.transfer_mutex_);
+  device_.ensure_transfer_resources_locked();
+  device_.check_prior_transfer_locked("texture page unmap");
+  if (page->residency == PageResidency::Unbound) {
+    throw std::invalid_argument("[omarchy] texture page is already unmapped");
+  }
+  transition_page_locked(device_, page, PageResidency::Unbound, [&] {
+    bind_sparse_page_locked(device_, *page, VK_NULL_HANDLE);
+  });
+}
+
+void CommandEncoder::map_texture_page(
+    const std::shared_ptr<TexturePage>& page,
+    std::span<const uint8_t> texels) {
+  check_sparse_page(device_, page);
+  if (uint64_t(page->extent.width) * page->extent.height != texels.size()) {
+    throw std::invalid_argument("[omarchy] invalid R8_UINT texture page size");
+  }
+  std::lock_guard lk(device_.transfer_mutex_);
+  device_.ensure_transfer_resources_locked();
+  device_.check_prior_transfer_locked("texture page map");
+  if (page->residency == PageResidency::Resident) {
+    throw std::invalid_argument("[omarchy] texture page is already resident");
+  }
+  if (page->residency == PageResidency::Unbound) {
+    allocate_page_memory(device_, *page);
+  }
+  back_page_locked(device_, page, texels);
+}
 
 std::shared_ptr<TexturePage> CommandEncoder::dispatch_texture_upload(
     VkExtent2D extent,
@@ -561,38 +692,12 @@ std::shared_ptr<TexturePage> CommandEncoder::dispatch_texture_upload(
   VkImage image;
   VKX_CHECK(dt.CreateImage(handle, &ci, nullptr, &image));
   page->image = image;
-  VkMemoryRequirements reqs{};
-  dt.GetImageMemoryRequirements(handle, image, &reqs);
-  VkMemoryAllocateInfo alloc{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-  alloc.allocationSize = reqs.size;
-  alloc.memoryTypeIndex = capacity_aware_memory_type(
-      device_.memory_properties(),
-      reqs.memoryTypeBits,
-      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-  if (alloc.memoryTypeIndex == UINT32_MAX) {
-    throw std::runtime_error("[omarchy] no device-local texture memory");
-  }
-  VkDeviceMemory memory;
-  VKX_CHECK(dt.AllocateMemory(handle, &alloc, nullptr, &memory));
-  page->memory = memory;
+  allocate_page_memory(device_, *page);
 
   std::lock_guard lk(device_.transfer_mutex_);
   device_.ensure_transfer_resources_locked();
   device_.check_prior_transfer_locked("texture upload");
-  try {
-    if (sparse) {
-      bind_sparse_page_locked(device_, *page, reqs.size);
-    } else {
-      VKX_CHECK(dt.BindImageMemory(handle, image, memory, 0));
-    }
-    upload_locked(
-        device_, VK_NULL_HANDLE, texels.data(), texels.size(), page.get());
-  } catch (...) {
-    if (transfer.in_flight) {
-      transfer.pending_texture = std::move(page);
-    }
-    throw;
-  }
+  back_page_locked(device_, page, texels);
   return page;
 }
 
@@ -939,6 +1044,7 @@ Buffer VulkanAllocator::malloc(size_t size) {
   }
   const size_t requested_size = size;
   size = round_size(size);
+  const uint64_t bind_limit = dev.capabilities().max_storage_buffer_range;
   const bool acts_enabled = device_local_activations_enabled();
   // The residency gate applies only on the default route: an explicit
   // MLX_OMARCHY_VRAM_ACTIVATIONS=1 stays a force-on.
@@ -969,6 +1075,8 @@ Buffer VulkanAllocator::malloc(size_t size) {
     }
     if (cached != nullptr) {
       auto* buf = static_cast<VulkanBuffer*>(cached);
+      buf->bind_size =
+          storage_bind_size(requested_size, buf->size, bind_limit);
       buf->recycled = true;
       buf->sync_state.on_recycle();
       live_by_handle_[buf->buffer] = buf;
@@ -1061,6 +1169,7 @@ Buffer VulkanAllocator::malloc(size_t size) {
 
   auto* buf = new VulkanBuffer{};
   buf->size = size;
+  buf->bind_size = storage_bind_size(requested_size, size, bind_limit);
   // Any throw before the buffer is published (CreateBuffer, an OOM after
   // the retries, BindBufferMemory, MapMemory) must release the VkBuffer
   // and VkDeviceMemory it already holds; a caller that catches the error

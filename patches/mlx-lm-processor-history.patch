@@ -1,0 +1,145 @@
+--- a/mlx_lm/server.py
++++ b/mlx_lm/server.py
+@@ -1086,6 +1086,22 @@
+     )
+
+
++class _SerialProcessors(list):
++    """Keep the server's penalty context separate from its uncached model input."""
++
++    def __init__(self, processors, prompt, logits):
++        super().__init__(processors)
++        windows = [
++            getattr(logits, name + "_context_size")
++            for name in ("repetition", "presence", "frequency")
++            if getattr(logits, name + "_penalty")
++        ]
++        # A context of zero uses tokens[-0:], which retains the entire history.
++        # A bias-only processor ignores tokens.
++        self.history_window = 0 if 0 in windows else max(windows, default=1)
++        self.prompt_prefix = prompt[-self.history_window:-1]
++
++
+ def _make_logits_processors(args):
+     return make_logits_processors(
+         args.logits.logit_bias,
+@@ -1783,6 +1799,8 @@
+             # Make the sampler and logit processor
+             sampler = _make_sampler(args, tokenizer)
+             logits_processors = _make_logits_processors(args)
++            if logits_processors:
++                logits_processors = _SerialProcessors(logits_processors, prompt, args.logits)
+
+             # Load the KV cache
+             self._log_cache_stats()
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -916,6 +916,27 @@
+     return head
+
+
++def _processor_history(prompt, processors):
++    # The first step appends the final prompt ID. Standalone processors get
++    # all of the preceding IDs. The server also knows any skipped KV prefix.
++    if not processors:
++        return None, 0
++    prefix = getattr(processors, "prompt_prefix", None)
++    if prefix is not None:
++        return (mx.array(prefix, dtype=prompt.dtype) if prefix else None), processors.history_window
++    return (prompt[:-1] if len(prompt) > 1 else None), 0
++
++
++def _extend_history(tokens, ids, window):
++    if window and len(ids) >= window:
++        return ids[-window:]
++    if tokens is None:
++        return ids
++    if window and len(tokens) + len(ids) > window:
++        tokens = tokens[-(window - len(ids)):]
++    return mx.concatenate([tokens, ids])
++
++
+ def generate_step(
+     prompt: mx.array,
+     model: nn.Module,
+@@ -982,7 +1003,7 @@
+             "Either input_embeddings or prompt (or both) must be provided."
+         )
+
+-    tokens = None
++    tokens, window = _processor_history(prompt, logits_processors)
+
+     # Create the KV cache for generation
+     reuse_cache = prompt_cache is not None
+@@ -1047,11 +1068,7 @@
+             logits = logits[:, -1, :]
+
+             if logits_processors and len(input_tokens) > 0:
+-                tokens = (
+-                    mx.concat([tokens, input_tokens])
+-                    if tokens is not None
+-                    else input_tokens
+-                )
++                tokens = _extend_history(tokens, input_tokens, window)
+                 for processor in logits_processors:
+                     logits = processor(tokens, logits)
+
+@@ -1298,7 +1315,7 @@
+     """
+
+     y = prompt.astype(mx.uint32)
+-    prev_tokens = None
++    prev_tokens, window = _processor_history(y, logits_processors)
+     lookup = draft_model is None
+
+     # Create the KV cache for generation
+@@ -1362,16 +1379,13 @@
+             if logits_processors:
+                 nonlocal prev_tokens
+                 out_y, out_logprobs = [], []
+-                if n_predict > 1:
+-                    y = y[: -(n_predict - 1)]
++                # A fully accepted draft feeds two IDs on the next draft
++                # step. The older ID already belongs to the committed history.
++                inputs = y[-n_predict:]
+                 for i in range(n_predict):
+-                    prev_tokens = (
+-                        mx.concatenate([prev_tokens, y])
+-                        if prev_tokens is not None
+-                        else y
+-                    )
+-                    y, logprobs = _process_and_sample(prev_tokens, logits[:, i, :])
+-                    out_y.append(y)
++                    prev_tokens = _extend_history(prev_tokens, inputs[i:i + 1], window)
++                    sampled, logprobs = _process_and_sample(prev_tokens, logits[:, i, :])
++                    out_y.append(sampled)
+                     out_logprobs.append(logprobs)
+                 return mx.concatenate(out_y, axis=0), mx.concatenate(
+                     out_logprobs, axis=0
+@@ -1669,9 +1683,10 @@
+                 draft_cache, draft_in.size + num_draft - 1, draft=draft_in.size == 1
+             )
+             n = 0
++            # Drafting and verification start at the same committed prefix.
++            committed = prev_tokens
+             draft_tokens = _draft_generate(draft_y, num_draft)
+-            if prev_tokens is not None:
+-                prev_tokens = prev_tokens[: prev_tokens.size - y.size - num_draft + 1]
++            prev_tokens = committed
+             verify_in = mx.concatenate([y, draft_tokens])
+             with _omarchy_verify_pass(num_draft + 1):
+                 tokens, logprobs = _step(model, model_cache, verify_in, num_draft + 1)
+@@ -1717,10 +1732,9 @@
+                     [mx.array(draft_tokens[-1:], mx.uint32), draft_y]
+                 )
+
+-            # A one-row catch-up does not feed the accepted ID to
+-            # the next processor. Keep it in the history here.
+-            if prev_tokens is not None and not (draft_by_row and n == num_draft):
+-                prev_tokens = prev_tokens[: -max(num_draft - n, 1)]
++            if logits_processors and n < num_draft:
++                # Restore IDs that rejected proposals pushed out of the window.
++                prev_tokens = _extend_history(committed, verify_in[:n + 1], window)
+     finally:
+         if pending:
+             _rewind_cache(num_draft, n)

@@ -1,3 +1,11 @@
+if(MLX_BUILD_GGUF AND TARGET gguflib)
+  FetchContent_GetProperties(gguflib SOURCE_DIR gguf_source_dir)
+  add_executable(omarchy_gguf_q4_k_tests test_gguf_q4_k.c)
+  target_include_directories(omarchy_gguf_q4_k_tests PRIVATE "${gguf_source_dir}")
+  target_link_libraries(omarchy_gguf_q4_k_tests PRIVATE gguflib m)
+  add_test(NAME omarchy_gguf_q4_k_tests COMMAND omarchy_gguf_q4_k_tests)
+endif()
+
 add_executable(omarchy_exl3_slc_route_order_tests test_exl3_slc_route_order.cpp)
 target_link_libraries(omarchy_exl3_slc_route_order_tests PRIVATE mlx doctest)
 target_include_directories(omarchy_exl3_slc_route_order_tests PRIVATE
@@ -428,6 +436,32 @@ add_test(NAME omarchy_sparse_bind_tests
 set_tests_properties(omarchy_sparse_bind_tests PROPERTIES
                      ENVIRONMENT "MLX_OMARCHY_ALLOW_NON_APPLE=1"
                      TIMEOUT 120)
+
+# Sparse texture parity suite. It writes texels for a comparison with Metal
+# (.github/workflows/sparse-texture-parity.yml), so ctest does not run it.
+set(SPARSE_FORMAT_NAMES
+    ${CMAKE_CURRENT_BINARY_DIR}/sparse_format/sparse_format_names.inc)
+add_custom_command(
+  OUTPUT ${SPARSE_FORMAT_NAMES}
+  COMMAND ${CMAKE_COMMAND} -DHEADER=${Vulkan_INCLUDE_DIR}/vulkan/vulkan_core.h
+          -DOUTPUT=${SPARSE_FORMAT_NAMES}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/sparse_format_names.cmake
+  DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/sparse_format_names.cmake
+          ${Vulkan_INCLUDE_DIR}/vulkan/vulkan_core.h
+  VERBATIM)
+# The syntax gate compiles this suite without building it, so it builds this.
+add_custom_target(omarchy_sparse_format_names DEPENDS ${SPARSE_FORMAT_NAMES})
+add_executable(omarchy_sparse_texture_parity
+               ${CMAKE_CURRENT_SOURCE_DIR}/test_sparse_texture_parity.cpp
+               ${SPARSE_FORMAT_NAMES})
+add_dependencies(omarchy_sparse_texture_parity omarchy_sparse_format_names)
+target_include_directories(omarchy_sparse_texture_parity
+                           PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/sparse_format)
+target_link_libraries(omarchy_sparse_texture_parity PRIVATE mlx)
+target_compile_options(omarchy_sparse_texture_parity
+                       PRIVATE ${SANITIZER_COMPILE_FLAGS})
+target_link_options(omarchy_sparse_texture_parity
+                    PRIVATE ${SANITIZER_LINK_FLAGS})
 
 # Device extension-name selection: pure C++, no GPU, no Vulkan, no mlx
 # linkage. device_exts.cpp is deliberately free of all three.
@@ -1372,7 +1406,8 @@ foreach(_capsim_profile IN ITEMS
             nvidia-c16-coopmat
             radv-rdna-subgroup64-pin32
             rdna4-radv-coopmat16
-            no-16bit-storage)
+            no-16bit-storage
+            storage-range-below-bin)
   add_test(NAME omarchy_capability_sim_tests/${_capsim_profile}
            COMMAND omarchy_capability_sim_tests ${_capsim_profile})
   set_tests_properties(omarchy_capability_sim_tests/${_capsim_profile}
