@@ -78,6 +78,29 @@ def test_pad_model_up_respects_cap(monkeypatch):
     assert spec_band.snap_num_draft(20, 30) == 20   # 63 drafts exceed cap
 
 
+def test_repeated_verify_round_does_not_rescan_a_band(monkeypatch):
+    _pad_on(monkeypatch)
+    monkeypatch.setenv("MLX_OMARCHY_SPEC_BAND", "up")
+    checked = []
+    efficient = spec_band._efficient
+
+    def count(draft, model):
+        checked.append(draft)
+        return efficient(draft, model)
+
+    monkeypatch.setattr(spec_band, "_efficient", count)
+    assert spec_band.snap_num_draft(201, 255) == 255
+    assert 255 in checked
+    checked.clear()
+    assert spec_band.snap_num_draft(201, 255) == 255
+    assert checked == [201]
+    assert spec_band.snap_num_draft(201, 254) == 201
+    monkeypatch.setenv("MLX_OMARCHY_SPEC_BAND_ROWS", "203,256")
+    assert spec_band.snap_num_draft(201, 255) == 202
+    monkeypatch.setenv("MLX_OMARCHY_SPEC_BAND", "down")
+    assert spec_band.snap_num_draft(203, 255) == 202
+
+
 def test_pad_model_down_drops_to_band_bottom(monkeypatch):
     _pad_on(monkeypatch)
     monkeypatch.setenv("MLX_OMARCHY_SPEC_BAND", "down")

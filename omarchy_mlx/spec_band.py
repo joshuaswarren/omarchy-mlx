@@ -94,6 +94,14 @@ def _efficient(draft, model):
     return True
 
 
+@functools.lru_cache(maxsize=128)
+def _search_band(draft, candidates, model):
+    for candidate in candidates:
+        if _efficient(candidate, model):
+            return candidate
+    return draft
+
+
 def snap_num_draft(num_draft, cap):
     """Return ``num_draft`` snapped to an efficient verify-row count.
 
@@ -111,13 +119,5 @@ def snap_num_draft(num_draft, cap):
     d = int(num_draft)
     if _efficient(d, model):
         return d
-    if mode == "down":
-        for cand in range(d - 1, 0, -1):
-            if _efficient(cand, model):
-                return cand
-        return d
-    cap = max(1, int(cap))
-    for cand in range(d + 1, cap + 1):
-        if _efficient(cand, model):
-            return cand
-    return d
+    candidates = range(d - 1, 0, -1) if mode == "down" else range(d + 1, max(1, int(cap)) + 1)
+    return _search_band(d, candidates, model)
