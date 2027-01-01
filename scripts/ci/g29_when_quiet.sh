@@ -97,6 +97,12 @@ wait_for_quiet() {
       quiet_streak=0
       last_kind=""
     fi
+  else
+    # The first live sample after an absence (or at start) cannot extend any
+    # quiet evidence: a busy minute genuinely interrupts the stretch, and a
+    # still minute only starts counting from its first computed delta.
+    quiet_streak=0
+    last_kind=""
   fi
   prev=$cur
   sleep 60

@@ -137,9 +137,17 @@ def test_still_then_exited_does_not_carry():
 
 
 def test_busy_between_absences_resets_the_absence_streak():
-    rc, out, _ = run_watcher([ABSENT] * 4 + [BUSY] + [ABSENT] * 5)
+    # The Kilo review finding: a busy sample with no computable delta used to
+    # skip the reset entirely, so an absence streak survived a busy minute.
+    # Four absences, a busy minute, then only three more absences must NOT
+    # fire; the sequence terminates on the still window instead.
+    rc, out, _ = run_watcher([ABSENT] * 4 + [BUSY] + [ABSENT] * 3 + [STILL] * 7)
     assert rc == 0
-    assert quiet_lines(out) == ["QUIET-WINDOW (server absent for 5 consecutive minutes)"]
+    # The absence run restarts after the busy minute (4 + 3 lines, never a
+    # fifth) and the window comes from the still deltas instead.
+    assert len(absent_lines(out)) == 7
+    assert "(5/5)" not in out.split("QUIET-WINDOW")[0]
+    assert quiet_lines(out) == ["QUIET-WINDOW (5 consecutive still minutes, delta 0, die 66C)"]
 
 
 def test_watch_pid_must_be_numeric():
