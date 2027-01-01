@@ -241,8 +241,8 @@ class DarkhorseBuild(unittest.TestCase):
         # A desktop-created project carries a bare uuid; one created through
         # the MCP carries an "mcp:" prefix. Both must pass the config gate;
         # a whitespace-bearing value trips the gate before the pool pick.
-        for project in ('879cd226-1f65-4755-86e3-04de8ef696cd',
-                        'mcp:71cd0f1f-60b0-4b26-9d88-f986a65b60d6',
+        for project in ('1f2e3d4c-5b6a-4788-9aab-bbccddeeff00',
+                        'mcp:0f1e2d3c-4b5a-4667-8998-aabbccddeeff',
                         'not "a project"'):
             with self.subTest(project=project), \
                  patch.dict(os.environ, {'DARKHORSE_T3_PROJECT': project}), \
@@ -270,6 +270,21 @@ class DarkhorseBuild(unittest.TestCase):
                 'darkhorse.packs.crew': crew,
                 'darkhorse.packs.crew.adapters': adapters,
                 'darkhorse.packs.crew.adapters.t3': t3}
+
+    def test_a_bad_project_value_records_no_attempt(self):
+        # The project id is config, not an attempt: main() validates it next
+        # to the pool pick, before the state write, so a bad value costs no
+        # commit and the next tick retries instead of skipping silently.
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'main.sha'
+            with patch.dict(os.environ, {
+                'DARKHORSE_CI_STATE': str(state),
+                'DARKHORSE_T3_PROJECT': 'not "a project"',
+            }), patch.object(build_module, 'main_revision', return_value=SHA), \
+               patch.object(build_module, 'pick_pool', return_value={'id': 'p'}), \
+               self.assertRaises(SystemExit):
+                build_module.main()
+            self.assertNotIn(SHA, state.read_text())
 
     def test_dispatch_completes_on_the_marker_without_an_idle_thread(self):
         # A provider that never reports completion (observed live on the pi
@@ -370,6 +385,7 @@ class DarkhorseBuild(unittest.TestCase):
                 'GIT_CONFIG_VALUE_0': REMOTE,
                 'GIT_ALLOW_PROTOCOL': 'file',
                 'DARKHORSE_CI_STATE': str(state),
+                'DARKHORSE_T3_PROJECT': 'proj',
             }), patch.object(build_module, 'pick_pool',
                              return_value={'id': 'ci-host-pool'}) as pick, \
                patch.object(build_module, 'build') as build:
@@ -382,7 +398,7 @@ class DarkhorseBuild(unittest.TestCase):
                 nxt = subprocess.check_output(['git', '-C', origin, 'rev-parse', 'HEAD'], text=True).strip()
                 build_module.main()
                 pick.assert_called_once_with()
-                build.assert_called_once_with(nxt, {'id': 'ci-host-pool'})
+                build.assert_called_once_with(nxt, {'id': 'ci-host-pool'}, 'proj')
                 self.assertEqual(state.read_text().strip(), nxt)
 
     def test_a_pool_outage_records_nothing_and_retries_next_tick(self):
@@ -396,6 +412,7 @@ class DarkhorseBuild(unittest.TestCase):
                 'GIT_CONFIG_VALUE_0': REMOTE,
                 'GIT_ALLOW_PROTOCOL': 'file',
                 'DARKHORSE_CI_STATE': str(state),
+                'DARKHORSE_T3_PROJECT': 'proj',
             }), patch.object(build_module, 'pick_pool',
                              side_effect=SystemExit('No eligible unmetered Darkhorse T3 pool')), \
                patch.object(build_module, 'build') as build:
@@ -409,7 +426,7 @@ class DarkhorseBuild(unittest.TestCase):
                 with patch.object(build_module, 'pick_pool',
                                   return_value={'id': 'ci-host-pool'}):
                     build_module.main()
-                build.assert_called_once_with(head, {'id': 'ci-host-pool'})
+                    build.assert_called_once_with(head, {'id': 'ci-host-pool'}, 'proj')
                 self.assertEqual(state.read_text().strip(), head)
 
 
