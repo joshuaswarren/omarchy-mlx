@@ -199,6 +199,8 @@ class DarkhorseBuild(unittest.TestCase):
             '.work/build/mlx/backend/omarchy/shaders/kernel_names.h',
             '.work/build/mlx/backend/omarchy/shaders/translation_version.h',
         )
+        # An OUTPUTS drift fails loudly here instead of indirectly below.
+        self.assertEqual(sorted(build_module.OUTPUTS), sorted(outputs))
         with tempfile.TemporaryDirectory() as tmp:
             run = Path(tmp)
             (run / 'passed').write_text(OTHER + '\n')

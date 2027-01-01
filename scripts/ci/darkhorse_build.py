@@ -56,7 +56,8 @@ DEFAULT_POLL_S = 30.0
 SEND_WAIT_S = 1815.0  # just above the 1800 s that the adapter's send waits by itself
 BUILD = Path(__file__).with_name('darkhorse-worker.sh')
 # prepare-mlx.sh overlays the sources into .work/mlx before CMake configures
-# that tree. The build directories follow the resulting upstream layout.
+# that tree, so the per-directory build dirs mirror it 1:1 under .work/build
+# and the outputs drop the overlay/ segment entirely.
 OUTPUTS = (
     '.work/build/tests/omarchy/omarchy_m2v_route_tests',
     '.work/build/tests/omarchy/sparse_format/sparse_format_names.inc',
