@@ -1,0 +1,5 @@
+7.3.0-k114c-ARCH-m5-3in1r2
+apple,k114c
+apple,t6050
+18
+deviceName = Apple M5 Max (G17C B1)
