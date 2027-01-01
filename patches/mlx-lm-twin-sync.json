@@ -67,6 +67,11 @@
       "sha032": "e3cd138d2966be3b14df518f0fdc3969008781fdfb733bda95cf7d3d4c0cf2f8",
       "reason": "0.32 additionally plumbs the --prefill-step-size CLI argument; 0.31.3's generate.py has no such argparse site"
     },
+    "mlx-lm-processor-history.patch": {
+      "sha031": "55c488e4360aec9a9b1391a2058fb7fe8b95668bc54062f3e73bae020e827069",
+      "sha032": "90224710002ebaf7faba9a87185da71fb9fad7fc3e9f345bbd94d9f8db7dc2b9",
+      "reason": "Only 0.32 accumulates prefill chunks in generate_step. Both pins seed the penalty history once and restore it at draft rejection."
+    },
     "mlx-lm-qwen35-qk-scaled.patch": {
       "sha031": "e460d84f19f22d844db6dafd724db67bfe27614cb3f5723d653682d9fb68ad87",
       "sha032": "2d306fd96f7a733b87d08572fbed5dc8028b57050c81c3ac301792c2d1d0124c",

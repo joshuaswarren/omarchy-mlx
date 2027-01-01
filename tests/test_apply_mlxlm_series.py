@@ -336,6 +336,24 @@ if hasattr(KVCache, "split_prefix"):
 """, site)
 
 
+def test_incomplete_processor_history_fails_install(tmp_path):
+    """A later patch touching generate.py must not stand in for a missing history hunk."""
+    root = _pristine_venv(tmp_path, "0.31.3")
+    first = _apply(root)
+    assert first.returncode == 0, first.stderr[-400:]
+    package = root / "lib/python3.11/site-packages/mlx_lm"
+    generate = package / "generate.py"
+    code = generate.read_text()
+    assignment = "tokens, window = _processor_history(prompt, logits_processors)"
+    assert code.count(assignment) == 1
+    generate.write_text(code.replace(assignment, "tokens = None"))
+
+    again = _apply(root)
+    assert again.returncode != 0
+    assert "mlx-lm-processor-history.patch" in again.stderr
+    assert not (package / ".omarchy-serve-patches").exists()
+
+
 def test_full_series_applies(venv):
     venv_root, version = venv
     r = _apply(venv_root)
