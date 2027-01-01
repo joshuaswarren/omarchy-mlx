@@ -11322,9 +11322,10 @@ TEST_CASE("qwen4 fused bf16 router topk fold is bit-exact") {
   enable_fusion();
   set_compile_mode(CompileMode::disabled);
 
-  const int K_dim = 256;
-  const int top_k = 8;
-  for (int E : {256, 37}) {
+  random::seed(173);
+  for (auto [E, K_dim, top_k] : {std::array{256, 256, 8}, {37, 256, 8},
+                                {256, 2048, 8}, {255, 264, 16}}) {
+    INFO("experts=", E, " width=", K_dim, " top_k=", top_k);
     array w = astype(
         multiply(
             random::normal(Shape{E, K_dim}, float32, std::nullopt, stream),
@@ -11334,11 +11335,15 @@ TEST_CASE("qwen4 fused bf16 router topk fold is bit-exact") {
         stream);
     eval({w});
     sync_stream(stream);
-    for (int M : {1, 4}) {
-      array x = astype(
-          random::normal(Shape{1, M, K_dim}, float32, std::nullopt, stream),
-          bfloat16,
-          stream);
+    for (int M : {1, 4, 64}) {
+      CAPTURE(M);
+      // Tie all experts across the full ticket range on the boundary case.
+      array x = M == 64 ? zeros(Shape{1, M, K_dim}, bfloat16, stream)
+                        : astype(
+                              random::normal(
+                                  Shape{1, M, K_dim}, float32, std::nullopt, stream),
+                              bfloat16,
+                              stream);
       eval({x});
       sync_stream(stream);
 
@@ -11379,10 +11384,11 @@ TEST_CASE("qwen4 fused bf16 router topk fold is bit-exact") {
       sync_stream(stream);
 
       CHECK_LT(fused_dispatches, ref_dispatches);
-      expect_bit_exact(ref_inds, got_inds, stream);
-      expect_bit_exact(ref_scores, got_scores, stream);
-      expect_bit_exact(ref_inds, got2_inds, stream);
-      expect_bit_exact(ref_scores, got2_scores, stream);
+      parity_control::break_parity(got_scores);
+      expect_same_bits(ref_inds, got_inds, stream);
+      expect_same_bits(ref_scores, got_scores, stream);
+      expect_same_bits(ref_inds, got2_inds, stream);
+      expect_same_bits(ref_scores, got2_scores, stream);
     }
   }
   unsetenv("MLX_OMARCHY_QWEN4_ROUTER_FUSED");
