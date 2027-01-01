@@ -265,6 +265,7 @@ class DarkhorseBuild(unittest.TestCase):
         # A desktop-created project carries a bare uuid; one created through
         # the MCP carries an "mcp:" prefix. Both must pass the config gate;
         # a whitespace-bearing value trips the gate before the pool pick.
+        # land is stubbed: a passing gate would otherwise run gh for real.
         for project in ('1f2e3d4c-5b6a-4788-9aab-bbccddeeff00',
                         'mcp:0f1e2d3c-4b5a-4667-8998-aabbccddeeff',
                         'not "a project"'):
@@ -272,28 +273,11 @@ class DarkhorseBuild(unittest.TestCase):
                  patch.dict(os.environ, {'DARKHORSE_T3_PROJECT': project}), \
                  patch.object(build_module, 'pick_pool',
                               side_effect=SystemExit('pool sentinel')), \
+                 patch.object(build_module, 'land', lambda record: None), \
                  self.assertRaises(SystemExit) as raised:
                 build_module.build(SHA)
             gate = 'Set DARKHORSE_T3_PROJECT' if ' ' in project else 'pool sentinel'
             self.assertIn(gate, str(raised.exception))
-
-    def _fake_t3_modules(self, adapter):
-        """Stand-ins for the darkhorse modules dispatch() imports lazily."""
-        import types
-        t3 = types.ModuleType('darkhorse.packs.crew.adapters.t3')
-        t3.T3WorkerAdapter = adapter
-        adapters = types.ModuleType('darkhorse.packs.crew.adapters')
-        adapters.t3 = t3
-        crew = types.ModuleType('darkhorse.packs.crew')
-        crew.adapters = adapters
-        packs = types.ModuleType('darkhorse.packs')
-        packs.crew = crew
-        darkhorse = types.ModuleType('darkhorse')
-        darkhorse.packs = packs
-        return {'darkhorse': darkhorse, 'darkhorse.packs': packs,
-                'darkhorse.packs.crew': crew,
-                'darkhorse.packs.crew.adapters': adapters,
-                'darkhorse.packs.crew.adapters.t3': t3}
 
     def test_a_bad_project_value_records_no_attempt(self):
         # The project id is config, not an attempt: main() validates it next
