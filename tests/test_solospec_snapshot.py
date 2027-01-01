@@ -106,6 +106,19 @@ class SnapshotTest(unittest.TestCase):
                 inner = kind("conv", "state")
                 self.check(CacheList(kind("other"), inner), inner)
 
+    def test_snapshot_reads_each_state_once(self):
+        class CountedCache(ArraysCache032):
+            reads = 0
+
+            @ArraysCache032.state.getter
+            def state(self):
+                self.reads += 1
+                return super().state
+
+        c = CountedCache("conv", "state")
+        self.check(CacheList(c), c)
+        self.assertEqual(c.reads, 1)
+
     def test_offset_only_and_empty_slots(self):
         c = OffsetOnly()
         snap = self.m._snapshot([None, c])
