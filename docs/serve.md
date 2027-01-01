@@ -628,22 +628,38 @@ one request across cards.
   is unreported, not 0. `mlx-omarchy-info` does not emit the key yet: until a
   driver's row carries it every card reads as unreported and placement is by
   free VRAM and load, as before.
-- Slot-admission telemetry: every placement that read the inventory is
-  recorded on `pool.admissions` (oldest first, most recent 64) and passed to
-  the `DevicePool(..., on_admission=callback)` callback when there is one; a
-  raising callback is logged and the placement stands. One payload names the
-  card the slot went to and carries every scanned eGPU's level:
+- Slot-admission telemetry: every slot-admission decision is recorded on
+  `pool.admissions` (oldest first, most recent 64) and passed to the
+  `DevicePool(..., on_admission=callback)` callback when there is one; a
+  raising callback is logged and the decision stands. One placed payload
+  names the card the slot went to and carries every scanned eGPU's level:
 
   ```json
-  {"event": "slot_admission", "device_id": "0000:09:00.0", "device_index": 1,
+  {"event": "slot_admission", "admitted": true, "device_id": "0000:09:00.0",
+   "device_index": 1,
    "throttle_levels": {"0000:05:00.0": 2, "0000:09:00.0": 0},
-   "safe_throttle_level": 0, "thermal_routing": true, "attempt": 0}
+   "safe_throttle_level": 0, "thermal_routing": true, "pool_temp_c": 72.0,
+   "attempt": 0}
   ```
 
   `device_id` is the PCI address (or the name without one), `throttle_levels`
   is keyed the same way and `null` for a card that reported no level, and
   `thermal_routing` says whether any card was past the safe level. The one
   failover hop is a second payload with `"attempt": 1`.
+- Thermal-aware slot admission pause/resume: `DevicePool` also accepts
+  `temp_threshold_c` (default `POOL_TEMP_THRESHOLD_C`, 85.0 °C),
+  `safe_temp_c` (default `temp_threshold_c - POOL_TEMP_HYSTERESIS_C`, 80.0 °C),
+  `temp_reader` (optional callable returning pool temperature in °C; when
+  omitted, the hottest `temperature_c` reported across the live eGPU inventory
+  is used), and `thermal_poll_s` (default 0.5 s). When pool temperature
+  exceeds `temp_threshold_c`, new agent-slot admissions (`priority > 0`) are
+  rejected from immediate dispatch and queued in FIFO order until pool
+  temperature cools strictly below `safe_temp_c`. `pool.thermal_paused`,
+  `pool.queued_slots`, and `pool.pool_temp_c` expose the live gate state, and
+  each queued rejection emits a `slot_admission` payload with
+  `"admitted": false, "queued": true, "reason": "thermal_threshold_exceeded"`.
+  Unreported or errored sensor readings fail safe while paused (never
+  prematurely resuming), and `pool.close()` fails queued futures cleanly.
 - Failover: a worker that reports `VK_ERROR_DEVICE_LOST`, exits, or cannot
   start is evicted and its request is retried once on a surviving eGPU.
   When no eGPU is left the internal GPU takes over, and only then is its

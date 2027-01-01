@@ -16,12 +16,15 @@ target whose model runs ANE regions must keep them off eGPU workers; the
 second worker to submit fails with "another ANE runtime owns the host
 device". The pool does not enforce this.
 
-A positive-priority submission (an agent-slot admission) reads the live
-inventory and ranks the eGPUs: coolest card first once any card's thermal
-throttle level is past ``THERMAL_SAFE_LEVEL``, then most free VRAM, then
-least busy. Each ranked placement is recorded as a ``slot_admission``
-payload on ``pool.admissions``: the card chosen and every scanned card's
-throttle level.
+A positive-priority submission (an agent-slot admission) checks pool
+temperature before dispatching: when the temperature exceeds the configured
+safe threshold, new slot creation is rejected and queued in FIFO order until
+the pool cools below the safe resume level (hysteresis prevents flapping).
+When admitted, the pool reads the live inventory and ranks the eGPUs: coolest
+card first once any card's thermal throttle level is past
+``THERMAL_SAFE_LEVEL``, then most free VRAM, then least busy. Each admission
+decision (queued or placed) is recorded as a ``slot_admission`` payload on
+``pool.admissions``.
 
 Workers are started with multiprocessing's "spawn" context, so the process
 that builds the pool must be an importable ``__main__`` guarded by
@@ -60,8 +63,16 @@ THERMAL_SAFE_LEVEL = 0
 # today; the pool honors it the moment a driver's row carries it, and treats
 # a missing or malformed value as unreported (not as level 0).
 THERMAL_THROTTLE_KEY = "thermal_throttle_level"
-# One payload per inventory-ranked placement, never per request that skipped
-# the scan: a reader counting them sees the decisions, not the traffic.
+# Optional per-card temperature key in inventory JSON (degrees Celsius).
+THERMAL_TEMP_KEY = "temperature_c"
+# Default pool temperature limit (matches NeuralSplice's GPU_LIMIT_C = 85 C),
+# cooling hysteresis band before resuming queued slots, and watcher poll period.
+POOL_TEMP_THRESHOLD_C = 85.0
+POOL_TEMP_HYSTERESIS_C = 5.0
+POOL_TEMP_POLL_S = 0.5
+THERMAL_PAUSE_REASON = "thermal_threshold_exceeded"
+# One payload per slot-admission decision (queued or inventory-ranked
+# placement), never per ordinary request that skipped admission.
 SLOT_ADMISSION_EVENT = "slot_admission"
 _ADMISSION_HISTORY = 64
 # How a card without a complete reading sorts in _pick: after every card
@@ -125,11 +136,13 @@ class InventoryReading:
     ``free_bytes`` and ``busy_percent`` are None when the row does not report
     them: unknown load is not evidence of an idle card, so such a reading
     cannot rank, though its level is still reported in the admission telemetry.
+    ``temperature_c`` is None when the row carries no valid temperature.
     """
 
     free_bytes: int | None
     busy_percent: float | None
     throttle_level: int | None
+    temperature_c: float | None = None
 
     @property
     def heat(self) -> int:
@@ -146,6 +159,64 @@ class InventoryReading:
         if self.free_bytes is None or self.busy_percent is None:
             return None
         return (self.heat, -self.free_bytes, self.busy_percent)
+
+
+def _valid_temp_c(value) -> float | None:
+    """Finite numeric temperature in Celsius, or None for booleans/malformed values."""
+    if type(value) in (int, float) and math.isfinite(value):
+        return float(value)
+    return None
+
+
+def _temperature_c(row: dict) -> float | None:
+    """The row's GPU temperature in Celsius, or None when absent or malformed."""
+    return _valid_temp_c(row.get(THERMAL_TEMP_KEY))
+
+
+class ThermalAdmissionGate:
+    """Pure thermal hysteresis gate for pausing and resuming slot admission.
+
+    Enters paused state when temperature strictly exceeds ``threshold_c`` and
+    remains paused until a valid reading cools strictly below ``safe_temp_c``.
+    Unreported or malformed readings never trigger a pause and never release an
+    active pause (fail-safe).
+    """
+
+    def __init__(
+        self,
+        threshold_c: float = POOL_TEMP_THRESHOLD_C,
+        safe_temp_c: float | None = None,
+    ) -> None:
+        thresh = _valid_temp_c(threshold_c)
+        if thresh is None or thresh <= 0.0:
+            raise ValueError(f"threshold_c must be a positive finite number, got {threshold_c!r}")
+        if safe_temp_c is None:
+            safe = max(0.0, thresh - POOL_TEMP_HYSTERESIS_C)
+        else:
+            safe = _valid_temp_c(safe_temp_c)
+            if safe is None or safe > thresh:
+                raise ValueError(
+                    f"safe_temp_c must be finite and <= threshold_c ({thresh}), got {safe_temp_c!r}")
+        self.threshold_c: float = thresh
+        self.safe_temp_c: float = safe
+        self.paused: bool = False
+        self.last_temp_c: float | None = None
+
+    def evaluate(self, temp_c: float | None) -> bool:
+        """Update gate state from one temperature reading; True means admit."""
+        reading = _valid_temp_c(temp_c)
+        if reading is None:
+            return not self.paused
+        self.last_temp_c = reading
+        if self.paused:
+            if reading < self.safe_temp_c:
+                self.paused = False
+                return True
+            return False
+        if reading > self.threshold_c:
+            self.paused = True
+            return False
+        return True
 
 
 def _throttle_level(row: dict) -> int | None:
@@ -204,7 +275,8 @@ def _inventory_readings(egpus: list[PoolDevice]) -> dict[PoolDevice, InventoryRe
         else:
             free = None
         percent = float(busy) if type(busy) in (int, float) and 0 <= busy <= 100 else None
-        readings[device] = InventoryReading(free, percent, _throttle_level(row))
+        readings[device] = InventoryReading(
+            free, percent, _throttle_level(row), _temperature_c(row))
     return readings
 
 
@@ -279,10 +351,30 @@ class DevicePool:
     """
 
     def __init__(self, target, devices=None,
-                 on_admission: Callable[[dict], None] | None = None):
+                 on_admission: Callable[[dict], None] | None = None, *,
+                 temp_threshold_c: float = POOL_TEMP_THRESHOLD_C,
+                 safe_temp_c: float | None = None,
+                 temp_reader: Callable[[], float | None] | None = None,
+                 thermal_poll_s: float = POOL_TEMP_POLL_S):
         """``on_admission(payload)`` is called, outside the pool lock, with
-        the ``slot_admission`` telemetry of every inventory-ranked placement;
-        a callback that raises is logged and the placement stands."""
+        the ``slot_admission`` telemetry of every slot-admission decision
+        (queued or placed); a callback that raises is logged and the decision
+        stands.
+
+        ``temp_threshold_c`` and ``safe_temp_c`` configure thermal-aware slot
+        admission: when pool temperature exceeds ``temp_threshold_c``, new
+        agent slots (``priority > 0``) are rejected and queued until the pool
+        cools strictly below ``safe_temp_c``. ``temp_reader`` supplies the
+        pool temperature in Celsius when set; otherwise the hottest
+        ``temperature_c`` reported across the live eGPU inventory is used.
+        """
+        poll = _valid_temp_c(thermal_poll_s)
+        if poll is None or poll <= 0.0:
+            raise ValueError(f"thermal_poll_s must be a positive finite number, got {thermal_poll_s!r}")
+        self._thermal_gate = ThermalAdmissionGate(temp_threshold_c, safe_temp_c)
+        self._temp_reader = temp_reader
+        self._thermal_poll_s = poll
+
         devices = list(enumerate_devices() if devices is None else devices)
         if not devices:
             raise RuntimeError("[device-pool] no supported GPU device found.")
@@ -295,6 +387,9 @@ class DevicePool:
         # recreate the pool to re-enumerate (mx caches the device list per process).
         self._workers = [_Worker(d, role) for d, role in members]
         self._mu = threading.Lock()
+        self._thermal_cond = threading.Condition(self._mu)
+        self._thermal_queue: deque[tuple[object, int, Future]] = deque()
+        self._thermal_watcher: threading.Thread | None = None
         self._rr = 0
         self._evicted: list[PoolDevice] = []
         self._closed = False
@@ -313,12 +408,32 @@ class DevicePool:
 
     @property
     def admissions(self) -> tuple[dict, ...]:
-        """``slot_admission`` telemetry for the inventory-ranked placements so
-        far, oldest first (the most recent are kept). Each payload names the
-        card the slot went to (``device_id``, ``device_index``) and carries
-        every scanned eGPU's ``throttle_levels`` by device ID."""
+        """``slot_admission`` telemetry for slot-admission decisions so far,
+        oldest first (the most recent are kept). Placed payloads carry
+        ``admitted: True``, ``device_id``, ``device_index``, and
+        ``throttle_levels``; thermally queued payloads carry
+        ``admitted: False``, ``queued: True``, and the pool temperature and
+        thresholds."""
         with self._mu:
             return tuple(self._admissions)
+
+    @property
+    def thermal_paused(self) -> bool:
+        """True while pool temperature has paused new agent-slot admission."""
+        with self._mu:
+            return self._thermal_gate.paused
+
+    @property
+    def queued_slots(self) -> int:
+        """Number of agent slots currently queued waiting for thermal cooldown."""
+        with self._mu:
+            return len(self._thermal_queue)
+
+    @property
+    def pool_temp_c(self) -> float | None:
+        """Most recent valid pool temperature reading in Celsius, or None."""
+        with self._mu:
+            return self._thermal_gate.last_temp_c
 
     @property
     def running_devices(self) -> tuple[PoolDevice, ...]:
@@ -328,18 +443,58 @@ class DevicePool:
                          if w.process is not None and w.process.is_alive())
 
     def submit(self, request, *, priority: int = 0) -> Future:
-        """Positive priority admits the slot on the coolest eGPU once any
-        card's thermal throttle level is past ``THERMAL_SAFE_LEVEL``, then on
+        """Positive priority admits an agent slot.
+
+        When pool temperature exceeds ``temp_threshold_c``, slot creation is
+        rejected and queued in FIFO order until temperature cools below
+        ``safe_temp_c``. When admitted, the slot goes to the coolest eGPU once
+        any card's thermal throttle level is past ``THERMAL_SAFE_LEVEL``, then
         the one with most free VRAM and lowest GPU load. Priority affects
-        placement only, not worker queue order; a placement that read the
-        inventory is recorded in ``admissions``."""
+        admission and placement only, not worker queue order.
+        """
         # shortcut: one thread per request, no backpressure; move to a bounded
         # executor if submit() is ever driven from a hot loop.
         with self._mu:
             if self._closed:
                 raise RuntimeError("[device-pool] the pool is closed.")
         future = Future()
-        threading.Thread(target=self._run, args=(request, priority, future), daemon=True).start()
+        if priority <= 0:
+            threading.Thread(target=self._run, args=(request, future), daemon=True).start()
+            return future
+
+        temp_c, ranks, levels = self._sample_slot_context()
+        to_drain: list[tuple[object, int, Future]] = []
+        rejected_payload = None
+        callback = None
+        with self._mu:
+            if self._closed:
+                raise RuntimeError("[device-pool] the pool is closed.")
+            if not self._thermal_gate.evaluate(temp_c):
+                self._thermal_queue.append((request, priority, future))
+                self._ensure_thermal_watcher_locked()
+                rejected_payload = {
+                    "event": SLOT_ADMISSION_EVENT,
+                    "admitted": False,
+                    "queued": True,
+                    "reason": THERMAL_PAUSE_REASON,
+                    "pool_temp_c": self._thermal_gate.last_temp_c,
+                    "threshold_c": self._thermal_gate.threshold_c,
+                    "safe_temp_c": self._thermal_gate.safe_temp_c,
+                    "queued_slots": len(self._thermal_queue),
+                }
+                self._admissions.append(rejected_payload)
+                callback = self._on_admission
+            else:
+                if self._thermal_queue:
+                    to_drain = list(self._thermal_queue)
+                    self._thermal_queue.clear()
+                    self._thermal_cond.notify_all()
+                to_drain.append((request, priority, future))
+        if rejected_payload is not None:
+            self._notify_admission(rejected_payload, callback)
+            return future
+        for req, _prio, fut in to_drain:
+            self._launch_admitted(req, ranks, levels, temp_c, fut)
         return future
 
     def close(self) -> None:
@@ -347,8 +502,16 @@ class DevicePool:
             if self._closed:
                 return
             self._closed = True
+            queued = list(self._thermal_queue)
+            self._thermal_queue.clear()
+            watcher = self._thermal_watcher
             for worker in self._workers:
                 worker.alive = False
+            self._thermal_cond.notify_all()
+        for _, _, future in queued:
+            future.set_exception(RuntimeError("[device-pool] the pool is closed."))
+        if watcher is not None and watcher is not threading.current_thread():
+            watcher.join(_JOIN_TIMEOUT_S)
         for worker in self._workers:
             self._stop(worker)
 
@@ -358,30 +521,127 @@ class DevicePool:
     def __exit__(self, *_):
         self.close()
 
-    def _run(self, request, priority: int, future: Future) -> None:
+    def _read_temp_reader(self) -> float | None:
+        if self._temp_reader is None:
+            return None
         try:
-            future.set_result(self._dispatch(request, priority))
+            return _valid_temp_c(self._temp_reader())
+        except Exception as exc:  # noqa: BLE001 - sensor error must stay fail-safe
+            log.warning("[device-pool] temperature reader failed: %s", exc)
+            return None
+
+    def _sample_slot_context(
+        self,
+    ) -> tuple[float | None, dict[PoolDevice, tuple[int, int, float]], dict[str, int | None] | None]:
+        """Read pool temperature and inventory rankings outside the pool lock."""
+        egpus = [d for d in self.live_devices if d.kind == "egpu"]
+        readings: dict[PoolDevice, InventoryReading] = {}
+        ranks: dict[PoolDevice, tuple[int, int, float]] = {}
+        levels: dict[str, int | None] | None = None
+        if len(egpus) > 1 or (len(egpus) == 1 and self._temp_reader is None):
+            readings = _inventory_readings(egpus)
+            ranks = {d: r.rank for d, r in readings.items() if r.rank is not None}
+            levels = _throttle_levels(egpus, readings)
+        elif self._temp_reader is not None:
+            levels = {d.device_id: None for d in egpus}
+        if self._temp_reader is not None:
+            temp_c = self._read_temp_reader()
+        else:
+            temps = [r.temperature_c for r in readings.values() if r.temperature_c is not None]
+            temp_c = max(temps) if temps else None
+        return temp_c, ranks, levels
+
+    def _ensure_thermal_watcher_locked(self) -> None:
+        if self._thermal_watcher is None:
+            watcher = threading.Thread(target=self._watch_thermal, daemon=True)
+            self._thermal_watcher = watcher
+            watcher.start()
+
+    def _watch_thermal(self) -> None:
+        """Poll pool temperature while slots are queued and drain FIFO on cooldown."""
+        while True:
+            with self._mu:
+                if self._closed or not self._thermal_queue:
+                    self._thermal_watcher = None
+                    return
+                self._thermal_cond.wait(timeout=self._thermal_poll_s)
+                if self._closed or not self._thermal_queue:
+                    self._thermal_watcher = None
+                    return
+            temp_c, ranks, levels = self._sample_slot_context()
+            to_drain: list[tuple[object, int, Future]] = []
+            with self._mu:
+                if self._closed:
+                    self._thermal_watcher = None
+                    return
+                if self._thermal_gate.evaluate(temp_c) and self._thermal_queue:
+                    to_drain = list(self._thermal_queue)
+                    self._thermal_queue.clear()
+            for req, _prio, fut in to_drain:
+                self._launch_admitted(req, ranks, levels, temp_c, fut)
+
+    def _launch_admitted(
+        self,
+        request,
+        ranks: dict[PoolDevice, tuple[int, int, float]],
+        levels: dict[str, int | None] | None,
+        pool_temp_c: float | None,
+        future: Future,
+    ) -> None:
+        """Reserve the worker and record admission in FIFO order, then run async."""
+        try:
+            worker = self._pick(ranks)
+        except Exception as exc:  # noqa: BLE001 - propagate closed/lost on future
+            future.set_exception(exc)
+            return
+        if levels is not None:
+            self._record_admission(worker, levels, 0, pool_temp_c=pool_temp_c)
+        threading.Thread(
+            target=self._run_picked,
+            args=(worker, request, ranks, levels, pool_temp_c, future),
+            daemon=True,
+        ).start()
+
+    def _run_picked(
+        self,
+        worker: _Worker,
+        request,
+        ranks: dict[PoolDevice, tuple[int, int, float]],
+        levels: dict[str, int | None] | None,
+        pool_temp_c: float | None,
+        future: Future,
+    ) -> None:
+        try:
+            try:
+                result = self._attempt(worker, request)
+            except _WorkerExit as exc:
+                self._evict(worker, str(exc))
+                # One failover hop, matching _dispatch's bounded retry contract.
+                failover = self._pick(ranks)
+                if levels is not None:
+                    self._record_admission(failover, levels, 1, pool_temp_c=pool_temp_c)
+                try:
+                    result = self._attempt(failover, request)
+                except _WorkerExit as exc2:
+                    self._evict(failover, str(exc2))
+                    raise DeviceLost(failover.device) from exc2
+            future.set_result(result)
         except Exception as exc:  # noqa: BLE001 - the future carries whatever happened
             future.set_exception(exc)
 
-    def _dispatch(self, request, priority: int):
-        # Run the bounded inventory scan outside the pool lock. _pick rechecks
-        # liveness under the lock, including on the one failover attempt.
+    def _run(self, request, future: Future) -> None:
+        try:
+            future.set_result(self._dispatch(request))
+        except Exception as exc:  # noqa: BLE001 - the future carries whatever happened
+            future.set_exception(exc)
+
+    def _dispatch(self, request):
         ranks: dict[PoolDevice, tuple[int, int, float]] = {}
-        levels = None
-        if priority > 0:
-            egpus = [d for d in self.live_devices if d.kind == "egpu"]
-            if len(egpus) > 1:
-                readings = _inventory_readings(egpus)
-                ranks = {d: r.rank for d, r in readings.items() if r.rank is not None}
-                levels = _throttle_levels(egpus, readings)
         # Two attempts: the chosen device, then one failover. A request that
         # loses devices wherever it runs (a bad submit also reports
         # VK_ERROR_DEVICE_LOST, issue #526) must not take the whole pool down.
         for attempt in range(2):
             worker = self._pick(ranks)
-            if levels is not None:
-                self._record_admission(worker, levels, attempt)
             try:
                 return self._attempt(worker, request)
             except _WorkerExit as exc:
@@ -422,31 +682,39 @@ class DevicePool:
             worker.conn.send(request)
             return worker.conn.recv()
 
+    def _notify_admission(
+        self, payload: dict, callback: Callable[[dict], None] | None
+    ) -> None:
+        if callback is not None:
+            try:
+                callback(dict(payload))
+            except Exception:  # telemetry must not fail the placement
+                log.exception("[device-pool] on_admission callback failed")
+
     def _record_admission(self, worker: _Worker, levels: dict[str, int | None],
-                          attempt: int) -> None:
-        """Telemetry for one inventory-ranked placement: the card the slot
-        went to, and every scanned card's throttle level. ``thermal_routing``
-        says whether any card was past the safe level, i.e. whether the
-        coolest-card rule took part in the placement. ``attempt`` is 0 for
-        the placement and 1 for the one failover hop."""
+                          attempt: int, *,
+                          pool_temp_c: float | None = None) -> None:
+        """Telemetry for one slot placement: the card the slot went to, every
+        scanned card's throttle level, and the observed pool temperature when
+        reported. ``thermal_routing`` says whether any card was past the safe
+        level, i.e. whether the coolest-card rule took part in the placement.
+        ``attempt`` is 0 for the placement and 1 for the one failover hop."""
         payload = {
             "event": SLOT_ADMISSION_EVENT,
+            "admitted": True,
             "device_id": worker.device.device_id,
             "device_index": worker.device.index,
             "throttle_levels": dict(levels),
             "safe_throttle_level": THERMAL_SAFE_LEVEL,
             "thermal_routing": any(level is not None and level > THERMAL_SAFE_LEVEL
                                    for level in levels.values()),
+            "pool_temp_c": pool_temp_c,
             "attempt": attempt,
         }
         with self._mu:
             self._admissions.append(payload)
             callback = self._on_admission
-        if callback is not None:
-            try:
-                callback(dict(payload))
-            except Exception:  # telemetry must not fail the placement
-                log.exception("[device-pool] on_admission callback failed")
+        self._notify_admission(payload, callback)
 
     def _pick(self, ranks: dict[PoolDevice, tuple[int, int, float]]) -> _Worker:
         """Break inventory ties (or no readings) by in-flight count, then
