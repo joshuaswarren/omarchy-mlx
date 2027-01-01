@@ -925,6 +925,7 @@ see docs for the repo's receipt standard.
 - [2026-12-24-g13-qmm-load-ahead](2026-12-24-g13-qmm-load-ahead/) — M1 (G13G) and M1 Max (G13C): prefill matmul tiles with plain activation reads, 6% to 13% faster per kernel, bit-identical
 - [2026-12-24-g13c-norm-add-norm](2026-12-24-g13c-norm-add-norm/) — M1 Max: norm, residual add and next norm of Gemma-4 in one dispatch
 - [2026-12-24-inkling2-oq4e-mtp-m5-abba](2026-12-24-inkling2-oq4e-mtp-m5-abba/) — Inkling-2-Mini oQ4e-mtp: M5 Max (G17C) greedy verify + ABBA decode
+- [2026-12-24-qmm-prefill-wait-audit](2026-12-24-qmm-prefill-wait-audit/) — 128-row prefill matmul tile, read from source: one register to spare, two uncovered buffer waits per chunk, and opt-in tiles that cover them
 - [2026-12-25-g14-spill-occupancy-ci](2026-12-25-g14-spill-occupancy-ci/) — Metal-xray spill/occupancy CI bundle (2026-12-25, G14)
 - [2026-12-25-w82-g15g-peakmem-wheel-skew](2026-12-25-w82-g15g-peakmem-wheel-skew.md) — M3-PM1: issue #1385 G15G peak-memory delta — root cause
 - [2026-12-26-expert-store-anchor-map](2026-12-26-expert-store-anchor-map/) — ExpertStore eviction: live anchor map vs per-eviction rescan

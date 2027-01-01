@@ -3458,6 +3458,10 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count so earlier ComputeKernel ids stay stable.
   GatherQmmTileAffineCoopmat8BF16AsF16,
   GatherQmmTileAffineCoopmat8ExpBF16AsF16,
+  // The 128-row GM=4 load-ahead tiles with the weight word, scale, bias and
+  // first A block of a chunk requested early too (-DEARLY_LOADS).
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64FullMEarly,
+  QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64ShiftMEarly,
   Count,
 };
 
