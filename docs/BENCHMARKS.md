@@ -468,6 +468,43 @@ python3 scripts/bench_egpu_pair_llama.py \
 python3 scripts/ci/egpu_pair_llama_receipt.py egpu-pair-llama.json
 ```
 
+## Agent slots on two pooled eGPUs
+
+[`bench_egpu_pair.py`](../scripts/bench_egpu_pair.py) measures **4, 8 and 16
+agent slots on two external GPUs together**, against each card alone. Every card
+has its own pinned MLX-LM server and the workload is the shared-prefix one above.
+One run holds three arms: card 0 alone, card 1 alone, both.
+
+- **Split:** pooled slots divide in proportion to the rates the two cards reached
+  alone at the same slot count. Each card gets at least one slot.
+- **Aggregate tok/s:** all completion tokens over the wall time of the wave, so
+  the slower card's finish counts.
+- **Scaling:** pooled aggregate over the *faster* single card at the same slot count.
+- **Temperature:** each card is sampled every 0.5 s. Every arm starts with both
+  cards at or below 50 °C, and peaks are reported per card and slot count.
+
+It needs two external Vulkan GPUs that no other process is using, the
+`mlx-omarchy` wheel, `mlx-lm` 0.31.3 and a local quantized snapshot. Reserve the
+GPUs through the host's GPU queue, then run:
+
+```sh
+export MLX_OMARCHY_ALLOW_NON_APPLE=1 MLX_OMARCHY_FOREIGN_ICD=1
+export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json:/usr/share/vulkan/icd.d/intel_icd.json
+export EGPU_POOL_MODEL=/path/to/local/Qwen3-4B-Instruct-2507-4bit
+export EGPU_PAIR_RECEIPT="$PWD/egpu-pair.json"  # new file
+python3 scripts/bench_egpu_pair.py --model "$EGPU_POOL_MODEL" --output "$EGPU_PAIR_RECEIPT"
+python3 scripts/ci/egpu_pair_receipt.py "$EGPU_PAIR_RECEIPT"
+```
+
+A card without a readable VBIOS version also needs `EGPU_FIRMWARE_<index>`.
+
+To publish, store the receipt on the runner's host as
+`~/.cache/omarchy-mlx/egpu-pair/<sha256>.json` and dispatch
+[eGPU pair slots](../.github/workflows/egpu-pair.yml) from `main` with that
+SHA-256. The job checks the hash and the source commit, recomputes every number
+from the raw waves, writes the table to the step summary and uploads
+`egpu-pair-<run_id>-<attempt>`.
+
 ## Batch decode on the NVIDIA eGPU (RTX 5060 Ti 16 GB, jw16)
 
 Continuous-batching concurrency on the fleet's NVIDIA node (llama.cpp CUDA,
