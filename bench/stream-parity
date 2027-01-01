@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Compare native STREAM Copy and Triad on the same dual-boot M6 Mac mini.
+
+On an idle mini, from the same checkout on both OSes:
+  macOS 27.2.1: bench/stream-parity --capture macos.json
+  Linux:        bench/stream-parity --baseline macos.json --receipt parity.json
+
+Alternatively capture Linux first with --capture linux.json, then supply both
+--linux linux.json and --baseline macos.json to compare offline. Keep capture
+files private: they include a device matching tag. Only stdout and --receipt
+are for publication. Exit 0: capture or pass; 1: below target; 2: invalid run.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import platform
+import plistlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SOURCE = HERE / "stream.c"
+MACOS = "27.2.1"
+MODEL = "Apple Mac mini (M6)"
+ELEMENTS = 1 << 26
+BYTES = {"Copy": 16, "Triad": 24}
+TARGET_PER_MILLE = 988
+IDLE_SECONDS = 10
+BUILD = ["clang", "-O3", "-std=c11", "-pthread", "stream.c", "-o", "stream"]
+
+
+def command(*args):
+    return subprocess.check_output(args, cwd=HERE, timeout=10, text=True).strip()
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def identify():
+    system = platform.system()
+    if platform.machine() not in ("arm64", "aarch64") or os.cpu_count() != 12:
+        raise ValueError("requires a native 12-core M6 Mac mini")
+    if system == "Darwin":
+        if (
+            command("sysctl", "-n", "hw.model") != "Mac18,5"
+            or command("sysctl", "-n", "machdep.cpu.brand_string") != "Apple M6"
+        ):
+            raise ValueError("requires an M6 Mac mini")
+        version = command("sw_vers", "-productVersion")
+        if version != MACOS:
+            raise ValueError(f"requires macOS {MACOS}, found {version}")
+        device = plistlib.loads(command("ioreg", "-ard1", "-c", "IOPlatformExpertDevice").encode())[0]
+        serial = device["IOPlatformSerialNumber"]
+        info = {"os": "macOS", "version": version, "build": command("sw_vers", "-buildVersion")}
+    elif system == "Linux":
+        tree = Path("/proc/device-tree")
+        compatible = (tree / "compatible").read_bytes().split(b"\0")
+        if not {b"apple,j873g", b"apple,t8152"}.issubset(compatible):
+            raise ValueError("requires an M6 Mac mini (j873g/t8152)")
+        serial = (tree / "serial-number").read_text().rstrip("\0")
+        firmware = tree / "chosen/aurora,g18g-gpu-firmware-profile"
+        info = {
+            "os": "Linux",
+            "version": platform.release(),
+            "mesa": command("pacman", "-Q", "mesa", "vulkan-aurora").splitlines(),
+            "gpu_firmware": firmware.read_text().rstrip("\0") if firmware.exists() else "unknown",
+        }
+    else:
+        raise ValueError("requires Linux or macOS")
+    if not serial.strip():
+        raise ValueError("missing physical machine identity")
+    tag = sha256(b"stream-parity/v1\0" + serial.strip().encode())
+    return dict(info, model=MODEL, kernel=platform.release()), tag
+
+
+def conditions():
+    state = {"load_1m": os.getloadavg()[0]}
+    if platform.system() == "Linux":
+        zones = Path("/sys/class/thermal").glob("thermal_zone*/temp")
+        state["max_temperature_mC"] = max((int(p.read_text()) for p in zones), default=None)
+    else:
+        limits = re.findall(r"(CPU_\w+_Limit)\s*=\s*(\d+)", command("pmset", "-g", "therm"))
+        state["thermal_limits"] = dict(limits)
+    return state
+
+
+def measure():
+    host, tag = identify()
+    commit = command("git", "rev-parse", "HEAD")
+    for path in (SOURCE, Path(__file__).resolve()):
+        if command("git", "hash-object", path.name) != command("git", "rev-parse", f"HEAD:bench/{path.name}"):
+            raise ValueError(f"{path.name} differs from HEAD")
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        binary = Path(tmp) / "stream"
+        subprocess.run([*BUILD[:-1], binary], cwd=HERE, check=True, timeout=60)
+        provenance = {
+            "commit": commit,
+            "source_sha256": sha256(SOURCE.read_bytes()),
+            "runner_sha256": sha256(Path(__file__).read_bytes()),
+            "binary_sha256": sha256(binary.read_bytes()),
+            "build_command": " ".join(BUILD),
+            "compiler": command("clang", "--version").splitlines()[0],
+        }
+        print("provenance:", json.dumps(provenance), file=sys.stderr)
+        for path in ("/tmp/m1-gpu.lock", "/tmp/m6-gpu.lock"):
+            lock = stack.enter_context(open(path, "a"))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        time.sleep(IDLE_SECONDS)
+        before = conditions()
+        started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        result = subprocess.run([binary], stdout=subprocess.PIPE, check=True, timeout=90)
+        after = conditions()
+    return {
+        "device_tag": tag,
+        "host": host,
+        "provenance": provenance,
+        "started_utc": started,
+        "idle_seconds": IDLE_SECONDS,
+        "before": before,
+        "after": after,
+        "benchmark": json.loads(result.stdout),
+    }
+
+
+def validate(capture, system):
+    host = capture["host"]
+    if host["os"] != system or host["model"] != MODEL:
+        raise ValueError(f"expected {system} on {MODEL}")
+    if system == "macOS" and host["version"] != MACOS:
+        raise ValueError(f"baseline must be macOS {MACOS}")
+    if not re.fullmatch(r"[0-9a-f]{64}", capture["device_tag"]):
+        raise ValueError("invalid device tag")
+    source = capture["provenance"]
+    if (
+        not re.fullmatch(r"[0-9a-f]{64}", source["binary_sha256"])
+        or source["source_sha256"] != sha256(SOURCE.read_bytes())
+        or source["runner_sha256"] != sha256(Path(__file__).read_bytes())
+        or source["build_command"] != " ".join(BUILD)
+        or not re.fullmatch(r"[0-9a-f]{40}", source["commit"])
+    ):
+        raise ValueError("benchmark source or build mismatch")
+    bench = capture["benchmark"]
+    if (
+        bench["validated_elements"] != ELEMENTS
+        or bench["threads"] != 12
+        or bench["warmups"] != 2
+        or capture["idle_seconds"] != IDLE_SECONDS
+    ):
+        raise ValueError("invalid STREAM workload or validation count")
+    for name in BYTES:
+        times = bench["elapsed_ns"][name]
+        if (
+            not isinstance(times, list)
+            or len(times) != 10
+            or any(type(t) is not int or t <= 0 for t in times)
+        ):
+            raise ValueError(f"expected 10 positive integer {name} timings")
+
+
+def public_run(capture):
+    run = {
+        key: capture[key]
+        for key in ("host", "provenance", "started_utc", "idle_seconds", "before", "after", "benchmark")
+    }
+    times = run["benchmark"]["elapsed_ns"]
+    # Decimal GB/s is bytes/ns. Copy reads and writes one array; Triad reads two.
+    run["best_gb_s"] = {name: ELEMENTS * size / min(times[name]) for name, size in BYTES.items()}
+    system = run["host"]["os"].lower()
+    run["reproduce"] = f"bench/stream-parity --capture {system}.json"
+    return run
+
+
+def compare(baseline, linux):
+    validate(baseline, "macOS")
+    validate(linux, "Linux")
+    if baseline["device_tag"] != linux["device_tag"]:
+        raise ValueError("captures are from different machines")
+    if baseline["provenance"]["binary_sha256"] == linux["provenance"]["binary_sha256"]:
+        raise ValueError("expected distinct native builds")
+    results = {}
+    for name in BYTES:
+        mac_ns = min(baseline["benchmark"]["elapsed_ns"][name])
+        linux_ns = min(linux["benchmark"]["elapsed_ns"][name])
+        # Same bytes on both OSes. Gate on the exact ratio, not rounded rates.
+        results[name] = {
+            "percent": 100 * mac_ns / linux_ns,
+            "passed": 1000 * mac_ns >= TARGET_PER_MILLE * linux_ns,
+        }
+    return {
+        "baseline": public_run(baseline),
+        "linux": public_run(linux),
+        "same_machine": True,
+        "target_percent": TARGET_PER_MILLE / 10,
+        "results": results,
+        "passed": all(r["passed"] for r in results.values()),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--capture", type=Path, help="write a private native measurement")
+    mode.add_argument("--baseline", type=Path, help="macOS 27.2.1 capture")
+    parser.add_argument("--linux", type=Path, help="reuse a Linux capture instead of measuring")
+    parser.add_argument("--receipt", type=Path, help="also save the public JSON result")
+    args = parser.parse_args()
+    if args.linux and not args.baseline:
+        parser.error("--linux requires --baseline")
+    if args.receipt and args.receipt.resolve() in {
+        path.resolve() for path in (args.capture, args.linux, args.baseline) if path
+    }:
+        parser.error("--receipt must not overwrite a capture")
+    try:
+        if args.capture:
+            capture = measure()
+            validate(capture, capture["host"]["os"])
+            with open(args.capture, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as out:
+                json.dump(capture, out, indent=2, allow_nan=False)
+            report = {"capture": public_run(capture)}
+            status = 0
+        else:
+            baseline = json.loads(args.baseline.read_text())
+            validate(baseline, "macOS")
+            linux = json.loads(args.linux.read_text()) if args.linux else measure()
+            report = compare(baseline, linux)
+            status = 0 if report["passed"] else 1
+        report.update(
+            benchmark="STREAM",
+            backend="native CPU pthreads (no MLX, Vulkan or ANE)",
+            clock="CLOCK_MONOTONIC",
+            bytes_per_element=BYTES,
+        )
+        text = json.dumps(report, indent=2, allow_nan=False) + "\n"
+        if args.receipt:
+            args.receipt.write_text(text)
+        print(text, end="")
+        return status
+    except (
+        KeyError,
+        IndexError,
+        TypeError,
+        ValueError,
+        OverflowError,
+        OSError,
+        subprocess.SubprocessError,
+    ) as exc:
+        parser.error(str(exc))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

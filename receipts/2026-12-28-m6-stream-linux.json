@@ -1,0 +1,76 @@
+{
+  "capture": {
+    "host": {
+      "os": "Linux",
+      "version": "7.3.0-m6-union+",
+      "mesa": [
+        "mesa-aurora 1:27.0.0_devel.20261211.242281.b55088aa4ee-2",
+        "vulkan-aurora 1:27.0.0_devel.20261211.242281.b55088aa4ee-2"
+      ],
+      "gpu_firmware": "G18G-RTKit-3514.0.15.release",
+      "model": "Apple Mac mini (M6)",
+      "kernel": "7.3.0-m6-union+"
+    },
+    "provenance": {
+      "commit": "d10242fe7426ecfe9fad47411a91504cca88cb97",
+      "source_sha256": "2ccb56b2821acfe01ac10c221dc79637832bea08bbf6fcea5982e2f07e0d2e9c",
+      "runner_sha256": "2a08e6fd81e3e9d481dcb251c7db92ad6c85e249e1347e033bfa573218518940",
+      "binary_sha256": "3ea3aa3588f7c4fa43bdcc3bcb210675e712216fea3f0ad1a90cf756cf8d43cf",
+      "build_command": "clang -O3 -std=c11 -pthread stream.c -o stream",
+      "compiler": "clang version 23.1.5"
+    },
+    "started_utc": "2026-12-28T19:07:05Z",
+    "idle_seconds": 10,
+    "before": {
+      "load_1m": 0.578125,
+      "max_temperature_mC": 51296
+    },
+    "after": {
+      "load_1m": 0.578125,
+      "max_temperature_mC": 51296
+    },
+    "benchmark": {
+      "validated_elements": 67108864,
+      "threads": 12,
+      "warmups": 2,
+      "elapsed_ns": {
+        "Copy": [
+          8863083,
+          8815124,
+          8989124,
+          8806332,
+          8766376,
+          8991123,
+          9243375,
+          9198958,
+          9070750,
+          8907666
+        ],
+        "Triad": [
+          13250207,
+          13172375,
+          13097875,
+          13036750,
+          13021332,
+          13743291,
+          13206750,
+          13618707,
+          13660583,
+          13774666
+        ]
+      }
+    },
+    "best_gb_s": {
+      "Copy": 122.48411703992619,
+      "Triad": 123.69032108235932
+    },
+    "reproduce": "bench/stream-parity --capture linux.json"
+  },
+  "benchmark": "STREAM",
+  "backend": "native CPU pthreads (no MLX, Vulkan or ANE)",
+  "clock": "CLOCK_MONOTONIC",
+  "bytes_per_element": {
+    "Copy": 16,
+    "Triad": 24
+  }
+}
