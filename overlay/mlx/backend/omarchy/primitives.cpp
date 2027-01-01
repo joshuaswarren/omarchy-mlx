@@ -6589,7 +6589,6 @@ void dispatch_gather_qmm(
     const bool q4g_type_cap_ok = out.dtype() == float16
         ? q4g_caps.shader_float16
         : q4g_caps.shader_int16;
-    const uint32_t q4g_min_bindings = out.dtype() == bfloat16 ? 8u : 7u;
     const bool use_q4_group_w2 = q4g_enabled && !fp_mode && transpose &&
         bits == 4 && (group_size == 32 || group_size == 128) &&
         !no_bias && m == 1 && !use_tile && !use_tile_coopmat16 &&
@@ -6609,7 +6608,7 @@ void dispatch_gather_qmm(
         (q4g_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0u &&
         q4g_caps.max_compute_work_group_invocations >= 256u &&
         q4g_caps.max_compute_work_group_size[0] >= 256u &&
-        encoder.device().compute().binding_limit() >= q4g_min_bindings;
+        encoder.device().compute().binding_limit() >= 7u;
     if (use_q4_group_w2) {
       const auto& hw = encoder.device().hardware_capabilities();
       const bool hw_type_ok = out.dtype() == float16
@@ -6713,42 +6712,23 @@ void dispatch_gather_qmm(
       }
       const uint32_t total_wgs = checked_u32(
           static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
-      if (out.dtype() == float16) {
-        std::array<omarchy::ComputeBinding, 7> q4g_bindings{
-            binding(x_d),
-            binding(scales_d),
-            binding(w_d),
-            binding(out),
-            binding(*biases_d),
-            binding(lhs_d),
-            binding(rhs_d)};
-        encoder.dispatch_compute(
-            omarchy::ComputeKernel::GatherQmmQ4W2R4S8F16,
-            q4g_bindings,
-            params,
-            std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
-            1u,
-            (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
-                omarchy::kMaxComputeGroupCountX);
-      } else {
-        std::array<omarchy::ComputeBinding, 8> q4g_bindings{
-            binding(x_d),
-            binding(scales_d),
-            binding(w_d),
-            binding(out),
-            binding(*biases_d),
-            binding(lhs_d),
-            binding(rhs_d),
-            binding(rhs_d)};
-        encoder.dispatch_compute(
-            omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16,
-            q4g_bindings,
-            params,
-            std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
-            1u,
-            (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
-                omarchy::kMaxComputeGroupCountX);
-      }
+      std::array<omarchy::ComputeBinding, 7> q4g_bindings{
+          binding(x_d),
+          binding(scales_d),
+          binding(w_d),
+          binding(out),
+          binding(*biases_d),
+          binding(lhs_d),
+          binding(rhs_d)};
+      encoder.dispatch_compute(
+          out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmQ4W2R4S8F16
+                                 : omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16,
+          q4g_bindings,
+          params,
+          std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+          1u,
+          (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+              omarchy::kMaxComputeGroupCountX);
       return;
     }
   }
@@ -6824,8 +6804,6 @@ void dispatch_gather_qmm(
       // shmem/barriers, exact 0-ULP dense bf16 parity.
       const bool use_q4_w2 = !word_stream && !word2 &&
           (out.dtype() == bfloat16 || word4_f16) &&
-          (out.dtype() != bfloat16 ||
-           encoder.device().compute().binding_limit() >= 8u) &&
           (k % 64) == 0 && (n % 8) == 0 && (params.rhs_offset & 1u) == 0u &&
           (word_caps.subgroup_size == 32u ||
            word_caps.subgroup_size_32_admitted_max_wg >= 256u) &&
@@ -6961,34 +6939,15 @@ void dispatch_gather_qmm(
         }
         const uint32_t total_wgs = checked_u32(
             static_cast<uint64_t>(index_count) * wg_per_batch, tag, out);
-        if (out.dtype() == float16) {
-          encoder.dispatch_compute(
-              omarchy::ComputeKernel::GatherQmmQ4W2R4S8F16,
-              direct_bindings,
-              params,
-              std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
-              1u,
-              (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
-                  omarchy::kMaxComputeGroupCountX);
-        } else {
-          std::array<omarchy::ComputeBinding, 8> q4_w2_bindings{
-              direct_bindings[0],
-              direct_bindings[1],
-              direct_bindings[2],
-              direct_bindings[3],
-              direct_bindings[4],
-              direct_bindings[5],
-              direct_bindings[6],
-              direct_bindings[6]};
-          encoder.dispatch_compute(
-              omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16,
-              q4_w2_bindings,
-              params,
-              std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
-              1u,
-              (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
-                  omarchy::kMaxComputeGroupCountX);
-        }
+        encoder.dispatch_compute(
+            out.dtype() == float16 ? omarchy::ComputeKernel::GatherQmmQ4W2R4S8F16
+                                   : omarchy::ComputeKernel::GatherQmmQ4W2R4S8BF16,
+            direct_bindings,
+            params,
+            std::min(total_wgs, omarchy::kMaxComputeGroupCountX),
+            1u,
+            (total_wgs + omarchy::kMaxComputeGroupCountX - 1u) /
+                omarchy::kMaxComputeGroupCountX);
         return;
       }
       const uint64_t sg_per_batch = (static_cast<uint64_t>(n) + 3u) / 4u;
