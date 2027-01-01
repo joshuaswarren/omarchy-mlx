@@ -637,6 +637,10 @@ class CacheStats:
     wave_count: int = 0
     wave_prefetches: int = 0
     prefetch_failures: int = 0
+    # Next-layer streaming prefetch (decode loop): hints issued for the next
+    # streamed layer's predicted routes. Hints warm the Host tier only.
+    next_layer_prefetches: int = 0
+    next_layer_prefetch_hits: int = 0
 
 
 def _default_h2d_upload(payload: HostExpertPayload) -> dict[str, Any]:
@@ -694,6 +698,7 @@ class InclusiveExpertCache:
         self._h2d_pool = ThreadPoolExecutor(max_workers=max(1, int(h2d_workers)), thread_name_prefix="lumi-h2d")
         self._io_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="lumi-ssd")
         self._prefetch: Future[None] | None = None
+        self._prefetched_keys: set[tuple[int, int]] = set()
 
         self._lock = threading.RLock()
         self._host: OrderedDict[tuple[int, int], _HostSlot] = OrderedDict()
@@ -907,6 +912,29 @@ class InclusiveExpertCache:
             self._prefetch = self._io_pool.submit(self._warm_host, cold[:slots])
             return self._prefetch
 
+    def prefetch_next_layer(self, layer: int, experts: Sequence[int]) -> Future[None] | None:
+        """Warm the Host tier for predicted `experts` of the next streamed `layer`.
+
+        Issues the hint before the current layer's decode compute runs, so the
+        SSD read overlaps that compute instead of serializing after it. The
+        hint is dropped (not queued) if a prefetch is already in flight or
+        nothing is cold. Demand fetch remains authoritative: it re-reads any
+        key a hint failed to warm, and counts only actual demand hits.
+        """
+        keys = [(int(layer), int(e)) for e in dict.fromkeys(int(e) for e in experts)]
+        if not keys:
+            return None
+        fut = self.prefetch(keys)
+        if fut is not None:
+            with self._lock:
+                self.stats.next_layer_prefetches += 1
+                # Claim the cold keys this hint actually submitted so a later
+                # demand hit on one of them can be attributed to it.
+                self._prefetched_keys.update(
+                    k for k in keys if k not in self._host
+                )
+        return fut
+
     def _warm_host(self, keys: Sequence[tuple[int, int]]) -> None:
         try:
             payloads = self._read_ssd_batch(keys)
@@ -1018,6 +1046,9 @@ class InclusiveExpertCache:
                 for key in keys:
                     self._record_access_locked(key)
                     if key in self._gpu:
+                        if key in self._prefetched_keys:
+                            self.stats.next_layer_prefetch_hits += 1
+                            self._prefetched_keys.discard(key)
                         self._gpu.move_to_end(key)
                         self._gpu[key].step_pins += 1
                         self._host.move_to_end(key)
@@ -1026,6 +1057,9 @@ class InclusiveExpertCache:
                         pinned_gpu_keys.append(key)
                         pinned_host_keys.append(key)
                     elif key in self._host:
+                        if key in self._prefetched_keys:
+                            self.stats.next_layer_prefetch_hits += 1
+                            self._prefetched_keys.discard(key)
                         hslot = self._host[key]
                         self._host.move_to_end(key)
                         hslot.step_pins += 1
