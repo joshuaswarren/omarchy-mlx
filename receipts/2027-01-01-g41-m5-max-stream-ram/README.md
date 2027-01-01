@@ -44,8 +44,8 @@ Target from `docs/parity-benchmark-runbooks.md` (M4 chart floor): **98.8%** of
 paired M5 Max macOS 27.2.1 throughput for each kernel independently (Copy AND
 Triad).
 
-- `FAIL STREAM Copy: M5 Max Linux 119.437 GB/s (median of 5; non-exclusive session) — ungraded against 98.8% macOS baseline (no paired M5 Max macOS 27.2.1 Copy capture available on this Linux boot; would pass macOS Copy <= 120.888 GB/s)`
-- `FAIL STREAM Triad: M5 Max Linux 121.897 GB/s (median of 5; non-exclusive session) — ungraded against 98.8% macOS baseline (no paired M5 Max macOS 27.2.1 Triad capture available on this Linux boot; would pass macOS Triad <= 123.378 GB/s)`
+- `FAIL STREAM Copy: M5 Max Linux 119.437 GB/s (median of 5; non-exclusive session) — ungraded against 98.8% macOS baseline (no paired M5 Max macOS 27.2.1 Copy capture available on this Linux boot; would pass macOS Copy <= 120.887 GB/s)`
+- `FAIL STREAM Triad: M5 Max Linux 121.897 GB/s (median of 5; non-exclusive session) — ungraded against 98.8% macOS baseline (no paired M5 Max macOS 27.2.1 Triad capture available on this Linux boot; would pass macOS Triad <= 123.377 GB/s)`
 
 No macOS baseline was fabricated, and the machine was not rebooted out of
 Linux. Once a paired M5 Max macOS 27.2.1 runbook capture and an exclusive
