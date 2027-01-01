@@ -176,7 +176,7 @@ jobs:
         run: python3 scripts/ci/coreglass_kernel_proof_receipts.py check
       - name: Offline rules tests
         run: python3 -m unittest discover -s tests -p test_coreglass_kernel_proof_receipts.py -v
-      - name: Negative control (planted missing and stale receipts must fail)
+      - name: Negative control (planted missing, stale and duplicate receipts must fail)
         run: python3 scripts/ci/coreglass_kernel_proof_receipts.py negative-control
       - name: Assert the gate itself is not muted (quarantine entry, skip mark or conftest special case)
         # The freshness checks are deterministic (digest equality), so a red
