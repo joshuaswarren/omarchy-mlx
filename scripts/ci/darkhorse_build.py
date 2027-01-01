@@ -159,7 +159,10 @@ def land(receipt):
     ], check=True)
 
 
-async def dispatch(pool, project, sha, message, adapter):
+async def dispatch(pool, project, sha, message):
+    from darkhorse.packs.crew.adapters.t3 import T3WorkerAdapter
+
+    adapter = T3WorkerAdapter()
     worker = {
         'id': f'mlx-ci-{sha[:12]}-{uuid.uuid4().hex[:12]}',
         'thread': f"t3 {pool['endpoint']} {project}",
@@ -184,27 +187,34 @@ async def dispatch(pool, project, sha, message, adapter):
     return worker['id']
 
 
-def build(sha):
+def pick_pool():
     from darkhorse.packs.crew import pool_picker, pools
-    from darkhorse.packs.crew.adapters.t3 import T3WorkerAdapter
 
+    return select_pool(pools.load(pools.pools_path()), pool_picker.PoolPicker,
+                       os.environ.get('DARKHORSE_T3_POOL') or None)
+
+
+def build(sha, pool=None):
     project = os.environ.get('DARKHORSE_T3_PROJECT', '')
     if not re.fullmatch(r'[\w-]+', project):
         raise SystemExit('Set DARKHORSE_T3_PROJECT to the repository\'s T3 project ID')
-    pool = select_pool(pools.load(pools.pools_path()), pool_picker.PoolPicker,
-                       os.environ.get('DARKHORSE_T3_POOL') or None)
     failure = None       # the receipt's one-line cause
     failure_exc = None   # the original exception, re-raised after landing
     worker_id = ''
     outputs = {}
     log_text = ''
+    # The receipt records which provisioned worker script produced the run,
+    # so a drifted or edited copy is visible in the audit trail.
+    script_digest = hashlib.sha256(BUILD.read_bytes()).hexdigest()
     with tempfile.TemporaryDirectory(prefix='mlx-ci-') as tmp:
         directory = Path(tmp)
-        message = prepare(directory, sha)
         try:
-            worker_id = asyncio.run(dispatch(pool, project, sha, message, T3WorkerAdapter()))
+            if pool is None:
+                pool = pick_pool()
+            message = prepare(directory, sha)
+            worker_id = asyncio.run(dispatch(pool, project, sha, message))
             outputs = verify(directory, sha)
-        except Exception as error:  # noqa: BLE001 — a failed run still lands its receipt
+        except (Exception, SystemExit) as error:  # noqa: BLE001 — a failed run still lands its receipt
             failure = f'{type(error).__name__}: {error}'
             failure_exc = error
         finally:
@@ -212,7 +222,8 @@ def build(sha):
             if log.is_file():
                 log_text = log.read_text(errors='replace')
                 print(log_text)
-        record = receipt(pool['id'], worker_id, sha, outputs, failure, log_text)
+        record = receipt(pool['id'] if pool else '', worker_id, sha, outputs, failure, log_text)
+        record['script_sha256'] = script_digest
         save_receipt(record)
         land(record)
         if not failure:
@@ -231,10 +242,16 @@ def main():
         fp.seek(0)
         if fp.read().strip() == sha:
             return
+        # The pool choice is the only purely transient pre-flight: fail it
+        # before the attempt is recorded, so the next tick retries instead of
+        # skipping the commit. Once the pool is picked, the attempt is final -
+        # the state file keeps a bad build from looping (a red receipt is
+        # landed for it; to retry a sha, run once without DARKHORSE_CI_STATE).
+        pool = pick_pool()
         fp.truncate(0)
         fp.write(sha + '\n')
         fp.flush()
-        build(sha)
+        build(sha, pool)
 
 
 if __name__ == '__main__':

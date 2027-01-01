@@ -1,5 +1,6 @@
 """No worker, build, GitHub access or Darkhorse install needed for the routing checks."""
 import contextlib
+import hashlib
 import importlib.util
 import json
 import os
@@ -158,6 +159,28 @@ class DarkhorseBuild(unittest.TestCase):
         self.assertEqual(failed['outcome'], 'FAIL')
         self.assertEqual(failed['error'], 'RuntimeError: x')
 
+    def test_build_stamps_the_script_digest_on_the_receipt(self):
+        async def fake_dispatch(pool, project, sha, message):
+            return 'worker'
+
+        captured = {}
+        with patch.dict(os.environ, {'DARKHORSE_T3_PROJECT': 'proj'}), \
+             patch.object(build_module, 'pick_pool', return_value={'id': 'ci-host-pool'}), \
+             patch.object(build_module, 'prepare', return_value='message'), \
+             patch.object(build_module, 'dispatch', fake_dispatch), \
+             patch.object(build_module, 'verify', return_value={'out': 'd' * 64}), \
+             patch.object(build_module, 'save_receipt',
+                          lambda record: captured.setdefault('record', record)), \
+             patch.object(build_module, 'land', lambda record: None):
+            build_module.build(SHA)
+        record = captured['record']
+        self.assertEqual(record['outcome'], 'PASS')
+        self.assertEqual(record['pool'], 'ci-host-pool')
+        # The receipt pins the exact provisioned worker script that produced
+        # the run, so a drifted or edited copy is visible in the audit trail.
+        self.assertEqual(record['script_sha256'],
+                         hashlib.sha256(build_module.BUILD.read_bytes()).hexdigest())
+
     def test_land_dispatches_only_the_public_fields(self):
         record = build_module.receipt('mlx-t3', 'mlx-ci-worker-id', SHA,
                                       {'out': 'd' * 64}, None, 'build log tail')
@@ -198,14 +221,19 @@ class DarkhorseBuild(unittest.TestCase):
                 'GIT_CONFIG_VALUE_0': REMOTE,
                 'GIT_ALLOW_PROTOCOL': 'file',
                 'DARKHORSE_CI_STATE': str(state),
-            }), patch.object(build_module, 'build') as build:
+            }), patch.object(build_module, 'pick_pool',
+                             return_value={'id': 'ci-host-pool'}) as pick, \
+               patch.object(build_module, 'build') as build:
                 self.assertIsNone(build_module.main())
                 build.assert_not_called()
-                # A new head builds exactly once and records the attempt.
+                # A new head picks the pool first (a transient pool outage
+                # retries on the next tick, before anything is recorded),
+                # builds exactly once, and records the attempt.
                 subprocess.run(['git', '-C', origin, 'commit', '--allow-empty', '-qm', 'next'], check=True)
                 nxt = subprocess.check_output(['git', '-C', origin, 'rev-parse', 'HEAD'], text=True).strip()
                 build_module.main()
-                build.assert_called_once_with(nxt)
+                pick.assert_called_once_with()
+                build.assert_called_once_with(nxt, {'id': 'ci-host-pool'})
                 self.assertEqual(state.read_text().strip(), nxt)
 
 

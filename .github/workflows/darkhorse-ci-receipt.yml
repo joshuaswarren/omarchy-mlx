@@ -6,7 +6,10 @@ name: Darkhorse T3 CI receipt
 # the host (the build log, the worker and the pool stay in DARKHORSE_CI_RECEIPTS
 # there) — and sets the ci/darkhorse-t3 commit status on the built commit.
 # A malformed receipt fails the run, and a FAIL outcome lands as a red
-# receipt and a red status, never silently.
+# receipt and a red status, never silently. The expected-output tuple below
+# mirrors scripts/ci/darkhorse_build.py OUTPUTS: a receipt missing any named
+# output or carrying a malformed hash fails here, so drift between the two
+# lists is never silent.
 
 on:
   workflow_dispatch:

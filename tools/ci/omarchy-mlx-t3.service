@@ -7,15 +7,16 @@
 #     > ~/.config/omarchy-mlx-t3.env
 #   cp tools/ci/omarchy-mlx-t3.service tools/ci/omarchy-mlx-t3.timer \
 #      ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now omarchy-mlx-t3.timer
 # A cloud coder runs the command in its own sandbox and the dispatcher's marker
 # never appears; DARKHORSE_T3_POOL pins the pool that was proven host-side.
 # Without it the pick narrows to the launcher's own local coder (opencode).
-#   systemctl --user daemon-reload
-#   systemctl --user enable --now omarchy-mlx-t3.timer
 # gh must be logged in with Actions write to this repo: every run lands its
 # receipt as a darkhorse-ci-receipt workflow dispatch. The state file marks
 # the last attempted SHA, so a bad build cannot loop; the next main commit
-# retries naturally.
+# retries naturally. To retry one SHA manually, run the dispatcher without
+# DARKHORSE_CI_STATE.
 [Unit]
 Description=Build trusted omarchy-mlx main on the Darkhorse T3 pool and land the receipt
 After=network-online.target darkhorse-t3.service
@@ -26,12 +27,23 @@ WorkingDirectory=%h/src/omarchy-mlx-ci
 EnvironmentFile=%h/.config/omarchy-mlx-t3.env
 Environment=PYTHONPATH=%h/src/darkhorse
 Environment=T3_MCP_TOKEN_FILE=%h/.config/darkhorse/t3-mcp-token
-Environment=DARKHORSE_CI_STATE=%h/.local/state/omarchy-mlx-ci/main.sha
-Environment=DARKHORSE_CI_RECEIPTS=%h/.local/state/omarchy-mlx-ci/receipts
+Environment=DARKHORSE_CI_STATE=%S/omarchy-mlx-ci/main.sha
+Environment=DARKHORSE_CI_RECEIPTS=%S/omarchy-mlx-ci/receipts
 Environment=DARKHORSE_CI_TIMEOUT=1500
 Environment=GIT_TERMINAL_PROMPT=0
-ExecStartPre=/usr/bin/mkdir -p %h/.local/state/omarchy-mlx-ci/receipts
+StateDirectory=omarchy-mlx-ci
 ExecStart=%h/src/darkhorse/.venv/bin/python -u %h/.local/lib/omarchy-mlx-ci/darkhorse_build.py
-TimeoutStartSec=1800
+# The T3 thread executes the build OUTSIDE this unit's namespace: it works on
+# the host view of the build directory (/tmp), which is the sandbox boundary.
+# PrivateTmp would hide that directory from the thread, so the dispatcher runs
+# with a narrow write surface instead: read-only system and home, writes only
+# to the working clone, /tmp and the state directory, and the MCP token and
+# env file bound read-only. NoNewPrivileges keeps the build from escalating.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/src/omarchy-mlx-ci /tmp
+BindReadOnlyPaths=%h/.config/darkhorse/t3-mcp-token %h/.config/omarchy-mlx-t3.env
 UMask=0077
 SyslogIdentifier=omarchy-mlx-t3
+TimeoutStartSec=1800
