@@ -120,6 +120,14 @@ target_compile_definitions(
   PRIVATE OQH_DECODE_AFFINE_SPIRV="${CMAKE_CURRENT_BINARY_DIR}/oqh_decode_affine.spv"
           OQH_BUILD_ID="${OQH_BUILD_ID}")
 
+# Prefill GEMM (gemm.comp, f32 + f16 builds): host-oracle parity, bit-exact
+# cross-build compare, and matched ABBA timing. Vulkan-only; pass any two
+# SPIR-V files via --spv-a/--spv-b.
+add_executable(gemm_prefill_abba gemm_prefill_abba.cpp)
+add_dependencies(gemm_prefill_abba omarchy_spike_shaders)
+target_link_libraries(gemm_prefill_abba PRIVATE Vulkan::Vulkan)
+target_compile_options(gemm_prefill_abba PRIVATE -ffp-contract=off)
+
 if(MLX_ROOT AND MLX_BUILD_DIR)
   find_library(
     MLX_LIBRARY mlx

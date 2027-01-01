@@ -389,27 +389,108 @@ def verify_stochastic_batch(samplers, logits, drafts, draft_accept_lps_list):
         return mx.concatenate([packet, exact.astype(mx.int32)[:, None]], axis=1), lp
     if not any(ks):
         lp = _logprobs(logits)
-        host_arr = mx.stack(
-            [
-                _verify_stochastic(samplers[i], lp[i], drafts[i], draft_accept_lps_list[i])
-                for i in range(len(samplers))
-            ]
+        nucleus = [
+            i for i in range(len(samplers))
+            if _nucleus_verify_eligible(samplers[i], vocab)
+        ]
+        if len(nucleus) <= 1:
+            host_arr = mx.stack(
+                [
+                    _verify_stochastic(samplers[i], lp[i], drafts[i],
+                                       draft_accept_lps_list[i])
+                    for i in range(len(samplers))
+                ]
+            )
+            return host_arr, lp
+        return (
+            _grouped_rows(samplers, logits, drafts, draft_accept_lps_list,
+                          ks, nucleus, lp),
+            lp,
         )
-        return host_arr, lp
-    packets = []
-    for i, sampler in enumerate(samplers):
-        if ks[i]:
-            pkt = _stochastic_verify_tokens_sparse(
-                sampler, logits[i], drafts[i], draft_accept_lps_list[i], ks[i],
-                normalize=True,
+    return (
+        _grouped_rows(samplers, logits, drafts, draft_accept_lps_list,
+                      ks, None, None),
+        None,
+    )
+
+
+def _grouped_rows(samplers, logits, drafts, draft_accept_lps_list, ks,
+                  nucleus, lp):
+    """One batched pass per fast-path kind, then per-row dense leftovers.
+
+    Mixed sampler kinds used to issue a full dispatch chain per row; rows
+    sharing a fast path (all top-k sparse, all nucleus-eligible) verify in
+    one grouped call each, and only dense-fallback rows keep per-row calls.
+    """
+    vocab = int(logits.shape[-1])
+    packets = {}
+    group = [i for i in range(len(samplers)) if ks[i]]
+    if group:
+        rows = mx.array(group, dtype=mx.int32)
+        ids, logp = _sparse_support(
+            mx.take(logits, rows, axis=0),
+            [ks[i] for i in group],
+            [samplers[i] for i in group],
+            normalize=True,
+        )
+        packet = _verify_on_support_batch(
+            ids, logp, mx.take(drafts, rows, axis=0),
+            [draft_accept_lps_list[i] for i in group],
+        )
+        packet = mx.concatenate(
+            [packet, mx.ones((len(group), 1), dtype=mx.int32)], axis=1
+        )
+        for j, i in enumerate(group):
+            packets[i] = packet[j]
+    rest = [i for i in range(len(samplers)) if not ks[i]]
+    if nucleus is None:
+        nucleus = [
+            i for i in rest if _nucleus_verify_eligible(samplers[i], vocab)
+        ]
+    dense = [i for i in rest if i not in set(nucleus)]
+    if nucleus:
+        rows = mx.array(nucleus, dtype=mx.int32)
+        lp_n = (
+            mx.take(lp, rows, axis=0)
+            if lp is not None
+            else _logprobs(mx.take(logits, rows, axis=0))
+        )
+        top_ps = [float(samplers[i].top_p) for i in nucleus]
+        temps = [float(samplers[i].temp) for i in nucleus]
+        top_p = (
+            top_ps[0]
+            if len(set(top_ps)) == 1
+            else mx.array(top_ps, dtype=mx.float32)[:, None, None]
+        )
+        inv_temp = (
+            1.0 / temps[0]
+            if len(set(temps)) == 1
+            else mx.array(
+                [1.0 / t for t in temps], dtype=lp_n.dtype
+            )[:, None, None]
+        )
+        ids, logp_n, exact = _nucleus_support_core(lp_n, top_p, inv_temp)
+        packet = _verify_on_support_batch(
+            ids, logp_n, mx.take(drafts, rows, axis=0),
+            [draft_accept_lps_list[i] for i in nucleus],
+        )
+        packet = mx.concatenate(
+            [packet, exact.astype(mx.int32)[:, None]], axis=1
+        )
+        for j, i in enumerate(nucleus):
+            packets[i] = packet[j]
+    if dense:
+        rows = mx.array(dense, dtype=mx.int32)
+        lp_d = (
+            mx.take(lp, rows, axis=0)
+            if lp is not None
+            else _logprobs(mx.take(logits, rows, axis=0))
+        )
+        for j, i in enumerate(dense):
+            packets[i] = _verify_stochastic(
+                samplers[i], lp_d[j], drafts[i], draft_accept_lps_list[i]
             )
-            packets.append(mx.concatenate([pkt, mx.ones((1,), dtype=mx.int32)]))
-        else:
-            packets.append(
-                _verify_stochastic(sampler, _logprobs(logits[i]), drafts[i],
-                                   draft_accept_lps_list[i])
-            )
-    return mx.stack(packets), None
+    return mx.stack([packets[i] for i in range(len(samplers))])
 
 
 _verify_stochastic_batch = verify_stochastic_batch

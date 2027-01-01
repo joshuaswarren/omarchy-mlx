@@ -1,0 +1,27 @@
+--- a/mlx_lm/generate.py
++++ b/mlx_lm/generate.py
+@@ -1014,5 +1014,9 @@
+             if getattr(entry, "_omarchy_indexer", False):
+                 continue
+-            gap = start - _entry_offset(entry)
++            # A fresh or overdue dense prefix needs one forward pass.
++            # Packed rotating leaves inherit RotatingKVCache.
++            if getattr(entry, "bits", None) is not None:
++                continue
++            gap = max(1, start - _entry_offset(entry))
+         else:
+             continue
+@@ -1025,5 +1029,5 @@
+     # A long prefill and the same prefix split across requests must pack
+     # after the same token, independent of prefill chunk size.
+-    if bits not in (4, 8) or start <= 0 or _SEAL_KV or _TRACKK_KV:
++    if bits not in (4, 8) or start < 0 or _SEAL_KV or _TRACKK_KV:
+         return rows
+     gap = _omarchy_dense_rows(cache, start)
+@@ -3080,5 +3084,5 @@
+         )
+         self._defer_kv = (
+-            kv_bits in (4, 8) and quantized_kv_start > 0 and not _SEAL_KV and not _TRACKK_KV
++            kv_bits in (4, 8) and quantized_kv_start >= 0 and not _SEAL_KV and not _TRACKK_KV
+         )
+         if self._defer_kv:
