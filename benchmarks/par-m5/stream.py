@@ -17,6 +17,12 @@ step with prepare and capture:
 Only prepare uses the network. Grade passes if Copy AND Triad each reach
 98.8% of their own macOS rate. Keep the printed receipt, not the raw logs.
 
+For G04, run `python3 benchmarks/par-m5/stream.py gate "$BASE"` on the Linux
+capture alone. Publish only omarchy/ram/{bench.json,bench-conditions.json,
+ram.json,complete} under receipts/m5-max-stream/ with the original timestamp.
+Both rates must reach 85% of the M5 Max spec in config.json (see
+docs/m5-max-baseline.md) within the last seven days.
+
 The separate `score` action compares with an M4 macOS reference, not this
 same-machine pair. It takes macos/{platform.txt,maclab,ram/} from the M4
 and retains the geometric-mean exit status. Keep command.log private.
@@ -44,6 +50,7 @@ from parity_gate import M4_TARGETS
 METRICS = run.GROUPS["RAM"]
 UNITS = dict.fromkeys(METRICS, "GB/s")
 TARGET = M4_TARGETS["RAM"]
+CONFIG = Path(__file__).with_name("config.json")
 
 
 def provenance():
@@ -160,6 +167,41 @@ def linux_capture(linux):
     return measured, info
 
 
+def gate(base, now):
+    linux = base / "omarchy"
+    marker = linux / "ram/complete"
+    if not marker.is_file():
+        raise ValueError(f"missing M5 Max STREAM receipt: {marker}")
+    completed = datetime.datetime.fromisoformat(marker.read_text().strip())
+    if completed.tzinfo is None or completed > now:
+        raise ValueError(
+            "expected a timezone-aware STREAM completion time not in the future"
+        )
+    if now - completed > datetime.timedelta(days=7):
+        raise ValueError(
+            f"stale M5 Max STREAM receipt: {completed.isoformat()} is over 7 days old"
+        )
+
+    measured, info = linux_capture(linux)
+    spec = maclab.read_json(CONFIG)["m5_max"]["ram_spec_gb_s"]
+    if not positive(spec):
+        raise ValueError("expected a positive M5 Max ram_spec_gb_s in config.json")
+    floor = spec * Decimal("0.85")
+    print(
+        f"STREAM completed={completed.isoformat()} source={info['source']} "
+        f"kernel={info['kernel']} bench_sha256={info['bench_sha256']}"
+    )
+    passed = True
+    for metric, rate in measured.items():
+        ok = rate >= floor
+        passed &= ok
+        print(
+            f"{'PASS' if ok else 'FAIL'} M5 Max {metric}: {rate} GB/s; "
+            f"minimum {floor} GB/s (85% of {spec} GB/s)"
+        )
+    return passed
+
+
 def kernel_grades(measured, reference, chip):
     for key in METRICS:
         passed = Fraction(measured[key]) * 100 >= Fraction(TARGET) * Fraction(reference[key])
@@ -256,11 +298,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("action", choices=("prepare", "capture", "grade", "score"))
+    parser.add_argument("action", choices=("prepare", "capture", "gate", "grade", "score"))
     parser.add_argument("base", type=Path)
     args = parser.parse_args(argv)
     base = args.base.resolve()
     try:
+        if args.action == "gate":
+            return 0 if gate(base, datetime.datetime.now(datetime.UTC)) else 1
         if args.action == "grade":
             return grade(base)
         if args.action == "score":
