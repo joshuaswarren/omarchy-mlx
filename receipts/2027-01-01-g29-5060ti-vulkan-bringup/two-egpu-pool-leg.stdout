@@ -1,0 +1,16 @@
+provenance: mlx-omarchy 0.34.0.dev202612302237+5e86bdb mx=0.34.0.dev202612302237+5e86bdb verified=match harness=unknown core.cpython-314-aarch64-linux-gnu.so=sha256:35309b964d781bcc libmlx.so=sha256:38a1d9d25ddcda87
+SELECTED CARD [0]: Intel(R) Arc(tm) Pro B60 Graphics (BMG G21) (0001:05:00.0)
+SELECTED CARD [1]: NVIDIA GeForce RTX 5060 Ti (0001:09:00.0)
+{
+  "width": 2,
+  "tokens_per_card": 64,
+  "wall_s": 6.6567,
+  "aggregate_tok_s": 19.23,
+  "greedy_digests_match": true,
+  "greedy_digest": "fc6378f17ec6aade",
+  "decode_windows_overlapped": true,
+  "cards": [
+    "Intel(R) Arc(tm) Pro B60 Graphics (BMG G21) (0001:05:00.0)",
+    "NVIDIA GeForce RTX 5060 Ti (0001:09:00.0)"
+  ]
+}
