@@ -214,7 +214,10 @@ def pick_pool():
 
 def build(sha, pool=None):
     project = os.environ.get('DARKHORSE_T3_PROJECT', '')
-    if not re.fullmatch(r'[\w-]+', project):
+    # A project created through the MCP carries an "mcp:" prefix on its id;
+    # a project created in the desktop app carries a bare uuid. Both reach
+    # t3_thread_launch as one whitespace-free token.
+    if not re.fullmatch(r'[\w:-]+', project):
         raise SystemExit('Set DARKHORSE_T3_PROJECT to the repository\'s T3 project ID')
     failure = None       # the receipt's one-line cause
     failure_exc = None   # the original exception, re-raised after landing

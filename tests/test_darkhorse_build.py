@@ -237,6 +237,22 @@ class DarkhorseBuild(unittest.TestCase):
         self.assertEqual(record['pool'], 'ci-host-pool')
         self.assertEqual(record['worker'], '')
 
+    def test_project_id_accepts_bare_and_mcp_prefixed_ids(self):
+        # A desktop-created project carries a bare uuid; one created through
+        # the MCP carries an "mcp:" prefix. Both must pass the config gate;
+        # a whitespace-bearing value trips the gate before the pool pick.
+        for project in ('879cd226-1f65-4755-86e3-04de8ef696cd',
+                        'mcp:71cd0f1f-60b0-4b26-9d88-f986a65b60d6',
+                        'not "a project"'):
+            with self.subTest(project=project), \
+                 patch.dict(os.environ, {'DARKHORSE_T3_PROJECT': project}), \
+                 patch.object(build_module, 'pick_pool',
+                              side_effect=SystemExit('pool sentinel')), \
+                 self.assertRaises(SystemExit) as raised:
+                build_module.build(SHA)
+            gate = 'Set DARKHORSE_T3_PROJECT' if ' ' in project else 'pool sentinel'
+            self.assertIn(gate, str(raised.exception))
+
     def test_land_dispatches_only_the_public_fields(self):
         record = build_module.receipt('mlx-t3', 'mlx-ci-worker-id', SHA,
                                       {'out': 'd' * 64}, None, 'build log tail')
