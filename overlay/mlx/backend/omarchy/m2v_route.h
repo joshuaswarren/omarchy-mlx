@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 
+#include "coopmat_select.h"
+
 namespace mlx::core::omarchy::m2v {
 
 // The route a kernel takes for its next dispatch.
@@ -117,10 +119,32 @@ struct M2vReflection {
   std::vector<M2vPushRegion> push_constant_regions;
 };
 
+// Facts extracted directly from a module's SPIR-V instructions for checks
+// that the JSON reflection does not carry (#2763): storage-buffer element
+// widths (VUID-RuntimeSpirv-storageBuffer8BitAccess-06328), Device-scope
+// barriers/atomics under VulkanMemoryModel
+// (VUID-RuntimeSpirv-vulkanMemoryModel-06265), extended subgroup operand
+// widths (VUID-RuntimeSpirv-None-06275), and exact cooperative-matrix
+// MulAdd operand shapes (VUID-RuntimeSpirv-OpCooperativeMatrixMulAddKHR-10060).
+struct M2vSpirvFacts {
+  bool valid{false};
+  bool uses_storage_buffer_8bit{false};
+  bool uses_storage_buffer_16bit{false};
+  bool uses_device_memory_scope{false};
+  bool uses_subgroup_extended_types{false};
+  bool has_unresolvable_coopmat{false};
+  std::vector<CoopmatShape> cooperative_matrix_shapes;
+};
+
+// Inspects a SPIR-V module in memory. Never throws: truncated or malformed
+// input returns valid == false so validate_dispatch refuses it fail-closed.
+M2vSpirvFacts inspect_spirv(const std::vector<uint32_t>& spv);
+
 struct M2vModule {
   std::string key;  // the content key in the AOT cache
   std::vector<uint32_t> spv;
   M2vReflection reflection;
+  M2vSpirvFacts spirv_facts;
 };
 
 // The cache key of the ahead-of-time index: sha256 over the exact MSL text
@@ -145,11 +169,29 @@ struct M2vDeviceFeatures {
   bool shader_int64{false};
   bool shader_float16{false};
   bool shader_float64{false};
+  bool storage_buffer_8bit_access{false};
   bool storage_buffer_16bit_access{false};
   bool variable_pointers{false};
   bool variable_pointers_storage_buffer{false};
   bool vulkan_memory_model{false};
+  bool vulkan_memory_model_device_scope{false};
   bool cooperative_matrix{false};
+  // Subgroup properties and extended types (#2763): each GroupNonUniform*
+  // capability maps onto its VkSubgroupFeatureFlagBits bit and requires
+  // VK_SHADER_STAGE_COMPUTE_BIT in supportedStages
+  // (VUID-RuntimeSpirv-None-06343); 8/16/64-bit integer or 16-bit float
+  // subgroup operands require shaderSubgroupExtendedTypes
+  // (VUID-RuntimeSpirv-None-06275).
+  bool subgroup_compute_stage{false};
+  bool subgroup_basic{false};
+  bool subgroup_vote{false};
+  bool subgroup_arithmetic{false};
+  bool subgroup_ballot{false};
+  bool subgroup_shuffle{false};
+  bool subgroup_shuffle_relative{false};
+  bool subgroup_clustered{false};
+  bool subgroup_quad{false};
+  bool shader_subgroup_extended_types{false};
   // Sparse textures (#2763). VkPhysicalDeviceFeatures::sparseBinding (page
   // binding) has no SPIR-V capability; CapabilityReport::sparse_binding
   // reports that enable pair. The shader-visible capabilities are
@@ -170,6 +212,9 @@ struct M2vDeviceFeatures {
   bool shader_shared_float32_atomic_add{false};
   bool shader_buffer_int64_atomics{false};
   bool shader_shared_int64_atomics{false};
+  // Advertised VK_KHR_cooperative_matrix shapes for exact MulAdd matching
+  // (VUID-RuntimeSpirv-OpCooperativeMatrixMulAddKHR-10060).
+  std::vector<CoopmatShape> cooperative_matrix_shapes;
 };
 
 // Dispatch-time check of a resolved module against what the encoder will
@@ -177,8 +222,12 @@ struct M2vDeviceFeatures {
 // constant block inside the shared pipeline layout whose regions
 // fill_push_constants knows, and a workgroup size story.
 // |cooperative_matrix_f32_8| is the device fact from CapabilityReport: an
-// 8x8x8 all-fp32 subgroup-scope cooperative-matrix shape is advertised, the
-// only shape family the clspv lowering emits.
+// 8x8x8 all-fp32 subgroup-scope cooperative-matrix shape is advertised.
+// When |spirv| is non-null, validate_dispatch also enforces instruction-level
+// Vulkan contracts that the reflection JSON omits: 8/16-bit storage buffers,
+// Device memory scope under VulkanMemoryModel, extended subgroup operand
+// widths, and exact cooperative-matrix MulAdd shapes against
+// |features.cooperative_matrix_shapes|.
 // |features| is the set the logical device enables; a declared OpCapability
 // needing one that is off, or one the route does not know, refuses the
 // dispatch so the kernel falls back to the translator.
@@ -189,7 +238,8 @@ std::string validate_dispatch(
     size_t binding_count,
     const std::array<uint32_t, 3>& threadgroup,
     bool cooperative_matrix_f32_8,
-    M2vDeviceFeatures features = {});
+    M2vDeviceFeatures features = {},
+    const M2vSpirvFacts* spirv = nullptr);
 
 // Writes the push-constant words a clspv module reads into |data| (|size|
 // bytes, zeroed by the caller). The offset regions stay zero because the

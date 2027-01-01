@@ -49,8 +49,20 @@ Before dispatch, the module's reflection must describe storage-buffer
 arguments in kernel-argument order, a push-constant block inside the shared
 pipeline layout, and a workgroup size (spec constants 0..2, or a fixed size
 equal to the dispatch). Every `OpCapability` the module declares must map
-onto a device feature the logical device enables (`M2vDeviceFeatures` in
-`m2v_route.cpp`, mirrored by `tests/test_m2v_aot_modules.py`). The sparse
+onto a device feature or subgroup property the logical device supports
+(`M2vDeviceFeatures` in `m2v_route.cpp`, mirrored by
+`tests/test_m2v_aot_modules.py`), including all eight `GroupNonUniform*`
+subgroup capabilities (checked against `supportedOperations` and
+`VK_SHADER_STAGE_COMPUTE_BIT` in `supportedStages`) and
+`VulkanMemoryModelDeviceScope` (enabled alongside `vulkanMemoryModel` where
+hardware advertises it). `inspect_spirv` also checks instruction-level
+requirements the reflection omits: 8-bit and 16-bit storage buffers require
+`storageBuffer8BitAccess` / `storageBuffer16BitAccess`, Device-scope barriers
+or atomics under `VulkanMemoryModel` require `vulkanMemoryModelDeviceScope`,
+8/16/64-bit integer or 16-bit float subgroup operations require
+`shaderSubgroupExtendedTypes`, and every `OpCooperativeMatrixMulAddKHR`
+operand/dimension shape must match an advertised `VkCooperativeMatrixPropertiesKHR`
+entry. The sparse
 texture family is mapped: `SparseResidency` needs `sparseResidency` and
 `shaderResourceResidency`, `MinLod` needs `shaderResourceMinLod`, and the
 device chain enables none of the three, so such a module is refused today.

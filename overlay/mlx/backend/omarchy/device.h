@@ -151,6 +151,11 @@ struct CapabilityReport {
   // 16x16x16 coopmat shaders emit OpCapability VulkanMemoryModel, so the
   // route requires both the supported bit and the device enable.
   bool vulkan_memory_model{false};
+  // VkPhysicalDeviceVulkan12Features::vulkanMemoryModelDeviceScope:
+  // VUID-RuntimeSpirv-vulkanMemoryModel-06265 forbids Device memory scope
+  // when vulkanMemoryModel is enabled without this bit; Metal
+  // atomic_thread_fence(mem_flags::mem_device) lowers to Device scope (#2763).
+  bool vulkan_memory_model_device_scope{false};
   bool shader_float16{false};
   // VkPhysicalDeviceVulkan12Features::shaderSubgroupExtendedTypes:
   // subgroup ops on float16_t need it. The FastAddRmsNormF16Sg kernel
@@ -296,6 +301,10 @@ struct CapabilityReport {
   // the load-bearing combination for the qmm_vec subgroup path.
   uint32_t subgroup_size{0};
   uint32_t subgroup_operations{0};
+  // VkPhysicalDeviceSubgroupProperties::supportedStages: VUID-RuntimeSpirv-None-06343
+  // requires VK_SHADER_STAGE_COMPUTE_BIT whenever a compute shader uses
+  // GroupNonUniform* operations (#2763).
+  uint32_t subgroup_supported_stages{0};
   // Nonzero: pipelines pin this subgroup size (required_subgroup_size()).
   uint32_t required_subgroup_size{0};
   // Smallest requiredSubgroupSize the driver accepts for compute, or 0

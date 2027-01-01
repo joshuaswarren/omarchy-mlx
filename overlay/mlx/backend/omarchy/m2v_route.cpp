@@ -24,6 +24,7 @@
 #include <thread>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace mlx::core::omarchy::m2v {
 namespace {
@@ -809,13 +810,561 @@ M2vReflection parse_reflection(const std::string& json) {
   return reflection;
 }
 
+namespace {
+
+struct SpirvType {
+  enum class Kind : uint8_t {
+    Other,
+    Int,
+    Float,
+    Vector,
+    Matrix,
+    Array,
+    Struct,
+    Pointer,
+    Coopmat,
+  };
+  Kind kind{Kind::Other};
+  uint32_t width{0};
+  bool is_bfloat16{false};
+  uint32_t inner{0};  // component / column / element / pointee type id
+  uint32_t storage_class{0};
+  std::vector<uint32_t> members;
+  // OpTypeCooperativeMatrixKHR operands (ids of type/constant definitions).
+  uint32_t cm_component{0};
+  uint32_t cm_scope{0};
+  uint32_t cm_rows{0};
+  uint32_t cm_cols{0};
+};
+
+bool is_atomic_with_result(uint16_t op) {
+  return op == 227 || (op >= 229 && op <= 242) || op == 5614 || op == 5615 ||
+      op == 6035;
+}
+
+bool is_group_result_value_op(uint16_t op) {
+  return op == 337 || op == 338 || (op >= 345 && op <= 361) || op == 365 ||
+      op == 366 || op == 4431;
+}
+
+bool is_subgroup_extended_type(
+    uint32_t type_id,
+    const std::unordered_map<uint32_t, SpirvType>& types) {
+  auto it = types.find(type_id);
+  if (it == types.end()) {
+    return false;
+  }
+  if (it->second.kind == SpirvType::Kind::Vector) {
+    it = types.find(it->second.inner);
+    if (it == types.end()) {
+      return false;
+    }
+  }
+  if (it->second.kind == SpirvType::Kind::Int) {
+    return it->second.width == 8 || it->second.width == 16 ||
+        it->second.width == 64;
+  }
+  if (it->second.kind == SpirvType::Kind::Float) {
+    return it->second.width == 16;
+  }
+  return false;
+}
+
+void scan_storage_buffer_widths(
+    uint32_t type_id,
+    const std::unordered_map<uint32_t, SpirvType>& types,
+    std::unordered_set<uint32_t>& visited,
+    M2vSpirvFacts& facts) {
+  if (!visited.insert(type_id).second) {
+    return;
+  }
+  const auto it = types.find(type_id);
+  if (it == types.end()) {
+    return;
+  }
+  const SpirvType& t = it->second;
+  switch (t.kind) {
+    case SpirvType::Kind::Int:
+      if (t.width == 8) {
+        facts.uses_storage_buffer_8bit = true;
+      } else if (t.width == 16) {
+        facts.uses_storage_buffer_16bit = true;
+      }
+      break;
+    case SpirvType::Kind::Float:
+      if (t.width == 16) {
+        facts.uses_storage_buffer_16bit = true;
+      }
+      break;
+    case SpirvType::Kind::Vector:
+    case SpirvType::Kind::Matrix:
+    case SpirvType::Kind::Array:
+    case SpirvType::Kind::Pointer:
+      scan_storage_buffer_widths(t.inner, types, visited, facts);
+      break;
+    case SpirvType::Kind::Struct:
+      for (uint32_t member : t.members) {
+        scan_storage_buffer_widths(member, types, visited, facts);
+      }
+      break;
+    case SpirvType::Kind::Coopmat:
+    case SpirvType::Kind::Other:
+      break;
+  }
+}
+
+CoopmatType spirv_coopmat_component_type(
+    uint32_t type_id,
+    bool is_signed,
+    const std::unordered_map<uint32_t, SpirvType>& types) {
+  const auto it = types.find(type_id);
+  if (it == types.end()) {
+    return CoopmatType::Other;
+  }
+  const SpirvType& t = it->second;
+  if (t.kind == SpirvType::Kind::Float) {
+    if (t.width == 32) {
+      return CoopmatType::Float32;
+    }
+    if (t.width == 16) {
+      return t.is_bfloat16 ? CoopmatType::BFloat16 : CoopmatType::Float16;
+    }
+    return CoopmatType::Other;
+  }
+  if (t.kind == SpirvType::Kind::Int && is_signed) {
+    if (t.width == 8) {
+      return CoopmatType::Sint8;
+    }
+    if (t.width == 32) {
+      return CoopmatType::Sint32;
+    }
+  }
+  return CoopmatType::Other;
+}
+
+CoopmatScope spirv_coopmat_scope(uint32_t scope) {
+  if (scope == 3u) {
+    return CoopmatScope::Subgroup;
+  }
+  if (scope == 2u) {
+    return CoopmatScope::Workgroup;
+  }
+  return CoopmatScope::Other;
+}
+
+const char* coopmat_type_name(CoopmatType t) {
+  switch (t) {
+    case CoopmatType::Float16:
+      return "f16";
+    case CoopmatType::BFloat16:
+      return "bf16";
+    case CoopmatType::Float32:
+      return "f32";
+    case CoopmatType::Sint8:
+      return "s8";
+    case CoopmatType::Sint32:
+      return "s32";
+    case CoopmatType::Other:
+      return "other";
+  }
+  return "other";
+}
+
+const char* coopmat_scope_name(CoopmatScope s) {
+  switch (s) {
+    case CoopmatScope::Subgroup:
+      return "subgroup";
+    case CoopmatScope::Workgroup:
+      return "workgroup";
+    case CoopmatScope::Other:
+      return "other";
+  }
+  return "other";
+}
+
+std::string format_coopmat_shape(const CoopmatShape& s) {
+  std::ostringstream out;
+  out << s.m << "x" << s.n << "x" << s.k << " " << coopmat_type_name(s.a)
+      << "x" << coopmat_type_name(s.b) << "+" << coopmat_type_name(s.c)
+      << "->" << coopmat_type_name(s.result) << " ("
+      << coopmat_scope_name(s.scope)
+      << (s.saturating ? ", saturating" : "") << ")";
+  return out.str();
+}
+
+} // namespace
+
+M2vSpirvFacts inspect_spirv(const std::vector<uint32_t>& spv) {
+  M2vSpirvFacts facts;
+  if (spv.size() < 5 || spv[0] != 0x07230203u) {
+    return facts;
+  }
+  std::unordered_map<uint32_t, SpirvType> types;
+  std::unordered_map<uint32_t, uint32_t> constants;
+  std::unordered_map<uint32_t, uint32_t> value_types;
+  std::unordered_set<uint32_t> buffer_block_structs;
+  std::vector<std::pair<uint32_t, uint32_t>> buffer_vars;  // (type_id, storage)
+  bool in_function = false;
+
+  constexpr uint16_t kOpLine = 8;
+  constexpr uint16_t kOpNoLine = 317;
+  constexpr uint16_t kOpTypeVoid = 19;
+  constexpr uint16_t kOpTypeBool = 20;
+  constexpr uint16_t kOpTypeInt = 21;
+  constexpr uint16_t kOpTypeFloat = 22;
+  constexpr uint16_t kOpTypeVector = 23;
+  constexpr uint16_t kOpTypeMatrix = 24;
+  constexpr uint16_t kOpTypeArray = 28;
+  constexpr uint16_t kOpTypeRuntimeArray = 29;
+  constexpr uint16_t kOpTypeStruct = 30;
+  constexpr uint16_t kOpTypePointer = 32;
+  constexpr uint16_t kOpConstant = 43;
+  constexpr uint16_t kOpConstantComposite = 44;
+  constexpr uint16_t kOpConstantNull = 46;
+  constexpr uint16_t kOpSpecConstant = 50;
+  constexpr uint16_t kOpSpecConstantComposite = 51;
+  constexpr uint16_t kOpUndef = 1;
+  constexpr uint16_t kOpFunction = 54;
+  constexpr uint16_t kOpFunctionEnd = 56;
+  constexpr uint16_t kOpVariable = 59;
+  constexpr uint16_t kOpDecorate = 71;
+  constexpr uint16_t kOpControlBarrier = 224;
+  constexpr uint16_t kOpMemoryBarrier = 225;
+  constexpr uint16_t kOpAtomicStore = 228;
+  constexpr uint16_t kOpGroupNonUniformAllEqual = 336;
+  constexpr uint16_t kOpTypeCoopmat = 4456;
+  constexpr uint16_t kOpCoopmatMulAdd = 4459;
+
+  constexpr uint32_t kDecorationBufferBlock = 3;
+  constexpr uint32_t kStorageUniform = 2;
+  constexpr uint32_t kStorageBuffer = 12;
+  constexpr uint32_t kScopeDevice = 1;
+
+  size_t at = 5;
+  while (at < spv.size()) {
+    const uint32_t count = spv[at] >> 16;
+    const uint16_t op = static_cast<uint16_t>(spv[at] & 0xFFFFu);
+    if (count == 0 || at + count > spv.size()) {
+      return facts;  // malformed; leave valid == false
+    }
+    const uint32_t* ops = spv.data() + at + 1;
+    const uint32_t nops = count - 1;
+
+    switch (op) {
+      case kOpDecorate:
+        if (nops >= 2 && ops[1] == kDecorationBufferBlock) {
+          buffer_block_structs.insert(ops[0]);
+        }
+        break;
+      case kOpTypeVoid:
+      case kOpTypeBool:
+        if (nops >= 1) {
+          types[ops[0]] = SpirvType{};
+        }
+        break;
+      case kOpTypeInt:
+        if (nops >= 2) {
+          SpirvType t;
+          t.kind = SpirvType::Kind::Int;
+          t.width = ops[1];
+          types[ops[0]] = std::move(t);
+        }
+        break;
+      case kOpTypeFloat:
+        if (nops >= 2) {
+          SpirvType t;
+          t.kind = SpirvType::Kind::Float;
+          t.width = ops[1];
+          // SPV_KHR_bfloat16: OpTypeFloat id 16 BFloat16KHR(0)
+          t.is_bfloat16 = (ops[1] == 16 && nops >= 3 && ops[2] == 0);
+          types[ops[0]] = std::move(t);
+        }
+        break;
+      case kOpTypeVector:
+        if (nops >= 2) {
+          SpirvType t;
+          t.kind = SpirvType::Kind::Vector;
+          t.inner = ops[1];
+          types[ops[0]] = std::move(t);
+        }
+        break;
+      case kOpTypeMatrix:
+        if (nops >= 2) {
+          SpirvType t;
+          t.kind = SpirvType::Kind::Matrix;
+          t.inner = ops[1];
+          types[ops[0]] = std::move(t);
+        }
+        break;
+      case kOpTypeArray:
+      case kOpTypeRuntimeArray:
+        if (nops >= 2) {
+          SpirvType t;
+          t.kind = SpirvType::Kind::Array;
+          t.inner = ops[1];
+          types[ops[0]] = std::move(t);
+        }
+        break;
+      case kOpTypeStruct:
+        if (nops >= 1) {
+          SpirvType t;
+          t.kind = SpirvType::Kind::Struct;
+          t.members.assign(ops + 1, ops + nops);
+          types[ops[0]] = std::move(t);
+        }
+        break;
+      case kOpTypePointer:
+        if (nops >= 3) {
+          SpirvType t;
+          t.kind = SpirvType::Kind::Pointer;
+          t.storage_class = ops[1];
+          t.inner = ops[2];
+          types[ops[0]] = std::move(t);
+        }
+        break;
+      case kOpTypeCoopmat:
+        if (nops >= 6) {
+          SpirvType t;
+          t.kind = SpirvType::Kind::Coopmat;
+          t.cm_component = ops[1];
+          t.cm_scope = ops[2];
+          t.cm_rows = ops[3];
+          t.cm_cols = ops[4];
+          types[ops[0]] = std::move(t);
+        }
+        break;
+      case kOpConstant:
+        if (nops >= 2) {
+          value_types[ops[1]] = ops[0];
+          if (nops == 3) {
+            constants[ops[1]] = ops[2];
+          }
+        }
+        break;
+      case kOpConstantComposite:
+      case kOpConstantNull:
+      case kOpSpecConstant:
+      case kOpSpecConstantComposite:
+      case kOpUndef:
+        if (nops >= 2) {
+          value_types[ops[1]] = ops[0];
+        }
+        break;
+      case kOpFunction:
+        in_function = true;
+        break;
+      case kOpFunctionEnd:
+        in_function = false;
+        break;
+      case kOpVariable:
+        if (nops >= 3) {
+          value_types[ops[1]] = ops[0];
+          if (ops[2] == kStorageBuffer || ops[2] == kStorageUniform) {
+            buffer_vars.emplace_back(ops[0], ops[2]);
+          }
+        }
+        break;
+      default:
+        // Inside a function, every SSA-producing instruction begins with
+        // (ResultType, ResultId) where ResultType is an already-declared type.
+        if (in_function && op != kOpLine && op != kOpNoLine && nops >= 2 &&
+            types.count(ops[0]) != 0) {
+          value_types[ops[1]] = ops[0];
+        }
+        break;
+    }
+
+    // Memory-scope checks (VUID-RuntimeSpirv-vulkanMemoryModel-06265).
+    auto check_memory_scope = [&](uint32_t scope_id) {
+      const auto c = constants.find(scope_id);
+      if (c == constants.end() || c->second == kScopeDevice) {
+        facts.uses_device_memory_scope = true;
+      }
+    };
+    if (op == kOpMemoryBarrier && nops >= 2) {
+      check_memory_scope(ops[0]);
+    } else if (op == kOpControlBarrier && nops >= 3) {
+      check_memory_scope(ops[1]);
+    } else if (op == kOpAtomicStore && nops >= 4) {
+      check_memory_scope(ops[1]);
+    } else if (is_atomic_with_result(op) && nops >= 5) {
+      check_memory_scope(ops[3]);
+    }
+
+    // Subgroup extended operand width check (VUID-RuntimeSpirv-None-06275).
+    if (op == kOpGroupNonUniformAllEqual && nops >= 4) {
+      const auto vt = value_types.find(ops[3]);
+      if (vt == value_types.end() ||
+          is_subgroup_extended_type(vt->second, types)) {
+        facts.uses_subgroup_extended_types = true;
+      }
+    } else if (is_group_result_value_op(op) && nops >= 3) {
+      if (is_subgroup_extended_type(ops[0], types)) {
+        facts.uses_subgroup_extended_types = true;
+      }
+    }
+
+    // Cooperative-matrix MulAdd shape extraction
+    // (VUID-RuntimeSpirv-OpCooperativeMatrixMulAddKHR-10060).
+    if (op == kOpCoopmatMulAdd) {
+      bool resolved = false;
+      if (nops >= 5) {
+        const auto va = value_types.find(ops[2]);
+        const auto vb = value_types.find(ops[3]);
+        const auto vc = value_types.find(ops[4]);
+        const auto tr = types.find(ops[0]);
+        if (va != value_types.end() && vb != value_types.end() &&
+            vc != value_types.end() && tr != types.end()) {
+          const auto ta = types.find(va->second);
+          const auto tb = types.find(vb->second);
+          const auto tc = types.find(vc->second);
+          if (ta != types.end() && tb != types.end() && tc != types.end() &&
+              ta->second.kind == SpirvType::Kind::Coopmat &&
+              tb->second.kind == SpirvType::Kind::Coopmat &&
+              tc->second.kind == SpirvType::Kind::Coopmat &&
+              tr->second.kind == SpirvType::Kind::Coopmat) {
+            auto read_c = [&](uint32_t id, uint32_t& out) {
+              const auto it = constants.find(id);
+              if (it == constants.end()) {
+                return false;
+              }
+              out = it->second;
+              return true;
+            };
+            uint32_t am, ak, bk, bn, cm, cn, rm, rn;
+            uint32_t sa, sb, sc, sr;
+            if (read_c(ta->second.cm_rows, am) &&
+                read_c(ta->second.cm_cols, ak) &&
+                read_c(tb->second.cm_rows, bk) &&
+                read_c(tb->second.cm_cols, bn) &&
+                read_c(tc->second.cm_rows, cm) &&
+                read_c(tc->second.cm_cols, cn) &&
+                read_c(tr->second.cm_rows, rm) &&
+                read_c(tr->second.cm_cols, rn) &&
+                read_c(ta->second.cm_scope, sa) &&
+                read_c(tb->second.cm_scope, sb) &&
+                read_c(tc->second.cm_scope, sc) &&
+                read_c(tr->second.cm_scope, sr) &&
+                am == cm && cm == rm && ak == bk && bn == cn && cn == rn &&
+                sa == sb && sb == sc && sc == sr) {
+              const uint32_t mask = nops >= 6 ? ops[5] : 0u;
+              CoopmatShape shape{
+                  am,
+                  bn,
+                  ak,
+                  spirv_coopmat_component_type(
+                      ta->second.cm_component, (mask & 0x1u) != 0, types),
+                  spirv_coopmat_component_type(
+                      tb->second.cm_component, (mask & 0x2u) != 0, types),
+                  spirv_coopmat_component_type(
+                      tc->second.cm_component, (mask & 0x4u) != 0, types),
+                  spirv_coopmat_component_type(
+                      tr->second.cm_component, (mask & 0x8u) != 0, types),
+                  spirv_coopmat_scope(sa),
+                  (mask & 0x10u) != 0,
+              };
+              if (std::find(
+                      facts.cooperative_matrix_shapes.begin(),
+                      facts.cooperative_matrix_shapes.end(),
+                      shape) == facts.cooperative_matrix_shapes.end()) {
+                facts.cooperative_matrix_shapes.push_back(shape);
+              }
+              resolved = true;
+            }
+          }
+        }
+      }
+      if (!resolved) {
+        facts.has_unresolvable_coopmat = true;
+      }
+    }
+
+    at += count;
+  }
+
+  for (const auto& [ptr_type_id, storage] : buffer_vars) {
+    const auto it = types.find(ptr_type_id);
+    if (it == types.end() || it->second.kind != SpirvType::Kind::Pointer) {
+      continue;
+    }
+    const uint32_t pointee = it->second.inner;
+    if (storage == kStorageUniform &&
+        buffer_block_structs.count(pointee) == 0) {
+      continue;
+    }
+    std::unordered_set<uint32_t> visited;
+    scan_storage_buffer_widths(pointee, types, visited, facts);
+  }
+
+  facts.valid = true;
+  return facts;
+}
+
 std::string validate_dispatch(
     const M2vReflection& reflection,
     size_t binding_count,
     const std::array<uint32_t, 3>& threadgroup,
     bool cooperative_matrix_f32_8,
-    M2vDeviceFeatures features) {
-  if (reflection.uses_cooperative_matrix && !cooperative_matrix_f32_8) {
+    M2vDeviceFeatures features,
+    const M2vSpirvFacts* spirv) {
+  auto shape_is_known = [](const CoopmatShape& s) {
+    return s.a != CoopmatType::Other && s.b != CoopmatType::Other &&
+        s.c != CoopmatType::Other && s.result != CoopmatType::Other &&
+        s.scope != CoopmatScope::Other;
+  };
+  auto shape_advertised = [&](const CoopmatShape& want) {
+    if (!shape_is_known(want)) {
+      return false;
+    }
+    for (const auto& have : features.cooperative_matrix_shapes) {
+      if (have == want) {
+        return true;
+      }
+    }
+    if (features.cooperative_matrix_shapes.empty() &&
+        cooperative_matrix_f32_8) {
+      const CoopmatShape f32_8{
+          8,
+          8,
+          8,
+          CoopmatType::Float32,
+          CoopmatType::Float32,
+          CoopmatType::Float32,
+          CoopmatType::Float32,
+          CoopmatScope::Subgroup,
+          false};
+      if (want == f32_8) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (spirv != nullptr) {
+    if (!spirv->valid) {
+      return "the module SPIR-V binary could not be parsed for dispatch "
+             "validation";
+    }
+    if (spirv->has_unresolvable_coopmat) {
+      return "the module uses a cooperative-matrix multiply whose operand "
+             "types or dimensions could not be resolved "
+             "(VUID-RuntimeSpirv-OpCooperativeMatrixMulAddKHR-10060)";
+    }
+    for (const auto& shape : spirv->cooperative_matrix_shapes) {
+      if (!shape_advertised(shape)) {
+        return "the module uses cooperative matrix shape " +
+            format_coopmat_shape(shape) +
+            " which the device does not advertise "
+            "(VK_KHR_cooperative_matrix)";
+      }
+    }
+    if (reflection.uses_cooperative_matrix &&
+        spirv->cooperative_matrix_shapes.empty() && !cooperative_matrix_f32_8 &&
+        features.cooperative_matrix_shapes.empty()) {
+      return "the module uses cooperative matrix and the device advertises "
+             "no cooperative-matrix shape (VK_KHR_cooperative_matrix)";
+    }
+  } else if (reflection.uses_cooperative_matrix && !cooperative_matrix_f32_8) {
     return "the module uses cooperative matrix and the device advertises "
            "no f32 8x8x8 subgroup cooperative-matrix shape "
            "(VK_KHR_cooperative_matrix)";
@@ -841,13 +1390,46 @@ std::string validate_dispatch(
       {"Int64", &M2vDeviceFeatures::shader_int64, nullptr},
       {"Float16", &M2vDeviceFeatures::shader_float16, nullptr},
       {"Float64", &M2vDeviceFeatures::shader_float64, nullptr},
+      {"StorageBuffer8BitAccess",
+       &M2vDeviceFeatures::storage_buffer_8bit_access, nullptr},
       {"StorageBuffer16BitAccess",
        &M2vDeviceFeatures::storage_buffer_16bit_access, nullptr},
       {"VariablePointers", &M2vDeviceFeatures::variable_pointers, nullptr},
       {"VariablePointersStorageBuffer",
        &M2vDeviceFeatures::variable_pointers_storage_buffer, nullptr},
       {"VulkanMemoryModel", &M2vDeviceFeatures::vulkan_memory_model, nullptr},
+      {"VulkanMemoryModelDeviceScope",
+       &M2vDeviceFeatures::vulkan_memory_model,
+       &M2vDeviceFeatures::vulkan_memory_model_device_scope},
       {"CooperativeMatrixKHR", &M2vDeviceFeatures::cooperative_matrix, nullptr},
+      // Subgroup operations (#2763): each GroupNonUniform* capability maps
+      // onto its VkSubgroupFeatureFlagBits bit in supportedOperations and
+      // requires VK_SHADER_STAGE_COMPUTE_BIT in supportedStages
+      // (VUID-RuntimeSpirv-None-06343).
+      {"GroupNonUniform",
+       &M2vDeviceFeatures::subgroup_compute_stage,
+       &M2vDeviceFeatures::subgroup_basic},
+      {"GroupNonUniformVote",
+       &M2vDeviceFeatures::subgroup_compute_stage,
+       &M2vDeviceFeatures::subgroup_vote},
+      {"GroupNonUniformArithmetic",
+       &M2vDeviceFeatures::subgroup_compute_stage,
+       &M2vDeviceFeatures::subgroup_arithmetic},
+      {"GroupNonUniformBallot",
+       &M2vDeviceFeatures::subgroup_compute_stage,
+       &M2vDeviceFeatures::subgroup_ballot},
+      {"GroupNonUniformShuffle",
+       &M2vDeviceFeatures::subgroup_compute_stage,
+       &M2vDeviceFeatures::subgroup_shuffle},
+      {"GroupNonUniformShuffleRelative",
+       &M2vDeviceFeatures::subgroup_compute_stage,
+       &M2vDeviceFeatures::subgroup_shuffle_relative},
+      {"GroupNonUniformClustered",
+       &M2vDeviceFeatures::subgroup_compute_stage,
+       &M2vDeviceFeatures::subgroup_clustered},
+      {"GroupNonUniformQuad",
+       &M2vDeviceFeatures::subgroup_compute_stage,
+       &M2vDeviceFeatures::subgroup_quad},
       // Sparse texture operations. SparseResidency covers the
       // OpImageSparse* family, which needs the base sparseResidency feature
       // and shaderResourceResidency; the reflection does not name which op
@@ -864,10 +1446,13 @@ std::string validate_dispatch(
        &M2vDeviceFeatures::shader_buffer_int64_atomics,
        &M2vDeviceFeatures::shader_shared_int64_atomics},
   };
+  bool declares_vulkan_memory_model = false;
   for (const auto& capability : reflection.capabilities) {
-    if (capability == "Shader" ||
-        capability.rfind("GroupNonUniform", 0) == 0) {
-      continue;  // core compute capabilities; no device feature needed
+    if (capability == "VulkanMemoryModel") {
+      declares_vulkan_memory_model = true;
+    }
+    if (capability == "Shader") {
+      continue;  // core compute capability; no device feature needed
     }
     const CapabilityFeatureRow* row = nullptr;
     for (const auto& candidate : capability_features) {
@@ -885,6 +1470,32 @@ std::string validate_dispatch(
         (row->also != nullptr && !(features.*(row->also)))) {
       return "the module declares OpCapability " + capability +
           " but the device does not enable the matching feature";
+    }
+  }
+  if (spirv != nullptr) {
+    if (spirv->uses_storage_buffer_8bit &&
+        !features.storage_buffer_8bit_access) {
+      return "the module binds an 8-bit storage buffer "
+             "(VUID-RuntimeSpirv-storageBuffer8BitAccess-06328) but the "
+             "device does not enable storageBuffer8BitAccess";
+    }
+    if (spirv->uses_storage_buffer_16bit &&
+        !features.storage_buffer_16bit_access) {
+      return "the module binds a 16-bit storage buffer but the device does "
+             "not enable storageBuffer16BitAccess";
+    }
+    if (spirv->uses_device_memory_scope &&
+        (features.vulkan_memory_model || declares_vulkan_memory_model) &&
+        !features.vulkan_memory_model_device_scope) {
+      return "the module uses Device memory scope under VulkanMemoryModel "
+             "(VUID-RuntimeSpirv-vulkanMemoryModel-06265) but the device does "
+             "not enable vulkanMemoryModelDeviceScope";
+    }
+    if (spirv->uses_subgroup_extended_types &&
+        !features.shader_subgroup_extended_types) {
+      return "the module uses 8/16/64-bit integer or 16-bit float subgroup "
+             "operations (VUID-RuntimeSpirv-None-06275) but the device does "
+             "not enable shaderSubgroupExtendedTypes";
     }
   }
   if (reflection.args.empty()) {
@@ -1213,6 +1824,7 @@ M2vModule resolve_module(const std::string& msl, const std::string& entry_name) 
             ".spv is not SPIR-V");
       }
       module.reflection = parse_reflection(json_blob);
+      module.spirv_facts = inspect_spirv(module.spv);
       return module;
     }
   }
@@ -1282,6 +1894,7 @@ M2vModule resolve_module(const std::string& msl, const std::string& entry_name) 
           "m2v-compile produced a module that is not SPIR-V");
     }
     module.reflection = parse_reflection(json_blob);
+    module.spirv_facts = inspect_spirv(module.spv);
     return module;
   }
   if (run.exit_code == 3) {
