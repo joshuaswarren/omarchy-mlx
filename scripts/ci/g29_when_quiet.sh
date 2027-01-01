@@ -38,15 +38,19 @@ for h in /sys/class/hwmon/hwmon*; do [ -r \"\$h/name\" ] && grep -q macsmc \"\$h
 # shorter than the leg's ~10-minute witness window (leg 53011695129 died on
 # exactly that race). Dispatch only after QUIET_SAMPLES consecutive still
 # minutes; the leg's own THERMAL_QUIET witness remains the final truth.
-QUIET_SAMPLES=${QUIET_SAMPLES:-5}
-if [ -n "${WATCH_PID:-}" ]; then
-  [[ "$WATCH_PID" =~ ^[0-9]+$ ]] || { echo "WATCH_PID must be numeric: '$WATCH_PID'" >&2; exit 2; }
-fi
-echo "watching $HOST for a quiet window (pid: ${WATCH_PID:-auto-detect}, ${QUIET_SAMPLES} consecutive still minutes)"
-prev=""
-quiet_streak=0
-last_kind=""
-while :; do
+# The whole quiet gate lives in one function so the pytest suite can run it
+# against a stubbed sample(): every leg failure today came from watcher code
+# that nothing exercised until a hardware run.
+wait_for_quiet() {
+  QUIET_SAMPLES=${QUIET_SAMPLES:-5}
+  if [ -n "${WATCH_PID:-}" ]; then
+    [[ "$WATCH_PID" =~ ^[0-9]+$ ]] || { echo "WATCH_PID must be numeric: '$WATCH_PID'" >&2; return 2; }
+  fi
+  echo "watching $HOST for a quiet window (pid: ${WATCH_PID:-auto-detect}, ${QUIET_SAMPLES} consecutive still minutes)"
+  prev=""
+  quiet_streak=0
+  last_kind=""
+  while :; do
   read -r cur temp_milli <<<"$(sample | tr '\n' ' ' | awk '{print $1, $2}')"
   if [ "${cur:-}" = exited ]; then
     # The server is gone, but that is evidence too: it must hold for the
@@ -93,10 +97,20 @@ while :; do
       quiet_streak=0
       last_kind=""
     fi
+  else
+    # The first live sample after an absence (or at start) cannot extend any
+    # quiet evidence: a busy minute genuinely interrupts the stretch, and a
+    # still minute only starts counting from its first computed delta.
+    quiet_streak=0
+    last_kind=""
   fi
   prev=$cur
   sleep 60
-done
+  done
+}
+# Dispatch, leg, verification and landing: one call at the bottom so the
+# pytest suite can source the watcher functions without touching GitHub.
+run_pipeline() {
 echo "dispatching $WORKFLOW on main"
 gh workflow run "$WORKFLOW" --repo "$REPO" --ref main
 RUN_ID=$(gh run list --repo "$REPO" --workflow "$WORKFLOW" --limit 1 --json databaseId -q '.[0].databaseId')
@@ -213,3 +227,8 @@ printf '%s\n' "$SUMMARY" > "$ARTDIR/README-outcome-section.md"
   printf '%s\n' "$SUMMARY" | sed 's/^/    /'
 } >> "$NOTEBOOK"
 echo "G29-COMPLETE: receipt landed and merged; artifacts archived"
+}
+if [ "${G29_WATCHER_TEST:-}" != 1 ]; then
+  wait_for_quiet
+  run_pipeline
+fi
