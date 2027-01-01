@@ -149,6 +149,8 @@ def main():
     parser.add_argument("--prompt", default=None)
     parser.add_argument("--prompt-file", default=None)
     parser.add_argument("-o", "--output", required=True)
+    parser.add_argument("--vulkan-video", action="store_true",
+                        help="encode the MP4 via Apple Vulkan Video H.264 (requires FFmpeg h264_vulkan)")
     parser.add_argument("--width", type=int, default=864)
     parser.add_argument("--height", type=int, default=480)
     parser.add_argument("--frames", type=int, default=124)
@@ -181,6 +183,13 @@ def main():
     parser.add_argument("--text-rows", default=None,
                         help="load conditioning tensors saved by --dump-text-rows instead of running the text encoder")
     args = parser.parse_args()
+    if args.vulkan_video and (args.text_rows or not args.dump_text_rows):
+        from h3_vulkan_video import check_vulkan_video
+
+        try:
+            check_vulkan_video(args.width, args.height, h3.FPS)
+        except (RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
 
     root = h3.pipeline_root(args.model_dir)
     prompt = Path(args.prompt_file).read_text() if args.prompt_file else args.prompt
@@ -298,15 +307,27 @@ def main():
     started = time.perf_counter()
     frames, wave, rate = decode(args.model_dir, root, latents, h3.DiTConfig.from_checkpoint(args.model_dir),
                                 int8=not args.float_vae)
-    from minimax_h3_mlx.media import save_mp4
+    from minimax_h3_mlx.media import save_mp4, save_wav
+
+    if args.vulkan_video:
+        from h3_vulkan_video import encode_vulkan_mp4
 
     mux_started = time.perf_counter()
-    save_mp4(args.output, frames, h3.FPS, audio=wave, sample_rate=rate)
-    print(f"[tensorfold] mux {time.perf_counter() - mux_started:.2f}s", flush=True)
+    if args.vulkan_video:
+        audio_wav = Path(args.output).with_suffix(".wav")
+        save_wav(audio_wav, wave, rate)
+        encode_vulkan_mp4(args.output, np.ascontiguousarray(frames, dtype=np.uint8),
+                          h3.FPS, audio_wav)
+    else:
+        save_mp4(args.output, frames, h3.FPS, audio=wave, sample_rate=rate)
+    mux_seconds = time.perf_counter() - mux_started
+    print(f"[tensorfold] mux {mux_seconds:.2f}s", flush=True)
     decode_seconds = time.perf_counter() - started
     report = {"output": args.output, "rows": latents.packed.rows, "forwards": len(latents.step_seconds),
               "text_s": round(text_seconds, 1), "load_s": round(load_seconds, 1),
               "denoise_s": round(denoise_seconds, 1), "decode_s": round(decode_seconds, 1),
+              "video_encoder": "h264_vulkan" if args.vulkan_video else "libx264",
+              "mux_s": round(mux_seconds, 4),
               "per_forward_s": round(float(np.median(latents.step_seconds)), 2),
               "peak_gib": round(mx.get_peak_memory() / 2**30, 1)}
     print("[tensorfold] " + json.dumps(report), flush=True)
