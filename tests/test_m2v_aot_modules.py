@@ -65,24 +65,44 @@ CAPABILITIES = {
     61: "GroupNonUniform", 62: "GroupNonUniformVote",
     63: "GroupNonUniformArithmetic", 64: "GroupNonUniformBallot",
     65: "GroupNonUniformShuffle", 66: "GroupNonUniformShuffleRelative",
+    67: "GroupNonUniformClustered", 68: "GroupNonUniformQuad",
+    4433: "StorageBuffer16BitAccess",
     4441: "VariablePointersStorageBuffer", 4442: "VariablePointers",
-    5345: "VulkanMemoryModel", 6022: "CooperativeMatrixKHR",
+    4448: "StorageBuffer8BitAccess",
+    5345: "VulkanMemoryModel", 5346: "VulkanMemoryModelDeviceScope",
+    6022: "CooperativeMatrixKHR",
     6033: "AtomicFloat32AddEXT",
 }
-# The device features a module needs enabled for each capability it declares
-# (Vulkan specification, SPIR-V capabilities table). Subgroup operations are
-# device properties, not features, so they need none here.
+# The VkDeviceCreateInfo feature bits a module needs enabled in device.cpp for
+# each capability it declares (Vulkan specification, SPIR-V capabilities table).
+# GroupNonUniform* capabilities are gated by VkPhysicalDeviceSubgroupProperties
+# (supportedOperations + VK_SHADER_STAGE_COMPUTE_BIT in supportedStages) rather
+# than device-create feature bits, so validate_dispatch maps all eight onto
+# M2vDeviceFeatures subgroup fields while device.cpp has no enable assignment
+# for them; extended subgroup operand widths (8/16/64-bit int or 16-bit float)
+# additionally require shaderSubgroupExtendedTypes at dispatch.
 CAPABILITY_FEATURES = {
     "Shader": (),
     "Int8": ("shaderInt8",),
     "Int16": ("shaderInt16",),
     "Int64": ("shaderInt64",),
+    "StorageBuffer8BitAccess": ("storageBuffer8BitAccess",),
+    "StorageBuffer16BitAccess": ("storageBuffer16BitAccess",),
     "GroupNonUniform": (),
+    "GroupNonUniformVote": (),
     "GroupNonUniformArithmetic": (),
+    "GroupNonUniformBallot": (),
     "GroupNonUniformShuffle": (),
+    "GroupNonUniformShuffleRelative": (),
+    "GroupNonUniformClustered": (),
+    "GroupNonUniformQuad": (),
     "VariablePointersStorageBuffer": ("variablePointersStorageBuffer",),
     "VariablePointers": ("variablePointers",),
     "VulkanMemoryModel": ("vulkanMemoryModel",),
+    "VulkanMemoryModelDeviceScope": (
+        "vulkanMemoryModel",
+        "vulkanMemoryModelDeviceScope",
+    ),
     "CooperativeMatrixKHR": ("cooperativeMatrix",),
     # Sparse textures: VkPhysicalDeviceFeatures::sparseBinding (page binding)
     # has no OpCapability; CapabilityReport.sparse_binding reports that device
@@ -500,18 +520,31 @@ class ShippedModules(unittest.TestCase):
 
     def test_validate_dispatch_maps_every_capability_the_modules_declare(self):
         # The route-side half of the same contract (#2763): every capability a
-        # shipped record declares is either core (no device feature) or named in
-        # m2v_route.cpp's capability->feature map, so a module needing a feature
-        # the device lacks is refused instead of handed to the driver.
+        # shipped record declares is either Shader (no device requirement) or
+        # named in m2v_route.cpp's capability->feature map, including all
+        # GroupNonUniform* subgroup capabilities.
         source = (BACKEND / "m2v_route.cpp").read_text()
         mapped = set(re.findall(r'\{"(\w+)",\s*&M2vDeviceFeatures::', source))
         declared = {capability
                     for _, record, _ in self.shipped.values()
                     for capability in record.get("capabilities", [])}
-        core = {capability for capability in declared
-                if capability == "Shader" or capability.startswith("GroupNonUniform")}
+        core = {"Shader"}
         unmapped = declared - mapped - core
         self.assertEqual(unmapped, set(), unmapped)
+        # Pin the parity capabilities added for Metal parity (#2763).
+        for cap in (
+            "StorageBuffer8BitAccess",
+            "VulkanMemoryModelDeviceScope",
+            "GroupNonUniform",
+            "GroupNonUniformVote",
+            "GroupNonUniformArithmetic",
+            "GroupNonUniformBallot",
+            "GroupNonUniformShuffle",
+            "GroupNonUniformShuffleRelative",
+            "GroupNonUniformClustered",
+            "GroupNonUniformQuad",
+        ):
+            self.assertIn(cap, mapped, cap)
 
 
 class EachCheckFailsOnItsOwnDrift(unittest.TestCase):

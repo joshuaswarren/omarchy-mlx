@@ -5429,17 +5429,46 @@ void CustomKernel::eval_gpu(
       m2v_features.shader_int16 = m2v_caps.shader_int16;
       m2v_features.shader_int64 = m2v_caps.shader_int64;
       m2v_features.shader_float16 = m2v_caps.shader_float16;
+      m2v_features.storage_buffer_8bit_access =
+          m2v_caps.storage_buffer_8bit_access;
       m2v_features.storage_buffer_16bit_access =
           m2v_caps.storage_buffer_16bit_access;
       m2v_features.variable_pointers = m2v_caps.variable_pointers;
       m2v_features.variable_pointers_storage_buffer =
           m2v_caps.variable_pointers_storage_buffer;
       m2v_features.vulkan_memory_model = m2v_caps.vulkan_memory_model;
+      m2v_features.vulkan_memory_model_device_scope =
+          m2v_caps.vulkan_memory_model &&
+          m2v_caps.vulkan_memory_model_device_scope;
       m2v_features.cooperative_matrix =
           m2v_caps.cooperative_matrix_f32_8 || m2v_caps.cooperative_matrix_bf16 ||
           m2v_caps.cooperative_matrix_s8_16 ||
           m2v_caps.cooperative_matrix_s8_m8n16k32 ||
           !m2v_caps.cooperative_matrix_shapes.empty();
+      m2v_features.subgroup_compute_stage =
+          (m2v_caps.subgroup_supported_stages & VK_SHADER_STAGE_COMPUTE_BIT) !=
+          0;
+      m2v_features.subgroup_basic =
+          (m2v_caps.subgroup_operations & VK_SUBGROUP_FEATURE_BASIC_BIT) != 0;
+      m2v_features.subgroup_vote =
+          (m2v_caps.subgroup_operations & VK_SUBGROUP_FEATURE_VOTE_BIT) != 0;
+      m2v_features.subgroup_arithmetic =
+          (m2v_caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) !=
+          0;
+      m2v_features.subgroup_ballot =
+          (m2v_caps.subgroup_operations & VK_SUBGROUP_FEATURE_BALLOT_BIT) != 0;
+      m2v_features.subgroup_shuffle =
+          (m2v_caps.subgroup_operations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT) != 0;
+      m2v_features.subgroup_shuffle_relative =
+          (m2v_caps.subgroup_operations &
+           VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT) != 0;
+      m2v_features.subgroup_clustered =
+          (m2v_caps.subgroup_operations & VK_SUBGROUP_FEATURE_CLUSTERED_BIT) !=
+          0;
+      m2v_features.subgroup_quad =
+          (m2v_caps.subgroup_operations & VK_SUBGROUP_FEATURE_QUAD_BIT) != 0;
+      m2v_features.shader_subgroup_extended_types =
+          m2v_caps.shader_subgroup_extended_types;
       m2v_features.shader_buffer_float32_atomic_add =
           m2v_caps.shader_atomic_float_add;
       m2v_features.shader_shared_float32_atomic_add =
@@ -5448,6 +5477,8 @@ void CustomKernel::eval_gpu(
           m2v_caps.shader_buffer_int64_atomics;
       m2v_features.shader_shared_int64_atomics =
           m2v_caps.shader_shared_int64_atomics;
+      m2v_features.cooperative_matrix_shapes =
+          m2v_caps.cooperative_matrix_shapes;
       const std::string problem = m2v::validate_dispatch(
           module.reflection,
           bindings.size(),
@@ -5455,7 +5486,8 @@ void CustomKernel::eval_gpu(
            static_cast<uint32_t>(local_y),
            static_cast<uint32_t>(local_z)},
           m2v_caps.cooperative_matrix_f32_8,
-          m2v_features);
+          m2v_features,
+          &module.spirv_facts);
       if (!problem.empty()) {
         throw std::runtime_error(problem);
       }

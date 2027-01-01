@@ -527,6 +527,7 @@ CapabilityReport collect_capabilities(
   CapabilityReport caps;
   caps.subgroup_size = subgroup.subgroupSize;
   caps.subgroup_operations = subgroup.supportedOperations;
+  caps.subgroup_supported_stages = subgroup.supportedStages;
   const auto& props = props2.properties;
   const auto& limits = props.limits;
   caps.device_name = props.deviceName;
@@ -588,6 +589,8 @@ CapabilityReport collect_capabilities(
 
   caps.timeline_semaphore = f12.timelineSemaphore == VK_TRUE;
   caps.vulkan_memory_model = f12.vulkanMemoryModel == VK_TRUE;
+  caps.vulkan_memory_model_device_scope =
+      f12.vulkanMemoryModelDeviceScope == VK_TRUE;
   caps.shader_float16 = f12.shaderFloat16 == VK_TRUE;
   caps.shader_subgroup_extended_types =
       f12.shaderSubgroupExtendedTypes == VK_TRUE;
@@ -1799,8 +1802,14 @@ Device::Device(uint32_t physical_device_index) {
   enabled12.timelineSemaphore = VK_TRUE;
   // The coopmat16 shaders declare OpCapability VulkanMemoryModel; enable
   // the feature exactly where the hardware supports it so the generated
-  // module and the device feature chain agree.
+  // module and the device feature chain agree. Also enable Device scope
+  // when supported so Device-scope barriers under VulkanMemoryModel satisfy
+  // VUID-RuntimeSpirv-vulkanMemoryModel-06265 (#2763).
   enabled12.vulkanMemoryModel = hw.vulkan_memory_model ? VK_TRUE : VK_FALSE;
+  enabled12.vulkanMemoryModelDeviceScope =
+      (hw.vulkan_memory_model && hw.vulkan_memory_model_device_scope)
+          ? VK_TRUE
+          : VK_FALSE;
   enabled12.shaderFloat16 = hw.shader_float16 ? VK_TRUE : VK_FALSE;
   // subgroupShuffle on float16_t (FastAddRmsNormF16Sg's fold-defeat)
   // requires the extended-types feature; enable where advertised.

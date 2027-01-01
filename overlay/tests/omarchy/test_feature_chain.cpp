@@ -272,11 +272,15 @@ TEST_CASE("VkDeviceCreateInfo requests only the audited feature set") {
       (cap_f2.features.shaderInt16 ? 1 : 0) +
           (cap_f2.features.shaderInt64 ? 1 : 0) +
           (cap_f2.features.sparseBinding ? 1 : 0));
+  if (cap_f12.vulkanMemoryModelDeviceScope == VK_TRUE) {
+    CHECK(cap_f12.vulkanMemoryModel == VK_TRUE);
+  }
   CHECK(
       TRUE_FIELDS(
           cap_f12, samplerMirrorClampToEdge, subgroupBroadcastDynamicId) ==
       (cap_f12.timelineSemaphore ? 1 : 0) + (cap_f12.shaderFloat16 ? 1 : 0) +
           (cap_f12.shaderInt8 ? 1 : 0) + (cap_f12.vulkanMemoryModel ? 1 : 0) +
+          (cap_f12.vulkanMemoryModelDeviceScope ? 1 : 0) +
           (cap_f12.shaderSubgroupExtendedTypes ? 1 : 0) +
           (cap_f12.storageBuffer8BitAccess ? 1 : 0) +
           (cap_f12.shaderBufferInt64Atomics ? 1 : 0) +

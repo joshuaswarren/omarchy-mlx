@@ -487,6 +487,387 @@ TEST_CASE("dispatch validation") {
     CHECK(
         validate_dispatch(reflection, 2, {256, 1, 1}, false, features).empty());
   }
+  SUBCASE("VulkanMemoryModelDeviceScope needs memory model and device scope") {
+    using mlx::core::omarchy::m2v::M2vDeviceFeatures;
+    auto doc = std::string(storage_only);
+    doc.replace(
+        doc.find("\"name\": \"k\","), 12,
+        "\"name\": \"k\", \"capabilities\": [\"VulkanMemoryModel\", "
+        "\"VulkanMemoryModelDeviceScope\"],");
+    const auto reflection = parse_reflection(doc);
+    CHECK(validate_dispatch(reflection, 2, {256, 1, 1}, false)
+              .find("VulkanMemoryModel") != std::string::npos);
+    M2vDeviceFeatures features;
+    features.vulkan_memory_model = true;
+    CHECK(validate_dispatch(reflection, 2, {256, 1, 1}, false, features)
+              .find("VulkanMemoryModelDeviceScope") != std::string::npos);
+    features.vulkan_memory_model_device_scope = true;
+    CHECK(
+        validate_dispatch(reflection, 2, {256, 1, 1}, false, features).empty());
+  }
+  SUBCASE("GroupNonUniform capabilities need compute stage and op bit") {
+    using mlx::core::omarchy::m2v::M2vDeviceFeatures;
+    const std::pair<const char*, bool M2vDeviceFeatures::*> cases[] = {
+        {"GroupNonUniform", &M2vDeviceFeatures::subgroup_basic},
+        {"GroupNonUniformVote", &M2vDeviceFeatures::subgroup_vote},
+        {"GroupNonUniformArithmetic", &M2vDeviceFeatures::subgroup_arithmetic},
+        {"GroupNonUniformBallot", &M2vDeviceFeatures::subgroup_ballot},
+        {"GroupNonUniformShuffle", &M2vDeviceFeatures::subgroup_shuffle},
+        {"GroupNonUniformShuffleRelative",
+         &M2vDeviceFeatures::subgroup_shuffle_relative},
+        {"GroupNonUniformClustered", &M2vDeviceFeatures::subgroup_clustered},
+        {"GroupNonUniformQuad", &M2vDeviceFeatures::subgroup_quad},
+    };
+    for (const auto& [cap, member] : cases) {
+      auto doc = std::string(storage_only);
+      doc.replace(
+          doc.find("\"name\": \"k\","), 12,
+          std::string("\"name\": \"k\", \"capabilities\": [\"") + cap +
+              "\"],");
+      const auto reflection = parse_reflection(doc);
+      // Neither compute stage nor op bit: refused.
+      CHECK(validate_dispatch(reflection, 2, {256, 1, 1}, false).find(cap) !=
+            std::string::npos);
+      // Op bit without compute stage: refused (VUID-RuntimeSpirv-None-06343).
+      M2vDeviceFeatures features;
+      features.*member = true;
+      CHECK_FALSE(
+          validate_dispatch(reflection, 2, {256, 1, 1}, false, features)
+              .empty());
+      // Compute stage without op bit: refused.
+      features.*member = false;
+      features.subgroup_compute_stage = true;
+      CHECK_FALSE(
+          validate_dispatch(reflection, 2, {256, 1, 1}, false, features)
+              .empty());
+      // Both: admitted.
+      features.*member = true;
+      CHECK(validate_dispatch(reflection, 2, {256, 1, 1}, false, features)
+                .empty());
+    }
+  }
+  SUBCASE("StorageBuffer8BitAccess capability needs storageBuffer8BitAccess") {
+    using mlx::core::omarchy::m2v::M2vDeviceFeatures;
+    auto doc = std::string(storage_only);
+    doc.replace(
+        doc.find("\"name\": \"k\","), 12,
+        "\"name\": \"k\", \"capabilities\": [\"StorageBuffer8BitAccess\"],");
+    const auto reflection = parse_reflection(doc);
+    CHECK(validate_dispatch(reflection, 2, {256, 1, 1}, false)
+              .find("StorageBuffer8BitAccess") != std::string::npos);
+    M2vDeviceFeatures features;
+    features.storage_buffer_8bit_access = true;
+    CHECK(
+        validate_dispatch(reflection, 2, {256, 1, 1}, false, features).empty());
+  }
+}
+
+namespace {
+
+std::vector<uint32_t> spv_header() {
+  return {0x07230203u, 0x00010500u, 0u, 100u, 0u};
+}
+
+void spv_emit(
+    std::vector<uint32_t>& words,
+    uint16_t op,
+    std::initializer_list<uint32_t> ops) {
+  words.push_back(
+      (static_cast<uint32_t>(ops.size() + 1) << 16) | static_cast<uint32_t>(op));
+  words.insert(words.end(), ops.begin(), ops.end());
+}
+
+} // namespace
+
+TEST_CASE("SPIR-V inspection and instruction-level dispatch validation") {
+  using mlx::core::omarchy::CoopmatScope;
+  using mlx::core::omarchy::CoopmatShape;
+  using mlx::core::omarchy::CoopmatType;
+  using mlx::core::omarchy::m2v::inspect_spirv;
+  using mlx::core::omarchy::m2v::M2vDeviceFeatures;
+  using mlx::core::omarchy::m2v::parse_reflection;
+  using mlx::core::omarchy::m2v::validate_dispatch;
+
+  const auto base_reflection = parse_reflection(R"json({
+    "name": "k",
+    "capabilities": ["Shader"],
+    "uses_cooperative_matrix": false,
+    "workgroup_size_spec_constant_ids": [0, 1, 2],
+    "push_constant_regions": {},
+    "kernel": {"name": "k", "workgroup_size": null, "args": [
+      {"ordinal": 0, "kind": "storage_buffer", "set": 0, "binding": 0}]}})json");
+
+  SUBCASE("malformed or truncated SPIR-V fails closed") {
+    const auto bad_short = inspect_spirv({0x07230203u, 0u, 0u});
+    CHECK_FALSE(bad_short.valid);
+    CHECK_FALSE(
+        validate_dispatch(
+            base_reflection, 1, {64, 1, 1}, false, {}, &bad_short)
+            .empty());
+    auto bad_len = spv_header();
+    bad_len.push_back((10u << 16) | 17u);  // claims 10 words, only 1 present
+    const auto truncated = inspect_spirv(bad_len);
+    CHECK_FALSE(truncated.valid);
+    CHECK_FALSE(
+        validate_dispatch(
+            base_reflection, 1, {64, 1, 1}, false, {}, &truncated)
+            .empty());
+  }
+
+  SUBCASE("8-bit and 16-bit storage buffers require their access features") {
+    // StorageBuffer variable containing RuntimeArray of int8.
+    auto spv8 = spv_header();
+    spv_emit(spv8, 21, {1, 8, 0});       // %1 = OpTypeInt 8 0
+    spv_emit(spv8, 29, {2, 1});          // %2 = OpTypeRuntimeArray %1
+    spv_emit(spv8, 30, {3, 2});          // %3 = OpTypeStruct %2
+    spv_emit(spv8, 32, {4, 12, 3});      // %4 = OpTypePointer StorageBuffer %3
+    spv_emit(spv8, 59, {4, 5, 12});      // %5 = OpVariable %4 StorageBuffer
+    const auto facts8 = inspect_spirv(spv8);
+    REQUIRE(facts8.valid);
+    CHECK(facts8.uses_storage_buffer_8bit);
+    CHECK_FALSE(facts8.uses_storage_buffer_16bit);
+
+    // Int8 capability alone is not enough when storageBuffer8BitAccess is off.
+    M2vDeviceFeatures features;
+    features.shader_int8 = true;
+    const std::string reason = validate_dispatch(
+        base_reflection, 1, {64, 1, 1}, false, features, &facts8);
+    CHECK(reason.find("storageBuffer8BitAccess") != std::string::npos);
+    features.storage_buffer_8bit_access = true;
+    CHECK(validate_dispatch(
+              base_reflection, 1, {64, 1, 1}, false, features, &facts8)
+              .empty());
+
+    // Uniform + BufferBlock struct containing float16.
+    auto spv16 = spv_header();
+    spv_emit(spv16, 71, {3, 3});          // OpDecorate %3 BufferBlock
+    spv_emit(spv16, 22, {1, 16});         // %1 = OpTypeFloat 16
+    spv_emit(spv16, 29, {2, 1});          // %2 = OpTypeRuntimeArray %1
+    spv_emit(spv16, 30, {3, 2});          // %3 = OpTypeStruct %2
+    spv_emit(spv16, 32, {4, 2, 3});       // %4 = OpTypePointer Uniform %3
+    spv_emit(spv16, 59, {4, 5, 2});       // %5 = OpVariable %4 Uniform
+    const auto facts16 = inspect_spirv(spv16);
+    REQUIRE(facts16.valid);
+    CHECK_FALSE(facts16.uses_storage_buffer_8bit);
+    CHECK(facts16.uses_storage_buffer_16bit);
+    CHECK(validate_dispatch(
+              base_reflection, 1, {64, 1, 1}, false, {}, &facts16)
+              .find("storageBuffer16BitAccess") != std::string::npos);
+    M2vDeviceFeatures f16;
+    f16.storage_buffer_16bit_access = true;
+    CHECK(validate_dispatch(
+              base_reflection, 1, {64, 1, 1}, false, f16, &facts16)
+              .empty());
+  }
+
+  SUBCASE("Device memory scope under VulkanMemoryModel needs device scope") {
+    auto spv_dev = spv_header();
+    spv_emit(spv_dev, 21, {1, 32, 0});       // %1 = uint32
+    spv_emit(spv_dev, 43, {1, 2, 1});        // %2 = Scope::Device (1)
+    spv_emit(spv_dev, 43, {1, 3, 0x48});     // %3 = AcquireRelease | Uniform
+    spv_emit(spv_dev, 54, {1, 4, 0, 1});     // OpFunction
+    spv_emit(spv_dev, 225, {2, 3});          // OpMemoryBarrier %2 %3
+    spv_emit(spv_dev, 56, {});               // OpFunctionEnd
+    const auto facts_dev = inspect_spirv(spv_dev);
+    REQUIRE(facts_dev.valid);
+    CHECK(facts_dev.uses_device_memory_scope);
+
+    // vulkanMemoryModel enabled without vulkanMemoryModelDeviceScope -> refuse.
+    M2vDeviceFeatures features;
+    features.vulkan_memory_model = true;
+    const std::string reason = validate_dispatch(
+        base_reflection, 1, {64, 1, 1}, false, features, &facts_dev);
+    CHECK(reason.find("vulkanMemoryModelDeviceScope") != std::string::npos);
+    features.vulkan_memory_model_device_scope = true;
+    CHECK(validate_dispatch(
+              base_reflection, 1, {64, 1, 1}, false, features, &facts_dev)
+              .empty());
+
+    // Workgroup memory scope does not need vulkanMemoryModelDeviceScope.
+    auto spv_wg = spv_header();
+    spv_emit(spv_wg, 21, {1, 32, 0});
+    spv_emit(spv_wg, 43, {1, 2, 2});         // %2 = Scope::Workgroup (2)
+    spv_emit(spv_wg, 43, {1, 3, 0x108});
+    spv_emit(spv_wg, 54, {1, 4, 0, 1});
+    spv_emit(spv_wg, 224, {2, 2, 3});        // OpControlBarrier wg, wg
+    spv_emit(spv_wg, 56, {});
+    const auto facts_wg = inspect_spirv(spv_wg);
+    REQUIRE(facts_wg.valid);
+    CHECK_FALSE(facts_wg.uses_device_memory_scope);
+    features.vulkan_memory_model_device_scope = false;
+    CHECK(validate_dispatch(
+              base_reflection, 1, {64, 1, 1}, false, features, &facts_wg)
+              .empty());
+  }
+
+  SUBCASE("extended subgroup operand widths need shaderSubgroupExtendedTypes") {
+    // OpGroupNonUniformIAdd on int16 -> extended type.
+    auto spv_i16 = spv_header();
+    spv_emit(spv_i16, 21, {1, 16, 0});       // %1 = int16
+    spv_emit(spv_i16, 21, {2, 32, 0});       // %2 = uint32
+    spv_emit(spv_i16, 43, {2, 3, 3});        // %3 = Scope::Subgroup
+    spv_emit(spv_i16, 43, {1, 4, 1});        // %4 = int16(1)
+    spv_emit(spv_i16, 54, {2, 5, 0, 2});
+    spv_emit(spv_i16, 349, {1, 6, 3, 0, 4}); // OpGroupNonUniformIAdd %1
+    spv_emit(spv_i16, 56, {});
+    const auto facts_i16 = inspect_spirv(spv_i16);
+    REQUIRE(facts_i16.valid);
+    CHECK(facts_i16.uses_subgroup_extended_types);
+    CHECK(validate_dispatch(
+              base_reflection, 1, {64, 1, 1}, false, {}, &facts_i16)
+              .find("shaderSubgroupExtendedTypes") != std::string::npos);
+    M2vDeviceFeatures ext;
+    ext.shader_subgroup_extended_types = true;
+    CHECK(validate_dispatch(
+              base_reflection, 1, {64, 1, 1}, false, ext, &facts_i16)
+              .empty());
+
+    // OpGroupNonUniformAllEqual on float16 value -> extended type.
+    auto spv_ae = spv_header();
+    spv_emit(spv_ae, 20, {1});               // %1 = bool
+    spv_emit(spv_ae, 22, {2, 16});           // %2 = float16
+    spv_emit(spv_ae, 21, {3, 32, 0});        // %3 = uint32
+    spv_emit(spv_ae, 43, {3, 4, 3});         // %4 = Scope::Subgroup
+    spv_emit(spv_ae, 46, {2, 5});            // %5 = OpConstantNull %2 (f16)
+    spv_emit(spv_ae, 54, {3, 6, 0, 3});
+    spv_emit(spv_ae, 336, {1, 7, 4, 5});     // OpGroupNonUniformAllEqual %5
+    spv_emit(spv_ae, 56, {});
+    const auto facts_ae = inspect_spirv(spv_ae);
+    REQUIRE(facts_ae.valid);
+    CHECK(facts_ae.uses_subgroup_extended_types);
+
+    // OpGroupNonUniformFAdd on float32 -> NOT extended type.
+    auto spv_f32 = spv_header();
+    spv_emit(spv_f32, 22, {1, 32});          // %1 = float32
+    spv_emit(spv_f32, 21, {2, 32, 0});       // %2 = uint32
+    spv_emit(spv_f32, 43, {2, 3, 3});        // %3 = Scope::Subgroup
+    spv_emit(spv_f32, 46, {1, 4});           // %4 = float32(0)
+    spv_emit(spv_f32, 54, {2, 5, 0, 2});
+    spv_emit(spv_f32, 350, {1, 6, 3, 0, 4}); // OpGroupNonUniformFAdd %1
+    spv_emit(spv_f32, 56, {});
+    const auto facts_f32 = inspect_spirv(spv_f32);
+    REQUIRE(facts_f32.valid);
+    CHECK_FALSE(facts_f32.uses_subgroup_extended_types);
+    CHECK(validate_dispatch(
+              base_reflection, 1, {64, 1, 1}, false, {}, &facts_f32)
+              .empty());
+  }
+
+  SUBCASE("cooperative-matrix MulAdd shapes match advertised device shapes") {
+    auto build_coop_spv = [](uint16_t ab_op,
+                             uint32_t ab_width,
+                             bool ab_bf16,
+                             uint32_t m,
+                             uint32_t n,
+                             uint32_t k,
+                             uint32_t mask) {
+      auto spv = spv_header();
+      spv_emit(spv, 21, {1, 32, 0});            // %1 = uint32
+      if (ab_op == 22 && ab_bf16) {
+        spv_emit(spv, 22, {2, ab_width, 0});    // %2 = bfloat16
+      } else if (ab_op == 22) {
+        spv_emit(spv, 22, {2, ab_width});       // %2 = float
+      } else {
+        spv_emit(spv, 21, {2, ab_width, 0});    // %2 = int
+      }
+      spv_emit(spv, 22, {3, 32});               // %3 = float32 accum
+      spv_emit(spv, 43, {1, 10, 3});            // %10 = Scope::Subgroup
+      spv_emit(spv, 43, {1, 11, m});            // %11 = M
+      spv_emit(spv, 43, {1, 12, n});            // %12 = N
+      spv_emit(spv, 43, {1, 13, k});            // %13 = K
+      spv_emit(spv, 43, {1, 14, 0});            // %14 = MatrixA
+      spv_emit(spv, 43, {1, 15, 1});            // %15 = MatrixB
+      spv_emit(spv, 43, {1, 16, 2});            // %16 = MatrixAccumulator
+      spv_emit(spv, 4456, {20, 2, 10, 11, 13, 14});  // A: MxK
+      spv_emit(spv, 4456, {21, 2, 10, 13, 12, 15});  // B: KxN
+      spv_emit(spv, 4456, {22, 3, 10, 11, 12, 16});  // C/R: MxN f32
+      spv_emit(spv, 46, {20, 30});              // %30 = null A
+      spv_emit(spv, 46, {21, 31});              // %31 = null B
+      spv_emit(spv, 46, {22, 32});              // %32 = null C
+      spv_emit(spv, 54, {1, 40, 0, 1});
+      if (mask == 0) {
+        spv_emit(spv, 4459, {22, 41, 30, 31, 32});
+      } else {
+        spv_emit(spv, 4459, {22, 41, 30, 31, 32, mask});
+      }
+      spv_emit(spv, 56, {});
+      return spv;
+    };
+
+    const auto coop_reflection = parse_reflection(R"json({
+      "name": "k",
+      "capabilities": ["Shader", "CooperativeMatrixKHR"],
+      "uses_cooperative_matrix": true,
+      "workgroup_size_spec_constant_ids": [0, 1, 2],
+      "push_constant_regions": {},
+      "kernel": {"name": "k", "workgroup_size": null, "args": [
+        {"ordinal": 0, "kind": "storage_buffer", "set": 0, "binding": 0}]}})json");
+
+    const CoopmatShape f32_8{
+        8, 8, 8, CoopmatType::Float32, CoopmatType::Float32,
+        CoopmatType::Float32, CoopmatType::Float32, CoopmatScope::Subgroup,
+        false};
+    const CoopmatShape f16_8{
+        8, 8, 8, CoopmatType::Float16, CoopmatType::Float16,
+        CoopmatType::Float32, CoopmatType::Float32, CoopmatScope::Subgroup,
+        false};
+    const CoopmatShape bf16_16{
+        16, 16, 16, CoopmatType::BFloat16, CoopmatType::BFloat16,
+        CoopmatType::Float32, CoopmatType::Float32, CoopmatScope::Subgroup,
+        false};
+
+    // f16 8x8x8 -> f32 module: refused on an f32-only device even when
+    // cooperative_matrix_f32_8 is true; admitted on an f16-only device even
+    // when cooperative_matrix_f32_8 is false.
+    const auto f16_facts = inspect_spirv(build_coop_spv(22, 16, false, 8, 8, 8, 0));
+    REQUIRE(f16_facts.valid);
+    REQUIRE(f16_facts.cooperative_matrix_shapes.size() == 1);
+    CHECK(f16_facts.cooperative_matrix_shapes[0] == f16_8);
+
+    M2vDeviceFeatures f32_only;
+    f32_only.cooperative_matrix = true;
+    f32_only.cooperative_matrix_shapes = {f32_8};
+    CHECK(validate_dispatch(
+              coop_reflection, 1, {64, 1, 1}, true, f32_only, &f16_facts)
+              .find("8x8x8 f16xf16+f32->f32") != std::string::npos);
+
+    M2vDeviceFeatures f16_only;
+    f16_only.cooperative_matrix = true;
+    f16_only.cooperative_matrix_shapes = {f16_8};
+    CHECK(validate_dispatch(
+              coop_reflection, 1, {64, 1, 1}, false, f16_only, &f16_facts)
+              .empty());
+
+    // bf16 16x16x16 -> f32 module matches bf16_16 only.
+    const auto bf16_facts =
+        inspect_spirv(build_coop_spv(22, 16, true, 16, 16, 16, 0));
+    REQUIRE(bf16_facts.valid);
+    REQUIRE(bf16_facts.cooperative_matrix_shapes.size() == 1);
+    CHECK(bf16_facts.cooperative_matrix_shapes[0] == bf16_16);
+    CHECK_FALSE(validate_dispatch(
+                    coop_reflection, 1, {64, 1, 1}, false, f16_only, &bf16_facts)
+                    .empty());
+    M2vDeviceFeatures bf16_dev;
+    bf16_dev.cooperative_matrix = true;
+    bf16_dev.cooperative_matrix_shapes = {bf16_16};
+    CHECK(validate_dispatch(
+              coop_reflection, 1, {64, 1, 1}, false, bf16_dev, &bf16_facts)
+              .empty());
+
+    // Unsupported component type (unsigned int8 -> Other) never aliases onto
+    // an Other entry in the device's advertised shapes.
+    const auto u8_facts =
+        inspect_spirv(build_coop_spv(21, 8, false, 16, 16, 16, 0));
+    REQUIRE(u8_facts.valid);
+    REQUIRE(u8_facts.cooperative_matrix_shapes.size() == 1);
+    CHECK(u8_facts.cooperative_matrix_shapes[0].a == CoopmatType::Other);
+    M2vDeviceFeatures other_dev;
+    other_dev.cooperative_matrix = true;
+    other_dev.cooperative_matrix_shapes = {u8_facts.cooperative_matrix_shapes[0]};
+    CHECK_FALSE(validate_dispatch(
+                    coop_reflection, 1, {64, 1, 1}, false, other_dev, &u8_facts)
+                    .empty());
+  }
 }
 
 TEST_CASE("push constants a module reads") {
