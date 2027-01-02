@@ -17,8 +17,6 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 
 from pair_memory_common import (
     call,
@@ -119,19 +117,7 @@ def kill_all():
             pass
 
 
-def call(method, path, body=None, runtime=None):
-    rt = json.load(open(runtime))
-    base = f"http://127.0.0.1:{rt['port']}"
-    headers = {"Cookie": rt["cookie"], "X-Assistant-CSRF": rt["csrf"],
-               "Origin": base, "Content-Type": "application/json"}
-    req = urllib.request.Request(base + path,
-                                 data=None if body is None else json.dumps(body).encode(),
-                                 method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=300) as response:
-        return json.loads(response.read().decode())
-
-
-def heartbeat_loop(cid, turn, runtime, stop, gaps):
+def heartbeat_loop(cid, turn, runtime_path, stop, gaps):
     while not stop.wait(5):
         started = time.monotonic()
         try:
@@ -142,10 +128,10 @@ def heartbeat_loop(cid, turn, runtime, stop, gaps):
         gaps.append(time.monotonic() - started)
 
 
-def wait_turn(cid, turn, runtime, timeout_s=600):
+def wait_turn(cid, turn, runtime_path, timeout_s=600):
     stop, gaps = threading.Event(), []
     beat = threading.Thread(target=heartbeat_loop,
-                            args=(cid, turn, runtime, stop, gaps), daemon=True)
+                            args=(cid, turn, runtime_path, stop, gaps), daemon=True)
     beat.start()
     deadline = time.monotonic() + timeout_s
     message = None
@@ -189,7 +175,7 @@ def main():
 
     # Poll setup (raises on timeout).
     wait_for_setup(pair, pair.runtime, do_setup)
-    print(f"setup complete", flush=True)
+    print("setup complete", flush=True)
 
     chat_port = find_chat_port(args.home, args.pair)
     print(f"chat port: {chat_port}", flush=True)
