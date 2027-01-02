@@ -46,7 +46,7 @@ ROUTE_16 = """if (rb_enabled && out.dtype() == bfloat16 &&
         !coopmat_disabled && q4_g64_transpose &&
         x.ndim() >= 2 && x.shape(-2) > 1 &&
         omarchy::env_str("MLX_OMARCHY_NO_COOPMAT16") == nullptr) {"""
-SHADERS = {"tile": "qmm_coopmat", "q236": "qmm_coopmat_q236"}
+SHADERS = {"tile": "qmm_coopmat", "q236": "qmm_coopmat_q236", "v4": "cast_vec"}
 
 
 def pieces():
@@ -185,6 +185,34 @@ def traits(ran):
         defines = {"TILE_ROWS": "32", "STEP_K_VAL": "16", "QBITS": "4", "QGROUP": "64", **flags[targets[kernel]][1]}
         out |= {f"{name}={value}" for name, value in defines.items()}
     return out
+
+
+def test_cast_vec4_matches_the_scalar_cast_on_cpu(shipped):
+    """cast_vec.comp runs on the CPU against the scalar cast: the widen is a pure bit shift, so every
+    element geometry and bit pattern must give 0-ULP identical words and clean write tracking. Covers
+    aligned and ragged heads (offsets of 0, 1, 4, 5 and crossed pairs), counts below 4, a ragged tail,
+    a range past one workgroup, NaN, the infinities, a denormal, both zeros and the largest magnitude.
+    """
+    cases = [
+        f"cast {lhs} {out} {n} {kind}"
+        for lhs, out in ((0, 0), (4, 4), (0, 4), (4, 0), (1, 0), (0, 1), (5, 3), (1, 1))
+        for n in (0, 1, 2, 3, 4, 5, 7, 8, 255, 259, 1031)
+        for kind in ("rand", "specials")
+    ]
+    wrong, _ = problems(shipped, cases)
+    assert wrong == []
+
+
+def test_prefill_widen_runs_the_vec4_cast_under_its_env(shipped):
+    """Under MLX_OMARCHY_CAST_V4=1 the route's bf16->f32 widen dispatches CastBF16F32V4; a ragged x
+    offset and an aligned one both keep every output bit exact."""
+    cases = [
+        case("G14C", shape, starts=(x_start, 3, 1, 5, 4)) + " MLX_OMARCHY_CAST_V4=1"
+        for x_start in (2, 4)
+        for shape in ((17, 33, 128, 1, 1), (33, 65, 64, 2, 0), (129, 256, 64, 1, 1))
+    ]
+    wrong, _ = problems(shipped, cases)
+    assert wrong == []
 
 
 def test_each_chip_gets_exact_outputs_from_its_default_tiles(shipped):

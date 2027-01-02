@@ -56,6 +56,7 @@
 #include "cast_bool_f16.h"
 #include "cast_bool_bf16.h"
 #include "cast_bf16_f32.h"
+#include "cast_bf16_f32_v4.h"
 #include "cast_f16_f32.h"
 #include "cast_f16_bf16.h"
 #include "cast_f32_bf16.h"
@@ -2794,6 +2795,8 @@ ShaderBytes shader_bytes(ComputeKernel kernel) {
       return {cast_f32_f16, cast_f32_f16_size};
     case ComputeKernel::CastBF16F32:
       return {cast_bf16_f32, cast_bf16_f32_size};
+    case ComputeKernel::CastBF16F32V4:
+      return {cast_bf16_f32_v4, cast_bf16_f32_v4_size};
     case ComputeKernel::CastF32BF16:
       return {cast_f32_bf16, cast_f32_bf16_size};
     case ComputeKernel::CastBF16F16:

@@ -26,9 +26,6 @@ struct bfloat16_t {
 struct bf16vec4 {
   bfloat16_t x, y, z, w;
 };
-struct uvec2 {
-  uint x, y;
-};
 struct u16vec2 {
   uint16_t x, y;
 };

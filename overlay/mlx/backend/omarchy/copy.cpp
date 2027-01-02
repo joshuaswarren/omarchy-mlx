@@ -936,7 +936,9 @@ void copy_gpu_inplace(
     } else if (in.dtype() == float32 && out.dtype() == float16) {
       kernel = omarchy::ComputeKernel::CastF32F16;
     } else if (in.dtype() == bfloat16 && out.dtype() == float32) {
-      kernel = omarchy::ComputeKernel::CastBF16F32;
+      kernel = omarchy::cast_bf16_f32_v4_default_part()
+          ? omarchy::ComputeKernel::CastBF16F32V4
+          : omarchy::ComputeKernel::CastBF16F32;
     } else if (in.dtype() == float32 && out.dtype() == bfloat16) {
       kernel = omarchy::ComputeKernel::CastF32BF16;
     } else if (in.dtype() == bfloat16 && out.dtype() == float16) {

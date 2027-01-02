@@ -1,0 +1,76 @@
+#version 460
+
+// CAST_VEC4 bf16 -> f32 twin of cast.comp's SOURCE_BF16/f32 path:
+// each thread widens four packed bf16 words per iteration (one uvec2
+// load, two shift/mask pairs, one vec4 store) instead of four scalar
+// u16 loads + f32 stores. Element order is preserved exactly (word
+// lane i maps to output element 4*t+i) and the widening is a pure bit
+// shift, so results are 0-ULP bit-identical to the scalar kernel.
+// A ragged head (lhs/output element offset not a multiple of 4) falls
+// back to the scalar loop; a ragged tail (count % 4) is finished by
+// invocation 0. Aliased u16/uvec2 and f32/vec4 views of the same
+// bindings follow the fast_norm_apple.comp pattern.
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Input {
+  uint16_t values[];
+} input_data;
+layout(set = 0, binding = 0, std430) readonly buffer InputV {
+  uvec2 vec[];
+} input_vec;
+layout(set = 0, binding = 2, std430) writeonly buffer Output {
+  float values[];
+} output_data;
+layout(set = 0, binding = 2, std430) writeonly buffer OutputV {
+  vec4 vec[];
+} output_vec;
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+} params;
+
+void main() {
+  const uint count = params.count;
+  if (((params.lhs_offset | params.output_offset) & 3u) == 0u) {
+    const uint quads = count >> 2u;
+    const uint sq = params.lhs_offset >> 2u;
+    const uint dq = params.output_offset >> 2u;
+    const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    for (uint q = gl_GlobalInvocationID.x; q < quads; q += stride) {
+      const uvec2 w = input_vec.vec[sq + q];
+      output_vec.vec[dq + q] = vec4(
+          uintBitsToFloat(w.x << 16u),
+          uintBitsToFloat(w.x & 0xffff0000u),
+          uintBitsToFloat(w.y << 16u),
+          uintBitsToFloat(w.y & 0xffff0000u));
+    }
+    if (gl_GlobalInvocationID.x == 0u) {
+      for (uint i = quads << 2u; i < count; ++i) {
+        output_data.values[params.output_offset + i] =
+            uintBitsToFloat(uint(input_data.values[params.lhs_offset + i]) << 16u);
+      }
+    }
+  } else {
+    uint index = gl_GlobalInvocationID.x;
+    const uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+    while (index < count) {
+      output_data.values[params.output_offset + index] =
+          uintBitsToFloat(uint(input_data.values[params.lhs_offset + index]) << 16u);
+      if (count - index <= stride) {
+        break;
+      }
+      index += stride;
+    }
+  }
+}

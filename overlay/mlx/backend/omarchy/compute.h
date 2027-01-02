@@ -3458,6 +3458,11 @@ enum class ComputeKernel : uint16_t {
   // Appended before Count so earlier ComputeKernel ids stay stable.
   GatherQmmTileAffineCoopmat8BF16AsF16,
   GatherQmmTileAffineCoopmat8ExpBF16AsF16,
+  // A-b probe twin of CastBF16F32 (cast_vec.comp): widens four packed
+  // bf16 words per iteration via one uvec2 load + one vec4 store,
+  // 0-ULP bit-identical; selected only under MLX_OMARCHY_CAST_V4=1.
+  // Appended before Count so earlier ComputeKernel ids stay stable.
+  CastBF16F32V4,
   Count,
 };
 
