@@ -1977,7 +1977,13 @@ def _topk(a, k, dim=-1, largest=True, sorted=True):
     dim = (dim if dim is not None else -1) % a.ndim
     perm = [i for i in range(a.ndim) if i != dim] + [dim]
     at = mx.transpose(a, axes=perm)
-    idx = mx.argsort(-at if largest else at, axis=-1)[..., :k].astype(mx.int32)
+    if at.dtype.size > 4:
+        # inputs wider than 32 bits have no argsort kernel in the
+        # omarchy backend; same CPU-stream guard _searchsorted makes
+        with mx.stream(mx.cpu):
+            idx = mx.argsort(-at if largest else at, axis=-1)[..., :k].astype(mx.int32)
+    else:
+        idx = mx.argsort(-at if largest else at, axis=-1)[..., :k].astype(mx.int32)
     vals = mx.take_along_axis(at, idx, axis=-1)
     inv = [perm.index(i) for i in range(a.ndim)]
     return (mx.transpose(vals, axes=inv), mx.transpose(idx, axes=inv).astype(mx.int64))
@@ -3338,7 +3344,7 @@ def _fractional_max_pool2d(a, kernel_size, output_size, random_samples):
 
 
 def _max_unpool(a, indices, output_size, stride=None, padding=None):
-    v, idx = _mx(a), _mx(indices).astype(mx.int64)
+    v, idx = _mx(a), _mx(indices).astype(mx.int32)
     n, c = v.shape[0], v.shape[1]
     osz = tuple(int(s) for s in output_size)
     if len(osz) == v.ndim:
@@ -4180,8 +4186,13 @@ def _segment_reduce(data, reduce, lengths=None, indices=None, offsets=None,
 
 def _lexsort_cols(flat):
     order = mx.arange(flat.shape[0])
-    for k in range(flat.shape[1] - 1, -1, -1):
-        order = mx.take(order, mx.argsort(mx.take(flat[:, k], order)).astype(mx.int32))
+    if flat.dtype.size > 4:
+        with mx.stream(mx.cpu):
+            for k in range(flat.shape[1] - 1, -1, -1):
+                order = mx.take(order, mx.argsort(mx.take(flat[:, k], order)).astype(mx.int32))
+    else:
+        for k in range(flat.shape[1] - 1, -1, -1):
+            order = mx.take(order, mx.argsort(mx.take(flat[:, k], order)).astype(mx.int32))
     return order
 
 
@@ -4514,7 +4525,11 @@ def _median_dim(a, dim, keepdim=False):
     # torch takes the LOWER middle element and reports its source index
     a = _mx(a)
     n = a.shape[dim]
-    idx = mx.argsort(a, axis=dim).astype(mx.int32)
+    if a.dtype.size > 4:
+        with mx.stream(mx.cpu):
+            idx = mx.argsort(a, axis=dim).astype(mx.int32)
+    else:
+        idx = mx.argsort(a, axis=dim).astype(mx.int32)
     k = (n - 1) // 2
     sl = [slice(None)] * a.ndim
     sl[dim] = slice(k, k + 1)
@@ -4548,7 +4563,11 @@ def _nanmedian(a, dim=None, keepdim=False):
         return s[(cnt - 1) // 2]
     n = a.shape[dim]
     fin = mx.where(mx.isnan(a), mx.array(float("inf"), a.dtype), a)
-    idx = mx.argsort(fin, axis=dim).astype(mx.int32)
+    if fin.dtype.size > 4:
+        with mx.stream(mx.cpu):
+            idx = mx.argsort(fin, axis=dim).astype(mx.int32)
+    else:
+        idx = mx.argsort(fin, axis=dim).astype(mx.int32)
     vals = mx.take_along_axis(fin, idx, axis=dim)
     cnt = mx.sum(~mx.isnan(a), axis=dim, keepdims=True)
     k = mx.maximum((cnt - 1) // 2, 0)
@@ -5651,7 +5670,7 @@ def _repeat_interleave(*args, dim=None, output_size=None):
     total = int(output_size) if output_size is not None else int(mx.sum(repeats))
     cums = mx.cumsum(repeats)
     idx = mx.sum(mx.arange(total)[None, :] >= cums[:, None], axis=0)
-    return mx.take(a, idx, axis=dim)
+    return mx.take(a, idx.astype(mx.int32), axis=dim)
 
 def _roll(a, shifts, dims=None):
     # aten.roll spells the flatten form dims=[] (its schema default);
@@ -6999,7 +7018,7 @@ def _index_reduce(self, dim, index, src, reduce, include_self=True):
     # along dim. Same flat-position scatter machinery as scatter_reduce;
     # include_self=False keeps untouched positions at self and starts
     # touched ones from the identity (sum/prod needs the dup-count mask).
-    t, idx, s = _mx(self), _mx(index).astype(mx.int64), _mx(src)
+    t, idx, s = _mx(self), _mx(index).astype(mx.int32), _mx(src)
     d = dim % t.ndim
     tm = mx.moveaxis(t, d, -1)
     sm = mx.moveaxis(s, d, -1)

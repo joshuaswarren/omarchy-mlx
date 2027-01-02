@@ -7176,6 +7176,61 @@ def test_tensordot_vander_corrcoef_cov():
     print("test_tensordot_vander_corrcoef_cov PASS")
 
 
+def test_i64_gather_index_sites():
+    # Q-72 follow-up: index arrays that arrive int64 must reach the i32
+    # index kernels as int32. _max_unpool/_index_reduce cast the incoming
+    # index to int32 so every derived `lin` stays int32 for .at/argsort;
+    # topk/median/unique_dim take the _searchsorted CPU-stream guard on
+    # sort inputs wider than 32 bits.
+    mx = mlx_vulkan.mx
+
+    # max_unpool: torch hands int64 indices; the lowered sort/scatter
+    # indices must stay int32.
+    v = torch.tensor([[[[5.0]]]])
+    out = mlx_vulkan._max_unpool(v, torch.tensor([[[[2]]]]), (2, 2))
+    ref = torch.nn.functional.max_unpool2d(v, torch.tensor([[[[2]]]]),
+                                         kernel_size=2, stride=2)
+    assert np.array_equal(np.array(out), ref.numpy()), (out, ref)
+
+    # index_reduce with an int64 index tensor (torch's own index dtype).
+    xi = torch.tensor([[10, 20, 30], [40, 50, 60]], dtype=torch.int64)
+    si = torch.tensor([[1, 2, 3], [4, 5, 6]], dtype=torch.int64)
+    out = mlx_vulkan._index_reduce(xi, 0, torch.tensor([0, 0],
+                                   dtype=torch.int64), si, "mean", True)
+    ref = xi.index_reduce(0, torch.tensor([0, 0]), si, "mean",
+                          include_self=True)
+    assert np.array_equal(np.array(out), ref.numpy()), (out, ref)
+
+    # repeat_interleave with an int64 repeats tensor.
+    x = torch.tensor([10.0, 20.0, 30.0])
+    out = mlx_vulkan._repeat_interleave(
+        x, torch.tensor([2, 0, 1], dtype=torch.int64))
+    ref = torch.repeat_interleave(x, torch.tensor([2, 0, 1]))
+    assert np.array_equal(np.array(out), ref.numpy()), (out, ref)
+
+    # >32-bit argsort inputs take the CPU-stream guard.
+    x64 = torch.tensor([[5, 1], [3, 4]], dtype=torch.int64)
+    vals, idxs = mlx_vulkan._topk(x64, 1, dim=1)
+    tv, ti = torch.topk(x64, 1, dim=1)
+    assert np.array_equal(np.array(vals), tv.numpy()), (vals, tv)
+    assert np.array_equal(np.array(idxs), ti.numpy()), (idxs, ti)
+
+    mv, mi = mlx_vulkan._median_dim(x64, 1)
+    rv, ri = torch.median(x64, dim=1)
+    assert np.array_equal(np.array(mv), rv.numpy()), (mv, rv)
+    assert np.array_equal(np.array(mi), ri.numpy()), (mi, ri)
+
+    uv, uinv, ucnt = mlx_vulkan._unique_dim(
+        x64, 0, return_inverse=True, return_counts=True)
+    ruv, ruinv, rucnt = torch.unique(x64, dim=0, return_inverse=True,
+                                     return_counts=True)
+    assert np.array_equal(np.array(uv), ruv.numpy()), (uv, ruv)
+    assert np.array_equal(np.array(uinv), ruinv.numpy()), (uinv, ruinv)
+    assert np.array_equal(np.array(ucnt), rucnt.numpy()), (ucnt, rucnt)
+
+    print("test_i64_gather_index_sites PASS")
+
+
 if __name__ == "__main__":
     # Every module-level test_* runs: a fixed call list already let
     # test_nan_family_policy_deferrals rot uncalled (and double-listed
