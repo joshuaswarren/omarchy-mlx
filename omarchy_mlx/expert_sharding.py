@@ -31,6 +31,7 @@ _DTYPES = {
     "F16": np.float16,
     "F32": np.float32,
     "U32": np.uint32,
+    "U8": np.uint8,
     "I64": np.int64,
 }
 _NGRAM = re.compile(
