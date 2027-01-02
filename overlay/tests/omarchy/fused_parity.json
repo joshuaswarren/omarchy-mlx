@@ -11,6 +11,14 @@
       "case": "float32 -> bfloat16 GPU stores round to nearest even",
       "kernels": ["CastF32BF16", "CastIntW4W2"]
     },
+    "gdp-packed-decode": {
+      "binary": "omarchy_gdn_maskless_correctness_tests",
+      "case": "packed delta product decode is bit-exact with row-by-row decode",
+      "kernels": [
+        "GatedDeltaProductK64BF16",
+        "GatedDeltaProductBF16"
+      ]
+    },
     "swiglu-bf16": {
       "binary": "omarchy_fused_chain_tests",
       "case": "eager bf16 swiglu is bit-exact and one dispatch",
