@@ -1,0 +1,36 @@
+name: Verification harness
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+  schedule:
+    - cron: "37 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'schedule' && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+jobs:
+  verify-harness:
+    name: 13-gate planted-fault and float64 KL checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Run all 13 planted-fault verification gates
+        run: python3 -m tools.verify selftest
+      - name: Verify float64 KL divergence math and tolerances
+        run: python3 -m tools.verify kl-eval --self-check
+      - name: Run verification harness unit and negative-control tests
+        run: python3 -m unittest discover -s tests -p "test_verify_harness.py" -v
