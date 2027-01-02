@@ -1,0 +1,66 @@
+name: M5 Max bandwidth (G04)
+
+on:
+  pull_request:
+    paths: &g04-paths
+      - 'tools/vkbw/**'
+      - 'tests/test_m5_bandwidth.py'
+      - 'tests/test_g04_gate.py'
+      - 'receipts/2026-12-27-m5-max-memory-bandwidth/**'
+      - '.github/workflows/m5-bandwidth.yml'
+  push:
+    branches: [main]
+    paths: *g04-paths
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Hosted half: prove the archived receipt is internally consistent
+  # (SHA256SUMS, median recomputation, spec math) before any hardware run.
+  receipt-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Re-derive the archived receipt from its own CSVs
+        run: python3 tools/vkbw/g04_gate.py validate receipts/2026-12-27-m5-max-memory-bandwidth
+      - name: Harness and gate tests
+        run: |
+          pip install -r requirements-dev.txt
+          python3 -m pytest -q tests/test_m5_bandwidth.py tests/test_g04_gate.py
+
+  # Never check out pull request code on a physical runner. Dispatch from
+  # reviewed main on an isolated M5 Max with an idle desktop.
+  hardware:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'joshuaswarren/omarchy-mlx'
+    needs: receipt-gate
+    runs-on: [self-hosted, Linux, ARM64, m5-max]
+    concurrency: m5-bandwidth-hardware
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Run the streaming bandwidth sweep and write the G04 receipt
+        run: |
+          python3 tools/vkbw/m5_bandwidth.py --runs 5 \
+            --out-dir "$RUNNER_TEMP/g04" \
+            --json "$RUNNER_TEMP/g04/result.json"
+      - name: Assert within 5% of the archived G04 receipt, log GB/s vs spec
+        run: |
+          python3 tools/vkbw/g04_gate.py assert "$RUNNER_TEMP/g04/result.json" \
+            --ref receipts/2026-12-27-m5-max-memory-bandwidth/result.json \
+            --tol-pct 5
+      - name: Upload the G04 evidence receipt
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: g04-m5-bandwidth-${{ github.run_id }}-${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/g04/result.json
+            ${{ runner.temp }}/g04/m5-bandwidth-run*.csv
