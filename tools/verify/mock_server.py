@@ -84,15 +84,12 @@ class Mock:
         prefill_tps=2500.0,
         supports_vision: bool = True,
         ignore_image_content: bool = False,
-        omit_cached_tokens: bool = False,
         port=0,
     ):
         if fault not in (None, *FAULTS):
             raise ValueError(f"unknown fault {fault}: choose from {', '.join(FAULTS)}")
         self.name, self.fault, self.cache_words, self.context = name, fault, cache_words, context
-        self.supports_vision = supports_vision
-        self.ignore_image_content = ignore_image_content
-        self.omit_cached_tokens = omit_cached_tokens
+        self.supports_vision, self.ignore_image_content = supports_vision, ignore_image_content
         if fault in ("readiness", "cold_warm"):
             self.cache_words = 0
         self.delay, self.together_s, self.chunk_delay, self.prefill_tps, self.port = (
@@ -367,9 +364,7 @@ def _handler(mock: Mock):
             mock._ctx.cached = cached
             out = mock.reply(body, prompt, together)
             mock.keep(words + tuple(out["text"].split()))
-            usage = {"prompt_tokens": len(words), "completion_tokens": out["tokens"], "total_tokens": len(words) + out["tokens"]}
-            if not mock.omit_cached_tokens:
-                usage["prompt_tokens_details"] = {"cached_tokens": cached}
+            usage = {"prompt_tokens": len(words), "completion_tokens": out["tokens"], "total_tokens": len(words) + out["tokens"], "prompt_tokens_details": {"cached_tokens": cached}}
             drafts = body.get("draft", True)
             runtime = {"token_sha": out["sha256"][:12], "token_sha256": out["sha256"]}
             spec = {"accepted": out["tokens"] // 2 if drafts else 0, "drafted": out["tokens"] - 1 if drafts else 0}

@@ -222,6 +222,10 @@ def evaluate_kl_doc(
     min_tokens: int = 1,
 ) -> GateResult:
     """Judge a float64 KL JSON report against documented max mean and max peak KL tolerances."""
+    mean_limit = _finite_nonneg(max_mean_kl)
+    peak_limit = _finite_nonneg(max_peak_kl)
+    if mean_limit is None or peak_limit is None:
+        return GateResult("kl_eval", False, f"invalid KL tolerances: max_mean_kl={max_mean_kl!r}, max_peak_kl={max_peak_kl!r}")
     if not isinstance(doc, dict):
         return GateResult("kl_eval", False, "KL evaluator did not return a JSON object")
     mean_kl = _finite_nonneg(doc.get("mean_kl"))
@@ -235,10 +239,10 @@ def evaluate_kl_doc(
             problems.append(f"tokens_compared={tokens} < {min_tokens}")
     elif tokens is not None and (type(tokens) is not int or tokens < 0):
         problems.append(f"tokens_compared={tokens} must be a non-negative integer")
-    if mean_kl > max_mean_kl:
-        problems.append(f"mean_kl {mean_kl:.5f} > {max_mean_kl:.5f}")
-    if peak_kl > max_peak_kl:
-        problems.append(f"peak_kl {peak_kl:.5f} > {max_peak_kl:.5f}")
+    if mean_kl > mean_limit:
+        problems.append(f"mean_kl {mean_kl:.5f} > {mean_limit:.5f}")
+    if peak_kl > peak_limit:
+        problems.append(f"peak_kl {peak_kl:.5f} > {peak_limit:.5f}")
     metrics = {
         "mean_kl": round(mean_kl, 6),
         "peak_kl": round(peak_kl, 6),
@@ -246,7 +250,7 @@ def evaluate_kl_doc(
         **({"top1_match_rate": doc["top1_match_rate"]} if isinstance(doc.get("top1_match_rate"), (int, float)) else {}),
         **({"backend": doc["backend"]} if isinstance(doc.get("backend"), str) else {}),
     }
-    base = f"mean_kl={mean_kl:.5f} (<= {max_mean_kl:.5f}), peak_kl={peak_kl:.5f} (<= {max_peak_kl:.5f})"
+    base = f"mean_kl={mean_kl:.5f} (<= {mean_limit:.5f}), peak_kl={peak_kl:.5f} (<= {peak_limit:.5f})"
     if type(tokens) is int:
         base += f", tokens={tokens}"
     line = base + ("; " + "; ".join(problems) if problems else "")
@@ -259,6 +263,10 @@ def enforce_kl_tolerances(
     max_peak_kl: float = DEFAULT_MAX_PEAK_KL,
 ) -> list[str]:
     """Fail-closed check across every gate result: any KL metric outside tolerance is a violation."""
+    mean_limit = _finite_nonneg(max_mean_kl)
+    peak_limit = _finite_nonneg(max_peak_kl)
+    if mean_limit is None or peak_limit is None:
+        return [f"invalid KL tolerances: max_mean_kl={max_mean_kl!r}, max_peak_kl={max_peak_kl!r}"]
     violations: list[str] = []
     for res in gate_results:
         if res.skipped or not isinstance(res.metrics, dict):
@@ -270,12 +278,12 @@ def enforce_kl_tolerances(
         bad: list[str] = []
         if has_mean:
             mean_kl = _finite_nonneg(res.metrics["mean_kl"])
-            if mean_kl is None or mean_kl > max_mean_kl:
-                bad.append(f"mean_kl={res.metrics['mean_kl']} > {max_mean_kl:.5f}")
+            if mean_kl is None or mean_kl > mean_limit:
+                bad.append(f"mean_kl={res.metrics['mean_kl']} > {mean_limit:.5f}")
         if has_peak:
             peak_kl = _finite_nonneg(res.metrics["peak_kl"])
-            if peak_kl is None or peak_kl > max_peak_kl:
-                bad.append(f"peak_kl={res.metrics['peak_kl']} > {max_peak_kl:.5f}")
+            if peak_kl is None or peak_kl > peak_limit:
+                bad.append(f"peak_kl={res.metrics['peak_kl']} > {peak_limit:.5f}")
         if bad:
             violations.append(f"{res.gate}: " + "; ".join(bad))
     return violations
@@ -378,4 +386,9 @@ def self_check() -> list[str]:
         problems.append("mean_kl above tolerance stayed green")
     if evaluate_kl_doc({"mean_kl": 0.01, "peak_kl": DEFAULT_MAX_PEAK_KL + 1e-6, "tokens_compared": 16}).passed:
         problems.append("peak_kl above tolerance stayed green")
+    for bad_lim in (math.nan, math.inf, -0.01, True):
+        if evaluate_kl_doc({"mean_kl": 0.0, "peak_kl": 0.0, "tokens_compared": 16}, max_mean_kl=bad_lim).passed:
+            problems.append(f"invalid max_mean_kl={bad_lim!r} stayed green")
+        if evaluate_kl_doc({"mean_kl": 0.0, "peak_kl": 0.0, "tokens_compared": 16}, max_peak_kl=bad_lim).passed:
+            problems.append(f"invalid max_peak_kl={bad_lim!r} stayed green")
     return problems

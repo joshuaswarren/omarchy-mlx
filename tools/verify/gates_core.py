@@ -231,7 +231,9 @@ def nondeterminism(client: Client, table: dict, n: int = 8) -> GateResult:
             bad.append(f"{mode}: {got.count(None)} of {n} replies carry no hash")
         elif len(set(got)) > 1:
             bad.append(f"{mode}: {len(set(got))} different outputs over {n} copies")
-    if peak is not None and peak < 2:
+    if peak is None:
+        bad.append("GET /v1/load did not report concurrency telemetry, so overlap is unproven")
+    elif peak < 2:
         bad.append(f"GET /v1/load never showed two requests open (peak {peak}), so nothing ran concurrently")
     seen = "load not reported" if peak is None else f"up to {peak} open at once"
     line = f"{2 * n} copies of {name} ({seen}); " + ("; ".join(bad) if bad else "one output per mode")

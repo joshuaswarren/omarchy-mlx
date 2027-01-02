@@ -10,6 +10,7 @@ import shlex
 import sys
 import tempfile
 import unittest
+from unittest import mock as umock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -82,6 +83,11 @@ class Float64KlTests(unittest.TestCase):
             {"mean_kl": 0.0, "peak_kl": 0.0, "tokens_compared": True},
         ):
             self.assertFalse(kl_eval.evaluate_kl_doc(bad, min_tokens=16).passed)
+        for bad_lim in (math.nan, math.inf, -0.01, True):
+            self.assertFalse(kl_eval.evaluate_kl_doc(at_bar, max_mean_kl=bad_lim).passed)
+            self.assertFalse(kl_eval.evaluate_kl_doc(at_bar, max_peak_kl=bad_lim).passed)
+            self.assertTrue(kl_eval.enforce_kl_tolerances([gates_core.GateResult("kl_eval", True, "ok", metrics={"mean_kl": 0.0})], max_mean_kl=bad_lim))
+            self.assertTrue(kl_eval.enforce_kl_tolerances([gates_core.GateResult("kl_eval", True, "ok", metrics={"peak_kl": 0.0})], max_peak_kl=bad_lim))
         self.assertTrue(kl_eval.evaluate_kl_doc({"mean_kl": 0.0, "peak_kl": 0.0}, min_tokens=0).passed)
 
     def test_kl_eval_command_and_trace_files_fail_closed_outside_tolerance(self):
@@ -242,46 +248,90 @@ class ThirteenGateHarnessTests(unittest.TestCase):
             self.assertFalse(res.passed, "stale image KV reuse must fail closed")
 
     def test_image_prefix_cache_rejects_missing_cache_evidence_and_identical_image_answers(self):
-        # Fast blind-vision server omitting cached_tokens and returning identical replies for red/blue images (e.g. canned stub).
-        with Mock(
-            name="blind-no-cache",
-            supports_vision=True,
-            ignore_image_content=True,
-            omit_cached_tokens=True,
-            cache_words=0,
-            delay=0.0,
-            chunk_delay=0.0,
-            prefill_tps=0.0,
-        ) as m:
-            res = gates_served.image_prefix_cache_gate(m.url, model=m.name, mock=False)
+        # Deterministic real-server (mock=False) stubs with fixed ttft_s eliminate OS scheduling jitter.
+        def _stub_reply(content: str, *, cached_tokens=None, prompt_tokens: int = 12, ttft_s: float = 0.005):
+            return {
+                "ok": True,
+                "status": 200,
+                "content": content,
+                "prompt_tokens": prompt_tokens,
+                "cached_tokens": cached_tokens,
+                "ttft_s": ttft_s,
+                "decode_tps": 100.0,
+            }
+
+        # 1. Fast blind-vision server omitting cached_tokens and returning identical replies for red/blue images.
+        with umock.patch.object(gates_served, "http_get", return_value=(404, "")), umock.patch.object(
+            gates_served, "chat_request", side_effect=[_stub_reply("Red, blue, and yellow.") for _ in range(6)]
+        ):
+            res = gates_served.image_prefix_cache_gate("http://stub", model="stub", mock=False)
             self.assertFalse(res.passed, f"blind no-cache vision server must fail: {res.line}")
             self.assertIn("identical or empty answers", res.line)
             self.assertIn("no TTFT speedup, cached_tokens, or /metrics prefix-cache evidence", res.line)
 
-        # Server with distinct image answers, fast TTFT (<0.02s), zero cache metrics, and omitted cached_tokens must still fail closed.
-        with Mock(
-            name="distinct-no-cache",
-            supports_vision=True,
-            ignore_image_content=False,
-            omit_cached_tokens=True,
-            cache_words=0,
-            delay=0.0,
-            chunk_delay=0.0,
-            prefill_tps=0.0,
-        ) as m:
-            res = gates_served.image_prefix_cache_gate(m.url, model=m.name, mock=False)
-            self.assertFalse(res.passed, f"server with no cache evidence must fail: {res.line}")
+        # 2. Distinct image answers with fast TTFT (<0.02s), omitted cached_tokens, and only prefix_cache_misses_total increasing must fail.
+        metrics_seq = [
+            (200, "omarchy_mlx:prefix_cache_misses_total 1\nomarchy_mlx:prefix_cache_evictions_total 0\n"),
+            (200, "omarchy_mlx:prefix_cache_misses_total 5\nomarchy_mlx:prefix_cache_evictions_total 2\n"),
+        ]
+        replies_distinct = [
+            _stub_reply("ack"),
+            _stub_reply("ok"),
+            _stub_reply("red"),
+            _stub_reply("ok"),
+            _stub_reply("blue"),
+            _stub_reply("ok"),
+        ]
+        with umock.patch.object(gates_served, "http_get", side_effect=metrics_seq), umock.patch.object(
+            gates_served, "chat_request", side_effect=replies_distinct
+        ):
+            res = gates_served.image_prefix_cache_gate("http://stub", model="stub", mock=False)
+            self.assertFalse(res.passed, f"cache-miss metrics must not satisfy prefix-cache evidence: {res.line}")
             self.assertIn("no TTFT speedup, cached_tokens, or /metrics prefix-cache evidence", res.line)
+
+        # 3. cached_tokens=0 with prompt_tokens=0 must fail closed instead of bypassing the ratio guard.
+        zero_cache_replies = [
+            _stub_reply("ack", cached_tokens=0, prompt_tokens=0),
+            _stub_reply("ok", cached_tokens=0, prompt_tokens=0),
+            _stub_reply("red", cached_tokens=0, prompt_tokens=0),
+            _stub_reply("ok", cached_tokens=0, prompt_tokens=0),
+            _stub_reply("blue", cached_tokens=0, prompt_tokens=0),
+            _stub_reply("ok", cached_tokens=0, prompt_tokens=0),
+        ]
+        with umock.patch.object(gates_served, "http_get", return_value=(404, "")), umock.patch.object(
+            gates_served, "chat_request", side_effect=zero_cache_replies
+        ):
+            res = gates_served.image_prefix_cache_gate("http://stub", model="stub", mock=False)
+            self.assertFalse(res.passed, f"zero cached_tokens with prompt_tokens=0 must fail closed: {res.line}")
+            self.assertIn("cached_tokens=0", res.line)
+
+    def test_nondeterminism_fails_closed_without_load_telemetry(self):
+        class _NoLoadClient:
+            def together(self, calls, stream=False):
+                return [client.Reply(200, sha="a" * 12, tokens=16, text="ok") for _ in calls], None
+
+        res = gates_core.nondeterminism(_NoLoadClient(), gates_core.sample_table(), n=4)
+        self.assertFalse(res.passed, f"nondeterminism must fail when /v1/load telemetry is missing: {res.line}")
+        self.assertIn("concurrency telemetry", res.line)
 
     def test_mock_timing_gates_use_deterministic_cache_signals_while_real_servers_enforce_ttft(self):
         # With prefill_tps=0.0, cold and warm sleep identically; mock=True must still pass on deterministic cached_tokens.
-        with Mock(name="jitter-mock", delay=0.025, chunk_delay=0.0, prefill_tps=0.0) as m:
+        with Mock(name="jitter-mock", delay=0.005, chunk_delay=0.0, prefill_tps=0.0) as m:
             for gate_fn in (gates_served.readiness_gate, gates_served.image_prefix_cache_gate, gates_served.cold_warm_gate):
                 res = gate_fn(m.url, model=m.name, mock=True)
                 self.assertTrue(res.passed, f"{res.gate} should not flake on wall-clock jitter in mock mode: {res.line}")
-            # On real-server mode (mock=False), identical cold/warm TTFT >= 0.02s must still be rejected.
-            real_cw = gates_served.cold_warm_gate(m.url, model=m.name, mock=False)
-            self.assertFalse(real_cw.passed, "real-server cold_warm must fail when warm TTFT is not faster than cold")
+
+        # On real-server mode (mock=False), inject deterministic ttft_s so wall-clock jitter cannot affect the threshold check.
+        slow_warm = [
+            {"ok": True, "status": 200, "content": "cold", "prompt_tokens": 200, "cached_tokens": 0, "ttft_s": 0.100, "decode_tps": 80.0},
+            {"ok": True, "status": 200, "content": "warm1", "prompt_tokens": 220, "cached_tokens": 180, "ttft_s": 0.095, "decode_tps": 80.0},
+            {"ok": True, "status": 200, "content": "warm2", "prompt_tokens": 220, "cached_tokens": 180, "ttft_s": 0.095, "decode_tps": 80.0},
+        ]
+        with umock.patch.object(gates_served, "http_get", return_value=(200, '{"status":"ok"}')), umock.patch.object(
+            gates_served, "chat_request", side_effect=slow_warm
+        ):
+            real_cw = gates_served.cold_warm_gate("http://stub", model="stub", mock=False)
+            self.assertFalse(real_cw.passed, "real-server cold_warm must fail when warm TTFT > 0.65x cold")
             self.assertIn("TTFT", real_cw.line)
 
         # Planted faults on readiness, image_prefix_cache, and cold_warm must still fail deterministically with prefill_tps=0.0.
