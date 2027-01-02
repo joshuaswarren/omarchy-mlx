@@ -73,7 +73,10 @@ IDs to the peer and restores pick order before MLX-LM weights the outputs.
 
 By default both expert partitions stay resident. `--page-peer` reads only
 the peer's selected rows per layer. Qwen4-Exp's sharded n-gram embeddings
-also read individual rows. The receipt distinguishes assigned weights from
+also read individual rows. The converted `mistral_large5` checkpoints
+(NemoChonk) run the same split on the projected latent width: the peer
+bank is `switch_mlp.w1`, tanh-clamped squared ReLU, `switch_mlp.w2`, and
+dense FFN blocks keep no expert rows. The receipt distinguishes assigned weights from
 resident expert bytes and peak paged payload. Its decode interval includes
 I/O, communication and synchronization, excluding prefill, the first token
 and warmup. Both GPUs must execute routed experts during the timed interval.

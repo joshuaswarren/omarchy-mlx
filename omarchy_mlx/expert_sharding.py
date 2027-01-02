@@ -23,7 +23,7 @@ from ._checkpoint_headers import _load_weight_map, _read_safetensors_header
 
 _BANK = re.compile(
     r"language_model\.model\.layers\.(\d+)\.mlp\.switch_mlp\."
-    r"((?:gate|up|down)_proj\.(?:weight|scales|biases))"
+    r"((?:(?:gate|up|down)_proj|(?:w1|w2))\.(?:weight|scales|biases))"
 )
 # BF16 is transported as bits. Never round it through a host float conversion.
 _DTYPES = {
@@ -131,6 +131,35 @@ class _EmbeddingHead:
         return mx.dequantize(data["weight"], data["scales"], data["biases"], **self.quant[shard])
 
 
+def _mistral_bank_type(clamp_scale):
+    """Peer-side bank for mistral_large5: w1, tanh-clamped squared ReLU, w2.
+
+   mlx-lm's SwitchGLU is gated-silu; the mistral_large5 experts are non-gated
+    and clamped. Built lazily so header-only planning never imports mlx.
+    """
+    from mlx import nn
+    from mlx_lm.models.switch_layers import SwitchLinear
+
+    class _MistralSwitchGLU(nn.Module):
+        def __init__(self, dims: int, hidden_dims: int, num_experts: int) -> None:
+            super().__init__()
+            self.clamp_scale = clamp_scale
+            self.w1 = SwitchLinear(dims, hidden_dims, num_experts, bias=False)
+            self.w2 = SwitchLinear(hidden_dims, dims, num_experts, bias=False)
+
+        def __call__(self, x, indices):
+            import mlx.core as mx
+
+            h = self.w1(mx.expand_dims(x, (-2, -3)), indices)
+            xf = h.astype(mx.float32)
+            clamped = self.clamp_scale * mx.tanh(xf / self.clamp_scale)
+            relu = mx.maximum(clamped, 0)
+            h = (relu * relu).astype(h.dtype)
+            return self.w2(h, indices).squeeze(-2)
+
+    return _MistralSwitchGLU
+
+
 class Checkpoint:
     """Compute the two read plans from headers before touching any weight data."""
 
@@ -138,14 +167,31 @@ class Checkpoint:
         self.materialize = _array
         self.config = json.loads((root / "config.json").read_text())
         self.qwen4 = self.config.get("model_type") == "qwen4_exp"
-        if not self.qwen4 and self.config.get("model_type") != "qwen3_5_moe":
-            raise ValueError("expected a converted qwen3_5_moe or qwen4_exp checkpoint")
+        self.mistral = self.config.get("model_type") == "mistral_large5"
+        if (
+            not self.qwen4
+            and not self.mistral
+            and self.config.get("model_type") != "qwen3_5_moe"
+        ):
+            raise ValueError(
+                "expected a converted qwen3_5_moe, qwen4_exp or mistral_large5 checkpoint"
+            )
         self.ngrams = {}
         text = self.config["text_config"]
-        self.experts = text["num_experts"]
+        experts_key = "n_routed_experts" if self.mistral else "num_experts"
+        self.experts = text[experts_key]
         self.top_k = text["num_experts_per_tok"]
-        self.layers = text["num_hidden_layers"]
-        self.width = text["hidden_size"]
+        if self.mistral and "num_hidden_layers" not in text:
+            # mistral_large5 derives the block count from the hybrid pattern;
+            # every block contributes exactly one mixer symbol (M or *).
+            self.layers = sum(
+                1 for c in text.get("hybrid_layer_pattern", "") if c in "M*"
+            )
+        else:
+            self.layers = text["num_hidden_layers"]
+        # The mistral_large5 switch runs on the projected latent width, not
+        # the hidden width: the peer receives the down-projected activation.
+        self.width = text["moe_latent_size"] if self.mistral else text["hidden_size"]
         self.split = self.experts // 2 if split is None else split
         if not (0 < self.split < self.experts and 0 < self.top_k < self.experts):
             raise ValueError("need a sparse router and two non-empty expert ranges")
@@ -155,7 +201,7 @@ class Checkpoint:
         headers = {}
         manifest = {}
         for name, filename in sorted(_load_weight_map(root).items()):
-            if name.startswith(("vision_tower.", "mtp.")):
+            if name.startswith(("vision_tower.", "mtp.", "language_model.mtp.")):
                 continue
             if Path(filename).name != filename or not filename.endswith(".safetensors"):
                 raise ValueError("invalid checkpoint shard name")
@@ -207,11 +253,23 @@ class Checkpoint:
                     raise ValueError(f"unsupported expert layout: {name}")
                 self.spans[0][name] = Span(path, base + start, end - start, dtype, shape)
 
-        for layer in range(self.layers):
-            for proj in ("gate", "up", "down"):
-                key = f"banks.{layer}.{proj}_proj.weight"
-                if key not in self.spans[1]:
-                    raise ValueError(f"missing expert bank: {key}")
+        self.moe_layers = sorted({int(key.split(".")[1]) for key in self.spans[1]})
+        if self.mistral:
+            required = [
+                (layer, proj)
+                for layer in self.moe_layers
+                for proj in ("w1.weight", "w2.weight")
+            ]
+        else:
+            required = [
+                (layer, f"{proj}_proj.weight")
+                for layer in range(self.layers)
+                for proj in ("gate", "up", "down")
+            ]
+        for layer, part in required:
+            key = f"banks.{layer}.{part}"
+            if key not in self.spans[1]:
+                raise ValueError(f"missing expert bank: {key}")
         self.sizes = [sum(s.size for s in spans.values()) for spans in self.spans]
         self.peer_layers = [{} for _ in range(self.layers)]
         for key, span in self.spans[1].items():
@@ -337,27 +395,56 @@ class Checkpoint:
         if rank == 0:
             if self.qwen4:
                 from mlx_lm.models.qwen4_exp import Model, ModelArgs
+            elif self.mistral:
+                from mlx_lm.models.mistral_large5 import Model, ModelArgs
             else:
                 from mlx_lm.models.qwen3_5_moe import Model, ModelArgs
 
             # Construct *local* banks even before quantization. Restore the global
             # gate, not the full SwitchGLU, before strict weight shape checking.
-            local = dict(text, num_experts=self.split)
+            local = dict(text)
+            local["n_routed_experts" if self.mistral else "num_experts"] = self.split
             model = Model(ModelArgs.from_dict(dict(self.config, text_config=local)))
             for layer in model.layers:
-                layer.mlp.num_experts = self.experts
-                layer.mlp.gate = nn.Linear(self.width, self.experts, bias=False)
+                if hasattr(layer.mlp, "num_experts"):
+                    layer.mlp.num_experts = self.experts
+                if hasattr(layer.mlp, "gate"):
+                    layer.mlp.gate = nn.Linear(
+                        text["hidden_size"], self.experts, bias=False
+                    )
+                if (
+                    hasattr(layer.mlp, "router_biases")
+                    and layer.mlp.router_biases is not None
+                ):
+                    import mlx.core as mx
+
+                    layer.mlp.router_biases = mx.zeros(
+                        (self.experts,), dtype=mx.float32
+                    )
         else:
             model = nn.Module()
+            first_bank = (
+                "banks.0.w1.weight" if self.mistral else "banks.0.up_proj.weight"
+            )
             count = (
                 self.experts - self.split
                 if peer_layer is None
-                else weights["banks.0.up_proj.weight"].shape[0]
+                else weights[first_bank].shape[0]
             )
-            model.banks = [
-                SwitchGLU(self.width, text["moe_intermediate_size"], count)
-                for _ in range(self.layers if peer_layer is None else 1)
-            ]
+            if self.mistral:
+                bank_type = _mistral_bank_type(text["activation_tanh_clamp_scale"])
+            else:
+                bank_type = SwitchGLU
+            model.banks = []
+            for layer in range(self.layers if peer_layer is None else 1):
+                if peer_layer is None and layer not in self.moe_layers:
+                    # Dense blocks own no expert rows; keep the original layer
+                    # index as the bank address without adding parameters.
+                    model.banks.append(nn.Module())
+                    continue
+                model.banks.append(
+                    bank_type(self.width, text["moe_intermediate_size"], count)
+                )
 
         # The Omarchy mlx-lm series splits fused Q/gate rows here. Quantize
         # after sanitization so both projections see their scales.
@@ -529,8 +616,10 @@ class ExpertPeer:
     def install(self, model):
         # Leave mlx-lm's original router, top-k normalization, weighted reduction
         # and shared expert untouched. Its switch expects results in pick order.
+        # Dense FFN layers have no switch to shard.
         for index, layer in enumerate(model.layers):
-            layer.mlp.switch_mlp = RoutedSwitch(self, index, layer.mlp.switch_mlp)
+            if hasattr(layer.mlp, "switch_mlp"):
+                layer.mlp.switch_mlp = RoutedSwitch(self, index, layer.mlp.switch_mlp)
 
     def dispatch(self, layer, x, ids):
         import mlx.core as mx

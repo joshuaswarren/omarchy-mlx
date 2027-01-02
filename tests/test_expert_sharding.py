@@ -309,7 +309,7 @@ def test_timing_excludes_warmup_and_rejects_idle_peer(monkeypatch):
     boundaries = []
     peer = SimpleNamespace(
         routes=[0, 0],
-        plan=SimpleNamespace(layers=1, top_k=2),
+        plan=SimpleNamespace(layers=1, moe_layers=[0], top_k=2),
         begin_decode=lambda: boundaries.append(sum(peer.routes)),
     )
 
@@ -379,7 +379,7 @@ import signal, sys
 from pathlib import Path
 from omarchy_mlx.expert_sharding import Checkpoint, serve_banks
 signal.alarm(60)
-plan = Checkpoint(Path(sys.argv[1]))
+plan = Checkpoint(Path(sys.argv[1]), int(sys.argv[3]) if len(sys.argv) > 3 else None)
 paged = sys.argv[2] == "True"
 banks, _ = plan.load_peer(plan.working_set(paged)[1], paged)
 serve_banks(plan, banks, sys.stdin.buffer, sys.stdout.buffer)
@@ -457,6 +457,157 @@ def test_two_process_routing_and_cached_decode_match_unsharded(tmp_path, bits, p
                 assert summary["peak_paged_rows"] == 3
                 assert summary["peak_paged_expert_bytes"] == plan.working_set(True)[1]
                 assert len(summary["routed_sha256"]) == 64
+            assert worker.wait(timeout=10) == 0
+        finally:
+            if worker.poll() is None:
+                worker.kill()
+
+
+def _mistral_config():
+    return {
+        "model_type": "mistral_large5",
+        "text_config": {
+            "model_type": "mistral_large5",
+            "vocab_size": 64,
+            "hidden_size": 32,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 1,
+            "head_dim": 16,
+            "v_head_dim": 16,
+            "intermediate_size": 32,
+            "rms_norm_eps": 1e-5,
+            "hybrid_layer_pattern": "ME*EM-",
+            "activation_tanh_clamp_scale": 16.0,
+            "num_residual_streams": 2,
+            "wide_residual_max_forget": 0.1,
+            "linear_num_key_heads": 2,
+            "linear_num_value_heads": 2,
+            "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8,
+            "linear_conv_kernel_dim": 4,
+            "linear_num_householder": 2,
+            "linear_decay_lower_bound": -20.0,
+            "n_routed_experts": 6,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 16,
+            "moe_latent_size": 8,
+            "n_shared_experts": 1,
+            "routed_scaling_factor": 2.0,
+            "use_load_balancing_bias": True,
+            "router_bias_space": "logit",
+            "scoring_func": "sigmoid",
+            "norm_topk_prob": True,
+            "index_topk": 4,
+            "index_n_heads": 2,
+            "index_head_dim": 8,
+            "indexer_norm_eps": 1e-6,
+            "unemb_logits_in_fp32": True,
+            "tie_word_embeddings": False,
+        },
+    }
+
+
+def test_mistral_header_plan_splits_at_latent_width(tmp_path, monkeypatch):
+    mx = pytest.importorskip("mlx.core")
+    models = pytest.importorskip("mlx_lm.models")
+    from mlx.utils import tree_flatten
+
+    vendor = ROOT / "scripts/vendor/mlx_lm_mistral_large5/models"
+    monkeypatch.setattr(models, "__path__", [*models.__path__, str(vendor)])
+    from mlx_lm.models.mistral_large5 import Model, ModelArgs
+
+    mx.random.seed(25)
+    config = _mistral_config()
+    reference = Model(ModelArgs.from_dict(config))
+    reference.eval()
+    weights = dict(tree_flatten(reference.parameters()))
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    plan = Checkpoint(tmp_path, 2)
+    assert plan.width == 8
+    assert plan.experts == 6 and plan.top_k == 2
+    assert plan.moe_layers == [0, 1]
+    assert plan.expert_bytes == [sum(plan.peer_row_bytes) * 2, sum(plan.peer_row_bytes) * 4]
+    resident, _ = plan.load_peer(plan.sizes[1])
+    x = mx.random.normal((1, 1, 8)).astype(mx.bfloat16)
+    for layer, picks in ((0, [3]), (1, [1, 3])):
+        a = resident[layer](x, mx.array([[picks]], dtype=mx.uint32))
+        global_ids = [p + 2 for p in picks]
+        b = reference.layers[layer].mlp.switch_mlp(
+            x, mx.array([[global_ids]], dtype=mx.uint32)
+        )
+        np.testing.assert_allclose(a.tolist(), b.tolist(), rtol=1e-5, atol=1e-6)
+
+
+@pytest.mark.parametrize("paged", [False, True])
+def test_mistral_large5_two_process_split_matches_unsharded(tmp_path, paged, monkeypatch):
+    mx = pytest.importorskip("mlx.core")
+    models = pytest.importorskip("mlx_lm.models")
+    from mlx.utils import tree_flatten
+
+    vendor = ROOT / "scripts/vendor/mlx_lm_mistral_large5/models"
+    monkeypatch.setattr(models, "__path__", [*models.__path__, str(vendor)])
+    from mlx_lm.models.mistral_large5 import Model, ModelArgs
+
+    mx.random.seed(25)
+    config = _mistral_config()
+    reference = Model(ModelArgs.from_dict(config))
+    reference.eval()
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    weights = dict(tree_flatten(reference.parameters()))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    plan = Checkpoint(tmp_path, 2)
+    model, _ = plan.load(0, plan.sizes[0])
+    residency = bench._residency(
+        plan,
+        0,
+        [
+            layer.mlp.switch_mlp
+            for layer in model.layers
+            if hasattr(layer.mlp, "switch_mlp")
+        ],
+    )
+    assert residency["resident_expert_bytes"] == plan.expert_bytes[0]
+    assert model.layers[0].mlp.gate.weight.shape[0] == 6
+    assert model.layers[0].mlp.router_biases.shape[0] == 6
+    assert model.layers[0].mlp.switch_mlp.w1.weight.shape[0] == 2
+    assert model.layers[2].mlp.w1.weight.shape[0] == reference.layers[2].mlp.w1.weight.shape[0]
+    with subprocess.Popen(
+        [sys.executable, "-c", _WORKER, str(tmp_path), str(paged), "2"],
+        cwd=ROOT,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as worker:
+        try:
+            peer = ExpertPeer(plan, worker.stdout, worker.stdin)
+            peer.install(model)
+            x = mx.random.normal((1, 1, 8)).astype(mx.float32)
+            for picks in ([0, 5], [2, 4], [5, 1], [3, 0]):
+                indices = mx.array([[picks]], dtype=mx.uint32)
+                expected = reference.layers[1].mlp.switch_mlp(x, indices)
+                actual = model.layers[1].mlp.switch_mlp(x, indices)
+                np.testing.assert_allclose(
+                    actual.tolist(), expected.tolist(), rtol=1e-5, atol=1e-6
+                )
+            ref_cache, cache = reference.make_cache(), model.make_cache()
+            token = 7
+            for _ in range(6):
+                ids = mx.array([[token]])
+                expected = reference(ids, cache=ref_cache)
+                actual = model(ids, cache=cache)
+                np.testing.assert_allclose(
+                    actual.tolist(), expected.tolist(), rtol=1e-5, atol=1e-6
+                )
+                token = mx.argmax(expected[0, -1]).item()
+                assert mx.argmax(actual[0, -1]).item() == token
+            result = bench.decode(model, peer, [1, 7], warmup=1, tokens=4)
+            assert sum(result["decode_routes"]) == 4 * len(plan.moe_layers) * plan.top_k
+            assert len(result["decode_ids"]) == 4
+            summary = peer.finish()
+            assert summary["routes"] > 0
+            assert (summary["routed_read_bytes"] > 0) == paged
+            if paged:
+                assert summary["peak_paged_rows"] == 2
             assert worker.wait(timeout=10) == 0
         finally:
             if worker.poll() is None:

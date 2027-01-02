@@ -183,11 +183,14 @@ def _residency(plan, rank, banks, paged=False):
     first, last = (plan.split, plan.experts) if rank else (0, plan.split)
     payload = 0
     if not paged:
-        if len(banks) != plan.layers:
+        if len(banks) != len(plan.moe_layers):
             raise RuntimeError("missing expert layer")
+        projections = (
+            ("w1", "w2") if plan.mistral else ("gate_proj", "up_proj", "down_proj")
+        )
         for bank in banks:
-            for proj in (bank.gate_proj, bank.up_proj, bank.down_proj):
-                for value in proj.parameters().values():
+            for proj in projections:
+                for value in getattr(bank, proj).parameters().values():
                     if value.shape[0] != last - first:
                         raise RuntimeError("resident expert range mismatch")
                     payload += value.nbytes
@@ -195,7 +198,7 @@ def _residency(plan, rank, banks, paged=False):
             raise RuntimeError("resident expert bytes disagree with checkpoint")
     return {
         "expert_range": [first, last],
-        "expert_rows": (last - first) * plan.layers,
+        "expert_rows": (last - first) * len(plan.moe_layers),
         "resident_expert_bytes": payload,
         "expert_storage": "paged" if paged else "resident",
         "active_bytes_after_load": mx.get_active_memory(),
@@ -217,6 +220,8 @@ def _worker(args, plan, device, budget):
     if read_message(reader) != "load":
         raise ValueError("expected load command")
     banks, digest = plan.load_peer(budget, args.page_peer, hash_all=False)
+    if not args.page_peer:
+        banks = [banks[layer] for layer in plan.moe_layers]
     device.update(_residency(plan, 1, banks, args.page_peer))
     device["after_load"] = _sample(device)
     if digest is not None:
@@ -280,7 +285,7 @@ def decode(model, peer, prompt, warmup, tokens, dispatch_count=None):
     mx.synchronize()
     elapsed = time.perf_counter_ns() - start
     routes = [total - prior for total, prior in zip(peer.routes, before)]
-    if min(routes) <= 0 or sum(routes) != tokens * peer.plan.layers * peer.plan.top_k:
+    if min(routes) <= 0 or sum(routes) != tokens * len(peer.plan.moe_layers) * peer.plan.top_k:
         raise RuntimeError("timed decode did not exercise both expert shards correctly")
     return {
         "prompt_tokens": len(prompt),
@@ -351,7 +356,17 @@ def _driver(args, plan, device, budget, lock):
         try:
             _handshake(plan, proc.stdout, proc.stdin, device if args.devices else None)
             model, digest = plan.load(0, budget)
-            device.update(_residency(plan, 0, [layer.mlp.switch_mlp for layer in model.layers]))
+            device.update(
+                _residency(
+                    plan,
+                    0,
+                    [
+                        layer.mlp.switch_mlp
+                        for layer in model.layers
+                        if hasattr(layer.mlp, "switch_mlp")
+                    ],
+                )
+            )
             device["after_load"] = _sample(device)
             remote = read_message(proc.stdout)
             peer = ExpertPeer(plan, proc.stdout, proc.stdin)
@@ -563,6 +578,7 @@ def main():
         "split": plan.split,
         "experts": plan.experts,
         "layers": plan.layers,
+        "moe_layers": plan.moe_layers,
         "top_k": plan.top_k,
         "width": plan.width,
         "bits": plan.config.get("quantization", {}).get("bits"),
