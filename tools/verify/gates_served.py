@@ -261,7 +261,7 @@ def _run_prefix_cache_check(url: str, model: str, mock: bool = False, timeout_s:
     after = _parse_prefix_metrics(m1) if s1 == 200 else {}
     deltas = {k: after.get(k, 0.0) - before.get(k, 0.0) for k in set(before) | set(after)}
     t1_ttft, t2_ttft, t3_ttft = float(t1["ttft_s"]), float(t2["ttft_s"]), float(t3["ttft_s"])
-    if t1_ttft >= 0.02:
+    if not mock and t1_ttft >= 0.02:
         if t2_ttft > 0.5 * t1_ttft:
             failures.append(f"turn2 warm TTFT ({t2_ttft:.4f}s) > 0.50x cold ({t1_ttft:.4f}s)")
         if t3_ttft > 0.5 * t1_ttft:
@@ -271,7 +271,10 @@ def _run_prefix_cache_check(url: str, model: str, mock: bool = False, timeout_s:
         failures.append(f"turn2 cached_tokens={t2_c} < {max(1, int(t1_pt * 0.5))}")
     if t3_c is not None and t2_c is not None and t2_c > 0 and t3_c < max(1, int(t2_c * 0.75)):
         failures.append(f"side-request evicted prefix cache: turn3={t3_c} < turn2={t2_c}")
-    if t2_c is None and t1_ttft < 0.02 and not any(v > 0 for v in deltas.values()):
+    if mock:
+        if t2_c is None or t3_c is None:
+            failures.append("missing cached_tokens on mock prefix_cache check")
+    elif t2_c is None and t1_ttft < 0.02 and not any(v > 0 for v in deltas.values()):
         failures.append("no TTFT speedup, cached_tokens, or /metrics prefix-cache evidence")
     return failures
 
@@ -290,9 +293,11 @@ def _run_prefill_utilization_check(url: str, model: str, mock: bool = False, tim
         )
         if not res.get("ok"):
             failures.append(f"cold prefill depth {depth} failed: {res.get('error')}")
+        elif int(res.get("prompt_tokens") or 0) <= 0:
+            failures.append(f"cold prefill depth {depth} reported prompt_tokens={res.get('prompt_tokens')}")
         elif (res.get("prefill_tps") or 0) > 0:
             tps.append((depth, float(res["prefill_tps"])))
-    if len(tps) >= 2 and tps[0][1] / tps[-1][1] > 2.5:
+    if not mock and len(tps) >= 2 and tps[0][1] / tps[-1][1] > 2.5:
         failures.append(f"cold prefill degraded {tps[0][1] / tps[-1][1]:.2f}x from depth {tps[0][0]} to {tps[-1][0]}")
     return failures
 
@@ -316,6 +321,8 @@ def image_prefix_cache_gate(url: str, model: str | None = None, mock: bool = Fal
     m = model or "mock"
     prefix_tokens, ext_tokens, post_img_tokens = (256, 24, 32) if mock else (4096, 128, 192)
     nonce, failures = secrets.token_hex(8), []
+    s0, m0 = http_get(url, "/metrics", timeout=15.0)
+    before = _parse_prefix_metrics(m0) if s0 == 200 else {}
     img_a, img_b = _png_data_url((220, 30, 30)), _png_data_url((30, 80, 220))
     base_msgs = [
         {"role": "system", "content": f"Multimodal session {nonce}. Describe images concisely."},
@@ -327,6 +334,8 @@ def image_prefix_cache_gate(url: str, model: str | None = None, mock: bool = Fal
     asst1 = {"role": "assistant", "content": t1.get("content") or "Ack."}
     t2_msgs = [*base_msgs, asst1, {"role": "user", "content": f"Note:\n{_filler(nonce, ext_tokens, 'txtbase')}\nConfirm."}]
     t2 = chat_request(url, m, {"messages": t2_msgs, "temperature": 0.0, "max_tokens": 32}, 180.0, stream=True)
+    if not t2.get("ok"):
+        failures.append(f"turn2 baseline failed: {t2.get('error')}")
     pre_txt = f"Attached image ({nonce}): inspect carefully."
     post_txt = f"Post-image rubric ({nonce}):\n{_filler(nonce, post_img_tokens, 'postim')}\nState dominant color."
     mm_a = {"role": "user", "content": [{"type": "text", "text": pre_txt}, {"type": "image_url", "image_url": {"url": img_a}}, {"type": "text", "text": post_txt}]}
@@ -335,6 +344,7 @@ def image_prefix_cache_gate(url: str, model: str | None = None, mock: bool = Fal
     t1_ttft, t1_pt, t2_c = float(t1.get("ttft_s") or 0.0), int(t1.get("prompt_tokens") or 0), t2.get("cached_tokens")
     if t2.get("ok") and t2_c is not None and t1_pt > 0 and t2_c < max(1, int(t1_pt * 0.5)):
         failures.append(f"turn2 baseline cached_tokens={t2_c} < {max(1, int(t1_pt * 0.5))}")
+    t3_c = t4_c = t5_c = None
     if t3.get("ok"):
         mode = "vision"
         t4_msgs = [*t3_msgs, {"role": "assistant", "content": t3.get("content") or "Red."}, {"role": "user", "content": f"Follow-up:\n{_filler(nonce, ext_tokens, 'mmfu')}\nConfirm."}]
@@ -344,7 +354,7 @@ def image_prefix_cache_gate(url: str, model: str | None = None, mock: bool = Fal
         if not t4.get("ok") or not t5.get("ok"):
             failures.append("turn4/turn5 multimodal probe failed")
         t3_c, t4_c, t3_pt = t3.get("cached_tokens"), t4.get("cached_tokens"), int(t3.get("prompt_tokens") or 0)
-        if t1_ttft >= 0.02 and float(t3.get("ttft_s") or 0.0) > 0.5 * t1_ttft:
+        if not mock and t1_ttft >= 0.02 and float(t3.get("ttft_s") or 0.0) > 0.5 * t1_ttft:
             failures.append("turn3 image TTFT > 0.50x cold turn1 TTFT")
         if t3_c is not None and t1_pt > 0 and t3_c < max(1, int(t1_pt * 0.5)):
             failures.append(f"turn3 image cached_tokens={t3_c} < expected prefix reuse")
@@ -354,6 +364,10 @@ def image_prefix_cache_gate(url: str, model: str | None = None, mock: bool = Fal
         min_uncached = max(12, len(post_txt.split()) // 2)
         if t5.get("ok") and t5_c is not None and t5_pt > 0 and (t5_pt - int(t5_c)) < min_uncached:
             failures.append(f"turn5 reused stale image KV across distinct images (uncached={t5_pt - int(t5_c)})")
+        t3_ans = " ".join((t3.get("content") or "").strip().lower().split())
+        t5_ans = " ".join((t5.get("content") or "").strip().lower().split())
+        if t5.get("ok") and (not t3_ans or not t5_ans or t3_ans == t5_ans):
+            failures.append("distinct red and blue images produced identical or empty answers")
     elif t3.get("status") in VISION_REFUSAL_STATUSES:
         mode = "text_only_fail_closed"
         if not str(t3.get("error") or "").strip():
@@ -363,12 +377,29 @@ def image_prefix_cache_gate(url: str, model: str | None = None, mock: bool = Fal
         failures.append(f"turn3 image_url failed unexpectedly (HTTP {t3.get('status')}): {t3.get('error')}")
     t6_msgs = [*t2_msgs, {"role": "assistant", "content": t2.get("content") or "Confirmed."}, {"role": "user", "content": f"Post-image text:\n{_filler(nonce, ext_tokens, 'postmm')}\nConfirm."}]
     t6 = chat_request(url, m, {"messages": t6_msgs, "temperature": 0.0, "max_tokens": 32}, 180.0, stream=True)
+    t6_c = t6.get("cached_tokens") if t6.get("ok") else None
     if not t6.get("ok"):
         failures.append(f"turn6 post-image text failed: {t6.get('error')}")
     else:
-        t6_c = t6.get("cached_tokens")
+        if not mock and mode == "text_only_fail_closed" and t1_ttft >= 0.02 and float(t6.get("ttft_s") or 0.0) > 0.5 * t1_ttft:
+            failures.append("turn6 post-image text TTFT > 0.50x cold turn1 TTFT")
         if t6_c is not None and t2_c is not None and t2_c > 0 and t6_c < max(1, int(t2_c * 0.75)):
             failures.append(f"image request broke text prefix cache: turn6={t6_c} < baseline={t2_c}")
+    s1, m1 = http_get(url, "/metrics", timeout=15.0)
+    after = _parse_prefix_metrics(m1) if s1 == 200 else {}
+    deltas = {k: after.get(k, 0.0) - before.get(k, 0.0) for k in set(before) | set(after)}
+    if mode == "vision":
+        if mock:
+            if any(c is None for c in (t2_c, t3_c, t4_c, t5_c, t6_c)):
+                failures.append("missing cached_tokens on mock image_prefix_cache check")
+        elif t3_c is None and t1_ttft < 0.02 and not any(v > 0 for v in deltas.values()):
+            failures.append("no TTFT speedup, cached_tokens, or /metrics prefix-cache evidence")
+    elif mode == "text_only_fail_closed":
+        if mock:
+            if t2_c is None or t6_c is None:
+                failures.append("missing cached_tokens on mock text_only_fail_closed check")
+        elif t6_c is None and t1_ttft < 0.02 and not any(v > 0 for v in deltas.values()):
+            failures.append("no TTFT speedup, cached_tokens, or /metrics prefix-cache evidence")
     line = f"mode={mode}, img_cached={t3.get('cached_tokens')}, post_text_cached={t6.get('cached_tokens')}" if not failures else f"mode={mode}: " + "; ".join(failures)[:220]
     return GateResult("image_prefix_cache", not failures, line, metrics={"mode": mode, "img_cached_tokens": t3.get("cached_tokens"), "post_text_cached_tokens": t6.get("cached_tokens")})
 
@@ -413,7 +444,10 @@ def cold_warm_gate(url: str, model: str | None = None, mock: bool = False, max_t
         speedup = round(cold_ttft / warm_ttft, 3) if warm_ttft > 0 and cold_ttft > 0 else None
         if warm_c is not None and warm_c < max(1, int(cold_pt * 0.5)):
             failures.append(f"warm cached_tokens={warm_c} < {max(1, int(cold_pt * 0.5))}")
-        if cold_ttft >= 0.015:
+        if mock:
+            if warm_c is None:
+                failures.append("missing cached_tokens on mock cold_warm check")
+        elif cold_ttft >= 0.015:
             if warm_ttft >= cold_ttft:
                 failures.append(f"warm TTFT ({warm_ttft:.4f}s) not faster than cold ({cold_ttft:.4f}s)")
             elif warm_ttft > 0.65 * cold_ttft:

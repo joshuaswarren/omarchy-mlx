@@ -279,7 +279,6 @@ def stand_in(given: Inputs, fault=None, replies=None):
 
 def run_gate(args) -> int:
     names, given, start = chosen(args), inputs(args, samples=args.mock), time.perf_counter()
-    explicit = bool(args.only or args.quick)
     if args.mock:
         with stand_in(given, args.fault) as server:
             gate_results = gates(given, server.url, names)
@@ -294,14 +293,13 @@ def run_gate(args) -> int:
     problems: list[str] = []
     if ran == 0:
         problems.append("0 gates executed")
-    if explicit and skipped_rows:
+    if skipped_rows:
         details = ", ".join(f"{r.gate} ({r.line})" for r in skipped_rows)
         problems.append(f"requested gate(s) skipped: {details}")
     for violation in kl_eval.enforce_kl_tolerances(gate_results, given.max_mean_kl, given.max_peak_kl):
         problems.append(f"KL tolerance exceeded ({violation})")
     ok = not failed and not problems
-    coverage = " (partial coverage)" if ok and skipped_rows else ""
-    print(f"gate: {passed} passed, {len(failed)} failed, {len(skipped_rows)} skipped{coverage} in {time.perf_counter() - start:.2f} s")
+    print(f"gate: {passed} passed, {len(failed)} failed, {len(skipped_rows)} skipped in {time.perf_counter() - start:.2f} s")
     for problem in problems:
         print(f"FAIL gate: {problem}", file=sys.stderr)
     if args.output:
@@ -338,6 +336,8 @@ def run_selftest(args, replies=None) -> int:
         print(f"  planted {result.gate}: {planted[result.gate]}")
         if not result.passed:
             problems.append(f"{result.gate} is red on the clean stand-in")
+        elif planted[result.gate].skipped:
+            problems.append(f"planted {result.gate} was skipped in selftest")
         elif planted[result.gate].passed:
             problems.append(f"{result.gate} stayed green with its fault planted")
     for violation in kl_eval.enforce_kl_tolerances(clean, given.max_mean_kl, given.max_peak_kl):

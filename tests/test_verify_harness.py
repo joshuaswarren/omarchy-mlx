@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from tools.verify import cli, client, gates_core, kl_eval  # noqa: E402
+from tools.verify import cli, client, gates_core, gates_served, kl_eval  # noqa: E402
 from tools.verify.mock_server import FAULTS, Mock  # noqa: E402
 
 
@@ -240,6 +240,74 @@ class ThirteenGateHarnessTests(unittest.TestCase):
         with Mock(name="stale-img", supports_vision=True, ignore_image_content=True, delay=0.002, chunk_delay=0.0002, prefill_tps=4000.0) as m:
             res = cli.gates(given, m.url, ["image_prefix_cache"], echo=False)[0]
             self.assertFalse(res.passed, "stale image KV reuse must fail closed")
+
+    def test_image_prefix_cache_rejects_missing_cache_evidence_and_identical_image_answers(self):
+        # Fast blind-vision server omitting cached_tokens and returning identical replies for red/blue images (e.g. canned stub).
+        with Mock(
+            name="blind-no-cache",
+            supports_vision=True,
+            ignore_image_content=True,
+            omit_cached_tokens=True,
+            cache_words=0,
+            delay=0.0,
+            chunk_delay=0.0,
+            prefill_tps=0.0,
+        ) as m:
+            res = gates_served.image_prefix_cache_gate(m.url, model=m.name, mock=False)
+            self.assertFalse(res.passed, f"blind no-cache vision server must fail: {res.line}")
+            self.assertIn("identical or empty answers", res.line)
+            self.assertIn("no TTFT speedup, cached_tokens, or /metrics prefix-cache evidence", res.line)
+
+        # Server with distinct image answers, fast TTFT (<0.02s), zero cache metrics, and omitted cached_tokens must still fail closed.
+        with Mock(
+            name="distinct-no-cache",
+            supports_vision=True,
+            ignore_image_content=False,
+            omit_cached_tokens=True,
+            cache_words=0,
+            delay=0.0,
+            chunk_delay=0.0,
+            prefill_tps=0.0,
+        ) as m:
+            res = gates_served.image_prefix_cache_gate(m.url, model=m.name, mock=False)
+            self.assertFalse(res.passed, f"server with no cache evidence must fail: {res.line}")
+            self.assertIn("no TTFT speedup, cached_tokens, or /metrics prefix-cache evidence", res.line)
+
+    def test_mock_timing_gates_use_deterministic_cache_signals_while_real_servers_enforce_ttft(self):
+        # With prefill_tps=0.0, cold and warm sleep identically; mock=True must still pass on deterministic cached_tokens.
+        with Mock(name="jitter-mock", delay=0.025, chunk_delay=0.0, prefill_tps=0.0) as m:
+            for gate_fn in (gates_served.readiness_gate, gates_served.image_prefix_cache_gate, gates_served.cold_warm_gate):
+                res = gate_fn(m.url, model=m.name, mock=True)
+                self.assertTrue(res.passed, f"{res.gate} should not flake on wall-clock jitter in mock mode: {res.line}")
+            # On real-server mode (mock=False), identical cold/warm TTFT >= 0.02s must still be rejected.
+            real_cw = gates_served.cold_warm_gate(m.url, model=m.name, mock=False)
+            self.assertFalse(real_cw.passed, "real-server cold_warm must fail when warm TTFT is not faster than cold")
+            self.assertIn("TTFT", real_cw.line)
+
+        # Planted faults on readiness, image_prefix_cache, and cold_warm must still fail deterministically with prefill_tps=0.0.
+        for gate_fn, fault_name in (
+            (gates_served.readiness_gate, "readiness"),
+            (gates_served.image_prefix_cache_gate, "image_prefix_cache"),
+            (gates_served.cold_warm_gate, "cold_warm"),
+        ):
+            with Mock(name=f"fault-{fault_name}", fault=fault_name, delay=0.002, chunk_delay=0.0, prefill_tps=0.0) as m:
+                res = gate_fn(m.url, model=m.name, mock=True)
+                self.assertFalse(res.passed, f"{fault_name} planted fault stayed green without TTFT timing")
+
+    def test_gate_never_counts_skipped_gates_as_pass(self):
+        # Running `gate --url` without --only and without required --hashes/--kl-cmd inputs must fail closed (exit 1).
+        with Mock(name="partial-url") as m:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = cli.main(["gate", "--url", m.url, "--skip", "readiness,image_prefix_cache,cold_warm,coding_acceptance"])
+            self.assertEqual(code, 1)
+            self.assertIn("requested gate(s) skipped:", err.getvalue())
+            # Explicitly skipping the gates lacking inputs succeeds with 0 skipped.
+            out2, err2 = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+                code2 = cli.main(["gate", "--url", m.url, "--only", "canary,cache_parity"])
+            self.assertEqual(code2, 0, out2.getvalue() + err2.getvalue())
+            self.assertIn("0 skipped", out2.getvalue())
 
 
 if __name__ == "__main__":

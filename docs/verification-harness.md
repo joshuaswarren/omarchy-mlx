@@ -1,15 +1,33 @@
 # 13-Gate Planted-Fault and Float64 KL Verification Harness
 
-`omarchy-mlx` ports the 13-gate planted-fault and float64 top-K KL verification harness pattern under `tools/verify/` and runs it in CI via `.github/workflows/verify-harness.yml`.
+`tools/verify/` implements a 13-gate planted-fault and fail-closed float64 top-K KL verification harness for OpenAI-compatible inference servers, validated in CI via `.github/workflows/verify-harness.yml`.
+
+## Provenance and License
+
+The 13-gate planted-fault layout, stand-in server pattern, and top-K truncated KL estimator are adapted from [`jayleaton/subframe`](https://github.com/jayleaton/subframe) (Apache License 2.0, Copyright 2026 Jay Leaton), modified for `omarchy-mlx` runtime metadata (`omarchy_mlx` / `mlx_omarchy` / `omarchy`), Prometheus metric prefixes, and fail-closed CLI enforcement. Legacy compatibility keys (`subframe`, `recipe_kit`, and `rk:`) remain accepted so traces and servers using either naming convention can be checked.
 
 ## Design
 
-Every gate proves two things before it can be trusted:
+Every gate proves two things before it is trusted:
 
-1. **Green clean:** passes against a compliant OpenAI-compatible server or stand-in.
-2. **Red planted:** fails when its corresponding fault is planted in the stand-in server (`selftest`), preventing vacuous checks.
+1. **Honest control (PASS):** passes against a compliant server or the built-in stand-in (`tools/verify/mock_server.py`).
+2. **Planted fault (FAIL):** fails when its corresponding fault is planted in the stand-in server (`selftest`), preventing vacuous checks.
+
+Skipped gates never count as a pass: both `selftest` and `gate` exit non-zero if any selected gate is skipped. To check a subset of gates, select them explicitly with `--only` or exclude unsupported gates with `--skip`.
 
 The harness uses the Python standard library only and runs without a GPU.
+
+## Server Contract Requirements
+
+The built-in stand-in (`tools/verify/mock_server.py`) implements the full contract below for harness self-testing. External servers must expose the endpoints and fields required by the selected gates; this repository does not bundle an `omarchy-mlx` HTTP server implementing the hash, load, or teacher-force extensions.
+
+| Gate(s) | Required Server Endpoints and Fields |
+| --- | --- |
+| `canary`, `mmlu`, `grounded`, `tools` | `POST /v1/chat/completions` |
+| `readiness`, `image_prefix_cache`, `cold_warm` | `POST /v1/chat/completions`, `GET /health` (or `/healthz`), plus prefix-cache proof via `usage.prompt_tokens_details.cached_tokens`, TTFT speedup, or `GET /metrics` prefix-cache counters; `image_prefix_cache` also requires distinct answers for distinct images (or a 4xx/501 text-only refusal) |
+| `hashes`, `cache_parity`, `long_context`, `nondeterminism` | `POST /v1/chat/completions` and `POST /v1/completions` emitting `token_sha256` or `token_sha` under `omarchy_mlx`, `mlx_omarchy`, `omarchy`, `subframe`, `recipe_kit`, `rk`, `runtime`, `x_runtime`, `metadata`, or top-level; `cache_parity` and `long_context` require `usage.prompt_tokens_details.cached_tokens`; `long_context` uses `POST /tokenize`; `nondeterminism` reads `GET /v1/load` for concurrency overlap |
+| `coding_acceptance` | Streaming `POST /v1/chat/completions`, `GET /health`, `GET /v1/models`, and `GET /metrics` exposing Prometheus series prefixed with `omarchy_mlx:`, `mlx_omarchy:`, `omarchy:`, or `rk:` |
+| `kl_eval` | `POST /v1/internal/teacher_force` returning `{vocab_size, rows: [{top_ids, top_logits, row_lse}]}`, offline trace files (`--ref-trace` / `--cand-trace`), or a custom `--kl-cmd` emitting `{mean_kl, peak_kl, tokens_compared}` JSON |
 
 ## Documented Float64 KL Tolerances
 
@@ -28,7 +46,7 @@ The harness uses the Python standard library only and runs without a GPU.
 | `peak_kl` | `<= 0.50` | `DEFAULT_MAX_PEAK_KL = 0.50` |
 | Self-reference (`ref == cand`) | `0.0` | `mean_kl == 0.0`, `peak_kl == 0.0` |
 
-Any gate producing a `mean_kl` or `peak_kl` outside these documented tolerances fails closed (`enforce_kl_tolerances`) and exits non-zero, failing the pull request in CI.
+Any gate producing a `mean_kl` or `peak_kl` outside these documented tolerances fails closed (`enforce_kl_tolerances`) and exits non-zero.
 
 ## The 13 Gates and Planted Faults
 
@@ -43,7 +61,7 @@ Any gate producing a `mean_kl` or `peak_kl` outside these documented tolerances 
 | 7 | `grounded` | Answerable fact accuracy (`>= 0.8`) and unanswerable abstention (`NOT STATED`, `0` fabricated) | `fabricate`: invents values for unanswerable prompts |
 | 8 | `tools` | Multi-step OpenAI tool-call chain (`finish_reason == "tool_calls"`, JSON object arguments, final answer) | `tools`: emits malformed JSON arguments |
 | 9 | `readiness` | Streaming/non-streaming tool-call matrix (zero leaked control tokens), prefix-cache retention across side requests, cold prefill depth scaling | `readiness`: leaks `[TOOL_CALLS]` and disables prefix cache |
-| 10 | `image_prefix_cache` | Multimodal `image_url` PNG prefix reuse, distinct-image KV invalidation, text-only fail-closed 4xx, and post-image text prefix preservation | `image_prefix_cache`: `image_url` request wipes prefix cache |
+| 10 | `image_prefix_cache` | Multimodal `image_url` PNG prefix reuse, distinct-image KV invalidation and answer divergence, text-only fail-closed 4xx, and post-image text prefix preservation | `image_prefix_cache`: `image_url` request wipes prefix cache |
 | 11 | `cold_warm` | `/health` probe, cold miss vs warm shared-prefix cache hit speedup and steady decode tok/s | `cold_warm`: warm follow-ups miss cache and pay cold TTFT |
 | 12 | `coding_acceptance` | Gates A-D: streaming tool round-trip, concurrent multi-slot needle recall + disconnect recovery, hot/cold KV parity, `/health` + `/v1/models` + `/metrics` | `coding_acceptance`: drops metrics series and corrupts needle recall |
 | 13 | `kl_eval` | Float64 top-K truncated teacher-forced KL divergence (`POST /v1/internal/teacher_force` or custom `--kl-cmd`) within documented tolerances | `kl_eval`: perturbs candidate top-K logits so float64 KL exceeds tolerance |
@@ -60,7 +78,7 @@ python3 -m tools.verify kl-eval --self-check
 # Compare recorded teacher-forced top-K trace files
 python3 -m tools.verify kl-eval --ref-trace ref.json --cand-trace cand.json
 
-# Gate a running OpenAI-compatible omarchy-mlx server
+# Gate a compliant OpenAI-compatible server implementing the required contract
 python3 -m tools.verify gate --url http://127.0.0.1:8080 --model local-model \
   --hashes hashes.json \
   --kl-cmd "python3 -m tools.verify kl-eval --url {url} --ref-url http://127.0.0.1:8081 --out {out}"
@@ -71,4 +89,4 @@ python3 -m unittest discover -s tests -p "test_verify_harness.py" -v
 
 ## CI Workflow
 
-`.github/workflows/verify-harness.yml` runs on every pull request (`opened`, `synchronize`, `reopened`), push to `main`, `workflow_dispatch`, and nightly schedule. It runs `selftest`, `kl-eval --self-check`, and `test_verify_harness.py`, failing the pull request if any gate fails, any planted fault stays green, or any gate produces a KL divergence outside the documented tolerance.
+`.github/workflows/verify-harness.yml` runs on every pull request (`opened`, `synchronize`, `reopened`), push to `main`, `workflow_dispatch`, and nightly schedule. It validates the verification harness itself against the built-in stand-in server (not model weights or `omarchy-mlx` backend outputs): it runs `selftest` (confirming all 13 honest-control gates pass, all 13 planted faults fail, and 0 gates are skipped), `kl-eval --self-check` (confirming float64 KL math and tolerance enforcement), and `tests/test_verify_harness.py`.
