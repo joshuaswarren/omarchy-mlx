@@ -1,0 +1,110 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "ef005a6b134bc9d9a6323ece4ca1f93a5f97fa22eeb9c389d99826a19373e433",
+  "note": "Lavapipe, LLVM 15, 1024-bit vectors. GDN_C=64, T=65, Hv=2, flags=4, standard gdn_prefill_bench seed. First four values at each indicated offset. Accuracy compares with 1e9b26f1b78a10a7a442f0d607a0be8d27eba2da. Determinism compares two separate candidate dispatches on the same input.",
+  "observations": [
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "bf16",
+      "note": "y[64,0,0:4]",
+      "candidate": [
+        0.1884765625,
+        -0.2890625,
+        -0.32421875,
+        -0.031005859375
+      ],
+      "reference": [
+        0.1884765625,
+        -0.2890625,
+        -0.32421875,
+        -0.031005859375
+      ]
+    },
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "f32",
+      "note": "hf[0,0,0:4]",
+      "candidate": [
+        -0.2594780921936035,
+        0.0422576405107975,
+        -0.1300475001335144,
+        -0.08505404740571976
+      ],
+      "reference": [
+        -0.2594780921936035,
+        0.0422576405107975,
+        -0.1300475001335144,
+        -0.08505404740571976
+      ]
+    },
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "f32",
+      "note": "snapshot[0,0,0,0:4]",
+      "candidate": [
+        -0.2805885076522827,
+        0.036381691694259644,
+        -0.1905008852481842,
+        -0.06692705303430557
+      ],
+      "reference": [
+        -0.2805885076522827,
+        0.036381691694259644,
+        -0.1905008852481842,
+        -0.06692705303430557
+      ]
+    },
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "bf16",
+      "note": "y[64,0,0:4]",
+      "candidate": [
+        0.1884765625,
+        -0.2890625,
+        -0.32421875,
+        -0.031005859375
+      ],
+      "reference": [
+        0.1884765625,
+        -0.2890625,
+        -0.32421875,
+        -0.031005859375
+      ]
+    },
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "f32",
+      "note": "hf[0,0,0:4]",
+      "candidate": [
+        -0.2594780921936035,
+        0.0422576405107975,
+        -0.1300475001335144,
+        -0.08505404740571976
+      ],
+      "reference": [
+        -0.2594780921936035,
+        0.0422576405107975,
+        -0.1300475001335144,
+        -0.08505404740571976
+      ]
+    },
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "f32",
+      "note": "snapshot[0,0,0,0:4]",
+      "candidate": [
+        -0.2805885076522827,
+        0.036381691694259644,
+        -0.1905008852481842,
+        -0.06692705303430557
+      ],
+      "reference": [
+        -0.2805885076522827,
+        0.036381691694259644,
+        -0.1905008852481842,
+        -0.06692705303430557
+      ]
+    }
+  ]
+}

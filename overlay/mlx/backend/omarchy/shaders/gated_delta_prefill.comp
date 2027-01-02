@@ -5,12 +5,10 @@
 // two-pass form:
 //
 //   pass 0 (prefix scan, flags bit3 clear): grid (heads x 4), each
-//     workgroup scanning 32 Dv rows of one head over every token, the
-//     rows' state slices in registers for the whole scan. At every chunk
-//     boundary (params.lhs_gap = chunk size C) the chunk-initial state is
-//     written to the snapshot buffer, so no chunk ever reads another
-//     chunk's working state from memory. The caller skips this pass when
-//     there is a single chunk: pass 1 then restores from h0 directly.
+//     workgroup scans 32 Dv rows of one head up to the start of the
+//     last chunk. It saves the state at each chunk boundary for pass 1.
+//     Only pass 1 needs the last chunk's terminal state.
+//     The caller skips pass 0 for a single chunk.
 //   pass 1 (outputs, flags bit3 set): grid (heads x 4, ceil(T/C)); each
 //     workgroup restores its chunk's initial state (h0 for chunk 0,
 //     snapshot otherwise), replays the chunk's tokens with the identical
@@ -329,9 +327,8 @@ void main() {
     }
   }
 
-  // Pass 0 (prefix scan) walks every token; pass 1 replays one chunk.
-  uint t_begin = out_pass ? chunk * C : 0u;
-  uint t_end = out_pass ? min(t_begin + C, T) : T;
+  uint t_begin = chunk * C;
+  uint t_end = out_pass ? min(t_begin + C, T) : (params.chunks - 1u) * C;
 
   for (uint t = t_begin; t < t_end; ++t) {
     uint t_head = t * hv + head;
@@ -379,7 +376,7 @@ void main() {
         y_buf.v[params.output_offset + Q_HEAD * dv + row] =
             tok ? bf16_store(o_acc) : bf16_store(0.0f);
       }
-    } else if ((t + 1u) % C == 0u && t + 1u < T) {
+    } else if ((t + 1u) % C == 0u) {
       // Chunk boundary: snapshot the slice for pass 1's chunk t/C + 1
       // (slot index t/C).
       uint snap_base = ((t / C) * hv) * dv * DK + slice_base;
