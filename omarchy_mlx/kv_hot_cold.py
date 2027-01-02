@@ -97,8 +97,8 @@ class TieredKV(Generic[T]):
     higher frequency, breaking ties by recency. LRU mode keeps the same two
     tiers and session lifecycle without frequency admission.
 
-    Cold blocks are retained until their last owner closes. Use a scratch
-    directory for workloads whose cold working set won't fit in host RAM.
+    Scratch files survive promotion so immutable blocks can spill again
+    without a write. They are removed when their last owner closes.
     An I/O error propagates without discarding any block; completed spills
     are still cold if a later write fails.
     """
@@ -289,14 +289,16 @@ class TieredKV(Generic[T]):
                 return False
             for victim in victims:
                 self._spill(victim)
-        self._remove_cold(entry)
+        if isinstance(entry.cold, bytes):
+            entry.cold = None
         self._hot[key] = (entry, value)
         self._hot_bytes += entry.size
         return True
 
     def _spill(self, key: Key) -> None:
         entry, value = self._hot[key]
-        entry.cold = self._write_cold(value)
+        if entry.cold is None:
+            entry.cold = self._write_cold(value)
         del self._hot[key]
         self._hot_bytes -= entry.size
 

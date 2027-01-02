@@ -126,6 +126,33 @@ def test_failed_disk_spill_keeps_hot_block_and_cleans_partial_file(tmp_path):
         assert cache.get("a", "k") == b"kv"
 
 
+def test_disk_promotion_reuses_backing_across_eviction_and_pause(tmp_path):
+    class CountingCodec(BytesCodec):
+        writes = 0
+
+        def dump(self, file, block):
+            self.writes += 1
+            super().dump(file, block)
+
+    codec = CountingCodec()
+    with TieredKV(4, codec, cold_dir=tmp_path, policy="lru") as cache:
+        cache.open_session("a", "model")
+        cache.put("a", 0, b"key0")
+        cache.put("a", 1, b"key1")
+        for _ in range(3):
+            assert cache.get("a", 0) == b"key0"
+            assert cache.tier("a", 1) == "cold"
+            assert cache.get("a", 1) == b"key1"
+            assert cache.tier("a", 0) == "cold"
+            cache.pause("a")
+            assert cache.hot_bytes == 0
+            cache.resume("a")
+        assert codec.writes == 2
+        assert len(list(tmp_path.glob("*/*"))) == 2
+        cache.close_session("a")
+        assert not list(tmp_path.glob("*/*"))
+
+
 @pytest.mark.parametrize("disk", [False, True])
 def test_mlx_roundtrip_native_bf16_and_packed_q8(tmp_path, disk):
     mx = pytest.importorskip("mlx.core")
