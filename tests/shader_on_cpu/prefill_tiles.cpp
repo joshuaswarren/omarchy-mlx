@@ -93,7 +93,10 @@ struct Encoder {
       uint32_t groups_y = 1,
       uint32_t = 1) {
     const std::vector<const cpu::array*> views(bindings.begin(), bindings.end());
-    if (kernel == ComputeKernel::CastBF16F32) {
+    if (kernel == ComputeKernel::CastBF16F32 || kernel == ComputeKernel::CastBF16F32V4) {
+      // cast_vec.comp is 0-ULP bit-identical to the scalar cast (pure
+      // bit-shift widening, element order preserved), so one CPU build
+      // serves both.
       const auto* from = reinterpret_cast<const uint16_t*>(views[0]->memory->words.data());
       for (uint32_t i = 0; i < params.count; ++i) {
         views[2]->memory->words[params.output_offset + i] = uint32_t{from[params.lhs_offset + i]} << 16;
