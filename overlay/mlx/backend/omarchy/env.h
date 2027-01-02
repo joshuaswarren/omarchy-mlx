@@ -43,14 +43,15 @@ void env_note_eval();
 
 // Vec4 bf16->f32 cast twin (cast_vec.comp): 0-ULP bit-identical to
 // CastBF16F32 (pure bit-shift widening, preserved element order).
-// Default on; MLX_OMARCHY_CAST_V4=0 disables. Admitted on the M2 Max
+// Default off; MLX_OMARCHY_CAST_V4=1 selects it. Probed on the M2 Max
 // (G14C, Honeykrisp/AGX): 5-pair interleaved ABBA on Qwen3.8-2B-4bit,
 // +1.46% decode (102.42 -> 103.91 tok/s median), identical greedy ids
-// sha 78bee077563e2985 on all 10 legs
-// (receipts/2027-01-01-w82-ab-cast-bf16f32-v4/). Pure.
+// sha 78bee077563e2985 on all 10 legs — inside the 7-9% leg-to-leg
+// drift of that run, so it stays env-gated until more pairs on more
+// chips show the gain (receipts/2027-01-01-w82-ab-cast-bf16f32-v4/).
 inline bool cast_bf16_f32_v4_default_part() {
   const char* env = env_str("MLX_OMARCHY_CAST_V4");
-  return env == nullptr || env[0] == '\0' || !(env[0] == '0' && env[1] == '\0');
+  return env != nullptr && env[0] == '1' && env[1] == '\0';
 }
 
 }  // namespace mlx::core::omarchy

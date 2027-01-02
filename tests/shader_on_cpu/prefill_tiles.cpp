@@ -61,10 +61,10 @@ const char* env_str(const char* name) {
   const auto at = environment.find(name);
   return at == environment.end() ? nullptr : at->second.c_str();
 }
-// Same gate as env.h's: default on, MLX_OMARCHY_CAST_V4=0 disables.
+// Same gate as env.h's: default off, MLX_OMARCHY_CAST_V4=1 selects it.
 bool cast_bf16_f32_v4_default_part() {
   const char* env = env_str("MLX_OMARCHY_CAST_V4");
-  return env == nullptr || env[0] == '\0' || !(env[0] == '0' && env[1] == '\0');
+  return env != nullptr && env[0] == '1' && env[1] == '\0';
 }
 uint32_t compute_dispatch_group_count(uint32_t) {
   return 1;
@@ -93,10 +93,7 @@ struct Encoder {
       uint32_t groups_y = 1,
       uint32_t = 1) {
     const std::vector<const cpu::array*> views(bindings.begin(), bindings.end());
-    if (kernel == ComputeKernel::CastBF16F32 || kernel == ComputeKernel::CastBF16F32V4) {
-      // cast_vec.comp is 0-ULP bit-identical to the scalar cast (pure
-      // bit-shift widening, element order preserved), so one CPU build
-      // serves both.
+    if (kernel == ComputeKernel::CastBF16F32) {
       const auto* from = reinterpret_cast<const uint16_t*>(views[0]->memory->words.data());
       for (uint32_t i = 0; i < params.count; ++i) {
         views[2]->memory->words[params.output_offset + i] = uint32_t{from[params.lhs_offset + i]} << 16;
@@ -189,11 +186,11 @@ uint16_t f16(uint64_t seed, int exponent) {
 // device, rows, columns, K, batch, 1 if the batch shares its weights, bits, group size, type of all but the
 // weights, first elements of x, w, scales, biases and output, then any NAME=VALUE for the environment
 // -> kernel, shared bytes, wrong elements, bad writes
-void tile_case(std::istream& in) {
-  std::string device, type;
+void tile_case(const std::string& device, std::istream& in) {
+  std::string type;
   size_t m, n, k, batch, first[5];
   int shared_weights, bits, group;
-  in >> device >> m >> n >> k >> batch >> shared_weights >> bits >> group >> type;
+  in >> m >> n >> k >> batch >> shared_weights >> bits >> group >> type;
   const bool half = type == "f16";
   const auto random = half ? f16 : bf16;
   auto widen = [&](uint16_t v) { return half ? float(std::bit_cast<float16_t>(v)) : uintBitsToFloat(uint(v) << 16); };
@@ -275,12 +272,51 @@ void tile_case(std::istream& in) {
   std::cout << omarchy::tile << " " << omarchy::shared_bytes << " " << wrong << " " << bad_writes(out);
 }
 
+// cast lhs_offset output_offset count kind
+// -> "cast-v4", differing output elements, badly-written halves of the v4 output
+void cast_case(std::istream& in) {
+  std::string kind;
+  size_t lhs_offset, output_offset, count;
+  in >> lhs_offset >> output_offset >> count >> kind;
+  omarchy::environment.clear();
+  // NaN, the infinities, a denormal, the zeros, the largest magnitude.
+  static const uint16_t specials[] = {
+      0x7fc0, 0x7f80, 0xff80, 0x0001, 0x8000, 0x0000, 0x7f7f, 0x8080, 0x3f80, 0xffff};
+  const array x = make<uint16_t>(count, lhs_offset, [&](size_t i) {
+    return kind == "specials" ? specials[i % (sizeof(specials) / sizeof(*specials))]
+                              : static_cast<uint16_t>(cpu::mix(i + 0x9e3779b97f4a7c15ull));
+  });
+  array ref = make<float>(count, output_offset, [](size_t) { return 0.0f; });
+  array got = make<float>(count, output_offset, [](size_t) { return 0.0f; });
+  ref.type = got.type = float32;
+  omarchy::ComputeParams params{};
+  params.count = count;
+  params.lhs_offset = lhs_offset;
+  params.output_offset = output_offset;
+  omarchy::Encoder encoder;
+  const std::array<omarchy::ComputeBinding, 3> to_ref{binding(x), binding(x), binding(ref)};
+  encoder.dispatch_compute(omarchy::ComputeKernel::CastBF16F32, to_ref, params, 2);
+  const std::array<omarchy::ComputeBinding, 3> to_got{binding(x), binding(x), binding(got)};
+  encoder.dispatch_compute(omarchy::ComputeKernel::CastBF16F32V4, to_got, params, 2);
+  size_t diffs = 0;
+  for (size_t i = 0; i < count; ++i) {
+    diffs += data<uint32_t>(ref)[i] != data<uint32_t>(got)[i];
+  }
+  std::cout << "cast-v4 " << omarchy::shared_bytes << " " << diffs << " " << bad_writes(got);
+}
+
 int main() {
   for (std::string line; std::getline(std::cin, line);) {
     std::istringstream in(line);
     cpu::faults.clear();
     try {
-      tile_case(in);
+      std::string head;
+      in >> head;
+      if (head == "cast") {
+        cast_case(in);
+      } else {
+        tile_case(head, in);
+      }
     } catch (const std::invalid_argument& refused) {
       std::cout << "refused: " << refused.what();
     }

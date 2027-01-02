@@ -34,6 +34,12 @@ struct uvec3 {
 struct uvec4 {
   uint x, y, z, w;
 };
+struct uvec2 {
+  uint x, y;
+};
+struct vec4 {
+  float x, y, z, w;
+};
 
 namespace cpu {
 
@@ -182,7 +188,9 @@ inline void run_group(void (*body)(), uvec3 id, uvec3 count, uint local_size) {
 
 struct Shader {
   uint local_size;
-  std::map<uint, std::function<void(const array&)>> bindings;
+  // Every typed view on a slot binds the slot's array: shaders may alias
+  // one binding as several element widths (u16/uvec2, f32/vec4).
+  std::map<uint, std::vector<std::function<void(const array&)>>> bindings;
   std::vector<std::pair<void*, size_t>> shared;
   void* params{nullptr};
   size_t params_size{0};
@@ -209,12 +217,16 @@ struct Shader {
       uint rows = 1,
       uint layers = 1) {
     // A shader may declare only the first fields of the host's push constants.
-    if (arrays.size() != bindings.size() || push_size < params_size) {
+    // The host may bind arrays the shader does not declare; a declared
+    // slot with no array is the fault.
+    if ((!bindings.empty() && arrays.size() <= bindings.rbegin()->first) || push_size < params_size) {
       fault("binding count or push constant size differs between host and shader");
       return;
     }
-    for (auto& [slot, bind] : bindings) {
-      bind(*arrays[slot]);
+    for (auto& [slot, views] : bindings) {
+      for (auto& bind : views) {
+        bind(*arrays[slot]);
+      }
     }
     std::memcpy(params, push, params_size);
     auto run = [&](uint x, uint y, uint z = 0) {
@@ -242,7 +254,7 @@ template <typename T>
 class Buffer {
  public:
   Buffer(Shader& shader, uint slot, std::string name) : name_(std::move(name)) {
-    shader.bindings[slot] = [this](const array& a) {
+    shader.bindings[slot].push_back([this](const array& a) {
       memory_ = a.memory.get();
       begin_ = a.offset();
       end_ = a.offset() + a.nbytes();
@@ -250,7 +262,7 @@ class Buffer {
         begin_ = begin_ / sizeof(T) * sizeof(T);
         end_ = (end_ + sizeof(T) - 1) / sizeof(T) * sizeof(T);
       }
-    };
+    });
   }
   struct Element {
     Buffer& buffer;
@@ -314,6 +326,8 @@ class Buffer {
 // --- GLSL names ---
 
 #define gl_WorkGroupID (::cpu::group_id)
+#define gl_GlobalInvocationID \
+  (uvec3{::cpu::group_id.x* ::cpu::group_lanes + ::cpu::current, 0u, 0u})
 #define gl_NumWorkGroups (::cpu::group_count)
 #define gl_WorkGroupSize (uvec3{::cpu::group_lanes, 1u, 1u})
 #define gl_LocalInvocationID (uvec3{::cpu::current, 0u, 0u})
