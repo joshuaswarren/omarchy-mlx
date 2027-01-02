@@ -1061,10 +1061,10 @@ def _decode_chunks(island, runner, control, stage, lock, waveform,
             encoded = stage(f"encoder_ane{suffix}", trace_snapshot,
                             stage_encoder(mel_result))
             encoder_hidden = encoded["encoder_hidden"].astype(mx.float32)
-            encoder_mask = encoded["encoder_mask"].astype(mx.int32)
-            mx.eval(encoder_hidden, encoder_mask)
+            mx.eval(encoder_hidden)
             window = int(encoder_hidden.shape[1])
-            mask_host_i = np.asarray(encoder_mask)
+            encoder_mask = np.asarray(encoded["encoder_mask"]).astype(np.int32)
+            mask_host_i = encoder_mask
             mask_valid = int(mask_host_i.sum())
             # Decode-by-slicing assumes validity is a prefix (padding tail).
             # A mask with holes is a contract break, not a decode input.
