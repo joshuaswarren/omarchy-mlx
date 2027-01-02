@@ -939,18 +939,28 @@ class AneIsland:
             for bundle, tag, inputs, outputs in (job[:4] for job in jobs)
         ]
 
-    def submit_whole(self, tag: str, inputs: dict, outputs: dict) -> dict:
+    def submit_whole(self, tag: str, inputs: dict, outputs: dict,
+                     host_names: frozenset = frozenset()) -> dict:
         """One whole-program submit.
 
         Resident mode rides the open batch under the bundle's manifest
         name; launch mode passes the resolved bundle directory directly.
+        ``host_names`` names outputs that stay numpy arrays, as in
+        submit().
         """
         manifest = json.loads((self.whole_bundle / "manifest.json").read_text())
         if self._mode == "resident-batch":
-            return self._submit_resident(manifest["name"], tag, inputs, outputs)
-        return self._submit_launch(Path(self.whole_bundle), tag, inputs, outputs)
+            return self._submit_resident(
+                manifest["name"], tag, inputs, outputs,
+                host_names=host_names,
+            )
+        return self._submit_launch(
+            Path(self.whole_bundle), tag, inputs, outputs,
+            host_names=host_names,
+        )
 
-    def _submit_launch(self, bundle, tag: str, inputs: dict, outputs: dict) -> dict:
+    def _submit_launch(self, bundle, tag: str, inputs: dict, outputs: dict,
+                       host_names: frozenset = frozenset()) -> dict:
         bundle = Path(bundle)
         run_dir = self.scratch / tag
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -1027,7 +1037,10 @@ class AneIsland:
                 )
             out_bytes += len(raw)
             host = np.frombuffer(raw, dtype=NP_DTYPES[dtype_name], count=count)
-            results[name] = mx.array(host).reshape(shape)
+            if name in host_names:
+                results[name] = host.reshape(shape)
+            else:
+                results[name] = mx.array(host).reshape(shape)
             saved[name].unlink()
         round_back_ns = time.monotonic_ns() - back_started
         self.back_ns += round_back_ns
@@ -2431,18 +2444,41 @@ class EncoderRunner:
             "encoder_hidden": (self.WHOLE_HIDDEN_SHAPE, "fp16"),
             "output_mask": (self.WHOLE_MASK_SHAPE, "fp16"),
         }
-        results = self.island.submit_whole("whole-encoder", payload, outputs)
+        # Host-packed outputs (default on; MLX_OMARCHY_WHOLE_HOST_OUTPUTS=0
+        # restores the device-packed path as the A/B arm): both wire
+        # outputs' first consumer is host code, so packing them into
+        # device arrays only bought a drain straight back.
+        host_outputs = os.environ.get(
+            "MLX_OMARCHY_WHOLE_HOST_OUTPUTS", "1"
+        ).strip().lower() not in ("", "0", "off", "false", "no")
+        results = self.island.submit_whole(
+            "whole-encoder", payload, outputs,
+            host_names=frozenset(outputs) if host_outputs else frozenset(),
+        )
         self.executed += 1
         hidden = np.asarray(results["encoder_hidden"], dtype=np.float16)
-        hidden = hidden.astype(np.float32).reshape(self.WHOLE_HIDDEN_SHAPE)
         keep = {}
         if "encoder_hidden" in wanted:
-            keep["encoder_hidden"] = mx.array(hidden)
+            if host_outputs:
+                # Single upload as fp16: every caller astypes to fp32,
+                # which casts on device -- an exact upcast identical to
+                # the old host-side astype, without the drain and
+                # re-upload.
+                keep["encoder_hidden"] = mx.array(
+                    hidden.reshape(self.WHOLE_HIDDEN_SHAPE)
+                )
+            else:
+                keep["encoder_hidden"] = mx.array(
+                    hidden.astype(np.float32).reshape(self.WHOLE_HIDDEN_SHAPE)
+                )
         if "encoder_mask" in wanted:
             frames = np.asarray(results["output_mask"], dtype=np.float16)
-            keep["encoder_mask"] = mx.array(
-                (frames > 0.5).astype(np.int32).reshape(self.WHOLE_MASK_SHAPE)
+            # Host-resident: the mask's only readers take it with
+            # np.asarray for the valid-frame count.
+            mask = (frames > 0.5).astype(np.int32).reshape(
+                self.WHOLE_MASK_SHAPE
             )
+            keep["encoder_mask"] = mask if host_outputs else mx.array(mask)
         missing = wanted - set(keep)
         if missing:
             raise EncoderRunError(

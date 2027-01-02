@@ -660,11 +660,12 @@ class DictationTranscriber:
             stop_after="encoder_mask",
         )
         encoder_hidden = encoded["encoder_hidden"].astype(mx.float32)
-        encoder_mask = encoded["encoder_mask"].astype(mx.int32)
-        mx.eval(encoder_hidden, encoder_mask)
+        mx.eval(encoder_hidden)
 
         window = int(encoder_hidden.shape[1])
-        mask_host = self._np.asarray(encoder_mask).reshape(-1)
+        mask_host = self._np.asarray(
+            encoded["encoder_mask"]
+        ).astype(self._np.int32).reshape(-1)
         mask_valid = int(mask_host.sum())
         decode_frames = window if not duration_aware else min(mask_valid, window)
         if decode_frames <= 0:
