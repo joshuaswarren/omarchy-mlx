@@ -15,8 +15,8 @@ common Apple Silicon unified-memory size it records:
                        fits; otherwise the total at its default context,
                        i.e. what running it out of the box would need
 
-The MLX-LM estimate includes the default prefill scratch. Its step can
-shrink at longer contexts, so only search with a fixed step.
+The MLX-LM estimate includes the default prefill scratch and measured
+context tiers. Search with a fixed step and recheck each candidate tier.
 
 Usage (from serve/):  python3 -m mlx_omarchy_serve.export_fit_table [-o out.json]
 """
@@ -60,6 +60,14 @@ def _max_fitting_context(entry: dict, max_tokens: int, available_bytes: int) -> 
     hi = max_tokens
     while hi:
         step = budget.entry_prefill_step(entry, hi)
+        if step is not None:
+            peak = budget.backend_context_peak_bytes(entry, hi)
+            if peak is not None and peak > available_bytes:
+                # Another tier can have a lower measured peak. Within
+                # this one no change of prefill step can make it fit.
+                tiers = (entry.get("extension") or {}).get("backend_context_peak_bytes_by_tokens") or {}
+                hi = max([budget.DEFAULT_CONTEXT_TOKENS] + [int(t) for t in tiers if int(t) < hi])
+                continue
         if fits(hi, step):
             return hi
         lo, hi = 0, hi - 1
@@ -82,10 +90,7 @@ def _fit_cell(entry: dict, gib: int) -> dict:
         and (floor_gib is None or floor_gib <= gib)
     )
     peak_context = max_context if fits else default_context
-    peak = budget.estimate_required(
-        entry["memory"], peak_context, budget.entry_prefill_step(entry, peak_context),
-        model_id=entry["id"],
-    ).total
+    peak = budget.entry_estimate(entry, peak_context).total
     return {"fits": fits, "max_context": max_context, "peak_estimate_bytes": peak}
 
 
@@ -117,6 +122,9 @@ def build_fit_table(catalog_path: Path | None = None) -> dict:
     path = catalog_path or bundled_path()
     try:
         cat = validate_file(path)
+        models = [_model_row(e) for e in cat["models"]]
+    except budget.BudgetError as exc:
+        raise CatalogError(f"{path}: {exc}") from exc
     except OSError as exc:
         raise CatalogError(f"{path}: {exc.strerror or exc}") from exc
     # No generated timestamp here on purpose: the site's sync test re-runs
@@ -131,7 +139,7 @@ def build_fit_table(catalog_path: Path | None = None) -> dict:
             "unknown_kv_margin_bytes": budget.UNKNOWN_KV_MARGIN,
         },
         "memory_sizes_gib": MEMORY_SIZES_GIB,
-        "models": [_model_row(e) for e in cat["models"]],
+        "models": models,
     }
 
 

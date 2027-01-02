@@ -2,6 +2,16 @@
   "version": 1,
   "comment": "Declared mlx-lm twin-patch divergences (patches/ = 0.31.3 series, patches/mlx-lm-0.32/ = 0.32 series). sha031/sha032 pin each copy's normalized +/-/\\ payload; scripts/ci/mlx_lm_twin_sync.py check fails when either side drifts past them.",
   "diverged": {
+    "mlx-lm-affine-attention-mask.patch": {
+      "sha031": "c95523be1b3c8a6d876e14a794169e5fdbcb768ede717f1b46072f0431d47ff9",
+      "sha032": "d1bfd0b5e9889b33e241eaa87732264c9fd1d0259fdeaa44e9bd1cf19618a681",
+      "reason": "Only 0.31.3 scales queries in place. Only 0.32 starts with a separate group-axis expansion. Both fallbacks preserve input and use the same mask layout and empty-row rule after patching."
+    },
+    "mlx-lm-batch-prefill-cap.patch": {
+      "sha031": "de0ee169e88ee99d83620b10866a697d6f3d8bf282eddcd42e1157e5a1eeed56",
+      "sha032": "c43d3ae9ccebc3a2800cdf35b5b7cb45e77f403b24009517bb63bf95c1d1bfc2",
+      "reason": "0.32's _omarchy_batch_cache_offset prefers the cache.size() API first (0.32 packed KV keys can be tuples and a cache may expose a logical length with no offset attribute), then shares the .offset fallback; its call sites also hoist headroom and match the 0.32 generate signature's stream kwarg"
+    },
     "mlx-lm-cache-checkpoint.patch": {
       "sha031": "fece1824a1f92fc5898e512808515abd6599ec6c7b1a50662bc2aae93b193bec",
       "sha032": "e2177c9f979aa141185db4b2220d88094156d327272127bf6634ec3f1c67c99a",
@@ -62,6 +72,11 @@
       "sha032": "e3cd138d2966be3b14df518f0fdc3969008781fdfb733bda95cf7d3d4c0cf2f8",
       "reason": "0.32 additionally plumbs the --prefill-step-size CLI argument; 0.31.3's generate.py has no such argparse site"
     },
+    "mlx-lm-processor-history.patch": {
+      "sha031": "55c488e4360aec9a9b1391a2058fb7fe8b95668bc54062f3e73bae020e827069",
+      "sha032": "90224710002ebaf7faba9a87185da71fb9fad7fc3e9f345bbd94d9f8db7dc2b9",
+      "reason": "Only 0.32 accumulates prefill chunks in generate_step. Both pins seed the penalty history once and restore it at draft rejection."
+    },
     "mlx-lm-qwen35-qk-scaled.patch": {
       "sha031": "e460d84f19f22d844db6dafd724db67bfe27614cb3f5723d653682d9fb68ad87",
       "sha032": "2d306fd96f7a733b87d08572fbed5dc8028b57050c81c3ac301792c2d1d0124c",
@@ -81,6 +96,11 @@
       "sha031": "1a8de45909852f5d19ab0341d9d0bc81c3a919cb8ccf108abe04ad8a0e1f2707",
       "sha032": "218fb033ecaf843af2162bd0e5ecf8fe1918f734c6eb9237ce6a9c1ea827fa93",
       "reason": "0.31.3 copy keeps the original need_logprob result key and minimal comments; the 0.32 copy uses need_logprobs, widens top_tokens to Optional, and carries the fuller comment block (series-specific server.py layouts)"
+    },
+    "mlx-lm-sliding-verify.patch": {
+      "sha031": "9735de42aac5f5ac7b789c3b845a239354f8b482a383d5aefa10018a2d524c55",
+      "sha032": "3cf2ea790cee6ba7111d3a9fdbda79690563becee9bedf015b0cd9646bcbcc95",
+      "reason": "0.32 wraps the verification loop in a stream and imports trim_prompt_cache directly. Both pins trim verified windows or restore the window and cursor before replay."
     },
     "mlx-lm-speculative-verify.patch": {
       "sha031": "0deee677c0ff7a0da8b9622645a9a0ab10f614da3d598d095700cdd9b1a5c504",

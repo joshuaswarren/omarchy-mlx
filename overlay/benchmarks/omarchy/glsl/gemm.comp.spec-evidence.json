@@ -1,0 +1,90 @@
+{
+  "schema": "coreglass/spec-evidence/v1",
+  "prov": "measured",
+  "source_sha256": "d9dabc43dd104ea8c59166a1fb7c500f40d088acdf182577f133fc64e6bd82eb",
+  "note": "Mesa 22.3.6 lavapipe, llvmpipe (LLVM 15.0.6, 256 bits) subgroup=8 driver=0.0.1. glslc -O --target-env=vulkan1.2 -DFP16=1. Two fresh Vulkan dispatches. All output bytes match the reference and repeat. Samples span nonzero entries. M=67 N=71 K=68. A[i]=i%7-3, W[i]=i%13-6. FP64 A @ W.T converted to FP32. Includes partial M, N and K tiles.",
+  "elements": 4757,
+  "output_sha256": "2beedcfb1145a499c5d7a520365d2bb134c4b4e534347a36ebfa9a684c1501b2",
+  "observations": [
+    {
+      "invariant": "NUM-BIT-DETERMINISM",
+      "dtype": "f32",
+      "candidate": [
+        -33.0,
+        -12.0,
+        33.0,
+        64.0,
+        -57.0,
+        -7.0,
+        -1.0,
+        -57.0,
+        21.0,
+        26.0,
+        45.0,
+        16.0,
+        -71.0,
+        9.0,
+        2.0,
+        -57.0
+      ],
+      "reference": [
+        -33.0,
+        -12.0,
+        33.0,
+        64.0,
+        -57.0,
+        -7.0,
+        -1.0,
+        -57.0,
+        21.0,
+        26.0,
+        45.0,
+        16.0,
+        -71.0,
+        9.0,
+        2.0,
+        -57.0
+      ]
+    },
+    {
+      "invariant": "NUM-ULP-ACCURACY",
+      "dtype": "f32",
+      "candidate": [
+        -33.0,
+        -12.0,
+        33.0,
+        64.0,
+        -57.0,
+        -7.0,
+        -1.0,
+        -57.0,
+        21.0,
+        26.0,
+        45.0,
+        16.0,
+        -71.0,
+        9.0,
+        2.0,
+        -57.0
+      ],
+      "reference": [
+        -33.0,
+        -12.0,
+        33.0,
+        64.0,
+        -57.0,
+        -7.0,
+        -1.0,
+        -57.0,
+        21.0,
+        26.0,
+        45.0,
+        16.0,
+        -71.0,
+        9.0,
+        2.0,
+        -57.0
+      ]
+    }
+  ]
+}

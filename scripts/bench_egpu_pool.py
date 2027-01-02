@@ -173,6 +173,24 @@ def select_cards(mx, inventory, count=None):
         cards.append(Card(device, bus, {**{k: info[k] for k in fields}, "device_type": row["device_type"]}))
     cards = cards[:count]
     if len({c.bus for c in cards}) != count:
+        # A pool card (external, discrete) whose row reports no Vulkan device (e.g. the RTX 5060 Ti
+        # with no initialisable ICD) is named, so a blocked pool leg says which card is missing.
+        chosen = {c.bus for c in cards}
+        missing = [
+            r
+            for r in inventory["devices"]
+            if r.get("external") is True
+            and r.get("device_type") == "discrete"
+            and r.get("vulkan_available") is not True
+            and r.get("pci_bus")
+            and r["pci_bus"] not in chosen
+        ]
+        if missing:
+            named = ", ".join(f"{r.get('name', 'GPU')} ({r['pci_bus']})" for r in missing)
+            raise RuntimeError(
+                f"pool card {named} exposes no Vulkan device; "
+                f"{count} distinct external Vulkan GPU(s) are required"
+            )
         raise RuntimeError(f"{count} distinct external Vulkan GPU(s) are required")
     return cards
 

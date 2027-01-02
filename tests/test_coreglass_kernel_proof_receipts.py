@@ -80,6 +80,21 @@ class VerdictTest(unittest.TestCase):
         problems = self.verdict(doc)
         self.assertTrue(any("stale" in p and kernel in p for p in problems), problems)
 
+    def test_stale_kernel_error_states_the_remedy(self):
+        """The stale error is the contract: name the file and the fix, so a
+        red gate tells the author exactly what to do (issue #3220: the
+        fleet red was survived by regenerating receipts; a mute was not
+        needed and must never be)."""
+        kernel = min(self.kernels)
+        doc = copy.deepcopy(self.doc)
+        doc["kernels"] = [dict(e, sha256=gate.flip(e["sha256"]))
+                          if e["path"] == kernel else e for e in doc["kernels"]]
+        problems = self.verdict(doc)
+        self.assertTrue(any(kernel in p
+                            and "changed after the receipt" in p
+                            and "re-run lake build and regenerate it" in p
+                            for p in problems), problems)
+
     def test_stale_proof_module_digest_fails(self):
         proof = min(self.proofs)
         doc = copy.deepcopy(self.doc)
@@ -151,6 +166,14 @@ class GateIntegrationTest(unittest.TestCase):
         self.assertNotIn("ModuleNotFoundError", result.stderr)
         self.assertIn("coreglass-kernel-proof-receipts:", result.stdout)
 
+    def test_gate_is_not_quarantined(self):
+        """A stale receipt fails the same way every run, so it is not a flake.
+        tests/quarantine.txt would turn that failure into an xfail."""
+        muted = [line.strip() for line in
+                 (ROOT / "tests" / "quarantine.txt").read_text(encoding="utf-8").splitlines()
+                 if line.strip().startswith(f"tests/{Path(__file__).name}")]
+        self.assertEqual(muted, [], "regenerate the receipt instead of muting its gate")
+
     def test_exactly_one_live_receipt(self):
         self.assertIsNotNone(receipt_path(),
                              "zero receipts fail as missing, several as ambiguous")
@@ -159,6 +182,14 @@ class GateIntegrationTest(unittest.TestCase):
         result = self.run_gate("negative-control")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("planted cases all rejected", result.stdout)
+
+    def test_negative_control_plants_two_live_receipts(self):
+        """The duplicate-live class that blocked every PR with issue #3263
+        is judged by check(live=...), not by verdict(), so CI must plant
+        and reject it; the unit check above alone could rot past CI."""
+        result = self.run_gate("negative-control")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("caught two live receipts at once", result.stdout)
 
     def test_no_receipt_fails_as_missing(self):
         self.assertTrue(any("missing" in p for p in
@@ -169,6 +200,82 @@ class GateIntegrationTest(unittest.TestCase):
         problems = gate.check(live=[Path("receipts/a/lean-proof-receipt.json"),
                                     Path("receipts/b/lean-proof-receipt.json")])
         self.assertTrue(any("ambiguous" in p for p in problems), problems)
+
+    def test_ambiguous_finding_names_every_live_receipt(self):
+        """The ambiguity verdict must name each live receipt and the remedy,
+        so a collision triage is mechanical (issue #3263: the failing run
+        had to say which of f16c8-rebase and q4-sg32 to drop)."""
+        paths = [Path("receipts/a/lean-proof-receipt.json"),
+                 Path("receipts/b/lean-proof-receipt.json")]
+        problems = gate.check(live=paths)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertTrue(all(str(p) in problems[0] for p in paths), problems)
+        self.assertIn("refresh deletes the receipt it supersedes", problems[0])
+
+
+class MuteAuditTest(unittest.TestCase):
+    """The gate must stay unmuted: no quarantine entry, no skip mark, no
+    conftest special case. A stale receipt fails the same way every run,
+    so every mute vector here hides a real staleness red (issue #3220)."""
+
+    def test_audit_is_clean_on_this_tree(self):
+        self.assertEqual(gate.mute_audit(), [])
+
+    def test_audit_requires_the_quarantine_list(self):
+        problems = gate.mute_audit(quarantine=Path("tests/no-such-quarantine.txt"))
+        self.assertTrue(any("quarantine.txt: missing" in p for p in problems), problems)
+
+    def test_audit_rejects_a_planted_quarantine_entry(self):
+        import tempfile
+        nodeid = "tests/test_coreglass_kernel_proof_receipts.py::VerdictTest::" \
+                 "test_committed_receipt_is_fresh"
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as tmp:
+            tmp.write("# sweep\n"
+                      "tests/test_other.py::test_a\n"
+                      f"{nodeid}\n")
+            planted = Path(tmp.name)
+        try:
+            problems = gate.mute_audit(quarantine=planted)
+        finally:
+            planted.unlink()
+        self.assertTrue(any("muted" in p and "quarantined" in p and nodeid in p
+                            for p in problems), problems)
+
+    def test_audit_rejects_a_planted_skip_mark(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tmp:
+            tmp.write("import unittest\n\n\n"
+                      "class T(unittest.TestCase):\n"
+                      "    @unittest.skip(\"quarantined\")\n"
+                      "    def test_muted(self):\n"
+                      "        pass\n")
+            planted = Path(tmp.name)
+        try:
+            problems = gate.mute_audit(module=planted)
+        finally:
+            planted.unlink()
+        self.assertTrue(any("muted" in p and "skip/xfail marks" in p
+                            for p in problems), problems)
+
+    def test_audit_rejects_conftest_special_casing(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as tmp:
+            tmp.write("import pytest\n\n"
+                      "if item.nodeid.startswith('tests/"
+                      "test_coreglass_kernel_proof_receipts.py'):\n"
+                      "    item.add_marker(pytest.mark.skip)\n")
+            planted = Path(tmp.name)
+        try:
+            problems = gate.mute_audit(conftest=planted)
+        finally:
+            planted.unlink()
+        self.assertTrue(any("muted" in p and "conftest" in p for p in problems), problems)
+
+    def test_mute_audit_runs_in_ci(self):
+        result = subprocess.run([sys.executable, str(GATE), "mute-audit"],
+                                check=False, capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("mute audit clean", result.stdout)
 
 
 if __name__ == "__main__":

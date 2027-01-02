@@ -8,10 +8,10 @@
 // Zero shared memory, zero workgroup barriers, zero multiplies in K-loop.
 // Parameterized by ROWS_PER_SG (2, 4, or 8) and SUBGROUPS (4 or 8).
 // Uses 64-bit coalesced uvec2 weight loads, full-rate + magic-float Q4_NIB,
-// MIDSB latency hiding, and exact dense qmv left-associative summation order
+// late scale/bias loads, and exact dense qmv left-associative summation order
 // (0-ULP bit-identical to dense quantized_matmul for bf16).
 //
-// Optional fused weighted-expert reduction (BF16 only, params.flags & 1u):
+// Dedicated fused weighted-expert reduction build (GATHER_Q4_WSUM_ONLY):
 // computes sum_{e=0..top_k-1} w[tok, e] * gather_qmm(x, W, lhs, rhs)[tok, e, :]
 // directly in registers, eliminating the [M, top_k, N] intermediate buffer and
 // trailing cast/multiply/reduce/cast dispatches with 0-ULP parity.
@@ -76,7 +76,7 @@ layout(set = 0, binding = 3, std430) writeonly buffer Output { STORAGE_TYPE valu
 layout(set = 0, binding = 4, std430) readonly buffer Biases { STORAGE_TYPE values[]; } biases;
 layout(set = 0, binding = 5, std430) readonly buffer LhsIndex { uint values[]; } lhs_index;
 layout(set = 0, binding = 6, std430) readonly buffer RhsIndex { uint values[]; } rhs_index;
-#if !defined(USE_FP16) || defined(GATHER_Q4_WSUM_ONLY)
+#ifdef GATHER_Q4_WSUM_ONLY
 layout(set = 0, binding = 7, std430) readonly buffer RouterWeights { uint16_t values[]; } router_weights;
 #endif
 
@@ -118,8 +118,6 @@ layout(push_constant) uniform Params {
         wp[r] += 32u; \
       } \
       uvec4 xa = input_x.values[xp]; \
-      uvec4 xb = input_x.values[xp + 1u]; \
-      xp += 64u; \
       precise float input_sum = 0.0; \
       precise float dot[ROWS_PER_SG]; \
       [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
@@ -139,14 +137,8 @@ layout(push_constant) uniform Params {
           Q4_QUAD_ACC(wv[r].x >> 16u, x0, x1, x2, x3, dot[r]) \
         } \
       } \
-      float sc[ROWS_PER_SG]; \
-      float bi[ROWS_PER_SG]; \
-      [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
-        uint spr = sp[r]; \
-        sp[r] = spr + g_step; \
-        sc[r] = LOAD_VALUE(scales.values[spr]); \
-        bi[r] = LOAD_VALUE(biases.values[spr + sb_delta]); \
-      } \
+      uvec4 xb = input_x.values[xp + 1u]; \
+      xp += 64u; \
       { \
         UNPACK_X4(xb.x, xb.y, x0, x1, x2, x3) \
         input_sum += ((x0 + x1) + x2) + x3; \
@@ -162,8 +154,12 @@ layout(push_constant) uniform Params {
         } \
       } \
       [[unroll]] for (uint r = 0u; r < uint(ROWS_PER_SG); ++r) { \
-        precise float bt = input_sum * bi[r]; \
-        (ACC_OUT)[r] += fma(sc[r], dot[r], bt); \
+        uint spr = sp[r]; \
+        sp[r] = spr + g_step; \
+        float scale = LOAD_VALUE(scales.values[spr]); \
+        float bias = LOAD_VALUE(biases.values[spr + sb_delta]); \
+        precise float bt = input_sum * bias; \
+        (ACC_OUT)[r] += fma(scale, dot[r], bt); \
       } \
     } \
   } while (false)
@@ -182,10 +178,8 @@ void main() {
   uint g0 = lane >> group_shift;
   uint sb_delta = params.shape[3] - params.shape[2];
 
-#if !defined(USE_FP16) || defined(GATHER_Q4_WSUM_ONLY)
-#ifndef GATHER_Q4_WSUM_ONLY
-  if ((params.flags & 1u) != 0u) {
-#endif
+#ifdef GATHER_Q4_WSUM_ONLY
+  {
     // 2 columns per subgroup (2 * SUBGROUPS = 16 columns/WG) balances x reuse
     // with high grid occupancy (128 WGs at N=2048 vs 64 at 4 cols/sg) across
     // M1..M6 GPUs during the serial top_k reduction loop.
@@ -310,13 +304,8 @@ void main() {
             STORE_VALUE(out_acc[1]);
       }
     }
-    return;
-#ifndef GATHER_Q4_WSUM_ONLY
   }
-#endif
-#endif
-
-#ifndef GATHER_Q4_WSUM_ONLY
+#else
   uint index_count = params.shape[0];
   uint wg_per_batch = (n + COLS_PER_WG - 1u) / COLS_PER_WG;
   uint total_wgs = index_count * wg_per_batch;

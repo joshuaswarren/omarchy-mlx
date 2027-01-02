@@ -1,19 +1,53 @@
+# Trusted CI host only (the one running darkhorse-t3.service). One-time
+# setup, in order:
+#   git clone https://github.com/joshuaswarren/omarchy-mlx.git ~/src/omarchy-mlx-ci
+#   cp scripts/ci/darkhorse_build.py scripts/ci/darkhorse-worker.sh \
+#      ~/.local/lib/omarchy-mlx-ci/          # provisioned copy, no checkout needed there
+#   printf 'DARKHORSE_T3_PROJECT=<the omarchy-mlx workspace project id>\nDARKHORSE_T3_POOL=<a pool id whose threads execute on this host>\n' \
+#     > ~/.config/omarchy-mlx-t3.env
+#   cp tools/ci/omarchy-mlx-t3.service tools/ci/omarchy-mlx-t3.timer \
+#      ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now omarchy-mlx-t3.timer
+# A cloud coder runs the command in its own sandbox and the dispatcher's marker
+# never appears; DARKHORSE_T3_POOL pins the pool that was proven host-side.
+# Without it the pick narrows to the launcher's own local coder (opencode).
+# gh must be logged in with Actions write to this repo: every run lands its
+# receipt as a darkhorse-ci-receipt workflow dispatch. The state file marks
+# the last attempted SHA, so a bad build cannot loop; the next main commit
+# retries naturally. To retry one SHA manually, run the dispatcher without
+# DARKHORSE_CI_STATE.
 [Unit]
-Description=Compile new omarchy-mlx main revisions on the Darkhorse T3 build pool
+Description=Build trusted omarchy-mlx main on the Darkhorse T3 pool and land the receipt
+After=network-online.target darkhorse-t3.service
 
 [Service]
 Type=oneshot
-# The CI host provisions this directory with scripts/ci/darkhorse* and a
-# Python environment containing Darkhorse Crew. No GitHub token is needed.
-ExecStart=%h/.local/lib/omarchy-mlx-ci/bin/python %h/.local/lib/omarchy-mlx-ci/darkhorse_build.py --main
-Environment=PATH=%h/.local/lib/omarchy-mlx-ci/bin:/usr/bin:/bin
-Environment=GIT_TERMINAL_PROMPT=0 PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+WorkingDirectory=%h/src/omarchy-mlx-ci
+EnvironmentFile=%h/.config/omarchy-mlx-t3.env
+Environment=PYTHONPATH=%h/src/darkhorse
+Environment=T3_MCP_TOKEN_FILE=%h/.config/darkhorse/t3-mcp-token
+Environment=DARKHORSE_CI_STATE=%S/omarchy-mlx-ci/main.sha
+Environment=DARKHORSE_CI_RECEIPTS=%S/omarchy-mlx-ci/receipts
+Environment=DARKHORSE_CI_TIMEOUT=2400
+Environment=GIT_TERMINAL_PROMPT=0
 StateDirectory=omarchy-mlx-ci
-Environment=HOME=%S/omarchy-mlx-ci XDG_DATA_HOME=%S/omarchy-mlx-ci
-ProtectHome=tmpfs
-BindReadOnlyPaths=%h/.local/lib/omarchy-mlx-ci
-BindPaths=%S/omarchy-mlx-ci
-PrivateTmp=yes
+ExecStart=%h/src/darkhorse/.venv/bin/python -u %h/.local/lib/omarchy-mlx-ci/darkhorse_build.py
+# The T3 thread executes the build OUTSIDE this unit's namespace: it works on
+# the host view of the build directory (/tmp), which is the sandbox boundary.
+# PrivateTmp would hide that directory from the thread, so the dispatcher runs
+# with a narrow write surface instead: read-only system and home, writes only
+# to the working clone, /tmp and the state directory, and the MCP token and
+# env file bound read-only. NoNewPrivileges keeps the build from escalating.
+# In a user unit ProtectSystem/ProtectHome are silently ignored without a
+# user namespace (verified on systemd 252), so PrivateUsers is required for
+# the write limits to exist at all; the manager's uid maps 1:1 inside.
+PrivateUsers=yes
 NoNewPrivileges=yes
-TimeoutStartSec=30min
-Nice=10
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/src/omarchy-mlx-ci /tmp
+BindReadOnlyPaths=%h/.config/darkhorse/t3-mcp-token %h/.config/omarchy-mlx-t3.env
+UMask=0077
+SyslogIdentifier=omarchy-mlx-t3
+TimeoutStartSec=2600

@@ -312,6 +312,37 @@ class RecommendTests(CliTestBase):
 
 
 class PlanTests(CliTestBase):
+    def test_measured_worker_peak_applies_to_recommend_and_plan(self):
+        entry = fixture_entry(extension={"backend_context_peak_bytes": 16 * GiB})
+        FIXTURE["models"] = [entry]
+        self.assertEqual(serve_cli.entry_estimate(entry, 8192).total, 16 * GiB)
+        self.assertLess(serve_cli.entry_estimate(entry, 4096).total, 8 * GiB)
+        module = dict(entry, serve={"backend": "module", "module": "other"})
+        self.assertLess(serve_cli.entry_estimate(module, 8192).total, 8 * GiB)
+        self.assertIn("pick: none", self.run_cli(["recommend"])[1])
+        code, out, err = self.run_cli(["plan", entry["id"], "--prompt-cache-size", "1"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("model requirement: 16.50 GiB", out)
+        self.assertIn("DOES NOT FIT", out)
+
+    def test_measured_worker_tiers_never_reduce_the_scratch_floor(self):
+        entry = fixture_entry(extension={"backend_context_peak_bytes": 10 * GiB,
+                                        "backend_context_peak_bytes_by_tokens": {
+                                            "8192": 9 * GiB, "5000": 1}})
+        for tokens, expected in ((5000, None), (5001, 9), (8192, 9), (8193, 10)):
+            with self.subTest(tokens=tokens):
+                plain = serve_cli.entry_estimate(fixture_entry(), tokens)
+                estimate = serve_cli.entry_estimate(entry, tokens)
+                self.assertEqual(estimate.total, plain.total if expected is None else expected * GiB)
+
+    def test_measured_worker_invalid_tier_refuses_without_launch(self):
+        for tier, peak in (("x", 1), ("8192", True), ("8192", None), ("8192", -1)):
+            with self.subTest(tier=tier, peak=peak):
+                entry = fixture_entry(extension={
+                    "backend_context_peak_bytes_by_tokens": {tier: peak}})
+                with self.assertRaisesRegex(budget.BudgetError, "backend_context_peak"):
+                    serve_cli.entry_estimate(entry, 8192)
+
     def test_plan_by_catalog_id_downloads_nothing(self):
         code, out, _ = self.run_cli(["plan", "test-chat-4b"])
         self.assertEqual(code, 0)

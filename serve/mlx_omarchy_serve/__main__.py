@@ -322,8 +322,7 @@ def entry_estimate(entry: dict, ctx: int) -> budget.Estimate:
     entries (including entries with no serve block, which backend_for serves
     through mlx-lm) launch a prefill chunk, so they carry its scratch
     (issue #240); every other backend keeps the plain estimate."""
-    step = budget.entry_prefill_step(entry, ctx)
-    return budget.estimate_required(entry["memory"], ctx, step, model_id=entry.get("id"))
+    return budget.entry_estimate(entry, ctx)
 
 
 def resolve_target(target: str | None, cat: dict) -> Resolved:
@@ -463,6 +462,9 @@ def plan_lines(resolved: Resolved, context_tokens: int, backend: str,
     est = budget.estimate_required(
         memory, context_tokens, prefill_step if backend == "mlx-lm" else None,
         model_id=resolved.target)
+    if backend == "mlx-lm" and resolved.entry is not None:
+        est = budget.with_worker_peak(
+            est, budget.backend_context_peak_bytes(resolved.entry, context_tokens))
     if not est.kv_known and context_tokens > budget.DEFAULT_CONTEXT_TOKENS:
         raise budget.BudgetError(
             f"KV-per-token unknown for this model, so the budget cannot honestly "

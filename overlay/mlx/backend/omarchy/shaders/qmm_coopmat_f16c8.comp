@@ -1,0 +1,356 @@
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Full-rate {F16, F16, F32} 8x8x8 cooperative-matrix dense affine Q4
+// (group size 64) prefill kernel for bf16-hybrid models on Apple M1-family
+// GPUs (G13C/G13D/G13G) where fp16 8x8x8 coopmat runs at full hardware
+// throughput (9.18 TFLOPS) vs slower fp32 8x8x8 coopmat.
+//
+// Host pre-casts bf16 input_x into a shared float16_t buffer (CastBF16F16,
+// deduplicated per buffer via the encoder's widen cache); scales/biases stay
+// bfloat16 (uint16_t bits widened exactly), weights dequantize into fp16
+// shared memory via magic-bias f16vec2 FMA, accumulation stays fp32, and
+// outputs round-to-nearest-even back to bfloat16.
+//
+// Total shared memory is 7.0 KiB (SG8 FullM/ShiftM) / 7.125 KiB (SG8 tail) /
+// 6.0-6.125 KiB (SG4), fitting 4 concurrent workgroups per core on 32 KiB LDS.
+
+#ifndef TILE_ROWS
+#define TILE_ROWS 128
+#endif
+
+#ifndef RASTER_GM
+#define RASTER_GM 4
+#endif
+
+#ifdef SG8
+#if TILE_ROWS != 128
+#error "SG8 requires TILE_ROWS=128"
+#endif
+layout(local_size_x = 256) in;
+#define WG_LANES 256u
+#define CMAT8_SUBGROUPS 8u
+#elif defined(SG4)
+#if TILE_ROWS != 64
+#error "SG4 requires TILE_ROWS=64"
+#endif
+layout(local_size_x = 128) in;
+#define WG_LANES 128u
+#define CMAT8_SUBGROUPS 4u
+#else
+#error "qmm_coopmat_f16c8.comp requires SG4 or SG8"
+#endif
+
+#if defined(SHIFT_M) && !defined(FULL_M)
+#error "SHIFT_M requires FULL_M"
+#endif
+
+const uint TILE_M = uint(TILE_ROWS);
+const uint TILE_N = 32u;
+const uint STEP_K = 64u;
+const uint CHUNK_K = 64u;
+const uint QGROUP = 64u;
+const uint QBITS = 4u;
+const uint MAT = 8u;
+const uint COL_BLOCKS = 4u;
+const uint SUBGROUP_ROW_BLOCKS = 2u;
+const uint QMM_W_STRIDE = TILE_N + 8u;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputX {
+  float16_t values[];
+} input_x;
+layout(set = 0, binding = 1, std430) readonly buffer InputW {
+  uint values[];
+} input_w;
+layout(set = 0, binding = 2, std430) readonly buffer Scales {
+  uint16_t values[];
+} scales;
+layout(set = 0, binding = 3, std430) readonly buffer Biases {
+  uint16_t values[];
+} biases;
+layout(set = 0, binding = 4, std430) writeonly buffer Output {
+  uint16_t values[];
+} output_data;
+
+uint16_t out_store(float value) {
+  uint bits = floatBitsToUint(value);
+  if (isnan(value)) {
+    return uint16_t((bits >> 16) | 0x40u);
+  }
+  return uint16_t((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
+}
+
+f16vec2 dequant2_cmat8_f16(uint packed, uint sh, f16vec2 f_sc, f16vec2 f_bi) {
+  uint n0 = (packed >> sh) & 0xFu;
+  uint n1 = (packed >> (sh + 4u)) & 0xFu;
+  f16vec2 q = f16vec2(unpackHalf2x16(0x64006400u | n0 | (n1 << 16u))) - f16vec2(1024.0);
+  return fma(q, f_sc, f_bi);
+}
+
+layout(push_constant) uniform Params {
+  uint count;
+  uint operation;
+  uint lhs_size;
+  uint rhs_size;
+  uint reduce_size;
+  uint output_size;
+  uint lhs_offset;
+  uint rhs_offset;
+  uint output_offset;
+  uint aux_size;
+  uint aux_offset;
+  uint matrix_m;
+  uint matrix_n;
+  uint matrix_k;
+  uint flags;
+  float alpha;
+  float beta;
+  uint dims;
+  uint shape[4];
+  uint in_strides[4];
+  uint out_strides[4];
+} params;
+
+#ifndef FULL_M
+shared float16_t a_tail[MAT * MAT];
+#endif
+shared float16_t w_s[STEP_K * QMM_W_STRIDE];
+shared float drain_s[CMAT8_SUBGROUPS * MAT * MAT];
+
+uint g_lid;
+uint g_sub_rb;
+uint g_wcol;
+uint g_wpart;
+uint g_k_chunks;
+uint g_words_per_row;
+uint g_groups_per_row;
+
+void qmm_tile(uint tile_row, uint tile_col, uint b) {
+#ifdef SHIFT_M
+  uint row_base = min(tile_row * TILE_M, params.matrix_m - TILE_M);
+#else
+  uint row_base = tile_row * TILE_M;
+#endif
+  uint w_slice = params.rhs_offset + b * params.shape[1];
+  uint scale_slice = params.aux_offset + b * params.shape[2];
+  uint bias_slice = params.aux_size + b * params.shape[2];
+  uint x_slice = params.lhs_offset + b * params.matrix_m * params.matrix_k;
+  uint out_slice = params.output_offset + b * params.matrix_m * params.matrix_n;
+#ifndef FULL_M
+  const bool tile_tail = row_base + TILE_M > params.matrix_m;
+#endif
+  uint column = tile_col * TILE_N + g_wcol;
+  uint w_row = w_slice + column * g_words_per_row;
+  uint scale_row = scale_slice + column * g_groups_per_row;
+  uint bias_row = bias_slice + column * g_groups_per_row;
+
+  uint x_row_ptr[SUBGROUP_ROW_BLOCKS];
+  for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+    uint r0 = row_base + (g_sub_rb + rb) * MAT;
+    x_row_ptr[rb] = x_slice + r0 * params.matrix_k;
+  }
+
+  coopmat<float, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseAccumulator>
+      acc[SUBGROUP_ROW_BLOCKS][COL_BLOCKS];
+  for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+    for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+      acc[rb][cb] = coopmat<float, gl_ScopeSubgroup, MAT, MAT,
+          gl_MatrixUseAccumulator>(0.0);
+    }
+  }
+
+  const uint parts_per_col = WG_LANES / TILE_N;
+  const uint words_per_lane = (STEP_K / 8u) / parts_per_col;
+
+  for (uint chunk = 0u; chunk < g_k_chunks; ++chunk) {
+    float scale = uintBitsToFloat(uint(scales.values[scale_row + chunk]) << 16u);
+    float bias = uintBitsToFloat(uint(biases.values[bias_row + chunk]) << 16u);
+    f16vec2 f_sc = f16vec2(float16_t(scale));
+    f16vec2 f_bi = f16vec2(float16_t(bias));
+    uint k_base = chunk * CHUNK_K;
+
+    for (uint wi = 0u; wi < words_per_lane; ++wi) {
+      uint word = g_wpart + parts_per_col * wi;
+      uint packed = input_w.values[w_row + k_base / 8u + word];
+      uint w_base = 8u * word * QMM_W_STRIDE + g_wcol;
+      f16vec2 v0 = dequant2_cmat8_f16(packed, 0u, f_sc, f_bi);
+      f16vec2 v1 = dequant2_cmat8_f16(packed, 8u, f_sc, f_bi);
+      f16vec2 v2 = dequant2_cmat8_f16(packed, 16u, f_sc, f_bi);
+      f16vec2 v3 = dequant2_cmat8_f16(packed, 24u, f_sc, f_bi);
+      w_s[w_base + 0u * QMM_W_STRIDE] = v0.x;
+      w_s[w_base + 1u * QMM_W_STRIDE] = v0.y;
+      w_s[w_base + 2u * QMM_W_STRIDE] = v1.x;
+      w_s[w_base + 3u * QMM_W_STRIDE] = v1.y;
+      w_s[w_base + 4u * QMM_W_STRIDE] = v2.x;
+      w_s[w_base + 5u * QMM_W_STRIDE] = v2.y;
+      w_s[w_base + 6u * QMM_W_STRIDE] = v3.x;
+      w_s[w_base + 7u * QMM_W_STRIDE] = v3.y;
+    }
+    barrier();
+
+#ifdef FULL_M
+    for (uint ks = 0u; ks < STEP_K / MAT; ++ks) {
+      coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA>
+          mat_a[SUBGROUP_ROW_BLOCKS];
+      coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> mat_b[COL_BLOCKS];
+      for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+        coopMatLoad(
+            mat_a[rb], input_x.values,
+            x_row_ptr[rb] + k_base + ks * MAT,
+            params.matrix_k,
+            gl_CooperativeMatrixLayoutRowMajor);
+      }
+      for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+        coopMatLoad(
+            mat_b[cb], w_s, ks * MAT * QMM_W_STRIDE + cb * MAT,
+            QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+      }
+      for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+        for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+          acc[rb][cb] = coopMatMulAdd(mat_a[rb], mat_b[cb], acc[rb][cb]);
+        }
+      }
+    }
+#else
+    if (!tile_tail) {
+      for (uint ks = 0u; ks < STEP_K / MAT; ++ks) {
+        coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA>
+            mat_a[SUBGROUP_ROW_BLOCKS];
+        coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> mat_b[COL_BLOCKS];
+        for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+          coopMatLoad(
+              mat_a[rb], input_x.values,
+              x_row_ptr[rb] + k_base + ks * MAT,
+              params.matrix_k,
+              gl_CooperativeMatrixLayoutRowMajor);
+        }
+        for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+          coopMatLoad(
+              mat_b[cb], w_s, ks * MAT * QMM_W_STRIDE + cb * MAT,
+              QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+          for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+            acc[rb][cb] = coopMatMulAdd(mat_a[rb], mat_b[cb], acc[rb][cb]);
+          }
+        }
+      }
+    } else {
+      uint sg_lane = gl_SubgroupInvocationID;
+      for (uint ks = 0u; ks < STEP_K / MAT; ++ks) {
+        coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseA>
+            mat_a[SUBGROUP_ROW_BLOCKS];
+        coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT, gl_MatrixUseB> mat_b[COL_BLOCKS];
+        for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+          uint r0 = row_base + (g_sub_rb + rb) * MAT;
+          if (r0 + MAT <= params.matrix_m) {
+            coopMatLoad(
+                mat_a[rb], input_x.values,
+                x_row_ptr[rb] + k_base + ks * MAT,
+                params.matrix_k,
+                gl_CooperativeMatrixLayoutRowMajor);
+          } else if (r0 < params.matrix_m) {
+            for (uint p = 0u; p < 2u; ++p) {
+              uint idx = sg_lane + 32u * p;
+              uint grow = r0 + (idx >> 3u);
+              a_tail[idx] = grow < params.matrix_m
+                  ? input_x.values[
+                        x_slice + grow * params.matrix_k +
+                        k_base + ks * MAT + (idx & 7u)]
+                  : float16_t(0.0);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            coopMatLoad(
+                mat_a[rb], a_tail, 0u, MAT,
+                gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+          } else {
+            mat_a[rb] = coopmat<float16_t, gl_ScopeSubgroup, MAT, MAT,
+                gl_MatrixUseA>(float16_t(0.0));
+          }
+        }
+        for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+          coopMatLoad(
+              mat_b[cb], w_s, ks * MAT * QMM_W_STRIDE + cb * MAT,
+              QMM_W_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+          for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+            acc[rb][cb] = coopMatMulAdd(mat_a[rb], mat_b[cb], acc[rb][cb]);
+          }
+        }
+      }
+    }
+#endif
+    barrier();
+  }
+
+  uint sg_drain_base = gl_SubgroupID * (MAT * MAT);
+  uint lane = gl_SubgroupInvocationID;
+  uint col_base = tile_col * TILE_N;
+#ifdef SHIFT_M
+  const uint min_row = tile_row * TILE_M;
+#endif
+  for (uint rb = 0u; rb < SUBGROUP_ROW_BLOCKS; ++rb) {
+    uint r_base = row_base + (g_sub_rb + rb) * MAT;
+    for (uint cb = 0u; cb < COL_BLOCKS; ++cb) {
+      coopMatStore(
+          acc[rb][cb], drain_s, sg_drain_base, MAT,
+          gl_CooperativeMatrixLayoutRowMajor);
+      subgroupMemoryBarrierShared();
+      subgroupBarrier();
+      for (uint p = 0u; p < 2u; ++p) {
+        uint idx = lane + 32u * p;
+        uint row = r_base + (idx >> 3u);
+#ifdef SHIFT_M
+        if (row >= min_row) {
+#else
+        if (row < params.matrix_m) {
+#endif
+          uint col = col_base + cb * MAT + (idx & 7u);
+          output_data.values[out_slice + row * params.matrix_n + col] =
+              out_store(drain_s[sg_drain_base + idx]);
+        }
+      }
+      if (cb + 1u < COL_BLOCKS || rb + 1u < SUBGROUP_ROW_BLOCKS) {
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+      }
+    }
+  }
+  barrier();
+}
+
+void main() {
+  g_lid = gl_LocalInvocationID.x;
+  g_sub_rb = SUBGROUP_ROW_BLOCKS * gl_SubgroupID;
+  const uint w_parts_per_col = WG_LANES / TILE_N;
+  g_wcol = g_lid / w_parts_per_col;
+  g_wpart = g_lid - g_wcol * w_parts_per_col;
+  g_k_chunks = params.matrix_k / CHUNK_K;
+  g_words_per_row = params.matrix_k / (32u / QBITS);
+  g_groups_per_row = params.matrix_k / QGROUP;
+
+  uint batch = params.shape[0];
+  uint m_tiles = (params.matrix_m + TILE_M - 1u) / TILE_M;
+  uint n_tiles = (params.matrix_n + TILE_N - 1u) / TILE_N;
+  const uint gm = uint(RASTER_GM);
+  const uint rb_count = (m_tiles + gm - 1u) / gm;
+  const uint span = n_tiles * gm;
+  const uint total = span * rb_count;
+  for (uint b = 0u; b < batch; ++b) {
+    for (uint g = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y;
+         g < total; g += gl_NumWorkGroups.x * gl_NumWorkGroups.y) {
+      uint tile_row = (g / span) * gm + g % gm;
+      if (tile_row < m_tiles) {
+        qmm_tile(tile_row, (g / gm) % n_tiles, b);
+      }
+    }
+  }
+}

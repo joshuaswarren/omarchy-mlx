@@ -34,8 +34,9 @@ def test_patch_registered_before_sealkv_prokv():
     assert "mlx-lm-batch-kv-compress.patch" in series
     idx_new = series.index("mlx-lm-batch-kv-compress.patch")
     # The precision patch uses the batch cache types introduced here.
-    assert series[idx_new + 1 : idx_new + 3] == [
+    assert series[idx_new + 1 : idx_new + 4] == [
         "mlx-lm-kv-precision-boundary.patch",
+        "mlx-lm-immediate-kv.patch",
         "mlx-lm-sealkv-prokv.patch",
     ]
     # Verify twin-sync passes with this 0.32-only patch.

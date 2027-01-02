@@ -104,6 +104,10 @@ struct CapabilityReport {
   uint32_t max_compute_work_group_invocations{0};
   uint32_t max_compute_work_group_size[3]{};
   uint32_t max_compute_shared_memory_size{0};
+  bool cooperative_matrix_f16_8{false};
+  bool shader_float16{false};
+  bool storage_buffer_16bit_access{false};
+  bool shader_int16{false};
 };
 struct ComputeBinding {};
 struct ComputeParams { uint32_t matrix_m; uint32_t matrix_n; };

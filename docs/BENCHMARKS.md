@@ -350,15 +350,23 @@ Every slot sends the same system prompt (the agent rules and tool schema in
 private task tail. The server serves the shared prefix from its prompt cache
 and decodes the private tails in one batch.
 
-Unset `__EGL_VENDOR_LIBRARY_FILENAMES` first: jw16's `/etc/environment` pins it to the
-Mesa EGL vendor, and under that pin the NVIDIA ICD loads but refuses `vkCreateInstance`
-(the loader reports `VK_ERROR_INCOMPATIBLE_DRIVER` as if no driver were installed). Both
-benchmarks refuse to start while it is set.
+Keep `__EGL_VENDOR_LIBRARY_FILENAMES` unset outside the desktop compositor: pinning it
+to a Mesa-only vendor (such as `/usr/share/glvnd/egl_vendor.d/50_mesa.json`) prevents
+NVIDIA's aarch64 Vulkan ICD from loading `10_nvidia.json` / `libEGL_nvidia.so.0` and
+causes `vkCreateInstance` to fail with no NVIDIA device. Scope compositor EGL pinning to
+the compositor unit instead of `/etc/environment`; both benchmarks refuse to start while
+`__EGL_VENDOR_LIBRARY_FILENAMES` is set.
 
 The host requirements are those of the per-card benchmark above: Python 3.11+,
 a release `mlx-omarchy` wheel with device pinning and `mlx-omarchy-info`,
 MLX-LM, and a local quantized snapshot that fits on the card. The first
-external Vulkan card in backend order is used.
+external Vulkan card in backend order is used. On an NVIDIA card the benchmark refuses to
+start while another process holds it: `nvidia-smi --query-compute-apps` must list no compute
+client on this card, and the card's `memory.used` must stay within idle headroom, since a
+graphics or Vulkan client shows only in the total. The GPU lock only orders the harnesses
+that take it, and a job that never takes it would otherwise be measured as this card's
+throughput and peak temperature. The receipt records `quiescent: true`; a card without a
+per-process view records `quiescent: false`.
 
 ```bash
 export MLX_OMARCHY_ALLOW_NON_APPLE=1 MLX_OMARCHY_FOREIGN_ICD=1
@@ -437,6 +445,14 @@ on `main` with the runner configured as above. The table goes to the run
 summary, and `egpu-pool-soak.json` with the server logs uploads as
 `egpu-pool-soak-<run_id>-<attempt>`, also when the soak fails.
 
+
+Every pull request also runs `egpu-pool-health`, part of the required `numerics spec`
+check. For each card it takes the newest `receipts/**/egpu-slots.json` and fails when the
+slot waves or temperature samples are missing, the run is over 30 days old, or the card
+reached the 85 °C pool limit of NeuralSplice's slot admission. An unreadable or
+future-dated receipt fails too, as does one whose table does not recompute from its raw
+waves. To refresh a receipt,
+dispatch the workflow above on `main` and commit its `egpu-slots.json` under `receipts/`.
 
 ## Agent slots on a two-eGPU pool (llama.cpp)
 

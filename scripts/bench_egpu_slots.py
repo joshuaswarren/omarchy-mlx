@@ -375,6 +375,79 @@ def idle_window(sampler):
     return {"start_ns": int(start_ns), "end_ns": int(end_ns)}
 
 
+def trim_windows_at_engagement(cold, levels, engagement_ns):
+    """Keep only the sustained load BEFORE the first throttle engagement.
+
+    A window that ends after the engagement instant is dropped; the window the
+    engagement landed inside is truncated to the instant and keeps only its
+    fully-completed rounds, recomputed from the sequential wave walls. This is
+    the ceiling-not-held outcome the receipt records and the gate validates."""
+    def trim(window, is_cold=False):
+        if window["end_ns"] <= engagement_ns:
+            return window
+        if window["start_ns"] >= engagement_ns:
+            return None
+        trimmed = dict(window)
+        trimmed["end_ns"] = engagement_ns
+        if not is_cold:
+            cursor, rounds = window["start_ns"], []
+            for round_data in window["rounds"]:
+                cursor += round_data["wall_ns"]
+                if cursor <= engagement_ns:
+                    rounds.append(round_data)
+            trimmed["rounds"] = rounds
+        trimmed["truncated_at_engagement"] = True
+        return trimmed
+
+    trimmed_cold = trim(cold, is_cold=True)
+    kept = []
+    for level in levels:
+        trimmed = trim(level)
+        if trimmed is not None:
+            kept.append(trimmed)
+    return trimmed_cold, kept
+
+
+# nvidia-smi lists CUDA compute clients per card; a graphics or Vulkan client shows only in the
+# card's memory total. The headroom sits well above what an idle card holds for a compositor.
+IDLE_MAX_MIB = 512
+
+
+def require_quiescent(card):
+    """Refuse to measure a card that another process is already using.
+
+    The GPU lock only orders the harnesses that take it: a foreign job has held a card at
+    100 % utilisation for hours without ever taking the lock, and measured through that, its
+    load would be reported as this card's slot throughput and peak temperature. The compute-apps
+    query lists CUDA clients for this card only; a graphics or Vulkan client shows only in the
+    card's memory total, so both legs are checked. A card without a per-process view is not
+    checked and the receipt says so.
+    """
+    checked = card.info["vendor_id"] == 0x10DE
+    if not checked:
+        return None
+    # NVML commonly prints an eight-digit PCI domain, Vulkan a four-digit one (Card.nvidia()).
+    output = command("nvidia-smi", "--query-compute-apps=gpu_bus_id,pid,process_name", "--format=csv,noheader", timeout=5)
+    holders = [
+        line.strip()
+        for line in output.splitlines()
+        if line.strip()
+        and line.split(",")[0].strip().lower() in (card.bus, "0000" + card.bus)
+        and int(line.split(",")[1]) != os.getpid()
+    ]
+    if holders:
+        raise RuntimeError(f"another process holds {card.device.name} (not the GPU lock): {'; '.join(holders)}")
+    held_mib = card.nvidia("memory.used")
+    if held_mib is None:
+        raise RuntimeError(f"could not read the memory in use on {card.device.name}; refusing to certify it idle")
+    if float(held_mib) > IDLE_MAX_MIB:
+        raise RuntimeError(
+            f"{card.device.name} holds {float(held_mib):.0f} MiB outside any listed process "
+            "(a graphics or Vulkan client); refusing to measure it"
+        )
+    return []
+
+
 def measure(port, sampler):
     """Cold wave, then warm-up plus timed rounds per level; bracket every level with a sample."""
     sampler.take()
@@ -406,6 +479,7 @@ def benchmark(model, output):
 
     card = discover(info)
     pin_device(card)
+    quiescent = require_quiescent(card)
     server_log = output.with_suffix(".server.log")
     argv = [
         sys.executable,
@@ -423,7 +497,8 @@ def benchmark(model, output):
         "--prompt-concurrency",
         str(max(LEVELS)),
     ]
-    device = dict(card.identity(), before_c=card.temperature())
+    # True only when both holder legs ran clean; the gate reads the identity fields.
+    device = dict(card.identity(), before_c=card.temperature(), quiescent=quiescent is not None)
     receipt = {
         "schema": gate.SCHEMA,
         "source_commit": command("git", "-C", str(ROOT), "rev-parse", "HEAD"),
@@ -472,8 +547,6 @@ def benchmark(model, output):
     if sampler_error:
         raise RuntimeError(f"temperature sampler stopped: {sampler_error}")
     receipt["server_log_sha256"] = mlx_provenance.sha256_file(server_log)
-    receipt["cold"] = cold
-    receipt["levels"] = levels
     receipt["temperature"] = {
         "sensor": device["sensor"],
         "sample_interval_s": SAMPLE_INTERVAL_S,
@@ -482,6 +555,21 @@ def benchmark(model, output):
     receipt["fan_rpm_sensor"] = device["fan_sensor"]
     receipt["idle_window"] = idle
     receipt["thermal_events"] = thermal_events(server_log)
+    engagement_ns = gate.first_engagement_ns(receipt["temperature"]["samples"])
+    if engagement_ns is not None:
+        cold, levels = trim_windows_at_engagement(cold, levels, engagement_ns)
+        if not levels:
+            raise RuntimeError("ceiling not held before any slot level completed; no receipt possible")
+        receipt["ceiling"] = {
+            "throttle_engaged": True,
+            "engagement_ns": engagement_ns,
+            "note": "ceiling not held: the governor's sustained cut landed mid-run; only windows that ended before the engagement are reported",
+        }
+    # Assigned after the trim so the receipt always carries exactly the
+    # windows the gate validates: trimmed at the engagement instant, or the
+    # full windows when the ceiling held.
+    receipt["cold"] = cold
+    receipt["levels"] = levels
     windows = {
         "idle": (idle["start_ns"], idle["end_ns"]),
         "cold": (cold["start_ns"], cold["end_ns"]),
@@ -493,7 +581,7 @@ def benchmark(model, output):
         windows,
         wav_start_ns=recorder.start_ns,
         device=recorder.device,
-        band_window=str(max(LEVELS)),
+        band_window=str(levels[-1]["slots"]),
     )
     if discover(info) != card:
         raise RuntimeError("GPU inventory changed during the run")

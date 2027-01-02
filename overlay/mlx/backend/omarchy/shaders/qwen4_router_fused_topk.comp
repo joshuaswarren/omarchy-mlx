@@ -132,20 +132,36 @@ void main() {
   // acquire all other WGs' score writes in the last-arriving WG.
   memoryBarrierBuffer();
   barrier();
+  uint is_last = 0u;
   if (tid == 0u) {
-    s_is_last =
+    is_last =
         (atomicAdd(ticket.values[row], 1u, gl_ScopeDevice,
                    gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease) ==
          gl_NumWorkGroups.x - 1u)
         ? 1u
         : 0u;
   }
-  barrier();
-  if (s_is_last == 0u) {
-    return;
+  if (gl_NumSubgroups == 4u) {
+    // Only subgroup zero consumes the ticket and the acquired scores.
+    if (sg != 0u) {
+      return;
+    }
+    if (subgroupShuffle(is_last, 0u) == 0u) {
+      return;
+    }
+    controlBarrier(gl_ScopeSubgroup, gl_ScopeDevice,
+                   gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
+  } else {
+    if (tid == 0u) {
+      s_is_last = is_last;
+    }
+    barrier();
+    if (s_is_last == 0u) {
+      return;
+    }
+    memoryBarrierBuffer();
+    barrier();
   }
-  memoryBarrierBuffer();
-  barrier();
   if (tid == 0u) {
     atomicStore(ticket.values[row], 0u, gl_ScopeDevice,
                 gl_StorageSemanticsBuffer, gl_SemanticsRelease);
@@ -158,9 +174,6 @@ void main() {
   // executes 16 lanes wide (gl_NumSubgroups == 8), so the shared-memory path
   // replays the exact 32-lane halving tree.
   if (gl_NumSubgroups == 4u) {
-    if (sg != 0u) {
-      return;
-    }
     float x[8];
     uint key[8];
     uint avail = 0u;

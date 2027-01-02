@@ -492,6 +492,115 @@ class AdmissionTests(unittest.TestCase):
 
 
 class GpuClientCapTests(unittest.TestCase):
+    def test_split_cap_queries_the_ledger_device_only(self):
+        import struct
+        from array import array
+
+        with tempfile.TemporaryDirectory() as tmp:
+            device = Path(tmp)
+            (device / "aurora").mkdir()
+            (device / "driver").symlink_to("aurora")
+            node = device / "gpu_memory"
+            node.write_text("client_limit 0\nclient_unreclaimable_limit 300\n")
+            render = device / "drm" / "renderD177"
+            render.mkdir(parents=True)
+            fake = Path(os.devnull)
+            rdev = fake.stat().st_rdev
+            (render / "dev").write_text(f"{os.major(rdev)}:{os.minor(rdev)}\n")
+            original = Path.open
+            features = array("Q", [0])
+
+            def open_node(path, *args, **kwargs):
+                if path.parent == Path("/dev/dri"):
+                    self.assertEqual(path.name, render.name)
+                    path = fake
+                return original(path, *args, **kwargs)
+
+            def reply(stream, ioctl, request):
+                self.assertEqual(os.fstat(stream.fileno()).st_rdev, rdev)
+                self.assertEqual(ioctl, 0x40186440)
+                self.assertEqual(struct.unpack("=IIQQ", request),
+                                 (0, 0, features.buffer_info()[0], 8))
+                features[0] = 1 << 49
+
+            with unittest.mock.patch.object(Path, "open", open_node), \
+                    unittest.mock.patch.object(budget, "array", return_value=features), \
+                    unittest.mock.patch.object(budget.fcntl, "ioctl", side_effect=reply) as query:
+                driver = device / "driver"
+                for name in ("aurora", "asahi", "aurora-g16", "aurora-g16-other", "other"):
+                    with self.subTest(driver=name):
+                        (device / name).mkdir(exist_ok=True)
+                        driver.unlink()
+                        driver.symlink_to(name)
+                        features[0] = 0
+                        query.reset_mock()
+                        if name in ("aurora-g16-other", "other"):
+                            self.assertEqual(budget.gpu_client_cap(node), 300)
+                            query.assert_not_called()
+                        else:
+                            self.assertIsNone(budget.gpu_client_cap(node))
+                            query.assert_called_once()
+                            self.assertTrue(query.call_args.args[0].closed)
+                driver.unlink()
+                driver.symlink_to("aurora")
+                features[0] = 1 << 48
+                query.side_effect = None
+                self.assertEqual(budget.gpu_client_cap(node), 300)
+                query.side_effect = PermissionError
+                self.assertEqual(budget.gpu_client_cap(node), 300)
+                self.assertTrue(query.call_args.args[0].closed)
+                (render / "dev").write_text("0:0\n")
+                query.reset_mock()
+                self.assertEqual(budget.gpu_client_cap(node), 300)
+                query.assert_not_called()
+
+    def test_gpu_zero_means_unlimited_and_split_caps_follow_the_backend(self):
+        rows = (
+            ("client_limit 0\n", False, None),
+            ("client_limit 0\nheld_limit 1\nunreclaimable_limit 2\n", False, None),
+            ("client_limit 0\nclient_unreclaimable_limit 0\n", False, None),
+            ("client_limit 0\nclient_limit 500\n", False, 500),
+            ("client_limit 500\nclient_unreclaimable_limit 700\n", False, 500),
+            ("client_limit 500\nclient_unreclaimable_limit 300\n", False, 300),
+            ("client_limit 500\nclient_unreclaimable_limit 300\n", True, 500),
+            ("client_limit 0\nclient_unreclaimable_limit 300\n", True, None),
+            ("client_limit 0\nclient_unreclaimable_limit 300\n", False, 300),
+            ("client_limit bogus\nclient_unreclaimable_limit 300\n", False, 300),
+            ("client_limit 700\nclient_limit bogus\n", False, 700),
+            ("client_limit -1\n", False, None),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            node = Path(tmp) / "gpu_memory"
+            for text, reclaim, expected in rows:
+                with self.subTest(text=text, reclaim=reclaim):
+                    node.write_text(text)
+                    with unittest.mock.patch.object(budget, "_idle_vm_reclaim",
+                                                    return_value=reclaim) as query:
+                        self.assertEqual(budget.gpu_client_cap(node), expected)
+                        if "client_unreclaimable_limit" not in text:
+                            query.assert_not_called()
+
+    def test_split_limit_applies_to_launch_pair_and_resize(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            node = home / "gpu_memory"
+            node.write_text(f"client_limit 0\nclient_unreclaimable_limit {4 * GiB}\n")
+            with unittest.mock.patch.object(Path, "glob", return_value=[node]):
+                self.assertTrue(budget.admit_and_reserve(
+                    "solo", GiB, owner="one", home=home, available_bytes=16 * GiB).fits)
+                with self.assertRaisesRegex(budget.BudgetError, "per-client"):
+                    budget.admit_and_reserve("big", 4 * GiB + 1, owner="two",
+                                             home=home, available_bytes=16 * GiB)
+                budget.admit_and_reserve_batch(
+                    [("chat", 4 * GiB, ""), ("decision", 2 * GiB, "")],
+                    pair_id="test", home=home, available_bytes=16 * GiB)
+                before = budget.load_reservations(home)
+                self.assertEqual(set(before), {"solo", "chat", "decision"})
+                with self.assertRaisesRegex(budget.BudgetError, "per-client"):
+                    budget.resize_reservation("chat", 4 * GiB + 1, owner=before["chat"]["owner"],
+                                              home=home, available_bytes=16 * GiB)
+                self.assertEqual(budget.load_reservations(home), before)
+
     def test_gpu_client_cap_reads_sysfs(self):
         with tempfile.TemporaryDirectory() as tmp:
             node = Path(tmp) / "gpu_memory"

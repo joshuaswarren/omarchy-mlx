@@ -32,6 +32,7 @@ SANDWICH_SHADER = (OMARCHY / "shaders/rms_norm_sandwich.comp").read_text(encodin
 REDUCE_SHADER = (OMARCHY / "shaders/reduce_row.comp").read_text(encoding="utf-8")
 COOPMAT_SHADER = (OMARCHY / "shaders/qmm_coopmat.comp").read_text(encoding="utf-8")
 COOPMAT_Q236_SHADER = (OMARCHY / "shaders/qmm_coopmat_q236.comp").read_text(encoding="utf-8")
+COOPMAT_F16C8_SHADER = (OMARCHY / "shaders/qmm_coopmat_f16c8.comp").read_text(encoding="utf-8")
 
 _spec = importlib.util.spec_from_file_location(
     "check_compute_kernel_wiring", ROOT / "scripts/check_compute_kernel_wiring.py"
@@ -537,30 +538,35 @@ def test_sandwich_check_sees_another_tree():
 
 # --- prefill matmul split by output rows: each piece must read its own activation rows ---
 
-# (bits, bf16 x read in place, batch, weights per batch, M, N, K, maxStorageBufferRange). The small
-# limits split the output. The last case is all logits of 8192 rows at vocabulary 248320.
+# (bits, activation layout [0: default, 1: staged BF16, 2: F16C8], batch,
+# weights per batch, M, N, K, maxStorageBufferRange). The small limits split
+# the output. The last case is all logits of 8192 rows at vocabulary 248320.
 SPLIT_CASES = [
-    (bits, staged, batch, per_batch, 600, 32, 128, limit)
-    for bits, staged in ((2, 0), (3, 0), (4, 0), (6, 0), (8, 0), (4, 1), (8, 1))
+    (bits, layout, batch, per_batch, 600, 32, 128, limit)
+    for bits, layout in ((2, 0), (3, 0), (4, 0), (6, 0), (8, 0), (4, 1), (8, 1), (4, 2))
     for batch, per_batch in ((1, 0), (3, 0), (3, 1))
     for limit in (64 * 128, 64 * 200, 64 * 333, 2**31 - 1)
 ] + [(4, 0, 1, 0, 8192, 248320, 2560, 2**31 - 1)]
 
 SPLIT_PROBE = """
 #include <cstdio>
+#include <cstdlib>
 #include <span>
 #include <vector>
 #include "mlx/backend/omarchy/qmm_out_rows.h"
 using uint = uint32_t;
 namespace omarchy {
 using namespace mlx::core::omarchy;
+inline const char* env_str(const char* name) { return std::getenv(name); }
 struct ComputeBinding { int buffer; uint64_t offset, range; const void* owner; };
 struct ComputeParams {
   uint32_t count, output_size, lhs_offset, output_offset, matrix_m, matrix_n, matrix_k;
   uint32_t shape[4];
 };
-struct Caps { uint64_t min_storage_buffer_offset_alignment, max_storage_buffer_range; };
-struct Device { Caps caps; const Caps& capabilities() const { return caps; } };
+struct CapabilityReport {
+  uint64_t min_storage_buffer_offset_alignment, max_storage_buffer_range;
+};
+struct Device { CapabilityReport caps; const CapabilityReport& capabilities() const { return caps; } };
 struct CommandEncoder { Device dev; Device& device() { return dev; } };
 }
 struct array { size_t itemsize() const { return 2; } };
@@ -582,11 +588,16 @@ uint x_slice_q236(const omarchy::ComputeParams& params, uint b) {
   @Q236@
   return x_slice;
 }
+uint x_slice_f16c8(const omarchy::ComputeParams& params, uint b) {
+  @F16C8@
+  return x_slice;
+}
 int main() {
   const uint64_t cases[][8] = {@CASES@};
   for (const auto& c : cases) {
     const int bits_ = int(c[0]);
-    const bool xbf16_staged = c[1] != 0;
+    const bool xbf16_staged = c[1] == 1;
+    const bool use_cmat8_f16 = c[1] == 2;
     const uint batch = uint(c[2]), own = uint(c[3]), m = uint(c[4]), n = uint(c[5]), k = uint(c[6]);
     omarchy::CommandEncoder encoder{{{16, c[7]}}};
     omarchy::ComputeParams params{m * n, m * n, 0, 0, m, n, k, {batch, own, own, 0}};
@@ -599,6 +610,7 @@ int main() {
       ++pieces;
       for (uint b = 0; b < cp.shape[0]; ++b) {
         const uint64_t x0 = xbf16_staged ? 2ull * x_slice_bf16_words(cp, b)
+            : use_cmat8_f16 ? x_slice_f16c8(cp, b)
             : bits_ == 4 || bits_ == 8 ? x_slice_f32(cp, b) : x_slice_q236(cp, b);
         const uint64_t out0 = cb.back().offset / 2 + cp.output_offset + uint64_t(b) * cp.matrix_m * n;
         for (uint r = 0; r < cp.matrix_m; ++r) {
@@ -629,11 +641,14 @@ def split_rows(tmp_path, primitives):
     tile = between(COOPMAT_SHADER, "  uint x_batch_rows = params.matrix_m * params.matrix_k;\n", "#endif\n")
     q236 = re.search(r"const uint x_slice = [^;]*;", COOPMAT_Q236_SHADER)
     assert q236, "source moved: x_slice of qmm_coopmat_q236.comp not found"
+    f16c8 = re.search(r"\buint x_slice = [^;]*;", COOPMAT_F16C8_SHADER)
+    assert f16c8, "source moved: x_slice of qmm_coopmat_f16c8.comp not found"
     source = SPLIT_PROBE
     for name, text in {
         "@SPLIT@": split,
         "@TILE@": tile,
         "@Q236@": q236[0],
+        "@F16C8@": f16c8[0],
         "@ROUTE@": route,
         "@CASES@": ", ".join("{" + ", ".join(f"{v}ull" for v in case) + "}" for case in SPLIT_CASES),
     }.items():
@@ -661,16 +676,17 @@ def test_split_prefill_matmul_reads_its_own_activation_rows(tmp_path):
 
 @needs_cxx
 @pytest.mark.parametrize(
-    ("old", "new", "bits", "staged"),
+    ("old", "new", "bits", "layout"),
     [
         ("cp.lhs_offset *= 2u;", "", {4, 8}, 0),
-        ("if (!xbf16_staged && (bits_ == 4 || bits_ == 8)) {", "if (!xbf16_staged) {", {2, 3, 6}, 0),
-        ("if (!xbf16_staged && (bits_ == 4 || bits_ == 8)) {", "if (bits_ == 4 || bits_ == 8) {", {4, 8}, 1),
+        ("!xbf16_staged && !use_cmat8_f16 && (bits_ == 4 || bits_ == 8)", "!xbf16_staged && !use_cmat8_f16", {2, 3, 6}, 0),
+        ("!xbf16_staged && !use_cmat8_f16 && (bits_ == 4 || bits_ == 8)", "!use_cmat8_f16 && (bits_ == 4 || bits_ == 8)", {4, 8}, 1),
+        ("!xbf16_staged && !use_cmat8_f16 && (bits_ == 4 || bits_ == 8)", "!xbf16_staged && (bits_ == 4 || bits_ == 8)", {4}, 2),
     ],
-    ids=["elements_to_every_tile", "doubled_for_2_3_6_bits", "doubled_for_bf16_x"],
+    ids=["elements_to_every_tile", "doubled_for_2_3_6_bits", "doubled_for_bf16_x", "doubled_for_f16c8"],
 )
-def test_split_check_sees_the_wrong_offset_unit(tmp_path, old, new, bits, staged):
+def test_split_check_sees_the_wrong_offset_unit(tmp_path, old, new, bits, layout):
     rows = split_rows(tmp_path, edit(PRIMITIVES, old, new))
     # Every split of the affected tiles goes wrong, and nothing else does.
     for case, (pieces, wrong, _) in zip(SPLIT_CASES, rows, strict=True):
-        assert (wrong > 0) == (pieces > 1 and case[0] in bits and case[1] == staged), case
+        assert (wrong > 0) == (pieces > 1 and case[0] in bits and case[1] == layout), case

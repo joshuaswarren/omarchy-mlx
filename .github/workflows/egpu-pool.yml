@@ -43,6 +43,7 @@ jobs:
       cancel-in-progress: false
     env:
       MLX_OMARCHY_ALLOW_NON_APPLE: '1'
+      MLX_OMARCHY_FOREIGN_ICD: '1'
       EGPU_POOL_RECEIPT: ${{ github.workspace }}/egpu-pool.json
     steps:
       - uses: actions/checkout@v4
@@ -53,7 +54,7 @@ jobs:
           set -euo pipefail
           : "${EGPU_POOL_MODEL:?Configure a local snapshot on the runner}"
           : "${VK_DRIVER_FILES:?Configure the external Vulkan ICDs on the runner}"
-          flock -n /tmp/m1-gpu.lock timeout -k 15s 30m \
+          flock -n /tmp/m1-gpu.lock env -u __EGL_VENDOR_LIBRARY_FILENAMES timeout -k 15s 30m \
             python3 scripts/bench_egpu_pool.py --model "$EGPU_POOL_MODEL" --output "$EGPU_POOL_RECEIPT"
       - name: Recompute throughput, overlap and scaling from raw rounds
         run: |

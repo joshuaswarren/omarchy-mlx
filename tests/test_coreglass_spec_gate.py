@@ -10,7 +10,8 @@ WORKFLOW = Path(__file__).resolve().parents[1] / ".github/workflows/kernel-numer
 GATE = "coreglass-spec-gate"
 SPILL_GATE = "coreglass-spill-occupancy-spec"
 PROOF_GATE = "coreglass-kernel-proof-receipts"
-REQUIRED_GATES = (GATE, SPILL_GATE, PROOF_GATE)
+EGPU_GATE = "egpu-pool-health"
+REQUIRED_GATES = (GATE, SPILL_GATE, PROOF_GATE, EGPU_GATE)
 
 
 class CoreglassWorkflowTests(unittest.TestCase):
@@ -45,6 +46,35 @@ class CoreglassWorkflowTests(unittest.TestCase):
         commands = "\n".join(s.get("run", "") for s in self.jobs[PROOF_GATE]["steps"])
         for command in ("check", "negative-control"):
             self.assertIn(f"coreglass_kernel_proof_receipts.py {command}", commands)
+
+    def test_the_proof_gate_asserts_it_is_not_muted(self):
+        """The freshness checks are deterministic, so a mute in
+        tests/quarantine.txt or a skip/xfail mark would hide exactly the
+        staleness the gate exists to report (issue #3220). The workflow
+        step is pinned here because no other test requires it."""
+        commands = "\n".join(s.get("run", "") for s in self.jobs[PROOF_GATE]["steps"])
+        self.assertIn("coreglass_kernel_proof_receipts.py mute-audit", commands)
+
+    def test_the_numerics_gate_checks_the_pinned_pack_and_its_control(self):
+        """Without this step the numerics pack is unguarded: the gate's own
+        verdict logic runs inside the step (test_coreglass_spec_bundle.py),
+        so no other test requires the workflow to keep it."""
+        lines = [line.strip() for step in self.jobs[GATE]["steps"]
+                 for line in step.get("run", "").splitlines()]
+        for command in ("python3 -P scripts/ci/coreglass_spec_bundle.py check --specs .work/coreglass/specs",
+                        "python3 -P scripts/ci/coreglass_spec_bundle.py negative-control",
+                        "python3 -P tests/test_coreglass_spec_bundle.py -v"):
+            self.assertIn(command, lines)
+
+    def test_the_egpu_gate_runs_the_pinned_health_check_and_its_control(self):
+        steps = self.jobs[EGPU_GATE]["steps"]
+        refs = [s["with"]["ref"] for s in steps
+                if s.get("with", {}).get("repository") == "joshuaswarren/neuralsplice"]
+        self.assertEqual(len(refs), 1)
+        self.assertRegex(refs[0], r"^[0-9a-f]{40}$")
+        commands = "\n".join(s.get("run", "") for s in steps)
+        for command in ("check", "negative-control"):
+            self.assertIn(f"egpu_pool_health_gate.py {command}", commands)
 
     def test_pinned_bundle_and_repository_checks_run_together(self):
         steps = self.jobs[GATE]["steps"]

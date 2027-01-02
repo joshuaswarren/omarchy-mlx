@@ -74,6 +74,7 @@ class TestGatherQmmQ4GroupW2(unittest.TestCase):
         ver = subprocess.run([glslc, "--version"], capture_output=True, text=True, timeout=15, check=False)
         is_glslang_cli = "Glslang Version:" in (ver.stdout + ver.stderr)
         spirv_val = shutil.which("spirv-val")
+        spirv_dis = shutil.which("spirv-dis")
 
         variants = (
             ("r4s8_bf16", ["-DROWS_PER_SG=4", "-DSUBGROUPS=8"]),
@@ -97,6 +98,43 @@ class TestGatherQmmQ4GroupW2(unittest.TestCase):
                         capture_output=True, text=True, timeout=30, check=False,
                     )
                     self.assertEqual(rv.returncode, 0, f"spirv-val {tag}: {rv.stderr}")
+                if spirv_dis is not None:
+                    asm = subprocess.check_output([spirv_dis, str(out)], text=True, timeout=30)
+                    bindings = {int(b) for b in re.findall(r"OpDecorate \S+ Binding (\d+)", asm)}
+                    self.assertEqual(bindings, set(range(8 if tag.startswith("wsum") else 7)), tag)
+
+    def test_exact_affine_gather_across_pair_and_subgroup_tails(self) -> None:
+        if not _gpu_available():
+            self.skipTest("no GPU available")
+        import mlx.core as mx
+        import numpy as np
+
+        rng = np.random.default_rng(173)
+        lhs = np.array([1, 0, 1, 0], dtype=np.uint32)
+        rhs = np.array([2, 1, 0, 2], dtype=np.uint32)
+        for group, k, n in ((32, 544, 35), (64, 1088, 40), (128, 1152, 33)):
+            codes = rng.integers(0, 16, (3, n, k), dtype=np.uint32)
+            shifts = np.arange(8, dtype=np.uint32) * 4
+            words = np.bitwise_or.reduce(codes.reshape(3, n, -1, 8) << shifts, axis=-1)
+            scales = rng.integers(1, 3, (3, n, k // group), dtype=np.int32)
+            biases = rng.integers(-15, 0, scales.shape, dtype=np.int32)
+            x = np.zeros((2, 1, k), dtype=np.int32)
+            x[0, 0, [0, 15, 511, 512, k - 1]] = [1, -1, 1, 1, -1]
+            x[1, 0, [7, 8, group - 1, group, k - 16]] = [-1, 1, -1, 1, 1]
+
+            # Five signed terms of magnitude <= 29 keep every sum exact even in BF16.
+            weights = codes.astype(np.int32) * scales.repeat(group, axis=-1) + biases.repeat(group, axis=-1)
+            expected = x[lhs] @ weights[rhs].swapaxes(1, 2)
+            for dtype in (mx.bfloat16, mx.float16):
+                with self.subTest(group=group, dtype=dtype):
+                    result = mx.gather_qmm(
+                        mx.array(x, dtype), mx.array(words), mx.array(scales, dtype), mx.array(biases, dtype),
+                        lhs_indices=mx.array(lhs), rhs_indices=mx.array(rhs), transpose=True,
+                        group_size=group, bits=4, mode="affine",
+                    )
+                    np.testing.assert_array_equal(
+                        np.array(result.view(mx.uint16)), np.array(mx.array(expected, dtype).view(mx.uint16))
+                    )
 
     def test_runtime_dispatch_and_parity(self) -> None:
         if not _gpu_available():

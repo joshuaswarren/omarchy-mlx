@@ -1,0 +1,1554 @@
+{
+ "arms": {
+  "A": {
+   "tokens_sha256": "3c3452bebf26fbb517b6cf2c609c053b544b9fcd1e14d6b9b691dd2c3e21066a"
+  },
+  "Q": {
+   "acceptance": {
+    "accepted": 850,
+    "by_position": [
+     {
+      "accepted": 170,
+      "offered": 170,
+      "position": 0,
+      "rate": 1.0
+     },
+     {
+      "accepted": 170,
+      "offered": 170,
+      "position": 1,
+      "rate": 1.0
+     },
+     {
+      "accepted": 170,
+      "offered": 170,
+      "position": 2,
+      "rate": 1.0
+     },
+     {
+      "accepted": 170,
+      "offered": 170,
+      "position": 3,
+      "rate": 1.0
+     },
+     {
+      "accepted": 170,
+      "offered": 170,
+      "position": 4,
+      "rate": 1.0
+     }
+    ],
+    "drafted": 850,
+    "overall_rate": 1.0,
+    "per_round": [
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     }
+    ],
+    "rounds": 170,
+    "tokens_per_round": 6.0
+   },
+   "divergence_vs_a": {
+    "differing": 0,
+    "first_differing_index": null,
+    "fraction": 0.0,
+    "tokens": 1024
+   },
+   "tokens_sha256": "3c3452bebf26fbb517b6cf2c609c053b544b9fcd1e14d6b9b691dd2c3e21066a",
+   "truncated_tail": true
+  },
+  "S": {
+   "acceptance": {
+    "accepted": 850,
+    "by_position": [
+     {
+      "accepted": 170,
+      "offered": 170,
+      "position": 0,
+      "rate": 1.0
+     },
+     {
+      "accepted": 170,
+      "offered": 170,
+      "position": 1,
+      "rate": 1.0
+     },
+     {
+      "accepted": 170,
+      "offered": 170,
+      "position": 2,
+      "rate": 1.0
+     },
+     {
+      "accepted": 170,
+      "offered": 170,
+      "position": 3,
+      "rate": 1.0
+     },
+     {
+      "accepted": 170,
+      "offered": 170,
+      "position": 4,
+      "rate": 1.0
+     }
+    ],
+    "drafted": 850,
+    "overall_rate": 1.0,
+    "per_round": [
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     },
+     {
+      "accepted": 5,
+      "drafted": 5
+     }
+    ],
+    "rounds": 170,
+    "tokens_per_round": 6.0
+   },
+   "divergence_vs_a": {
+    "differing": 0,
+    "first_differing_index": null,
+    "fraction": 0.0,
+    "tokens": 1024
+   },
+   "tokens_sha256": "3c3452bebf26fbb517b6cf2c609c053b544b9fcd1e14d6b9b691dd2c3e21066a",
+   "truncated_tail": true
+  }
+ },
+ "config": {
+  "arm_A": "stream_generate(plain_target, prompt, max_tokens)",
+  "arm_Q": "the layerwise mixed weights with draft_model (the merged path)",
+  "arm_S": "the same BF16 weights with draft_model and no quantization",
+  "ceiling_resolution": 0.0009765625,
+  "divergence_ceiling": 0.001,
+  "draft": {
+   "block_size": 8,
+   "load": "load_dflash2 defaults (quant_bits=8, group_size=64)",
+   "vocab": 32
+  },
+  "drafter_fit": "fit_rule over the transition table measured from the dense target",
+  "gate": false,
+  "layerwise": {
+   "bits": [
+    4,
+    8
+   ],
+   "group_sizes": [
+    64,
+    128
+   ],
+   "lm_head_bits": 8,
+   "quantized_linears": 177,
+   "stq_modules": {
+    "model.language_model.layers.0.mlp.experts.down_proj": {
+     "bits": 4,
+     "mode": "pair1-w16-v1"
+    }
+   }
+  },
+  "max_tokens": 1024,
+  "mixed": {
+   "affine_predicate": "4-bit dominant, 8-bit lm_head and k/v, gates native",
+   "binder": "mlx.omarchy_mixed.prepare_mixed",
+   "cpu_stq_inverse": true,
+   "stq": {
+    "bits": 4,
+    "group_size": 128,
+    "mode": "pair1-w16-v1",
+    "path": "model.language_model.layers.0.mlp.experts.down_proj"
+   }
+  },
+  "prompt_copy": false,
+  "prompt_sha256": "66840dda154e8a113c31dd0ad32f7f3a366a80e8136979d8f5a101d3d29d6f72",
+  "prompt_tokens": 8,
+  "rule_target": true,
+  "seed": 0,
+  "target": {
+   "hidden_size": 128,
+   "num_hidden_layers": 24,
+   "vocab_size": 128,
+   "weight_dtype": "mlx.core.float32"
+  }
+ },
+ "environment": {
+  "device": {
+   "type": "cpu"
+  },
+  "dflash2_kernels_enabled": false,
+  "dflash2_py_sha256": "f79a853a26bcf3e94c93802437f8465e0820ee6e32e8afd5d49063ee7e8b5472",
+  "generate_py_sha256": "3ff1e67871041a3a719861e08807d3e33745124b49b04551d8c496f4e6d492eb",
+  "kernel": "7.0.14-37-pve",
+  "loadavg": [
+   89.7314453125,
+   91.49658203125,
+   95.478515625
+  ],
+  "mlx": "0.32.5",
+  "mlx_lm": "0.32.0",
+  "provenance": {
+   "dist_version": "0.32.5",
+   "line": "provenance: mlx 0.32.5 mx=0.32.5 verified=match harness=23c5cc695-dirty core.cpython-311-x86_64-linux-gnu.so=sha256:488b7b2df84f738d libmlx.so=sha256:2ce0d7cd60baff1e",
+   "verified": "match"
+  },
+  "python": "3.11.2",
+  "utc": "2027-01-01T22:29:35+00:00"
+ },
+ "measurement": "per-round speculative acceptance and token divergence from a BF16 plain-greedy baseline on one fixed prompt",
+ "pass": {
+  "quantization_divergence_under_ceiling": true,
+  "speculative_path_is_token_exact": true
+ },
+ "schema": "spec-acceptance-profile/1",
+ "valid_for_comparison": false
+}

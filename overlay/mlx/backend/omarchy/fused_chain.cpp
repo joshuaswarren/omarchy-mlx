@@ -34,6 +34,7 @@
 #include "mlx/backend/omarchy/device.h"
 #include "mlx/backend/omarchy/encoder.h"
 #include "mlx/backend/omarchy/gather_tile_policy.h"
+#include "mlx/backend/omarchy/gather_qmm_prefill_select.h"
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
 #include "mlx/backend/omarchy/tape_index.h"
 #include "mlx/primitives.h"
@@ -3513,6 +3514,13 @@ void hash_fold_config(FoldKeyHasher& h) {
   mix_env(omarchy::env_str("MLX_OMARCHY_GEGLU_FUSION"));
   mix_env(omarchy::env_str("MLX_OMARCHY_RMSNORM_UNIT_WEIGHT"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_SWIGLU_PREFILL"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_DIRECT"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_TILE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT16"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT8"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT8_MIN_RPE"));
+  mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16"));
   mix_env(omarchy::env_str("MLX_OMARCHY_ROUTER_BF16W_FUSE"));
   mix_env(omarchy::env_str("MLX_OMARCHY_QWEN4_ROUTER_FUSED"));
   mix_env(omarchy::env_str("MLX_OMARCHY_GATHER_FP_SWIGLU"));
@@ -9047,42 +9055,22 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
               (caps.subgroup_size == 32u ||
                caps.subgroup_size_32_admitted_max_wg >= 128u) &&
               caps.max_compute_shared_memory_size >= kTileCm16SharedBytes;
-          bool cm8_will_run = false;
-          bool cm8_dtype_ok = false;
-          if (swiglu_dt == float16) {
-            cm8_dtype_ok =
-                caps.shader_float16 && caps.cooperative_matrix_f16_8;
-          }
 #ifdef MLX_OMARCHY_BF16_DIRECT
-          else if (swiglu_dt == bfloat16) {
-            cm8_dtype_ok = caps.cooperative_matrix_bf16_8;
-          }
+          constexpr bool kCm8NativeBf16Compiled = true;
+#else
+          constexpr bool kCm8NativeBf16Compiled = false;
 #endif
-          if (!cm16_will_run && direct_ok && cm8_dtype_ok &&
-              (n_dim % 64) == 0) {
-            const char* cm8_env =
-                omarchy::env_str("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
-            const bool cm8_forced = cm8_env != nullptr &&
-                cm8_env[0] != '\0' && cm8_env[0] != '0';
-            const bool cm8_rows = cm8_forced
-                ? (index_count >= 16)
-                : (index_count >= 64 &&
-                   static_cast<size_t>(index_count) >=
-                       omarchy::gather_qmm_tile_coopmat8_min_rows_per_expert(
-                           caps.device_name) *
-                           tile_experts);
-            constexpr uint32_t kTileCm8SharedBytes =
-                (32u * 5u + 128u * 5u) * 16u + 4u * 64u * 4u + 32u * 8u;
-            cm8_will_run = cm8_rows && (cm8_forced || !tile_disabled) &&
-                (swiglu_dt == float16
-                     ? omarchy::gather_qmm_tile_coopmat8_f16_default_part(
-                           caps.device_name)
-                     : omarchy::gather_qmm_tile_coopmat8_default_part(
-                           caps.device_name)) &&
-                (caps.subgroup_size == 32u ||
-                 caps.subgroup_size_32_admitted_max_wg >= 128u) &&
-                caps.max_compute_shared_memory_size >= kTileCm8SharedBytes;
-          }
+          const bool cm8_will_run = !cm16_will_run &&
+              omarchy::gather_qmm_tile_coopmat8_fold_yields(
+                  caps,
+                  swiglu_dt == float16,
+                  swiglu_dt == bfloat16,
+                  kCm8NativeBf16Compiled,
+                  static_cast<size_t>(index_count),
+                  tile_experts,
+                  n_dim,
+                  direct_ok,
+                  tile_disabled);
           if (cm16_will_run || cm8_will_run) {
             continue;
           }
@@ -11808,7 +11796,7 @@ EagerFusionScope::EagerFusionScope(const std::deque<array>& tape)
   // Fused MoE down-projection GatherQMM(Q4, gs=64, m==1, bf16) + weighted
   // expert sum (Form A: f32 scores + bf16 cast; Form B: bf16 scores).
   // Runs before MoeWeightedSumFold so Q4 decode/small-M sites fold directly
-  // into GatherQmmQ4W2R4S8BF16 (params.flags & 1u, 0-ULP bit-exact).
+  // into the dedicated GatherQmmQ4W2R2S8Wsum kernels (0-ULP bit-exact).
   // Default ON; MLX_OMARCHY_GATHER_Q4_WSUM=0 or MLX_OMARCHY_GATHER_QMM_WORD=0 disables.
   {
     const char* gqw_env = omarchy::env_str("MLX_OMARCHY_GATHER_Q4_WSUM");
@@ -16228,10 +16216,11 @@ bool dispatch_sg8_swiglu(array& node, const GatherQmmSwigluFold& fold, const Str
   // RASTER_GM=4 walks row tiles in groups of 4; a ragged M runs the shifted-last-tile twin.
   const uint32_t m_tiles = (params.matrix_m + kSg8SwigluTileRows - 1u) / kSg8SwigluTileRows;
   const uint32_t groups = (m_tiles + 3u) / 4u * 4u * (params.matrix_n / kSg8SwigluTileCols);
+  const ComputeKernel tile = params.matrix_m % kSg8SwigluTileRows == 0
+      ? ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu
+      : ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM;
   encoder.dispatch_compute(
-      params.matrix_m % kSg8SwigluTileRows == 0
-          ? ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu
-          : ComputeKernel::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM,
+      omarchy::qmm_load_ahead_kernel(caps.device_name, tile),
       buffers, params, std::min(groups, kMaxComputeGroupCountX));
   return true;
 }

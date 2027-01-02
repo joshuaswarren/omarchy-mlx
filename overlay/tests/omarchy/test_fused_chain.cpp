@@ -3912,6 +3912,146 @@ TEST_CASE("f16 gather_qmm swiglu fold is bit-exact") {
   unsetenv("MLX_OMARCHY_GATHER_SWIGLU_F16");
 }
 
+TEST_CASE("sorted bf16 gather_qmm swiglu yields to coopmat8 f16 bridge when enabled and folds when disabled") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  auto& dev = omarchy::get_command_encoder(stream).device();
+  const auto& caps = dev.capabilities();
+  constexpr uint32_t kTileCm8SharedBytes =
+      (32u * 5u + 128u * 5u) * 16u + 4u * 64u * 4u + 32u * 8u;
+  if (!omarchy::gather_qmm_sub_default_part(caps.device_name, caps.driver_sha) ||
+      !caps.storage_buffer_16bit_access || !caps.shader_float16 ||
+      !caps.shader_int16 || !caps.cooperative_matrix_f16_8 ||
+      (caps.subgroup_size != 32u &&
+       caps.subgroup_size_32_admitted_max_wg < 256u) ||
+      (caps.subgroup_operations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) == 0u ||
+      caps.max_compute_work_group_invocations < 256u ||
+      caps.max_compute_work_group_size[0] < 256u ||
+      caps.max_compute_shared_memory_size < kTileCm8SharedBytes ||
+      dev.compute().binding_limit() < 10u) {
+    return;
+  }
+
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+
+  const int E = 4, K = 128, N = 128, M = 128;
+  array wg = multiply(
+      random::normal(Shape{E, N, K}, float32, std::nullopt, stream),
+      array(0.1f), stream);
+  array wu = multiply(
+      random::normal(Shape{E, N, K}, float32, std::nullopt, stream),
+      array(0.1f), stream);
+  auto qg = quantize(wg, 64, 4, "affine", std::nullopt, stream);
+  auto qu = quantize(wu, 64, 4, "affine", std::nullopt, stream);
+  array gs = astype(qg[1], bfloat16, stream);
+  array gb = astype(qg[2], bfloat16, stream);
+  array us = astype(qu[1], bfloat16, stream);
+  array ub = astype(qu[2], bfloat16, stream);
+  array x = astype(
+      random::normal(Shape{1, 1, K}, float32, std::nullopt, stream),
+      bfloat16, stream);
+  std::vector<uint32_t> ids;
+  ids.reserve(M);
+  for (int e = 0; e < E; ++e) {
+    ids.insert(ids.end(), M / E, static_cast<uint32_t>(e));
+  }
+  array rhs(ids.begin(), Shape{M}, uint32);
+  eval({qg[0], qu[0], gs, gb, us, ub, x, rhs});
+  sync_stream(stream);
+
+  auto forward = [&] {
+    array g = gather_qmm(
+        x, qg[0], gs, gb, std::nullopt, rhs, true, 64, 4, "affine",
+        std::nullopt, /*sorted_indices=*/true, stream);
+    array u = gather_qmm(
+        x, qu[0], us, ub, std::nullopt, rhs, true, 64, 4, "affine",
+        std::nullopt, /*sorted_indices=*/true, stream);
+    return multiply(multiply(sigmoid(g, stream), g, stream), u, stream);
+  };
+
+  auto restore_env = [] {
+    unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_TILE");
+    unsetenv("MLX_OMARCHY_GATHER_QMM_SWIGLU_PREFILL");
+    omarchy::env_note_eval();
+  };
+
+  // With the F16 bridge enabled, EagerFusionScope must yield (not fold into
+  // the decode SwiGLU kernel) so gate/up reach GatherQmmTileAffineCoopmat8ExpBF16AsF16.
+  setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8", "1", 1);
+  setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16", "1", 1);
+  setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT", "1", 1);
+  setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT16", "0", 1);
+  setenv("MLX_OMARCHY_GATHER_QMM_TILE", "0", 1);
+  setenv("MLX_OMARCHY_GATHER_QMM_SWIGLU_PREFILL", "0", 1);
+  omarchy::env_note_eval();
+
+  // Prove a standalone gate call takes the F16 bridge kernel under these envs.
+  array single_g = gather_qmm(
+      x, qg[0], gs, gb, std::nullopt, rhs, true, 64, 4, "affine",
+      std::nullopt, /*sorted_indices=*/true, stream);
+  eval({single_g});
+  sync_stream(stream);
+  int64_t gate_kernel = counters().last_dispatched_kernel.load();
+
+  array bridged = forward();
+  uint64_t before = counters().vk_compute_dispatches.load();
+  eval({bridged});
+  sync_stream(stream);
+  uint64_t bridged_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  int64_t bridged_last = counters().last_dispatched_kernel.load();
+
+  // Disable the F16 bridge (and native coopmat8 if the hardware advertises
+  // bf16 8x8x8) so the same sorted pair folds into GatherQmmQ4W2R2S8SwigluBF16.
+  setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16", "0", 1);
+  if (caps.cooperative_matrix_bf16_8) {
+    setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8", "0", 1);
+  }
+  omarchy::env_note_eval();
+
+  array folded = forward();
+  before = counters().vk_compute_dispatches.load();
+  eval({folded});
+  sync_stream(stream);
+  uint64_t folded_dispatches =
+      counters().vk_compute_dispatches.load() - before;
+  int64_t folded_last = counters().last_dispatched_kernel.load();
+
+  restore_env();
+
+  const int64_t bridge_kernel = static_cast<int64_t>(
+      omarchy::ComputeKernel::GatherQmmTileAffineCoopmat8ExpBF16AsF16);
+  const int64_t swiglu_kernel = static_cast<int64_t>(
+      omarchy::ComputeKernel::GatherQmmQ4W2R2S8SwigluBF16);
+  CHECK_EQ(gate_kernel, bridge_kernel);
+  CHECK_NE(bridged_last, swiglu_kernel);
+  CHECK_EQ(folded_last, swiglu_kernel);
+  CHECK_LT(folded_dispatches, bridged_dispatches);
+
+  array bridged_f32 = astype(bridged, float32, stream);
+  array folded_f32 = astype(folded, float32, stream);
+  eval({bridged_f32, folded_f32});
+  sync_stream(stream);
+  REQUIRE_EQ(bridged_f32.size(), folded_f32.size());
+  const float* got_bridged = bridged_f32.data<float>();
+  const float* got_folded = folded_f32.data<float>();
+  double num = 0.0, den = 0.0;
+  for (size_t i = 0; i < folded_f32.size(); ++i) {
+    double d = double(got_bridged[i]) - double(got_folded[i]);
+    num += d * d;
+    den += double(got_folded[i]) * double(got_folded[i]);
+  }
+  double rel_l2 = std::sqrt(num) / std::max(std::sqrt(den), 1e-12);
+  CHECK_LE(rel_l2, 0.01);
+}
+
 TEST_CASE("eager q4 decode gemv residual+norm fold r2s19 vec sibling is bit-exact at width 2048") {
   if (!compute_available()) {
     return;
@@ -4451,6 +4591,65 @@ TEST_CASE("eager q4 decode gemv swiglu r2s19 pipelined p2 variant is bit-exact")
   unsetenv("MLX_OMARCHY_SWIGLU_R2S19");
   unsetenv("MLX_OMARCHY_SWIGLU_R1");
   unsetenv("MLX_OMARCHY_FUSED_GEMV_SWIGLU");
+  omarchy::env_note_eval();
+}
+
+TEST_CASE("eager q4 prefill swiglu load-ahead tiles are bit-exact") {
+  if (!compute_available()) {
+    return;
+  }
+  Stream stream = gpu_stream();
+  enable_fusion();
+  set_compile_mode(CompileMode::disabled);
+  // Same k order as the shipped tile; only the activation reads differ. The twin
+  // returns NaN if a lane holds other matrix cells than it expects, which fails here.
+  // Several column tiles and K steps, not a model's width: a runner without the tile
+  // spends the whole case in the separate steps (39 s of the CI gate at 9728 x 2560).
+  using K = omarchy::ComputeKernel;
+  const int k = 320;
+  const int n = 640;
+  auto gate = make_linear(n, k, bfloat16, stream);
+  auto up = make_linear(n, k, bfloat16, stream);
+  setenv("MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU", "1", 1);
+  // Whole 128-row tiles, then a last tile shifted back over the previous one.
+  for (const int m : {256, 200, 511}) {
+    CAPTURE(m);
+    array x = astype(
+        random::normal(Shape{1, m, k}, float32, std::nullopt, stream), bfloat16, stream);
+    x.eval();
+    sync_stream(stream);
+    auto run = [&](const char* ahead) {
+      setenv("MLX_OMARCHY_QMM_LOAD_AHEAD", ahead, 1);
+      omarchy::env_note_eval();
+      omarchy::clear_fold_plan_cache();
+      array g = project(x, gate, stream);
+      array u = project(x, up, stream);
+      array out = multiply(multiply(g, sigmoid(g, stream), stream), u, stream);
+      eval({out});
+      sync_stream(stream);
+      return std::pair{out, omarchy::trace::counters().last_dispatched_kernel.load()};
+    };
+    const auto [shipped, shipped_kernel] = run("0");
+    const auto [ahead, ahead_kernel] = run("1");
+    expect_bit_exact(shipped, ahead, stream);
+    // The shipped arm is the admission probe: a runner that takes the fused tile
+    // must take its twin. Elsewhere both arms run the separate steps.
+    const bool whole = m % 128 == 0;
+    if (shipped_kernel ==
+        static_cast<int64_t>(
+            whole ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64Swiglu
+                  : K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftM)) {
+      CHECK_EQ(
+          ahead_kernel,
+          static_cast<int64_t>(
+              whole ? K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluAhead
+                    : K::QmmPrefillCoopmatSG8BF16X32FullNLdsPadK64SwigluShiftMAhead));
+    } else {
+      MESSAGE("fused SwiGLU prefill tile not admitted here; only the separate steps ran");
+    }
+  }
+  unsetenv("MLX_OMARCHY_QMM_LOAD_AHEAD");
+  unsetenv("MLX_OMARCHY_FUSED_QMM_PREFILL_SWIGLU");
   omarchy::env_note_eval();
 }
 
@@ -11263,9 +11462,10 @@ TEST_CASE("qwen4 fused bf16 router topk fold is bit-exact") {
   enable_fusion();
   set_compile_mode(CompileMode::disabled);
 
-  const int K_dim = 256;
-  const int top_k = 8;
-  for (int E : {256, 37}) {
+  random::seed(173);
+  for (auto [E, K_dim, top_k] : {std::array{256, 256, 8}, {37, 256, 8},
+                                {256, 2048, 8}, {255, 264, 16}}) {
+    INFO("experts=", E, " width=", K_dim, " top_k=", top_k);
     array w = astype(
         multiply(
             random::normal(Shape{E, K_dim}, float32, std::nullopt, stream),
@@ -11275,11 +11475,15 @@ TEST_CASE("qwen4 fused bf16 router topk fold is bit-exact") {
         stream);
     eval({w});
     sync_stream(stream);
-    for (int M : {1, 4}) {
-      array x = astype(
-          random::normal(Shape{1, M, K_dim}, float32, std::nullopt, stream),
-          bfloat16,
-          stream);
+    for (int M : {1, 4, 64}) {
+      CAPTURE(M);
+      // Tie all experts across the full ticket range on the boundary case.
+      array x = M == 64 ? zeros(Shape{1, M, K_dim}, bfloat16, stream)
+                        : astype(
+                              random::normal(
+                                  Shape{1, M, K_dim}, float32, std::nullopt, stream),
+                              bfloat16,
+                              stream);
       eval({x});
       sync_stream(stream);
 
@@ -11320,10 +11524,11 @@ TEST_CASE("qwen4 fused bf16 router topk fold is bit-exact") {
       sync_stream(stream);
 
       CHECK_LT(fused_dispatches, ref_dispatches);
-      expect_bit_exact(ref_inds, got_inds, stream);
-      expect_bit_exact(ref_scores, got_scores, stream);
-      expect_bit_exact(ref_inds, got2_inds, stream);
-      expect_bit_exact(ref_scores, got2_scores, stream);
+      parity_control::break_parity(got_scores);
+      expect_same_bits(ref_inds, got_inds, stream);
+      expect_same_bits(ref_scores, got_scores, stream);
+      expect_same_bits(ref_inds, got2_inds, stream);
+      expect_same_bits(ref_scores, got2_scores, stream);
     }
   }
   unsetenv("MLX_OMARCHY_QWEN4_ROUTER_FUSED");

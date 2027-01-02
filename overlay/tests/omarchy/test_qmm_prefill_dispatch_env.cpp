@@ -24,6 +24,7 @@
 
 #include "mlx/backend/omarchy/compute.h"
 #include "mlx/backend/omarchy/device.h"
+#include "mlx/backend/omarchy/gather_qmm_prefill_select.h"
 #include "mlx/backend/omarchy/qmm_prefill_select.h"
 
 namespace omarchy = mlx::core::omarchy;
@@ -245,4 +246,286 @@ TEST_CASE("the occupancy floor keeps the compiled value unless the env names one
           setenv("MLX_OMARCHY_QMM_COOPMAT_WG_PER_CORE", "99999999999", 1);
           return omarchy::coopmat_workgroups_per_core();
         }) == static_cast<long>(kClamp32));
+}
+
+TEST_CASE("qmm_cmat8_f16_enabled, hw backing, and f16c8 row/kernel selection on measured G13C") {
+  auto f16_caps = [](const char* name, bool has_f16_8, bool has_bf16_8, uint32_t sg = 32u) {
+    auto c = caps(name, true, sg);
+    c.cooperative_matrix_f16_8 = has_f16_8;
+    c.cooperative_matrix_bf16_8 = has_bf16_8;
+    c.shader_float16 = true;
+    c.storage_buffer_16bit_access = true;
+    c.shader_int16 = true;
+    c.max_compute_work_group_invocations = 1024u;
+    c.max_compute_work_group_size[0] = 1024u;
+    c.max_compute_shared_memory_size = 32768u;
+    return c;
+  };
+  for (bool native_bf16 : {false, true}) {
+    CHECK(in_child([&] {
+            unsetenv("MLX_OMARCHY_QMM_CMAT8_F16");
+            return omarchy::qmm_cmat8_f16_enabled(
+                f16_caps("Apple M1 Max (G13C C0)", true, native_bf16));
+          }) == 0);
+    CHECK(in_child([&] {
+            setenv("MLX_OMARCHY_QMM_CMAT8_F16", "1", 1);
+            return omarchy::qmm_cmat8_f16_enabled(
+                f16_caps("Apple M1 Max (G13C C0)", true, native_bf16));
+          }) == 1);
+  }
+  CHECK(in_child([&] {
+          setenv("MLX_OMARCHY_QMM_CMAT8_F16", "0", 1);
+          return omarchy::qmm_cmat8_f16_enabled(
+                     f16_caps("Apple M1 Max (G13C C0)", true, true))
+              ? 1 : 0;
+        }) == 0);
+  // Unmeasured parts stay off by default even when bf16 8x8x8 is absent
+  // (G14C already defaults to SG4/K64 and must not opt into lower precision).
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_QMM_CMAT8_F16");
+          return omarchy::qmm_cmat8_f16_enabled(
+                     f16_caps("Apple M2 Max (G14C B1)", true, true))
+              ? 1 : 0;
+        }) == 0);
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_QMM_CMAT8_F16");
+          return omarchy::qmm_cmat8_f16_enabled(
+                     f16_caps("Apple M2 Max (G14C B1)", true, false))
+              ? 1 : 0;
+        }) == 0);
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_QMM_CMAT8_F16");
+          return omarchy::qmm_cmat8_f16_enabled(
+                     f16_caps("Apple M1 (G13G B1)", true, false))
+              ? 1 : 0;
+        }) == 0);
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_QMM_CMAT8_F16");
+          return omarchy::qmm_cmat8_f16_enabled(
+                     f16_caps("Apple M1 Ultra (G13D)", true, false))
+              ? 1 : 0;
+        }) == 0);
+  // Explicit opt-in (=1) works on any capable part, but missing features fail closed.
+  CHECK(in_child([&] {
+          setenv("MLX_OMARCHY_QMM_CMAT8_F16", "1", 1);
+          return omarchy::qmm_cmat8_f16_enabled(
+                     f16_caps("Apple M2 Max (G14C B1)", true, false))
+              ? 1 : 0;
+        }) == 1);
+  CHECK(in_child([&] {
+          setenv("MLX_OMARCHY_QMM_CMAT8_F16", "1", 1);
+          return omarchy::qmm_cmat8_f16_enabled(
+                     f16_caps("Apple M1 Max (G13C C0)", false, true))
+              ? 1 : 0;
+        }) == 0);
+  // Physical hardware backing guard (capsim fail-closed on F32-only or limited hosts).
+  constexpr uint32_t kF16C8Shared = 64u * 40u * 2u + 8u * 64u * 4u + 64u * 2u;
+  {
+    auto hw = f16_caps("Apple M1 Max (G13C C0)", true, false);
+    CHECK(omarchy::qmm_cmat8_f16_hw_backed(hw, 64u, kF16C8Shared));
+    CHECK(omarchy::qmm_cmat8_f16_hw_backed(hw, 128u, kF16C8Shared));
+
+    auto f32_only = hw;
+    f32_only.cooperative_matrix_f16_8 = false;
+    CHECK_FALSE(omarchy::qmm_cmat8_f16_hw_backed(f32_only, 64u, kF16C8Shared));
+    CHECK_FALSE(omarchy::qmm_cmat8_f16_hw_backed(f32_only, 128u, kF16C8Shared));
+
+    auto no_f16 = hw;
+    no_f16.shader_float16 = false;
+    CHECK_FALSE(omarchy::qmm_cmat8_f16_hw_backed(no_f16, 64u, kF16C8Shared));
+
+    auto no_16b = hw;
+    no_16b.storage_buffer_16bit_access = false;
+    CHECK_FALSE(omarchy::qmm_cmat8_f16_hw_backed(no_16b, 64u, kF16C8Shared));
+
+    auto no_i16 = hw;
+    no_i16.shader_int16 = false;
+    CHECK_FALSE(omarchy::qmm_cmat8_f16_hw_backed(no_i16, 64u, kF16C8Shared));
+
+    auto sg64 = hw;
+    sg64.subgroup_size = 64u;
+    CHECK_FALSE(omarchy::qmm_cmat8_f16_hw_backed(sg64, 64u, kF16C8Shared));
+
+    auto wg128 = hw;
+    wg128.max_compute_work_group_invocations = 128u;
+    wg128.max_compute_work_group_size[0] = 128u;
+    CHECK(omarchy::qmm_cmat8_f16_hw_backed(wg128, 64u, kF16C8Shared));
+    CHECK_FALSE(omarchy::qmm_cmat8_f16_hw_backed(wg128, 128u, kF16C8Shared));
+
+    auto tiny_smem = hw;
+    tiny_smem.max_compute_shared_memory_size = kF16C8Shared - 1u;
+    CHECK_FALSE(omarchy::qmm_cmat8_f16_hw_backed(tiny_smem, 64u, kF16C8Shared));
+  }
+  // Under cmat8_f16_active, G13C admits 128-row SG8 at M=512 (7 KiB LDS, 4 WG/core)
+  // while the default FP32 path keeps 64-row SG4 below M=1024.
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_QMM_COOPMAT_P64_M");
+          auto c = f16_caps("Apple M1 Max (G13C C0)", true, true);
+          return static_cast<long>(omarchy::coopmat_tile_rows(512u, 32u, c, true, true, false));
+        }) == 64);
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_QMM_COOPMAT_P64_M");
+          auto c = f16_caps("Apple M1 Max (G13C C0)", true, true);
+          return static_cast<long>(omarchy::coopmat_tile_rows(512u, 32u, c, true, true, true));
+        }) == 128);
+  CHECK(omarchy::qmm_g4_pad_f16c8_kernel(128u, true, false, false) ==
+        omarchy::ComputeKernel::QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64FullM);
+  CHECK(omarchy::qmm_g4_pad_f16c8_kernel(128u, true, true, true) ==
+        omarchy::ComputeKernel::QmmPrefillCoopmatSG8BF16F16C8FullNLdsPadK64ShiftMN1);
+  CHECK(omarchy::qmm_g4_pad_f16c8_kernel(64u, true, false, false) ==
+        omarchy::ComputeKernel::QmmPrefillCoopmatSG4BF16F16C8FullNLdsPadK64FullM);
+}
+
+TEST_CASE("gather_qmm G13C prefill selectors admit measured M1 Max only and honor combined predicates") {
+  auto make_cm8_caps = [](const char* name, bool has_bf16_8, bool has_f16_8 = true) {
+    auto c = caps(name, true, 32u);
+    c.storage_buffer_16bit_access = true;
+    c.shader_float16 = true;
+    c.shader_int16 = true;
+    c.cooperative_matrix_f16_8 = has_f16_8;
+    c.cooperative_matrix_bf16_8 = has_bf16_8;
+    c.max_compute_shared_memory_size = 32768u;
+    return c;
+  };
+  CHECK(in_child([] {
+          unsetenv("MLX_OMARCHY_GATHER_Q4_ROWS");
+          return omarchy::gather_qmm_q4_rows_part_enabled("Apple M1 Max (G13C C0)") ? 1 : 0;
+        }) == 1);
+  CHECK(in_child([] {
+          unsetenv("MLX_OMARCHY_GATHER_Q4_ROWS");
+          return omarchy::gather_qmm_q4_rows_part_enabled("Apple M1 Ultra (G13D)") ? 1 : 0;
+        }) == 0);
+  CHECK(in_child([] {
+          unsetenv("MLX_OMARCHY_GATHER_Q4_ROWS");
+          return omarchy::gather_qmm_q4_rows_part_enabled("Apple M4 Pro (G16S B0)") ? 1 : 0;
+        }) == 0);
+  CHECK(in_child([] {
+          setenv("MLX_OMARCHY_GATHER_Q4_ROWS", "0", 1);
+          return omarchy::gather_qmm_q4_rows_part_enabled("Apple M1 Max (G13C C0)") ? 1 : 0;
+        }) == 0);
+  CHECK(in_child([] {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_MIN_RPE");
+          return static_cast<long>(
+              omarchy::gather_qmm_tile_coopmat8_part_min_rpe("Apple M1 Max (G13C C0)"));
+        }) == 24);
+  CHECK(in_child([] {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+          return omarchy::gather_qmm_tile_coopmat8_part_default("Apple M1 Max (G13C C0)") ? 1 : 0;
+        }) == 1);
+  CHECK(in_child([] {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+          return omarchy::gather_qmm_tile_coopmat8_f16_part_default("Apple M1 Max (G13C C0)") ? 1 : 0;
+        }) == 1);
+  CHECK(in_child([] {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_EXPERT");
+          return omarchy::gather_qmm_tile_coopmat8_part_expert("Apple M1 Max (G13C C0)") ? 1 : 0;
+        }) == 1);
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16");
+          auto c = make_cm8_caps("Apple M1 Max (G13C C0)", /*has_bf16_8=*/false);
+          return (omarchy::gather_qmm_tile_coopmat8_bf16_as_f16_admitted(c) ||
+                  omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, false) ||
+                  omarchy::gather_qmm_tile_coopmat8_fold_yields(
+                      c, false, true, false, 128u, 4u, 128, true, false))
+              ? 1 : 0;
+        }) == 0);
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16");
+          auto c = make_cm8_caps("Apple M1 Max (G13C C0)", /*has_bf16_8=*/true);
+          return !omarchy::gather_qmm_tile_coopmat8_bf16_as_f16_admitted(c) &&
+              omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, true);
+        }) == 1);
+  // Eligible sorted BF16 pair with native BF16 off: F16 bridge disabled -> fold DOES NOT yield.
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+          setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16", "0", 1);
+          auto c = make_cm8_caps("Apple M1 Max (G13C C0)", /*has_bf16_8=*/false);
+          return (omarchy::gather_qmm_tile_coopmat8_bf16_as_f16_admitted(c) ||
+                  omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, true) ||
+                  omarchy::gather_qmm_tile_coopmat8_fold_yields(
+                      c, false, true, true, 128u, 4u, 128, true, false))
+              ? 1 : 0;
+        }) == 0);
+  // Same pair with native BF16 off and F16 bridge explicitly enabled -> fold yields.
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+          setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16", "1", 1);
+          auto c = make_cm8_caps("Apple M1 Max (G13C C0)", /*has_bf16_8=*/false);
+          return omarchy::gather_qmm_tile_coopmat8_fold_yields(
+              c, false, true, false, 128u, 4u, 128, true, false) ? 1 : 0;
+        }) == 1);
+  CHECK(in_child([&] {
+          setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8", "0", 1);
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16");
+          auto c = make_cm8_caps("Apple M1 Max (G13C C0)", /*has_bf16_8=*/false);
+          return omarchy::gather_qmm_tile_coopmat8_fold_yields(
+              c, false, true, false, 128u, 4u, 128, true, false) ? 1 : 0;
+        }) == 0);
+  // Unmeasured parts stay off by default even when native BF16 8x8x8 is absent:
+  // G14C (already in part_default), G13G, and G13D must NOT silently take reduced precision.
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16");
+          auto c = make_cm8_caps("Apple M2 Max (G14C C0)", /*has_bf16_8=*/false);
+          return (omarchy::gather_qmm_tile_coopmat8_bf16_as_f16_admitted(c) ||
+                  omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, true) ||
+                  omarchy::gather_qmm_tile_coopmat8_fold_yields(
+                      c, false, true, true, 128u, 4u, 128, true, false))
+              ? 1 : 0;
+        }) == 0);
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16");
+          auto c = make_cm8_caps("Apple M2 Max (G14C C0)", /*has_bf16_8=*/true);
+          return (!omarchy::gather_qmm_tile_coopmat8_bf16_as_f16_admitted(c) &&
+                  omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, true) &&
+                  !omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, false))
+              ? 1 : 0;
+        }) == 1);
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16");
+          auto c = make_cm8_caps("Apple M1 (G13G B1)", /*has_bf16_8=*/false);
+          return (omarchy::gather_qmm_tile_coopmat8_bf16_as_f16_bridge_enabled(c) ||
+                  omarchy::gather_qmm_tile_coopmat8_bf16_as_f16_admitted(c) ||
+                  omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, true))
+              ? 1 : 0;
+        }) == 0);
+  // G13G with only F16_BF16=1 still fails combined admission without COOPMAT8=1.
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+          setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16", "1", 1);
+          auto c = make_cm8_caps("Apple M1 (G13G B1)", /*has_bf16_8=*/false);
+          return omarchy::gather_qmm_tile_coopmat8_bf16_as_f16_admitted(c) ? 1 : 0;
+        }) == 0);
+  // G13G with both COOPMAT8=1 and F16_BF16=1 passes combined admission.
+  CHECK(in_child([&] {
+          setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8", "1", 1);
+          setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16", "1", 1);
+          auto c = make_cm8_caps("Apple M1 (G13G B1)", /*has_bf16_8=*/false);
+          return omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, false) ? 1 : 0;
+        }) == 1);
+  // Unmeasured G13D stays off by default.
+  CHECK(in_child([&] {
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8");
+          unsetenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16");
+          auto c = make_cm8_caps("Apple M1 Ultra (G13D)", /*has_bf16_8=*/false);
+          return omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, false) ? 1 : 0;
+        }) == 0);
+  // Missing required hardware features fail closed even when env-forced.
+  CHECK(in_child([&] {
+          setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8", "1", 1);
+          setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16", "1", 1);
+          auto c = make_cm8_caps("Apple M1 Max (G13C C0)", /*has_bf16_8=*/false);
+          c.shader_int16 = false;
+          return omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, false) ? 1 : 0;
+        }) == 0);
+  CHECK(in_child([&] {
+          setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8", "1", 1);
+          setenv("MLX_OMARCHY_GATHER_QMM_COOPMAT8_F16_BF16", "1", 1);
+          auto c = make_cm8_caps("Apple M1 Max (G13C C0)", /*has_bf16_8=*/false, /*has_f16_8=*/false);
+          return omarchy::gather_qmm_tile_coopmat8_admitted(c, false, true, false) ? 1 : 0;
+        }) == 0);
 }

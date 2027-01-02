@@ -1,0 +1,8318 @@
+{
+ "arms": {
+  "A": {
+   "tokens_sha256": "5fbece56862e755053424fd540f73e9f5213b1c0aa18720469648c00c5db5221"
+  },
+  "Q": {
+   "acceptance": {
+    "accepted": 8,
+    "by_position": [
+     {
+      "accepted": 8,
+      "offered": 1015,
+      "position": 0,
+      "rate": 0.007881773399014778
+     },
+     {
+      "accepted": 0,
+      "offered": 1013,
+      "position": 1,
+      "rate": 0.0
+     },
+     {
+      "accepted": 0,
+      "offered": 1013,
+      "position": 2,
+      "rate": 0.0
+     },
+     {
+      "accepted": 0,
+      "offered": 1012,
+      "position": 3,
+      "rate": 0.0
+     },
+     {
+      "accepted": 0,
+      "offered": 1011,
+      "position": 4,
+      "rate": 0.0
+     }
+    ],
+    "drafted": 5064,
+    "overall_rate": 0.001579778830963665,
+    "per_round": [
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 4
+     },
+     {
+      "accepted": 0,
+      "drafted": 3
+     },
+     {
+      "accepted": 0,
+      "drafted": 1
+     },
+     {
+      "accepted": 0,
+      "drafted": 1
+     }
+    ],
+    "rounds": 1015,
+    "tokens_per_round": 1.0078817733990149
+   },
+   "divergence_vs_a": {
+    "differing": 1015,
+    "first_differing_index": 0,
+    "fraction": 0.9912109375,
+    "tokens": 1024
+   },
+   "tokens_sha256": "a193e32581c790225b0f24695d08391b80e3a79b865340ff318b6fb3d4f6ea54",
+   "truncated_tail": false
+  },
+  "S": {
+   "acceptance": {
+    "accepted": 7,
+    "by_position": [
+     {
+      "accepted": 7,
+      "offered": 1016,
+      "position": 0,
+      "rate": 0.006889763779527559
+     },
+     {
+      "accepted": 0,
+      "offered": 1014,
+      "position": 1,
+      "rate": 0.0
+     },
+     {
+      "accepted": 0,
+      "offered": 1014,
+      "position": 2,
+      "rate": 0.0
+     },
+     {
+      "accepted": 0,
+      "offered": 1013,
+      "position": 3,
+      "rate": 0.0
+     },
+     {
+      "accepted": 0,
+      "offered": 1012,
+      "position": 4,
+      "rate": 0.0
+     }
+    ],
+    "drafted": 5069,
+    "overall_rate": 0.0013809429867824028,
+    "per_round": [
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 1,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 5
+     },
+     {
+      "accepted": 0,
+      "drafted": 4
+     },
+     {
+      "accepted": 0,
+      "drafted": 3
+     },
+     {
+      "accepted": 0,
+      "drafted": 1
+     },
+     {
+      "accepted": 0,
+      "drafted": 1
+     }
+    ],
+    "rounds": 1016,
+    "tokens_per_round": 1.0068897637795275
+   },
+   "divergence_vs_a": {
+    "differing": 0,
+    "first_differing_index": null,
+    "fraction": 0.0,
+    "tokens": 1024
+   },
+   "tokens_sha256": "5fbece56862e755053424fd540f73e9f5213b1c0aa18720469648c00c5db5221",
+   "truncated_tail": false
+  }
+ },
+ "config": {
+  "arm_A": "stream_generate(plain_target, prompt, max_tokens)",
+  "arm_Q": "the layerwise mixed weights with draft_model (the merged path)",
+  "arm_S": "the same BF16 weights with draft_model and no quantization",
+  "ceiling_resolution": 0.0009765625,
+  "divergence_ceiling": 0.001,
+  "draft": {
+   "block_size": 8,
+   "load": "load_dflash2 defaults (quant_bits=8, group_size=64)",
+   "vocab": 32
+  },
+  "drafter_fit": "MarkovSuffixModel(order=2).fit(prompt)",
+  "gate": false,
+  "layerwise": {
+   "bits": [
+    4,
+    8
+   ],
+   "group_sizes": [
+    64,
+    128
+   ],
+   "lm_head_bits": 8,
+   "quantized_linears": 177,
+   "stq_modules": {
+    "model.language_model.layers.0.mlp.experts.down_proj": {
+     "bits": 4,
+     "mode": "pair1-w16-v1"
+    }
+   }
+  },
+  "max_tokens": 1024,
+  "mixed": {
+   "affine_predicate": "4-bit dominant, 8-bit lm_head and k/v, gates native",
+   "binder": "mlx.omarchy_mixed.prepare_mixed",
+   "cpu_stq_inverse": true,
+   "stq": {
+    "bits": 4,
+    "group_size": 128,
+    "mode": "pair1-w16-v1",
+    "path": "model.language_model.layers.0.mlp.experts.down_proj"
+   }
+  },
+  "prompt_copy": false,
+  "prompt_sha256": "8a5f6044fff3cd0bcf5990251b85310b6e315a840d7f5d0f1ba2f84506facb79",
+  "prompt_tokens": 2048,
+  "rule_target": false,
+  "seed": 0,
+  "target": {
+   "hidden_size": 128,
+   "num_hidden_layers": 24,
+   "vocab_size": 128,
+   "weight_dtype": "mlx.core.float32"
+  }
+ },
+ "environment": {
+  "device": {
+   "type": "cpu"
+  },
+  "dflash2_kernels_enabled": false,
+  "dflash2_py_sha256": "f79a853a26bcf3e94c93802437f8465e0820ee6e32e8afd5d49063ee7e8b5472",
+  "generate_py_sha256": "3ff1e67871041a3a719861e08807d3e33745124b49b04551d8c496f4e6d492eb",
+  "kernel": "7.0.14-37-pve",
+  "loadavg": [
+   80.40771484375,
+   92.8173828125,
+   95.92578125
+  ],
+  "mlx": "0.32.5",
+  "mlx_lm": "0.32.0",
+  "provenance": {
+   "dist_version": "0.32.5",
+   "line": "provenance: mlx 0.32.5 mx=0.32.5 verified=match harness=23c5cc695-dirty core.cpython-311-x86_64-linux-gnu.so=sha256:488b7b2df84f738d libmlx.so=sha256:2ce0d7cd60baff1e",
+   "verified": "match"
+  },
+  "python": "3.11.2",
+  "utc": "2027-01-01T22:37:16+00:00"
+ },
+ "measurement": "per-round speculative acceptance and token divergence from a BF16 plain-greedy baseline on one fixed prompt",
+ "pass": {
+  "quantization_divergence_under_ceiling": false,
+  "speculative_path_is_token_exact": true
+ },
+ "schema": "spec-acceptance-profile/1",
+ "valid_for_comparison": false
+}

@@ -282,7 +282,10 @@ def check_acoustic(receipt):
         require(type(level) in (int, float) and -120 < level <= 0, "invalid acoustic frame level")
         previous = frame["t_s"]
     windows = block["windows"]
+    kept_levels = {str(level["slots"]) for level in receipt["levels"]}
     for name in ACOUSTIC_WINDOW_NAMES:
+        if name not in kept_levels and name not in ("idle", "cold") and (receipt.get("ceiling") or {}).get("throttle_engaged"):
+            continue  # a level dropped at the engagement instant has no window
         require(name in windows, f"acoustic evidence missing the {name} window")
     require(windows["idle"]["start_ns"] == receipt["idle_window"]["start_ns"]
             and windows["idle"]["end_ns"] == receipt["idle_window"]["end_ns"],
@@ -314,13 +317,35 @@ def check_acoustic(receipt):
         require(type(level) in (int, float) and -120 < level <= 0, "invalid acoustic band level")
 
 
+def first_engagement_ns(samples):
+    """The first admission sample where the governor is not nominal, or None."""
+    for sample in samples:
+        block = sample.get("admission")
+        if block is not None and block.get("state") != "nominal":
+            return sample["t_ns"]
+    return None
+
+
 def check_admission_windows(receipt, samples, levels):
     """The throttle-engagement contract: inside the idle window and every timed
     slot window, the governor reads nominal with the full ceiling and no cut;
     a sustained transition anywhere in the server log fails the receipt. Non-
-    nominal readings outside those windows are counted, not hidden."""
+    nominal readings outside those windows are counted, not hidden. In the
+    ceiling-not-held mode (`receipt["ceiling"]["throttle_engaged"]`), every
+    kept window must end before the engagement instant: the receipt reports
+    the sustained load before throttle engagement, never after it."""
+    ceiling_block = receipt.get("ceiling") or {}
+    engagement_ns = ceiling_block.get("engagement_ns") if ceiling_block.get("throttle_engaged") else None
     windows = [("idle", receipt["idle_window"]["start_ns"], receipt["idle_window"]["end_ns"])]
     windows += [(str(level["slots"]), level["start_ns"], level["end_ns"]) for level in levels]
+    if engagement_ns is not None:
+        require(bool(receipt.get("thermal_events")), "ceiling-not-held receipt without thermal events")
+        late = [name for name, _start, end_ns in windows if end_ns > engagement_ns]
+        require(not late, f"windows after throttle engagement reported: {', '.join(late)}")
+        # The engagement sample sits exactly at a truncated window's end: every
+        # window check runs on the pre-engagement samples only, and the
+        # post-engagement readings stay in the outside counter, never hidden.
+        samples = [s for s in samples if s["t_ns"] < engagement_ns]
     for name, start_ns, end_ns in windows:
         inside = window_peak(samples, start_ns, end_ns)
         readings = [sample["admission"] for sample in inside if sample.get("admission") is not None]
@@ -401,12 +426,32 @@ def check_header(receipt):
         idle = receipt.get("idle_window")
         require(isinstance(idle, dict) and type(idle.get("start_ns")) is int and type(idle.get("end_ns")) is int, "missing idle window")
         require(idle["end_ns"] - idle["start_ns"] >= IDLE_WINDOW_MIN_S * 1e9, "idle window too short")
-        require(receipt.get("thermal_events") == [], "throttle engagement during the run")
+        # A ceiling-not-held receipt carries the engagement events by design:
+        # the sustained cut is the outcome it records, never a hidden defect.
+        require(receipt.get("thermal_events") == [] or (receipt.get("ceiling") or {}).get("throttle_engaged"), "throttle engagement during the run")
         check_acoustic(receipt)
     return check_samples(temperature["samples"])
 
 
 def summarize(receipt):
+    # The ceiling claim is validated structurally before the acoustic
+    # coverage checks inside check_header: a window that ends after the
+    # claimed engagement instant is the defect, not a truncated acoustic
+    # window beside it.
+    ceiling_block = receipt.get("ceiling") or {}
+    if ceiling_block.get("throttle_engaged"):
+        require(bool(receipt.get("thermal_events")), "ceiling-not-held receipt without thermal events")
+        late = [str(level["slots"]) for level in receipt["levels"] if level["end_ns"] > ceiling_block["engagement_ns"]]
+        require(not late, f"windows after throttle engagement reported: {', '.join(late)}")
+        # The claimed instant must be exactly the first non-nominal admission
+        # sample: any earlier claim would hide the readings before it inside
+        # the pre-engagement window.
+        measured = next(
+            (s["t_ns"] for s in receipt["temperature"]["samples"] if s.get("admission") is not None and s["admission"].get("state") != "nominal"),
+            None,
+        )
+        require(measured is not None, "ceiling-not-held receipt without a non-nominal admission sample")
+        require(ceiling_block.get("engagement_ns") == measured, "claimed engagement instant disagrees with the admission samples")
     samples = check_header(receipt)
     cold = check_wave(receipt["cold"], LEVELS[0], cold=True)
     levels = receipt["levels"]
@@ -414,7 +459,7 @@ def summarize(receipt):
     rows = []
     for level in levels:
         slots, rounds = level["slots"], level["rounds"]
-        require(len(rounds) == REPEATS, "incomplete rounds")
+        require(len(rounds) == REPEATS or (level.get("truncated_at_engagement") and rounds), "incomplete rounds")
         start_ns, end_ns = level["start_ns"], level["end_ns"]
         require(type(start_ns) is int and type(end_ns) is int and 0 <= start_ns < end_ns, "invalid level window")
         check_wave(level["warmup"], slots, cold=False)
@@ -436,11 +481,13 @@ def summarize(receipt):
                 "shared_prefix_tokens": median(m["cached_tokens"] for m in measured),
                 "compute_dispatches": [m["compute_dispatches"] for m in measured],
                 "peak_c": max(s["c"] for s in inside),
-                "peak_fan_rpm": max(fan_inside) if fan_inside else None,
                 "temperature_samples": len(inside),
                 "wall_s": (end_ns - start_ns) / 1e9,
             }
         )
+        if receipt["schema"] == SCHEMA:
+            # A v1 summary has no fan field, and report() compares it for equality.
+            rows[-1]["peak_fan_rpm"] = max(fan_inside) if fan_inside else None
     baseline = rows[0]["aggregate_tok_s"]
     for row in rows:
         row["scaling_vs_first_level"] = row["aggregate_tok_s"] / baseline
@@ -454,14 +501,42 @@ def summarize(receipt):
     fan_samples = [s["fan_rpm"] for s in samples if s.get("fan_rpm") is not None]
     nvidia = receipt["device"]["sensor"] == "nvidia-smi:temperature.gpu"
     require(bool(fan_samples) or nvidia, "no fan RPM samples from the card")
-    summary["peak_fan_rpm"] = max(fan_samples) if fan_samples else None
-    summary["throttle_engaged"] = False
+    summary["throttle_engaged"] = bool((receipt.get("ceiling") or {}).get("throttle_engaged"))
+    measured_engagement_ns = first_engagement_ns(samples)
+    if summary["throttle_engaged"]:
+        # Ceiling-not-held receipt: the headline numbers come from the
+        # sustained load BEFORE throttle engagement, which is exactly what
+        # the G29 goal asks the receipt to record. The structural checks
+        # above verified the engagement is real, claimed at its instant,
+        # and backed by thermal events in the server log.
+        pre = [s for s in samples if s["t_ns"] < measured_engagement_ns]
+        require(bool(pre), "no samples before throttle engagement")
+        post = [s["c"] for s in samples if s["t_ns"] >= measured_engagement_ns]
+        summary["ceiling_not_held"] = True
+        summary["engagement_offset_s"] = round((measured_engagement_ns - pre[0]["t_ns"]) / 1e9, 1)
+        first_event = receipt["thermal_events"][0]
+        for key, out_key in (("temp_c", "engagement_temp_c"), ("pressure", "engagement_pressure"), ("fan_rpm", "engagement_fan_rpm")):
+            if first_event.get(key) is not None:
+                summary[out_key] = first_event[key]
+        summary["thermal_event_count"] = len(receipt["thermal_events"])
+        summary["peak_c"] = max(s["c"] for s in pre)
+        if post:
+            summary["peak_c_after_engagement"] = max(post)
+        fan_pre = [s["fan_rpm"] for s in pre if s.get("fan_rpm") is not None]
+        summary["peak_fan_rpm"] = max(fan_pre) if fan_pre else None
+        fan_post = [s["fan_rpm"] for s in samples if s.get("fan_rpm") is not None and s["t_ns"] >= measured_engagement_ns]
+        if fan_post:
+            summary["peak_fan_rpm_after_engagement"] = max(fan_post)
+    else:
+        require(measured_engagement_ns is None, "throttle engagement in the samples without a ceiling-not-held receipt")
+        summary["peak_fan_rpm"] = max(fan_samples) if fan_samples else None
     summary["admission_non_nominal_outside_windows"] = admission_outside
     windows = receipt["acoustic"]["windows"]
-    summary["laeq_afs_db"] = {name: windows[name]["laeq_afs_db"] for name in ACOUSTIC_WINDOW_NAMES}
-    summary["laeq_idle_to_16_delta_db"] = round(
-        summary["laeq_afs_db"]["16"] - summary["laeq_afs_db"]["idle"], 2
-    )
+    summary["laeq_afs_db"] = {name: windows[name]["laeq_afs_db"] for name in ACOUSTIC_WINDOW_NAMES if name in windows}
+    if "16" in summary["laeq_afs_db"] and "idle" in summary["laeq_afs_db"]:
+        summary["laeq_idle_to_16_delta_db"] = round(
+            summary["laeq_afs_db"]["16"] - summary["laeq_afs_db"]["idle"], 2
+        )
     return summary
 
 
@@ -519,18 +594,38 @@ def report(receipt):
                 f"Peak fan RPM over the run: **{summary['peak_fan_rpm']}** "
                 f"({receipt['fan_rpm_sensor']}, sampled every {SAMPLE_INTERVAL_S} s)."
             ),
-            (
-                "Throttle engagement: **none** — every admission sample in the idle and slot "
-                f"windows reports nominal with the full {max(LEVELS)}-slot ceiling and no cut, "
-                "and the server log records no `[thermal]` sustained transition."
-            ),
-            (
-                "Acoustic equivalents (dB(A) FS, host microphone): "
-                + ", ".join(f"{name} {summary['laeq_afs_db'][name]:.1f}" for name in ACOUSTIC_WINDOW_NAMES)
-                + f"; idle→16-slot delta **{summary['laeq_idle_to_16_delta_db']:.1f} dB**. "
-                + receipt["acoustic"]["method"]
-            ),
         ]
+        if summary["throttle_engaged"]:
+            lines += [
+                (
+                    f"Ceiling NOT held: the governor's first sustained cut lands "
+                    f"{summary['engagement_offset_s']:.0f} s after the first sample at "
+                    f"{summary.get('engagement_temp_c', '?')} °C die (pressure "
+                    f"{summary.get('engagement_pressure', '?')}); every headline number above "
+                    "comes from the sustained load before that instant. "
+                    f"{summary['thermal_event_count']} `[thermal]` sustained transitions are in "
+                    "the server log."
+                ),
+                (
+                    "Acoustic equivalents (dB(A) FS, host microphone): "
+                    + ", ".join(f"{name} {value:.1f}" for name, value in summary["laeq_afs_db"].items())
+                    + ". " + receipt["acoustic"]["method"]
+                ),
+            ]
+        else:
+            lines += [
+                (
+                    "Throttle engagement: **none** — every admission sample in the idle and slot "
+                    f"windows reports nominal with the full {max(LEVELS)}-slot ceiling and no cut, "
+                    "and the server log records no `[thermal]` sustained transition."
+                ),
+                (
+                    "Acoustic equivalents (dB(A) FS, host microphone): "
+                    + ", ".join(f"{name} {summary['laeq_afs_db'][name]:.1f}" for name in ACOUSTIC_WINDOW_NAMES)
+                    + f"; idle→16-slot delta **{summary['laeq_idle_to_16_delta_db']:.1f} dB**. "
+                    + receipt["acoustic"]["method"]
+                ),
+            ]
     return "\n".join(lines)
 
 
@@ -786,13 +881,70 @@ def negative_controls():
     case("admission-ceiling", lambda r: window_sample(r, "16")["admission"].update(max_agent_slots=8), "admission ceiling changed in the 16 window")
     case("admission-multiplier", lambda r: window_sample(r, "8")["admission"].update(batch_size_multiplier=0.5), "admission multiplier changed in the 8 window")
     case("thermal-event", lambda r: r.update(thermal_events=[{"event": "thermal_pressure", "state": "sustained"}]), "throttle engagement during the run")
+    case(
+        "engagement-unclaimed",
+        lambda r: r["temperature"]["samples"].append({
+            "t_ns": r["levels"][2]["end_ns"] + int(SAMPLE_INTERVAL_S * 1e9), "c": 60.0, "fan_rpm": 1500,
+            "admission": {"state": "throttled", "max_agent_slots": 16, "batch_size": 8, "prefill_batch_size": 8,
+                          "batch_size_multiplier": 0.5, "queueing": True, "queued": 0},
+        }),
+        "throttle engagement in the samples without a ceiling-not-held receipt",
+    )
     case("acoustic", lambda r: r.pop("acoustic"), "missing acoustic evidence")
     case("acoustic-window", lambda r: r["acoustic"]["windows"].pop("idle"), "acoustic evidence missing the idle window")
     case("acoustic-laeq", lambda r: r["acoustic"]["windows"]["16"].update(laeq_afs_db=1.0), "window 16 LAeq disagrees with the raw series")
     case("acoustic-series", lambda r: r["acoustic"]["series_1hz"][3].update(laeq_afs_db=-5.0), "window idle LAeq disagrees with the raw series")
     case("idle-short", lambda r: r.update(idle_window={"start_ns": r["idle_window"]["start_ns"], "end_ns": r["idle_window"]["start_ns"] + 10_000_000_000}), "idle window too short")
 
-    survived = []
+    # Positive control for the ceiling-not-held outcome: engagement during the
+    # 16-slot wave, the window truncated at the engagement instant, the full
+    # gate passing on the honest structure.
+    ceiling = synthetic()
+    level16 = ceiling["levels"][2]
+    midpoint = level16["start_ns"] + (level16["end_ns"] - level16["start_ns"]) // 2
+    # The claimed engagement instant is the first admission sample at or after
+    # the midpoint: exactly what the bench claims from its sampler series.
+    engagement_ns = min(
+        s["t_ns"] for s in ceiling["temperature"]["samples"] if s["t_ns"] >= midpoint and s.get("admission") is not None
+    )
+    level16["end_ns"] = engagement_ns
+    level16["rounds"] = level16["rounds"][:1]
+    level16["truncated_at_engagement"] = True
+    throttled = False
+    for sample in ceiling["temperature"]["samples"]:
+        if sample["t_ns"] >= engagement_ns and sample.get("admission") is not None:
+            sample["admission"] = {**sample["admission"], "state": "throttled", "batch_size": 8, "batch_size_multiplier": 0.5}
+            throttled = True
+    window16 = ceiling["acoustic"]["windows"]["16"]
+    window16["end_ns"] = engagement_ns
+    ceiling["ceiling"] = {"throttle_engaged": True, "engagement_ns": engagement_ns, "note": "synthetic ceiling-not-held"}
+    ceiling["thermal_events"] = [{"event": "thermal_pressure", "state": "sustained", "temp_c": 75.3, "pressure": 0.44, "fan_rpm": 1650}]
+    require(throttled, "synthetic ceiling fixture planted no throttled sample")
+    ceiling["summary"] = summarize(ceiling)
+    require(ceiling["summary"]["ceiling_not_held"] is True, "ceiling-not-held summary not marked")
+    require(ceiling["summary"]["throttle_engaged"] is True, "ceiling-not-held summary not engaged")
+    report(ceiling)
+    ceiling_cases = [
+        ("ceiling-events", lambda r: r.update(thermal_events=[]), "ceiling-not-held receipt without thermal events"),
+        ("ceiling-instant", lambda r: r["ceiling"].update(engagement_ns=r["ceiling"]["engagement_ns"] + 500_000_000), "claimed engagement instant disagrees"),
+        ("ceiling-late-window", lambda r: r["levels"][2].update(end_ns=r["levels"][2]["end_ns"] + 2_000_000_000), "windows after throttle engagement reported"),
+        ("ceiling-unclaimed", lambda r: r.update(ceiling={"throttle_engaged": False}), "throttle engagement during the run"),
+        ("ceiling-no-sample", lambda r: [s["admission"].update(state="nominal") for s in r["temperature"]["samples"] if s.get("admission") is not None] and None, "ceiling-not-held receipt without a non-nominal admission sample"),
+    ]
+    survived_ceiling = []
+    for name, mutate, message in ceiling_cases:
+        broken = json.loads(json.dumps(ceiling))
+        mutate(broken)
+        try:
+            broken["summary"] = summarize(broken)
+            report(broken)
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
+            if message not in str(exc):
+                survived_ceiling.append((name, f"wrong message: {exc}"))
+        else:
+            survived_ceiling.append((name, "accepted"))
+    survived = survived_ceiling
+
     for name, mutate, message in cases:
         receipt = synthetic()
         mutate(receipt)

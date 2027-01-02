@@ -8,12 +8,13 @@ name: G24 wired-path ceiling receipt (quantized + speculative ABBA)
 # LIMIT of the wired path, NOT a trained-model 2x claim: the drafter is
 # fitted to the target's measured transition table, and the gate says so.
 #
-#   0  receipt substantiates the wired-path ceiling (Apple Silicon GPU,
+#   0  receipt substantiates the wired-path ceiling (receipted GPU: the
+#      pool's Intel Arc Pro B60 (BMG G21) eGPU or an Apple Silicon iGPU,
 #      provenance verified=match, summary recomputed from the legs,
 #      exact-match parity, bootstrap ratio CI low >= --min-ratio 2.0,
 #      >= --min-cycles 3, >= --min-tokens 64)
 #   2  receipt missing or unreadable
-#   3  malformed (schema, provenance, CPU/non-Apple device, smoke run, CPU
+#   3  malformed (schema, provenance, CPU/non-receipted device, smoke run, CPU
 #      inverse shim, summary not matching legs, ABBA or draft counters
 #      broken, null numbers)
 #   4  the ceiling claim is unmet (too few cycles/tokens, ratio CI below the
@@ -24,19 +25,30 @@ name: G24 wired-path ceiling receipt (quantized + speculative ABBA)
 #
 # Runner: one self-hosted Apple Silicon Linux runner registered per label
 # with the agent's user (labels `self-hosted`, `Linux`, `ARM64`,
-# `omarchy-egpu-pool`) and the omarchy-mlx venv with the pinned mlx build.
-# Like egpu-pool.yml, egpu-slots.yml and g29-runner-smoke.yml this leg
-# takes the host GPU lock itself with `flock -n /tmp/m1-gpu.lock`, so a
-# busy GPU fails the dispatch instead of disturbing another run. The
-# hardware leg only ever runs on reviewed main.
+# `omarchy-egpu-pool`) and the omarchy-mlx serving venv (only ever read:
+# #3226). The leg builds its OWN pinned mlx wheel - from the checked-out
+# main commit, mlx.lock + overlay + patches, so it always carries
+# mx.fast.stq_decode (#3048) - into a $RUNNER_TEMP overlay venv, so a
+# serving wheel that predates #3048 cannot block the leg again.
+# Like egpu-slots.yml this leg reserves the host GPU with `flock -n
+# /tmp/m1-gpu.lock` held by a SACRIFICIAL SIBLING while the benchmark runs
+# outside the holder's tree: the host idle guard SIGTERMs the process tree
+# of any lock holder while the GPU is idle (runs 53027552900 and
+# 53035144365), so an in-tree flock cannot survive the harness's
+# post-GPU finalization. A busy GPU ends the dispatch 75; the locked
+# payload is bounded (`timeout -k 15s 30m`) and the CPU venv + wheel
+# build runs BEFORE any of this (it never touches the GPU). The hardware
+# leg only ever runs on reviewed main.
 
 on:
   pull_request:
     paths:
       - '.github/workflows/g24-egpu-bench.yml'
       - 'scripts/spec_quant_abba.py'
+      - 'scripts/spec_acceptance_profile.py'
       - 'scripts/ci/g24_spec_quant_gate.py'
       - 'tests/test_spec_quant_abba.py'
+      - 'tests/test_spec_acceptance_profile.py'
       - 'tests/test_g24_spec_quant_gate.py'
       - 'tests/stq4_fixture.py'
       - 'tests/test_mlx_lm_inkling2_load.py'
@@ -87,6 +99,7 @@ jobs:
           # The bootstrap helpers import numpy; the harness self-test needs
           # nothing else (no mlx, no model).
           python3 scripts/spec_quant_abba.py --self-test
+          python3 scripts/spec_acceptance_profile.py --self-test
           python3 -m pytest -q tests/test_g24_spec_quant_gate.py
 
   egpu-leg:
@@ -98,7 +111,9 @@ jobs:
     # which is unrelated to this Linux ARM64 runner.
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'joshuaswarren/omarchy-mlx'
     runs-on: [self-hosted, Linux, ARM64, omarchy-egpu-pool]
-    timeout-minutes: 60
+    # 120: the leg now builds the mlx wheel on the runner (a cold cmake
+    # build of the omarchy overlay) before the benchmark.
+    timeout-minutes: 120
     env:
       LEG_PYTHON: ${{ inputs.python }}
       LEG_CYCLES: ${{ inputs.cycles }}
@@ -109,15 +124,28 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Check the interpreter before touching the GPU
+      - name: Check the serving interpreter (the serving venv is only read)
         run: |
           set -euo pipefail
-          "$LEG_PYTHON" -c 'import mlx.core as mx; print("mlx", mx.__version__, mx.default_device()); assert hasattr(mx.fast, "stq_decode"), "the serving mlx build predates mx.fast.stq_decode (#3048); rebuild and reinstall the serving wheel before this leg can run"' || {
-            echo "LEG_PYTHON=$LEG_PYTHON has no usable mlx (or no stq_decode)" >&2
+          # The serving mlx build predates mx.fast.stq_decode (#3048) by
+          # design until its own rebuild lands (#3226 keeps the serving
+          # wheel untouched), so this probe only proves the interpreter is
+          # usable as the overlay venv's parent. The #3232 stq_decode
+          # refusal moved into scripts/ci/g24_leg.sh and now guards the
+          # mlx the leg actually runs (the wheel built in the next step).
+          "$LEG_PYTHON" -c 'import mlx.core as mx; print("serving mlx", mx.__version__, mx.default_device())' || {
+            echo "LEG_PYTHON=$LEG_PYTHON has no usable mlx" >&2
             ls /usr/lib/omarchy-mlx/venv/bin/python "$HOME"/venv*/bin/python 2>/dev/null || true
             exit 3
           }
-      - name: Run the ABBA leg (overlay venv + benchmark under the host GPU lock)
+      - name: Build the pinned mlx wheel into the overlay venv (no GPU, no lock)
+        run: |
+          set -euo pipefail
+          # CPU work only, and it never takes the host GPU lock: it ends
+          # with the #3232 refusal (exit 3, reason in the log) if the mlx
+          # wheel this leg itself produced lacks mx.fast.stq_decode.
+          bash scripts/ci/g24_leg.sh build
+      - name: Run the ABBA leg (benchmark under the host GPU lock)
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/g24"
@@ -126,12 +154,26 @@ jobs:
           # broke the moment it contained an apostrophe or a python -c, and
           # at c5c86b7fca that ended the quoted text early and the benchmark
           # ran outside the lock.
-          flock -n -E 75 /tmp/m1-gpu.lock bash scripts/ci/g24_leg.sh 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
-          rc=${PIPESTATUS[0]}
-          set -e
-          if [ "$rc" -eq 75 ]; then
+          # Sacrificial lock holder, the egpu-slots.yml pattern: jw16's idle
+          # guard SIGTERMs the process TREE of a /tmp/m1-gpu.lock holder
+          # whenever the GPU is idle with the lock held (run 53035144365:
+          # the flock-in-tree shape survived 19.5 min of GPU work and was
+          # killed 139 ms after the harness's last GPU op, so the receipt
+          # never got written). The holder is a sibling, and this
+          # benchmark tree stays outside it: if the holder loses the lock
+          # race, the dispatch ends 75; if the guard reaps the sleep holder
+          # mid-run, the harness's own receipt gates still arbitrate.
+          ( exec 9>/tmp/m1-gpu.lock && flock -n 9 && exec sleep 4000 ) &
+          holder=$!
+          sleep 1
+          if ! kill -0 "$holder" 2>/dev/null; then
             echo "GPU lock /tmp/m1-gpu.lock is busy; dispatch later" >&2
+            exit 75
           fi
+          timeout -k 15s 30m bash scripts/ci/g24_leg.sh bench 2>&1 | tee "$RUNNER_TEMP/g24/run.stdout"
+          rc=${PIPESTATUS[0]}
+          kill "$holder" 2>/dev/null || true
+          set -e
           exit "$rc"
       - name: Upload the leg artifact
         if: always()
