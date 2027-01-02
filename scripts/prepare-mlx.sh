@@ -134,6 +134,8 @@ patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-fast-bool-mask-floor.patch"
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
   < "$ROOT/patches/mlx-omarchy-metal-kernel.patch"
+patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
+  < "$ROOT/patches/mlx-metal-q6-qmv-lookahead.patch"
 # Metal safe_tanh: precise::tanh(+/-inf) returns NaN on Apple GPUs; guard the
 # argument (bit-identical for every finite input, NaN still propagates).
 patch --directory="$STAGING_DIR" --strip=1 --forward --fuzz=0 \
