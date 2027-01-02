@@ -14,6 +14,6 @@ M1 Max 16"	95.54	104.53	4B	512	receipts/2026-11-26-par45-matched-abba/;receipts/
 M3 Air (J613)	27.39	37.48	4B	23	receipts/2026-11-24-m3-j613-j615-parity.md	J613 Linux coopmat-off vs J613 macOS - same board; 23-token prompt on both sides (43.72 tok/s x 0.526 s, 178.08 tok/s x 0.129 s), not the receipt's "512-class"	1
 M4 Pro (J616s)	75.71	94.29	4B	-	receipts/2026-11-21-pr537-j616s-parity.md	source: the #537 comment of 2026-11-21; Linux arm is stock mlx-lm 0.31.3 and predates the r4/r5 fixes	1
 M1 13"	24.374	23.172	4B	512	receipts/2026-11-27-jwm1-final-parity-d56f6af03f/README.md	the receipt's own matched pair (macOS 23.172 vs Linux 24.374, +5.19% macOS-faster, pinned Mesa); supersedes the mixed-receipt pairing	1
-M1 13"	49.20	49.062	2B	512	receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md	R70 refresh on wheel 891a9d0c4 (2026-12-05), SYSTEM driver - the packaged Honeykrisp pin is still broken after the Dec-3 mesa 26.3.x ABI upgrade; pinned-driver row was 49.905/50.030 (12-03)	1
-M1 13"	44.13	48.018	2B	2048	receipts/2026-12-05-r70-g13g-2b-card-row-refresh.md	same stock-driver run; three bounded dips (21.38/33.71/34.37) recorded with the GPU lock held through cooldowns, no collapse	1
+M1 13"	48.34	49.062	2B	512	receipts/2026-12-13-wAY-r70-g13g-2b-card-row-refresh.md	R70 refresh on wheel 5d1eb186 (2026-12-13), stock driver; median of 30 legs, macOS ref 49.062 from the same receipt	1
+M1 13"	43.67	48.018	2B	2048	receipts/2026-12-13-wAY-r70-g13g-2b-card-row-refresh.md	same stock-driver run; median of 30 legs, macOS ref 48.018 from the same receipt	1
 M5 Max	16.04	-	4B	-	receipts/2026-11-28-wb4b3-m5-pstate-remaining-diffs.md	before: 16.2-16.3; macOS 4B pair pending, so unranked	0
