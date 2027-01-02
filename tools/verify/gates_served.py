@@ -28,9 +28,11 @@ LEAKED_CONTROL_TOKENS = (
 )
 VISION_REFUSAL_STATUSES = (400, 404, 415, 422, 501)
 METRIC_LINE = re.compile(r"^([A-Za-z_:][A-Za-z0-9_:]*)(?:\{[^}]*\})?\s+([-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?)$")
-PREFIX_METRIC_DOMAINS = ("prefix_cache", "prompt_cache")
-PREFIX_METRIC_POSITIVE = ("hit", "hits", "reused", "cached")
-PREFIX_METRIC_NEGATIVE = ("miss", "misses", "evict", "eviction", "error", "fail")
+PREFIX_METRIC_POSITIVE = frozenset({"hit", "hits", "reused", "reuse", "cached"})
+PREFIX_METRIC_NEGATIVE = frozenset({
+    "miss", "misses", "uncached", "evict", "evicted", "eviction", "evictions",
+    "error", "errors", "fail", "failed", "failures", "bypass", "bypassed",
+})
 OBSERVABILITY_METRIC_PREFIXES = ("omarchy_mlx:", "mlx_omarchy:", "omarchy:", "rk:")
 COLD_VOCAB = (
     "the", "data", "code", "read", "write", "line", "file", "list", "node", "edge", "path", "port",
@@ -100,12 +102,14 @@ def _png_data_url(rgb: tuple[int, int, int], width: int = 56, height: int = 56) 
 
 
 def _is_prefix_hit_metric(name: str) -> bool:
-    low = name.lower()
-    if any(bad in low for bad in PREFIX_METRIC_NEGATIVE):
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", name.lower()) if tok]
+    if not tokens or any(tok in PREFIX_METRIC_NEGATIVE for tok in tokens):
         return False
-    if "cached_tokens" in low:
+    pairs = {tuple(tokens[i : i + 2]) for i in range(len(tokens) - 1)}
+    if ("cached", "tokens") in pairs:
         return True
-    return any(dom in low for dom in PREFIX_METRIC_DOMAINS) and any(pos in low for pos in PREFIX_METRIC_POSITIVE)
+    has_domain = ("prefix", "cache") in pairs or ("prompt", "cache") in pairs
+    return has_domain and any(tok in PREFIX_METRIC_POSITIVE for tok in tokens)
 
 
 def _parse_prefix_metrics(metrics_text: str) -> dict[str, float]:
@@ -280,8 +284,10 @@ def _run_prefix_cache_check(url: str, model: str, mock: bool = False, timeout_s:
     t1_pt, t2_c, t3_c = int(t1.get("prompt_tokens") or 0), t2.get("cached_tokens"), t3.get("cached_tokens")
     if t2_c is not None and t2_c < max(1, int(t1_pt * 0.5)):
         failures.append(f"turn2 cached_tokens={t2_c} < {max(1, int(t1_pt * 0.5))}")
-    if t3_c is not None and t2_c is not None and t3_c < max(1, int(t2_c * 0.75)):
-        failures.append(f"side-request evicted prefix cache: turn3={t3_c} < turn2={t2_c}")
+    if t3_c is not None:
+        min_t3 = max(1, int(t2_c * 0.75)) if t2_c is not None else max(1, int(t1_pt * 0.5))
+        if t3_c < min_t3:
+            failures.append(f"side-request evicted prefix cache: turn3={t3_c} < {min_t3}")
     if mock:
         if t2_c is None or t3_c is None:
             failures.append("missing cached_tokens on mock prefix_cache check")
@@ -371,7 +377,7 @@ def image_prefix_cache_gate(url: str, model: str | None = None, mock: bool = Fal
             failures.append(f"turn3 image cached_tokens={t3_c} < expected prefix reuse")
         if t4.get("ok") and t4_c is not None and t4_c < max(1, int(t3_pt * 0.75)):
             failures.append(f"turn4 post-image cached_tokens={t4_c} < expected retention")
-        t5_pt, t5_c = int(t5.get("prompt_tokens") or t3_pt), t5.get("cached_tokens")
+        t5_pt, t5_c = int(t5.get("prompt_tokens") or 0), t5.get("cached_tokens")
         min_uncached = max(12, len(post_txt.split()) // 2)
         if t5.get("ok") and t5_c is not None:
             if t5_pt <= 0:
@@ -397,8 +403,10 @@ def image_prefix_cache_gate(url: str, model: str | None = None, mock: bool = Fal
     else:
         if not mock and mode == "text_only_fail_closed" and t1_ttft >= 0.02 and float(t6.get("ttft_s") or 0.0) > 0.5 * t1_ttft:
             failures.append("turn6 post-image text TTFT > 0.50x cold turn1 TTFT")
-        if t6_c is not None and t2_c is not None and t6_c < max(1, int(t2_c * 0.75)):
-            failures.append(f"image request broke text prefix cache: turn6={t6_c} < baseline={t2_c}")
+        if t6_c is not None:
+            min_t6 = max(1, int(t2_c * 0.75)) if t2_c is not None else max(1, int(t1_pt * 0.5))
+            if t6_c < min_t6:
+                failures.append(f"image request broke text prefix cache: turn6={t6_c} < {min_t6}")
     s1, m1 = http_get(url, "/metrics", timeout=15.0)
     after = _parse_prefix_metrics(m1) if s1 == 200 else {}
     deltas = {k: after.get(k, 0.0) - before.get(k, 0.0) for k in set(before) | set(after)}

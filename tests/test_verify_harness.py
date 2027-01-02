@@ -269,10 +269,10 @@ class ThirteenGateHarnessTests(unittest.TestCase):
             self.assertIn("identical or empty answers", res.line)
             self.assertIn("no TTFT speedup, cached_tokens, or /metrics prefix-cache evidence", res.line)
 
-        # 2. Distinct image answers with fast TTFT (<0.02s), omitted cached_tokens, and only prefix_cache_misses_total increasing must fail.
+        # 2. Distinct image answers with fast TTFT (<0.02s), omitted cached_tokens, and only miss/eviction/uncached metrics must fail.
         metrics_seq = [
-            (200, "omarchy_mlx:prefix_cache_misses_total 1\nomarchy_mlx:prefix_cache_evictions_total 0\n"),
-            (200, "omarchy_mlx:prefix_cache_misses_total 5\nomarchy_mlx:prefix_cache_evictions_total 2\n"),
+            (200, "omarchy_mlx:prefix_cache_misses_total 1\nomarchy_mlx:prefix_cache_evictions_total 0\nomarchy_mlx:prefix_cache_uncached_tokens_total 10\n"),
+            (200, "omarchy_mlx:prefix_cache_misses_total 5\nomarchy_mlx:prefix_cache_evictions_total 2\nomarchy_mlx:prefix_cache_uncached_tokens_total 90\n"),
         ]
         replies_distinct = [
             _stub_reply("ack"),
@@ -286,7 +286,7 @@ class ThirteenGateHarnessTests(unittest.TestCase):
             gates_served, "chat_request", side_effect=replies_distinct
         ):
             res = gates_served.image_prefix_cache_gate("http://stub", model="stub", mock=False)
-            self.assertFalse(res.passed, f"cache-miss metrics must not satisfy prefix-cache evidence: {res.line}")
+            self.assertFalse(res.passed, f"non-hit metrics must not satisfy prefix-cache evidence: {res.line}")
             self.assertIn("no TTFT speedup, cached_tokens, or /metrics prefix-cache evidence", res.line)
 
         # 3. cached_tokens=0 with prompt_tokens=0 must fail closed instead of bypassing the ratio guard.
@@ -304,6 +304,23 @@ class ThirteenGateHarnessTests(unittest.TestCase):
             res = gates_served.image_prefix_cache_gate("http://stub", model="stub", mock=False)
             self.assertFalse(res.passed, f"zero cached_tokens with prompt_tokens=0 must fail closed: {res.line}")
             self.assertIn("cached_tokens=0", res.line)
+
+        # 4. turn6 cached_tokens=0 must fail even when turn2 omitted cached_tokens; turn5 missing prompt_tokens must fail even when turn3 had it.
+        t6_zero_replies = [
+            _stub_reply("ack", cached_tokens=None, prompt_tokens=200, ttft_s=0.10),
+            _stub_reply("ok", cached_tokens=None, prompt_tokens=220, ttft_s=0.02),
+            _stub_reply("red", cached_tokens=None, prompt_tokens=260, ttft_s=0.02),
+            _stub_reply("ok", cached_tokens=None, prompt_tokens=280, ttft_s=0.02),
+            _stub_reply("blue", cached_tokens=100, prompt_tokens=0, ttft_s=0.02),
+            _stub_reply("ok", cached_tokens=0, prompt_tokens=240, ttft_s=0.02),
+        ]
+        with umock.patch.object(gates_served, "http_get", return_value=(404, "")), umock.patch.object(
+            gates_served, "chat_request", side_effect=t6_zero_replies
+        ):
+            res = gates_served.image_prefix_cache_gate("http://stub", model="stub", mock=False)
+            self.assertFalse(res.passed, f"turn5 missing prompt_tokens and turn6=0 must fail closed: {res.line}")
+            self.assertIn("turn5 reported cached_tokens without positive prompt_tokens", res.line)
+            self.assertIn("turn6=0", res.line)
 
     def test_nondeterminism_fails_closed_without_load_telemetry(self):
         class _NoLoadClient:
