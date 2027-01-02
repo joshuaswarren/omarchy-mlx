@@ -105,3 +105,24 @@ tests/test_install_sh_contract.py::ServeCliContractTests::test_installer_per_fil
 # attempts ran the Linux 3.14 leg on 3.14.11 and both green reruns on
 # 3.14.10, and all 9 red trees predate #2520, which fixed the 3.14.11
 # path; green on 3.14.11 at 679aa23d88 before the quarantine landed)
+
+# Sweep issue: https://github.com/joshuaswarren/omarchy-mlx/issues/1718
+
+# Red 70-98x across 13-17 branches in the 7 days ending 2026-12-31: the
+# mlx-lm patch-series apply fixture and its dependents red on stale bases
+# ("patch does not apply (mlx-lm version mismatch?)" / ImportError for
+# mlx_lm.models.base symbols); green on current main. Same drift family
+# as the issue-1718 entries above.
+tests/test_apply_mlxlm_series.py::test_full_series_applies[0.32.0]
+tests/test_apply_mlxlm_series.py::test_one_run_is_a_fixed_point[0.32.0]
+tests/test_apply_mlxlm_series.py::test_second_run_is_idempotent[0.32.0]
+tests/test_apply_mlxlm_series.py::test_series_markers_per_line[0.32.0]
+tests/test_server_logprob_skip.py::TestWiring::test_apply_script_applies[0.32.0]
+tests/test_mlx_lm_mtp_stream_and_patch_drift.py::MtpStreamAndPatchDriftContractTests::test_pristine_wheel_stale_mtp_refusal_end_to_end
+tests/test_mlxlm_prefill_step.py::test_prefill_cache_between_chunks_only[0.32.0]
+tests/test_stock_mlxlm_qwen4_routes.py::StockMlxLmQwen4RouteTests::test_already_imported_qwen4_rebinds_gdn_and_wraps_layers
+tests/test_stock_mlxlm_qwen4_routes.py::StockMlxLmQwen4RouteTests::test_auto_routes_install_from_gdn_init_on_upstream_layers_recurrent
+tests/test_stock_mlxlm_qwen4_routes.py::StockMlxLmQwen4RouteTests::test_kill_switches_are_independent_and_disable_cleanly
+tests/test_stock_mlxlm_qwen4_routes.py::StockMlxLmQwen4RouteTests::test_model_cached_prefill_last_logits_and_full_logits_guards
+tests/test_stock_mlxlm_qwen4_routes.py::StockMlxLmQwen4RouteTests::test_prepatched_disk_layers_are_not_double_wrapped
+tests/test_stock_mlxlm_qwen4_routes.py::StockMlxLmQwen4RouteTests::test_qwen4_35b_40layer_decode_dispatch_accounting
