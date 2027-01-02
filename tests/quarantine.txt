@@ -126,14 +126,3 @@ tests/test_stock_mlxlm_qwen4_routes.py::StockMlxLmQwen4RouteTests::test_kill_swi
 tests/test_stock_mlxlm_qwen4_routes.py::StockMlxLmQwen4RouteTests::test_model_cached_prefill_last_logits_and_full_logits_guards
 tests/test_stock_mlxlm_qwen4_routes.py::StockMlxLmQwen4RouteTests::test_prepatched_disk_layers_are_not_double_wrapped
 tests/test_stock_mlxlm_qwen4_routes.py::StockMlxLmQwen4RouteTests::test_qwen4_35b_40layer_decode_dispatch_accounting
-
-# Sweep issue: https://github.com/joshuaswarren/omarchy-mlx/issues/3220
-
-# Red 4x on main + ~50 collector runs on 2026-12-30 while the committed
-# coreglass kernel-proof receipt was stale against device.h; green on
-# main again after regen. Same drift-guard class as the README
-# consistency guard above — muted so the next stale-receipt window
-# cannot red the fleet. Fix-now class: track the issue, regenerate the
-# receipt when pinned sources move.
-tests/test_coreglass_kernel_proof_receipts.py::VerdictTest::test_committed_receipt_is_fresh
-tests/test_coreglass_kernel_proof_receipts.py::GateIntegrationTest::test_check_passes_on_the_committed_receipt
