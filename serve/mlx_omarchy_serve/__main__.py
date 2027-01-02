@@ -37,7 +37,7 @@ import sys
 import time
 from pathlib import Path, PurePosixPath
 
-from . import budget, catalog, warm_cache
+from . import autosize, budget, catalog, warm_cache
 from . import _mlxlm_server as cap_shim
 
 GiB = 1024**3
@@ -323,6 +323,24 @@ def entry_estimate(entry: dict, ctx: int) -> budget.Estimate:
     through mlx-lm) launch a prefill chunk, so they carry its scratch
     (issue #240); every other backend keeps the plain estimate."""
     return budget.entry_estimate(entry, ctx)
+
+
+def auto_size_line(ranked: list[dict]) -> str:
+    """The model tier this host can hold with a zero-OOM KV budget (G27).
+
+    Memory arithmetic over the kind's entries in curated order against live
+    MemAvailable, reported on one line. It changes no pick: the entry it
+    names carries the same auto-serve verdict the table shows.
+    """
+    try:
+        memory = budget.mem_available()
+    except (budget.BudgetError, OSError) as exc:
+        # Unparsable meminfo, or none at all (macOS has no /proc): the
+        # table above already printed; this line is the only thing skipped.
+        return f"auto-size: skipped ({exc})"
+    sizing = autosize.select_tier(ranked, memory)
+    reason = auto_serve_reason(sizing.entry) if sizing.entry is not None else None
+    return autosize.describe(sizing, reason)
 
 
 def resolve_target(target: str | None, cat: dict) -> Resolved:
@@ -921,6 +939,7 @@ def cmd_recommend(args, cat, home) -> int:
               f" gen:{entry['qualification']['generation']['status']}"
               f" http:{entry['qualification']['http']['status']}"
               + (f"  [{note}]" if note else ""))
+    print(auto_size_line(ranked))
     if fits:
         pick = fits[0]
         print(f"pick: {pick['id']} (qualified, compatible, memory fits; other fitting "
