@@ -49,7 +49,7 @@ from __future__ import annotations
 
 import dataclasses
 
-from . import budget
+from . import budget, catalog
 
 GiB = 1024 ** 3
 
@@ -85,6 +85,14 @@ def floor_context(entry: dict) -> int:
     return min(budget.DEFAULT_CONTEXT_TOKENS, int(limit))
 
 
+def context_limit(entry: dict) -> int:
+    """The entry's declared context limit; without one, the catalog schema
+    ceiling. An open-ended entry then reports the cap the budget really
+    allows, not the 4096-token default admission falls back to."""
+    limit = entry["context"]["max_tokens"]
+    return limit if limit is not None else catalog.MAX_CONTEXT_TOKENS
+
+
 def ineligible_reason(entry: dict) -> str | None:
     """Why an entry cannot be part of a zero-OOM claim, or None."""
     memory = entry["memory"]
@@ -117,6 +125,11 @@ def select_tier(entries, memory_bytes: int) -> Sizing:
     budgetable_bytes; among the tiers that do, the largest wins and its
     first fitting candidate is reported together with the context cap the
     budget allows for it (budget.max_fitting_context).
+
+    memory_bytes answers both questions asked here, the budget and the
+    catalog floor (min_mem_gib), and is the same figure pick_recommended
+    holds that floor against: live MemAvailable on a host, installed RAM
+    for a hardware profile.
     """
     budgetable = budgetable_bytes(memory_bytes)
     fitting = []                 # (tier, entry, floor, floor_bytes) in caller order
@@ -140,8 +153,7 @@ def select_tier(entries, memory_bytes: int) -> Sizing:
         for tier, entry, floor, need in fitting:
             if tier != name:
                 continue
-            limit = budget.resolve_context(entry["context"], None)
-            cap = budget.max_fitting_context(entry, limit, budgetable)
+            cap = budget.max_fitting_context(entry, context_limit(entry), budgetable)
             return Sizing(memory_bytes, budgetable, tier, entry, floor, need, cap,
                           smallest, ineligible)
     return Sizing(memory_bytes, budgetable, None, None, 0, 0, 0, smallest, ineligible)

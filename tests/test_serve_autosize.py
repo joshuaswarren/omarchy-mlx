@@ -18,7 +18,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "serve"))
 
-from mlx_omarchy_serve import autosize, budget  # noqa: E402
+from mlx_omarchy_serve import autosize, budget, catalog  # noqa: E402
 
 GiB = 1024 ** 3
 CATALOG = REPO_ROOT / "serve" / "mlx_omarchy_serve" / "catalog.json"
@@ -227,6 +227,22 @@ class TierLadderTests(unittest.TestCase):
         self.assertEqual(autosize.floor_context(small), 512)
         open_ = entry("t", 1.0, 1, 1, context={"max_tokens": None, "trained_tokens": None})
         self.assertEqual(autosize.floor_context(open_), budget.DEFAULT_CONTEXT_TOKENS)
+
+    def test_open_ended_entry_reports_the_cap_the_budget_allows(self):
+        """No declared limit: the cap is bounded by the catalog schema
+        ceiling, not by the 4096-token default admission falls back to."""
+        open_ = entry("test-open-9b", 5.54, 32 * 1024, priority=10,
+                      context={"max_tokens": None, "trained_tokens": None})
+        self.assertEqual(autosize.context_limit(open_), catalog.MAX_CONTEXT_TOKENS)
+        self.assertEqual(autosize.context_limit(NINE_B), MODEL_LIMIT)
+        self.assertEqual(budget.resolve_context(open_["context"], None), 4096)
+        sizing = autosize.select_tier([open_], SIXTEEN_GIB)
+        self.assertEqual((sizing.tier, sizing.entry["id"]), ("standard", "test-open-9b"))
+        self.assertEqual(sizing.context_cap, 156842)
+        self.assertLessEqual(
+            budget.entry_estimate(open_, sizing.context_cap).total, BUDGETABLE_16)
+        self.assertGreater(
+            budget.entry_estimate(open_, sizing.context_cap + 1).total, BUDGETABLE_16)
 
 
 class BundledCatalogTests(unittest.TestCase):

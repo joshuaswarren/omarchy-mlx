@@ -563,6 +563,7 @@ Only a known `kv_bytes_per_token` earns the zero-OOM label; an unknown rate is b
 On a 16 GiB profile that is the large tier on the 2-bit 27B (10.26 GiB at 4096 tokens): the 4-bit 27B fits at no context, and the 9B holds 8192 tokens with room to 156,799.
 At the 16 GB M1's measured 11.46 GiB `MemAvailable` baseline the same rule drops to standard on the 9B.
 `recommend` prints the result for the live host as one read-only `auto-size:` line.
+Where `/proc/meminfo` is absent (macOS) or unparsable the line says it was skipped and nothing else changes.
 It changes no pick: qualification and the recommendation flags still decide what serves.
 
 On the MLX-LM route, [the project shim](../serve/mlx_omarchy_serve/_mlxlm_server.py) enforces prompt plus output within admitted context.

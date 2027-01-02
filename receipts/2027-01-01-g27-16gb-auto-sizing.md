@@ -25,20 +25,45 @@ on a 16 GB machine in this session and no model was loaded.
   compact up to 4 GiB, standard up to 8 GiB, large up to 16 GiB, extended
   above. Only a known `kv_bytes_per_token` is eligible: an unknown rate is
   budgeted as a flat guess elsewhere and is never named zero-OOM here. The
-  result carries the context cap the budget allows. It does not pick a model
-  to serve; qualification and the `recommended` flags still decide that.
+  result carries the context cap the budget allows, bounded by the catalog
+  schema ceiling for an entry that declares no limit. It does not pick a
+  model to serve; qualification and the `recommended` flags still decide
+  that.
 - **`budget.py`**: `max_fitting_context()` is the fit table's context search
   moved here unchanged, including main's measured context-tier step (a tier
   whose measured worker peak exceeds the budget is skipped whole). The fit
   table keeps a private alias, so its export is unchanged.
 - **`__main__.py`**: `recommend` prints one read-only `auto-size:` line for
-  the live host. No pick changes.
+  the live host. No pick changes. On a host with no `/proc/meminfo` (macOS)
+  or an unparsable one the line says it was skipped and nothing else
+  changes. The first cut caught only `BudgetError` and would have raised
+  `FileNotFoundError` out of `recommend` on macOS; found before merge by
+  probing the missing-file case, pinned by a test.
 - **`install.sh`**: ships `autosize.py` (the per-file list the contract test
   compares against the directory).
-- Tests: `tests/test_serve_autosize.py` (new, 19 tests), two `recommend`
+- Tests: `tests/test_serve_autosize.py` (new, 20 tests), three `recommend`
   tests in `tests/test_serve_cli.py`, one member in
   `tests/test_install_sh_contract.py`. Docs: one paragraph in
   `docs/serve.md` under "Memory and context".
+
+## Review
+
+An independent read-only review of the first commit found no blocking
+issue and reproduced the 16 GiB numbers. Its follow-ups:
+
+- applied: an entry with no declared context limit reported a 4096-token
+  cap (the admission default). It now reports the cap the budget allows,
+  bounded by the catalog schema ceiling (156,842 on the 9B-shaped fixture).
+- applied as wording only: the catalog floor (`min_mem_gib`) is held
+  against the same memory figure `pick_recommended` holds it against
+  (live `MemAvailable` on a host). The review suggested `MemTotal`; one
+  semantic in two places was worth more than the cleaner label, so the
+  behavior stays and the docstring now says so.
+- declined: the moved search's comment was called stale. The recheck it
+  describes is the outer loop's next pass; the comment now names it.
+- found here before the review, on the macOS-parity track: the first cut
+  raised `FileNotFoundError` out of `recommend` on a host without
+  `/proc/meminfo` (see the `__main__.py` bullet above).
 
 Rebased onto `origin/main` `3332ae170` (the worktree base `0921bd2c1` was
 132 commits behind, and main had already added `budget.entry_estimate` and
@@ -73,10 +98,10 @@ $ python3 -m pytest -q tests/test_serve_autosize.py tests/test_serve_cli.py \
     tests/test_vram_kv_budget.py tests/test_serve_budget.py tests/test_install_sh_contract.py \
     tests/test_trained_horizon.py tests/test_serve_bootstrap.py \
     tests/test_serve_catalog_refresh.py tests/test_serve_catalog.py
-510 passed, 1 xfailed, 364 subtests passed in 50.68s
+512 passed, 1 xfailed, 364 subtests passed in 45.67s
 
 $ python3 -m pytest -q tests/test_serve_autosize.py
-19 passed in 0.12s
+20 passed in 0.14s
 
 $ PYTHONPATH=serve python3 -m mlx_omarchy_serve.export_fit_table -o fit.json   # vs origin/main's export
 e9a39ec25c912ea42e6a5a97b53cdd1605d7dd83f4829993b4fc8ed75c8bd8df  both, 32556 bytes: byte-identical
@@ -88,21 +113,26 @@ pick: none — no entry passes the auto-serve gate; name a target explicitly to 
 
 $ python3 -m pytest -q <every tests/*.py that imports mlx_omarchy_serve or reads
     install.sh: git grep -l -E "mlx_omarchy_serve|install\.sh|export_fit_table|autosize">   # 61 files
-42 failed, 1729 passed, 71 skipped, 3 xfailed, 18 xpassed, 1256 subtests passed in 467.58s
+41 failed, 1732 passed, 71 skipped, 3 xfailed, 18 xpassed, 1256 subtests passed in 404.12s
 
 The `recommend` line above is from this session's build host (`worker-j1`),
 not a 16 GB machine; its budgetable figure moves with live `MemAvailable`.
 The pick line is the same as before the change.
 
-All 42 failures are pre-existing in this environment, not from this change:
-the same 34 test ids (plus 8 subtests of three `BoundedManagedLogTests`
-functions) fail identically on a pristine `origin/main` `3332ae170`
-checkout. 32 of the 34 are in `tests/test_assistant_pairs.py`; the other
-two (`test_mlxlm_managed.py`, `test_mlx_dist_alias_bounds.py`) fail on main
-as well. The pair-manager failures all read `PairError:
-qwen3-4b-instruct-2507-4bit: no complete local snapshot and downloads are
-disabled (offline mode)`. Re-running only those ids gives the same set on
-both trees; nothing passes on main and fails here.
+The 41 failures are pre-existing in this environment, not from this change.
+How that was established: a first run of the same 61 files failed 34 test
+ids plus 8 subtests (of three `BoundedManagedLogTests` functions).
+Re-running exactly those 34 ids on a pristine `origin/main` `3332ae170`
+checkout failed the same 34; nothing passes on main and fails here. The
+final run on this tree failed 33 ids plus the same 8 subtests, all inside
+that set. 32 of the 33 are in `tests/test_assistant_pairs.py`, all reading
+`PairError: qwen3-4b-instruct-2507-4bit: no complete local snapshot and
+downloads are disabled (offline mode)`; the last is `test_mlxlm_managed.py`
+through the same path. The one id that failed on the first run and passed
+on the final run
+(`test_mlx_dist_alias_bounds.py::PipedInlineStamperBoundsTests::test_bash_stamp_mlx_alias_empty_root_happy_stale_and_adversarial`)
+failed while another full test run shared this host's CPU and passed on the
+final run, with no other change near it; the cause was not investigated.
 
 Mutation checks (copies of the tree under `/tmp`, the worktree untouched):
 
@@ -117,6 +147,13 @@ Mutation checks (copies of the tree under `/tmp`, the worktree untouched):
   (workspace is an unmeasured 25%-of-weights or 1 GiB floor), not a measured
   peak. In particular `bonsai-2-27b-mlx-2bit` at 16 GiB is an estimate only:
   the catalog holds no 16 GB measurement of that entry.
+- Not run on macOS. The missing-`/proc/meminfo` path is covered by a test
+  that raises `FileNotFoundError`, not by a macOS run.
+- Pre-existing and left alone: with an entry that passes the auto-serve
+  gate, `recommend` calls `budget.admit`, which reads `/proc/meminfo`
+  unguarded, so it raises on a host without one. That is `origin/main`
+  behavior before this change (it is reached before the `auto-size:` line)
+  and is not changed here.
 - The installer was exercised through its contract tests and the bootstrap
   suite, not by a user-style install on a fresh machine.
 - `pytest tests` as a whole does not complete on this build host: four

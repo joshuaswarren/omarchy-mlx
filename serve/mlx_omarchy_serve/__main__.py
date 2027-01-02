@@ -334,7 +334,9 @@ def auto_size_line(ranked: list[dict]) -> str:
     """
     try:
         memory = budget.mem_available()
-    except budget.BudgetError as exc:
+    except (budget.BudgetError, OSError) as exc:
+        # Unparsable meminfo, or none at all (macOS has no /proc): the
+        # table above already printed; this line is the only thing skipped.
         return f"auto-size: skipped ({exc})"
     sizing = autosize.select_tier(ranked, memory)
     reason = auto_serve_reason(sizing.entry) if sizing.entry is not None else None

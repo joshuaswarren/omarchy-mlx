@@ -198,6 +198,19 @@ class RecommendTests(CliTestBase):
         self.assertIn("auto-size: skipped (/proc/meminfo has no MemAvailable)", out)
         self.assertIn("pick: none", out)
 
+    def test_recommend_auto_size_line_skips_a_host_without_proc_meminfo(self):
+        """macOS has no /proc/meminfo. Without an eligible entry nothing else
+        reads it, so recommend must still finish; only the line is skipped."""
+        FIXTURE["models"] = []
+        with unittest.mock.patch.object(
+                budget, "mem_available",
+                side_effect=FileNotFoundError(2, "No such file or directory", "/proc/meminfo")):
+            code, out, err = self.run_cli(["recommend"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("auto-size: skipped ([Errno 2] No such file or directory: "
+                      "'/proc/meminfo')", out)
+        self.assertIn("pick: none", out)
+
     def test_auto_pick_prefers_curated_priority_when_recommended_fits(self):
         """When the recommended tier fits, curated priority wins regardless of
         model size — a 96 GiB host and a 16 GiB host both get the same pick."""

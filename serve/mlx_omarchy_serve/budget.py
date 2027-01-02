@@ -339,7 +339,8 @@ def max_fitting_context(entry: dict, max_tokens: int, available_bytes: int) -> i
 
     # At shorter contexts the binding cap can only rise. Holding this step
     # fixed gives a monotone lower bound (scratch still clips to context).
-    # Recheck the resulting upper bound with its actual, possibly larger step.
+    # The outer loop's next pass then rechecks that bound at the top, with
+    # the bound's own actual step, before it is returned.
     hi = max_tokens
     while hi:
         step = entry_prefill_step(entry, hi)
