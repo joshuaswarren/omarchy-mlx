@@ -73,11 +73,7 @@ float bk_load(uint index) {
 #endif
 }
 
-void main() {
-  uint i = gl_GlobalInvocationID.x;
-  if (i >= params.count) {
-    return;
-  }
+void score(uint i) {
   uint heads = params.matrix_m;
   uint nb = params.matrix_n;
   uint width = params.matrix_k;
@@ -110,4 +106,12 @@ void main() {
     acc += max(dot, 0.0);
   }
   output_data.values[params.output_offset + i] = acc * params.alpha;
+}
+
+void main() {
+  // The host clamps the group count at 65535, so each thread strides the grid.
+  uint stride = gl_NumWorkGroups.x * gl_WorkGroupSize.x;
+  for (uint i = gl_GlobalInvocationID.x; i < params.count; i += stride) {
+    score(i);
+  }
 }

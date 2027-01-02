@@ -1,0 +1,90 @@
+{
+ "schema": "coreglass/spec-evidence/v1",
+ "prov": "measured",
+ "source_sha256": "d8d136787e0bb4074ab4894495181cf170f2e0e2fa5d3d1dee33fd563d9082e6",
+ "note": "Vulkan 1.3 dispatch on llvmpipe (LLVM 15.0.6, 256 bits), Mesa lavapipe on x86-64. glslc -O --target-env=vulkan1.3. indexer_expand dispatch: S=2 rows, K+1=256 top tokens, R=4 slots each = 2048 int32 token ids over two workgroups; token ids are small integers, exact in f32. Reference for NUM-ULP-ACCURACY is the pre-change kernel at the same full dispatch: this change adds grid-stride coverage for the host's 65535-group clamp and must leave the full-dispatch output bit-identical \u2014 it does (0 ULP; also verified on the clamped one-group run where the pre-change kernel left 1024 ids unwritten). Two fresh fixed-kernel runs are bitwise identical.",
+ "elements": 2048,
+ "output_sha256": "a5a31a6b1815830ff85a3db0e082429c6eb311dec7f7347bcd58a8cdcdacd8ba",
+ "observations": [
+  {
+   "invariant": "NUM-BIT-DETERMINISM",
+   "dtype": "f32",
+   "candidate": [
+    756.0,
+    428.0,
+    664.0,
+    1029.0,
+    133.0,
+    1542.0,
+    166.0,
+    1015.0,
+    179.0,
+    1796.0,
+    728.0,
+    449.0,
+    1465.0,
+    926.0,
+    1830.0,
+    2047.0
+   ],
+   "reference": [
+    756.0,
+    428.0,
+    664.0,
+    1029.0,
+    133.0,
+    1542.0,
+    166.0,
+    1015.0,
+    179.0,
+    1796.0,
+    728.0,
+    449.0,
+    1465.0,
+    926.0,
+    1830.0,
+    2047.0
+   ]
+  },
+  {
+   "invariant": "NUM-ULP-ACCURACY",
+   "dtype": "f32",
+   "candidate": [
+    756.0,
+    428.0,
+    664.0,
+    1029.0,
+    133.0,
+    1542.0,
+    166.0,
+    1015.0,
+    179.0,
+    1796.0,
+    728.0,
+    449.0,
+    1465.0,
+    926.0,
+    1830.0,
+    2047.0
+   ],
+   "reference": [
+    756.0,
+    428.0,
+    664.0,
+    1029.0,
+    133.0,
+    1542.0,
+    166.0,
+    1015.0,
+    179.0,
+    1796.0,
+    728.0,
+    449.0,
+    1465.0,
+    926.0,
+    1830.0,
+    2047.0
+   ]
+  }
+ ]
+}
