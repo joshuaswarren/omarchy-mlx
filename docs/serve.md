@@ -555,6 +555,7 @@ It must never make fit depend on swap, silent model substitution, or CPU tensor 
 
 On a discrete GPU, the admitted context also passes the device-local KV budget (`serve/mlx_omarchy_serve/vram_kv.py`): the cap is the card heap minus the resident weights and the workspace reserve, in bytes per token, and an over-budget `--context` is clamped to it with a warning.
 The KV cache then stays in VRAM for every admitted request.
+For 6 GB class discrete cards (GTX 1660 Super class), `vram_kv.py` also defines `GTX_1660_SUPER_6GB_PROFILE` (3.75 bpw `FITQ` with `IQ3_XS` fallback and 8-bit quantized KV at 8192 max context) and `plan_vram_kv_budget()`, which reserves workspace, backend weight headroom (`64 MiB`), and full max-context KV plus one growth block so whole-card fits and `MLX_OMARCHY_HYBRID_OFFLOAD=1` splits stay within VRAM without OOM.
 
 On the MLX-LM route, [the project shim](../serve/mlx_omarchy_serve/_mlxlm_server.py) enforces prompt plus output within admitted context.
 It pins MLX-LM 0.31.3, rejects invalid token arguments, and limits generation concurrency to one.
