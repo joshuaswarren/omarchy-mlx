@@ -4,6 +4,13 @@ Everything here is CONSERVATIVE and labeled. The goal is to refuse a model
 that does not fit before any download or load, never to trade an OOM/swap
 death for a false "fits".
 
+Two entry-level helpers sit on top of the estimate and add no math of their
+own: entry_estimate() is what serve admits for a catalog entry at a context
+(weights + KV + workspace, the prefill chunk its backend launches, and any
+measured worker peak), and max_fitting_context() is the largest context of
+that entry whose estimate fits in a byte budget (the context cap of a host;
+0 when none fits).
+
 Estimate model (per catalog entry, at an explicit context limit):
 
     required = weights + kv + workspace
@@ -315,6 +322,45 @@ def estimate_required(memory: dict, context_tokens: int,
     if not kv_known:
         workspace += UNKNOWN_KV_MARGIN
     return Estimate(weights, kv, kv_known, workspace, False, weights + kv + workspace)
+
+
+def max_fitting_context(entry: dict, max_tokens: int, available_bytes: int) -> int:
+    """Largest context (<= max_tokens) whose estimate fits in available_bytes,
+    or 0 when no context fits: the context cap of a host for this entry.
+
+    Measured context tiers are honored the way entry_estimate honors them:
+    a tier whose measured worker peak exceeds the budget is skipped whole,
+    because within one tier no change of prefill step can make it fit.
+    """
+    def fits(context: int, step: int | None) -> bool:
+        return estimate_required(
+            entry["memory"], context, step, model_id=entry["id"]
+        ).total <= available_bytes
+
+    # At shorter contexts the binding cap can only rise. Holding this step
+    # fixed gives a monotone lower bound (scratch still clips to context).
+    # Recheck the resulting upper bound with its actual, possibly larger step.
+    hi = max_tokens
+    while hi:
+        step = entry_prefill_step(entry, hi)
+        if step is not None:
+            peak = backend_context_peak_bytes(entry, hi)
+            if peak is not None and peak > available_bytes:
+                # Another tier can have a lower measured peak. Within
+                # this one no change of prefill step can make it fit.
+                tiers = (entry.get("extension") or {}).get("backend_context_peak_bytes_by_tokens") or {}
+                hi = max([DEFAULT_CONTEXT_TOKENS] + [int(t) for t in tiers if int(t) < hi])
+                continue
+        if fits(hi, step):
+            return hi
+        lo, hi = 0, hi - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if fits(mid, step):
+                lo = mid
+            else:
+                hi = mid - 1
+    return 0
 
 
 def require_positive_context(requested: int) -> None:

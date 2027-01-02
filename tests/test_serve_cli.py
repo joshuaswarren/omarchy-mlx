@@ -155,6 +155,49 @@ class RecommendTests(CliTestBase):
         self.assertEqual(code, 0)
         self.assertIn("none", out)
 
+    def test_recommend_reports_the_zero_oom_tier_without_changing_the_pick(self):
+        """G27: the fixture host has 16 GiB available. The auto-size line names
+        the largest model tier that fits with a zero-OOM KV budget (the 2-bit
+        27B; the 4-bit 27B fits at no context), and the curated pick is the
+        same as before the line existed."""
+        FIXTURE["models"] = [
+            fixture_entry(),
+            fixture_entry(id="test-chat-27b-2bit", repo="mlx-community/Test-Chat-27b-2bit",
+                          priority=4,
+                          memory={"weights_bytes": int(8.01 * GiB),
+                                  "kv_bytes_per_token": 64 * 1024,
+                                  "peak_estimate_bytes": None}),
+            fixture_entry(id="test-chat-9b", repo="mlx-community/Test-Chat-9b",
+                          priority=10,
+                          memory={"weights_bytes": int(5.54 * GiB),
+                                  "kv_bytes_per_token": 32 * 1024,
+                                  "peak_estimate_bytes": None}),
+            fixture_entry(id="test-chat-27b-4bit", repo="mlx-community/Test-Chat-27b-4bit",
+                          priority=1,
+                          memory={"weights_bytes": int(14.95 * GiB),
+                                  "kv_bytes_per_token": 64 * 1024,
+                                  "peak_estimate_bytes": None}),
+        ]
+        code, out, _ = self.run_cli(["recommend"])
+        self.assertEqual(code, 0)
+        self.assertIn("auto-size: 16.00 GiB memory, 14.00 GiB budgetable -> tier large "
+                      "(weights <= 16 GiB): test-chat-27b-2bit fits from 4096 tokens (",
+                      out)
+        self.assertIn("zero-OOM context cap ", out)
+        self.assertNotIn("test-chat-27b-4bit fits", out)
+        # Still the curated-priority winner; the line reports, it never picks.
+        self.assertIn("pick: test-chat-4b", out)
+
+    def test_recommend_auto_size_line_skips_an_unreadable_meminfo(self):
+        FIXTURE["models"] = []
+        with unittest.mock.patch.object(
+                budget, "mem_available",
+                side_effect=budget.BudgetError("/proc/meminfo has no MemAvailable")):
+            code, out, _ = self.run_cli(["recommend"])
+        self.assertEqual(code, 0)
+        self.assertIn("auto-size: skipped (/proc/meminfo has no MemAvailable)", out)
+        self.assertIn("pick: none", out)
+
     def test_auto_pick_prefers_curated_priority_when_recommended_fits(self):
         """When the recommended tier fits, curated priority wins regardless of
         model size — a 96 GiB host and a 16 GiB host both get the same pick."""

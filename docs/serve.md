@@ -556,6 +556,15 @@ It must never make fit depend on swap, silent model substitution, or CPU tensor 
 On a discrete GPU, the admitted context also passes the device-local KV budget (`serve/mlx_omarchy_serve/vram_kv.py`): the cap is the card heap minus the resident weights and the workspace reserve, in bytes per token, and an over-budget `--context` is clamped to it with a warning.
 The KV cache then stays in VRAM for every admitted request.
 
+On a unified-memory host, [autosize.py](../serve/mlx_omarchy_serve/autosize.py) answers the RAM-side question (G27): which model tier the host can hold with a zero-OOM KV budget.
+A tier is a memory class of the checkpoint by weights bytes: compact up to 4 GiB, standard up to 8 GiB, large up to 16 GiB, extended above.
+The rule takes the largest tier with a candidate whose estimate at the minimum context (4096 tokens, or the entry's own lower limit) fits in the host's memory minus the 2 GiB safety reserve, and reports the largest context the budget then allows for it.
+Only a known `kv_bytes_per_token` earns the zero-OOM label; an unknown rate is budgeted as a flat guess elsewhere and is passed over here.
+On a 16 GiB profile that is the large tier on the 2-bit 27B (10.26 GiB at 4096 tokens): the 4-bit 27B fits at no context, and the 9B holds 8192 tokens with room to 156,799.
+At the 16 GB M1's measured 11.46 GiB `MemAvailable` baseline the same rule drops to standard on the 9B.
+`recommend` prints the result for the live host as one read-only `auto-size:` line.
+It changes no pick: qualification and the recommendation flags still decide what serves.
+
 On the MLX-LM route, [the project shim](../serve/mlx_omarchy_serve/_mlxlm_server.py) enforces prompt plus output within admitted context.
 It pins MLX-LM 0.31.3, rejects invalid token arguments, and limits generation concurrency to one.
 Prompt-cache entries add to the admitted memory bound.

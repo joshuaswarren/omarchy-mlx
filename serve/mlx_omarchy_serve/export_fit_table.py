@@ -48,36 +48,9 @@ _PATH_SEPS = tuple(s for s in (os.sep, os.altsep) if s)
 _TMP_ATTEMPTS = 16
 
 
-def _max_fitting_context(entry: dict, max_tokens: int, available_bytes: int) -> int:
-    def fits(context: int, step: int | None) -> bool:
-        return budget.estimate_required(
-            entry["memory"], context, step, model_id=entry["id"]
-        ).total <= available_bytes
-
-    # At shorter contexts the binding cap can only rise. Holding this step
-    # fixed gives a monotone lower bound (scratch still clips to context).
-    # Recheck the resulting upper bound with its actual, possibly larger step.
-    hi = max_tokens
-    while hi:
-        step = budget.entry_prefill_step(entry, hi)
-        if step is not None:
-            peak = budget.backend_context_peak_bytes(entry, hi)
-            if peak is not None and peak > available_bytes:
-                # Another tier can have a lower measured peak. Within
-                # this one no change of prefill step can make it fit.
-                tiers = (entry.get("extension") or {}).get("backend_context_peak_bytes_by_tokens") or {}
-                hi = max([budget.DEFAULT_CONTEXT_TOKENS] + [int(t) for t in tiers if int(t) < hi])
-                continue
-        if fits(hi, step):
-            return hi
-        lo, hi = 0, hi - 1
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            if fits(mid, step):
-                lo = mid
-            else:
-                hi = mid - 1
-    return 0
+# The context search lives in budget.max_fitting_context; the name stays for
+# the tests that pin _fit_cell's numbers.
+_max_fitting_context = budget.max_fitting_context
 
 
 def _fit_cell(entry: dict, gib: int) -> dict:
