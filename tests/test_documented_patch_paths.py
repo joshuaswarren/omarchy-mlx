@@ -29,8 +29,6 @@ those cases when pip or the network cannot provide them.
 import base64
 import hashlib
 import pathlib
-import re
-import shutil
 import subprocess
 import sys
 import zipfile
@@ -94,26 +92,6 @@ def _run_apply(script: pathlib.Path, tree: pathlib.Path) -> subprocess.Completed
                           capture_output=True, text=True, timeout=600)
 
 
-def _prefix_layout(root: pathlib.Path) -> pathlib.Path:
-    """The installed-prefix layout install.sh stages under $PREFIX: the apply
-    script at the top, patches/ (flat 0.31.3 names) beside it, and the whole
-    patches/mlx-lm-0.32/ directory, plus every scripts/*.py helper it names."""
-    prefix = root / "prefix"
-    prefix.mkdir()
-    shutil.copy(SCRIPT, prefix / "apply-mlx-lm-patches.sh")
-    shutil.copytree(REPO / "patches", prefix / "patches")
-    # patches/ also carries the core-MLX (non mlx-lm) patches the installer
-    # never downloads; mirror its fetch exactly.
-    for p in (prefix / "patches").glob("*.patch"):
-        if not p.name.startswith("mlx-lm-"):
-            p.unlink()
-    (prefix / "scripts").mkdir()
-    for helper in set(re.findall(r"scripts/([a-z0-9_-]+\.py)",
-                                 SCRIPT.read_text())):
-        shutil.copy(REPO / "scripts" / helper, prefix / "scripts" / helper)
-    return prefix
-
-
 @pytest.fixture(scope="module", params=VERSIONS)
 def version(request):
     return request.param
@@ -156,10 +134,9 @@ def test_prefix_layout_reaches_the_reference_count(
     ('patches/mlx-lm-0.32 is missing from the prefix'), which left the Muse
     quick start and any upgraded venv on stock mlx-lm."""
     root = tmp_path_factory.mktemp(f"prefix-{version}")
-    prefix = _prefix_layout(root)
     tree = root / "venv"
     _pristine_site(wheels, tree)
-    r = _run_apply(prefix / "apply-mlx-lm-patches.sh", tree)
+    r = _patch_venv(tree, root / "prefix")
     detail = r.stdout[-500:] + r.stderr[-300:]
     assert r.returncode == 0, f"prefix apply failed on {version}:\n{detail}"
     assert f"mlx-lm patch series: {'patches/mlx-lm-0.32' if version == '0.32.0' else 'patches'}" in r.stdout
@@ -216,13 +193,9 @@ def test_fetch_covers_both_series():
     assert 'grep -oE \'mlx-lm-[a-z0-9-]+\\.patch\'' in fetch
 
 
-def test_patch_venv_creates_a_missing_prefix(tmp_path):
-    """The release-wheel path has no earlier installer step, so the install
-    prefix does not exist. --patch-venv must create it and lay out the apply
-    script, both patch series and the helper scripts under it (curl exit 23
-    'Failure writing output' before the fix). The curl shim serves the same
-    release-tag paths out of this checkout; no network."""
-    shim_dir = tmp_path / "bin"
+def _patch_venv(venv, prefix):
+    """Run the release installer with the checkout standing in for the raw tag."""
+    shim_dir = prefix.parent / "bin"
     shim_dir.mkdir()
     shim = shim_dir / "curl"
     shim.write_text(
@@ -230,23 +203,31 @@ def test_patch_venv_creates_a_missing_prefix(tmp_path):
         "url=; out=\n"
         'while [ $# -gt 0 ]; do case $1 in -o) out=$2; shift ;; http*) url=$1 ;; esac; shift; done\n'
         'rel=${url#https://raw.githubusercontent.com/joshuaswarren/omarchy-mlx/vtest/}\n'
-        f'src={REPO}/$rel\n'
+        'src=$MIRROR/$rel\n'
         '[ -f "$src" ] || exit 22\n'
         'cp "$src" "$out"\n')
     shim.chmod(0o755)
+    env = {"PATH": f"{shim_dir}:{pathlib.Path(sys.executable).parent}:/usr/bin:/bin",
+           "HOME": str(prefix.parent), "MIRROR": str(REPO),
+           "MLX_OMARCHY_HOME": str(prefix), "MLX_OMARCHY_VERSION": "vtest"}
+    return subprocess.run(["bash", str(INSTALLER), "--patch-venv", str(venv)],
+                          capture_output=True, text=True, env=env, timeout=600, check=False)
+
+
+def test_patch_venv_creates_a_missing_prefix(tmp_path):
+    """The release-wheel path starts without a prefix or checkout."""
     venv = tmp_path / "venv"
     venv.mkdir()
     prefix = tmp_path / "no-such-prefix"
-    env = {"PATH": f"{shim_dir}:/usr/bin:/bin", "HOME": str(tmp_path),
-           "MLX_OMARCHY_HOME": str(prefix), "MLX_OMARCHY_VERSION": "vtest"}
-    r = subprocess.run(["bash", str(INSTALLER), "--patch-venv", str(venv)],
-                       capture_output=True, text=True, env=env, timeout=120, check=False)
+    r = _patch_venv(venv, prefix)
     # The apply step itself fails on an empty venv; what matters is the fetch.
     assert "Failure writing output" not in r.stderr + r.stdout, r.stderr[-300:]
     assert (prefix / "apply-mlx-lm-patches.sh").is_file(), r.stdout[-300:] + r.stderr[-300:]
     assert list((prefix / "patches").glob("mlx-lm-*.patch")), "flat series missing"
     assert list((prefix / "patches" / "mlx-lm-0.32").glob("mlx-lm-*.patch")), "0.32 series missing"
-    assert (prefix / "scripts").is_dir()
+    assert (prefix / "scripts/install-vendored-mlx-lm-models.sh").is_file()
+    for source in (REPO / "scripts/vendor").rglob("*.py"):
+        assert (prefix / source.relative_to(REPO)).read_bytes() == source.read_bytes()
 
 
 def test_release_wheel_doc_ends_with_the_patch_command():

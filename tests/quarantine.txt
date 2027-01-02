@@ -54,8 +54,6 @@ tests/test_matmul_vec_wide_bf16.py::test_contract
 # bases - same drift family as the issue-1450 entries below.
 tests/test_documented_patch_paths.py::test_checkout_apply_count[0.31.3]
 tests/test_documented_patch_paths.py::test_checkout_apply_count[0.32.0]
-tests/test_documented_patch_paths.py::test_prefix_layout_reaches_the_reference_count[0.31.3]
-tests/test_documented_patch_paths.py::test_prefix_layout_reaches_the_reference_count[0.32.0]
 tests/test_mlxlm_kv_presize.py::test_decode_part_is_bounded[0.31.3]
 tests/test_mlxlm_kv_presize.py::test_decode_part_is_bounded[0.32.0]
 tests/test_mlxlm_kv_presize.py::test_first_chunk_decides_the_rest_of_the_prefill[0.31.3]
@@ -94,10 +92,6 @@ tests/test_mlxlm_speculative_lookup.py::test_verify_pass_sets_and_restores_the_g
 tests/test_mlxlm_speculative_lookup.py::test_verify_pass_sets_and_restores_the_gdn_sequential_route[0.32.0]
 tests/test_mlxlm_speculative_lookup.py::test_verify_pass_sets_and_restores_the_routes[0.31.3]
 tests/test_mlxlm_speculative_lookup.py::test_verify_pass_sets_and_restores_the_routes[0.32.0]
-
-# Red 7x across 2 branches: the installer per-file lists drifted from the
-# source trees on a shared base.
-tests/test_install_sh_contract.py::ServeCliContractTests::test_installer_per_file_lists_cover_the_source_trees
 
 # Sweep issue: https://github.com/joshuaswarren/omarchy-mlx/issues/2579
 

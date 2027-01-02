@@ -16,6 +16,7 @@ import stat
 import struct
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import types
 import unittest
@@ -1248,39 +1249,22 @@ class PipedInlineStamperBoundsTests(unittest.TestCase):
                 self.assertIn(name, inline_defs)
                 self.assertEqual(inline_defs[name], script_defs[name])
 
-    def _run_bash_stamp_empty_root(
-        self,
-        vpy: Path,
-        *,
-        fsize: int | None = None,
-    ) -> subprocess.CompletedProcess[str]:
+    def _run_bash_stamp_empty_root(self, vpy: Path) -> subprocess.CompletedProcess[str]:
         fn_src = _extract_stamp_mlx_alias_fn()
         cmd = f'set -euo pipefail\nROOT=""\n{fn_src}\nstamp_mlx_alias "$1"\n'
-
-        def set_fsize():
-            assert fsize is not None
-            resource.setrlimit(resource.RLIMIT_FSIZE, (fsize, fsize))
 
         return subprocess.run(
             ["bash", "-c", cmd, "install.sh", str(vpy)],
             capture_output=True,
             text=True,
             timeout=10,
-            preexec_fn=set_fsize if fsize is not None else None,
         )
 
     def _make_venv_site(self, root: Path, name: str) -> tuple[Path, Path]:
         env = root / name
         venv.create(env, with_pip=False)
-        vpy = env / "bin" / "python"
-        site = Path(
-            subprocess.check_output(
-                [str(vpy), "-c", "import sysconfig; print(sysconfig.get_path('purelib'))"],
-                text=True,
-                timeout=5,
-            ).strip()
-        )
-        return vpy, site
+        site = sysconfig.get_path("purelib", scheme="venv", vars={"base": str(env)})
+        return env / "bin" / "python", Path(site)
 
     def test_bash_stamp_mlx_alias_empty_root_happy_stale_and_adversarial(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1364,7 +1348,11 @@ class PipedInlineStamperBoundsTests(unittest.TestCase):
             stale_fs = site_fs / "mlx-0.32.3.dist-info"
             stale_fs.mkdir()
             (stale_fs / "INSTALLER").write_text("omarchy-mlx\n")
-            res_fs = self._run_bash_stamp_empty_root(vpy_fs, fsize=16)
+            # Limit only the stamper; Debian's sitecustomize shadows a venv copy.
+            (site_fs / "limit_stamp.pth").write_text(
+                "import resource; resource.setrlimit(resource.RLIMIT_FSIZE, (16, 16))\n"
+            )
+            res_fs = self._run_bash_stamp_empty_root(vpy_fs)
             self.assertNotEqual(res_fs.returncode, 0)
             self.assertNotIn("Traceback", res_fs.stderr)
             self.assertIn("failed to stamp alias", res_fs.stderr)

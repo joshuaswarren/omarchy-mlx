@@ -87,9 +87,23 @@ fetch_patch_assets() {
   # path the file names: a path in a comment or an error message is not a
   # call, and fetching one of those fails the install on a tag that does not
   # ship it.
+  local -a vendor=()
   for s in $(grep -oE '\$ROOT/scripts/[a-z0-9_.-]+' "$PREFIX/apply-mlx-lm-patches.sh" \
                | sed 's|^\$ROOT/||' | sort -u); do
     curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/$s" -o "$PREFIX/$s"
+    # These helpers silently skip missing inputs. Older tags may not call them.
+    case "$s" in
+      scripts/install-vendored-mlx-lm-models.sh)
+        vendor+=(mlx_lm_qwen4_exp/models/qwen4_exp/{__init__,_sparse_attention,checkpoint,config,layers,model}.py
+                 mlx_lm_qwen4_exp/models/qwen4_moe/__init__.py) ;;
+      scripts/patch-mlx-lm-qwen4-loop.py) vendor+=(mlx_lm_qwen4_exp/loop.py) ;;
+      scripts/patch-mlx-lm-qwen35-loopres.py) vendor+=(mlx_lm_qwen35_loopres/loopres.py) ;;
+    esac
+  done
+  for s in "${vendor[@]}"; do
+    mkdir -p "$PREFIX/scripts/vendor/${s%/*}"
+    curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/scripts/vendor/$s" \
+      -o "$PREFIX/scripts/vendor/$s"
   done
   # Model modules copied by the installer, not imported or run during fetch.
   for s in $(grep -oE '\$ROOT/omarchy_mlx/[a-z0-9_.-]+' "$PREFIX/apply-mlx-lm-patches.sh" \
@@ -1171,7 +1185,7 @@ curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/serve/mlx_omarchy_p
   -o "$PREFIX/mlx_omarchy_paths.py"
 SERVE_PKG="$PREFIX/mlx_omarchy_serve"
 mkdir -p "$SERVE_PKG"
-for serve_file in __init__.py catalog.py budget.py thermal.py warm_cache.py vram_kv.py perf_placement.py w8a8_prefill.py export_fit_table.py __main__.py _mlxlm_server.py catalog.json; do
+for serve_file in __init__.py catalog.py budget.py device_pool.py thermal.py warm_cache.py vram_kv.py perf_placement.py w8a8_prefill.py export_fit_table.py __main__.py _mlxlm_server.py catalog.json; do
   if in_tag_tree "serve/mlx_omarchy_serve/$serve_file"; then
     curl -fsSL "https://raw.githubusercontent.com/$REPO/$VERSION/serve/mlx_omarchy_serve/$serve_file" \
       -o "$SERVE_PKG/$serve_file"
